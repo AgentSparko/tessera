@@ -74,6 +74,11 @@ fn draw(r: &mut Noise, sh: &[usize], sc: f32) -> Tensor {
     Tensor::f32(sh.to_vec(), (0..n).map(|_| r.draw() * sc).collect())
 }
 
+fn mhc_w(r: &mut Noise, h: usize) -> [Tensor; 3] {
+    let a = draw(r, &[24, 4 * h], 0.25);
+    [a, draw(r, &[3], 0.5), draw(r, &[24], 0.5)]
+}
+
 fn run_parity(
     g: &Graph,
     dev: &Device,
@@ -107,6 +112,7 @@ fn mhc_rms_proj_lowers() {
     let df = Device::guess(&Settings::default()).on(plat.clone());
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
     let db = Device::guess(&Settings::default()).pinned(pins).on(plat);
+    let d120 = db.clone().on(Platform::preset("cuda", "sm_120").unwrap());
     for (r, h, bf, want, other) in [
         (1, 64, true, KP, KW),
         (16, 64, true, KP, KW),
@@ -116,22 +122,19 @@ fn mhc_rms_proj_lowers() {
         (2048, 4096, false, KP, KW),
     ] {
         let dev = if bf { &db } else { &df };
-        let ks: Vec<_> = lower(&mhc_graph(r, h, None), 0, &[], dev)
-            .unwrap()
-            .steps
-            .iter()
-            .map(|s| s.kernel.name())
-            .collect();
-        assert!(
-            ks.contains(&want) && !ks.contains(&other),
-            "r={r} h={h}: {ks:?}"
-        );
+        let plan = lower(&mhc_graph(r, h, None), 0, &[], dev).unwrap();
+        let has = |n| plan.steps.iter().any(|s| s.kernel.name() == n);
+        assert!(has(want) && !has(other), "r={r} h={h}");
     }
     for fused in [false, true] {
         for (r, h) in [(16u64, 64u64), (33, 64), (64, 64), (16384, 4096)] {
             let plan = lower(&mhc_graph(r, h, Some(fused)), 0, &[], &db).unwrap();
             let ks: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert!(ks.contains(&KPR) && !ks.contains(&KW) && !ks.contains(&"cuda_mhc_post_mix"));
+        }
+        for (r, h) in [(16u64, 64u64), (1024, 64), (1025, 64), (2048, 4096)] {
+            let plan = lower(&mhc_graph(r, h, Some(fused)), 0, &[], &d120).unwrap();
+            assert_eq!(plan.steps.iter().any(|s| s.kernel.name() == KPR), r > 1024);
         }
     }
 }
@@ -144,32 +147,25 @@ fn mhc_rms_proj_parity() {
         let dev = Device::guess(&s).pinned(Pins::all(form).activations(form));
         let (mut saw_p, mut saw_w) = (false, false);
         for rows in [1usize, 4, 33, 513, 4096] {
-            let w0 = draw(&mut rng, &[24, 256], 0.25);
-            let w = [w0, draw(&mut rng, &[3], 0.5), draw(&mut rng, &[24], 0.5)];
-            let xs = [draw(&mut rng, &[rows, 4, 64], 0.5)];
-            let ks = run_parity(
-                &mhc_graph(rows as u64, 64, None),
-                &dev,
-                &s,
-                (&w, &xs),
-                (mad, cos),
-            );
+            let (w, xs) = (mhc_w(&mut rng, 64), [draw(&mut rng, &[rows, 4, 64], 0.5)]);
+            let g = mhc_graph(rows as u64, 64, None);
+            let ks = run_parity(&g, &dev, &s, (&w, &xs), (mad, cos));
             let (hp, hw) = (ks.contains(&KP), ks.contains(&KW));
             assert!(hp ^ hw, "rows={rows} {}: {ks:?}", form.name());
             (saw_p, saw_w) = (saw_p || hp, saw_w || hw);
         }
         assert!(saw_p && (form.name() != "bf16" || saw_w));
     }
-    let dev = Device::guess(&s).pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
+    let mut dev = Device::guess(&s).pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
+    dev.knobs.parse("mhc_post_rms:enable=1").unwrap();
     for fused in [false, true] {
         for (r, h) in [(16usize, 64usize), (33, 128), (64, 64)] {
-            let w0 = draw(&mut rng, &[24, 4 * h], 0.25);
-            let w = [w0, draw(&mut rng, &[3], 0.5), draw(&mut rng, &[24], 0.5)];
-            let (x0, x1) = (
+            let w = mhc_w(&mut rng, h);
+            let (a, b) = (
                 draw(&mut rng, &[r, 4, h], 0.5),
                 draw(&mut rng, &[r, h], 0.5),
             );
-            let xs = [x0, x1, draw(&mut rng, &[r, 24], 0.5)];
+            let xs = [a, b, draw(&mut rng, &[r, 24], 0.5)];
             let g = mhc_graph(r as u64, h as u64, Some(fused));
             assert!(run_parity(&g, &dev, &s, (&w, &xs), (3e-2, 0.9998)).contains(&KPR));
         }

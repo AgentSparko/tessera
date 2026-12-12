@@ -18,6 +18,7 @@ const SMEM: usize = (32 * 16 + 32 * 4 + 4 * 32 * 36 + 3 * 24 * 36) * 4;
 tessera_lower::knob_table! {
     kernel "mhc_post_rms" as PostRmsTune;
     enable = 1, knob 0..=1;
+    enable = 0, rows 1..=1024, chip "sm_120";
     min_blocks, knob 1..=8, unset;
     stream = 0, knob 0..=1;
     stream = 1, rows 256..=u64::MAX, chip "sm_121";
