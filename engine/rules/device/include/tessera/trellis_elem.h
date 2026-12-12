@@ -19,10 +19,19 @@ namespace tessera::trellis {
 template <template <u32, u32> class Run, u32 BOOK, bool PAIRS = false, class... A>
 static __device__ void by_width(u32 k2, A&&... a) {
     if constexpr (PAIRS) {
-        if (k2 == 3u) { Run<3u, BOOK>::run(static_cast<A&&>(a)...); return; }
-        if (k2 == 5u) { Run<5u, BOOK>::run(static_cast<A&&>(a)...); return; }
-        if constexpr (BOOK == BOOK_PMUL1X_F16 && runtime_words >= 2304u) {
-            if (k2 == 9u) { Run<9u, BOOK>::run(static_cast<A&&>(a)...); return; }
+        if constexpr (BOOK == BOOK_MUL1_F16) {
+            if constexpr (runtime_words >= 3072u) {
+                if (k2 == 12u) { Run<12u, BOOK>::run(static_cast<A&&>(a)...); return; }
+            }
+            if constexpr (runtime_words >= 2560u) {
+                if (k2 == 10u) { Run<10u, BOOK>::run(static_cast<A&&>(a)...); return; }
+            }
+        } else {
+            if (k2 == 3u) { Run<3u, BOOK>::run(static_cast<A&&>(a)...); return; }
+            if (k2 == 5u) { Run<5u, BOOK>::run(static_cast<A&&>(a)...); return; }
+            if constexpr (BOOK == BOOK_PMUL1X_F16 && runtime_words >= 2304u) {
+                if (k2 == 9u) { Run<9u, BOOK>::run(static_cast<A&&>(a)...); return; }
+            }
         }
     }
     if (k2 == 4u) Run<4u, BOOK>::run(static_cast<A&&>(a)...);
@@ -37,6 +46,7 @@ static __device__ void by_book(u32 k2, u32 book, A&&... a) {
     if (book == BOOK_PMUL1X) { by_width<Run, BOOK_PMUL1X, PAIRS>(k2, static_cast<A&&>(a)...); return; }
     if constexpr (PAIRS) {
         if (book == BOOK_PMUL1X_F16) { by_width<Run, BOOK_PMUL1X_F16, true>(k2, static_cast<A&&>(a)...); return; }
+        if (book == BOOK_MUL1_F16) { by_width<Run, BOOK_MUL1_F16, true>(k2, static_cast<A&&>(a)...); return; }
     }
     if constexpr (SCALAR) {
         if (book == BOOK_MCG) { by_width<Run, BOOK_MCG>(k2, static_cast<A&&>(a)...); return; }

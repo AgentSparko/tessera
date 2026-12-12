@@ -3,7 +3,17 @@
 #include <tessera/1/trellis>
 #include <tessera/1/matmul>
 using namespace tessera;
-#ifdef TRELLIS_K4P5
+#if defined(TRELLIS_K6)
+#define ptr_k2_gen ptr_k6_gen
+#define ptr_pf1_k2_gen ptr_pf1_k6_gen
+#define ptr_pf2_k2_gen ptr_pf2_k6_gen
+#define ptr_pf4_k2_gen ptr_pf4_k6_gen
+#elif defined(TRELLIS_K5)
+#define ptr_k2_gen ptr_k5_gen
+#define ptr_pf1_k2_gen ptr_pf1_k5_gen
+#define ptr_pf2_k2_gen ptr_pf2_k5_gen
+#define ptr_pf4_k2_gen ptr_pf4_k5_gen
+#elif defined(TRELLIS_K4P5)
 #define dtr_k2_gen1 dtr_k4p5_gen1
 #define dtr_k2_gen2 dtr_k4p5_gen2
 #define dtr_k2_gen4 dtr_k4p5_gen4

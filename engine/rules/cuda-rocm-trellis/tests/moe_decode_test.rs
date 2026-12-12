@@ -123,7 +123,8 @@ fn decode_moe_selection() {
     // Dispatch variants: `form:tag`, or a form equal to its tag.
     let variants = "k2:k2_mcg k3:k3_mcg k4:k4_mcg mix:gen k4_pmcgx mix_pmcgx:pmcgx k3_mul1 \
         k4_mul1 mix_mul1:mul1 k1p5_pmul1x_f16 k2_pmul1x_f16 k3_pmul1x_f16 k4_pmul1x_f16 \
-        k4p5_pmul1x_f16 k2p5_pmcgx:k2_gen k2p5_pmul1x_f16:k2_gen k4_pmul1x mix_pmul1x:pmul1x";
+        k4p5_pmul1x_f16 k2p5_pmcgx:k2_gen k2p5_pmul1x_f16:k2_gen k4_pmul1x mix_pmul1x:pmul1x \
+        k2_mul1_f16 k3_mul1_f16 k4_mul1_f16 k5_mul1_f16 k6_mul1_f16";
     for item in variants.split_whitespace() {
         let (form, tag) = item.split_once(':').unwrap_or((item, item));
         let fname = format!("trellis_{form}");
@@ -160,8 +161,10 @@ fn decode_moe_selection() {
             .on(cuda.clone())
             .with_compute(Compute::Bf16);
         let p = low(&g, 1, &d.pinned(pins));
-        let got = [smem_of(&p, want[0]), smem_of(&p, want[1])];
-        assert_eq!((plan_entries(&p), got), (want.to_vec(), smems.map(Some)));
+        assert_eq!(
+            (plan_entries(&p), want.map(|w| smem_of(&p, w))),
+            (want.to_vec(), smems.map(Some))
+        );
     }
     let mut gb10 = sm120("NVIDIA GB10", 48, 273e9);
     gb10.arch = "sm_121".into();
@@ -311,6 +314,10 @@ fn decode_moe_cuda_parity() {
         ("k4_pmul1x_f16", 512, 19, &[1, 2, 4, 8]),
         ("k2p5_pmul1x_f16", 256, 3, &[1, 6]),
         ("k4p5_pmul1x_f16", 256, 3, &[1, 4, 8]),
+        ("k2_mul1_f16", 256, 17, &[1, 4, 8]),
+        ("k4_mul1_f16", 512, 19, &[1, 2, 4, 8]),
+        ("k5_mul1_f16", 256, 3, &[1, 4, 8]),
+        ("k6_mul1_f16", 256, 19, &[1, 4, 8]),
         ("k3_pmul1x", 512, 3, &[1, 4]),
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),

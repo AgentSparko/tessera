@@ -4,6 +4,7 @@ use super::chain::{CodedChain, MixSite, match_mix, walk_chain};
 use super::mma::is_k2_spec;
 use super::moe_split::{
     DecodeKnobs, apply_decode_trip, book_k_entry, pre_entry_row, propose_split, single_book_only,
+    wide_k2_def,
 };
 pub use super::tune::prefill_min_rows;
 pub(crate) use super::tune::{group_bm, prefill_bm, prefill_bm_with};
@@ -21,7 +22,7 @@ use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
-use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_cuda, parse_mix_half};
+use tessera_mem::trellis::{parse_form_cuda, parse_mix_half};
 
 const PF_SMEM: usize = DTR_SMEM + 128;
 const PREP_SMEM: usize = DTR_SMEM + 512;
@@ -53,8 +54,8 @@ use super::tune::PickedTune;
 
 fn pre_smem_of(k: &PickedPrefill) -> usize {
     let k2 = k.mx8 && k.site.turned && k.bits == 4 && k.book == 1;
-    if k.bits == 9 {
-        return ((k.bm / 8) * 512 * 4 + 2304 * 4).max(25088);
+    if k.bits >= 9 {
+        return ((k.bm / 8) * 512 * 4 + 256 * k.bits as usize * 4).max(25088);
     }
     pre_smem(k.bm, k.mx8, k2 && k2_l2_ok(k.bm, k.min_blocks))
 }
@@ -73,6 +74,8 @@ macro_rules! pf_entry {
     ($tile:literal, $k2:expr, $book:expr, $bits:expr) => {
         match ($k2, $book, $bits) {
             (true, _, 9) => concat!("ptr_pf", $tile, "_k4p5_gen"),
+            (true, _, 10) => concat!("ptr_pf", $tile, "_k5_gen"),
+            (true, _, 12) => concat!("ptr_pf", $tile, "_k6_gen"),
             (true, _, _) => concat!("ptr_pf", $tile, "_k2_gen"),
             (false, 2, 6) => concat!("ptr_pf", $tile, "_t"),
             (false, 2, 8) => concat!("ptr_pf", $tile, "_k4_t"),
@@ -97,6 +100,8 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
         Some(_) => pf_entry!(4, k2, book, k.bits),
         None => match (k2, book, k.bits) {
             (true, _, 9) => "ptr_k4p5_gen",
+            (true, _, 10) => "ptr_k5_gen",
+            (true, _, 12) => "ptr_k6_gen",
             (true, _, _) => "ptr_k2_gen",
             (false, 2, 6) => "ptr_k3_pmcgx_t",
             (false, 2, 8) => "ptr_k4_pmcgx_t",
@@ -110,8 +115,8 @@ fn picked_source(k: &PickedTrellis) -> Source {
     let entry = entry_name(k);
     let spec_k2 = k.bm.is_some() && is_k2_spec(k.bits, k.book);
     let mut defs = k.dk.defs(entry, k.bm, spec_k2);
-    if k.bits == 9 {
-        defs.push(("TRELLIS_K4P5", 1));
+    if let Some((def, _, _)) = wide_k2_def(&[(k.bits, k.book)]) {
+        defs.push((def, 1));
     }
     defs.push(("MMA_ONLY_KIND", if k.bm.is_some() { 3 } else { 2 }));
     if is_k2_form(k.bits, k.book) {
@@ -188,8 +193,8 @@ pub(crate) fn picked_needs(grouped: bool) -> Needs {
 }
 
 fn pf_smem_bytes(k: &PickedTrellis) -> usize {
-    if k.bits == 9 {
-        PF_SMEM + 1024
+    if k.bits >= 9 {
+        PF_SMEM + (k.bits as usize - 8) * 1024
     } else if k.bm.is_some_and(|bm| bm < 32) && is_k2_spec(k.bits, k.book) {
         (2048 + 2 * 256 * k.bits as usize) * 4 + 128
     } else {
@@ -201,8 +206,8 @@ fn picked_width_needs(k: &PickedTrellis) -> Needs {
     let mut need = picked_needs(k.bm.is_some());
     if k.bm.is_some() {
         need.group_bytes = pf_smem_bytes(k);
-    } else if k.bits == 9 {
-        need.group_bytes += 1024;
+    } else if k.bits >= 9 {
+        need.group_bytes += (k.bits as usize - 8) * 1024;
     }
     need
 }
@@ -467,8 +472,8 @@ fn pre_source(k: &PickedPrefill) -> Source {
         k.min_blocks.map(|v| (blk_def, v)),
         [false, s.y_bf16, s.o_bf16],
     );
-    if k.bits == 9 {
-        defs.push(("TRELLIS_K4P5", 1));
+    if let Some((def, _, _)) = wide_k2_def(&[(k.bits, k.book)]) {
+        defs.push((def, 1));
     }
     if mix_bf16 {
         defs.push(("PTR_MIX_W_BF16_KEY", 1));
@@ -659,10 +664,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
 
 pub fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
-    // Expert sets have no mul1-f16 kernels.
-    parse_form_cuda(name)
-        .filter(|&(_, book)| book != MUL1_F16_BOOK)
-        .or_else(|| parse_mix_half(name).map(|b| (0, b)))
+    parse_form_cuda(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
 }
 
 pub fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {

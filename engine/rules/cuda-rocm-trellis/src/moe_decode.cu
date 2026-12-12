@@ -3,9 +3,18 @@
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;
-
-#ifdef TRELLIS_K4P5
+#if defined(TRELLIS_K6)
+#define dec_fc1_k2_gen_v3 dec_fc1_k6_gen_v3
+#define dec_down_s_k2_gen_v3 dec_down_s_k6_gen_v3
+#define dec_down_d_k2_gen_v3 dec_down_d_k6_gen_v3
+#elif defined(TRELLIS_K5)
+#define dec_fc1_k2_gen_v3 dec_fc1_k5_gen_v3
+#define dec_down_s_k2_gen_v3 dec_down_s_k5_gen_v3
+#define dec_down_d_k2_gen_v3 dec_down_d_k5_gen_v3
+#elif defined(TRELLIS_K4P5)
 #define dec_fc1_k2_gen_v3 dec_fc1_k4p5_gen_v3
+#define dec_down_s_k2_gen_v3 dec_down_s_k4p5_gen_v3
+#define dec_down_d_k2_gen_v3 dec_down_d_k4p5_gen_v3
 #endif
 namespace {
 constexpr u32 DEC_THREADS = 256u;
@@ -451,6 +460,10 @@ DEC_FC1_FAST(dec_fc1_k4p5_pmul1x_f16_v3, 9u, trellis::BOOK_PMUL1X_F16, 2304u, DE
 DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X,
              256u * DEC_ONLY_K2, (DEC_ONLY_K2 == 8 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
 #endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 5 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
+DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mul1_f16_v3), DEC_ONLY_K2, trellis::BOOK_MUL1_F16,
+             256u * DEC_ONLY_K2, (DEC_ONLY_K2 >= 10 ? DEC_GEN_BLK : DEC_FC1_K3_BLK))
+#endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
 DEC_FC1_FAST(DEC_NAME3(dec_fc1_, DEC_Q7X_TAG, _q7x_v3), DEC_ONLY_K2, trellis::BOOK_Q7X,
              128u * DEC_ONLY_K2, DEC_FC1_K3_BLK)
@@ -761,8 +774,8 @@ struct dec_down_run {
             const u32* down_btab, const u8* down_w, const u8* mat, const float* down_sv,
             const void* wts, const void* signs_out, float* out, void* pick_buf, u32* cnt,
             u32 out_dim, u32 ffn, u32 k_top, u32 flags, u32 ob0, bool has1, u32 slot, u32 raw,
-            u32 nr, const u32 sm_rids[8], dec_down_smem<2048u>& sm) {
-            dec_down_body<K2, BOOK, DUAL, 2048u>(down_btab, down_w, mat, down_sv, wts, signs_out,
+            u32 nr, const u32 sm_rids[8], dec_down_smem<trellis::runtime_words>& sm) {
+            dec_down_body<K2, BOOK, DUAL, trellis::runtime_words>(down_btab, down_w, mat, down_sv, wts, signs_out,
                                                  out, pick_buf, cnt, out_dim, ffn, k_top, flags,
                                                  ob0, has1, slot, raw, nr, sm_rids, sm);
         }
@@ -800,7 +813,7 @@ static __device__ __forceinline__ bool dec_down_setup(
     }
 
 #define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
-    extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_K3_BLK) void NAME(DEC_DOWN_ARGS) {  \
+    extern "C" __global__ __launch_bounds__(DEC_THREADS, ((K2) >= 10u ? DEC_GEN_BLK : DEC_K3_BLK)) void NAME(DEC_DOWN_ARGS) {  \
         TESSERA_PDL(); (void)k2; (void)book;                                                     \
         DEC_DOWN_PROLOGUE(DUAL, K2, BOOK, WT_WORDS)                                              \
         dec_down_body<K2, BOOK, DUAL, WT_WORDS>(                                                 \
@@ -814,7 +827,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 #define DEC_DOWN_WRAP(NAME, DUAL, BOOKARG, BLK, CALL)                                            \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_DOWN_ARGS) {         \
         TESSERA_PDL(); (void)book;                                                               \
-        DEC_DOWN_PROLOGUE(DUAL, k2, BOOKARG, 2048u)                                              \
+        DEC_DOWN_PROLOGUE(DUAL, k2, BOOKARG, trellis::runtime_words)                             \
         CALL;                                                                                    \
     }
 #define DEC_DOWN_BOOK(NAME, BOOK, DUAL, BLK)                                                     \
@@ -869,6 +882,9 @@ DEC_DN_EMIT(k4p5_pmul1x_f16_v3, 9u, trellis::BOOK_PMUL1X_F16, 2304u)
 #endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4 && defined(DEC_ONLY_K2)
 DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X, 256u * DEC_ONLY_K2)
+#endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 5 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
+DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mul1_f16_v3), DEC_ONLY_K2, trellis::BOOK_MUL1_F16, 256u * DEC_ONLY_K2)
 #endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
 DEC_DN_EMITX(DEC_NAME3(DEC_Q7X_TAG, _q7x, _v3), DEC_ONLY_K2, trellis::BOOK_Q7X, 128u * DEC_ONLY_K2)

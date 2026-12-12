@@ -1,6 +1,7 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
 use super::moe::picked_needs;
+use super::tune::PickedTune;
 use super::{DTR_SMEM, arg_bits, elem, is_k2_form, is_q7x, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -10,8 +11,6 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
-
-use super::tune::PickedTune;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKnobs {
@@ -89,6 +88,17 @@ pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u3
 }
 
 const MAX_SPLIT_MIN_BLOCKS: u32 = 4;
+pub(crate) fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)> {
+    const WIDE: [((u32, u32), &str, usize); 3] = [
+        ((12, 5), "TRELLIS_K6", 3072),
+        ((10, 5), "TRELLIS_K5", 2560),
+        ((9, 3), "TRELLIS_K4P5", 2304),
+    ];
+    WIDE.iter()
+        .enumerate()
+        .find(|(_, (c, ..))| codes.contains(c))
+        .map(|(i, &(_, d, w))| (d, 2 - i, w))
+}
 
 /// Uniform mcg/mul1/pmul1x k2/k3/k4 entry dispatch for `mma.cu`.
 macro_rules! book_k_entry {
@@ -132,6 +142,9 @@ macro_rules! pre_rows {
         match ($k2, $turned, $book, $bits) {
             (true, _, 3, 9) => pre_row!("ptr_pre", $nt, "_pmul_k9"),
             (true, _, 3, _) => pre_row!("ptr_pre", $nt, "_pmul_k2"),
+            (true, _, 5, 12) => pre_row!("ptr_pre", $nt, "_m1f_k12"),
+            (true, _, 5, 10) => pre_row!("ptr_pre", $nt, "_m1f_k10"),
+            (true, _, 5, _) => pre_row!("ptr_pre", $nt, "_m1f_k2"),
             (true, _, 4, _) => pre_row!("ptr_pre", $nt, "_pmul1x_k2"),
             (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
             (true, _, 1, _) => pre_row!("ptr_pre", $nt, "_mul1_f16"),

@@ -172,13 +172,14 @@ fn dense_pmul1x_exact_overflow() {
         for m in [4usize, 32] {
             let mut x_data: Vec<f32> = (0..m * 128).map(|_| draws.draw()).collect();
             x_data[0] = 65536.0;
+            let cfg = (Compute::Exact, false, 2e-1, 0.999999);
             run_dense_check(
                 &target,
                 &g,
                 (load, &weight, &w_f32),
                 x_data,
                 [m, 128, 128],
-                (Compute::Exact, false, 2e-1, 0.999999),
+                cfg,
             );
         }
     }
@@ -224,8 +225,8 @@ fn picked_pmul1x_cuda_parity() {
     let mut rng = Noise(0xC0DA_4B01);
     let mix_w = [2u32, 4, 3, 2, 4, 3, 2, 3];
     let fnames = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
-        trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16 trellis_k1p5_pmcgx trellis_k2p5_pmcgx \
-        trellis_mix_pmul1x_f16";
+        trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16 trellis_k4_mul1_f16 trellis_k5_mul1_f16 \
+        trellis_k6_mul1_f16 trellis_k1p5_pmcgx trellis_k2p5_pmcgx trellis_mix_pmul1x_f16";
     for fname in fnames.split_whitespace() {
         let widths = fname.contains("_mix_").then_some(&mix_w[..]);
         let case = PickedCase {
@@ -261,8 +262,8 @@ fn check_picked_prefill(bm: u64) {
     // FP8 activations: E4M3 whole widths run on MXFP8 tiles.
     let (f16, fp8) = ((5e-2, 0.9999), (0.15, 0.998));
     let fnames = "trellis_k1p5_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16 \
-        trellis_k2p5_pmcgx trellis_mix_pmul1x_f16 trellis_k1p5_pmul1x \
-        trellis_k4_pmul1x trellis_mix_pmul1x";
+        trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16 trellis_k2p5_pmcgx \
+        trellis_mix_pmul1x_f16 trellis_k1p5_pmul1x trellis_k4_pmul1x trellis_mix_pmul1x";
     for fname in fnames.split_whitespace() {
         let widths = fname.contains("_mix_").then_some(&mix_w[..]);
         let limits = if matches!(fname, "trellis_k4_pmul1x" | "trellis_mix_pmul1x") {
@@ -430,10 +431,16 @@ fn mul1_f16_cuda() {
             text.contains(FORCE_FP16) && text.contains(&k2_def),
             "{fname}"
         );
-        let ptr = fixed(&picked, 4)
-            .iter()
-            .any(|(_, e, _)| e.starts_with("ptr_"));
-        assert!(!ptr, "{fname}");
+        let want_ptr = match k2 {
+            10 => "ptr_k5_gen",
+            12 => "ptr_k6_gen",
+            _ => "ptr_k2_gen",
+        };
+        let ptr_entries = fixed(&picked, 4);
+        assert!(
+            ptr_entries.iter().any(|(_, e, _)| *e == want_ptr),
+            "{fname}: expected {want_ptr}, got {ptr_entries:?}"
+        );
     }
     let Some((target, _)) = live_cuda() else {
         return;
@@ -454,14 +461,8 @@ fn mul1_f16_cuda() {
                 make_dense_weight([512, 256], k2, Codebook::Mul1F16, side, || rng.word() as u8);
             for m in [1usize, 4, 8, 13, 37, 130] {
                 let xs: Vec<f32> = (0..m * 512).map(|_| rng.draw() * 0.5).collect();
-                run_dense_check(
-                    &target,
-                    &g,
-                    (load, &weight, &w_f32),
-                    xs,
-                    [m, 512, 256],
-                    (Compute::Bf16, true, 0.2, 0.99999),
-                );
+                let cfg = (Compute::Bf16, true, 0.2, 0.99999);
+                run_dense_check(&target, &g, (load, &weight, &w_f32), xs, [m, 512, 256], cfg);
             }
         }
     }

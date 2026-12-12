@@ -162,7 +162,11 @@ TESSERA_FN word_map map_word_pair(u32 lane) {
 }
 
 // Weight words per 64-tile block, selected at compile time.
-#ifdef TRELLIS_K4P5
+#if defined(TRELLIS_K6)
+constexpr u32 runtime_words = 256u * 12u;
+#elif defined(TRELLIS_K5)
+constexpr u32 runtime_words = 256u * 10u;
+#elif defined(TRELLIS_K4P5)
 constexpr u32 runtime_words = 256u * 9u;
 #else
 constexpr u32 runtime_words = 256u * 8u;

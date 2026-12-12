@@ -1,6 +1,7 @@
 //! WG2 BM=128 Blackwell MXFP8 MoE prefill helpers.
 
 use super::super::is_k2_form;
+use super::super::moe_split::wide_k2_def;
 use tessera_device::{Backend, needs};
 use tessera_lower::{Load, Needs};
 
@@ -105,7 +106,10 @@ pub(super) fn pf_load(
 /// Whether all `(k2, book)` pairs support MXFP8 prefill.
 pub(super) fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
     codes.iter().all(|&(k2, b)| {
-        !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+        !is_k2_form(k2, b)
+            || (f16
+                && ((b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+                    || (b == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))))
     })
 }
 
@@ -130,7 +134,7 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-pub(super) const PF_FAST: [PfFast; 20] = pf_fast![
+pub(super) const PF_FAST: [PfFast; 25] = pf_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -148,6 +152,11 @@ pub(super) const PF_FAST: [PfFast; 20] = pf_fast![
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048),
+    (5, 4, "k2_mul1f", 1024),
+    (5, 6, "k3_mul1f", 1536),
+    (5, 8, "k4_mul1f", 2048),
+    (5, 10, "k5_mul1f", 2560),
+    (5, 12, "k6_mul1f", 3072),
     (6, 3, "k0p75_q7x", 384),
     (6, 4, "k1_q7x", 512),
     (6, 5, "k1p25_q7x", 640)
@@ -159,7 +168,12 @@ const PF_FALLBACK: [[[&str; 2]; 5]; 4] = [
     pf_fast!(@row "mul1"),
     pf_fast!(@row "q7x"),
 ];
-const PF_K2: [[[&str; 2]; 5]; 2] = [pf_fast!(@row "k2"), pf_fast!(@row "k4p5")];
+const PF_K2: [[[&str; 2]; 5]; 4] = [
+    pf_fast!(@row "k2"),
+    pf_fast!(@row "k4p5"),
+    pf_fast!(@row "k5"),
+    pf_fast!(@row "k6"),
+];
 
 /// Entry `slot` (fc1, fc1f1, fc1f2, dn1, dn2) for `codes`.
 pub(crate) fn pf_pick(
@@ -172,12 +186,13 @@ pub(crate) fn pf_pick(
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
     if !pf_mx8_codes(codes, mx8) {
+        let wide = wide_k2_def(codes);
         let ww = if k2 != 0 && uniform {
             (if book == 6 { 128 } else { 256 }) * k2 as usize
         } else {
-            2048
+            wide.map_or(2048, |w| w.2)
         };
-        let names = PF_K2[usize::from((k2, book) == (9, 3))];
+        let names = PF_K2[wide.map_or(0, |w| w.1 + 1)];
         return (names[slot][0], true, pf_smem(slot, false, bm, ww));
     }
     if uniform && let Some((_, names, ww)) = PF_FAST.iter().find(|f| f.0 == (book, k2)) {

@@ -40,7 +40,7 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #define PF_PREP_BLK (PF_MX8 ? 6 : 4)
 #endif
 #ifndef PF_FC1_BLK
-#if PF_WG2 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && defined(PF_K2_BITS) && PF_K2_BITS == 9 && defined(PF_K2_BOOK) && PF_K2_BOOK == 3)
+#if PF_WG2 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && ((defined(PF_K2_BITS) && PF_K2_BITS >= 9) || (defined(PF_ONLY_K2) && PF_ONLY_K2 >= 9) || (defined(PF_FUSE_PREP) && defined(PF_K2_BOOK) && PF_K2_BOOK == 5)))
 #define PF_FC1_BLK 1
 #else
 #define PF_FC1_BLK 2
