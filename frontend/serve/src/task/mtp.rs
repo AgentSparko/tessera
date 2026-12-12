@@ -205,7 +205,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         if load.on("--reuse-prefix") && !batch.reuse() {
             eprintln!("warning: prefix reuse is off for the dfly drafter");
         }
-        drive_batch(load, &mut batch, served, None, |_, _| {})?;
+        drive_batch(load, &mut batch, served)?;
     } else {
         let mut spec = DflySpeculate::new(&mut engine, &mut drafter)
             .map_err(err)?
@@ -586,7 +586,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .with_knobs(knob);
         let mut batch = batch_options(load, batch);
-        drive_batch(load, &mut batch, served, None, |_, _| {})?;
+        drive_batch(load, &mut batch, served)?;
     } else {
         let mut spec = DualSpeculate::new(&mut engine, &mut drafter, &mut mtp, depth)
             .map_err(|e| e.to_string())?

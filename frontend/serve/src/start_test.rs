@@ -22,7 +22,6 @@ fn models_call(
     let (status, text) = exchange(method, path, body, |r| models.route(open, r));
     (status, serde_json::from_str(&text).unwrap())
 }
-
 /// Model `m` on `slot`, with `fault`.
 fn served(slot: Slot, fault: Fault) -> Models {
     Models {
@@ -32,7 +31,6 @@ fn served(slot: Slot, fault: Fault) -> Models {
         responses: Arc::new(crate::responses::MemoryStore::default()),
     }
 }
-
 #[test]
 fn health_boot_phases() {
     let (open, slot) = (Arc::new(Open::default()), Arc::new(OnceLock::new()));
@@ -70,11 +68,9 @@ fn health_boot_phases() {
     assert_eq!(ready_line("m", None, 12.34), "ready: m in 12.3 s");
     assert_eq!(ready_line("m", Some(1), 12.34), "rank 1: ready m in 12.3 s");
 }
-
 struct DeadGenerator {
     reject_enqueue: bool,
 }
-
 impl Generator for DeadGenerator {
     fn generate(&self, _prompt: Vec<u32>, _params: Params, _sink: Sink) -> Result<(), Error> {
         if self.reject_enqueue {
@@ -83,13 +79,11 @@ impl Generator for DeadGenerator {
         Ok(())
     }
 }
-
 impl Score for DeadGenerator {
     fn score(&self, _prompt: Vec<u32>, _reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
         Err("the engine stopped".into())
     }
 }
-
 fn dead_slot(reject_enqueue: bool) -> Slot {
     let dead = Arc::new(DeadGenerator { reject_enqueue });
     let chat = Arc::new(MockChat { response: None });
@@ -101,7 +95,6 @@ fn dead_slot(reject_enqueue: bool) -> Slot {
     model.info.context = 512;
     Arc::new(OnceLock::from(model))
 }
-
 fn run_case(
     name: &str,
     work: impl FnOnce() -> Result<(), String> + Send + 'static,
@@ -110,7 +103,6 @@ fn run_case(
     spawn_worker(name.into(), "demo".into(), fault.clone(), tx, work);
     (rx.recv().ok(), fault.get().cloned())
 }
-
 #[test]
 fn worker_panic_reports() {
     let solo = Ranks::default();
@@ -139,7 +131,6 @@ fn worker_panic_reports() {
         (miss.clone(), miss)
     );
 }
-
 #[test]
 fn models_fault_routes() {
     let fault = Fault::default();
@@ -171,7 +162,6 @@ fn models_fault_routes() {
     let chat = models_call(&live, None, "/v1/chat/completions", Some(json!({})));
     assert_eq!(chat.0, 500);
 }
-
 #[test]
 fn stopped_worker_errors() {
     let chat = json!({"messages": [{"role": "user", "content": "hi"}]});
@@ -194,7 +184,6 @@ fn stopped_worker_errors() {
         "questions": {"c": {"type": "choice", "criteria": {"a": null, "b": null}}}});
     assert_eq!(json(&dropped, "/v1/systemone", Some(decide)).0, 500);
 }
-
 #[test]
 fn loading_flags() {
     let mut o = Options::default();

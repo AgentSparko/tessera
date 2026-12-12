@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod messages_test;
 
+use crate::answer::STOPPED;
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, next_id};
 use crate::{Model, Slot, thinking_budget};
@@ -528,7 +529,7 @@ impl Started {
                 }
             }
         }
-        Fail::internal("the inference worker stopped").response()
+        Fail::internal(STOPPED).response()
     }
 
     fn reply(
@@ -652,10 +653,7 @@ impl Started {
                 return;
             }
         }
-        let _ = send(
-            "error",
-            Fail::internal("the inference worker stopped").body(),
-        );
+        let _ = send("error", Fail::internal(STOPPED).body());
     }
 }
 
@@ -758,12 +756,7 @@ fn open_block(
     if open.is_some_and(|(k, _)| k == kind) {
         return true;
     }
-    if let Some((_, idx)) = open.take()
-        && !send(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": idx}),
-        )
-    {
+    if !close_block(open, send) {
         return false;
     }
     let idx = *next_idx;

@@ -534,19 +534,7 @@ impl ToolChoice {
     /// Resolves whether tools stay enabled and any forced choice.
     pub(crate) fn resolve(&self, tools: &[Tool]) -> Result<(bool, TaskToolChoice), Refusal> {
         if let Some(mode) = self.0.as_str() {
-            return match mode {
-                "auto" => Ok((true, TaskToolChoice::Auto)),
-                "none" => Ok((false, TaskToolChoice::Auto)),
-                "required" if tools.is_empty() => Err(bad(
-                    "`tool_choice` \"required\" needs at least one tool",
-                    "tool_choice",
-                )),
-                "required" => Ok((true, TaskToolChoice::Required)),
-                _ => Err(bad(
-                    "`tool_choice` must be \"auto\", \"none\", \"required\", or a function object",
-                    "tool_choice",
-                )),
-            };
+            return choice_mode(mode, tools.is_empty());
         }
         let Some(obj) = self.0.as_object() else {
             return Err(bad(
@@ -573,6 +561,23 @@ impl ToolChoice {
             ));
         }
         Ok((true, TaskToolChoice::Function(name.to_string())))
+    }
+}
+
+/// The tools switch and choice for a `tool_choice` string.
+pub(crate) fn choice_mode(mode: &str, no_tools: bool) -> Result<(bool, TaskToolChoice), Refusal> {
+    match mode {
+        "auto" => Ok((true, TaskToolChoice::Auto)),
+        "none" => Ok((false, TaskToolChoice::Auto)),
+        "required" if no_tools => Err(bad(
+            "`tool_choice` \"required\" needs at least one tool",
+            "tool_choice",
+        )),
+        "required" => Ok((true, TaskToolChoice::Required)),
+        _ => Err(bad(
+            "`tool_choice` must be \"auto\", \"none\", \"required\", or a function object",
+            "tool_choice",
+        )),
     }
 }
 

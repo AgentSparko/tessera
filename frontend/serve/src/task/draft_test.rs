@@ -81,12 +81,7 @@ fn retune_target_paths() {
     let kr = br#"{"recipe":{"kept_rows":8}}"#;
     assert_eq!(t.apply(kr).unwrap()["live"], false);
     call(&mut eng, &mut cur, t.take().unwrap()).unwrap();
-    assert!(
-        t.recipe()["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("full reload")
-    );
+    assert!(t.recipe()["error"].to_string().contains("full reload"));
     assert!(cur.kept_rows.is_none() && cur.shape.get("attn_res", "warps") == Some(4));
     let mut bad = cur.clone();
     (bad.favor, bad.require_favored) = (Some("no_such_rule".into()), true);

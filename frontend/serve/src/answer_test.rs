@@ -26,7 +26,6 @@ fn completion_whole() {
         (12, 2, vec!["x".to_string()])
     );
 }
-
 #[test]
 fn chat_streamed() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -50,7 +49,6 @@ fn chat_streamed() {
     let objects: Vec<&Value> = chunks.iter().map(|c| &c["object"]).collect();
     assert!(objects.iter().all(|o| **o == "chat.completion.chunk"));
 }
-
 #[test]
 fn refusals() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -71,7 +69,6 @@ fn refusals() {
         assert_eq!(error["error"]["code"], status);
     }
 }
-
 #[test]
 fn unknown_fields() {
     let said = json!({"role": "user", "content": "hi", "bogus": "x", "reasoning": "r"});
@@ -83,7 +80,6 @@ fn unknown_fields() {
         assert_eq!(strict, answer["error"]["param"] == "messages[0].bogus");
     }
 }
-
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<|channel>thought\n","close":"<channel|>","content":"text"},
@@ -93,7 +89,6 @@ fn tool_parser() -> ResponseParser {
     }}}"#;
     ResponseParser::from_config(cfg).unwrap().unwrap()
 }
-
 #[test]
 fn chat_tool_calls() {
     let mock = Arc::new(MockGenerator::saying(&[
@@ -141,7 +136,6 @@ fn chat_tool_calls() {
     assert_eq!(s2, 200);
     assert!(!sse2.contains("\"go\"") && !sse2.contains("\"index\":1"));
 }
-
 #[test]
 fn sampling_params_accepted() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
@@ -150,15 +144,12 @@ fn sampling_params_accepted() {
         "repetition_penalty": 1.1});
     assert_eq!(json(&slot, "/v1/completions", Some(body)).0, 200);
 }
-
 fn steps_slot(steps: Vec<Step>, guides: bool, parser: ResponseParser) -> crate::Slot {
     chat_slot(Arc::new(StepsMock { steps, guides }), Some(parser))
 }
-
 fn unguided_slot(text: &str, parser: ResponseParser) -> crate::Slot {
     steps_slot(vec![done(text, 1)], false, parser)
 }
-
 #[test]
 fn forced_tool_choice() {
     let tool = json!({"type": "function", "function": {"name": "ping"}});
@@ -196,7 +187,6 @@ fn forced_tool_choice() {
     let (_, sse) = stream(&miss_slot, "/v1/chat/completions", req_req);
     assert!(!sse.contains("never mind") && !sse.contains("\"stop\"") && sse.contains("\"error\""));
 }
-
 fn check_think_with_content(
     pat: &str,
     content_close: Option<&str>,
@@ -217,7 +207,6 @@ fn check_think_with_content(
     let slot = loaded_with(&mock, true, Some(parser));
     check_slot_think(&slot, want_reason, want_content, want_tokens);
 }
-
 fn check_slot_think(slot: &crate::Slot, want_reason: &str, want_content: &str, want_tokens: u64) {
     let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
     let (status, got) = json(slot, "/v1/chat/completions", Some(body.clone()));
@@ -242,7 +231,6 @@ fn check_slot_think(slot: &crate::Slot, want_reason: &str, want_content: &str, w
         "sse: {sse}"
     );
 }
-
 fn check_stop_tail_usage() {
     let cfg = json!({"response_template": {"fields": {
         "reasoning_content": {"open": "<think>", "close_pattern": "</think>", "content": "text"},
@@ -261,7 +249,6 @@ fn check_stop_tail_usage() {
     steps.push(done("", 3));
     check_slot_think(&steps_slot(steps, true, parser), "a", "b", 2);
 }
-
 fn check_xml_tool_case(
     close_pat: &str,
     tag_pat: &str,
@@ -305,7 +292,6 @@ fn check_xml_tool_case(
     }
     assert_eq!(content, want_content);
 }
-
 /// Streamed text and reasoning, and each call's arguments and chunks.
 fn streamed(sse: &str, calls: usize) -> ([String; 2], Vec<(String, usize)>) {
     let mut text = [String::new(), String::new()];
@@ -327,7 +313,6 @@ fn streamed(sse: &str, calls: usize) -> ([String; 2], Vec<(String, usize)>) {
     }
     (text, args)
 }
-
 fn check_lookahead_tools() {
     let implicit = r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?(?:</parameter>|(?=<parameter=)|(?=</function>))";
     let explicit = r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?</parameter>";
@@ -375,7 +360,6 @@ fn check_lookahead_tools() {
         check_xml_tool_case(close_pat, tag_pat, pieces, want, content);
     }
 }
-
 fn check_think_cases() {
     let spaced: &[&str] = &["<think>plan</think> ", "The ", "answer ", "is ", "42.", ""];
     let tight: &[&str] = &["<think>plan</think>", "The ", "answer ", "is ", "42.", ""];
@@ -414,13 +398,11 @@ fn check_think_cases() {
     }
     check_stop_tail_usage();
 }
-
 #[test]
 fn lookahead_closer_usage() {
     check_think_cases();
     check_lookahead_tools();
 }
-
 #[test]
 fn chat_logprobs_content() {
     use tessera_tasks::api::{StepLogprob, TopLogprob};
@@ -458,7 +440,6 @@ fn chat_logprobs_content() {
     assert_eq!(s_status, 200);
     assert!(sse.contains("top_logprobs"));
 }
-
 /// Thinking off ends the prompt by tools, and budgets resolve.
 #[test]
 fn thinking_off_prefills() {

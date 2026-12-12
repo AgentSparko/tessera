@@ -21,7 +21,6 @@ use tessera_tasks::api::{Generator, Params, Sink};
 fn slot() -> Slot {
     tuned(ReloadMode::Full).0
 }
-
 /// Host toy engine, graph, and a recipe barring `k`.
 fn toy() -> (Engine, Graph, Recipe) {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
@@ -37,7 +36,6 @@ fn toy() -> (Engine, Graph, Recipe) {
     let engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
     (engine, g, recipe)
 }
-
 /// The tuner under `mode`, too. Its recipe bars `k`.
 fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
     let (engine, g, recipe) = toy();
@@ -50,16 +48,12 @@ fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
         tuner,
     )
 }
-
 /// The status and error text of a recipe with `shape`.
 fn refused(slot: &Slot, path: &str, shape: Value) -> (u16, String) {
     let (status, body) = json(slot, path, Some(json!({"recipe": {"shape": shape}})));
-    (
-        status,
-        body["error"]["message"].as_str().unwrap_or("").into(),
-    )
+    let message: String = body["error"]["message"].as_str().unwrap_or("").into();
+    (status, message)
 }
-
 #[test]
 fn shape_refusals() {
     let slot = slot();
@@ -109,7 +103,6 @@ fn shape_refusals() {
     let want = json!([["mm", 250000.0, 125000.0], ["mm", 500000.0, null]]);
     assert_eq!(step_us(rows.into_iter()), want);
 }
-
 #[test]
 fn schema_kinds() {
     let (status, body) = json(&slot(), "/tune/schema", None);
@@ -165,7 +158,6 @@ fn schema_kinds() {
         vec![json!({"value": 8, "rows": [1, 4], "chip": "sm_100"})]
     );
 }
-
 #[test]
 fn explain_plain_reads() {
     let slot = slot();
@@ -197,7 +189,6 @@ fn explain_plain_reads() {
     assert_ne!(fp("listed_fused:warps,rows=4..4", 4), base);
     assert_ne!(fp("argmax:argmax_threads,rows=4..4", 128), base);
 }
-
 #[test]
 fn values_resolve() {
     let rules = BTreeSet::from(["attn_res_cuda"]);
@@ -217,7 +208,6 @@ fn values_resolve() {
     assert_eq!(n3("sm_89"), (json!(0), json!("unset")));
     assert_eq!(values(&rules, "rocm", &Target::NONE, &knobs), json!([]));
 }
-
 #[test]
 fn apply_keeps_fields() {
     let (slot, tuner) = tuned(ReloadMode::Full);
@@ -233,7 +223,6 @@ fn apply_keeps_fields() {
     let sent: Value = serde_json::from_slice(&asked.ask).unwrap();
     assert_eq!(sent, ask);
 }
-
 #[test]
 fn reload_stages() {
     let asked = || Asked {
@@ -254,7 +243,6 @@ fn reload_stages() {
     assert!(!reload.applying());
     reload.ask(asked()).unwrap();
 }
-
 #[test]
 fn prepare_lowers_ask() {
     let (engine, _, now) = toy();
@@ -269,7 +257,6 @@ fn prepare_lowers_ask() {
     let refused = prepare(&engine, &now, &ask(99), 4).unwrap_err();
     assert!(refused.contains("takes 1 to 32"), "{refused}");
 }
-
 #[test]
 fn measure_streams() {
     let built = |ask: Value| {
@@ -321,7 +308,6 @@ fn measure_streams() {
         assert!(firsts.len() == streams && each.iter().all(|p| p.len() == 12));
     }
 }
-
 /// Shows `0` tokens, waits, then ends at `1`.
 struct Delayed(usize, usize);
 
@@ -335,7 +321,6 @@ impl Generator for Delayed {
         Ok(())
     }
 }
-
 #[test]
 fn measure_times_tokens() {
     let ran = |s, t| run(vec![vec![1]], 4, &Delayed(s, t)).unwrap().remove(0);
@@ -352,7 +337,6 @@ fn measure_times_tokens() {
     let cut = ran(1, 2);
     assert!(cut.last == Some(cut.seconds) && cut.token_ids == [0]);
 }
-
 #[test]
 fn reopen_shapes() {
     let shaped = |warps| {
@@ -376,7 +360,6 @@ fn reopen_shapes() {
     assert_eq!((now.shape, failed), (current.shape, None));
     assert_eq!(seen.take(), [Some(2)]);
 }
-
 #[test]
 fn live_spec_apply() {
     let (slot, tuner) = tuned(ReloadMode::Retune);

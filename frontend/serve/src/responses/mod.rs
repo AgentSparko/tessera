@@ -554,19 +554,8 @@ fn resolve_choice(
         return Ok((true, ToolChoice::Auto, json!("auto")));
     };
     if let Some(mode) = val.as_str() {
-        return match mode {
-            "auto" => Ok((true, ToolChoice::Auto, val)),
-            "none" => Ok((false, ToolChoice::Auto, val)),
-            "required" if names.is_empty() => Err(bad(
-                "`tool_choice` \"required\" needs at least one tool",
-                "tool_choice",
-            )),
-            "required" => Ok((true, ToolChoice::Required, val)),
-            _ => Err(bad(
-                "`tool_choice` must be \"auto\", \"none\", \"required\", or a function object",
-                "tool_choice",
-            )),
-        };
+        let (on, choice) = wire::choice_mode(mode, names.is_empty())?;
+        return Ok((on, choice, val));
     }
     let Some(obj) = val.as_object() else {
         return Err(bad(
@@ -715,15 +704,7 @@ fn start(
         return Err(bad("this model does not support tool calling", "tools"));
     }
     let mut parser = parser.map(|p| p.with_tools(active_tools));
-    let sampling = sampling(
-        &model.default_sampling,
-        req.temperature,
-        req.think_temperature,
-        req.top_p,
-        req.top_k,
-        req.min_p,
-        req.seed,
-    )?;
+    let sampling = sampling!(model, req)?;
     let asked = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let (mut think, mut effort) =
         tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());

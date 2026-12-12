@@ -1,6 +1,6 @@
 //! Audio transcription, speaker diarization, and text-to-speech endpoints.
 
-use crate::http::{Body, Request, Response};
+use crate::http::{Request, Response};
 use crate::wire::refuse;
 use crate::{Slot, with_model};
 use tessera_tasks::audio::{AudioBody, TranscribeError, handle_diarize, handle_transcribe};
@@ -19,11 +19,7 @@ fn audio(slot: &Slot, req: &Request, f: Run) -> Response {
     with_model(slot, |m| {
         let out = f(m, req.header("content-type"), &req.body)
             .map_err(|e| refuse(e.status, e.message, e.field))?;
-        let body = Body::Full {
-            content_type: out.content_type,
-            bytes: out.bytes,
-        };
-        Ok(Response { status: 200, body })
+        Ok(crate::full(out.content_type, out.bytes))
     })
     .unwrap_or_else(Into::into)
 }

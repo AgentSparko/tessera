@@ -79,10 +79,8 @@ impl Flag {
     pub const fn count(name: &'static str, value: &'static str) -> Flag {
         let check = |v: &str| v.parse::<usize>().is_ok();
         Flag {
-            name,
-            value,
             check,
-            repeat: false,
+            ..Flag::text(name, value)
         }
     }
 

@@ -7,24 +7,27 @@ use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
-use tessera_engine::{Ask, Sampling};
+use tessera_engine::Ask;
 use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
 
-/// Validates raw sampling knobs. `model` fills unset ones.
-pub(crate) fn sampling(
-    model: &tessera_tasks::api::SamplingDefaults,
-    temperature: Option<f32>,
-    think_temperature: Option<f32>,
-    top_p: Option<f32>,
-    top_k: Option<i64>,
-    min_p: Option<f32>,
-    seed: Option<i64>,
-) -> Result<Sampling, Refusal> {
-    model
-        .resolve(temperature, think_temperature, top_p, top_k, min_p, seed)
-        .map_err(|(msg, field)| bad(msg, field))
+/// Validates a body's raw sampling knobs. `model` fills unset ones.
+macro_rules! sampling {
+    ($model:expr, $c:expr) => {
+        $model
+            .default_sampling
+            .resolve(
+                $c.temperature,
+                $c.think_temperature,
+                $c.top_p,
+                $c.top_k,
+                $c.min_p,
+                $c.seed,
+            )
+            .map_err(|(msg, field)| $crate::wire::bad(msg, field))
+    };
 }
+pub(crate) use sampling;
 
 /// An answer's OpenAI shape.
 #[derive(Clone, Copy, PartialEq)]
@@ -167,15 +170,7 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = sampling(
-        &model.default_sampling,
-        common.temperature,
-        common.think_temperature,
-        common.top_p,
-        common.top_k,
-        common.min_p,
-        common.seed,
-    )?;
+    let sampling = sampling!(model, common)?;
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
@@ -360,22 +355,6 @@ impl Started {
         json!({"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": reason})
     }
 
-    fn missing_call(&self) -> Refusal {
-        missing_call(&self.parsing.tool_choice)
-    }
-
-    fn check_call_name(&self, name: &str) -> Result<(), Refusal> {
-        check_call_name(&self.parsing.tool_choice, &self.parsing.allowed_tools, name)
-    }
-
-    fn check_calls(&self, calls: &[ToolCall]) -> Result<(), Refusal> {
-        check_calls(
-            &self.parsing.tool_choice,
-            &self.parsing.allowed_tools,
-            calls,
-        )
-    }
-
     fn chat_choice(
         &self,
         text: &str,
@@ -403,7 +382,7 @@ impl Started {
             false => 1.min(parsed.tool_calls.len()),
         };
         let chosen = &parsed.tool_calls[..limit];
-        self.check_calls(chosen)?;
+        check_calls(&p.tool_choice, &p.allowed_tools, chosen)?;
         let called = !chosen.is_empty();
         let mut msg = Map::new();
         msg.insert("role".into(), json!("assistant"));
@@ -459,7 +438,7 @@ impl Started {
         let Some((text, finish, usage, logprobs)) =
             collect_steps(&self.steps, p.parser.as_ref(), flags, &p.forced_prefix)
         else {
-            return refuse(500, "the inference worker stopped", None).into();
+            return refuse(500, STOPPED, None).into();
         };
         let choice = match self.choice(&text, Some(finish), &logprobs) {
             Ok(choice) => choice,
@@ -508,11 +487,7 @@ impl Started {
             };
             let choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
                 Ok(choice) => choice,
-                Err(refused) => {
-                    send(refused.body());
-                    let _ = out.send("[DONE]".into());
-                    return;
-                }
+                Err(refused) => return done(out, Some(refused.body())),
             };
             if !send(self.body(json!([choice]), None)) {
                 return;
@@ -521,13 +496,11 @@ impl Started {
                 if self.usage {
                     send(self.body(json!([]), Some(&usage)));
                 }
-                let _ = out.send("[DONE]".into());
-                return;
+                return done(out, None);
             }
         }
         // The steps stopped before `Done`.
-        send(refuse(500, "the inference worker stopped", None).body());
-        let _ = out.send("[DONE]".into());
+        done(out, Some(refuse(500, STOPPED, None).body()));
     }
 
     /// Streams parsed content, reasoning and tool calls.
@@ -555,6 +528,7 @@ impl Started {
             send(self.body(json!([choice]), None))
         };
         let p = &self.parsing;
+        let check = |name: &str| check_call_name(&p.tool_choice, &p.allowed_tools, name);
         let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
         let mut events = Vec::new();
         let mut pending_content: Vec<String> = Vec::new();
@@ -602,10 +576,8 @@ impl Started {
                         if !self.parsing.parallel_tools && calls > 0 {
                             continue;
                         }
-                        if let Err(refused) = self.check_call_name(&tc.function.name) {
-                            send(refused.body());
-                            let _ = out.send("[DONE]".into());
-                            return;
+                        if let Err(refused) = check(&tc.function.name) {
+                            return done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -621,10 +593,8 @@ impl Started {
                             suppress_call = true;
                             continue;
                         }
-                        if let Err(refused) = self.check_call_name(&name) {
-                            send(refused.body());
-                            let _ = out.send("[DONE]".into());
-                            return;
+                        if let Err(refused) = check(&name) {
+                            return done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -668,9 +638,7 @@ impl Started {
             }
             if let Some((reason, tokens, cached)) = end {
                 if forced && calls == 0 {
-                    send(self.missing_call().body());
-                    let _ = out.send("[DONE]".into());
-                    return;
+                    return done(out, Some(missing_call(&p.tool_choice).body()));
                 }
                 let chunk_lps = std::mem::take(&mut step_lp);
                 if !send_delta(json!({}), Some(finish(reason, calls > 0)), &chunk_lps) {
@@ -680,12 +648,10 @@ impl Started {
                     let u = (tokens, reasoning.min(tokens), cached, spec.take());
                     send(self.body(json!([]), Some(&u)));
                 }
-                let _ = out.send("[DONE]".into());
-                return;
+                return done(out, None);
             }
         }
-        send(refuse(500, "the inference worker stopped", None).body());
-        let _ = out.send("[DONE]".into());
+        done(out, Some(refuse(500, STOPPED, None).body()));
     }
 
     fn respond(self) -> Response {
@@ -699,6 +665,17 @@ impl Started {
             body: Body::Events(events),
         }
     }
+}
+
+/// The error when steps end before `Done`.
+pub(crate) const STOPPED: &str = "the inference worker stopped";
+
+/// Sends `last`, if any, then `[DONE]`.
+fn done(out: &mpsc::Sender<String>, last: Option<Value>) {
+    if let Some(v) = last {
+        let _ = out.send(v.to_string());
+    }
+    let _ = out.send("[DONE]".into());
 }
 
 /// Asks to profile launches while the answer runs.

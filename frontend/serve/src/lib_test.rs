@@ -31,7 +31,6 @@ fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u1
     };
     crate::start::check_auth("k", &req).map(|r| r.status)
 }
-
 #[test]
 fn api_key_auth() {
     let mut o = crate::start::Options::default();
@@ -63,7 +62,6 @@ fn api_key_auth() {
     assert_eq!(json(&slot, "/tune/schema", None).0, 404);
     assert_eq!(json(&slot, "/tune/apply", Some(json!({}))).0, 404);
 }
-
 #[test]
 fn health_waits() {
     let empty: Slot = Arc::new(OnceLock::new());
@@ -78,7 +76,6 @@ fn health_waits() {
     let (_, version) = json(&slot, "/version", None);
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
 }
-
 #[test]
 fn small_routes() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -101,7 +98,6 @@ fn small_routes() {
     assert_eq!(embedded["usage"]["prompt_tokens"], 2);
     assert_eq!(call(&slot, "/v1/diarize", Some(json!({}))).0, 404);
 }
-
 #[test]
 fn metrics_text() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -120,7 +116,6 @@ fn metrics_text() {
         has(format!("# TYPE tessera:{name}_total counter"));
     }
 }
-
 /// Speculative stats appear under `usage.speculative` on all endpoints.
 #[test]
 fn speculative_usage() {
@@ -148,7 +143,6 @@ fn speculative_usage() {
     let last = crate::mocks::events(&sse).pop().unwrap();
     assert_eq!(last["usage"]["speculative"], want);
 }
-
 #[test]
 fn retrieve_model() {
     let empty: Slot = Arc::new(OnceLock::new());
@@ -174,7 +168,6 @@ fn retrieve_model() {
     let reordered = crate::reorder_images(vec![vec![1], vec![2]], &[1, 0]).unwrap();
     assert_eq!(reordered, vec![vec![2], vec![1]]);
 }
-
 #[test]
 fn warm_rows_buckets() {
     use crate::task::{warm_prefill_rows, warm_rows};
@@ -205,7 +198,6 @@ fn warm_rows_buckets() {
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
 }
-
 /// A plain batch for a speculative one. Fails once stopped.
 struct Plain<'a>(Batch<'a>, &'a AtomicBool);
 
@@ -229,7 +221,6 @@ impl SpecBatch for Plain<'_> {
         Ok(())
     }
 }
-
 /// A generator over 32 one-word tokens.
 fn words() -> Generate {
     let vocab: Vec<String> = (0..32).map(|i| format!("\"w{i}\": {i}")).collect();
@@ -249,13 +240,11 @@ fn words() -> Generate {
         loop_guard: None,
     }
 }
-
 /// Serves `served` on `engine` in the loop draft servers use.
 fn serving(load: &Load, engine: &mut Engine, served: Served, stop: &AtomicBool) -> String {
     let mut batch = Plain(Batch::new(engine, Box::new(Fair)), stop);
-    drive_batch(load, &mut batch, served, None, |_, _| {}).unwrap_err()
+    drive_batch(load, &mut batch, served).unwrap_err()
 }
-
 /// A `--tune` host engine at `shape`, its load and slot.
 fn spec_load(
     shape: &[&str],
@@ -282,7 +271,6 @@ fn spec_load(
     let load = Load::new(&options, INFO, &slot, step, None, &turns);
     check(&load, &mut engine, (&g, &recipe), &slot);
 }
-
 /// Answers that each take three steps.
 #[derive(Default)]
 struct Answers {
@@ -290,7 +278,6 @@ struct Answers {
     submitted: usize,
     steps: usize,
 }
-
 impl SpecBatch for Answers {
     fn busy(&self) -> bool {
         !self.left.is_empty()
@@ -314,7 +301,6 @@ impl SpecBatch for Answers {
         Ok(())
     }
 }
-
 /// Verifies `drive_tuned` drains running answers while an apply waits.
 fn drain_on_apply(tuner: &Tuner) {
     let (queue, jobs) = mpsc::channel();
@@ -334,7 +320,6 @@ fn drain_on_apply(tuner: &Tuner) {
     drop(queue);
     assert!(drive_tuned(&mut batch, &mut feed, None).unwrap().is_none());
 }
-
 #[test]
 fn spec_measures() {
     spec_load(&[], None, |load, engine, at, slot| {
@@ -355,7 +340,6 @@ fn spec_measures() {
         assert_eq!(ended, Error::Stateful.to_string());
     });
 }
-
 #[test]
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
@@ -375,7 +359,6 @@ fn spec_schema() {
         assert_eq!([&one["slots"], &many["slots"]], [&json!(1), &json!(4)]);
     });
 }
-
 /// Measures and applies through `slot`, then stops the loop.
 fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, String>) {
     let model = slot.wait();
@@ -390,7 +373,6 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
         .generate(vec![1], Params::default(), Box::new(|_| true));
     (got, refused)
 }
-
 const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
 
 const INFO: Info = Info {

@@ -56,14 +56,7 @@ pub(super) fn wants_host_tier(o: &Options, settings: &Settings, multi_plain: boo
     if tessera_engine::sizer::platform(settings).integrated {
         return false;
     }
-    if o.kv_stores.is_empty() {
-        return true;
-    }
-    KvConfig::parse_all(&o.kv_stores, o.kv_keep).is_ok_and(|c| {
-        !c.disabled
-            && c.tiers.len() == 1
-            && matches!(c.tiers[0].store, tessera_engine::kv::StoreKind::Ram { .. })
-    })
+    o.kv_stores.is_empty() || explicit_ram_bytes(o).is_some()
 }
 
 /// Default discrete-GPU host RAM tier cap when `--kv-store` is omitted.
@@ -619,12 +612,7 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Opens the engine, deferring weight paging when `lazy`.
-    fn engine(&self, links: Option<Links>, p: &Progress, lazy: bool) -> Result<Opened, String> {
-        self.engine_as(&self.recipe, links, p, lazy, &mut None)
-    }
-
-    /// As `engine`, under `recipe`. Checks `--prefix-marks`, so retunes roll back.
+    /// Opens under `recipe`. Checks `--prefix-marks`, so retunes roll back.
     fn engine_as(
         &self,
         recipe: &Recipe,
@@ -698,7 +686,7 @@ impl Source<'_> {
             p.note(&warning);
         }
         let start = Instant::now();
-        let (engine, kv_on) = self.engine(links, p, lazy)?;
+        let (engine, kv_on) = self.engine_as(&self.recipe, links, p, lazy, &mut None)?;
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");

@@ -245,26 +245,11 @@ impl Options {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--kv-dtype" => {
-                if value == "native" {
-                    self.kv_dtype = Some("native".into());
-                } else {
-                    let form = tessera_engine::form::named(&value)?;
-                    if !tessera_engine::form::kept_writable(form) {
-                        return None;
-                    }
-                    self.kv_dtype = Some(form.name().into());
-                }
+                self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)
             }
             "--head-dtype" => {
-                if value == "native" {
-                    self.head_dtype = Some("native".into());
-                } else {
-                    let form = tessera_engine::form::named(&value)?;
-                    if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
-                        return None;
-                    }
-                    self.head_dtype = Some(form.name().into());
-                }
+                let ok = |f: Form| (f.packs() || f.name() == "ec_mxfp8") && f.name() != "int4";
+                self.head_dtype = Some(form_name(&value, ok)?)
             }
             "--shape" => self.shapes.parse(&value).ok()?,
             "--dtype" => self.dtypes.push(tessera_engine::Dtype::parse(&value).ok()?),
@@ -632,17 +617,23 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+type Form = &'static dyn tessera_engine::form::Load;
+
+/// A form name `ok` takes, or `native`.
+fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
+    if value == "native" {
+        return Some(value.into());
+    }
+    let form = tessera_engine::form::named(value).filter(|&f| ok(f))?;
+    Some(form.name().into())
+}
+
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
 pub(crate) fn check_auth(
     expected: &str,
     request: &crate::http::Request,
 ) -> Option<crate::http::Response> {
-    if request.method == "GET"
-        && matches!(
-            request.path.as_str(),
-            "/health" | "/v1/health" | "/v1/health/ready" | "/ping"
-        )
-    {
+    if request.method == "GET" && crate::HEALTH.contains(&request.path.as_str()) {
         return None;
     }
     let bearer = request.header("authorization").and_then(|v| {

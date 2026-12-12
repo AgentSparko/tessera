@@ -246,10 +246,16 @@ pub(crate) fn thinking_budget<'de, D: serde::Deserializer<'de>>(
 
 /// A JSON answer, or the refusal.
 fn reply(slot: &Slot, f: impl FnOnce(&Model) -> Result<Value, Refusal>) -> Response {
-    match with_model(slot, f) {
-        Ok(v) => Response::json(200, &v),
-        Err(refused) => refused.into(),
-    }
+    with_model(slot, f).map_or_else(Into::into, |v| Response::json(200, &v))
+}
+
+/// A 200 answer of `bytes`.
+pub(crate) fn full(content_type: &'static str, bytes: Vec<u8>) -> Response {
+    let body = Body::Full {
+        content_type,
+        bytes,
+    };
+    Response { status: 200, body }
 }
 
 /// Paths that answer `health`.
@@ -439,7 +445,7 @@ struct EmbedBody<'a> {
 }
 
 fn embeddings(slot: &Slot, body: &[u8]) -> Response {
-    let built = with_model(slot, |m| {
+    with_model(slot, |m| {
         let embed = m
             .embed
             .as_ref()
@@ -482,18 +488,9 @@ fn embeddings(slot: &Slot, body: &[u8]) -> Response {
         };
         let bytes = serde_json::to_vec(&reply)
             .map_err(|err| refuse(500, format!("encode embeddings: {err}"), None))?;
-        Ok(Response {
-            status: 200,
-            body: Body::Full {
-                content_type: "application/json",
-                bytes,
-            },
-        })
-    });
-    match built {
-        Ok(resp) => resp,
-        Err(refused) => refused.into(),
-    }
+        Ok(full("application/json", bytes))
+    })
+    .unwrap_or_else(Into::into)
 }
 
 tessera_engine::metric_registry!(pub(crate) API = "api");

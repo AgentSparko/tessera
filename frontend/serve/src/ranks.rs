@@ -121,31 +121,19 @@ impl Ranks {
 
     /// Applies `TESSERA_MENTAT*` defaults and checks flag combinations.
     pub(crate) fn apply_mentat(&mut self, env: &MentatEnv) -> Result<(), String> {
-        if self.mentat.addr.is_none() {
-            self.mentat.addr = env.addr.clone();
-        }
-        if self.mentat.group.is_none() {
-            self.mentat.group = env.group.clone();
-        }
-        if self.mentat.head.is_none() {
-            self.mentat.head = env.head.clone();
-        }
-        if self.mentat.ranks.is_none() {
-            self.mentat.ranks = env.ranks;
-        }
-        if self.mentat.shape.is_none()
+        let m = &mut self.mentat;
+        m.addr = m.addr.take().or_else(|| env.addr.clone());
+        m.group = m.group.take().or_else(|| env.group.clone());
+        m.head = m.head.take().or_else(|| env.head.clone());
+        (m.ranks, m.peer_port) = (m.ranks.or(env.ranks), m.peer_port.or(env.port));
+        m.join_timeout = m.join_timeout.or(env.timeout);
+        if m.shape.is_none()
             && let Some(raw) = env.shape.as_deref()
         {
-            self.mentat.shape = Some(
+            m.shape = Some(
                 ShapeMode::parse(raw)
                     .ok_or_else(|| format!("TESSERA_MENTAT_SHAPE={raw}: want mesh or ring"))?,
             );
-        }
-        if self.mentat.peer_port.is_none() {
-            self.mentat.peer_port = env.port;
-        }
-        if self.mentat.join_timeout.is_none() {
-            self.mentat.join_timeout = env.timeout;
         }
         self.validate_mentat()
     }
@@ -399,19 +387,11 @@ impl Ranks {
                 _ => None,
             })
             .map_or("auto", DType::name);
-        if auto {
-            eprintln!(
-                "rank 0: sums auto -> {} (wire {wire}, link {})",
-                chosen.name(),
-                link.describe()
-            );
-        } else {
-            eprintln!(
-                "rank 0: sums {} (wire {wire}, link {})",
-                chosen.name(),
-                link.describe()
-            );
-        }
+        let (how, link) = (if auto { "auto -> " } else { "" }, link.describe());
+        eprintln!(
+            "rank 0: sums {how}{} (wire {wire}, link {link})",
+            chosen.name()
+        );
     }
 
     /// The engine, over `links` if the rank joined peers.

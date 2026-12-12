@@ -416,23 +416,17 @@ pub(super) use impl_spec_batch;
 
 impl_spec_batch!(BatchDFlash<'_>);
 
-/// Runs `batch` on any rank. `on_live` applies live knobs.
-pub(crate) fn drive_batch<B: SpecBatch>(
+/// Runs `batch` on any rank.
+pub(crate) fn drive_batch(
     load: &Load,
-    batch: &mut B,
+    batch: &mut impl SpecBatch,
     served: Served,
-    tuner: Option<&Tuner>,
-    mut on_live: impl FnMut(&mut B, &Recipe),
 ) -> Result<(), String> {
     if load.options.ranks.follows() {
         load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
-    let mut jobs = served.queue(load);
-    while let Some(asked) = drive_tuned(batch, &mut jobs, tuner)? {
-        apply_live(tuner, &asked.recipe, || on_live(batch, &asked.recipe));
-    }
-    Ok(())
+    drive_tuned(batch, &mut served.queue(load), None).map(drop)
 }
 
 /// Steps `batch` until the queue closes or an apply waits.
@@ -727,9 +721,7 @@ pub(super) fn serve(
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    let mut jobs = served.queue(load);
-    let _ = serve_tuned(settings, &mut jobs, None, label, spec)?;
-    Ok(())
+    serve_tuned(settings, &mut served.queue(load), None, label, spec).map(drop)
 }
 
 /// As `serve`, until an apply waits. Gives its recipe.

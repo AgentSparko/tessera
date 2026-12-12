@@ -893,29 +893,21 @@ impl Tune for Tuner {
         let current = lock(&self.recipe).clone();
         let (recipe, lowers) = merged(&current, ask, self.chunk)?;
         let live = self.mode != ReloadMode::Full && only_live_spec(&current, &recipe);
-        if live {
-            let asked = Asked {
-                recipe,
-                ask: ask.to_vec(),
-                live: true,
-            };
-            lock(&self.reload).ask(asked)?;
-            self.asker.asked();
-            return Ok(json!({"applying": true, "live": true}));
-        }
-        if self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {
+        if !live && self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {
             return Err("boot-only spec knobs cannot reload: restart with the recipe".into());
         }
         // A recipe that does not lower never reaches the engine.
-        let lowered = self.lowered(&recipe, &lowers)?;
-        let asked = Asked {
-            recipe,
-            ask: ask.to_vec(),
-            live: false,
-        };
-        lock(&self.reload).ask(asked)?;
+        let lowered = (!live)
+            .then(|| self.lowered(&recipe, &lowers))
+            .transpose()?;
+        let ask = ask.to_vec();
+        lock(&self.reload).ask(Asked { recipe, ask, live })?;
         self.asker.asked();
-        Ok(json!({"applying": true, "live": false, "lowered": lowered}))
+        let mut out = json!({"applying": true, "live": live});
+        if let Some(lowered) = lowered {
+            out["lowered"] = lowered;
+        }
+        Ok(out)
     }
 }
 
@@ -924,34 +916,27 @@ fn spec_knob(spot: &str) -> Option<&str> {
     (kernel == "spec").then(|| rest.split_once(',').map_or(rest, |(n, _)| n))
 }
 
-fn is_live_entry(spot: &str) -> bool {
-    spec_knob(spot).is_some_and(tessera_engine::is_live_spec)
-}
-
-fn is_boot_spec_entry(spot: &str) -> bool {
-    spec_knob(spot).is_some_and(|n| !tessera_engine::is_live_spec(n))
+/// Whether `now` and `next` agree on the knobs `keep` picks.
+fn same_knobs(now: &Recipe, next: &Recipe, keep: impl Fn(&str) -> bool) -> bool {
+    let entries = |r: &Recipe| Vec::<(String, u64)>::from(r.shape.clone());
+    let (na, nb) = (entries(now), entries(next));
+    na.iter()
+        .filter(|e| keep(e.0.as_str()))
+        .eq(nb.iter().filter(|e| keep(e.0.as_str())))
 }
 
 /// Whether `now` and `next` differ on any non-live `spec` knob.
 fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
-    let keep = |e: &(String, u64)| is_boot_spec_entry(&e.0);
-    let (na, nb) = (
-        Vec::<(String, u64)>::from(now.shape.clone()),
-        Vec::<(String, u64)>::from(next.shape.clone()),
-    );
-    !na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
+    let boot = |s: &str| spec_knob(s).is_some_and(|n| !tessera_engine::is_live_spec(n));
+    !same_knobs(now, next, boot)
 }
 
 /// Whether `now` and `next` differ only on live `spec` knobs.
 pub(super) fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
     let (mut a, mut b) = (now.clone(), next.clone());
     (a.shape, b.shape) = (Knobs::default(), Knobs::default());
-    let keep = |e: &(String, u64)| !is_live_entry(&e.0);
-    let (na, nb) = (
-        Vec::<(String, u64)>::from(now.shape.clone()),
-        Vec::<(String, u64)>::from(next.shape.clone()),
-    );
-    a == b && na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
+    let live = |s: &str| spec_knob(s).is_some_and(tessera_engine::is_live_spec);
+    a == b && same_knobs(now, next, |s| !live(s))
 }
 
 /// Opens under `recipe`, else under `current`. Gives the one used.
