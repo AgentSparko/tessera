@@ -103,7 +103,6 @@ TESSERA_FN void rwy_gemm_16x16(
         rwy_f16 af = rwy_ld_frag<KA>(a[ar], swa, kk, lane);
         rwy_f16 bf = rwy_ld_frag<KB>(b[br], swb, kk, lane);
         acc = prim::mma_f16(acc, af, bf);
-        asm volatile("" ::: "memory");
     }
 }
 
@@ -114,14 +113,26 @@ TESSERA_FN void rwy_gemm_16x32(
     u32 l16 = lane & 15u;
     u32 ar = m0 + l16, br0 = n0 + l16, br1 = br0 + 16u;
     u32 swa = rwy_swiz<KA>(ar), swb0 = rwy_swiz<KB>(br0), swb1 = rwy_swiz<KB>(br1);
+    if constexpr (K_LEN == 32u) {
+        rwy_f16 af0 = rwy_ld_frag<KA>(a[ar], swa, 0u, lane);
+        rwy_f16 bf00 = rwy_ld_frag<KB>(b[br0], swb0, 0u, lane);
+        rwy_f16 bf01 = rwy_ld_frag<KB>(b[br1], swb1, 0u, lane);
+        rwy_f16 af1 = rwy_ld_frag<KA>(a[ar], swa, 16u, lane);
+        rwy_f16 bf10 = rwy_ld_frag<KB>(b[br0], swb0, 16u, lane);
+        rwy_f16 bf11 = rwy_ld_frag<KB>(b[br1], swb1, 16u, lane);
+        acc[0] = prim::mma_f16(acc[0], af0, bf00);
+        acc[1] = prim::mma_f16(acc[1], af0, bf01);
+        acc[0] = prim::mma_f16(acc[0], af1, bf10);
+        acc[1] = prim::mma_f16(acc[1], af1, bf11);
+    } else {
 #pragma nounroll
-    for (u32 kk = 0u; kk < K_LEN; kk += 16u) {
-        rwy_f16 af = rwy_ld_frag<KA>(a[ar], swa, kk, lane);
-        rwy_f16 bf0 = rwy_ld_frag<KB>(b[br0], swb0, kk, lane);
-        acc[0] = prim::mma_f16(acc[0], af, bf0);
-        rwy_f16 bf1 = rwy_ld_frag<KB>(b[br1], swb1, kk, lane);
-        acc[1] = prim::mma_f16(acc[1], af, bf1);
-        asm volatile("" ::: "memory");
+        for (u32 kk = 0u; kk < K_LEN; kk += 16u) {
+            rwy_f16 af = rwy_ld_frag<KA>(a[ar], swa, kk, lane);
+            rwy_f16 bf0 = rwy_ld_frag<KB>(b[br0], swb0, kk, lane);
+            rwy_f16 bf1 = rwy_ld_frag<KB>(b[br1], swb1, kk, lane);
+            acc[0] = prim::mma_f16(acc[0], af, bf0);
+            acc[1] = prim::mma_f16(acc[1], af, bf1);
+        }
     }
 }
 
@@ -139,12 +150,11 @@ TESSERA_FN void rwy_gemm_dual_16x32(
         rwy_f16 af1 = rwy_ld_frag<KA>(a1[ar], swa, kk, lane);
         rwy_f16 af2 = rwy_ld_frag<KA>(a2[ar], swa, kk, lane);
         rwy_f16 bf0 = rwy_ld_frag<KB>(b[br0], swb0, kk, lane);
+        rwy_f16 bf1 = rwy_ld_frag<KB>(b[br1], swb1, kk, lane);
         acc1[0] = prim::mma_f16(acc1[0], af1, bf0);
         acc2[0] = prim::mma_f16(acc2[0], af2, bf0);
-        rwy_f16 bf1 = rwy_ld_frag<KB>(b[br1], swb1, kk, lane);
         acc1[1] = prim::mma_f16(acc1[1], af1, bf1);
         acc2[1] = prim::mma_f16(acc2[1], af2, bf1);
-        asm volatile("" ::: "memory");
     }
 }
 
@@ -155,7 +165,6 @@ TESSERA_FN bool rwy_block_or(bool v, u32 warp, u32 lane, u32 wg[8]) {
     if (lane == 0u) wg[warp] = x;
     prim::lds_barrier();
     u32 m = (wg[0] | wg[1] | wg[2] | wg[3]) | (wg[4] | wg[5] | wg[6] | wg[7]);
-    prim::lds_barrier();
     return m != 0u;
 }
 
@@ -354,25 +363,31 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
         u32 cursor = sm.meta[7], cnt = 0u, action = 0u;
         bool fast_ok = false;
         if (cursor + 32u <= rows) {
-            bool ok = true;
-            if (tid < 32u) {
-                u32 idx = cursor + tid, sl = slots[idx], po = positions[idx];
-                u32 pprev = (tid == 0u) ? sm.meta[5] : positions[idx - 1u];
-                ok = (sl == s) && (po != pprev) && !(po == 0u && (sm.meta[4] != 0u || tid > 0u));
+            if (warp == 0u) {
+                u32 idx = cursor + lane, sl = slots[idx], po = positions[idx];
+                u32 prev_po = __shfl_up(po, 1);
+                u32 pprev = (lane == 0u) ? sm.meta[5] : prev_po;
+                u32 p31 = __shfl(po, 31);
+                bool ok = (sl == s) && (po != pprev) && !(po == 0u && (sm.meta[4] != 0u || lane > 0u));
+                u32 all_ok = (u32(__ballot(ok)) == 0xFFFFFFFFu) ? 1u : 0u;
+                if (all_ok) sm.row_idx[lane] = idx;
+                if (lane == 0u) {
+                    sm.wg_flag[0] = all_ok;
+                    if (all_ok) {
+                        sm.meta[2] = (sm.meta[4] == 0u) ? ((po == 0u) ? 2u : 1u) : 0u;
+                        sm.meta[4] = 1u;
+                        sm.meta[5] = p31;
+                        sm.meta[6] = cursor + 31u;
+                        sm.meta[7] = cursor + 32u;
+                    }
+                }
             }
-            fast_ok = !rwy_block_or(!ok, warp, lane, sm.wg_flag);
+            prim::lds_barrier();
+            fast_ok = (sm.wg_flag[0] != 0u);
         }
         if (fast_ok) {
-            if (tid < 32u) sm.row_idx[tid] = cursor + tid;
             cnt = 32u;
-            if (sm.meta[4] == 0u) action = (positions[cursor] == 0u) ? 2u : 1u;
-            prim::lds_barrier();
-            if (tid == 0u) {
-                sm.meta[4] = 1u;
-                sm.meta[5] = positions[cursor + 31u];
-                sm.meta[6] = cursor + 31u;
-                sm.meta[7] = cursor + 32u;
-            }
+            action = sm.meta[2];
         } else {
             if (tid == 0u) {
                 u32 c = 0u, cur = cursor, act = 0u, l_loaded = sm.meta[4];
@@ -427,6 +442,7 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
                 sm.meta[6] = pr;
                 sm.meta[7] = sm.meta[1];
             }
+            prim::lds_barrier();
         }
 
         if (action == 2u) {
@@ -451,7 +467,6 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
                 }
             }
         }
-        prim::lds_barrier();
 
         // Load K, Q, V^T, decay, and rate overlapped.
         u32 ptid = rwy_pin(tid);
