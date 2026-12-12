@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.7.3](https://github.com/kindlingai/tessera/compare/v0.7.2...v0.7.3) (2026-12-12)
+
+
+### Features
+
+* **cuda-rocm-trellis:** run mul1_f16 K5 and K6 MoE on CUDA ([#3067](https://github.com/kindlingai/tessera/issues/3067)) ([44b71bd](https://github.com/kindlingai/tessera/commit/44b71bd5f105f6e98b424d4f4a3a2e7de51021d0))
+* **models,bundle:** serve Ling-3.2-Flash MTP layer as a headless drafter ([#3100](https://github.com/kindlingai/tessera/issues/3100)) ([2ede287](https://github.com/kindlingai/tessera/commit/2ede287af28afc13bf15277c5ad58c51a56ff639))
+* **recipe,serve:** add [draft.lower], --draft-shape, and bundled spec defaults ([#3098](https://github.com/kindlingai/tessera/issues/3098)) ([b3d8ba5](https://github.com/kindlingai/tessera/commit/b3d8ba5ac95f1c07831df0444b915cdbb24dff9c))
+* **serve:** allow target retune under --draft on /tune/apply ([#3090](https://github.com/kindlingai/tessera/issues/3090)) ([13398f4](https://github.com/kindlingai/tessera/commit/13398f4c6e104d5bd02b10be10ff9cf086be2bf4))
+* **serve:** read API keys from mounted files ([#3095](https://github.com/kindlingai/tessera/issues/3095)) ([c028b76](https://github.com/kindlingai/tessera/commit/c028b76fd4071cdb546b06522f9c17ff23d61138))
+* **speculate,serve:** add speculative timing/skip/tree metrics and multi-prompt /tune/measure ([#3093](https://github.com/kindlingai/tessera/issues/3093)) ([b8a7452](https://github.com/kindlingai/tessera/commit/b8a7452f5bf518ac8a976350281ac1e98d3a27f3))
+
+
+### Bug Fixes
+
+* **serve:** check recipe memory before downloading weights ([#3109](https://github.com/kindlingai/tessera/issues/3109)) ([82bcf62](https://github.com/kindlingai/tessera/commit/82bcf621c76031452823f5c19daa9347bdfb141e))
+
+
+### Performance
+
+* **cuda-kernels:** disable mhc_post_rms for rows&lt;=1024 on sm_120 ([#3108](https://github.com/kindlingai/tessera/issues/3108)) ([90c5db4](https://github.com/kindlingai/tessera/commit/90c5db4536aa50e7148b9d175279227b2a20fcc2))
+* **cuda-kernels:** fuse 4-stream mHC post-mix + RMSNorm + 24-col proj ([#3088](https://github.com/kindlingai/tessera/issues/3088)) ([d9477ed](https://github.com/kindlingai/tessera/commit/d9477eda274d0ff819334c839faf92d34f38acd6))
+* **cuda-trellis:** add WG2 BM=128 MXFP8 MoE prefill and BF16 direct atomic down_acc=2 ([#3091](https://github.com/kindlingai/tessera/issues/3091)) ([2f56e4b](https://github.com/kindlingai/tessera/commit/2f56e4bbd0acb4a452af450ae56b212691953215))
+* **engine,run-device:** support BF16 logits and no-top-output verify in DeviceSampler ([#3105](https://github.com/kindlingai/tessera/issues/3105)) ([bb8c93e](https://github.com/kindlingai/tessera/commit/bb8c93e10a9e39d02a0c414cc6fc04c774cd2ad4))
+* **metal-attention:** KDA chunk-16 recurrence and Metal 4 NoPE-512 BK=32 prefill ([#3106](https://github.com/kindlingai/tessera/issues/3106)) ([be24bce](https://github.com/kindlingai/tessera/commit/be24bce1e5dfa7cf22fada40fea690a548388f14))
+* **metal-linear:** 8-sg Metal 4 trellis prefill, TG mul1 LUT, and ALU4/mul1_f16 decode ([#3101](https://github.com/kindlingai/tessera/issues/3101)) ([6910bec](https://github.com/kindlingai/tessera/commit/6910bec029406574e67a21537430b957b8c8481b))
+* **metal-linear:** Metal 4 mm_tx16/8-sg/E4M3 LUT/split-K and small-N mxfp8 split-K ([#3103](https://github.com/kindlingai/tessera/issues/3103)) ([e6d3987](https://github.com/kindlingai/tessera/commit/e6d39879f496af5cec079a5f87d047a8c34d4c82))
+
 ## [0.7.2](https://github.com/kindlingai/tessera/compare/v0.7.1...v0.7.2) (2026-12-12)
 
 
