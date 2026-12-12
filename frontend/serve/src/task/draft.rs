@@ -16,8 +16,8 @@ use tessera_engine::comm::Transport;
 use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, CostModel, Drafter, Engine, Graph, ModeTokens, Place, PleConfig, PleStore, Recipe,
-    Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
+    BatchDFlash, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Place, PleConfig, PleStore,
+    Recipe, Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
 };
 use tessera_tasks::{Generate, Job, Steer};
 
@@ -88,6 +88,7 @@ pub(super) fn open_target(
     links: Option<Links>,
     target: Bundle,
     settings: &Settings,
+    spec_defaults: &Knobs,
     (verify, held, peak): (usize, u64, impl FnOnce(Option<usize>) -> u64),
 ) -> Result<(Engine, Bundle, Recipe), String> {
     let (o, target) = (load.options, repack_target(load, target)?);
@@ -101,8 +102,9 @@ pub(super) fn open_target(
         held,
         peak,
     );
-    if !d.is_empty() {
-        recipe.shape = d.then(&recipe.shape);
+    let base = spec_defaults.then(&d);
+    if !base.is_empty() {
+        recipe.shape = tessera_engine::layer_knobs(&base, &recipe.shape);
     }
     let parts = (&target.graph, &target.weights, target.ple.as_ref());
     let engine = open_engine(o, links, parts, &recipe, settings)?;
@@ -331,9 +333,20 @@ pub(super) fn open_drafter(
     pair: &DFlash,
     settings: &Settings,
 ) -> Result<Drafter, String> {
-    let base = Recipe {
-        sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
-        ..Recipe::default()
+    let base = match &o.draft_lower {
+        Some(dl) => {
+            let mut r = dl.clone();
+            if r.sums == Default::default()
+                && let Some(lower) = &o.lower
+            {
+                r.sums = lower.sums.clone();
+            }
+            r
+        }
+        None => Recipe {
+            sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
+            ..Recipe::default()
+        },
     };
     let recipe = super::generate::draft_recipe(o, pair.pins.clone(), base);
     phase(&o.progress, "dflash", |progress| {
@@ -523,7 +536,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if tree_budget > 1 {
         config.enable_tree_verify();
     }
-    let (mut drafter, target, block, draft_k) = {
+    let (mut drafter, target, block, draft_k, spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read model", |_| {
             tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
@@ -532,12 +545,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let mut d = open_drafter(o, draft_links, &pair, &settings)?;
         d.set_dedicated_sum(dedicated_sum);
         let max_k = d.max_draft_k(o.slots > 1);
-        (d, pair.target, pair.block, max_k)
+        (d, pair.target, pair.block, max_k, pair.spec_defaults)
     };
     tessera_engine::trim_heap();
     let v = (o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1)).max(tree_budget);
     let res = (v, drafter.held_bytes(), |p| drafter.peak_bytes(p));
-    let (mut engine, mut target, recipe) = open_target(load, target_links, target, &settings, res)?;
+    let (mut engine, mut target, recipe) =
+        open_target(load, target_links, target, &settings, &spec_defaults, res)?;
     target.weights = Weights::Held(Vec::new());
     tessera_engine::trim_heap();
     let (sec, dev, slt) = (start.elapsed().as_secs_f64(), engine.device(), o.slots);

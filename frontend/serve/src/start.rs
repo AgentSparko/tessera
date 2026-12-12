@@ -24,7 +24,7 @@ use tessera_tasks::loopguard::Spec as LoopGuard;
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--api-key-file <path>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -50,6 +50,8 @@ pub struct Options {
     pub dtypes: Vec<tessera_engine::Dtype>,
     /// Kernel shape values, after the recipe's.
     pub shapes: tessera_engine::Knobs,
+    /// Drafter kernel shape values, after `[draft.lower]`.
+    pub draft_shapes: tessera_engine::Knobs,
     /// Repeatable `--overlay` / `--lora` specs, or `off`/`none`.
     pub overlays: Vec<String>,
     /// Optional shared paged KV row pool across all slots.
@@ -106,6 +108,8 @@ pub struct Options {
     pub module: Option<Arc<Module>>,
     /// Lowering choices. Empty pins take the model's own.
     pub lower: Option<Recipe>,
+    /// Drafter lowering choices from `[draft.lower]`. `None` inherits target defaults.
+    pub draft_lower: Option<Recipe>,
     /// The kept form `lower` names. `None` takes the model's own.
     pub lower_kept: Option<&'static dyn tessera_engine::form::Load>,
     /// Weight-name rules, ahead of `TESSERA_NAMES`.
@@ -140,6 +144,7 @@ impl Default for Options {
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
+            draft_shapes: Default::default(),
             overlays: Vec::new(),
             kv_cache_tokens: None,
             kv_stores: Vec::new(),
@@ -169,6 +174,7 @@ impl Default for Options {
             cors_origin: None,
             module: None,
             lower: None,
+            draft_lower: None,
             lower_kept: None,
             names: None,
             ranks: Default::default(),
@@ -191,6 +197,29 @@ impl Options {
             let _ = knobs.set("batch:rows", rows as u64);
         }
         knobs
+    }
+
+    /// Drafter shape values: `[draft.lower.shape]` when set, else target's, then `--draft-shape`.
+    pub fn draft_knobs(&self) -> tessera_engine::Knobs {
+        let base = match &self.draft_lower {
+            Some(dl) => dl.shape.clone(),
+            None => self.knobs(),
+        };
+        base.then(&self.draft_shapes)
+    }
+
+    /// Drafter dtype rules: `[draft.lower.dtype]` when set, else target's and `--dtype`.
+    pub fn draft_dtypes(&self) -> Vec<tessera_engine::Dtype> {
+        match &self.draft_lower {
+            Some(dl) => dl.dtype.clone(),
+            None => self
+                .lower
+                .iter()
+                .flat_map(|r| r.dtype.iter())
+                .chain(&self.dtypes)
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Lowering choices from recipe, flags and model `pins`.
@@ -252,6 +281,13 @@ impl Options {
                 self.head_dtype = Some(form_name(&value, ok)?)
             }
             "--shape" => self.shapes.parse(&value).ok()?,
+            "--draft-shape" => {
+                let (kernel, _, _) = tessera_engine::Knobs::split_flag(&value).ok()?;
+                if kernel == "spec" {
+                    return None;
+                }
+                self.draft_shapes.parse(&value).ok()?;
+            }
             "--dtype" => self.dtypes.push(tessera_engine::Dtype::parse(&value).ok()?),
             "--overlay" => {
                 let mut trial = self.overlays.clone();

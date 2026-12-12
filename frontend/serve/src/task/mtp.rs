@@ -48,7 +48,14 @@ pub(super) fn draft_recipe(
     config: &Option<String>,
     share_kept: bool,
 ) -> Recipe {
-    let mut r = o.lower.clone().unwrap_or_default();
+    let mut r = match &o.draft_lower {
+        Some(dl) => dl.clone(),
+        None => {
+            let mut r = o.lower.clone().unwrap_or_default();
+            r.pins = Pins::default();
+            r
+        }
+    };
     if share_kept && let Some(tokens) = o.kv_cache_tokens {
         r.share_kept(tokens);
     }
@@ -177,7 +184,8 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
         drafter.peak_bytes(p)
     });
-    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, s, res)?;
+    let (mut engine, target, recipe) =
+        open_target(load, target_links, pair.target, s, &Knobs::default(), res)?;
     let (secs, dev, dk, slots) = (
         b.start.elapsed().as_secs_f64(),
         engine.device(),
@@ -330,7 +338,9 @@ fn serve_mtp(
         let open = |r: &Recipe| {
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
             let mut engine = open_engine(o, None, parts, r, settings)?;
-            let mut drafter = open_mtp(o, None, kept.layer, settings, Some(&r.shape))?;
+            let draft_shape =
+                (o.draft_lower.is_none() && o.draft_shapes.is_empty()).then_some(&r.shape);
+            let mut drafter = open_mtp(o, None, kept.layer, settings, draft_shape)?;
             if engine.with_host_kv(&mut saved, |e| attach_kv(o, settings, e))? && o.slots > 1 {
                 attach_mtp_kv(o, settings, &engine, &mut drafter)?;
             }
@@ -424,7 +434,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         drafter.held_bytes(),
         |pre| drafter.peak_bytes(depth, pre),
     );
-    let (mut engine, mut target, recipe) = open_target(load, target_links, target, &settings, res)?;
+    let (mut engine, mut target, recipe) = open_target(
+        load,
+        target_links,
+        target,
+        &settings,
+        &Knobs::default(),
+        res,
+    )?;
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
     }
@@ -496,7 +513,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
-    let (mut drafter, dflash_block, mut taps) = {
+    let (mut drafter, dflash_block, mut taps, spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read dflash", |_| {
             tessera_bundle::dflash::load(p, (at_batch, b.steps), &b.rules, &config, b.manifest)
@@ -506,7 +523,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
             config.set_target_vocab(vocab);
         }
         let d = open_drafter(o, dflash_links, &pair, &settings)?;
-        (d, pair.block, pair.taps)
+        (d, pair.block, pair.taps, pair.spec_defaults)
     };
     let (mut mtp, mtp_layer) = {
         let pair = phase(&o.progress, "read mtp", |_| {
@@ -538,8 +555,14 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
             .peak_bytes(cap.map(|c| c.max(v)))
             .saturating_add(mtp.peak_bytes(max_k, cap))
     };
-    let (mut engine, target, recipe) =
-        open_target(load, target_links, combined, &settings, (v, held, peak))?;
+    let (mut engine, target, recipe) = open_target(
+        load,
+        target_links,
+        combined,
+        &settings,
+        &spec_defaults,
+        (v, held, peak),
+    )?;
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
     }

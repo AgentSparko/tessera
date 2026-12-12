@@ -56,6 +56,8 @@ pub enum Error {
     Kindling(String),
     #[error("recipe profile: {0}")]
     Profile(String),
+    #[error("recipe draft: {0}")]
+    Draft(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
@@ -78,6 +80,14 @@ pub struct Weights {
     pub width: Option<u32>,
 }
 
+/// Drafter-specific lowering overrides under `[draft]`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    /// Drafter lowering choices. `None` inherits target defaults.
+    pub lower: Option<tessera_engine::Recipe>,
+}
+
 /// One `recipe.toml`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +100,8 @@ pub struct Recipe {
     pub names: Option<PathBuf>,
     /// Lowering choices. `None` keeps the model's own.
     pub lower: Option<tessera_engine::Recipe>,
+    /// Drafter-specific lowering choices under `[draft.lower]`.
+    pub draft: Option<Draft>,
     /// A wasm module of lowering rules, relative to the recipe.
     pub module: Option<PathBuf>,
     /// A step script, relative to the recipe.
@@ -138,6 +150,7 @@ impl Recipe {
         let table: toml::Table = toml::from_str(text).map_err(bad)?;
         let pins = table.get("lower").and_then(|l| l.get("pins"));
         recipe.names_kept = pins.is_some_and(|p| p.get("kept").is_some());
+        check_draft_lower(recipe.draft.as_ref().and_then(|d| d.lower.as_ref()))?;
         recipe.dir = path.parent().unwrap_or(path).to_path_buf();
         Ok(recipe)
     }
@@ -291,6 +304,21 @@ impl Recipe {
         }
         flags
     }
+}
+
+/// Rejects `spec:*` knobs under `[draft.lower]`.
+pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Result<(), Error> {
+    let Some(lower) = lower else {
+        return Ok(());
+    };
+    for (spot, _) in Vec::<(String, u64)>::from(lower.shape.clone()) {
+        if spot.starts_with("spec:") {
+            return Err(Error::Draft(format!(
+                "[draft.lower] cannot set `{spot}`: put spec:* knobs in [lower]"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Tags an IO failure with its path.

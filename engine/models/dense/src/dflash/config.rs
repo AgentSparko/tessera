@@ -291,6 +291,8 @@ pub struct Config {
     pub kfly_ad_norm_up: bool,
     /// Optional target vocabulary file override paired with this drafter.
     pub target_vocab: Option<TargetVocab>,
+    /// Optional bundled default `spec:*` knobs from `dflash_config.knobs`.
+    pub knobs: Vec<String>,
 }
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
@@ -555,6 +557,7 @@ impl Config {
         let embed_norm: bool = k.or(&["dflash_config.embed_norm"], false);
         let kfly_ad_norm_up: bool = k.or(&["dflash_config.kfly_adapter_norm_up"], false);
         let target_vocab = TargetVocab::read(k);
+        let knobs: Vec<String> = k.or(&["dflash_config.knobs"], Vec::new());
         let quant = match k
             .or::<Option<String>>(&["dflash_config.quant"], None)
             .as_deref()
@@ -602,6 +605,7 @@ impl Config {
             kfly_tap_ffn: None,
             kfly_ad_norm_up,
             target_vocab,
+            knobs,
         }
     }
 

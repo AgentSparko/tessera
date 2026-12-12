@@ -6,7 +6,7 @@ use tessera_engine_settings::FAST_MAX_ROWS;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments};
 use tessera_graph::{DimName, Graph, Role};
 use tessera_lower::module::Target;
-use tessera_lower::{Cache, Device, Plan, Wants, WeightShare};
+use tessera_lower::{Cache, Device, Dtype, Knobs, Pins, Plan, Recipe, Wants, WeightShare};
 use tessera_run::{Run, sizer};
 
 /// Staging knobs for a target alongside a drafter.
@@ -37,6 +37,167 @@ pub fn draft_knobs(
         }
     }
     defaults
+}
+
+/// Applies any `--kv-dtype` override to `pins`.
+fn kv_pin(kv_dtype: Option<&str>, pins: Pins) -> Pins {
+    match kv_dtype {
+        Some("native") => pins.native_kept(),
+        Some(name) => match tessera_lower::form::named(name) {
+            Some(form) => pins.kept(form),
+            None => pins,
+        },
+        None => pins,
+    }
+}
+
+/// Default host RAM cap for index-tier spilling (64 GiB).
+pub const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
+
+/// Layers `over` onto `base`, dropping redundant entries.
+pub fn layer_knobs(base: &Knobs, over: &Knobs) -> Knobs {
+    let mut out = Knobs::default();
+    for (spot, val) in Vec::<(String, u64)>::from(base.then(over)) {
+        // Inputs are already validated `Knobs`. `set` only normalizes duplicates.
+        let _ = out.set(&spot, val);
+    }
+    out
+}
+
+/// Parses hardware-independent live `spec:*` defaults for a drafter bundle.
+pub fn parse_spec_defaults(raw: &[String]) -> Result<Knobs, String> {
+    let mut out = Knobs::default();
+    for entry in raw {
+        if entry.contains(',') {
+            return Err(format!(
+                "dflash_config.knobs cannot scope chip or rows: {entry}"
+            ));
+        }
+        let (kernel, name, _) = Knobs::split_flag(entry)?;
+        if kernel != "spec" || !crate::is_live_spec(name) {
+            return Err(format!(
+                "dflash_config.knobs only accepts live spec:* knobs: {entry}"
+            ));
+        }
+        out.parse(entry)?;
+    }
+    Ok(out)
+}
+
+/// Builds a drafter recipe without clobbering `[draft.lower]`.
+pub fn draft_recipe(
+    mut base: Recipe,
+    pins: Pins,
+    kv_dtype: Option<&str>,
+    dtypes: &[Dtype],
+    shape: Knobs,
+) -> Recipe {
+    let explicit_pins = base.pins != Pins::default();
+    let keep = pins.kept.name() == "bf16" && !explicit_pins;
+    let src = if !explicit_pins {
+        pins
+    } else if base.pins.weights.name() == "f32" && base.pins.named.is_empty() {
+        pins.override_floats(base.pins)
+    } else {
+        base.pins
+    };
+    base.pins = match kv_dtype {
+        Some("fp8" | "int4" | "nvfp4") if src.kept.name() == "bf16" => src,
+        Some("int4" | "nvfp4") => src.kept(tessera_lower::form::FP8_FORM),
+        _ => kv_pin(kv_dtype, src),
+    }
+    .default_native();
+    base.dtype = dtypes.to_vec();
+    base.shape = shape;
+    base.settle();
+    if keep {
+        crate::keep_bf16_kept(&mut base);
+    }
+    base
+}
+
+/// Builds the target lowering recipe from options and pins.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_recipe(
+    lower: Option<&Recipe>,
+    pins: Option<Pins>,
+    lower_kept: Option<&'static dyn tessera_lower::form::Load>,
+    kv_dtype: Option<&str>,
+    kv_cache_tokens: Option<usize>,
+    require_favored: bool,
+    dtypes: &[Dtype],
+    shape: Knobs,
+) -> Recipe {
+    let mut recipe = lower.cloned().unwrap_or_default();
+    let base = pins.unwrap_or_else(|| Pins::all(tessera_lower::form::BF16_FORM));
+    if recipe.pins == Pins::default() {
+        recipe.pins = base;
+    } else if recipe.pins.weights.name() == "f32" && recipe.pins.named.is_empty() {
+        // Keep checkpoint weight forms when recipe overrides float pins.
+        recipe.pins = base.override_floats(recipe.pins);
+    } else {
+        for (pat, form) in base.named {
+            if pat.contains("overlay") {
+                recipe.pins = recipe.pins.pin(&pat, form);
+            }
+        }
+    }
+    if let Some(form) = lower_kept {
+        recipe.pins = recipe.pins.kept(form);
+    }
+    recipe.pins = kv_pin(kv_dtype, recipe.pins.default_native());
+    if let Some(tokens) = kv_cache_tokens {
+        recipe.share_kept(tokens);
+    }
+    if require_favored {
+        recipe.require_favored = true;
+    }
+    let filed = lower.iter().flat_map(|r| r.dtype.iter());
+    recipe.dtype = filed.chain(dtypes).cloned().collect();
+    recipe.shape = shape;
+    recipe.settle();
+    recipe
+}
+
+/// Splits KV and index VRAM using graph row widths.
+pub fn host_tier_split(
+    settings: &crate::Settings,
+    graph: &Graph,
+    recipe: &mut Recipe,
+    (slots, max_model_len, tokens, max_batch_rows): (usize, usize, usize, Option<usize>),
+    explicit_ram: Option<u64>,
+) {
+    let full = slots.saturating_mul(max_model_len);
+    if full <= tokens || crate::graph_stateful(graph) {
+        return;
+    }
+    let (kv_w, idx_w) = crate::kept_row_widths(graph);
+    if kv_w == 0 || idx_w == 0 {
+        return;
+    }
+    let total_w = kv_w.saturating_add(idx_w);
+    let budget_w = tokens.saturating_mul(total_w);
+    let min_kv = match explicit_ram {
+        Some(_) => max_batch_rows
+            .unwrap_or(4096)
+            .saturating_mul(8)
+            .max(slots.saturating_mul(512))
+            .max(16_384)
+            .min(tokens / 2)
+            .max(256),
+        None => (tokens / 2).max(256),
+    };
+    let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
+    let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
+    let native_bf16 = sizer::platform(settings).lower().native_bf16();
+    let row_bytes = recipe.pins.estimated_kept(native_bf16).bytes(kv_w).max(1) as u64;
+    let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;
+    let cap = full.min(vram_cap).min(ram_cap).max(max_model_len).min(full);
+    if cap <= tokens {
+        return;
+    }
+    let kv_vram = budget_w.saturating_sub(cap.saturating_mul(idx_w)) / kv_w;
+    recipe.share_index(kv_vram.max(min_kv).min(tokens), cap);
 }
 
 /// Prefill/verify row bounds and reserve bytes for staging admission.

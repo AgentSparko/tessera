@@ -82,6 +82,17 @@ fn names_kept_f32() {
     assert!(nat.kept().is_none() && nat.lower.unwrap().pins.is_native_kept());
 }
 
+#[test]
+fn draft_lower_checks() {
+    let ok = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\ncompute=\"bf16\"\nshape=[[\"p2p_sum:threads\",256]]\n";
+    let r = Recipe::parse(ok, Path::new("/r/r.toml")).unwrap();
+    let dl = r.draft.as_ref().and_then(|d| d.lower.as_ref()).unwrap();
+    assert!(dl.compute == Compute::Bf16 && dl.shape.get("p2p_sum", "threads") == Some(256));
+    let bad = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
+    let err = Recipe::parse(bad, Path::new("/r/r.toml")).unwrap_err();
+    assert!(matches!(err, Error::Draft(_)) && err.to_string().contains("spec:suffix_max"));
+}
+
 /// tessera-small's `model_config.json`.
 const SMALL: &str = r#"{"vocab_size": 512, "grid_size": 16, "dim": 512, "n_heads": 8,
   "depth_in": 2, "depth_core": 8, "depth_out": 2, "patch": 2, "mlp_ratio": 3.0,

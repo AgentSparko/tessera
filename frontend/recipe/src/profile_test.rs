@@ -208,3 +208,26 @@ fn filter_bounds() {
             .any(|m| m.starts_with("min_vram_gib:"))
     );
 }
+
+#[test]
+fn profile_draft_lower() {
+    let p = Path::new("/r/r.toml");
+    let text = "name=\"m\"\n[weights]\npath=\"w\"\n[draft.lower]\ncompute=\"bf16\"\n\
+        [profile.fast.draft.lower]\nfavor=\"flash\"\nshape=[[\"p2p_sum:threads\",256]]\n\
+        [profile.bad.draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
+    let base = Recipe::parse(text, p).unwrap();
+    let fast = base.apply_profile("fast").unwrap();
+    let reparsed = Recipe::parse(&fast.effective_toml().unwrap(), p).unwrap();
+    fn get(r: &Recipe) -> Option<&tessera_engine::Recipe> {
+        r.draft.as_ref().and_then(|d| d.lower.as_ref())
+    }
+    for r in [&fast, &reparsed] {
+        let dl = get(r).unwrap();
+        assert!(dl.compute == Compute::Bf16 && dl.favor.as_deref() == Some("flash"));
+        assert_eq!(dl.shape.get("p2p_sum", "threads"), Some(256));
+    }
+    assert!(matches!(base.apply_profile("bad"), Err(Error::Draft(_))));
+    let empty = Recipe::parse("name=\"m\"\n[weights]\npath=\"w\"\n[draft.lower]\n", p).unwrap();
+    let round = Recipe::parse(&empty.effective_toml().unwrap(), p).unwrap();
+    assert!(get(&round).is_some());
+}

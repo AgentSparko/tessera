@@ -78,6 +78,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -417,6 +421,10 @@
         },
         {
           "flag": "--shape",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
           "takes": true
         },
         {
@@ -826,6 +834,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -1187,6 +1199,10 @@
         },
         {
           "flag": "--shape",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
           "takes": true
         },
         {
@@ -1569,6 +1585,10 @@
         },
         {
           "flag": "--shape",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
           "takes": true
         },
         {

@@ -487,6 +487,7 @@ impl Source {
             }
             options.name = Some(r.name.clone());
             options.lower = r.lower.clone();
+            options.draft_lower = r.draft.as_ref().and_then(|d| d.lower.clone());
             options.lower_kept = r.kept();
             options.names = r.names();
             options.config = tessera_bundle::Overrides::new(r.overrides());

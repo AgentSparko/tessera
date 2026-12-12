@@ -732,3 +732,95 @@ fn audio_codecs_registered() {
         assert!(tessera_engine::codec::audio::find(kind).is_some(), "{kind}");
     }
 }
+
+#[test]
+fn host_tier_ratio() {
+    use tessera_engine::{Backend, Pick};
+    let mut cfg = mla::Config::glm53_small();
+    (cfg.stack.layers, cfg.dense_layers) = (8, 1);
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 4096);
+    cfg.index.as_mut().unwrap().every = 4;
+    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let (kv_w, idx_w) = tessera_engine::kept_row_widths(&g);
+    let want_kv = 8 * (cfg.latent + cfg.rope) as usize;
+    let want_idx = (g.kept.len() - 8) * cfg.index.as_ref().unwrap().dim as usize;
+    assert_eq!((kv_w, idx_w), (want_kv, want_idx));
+    let _session = tessera_engine::check::start("sm_120").unwrap();
+    let cuda = Settings {
+        backend: Pick::Gpu(Backend::Cuda),
+        ..Settings::default()
+    };
+    let mut recipe = Recipe::default();
+    tessera_engine::host_tier_split(&cuda, &g, &mut recipe, (4, 262_144, 262_144, None), None);
+    let (kv_vram, cap) = recipe.index_rows.expect("host tier split set");
+    assert_eq!(cap, 1_048_576);
+    assert_eq!(kv_vram, (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w);
+    assert!(kv_vram >= 131_072);
+    let fp8 = tessera_engine::form::named("fp8").unwrap();
+    let mut r_big = Recipe::default();
+    r_big.pins = r_big.pins.kept(fp8);
+    tessera_engine::host_tier_split(
+        &cuda,
+        &g,
+        &mut r_big,
+        (32, 262_144, 262_144, Some(2048)),
+        Some(500u64 << 30),
+    );
+    let (kv_b, cap_b) = r_big.index_rows.expect("explicit ram split");
+    assert_eq!(cap_b, (262_144 * (kv_w + idx_w) - 16_384 * kv_w) / idx_w);
+    assert_eq!(kv_b, 16_384);
+    let small_mb = (500_000 * kv_w).div_ceil(1 << 20) as u64;
+    let mut r_small = Recipe::default();
+    r_small.pins = r_small.pins.kept(fp8);
+    tessera_engine::host_tier_split(
+        &cuda,
+        &g,
+        &mut r_small,
+        (32, 262_144, 262_144, Some(2048)),
+        Some(small_mb << 20),
+    );
+    let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
+    assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
+    let mut hcfg = tessera_models::hy4::Config::hy4_small_sparse();
+    (hcfg.stack.max_seqs, hcfg.stack.max_context) = (4, 4096);
+    let hg = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&hcfg);
+    let mut r_hy4 = Recipe::default();
+    tessera_engine::host_tier_split(
+        &cuda,
+        &hg,
+        &mut r_hy4,
+        (32, 262_144, 262_144, Some(2048)),
+        Some(small_mb << 20),
+    );
+    assert!(tessera_engine::graph_stateful(&hg) && r_hy4.index_rows.is_none());
+}
+
+#[test]
+fn draft_knob_helpers() {
+    use tessera_engine::Knobs;
+    // Duplicate entries drop cleanly so TryFrom/JSON round-trip succeeds.
+    let (mut a, mut b) = (Knobs::default(), Knobs::default());
+    a.set("spec:suffix_max", 8).unwrap();
+    b.set("spec:suffix_max", 8).unwrap();
+    let merged = tessera_engine::layer_knobs(&a, &b);
+    let pairs: Vec<(String, u64)> = merged.into();
+    assert_eq!(
+        Knobs::try_from(pairs).unwrap().get("spec", "suffix_max"),
+        Some(8)
+    );
+    let f = tessera_engine::parse_spec_defaults;
+    let ok = f(&["spec:skip_min=8".into(), "spec:suffix_max=8".into()]).unwrap();
+    assert_eq!(
+        (ok.get("spec", "skip_min"), ok.get("spec", "suffix_max")),
+        (Some(8), Some(8))
+    );
+    for bad in [
+        "attn_res:warps=4",
+        "spec:tree_budget=16",
+        "spec:skip_min=8,chip=sm_120",
+        "spec:skip_min=8,rows=1..4",
+        "spec:no_such_knob=1",
+    ] {
+        assert!(f(&[bad.into()]).is_err(), "{bad}");
+    }
+}
