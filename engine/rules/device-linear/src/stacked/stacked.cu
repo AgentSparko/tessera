@@ -337,7 +337,7 @@ TESSERA_FN u32 st_i8_sbf2(u32 w, u32 s2) {
 TESSERA_FN uint4 st_ld_x8(const u16* xb, u32 r, u32 rows, u32 x_rs, u32 k0, u32 xc, bool x_al16, u64 xpol) {
     if (r >= rows) return make_uint4(0u, 0u, 0u, 0u);
     const u16* p = xb + u64(r) * x_rs + k0 + (xc << 3u);
-    if (x_al16) return fg_ld_evict4(p, xpol);
+    if (x_al16) return matmul::ld_evict4(p, xpol);
     uint2 lo = *reinterpret_cast<const uint2*>(p), hi = *reinterpret_cast<const uint2*>(p + 4u);
     return make_uint4(lo.x, lo.y, hi.x, hi.y);
 }

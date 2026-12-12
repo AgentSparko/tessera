@@ -356,7 +356,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     order = Order::PerConfig,
     source = self.kind.source(
         [self.min_blocks, self.evict],
-        [self.x_bf16, self.y_bf16, self.o_bf16],
+        [self.x_bf16 || self.x_pairs, self.y_bf16, self.o_bf16],
         [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form)],
         self.mode,
         self.rms_eps,
@@ -371,7 +371,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.evict, self.kind,
         self.form.name(),
-        (self.x_bf16, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
+        (self.x_bf16, self.x_pairs, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -390,6 +390,8 @@ struct FastMm {
     o_bf16: bool,
     w8a16: bool,
     form: &'static dyn Stored,
+    /// Input 0 holds BF16 pairs in an f32 scratch buffer.
+    x_pairs: bool,
 }
 
 fn is_f16(form: &dyn Stored) -> bool {
@@ -423,7 +425,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
     let w_f16 = is_f16(k.form);
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
-    let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
+    let x_bytes = (if k.x_bf16 || k.x_pairs { 2 } else { 4 } * k.m * k.k) as f64;
     let (xt, xc) = match k.kind {
         Bf16Tall | Bf16TallSplit => (64, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
         Bf16Wide | Bf16Big => (128, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
@@ -529,6 +531,8 @@ pub(super) struct MmSite {
     pub(super) x_mx8: bool,
     pub(super) w8a16: bool,
     pub(super) form: &'static dyn Stored,
+    /// Convert f32 input to BF16 once before an MXINT8 tile.
+    pub(super) x_pairs: bool,
 }
 
 impl MmDims for MmSite {
@@ -597,17 +601,27 @@ impl MmSite {
             o_bf16: direct && epi.o_bf16,
             w8a16: self.w8a16,
             form: self.form,
+            x_pairs: self.x_pairs,
         };
+        let len = self.m * self.k;
+        let mut out: Vec<Draft> = match self.x_pairs {
+            true => vec![Draft::new(mx8::XBf16 { len }, [self.x], len / 2)],
+            false => Vec::new(),
+        };
+        let x = out.first().map_or(Read::Node(self.x), |_| Read::Draft(0));
         if !direct {
-            return vec![
-                Draft::new(mm, [self.x, self.w], ks * self.m * self.n),
-                self.reduce_draft(0, epi),
-            ];
+            out.push(Draft::new(
+                mm,
+                [x, Read::Node(self.w)],
+                ks * self.m * self.n,
+            ));
+            out.push(self.reduce_draft(out.len() - 1, epi));
+            return out;
         }
-        let reads = [self.x, self.w]
+        let reads = [x, Read::Node(self.w)]
             .into_iter()
-            .chain(epi.other)
-            .chain(epi.bias2);
+            .chain(epi.other.map(Read::Node))
+            .chain(epi.bias2.map(Read::Node));
         let mut d = Draft::new(mm, reads, self.m * self.n);
         if fused {
             let (_, down) = self.kind.grid(self.m, self.n, self.k, ks);
@@ -615,7 +629,8 @@ impl MmSite {
                 .scratch(ks * self.m * self.n)
                 .counters((self.n / 16) * down);
         }
-        vec![d]
+        out.push(d);
+        out
     }
 }
 
@@ -845,6 +860,11 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         x_mx8,
         w8a16: kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, m),
         form,
+        x_pairs: matches!(
+            kind,
+            MmKind::Mxint8 | MmKind::Mxint8Split | MmKind::Mxint8Big
+        ) && !x_bf16
+            && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
     }))
 }
 

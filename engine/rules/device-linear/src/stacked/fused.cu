@@ -153,15 +153,15 @@ static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_ba
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 u32 wr = n0 + xr + (i << 4u);
-                wv[i] = (wr < n) ? sf_mma_u2(fg_ld_nc2(w_base + u64(wr) * w_stride + k0 + (xlane << 2u)))
+                wv[i] = (wr < n) ? sf_mma_u2(matmul::ld_nc2(w_base + u64(wr) * w_stride + k0 + (xlane << 2u)))
                                  : make_uint2(0u, 0u);
             }
         } else {
 #pragma unroll
             for (u32 d = 0u; d < 2u; d++) {
                 u32 ke = k0 + ((xr + (d << 4u)) << 1u);
-                wv[d << 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke) * step4 + col4));
-                wv[(d << 1u) + 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke + 1u) * step4 + col4));
+                wv[d << 1u] = sf_mma_u2(matmul::ld_nc2(w2 + u64(ke) * step4 + col4));
+                wv[(d << 1u) + 1u] = sf_mma_u2(matmul::ld_nc2(w2 + u64(ke + 1u) * step4 + col4));
             }
         }
     };
@@ -255,7 +255,7 @@ extern "C" __global__ __launch_bounds__(SF_THREADS, SF_LANES_BLK) void tessera_s
     }
     u64 ob = u64(batch) * out_bstep + u64(r0) * out_rstep + col;
     for (u32 r = 0u; r < nr; r++) {
-        float tot = fg_warp_sum(sum[r]);
+        float tot = matmul::warp_sum(sum[r]);
         if (lane == 0u) sf_st_out1(out, ob + u64(r) * out_rstep, out_bf16, tot);
     }
 }
@@ -279,10 +279,10 @@ extern "C" __global__ __launch_bounds__(SF_THREADS, SF_WIDE_BLK) void tessera_sf
     float4 acc[4] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f),
                      make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
     if (grp < k) {
-        uint2 nxt = fg_ld_nc2(w2 + u64(grp) * step4 + col4);
+        uint2 nxt = matmul::ld_nc2(w2 + u64(grp) * step4 + col4);
         for (u32 i = grp; i < k; i += SF_WARPS) {
             uint2 cur = nxt;
-            if (i + SF_WARPS < k) nxt = fg_ld_nc2(w2 + u64(i + SF_WARPS) * step4 + col4);
+            if (i + SF_WARPS < k) nxt = matmul::ld_nc2(w2 + u64(i + SF_WARPS) * step4 + col4);
             float w0 = sf_bf16_lo(cur.x);
             float w1 = sf_bf16_hi(cur.x);
             float w2f = sf_bf16_lo(cur.y);
@@ -400,8 +400,8 @@ static __device__ __forceinline__ void sf_p16_exec(
 #pragma unroll
             for (u32 d = 0u; d < 4u; d++) {
                 u32 ke = k0 + ((kp + (d << 3u)) << 1u);
-                wt_v[d << 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke) * step4 + col4));
-                wt_v[(d << 1u) + 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke + 1u) * step4 + col4));
+                wt_v[d << 1u] = sf_mma_u2(matmul::ld_nc2(w2 + u64(ke) * step4 + col4));
+                wt_v[(d << 1u) + 1u] = sf_mma_u2(matmul::ld_nc2(w2 + u64(ke + 1u) * step4 + col4));
             }
         }
     };

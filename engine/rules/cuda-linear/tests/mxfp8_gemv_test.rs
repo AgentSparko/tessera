@@ -8,6 +8,7 @@ use tessera_rule_cases::testing::{
 };
 
 use tessera_cuda_linear as _;
+use tessera_device_linear as _;
 
 use common::{act_in, gpu_out, push_relu2};
 use tessera_graph::DimName::Rows;
@@ -209,7 +210,8 @@ fn cuda_mxint8_parity() {
     let form = named("mxint8").expect("mxint8 form");
     let mut rng = Noise(0x1A78_0001);
     let dev = Device::guess(&settings).pinned(Pins::all(form));
-    // 288 has 297-byte rows: no 8-byte row alignment.
+    let mut tile_x = dev.clone();
+    tile_x.knobs.parse("fast_mm_mxfp8:mxint8_bf16_x=0").unwrap();
     for (k, n) in [(2048u64, 4096u64), (8192, 256), (4096, 2048), (288, 144)] {
         let g = linear(&[Dim::bounded(Rows, 1024)], k, n);
         let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.5).collect();
@@ -218,10 +220,16 @@ fn cuda_mxint8_parity() {
             let xs = (0..m * k).map(|_| rng.draw()).collect();
             let x = Tensor::f32(vec![m as usize, k as usize], xs);
             let want = ref_out(&g, std::slice::from_ref(&w), std::slice::from_ref(&x));
-            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-            let got = gpu_out(plan, &settings, &[&w], &[x]);
-            let cos = cosine_f32(&got, &want);
-            assert!(cos >= 0.9999, "mxint8 {m}x{n}x{k}: cos={cos}");
+            let got = [&dev, &tile_x].map(|d| {
+                let plan = lower(&g, 0, &[(Rows, m)], d).unwrap();
+                gpu_out(plan, &settings, &[&w], std::slice::from_ref(&x))
+            });
+            let same = got[0]
+                .iter()
+                .zip(&got[1])
+                .all(|(p, q)| p.to_bits() == q.to_bits());
+            let cos = cosine_f32(&got[0], &want);
+            assert!(cos >= 0.9999 && same, "mxint8 {m}x{n}x{k}: cos={cos}");
         }
     }
 }

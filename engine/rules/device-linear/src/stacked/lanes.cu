@@ -142,7 +142,7 @@ static __device__ __forceinline__ void st_lanes_run(
                             + st_lanes_dot4_u32(w1, mma::load_x4(xp + 4u)), acc[r]);
         }
 #else
-        uint4 h = fg_ld_nc4(wr + i);
+        uint4 h = matmul::ld_nc4(wr + i);
         float a0 = __uint_as_float(h.x << 16), a1 = __uint_as_float(h.x & 0xFFFF0000u);
         float a2 = __uint_as_float(h.y << 16), a3 = __uint_as_float(h.y & 0xFFFF0000u);
         float a4 = __uint_as_float(h.z << 16), a5 = __uint_as_float(h.z & 0xFFFF0000u);
@@ -160,7 +160,7 @@ static __device__ __forceinline__ void st_lanes_run(
 #pragma unroll
     for (u32 r = 0u; r < M_TILE; r++) {
         if (r >= nr) break;
-        float s = fg_warp_sum(acc[r]);
+        float s = matmul::warp_sum(acc[r]);
         if (lane == 0u) mma::store_y(out, u64(batch) * o_bs + u64(r0 + r) * o_rs + col, s);
     }
 }

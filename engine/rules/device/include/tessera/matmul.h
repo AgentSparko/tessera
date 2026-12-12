@@ -185,6 +185,46 @@ TESSERA_FN void swizzle(u32 nb, u32 mb, u32 ob_in, u32 by_in, u32& bx,
     bx = first_n + (rem - by * width);
 }
 
+TESSERA_FN float warp_sum(float v) {
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+TESSERA_FN uint4 ld_nc4(const void* p) {
+    u32 d[4];
+    mma::ld_nc_v4(static_cast<const u8*>(p), d);
+    return make_uint4(d[0], d[1], d[2], d[3]);
+}
+
+TESSERA_FN uint2 ld_nc2(const void* p) {
+    uint2 v;
+    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+
+TESSERA_FN uint4 ld_evict4(const void* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return ld_nc4(p);
+#endif
+}
+
+TESSERA_FN u32 unaligned_u32(const u32* s, u32 byte_off) {
+    u32 w = byte_off >> 2;
+    u32 sh = (byte_off & 3u) << 3;
+    if (sh == 0u) return s[w];
+    u32 out;
+    asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"(sh));
+    return out;
+}
+
 template <u32 KS> TESSERA_FN u32 swiz(u32 r, u32 c) {
     return (c ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
 }

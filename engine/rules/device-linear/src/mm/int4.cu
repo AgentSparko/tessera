@@ -34,7 +34,7 @@
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 static __device__ __forceinline__ uint4 i4_ld_w4(const void* p, u64 pol) {
-    return MM_I4_SMALL_EVICT ? fg_ld_evict4(p, pol) : ((void)pol, fg_ld_nc4(p));
+    return MM_I4_SMALL_EVICT ? matmul::ld_evict4(p, pol) : ((void)pol, matmul::ld_nc4(p));
 }
 static __device__ __forceinline__ void i4_cp16_w(void* d, const void* s, bool ok, u64 pol) {
     if (MM_I4_R64_EVICT) matmul::cp16_evict(d, s, ok, pol);

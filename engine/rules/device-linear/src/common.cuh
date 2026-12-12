@@ -50,12 +50,6 @@ static __device__ __forceinline__ void dl_stage_bf16_x4(const float* xp, bool ok
 }
 #endif
 
-static __device__ __forceinline__ float fg_warp_sum(float v) {
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    return v;
-}
-
 static __device__ __forceinline__ float fg_dot4_bf16(float acc, u32 h0, u32 h1, float4 xv) {
     return fmaf(__uint_as_float(h0 << 16), xv.x,
                 fmaf(__uint_as_float(h0 & 0xFFFF0000u), xv.y,
@@ -67,18 +61,6 @@ static __device__ __forceinline__ float fg_ss4(float ss, float4 xv) {
     return fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
 }
 
-static __device__ __forceinline__ uint4 fg_ld_nc4(const void* p) {
-    u32 d[4];
-    mma::ld_nc_v4(static_cast<const u8*>(p), d);
-    return make_uint4(d[0], d[1], d[2], d[3]);
-}
-
-static __device__ __forceinline__ uint2 fg_ld_nc2(const void* p) {
-    uint2 v;
-    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
-    return v;
-}
-
 static __device__ __forceinline__ u64 fg_evict_pol() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u64 pol;
@@ -87,28 +69,6 @@ static __device__ __forceinline__ u64 fg_evict_pol() {
 #else
     return 0ull;
 #endif
-}
-
-static __device__ __forceinline__ uint4 fg_ld_evict4(const void* p, u64 pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4 v;
-    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return fg_ld_nc4(p);
-#endif
-}
-
-static __device__ __forceinline__ u32 fg_unaligned_u32(const u32* s, u32 byte_off) {
-    u32 w = byte_off >> 2;
-    u32 sh = (byte_off & 3u) << 3;
-    if (sh == 0u) return s[w];
-    u32 out;
-    asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"(sh));
-    return out;
 }
 
 static __device__ __forceinline__ void fg_hilo_pair(const mma::x_t* p, u32& hi, u32& lo) {
@@ -186,8 +146,8 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
     const u16* wr = w + u64(n0 + g) * w_stride + (kp << 6);
     u32 xr = threadIdx.x >> 4, xc = (threadIdx.x & 15u) << 2, xw = (threadIdx.x & 15u) << 1;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint4 cur0 = fg_ld_nc4(wr + k_begin + (t << 3));
-    uint4 cur1 = fg_ld_nc4(wr + k_begin + 32u + (t << 3));
+    uint4 cur0 = matmul::ld_nc4(wr + k_begin + (t << 3));
+    uint4 cur1 = matmul::ld_nc4(wr + k_begin + 32u + (t << 3));
     for (u32 k0 = k_begin; k0 < k_end; k0 += BK) {
 #pragma unroll
         for (u32 s = 0u; s < KS; s++) {
@@ -206,8 +166,8 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
         *reinterpret_cast<uint4*>(&sm.u.sw[warp][g][16u + (t << 2)]) = dl_bf16_u4(cur1);
         prim::block_sync();
         if (k0 + BK < k_end) {
-            cur0 = fg_ld_nc4(wr + k0 + BK + (t << 3));
-            cur1 = fg_ld_nc4(wr + k0 + BK + 32u + (t << 3));
+            cur0 = matmul::ld_nc4(wr + k0 + BK + (t << 3));
+            cur1 = matmul::ld_nc4(wr + k0 + BK + 32u + (t << 3));
         }
 #pragma unroll
         for (u32 ks_i = 0u; ks_i < 4u; ks_i++) {
@@ -289,10 +249,10 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 cur0 = v0 ? fg_ld_evict4(wr + k_begin, pol) : z4;
-    uint4 cur1 = v1 ? fg_ld_evict4(wr + w_stride + k_begin, pol) : z4;
-    uint4 cur2 = v2 ? fg_ld_evict4(wr + 2ull * w_stride + k_begin, pol) : z4;
-    uint4 cur3 = v3 ? fg_ld_evict4(wr + 3ull * w_stride + k_begin, pol) : z4;
+    uint4 cur0 = v0 ? matmul::ld_evict4(wr + k_begin, pol) : z4;
+    uint4 cur1 = v1 ? matmul::ld_evict4(wr + w_stride + k_begin, pol) : z4;
+    uint4 cur2 = v2 ? matmul::ld_evict4(wr + 2ull * w_stride + k_begin, pol) : z4;
+    uint4 cur3 = v3 ? matmul::ld_evict4(wr + 3ull * w_stride + k_begin, pol) : z4;
     u32 row0 = r0 + g, row1 = r0 + g + 8u;
     for (u32 k0 = k_begin; k0 < k_end; k0 += 256u) {
         if (k0 > k_begin) prim::block_sync();
@@ -303,10 +263,10 @@ static __device__ __forceinline__ void fg_bf16_coal16(
         prim::block_sync();
         if (k0 + 256u < k_end) {
             const u16* wn = wr + k0 + 256u;
-            cur0 = v0 ? fg_ld_evict4(wn, pol) : z4;
-            cur1 = v1 ? fg_ld_evict4(wn + w_stride, pol) : z4;
-            cur2 = v2 ? fg_ld_evict4(wn + 2ull * w_stride, pol) : z4;
-            cur3 = v3 ? fg_ld_evict4(wn + 3ull * w_stride, pol) : z4;
+            cur0 = v0 ? matmul::ld_evict4(wn, pol) : z4;
+            cur1 = v1 ? matmul::ld_evict4(wn + w_stride, pol) : z4;
+            cur2 = v2 ? matmul::ld_evict4(wn + 2ull * w_stride, pol) : z4;
+            cur3 = v3 ? matmul::ld_evict4(wn + 3ull * w_stride, pol) : z4;
         }
 #pragma unroll
         for (u32 ki = 0u; ki < 4u; ki++) {
@@ -602,12 +562,12 @@ static __device__ __forceinline__ void fg_mx64_load_s512(
     for (u32 i = 0u; i < 8u; i++) {
         u32 nr = warp + (i << 3u);
         const u8* p = w + u64(n0 + nr) * row_bytes + off + l16;
-        cur[i] = (n0 + nr < n) ? (EVICT ? fg_ld_evict4(p, pol) : fg_ld_nc4(p))
+        cur[i] = (n0 + nr < n) ? (EVICT ? matmul::ld_evict4(p, pol) : matmul::ld_nc4(p))
                                : make_uint4(0u, 0u, 0u, 0u);
     }
     if (tid < 64u && n0 + tid < n) {
         const u8* tp = w + u64(n0 + tid) * row_bytes + off + 512ull;
-        tail = EVICT ? fg_ld_evict4(tp, pol) : fg_ld_nc4(tp);
+        tail = EVICT ? matmul::ld_evict4(tp, pol) : matmul::ld_nc4(tp);
     } else {
         tail = make_uint4(0u, 0u, 0u, 0u);
     }

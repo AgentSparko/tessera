@@ -48,6 +48,7 @@ tessera_registry::knob_table! {
     w8a16_rows, knob 0..=32, unset;
     multi_min_rows = 2, knob 2..=64;
     multi_min_rows = 5, chip "sm_121";
+    mxint8_bf16_x = 1, knob 0..=1;
     target_groups = 144, knob 1..=2048;
     tall_min_groups = 160, knob 1..=2048;
     tall_target_groups = 192, knob 1..=2048;

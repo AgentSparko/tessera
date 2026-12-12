@@ -744,3 +744,44 @@ pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draf
 
 crate::cuda_rule!("fast_mm_mxfp8_wide", propose_mm_mxfp8_wide);
 crate::cuda_rule!("fast_mm_mxfp8_wide_fallback", propose_mxfp8_wide_fallback);
+
+/// f32 rows to BF16 pairs once for the MXINT8 tiles.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_mm_x_bf16",
+    sizes = [self.len],
+    work = self.len,
+    emits = super::f32_only,
+    needs = needs(Backend::Cuda, 0, 256),
+    order = Order::PerConfig,
+    source = super::bf16_source_with("tessera_mm_x_bf16", Vec::new()),
+    launches = x_bf16_launches,
+    shape = Shape::grid(((self.len / 4).div_ceil(256), 1), 256),
+    load = x_bf16_load,
+    load_key = tessera_lower::load_key(self.len),
+    unproven,
+)]
+pub(super) struct XBf16 {
+    pub(super) len: usize,
+}
+
+fn x_bf16_launches(k: &XBf16, step: &Step) -> Vec<Launch> {
+    let args = vec![step.read(0), step.out(), Arg::value(&((k.len / 4) as u64))];
+    vec![Launch {
+        args,
+        shape: k.shape().expect("a grid"),
+    }]
+}
+
+fn x_bf16_load(k: &XBf16, _: usize) -> Option<Load> {
+    let reads = vec![(4 * k.len) as f64];
+    let written = (2 * k.len) as f64;
+    Some(Load {
+        threads: k.len / 4,
+        group: 256,
+        trips: 1.0,
+        reads,
+        written,
+        ..Load::default()
+    })
+}

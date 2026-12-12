@@ -41,12 +41,12 @@ static __device__ __forceinline__ void bf_cp16_evict(void* dst, const void* src,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     matmul::cp16_evict(dst, src, ok, wp);
 #else
-    (void)wp; *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(fg_ld_nc4(src)) : make_uint4(0u, 0u, 0u, 0u);
+    (void)wp; *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(matmul::ld_nc4(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
 #if !defined(X_BF16)
 template <bool NC> static __device__ __forceinline__ float4 bf_ld4(const float* p) {
-    if constexpr (NC) { uint4 u = fg_ld_nc4(p); return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); }
+    if constexpr (NC) { uint4 u = matmul::ld_nc4(p); return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); }
     return *reinterpret_cast<const float4*>(p);
 }
 template <bool NC> static __device__ __forceinline__ void bf_ld8(
@@ -231,6 +231,13 @@ extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF64_BLK) void tessera
 #else
 // 3-stage pipelined native BF16 Tensor-Core matmul, 128x128 per block.
 extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128X128_BLK) void tessera_mm_bf128x128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
+// f32 rows to BF16 pairs, rounded as in the tiles.
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS) void tessera_mm_x_bf16(const float* x, u32* y, u64 n4) {
+    u64 i = u64(blockIdx.x) * 256ull + threadIdx.x;
+    if (i >= n4) return;
+    float4 v = reinterpret_cast<const float4*>(x)[i];
+    reinterpret_cast<uint2*>(y)[i] = make_uint2(mma::f32x2_to_bf16x2(v.x, v.y), mma::f32x2_to_bf16x2(v.z, v.w));
+}
 // MXINT8 weights on BF16 Tensor Cores, whole and split-K.
 extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_MXI8_BLK) void tessera_mm_mxi8(const mma::x_t* x, const u8* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ matmul::mx8_smem<64u> sm; matmul::mx8_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_MXI8_SK_BLK) void tessera_mm_mxi8_sk(const mma::x_t* x, const u8* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md, u32 ks) { __shared__ matmul::mx8_smem<64u> sm; matmul::mx8_tile<64u, true>(x, w, o, b, y, m, n, k, md, ks, sm); }
