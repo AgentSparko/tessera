@@ -18,6 +18,15 @@ const BK: usize = 32;
 /// Rows at or below this keep the Split-K tiles.
 const SPLIT_MAX_M: usize = 64;
 const RED_THREADS: usize = 256;
+const BF16_V2_KILL: &str = "TESSERA_DISABLE_MM_BF16_V2";
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the v2 BF16 matmul schedule"
+)]
+fn bf16_v2_enabled() -> bool {
+    std::env::var_os(BF16_V2_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+}
 
 tessera_registry::knob_table! {
     kernel "intel_mm";
@@ -157,6 +166,20 @@ impl Tile {
         // Both staging buffers live at once: double the one-buffer bytes.
         2 * (ksteps * bm * 16 * 2 + ksteps * 8 * bn * 4 + bn * 4)
     }
+    /// V2 BF16 SLM bytes without the scale plane.
+    fn smem_no_ss(self) -> usize {
+        let (bm, bn) = self.dims();
+        let ksteps = BK / 16;
+        2 * (ksteps * bm * 16 * 2 + ksteps * 8 * bn * 4)
+    }
+
+    fn smem_for(self, no_ss: bool) -> usize {
+        if no_ss {
+            self.smem_no_ss()
+        } else {
+            self.smem()
+        }
+    }
 }
 
 fn pick_tile(
@@ -261,11 +284,15 @@ fn pick_split(
     if ks < 2 { 1 } else { ks }
 }
 
-fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool) -> Source {
-    // Cache one specialized source per form, tile and activation.
+fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool, bf16_v2: bool) -> Source {
+    // Cache one specialized source per tile and mode.
     static CACHE: std::sync::OnceLock<SourceCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
-    let key = (form as u8, tile as u8, x_bf16 as u8 | ((y_bf16 as u8) << 1));
+    let key = (
+        form as u8,
+        tile as u8,
+        x_bf16 as u8 | ((y_bf16 as u8) << 1) | ((bf16_v2 as u8) << 2),
+    );
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (text, entry) = *guard.entry(key).or_insert_with(|| {
         let act = match (x_bf16, y_bf16) {
@@ -274,13 +301,22 @@ fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool) -> Source {
             (false, true) => "_y",
             (true, true) => "_a",
         };
-        let entry: &'static str =
-            Box::leak(format!("intel_mm_{}{act}_{}", form.tag(), tile.tag()).into_boxed_str());
+        let suffix = if form == MmForm::Bf16 && !bf16_v2 {
+            "_v1"
+        } else {
+            ""
+        };
+        let entry: &'static str = Box::leak(
+            format!("intel_mm_{}{act}_{}{suffix}", form.tag(), tile.tag()).into_boxed_str(),
+        );
         let mut prefix = format!(
             "#define {} 1\n#define {} 1\n#define INTEL_MM_ENTRY {entry}\n",
             form.define(),
             tile.define(),
         );
+        if form == MmForm::Bf16 {
+            prefix.push_str(&format!("#define BF16_V2 {}\n", usize::from(bf16_v2)));
+        }
         if x_bf16 {
             prefix.push_str("#define X_BF16 1\n");
         }
@@ -304,7 +340,13 @@ fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool) -> Source {
     emits = mm_emits,
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mm_source(self.kind, self.tile, self.x_bf16, self.y_bf16),
+    source = mm_source(
+        self.kind,
+        self.tile,
+        self.x_bf16,
+        self.y_bf16,
+        self.bf16_v2,
+    ),
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -321,12 +363,13 @@ struct IntelMm {
     kind: MmForm,
     form: &'static dyn Stored,
     ks: usize,
+    bf16_v2: bool,
 }
 
 fn mm_needs(k: &IntelMm) -> Needs {
     Needs {
         lanes: 0,
-        group_bytes: k.tile.smem(),
+        group_bytes: k.tile.smem_for(k.bf16_v2),
         group_threads: k.tile.threads(),
         compiler: true,
         lacks: INTEL_LACKS,
@@ -374,7 +417,7 @@ fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
         reads,
         written: (y_elem * k.ks * k.m * k.n) as f64,
         flight: 1024.0,
-        group_bytes: k.tile.smem() as f64,
+        group_bytes: k.tile.smem_for(k.bf16_v2) as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -611,6 +654,7 @@ fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kind: site.kind,
         form: site.form,
         ks,
+        bf16_v2: site.kind == MmForm::Bf16 && bf16_v2_enabled(),
     };
     if ks > 1 {
         let reduce = IntelMmReduce {
