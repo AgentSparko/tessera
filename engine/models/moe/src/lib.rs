@@ -1,6 +1,7 @@
 //! Latent-attention and routed-expert models, with their vision towers.
 
 pub mod bailing;
+pub mod bailing_mtp;
 #[cfg(test)]
 mod bailing_test;
 pub mod ergo;

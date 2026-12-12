@@ -52,6 +52,7 @@ pub enum Family {
     Decoder,
     Kimi,
     Qwen4,
+    Ling,
 }
 
 #[derive(Clone, Debug, Deserialize)]

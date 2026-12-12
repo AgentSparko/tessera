@@ -24,5 +24,18 @@
       "kernels": ["all_reduce", "all_gather"],
       "sharded": ["eh_proj", "q_b", "kv_b", "o", "head"]
     }
+  },
+  {
+    "name": "ling",
+    "model": {"family": "ling", "seqs": 2},
+    "seeds": [47, 53],
+    "depths": [2],
+    "modes": ["single"],
+    "ranked": {"moe_tp": true},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}, {"prompt": [4, 1, 5, 3], "max_tokens": 8}],
+    "want": {
+      "kernels": ["all_reduce", "all_gather"],
+      "sharded": ["eh_proj", "q_b", "kv_b", "o"]
+    }
   }
 ]

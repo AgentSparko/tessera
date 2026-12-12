@@ -7,10 +7,12 @@ use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack, Streamed};
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer_for};
 use tessera_bundle_dense::family::{qwen4_exp, qwen35};
+use tessera_bundle_moe::family::bailing;
 use tessera_bundle_moe::family::mla::{self, attn_rules, moe_rules};
 use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::mla::{Moe, RotatedMoe};
 use tessera_engine::{Graph, PathSeg, Pins, Steps, mtp_model};
+use tessera_engine::{bailing as ling_model, bailing_mtp as ling_mtp};
 use tessera_engine::{qwen4_exp as qwen4_model, qwen35 as qwen35_model};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -160,10 +162,11 @@ pub fn load(
     match spot(&json).map(|a| a.name) {
         Ok("qwen35") => return load_qwen35(&args),
         Ok("qwen4_exp") => return load_qwen4(&args, &json),
+        Ok("bailing") => return load_ling(&args, &json),
         _ => {}
     }
     let cfg = mla::config(&json, shape[0], shape[1])
-        .map_err(|e| format!("--mtp requires an MLA, Qwen3.5, or Qwen4 checkpoint: {e}"))?;
+        .map_err(|e| format!("--mtp requires an MLA, Ling, Qwen3.5, or Qwen4 checkpoint: {e}"))?;
     let layer = cfg.stack.layers;
     let off = offer_for(dir, manifest, overrides)?;
     let slices = off.slices();
@@ -261,4 +264,31 @@ fn load_qwen4(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
         (qwen4_model::mtp_tap_layer(&cfg), layer),
         (g, off, rules, pins),
     )
+}
+
+fn load_ling(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
+    let cfg = bailing::parse_config(json, args.shape)?;
+    let layer = cfg.base.stack.layers;
+    let off = offer_for(args.dir, args.manifest, args.overrides)?;
+    let slices = off.slices();
+    let has = |n: &str| slices.iter().any(|s| s.name == n);
+    let label = format!("Ling MTP layer {layer}");
+    let eh = format!("model.layers.{layer}.eh_proj.weight");
+    if !has(&eh) {
+        return Err(missing_mtp(&label, args.dir, &eh));
+    }
+    let rotated = has(&format!("model.layers.{layer}.mlp.experts.signs_in"));
+    let mc = ling_mtp::config(&cfg);
+    let g = match rotated {
+        true => ling_mtp::headless_stepper::<ling_model::RotatedMoe>(&mc),
+        false => ling_mtp::headless_stepper::<ling_model::Moe>(&mc),
+    };
+    let mut rules = bailing::mtp_rules(layer, rotated);
+    rules.extend_from_slice(args.user);
+    let hint = format!(
+        "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
+    );
+    let pins = repack::pins(&g, off.as_ref(), 1, &[&rules], |_, _| None)
+        .map_err(|e| tessera_bundle_core::names::context(e, &label, Some(&hint)))?;
+    args.finish((ling_mtp::tap_layer(&cfg), layer), (g, off, rules, pins))
 }

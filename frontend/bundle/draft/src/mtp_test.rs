@@ -138,6 +138,33 @@ fn mtp_names_resolve() {
     }
     check_missing_mtp();
     check_qwen4_mtp();
+    check_ling_mtp();
+}
+
+fn check_ling_mtp() {
+    use tessera_engine::{bailing, bailing_mtp};
+    let target = bailing::Config::small();
+    let layer = target.base.stack.layers;
+    let mc = bailing_mtp::config(&target);
+    for rot in [false, true] {
+        let g = match rot {
+            true => bailing_mtp::headless_stepper::<bailing::RotatedMoe>(&mc),
+            false => bailing_mtp::headless_stepper::<bailing::Moe>(&mc),
+        };
+        let r = tessera_bundle_moe::family::bailing::mtp_rules(layer, rot);
+        let slices = mock_slices(&g, &r, Stored::BF16);
+        assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+        for exp in [
+            "model.word_embeddings.weight",
+            "model.layers.4.eh_proj.weight",
+            "model.layers.4.final_layernorm.weight",
+            "model.layers.4.attention.g_proj.weight",
+            "model.layers.4.attention.dense.weight",
+            "model.layers.4.mlp.gate.expert_bias",
+        ] {
+            assert!(slices.iter().any(|s| s.name == exp), "{exp}");
+        }
+    }
 }
 
 fn check_qwen4_mtp() {

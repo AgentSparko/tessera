@@ -5,13 +5,13 @@ use crate::kda;
 use crate::mla::{self, Attention, DENSE_FFN, DENSE_LAYERS, MOE_LAYERS, MoeOf};
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{
-    CodedExperts, ExpertSet, NormGate, PlainExperts, Stack, Steps, Swiglu, TapSink, cat, rows,
+    CodedExperts, ExpertSet, NormGate, PlainExperts, Stack, Steps, Swiglu, TapSink, cat, port, rows,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TOP_K, VOCAB};
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Model, Norm, Role,
-    Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with, tokens,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model,
+    Norm, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with, tokens,
 };
 
 const WINDOW: DimName = DimName::named("Window");
@@ -348,7 +348,7 @@ fn shared_mlp(s: &Swiglu, h: &Tensor, limit: Option<f32>) -> Tensor {
     }
 }
 
-fn apply_moe<E: ExpertSet>(
+pub(crate) fn apply_moe<E: ExpertSet>(
     w: &MoeOf<E>,
     m: &Model,
     c: &Config,
@@ -532,7 +532,18 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         step: Some((&slots, caches)),
     };
     let (logits, taps) = pass.logits(&w, &tok, &c.base.stack.taps);
-    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
+    let g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if c.base.stack.taps.is_empty() {
+        return g;
+    }
+    // Shared unembed entry for the headless MTP drafter.
+    let [h_in] = m.entry(
+        EntryKind::Forward,
+        [port(Role::Taps, [Rows, Hidden], DType::F32)],
+    );
+    let head_logits = h_in.matmul(&w.head);
+    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
 }
 
 tessera_models_core::traced!("bailing", Config::small, Config::ling32_flash, [RotatedMoe]);

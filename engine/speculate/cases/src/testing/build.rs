@@ -12,7 +12,7 @@ use tessera_lower::{Settings, Weight};
 use tessera_models::decoder;
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::shared::Swiglu;
-use tessera_models::{kimi_k31, mla, mtp};
+use tessera_models::{bailing, bailing_mtp, kimi_k31, mla, mtp};
 use tessera_speculate::{Drafter, MtpDrafter};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
@@ -42,6 +42,7 @@ enum Target {
     Decoder(decoder::Config),
     Kimi(kimi_k31::Config),
     Qwen4(qwen4_exp::Config),
+    Ling(bailing::Config),
 }
 
 pub fn build(case: &Case) -> Built {
@@ -155,6 +156,12 @@ fn target_cfg(case: &Case, ctx: usize) -> Target {
             }
             Target::Qwen4(cfg)
         }
+        Family::Ling => {
+            let mut cfg = bailing::Config::small();
+            let stack = &mut cfg.base.stack;
+            (stack.max_seqs, stack.max_context) = (seqs, ctx as u64);
+            Target::Ling(cfg)
+        }
     }
 }
 
@@ -164,6 +171,10 @@ fn spec_of(t: &Target) -> TargetSpec {
         Target::Decoder(c) => target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, c.tied),
         Target::Kimi(c) => target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, false),
         Target::Qwen4(c) => target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, c.tied),
+        Target::Ling(c) => {
+            let s = &c.base.stack;
+            target_spec(s.vocab, s.hidden, s.layers, false)
+        }
     }
 }
 
@@ -188,6 +199,7 @@ fn mtp_tap(t: &Target) -> u64 {
     match t {
         Target::Mla(c) => mtp::tap_layer(c),
         Target::Qwen4(c) => qwen4_exp::mtp_tap_layer(c),
+        Target::Ling(c) => bailing_mtp::tap_layer(c),
         _ => panic!("no MTP head for this family"),
     }
 }
@@ -227,6 +239,14 @@ fn finish(t: &mut Target, taps: Vec<u64>, case: &Case) -> (Graph, Option<Graph>)
                     wants_mtp.then(|| qwen4_exp::mtp_stepper::<qwen4_exp::Moe>(&m)),
                 ),
             }
+        }
+        Target::Ling(c) => {
+            c.base.stack.taps = taps;
+            let m = bailing_mtp::config(c);
+            (
+                bailing::stepper::<bailing::Moe>(c),
+                wants_mtp.then(|| bailing_mtp::headless_stepper::<bailing::Moe>(&m)),
+            )
         }
     }
 }

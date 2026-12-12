@@ -136,3 +136,25 @@ fn schedule_tail_is_mla() {
     let want = [3, 7, 8, 9];
     assert_eq!(mla, (0..10).map(|l| want.contains(&l)).collect::<Vec<_>>());
 }
+
+/// The draft layer is unclamped and uses the target head.
+#[test]
+fn mtp_drafter_shares_head() {
+    use crate::bailing_mtp;
+    use tessera_graph::{MoeShard, Parts, PathSeg};
+    let mut c = Config::small();
+    c.base.stack.taps = vec![bailing_mtp::tap_layer(&c)];
+    let t = stepper::<Moe>(&c);
+    verify(&t).unwrap();
+    let u = t.entries.iter().find(|e| e.kind == EntryKind::Forward);
+    let u = u.expect("unembed entry");
+    assert_eq!((u.inputs.len(), u.inputs[0].role), (1, Role::Taps));
+    let mc = bailing_mtp::config(&c);
+    assert_eq!((mc.limits[0], mc.shared_limits[0]), (None, None));
+    let g = bailing_mtp::headless_stepper::<RotatedMoe>(&mc);
+    verify(&g).unwrap();
+    let field = |n: &str| g.weights.iter().any(|w| PathSeg::dotted(&w.path) == n);
+    assert!(!field("head") && field("embed") && field("gate"));
+    let sh = crate::mtp::shard(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp);
+    verify(&sh.unwrap().graph).unwrap();
+}

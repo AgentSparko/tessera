@@ -93,7 +93,7 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
     build(ask, false)
 }
 
-pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
+pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     parse_keys(json, |keys| Config::read(keys, seqs, context))
 }
 
@@ -116,9 +116,7 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             }
         };
         rules.push((format!("{dst}.norm"), format!("{at}.input_layernorm")));
-        for (f, name) in table {
-            rules.push((format!("{dst}.{f}"), format!("{attn}.{name}")));
-        }
+        push_table(&mut rules, (&dst, &attn), table);
         rules.push((
             format!("mlp_norm.{l}"),
             format!("{at}.post_attention_layernorm"),
@@ -130,18 +128,45 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             }
             continue;
         }
-        let mp = format!("moe.{}", l - dense);
-        rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
-        rules.push((
-            format!("{mp}.router_bias"),
-            format!("{at}.mlp.gate.expert_bias"),
-        ));
-        push_routed_mlp(
-            &mut rules,
-            (&format!("{mp}.shared"), &format!("{at}.mlp.shared_experts")),
-            (&mp, "", &format!("{at}.mlp.experts")),
-            rotated,
-        );
+        push_moe(&mut rules, (&format!("moe.{}", l - dense), &at), rotated);
     }
+    rules
+}
+
+fn push_table(rules: &mut Vec<Rule>, (dst, src): (&str, &str), table: &[(&str, &str)]) {
+    for (f, name) in table {
+        rules.push((format!("{dst}.{f}"), format!("{src}.{name}")));
+    }
+}
+
+fn push_moe(rules: &mut Vec<Rule>, (mp, at): (&str, &str), rotated: bool) {
+    rules.push((format!("{mp}.router"), format!("{at}.mlp.gate")));
+    rules.push((
+        format!("{mp}.router_bias"),
+        format!("{at}.mlp.gate.expert_bias"),
+    ));
+    push_routed_mlp(
+        rules,
+        (&format!("{mp}.shared"), &format!("{at}.mlp.shared_experts")),
+        (mp, "", &format!("{at}.mlp.experts")),
+        rotated,
+    );
+}
+
+/// MTP layer weight paths to checkpoint stems.
+pub fn mtp_rules(layer: u64, rotated: bool) -> Vec<Rule> {
+    let at = format!("{LAYERS}.{layer}");
+    let attn = format!("{at}.attention");
+    let mut rules: Vec<Rule> = vec![("embed".into(), "model.word_embeddings".into())];
+    for f in ["enorm", "hnorm", "eh_proj"] {
+        rules.push((f.into(), format!("{at}.{f}")));
+    }
+    rules.push(("norm".into(), format!("{at}.final_layernorm")));
+    rules.push(("attn.norm".into(), format!("{at}.input_layernorm")));
+    push_table(&mut rules, ("attn", &attn), &MLA);
+    rules.push(("gate".into(), format!("{attn}.g_proj")));
+    let post = format!("{at}.post_attention_layernorm");
+    rules.push(("mlp_norm".into(), post));
+    push_moe(&mut rules, ("moe", &at), rotated);
     rules
 }

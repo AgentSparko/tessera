@@ -12,5 +12,14 @@
       {"prompt": [2, 8, 12, 6], "max_tokens": 5},
       {"prompt": [5, 4], "max_tokens": 6}
     ]
+  },
+  {
+    "name": "ling",
+    "model": {"family": "ling", "seqs": 2},
+    "seeds": [41, 43],
+    "depths": [1, 2, 3],
+    "modes": ["batch", "single"],
+    "side": {"chunk": {"rows": 3}},
+    "asks": [{"prompt": [1, 3, 5, 2], "max_tokens": 8}, {"prompt": [4, 2, 6, 1, 7], "max_tokens": 7}]
   }
 ]
