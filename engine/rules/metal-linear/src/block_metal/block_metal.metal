@@ -608,13 +608,22 @@ kernel void bm_reduce(
     constant uint &splits [[buffer(3)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    uint idx = tg_x * BM_THREADS + tid;
-    if (idx >= total) return;
-    float sum = partials[idx];
-    for (uint s = 1u; s < splits; s++) {
-        sum += partials[ulong(s) * ulong(total) + ulong(idx)];
+    uint idx = (tg_x * BM_THREADS + tid) * 4u;
+    if (idx + 3u < total) {
+        float4 sum = float4(*(device const packed_float4 *)(partials + idx));
+        for (uint s = 1u; s < splits; s++) {
+            sum += float4(*(device const packed_float4 *)(partials + ulong(s) * ulong(total) + ulong(idx)));
+        }
+        *(device packed_float4 *)(out + idx) = packed_float4(sum);
+    } else {
+        for (uint j = 0u; j < 4u && idx + j < total; j++) {
+            float sum = partials[idx + j];
+            for (uint s = 1u; s < splits; s++) {
+                sum += partials[ulong(s) * ulong(total) + ulong(idx + j)];
+            }
+            out[idx + j] = sum;
+        }
     }
-    out[idx] = sum;
 }
 
 #define BM_ARGS_BASE \
@@ -644,6 +653,8 @@ kernel void NAME(BM_ARGS_SK) { \
     HI(PRE##_m7, KIND, 7u)      HI(PRE##_m8, KIND, 8u)
 
 BM_FORM(bm_mxfp8, BM_MXFP8, 4u, BM_DEF_MX, BM_DEF_MX_SK)
+BM_DEF_MX_SK(bm_mxfp8_m1_sk, BM_MXFP8, 1u) BM_DEF_MX_SK(bm_mxfp8_m2_sk, BM_MXFP8, 2u)
+BM_DEF_MX_SK(bm_mxfp8_m3_sk, BM_MXFP8, 3u) BM_DEF_MX_SK(bm_mxfp8_m4_sk, BM_MXFP8, 4u)
 BM_FORM(bm_q8_0, BM_Q8_0, 4u, BM_DEF, BM_DEF_MMA)
 BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u, BM_DEF, BM_DEF_MMA)

@@ -138,9 +138,11 @@ fn mm_metal_matches() {
             }
             let got = check(&g, m, pins(fname), &w_t, &x_t);
             assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < tol);
-            if has_tx && fname != "bf16" && m >= 17 && k.is_multiple_of(32) {
+            if has_tx && fname != "bf16" && m >= 9 && k.is_multiple_of(32) {
                 let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
-                let pref = if m >= 64 && n >= 128 {
+                let pref = if m <= 16 {
+                    "mm_tx16_"
+                } else if m >= 64 && n >= 128 {
                     "mm_tx64_"
                 } else {
                     "mm_tx32_"
@@ -154,6 +156,21 @@ fn mm_metal_matches() {
         }
     }
     if has_tx {
+        for (m, n, k, want) in [
+            (12usize, 131usize, 2048usize, "mm_tx16_mxfp8"),
+            (24, 128, 2048, "mm_tx32_mxfp8"),
+        ] {
+            let g = vocab(m as u64, k as u64, n as u64, 0);
+            let (x_t, w_t) = (
+                [fill(vec![m, k], &mut draws)],
+                [fill(vec![n, k], &mut draws)],
+            );
+            let got = check(&g, m, pins("mxfp8"), &w_t, &x_t);
+            assert_eq!(
+                check_tx(&g, m, "mxfp8", &w_t, &x_t, &got),
+                [want, "bm_reduce"]
+            );
+        }
         for (fname, m, n, k, want_tmm) in [
             ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x128"),
             ("fp8", 2048, 512, 1024, "tmm_bf16_64x128"),
@@ -250,7 +267,8 @@ fn small_tile_select() {
     tx_p.limits.msl_bfloat = true;
     let g2 = vocab(2048, 2048, 2048, 0);
     for (m, want) in [
-        (24u64, "mm_tx32_mxfp8"),
+        (12u64, "mm_tx16_mxfp8"),
+        (24, "mm_tx32_mxfp8"),
         (256, "mm_tx64_mxfp8"),
         (2048, "mm_dequant_mxfp8_bf16"),
     ] {

@@ -56,15 +56,15 @@ const ENTRIES: &[Entry] = &[
     ("q4_0", 32, 9, Some("mm16_q4_0"), "mm32_q4_0", "mm64_q4_0"),
 ];
 
-fn tx_entry(form: &str, m64: bool) -> Option<&'static str> {
+fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
     macro_rules! tx {
         ($($f:literal),+) => {
-            [$(($f, [concat!("mm_tx32_", $f), concat!("mm_tx64_", $f)])),+]
+            [$(($f, [concat!("mm_tx16_", $f), concat!("mm_tx32_", $f), concat!("mm_tx64_", $f)])),+]
         };
     }
-    const TX: &[(&str, [&str; 2])] = &tx!("f16", "fp8", "mxfp8", "q8_0", "int4_g32", "q4_0");
-    let (_, pair) = TX.iter().find(|(f, _)| *f == form)?;
-    Some(pair[usize::from(m64)])
+    const TX: &[(&str, [&str; 3])] = &tx!("f16", "fp8", "mxfp8", "q8_0", "int4_g32", "q4_0");
+    let (_, triple) = TX.iter().find(|(f, _)| *f == form)?;
+    Some(triple[tier])
 }
 
 fn tail_entry(form: &str, m32: bool) -> &'static str {
@@ -91,7 +91,7 @@ fn tail_entry(form: &str, m32: bool) -> &'static str {
     needs = mm_needs(self),
     launches = mm_launches,
     load = mm_load,
-    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.epi, self.form.name(), self.entry)),
+    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.epi, self.splits, self.form.name(), self.entry)),
 )]
 struct MetalMm {
     m: usize,
@@ -101,6 +101,7 @@ struct MetalMm {
     bn: usize,
     bk: usize,
     epi: u32,
+    splits: usize,
     tensor: bool,
     form: &'static dyn Stored,
     entry: &'static str,
@@ -122,12 +123,17 @@ fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn mm_threads(k: &MetalMm) -> usize {
-    if k.tensor || k.bm <= 32 { 128 } else { 256 }
+    if k.bm > 32 { 256 } else { 128 }
 }
 
 fn mm_smem(k: &MetalMm) -> usize {
     if k.tensor {
-        k.bn * (k.bk + 8) * 2
+        let lut = if matches!(k.form.name(), "mxfp8" | "fp8") {
+            1024
+        } else {
+            0
+        };
+        k.bn * (k.bk + 8) * 2 + lut
     } else {
         (k.bm + k.bn) * (k.bk + 4) * 4
     }
@@ -160,11 +166,11 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         reads.push((4 * k.m * k.n) as f64);
     }
     let mut load = Load {
-        threads: gm * gn * threads,
+        threads: gm * gn * k.splits * threads,
         group: threads,
-        trips: k.k.div_ceil(k.bk) as f64,
+        trips: k.k.div_ceil(k.bk * k.splits) as f64,
         reads,
-        written: (4 * k.m * k.n) as f64,
+        written: (4 * k.splits * k.m * k.n) as f64,
         flight: if k.tensor { 512.0 } else { 64.0 },
         group_bytes: mm_smem(k) as f64,
         ..Load::default()
@@ -173,13 +179,13 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
             load.trip.tensor_flops = flops;
-            load.trip.shared = (k.bn * k.bk / 4 / threads) as f64;
+            load.trip.shared = (k.bn * k.bk / threads) as f64;
         } else {
             load.trip.tile_flops = flops;
             load.trip.shared = (2 * (k.bm + k.bn) * k.bk / threads) as f64;
         }
         load.trip.held = (k.bm * k.bn / threads) as f64;
-        load.trip.decode = (4 * k.bn * k.bk / threads) as f64;
+        load.trip.decode = (8 * k.bn * k.bk / threads) as f64;
     }
     Some(load)
 }
@@ -187,24 +193,27 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
 fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn),
-        down: 1,
+        down: k.splits,
         threads: mm_threads(k),
     };
-    let other = step.read(if (k.epi & (EPI_BIAS | EPI_ADD)) != 0 {
-        2
-    } else {
-        0
-    });
-    let args = vec![
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.out(),
         Arg::count(k.m),
         Arg::count(k.n),
         Arg::count(k.k),
-        Arg::value(&k.epi),
-        other,
     ];
+    if k.tensor {
+        args.push(Arg::count(k.splits));
+    } else {
+        args.push(Arg::value(&k.epi));
+        args.push(step.read(if (k.epi & (EPI_BIAS | EPI_ADD)) != 0 {
+            2
+        } else {
+            0
+        }));
+    }
     vec![Launch { args, shape }]
 }
 
@@ -260,15 +269,66 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn tx_kernel(site: &sites::Matmul, bk: usize) -> Option<MetalMm> {
-    let m64 = site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32;
-    let entry = tx_entry(site.form.name(), m64)?;
-    let (bm, bn) = if m64 { (64usize, 128) } else { (32, 64) };
+tessera_registry::knob_table! {
+    kernel "mm_metal" as MmKnobs;
+    tx_splits, knob 1..=32, unset;
+    tx_split_max_rows = 64, knob 1..=256;
+    tx_split_min_k = 2048, knob 256..=16384;
+    tx_split_goal = 240, knob 1..=2048;
+    tx_split_min_steps = 8, knob 1..=64;
+    tx_split_max = 16, knob 1..=32;
+    tx_split_max_floats = 2_097_152, knob 65_536..=33_554_432;
+}
+
+fn tx_splits(
+    site: &sites::Matmul,
+    bm: usize,
+    bn: usize,
+    bk: usize,
+    threads: usize,
+    cfg: MmKnobs<'_>,
+) -> usize {
+    let steps = (site.k / bk).max(1);
+    if let Some(forced) = cfg.tx_splits() {
+        return forced.min(steps).max(1);
+    }
+    if site.m > cfg.tx_split_max_rows() || site.k < cfg.tx_split_min_k() {
+        return 1;
+    }
+    let tiles = site.m.div_ceil(bm) * site.n.div_ceil(bn);
+    let goal = cfg.tx_split_goal() * 128 / threads;
+    if tiles >= goal {
+        return 1;
+    }
+    let max_buf = (cfg.tx_split_max_floats() / (site.m * site.n).max(1)).max(1);
+    goal.div_ceil(tiles)
+        .min(cfg.tx_split_max())
+        .min(steps / cfg.tx_split_min_steps())
+        .min(max_buf)
+        .max(1)
+}
+
+fn tx_kernel(site: &sites::Matmul, bk: usize, cfg: MmKnobs<'_>) -> Option<MetalMm> {
+    let tier = if site.m <= 16 {
+        0
+    } else if site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32 {
+        2
+    } else {
+        1
+    };
+    let entry = tx_entry(site.form.name(), tier)?;
+    let (bm, bn) = match tier {
+        0 => (16usize, 32),
+        1 => (32, 64),
+        _ => (64, 128),
+    };
     if i32::try_from(bm.saturating_mul(site.k)).is_err()
         || i32::try_from(site.m.min(bm).saturating_mul(site.n)).is_err()
     {
         return None;
     }
+    let threads = if tier == 2 { 256 } else { 128 };
+    let splits = tx_splits(site, bm, bn, bk, threads, cfg);
     Some(MetalMm {
         m: site.m,
         n: site.n,
@@ -277,6 +337,7 @@ fn tx_kernel(site: &sites::Matmul, bk: usize) -> Option<MetalMm> {
         bn,
         bk,
         epi: 0,
+        splits,
         tensor: true,
         form: site.form,
         entry,
@@ -325,6 +386,7 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft
         bn,
         bk,
         epi,
+        splits: 1,
         tensor: false,
         form,
         entry,
@@ -352,10 +414,20 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft
             drafts.push(tmm.choice(choice));
             choice += 1;
         }
-        if m >= 17
-            && let Some(tx_k) = tx_kernel(&site, bk)
+        if m >= 9
+            && let Some(tx_k) = tx_kernel(
+                &site,
+                bk,
+                MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m)),
+            )
         {
-            drafts.push(Draft::new(tx_k, reads.clone(), m * n).choice(choice));
+            let splits = tx_k.splits;
+            drafts.push(Draft::new(tx_k, reads.clone(), splits * m * n).choice(choice));
+            if splits > 1 {
+                drafts.push(
+                    crate::block_metal::reduce_draft(m, n, splits, Read::Draft(0)).choice(choice),
+                );
+            }
             choice += 1;
         }
     }

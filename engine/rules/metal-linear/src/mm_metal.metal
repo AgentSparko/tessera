@@ -26,7 +26,7 @@ static inline float4 mm_e4m3_4(uchar4 raw) {
 template <uint KIND>
 static inline void mm_load_w8(
     device const uchar *w, uint r, uint k0, uint sub, uint k,
-    thread float4 &v0, thread float4 &v1) {
+    thread float4 &v0, thread float4 &v1, threadgroup const float *lut = nullptr) {
     if constexpr (KIND == MM_F16) {
         device const half *p = (device const half *)w + ulong(r) * k + k0 + sub * 8u;
         v0 = float4(half4(*(device const packed_half4 *)(p)));
@@ -37,14 +37,18 @@ static inline void mm_load_w8(
         v1 = as_type<float4>(uint4(ushort4(*(device const packed_ushort4 *)(p + 4u))) << 16u);
     } else if constexpr (KIND == MM_FP8) {
         device const uchar *p = w + ulong(r) * k + k0 + sub * 8u;
-        v0 = mm_e4m3_4(uchar4(*(device const packed_uchar4 *)(p)));
-        v1 = mm_e4m3_4(uchar4(*(device const packed_uchar4 *)(p + 4u)));
+        uchar4 q0 = uchar4(*(device const packed_uchar4 *)(p));
+        uchar4 q1 = uchar4(*(device const packed_uchar4 *)(p + 4u));
+        v0 = lut ? float4(lut[q0.x], lut[q0.y], lut[q0.z], lut[q0.w]) : mm_e4m3_4(q0);
+        v1 = lut ? float4(lut[q1.x], lut[q1.y], lut[q1.z], lut[q1.w]) : mm_e4m3_4(q1);
     } else if constexpr (KIND == MM_MXFP8) {
-        device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 33u;
+        device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 33ull;
         float sc = as_type<float>(uint(b[0]) << 23u);
         device const uchar *p = b + 1u + sub * 8u;
-        v0 = mm_e4m3_4(uchar4(*(device const packed_uchar4 *)(p))) * sc;
-        v1 = mm_e4m3_4(uchar4(*(device const packed_uchar4 *)(p + 4u))) * sc;
+        uchar4 q0 = uchar4(*(device const packed_uchar4 *)(p));
+        uchar4 q1 = uchar4(*(device const packed_uchar4 *)(p + 4u));
+        v0 = (lut ? float4(lut[q0.x], lut[q0.y], lut[q0.z], lut[q0.w]) : mm_e4m3_4(q0)) * sc;
+        v1 = (lut ? float4(lut[q1.x], lut[q1.y], lut[q1.z], lut[q1.w]) : mm_e4m3_4(q1)) * sc;
     } else if constexpr (KIND == MM_Q8_0) {
         device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 34u;
         float sc = float(*(device const half *)b);
@@ -358,30 +362,39 @@ constant uint MM_TX_STRIDE = 40u;
 using MmTxDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
 using MmTxGrpB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
 
-// Metal 4 matmul2d prefill with bfloat weight SMEM.
-template <uint KIND, uint BM, uint BN>
+// Metal 4 matmul2d with bfloat SMEM, LUT, split-K.
+template <uint KIND, uint BM, uint BN, uint NSG>
 static inline void mm_tx_body(
     device const float *x, device const uchar *w, device float *out,
-    uint m, uint n, uint k, uint tg_id, uint tid, threadgroup bfloat sb[BN][MM_TX_STRIDE]) {
+    uint m, uint n, uint k, uint ks, uint2 tg, uint tid,
+    threadgroup bfloat sb[BN][MM_TX_STRIDE], threadgroup float *lut) {
+    constexpr bool USE_LUT = (KIND == MM_MXFP8) || (KIND == MM_FP8);
+    if constexpr (USE_LUT) {
+        if (tid < 64u) { uint b = tid << 2u; *(threadgroup float4 *)(&lut[b]) = mm_e4m3_4(uchar4(b, b + 1u, b + 2u, b + 3u)); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     uint tiles_m = (m + BM - 1u) / BM, tiles_n = (n + BN - 1u) / BN, band = min(16u, tiles_m);
-    uint group = tg_id / (band * tiles_n), rem = tg_id - group * (band * tiles_n);
+    uint group = tg.x / (band * tiles_n), rem = tg.x - group * (band * tiles_n);
     uint first_m = group * band, rows_in = min(band, tiles_m - first_m);
     uint row0 = (first_m + rem % rows_in) * BM, col0 = (rem / rows_in) * BN;
     if (row0 >= m || col0 >= n) return;
     uint rem_m = min(BM, m - row0), rem_n = min(BN, n - col0);
+    uint nsteps = k / MM_BK, chunk = (nsteps + ks - 1u) / ks;
+    uint s0 = tg.y * chunk, s1 = min(nsteps, s0 + chunk);
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, MM_BK, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    matmul2d<desc, execution_simdgroups<NSG>> op;
     auto acc = op.template get_destination_cooperative_tensor<MmTxDevF, MmTxGrpB, float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
     MmTxGrpB tb(&sb[0][0], dextents<int32_t, 2>(int(MM_BK), int(rem_n)), array<int32_t, 2>({1, int(MM_TX_STRIDE)}));
     uint sub = tid & 3u, c = sub * 8u, r0 = tid >> 2u;
-    for (uint k0 = 0u; k0 < k; k0 += MM_BK) {
+    for (uint st = s0; st < s1; st++) {
+        uint k0 = st * MM_BK;
         #pragma unroll
-        for (uint r = r0; r < BN; r += 32u) {
+        for (uint r = r0; r < BN; r += NSG * 8u) {
             float4 b0 = 0.0f, b1 = 0.0f;
-            if (col0 + r < n) mm_load_w8<KIND>(w, col0 + r, k0, sub, k, b0, b1);
+            if (col0 + r < n) mm_load_w8<KIND>(w, col0 + r, k0, sub, k, b0, b1, USE_LUT ? lut : nullptr);
             *(threadgroup bfloat4 *)(&sb[r][c]) = bfloat4(b0);
             *(threadgroup bfloat4 *)(&sb[r][c + 4u]) = bfloat4(b1);
         }
@@ -390,19 +403,35 @@ static inline void mm_tx_body(
         op.run(ta, tb, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    acc.store(MmTxDevF(out + ulong(row0) * n + col0, dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(n)})));
+    device float *dst = out + ulong(tg.y) * ulong(m) * ulong(n);
+    acc.store(MmTxDevF(dst + ulong(row0) * n + col0, dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(n)})));
 }
 
-#define MM_TX_PAIR(S, K) \
-kernel void mm_tx32_##S(MM_ARGS) { threadgroup bfloat sb[64u][MM_TX_STRIDE]; mm_tx_body<K, 32u, 64u>(x, w, out, m, n, k, tg_id, tid, sb); } \
-kernel void mm_tx64_##S(MM_ARGS) { threadgroup bfloat sb[128u][MM_TX_STRIDE]; mm_tx_body<K, 64u, 128u>(x, w, out, m, n, k, tg_id, tid, sb); }
+#define MM_TX_ARGS \
+    device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
+    device float *out [[buffer(2)]], constant uint &m [[buffer(3)]], \
+    constant uint &n [[buffer(4)]], constant uint &k [[buffer(5)]], \
+    constant uint &ks [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]
 
-MM_TX_PAIR(f16, MM_F16)
-MM_TX_PAIR(fp8, MM_FP8)
-MM_TX_PAIR(mxfp8, MM_MXFP8)
-MM_TX_PAIR(q8_0, MM_Q8_0)
-MM_TX_PAIR(int4_g32, MM_INT4_G32)
-MM_TX_PAIR(q4_0, MM_Q4_0)
+#define MM_TX_ONE(NAME, K, BM, BN, NSG) \
+kernel void NAME(MM_TX_ARGS) { \
+    threadgroup bfloat sb[BN][MM_TX_STRIDE]; \
+    threadgroup float lut[((K) == MM_MXFP8 || (K) == MM_FP8) ? 256u : 1u]; \
+    mm_tx_body<K, BM, BN, NSG>(x, w, out, m, n, k, ks, tg, tid, sb, lut); \
+}
+
+#define MM_TX_TRIPLE(S, K) \
+    MM_TX_ONE(mm_tx16_##S, K, 16u, 32u, 4u) \
+    MM_TX_ONE(mm_tx32_##S, K, 32u, 64u, 4u) \
+    MM_TX_ONE(mm_tx64_##S, K, 64u, 128u, 8u)
+
+MM_TX_TRIPLE(f16, MM_F16)
+MM_TX_TRIPLE(fp8, MM_FP8)
+MM_TX_TRIPLE(mxfp8, MM_MXFP8)
+MM_TX_TRIPLE(q8_0, MM_Q8_0)
+MM_TX_TRIPLE(int4_g32, MM_INT4_G32)
+MM_TX_TRIPLE(q4_0, MM_Q4_0)
 
 // Coalesced MXFP8/FP8 to BF16 dequant for large-M prefill.
 template <bool MX>
