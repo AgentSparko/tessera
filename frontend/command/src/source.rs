@@ -136,6 +136,7 @@ fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let machine = Machine {
         backend: &specs.backend,
+        arch: &specs.arch,
         version: release(),
         bytes: crate::size::room(&specs),
     };

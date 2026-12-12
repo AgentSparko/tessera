@@ -36,24 +36,33 @@ fn picks_recipes() {
             {{"tessera":{{"backend":"{backend}","bytes":{gb}000000000,"tesserax":">={gate}"}}}}}}"#
         ));
     }
+    for (path, auto_select) in [("new", true), ("manual", false)] {
+        entries.push(format!(
+            r#"{{"path":"{path}","model":"ink","count":1,"status":"stable","kindling":
+            {{"tessera":{{"backend":"cuda","arch":"sm_120","auto_select":{auto_select},
+            "bytes":31000000000,"tesserax":">=0.4.8"}}}}}}"#
+        ));
+    }
     let index = Index::parse(&format!(r#"{{"recipes":[{}]}}"#, entries.join(","))).unwrap();
     let v = Some("0.4.8");
-    for (spec, backend, version, gb, want) in [
-        ("ink", "metal", v, 32, "ink/mac/1x/a-tessera"),
-        ("ink", "cuda", v, 32, "ink/gpu/1x/a-tessera"),
-        ("ink", "cuda", v, 128, "needs tesserax >=0.5.13"),
-        ("ink:cuda", "metal", v, 64, "ink/spark/1x/a-tessera"),
-        ("ink:2x", "cuda", v, 128, "ink/spark/2x/a-tessera"),
-        ("ink", "metal", v, 16, "needs 20.0 GB"),
-        ("other", "metal", v, 32, "models are ink"),
-        ("ink:rocm", "metal", v, 32, "kindling:ink:metal"),
-        ("ink", "metal", Some("0.0.9"), 32, "0.0.9: upgrade"),
+    for (spec, backend, arch, version, gb, want) in [
+        ("ink", "metal", "", v, 32, "ink/mac/1x/a-tessera"),
+        ("ink", "cuda", "sm_89", v, 32, "ink/gpu/1x/a-tessera"),
+        ("ink", "cuda", "sm_86", v, 32, "ink/gpu/1x/a-tessera"),
+        ("ink", "cuda", "sm_120", v, 32, "new"),
+        ("ink", "cuda", "", v, 128, "needs tesserax >=0.5.13"),
+        ("ink:cuda", "metal", "", v, 64, "ink/spark/1x/a-tessera"),
+        ("ink:2x", "cuda", "", v, 128, "ink/spark/2x/a-tessera"),
+        ("ink", "metal", "", v, 16, "needs 20.0 GB"),
+        ("other", "metal", "", v, 32, "models are ink"),
+        ("ink:rocm", "metal", "", v, 32, "kindling:ink:metal"),
+        ("ink", "metal", "", Some("0.0.9"), 32, "0.0.9: upgrade"),
     ] {
-        let bytes = gb * 1_000_000_000;
         let machine = Machine {
             backend,
+            arch,
             version,
-            bytes,
+            bytes: gb * 1_000_000_000,
         };
         let got = match index.pick(&Spec::parse(spec).unwrap(), &machine) {
             Ok(entry) => entry.path.clone(),

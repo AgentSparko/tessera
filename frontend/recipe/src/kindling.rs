@@ -27,6 +27,7 @@ pub struct Spec {
 /// The machine a recipe must fit.
 pub struct Machine<'a> {
     pub backend: &'a str,
+    pub arch: &'a str,
     /// This build's release. `None` skips version gates.
     pub version: Option<&'a str>,
     /// Bytes that weights can fill.
@@ -57,6 +58,8 @@ struct Kindling {
 #[derive(Debug, Deserialize)]
 struct Tessera {
     backend: String,
+    arch: Option<String>,
+    auto_select: Option<bool>,
     #[serde(flatten)]
     needs: Needs,
 }
@@ -112,7 +115,14 @@ impl Index {
                 continue;
             };
             models.insert(entry.model.as_str());
-            if !entry.model.eq_ignore_ascii_case(model) || entry.status == "retired" {
+            if !entry.model.eq_ignore_ascii_case(model)
+                || entry.status == "retired"
+                || tessera.auto_select == Some(false)
+                || tessera
+                    .arch
+                    .as_deref()
+                    .is_some_and(|arch| !crate::profile::glob_match(arch, machine.arch))
+            {
                 continue;
             }
             choices.insert(match entry.count {
