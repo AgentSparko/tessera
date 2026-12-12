@@ -210,6 +210,10 @@
           "takes": true
         },
         {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
           "flag": "--cors-origin",
           "takes": true
         },
@@ -545,6 +549,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -950,6 +958,10 @@
           "takes": true
         },
         {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
           "flag": "--cors-origin",
           "takes": true
         },
@@ -1307,6 +1319,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -1681,6 +1697,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {

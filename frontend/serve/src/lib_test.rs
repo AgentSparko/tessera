@@ -37,6 +37,11 @@ fn api_key_auth() {
     let mut o = crate::start::Options::default();
     assert!(o.flag("--api-key", String::new()).is_none());
     assert!(o.flag("--api-key", "k".into()).is_some());
+    let key = "--api-key-file";
+    assert!(o.flag(key, "Cargo.toml".into()).is_none());
+    let mut file = crate::start::Options::default();
+    assert!(file.flag(key, "Cargo.toml".into()).is_some());
+    assert!(file.flag("--api-key", "k".into()).is_none());
     let (chat, messages) = ("/v1/chat/completions", "/v1/messages");
     let ws = (
         "sec-websocket-protocol",

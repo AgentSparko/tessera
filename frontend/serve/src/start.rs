@@ -25,7 +25,7 @@ use tessera_tasks::loopguard::Spec as LoopGuard;
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
 [--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
-    let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
+    let tail = "[--max-connections <n>] [--api-key <key>] [--api-key-file <path>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
 }
@@ -98,6 +98,8 @@ pub struct Options {
     pub max_connections: usize,
     /// Optional API key required on non-health routes.
     pub api_key: Option<String>,
+    /// `api_key` came from `--api-key-file`.
+    pub key_from_file: bool,
     /// Optional `Access-Control-Allow-Origin` response header value.
     pub cors_origin: Option<String>,
     /// A recipe module that may build the model's graph.
@@ -163,6 +165,7 @@ impl Default for Options {
             kernel_cache: None,
             max_connections: 64,
             api_key: None,
+            key_from_file: false,
             cors_origin: None,
             module: None,
             lower: None,
@@ -296,7 +299,14 @@ impl Options {
             }
             "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
             "--max-connections" => self.max_connections = value.parse().ok()?,
-            "--api-key" => self.api_key = Some((!value.is_empty()).then_some(value)?),
+            "--api-key" if !self.key_from_file => {
+                self.api_key = Some((!value.is_empty()).then_some(value)?)
+            }
+            "--api-key-file" if self.api_key.is_none() => {
+                let key = std::fs::read_to_string(value).ok()?;
+                self.api_key = Some((!key.trim().is_empty()).then(|| key.trim().to_owned())?);
+                self.key_from_file = true;
+            }
             "--cors-origin" => {
                 let ok = !value.is_empty() && !value.contains(['\r', '\n']);
                 self.cors_origin = Some(ok.then_some(value)?);
