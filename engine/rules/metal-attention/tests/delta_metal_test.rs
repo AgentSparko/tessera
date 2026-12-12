@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{advance, has, m4_pro, metal};
+use common::{advance, apple, has, m4_pro, metal};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -331,6 +331,12 @@ fn kda_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4]) -> Graph {
 
 #[test]
 fn kda_metal_matches() {
+    let dev = Device::guess(&host()).on(apple("applegpu_g17d", "M5", 80, 1228e9));
+    let g_lg = kda_graph(8, [64, 64, 128, 128]);
+    for r in [1u64, 2048] {
+        let p = lower(&g_lg, 0, &[(Seqs, 8), (Rows, r)], &dev).unwrap();
+        assert!(has(&p, "kda_metal_rows"));
+    }
     let Some(settings) = metal() else {
         return;
     };
@@ -343,36 +349,40 @@ fn kda_metal_matches() {
         (128, 128, Some(BF16_FORM), "", 5e-2),
     ];
     for &(dk, dv, act_pin, knob, tol) in cases {
-        let (seqs, heads, kv) = (4u64, 4u64, 4u64);
-        let g = kda_graph(seqs, [heads, kv, dk, dv]);
-        let mut store = Store::default();
-        let mut runner = None;
-        for (slots, pos) in ragged() {
+        let g = kda_graph(4, [4, 4, dk, dv]);
+        let (mut store, mut runner) = (Store::default(), None);
+        let extra = [
+            (
+                [0; 40].into_iter().chain([2; 10]).collect(),
+                (0..40).chain(0..10).collect(),
+            ),
+            (vec![0, 0, 2], vec![40, 40, 10]),
+        ];
+        for (slots, pos) in ragged().into_iter().chain(extra) {
             let n = slots.len();
             let mut mk = |sh: Vec<usize>, sc: f32, bias: f32| {
                 let len: usize = sh.iter().product();
                 Tensor::f32(sh, (0..len).map(|_| draws.draw() * sc + bias).collect())
             };
             let inputs = [
-                mk(vec![n, kv as usize, dk as usize], 0.2, 0.0),
-                mk(vec![n, kv as usize, dk as usize], 0.2, 0.0),
-                mk(vec![n, heads as usize, dv as usize], 0.5, 0.0),
-                mk(vec![n, heads as usize, dk as usize], 0.5, -0.5),
-                mk(vec![n, heads as usize], 0.2, 0.5),
+                mk(vec![n, 4, dk as usize], 0.2, 0.0),
+                mk(vec![n, 4, dk as usize], 0.2, 0.0),
+                mk(vec![n, 4, dv as usize], 0.5, 0.0),
+                mk(vec![n, 4, dk as usize], 0.5, -0.5),
+                mk(vec![n, 4], 0.2, 0.5),
                 Tensor::u32(vec![n], slots),
                 Tensor::u32(vec![n], pos),
             ];
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
             let mut pins = Pins::default();
             if let Some(f) = act_pin {
-                pins.activations = f;
-                pins.outputs = f;
+                (pins.activations, pins.outputs) = (f, f);
             }
             let mut dev = Device::guess(&settings).pinned(pins);
             if !knob.is_empty() {
                 dev.knobs.parse(knob).unwrap();
             }
-            let plan = lower(&g, 0, &[(Seqs, seqs), (Rows, n as u64)], &dev).unwrap();
+            let plan = lower(&g, 0, &[(Seqs, 4), (Rows, n as u64)], &dev).unwrap();
             assert!(has(&plan, "kda_metal_rows"), "dk={dk} {knob}");
             let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
             let got_f = got.floats().unwrap();

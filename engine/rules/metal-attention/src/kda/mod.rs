@@ -35,7 +35,7 @@ fn default_v_split(d: &sites::Delta) -> usize {
     } else {
         1
     };
-    want.min(d.width.div_ceil(16).max(1))
+    want.min(d.width.div_ceil(8).max(1))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -89,7 +89,7 @@ fn kda_emits(k: &MetalKdaRows, form: &dyn Stored) -> bool {
 }
 
 fn kda_needs(k: &MetalKdaRows) -> Needs {
-    let smem = (3 * 8 * k.site.key_width + 36) * 4;
+    let smem = (3 * 16 * k.site.key_width + 68) * 4;
     Needs::metal(k.threads, smem)
 }
 
@@ -111,7 +111,7 @@ fn kda_load(k: &MetalKdaRows, _: usize) -> Option<Load> {
         group: k.threads,
         trips: rows,
         trip: Ops {
-            float: (d.key_width * 4) as f64,
+            float: d.key_width as f64,
             special: (d.key_width as f64) / (k.threads as f64),
             ..Ops::default()
         },
@@ -172,9 +172,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
     let v_split = tune.v_split(|| default_v_split(&site)).clamp(1, 8);
     let v_cols = site.width.div_ceil(v_split);
-    let sgs = v_cols.div_ceil(16).clamp(1, 8);
+    let sgs = v_cols.div_ceil(8).clamp(1, 8);
     let threads = sgs * 32;
-    let j_tiles = site.width.div_ceil(sgs * 16).max(1);
+    let j_tiles = site.width.div_ceil(sgs * 8).max(1);
     let entry = if site.key_width == 128 {
         "kda_rows_128"
     } else {

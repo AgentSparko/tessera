@@ -13,6 +13,7 @@ tessera_registry::knob_table! {
     splits, knob 1..=32, unset;
     split_goal, knob 1..=256, dynamic;
     split_min_keys = 256, knob 64..=4096;
+    bk32_min_rows = 128, knob 1..=65536;
 }
 
 const MMA_THREADS: usize = 512;
@@ -24,7 +25,9 @@ const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("mla_metal.m
 const SOURCE_M4: &str = concat!(
     "// tessera:safe_math\n// tessera:metal4\n",
     include_str!("kv.metal"),
-    include_str!("mla_metal.metal")
+    include_str!("mla_metal.metal"),
+    "\n",
+    include_str!("mla_metal_tx.metal")
 );
 /// Low default guess so Metal prefers native MLA attention.
 const GUESS: f64 = 1.0e-12;
@@ -155,7 +158,9 @@ impl Spec {
     }
 
     fn tile_keys(&self) -> usize {
-        if self.group_heads >= 16 {
+        if self.entry.contains("_bk32_") {
+            32
+        } else if self.group_heads >= 16 {
             if self.kv_form.name() == "f32" { 8 } else { 16 }
         } else {
             4
@@ -484,12 +489,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let window = a.mask.window(most);
     let span = window.0.saturating_add(window.1).saturating_add(1);
     let seen = picks.min(keys.most()).min(span).max(1);
-    let splits = split_kv(
-        Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
-        rows,
-        hgroups,
-        seen,
-    );
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
+    let splits = split_kv(tune, rows, hgroups, seen);
     let spec = Spec {
         rows,
         keys,
@@ -550,6 +551,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
     };
     emit(spec, 0, false);
+    let bk32 = rows >= tune.bk32_min_rows();
     let tx_entry = match (width, out_width, heads <= 32, kv_form.name()) {
         (MLA_WIDTH, MLA_LATENT, true, "bf16") => Some((32, 256, 22_528, "mla_tx32_512_bf16")),
         (MLA_WIDTH, MLA_LATENT, true, "f16") => Some((32, 256, 22_528, "mla_tx32_512_f16")),
@@ -565,6 +567,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (MLA_LATENT, MLA_LATENT, true, "int4_512") => {
             Some((32, 256, 20_480, "mla_tx32_nope_512_int4"))
         }
+        (MLA_LATENT, MLA_LATENT, false, "bf16") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_bf16"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "f16") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_f16"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "fp8") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_fp8"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "int4_512") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_int4"))
+        }
         (MLA_LATENT, MLA_LATENT, false, "bf16") => Some((64, 512, 24_576, "mla_tx_nope_512_bf16")),
         (MLA_LATENT, MLA_LATENT, false, "f16") => Some((64, 512, 24_576, "mla_tx_nope_512_f16")),
         (MLA_LATENT, MLA_LATENT, false, "fp8") => Some((64, 512, 24_576, "mla_tx_nope_512_fp8")),
@@ -576,12 +590,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some((tx_gh, tx_threads, tx_smem, te)) = tx_entry
         && matches!(q_form.name(), "f32" | "bf16")
     {
-        let tx_splits = split_kv(
-            Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
-            rows,
-            heads.div_ceil(tx_gh),
-            seen,
-        );
+        let tx_splits = split_kv(tune, rows, heads.div_ceil(tx_gh), seen);
         if tx_gh > 32 || tx_splits <= 2 {
             let cast_q = q_form.name() == "f32" && (rows >= 8 || seen >= 1024);
             let tx_spec = Spec {

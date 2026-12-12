@@ -471,15 +471,8 @@ fn mla_nope512_parity() {
     let int4 = named("int4").expect("int4 form");
     let q_bf = Some(BF16_FORM);
     // Heads, width, KV form, query pin, tensor ops, entry, tolerance.
-    type Case = (
-        u64,
-        u64,
-        &'static dyn Load,
-        Option<&'static dyn Load>,
-        bool,
-        &'static str,
-        f32,
-    );
+    type F = &'static dyn Load;
+    type Case = (u64, u64, F, Option<F>, bool, &'static str, f32);
     let cases: [Case; 8] = [
         (64, 512, f32_form, None, true, "mla_mma_nope_512_f32", 5e-3),
         (64, 512, BF16_FORM, None, true, "mla_tx_nope_512_bf16", 5e-2),
@@ -536,7 +529,27 @@ fn mla_nope512_parity() {
             if (dev.platform.limits.tensor_ops || !want_entry.starts_with("mla_tx"))
                 && (heads > 32 || splits(&plan, MLA) <= 2)
             {
-                assert_eq!(entry, want_entry, "w={} kv={}", width, kv_form.name());
+                let expect = if n >= 128 && want_entry.starts_with("mla_tx_nope_512_") {
+                    want_entry.replacen("mla_tx_nope_512_", "mla_tx_nope_512_bk32_", 1)
+                } else {
+                    want_entry.to_string()
+                };
+                assert_eq!(entry, expect, "w={} kv={}", width, kv_form.name());
+                if n >= 128 && want_entry == "mla_tx_nope_512_bf16" && q_pin.is_none() {
+                    let mut td = dev.clone();
+                    td.knobs.parse("mla_metal:bk32_min_rows=256").unwrap();
+                    let tp = lower(&g, 0, &sizes, &td).unwrap();
+                    assert_eq!(
+                        tp.steps
+                            .iter()
+                            .find(|s| s.kernel.name() == "mla_metal")
+                            .unwrap()
+                            .kernel
+                            .source()
+                            .entry(),
+                        want_entry
+                    );
+                }
             }
             let got = advance(&mut runner, plan, &settings, Some(&sinks_w), &inputs).remove(0);
             let got_f = got.floats().unwrap();
