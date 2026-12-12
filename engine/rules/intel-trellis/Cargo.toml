@@ -17,5 +17,10 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]
+tessera-engine-settings = { workspace = true }
+tessera-gpukit = { workspace = true }
 tessera-intel-trellis = { path = ".", features = ["testutil"] }
+tessera-interp = { workspace = true }
+tessera-run = { workspace = true }
+tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }

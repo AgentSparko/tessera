@@ -3,6 +3,14 @@
 #ifndef INTEL_TRELLIS_MOE
 #define INTEL_TRELLIS_MOE
 
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+// Enable 8-col/lane pipelined v2 unless disabled at runtime.
+#ifndef TRELLIS_MOE_V2
+#define TRELLIS_MOE_V2 1u
+#endif
+
 #define TRELLIS_X_BF16 1u
 #define TRELLIS_UP_CAP 2u
 #define TRELLIS_UP_BF16 4u
@@ -14,6 +22,396 @@
 #define TRELLIS_DOWN_BF16 1u
 #define TRELLIS_WEIGHT_BF16 2u
 #define TRELLIS_OUT_BF16 4u
+
+// Shared SwiGLU epilogue with optional caps, clamps and bf16.
+#define MOE_SWIGLU(G, U, UC, UL, UB, GC, GL, IB, UCAP, GCAP, ACT)   \
+    do {                                                             \
+        float g_ = (G), u_ = (U);                                    \
+        if (UC) {                                                    \
+            u_ = (UCAP) * tanh(u_ / (UCAP));                         \
+        } else if (UL) {                                             \
+            u_ = clamp(u_, -(UCAP), (UCAP));                         \
+        }                                                            \
+        if (UB) {                                                    \
+            u_ = tbf(tbfbits(u_));                                   \
+        }                                                            \
+        float a_;                                                    \
+        if (GC) {                                                    \
+            float sc_ = ((GCAP) * tanh(g_ / (GCAP))) * 0.5f;         \
+            a_ = (sc_ + sc_ * tanh(0.5f * g_)) * u_;                 \
+        } else if (GL) {                                             \
+            float t_ = fmin(g_, (GCAP));                             \
+            a_ = (t_ / (1.0f + exp(-t_))) * u_;                      \
+        } else {                                                     \
+            a_ = (g_ / (1.0f + exp(-g_))) * u_;                      \
+        }                                                            \
+        (ACT) = (IB) ? tbf(tbfbits(a_)) : a_;                        \
+    } while (0)
+
+#if TRELLIS_MOE_V2 == 1u
+
+// 128-point WHT in registers, matching `twht` stage order.
+static inline void moe_wht128(float v[8]) {
+    uint lane = (uint)get_sub_group_local_id();
+#pragma unroll
+    for (uint m = 1u; m < 16u; m <<= 1u) {
+        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
+        }
+    }
+#pragma unroll
+    for (uint b = 1u; b < 8u; b <<= 1u) {
+        float t[8];
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            t[i] = v[i];
+        }
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
+        }
+    }
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] *= TRELLIS_INV_SQRT128;
+    }
+}
+
+// Shuffle word `q` out of a 32-word sub-group window.
+static inline uint moe_word(uint q, uint w0, uint w1) {
+    return (q < 16u) ? sub_group_shuffle(w0, q) : sub_group_shuffle(w1, q - 16u);
+}
+
+// Load 16-word or 32-word tile rows via block reads.
+static inline uint2 moe_tile_words(global const uint *tw, uint lane, uint wc) {
+    uint w0 = (wc >= 16u) ? intel_sub_group_block_read(tw) : (lane < wc ? tw[lane] : 0u);
+    uint w1;
+    if (wc >= 32u) {
+        w1 = intel_sub_group_block_read(tw + 16u);
+    } else if (wc > 16u) {
+        w1 = lane + 16u < wc ? tw[16u + lane] : 0u;
+    } else {
+        w1 = 0u;
+    }
+    return (uint2)(w0, w1);
+}
+
+// 32 bits from bit H across two tile words.
+#define MOE_WIN(WA, WB, H) ((uint)((WA) << (H)) | ((uint)(WB) >> 1u) >> (31u - (H)))
+
+// 16-bit e4m3 narrow of one f16 pattern.
+static inline float moe_e4m3_u16(ushort h) {
+    ushort ax = h & (ushort)0x7FFFu;
+    ushort r = (ushort)((h + (ushort)0x003Fu + ((h >> (ushort)7u) & (ushort)1u)) & (ushort)0xFF80u);
+    half sm = (as_half(ax) + (half)2.0f) - (half)2.0f;
+    ushort b = (ushort)((h & (ushort)0x8000u) | as_ushort(sm));
+    return (float)as_half((ushort)(ax < (ushort)0x2400u ? b : r));
+}
+
+// Decode one codebook row pair for `book`.
+static inline float2 moe_pair_w(uint st0, uint st1, uint book) {
+    if (book == BOOK_PMCGX) {
+        ushort2 a2 = as_ushort2(((st0 * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        ushort2 b2 = as_ushort2(((st0 * TRELLIS_PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        ushort h0 = as_ushort(as_half(a2.x) + as_half(b2.y));
+        ushort h1 = as_ushort(as_half(a2.y) + as_half(b2.x));
+        return (float2)(moe_e4m3_u16(h0), moe_e4m3_u16(h1));
+    }
+    if (book == BOOK_MCG) {
+        ushort2 a0 = as_ushort2(((st0 * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        ushort2 a1 = as_ushort2(((st1 * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        ushort h0 = as_ushort(as_half(a0.x) + as_half(a0.y));
+        ushort h1 = as_ushort(as_half(a1.x) + as_half(a1.y));
+        return (float2)(moe_e4m3_u16(h0), moe_e4m3_u16(h1));
+    }
+    if (book == BOOK_PMUL1X_F16) {
+        return (float2)(tpmul1x_f16_fast(st0, 0u), tpmul1x_f16_fast(st0, 1u));
+    }
+    if (book == BOOK_PMUL1X) {
+        return (float2)(tpmul1x_fast(st0, 0u), tpmul1x_fast(st0, 1u));
+    }
+    return (float2)(tmul1_fast(st0), tmul1_fast(st1));
+}
+
+// Load four contiguous output tiles per sub-group.
+#define MOE_LOAD4(WP, PTR, LANE, WC)                       \
+    do {                                                   \
+        (WP)[0] = moe_tile_words((PTR), (LANE), (WC));     \
+        (WP)[1] = moe_tile_words((PTR) + (WC), (LANE), (WC)); \
+        (WP)[2] = moe_tile_words((PTR) + 2u * (WC), (LANE), (WC)); \
+        (WP)[3] = moe_tile_words((PTR) + 3u * (WC), (LANE), (WC)); \
+    } while (0)
+
+// Extract state for tile row `r` from `(w0, w1)`.
+static inline uint moe_row_state(uint r, uint lane, uint w0, uint w1, uint k2, uint book, uint wc) {
+    uint s = tstart(tslot(r, lane), k2, book);
+    uint q = s >> 5u;
+    uint qn = (q + 1u == wc) ? 0u : q + 1u;
+    uint sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    return MOE_WIN(moe_word(q, w0, w1), moe_word(qn, w0, w1), s & 31u) >> sh;
+}
+
+// 16-row tile dot product against activation register `xt`.
+static inline float moe_dot_tile(uint w0, uint w1, float xt, uint lane,
+                                 uint k2, uint book, uint wc) {
+    float t0 = 0.0f, t1 = 0.0f;
+    if (k2 == 8u && book >= BOOK_PMCGX) {
+        uint q0 = (lane < 8u) ? ((lane * 4u + 31u) & 31u) : ((lane - 8u) * 4u);
+        uint sh_lo = (lane < 8u) ? 20u : 4u;
+        uint sh_hi = (lane < 8u) ? 28u : 12u;
+        uint rsh_lo = 32u - sh_lo;
+        uint rsh_hi = 32u - sh_hi;
+        if (book == BOOK_PMCGX || book == BOOK_PMUL1X_F16) {
+            uint wq[5];
+#pragma unroll
+            for (uint e = 0u; e < 5u; e++) {
+                wq[e] = moe_word((q0 + e) & 31u, w0, w1);
+            }
+#pragma unroll
+            for (uint p = 0u; p < 4u; p++) {
+                uint st = ((wq[p] << sh_lo) | (wq[p + 1u] >> rsh_lo)) >> 12u;
+                float2 w = moe_pair_w(st, st, book);
+                t0 = fma(w.s0, sub_group_broadcast(xt, p << 1u), t0);
+                t1 = fma(w.s1, sub_group_broadcast(xt, (p << 1u) + 1u), t1);
+            }
+#pragma unroll
+            for (uint p = 0u; p < 4u; p++) {
+                uint st = ((wq[p] << sh_hi) | (wq[p + 1u] >> rsh_hi)) >> 12u;
+                float2 w = moe_pair_w(st, st, book);
+                t0 = fma(w.s0, sub_group_broadcast(xt, (p + 4u) << 1u), t0);
+                t1 = fma(w.s1, sub_group_broadcast(xt, ((p + 4u) << 1u) + 1u), t1);
+            }
+        } else {
+#pragma unroll 1
+            for (uint p = 0u; p < 8u; p++) {
+                uint qa = (q0 + (p & 3u)) & 31u;
+                uint qb = (qa + 1u) & 31u;
+                uint sh = (p < 4u) ? sh_lo : sh_hi;
+                uint rsh = (p < 4u) ? rsh_lo : rsh_hi;
+                uint st = ((moe_word(qa, w0, w1) << sh) | (moe_word(qb, w0, w1) >> rsh)) >> 12u;
+                float2 w = moe_pair_w(st, st, book);
+                t0 = fma(w.s0, sub_group_shuffle(xt, p << 1u), t0);
+                t1 = fma(w.s1, sub_group_shuffle(xt, (p << 1u) + 1u), t1);
+            }
+        }
+        return t0 + t1;
+    }
+    if (book == BOOK_PMCGX || book == BOOK_PMUL1X_F16) {
+#pragma unroll
+        for (uint p = 0u; p < 8u; p++) {
+            uint st = moe_row_state(p << 1u, lane, w0, w1, k2, book, wc);
+            float2 w = moe_pair_w(st, st, book);
+            t0 = fma(w.s0, sub_group_broadcast(xt, p << 1u), t0);
+            t1 = fma(w.s1, sub_group_broadcast(xt, (p << 1u) + 1u), t1);
+        }
+    } else {
+#pragma unroll 1
+        for (uint p = 0u; p < 8u; p++) {
+            uint st0 = moe_row_state(p << 1u, lane, w0, w1, k2, book, wc);
+            uint st1 = (book >= BOOK_PMCGX)
+                           ? st0
+                           : moe_row_state((p << 1u) + 1u, lane, w0, w1, k2, book, wc);
+            float2 w = moe_pair_w(st0, st1, book);
+            t0 = fma(w.s0, sub_group_shuffle(xt, p << 1u), t0);
+            t1 = fma(w.s1, sub_group_shuffle(xt, (p << 1u) + 1u), t1);
+        }
+    }
+    return t0 + t1;
+}
+
+// Pipelined 8-col/lane FC1 K-block loop for `[B0, B1)`.
+#define MOE_FC1_LOOP(B0, B1)                                                                \
+    do {                                                                                    \
+        if ((B0) < (B1)) {                                                                  \
+            ulong gbase_ =                                                                  \
+                tlocal(((B0) << 3u) + sg, ob << 3u, hidden, ffn, gside) *                   \
+                (ulong)(16u * TRELLIS_GK2);                                                 \
+            ulong ubase_ =                                                                  \
+                tlocal(((B0) << 3u) + sg, ob << 3u, hidden, ffn, uside) *                   \
+                (ulong)(16u * TRELLIS_UK2);                                                 \
+            ulong gblk_ = (ulong)((gside == TRELLIS_INPUT_SIDE) ? (ffn >> 1u) : 64u) *      \
+                          (ulong)gwc;                                                       \
+            ulong ublk_ = (ulong)((uside == TRELLIS_INPUT_SIDE) ? (ffn >> 1u) : 64u) *      \
+                          (ulong)uwc;                                                       \
+            global const uint *gp_ = (global const uint *)(gbase + gbase_);                 \
+            global const uint *up_ = (global const uint *)(ubase + ubase_);                 \
+            uint2 wp_[4], wn_[4];                                                           \
+            MOE_LOAD4(wp_, gp_, lane, gwc);                                                 \
+            for (uint bi_ = (B0); bi_ < (B1); bi_++) {                                      \
+                uint cb_ = bi_ << 7u;                                                       \
+                uint buf_ = (bi_ & 1u) << 1u;                                               \
+                if (sg < 2u) {                                                              \
+                    global const float *su_ = (sg == 0u) ? gsu : usu;                       \
+                    float xv_[8];                                                           \
+                    _Pragma("unroll") for (uint i_ = 0u; i_ < 8u; i_++) {                   \
+                        ulong ch_ = (ulong)(cb_ + (i_ << 4u)) + (ulong)lane;                \
+                        xv_[i_] = tloadf(x, xrow + ch_, x_bf) * su_[srow + ch_];            \
+                    }                                                                       \
+                    moe_wht128(xv_);                                                        \
+                    _Pragma("unroll") for (uint i_ = 0u; i_ < 8u; i_++) {                   \
+                        sm_red[buf_ + sg][(i_ << 4u) + lane] = xv_[i_];                     \
+                    }                                                                       \
+                }                                                                           \
+                barrier(CLK_LOCAL_MEM_FENCE);                                               \
+                float xgt_ = sm_red[buf_][(sg << 4u) + lane];                               \
+                float xut_ = sm_red[buf_ + 1u][(sg << 4u) + lane];                          \
+                MOE_LOAD4(wn_, gp_ + 4u * gwc, lane, gwc);                                  \
+                _Pragma("unroll") for (uint j_ = 0u; j_ < 4u; j_++) {                       \
+                    gacc[j_] += moe_dot_tile(wp_[j_].x, wp_[j_].y, xgt_, lane,              \
+                                             TRELLIS_GK2, TRELLIS_GBOOK, gwc);              \
+                }                                                                           \
+                MOE_LOAD4(wp_, up_, lane, uwc);                                             \
+                _Pragma("unroll") for (uint j_ = 0u; j_ < 4u; j_++) {                       \
+                    gacc[j_ + 4u] += moe_dot_tile(wn_[j_].x, wn_[j_].y, xgt_, lane,         \
+                                                  TRELLIS_GK2, TRELLIS_GBOOK, gwc);         \
+                }                                                                           \
+                MOE_LOAD4(wn_, up_ + 4u * uwc, lane, uwc);                                  \
+                _Pragma("unroll") for (uint j_ = 0u; j_ < 4u; j_++) {                       \
+                    uacc[j_] += moe_dot_tile(wp_[j_].x, wp_[j_].y, xut_, lane,              \
+                                             TRELLIS_UK2, TRELLIS_UBOOK, uwc);              \
+                }                                                                           \
+                gp_ += gblk_;                                                               \
+                up_ += ublk_;                                                               \
+                if (bi_ + 1u < (B1)) {                                                      \
+                    MOE_LOAD4(wp_, gp_, lane, gwc);                                         \
+                }                                                                           \
+                _Pragma("unroll") for (uint j_ = 0u; j_ < 4u; j_++) {                       \
+                    uacc[j_ + 4u] += moe_dot_tile(wn_[j_].x, wn_[j_].y, xut_, lane,         \
+                                                  TRELLIS_UK2, TRELLIS_UBOOK, uwc);         \
+                }                                                                           \
+            }                                                                               \
+        }                                                                                   \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                       \
+    } while (0)
+
+// Pipelined 8-col/lane Down K-block loop for one slot.
+#define MOE_DOWN_LOOP(ACC, DWB, DBASE, DBLK, MROW, BLOCKS)                                  \
+    do {                                                                                    \
+        if ((BLOCKS) > 0u) {                                                                \
+            global const uint *dp_ = (global const uint *)((DWB) + (DBASE));                \
+            uint2 wp_[4], wn_[4];                                                           \
+            MOE_LOAD4(wp_, dp_, lane, dwc);                                                 \
+            for (uint bi_ = 0u; bi_ < (BLOCKS); bi_++) {                                    \
+                float xt_ = mid[(MROW) + (ulong)((bi_ << 7u) + (sg << 4u) + lane)];         \
+                MOE_LOAD4(wn_, dp_ + 4u * dwc, lane, dwc);                                  \
+                _Pragma("unroll") for (uint j_ = 0u; j_ < 4u; j_++) {                       \
+                    (ACC)[j_] += moe_dot_tile(wp_[j_].x, wp_[j_].y, xt_, lane,              \
+                                              TRELLIS_DK2, TRELLIS_DBOOK, dwc);             \
+                }                                                                           \
+                dp_ += (DBLK);                                                              \
+                if (bi_ + 1u < (BLOCKS)) {                                                  \
+                    MOE_LOAD4(wp_, dp_, lane, dwc);                                         \
+                }                                                                           \
+                _Pragma("unroll") for (uint j_ = 0u; j_ < 4u; j_++) {                       \
+                    (ACC)[j_ + 4u] += moe_dot_tile(wn_[j_].x, wn_[j_].y, xt_, lane,         \
+                                                   TRELLIS_DK2, TRELLIS_DBOOK, dwc);        \
+                }                                                                           \
+            }                                                                               \
+        }                                                                                   \
+    } while (0)
+
+// Reduce 8 sub-groups into `DST[0..8]` on sub-group 0.
+#define MOE_RED_SG0(SRC, DST)                                        \
+    do {                                                             \
+        _Pragma("unroll") for (uint j_ = 0u; j_ < 8u; j_++) {        \
+            sm_red[sg][(j_ << 4u) + lane] = (SRC)[j_];               \
+        }                                                            \
+        barrier(CLK_LOCAL_MEM_FENCE);                                \
+        if (sg == 0u) {                                              \
+            _Pragma("unroll") for (uint j_ = 0u; j_ < 8u; j_++) {    \
+                float s_ = 0.0f;                                     \
+                _Pragma("unroll") for (uint r_ = 0u; r_ < 8u; r_++) {\
+                    s_ += sm_red[r_][(j_ << 4u) + lane];             \
+                }                                                    \
+                (DST)[j_] = s_;                                      \
+            }                                                        \
+        }                                                            \
+    } while (0)
+
+// Reduce 8 sub-groups and store one partial per thread.
+#define MOE_RED_STORE(SRC, OUT, IDX)                                 \
+    do {                                                             \
+        _Pragma("unroll") for (uint j_ = 0u; j_ < 8u; j_++) {        \
+            sm_red[sg][(j_ << 4u) + lane] = (SRC)[j_];               \
+        }                                                            \
+        barrier(CLK_LOCAL_MEM_FENCE);                                \
+        float s_ = 0.0f;                                             \
+        _Pragma("unroll") for (uint r_ = 0u; r_ < 8u; r_++) {        \
+            s_ += sm_red[r_][lid];                                   \
+        }                                                            \
+        (OUT)[(IDX)] = s_;                                           \
+    } while (0)
+
+// v2 subgroup init, accumulators and pipelined loop over `[B0, B1)`.
+#define MOE_FC1_V2_RUN(B0, B1)                                       \
+    uint sg = (uint)get_sub_group_id();                              \
+    uint lane = (uint)get_sub_group_local_id();                      \
+    ulong xrow = (ulong)(slot / repeat) * hidden;                    \
+    ulong srow = (ulong)raw * hidden;                                \
+    local float sm_red[8][128];                                      \
+    float gacc[8], uacc[8];                                          \
+    _Pragma("unroll") for (uint j = 0u; j < 8u; j++) {              \
+        gacc[j] = 0.0f;                                              \
+        uacc[j] = 0.0f;                                              \
+    }                                                                \
+    MOE_FC1_LOOP(B0, B1)
+
+#endif
+
+// v1 scalar FC1 loop for blocks `[B0, B1)`.
+#define MOE_V1_FC1_LOOP(B0, B1)                                                     \
+    do {                                                                            \
+        for (uint bi_ = (B0); bi_ < (B1); bi_++) {                                  \
+            uint cb_ = bi_ << 7u;                                                   \
+            float xv_ = tloadf(x, (ulong)(slot / repeat) * hidden + cb_ + lid, x_bf); \
+            sa[lid] = twht(xv_ * gsu[(ulong)raw * hidden + cb_ + lid], sm, lid);    \
+            sa_u[lid] = twht(xv_ * usu[(ulong)raw * hidden + cb_ + lid], sm, lid);  \
+            barrier(CLK_LOCAL_MEM_FENCE);                                           \
+            for (uint t_ = 0u; t_ < 8u; t_++) {                                     \
+                TRELLIS_TILE(gbase, (bi_ << 3u) + t_, sa, gacc, to, hidden, ffn,    \
+                             gside, TRELLIS_GK2, TRELLIS_GBOOK, gst, gwc, c);       \
+                TRELLIS_TILE(ubase, (bi_ << 3u) + t_, sa_u, uacc, to, hidden, ffn,  \
+                             uside, TRELLIS_UK2, TRELLIS_UBOOK, ust, uwc, c);       \
+            }                                                                       \
+            barrier(CLK_LOCAL_MEM_FENCE);                                           \
+        }                                                                           \
+    } while (0)
+
+// v1 SLM init, accumulators and scalar loop over `[B0, B1)`.
+#define MOE_FC1_V1_RUN(B0, B1)                                                      \
+    uint c = col & 15u, to = col >> 4u;                                             \
+    uint gst = (TRELLIS_GBOOK >= BOOK_PMCGX) ? 12u : 16u;                           \
+    uint ust = (TRELLIS_UBOOK >= BOOK_PMCGX) ? 12u : 16u;                           \
+    local float sa[128];                                                            \
+    local float sa_u[128];                                                          \
+    local float sm[128];                                                            \
+    float gacc = 0.0f, uacc = 0.0f;                                                 \
+    MOE_V1_FC1_LOOP(B0, B1)
+
+// v1 scalar Down loop for one routed slot.
+#define MOE_V1_DOWN_LOOP(DWB, MROW, ACC)                                            \
+    do {                                                                            \
+        for (uint cb_ = 0u; cb_ < ffn; cb_ += 128u) {                               \
+            sa[lid] = mid[(MROW) + cb_ + lid];                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                           \
+            uint base_ = cb_ >> 7u;                                                 \
+            for (uint t_ = 0u; t_ < 8u; t_++) {                                     \
+                TRELLIS_TILE((DWB), (base_ << 3u) + t_, sa, (ACC), to, ffn,         \
+                             out_dim, dside, TRELLIS_DK2, TRELLIS_DBOOK, dst, dwc, c); \
+            }                                                                       \
+            barrier(CLK_LOCAL_MEM_FENCE);                                           \
+        }                                                                           \
+    } while (0)
+
+// Shared FC1 weight headers for gate and up tensors.
+#define MOE_FC1_WEIGHTS                                                             \
+    uint gwc = 4u * TRELLIS_GK2, uwc = 4u * TRELLIS_UK2;                            \
+    uint gside = (*(global const uint *)(gw + 8u) & TRELLIS_SIDE_MASK);             \
+    uint uside = (*(global const uint *)(uw + 8u) & TRELLIS_SIDE_MASK);             \
+    global const uchar *gbase = gw + twbase(gw, b, hidden, ffn, TRELLIS_GK2);       \
+    global const uchar *ubase = uw + twbase(uw, b, hidden, ffn, TRELLIS_UK2)
 
 // Gate, up, SwiGLU and the down input rotation.
 #ifdef TRELLIS_FC1
@@ -53,64 +451,200 @@ kernel void intel_trellis_fc1(
     bool inner_bf = (flags & TRELLIS_INNER_BF16) != 0u;
     bool up_clamp = (flags & TRELLIS_UP_CLAMP) != 0u;
     bool gate_clamp = (flags & TRELLIS_GATE_CLAMP) != 0u;
-    uint c = col & 15u, to = col >> 4u;
-    uint gwc = 4u * TRELLIS_GK2, uwc = 4u * TRELLIS_UK2;
-    uint gst = (TRELLIS_GBOOK >= BOOK_PMCGX) ? 12u : 16u;
-    uint ust = (TRELLIS_UBOOK >= BOOK_PMCGX) ? 12u : 16u;
-    uint gside = (*(global const uint *)(gw + 8u) & TRELLIS_SIDE_MASK);
-    uint uside = (*(global const uint *)(uw + 8u) & TRELLIS_SIDE_MASK);
-    global const uchar *gbase = gw + twbase(gw, b, hidden, ffn, TRELLIS_GK2);
-    global const uchar *ubase = uw + twbase(uw, b, hidden, ffn, TRELLIS_UK2);
-    local float sa[128];
-    local float sa_u[128];
-    local float sm[128];
-    float gacc = 0.0f, uacc = 0.0f;
-    for (uint cb = 0u; cb < hidden; cb += 128u) {
-        float xv = tloadf(x, (ulong)(slot / repeat) * hidden + cb + lid, x_bf);
-        sa[lid] = twht(xv * gsu[(ulong)raw * hidden + cb + lid], sm, lid);
-        sa_u[lid] = twht(xv * usu[(ulong)raw * hidden + cb + lid], sm, lid);
-        barrier(CLK_LOCAL_MEM_FENCE);
-        uint base = cb >> 7u;
-        for (uint t = 0u; t < 8u; t++) {
-            TRELLIS_TILE(gbase, (base << 3u) + t, sa, gacc, to, hidden, ffn, gside, TRELLIS_GK2, TRELLIS_GBOOK,
-                         gst, gwc, c);
-        }
-        for (uint t = 0u; t < 8u; t++) {
-            TRELLIS_TILE(ubase, (base << 3u) + t, sa_u, uacc, to, hidden, ffn, uside, TRELLIS_UK2, TRELLIS_UBOOK,
-                         ust, uwc, c);
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+    MOE_FC1_WEIGHTS;
+#if TRELLIS_MOE_V2 == 1u
+    uint ob = get_group_id(0);
+    uint col_base = ob << 7u;
+    MOE_FC1_V2_RUN(0u, hidden >> 7u);
+    float g[8], u[8];
+    MOE_RED_SG0(gacc, g);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    MOE_RED_SG0(uacc, u);
+    if (sg != 0u) {
+        return;
     }
-    float g = twht(gacc, sm, lid) * gsv[(ulong)raw * ffn + col];
-    float u = twht(uacc, sm, lid) * usv[(ulong)raw * ffn + col];
-    if (up_capf) {
-        u = up_cap * tanh(u / up_cap);
-    } else if (up_clamp) {
-        u = clamp(u, -up_cap, up_cap);
+    moe_wht128(g);
+    moe_wht128(u);
+    float a[8];
+#pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        ulong ci = (ulong)raw * ffn + (ulong)(col_base + (j << 4u) + lane);
+        float act;
+        MOE_SWIGLU(g[j] * gsv[ci], u[j] * usv[ci], up_capf, up_clamp, up_bf,
+                   gate_capf, gate_clamp, inner_bf, up_cap, gate_cap, act);
+        a[j] = act * dsu[ci];
     }
-    if (up_bf) {
-        u = tbf(tbfbits(u));
+    moe_wht128(a);
+#pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        mid[(ulong)slot * ffn + (ulong)(col_base + (j << 4u) + lane)] = a[j];
     }
+#else
+    MOE_FC1_V1_RUN(0u, hidden >> 7u);
     float act;
-    if (gate_capf) {
-        float sc = (gate_cap * tanh(g / gate_cap)) * 0.5f;
-        act = (sc + sc * tanh(0.5f * g)) * u;
-    } else if (gate_clamp) {
-        float t = fmin(g, gate_cap);
-        act = (t / (1.0f + exp(-t))) * u;
-    } else {
-        act = (g / (1.0f + exp(-g))) * u;
-    }
-    if (inner_bf) {
-        act = tbf(tbfbits(act));
-    }
-    float a = act * dsu[(ulong)raw * ffn + col];
-    mid[(ulong)slot * ffn + col] = twht(a, sm, lid);
+    MOE_SWIGLU(twht(gacc, sm, lid) * gsv[(ulong)raw * ffn + col],
+               twht(uacc, sm, lid) * usv[(ulong)raw * ffn + col],
+               up_capf, up_clamp, up_bf, gate_capf, gate_clamp, inner_bf,
+               up_cap, gate_cap, act);
+    mid[(ulong)slot * ffn + col] = twht(act * dsu[(ulong)raw * ffn + col], sm, lid);
+#endif
 }
 #endif
 
-// Down projection, rotations and the Mix sum over slots.
+// K-split gate/up stripes and 128-thread parallel reduce.
+#ifdef TRELLIS_FC1_SPLIT
+#ifndef TRELLIS_FC1_KSPLIT
+#define TRELLIS_FC1_KSPLIT 1u
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_fc1_split(
+    global const float *x,
+    global const uint *ids,
+    global const uchar *gw,
+    global const float *gsu,
+    global const uchar *uw,
+    global const float *usu,
+    global float *part,
+    uint hidden,
+    uint ffn,
+    uint count,
+    uint first,
+    uint repeat,
+    uint total_rows,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    uint ob = get_group_id(0);
+    uint col = (ob << 7u) + lid;
+    uint down = get_global_id(1);
+    uint slot = down / TRELLIS_FC1_KSPLIT;
+    uint stripe = down % TRELLIS_FC1_KSPLIT;
+    ulong pg = (ulong)down * ffn + col;
+    ulong pu = (ulong)(total_rows * TRELLIS_FC1_KSPLIT + down) * ffn + col;
+    uint rid = ids[slot];
+    if (rid < first || rid - first >= count) {
+        part[pg] = 0.0f;
+        part[pu] = 0.0f;
+        return;
+    }
+    uint raw = rid - first, b = raw;
+    bool x_bf = (flags & TRELLIS_X_BF16) != 0u;
+    MOE_FC1_WEIGHTS;
+    uint blocks = hidden >> 7u;
+    uint b_per = (blocks + TRELLIS_FC1_KSPLIT - 1u) / TRELLIS_FC1_KSPLIT;
+    uint b_start = stripe * b_per;
+    uint b_end = min(blocks, b_start + b_per);
+#if TRELLIS_MOE_V2 == 1u
+    MOE_FC1_V2_RUN(b_start, b_end);
+    MOE_RED_STORE(gacc, part, pg);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    MOE_RED_STORE(uacc, part, pu);
+#else
+    MOE_FC1_V1_RUN(b_start, b_end);
+    part[pg] = gacc;
+    part[pu] = uacc;
+#endif
+}
+
+// Sums gate/up stripes across all 128 threads, then applies SwiGLU.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_fc1_red(
+    global const float *part,
+    global const uint *ids,
+    global const float *gsv,
+    global const float *usv,
+    global const float *dsu,
+    global float *mid,
+    uint ffn,
+    uint count,
+    uint first,
+    uint total_rows,
+    uint flags,
+    float up_cap,
+    float gate_cap)
+{
+    uint lid = get_local_id(0);
+    uint slot = get_global_id(1);
+    uint col = (get_group_id(0) << 7u) + lid;
+    uint rid = ids[slot];
+    if (rid < first || rid - first >= count) {
+        mid[(ulong)slot * ffn + col] = 0.0f;
+        return;
+    }
+    uint raw = rid - first;
+    bool up_capf = (flags & TRELLIS_UP_CAP) != 0u;
+    bool up_bf = (flags & TRELLIS_UP_BF16) != 0u;
+    bool gate_capf = (flags & TRELLIS_GATE_CAP) != 0u;
+    bool inner_bf = (flags & TRELLIS_INNER_BF16) != 0u;
+    bool up_clamp = (flags & TRELLIS_UP_CLAMP) != 0u;
+    bool gate_clamp = (flags & TRELLIS_GATE_CLAMP) != 0u;
+    float gacc = 0.0f, uacc = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < TRELLIS_FC1_KSPLIT; s++) {
+        uint down = slot * TRELLIS_FC1_KSPLIT + s;
+        gacc += part[(ulong)down * ffn + col];
+        uacc += part[(ulong)(total_rows * TRELLIS_FC1_KSPLIT + down) * ffn + col];
+    }
+    local float sm[128];
+    float act;
+    MOE_SWIGLU(twht(gacc, sm, lid) * gsv[(ulong)raw * ffn + col],
+               twht(uacc, sm, lid) * usv[(ulong)raw * ffn + col],
+               up_capf, up_clamp, up_bf, gate_capf, gate_clamp, inner_bf,
+               up_cap, gate_cap, act);
+    mid[(ulong)slot * ffn + col] = twht(act * dsu[(ulong)raw * ffn + col], sm, lid);
+}
+#endif
+
+// Down projection, slot-split down, and slot sum.
 #ifdef TRELLIS_DOWN
+// Shared v2 down subgroup setup and block strides.
+#define MOE_DOWN_V2_INIT                                                             \
+    uint col_base = ob << 7u;                                                        \
+    uint sg = (uint)get_sub_group_id();                                              \
+    uint lane = (uint)get_sub_group_local_id();                                      \
+    local float sm_red[8][128];                                                      \
+    uint blocks = ffn >> 7u;                                                         \
+    ulong dbase = tlocal(sg, ob << 3u, ffn, out_dim, dside) * (ulong)(16u * TRELLIS_DK2); \
+    ulong dblk = (ulong)((dside == TRELLIS_INPUT_SIDE) ? (out_dim >> 1u) : 64u) * (ulong)dwc
+
+// Runs one v2 down slot and applies scaled outputs.
+#define MOE_DOWN_V2_SLOT(DWB, MROW, STORE_STMT)                                      \
+    do {                                                                             \
+        float acc[8];                                                                \
+        _Pragma("unroll") for (uint j = 0u; j < 8u; j++) {                           \
+            acc[j] = 0.0f;                                                           \
+        }                                                                            \
+        MOE_DOWN_LOOP(acc, (DWB), dbase, dblk, (MROW), blocks);                      \
+        float v[8];                                                                  \
+        MOE_RED_SG0(acc, v);                                                         \
+        if (sg == 0u) {                                                              \
+            moe_wht128(v);                                                           \
+            float wt = w_bf ? tbf(((global const ushort *)wts)[slot]) : wts[slot];   \
+            _Pragma("unroll") for (uint j = 0u; j < 8u; j++) {                       \
+                uint cj = col_base + (j << 4u) + lane;                               \
+                float vj = v[j] * dsv[(ulong)raw * out_dim + cj];                    \
+                if (down_bf) {                                                       \
+                    vj = tbf(tbfbits(vj));                                           \
+                }                                                                    \
+                float vw = vj * wt;                                                  \
+                STORE_STMT;                                                          \
+            }                                                                        \
+        }                                                                            \
+    } while (0)
+
+// Runs one v1 down slot into scaled output scalar.
+#define MOE_DOWN_V1_SLOT(DWB, MROW, OUT_V)                                           \
+    do {                                                                             \
+        float sacc = 0.0f;                                                           \
+        MOE_V1_DOWN_LOOP((DWB), (MROW), sacc);                                       \
+        float v = twht(sacc, sm, lid) * dsv[(ulong)raw * out_dim + col];             \
+        if (down_bf) {                                                               \
+            v = tbf(tbfbits(v));                                                     \
+        }                                                                            \
+        float wt = w_bf ? tbf(((global const ushort *)wts)[slot]) : wts[slot];       \
+        (OUT_V) = v * wt;                                                            \
+    } while (0)
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void intel_trellis_down(
     global const float *mid,
@@ -129,12 +663,40 @@ kernel void intel_trellis_down(
     uint lid = get_local_id(0);
     uint ob = get_group_id(0), tok = get_global_id(1);
     uint col = (ob << 7u) + lid;
-    uint c = col & 15u, to = col >> 4u;
     bool down_bf = (flags & TRELLIS_DOWN_BF16) != 0u;
     bool w_bf = (flags & TRELLIS_WEIGHT_BF16) != 0u;
     bool out_bf = (flags & TRELLIS_OUT_BF16) != 0u;
-    uint dwc = 4u * TRELLIS_DK2, dst = (TRELLIS_DBOOK >= BOOK_PMCGX) ? 12u : 16u;
+    uint dwc = 4u * TRELLIS_DK2;
     uint dside = (*(global const uint *)(dw + 8u) & TRELLIS_SIDE_MASK);
+#if TRELLIS_MOE_V2 == 1u
+    MOE_DOWN_V2_INIT;
+    float out_acc[8];
+#pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        out_acc[j] = 0.0f;
+    }
+    for (uint s = 0u; s < k_top; s++) {
+        uint slot = tok * k_top + s;
+        uint rid = ids[slot];
+        if (rid < first || rid - first >= count) {
+            continue;
+        }
+        uint raw = rid - first;
+        global const uchar *dwb = dw + twbase(dw, raw, ffn, out_dim, TRELLIS_DK2);
+        ulong mrow = (ulong)slot * ffn;
+        MOE_DOWN_V2_SLOT(dwb, mrow, out_acc[j] += vw);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (sg == 0u) {
+#pragma unroll
+        for (uint j = 0u; j < 8u; j++) {
+            tstoref(out, (ulong)tok * out_dim + (ulong)(col_base + (j << 4u) + lane),
+                    out_acc[j], out_bf);
+        }
+    }
+#else
+    uint c = col & 15u, to = col >> 4u;
+    uint dst = (TRELLIS_DBOOK >= BOOK_PMCGX) ? 12u : 16u;
     local float sa[128];
     local float sm[128];
     float acc = 0.0f;
@@ -144,25 +706,86 @@ kernel void intel_trellis_down(
         if (rid < first || rid - first >= count) {
             continue;
         }
-        uint raw = rid - first, b = raw;
-        global const uchar *dbase = dw + twbase(dw, b, ffn, out_dim, TRELLIS_DK2);
-        float sacc = 0.0f;
-        for (uint cb = 0u; cb < ffn; cb += 128u) {
-            sa[lid] = mid[(ulong)slot * ffn + cb + lid];
-            barrier(CLK_LOCAL_MEM_FENCE);
-            uint base = cb >> 7u;
-            for (uint t = 0u; t < 8u; t++) {
-                TRELLIS_TILE(dbase, (base << 3u) + t, sa, sacc, to, ffn, out_dim, dside, TRELLIS_DK2,
-                             TRELLIS_DBOOK, dst, dwc, c);
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
+        uint raw = rid - first;
+        global const uchar *dbase = dw + twbase(dw, raw, ffn, out_dim, TRELLIS_DK2);
+        float sv;
+        MOE_DOWN_V1_SLOT(dbase, (ulong)slot * ffn, sv);
+        acc += sv;
+    }
+    tstoref(out, (ulong)tok * out_dim + col, acc, out_bf);
+#endif
+}
+
+// Slot-split down projection, one routed slot per group row.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_down_split(
+    global const float *mid,
+    global const uint *ids,
+    global const uchar *dw,
+    global const float *dsv,
+    global const float *wts,
+    global float *part,
+    uint out_dim,
+    uint ffn,
+    uint count,
+    uint first,
+    uint k_top,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    uint ob = get_group_id(0), down = get_global_id(1);
+    uint col = (ob << 7u) + lid;
+    uint slot = down;
+    bool down_bf = (flags & TRELLIS_DOWN_BF16) != 0u;
+    bool w_bf = (flags & TRELLIS_WEIGHT_BF16) != 0u;
+    uint dwc = 4u * TRELLIS_DK2;
+    uint dside = (*(global const uint *)(dw + 8u) & TRELLIS_SIDE_MASK);
+    uint rid = ids[slot];
+    if (rid < first || rid - first >= count) {
+        part[(ulong)down * out_dim + col] = 0.0f;
+        return;
+    }
+    uint raw = rid - first;
+    global const uchar *dwb = dw + twbase(dw, raw, ffn, out_dim, TRELLIS_DK2);
+    ulong mrow = (ulong)slot * ffn;
+#if TRELLIS_MOE_V2 == 1u
+    MOE_DOWN_V2_INIT;
+    MOE_DOWN_V2_SLOT(dwb, mrow, part[(ulong)down * out_dim + cj] = vw);
+#else
+    uint c = col & 15u, to = col >> 4u;
+    uint dst = (TRELLIS_DBOOK >= BOOK_PMCGX) ? 12u : 16u;
+    local float sa[128];
+    local float sm[128];
+    float sv;
+    MOE_DOWN_V1_SLOT(dwb, mrow, sv);
+    part[(ulong)down * out_dim + col] = sv;
+#endif
+}
+
+// Sums slot partials of one token in ascending slot order.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_down_red(
+    global const float *part,
+    global const uint *ids,
+    global float *out,
+    uint out_dim,
+    uint count,
+    uint first,
+    uint k_top,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    uint ob = get_group_id(0), tok = get_global_id(1);
+    uint col = (ob << 7u) + lid;
+    bool out_bf = (flags & TRELLIS_OUT_BF16) != 0u;
+    float acc = 0.0f;
+    for (uint s = 0u; s < k_top; s++) {
+        uint slot = tok * k_top + s;
+        uint rid = ids[slot];
+        if (rid < first || rid - first >= count) {
+            continue;
         }
-        float v = twht(sacc, sm, lid) * dsv[(ulong)raw * out_dim + col];
-        if (down_bf) {
-            v = tbf(tbfbits(v));
-        }
-        float wt = w_bf ? tbf(((global const ushort *)wts)[slot]) : wts[slot];
-        acc += v * wt;
+        acc += part[(ulong)slot * out_dim + col];
     }
     tstoref(out, (ulong)tok * out_dim + col, acc, out_bf);
 }
