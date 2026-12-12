@@ -134,7 +134,7 @@ fn metal_trellis_matches_cpu() {
             .pinned(Pins::default().pin("w", form));
         for &rows in row_counts {
             let x = noise(vec![rows, INP], &mut draws);
-            let want_tx = rows >= 64 && mode <= 2 && dev.platform.limits.tensor_ops;
+            let want_tx = rows >= 9 && mode <= 2 && dev.platform.limits.tensor_ops;
             let run_dev = if want_tx {
                 dev.clone()
                     .without(form.suffixed("trellis_turned"))
@@ -154,10 +154,10 @@ fn metal_trellis_matches_cpu() {
                 }
                 if rows <= 8 {
                     assert_eq!(got[0], "tm_turn_in_swiz");
-                } else if rows > 16 {
+                } else if rows > 16 || want_tx {
                     assert_eq!(got[0], "tm_turn_in_pf");
                 }
-                assert!(!want_tx || got[1].starts_with("tm_densetx_"), "{got:?}");
+                assert!(!want_tx || got[1].starts_with("tm_densetx"), "{got:?}");
             }
             let (got, want) = outputs(&settings, plan, &g, (form, &raw, &su, &sv), x);
             let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
@@ -216,6 +216,31 @@ fn dense_takes_tensor_ops() {
         let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
         assert_eq!(dense_entries(&p), ["tm_turn_in_pf", want], "{form}");
         assert_eq!(p.steps.iter().any(|s| s.kernel.needs().tensor_ops), tx);
+    }
+    let (g4k, f6) = (
+        dense_graph_shape(1, 4096, 4096),
+        named("trellis_k6_mul1_f16").unwrap(),
+    );
+    let (pf, t16, t32) = (
+        "tm_turn_in_pf",
+        "tm_densetx16_mul1f16",
+        "tm_densetx32_mul1f16",
+    );
+    let tx_cases: &[(u64, &str, &[&str])] = &[
+        (12, "", &[pf, t16]),
+        (32, "", &[pf, t16]),
+        (48, "", &[pf, t32]),
+        (32, "trellis_metal:tx_tile_goal=1", &[pf, t32]),
+        (12, "trellis_metal:tx_min_rows=64", &["tm_m1f_any_pf16"]),
+    ];
+    for &(rows, spec, want) in tx_cases {
+        let mut d = Device::guess(&host()).on(m5_max()).favoring(RULE);
+        d = d.pinned(Pins::default().pin("w", f6));
+        if !spec.is_empty() {
+            d.knobs.parse(spec).unwrap();
+        }
+        let p = lower(&g4k, 0, &[(Rows, rows)], &d).unwrap();
+        assert_eq!(dense_entries(&p), want);
     }
 }
 
@@ -368,10 +393,15 @@ fn knobs_tuned_parity() {
             assert_cos(got, want, 0.999, &format!("tuned {specs:?} m={rows}"));
         };
     let (p3, m3) = ("trellis_k3_pmcgx", "trellis_k3_mul1");
-    let k64 = ["pf32_max_rows=64"];
+    let mid = ["mid_rows=24", "tx_min_rows=128"];
+    let k64 = ["pf32_max_rows=64", "tx_min_rows=128"];
+    let t32 = ["pf32_max_rows=64", "tx_tile_goal=1"];
     let sk = ["split_goal=128", "split_cap=16"];
-    check(p3, 1, 24, INP, &["mid_rows=24"], &["tm_pmcgx_k3_pf16"]);
+    check(p3, 1, 24, INP, &mid, &["tm_pmcgx_k3_pf16"]);
     check(p3, 1, 40, INP, &k64, &[pf, "tm_pmcgx_k3_pf32"]);
+    if Device::guess(&settings).platform.limits.tensor_ops {
+        check(p3, 1, 40, INP, &t32, &[pf, "tm_densetx32_pmcgx"]);
+    }
     check(p3, 1, 1, 2048, &sk, &[sw, "tm_pmcgx_k3_d1", red]);
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);

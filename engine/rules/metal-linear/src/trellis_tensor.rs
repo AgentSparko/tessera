@@ -28,15 +28,38 @@ pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op entries for books 0 to 4.
 const TX_ENTRIES: [&str; 5] = book_row!("picktx");
 
-pub(crate) fn dense_source(book: u32) -> Source {
-    source(match book {
-        0 => "tm_densetx_mcg",
-        1 => "tm_densetx_mul1",
-        3 => "tm_densetx_pmul1xf16",
-        4 => "tm_densetx_pmul1x",
-        5 => "tm_densetx_mul1f16",
-        _ => "tm_densetx_pmcgx",
-    })
+pub(crate) fn dense_tx_bm(
+    m: usize,
+    n: usize,
+    min_rows: usize,
+    bm32_max: usize,
+    goal: usize,
+) -> usize {
+    if m < min_rows {
+        return 0;
+    }
+    let nb = n / BLOCK;
+    if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
+        16
+    } else if m <= bm32_max || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
+        32
+    } else {
+        ROWS
+    }
+}
+
+pub(crate) fn dense_source(book: u32, bm: usize) -> Source {
+    const SET: [[&str; 6]; 3] = [
+        names!(["tm_densetx16_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+        names!(["tm_densetx32_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+        names!(["tm_densetx_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+    ];
+    let row = match bm {
+        16 => 0,
+        32 => 1,
+        _ => 2,
+    };
+    source(SET[row][(book as usize).min(5)])
 }
 
 fn source(entry: &'static str) -> Source {

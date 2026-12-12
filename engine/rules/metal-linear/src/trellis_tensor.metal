@@ -43,7 +43,7 @@ static inline void tm_tx_decode(
 }
 
 // Eight groups decode 16 columns each, then one matmul2d.
-template <uint K2, uint BOOK, bool PICKED>
+template <uint K2, uint BOOK, bool PICKED, uint BM = TM_TX_ROWS>
 static inline void tm_tx_body(
     device const half *xt, TmWalk walk, device const float *sv, device const float *extra,
     device float *out, uint n, uint k, uint post, uint turned, uint ob, uint r0, uint nr,
@@ -55,7 +55,7 @@ static inline void tm_tx_body(
     uint rsh = 32u - sh, rsh3 = 26u - sh;
 
     constexpr auto desc = matmul2d_descriptor(
-        TM_TX_ROWS, 128, TM_TX_KC, false, true, false,
+        BM, 128, TM_TX_KC, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<8>> op;
     auto acc = op.template get_destination_cooperative_tensor<TmTxDev, TmTxGroup, float>();
@@ -71,7 +71,7 @@ static inline void tm_tx_body(
                 (device const uint *)gb, c, simd, lane, ws, wrt0, wm, sh, rsh, rsh3);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             TmTxDev ta((device half *)(xt + (b << 7u) + c * TM_TX_KC),
-                       dextents<int32_t, 2>(TM_TX_KC, TM_TX_ROWS), array<int32_t, 2>({1, int(k)}));
+                       dextents<int32_t, 2>(TM_TX_KC, BM), array<int32_t, 2>({1, int(k)}));
             op.run(ta, tb, acc);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -130,27 +130,29 @@ TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)
 TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
-#define TM_DENSETX_CALL(K2, BOOK, _u)                                                            \
-    tm_tx_body<K2, BOOK, false>(                                                                 \
+#define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
+    tm_tx_body<K2, BOOK, false, BM>(                                                             \
         (device const half *)x + ulong(r0) * k, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh, nullptr,  \
-        out, n, k, 0u, turned, ob, r0, min(TM_TX_ROWS, m - r0), tid,                             \
+        out, n, k, 0u, turned, ob, r0, min(uint(BM), m - r0), tid,                               \
         scratch.ws, scratch.os, nullptr)
 
-#define TM_DENSETX_KERNEL(NAME, BOOK)                                                            \
+#define TM_DENSETX_ONE(NAME, BOOK, BM)                                                           \
     kernel void NAME(TM_ARGS) {                                                                  \
         (void)suh; (void)ks; (void)book; (void)bias;                                             \
-        uint ob = tg.x, r0 = tg.y * TM_TX_ROWS;                                                  \
+        uint ob = tg.x, r0 = tg.y * uint(BM);                                                    \
         if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
-        threadgroup union {                                                                      \
-            half ws[128u * TM_TX_WS];                                                            \
-            float os[TM_TX_OUT_ROWS * 128u];                                                     \
-        } scratch;                                                                               \
-        TM_DISPATCH_K2(BOOK, bits, TM_DENSETX_CALL, 0)                                           \
+        threadgroup union { half ws[128u * TM_TX_WS]; float os[TM_TX_OUT_ROWS * 128u]; } scratch;\
+        TM_DISPATCH_K2(BOOK, bits, TM_DENSETX_CALL, BM)                                          \
     }
 
-TM_DENSETX_KERNEL(tm_densetx_mcg, TM_BOOK_MCG)
-TM_DENSETX_KERNEL(tm_densetx_mul1, TM_BOOK_MUL1)
-TM_DENSETX_KERNEL(tm_densetx_pmcgx, TM_BOOK_PMCGX)
-TM_DENSETX_KERNEL(tm_densetx_pmul1x, TM_BOOK_PMUL1X)
-TM_DENSETX_KERNEL(tm_densetx_pmul1xf16, TM_BOOK_PMUL1X_F16)
-TM_DENSETX_KERNEL(tm_densetx_mul1f16, TM_BOOK_MUL1_F16)
+#define TM_DENSETX_SET(TAG, BOOK)                                                                \
+    TM_DENSETX_ONE(tm_densetx16_##TAG, BOOK, 16u)                                                \
+    TM_DENSETX_ONE(tm_densetx32_##TAG, BOOK, 32u)                                                \
+    TM_DENSETX_ONE(tm_densetx_##TAG, BOOK, 64u)
+
+TM_DENSETX_SET(mcg, TM_BOOK_MCG)
+TM_DENSETX_SET(mul1, TM_BOOK_MUL1)
+TM_DENSETX_SET(pmcgx, TM_BOOK_PMCGX)
+TM_DENSETX_SET(pmul1x, TM_BOOK_PMUL1X)
+TM_DENSETX_SET(pmul1xf16, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)

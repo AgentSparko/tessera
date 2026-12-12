@@ -3,7 +3,6 @@
 use crate::trellis_metal::{
     BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed, lut_smem, metal_form,
 };
-use crate::trellis_tensor::ROWS as TX_ROWS;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
@@ -355,7 +354,7 @@ pub(crate) struct MetalTurnIn {
     pub(crate) shape: [usize; 2],
     pub(crate) turned: bool,
     pub(crate) swiz: bool,
-    pub(crate) pad: bool,
+    pub(crate) pad: usize,
 }
 
 fn turn_in_accepts(_: &MetalTurnIn, _: usize, form: &dyn Stored) -> bool {
@@ -372,8 +371,8 @@ fn turn_in_threads(m: usize, swiz: bool) -> usize {
 
 fn turn_in_rows(t: &MetalTurnIn) -> usize {
     let m = t.shape[0];
-    if t.pad {
-        m.next_multiple_of(TX_ROWS)
+    if t.pad > 0 {
+        m.next_multiple_of(t.pad)
     } else {
         m
     }
@@ -401,7 +400,7 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
 fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     let [m, k] = t.shape;
     let suh = if t.turned { step.read(1) } else { step.read(0) };
-    let flags = usize::from(t.turned) | (usize::from(t.pad) << 1);
+    let flags = usize::from(t.turned) | (usize::from(t.pad > 0) << 1);
     vec![Launch {
         args: vec![
             step.read(0),
