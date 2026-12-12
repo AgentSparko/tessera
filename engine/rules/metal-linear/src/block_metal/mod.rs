@@ -33,16 +33,7 @@ tessera_registry::knob_table! {
 
 macro_rules! bm_entries {
     ($p:literal) => {
-        [
-            concat!($p, "_m1"),
-            concat!($p, "_m2"),
-            concat!($p, "_m3"),
-            concat!($p, "_m4"),
-            concat!($p, "_m5"),
-            concat!($p, "_m6"),
-            concat!($p, "_m7"),
-            concat!($p, "_m8"),
-        ]
+        names!([$p] "_m1" "_m2" "_m3" "_m4" "_m5" "_m6" "_m7" "_m8")
     };
 }
 
@@ -78,12 +69,7 @@ fn uses_mma(form: &str, m: usize) -> bool {
     form != "mxfp8" && uses_split_k(m)
 }
 
-const MX_LO_SK: [&str; 4] = [
-    "bm_mxfp8_m1_sk",
-    "bm_mxfp8_m2_sk",
-    "bm_mxfp8_m3_sk",
-    "bm_mxfp8_m4_sk",
-];
+const MX_LO_SK: [&str; 4] = names!(["bm_mxfp8_m"] "1_sk" "2_sk" "3_sk" "4_sk");
 
 fn is_mx_lo(form: &str, m: usize) -> bool {
     form == "mxfp8" && (1..=4).contains(&m)
@@ -220,11 +206,7 @@ fn reduce_launches(r: &BlockMetalReduce, step: &Step) -> Vec<Launch> {
             Arg::count(total),
             Arg::count(r.splits),
         ],
-        shape: Shape::Grid {
-            across: total.div_ceil(4).div_ceil(THREADS),
-            down: 1,
-            threads: THREADS,
-        },
+        shape: Shape::grid((total.div_ceil(4).div_ceil(THREADS), 1), THREADS),
     }]
 }
 
@@ -298,11 +280,7 @@ fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
     };
     vec![Launch {
         args,
-        shape: Shape::Grid {
-            across: b.n.div_ceil(b.cols),
-            down,
-            threads: THREADS,
-        },
+        shape: Shape::grid((b.n.div_ceil(b.cols), down), THREADS),
     }]
 }
 
@@ -353,14 +331,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         [Read::Node(x), Read::Node(w_read)],
         splits * m * n,
     );
+    let mut drafts = vec![d0];
     if splits > 1 {
-        Some(vec![
-            d0,
-            Draft::new(BlockMetalReduce { m, n, splits }, [Read::Draft(0)], m * n),
-        ])
-    } else {
-        Some(vec![d0])
+        drafts.push(reduce_draft(m, n, splits, Read::Draft(0)));
     }
+    Some(drafts)
 }
 
 tessera_lower::rule!("block_metal", propose, lacks = LACKS);

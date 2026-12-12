@@ -15,7 +15,7 @@ const MAX_EXPERTS: usize = 1024;
 const SMEM: usize = BM * STRIDE * 2 + BM * 4;
 const GUESS: f64 = 1.0e-12;
 
-/// Parameters describing a grouped BF16 MoE prefill launch.
+/// Picked MoE matmul sizes and expert layout.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MoeTxShape {
     pub(crate) rows: usize,
@@ -26,6 +26,16 @@ pub(crate) struct MoeTxShape {
     pub(crate) offset: usize,
     pub(crate) repeat: usize,
     pub(crate) first: usize,
+}
+
+impl MoeTxShape {
+    /// Inputs, output, then the sizes and layout.
+    pub(crate) fn args(&self, step: &Step) -> Vec<Arg> {
+        let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
+        args.extend([self.rows, self.n, self.k, self.count].map(Arg::count));
+        args.extend([self.stride, self.offset, self.repeat, self.first].map(Arg::count));
+        args
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -90,27 +100,9 @@ fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
 fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
     let s = k.shape;
     let tiles = max_pick_tiles(s.rows, s.count, BM);
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.out(),
-            Arg::count(s.rows),
-            Arg::count(s.n),
-            Arg::count(s.k),
-            Arg::count(s.count),
-            Arg::count(s.stride),
-            Arg::count(s.offset),
-            Arg::count(s.repeat),
-            Arg::count(s.first),
-        ],
-        shape: Shape::Grid {
-            across: s.n.div_ceil(BN),
-            down: tiles,
-            threads: THREADS,
-        },
-    }]
+    let shape = Shape::grid((s.n.div_ceil(BN), tiles), THREADS);
+    let args = s.args(step);
+    vec![Launch { args, shape }]
 }
 
 /// Grouped `MetalPickGroup` + Metal 4 `matmul2d` drafts for BF16 MoE prefill.

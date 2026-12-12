@@ -30,12 +30,7 @@ struct Entry {
 
 macro_rules! st_row {
     ($p:literal) => {
-        [
-            concat!($p, "_f32"),
-            concat!($p, "_bf16"),
-            concat!($p, "_f16"),
-            concat!($p, "_fp8"),
-        ]
+        names!([$p] "_f32" "_bf16" "_f16" "_fp8")
     };
 }
 
@@ -209,28 +204,10 @@ fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
     let o_fmt = act_fmt(k.out_form).expect("verified out_form");
     let flags = x_fmt | (o_fmt << 2);
     let mut args = vec![step.read(0), step.read(1), step.out()];
-    args.extend(
-        [
-            k.batches,
-            k.rows,
-            k.n,
-            k.k,
-            k.block,
-            k.first,
-            k.step,
-            flags,
-            k.x_stride[0],
-            k.x_stride[1],
-            k.o_stride[0],
-            k.o_stride[1],
-        ]
-        .map(Arg::count),
-    );
-    let shape = Shape::Grid {
-        across: n_tiles,
-        down: k.batches * r_tiles,
-        threads: e.threads,
-    };
+    args.extend([k.batches, k.rows, k.n, k.k].map(Arg::count));
+    args.extend([k.block, k.first, k.step, flags].map(Arg::count));
+    args.extend(k.x_stride.into_iter().chain(k.o_stride).map(Arg::count));
+    let shape = Shape::grid((n_tiles, k.batches * r_tiles), e.threads);
     vec![Launch { args, shape }]
 }
 

@@ -149,11 +149,7 @@ impl Mode {
     }
 
     fn shape(self, m: usize, n: usize) -> Shape {
-        Shape::Grid {
-            across: self.groups(m, n),
-            down: 1,
-            threads: self.threads(m),
-        }
+        Shape::grid((self.groups(m, n), 1), self.threads(m))
     }
 }
 

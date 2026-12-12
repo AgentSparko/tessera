@@ -11,6 +11,8 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
 use tessera_mem::trellis::parse_mix_half;
 
 const REDUCE_THREADS: usize = 32;
+/// Split-K decode entries for books 0 to 4.
+const SK_ENTRIES: [&str; 5] = book_row!("pick_sk");
 
 /// Explains why `picked_trellis_metal` declined a trellis site.
 pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
@@ -92,21 +94,13 @@ pub(crate) struct PickedTrellisMetal {
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
     match (p.site.turned, p.book) {
-        (true, 0) => "tm_pickmix_mcg_t",
-        (true, 1) => "tm_pickmix_mul1_t",
-        (true, 2) => "tm_pickmix_pmcgx_t",
-        (true, 3) => "tm_pickmix_pmul1xf16_t",
-        (true, 4) => "tm_pickmix_pmul1x_t",
+        (true, 0..=4) => book_row!("pickmix")[p.book as usize],
         _ => "tm_picked_gen",
     }
 }
 
 fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: p.site.n / BLOCK,
-        down: p.site.rows,
-        threads: THREADS,
-    };
+    let shape = Shape::grid((p.site.n / BLOCK, p.site.rows), THREADS);
     let args = p.site.args(step, p.bits, p.book);
     vec![Launch { args, shape }]
 }
@@ -122,7 +116,7 @@ fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
     emits = crate::f32_only,
     needs = Needs::metal(THREADS, DEC_SMEM + lut_smem(self.book)),
     order = Order::PerConfig,
-    source = fixed(sk_entry(self.book)),
+    source = fixed(SK_ENTRIES[self.book as usize]),
     launches = sk_launches,
     load = sk_load,
     load_key = tessera_lower::load_key((
@@ -140,16 +134,6 @@ struct PickedTrellisSkMetal {
     bits: u32,
     book: u32,
     splits: usize,
-}
-
-fn sk_entry(book: u32) -> &'static str {
-    match book {
-        0 => "tm_pick_sk_mcg_t",
-        1 => "tm_pick_sk_mul1_t",
-        3 => "tm_pick_sk_pmul1xf16_t",
-        4 => "tm_pick_sk_pmul1x_t",
-        _ => "tm_pick_sk_pmcgx_t",
-    }
 }
 
 fn sk_accepts(k: &PickedTrellisSkMetal, input: usize, form: &dyn Stored) -> bool {
@@ -185,26 +169,11 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
 
 fn sk_launches(k: &PickedTrellisSkMetal, step: &Step) -> Vec<Launch> {
     let s = k.site;
-    let shape = Shape::Grid {
-        across: (s.n / BLOCK) * k.splits,
-        down: s.rows,
-        threads: THREADS,
-    };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        s.su_arg(step, 3),
-        step.out(),
-        Arg::count(s.rows),
-        Arg::count(s.n),
-        Arg::count(s.k),
-        Arg::count(s.count),
-        Arg::count(s.repeat),
-        Arg::count(s.first),
-        Arg::value(&k.bits),
-        Arg::count(k.splits),
-    ];
+    let shape = Shape::grid(((s.n / BLOCK) * k.splits, s.rows), THREADS);
+    let mut args = vec![step.read(0), step.read(1), step.read(2), s.su_arg(step, 3)];
+    args.push(step.out());
+    args.extend([s.rows, s.n, s.k, s.count, s.repeat, s.first].map(Arg::count));
+    args.extend([Arg::value(&k.bits), Arg::count(k.splits)]);
     vec![Launch { args, shape }]
 }
 
@@ -264,24 +233,11 @@ fn red_launches(r: &MetalPickReduce, step: &Step) -> Vec<Launch> {
     } else {
         step.read(0)
     };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        s.sv_arg(step, 2),
-        extra,
-        step.out(),
-        Arg::count(s.rows),
-        Arg::count(s.n),
-        Arg::count(s.count),
-        Arg::count(s.first),
-        Arg::count(r.splits),
-        Arg::value(&s.post),
-    ];
-    let shape = Shape::Grid {
-        across: s.n / BLOCK,
-        down: s.rows,
-        threads: REDUCE_THREADS,
-    };
+    let mut args = vec![step.read(0), step.read(1), s.sv_arg(step, 2), extra];
+    args.push(step.out());
+    args.extend([s.rows, s.n, s.count, s.first, r.splits].map(Arg::count));
+    args.push(Arg::value(&s.post));
+    let shape = Shape::grid((s.n / BLOCK, s.rows), REDUCE_THREADS);
     vec![Launch { args, shape }]
 }
 
@@ -372,21 +328,10 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
         step.read(0)
     };
     let mask = usize::from(r.turned) | (usize::from(r.scaled) << 1) | ((r.epi as usize) << 2);
-    let args = vec![
-        step.read(0),
-        svh,
-        step.out(),
-        Arg::count(m),
-        Arg::count(n),
-        Arg::count(r.splits),
-        Arg::count(mask),
-        bias,
-    ];
-    let shape = Shape::Grid {
-        across: n / BLOCK,
-        down: m.div_ceil(64),
-        threads: THREADS,
-    };
+    let mut args = vec![step.read(0), svh, step.out()];
+    args.extend([m, n, r.splits, mask].map(Arg::count));
+    args.push(bias);
+    let shape = Shape::grid((n / BLOCK, m.div_ceil(64)), THREADS);
     vec![Launch { args, shape }]
 }
 
@@ -466,10 +411,9 @@ fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
             Arg::count(k),
             Arg::count(flags),
         ],
-        shape: Shape::Grid {
-            across: k / BLOCK,
-            down: turn_in_rows(t).div_ceil(8),
-            threads: turn_in_threads(m, t.swiz),
-        },
+        shape: Shape::grid(
+            (k / BLOCK, turn_in_rows(t).div_ceil(8)),
+            turn_in_threads(m, t.swiz),
+        ),
     }]
 }

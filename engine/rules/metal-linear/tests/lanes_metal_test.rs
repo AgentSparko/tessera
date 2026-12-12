@@ -252,11 +252,7 @@ fn knobs_override_schedule() {
     assert_eq!(lanes_threads(&p_wide), Some(128));
     let s_wide = lanes_step(&p_wide).unwrap();
     let across = 3072usize.div_ceil(16);
-    let grid = |across| Shape::Grid {
-        across,
-        down: 1,
-        threads: 128,
-    };
+    let grid = |across| Shape::grid((across, 1), 128);
     assert_eq!(s_wide.kernel.launches(s_wide)[0].shape, grid(across));
     // mrow_simds overrides m>1 WideN threadgroup size (default 4*32=128 -> 8*32=256).
     assert_eq!(lanes_threads(&at(&g_wide, 4, &tuned)), Some(256));

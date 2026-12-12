@@ -231,11 +231,7 @@ fn launches(t: &TensorMmMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let (bm, bn, _) = t.tile.block();
     let (s0, s1) = t.post.scales();
-    let shape = Shape::Grid {
-        across: m.div_ceil(bm) * n.div_ceil(bn),
-        down: 1,
-        threads: THREADS,
-    };
+    let shape = Shape::grid((m.div_ceil(bm) * n.div_ceil(bn), 1), THREADS);
     let mut args = vec![step.read(0), step.read(1)];
     if t.post.has_other() {
         args.push(step.read(2));

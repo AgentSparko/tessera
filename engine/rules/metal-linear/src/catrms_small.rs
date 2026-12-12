@@ -98,11 +98,7 @@ fn small_load(t: &CatRmsSmall, _: usize) -> Option<Load> {
 }
 
 fn small_launches(t: &CatRmsSmall, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: t.n,
-        down: t.m,
-        threads: t.threads,
-    };
+    let shape = Shape::grid((t.n, t.m), t.threads);
     let args = cat_rms_args(
         step,
         [t.m, t.n, t.k, t.ka],

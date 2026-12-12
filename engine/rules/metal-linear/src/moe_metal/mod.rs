@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::sites::{Matmul, Picked};
-use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;
@@ -38,8 +38,8 @@ fn lookup(form: &str) -> Option<(&'static str, bool)> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.form.suffixed("moe_metal"),
-    sizes = [self.rows, self.n, self.k],
-    work = self.rows * self.n * self.k,
+    sizes = [self.shape.rows, self.shape.n, self.shape.k],
+    work = self.shape.rows * self.shape.n * self.shape.k,
     guess = GUESS,
     accepts = moe_accepts,
     emits = crate::f32_only,
@@ -50,14 +50,7 @@ fn lookup(form: &str) -> Option<(&'static str, bool)> {
     load = moe_load,
 )]
 struct MetalMoe {
-    rows: usize,
-    n: usize,
-    k: usize,
-    count: usize,
-    stride: usize,
-    offset: usize,
-    repeat: usize,
-    first: usize,
+    shape: MoeTxShape,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -82,16 +75,17 @@ fn moe_needs() -> Needs {
 }
 
 fn moe_load(k: &MetalMoe, _: usize) -> Option<Load> {
-    let groups = k.n.div_ceil(COLS_PER_TG) * k.rows;
+    let s = k.shape;
+    let groups = s.n.div_ceil(COLS_PER_TG) * s.rows;
     let mut l = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: k.k.div_ceil(128) as f64,
+        trips: s.k.div_ceil(128) as f64,
         reads: vec![
-            k.form.bytes(k.rows * k.n * k.k) as f64,
-            (4 * k.rows * k.k) as f64,
+            k.form.bytes(s.rows * s.n * s.k) as f64,
+            (4 * s.rows * s.k) as f64,
         ],
-        written: (4 * k.rows * k.n) as f64,
+        written: (4 * s.rows * s.n) as f64,
         flight: 512.0,
         ..Load::default()
     };
@@ -101,27 +95,10 @@ fn moe_load(k: &MetalMoe, _: usize) -> Option<Load> {
 }
 
 fn moe_launches(k: &MetalMoe, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.count),
-            Arg::count(k.stride),
-            Arg::count(k.offset),
-            Arg::count(k.repeat),
-            Arg::count(k.first),
-        ],
-        shape: Shape::Grid {
-            across: k.n.div_ceil(COLS_PER_TG),
-            down: k.rows,
-            threads: THREADS,
-        },
-    }]
+    let s = k.shape;
+    let shape = Shape::grid((s.n.div_ceil(COLS_PER_TG), s.rows), THREADS);
+    let args = s.args(step);
+    vec![Launch { args, shape }]
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -144,8 +121,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if block && !site.k.is_multiple_of(BLOCK) {
         return None;
     }
-    let first = first.unwrap_or(0);
-    let kernel = MetalMoe {
+    let shape = MoeTxShape {
         rows: site.m,
         n: site.n,
         k: site.k,
@@ -153,24 +129,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         stride,
         offset,
         repeat,
-        first,
+        first: first.unwrap_or(0),
+    };
+    let kernel = MetalMoe {
+        shape,
         form: site.form,
         entry,
     };
     let reads = site.reads();
     let mut drafts = vec![Draft::new(kernel, reads.clone(), site.m * site.n).choice(0)];
     if site.form.name() == BF16_FORM.name() && tree.compute_at(at) == Compute::Bf16 {
-        let tx_shape = MoeTxShape {
-            rows: site.m,
-            n: site.n,
-            k: site.k,
-            count,
-            stride,
-            offset,
-            repeat,
-            first,
-        };
-        drafts.extend(tensor_way(tx_shape, &reads));
+        drafts.extend(tensor_way(shape, &reads));
     }
     Some(drafts)
 }

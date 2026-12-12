@@ -119,19 +119,7 @@ fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize) -> usize
 
 macro_rules! dense_set {
     ($b:literal, $k:literal) => {
-        [
-            concat!("tm_", $b, "_", $k, "_d1"),
-            concat!("tm_", $b, "_", $k, "_d2"),
-            concat!("tm_", $b, "_", $k, "_d3"),
-            concat!("tm_", $b, "_", $k, "_d4"),
-            concat!("tm_", $b, "_", $k, "_d5"),
-            concat!("tm_", $b, "_", $k, "_d6"),
-            concat!("tm_", $b, "_", $k, "_d7"),
-            concat!("tm_", $b, "_", $k, "_d8"),
-            concat!("tm_", $b, "_", $k, "_pf16"),
-            concat!("tm_", $b, "_", $k, "_pf32"),
-            concat!("tm_", $b, "_", $k, "_pf64"),
-        ]
+        names!(["tm_" $b "_" $k "_"] "d1" "d2" "d3" "d4" "d5" "d6" "d7" "d8" "pf16" "pf32" "pf64")
     };
 }
 macro_rules! dense_sets {
@@ -329,11 +317,10 @@ fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
     } else {
         tile_rows(m, n, t.mid_rows, t.pf32_max_rows)
     };
-    let shape = Shape::Grid {
-        across: (n / BLOCK) * t.splits,
-        down: m.div_ceil(bm),
-        threads: if t.tx { TX_THREADS } else { THREADS },
-    };
+    let shape = Shape::grid(
+        ((n / BLOCK) * t.splits, m.div_ceil(bm)),
+        if t.tx { TX_THREADS } else { THREADS },
+    );
     let mut next = 2;
     let mut take = |on| {
         if on {
@@ -353,21 +340,10 @@ fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
         | (usize::from(t.half_in) << 3)
         | ((usize::from(t.splits == 1) * (t.epi as usize)) << 4)
         | (usize::from(t.rot_out) << 7);
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        suh,
-        svh,
-        step.out(),
-        Arg::count(m),
-        Arg::count(n),
-        Arg::count(k),
-        Arg::count(t.splits),
-        Arg::value(&t.bits),
-        Arg::value(&t.book),
-        Arg::count(turned_mask),
-        bias,
-    ];
+    let mut args = vec![step.read(0), step.read(1), suh, svh, step.out()];
+    args.extend([m, n, k, t.splits].map(Arg::count));
+    args.extend([Arg::value(&t.bits), Arg::value(&t.book)]);
+    args.extend([Arg::count(turned_mask), bias]);
     vec![Launch { args, shape }]
 }
 
@@ -780,17 +756,6 @@ fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
-    macro_rules! book_row {
-        ($k:literal) => {
-            [
-                concat!("tm_", $k, "_mcg_t"),
-                concat!("tm_", $k, "_mul1_t"),
-                concat!("tm_", $k, "_pmcgx_t"),
-                concat!("tm_", $k, "_pmul1xf16_t"),
-                concat!("tm_", $k, "_pmul1x_t"),
-            ]
-        };
-    }
     const ROWS: [[&str; 5]; 4] = [
         book_row!("pickgrp"),
         book_row!("pickmix_pf16"),
@@ -902,11 +867,7 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     } else {
         (nblk, tiles)
     };
-    let shape = Shape::Grid {
-        across,
-        down,
-        threads: THREADS,
-    };
+    let shape = Shape::grid((across, down), THREADS);
     let mut args = p.site.args(step, p.bits, p.book);
     if let Some(at) = p.turned_at {
         args.push(step.read(at));

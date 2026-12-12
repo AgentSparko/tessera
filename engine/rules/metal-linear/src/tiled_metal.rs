@@ -239,11 +239,7 @@ fn load(t: &TiledMetal, _: usize) -> Option<Load> {
 }
 
 fn grid1d(across: usize) -> Shape {
-    Shape::Grid {
-        across,
-        down: 1,
-        threads: THREADS,
-    }
+    Shape::grid((across, 1), THREADS)
 }
 
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
@@ -546,16 +542,7 @@ struct ThinMetal {
 
 macro_rules! thin_set {
     ($f:literal) => {
-        [
-            concat!("thin_metal_", $f, "_n1"),
-            concat!("thin_metal_", $f, "_n2"),
-            concat!("thin_metal_", $f, "_n3"),
-            concat!("thin_metal_", $f, "_n4"),
-            concat!("thin_metal_", $f, "_n5"),
-            concat!("thin_metal_", $f, "_n6"),
-            concat!("thin_metal_", $f, "_n7"),
-            concat!("thin_metal_", $f, "_n8"),
-        ]
+        names!(["thin_metal_" $f] "_n1" "_n2" "_n3" "_n4" "_n5" "_n6" "_n7" "_n8")
     };
 }
 

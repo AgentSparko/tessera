@@ -216,15 +216,8 @@ fn grouped_decode_select() {
         assert_eq!(entries(&p), GRP, "m={m}");
         let grouped = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
         let launch = grouped.kernel.launches(grouped).remove(0);
-        assert_eq!(
-            launch.shape,
-            Shape::Grid {
-                across: (m * 8) as usize,
-                down: OUT / 128,
-                threads: 256,
-            },
-            "tight max_pick_tiles for m={m}"
-        );
+        let want = Shape::grid(((m * 8) as usize, OUT / 128), 256);
+        assert_eq!(launch.shape, want, "tight max_pick_tiles for m={m}");
     }
     let plain = picked_graph_experts(128, false, 0, 8);
     for (g, form, m, want) in [

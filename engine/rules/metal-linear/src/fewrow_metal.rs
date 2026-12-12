@@ -32,22 +32,10 @@ const LANES: usize = 32;
 macro_rules! tile_entries {
     ($m:literal) => {
         [
-            [
-                concat!("fewrow_metal_", $m, "_16_4"),
-                concat!("fewrow_metal_", $m, "_16_4_p"),
-            ],
-            [
-                concat!("fewrow_metal_", $m, "_16_8"),
-                concat!("fewrow_metal_", $m, "_16_8_p"),
-            ],
-            [
-                concat!("fewrow_metal_", $m, "_32_4"),
-                concat!("fewrow_metal_", $m, "_32_4_p"),
-            ],
-            [
-                concat!("fewrow_metal_", $m, "_32_8"),
-                concat!("fewrow_metal_", $m, "_32_8_p"),
-            ],
+            names!(["fewrow_metal_" $m "_16_4"] "" "_p"),
+            names!(["fewrow_metal_" $m "_16_8"] "" "_p"),
+            names!(["fewrow_metal_" $m "_32_4"] "" "_p"),
+            names!(["fewrow_metal_" $m "_32_8"] "" "_p"),
         ]
     };
 }
@@ -132,11 +120,7 @@ fn fewrow_load(f: &FewRowMetal, _: usize) -> Option<Load> {
 
 fn fewrow_launches(f: &FewRowMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = f.product;
-    let shape = Shape::Grid {
-        across: n.div_ceil(f.cols),
-        down: 1,
-        threads: f.splits * LANES,
-    };
+    let shape = Shape::grid((n.div_ceil(f.cols), 1), f.splits * LANES);
     f.post.launch(step, &[m, n, k], shape)
 }
 

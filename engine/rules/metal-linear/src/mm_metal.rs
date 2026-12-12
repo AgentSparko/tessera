@@ -128,11 +128,7 @@ fn mm_threads(k: &MetalMm) -> usize {
 
 fn mm_smem(k: &MetalMm) -> usize {
     if k.tensor {
-        let lut = if matches!(k.form.name(), "mxfp8" | "fp8") {
-            1024
-        } else {
-            0
-        };
+        let lut = 1024 * usize::from(matches!(k.form.name(), "mxfp8" | "fp8"));
         k.bn * (k.bk + 8) * 2 + lut
     } else {
         (k.bm + k.bn) * (k.bk + 4) * 4
@@ -191,19 +187,12 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
 }
 
 fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn),
-        down: k.splits,
-        threads: mm_threads(k),
-    };
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.out(),
-        Arg::count(k.m),
-        Arg::count(k.n),
-        Arg::count(k.k),
-    ];
+    let shape = Shape::grid(
+        (k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn), k.splits),
+        mm_threads(k),
+    );
+    let mut args = vec![step.read(0), step.read(1), step.out()];
+    args.extend([k.m, k.n, k.k].map(Arg::count));
     if k.tensor {
         args.push(Arg::count(k.splits));
     } else {
@@ -261,11 +250,7 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     let count = items / if k.form.name() == "mxfp8" { 8 } else { 1 };
     vec![Launch {
         args: vec![step.read(0), step.out(), Arg::count(count)],
-        shape: Shape::Grid {
-            across,
-            down: 1,
-            threads: DEQ_THREADS,
-        },
+        shape: Shape::grid((across, 1), DEQ_THREADS),
     }]
 }
 
@@ -309,25 +294,18 @@ fn tx_splits(
 }
 
 fn tx_kernel(site: &sites::Matmul, bk: usize, cfg: MmKnobs<'_>) -> Option<MetalMm> {
-    let tier = if site.m <= 16 {
-        0
-    } else if site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32 {
-        2
-    } else {
-        1
+    let wide = site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32;
+    let (tier, bm, bn, threads) = match (site.m <= 16, wide) {
+        (true, _) => (0, 16usize, 32, 128),
+        (false, true) => (2, 64, 128, 256),
+        (false, false) => (1, 32, 64, 128),
     };
     let entry = tx_entry(site.form.name(), tier)?;
-    let (bm, bn) = match tier {
-        0 => (16usize, 32),
-        1 => (32, 64),
-        _ => (64, 128),
-    };
     if i32::try_from(bm.saturating_mul(site.k)).is_err()
         || i32::try_from(site.m.min(bm).saturating_mul(site.n)).is_err()
     {
         return None;
     }
-    let threads = if tier == 2 { 256 } else { 128 };
     let splits = tx_splits(site, bm, bn, bk, threads, cfg);
     Some(MetalMm {
         m: site.m,

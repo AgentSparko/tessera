@@ -89,16 +89,12 @@ struct NativeBf16Mrow {
 }
 
 fn native_source(k: &NativeBf16Mrow) -> Source {
-    const ENTRIES: [[&str; 2]; 8] = [
-        ["lm_mrow2", "lm_mrow2_g"],
-        ["lm_mrow3", "lm_mrow3_g"],
-        ["lm_mrow4", "lm_mrow4_g"],
-        ["lm_mrow5", "lm_mrow5_g"],
-        ["lm_mrow6", "lm_mrow6_g"],
-        ["lm_mrow7", "lm_mrow7_g"],
-        ["lm_mrow8", "lm_mrow8_g"],
-        ["lm_mrow9", "lm_mrow9_g"],
-    ];
+    macro_rules! mrow {
+        ($($n:literal)+) => {
+            [$(names!(["lm_mrow" $n] "" "_g")),+]
+        };
+    }
+    const ENTRIES: [[&str; 2]; 8] = mrow!(2 3 4 5 6 7 8 9);
     Source::metal(
         SOURCE,
         ENTRIES[k.product.m - 2][usize::from(k.post.has_other())],
@@ -130,11 +126,7 @@ fn native_launches(k: &NativeBf16Mrow, step: &Step) -> Vec<Launch> {
     k.post.launch(
         step,
         &[n, depth],
-        Shape::Grid {
-            across: n.div_ceil(k.simds * 2),
-            down: 1,
-            threads: k.simds * 32,
-        },
+        Shape::grid((n.div_ceil(k.simds * 2), 1), k.simds * 32),
     )
 }
 
