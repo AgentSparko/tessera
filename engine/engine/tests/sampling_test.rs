@@ -219,7 +219,7 @@ mod device {
             match DeviceSampler::<D>::open() {
                 Ok(mut sampler) => {
                     let (buf, one) = (upload(ctx, &[0.0]), SampleRow::new(1.0, 1.0, 0.0, 0.5, 0));
-                    let drew = sampler.draw(ctx, buf.device_ptr(), 1, &[one]);
+                    let drew = sampler.draw(ctx, (buf.device_ptr(), 1, false), &[one]);
                     let refused = drew.is_err_and(|e| e.to_string().contains("32-lane"));
                     assert!(refused, "an unsupported device drew");
                 }
@@ -406,7 +406,7 @@ mod device {
         for part in units.chunks(BATCH) {
             let each = |&u| SampleRow::new(c.temperature, c.top_p, c.min_p, u, top_k);
             let params: Vec<SampleRow> = part.iter().map(each).collect();
-            let got = sampler.draw(ctx, ptr, width, &params).unwrap();
+            let got = sampler.draw(ctx, (ptr, width, false), &params).unwrap();
             for (&unit, id) in part.iter().zip(got) {
                 assert_eq!(id, weights.draw(unit), "{c:?} at unit {unit}");
             }
@@ -414,7 +414,7 @@ mod device {
             let drafts = [weights.draw(0.5), weights.draw(0.0), 0, NO_DRAFT];
             let ask = |i: usize| VerifyRow::new(params[i], drafts[i % 4], i as u32);
             let asks: Vec<_> = (0..params.len()).map(ask).collect();
-            let got = sampler.verify(ctx, ptr, width, &asks).unwrap();
+            let got = sampler.verify(ctx, (ptr, width, false), &asks).unwrap();
             for (a, dev) in asks.iter().zip(got) {
                 let host = weights.drawn(a.draft, a.sample.unit);
                 assert_eq!(dev, host, "{c:?} verify {a:?}");
@@ -455,7 +455,9 @@ mod device {
             SampleRow::new(c.temperature, c.top_p, c.min_p, *u, c.top_k as u32)
         };
         let params: Vec<SampleRow> = edges.iter().map(param).collect();
-        let got = sampler.draw(ctx, buf.device_ptr(), VOCAB, &params).unwrap();
+        let got = sampler
+            .draw(ctx, (buf.device_ptr(), VOCAB, false), &params)
+            .unwrap();
         for ((row, c, unit), id) in edges.iter().zip(got) {
             let host = Sampler::new(*c)
                 .weights(&mut row.clone(), None, &[])
@@ -480,6 +482,54 @@ mod device {
             for c in extremes {
                 let units: Vec<f32> = seeded(c).chain(ends).collect();
                 compare(ctx, &mut sampler, &row, c, &units);
+            }
+        }
+        // BF16 device draw and verify parity against host.
+        for width in [257usize, 300, VOCAB] {
+            let raw = falling(width);
+            let mut bf16_bytes = Vec::with_capacity(width * 2 * BATCH);
+            let mut unpacked = Vec::with_capacity(width);
+            for &v in &raw {
+                let bits = (v.to_bits() >> 16) as u16;
+                unpacked.push(f32::from_bits(u32::from(bits) << 16));
+            }
+            for _ in 0..BATCH {
+                for &v in &raw {
+                    let bits = (v.to_bits() >> 16) as u16;
+                    bf16_bytes.extend_from_slice(&bits.to_ne_bytes());
+                }
+            }
+            let buf = DeviceBuffer::alloc(ctx, bf16_bytes.len()).unwrap();
+            buf.write_bytes(&bf16_bytes).unwrap();
+            for c in [
+                cfg(0.7, 0.95, 0.0, 0),
+                cfg(1.0, 1.0, 0.0, 0),
+                cfg(0.8, 0.95, 0.05, 40),
+            ] {
+                let weights = Sampler::new(c).weights(&mut unpacked.clone(), None, &[]);
+                let top_k = c.top_k.min(u32::MAX as usize) as u32;
+                let units: Vec<f32> = seeded(c).take(BATCH).collect();
+                let params: Vec<SampleRow> = units
+                    .iter()
+                    .map(|&u| SampleRow::new(c.temperature, c.top_p, c.min_p, u, top_k))
+                    .collect();
+                let got = sampler
+                    .draw(ctx, (buf.device_ptr(), width, true), &params)
+                    .unwrap();
+                for (&unit, id) in units.iter().zip(got) {
+                    assert_eq!(id, weights.draw(unit), "bf16 {c:?} w={width} u={unit}");
+                }
+                let drafts = [weights.draw(0.5), weights.draw(0.0), 0, NO_DRAFT];
+                let asks: Vec<VerifyRow> = (0..params.len())
+                    .map(|i| VerifyRow::new(params[i], drafts[i % 4], i as u32))
+                    .collect();
+                let got = sampler
+                    .verify(ctx, (buf.device_ptr(), width, true), &asks)
+                    .unwrap();
+                for (a, dev) in asks.iter().zip(got) {
+                    let host = weights.drawn(a.draft, a.sample.unit);
+                    assert_eq!(dev, host, "bf16 verify {c:?} w={width} {a:?}");
+                }
             }
         }
         let mut flat = vec![-100.0f32; VOCAB];

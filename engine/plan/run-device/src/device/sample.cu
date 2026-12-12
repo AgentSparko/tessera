@@ -88,24 +88,45 @@ __device__ __forceinline__ void sample_block_max(
     }
 }
 
-// Logits before the first 16-byte boundary of the row.
-__device__ __forceinline__ unsigned int sample_lead(const float* row_ptr, unsigned int vocab) {
-    unsigned int rem = static_cast<unsigned int>((reinterpret_cast<unsigned long long>(row_ptr) & 15u) >> 2u);
+// Scalar and 4-wide logit loaders for F32 and BF16 rows.
+__device__ __forceinline__ float sample_load1(const float* p, unsigned int i) { return p[i]; }
+__device__ __forceinline__ float sample_load1(const unsigned short* p, unsigned int i) {
+    return __builtin_bit_cast(float, static_cast<unsigned int>(p[i]) << 16u);
+}
+
+__device__ __forceinline__ float4 sample_load4(const float* aligned, unsigned int v) {
+    return reinterpret_cast<const float4*>(aligned)[v];
+}
+__device__ __forceinline__ float4 sample_load4(const unsigned short* aligned, unsigned int v) {
+    uint2 d = reinterpret_cast<const uint2*>(aligned)[v];
+    return make_float4(
+        __builtin_bit_cast(float, d.x << 16u),
+        __builtin_bit_cast(float, d.x & 0xffff0000u),
+        __builtin_bit_cast(float, d.y << 16u),
+        __builtin_bit_cast(float, d.y & 0xffff0000u));
+}
+
+// Logits before the first 4-element vector boundary of the row.
+template <class T>
+__device__ __forceinline__ unsigned int sample_lead(const T* row_ptr, unsigned int vocab) {
+    unsigned int mask = static_cast<unsigned int>(4u * sizeof(T) - 1u);
+    unsigned int rem = static_cast<unsigned int>(
+        (reinterpret_cast<unsigned long long>(row_ptr) & mask) / sizeof(T));
     unsigned int lead = (rem == 0u) ? 0u : (4u - rem);
     return (lead > vocab) ? vocab : lead;
 }
 
-// Calls `f(v, i)` on every logit, in coalesced vector loads.
-template <class F>
+// Calls `f(v, i)` on every logit via vector loads.
+template <class T, class F>
 __device__ __forceinline__ void sample_each(
-    const float* row_ptr, unsigned int vocab, unsigned int tid, F f) {
+    const T* row_ptr, unsigned int vocab, unsigned int tid, F f) {
     unsigned int lead = sample_lead(row_ptr, vocab);
-    if (tid < lead) f(row_ptr[tid], tid);
+    if (tid < lead) f(sample_load1(row_ptr, tid), tid);
     unsigned int count = (vocab - lead) >> 2u;
-    const float4* vptr = reinterpret_cast<const float4*>(row_ptr + lead);
+    const T* aligned = row_ptr + lead;
 #pragma unroll 4
     for (unsigned int v = tid; v < count; v += SAMPLE_THREADS) {
-        float4 d = vptr[v];
+        float4 d = sample_load4(aligned, v);
         unsigned int base = lead + (v << 2u);
         f(d.x, base);
         f(d.y, base + 1u);
@@ -113,32 +134,32 @@ __device__ __forceinline__ void sample_each(
         f(d.w, base + 3u);
     }
     unsigned int tail = lead + (count << 2u);
-    if (tid < vocab - tail) f(row_ptr[tail + tid], tail + tid);
+    if (tid < vocab - tail) f(sample_load1(row_ptr, tail + tid), tail + tid);
 }
 
 // Calls `f` over this thread's ids in order, until true.
-template <class F>
+template <class T, class F>
 __device__ __forceinline__ void sample_chunk(
-    const float* row_ptr, unsigned int vocab, unsigned int tid, F f) {
+    const T* row_ptr, unsigned int vocab, unsigned int tid, F f) {
     unsigned int lead = sample_lead(row_ptr, vocab);
     unsigned int count = (vocab - lead) >> 2u;
     if (tid == 0u) {
         for (unsigned int i = 0u; i < lead; ++i) {
-            if (f(row_ptr[i], i)) return;
+            if (f(sample_load1(row_ptr, i), i)) return;
         }
     }
     unsigned int per = (count + SAMPLE_THREADS - 1u) / SAMPLE_THREADS;
     unsigned int v0 = tid * per;
     unsigned int v1 = (v0 + per < count) ? v0 + per : count;
-    const float4* vptr = reinterpret_cast<const float4*>(row_ptr + lead);
+    const T* aligned = row_ptr + lead;
     for (unsigned int v = v0; v < v1; ++v) {
-        float4 d = vptr[v];
+        float4 d = sample_load4(aligned, v);
         unsigned int base = lead + (v << 2u);
         if (f(d.x, base) || f(d.y, base + 1u) || f(d.z, base + 2u) || f(d.w, base + 3u)) return;
     }
     if (tid == SAMPLE_THREADS - 1u) {
         for (unsigned int i = lead + (count << 2u); i < vocab; ++i) {
-            if (f(row_ptr[i], i)) return;
+            if (f(sample_load1(row_ptr, i), i)) return;
         }
     }
 }
@@ -297,8 +318,9 @@ __device__ __forceinline__ void sample_flush(
 }
 
 // Radix passes: members above `lo`, plus `lo_n` ties at `lo`.
+template <class Ptr>
 __device__ void sample_select(
-    const float* row_ptr, unsigned int vocab, unsigned int tid, float floor_v,
+    Ptr row_ptr, unsigned int vocab, unsigned int tid, float floor_v,
     float max_val, float temp, bool by_weight, unsigned int lo, unsigned int lo_n,
     unsigned int* hcnt, unsigned long long* hw, SampleSel* s) {
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -389,8 +411,9 @@ __device__ __forceinline__ bool sample_kept(
 }
 
 // Draws one row. Without a draft, `draft` is all ones.
+template <class Ptr>
 __device__ void sample_core(
-    const float* __restrict__ row_ptr, SampleParam p, unsigned int vocab, unsigned int draft,
+    Ptr __restrict__ row_ptr, SampleParam p, unsigned int vocab, unsigned int draft,
     SampleOut* res) {
     unsigned int tid = threadIdx.x;
 
@@ -667,29 +690,27 @@ __device__ void sample_core(
     }
 }
 
-extern "C" __global__ void sample_f32(
-    const float* __restrict__ logits,
-    const SampleParam* __restrict__ params,
-    unsigned int* __restrict__ out,
-    unsigned int vocab) {
-    __shared__ SampleOut res;
-    unsigned int row = blockIdx.x;
-    unsigned long long at = static_cast<unsigned long long>(row) * vocab;
-    sample_core(logits + at, params[row], vocab, 0xffffffffu, &res);
-    __syncthreads();
-    if (threadIdx.x == 0u) out[row] = res.id;
-}
+#define SAMPLE_ENTRIES(SUFFIX, T)                                                              \
+    extern "C" __global__ void sample_##SUFFIX(                                                \
+        const T* __restrict__ logits, const SampleParam* __restrict__ params,                  \
+        unsigned int* __restrict__ out, unsigned int vocab) {                                  \
+        __shared__ SampleOut res;                                                              \
+        unsigned int row = blockIdx.x;                                                         \
+        sample_core(logits + static_cast<unsigned long long>(row) * vocab, params[row], vocab, \
+                    0xffffffffu, &res);                                                        \
+        __syncthreads();                                                                       \
+        if (threadIdx.x == 0u) out[row] = res.id;                                              \
+    }                                                                                          \
+    extern "C" __global__ void verify_##SUFFIX(                                                \
+        const T* __restrict__ logits, const VerifyParam* __restrict__ params,                  \
+        SampleOut* __restrict__ out, unsigned int vocab) {                                     \
+        __shared__ SampleOut res;                                                              \
+        VerifyParam v = params[blockIdx.x];                                                    \
+        sample_core(logits + static_cast<unsigned long long>(v.row) * vocab, v.p, vocab,       \
+                    v.draft, &res);                                                            \
+        __syncthreads();                                                                       \
+        if (threadIdx.x == 0u) out[blockIdx.x] = res;                                          \
+    }
 
-// Each row's redraw, kept total and draft weight.
-extern "C" __global__ void verify_f32(
-    const float* __restrict__ logits,
-    const VerifyParam* __restrict__ params,
-    SampleOut* __restrict__ out,
-    unsigned int vocab) {
-    __shared__ SampleOut res;
-    VerifyParam v = params[blockIdx.x];
-    unsigned long long at = static_cast<unsigned long long>(v.row) * vocab;
-    sample_core(logits + at, v.p, vocab, v.draft, &res);
-    __syncthreads();
-    if (threadIdx.x == 0u) out[blockIdx.x] = res;
-}
+SAMPLE_ENTRIES(f32, float)
+SAMPLE_ENTRIES(bf16, unsigned short)

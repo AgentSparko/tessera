@@ -203,4 +203,56 @@ impl Engine {
         self.report();
         Ok((ids, taps))
     }
+
+    /// Runs target verify for mixed picks on device.
+    pub(crate) fn verify_picks(
+        &mut self,
+        rows: &[Row],
+        picks: &[tessera_engine_hooks::Pick],
+    ) -> Result<
+        (
+            tessera_engine_hooks::VerifyOut,
+            tessera_engine_hooks::TapsBuf,
+        ),
+        Error,
+    > {
+        use tessera_engine_hooks::{Pick, VerifyOut};
+        let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
+        let all: Vec<u32> = (0..rows.len() as u32).collect();
+        if picks.iter().all(|p| *p == Pick::Top) {
+            let (ids, taps) = self.launch_with(rows, &all, Head::Full(None), true, peek, None)?;
+            return Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")));
+        }
+        // Greedy and drawn rows stay on device. Host rows download.
+        let host = picks.iter().all(|p| *p == Pick::Host);
+        let any_top = picks.contains(&Pick::Top);
+        if host || (any_top && !top_of_logits(&self.graph, self.full)) {
+            let (logits, vocab, taps) = self.logits_with(rows, &all, true, peek, None)?;
+            return Ok((
+                VerifyOut::Logits(logits, vocab),
+                taps.expect("taps were asked for"),
+            ));
+        }
+        let vocab = self.vocab.ok_or(Error::Scores)?;
+        let roles: &[Role] = match any_top {
+            true => &[Role::Tokens, Role::Logits],
+            false => &[Role::Logits],
+        };
+        let (out, taps) = self.tapped(rows, &all, head, roles, true, None)?;
+        let (mut ids, slot) = match any_top {
+            true => (self.runner.ids(out[0])?, out[1]),
+            false => (Vec::new(), out[0]),
+        };
+        ids.truncate(rows.len());
+        if any_top {
+            let top = |r: usize| picks[r] == Pick::Top;
+            crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
+        }
+        let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
+        let span = Pick::span(picks, drawn.is_some());
+        let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
+        self.report();
+        let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
+        Ok((out, taps.expect("taps were asked for")))
+    }
 }

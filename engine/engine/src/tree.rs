@@ -108,10 +108,11 @@ impl Engine {
         };
         let all_top = picks.iter().all(|p| *p == Pick::Top);
         let all_host = picks.iter().all(|p| *p == Pick::Host);
-        let host_only = all_host || (!all_top && !crate::pick::top_of_logits(&self.graph, entry));
+        let any_top = picks.contains(&Pick::Top);
+        let host_only = all_host || (any_top && !crate::pick::top_of_logits(&self.graph, entry));
         let first: &[Role] = if all_top {
             &[Role::Tokens]
-        } else if host_only {
+        } else if host_only || !any_top {
             &[Role::Logits]
         } else {
             &[Role::Tokens, Role::Logits]
@@ -145,11 +146,16 @@ impl Engine {
             VerifyOut::Logits(logits, vocab)
         } else {
             let vocab = self.vocab.ok_or(Error::Scores)?;
-            let mut ids = self.runner.ids(tok_slot.expect("tokens slot"))?;
+            let mut ids = match tok_slot {
+                Some(s) => self.runner.ids(s)?,
+                None => Vec::new(),
+            };
             ids.truncate(rows.len());
             let slot = log_slot.expect("logits slot");
-            let top = |r: usize| picks[r] == Pick::Top;
-            crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
+            if any_top {
+                let top = |r: usize| picks[r] == Pick::Top;
+                crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
+            }
             let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
             let span = Pick::span(picks, drawn.is_some());
             let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;

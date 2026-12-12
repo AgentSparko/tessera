@@ -2,6 +2,7 @@
 
 use super::Runner;
 use tessera_gpukit::Error as GpuError;
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_graph::DType;
@@ -11,23 +12,33 @@ use tessera_run::run::Run;
 use tessera_run::{Drawn, Error, SampleRow, VerifyRow};
 
 const SOURCE: &str = include_str!("sample.cu");
-const ENTRY: &str = "sample_f32";
-const VERIFY: &str = "verify_f32";
+const ENTRIES: [&str; 4] = ["sample_f32", "verify_f32", "sample_bf16", "verify_bf16"];
 const THREADS: u32 = 256;
 
+fn entry_idx(verify: bool, bf16: bool) -> usize {
+    usize::from(verify) | (usize::from(bf16) << 1)
+}
+
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
-    /// The device address of `slot`, if `len` F32 floats fit.
-    fn sample_ptr(&self, slot: Slot, len: usize) -> Result<Option<u64>, Error> {
+    /// Device address and BF16 flag if logits fit.
+    fn sample_ptr(&self, slot: Slot, len: usize) -> Result<Option<(u64, bool)>, Error> {
         self.check_ready()?;
         if len > slot.len {
             let short = tessera_gpukit::Error::Gpu("the logits slot is shorter than its rows");
             return Err(short.into());
         }
-        let plain = slot.form.dtype() == DType::F32 && !slot.form.narrow();
-        if !self.can_sample_rows() || !plain {
+        let bf16 = match slot.form.dtype() {
+            DType::F32 => false,
+            DType::Bf16 if D::BACKEND == Backend::Cuda => true,
+            _ => return Ok(None),
+        };
+        if !self.can_sample_rows() || slot.form.narrow() {
             return Ok(None);
         }
-        Ok(Some(self.buffer(slot).device_ptr() + slot.at(0) as u64))
+        Ok(Some((
+            self.buffer(slot).device_ptr() + slot.at(0) as u64,
+            bf16,
+        )))
     }
 
     /// One draw per row, or `None` for the host.
@@ -37,14 +48,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         vocab: usize,
         rows: &[SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
-        let Some(ptr) = self.sample_ptr(slot, rows.len() * vocab)? else {
+        let Some((ptr, bf16)) = self.sample_ptr(slot, rows.len() * vocab)? else {
             return Ok(None);
         };
         Ok(DeviceSampler::draw_in(
             &mut self.sampler,
             self.ctx,
-            ptr,
-            vocab,
+            (ptr, vocab, bf16),
             rows,
         )?)
     }
@@ -58,14 +68,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         dst: u64,
         param_slot: (usize, usize),
     ) -> Result<bool, Error> {
-        let Some(ptr) = self.sample_ptr(slot, rows.len() * vocab)? else {
+        let Some((ptr, bf16)) = self.sample_ptr(slot, rows.len() * vocab)? else {
             return Ok(false);
         };
         let ok = DeviceSampler::draw_into_in(
             &mut self.sampler,
             self.ctx,
-            ptr,
-            vocab,
+            (ptr, vocab, bf16),
             rows,
             dst,
             param_slot,
@@ -84,14 +93,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         rows: &[VerifyRow],
     ) -> Result<Option<Vec<Drawn>>, Error> {
         let end = rows.iter().map(|r| r.row as usize + 1).max().unwrap_or(0);
-        let Some(ptr) = self.sample_ptr(slot, end * vocab)? else {
+        let Some((ptr, bf16)) = self.sample_ptr(slot, end * vocab)? else {
             return Ok(None);
         };
         Ok(DeviceSampler::verify_in(
             &mut self.sampler,
             self.ctx,
-            ptr,
-            vocab,
+            (ptr, vocab, bf16),
             rows,
         )?)
     }
@@ -138,10 +146,9 @@ impl Param {
     }
 }
 
-/// Cached sampling kernel and reusable parameter/output buffers.
+/// Cached sampling kernels and reusable parameter/output buffers.
 pub struct DeviceSampler<D: Device> {
-    kernel: D::Kernel,
-    verify: Option<D::Kernel>,
+    kernels: [Option<D::Kernel>; 4],
     params: Option<DeviceBuffer<D>>,
     out: Option<DeviceBuffer<D>>,
 }
@@ -159,8 +166,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             return Err(GpuError::Gpu("the sampler needs plain compiler flags"));
         }
         Ok(Self {
-            kernel: cached_source::<D>(SOURCE, ENTRY)?,
-            verify: None,
+            kernels: [
+                Some(cached_source::<D>(SOURCE, ENTRIES[0])?),
+                None,
+                None,
+                None,
+            ],
             params: None,
             out: None,
         })
@@ -175,12 +186,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
     pub fn draw_in(
         slot: &mut Option<Option<Self>>,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        logits: (u64, usize, bool),
         rows: &[SampleRow],
     ) -> Result<Option<Vec<u32>>, GpuError> {
         match Self::opened(slot, ctx, rows.iter()) {
-            Some(sampler) => sampler.launch(ctx, logits_ptr, vocab, rows).map(Some),
+            Some(sampler) => sampler.launch(ctx, logits, rows).map(Some),
             None => Ok(None),
         }
     }
@@ -189,15 +199,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
     pub fn draw_into_in(
         slot: &mut Option<Option<Self>>,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        logits: (u64, usize, bool),
         rows: &[SampleRow],
         dst_ptr: u64,
         param_slot: (usize, usize),
     ) -> Result<bool, GpuError> {
         match Self::opened(slot, ctx, rows.iter()) {
             Some(sampler) => {
-                sampler.launch_into(ctx, logits_ptr, vocab, rows, dst_ptr, param_slot)?;
+                sampler.launch_into(ctx, logits, rows, dst_ptr, param_slot)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -208,12 +217,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
     pub fn verify_in(
         slot: &mut Option<Option<Self>>,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        logits: (u64, usize, bool),
         rows: &[VerifyRow],
     ) -> Result<Option<Vec<Drawn>>, GpuError> {
         match Self::opened(slot, ctx, rows.iter().map(|r| &r.sample)) {
-            Some(sampler) => sampler.verify(ctx, logits_ptr, vocab, rows).map(Some),
+            Some(sampler) => sampler.verify(ctx, logits, rows).map(Some),
             None => Ok(None),
         }
     }
@@ -236,12 +244,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         opened.as_mut()
     }
 
-    /// Each row's redraw without its draft, from device F32 `logits_ptr`.
+    /// Each row's redraw from device `(ptr, vocab, bf16)` logits.
     pub fn verify(
         &mut self,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        logits: (u64, usize, bool),
         rows: &[VerifyRow],
     ) -> Result<Vec<Drawn>, GpuError> {
         if rows.is_empty() {
@@ -253,10 +260,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             Param::of(&r.sample).put(&mut params);
             params.extend([r.draft.to_ne_bytes(), r.row.to_ne_bytes()].concat());
         }
-        if self.verify.is_none() {
-            self.verify = Some(cached_source::<D>(SOURCE, VERIFY)?);
-        }
-        let raw = self.run(ctx, true, (logits_ptr, vocab), &params, size_of::<Drawn>())?;
+        let raw = self.run(ctx, true, logits, &params, size_of::<Drawn>())?;
         let at = |c: &[u8], i: usize| u64::from_le_bytes(c[i..i + 8].try_into().expect("8 bytes"));
         let drawn = raw.chunks(size_of::<Drawn>());
         Ok(drawn
@@ -270,19 +274,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             .collect())
     }
 
-    /// Draws one token per row from device F32 `logits_ptr`.
+    /// Draws one token per row from device logits.
     pub fn draw(
         &mut self,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        logits: (u64, usize, bool),
         rows: &[SampleRow],
     ) -> Result<Vec<u32>, GpuError> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
         Self::check(ctx, rows.iter())?;
-        self.launch(ctx, logits_ptr, vocab, rows)
+        self.launch(ctx, logits, rows)
     }
 
     /// Fails unless this device and `rows` suit the kernel.
@@ -298,12 +301,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         Ok(())
     }
 
+    fn ensure_kernel(&mut self, idx: usize) -> Result<(), GpuError> {
+        if self.kernels[idx].is_none() {
+            self.kernels[idx] = Some(cached_source::<D>(SOURCE, ENTRIES[idx])?);
+        }
+        Ok(())
+    }
+
     /// `draw`, once the rows are known to suit the kernel.
     fn launch(
         &mut self,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        logits: (u64, usize, bool),
         rows: &[SampleRow],
     ) -> Result<Vec<u32>, GpuError> {
         if rows.is_empty() {
@@ -311,7 +320,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         }
         let mut params = Vec::with_capacity(rows.len() * PARAM);
         rows.iter().for_each(|r| Param::of(r).put(&mut params));
-        let raw = self.run(ctx, false, (logits_ptr, vocab), &params, 4)?;
+        let raw = self.run(ctx, false, logits, &params, 4)?;
         Ok(raw
             .as_chunks::<4>()
             .0
@@ -320,12 +329,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             .collect())
     }
 
-    /// Queues `sample_f32` into `dst_ptr` using parameter slot `param_slot`.
+    /// Queues `sample_f32` or `sample_bf16` into `dst_ptr` using parameter slot `param_slot`.
     fn launch_into(
         &mut self,
         ctx: &D,
-        logits_ptr: u64,
-        vocab: usize,
+        (logits_ptr, vocab, bf16): (u64, usize, bool),
         rows: &[SampleRow],
         dst_ptr: u64,
         (slot_idx, total_slots): (usize, usize),
@@ -333,6 +341,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         if rows.is_empty() {
             return Ok(());
         }
+        let idx = entry_idx(false, bf16);
+        self.ensure_kernel(idx)?;
         let mut params = Vec::with_capacity(rows.len() * PARAM);
         rows.iter().for_each(|r| Param::of(r).put(&mut params));
         let pbytes = params.len();
@@ -356,7 +366,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             .device_ptr(pbuf.device_ptr() + off as u64)
             .device_ptr(dst_ptr)
             .bytes(&vocab_u32.to_ne_bytes());
-        launch_grid(ctx, &self.kernel, rows.len(), 1, THREADS, 0, &mut args)
+        let kernel = self.kernels[idx].as_ref().expect("compiled above");
+        launch_grid(ctx, kernel, rows.len(), 1, THREADS, 0, &mut args)
     }
 
     /// Launches a block per `pslice` row, reading `each` bytes each.
@@ -364,10 +375,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         &mut self,
         ctx: &D,
         verify: bool,
-        (logits_ptr, vocab): (u64, usize),
+        (logits_ptr, vocab, bf16): (u64, usize, bool),
         pslice: &[u8],
         each: usize,
     ) -> Result<Vec<u8>, GpuError> {
+        let idx = entry_idx(verify, bf16);
+        self.ensure_kernel(idx)?;
         let rows = pslice.len() / if verify { VERIFY_PARAM } else { PARAM };
         let (pbytes, obytes) = (pslice.len(), rows * each);
         if self.params.as_ref().is_none_or(|b| b.size() < pbytes) {
@@ -389,10 +402,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             .device_ptr(pbuf.device_ptr())
             .device_ptr(obuf.device_ptr())
             .bytes(&vocab_u32.to_ne_bytes());
-        let kernel = match verify {
-            true => self.verify.as_ref().expect("compiled by verify"),
-            false => &self.kernel,
-        };
+        let kernel = self.kernels[idx].as_ref().expect("compiled above");
         launch_grid(ctx, kernel, rows, 1, THREADS, 0, &mut args)?;
         ctx.finish()?;
         let mut raw = vec![0u8; obytes];
