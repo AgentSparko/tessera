@@ -26,6 +26,10 @@ const SOURCE: &str = concat!(
     include_str!("trellis_metal_picked.metal")
 );
 pub(crate) const DEC_SMEM: usize = 4 * 128 * 2;
+pub(crate) const LUT_SMEM: usize = 1024 * 2;
+pub(crate) fn lut_smem(book: u32) -> usize {
+    if matches!(book, 1 | 4) { LUT_SMEM } else { 0 }
+}
 const PF16_SMEM: usize = (16 * 132 + 8 * 16 * 18) * 2;
 const PF32_SMEM: usize = (32 * 132 + 8 * 16 * 18) * 2;
 const PF64_SMEM: usize = (64 * 132 + 8 * 16 * 18) * 2;
@@ -810,10 +814,15 @@ fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
 }
 
 fn picked_pf_smem(p: &PickedTrellisPfMetal) -> usize {
+    let lut = if picked_pf_fast(p) {
+        lut_smem(p.book)
+    } else {
+        0
+    };
     if p.bm == GRP_BM {
-        GRP_SMEM
+        GRP_SMEM + lut
     } else if picked_pf_fast(p) {
-        (p.bm * 136 + 8 * 16 * 20) * 2 + p.bm * 4
+        (p.bm * 136 + 8 * 16 * 20) * 2 + p.bm * 4 + lut
     } else {
         (p.bm * 132 + 8 * 16 * 20) * 4 + p.bm * 4
     }

@@ -18,7 +18,7 @@ const SOURCE: &str = concat!(
 );
 /// Rows of one tile, as `TM_TX_ROWS` in the kernel.
 pub(crate) const ROWS: usize = 64;
-const THREADS: usize = 128;
+const THREADS: usize = 256;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 /// Group memory: shared weights/output union plus row ids.

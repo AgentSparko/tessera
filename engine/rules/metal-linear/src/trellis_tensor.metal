@@ -21,34 +21,28 @@ static inline void tm_tx_put(threadgroup half *d, half4 wa, half4 wb) {
     *(threadgroup half2 *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
 }
 
-// Decodes one chunk of group `cg` into shared weights.
+// Decodes one chunk of 16 columns into shared weights.
 template <uint K2, uint BOOK>
 static inline void tm_tx_decode(
     device const uint *tiles, uint c, uint cg, uint lane, threadgroup half *ws, uint wrt0,
     TmWordMap wm, uint sh, uint rsh, uint rsh3) {
     constexpr uint tw = 4u * K2;
     constexpr uint steps = TM_TX_KC / 16u;
+    uint ra[steps], rb[steps], rc[steps];
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
-        uint at = ((c * steps + s) * 8u + cg * 2u) * tw;
-        half4 wa0, wb0, wa1, wb1;
-        if constexpr (K2 == 8u) {
-            tm_decode_tile<8u, BOOK>(tiles[at + lane], wm, wa0, wb0);
-            tm_decode_tile<8u, BOOK>(tiles[at + tw + lane], wm, wa1, wb1);
-        } else {
-            uint w20 = (K2 > 8u) ? tiles[at + wm.i2] : 0u;
-            uint w21 = (K2 > 8u) ? tiles[at + tw + wm.i2] : 0u;
-            tm_decode_words<K2, BOOK>(
-                tiles[at + wm.i0], tiles[at + wm.i1], sh, rsh, rsh3, wa0, wb0, nullptr, w20);
-            tm_decode_words<K2, BOOK>(
-                tiles[at + tw + wm.i0], tiles[at + tw + wm.i1], sh, rsh, rsh3, wa1, wb1, nullptr, w21);
-        }
-        tm_tx_put(ws + s * 16u + wrt0, wa0, wb0);
-        tm_tx_put(ws + 16u * TM_TX_WS + s * 16u + wrt0, wa1, wb1);
+        uint at = ((c * steps + s) * 8u + cg) * tw;
+        tm_fetch_tile<K2>(tiles, at, lane, wm, ra[s], rb[s], rc[s]);
+    }
+    #pragma unroll
+    for (uint s = 0u; s < steps; s++) {
+        half4 wa, wb;
+        tm_decode_fetched<K2, BOOK>(ra[s], rb[s], rc[s], wm, sh, rsh, rsh3, wa, wb);
+        tm_tx_put(ws + s * 16u + wrt0, wa, wb);
     }
 }
 
-// Each group decodes its 32 columns, then one shared matmul2d.
+// Eight groups decode 16 columns each, then one matmul2d.
 template <uint K2, uint BOOK, bool PICKED>
 static inline void tm_tx_body(
     device const half *xt, TmWalk walk, device const float *sv, device const float *extra,
@@ -56,14 +50,14 @@ static inline void tm_tx_body(
     uint tid, threadgroup half *ws, threadgroup float *os, threadgroup const uint *row_ids) {
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
-    uint wrt0 = (simd * 32u + cc) * TM_TX_WS + (rr << 1u);
+    uint wrt0 = (simd * 16u + cc) * TM_TX_WS + (rr << 1u);
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     uint rsh = 32u - sh, rsh3 = 26u - sh;
 
     constexpr auto desc = matmul2d_descriptor(
         TM_TX_ROWS, 128, TM_TX_KC, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    matmul2d<desc, execution_simdgroups<8>> op;
     auto acc = op.template get_destination_cooperative_tensor<TmTxDev, TmTxGroup, float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -102,7 +96,7 @@ static inline void tm_tx_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
-        for (uint r = simd; r < r_end; r += 4u) {
+        for (uint r = simd; r < r_end; r += 8u) {
             uint rr_idx = PICKED ? row_ids[r_off + r] : (r0 + r_off + r);
             ulong off = ulong(rr_idx) * n + base;
             float4 y = tm_get4(os + r * 128u + (lane << 2u)) * tm_book_scale<BOOK>();

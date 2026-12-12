@@ -1,6 +1,8 @@
 //! Decode and split-K reduction for picked trellis experts on Metal.
 
-use crate::trellis_metal::{BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed, metal_form};
+use crate::trellis_metal::{
+    BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed, lut_smem, metal_form,
+};
 use crate::trellis_tensor::ROWS as TX_ROWS;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -66,7 +68,7 @@ pub(crate) fn split_k_picked(cfg: SplitConfig, rows: usize, n: usize, k: usize) 
     guess = GUESS,
     accepts = self.site.accepts(input, form),
     emits = crate::f32_only,
-    needs = Needs::metal(THREADS, DEC_SMEM),
+    needs = Needs::metal(THREADS, DEC_SMEM + if self.site.turned { lut_smem(self.book) } else { 0 }),
     order = Order::PerConfig,
     source = fixed(picked_entry(self)),
     launches = picked_launches,
@@ -118,7 +120,7 @@ fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = sk_accepts,
     emits = crate::f32_only,
-    needs = Needs::metal(THREADS, DEC_SMEM),
+    needs = Needs::metal(THREADS, DEC_SMEM + lut_smem(self.book)),
     order = Order::PerConfig,
     source = fixed(sk_entry(self.book)),
     launches = sk_launches,
@@ -174,7 +176,7 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
         ],
         written: (4 * k.splits * out) as f64,
         flight: 1024.0,
-        group_bytes: DEC_SMEM as f64,
+        group_bytes: (DEC_SMEM + lut_smem(k.book)) as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;

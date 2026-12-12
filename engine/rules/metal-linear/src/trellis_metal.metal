@@ -86,14 +86,24 @@ constant ushort TM_MUL1_LUT[1024] = {
     0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,
 };
 
-// Looks up four mul1 E4M3 codebook weights by byte sum.
+// Decodes four mul1 E4M3 weights via half FMA.
 static inline half4 tm_mul1_lut4(uint4 s) {
-    return half4(as_type<half>(TM_MUL1_LUT[s.x]), as_type<half>(TM_MUL1_LUT[s.y]),
-                 as_type<half>(TM_MUL1_LUT[s.z]), as_type<half>(TM_MUL1_LUT[s.w]));
+    half4 h = as_type<half4>(ushort4(s) | ushort4(0x6400u));
+    return tm_round_e4m3_4(fma(h, half4(as_type<half>(ushort(0x1EEEu))),
+                                  half4(as_type<half>(ushort(0xC931u)))));
 }
 static inline half4 tm_mul1_lut4_tg(uint4 s, threadgroup const ushort *lut) {
     return half4(as_type<half>(lut[s.x]), as_type<half>(lut[s.y]),
                  as_type<half>(lut[s.z]), as_type<half>(lut[s.w]));
+}
+
+static inline constexpr bool tm_uses_lut(uint book) {
+    return book == TM_BOOK_MUL1 || book == TM_BOOK_PMUL1X;
+}
+
+static inline void tm_load_mul1_lut(threadgroup ushort *lut, uint tid) {
+    #pragma unroll
+    for (uint i = tid; i < 1024u; i += 256u) lut[i] = TM_MUL1_LUT[i];
 }
 
 template <uint BOOK>
@@ -103,7 +113,10 @@ static inline half4 tm_decode_quad(
         uint4 z = uint4(a, b, c, d) * TM_MUL1;
         uint4 t = (z & 0x00FF00FFu) + ((z >> 8u) & 0x00FF00FFu);
         uint4 s = (t & 0xFFFFu) + (t >> 16u);
-        if constexpr (BOOK == TM_BOOK_MUL1_F16) return (half4(s) - 510.0h) * 0.0078125h;
+        if constexpr (BOOK == TM_BOOK_MUL1_F16) {
+            return fma(as_type<half4>(ushort4(s) | ushort4(0x6400u)),
+                       half4(0.0078125h), half4(-11.984375h));
+        }
         return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
     } else {
         uint4 h = ((uint4(a, b, c, d) * TM_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
@@ -149,13 +162,14 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
     return fma(h, half4(0.0078125h), half4(-11.984375h));
 }
 
-static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
-    return tm_mul1_lut4(tm_pmul1x_sums(w0, w1));
+static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
+    uint4 s = tm_pmul1x_sums(w0, w1);
+    return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
 }
 
 template <uint BOOK>
-static inline half4 tm_decode_pair2(uint w0, uint w1) {
-    if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1);
+static inline half4 tm_decode_pair2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
+    if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1, lut);
     if constexpr (BOOK == TM_BOOK_PMUL1X_F16) return tm_decode_pmul1x_f16_2(w0, w1);
     return tm_decode_pmcgx2(w0, w1);
 }
@@ -226,8 +240,8 @@ static inline void tm_decode_words(
             e2 = tm_extract<20u, 2u * K2>(hi, lo);
             e3 = tm_extract<20u, 3u * K2>(hi, lo);
         }
-        wa = tm_decode_pair2<BOOK>(e0, e1);
-        wb = tm_decode_pair2<BOOK>(e2, e3);
+        wa = tm_decode_pair2<BOOK>(e0, e1, lut);
+        wb = tm_decode_pair2<BOOK>(e2, e3, lut);
     } else if constexpr (K2 == 8u) {
         uint hi = (w0 << 20u) | (w1 >> 12u);
         wa = tm_decode_quad<BOOK>(
@@ -380,16 +394,17 @@ static inline void tm_fetch_tile(
 template <uint K2, uint BOOK>
 static inline void tm_decode_fetched(
     uint a, uint b, uint c, TmWordMap wm, uint sh, uint rsh, uint rsh3,
-    thread half4 &wa, thread half4 &wb) {
-    if constexpr (K2 == 8u) tm_decode_tile<8u, BOOK>(a, wm, wa, wb);
-    else tm_decode_words<K2, BOOK>(a, b, sh, rsh, rsh3, wa, wb, nullptr, (K2 > 8u) ? c : 0u);
+    thread half4 &wa, thread half4 &wb, threadgroup const ushort *lut = nullptr) {
+    if constexpr (K2 == 8u) tm_decode_tile<8u, BOOK>(a, wm, wa, wb, lut);
+    else tm_decode_words<K2, BOOK>(a, b, sh, rsh, rsh3, wa, wb, lut, (K2 > 8u) ? c : 0u);
 }
 
 // Stages four input blocks per barrier, then streams their tiles.
 template <uint K2, uint BOOK>
 static inline void tm_dec1_run(
     device const float *x, device const float *scale, bool turned, TmWalk walk, TmWordMap wm,
-    uint simd, uint lane, threadgroup half xs[4][128], thread float &acc0, thread float &acc1) {
+    uint simd, uint lane, threadgroup half xs[4][128], thread float &acc0, thread float &acc1,
+    threadgroup const ushort *lut = nullptr) {
     constexpr uint tw = 4u * K2;
     uint rr = lane & 3u, put = ((lane >> 2u) << 4u) + ((lane & 1u) << 3u) + (lane & 2u);
     uint sh = (K2 == 8u) ? 20u : wm.sh, rsh = 32u - sh, rsh3 = 26u - sh;
@@ -415,7 +430,7 @@ static inline void tm_dec1_run(
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 half4 wa, wb;
-                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[u], wm, sh, rsh, rsh3, wa, wb);
+                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[u], wm, sh, rsh, rsh3, wa, wb, lut);
                 half4 xv = *(threadgroup const half4 *)(&xs[b][u * 16u + (rr << 2u)]);
                 h0 = fma(xv.xy, wa.xy, fma(xv.zw, wa.zw, h0));
                 h1 = fma(xv.xy, wb.xy, fma(xv.zw, wb.zw, h1));
