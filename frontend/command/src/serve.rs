@@ -17,7 +17,7 @@ pub(crate) struct Serve {
 
 impl Run<Source> for Serve {
     fn run(self, source: Source, _: &mut dyn Sink) -> Result<(), Error> {
-        let options = source.options(&self.flags)?;
+        let options = source.serve_options(&self.flags)?;
         // No-op when the Tern views already watch.
         let progress = options.progress.clone();
         watch::set(Arc::new(Lines {

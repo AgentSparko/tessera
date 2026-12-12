@@ -42,10 +42,7 @@ impl Run<Option<Origin>> for Size {
         let manifest = at.and_then(|at| flags.get(at + 1)).map(String::as_str);
         let source = Source::open_as(origin, sink.progress(), (files, manifest))?;
         let options = source.options(&flags)?;
-        let mut settings = tessera_frontend_settings::read();
-        if options.attic && settings.attic.is_none() {
-            settings.attic = Some(tessera_frontend_settings::attic_default());
-        }
+        let settings = sizing_settings(&options);
         let specs = specs(&settings);
         let [total, available] = specs.host;
         let mut out = json!({
@@ -64,13 +61,18 @@ impl Run<Option<Origin>> for Size {
         if self.boot {
             out["boot"] = self::boot(options, &settings)?;
         } else {
-            let free = specs.free.unwrap_or(specs.memory);
-            let metal = specs.backend == "metal";
-            plan(
-                options,
-                (free, specs.integrated, metal, sizer::attic(&settings)),
-                &mut out,
-            )?;
+            let attic = sizer::attic(&settings);
+            let (sizes, copy, need, avail) = plan(options, &specs, attic)?;
+            out["weights"] = sizes.weights.into();
+            out["kv"] = sizes.kept.into();
+            out["scratch"] = sizes.scratch.into();
+            out["load_copy"] = copy.into();
+            out["need"] = need.into();
+            if attic > 0 {
+                out["attic"] = attic.into();
+            }
+            out["fits"] = (need <= avail).into();
+            out["headroom"] = (avail as i64 - need as i64).into();
         }
         if !sink.show(Shown::Size(&out)) {
             sink.record(out);
@@ -138,35 +140,44 @@ pub fn room(specs: &Specs) -> u64 {
     }
 }
 
-/// Loads with runners that count bytes, then compares with `free`.
+fn sizing_settings(options: &tessera_serve::start::Options) -> Settings {
+    let mut settings = tessera_frontend_settings::read();
+    if options.attic && settings.attic.is_none() {
+        settings.attic = Some(tessera_frontend_settings::attic_default());
+    }
+    settings
+}
+
+pub(crate) fn preflight(options: tessera_serve::start::Options) -> Result<(), Stop> {
+    let settings = sizing_settings(&options);
+    let (_, _, need, available) = plan(options, &specs(&settings), sizer::attic(&settings))?;
+    check_room(need, available)
+}
+
+pub(crate) fn check_room(need: u64, available: u64) -> Result<(), Stop> {
+    if need > available {
+        return Err(Stop::Failed(format!(
+            "recipe needs {:.2} GB but only {:.2} GB is available",
+            crate::source::gb(need),
+            crate::source::gb(available)
+        )));
+    }
+    Ok(())
+}
+
+/// Count bytes without loading the weights.
 fn plan(
     options: tessera_serve::start::Options,
-    (free, integrated, metal, attic): (u64, bool, bool, u64),
-    out: &mut Value,
-) -> Result<(), Stop> {
+    specs: &Specs,
+    attic: u64,
+) -> Result<(sizer::Sizes, u64, u64, u64), Stop> {
     let guard = sizer::sizing();
     crate::task::load(options)?;
     let sizes = guard.sized();
-    // Integrated devices share host memory with load copies.
-    let (free, copy) = match integrated {
-        true if metal => (free, sizes.largest),
-        true => (free.min(sizer::host()[1]), sizes.largest),
-        false => (free, 0),
-    };
-    let saved = sizes.kept.min(attic);
-    let avail = free.saturating_add(saved);
+    let copy = if specs.integrated { sizes.largest } else { 0 };
+    let avail = room(specs).saturating_add(sizes.kept.min(attic));
     let need = sizes.weights + sizes.kept + sizes.scratch + copy;
-    out["weights"] = sizes.weights.into();
-    out["kv"] = sizes.kept.into();
-    out["scratch"] = sizes.scratch.into();
-    out["load_copy"] = copy.into();
-    out["need"] = need.into();
-    if attic > 0 {
-        out["attic"] = attic.into();
-    }
-    out["fits"] = (need <= avail).into();
-    out["headroom"] = (avail as i64 - need as i64).into();
-    Ok(())
+    Ok((sizes, copy, need, avail))
 }
 
 /// A step's name, start and seconds once it ends.

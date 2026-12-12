@@ -28,6 +28,15 @@ fn parses_hub_models() {
     }
 }
 
+#[test]
+fn recipe_room() {
+    use crate::size::check_room;
+    let free = 6 << 30;
+    assert!(check_room(free, free).is_ok());
+    let error = check_room(15_910_108_672, free).unwrap_err();
+    assert!(error.to_string().contains("15.91 GB"));
+}
+
 /// A recipe's module rules ride in the serve options.
 #[test]
 fn options_carry_rules() {

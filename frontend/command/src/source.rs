@@ -433,6 +433,24 @@ impl Source {
         Err(Stop::Failed(none))
     }
 
+    /// Check local recipes before fetching full weights.
+    pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
+        if matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
+            && let Some(recipe) = &self.recipe
+            && (recipe.weights.hf.is_some() || !recipe.profile.is_empty())
+        {
+            let end = flags
+                .iter()
+                .position(|f| f == "--also")
+                .unwrap_or(flags.len());
+            let flags = &flags[..end];
+            self.files = Files::Headers;
+            crate::size::preflight(self.one(flags)?)?;
+            self.files = Files::Whole;
+        }
+        self.options(flags)
+    }
+
     /// Serve options. Each `--also` starts one more model.
     pub fn options(&self, rest: &[String]) -> Result<Options, Stop> {
         let Some(at) = rest.iter().position(|flag| flag == "--also") else {
