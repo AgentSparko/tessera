@@ -70,7 +70,7 @@ jobs:
       macos_kernels: ${{ steps.plan.outputs.macos_kernels }}
       queue_features: ${{ steps.plan.outputs.queue_features }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # ci-plan.sh reads workspace dependencies through cargo metadata.
@@ -108,7 +108,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - env:
@@ -136,7 +136,7 @@ jobs:
       - if: needs.changes.outputs.has_install == 'true'
         run: tools/scripts/install-test.sh
       - id: stickler
-        uses: kindlingai/tessera-stickler@v0.4.27
+        uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -146,7 +146,7 @@ jobs:
           REVIEW: ${{ steps.stickler.outputs.review }}
         run: printf '%s\n' "$REVIEW" > "$RUNNER_TEMP/review.txt"
       - if: always() && steps.stickler.outputs.review != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stickler-review
           path: ${{ runner.temp }}/review.txt
@@ -165,11 +165,11 @@ jobs:
       CARGO_BUILD_JOBS: 4
       NEXTEST_TEST_THREADS: 4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: kindlingai/tessera-stickler@v0.4.27
+      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -209,7 +209,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/checks" &&
           stickler tests target/nextest/ci/junit.xml "$RUNNER_TEMP/checks/tests.json"
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checks-tests
           path: ${{ runner.temp }}/checks/tests.json
@@ -242,7 +242,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
@@ -289,7 +289,7 @@ jobs:
       # Return freed jemalloc arenas promptly in rustc and clippy-driver.
       _RJEM_MALLOC_CONF: dirty_decay_ms:0,muzzy_decay_ms:0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # merged-lint.sh diffs a pull request against its base.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
@@ -383,7 +383,7 @@ jobs:
     if: needs.changes.outputs.build == 'true' && needs.changes.outputs.arm64 == 'true' && github.event_name != 'merge_group'
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_ARM)['ci-arm64'] || fromJSON(vars.RUNNERS_ARM).default) || fromJSON(vars.RUNNERS_ARM || '{}').fork || 'ubuntu-24.04-arm' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -428,11 +428,11 @@ jobs:
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-similarity'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     steps:
       # Full history, so new files count from the base branch.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@v0.4.27
+      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
         with:
           include: simcheck
           artifact-name: checks-simcheck
@@ -445,7 +445,7 @@ jobs:
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-platforms'] || fromJSON(vars.RUNNERS_X64).default) || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
       - id: rust-cache
         uses: ./.github/actions/rust-cache
@@ -459,7 +459,7 @@ jobs:
       # Ubuntu mirror does not reply, so the cache keeps the CUDA tools.
       - id: cuda
         if: needs.changes.outputs.platforms_cuda == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/cuda-13.0
           key: cuda-13.0-nvcc-cuobjdump-nvdisasm-${{ runner.os }}-${{ runner.arch }}
@@ -472,7 +472,7 @@ jobs:
           sudo apt-get install -y -q cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0
           cp -a /usr/local/cuda-13.0 ~/cuda-13.0
       - if: needs.changes.outputs.platforms_cuda == 'true' && steps.cuda.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/cuda-13.0
           key: cuda-13.0-nvcc-cuobjdump-nvdisasm-${{ runner.os }}-${{ runner.arch }}
@@ -485,7 +485,7 @@ jobs:
       # Read-only kernel compile digest cache on PRs. Disabled on ci-full.
       - id: kernel-digests
         if: needs.changes.outputs.ci_full != 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/tessera/kernel-compile-digests.txt
           key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
@@ -529,7 +529,7 @@ jobs:
             echo 'present=true' >> "$GITHUB_OUTPUT"
           fi
       - if: always() && steps.check-digests.outputs.present == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/tessera/kernel-compile-digests.txt
           key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}

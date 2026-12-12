@@ -38,7 +38,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['sccache-warm-linux-x64'] || fromJSON(vars.RUNNERS_X64).default }}
     environment: sccache-ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -68,7 +68,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNNERS_ARM)['sccache-warm-linux-arm64'] || fromJSON(vars.RUNNERS_ARM).default }}
     environment: sccache-ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -95,7 +95,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNNERS_MAC)['sccache-warm-macos-arm64'] || fromJSON(vars.RUNNERS_MAC).default }}
     environment: sccache-ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy

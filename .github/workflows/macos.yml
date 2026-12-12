@@ -60,7 +60,7 @@ jobs:
   build:
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['macos-build'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -76,7 +76,7 @@ jobs:
       # Restore kernel compile digests except on daily schedule or ci-full cold runs.
       - id: kernel-digests
         if: github.event_name != 'schedule' && !inputs.ci_full && (!inputs.light || inputs.kernels)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/tessera/kernel-compile-digests.txt
           key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
@@ -117,7 +117,7 @@ jobs:
             echo 'present=true' >> "$GITHUB_OUTPUT"
           fi
       - if: always() && steps.check-digests.outputs.present == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/tessera/kernel-compile-digests.txt
           key: kernel-compile-digests-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}

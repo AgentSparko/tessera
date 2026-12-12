@@ -132,7 +132,7 @@ jobs:
       VERSION: ${{ needs.release.outputs.version }}
       TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -180,16 +180,16 @@ jobs:
           chmod +x bin/tesserax
           ./bin/tesserax --help 2>&1 | grep -q usage
           ./bin/tesserax --version | grep -q "commit=$TESSERA_COMMIT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.npm }}
           path: target/publish/tessera-cli/dist/*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-${{ matrix.npm }}
           path: bin/tesserax
       - if: matrix.npm == 'linux-x64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-packages
           path: |
@@ -219,7 +219,7 @@ jobs:
       NVRTC_URL: https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.0.88-archive.zip
       NVRTC_SHA256: 8c50a52467826167e0dbe99936140c52d62272bfc5849fe2d6587d050c8c5d29
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -248,7 +248,7 @@ jobs:
           ./stage/tesserax.exe --version | grep -q "commit=$TESSERA_COMMIT"
           tar -czf tesserax-windows-x64.tar.gz -C stage tesserax.exe nvrtc64_130_0.dll nvrtc-builtins64_130.dll
           tar -tzf tesserax-windows-x64.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-windows-x64
           path: tesserax-windows-x64.tar.gz
@@ -267,7 +267,7 @@ jobs:
       CLI_VERSION: ${{ needs.release.outputs.cli }}
       PUBLISH: ${{ needs.release.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -355,14 +355,14 @@ jobs:
       PUBLISH: ${{ needs.release.outputs.publish }}
       PUBLIC: ${{ github.event.repository.visibility == 'public' }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-packages
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bin-${{ matrix.npm }}
           path: bin
@@ -391,11 +391,11 @@ jobs:
       PUBLISH: ${{ needs.release.outputs.publish }}
       PUBLIC: ${{ github.event.repository.visibility == 'public' }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-packages
       - name: Publish the launcher
@@ -431,10 +431,10 @@ jobs:
       COMMIT: ${{ needs.release.outputs.commit }}
       PUBLISH: ${{ needs.release.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.bin }}
           path: bin
@@ -458,7 +458,7 @@ jobs:
           mkdir -p digests
           printf '%s' '${{ steps.pkg.outputs.digest }}' > "digests/${{ matrix.arch }}"
       - if: env.PUBLISH == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-docker-digest-${{ matrix.arch }}
           path: digests/${{ matrix.arch }}
@@ -482,13 +482,13 @@ jobs:
       TAG: ${{ needs.release.outputs.tag }}
       COMMIT: ${{ needs.release.outputs.commit }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-docker-digest-*
           path: digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -544,10 +544,10 @@ jobs:
       # Hosted runners need extra disk space.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.bin }}
           path: bin
@@ -564,14 +564,14 @@ jobs:
             echo "org.opencontainers.image.version=$VERSION-dev"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         continue-on-error: ${{ env.PUBLISH != 'true' }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: dev
@@ -609,7 +609,7 @@ jobs:
           printf '%s\n' "$version" | grep -q "features=cuda"
       - if: env.PUBLISH == 'true'
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: dev
@@ -624,7 +624,7 @@ jobs:
           mkdir -p digests
           printf '%s' '${{ steps.push.outputs.digest }}' > "digests/${{ matrix.arch }}"
       - if: env.PUBLISH == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-docker-dev-digest-${{ matrix.arch }}
           path: digests/${{ matrix.arch }}
@@ -647,13 +647,13 @@ jobs:
       TAG: ${{ needs.release.outputs.tag }}
       COMMIT: ${{ needs.release.outputs.commit }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-docker-dev-digest-*
           path: digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -713,7 +713,7 @@ jobs:
       PUBLISH: ${{ needs.release.outputs.publish }}
       TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -727,7 +727,7 @@ jobs:
           slot: hwtest-${{ matrix.backend }}-${{ matrix.arch }}
           setup-linker: 'true'
       - if: matrix.bin != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.bin }}
           path: ${{ runner.temp }}/hwtest-bin
@@ -743,15 +743,15 @@ jobs:
           tools/scripts/hwtest-archive.sh "${{ matrix.backend }}" "$RUNNER_TEMP/hwtest-archive/tests.tar.zst"
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-hwtest" >> "$GITHUB_OUTPUT"
           echo "short_sha=$(git rev-parse --short=12 "$COMMIT")" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         continue-on-error: ${{ env.PUBLISH != 'true' }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Package versioned hwtest image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: hwtest-${{ matrix.backend }}
@@ -790,7 +790,7 @@ jobs:
       PUBLISH: ${{ needs.release.outputs.publish }}
       TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -803,7 +803,7 @@ jobs:
           mode: restore
           slot: hwtest-metal-arm64
       - uses: ./.github/actions/sccache-setup
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bin-darwin-arm64
           path: ${{ runner.temp }}/hwtest-bin
@@ -829,7 +829,9 @@ jobs:
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-hwtest" >> "$GITHUB_OUTPUT"
           echo "short_sha=$(git rev-parse --short=12 "$COMMIT")" >> "$GITHUB_OUTPUT"
       - if: env.PUBLISH == 'true'
-        uses: oras-project/setup-oras@v1
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.3.0
       - if: env.PUBLISH == 'true'
         name: Publish versioned Metal OCI bundle to GHCR
         env:
@@ -871,12 +873,12 @@ jobs:
     env:
       HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
           sparse-checkout: tools/publish/install.sh
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-*
           path: bins
