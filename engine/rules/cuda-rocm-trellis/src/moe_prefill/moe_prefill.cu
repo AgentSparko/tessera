@@ -457,6 +457,10 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 #define PF_FC1_FAST(NAME, K2, BOOK, WW) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void NAME(PF_FC1_ARGS) { (void)gk2; (void)gbook; (void)uk2; (void)ubook; pf_fc1_tile pt; if (!pf_fc1_start(xpre_f, meta, gate_w, up_w, rows, hidden, ffn, count, first, K2, K2, BOOK, BOOK, pt)) return; PF_FC1_SMEM(WW) PF_FC1_FAST_CALL(K2, BOOK, WW) }
 #define PF_FC1_PROLOGUE(GK2, UK2, GB, UB) __shared__ pf_fc1_tile pt; __shared__ bool ok; if (threadIdx.x == 0u) ok = pf_fc1_start(xpre_f, meta, gate_w, up_w, rows, hidden, ffn, count, first, GK2, UK2, GB, UB, pt); prim::block_sync(); if (!ok) return; PF_FC1_SMEM(trellis::runtime_words)
 
+// The book and k2 fallback entries below are not uniform.
+#if defined(PF_FUSE_PREP) && (defined(PF_ONLY_K2_GEN) ? (!PF_MX8 && !(defined(PF_K2_BOOK) && defined(PF_K2_BITS))) : (!defined(PF_ONLY_BOOK) || (!defined(PF_ONLY_K2) && (PF_ONLY_BOOK == 0 || PF_ONLY_BOOK == 1 || PF_ONLY_BOOK == 2 || PF_ONLY_BOOK == 6))))
+#error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
+#endif
 #if !defined(PF_ONLY_K2_GEN)
 
 #define PF_FC1_BOOK(NAME, BOOK) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_XFN(PF_FC1_NAME(NAME))(PF_FC1_ARGS) { (void)rows; (void)gbook; (void)ubook; PF_FC1_PROLOGUE(gk2, uk2, BOOK, BOOK) PF_FC1_BOOK_CALL(BOOK) }
@@ -467,27 +471,18 @@ PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), _mcg)), PF_ONLY_
 PF_FC1_FAST(PF_XFN(PF_NAME2(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K))), PF_ONLY_K2, trellis::BOOK_PMCGX, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 2 && !defined(PF_ONLY_K2))
-#if defined(PF_FUSE_PREP)
-#error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
-#endif
 PF_FC1_BOOK(pmcgx, trellis::BOOK_PMCGX)
 #endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 1 && defined(PF_ONLY_K2)
 PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), _mul1)), PF_ONLY_K2, trellis::BOOK_MUL1, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 1 && !defined(PF_ONLY_K2))
-#if defined(PF_FUSE_PREP)
-#error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
-#endif
 PF_FC1_BOOK(mul1, trellis::BOOK_MUL1)
 #endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 6 && defined(PF_ONLY_K2)
 PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_Q7X_TAG, _q7x)), PF_ONLY_K2, trellis::BOOK_Q7X, 128u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 6 && !defined(PF_ONLY_K2))
-#if defined(PF_FUSE_PREP)
-#error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
-#endif
 PF_FC1_BOOK(q7x, trellis::BOOK_Q7X)
 #endif
 #undef PF_FC1_BOOK
@@ -495,9 +490,6 @@ PF_FC1_BOOK(q7x, trellis::BOOK_Q7X)
 PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_K_TAG, PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 0 && !defined(PF_ONLY_K2))
-#if defined(PF_FUSE_PREP)
-#error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
-#endif
 // Fused gate+up+SwiGLU for generic integer-bit trellis codebooks.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_XFN(PF_FC1_NAME(gen))(PF_FC1_ARGS) {
     (void)rows; PF_FC1_PROLOGUE(gk2, uk2, gbook, ubook)
@@ -512,9 +504,6 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_XFN(PF_F
 #if defined(PF_K2_BOOK) && defined(PF_K2_BITS)
 PF_FC1_FAST(PF_FC1_NAME(k2), PF_K2_BITS, PF_K2_BOOK, (PF_K2_BOOK == 6 ? 128u : 256u) * PF_K2_BITS)
 #else
-#if defined(PF_FUSE_PREP)
-#error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
-#endif
 // Fused gate+up+SwiGLU for half-bit and pmul1x_f16 codebooks.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void pf_fc1_k2(PF_FC1_ARGS) {
     (void)rows; PF_FC1_PROLOGUE(gk2, uk2, gbook, ubook)

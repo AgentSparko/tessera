@@ -18,6 +18,7 @@ use tessera_testkit::{Noise, Scratch, cosine_f32};
 
 type GpuCtx = (Settings, Platform);
 const MOE_PF: &str = "picked_trellis_moe_prefill";
+const MOE_GRP: &str = "picked_trellis";
 
 fn synth_device(fname: &str, bf16: bool, compute: Compute) -> (Platform, Device) {
     let plat = sm120("NVIDIA RTX 5090", 170, 1792e9);
@@ -310,7 +311,8 @@ fn pf_cuda_parity() {
     let Some(ctx) = live_fp16_cuda() else { return };
     let (rows, spec) = (73usize, spec_dims(6, 3, 256, 256, 384));
     let (picks, wts) = skewed(rows);
-    let run = |s, f, k, sd| run_case(&ctx, s, f, k, (picks.clone(), wts.clone()), None, sd);
+    let run =
+        |s, f, k: &[&str], sd| run_case(&ctx, s, f, k, (picks.clone(), wts.clone()), None, sd);
     let formats = "\
         trellis_k3_pmcgx trellis_k4_pmcgx trellis_mix_pmcgx trellis_k4 trellis_k3_mul1 trellis_mix_mul1 \
         trellis_k1p5_pmul1x_f16 trellis_mix_pmul1x_f16 \
@@ -371,15 +373,7 @@ fn pf_cuda_parity() {
     .enumerate()
     {
         let ks: Vec<_> = k.split_whitespace().collect();
-        let (got, want) = run_case(
-            &ctx,
-            sw,
-            f,
-            &ks,
-            (picks.clone(), wts.clone()),
-            None,
-            0xB116_0001 + idx as u64,
-        );
+        let (got, want) = run(sw, f, &ks, 0xB116_0001 + idx as u64);
         assert_parity(t, &got, &want, 0.998);
     }
 }
@@ -401,18 +395,11 @@ fn pf_cuda_exact_chain() {
         let go = |d, r| run_on(&ctx, spec, fname, &[], rt.clone(), None, 0xE7AC_0001, d, r);
         let dev = moe_dev(&ctx.1, Compute::Exact, fname, false);
         let cdev = dev.clone().without("picked_trellis_prep2_f16");
-        let grp = entries(&low(&moe_graph(spec, None), rows as u64, &cdev), |r| {
-            r == "picked_trellis"
-        });
-        assert_eq!(
-            grp.iter().filter(|e| e.starts_with("ptr_pf")).count(),
-            3,
-            "{grp:?}"
-        );
-        let ((fused, want), (chain, _)) = (
-            go(dev, "picked_trellis_prefill"),
-            go(cdev, "picked_trellis"),
-        );
+        let g = moe_graph(spec, None);
+        let grp = entries(&low(&g, rows as u64, &cdev), |r| r == MOE_GRP);
+        let n_pf = grp.iter().filter(|e| e.starts_with("ptr_pf")).count();
+        assert_eq!(n_pf, 3, "{grp:?}");
+        let ((fused, want), (chain, _)) = (go(dev, "picked_trellis_prefill"), go(cdev, MOE_GRP));
         assert_parity(fname, &fused, &want, 0.998);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&fused), bits(&chain), "{fname}: mismatch");
@@ -446,14 +433,9 @@ fn pf_cuda_edges() {
         &["ordered=0", "fused_cast=1", "dual_ob=1"][..],
     ] {
         let mix = (picks_mix.clone(), Some(x_sz.clone()));
+        let off = vec![99u32; rows * 2];
         for (tag, p, x, sd, min) in [
-            (
-                "all_off_rank",
-                vec![99u32; rows * 2],
-                None,
-                0x0FF0_0001,
-                1.0,
-            ),
+            ("all_off_rank", off, None, 0x0FF0_0001, 1.0),
             ("mixed_off_rank_neg_zero", mix.0, mix.1, 0x0FF0_0002, 0.998),
         ] {
             let (got, want) =
@@ -486,15 +468,8 @@ fn pf_cuda_odd_tails() {
     .enumerate()
     {
         let ks: Vec<_> = k.split_whitespace().collect();
-        let (got, want) = run_case(
-            &ctx,
-            spec,
-            f,
-            &ks,
-            rt.clone(),
-            None,
-            0x0DD7_0001 + idx as u64,
-        );
+        let seed = 0x0DD7_0001 + idx as u64;
+        let (got, want) = run_case(&ctx, spec, f, &ks, rt.clone(), None, seed);
         assert_parity(tag, &got, &want, 0.998);
     }
 }
@@ -585,11 +560,8 @@ fn pf_one_slot() {
 #[test]
 fn pf_fuse_and_swizzle() {
     let mk = |h, f, o| moe_graph(spec_dims(16, 8, h, f, o), None);
-    let (gb10, p86, k1p5) = (
-        gb10(),
-        sm86(&sm120("sm_86", 82, 936e9)),
-        "trellis_k1p5_pmul1x_f16",
-    );
+    let (gb10, p86) = (gb10(), sm86(&sm120("sm_86", 82, 936e9)));
+    let k1p5 = "trellis_k1p5_pmul1x_f16";
     let g = mk(512, 512, 512);
     let pk = |p: &Platform, gr: &Graph, f: &str, r: u64, ks: &[&str]| {
         let mut d = moe_dev(p, Compute::Bf16, f, true);
@@ -735,14 +707,9 @@ fn pf_fuse_and_swizzle() {
     for p in [&gb10, &p86] {
         for ks in [&["bm=32"][..], &f2[..]] {
             let got = entries(&pk(p, &g, "trellis_k1_q7x", 64, ks), |_| true);
-            let fc1 = got
-                .iter()
-                .find(|e| e.starts_with("pf_fc1"))
-                .unwrap_or_else(|| panic!("{got:?}"));
-            assert!(
-                fc1.contains("q7x") && !fc1.starts_with("pf_fc1f2_"),
-                "{got:?}"
-            );
+            let fc1 = got.iter().find(|e| e.starts_with("pf_fc1"));
+            let ok = fc1.is_some_and(|e| e.contains("q7x") && !e.starts_with("pf_fc1f2_"));
+            assert!(ok, "{got:?}");
         }
     }
 }
@@ -750,11 +717,7 @@ fn pf_fuse_and_swizzle() {
 fn pf_cuda_fcast_sync() {
     let Some(ctx) = live_fp16_cuda() else { return };
     // High-CTA fused_cast stress across both single-OB and dual-OB launches.
-    let (mut spec, rows, fname) = (
-        spec_dims(128, 8, 256, 256, 512),
-        96usize,
-        "trellis_k4_pmul1x",
-    );
+    let (mut spec, rows, fname) = (spec_dims(128, 8, 256, 256, 512), 96, "trellis_k4_pmul1x");
     (spec.signs_in, spec.signs_out) = (false, false);
     let (g, mut rng) = (moe_graph(spec, None), Noise(0xFCA5_7001));
     let picks = (0..rows * spec.top_k)
@@ -776,12 +739,8 @@ fn pf_cuda_fcast_sync() {
         fix.load_into(&mut *runner);
         for iter in 0..40 {
             let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
-            assert_parity(
-                &format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io)),
-                &got,
-                &want,
-                0.99,
-            );
+            let tag = format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io));
+            assert_parity(&tag, &got, &want, 0.99);
         }
     }
 }
@@ -832,41 +791,18 @@ fn pf_wg2_select() {
         assert!(has_def(&p, e, "#define PF_BM 128") && has_def(&p, e, "#define PF_THREADS 512"));
     }
     assert!(has_def(&p, "pf_dn2_mul1", "#define PF_DOWN_SWIZZLE 4"));
-    assert_eq!(
-        step(&p, "picked_trellis_pf_fc1")
-            .kernel
-            .needs()
-            .group_threads,
-        512
-    );
-    assert_eq!(
-        step(&p, "picked_trellis_pf_down")
-            .kernel
-            .needs()
-            .group_threads,
-        512
-    );
-    assert_eq!(
-        step(&p, "picked_trellis_pf_prep2")
-            .kernel
-            .needs()
-            .group_threads,
-        256
-    );
-    assert_eq!(
-        step(&p, "picked_trellis_pf_fc1")
-            .kernel
-            .needs()
-            .dynamic_shared,
-        86_016
-    );
-    assert_eq!(
-        step(&p, "picked_trellis_pf_down")
-            .kernel
-            .needs()
-            .dynamic_shared,
-        68_608
-    );
+    for (k, threads, dyn_smem) in [
+        ("fc1", 512, 86_016),
+        ("down", 512, 68_608),
+        ("prep2", 256, 0),
+    ] {
+        let n = step(&p, &format!("picked_trellis_pf_{k}")).kernel.needs();
+        assert_eq!(
+            (n.group_threads, n.dynamic_shared),
+            (threads, dyn_smem),
+            "{k}"
+        );
+    }
     // WG2 disables fuse_prep even when requested.
     let pf = mk(&gb10, "trellis_mix_mul1", &["bm=128", "fuse_prep=2"], 16384);
     assert!(entries(&pf, |_| true).contains(&"pf_prep2"));
@@ -876,10 +812,8 @@ fn pf_wg2_select() {
     let p4 = mk(&gb10, "trellis_k3_mul1", &["bm128_min_rpe=128"], 4096);
     assert!(!has_def(&p2, "pf_fc1_k3_mul1", "#define PF_BM 128"));
     assert!(has_def(&p4, "pf_fc1_k3_mul1", "#define PF_BM 128"));
-    assert!(!has_rule(
-        &mk(&gb10, "trellis_k3_mul1", &["bm=96"], 4096),
-        MOE_PF
-    ));
+    let bm96 = mk(&gb10, "trellis_k3_mul1", &["bm=96"], 4096);
+    assert!(!has_rule(&bm96, MOE_PF));
     let da2 = mk(&gb10, "trellis_mix_mul1", &["bm=128", "down_acc=2"], 16384);
     assert_entries("da2", &da2, &["pf_dn2_mul1"]);
     assert!(!entries(&da2, |_| true).contains(&"ptr_cast_bf16"));
@@ -910,48 +844,30 @@ fn pf_cuda_wg2_parity() {
     };
     let picks: Vec<u32> = (0..rows).flat_map(route).collect();
     let wts: Vec<f32> = (0..rows * 2).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
-    let cases: &[(&str, &[&str])] = &[
-        ("trellis_k3_mul1", &["bm=128", "ordered=0", "fused_cast=1"]),
-        ("trellis_mix_mul1", &["bm=128", "ordered=0", "fused_cast=1"]),
-        (
-            "trellis_k4_pmul1x_f16",
-            &["bm=128", "mx8_f16=1", "ordered=0", "fused_cast=1"],
-        ),
-        (
-            "trellis_k4p5_pmul1x_f16",
-            &["bm=128", "mx8_f16=1", "ordered=0", "fused_cast=1"],
-        ),
-        (
-            "trellis_k3_mul1+trellis_k4_pmcgx",
-            &["bm=128", "ordered=0", "fused_cast=1"],
-        ),
-        ("trellis_mix_mul1", &["bm=128", "ordered=1"]),
-        ("trellis_k3_mul1", &["bm=128", "ordered=0", "fused_cast=0"]),
-        (
-            "trellis_k3_mul1",
-            &["bm=128", "ordered=0", "fused_cast=1", "down_acc=1"],
-        ),
-        ("trellis_k3_mul1", &["bm=128", "ordered=0", "down_acc=2"]),
-        (
-            "trellis_mix_mul1",
-            &["bm=128", "ordered=0", "fused_cast=1", "down_acc=1"],
-        ),
-        ("trellis_mix_mul1", &["bm=128", "ordered=0", "down_acc=2"]),
+    let (k3, mix, fc) = (
+        "trellis_k3_mul1",
+        "trellis_mix_mul1",
+        "ordered=0 fused_cast=1",
+    );
+    let f16 = "mx8_f16=1 ordered=0 fused_cast=1";
+    let cases = [
+        (k3, fc),
+        (mix, fc),
+        ("trellis_k4_pmul1x_f16", f16),
+        ("trellis_k4p5_pmul1x_f16", f16),
+        ("trellis_k3_mul1+trellis_k4_pmcgx", fc),
+        (mix, "ordered=1"),
+        (k3, "ordered=0 fused_cast=0"),
+        (k3, "ordered=0 fused_cast=1 down_acc=1"),
+        (k3, "ordered=0 down_acc=2"),
+        (mix, "ordered=0 fused_cast=1 down_acc=1"),
+        (mix, "ordered=0 down_acc=2"),
     ];
-    for (idx, &(fname, ks)) in cases.iter().enumerate() {
-        let rt = (picks.clone(), wts.clone());
+    for (idx, (fname, k)) in cases.into_iter().enumerate() {
+        let ks: Vec<_> = ["bm=128"].into_iter().chain(k.split_whitespace()).collect();
+        let (rt, seed) = ((picks.clone(), wts.clone()), 0xA620_0001 + idx as u64);
         let dev = moe_dev(&ctx.1, Compute::Bf16, fname, spec.bf16_io).favoring(MOE_PF);
-        let (got, want) = run_on(
-            &ctx,
-            spec,
-            fname,
-            ks,
-            rt,
-            None,
-            0xA620_0001 + idx as u64,
-            dev,
-            MOE_PF,
-        );
+        let (got, want) = run_on(&ctx, spec, fname, &ks, rt, None, seed, dev, MOE_PF);
         assert_parity(&format!("wg2_{idx}_{fname}"), &got, &want, 0.995);
     }
 }

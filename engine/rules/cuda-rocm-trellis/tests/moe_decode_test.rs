@@ -9,10 +9,11 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Platform, Source, explain};
+use tessera_lower::{Compute, Device, Plan, Platform, Source, Step, explain};
 use tessera_rule_cases::testing::trellis::{
-    CancelFix, MoeFix, MoeSpec, cuda_preamble, entries, fill_f32, first_out, grid, has_def,
-    live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe, sm120,
+    CancelFix, MoeFix, MoeSpec, cuda_preamble, entries, entry_of, fill_f32, first_out, grid,
+    has_def, live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe,
+    sm120,
 };
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
@@ -21,7 +22,7 @@ use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
 fn sm120_platform() -> Platform {
     sm120("NVIDIA sm_120", 170, 1792e9)
 }
-fn plan_entries(plan: &tessera_lower::Plan) -> Vec<&'static str> {
+fn plan_entries(plan: &Plan) -> Vec<&'static str> {
     entries(plan, |rule| rule == "picked_trellis_decode")
 }
 fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
@@ -52,13 +53,9 @@ fn decode_moe_selection() {
     assert_ne!(p1.order(), Order::Any);
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
     // sm_120 groups at rows>=2 up to max_rows=32.
+    let is = |p: &Plan, w: &[&str]| (plan_entries(p), p.steps.len()) == (w.to_vec(), w.len());
     for m in [2u64, 3, 4, 5, 8] {
-        let p = low(&g, m, &dev);
-        assert_eq!(
-            (plan_entries(&p), p.steps.len()),
-            (k3_g.to_vec(), k3_g.len()),
-            "m={m}"
-        );
+        assert!(is(&low(&g, m, &dev), &k3_g), "m={m}");
     }
     assert_eq!(plan_entries(&low(&g, 9, &dev)), k3_g);
     assert!(plan_entries(&low(&g, 33, &dev)).is_empty());
@@ -67,12 +64,7 @@ fn decode_moe_selection() {
     d90.platform.arch = "sm_90".into();
     for m in [2u64, 3, 4, 5, 8] {
         let want = if m < 4 { &k3_u[..] } else { &k3_g[..] };
-        let p = low(&g, m, &d90);
-        assert_eq!(
-            (plan_entries(&p), p.steps.len()),
-            (want.to_vec(), want.len()),
-            "sm_90 m={m}"
-        );
+        assert!(is(&low(&g, m, &d90), want), "sm_90 m={m}");
     }
     assert!(plan_entries(&low(&g, 9, &d90)).is_empty());
     let mut d121 = dev.clone();
@@ -91,7 +83,7 @@ fn decode_moe_selection() {
     // BF16 outputs come from fused down+mix with BF16 scratch.
     let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
     let p_bf = low(&g, 1, &dev_bf);
-    assert_eq!((plan_entries(&p_bf), p_bf.steps.len()), (k3_u.to_vec(), 2));
+    assert!(is(&p_bf, &k3_u));
     assert_eq!(p_bf.steps[1].write.form.name(), "bf16");
     let picks = p_bf.steps[1].also[0];
     assert_eq!(picks.form.bytes(picks.len), 2 * 10 * 2560);
@@ -143,7 +135,7 @@ fn decode_moe_selection() {
     }
     // Specialized k1p5_pmul1x_f16 smem, mixed FC1, independent down, and Kimi shapes.
     let k2p5 = named("trellis_k2p5_pmul1x_f16").unwrap();
-    let smem_of = |p: &tessera_lower::Plan, e: &str| {
+    let smem_of = |p: &Plan, e: &str| {
         p.steps.iter().find_map(|s| {
             matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == e)
                 .then(|| s.kernel.needs().group_bytes)
@@ -274,32 +266,24 @@ fn decode_moe_knobs() {
         assert!(has_def(&pm, &fc1, P) && has_def(&pm, &dn, dn_def) && !has_def(&pm, &dn, absent));
     }
     // Evict omits defines unset and routes fc1/down.
-    let prefix = |p: &tessera_lower::Plan, want: &str| -> String {
-        let s = p
-            .steps
-            .iter()
-            .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want));
-        cuda_preamble(s.unwrap()).into()
+    let prefix = |p: &Plan, want: &str| -> String {
+        let at = |s: &&Step| entry_of(s) == want;
+        cuda_preamble(p.steps.iter().find(at).unwrap()).into()
     };
+    let all_ev = |p: &Plan, want: &str| s_u.iter().all(|e| prefix(p, e).contains(want));
     assert!(s_u.iter().all(|e| !prefix(&plan, e).contains("DEC_EVICT")));
     let mut d_ev = dev_knobs(&[]);
     assert!(d_ev.knobs.set("picked_trellis_decode:evict", 2).is_err());
     for ev in [0u64, 1] {
         let p_ev = low(&g, 1, &dev_knobs(&[("evict", ev)]));
-        let want = format!("#define DEC_EVICT {ev}");
-        assert!(s_u.iter().all(|e| prefix(&p_ev, e).contains(&want)));
+        assert!(all_ev(&p_ev, &format!("#define DEC_EVICT {ev}")));
     }
     let p_dual = low(&g, 1, &dev_knobs(&[("evict", 0), ("dual_ob_min_rows", 1)]));
     assert!(prefix(&p_dual, d_u[1]).contains("#define DEC_EVICT 0"));
-    d_ev.knobs
-        .parse("picked_trellis_decode:evict=0,rows=4..8")
-        .unwrap();
+    let ev_r4 = "picked_trellis_decode:evict=0,rows=4..8";
+    d_ev.knobs.parse(ev_r4).unwrap();
     assert!(!prefix(&low(&g, 1, &d_ev), s_u[0]).contains("DEC_EVICT"));
-    let p_r4 = low(&g, 4, &d_ev);
-    assert!(
-        s_u.iter()
-            .all(|e| prefix(&p_r4, e).contains("#define DEC_EVICT 0"))
-    );
+    assert!(all_ev(&low(&g, 4, &d_ev), "#define DEC_EVICT 0"));
 }
 #[test]
 fn decode_moe_cuda_parity() {
@@ -455,26 +439,12 @@ fn decode_moe_edges_cuda() {
             first_out(&mut *runner, &[x.clone(), it, wt])
         };
         let run_ref = |m: usize, x: &Tensor, ids: &[u32], wts: &[f32]| {
-            let safe = ids
-                .iter()
-                .map(|&id| if id < e as u32 { id } else { 0 })
-                .collect();
-            let mask = ids
-                .iter()
-                .zip(wts)
-                .map(|(&id, &w)| if id < e as u32 { w } else { 0.0 })
-                .collect();
-            let ins = [
-                x.clone(),
-                Tensor::u32(vec![m, tk], safe),
-                Tensor::f32(vec![m, tk], mask),
-            ];
-            run(&g, ref_w, 0, &ins)
-                .unwrap()
-                .remove(0)
-                .floats()
-                .unwrap()
-                .to_vec()
+            let keep = |(&id, &w): (&u32, &f32)| if id < e as u32 { (id, w) } else { (0, 0.0) };
+            let (safe, mask): (Vec<u32>, Vec<f32>) = ids.iter().zip(wts).map(keep).unzip();
+            let it = Tensor::u32(vec![m, tk], safe);
+            let wt = Tensor::f32(vec![m, tk], mask);
+            let out = run(&g, ref_w, 0, &[x.clone(), it, wt]).unwrap();
+            out[0].floats().unwrap().to_vec()
         };
         // Single-row duplicates with odd n_ob single-ob and dual-ob.
         let x1 = fill_f32(vec![1, h], 0.5, &mut rng);
@@ -483,21 +453,14 @@ fn decode_moe_edges_cuda() {
         let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
         for dual_min in [1u64, 33] {
             let got = run_cuda(1, dual_min, 1, &x1, &ids_dup1, &wts1);
-            assert_eq!(
-                bits(&got),
-                bits(&run_cuda(1, dual_min, 0, &x1, &ids_dup1, &wts1))
-            );
-            assert!(
-                cosine_f32(&got, &want_dup1) >= 0.9999,
-                "{fname} dup1 dual_min={dual_min}"
-            );
+            let cmp0 = run_cuda(1, dual_min, 0, &x1, &ids_dup1, &wts1);
+            assert_eq!(bits(&got), bits(&cmp0));
+            let cos = cosine_f32(&got, &want_dup1);
+            assert!(cos >= 0.9999, "{fname} dup1 dual_min={dual_min}");
         }
         // Single-row all off-rank and mixed off-rank experts.
-        assert!(
-            run_cuda(1, 33, 1, &x1, &[99, 100, 101, 102], &wts1)
-                .iter()
-                .all(|&v| v == 0.0)
-        );
+        let zero = |v: Vec<f32>| v.iter().all(|&v| v == 0.0);
+        assert!(zero(run_cuda(1, 33, 1, &x1, &[99, 100, 101, 102], &wts1)));
         let ids_mix1 = [2u32, 99, 2, 100];
         let want_mix1 = run_ref(1, &x1, &ids_mix1, &wts1);
         assert!(cosine_f32(&run_cuda(1, 33, 1, &x1, &ids_mix1, &wts1), &want_mix1) >= 0.9999);
@@ -510,31 +473,20 @@ fn decode_moe_edges_cuda() {
         let want5 = run_ref(5, &x5, &ids5, &wts5);
         for dual_min in [5u64, 33] {
             let got5 = run_cuda(5, dual_min, 1, &x5, &ids5, &wts5);
-            assert_eq!(
-                bits(&got5),
-                bits(&run_cuda(5, dual_min, 0, &x5, &ids5, &wts5))
-            );
+            let cmp0 = run_cuda(5, dual_min, 0, &x5, &ids5, &wts5);
+            assert_eq!(bits(&got5), bits(&cmp0));
             for tok in [0usize, 3] {
                 assert!(got5[tok * h..(tok + 1) * h].iter().all(|&v| v == 0.0));
             }
             for tok in [1usize, 2, 4] {
-                let cos = cosine_f32(
-                    &got5[tok * h..(tok + 1) * h],
-                    &want5[tok * h..(tok + 1) * h],
-                );
-                assert!(
-                    cos >= 0.9999,
-                    "{fname} rows=5 dual_min={dual_min} tok={tok}: cos={cos}"
-                );
+                let r = tok * h..(tok + 1) * h;
+                let cos = cosine_f32(&got5[r.clone()], &want5[r]);
+                assert!(cos >= 0.9999, "{fname} {dual_min} tok={tok}: {cos}");
             }
         }
         // Grouped all off-rank tokens produce exact zeros.
         let x4 = fill_f32(vec![4, h], 0.5, &mut rng);
-        assert!(
-            run_cuda(4, 2, 1, &x4, &vec![42u32; 4 * tk], &vec![0.25f32; 4 * tk])
-                .iter()
-                .all(|&v| v == 0.0)
-        );
+        assert!(zero(run_cuda(4, 2, 1, &x4, &[42; 16], &[0.25; 16])));
     }
 }
 #[test]

@@ -8,7 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
-use tessera_lower::{Compute, Device, Pins, Weight};
+use tessera_lower::{Compute, Device, Pins, Plan, Weight};
 use tessera_rule_cases::testing::trellis::{
     entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120, wrap_x,
 };
@@ -42,12 +42,8 @@ fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4])
         }
     };
     let rot_in = scale_turn(g, inner, su_d, &row_f, true);
-    let pick_d = push_node(
-        g,
-        Op::Select(Select::Gather),
-        vec![w_d, ids],
-        ty(vec![r, tk, h, f]),
-    );
+    let gather = Op::Select(Select::Gather);
+    let pick_d = push_node(g, gather, vec![w_d, ids], ty(vec![r, tk, h, f]));
     let mm_d = push_node(g, Op::Matmul, vec![rot_in, pick_d], row_h.clone());
     let scaled = scale_turn(g, mm_d, sv_d, &row_h, false);
     push_node(
@@ -85,6 +81,14 @@ fn plain_relu2_graph(dims: [u64; 4]) -> Graph {
     g
 }
 
+/// Kernel names of `plan`. Both decode kernels must be present.
+fn dec_names(plan: &Plan, tag: &str) -> Vec<&'static str> {
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    let dec = ["picked_trellis_dec_fc1", "picked_trellis_dec_down"];
+    assert!(dec.iter().all(|d| names.contains(d)), "{tag}: {names:?}");
+    names
+}
+
 #[test]
 fn plain_relu2_decode_selection() {
     let g = plain_relu2_graph([256, 8, 8192, 1024]);
@@ -96,12 +100,9 @@ fn plain_relu2_decode_selection() {
         .with_compute(Compute::Bf16)
         .pinned(pins);
     for rows in [1u64, 2, 4, 8] {
-        let plan = low(&g, rows, &dev);
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let names = dec_names(&low(&g, rows, &dev), &format!("rows={rows}"));
         assert!(
-            names.contains(&"picked_trellis_dec_fc1")
-                && names.contains(&"picked_trellis_dec_down")
-                && !names.iter().any(|nm| nm.starts_with("map")),
+            !names.iter().any(|nm| nm.starts_with("map")),
             "rows={rows}: {names:?}"
         );
     }
@@ -151,12 +152,7 @@ fn plain_relu2_decode_parity() {
             );
             let want = run(&g, &weights_f32, 0, &[x_t.clone(), ids_t.clone()]).unwrap();
             let plan = low(&g, rows as u64, &dev);
-            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(
-                names.contains(&"picked_trellis_dec_fc1")
-                    && names.contains(&"picked_trellis_dec_down"),
-                "bf16={bf16} rows={rows}: {names:?}"
-            );
+            dec_names(&plan, &format!("bf16={bf16} rows={rows}"));
             let mut exe = open(plan, &settings).unwrap();
             for (i, w) in weights_f32.iter().enumerate() {
                 match i {
