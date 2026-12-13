@@ -29,9 +29,18 @@ fn mhc_block_lowers() {
         "cuda_mhc_post_mix",
     ];
     for dev in [&df, &db] {
-        for (r, d) in [(1, 2560), (33, 4096), (4, 5120)] {
+        for (r, d) in [
+            (1, 2560),
+            (33, 4096),
+            (4, 5120),
+            (12288, 4096),
+            (32768, 4096),
+        ] {
             let ks = kernels(&mhc_block(r, d, 20), dev);
-            assert!(ks.len() == 3 && want.iter().all(|k| ks.iter().any(|x| x == k)));
+            assert!(
+                ks.len() == 3 && want.iter().all(|k| ks.iter().any(|x| x == k)),
+                "r={r} d={d} got={ks:?}"
+            );
         }
     }
     for s24 in [false, true] {

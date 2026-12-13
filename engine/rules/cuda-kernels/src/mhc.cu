@@ -249,8 +249,8 @@ extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_pre_mix(
         float p2 = mhc_sig(mhc_load_f(scaled, sb + 2u, sb_f)) + hc_eps;
         float p3 = mhc_sig(mhc_load_f(scaled, sb + 3u, sb_f)) + hc_eps;
         const u16* hp = static_cast<const u16*>(hyper) + u64(row) * 4ull * u64(dim) + u64(d8);
-        uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
-        uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
+        uint4 h0 = mhc_ld_u4(hp), h1 = mhc_ld_u4(hp + dim);
+        uint4 h2 = mhc_ld_u4(hp + 2ull * dim), h3 = mhc_ld_u4(hp + 3ull * dim);
         float4 vl = mhc_lin4(mhc_u2_f4(h0.x, h0.y), mhc_u2_f4(h1.x, h1.y), mhc_u2_f4(h2.x, h2.y), mhc_u2_f4(h3.x, h3.y), p0, p1, p2, p3);
         float4 vh = mhc_lin4(mhc_u2_f4(h0.z, h0.w), mhc_u2_f4(h1.z, h1.w), mhc_u2_f4(h2.z, h2.w), mhc_u2_f4(h3.z, h3.w), p0, p1, p2, p3);
         uint2 lo = mhc_f4_u2(vl), hi = mhc_f4_u2(vh);
@@ -291,8 +291,8 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
             u32 off = (s << 12u) + (tid << 3u);
             if (off < dim) {
                 const u16* hp = static_cast<const u16*>(hyper) + row_h + u64(off);
-                uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
-                uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
+                uint4 h0 = mhc_ld_u4(hp), h1 = mhc_ld_u4(hp + dim);
+                uint4 h2 = mhc_ld_u4(hp + 2ull * dim), h3 = mhc_ld_u4(hp + 3ull * dim);
                 vl[s] = mhc_lin4(mhc_u2_f4(h0.x, h0.y), mhc_u2_f4(h1.x, h1.y), mhc_u2_f4(h2.x, h2.y), mhc_u2_f4(h3.x, h3.y), sp[0], sp[1], sp[2], sp[3]);
                 vh[s] = mhc_lin4(mhc_u2_f4(h0.z, h0.w), mhc_u2_f4(h1.z, h1.w), mhc_u2_f4(h2.z, h2.w), mhc_u2_f4(h3.z, h3.w), sp[0], sp[1], sp[2], sp[3]);
                 ss = fmaf(vl[s].x, vl[s].x, fmaf(vl[s].y, vl[s].y, fmaf(vl[s].z, vl[s].z, fmaf(vl[s].w, vl[s].w, ss))));

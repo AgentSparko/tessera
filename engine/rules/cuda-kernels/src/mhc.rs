@@ -114,7 +114,7 @@ fn mhc_source(k: &Mhc) -> Source {
             src = with_cuda_define(src, "MHC_PRE_SLOTS", slots);
         }
     }
-    if k.stream && matches!(k.kind, MhcKind::PostMix(..)) {
+    if k.stream && matches!(k.kind, MhcKind::PostMix(..) | MhcKind::PreMix(..)) {
         src = with_cuda_define(src, "MHC_STREAM", 1);
     }
     let Some(mb) = k.min_blocks else {
@@ -233,8 +233,8 @@ impl Mhc {
     ) -> Self {
         let tgt = plan_target(tree, rows);
         let tune = port.tune(&tree.knobs, &tgt);
-        let stream =
-            matches!(kind, MhcKind::PostMix(..)) && MhcTune::at(&tree.knobs, tgt).stream() != 0;
+        let stream = matches!(kind, MhcKind::PostMix(..) | MhcKind::PreMix(..))
+            && MhcTune::at(&tree.knobs, tgt).stream() != 0;
         Self {
             kind,
             rows,
@@ -313,10 +313,12 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
             (blks, 1.0, rd, wr, (w * 4) as f64)
         }
         MhcKind::PreMix(dim, _, Some(_), _) => {
-            (trip.loads, trip.stores, trip.float, trip.width) = (5.0, 1.0, 12.0, 8.0);
-            let rd = flag_bytes(m, 0, r * 4 * dim) + flag_bytes(m, 2, dim);
+            let v8 = (m & 13) == 13 && dim.is_multiple_of(8);
+            (trip.loads, trip.stores, trip.float, trip.width, trip.fresh) =
+                (5.0, 1.0, 12.0, if v8 { 16.0 } else { 8.0 }, 1.0);
+            let rd = flag_bytes(m, 0, r * 4 * dim);
             let trips = (dim / 8).div_ceil(512).max(1) as f64;
-            (r.max(1), trips, rd, flag_bytes(m, 3, r * dim), 24.0)
+            (r.max(1), trips, rd, flag_bytes(m, 3, r * dim), 64.0)
         }
         MhcKind::Rms(depth, _, false) => {
             (trip.loads, trip.float, trip.width) = (2.0, 24.0, 8.0);
