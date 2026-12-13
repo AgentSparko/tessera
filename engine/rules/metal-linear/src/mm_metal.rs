@@ -174,7 +174,8 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     if matches!(k.form.name(), "mxfp8" | "fp8") {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
-            load.trip.tensor_flops = flops;
+            // Mixed F32×BF16 matmul2d runs below native BF16×BF16 tensor rate.
+            load.trip.tensor_flops = 1.44 * flops;
             load.trip.shared = (k.bn * k.bk / threads) as f64;
         } else {
             load.trip.tile_flops = flops;
@@ -385,9 +386,11 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft
         if let Some(entry) = deq_entry
             && u32::try_from(n.saturating_mul(k) / 4).is_ok()
             && let Some(tmm) =
-                crate::tensor_mm_metal::draft_raw(m, n, k, Read::Node(site.x), Read::Draft(0))
+                crate::tensor_mm_metal::draft_raw(m, n, k, Read::Draft(0), Read::Draft(1))
         {
             let deq = MetalMmDequant { n, k, form, entry };
+            drafts
+                .push(crate::tensor_mm_metal::cast_draft(m, k, Read::Node(site.x)).choice(choice));
             drafts.push(Draft::new(deq, [site.w], (n * k) / 2).choice(choice));
             drafts.push(tmm.choice(choice));
             choice += 1;

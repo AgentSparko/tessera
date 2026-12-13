@@ -186,7 +186,11 @@ fn mm_metal_matches() {
             let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
             assert_eq!(
                 entries,
-                [format!("mm_dequant_{fname}_bf16"), want_tmm.into()]
+                [
+                    "tmm_cast_bf16".into(),
+                    format!("mm_dequant_{fname}_bf16"),
+                    want_tmm.into(),
+                ]
             );
         }
     }
@@ -270,7 +274,7 @@ fn small_tile_select() {
         (12u64, "mm_tx16_mxfp8"),
         (24, "mm_tx32_mxfp8"),
         (256, "mm_tx64_mxfp8"),
-        (2048, "mm_dequant_mxfp8_bf16"),
+        (2048, "tmm_cast_bf16"),
     ] {
         let d = Device::guess(&host())
             .on(tx_p.clone())
@@ -280,7 +284,8 @@ fn small_tile_select() {
         assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
         assert!(p.steps[0].kernel.needs().tensor_ops, "m={m}");
         if m == 2048 {
-            assert_eq!(p.steps[1].kernel.source().entry(), "tmm_bf16_64x128");
+            assert_eq!(p.steps[1].kernel.source().entry(), "mm_dequant_mxfp8_bf16");
+            assert_eq!(p.steps[2].kernel.source().entry(), "tmm_bf16_64x128");
         }
     }
     let d_ex = Device::guess(&host()).on(tx_p).pinned(pins("mxfp8"));

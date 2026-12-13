@@ -42,9 +42,26 @@ static inline uint2 tmm_tile_origin(uint group, uint m, uint n, uint bm, uint bn
     return uint2(row0, col0);
 }
 
+kernel void tmm_cast_bf16(
+    device const float *x [[buffer(0)]],
+    device bfloat *y [[buffer(1)]],
+    constant uint &total [[buffer(2)]],
+    uint gid [[thread_position_in_grid]],
+    uint gsz [[threads_per_grid]]) {
+    ulong lim = ulong(total);
+    ulong step = ulong(gsz) * 4ul;
+    for (ulong i = ulong(gid) * 4ul; i < lim; i += step) {
+        if (i + 4ul <= lim) {
+            *(device bfloat4 *)(y + i) = bfloat4(*(device const float4 *)(x + i));
+        } else {
+            for (ulong j = i; j < lim; j++) y[j] = bfloat(x[j]);
+        }
+    }
+}
+
 template <uint BM, uint BN, bool HAS_OTHER>
 static inline void tmm_body(
-    device const float *x,
+    device const bfloat *x,
     device const bfloat *w,
     device const float *other,
     device float *out,
@@ -65,8 +82,8 @@ static inline void tmm_body(
         BM, BN, dynamic_length_v<int>, false, true, true,
         matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
-    TmmDevF ta(
-        (device float *)(x + ulong(row0) * k),
+    TmmDevB ta(
+        (device bfloat *)(x + ulong(row0) * k),
         dextents<int32_t, 2>(int(k), int(rem_m)),
         array<int32_t, 2>({1, int(k)}));
     TmmDevB tb(
@@ -84,7 +101,7 @@ static inline void tmm_body(
             return;
         }
     }
-    auto acc = op.template get_destination_cooperative_tensor<TmmDevF, TmmDevB, float>();
+    auto acc = op.template get_destination_cooperative_tensor<TmmDevB, TmmDevB, float>();
     op.run(ta, tb, acc);
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -106,7 +123,7 @@ static inline void tmm_body(
 
 #define TMM_KERNEL(NAME, BM, BN)                                                           \
     kernel void NAME(                                                                      \
-        device const float *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],         \
+        device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],        \
         device float *out [[buffer(2)]],                                                   \
         constant uint &m [[buffer(3)]], constant uint &n [[buffer(4)]],                    \
         constant uint &k [[buffer(5)]], constant uint &post [[buffer(6)]],                 \
@@ -117,7 +134,7 @@ static inline void tmm_body(
 
 #define TMM_GATE_KERNEL(NAME, BM, BN)                                                      \
     kernel void NAME(                                                                      \
-        device const float *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],         \
+        device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],        \
         device const float *other [[buffer(2)]], device float *out [[buffer(3)]],          \
         constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],                    \
         constant uint &k [[buffer(6)]], constant uint &post [[buffer(7)]],                 \

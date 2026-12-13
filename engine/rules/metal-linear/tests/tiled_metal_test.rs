@@ -682,7 +682,7 @@ fn tensor_mm_matches_cpu() {
             .favoring("tensor_mm_metal");
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         let case = format!("{m}x{n}x{k} post={post}");
-        assert_eq!(entries(&plan), [want_entry], "{case}");
+        assert_eq!(entries(&plan), ["tmm_cast_bf16", want_entry], "{case}");
         let w_packed = BF16_FORM.pack(half(vec![n, k]).floats().unwrap());
         let w_ref = Tensor::f32(vec![n, k], BF16_FORM.unpack_all(&w_packed));
         let mut ins = vec![half(vec![m, k])];

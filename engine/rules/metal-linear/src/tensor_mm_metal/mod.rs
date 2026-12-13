@@ -13,6 +13,8 @@ use tessera_lower::{
 const BLOCK_64X128: (usize, usize, usize) = (64, 128, 64);
 const BLOCK_32X64: (usize, usize, usize) = (32, 64, 64);
 const THREADS: usize = 128;
+const CAST_THREADS: usize = 256;
+const CAST_ITERS: usize = 16;
 const BAND: usize = 8;
 const MIN_ROWS: usize = 64;
 const MIN_N: usize = 16;
@@ -143,12 +145,66 @@ struct TensorMmMetal {
     raw_bf16: bool,
 }
 
+/// Casts F32 activations to packed BF16 for native BF16×BF16 `matmul2d`.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "tmm_cast_bf16",
+    sizes = [self.m, self.k],
+    work = self.m * self.k,
+    guess = GUESS,
+    accepts = form.name() == "f32",
+    emits = crate::f32_only,
+    needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(CAST_THREADS, 0) },
+    order = Order::PerConfig,
+    source = Source::metal(SOURCE, "tmm_cast_bf16"),
+    launches = cast_launches,
+    load = cast_load,
+)]
+struct TmmCastBf16 {
+    m: usize,
+    k: usize,
+}
+
+fn cast_groups(c: &TmmCastBf16) -> usize {
+    (c.m * c.k).div_ceil(4).div_ceil(CAST_THREADS * CAST_ITERS)
+}
+
+fn cast_load(c: &TmmCastBf16, _: usize) -> Option<Load> {
+    let total = c.m * c.k;
+    let groups = cast_groups(c);
+    let mut load = Load {
+        threads: groups * CAST_THREADS,
+        group: CAST_THREADS,
+        trips: CAST_ITERS as f64,
+        reads: vec![(4 * total) as f64],
+        written: (2 * total) as f64,
+        flight: 512.0,
+        ..Load::default()
+    };
+    load.trip.fresh = 1.0;
+    Some(load)
+}
+
+fn cast_launches(c: &TmmCastBf16, step: &Step) -> Vec<Launch> {
+    let total = c.m * c.k;
+    let shape = Shape::grid((cast_groups(c), 1), CAST_THREADS);
+    vec![Launch {
+        args: vec![step.read(0), step.out(), Arg::count(total)],
+        shape,
+    }]
+}
+
+pub(crate) fn cast_draft(m: usize, k: usize, x: Read) -> Draft {
+    Draft::new(TmmCastBf16 { m, k }, [x], (m * k).div_ceil(2))
+}
+
 fn strides_fit(tile: Tile, m: usize, n: usize, k: usize) -> bool {
     let (bm, bn, _) = tile.block();
     m >= MIN_ROWS
         && n >= MIN_N
         && k >= MIN_K
         && k.is_multiple_of(8)
+        && u32::try_from(m.saturating_mul(k)).is_ok()
         && i32::try_from(bm.max(bn).saturating_mul(k)).is_ok()
         && i32::try_from(m.min(bm).saturating_mul(n)).is_ok()
 }
@@ -203,12 +259,12 @@ fn load(t: &TensorMmMetal, _: usize) -> Option<Load> {
     let (bm, bn, bk) = t.tile.block();
     let (gm, gn) = (m.div_ceil(bm), n.div_ceil(bn));
     let band = if n >= 2 * m { gm } else { BAND.min(gm) };
-    let mut reads = vec![(4 * m * k) as f64];
+    let mut reads = vec![(2 * m * k) as f64];
     reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
     if t.post.has_other() {
         reads.push((4 * m * n) as f64);
     }
-    let x_loads = (bm * bk) as f64 / (4 * THREADS) as f64;
+    let x_loads = (bm * bk) as f64 / (8 * THREADS) as f64;
     let w_loads = (bn * bk) as f64 / (8 * THREADS) as f64;
     let mut load = Load {
         threads: gm * gn * THREADS,
@@ -216,7 +272,7 @@ fn load(t: &TensorMmMetal, _: usize) -> Option<Load> {
         trips: k.div_ceil(bk) as f64,
         reads,
         written: (4 * m * n) as f64,
-        flight: ((x_loads + w_loads) * 16.0).max(64.0),
+        flight: 512.0,
         ..Load::default()
     };
     load.trip.tensor_flops = (2 * bm * bn * bk / THREADS) as f64;
@@ -262,17 +318,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let post = Post::from_product(&product)?;
-    let outputs = product.outputs();
-    Some(vec![Draft::new(
-        TensorMmMetal {
-            product,
-            post,
-            tile,
-            raw_bf16: false,
-        },
-        reads,
-        outputs,
-    )])
+    let (m, k, outputs) = (product.m, product.k, product.outputs());
+    let mut tmm_reads = reads;
+    let x_node = tmm_reads[0];
+    tmm_reads[0] = Read::Draft(0);
+    Some(vec![
+        cast_draft(m, k, x_node),
+        Draft::new(
+            TensorMmMetal {
+                product,
+                post,
+                tile,
+                raw_bf16: false,
+            },
+            tmm_reads,
+            outputs,
+        ),
+    ])
 }
 
 tessera_lower::rule!("tensor_mm_metal", propose, lacks = LACKS);
