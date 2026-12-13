@@ -16,7 +16,10 @@ use tessera_tasks::Error;
 use tessera_tasks::task::{Collect, Run, Sink, Task};
 
 /// The built-in tuning and profiling script.
-pub(crate) const BUILTIN: &str = include_str!("tune.js");
+pub(crate) const BUILTIN: &str = concat!(include_str!("tune.js"), include_str!("search.js"));
+
+/// Stages `--stages` takes, in run order.
+const STAGES: [&str; 6] = ["rules", "launch", "shape", "engine", "kept", "draft"];
 
 /// Poll interval while waiting for an in-place reload.
 const POLL: Duration = Duration::from_millis(20);
@@ -39,6 +42,10 @@ pub(crate) struct Args {
     pub target: String,
     pub scope_rows: bool,
     pub guards: Vec<Guard>,
+    pub regimes: Vec<Guard>,
+    pub regimes_auto: bool,
+    pub stages: Vec<String>,
+    pub base: Option<PathBuf>,
     pub probe_rules: bool,
     pub prompt_tokens: usize,
     pub tokens: usize,
@@ -62,6 +69,10 @@ impl Default for Args {
             target: "decode".into(),
             scope_rows: false,
             guards: Vec::new(),
+            regimes: Vec::new(),
+            regimes_auto: false,
+            stages: Vec::new(),
+            base: None,
             probe_rules: false,
             prompt_tokens: 128,
             tokens: 32,
@@ -108,7 +119,16 @@ pub(crate) struct Tune {
     /// Regression guard spec: <prompt>x<tokens>x<streams>[:decode|prefill].
     #[arg(value = "<spec>")]
     pub guard: Vec<String>,
-    /// Probe candidate rules before sweeping knobs.
+    /// Workload to tune, or `auto`: <prompt>x<tokens>x<streams>[:decode|prefill].
+    #[arg(value = "<spec>")]
+    pub regime: Vec<String>,
+    /// Comma-separated stages: rules, launch, shape, engine, kept, draft.
+    #[arg(value = "<list>")]
+    pub stages: Vec<String>,
+    /// Recipe file to complete with the tuned fields.
+    #[arg(value = "<file>")]
+    pub base: Option<PathBuf>,
+    /// Probe candidate rules in a profile.
     pub probe_rules: bool,
     /// Prompt length in tokens for measurements.
     #[arg(value = "<n>")]
@@ -151,6 +171,7 @@ impl Tune {
             profile_only: self.profile_only,
             scope_rows: self.scope_rows,
             probe_rules: self.probe_rules,
+            base: self.base,
             max_trials: self.max_trials,
             abba: !self.no_abba || self.abba,
             output: self.output,
@@ -175,21 +196,27 @@ impl Tune {
         if let Some(n) = self.streams {
             out.streams = n;
         }
-        for spec in &self.guard {
-            for item in spec.split(',') {
-                let trimmed = item.trim();
-                if !trimmed.is_empty() {
-                    out.guards.push(parse_guard(trimmed)?);
-                }
+        for spec in split_list(&self.guard) {
+            out.guards.push(parse_guard(spec)?);
+        }
+        for spec in split_list(&self.regime) {
+            if spec == "auto" {
+                out.regimes_auto = true;
+            } else {
+                out.regimes.push(parse_guard(spec)?);
             }
         }
-        for list in &self.knobs {
-            for item in list.split(',') {
-                let trimmed = item.trim();
-                if !trimmed.is_empty() {
-                    out.knobs.push(trimmed.into());
-                }
+        for stage in split_list(&self.stages) {
+            if !STAGES.contains(&stage) {
+                return Err(Stop::Failed(format!(
+                    "invalid --stages {stage:?}: want {}",
+                    STAGES.join(", ")
+                )));
             }
+            out.stages.push(stage.into());
+        }
+        for knob in split_list(&self.knobs) {
+            out.knobs.push(knob.into());
         }
         for raw in &self.arg {
             let Some((k, v)) = raw.split_once('=') else {
@@ -226,6 +253,14 @@ impl Sink for SharedSink {
     fn note(&mut self, text: &str) {
         self.0.borrow_mut().note(text);
     }
+}
+
+fn split_list(lists: &[String]) -> impl Iterator<Item = &str> {
+    lists
+        .iter()
+        .flat_map(|l| l.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_usize(raw: &str, flag: &str) -> Result<usize, Stop> {
@@ -271,6 +306,17 @@ impl Run<Option<Origin>> for Tune {
         let (name, source) = load_source(args.script.as_deref())?;
         let guest = load_guest(args.guest.as_deref())?;
         let config = script_config(&args);
+        let base = match &args.base {
+            Some(path) => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|e| Stop::Failed(format!("{}: {e}", path.display())))?,
+            ),
+            None => None,
+        };
+        let save = Save {
+            output: args.output.clone(),
+            base,
+        };
         let (driver_sink, captured) = if sink.passthrough() {
             (Rc::new(RefCell::new(crate::task::terminal())), None)
         } else {
@@ -288,15 +334,7 @@ impl Run<Option<Origin>> for Tune {
                     .into());
                 }
                 let backend: Rc<dyn Backend> = Rc::new(RemoteBackend::new(url));
-                drive(
-                    &guest,
-                    &name,
-                    &source,
-                    &config,
-                    backend,
-                    args.output.as_deref(),
-                    driver_sink,
-                )?
+                drive(&guest, &name, &source, &config, backend, &save, driver_sink)?
             }
             None => {
                 let progress = sink.progress();
@@ -310,15 +348,7 @@ impl Run<Option<Origin>> for Tune {
                 enable_tune(&mut options, max_streams)?;
                 let slot = crate::task::load(options)?;
                 let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
-                drive(
-                    &guest,
-                    &name,
-                    &source,
-                    &config,
-                    backend,
-                    args.output.as_deref(),
-                    driver_sink,
-                )?
+                drive(&guest, &name, &source, &config, backend, &save, driver_sink)?
             }
         };
         if let Some(buf) = captured {
@@ -360,23 +390,26 @@ pub(crate) fn enable_tune(
 
 /// JSON configuration passed into the script's `run(config)`.
 pub(crate) fn script_config(args: &Args) -> Value {
-    let guards: Vec<Value> = args
-        .guards
-        .iter()
-        .map(|g| {
-            json!({
+    let work = |list: &[Guard]| -> Vec<Value> {
+        let mut out = Vec::with_capacity(list.len());
+        for g in list {
+            out.push(json!({
                 "prompt_tokens": g.prompt_tokens,
                 "tokens": g.tokens,
                 "streams": g.streams,
                 "target": g.target,
-            })
-        })
-        .collect();
+            }));
+        }
+        out
+    };
     json!({
         "profile_only": args.profile_only,
         "target": args.target,
         "scope_rows": args.scope_rows,
-        "guards": guards,
+        "guards": work(&args.guards),
+        "regimes": work(&args.regimes),
+        "regimes_auto": args.regimes_auto,
+        "stages": args.stages,
         "probe_rules": args.probe_rules,
         "prompt_tokens": args.prompt_tokens,
         "tokens": args.tokens,
@@ -417,6 +450,13 @@ fn load_guest(path: Option<&Path>) -> Result<Guest, Stop> {
     }
 }
 
+/// Where `save` writes, and the recipe it completes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Save {
+    pub output: Option<PathBuf>,
+    pub base: Option<String>,
+}
+
 /// Runs `source` inside QuickJS with `backend` host calls.
 pub(crate) fn drive(
     guest: &Guest,
@@ -424,13 +464,13 @@ pub(crate) fn drive(
     source: &str,
     config: &Value,
     backend: Rc<dyn Backend>,
-    output: Option<&Path>,
+    save: &Save,
     sink: Rc<RefCell<Box<dyn Sink>>>,
 ) -> Result<Value, Stop> {
-    let output = output.map(PathBuf::from);
+    let save = save.clone();
     let host: Host = Rc::new(RefCell::new(move |call: &str, args: Value| {
         let mut sink = sink.borrow_mut();
-        dispatch(call, args, backend.as_ref(), output.as_deref(), &mut **sink)
+        dispatch(call, args, backend.as_ref(), &save, &mut **sink)
     }));
     let limits = Limits {
         fuel: 1 << 44,
@@ -447,7 +487,7 @@ fn dispatch(
     name: &str,
     mut args: Value,
     backend: &dyn Backend,
-    output: Option<&Path>,
+    save: &Save,
     sink: &mut dyn Sink,
 ) -> Result<Value, String> {
     match name {
@@ -477,7 +517,7 @@ fn dispatch(
             }
             Ok(out)
         }
-        "save" => save_overlay(&args, output),
+        "save" => save_recipe(&args, save),
         "say" => {
             sink.text(&text_arg(&args)?);
             Ok(Value::Null)
@@ -556,12 +596,19 @@ fn apply_and_wait(backend: &dyn Backend, args: &Value) -> Result<Value, String> 
     }))
 }
 
-/// Formats knob overlay and writes only to `output`.
-pub(crate) fn save_overlay(args: &Value, output: Option<&Path>) -> Result<Value, String> {
-    let shape = args
-        .get("shape")
-        .and_then(Value::as_array)
-        .ok_or("save expects {\"shape\": [[spot, value], ...]}")?;
+/// Writes tuned fields as `recipe.toml`, or JSON for `.json`.
+pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
+    let lower = match (args.get("lower"), args.get("shape")) {
+        (Some(lower), _) => lower.clone(),
+        (None, Some(shape)) => json!({ "shape": shape }),
+        (None, None) => return Err("save expects {\"lower\": {...}} or {\"shape\": [...]}".into()),
+    };
+    let serve = args.get("serve").cloned().unwrap_or_else(|| json!({}));
+    let mut body = json!({ "lower": lower, "serve": serve });
+    if let Some(draft) = args.get("draft") {
+        body["draft"] = draft.clone();
+    }
+    let output = save.output.as_deref();
     let want_json = args
         .get("format")
         .and_then(Value::as_str)
@@ -573,10 +620,10 @@ pub(crate) fn save_overlay(args: &Value, output: Option<&Path>) -> Result<Value,
     let text = if want_json {
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&json!({ "shape": shape })).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?
         )
     } else {
-        format_toml(shape)?
+        tessera_recipe::tuned_toml(save.base.as_deref(), &body).map_err(|e| e.to_string())?
     };
     let saved_path = match output {
         Some(path) => {
@@ -586,31 +633,6 @@ pub(crate) fn save_overlay(args: &Value, output: Option<&Path>) -> Result<Value,
         None => Value::Null,
     };
     Ok(json!({ "path": saved_path, "text": text }))
-}
-
-/// Converts `[[spot, value], ...]` into `[lower]` TOML knobs.
-pub(crate) fn format_toml(shape: &[Value]) -> Result<String, String> {
-    let mut lines = Vec::with_capacity(shape.len());
-    for pair in shape {
-        let Some(items) = pair.as_array() else {
-            return Err("each shape entry must be [spot, value]".into());
-        };
-        let (Some(spot), Some(val)) = (
-            items.first().and_then(Value::as_str),
-            items.get(1).and_then(Value::as_u64),
-        ) else {
-            return Err("each shape entry must be [string, u64]".into());
-        };
-        let flag = match spot.split_once(',') {
-            Some((head, tests)) => format!("{head}={val},{tests}"),
-            None => format!("{spot}={val}"),
-        };
-        lines.push(format!("  {flag:?},"));
-    }
-    if lines.is_empty() {
-        return Ok("[lower]\nknobs = []\n".into());
-    }
-    Ok(format!("[lower]\nknobs = [\n{}\n]\n", lines.join("\n")))
 }
 
 /// In-process backend backed by a loaded `--tune` model slot.

@@ -1,5 +1,5 @@
-// Built-in auto-tuning and profiling driver for `tesserax tune`.
-// Runs inside QuickJS over host(name, args): schema, recipe, explain, apply, measure, save, say, note, record.
+// Shared helpers for `tesserax tune`. `search.js` holds the stages.
+// Host calls: schema, recipe, explain, apply, measure, save, say, note, record.
 
 const MIN_GAIN = 0.005;
 const DEFAULT_GUARD_MAX_DROP = 0.015;
@@ -92,6 +92,7 @@ function parseMetric(m) {
     spill_kernels: spills.list.reduce((acc, r) => acc + r.sites, 0),
     spills_by_family: spills.byFamily,
     spills_list: spills.list,
+    spec_metrics: m.spec_metrics || null,
     spent,
   };
 }
@@ -394,10 +395,6 @@ function applyRecipeAndWarm(recipe, config, extra) {
   return applied;
 }
 
-function applyAndWarm(shape, config, extra) {
-  return applyRecipeAndWarm({ shape }, config, extra);
-}
-
 function measureGuards(guards, config) {
   const reuse = Boolean(config.args && config.args.reuse_prefix);
   const out = [];
@@ -414,22 +411,6 @@ function measureGuards(guards, config) {
     });
   }
   return out;
-}
-
-function checkGuards(guards, baseGuards, config, maxDrop) {
-  if (!guards || guards.length === 0) return { ok: true, results: [], worst_drop: 0 };
-  const got = measureGuards(guards, config);
-  let worstDrop = 0;
-  let failed = null;
-  for (let i = 0; i < got.length; i++) {
-    const ref = baseGuards[i].score;
-    const drop = ref > 0 ? (ref - got[i].score) / ref : 0;
-    got[i].ref_score = ref;
-    got[i].delta_pct = -drop * 100;
-    if (drop > worstDrop) worstDrop = drop;
-    if (drop > maxDrop && !failed) failed = got[i];
-  }
-  return { ok: !failed, failed, results: got, worst_drop: worstDrop };
 }
 
 function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target) {
@@ -542,259 +523,26 @@ function pickNextKnob(schema, explained, metrics, filters, target, streams, trie
   return active[0];
 }
 
-export function run(config) {
-  const target = config.target || "decode";
-  const guards = config.guards || [];
-  const guardMaxDrop =
-    config.args && typeof config.args.guard_max_drop === "number"
-      ? config.args.guard_max_drop
-      : DEFAULT_GUARD_MAX_DROP;
-  const schema = host("schema", null);
-  const current = host("recipe", null);
-  const baseShape = ((current && current.recipe && current.recipe.shape) || []).map((e) => [e[0], e[1]]);
-  const rowsList = explainRows(config);
-  const prefillRows = explainPrefillRows(config);
-  const explainAsk = { recipe: {}, rows: rowsList, prefill_rows: prefillRows };
-  const baseExplain = host("explain", explainAsk);
-  const filters = config.knobs || [];
-  const initialKnobs = activeKnobs(schema, baseExplain, filters, target, config.streams);
-
-  // Warm up once, then measure the baseline with a fresh prompt.
-  host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
-  const baseMetrics = parseMetric(host("measure", makeMeasureAsk(config)));
-  const ranked = rankSpent(baseMetrics.spent, 40);
-  initialKnobs.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));
-  const guardBaselines = measureGuards(guards, config);
-  const ruleProbes = config.probe_rules
-    ? probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target)
-    : [];
-
-  emitProfile(schema, baseMetrics, baseExplain, initialKnobs, guardBaselines, ruleProbes, config);
-
-  if (config.profile_only) {
-    return {
-      mode: "profile",
-      target,
-      model: schema.model,
-      device: schema.device,
-      metrics: {
-        decode_tps: baseMetrics.decode_tps,
-        prefill_tps: baseMetrics.prefill_tps,
-        ttft_ms: baseMetrics.ttft_ms,
-        seconds: baseMetrics.seconds,
-        cached_tokens: baseMetrics.cached_tokens,
-        launches: baseMetrics.launches,
-        spill_kernels: baseMetrics.spill_kernels,
-      },
-      guards: guardBaselines,
-      rule_probes: ruleProbes,
-      top_kernels: rankSpent(baseMetrics.spent, 20),
-      spills: baseMetrics.spills_list,
-      fallbacks: fallbackInfo(baseExplain),
-      knobs: initialKnobs,
-    };
-  }
-
-  let baseParity = parityIds(config);
-  if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
-    baseParity = null;
-    if (!config.json) {
-      host("note", "baseline greedy token_ids are non-deterministic; skipping parity guard");
-    }
-  }
-  let bestShape = baseShape.slice();
-  let bestExplain = baseExplain;
-  let bestSig = planSignature(baseExplain);
-  const seenSigs = new Set([bestSig]);
-  let bestMetrics = baseMetrics;
-  let bestGuards = guardBaselines;
-  let bestFallbacks = fallbackInfo(baseExplain).count;
-  const baseSpills = baseMetrics.spills_by_family;
-  const trials = [];
-  const accepted = [];
-  const triedKnobs = new Set();
-  let evaluated = 0;
-  const maxTrials = config.max_trials;
-  const unit = target === "prefill" ? "tok/s prefill" : "tok/s decode";
-  const applyExtra = { rows: rowsList, prefill_rows: prefillRows };
-
-  while (maxTrials == null || evaluated < maxTrials) {
-    const knob = pickNextKnob(schema, bestExplain, bestMetrics, filters, target, config.streams, triedKnobs);
-    if (!knob) break;
-    triedKnobs.add(knob.key);
-    const candidates = candidateValues(knob);
-    const spot = spotKey(knob.key, config);
-    let currentVal = knob.current;
-    for (const val of candidates) {
-      if (maxTrials != null && evaluated >= maxTrials) break;
-      if (val === currentVal) continue;
-      const shape = withKnob(bestShape, spot, val);
-      let explained;
-      try {
-        explained = host("explain", { recipe: { shape }, rows: rowsList, prefill_rows: prefillRows });
-      } catch (e) {
-        trials.push({ knob: spot, value: val, status: "invalid", error: e.message });
-        continue;
-      }
-      const candFallbacks = fallbackInfo(explained).count;
-      if (candFallbacks > bestFallbacks) {
-        trials.push({ knob: spot, value: val, status: "fallback" });
-        continue;
-      }
-      const sig = planSignature(explained);
-      if (sig === bestSig || seenSigs.has(sig)) {
-        trials.push({ knob: spot, value: val, status: "noop" });
-        continue;
-      }
-      seenSigs.add(sig);
-
-      evaluated += 1;
-      const applied = applyAndWarm(shape, config, applyExtra);
-      if (applied && applied.error) {
-        trials.push({ knob: spot, value: val, status: "error", error: applied.error });
-        continue;
-      }
-
-      const b1 = parseMetric(host("measure", makeMeasureAsk(config)));
-      if (hasNewSpills(baseSpills, b1.spills_by_family)) {
-        applyAndWarm(bestShape, config, applyExtra);
-        trials.push({ knob: spot, value: val, status: "spill", spill_kernels: b1.spill_kernels });
-        if (!config.json) host("note", `rejected ${spot}=${val}: new register spill`);
-        continue;
-      }
-
-      let candScore = scoreOf(b1, target);
-      let refScore = scoreOf(bestMetrics, target);
-      let kept = false;
-      let status = "rejected";
-      let guardCheck = null;
-      if (candScore > refScore * (1 + MIN_GAIN)) {
-        if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
-          applyAndWarm(bestShape, config, applyExtra);
-          const record = trialRecord(spot, val, "parity", candScore, refScore, b1);
-          trials.push(record);
-          if (!config.json) {
-            host("record", record);
-            host(
-              "note",
-              `rejected ${spot}=${val}: greedy token_ids mismatch (${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit}, +${record.gain_pct.toFixed(2)}%)`,
-            );
-          }
-          continue;
-        }
-        guardCheck = checkGuards(guards, bestGuards, config, guardMaxDrop);
-        if (!guardCheck.ok) {
-          applyAndWarm(bestShape, config, applyExtra);
-          trials.push({
-            knob: spot,
-            value: val,
-            status: "regression",
-            score: candScore,
-            ref_tps: refScore,
-            guards: guardCheck.results,
-          });
-          if (!config.json) {
-            host(
-              "note",
-              `rejected ${spot}=${val}: guard ${guardCheck.failed.label} regressed ${guardCheck.failed.delta_pct.toFixed(2)}%`,
-            );
-          }
-          continue;
-        }
-        if (config.abba) {
-          const b2 = parseMetric(host("measure", makeMeasureAsk(config)));
-          applyAndWarm(bestShape, config, applyExtra);
-          const a2 = parseMetric(host("measure", makeMeasureAsk(config)));
-          candScore = (scoreOf(b1, target) + scoreOf(b2, target)) / 2;
-          refScore = (scoreOf(bestMetrics, target) + scoreOf(a2, target)) / 2;
-          kept = candScore > refScore * (1 + MIN_GAIN);
-          if (kept) {
-            applyAndWarm(shape, config, applyExtra);
-            bestMetrics = b2;
-          } else {
-            bestMetrics = a2;
-          }
-        } else {
-          kept = true;
-          bestMetrics = b1;
-        }
-      } else {
-        applyAndWarm(bestShape, config, applyExtra);
-      }
-
-      if (kept) status = "accepted";
-      const record = trialRecord(spot, val, status, candScore, refScore, b1);
-      trials.push(record);
-      if (!config.json) host("record", record);
-      if (kept) {
-        bestShape = shape;
-        bestExplain = explained;
-        bestSig = sig;
-        bestFallbacks = candFallbacks;
-        if (guardCheck && guardCheck.results.length > 0) bestGuards = guardCheck.results;
-        currentVal = val;
-        accepted.push({ knob: spot, value: val, gain_pct: record.gain_pct });
-        if (!config.json) {
-          host(
-            "note",
-            `accepted ${spot}=${val}: ${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit} (+${record.gain_pct.toFixed(2)}%)`,
-          );
-        }
-      }
-    }
-  }
-
-  const saved = host("save", { shape: bestShape });
-  const baseScore = scoreOf(baseMetrics, target);
-  const bestScore = scoreOf(bestMetrics, target);
-  const totalGain = baseScore > 0 ? ((bestScore - baseScore) / baseScore) * 100 : 0;
-  if (!config.json) {
-    host(
-      "say",
-      `\nSummary (${target}): ${baseScore.toFixed(1)} -> ${bestScore.toFixed(1)} ${unit} (${totalGain >= 0 ? "+" : ""}${totalGain.toFixed(2)}%), ${accepted.length} accepted of ${evaluated} measured\n`,
-    );
-    if (guardBaselines.length > 0) {
-      host("say", "Guards:\n");
-      for (let i = 0; i < guardBaselines.length; i++) {
-        const b = guardBaselines[i];
-        const e = bestGuards[i];
-        const pct = b.score > 0 ? ((e.score - b.score) / b.score) * 100 : 0;
-        host(
-          "say",
-          `  ${b.label}: ${b.score.toFixed(1)} -> ${e.score.toFixed(1)} tok/s (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)\n`,
-        );
-      }
-    }
-    if (bestShape.length > 0 && saved && saved.text) host("say", `\n${saved.text}`);
-    if (saved && saved.path) host("note", `saved overlay to ${saved.path}`);
-  }
-
+function profileResult(schema, metrics, explained, knobs, guards, probes, target) {
   return {
-    mode: "tune",
+    mode: "profile",
     target,
-    scope_rows: Boolean(config.scope_rows),
     model: schema.model,
     device: schema.device,
-    baseline: {
-      decode_tps: baseMetrics.decode_tps,
-      prefill_tps: baseMetrics.prefill_tps,
-      ttft_ms: baseMetrics.ttft_ms,
+    metrics: {
+      decode_tps: metrics.decode_tps,
+      prefill_tps: metrics.prefill_tps,
+      ttft_ms: metrics.ttft_ms,
+      seconds: metrics.seconds,
+      cached_tokens: metrics.cached_tokens,
+      launches: metrics.launches,
+      spill_kernels: metrics.spill_kernels,
     },
-    best: {
-      decode_tps: bestMetrics.decode_tps,
-      prefill_tps: bestMetrics.prefill_tps,
-      ttft_ms: bestMetrics.ttft_ms,
-      gain_pct: totalGain,
-    },
-    guards: bestGuards,
-    rule_probes: ruleProbes,
-    shape: bestShape,
-    accepted,
-    trials,
-    saved: saved ? saved.path : null,
-    toml: saved ? saved.text : null,
-    top_kernels: rankSpent(bestMetrics.spent, 20),
-    spills: bestMetrics.spills_list,
-    fallbacks: fallbackInfo(bestExplain).count > 0,
+    guards,
+    rule_probes: probes,
+    top_kernels: rankSpent(metrics.spent, 20),
+    spills: metrics.spills_list,
+    fallbacks: fallbackInfo(explained),
+    knobs,
   };
 }

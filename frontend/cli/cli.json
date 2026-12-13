@@ -1516,6 +1516,18 @@
           "takes": true
         },
         {
+          "flag": "--regime",
+          "takes": true
+        },
+        {
+          "flag": "--stages",
+          "takes": true
+        },
+        {
+          "flag": "--base",
+          "takes": true
+        },
+        {
           "flag": "--probe-rules",
           "takes": false
         },

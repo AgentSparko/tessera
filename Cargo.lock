@@ -3482,6 +3482,7 @@ dependencies = [
  "tessera-testkit",
  "thiserror",
  "toml",
+ "toml_edit",
  "ureq",
  "windows-sys 0.61.2",
 ]

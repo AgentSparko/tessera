@@ -25,12 +25,16 @@ mod profile_test;
 mod source;
 #[cfg(test)]
 mod source_test;
+mod tuned;
+#[cfg(test)]
+mod tuned_test;
 
 pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub use source::Source;
 pub use tessera_engine::progress;
+pub use tuned::tuned_toml;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -56,6 +60,8 @@ pub enum Error {
     Kindling(String),
     #[error("recipe profile: {0}")]
     Profile(String),
+    #[error("tuned recipe: {0}")]
+    Tuned(String),
     #[error("recipe draft: {0}")]
     Draft(String),
     #[error("weights need exactly one of path or hf")]

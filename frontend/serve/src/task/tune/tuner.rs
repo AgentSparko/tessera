@@ -315,6 +315,20 @@ pub(crate) struct Tuner {
     slots: usize,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
+    /// Last explained recipe. A matching apply skips lowering.
+    explained: Mutex<Option<Explained>>,
+}
+
+/// A lowered recipe, its row counts and its reports.
+type Explained = (Recipe, Vec<usize>, usize, Value);
+
+/// The row counts in `lowers`, as plain numbers.
+fn rows_key(lowers: &Lowers) -> (Vec<usize>, usize) {
+    let rows = match &lowers.rows {
+        Rows::One(n) => vec![*n],
+        Rows::Each(each) => each.clone(),
+    };
+    (rows, lowers.prefill)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -346,6 +360,7 @@ impl Tuner {
             ranked: false,
             slots: 1,
             mode: ReloadMode::Full,
+            explained: Mutex::new(None),
         }
     }
 
@@ -448,6 +463,19 @@ impl Tuner {
         lower(&lock(&self.probe), recipe, lowers)
     }
 
+    /// Reports for `recipe`, reusing the last explain if it matches.
+    fn lowered_once(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
+        let (rows, prefill) = rows_key(lowers);
+        if let Some((r, rs, p, out)) = lock(&self.explained).take()
+            && &r == recipe
+            && rs == rows
+            && p == prefill
+        {
+            return Ok(out);
+        }
+        self.lowered(recipe, lowers)
+    }
+
     /// Merges an optional `draft` patch onto the active drafter recipe.
     fn merge_draft(
         &self,
@@ -546,7 +574,10 @@ impl Tune for Tuner {
         let draft = self.merge_draft(parsed.draft.take())?;
         let current = lock(&self.recipe).clone();
         let recipe = merge_recipe(&current, std::mem::take(&mut parsed.recipe))?;
-        let mut out = self.lowered(&recipe, &ask_lowers(&parsed, 1, self.chunk))?;
+        let lowers = ask_lowers(&parsed, 1, self.chunk);
+        let mut out = self.lowered(&recipe, &lowers)?;
+        let (rows, prefill) = rows_key(&lowers);
+        *lock(&self.explained) = Some((recipe, rows, prefill, out.clone()));
         if let Some((draft_recipe, _)) = draft {
             out["draft"] = self.lowered_draft(&draft_recipe, &parsed)?;
         }
@@ -641,7 +672,7 @@ impl Tune for Tuner {
         }
         // Any recipe that does not lower never reaches the engine.
         let lowered = target_slow
-            .then(|| self.lowered(&recipe, &ask_lowers(&parsed, 1, self.chunk)))
+            .then(|| self.lowered_once(&recipe, &ask_lowers(&parsed, 1, self.chunk)))
             .transpose()?;
         let draft_lowered = if let Some((ref dr, true)) = draft {
             Some(self.lowered_draft(dr, &parsed)?)
