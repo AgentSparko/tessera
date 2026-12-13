@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.7](https://github.com/kindlingai/tessera/compare/v0.7.6...v0.7.7) (2026-12-13)
+
+
+### Features
+
+* **command:** tesserax tune searches every knob and writes a finished recipe ([#3136](https://github.com/kindlingai/tessera/issues/3136)) ([0140a0b](https://github.com/kindlingai/tessera/commit/0140a0bbadb9f1c019984e43a14ca7c0f914bbc7))
+
+
+### Bug Fixes
+
+* **drama3:** size sparse checkpoints without reading expert payloads ([#3167](https://github.com/kindlingai/tessera/issues/3167)) ([0241823](https://github.com/kindlingai/tessera/commit/02418235dd43128b1c07861ae7d2dfa1c641b9e8))
+* **engine:** synchronize ranked paged KV pool resize and multislot step pool ([#3165](https://github.com/kindlingai/tessera/issues/3165)) ([2c31507](https://github.com/kindlingai/tessera/commit/2c315072922d4e5c0150986bd18cd847cc50714d))
+* **recipe:** accept recipe.toml file paths, lock concurrent cache downloads, and harden remote recipes ([#3164](https://github.com/kindlingai/tessera/issues/3164)) ([90e06f6](https://github.com/kindlingai/tessera/commit/90e06f64e9712ba39224a0380d4ce42bd0236797))
+* **recipe:** match host ISA arch for kindling CPU recipes ([#3162](https://github.com/kindlingai/tessera/issues/3162)) ([bf32307](https://github.com/kindlingai/tessera/commit/bf323076ca94aaeac930f424b6a0647f5d6e8195))
+
 ## [0.7.6](https://github.com/kindlingai/tessera/compare/v0.7.5...v0.7.6) (2026-12-13)
 
 
