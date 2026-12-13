@@ -5,6 +5,8 @@ use tessera_engine::{Error, trellis};
 use tessera_graph::DimName::{self, *};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, Step, Tensor, View, lower};
+use tessera_models::Rotated;
+use tessera_models::shared::Dense;
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{
@@ -13,7 +15,7 @@ use tessera_testkit::graphs::{
     rotation, routed, rows, table, turned,
 };
 use tessera_trace::{
-    Dim, DimExpr, EntryKind, Graph, Hca, Model, PathSeg, Port, Role, Size, TensorType,
+    Dim, DimExpr, EntryKind, Graph, Hca, Model, PathSeg, Port, Role, Size, TensorType, Weights,
 };
 
 /// A timed plan holds at most this many elements.
@@ -67,6 +69,24 @@ struct Case {
 /// Every name bounded far past any size the grid uses.
 pub(crate) fn bounded(names: &[DimName]) -> Vec<Dim> {
     names.iter().map(|n| Dim::bounded(*n, 1 << 20)).collect()
+}
+
+/// Rows of `k` through a rotated matrix to `n`.
+pub(crate) fn turned_linear(bounded: &[Dim], [k, n]: [u64; 2]) -> Graph {
+    let fixed = [Dim::fixed(Hidden, k), Dim::fixed(Ffn, n)];
+    let m = Model::new(bounded.iter().cloned().chain(fixed).collect());
+    let w = Rotated::declare(&m, &mut Vec::new(), &[Hidden.into(), Ffn.into()]);
+    let lead = bounded.iter().map(|d| DimExpr::from(d.name));
+    let shape: Vec<DimExpr> = lead.chain([Hidden.into()]).collect();
+    let ty = TensorType::new(shape, tessera_graph::DType::F32);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty,
+        }],
+    );
+    m.finish([(Role::Logits, &w.apply(&x))])
 }
 
 /// Noise for `ty` as one row. Ids stay below eight.

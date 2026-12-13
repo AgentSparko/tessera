@@ -1,13 +1,14 @@
 //! Whole-plan speed over shapes many models share, for comparisons.
 
-use crate::grid::{bounded, fill, opened};
+use crate::grid::{bounded, fill, opened, turned_linear};
 use std::time::Instant;
-use tessera_engine::Error;
+use tessera_engine::{Error, trellis};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::Graph;
-use tessera_lower::{Device, Settings, Tensor, View, lower};
+use tessera_graph::{Graph, Mask};
+use tessera_lower::form::{BF16_FORM, Load};
+use tessera_lower::{Device, Pins, Settings, Tensor, View, lower};
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::{attention, linear};
+use tessera_testkit::graphs::{Attend, attend, attention, linear};
 
 /// Rows, depth and width of each matmul timed.
 const GEMMS: [[u64; 3]; 20] = [
@@ -39,6 +40,24 @@ const HEADS: [[u64; 3]; 3] = [[8, 8, 64], [16, 4, 128], [4, 2, 256]];
 /// Queries and keys of each attention timed.
 const SPANS: [[u64; 2]; 4] = [[1, 256], [1, 4096], [200, 200], [512, 2048]];
 
+/// Depth and width of DiT matrices: MiniMax-H3, Qwen-Image, FLUX.3.
+const DIT_GEMMS: [[u64; 2]; 8] = [
+    [5376, 7168],
+    [7168, 5376],
+    [5376, 28672],
+    [14336, 5376],
+    [4096, 12288],
+    [12288, 4096],
+    [3072, 18432],
+    [9216, 3072],
+];
+/// Rows of each DiT matmul timed, up to video prompts.
+const DIT_ROWS: [u64; 3] = [8192, 16384, 28672];
+/// Heads and head width of each DiT attention timed.
+const DIT_HEADS: [[u64; 2]; 3] = [[56, 128], [32, 128], [24, 128]];
+/// Tokens of each DiT attention timed, as queries and keys.
+const DIT_SPANS: [u64; 4] = [4096, 8192, 16384, 28672];
+
 /// Timing stops after this many seconds of one shape.
 const BUDGET: f64 = 0.3;
 const MOST: usize = 20;
@@ -50,15 +69,20 @@ pub struct Mark {
     pub flops: f64,
 }
 
-/// `g` at `sizes`, planned as this machine would, timed whole.
-fn timed(g: &Graph, sizes: &[(DimName, u64)], settings: &Settings) -> Result<f64, Error> {
+/// `g` at `sizes` in `pins`, planned here and timed.
+fn timed(
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    pins: &Pins,
+    settings: &Settings,
+) -> Result<f64, Error> {
     let mut noise = Noise(7);
-    let plan = lower(g, 0, sizes, &Device::guess(settings))?;
+    let plan = lower(g, 0, sizes, &Device::guess(settings).pinned(pins.clone()))?;
     let mut runner = opened(g, plan, &mut noise, settings)?;
     // Stored samples choose kernels, as a model run does.
     let device =
         Device::stored(runner.platform(), settings).unwrap_or_else(|_| Device::guess(settings));
-    let plan = lower(g, 0, sizes, &device)?;
+    let plan = lower(g, 0, sizes, &device.pinned(pins.clone()))?;
     runner.replan(&plan)?;
     let sizes = sizes.to_vec();
     let ports = g.entries[0].inputs.iter();
@@ -88,7 +112,12 @@ pub fn bench(settings: &Settings) -> Result<Vec<Mark>, Error> {
     let mut marks = Vec::new();
     let one = bounded(&[Rows]);
     for [m, k, n] in GEMMS {
-        let seconds = timed(&linear(&one, k, n), &[(Rows, m)], settings)?;
+        let seconds = timed(
+            &linear(&one, k, n),
+            &[(Rows, m)],
+            &Pins::default(),
+            settings,
+        )?;
         let name = format!("gemm m={m} k={k} n={n}");
         let flops = 2.0 * (m * k * n) as f64;
         marks.push(Mark {
@@ -102,10 +131,67 @@ pub fn bench(settings: &Settings) -> Result<Vec<Mark>, Error> {
         let g = attention(&three, heads);
         for [queries, keys] in SPANS {
             let sizes = [(Seqs, 1), (Rows, queries), (Context, keys)];
-            let seconds = timed(&g, &sizes, settings)?;
+            let seconds = timed(&g, &sizes, &Pins::default(), settings)?;
             let [h, kv, width] = heads;
             let name = format!("attend h={h}/{kv}x{width} q={queries} k={keys}");
             let flops = 4.0 * (h * queries * keys * width) as f64;
+            marks.push(Mark {
+                name,
+                seconds,
+                flops,
+            });
+        }
+    }
+    marks.extend(dit(settings)?);
+    Ok(marks)
+}
+
+/// Rotated trellis matmuls and bidirectional attention at DiT sizes.
+fn dit(settings: &Settings) -> Result<Vec<Mark>, Error> {
+    let mut marks = Vec::new();
+    let one = bounded(&[Rows]);
+    let books = [
+        &trellis::TRELLIS_K4_MUL1 as &'static dyn Load,
+        &trellis::TRELLIS_K3_PMCGX,
+        &trellis::TRELLIS_K4_PMUL1X_F16,
+    ];
+    let bf16 = |pins: Pins| pins.activations(BF16_FORM).outputs(BF16_FORM);
+    for [k, n] in DIT_GEMMS {
+        let g = turned_linear(&one, [k, n]);
+        for book in books {
+            let pins = bf16(Pins::default().pin("w", book));
+            for m in DIT_ROWS {
+                let seconds = timed(&g, &[(Rows, m)], &pins, settings)?;
+                let name = format!("dit gemm m={m} k={k} n={n} {}", book.name());
+                let flops = 2.0 * (m * k * n) as f64;
+                marks.push(Mark {
+                    name,
+                    seconds,
+                    flops,
+                });
+            }
+        }
+    }
+    let pins = bf16(Pins::default());
+    for [h, width] in DIT_HEADS {
+        let scale = 1.0 / (width as f32).sqrt();
+        let (max_rows, context) = (1 << 20, 1 << 20);
+        let (seqs, head_dim, mask) = (1, width, Mask::Bidirectional);
+        let spec = Attend {
+            seqs,
+            max_rows,
+            context,
+            heads: h,
+            head_dim,
+            mask,
+            scale,
+        };
+        let g = attend(&spec);
+        for n in DIT_SPANS {
+            let sizes = [(Seqs, 1), (Rows, n), (Context, n)];
+            let seconds = timed(&g, &sizes, &pins, settings)?;
+            let name = format!("dit attend h={h}x{width} n={n}");
+            let flops = 4.0 * (h * n * n * width) as f64;
             marks.push(Mark {
                 name,
                 seconds,
@@ -148,7 +234,8 @@ pub fn sentinels(settings: &Settings) -> Result<Vec<f64>, Error> {
     let one = bounded(&[Rows]);
     let mut seconds = Vec::new();
     for [m, k, n] in SENTINELS {
-        seconds.push(timed(&linear(&one, k, n), &[(Rows, m)], settings)?);
+        let g = linear(&one, k, n);
+        seconds.push(timed(&g, &[(Rows, m)], &Pins::default(), settings)?);
     }
     Ok(seconds)
 }
