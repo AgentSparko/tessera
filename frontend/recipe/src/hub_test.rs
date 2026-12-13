@@ -1,6 +1,6 @@
 use crate::hub::{
-    Files, Get, choose, exlr8_files, has_weights, header_only, part_of, read_manifest, refused,
-    safe_path, small_spans, sole_manifest, wanted, wanted_file,
+    Files, Get, choose, components, exlr8_files, has_weights, header_only, part_of, read_manifest,
+    refused, safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -584,4 +584,21 @@ fn check_sparse_ranges() {
     });
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A modular index keeps each folder in its spec.
+#[test]
+fn modular_folders() {
+    let dir = tessera_testkit::Scratch::new("modular-index");
+    let spec = |folder: &str| serde_json::json!(["transformers", "Model", {"subfolder": folder}]);
+    let index = serde_json::json!({
+        "_class_name": "Pipeline",
+        "text_encoder": spec("text_encoder"),
+        "tokenizer": spec("text_encoder"),
+        "vae": spec("vae"),
+        "prompt_upsampler": spec(""),
+    });
+    std::fs::write(dir.join("modular_model_index.json"), index.to_string()).unwrap();
+    let got = components(&dir.join("modular_model_index.json")).unwrap();
+    assert_eq!(got, ["text_encoder", "text_encoder", "vae"]);
 }

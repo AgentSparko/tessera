@@ -1,7 +1,9 @@
 //! Hub weights through a local model-loader, read in place.
 
 use crate::dense;
-use crate::hub::{Files, choose, components, header_only, is_exlr8, sole_manifest, wanted_file};
+use crate::hub::{
+    Files, choose, components, header_only, index, is_exlr8, sole_manifest, wanted_file,
+};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
@@ -632,9 +634,9 @@ pub(crate) fn snapshot(
             Some(name) => read_manifest(&mut job, (repo, name), (&names, &sizes), &dir)?,
             None => Manifest::default(),
         };
-        let folders = match names.iter().any(|n| n == "model_index.json") {
-            true => Some(components(&dir.join("model_index.json"))?),
-            false => None,
+        let folders = match index(&names) {
+            Some(file) => Some(components(&dir.join(file))?),
+            None => None,
         };
         if exlr8 {
             dense::validate_overrides(&names, read.dense_overrides())
