@@ -300,7 +300,8 @@ impl Engine {
             || self.disk.is_some()
             || pins_changed
             || kept_changed
-            || has_resident(active));
+            || has_resident(active)
+            || self.require_synced().is_err());
         let (knob_own, knob_split) = self.device.knobs.rank_thresholds();
         let old_own = self.owned.as_ref().map_or(knob_own, |(_, r)| *r);
         let old_split = self.split.as_ref().map_or(knob_split, |(_, r)| *r);
@@ -360,6 +361,7 @@ impl Engine {
         self.head_pref.clear();
         self.verified = None;
         self.pending_copies.clear();
+        self.pending_state_ops = Some(Vec::new());
         self.slot_visual.fill(None);
         Ok(true)
     }

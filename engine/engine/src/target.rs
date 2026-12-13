@@ -19,6 +19,7 @@ pub(crate) struct Verified {
     pub(crate) rows: usize,
     pub(crate) filled: usize,
     pub(crate) solo: bool,
+    pub(crate) stale: bool,
     pub(crate) slots_port: Option<usize>,
     pub(crate) slots: Vec<u32>,
 }
@@ -83,21 +84,20 @@ impl Engine {
         let plan = self.runner.plan();
         let can_promote =
             promote && !plan.promote().is_empty() && plan.promote().len() == plan.commit().len();
-        let steps = if can_promote {
-            plan.promote()
-        } else {
-            plan.commit()
+        let steps = match can_promote {
+            true => plan.promote(),
+            false => plan.commit(),
         };
         if steps.is_empty() {
             return Ok(());
         }
         let can_queue = can_queue_commit(&plan.steps[steps.clone()], self.runner.held());
         self.runner.bind(COMMIT, rows as u32);
-        if can_queue {
-            Ok(self.runner.queue(steps)?)
-        } else {
-            Ok(self.runner.submit(steps)?)
+        match can_queue {
+            true => self.runner.queue(steps)?,
+            false => self.runner.submit(steps)?,
         }
+        Ok(())
     }
 
     /// Masks rejected and padded slots, binding `COMMIT` to `v.filled`.
@@ -107,12 +107,9 @@ impl Engine {
         }
         self.runner.check_ready()?;
         let buf = self.runner.plan().inputs[v.slots_port.ok_or(Error::RowPlace)?];
-        let slot = |i| {
-            if i < v.rows && keep(i) {
-                v.slots[i]
-            } else {
-                u32::MAX
-            }
+        let slot = |i| match i < v.rows && keep(i) {
+            true => v.slots[i],
+            false => u32::MAX,
         };
         let bytes: Vec<u8> = (0..v.filled).flat_map(|i| slot(i).to_le_bytes()).collect();
         self.runner.held_mut().upload_at(buf, 0, &bytes)?;
@@ -121,9 +118,11 @@ impl Engine {
 
     /// Stores state after the last verify's first `rows` rows.
     pub fn commit(&mut self, rows: usize) -> Result<(), Error> {
+        self.require_synced()?;
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
+        (!v.stale).then_some(()).ok_or(Error::Wire)?;
         match v.solo && rows == v.rows {
             true => self.submit_commit(rows, true),
             false => self.commit_masked(&v, |i| i < rows),
@@ -132,9 +131,11 @@ impl Engine {
 
     /// Stores state for each verified row where `keep[i]` is true.
     pub fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
+        self.require_synced()?;
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
+        (!v.stale).then_some(()).ok_or(Error::Wire)?;
         if keep.len() != v.rows {
             return Err(Error::Rows);
         }
@@ -148,10 +149,9 @@ impl Engine {
     }
 
     pub(crate) fn fill_wants(&self) -> Wants {
-        match self.taps.is_some() {
-            true => Wants::role(&self.graph, self.full, Role::Taps),
-            false => Wants::NONE,
-        }
+        let g = &self.graph;
+        self.taps
+            .map_or(Wants::NONE, |_| Wants::role(g, self.full, Role::Taps))
     }
 
     pub(crate) fn head_pref_key(
@@ -209,9 +209,7 @@ impl Engine {
                         (!vs.is_empty() && vs.iter().all(|&v| v == FAST_ON)).then_some(true)
                     })
             }
-            None => (fast == FAST_OFF)
-                .then_some(false)
-                .or((fast == FAST_ON).then_some(true)),
+            None => (fast != NEED_BOTH).then_some(fast == FAST_ON),
         };
         if let Some(pref) = agreed {
             return Ok(pref);
@@ -247,11 +245,10 @@ impl Engine {
         taps: bool,
         on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
     ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
-        let width = if taps {
-            self.taps.ok_or(Error::Taps)?
-        } else {
-            0
-        };
+        let width = taps
+            .then(|| self.taps.ok_or(Error::Taps))
+            .transpose()?
+            .unwrap_or(0);
         let roles = [first, &[Role::Taps][..taps as usize]].concat();
         let wants = Wants::roles(&self.graph, self.full, &roles);
         // Outputs come in the entry's order.
@@ -260,9 +257,10 @@ impl Engine {
         let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
         let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
         let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
-        let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
-            tessera_run::SliceOut::Done(out) => out,
-            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
+        let tessera_run::SliceOut::Done(outputs) =
+            self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)?
+        else {
+            unreachable!("single slice never suspends")
         };
         let buf = taps
             .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
@@ -294,6 +292,7 @@ impl Engine {
         vocab_limit: Option<usize>,
         want_lp: bool,
     ) -> Result<(usize, usize, Slot, Slot, Option<Slot>), Error> {
+        self.require_synced()?;
         let entry = self.unembed.ok_or(Error::Taps)?;
         let width = self.graph.entries[entry]
             .inputs
@@ -312,23 +311,20 @@ impl Engine {
             let v = vocab_limit.unwrap_or(cap).clamp(1, cap);
             sizes.push((DimName::named("DraftVocab"), v as u64));
         }
-        let has_logits = self.graph.entries[entry]
-            .outputs
-            .iter()
-            .any(|o| o.role == Role::Logits);
-        let want_logits = want_lp && has_logits;
-        let wants = if want_logits {
-            Wants::roles(&self.graph, entry, &[Role::Tokens, Role::Logits])
-        } else {
-            Wants::role(&self.graph, entry, Role::Tokens)
-        };
+        let want_logits = want_lp
+            && self.graph.entries[entry]
+                .outputs
+                .iter()
+                .any(|o| o.role == Role::Logits);
+        let roles = &[Role::Tokens, Role::Logits][..1 + usize::from(want_logits)];
+        let wants = Wants::roles(&self.graph, entry, roles);
         let (plan, bound) =
             self.plans
                 .wanting(&self.graph, entry, wants, &sizes, &[], &self.device)?;
-        let in_slot = plan.inputs[0];
-        let out_slot = plan.outputs[0].slot;
+        let (in_slot, out_slot) = (plan.inputs[0], plan.outputs[0].slot);
         let logits_slot = want_logits.then(|| plan.outputs[1].slot);
         let cur = self.runner.plan();
+        let had_commit = !cur.commit().is_empty();
         let same = self.kept_plan.as_ref().is_some_and(|k| {
             cur.id != 0 && k.id == cur.id && k.buffers == cur.buffers && k.weights == cur.weights
         });
@@ -336,16 +332,18 @@ impl Engine {
             self.kept_plan = Some(cur.clone());
         }
         self.runner.replan(plan)?;
+        if had_commit && let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
         self.runner.bind_all(&bound);
         Ok((width, filled, in_slot, out_slot, logits_slot))
     }
 
     /// Restores the last kept-buffer plan when unembed is active.
     pub(crate) fn ensure_kept_plan(&mut self) -> Result<(), Error> {
-        if !self.runner.plan().kept.is_empty() {
-            return Ok(());
-        }
-        if let Some(plan) = &self.kept_plan {
+        if self.runner.plan().kept.is_empty()
+            && let Some(plan) = &self.kept_plan
+        {
             self.runner.replan(plan)?;
         }
         Ok(())
@@ -516,15 +514,20 @@ impl Hooks for Engine {
     }
 
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        Engine::copy_state(self, slot, snap, save)
+        self.require_synced()?;
+        self.state_copy(slot, snap, save, false)
     }
 
     fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
-        Engine::restore_state(self, dst_slot, src_slot, snap)
+        self.require_synced()?;
+        self.state_load(dst_slot, src_slot, snap, false)
     }
 
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        Engine::clear_state_snaps(self, slot, keep);
+        match self.require_synced() {
+            Ok(()) => self.clear_state_at(slot, keep, false),
+            Err(_) => self.pending_state_ops = None,
+        }
     }
 
     fn snap_room(&self, n: usize) -> bool {
@@ -532,7 +535,10 @@ impl Hooks for Engine {
     }
 
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
-        Engine::seed_ple(self, slot, prefix);
+        match self.require_synced() {
+            Ok(()) => self.seed_ple_at(slot, prefix, false),
+            Err(_) => self.pending_state_ops = None,
+        }
     }
 
     fn tap_width(&self) -> Option<usize> {
@@ -610,6 +616,7 @@ impl Hooks for Engine {
     }
 
     fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        self.require_synced()?;
         Engine::resize_kv_pool(self, target_pages)
     }
 
@@ -618,6 +625,7 @@ impl Hooks for Engine {
     }
 
     fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error> {
+        self.require_synced()?;
         Ok(self.runner.copy_from(dst, offset, src, bytes)?)
     }
 
@@ -630,6 +638,7 @@ impl Hooks for Engine {
     }
 
     fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.require_synced()?;
         Engine::told(self, mine)
     }
 
@@ -662,6 +671,7 @@ impl Hooks for Engine {
     }
 
     fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error> {
+        self.require_synced()?;
         let Some(control) = &mut self.control else {
             return Ok(stopped);
         };
@@ -673,16 +683,13 @@ impl Hooks for Engine {
             mine.extend_from_slice(&p.to_bytes());
         }
         let parts = control.exchange(&mine).map_err(RunError::from)?;
-        let first = parts.first().ok_or(RunError::OutputsDisagree)?;
-        if first.len() < 5 {
+        let first = parts
+            .first()
+            .filter(|p| p.len() >= 5)
+            .ok_or(RunError::OutputsDisagree)?;
+        let (stop, want) = (first[0] != 0, &first[1..5]);
+        if parts[1..].iter().any(|p| p.get(1..5) != Some(want)) {
             return Err(RunError::OutputsDisagree.into());
-        }
-        let stop = first[0] != 0;
-        let want = u32::from_le_bytes(first[1..5].try_into().unwrap());
-        for p in &parts[1..] {
-            if p.len() < 5 || u32::from_le_bytes(p[1..5].try_into().unwrap()) != want {
-                return Err(RunError::OutputsDisagree.into());
-            }
         }
         if lead {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(&p[5..])));
@@ -703,6 +710,7 @@ impl Hooks for Engine {
     }
 
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
         if self.lanes.is_none() {
             return Ok(());
         }
@@ -730,6 +738,7 @@ impl Hooks for Engine {
         copies: &[tessera_kv::PageCopy],
         sparse: Option<bool>,
     ) -> Result<(), Error> {
+        self.require_synced()?;
         self.ensure_kept_plan()?;
         self.runner
             .copy_kept_pages(page, copies, sparse)?
@@ -745,6 +754,7 @@ impl Hooks for Engine {
         skip: usize,
         lead: bool,
     ) -> Result<usize, Error> {
+        self.require_synced()?;
         Engine::restore_kv(self, kept, slot, tokens, skip, lead)
     }
 
@@ -765,6 +775,7 @@ impl Hooks for Engine {
     }
 
     fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        self.require_synced()?;
         Engine::sync_min(self, value)
     }
 
@@ -779,10 +790,12 @@ impl Hooks for Engine {
         vram: usize,
         count: usize,
     ) -> Result<usize, Error> {
+        self.require_synced()?;
         Engine::load_kv_pages(self, pages, tokens, vram, count)
     }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.require_synced()?;
         self.check_rows(rows)?;
         let headless = self.fill_wants();
         let with_head = self.wants_full();
@@ -804,6 +817,7 @@ impl Hooks for Engine {
     }
 
     fn start_slice(&mut self, rows: &[Row], slices: usize) -> Result<TapsSlice, Error> {
+        self.require_synced()?;
         self.check_rows(rows)?;
         let width = self.taps.ok_or(Error::Taps)?;
         let wants = Wants::role(&self.graph, self.full, Role::Taps);
@@ -835,6 +849,7 @@ impl Hooks for Engine {
         rows: usize,
         finish: bool,
     ) -> Result<Option<TapsBuf>, Error> {
+        self.require_synced()?;
         if state.epoch() != self.pool_gen {
             return Err(Error::Run(tessera_run::Error::Sizing));
         }

@@ -174,6 +174,7 @@ impl Engine {
         tree_meta: &[u32],
         roles: &[Role],
     ) -> Result<Vec<Slot>, Error> {
+        self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
         let all: Vec<u32> = (0..rows.len() as u32).collect();
@@ -252,6 +253,7 @@ impl Engine {
         src_pos: &[u32],
         dst_pos: &[u32],
     ) -> Result<(), Error> {
+        self.require_synced()?;
         let entry = self.compact.ok_or(Error::Rows)?;
         if src_pos.len() != slots.len() || dst_pos.len() != slots.len() {
             return Err(Error::Rows);

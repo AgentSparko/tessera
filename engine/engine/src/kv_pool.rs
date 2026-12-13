@@ -63,6 +63,8 @@ impl Engine {
 
     /// Resizes physical paged KV pool locally, preserving live KV pages.
     pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        self.verified.is_none().then_some(()).ok_or(Error::Wire)?;
         let Some((cur, page)) = self.resizable_pool() else {
             return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
         };
@@ -101,6 +103,8 @@ impl Engine {
 
     /// Broadcasts and commits a paged KV resize across ranks.
     pub(crate) fn sync_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        self.verified.is_none().then_some(()).ok_or(Error::Wire)?;
         let Some((cur, page)) = self.resizable_pool() else {
             return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
         };

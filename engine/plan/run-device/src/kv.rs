@@ -535,3 +535,29 @@ pub(crate) fn clear_dev_snaps<D: Device>(
     });
     retire_dev_bufs(ctx, drop_dev);
 }
+
+pub(crate) fn has_dev_snap<D: Device>(
+    plan: &tessera_lower::Plan,
+    dst: u32,
+    src: u32,
+    snap: u32,
+    snaps: &StateSnaps<D>,
+) -> bool {
+    let total = tessera_run::run::recurrent_slices(plan, dst).1;
+    if snap == u32::MAX || total == 0 {
+        return snap != u32::MAX;
+    }
+    let s_idx = snap as usize;
+    if s_idx < tessera_run::run::STATE_SNAPS {
+        snaps
+            .device
+            .get(src as usize)
+            .and_then(|v| v[s_idx].as_ref())
+            .is_some_and(|b| b.size() == total)
+    } else {
+        snaps
+            .host
+            .get(&(src, snap))
+            .is_some_and(|b| b.len() == total)
+    }
+}

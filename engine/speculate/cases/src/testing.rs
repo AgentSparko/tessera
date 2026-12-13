@@ -10,6 +10,7 @@ pub mod guided;
 mod gumbel;
 mod helpers;
 pub mod ple;
+pub mod ranks_state;
 pub mod sampling;
 mod spec_len;
 mod suffix;

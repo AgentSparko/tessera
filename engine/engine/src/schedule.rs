@@ -224,13 +224,6 @@ impl Engine {
     pub fn exact_tail_reusable(&self) -> bool {
         self.stateful
     }
-
-    /// Seeds `slot`'s PLE token history with an adopted `prefix`.
-    pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
-        if let Some(p) = &mut self.ple {
-            p.seed(slot, prefix);
-        }
-    }
 }
 
 /// Answers a batch gave up when its engine closed.

@@ -15,7 +15,7 @@ pub fn encode_patches(w: &mut Writer, patches: &[(u32, &[u32])]) {
 /// Reads dirty table patches from `r`.
 pub fn decode_patches(r: &mut Reader) -> Option<Vec<(u32, Vec<u32>)>> {
     let count = r.u32()? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(r.0.len() / 8));
     for _ in 0..count {
         out.push((r.u32()?, r.u32s()?));
     }

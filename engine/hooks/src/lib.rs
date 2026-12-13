@@ -40,7 +40,10 @@ pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
-pub use slot_snaps::{SlotSnaps, release_snaps, snap_need};
+pub use slot_snaps::{
+    SlotSnaps, StateOp, check_launch_head, decode_launch, decode_state_frame, encode_launch,
+    encode_state_frame, release_snaps, snap_need, state_ops_fit,
+};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 pub use visual::match_key;
 

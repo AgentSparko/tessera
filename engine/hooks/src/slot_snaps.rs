@@ -216,3 +216,304 @@ impl SlotSnaps {
         std::mem::take(&mut self.0[slot as usize]).into_snaps()
     }
 }
+
+/// Recurrent-state or PLE op replayed on followers before a launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateOp {
+    /// Saves `slot`'s recurrent state into `snap`.
+    Save(u32, u32),
+    /// Restores `src`'s `snap` recurrent state into `dst`.
+    Restore(u32, u32, u32),
+    /// Drops `slot`'s host landmark snapshots outside `keep`.
+    Clear(u32, Vec<u32>),
+    /// Seeds `slot`'s PLE token history with `prefix`.
+    SeedPle(u32, Vec<u32>),
+}
+
+/// Whether every slot and snapshot id in `ops` is valid.
+pub(crate) fn state_ops_in_range(ops: &[StateOp], slots: usize) -> bool {
+    ops.iter().all(|op| match *op {
+        StateOp::Save(s, snap) => (s as usize) < slots && snap != u32::MAX,
+        StateOp::Restore(d, s, snap) => {
+            (d as usize) < slots && (s as usize) < slots && snap != u32::MAX
+        }
+        StateOp::Clear(s, _) | StateOp::SeedPle(s, _) => (s as usize) < slots,
+    })
+}
+
+/// Validates `ops` bounds and simulates `Restore` availability via `has_snap`.
+pub fn state_ops_fit<const N: usize>(
+    ops: &[StateOp],
+    slots: usize,
+    has_snap: Option<&dyn Fn(u32, u32, u32) -> bool>,
+) -> bool {
+    if !state_ops_in_range(ops, slots) {
+        return false;
+    }
+    let Some(has_snap) = has_snap else {
+        return true;
+    };
+    ops.iter().enumerate().all(|(i, op)| {
+        let StateOp::Restore(dst, src, id) = *op else {
+            return true;
+        };
+        for prev in ops[..i].iter().rev() {
+            match prev {
+                StateOp::Save(s, snap) if *s == src && *snap == id => return true,
+                StateOp::Clear(s, keep)
+                    if *s == src && (id as usize) >= N && !keep.contains(&id) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        has_snap(dst, src, id)
+    })
+}
+
+/// Validates picks and head payloads against launch geometry.
+pub fn check_launch_head(
+    rows: usize,
+    picks: &[u32],
+    head: &crate::Head,
+    words: Option<usize>,
+    edit_cap: Option<usize>,
+) -> Result<(), crate::Error> {
+    if picks.len() > rows || picks.iter().any(|&p| p as usize >= rows) {
+        return Err(crate::Error::Rows);
+    }
+    match head {
+        crate::Head::Full(None) => Ok(()),
+        crate::Head::Full(Some(bits)) => {
+            let w = words.ok_or(crate::Error::Mask)?;
+            (picks.len().checked_mul(w) == Some(bits.len()))
+                .then_some(())
+                .ok_or(crate::Error::Mask)
+        }
+        crate::Head::Sparse(ids, k) => {
+            let ok = *k > 0 && !picks.is_empty() && picks.len().checked_mul(*k) == Some(ids.len());
+            ok.then_some(()).ok_or(crate::Error::Scores)
+        }
+        crate::Head::Edited(bits, edits, k) => {
+            let w = words.ok_or(crate::Error::Mask)?;
+            let cap = edit_cap.is_some_and(|c| *k <= c);
+            let ok = cap
+                && *k > 0
+                && !picks.is_empty()
+                && picks.len().checked_mul(w) == Some(bits.len())
+                && picks.len().checked_mul(3).and_then(|n| n.checked_mul(*k)) == Some(edits.len());
+            ok.then_some(()).ok_or(crate::Error::Mask)
+        }
+    }
+}
+
+/// Word count needed by `encode_state_ops`.
+pub(crate) fn state_op_words(ops: &[StateOp]) -> usize {
+    1 + ops.iter().fold(0, |acc, op| {
+        acc + match op {
+            StateOp::Save(..) => 3,
+            StateOp::Restore(..) => 4,
+            StateOp::Clear(_, keep) => 3 + keep.len(),
+            StateOp::SeedPle(_, prefix) => 3 + prefix.len(),
+        }
+    })
+}
+
+/// Encodes recurrent-state and PLE ops for follower ranks.
+pub(crate) fn encode_state_ops(words: &mut tessera_engine_comm::Writer, ops: &[StateOp]) {
+    words.u32(ops.len() as u32);
+    for op in ops {
+        match op {
+            StateOp::Save(slot, snap) => words.u32(0).u32(*slot).u32(*snap),
+            StateOp::Restore(dst, src, snap) => words.u32(1).u32(*dst).u32(*src).u32(*snap),
+            StateOp::Clear(slot, keep) => words.u32(2).u32(*slot).u32s(keep),
+            StateOp::SeedPle(slot, prefix) => words.u32(3).u32(*slot).u32s(prefix),
+        };
+    }
+}
+
+/// Encodes a tagged `STATE_OPS` frame for follower ranks.
+pub fn encode_state_frame(tag: u32, ops: &[StateOp]) -> Vec<u8> {
+    let mut w = tessera_engine_comm::Writer(Vec::with_capacity((1 + state_op_words(ops)) * 4));
+    w.u32(tag);
+    encode_state_ops(&mut w, ops);
+    w.0
+}
+
+/// Decodes a `STATE_OPS` payload with no trailing bytes.
+pub fn decode_state_frame(bytes: &[u8]) -> Option<Vec<StateOp>> {
+    let mut r = tessera_engine_comm::Reader(bytes);
+    decode_state_ops(&mut r).filter(|_| r.0.is_empty())
+}
+
+/// Decodes recurrent-state and PLE ops from `words`.
+pub(crate) fn decode_state_ops(
+    words: &mut tessera_engine_comm::Reader<'_>,
+) -> Option<Vec<StateOp>> {
+    let n = words.u32()? as usize;
+    let mut out = Vec::with_capacity(n.min(words.0.len() / 12));
+    for _ in 0..n {
+        out.push(match words.u32()? {
+            0 => StateOp::Save(words.u32()?, words.u32()?),
+            1 => StateOp::Restore(words.u32()?, words.u32()?, words.u32()?),
+            2 => StateOp::Clear(words.u32()?, words.u32s()?),
+            3 => StateOp::SeedPle(words.u32()?, words.u32s()?),
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+/// Encodes COW page copies for follower ranks.
+fn encode_copies(
+    words: &mut tessera_engine_comm::Writer,
+    copies: &[(usize, tessera_kv::PageCopy, Option<bool>)],
+) {
+    words.u32(copies.len() as u32);
+    for &(page, c, sparse) in copies {
+        let sp = match sparse {
+            None => 0u32,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        words
+            .u32(page as u32)
+            .u32(c.from)
+            .u32(c.to)
+            .u32(c.rows as u32)
+            .u32(sp);
+    }
+}
+
+/// Decodes COW page copies from `words`.
+fn decode_copies(
+    words: &mut tessera_engine_comm::Reader<'_>,
+) -> Option<Vec<(usize, tessera_kv::PageCopy, Option<bool>)>> {
+    let n = words.u32()? as usize;
+    let mut out = Vec::with_capacity(n.min(words.0.len() / 20));
+    for _ in 0..n {
+        let page = words.u32()? as usize;
+        let from = words.u32()?;
+        let to = words.u32()?;
+        let rows = words.u32()? as usize;
+        let sparse = match words.u32()? {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return None,
+        };
+        out.push((page, tessera_kv::PageCopy { from, to, rows }, sparse));
+    }
+    Some(out)
+}
+
+/// One launch from rank 0.
+pub struct ToldLaunch {
+    pub rows: Vec<crate::Row>,
+    pub picks: Vec<u32>,
+    pub head: crate::Head,
+    pub wants: tessera_lower::Wants,
+    pub patches: Vec<(u32, Vec<u32>)>,
+    pub copies: Vec<(usize, tessera_kv::PageCopy, Option<bool>)>,
+    pub state_ops: Vec<StateOp>,
+}
+
+/// Launch words: head, wants, patches, copies, state ops, rows, picks.
+pub fn encode_launch(
+    rows: &[crate::Row],
+    picks: &[u32],
+    head: &crate::Head,
+    wants: tessera_lower::Wants,
+    patches: &[(u32, &[u32])],
+    copies: &[(usize, tessera_kv::PageCopy, Option<bool>)],
+    state_ops: &[StateOp],
+) -> Vec<u8> {
+    let (tag, k, list, edits): (u32, usize, &[u32], &[u32]) = match head {
+        crate::Head::Full(None) => (0, 0, &[], &[]),
+        crate::Head::Full(Some(masks)) => (1, 0, masks, &[]),
+        crate::Head::Sparse(ids, k) => (2, *k, ids, &[]),
+        crate::Head::Edited(masks, edits, k) => (3, *k, masks, edits),
+    };
+    let pwords: usize = patches.iter().map(|(_, v)| 2 + v.len()).sum();
+    let count = 9
+        + pwords
+        + copies.len() * 5
+        + state_op_words(state_ops)
+        + rows.len() * 3
+        + picks.len()
+        + list.len()
+        + edits.len();
+    let mut words = tessera_engine_comm::Writer(Vec::with_capacity(count * 4));
+    words.u32(tag).u32(k as u32).u32(wants.0);
+    crate::lanes::encode_patches(&mut words, patches);
+    encode_copies(&mut words, copies);
+    encode_state_ops(&mut words, state_ops);
+    words.u32((rows.len() * 3) as u32);
+    for r in rows {
+        words.u32(r.slot).u32(r.token).u32(r.position);
+    }
+    words.u32s(picks).u32s(list).u32s(edits);
+    words.0
+}
+
+/// The launch `bytes` hold, if they hold one.
+pub fn decode_launch(bytes: &[u8]) -> Option<ToldLaunch> {
+    let mut words = tessera_engine_comm::Reader(bytes);
+    let (tag, k, wants) = (
+        words.u32()?,
+        words.u32()?,
+        tessera_lower::Wants(words.u32()?),
+    );
+    let patches = crate::lanes::decode_patches(&mut words)?;
+    let copies = decode_copies(&mut words)?;
+    let state_ops = decode_state_ops(&mut words)?;
+    let count = words.u32()? as usize;
+    if count == 0 || !count.is_multiple_of(3) {
+        return None;
+    }
+    let mut raw = tessera_engine_comm::Reader(words.take(count.checked_mul(4)?)?);
+    let mut rows = Vec::with_capacity(count / 3);
+    for _ in 0..count / 3 {
+        rows.push(crate::Row {
+            slot: raw.u32()?,
+            token: raw.u32()?,
+            position: raw.u32()?,
+        });
+    }
+    let (picks, list, edits) = (words.u32s()?, words.u32s()?, words.u32s()?);
+    if !words.0.is_empty()
+        || picks.len() > rows.len()
+        || picks.iter().any(|&p| p as usize >= rows.len())
+    {
+        return None;
+    }
+    let k = k as usize;
+    let head = match tag {
+        0 if k == 0 && list.is_empty() && edits.is_empty() => crate::Head::Full(None),
+        1 if k == 0 && edits.is_empty() => crate::Head::Full(Some(list)),
+        2 if k > 0
+            && edits.is_empty()
+            && !picks.is_empty()
+            && picks.len().checked_mul(k) == Some(list.len()) =>
+        {
+            crate::Head::Sparse(list, k)
+        }
+        3 if k > 0
+            && !picks.is_empty()
+            && picks.len().checked_mul(3).and_then(|n| n.checked_mul(k)) == Some(edits.len()) =>
+        {
+            crate::Head::Edited(list, edits, k)
+        }
+        _ => return None,
+    };
+    Some(ToldLaunch {
+        rows,
+        picks,
+        head,
+        wants,
+        patches,
+        copies,
+        state_ops,
+    })
+}

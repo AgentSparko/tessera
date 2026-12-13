@@ -938,6 +938,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, ptr)
     }
 
+    fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
+        crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps)
+    }
+
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps);
     }

@@ -5,7 +5,8 @@ use crate::kept::Kept;
 use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Event, Reason, Row};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, prompt_tail_split, snap_need,
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, prompt_tail_split, snap_need,
+    state_ops_fit,
 };
 use tessera_lower::module::Target;
 use tessera_run::run::stage_bytes;
@@ -363,23 +364,46 @@ impl Batch<'_> {
         } else {
             self.free.push(slot);
         }
-        tessera_engine_hooks::release_snaps(&mut *self.engine, self.kept.as_mut(), slot);
+        let e = &mut *self.engine;
+        match self.kept.as_mut() {
+            Some(k) => k.release(e, slot, |e, n| e.snap_room(n), Engine::clear_state_snaps),
+            None => e.clear_state_snaps(slot, &[]),
+        }
     }
 }
 
 impl Engine {
-    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        if snap == u32::MAX {
+    pub(crate) fn is_lead(&self) -> bool {
+        self.control.as_ref().is_some_and(|c| c.rank() == 0)
+    }
+
+    fn queue_op(&mut self, q: bool, op: StateOp) {
+        if let (true, true, Some(ops)) = (q, self.is_lead(), &mut self.pending_state_ops) {
+            ops.push(op);
+        }
+    }
+
+    pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
+        if !sv {
+            return self.state_load(s, s, id, q);
+        }
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        if id == u32::MAX || s as usize >= self.slots {
             return Ok(false);
         }
         self.ensure_kept_plan()?;
-        // Host snapshots wait for room above the memory floor.
-        let need = snap_need(snap, self.slots);
-        if save && need > 0 && !self.snap_room(need) {
+        let need = snap_need(id, self.slots);
+        if need > 0 && !self.snap_room(need) {
             return Ok(false);
         }
-        Ok(self.runner.copy_state(slot, snap, save)?)
+        let ok = self.runner.copy_state(s, id, true)?;
+        self.queue_op(ok && q, StateOp::Save(s, id));
+        Ok(ok)
+    }
+
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        self.state_copy(slot, snap, save, true)
     }
 
     /// Whether `n` more host state snapshots fit above the floor.
@@ -400,23 +424,80 @@ impl Engine {
         total == 0 || free >= need.saturating_add((n as u64).saturating_mul(snap))
     }
 
-    /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
-    pub fn restore_state(
-        &mut self,
-        dst_slot: u32,
-        src_slot: u32,
-        snap: u32,
-    ) -> Result<bool, Error> {
-        if snap == u32::MAX {
+    pub(crate) fn state_load(&mut self, d: u32, s: u32, id: u32, q: bool) -> Result<bool, Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        if id == u32::MAX || d as usize >= self.slots || s as usize >= self.slots {
             return Ok(false);
         }
         self.ensure_kept_plan()?;
-        Ok(self.runner.restore_state(dst_slot, src_slot, snap)?)
+        let ok = self.runner.restore_state(d, s, id)?;
+        self.queue_op(ok && q, StateOp::Restore(d, s, id));
+        Ok(ok)
+    }
+
+    /// Restores `src`'s `snap` recurrent kept state into `dst`.
+    pub fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
+        self.state_load(dst, src, snap, true)
+    }
+
+    pub(crate) fn clear_state_at(&mut self, slot: u32, keep: &[u32], queue: bool) {
+        if self.pending_state_ops.is_some() && (slot as usize) < self.slots {
+            self.runner.clear_state_snaps(slot, keep);
+            self.queue_op(queue, StateOp::Clear(slot, keep.to_vec()));
+        }
     }
 
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
     pub fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        self.runner.clear_state_snaps(slot, keep);
+        self.clear_state_at(slot, keep, true);
+    }
+
+    pub(crate) fn seed_ple_at(&mut self, slot: u32, prefix: &[u32], queue: bool) {
+        if self.pending_state_ops.is_some()
+            && (slot as usize) < self.slots
+            && let Some(p) = &mut self.ple
+        {
+            p.seed(slot, prefix);
+            self.queue_op(queue, StateOp::SeedPle(slot, prefix.to_vec()));
+        }
+    }
+
+    /// Seeds `slot`'s PLE token history with an adopted `prefix`.
+    pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+        self.seed_ple_at(slot, prefix, true);
+    }
+
+    pub(crate) fn require_synced(&self) -> Result<(), Error> {
+        let ok = self.pending_state_ops.as_ref().is_some_and(Vec::is_empty);
+        ok.then_some(()).ok_or(Error::Wire)
+    }
+    pub(crate) fn check_state_ops(&mut self, ops: &[StateOp]) -> Result<(), Error> {
+        use tessera_run::run::STATE_SNAPS as N;
+        let snap = ops
+            .iter()
+            .any(|o| matches!(o, StateOp::Save(..) | StateOp::Restore(..)));
+        if snap && state_ops_fit::<N>(ops, self.slots, None) {
+            self.ensure_kept_plan()?;
+        }
+        let check = |d, s, id| self.runner.has_state_snap(d, s, id);
+        let has = (snap && stage_bytes(self.runner.plan()) > 0)
+            .then_some(&check as &dyn Fn(u32, u32, u32) -> bool);
+        state_ops_fit::<N>(ops, self.slots, has)
+            .then_some(())
+            .ok_or(Error::RowPlace)
+    }
+    pub(crate) fn replay_state_ops(&mut self, ops: &[StateOp]) -> Result<(), Error> {
+        self.check_state_ops(ops)?;
+        for op in ops {
+            let ok = match op {
+                StateOp::Save(s, id) => self.runner.copy_state(*s, *id, true)?,
+                StateOp::Restore(d, s, id) => self.runner.restore_state(*d, *s, *id)?,
+                StateOp::Clear(s, k) => (self.runner.clear_state_snaps(*s, k), true).1,
+                StateOp::SeedPle(s, p) => (self.seed_ple_at(*s, p, false), true).1,
+            };
+            ok.then_some(()).ok_or(Error::RowPlace)?;
+        }
+        Ok(())
     }
 }
 

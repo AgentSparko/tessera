@@ -174,6 +174,7 @@ pub struct Engine {
     max_pool_pages: usize,
     /// COW tail-page copies awaiting rank-0 broadcast.
     pending_copies: Vec<(usize, tessera_kv::PageCopy, Option<bool>)>,
+    pending_state_ops: Option<Vec<tessera_engine_hooks::StateOp>>,
     /// Mask words per pick, if the graph takes masks.
     words: Option<usize>,
     /// The most edits per pick, if the graph takes edits.
@@ -461,6 +462,7 @@ impl Engine {
             slot_visual: vec![None; slots],
             disk: None,
             pending_copies: Vec::new(),
+            pending_state_ops: Some(Vec::new()),
             stateful,
             recurrent,
             ring_chunk,
@@ -772,7 +774,7 @@ impl Engine {
         head: Head,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        self.check_rows(rows)?;
+        self.check_launch(rows, picks, &head)?;
         self.announce(rows, picks, &head, wants)?;
         self.run_local(rows, picks, head, wants, false)
     }
@@ -789,22 +791,22 @@ impl Engine {
         slices: usize,
         on_taps: Option<(usize, tessera_engine_hooks::TapCb<'_>)>,
     ) -> Result<tessera_run::SliceOut, Error> {
+        self.check_launch(rows, picks, &head)?;
+        self.require_synced()?;
         self.pending_copies.clear();
-        self.check_rows(rows)?;
         self.grow_solo_pool(rows)?;
         let (mut sizes, [filled, wanted]) =
             launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
         let entry = self.entry(&head)?;
+        let ins = &self.graph.entries[entry].inputs;
         self.verified = peek.then(|| target::Verified {
             rows: rows.len(),
             filled,
             solo: rows.iter().all(|r| r.slot == 0),
-            slots_port: self.graph.entries[entry]
-                .inputs
-                .iter()
-                .position(|p| p.role == Role::Slots),
+            stale: false,
+            slots_port: ins.iter().position(|p| p.role == Role::Slots),
             slots: rows.iter().map(|r| r.slot).collect(),
         });
         if peek {
