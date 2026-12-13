@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};
 use tessera_chat::ResponseParser;
 use tessera_tasks::api::{Step, Tokens};
-
 #[test]
 fn completion_whole() {
     let mock = Arc::new(MockGenerator::default());

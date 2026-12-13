@@ -739,14 +739,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
-    let mut recipe = lowering(o, loaded.pins);
-    if wants_paged(o, &settings) && recipe.kept.page().is_none() {
-        recipe.kept = Engine::paged_layout();
-    }
-    apply_host_tier(o, &settings, &loaded.graph, &mut recipe, !o.ranks.alone());
-    if recipe.config.is_none() {
-        recipe.config = loaded.config.clone();
-    }
+    let recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
     let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
     let weights = loaded.weights;
     let mut source = Source {

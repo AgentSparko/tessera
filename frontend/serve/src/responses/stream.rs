@@ -7,7 +7,7 @@ use crate::answer::{
 };
 use crate::http::Response;
 use crate::wire::{Refusal, refuse};
-use crate::{Usage, feed_stream};
+use crate::{Fed, Usage};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
@@ -526,20 +526,12 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         .parser
         .as_ref()
         .map(|p| p.stream_with(started.tools_on, started.thinking, started.content));
-    let mut events = Vec::new();
-    let mut reasoning = 0usize;
+    let mut fed = Fed::default();
     let mut seen = 0usize;
     if !started.forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        feed_stream(
-            s,
-            Some(0),
-            &started.forced_prefix,
-            false,
-            &mut events,
-            &mut reasoning,
-        );
+        fed.feed(s, Some(0), &started.forced_prefix, false);
     }
     let mut spec = None;
     while let Ok(step) = started.steps.recv() {
@@ -549,11 +541,11 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
-            feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
+            fed.feed(s, tok, &piece, end.is_some());
         } else if !piece.is_empty() {
-            events.push(ResponseEvent::Content(piece));
+            fed.events.push(ResponseEvent::Content(piece));
         }
-        for ev in events.drain(..) {
+        for ev in fed.events.drain(..) {
             match emit.handle(out, ev) {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -573,7 +565,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
                 return;
             }
             let (status, incomplete) = status_of(finish);
-            let usage = (tokens, reasoning.min(tokens), cached, spec.take());
+            let usage = (tokens, fed.reasoning.min(tokens), cached, spec.take());
             let body =
                 started
                     .meta

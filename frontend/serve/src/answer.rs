@@ -2,7 +2,7 @@
 
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
-use crate::{Model, Slot, Usage, feed_stream, take_meta, with_model};
+use crate::{Fed, Model, Slot, Usage, take_meta, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -184,7 +184,6 @@ fn start(
     model: &Model,
     kind: Kind,
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
-    asked: Option<usize>,
     common: Common,
     parsing: Parsing,
     ask: Option<Ask>,
@@ -208,7 +207,7 @@ fn start(
             .map_err(|e| bad(e.to_string(), "messages"))?;
         (expanded, Some(vis))
     };
-    let max_tokens = budget(model, prompt.len(), asked, "max_tokens")?;
+    let max_tokens = budget(model, prompt.len(), common.max_tokens, "max_tokens")?;
     let min_tokens = common.min_tokens.unwrap_or(0);
     if min_tokens > max_tokens {
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
@@ -273,19 +272,11 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
-    start(
-        model,
-        Kind::Text,
-        (prompt, Vec::new()),
-        c.common.max_tokens,
-        c.common,
-        parsing,
-        ask,
-    )
+    start(model, Kind::Text, (prompt, vec![]), c.common, parsing, ask)
 }
 
 fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
-    let c: Chat = wire::parse(model, body)?;
+    let mut c: Chat = wire::parse(model, body)?;
     let given_tools = c.messages.tools.as_deref().unwrap_or(&[]);
     let allowed_tools: Vec<String> = given_tools
         .iter()
@@ -321,7 +312,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         .tokens
         .encode_chat(&prompt)
         .map_err(|e| bad(e.to_string(), "messages"))?;
-    let asked = c.max_completion_tokens.or(c.common.max_tokens);
+    c.common.max_tokens = c.max_completion_tokens.or(c.common.max_tokens);
     let parsing = Parsing {
         parser,
         tools: has_tools,
@@ -334,15 +325,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         forced_prefix,
         thinking_budget,
     };
-    start(
-        model,
-        Kind::Chat,
-        (prompt, images),
-        asked,
-        c.common,
-        parsing,
-        ask,
-    )
+    start(model, Kind::Chat, (prompt, images), c.common, parsing, ask)
 }
 
 impl Started {
@@ -557,22 +540,14 @@ impl Started {
         let p = &self.parsing;
         let check = |name: &str| check_call_name(&p.tool_choice, &p.allowed_tools, name);
         let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
-        let mut events = Vec::new();
+        let mut fed = Fed::default();
         let mut pending_content: Vec<String> = Vec::new();
         let mut calls = 0usize;
         let mut active_call: Option<usize> = None;
         let mut suppress_call = false;
-        let mut reasoning = 0usize;
         let mut seen = 0usize;
         if !p.forced_prefix.is_empty() {
-            feed_stream(
-                &mut stream,
-                Some(0),
-                &p.forced_prefix,
-                false,
-                &mut events,
-                &mut reasoning,
-            );
+            fed.feed(&mut stream, Some(0), &p.forced_prefix, false);
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut spec = None;
@@ -581,15 +556,8 @@ impl Started {
                 continue;
             };
             let (tok, text, end) = next_step(step, &mut seen);
-            feed_stream(
-                &mut stream,
-                tok,
-                &text,
-                end.is_some(),
-                &mut events,
-                &mut reasoning,
-            );
-            for event in events.drain(..) {
+            fed.feed(&mut stream, tok, &text, end.is_some());
+            for event in fed.events.drain(..) {
                 let delta = match event {
                     ResponseEvent::Content(s) => {
                         if forced && calls == 0 {
@@ -672,7 +640,7 @@ impl Started {
                     return;
                 }
                 if self.usage {
-                    let u = (tokens, reasoning.min(tokens), cached, spec.take());
+                    let u = (tokens, fed.reasoning.min(tokens), cached, spec.take());
                     send(self.body(json!([]), Some(&u)));
                 }
                 return self.done(out, None);
@@ -898,24 +866,16 @@ pub(crate) fn collect_steps(
     forced_prefix: &str,
 ) -> Option<(String, Finish, Usage, Vec<StepLogprob>)> {
     let mut text = forced_prefix.to_string();
-    let mut reasoning = 0usize;
     let mut stream = parser.map(|p| p.stream_with(tools, thinking, content));
-    let mut events = Vec::new();
+    let mut fed = Fed::default();
     let mut seen = 0usize;
     let mut logprobs = Vec::new();
     let mut spec = None;
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        feed_stream(
-            s,
-            Some(0),
-            forced_prefix,
-            false,
-            &mut events,
-            &mut reasoning,
-        );
-        events.clear();
+        fed.feed(s, Some(0), forced_prefix, false);
+        fed.events.clear();
     }
     while let Ok(step) = steps.recv() {
         let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
@@ -923,8 +883,8 @@ pub(crate) fn collect_steps(
         };
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
-            events.clear();
-            feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
+            fed.events.clear();
+            fed.feed(s, tok, &piece, end.is_some());
         }
         text += &piece;
         if let Some((finish, tokens, cached)) = end {
@@ -933,14 +893,10 @@ pub(crate) fn collect_steps(
                     .as_ref()
                     .is_some_and(|s| s.unclosed_initial_thinking())
             {
-                reasoning = 0;
+                fed.reasoning = 0;
             }
-            return Some((
-                text,
-                finish,
-                (tokens, reasoning.min(tokens), cached, spec),
-                logprobs,
-            ));
+            let usage = (tokens, fed.reasoning.min(tokens), cached, spec);
+            return Some((text, finish, usage, logprobs));
         }
     }
     None

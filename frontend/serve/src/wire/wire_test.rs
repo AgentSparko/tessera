@@ -5,7 +5,6 @@ use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
 use std::sync::Arc;
 use tessera_tasks::api::{Format, Tokens};
-
 #[test]
 fn formats_parse() {
     let schema = json!({"type": "object"});
@@ -23,7 +22,6 @@ fn formats_parse() {
         assert_eq!(parsed.format(), want);
     }
 }
-
 #[test]
 fn bad_schemas_refused() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -31,7 +29,6 @@ fn bad_schemas_refused() {
     let body = json!({"prompt": "a", "response_format": format});
     refused(&slot, "/v1/completions", body, "response_format");
 }
-
 #[test]
 fn tool_wire_checks() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
@@ -72,7 +69,6 @@ fn tool_wire_checks() {
         assert_eq!(want == 400, error["error"]["param"] == "messages");
     }
 }
-
 #[test]
 fn truncated_args_recover() {
     let cases = [
@@ -103,7 +99,6 @@ fn truncated_args_recover() {
         assert!(parse_args(json!(invalid)).is_err(), "{invalid}");
     }
 }
-
 #[test]
 fn clear_thinking_forwards() {
     for strict in [false, true] {
@@ -145,7 +140,6 @@ fn clear_thinking_forwards() {
         assert_eq!(json(&slot, "/v1/chat/completions", Some(bad)).0, 400);
     }
 }
-
 #[test]
 fn thinking_keys() {
     let mock = Arc::new(MockGenerator::default());
@@ -170,7 +164,6 @@ fn thinking_keys() {
         refused(&slot, "/v1/completions", body, key);
     }
 }
-
 #[test]
 fn tool_choice_validation() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
@@ -190,7 +183,6 @@ fn tool_choice_validation() {
     let req_body = json!({"messages": hi, "tools": [tool], "tool_choice": tool});
     refused(&slot, "/v1/chat/completions", req_body, "tools");
 }
-
 #[test]
 fn caps_parallel_calls() {
     let mock = Arc::new(MockGenerator::saying(&[
@@ -212,7 +204,6 @@ fn caps_parallel_calls() {
     assert_eq!(s_status, 200);
     assert!(sse.contains(r#"\"one\""#) && !sse.contains(r#"\"two\""#));
 }
-
 #[test]
 fn openai_neutral_fields() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
@@ -243,7 +234,6 @@ fn openai_neutral_fields() {
         refused(&slot, "/v1/chat/completions", body, key);
     }
 }
-
 #[test]
 fn embeddings_mrl_and_multimodal() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);

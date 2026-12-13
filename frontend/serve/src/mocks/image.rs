@@ -1,11 +1,8 @@
 //! Pictures for `/v1/images/generations`.
-
 use tessera_tasks::Error;
 use tessera_tasks::api::{GenerateImage, Image, Sizes};
-
 /// Red is the seed, blue the index.
 pub(super) struct MockImage;
-
 impl GenerateImage for MockImage {
     fn sizes(&self) -> Sizes {
         Sizes {
@@ -14,7 +11,6 @@ impl GenerateImage for MockImage {
             default: 2,
         }
     }
-
     fn generate(&self, _: &str, n: usize, seed: u32, size: usize) -> Result<Vec<Image>, Error> {
         let one = |i: usize| Image {
             width: size,

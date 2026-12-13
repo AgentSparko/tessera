@@ -203,13 +203,8 @@ fn render(
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
     *parser = parser.take().map(|p| p.with_tools(&tools));
     let off = think == Some(false) && *choice == ToolChoice::Auto;
-    let budget = skip_thinking(
-        model,
-        (off, !tools.is_empty() && !guided_format),
-        &mut prompt,
-        asked,
-    )
-    .filter(|_| !guided_format);
+    let off = (off, !tools.is_empty() && !guided_format);
+    let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format);
     Ok((prompt, images, budget))
 }
 
@@ -399,15 +394,8 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
         let tokens = match wire::parse(m, body)? {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
-                let text = render(
-                    m,
-                    messages,
-                    (true, false),
-                    &ToolChoice::Auto,
-                    None,
-                    &mut None,
-                )?
-                .0;
+                let auto = &ToolChoice::Auto;
+                let text = render(m, messages, (true, false), auto, None, &mut None)?.0;
                 m.tokens.encode_chat(&text)
             }
         };
@@ -614,24 +602,32 @@ pub(crate) fn take_meta(
     }
 }
 
-/// Feeds one token's text to `stream` and updates reasoning count.
-pub(crate) fn feed_stream(
-    stream: &mut tessera_chat::ResponseStream<'_>,
-    token: Option<usize>,
-    text: &str,
-    done: bool,
-    events: &mut Vec<tessera_chat::ResponseEvent>,
-    reasoning: &mut usize,
-) {
-    if let Some(id) = token
-        && (!done || !text.is_empty())
-    {
-        stream.push_for(id, text, events);
+/// Parsed events, and the reasoning tokens so far.
+#[derive(Default)]
+pub(crate) struct Fed {
+    pub(crate) events: Vec<tessera_chat::ResponseEvent>,
+    pub(crate) reasoning: usize,
+}
+
+impl Fed {
+    /// Feeds one token's text to `stream` and updates reasoning count.
+    pub(crate) fn feed(
+        &mut self,
+        stream: &mut tessera_chat::ResponseStream<'_>,
+        token: Option<usize>,
+        text: &str,
+        done: bool,
+    ) {
+        if let Some(id) = token
+            && (!done || !text.is_empty())
+        {
+            stream.push_for(id, text, &mut self.events);
+        }
+        if done {
+            stream.finish(&mut self.events);
+        }
+        self.reasoning = stream.reasoning_tokens();
     }
-    if done {
-        stream.finish(events);
-    }
-    *reasoning = stream.reasoning_tokens();
 }
 
 /// Answers one request.

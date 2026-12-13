@@ -7,7 +7,6 @@ use std::path::Path;
 use tessera_bundle::DecoderVision;
 use tessera_engine::Settings;
 use tessera_tasks::api::Finish;
-
 #[test]
 fn glm53_vision_chat() {
     let slot = glm53v(&["Red square, ", "blue circle."], None);
@@ -48,7 +47,6 @@ fn glm53_vision_chat() {
     let tm = &t_got["choices"][0]["message"];
     assert!(t_st == 200 && tm["reasoning_content"] == "2+2=4" && tm["content"] == "4");
 }
-
 #[test]
 fn vision_path_spec_flags() {
     let vp = "/models/vis.safetensors";

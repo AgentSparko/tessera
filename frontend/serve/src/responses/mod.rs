@@ -365,11 +365,9 @@ impl Pending {
         out.push(Message {
             role: "assistant".into(),
             content,
-            parts: None,
             reasoning,
             tool_calls,
-            tool_call_id: None,
-            name: None,
+            ..Message::default()
         });
         self.active = false;
     }
@@ -443,13 +441,8 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
                 pending.flush(&mut out);
                 let (call_id, body) = (str_field(obj, "call_id"), value_text(obj.get("output"))?);
                 out.push(Message {
-                    role: "tool".into(),
-                    content: Some(body),
-                    parts: None,
-                    reasoning: None,
-                    tool_calls: None,
                     tool_call_id: Some(call_id),
-                    name: None,
+                    ..Message::text("tool", body)
                 });
             }
             _ => {}
@@ -735,12 +728,8 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "input"));
     }
-    let max_tokens = budget(
-        model,
-        prompt.len(),
-        req.max_output_tokens,
-        "max_output_tokens",
-    )?;
+    let limit = req.max_output_tokens;
+    let max_tokens = budget(model, prompt.len(), limit, "max_output_tokens")?;
     let params = Params {
         max_tokens,
         format,

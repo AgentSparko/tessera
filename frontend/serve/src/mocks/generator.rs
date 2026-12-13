@@ -1,9 +1,7 @@
 //! Answers for `/v1/completions` and `/v1/chat/completions`.
-
 use std::sync::Mutex;
 use tessera_tasks::Error;
 use tessera_tasks::api::{Finish, Format, Generator, Params, Read, Refused, Score, Sink, Step};
-
 /// Answers "hello" in two tokens, or custom `pieces`.
 #[derive(Default)]
 pub struct MockGenerator {
@@ -20,7 +18,6 @@ pub struct MockGenerator {
     /// Optional speculative stats emitted before `Step::Done`.
     pub spec: Option<tessera_engine::SpecStats>,
 }
-
 impl MockGenerator {
     /// Answers `pieces`, the last sent in `Done`.
     pub(crate) fn saying(pieces: &[&str]) -> Self {
@@ -30,18 +27,15 @@ impl MockGenerator {
             ..Self::default()
         }
     }
-
     /// Takes the params of the last answer.
     pub(crate) fn took(&self) -> Params {
         self.asked.lock().unwrap().take().unwrap()
     }
 }
-
 impl Generator for MockGenerator {
     fn vision_model(&self) -> Option<&'static str> {
         self.vision_model
     }
-
     fn prepare_visual(
         &self,
         prompt: Vec<u32>,
@@ -52,7 +46,6 @@ impl Generator for MockGenerator {
         }
         Ok((prompt, tessera_engine::VisualPrompt::default()))
     }
-
     fn generate_visual(
         &self,
         prompt: Vec<u32>,
@@ -65,7 +58,6 @@ impl Generator for MockGenerator {
         }
         self.generate(prompt, params, sink)
     }
-
     fn generate(&self, prompt: Vec<u32>, params: Params, mut sink: Sink) -> Result<(), Error> {
         // Schemas that are not objects are refused, as llguidance does.
         if let Some(Format::Schema(schema)) = &params.format
@@ -101,7 +93,6 @@ impl Generator for MockGenerator {
         Ok(())
     }
 }
-
 impl Score for MockGenerator {
     /// Each read's logits favor its last id.
     fn score(&self, _prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
@@ -109,13 +100,11 @@ impl Score for MockGenerator {
         Ok(reads.iter().map(rising).collect())
     }
 }
-
 /// A token step.
 pub(crate) fn token(id: u32, text: &str) -> Step {
     let text = text.into();
     Step::Token { id, text }
 }
-
 /// A `Stop` end after `tokens`, with nothing cached.
 pub(crate) fn done(text: &str, tokens: usize) -> Step {
     let (text, finish, cached) = (text.into(), Finish::Stop, 0);
@@ -126,18 +115,15 @@ pub(crate) fn done(text: &str, tokens: usize) -> Step {
         cached,
     }
 }
-
 /// Sends `steps` until the sink stops. `guides` answers `supports_guides`.
 pub(crate) struct StepsMock {
     pub(crate) steps: Vec<Step>,
     pub(crate) guides: bool,
 }
-
 impl Generator for StepsMock {
     fn supports_guides(&self) -> bool {
         self.guides
     }
-
     fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), Error> {
         for step in &self.steps {
             if !sink(step.clone()) {
@@ -147,7 +133,6 @@ impl Generator for StepsMock {
         Ok(())
     }
 }
-
 /// Emits one step, then keeps `Sink` alive without sending `Done`.
 pub(crate) struct HoldMock(pub(crate) Step, pub(crate) Mutex<Option<Sink>>);
 impl Generator for HoldMock {

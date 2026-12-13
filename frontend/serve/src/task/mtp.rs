@@ -118,29 +118,19 @@ fn open_mtp_at(
 ) -> Result<MtpDrafter, String> {
     phase(&o.progress, "mtp", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
+            let (g, len) = (pair.graph.clone(), o.max_model_len);
             match links {
                 Some((sums, grid, link)) => {
                     let place = draft_place(o, settings, sums.ranks() as usize, grid, link);
-                    MtpDrafter::open_ranked(
-                        pair.graph.clone(),
-                        o.max_model_len,
-                        (recipe, settings),
-                        place,
-                        sums,
-                    )
+                    MtpDrafter::open_ranked(g, len, (recipe, settings), place, sums)
                 }
-                None => MtpDrafter::open(pair.graph.clone(), o.max_model_len, recipe, settings),
+                None => MtpDrafter::open(g, len, recipe, settings),
             }
             .map_err(|e| e.to_string())
         })?;
         let count = drafter.weight_count();
-        load_weights!(
-            drafter,
-            pair.weights,
-            progress,
-            count,
-            format!("MTP layer {} weights", pair.layer)
-        )?;
+        let label = format!("MTP layer {} weights", pair.layer);
+        load_weights!(drafter, pair.weights, progress, count, label)?;
         Ok(drafter)
     })
 }
@@ -157,8 +147,7 @@ pub(super) fn open_mtp(
 }
 
 impl_spec_run!(DflySpeculate<'_>, MtpSpeculate<'_>, DualSpeculate<'_>);
-impl_spec_batch!(BatchMtp<'_>);
-impl_spec_batch!(BatchDfly<'_>);
+impl_spec_batch!(BatchMtp<'_>, BatchDfly<'_>);
 
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
     let o = load.options;
@@ -504,19 +493,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let (layer, target) = Layer::split(pair);
     let (mut drafter, draft_recipe) = open_mtp(o, draft_links, &layer, &settings)?;
-    let res = (
-        o.slots.saturating_mul(depth + 1),
-        drafter.held_bytes(),
-        |pre| drafter.peak_bytes(depth, pre),
-    );
-    let (mut engine, mut target, recipe) = open_target(
-        load,
-        target_links,
-        target,
-        &settings,
-        &Knobs::default(),
-        res,
-    )?;
+    let s = &settings;
+    let (v, held) = (o.slots.saturating_mul(depth + 1), drafter.held_bytes());
+    let res = (v, held, |pre| drafter.peak_bytes(depth, pre));
+    let (mut engine, mut target, recipe) =
+        open_target(load, target_links, target, s, &Knobs::default(), res)?;
     let mtp_kv = attach_kv(o, &settings, &mut engine)? && o.slots > 1;
     if mtp_kv {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
@@ -549,14 +530,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let at = graph.as_ref().map(|g| (g, &recipe));
     let reload = Some(ReloadMode::SpecFull);
     let served = Served::new(load, generate, &mut engine, at, draft_init, batched, reload);
-    serve_mtp(
-        load,
-        &settings,
-        (engine, drafter),
-        served,
-        (depth, max_mtp),
-        kept,
-    )
+    serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }
 
 super::entry!(Entry {
@@ -665,13 +639,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         (batched, None),
     )?;
-    let batch_auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
-    let d_auto = auto_dflash_adaptive(
-        o.slots,
-        load.on("--spec-len"),
-        engine.moe_shape(),
-        drafter.has_conf(),
-    );
+    let exp = load.on("--spec-len");
+    let batch_auto = auto_batch_adaptive(o.slots, exp, engine.moe_shape());
+    let d_auto = auto_dflash_adaptive(o.slots, exp, engine.moe_shape(), drafter.has_conf());
     let d_k = drafter.draft_k();
     let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, d_auto));
     let m_auto = batch_auto || mtp_auto(load);

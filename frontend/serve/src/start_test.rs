@@ -11,7 +11,6 @@ use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::Turns;
 use tessera_tasks::Error;
 use tessera_tasks::api::{Generator, Info, Params, Read, SamplingSource, Score, Sink};
-
 fn models_call(
     models: &Models,
     open: Option<&Open>,

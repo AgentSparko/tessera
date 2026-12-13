@@ -277,13 +277,8 @@ fn push_blocks(
     }
     for (id, body) in results {
         out.push(Message {
-            role: "tool".into(),
-            content: Some(body),
-            parts: None,
-            reasoning: None,
-            tool_calls: None,
             tool_call_id: Some(id),
-            name: None,
+            ..Message::text("tool", body)
         });
     }
     if has_img || !text.is_empty() || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
@@ -300,8 +295,7 @@ fn push_blocks(
             parts: msg_parts,
             reasoning,
             tool_calls,
-            tool_call_id: None,
-            name: None,
+            ..Message::default()
         });
     }
     Ok(())
@@ -351,43 +345,6 @@ fn tool_schemas(
         Some(Choice::Tool { name }) => ToolChoice::Function(name.clone()),
     };
     Ok((out, names, tc))
-}
-
-/// Emits canonical parsed blocks after a forced reply validates.
-fn flush_forced(
-    reasoning: String,
-    content: String,
-    calls: Vec<ToolCall>,
-    open: &mut Option<(&'static str, usize)>,
-    next_idx: &mut usize,
-    called: &mut bool,
-    send: &impl Fn(&str, Value) -> bool,
-) -> bool {
-    if !reasoning.is_empty()
-        && !emit_event(
-            ResponseEvent::Reasoning(reasoning),
-            open,
-            next_idx,
-            called,
-            send,
-        )
-    {
-        return false;
-    }
-    if !content.is_empty()
-        && !emit_event(
-            ResponseEvent::Content(content),
-            open,
-            next_idx,
-            called,
-            send,
-        )
-    {
-        return false;
-    }
-    calls
-        .into_iter()
-        .all(|tc| emit_event(ResponseEvent::ToolCall(tc), open, next_idx, called, send))
 }
 
 /// Maps engine finish state to Anthropic `stop_reason`.
@@ -689,9 +646,7 @@ impl Started {
             })
             .flatten();
         let mut events = Vec::new();
-        let mut open: Option<(&'static str, usize)> = None;
-        let mut next_idx = 0usize;
-        let mut called = false;
+        let mut blocks = Blocks::default();
         let mut raw = String::new();
         let mut spec = None;
         while let Ok(step) = self.steps.recv() {
@@ -711,74 +666,68 @@ impl Started {
             };
             if forced {
                 raw.push_str(&piece);
-            } else {
-                if let Some(s) = &mut parser {
-                    s.push(&piece, &mut events);
-                    if end.is_some() {
-                        s.finish(&mut events);
-                    }
-                } else if !piece.is_empty() {
-                    events.push(ResponseEvent::Content(piece));
+            } else if let Some(s) = &mut parser {
+                s.push(&piece, &mut events);
+                if end.is_some() {
+                    s.finish(&mut events);
                 }
-                for ev in events.drain(..) {
-                    if !emit_event(ev, &mut open, &mut next_idx, &mut called, &send) {
-                        return;
-                    }
+            } else if !piece.is_empty() {
+                events.push(ResponseEvent::Content(piece));
+            }
+            if forced
+                && let Some((finish, ..)) = end
+                && let Some(p) = &self.parser
+            {
+                let full = format!("{}{raw}", self.forced_prefix);
+                let stopped = finish == Finish::Stop;
+                let Some(parsed) = p
+                    .parse_forced(
+                        &self.forced_prefix,
+                        &full,
+                        self.thinking,
+                        self.content,
+                        stopped,
+                    )
+                    .filter(|p| p.calls_within_depth(125))
+                else {
+                    let err = missing_call(&self.tool_choice);
+                    let _ = send("error", Fail::internal(err.message).body());
+                    return;
+                };
+                if let Err(err) =
+                    check_calls(&self.tool_choice, &self.allowed_tools, &parsed.tool_calls)
+                {
+                    let _ = send("error", Fail::internal(err.message).body());
+                    return;
+                }
+                if !parsed.reasoning.is_empty() {
+                    events.push(ResponseEvent::Reasoning(parsed.reasoning));
+                }
+                if !parsed.content.is_empty() {
+                    events.push(ResponseEvent::Content(parsed.content));
+                }
+                events.extend(parsed.tool_calls.into_iter().map(ResponseEvent::ToolCall));
+            }
+            for ev in events.drain(..) {
+                if !blocks.emit(ev, &send) {
+                    return;
                 }
             }
             if let Some((finish, tokens, cached)) = end {
-                if forced && let Some(p) = &self.parser {
-                    let full = if self.forced_prefix.is_empty() {
-                        raw
-                    } else {
-                        format!("{}{raw}", self.forced_prefix)
-                    };
-                    let stopped = finish == Finish::Stop;
-                    let Some(parsed) = p
-                        .parse_forced(
-                            &self.forced_prefix,
-                            &full,
-                            self.thinking,
-                            self.content,
-                            stopped,
-                        )
-                        .filter(|p| p.calls_within_depth(125))
-                    else {
-                        let err = missing_call(&self.tool_choice);
-                        let _ = send("error", Fail::internal(err.message).body());
-                        return;
-                    };
-                    if let Err(err) =
-                        check_calls(&self.tool_choice, &self.allowed_tools, &parsed.tool_calls)
-                    {
-                        let _ = send("error", Fail::internal(err.message).body());
-                        return;
-                    }
-                    if !flush_forced(
-                        parsed.reasoning,
-                        parsed.content,
-                        parsed.tool_calls,
-                        &mut open,
-                        &mut next_idx,
-                        &mut called,
-                        &send,
-                    ) {
-                        return;
-                    }
-                }
-                if !close_block(&mut open, &send) {
+                if !blocks.close(&send) {
                     return;
                 }
-                if forced && !called {
+                if forced && !blocks.called {
                     let err = missing_call(&self.tool_choice);
                     let _ = send("error", Fail::internal(err.message).body());
                     return;
                 }
                 let mut usage = json!({"output_tokens": tokens, "cache_read_input_tokens": cached});
                 crate::answer::insert_spec(&mut usage, spec.as_ref());
+                let reason = stop_reason(finish, blocks.called);
                 let delta = json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason(finish, called), "stop_sequence": null},
+                    "delta": {"stop_reason": reason, "stop_sequence": null},
                     "usage": usage,
                 });
                 let _ = send("message_delta", delta);
@@ -790,115 +739,97 @@ impl Started {
     }
 }
 
-/// Closes any open Anthropic SSE content block.
-fn close_block(
-    open: &mut Option<(&'static str, usize)>,
-    send: &impl Fn(&str, Value) -> bool,
-) -> bool {
-    open.take().is_none_or(|(_, idx)| {
-        send(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": idx}),
-        )
-    })
+/// Anthropic SSE content block state.
+#[derive(Default)]
+struct Blocks {
+    open: Option<(&'static str, usize)>,
+    next: usize,
+    called: bool,
 }
 
-/// Emits one parsed response event as Anthropic SSE blocks.
-fn emit_event(
-    event: ResponseEvent,
-    open: &mut Option<(&'static str, usize)>,
-    next_idx: &mut usize,
-    called: &mut bool,
-    send: &impl Fn(&str, Value) -> bool,
-) -> bool {
-    match event {
-        ResponseEvent::Reasoning(ref s) | ResponseEvent::Content(ref s) => {
-            let (kind, dk, fk) = match &event {
-                ResponseEvent::Reasoning(_) => ("thinking", "thinking_delta", "thinking"),
-                _ => ("text", "text_delta", "text"),
-            };
-            let init = json!({"type": kind, fk: ""});
-            if !open_block(kind, init, open, next_idx, send) {
-                return false;
-            }
-            let Some((_, idx)) = *open else { return false };
+impl Blocks {
+    /// Closes any open content block.
+    fn close(&mut self, send: &impl Fn(&str, Value) -> bool) -> bool {
+        self.open.take().is_none_or(|(_, idx)| {
             send(
-                "content_block_delta",
-                json!({"type": "content_block_delta", "index": idx, "delta": {"type": dk, fk: s}}),
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": idx}),
             )
+        })
+    }
+
+    /// Opens a new `kind` block at the next index.
+    fn start(
+        &mut self,
+        kind: &'static str,
+        block: Value,
+        send: &impl Fn(&str, Value) -> bool,
+    ) -> bool {
+        if !self.close(send) {
+            return false;
         }
-        ResponseEvent::ToolCallStart { id, name, .. } => {
-            *called = true;
-            if !close_block(open, send) {
-                return false;
-            }
-            let idx = *next_idx;
-            *next_idx += 1;
-            *open = Some(("tool_use", idx));
-            let id = id.unwrap_or_else(|| next_id("toolu"));
-            send(
-                "content_block_start",
-                json!({"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
-            )
-        }
-        ResponseEvent::ToolCallArgs(raw) => {
-            let Some(("tool_use", idx)) = *open else {
-                return true;
-            };
-            raw.is_empty()
-                || send(
+        let idx = self.next;
+        self.next += 1;
+        self.open = Some((kind, idx));
+        send(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": idx, "content_block": block}),
+        )
+    }
+
+    /// Emits one parsed response event as Anthropic SSE blocks.
+    fn emit(&mut self, event: ResponseEvent, send: &impl Fn(&str, Value) -> bool) -> bool {
+        match event {
+            ResponseEvent::Reasoning(ref s) | ResponseEvent::Content(ref s) => {
+                let (kind, dk, fk) = match &event {
+                    ResponseEvent::Reasoning(_) => ("thinking", "thinking_delta", "thinking"),
+                    _ => ("text", "text_delta", "text"),
+                };
+                let same = self.open.is_some_and(|(k, _)| k == kind);
+                if !same && !self.start(kind, json!({"type": kind, fk: ""}), send) {
+                    return false;
+                }
+                let Some((_, idx)) = self.open else {
+                    return false;
+                };
+                send(
                     "content_block_delta",
-                    json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}}),
+                    json!({"type": "content_block_delta", "index": idx, "delta": {"type": dk, fk: s}}),
                 )
-        }
-        ResponseEvent::ToolCallEnd => match *open {
-            Some(("tool_use", _)) => close_block(open, send),
-            _ => true,
-        },
-        ResponseEvent::ToolCall(tc) => {
-            let raw = crate::answer::format_args(&tc.function.arguments);
-            emit_event(
-                ResponseEvent::ToolCallStart {
+            }
+            ResponseEvent::ToolCallStart { id, name, .. } => {
+                self.called = true;
+                let id = id.unwrap_or_else(|| next_id("toolu"));
+                let block = json!({"type": "tool_use", "id": id, "name": name, "input": {}});
+                self.start("tool_use", block, send)
+            }
+            ResponseEvent::ToolCallArgs(raw) => {
+                let Some(("tool_use", idx)) = self.open else {
+                    return true;
+                };
+                raw.is_empty()
+                    || send(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}}),
+                    )
+            }
+            ResponseEvent::ToolCallEnd => match self.open {
+                Some(("tool_use", _)) => self.close(send),
+                _ => true,
+            },
+            ResponseEvent::ToolCall(tc) => {
+                let raw = crate::answer::format_args(&tc.function.arguments);
+                let start = ResponseEvent::ToolCallStart {
                     kind: tc.kind,
                     id: tc.id,
                     name: tc.function.name,
-                },
-                open,
-                next_idx,
-                called,
-                send,
-            ) && emit_event(
-                ResponseEvent::ToolCallArgs(raw),
-                open,
-                next_idx,
-                called,
-                send,
-            ) && emit_event(ResponseEvent::ToolCallEnd, open, next_idx, called, send)
+                };
+                self.emit(start, send)
+                    && self.emit(ResponseEvent::ToolCallArgs(raw), send)
+                    && self.emit(ResponseEvent::ToolCallEnd, send)
+            }
         }
     }
-}
-
-/// Switches the active streaming block to `kind` when needed.
-fn open_block(
-    kind: &'static str,
-    block: Value,
-    open: &mut Option<(&'static str, usize)>,
-    next_idx: &mut usize,
-    send: &impl Fn(&str, Value) -> bool,
-) -> bool {
-    if open.is_some_and(|(k, _)| k == kind) {
-        return true;
-    }
-    if !close_block(open, send) {
-        return false;
-    }
-    let idx = *next_idx;
-    *next_idx += 1;
-    *open = Some((kind, idx));
-    send(
-        "content_block_start",
-        json!({"type": "content_block_start", "index": idx, "content_block": block}),
-    )
 }
 
 /// Builds an Anthropic 500 error response.

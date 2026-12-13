@@ -1,11 +1,8 @@
 //! Vectors for `/v1/embeddings`.
-
 use tessera_tasks::Error;
 use tessera_tasks::api::{Embed, EmbedInput, EmbedOptions, EmbedPart, Embedded, finish_vec};
-
 /// One vector per text: its length in bytes.
 pub(super) struct MockEmbed;
-
 impl Embed for MockEmbed {
     fn embed(&self, texts: &[String]) -> Result<Embedded, Error> {
         Ok(Embedded {
@@ -13,7 +10,6 @@ impl Embed for MockEmbed {
             tokens: texts.len(),
         })
     }
-
     fn embed_inputs(
         &self,
         inputs: &[EmbedInput],

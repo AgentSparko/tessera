@@ -7,7 +7,6 @@ use tessera_engine::testing::{float_weights, host_settings, row};
 use tessera_engine::{Asks, DType, Engine, Norm, Pins, Place, Recipe, Settings, Tag};
 use tessera_models::decoder;
 use tessera_testkit::{tcp_bind, tcp_pair};
-
 /// A faux-weight engine as one of `ranks`.
 fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
     let settings = Settings {
@@ -19,7 +18,6 @@ fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
         .unwrap();
     opened(ranks, links, &settings).unwrap()
 }
-
 /// Opens and loads the faux engine, then syncs ranks.
 fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<Engine, String> {
     let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
@@ -30,7 +28,6 @@ fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<En
     engine.ready().map_err(|e| e.to_string())?;
     Ok(engine)
 }
-
 /// Rank 0 and rank 1 of two, on loopback listeners.
 pub(crate) fn pair() -> [Ranks; 2] {
     let [mine, theirs] = [(); 2].map(|()| tcp_bind().unwrap());
@@ -45,7 +42,6 @@ pub(crate) fn pair() -> [Ranks; 2] {
     };
     [at(0, mine), at(1, theirs)]
 }
-
 #[test]
 fn ranks_match() {
     tcp_pair().unwrap();
@@ -85,7 +81,6 @@ fn ranks_match() {
     pinned.settle(None, &bf16_pins);
     assert_eq!(pinned.wire, Some(DType::F32));
 }
-
 #[test]
 fn sizes_ranks_offline() {
     let guard = tessera_engine::sizer::sizing();
@@ -103,7 +98,6 @@ fn sizes_ranks_offline() {
     let _engine = ranks.open(links, g, 16, at).unwrap();
     assert!(guard.sized().weights > 0);
 }
-
 #[test]
 fn ranks_reload_together() {
     let [lead, other] = pair();
@@ -135,7 +129,6 @@ fn ranks_reload_together() {
     eng.dismiss().unwrap();
     assert_eq!(follower.join().unwrap().as_deref(), Some(&b"{}"[..]));
 }
-
 #[test]
 fn mentat_flags() {
     use crate::start::Options;

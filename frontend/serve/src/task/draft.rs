@@ -93,7 +93,7 @@ pub(super) fn open_target(
     (verify, held, peak): (usize, u64, impl FnOnce(Option<usize>) -> u64),
 ) -> Result<(Engine, Bundle, Recipe), String> {
     let (o, target) = (load.options, repack_target(load, target)?);
-    let mut recipe = target_recipe(o, settings, &target);
+    let mut recipe = target_recipe(o, settings, &target, false);
     let budget = settings.memory != tessera_engine::Memory::Off;
     let d = tessera_engine::draft_knobs(
         !o.ranks.alone(),
@@ -113,12 +113,12 @@ pub(super) fn open_target(
 }
 
 /// The recipe a target opens with.
-pub(super) fn target_recipe(o: &Options, settings: &Settings, target: &Bundle) -> Recipe {
+pub(super) fn target_recipe(o: &Options, s: &Settings, target: &Bundle, multi: bool) -> Recipe {
     let mut recipe = lowering(o, target.pins.clone());
-    if wants_paged(o, settings) && recipe.kept.page().is_none() {
+    if wants_paged(o, s) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
     }
-    apply_host_tier(o, settings, &target.graph, &mut recipe, false);
+    apply_host_tier(o, s, &target.graph, &mut recipe, multi);
     if recipe.config.is_none() {
         recipe.config = target.config.clone();
     }
@@ -461,25 +461,15 @@ pub(crate) trait SpecBatch {
 }
 
 macro_rules! impl_spec_batch {
-    ($ty:ty) => {
+    ($($ty:ty),+ $(,)?) => {$(
         impl $crate::task::draft::SpecBatch for $ty {
-            fn busy(&self) -> bool {
-                self.busy()
-            }
-            fn submit(&mut self, r: tessera_engine::Request, s: tessera_engine::Sink) {
-                self.submit(r, s);
-            }
-            fn settle(&mut self) -> Result<(), tessera_engine::Error> {
-                self.settle()
-            }
-            fn step(&mut self) -> Result<bool, tessera_engine::Error> {
-                self.step()
-            }
-            fn follow(&mut self) -> Result<(), tessera_engine::Error> {
-                self.follow()
-            }
+            fn busy(&self) -> bool { self.busy() }
+            fn submit(&mut self, r: tessera_engine::Request, s: tessera_engine::Sink) { self.submit(r, s); }
+            fn settle(&mut self) -> Result<(), tessera_engine::Error> { self.settle() }
+            fn step(&mut self) -> Result<bool, tessera_engine::Error> { self.step() }
+            fn follow(&mut self) -> Result<(), tessera_engine::Error> { self.follow() }
         }
-    };
+    )+};
 }
 pub(super) use impl_spec_batch;
 
@@ -616,15 +606,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let mut d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         d.set_dedicated_sum(dedicated_sum);
         let (blk, max_k) = (bundle.block, d.max_draft_k(o.slots > 1));
-        (
-            d,
-            d_recipe,
-            tuned_solo.then_some(bundle),
-            target,
-            blk,
-            max_k,
-            spec_defaults,
-        )
+        let kept = tuned_solo.then_some(bundle);
+        (d, d_recipe, kept, target, blk, max_k, spec_defaults)
     };
     tessera_engine::trim_heap();
     let v = (o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1)).max(tree_budget);

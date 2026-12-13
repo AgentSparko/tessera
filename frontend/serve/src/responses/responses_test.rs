@@ -7,18 +7,14 @@ use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_tasks::api::{Finish, Tokens};
-
 type Route<'a> = (&'a Slot, &'a Arc<dyn ResponseStore>);
-
 fn send((slot, store): Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u16, String) {
     exchange(method, path, body, |r| route_with(slot, store, r))
 }
-
 fn send_json(rt: Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     let (status, text) = send(rt, method, path, body);
     (status, serde_json::from_str(&text).unwrap())
 }
-
 #[test]
 fn responses_crud_and_chain() {
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
@@ -79,7 +75,6 @@ fn responses_crud_and_chain() {
         assert_eq!(post(bad_body).0, want);
     }
 }
-
 #[test]
 fn responses_tools_and_stream() {
     let history = json!([
@@ -146,9 +141,7 @@ fn responses_tools_and_stream() {
     let (status, _) = send_json((&slot, &store), "POST", "/v1/responses", bad);
     assert_eq!(status, 400);
 }
-
 struct FailingStore;
-
 impl ResponseStore for FailingStore {
     fn save(&self, _: StoredResponse) -> Result<(), StoreError> {
         Err("disk full".into())
@@ -160,7 +153,6 @@ impl ResponseStore for FailingStore {
         Err("db offline".into())
     }
 }
-
 #[test]
 fn pluggable_store_errors() {
     let slot = chat_slot(Arc::new(MockGenerator::default()), None);
@@ -174,7 +166,6 @@ fn pluggable_store_errors() {
         assert_eq!(send_json((&slot, &store), m, p, b).0, 500);
     }
 }
-
 /// `--sampling-defaults model` values fill knobs a request leaves out.
 #[test]
 fn model_sampling_fills() {
@@ -233,7 +224,6 @@ fn model_sampling_fills() {
         assert_eq!(heard(&tslot, "/v1/completions", b).starts_thinking, want);
     }
 }
-
 /// Guided JSON closes thinking on unframed-content models.
 #[test]
 fn guided_disables_thinking() {
@@ -278,7 +268,6 @@ fn guided_disables_thinking() {
     let (gs, gp, _, ga) = ask(&glm, chat, g_req);
     assert!(gs == 200 && gp.ends_with("</think>") && !ga.starts_thinking);
 }
-
 /// Unclosed initial thinking obeys stop reason in `/v1/responses`.
 #[test]
 fn responses_unclosed_thinking() {

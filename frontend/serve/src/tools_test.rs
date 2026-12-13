@@ -1,7 +1,6 @@
 use crate::mocks::{MockGenerator, json, loaded_with};
 use serde_json::json;
 use std::sync::Arc;
-
 #[test]
 fn chat_string_tool_args() {
     let cfg = format!(

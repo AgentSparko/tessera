@@ -2,11 +2,9 @@ use crate::decide::{Kind, answer, answers, questions, system, template};
 use crate::mocks::{MockGenerator, MockTokens, json, loaded, refused};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
 fn asked(value: Value) -> Result<Vec<crate::decide::Question>, String> {
     questions(Some(&value)).map_err(|r| r.message)
 }
-
 #[test]
 fn questions_check() {
     let got = asked(json!({
@@ -44,7 +42,6 @@ fn questions_check() {
         assert!(message.contains(want), "{message}");
     }
 }
-
 #[test]
 fn layout_and_slots() {
     let qs = asked(json!({
@@ -67,7 +64,6 @@ fn layout_and_slots() {
     assert_eq!(places[0].at, ids.len() - 1);
     assert_eq!(places[0].ids, [u32::from('A'), u32::from('B')]);
 }
-
 #[test]
 fn shapes_answers() {
     let qs = asked(json!({

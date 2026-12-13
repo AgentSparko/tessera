@@ -7,7 +7,6 @@ use tessera_engine::{Engine, Error, Norm, Recipe, Request, Settings, Sink, SpecS
 use tessera_engine::{testing::host_settings, turns::Turns};
 use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
 use tessera_tasks::{Job, api::Tune};
-
 #[test]
 fn draft_waiting_metrics() {
     struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize);
@@ -47,7 +46,6 @@ fn draft_waiting_metrics() {
     drop(peer);
     assert_eq!(WAITING.get(), 0);
 }
-
 #[test]
 fn mtp_recipe_paged() {
     let (s, mut o) = (
@@ -59,7 +57,6 @@ fn mtp_recipe_paged() {
     o.kv_stores.push("ram:,size=1M".into());
     assert!(d(&o).kept.page().is_some());
 }
-
 #[test]
 fn retune_target_paths() {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));

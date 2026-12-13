@@ -1,6 +1,5 @@
 use super::intake::{Arrival, Feed, Wake};
 use std::sync::mpsc;
-
 #[test]
 fn feed_keeps_order() {
     let (queue, jobs) = mpsc::channel();
@@ -14,7 +13,6 @@ fn feed_keeps_order() {
     drop(queue);
     assert_eq!(feed.pull(false), None);
 }
-
 #[test]
 fn wake_unblocks_feed() {
     let (queue, jobs) = mpsc::channel::<u32>();

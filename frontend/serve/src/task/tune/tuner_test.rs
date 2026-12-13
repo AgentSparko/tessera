@@ -13,7 +13,6 @@ use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_tasks::api::{Generator, Params, Sink};
-
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
     tuned(ReloadMode::Full).0
@@ -155,7 +154,6 @@ fn measure_streams() {
 }
 /// Shows `0` tokens, waits, then ends at `1`.
 struct Delayed(usize, usize);
-
 impl Generator for Delayed {
     fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), tessera_tasks::Error> {
         for id in 0..self.0 as u32 {

@@ -1,5 +1,4 @@
 //! Integration test for `--kv-store` host-RAM and SSD KV caching.
-
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::decoder::stepper;
 use tessera_engine::kv::{Keep, KvConfig, StoreKind, TierSpec};
@@ -10,7 +9,6 @@ use tessera_engine::testing::{
 use tessera_engine::{Batch, Engine, Event, Fair, Norm, Place, Recipe};
 use tessera_models::decoder;
 use tessera_serve::start::Options;
-
 fn open_disk_eng(links: Option<[Sockets; 2]>, recipe: &Recipe) -> Engine {
     let settings = host_settings();
     let g = stepper::<Norm, Swiglu>(&decoder::Config::toy(2, 128));
@@ -26,7 +24,6 @@ fn open_disk_eng(links: Option<[Sockets; 2]>, recipe: &Recipe) -> Engine {
     eng.load(&stored).unwrap();
     eng
 }
-
 #[test]
 fn disk_kv_restores() {
     let mut opts = Options::default();

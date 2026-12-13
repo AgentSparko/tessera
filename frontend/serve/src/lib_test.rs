@@ -19,7 +19,6 @@ use tessera_tasks::api::{Info, Params};
 use tessera_tasks::{Generate, Job, Steer};
 use tessera_testkit::{Noise, weights};
 use tessera_tokenize::hf::Hf;
-
 fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u16> {
     let headers = hdr.into_iter().map(|(a, b)| (a.into(), b.into())).collect();
     let req = crate::http::Request {
@@ -200,12 +199,10 @@ fn warm_rows_buckets() {
 }
 /// A plain batch for a speculative one. Fails once stopped.
 struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);
-
 impl SpecBatch for Plain<'_> {
     fn busy(&self) -> bool {
         self.0.busy()
     }
-
     fn submit(&mut self, request: Request, mut sink: Sink) {
         if self.2 {
             sink(tessera_engine::Event::Done(tessera_engine::Reason::Context));
@@ -213,18 +210,15 @@ impl SpecBatch for Plain<'_> {
         }
         self.0.submit(request, sink);
     }
-
     fn settle(&mut self) -> Result<(), Error> {
         self.0.settle()
     }
-
     fn step(&mut self) -> Result<bool, Error> {
         match self.1.load(Ordering::Acquire) {
             true => Err(Error::Stateful),
             false => self.0.step(),
         }
     }
-
     fn follow(&mut self) -> Result<(), Error> {
         Ok(())
     }
@@ -285,16 +279,13 @@ impl SpecBatch for Answers {
     fn busy(&self) -> bool {
         !self.left.is_empty()
     }
-
     fn submit(&mut self, _: Request, _: Sink) {
         self.left.push(3);
         self.submitted += 1;
     }
-
     fn settle(&mut self) -> Result<(), Error> {
         Ok(())
     }
-
     fn step(&mut self) -> Result<bool, Error> {
         self.steps += 1;
         for left in &mut self.left {
@@ -303,7 +294,6 @@ impl SpecBatch for Answers {
         self.left.retain(|&l| l > 0);
         Ok(true)
     }
-
     fn follow(&mut self) -> Result<(), Error> {
         Ok(())
     }
@@ -404,7 +394,6 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
     (got, refused)
 }
 const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
-
 const INFO: Info = Info {
     name: String::new(),
     context: 32,

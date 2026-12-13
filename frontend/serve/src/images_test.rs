@@ -1,7 +1,6 @@
 use crate::mocks::{MockGenerator, json, loaded, refused};
 use serde_json::json;
 use std::sync::Arc;
-
 #[test]
 fn pictures() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -24,7 +23,6 @@ fn pictures() {
         refused(&slot, "/v1/images/generations", body, field);
     }
 }
-
 #[test]
 fn chat_image_url_parts() {
     let b64 = crate::base64(b"pngdata");

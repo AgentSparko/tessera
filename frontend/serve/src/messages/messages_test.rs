@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
 use tessera_tasks::api::ToolChoice;
-
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -14,7 +13,6 @@ fn tool_parser() -> ResponseParser {
     }}}"#;
     ResponseParser::from_config(cfg).unwrap().unwrap()
 }
-
 #[test]
 fn messages_whole_and_errors() {
     let empty: Slot = Arc::new(OnceLock::new());
@@ -35,7 +33,6 @@ fn messages_whole_and_errors() {
     assert_eq!(json(&slot, "/v1/messages", Some(msg("other", 2))).0, 404);
     assert_eq!(json(&slot, "/v1/messages", Some(msg("m", 0))).0, 400);
 }
-
 #[test]
 fn messages_tools_and_stream() {
     let turns: Vec<Turn> = serde_json::from_value(json!([
@@ -82,7 +79,6 @@ fn messages_tools_and_stream() {
     }
     assert_eq!(mock.took().thinking_budget, Some(512));
 }
-
 #[test]
 fn messages_stream_tool_deltas() {
     let mock = Arc::new(MockGenerator::saying(&[
@@ -117,7 +113,6 @@ fn messages_stream_tool_deltas() {
     let args: Value = serde_json::from_str(&partial).unwrap();
     assert_eq!(args, json!({"body": "alpha beta", "ok": true}));
 }
-
 #[test]
 fn messages_image_blocks() {
     let img = |mt: &str| json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": "AQID"}});
@@ -132,7 +127,6 @@ fn messages_image_blocks() {
     let req = json!({"model": "m", "max_tokens": 2, "messages": [{"role": "user", "content": [img("image/png")]}]});
     assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 400);
 }
-
 #[test]
 fn glm53_vision_messages() {
     use tessera_tasks::api::Finish;
@@ -147,11 +141,8 @@ fn glm53_vision_messages() {
     let (status, whole) = json(&slot, "/v1/messages", Some(img_req.clone()));
     assert_eq!((status, &whole["content"]), (200, &read));
     let (s_status, sse) = stream(&slot, "/v1/messages", img_req.clone());
-    assert!(
-        s_status == 200
-            && sse.contains("\"type\":\"text_delta\"")
-            && !sse.contains("\"type\":\"thinking_delta\"")
-    );
+    assert!(s_status == 200 && sse.contains("\"type\":\"text_delta\""));
+    assert!(!sse.contains("\"type\":\"thinking_delta\""));
     // Explicit thinking=enabled without </think> recovers text on clean stop.
     let mut enabled = img_req;
     enabled["thinking"] = json!({"type": "enabled"});
@@ -161,9 +152,8 @@ fn glm53_vision_messages() {
     let cut = glm53v(&["Reading bottom text..."], Some(Finish::Length));
     let (c_status, c_whole) = json(&cut, "/v1/messages", Some(enabled));
     let thought = json!([{"type": "thinking", "thinking": "Reading bottom text..."}]);
-    assert!(
-        c_status == 200 && c_whole["stop_reason"] == "max_tokens" && c_whole["content"] == thought
-    );
+    let cut_ok = c_status == 200 && c_whole["stop_reason"] == "max_tokens";
+    assert!(cut_ok && c_whole["content"] == thought);
     // Text-only GLM-5.3 still emits thinking + text when </think> is present.
     let text_gen = glm53v(&["plan", "</think>answer"], None);
     let text_req =
@@ -173,7 +163,6 @@ fn glm53_vision_messages() {
         json!([{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "answer"}]);
     assert_eq!((t_status, &t_whole["content"]), (200, &want));
 }
-
 #[test]
 fn messages_default_think_budget() {
     let mock = Arc::new(MockGenerator::saying(&["ok"]));
@@ -192,18 +181,45 @@ fn messages_default_think_budget() {
         assert_eq!(mock.took().thinking_budget, want);
     }
 }
-
+/// A `tool_choice` request body with `tools`.
+fn forced(tc: &Value, tools: Value) -> Value {
+    json!({"model": "m", "max_tokens": 2, "tools": tools, "tool_choice": tc, "messages": [{"role": "user", "content": "hi"}]})
+}
+/// Whole and streamed answers to `tc` with the `go` tool.
+fn run(s: &Slot, tc: &Value) -> ((u16, Value), (u16, String)) {
+    let go = json!([{"name": "go", "input_schema": {"type": "object"}}]);
+    let (p, b) = ("/v1/messages", forced(tc, go));
+    (json(s, p, Some(b.clone())), stream(s, p, b))
+}
+/// An SSE error event, without `n` or `message_stop`.
+fn failed(s: &str, n: &str) -> bool {
+    s.contains("event: error\n") && !s.contains(n) && !s.contains("message_stop")
+}
+/// A streamed `go` tool use.
+fn hit(s: &str) -> bool {
+    s.contains("\"name\":\"go\"") && s.contains("\"tool_use\"")
+}
+/// Checks each reply in `list` against `want`. Tabs split steps.
+fn check_forced(pr: &ResponseParser, guides: bool, tc: &Value, list: &str, want: Option<&Value>) {
+    for raw in list.split('\x1e') {
+        let chunks: Vec<_> = raw.split('\t').collect();
+        let (&last, head) = chunks.split_last().unwrap();
+        let mut steps: Vec<_> = head.iter().map(|s| token(1, s)).collect();
+        steps.push(done(last, usize::from(!last.is_empty())));
+        let s = chat_slot(Arc::new(StepsMock { steps, guides }), Some(pr.clone()));
+        let ((st, got), (ss, sse)) = run(&s, tc);
+        let Some(w) = want else {
+            assert!(st == 500 && failed(&sse, "\"tool_use\"") && !sse.contains("free"));
+            continue;
+        };
+        let c = &got["content"][0];
+        assert!(st == 200 && ss == 200 && got["stop_reason"] == "tool_use" && hit(&sse));
+        assert!(c["name"] == "go" && c["input"] == *w);
+    }
+}
 #[test]
 fn messages_tool_choice() {
     let p = "/v1/messages";
-    let tools = json!([{"name": "go", "input_schema": {"type": "object"}}]);
-    let req = |tc: &Value, ts: Value| json!({"model": "m", "max_tokens": 2, "tools": ts, "tool_choice": tc, "messages": [{"role": "user", "content": "hi"}]});
-    let run = |s: &Slot, tc: &Value| {
-        let b = req(tc, tools.clone());
-        (json(s, p, Some(b.clone())), stream(s, p, b))
-    };
-    let e =
-        |s: &str, n| s.contains("event: error\n") && !s.contains(n) && !s.contains("message_stop");
     let any = json!({"type": "any"});
     let go = json!({"type": "tool", "name": "go"});
     let plain = Arc::new(MockGenerator::saying(&["free text"]));
@@ -212,55 +228,37 @@ fn messages_tool_choice() {
     for (tc, want) in [(&any, rt), (&go, gt)] {
         let ((st, got), (ss, sse)) = run(&pslot, tc);
         assert_eq!((st, plain.took().tool_choice), (500, want));
-        assert!(got["error"]["type"] == "api_error" && ss == 200 && e(&sse, "free text"));
+        assert!(got["error"]["type"] == "api_error" && ss == 200 && failed(&sse, "free text"));
     }
-    assert_eq!(json(&pslot, p, Some(req(&any, json!([])))).0, 400);
+    assert_eq!(json(&pslot, p, Some(forced(&any, json!([])))).0, 400);
     let bad = "<think>p</think><call:other>{}</call>";
     let w = Arc::new(MockGenerator::saying(&[bad]));
     let wslot = loaded_with(&w, true, Some(tool_parser()));
     for tc in [&any, &go] {
         let ((st, _), (_, sse)) = run(&wslot, tc);
-        assert!(st == 500 && e(&sse, "\"tool_use\"") && !sse.contains("thinking_delta"));
+        assert!(st == 500 && failed(&sse, "\"tool_use\"") && !sse.contains("thinking_delta"));
     }
     let jp = ResponseParser::from_config(r#"{"response_template":{"fields":{"tool_calls":{"open_pattern":"<call:(?P<name>\\w+)>","call_prefix":"<call:{name}>","close":"</call>","content":"json","transform":{"type":"function","function":{"name":"{name}","arguments":"{content}"}}}}}}"#).unwrap().unwrap();
     let wp = ResponseParser::from_config(r#"{"response_template":{"fields":{"tool_calls":{"open":"<tool_call>\n","close":"</tool_call>","content":"json"}}}}"#).unwrap().unwrap();
     let (tp, x1, mt) = (tags_parser(false), json!({"x": 1}), json!({}));
-    let hit = |s: &str| s.contains("\"name\":\"go\"") && s.contains("\"tool_use\"");
-    let chk = |pr: &ResponseParser, guides, tc, list: &str, want: Option<&Value>| {
-        for raw in list.split('\x1e') {
-            let chunks: Vec<_> = raw.split('\t').collect();
-            let (&last, head) = chunks.split_last().unwrap();
-            let mut steps: Vec<_> = head.iter().map(|s| token(1, s)).collect();
-            steps.push(done(last, usize::from(!last.is_empty())));
-            let s = chat_slot(Arc::new(StepsMock { steps, guides }), Some(pr.clone()));
-            let ((st, got), (ss, sse)) = run(&s, tc);
-            let Some(w) = want else {
-                assert!(st == 500 && e(&sse, "\"tool_use\"") && !sse.contains("free"));
-                continue;
-            };
-            let c = &got["content"][0];
-            assert!(st == 200 && ss == 200 && got["stop_reason"] == "tool_use" && hit(&sse));
-            assert!(c["name"] == "go" && c["input"] == *w);
-        }
-    };
     let tp_b = "\x1e\n<tool_call>other<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>";
     let wp_b = "{\x1e{}}\tgarbage</tool_call>\x1e{\"x\":\"</tool_call>\"}}</tool_call>\x1e{}}</tool_call><tool_call>\n{\"name\":\"go\",\"arguments\":{\"x\":\"</tool_call>\"}}</tool_call>\x1e{}}</tool_call>\n<tool_call>\nfree text</tool_call>\x1e{}}</tool_call><tool_call>\n{\"arguments\":{\"x\":1},\"name\":\"go\"}</tool\x1e{},\"name\":\"other\",\"arguments\":{\"x\":1}}</tool_call>";
     let wp_o = "{\t}\t}\x1e{}}\t\n</\ttoo\tl";
     let gq = "<tool_call>\n{\"name\": \"go\", \"arguments\": {\"x\":\"</tool_call>\"}}</tool_call>\x1e<tool_call>\nfree</tool_call>\n<tool_call>\n{\"name\":\"go\",\"arguments\":{}}\n</tool_call>";
     let kv = "\n<arg_key>x</arg_key>\t<arg_value>1</arg_value></tool_call>";
     let qim = "{\"x\":\"<|im_end|>\"}}</tool_call>";
-    chk(&tp, false, &go, tp_b, None);
-    chk(&tp, true, &go, "<tool_call>go\nfree text", None);
-    chk(&jp, false, &go, "free text\x1e{\"x\":1}\u{00a0}", None);
-    chk(&wp, false, &go, wp_b, None);
-    chk(&wp, true, &go, gq, None);
-    chk(&tp, false, &go, "</tool_call>", Some(&mt));
-    chk(&tp, false, &go, kv, Some(&x1));
-    chk(&tp, false, &any, "go</tool_call>", Some(&mt));
+    check_forced(&tp, false, &go, tp_b, None);
+    check_forced(&tp, true, &go, "<tool_call>go\nfree text", None);
+    check_forced(&jp, false, &go, "free text\x1e{\"x\":1}\u{00a0}", None);
+    check_forced(&wp, false, &go, wp_b, None);
+    check_forced(&wp, true, &go, gq, None);
+    check_forced(&tp, false, &go, "</tool_call>", Some(&mt));
+    check_forced(&tp, false, &go, kv, Some(&x1));
+    check_forced(&tp, false, &any, "go</tool_call>", Some(&mt));
     let j_o = "{\"x\":1}</call>\x1e{\"x\":1}\u{00a0}\t</call>";
-    chk(&jp, false, &go, j_o, Some(&x1));
-    chk(&wp, false, &go, wp_o, Some(&mt));
-    chk(&wp, false, &go, qim, Some(&json!({"x": "<|im_end|>"})));
+    check_forced(&jp, false, &go, j_o, Some(&x1));
+    check_forced(&wp, false, &go, wp_o, Some(&mt));
+    check_forced(&wp, false, &go, qim, Some(&json!({"x": "<|im_end|>"})));
     let mk2 = |pr, guides, a, b| {
         let steps = vec![token(1, a), done(b, 1)];
         chat_slot(Arc::new(StepsMock { steps, guides }), Some(pr))
@@ -282,12 +280,10 @@ fn messages_tool_choice() {
     let g_cfg = r#"{"response_template":{"fields":{"tool_calls":{"open_pattern":"<\\|tool_call>call:(?P<name>\\w+)","close":"<tool_call|>","content":"json","content_args":{"string_delims":[["<|\"|>","<|\"|>"]],"unquoted_keys":true},"transform":{"type":"function","function":{"name":"{name}","arguments":"{content}"}}}}}}"#;
     let r_cfg = r#"{"response_template":{"fields":{"thinking":{"open_pattern":"<think>(?:\\r?\\n)?","close":"</think>","content":"text"},"tool_calls":{"open":"<tool>","close":"</tool>","content":"json"}}}}"#;
     let ft = json!([{"name": "fetch", "input_schema": {"type": "object"}}]);
-    let fbody = req(&json!({"type": "tool", "name": "fetch"}), ft);
+    let fbody = forced(&json!({"type": "tool", "name": "fetch"}), ft);
     let rf = |s: &Slot| (json(s, p, Some(fbody.clone())), stream(s, p, fbody.clone()));
-    let (d_a, d_b) = (
-        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>fetch",
-        "\n{}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
-    );
+    let d_a = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>fetch";
+    let d_b = "\n{}<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
     let ((st, got), (ss, sse)) = rf(&mk2(cfg(d_cfg), true, d_a, d_b));
     let c = &got["content"][0];
     assert!(st == 200 && ss == 200 && c["name"] == "fetch" && c["input"] == mt);
@@ -298,10 +294,8 @@ fn messages_tool_choice() {
     assert!(st == 200 && ss == 200 && arr.len() == 1);
     assert_eq!(arr[0]["input"], json!({"x": "text <tool_call|> text"}));
     assert!(sse.contains("text <tool_call|> text") && !sse.contains("text_delta"));
-    let (r_a, r_b) = (
-        "<think>\r",
-        "\nplan</think><tool>{\"name\":\"go\",\"arguments\":{}}</tool>",
-    );
+    let r_a = "<think>\r";
+    let r_b = "\nplan</think><tool>{\"name\":\"go\",\"arguments\":{}}</tool>";
     let ((st, got), (ss, sse)) = run(&mk2(cfg(r_cfg), true, r_a, r_b), &go);
     assert!(st == 200 && ss == 200 && got["content"][0]["thinking"] == "plan");
     assert!(sse.contains("\"thinking\":\"plan\"") && !sse.contains("\\r\\nplan"));
@@ -309,7 +303,6 @@ fn messages_tool_choice() {
     assert!(st == 200 && ss == 200 && got["stop_reason"] == "tool_use" && hit(&sse));
     assert!(!sse.contains("thinking_delta"));
     let u_cfg = r#"{"response_template":{"fields":{"tool_calls":{"open":"<t>","close":"</t>","content":"json","content_args":{"unquoted_keys":true}}}}}"#;
-    let body = req(&any, tools.clone());
     let th = std::thread::Builder::new().stack_size(2 << 20);
     let h = th.spawn(move || {
         for (n, ok) in [(123, true), (124, false), (2048, false)] {
@@ -321,12 +314,13 @@ fn messages_tool_choice() {
                 guides: false,
             };
             let s = chat_slot(Arc::new(m), Some(cfg(u_cfg)));
-            let ((st, _), (_, sse)) =
-                (json(&s, p, Some(body.clone())), stream(&s, p, body.clone()));
-            assert!(ok && st == 200 && hit(&sse) || !ok && st == 500 && e(&sse, "\"tool_use\""));
+            let ((st, _), (_, sse)) = run(&s, &any);
+            assert!(
+                ok && st == 200 && hit(&sse) || !ok && st == 500 && failed(&sse, "\"tool_use\"")
+            );
         }
     });
     h.unwrap().join().unwrap();
     let ((st, _), (ss, sse)) = run(&glm53v(&["<tool_call>go\nfree text"], None), &go);
-    assert!(st == 500 && ss == 200 && e(&sse, "\"tool_use\""));
+    assert!(st == 500 && ss == 200 && failed(&sse, "\"tool_use\""));
 }
