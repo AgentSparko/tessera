@@ -284,6 +284,14 @@ fn first_step(model: &Model) -> Value {
         image.generate("a red circle", 1, 0, size).map(|_| "image")
     } else if let Some(embed) = &model.embed {
         embed.embed(&["Hello".into()]).map(|_| "embed")
+    } else if let Some(detect) = &model.detect {
+        let img = tessera_tasks::api::Image {
+            width: 64,
+            height: 64,
+            rgba: vec![114u8; 64 * 64 * 4],
+        };
+        let req = tessera_tasks::api::DetectRequest::new(tessera_tasks::png::encode(&img));
+        detect.detect(&req).map(|_| "detect")
     } else {
         Ok("none")
     };

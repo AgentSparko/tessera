@@ -38,6 +38,21 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
 }
 
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
+crate::endpoint!("POST", "/v1/detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
+
+fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
+    crate::with_model(slot, |m| {
+        let out = tessera_tasks::detect::handle_detect(
+            m,
+            req.header("content-type"),
+            &req.query,
+            &req.body,
+        )
+        .map_err(|e| refuse(e.status, e.message, e.field))?;
+        Ok(crate::full("application/json", out))
+    })
+    .unwrap_or_else(Into::into)
+}
 
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {

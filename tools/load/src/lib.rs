@@ -4,6 +4,7 @@ mod http;
 
 use http::Sample;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 pub const USAGE: &str = "usage: tessera-load [--url <http://host:port>] [--clients <list>] \
 [--requests <n>] [--rounds <n>] [--prompt-words <n>] [--prompt <text>] \
-[--max-tokens <n>] [--warmup <n>]";
+[--max-tokens <n>] [--warmup <n>] [--detect] [--image <path>] [--conf <f>] [--imgsz <n>]";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -24,6 +25,10 @@ pub struct Config {
     pub prompt: Option<String>,
     pub max_tokens: usize,
     pub warmup: usize,
+    pub detect: bool,
+    pub image: Option<PathBuf>,
+    pub conf: Option<f32>,
+    pub imgsz: Option<usize>,
 }
 
 impl Default for Config {
@@ -37,6 +42,10 @@ impl Default for Config {
             prompt: None,
             max_tokens: 40,
             warmup: 1,
+            detect: false,
+            image: None,
+            conf: None,
+            imgsz: None,
         }
     }
 }
@@ -46,6 +55,10 @@ impl Config {
         let mut config = Self::default();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
+            if flag == "--detect" {
+                config.detect = true;
+                continue;
+            }
             let value = args.next()?;
             match flag.as_str() {
                 "--url" => config.url = value,
@@ -62,6 +75,12 @@ impl Config {
                 "--prompt" => config.prompt = Some(value),
                 "--max-tokens" => config.max_tokens = value.parse().ok()?,
                 "--warmup" => config.warmup = value.parse().ok()?,
+                "--image" => {
+                    config.detect = true;
+                    config.image = Some(value.into());
+                }
+                "--conf" => config.conf = Some(value.parse().ok()?),
+                "--imgsz" => config.imgsz = Some(value.parse().ok()?),
                 _ => return None,
             }
         }
@@ -173,13 +192,11 @@ pub fn prompt(words: usize) -> String {
     out
 }
 
-/// Runs `clients` workers: a shared queue, or `rounds` each.
-fn sweep(
-    agent: &ureq::Agent,
-    url: &str,
-    body: &str,
+/// Runs `clients` workers executing `call` in parallel.
+fn sweep_with(
     config: &Config,
     clients: usize,
+    call: impl Fn() -> Result<Sample, Failure> + Sync,
 ) -> Result<Run, Failure> {
     let left = AtomicUsize::new(config.requests.unwrap_or(0));
     let more = |done: usize| match config.requests {
@@ -191,7 +208,7 @@ fn sweep(
     let worker = || -> Result<Vec<Sample>, Failure> {
         let mut samples = Vec::new();
         while more(samples.len()) {
-            samples.push(http::complete(agent, url, body)?);
+            samples.push(call()?);
         }
         Ok(samples)
     };
@@ -213,15 +230,45 @@ fn sweep(
         samples.extend(result?);
     }
     let tokens = samples.iter().map(|s| s.tokens).sum();
+    let rate = if config.detect {
+        samples.len() as f64 / elapsed_s
+    } else {
+        tokens as f64 / elapsed_s
+    };
     Ok(Run {
         clients,
         requests: samples.len(),
         tokens,
         elapsed_s,
-        tokens_per_s: tokens as f64 / elapsed_s,
+        tokens_per_s: rate,
         ttft_ms: Span::samples(samples.iter().map(|s| s.ttft_ms).collect()),
         latency_ms: Span::samples(samples.iter().map(|s| s.latency_ms).collect()),
     })
+}
+
+fn detect_url(base: &str, config: &Config) -> String {
+    let mut url = format!("{base}/v1/detect");
+    let mut sep = '?';
+    if let Some(conf) = config.conf {
+        url.push_str(&format!("{sep}conf={conf}"));
+        sep = '&';
+    }
+    if let Some(imgsz) = config.imgsz {
+        url.push_str(&format!("{sep}imgsz={imgsz}"));
+    }
+    url
+}
+
+fn image_mime(path: Option<&PathBuf>) -> &'static str {
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
 }
 
 /// Checks health, warms up, then sweeps each client count.
@@ -232,6 +279,31 @@ pub fn run(config: &Config) -> Result<Report, Failure> {
         .timeout_write(Duration::from_secs(10))
         .build();
     let url = config.url.trim_end_matches('/');
+    http::health(&agent, url)?;
+    if config.detect {
+        let bytes = match &config.image {
+            Some(path) => std::fs::read(path)?,
+            None => http::FALLBACK_PNG.to_vec(),
+        };
+        let mime = image_mime(config.image.as_ref());
+        let endpoint = detect_url(url, config);
+        for _ in 0..config.warmup {
+            http::detect(&agent, &endpoint, mime, &bytes)?;
+        }
+        let mut runs = Vec::new();
+        for clients in &config.clients {
+            runs.push(sweep_with(config, *clients, || {
+                http::detect(&agent, &endpoint, mime, &bytes)
+            })?);
+        }
+        return Ok(Report {
+            url: config.url.clone(),
+            prompt_words: 0,
+            prompt_chars: bytes.len(),
+            max_tokens: 0,
+            runs,
+        });
+    }
     let prompt = config
         .prompt
         .clone()
@@ -243,13 +315,14 @@ pub fn run(config: &Config) -> Result<Report, Failure> {
         "stream": true,
     })
     .to_string();
-    http::health(&agent, url)?;
     for _ in 0..config.warmup {
         http::complete(&agent, url, &body)?;
     }
     let mut runs = Vec::new();
     for clients in &config.clients {
-        runs.push(sweep(&agent, url, &body, config, *clients)?);
+        runs.push(sweep_with(config, *clients, || {
+            http::complete(&agent, url, &body)
+        })?);
     }
     Ok(Report {
         url: config.url.clone(),

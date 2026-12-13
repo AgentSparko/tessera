@@ -142,6 +142,8 @@ ops! {
     Cast(to: DType) => {}
     /// The mean over this axis. The axis goes away.
     Mean(axis: u32) => { reduces: true }
+    /// The maximum over this axis. The axis goes away.
+    Max(axis: u32) => {}
     /// The sum over this axis, slices weighted by argument two.
     Mix(axis: u32) => { args: 2, reduces: true, pin: Pin::Router }
 }
@@ -199,6 +201,7 @@ impl Op {
             | Op::Row(_)
             | Op::Cast(_)
             | Op::Mean(_)
+            | Op::Max(_)
             | Op::Mix(_)
             | Op::GroupIndex(_)
             | Op::Hca(_) => self.clone(),

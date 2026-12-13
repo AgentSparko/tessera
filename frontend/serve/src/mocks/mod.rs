@@ -78,6 +78,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         diarize: None,
         speech: None,
         stream_asr: None,
+        detect: None,
         strict: true,
         asks: None,
         tune: None,

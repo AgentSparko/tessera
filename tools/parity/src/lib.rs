@@ -9,6 +9,7 @@ mod gpu;
 mod resident;
 mod shard;
 mod step;
+pub mod yolo26;
 
 pub use composite::{fused, fused_mxfp8, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};

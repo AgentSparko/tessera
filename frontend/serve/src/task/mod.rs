@@ -200,9 +200,14 @@ impl<'a> Load<'a> {
 
     /// A seat for this model, sized by its files.
     pub fn seat(&self) -> Seated {
-        let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
-        let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
-        let bytes = sizes.filter(|m| m.is_file()).map(|m| m.len()).sum();
+        let bytes = match std::fs::metadata(&self.options.model) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => {
+                let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
+                let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
+                sizes.filter(|m| m.is_file()).map(|m| m.len()).sum()
+            }
+        };
         (self.turns).seat(&self.info.name, self.options.priority, bytes)
     }
 
@@ -243,6 +248,7 @@ impl<'a> Load<'a> {
             diarize: None,
             speech: None,
             stream_asr: None,
+            detect: None,
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,

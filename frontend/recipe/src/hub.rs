@@ -80,7 +80,7 @@ pub fn fetch(
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let loader = tessera_frontend_settings::read().model_loader;
     if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
-        return crate::loader::snapshot(&loader, (repo, revision), None, manifest, progress);
+        return crate::loader::snapshot(&loader, (repo, revision), None, manifest, None, progress);
     }
     let pinned = match pinned(revision) {
         true => format!("{repo}@{revision}"),
@@ -90,7 +90,7 @@ pub fn fetch(
             pinned
         }
     };
-    snapshot(&pinned, cache, token, progress, None, manifest, files)
+    snapshot(&pinned, cache, token, progress, None, manifest, None, files)
 }
 
 /// Whether `owner/name[@revision]` exists with safetensors files.
@@ -349,7 +349,8 @@ pub(crate) fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
     dense::join(spans, SMALL)
 }
 
-/// `owner/name@commit`, downloaded into `cache` per width or manifest.
+/// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot(
     spec: &str,
     cache: &Path,
@@ -357,6 +358,7 @@ pub(crate) fn snapshot(
     progress: &Progress,
     width: Option<u32>,
     manifest: Option<&str>,
+    file: Option<&str>,
     files: Files,
 ) -> Result<PathBuf, Error> {
     let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
@@ -369,14 +371,20 @@ pub(crate) fn snapshot(
     {
         return Err(Error::Source(spec.into(), "unsafe manifest name"));
     }
+    if let Some(target) = file
+        && (target.is_empty() || !safe_path(target))
+    {
+        return Err(Error::Source(spec.into(), "unsafe weight file path"));
+    }
     let loader = tessera_frontend_settings::read().model_loader;
     if let (Some(loader), Files::Whole) = (loader, files) {
-        return crate::loader::snapshot(&loader, (repo, commit), width, manifest, progress);
+        return crate::loader::snapshot(&loader, (repo, commit), width, manifest, file, progress);
     }
-    let marker = match (manifest, width) {
-        (Some(name), _) => format!(".complete.{name}"),
-        (None, Some(k)) => format!(".complete.k{k}"),
-        (None, None) => ".complete".into(),
+    let marker = match (file, manifest, width) {
+        (Some(target), _, _) => file_marker(target),
+        (None, Some(name), _) => format!(".complete.{name}"),
+        (None, None, Some(k)) => format!(".complete.k{k}"),
+        (None, None, None) => ".complete".into(),
     };
     let dir = cache.join("hf").join(repo).join(commit);
     if dir.join(&marker).is_file() {
@@ -404,32 +412,39 @@ pub(crate) fn snapshot(
         progress,
         whole: None,
     };
-    let index = dir.join("model_index.json");
-    let folders = if names.iter().any(|n| n == "model_index.json") {
-        fetch_file(repo, commit, "model_index.json", &dir, get, None)?;
-        Some(components(&index)?)
+    let (read, mut want) = if let Some(target) = file {
+        (Manifest::default(), wanted_file(&names, target)?)
     } else {
-        None
-    };
-    let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
-    let picked = match (exlr8, manifest) {
-        (false, _) => None,
-        (true, Some(name)) => Some(name),
-        (true, None) => sole_manifest(&names),
-    };
-    let read = match picked {
-        Some(name) => read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?,
-        None => Manifest::default(),
-    };
-    if exlr8 {
-        dense::validate_overrides(&names, read.dense_overrides())
-            .map_err(|e| Error::Http(repo.into(), e))?;
-        dense::validate_ple(&names, read.ple_overrides())
-            .map_err(|e| Error::Http(repo.into(), e))?;
-    }
-    let mut want = match exlr8 {
-        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-        false => wanted(&names, folders.as_deref()),
+        let index = dir.join("model_index.json");
+        let folders = if names.iter().any(|n| n == "model_index.json") {
+            fetch_file(repo, commit, "model_index.json", &dir, get, None)?;
+            Some(components(&index)?)
+        } else {
+            None
+        };
+        let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+        let picked = match (exlr8, manifest) {
+            (false, _) => None,
+            (true, Some(name)) => Some(name),
+            (true, None) => sole_manifest(&names),
+        };
+        let read = match picked {
+            Some(name) => {
+                read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?
+            }
+            None => Manifest::default(),
+        };
+        if exlr8 {
+            dense::validate_overrides(&names, read.dense_overrides())
+                .map_err(|e| Error::Http(repo.into(), e))?;
+            dense::validate_ple(&names, read.ple_overrides())
+                .map_err(|e| Error::Http(repo.into(), e))?;
+        }
+        let want = match exlr8 {
+            true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
+            false => wanted(&names, folders.as_deref()),
+        };
+        (read, want)
     };
     let widths = read.dense();
     if !want.iter().all(|name| safe_path(name)) {
@@ -534,6 +549,34 @@ pub(crate) fn components(index: &Path) -> Result<Vec<String>, Error> {
         }
     }
     Ok(folders)
+}
+
+/// Files to fetch for a single named weight file.
+pub(crate) fn wanted_file<'a>(names: &'a [String], target: &str) -> Result<Vec<&'a str>, Error> {
+    if !names.iter().any(|n| n == target) {
+        return Err(Error::Source(
+            target.into(),
+            "weight file not found in repository",
+        ));
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let root_json = !name.contains('/') && name.ends_with(".json");
+        if name == target || root_json {
+            out.push(name.as_str());
+        }
+    }
+    Ok(out)
+}
+
+/// Marker filename for a single-file repository snapshot.
+fn file_marker(target: &str) -> String {
+    let mut out = String::from(".complete.file-");
+    for c in target.chars() {
+        let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        out.push(if keep { c } else { '_' });
+    }
+    out
 }
 
 /// Files to fetch. With `folders`, root weights stay remote.

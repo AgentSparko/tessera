@@ -1,7 +1,8 @@
 //! The pickle subset `torch.save` writes, read as data.
 
 use crate::Error;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The largest pickle, in bytes.
@@ -57,17 +58,27 @@ impl DType {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Global {
     OrderedDict,
+    Set,
+    Size,
+    Module,
     Tensor,
     Parameter,
     Storage(DType),
 }
 
+fn is_module(module: &str) -> bool {
+    module.starts_with("torch.nn.modules.") || module.starts_with("ultralytics.nn.")
+}
+
 fn global(module: &str, name: &str) -> Result<Global, Error> {
     let found = match (module, name) {
         ("collections", "OrderedDict") => Some(Global::OrderedDict),
+        ("__builtin__" | "builtins", "set") => Some(Global::Set),
+        ("torch", "Size") => Some(Global::Size),
         ("torch._utils", "_rebuild_tensor_v2") => Some(Global::Tensor),
         ("torch._utils", "_rebuild_parameter") => Some(Global::Parameter),
         ("torch", name) => DType::storage(name).map(Global::Storage),
+        (module, _) if is_module(module) => Some(Global::Module),
         _ => None,
     };
     found.ok_or_else(|| refused(format_args!("global {module}.{name}")))
@@ -126,6 +137,7 @@ pub enum Value {
     List(Vec<Value>),
     Tuple(Vec<Value>),
     Dict(Vec<(Value, Value)>),
+    Object(Vec<(Value, Value)>),
     Global(Global),
     Storage(Storage),
     Tensor(View),
@@ -179,14 +191,19 @@ enum Val<'a> {
     List(Vec<Val<'a>>),
     Tuple(Vec<Val<'a>>),
     Dict(Vec<(Val<'a>, Val<'a>)>),
+    Obj(Rc<RefCell<Vec<(Val<'a>, Val<'a>)>>>),
     Global(Global),
     Storage(RawStorage<'a>),
     Tensor(Rc<RawView<'a>>),
 }
 
 impl Val<'_> {
-    fn into_value(self) -> Value {
-        match self {
+    fn into_value(self, seen: &mut HashSet<usize>, budget: &mut u64) -> Result<Value, Error> {
+        *budget = budget.saturating_add(1);
+        if *budget > MAX_COPIED {
+            return Err(bad("output graph is too large"));
+        }
+        Ok(match self {
             Val::None => Value::None,
             Val::Bool(b) => Value::Bool(b),
             Val::Int(n) => Value::Int(n),
@@ -198,17 +215,38 @@ impl Val<'_> {
                     .map(|&v| Value::Int(v as i64))
                     .collect(),
             ),
-            Val::List(xs) => Value::List(xs.into_iter().map(Val::into_value).collect()),
-            Val::Tuple(xs) => Value::Tuple(xs.into_iter().map(Val::into_value).collect()),
+            Val::List(xs) => Value::List(
+                xs.into_iter()
+                    .map(|v| v.into_value(seen, budget))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Val::Tuple(xs) => Value::Tuple(
+                xs.into_iter()
+                    .map(|v| v.into_value(seen, budget))
+                    .collect::<Result<_, _>>()?,
+            ),
             Val::Dict(xs) => Value::Dict(
                 xs.into_iter()
-                    .map(|(k, v)| (k.into_value(), v.into_value()))
-                    .collect(),
+                    .map(|(k, v)| Ok((k.into_value(seen, budget)?, v.into_value(seen, budget)?)))
+                    .collect::<Result<_, Error>>()?,
             ),
+            Val::Obj(cell) => {
+                let ptr = Rc::as_ptr(&cell) as usize;
+                if !seen.insert(ptr) {
+                    return Ok(Value::Object(Vec::new()));
+                }
+                let pairs = cell.borrow().clone();
+                let mut out = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    out.push((k.into_value(seen, budget)?, v.into_value(seen, budget)?));
+                }
+                seen.remove(&ptr);
+                Value::Object(out)
+            }
             Val::Global(g) => Value::Global(g),
             Val::Storage(s) => Value::Storage(s.into_storage()),
             Val::Tensor(v) => Value::Tensor(Rc::unwrap_or_clone(v).into_view()),
-        }
+        })
     }
 }
 
@@ -542,6 +580,13 @@ impl<'a> Machine<'a> {
         };
         let out = match g {
             Global::OrderedDict if args.is_empty() => Val::Dict(Vec::new()),
+            Global::Set if args.len() <= 1 => Val::List(Vec::new()),
+            Global::Size if args.len() <= 1 => match args.first() {
+                Some(Val::List(xs) | Val::Tuple(xs)) => Val::Tuple(xs.clone()),
+                Some(v @ Val::Dims(..)) => v.clone(),
+                None => Val::Tuple(Vec::new()),
+                _ => return Err(refused("Size with these arguments")),
+            },
             Global::Tensor if (6..=7).contains(&args.len()) => {
                 Val::Tensor(Rc::new(rebuild(&args[0], &args[1], &args[2], &args[3])?))
             }
@@ -582,6 +627,15 @@ impl<'a> Machine<'a> {
         let n = self.stack.len() - mark;
         let out = match g {
             Global::OrderedDict if n == 0 => Val::Dict(Vec::new()),
+            Global::Set if n <= 1 => Val::List(Vec::new()),
+            Global::Size if n <= 1 => match n {
+                0 => Val::Tuple(Vec::new()),
+                _ => match std::mem::replace(&mut self.stack[mark].v, Val::None) {
+                    Val::List(xs) | Val::Tuple(xs) => Val::Tuple(xs),
+                    v @ Val::Dims(..) => v,
+                    _ => return Err(refused("Size with these arguments")),
+                },
+            },
             Global::Tensor if (6..=7).contains(&n) => Val::Tensor(Rc::new(rebuild(
                 &self.stack[mark].v,
                 &self.stack[mark + 1].v,
@@ -650,7 +704,9 @@ impl<'a> Machine<'a> {
                     return Err(bad("trailing bytes after stop"));
                 }
                 self.memo.clear();
-                return Ok(Some(top.v.into_value()));
+                let mut seen = HashSet::new();
+                let mut budget = 0;
+                return Ok(Some(top.v.into_value(&mut seen, &mut budget)?));
             }
             b'(' => {
                 if self.marks.len() as u32 >= MAX_DEPTH {
@@ -749,10 +805,31 @@ impl<'a> Machine<'a> {
             }
             b'R' => self.reduce()?,
             b'Q' => self.persistent()?,
+            0x81 => {
+                let (args, cls) = (self.pop()?, self.pop()?);
+                if !matches!(args.v, Val::Tuple(_) | Val::Dims(..)) {
+                    return Err(refused("NEWOBJ with non-tuple args"));
+                }
+                if !matches!(cls.v, Val::Global(Global::Module)) {
+                    return Err(refused("NEWOBJ on this global"));
+                }
+                self.push(Val::Obj(Rc::new(RefCell::new(Vec::new()))));
+            }
             b'b' => {
-                self.pop()?;
-                if !matches!(self.top()?.v, Val::Dict(_)) {
-                    return Err(refused("BUILD on an object"));
+                let state = self.pop()?;
+                match (&self.top()?.v, state.v) {
+                    (Val::Dict(_), _) | (Val::Obj(_), Val::None) => {}
+                    (Val::Obj(cell), Val::Dict(pairs)) => cell.borrow_mut().extend(pairs),
+                    (Val::Obj(cell), Val::Tuple(items)) if items.len() == 2 => {
+                        let mut dst = cell.borrow_mut();
+                        for part in items {
+                            if let Val::Dict(xs) = part {
+                                dst.extend(xs);
+                            }
+                        }
+                    }
+                    (Val::Obj(_), _) => return Err(refused("BUILD state on an object")),
+                    _ => return Err(refused("BUILD on an object")),
                 }
             }
             op => return Err(refused(format_args!("opcode {op:#04x}"))),

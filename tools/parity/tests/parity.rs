@@ -30,3 +30,4 @@ mod qwen4_moe;
 mod silero_vad;
 mod smollm2;
 mod tagger;
+mod yolo26;

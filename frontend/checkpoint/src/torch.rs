@@ -17,10 +17,143 @@ pub struct Torch {
     size: u64,
     views: BTreeMap<String, (View, Entry)>,
     scalars: BTreeMap<String, f64>,
+    strings: BTreeMap<String, String>,
+    labels: BTreeMap<usize, String>,
+}
+
+/// Extracted tensors and metadata from a parsed pickle root.
+#[derive(Default)]
+struct Extracted {
+    tensors: BTreeMap<String, View>,
+    scalars: BTreeMap<String, f64>,
+    strings: BTreeMap<String, String>,
+    labels: BTreeMap<usize, String>,
 }
 
 fn bad(what: impl std::fmt::Display) -> Error {
     Error::Format(format!("torch: {what}"))
+}
+
+fn join_path(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.into()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
+/// Extracts class index labels from a `names` dict or list.
+fn read_labels(v: Value, labels: &mut BTreeMap<usize, String>) {
+    match v {
+        Value::Dict(pairs) => {
+            for (k, val) in pairs {
+                let id = match k {
+                    Value::Int(n) if n >= 0 => Some(n as usize),
+                    Value::Str(s) => s.parse().ok(),
+                    _ => None,
+                };
+                if let (Some(i), Value::Str(label)) = (id, val) {
+                    labels.insert(i, label);
+                }
+            }
+        }
+        Value::List(items) => {
+            for (i, val) in items.into_iter().enumerate() {
+                if let Value::Str(label) = val {
+                    labels.insert(i, label);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Records a scalar or string metadata leaf under `path`.
+fn put_meta(path: String, v: Value, out: &mut Extracted) {
+    let val = match v {
+        Value::Float(x) => x,
+        Value::Int(n) => n as f64,
+        Value::Bool(b) => f64::from(b),
+        Value::Str(s) => {
+            out.strings.insert(path, s);
+            return;
+        }
+        _ => return,
+    };
+    out.scalars.insert(path, val);
+}
+
+/// Extracts scalar and string metadata from a nested config dict.
+fn read_meta(prefix: &str, v: Value, out: &mut Extracted) {
+    match v {
+        Value::Dict(pairs) => {
+            for (k, val) in pairs {
+                if let Value::Str(k) = k {
+                    read_meta(&join_path(prefix, &k), val, out);
+                }
+            }
+        }
+        other if !prefix.is_empty() => put_meta(prefix.into(), other, out),
+        _ => {}
+    }
+}
+
+/// Walks a pickled `nn.Module` tree into dotted parameter names.
+fn walk_module(prefix: &str, v: Value, out: &mut Extracted) {
+    let Value::Object(pairs) = v else { return };
+    for (k, val) in pairs {
+        let Value::Str(key) = k else { continue };
+        match (key.as_str(), val) {
+            ("_parameters" | "_buffers", Value::Dict(items)) => {
+                for (pk, pv) in items {
+                    if let (Value::Str(name), Value::Tensor(view)) = (pk, pv) {
+                        out.tensors.insert(join_path(prefix, &name), view);
+                    }
+                }
+            }
+            ("_modules", Value::Dict(mods)) => {
+                for (mk, mv) in mods {
+                    if let Value::Str(name) = mk {
+                        walk_module(&join_path(prefix, &name), mv, out);
+                    }
+                }
+            }
+            ("names", v) if out.labels.is_empty() => read_labels(v, &mut out.labels),
+            ("yaml", v) => read_meta("yaml", v, out),
+            (other, v) if !other.starts_with('_') => put_meta(join_path(prefix, other), v, out),
+            _ => {}
+        }
+    }
+}
+
+/// Extracts either an `nn.Module` checkpoint or a plain state dict.
+fn extract(root: Value) -> Extracted {
+    let mut out = Extracted::default();
+    match root {
+        obj @ Value::Object(_) => walk_module("", obj, &mut out),
+        Value::Dict(pairs)
+            if pairs.iter().any(|(k, v)| {
+                matches!(k, Value::Str(s) if s == "ema" || s == "model")
+                    && matches!(v, Value::Object(_))
+            }) =>
+        {
+            let (mut ema, mut model) = (None, None);
+            for (k, v) in pairs {
+                let Value::Str(key) = k else { continue };
+                match key.as_str() {
+                    "ema" if matches!(v, Value::Object(_)) => ema = Some(v),
+                    "model" if matches!(v, Value::Object(_)) => model = Some(v),
+                    "version" | "date" => put_meta(key, v, &mut out),
+                    _ => {}
+                }
+            }
+            if let Some(chosen) = ema.or(model) {
+                walk_module("", chosen, &mut out);
+            }
+        }
+        other => flatten("", other, &mut out.tensors, &mut out.scalars),
+    }
+    out
 }
 
 /// Tensors and numeric scalars under `name` in nested dicts.
@@ -217,11 +350,9 @@ impl Torch {
             return Err(bad("big-endian storages are unsupported"));
         }
         let pkl = read("data.pkl", MAX_PICKLE)?.expect("found above");
-        let mut found = BTreeMap::new();
-        let mut scalars = BTreeMap::new();
-        flatten("", pickle::parse(&pkl)?, &mut found, &mut scalars);
+        let extracted = extract(pickle::parse(&pkl)?);
         let mut views = BTreeMap::new();
-        for (name, view) in found {
+        for (name, view) in extracted.tensors {
             let s = &view.storage;
             let entry = entries.get(&format!("{root}/data/{}", s.key));
             let entry = *entry.ok_or_else(|| bad(format_args!("no storage {}", s.key)))?;
@@ -236,7 +367,9 @@ impl Torch {
             file,
             size,
             views,
-            scalars,
+            scalars: extracted.scalars,
+            strings: extracted.strings,
+            labels: extracted.labels,
         })
     }
 
@@ -292,6 +425,16 @@ impl Torch {
     /// Numeric scalar stored at dotted `name`, if any.
     pub fn scalar(&self, name: &str) -> Option<f64> {
         self.scalars.get(name).copied()
+    }
+
+    /// String metadata stored at dotted `name`, if any.
+    pub fn string(&self, name: &str) -> Option<&str> {
+        self.strings.get(name).map(String::as_str)
+    }
+
+    /// Class labels mapped by index, if present.
+    pub fn labels(&self) -> &BTreeMap<usize, String> {
+        &self.labels
     }
 
     /// A tensor's values in row-major order, widened to f32.

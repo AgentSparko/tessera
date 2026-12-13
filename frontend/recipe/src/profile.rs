@@ -167,6 +167,8 @@ pub struct WeightsOverride {
     #[serde(default)]
     pub hf: Option<String>,
     #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
     pub extra: BTreeMap<String, String>,
     #[serde(default)]
     pub width: Option<u32>,
@@ -467,6 +469,9 @@ fn merge_weights(base: &mut Weights, over: &WeightsOverride) {
             base.path = None;
         }
     }
+    if over.file.is_some() {
+        base.file = over.file.clone();
+    }
     if over.width.is_some() {
         base.width = over.width;
     }
@@ -549,6 +554,9 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
     }
     if let Some(hf) = &recipe.weights.hf {
         weights.insert("hf".into(), toml::Value::String(hf.clone()));
+    }
+    if let Some(file) = &recipe.weights.file {
+        weights.insert("file".into(), toml::Value::String(file.clone()));
     }
     if let Some(width) = recipe.weights.width {
         weights.insert("width".into(), toml::Value::Integer(width as i64));

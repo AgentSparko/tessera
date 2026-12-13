@@ -499,6 +499,23 @@ pub(crate) fn mean(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
     collapse(axis, x)
 }
 
+/// `x` without `axis`, taking the maximum over whole values.
+pub(crate) fn max_axis(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
+    need(
+        x.placement != Placement::Partial
+            && !matches!(
+                x.placement,
+                Placement::GroupEp {
+                    kind: EpPart::Partial,
+                    ..
+                }
+            ),
+        ErrorKind::Placement,
+        || "a max reduction cannot read partial sums".into(),
+    )?;
+    collapse(axis, x)
+}
+
 /// Drops `axis` from `x`, turning routed slices into partial sums.
 fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
     need(x.dtype.is_float(), ErrorKind::DType, || {

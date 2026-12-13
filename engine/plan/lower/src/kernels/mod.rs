@@ -5,6 +5,7 @@ use crate::Kernel;
 mod collective;
 mod join;
 mod map;
+mod reduce_max;
 mod scatter;
 mod stage;
 mod widen;

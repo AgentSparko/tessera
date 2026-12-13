@@ -270,9 +270,9 @@ fn parse_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
 
 /// One named field from a multipart form body.
 pub(crate) struct FormPart<'a> {
-    pub name: &'a str,
-    pub filename: Option<&'a str>,
-    pub data: &'a [u8],
+    pub(crate) name: &'a str,
+    pub(crate) filename: Option<&'a str>,
+    pub(crate) data: &'a [u8],
 }
 
 /// Lowercase file extension extracted from an upload filename.

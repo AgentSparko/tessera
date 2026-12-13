@@ -275,6 +275,8 @@ impl Platform {
         let mut host = Self {
             backend: Self::HOST.into(),
             arch: "cpu".into(),
+            name: "CPU".into(),
+            integrated: true,
             memory: host_memory(),
             ..Self::assumed(limits)
         };

@@ -1,6 +1,6 @@
 use crate::hub::{
     Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, refused, safe_path,
-    small_spans, sole_manifest, wanted,
+    small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -59,6 +59,12 @@ fn plain_repo() {
     );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
     assert_eq!(wanted(&pt_only, None), ["config.json", "model.pt"]);
+    let multi_pt = owned(&["config.json", "yolo26n.pt", "yolo26m.pt", "sub/other.json"]);
+    assert_eq!(
+        wanted_file(&multi_pt, "yolo26n.pt").unwrap(),
+        ["config.json", "yolo26n.pt"]
+    );
+    assert!(wanted_file(&multi_pt, "missing.pt").is_err());
     assert!(has_weights(&["config.json", "model.pt"]));
     assert!(!has_weights(&["config.json", "README.md"]));
     assert!(safe_path("vae/config.json"));
