@@ -374,6 +374,7 @@ kernel void intel_dwconv(
     global const uint *ids,
     global const uchar *w,
     global const uchar *bias,
+    global const uchar *resid,
     global uchar *out,
     uint total,
     uint pixels,
@@ -422,6 +423,9 @@ kernel void intel_dwconv(
     }
     if ((flags & 512u) != 0u) {
         acc = acc / (1.0f + exp(-acc));
+    }
+    if ((flags & 1024u) != 0u) {
+        acc += dw_read(resid, (ulong)idx, (flags >> 11u) & 3u);
     }
     dw_write(out, (ulong)idx, yf, acc);
 }

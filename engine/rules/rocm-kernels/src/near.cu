@@ -338,6 +338,7 @@ TESSERA_FN void near_run(const u8* __restrict__ x, const u16* __restrict__ w,
     } else {
         u32 steps = (k + 31u) >> 5u;
         bool cin4 = (cin & 3u) == 0u;
+        bool cin3 = (cin == 3u && k < 16384u);
         bool k8 = (k & 7u) == 0u;
         for (u32 si = 0u; si < steps; si++) {
             u32 kb = si << 5u, kk0 = kb + tc;
@@ -362,7 +363,8 @@ TESSERA_FN void near_run(const u8* __restrict__ x, const u16* __restrict__ w,
                         for (u32 j = 0u; j < 4u; j++) {
                             u32 kk = kk0 + j;
                             if (kk < k) {
-                                u32 tap = kk / cin, ch = kk - tap * cin;
+                                u32 tap = cin3 ? ((kk * 0x5556u) >> 16u) : (kk / cin);
+                                u32 ch = kk - tap * cin;
                                 u32 id = ids[id_off[s] + tap];
                                 if (id < in_pixels) {
                                     const u8* base = (pre_pixels > 0u && id < pre_pixels) ? pre : x;

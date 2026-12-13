@@ -3,12 +3,13 @@
 use crate::simd::WIDE;
 use std::arch::aarch64::*;
 
-/// Rows of `w` as `[depth][WIDE]`, four at a time.
-pub(crate) fn pack(w: &[&[f32]; WIDE], packed: &mut [f32]) {
+/// Rows of `w` as `[depth][WIDE]`, up to `cols` columns.
+pub(crate) fn pack_cols(w: &[&[f32]; WIDE], packed: &mut [f32], cols: usize) {
     let len = w[0].len();
     assert!(w.iter().all(|r| r.len() == len) && packed.len() >= len * WIDE);
     let whole = len / 4 * 4;
-    for group in 0..WIDE / 4 {
+    let groups = cols.min(WIDE).div_ceil(4);
+    for group in 0..groups {
         let rows = &w[group * 4..group * 4 + 4];
         let at = |kk: usize| kk * WIDE + group * 4;
         for kk in (0..whole).step_by(4) {
@@ -52,26 +53,37 @@ pub(crate) fn pack(w: &[&[f32]; WIDE], packed: &mut [f32]) {
     }
 }
 
+/// Rows of `w` as `[depth][WIDE]`, four at a time.
+pub(crate) fn pack(w: &[&[f32]; WIDE], packed: &mut [f32]) {
+    pack_cols(w, packed, WIDE);
+}
+
 /// Vectors per row in one pass (16 columns).
 const V: usize = 4;
 const PASS: usize = V * 4;
 /// Rows held simultaneously in 24 NEON accumulator registers.
 const GROUP: usize = 6;
+/// Rows held for narrow 8-column pass (20 registers).
+const NARROW_GROUP: usize = 10;
 
-/// `R` rows of `x` times packed `w` from `col`.
-fn rows<const R: usize>(x: [&[f32]; R], packed: &[f32], (col, acc): (usize, &mut [[f32; WIDE]])) {
+/// `R` rows of `x` times `NV` vectors of packed `w`.
+fn rows_v<const R: usize, const NV: usize>(
+    x: [&[f32]; R],
+    packed: &[f32],
+    (col, acc): (usize, &mut [[f32; WIDE]]),
+) {
     let k = packed.len() / WIDE;
-    // SAFETY: `panel` checks `x`, `packed`, and `acc` lengths.
+    // SAFETY: `panel_cols` checks `x`, `packed`, and `acc` lengths.
     unsafe {
         let z = vdupq_n_f32(0.0);
-        let mut held = [[z; V]; R];
+        let mut held = [[z; NV]; R];
         for (r, h) in held.iter_mut().enumerate() {
             let p = acc[r].as_ptr().add(col);
             for (v, slot) in h.iter_mut().enumerate() {
                 *slot = vld1q_f32(p.add(v * 4));
             }
         }
-        let mut wv = [z; V];
+        let mut wv = [z; NV];
         for kk in 0..k {
             let p = packed.as_ptr().add(kk * WIDE + col);
             for (v, slot) in wv.iter_mut().enumerate() {
@@ -93,24 +105,49 @@ fn rows<const R: usize>(x: [&[f32]; R], packed: &[f32], (col, acc): (usize, &mut
     }
 }
 
-/// Every row of `x` times packed `w`, six at once.
-pub(crate) fn panel(x: &[&[f32]], packed: &[f32], acc: &mut [[f32; WIDE]]) {
+/// Every row of `x` times packed `w` for `cols`.
+pub(crate) fn panel_cols(x: &[&[f32]], packed: &[f32], acc: &mut [[f32; WIDE]], cols: usize) {
     let k = packed.len() / WIDE;
+    let cols = cols.min(WIDE);
     assert!(x.iter().all(|r| r.len() == k), "rows of one length");
     assert_eq!(acc.len(), x.len(), "a sum row per row");
-    for (col, first) in (0..WIDE)
+    if cols <= 8 {
+        for first in (0..x.len()).step_by(NARROW_GROUP) {
+            let row = |r: usize| x[first + r];
+            let dst = (0, &mut acc[first..]);
+            match (x.len() - first).min(NARROW_GROUP) {
+                1 => rows_v::<1, 2>(std::array::from_fn(row), packed, dst),
+                2 => rows_v::<2, 2>(std::array::from_fn(row), packed, dst),
+                3 => rows_v::<3, 2>(std::array::from_fn(row), packed, dst),
+                4 => rows_v::<4, 2>(std::array::from_fn(row), packed, dst),
+                5 => rows_v::<5, 2>(std::array::from_fn(row), packed, dst),
+                6 => rows_v::<6, 2>(std::array::from_fn(row), packed, dst),
+                7 => rows_v::<7, 2>(std::array::from_fn(row), packed, dst),
+                8 => rows_v::<8, 2>(std::array::from_fn(row), packed, dst),
+                9 => rows_v::<9, 2>(std::array::from_fn(row), packed, dst),
+                _ => rows_v::<10, 2>(std::array::from_fn(row), packed, dst),
+            }
+        }
+        return;
+    }
+    for (col, first) in (0..cols)
         .step_by(PASS)
         .flat_map(|c| (0..x.len()).step_by(GROUP).map(move |f| (c, f)))
     {
         let row = |r: usize| x[first + r];
         let acc = (col, &mut acc[first..]);
         match (x.len() - first).min(GROUP) {
-            1 => rows::<1>(std::array::from_fn(row), packed, acc),
-            2 => rows::<2>(std::array::from_fn(row), packed, acc),
-            3 => rows::<3>(std::array::from_fn(row), packed, acc),
-            4 => rows::<4>(std::array::from_fn(row), packed, acc),
-            5 => rows::<5>(std::array::from_fn(row), packed, acc),
-            _ => rows::<6>(std::array::from_fn(row), packed, acc),
+            1 => rows_v::<1, V>(std::array::from_fn(row), packed, acc),
+            2 => rows_v::<2, V>(std::array::from_fn(row), packed, acc),
+            3 => rows_v::<3, V>(std::array::from_fn(row), packed, acc),
+            4 => rows_v::<4, V>(std::array::from_fn(row), packed, acc),
+            5 => rows_v::<5, V>(std::array::from_fn(row), packed, acc),
+            _ => rows_v::<6, V>(std::array::from_fn(row), packed, acc),
         }
     }
+}
+
+/// Every row of `x` times packed `w`, six at once.
+pub(crate) fn panel(x: &[&[f32]], packed: &[f32], acc: &mut [[f32; WIDE]]) {
+    panel_cols(x, packed, acc, WIDE);
 }

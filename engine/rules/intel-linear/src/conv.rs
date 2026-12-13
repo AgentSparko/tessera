@@ -35,7 +35,7 @@ fn propose_intel_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     sizes = [self.0.batch * self.0.pixels, self.0.channels, self.0.taps],
     work = self.0.total() * self.0.taps,
     accepts = self.0.accepts(input, form),
-    emits = form.name() == self.0.forms[3].name(),
+    emits = form.name() == self.0.out_form().name(),
     needs = Needs {
         lanes: 0,
         group_threads: DW_THREADS,

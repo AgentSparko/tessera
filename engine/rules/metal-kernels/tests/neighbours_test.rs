@@ -402,4 +402,177 @@ fn metal_yolo_parity() {
     let got = runner.run(&[x.view(), x.view()]).unwrap().pop().unwrap();
     let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
     assert!(diff < 5e-2, "half IO near diff={diff:.5}");
+
+    // Split-K small grid and 64x64 large tile parity.
+    for (pixels, width, want_entry, want_reduce) in [
+        (400u64, 64u64, "near32x32_f16", true),
+        (3200, 128, "near64x64_f16", false),
+    ] {
+        let g = build_near(1, pixels, 0, width, 9, NearEpi::BiasSilu);
+        let pins = Pins::default().pin("w", F16_FORM);
+        let dev = Device::guess(&settings).pinned(pins);
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "near_metal_f16")
+            .unwrap_or_else(|| {
+                let ex = tessera_lower::explain(&g, 0, &[(Rows, 1)], &dev).unwrap();
+                panic!("missing near_metal_f16: {names:?}\n{ex:#?}");
+            });
+        let Source::Fixed { entry, .. } = step.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        assert_eq!(entry, want_entry, "pixels={pixels} width={width}");
+        assert_eq!(
+            names.contains(&"near_metal_reduce"),
+            want_reduce,
+            "pixels={pixels} width={width} names={names:?}"
+        );
+        let (p, w) = (pixels as usize, width as usize);
+        let wp = F16_FORM.pack(&draw_vec(&mut noise, w * 9 * w));
+        let bias = draw_vec(&mut noise, w);
+        let weights = vec![
+            causal_near_ids(p, 0, 9),
+            Tensor::f32(vec![w, 9 * w], F16_FORM.unpack_all(&wp)),
+            Tensor::f32(vec![w], bias),
+        ];
+        let mut runner = open(plan, &settings).unwrap();
+        runner.load(0, weights[0].view()).unwrap();
+        runner
+            .load_weight(1, &Weight::Packed(F16_FORM, wp))
+            .unwrap();
+        runner.load(2, weights[2].view()).unwrap();
+        let x = Tensor::f32(vec![1, p, w], draw_vec(&mut noise, p * w));
+        let want = run(&g, &weights, 0, &[x.clone(), x.clone()])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let got = runner.run(&[x.view(), x.view()]).unwrap().pop().unwrap();
+        let d = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+        assert!(d < 5e-2, "{want_entry} p={p} w={w} diff={d:.5}");
+    }
+
+    // Stem cin=3, cout=16, taps=9 parity on specialized 1-step path.
+    {
+        use tessera_graph::{DimExpr, Entry, EntryKind, Output, Role, Select, View, Weight as Gw};
+        let f = |d: &[DimExpr]| TensorType::new(d.to_vec(), DType::F32);
+        let mut g = Graph::new(vec![Dim::bounded(Rows, 2)]);
+        let [r, p, t, ci, co]: [DimExpr; 5] = [
+            Rows.into(),
+            64u64.into(),
+            9u64.into(),
+            3u64.into(),
+            16u64.into(),
+        ];
+        let xt = f(&[r.clone(), p.clone(), ci.clone()]);
+        let it = TensorType::new(vec![p.clone(), t.clone()], DType::U32);
+        let wt = f(&[co.clone(), 27u64.into()]);
+        let bt = f(std::slice::from_ref(&co));
+        g.weights.push(Gw {
+            path: vec![PathSeg::Field("w".into())],
+            ty: wt.clone(),
+        });
+        g.weights.push(Gw {
+            path: vec![PathSeg::Field("b".into())],
+            ty: bt.clone(),
+        });
+        let xi = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], xt.clone());
+        let idn = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], it.clone());
+        let wn = push_node(&mut g, Op::Weight(0), vec![], wt);
+        let bn = push_node(&mut g, Op::Weight(1), vec![], bt);
+        let p1 = push_node(
+            &mut g,
+            Op::View(View::Permute(vec![1, 0, 2])),
+            vec![xi],
+            f(&[p.clone(), r.clone(), ci.clone()]),
+        );
+        let ga = push_node(
+            &mut g,
+            Op::Select(Select::Gather),
+            vec![p1, idn],
+            f(&[p.clone(), t.clone(), r.clone(), ci.clone()]),
+        );
+        let p2 = push_node(
+            &mut g,
+            Op::View(View::Permute(vec![2, 0, 1, 3])),
+            vec![ga],
+            f(&[r.clone(), p.clone(), t, ci]),
+        );
+        let fl = push_node(
+            &mut g,
+            Op::View(View::Reshape(
+                vec![r.clone(), p.clone(), 27u64.into()].into(),
+            )),
+            vec![p2],
+            f(&[r.clone(), p.clone(), 27u64.into()]),
+        );
+        let ot = f(&[r, p, co]);
+        let mm = push_node(&mut g, Op::Matmul, vec![fl, wn], ot.clone());
+        let ad = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Add])),
+            vec![mm, bn],
+            ot.clone(),
+        );
+        let out = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+            vec![ad],
+            ot,
+        );
+        let (p0, p1) = (
+            Port {
+                role: Role::Logits,
+                ty: xt,
+            },
+            Port {
+                role: Role::Tokens,
+                ty: it,
+            },
+        );
+        g.entries.push(Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![p0, p1],
+            outputs: vec![Output {
+                role: Role::Logits,
+                node: out,
+            }],
+        });
+        let pins = Pins::default().pin("w", F16_FORM);
+        let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings).pinned(pins)).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(names.contains(&"near_metal_f16"), "stem names={names:?}");
+        assert!(!names.contains(&"map"), "stem unfused: {names:?}");
+        let wp = F16_FORM.pack(&draw_vec(&mut noise, 16 * 27));
+        let bias = draw_vec(&mut noise, 16);
+        let ws = vec![
+            Tensor::f32(vec![16, 27], F16_FORM.unpack_all(&wp)),
+            Tensor::f32(vec![16], bias),
+        ];
+        let x = Tensor::f32(vec![1, 64, 3], draw_vec(&mut noise, 64 * 3));
+        let id_v: Vec<u32> = (0..64 * 9)
+            .map(|i| {
+                if i % 11 == 0 {
+                    u32::MAX
+                } else {
+                    (i % 64) as u32
+                }
+            })
+            .collect();
+        let ids = Tensor::u32(vec![64, 9], id_v);
+        let want = run(&g, &ws, 0, &[x.clone(), ids.clone()])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        runner
+            .load_weight(0, &Weight::Packed(F16_FORM, wp))
+            .unwrap();
+        runner.load(1, ws[1].view()).unwrap();
+        let got = runner.run(&[x.view(), ids.view()]).unwrap().pop().unwrap();
+        let d = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+        assert!(d < 5e-2, "stem cin=3 diff={d:.5}");
+    }
 }

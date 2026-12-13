@@ -923,6 +923,10 @@ impl Lowerer<'_, '_> {
             }
             Intrinsic::NearDots => self.emit_near_dots(args, t)?,
             Intrinsic::DwConv => self.emit_dw_conv(args, t)?,
+            Intrinsic::SoftmaxRows => self.emit_softmax_rows(args, t)?,
+            Intrinsic::BatchedDots => self.emit_batched_dots(args, t)?,
+            Intrinsic::CopyJoin => self.emit_copy_join(args, t)?,
+            Intrinsic::CopyStrided => self.emit_copy_strided(args, t)?,
             Intrinsic::F16 | Intrinsic::E4M3 | Intrinsic::E2M1 => {
                 let v = self.u32s(args, t)?;
                 let f = match i {

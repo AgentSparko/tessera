@@ -1,8 +1,11 @@
-//! CPU kernels for matmuls: short bodies over `dot`.
+//! CPU kernels for matmuls, convs, softmax, and views.
 
+mod batched;
 mod dense;
 #[cfg(test)]
 mod dense_test;
 mod dwconv;
 mod near;
 mod norm;
+mod softmax;
+mod view;

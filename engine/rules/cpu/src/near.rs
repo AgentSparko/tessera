@@ -115,7 +115,7 @@ fn near_launches(k: &CpuNear, step: &Step) -> Vec<Launch> {
     let max_stripes = k.m.div_ceil(64).max(1);
     let stripes = TARGET_TASKS.div_ceil(blocks).clamp(1, max_stripes);
     let strip = k.m.div_ceil(stripes);
-    let taps_flags = ((k.taps as u32) << 4) | (k.flags & 15);
+    let taps_flags = ((k.taps as u32) << 5) | (k.flags & 31);
     let args = vec![
         step.read(0),
         pick(has_ids, 1),
@@ -182,7 +182,7 @@ fn match_base(tree: &Tree, mat: T) -> Option<ConvBase> {
             || u32::try_from(near.pixels).is_err()
             || u32::try_from(near.in_pixels).is_err()
             || u32::try_from(near.cin).is_err()
-            || near.taps > (u32::MAX as usize >> 4)
+            || near.taps > (u32::MAX as usize >> 5)
         {
             return None;
         }
@@ -250,18 +250,25 @@ fn match_bias(tree: &Tree, at: T) -> Option<(ConvBase, Option<T>)> {
     None
 }
 
-fn match_silu(tree: &Tree, at: T) -> Option<(ConvBase, Option<T>, bool)> {
+fn match_act(tree: &Tree, at: T) -> Option<(ConvBase, Option<T>, u32)> {
     let node = tree.node(at);
-    if node.term == Term::Stage(Stage::Act(Act::Silu)) && node.form.name() == "f32" {
-        let arg = *node.args.first()?;
-        if !tree.root(arg)
-            && let Some((base, bias)) = match_bias(tree, arg)
-        {
-            return Some((base, bias, true));
+    if node.form.name() == "f32" {
+        let act_bit = match node.term {
+            Term::Stage(Stage::Act(Act::Silu)) => 2u32,
+            Term::Stage(Stage::Act(Act::Sigmoid)) => 16u32,
+            _ => 0u32,
+        };
+        if act_bit != 0 {
+            let arg = *node.args.first()?;
+            if !tree.root(arg)
+                && let Some((base, bias)) = match_bias(tree, arg)
+            {
+                return Some((base, bias, act_bit));
+            }
         }
     }
     let (base, bias) = match_bias(tree, at)?;
-    Some((base, bias, false))
+    Some((base, bias, 0))
 }
 
 fn match_conv(tree: &Tree, at: T) -> Option<(ConvBase, Option<T>, Option<T>, u32)> {
@@ -276,22 +283,22 @@ fn match_conv(tree: &Tree, at: T) -> Option<(ConvBase, Option<T>, Option<T>, u32
             if inner == resid || tree.root(inner) {
                 continue;
             }
-            if let Some((base, bias, silu)) = match_silu(tree, inner)
+            if let Some((base, bias, act_bit)) = match_act(tree, inner)
                 && is_resid(tree, resid, &node.shape, base.m, base.n)
             {
-                let mut flags = 4u32;
+                let mut flags = 4u32 | act_bit;
                 if bias.is_some() {
                     flags |= 1;
                 }
-                if silu {
-                    flags |= 2 | 8;
+                if act_bit != 0 {
+                    flags |= 8;
                 }
                 return Some((base, bias, Some(resid), flags));
             }
         }
     }
-    let (base, bias, silu) = match_silu(tree, at)?;
-    let flags = u32::from(bias.is_some()) | if silu { 2 } else { 0 };
+    let (base, bias, act_bit) = match_act(tree, at)?;
+    let flags = u32::from(bias.is_some()) | act_bit;
     Some((base, bias, None, flags))
 }
 

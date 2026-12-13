@@ -4,8 +4,8 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{F16_FORM, Load as Stored, writable};
 use tessera_lower::sites::Near;
 use tessera_lower::{
-    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
-    plan_target,
+    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree,
+    load_key, plan_target,
 };
 
 tessera_lower::kernel_module! {
@@ -21,7 +21,7 @@ tessera_lower::kernel_module! {
 const LACKS: &[Backend] = Backend::Metal.others();
 const BK: usize = 32;
 const STRIDE: usize = 36;
-const THREADS: usize = 128;
+const REDUCE_THREADS: usize = 256;
 
 const BIT_BIAS: u32 = 1;
 const BIT_ADD: u32 = 2;
@@ -52,10 +52,10 @@ fn near_io_fmt(form: &dyn Stored) -> Option<u32> {
     order = Order::PerConfig,
     sizes = [self.dims[0], self.dims[1], self.dims[2]],
     work = self.dims[0] * self.dims[1] * self.dims[2],
-    guess = GUESS,
-    emits = form.name() == fmt_name((self.mode >> 8) & 3),
+    guess = GUESS * 0.5,
+    emits = form.name() == if self.splits > 1 { "f32" } else { fmt_name((self.mode >> 8) & 3) },
     accepts = near_accepts,
-    needs = Needs { tile: true, ..Needs::metal(THREADS, near_smem(self)) },
+    needs = Needs { tile: true, ..Needs::metal(self.threads, near_smem(self)) },
     launches = near_launches,
     load = near_load,
     load_key = load_key((
@@ -64,6 +64,8 @@ fn near_io_fmt(form: &dyn Stored) -> Option<u32> {
         self.mode,
         self.bm,
         self.bn,
+        self.threads,
+        self.splits,
         self.w_form.name(),
         self.tune,
     )),
@@ -75,9 +77,97 @@ struct MetalNear {
     mode: u32,
     bm: usize,
     bn: usize,
+    threads: usize,
+    splits: usize,
     w_form: &'static dyn Stored,
     entry: &'static str,
     tune: tessera_kernels::neighbours::Tune,
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "near_metal_reduce",
+    source = PORT.source(self.tune, "near_reduce_epi"),
+    order = Order::PerConfig,
+    sizes = [self.m, self.n, self.splits],
+    work = self.m * self.n * self.splits,
+    guess = GUESS,
+    emits = form.name() == fmt_name((self.mode >> 8) & 3),
+    accepts = reduce_accepts,
+    needs = Needs::metal(REDUCE_THREADS, 0),
+    launches = reduce_launches,
+    load = reduce_load,
+    load_key = load_key((self.m, self.n, self.splits, self.mode, self.tune)),
+)]
+struct MetalNearReduce {
+    m: usize,
+    n: usize,
+    splits: usize,
+    mode: u32,
+    tune: tessera_kernels::neighbours::Tune,
+}
+
+fn reduce_load(k: &MetalNearReduce, _: usize) -> Option<Load> {
+    let total = k.m * k.n;
+    let y_b = if ((k.mode >> 8) & 3) == 0 { 4 } else { 2 };
+    let b_b = if ((k.mode >> 4) & 3) == 0 { 4 } else { 2 };
+    let a_b = if ((k.mode >> 10) & 3) == 0 { 4 } else { 2 };
+    // Partials stay L2-resident across the split-K reduction.
+    let mut reads = vec![(total * 2) as f64];
+    if (k.mode & BIT_ADD) != 0 {
+        reads.push((a_b * total) as f64);
+    }
+    if (k.mode & BIT_BIAS) != 0 {
+        reads.push((b_b * k.n) as f64);
+    }
+    Some(Load {
+        threads: total.div_ceil(4).div_ceil(REDUCE_THREADS) * REDUCE_THREADS,
+        group: REDUCE_THREADS,
+        trips: 1.0,
+        reads,
+        written: (y_b * total) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn reduce_accepts(k: &MetalNearReduce, input: usize, form: &dyn Stored) -> bool {
+    let b_want = fmt_name((k.mode >> 4) & 3);
+    let a_want = fmt_name((k.mode >> 10) & 3);
+    match input {
+        0 => form.name() == "f32",
+        1 if has_other(k.mode) => {
+            if (k.mode & BIT_ADD) != 0 {
+                form.name() == a_want
+            } else {
+                form.name() == b_want
+            }
+        }
+        2 if has_bias2(k.mode) => form.name() == b_want,
+        _ => false,
+    }
+}
+
+fn reduce_launches(k: &MetalNearReduce, step: &Step) -> Vec<Launch> {
+    let total = k.m * k.n;
+    let slot = |present, idx| step.read(if present { idx } else { 0 });
+    let args = vec![
+        step.read(0),
+        slot(has_other(k.mode), 1),
+        slot(has_bias2(k.mode), 2),
+        step.out(),
+        Arg::count(total),
+        Arg::count(k.n),
+        Arg::count(k.splits),
+        Arg::value(&k.mode),
+    ];
+    vec![Launch {
+        args,
+        shape: Shape::grid(
+            (total.div_ceil(4).div_ceil(REDUCE_THREADS), 1),
+            REDUCE_THREADS,
+        ),
+    }]
 }
 
 fn near_smem(k: &MetalNear) -> usize {
@@ -119,7 +209,7 @@ fn near_accepts(k: &MetalNear, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn near_load(k: &MetalNear, _: usize) -> Option<Load> {
-    let [m, n, kk, pixels, in_pixels, cin, taps] = k.dims;
+    let [m, n, kk, pixels, in_pixels, cin, _] = k.dims;
     let (gm, gn) = (m.div_ceil(k.bm), n.div_ceil(k.bn));
     let batch = m / pixels;
     let x_b = if ((k.mode >> 6) & 3) == 0 { 4 } else { 2 };
@@ -128,8 +218,7 @@ fn near_load(k: &MetalNear, _: usize) -> Option<Load> {
     let a_b = if ((k.mode >> 10) & 3) == 0 { 4 } else { 2 };
     let mut reads = vec![
         (x_b * batch * (in_pixels - k.pre_pixels) * cin) as f64,
-        (gm.div_ceil(8) * k.w_form.bytes(n * kk)) as f64,
-        (4 * pixels * taps) as f64,
+        k.w_form.bytes(n * kk) as f64,
     ];
     if k.pre_pixels > 0 {
         reads.push((x_b * batch * k.pre_pixels * cin) as f64);
@@ -140,13 +229,18 @@ fn near_load(k: &MetalNear, _: usize) -> Option<Load> {
     if (k.mode & BIT_BIAS) != 0 {
         reads.push((b_b * n) as f64);
     }
+    let written = if k.splits > 1 {
+        (2 * m * n) as f64
+    } else {
+        (y_b * m * n) as f64
+    };
     Some(Load {
-        threads: gm * gn * THREADS,
-        group: THREADS,
-        trips: kk.div_ceil(BK) as f64,
+        threads: gm * gn * k.splits * k.threads,
+        group: k.threads,
+        trips: kk.div_ceil(BK * k.splits) as f64,
         reads,
-        written: (y_b * m * n) as f64,
-        flight: THREADS as f64,
+        written,
+        flight: 512.0,
         group_bytes: near_smem(k) as f64,
         ..Load::default()
     })
@@ -173,11 +267,12 @@ fn near_launches(k: &MetalNear, step: &Step) -> Vec<Launch> {
         Arg::count(taps),
         Arg::count(k.pre_pixels),
         Arg::value(&k.mode),
+        Arg::count(k.splits),
     ];
     let tiles = m.div_ceil(k.bm) * n.div_ceil(k.bn);
     vec![Launch {
         args,
-        shape: Shape::grid((tiles, 1), THREADS),
+        shape: Shape::grid((tiles, k.splits), k.threads),
     }]
 }
 
@@ -333,25 +428,59 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedNear> {
     })
 }
 
-fn pick_entry(w_name: &str, m: usize, n: usize) -> (usize, usize, &'static str) {
+fn pick_entry(w_name: &str, m: usize, n: usize, k: usize) -> (usize, usize, usize, &'static str) {
+    let tiles64 = m.div_ceil(64) * n.div_ceil(32);
     match w_name {
-        "f16" if m <= 24 => (32, 32, "near32x32_f16"),
-        "f16" if n >= 128 && n.is_multiple_of(64) && m.div_ceil(32) * n.div_ceil(64) >= 32 => {
-            (32, 64, "near32x64_f16")
+        "f16" if m <= 24 => (32, 32, 128, "near32x32_f16"),
+        "f16"
+            if m >= 64
+                && n >= 128
+                && n.is_multiple_of(64)
+                && m.div_ceil(64) * n.div_ceil(64) >= 96 =>
+        {
+            (64, 64, 256, "near64x64_f16")
         }
-        "f16" if m <= 48 => (32, 32, "near32x32_f16"),
-        "f16" => (64, 32, "near64x32_f16"),
-        "f32" if m <= 48 => (32, 32, "near32x32_f32"),
-        "f32" => (64, 32, "near64x32_f32"),
-        _ if m <= 48 => (32, 32, "near32x32_bf16"),
-        _ => (64, 32, "near64x32_bf16"),
+        "f16" if n >= 128 && n.is_multiple_of(64) && m.div_ceil(32) * n.div_ceil(64) >= 32 => {
+            (32, 64, 128, "near32x64_f16")
+        }
+        "f16"
+            if m <= 48
+                || ((n <= 64 || (n.is_multiple_of(64) && k >= 1024))
+                    && tiles64 < 32
+                    && k >= 512) =>
+        {
+            (32, 32, 128, "near32x32_f16")
+        }
+        "f16" => (64, 32, 128, "near64x32_f16"),
+        "f32" if m <= 48 => (32, 32, 128, "near32x32_f32"),
+        "f32" => (64, 32, 128, "near64x32_f32"),
+        _ if m <= 48 => (32, 32, 128, "near32x32_bf16"),
+        _ => (64, 32, 128, "near64x32_bf16"),
     }
+}
+
+fn pick_splits(w_name: &str, m: usize, n: usize, k: usize, bm: usize, bn: usize) -> usize {
+    if w_name != "f16" || k < 512 {
+        return 1;
+    }
+    let tiles = m.div_ceil(bm) * n.div_ceil(bn);
+    let steps = k.div_ceil(BK);
+    if tiles >= 40 || steps < 16 || m.saturating_mul(n) > 524_288 {
+        return 1;
+    }
+    let max_buf = (2_097_152 / m.saturating_mul(n).max(1)).max(1);
+    64usize
+        .div_ceil(tiles)
+        .min(8)
+        .min(steps / 4)
+        .min(max_buf)
+        .max(1)
 }
 
 fn propose_near(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let hit = match_near_site(tree, at)?;
     let site = hit.site;
-    let [m, n, _, pixels, in_pixels, _, taps] = site.dims;
+    let [m, n, kk, pixels, in_pixels, _, taps] = site.dims;
     // Leave plain 3x3 F32/BF16 same-size vision convs to neighbours_metal.
     if taps == 9
         && in_pixels == pixels
@@ -365,15 +494,52 @@ fn propose_near(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if ((hit.mode >> 8) & 3) == 2 && site.w_form.name() != "f16" {
         return None;
     }
-    let (bm, bn, entry) = pick_entry(site.w_form.name(), m, n);
+    let (bm, bn, threads, entry) = pick_entry(site.w_form.name(), m, n, kk);
+    let splits = pick_splits(site.w_form.name(), m, n, kk, bm, bn);
     let pre_pixels = site.pre.map_or(0, |(_, pp)| pp);
     let tune = PORT.tune(&tree.knobs, &plan_target(tree, m));
+    if splits > 1 {
+        let near_k = MetalNear {
+            dims: site.dims,
+            pre_pixels,
+            mode: site.x_fmt << 6,
+            bm,
+            bn,
+            threads,
+            splits,
+            w_form: site.w_form,
+            entry,
+            tune,
+        };
+        let base_reads = site
+            .nodes
+            .into_iter()
+            .chain(site.pre.map(|(p, _)| p))
+            .map(Read::Node);
+        let red_k = MetalNearReduce {
+            m,
+            n,
+            splits,
+            mode: hit.mode,
+            tune,
+        };
+        let red_reads = [Read::Draft(0)]
+            .into_iter()
+            .chain(hit.other.map(Read::Node))
+            .chain(hit.bias2.map(Read::Node));
+        return Some(vec![
+            Draft::new(near_k, base_reads, splits * m * n),
+            Draft::new(red_k, red_reads, m * n),
+        ]);
+    }
     let k = MetalNear {
         dims: site.dims,
         pre_pixels,
         mode: hit.mode,
         bm,
         bn,
+        threads,
+        splits: 1,
         w_form: site.w_form,
         entry,
         tune,

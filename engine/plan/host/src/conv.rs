@@ -1,7 +1,7 @@
 //! Blocked CPU implicit-GEMM near conv and SIMD depthwise conv.
 
 use crate::lockstep::{BLOCK, block_rows, f32_aligned, rd_f32, rd_u32, st_f32, widen_row};
-use crate::simd::{Level, WIDE, fma_row_at, pack_panel_at, panel_packed_at, silu_at};
+use crate::simd::{Level, WIDE, fma_row_at, pack_panel_cols, panel_packed_cols, silu_at};
 use std::cell::RefCell;
 use tessera_codegen::form::{Load, Read};
 
@@ -51,6 +51,8 @@ pub struct DwBufs<'a> {
     pub w_skip: usize,
     pub bias: &'a [u8],
     pub bias_skip: usize,
+    pub resid: &'a [u8],
+    pub resid_skip: usize,
 }
 
 /// Geometry and epilogue flags for `dwconv_form`.
@@ -61,7 +63,7 @@ pub struct DwArgs {
     pub in_pixels: usize,
     pub channels: usize,
     pub taps: usize,
-    /// Bit 0: bias, bit 1: SiLU.
+    /// Bit 0: bias, bit 1: SiLU, bit 2: resid.
     pub flags: u32,
 }
 
@@ -96,6 +98,34 @@ fn gather_near_chunk(
         let (head, body, _) = unsafe { ids.align_to::<u32>() };
         head.is_empty().then_some(body)
     };
+    if a.cin == 3
+        && a.taps == 9
+        && let (Some(xf), Some(id_s)) = (x_aligned, ids_aligned)
+    {
+        for r in 0..chunk {
+            let gr = a.row0 + r_start + r;
+            let batch = gr / a.pixels;
+            let pix = gr - batch * a.pixels;
+            let batch_base = x_skip + batch * a.in_pixels * 3;
+            let id_base = ids_skip + pix * 9;
+            let row_dst = &mut dst[r * 27..(r + 1) * 27];
+            for t in 0..9 {
+                let id = id_s[id_base + t] as usize;
+                let o = t * 3;
+                if id < a.in_pixels {
+                    let s = batch_base + id * 3;
+                    row_dst[o] = xf[s];
+                    row_dst[o + 1] = xf[s + 1];
+                    row_dst[o + 2] = xf[s + 2];
+                } else {
+                    row_dst[o] = 0.0;
+                    row_dst[o + 1] = 0.0;
+                    row_dst[o + 2] = 0.0;
+                }
+            }
+        }
+        return;
+    }
     for r in 0..chunk {
         let gr = a.row0 + r_start + r;
         let batch = gr / a.pixels;
@@ -136,6 +166,7 @@ fn finish_near_tile(
     let has_silu = (a.flags & 2) != 0;
     let has_add = (a.flags & 4) != 0;
     let add_after = (a.flags & 8) != 0;
+    let has_sig = (a.flags & 16) != 0;
     let resid_aligned = has_add
         .then(|| f32_aligned(bufs.resid, 0, bufs.resid.len() / 4))
         .flatten();
@@ -160,8 +191,8 @@ fn finish_near_tile(
                 }
             }
         }
-        if has_silu {
-            silu_at(level, slice, false);
+        if has_silu || has_sig {
+            silu_at(level, slice, has_sig);
         }
         if has_add && add_after {
             let ra = bufs.resid_skip + gr * a.n + a.col;
@@ -242,7 +273,7 @@ pub fn near_dots_form(form: &dyn Load, mut bufs: NearBufs<'_>, a: &NearArgs) {
         if sc.w_packed.len() < need_pack {
             sc.w_packed.resize(need_pack, 0.0);
         }
-        let packed_ok = pack_panel_at(level, &wr, &mut sc.w_packed[..need_pack]);
+        let packed_ok = pack_panel_cols(level, &wr, &mut sc.w_packed[..need_pack], cols);
         let need_x = CHUNK.min(a.rows) * k;
         if sc.x_buf.len() < need_x {
             sc.x_buf.resize(need_x, 0.0);
@@ -274,7 +305,13 @@ pub fn near_dots_form(form: &dyn Load, mut bufs: NearBufs<'_>, a: &NearArgs) {
                 *slot = &x_data[r * k..(r + 1) * k];
             }
             if !packed_ok
-                || !panel_packed_at(level, &xr[..chunk], &sc.w_packed[..need_pack], &mut sc.acc)
+                || !panel_packed_cols(
+                    level,
+                    &xr[..chunk],
+                    &sc.w_packed[..need_pack],
+                    &mut sc.acc,
+                    cols,
+                )
             {
                 for (blk, lines) in sc.acc.chunks_mut(16).enumerate() {
                     let xs = &xr[blk * 16..blk * 16 + lines.len()];
@@ -299,7 +336,11 @@ pub fn dwconv_form(form: &dyn Load, bufs: DwBufs<'_>, a: &DwArgs) {
     let c = a.channels;
     let has_bias = (a.flags & 1) != 0;
     let has_silu = (a.flags & 2) != 0;
+    let has_resid = (a.flags & 4) != 0;
     let x_aligned = f32_aligned(bufs.x, 0, bufs.x.len() / 4);
+    let resid_aligned = has_resid
+        .then(|| f32_aligned(bufs.resid, 0, bufs.resid.len() / 4))
+        .flatten();
     let ids_aligned: Option<&[u32]> = {
         // SAFETY: u32 has no invalid bit patterns.
         let (head, body, _) = unsafe { bufs.ids.align_to::<u32>() };
@@ -370,6 +411,18 @@ pub fn dwconv_form(form: &dyn Load, bufs: DwBufs<'_>, a: &DwArgs) {
             }
             if has_silu {
                 silu_at(level, acc, false);
+            }
+            if has_resid {
+                let ra = bufs.resid_skip + gr * c;
+                if let Some(rf) = resid_aligned {
+                    for (o, &rv) in acc.iter_mut().zip(&rf[ra..ra + c]) {
+                        *o += rv;
+                    }
+                } else {
+                    for (ci, o) in acc.iter_mut().enumerate() {
+                        *o += rd_f32(bufs.resid, ra + ci);
+                    }
+                }
             }
             let out_at = bufs.out_skip + gr * c;
             let row_bytes = &mut bufs.out[out_at * 4..(out_at + c) * 4];

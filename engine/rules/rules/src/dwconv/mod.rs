@@ -23,7 +23,7 @@ tessera_device::device_module!(dwconv_rocm_src = Rocm("dwconv_rocm.kernel", DWCO
     sizes = [self.spec.batch * self.spec.pixels, self.spec.channels, self.spec.taps],
     work = self.spec.total() * self.spec.taps,
     accepts = self.spec.accepts(input, form),
-    emits = form.name() == self.spec.forms[3].name(),
+    emits = form.name() == self.spec.out_form().name(),
     needs = dwconv_needs(self.backend),
     order = Order::PerConfig,
     source = dwconv_source(self.backend),

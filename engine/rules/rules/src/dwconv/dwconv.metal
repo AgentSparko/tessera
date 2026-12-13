@@ -29,13 +29,14 @@ kernel void dwconv_metal(
     device const uint* ids [[buffer(1)]],
     device const uchar* w [[buffer(2)]],
     device const uchar* bias [[buffer(3)]],
-    device uchar* out [[buffer(4)]],
-    constant uint& total [[buffer(5)]],
-    constant uint& pixels [[buffer(6)]],
-    constant uint& in_pixels [[buffer(7)]],
-    constant uint& channels [[buffer(8)]],
-    constant uint& taps [[buffer(9)]],
-    constant uint& flags [[buffer(10)]],
+    device const uchar* resid [[buffer(4)]],
+    device uchar* out [[buffer(5)]],
+    constant uint& total [[buffer(6)]],
+    constant uint& pixels [[buffer(7)]],
+    constant uint& in_pixels [[buffer(8)]],
+    constant uint& channels [[buffer(9)]],
+    constant uint& taps [[buffer(10)]],
+    constant uint& flags [[buffer(11)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= total) return;
@@ -71,5 +72,6 @@ kernel void dwconv_metal(
     }
     if ((flags & 256u) != 0u) sum += dw_load(bias, ulong(c), b_fmt);
     if ((flags & 512u) != 0u) sum = sum / (1.0f + exp(clamp(-sum, -80.0f, 80.0f)));
+    if ((flags & 1024u) != 0u) sum += dw_load(resid, ulong(gid), (flags >> 11u) & 3u);
     dw_store(out, ulong(gid), sum, y_fmt);
 }

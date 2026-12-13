@@ -216,6 +216,7 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
     float acc[1][4][4] = {};
 #if defined(K_UNALIGNED)
     bool cin8 = (cin & 7u) == 0u;
+    bool cin3 = (cin == 3u && k < 16384u);
     bool k8 = (k & 7u) == 0u;
     for (u32 s = 0u; s < steps; s++) {
         u32 kk0 = (s << 5u) + (tc << 3u);
@@ -256,7 +257,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
                 for (u32 j = 0u; j < 8u; j++) {
                     u32 kk = kk0 + j;
                     if (kk < k) {
-                        u32 tap = kk / cin, c = kk - tap * cin;
+                        u32 tap = cin3 ? ((kk * 0x5556u) >> 16u) : (kk / cin);
+                        u32 c = kk - tap * cin;
                         u32 id = ids[id_off + tap];
                         if (id < in_pixels) h[j] = *x_ptr(id, c);
                     }
@@ -268,7 +270,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
                 for (u32 j = 0u; j < 8u; j++) {
                     u32 kk = kk0 + j;
                     if (kk < k) {
-                        u32 tap = kk / cin, c = kk - tap * cin;
+                        u32 tap = cin3 ? ((kk * 0x5556u) >> 16u) : (kk / cin);
+                        u32 c = kk - tap * cin;
                         u32 id = ids[id_off + tap];
                         if (id < in_pixels) f[j] = *x_ptr(id, c);
                     }

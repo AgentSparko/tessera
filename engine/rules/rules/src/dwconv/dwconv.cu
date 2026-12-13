@@ -19,8 +19,8 @@ static __device__ __forceinline__ void dw_store(u8* p, u64 idx, float v, u32 fmt
 // One thread per (batch, pixel, channel) output element.
 extern "C" __global__ __launch_bounds__(256) void tessera_dwconv(
     const u8* __restrict__ x, const u32* __restrict__ ids, const u8* __restrict__ w,
-    const u8* __restrict__ bias, u8* __restrict__ out, u32 total, u32 pixels, u32 in_pixels,
-    u32 channels, u32 taps, u32 flags) {
+    const u8* __restrict__ bias, const u8* __restrict__ resid, u8* __restrict__ out, u32 total,
+    u32 pixels, u32 in_pixels, u32 channels, u32 taps, u32 flags) {
     u32 idx = blockIdx.x * 256u + threadIdx.x;
     if (idx >= total) return;
     u32 c = idx % channels;
@@ -55,6 +55,7 @@ extern "C" __global__ __launch_bounds__(256) void tessera_dwconv(
     }
     if ((flags & 256u) != 0u) sum += dw_load(bias, u64(c), b_fmt);
     if ((flags & 512u) != 0u) sum = epi::silu(sum);
+    if ((flags & 1024u) != 0u) sum += dw_load(resid, u64(idx), (flags >> 11u) & 3u);
     dw_store(out, u64(idx), sum, y_fmt);
 }
 #endif

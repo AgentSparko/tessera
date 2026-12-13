@@ -4,13 +4,14 @@ use tessera_graph::{Act, DimExpr, Op, Select, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Launch, Load, Shape, Step, T, Term, Tree};
 
-/// Gathered-neighbour depthwise conv with optional bias and SiLU.
+/// Gathered-neighbour depthwise conv with optional bias, SiLU, and residual.
 #[derive(Clone, Copy, Debug)]
 pub struct DwConv {
     pub src: T,
     pub ids: T,
     pub w: T,
     pub bias: Option<T>,
+    pub resid: Option<T>,
     pub silu: bool,
     pub batch: usize,
     pub in_pixels: usize,
@@ -20,11 +21,12 @@ pub struct DwConv {
 }
 
 impl DwConv {
-    /// Reads in kernel argument order: `src, ids, w, [bias]`.
+    /// Reads in kernel argument order: `src, ids, w, [bias], [resid]`.
     pub fn reads(&self) -> Vec<T> {
         [self.src, self.ids, self.w]
             .into_iter()
             .chain(self.bias)
+            .chain(self.resid)
             .collect()
     }
 
@@ -121,13 +123,22 @@ fn peel_core(tree: &Tree, at: T) -> Option<(T, T, T, [usize; 5])> {
     None
 }
 
-fn make_dw(src: T, ids: T, w: T, bias: Option<T>, silu: bool, dims: [usize; 5]) -> DwConv {
+fn make_dw(
+    src: T,
+    ids: T,
+    w: T,
+    bias: Option<T>,
+    resid: Option<T>,
+    silu: bool,
+    dims: [usize; 5],
+) -> DwConv {
     let [batch, in_pixels, pixels, channels, taps] = dims;
     DwConv {
         src,
         ids,
         w,
         bias,
+        resid,
         silu,
         batch,
         in_pixels,
@@ -137,8 +148,7 @@ fn make_dw(src: T, ids: T, w: T, bias: Option<T>, silu: bool, dims: [usize; 5]) 
     }
 }
 
-/// Matches depthwise conv over gathered neighbours at `at`.
-pub fn find_dwconv(tree: &Tree, at: T) -> Option<DwConv> {
+fn match_dw_body(tree: &Tree, at: T) -> Option<DwConv> {
     let out = tree.node(at);
     if !out.form.dtype().is_float() || out.form.block() != 1 {
         return None;
@@ -154,7 +164,7 @@ pub fn find_dwconv(tree: &Tree, at: T) -> Option<DwConv> {
         _ => (false, at),
     };
     if let Some((src, ids, w, dims)) = peel_core(tree, cur) {
-        return Some(make_dw(src, ids, w, None, silu, dims));
+        return Some(make_dw(src, ids, w, None, None, silu, dims));
     }
     let node = tree.node(cur);
     if node.term != Term::Stage(Stage::Add) {
@@ -177,7 +187,41 @@ pub fn find_dwconv(tree: &Tree, at: T) -> Option<DwConv> {
             && bn.form.dtype().is_float()
             && bn.form.block() == 1
         {
-            return Some(make_dw(src, ids, w, Some(bias), silu, dims));
+            return Some(make_dw(src, ids, w, Some(bias), None, silu, dims));
+        }
+    }
+    None
+}
+
+/// Matches depthwise conv over gathered neighbours at `at`.
+pub fn find_dwconv(tree: &Tree, at: T) -> Option<DwConv> {
+    if let Some(dw) = match_dw_body(tree, at) {
+        return Some(dw);
+    }
+    let out = tree.node(at);
+    if out.term != Term::Stage(Stage::Add) || !out.form.dtype().is_float() || out.form.block() != 1
+    {
+        return None;
+    }
+    let [a, b] = out.args[..] else {
+        return None;
+    };
+    let total = tree.elements(at);
+    for (inner, resid) in [(a, b), (b, a)] {
+        if inner == resid || tree.root(inner) {
+            continue;
+        }
+        let rn = tree.node(resid);
+        if tree.elements(resid) != total
+            || rn.shape != out.shape
+            || !rn.form.dtype().is_float()
+            || rn.form.block() != 1
+        {
+            continue;
+        }
+        if let Some(mut dw) = match_dw_body(tree, inner) {
+            dw.resid = Some(resid);
+            return Some(dw);
         }
     }
     None
@@ -192,13 +236,17 @@ pub struct DwSpec {
     pub channels: usize,
     pub taps: usize,
     pub flags: u32,
-    /// `[x, w, bias_or_x, y]` forms.
-    pub forms: [&'static dyn Stored; 4],
+    /// `[x, w, bias_or_x, resid_or_x, y]` forms.
+    pub forms: [&'static dyn Stored; 5],
 }
 
 impl DwSpec {
     pub fn total(&self) -> usize {
         self.batch * self.pixels * self.channels
+    }
+
+    pub fn out_form(&self) -> &'static dyn Stored {
+        self.forms[4]
     }
 
     pub fn key(&self) -> (usize, usize, usize, usize, usize, u32) {
@@ -213,11 +261,15 @@ impl DwSpec {
     }
 
     pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+        let has_b = (self.flags & 256) != 0;
+        let has_r = (self.flags & 1024) != 0;
+        let r_slot = 3 + usize::from(has_b);
         match input {
             0 => form.name() == self.forms[0].name(),
             1 => !form.narrow(),
             2 => form.name() == self.forms[1].name(),
-            3 if (self.flags & 256) != 0 => form.name() == self.forms[2].name(),
+            3 if has_b => form.name() == self.forms[2].name(),
+            i if has_r && i == r_slot => form.name() == self.forms[3].name(),
             _ => false,
         }
     }
@@ -233,12 +285,15 @@ impl DwSpec {
         if (self.flags & 256) != 0 {
             reads.push((DwConv::elem_bytes(self.forms[2]) * self.channels) as f64);
         }
+        if (self.flags & 1024) != 0 {
+            reads.push((DwConv::elem_bytes(self.forms[3]) * total) as f64);
+        }
         Some(Load {
             threads: total.div_ceil(threads) * threads,
             group: threads,
             trips: self.taps as f64,
             reads,
-            written: (DwConv::elem_bytes(self.forms[3]) * total) as f64,
+            written: (DwConv::elem_bytes(self.forms[4]) * total) as f64,
             flight: threads as f64,
             ..Load::default()
         })
@@ -246,12 +301,16 @@ impl DwSpec {
 
     pub fn launches(&self, step: &Step, threads: usize) -> Vec<Launch> {
         let total = self.total();
-        let bias = step.read(if (self.flags & 256) != 0 { 3 } else { 0 });
+        let has_b = (self.flags & 256) != 0;
+        let has_r = (self.flags & 1024) != 0;
+        let bias = step.read(if has_b { 3 } else { 0 });
+        let resid = step.read(if has_r { 3 + usize::from(has_b) } else { 0 });
         let args = vec![
             step.read(0),
             step.read(1),
             step.read(2),
             bias,
+            resid,
             step.out(),
             Arg::count(total),
             Arg::count(self.pixels),
@@ -281,12 +340,15 @@ pub fn dwconv_spec(tree: &Tree, at: T) -> Option<(DwSpec, Vec<T>)> {
     let wf = tree.node(dw.w).form;
     let yf = tree.node(at).form;
     let bf = dw.bias.map_or(xf, |b| tree.node(b).form);
+    let rf = dw.resid.map_or(xf, |r| tree.node(r).form);
     let flags = DwConv::fmt(xf)?
         | (DwConv::fmt(wf)? << 2)
         | (DwConv::fmt(bf)? << 4)
         | (DwConv::fmt(yf)? << 6)
         | if dw.bias.is_some() { 256 } else { 0 }
-        | if dw.silu { 512 } else { 0 };
+        | if dw.silu { 512 } else { 0 }
+        | if dw.resid.is_some() { 1024 } else { 0 }
+        | (DwConv::fmt(rf)? << 11);
     let spec = DwSpec {
         batch: dw.batch,
         in_pixels: dw.in_pixels,
@@ -294,7 +356,7 @@ pub fn dwconv_spec(tree: &Tree, at: T) -> Option<(DwSpec, Vec<T>)> {
         channels: dw.channels,
         taps: dw.taps,
         flags,
-        forms: [xf, wf, bf, yf],
+        forms: [xf, wf, bf, rf, yf],
     };
     Some((spec, dw.reads()))
 }

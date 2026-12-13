@@ -16,6 +16,7 @@ fn cpu_dwconv(
     ids: Buf<U32>,
     #[form(form)] w: Buf<Dyn>,
     bias: Buf<F32>,
+    resid: Buf<F32>,
     mut out: BufMut<F32>,
     total_rows: u32,
     pixels: u32,
@@ -35,7 +36,7 @@ fn cpu_dwconv(
         strip
     };
     out.dw_conv(
-        x, ids, w, bias, row0, rows, pixels, in_pixels, channels, taps_flags,
+        x, ids, w, bias, resid, row0, rows, pixels, in_pixels, channels, taps_flags,
     );
 }
 
@@ -75,13 +76,17 @@ fn dw_launches(k: &CpuDwConv, step: &Step) -> Vec<Launch> {
     let max_stripes = total_rows.div_ceil(16).max(1);
     let stripes = TARGET_TASKS.min(max_stripes);
     let strip = total_rows.div_ceil(stripes);
-    let bias = step.read(if (k.flags & 1) != 0 { 3 } else { 0 });
+    let has_b = (k.flags & 1) != 0;
+    let has_r = (k.flags & 4) != 0;
+    let bias = step.read(if has_b { 3 } else { 0 });
+    let resid = step.read(if has_r { 3 + usize::from(has_b) } else { 0 });
     let taps_flags = ((k.taps as u32) << 4) | (k.flags & 15);
     let args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
         bias,
+        resid,
         step.out(),
         Arg::count(total_rows),
         Arg::count(k.pixels),
@@ -103,10 +108,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let wf = tree.node(dw.w).form;
     let ok_w = matches!(wf.read(), Read::F32 | Read::Bf16 | Read::F16 | Read::Fp8);
     let ok_b = dw.bias.is_none_or(|b| tree.node(b).form.name() == "f32");
+    let ok_r = dw.resid.is_none_or(|r| tree.node(r).form.name() == "f32");
     let total_rows = dw.batch.checked_mul(dw.pixels)?;
     let total = total_rows.checked_mul(dw.channels)?;
     if !ok_w
         || !ok_b
+        || !ok_r
         || tree.node(dw.src).form.name() != "f32"
         || tree.node(at).form.name() != "f32"
         || u32::try_from(total_rows).is_err()
@@ -116,7 +123,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let flags = u32::from(dw.bias.is_some()) | if dw.silu { 2 } else { 0 };
+    let flags = u32::from(dw.bias.is_some())
+        | if dw.silu { 2 } else { 0 }
+        | if dw.resid.is_some() { 4 } else { 0 };
     let k = CpuDwConv {
         batch: dw.batch,
         in_pixels: dw.in_pixels,

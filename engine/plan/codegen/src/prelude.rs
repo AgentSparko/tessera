@@ -212,7 +212,7 @@ impl<F: Elems> BufMut<F> {
         device()
     }
 
-    /// SIMD depthwise conv with optional bias and SiLU.
+    /// SIMD depthwise conv with bias, SiLU, and residual.
     #[allow(clippy::too_many_arguments, reason = "buffers and dwconv dimensions")]
     pub fn dw_conv<G: Elems, H: Elems>(
         &mut self,
@@ -220,6 +220,64 @@ impl<F: Elems> BufMut<F> {
         _: Buf<U32>,
         _: Buf<H>,
         _: Buf<F32>,
+        _: Buf<F32>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+        device()
+    }
+
+    /// Vectorized row-wise softmax across `[row0..row0 + rows]`.
+    pub fn softmax_rows(&mut self, _: Buf<F32>, _: u32, _: u32, _: u32) {
+        device()
+    }
+
+    /// Packed SIMD batched matmul for one `(batch, row_strip, col_block)`.
+    #[allow(clippy::too_many_arguments, reason = "buffers and batched tile dims")]
+    pub fn batched_dots(
+        &mut self,
+        _: Buf<F32>,
+        _: Buf<F32>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+        device()
+    }
+
+    /// Row-wise `memcpy` concat of two matching buffers.
+    #[allow(clippy::too_many_arguments, reason = "buffers and row join bounds")]
+    pub fn copy_join<A: Elems, B: Elems>(
+        &mut self,
+        _: Buf<A>,
+        _: Buf<B>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+        device()
+    }
+
+    /// Row-wise `memcpy` or strided gather for CPU views.
+    #[allow(clippy::too_many_arguments, reason = "buffers and strided axes")]
+    pub fn copy_strided<G: Elems>(
+        &mut self,
+        _: Buf<G>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
         _: u32,
         _: u32,
         _: u32,

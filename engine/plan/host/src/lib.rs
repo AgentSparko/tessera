@@ -9,6 +9,7 @@ mod intrinsic {
 pub mod lockstep;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+pub mod ops;
 mod simd;
 
 #[cfg(test)]

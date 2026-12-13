@@ -120,8 +120,8 @@ struct RocmMmNear {
 
 impl RocmMmNear {
     fn tile(&self) -> (usize, usize) {
-        let [m, n, ..] = self.dims;
-        if m <= 16 {
+        let [m, n, k, ..] = self.dims;
+        if m <= 16 || (n <= 64 && k >= 512 && m.div_ceil(64) * n.div_ceil(64) < 16) {
             (16, 64)
         } else if m <= 32 {
             (32, 64)
