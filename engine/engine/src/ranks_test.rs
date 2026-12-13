@@ -48,24 +48,32 @@ fn buckets_under_double() {
     }
 }
 
-fn open_vis(
-    g: tessera_graph::Graph,
-    links: Option<[tessera_engine_comm::Sockets; 2]>,
-    periodic: Option<u64>,
-) -> Engine {
+type Links = Option<[tessera_engine_comm::Sockets; 2]>;
+
+fn open_vis(g: tessera_graph::Graph, links: Links, periodic: Option<u64>) -> Engine {
     let mut settings = host_settings();
     settings.profile = periodic;
-    let stored = float_weights(&g, 13);
+    open_on(g, links, (16, &Recipe::default(), &settings), (13, false))
+}
+
+/// A float-weight engine, a rank over `links` if any.
+fn open_on(
+    g: tessera_graph::Graph,
+    links: Links,
+    (ctx, recipe, settings): (usize, &Recipe, &tessera_lower::Settings),
+    (seed, moe_tp): (u64, bool),
+) -> Engine {
+    let stored = float_weights(&g, seed);
     let mut eng = match links {
         Some([sums, ctrl]) => Engine::open_ranked(
             g,
-            16,
-            (&Recipe::default(), &settings),
-            two_place(false),
+            ctx,
+            (recipe, settings),
+            two_place(moe_tp),
             sums,
             Box::new(ctrl) as Box<dyn Transport>,
         ),
-        None => Engine::open(g, 16, &Recipe::default(), &settings),
+        None => Engine::open(g, ctx, recipe, settings),
     }
     .unwrap();
     eng.load(&stored).unwrap();
@@ -83,7 +91,6 @@ fn ranks_sync_visual() {
     let follower = std::thread::spawn(move || open_vis(g1, Some([s1, c1]), None).follow().unwrap());
     let mut lead = open_vis(g.clone(), Some([s0, c0]), None);
     let mut alone = open_vis(g, None, None);
-
     let vis = VisualPrompt {
         embeddings: (0..2 * hidden)
             .map(|i| if i % 2 == 0 { 2.5 } else { -1.5 })
@@ -103,7 +110,6 @@ fn ranks_sync_visual() {
     alone.set_slot_visual(0, Some(vis));
     let (got_vis, want_vis) = (lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
     assert_eq!(got_vis, want_vis);
-
     lead.set_slot_visual(0, None);
     alone.set_slot_visual(0, None);
     let (got_txt, want_txt) = (lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
@@ -120,28 +126,13 @@ fn multimodal_mla_ranks() {
     (c.stack.ffn, c.stack.max_context, c.multimodal) = (512, 64, true);
     let hidden = c.stack.hidden as usize;
     let g = mla::stepper::<mla::RotatedMoe>(&c);
-    let open = |g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>, on| {
-        let settings = host_settings();
+    let open = |g: tessera_graph::Graph, links: Links, on| {
         let mut recipe = Recipe::default();
         if on {
             recipe.shape.parse("ranks:own_rows=4").unwrap();
             recipe.shape.parse("ranks:split_rows=8").unwrap();
         }
-        let stored = float_weights(&g, 3);
-        let mut eng = match links {
-            Some([s, c]) => Engine::open_ranked(
-                g,
-                64,
-                (&recipe, &settings),
-                two_place(true),
-                s,
-                Box::new(c) as Box<dyn Transport>,
-            ),
-            None => Engine::open(g, 64, &recipe, &settings),
-        }
-        .unwrap();
-        eng.load(&stored).unwrap();
-        eng
+        open_on(g, links, (64, &recipe, &host_settings()), (3, true))
     };
     let [[s0, s1], [c0, c1]] = loopback_links();
     let g1 = g.clone();
@@ -204,7 +195,6 @@ fn split_batch_overlaps_glm53() {
     use tessera_graph::{DimName, HALF_ROWS, Parts, shard, split_batch, trim};
     use tessera_lower::{Cluster, Device, lower};
     use tessera_run_device::testing::host;
-
     let base = trim(&wide_glm53(), 0).unwrap();
     let parts = Parts::even(2);
     let mut sharded = shard(&base, &parts).unwrap().graph;

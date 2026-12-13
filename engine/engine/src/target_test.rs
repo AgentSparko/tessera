@@ -1,39 +1,17 @@
 //! Unit tests for ranked speculative plan selection.
 
 use crate::target::{can_queue_commit, decide_plan};
-use crate::{Engine, Error, Hooks, Place, Recipe, Row};
-use std::time::Duration;
+use crate::testing::{float_weights, loopback_links, open_ranked_target, row, two_place};
+use crate::{Engine, Error, Hooks, Recipe, Row};
 use tessera_engine_comm::Sockets;
-use tessera_graph::{Graph, Parts, Role};
-use tessera_lower::{Cache, Cluster, Error as Le, Scoped, Settings, Wants, Weight};
+use tessera_graph::{Graph, Role};
+use tessera_lower::{Cache, Error as Le, Scoped, Settings, Wants};
 use tessera_models::{mla, mtp};
 use tessera_run::Error as Re;
-use tessera_testkit::{Noise, tcp_pair, tcp_timeouts, weights};
 
 type P = Result<usize, Error>;
-fn row(slot: u32, token: u32, position: u32) -> Row {
-    Row {
-        slot,
-        token,
-        position,
-    }
-}
-fn float_weights(g: &Graph, seed: u64) -> Vec<Weight> {
-    weights(g, &mut Noise(seed))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect()
-}
-fn socks() -> [Sockets; 2] {
-    let (a, b) = tcp_pair().unwrap();
-    tcp_timeouts(&a, Duration::from_secs(5)).unwrap();
-    tcp_timeouts(&b, Duration::from_secs(5)).unwrap();
-    let s0 = Sockets::over(0, vec![None, Some(a)]).unwrap();
-    let s1 = Sockets::over(1, vec![Some(b), None]).unwrap();
-    [s0, s1]
-}
 fn vote(r0: (P, P), r1: (P, P)) -> (Result<bool, Error>, Result<bool, Error>) {
-    let [mut c0, mut c1] = socks();
+    let [[mut c0, mut c1], _] = loopback_links();
     let t = std::thread::spawn(move || decide_plan(Some(&mut c1), r1.0, r1.1));
     (decide_plan(Some(&mut c0), r0.0, r0.1), t.join().unwrap())
 }
@@ -59,12 +37,8 @@ fn ranked_plan_votes() {
 }
 
 fn open_rank(g: Graph, s: Sockets, c: Sockets) -> Engine {
-    let w = float_weights(&g, 7);
-    let (r, cfg) = (Recipe::default(), Settings::default());
-    let p = Place::new(Cluster::two("a", "b"), Parts::even(2));
-    let mut e = Engine::open_ranked(g, 16, (&r, &cfg), p, Box::new(s), Box::new(c)).unwrap();
-    e.load(&w).unwrap();
-    e
+    let (w, set) = (float_weights(&g, 7), Settings::default());
+    open_ranked_target(g, 16, &set, two_place(false), (Box::new(s), c), &w)
 }
 
 #[test]
@@ -74,7 +48,7 @@ fn ranked_taps_plans() {
     cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
     let g = mla::stepper::<mla::Moe>(&cfg);
     let r = |i| row(0, i + 1, i);
-    let (rows, [s0, s1], [c0, c1]) = (vec![r(0), r(1), r(2), r(3)], socks(), socks());
+    let (rows, [[s0, s1], [c0, c1]]) = (vec![r(0), r(1), r(2), r(3)], loopback_links());
     let (g1, r1) = (g.clone(), rows.clone());
     let t = std::thread::spawn(move || {
         let mut e = open_rank(g1, s1, c1);
@@ -197,7 +171,6 @@ fn commit_queue_mapped_tables() {
     use tessera_lower::{KernelRef, Plan, Slot, Step};
     use tessera_mem::Buffer;
     use tessera_run::held::{Held, Holds};
-
     let s = |b| Slot::floats(b, 4);
     let tbl = s(3);
     let mut step = Step {
@@ -243,11 +216,7 @@ fn commit_queue_mapped_tables() {
 
 #[test]
 fn budget_refuses_plan() {
-    let g = || {
-        tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
-            &tessera_models::decoder::Config::toy(1, 16),
-        )
-    };
+    let g = || crate::testing::toy_decoder(1, 16, 0).0;
     let open = |memory| {
         let settings = Settings {
             memory,
@@ -265,10 +234,7 @@ fn budget_refuses_plan() {
 
 #[test]
 fn unfilled_port_refuses() {
-    let mut g = tessera_models::decoder::stepper::<
-        tessera_trace::Norm,
-        tessera_models::shared::Swiglu,
-    >(&tessera_models::decoder::Config::toy(1, 16));
+    let mut g = crate::testing::toy_decoder(1, 16, 0).0;
     g.entries[0].inputs[2].role = Role::Keys;
     let refused = Engine::open(g, 16, &Recipe::default(), &tessera_run::testing::host());
     assert!(matches!(

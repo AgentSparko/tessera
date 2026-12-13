@@ -64,7 +64,6 @@ fn disk_recipe_isolation() {
     mixed_b.pins.mixed.insert("w0".into(), vec![4, 2]);
     let (_dir, store) = ssd_store("disk-recipe");
     let case = (&g, w.as_slice(), prompt.as_slice());
-
     let (bf16_toks, s1) = ssd_run(case, &bf16, &store);
     assert!(s1.saves > 0 && s1.hits == 0);
     let (exact_toks, s2) = ssd_run(case, &base, &store);
@@ -73,7 +72,6 @@ fn disk_recipe_isolation() {
         let (toks, st) = ssd_run(case, recipe, &store);
         assert!(st.hits > 0 && st.saves == 0 && &toks == want);
     }
-
     let (_, s3) = ssd_run(case, &act, &store);
     assert!(s3.hits == 0 && s3.saves > 0);
     let (ma_toks, s4) = ssd_run(case, &mixed_a, &store);

@@ -20,47 +20,33 @@ fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<
 fn check_chunked(engine: &mut Engine, [seq0, seq1]: [&[u32]; 2], logits: &[f32], vocab: usize) {
     let ctx = seq0.len();
     let want = argmax_rows(logits, vocab);
-    let argmax = |s: usize, t: usize| want[s * ctx + t];
     let mut chunk1 = Vec::new();
     push_rows(&mut chunk1, 0, seq0, 0..5);
     push_rows(&mut chunk1, 1, seq1, 0..3);
-    let out1 = engine.step(&chunk1).unwrap();
-    for (t, &got) in out1[..5].iter().enumerate() {
-        assert_eq!(got, argmax(0, t), "slot 0 chunk1 pos {t}");
-    }
-    for (t, &got) in out1[5..8].iter().enumerate() {
-        assert_eq!(got, argmax(1, t), "slot 1 chunk1 pos {t}");
-    }
+    let want1 = [&want[..5], &want[ctx..ctx + 3]].concat();
+    assert_eq!(engine.step(&chunk1).unwrap(), want1, "chunk1");
     let mut chunk2 = Vec::new();
     push_rows(&mut chunk2, 0, seq0, 5..9);
     push_rows(&mut chunk2, 1, seq1, 3..ctx);
-    let out2 = engine.step(&chunk2).unwrap();
-    for (i, &got) in out2[..4].iter().enumerate() {
-        assert_eq!(got, argmax(0, 5 + i), "slot 0 chunk2 pos {}", 5 + i);
-    }
-    for (i, &got) in out2[4..].iter().enumerate() {
-        assert_eq!(got, argmax(1, 3 + i), "slot 1 chunk2 pos {}", 3 + i);
-    }
-    for (i, &token) in seq0[9..ctx].iter().enumerate() {
-        let t = 9 + i;
+    let want2 = [&want[5..9], &want[ctx + 3..]].concat();
+    assert_eq!(engine.step(&chunk2).unwrap(), want2, "chunk2");
+    for (t, &token) in seq0.iter().enumerate().skip(9) {
         let got = engine.step(&[row(0, token, t as u32)]).unwrap();
-        assert_eq!(got[0], argmax(0, t), "slot 0 decode pos {t}");
+        assert_eq!(got[0], want[t], "slot 0 decode pos {t}");
     }
     let mut reset_rows = Vec::new();
     push_rows(&mut reset_rows, 0, seq0, 0..ctx);
     let got_reset = engine.last(&reset_rows).unwrap();
-    assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
+    assert_eq!(got_reset[0], want[ctx - 1], "slot 0 reset parity");
 }
 
 fn check_moe_parity(c: &Config, ple_cfg: PleConfig) -> Vec<f32> {
     let fwd = program::<Moe>(c);
     let step = stepper::<Moe>(c);
     let w = weights(&fwd, &mut Noise(7));
-
     let seq0 = [1u32, 3, 5, 2, 7, 4, 9, 6, 15, 2, 8];
     let seq1 = [4u32, 0, 11, 13, 2, 1, 6, 3, 5, 7, 10];
     let ctx = seq0.len();
-
     let ple_width = ple_cfg.embed_dim();
     let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
     let mut all_rows = Vec::new();
@@ -69,14 +55,8 @@ fn check_moe_parity(c: &Config, ple_cfg: PleConfig) -> Vec<f32> {
     }
     let ple_flat = ref_ple.fill(&all_rows, all_rows.len()).unwrap();
     let ple_fwd = Tensor::f32(vec![2, ctx, ple_width], ple_flat.floats().unwrap().to_vec());
-
-    let mut toks = Vec::new();
-    toks.extend_from_slice(&seq0);
-    toks.extend_from_slice(&seq1);
-    let mut pos = Vec::new();
-    for _ in 0..2 {
-        pos.extend(0..ctx as u32);
-    }
+    let toks = [seq0, seq1].concat();
+    let pos: Vec<u32> = (0..2).flat_map(|_| 0..ctx as u32).collect();
     let fwd_out = tessera_interp::run(
         &fwd,
         &w,
@@ -105,12 +85,10 @@ fn step_matches_forward() {
     let c = Config::tiny();
     let (ple_path, ple_cfg) = ple_table();
     let norm_logits = check_moe_parity(&c, ple_cfg.clone());
-
     let mut unnorm = c.clone();
     unnorm.norm_topk_prob = false;
     let raw_logits = check_moe_parity(&unnorm, ple_cfg.clone());
     assert_ne!(norm_logits, raw_logits, "norm_topk_prob=false must differ");
-
     let (ple_path2, mut ple_cfg2) = ple_table();
     ple_cfg2.tables[0].multipliers = vec![400_009, 500_009, 600_011];
     let multi_ple = PleConfig {
@@ -120,7 +98,6 @@ fn step_matches_forward() {
     let mut multi = unnorm;
     multi.ple.as_mut().unwrap().layers = vec![0, 1];
     check_moe_parity(&multi, multi_ple);
-
     let _ = std::fs::remove_file(ple_path);
     let _ = std::fs::remove_file(ple_path2);
 }
@@ -171,7 +148,6 @@ fn exact_tail_reuses() {
         assert_eq!(kept_k(&events), Some(fed_len));
         assert_eq!(batch.totals().unwrap().hits, 1);
         assert_eq!(collect_ids(&events), fresh(longer.clone()));
-
         // A reply that diverges rewinds to the prompt boundary.
         let mut alt = [&longer[..], &collect_ids(&events)[..]].concat();
         alt[longer.len()] = (alt[longer.len()] + 1) % 50 + 1;
@@ -179,7 +155,6 @@ fn exact_tail_reuses() {
         assert_eq!(kept_k(&snap), Some(longer.len()));
         assert_eq!(batch.totals().unwrap().hits, 2);
         assert_eq!(collect_ids(&snap), fresh(alt));
-
         // Modified prefix safely misses without corrupting output.
         let mut diverged = base.clone();
         diverged[2] = 11;
@@ -248,7 +223,6 @@ fn commit_rows_multi() {
 #[test]
 fn dense_qsa_matches_forward() {
     use tessera_engine::{VisualPrompt, VisualSpan};
-
     let plain_cfg = Config::dense_tiny();
     let mut mm_cfg = plain_cfg.clone();
     mm_cfg.multimodal = true;
@@ -269,7 +243,6 @@ fn dense_qsa_matches_forward() {
     tessera_graph::verify(&mm_fwd).unwrap();
     tessera_graph::verify(&mm_step).unwrap();
     let w = weights(&fwd, &mut Noise(11));
-
     let seq0 = [1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58];
     let seq1 = [4u32, 0, 11, 53, 2, 19, 6, 31, 5, 47, 10];
     let (ctx, hidden, vocab) = (
@@ -294,7 +267,6 @@ fn dense_qsa_matches_forward() {
         let mut engine = open_target(&step, &w, 16, &settings);
         check_chunked(&mut engine, [&seq0, &seq1], plain_logits, vocab);
     }
-
     // Diagonal 1D M-RoPE with mask=1 matches text-only forward.
     let diag_mr: Vec<u32> = pos.iter().flat_map(|&p| [p, p, p]).collect();
     let run_mm = |tok_in: Vec<u32>, mr_in: Vec<u32>, emb: Vec<f32>, mk: Vec<f32>| {
@@ -323,7 +295,6 @@ fn dense_qsa_matches_forward() {
     );
     let max_diag = max_abs_diff(plain_logits, &diag);
     assert!(max_diag < 1e-5, "diagonal mrope parity diff {max_diag}");
-
     // Visual span in slot 0 tests 3D M-RoPE and QSA.
     let vis = VisualPrompt {
         spans: vec![VisualSpan {
@@ -375,7 +346,6 @@ fn dense_qsa_matches_forward() {
 fn visual_cut_clears() {
     use tessera_engine::{Recipe, VisualPrompt, VisualSpan};
     use tessera_models::inkling2::{self, Plain};
-
     let mut c = inkling2::Config::small();
     c.stack.max_context = 48;
     let g = inkling2::stepper::<Plain>(&c);
@@ -394,14 +364,12 @@ fn visual_cut_clears() {
         embeddings: vec![0.1; 2 * hidden],
         hidden,
     };
-
     // Out-of-range snapshot IDs are rejected without allocation.
     let mut probe = Engine::open(g.clone(), 48, &Recipe::default(), &settings).unwrap();
     probe.load(&w).unwrap();
     assert!(!probe.copy_state(0, 4, false).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, true).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, false).unwrap());
-
     // Only rows before the image match.
     let mut recipe = Recipe::default();
     recipe.share_kept(1);
@@ -431,7 +399,6 @@ fn visual_cut_clears() {
         text_q.clone(),
     ));
     assert_eq!(collect_ids(&ev), exp);
-
     // Pause and resume isolate visual state from text keys.
     let mut e2 = open();
     let mut b2 = Batch::new(&mut e2, Box::new(Fair));
@@ -600,7 +567,6 @@ fn qsa_fill_blocks() {
 #[test]
 fn image_chat_parity() {
     use tessera_engine::{Request, VisualPrompt, VisualSpan};
-
     let mut c = Config::tiny();
     c.multimodal = true;
     c.stack.max_context = 48;

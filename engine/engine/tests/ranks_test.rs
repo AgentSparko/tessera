@@ -14,26 +14,6 @@ use tessera_run::Profile;
 use tessera_trace::Norm;
 
 /// A faux-weight engine, a rank over `links` if any.
-fn opened_with(
-    graph: fn() -> Graph,
-    links: Option<[Sockets; 2]>,
-    cfg: (&Recipe, &Settings),
-    context: usize,
-    moe_tp: bool,
-) -> Engine {
-    let g = graph();
-    let stored = float_weights(&g, 3);
-    let mut engine = match links {
-        Some([sums, control]) => {
-            let control: Box<dyn Transport> = Box::new(control);
-            Engine::open_ranked(g, context, cfg, two_place(moe_tp), sums, control).unwrap()
-        }
-        None => Engine::open(g, context, cfg.0, cfg.1).unwrap(),
-    };
-    engine.load(&stored).unwrap();
-    engine
-}
-
 fn opened(
     graph: fn() -> Graph,
     links: Option<[Sockets; 2]>,
@@ -45,7 +25,26 @@ fn opened(
         profile: Some(1),
         ..host_settings()
     };
-    opened_with(graph, links, (recipe, &settings), context, moe_tp)
+    let g = graph();
+    let stored = float_weights(&g, 3);
+    let mut engine = match links {
+        Some([sums, control]) => {
+            let control: Box<dyn Transport> = Box::new(control);
+            let cfg = (recipe, &settings);
+            Engine::open_ranked(g, context, cfg, two_place(moe_tp), sums, control).unwrap()
+        }
+        None => Engine::open(g, context, recipe, &settings).unwrap(),
+    };
+    engine.load(&stored).unwrap();
+    engine
+}
+
+/// Owned-row prefill scatters and gathers rows.
+fn assert_owned(lead: &Engine) {
+    let kernels = lead.kernels();
+    for k in ["reduce_scatter", "gather_rows"] {
+        assert!(kernels.contains_key(k), "missing {k}: {kernels:?}");
+    }
 }
 
 /// Runs `body` on a two-rank leader and matching single engine.
@@ -212,22 +211,9 @@ fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: bool) {
                 assert!(kernels.contains_key("all_reduce"), "missing all_reduce");
                 return;
             }
-            assert!(
-                kernels.contains_key("reduce_scatter"),
-                "missing RS: {kernels:?}"
-            );
-            assert!(
-                kernels.contains_key("gather_rows"),
-                "missing GR: {kernels:?}"
-            );
+            assert_owned(lead);
             // Odd batches and 1-row decode use all_reduce.
-            let odd = [
-                row(0, 1, 6),
-                row(0, 2, 7),
-                row(0, 3, 8),
-                row(0, 4, 9),
-                row(0, 5, 10),
-            ];
+            let odd: Vec<_> = (1..=5).map(|i| row(0, i, i + 5)).collect();
             assert_eq!(lead.step(&odd).unwrap(), alone.step(&odd).unwrap());
             let decode = [row(0, 1, 11)];
             assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
@@ -306,7 +292,6 @@ fn ready_waits_for_ranks() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-
     let recipe = Recipe::default();
     let graph = || stepper::<Norm, Swiglu>(&Config::toy(2, 16));
     let [[sums, others], [control, told]] = loopback_links();
@@ -325,7 +310,6 @@ fn ready_waits_for_ranks() {
     assert!(done.load(Ordering::Acquire));
     lead.dismiss().unwrap();
     follower.join().unwrap();
-
     // Follower drop fails the ready barrier instead of hanging.
     let [[s2, _], [c2, t2]] = loopback_links();
     drop(t2);
@@ -463,23 +447,9 @@ fn tapped_own_rows() {
             let rows = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
             let (lt, lh) = lead.step_taps(&rows).unwrap();
             let (at, ah) = alone.step_taps(&rows).unwrap();
-            assert_eq!(lt, at);
-            assert_eq!(lh.len(), ah.len());
-            let max_diff = lh
-                .iter()
-                .zip(&ah)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(max_diff < 1e-3, "tap max_diff={max_diff}");
-            let kernels = lead.kernels();
-            assert!(
-                kernels.contains_key("reduce_scatter"),
-                "missing RS: {kernels:?}"
-            );
-            assert!(
-                kernels.contains_key("gather_rows"),
-                "missing GR: {kernels:?}"
-            );
+            let max_diff = tessera_testkit::max_abs_diff(&lh, &ah);
+            assert!(lt == at && max_diff < 1e-3, "tap max_diff={max_diff}");
+            assert_owned(lead);
         },
     );
 }

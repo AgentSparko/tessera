@@ -19,30 +19,13 @@ fn step_matches_forward_engram() {
     let fwd = program::<PlainLatent>(&cfg);
     let step = stepper::<PlainLatent>(&cfg);
     let w = weights(&fwd, &mut Noise(17));
-
     let seq = [1u32, 4, 2, 7, 5, 3];
     let ctx = seq.len();
     let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
-    let all_rows: Vec<Row> = seq
-        .iter()
-        .enumerate()
-        .map(|(p, &t)| row(0, t, p as u32))
-        .collect();
+    let all_rows: Vec<Row> = (0..ctx).map(|p| row(0, seq[p], p as u32)).collect();
     let ple_flat = ref_ple.fill(&all_rows, ctx).unwrap();
     let ple_fwd = Tensor::f32(vec![1, ctx, 32], ple_flat.floats().unwrap().to_vec());
-
-    let fwd_out = tessera_interp::run(
-        &fwd,
-        &w,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], seq.to_vec()),
-            Tensor::u32(vec![1, ctx], (0..ctx as u32).collect()),
-            ple_fwd,
-        ],
-    )
-    .unwrap();
-    let want = argmax_rows(fwd_out[0].floats().unwrap(), cfg.stack.vocab as usize);
+    let want = fwd_argmax(&cfg, &w, &seq, Some(ple_fwd));
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
     assert_eq!(eng.step(&all_rows[..4]).unwrap(), want[..4]);
@@ -51,19 +34,16 @@ fn step_matches_forward_engram() {
     }
 }
 
-fn fwd_argmax(cfg: &Config, w: &[Tensor], seq: &[u32]) -> Vec<u32> {
+/// Forward argmax ids of `seq`, with PLE rows if given.
+fn fwd_argmax(cfg: &Config, w: &[Tensor], seq: &[u32], ple: Option<Tensor>) -> Vec<u32> {
     let fwd = program::<PlainLatent>(cfg);
     let ctx = seq.len();
-    let out = tessera_interp::run(
-        &fwd,
-        w,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], seq.to_vec()),
-            Tensor::u32(vec![1, ctx], (0..ctx as u32).collect()),
-        ],
-    )
-    .unwrap();
+    let mut ins = vec![
+        Tensor::u32(vec![1, ctx], seq.to_vec()),
+        Tensor::u32(vec![1, ctx], (0..ctx as u32).collect()),
+    ];
+    ins.extend(ple);
+    let out = tessera_interp::run(&fwd, w, 0, &ins).unwrap();
     argmax_rows(out[0].floats().unwrap(), cfg.stack.vocab as usize)
 }
 
@@ -79,12 +59,8 @@ fn sparse_step_matches_forward() {
         let step = stepper::<PlainLatent>(&cfg);
         let w = weights(&program::<PlainLatent>(&cfg), &mut Noise(seed));
         let seq: Vec<u32> = (0..ctx).map(|i| ((i * 5 + 1) % 31) as u32).collect();
-        let want = fwd_argmax(&cfg, &w, &seq);
-        let rows: Vec<Row> = seq
-            .iter()
-            .enumerate()
-            .map(|(p, &t)| row(0, t, p as u32))
-            .collect();
+        let want = fwd_argmax(&cfg, &w, &seq, None);
+        let rows: Vec<Row> = (0..ctx).map(|p| row(0, seq[p], p as u32)).collect();
         let mut eng = if paged {
             let mut r = tessera_engine::Recipe::default();
             r.share_kept(128);
@@ -107,8 +83,7 @@ fn sparse_step_matches_forward() {
 fn hy4_vision_runs() {
     use tessera_engine::hy4::{VisionConfig, vision_program};
     use tessera_engine::progress::Progress;
-    use tessera_engine::{Linear, Model, Pick, Recipe, Settings, Tensor, Weight};
-
+    use tessera_engine::{Linear, Model, Recipe, Weight};
     let vc = VisionConfig::small();
     let g = vision_program::<Linear>(&vc);
     let ws: Vec<Weight> = g
@@ -127,10 +102,7 @@ fn hy4_vision_runs() {
             ))
         })
         .collect();
-    let host = Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    };
+    let host = host_settings();
     let mut model =
         Model::open_loaded(g, &Recipe::default(), &host, &ws, &Progress::default()).unwrap();
     let d = vc.patch_dim() as usize;

@@ -18,14 +18,8 @@ fn keep_bf16_kept_guards() {
     assert_eq!(recipe.pins.kept.name(), FP8_FORM.name());
     keep_bf16_kept(&mut recipe);
     assert_eq!(recipe.pins.kept.name(), BF16_FORM.name());
-    assert!(
-        recipe
-            .pins
-            .spots
-            .iter()
-            .all(|s| s.kept.is_none_or(|f| f.name() == BF16_FORM.name()))
-    );
-
+    let bf16 = |f: &dyn tessera_engine::form::Load| f.name() == BF16_FORM.name();
+    assert!(recipe.pins.spots.iter().all(|s| s.kept.is_none_or(bf16)));
     let mut f32_recipe = Recipe {
         pins: Pins::default().kept(BF16_FORM),
         dtype: vec![Dtype::parse("@kept=f32").unwrap()],
@@ -43,17 +37,14 @@ fn split_kept_multi_step() {
     use tessera_engine::shared::PlainExperts;
     use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
     use tessera_lower::{Device, lower};
-
     let cfg = Config::small();
     let dev = Device::default();
     let sizes = [(Seqs, 2), (Rows, 1), (Context, 16), (Segments, 1)];
-
     // Single-step graph packs kept tensors into one arena.
     let single = lower(&tts_stepper::<PlainExperts>(&cfg), 0, &sizes, &dev).unwrap();
     let single_bufs: HashSet<u32> = single.kept.iter().map(|(_, s)| s.buffer).collect();
     assert!(single.kept.len() > 1);
     assert_eq!(single_bufs.len(), 1);
-
     // Multi-step graph gives each kept tensor its own buffer.
     let tower = tower_stepper(&cfg.tower, 2, 16);
     for entry in [0, 1] {
@@ -76,7 +67,6 @@ fn native_exact(
     use tessera_engine_hooks::resolve_activations;
     use tessera_gpukit::Platform;
     use tessera_lower::{Device, lower};
-
     let mut recipe = Recipe {
         pins: Pins::all(BF16_FORM)
             .native_activations()
@@ -119,7 +109,6 @@ fn native_exact(
 fn vision_native_exact() {
     use tessera_engine::Linear;
     use tessera_engine::nemotron_parse::{Config, MERGED, VisionConfig, vision_program};
-
     let vcfg = VisionConfig {
         depth: 2,
         ..Config::nemotron_parse_vision(3200)
@@ -143,7 +132,6 @@ fn vision_native_exact() {
 fn glm53_vision_native_exact() {
     use tessera_engine::Linear;
     use tessera_engine::glm53_vision::{Config, MERGED, vision_program};
-
     let vcfg = Config::glm53(8000);
     let g = vision_program::<Linear>(&vcfg);
     let gpus = [

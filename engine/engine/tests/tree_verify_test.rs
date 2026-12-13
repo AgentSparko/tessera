@@ -1,6 +1,6 @@
 //! End-to-end MLA tree-mask verification and snapshot KV compaction parity.
 
-use tessera_engine::testing::{open_engine, row};
+use tessera_engine::testing::{argmax_rows, open_engine, row};
 use tessera_engine::{Engine, Row};
 use tessera_engine_hooks::{Hooks, Pick, VerifyOut};
 use tessera_graph::Graph;
@@ -29,14 +29,6 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
         assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
         acc.max((x - y).abs())
     })
-}
-
-fn argmax(row: &[f32]) -> u32 {
-    let best = row
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b));
-    best.map(|(i, _)| i as u32).unwrap()
 }
 
 fn rows_at(toks: &[u32], base: u32) -> Vec<Row> {
@@ -82,7 +74,6 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
     let tr = rows_at(&tokens, base);
     let rp: Vec<u32> = depths.iter().map(|&d| base + d).collect();
     let meta = make_meta(base, &parents);
-
     let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
     assert!(Hooks::has_tree_verify(&eng));
     eng.fill(&rows_at(&prompt, 0)).unwrap();
@@ -97,7 +88,6 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
         (tl.len(), tt.len()),
         (tokens.len() * vocab, tokens.len() * tw)
     );
-
     // Compare every tree node against independent linear target runs.
     let branches: [&[usize]; 3] = [&[0, 1, 4, 6], &[0, 1, 3], &[0, 2, 5]];
     let mut ref_a = None;
@@ -113,7 +103,6 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
             ref_a = Some(re);
         }
     }
-
     // Greedy Pick::Top mode must match exact argmax of tree logits.
     let mut top = open_engine(&g, &w, ctx, &recipe, settings);
     top.fill(&rows_at(&prompt, 0)).unwrap();
@@ -122,10 +111,7 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
     let VerifyOut::Ids(tids) = tout else {
         panic!("expected greedy ids");
     };
-    for node in 0..tokens.len() {
-        assert_eq!(tids[node], argmax(&tl[node * vocab..(node + 1) * vocab]));
-    }
-
+    assert_eq!(tids, argmax_rows(&tl, vocab));
     // Compact accepted branch A and decode 3 follow-up tokens.
     let (s4, d4) = (
         [base, base + 1, base + 4, base + 6],
@@ -136,9 +122,9 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
     for (k, &tok) in [10u32, 15, 4].iter().enumerate() {
         let r = [row(0, tok, base + 4 + k as u32)];
         let ((gl, _), (wl, _)) = (eng.last_logits(&r).unwrap(), ref_a.last_logits(&r).unwrap());
-        assert!(max_diff(&gl, &wl) <= 1e-4 && argmax(&gl) == argmax(&wl));
+        let best = |l: &[f32]| argmax_rows(l, l.len());
+        assert!(max_diff(&gl, &wl) <= 1e-4 && best(&gl) == best(&wl));
     }
-
     // Verify odd-length padding and empty-slice invariant checks.
     let (s3, d3) = ([base, base + 1, base + 3], [base, base + 1, base + 2]);
     top.compact_kv(&[0; 3], &s3, &d3).unwrap();

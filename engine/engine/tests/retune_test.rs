@@ -6,7 +6,7 @@ use tessera_engine::testing::{
     collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_engine, req,
     row, run_reuse, toy_decoder, two_place,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, Knobs, Request, Row};
+use tessera_engine::{Batch, Engine, Event, Fair, Knobs, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, Wires, kept};
 use tessera_models::mla;
@@ -94,16 +94,8 @@ fn check_ranked_retune() {
     let prefill = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
     let decode = [row(0, 4, 4)];
     let open = |s, c| {
-        let ctl: Box<dyn Transport> = Box::new(c);
-        let mut e = Engine::open_ranked(
-            graph.clone(),
-            16,
-            (&base, &settings),
-            two_place(false),
-            s,
-            ctl,
-        )
-        .unwrap();
+        let (ctl, cfg): (Box<dyn Transport>, _) = (Box::new(c), (&base, &settings));
+        let mut e = Engine::open_ranked(graph.clone(), 16, cfg, two_place(false), s, ctl).unwrap();
         e.ready().unwrap();
         e.load(&float_weights(&graph, 3)).unwrap();
         e
@@ -144,16 +136,8 @@ fn check_ranked_retune() {
 }
 
 fn step_both(engine: &mut Engine) -> Vec<f32> {
-    let seq0: Vec<Row> = [1, 2, 3, 4]
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| row(0, t, i as u32))
-        .collect();
-    let seq1: Vec<Row> = [9, 8, 7, 6]
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| row(1, t, i as u32))
-        .collect();
+    let seq0: Vec<Row> = (0..4).map(|i| row(0, i + 1, i)).collect();
+    let seq1: Vec<Row> = (0..4).map(|i| row(1, 9 - i, i)).collect();
     let _ = engine.step(&seq0).unwrap();
     let _ = engine.step(&seq1).unwrap();
     engine.last_logits(&[row(0, 5, 4), row(1, 5, 4)]).unwrap().0
@@ -163,14 +147,7 @@ fn alias_slots(engine: &mut Engine, prefix: &[u32]) {
     let mut batch = Batch::new(engine, Box::new(Fair));
     batch.reuse();
     let submit = |batch: &mut Batch<'_>, tokens: Vec<u32>| {
-        batch.submit(
-            Request {
-                tokens,
-                max_tokens: 2,
-                ..Request::default()
-            },
-            Box::new(|_| true),
-        );
+        batch.submit(req(&tokens, 2), Box::new(|_| true));
     };
     submit(&mut batch, [prefix, &[1, 2]].concat());
     while batch.step().unwrap() {}
@@ -202,11 +179,9 @@ fn retune_resets_prefix() {
         // Direct step proves retune unaliased lanes without Batch::new.
         let mut clean = open_engine(&g, &w, 64, &bf16, &settings);
         assert_eq!(step_both(&mut engine), step_both(&mut clean));
-
         let exact_toks = run_reuse(&mut open_engine(&g, &w, 64, &base, &settings), &prompt, 3);
         assert!(engine.retune(&base).unwrap());
         assert_eq!(run_reuse(&mut engine, &prompt, 3), exact_toks);
-
         // Attached disk KV falls back to full reload.
         engine
             .set_kv_store(&KvConfig::parse("ram:,size=16M;ram:,size=16M").unwrap())
@@ -248,7 +223,6 @@ fn inflight_batch_coalesce() {
         rx
     };
     let done = |v: &[Event]| v.iter().any(|e| matches!(e, Event::Done(_)));
-
     // Simultaneous cold burst with unrelated short request behind follower.
     let mut eng = open_engine(&g, &w, 128, &recipe, &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
@@ -267,7 +241,6 @@ fn inflight_batch_coalesce() {
     }
     assert_eq!(kept_k(&evs[1]), Some(48));
     assert_eq!(evs.iter().map(|e| collect_ids(e)).collect::<Vec<_>>(), cold);
-
     // Pre-cut leader preemption unblocks held follower cleanly.
     let mut eng = open_engine(&g, &w, 128, &make(128, Some("batch:rows=80")), &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
@@ -290,7 +263,6 @@ fn inflight_batch_coalesce() {
     while batch.step().unwrap() {}
     fol_evs.extend(fol.try_iter());
     assert_eq!(collect_ids(&fol_evs), cold[1]);
-
     // Context retirement re-admits a queued follower.
     let mut eng = open_engine(&g, &w, 128, &make(128, Some("batch:rows=32")), &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
@@ -302,7 +274,6 @@ fn inflight_batch_coalesce() {
     let ctx_rx = record(&mut batch, &full1, 2);
     while batch.step().unwrap() {}
     assert!(done(&ctx_rx.try_iter().collect::<Vec<_>>()));
-
     // Leader abort unblocks held follower cleanly.
     let mut eng = open_engine(&g, &w, 128, &recipe, &s);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
