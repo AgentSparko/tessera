@@ -823,4 +823,30 @@ fn draft_knob_helpers() {
     ] {
         assert!(f(&[bad.into()]).is_err(), "{bad}");
     }
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
+    let s = Settings {
+        backend: tessera_engine::Pick::Cpu,
+        ..Settings::default()
+    };
+    let e = Engine::open(g.clone(), 16, &Recipe::default(), &s).unwrap();
+    let wants = tessera_lower::Wants::role(&g, 0, Role::Tokens);
+    let dp = tessera_engine::Probe::for_draft(tessera_engine::DraftProbe {
+        graph: &g,
+        wants,
+        slots: 1,
+        context: 16,
+        block: 4,
+        cost: &e.probe().cost,
+        name: e.device(),
+    });
+    let dec = dp
+        .explain(&Recipe::default(), tessera_engine::Launch::Decode(1))
+        .unwrap();
+    let pre = dp
+        .explain(&Recipe::default(), tessera_engine::Launch::Prefill(8))
+        .unwrap();
+    assert_eq!(
+        (dec.report.label.as_str(), pre.report.label.as_str()),
+        ("rows=4", "prefill rows=8")
+    );
 }

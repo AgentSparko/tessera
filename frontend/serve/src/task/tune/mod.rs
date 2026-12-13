@@ -12,7 +12,7 @@ use crate::{Slot, reply};
 use serde_json::Value;
 use std::sync::Arc;
 use tessera_engine::settings::FAST_MAX_ROWS;
-use tessera_engine::{Engine, Graph, Recipe};
+use tessera_engine::{Engine, Graph, Probe, Recipe};
 use tessera_tasks::api::{Generator, Model, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
 pub(in crate::task) use tuner::{Asked, prepare, reopen};
@@ -85,11 +85,15 @@ pub(crate) struct Served {
     pub tune: Option<Arc<dyn Tune>>,
 }
 
+/// Drafter probe and initial recipe for `--tune`.
+pub(crate) type DraftInit<'a> = (Probe, &'a Recipe);
+
 /// Builds a speculative loop's tuner on `wake`.
 fn build_tuner(
     load: &Load,
     engine: &mut Engine,
     (graph, recipe): (&Graph, &Recipe),
+    draft: Option<DraftInit<'_>>,
     wake: &Wake,
     batched: bool,
 ) -> Tuner {
@@ -100,26 +104,31 @@ fn build_tuner(
         false => (o.max_batch_rows.unwrap_or(FAST_MAX_ROWS), 1),
     };
     let waker = (Waker::Feed(wake.clone()), load.asks.clone());
-    let tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker);
-    let tuner = tuner.ranked(!o.ranks.alone()).slots(slots);
+    let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
+        .ranked(!o.ranks.alone())
+        .slots(slots);
+    if let Some((probe, dr)) = draft {
+        tuner = tuner.with_draft(probe, dr);
+    }
     tuner.attach(engine);
     tuner
 }
 
 impl Served {
-    /// Tunes `engine` at `at`. One rank reloads under `mode`.
+    /// Tunes `engine` at `at`, with optional drafter probe.
     pub(crate) fn new(
         load: &Load,
         generate: Generate,
         engine: &mut Engine,
         at: Option<(&Graph, &Recipe)>,
+        draft: Option<DraftInit<'_>>,
         batched: bool,
         mode: Option<ReloadMode>,
     ) -> (Self, Option<Arc<Tuner>>) {
         let wake = Wake::default();
         let (tune, live) = match at {
             Some(at) => {
-                let tuner = build_tuner(load, engine, at, &wake, batched);
+                let tuner = build_tuner(load, engine, at, draft, &wake, batched);
                 match mode.filter(|_| load.options.ranks.alone()) {
                     Some(mode) => {
                         let tuner = Arc::new(tuner.reload_mode(mode));

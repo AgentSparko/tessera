@@ -3,10 +3,11 @@
 use crate::ranks::{Variant, Variants, pick_graph};
 use crate::{Engine, Error, Row, launch_of};
 use serde::Deserialize;
-use tessera_engine_hooks::resolve_engine;
-use tessera_graph::DimName::{Context, Segments};
+use tessera_engine_hooks::{context_bucket, resolve_engine};
+use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
+use tessera_speculate::DraftProbe;
 
 /// The launch a report lowers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -155,11 +156,38 @@ pub struct Probe {
     context: usize,
     pub cost: Device,
     name: String,
+    /// Drafter `(wants, block)` when probing a drafter.
+    draft: Option<(Wants, usize)>,
 }
 
 impl Probe {
+    /// A drafter's graph and device, to lower elsewhere.
+    pub fn for_draft(p: DraftProbe<'_>) -> Self {
+        Self {
+            graph: p.graph.clone(),
+            owned: None,
+            split: None,
+            split_owned: None,
+            full: 0,
+            taps: false,
+            slots: p.slots,
+            context: p.context,
+            cost: p.cost.clone(),
+            name: p.name,
+            draft: Some((p.wants, p.block.max(1))),
+        }
+    }
+
+    /// Draft block size when probing a drafter.
+    pub fn draft_block(&self) -> Option<usize> {
+        self.draft.map(|(_, block)| block)
+    }
+
     /// Lowers `launch` as `recipe` would, on this device.
     pub fn explain(&self, recipe: &Recipe, launch: Launch) -> Result<Lowered, Error> {
+        if let Some((wants, block)) = self.draft {
+            return self.explain_draft(recipe, launch, wants, block);
+        }
         let (sizes, _) = launch_of(
             &crate::retune::FIRST,
             &[0],
@@ -178,6 +206,46 @@ impl Probe {
             device: &device,
         };
         view.explain(&mut Cache::default(), launch)
+    }
+
+    fn explain_draft(
+        &self,
+        recipe: &Recipe,
+        launch: Launch,
+        wants: Wants,
+        block: usize,
+    ) -> Result<Lowered, Error> {
+        let (rows, prefill) = match launch {
+            Launch::Decode(r) => (r, false),
+            Launch::Prefill(r) => (r, true),
+        };
+        let max_rows = self.context.max(self.slots.saturating_mul(block));
+        let filled = rows.max(block).min(max_rows.max(block));
+        let c = context_bucket(filled.saturating_add(block), self.context);
+        let mut sizes = vec![
+            (Seqs, self.slots as u64),
+            (Rows, filled as u64),
+            (Context, c),
+            (Segments, 1),
+        ];
+        if self.graph.dims.iter().any(|d| d.name == Picks) {
+            sizes.push((Picks, 1));
+        }
+        let device = self.cost.clone().with(recipe);
+        let device = resolve_engine(&device, &self.graph, 0, &sizes)?;
+        let upto = &[Context, Segments];
+        let mut plans = Cache::default();
+        let mut report = plans.explain(&self.graph, 0, wants, &sizes, upto, &device)?;
+        let plan = plans.wanting(&self.graph, 0, wants, &sizes, upto, &device)?;
+        report.label = match prefill {
+            true => format!("prefill rows={filled}"),
+            false => format!("rows={filled}"),
+        };
+        Ok(Lowered {
+            report,
+            plan: plan.0.clone(),
+            picked: Picked::Base,
+        })
     }
 
     /// The device's name.
@@ -222,6 +290,7 @@ impl Engine {
             context: self.context,
             cost: self.device.clone(),
             name: self.device(),
+            draft: None,
         }
     }
 }

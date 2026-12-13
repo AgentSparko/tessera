@@ -2,6 +2,7 @@
 
 mod kv;
 
+use crate::DraftProbe;
 pub(crate) use crate::mtp_headless::take_cols;
 use crate::mtp_headless::{
     ChainHid, draft_batch_headless, draft_mtp_headless, mtp_buckets, mtp_row_bucket, pad_tail,
@@ -272,6 +273,19 @@ impl MtpDrafter {
         let p = self.core.peak_bytes(self.wants(), depth + 1, pre);
         self.wants_conf()
             .map_or(p, |(w, _)| p.max(self.core.peak_bytes(w, depth + 1, pre)))
+    }
+
+    /// Graph, wants, dimensions and device for offline lowering probes.
+    pub fn probe_parts(&self) -> DraftProbe<'_> {
+        DraftProbe {
+            graph: &self.core.graph,
+            wants: self.wants(),
+            slots: self.core.slots,
+            context: self.core.context,
+            block: 1,
+            cost: &self.core.device,
+            name: self.core.runner.device(),
+        }
     }
 
     pub fn wants(&self) -> Wants {

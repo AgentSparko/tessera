@@ -323,11 +323,11 @@ fn drain_on_apply(tuner: &Tuner) {
 #[test]
 fn spec_measures() {
     spec_load(&[], None, |load, engine, at, slot| {
-        let (live, tuner) = Served::new(load, words(), engine, Some(at), true, FULL);
+        let (live, tuner) = Served::new(load, words(), engine, Some(at), None, true, FULL);
         let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
         assert!(live.tune.unwrap().apply(body).is_ok());
         drain_on_apply(&tuner.unwrap());
-        let served = Served::new(load, words(), engine, Some(at), true, None).0;
+        let served = Served::new(load, words(), engine, Some(at), None, true, None).0;
         let stop = AtomicBool::new(false);
         let (ended, (got, refused)) = std::thread::scope(|s| {
             let asked = s.spawn(|| ask(slot, &stop));
@@ -344,12 +344,12 @@ fn spec_measures() {
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
     spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
-        let (fixed, live) = Served::new(load, words(), engine, Some(at), true, FULL);
+        let (fixed, live) = Served::new(load, words(), engine, Some(at), None, true, FULL);
         assert!(live.is_none());
         let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");
         let mut schema = |batched| {
-            let served = Served::new(load, words(), engine, Some(at), batched, None).0;
+            let served = Served::new(load, words(), engine, Some(at), None, batched, None).0;
             served.tune.unwrap().schema()
         };
         let (one, many) = (schema(false), schema(true));

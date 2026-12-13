@@ -37,6 +37,7 @@ mod task_test;
 mod text;
 #[cfg(test)]
 mod text_test;
+pub mod tune;
 pub mod vision;
 #[cfg(test)]
 mod vision_test;

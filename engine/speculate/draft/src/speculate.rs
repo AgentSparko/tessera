@@ -1,5 +1,6 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
+use crate::DraftProbe;
 use crate::launch::{D2tMap, ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -354,6 +355,19 @@ impl Drafter {
     /// Returns the name of the backend device running this drafter.
     pub fn device(&self) -> String {
         self.core.runner.device()
+    }
+
+    /// Graph, wants, dimensions and device for offline lowering probes.
+    pub fn probe_parts(&self) -> DraftProbe<'_> {
+        DraftProbe {
+            graph: &self.core.graph,
+            wants: self.draft_wants(),
+            slots: self.core.slots,
+            context: self.core.context,
+            block: self.block,
+            cost: &self.core.device,
+            name: self.core.runner.device(),
+        }
     }
 
     /// Splits one transport into `N` alternating handles.

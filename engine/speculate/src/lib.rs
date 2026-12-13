@@ -21,7 +21,7 @@ pub use spec_len::{CostModel, SpecLen, SpecStats};
 pub use speculate::Speculate;
 pub use tessera_speculate_core::adaptive::ModeTokens;
 use tessera_speculate_core::{draft_vocab, spec_len, suffix};
-pub use tessera_speculate_draft::{DflyDrafter, Drafter, MtpDrafter};
+pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter};
 
 #[doc(hidden)]
 pub use batch_dual::round::SlotDraft;

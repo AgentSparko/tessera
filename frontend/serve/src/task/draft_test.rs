@@ -59,7 +59,7 @@ fn mtp_recipe_paged() {
 
 #[test]
 fn retune_target_paths() {
-    use super::{draft::retune_target, intake::Waker, tune::Asked, tune::ReloadMode, tune::Tuner};
+    use super::{draft::retune_step, intake::Waker, tune::Asked, tune::ReloadMode, tune::Tuner};
     use tessera_engine::{Engine, Norm, Recipe, turns::Turns};
     use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
     use tessera_tasks::api::Tune;
@@ -71,7 +71,11 @@ fn retune_target_paths() {
     let ask = Turns::new(crate::mocks::RULES).seat("m", 0, 0).asker();
     let t = Tuner::new("m", &eng, &g, 4, &cur, (Waker::Seat(ask), None))
         .reload_mode(ReloadMode::Retune);
-    let call = |e: &mut Engine, c: &mut Recipe, a| retune_target((&o, &s), (e, c), a, &t, (4, 8));
+    let call = |e: &mut Engine, c: &mut Recipe, a: Asked| {
+        let (err, fatal) = retune_step((&o, &s), (e, c), a.recipe, (4, 8));
+        t.loaded(e, c, 0.0, err);
+        fatal.map_or(Ok(()), Err)
+    };
     let ok = br#"{"recipe":{"shape":[["spec:tree_budget",8],["attn_res:warps",4]]}}"#;
     assert_eq!(t.apply(ok).unwrap()["live"], false);
     call(&mut eng, &mut cur, t.take().unwrap()).unwrap();
@@ -87,6 +91,7 @@ fn retune_target_paths() {
     (bad.favor, bad.require_favored) = (Some("no_such_rule".into()), true);
     let a = Asked {
         recipe: bad,
+        draft: None,
         ask: vec![],
         live: false,
     };
