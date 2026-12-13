@@ -3898,6 +3898,7 @@ dependencies = [
 name = "tessera-tokenize"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "fancy-regex",
  "rmp-serde",
  "serde",

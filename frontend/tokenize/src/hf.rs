@@ -2,6 +2,7 @@
 
 use super::Error;
 use super::prefix_cache::PrefixCache;
+use super::tiktoken;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
@@ -30,7 +31,7 @@ impl Hf {
         Ok(Self(tok, None, cache))
     }
 
-    /// Loads `tokenizer.json`, `tokenizer-compat/tokenizer.json`, or `vocab.json` and `merges.txt`.
+    /// Loads a tokenizer, rank, or vocabulary file.
     pub fn open_dir(dir: &Path) -> Result<Self, Error> {
         let fast = dir.join("tokenizer.json");
         if fast.is_file() {
@@ -39,6 +40,9 @@ impl Hf {
         let compat = dir.join("tokenizer-compat").join("tokenizer.json");
         if compat.is_file() {
             return Self::open(&compat);
+        }
+        if dir.join(tiktoken::FILE).is_file() {
+            return Self::from_json(&serde_json::to_vec(&tiktoken::document(dir)?)?);
         }
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");

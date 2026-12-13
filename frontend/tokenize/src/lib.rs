@@ -7,5 +7,8 @@ mod prefix_cache;
 #[cfg(test)]
 mod prefix_cache_test;
 pub mod spacy;
+mod tiktoken;
+#[cfg(test)]
+mod tiktoken_test;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
