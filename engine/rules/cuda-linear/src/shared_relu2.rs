@@ -39,8 +39,8 @@ const F_R_SQ: u8 = 16;
 fn pre_len(m: usize, k: usize) -> usize {
     m.div_ceil(64) * (k / BLOCK) * 8 * 512
 }
-fn is_mul1(d: &Dense) -> bool {
-    d.turned() && d.k2 == 8 && d.book == 1
+fn is_sr2_k4(d: &Dense) -> bool {
+    d.turned() && d.k2 == 8 && matches!(d.book, 1 | 3)
 }
 fn is_bf16(name: &str) -> Option<bool> {
     (name == "bf16" || name == "f32").then_some(name == "bf16")
@@ -144,6 +144,9 @@ fn sr2_source(k: &SharedRelu2) -> Source {
     }
     defs.extend(k.2.2.map(|v| (bd, v as usize)));
     defs.extend(k.5.map(|v| ("SR2_EVICT", v as usize)));
+    if k.6 != 1 {
+        defs.push(("SR2_BOOK", k.6 as usize));
+    }
     let io = io_defs(defs, k.3 & F_X != 0, k.3 & F_Y != 0, false);
     shared_relu2_source_with(sr2_entry(k), io)
 }
@@ -161,7 +164,15 @@ fn sr2_source(k: &SharedRelu2) -> Source {
     source = sr2_source(self),
     launches = sr2_launches,
     load = sr2_load,
-    load_key = tessera_lower::load_key((self.0, self.1, self.2, self.3, self.4.name(), self.5)),
+    load_key = tessera_lower::load_key((
+        self.0,
+        self.1,
+        self.2,
+        self.3,
+        self.4.name(),
+        self.5,
+        self.6,
+    )),
     unproven,
 )]
 struct SharedRelu2(
@@ -171,6 +182,7 @@ struct SharedRelu2(
     u8,
     &'static dyn Stored,
     Option<u32>,
+    u32,
 );
 
 fn sr2_load(k: &SharedRelu2, _: usize) -> Option<Load> {
@@ -240,7 +252,7 @@ fn sr2_draft(
     reads: impl IntoIterator<Item = Read>,
     out_len: usize,
 ) -> Draft {
-    let kern = SharedRelu2(kind, [d.m, d.n, d.k], cfg, flags, d.form, evict);
+    let kern = SharedRelu2(kind, [d.m, d.n, d.k], cfg, flags, d.form, evict, d.book);
     let mut draft = Draft::new(kern, reads, out_len);
     if cfg.0 > 1 {
         let cnt = (d.n / BLOCK) * d.m.div_ceil(cfg.1);
@@ -371,13 +383,20 @@ fn dispatch(
 ) -> Option<Result<Vec<Draft>, String>> {
     let target = plan_target(tree, up.m);
     let tune = DtrTune::at(&tree.knobs, target, RULE);
+    let pmul = up.book == 3 || dn.is_some_and(|d| d.book == 3);
     if up.m >= tune.prefill_min_rows() {
         let split = pre_sk_splits(&tree.knobs, target).is_some_and(|s| s > 1)
             || tune.splits().is_some_and(|s| s > 1);
-        if split || !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120) {
+        if split
+            || (pmul && tune.mx8_f16() == 0)
+            || !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+        {
             return None;
         }
         return Some(plan_prefill(tree, up, dn, rf));
+    }
+    if pmul {
+        return None;
     }
     Some(plan_decode(tree, up, dn, rf))
 }
@@ -385,11 +404,11 @@ fn dispatch(
 /// Fused shared-expert `down(relu2(up(x)))` and standalone `relu2(up(x))` rule.
 fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(dn) = dense_pick(tree, at)
-        && is_mul1(&dn)
+        && is_sr2_k4(&dn)
         && !tree.root(dn.x)
         && let Some((up_t, r_bf, sq_bf)) = match_relu2(tree, dn.x)
         && let Some(up) = dense_pick(tree, up_t)
-        && is_mul1(&up)
+        && is_sr2_k4(&up)
         && up.m == dn.m
         && up.n == dn.k
     {
@@ -403,7 +422,7 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let (up_t, r_bf, sq_bf) = match_relu2(tree, at)?;
     let up = dense_pick(tree, up_t)?;
-    if !is_mul1(&up) {
+    if !is_sr2_k4(&up) {
         return None;
     }
     let up_mm = find_matmul(tree, up_t, None, 12).unwrap_or(up_t);

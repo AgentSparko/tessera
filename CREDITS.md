@@ -14,3 +14,4 @@ tessera is brought to you by the following contributors:
 - knapcio (@knapcio, X: @majewskizby)
 - maxious (@maxious, X: @maxious)
 - itsnimbus (@itsnimbus)
+- sethforprivacy (@sethforprivacy)

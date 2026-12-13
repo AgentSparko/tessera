@@ -13,6 +13,9 @@ constexpr u32 DTR_TILE = trellis::MX8_TILE, DTR_STRIDE = 8u * DTR_TILE;
 #ifndef SR2_EVICT
 #define SR2_EVICT 1
 #endif
+#ifndef SR2_BOOK
+#define SR2_BOOK trellis::BOOK_MUL1
+#endif
 #ifndef SR2_DEC_T1_BLK
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #define SR2_DEC_T1_BLK 4
@@ -246,11 +249,16 @@ static __device__ __forceinline__ void sr2_cp16_zfill(void* smem, const void* gm
 static __device__ __forceinline__ u32 sr2_h2x2_e4m3x4(u32 h0, u32 h1) { u32 r; asm("{.reg .b16 q0, q1; cvt.rn.satfinite.e4m3x2.f16x2 q0, %1; cvt.rn.satfinite.e4m3x2.f16x2 q1, %2; mov.b32 %0, {q0, q1};}" : "=r"(r) : "r"(h0), "r"(h1)); return r; }
 static __device__ __forceinline__ void sr2_decode_k4_mul1_e4m3(u32 raw, u32 prev_lane, u32& r_lo, u32& r_hi) {
     u32 a = __shfl_sync(0xFFFFFFFFu, raw, prev_lane), hi = trellis::shf_l(raw, a, 20u);
+    if constexpr (SR2_BOOK == trellis::BOOK_PMUL1X_F16) {
+        r_lo = sr2_h2x2_e4m3x4(trellis::decode_state_e4m3_h2<trellis::BOOK_PMUL1X_F16>(hi >> 12u), trellis::decode_state_e4m3_h2<trellis::BOOK_PMUL1X_F16>((hi >> 4u) & 0xFFFFFu));
+        r_hi = sr2_h2x2_e4m3x4(trellis::decode_state_e4m3_h2<trellis::BOOK_PMUL1X_F16>((raw >> 8u) & 0xFFFFFu), trellis::decode_state_e4m3_h2<trellis::BOOK_PMUL1X_F16>(raw & 0xFFFFFu));
+        return;
+    }
     r_hi = sr2_h2x2_e4m3x4(trellis::decode_pair_f16x2<trellis::BOOK_MUL1>((raw >> 12u) & 0xFFFFu, trellis::prmt(raw, 0u, 0x4421u)), trellis::decode_pair_f16x2<trellis::BOOK_MUL1>((raw >> 4u) & 0xFFFFu, raw & 0xFFFFu));
     r_lo = sr2_h2x2_e4m3x4(trellis::decode_pair_f16x2<trellis::BOOK_MUL1>(hi >> 16u, (hi >> 12u) & 0xFFFFu), trellis::decode_pair_f16x2<trellis::BOOK_MUL1>(trellis::prmt(hi, 0u, 0x4421u), raw >> 16u));
 }
 template <u32 NT> static __device__ __forceinline__ void sr2_blk_mma_mx8(const u8*& wg, u64 sG, bool has_nxt, const u32* btab, u32 lane, u32 prev_lane, u32& raw0, u32& raw1, float acc[NT][4]) {
-    constexpr u32 NQ = NT >> 2u; u32 sb4[NQ]; trellis::load_sb4_mx8<NT>(btab, lane, sb4);
+    constexpr u32 NQ = NT >> 2u, SA = (SR2_BOOK == trellis::BOOK_PMUL1X_F16) ? 128u : 127u; u32 sb4[NQ]; trellis::load_sb4_mx8<NT>(btab, lane, sb4);
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
         u32 fa[4]; sr2_decode_k4_mul1_e4m3(raw0, prev_lane, fa[0], fa[1]); sr2_decode_k4_mul1_e4m3(raw1, prev_lane, fa[2], fa[3]);
@@ -259,7 +267,7 @@ template <u32 NT> static __device__ __forceinline__ void sr2_blk_mma_mx8(const u
 #pragma unroll
         for (u32 t_i = 0u; t_i < 4u; t_i++) {
 #pragma unroll
-            for (u32 q = 0u; q < NQ; q++) { u32 ti = (q << 2u) + t_i; const u32* tile = btab + ti * trellis::MX8_TILE; uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u)); u32 fb[2] = {b2.x, b2.y}; trellis::mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i)); }
+            for (u32 q = 0u; q < NQ; q++) { u32 ti = (q << 2u) + t_i; const u32* tile = btab + ti * trellis::MX8_TILE; uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u)); u32 fb[2] = {b2.x, b2.y}; trellis::mma_mx8_bt(acc[ti], fa, fb, SA, sb4[q], u16(p), u16(t_i)); }
         }
     }
 }
@@ -294,6 +302,7 @@ template <u32 NT, bool SPLIT, bool RELU2, bool ROT_OUT> static __device__ __forc
             if (has_nxt) { x0 += DTR_STRIDE; if constexpr (NT == 16u) x1 += DTR_STRIDE; sr2_load_x_ptr<NT>(sm.k.btab[bst ^ 1u], x0, x1, nv0, nv1, tid); matmul::cp_commit(); }
             sr2_blk_mma_mx8<NT>(wg, sG, has_nxt, sm.k.btab[bst], lane, prev_lane, raw0, raw1, acc);
         }
+        trellis::scale_acc<SR2_BOOK, NT>(acc);
     }
     u32 bx_e = blockIdx.x, by_e = blockIdx.y; asm volatile("" : "+r"(bx_e), "+r"(by_e));
     u32 nblk_e = n >> 7u, mb_e = (m + 8u * NT - 1u) / (8u * NT), ob_e, rblk_e, p_e = 0u;
