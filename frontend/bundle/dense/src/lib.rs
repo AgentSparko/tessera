@@ -9,3 +9,5 @@ mod gguf;
 #[cfg(test)]
 mod names_test;
 pub mod taps;
+#[cfg(test)]
+mod taps_test;
