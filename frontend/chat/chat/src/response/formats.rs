@@ -1,10 +1,19 @@
 //! Built-in `response_template`s, and the block markers of any.
 
-use super::call::json_wrapper_keys;
-use super::{BlockSpec, Body, Opener, ResponseParser};
-use crate::template::Template;
+use super::call::{
+    json_wrapper_keys, json_wrapper_prefixes, parse_tool_strict, strip_bounded, unique_wrapper_keys,
+};
+use super::closer::Closers;
+use super::json::ObjScan;
+use super::spec::{ContentArgs, TagType, find_tags_close, json_tag_inner, next_tag, unescape_attr};
+use super::tool_stream::ToolState;
+use super::{BlockSpec, Body, Opener, ParsedResponse, ResponseEvent, ResponseParser};
+use crate::template::{FunctionCall, Template, ToolCall};
 use scattered_collect::declarative::gather;
 use serde::Deserialize;
+use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::error::Error;
 
 /// Text the chat template must hold besides the opener.
@@ -240,4 +249,491 @@ impl ResponseParser {
             _ => None,
         }
     }
+
+    /// Validates and parses a forced-tool reply with bounded JSON depth.
+    pub fn parse_forced(
+        &self,
+        forced_prefix: &str,
+        text: &str,
+        in_thinking: bool,
+        in_content: bool,
+        stopped: bool,
+    ) -> Option<ParsedResponse> {
+        if !forced_prefix.is_empty() && text.strip_prefix(forced_prefix).is_none_or(str::is_empty) {
+            return None;
+        }
+        let mut stream = self.stream_with(true, in_thinking, in_content);
+        stream.bad_call = Some(CallCheck::default());
+        let mut events = Vec::new();
+        stream.push(text, &mut events);
+        stream.finish(&mut events);
+        if stopped && stream.unclosed_initial_thinking() {
+            return self.parse_forced(forced_prefix, text, false, in_content, false);
+        }
+        (stream.bad_call.is_none_or(|c| !c.bad) && valid_call_events(&events))
+            .then(|| super::collect_events(events))
+    }
+
+    /// Checks whether a forced-tool reply has valid tool-call blocks.
+    pub fn valid_forced_reply(
+        &self,
+        forced_prefix: &str,
+        text: &str,
+        in_thinking: bool,
+        in_content: bool,
+        stopped: bool,
+    ) -> bool {
+        self.parse_forced(forced_prefix, text, in_thinking, in_content, stopped)
+            .is_some()
+    }
+
+    /// Validates one tool-call block starting `text`, returning its strict calls.
+    pub(super) fn valid_call_block(
+        &self,
+        text: &str,
+        force_buffered: bool,
+    ) -> Option<Vec<ToolCall>> {
+        let block = self.tool_calls.as_ref()?;
+        let (captures, open_len, after_open, mut body, has_close, json_header) =
+            if let Some((captures, after_open)) = block.open.strip(text) {
+                let open_len = text.len() - after_open.len();
+                let (body, close_len) = self.find_call_body(block, text, open_len, after_open);
+                let end = open_len + body.len();
+                let mut state = ToolState::default();
+                let probe_src = if close_len.is_some() || state.header_before(block, text, end) {
+                    text
+                } else {
+                    &text[..end]
+                };
+                let mut probe_out = Vec::new();
+                if !force_buffered {
+                    let mut probe = probe_src.to_string();
+                    state.step(
+                        block,
+                        &self.string_args,
+                        &mut probe,
+                        &mut probe_out,
+                        true,
+                        true,
+                    );
+                }
+                if state.started() {
+                    let json_header = matches!(state, ToolState::JsonArgs { .. })
+                        .then(|| match probe_out.pop() {
+                            Some(ResponseEvent::ToolCallStart { id, kind, name }) => {
+                                Some((id, kind, name))
+                            }
+                            _ => None,
+                        })
+                        .flatten();
+                    if probe_src.len() == text.len() {
+                        (
+                            captures,
+                            open_len,
+                            after_open,
+                            body,
+                            close_len.is_some(),
+                            json_header,
+                        )
+                    } else {
+                        let (c, a) = block.open.strip(probe_src)?;
+                        (c, probe_src.len() - a.len(), a, a, false, json_header)
+                    }
+                } else {
+                    let json_fallback = matches!(
+                        &block.body,
+                        Body::Tags {
+                            json_tag: Some([open, _]),
+                            ..
+                        } if after_open.trim_start().starts_with(open.as_str())
+                    );
+                    let is_tags = matches!(&block.body, Body::Tags { .. }) && !json_fallback;
+                    let ctx = match close_len {
+                        Some(clen) if !is_tags => &text[..end + clen],
+                        Some(_) => text,
+                        None => &text[..end],
+                    };
+                    let (c, a, len) = strip_bounded(block, ctx, end)?;
+                    (
+                        c,
+                        ctx.len() - a.len(),
+                        a,
+                        &a[..len],
+                        close_len.is_some(),
+                        None,
+                    )
+                }
+            } else {
+                let from = block.open.min_close_offset(text);
+                let (body, close_len) = self.find_call_body(block, text, from, &text[from..]);
+                let end = from + body.len();
+                if end == text.len() {
+                    return None;
+                }
+                let is_tags = matches!(&block.body, Body::Tags { .. });
+                let ctx = match close_len {
+                    Some(clen) if !is_tags => &text[..end + clen],
+                    Some(_) => text,
+                    None => &text[..end],
+                };
+                let (c, a, len) = strip_bounded(block, ctx, end)?;
+                (
+                    c,
+                    ctx.len() - a.len(),
+                    a,
+                    &a[..len],
+                    close_len.is_some(),
+                    None,
+                )
+            };
+        if json_header.is_some()
+            && !has_close
+            && !block.close.is_empty()
+            && let Some(end) = ObjScan::value_end(body)
+        {
+            let tail = body[end..].trim_start();
+            if block.close.is_literal_prefix(tail) {
+                body = &body[..end];
+            }
+        }
+        let strict = || {
+            let mut calls =
+                parse_tool_strict(block, captures, after_open, body.len(), &self.string_args)
+                    .filter(|calls| !calls.is_empty())?;
+            if let Some((id, kind, name)) = json_header {
+                if calls.len() != 1 || calls[0].function.name != name {
+                    return None;
+                }
+                calls[0].id = id;
+                calls[0].kind = kind;
+            }
+            Some(calls)
+        };
+        match &block.body {
+            Body::Json(args) => {
+                let prefixes = json_wrapper_prefixes(block.transform.as_ref());
+                (prefixes.is_empty() || unique_wrapper_keys(body.trim(), args, &prefixes))
+                    .then(strict)?
+            }
+            Body::Tags {
+                xtml_attrs,
+                json_tag,
+                ..
+            } => {
+                let prefixes = json_wrapper_prefixes(block.transform.as_ref());
+                if let Some([open, close]) = json_tag
+                    && body.trim_start().starts_with(open.as_str())
+                {
+                    let uniq = prefixes.is_empty()
+                        || json_tag_inner(
+                            after_open,
+                            body.len(),
+                            open,
+                            close,
+                            *xtml_attrs,
+                            &block.close,
+                            true,
+                        )
+                        .is_some_and(|inner| {
+                            unique_wrapper_keys(inner.trim(), &ContentArgs::default(), &prefixes)
+                        });
+                    return uniq.then(strict)?;
+                }
+                let allow_end_fn = text[..open_len].contains("<function=");
+                valid_tag_body(
+                    after_open,
+                    body.len(),
+                    block,
+                    has_close,
+                    allow_end_fn,
+                    &prefixes,
+                )?;
+                strict()
+            }
+            Body::Text => strict(),
+        }
+    }
+
+    fn find_call_body<'a>(
+        &self,
+        block: &BlockSpec,
+        text: &'a str,
+        from: usize,
+        after: &'a str,
+    ) -> (&'a str, Option<usize>) {
+        let json_tag_off = match &block.body {
+            Body::Tags {
+                json_tag: Some([open, _]),
+                ..
+            } => {
+                let t = after.trim_start();
+                t.starts_with(open.as_str())
+                    .then(|| after.len() - t.len() + open.len())
+            }
+            _ => None,
+        };
+        let find_end = |closers: &Closers| match (&block.body, json_tag_off) {
+            (_, Some(off)) => ObjScan::default()
+                .find_closer(closers, &after[off..], true)
+                .map(|(at, len)| (off + at, len)),
+            (Body::Json(args), None) if !args.string_delims.is_empty() => {
+                find_delim_closer(after, &args.string_delims, closers)
+            }
+            _ => {
+                find_tags_close(block, closers, text, from, true).map(|(at, len)| (at - from, len))
+            }
+        };
+        let stop_at = find_end(&self.stops).map(|(at, _)| at);
+        let close_at = find_end(&block.close).filter(|&(at, _)| stop_at.is_none_or(|s| at <= s));
+        match (close_at, stop_at) {
+            (Some((at, len)), _) => (&after[..at], Some(len)),
+            (None, Some(at)) => (&after[..at], None),
+            (None, None) => (after, None),
+        }
+    }
+}
+
+fn find_delim_closer(
+    text: &str,
+    delims: &[[String; 2]],
+    closers: &Closers,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while pos < text.len() {
+        let hit = closers.find_from_for(text, pos, true);
+        let delim = delims
+            .iter()
+            .filter(|[o, c]| !o.is_empty() && !c.is_empty())
+            .filter_map(|[o, c]| text[pos..].find(o.as_str()).map(|r| (pos + r, o.len(), c)))
+            .min_by_key(|(at, _, _)| *at);
+        let quote = text[pos..].find('"').map(|r| pos + r);
+        let next_str = match (delim, quote) {
+            (Some((d_at, _, _)), Some(q_at)) if q_at < d_at => Some((q_at, None)),
+            (Some((d_at, d_len, c)), _) => Some((d_at, Some((d_len, c)))),
+            (None, Some(q_at)) => Some((q_at, None)),
+            (None, None) => None,
+        };
+        let Some((s_at, custom)) = next_str.filter(|&(at, _)| hit.is_none_or(|(h, _)| at < h))
+        else {
+            return hit;
+        };
+        if let Some((o_len, close)) = custom {
+            let after = s_at + o_len;
+            pos = after + text[after..].find(close.as_str())? + close.len();
+        } else {
+            let (mut i, mut esc) = (s_at + 1, false);
+            pos = loop {
+                let b = *bytes.get(i)?;
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    break i + 1;
+                }
+                i += 1;
+            };
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+pub(super) struct CallCheck {
+    pub(super) bad: bool,
+    start: usize,
+    want: Option<Vec<ToolCall>>,
+}
+
+impl CallCheck {
+    pub(super) fn enter(&mut self, parser: &ResponseParser, text: &str, out_len: usize) {
+        self.start = out_len;
+        self.want = parser.valid_call_block(text, false);
+        self.bad |= self.want.is_none();
+    }
+
+    pub(super) fn exit(&mut self, out: &[ResponseEvent]) {
+        let ok = self
+            .want
+            .take()
+            .is_some_and(|want| calls_match(&out[self.start..], &want));
+        self.bad |= !ok;
+    }
+
+    pub(super) fn check_calls(&mut self, parser: &ResponseParser, text: &str, calls: &[ToolCall]) {
+        let ok = parser
+            .valid_call_block(text, true)
+            .is_some_and(|want| want == calls);
+        self.bad |= !ok;
+    }
+}
+
+fn calls_match(events: &[ResponseEvent], want: &[ToolCall]) -> bool {
+    let mut got = Vec::new();
+    let mut cur: Option<(Option<String>, String, String, String)> = None;
+    for ev in events {
+        match ev {
+            ResponseEvent::ToolCall(tc) if cur.is_none() => got.push(tc.clone()),
+            ResponseEvent::ToolCallStart { id, kind, name } if cur.is_none() => {
+                cur = Some((id.clone(), kind.clone(), name.clone(), String::new()));
+            }
+            ResponseEvent::ToolCallArgs(chunk) => {
+                let Some((_, _, _, args)) = &mut cur else {
+                    return false;
+                };
+                args.push_str(chunk);
+            }
+            ResponseEvent::ToolCallEnd => {
+                let Some((id, kind, name, args)) = cur.take() else {
+                    return false;
+                };
+                let Ok(arguments) = serde_json::from_str::<Value>(&args) else {
+                    return false;
+                };
+                if !arguments.is_object() {
+                    return false;
+                }
+                got.push(ToolCall {
+                    id,
+                    kind,
+                    function: FunctionCall { name, arguments },
+                });
+            }
+            _ => return false,
+        }
+    }
+    cur.is_none() && !got.is_empty() && got == want
+}
+
+fn valid_call_events(events: &[ResponseEvent]) -> bool {
+    let mut count = 0usize;
+    let mut open: Option<String> = None;
+    for ev in events {
+        match ev {
+            ResponseEvent::ToolCall(tc) => {
+                if !tc.function.arguments.is_object() {
+                    return false;
+                }
+                count += 1;
+            }
+            ResponseEvent::ToolCallStart { .. } => {
+                if open.is_some() {
+                    return false;
+                }
+                open = Some(String::new());
+            }
+            ResponseEvent::ToolCallArgs(frag) => {
+                if let Some(raw) = &mut open {
+                    raw.push_str(frag);
+                }
+            }
+            ResponseEvent::ToolCallEnd => {
+                let Some(raw) = open.take() else {
+                    return false;
+                };
+                let blank = raw
+                    .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                    .is_empty();
+                if !blank && !serde_json::from_str::<Value>(&raw).is_ok_and(|v| v.is_object()) {
+                    return false;
+                }
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    open.is_none() && count > 0
+}
+
+fn valid_tag_body(
+    full: &str,
+    body_len: usize,
+    block: &BlockSpec,
+    has_close: bool,
+    allow_end_fn: bool,
+    prefixes: &BTreeSet<Vec<String>>,
+) -> Option<usize> {
+    let Body::Tags {
+        regex,
+        delims,
+        xtml_attrs,
+        ..
+    } = &block.body
+    else {
+        return None;
+    };
+    let body = &full[..body_len];
+    let (mut pos, mut count) = (0, 0);
+    let mut seen = BTreeSet::new();
+    while pos < body_len {
+        let from_full = if full.len() > body_len {
+            next_tag(regex, full, pos, body_len)?
+        } else {
+            None
+        };
+        let from_body = next_tag(regex, body, pos, body_len)?;
+        let Some((start, mut end, raw_key, kind, val_start, mut raw)) =
+            (match (from_full, from_body) {
+                (Some(f), Some(b)) if b.0 < f.0 => Some(b),
+                (Some(f), _) => Some(f),
+                (None, b) => b,
+            })
+        else {
+            break;
+        };
+        if !body[pos..start].trim().is_empty() {
+            return None;
+        }
+        let tag_type = TagType::parse(kind);
+        if matches!(tag_type, TagType::Object | TagType::Array)
+            && let Some(d) = delims
+        {
+            let (at, len) =
+                ObjScan::default().find_closers(&d.val_close, &body[val_start..], true)?;
+            raw = &body[val_start..val_start + at];
+            if d.trim_trail_nl {
+                raw = raw.strip_suffix('\n').unwrap_or(raw);
+            }
+            end = val_start + at + len;
+        }
+        if !prefixes.is_empty() {
+            let key = if *xtml_attrs {
+                unescape_attr(raw_key)
+            } else {
+                Cow::Borrowed(raw_key)
+            };
+            if prefixes.contains(&[][..]) && !seen.insert(key.to_string()) {
+                return None;
+            }
+            let sub: BTreeSet<Vec<String>> = prefixes
+                .iter()
+                .filter(|p| p.first().map(String::as_str) == Some(key.as_ref()))
+                .map(|p| p[1..].to_vec())
+                .collect();
+            if !sub.is_empty() && !matches!(tag_type, TagType::String) {
+                let trimmed = raw.trim();
+                if serde_json::from_str::<Value>(trimmed)
+                    .is_ok_and(|v| v.is_object() || v.is_array())
+                    && !unique_wrapper_keys(trimmed, &ContentArgs::default(), &sub)
+                {
+                    return None;
+                }
+            }
+        }
+        count += 1;
+        let step = body[pos..].chars().next().map_or(1, char::len_utf8);
+        pos = end.min(body_len).max(pos + step);
+    }
+    let tail = body[pos..].trim();
+    if count == 0 {
+        return (has_close && (tail.is_empty() || (allow_end_fn && tail == "</function>")))
+            .then_some(0);
+    }
+    let tail = if allow_end_fn {
+        tail.strip_prefix("</function>").map_or(tail, str::trim)
+    } else {
+        tail
+    };
+    (tail.is_empty() || (!has_close && block.close.is_literal_prefix(tail))).then_some(count)
 }

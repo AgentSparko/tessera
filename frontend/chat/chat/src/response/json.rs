@@ -21,23 +21,27 @@ pub(super) fn parse_json(input: &str, args: &ContentArgs) -> Option<Value> {
     cursor.rest().is_empty().then_some(value)
 }
 
-struct Cursor<'a> {
+pub(super) struct Cursor<'a> {
     src: &'a str,
     pos: usize,
     args: &'a ContentArgs,
 }
 
 impl<'a> Cursor<'a> {
-    fn rest(&self) -> &'a str {
+    pub(super) fn new(src: &'a str, args: &'a ContentArgs) -> Self {
+        Self { src, pos: 0, args }
+    }
+
+    pub(super) fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
 
-    fn skip_ws(&mut self) {
+    pub(super) fn skip_ws(&mut self) {
         let trimmed = self.rest().trim_start();
         self.pos = self.src.len() - trimmed.len();
     }
 
-    fn eat(&mut self, ch: u8) -> bool {
+    pub(super) fn eat(&mut self, ch: u8) -> bool {
         if self.rest().as_bytes().first() == Some(&ch) {
             self.pos += 1;
             return true;
@@ -72,7 +76,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn delim_string(&mut self) -> Option<String> {
+    pub(super) fn delim_string(&mut self) -> Option<String> {
         for [open, close] in &self.args.string_delims {
             if let Some(after) = self.rest().strip_prefix(open.as_str()) {
                 let end = after.find(close.as_str())?;
@@ -84,7 +88,7 @@ impl<'a> Cursor<'a> {
         None
     }
 
-    fn quoted(&mut self) -> Option<String> {
+    pub(super) fn quoted(&mut self) -> Option<String> {
         let QuotedScan::Done(text, end) = scan_quoted(self.src, self.pos) else {
             return None;
         };
@@ -92,7 +96,7 @@ impl<'a> Cursor<'a> {
         Some(text)
     }
 
-    fn key(&mut self) -> Option<String> {
+    pub(super) fn key(&mut self) -> Option<String> {
         self.skip_ws();
         if let Some(s) = self.delim_string() {
             return Some(s);
@@ -176,6 +180,26 @@ impl<'a> Cursor<'a> {
                 return Some(Value::Array(items));
             }
             return None;
+        }
+    }
+
+    pub(super) fn scalar(&mut self) -> Option<Value> {
+        match *self.rest().as_bytes().first()? {
+            b'"' => self.quoted().map(Value::String),
+            b't' if self.rest().starts_with("true") => {
+                self.pos += 4;
+                Some(Value::Bool(true))
+            }
+            b'f' if self.rest().starts_with("false") => {
+                self.pos += 5;
+                Some(Value::Bool(false))
+            }
+            b'n' if self.rest().starts_with("null") => {
+                self.pos += 4;
+                Some(Value::Null)
+            }
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => None,
         }
     }
 
@@ -733,6 +757,21 @@ impl ObjScan {
 
     pub(super) fn in_str(&self) -> bool {
         self.in_str && !self.invalid
+    }
+
+    /// Byte offset right after the first balanced JSON value.
+    pub(super) fn value_end(text: &str) -> Option<usize> {
+        let mut scan = Self::default();
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            scan.step(b);
+            if scan.done() {
+                return Some(i + 1);
+            }
+            if scan.invalid {
+                return None;
+            }
+        }
+        None
     }
 
     fn skip_string(&mut self, text: &str, pos: &mut usize) -> bool {

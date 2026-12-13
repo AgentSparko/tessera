@@ -254,6 +254,7 @@ fn parse_streaming_and_prefixes() {
         "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>"
     );
     let parser = chat.response.as_ref().unwrap();
+    assert!(parser.valid_forced_reply("", raw, true, false, true));
     let whole = parser.parse(raw, true, true);
     assert_eq!(
         (whole.reasoning.as_str(), whole.content.as_str()),

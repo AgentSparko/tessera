@@ -2,6 +2,7 @@
 
 use super::ResponseParser;
 use super::call::json_wrapper_keys;
+use super::call::parse_json_bounded;
 use super::closer::{CloserCursor, Closers, find_literals_for, tail_hold};
 use super::json::{ObjScan, parse_json};
 use super::pattern::{TagDelims, split_opt_prefix};
@@ -275,13 +276,21 @@ impl TagType {
         }
     }
 
-    pub(super) fn decode(self, raw: &str, force_str: bool) -> Value {
+    fn decode(self, raw: &str, force_str: bool, strict: bool) -> Option<Value> {
         if force_str || self == Self::String {
-            return Value::String(raw.to_string());
+            return Some(Value::String(raw.to_string()));
         }
+        let deep = strict
+            && match self {
+                Self::Any => true,
+                Self::Object => raw.trim_start().starts_with('{'),
+                Self::Array => raw.trim_start().starts_with('['),
+                _ => false,
+            };
         match serde_json::from_str::<Value>(raw) {
-            Ok(v) if self.matches(&v) => v,
-            _ => Value::String(raw.to_string()),
+            Ok(v) if self.matches(&v) => Some(v),
+            Err(e) if deep && e.to_string().contains("recursion limit exceeded") => None,
+            _ => Some(Value::String(raw.to_string())),
         }
     }
 
@@ -363,10 +372,13 @@ impl Body {
         body_len: usize,
         keep: Option<&BTreeSet<String>>,
         block_close: &Closers,
+        bounded: bool,
+        strict: bool,
     ) -> Option<Value> {
         let body = &full[..body_len];
         match self {
             Body::Text => Some(Value::String(body.to_string())),
+            Body::Json(args) if bounded => parse_json_bounded(body.trim(), args),
             Body::Json(args) => parse_json(body.trim(), args),
             Body::Tags {
                 regex,
@@ -376,39 +388,26 @@ impl Body {
             } => {
                 if let Some([open, close]) = json_tag {
                     let lead = body.trim_start();
-                    if let Some(after) = lead.strip_prefix(open.as_str()) {
-                        let inner = match ObjScan::default().find_unquoted(after, close.as_str()) {
-                            Some(end) => {
-                                let trailing = after[end + close.len()..].trim();
-                                let partial_close = *xtml_attrs
-                                    && full.len() == body_len
-                                    && !trailing.is_empty()
-                                    && block_close.tail_hold(trailing) == trailing.len()
-                                    && (trailing.starts_with("<|") || trailing == "<");
-                                if !trailing.is_empty() && !partial_close {
-                                    return None;
-                                }
-                                &after[..end]
-                            }
-                            None if *xtml_attrs && full.len() == body_len => {
-                                let after_end = after.trim_end();
-                                let hold = tail_hold(after_end, &[close.as_str()])
-                                    .max(block_close.tail_hold(after_end));
-                                let done = hold == 1 && after_end.ends_with('<') && {
-                                    let mut scan = ObjScan::default();
-                                    scan.feed(&after_end[..after_end.len() - 1]);
-                                    scan.done()
-                                };
-                                trim_xtml_tail(after_end, hold, done)
-                            }
-                            None => after,
-                        };
+                    if lead.starts_with(open.as_str()) {
+                        let inner = json_tag_inner(
+                            full,
+                            body_len,
+                            open,
+                            close,
+                            *xtml_attrs,
+                            block_close,
+                            strict,
+                        )?;
                         return serde_json::from_str::<Value>(inner.trim())
                             .ok()
                             .filter(Value::is_object);
                     }
                     let lead_end = lead.trim_end();
-                    let hold = block_close.tail_hold(lead_end);
+                    let hold = if strict {
+                        block_close.literal_tail_hold(lead_end)
+                    } else {
+                        block_close.tail_hold(lead_end)
+                    };
                     let clean = if *xtml_attrs && full.len() == body_len {
                         trim_xtml_tail(lead_end, hold, true).trim_end()
                     } else {
@@ -457,7 +456,7 @@ impl Body {
                         }
                         end = val_start + at + len;
                     }
-                    let val = tag_type.decode(raw, force_str);
+                    let val = tag_type.decode(raw, force_str, strict)?;
                     map.insert(key.into_owned(), val);
                     pos = end.max(pos + body[pos..].chars().next().map_or(1, char::len_utf8));
                 }
@@ -648,6 +647,54 @@ fn escaped(text: &str) -> String {
     out
 }
 
+/// Extracts the JSON payload inside a `json_tag` wrapper.
+pub(super) fn json_tag_inner<'a>(
+    full: &'a str,
+    body_len: usize,
+    open: &str,
+    close: &str,
+    xtml_attrs: bool,
+    block_close: &Closers,
+    strict: bool,
+) -> Option<&'a str> {
+    let lead = full[..body_len].trim_start();
+    let after = lead.strip_prefix(open)?;
+    Some(match ObjScan::default().find_unquoted(after, close) {
+        Some(end) => {
+            let trailing = after[end + close.len()..].trim();
+            let close_prefix = if strict {
+                block_close.is_literal_prefix(trailing)
+            } else {
+                !trailing.is_empty() && block_close.tail_hold(trailing) == trailing.len()
+            };
+            let partial_close = xtml_attrs
+                && full.len() == body_len
+                && close_prefix
+                && (trailing.starts_with("<|") || trailing == "<");
+            if !trailing.is_empty() && !partial_close {
+                return None;
+            }
+            &after[..end]
+        }
+        None if xtml_attrs && full.len() == body_len => {
+            let after_end = after.trim_end();
+            let close_hold = if strict {
+                block_close.literal_tail_hold(after_end)
+            } else {
+                block_close.tail_hold(after_end)
+            };
+            let hold = tail_hold(after_end, &[close]).max(close_hold);
+            let done = hold == 1 && after_end.ends_with('<') && {
+                let mut scan = ObjScan::default();
+                scan.feed(&after_end[..after_end.len() - 1]);
+                scan.done()
+            };
+            trim_xtml_tail(after_end, hold, done)
+        }
+        None => after,
+    })
+}
+
 /// Unescapes `&quot;` and `&amp;` in XTML attribute values.
 pub(super) fn unescape_attr(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
@@ -676,7 +723,7 @@ pub(super) fn unescape_attr(s: &str) -> Cow<'_, str> {
 type TagMatch<'a> = (usize, usize, &'a str, Option<&'a str>, usize, &'a str);
 
 /// Next tag capture bounded inside `body_len`.
-fn next_tag<'a>(
+pub(super) fn next_tag<'a>(
     regex: &Regex,
     text: &'a str,
     pos: usize,

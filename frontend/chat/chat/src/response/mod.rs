@@ -47,6 +47,15 @@ pub struct ParsedResponse {
     pub tool_calls: Vec<ToolCall>,
 }
 
+impl ParsedResponse {
+    /// Whether every tool call's arguments stay below `max` JSON levels.
+    pub fn calls_within_depth(&self, max: usize) -> bool {
+        self.tool_calls
+            .iter()
+            .all(|tc| call::within_depth(&tc.function.arguments, max))
+    }
+}
+
 /// Compiled `response_template` from `tokenizer_config.json`.
 #[derive(Clone)]
 pub struct ResponseParser {
@@ -203,37 +212,41 @@ impl ResponseParser {
         if stopped && stream.unclosed_initial_thinking() {
             return self.parse_in(text, parse_tools, false, in_content, false);
         }
-        let mut out = ParsedResponse::default();
-        let mut open: Option<(Option<String>, String, String, String)> = None;
-        for event in events {
-            match event {
-                ResponseEvent::Content(s) => out.content.push_str(&s),
-                ResponseEvent::Reasoning(s) => out.reasoning.push_str(&s),
-                ResponseEvent::ToolCall(tc) => out.tool_calls.push(tc),
-                ResponseEvent::ToolCallStart { id, kind, name } => {
-                    open = Some((id, kind, name, String::new()));
+        collect_events(events)
+    }
+}
+
+pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
+    let mut out = ParsedResponse::default();
+    let mut open: Option<(Option<String>, String, String, String)> = None;
+    for event in events {
+        match event {
+            ResponseEvent::Content(s) => out.content.push_str(&s),
+            ResponseEvent::Reasoning(s) => out.reasoning.push_str(&s),
+            ResponseEvent::ToolCall(tc) => out.tool_calls.push(tc),
+            ResponseEvent::ToolCallStart { id, kind, name } => {
+                open = Some((id, kind, name, String::new()));
+            }
+            ResponseEvent::ToolCallArgs(frag) => {
+                if let Some((_, _, _, args)) = &mut open {
+                    args.push_str(&frag);
                 }
-                ResponseEvent::ToolCallArgs(frag) => {
-                    if let Some((_, _, _, args)) = &mut open {
-                        args.push_str(&frag);
-                    }
-                }
-                ResponseEvent::ToolCallEnd => {
-                    if let Some((id, kind, name, raw)) = open.take() {
-                        let arguments = if raw.trim().is_empty() {
-                            Value::Object(Map::new())
-                        } else {
-                            serde_json::from_str(&raw).unwrap_or(Value::String(raw))
-                        };
-                        out.tool_calls.push(ToolCall {
-                            id,
-                            kind,
-                            function: FunctionCall { name, arguments },
-                        });
-                    }
+            }
+            ResponseEvent::ToolCallEnd => {
+                if let Some((id, kind, name, raw)) = open.take() {
+                    let arguments = if raw.trim().is_empty() {
+                        Value::Object(Map::new())
+                    } else {
+                        serde_json::from_str(&raw).unwrap_or(Value::String(raw))
+                    };
+                    out.tool_calls.push(ToolCall {
+                        id,
+                        kind,
+                        function: FunctionCall { name, arguments },
+                    });
                 }
             }
         }
-        out
     }
+    out
 }

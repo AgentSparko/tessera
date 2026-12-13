@@ -1,7 +1,7 @@
 //! Streams a tool-call block as call events, chunk by chunk.
 
 use super::ResponseEvent;
-use super::call::{json_wrapper_keys, parse_tool, transform_meta};
+use super::call::{json_wrapper_keys, parse_tool_in, transform_meta};
 use super::closer::{
     Closers, cap_tag_emit, find_closers, find_closers_for, pick_tag_hit, safe_value_emit, tail_hold,
 };
@@ -178,18 +178,19 @@ impl ToolState {
     pub(super) fn step(
         &mut self,
         spec: &BlockSpec,
-        string_args: &StringArgs,
+        args: &StringArgs,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
         eof: bool,
+        bounded: bool,
     ) -> StepOutcome {
         match self {
             Self::Start(_) => self.step_start(spec, buf, out, eof),
-            Self::Buffer => step_buffer(spec, string_args, buf, out, eof),
-            Self::BufferJson(state) => step_buffer_json(spec, string_args, state, buf, out, eof),
+            Self::Buffer => step_buffer(spec, args, buf, out, eof, bounded),
+            Self::BufferJson(state) => step_buffer_json(spec, args, state, buf, out, eof, bounded),
             Self::RawJson => step_raw_json(spec, buf, out, eof),
             Self::RelaxedJson(state) => step_relaxed(spec, state, buf, out, eof),
-            Self::Tags(_) => self.step_tags(spec, string_args, buf, out, eof),
+            Self::Tags(_) => self.step_tags(spec, args, buf, out, eof),
             Self::JsonArgs { .. } => self.step_json_args(spec, buf, out, eof),
             Self::DrainClose => step_drain_close(spec, buf, eof),
         }
@@ -202,10 +203,11 @@ impl ToolState {
         string_args: &StringArgs,
         rest: &str,
         out: &mut Vec<ResponseEvent>,
+        bounded: bool,
     ) {
         match self {
             Self::Start(_) | Self::Buffer | Self::BufferJson(_) => {
-                if let Some(calls) = parse_tool(spec, rest, rest.len(), string_args) {
+                if let Some(calls) = parse_tool_in(spec, rest, rest.len(), string_args, bounded) {
                     out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
                 } else {
                     out.push(ResponseEvent::Content(rest.to_string()));
@@ -780,6 +782,7 @@ fn step_buffer(
     buf: &mut String,
     out: &mut Vec<ResponseEvent>,
     eof: bool,
+    bounded: bool,
 ) -> StepOutcome {
     let from = match spec.open.strip(buf) {
         Some((_, rest)) => buf.len() - rest.len(),
@@ -801,7 +804,7 @@ fn step_buffer(
     }
     let raw_end = at + len;
     let context_end = if is_tags { buf.len() } else { raw_end };
-    match parse_tool(spec, &buf[..context_end], at, string_args) {
+    match parse_tool_in(spec, &buf[..context_end], at, string_args, bounded) {
         Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
         None => out.push(ResponseEvent::Content(buf[..raw_end].to_string())),
     }
@@ -816,6 +819,7 @@ fn step_buffer_json(
     buf: &mut String,
     out: &mut Vec<ResponseEvent>,
     eof: bool,
+    bounded: bool,
 ) -> StepOutcome {
     let Some(tail) = buf.get(state.scanned..) else {
         return StepOutcome::Wait;
@@ -837,7 +841,7 @@ fn step_buffer_json(
         });
     if let Some((at, len)) = hit {
         let mut raw_end = at + len;
-        match parse_tool(spec, &buf[..raw_end], at, string_args) {
+        match parse_tool_in(spec, &buf[..raw_end], at, string_args, bounded) {
             Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
             None => {
                 if let Some((first_at, first_len)) =

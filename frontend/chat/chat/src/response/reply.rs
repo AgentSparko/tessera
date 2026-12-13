@@ -2,8 +2,9 @@
 
 use super::ResponseEvent;
 use super::ResponseParser;
-use super::call::parse_tool;
+use super::call::parse_tool_in;
 use super::closer::tail_hold;
+use super::formats::CallCheck;
 use super::spec::{BlockSpec, Opener};
 use super::tool_stream::{StepOutcome, ToolState};
 
@@ -100,6 +101,8 @@ pub struct ResponseStream<'a> {
     last_counted: bool,
     /// Buffered token byte ranges in `buf`.
     spans: Vec<TokenSpan>,
+    /// Flags any malformed or unemitted tool-call block during single-shot checks.
+    pub(super) bad_call: Option<CallCheck>,
 }
 
 impl<'a> ResponseStream<'a> {
@@ -156,24 +159,24 @@ impl<'a> ResponseStream<'a> {
 
     /// Flushes remaining buffered text when generation ends.
     pub fn finish(&mut self, out: &mut Vec<ResponseEvent>) {
-        if self.mode == Mode::Closed {
+        if self.mode != Mode::Closed {
+            self.drain(out, true);
+        }
+        if self.mode == Mode::Closed || self.bad_call.as_ref().is_some_and(|c| c.bad) {
             self.buf.clear();
             self.spans.clear();
             return;
         }
-        self.drain(out, true);
-        if self.mode == Mode::Closed {
-            self.buf.clear();
+        if self.mode == Mode::ToolCall {
+            let (args, bounded) = (&self.parser.string_args, self.bad_call.is_some());
+            if let Some(spec) = &self.parser.tool_calls
+                && (self.tool.started() || !self.buf.is_empty())
+            {
+                let rest = std::mem::take(&mut self.buf);
+                self.tool.finish(spec, args, &rest, out, bounded);
+            }
             self.spans.clear();
-            return;
-        }
-        if self.mode == Mode::ToolCall
-            && let Some(spec) = &self.parser.tool_calls
-            && (self.tool.started() || !self.buf.is_empty())
-        {
-            let rest = std::mem::take(&mut self.buf);
-            self.spans.clear();
-            self.tool.finish(spec, &self.parser.string_args, &rest, out);
+            self.exit_tool(out);
             return;
         }
         if self.buf.is_empty() {
@@ -301,13 +304,13 @@ impl<'a> ResponseStream<'a> {
     }
 
     fn drain(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) {
-        loop {
+        while !self.bad_call.as_ref().is_some_and(|c| c.bad) {
             let moved = match self.mode {
                 Mode::Text => self.step_text(out, eof),
                 Mode::Thinking => self.step_text_block(true, out, eof),
                 Mode::Content => self.step_text_block(false, out, eof),
                 Mode::ToolCall => self.step_tool(out, eof),
-                Mode::Calls => self.step_calls(eof),
+                Mode::Calls => self.step_calls(out.len(), eof),
                 Mode::Closed => false,
             };
             if !moved {
@@ -391,6 +394,9 @@ impl<'a> ResponseStream<'a> {
                 _ => {}
             }
             self.mode = self.turns.next(self.mode, hit);
+            if self.mode == Mode::ToolCall {
+                self.enter_tool(out.len());
+            }
             return self.mode != Mode::Closed;
         }
         if eof {
@@ -592,11 +598,16 @@ impl<'a> ResponseStream<'a> {
             let body = at + trigger.len();
             let start = head_start(spec, &self.buf, at);
             if !done {
-                // A later opener ends this candidate's check.
-                let next = self.buf[from..safe.max(from)].find(trigger);
-                let stop = next.map_or(safe, |n| from + n).max(body);
-                if !object_start(&self.buf[body..stop]) {
-                    continue;
+                if self.bad_call.is_some() {
+                    let lead = self.buf[body..safe.max(body)].trim_start();
+                    if !lead.is_empty() && !lead.starts_with('{') {
+                        continue;
+                    }
+                } else {
+                    let next = self.buf[from..safe.max(from)].find(trigger);
+                    if !object_start(&self.buf[body..next.map_or(safe, |n| from + n).max(body)]) {
+                        continue;
+                    }
                 }
                 let cut = start.min(safe);
                 if cut > 0 {
@@ -605,17 +616,24 @@ impl<'a> ResponseStream<'a> {
                 }
                 return Some(false);
             }
-            let calls = parse_tool(
+            let calls = parse_tool_in(
                 spec,
                 &self.buf[start..],
                 end - start,
                 &self.parser.string_args,
+                self.bad_call.is_some(),
             );
             let Some(calls) = calls.filter(|c| !c.is_empty()) else {
+                if let Some(c) = &mut self.bad_call {
+                    c.bad |= self.buf[body..end].trim_start().starts_with('{');
+                }
                 continue;
             };
             if start > 0 {
                 out.push(ResponseEvent::Content(self.buf[..start].to_string()));
+            }
+            if let Some(c) = &mut self.bad_call {
+                c.check_calls(self.parser, &self.buf[start..], &calls);
             }
             out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
             self.drain_buf(close.map_or(self.buf.len(), |(at, len)| at + len), false);
@@ -626,11 +644,24 @@ impl<'a> ResponseStream<'a> {
         None
     }
 
+    fn enter_tool(&mut self, out_len: usize) {
+        if let Some(c) = &mut self.bad_call {
+            c.enter(self.parser, &self.buf, out_len);
+        }
+    }
+
+    fn exit_tool(&mut self, out: &[ResponseEvent]) {
+        if let Some(c) = &mut self.bad_call {
+            c.exit(out);
+        }
+    }
+
     fn step_tool(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) -> bool {
         let Some(spec) = &self.parser.tool_calls else {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
+        let (args, bounded) = (&self.parser.string_args, self.bad_call.is_some());
         let close_safe = if eof {
             self.buf.len()
         } else {
@@ -650,10 +681,7 @@ impl<'a> ResponseStream<'a> {
             let mut head = std::mem::take(&mut self.buf);
             let mut done = false;
             while !head.is_empty() {
-                match self
-                    .tool
-                    .step(spec, &self.parser.string_args, &mut head, out, true)
-                {
+                match self.tool.step(spec, args, &mut head, out, true, bounded) {
                     StepOutcome::Continue => continue,
                     StepOutcome::Done => {
                         self.tool = ToolState::default();
@@ -664,6 +692,7 @@ impl<'a> ResponseStream<'a> {
                 }
             }
             if done && !head.is_empty() {
+                self.exit_tool(out);
                 head.push_str(&rest);
                 self.buf = head;
                 self.spans.clear();
@@ -673,8 +702,9 @@ impl<'a> ResponseStream<'a> {
             rest.clear();
             self.spans.clear();
             if !done && (self.tool.started() || !head.is_empty()) {
-                self.tool.finish(spec, &self.parser.string_args, &head, out);
+                self.tool.finish(spec, args, &head, out, bounded);
             }
+            self.exit_tool(out);
             self.mode = Mode::Closed;
             return false;
         }
@@ -702,9 +732,7 @@ impl<'a> ResponseStream<'a> {
             String::new()
         };
         let before = self.buf.len();
-        let outcome = self
-            .tool
-            .step(spec, &self.parser.string_args, &mut self.buf, out, eof);
+        let outcome = self.tool.step(spec, args, &mut self.buf, out, eof, bounded);
         let grew = self.buf.len() > before;
         let drained = before.saturating_sub(self.buf.len());
         self.buf.push_str(&tail);
@@ -717,6 +745,7 @@ impl<'a> ResponseStream<'a> {
             StepOutcome::Wait => false,
             StepOutcome::Continue => true,
             StepOutcome::Done => {
+                self.exit_tool(out);
                 self.tool = ToolState::default();
                 self.mode = self.turns.next(self.mode, Hit::End);
                 true
@@ -724,7 +753,7 @@ impl<'a> ResponseStream<'a> {
         }
     }
 
-    fn step_calls(&mut self, eof: bool) -> bool {
+    fn step_calls(&mut self, out_len: usize, eof: bool) -> bool {
         let Some(spec) = &self.parser.tool_calls else {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
@@ -771,6 +800,9 @@ impl<'a> ResponseStream<'a> {
                 }
                 self.drain_buf(at, false);
                 self.mode = self.turns.next(self.mode, Hit::ToolCall);
+                if self.mode == Mode::ToolCall {
+                    self.enter_tool(out_len);
+                }
             }
             (_, Some((at, len))) => {
                 if !eof && at >= stop_safe {
@@ -961,6 +993,7 @@ impl ResponseParser {
             last_token: 0,
             last_counted: true,
             spans: Vec::new(),
+            bad_call: None,
         }
     }
 }

@@ -195,6 +195,35 @@ impl Closers {
         }
     }
 
+    /// Whether `tail` is a strict prefix of a closer needle.
+    pub(super) fn is_literal_prefix(&self, tail: &str) -> bool {
+        if tail.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Literals(list) => list
+                .iter()
+                .any(|c| c.needle.len() > tail.len() && c.needle.starts_with(tail)),
+            Self::Pattern { needles, .. } => needles
+                .iter()
+                .any(|n| n.len() > tail.len() && n.starts_with(tail)),
+        }
+    }
+
+    /// Trailing bytes matching a strict prefix of a closer needle.
+    pub(super) fn literal_tail_hold(&self, buf: &str) -> usize {
+        match self {
+            Self::Literals(list) => {
+                let needles: Vec<&str> = list.iter().map(|c| c.needle.as_str()).collect();
+                tail_hold(buf, &needles)
+            }
+            Self::Pattern { needles, .. } => {
+                let refs: Vec<&str> = needles.iter().map(String::as_str).collect();
+                tail_hold(buf, &refs)
+            }
+        }
+    }
+
     /// The needles, when every closer is a consumed literal.
     pub(super) fn literals(&self) -> Option<Vec<&str>> {
         let Self::Literals(list) = self else {

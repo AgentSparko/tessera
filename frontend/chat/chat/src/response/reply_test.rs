@@ -143,4 +143,86 @@ fn split_stop_precedence() {
         scan.feed(raw);
         assert_eq!(scan.done(), want, "{raw}");
     }
+
+    let mk = |j: &str| {
+        let cfg = format!(r#"{{"response_template":{j}}}"#);
+        ResponseParser::from_config(&cfg).unwrap().unwrap()
+    };
+    for (j, raw, want) in [
+        (
+            r#"{"fields":{"tool_calls":{"open":"<tool>","close_pattern":"<\\|end_[0-9]+\\|>","content":"tags","content_args":{"pattern":"<k=(?P<key>[^>]+)>(?P<value>.*?)</k>","xtml_attrs":true,"json_tag":["<json>","</json>"]}}}}"#,
+            r#"<tool><json>{"name":"go","arguments":{}}</json><|end_1"#,
+            1,
+        ),
+        (
+            r#"{"fields":{"tool_calls":{"open_pattern":"<t>(?P<name>\\w+)(?=</t>)","close":"</t>","content":"tags","content_args":{"pattern":"<k=(?P<key>[^>]+)>(?P<value>.*?)</k>"},"transform":{"name":"{name}","arguments":{"p":"{content}"}}}}}"#,
+            "<t>go</t>",
+            0,
+        ),
+    ] {
+        let p = mk(j);
+        assert_eq!(p.parse(raw, true, false).tool_calls.len(), want);
+        let (mut st, mut evs) = (p.stream(true, false), Vec::new());
+        raw.chars().for_each(|c| st.push(&c.to_string(), &mut evs));
+        st.finish(&mut evs);
+        let n = evs
+            .iter()
+            .filter(|e| matches!(e, ResponseEvent::ToolCall(_)))
+            .count();
+        assert_eq!(n, want);
+    }
+    let fn_t = mk(
+        r#"{"fields":{"tool_calls":{"open":"<t>","close":"</t>","content":"json","transform":{"function":{"name":"{content.function.name}","arguments":"{content.function.arguments}"}}}}}"#,
+    );
+    let bad = r#"<t>{"name":"other","arguments":{},"function":{"name":"go","arguments":{}}}</t>"#;
+    let ok = r#"<t>{"function":{"name":"go","arguments":{"function":"ok","name":"ok"}}}</t>"#;
+    for p in ["<t>", ""] {
+        assert!(!fn_t.valid_forced_reply(p, bad, false, false, true));
+        assert!(fn_t.valid_forced_reply(p, ok, false, false, true));
+    }
+    let t = std::thread::Builder::new().stack_size(2 << 20);
+    t.spawn(move || {
+        let fmt = |n: &str| mk(crate::FORMATS.iter().find(|f| f.name == n).unwrap().json);
+        let rj = mk(r#"{"fields":{"tool_calls":{"open":"<t>","close":"</t>","content":"json","content_args":{"unquoted_keys":true}}}}"#);
+        let (l, r) = ("[".repeat(1536), "]".repeat(1536));
+        let d = format!("<t>{{name:\"go\",arguments:{{v:{l}0{r}}}}}</t>");
+        assert_eq!(rj.parse(&d, true, false).tool_calls.len(), 1);
+        let (mut st, mut evs) = (rj.stream(true, false), Vec::new());
+        d.chars().for_each(|c| st.push(&c.to_string(), &mut evs));
+        st.finish(&mut evs);
+        assert!(evs.iter().any(|e| matches!(e, ResponseEvent::ToolCall(_))));
+        let gm = fmt("gemma4");
+        let pref = gm.call_prefix(Some("go")).unwrap();
+        let (l, r) = ("[".repeat(2048), "]".repeat(2048));
+        let full = format!("{pref}{{v:{l}{r}}}<tool_call|>");
+        assert_eq!(gm.parse_in(&full, true, false, false, true).tool_calls.len(), 1);
+        assert!(!gm.valid_forced_reply(&pref, &full, false, false, true));
+        let dl = mk(r#"{"fields":{"tool_calls":{"open":"<t>","close":"</t>","content":"json","content_args":{"string_delims":[["[[","]]"]]}}}}"#);
+        assert!(!dl.valid_forced_reply("<t>", &format!("<t>{l}</t>]]</t>"), false, false, true));
+        assert!(dl.parse_forced("<t>", &format!("<t>{l}"), false, false, true).is_none());
+        let ed = mk(r#"{"fields":{"tool_calls":{"open":"<t>","close":"</t>","content":"json","content_args":{"string_delims":[["",""]]}}}}"#);
+        let call = r#"<t>{"name":"go","arguments":{}}</t>"#;
+        assert!(ed.parse(call, true, false).tool_calls.is_empty());
+        assert!(!ed.valid_forced_reply("<t>", call, false, false, true));
+        let ink = fmt("inkling2");
+        let h = r#"<|content_invoke_tool_json|>{"name":"go","args":{}}<|end_message|><|content_text|><|content_invoke_tool_json|>"#;
+        for tail in [r#"{"name":"other","args":oops}"#, &format!("{{\"a\":{l}!")] {
+            assert!(ink.parse_forced("", &format!("{h}{tail}"), false, false, true).is_none());
+        }
+        let tr = mk(r#"{"fields":{"tool_calls":{"open":"<t>","close":"</t>","content":"json","transform":{"name":"go","arguments":{"query":{"params":{"data":"{content}"}}}}}}}"#);
+        let nest = |n, s| format!("{}{s}{}", "[".repeat(n), "]".repeat(n));
+        for leaf in ["0", ""] {
+            assert!(tr.parse_forced("<t>", &format!("<t>{}</t>", nest(124, leaf)), false, false, true).is_some());
+            assert!(tr.parse_forced("<t>", &format!("<t>{}</t>", nest(125, leaf)), false, false, true).is_none());
+        }
+        let kt = mk(r#"{"fields":{"tool_calls":{"open_pattern":"<c=(?P<name>[^>]+)>","close":"</c>","content":"tags","content_args":{"pattern":"(?s)<a k=\"(?P<key>[^\"]+)\" t=\"(?P<type>[^\"]+)\">(?P<value>.*?)</a>","xtml_attrs":true},"transform":{"name":"{name}","arguments":"{content}"}}}}"#);
+        let kc = |n| format!("<c=go><a k=\"x\" t=\"array\">{}</a></c>", nest(n, "0"));
+        assert!(kt.parse_forced("<c=go>", &kc(126), false, false, true).unwrap().tool_calls[0].function.arguments["x"].is_array());
+        for n in [127, 128, 2048] {
+            assert!(kt.parse_forced("<c=go>", &kc(n), false, false, true).is_none());
+        }
+    })
+    .unwrap()
+    .join()
+    .unwrap();
 }
