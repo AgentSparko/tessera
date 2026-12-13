@@ -1,5 +1,6 @@
 //! Named composites: what a rule reads from one.
 
+pub mod dflash_bridge;
 pub mod gate_norm;
 pub mod resid_gate;
 

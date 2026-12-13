@@ -789,6 +789,17 @@ fn dflash_tp2_parity() {
         }
         if !causal {
             verify_local_topk(&rot_g, 79, 4, true);
+        } else {
+            let mut br_cfg = rot_cfg.clone();
+            br_cfg.selector = None;
+            br_cfg.bridge = Some(dflash::BridgeConfig {
+                code_size: 32,
+                rank: 16,
+                top_k: 4,
+                eps: 1e-6,
+            });
+            let br_g = dflash::stepper_rotated::<Norm>(&br_cfg);
+            verify_local_topk(&br_g, 81, 4, true);
         }
     }
 }

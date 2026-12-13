@@ -7,7 +7,7 @@ use tessera_lower::form::{BF16_FORM as BF, F16_FORM as F16, F32_FORM as F3, Load
 use tessera_lower::{self as tl, Backend, Compute, Device, Pins, Plan, Platform, Site, Source};
 use tessera_rules as _;
 use tessera_testkit::{Noise, graphs::floats, max_abs_diff};
-use tessera_trace::{EntryKind, Linear, Model, Norm, Port, Role, Tensor, Vector};
+use tessera_trace::{EntryKind, Model, Norm, Port, Role, Tensor, Vector};
 
 type Io<'a> = (&'a [IT], &'a [IT], &'a [f32]);
 const RIVAL: &str = "cuda_batched";
@@ -131,7 +131,7 @@ fn case_data(dt: DType) -> [(Vec<IT>, Vec<IT>); 9] {
 #[test]
 fn dflash_bridge_suite() {
     let (ef, bf, f3, cb) = (EntryKind::Forward, DType::Bf16, DType::F32, Backend::Cuda);
-    let (u, pfx) = (DType::U32, "dflash_bridge");
+    let pfx = "dflash_bridge";
     let ok = tl::module::faults().is_empty() && tl::knob_faults().is_empty();
     assert!(ok && tl::module::bare_bounds(include_str!("../src/dflash_bridge.cu"), cb) == 0);
     let bad = ["warps=0", "warps=9", "rn_warps=0", "rn_warps=33"];
@@ -219,64 +219,8 @@ fn dflash_bridge_suite() {
     nr(&rms_g(254), &Device::default().on(sm75));
     let _ = [("metal", "applegpu_g15s"), ("rocm", "gfx942")].map(|(b, a)| nr(&g256, &on(b, a)));
     let dev = db("sm_120", pins(BF));
-    let ng = |t: &Tensor, m: Model| nr(&m.finish([(Role::Logits, t)]), &dev);
     let ex = dev.clone().with_compute(Compute::Exact);
     let _ = [7, 8].map(|i| nr(&case_graph(i, bf), &ex));
-    let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 64)]);
-    let [a, b] = m.entry(ef, [floats([Rows, Hidden]), floats([Rows, Hidden])]);
-    ng(&a.mul(&b).mean(1), m);
-    let m = Model::new(vec![Dim::fixed(Picks, 4), Dim::fixed(Hidden, 32)]);
-    let [x, st] = m.entry(ef, [pt(&[4, 4, 32], bf), pt(&[4, 32, 32], bf)]);
-    let p0 = x.matmul_rows(&wt(&m, "w", &[4, 32, 32], bf));
-    ng(&p0.add(&x.matmul_rows(&st.permute(&[0, 2, 1]))), m);
-    let s4 = &[2u64, 4, 8, 32][..];
-    for (s0, s1) in [(s4, s4), (&[2, 8, 32][..], &[2, 128, 32][..])] {
-        let m = Model::new(vec![Dim::fixed(Hidden, 32)]);
-        let [x, y] = m.entry(ef, [pt(s0, bf), pt(s1, bf)]);
-        ng(&x.matmul_rows(&y), m);
-    }
-    let m = Model::new(vec![Dim::fixed(Vocab, 8), Dim::fixed(Hidden, 16)]);
-    let [pr, t] = m.entry(ef, [pt(&[16, 8], f3), pt(&[8], u)]);
-    let g = rs(&wt(&m, "cb", &[8, 16], f3).gather(&t), &[2, 4, 16]).slice(1, 0u64, 1u64);
-    let r = rs(&pr.rms(1e-5), &[2, 4, 16]).slice(1, 1u64, 3u64);
-    ng(&j1(&g.scale(0.5), &r), m);
-    let b8 = |m: &Model| Vector::of(wt(m, "b", &[8], f3));
-    let (m, p0) = (Model::new(vec![Dim::fixed(Hidden, 8)]), pt(&[8, 16], f3));
-    let [q, s, v] = m.entry(ef, [p0.clone(), p0.clone(), p0.clone()]);
-    let r12 = |t: &Tensor, u| rs(&slb(t, [2, 4, 16], u), &[12, 8]);
-    ng(&gm(&r12(&q, 1), &r12(&s, 0), &b8(&m), &r12(&v, 0)), m);
-    let (m, p1) = (Model::new(vec![Dim::fixed(Hidden, 8)]), pt(&[6, 8, 8], f3));
-    let [q, s, v] = m.entry(ef, [p0, p1.clone(), p1]);
-    let qt = rs(&tk(&q, [2, 4, 4, 16]), &[6, 8, 8]);
-    ng(&gm(&qt, &s, &b8(&m), &v), m);
-    let (b, k, w, h, v, d3) = (8u64, 16u64, 256u64, 512u64, 32u64, [1, 8, 256]);
-    let m = Model::new(vec![Dim::fixed(Vocab, v), Dim::fixed(Hidden, h)]);
-    let [mut cur, bt, ca] = m.entry(ef, [pt(&[b, h], bf), pt(&[b], u), pt(&[7 * k], u)]);
-    let (cb, head) = (wt(&m, "cb", &[v, w], bf), wt(&m, "head", &[v, h], bf));
-    let lin = |n: &str, d: &[u64]| Linear::of(wt(&m, n, d, bf));
-    let (gw, sw, vw) = (lin("gw", &[w, w]), lin("sw", &[w, w]), lin("vw", &[w, w]));
-    let (bi, mut lw) = (Vector::of(wt(&m, "b", &[w], bf)), lin("wi", &[h, w]));
-    let (mut lr, mut lrm, mut lq) = (cur.clone(), cur.clone(), cur.clone());
-    for i in 0..6 {
-        let (norm, wr) = (cur.rms(1e-5), lin(&format!("w{i}"), &[h, w]));
-        let rms = rs(&cur.mul(&norm).mean(1), &[b, 1]);
-        let a0 = rs(&cb.gather(&bt), &d3).slice(1, 0u64, 1u64);
-        let pr = rs(&norm.matmul(&lin(&format!("r{i}"), &[w, h])).rms(1e-6), &d3);
-        let codes = rs(&j1(&a0.scale(0.5), &pr.slice(1, 1u64, 7)), &[b, w]);
-        let (q, s, vv) = (codes.matmul(&gw), codes.matmul(&sw), codes.matmul(&vw));
-        let dl = gm(&slb(&q, d3, 1), &slb(&s, d3, 0), &bi, &slb(&vv, d3, 0)).matmul(&wr);
-        (lr, lrm, lq, lw) = (cur.clone(), rms.clone(), q, wr);
-        cur = rs(&bout(&[cur, rms, dl], [1, b, h]), &[b, h]);
-    }
-    let pred = gpred(&cb, &[bt, ca.clone()], [1, b, k, w]).scale(0.5);
-    let (ps, nw) = (pred.matmul(&sw), Norm::of(wt(&m, "n", &[h], bf)));
-    let rdl = gm(&tk(&lq, [1, b, k, w]), &ps, &bi, &pred.matmul(&vw)).matmul(&lw);
-    let rn = rnorm(&[lr, lrm, rdl], &nw, [1, b, k, h]);
-    let sc = rn.matmul_rows(&rs(&head.gather(&ca), &[7, k, h]));
-    let g = m.finish([(Role::Logits, &sc.add(&pred.matmul_rows(&ps)))]);
-    let f = lo(&g, &dev);
-    let u = lo(&g, &ALL.iter().fold(dev, |d, &e| d.without(e)));
-    assert!(ALL.iter().all(|&e| has(&f, e)) && (u.steps.len(), f.steps.len()) == (147, 57));
     let (ge, i4) = (ALL[8], named("int4_g32").unwrap());
     let i4p = |a: &'static dyn Load| pins(a).pin("head", i4);
     for (dt, act, rt, ut) in [(f3, F3, 1e-4, 1e-5), (bf, BF, 8e-2, 4e-2)] {

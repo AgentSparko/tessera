@@ -3,6 +3,7 @@
 mod argmax;
 mod attn_res;
 mod batched;
+mod dflash_bridge_metal;
 mod hc_mix_metal;
 mod hc_post_metal;
 mod neighbours;
@@ -13,6 +14,10 @@ mod ssm_metal;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::included_text as kernel_text;
+
+/// Metal fused DFlash bridge rule name.
+pub const BRIDGE_RULE: &str = "metal_dflash_bridge";
+pub use tessera_composites::dflash_bridge::METAL_ENTRIES as BRIDGE_ENTRIES;
 
 pub(crate) fn form_bf16(f: &dyn Stored) -> Option<bool> {
     if f.name() == F32_FORM.name() {
