@@ -1,6 +1,6 @@
 //! Device kernels against the host and the rules they displace.
 
-use crate::grid::{bounded, codes, fill, turned_linear};
+use crate::grid::{bounded, codes, dit_attention, fill, turned_linear};
 use crate::routing::{DEFAULT_SKEW, prefill_kept, routed_feeds};
 use std::collections::BTreeSet;
 use tessera_engine::{Error, block, trellis};
@@ -12,7 +12,7 @@ use tessera_lower::{
 };
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::{
-    Attend, attend, blocks, finished, gqa_attend_rows, linear, mla_attend_rows, moe_routed, picked,
+    blocks, finished, gqa_attend_rows, linear, mla_attend_rows, moe_routed, picked,
 };
 use tessera_testkit::{Noise, max_abs_diff};
 
@@ -198,17 +198,9 @@ fn cases() -> Vec<Case> {
     let bf16_all = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
-    let spec = Attend {
-        seqs: 1,
-        max_rows: LARGE[0],
-        context: LARGE[0],
-        heads: 4,
-        head_dim: 128,
-        mask: Mask::Bidirectional,
-        scale: 128f32.powf(-0.5),
-    };
+    let g = dit_attention(4, 128, Mask::Bidirectional);
     let what = format!("4h x128 n={} bidirectional", LARGE[0]);
-    all.push(case("attend", what, attend(&spec), &bf16_all, LARGE));
+    all.push(case("attend", what, g, &bf16_all, LARGE));
     all
 }
 

@@ -3,6 +3,7 @@
 use crate::{BURST, TRIES, choices, measure_with, pending, time_plans};
 use tessera_engine::{Error, trellis};
 use tessera_graph::DimName::{self, *};
+use tessera_graph::Mask;
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, Step, Tensor, View, lower};
 use tessera_models::Rotated;
@@ -87,6 +88,26 @@ pub(crate) fn turned_linear(bounded: &[Dim], [k, n]: [u64; 2]) -> Graph {
         }],
     );
     m.finish([(Role::Logits, &w.apply(&x))])
+}
+
+/// Self-attention over `Rows` tokens, on 16-bit projections.
+pub(crate) fn dit_attention(heads: u64, width: u64, mask: Mask) -> Graph {
+    let fixed = [
+        Dim::fixed(Seqs, 1),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(HeadDim, width),
+    ];
+    let m = Model::new(bounded(&[Rows]).into_iter().chain(fixed).collect());
+    let ty = TensorType::new([Seqs, Rows, Heads, HeadDim], tessera_graph::DType::F32);
+    let port = || Port {
+        role: Role::Logits,
+        ty: ty.clone(),
+    };
+    let [q, k, v] = m.entry(EntryKind::Forward, [port(), port(), port()]);
+    // Scaling by one makes each a projection.
+    let [q, k, v] = [q, k, v].map(|t| t.scale(1.0));
+    let scale = (width as f32).powf(-0.5);
+    m.finish([(Role::Logits, &m.attend(mask, scale, [&q, &k, &v], None))])
 }
 
 /// Noise for `ty` as one row. Ids stay below eight.

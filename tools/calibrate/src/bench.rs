@@ -1,6 +1,6 @@
 //! Whole-plan speed over shapes many models share, for comparisons.
 
-use crate::grid::{bounded, fill, opened, turned_linear};
+use crate::grid::{bounded, dit_attention, fill, opened, turned_linear};
 use std::time::Instant;
 use tessera_engine::{Error, trellis};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
@@ -8,7 +8,7 @@ use tessera_graph::{Graph, Mask};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, Tensor, View, lower};
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::{Attend, attend, attention, linear};
+use tessera_testkit::graphs::{attention, linear};
 
 /// Rows, depth and width of each matmul timed.
 const GEMMS: [[u64; 3]; 20] = [
@@ -54,7 +54,7 @@ const DIT_GEMMS: [[u64; 2]; 8] = [
 /// Rows of each DiT matmul timed, up to video prompts.
 const DIT_ROWS: [u64; 3] = [8192, 16384, 28672];
 /// Heads and head width of each DiT attention timed.
-const DIT_HEADS: [[u64; 2]; 3] = [[56, 128], [32, 128], [24, 128]];
+const DIT_HEADS: [[u64; 2]; 4] = [[56, 128], [32, 128], [24, 128], [16, 64]];
 /// Tokens of each DiT attention timed, as queries and keys.
 const DIT_SPANS: [u64; 4] = [4096, 8192, 16384, 28672];
 
@@ -174,22 +174,9 @@ fn dit(settings: &Settings) -> Result<Vec<Mark>, Error> {
     }
     let pins = bf16(Pins::default());
     for [h, width] in DIT_HEADS {
-        let scale = 1.0 / (width as f32).sqrt();
-        let (max_rows, context) = (1 << 20, 1 << 20);
-        let (seqs, head_dim, mask) = (1, width, Mask::Bidirectional);
-        let spec = Attend {
-            seqs,
-            max_rows,
-            context,
-            heads: h,
-            head_dim,
-            mask,
-            scale,
-        };
-        let g = attend(&spec);
+        let g = dit_attention(h, width, Mask::Bidirectional);
         for n in DIT_SPANS {
-            let sizes = [(Seqs, 1), (Rows, n), (Context, n)];
-            let seconds = timed(&g, &sizes, &pins, settings)?;
+            let seconds = timed(&g, &[(Rows, n)], &pins, settings)?;
             let name = format!("dit attend h={h}x{width} n={n}");
             let flops = 4.0 * (h * n * n * width) as f64;
             marks.push(Mark {
