@@ -33,28 +33,20 @@ type Entry = (
     &'static str,
 );
 
-const ENTRIES: &[Entry] = &[
-    ("f16", 32, 64, None, "mm32_f16", "mm64_f16"),
-    ("bf16", 16, 32, None, "mm32_bf16", "mm64_bf16"),
-    ("fp8", 32, 32, None, "mm32_fp8", "mm64_fp8"),
-    (
-        "mxfp8",
-        32,
-        9,
-        Some("mm16_mxfp8"),
-        "mm32_mxfp8",
-        "mm64_mxfp8",
-    ),
-    ("q8_0", 32, 9, Some("mm16_q8_0"), "mm32_q8_0", "mm64_q8_0"),
-    (
-        "int4_g32",
-        32,
-        9,
-        Some("mm16_int4_g32"),
-        "mm32_int4_g32",
-        "mm64_int4_g32",
-    ),
-    ("q4_0", 32, 9, Some("mm16_q4_0"), "mm32_q4_0", "mm64_q4_0"),
+macro_rules! mm_entries {
+    ($(($f:literal, $bk:literal, $min:literal, $e16:expr)),+ $(,)?) => {
+        &[$(($f, $bk, $min, $e16, concat!("mm32_", $f), concat!("mm64_", $f))),+]
+    };
+}
+
+const ENTRIES: &[Entry] = mm_entries![
+    ("f16", 32, 64, None),
+    ("bf16", 16, 32, None),
+    ("fp8", 32, 32, None),
+    ("mxfp8", 32, 9, Some("mm16_mxfp8")),
+    ("q8_0", 32, 9, Some("mm16_q8_0")),
+    ("int4_g32", 32, 9, Some("mm16_int4_g32")),
+    ("q4_0", 32, 9, Some("mm16_q4_0")),
 ];
 
 fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
@@ -177,13 +169,9 @@ fn mm_needs(k: &MetalMm) -> Needs {
 fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     let (gm, gn) = (k.m.div_ceil(k.bm), k.n.div_ceil(k.bn));
     let threads = mm_threads(k);
-    let x_b = if k.x_f16 { 2 } else { 4 };
-    let y_b = if k.y_f16 { 2 } else { 4 };
-    let o_b = if (k.epi & (EPI_BIAS_BF16 | EPI_O_F16)) != 0 {
-        2
-    } else {
-        4
-    };
+    let bytes = |half: bool| if half { 2 } else { 4 };
+    let (x_b, y_b) = (bytes(k.x_f16), bytes(k.y_f16));
+    let o_b = bytes((k.epi & (EPI_BIAS_BF16 | EPI_O_F16)) != 0);
     let mut reads = vec![
         (x_b * k.m * k.k) as f64,
         (gm.div_ceil(16) * k.form.bytes(k.n * k.k)) as f64,
@@ -200,7 +188,6 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         reads,
         written: (y_b * k.splits * k.m * k.n) as f64,
         flight: if k.tensor { 512.0 } else { 64.0 },
-        group_bytes: mm_smem(k) as f64,
         ..Load::default()
     };
     if matches!(k.form.name(), "mxfp8" | "fp8") {
@@ -229,12 +216,8 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     if k.tensor {
         args.push(Arg::count(k.splits));
     } else {
-        args.push(Arg::value(&k.epi));
-        args.push(step.read(if (k.epi & (EPI_BIAS | EPI_ADD)) != 0 {
-            2
-        } else {
-            0
-        }));
+        let other = 2 * usize::from((k.epi & (EPI_BIAS | EPI_ADD)) != 0);
+        args.extend([Arg::value(&k.epi), step.read(other)]);
     }
     vec![Launch { args, shape }]
 }
@@ -271,7 +254,6 @@ fn deq_load(k: &MetalMmDequant, _: usize) -> Option<Load> {
         reads: vec![k.form.bytes(k.n * k.k) as f64],
         written: (2 * k.n * k.k) as f64,
         flight: 512.0,
-        group_bytes: 1024.0,
         ..Load::default()
     };
     load.trip.decode = 16.0;

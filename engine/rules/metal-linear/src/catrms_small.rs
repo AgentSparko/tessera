@@ -67,28 +67,19 @@ fn small_needs(t: &CatRmsSmall) -> Needs {
 }
 
 fn small_source(t: &CatRmsSmall) -> Source {
-    let entry = if t.threads == 128 {
-        "tiled_metal_catrms_small_128"
-    } else {
-        "tiled_metal_catrms_small_64"
-    };
-    Source::metal(SOURCE, entry)
+    const ENTRIES: [&str; 2] = names!(["tiled_metal_catrms_small_"] "64" "128");
+    Source::metal(SOURCE, ENTRIES[usize::from(t.threads == 128)])
 }
 
 fn small_load(t: &CatRmsSmall, _: usize) -> Option<Load> {
-    let kb = t.k - t.ka;
+    let (kb, w) = (t.k - t.ka, (2 * t.n * t.k) as f64);
     let mut load = Load {
         threads: t.m * t.n * t.threads,
         group: t.threads,
         trips: (t.ka.div_ceil(t.threads * 4) + kb.div_ceil(t.threads * 4)) as f64,
-        reads: vec![
-            (4 * t.m * t.ka) as f64,
-            (4 * t.m * kb) as f64,
-            (2 * t.n * t.k) as f64,
-        ],
+        reads: vec![(4 * t.m * t.ka) as f64, (4 * t.m * kb) as f64, w],
         written: (4 * t.m * t.n) as f64,
         flight: 32.0,
-        group_bytes: (6 * (t.threads / 32) * 4) as f64,
         ..Load::default()
     };
     load.trip.loads = 2.0;
@@ -99,13 +90,8 @@ fn small_load(t: &CatRmsSmall, _: usize) -> Option<Load> {
 
 fn small_launches(t: &CatRmsSmall, step: &Step) -> Vec<Launch> {
     let shape = Shape::grid((t.n, t.m), t.threads);
-    let args = cat_rms_args(
-        step,
-        [t.m, t.n, t.k, t.ka],
-        t.post,
-        t.eps,
-        [t.a_off, t.a_stride, t.b_off, t.b_stride],
-    );
+    let strides = [t.a_off, t.a_stride, t.b_off, t.b_stride];
+    let args = cat_rms_args(step, [t.m, t.n, t.k, t.ka], t.post, t.eps, strides);
     vec![Launch { args, shape }]
 }
 

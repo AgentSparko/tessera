@@ -205,7 +205,7 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
     sizes = [self.shape[0], self.shape[1], self.shape[2]],
     work = self.shape[0] * self.shape[1] * self.shape[2],
     guess = GUESS,
-    accepts = accepts,
+    accepts = form.name() == if input == 1 { self.form.name() } else { "f32" },
     emits = crate::f32_only,
     needs = metal_needs(self),
     order = Order::PerConfig,
@@ -239,13 +239,6 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
         [t.turned_in, t.turned_out, t.scale_out, t.half_in, t.rot_out],
         t.form.name(),
     ))
-}
-
-fn accepts(k: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 => form.name() == k.form.name(),
-        _ => form.name() == "f32",
-    }
 }
 
 fn dense_bm(t: &TrellisMetal) -> usize {
@@ -282,11 +275,6 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     if t.splits == 1 && (t.epi & EPI_BIAS) != 0 {
         reads.push((4 * n) as f64);
     }
-    let smem = if t.tx > 0 {
-        DENSE_SMEM
-    } else {
-        smem_bytes(m, n, t.book, t.mid_rows, t.pf32_max_rows)
-    };
     let out_elem = if t.rot_out { 2 } else { 4 };
     let mut load = Load {
         threads: groups * th,
@@ -295,7 +283,6 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         reads,
         written: (out_elem * t.splits * m * n) as f64,
         flight: 1024.0,
-        group_bytes: smem as f64,
         ..Load::default()
     };
     if m > 8 {
@@ -685,7 +672,7 @@ tessera_lower::rule!("trellis_metal", propose, why = why, lacks = LACKS);
     sizes = [self.rows, self.count, self.bm],
     work = self.rows + self.count,
     guess = GUESS,
-    accepts = pick_group_accepts,
+    accepts = form.name() == "u32",
     emits = crate::f32_only,
     needs = Needs::metal(THREADS, GROUP_SMEM),
     order = Order::PerConfig,
@@ -700,10 +687,6 @@ pub(crate) struct MetalPickGroup {
     pub(crate) bm: usize,
 }
 
-fn pick_group_accepts(_: &MetalPickGroup, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "u32"
-}
-
 pub(crate) fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
 }
@@ -715,6 +698,17 @@ fn pick_group_load(g: &MetalPickGroup, _: usize) -> Option<Load> {
 
 fn pick_group_launches(g: &MetalPickGroup, step: &Step) -> Vec<Launch> {
     group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
+}
+
+/// Grouping draft over the routed ids at `ids`.
+pub(crate) fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
+    let group = MetalPickGroup {
+        rows,
+        count,
+        first,
+        bm,
+    };
+    Draft::new(group, [ids], 1 + 3 * max_pick_tiles(rows, count, bm) + rows)
 }
 
 /// Grouped decode (`bm = 4`) and MMA prefill on Metal.
@@ -847,7 +841,6 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
         reads,
         written: (4 * out) as f64,
         flight: if p.bm == GRP_BM { 512.0 } else { 1024.0 },
-        group_bytes: picked_pf_smem(p) as f64,
         ..Load::default()
     };
     // Last tile rounds rows to 8 (16 for pf64).
@@ -894,33 +887,23 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .or(mixed)?;
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
-        let pf_min = tune.pf_min_rows();
-        let pf_density = tune.pf_density();
-        let bm32_per = tune.pf_bm32_per_expert();
-        let bm64_per = tune.pf_bm64_per_expert();
-        let prefill = site.rows >= pf_min && site.rows >= site.count.saturating_mul(pf_density);
+        let per = |n: usize| site.count.saturating_mul(n);
+        let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
         let fast_pf = prefill && fast_book(book) && site.turned;
         let bm = if !prefill {
             GRP_BM
-        } else if fast_pf && site.rows > site.count.saturating_mul(bm64_per) {
+        } else if fast_pf && site.rows > per(tune.pf_bm64_per_expert()) {
             64
-        } else if site.rows > site.count.saturating_mul(bm32_per) {
+        } else if site.rows > per(tune.pf_bm32_per_expert()) {
             32
         } else {
             16
         };
-        let tiles = max_pick_tiles(site.rows, site.count, bm);
-        let meta_len = 1 + 3 * tiles + site.rows;
-        let group = MetalPickGroup {
-            rows: site.rows,
-            count: site.count,
-            first: site.first,
-            bm,
-        };
         let mut grouped_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         let node_reads = grouped_reads.clone();
         grouped_reads[2] = Read::Draft(0);
-        let mut drafts = vec![Draft::new(group, [Read::Node(reads[2])], meta_len)];
+        let group = group_draft(site.rows, site.count, site.first, bm, node_reads[2]);
+        let mut drafts = vec![group];
         let turned_at = fast_pf.then(|| {
             drafts.push(pick_turn_draft(site, &node_reads, bm));
             grouped_reads.push(Read::Draft(1));

@@ -516,16 +516,14 @@ fn metal_gate2_matches_cpu() {
             noise(s_shape.clone(), &mut draws),
             noise(s_shape, &mut draws),
         ];
-        let want_entry = match rows {
+        let want = match rows {
             1 => "tiled_metal_gate2_small_m1",
             2..=4 => "tiled_metal_gate2_small_m4",
             5..=8 => "tiled_metal_gate2_small_m8",
             _ => "tiled_metal_gate2_32x64",
         };
         let case = format!("gate2 {rows}x{n}x{k} sliced={sliced}");
-        matches_cpu(
-            &settings, &g, BF16_FORM, &weights, &inputs, want_entry, &case,
-        );
+        matches_cpu(&settings, &g, BF16_FORM, &weights, &inputs, want, &case);
     }
 }
 
@@ -600,17 +598,9 @@ fn metal_cat_matches_cpu() {
             };
             inputs.push(noise(shape, &mut draws));
         }
-        let want_entry = format!("tiled_metal_cat_{tail}");
-        let case = format!("{want_entry} {rows}x{n}");
-        matches_cpu(
-            &settings,
-            &g,
-            BF16_FORM,
-            &weights,
-            &inputs,
-            &want_entry,
-            &case,
-        );
+        let want = format!("tiled_metal_cat_{tail}");
+        let case = format!("{want} {rows}x{n}");
+        matches_cpu(&settings, &g, BF16_FORM, &weights, &inputs, &want, &case);
     }
 }
 

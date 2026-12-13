@@ -63,11 +63,6 @@ fn dense_graph(mode: u8) -> Graph {
     dense_graph_shape(mode, INP, OUT)
 }
 
-/// The entries the dense rule took.
-fn dense_entries(plan: &Plan) -> Vec<&'static str> {
-    rule_entries(plan, RULE)
-}
-
 /// Random `k2`-half-bit codes for `OUT` by `inp`, packed.
 fn pack_codes(inp: usize, k2: usize, draws: &mut Noise) -> Vec<u8> {
     packed(inp, OUT, INPUT_SIDE, &codes(OUT * inp * k2 / 16, draws))
@@ -144,7 +139,7 @@ fn metal_trellis_matches_cpu() {
             };
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &run_dev).unwrap();
             if dev.platform.backend == "metal" {
-                let got = dense_entries(&plan);
+                let got = rule_entries(&plan, RULE);
                 assert!(!got.is_empty(), "{form_name} mode={mode} m={rows}");
                 if mode != 2 {
                     assert!(
@@ -185,7 +180,7 @@ fn metal_dev(arch: &str, rule: &str, specs: &[&str]) -> Device {
 /// Dense entries for `g` on apple9 with `specs`.
 fn dense_at(g: &Graph, rows: u64, specs: &[&str]) -> Vec<&'static str> {
     let dev = metal_dev("apple9", RULE, specs);
-    dense_entries(&lower(g, 0, &[(Rows, rows)], &dev).unwrap())
+    rule_entries(&lower(g, 0, &[(Rows, rows)], &dev).unwrap(), RULE)
 }
 
 fn dense_splits(plan: &Plan) -> usize {
@@ -214,18 +209,13 @@ fn dense_takes_tensor_ops() {
             .favoring(RULE)
             .pinned(Pins::default().pin("w", named(form).unwrap()));
         let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
-        assert_eq!(dense_entries(&p), ["tm_turn_in_pf", want], "{form}");
+        assert_eq!(rule_entries(&p, RULE), ["tm_turn_in_pf", want], "{form}");
         assert_eq!(p.steps.iter().any(|s| s.kernel.needs().tensor_ops), tx);
     }
-    let (g4k, f6) = (
-        dense_graph_shape(1, 4096, 4096),
-        named("trellis_k6_mul1_f16").unwrap(),
-    );
-    let (pf, t16, t32) = (
-        "tm_turn_in_pf",
-        "tm_densetx16_mul1f16",
-        "tm_densetx32_mul1f16",
-    );
+    let g4k = dense_graph_shape(1, 4096, 4096);
+    let f6 = named("trellis_k6_mul1_f16").unwrap();
+    let pf = "tm_turn_in_pf";
+    let (t16, t32) = ("tm_densetx16_mul1f16", "tm_densetx32_mul1f16");
     let tx_cases: &[(u64, &str, &[&str])] = &[
         (12, "", &[pf, t16]),
         (32, "", &[pf, t16]),
@@ -240,7 +230,7 @@ fn dense_takes_tensor_ops() {
             d.knobs.parse(spec).unwrap();
         }
         let p = lower(&g4k, 0, &[(Rows, rows)], &d).unwrap();
-        assert_eq!(dense_entries(&p), want);
+        assert_eq!(rule_entries(&p, RULE), want);
     }
 }
 
@@ -293,14 +283,10 @@ fn knobs_override_picked_schedule() {
     ];
     assert_eq!(pick(4, &pf16), turned("tm_pickmix_pf16_pmcgx_t"));
     assert_eq!(pick(100, &[]), turned("tm_pickmix_pf32_pmcgx_t"));
-    assert_eq!(
-        pick(100, &[&format!("{p}:pf_bm32_per_expert=32")]),
-        turned("tm_pickmix_pf16_pmcgx_t")
-    );
-    assert_eq!(
-        pick(100, &[&format!("{p}:pf_bm64_per_expert=20")]),
-        turned("tm_pickmix_pf64_pmcgx_t")
-    );
+    let bm32 = format!("{p}:pf_bm32_per_expert=32");
+    let bm64 = format!("{p}:pf_bm64_per_expert=20");
+    assert_eq!(pick(100, &[&bm32]), turned("tm_pickmix_pf16_pmcgx_t"));
+    assert_eq!(pick(100, &[&bm64]), turned("tm_pickmix_pf64_pmcgx_t"));
 }
 
 #[test]
@@ -312,17 +298,14 @@ fn knobs_scoped_rows_chip() {
     ];
     let dense_on = |arch: &str, rows: u64| {
         let dev = metal_dev(arch, RULE, &k_dense);
-        dense_entries(&lower(&g_dense, 0, &[(Rows, rows)], &dev).unwrap())
+        rule_entries(&lower(&g_dense, 0, &[(Rows, rows)], &dev).unwrap(), RULE)
     };
     let pf32 = ["tm_turn_in_pf", "tm_pmcgx_k3_pf32"];
     assert_eq!(dense_on("apple9", 24), ["tm_pmcgx_k3_pf16"]);
     assert_eq!(dense_on("apple8", 24), pf32);
     assert_eq!(dense_on("apple9", 20), pf32);
     assert_eq!(dense_on("apple9", 48), pf32);
-    assert_eq!(
-        dense_on("apple8", 48),
-        ["tm_turn_in_pf", "tm_pmcgx_k3_pf64"]
-    );
+    assert_eq!(dense_on("apple8", 48), [pf32[0], "tm_pmcgx_k3_pf64"]);
     let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
     let pick_at = |arch: &str, rows: u64, spec: &str| {
         let dev = metal_dev(arch, PICKED_RULE, &[spec]);
@@ -332,10 +315,8 @@ fn knobs_scoped_rows_chip() {
         )
     };
     let k_pick = "picked_trellis_metal:group_min_rows=4,rows=4,chip=apple9";
-    assert_eq!(
-        pick_at("apple9", 4, k_pick),
-        ["tm_pick_group", "tm_pickgrp_pmcgx_t"]
-    );
+    let grp = ["tm_pick_group", "tm_pickgrp_pmcgx_t"];
+    assert_eq!(pick_at("apple9", 4, k_pick), grp);
     assert_eq!(pick_at("apple8", 4, k_pick), ["tm_pickmix_pmcgx_t"]);
     assert_eq!(pick_at("apple9", 5, k_pick), ["tm_pickmix_pmcgx_t"]);
     // Expert-row count (8) must not match plan Rows (4).
@@ -352,7 +333,7 @@ fn knobs_scoped_rows_chip() {
                 plan.steps.iter().all(|s| s.rule != "hadamard"),
                 "{label} {spec}"
             );
-            assert_eq!(dense_entries(&plan), want, "{label} {spec}");
+            assert_eq!(rule_entries(&plan, RULE), want, "{label} {spec}");
         }
     }
 }
@@ -385,7 +366,7 @@ fn knobs_tuned_parity() {
                 dev.knobs.parse(&format!("{RULE}:{spec}")).unwrap();
             }
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-            assert_eq!(dense_entries(&plan), expect);
+            assert_eq!(rule_entries(&plan, RULE), expect);
             assert!(plan.steps.iter().all(|s| s.rule != "map"));
             let (got, want) = outputs(&settings, plan, &g, (form, &raw, &su, &sv), x);
             let (got, want) = (got.floats().unwrap(), want.floats().unwrap());

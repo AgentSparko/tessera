@@ -1,8 +1,7 @@
 //! Grouped Metal 4 `matmul2d` prefill for BF16 MoE experts.
 
-use crate::trellis_metal::{MetalPickGroup, max_pick_tiles};
+use crate::trellis_metal::{group_draft, max_pick_tiles};
 use tessera_graph::Order;
-use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 
 const SOURCE: &str = include_str!("moe_tensor.metal");
@@ -44,7 +43,7 @@ impl MoeTxShape {
     sizes = [self.shape.rows, self.shape.n, self.shape.k, self.shape.count],
     work = self.shape.rows * self.shape.n * self.shape.k,
     guess = GUESS,
-    accepts = tx_accepts,
+    accepts = matches!((input, form.name()), (0 | 2, "f32") | (1, "bf16")),
     emits = crate::f32_only,
     needs = tx_needs(),
     order = Order::PerConfig,
@@ -54,14 +53,6 @@ impl MoeTxShape {
 )]
 struct MetalMoeTx {
     shape: MoeTxShape,
-}
-
-fn tx_accepts(_: &MetalMoeTx, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 | 2 => form.name() == "f32",
-        1 => form.name() == BF16_FORM.name(),
-        _ => false,
-    }
 }
 
 fn tx_needs() -> Needs {
@@ -88,7 +79,6 @@ fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
         ],
         written: (4 * s.rows * s.n) as f64,
         flight: 1024.0,
-        group_bytes: SMEM as f64,
         ..Load::default()
     };
     load.trip.tensor_flops = (2 * BM * BN * BK / THREADS) as f64;
@@ -117,17 +107,9 @@ pub(crate) fn tensor_way(s: MoeTxShape, reads: &[Read]) -> Vec<Draft> {
     {
         return Vec::new();
     }
-    let tiles = max_pick_tiles(s.rows, s.count, BM);
-    let meta = 1 + 3 * tiles + s.rows;
-    let group = MetalPickGroup {
-        rows: s.rows,
-        count: s.count,
-        first: s.first,
-        bm: BM,
-    };
     let tx = MetalMoeTx { shape: s };
     vec![
-        Draft::new(group, [reads[2]], meta).choice(1),
+        group_draft(s.rows, s.count, s.first, BM, reads[2]).choice(1),
         Draft::new(tx, [reads[0], reads[1], Read::Draft(0)], s.rows * s.n).choice(1),
     ]
 }

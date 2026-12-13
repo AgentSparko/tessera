@@ -186,12 +186,9 @@ fn cast_load(c: &TmmCastBf16, _: usize) -> Option<Load> {
 }
 
 fn cast_launches(c: &TmmCastBf16, step: &Step) -> Vec<Launch> {
-    let total = c.m * c.k;
     let shape = Shape::grid((cast_groups(c), 1), CAST_THREADS);
-    vec![Launch {
-        args: vec![step.read(0), step.out(), Arg::count(total)],
-        shape,
-    }]
+    let args = vec![step.read(0), step.out(), Arg::count(c.m * c.k)];
+    vec![Launch { args, shape }]
 }
 
 pub(crate) fn cast_draft(m: usize, k: usize, x: Read) -> Draft {
@@ -237,13 +234,11 @@ pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Optio
 }
 
 fn source(k: &TensorMmMetal) -> Source {
-    let entry = match (k.tile, k.post.has_other()) {
-        (Tile::T64x128, true) => "tmm_bf16_64x128_gate",
-        (Tile::T64x128, false) => "tmm_bf16_64x128",
-        (Tile::T32x64, true) => "tmm_bf16_32x64_gate",
-        (Tile::T32x64, false) => "tmm_bf16_32x64",
+    let pair = match k.tile {
+        Tile::T64x128 => names!(["tmm_bf16_64x128"] "" "_gate"),
+        Tile::T32x64 => names!(["tmm_bf16_32x64"] "" "_gate"),
     };
-    Source::metal(SOURCE, entry)
+    Source::metal(SOURCE, pair[usize::from(k.post.has_other())])
 }
 
 fn needs() -> Needs {
@@ -293,12 +288,9 @@ fn launches(t: &TensorMmMetal, step: &Step) -> Vec<Launch> {
         args.push(step.read(2));
     }
     args.push(step.out());
-    args.push(Arg::count(m));
-    args.push(Arg::count(n));
-    args.push(Arg::count(k));
-    args.push(Arg::value(&t.post.code()));
-    args.push(Arg::value(&s0));
-    args.push(Arg::value(&s1));
+    args.extend([m, n, k].map(Arg::count));
+    let code = t.post.code();
+    args.extend([Arg::value(&code), Arg::value(&s0), Arg::value(&s1)]);
     vec![Launch { args, shape }]
 }
 

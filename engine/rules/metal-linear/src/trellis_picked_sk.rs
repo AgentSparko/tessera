@@ -159,7 +159,6 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
         ],
         written: (4 * k.splits * out) as f64,
         flight: 1024.0,
-        group_bytes: (DEC_SMEM + lut_smem(k.book)) as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -183,7 +182,7 @@ fn sk_launches(k: &PickedTrellisSkMetal, step: &Step) -> Vec<Launch> {
     sizes = [self.site.rows, self.site.n, self.splits, self.site.post as usize + 1],
     work = self.site.rows * self.site.n * self.splits,
     guess = GUESS,
-    accepts = red_accepts,
+    accepts = form.name() == if input == 1 { "u32" } else { "f32" },
     emits = crate::f32_only,
     needs = Needs::metal(REDUCE_THREADS, 0),
     order = Order::PerConfig,
@@ -195,10 +194,6 @@ fn sk_launches(k: &PickedTrellisSkMetal, step: &Step) -> Vec<Launch> {
 struct MetalPickReduce {
     site: Coded,
     splits: usize,
-}
-
-fn red_accepts(_: &MetalPickReduce, input: usize, form: &dyn Stored) -> bool {
-    form.name() == if input == 1 { "u32" } else { "f32" }
 }
 
 fn red_load(r: &MetalPickReduce, _: usize) -> Option<Load> {
@@ -227,11 +222,7 @@ fn red_load(r: &MetalPickReduce, _: usize) -> Option<Load> {
 
 fn red_launches(r: &MetalPickReduce, step: &Step) -> Vec<Launch> {
     let s = r.site;
-    let extra = if s.has_extra() {
-        step.read(3)
-    } else {
-        step.read(0)
-    };
+    let extra = step.read(if s.has_extra() { 3 } else { 0 });
     let mut args = vec![step.read(0), step.read(1), s.sv_arg(step, 2), extra];
     args.push(step.out());
     args.extend([s.rows, s.n, s.count, s.first, r.splits].map(Arg::count));
@@ -253,12 +244,7 @@ pub(crate) fn split_way(
         book,
         splits,
     };
-    let sk_reads = [
-        Read::Node(reads[0]),
-        Read::Node(reads[1]),
-        Read::Node(reads[2]),
-        Read::Node(reads[3]),
-    ];
+    let sk_reads = [0, 1, 2, 3].map(|i| Read::Node(reads[i]));
     let mut red_reads = vec![Read::Draft(0), Read::Node(reads[2]), Read::Node(reads[4])];
     if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
@@ -277,7 +263,7 @@ pub(crate) fn split_way(
     sizes = [self.shape[0], self.shape[1], self.splits],
     work = self.shape[0] * self.shape[1] * self.splits,
     guess = GUESS,
-    accepts = reduce_accepts,
+    accepts = form.name() == "f32",
     emits = crate::f32_only,
     needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
@@ -292,10 +278,6 @@ pub(crate) struct MetalReduce {
     pub(crate) turned: bool,
     pub(crate) scaled: bool,
     pub(crate) epi: u32,
-}
-
-fn reduce_accepts(_: &MetalReduce, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "f32"
 }
 
 fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
@@ -341,7 +323,7 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     sizes = [self.shape[0], self.shape[1]],
     work = self.shape[0] * self.shape[1],
     guess = GUESS,
-    accepts = turn_in_accepts,
+    accepts = form.name() == "f32",
     emits = crate::f32_only,
     needs = Needs::metal(turn_in_threads(self.shape[0], self.swiz), 0),
     order = Order::PerConfig,
@@ -357,10 +339,6 @@ pub(crate) struct MetalTurnIn {
     pub(crate) pad: usize,
 }
 
-fn turn_in_accepts(_: &MetalTurnIn, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
 fn turn_in_threads(m: usize, swiz: bool) -> usize {
     if swiz {
         (m * 32).clamp(32, THREADS)
@@ -370,12 +348,7 @@ fn turn_in_threads(m: usize, swiz: bool) -> usize {
 }
 
 fn turn_in_rows(t: &MetalTurnIn) -> usize {
-    let m = t.shape[0];
-    if t.pad > 0 {
-        m.next_multiple_of(t.pad)
-    } else {
-        m
-    }
+    t.shape[0].next_multiple_of(t.pad.max(1))
 }
 
 fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
@@ -401,18 +374,9 @@ fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     let [m, k] = t.shape;
     let suh = if t.turned { step.read(1) } else { step.read(0) };
     let flags = usize::from(t.turned) | (usize::from(t.pad > 0) << 1);
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            suh,
-            step.out(),
-            Arg::count(m),
-            Arg::count(k),
-            Arg::count(flags),
-        ],
-        shape: Shape::grid(
-            (k / BLOCK, turn_in_rows(t).div_ceil(8)),
-            turn_in_threads(m, t.swiz),
-        ),
-    }]
+    let mut args = vec![step.read(0), suh, step.out()];
+    args.extend([m, k, flags].map(Arg::count));
+    let th = turn_in_threads(m, t.swiz);
+    let shape = Shape::grid((k / BLOCK, turn_in_rows(t).div_ceil(8)), th);
+    vec![Launch { args, shape }]
 }

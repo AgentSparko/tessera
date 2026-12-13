@@ -104,7 +104,6 @@ fn fewrow_load(f: &FewRowMetal, _: usize) -> Option<Load> {
         reads: f.product.read_bytes(),
         written: (4 * m * n) as f64,
         flight: form.bytes(widened) as f64,
-        group_bytes: (4 * f.splits * cols * DEPTH) as f64,
         ..Load::default()
     };
     load.trip.loads = (widened / 4 + rows * DEPTH / LANES / 2) as f64;

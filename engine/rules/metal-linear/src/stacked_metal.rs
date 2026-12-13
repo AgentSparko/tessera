@@ -44,13 +44,10 @@ const ENTRIES: [[&str; 4]; 6] = [
 ];
 
 fn pick_entry(k: &MetalStacked) -> Entry {
+    let sw = usize::from(k.swapped);
     if k.tensor {
         return Entry {
-            name: if k.swapped {
-                "st_tx_t_bf16"
-            } else {
-                "st_tx_nt_bf16"
-            },
+            name: ["st_tx_nt_bf16", "st_tx_t_bf16"][sw],
             threads: 128,
             smem: 0,
             tile_m: 64,
@@ -59,7 +56,6 @@ fn pick_entry(k: &MetalStacked) -> Entry {
         };
     }
     let fi = weight_fmt(k.w_form).expect("verified weight form");
-    let sw = usize::from(k.swapped);
     if k.rows <= 4 {
         return Entry {
             name: ENTRIES[sw][fi],
@@ -85,22 +81,11 @@ fn pick_entry(k: &MetalStacked) -> Entry {
 /// Native Metal decode and MMA kernel for stacked matmuls.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.w_form.suffixed(if self.swapped {
-        "stacked_metal_t"
-    } else {
-        "stacked_metal"
-    }),
+    name = self.w_form.suffixed(if self.swapped { "stacked_metal_t" } else { "stacked_metal" }),
     order = Order::PerConfig,
     sizes = [
-        self.batches,
-        self.rows,
-        self.n,
-        self.k,
-        self.x_stride[0],
-        self.x_stride[1],
-        self.o_stride[0],
-        self.o_stride[1],
-        usize::from(self.tensor) + 1,
+        self.batches, self.rows, self.n, self.k, self.x_stride[0], self.x_stride[1],
+        self.o_stride[0], self.o_stride[1], usize::from(self.tensor) + 1,
     ],
     work = self.batches * self.rows * self.n * self.k,
     needs = metal_needs(self),
@@ -183,7 +168,6 @@ fn metal_load(k: &MetalStacked, _: usize) -> Option<Load> {
         ],
         written: k.out_form.bytes(k.batches * k.rows * k.n) as f64,
         flight: 512.0,
-        group_bytes: e.smem as f64,
         ..Load::default()
     };
     if k.tensor {
@@ -194,11 +178,7 @@ fn metal_load(k: &MetalStacked, _: usize) -> Option<Load> {
 
 fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
     let e = pick_entry(k);
-    let r_tiles = if k.rows <= 4 {
-        1
-    } else {
-        k.rows.div_ceil(e.tile_m)
-    };
+    let r_tiles = k.rows.div_ceil(e.tile_m);
     let n_tiles = k.n.div_ceil(e.tile_n);
     let x_fmt = act_fmt(k.x_form).expect("verified x_form");
     let o_fmt = act_fmt(k.out_form).expect("verified out_form");
@@ -309,17 +289,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && i32::try_from(k.max(64).saturating_mul(b.width)).is_ok()
         && i32::try_from(64usize.saturating_mul(o_stride[1])).is_ok();
     if tx_ok {
-        drafts.push(
-            Draft::new(
-                MetalStacked {
-                    tensor: true,
-                    ..kernel
-                },
-                [x, b.leaf],
-                out_len,
-            )
-            .choice(1),
-        );
+        let tx = MetalStacked {
+            tensor: true,
+            ..kernel
+        };
+        drafts.push(Draft::new(tx, [x, b.leaf], out_len).choice(1));
     }
     Some(drafts)
 }

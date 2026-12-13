@@ -1,7 +1,7 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
 use crate::trellis_metal::{
-    BLOCK, GUESS, MetalPickGroup, THREADS as TURN_THREADS, fixed, max_pick_tiles,
+    BLOCK, GUESS, THREADS as TURN_THREADS, fixed, group_draft, max_pick_tiles,
 };
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -66,10 +66,6 @@ fn source(entry: &'static str) -> Source {
     Source::metal(SOURCE, entry)
 }
 
-fn f32_reads<K>(_: &K, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
 /// Rotates each tile's rows once into half for prefill.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -77,7 +73,7 @@ fn f32_reads<K>(_: &K, _: usize, form: &dyn Stored) -> bool {
     sizes = [self.rows, self.k, self.count, self.repeat, self.bm],
     work = self.rows * self.k,
     guess = GUESS,
-    accepts = f32_reads,
+    accepts = form.name() == "f32",
     emits = crate::f32_only,
     needs = Needs::metal(TURN_THREADS, 0),
     order = Order::PerConfig,
@@ -213,7 +209,6 @@ fn tx_load(p: &PickedTrellisTx, _: usize) -> Option<Load> {
         reads,
         written: (4 * out) as f64,
         flight: 1024.0,
-        group_bytes: SMEM as f64,
         ..Load::default()
     };
     load.trip.tensor_flops = mma_flops(&s, ROWS, ROWS, &load);
@@ -244,14 +239,7 @@ pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) 
     if i32::try_from(ROWS * site.k).is_err() {
         return Vec::new();
     }
-    let group = MetalPickGroup {
-        rows: site.rows,
-        count: site.count,
-        first: site.first,
-        bm: ROWS,
-    };
-    let tiles = max_pick_tiles(site.rows, site.count, ROWS);
-    let meta = 1 + 3 * tiles + site.rows;
+    let group = group_draft(site.rows, site.count, site.first, ROWS, reads[2]);
     let mut tx_reads = reads.to_vec();
     tx_reads[2] = Read::Draft(0);
     tx_reads.push(Read::Draft(1));
@@ -262,7 +250,7 @@ pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) 
         turned_at: tx_reads.len() - 1,
     };
     vec![
-        Draft::new(group, [reads[2]], meta).choice(1),
+        group.choice(1),
         pick_turn_draft(site, reads, ROWS).choice(1),
         Draft::new(tx, tx_reads, site.rows * site.n).choice(1),
     ]

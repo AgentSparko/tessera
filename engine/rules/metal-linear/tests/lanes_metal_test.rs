@@ -8,7 +8,7 @@ use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
-use tessera_lower::{Backend, Compute, Device, Knobs, Pins, Plan, Shape, Step, lower};
+use tessera_lower::{Backend, Compute, Device, Knobs, Pins, Plan, Platform, Shape, Step, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
@@ -40,12 +40,17 @@ fn lanes_threads(plan: &Plan) -> Option<usize> {
     lanes_step(plan).map(|s| s.kernel.needs().group_threads)
 }
 
-/// An M4 Pro that favors `lanes_metal` with bf16 weights.
-fn apple() -> Device {
+/// A device on `on` that favors `lanes_metal` with bf16 weights.
+fn favoring_on(on: Platform) -> Device {
     Device::guess(&host())
-        .on(m4_pro(false))
+        .on(on)
         .favoring("lanes_metal")
         .pinned(Pins::all(BF16_FORM))
+}
+
+/// An M4 Pro that favors `lanes_metal` with bf16 weights.
+fn apple() -> Device {
+    favoring_on(m4_pro(false))
 }
 
 /// `g` with `specs` matches the CPU on each run.
@@ -185,10 +190,7 @@ fn metal_picks_lanes_metal() {
     }
     assert!(missed.is_empty(), "missed: {missed:?}");
     for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        let other = Device::guess(&host())
-            .on(platform(backend, arch, arch))
-            .favoring("lanes_metal")
-            .pinned(Pins::all(BF16_FORM));
+        let other = favoring_on(platform(backend, arch, arch));
         for (k, n) in [(64, 2304), (2304, 1024)] {
             let plan = lower(&linear(k, n), 0, &[(Rows, 1)], &other).unwrap();
             assert_eq!(lanes_threads(&plan), None, "{backend} 1x{k}->{n}");
@@ -276,21 +278,16 @@ fn knobs_override_schedule() {
 #[test]
 fn knobs_scoped_rows_chip() {
     let mut knobs = Knobs::default();
-    knobs
-        .parse("lanes_metal:wide_simds=8,rows=1,chip=apple9")
-        .unwrap();
-    knobs
-        .parse("lanes_metal:mrow_simds=8,rows=4,chip=apple9")
-        .unwrap();
-    knobs
-        .parse("lanes_metal:max_rows=20,rows=18..20,chip=apple9")
-        .unwrap();
+    for spec in [
+        "lanes_metal:wide_simds=8,rows=1,chip=apple9",
+        "lanes_metal:mrow_simds=8,rows=4,chip=apple9",
+        "lanes_metal:max_rows=20,rows=18..20,chip=apple9",
+    ] {
+        knobs.parse(spec).unwrap();
+    }
     let g = linear(2304, 3072);
     let step_threads = |arch: &str, rows: u64| {
-        let mut dev = Device::guess(&host())
-            .on(platform("metal", arch, &format!("Apple {arch}")))
-            .favoring("lanes_metal")
-            .pinned(Pins::all(BF16_FORM));
+        let mut dev = favoring_on(platform("metal", arch, &format!("Apple {arch}")));
         dev.knobs = knobs.clone();
         lanes_threads(&lower(&g, 0, &[(Rows, rows)], &dev).unwrap())
     };
@@ -349,15 +346,11 @@ fn cap_follows_matmul() {
     assert!(!bf16_mm.contains(&"lanes_metal"), "Bf16 matmul, Exact tail");
     // Plan Rows (16) wins over local rows (2).
     let g = tessera_testkit::freeze_local_rows(linear(256, 771), 2);
-    let plat = platform("metal", "apple9", "apple9");
     for (spec, want) in [
         ("lanes_metal:max_rows=1,rows=16,chip=apple9", false),
         ("lanes_metal:max_rows=1,rows=2,chip=apple9", true),
     ] {
-        let mut d = Device::guess(&host())
-            .on(plat.clone())
-            .favoring("lanes_metal")
-            .pinned(Pins::all(BF16_FORM));
+        let mut d = favoring_on(platform("metal", "apple9", "apple9"));
         d.knobs.parse(spec).unwrap();
         let steps = lower(&g, 0, &[(Rows, 16)], &d).unwrap().steps;
         assert_eq!(

@@ -260,19 +260,11 @@ fn pack_experts_book(
             let len = INP * OUT * k as usize / 8;
             bytes[pos..pos + len].copy_from_slice(&codes(len, draws));
         }
-        let name = if pmul1x {
-            "trellis_mix_pmul1x"
-        } else {
-            "trellis_mix_pmcgx"
-        };
+        let name = ["trellis_mix_pmcgx", "trellis_mix_pmul1x"][usize::from(pmul1x)];
         return (name, bytes);
     }
     let codes = codes(count * OUT * INP * 3 / 8, draws);
-    let name = if pmul1x {
-        "trellis_k3_pmul1x"
-    } else {
-        "trellis_k3_pmcgx"
-    };
+    let name = ["trellis_k3_pmcgx", "trellis_k3_pmul1x"][usize::from(pmul1x)];
     (name, packed(INP, OUT, side, &codes))
 }
 
@@ -459,23 +451,17 @@ fn metal_picked_matches_cpu() {
     }
 }
 
-/// One rotated picked case on `form`, checked against the CPU.
-struct Case<'a> {
-    form: &'a str,
-    io: [usize; 2],
-    count: usize,
-    rows: usize,
-    repeat: usize,
-    post: u32,
-    want: &'a [&'a str],
-    tensor: bool,
-}
+/// `[k, n]`, count, rows, repeat and post.
+type Sizes = ([usize; 2], usize, usize, usize, u32);
+/// Form, sizes, launches and tensor ops.
+type Case<'a> = (&'a str, Sizes, &'a [&'a str], bool);
 
+/// One rotated picked case, checked against the CPU.
 fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
-    let form = named(c.form).unwrap();
-    let ([k, n], count, rows, repeat, post) = (c.io, c.count, c.rows, c.repeat, c.post);
-    let k2 = tessera_mem::trellis::parse_form_half(c.form).unwrap().0 as usize;
-    let g = picked_graph_sized(c.io, count, true, post, repeat);
+    let (form_name, ([k, n], count, rows, repeat, post), want, tensor) = c;
+    let form = named(form_name).unwrap();
+    let k2 = tessera_mem::trellis::parse_form_half(form_name).unwrap().0 as usize;
+    let g = picked_graph_sized([k, n], count, true, post, repeat);
     let bytes = packed(k, n, INPUT_SIDE, &codes(count * n * k * k2 / 16, draws));
     let su = noise(vec![count, k], draws);
     let sv = noise(vec![count, n], draws);
@@ -484,24 +470,14 @@ fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
     let ids = (0..rows * repeat).map(|i| ((i * 3 + 1) % count) as u32);
     let ins = picked_inputs(x, ids.collect(), [repeat, n], post, draws);
     let pins = Pins::default().pin("codes", form);
-    let barred = match c.tensor {
-        true => "picked_metal_pf_t",
-        false => "picked_metal_tx_t",
-    };
+    let barred = ["picked_metal_tx_t", "picked_metal_pf_t"][usize::from(tensor)];
     let device = Device::guess(settings)
         .pinned(pins)
         .without(form.suffixed(barred));
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-    assert_eq!(entries(&plan), c.want);
-    let case = format!("want={:?}", c.want);
-    matches_cpu(
-        settings,
-        plan,
-        &g,
-        (form, &bytes, [&su, &sv, &signs]),
-        &ins,
-        &case,
-    );
+    assert_eq!(entries(&plan), want);
+    let coded = (form, &bytes[..], [&su, &sv, &signs]);
+    matches_cpu(settings, plan, &g, coded, &ins, &format!("want={want:?}"));
 }
 
 /// Every picked way for `form`: decode, split-K, grouped and prefill.
@@ -514,22 +490,9 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
     let (direct, split) = (entry("pickmix"), entry("pick_sk"));
     let (grp, tx) = (entry("pickgrp"), entry("picktx"));
-    let (pf16, pf32, pf64) = (
-        entry("pickmix_pf16"),
-        entry("pickmix_pf32"),
-        entry("pickmix_pf64"),
-    );
+    let [pf16, pf32, pf64] = ["pf16", "pf32", "pf64"].map(|t| entry(&format!("pickmix_{t}")));
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
-        let c = Case {
-            form,
-            io,
-            count,
-            rows,
-            repeat,
-            post,
-            want,
-            tensor,
-        };
+        let c = (form, (io, count, rows, repeat, post), want, tensor);
         check_case(&settings, c, &mut draws);
     };
     // Direct decode (small K, no split-K), plain and ReLU^2.
@@ -537,16 +500,9 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         case([256, 256], 4, 2, 1, post, &[&direct], false);
     }
     // Split-K decode across all post modes, including prime-K uneven split.
+    let sk = [&split[..], "tm_pick_reduce"];
     for post in [0, 1, 2, 5] {
-        case(
-            [1408, 512],
-            8,
-            1,
-            8,
-            post,
-            &[&split, "tm_pick_reduce"],
-            false,
-        );
+        case([1408, 512], 8, 1, 8, post, &sk, false);
     }
     // Grouped decode, plain and ReLU^2.
     for post in [0, 5] {
