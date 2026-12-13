@@ -216,23 +216,13 @@ pub fn rope_tables(c: &Config, [t, h, w]: [usize; 3]) -> [Vec<f32>; 2] {
     ]
 }
 
-/// Rotates leading head channels with the row tables.
-fn turn(c: &Config, x: &Tensor, [cos, sin]: &[Tensor; 2]) -> Tensor {
-    let n = c.turned();
-    let head = x.slice(3, 0u64, n);
-    let (first, second) = (head.slice(3, 0u64, n / 2), head.slice(3, n / 2, n / 2));
-    let rotated = second.scale(-1.0).concat(&first);
-    let turned = head.mul(cos).add(&rotated.mul(sin));
-    turned.concat(&x.slice(3, n, c.head_dim - n))
-}
-
 /// One block over every row.
 fn block(m: &Model, c: &Config, b: &Block, x: Tensor, tables: &[Tensor; 2]) -> Tensor {
     let rows: DimExpr = Rows + c.suffix();
     let heads = vec![Seqs.into(), rows.clone(), Heads.into(), HeadDim.into()];
     let n = x.rms_norm(&b.norm1, c.eps);
     let side = |w: &Affine| w.apply(&n).reshape(heads.clone());
-    let turned = |w: &Affine| turn(c, &side(w).rms(c.eps), tables);
+    let turned = |w: &Affine| super::turn(c.turned(), c.head_dim, &side(w).rms(c.eps), tables);
     let scale = 1.0 / (c.head_dim as f32).sqrt();
     let qkv = [&turned(&b.attn.q), &turned(&b.attn.k), &side(&b.attn.v)];
     let out = m.attend(Mask::Bidirectional, scale, qkv, None);
