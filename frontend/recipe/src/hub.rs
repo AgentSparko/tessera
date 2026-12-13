@@ -699,7 +699,15 @@ pub(crate) fn exlr8_files<'a>(
 
 /// A relative path that stays inside its directory.
 pub fn safe_path(name: &str) -> bool {
-    !name.starts_with('/') && !name.contains('\\') && !name.split('/').any(|p| p == "..")
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.chars().any(char::is_control)
+        && name
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 /// One repository file into `dir`, unless it is there.

@@ -215,10 +215,13 @@ fn detect_http() {
     );
     assert_eq!(got["detections"][0]["label"], "person");
 
-    // JSON data URI payload with mixed string/int classes.
+    // JSON data URI payload with classes and null optionals.
     let jbody = serde_json::to_vec(&json!({
         "image": format!("data:image/png;base64,{}", encode_b64(&png)),
-        "conf": 0.3,
+        "conf": null,
+        "iou": null,
+        "max_det": null,
+        "imgsz": null,
         "image_size": 640,
         "classes": ["person", 5],
     }))

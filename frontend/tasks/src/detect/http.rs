@@ -83,9 +83,12 @@ fn parse_pos(raw: &str, field: &'static str) -> Result<usize, DetectError> {
 }
 
 fn check_imgsz(n: usize) -> Result<usize, DetectError> {
-    if n == 0 || !n.is_multiple_of(32) || n > 2048 {
+    if n == 0 || !n.is_multiple_of(32) || n as u64 > super::MAX_IMGSZ {
         return Err(bad(
-            "imgsz must be a multiple of 32 between 32 and 2048",
+            format!(
+                "imgsz must be a multiple of 32 between 32 and {}",
+                super::MAX_IMGSZ
+            ),
             "imgsz",
         ));
     }
@@ -197,15 +200,15 @@ fn parse_json(query: &str, body: &[u8]) -> Result<DetectRequest, DetectError> {
     if let Some(v) = obj.get("max_det").filter(|v| !v.is_null()) {
         let n = v
             .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n > 0)
+            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| bad("max_det must be a positive integer", "max_det"))?;
         out.max_det = n;
     }
     if let Some(v) = obj
         .get("imgsz")
-        .or_else(|| obj.get("image_size"))
         .filter(|v| !v.is_null())
+        .or_else(|| obj.get("image_size").filter(|v| !v.is_null()))
     {
         let n = v
             .as_u64()

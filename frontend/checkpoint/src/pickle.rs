@@ -1,7 +1,6 @@
 //! The pickle subset `torch.save` writes, read as data.
 
 use crate::Error;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -191,19 +190,31 @@ enum Val<'a> {
     List(Vec<Val<'a>>),
     Tuple(Vec<Val<'a>>),
     Dict(Vec<(Val<'a>, Val<'a>)>),
-    Obj(Rc<RefCell<Vec<(Val<'a>, Val<'a>)>>>),
+    Obj(usize),
     Global(Global),
     Storage(RawStorage<'a>),
     Tensor(Rc<RawView<'a>>),
 }
 
-impl Val<'_> {
-    fn into_value(self, seen: &mut HashSet<usize>, budget: &mut u64) -> Result<Value, Error> {
-        *budget = budget.saturating_add(1);
-        if *budget > MAX_COPIED {
+type ObjArena<'a> = [Vec<(Val<'a>, Val<'a>)>];
+
+struct Lower<'a> {
+    objs: &'a ObjArena<'a>,
+    seen: HashSet<usize>,
+    budget: u64,
+}
+
+impl<'a> Lower<'a> {
+    fn val(&mut self, v: Val<'a>, depth: u32) -> Result<Value, Error> {
+        if depth > MAX_DEPTH {
+            return Err(bad("values nest too deep"));
+        }
+        self.budget = self.budget.saturating_add(1);
+        if self.budget > MAX_COPIED {
             return Err(bad("output graph is too large"));
         }
-        Ok(match self {
+        let d = depth + 1;
+        Ok(match v {
             Val::None => Value::None,
             Val::Bool(b) => Value::Bool(b),
             Val::Int(n) => Value::Int(n),
@@ -212,35 +223,33 @@ impl Val<'_> {
             Val::Dims(n, a) => Value::Tuple(
                 a[..n as usize]
                     .iter()
-                    .map(|&v| Value::Int(v as i64))
+                    .map(|&x| Value::Int(x as i64))
                     .collect(),
             ),
             Val::List(xs) => Value::List(
                 xs.into_iter()
-                    .map(|v| v.into_value(seen, budget))
+                    .map(|x| self.val(x, d))
                     .collect::<Result<_, _>>()?,
             ),
             Val::Tuple(xs) => Value::Tuple(
                 xs.into_iter()
-                    .map(|v| v.into_value(seen, budget))
+                    .map(|x| self.val(x, d))
                     .collect::<Result<_, _>>()?,
             ),
             Val::Dict(xs) => Value::Dict(
                 xs.into_iter()
-                    .map(|(k, v)| Ok((k.into_value(seen, budget)?, v.into_value(seen, budget)?)))
+                    .map(|(k, v)| Ok((self.val(k, d)?, self.val(v, d)?)))
                     .collect::<Result<_, Error>>()?,
             ),
-            Val::Obj(cell) => {
-                let ptr = Rc::as_ptr(&cell) as usize;
-                if !seen.insert(ptr) {
+            Val::Obj(id) => {
+                if !self.seen.insert(id) {
                     return Ok(Value::Object(Vec::new()));
                 }
-                let pairs = cell.borrow().clone();
-                let mut out = Vec::with_capacity(pairs.len());
-                for (k, v) in pairs {
-                    out.push((k.into_value(seen, budget)?, v.into_value(seen, budget)?));
+                let mut out = Vec::with_capacity(self.objs[id].len());
+                for (k, v) in &self.objs[id] {
+                    out.push((self.val(k.clone(), d)?, self.val(v.clone(), d)?));
                 }
-                seen.remove(&ptr);
+                self.seen.remove(&id);
                 Value::Object(out)
             }
             Val::Global(g) => Value::Global(g),
@@ -342,6 +351,7 @@ struct Machine<'a> {
     stack: Vec<Slot<'a>>,
     marks: Vec<usize>,
     memo: Memo<'a>,
+    objs: Vec<Vec<(Val<'a>, Val<'a>)>>,
     copied: u64,
 }
 
@@ -704,9 +714,12 @@ impl<'a> Machine<'a> {
                     return Err(bad("trailing bytes after stop"));
                 }
                 self.memo.clear();
-                let mut seen = HashSet::new();
-                let mut budget = 0;
-                return Ok(Some(top.v.into_value(&mut seen, &mut budget)?));
+                let mut lower = Lower {
+                    objs: &self.objs,
+                    seen: HashSet::new(),
+                    budget: 0,
+                };
+                return Ok(Some(lower.val(top.v, 0)?));
             }
             b'(' => {
                 if self.marks.len() as u32 >= MAX_DEPTH {
@@ -813,18 +826,21 @@ impl<'a> Machine<'a> {
                 if !matches!(cls.v, Val::Global(Global::Module)) {
                     return Err(refused("NEWOBJ on this global"));
                 }
-                self.push(Val::Obj(Rc::new(RefCell::new(Vec::new()))));
+                self.charge(1)?;
+                let id = self.objs.len();
+                self.objs.push(Vec::new());
+                self.push(Val::Obj(id));
             }
             b'b' => {
                 let state = self.pop()?;
+                self.charge(state.size)?;
                 match (&self.top()?.v, state.v) {
                     (Val::Dict(_), _) | (Val::Obj(_), Val::None) => {}
-                    (Val::Obj(cell), Val::Dict(pairs)) => cell.borrow_mut().extend(pairs),
-                    (Val::Obj(cell), Val::Tuple(items)) if items.len() == 2 => {
-                        let mut dst = cell.borrow_mut();
+                    (&Val::Obj(id), Val::Dict(pairs)) => self.objs[id].extend(pairs),
+                    (&Val::Obj(id), Val::Tuple(items)) if items.len() == 2 => {
                         for part in items {
                             if let Val::Dict(xs) = part {
-                                dst.extend(xs);
+                                self.objs[id].extend(xs);
                             }
                         }
                     }
@@ -941,6 +957,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
         stack: Vec::with_capacity(64),
         marks: Vec::with_capacity(16),
         memo: Memo::with_capacity(bytes.len() / 32),
+        objs: Vec::new(),
         copied: 0,
     };
     loop {

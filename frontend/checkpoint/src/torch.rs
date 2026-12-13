@@ -7,8 +7,8 @@ use crate::zip::{self, Entry};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tessera_engine::F16;
 use tessera_engine::storage::Form;
-use tessera_engine::{Bf16, F16};
 
 /// A `torch.save` file. Nested dict keys join with `.`.
 pub struct Torch {
@@ -52,34 +52,21 @@ fn read_labels(v: Value, labels: &mut BTreeMap<usize, String>) {
                     Value::Str(s) => s.parse().ok(),
                     _ => None,
                 };
-                if let (Some(i), Value::Str(label)) = (id, val) {
-                    labels.insert(i, label);
+                if let (Some(i), Value::Str(l)) = (id, val) {
+                    labels.insert(i, l);
                 }
             }
         }
-        Value::List(items) => {
-            for (i, val) in items.into_iter().enumerate() {
-                if let Value::Str(label) = val {
-                    labels.insert(i, label);
-                }
+        Value::List(xs) => xs.into_iter().enumerate().for_each(|(i, v)| {
+            if let Value::Str(l) = v {
+                labels.insert(i, l);
             }
-        }
+        }),
         _ => {}
     }
 }
 
-/// Records a scalar or string metadata leaf under `path`.
-fn put_meta(path: String, v: Value, out: &mut Extracted) {
-    match v {
-        Value::Float(x) => _ = out.scalars.insert(path, x),
-        Value::Int(n) => _ = out.scalars.insert(path, n as f64),
-        Value::Bool(b) => _ = out.scalars.insert(path, f64::from(b)),
-        Value::Str(s) => _ = out.strings.insert(path, s),
-        _ => {}
-    }
-}
-
-/// Extracts scalar and string metadata from a nested config dict.
+/// Records a scalar, string, or nested metadata dict under `prefix`.
 fn read_meta(prefix: &str, v: Value, out: &mut Extracted) {
     match v {
         Value::Dict(pairs) => {
@@ -89,7 +76,10 @@ fn read_meta(prefix: &str, v: Value, out: &mut Extracted) {
                 }
             }
         }
-        other if !prefix.is_empty() => put_meta(prefix.into(), other, out),
+        Value::Float(x) if !prefix.is_empty() => _ = out.scalars.insert(prefix.into(), x),
+        Value::Int(n) if !prefix.is_empty() => _ = out.scalars.insert(prefix.into(), n as f64),
+        Value::Bool(b) if !prefix.is_empty() => _ = out.scalars.insert(prefix.into(), f64::from(b)),
+        Value::Str(s) if !prefix.is_empty() => _ = out.strings.insert(prefix.into(), s),
         _ => {}
     }
 }
@@ -116,7 +106,7 @@ fn walk_module(prefix: &str, v: Value, out: &mut Extracted) {
             }
             ("names", v) if out.labels.is_empty() => read_labels(v, &mut out.labels),
             ("yaml", v) => read_meta("yaml", v, out),
-            (other, v) if !other.starts_with('_') => put_meta(join_path(prefix, other), v, out),
+            (other, v) if !other.starts_with('_') => read_meta(&join_path(prefix, other), v, out),
             _ => {}
         }
     }
@@ -139,7 +129,7 @@ fn extract(root: Value) -> Extracted {
                 match key.as_str() {
                     "ema" if matches!(v, Value::Object(_)) => ema = Some(v),
                     "model" if matches!(v, Value::Object(_)) => model = Some(v),
-                    "version" | "date" => put_meta(key, v, &mut out),
+                    "version" | "date" => read_meta(&key, v, &mut out),
                     _ => {}
                 }
             }
@@ -267,22 +257,6 @@ fn visit_strided(view: &View, first: u64, count: usize, mut take: impl FnMut(usi
     }
 }
 
-/// One element at the start of `b`, as f32.
-fn widen(dtype: DType, b: &[u8]) -> f32 {
-    let two = || u16::from_le_bytes([b[0], b[1]]);
-    match dtype {
-        DType::F64 => f64::from_le_bytes(b[..8].try_into().expect("8 bytes")) as f32,
-        DType::F32 => f32::from_le_bytes(b[..4].try_into().expect("4 bytes")),
-        DType::F16 => f32::from(F16(two())),
-        DType::Bf16 => f32::from(Bf16(two())),
-        DType::I64 => i64::from_le_bytes(b[..8].try_into().expect("8 bytes")) as f32,
-        DType::I32 => i32::from_le_bytes(b[..4].try_into().expect("4 bytes")) as f32,
-        DType::I16 => two() as i16 as f32,
-        DType::I8 => b[0] as i8 as f32,
-        DType::U8 | DType::Bool => b[0] as f32,
-    }
-}
-
 impl Torch {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let file = fs::File::open(path)?;
@@ -366,6 +340,26 @@ impl Torch {
         Ok(Some(view.shape[1..].iter().product()))
     }
 
+    fn read_raw(&self, view: &View, entry: &Entry) -> Result<Vec<u8>, Error> {
+        let count: usize = view.shape.iter().product();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let width = view.storage.dtype.width();
+        let end = view.end().ok_or_else(|| bad("a view overflows"))?;
+        let first = view.offset.min(end);
+        let bytes = self.read_bytes(entry.start + first * width, (end - first) * width)?;
+        if is_contiguous(view) {
+            return Ok(bytes);
+        }
+        let w = width as usize;
+        let mut out = Vec::with_capacity(count * w);
+        visit_strided(view, first, count, |at| {
+            out.extend_from_slice(&bytes[at * w..at * w + w]);
+        });
+        Ok(out)
+    }
+
     fn read_row_bytes(
         &self,
         view: &View,
@@ -375,23 +369,13 @@ impl Torch {
         let Some(row_elems) = Self::row_span(view, first, count)? else {
             return Ok(Vec::new());
         };
-        let width = view.storage.dtype.width();
-        let elems = count * row_elems;
         if is_contiguous(view) {
+            let width = view.storage.dtype.width();
             let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
             let off = entry.start + (view.offset + (first * row_elems) as u64) * width;
-            return self.read_bytes(off, elems as u64 * width);
+            return self.read_bytes(off, (count * row_elems) as u64 * width);
         }
-        let sub = slice_rows(view, first, count)?;
-        let end = sub.end().ok_or_else(|| bad("a view overflows"))?;
-        let lo = sub.offset.min(end);
-        let bytes = self.read_bytes(entry.start + lo * width, (end - lo) * width)?;
-        let w = width as usize;
-        let mut out = Vec::with_capacity(elems * w);
-        visit_strided(&sub, lo, elems, |at| {
-            out.extend_from_slice(&bytes[at * w..at * w + w]);
-        });
-        Ok(out)
+        self.read_raw(&slice_rows(view, first, count)?, entry)
     }
 
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
@@ -427,28 +411,16 @@ impl Torch {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let width = view.storage.dtype.width();
-        let end = view.end().ok_or_else(|| bad("a view overflows"))?;
-        let first = view.offset.min(end);
-        let byte_start = entry.start + first * width;
-        let byte_len = (end - first) * width;
-        if is_contiguous(view) {
-            #[cfg(target_endian = "little")]
-            if view.storage.dtype == DType::F32 {
-                let out = read_f32_direct(&self.file, byte_start, count, self.size)?;
-                tessera_pagecache::evict_cache(&self.file);
-                return Ok(out);
-            }
-            let bytes = self.read_bytes(byte_start, byte_len)?;
-            return Ok(widen_contiguous(view.storage.dtype, &bytes));
+        #[cfg(target_endian = "little")]
+        if is_contiguous(view) && view.storage.dtype == DType::F32 {
+            let end = view.end().ok_or_else(|| bad("a view overflows"))?;
+            let at = entry.start + view.offset.min(end) * 4;
+            let out = read_f32_direct(&self.file, at, count, self.size)?;
+            tessera_pagecache::evict_cache(&self.file);
+            return Ok(out);
         }
-        let bytes = self.read_bytes(byte_start, byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        let elem_w = width as usize;
-        visit_strided(view, first, count, |at| {
-            out.push(widen(view.storage.dtype, &bytes[at * elem_w..]));
-        });
-        Ok(out)
+        let bytes = self.read_raw(view, entry)?;
+        Ok(widen_contiguous(view.storage.dtype, &bytes))
     }
 }
 
@@ -489,23 +461,7 @@ impl Offer for Torch {
         if half(view.storage.dtype).is_none() {
             return Err(Error::DType(format!("{name} holds floats, not a form")));
         }
-        let count: usize = view.shape.iter().product();
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let end = view.end().ok_or_else(|| bad("a view overflows"))?;
-        let first = view.offset.min(end);
-        let byte_start = entry.start + first * 2;
-        let byte_len = (end - first) * 2;
-        if is_contiguous(view) {
-            return self.read_bytes(byte_start, byte_len);
-        }
-        let bytes = self.read_bytes(byte_start, byte_len)?;
-        let mut out = Vec::with_capacity(count * 2);
-        visit_strided(view, first, count, |at| {
-            out.extend_from_slice(&bytes[at * 2..at * 2 + 2]);
-        });
-        Ok(out)
+        self.read_raw(view, entry)
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
@@ -548,7 +504,7 @@ fn archive_root(entries: &BTreeMap<String, Entry>) -> Result<String, Error> {
         .keys()
         .filter_map(|n| {
             n.strip_suffix("/data.pkl")
-                .or_else(|| n.strip_suffix("/constants.pkl"))
+                .or(n.strip_suffix("/constants.pkl"))
         })
         .collect();
     roots.sort_unstable();
@@ -559,7 +515,7 @@ fn archive_root(entries: &BTreeMap<String, Entry>) -> Result<String, Error> {
     if root.contains('/') || entries.keys().any(|n| !n.starts_with(&format!("{root}/"))) {
         return Err(bad("an entry lies outside the archive's directory"));
     }
-    Ok((*root).to_string())
+    Ok((*root).into())
 }
 
 fn open_torch(

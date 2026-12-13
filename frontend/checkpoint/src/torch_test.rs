@@ -211,10 +211,20 @@ fn reads_module_tree_checkpoint() {
     p.extend(b"sbssX\x05\x00\x00\x00names}K\x00X\x06\x00\x00\x00personssbs.");
     let data = [1.5f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
     let t = Torch::open(&archive("modtree", &[("data.pkl", p), ("data/0", data)])).unwrap();
-    assert_eq!(t.floats("0.weight").unwrap(), [1.5, -2.5]);
-    assert_eq!(t.scalar("0.eps"), Some(0.001));
+    assert_eq!(
+        (t.floats("0.weight").unwrap(), t.scalar("0.eps")),
+        (vec![1.5, -2.5], Some(0.001))
+    );
     assert_eq!(t.labels().get(&0).map(String::as_str), Some("person"));
     assert!(parse(b"\x80\x02cbuiltins\ndict\n)\x81.").is_err());
+    let cyc = b"\x80\x02ctorch.nn.modules.conv\nConv2d\n)\x81q\x01}\x8c\x01ah\x01sb.";
+    assert!(matches!(parse(cyc), Ok(crate::pickle::Value::Object(_))));
+    let mut deep = b"\x80\x02ctorch.nn.modules.conv\nConv2d\nq\x01)\x81}\x8c\x01a".to_vec();
+    deep.extend(b"h\x01)\x81}\x8c\x01a".repeat(69));
+    deep.push(b'N');
+    deep.extend(b"sb".repeat(70));
+    deep.push(b'.');
+    assert!(matches!(parse(&deep), Err(Error::Format(m)) if m.contains("too deep")));
 }
 
 #[test]
