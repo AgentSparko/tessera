@@ -94,6 +94,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `ergo` | `ergo` | `ErgoForCausalLM` |
 | `ernie55` | `ernie5_5_moe` | `Ernie5_5_MoeForCausalLM` |
 | `flux2` |  | `Flux2Transformer2DModel` |
+| `flux3` |  | `Flux3Transformer2DModel` |
 | `gemma4` | `gemma4`, `gemma4_unified` |  |
 | `glm53f` | `glm5_next_text`, `glm5_next` | `Glm5NextForConditionalGeneration`, `Glm5NextForCausalLM` |
 | `granite` | `granite` |  |

@@ -4,6 +4,7 @@ pub(crate) mod audio_codec;
 pub mod clef_head;
 pub mod encoder;
 pub mod flux2;
+pub mod flux3;
 pub mod minimax_h3;
 pub mod minimax_h3_audio;
 pub mod minimax_h3_vae;

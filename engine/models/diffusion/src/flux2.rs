@@ -216,19 +216,19 @@ fn inputs(m: &Model) -> Inputs {
 }
 
 /// One modulation set: rows of shift, scale and gate.
-struct Mods<'a> {
-    all: &'a Tensor,
-    rows: DimExpr,
-    eps: f32,
+pub(crate) struct Mods<'a> {
+    pub(crate) all: &'a Tensor,
+    pub(crate) rows: DimExpr,
+    pub(crate) eps: f32,
 }
 
 impl Mods<'_> {
-    fn part(&self, i: u64, hidden: u64) -> Tensor {
+    pub(crate) fn part(&self, i: u64, hidden: u64) -> Tensor {
         spread(&self.all.slice(1, i * hidden, hidden), self.rows.clone())
     }
 
     /// `(1 + scale) * layer_norm(x) + shift`, the set at `at`.
-    fn apply(&self, x: &Tensor, at: u64, hidden: u64) -> Tensor {
+    pub(crate) fn apply(&self, x: &Tensor, at: u64, hidden: u64) -> Tensor {
         let n = x.center().rms(self.eps);
         n.mul(&self.part(at + 1, hidden))
             .add(&n)
@@ -237,13 +237,13 @@ impl Mods<'_> {
 }
 
 /// FLUX.2's SwiGLU: the first half gates the second.
-fn glu(x: &Tensor, ffn: u64) -> Tensor {
+pub(crate) fn glu(x: &Tensor, ffn: u64) -> Tensor {
     let gate = x.slice(2, 0u64, ffn).act(Act::Silu);
     gate.mul(&x.slice(2, ffn, ffn))
 }
 
 /// Rows as heads, each normed, then rows again.
-fn normed(x: &Tensor, norm: &Norm, rows: DimExpr, eps: f32) -> Tensor {
+pub(crate) fn normed(x: &Tensor, norm: &Norm, rows: DimExpr, eps: f32) -> Tensor {
     let heads = vec![Seqs.into(), rows.clone(), Heads.into(), HeadDim.into()];
     let flat = vec![Seqs.into(), rows, Hidden.into()];
     x.reshape(heads).rms_norm(norm, eps).reshape(flat)
