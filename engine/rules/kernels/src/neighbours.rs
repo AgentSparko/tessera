@@ -1,7 +1,7 @@
 //! A 3x3 convolution: gathered neighbours and a matmul, fused.
 
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Order};
+use tessera_graph::{Op, Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
@@ -293,4 +293,92 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         out_form,
     };
     Some(Ok(vec![Draft::new(k, [near.src, near.ids, w], len)]))
+}
+
+/// Matched implicit-GEMM `Near` matmul site shared by GPU near rules.
+pub struct NearMm {
+    pub reads: [T; 3],
+    pub pre: Option<(T, usize)>,
+    pub dims: [usize; 7],
+    pub w_form: &'static dyn Stored,
+    pub x_fmt: u32,
+}
+
+/// Matches a leaf-weight `Near` matmul with float IO.
+pub fn match_near_mm(tree: &Tree, mat: T, fmt: fn(&dyn Stored) -> Option<u32>) -> Option<NearMm> {
+    let node = tree.node(mat);
+    if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let [x, w] = node.args[..] else {
+        return None;
+    };
+    if !tree.leaf(w) || fmt(writable(node.form)).is_none() {
+        return None;
+    }
+    let w_node = tree.node(w);
+    let [n, k] = w_node.shape[..] else {
+        return None;
+    };
+    let x_elems = tree.elements(x);
+    if n == 0 || k == 0 || !x_elems.is_multiple_of(k) {
+        return None;
+    }
+    let m = x_elems / k;
+    let near: Near = tree.site(x)?;
+    let x_fmt = fmt(tree.node(near.src).form)?;
+    let dims = [m, n, k, near.pixels, near.in_pixels, near.cin, near.taps];
+    if dims.iter().any(|&v| v == 0 || u32::try_from(v).is_err())
+        || k != near.taps * near.cin
+        || tree.elements(mat) != m.checked_mul(n)?
+    {
+        return None;
+    }
+    let (src, pre) = match near.peel_concat(tree) {
+        Some((p, body, pp)) if u32::try_from(pp).is_ok() => (body, Some((p, pp))),
+        _ => (near.src, None),
+    };
+    Some(NearMm {
+        reads: [src, w, near.ids],
+        pre,
+        dims,
+        w_form: w_node.form,
+        x_fmt,
+    })
+}
+
+/// Matches `Add(NearMm, rhs)` returning `(site, rhs, is_bias, rhs_fmt)`.
+pub fn match_near_add(
+    tree: &Tree,
+    at: T,
+    fmt: fn(&dyn Stored) -> Option<u32>,
+    ok: fn(&NearMm) -> bool,
+) -> Option<(NearMm, T, bool, u32)> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Add) || fmt(writable(node.form)).is_none() {
+        return None;
+    }
+    let [a, b] = node.args[..] else {
+        return None;
+    };
+    for (mat, rhs) in [(a, b), (b, a)] {
+        if mat == rhs || tree.root(mat) {
+            continue;
+        }
+        let Some(hit) = match_near_mm(tree, mat, fmt).filter(ok) else {
+            continue;
+        };
+        let [m, n, ..] = hit.dims;
+        let rn = tree.node(rhs);
+        let Some(rf) = fmt(rn.form) else {
+            continue;
+        };
+        if tree.elements(rhs) == n && rn.shape.last().copied() == Some(n) {
+            return Some((hit, rhs, true, rf));
+        }
+        if tree.elements(rhs) == m * n && rn.shape == node.shape {
+            return Some((hit, rhs, false, rf));
+        }
+    }
+    None
 }

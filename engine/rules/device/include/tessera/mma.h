@@ -62,6 +62,12 @@ TESSERA_FN float f16_to_f32(u32 h) {
     return out;
 }
 
+TESSERA_FN u16 f32_to_f16(float v) {
+    u16 h;
+    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h) : "f"(v));
+    return h;
+}
+
 TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 packed;
@@ -452,9 +458,13 @@ TESSERA_FN void sm70_bf_tile(
     auto st_w = [&](u32 st, const uint4 wv[NW]) {
 #pragma unroll
         for (u32 q = 0u; q < NW; q++) {
+#if defined(W_F16)
+            *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = wv[q];
+#else
             *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = make_uint4(
                 bf16x2_to_f16x2(wv[q].x), bf16x2_to_f16x2(wv[q].y),
                 bf16x2_to_f16x2(wv[q].z), bf16x2_to_f16x2(wv[q].w));
+#endif
         }
     };
     auto ld_x = [&](u32 si, float4 xv[4], uint4 xb[2]) {
@@ -664,17 +674,17 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 #endif
 }
 
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
 using x_t = u16;
 #else
 using x_t = float;
 #endif
-#if defined(Y_BF16)
+#if defined(Y_BF16) || defined(Y_F16)
 using y_t = u16;
 #else
 using y_t = float;
 #endif
-#if defined(O_BF16)
+#if defined(O_BF16) || defined(O_F16)
 using o_t = u16;
 #else
 using o_t = float;
@@ -733,15 +743,34 @@ TESSERA_FN void store_e4(u16* p, float4 v) {
         make_uint2(f32x2_to_bf16x2(v.x, v.y), f32x2_to_bf16x2(v.z, v.w));
 }
 
+TESSERA_FN float2 load_f16_2(const u16* p) { u32 h = *reinterpret_cast<const u32*>(p); return make_float2(f16_to_f32(h & 0xFFFFu), f16_to_f32(h >> 16u)); }
+TESSERA_FN float4 load_f16_4(const u16* p) { uint2 h = *reinterpret_cast<const uint2*>(p); return make_float4(f16_to_f32(h.x & 0xFFFFu), f16_to_f32(h.x >> 16u), f16_to_f32(h.y & 0xFFFFu), f16_to_f32(h.y >> 16u)); }
+#if defined(X_F16)
+TESSERA_FN float2 load_x2(const x_t* p) { return load_f16_2(p); }
+TESSERA_FN float4 load_x4(const x_t* p) { return load_f16_4(p); }
+#else
 TESSERA_FN float2 load_x2(const x_t* p) { return load_e2(p); }
 TESSERA_FN float4 load_x4(const x_t* p) { return load_e4(p); }
-TESSERA_FN void load_x4(const x_t* p, float v[4]) { load_e4(p, v); }
+#endif
+TESSERA_FN void load_x4(const x_t* p, float v[4]) { float4 f = load_x4(p); v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w; }
+#if defined(O_F16)
+TESSERA_FN float load_o(const o_t* p, u64 idx) { return f16_to_f32(p[idx]); }
+TESSERA_FN float2 load_o2(const o_t* p) { return load_f16_2(p); }
+TESSERA_FN void load_o4(const o_t* p, float v[4]) { float4 f = load_f16_4(p); v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w; }
+#else
 TESSERA_FN float load_o(const o_t* p, u64 idx) { return load_e(p, idx); }
 TESSERA_FN float2 load_o2(const o_t* p) { return load_e2(p); }
 TESSERA_FN void load_o4(const o_t* p, float v[4]) { load_e4(p, v); }
+#endif
+#if defined(Y_F16)
+TESSERA_FN void store_y(y_t* p, u64 idx, float v) { p[idx] = f32_to_f16(v); }
+TESSERA_FN void store_y2(y_t* p, float v0, float v1) { *reinterpret_cast<u32*>(p) = f32x2_to_f16x2(v0, v1); }
+TESSERA_FN void store_y4(y_t* p, float4 v) { *reinterpret_cast<uint2*>(p) = make_uint2(f32x2_to_f16x2(v.x, v.y), f32x2_to_f16x2(v.z, v.w)); }
+#else
 TESSERA_FN void store_y(y_t* p, u64 idx, float v) { store_e(p, idx, v); }
 TESSERA_FN void store_y2(y_t* p, float v0, float v1) { store_e2(p, v0, v1); }
 TESSERA_FN void store_y4(y_t* p, float4 v) { store_e4(p, v); }
+#endif
 
 #if defined(TESSERA_CUDA)
 TESSERA_FN float wht_shfl4(float x, u32 t) {
@@ -780,16 +809,31 @@ TESSERA_FN void wht_radix(float v[N][P], float sc) {
     }
 }
 
-// 128-point WHT across four lanes, 16 pairs each.
-TESSERA_FN void wht128_q2(float v[16][2], u32 t) {
+template <u32 N>
+TESSERA_FN void wht_p2(float v[N][2], u32 t, float sc) {
 #pragma unroll
-    for (u32 u = 0u; u < 16u; u++) {
+    for (u32 u = 0u; u < N; u++) {
         float a = v[u][0], b = v[u][1];
         v[u][0] = wht_shfl4(a + b, t);
         v[u][1] = wht_shfl4(a - b, t);
     }
-    wht_radix<16u, 2u>(v, 0.08838834764831845f);
+    wht_radix<N, 2u>(v, sc);
 }
+
+template <u32 N>
+TESSERA_FN void wht_p4(float v[N][4], u32 t, float sc) {
+#pragma unroll
+    for (u32 u = 0u; u < N; u++) {
+        float a0 = v[u][0] + v[u][1], a1 = v[u][0] - v[u][1];
+        float a2 = v[u][2] + v[u][3], a3 = v[u][2] - v[u][3];
+        v[u][0] = wht_shfl4(a0 + a2, t); v[u][1] = wht_shfl4(a1 + a3, t);
+        v[u][2] = wht_shfl4(a0 - a2, t); v[u][3] = wht_shfl4(a1 - a3, t);
+    }
+    wht_radix<N, 4u>(v, sc);
+}
+
+// 128-point WHT across four lanes, 16 pairs each.
+TESSERA_FN void wht128_q2(float v[16][2], u32 t) { wht_p2<16u>(v, t, 0.08838834764831845f); }
 
 TESSERA_FN void wht_q2_load(bool ok, const x_t* qp, u32 wl, u32 t, float v[16][2]) {
 #pragma unroll
@@ -801,16 +845,7 @@ TESSERA_FN void wht_q2_load(bool ok, const x_t* qp, u32 wl, u32 t, float v[16][2
 }
 
 // 128-point WHT across four lanes, eight quads each.
-TESSERA_FN void wht128_q4(float v[8][4], u32 t) {
-#pragma unroll
-    for (u32 u = 0u; u < 8u; u++) {
-        float a0 = v[u][0] + v[u][1], a1 = v[u][0] - v[u][1];
-        float a2 = v[u][2] + v[u][3], a3 = v[u][2] - v[u][3];
-        v[u][0] = wht_shfl4(a0 + a2, t); v[u][1] = wht_shfl4(a1 + a3, t);
-        v[u][2] = wht_shfl4(a0 - a2, t); v[u][3] = wht_shfl4(a1 - a3, t);
-    }
-    wht_radix<8u, 4u>(v, 0.08838834764831845f);
-}
+TESSERA_FN void wht128_q4(float v[8][4], u32 t) { wht_p4<8u>(v, t, 0.08838834764831845f); }
 
 TESSERA_FN void wht_q4_load(bool ok, const x_t* qp, u32 wl, u32 t, float v[8][4]) {
 #pragma unroll
@@ -822,27 +857,10 @@ TESSERA_FN void wht_q4_load(bool ok, const x_t* qp, u32 wl, u32 t, float v[8][4]
 }
 
 // 64-point WHT across four lanes, eight pairs each.
-TESSERA_FN void wht64_o2(float v[8][2], u32 t, float sc) {
-#pragma unroll
-    for (u32 u = 0u; u < 8u; u++) {
-        float a = v[u][0], b = v[u][1];
-        v[u][0] = wht_shfl4(a + b, t);
-        v[u][1] = wht_shfl4(a - b, t);
-    }
-    wht_radix<8u, 2u>(v, sc * 0.08838834764831845f);
-}
+TESSERA_FN void wht64_o2(float v[8][2], u32 t, float sc) { wht_p2<8u>(v, t, sc * 0.08838834764831845f); }
 
 // 64-point WHT across four lanes, four quads each.
-TESSERA_FN void wht64_o4(float v[4][4], u32 t, float sc) {
-#pragma unroll
-    for (u32 u = 0u; u < 4u; u++) {
-        float a0 = v[u][0] + v[u][1], a1 = v[u][0] - v[u][1];
-        float a2 = v[u][2] + v[u][3], a3 = v[u][2] - v[u][3];
-        v[u][0] = wht_shfl4(a0 + a2, t); v[u][1] = wht_shfl4(a1 + a3, t);
-        v[u][2] = wht_shfl4(a0 - a2, t); v[u][3] = wht_shfl4(a1 - a3, t);
-    }
-    wht_radix<4u, 4u>(v, sc * 0.08838834764831845f);
-}
+TESSERA_FN void wht64_o4(float v[4][4], u32 t, float sc) { wht_p4<4u>(v, t, sc * 0.08838834764831845f); }
 
 // 128-point WHT across one warp, four floats per lane.
 TESSERA_FN void wht128_red(float v[4]) {

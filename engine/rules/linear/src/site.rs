@@ -2,9 +2,9 @@
 
 use crate::Dense;
 use tessera_device::epilogue::{
-    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_RELU2,
-    EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_TANH,
-    EPI_TANH_MUL, code,
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH,
+    EPI_MUL, EPI_RELU2, EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL,
+    EPI_TANH, EPI_TANH_MUL, code,
 };
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -449,17 +449,17 @@ fn match_epi_with<S: MmDims>(
     let node = tree.node(at);
     if is_io(node.form, allow_bf16_io) {
         let y_bf16 = node.form.name() == "bf16";
-        if let Term::Stage(Stage::Act(act @ (Act::GeluTanh | Act::Gelu))) = node.term {
+        if let Term::Stage(Stage::Act(act @ (Act::GeluTanh | Act::Gelu | Act::Silu))) = node.term {
             let add = node.args[0];
             if !tree.root(add)
                 && let Some((site, inner)) =
                     match_mm_add_with(tree, add, pick, allow_bf16_io, bf16_bias_bit, false)
                 && code(inner.mode) == EPI_BIAS
             {
-                let base = if act == Act::GeluTanh {
-                    EPI_GELU_TANH
-                } else {
-                    EPI_GELU
+                let base = match act {
+                    Act::GeluTanh => EPI_GELU_TANH,
+                    Act::Gelu => EPI_GELU,
+                    _ => EPI_BIAS_SILU,
                 };
                 let epi = Epi {
                     mode: base | (inner.mode & EPI_BIAS_BF16),

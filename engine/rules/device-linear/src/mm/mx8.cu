@@ -57,7 +57,7 @@ using mx8_y_t = mma::y_t;
 
 static __device__ __forceinline__ float mx8_epilogue(float v, const mx8_o_t* other, u64 off,
                                                      u32 col, u32 mode) {
-    if (mode >= EPI_GELU_TANH && mode <= EPI_BIAS_ADD) return v;
+    if ((mode >= EPI_GELU_TANH && mode <= EPI_BIAS_ADD) || mode == EPI_BIAS_SILU) return v;
     float o = 0.0f;
     if (epi::per_out(mode)) o = mx8_load_o(other, off);
     else if (epi::per_col(mode)) o = mx8_load_o(other, col);
@@ -66,7 +66,7 @@ static __device__ __forceinline__ float mx8_epilogue(float v, const mx8_o_t* oth
 
 static __device__ __forceinline__ float4 mx8_apply_epi4(
     float4 v, const mx8_o_t* other, u64 off, u32 col, u32 mode) {
-    if (mode >= EPI_GELU_TANH && mode <= EPI_BIAS_ADD) return v;
+    if ((mode >= EPI_GELU_TANH && mode <= EPI_BIAS_ADD) || mode == EPI_BIAS_SILU) return v;
     float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (epi::per_out(mode)) mx8_load_o4(other, off, o);
     else if (epi::per_col(mode)) mx8_load_o4(other, col, o);

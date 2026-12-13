@@ -144,7 +144,7 @@ static __device__ __forceinline__ float4 dtr_apply_epi4(
     u32 em = eb | (mode & 0xFFFFFFF0u);
     float v[4] = {val.x, val.y, val.z, val.w};
     float bias[4] = {};
-    if constexpr (eb == EPI_BIAS || eb == EPI_GELU_TANH || eb == EPI_GELU) {
+    if constexpr (eb == EPI_BIAS || eb == EPI_GELU_TANH || eb == EPI_GELU || eb == EPI_BIAS_SILU) {
         trellis::load_o4(other + base, bias);
     } else if constexpr (eb == EPI_BIAS_ADD) {
         matmul::load_b4(bias_p, base, epi::bias_bf16(mode), bias);

@@ -1,9 +1,9 @@
 //! The matmul epilogue mode word that `epilogue.h` reads.
 
 pub use crate::layout::{
-    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_CODE_MASK, EPI_GELU, EPI_GELU_TANH,
-    EPI_MUL, EPI_RELU2, EPI_ROT_OUT, EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU,
-    EPI_SILU_MUL, EPI_SLOT_SHIFT, EPI_TANH, EPI_TANH_MUL,
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_CODE_MASK, EPI_GELU,
+    EPI_GELU_TANH, EPI_MUL, EPI_RELU2, EPI_ROT_OUT, EPI_ROW_SCALE_ADD, EPI_SIGMOID,
+    EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_SLOT_SHIFT, EPI_TANH, EPI_TANH_MUL,
 };
 
 /// The epilogue code in the low bits of `mode`.
@@ -27,7 +27,10 @@ pub fn per_out(mode: u32) -> bool {
 
 /// Whether the operand holds one value per column.
 pub fn per_col(mode: u32) -> bool {
-    matches!(code(mode), EPI_BIAS | EPI_GELU_TANH | EPI_GELU)
+    matches!(
+        code(mode),
+        EPI_BIAS | EPI_GELU_TANH | EPI_GELU | EPI_BIAS_SILU
+    )
 }
 
 pub fn has_other(mode: u32) -> bool {
