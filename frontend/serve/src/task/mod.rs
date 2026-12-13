@@ -244,6 +244,7 @@ impl<'a> Load<'a> {
             generator: None,
             embed: None,
             image: None,
+            video: None,
             score: None,
             diarize: None,
             speech: None,

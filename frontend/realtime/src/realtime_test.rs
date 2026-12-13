@@ -218,6 +218,7 @@ fn realtime_pipeline() {
         generator: None,
         embed: None,
         image: None,
+        video: None,
         score: None,
         diarize: None,
         speech: None,
