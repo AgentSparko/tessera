@@ -1,5 +1,3 @@
-use crate::Slot;
-use crate::mocks::{MockGenerator, RULES, call, json, loaded};
 use crate::start::Options;
 use crate::task::Load;
 use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
@@ -15,13 +13,15 @@ use tessera_engine::turns::Turns;
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Norm, Recipe, Request, Sink};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
+use tessera_routes::Slot;
+use tessera_routes::mocks::{MockGenerator, RULES, json, loaded};
 use tessera_tasks::api::{Info, Params};
 use tessera_tasks::{Generate, Job, Steer};
 use tessera_testkit::{Noise, weights};
 use tessera_tokenize::hf::Hf;
 fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u16> {
     let headers = hdr.into_iter().map(|(a, b)| (a.into(), b.into())).collect();
-    let req = crate::http::Request {
+    let req = tessera_http::Request {
         method: method.into(),
         path: path.into(),
         query: String::new(),
@@ -60,112 +60,6 @@ fn api_key_auth() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     assert_eq!(json(&slot, "/tune/schema", None).0, 404);
     assert_eq!(json(&slot, "/tune/apply", Some(json!({}))).0, 404);
-}
-#[test]
-fn health_waits() {
-    let empty: Slot = Arc::new(OnceLock::new());
-    let (status, loading) = json(&empty, "/v1/health", None);
-    assert_eq!(status, 503);
-    assert_eq!(loading["error"]["type"], "unavailable_error");
-    let (status, _) = call(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
-    assert_eq!(status, 503);
-    assert_eq!(call(&empty, "/v1/diarize", Some(json!({}))).0, 503);
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    assert_eq!(json(&slot, "/ping", None).1, json!({"status": "ok"}));
-    let (_, version) = json(&slot, "/version", None);
-    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
-}
-#[test]
-fn small_routes() {
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let (_, models) = json(&slot, "/v1/models", None);
-    let first = &models["data"][0];
-    assert_eq!(
-        (&first["id"], &first["max_model_len"]),
-        (&json!("m"), &json!(16))
-    );
-    let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
-    assert_eq!(
-        tokens,
-        json!({"count": 2, "max_model_len": 16, "tokens": [97, 98]})
-    );
-    let (_, text) = json(&slot, "/detokenize", Some(json!({"tokens": [97, 98]})));
-    assert_eq!(text["prompt"], "ab");
-    let inputs = json!({"input": ["a", "bcd"]});
-    let (_, embedded) = json(&slot, "/v1/embeddings", Some(inputs));
-    assert_eq!(embedded["data"][1]["embedding"], json!([3.0]));
-    assert_eq!(embedded["usage"]["prompt_tokens"], 2);
-    assert_eq!(call(&slot, "/v1/diarize", Some(json!({}))).0, 404);
-}
-#[test]
-fn metrics_text() {
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let (status, text) = call(&slot, "/metrics", None);
-    let has = |line: String| assert!(text.lines().any(|l| l == line), "{line}");
-    assert_eq!(status, 200);
-    let gauges = "vllm:kv_cache_size_tokens tessera:requests_running tessera:http_connections_open";
-    for name in gauges.split(' ') {
-        has(format!("# TYPE {name} gauge"));
-    }
-    let counters = "completion_requests diarize_requests spec_verify_steps spec_draft_tokens
-        spec_accepted_tokens spec_drafter_steps spec_drafter_draft_tokens
-        spec_drafter_accepted_tokens spec_suffix_steps spec_suffix_bypass_steps
-        spec_suffix_draft_tokens spec_suffix_accepted_tokens";
-    for name in counters.split_whitespace() {
-        has(format!("# TYPE tessera:{name}_total counter"));
-    }
-}
-/// Speculative stats appear under `usage.speculative` on all endpoints.
-#[test]
-fn speculative_usage() {
-    let mut spec = tessera_engine::SpecStats::default();
-    spec.record(4, 2);
-    spec.record(4, 0);
-    let want = json!({"steps": 2, "drafted": 8, "accepted": 2, "accepted_hist": [1, 0, 1]});
-    let mock = MockGenerator {
-        spec: Some(spec),
-        ..MockGenerator::default()
-    };
-    let slot = loaded(&Arc::new(mock), false);
-    let msgs = json!([{"role": "user", "content": "hi"}]);
-    for (path, body) in [
-        ("/v1/chat/completions", json!({"messages": msgs})),
-        ("/v1/responses", json!({"input": "hi"})),
-        ("/v1/messages", json!({"max_tokens": 4, "messages": msgs})),
-    ] {
-        let (_, got) = json(&slot, path, Some(body));
-        assert_eq!(got["usage"]["speculative"], want);
-    }
-    let stream =
-        json!({"messages": msgs, "stream": true, "stream_options": {"include_usage": true}});
-    let (_, sse) = call(&slot, "/v1/chat/completions", Some(stream));
-    let last = crate::mocks::events(&sse).pop().unwrap();
-    assert_eq!(last["usage"]["speculative"], want);
-}
-#[test]
-fn retrieve_model() {
-    let empty: Slot = Arc::new(OnceLock::new());
-    assert_eq!(json(&empty, "/v1/models/m", None).0, 503);
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let (status, found) = json(&slot, "/v1/models/m", None);
-    assert_eq!(status, 200);
-    assert_eq!(found["id"], "m");
-    assert_eq!(found["object"], "model");
-    assert_eq!(found["max_model_len"], 16);
-    let (status, decoded) = json(&slot, "/v1/models/%6D", None);
-    assert_eq!(status, 200);
-    assert_eq!(decoded["id"], "m");
-    let (status, missing) = json(&slot, "/v1/models/other", None);
-    assert_eq!(status, 404);
-    assert_eq!(missing["error"]["type"], "NotFoundError");
-    assert_eq!(missing["error"]["param"], "model");
-    let (status, card) = json(&crate::mocks::glm53v(&[], None), "/v1/models/m", None);
-    assert_eq!(
-        (status, &card["vision"], &card["vision_model"]),
-        (200, &json!(true), &json!("glm53v"))
-    );
-    let reordered = crate::reorder_images(vec![vec![1], vec![2]], &[1, 0]).unwrap();
-    assert_eq!(reordered, vec![vec![2], vec![1]]);
 }
 #[test]
 fn warm_rows_buckets() {
@@ -340,7 +234,7 @@ fn check_spec(immediate: bool) {
         assert!(ok && got["tokens"] == tok, "{got}");
         assert!(refused.unwrap_err().contains("cannot reload"));
         assert_eq!(ended, Error::Stateful.to_string());
-        let (m, mock) = (slot.wait(), crate::mocks::MockGenerator::default());
+        let (m, mock) = (slot.wait(), MockGenerator::default());
         let (t, tk) = (m.tune.as_deref().unwrap(), m.tokens.as_ref());
         let b = br#"{"prompt_tokens":3,"tokens":1}"#;
         assert_eq!(t.measure(b, tk, &mock).unwrap_err(), ended);
@@ -349,16 +243,6 @@ fn check_spec(immediate: bool) {
 #[test]
 fn spec_measures() {
     [false, true].into_iter().for_each(check_spec);
-    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), mpsc::channel());
-    let rx = Arc::new(std::sync::Mutex::new(rx));
-    let saw = Arc::new(AtomicBool::new(false));
-    let (r2, s2) = (rx.clone(), saw.clone());
-    asks.on_empty(move || s2.store(r2.lock().unwrap().try_recv().is_err(), Ordering::SeqCst));
-    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()));
-    assert!(emit(crate::mocks::token(1, "a")) && asks.state() == (true, 0));
-    assert!(rx.lock().unwrap().try_recv().is_ok() && emit(crate::mocks::done("a", 1)));
-    assert!(saw.load(Ordering::SeqCst) && asks.state() == (false, 1));
-    assert!(rx.lock().unwrap().try_recv().is_ok());
 }
 #[test]
 fn spec_schema() {

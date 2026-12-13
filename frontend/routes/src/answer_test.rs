@@ -1,6 +1,7 @@
+use crate::fixtures::{HoldMock, StepsMock, chat_slot, inkling};
 use crate::mocks::{
-    HoldMock, MockChat, MockGenerator, MockTokens, StepsMock, call, chat_slot, done, events,
-    inkling, json, loaded, loaded_with, on_chat, stream, token,
+    MockChat, MockGenerator, MockTokens, call, done, events, json, loaded, loaded_with, on_chat,
+    stream, token,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -21,7 +21,7 @@ use tessera_tasks::vision::decode_uri;
 
 /// Why a request was refused, in OpenAI's error format.
 #[derive(Debug)]
-pub(crate) struct Refusal {
+pub struct Refusal {
     pub(crate) status: u16,
     pub(crate) message: String,
     pub(crate) param: Option<String>,
@@ -50,7 +50,7 @@ impl From<Refusal> for Response {
     }
 }
 
-pub(crate) fn refuse(status: u16, message: impl Into<String>, param: Option<&str>) -> Refusal {
+pub fn refuse(status: u16, message: impl Into<String>, param: Option<&str>) -> Refusal {
     Refusal {
         status,
         message: message.into(),
@@ -58,7 +58,7 @@ pub(crate) fn refuse(status: u16, message: impl Into<String>, param: Option<&str
     }
 }
 
-pub(crate) fn bad(message: impl Into<String>, param: &str) -> Refusal {
+pub fn bad(message: impl Into<String>, param: &str) -> Refusal {
     refuse(400, message, Some(param))
 }
 

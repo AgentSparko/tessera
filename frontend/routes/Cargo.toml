@@ -1,0 +1,24 @@
+[package]
+name = "tessera-routes"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OpenAI and Anthropic shaped HTTP routes over a loaded model"
+
+[features]
+default = []
+# Mocks of each model trait, for the tests of crates that serve models.
+testing = []
+
+[dependencies]
+tessera-engine = { workspace = true }
+tessera-chat = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+# Questions answer in the order a request gives them.
+serde_json = { version = "1", features = ["preserve_order"] }
+tessera-http = { workspace = true }
+tessera-realtime = { workspace = true }
+tessera-speech = { workspace = true }
+scattered-collect = "0.22"
+tessera-tasks = { workspace = true }

@@ -7,7 +7,7 @@ use crate::source::{Origin, Source, Stop};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tessera_recipe::Files;
-use tessera_serve::Model;
+use tessera_routes::Model;
 use tessera_tasks::Error;
 use tessera_tasks::api::Diarization;
 use tessera_tasks::audio::{

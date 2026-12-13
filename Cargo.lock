@@ -2424,6 +2424,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-recipe",
+ "tessera-routes",
  "tessera-script",
  "tessera-serve",
  "tessera-tasks",
@@ -3564,6 +3565,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-routes"
+version = "0.1.0"
+dependencies = [
+ "scattered-collect",
+ "serde",
+ "serde_json",
+ "tessera-chat",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-realtime",
+ "tessera-speech",
+ "tessera-tasks",
+]
+
+[[package]]
 name = "tessera-rule-cases"
 version = "0.1.0"
 dependencies = [
@@ -3695,13 +3711,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-bundle",
- "tessera-chat",
  "tessera-engine",
  "tessera-frontend-comm",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-models",
  "tessera-realtime",
+ "tessera-routes",
  "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",

@@ -11,8 +11,8 @@ pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use tessera_engine::progress::Progress;
+use tessera_routes::{Model, Slot};
 use tessera_serve::start::{self, Options};
-use tessera_serve::{Model, Slot};
 use tessera_tasks::task::{Ask, Chat, Embed, Field, Image, Run, Sink, Tag, Task, Usage, Value};
 use tessera_tasks::{Error, Tagger};
 

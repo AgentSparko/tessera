@@ -350,7 +350,7 @@ fn result(out: &Collect) -> Value {
         .filter(|f| f.extension().is_some_and(|e| e == "png"))
     {
         if let Ok(bytes) = std::fs::read(file) {
-            let data = tessera_serve::base64(&bytes);
+            let data = tessera_routes::base64(&bytes);
             content.push(json!({"type": "image", "data": data, "mimeType": "image/png"}));
         }
     }

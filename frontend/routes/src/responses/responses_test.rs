@@ -1,8 +1,6 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
-use crate::mocks::{
-    MockGenerator, MockTokens, TemplateChat, call, chat_slot, events, exchange, glm53v,
-    loaded_glm53, on_chat, tags_parser,
-};
+use crate::fixtures::{TemplateChat, chat_slot, glm53v, loaded_glm53, tags_parser};
+use crate::mocks::{MockGenerator, MockTokens, call, events, exchange, on_chat};
 use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -170,7 +168,7 @@ fn pluggable_store_errors() {
 #[test]
 fn model_sampling_fills() {
     let generator = Arc::new(MockGenerator::saying(&["Yes.<|end_message|>"]));
-    let mut slot = crate::mocks::inkling(&generator, "none", None);
+    let mut slot = crate::fixtures::inkling(&generator, "none", None);
     let model = Arc::get_mut(&mut slot).and_then(|s| s.get_mut()).unwrap();
     model.default_sampling = tessera_tasks::api::SamplingDefaults {
         temperature: Some(0.6),

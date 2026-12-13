@@ -25,6 +25,7 @@ tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
 tessera-recipe = { workspace = true }
+tessera-routes = { workspace = true }
 tessera-script = { workspace = true }
 tessera-serve = { workspace = true }
 tessera-tasks = { workspace = true }

@@ -1,5 +1,6 @@
 use super::{System, Turn, convert};
 use crate::Slot;
+use crate::fixtures::*;
 use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};

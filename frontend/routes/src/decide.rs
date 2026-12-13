@@ -5,10 +5,8 @@ use crate::wire::{self, Bag, Bagged, Refusal, refuse};
 use crate::{Model, Slot, reply};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
 use tessera_chat::Message;
 use tessera_tasks::api::{Decide as Joint, Field, Read, Record, Refused, Scored, Tokens};
-use tessera_tasks::{Clef, Worker};
 
 pub(crate) use tessera_tasks::api::FieldKind as Kind;
 
@@ -515,21 +513,4 @@ crate::endpoint!("POST", "/v1/systemone", "tessera:systemone_requests_total", "R
 
 pub(crate) fn systemone(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| decide(m, body))
-}
-
-crate::task::entry!(crate::task::Entry {
-    task: "decide",
-    pick: crate::task::Pick::Plain,
-    flags: &[],
-    open: open_clef,
-});
-
-/// Loads Clef-2, which decides every question of a request together.
-fn open_clef(load: &crate::task::Load, settings: tessera_engine::Settings) -> Result<(), String> {
-    let o = load.options;
-    let dir = o.model.clone();
-    let clef = Worker::<Clef>::open(dir, settings, o.config.clone(), o.progress.clone());
-    let clef = Arc::new(clef.map_err(|e| e.to_string())?);
-    load.fill(clef.clone(), |m| m.decide = Some(clef as Arc<dyn Joint>));
-    Ok(())
 }

@@ -10,7 +10,7 @@ use tessera_engine::Settings;
 use tessera_engine::progress::{Event, Report, State};
 use tessera_engine::sizer;
 use tessera_recipe::Files;
-use tessera_serve::Model;
+use tessera_routes::Model;
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Shown, Sink, Task};
 

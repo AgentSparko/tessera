@@ -1,5 +1,6 @@
+use crate::fixtures::tags_parser;
 use crate::mocks::{
-    MockGenerator, MockTokens, json, loaded, loaded_as, loaded_with, refused, stream, tags_parser,
+    MockGenerator, MockTokens, json, loaded, loaded_as, loaded_with, refused, stream,
 };
 use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;

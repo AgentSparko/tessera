@@ -20,7 +20,7 @@ pub struct MockGenerator {
 }
 impl MockGenerator {
     /// Answers `pieces`, the last sent in `Done`.
-    pub(crate) fn saying(pieces: &[&str]) -> Self {
+    pub fn saying(pieces: &[&str]) -> Self {
         let pieces = pieces.iter().map(|&p| p.into()).collect();
         Self {
             pieces,
@@ -28,7 +28,7 @@ impl MockGenerator {
         }
     }
     /// Takes the params of the last answer.
-    pub(crate) fn took(&self) -> Params {
+    pub fn took(&self) -> Params {
         self.asked.lock().unwrap().take().unwrap()
     }
 }
@@ -101,47 +101,17 @@ impl Score for MockGenerator {
     }
 }
 /// A token step.
-pub(crate) fn token(id: u32, text: &str) -> Step {
+pub fn token(id: u32, text: &str) -> Step {
     let text = text.into();
     Step::Token { id, text }
 }
 /// A `Stop` end after `tokens`, with nothing cached.
-pub(crate) fn done(text: &str, tokens: usize) -> Step {
+pub fn done(text: &str, tokens: usize) -> Step {
     let (text, finish, cached) = (text.into(), Finish::Stop, 0);
     Step::Done {
         text,
         finish,
         tokens,
         cached,
-    }
-}
-/// Sends `steps` until the sink stops. `guides` answers `supports_guides`.
-pub(crate) struct StepsMock {
-    pub(crate) steps: Vec<Step>,
-    pub(crate) guides: bool,
-}
-impl Generator for StepsMock {
-    fn supports_guides(&self) -> bool {
-        self.guides
-    }
-    fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), Error> {
-        for step in &self.steps {
-            if !sink(step.clone()) {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-/// Emits one step, then keeps `Sink` alive without sending `Done`.
-pub(crate) struct HoldMock(pub(crate) Step, pub(crate) Mutex<Option<Sink>>);
-impl Generator for HoldMock {
-    fn supports_guides(&self) -> bool {
-        false
-    }
-    fn generate(&self, _: Vec<u32>, _: Params, mut s: Sink) -> Result<(), Error> {
-        s(self.0.clone());
-        *self.1.lock().unwrap() = Some(s);
-        Ok(())
     }
 }

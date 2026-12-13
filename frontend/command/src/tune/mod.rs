@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::sleep;
 use std::time::Duration;
+use tessera_routes::Slot;
 use tessera_script::{Guest, Host, Limits, Script};
-use tessera_serve::Slot;
 use tessera_tasks::Error;
 use tessera_tasks::task::{Collect, Run, Sink, Task};
 

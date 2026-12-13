@@ -28,8 +28,9 @@ like text and images to tokens for the engine to work with.
 <tr><td><a href="pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Maps files and evicts their pages from the OS cache</td></tr>
 <tr><td><a href="realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td><a href="recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
+<tr><td><a href="routes">routes/</a></td><td>tessera-routes</td><td>OpenAI and Anthropic shaped HTTP routes over a loaded model</td></tr>
 <tr><td><a href="script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>
-<tr><td><a href="serve">serve/</a></td><td>tessera-serve</td><td>OpenAI-shaped HTTP routes over generation, chat and embedding</td></tr>
+<tr><td><a href="serve">serve/</a></td><td>tessera-serve</td><td>Loads tasks over ranks, then serves them on HTTP</td></tr>
 <tr><td><a href="settings">settings/</a></td><td>tessera-frontend-settings</td><td>Settings read once from the environment, passed down</td></tr>
 <tr><td><a href="speech">speech/</a></td><td>tessera-speech</td><td>Drama-3 prompt formatting, voices, and speech HTTP routes</td></tr>
 <tr><td><a href="task-derive">task-derive/</a></td><td>tessera-task-derive</td><td>#[derive(Task)] for tesserax task and command arguments</td></tr>

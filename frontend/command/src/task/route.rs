@@ -12,8 +12,8 @@ use tessera_chat::Message;
 use tessera_engine::progress::{Progress, Scope, Unit};
 use tessera_frontend_settings::{KNOBS, knob_var};
 use tessera_recipe::{Catalog, Recipe};
+use tessera_routes::Slot;
 use tessera_script::{Guest, Host, Limits, Script};
-use tessera_serve::Slot;
 use tessera_tasks::api::Format;
 use tessera_tasks::task::{Collect, Sink, Task};
 

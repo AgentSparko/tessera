@@ -1,14 +1,15 @@
 //! Tasks and pipelines the server loads, one file each.
 
 use crate::start::Options;
-use crate::{Model, Slot};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
+use tessera_routes::{Model, Slot};
 use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
 
+pub(crate) mod clef;
 pub(crate) mod diarize;
 pub(crate) mod draft;
 pub(crate) mod embed;

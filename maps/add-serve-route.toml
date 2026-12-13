@@ -1,7 +1,7 @@
-# Add an HTTP route to the serve frontend.
+# Add an HTTP route to the routes frontend.
 [task.add-serve-route]
 steps = [
-  { do = "list", at = "frontend/serve/src/lib.rs", like = "frontend/serve/src/decide.rs" },
-  { do = "register", with = "tessera_serve::endpoint!", like = "frontend/serve/src/decide.rs" },
-  { do = "run", pkg = "tessera-serve", mode = "test" },
+  { do = "list", at = "frontend/routes/src/lib.rs", like = "frontend/routes/src/decide.rs" },
+  { do = "register", with = "tessera_routes::endpoint!", like = "frontend/routes/src/decide.rs" },
+  { do = "run", pkg = "tessera-routes", mode = "test" },
 ]

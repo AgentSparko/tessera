@@ -1,35 +1,12 @@
-use crate::mocks::{
-    MockChat, MockGenerator, MockTokens, RULES, exchange, json, loaded, on_chat, stream,
-};
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, ready_line};
-use crate::{Fault, Model, Models, Slot};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
-use tessera_engine::turns::Turns;
-use tessera_tasks::Error;
-use tessera_tasks::api::{Generator, Info, Params, Read, SamplingSource, Score, Sink};
-fn models_call(
-    models: &Models,
-    open: Option<&Open>,
-    path: &str,
-    body: Option<Value>,
-) -> (u16, Value) {
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let (status, text) = exchange(method, path, body, |r| models.route(open, r));
-    (status, serde_json::from_str(&text).unwrap())
-}
-/// Model `m` on `slot`, with `fault`.
-fn served(slot: Slot, fault: Fault) -> Models {
-    Models {
-        named: vec![("m".into(), slot)],
-        fault,
-        turns: Turns::new(RULES),
-        responses: Arc::new(crate::responses::MemoryStore::default()),
-    }
-}
+use tessera_routes::Fault;
+use tessera_routes::mocks::{MockTokens, models_call, served};
+use tessera_tasks::api::{Info, SamplingSource};
 #[test]
 fn health_boot_phases() {
     let (open, slot) = (Arc::new(Open::default()), Arc::new(OnceLock::new()));
@@ -67,33 +44,6 @@ fn health_boot_phases() {
     assert_eq!(ready_line("m", None, 12.34), "ready: m in 12.3 s");
     assert_eq!(ready_line("m", Some(1), 12.34), "rank 1: ready m in 12.3 s");
 }
-struct DeadGenerator {
-    reject_enqueue: bool,
-}
-impl Generator for DeadGenerator {
-    fn generate(&self, _prompt: Vec<u32>, _params: Params, _sink: Sink) -> Result<(), Error> {
-        if self.reject_enqueue {
-            return Err("the engine stopped".into());
-        }
-        Ok(())
-    }
-}
-impl Score for DeadGenerator {
-    fn score(&self, _prompt: Vec<u32>, _reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
-        Err("the engine stopped".into())
-    }
-}
-fn dead_slot(reject_enqueue: bool) -> Slot {
-    let dead = Arc::new(DeadGenerator { reject_enqueue });
-    let chat = Arc::new(MockChat { response: None });
-    let mut model = Model {
-        strict: false,
-        score: Some(dead.clone()),
-        ..on_chat(chat, dead)
-    };
-    model.info.context = 512;
-    Arc::new(OnceLock::from(model))
-}
 fn run_case(
     name: &str,
     work: impl FnOnce() -> Result<(), String> + Send + 'static,
@@ -129,59 +79,6 @@ fn worker_panic_reports() {
         run_case("serve-engine", || Err("missing weights".into())),
         (miss.clone(), miss)
     );
-}
-#[test]
-fn models_fault_routes() {
-    let fault = Fault::default();
-    let models = served(Arc::new(OnceLock::new()), fault.clone());
-    assert_eq!(models_call(&models, None, "/health", None).0, 503);
-    assert_eq!(models_call(&models, None, "/v1/models", None).0, 503);
-    let msg = "worker serve-engine-r0 (m) panicked: drive_step boom";
-    let _ = fault.set(msg.into());
-    for path in ["/health", "/v1/models", "/v1/models/m"] {
-        let (status, body) = models_call(&models, None, path, None);
-        assert_eq!(status, 500, "{path}: {body}");
-        assert_eq!(body["error"]["message"], msg);
-    }
-    let (status, body) = models_call(&models, None, "/v1/messages", Some(json!({})));
-    let kind = body["error"]["type"].as_str();
-    assert_eq!((status, kind), (500, Some("api_error")));
-    assert_eq!(models_call(&models, None, "/version", None).0, 200);
-    // Post-load crash flips `/health` from 200 to 500.
-    let crashed = Fault::default();
-    let live = served(
-        loaded(&Arc::new(MockGenerator::default()), false),
-        crashed.clone(),
-    );
-    assert_eq!(models_call(&live, None, "/health", None).0, 200);
-    let _ = crashed.set(msg.into());
-    let (status, body) = models_call(&live, None, "/health", None);
-    let kind = body["error"]["type"].as_str();
-    assert_eq!((status, kind), (500, Some("server_error")));
-    let chat = models_call(&live, None, "/v1/chat/completions", Some(json!({})));
-    assert_eq!(chat.0, 500);
-}
-#[test]
-fn stopped_worker_errors() {
-    let chat = json!({"messages": [{"role": "user", "content": "hi"}]});
-    let msg = json!({"max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]});
-    for reject in [true, false] {
-        let slot = dead_slot(reject);
-        let (status, body) = json(&slot, "/v1/chat/completions", Some(chat.clone()));
-        assert_eq!((status, body["error"]["code"].as_u64()), (500, Some(500)));
-        let (status, body) = json(&slot, "/v1/messages", Some(msg.clone()));
-        let kind = body["error"]["type"].as_str();
-        assert_eq!((status, kind), (500, Some("api_error")));
-    }
-    let dropped = dead_slot(false);
-    let (_, sse) = stream(&dropped, "/v1/chat/completions", chat);
-    let failed = sse.contains("\"code\":500") && sse.contains("InternalServerError");
-    assert!(failed, "{sse}");
-    let (_, sse) = stream(&dropped, "/v1/messages", msg);
-    assert!(sse.contains("\"type\":\"api_error\""), "{sse}");
-    let decide = json!({"state": "x",
-        "questions": {"c": {"type": "choice", "criteria": {"a": null, "b": null}}}});
-    assert_eq!(json(&dropped, "/v1/systemone", Some(decide)).0, 500);
 }
 #[test]
 fn loading_flags() {

@@ -44,7 +44,7 @@ pub trait ResponseStore: Send + Sync {
 
 /// In-memory response store for one server process.
 #[derive(Default)]
-pub(crate) struct MemoryStore {
+pub struct MemoryStore {
     entries: RwLock<HashMap<String, StoredResponse>>,
 }
 

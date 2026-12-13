@@ -1,6 +1,4 @@
 use super::tuner::{Asked, Measure, Reload, ReloadMode, Tuner, prepare, prompts, reopen, run};
-use crate::Slot;
-use crate::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -12,6 +10,8 @@ use tessera_engine::{Drafter, Engine, Graph, Norm, Probe, Recipe};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
+use tessera_routes::Slot;
+use tessera_routes::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
 use tessera_tasks::api::{Generator, Params, Sink};
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {

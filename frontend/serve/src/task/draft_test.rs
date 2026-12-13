@@ -64,7 +64,7 @@ fn retune_target_paths() {
     let (s, mut cur) = (host_settings(), Recipe::default());
     cur.shape.set("spec:tree_budget", 8).unwrap();
     let mut eng = Engine::open(g.clone(), 16, &cur, &s).unwrap();
-    let seat = Turns::new(crate::mocks::RULES).seat("m", 0, 0);
+    let seat = Turns::new(tessera_routes::mocks::RULES).seat("m", 0, 0);
     seat.loaded(1, 0.0, 1);
     let t = Tuner::new("m", &eng, &g, 4, &cur, (Waker::Seat(seat.asker()), None))
         .reload_mode(ReloadMode::Retune);

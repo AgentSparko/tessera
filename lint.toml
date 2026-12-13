@@ -126,6 +126,7 @@ crate_test_limits = [
     { path = "frontend/overlay/", max = 22, reason = "Measured 22. Target 15." },
     { path = "frontend/realtime/", max = 16, reason = "Measured 16 after sharing the segment merge with the codec. Target 15." },
     { path = "frontend/recipe/", max = 30, reason = "Measured 30. Target 15." },
+    { path = "frontend/routes/", max = 24, reason = "Measured 24 with tests moved from frontend/serve. Target 15." },
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
     { path = "frontend/serve/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/settings/", max = 19, reason = "Measured 19. Target 15." },
