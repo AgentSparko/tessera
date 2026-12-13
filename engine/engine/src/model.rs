@@ -365,6 +365,39 @@ impl Model {
         Ok(())
     }
 
+    /// Toggles per-step kernel profiling on the runner.
+    pub fn set_profiling(&mut self, on: bool) {
+        if let Executor::Planned(p) = &mut self.executor {
+            p.runner.profiling(on);
+        }
+    }
+
+    /// Takes the accumulated kernel profile from the runner.
+    pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return None;
+        };
+        p.runner.take_profile()
+    }
+
+    /// Returns lowering diagnostics and the lowered plan.
+    pub fn explain_launch(
+        &mut self,
+        sizes: &[(DimName, u64)],
+    ) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok(None);
+        };
+        let wants = tessera_lower::Wants(u32::MAX);
+        let report = p
+            .plans
+            .explain(&self.graph, 0, wants, sizes, &[], &p.device)?;
+        let (plan, _) = p
+            .plans
+            .upto_shared(&self.graph, 0, sizes, &self.buckets, &p.device)?;
+        Ok(Some((report, plan)))
+    }
+
     /// Waits for and reads outputs from the active overlapped launch.
     pub fn finish_overlap(&mut self) -> Result<Option<Vec<Tensor>>, Error> {
         let Some(pending) = self.pending.take() else {

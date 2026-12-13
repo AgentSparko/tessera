@@ -3,7 +3,8 @@ use crate::api::{
     Info, Model, SamplingDefaults, Tokens,
 };
 use crate::detect::codec::{
-    decode_end2end, default_labels, letterbox_rgb, resolve_classes, scale_box,
+    LetterboxScratch, decode_end2end, default_labels, letterbox_rgb, letterbox_rgb_into,
+    resolve_classes, scale_box,
 };
 use crate::detect::handle_detect;
 use serde_json::{Value, json};
@@ -113,6 +114,16 @@ fn letterbox_pads() {
     assert!((out[0] - pad).abs() < 1e-6);
     assert!((out[2 * 8 * 3] - 1.0).abs() < 1e-6);
     assert!((out[6 * 8 * 3] - pad).abs() < 1e-6);
+
+    // Reuse one buffer across aspect ratios.
+    let mut reused = out;
+    let mut scratch = LetterboxScratch::default();
+    let tall = vec![51u8; 6 * 12 * 3];
+    let m2 = letterbox_rgb_into(&tall, 6, 12, 8, 8, &mut reused, &mut scratch);
+    assert_eq!((m2.new_w, m2.new_h, m2.pad_x, m2.pad_y), (4, 8, 2, 0));
+    assert!((reused[0] - pad).abs() < 1e-6);
+    assert!((reused[2 * 3] - 51.0 / 255.0).abs() < 1e-6);
+    assert!((reused[6 * 3] - pad).abs() < 1e-6);
 }
 
 #[test]

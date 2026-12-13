@@ -18,7 +18,7 @@ pub fn no_gpu() -> Option<String> {
     Some(format!(
         "tesserax runs on the CPU because no GPU runtime is ready ({why}). \
          Set {} to require that GPU and stop on its error, \
-         or TESSERA_BACKEND=host to keep the CPU without this message",
+         or TESSERA_BACKEND=cpu to keep the CPU without this message",
         choices.join(" or ")
     ))
 }
@@ -44,7 +44,7 @@ fn automatic(settings: &Settings) -> Option<Backend> {
     gpu
 }
 
-/// `chose`, else the GPU that loads, else the host.
+/// `chose`, else the GPU that loads, else native CPU.
 fn decide(
     chose: Option<Pick>,
     found: impl FnOnce() -> Option<Backend>,
@@ -57,11 +57,11 @@ fn decide(
         return Ok(Pick::Gpu(gpu));
     }
     match unbuilt() {
-        None => Ok(Pick::Host),
+        None => Ok(Pick::Cpu),
         Some(gpu) => Err(format!(
             "this host has a {0} GPU, but this build has no {0} backend. \
-             Rebuild with --features {0}, or set TESSERA_BACKEND=host \
-             or TESSERA_BACKEND=cpu to run on the CPU",
+             Rebuild with --features {0}, or set TESSERA_BACKEND=cpu \
+             or TESSERA_BACKEND=host to run on the CPU",
             gpu.name()
         )),
     }

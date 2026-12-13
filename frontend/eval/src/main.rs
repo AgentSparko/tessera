@@ -367,6 +367,7 @@ fn main() -> ExitCode {
             args.image.as_deref(),
             args.weight_dtype.as_deref(),
             args.recipe.as_deref(),
+            args.explain_lowering,
             args.warmup,
             args.iters,
         )
