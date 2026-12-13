@@ -1,64 +1,26 @@
 use crate::recipe::render;
 use crate::source::{Origin, open_recipe, split};
 use std::path::Path;
-use tessera_recipe::{Host, Recipe};
+use tessera_recipe::{Host, REMOTE_ALLOW, REMOTE_CHECKED, REMOTE_EXTRA, Recipe};
 
-const SAMPLE: &str = r#"
-name = "demo-stack"
-about = "Base stack"
-
-[weights]
-hf = "org/model@0123456789abcdef0123456789abcdef01234567"
-
-[lower]
-compute = "bf16"
-
-[serve]
-task = "generate"
-weight_dtype = "mxfp8"
-mtp = 3
-
-[profile.p1]
-about = "1x Blackwell"
-filter = { backend = "cuda", arch = "sm_120*", gpus = 1, min_vram_gib = 80 }
-
-[profile.p1.serve]
-slots = 4
-
-[profile.p2]
-about = "2x GB10"
-filter = { backend = "cuda", arch = "sm_121*", gpus = 2, min_vram_gib = 110, integrated = true }
-unset = ["mtp"]
-
-[profile.p2.serve]
-slots = 11
-moe = "tp"
-sums = "arx"
-"#;
+const SAMPLE: &str = concat!(
+    "name = \"demo-stack\"\nabout = \"Base stack\"\n",
+    "[weights]\nhf = \"org/model@0123456789abcdef0123456789abcdef01234567\"\n",
+    "[lower]\ncompute = \"bf16\"\n[serve]\ntask = \"generate\"\nweight_dtype = \"mxfp8\"\nmtp = 3\n",
+    "[profile.p1]\nabout = \"1x Blackwell\"\n",
+    "filter = { backend = \"cuda\", arch = \"sm_120*\", gpus = 1, min_vram_gib = 80 }\n",
+    "[profile.p1.serve]\nslots = 4\n[profile.p2]\nabout = \"2x GB10\"\n",
+    "filter = { backend = \"cuda\", arch = \"sm_121*\", gpus = 2, min_vram_gib = 110, integrated = true }\n",
+    "unset = [\"mtp\"]\n[profile.p2.serve]\nslots = 11\nmoe = \"tp\"\nsums = \"arx\"\n",
+);
 
 #[test]
 fn split_parses_profile_flag() {
-    let given: Vec<String> = [
-        "--recipe",
-        "gemma-4-e4b",
-        "--profile",
-        "fast",
-        "recipe",
-        "--json",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let (origin, rest) = split(&given).unwrap();
+    let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    let (origin, rest) = split(&args("--recipe gemma-4-e4b --profile fast recipe --json")).unwrap();
     assert!(matches!(origin, Some(Origin::Profiled(_, _))));
     assert_eq!(rest, vec!["recipe", "--json"]);
-
-    let bare: Vec<String> = ["--profile", "fast", "serve"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    assert!(split(&bare).is_err());
-
+    assert!(split(&args("--profile fast serve")).is_err());
     let (_, profile) = open_recipe(&origin.unwrap()).unwrap();
     assert_eq!(profile.as_deref(), Some("fast"));
 }
@@ -77,22 +39,20 @@ fn renders_effective() {
     };
 
     let toml_out = render(&raw, None, &host_p1, false, false).unwrap();
-    assert!(toml_out.contains("# profile: p1 (auto)"));
-    assert!(toml_out.contains("# filter: matched"));
-    assert!(toml_out.contains("slots = 4"));
-    assert!(toml_out.contains("mtp = 3"));
-
+    for s in [
+        "# profile: p1 (auto)",
+        "# filter: matched",
+        "slots = 4",
+        "mtp = 3",
+    ] {
+        assert!(toml_out.contains(s), "{s}");
+    }
     let json_out = render(&raw, Some("p2"), &host_p1, false, true).unwrap();
     let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(v["profile"], "p2");
-    assert_eq!(v["selection"], "explicit");
-    assert_eq!(v["filter_matches"], false);
-    assert_eq!(v["serve"]["slots"], 11);
-    assert!(v["serve"].get("mtp").is_none());
-
+    assert!(v["profile"] == "p2" && v["selection"] == "explicit" && v["filter_matches"] == false);
+    assert!(v["serve"]["slots"] == 11 && v["serve"].get("mtp").is_none());
     let list_out = render(&raw, None, &host_p1, true, false).unwrap();
-    assert!(list_out.contains("* p1 [match]"));
-    assert!(list_out.contains("  p2 [no match:"));
+    assert!(list_out.contains("* p1 [match]") && list_out.contains("  p2 [no match:"));
 }
 
 /// A recipe `mtp = "auto"` reaches `--mtp` as a valid value.
@@ -106,4 +66,40 @@ fn mtp_auto_parses() {
     assert!(o.flag(flag, value.clone().unwrap()).is_some());
     assert!(o.flag("--mtp", "0".into()).is_none());
     assert!(o.flag("--mtp", "bogus".into()).is_none());
+}
+
+/// Every serve flag must be classified for remote recipes.
+#[test]
+fn remote_flags_classified() {
+    use std::collections::BTreeSet;
+    let loc: BTreeSet<&str> = "also api_key api_key_file clip codec_path cors_origin diarizer \
+        group head host join_timeout kernel_cache lora mentat mentat_shape overlay peer_port \
+        peers port port_file rank ranks ring script trust_chat_template tune vad verbs"
+        .split_whitespace()
+        .collect();
+    let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();
+    let chk: BTreeSet<&str> = REMOTE_CHECKED.iter().copied().collect();
+    assert!(allow.is_disjoint(&chk) && allow.is_disjoint(&loc) && chk.is_disjoint(&loc));
+    let mut known: BTreeSet<String> = tessera_serve::task::ENTRIES
+        .iter()
+        .flat_map(|e| e.flags)
+        .map(|f| f.name.trim_start_matches("--").replace('-', "_"))
+        .collect();
+    let text = format!(
+        "{} {}",
+        tessera_serve::start::flags(),
+        tessera_serve::ranks::FLAGS
+    );
+    for t in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        if let Some(n) = t.strip_prefix("--").filter(|n| !n.is_empty()) {
+            known.insert(n.replace('-', "_"));
+        }
+    }
+    let ok = |s: &str| allow.contains(s) || chk.contains(s) || loc.contains(s);
+    for s in &known {
+        assert!(ok(s), "unclassified `{s}`");
+    }
+    for list in [REMOTE_ALLOW, REMOTE_CHECKED, REMOTE_EXTRA] {
+        assert!(list.iter().all(|s| known.contains(*s)));
+    }
 }

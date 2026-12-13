@@ -157,7 +157,11 @@ impl Recipe {
     /// Reads `recipe.toml` in `dir`, or a `.toml` file.
     pub fn read(dir: &Path) -> Result<Self, Error> {
         let is_file = dir.is_file()
-            || (!dir.exists() && dir.extension().and_then(|e| e.to_str()) == Some("toml"));
+            || (!dir.exists()
+                && dir
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml")));
         let path = match is_file {
             true => dir.to_path_buf(),
             false => dir.join("recipe.toml"),
@@ -383,22 +387,137 @@ pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Resul
     Ok(())
 }
 
-const REMOTE_DENY: &[&str] = &["trust_chat_template", "tune", "host", "script"];
-const UNSAFE_SERVE: &str = "remote recipe cannot set trust_chat_template, tune, host, or script";
+/// Safe `[serve]` flags allowed unconditionally in remote recipes.
+pub const REMOTE_ALLOW: &[&str] = &[
+    "allow_weight_streaming",
+    "attic",
+    "classes",
+    "default_reasoning_effort",
+    "default_thinking_budget",
+    "diarizer_manifest",
+    "draft_shape",
+    "dtype",
+    "explain_lowering",
+    "guided",
+    "head_dtype",
+    "image_size",
+    "kv_cache_tokens",
+    "kv_dtype",
+    "kv_keep",
+    "kv_system_after",
+    "layers",
+    "loop_guard",
+    "manifest",
+    "max_batch_rows",
+    "max_connections",
+    "max_model_len",
+    "moe",
+    "mtp",
+    "no_host_embed",
+    "parts",
+    "prefix_marks",
+    "priority",
+    "read_threads",
+    "reads",
+    "reject_unknown_fields",
+    "require_fast_path",
+    "require_favored",
+    "reuse_prefix",
+    "sampling_defaults",
+    "served_model_name",
+    "shape",
+    "slots",
+    "spec_adaptive",
+    "spec_len",
+    "stage_weights",
+    "sum_wire",
+    "sums",
+    "swap_quantum",
+    "task",
+    "voc_strides",
+    "weight_dtype",
+];
 
-/// Rejects scripts and unsafe `[serve]` flags in remote recipes.
-pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
-    let denied = |table: &toml::Table| {
-        for key in table.keys() {
-            let norm = key.replace('-', "_");
-            if REMOTE_DENY.contains(&norm.as_str()) {
-                return true;
-            }
-        }
-        false
+/// `[serve]` flags allowed in remote recipes with restricted values.
+pub const REMOTE_CHECKED: &[&str] = &["draft", "kv_store", "vision_path"];
+
+/// Companion weight flags allowed in remote `[weights.extra]`.
+pub const REMOTE_EXTRA: &[&str] = &[
+    "clip",
+    "codec_path",
+    "diarizer",
+    "draft",
+    "vad",
+    "vision_path",
+];
+
+const UNSAFE_SERVE: &str =
+    "remote recipe sets disallowed script, [serve], or [weights.extra] option";
+
+/// Allows only `false` or `"auto"` for remote `--draft`.
+fn safe_draft(value: &toml::Value) -> bool {
+    matches!(value, toml::Value::Boolean(false)) || value.as_str() == Some("auto")
+}
+
+/// Allows only keyword modes for remote `--vision-path`.
+fn safe_vision(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Boolean(false) => true,
+        toml::Value::String(s) => matches!(s.as_str(), "auto" | "off" | "none"),
+        _ => false,
+    }
+}
+
+/// Allows only disabled or RAM-only `--kv-store` specs.
+fn safe_kv_store(value: &toml::Value) -> bool {
+    let ok = |s: &str| {
+        !s.trim_start().starts_with('@')
+            && tessera_engine::kv::KvConfig::parse(s).is_ok_and(|cfg| {
+                cfg.tiers
+                    .iter()
+                    .all(|t| matches!(t.store, tessera_engine::kv::StoreKind::Ram { .. }))
+            })
     };
+    match value {
+        toml::Value::Boolean(false) => true,
+        toml::Value::String(s) => ok(s),
+        toml::Value::Array(items) => items.iter().all(|v| v.as_str().is_some_and(ok)),
+        _ => false,
+    }
+}
+
+/// Whether one `[serve]` entry is safe for remote recipes.
+fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
+    let norm = key.replace('-', "_");
+    match norm.as_str() {
+        "draft" => safe_draft(value),
+        "vision_path" => safe_vision(value),
+        "kv_store" => safe_kv_store(value),
+        other => REMOTE_ALLOW.contains(&other),
+    }
+}
+
+/// Whether `[weights.extra]` keys are safe for remote recipes.
+fn safe_extras(extra: &BTreeMap<String, String>) -> bool {
+    extra
+        .keys()
+        .all(|k| REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()))
+}
+
+/// Rejects disallowed scripts, serve, or extra weights remotely.
+pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
+    let allowed = |table: &toml::Table| table.iter().all(|(k, v)| safe_serve_entry(k, v));
     let has_script = recipe.script.is_some() || recipe.profile.values().any(|p| p.script.is_some());
-    if has_script || denied(&recipe.serve) || recipe.profile.values().any(|p| denied(&p.serve)) {
+    let extras_ok = safe_extras(&recipe.weights.extra)
+        && recipe
+            .profile
+            .values()
+            .all(|p| p.weights.as_ref().is_none_or(|w| safe_extras(&w.extra)));
+    if has_script
+        || !extras_ok
+        || !allowed(&recipe.serve)
+        || !recipe.profile.values().all(|p| allowed(&p.serve))
+    {
         return Err(Error::Source(source.into(), UNSAFE_SERVE));
     }
     Ok(())

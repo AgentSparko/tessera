@@ -399,13 +399,25 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Option<std::fs::File>, Error> {
         .write(true)
         .open(&path)
         .map_err(io(&path))?;
-    match file.lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            eprintln!("tesserax: lock {}: {e}", path.display());
-            Ok(None)
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("tesserax: waiting for {}", path.display());
         }
-        Err(e) => Err(io(&path)(e)),
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("tesserax: lock {}: {e}", path.display());
+            return Ok(None);
+        }
+    }
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("tesserax: lock {}: {e}", path.display());
+                return Ok(None);
+            }
+        }
     }
 }
 

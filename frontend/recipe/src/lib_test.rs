@@ -137,10 +137,24 @@ fn drafts_follow_serve() {
     let by = at("[profile.p]\nunset = [\"draft\"]\n[profile.p.serve]\ndraft = \"auto\"\n");
     assert!(by.drafts() && !by.serve_sets("draft"));
     assert!(by.apply_profile("p").unwrap().serve_sets("draft"));
-    for pair in "script=\"x.js\"^|^[profile.p]\nscript=\"x.js\"|^[serve]\ntrust_chat_template=true|^[serve]\ntune=true|^[serve]\nhost=\"0.0.0.0\"|^[serve]\nscript=\"x.js\"|^[profile.p.serve]\ntrust-chat-template=true".split('|') {
+    let ok = at(&format!(
+        "[serve]\nslots=4\ndraft=\"auto\"\nvision_path=\"off\"\nkv_store=\"off\"\n[profile.p.weights.extra]\nclip=\"{hf}\"\nvision-path=\"{hf}\"\n[profile.p.serve]\nkv_store=\"ram:,size=4G\"\nvision_path=\"auto\"\n"
+    ));
+    assert!(crate::check_remote(&ok, "git+x").is_ok());
+    for pair in "script=\"x.js\"^|^[profile.p]\nscript=\"x.js\"|^[serve]\ntrust_chat_template=true|^[serve]\ntune=true|^[serve]\nhost=\"0.0.0.0\"|^[serve]\nscript=\"x.js\"|^[serve]\nport_file=\"/tmp/p\"|^[serve]\noverlay=\"local:x\"|^[serve]\nkernel_cache=\"/tmp/k\"|^[serve]\napi_key_file=\"/etc/k\"|^[serve]\nvision_path=\"/etc/v\"|^[serve]\ndraft=\"/etc/d\"|^[serve]\ndraft=\"off\"|^[serve]\ndraft=\"none\"|^[serve]\nkv_store=\"@/etc/k\"|^[serve]\nkv_store=\"ssd:/tmp,size=1G\"|^[serve]\nkv_store=\"remote:1.2.3.4:9,size=1G\"|^[profile.p.serve]\ntrust-chat-template=true".split('|') {
         let (top, tail) = pair.split_once('^').unwrap();
         let r = Recipe::parse(&format!("{top}\n{head}{tail}"), Path::new("recipe.toml")).unwrap();
         assert!(crate::check_remote(&r, "git+x").is_err(), "{pair}");
+    }
+    for k in ["kernel_cache", "overlay", "kernel-cache"] {
+        let b = format!("name=\"n\"\n[weights]\nhf=\"{hf}\"\n[weights.extra]\n{k}=\"{hf}\"\n");
+        for txt in [
+            b,
+            format!("{head}[profile.p.weights.extra]\n{k}=\"{hf}\"\n"),
+        ] {
+            let r = Recipe::parse(&txt, Path::new("recipe.toml")).unwrap();
+            assert!(crate::check_remote(&r, "git+x").is_err(), "{k}");
+        }
     }
     let repo = tessera_testkit::scratch("git-remote-script");
     std::fs::create_dir_all(&repo).unwrap();
