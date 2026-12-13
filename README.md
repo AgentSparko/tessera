@@ -103,6 +103,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
 | `minimax_h3` |  | `MiniMaxH3Transformer3DModel` |
+| `minimax_h3_audio` |  | `AutoencoderKLMiniMaxH3Audio` |
 | `minimax_h3_vae` |  | `AutoencoderKLMiniMaxH3` |
 | `mla` | DeepSeek-V3 config keys |  |
 | `nemotron3_diarization` | `nemotron3_diarization` | `Nemotron3DiarizationForAudioFrameClassification` |

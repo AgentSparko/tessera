@@ -5,6 +5,7 @@ pub mod clef_head;
 pub mod encoder;
 pub mod flux2;
 pub mod minimax_h3;
+pub mod minimax_h3_audio;
 pub mod minimax_h3_vae;
 pub mod mobileclip2;
 #[cfg(test)]
