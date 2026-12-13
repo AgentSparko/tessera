@@ -1,7 +1,7 @@
 //! Hub weights through a local model-loader, read in place.
 
 use crate::dense;
-use crate::hub::{EXLR8, MANIFESTS, components, exlr8_files, sole_manifest, wanted, wanted_file};
+use crate::hub::{choose, components, is_exlr8, sole_manifest, wanted_file};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
@@ -286,12 +286,16 @@ pub(crate) fn request_name(
     width: Option<u32>,
     manifest: Option<&str>,
     file: Option<&str>,
+    draft: bool,
 ) -> String {
-    let pick = match (file, manifest) {
+    let mut pick = match (file, manifest) {
         (Some(target), _) => format!("file-{target}"),
         (None, Some(manifest)) => manifest.to_string(),
         (None, None) => format!("k{}", width.unwrap_or(WIDTH)),
     };
+    if !draft && file.is_none() {
+        pick.push_str("-nodraft");
+    }
     let mut name = String::from("tessera-");
     for c in format!("{model}-{pick}").chars() {
         let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
@@ -572,6 +576,7 @@ pub(crate) fn snapshot(
     width: Option<u32>,
     manifest: Option<&str>,
     file: Option<&str>,
+    draft: bool,
     progress: &Progress,
 ) -> Result<PathBuf, Error> {
     let client = Client::new(loader)?;
@@ -583,7 +588,7 @@ pub(crate) fn snapshot(
     let mut job = Job {
         client,
         progress,
-        name: request_name(&model, width, manifest, file),
+        name: request_name(&model, width, manifest, file, draft),
         model: model.clone(),
         revision: ask_rev,
         include: FIRST.iter().map(|s| s.to_string()).collect(),
@@ -613,7 +618,7 @@ pub(crate) fn snapshot(
     let (read, want) = if let Some(target) = file {
         (Manifest::default(), wanted_file(&names, target)?)
     } else {
-        let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+        let exlr8 = is_exlr8(&names);
         let picked = match (exlr8, manifest) {
             (false, _) => None,
             (true, Some(name)) => Some(name),
@@ -633,10 +638,7 @@ pub(crate) fn snapshot(
             dense::validate_ple(&names, read.ple_overrides())
                 .map_err(|e| Error::Http(repo.into(), e))?;
         }
-        let want = match exlr8 {
-            true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-            false => wanted(&names, folders.as_deref()),
-        };
+        let want = choose(&names, width, picked, &read, (folders.as_deref(), draft));
         (read, want)
     };
     if !want.iter().all(|name| safe_path(name)) {

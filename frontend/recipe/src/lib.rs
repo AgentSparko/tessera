@@ -228,6 +228,7 @@ impl Recipe {
                     self.weights.width,
                     manifest,
                     self.weights.file.as_deref(),
+                    self.drafts(),
                     files,
                 )?
             }
@@ -259,11 +260,32 @@ impl Recipe {
     ) -> Result<Vec<(String, PathBuf)>, Error> {
         let mut flags = Vec::new();
         for (name, spec) in &self.weights.extra {
+            if self.serve_sets(name) {
+                continue;
+            }
             let cache = cache.ok_or(Error::NoCache)?;
-            let dir = hub::snapshot(spec, cache, token, progress, None, None, None, files)?;
+            // Extras are fetched whole, drafter included.
+            let dir = hub::snapshot(spec, cache, token, progress, None, None, None, true, files)?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)
+    }
+
+    /// Whether serve uses the bundled drafter, in any profile.
+    pub fn drafts(&self) -> bool {
+        let auto =
+            |serve: &toml::Table| serve.get("draft").and_then(toml::Value::as_str) == Some("auto");
+        auto(&self.serve) || self.profile.values().any(|p| auto(&p.serve))
+    }
+
+    /// Whether a `[serve]` flag replaces the extra.
+    fn serve_sets(&self, extra: &str) -> bool {
+        let key = extra.replace('-', "_");
+        self.profile.is_empty()
+            && self
+                .serve
+                .iter()
+                .any(|(k, v)| k.replace('-', "_") == key && *v != toml::Value::Boolean(false))
     }
 
     /// `[config]` as JSON tables, by file.

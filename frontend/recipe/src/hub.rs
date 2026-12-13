@@ -80,7 +80,15 @@ pub fn fetch(
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let loader = tessera_frontend_settings::read().model_loader;
     if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
-        return crate::loader::snapshot(&loader, (repo, revision), None, manifest, None, progress);
+        return crate::loader::snapshot(
+            &loader,
+            (repo, revision),
+            None,
+            manifest,
+            None,
+            true,
+            progress,
+        );
     }
     let pinned = match pinned(revision) {
         true => format!("{repo}@{revision}"),
@@ -90,7 +98,9 @@ pub fn fetch(
             pinned
         }
     };
-    snapshot(&pinned, cache, token, progress, None, manifest, None, files)
+    snapshot(
+        &pinned, cache, token, progress, None, manifest, None, true, files,
+    )
 }
 
 /// Whether `owner/name[@revision]` exists with safetensors files.
@@ -349,6 +359,34 @@ pub(crate) fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
     dense::join(spans, SMALL)
 }
 
+/// Whether `name` belongs to a repository's own drafter.
+pub(crate) fn drafter(name: &str) -> bool {
+    name.starts_with("drafter/") || name == "dflash2-melded.safetensors"
+}
+
+/// Whether `names` is an exlr8 release.
+pub(crate) fn is_exlr8(names: &[String]) -> bool {
+    names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS))
+}
+
+/// Files to fetch, leaving out the drafter unless `draft`.
+pub(crate) fn choose<'a>(
+    names: &'a [String],
+    width: Option<u32>,
+    picked: Option<&str>,
+    read: &Manifest,
+    (folders, draft): (Option<&[String]>, bool),
+) -> Vec<&'a str> {
+    let mut want = match is_exlr8(names) {
+        true => exlr8_files(names, width.unwrap_or(WIDTH), picked, read),
+        false => wanted(names, folders),
+    };
+    if !draft {
+        want.retain(|name| !drafter(name));
+    }
+    want
+}
+
 /// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot(
@@ -359,6 +397,7 @@ pub(crate) fn snapshot(
     width: Option<u32>,
     manifest: Option<&str>,
     file: Option<&str>,
+    draft: bool,
     files: Files,
 ) -> Result<PathBuf, Error> {
     let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
@@ -378,7 +417,15 @@ pub(crate) fn snapshot(
     }
     let loader = tessera_frontend_settings::read().model_loader;
     if let (Some(loader), Files::Whole) = (loader, files) {
-        return crate::loader::snapshot(&loader, (repo, commit), width, manifest, file, progress);
+        return crate::loader::snapshot(
+            &loader,
+            (repo, commit),
+            width,
+            manifest,
+            file,
+            draft,
+            progress,
+        );
     }
     let marker = match (file, manifest, width) {
         (Some(target), _, _) => file_marker(target),
@@ -386,8 +433,12 @@ pub(crate) fn snapshot(
         (None, None, Some(k)) => format!(".complete.k{k}"),
         (None, None, None) => ".complete".into(),
     };
+    // A full snapshot serves a draftless request too.
+    let skips = !draft && file.is_none();
+    let partial = format!("{marker}.nodraft");
+    let have = |dir: &Path| dir.join(&marker).is_file() || (skips && dir.join(&partial).is_file());
     let dir = cache.join("hf").join(repo).join(commit);
-    if dir.join(&marker).is_file() {
+    if have(&dir) {
         return Ok(dir);
     }
     // Apart, so header files never pass as whole.
@@ -395,8 +446,8 @@ pub(crate) fn snapshot(
         Files::Whole => dir,
         Files::Headers => cache.join("hf-headers").join(repo).join(commit),
     };
-    let done = dir.join(&marker);
-    if done.is_file() {
+    let done = dir.join(if skips { &partial } else { &marker });
+    if have(&dir) {
         return Ok(dir);
     }
     let info = lookup(repo, commit, token)?;
@@ -422,7 +473,7 @@ pub(crate) fn snapshot(
         } else {
             None
         };
-        let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+        let exlr8 = is_exlr8(&names);
         let picked = match (exlr8, manifest) {
             (false, _) => None,
             (true, Some(name)) => Some(name),
@@ -440,10 +491,7 @@ pub(crate) fn snapshot(
             dense::validate_ple(&names, read.ple_overrides())
                 .map_err(|e| Error::Http(repo.into(), e))?;
         }
-        let want = match exlr8 {
-            true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-            false => wanted(&names, folders.as_deref()),
-        };
+        let want = choose(&names, width, picked, &read, (folders.as_deref(), draft));
         (read, want)
     };
     let widths = read.dense();

@@ -139,8 +139,8 @@ fn mock(
 }
 
 fn fetch(loader: &ModelLoader, width: Option<u32>, manifest: Option<&str>) -> PathBuf {
-    let progress = Progress::default();
-    snapshot(loader, ("org/m", COMMIT), width, manifest, None, &progress).unwrap()
+    let p = Progress::default();
+    snapshot(loader, ("org/m", COMMIT), width, manifest, None, true, &p).unwrap()
 }
 
 #[cfg(unix)]
@@ -225,6 +225,7 @@ fn tcp_token_plain() {
         None,
         None,
         None,
+        true,
         &Progress::default(),
     )
     .unwrap_err();
@@ -239,6 +240,7 @@ fn tcp_token_plain() {
         None,
         None,
         None,
+        true,
         &Progress::default(),
     )
     .unwrap_err();
@@ -267,17 +269,18 @@ fn catalog_entries() {
     let hit = find_entry(&two, ("org/m", COMMIT), None).unwrap();
     assert_eq!(hit.1.as_deref(), Some(COMMIT));
     assert_eq!(
-        request_name("org/d x", None, None, None),
+        request_name("org/d x", None, None, None, true),
         "tessera-org_d_x-k3"
     );
     assert_eq!(
-        request_name("m", Some(2), Some("a b"), None),
+        request_name("m", Some(2), Some("a b"), None, true),
         "tessera-m-a_b"
     );
     assert_eq!(
-        request_name("m", None, None, Some("yolo26n.pt")),
+        request_name("m", None, None, Some("yolo26n.pt"), true),
         "tessera-m-file-yolo26n.pt"
     );
+    assert!(request_name("m", None, Some("x"), None, false).ends_with("x-nodraft"));
 }
 
 #[cfg(unix)]
@@ -286,7 +289,7 @@ fn errors_name_cause() {
     let files = [("config.json", b"{}".to_vec())];
     let fail = |loader: &ModelLoader, commit: &str| {
         let spec = ("org/m", commit);
-        let err = snapshot(loader, spec, None, None, None, &Progress::default()).unwrap_err();
+        let err = snapshot(loader, spec, None, None, None, true, &Progress::default()).unwrap_err();
         err.to_string()
     };
     let (bad, _) = mock("invalid", &files, None, "invalid");

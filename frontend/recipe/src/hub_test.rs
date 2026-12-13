@@ -1,6 +1,6 @@
 use crate::hub::{
-    Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, refused, safe_path,
-    small_spans, sole_manifest, wanted, wanted_file,
+    Files, Get, choose, exlr8_files, has_weights, header_only, part_of, read_manifest, refused,
+    safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -114,6 +114,8 @@ fn exlr8_one_width() {
                 engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin ple/exlr8-ple-L001.json \
                 drafter/dflash.q4_0.pack drafter/config.json drafter/dflash2-melded.safetensors";
     let experts = "experts/exlr8-layer-001";
+    let kept = choose(&names, None, None, &Manifest::default(), (None, false));
+    assert!(kept.contains(&"config.json") && !kept.iter().any(|n| n.starts_with("drafter/")));
     assert_eq!(
         at(4),
         format!("{head} {experts}.index.safetensors {experts}.k4.safetensors")
@@ -132,7 +134,8 @@ fn exlr8_manifest_widths() {
         "layers": {
             "3": { "gate": [2, 2], "up": 2, "down": 2, "shared": { "gate": 4, "up": 4, "down": 4 } },
             "23": { "gate": 3, "up": 3, "down": 3, "shared": { "gate": 4, "up": 4, "down": 4 } },
-            "78": { "gate": 3, "up": 3, "down": 3 }
+            "78": { "gate": 3, "up": 3, "down": 3 },
+            "79": { "gate": 2.5, "up": 2.5, "down": 2.5, "shared": { "gate": 4, "up": 4, "down": 4 } }
         }
     }"#;
     let widths = Manifest::parse(manifest).unwrap();
@@ -150,6 +153,10 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-023.k4.safetensors",
         "experts/exlr8-layer-078.index.safetensors",
         "experts/exlr8-layer-078.k3.safetensors",
+        "experts/exlr8-layer-079.index.safetensors",
+        "experts/exlr8-layer-079.k2p5.safetensors",
+        "experts/exlr8-layer-079.k3.safetensors",
+        "experts/exlr8-layer-079.k4.safetensors",
     ]);
     let got = exlr8_files(&names, 3, Some("mixed"), &widths);
     let want = [
@@ -164,27 +171,9 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-023.k4.safetensors",
         "experts/exlr8-layer-078.index.safetensors",
         "experts/exlr8-layer-078.k3.safetensors",
-    ];
-    assert_eq!(got, want);
-}
-
-#[test]
-fn exlr8_half_bit_manifest() {
-    let text = r#"{"layers": {"3": {"gate": 2.5, "up": 2.5, "down": 2.5,
-        "shared": {"gate": 4, "up": 4, "down": 4}}}}"#;
-    let widths = Manifest::parse(text).unwrap();
-    let names = owned(&[
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2.safetensors",
-        "experts/exlr8-layer-003.k2p5.safetensors",
-        "experts/exlr8-layer-003.k3.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
-    ]);
-    let got = exlr8_files(&names, 3, Some("half"), &widths);
-    let want = [
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2p5.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
+        "experts/exlr8-layer-079.index.safetensors",
+        "experts/exlr8-layer-079.k2p5.safetensors",
+        "experts/exlr8-layer-079.k4.safetensors",
     ];
     assert_eq!(got, want);
 }

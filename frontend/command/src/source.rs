@@ -499,6 +499,13 @@ impl Source {
             Some(r) => Some(r.clone()),
             None => None,
         };
+        // A given `--draft auto` needs the bundled drafter.
+        let resolved = resolved.map(|mut r| {
+            if rest.windows(2).any(|w| w[0] == "--draft" && w[1] == "auto") {
+                r.serve.insert("draft".into(), "auto".into());
+            }
+            r
+        });
         if let Some(r) = &resolved {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
             if custom.is_none() {

@@ -231,3 +231,24 @@ fn profile_draft_lower() {
     let round = Recipe::parse(&empty.effective_toml().unwrap(), p).unwrap();
     assert!(get(&round).is_some());
 }
+
+const TIERS: &str = r#"
+name = "q"
+default_profile = "small"
+[weights]
+hf = "o/m@small"
+[profile]
+full = { filter = { min_host_gib = 56.0 }, weights = { hf = "o/m@full" } }
+small = { weights = { hf = "o/m@small" } }
+"#;
+
+#[test]
+fn tiers_follow_ram() {
+    let base = Recipe::parse(TIERS, Path::new("/r/recipe.toml")).unwrap();
+    for (gib, tier) in [(56, "full"), (55, "small")] {
+        let mut on = host("cuda", "sm_120", "5090", 1, 32, false);
+        on.host_bytes = gib << 30;
+        let r = base.resolve_profile(None, Some(&on)).unwrap().recipe;
+        assert_eq!(r.weights.hf, Some(format!("o/m@{tier}")), "{gib}");
+    }
+}

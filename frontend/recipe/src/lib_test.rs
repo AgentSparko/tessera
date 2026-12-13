@@ -121,3 +121,19 @@ fn module_graph_matches() {
         assert!(worst < 1e-6, "{path}: off by {worst:e}");
     }
 }
+
+#[test]
+fn drafts_follow_serve() {
+    let hf = "a/b@0123456789abcdef0123456789abcdef01234567";
+    let head = format!("name = \"n\"\n[weights]\nhf = \"{hf}\"\nextra = {{ draft = \"{hf}\" }}\n");
+    let at = |tail: &str| Recipe::parse(&format!("{head}{tail}"), Path::new("/r/r.toml")).unwrap();
+    let (plain, auto) = (at(""), at("[serve]\ndraft = \"auto\"\n"));
+    assert!(!plain.drafts() && !plain.serve_sets("draft"));
+    assert!(auto.drafts() && auto.serve_sets("draft"));
+    let by = at("[profile.p]\nunset = [\"draft\"]\n[profile.p.serve]\ndraft = \"auto\"\n");
+    assert!(
+        by.drafts()
+            && !by.serve_sets("draft")
+            && by.apply_profile("p").unwrap().serve_sets("draft")
+    );
+}
