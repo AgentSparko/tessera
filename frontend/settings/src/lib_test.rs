@@ -101,7 +101,7 @@ fn decide_stops_unbuilt_gpu() {
     assert!(err.contains("--features cuda"), "{err}");
     assert_eq!(decide(Some(Pick::Host), || None, cuda), Ok(Pick::Host));
     assert_eq!(decide(Some(Pick::Cpu), || None, cuda), Ok(Pick::Cpu));
-    assert_eq!(decide(None, || None, || None), Ok(Pick::Host));
+    assert_eq!(decide(None, || None, || None), Ok(Pick::Cpu));
     assert_eq!(decide(None, cuda, || None), Ok(Pick::Gpu(Backend::Cuda)));
 }
 

@@ -380,6 +380,7 @@ fn main() -> ExitCode {
             args.image.as_deref(),
             &opts,
             args.recipe.as_deref(),
+            args.explain_lowering,
             args.warmup,
             args.iters,
         )

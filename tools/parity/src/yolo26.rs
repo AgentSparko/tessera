@@ -59,28 +59,39 @@ pub fn small_parity() {
         ..Recipe::default()
     };
 
-    let cpu_settings = Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    };
-    let mut cpu = Model::open_loaded(
-        g.clone(),
-        &recipe,
-        &cpu_settings,
-        &packed,
-        &Progress::default(),
-    )
-    .unwrap();
-    assert!(!cpu.interpreted());
-    let got_cpu = cpu.run(&inputs).unwrap();
-    let diff_b = max_abs_diff(got_cpu[0].floats().unwrap(), want_boxes);
-    let diff_s = max_abs_diff(got_cpu[1].floats().unwrap(), want_scores);
-    eprintln!(
-        "yolo26 small64 cpu ({}): box={diff_b:.3e} score={diff_s:.3e}",
-        cpu.device()
-    );
-    assert!(diff_b < 1e-4, "cpu box max_abs_diff={diff_b}");
-    assert!(diff_s < 1e-4, "cpu score max_abs_diff={diff_s}");
+    for backend in [Pick::Cpu, Pick::Host] {
+        let cpu_settings = Settings {
+            backend,
+            ..Settings::default()
+        };
+        let mut cpu = Model::open_loaded(
+            g.clone(),
+            &recipe,
+            &cpu_settings,
+            &packed,
+            &Progress::default(),
+        )
+        .unwrap();
+        assert!(!cpu.interpreted());
+        let got_cpu = cpu.run(&inputs).unwrap();
+        let diff_b = max_abs_diff(got_cpu[0].floats().unwrap(), want_boxes);
+        let diff_s = max_abs_diff(got_cpu[1].floats().unwrap(), want_scores);
+        eprintln!(
+            "yolo26 small64 {} ({}): box={diff_b:.3e} score={diff_s:.3e}",
+            backend.name(),
+            cpu.device()
+        );
+        assert!(
+            diff_b < 1e-4,
+            "{} box max_abs_diff={diff_b}",
+            backend.name()
+        );
+        assert!(
+            diff_s < 1e-4,
+            "{} score max_abs_diff={diff_s}",
+            backend.name()
+        );
+    }
 
     if let Some(gs) = gpu_settings() {
         let mut gpu = Model::open_loaded(g, &recipe, &gs, &packed, &Progress::default()).unwrap();
@@ -145,7 +156,7 @@ pub fn golden_parity() {
         };
 
         let cpu_settings = Settings {
-            backend: Pick::Host,
+            backend: Pick::Cpu,
             ..Settings::default()
         };
         let mut cpu = Model::open_loaded(

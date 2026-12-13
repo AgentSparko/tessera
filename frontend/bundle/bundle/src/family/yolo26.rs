@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tessera_bundle_core::arch::{Arch, Spot, parse_keys};
 use tessera_bundle_core::parts::{Cut, Part};
 use tessera_checkpoint::{File, Offer, Torch};
-use tessera_engine::form::{BF16_FORM, F16_FORM, F32_FORM, Load};
+use tessera_engine::form::{BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, Load, named};
 use tessera_engine::mobileclip2::RepRta;
 use tessera_engine::yolo26::{
     Config, MAX_CLASSES, PoseConfig, Scale, YoloeConfig, program, program_pose, program_yoloe,
@@ -507,6 +507,8 @@ fn target_form(name: Option<&str>) -> Result<&'static dyn Load> {
         None | Some("f32") => Ok(F32_FORM),
         Some("f16") => Ok(F16_FORM),
         Some("bf16") => Ok(BF16_FORM),
+        Some("fp8") => Ok(FP8_FORM),
+        Some("q8_0") => named("q8_0").ok_or_else(|| "q8_0 form unavailable".into()),
         Some(other) => Err(format!("unsupported YOLO26 weight dtype {other:?}").into()),
     }
 }
@@ -556,14 +558,24 @@ fn bind_weights(
             return Err(format!("weight {name}: got {} values, want {want:?}", data.len()).into());
         }
 
-        if is_mm[idx] && linear_form.name() != F32_FORM.name() {
-            let packed = linear_form.pack(&data);
-            weights.push(Weight::Packed(linear_form, packed));
-            forms.push(linear_form);
+        let k_dim = want.last().copied().unwrap_or(0);
+        let block = linear_form.block();
+        let chosen = if is_mm[idx] && linear_form.name() != F32_FORM.name() {
+            if block == 1 || k_dim.is_multiple_of(block) {
+                linear_form
+            } else {
+                F16_FORM
+            }
+        } else {
+            F32_FORM
+        };
+        if chosen.name() != F32_FORM.name() {
+            let packed = chosen.pack(&data);
+            weights.push(Weight::Packed(chosen, packed));
         } else {
             weights.push(Weight::Floats(Tensor::f32(want, data)));
-            forms.push(F32_FORM);
         }
+        forms.push(chosen);
     }
     let pins = tessera_bundle_core::names::pins(graph, &forms, 0);
     Ok((weights, pins))

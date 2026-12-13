@@ -675,9 +675,8 @@ impl PsaBlock {
 impl C3k2 {
     fn apply(&self, x: &Tensor, ids: &Tensor, px: u64) -> Tensor {
         let split = self.cv1.apply_1x1(x);
-        let mut acc = split.slice(2, 0, self.c);
         let mut cur = split.slice(2, self.c, self.c);
-        acc = acc.concat(&cur);
+        let mut acc = split;
         for branch in &self.m {
             cur = match branch {
                 C3k2Branch::Bottleneck(b) => b.apply(&cur, ids, px),
