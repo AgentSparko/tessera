@@ -63,7 +63,9 @@ function parseMetric(m) {
   let firstSum = 0;
   let firstCount = 0;
   let cachedTokens = 0;
+  let steps = 0;
   for (const s of streams) {
+    if (s.spec && s.spec.steps > 0) steps += s.spec.steps;
     cachedTokens += s.cached || 0;
     if (s.first != null) {
       firstSum += s.first;
@@ -76,12 +78,15 @@ function parseMetric(m) {
   }
   const totalSecs = m.seconds > 0 ? m.seconds : 1e-9;
   const decodeTps = decodeSecs > 0 ? decodeTokens / decodeSecs : m.tokens / totalSecs;
+  // Under a drafter, verify steps per second ignore acceptance noise.
+  const stepRate = steps > 0 && decodeSecs > 0 ? steps / decodeSecs : null;
   const ttftMs = firstCount > 0 ? (firstSum / firstCount) * 1000 : 0;
   const prefillTps = ttftMs > 0 ? m.prompt_tokens / (ttftMs / 1000) : 0;
   const spent = m.spent || {};
   const spills = collectSpills(spent);
   return {
     decode_tps: decodeTps,
+    step_rate: stepRate,
     prefill_tps: prefillTps,
     ttft_ms: ttftMs,
     seconds: m.seconds,
@@ -356,7 +361,8 @@ function idsEqual(a, b) {
 }
 
 function scoreOf(metrics, target) {
-  return target === "prefill" ? metrics.prefill_tps : metrics.decode_tps;
+  if (target === "prefill") return metrics.prefill_tps;
+  return metrics.step_rate != null ? metrics.step_rate : metrics.decode_tps;
 }
 
 function trialRecord(knob, value, status, candScore, refScore, metrics) {

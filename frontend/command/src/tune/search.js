@@ -4,6 +4,8 @@
 const TUNED = ["shape", "favor", "barred", "compute", "launch", "pins"];
 const STAGES = ["rules", "launch", "shape", "engine", "kept", "draft"];
 const COMPUTE = ["exact", "bf16"];
+// Decode tokens per drafted measure.
+const DRAFT_TOKENS = 256;
 // Kept row forms for `--kv-dtype`.
 const KEPT_FORMS = ["f32", "bf16", "fp8", "int4", "nvfp4"];
 const ENGINE = ["batch", "kv", "spec"];
@@ -15,6 +17,7 @@ const BOUNDARY = [
   { field: "sums", reason: "needs more than one rank", next: "tune on the ranked server" },
   { field: "sampling", reason: "changes answers, not speed", next: "sampling sweep" },
   { field: "draft", reason: "drafter choice is a boot flag", next: "tune once for each drafter" },
+  { field: "spec", reason: "draft depth changes acceptance", next: "long A/B runs per depth" },
 ];
 
 function same(a, b) {
@@ -121,7 +124,8 @@ function regimeAsk(regime, ctx, tokensOverride) {
   if (!ctx.drafted || regime.target !== "decode" || regime.streams > 4) {
     return makeWorkloadAsk(regime, reuse, tokensOverride);
   }
-  const tokens = tokensOverride != null ? tokensOverride : regime.tokens;
+  // Enough verify steps for a steady step rate.
+  const tokens = Math.max(DRAFT_TOKENS, tokensOverride != null ? tokensOverride : regime.tokens);
   ctx.promptTurn = (ctx.promptTurn || 0) + 1;
   const prompts = [];
   // Same text every leg keeps drafter acceptance comparable.
@@ -133,7 +137,8 @@ function regimeAsk(regime, ctx, tokensOverride) {
 }
 
 function measureRegime(regime, ctx) {
-  host("measure", regimeAsk(regime, ctx, Math.min(2, regime.tokens)));
+  const warm = ctx.drafted && regime.target === "decode" ? regime.tokens : Math.min(2, regime.tokens);
+  host("measure", regimeAsk(regime, ctx, warm));
   return parseMetric(host("measure", regimeAsk(regime, ctx)));
 }
 
@@ -358,7 +363,8 @@ function engineKnobs(ctx, filters) {
   const out = [];
   for (const k of ctx.schema.knobs || []) {
     if (!kinds.includes(k.kernel)) continue;
-    if (k.kernel === "spec" && !ctx.drafted) continue;
+    // Step rate cannot score spec depth acceptance changes.
+    if (k.kernel === "spec") continue;
     const key = knobKey(k.kernel, k.name);
     if (filters.length > 0 && !filters.some((f) => key === f || k.kernel === f)) continue;
     const current = set.has(key) ? set.get(key) : k.default;
