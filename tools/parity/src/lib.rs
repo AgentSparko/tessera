@@ -6,6 +6,7 @@ use tessera_rules as _;
 mod composite;
 mod golden;
 mod gpu;
+pub mod plain;
 mod resident;
 mod shard;
 mod step;

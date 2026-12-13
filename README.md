@@ -100,6 +100,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `inkling2` | `inkling2`, `inkling2_loop` | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` |
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
+| `minimax_h3` |  | `MiniMaxH3Transformer3DModel` |
 | `mla` | DeepSeek-V3 config keys |  |
 | `nemotron3_diarization` | `nemotron3_diarization` | `Nemotron3DiarizationForAudioFrameClassification` |
 | `nemotron_asr_stream` | `nemotron3_5_asr` | `Nemotron3_5AsrForRNNT` |

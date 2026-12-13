@@ -2,5 +2,6 @@
 
 pub mod clip;
 pub mod flux2;
+pub mod minimax_h3;
 pub mod sprite;
 pub mod vae;
