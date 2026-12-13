@@ -52,8 +52,11 @@ fn peel_view(tree: &Tree, t: T, want: &View) -> Option<T> {
 /// Peels `permute([2, 0, 1, 3])(gather(permute([1, 0, 2])(src), ids))`.
 fn peel_gather(tree: &Tree, at: T) -> Option<(T, T, [usize; 5])> {
     let g_t = peel_view(tree, at, &View::Permute(vec![2, 0, 1, 3]))?;
+    if tree.root(g_t) {
+        return None;
+    }
     let g = tree.node(g_t);
-    if g.term != Term::Op(Op::Select(Select::Gather)) {
+    if g.term != Term::Op(Op::Select(Select::Gather)) || tree.root(g.args[0]) {
         return None;
     }
     let src = peel_view(tree, g.args[0], &View::Permute(vec![1, 0, 2]))?;

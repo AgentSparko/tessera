@@ -101,123 +101,98 @@ fn yolo_rule_picks() {
     g1.entries[0].outputs[0].node =
         push_node(&mut g1, Op::Row(Row(vec![silu.clone()])), vec![add], ty);
 
+    let row = |s| Op::Row(Row(vec![s]));
     let sm75 = Platform::preset("cuda", "sm_75").unwrap();
-    let p75 = lower(
-        &g1,
-        0,
-        &[(Rows, 64)],
-        &Device::default()
-            .on(sm75)
-            .pinned(Pins::default().pin("w", F16_FORM)),
-    )
-    .unwrap();
-    assert!(
-        p75.steps.iter().any(|s| s.kernel.name() == "fast_mm_f16")
-            && p75.steps.iter().all(|s| s.kernel.name() != "map")
-    );
+    let d75 = Device::default()
+        .on(sm75)
+        .pinned(Pins::default().pin("w", F16_FORM));
+    let p75 = lower(&g1, 0, &[(Rows, 64)], &d75).unwrap();
+    assert!(p75.steps.iter().any(|s| s.kernel.name() == "fast_mm_f16"));
+    assert!(p75.steps.iter().all(|s| s.kernel.name() != "map"));
 
     let xe2 = Platform::preset("intel", "0xe223").unwrap();
     let dxe = Device::default()
         .on(xe2.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::default().pin("w", BF16_FORM));
-    assert!(
-        lower(&g1, 0, &[(Rows, 64)], &dxe)
-            .unwrap()
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "map")
-    );
+        .with_compute(Compute::Bf16);
+    let pxe = lower(
+        &g1,
+        0,
+        &[(Rows, 64)],
+        &dxe.pinned(Pins::default().pin("w", BF16_FORM)),
+    )
+    .unwrap();
+    assert!(pxe.steps.iter().all(|s| s.kernel.name() != "map"));
 
     // Depthwise 3x3 conv selection and live parity.
     let f = |d: &[tessera_graph::DimExpr]| TensorType::new(d.to_vec(), DType::F32);
     let mut dw = Graph::new(vec![Dim::bounded(Rows, 2)]);
-    let (xt, it) = (
-        f(&[Rows.into(), 25u64.into(), 64u64.into()]),
-        TensorType::new(vec![25u64.into(), 9u64.into()], DType::U32),
-    );
-    let (wt, bt) = (f(&[9u64.into(), 64u64.into()]), f(&[64u64.into()]));
-    dw.weights.extend([
-        GraphWeight {
-            path: vec![PathSeg::Field("w".into())],
-            ty: wt.clone(),
-        },
-        GraphWeight {
-            path: vec![PathSeg::Field("b".into())],
-            ty: bt.clone(),
-        },
-    ]);
+    let [r, p, t, c]: [tessera_graph::DimExpr; 4] =
+        [Rows.into(), 25u64.into(), 9u64.into(), 64u64.into()];
+    let xt = f(&[r.clone(), p.clone(), c.clone()]);
+    let it = TensorType::new(vec![p.clone(), t.clone()], DType::U32);
+    let (wt, bt) = (f(&[t.clone(), c.clone()]), f(std::slice::from_ref(&c)));
+    let gw = |name: &str, ty| GraphWeight {
+        path: vec![PathSeg::Field(name.into())],
+        ty,
+    };
+    dw.weights
+        .extend([gw("w", wt.clone()), gw("b", bt.clone())]);
     let xi = push_node(&mut dw, Op::Input { entry: 0, port: 0 }, vec![], xt.clone());
     let idn = push_node(&mut dw, Op::Input { entry: 0, port: 1 }, vec![], it.clone());
-    let (wn, bn) = (
-        push_node(&mut dw, Op::Weight(0), vec![], wt),
-        push_node(&mut dw, Op::Weight(1), vec![], bt),
-    );
+    let wn = push_node(&mut dw, Op::Weight(0), vec![], wt);
+    let bn = push_node(&mut dw, Op::Weight(1), vec![], bt);
     let p1 = push_node(
         &mut dw,
         Op::View(View::Permute(vec![1, 0, 2])),
         vec![xi],
-        f(&[25u64.into(), Rows.into(), 64u64.into()]),
+        f(&[p.clone(), r.clone(), c.clone()]),
     );
     let ga = push_node(
         &mut dw,
         Op::Select(Select::Gather),
         vec![p1, idn],
-        f(&[25u64.into(), 9u64.into(), Rows.into(), 64u64.into()]),
+        f(&[p.clone(), t.clone(), r.clone(), c.clone()]),
     );
-    let p2t = f(&[Rows.into(), 25u64.into(), 9u64.into(), 64u64.into()]);
+    let p2t = f(&[r, p, t, c]);
     let p2 = push_node(
         &mut dw,
         Op::View(View::Permute(vec![2, 0, 1, 3])),
         vec![ga],
         p2t.clone(),
     );
-    let ml = push_node(&mut dw, Op::Row(Row(vec![Stage::Mul])), vec![p2, wn], p2t);
+    let ml = push_node(&mut dw, row(Stage::Mul), vec![p2, wn], p2t);
     let mn = push_node(&mut dw, Op::Mean(2), vec![ml], xt.clone());
-    let sc = push_node(
-        &mut dw,
-        Op::Row(Row(vec![Stage::Scale(9.0)])),
-        vec![mn],
-        xt.clone(),
-    );
-    let ad = push_node(
-        &mut dw,
-        Op::Row(Row(vec![Stage::Add])),
-        vec![sc, bn],
-        xt.clone(),
-    );
-    let out = push_node(&mut dw, Op::Row(Row(vec![silu])), vec![ad], xt.clone());
+    let sc = push_node(&mut dw, row(Stage::Scale(9.0)), vec![mn], xt.clone());
+    let ad = push_node(&mut dw, row(Stage::Add), vec![sc, bn], xt.clone());
+    let out = push_node(&mut dw, row(silu), vec![ad], xt.clone());
+    let inputs = vec![
+        Port {
+            role: Role::Logits,
+            ty: xt,
+        },
+        Port {
+            role: Role::Tokens,
+            ty: it,
+        },
+    ];
+    let outputs = vec![tessera_graph::Output {
+        role: Role::Logits,
+        node: out,
+    }];
     dw.entries.push(Entry {
         kind: EntryKind::Forward,
-        inputs: vec![
-            Port {
-                role: Role::Logits,
-                ty: xt,
-            },
-            Port {
-                role: Role::Tokens,
-                ty: it,
-            },
-        ],
-        outputs: vec![tessera_graph::Output {
-            role: Role::Logits,
-            node: out,
-        }],
+        inputs,
+        outputs,
     });
 
-    for (plat, want) in [
-        (
-            Platform::preset("cuda", "sm_75").unwrap(),
-            "fast_dwconv_cuda",
-        ),
-        (Platform::preset("rocm", "gfx1151").unwrap(), "rocm_dwconv"),
-        (
-            Platform::preset("metal", "applegpu_g15s").unwrap(),
-            "dwconv_metal",
-        ),
-        (xe2, "intel_dwconv"),
+    for (be, arch, want) in [
+        ("cuda", "sm_75", "fast_dwconv_cuda"),
+        ("rocm", "gfx1151", "rocm_dwconv"),
+        ("metal", "applegpu_g15s", "dwconv_metal"),
+        ("intel", "0xe223", "intel_dwconv"),
     ] {
-        let p = lower(&dw, 0, &[(Rows, 1)], &Device::default().on(plat)).unwrap();
+        let dev = Device::default().on(Platform::preset(be, arch).unwrap());
+        let p = lower(&dw, 0, &[(Rows, 1)], &dev).unwrap();
         assert!(
             p.steps.iter().any(|s| s.kernel.name() == want),
             "missing {want}"
@@ -227,12 +202,10 @@ fn yolo_rule_picks() {
     let mut noise = Noise(811);
     let mut draw = |n| (0..n).map(|_| noise.draw() * 0.35).collect::<Vec<_>>();
     let x = Tensor::f32(vec![1, 25, 64], draw(25 * 64));
-    let ids = Tensor::u32(
-        vec![25, 9],
-        (0..225)
-            .map(|i| if i == 0 { u32::MAX } else { (i % 25) as u32 })
-            .collect(),
-    );
+    let id_v: Vec<u32> = (0..225)
+        .map(|i| if i == 0 { u32::MAX } else { (i % 25) as u32 })
+        .collect();
+    let ids = Tensor::u32(vec![25, 9], id_v);
     let mut run_live = |s: &tessera_lower::Settings,
                         rule,
                         act,
@@ -286,11 +259,41 @@ fn yolo_rule_picks() {
     for (form, tol) in [(F32_FORM, 1e-4), (F16_FORM, 2e-2)] {
         run_live(&cpu, "cpu_dwconv", F32_FORM, form, true, tol);
     }
-    if let Some(m) = tessera_run_device::testing::runs()
+    for (be, rule) in [
+        (Backend::Metal, "dwconv_metal"),
+        (Backend::Cuda, "fast_dwconv_cuda"),
+        (Backend::Rocm, "rocm_dwconv"),
+    ] {
+        if let Some(s) = tessera_run_device::testing::runs()
+            .into_iter()
+            .find(|s| s.gpu() == Some(be))
+        {
+            run_live(&s, rule, F32_FORM, F32_FORM, false, 1e-3);
+            run_live(&s, rule, BF16_FORM, F16_FORM, false, 5e-2);
+        }
+    }
+    if let Some(s) = tessera_run_device::testing::runs()
         .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Metal))
+        .find(|s| s.gpu() == Some(Backend::Cuda))
     {
-        run_live(&m, "dwconv_metal", F32_FORM, F32_FORM, false, 1e-3);
-        run_live(&m, "dwconv_metal", BF16_FORM, F16_FORM, false, 5e-2);
+        let d = Device::guess(&s).pinned(Pins::default().pin("w", F16_FORM));
+        let p = lower(&g1, 0, &[(Rows, 64)], &d).unwrap();
+        assert!(p.steps.iter().any(|st| st.kernel.name() == "fast_mm_f16"));
+        assert!(p.steps.iter().all(|st| st.kernel.name() != "map"));
+        let wp = F16_FORM.pack(&draw(64 * 64));
+        let ws = [
+            Tensor::f32(vec![64, 64], F16_FORM.unpack_all(&wp)),
+            Tensor::f32(vec![64], draw(64)),
+        ];
+        let gx = Tensor::f32(vec![64, 64], draw(64 * 64));
+        let want = tessera_interp::run(&g1, &ws, 0, std::slice::from_ref(&gx))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut r = tessera_run::open(p, &s).unwrap();
+        r.load_weight(0, &Weight::Packed(F16_FORM, wp)).unwrap();
+        r.load(1, ws[1].view()).unwrap();
+        let got = r.run(&[gx.view()]).unwrap().pop().unwrap();
+        assert!(max_abs_diff(got.floats().unwrap(), want.floats().unwrap()) < 3e-2);
     }
 }

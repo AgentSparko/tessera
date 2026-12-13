@@ -656,12 +656,6 @@ TESSERA_FN u16 f32_to_f16(float v) {
     return __builtin_bit_cast(u16, static_cast<_Float16>(v));
 }
 
-TESSERA_FN u16 f32_to_f16(float v) {
-    u16 h;
-    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h) : "f"(v));
-    return h;
-}
-
 TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
     return u32(f32_to_f16(lo)) | (u32(f32_to_f16(hi)) << 16u);
 }

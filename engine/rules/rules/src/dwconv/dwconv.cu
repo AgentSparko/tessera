@@ -1,7 +1,7 @@
 // Coalesced CUDA and ROCm depthwise 2D convolution.
 #include <tessera/1/core>
 #include <tessera/1/epilogue>
-#if defined(TESSERA_CUDA) || defined(TESSERA_ROCM)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 using namespace tessera;
 
 static __device__ __forceinline__ float dw_load(const u8* p, u64 idx, u32 fmt) {

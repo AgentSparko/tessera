@@ -127,16 +127,30 @@ fn rocm_near_parity() {
     .platform();
 
     let mut seed = 0x5EED_4EAF_1234_5678u64;
-    let cases: &[(&'static dyn Stored, [u64; 5], bool)] = &[
-        (F16_FORM, [1, 4, 6, 96, 7], true),
-        (F16_FORM, [2, 16, 6, 96, 7], true),
-        (F16_FORM, [2, 32, 0, 64, 3], false),
-        (F16_FORM, [8, 256, 6, 96, 7], true),
-        (F16_FORM, [8, 512, 6, 128, 2], true),
-        (BF16_FORM, [2, 16, 4, 64, 3], true),
+    let cases: &[(&'static dyn Stored, [u64; 5], bool, bool)] = &[
+        (F16_FORM, [1, 4, 6, 96, 7], true, false),
+        (F16_FORM, [2, 16, 6, 96, 7], true, false),
+        (F16_FORM, [2, 32, 0, 64, 3], false, false),
+        (F16_FORM, [8, 256, 6, 96, 7], true, false),
+        (F16_FORM, [8, 512, 6, 128, 2], true, false),
+        (BF16_FORM, [2, 16, 4, 64, 3], true, false),
+        (F16_FORM, [1, 25, 0, 16, 9], true, true),
+        (F16_FORM, [1, 25, 0, 3, 9], true, true),
+        (BF16_FORM, [1, 25, 0, 16, 9], true, true),
     ];
-    for &(form, [batch, pixels, pre, width, taps], with_bias) in cases {
-        let g = near_graph(batch, pixels, pre, width, taps, with_bias);
+    for &(form, [batch, pixels, pre, width, taps], with_bias, with_silu) in cases {
+        let mut g = near_graph(batch, pixels, pre, width, taps, with_bias);
+        if with_silu {
+            let out = g.entries[0].outputs.last().unwrap().node;
+            let ty = g.nodes[out.0 as usize].ty.clone();
+            let act = push_node(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                vec![out],
+                ty,
+            );
+            g.entries[0].outputs.last_mut().unwrap().node = act;
+        }
         let dev = Device::default()
             .on(plat.clone())
             .pinned(Pins::default().pin("w", form));

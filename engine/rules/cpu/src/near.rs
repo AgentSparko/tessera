@@ -176,12 +176,13 @@ fn match_base(tree: &Tree, mat: T) -> Option<ConvBase> {
         return None;
     }
     if let Some(near) = tree.site::<Near>(x) {
-        if k != near.taps * near.cin
+        if near.pixels == 0
+            || k != near.taps * near.cin
             || tree.node(near.src).form.name() != "f32"
             || u32::try_from(near.pixels).is_err()
             || u32::try_from(near.in_pixels).is_err()
             || u32::try_from(near.cin).is_err()
-            || u32::try_from(near.taps).is_err()
+            || near.taps > (u32::MAX as usize >> 4)
         {
             return None;
         }
