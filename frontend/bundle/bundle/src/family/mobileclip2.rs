@@ -19,15 +19,19 @@ const NUM_LAYERS: usize = LAYERS as usize;
 const MAX_CTX: usize = MAX_CONTEXT as usize;
 
 /// Transposes a row-major `[rows, cols]` matrix to `[cols, rows]`.
-fn transpose(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut dst = vec![0.0f32; rows * cols];
+fn transpose(src: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
+    let want = rows * cols;
+    if src.len() != want {
+        return Err(format!("transpose expected {want} floats, got {}", src.len()).into());
+    }
+    let mut dst = vec![0.0f32; want];
     for r in 0..rows {
         let base = r * cols;
         for c in 0..cols {
             dst[c * rows + r] = src[base + c];
         }
     }
-    dst
+    Ok(dst)
 }
 
 /// Constant indices for one `mobileclip2_b.ts` transformer layer.
@@ -41,14 +45,23 @@ fn ts_indices(layer: usize) -> [usize; 12] {
 }
 
 /// Inserts split Q, K, V matrices and biases.
-fn insert_qkv(map: &mut HashMap<String, Vec<f32>>, layer: usize, w: Vec<f32>, b: Vec<f32>) {
+fn insert_qkv(
+    map: &mut HashMap<String, Vec<f32>>,
+    layer: usize,
+    w: Vec<f32>,
+    b: Vec<f32>,
+) -> Result<()> {
     let mat = WIDTH * WIDTH;
+    if w.len() != 3 * mat || b.len() != 3 * WIDTH {
+        return Err(format!("layer {layer} QKV shape mismatch").into());
+    }
     for (idx, side) in ["q", "k", "v"].iter().enumerate() {
         let ws = w[idx * mat..(idx + 1) * mat].to_vec();
         let bs = b[idx * WIDTH..(idx + 1) * WIDTH].to_vec();
         map.insert(format!("layers.{layer}.{side}.weight"), ws);
         map.insert(format!("layers.{layer}.{side}.bias"), bs);
     }
+    Ok(())
 }
 
 /// Reads and transposes all 149 tensors from `mobileclip2_b.ts`.
@@ -75,36 +88,36 @@ fn load_ts(path: &Path) -> Result<HashMap<String, Vec<f32>>> {
         ] = ts_indices(l);
         map.insert(format!("layers.{l}.ln1.weight"), get(ln1_w)?);
         map.insert(format!("layers.{l}.ln1.bias"), get(ln1_b)?);
-        let qkv = transpose(&get(qkv_w)?, WIDTH, 3 * WIDTH);
-        insert_qkv(&mut map, l, qkv, get(qkv_b)?);
+        let qkv = transpose(&get(qkv_w)?, WIDTH, 3 * WIDTH)?;
+        insert_qkv(&mut map, l, qkv, get(qkv_b)?)?;
         map.insert(
             format!("layers.{l}.o.weight"),
-            transpose(&get(o_w)?, WIDTH, WIDTH),
+            transpose(&get(o_w)?, WIDTH, WIDTH)?,
         );
         map.insert(format!("layers.{l}.o.bias"), get(o_b)?);
         map.insert(format!("layers.{l}.ln2.weight"), get(ln2_w)?);
         map.insert(format!("layers.{l}.ln2.bias"), get(ln2_b)?);
         map.insert(
             format!("layers.{l}.fc1.weight"),
-            transpose(&get(fc1_w)?, WIDTH, MLP_DIM),
+            transpose(&get(fc1_w)?, WIDTH, MLP_DIM)?,
         );
         map.insert(format!("layers.{l}.fc1.bias"), get(fc1_b)?);
         map.insert(
             format!("layers.{l}.fc2.weight"),
-            transpose(&get(fc2_w)?, MLP_DIM, WIDTH),
+            transpose(&get(fc2_w)?, MLP_DIM, WIDTH)?,
         );
         map.insert(format!("layers.{l}.fc2.bias"), get(fc2_b)?);
     }
     map.insert("norm.weight".into(), get(148)?);
     map.insert("norm.bias".into(), get(149)?);
-    map.insert("proj".into(), transpose(&get(150)?, WIDTH, WIDTH));
+    map.insert("proj".into(), transpose(&get(150)?, WIDTH, WIDTH)?);
     Ok(map)
 }
 
 /// Reads OpenCLIP `text.*` tensors from a safetensors checkpoint.
 fn load_safe(path: &Path) -> Result<HashMap<String, Vec<f32>>> {
     let file = File::open(path)?;
-    let prefix = if file.floats("text.token_embedding.weight").is_ok() {
+    let prefix = if file.shape("text.token_embedding.weight").is_some() {
         "text."
     } else {
         ""
@@ -125,7 +138,7 @@ fn load_safe(path: &Path) -> Result<HashMap<String, Vec<f32>>> {
         );
         let qkv_w = get(&format!("{lp}.attn.in_proj_weight"))?;
         let qkv_b = get(&format!("{lp}.attn.in_proj_bias"))?;
-        insert_qkv(&mut map, l, qkv_w, qkv_b);
+        insert_qkv(&mut map, l, qkv_w, qkv_b)?;
         map.insert(
             format!("layers.{l}.o.weight"),
             get(&format!("{lp}.attn.out_proj.weight"))?,
@@ -161,7 +174,7 @@ fn load_safe(path: &Path) -> Result<HashMap<String, Vec<f32>>> {
     }
     map.insert("norm.weight".into(), get("ln_final.weight")?);
     map.insert("norm.bias".into(), get("ln_final.bias")?);
-    let proj = transpose(&get("text_projection")?, WIDTH, WIDTH);
+    let proj = transpose(&get("text_projection")?, WIDTH, WIDTH)?;
     map.insert("proj".into(), proj);
     Ok(map)
 }
@@ -185,7 +198,7 @@ fn resolve_source(path: &Path) -> Result<(PathBuf, bool)> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(path)?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "ts"))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "ts"))
         .collect();
     found.sort();
     if let Some(p) = found.into_iter().next() {

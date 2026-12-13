@@ -206,25 +206,30 @@ fn reads_contiguous_and_strided() {
 
 #[test]
 fn reads_torchscript_constants() {
-    let body: Vec<u8> = [1.5f32, -2.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let mut p = b"\x80\x02(ctorch._utils\n_rebuild_tensor_v2\n((".to_vec();
-    p.extend(text("storage"));
-    p.extend(b"ctorch\nFloatStorage\n");
-    p.extend(text("0"));
-    p.extend(text("cpu"));
-    p.extend(b"K\x02tQK\x00(K\x02t(K\x01t\x89ccollections\nOrderedDict\n)RtRt.");
+    let body = [1.5f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat();
+    let p = b"\x80\x02(ctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x02tQK\x00(K\x02t(K\x01t\x89ccollections\nOrderedDict\n)RtRt.".to_vec();
     let path = archive(
         "ts_const",
         &[
             ("data.pkl", b"\x80\x02c__torch__\nM\n)R.".to_vec()),
             ("constants.pkl", p),
             ("constants/0", body),
+            ("code/m.py", vec![0]),
         ],
     );
+    let mut raw = std::fs::read(&path).unwrap();
+    let cd: Vec<_> = (0..raw.len())
+        .filter(|&i| raw[i..].starts_with(b"PK\x01\x02"))
+        .collect();
+    raw[cd[3] + 10] = 8;
+    std::fs::write(&path, &raw).unwrap();
     let t = Torch::open(&path).unwrap();
     assert_eq!(t.shape("constants.0"), Some(&[2][..]));
     assert_eq!(t.floats("constants.0").unwrap(), [1.5, -2.0]);
+    for (idx, off, val) in [(2, 10, 8), (1, 10, 8), (3, 8, 1)] {
+        let mut b = raw.clone();
+        b[cd[idx] + off] = val;
+        std::fs::write(&path, &b).unwrap();
+        assert!(matches!(Torch::open(&path), Err(Error::Format(_))));
+    }
 }
