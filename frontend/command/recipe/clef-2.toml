@@ -1,0 +1,9 @@
+# Cloudflare/clef-2: a state's typed questions, decided together.
+name = "clef-2"
+about = "Clef 2: one joint decision over a state's typed questions"
+
+[weights]
+hf = "Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df"
+
+[serve]
+task = "decide"

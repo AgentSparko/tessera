@@ -104,6 +104,7 @@ fn parses_and_runs() {
         embed: None,
         image: None,
         score: None,
+        decide: None,
         diarize: Some(stub.clone()),
         speech: None,
         stream_asr: None,

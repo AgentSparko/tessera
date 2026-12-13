@@ -68,6 +68,7 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 
 | Recipe | Weights | About |
 | --- | --- | --- |
+| `clef-2` | [Cloudflare/clef-2@0fe0dd3](https://huggingface.co/Cloudflare/clef-2/tree/0fe0dd34811ce7402715d7f37ea48ae3147394df) | Clef 2: one joint decision over a state's typed questions |
 | `embeddinggemma-2` | [kindlingai/embeddinggemma-2-exlr8-k4@89e1767](https://huggingface.co/kindlingai/embeddinggemma-2-exlr8-k4/tree/89e1767badd6f15cb3b9cad8293e72019daa9d58) | EmbeddingGemma 2: one vector for each text, for search |
 | `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt |
 | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B@1498bcb](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/tree/1498bcb8aaebb230bae82c34b02ecc4087beebac) | FLUX.2 klein 9B: pictures from a text prompt |

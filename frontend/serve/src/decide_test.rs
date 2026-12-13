@@ -1,7 +1,8 @@
 use crate::decide::{Kind, answer, answers, questions, system, template};
-use crate::mocks::{MockGenerator, MockTokens, json, loaded, refused};
+use crate::mocks::{MockGenerator, MockTokens, json, loaded, loaded_as, refused};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tessera_tasks::api::{Decided, Field, FieldKind, Record, Scored};
 fn asked(value: Value) -> Result<Vec<crate::decide::Question>, String> {
     questions(Some(&value)).map_err(|r| r.message)
 }
@@ -84,4 +85,53 @@ fn shapes_answers() {
     refused(&slot, "/v1/systemone", body, "state");
     let (status, _) = json(&slot, "/v1/systemone", Some(json!({"questions": {}})));
     assert_eq!(status, 422);
+}
+/// Fixed logits, by field kind.
+struct Fixed;
+impl tessera_tasks::api::Decide for Fixed {
+    fn decide(&self, record: &Record) -> Result<Decided, tessera_tasks::Error> {
+        let given = |f: &Field| match f.kind {
+            FieldKind::Noul => (vec!["true".into(), "false".into()], vec![2f32.ln(), 0.0]),
+            // Sorted, so request order shows in the answer.
+            FieldKind::Choice => (vec!["a".into(), "b".into()], vec![0.0, 0.0]),
+            FieldKind::Score => (vec!["0".into(), "1".into()], vec![0.0, 3f32.ln()]),
+        };
+        let fields = record.fields.iter().map(given);
+        let fields = fields
+            .map(|(names, logits)| Scored { names, logits })
+            .collect();
+        Ok(Decided { fields, tokens: 7 })
+    }
+}
+#[test]
+fn joint_answers() {
+    let slot = loaded_as(&Arc::new(MockGenerator::default()), |m| {
+        m.decide = Some(Arc::new(Fixed));
+        m.strict = false;
+    });
+    let body = json!({"model": "m", "state": {"k": 1}, "questions": {
+        "n": {"type": "noul"},
+        "c": {"type": "choice", "criteria": {"b": "second", "a": "first"}},
+        "s": {"type": "score", "criteria": ["lo", {"x": 1}]},
+    }});
+    let (status, got) = json(&slot, "/v1/systemone", Some(body.clone()));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["usage"], json!({"input_tokens": 7, "output_tokens": 0}));
+    assert_eq!(got["answers"]["n"], json!({"type": "noul", "noul": 0.6667}));
+    // Ties go to the first option asked.
+    let choice = &got["answers"]["c"];
+    assert_eq!(choice["choice"], "b");
+    let probabilities = choice["probabilities"].as_object().unwrap();
+    let keys: Vec<&str> = probabilities.keys().map(String::as_str).collect();
+    assert_eq!((keys, &choice["confidence"]), (vec!["b", "a"], &json!(0.5)));
+    let score = &got["answers"]["s"];
+    assert_eq!(score["score"], 0.75);
+    assert_eq!(score["legend"], json!({"0": "lo", "1": {"x": 1}}));
+    assert_eq!(score["probabilities"], json!({"0": 0.25, "1": 0.75}));
+    for (key, extra) in [("images", json!([])), ("instructions", json!("be brief"))] {
+        let mut bad = body.clone();
+        bad[key] = extra;
+        let (status, _) = json(&slot, "/v1/systemone", Some(bad));
+        assert_eq!(status, 422, "{key}");
+    }
 }

@@ -134,10 +134,13 @@ fn rows(dir: &std::path::Path, hidden: bool) -> Vec<f32> {
     let sizes = [1, 8];
     let overrides = Overrides::default();
     let (graph, weights, pins) = match hidden {
-        true => tessera_bundle_core::hidden(dir, sizes, &overrides),
-        false => tessera_bundle_core::forward(dir, sizes, &overrides),
-    }
-    .unwrap();
+        true => {
+            let h = tessera_bundle_core::hidden(dir, sizes, &overrides).unwrap();
+            assert_eq!(h.ple.unwrap().tables[0].shards.len(), SHARDS);
+            (h.graph, h.weights, h.pins)
+        }
+        false => tessera_bundle_core::forward(dir, sizes, &overrides).unwrap(),
+    };
     let recipe = Recipe {
         pins,
         ..Recipe::default()

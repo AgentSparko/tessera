@@ -2,6 +2,36 @@
  "version": 1,
  "families": [
   {
+   "family": "clef-2",
+   "aliases": [
+    "clef 2",
+    "clef2",
+    "Cloudflare/clef-2"
+   ],
+   "license": "apache-2.0",
+   "gated": false,
+   "picks": [
+    {
+     "recipe": {
+      "name": "clef-2",
+      "about": "Clef 2: one joint decision over a state's typed questions",
+      "weights": {
+       "hf": "Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df"
+      },
+      "serve": {
+       "task": "decide"
+      }
+     },
+     "needs": {
+      "bytes": 113865086520,
+      "arch": "qwen4_exp",
+      "tesserax": ">=0.7.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "embeddinggemma-2",
    "aliases": [
     "embeddinggemma",

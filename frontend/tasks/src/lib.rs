@@ -5,6 +5,7 @@ extern crate self as tessera_tasks;
 
 pub mod api;
 pub mod audio;
+pub mod clef;
 pub mod detect;
 #[cfg(test)]
 mod detect_test;
@@ -47,6 +48,7 @@ mod vision_test;
 pub mod worker;
 
 pub use audio::AudioTower;
+pub use clef::Clef;
 pub use embed::{Embedder, Threaded};
 pub use generate::{Generate, Job, Queued, Steer};
 pub use guided::{Guides, guides};

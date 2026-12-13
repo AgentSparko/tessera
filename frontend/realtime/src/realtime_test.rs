@@ -219,6 +219,7 @@ fn realtime_pipeline() {
         embed: None,
         image: None,
         score: None,
+        decide: None,
         diarize: None,
         speech: None,
         stream_asr: None,

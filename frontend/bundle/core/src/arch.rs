@@ -60,7 +60,7 @@ impl<'a> Ask<'a> {
 pub type Built = (Graph, Weights, Pins);
 
 /// Builds a graph for an `Ask`.
-pub type Build = fn(&Arch, &Ask) -> Result<Built>;
+type Build = fn(&Arch, &Ask) -> Result<Built>;
 
 /// The host n-gram table a step graph reads, if any.
 type Table = fn(&Ask, &Weights) -> Result<Option<PleConfig>>;

@@ -1,0 +1,44 @@
+<|im_start|>system
+Read the complete state and schema. Decide every field jointly. Each answer must be exactly one of that field's allowed options.<|im_end|>
+<|im_start|>user
+STATE:
+{"alpha":"héllo \"q\"","n":{"a":2,"b":1},"zeta":[1,2.5,null,true]}
+
+SCHEMA FIELDS:
+
+FIELD 1
+ID: risk
+TYPE: choice
+INSTRUCTION: How risky?
+ALLOWED OPTIONS:
+OPTION 1: {"description":"Danger","option_id":"high"}
+OPTION 2: {"description":"Safe","option_id":"low"}
+OPTION 3: {"option_id":"mid"}
+END FIELD
+
+FIELD 2
+ID: ok
+TYPE: noul
+INSTRUCTION: ok
+ALLOWED OPTIONS:
+OPTION 1: {"description":"Fine","option_id":"true"}
+OPTION 2: {"description":"The proposition is false or the answer is no.","option_id":"false"}
+END FIELD
+
+FIELD 3
+ID: grade
+TYPE: score
+INSTRUCTION: {"a":"x","b":1}
+ALLOWED OPTIONS:
+OPTION 1: {"description":"bad","option_id":"0"}
+OPTION 2: {"description":"so-so","option_id":"1"}
+OPTION 3: {"description":"great","option_id":"2"}
+END FIELD
+
+<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+JOINT SCHEMA DECISIONS:

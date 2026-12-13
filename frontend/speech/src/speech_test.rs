@@ -90,6 +90,7 @@ fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
         embed: None,
         image: None,
         score: None,
+        decide: None,
         diarize: None,
         speech,
         stream_asr: None,

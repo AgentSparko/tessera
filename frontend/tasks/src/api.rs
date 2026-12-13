@@ -290,6 +290,50 @@ pub trait Score: Send + Sync {
     fn score(&self, prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error>;
 }
 
+/// The kind of answer a field wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Noul,
+    Choice,
+    Score,
+}
+
+/// One question of a record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub id: String,
+    pub kind: FieldKind,
+    pub instructions: Option<serde_json::Value>,
+    /// Option descriptions: by name, or by level for a score.
+    pub criteria: Option<serde_json::Value>,
+}
+
+/// A state and the fields to decide about it, together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub state: serde_json::Value,
+    pub fields: Vec<Field>,
+}
+
+/// One field's options and their logits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scored {
+    pub names: Vec<String>,
+    pub logits: Vec<f32>,
+}
+
+/// Every field's scores, and the tokens the prompt took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decided {
+    pub fields: Vec<Scored>,
+    pub tokens: usize,
+}
+
+/// A record's fields decided jointly. Calls can block.
+pub trait Decide: Send + Sync {
+    fn decide(&self, record: &Record) -> Result<Decided, Error>;
+}
+
 /// Vectors for texts, and the tokens they took.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Embedded {
@@ -633,6 +677,7 @@ pub struct Model {
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
     pub score: Option<Arc<dyn Score>>,
+    pub decide: Option<Arc<dyn Decide>>,
     pub diarize: Option<Arc<dyn Diarize>>,
     pub speech: Option<Arc<dyn Speech>>,
     pub stream_asr: Option<Arc<dyn StreamAsr>>,

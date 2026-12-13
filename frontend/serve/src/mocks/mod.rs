@@ -67,6 +67,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         embed: None,
         image: None,
         score: None,
+        decide: None,
         diarize: None,
         speech: None,
         stream_asr: None,

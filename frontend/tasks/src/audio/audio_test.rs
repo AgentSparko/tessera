@@ -96,6 +96,7 @@ pub(super) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
         embed: None,
         image: None,
         score: None,
+        decide: None,
         diarize,
         speech: None,
         stream_asr: None,

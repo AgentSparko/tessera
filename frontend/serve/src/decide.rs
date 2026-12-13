@@ -5,8 +5,12 @@ use crate::wire::{self, Bag, Bagged, Refusal, refuse};
 use crate::{Model, Slot, reply};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use tessera_chat::Message;
-use tessera_tasks::api::{Read, Tokens};
+use tessera_tasks::api::{Decide as Joint, Field, Read, Record, Refused, Scored, Tokens};
+use tessera_tasks::{Clef, Worker};
+
+pub(crate) use tessera_tasks::api::FieldKind as Kind;
 
 /// The alternative count limit per question.
 const MOST: usize = 26;
@@ -14,13 +18,6 @@ const MOST: usize = 26;
 const LINES: usize = 10;
 /// The fields of a question this route reads.
 const ASKED: [&str; 3] = ["type", "instructions", "criteria"];
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Kind {
-    Noul,
-    Choice,
-    Score,
-}
 
 /// One question, ready to lay out.
 #[derive(Debug, PartialEq)]
@@ -355,9 +352,151 @@ struct Laid {
     usage: Value,
 }
 
+/// The field for question `id`, checked.
+fn field(id: &str, q: &Value) -> Result<Field, Refusal> {
+    let why = |what: &str| invalid(format!("question {id:?}: {what}"));
+    let Value::Object(q) = q else {
+        return Err(why("must be an object"));
+    };
+    let criteria = q.get("criteria").filter(|c| !c.is_null()).cloned();
+    let kind = match (q.get("type").and_then(Value::as_str), &criteria) {
+        (Some("noul"), None | Some(Value::Object(_))) => Kind::Noul,
+        (Some("noul"), _) => {
+            return Err(why("noul criteria must be an object with true and false"));
+        }
+        (Some("choice"), Some(Value::Object(c))) if !c.is_empty() => Kind::Choice,
+        (Some("choice"), _) => {
+            return Err(why("choice criteria must map option names to descriptions"));
+        }
+        (Some("score"), Some(Value::Array(l))) if !l.is_empty() => Kind::Score,
+        (Some("score"), _) => return Err(why("score criteria must be an ordered list of levels")),
+        _ => {
+            let kind = q.get("type").map_or("null".into(), Value::to_string);
+            return Err(why(&format!("unknown type {kind}")));
+        }
+    };
+    Ok(Field {
+        id: id.to_string(),
+        kind,
+        instructions: q.get("instructions").cloned(),
+        criteria,
+    })
+}
+
+/// `x` rounded to four places, like the reference.
+fn round4(x: f64) -> f64 {
+    format!("{x:.4}").parse().unwrap_or(x)
+}
+
+/// A field's answer in Jev's shape, from its option logits.
+pub(crate) fn joint_answer(field: &Field, scored: &Scored) -> Value {
+    let top = scored
+        .logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let exp: Vec<f64> = scored
+        .logits
+        .iter()
+        .map(|&l| f64::from(l - top).exp())
+        .collect();
+    let sum: f64 = exp.iter().sum();
+    let p = |name: &str| {
+        let at = scored.names.iter().position(|n| n == name);
+        at.map_or(0.0, |i| exp[i] / sum)
+    };
+    let criteria = field.criteria.as_ref();
+    match (field.kind, criteria) {
+        (Kind::Noul, _) => json!({"type": "noul", "noul": round4(p("true"))}),
+        (Kind::Choice, Some(Value::Object(options))) => {
+            let names: Vec<&String> = options.keys().collect();
+            // The first of equal options wins, as `max` picks.
+            let at = (0..names.len()).fold(0, |b, i| if p(names[i]) > p(names[b]) { i } else { b });
+            let (choice, confidence) = (names[at], p(names[at]));
+            let probabilities: Map<String, Value> = (options.keys())
+                .map(|n| (n.clone(), json!(round4(p(n)))))
+                .collect();
+            json!({
+                "type": "choice",
+                "choice": choice,
+                "confidence": round4(confidence),
+                "probabilities": probabilities,
+            })
+        }
+        (_, Some(Value::Array(levels))) => {
+            let ps: Vec<f64> = (0..levels.len()).map(|i| p(&i.to_string())).collect();
+            let score: f64 = ps.iter().enumerate().map(|(i, p)| i as f64 * p).sum();
+            let confidence = ps.iter().copied().fold(0.0, f64::max);
+            let legend: Map<String, Value> = (levels.iter().enumerate())
+                .map(|(i, l)| (i.to_string(), l.clone()))
+                .collect();
+            let probabilities: Map<String, Value> = (ps.iter().enumerate())
+                .map(|(i, p)| (i.to_string(), json!(round4(*p))))
+                .collect();
+            json!({
+                "type": "score",
+                "score": round4(score),
+                "confidence": round4(confidence),
+                "legend": legend,
+                "probabilities": probabilities,
+            })
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Every question decided jointly by `joint`.
+fn joint_decide(model: &Model, joint: &dyn Joint, d: Decide) -> Result<Value, Refusal> {
+    let read = |what: &str| {
+        invalid(format!(
+            "{what}: this model reads text and its own questions"
+        ))
+    };
+    let unread = ["images", "videos"]
+        .into_iter()
+        .find(|k| d.extra.contains_key(*k));
+    if let Some(what) = unread {
+        return Err(read(what));
+    }
+    if d.instructions.as_ref().is_some_and(|i| !i.is_null()) {
+        return Err(read("instructions"));
+    }
+    let state = match d.state {
+        None | Some(Value::Null) => return Err(invalid("state: required")),
+        Some(state) => state,
+    };
+    let Some(Value::Object(map)) = d
+        .questions
+        .filter(|q| q.as_object().is_some_and(|m| !m.is_empty()))
+    else {
+        return Err(invalid(
+            "questions: needs a non-empty map of id -> question",
+        ));
+    };
+    let fields: Result<Vec<Field>, Refusal> = map.iter().map(|(id, q)| field(id, q)).collect();
+    let record = Record {
+        state,
+        fields: fields?,
+    };
+    let done = joint
+        .decide(&record)
+        .map_err(|e| match e.downcast_ref::<Refused>() {
+            Some(why) => wire::bad(why.0.clone(), why.1),
+            None => refuse(500, e.to_string(), None),
+        })?;
+    let answers: Map<String, Value> = (record.fields.iter().zip(&done.fields))
+        .map(|(f, s)| (f.id.clone(), joint_answer(f, s)))
+        .collect();
+    let usage = json!({"input_tokens": done.tokens, "output_tokens": 0});
+    Ok(json!({"model": model.info.name, "answers": answers, "usage": usage}))
+}
+
 fn decide(model: &Model, body: &[u8]) -> Result<Value, Refusal> {
     let mut body = wire::object(body)?;
     body.remove("model");
+    if let Some(joint) = &model.decide {
+        return joint_decide(model, &**joint, wire::fields(model, body)?);
+    }
     let score = model.score.clone();
     let score = score.ok_or_else(|| refuse(404, "the model does not score labels", None))?;
     let (questions, laid) = layout(model, wire::fields(model, body)?)?;
@@ -376,4 +515,21 @@ crate::endpoint!("POST", "/v1/systemone", "tessera:systemone_requests_total", "R
 
 pub(crate) fn systemone(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| decide(m, body))
+}
+
+crate::task::entry!(crate::task::Entry {
+    task: "decide",
+    pick: crate::task::Pick::Plain,
+    flags: &[],
+    open: open_clef,
+});
+
+/// Loads Clef-2, which decides every question of a request together.
+fn open_clef(load: &crate::task::Load, settings: tessera_engine::Settings) -> Result<(), String> {
+    let o = load.options;
+    let dir = o.model.clone();
+    let clef = Worker::<Clef>::open(dir, settings, o.config.clone(), o.progress.clone());
+    let clef = Arc::new(clef.map_err(|e| e.to_string())?);
+    load.fill(clef.clone(), |m| m.decide = Some(clef as Arc<dyn Joint>));
+    Ok(())
 }
