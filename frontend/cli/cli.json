@@ -178,11 +178,15 @@
           "takes": true
         },
         {
-          "flag": "--script",
+          "flag": "--clip",
           "takes": true
         },
         {
-          "flag": "--clip",
+          "flag": "--classes",
+          "takes": true
+        },
+        {
+          "flag": "--script",
           "takes": true
         },
         {
@@ -524,11 +528,15 @@
           "takes": true
         },
         {
-          "flag": "--script",
+          "flag": "--clip",
           "takes": true
         },
         {
-          "flag": "--clip",
+          "flag": "--classes",
+          "takes": true
+        },
+        {
+          "flag": "--script",
           "takes": true
         },
         {
@@ -934,11 +942,15 @@
           "takes": true
         },
         {
-          "flag": "--script",
+          "flag": "--clip",
           "takes": true
         },
         {
-          "flag": "--clip",
+          "flag": "--classes",
+          "takes": true
+        },
+        {
+          "flag": "--script",
           "takes": true
         },
         {
@@ -1302,11 +1314,15 @@
           "takes": true
         },
         {
-          "flag": "--script",
+          "flag": "--clip",
           "takes": true
         },
         {
-          "flag": "--clip",
+          "flag": "--classes",
+          "takes": true
+        },
+        {
+          "flag": "--script",
           "takes": true
         },
         {
@@ -1689,6 +1705,10 @@
         },
         {
           "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--classes",
           "takes": true
         },
         {

@@ -277,7 +277,10 @@ pub fn handle_detect(
     let req = parse_request(content_type, query, body)?;
     let res = detect.detect(&req).map_err(|e| {
         let msg = e.to_string();
-        if msg.contains("unknown class") {
+        if msg.contains("unknown class")
+            || msg.contains("too many classes")
+            || msg.contains("at least one class")
+        {
             bad(msg, "classes")
         } else if msg.contains("decode image") || msg.contains("zero dimension") {
             bad(msg, "image")

@@ -1,10 +1,11 @@
 //! Ultralytics YOLO26 object detector graph (`yolo26{n,s,m,l,x}`).
 
+pub use crate::yolo26_heads::{MAX_CLASSES, PoseConfig, YoloeConfig, program_pose, program_yoloe};
 use tessera_models_core::keys::Keys;
 use tessera_trace::DimName::Seqs;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Linear, Model, PathSeg, Role,
-    Tensor, Vector, Weights,
+    Act, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Linear, Model, PathSeg, Port,
+    Role, Tensor, Vector, Weights,
 };
 
 /// Neighbours a 3x3 convolution reads.
@@ -420,7 +421,7 @@ pub(crate) struct Yolo26 {
     pub(crate) head: DetectHead,
 }
 
-fn shape(dims: &[u64]) -> Vec<DimExpr> {
+pub(crate) fn shape(dims: &[u64]) -> Vec<DimExpr> {
     std::iter::once(Seqs.into())
         .chain(dims.iter().map(|&n| n.into()))
         .collect()
@@ -552,19 +553,12 @@ pub(crate) fn decl_features(m: &Model, cfg: &Config) -> (Backbone, Neck) {
     (backbone, neck)
 }
 
-/// Declares the YOLO26 detection head under `model.23`.
-pub(crate) fn decl_head(m: &Model, cfg: &Config) -> DetectHead {
+/// Declares box regression towers under `model.23`.
+pub(crate) fn decl_cv2(root: &At<'_>, cfg: &Config) -> [BoxTower; 3] {
     let ch = cfg.head_ch();
-    let nc = cfg.nc;
     let c2 = 16u64.max(ch[0] / 4).max(4);
-    let c3 = ch[0].max(nc.min(100));
-    let root = At::root(m).sub(&["model", "23"]);
-    let (p2, p3) = if cfg.end2end {
-        ("one2one_cv2", "one2one_cv3")
-    } else {
-        ("cv2", "cv3")
-    };
-    let cv2 = std::array::from_fn(|i| {
+    let p2 = if cfg.end2end { "one2one_cv2" } else { "cv2" };
+    std::array::from_fn(|i| {
         let at = root.sub(&[p2, &i.to_string()]);
         BoxTower {
             c0: at.sub(&["0"]).conv(3, ch[i], c2, true),
@@ -573,7 +567,17 @@ pub(crate) fn decl_head(m: &Model, cfg: &Config) -> DetectHead {
             cin: ch[i],
             mid: c2,
         }
-    });
+    })
+}
+
+/// Declares the YOLO26 detection head under `model.23`.
+pub(crate) fn decl_head(m: &Model, cfg: &Config) -> DetectHead {
+    let ch = cfg.head_ch();
+    let nc = cfg.nc;
+    let c3 = ch[0].max(nc.min(100));
+    let root = At::root(m).sub(&["model", "23"]);
+    let p3 = if cfg.end2end { "one2one_cv3" } else { "cv3" };
+    let cv2 = decl_cv2(&root, cfg);
     let cv3 = std::array::from_fn(|i| {
         let at = root.sub(&[p3, &i.to_string()]);
         ClsTower {
@@ -777,6 +781,29 @@ pub(crate) fn run_features(
     })
 }
 
+/// Runs the three box regression towers.
+pub(crate) fn run_box_towers(
+    cfg: &Config,
+    cv2: &[BoxTower; 3],
+    feats: &[Tensor; 3],
+    ids: &[Tensor],
+) -> Tensor {
+    let lv = cfg.levels();
+    let px = [lv[3].0 * lv[3].1, lv[4].0 * lv[4].1, lv[5].0 * lv[5].1];
+    let head_ids = [&ids[6], &ids[7], &ids[8]];
+    let mut boxes = Vec::with_capacity(3);
+    for i in 0..3 {
+        let bt = &cv2[i];
+        let b = bt.c0.apply_3x3(&feats[i], head_ids[i], px[i], bt.cin);
+        let b = bt.c1.apply_3x3(&b, head_ids[i], px[i], bt.mid);
+        boxes.push(bt.c2.apply_1x1(&b).reshape(shape(&[px[i] * 4])));
+    }
+    boxes[0]
+        .concat(&boxes[1])
+        .concat(&boxes[2])
+        .reshape(shape(&[cfg.anchors(), 4]))
+}
+
 /// Runs the detection head, returning `(boxes, scores)`.
 pub(crate) fn run_head(
     cfg: &Config,
@@ -787,15 +814,9 @@ pub(crate) fn run_head(
     let lv = cfg.levels();
     let px = [lv[3].0 * lv[3].1, lv[4].0 * lv[4].1, lv[5].0 * lv[5].1];
     let head_ids = [&ids[6], &ids[7], &ids[8]];
-    let mut boxes = Vec::with_capacity(3);
+    let all_boxes = run_box_towers(cfg, &head.cv2, feats, ids);
     let mut scores = Vec::with_capacity(3);
     for i in 0..3 {
-        let bt = &head.cv2[i];
-        let b = bt.c0.apply_3x3(&feats[i], head_ids[i], px[i], bt.cin);
-        let b = bt.c1.apply_3x3(&b, head_ids[i], px[i], bt.mid);
-        let b = bt.c2.apply_1x1(&b).reshape(shape(&[px[i] * 4]));
-        boxes.push(b);
-
         let ct = &head.cv3[i];
         let c = ct.p0.apply_1x1(&ct.d0.apply(&feats[i], head_ids[i]));
         let c = ct.p1.apply_1x1(&ct.d1.apply(&c, head_ids[i]));
@@ -806,22 +827,15 @@ pub(crate) fn run_head(
             .reshape(shape(&[px[i] * head.nc]));
         scores.push(c);
     }
-    let anchors = cfg.anchors();
-    let all_boxes = boxes[0]
-        .concat(&boxes[1])
-        .concat(&boxes[2])
-        .reshape(shape(&[anchors, 4]));
     let all_scores = scores[0]
         .concat(&scores[1])
         .concat(&scores[2])
-        .reshape(shape(&[anchors, head.nc]));
+        .reshape(shape(&[cfg.anchors(), head.nc]));
     (all_boxes, all_scores)
 }
 
-/// Builds the full YOLO26 forward graph.
-pub fn program(cfg: &Config) -> Graph {
-    let m = Model::new(cfg.dims());
-    let model = declare(&m, cfg);
+/// Builds the 12 standard image and spatial-index entry ports.
+pub(crate) fn entry_ports(cfg: &Config) -> Vec<Port> {
     let lv = cfg.levels();
     let mut ports = Vec::with_capacity(1 + ID_PORTS);
     ports.push(tessera_models_core::shared::port(
@@ -850,8 +864,17 @@ pub fn program(cfg: &Config) -> Graph {
             DType::U32,
         ));
     }
-    let entry: [Tensor; 1 + ID_PORTS] =
-        m.entry(EntryKind::Forward, ports.try_into().expect("twelve ports"));
+    ports
+}
+
+/// Builds the full YOLO26 forward graph.
+pub fn program(cfg: &Config) -> Graph {
+    let m = Model::new(cfg.dims());
+    let model = declare(&m, cfg);
+    let entry: [Tensor; 1 + ID_PORTS] = m.entry(
+        EntryKind::Forward,
+        entry_ports(cfg).try_into().expect("twelve ports"),
+    );
     let feats = run_features(
         &m,
         cfg,

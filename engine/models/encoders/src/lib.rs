@@ -15,3 +15,4 @@ pub mod qwen3_vl;
 pub mod silero_vad;
 pub mod tagger;
 pub mod yolo26;
+mod yolo26_heads;
