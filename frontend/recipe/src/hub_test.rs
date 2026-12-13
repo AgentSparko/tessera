@@ -68,7 +68,8 @@ fn plain_repo() {
     assert!(has_weights(&["config.json", "model.pt"]));
     assert!(!has_weights(&["config.json", "README.md"]));
     assert!(safe_path("vae/config.json"));
-    for bad in ["../x.json", "a/../b.json", "/etc/x.json", "a\\b.json"] {
+    let bads = ". ./x.json a//b.json foo/ ../x.json a/../b.json /etc/x.json a\\b.json C:x.json";
+    for bad in bads.split(' ').chain(["", "a\0b.json"]) {
         assert!(!safe_path(bad), "{bad}");
     }
 }

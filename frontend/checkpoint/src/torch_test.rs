@@ -206,41 +206,31 @@ fn reads_contiguous_and_strided() {
 
 #[test]
 fn reads_module_tree_checkpoint() {
-    let mut p = b"\x80\x02}".to_vec();
-    for s in [
-        &text("model")[..],
-        b"cultralytics.nn.tasks\nDetectionModel\n)\x81q\x01}",
-        &text("_modules"),
-        b"ccollections\nOrderedDict\n)R",
-        &text("0"),
-        b"ctorch.nn.modules.conv\nConv2d\n)\x81}",
-        &text("_parameters"),
-        b"}",
-        &text("weight"),
-        b"ctorch._utils\n_rebuild_tensor_v2\n((",
-        &text("storage"),
-        b"ctorch\nFloatStorage\n",
-        &text("0"),
-        &text("cpu"),
-        b"K\x02tQK\x00K\x02\x85K\x01\x85\x89}tRss",
-        &text("eps"),
-        b"G",
-        &0.001f64.to_be_bytes(),
-        b"sbss",
-        &text("names"),
-        b"}K\x00",
-        &text("person"),
-        b"ssbs.",
-    ] {
-        p.extend(s);
-    }
+    let mut p = b"\x80\x02}\x8c\x05modelcultralytics.nn.tasks\nDetectionModel\n)\x81q\x01}\
+        \x8c\x08_modulesccollections\nOrderedDict\n)R\x8c\x010ctorch.nn.modules.conv\nConv2d\n)\x81}\
+        \x8c\x0b_parameters}\x8c\x06weightctorch._utils\n_rebuild_tensor_v2\n((\x8c\x07storage\
+        ctorch\nFloatStorage\n\x8c\x010\x8c\x03cpuK\x02tQK\x00K\x02\x85K\x01\x85\x89}tRss\
+        \x8c\x03epsG"
+        .to_vec();
+    p.extend(0.001f64.to_be_bytes());
+    p.extend(b"sbss\x8c\x05names}K\x00\x8c\x06personssbs.");
     let data: Vec<u8> = [1.5f32, -2.5]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
         .collect();
     let t = Torch::open(&archive("modtree", &[("data.pkl", p), ("data/0", data)])).unwrap();
-    assert_eq!(t.floats("0.weight").unwrap(), [1.5, -2.5]);
-    assert_eq!(t.scalar("0.eps"), Some(0.001));
+    assert_eq!(
+        (t.floats("0.weight").unwrap(), t.scalar("0.eps")),
+        (vec![1.5, -2.5], Some(0.001))
+    );
     assert_eq!(t.labels().get(&0).map(String::as_str), Some("person"));
     assert!(parse(b"\x80\x02cbuiltins\ndict\n)\x81.").is_err());
+    let cyc = b"\x80\x02ctorch.nn.modules.conv\nConv2d\n)\x81q\x01}\x8c\x01ah\x01sb.";
+    assert!(matches!(parse(cyc), Ok(crate::pickle::Value::Object(_))));
+    let mut deep = b"\x80\x02ctorch.nn.modules.conv\nConv2d\nq\x01)\x81}\x8c\x01a".to_vec();
+    deep.extend(b"h\x01)\x81}\x8c\x01a".repeat(69));
+    deep.push(b'N');
+    deep.extend(b"sb".repeat(70));
+    deep.push(b'.');
+    assert!(matches!(parse(&deep), Err(Error::Format(m)) if m.contains("too deep")));
 }

@@ -83,9 +83,12 @@ fn parse_pos(raw: &str, field: &'static str) -> Result<usize, DetectError> {
 }
 
 fn check_imgsz(n: usize) -> Result<usize, DetectError> {
-    if n == 0 || !n.is_multiple_of(32) || n > 4096 {
+    if n == 0 || !n.is_multiple_of(32) || n as u64 > super::MAX_IMGSZ {
         return Err(bad(
-            "imgsz must be a multiple of 32 between 32 and 4096",
+            format!(
+                "imgsz must be a multiple of 32 between 32 and {}",
+                super::MAX_IMGSZ
+            ),
             "imgsz",
         ));
     }
@@ -182,30 +185,36 @@ fn parse_json(query: &str, body: &[u8]) -> Result<DetectRequest, DetectError> {
     }
     let mut out = DetectRequest::new(bytes);
     apply_query(query, &mut out)?;
-    if let Some(v) = obj.get("conf") {
+    if let Some(v) = obj.get("conf").filter(|v| !v.is_null()) {
         let f = v
             .as_f64()
             .ok_or_else(|| bad("conf must be a number in [0, 1]", "conf"))?;
         out.conf = check_unit(f as f32, "conf")?;
     }
-    if let Some(v) = obj.get("iou") {
+    if let Some(v) = obj.get("iou").filter(|v| !v.is_null()) {
         let f = v
             .as_f64()
             .ok_or_else(|| bad("iou must be a number in [0, 1]", "iou"))?;
         out.iou = check_unit(f as f32, "iou")?;
     }
-    if let Some(v) = obj.get("max_det") {
+    if let Some(v) = obj.get("max_det").filter(|v| !v.is_null()) {
         let n = v
             .as_u64()
             .filter(|&n| n > 0)
+            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| bad("max_det must be a positive integer", "max_det"))?;
-        out.max_det = n as usize;
+        out.max_det = n;
     }
-    if let Some(v) = obj.get("imgsz").or_else(|| obj.get("image_size")) {
+    if let Some(v) = obj
+        .get("imgsz")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("image_size").filter(|v| !v.is_null()))
+    {
         let n = v
             .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| bad("imgsz must be a positive integer", "imgsz"))?;
-        out.imgsz = Some(check_imgsz(n as usize)?);
+        out.imgsz = Some(check_imgsz(n)?);
     }
     if let Some(v) = obj.get("classes") {
         out.classes = match v {

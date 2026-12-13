@@ -176,10 +176,13 @@ fn detect_http() {
     );
     assert_eq!(got["detections"][0]["label"], "person");
 
-    // JSON data URI payload with mixed string/int classes.
+    // JSON data URI payload with classes and null optionals.
     let jbody = serde_json::to_vec(&json!({
         "image": format!("data:image/png;base64,{}", encode_b64(&png)),
-        "conf": 0.3,
+        "conf": null,
+        "iou": null,
+        "max_det": null,
+        "imgsz": null,
         "image_size": 640,
         "classes": ["person", 5],
     }))
@@ -204,6 +207,12 @@ fn detect_http() {
     // Reject invalid params with 400 and missing detector with 404.
     assert_eq!(
         handle_detect(&m, Some("image/png"), "conf=2.0", &png)
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        handle_detect(&m, Some("image/png"), "imgsz=4096", &png)
             .unwrap_err()
             .status,
         400

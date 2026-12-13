@@ -8,7 +8,7 @@ use crate::api::{Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, 
 use crate::vision::decode_image;
 use codec::{LetterboxMeta, decode_end2end, default_labels, letterbox_rgb, resolve_classes};
 pub use http::handle_detect;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -184,20 +184,17 @@ impl YoloRunner {
             filter,
         )
     }
-
-    /// Decodes encoded image bytes and runs detection.
-    pub(crate) fn detect_bytes(&mut self, req: &DetectRequest) -> Result<DetectResult, Error> {
-        let t_dec = Instant::now();
-        let img = decode_image(&req.image)?;
-        let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        self.detect_rgb(&img.pixels, img.width, img.height, req, dec_ms)
-    }
 }
 
 struct Job {
     req: DetectRequest,
     reply: mpsc::Sender<Result<DetectResult, Error>>,
 }
+
+/// Maximum allowed dynamic detection resolution in pixels.
+pub(crate) const MAX_IMGSZ: u64 = 2048;
+/// Maximum number of non-default resolution runners cached concurrently.
+const MAX_DYNAMIC_RUNNERS: usize = 2;
 
 /// Multi-thread-safe YOLO26 detector worker for `tesserax serve`.
 pub struct Detector {
@@ -215,9 +212,9 @@ impl Detector {
         settings: &Settings,
         progress: &Progress,
     ) -> Result<Self, String> {
-        if image_size == 0 || !image_size.is_multiple_of(32) {
+        if image_size == 0 || !image_size.is_multiple_of(32) || image_size as u64 > MAX_IMGSZ {
             return Err(format!(
-                "--image-size {image_size} must be a positive multiple of 32"
+                "--image-size {image_size} must be a multiple of 32 in 32..={MAX_IMGSZ}"
             ));
         }
         let (tx, rx) = mpsc::channel::<Job>();
@@ -246,24 +243,27 @@ impl Detector {
                         return;
                     }
                 };
+                let labels = first.labels().to_vec();
                 let info = DetectInfo {
                     task: "detect",
                     image_size,
-                    classes: first.labels().to_vec(),
+                    classes: labels.clone(),
                 };
                 let _ = ready_tx.send(Ok(info));
 
                 let mut runners: HashMap<u64, YoloRunner> = HashMap::new();
                 runners.insert(default_sz, first);
+                let mut dynamic_order: VecDeque<u64> = VecDeque::new();
                 let worker_ctx = WorkerCtx {
                     path: path_owned,
                     weight_dtype: wd_owned,
                     recipe: recipe_owned,
                     settings: settings_owned,
                     default_sz,
+                    labels,
                 };
                 while let Ok(job) = rx.recv() {
-                    let res = run_job(&mut runners, &worker_ctx, &job.req);
+                    let res = run_job(&mut runners, &mut dynamic_order, &worker_ctx, &job.req);
                     let _ = job.reply.send(res);
                 }
             })
@@ -285,33 +285,57 @@ struct WorkerCtx {
     recipe: Recipe,
     settings: Settings,
     default_sz: u64,
+    labels: Vec<String>,
 }
 
 fn run_job(
     runners: &mut HashMap<u64, YoloRunner>,
+    dynamic_order: &mut VecDeque<u64>,
     ctx: &WorkerCtx,
     req: &DetectRequest,
 ) -> Result<DetectResult, Error> {
     let sz = req.imgsz.map(|n| n as u64).unwrap_or(ctx.default_sz);
-    if sz == 0 || !sz.is_multiple_of(32) || sz > 4096 {
-        return Err(format!("imgsz {sz} must be a multiple of 32 in 32..=4096").into());
+    if sz == 0 || !sz.is_multiple_of(32) || sz > MAX_IMGSZ {
+        return Err(format!("imgsz {sz} must be a multiple of 32 in 32..={MAX_IMGSZ}").into());
     }
-    let runner = match runners.entry(sz) {
-        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(e) => {
-            let r = YoloRunner::open(
-                &ctx.path,
-                sz,
-                ctx.weight_dtype.as_deref(),
-                &ctx.recipe,
-                &ctx.settings,
-                &Progress::default(),
-            )
-            .map_err(Error::from)?;
-            e.insert(r)
+    // Validate classes and decode image before compiling another resolution.
+    let _ = resolve_classes(req.classes.as_deref(), &ctx.labels).map_err(Error::from)?;
+    let t_dec = Instant::now();
+    let img = decode_image(&req.image)?;
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+    if !runners.contains_key(&sz) {
+        if sz != ctx.default_sz {
+            while dynamic_order.len() >= MAX_DYNAMIC_RUNNERS {
+                if let Some(evict) = dynamic_order.pop_front() {
+                    runners.remove(&evict);
+                }
+            }
         }
-    };
-    runner.detect_bytes(req)
+        let r = YoloRunner::open(
+            &ctx.path,
+            sz,
+            ctx.weight_dtype.as_deref(),
+            &ctx.recipe,
+            &ctx.settings,
+            &Progress::default(),
+        )
+        .map_err(Error::from)?;
+        runners.insert(sz, r);
+        if sz != ctx.default_sz {
+            dynamic_order.push_back(sz);
+        }
+    } else if sz != ctx.default_sz {
+        dynamic_order.retain(|&x| x != sz);
+        dynamic_order.push_back(sz);
+    }
+    runners.get_mut(&sz).expect("cached runner").detect_rgb(
+        &img.pixels,
+        img.width,
+        img.height,
+        req,
+        dec_ms,
+    )
 }
 
 impl Detect for Detector {
