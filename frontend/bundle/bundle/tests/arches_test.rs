@@ -19,10 +19,11 @@ const DENSE: [&str; 11] = [
 const MOE: [&str; 7] = [
     "mla", "kimi_k31", "ernie55", "glm53f", "hy4", "inkling2", "ergo",
 ];
-const FACADE: [&str; 9] = [
+const FACADE: [&str; 10] = [
     "eg2",
     "flux2",
     "minimax_h3",
+    "minimax_h3_vae",
     "nemotron3_diarization",
     "nemotron_asr_stream",
     "nemotron_parse",

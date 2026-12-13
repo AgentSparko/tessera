@@ -1,5 +1,7 @@
 //! MiniMax-H3's joint video and audio transformer over one packed sequence.
 
+pub mod vae;
+
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{declare_parts, join, part, port};

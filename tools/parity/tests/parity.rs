@@ -16,6 +16,7 @@ mod hy4;
 mod inkling2;
 mod kimi_k31;
 mod minimax_h3;
+mod minimax_h3_vae;
 mod mobileclip2;
 mod nanogpt;
 mod nemotron3_diarization;
