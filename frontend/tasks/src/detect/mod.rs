@@ -269,9 +269,9 @@ const MAX_DYNAMIC_RUNNERS: usize = 2;
 /// Maximum pooled pixel buffers per resolution.
 const MAX_POOL_PER_SIZE: usize = 4;
 
-type PixelPool = Arc<Mutex<HashMap<u64, Vec<Vec<f32>>>>>;
+pub(crate) type PixelPool = Arc<Mutex<HashMap<u64, Vec<Vec<f32>>>>>;
 
-fn take_pixels(pool: &PixelPool, sz: u64) -> Vec<f32> {
+pub(crate) fn take_pixels(pool: &PixelPool, sz: u64) -> Vec<f32> {
     if let Ok(mut map) = pool.lock()
         && let Some(list) = map.get_mut(&sz)
         && let Some(buf) = list.pop()
@@ -281,12 +281,18 @@ fn take_pixels(pool: &PixelPool, sz: u64) -> Vec<f32> {
     vec![0.0f32; (sz * sz * 3) as usize]
 }
 
-fn return_pixels(pool: &PixelPool, sz: u64, buf: Vec<f32>) {
+pub(crate) fn return_pixels(pool: &PixelPool, sz: u64, buf: Vec<f32>) {
     if let Ok(mut map) = pool.lock() {
         let list = map.entry(sz).or_default();
         if list.len() < MAX_POOL_PER_SIZE {
             list.push(buf);
         }
+    }
+}
+
+pub(crate) fn evict_pixels(pool: &PixelPool, sz: u64) {
+    if let Ok(mut map) = pool.lock() {
+        map.remove(&sz);
     }
 }
 
@@ -365,11 +371,14 @@ impl Detector {
                     let res = run_job(
                         &mut runners,
                         &mut dynamic_order,
+                        &worker_pool,
                         &worker_ctx,
                         job.sz,
                         &job.pixels,
                     );
-                    return_pixels(&worker_pool, job.sz, job.pixels);
+                    if runners.contains_key(&job.sz) {
+                        return_pixels(&worker_pool, job.sz, job.pixels);
+                    }
                     let _ = job.reply.send(res);
                 }
             })
@@ -399,6 +408,7 @@ struct WorkerCtx {
 fn run_job(
     runners: &mut HashMap<u64, YoloRunner>,
     dynamic_order: &mut VecDeque<u64>,
+    pool: &PixelPool,
     ctx: &WorkerCtx,
     sz: u64,
     pixels: &[f32],
@@ -408,6 +418,7 @@ fn run_job(
             while dynamic_order.len() >= MAX_DYNAMIC_RUNNERS {
                 if let Some(evict) = dynamic_order.pop_front() {
                     runners.remove(&evict);
+                    evict_pixels(pool, evict);
                 }
             }
         }

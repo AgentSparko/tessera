@@ -6,9 +6,10 @@ use crate::detect::codec::{
     LetterboxScratch, decode_end2end, default_labels, letterbox_rgb, letterbox_rgb_into,
     resolve_classes, scale_box,
 };
-use crate::detect::handle_detect;
+use crate::detect::{PixelPool, evict_pixels, handle_detect, return_pixels, take_pixels};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 struct MockDetect;
 
@@ -124,6 +125,55 @@ fn letterbox_pads() {
     assert!((reused[0] - pad).abs() < 1e-6);
     assert!((reused[2 * 3] - 51.0 / 255.0).abs() < 1e-6);
     assert!((reused[6 * 3] - pad).abs() < 1e-6);
+
+    // Non-uniform gradient hits both 4-row and tail paths.
+    let (ow, oh, tw, th) = (11, 9, 7, 7);
+    let mut grad = vec![0u8; ow * oh * 3];
+    for y in 0..oh {
+        for x in 0..ow {
+            let at = (y * ow + x) * 3;
+            grad[at] = (x * 23 + y * 5) as u8;
+            grad[at + 1] = (y * 27 + x * 3) as u8;
+            grad[at + 2] = (250 - x * 17 - y * 7) as u8;
+        }
+    }
+    let (gout, gm) = letterbox_rgb(&grad, ow, oh, tw, th);
+    assert_eq!((gm.new_w, gm.new_h, gm.pad_x, gm.pad_y), (7, 6, 0, 0));
+    let (sx, sy) = (ow as f64 / gm.new_w as f64, oh as f64 / gm.new_h as f64);
+    for dy in 0..gm.new_h {
+        let fy = ((dy as f64 + 0.5) * sy - 0.5).clamp(0.0, (oh - 1) as f64);
+        let (y0, y1) = (fy.floor() as usize, (fy.floor() as usize + 1).min(oh - 1));
+        let wy = fy - fy.floor();
+        for dx in 0..gm.new_w {
+            let fx = ((dx as f64 + 0.5) * sx - 0.5).clamp(0.0, (ow - 1) as f64);
+            let (x0, x1) = (fx.floor() as usize, (fx.floor() as usize + 1).min(ow - 1));
+            let wx = fx - fx.floor();
+            for c in 0..3 {
+                let p = |y, x| f64::from(grad[(y * ow + x) * 3 + c]);
+                let top = p(y0, x0) * (1.0 - wx) + p(y0, x1) * wx;
+                let bot = p(y1, x0) * (1.0 - wx) + p(y1, x1) * wx;
+                let want = (top * (1.0 - wy) + bot * wy).round() as f32 / 255.0;
+                let got = gout[(dy * tw + dx) * 3 + c];
+                assert!((got - want).abs() <= 1.0 / 255.0 + 1e-6);
+            }
+        }
+    }
+    assert!((gout[6 * tw * 3] - pad).abs() < 1e-6);
+
+    // PixelPool bounds buffers per size and clears evicted sizes.
+    let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
+    for _ in 0..6 {
+        let b = take_pixels(&pool, 32);
+        return_pixels(&pool, 32, b);
+    }
+    assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(1));
+    let bufs: Vec<_> = (0..6).map(|_| take_pixels(&pool, 32)).collect();
+    for b in bufs {
+        return_pixels(&pool, 32, b);
+    }
+    assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(4));
+    evict_pixels(&pool, 32);
+    assert!(!pool.lock().unwrap().contains_key(&32));
 }
 
 #[test]
