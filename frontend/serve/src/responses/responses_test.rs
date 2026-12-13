@@ -1,12 +1,12 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
 use crate::mocks::{
-    MockGenerator, MockTokens, TemplateChat, call, chat_slot, events, exchange, loaded_glm53,
-    on_chat, tags_parser,
+    MockGenerator, MockTokens, TemplateChat, call, chat_slot, events, exchange, glm53v,
+    loaded_glm53, on_chat, tags_parser,
 };
 use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-use tessera_tasks::api::Tokens;
+use tessera_tasks::api::{Finish, Tokens};
 
 type Route<'a> = (&'a Slot, &'a Arc<dyn ResponseStore>);
 
@@ -277,4 +277,43 @@ fn guided_disables_thinking() {
     let g_req = json!({"messages": msgs, "response_format": {"type": "json_object"}});
     let (gs, gp, _, ga) = ask(&glm, chat, g_req);
     assert!(gs == 200 && gp.ends_with("</think>") && !ga.starts_thinking);
+}
+
+/// Unclosed initial thinking obeys stop reason in `/v1/responses`.
+#[test]
+fn responses_unclosed_thinking() {
+    let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
+    let post = |s: &Slot, b| send_json((s, &store), "POST", "/v1/responses", Some(b));
+    let rtok = |v: &Value| v["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
+    let stop = glm53v(&["Direct ", "answer."], None);
+    let req = json!({"model": "m", "input": "hi"});
+    let (st, w) = post(&stop, req.clone());
+    assert!(st == 200 && w["status"] == "completed" && rtok(&w) == Some(0));
+    assert_eq!(w["output"][0]["type"], "message");
+    assert_eq!(w["output"][0]["content"][0]["text"], "Direct answer.");
+    let xml = "<tool_call>save<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>";
+    let treq = json!({
+        "model": "m", "input": "hi",
+        "tools": [{"type": "function", "name": "save", "parameters": {"type": "object"}}],
+        "tool_choice": {"type": "function", "name": "save"}
+    });
+    let (tst, t) = post(&glm53v(&[xml], None), treq);
+    assert!(tst == 200 && t["output"][0]["type"] == "function_call" && rtok(&t) == Some(0));
+    assert!(t["output"][0]["name"] == "save" && t["output"][0]["arguments"] == r#"{"k":"v"}"#);
+    let (cst, inc) = post(&glm53v(&["Think ", "more"], Some(Finish::Length)), req);
+    assert!(cst == 200 && inc["status"] == "incomplete" && rtok(&inc) == Some(2));
+    assert_eq!(inc["output"][0]["type"], "reasoning");
+    assert_eq!(inc["output"][0]["content"][0]["text"], "Think more");
+    let sreq = json!({"model": "m", "input": "hi", "stream": true});
+    let (ss, sse) = send((&stop, &store), "POST", "/v1/responses", Some(sreq));
+    let evs = events(&sse);
+    let r = &evs
+        .iter()
+        .find(|v| v["type"] == "response.completed")
+        .unwrap()["response"];
+    assert!(ss == 200 && r["output"][0]["type"] == "reasoning");
+    assert_eq!(
+        (r["output"][0]["content"][0]["text"].as_str(), rtok(r)),
+        (Some("Direct answer."), Some(2))
+    );
 }

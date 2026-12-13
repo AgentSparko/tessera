@@ -147,12 +147,18 @@ fn done_item(reasoning: bool, text: &str) -> Value {
 }
 
 /// Builds final output items for a non-streamed response.
-fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
+fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Value>, Refusal> {
     let Some(parser) = &started.parser else {
         return Ok(vec![done_item(false, text)]);
     };
     let s = started;
-    let parsed = parser.parse_in(text, s.tools_on, s.thinking, s.content, false);
+    let parsed = parser.parse_in(
+        text,
+        s.tools_on,
+        s.thinking,
+        s.content,
+        finish == Finish::Stop,
+    );
     let limit = match s.parallel_tools {
         true => parsed.tool_calls.len(),
         false => 1.min(parsed.tool_calls.len()),
@@ -181,7 +187,7 @@ pub(super) fn whole(started: Started) -> Response {
     else {
         return refuse(500, STOPPED, None).into();
     };
-    let output = match output_items(s, &text) {
+    let output = match output_items(s, &text, finish) {
         Ok(o) => o,
         Err(e) => return e.into(),
     };
@@ -566,13 +572,6 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
                 return;
             }
             let (status, incomplete) = status_of(finish);
-            if finish == Finish::Stop
-                && stream
-                    .as_ref()
-                    .is_some_and(|s| s.unclosed_initial_thinking())
-            {
-                reasoning = 0;
-            }
             let usage = (tokens, reasoning.min(tokens), cached, spec.take());
             let body =
                 started
