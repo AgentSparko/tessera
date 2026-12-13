@@ -184,6 +184,25 @@ macro_rules! level {
             }
 
             #[target_feature(enable = $feature)]
+            pub unsafe fn fma_row(acc: &mut [f32], x: &[f32], w: &[f32]) {
+                let n = acc.len().min(x.len()).min(w.len());
+                let steps = n / L;
+                for i in 0..steps {
+                    let o = i * L;
+                    // SAFETY: `o + L <= n`.
+                    unsafe {
+                        let a = $load(acc.as_ptr().add(o));
+                        let xv = $load(x.as_ptr().add(o));
+                        let wv = $load(w.as_ptr().add(o));
+                        $store(acc.as_mut_ptr().add(o), $fma(xv, wv, a));
+                    }
+                }
+                for i in steps * L..n {
+                    acc[i] = x[i].mul_add(w[i], acc[i]);
+                }
+            }
+
+            #[target_feature(enable = $feature)]
             pub unsafe fn mix(out: &mut [f32], b: &[f32], keep: f32, p: f32) {
                 super::mix_in::<true>(out, b, keep, p)
             }
@@ -329,6 +348,161 @@ pub(crate) fn mix_at(level: Level, out: &mut [f32], b: &[f32], keep: f32, p: f32
     }
 }
 
+/// `acc[i] += x[i] * w[i]` at `level`.
+pub(crate) fn fma_row_at(level: Level, acc: &mut [f32], x: &[f32], w: &[f32]) {
+    let n = acc.len().min(x.len()).min(w.len());
+    #[cfg(target_arch = "aarch64")]
+    if level == Level::Neon {
+        use std::arch::aarch64::*;
+        let steps = n / 4;
+        // SAFETY: aarch64 has NEON and `o + 4 <= n`.
+        unsafe {
+            for i in 0..steps {
+                let o = i * 4;
+                let a = vld1q_f32(acc.as_ptr().add(o));
+                let xv = vld1q_f32(x.as_ptr().add(o));
+                let wv = vld1q_f32(w.as_ptr().add(o));
+                vst1q_f32(acc.as_mut_ptr().add(o), vfmaq_f32(a, xv, wv));
+            }
+        }
+        for i in steps * 4..n {
+            acc[i] = x[i].mul_add(w[i], acc[i]);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match level {
+        // SAFETY: `Level::all` found the features.
+        Level::Avx512 => return unsafe { avx512::fma_row(acc, x, w) },
+        Level::Avx2 => return unsafe { avx2::fma_row(acc, x, w) },
+        _ => {}
+    }
+    for i in 0..n {
+        acc[i] = x[i].mul_add(w[i], acc[i]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn silu_neon(out: &mut [f32], sigmoid_only: bool) {
+    use std::arch::aarch64::*;
+    let steps = out.len() / 4;
+    // SAFETY: aarch64 has NEON and `i * 4 + 4 <= out.len()`.
+    unsafe {
+        let (lo, hi) = (vdupq_n_f32(-88.0), vdupq_n_f32(88.0));
+        let log2e = vdupq_n_f32(std::f32::consts::LOG2_E);
+        let (ln2_hi, ln2_lo) = (vdupq_n_f32(0.693_145_75), vdupq_n_f32(1.428_606_8e-6));
+        let (one, c2, c3) = (
+            vdupq_n_f32(1.0),
+            vdupq_n_f32(0.5),
+            vdupq_n_f32(0.166_666_67),
+        );
+        let (c4, c5, c6) = (
+            vdupq_n_f32(0.041_666_668),
+            vdupq_n_f32(0.008_333_334),
+            vdupq_n_f32(0.001_388_888_9),
+        );
+        let bias = vdupq_n_s32(127);
+        for i in 0..steps {
+            let p = out.as_mut_ptr().add(i * 4);
+            let x = vld1q_f32(p);
+            let z = vmaxq_f32(vminq_f32(vnegq_f32(x), hi), lo);
+            let n = vrndnq_f32(vmulq_f32(z, log2e));
+            let f = vfmsq_f32(vfmsq_f32(z, n, ln2_hi), n, ln2_lo);
+            let mut q = vfmaq_f32(c5, c6, f);
+            q = vfmaq_f32(c4, q, f);
+            q = vfmaq_f32(c3, q, f);
+            q = vfmaq_f32(c2, q, f);
+            q = vfmaq_f32(one, q, f);
+            q = vfmaq_f32(one, q, f);
+            let exp_i = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n), bias));
+            let e = vmulq_f32(q, vreinterpretq_f32_s32(exp_i));
+            let denom = vaddq_f32(one, e);
+            let res = if sigmoid_only {
+                vdivq_f32(one, denom)
+            } else {
+                vdivq_f32(x, denom)
+            };
+            vst1q_f32(p, res);
+        }
+    }
+    for v in &mut out[steps * 4..] {
+        let e = (-*v).clamp(-88.0, 88.0).exp();
+        *v = if sigmoid_only { 1.0 } else { *v } / (1.0 + e);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_avx2(out: &mut [f32], sigmoid_only: bool) {
+    use std::arch::x86_64::*;
+    let steps = out.len() / 8;
+    // SAFETY: AVX2+FMA enabled and `i * 8 + 8 <= out.len()`.
+    unsafe {
+        let (lo, hi) = (_mm256_set1_ps(-88.0), _mm256_set1_ps(88.0));
+        let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let (ln2_hi, ln2_lo) = (_mm256_set1_ps(0.693_145_75), _mm256_set1_ps(1.428_606_8e-6));
+        let (one, c2, c3) = (
+            _mm256_set1_ps(1.0),
+            _mm256_set1_ps(0.5),
+            _mm256_set1_ps(0.166_666_67),
+        );
+        let (c4, c5, c6) = (
+            _mm256_set1_ps(0.041_666_668),
+            _mm256_set1_ps(0.008_333_334),
+            _mm256_set1_ps(0.001_388_888_9),
+        );
+        let zero = _mm256_setzero_ps();
+        let bias = _mm256_set1_epi32(127);
+        for i in 0..steps {
+            let p = out.as_mut_ptr().add(i * 8);
+            let x = _mm256_loadu_ps(p);
+            let z = _mm256_max_ps(_mm256_min_ps(_mm256_sub_ps(zero, x), hi), lo);
+            let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm256_mul_ps(z, log2e),
+            );
+            let f = _mm256_fnmadd_ps(n, ln2_lo, _mm256_fnmadd_ps(n, ln2_hi, z));
+            let mut q = _mm256_fmadd_ps(c6, f, c5);
+            q = _mm256_fmadd_ps(q, f, c4);
+            q = _mm256_fmadd_ps(q, f, c3);
+            q = _mm256_fmadd_ps(q, f, c2);
+            q = _mm256_fmadd_ps(q, f, one);
+            q = _mm256_fmadd_ps(q, f, one);
+            let exp_i = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(n), bias));
+            let e = _mm256_mul_ps(q, _mm256_castsi256_ps(exp_i));
+            let denom = _mm256_add_ps(one, e);
+            let res = if sigmoid_only {
+                _mm256_div_ps(one, denom)
+            } else {
+                _mm256_div_ps(x, denom)
+            };
+            _mm256_storeu_ps(p, res);
+        }
+    }
+    for v in &mut out[steps * 8..] {
+        let e = (-*v).clamp(-88.0, 88.0).exp();
+        *v = if sigmoid_only { 1.0 } else { *v } / (1.0 + e);
+    }
+}
+
+/// Vectorized SiLU or Sigmoid in place at `level`.
+pub(crate) fn silu_at(level: Level, out: &mut [f32], sigmoid_only: bool) {
+    #[cfg(target_arch = "aarch64")]
+    if level == Level::Neon {
+        // SAFETY: aarch64 always has NEON.
+        return unsafe { silu_neon(out, sigmoid_only) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(level, Level::Avx2 | Level::Avx512) {
+        // SAFETY: `Level::all` found AVX2+FMA.
+        return unsafe { silu_avx2(out, sigmoid_only) };
+    }
+    let _ = level;
+    for v in out {
+        let e = (-*v).exp();
+        *v = if sigmoid_only { 1.0 } else { *v } / (1.0 + e);
+    }
+}
+
 /// Rows of `x` by four of `w`, into lane 0.
 fn quad_base<const R: usize>(x: [&[f32]; R], w: [&[f32]; 4], acc: &mut Lanes) {
     // NEON holds four columns. The x86 baseline holds two.
@@ -425,6 +599,72 @@ unsafe fn pack(w: &[&[f32]], packed: &mut [f32]) {
             }
         }
     }
+}
+
+/// Packs `WIDE` weight rows into `[k][WIDE]` panel blocks.
+pub(crate) fn pack_panel_at(level: Level, w: &[&[f32]; WIDE], packed: &mut [f32]) -> bool {
+    let k = w[0].len();
+    #[cfg(target_arch = "aarch64")]
+    if level == Level::Neon {
+        for start in (0..k).step_by(PANEL) {
+            let end = (start + PANEL).min(k);
+            let ws: [&[f32]; WIDE] = std::array::from_fn(|i| &w[i][start..end]);
+            crate::neon::pack(&ws, &mut packed[start * WIDE..end * WIDE]);
+        }
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if level != Level::Base {
+        for start in (0..k).step_by(PANEL) {
+            let end = (start + PANEL).min(k);
+            let ws: Vec<&[f32]> = w.iter().map(|r| &r[start..end]).collect();
+            // SAFETY: `Level::all` found AVX2.
+            unsafe { pack(&ws, &mut packed[start * WIDE..end * WIDE]) };
+        }
+        return true;
+    }
+    let _ = (level, k, packed);
+    false
+}
+
+/// Runs pre-packed weight panels against `x` into `acc`.
+pub(crate) fn panel_packed_at(
+    level: Level,
+    x: &[&[f32]],
+    packed: &[f32],
+    acc: &mut [[f32; WIDE]],
+) -> bool {
+    let k = packed.len() / WIDE;
+    #[cfg(target_arch = "aarch64")]
+    if level == Level::Neon && !x.is_empty() {
+        let mut xs = Vec::with_capacity(x.len());
+        for start in (0..k).step_by(PANEL) {
+            let end = (start + PANEL).min(k);
+            xs.clear();
+            xs.extend(x.iter().map(|r| &r[start..end]));
+            crate::neon::panel(&xs, &packed[start * WIDE..end * WIDE], acc);
+        }
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if level != Level::Base && !x.is_empty() {
+        let mut xs = Vec::with_capacity(x.len());
+        for start in (0..k).step_by(PANEL) {
+            let end = (start + PANEL).min(k);
+            xs.clear();
+            xs.extend(x.iter().map(|r| &r[start..end]));
+            // SAFETY: `Level::all` found the features.
+            unsafe {
+                match level {
+                    Level::Avx512 => avx512::panel(&xs, &packed[start * WIDE..end * WIDE], acc),
+                    _ => avx2::panel(&xs, &packed[start * WIDE..end * WIDE], acc),
+                }
+            }
+        }
+        return true;
+    }
+    let _ = (level, x, k, acc);
+    false
 }
 
 /// Rows of `x` by those of `w`, if `level` packs.

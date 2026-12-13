@@ -6,7 +6,7 @@ use tessera_rocm_kernels as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Graph, Op, PathSeg, Row, Stage, TensorType};
+use tessera_graph::{Act, DType, Graph, Op, PathSeg, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F16_FORM, Load as Stored, Weight};
 use tessera_lower::{Device, Pins, Source, lower};
@@ -72,8 +72,21 @@ fn rocm_near_selection() {
             (1, 64, 0, 96, 7, "r64"),
             (8, 256, 6, 96, 7, "r64x128"),
             (8, 512, 6, 256, 7, "r128"),
+            (1, 25, 0, 16, 9, "r32"),
+            (1, 25, 0, 3, 9, "r32"),
         ] {
-            let g = near_graph(batch, pixels, pre, width, taps, true);
+            let mut g = near_graph(batch, pixels, pre, width, taps, true);
+            if width <= 16 {
+                let out = g.entries[0].outputs.last().unwrap().node;
+                let ty = g.nodes[out.0 as usize].ty.clone();
+                let act = push_node(
+                    &mut g,
+                    Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                    vec![out],
+                    ty,
+                );
+                g.entries[0].outputs.last_mut().unwrap().node = act;
+            }
             let plan = lower(&g, 0, &[(Rows, batch)], &dev).unwrap();
             let step = plan
                 .steps

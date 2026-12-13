@@ -191,6 +191,45 @@ impl<F: Elems> BufMut<F> {
         device()
     }
 
+    /// Blocked near or dense conv with fused epilogue.
+    #[allow(clippy::too_many_arguments, reason = "buffers and conv dimensions")]
+    pub fn near_dots<G: Elems, H: Elems>(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: Buf<G>,
+        _: Buf<U32>,
+        _: Buf<H>,
+        _: Buf<F32>,
+        _: Buf<F32>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+        device()
+    }
+
+    /// SIMD depthwise conv with optional bias and SiLU.
+    #[allow(clippy::too_many_arguments, reason = "buffers and dwconv dimensions")]
+    pub fn dw_conv<G: Elems, H: Elems>(
+        &mut self,
+        _: Buf<G>,
+        _: Buf<U32>,
+        _: Buf<H>,
+        _: Buf<F32>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) {
+        device()
+    }
+
     /// `n` elements from `at` become `self * keep + p * b`.
     pub fn mix<G: Elems>(&mut self, _: u64, _: f32, _: f32, _: Buf<G>, _: u64, _: u32) {
         device()

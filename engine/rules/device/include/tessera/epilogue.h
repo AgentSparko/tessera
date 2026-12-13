@@ -34,7 +34,8 @@ TESSERA_FN bool per_out(u32 code) {
 
 // Whether the operand holds one value per column.
 TESSERA_FN bool per_col(u32 code) {
-    return code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU;
+    return code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU ||
+           code == EPI_BIAS_SILU;
 }
 
 // Applies `code` to `v`. EPI_BIAS_ADD callers add the bias.
@@ -45,6 +46,7 @@ TESSERA_FN float apply(float v, u32 code, float o) {
     if (code == EPI_SILU) return silu(v);
     if (code == EPI_GELU_TANH) return gelu_tanh(v + o);
     if (code == EPI_GELU) return gelu(v + o);
+    if (code == EPI_BIAS_SILU) return silu(v + o);
     if (code == EPI_SIGMOID_MUL) return ::tessera::prim::fast_sigmoid(v) * o;
     if (code == EPI_SIGMOID) return ::tessera::prim::fast_sigmoid(v);
     if (code == EPI_TANH_MUL) return ::tessera::prim::fast_tanh(v) * o;

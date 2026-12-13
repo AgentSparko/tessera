@@ -700,6 +700,124 @@ f_fn float f_e4m3(u32 w, u32 l) {{
                 },
                 count: |c, _| c.tally(Ops { stores: 256.0, ..float(512.0) }, false),
             }
+            /// `o.near_dots(..)`: blocked near or dense conv with epilogue.
+            NearDots = method near_dots(self, u32, u32, Buf, Buf, Buf, Buf, Buf, u32, u32, u32, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_near_dots(o, a, b, x, i, w, bi, r, r0, nr, p, ip, ci, tf) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_near_dots", args),
+                wgsl: None,
+                host: |g, args, mask| {
+                    let b = [0, 3, 4, 5, 6, 7].map(|i| match &args[i] {
+                        Expr::Var(name) => g.arg(name),
+                        _ => panic!("near_dots names its buffers"),
+                    });
+                    let [out, x, ids, w, bias, resid] = b;
+                    let v: Vec<Vec<Val>> = [1, 2, 8, 9, 10, 11, 12, 13]
+                        .iter()
+                        .map(|i| g.eval(&args[*i], mask))
+                        .collect();
+                    for t in (0..g.threads).filter(|t| mask[*t]) {
+                        let (cc, n) = (u64::from(v[0][t].u()), u64::from(v[1][t].u()));
+                        let (col, cols) = (cc >> 6, cc & 63);
+                        let (row0, rows) = (u64::from(v[2][t].u()), u64::from(v[3][t].u()));
+                        let (pixels, in_p, cin) =
+                            (u64::from(v[4][t].u()), u64::from(v[5][t].u()), u64::from(v[6][t].u()));
+                        let (tf, flags) = (u64::from(v[7][t].u()), v[7][t].u() & 15);
+                        let taps = tf >> 4;
+                        let k = if taps > 0 { taps * cin } else { cin };
+                        for r in 0..rows {
+                            let gr = row0 + r;
+                            for c in 0..cols {
+                                let gc = col + c;
+                                let mut s = 0.0f32;
+                                if taps == 0 {
+                                    for i in 0..k {
+                                        s += g.load(&x, gr * k + i).f() * g.load(&w, gc * k + i).f();
+                                    }
+                                } else {
+                                    let (bt, px) = (gr / pixels, gr % pixels);
+                                    for tp in 0..taps {
+                                        let id = u64::from(g.load(&ids, px * taps + tp).u());
+                                        if id < in_p {
+                                            let xb = (bt * in_p + id) * cin;
+                                            let wb = gc * k + tp * cin;
+                                            for ci in 0..cin {
+                                                s += g.load(&x, xb + ci).f() * g.load(&w, wb + ci).f();
+                                            }
+                                        }
+                                    }
+                                }
+                                if (flags & 1) != 0 {
+                                    s += g.load(&bias, gc).f();
+                                }
+                                if (flags & 4) != 0 && (flags & 8) == 0 {
+                                    s += g.load(&resid, gr * n + gc).f();
+                                }
+                                if (flags & 2) != 0 {
+                                    s = s / (1.0 + (-s).exp());
+                                }
+                                if (flags & 4) != 0 && (flags & 8) != 0 {
+                                    s += g.load(&resid, gr * n + gc).f();
+                                }
+                                g.store(&out, gr * n + gc, Val::F(s));
+                            }
+                        }
+                    }
+                    vec![Val::B(false); g.threads]
+                },
+                count: |c, _| c.tally(Ops { stores: 256.0, ..float(512.0) }, false),
+            }
+            /// `o.dw_conv(..)`: SIMD depthwise conv with optional bias and SiLU.
+            DwConv = method dw_conv(self, Buf, Buf, Buf, Buf, u32, u32, u32, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_dw_conv(o, x, i, w, bi, r0, nr, p, ip, ch, tf) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_dw_conv", args),
+                wgsl: None,
+                host: |g, args, mask| {
+                    let b = [0, 1, 2, 3, 4].map(|i| match &args[i] {
+                        Expr::Var(name) => g.arg(name),
+                        _ => panic!("dw_conv names its buffers"),
+                    });
+                    let [out, x, ids, w, bias] = b;
+                    let v: Vec<Vec<Val>> = [5, 6, 7, 8, 9, 10]
+                        .iter()
+                        .map(|i| g.eval(&args[*i], mask))
+                        .collect();
+                    for t in (0..g.threads).filter(|t| mask[*t]) {
+                        let (row0, rows) = (u64::from(v[0][t].u()), u64::from(v[1][t].u()));
+                        let (pixels, in_p, ch) =
+                            (u64::from(v[2][t].u()), u64::from(v[3][t].u()), u64::from(v[4][t].u()));
+                        let (taps, flags) = (u64::from(v[5][t].u()) >> 4, v[5][t].u() & 15);
+                        for r in 0..rows {
+                            let gr = row0 + r;
+                            let (bt, px) = (gr / pixels, gr % pixels);
+                            for ci in 0..ch {
+                                let mut s = 0.0f32;
+                                for tp in 0..taps {
+                                    let id = u64::from(g.load(&ids, px * taps + tp).u());
+                                    if id < in_p {
+                                        let xv = g.load(&x, (bt * in_p + id) * ch + ci).f();
+                                        s += xv * g.load(&w, tp * ch + ci).f();
+                                    }
+                                }
+                                if (flags & 1) != 0 {
+                                    s += g.load(&bias, ci).f();
+                                }
+                                if (flags & 2) != 0 {
+                                    s = s / (1.0 + (-s).exp());
+                                }
+                                g.store(&out, gr * ch + ci, Val::F(s));
+                            }
+                        }
+                    }
+                    vec![Val::B(false); g.threads]
+                },
+                count: |c, _| c.tally(Ops { stores: 64.0, ..float(128.0) }, false),
+            }
             /// `w.e2m1(low)`: 4 bits read as an e2m1.
             E2M1 = method e2m1(self, u32) -> f32 {
                 device: spelled(

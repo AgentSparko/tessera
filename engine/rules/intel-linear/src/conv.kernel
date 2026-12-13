@@ -1,5 +1,6 @@
 // Intel Xe2 SIMD16 causal conv1d kernels with fused epilogues.
 
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 #define ICV_BR 16u
@@ -345,3 +346,82 @@ kernel void NAME( \
 
 DEFINE_CONV_KERNEL(intel_conv_t4_d1, 1u, 3u)
 DEFINE_CONV_KERNEL(intel_conv_t4_d3, 3u, 9u)
+
+static inline float dw_read(global const uchar *p, ulong idx, uint fmt) {
+    if (fmt == 1u) {
+        return as_float((uint)((global const ushort *)p)[idx] << 16u);
+    }
+    if (fmt == 2u) {
+        return (float)as_half(((global const ushort *)p)[idx]);
+    }
+    return ((global const float *)p)[idx];
+}
+
+static inline void dw_write(global uchar *p, ulong idx, uint fmt, float v) {
+    if (fmt == 1u) {
+        uint b = as_uint(v);
+        ((global ushort *)p)[idx] = (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+    } else if (fmt == 2u) {
+        ((global ushort *)p)[idx] = as_ushort((half)v);
+    } else {
+        ((global float *)p)[idx] = v;
+    }
+}
+
+// Coalesced depthwise 2D conv with optional bias and SiLU.
+kernel void intel_dwconv(
+    global const uchar *x,
+    global const uint *ids,
+    global const uchar *w,
+    global const uchar *bias,
+    global uchar *out,
+    uint total,
+    uint pixels,
+    uint in_pixels,
+    uint channels,
+    uint taps,
+    uint flags)
+{
+    uint idx = (uint)get_global_id(0);
+    if (idx >= total) {
+        return;
+    }
+    uint xf = flags & 3u;
+    uint wf = (flags >> 2u) & 3u;
+    uint bf = (flags >> 4u) & 3u;
+    uint yf = (flags >> 6u) & 3u;
+    uint row = idx / channels;
+    uint c = idx - row * channels;
+    uint b = row / pixels;
+    uint p = row - b * pixels;
+    ulong x_base = (ulong)b * (ulong)in_pixels * (ulong)channels + (ulong)c;
+    global const uint *id_row = ids + (ulong)p * (ulong)taps;
+    float acc = 0.0f;
+    if (taps == 9u) {
+        _Pragma("unroll")
+        for (uint t = 0u; t < 9u; t++) {
+            uint src_p = id_row[t];
+            if (src_p < in_pixels) {
+                float xv = dw_read(x, x_base + (ulong)src_p * (ulong)channels, xf);
+                float wv = dw_read(w, (ulong)t * (ulong)channels + (ulong)c, wf);
+                acc = fma(xv, wv, acc);
+            }
+        }
+    } else {
+        for (uint t = 0u; t < taps; t++) {
+            uint src_p = id_row[t];
+            if (src_p < in_pixels) {
+                float xv = dw_read(x, x_base + (ulong)src_p * (ulong)channels, xf);
+                float wv = dw_read(w, (ulong)t * (ulong)channels + (ulong)c, wf);
+                acc = fma(xv, wv, acc);
+            }
+        }
+    }
+    if ((flags & 256u) != 0u) {
+        acc += dw_read(bias, (ulong)c, bf);
+    }
+    if ((flags & 512u) != 0u) {
+        acc = acc / (1.0f + exp(-acc));
+    }
+    dw_write(out, (ulong)idx, yf, acc);
+}

@@ -271,18 +271,24 @@ enum NearWKind : uint {
     NEAR_W_BF16 = 2u,
 };
 
-// Epilogue codes: 0=none, 1=add, 2=bias_f32, 3=bias_f32+add, 4=bias_bf16, 5=bias_bf16+add.
-static inline float near_bias_elem(device const uchar* bp, uint idx, bool is_bf16) {
-    if (is_bf16) {
-        ushort u = reinterpret_cast<device const ushort*>(bp)[idx];
-        return as_type<float>(uint(u) << 16u);
+static inline float near_silu(float v) {
+    return v / (1.0f + exp(clamp(-v, -80.0f, 80.0f)));
+}
+
+static inline float4 near_load_x4(device const uchar* base, ulong idx, uint x_fmt) {
+    return nb_load4_f32(base, idx, x_fmt);
+}
+
+static inline half4 near_load_xh4(device const uchar* base, ulong idx, uint x_fmt) {
+    if (x_fmt == 2u) {
+        return half4(*reinterpret_cast<device const packed_half4*>(base + idx * 2ul));
     }
-    return reinterpret_cast<device const float*>(bp)[idx];
+    return half4(nb_load4_f32(base, idx, x_fmt));
 }
 
 template <uint BM, uint BN, uint TM, uint TN>
 static inline void near_epilogue(
-    device float* out,
+    device uchar* out,
     device const uchar* other,
     device const uchar* bias2,
     uint m,
@@ -296,14 +302,17 @@ static inline void near_epilogue(
     thread simdgroup_float8x8 (&acc)[TM][TN],
     threadgroup float* scratch
 ) {
-    if (mode == 0u && row0 + BM <= m && col0 + BN <= n) {
+    uint epi_bits = mode & 15u;
+    uint y_fmt = (mode >> 8u) & 3u;
+    if (epi_bits == 0u && y_fmt == 0u && row0 + BM <= m && col0 + BN <= n) {
+        device float* out_f = reinterpret_cast<device float*>(out);
         #pragma unroll
         for (uint i = 0u; i < TM; ++i)
             #pragma unroll
             for (uint j = 0u; j < TN; ++j)
                 simdgroup_store(
                     acc[i][j],
-                    out + ulong(row0 + wm + i * 8u) * ulong(n) + ulong(col0 + wn + j * 8u),
+                    out_f + ulong(row0 + wm + i * 8u) * ulong(n) + ulong(col0 + wn + j * 8u),
                     n
                 );
         return;
@@ -325,18 +334,20 @@ static inline void near_epilogue(
 
     uint er = lid >> 5u;
     uint ec = lid & 31u;
-    bool has_bias = (mode >= 2u);
-    bool has_add = (mode == 1u || mode == 3u || mode == 5u);
-    bool bias_bf16 = (mode >= 4u);
-    device const uchar* bp = (mode == 2u || mode == 4u) ? other : bias2;
-    device const float* addp = reinterpret_cast<device const float*>(other);
+    bool has_bias = (mode & 1u) != 0u;
+    bool has_add = (mode & 2u) != 0u;
+    bool has_silu = (mode & 4u) != 0u;
+    bool add_after = (mode & 8u) != 0u;
+    uint b_fmt = (mode >> 4u) & 3u;
+    uint add_fmt = (mode >> 10u) & 3u;
+    device const uchar* bp = has_add ? bias2 : other;
 
     float bv[C_STEPS];
     if (has_bias) {
         #pragma unroll
         for (uint cs = 0u; cs < C_STEPS; ++cs) {
             uint gc = col0 + cs * 32u + ec;
-            bv[cs] = (gc < n) ? near_bias_elem(bp, gc, bias_bf16) : 0.0f;
+            bv[cs] = (gc < n) ? nb_load_f32(bp, ulong(gc), b_fmt) : 0.0f;
         }
     }
 
@@ -352,8 +363,10 @@ static inline void near_epilogue(
             if (gc < n) {
                 float v = scratch[r * E_STRIDE + c_loc];
                 if (has_bias) v += bv[cs];
-                if (has_add) v += addp[r_off + ulong(gc)];
-                out[r_off + ulong(gc)] = v;
+                if (has_add && !add_after) v += nb_load_f32(other, r_off + ulong(gc), add_fmt);
+                if (has_silu) v = near_silu(v);
+                if (has_add && add_after) v += nb_load_f32(other, r_off + ulong(gc), add_fmt);
+                nb_store_f32(out, r_off + ulong(gc), v, y_fmt);
             }
         }
     }
@@ -372,16 +385,62 @@ static inline uint2 near_tile_rc(uint tg, uint m, uint n, uint bm, uint bn, uint
     );
 }
 
+template <uint WKIND, uint TM, uint TN, typename S, typename M>
+static inline void near_mma_slice(
+    threadgroup S* a_s,
+    threadgroup S* b_s,
+    uint wm,
+    uint wn,
+    thread simdgroup_float8x8 (&acc)[TM][TN]
+) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint kk = 0u; kk < NEAR_BK; kk += 8u) {
+        if constexpr (TM >= TN) {
+            M tb[TN];
+            #pragma unroll
+            for (uint j = 0u; j < TN; ++j)
+                simdgroup_load(
+                    tb[j], b_s + (wn + j * 8u) * NEAR_STRIDE + kk, NEAR_STRIDE, ulong2(0, 0), true
+                );
+            #pragma unroll
+            for (uint i = 0u; i < TM; ++i) {
+                M ta;
+                simdgroup_load(ta, a_s + (wm + i * 8u) * NEAR_STRIDE + kk, NEAR_STRIDE);
+                #pragma unroll
+                for (uint j = 0u; j < TN; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], ta, tb[j], acc[i][j]);
+            }
+        } else {
+            M ta[TM];
+            #pragma unroll
+            for (uint i = 0u; i < TM; ++i)
+                simdgroup_load(ta[i], a_s + (wm + i * 8u) * NEAR_STRIDE + kk, NEAR_STRIDE);
+            #pragma unroll
+            for (uint j = 0u; j < TN; ++j) {
+                M tb;
+                simdgroup_load(
+                    tb, b_s + (wn + j * 8u) * NEAR_STRIDE + kk, NEAR_STRIDE, ulong2(0, 0), true
+                );
+                #pragma unroll
+                for (uint i = 0u; i < TM; ++i)
+                    simdgroup_multiply_accumulate(acc[i][j], ta[i], tb, acc[i][j]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // 4-simdgroup implicit-GEMM near convolution for F16, F32, BF16 weights.
 template <uint WKIND, uint BM, uint BN, typename S, typename M>
 static inline void near_body(
-    device const float* x,
+    device const uchar* x,
     device const uchar* w_raw,
     device const uint* ids,
-    device const float* pre,
+    device const uchar* pre,
     device const uchar* other,
     device const uchar* bias2,
-    device float* out,
+    device uchar* out,
     uint m,
     uint n,
     uint k,
@@ -402,6 +461,7 @@ static inline void near_body(
     constexpr uint A_ITERS = BM / NEAR_ROW_STEP;
     constexpr uint B_ITERS = BN / NEAR_ROW_STEP;
     constexpr uint WBITS = (WKIND == NEAR_W_F32) ? 32u : 16u;
+    constexpr uint WFMT = (WKIND == NEAR_W_F16) ? 2u : ((WKIND == NEAR_W_F32) ? 0u : 1u);
 
     uint2 rc = near_tile_rc(tg, m, n, BM, BN, WBITS);
     uint row0 = rc.x, col0 = rc.y;
@@ -410,6 +470,7 @@ static inline void near_body(
     uint simd = lid >> 5u;
     uint wm = (simd >> 1u) * (TM * 8u);
     uint wn = (simd & 1u) * (TN * 8u);
+    uint x_fmt = (mode >> 6u) & 3u;
 
     simdgroup_float8x8 acc[TM][TN];
     #pragma unroll
@@ -421,121 +482,154 @@ static inline void near_body(
     uint r0 = lid >> 3u, c = (lid & 7u) << 2u;
     uint body_pixels = in_pixels - pre_pixels;
 
-    for (uint tap = 0u; tap < taps; ++tap) {
-        device const float* x_p[A_ITERS];
-        #pragma unroll
-        for (uint ai = 0u; ai < A_ITERS; ++ai) {
-            uint row = row0 + r0 + ai * NEAR_ROW_STEP;
-            uint b = row / pixels, px = row - b * pixels;
-            uint id = (row < m) ? ids[ulong(px) * ulong(taps) + ulong(tap)] : in_pixels;
-            if (id < in_pixels) {
-                x_p[ai] = (id < pre_pixels)
-                    ? (pre + ulong(b * pre_pixels + id) * ulong(cin) + ulong(c))
-                    : (x + ulong(b * body_pixels + (id - pre_pixels)) * ulong(cin) + ulong(c));
-            } else {
-                x_p[ai] = nullptr;
-            }
-        }
-        ulong t_off = ulong(tap) * ulong(cin) + ulong(c);
-        device const half* w16_p[B_ITERS];
-        if constexpr (WKIND == NEAR_W_F16) {
-            device const half* w16 = reinterpret_cast<device const half*>(w_raw);
+    if ((cin & 31u) == 0u) {
+        for (uint tap = 0u; tap < taps; ++tap) {
+            device const uchar* x_base[A_ITERS];
+            ulong x_off[A_ITERS];
             #pragma unroll
-            for (uint bi = 0u; bi < B_ITERS; ++bi) {
-                uint gc = col0 + r0 + bi * NEAR_ROW_STEP;
-                w16_p[bi] = (gc < n) ? (w16 + ulong(gc) * ulong(k) + t_off) : nullptr;
+            for (uint ai = 0u; ai < A_ITERS; ++ai) {
+                uint row = row0 + r0 + ai * NEAR_ROW_STEP;
+                uint b = row / pixels, px = row - b * pixels;
+                uint id = (row < m) ? ids[ulong(px) * ulong(taps) + ulong(tap)] : in_pixels;
+                if (id < in_pixels) {
+                    if (id < pre_pixels) {
+                        x_base[ai] = pre;
+                        x_off[ai] = ulong(b * pre_pixels + id) * ulong(cin) + ulong(c);
+                    } else {
+                        x_base[ai] = x;
+                        x_off[ai] = ulong(b * body_pixels + (id - pre_pixels)) * ulong(cin) + ulong(c);
+                    }
+                } else {
+                    x_base[ai] = nullptr;
+                    x_off[ai] = 0ul;
+                }
+            }
+            ulong t_off = ulong(tap) * ulong(cin) + ulong(c);
+
+            for (uint c0 = 0u; c0 < cin; c0 += NEAR_BK) {
+                #pragma unroll
+                for (uint ai = 0u; ai < A_ITERS; ++ai) {
+                    uint dst = (r0 + ai * NEAR_ROW_STEP) * NEAR_STRIDE + c;
+                    if constexpr (WKIND == NEAR_W_F16) {
+                        half4 v = (x_base[ai] != nullptr)
+                            ? near_load_xh4(x_base[ai], x_off[ai] + ulong(c0), x_fmt)
+                            : half4(0.0h);
+                        *reinterpret_cast<threadgroup half4*>(a_s + dst) = v;
+                    } else {
+                        float4 v = (x_base[ai] != nullptr)
+                            ? near_load_x4(x_base[ai], x_off[ai] + ulong(c0), x_fmt)
+                            : float4(0.0f);
+                        *reinterpret_cast<threadgroup float4*>(a_s + dst) = v;
+                    }
+                }
+                #pragma unroll
+                for (uint bi = 0u; bi < B_ITERS; ++bi) {
+                    uint dst = (r0 + bi * NEAR_ROW_STEP) * NEAR_STRIDE + c;
+                    uint gc = col0 + r0 + bi * NEAR_ROW_STEP;
+                    if constexpr (WKIND == NEAR_W_F16) {
+                        half4 v = (gc < n)
+                            ? half4(*reinterpret_cast<device const packed_half4*>(
+                                w_raw + (ulong(gc) * ulong(k) + t_off + ulong(c0)) * 2ul
+                              ))
+                            : half4(0.0h);
+                        *reinterpret_cast<threadgroup half4*>(b_s + dst) = v;
+                    } else {
+                        float4 v = (gc < n)
+                            ? nb_load4_f32(w_raw, ulong(gc) * ulong(k) + t_off + ulong(c0), WFMT)
+                            : float4(0.0f);
+                        *reinterpret_cast<threadgroup float4*>(b_s + dst) = v;
+                    }
+                }
+                near_mma_slice<WKIND, TM, TN, S, M>(a_s, b_s, wm, wn, acc);
             }
         }
-
-        for (uint c0 = 0u; c0 < cin; c0 += NEAR_BK) {
+    } else {
+        bool cin4 = (cin & 3u) == 0u;
+        bool k4 = (k & 3u) == 0u;
+        for (uint k0 = 0u; k0 < k; k0 += NEAR_BK) {
+            uint kk0 = k0 + c;
             #pragma unroll
             for (uint ai = 0u; ai < A_ITERS; ++ai) {
                 uint dst = (r0 + ai * NEAR_ROW_STEP) * NEAR_STRIDE + c;
-                if constexpr (WKIND == NEAR_W_F16) {
-                    half4 v = (x_p[ai] != nullptr)
-                        ? half4(*reinterpret_cast<device const float4*>(x_p[ai] + ulong(c0)))
-                        : half4(0.0h);
-                    *reinterpret_cast<threadgroup half4*>(a_s + dst) = v;
+                uint row = row0 + r0 + ai * NEAR_ROW_STEP;
+                if (row < m && kk0 < k) {
+                    uint b = row / pixels, px = row - b * pixels;
+                    if (cin4) {
+                        uint tap = kk0 / cin, coff = kk0 - tap * cin;
+                        uint id = ids[ulong(px) * ulong(taps) + ulong(tap)];
+                        if (id < in_pixels) {
+                            device const uchar* base = (id < pre_pixels) ? pre : x;
+                            ulong idx = (id < pre_pixels)
+                                ? (ulong(b * pre_pixels + id) * ulong(cin) + ulong(coff))
+                                : (ulong(b * body_pixels + (id - pre_pixels)) * ulong(cin) + ulong(coff));
+                            if constexpr (WKIND == NEAR_W_F16) {
+                                *reinterpret_cast<threadgroup half4*>(a_s + dst) = near_load_xh4(base, idx, x_fmt);
+                            } else {
+                                *reinterpret_cast<threadgroup float4*>(a_s + dst) = near_load_x4(base, idx, x_fmt);
+                            }
+                        } else {
+                            if constexpr (WKIND == NEAR_W_F16) {
+                                *reinterpret_cast<threadgroup half4*>(a_s + dst) = half4(0.0h);
+                            } else {
+                                *reinterpret_cast<threadgroup float4*>(a_s + dst) = float4(0.0f);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j) {
+                            uint kk = kk0 + j;
+                            float val = 0.0f;
+                            if (kk < k) {
+                                uint tap = kk / cin, ch = kk - tap * cin;
+                                uint id = ids[ulong(px) * ulong(taps) + ulong(tap)];
+                                if (id < in_pixels) {
+                                    device const uchar* base = (id < pre_pixels) ? pre : x;
+                                    ulong idx = (id < pre_pixels)
+                                        ? (ulong(b * pre_pixels + id) * ulong(cin) + ulong(ch))
+                                        : (ulong(b * body_pixels + (id - pre_pixels)) * ulong(cin) + ulong(ch));
+                                    val = nb_load_f32(base, idx, x_fmt);
+                                }
+                            }
+                            a_s[dst + j] = S(val);
+                        }
+                    }
                 } else {
-                    float4 v = (x_p[ai] != nullptr)
-                        ? *reinterpret_cast<device const float4*>(x_p[ai] + ulong(c0))
-                        : float4(0.0f);
-                    *reinterpret_cast<threadgroup float4*>(a_s + dst) = v;
+                    if constexpr (WKIND == NEAR_W_F16) {
+                        *reinterpret_cast<threadgroup half4*>(a_s + dst) = half4(0.0h);
+                    } else {
+                        *reinterpret_cast<threadgroup float4*>(a_s + dst) = float4(0.0f);
+                    }
                 }
             }
             #pragma unroll
             for (uint bi = 0u; bi < B_ITERS; ++bi) {
                 uint dst = (r0 + bi * NEAR_ROW_STEP) * NEAR_STRIDE + c;
-                if constexpr (WKIND == NEAR_W_F16) {
-                    half4 v = (w16_p[bi] != nullptr)
-                        ? *reinterpret_cast<device const half4*>(w16_p[bi] + ulong(c0))
-                        : half4(0.0h);
-                    *reinterpret_cast<threadgroup half4*>(b_s + dst) = v;
-                } else {
-                    uint gc = col0 + r0 + bi * NEAR_ROW_STEP;
-                    float4 v = float4(0.0f);
-                    if (gc < n) {
-                        ulong idx = ulong(gc) * ulong(k) + t_off + ulong(c0);
-                        if constexpr (WKIND == NEAR_W_F32) {
-                            v = *reinterpret_cast<device const float4*>(
-                                reinterpret_cast<device const float*>(w_raw) + idx
-                            );
+                uint gc = col0 + r0 + bi * NEAR_ROW_STEP;
+                if (gc < n && kk0 < k) {
+                    ulong w_base = ulong(gc) * ulong(k) + ulong(kk0);
+                    if (k4) {
+                        if constexpr (WKIND == NEAR_W_F16) {
+                            *reinterpret_cast<threadgroup half4*>(b_s + dst) =
+                                half4(*reinterpret_cast<device const packed_half4*>(w_raw + w_base * 2ul));
                         } else {
-                            ushort4 u = *reinterpret_cast<device const ushort4*>(
-                                reinterpret_cast<device const ushort*>(w_raw) + idx
-                            );
-                            v = as_type<float4>(uint4(u) << 16u);
+                            *reinterpret_cast<threadgroup float4*>(b_s + dst) = nb_load4_f32(w_raw, w_base, WFMT);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j) {
+                            float val = (kk0 + j < k) ? nb_load_f32(w_raw, w_base + ulong(j), WFMT) : 0.0f;
+                            b_s[dst + j] = S(val);
                         }
                     }
-                    *reinterpret_cast<threadgroup float4*>(b_s + dst) = v;
-                }
-            }
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            #pragma unroll
-            for (uint kk = 0u; kk < NEAR_BK; kk += 8u) {
-                if constexpr (TM >= TN) {
-                    M tb[TN];
-                    #pragma unroll
-                    for (uint j = 0u; j < TN; ++j)
-                        simdgroup_load(
-                            tb[j],
-                            b_s + (wn + j * 8u) * NEAR_STRIDE + kk,
-                            NEAR_STRIDE,
-                            ulong2(0, 0),
-                            true
-                        );
-                    #pragma unroll
-                    for (uint i = 0u; i < TM; ++i) {
-                        M ta;
-                        simdgroup_load(ta, a_s + (wm + i * 8u) * NEAR_STRIDE + kk, NEAR_STRIDE);
-                        #pragma unroll
-                        for (uint j = 0u; j < TN; ++j)
-                            simdgroup_multiply_accumulate(acc[i][j], ta, tb[j], acc[i][j]);
-                    }
                 } else {
-                    M ta[TM];
-                    #pragma unroll
-                    for (uint i = 0u; i < TM; ++i)
-                        simdgroup_load(ta[i], a_s + (wm + i * 8u) * NEAR_STRIDE + kk, NEAR_STRIDE);
-                    #pragma unroll
-                    for (uint j = 0u; j < TN; ++j) {
-                        M tb;
-                        simdgroup_load(
-                            tb,
-                            b_s + (wn + j * 8u) * NEAR_STRIDE + kk,
-                            NEAR_STRIDE,
-                            ulong2(0, 0),
-                            true
-                        );
-                        #pragma unroll
-                        for (uint i = 0u; i < TM; ++i)
-                            simdgroup_multiply_accumulate(acc[i][j], ta[i], tb, acc[i][j]);
+                    if constexpr (WKIND == NEAR_W_F16) {
+                        *reinterpret_cast<threadgroup half4*>(b_s + dst) = half4(0.0h);
+                    } else {
+                        *reinterpret_cast<threadgroup float4*>(b_s + dst) = float4(0.0f);
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            near_mma_slice<WKIND, TM, TN, S, M>(a_s, b_s, wm, wn, acc);
         }
     }
 
@@ -545,13 +639,13 @@ static inline void near_body(
 }
 
 #define NEAR_ARGS \
-    device const float* x [[buffer(0)]], \
+    device const uchar* x [[buffer(0)]], \
     device const uchar* w [[buffer(1)]], \
     device const uint* ids [[buffer(2)]], \
-    device const float* pre [[buffer(3)]], \
+    device const uchar* pre [[buffer(3)]], \
     device const uchar* other [[buffer(4)]], \
     device const uchar* bias2 [[buffer(5)]], \
-    device float* out [[buffer(6)]], \
+    device uchar* out [[buffer(6)]], \
     constant uint& m [[buffer(7)]], \
     constant uint& n [[buffer(8)]], \
     constant uint& k [[buffer(9)]], \

@@ -216,6 +216,188 @@ tiles! {
     dots_fp8 = &Fp8;
 }
 
+macro_rules! near_tiles {
+    ($($name:ident = $form:expr;)*) => {$(
+        #[allow(clippy::too_many_arguments, reason = "six buffers and near conv dims")]
+        pub unsafe extern "C" fn $name(
+            out: *mut u8,
+            out_len: usize,
+            out_skip: usize,
+            x: *const u8,
+            x_len: usize,
+            x_skip: usize,
+            ids: *const u8,
+            ids_len: usize,
+            ids_skip: usize,
+            w: *const u8,
+            w_len: usize,
+            w_skip: usize,
+            bias: *const u8,
+            bias_len: usize,
+            bias_skip: usize,
+            resid: *const u8,
+            resid_len: usize,
+            resid_skip: usize,
+            col_cols: usize,
+            n: usize,
+            row0: usize,
+            rows: usize,
+            pixels: usize,
+            in_pixels: usize,
+            cin: usize,
+            taps_flags: usize,
+        ) {
+            let (col, cols) = (col_cols >> 6, (col_cols & 63).min(lockstep::BLOCK));
+            let (taps, flags) = (taps_flags >> 4, (taps_flags & 15) as u32);
+            let k = if taps > 0 { taps * cin } else { cin };
+            if rows == 0 || cols == 0 {
+                return;
+            }
+            let out_end = (out_skip + (row0 + rows - 1) * n + col + cols) * 4;
+            let x_end = if taps == 0 {
+                (x_skip + (row0 + rows) * k) * 4
+            } else {
+                let batches = (row0 + rows - 1) / pixels + 1;
+                (x_skip + batches * in_pixels * cin) * 4
+            };
+            let ids_end = if taps > 0 { (ids_skip + pixels * taps) * 4 } else { 0 };
+            let w_end = $form.bytes(w_skip + (col + cols) * k);
+            let bias_end = if (flags & 1) != 0 { (bias_skip + col + cols) * 4 } else { 0 };
+            let resid_end = if (flags & 4) != 0 {
+                (resid_skip + (row0 + rows - 1) * n + col + cols) * 4
+            } else {
+                0
+            };
+            let (Some(_), Some(x), Some(ids), Some(w), Some(bias), Some(resid)) = (
+                unsafe { within(out, out_len, out_end) },
+                unsafe { within(x, x_len, x_end) },
+                unsafe { within(ids, ids_len, ids_end) },
+                unsafe { within(w, w_len, w_end) },
+                unsafe { within(bias, bias_len, bias_end) },
+                unsafe { within(resid, resid_len, resid_end) },
+            ) else {
+                return;
+            };
+            // SAFETY: checked above.
+            let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+            let bufs = tessera_host::conv::NearBufs {
+                out,
+                out_skip,
+                x,
+                x_skip,
+                ids,
+                ids_skip,
+                w,
+                w_skip,
+                bias,
+                bias_skip,
+                resid,
+                resid_skip,
+            };
+            let a = tessera_host::conv::NearArgs {
+                col,
+                n,
+                row0,
+                rows,
+                cols,
+                pixels,
+                in_pixels,
+                cin,
+                taps,
+                flags,
+            };
+            tessera_host::conv::near_dots_form($form, bufs, &a);
+        }
+    )*};
+}
+
+near_tiles! {
+    near_dots_f32 = F32_FORM;
+    near_dots_bf16 = BF16_FORM;
+    near_dots_f16 = &F16;
+    near_dots_fp8 = &Fp8;
+}
+
+macro_rules! dwconv_tiles {
+    ($($name:ident = $form:expr;)*) => {$(
+        #[allow(clippy::too_many_arguments, reason = "five buffers and dwconv dims")]
+        pub unsafe extern "C" fn $name(
+            out: *mut u8,
+            out_len: usize,
+            out_skip: usize,
+            x: *const u8,
+            x_len: usize,
+            x_skip: usize,
+            ids: *const u8,
+            ids_len: usize,
+            ids_skip: usize,
+            w: *const u8,
+            w_len: usize,
+            w_skip: usize,
+            bias: *const u8,
+            bias_len: usize,
+            bias_skip: usize,
+            row0: usize,
+            rows: usize,
+            pixels: usize,
+            in_pixels: usize,
+            channels: usize,
+            taps_flags: usize,
+        ) {
+            if rows == 0 || channels == 0 {
+                return;
+            }
+            let (taps, flags) = (taps_flags >> 4, (taps_flags & 15) as u32);
+            let batches = (row0 + rows - 1) / pixels + 1;
+            let out_end = (out_skip + (row0 + rows) * channels) * 4;
+            let x_end = (x_skip + batches * in_pixels * channels) * 4;
+            let ids_end = (ids_skip + pixels * taps) * 4;
+            let w_end = $form.bytes(w_skip + taps * channels);
+            let bias_end = if (flags & 1) != 0 { (bias_skip + channels) * 4 } else { 0 };
+            let (Some(_), Some(x), Some(ids), Some(w), Some(bias)) = (
+                unsafe { within(out, out_len, out_end) },
+                unsafe { within(x, x_len, x_end) },
+                unsafe { within(ids, ids_len, ids_end) },
+                unsafe { within(w, w_len, w_end) },
+                unsafe { within(bias, bias_len, bias_end) },
+            ) else {
+                return;
+            };
+            // SAFETY: checked above.
+            let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+            let bufs = tessera_host::conv::DwBufs {
+                out,
+                out_skip,
+                x,
+                x_skip,
+                ids,
+                ids_skip,
+                w,
+                w_skip,
+                bias,
+                bias_skip,
+            };
+            let a = tessera_host::conv::DwArgs {
+                row0,
+                rows,
+                pixels,
+                in_pixels,
+                channels,
+                taps,
+                flags,
+            };
+            tessera_host::conv::dwconv_form($form, bufs, &a);
+        }
+    )*};
+}
+
+dwconv_tiles! {
+    dwconv_f32 = F32_FORM;
+    dwconv_bf16 = BF16_FORM;
+    dwconv_f16 = &F16;
+    dwconv_fp8 = &Fp8;
+}
+
 /// One stage over a row. Only two stages read `b`.
 #[allow(clippy::too_many_arguments, reason = "two rows, a stage and a length")]
 pub unsafe extern "C" fn stage_f32(

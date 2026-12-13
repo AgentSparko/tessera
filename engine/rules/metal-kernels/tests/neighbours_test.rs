@@ -5,7 +5,7 @@ use tessera_metal_kernels as _;
 
 use tessera_graph::Dim;
 use tessera_graph::DimName::{Rows, Seqs};
-use tessera_graph::{DType, Graph, Op, PathSeg, Port, Row, Stage, TensorType};
+use tessera_graph::{Act, DType, Graph, Op, PathSeg, Port, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, Load as Stored, Weight};
 use tessera_lower::{Backend, Device, Pins, Platform, Source, lower};
@@ -78,6 +78,8 @@ enum NearEpi {
     Add,
     Bias(bool),
     BiasAdd(bool),
+    BiasSilu,
+    BiasSiluAdd,
 }
 
 struct NearCase {
@@ -122,6 +124,25 @@ fn attach_epilogue(mut g: Graph, epi: NearEpi) -> Graph {
         NearEpi::BiasAdd(_) => {
             let biased = add_b(&mut g, mat);
             add_r(&mut g, biased)
+        }
+        NearEpi::BiasSilu => {
+            let biased = add_b(&mut g, mat);
+            push_node(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                vec![biased],
+                ty,
+            )
+        }
+        NearEpi::BiasSiluAdd => {
+            let biased = add_b(&mut g, mat);
+            let act = push_node(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                vec![biased],
+                ty.clone(),
+            );
+            add_r(&mut g, act)
         }
     };
     g
@@ -249,6 +270,10 @@ fn near_metal_parity() {
         full(F32_FORM, [1, 19, 4, 64, 3], NearEpi::Bias(false), 1e-3),
         full(F32_FORM, [4, 25, 0, 64, 3], NearEpi::BiasAdd(false), 1e-3),
         full(BF16_FORM, [2, 35, 4, 64, 3], NearEpi::Bias(true), 2e-3),
+        f16([1, 25, 0, 3, 9], NearEpi::BiasSilu, 2e-2),
+        f16([1, 25, 0, 16, 9], NearEpi::BiasSiluAdd, 2e-2),
+        f16([1, 16, 0, 85, 9], NearEpi::BiasSilu, 4e-2),
+        full(F32_FORM, [1, 25, 0, 16, 9], NearEpi::BiasSilu, 1e-3),
     ];
     for c in suite {
         let g = build_near(c.batch, c.pixels, c.pre, c.width, c.taps, c.epi);
@@ -288,7 +313,10 @@ fn near_metal_parity() {
                 .load_weight(1, &Weight::Packed(c.form, w_packed))
                 .unwrap();
         }
-        if matches!(c.epi, NearEpi::Bias(_) | NearEpi::BiasAdd(_)) {
+        if matches!(
+            c.epi,
+            NearEpi::Bias(_) | NearEpi::BiasAdd(_) | NearEpi::BiasSilu | NearEpi::BiasSiluAdd
+        ) {
             let b_form: &'static dyn Stored = if bias_bf16 { BF16_FORM } else { F32_FORM };
             let bp = b_form.pack(&draw_vec(&mut noise, w_dim));
             weights.push(Tensor::f32(vec![w_dim], b_form.unpack_all(&bp)));
@@ -308,7 +336,10 @@ fn near_metal_parity() {
         } else {
             vec![x_body.clone(), x_body]
         };
-        if matches!(c.epi, NearEpi::Add | NearEpi::BiasAdd(_)) {
+        if matches!(
+            c.epi,
+            NearEpi::Add | NearEpi::BiasAdd(_) | NearEpi::BiasSiluAdd
+        ) {
             ins.push(Tensor::f32(
                 vec![b, p, w_dim],
                 draw_vec(&mut noise, b * p * w_dim),
@@ -328,4 +359,47 @@ fn near_metal_parity() {
             c.tol
         );
     }
+}
+
+#[test]
+fn metal_yolo_parity() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal)) else {
+        return;
+    };
+    let mut noise = Noise(733);
+    // Half-precision activation I/O near conv with Bias + SiLU.
+    let g = build_near(1, 25, 0, 16, 9, NearEpi::BiasSilu);
+    let pins = Pins::default()
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM)
+        .pin("w", F16_FORM)
+        .pin("b", F16_FORM);
+    let dev = Device::guess(&settings).pinned(pins);
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(names.contains(&"near_metal_f16"), "{names:?}");
+    assert!(!names.contains(&"map"), "unfused bias+silu: {names:?}");
+    let wp = F16_FORM.pack(&draw_vec(&mut noise, 16 * 144));
+    let bp = F16_FORM.pack(&draw_vec(&mut noise, 16));
+    let weights = vec![
+        causal_near_ids(25, 0, 9),
+        Tensor::f32(vec![16, 144], F16_FORM.unpack_all(&wp)),
+        Tensor::f32(vec![16], F16_FORM.unpack_all(&bp)),
+    ];
+    let mut runner = open(plan, &settings).unwrap();
+    runner.load(0, weights[0].view()).unwrap();
+    runner
+        .load_weight(1, &Weight::Packed(F16_FORM, wp))
+        .unwrap();
+    runner
+        .load_weight(2, &Weight::Packed(F16_FORM, bp))
+        .unwrap();
+    let x = Tensor::f32(vec![1, 25, 16], draw_vec(&mut noise, 25 * 16));
+    let want = run(&g, &weights, 0, &[x.clone(), x.clone()])
+        .unwrap()
+        .pop()
+        .unwrap();
+    let got = runner.run(&[x.view(), x.view()]).unwrap().pop().unwrap();
+    let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+    assert!(diff < 5e-2, "half IO near diff={diff:.5}");
 }

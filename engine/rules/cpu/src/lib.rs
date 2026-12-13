@@ -3,4 +3,6 @@
 mod dense;
 #[cfg(test)]
 mod dense_test;
+mod dwconv;
+mod near;
 mod norm;

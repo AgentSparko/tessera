@@ -1,5 +1,6 @@
 //! Kernel bodies compiled for the host at plan time.
 
+mod conv;
 mod expr;
 #[cfg(test)]
 mod lib_test;
@@ -92,6 +93,14 @@ helpers! {
     dots_bf16(P, P, P, P, P, P, P, P, P, P, P, P, P);
     dots_f16(P, P, P, P, P, P, P, P, P, P, P, P, P);
     dots_fp8(P, P, P, P, P, P, P, P, P, P, P, P, P);
+    near_dots_f32(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    near_dots_bf16(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    near_dots_f16(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    near_dots_fp8(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    dwconv_f32(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    dwconv_bf16(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    dwconv_f16(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
+    dwconv_fp8(P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P);
     st_f32(P, P, P, F32);
     st_bf16(P, P, P, F32);
     st_fp8(P, P, P, F32);

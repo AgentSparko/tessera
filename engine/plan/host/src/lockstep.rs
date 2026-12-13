@@ -1,6 +1,6 @@
 //! Calls for compiled lockstep kernels: reads, shuffles and tiles.
 
-use crate::simd::{Block, Level, WIDE, block_at, dot_at, mix_at, panel_at, reduce};
+use crate::simd::{Block, Level, WIDE, block_at, dot_at, mix_at, panel_at, reduce, silu_at};
 use tessera_codegen::form::{Load, Read};
 use tessera_codegen::numerics::Precision;
 use tessera_codegen::stage::{Row, apply};
@@ -88,6 +88,10 @@ pub fn stage_f32(
     // SAFETY: f32 has no invalid bit patterns.
     let (head, body, _) = unsafe { slice.align_to_mut::<f32>() };
     if head.is_empty() && body.len() == n {
+        if matches!(row, Row::Silu | Row::Sigmoid) {
+            silu_at(Level::best(), body, row == Row::Sigmoid);
+            return;
+        }
         return apply(row, body, operand, s);
     }
     let words = slice.as_chunks::<4>().0;
@@ -605,9 +609,20 @@ fn copy_f32_row(bytes: &[u8], at: usize, n: usize, dst: &mut [f32]) {
     }
 }
 
+/// Widens `len` elements of `read` at `at` into `dst`.
+pub(crate) fn widen_row(read: Read, raw: &[u8], at: usize, len: usize, dst: &mut [f32]) {
+    match read {
+        Read::F32 => copy_f32_row(raw, at, len, dst),
+        Read::Bf16 => widen_halves_row::<true>(&raw[at * 2..(at + len) * 2], dst),
+        Read::F16 => widen_halves_row::<false>(&raw[at * 2..(at + len) * 2], dst),
+        Read::Fp8 => widen_fp8_row(&raw[at..at + len], dst),
+        other => panic!("no widen over {other:?} rows"),
+    }
+}
+
 /// Aligned f32 view of `n` elements, if aligned.
 #[inline(always)]
-fn f32_aligned(bytes: &[u8], at: usize, n: usize) -> Option<&[f32]> {
+pub(crate) fn f32_aligned(bytes: &[u8], at: usize, n: usize) -> Option<&[f32]> {
     let slice = &bytes[at * 4..(at + n) * 4];
     // SAFETY: f32 has no invalid bit patterns.
     let (head, body, _) = unsafe { slice.align_to::<f32>() };
@@ -751,7 +766,7 @@ pub fn dots_form(form: &dyn Load, out: &mut [u8], x: &[u8], w: &[u8], d: &Dots, 
 }
 
 /// A few rows of `x` by `w`, span by span.
-fn block_rows(x: &[&[f32]], w: &[&[f32]], (col, lines): (usize, &mut [[f32; BLOCK]])) {
+pub(crate) fn block_rows(x: &[&[f32]], w: &[&[f32]], (col, lines): (usize, &mut [[f32; BLOCK]])) {
     let k = w[0].len();
     // Each quad's partial sums, added up once at the end.
     let mut sums: Block = [[[[[0.0; 16]; 4]; 4]; 4]; 4];

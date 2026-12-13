@@ -62,6 +62,12 @@ TESSERA_FN float f16_to_f32(u32 h) {
     return out;
 }
 
+TESSERA_FN u16 f32_to_f16(float v) {
+    u16 h;
+    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h) : "f"(v));
+    return h;
+}
+
 TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 packed;
@@ -452,9 +458,13 @@ TESSERA_FN void sm70_bf_tile(
     auto st_w = [&](u32 st, const uint4 wv[NW]) {
 #pragma unroll
         for (u32 q = 0u; q < NW; q++) {
+#if defined(W_F16)
+            *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = wv[q];
+#else
             *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = make_uint4(
                 bf16x2_to_f16x2(wv[q].x), bf16x2_to_f16x2(wv[q].y),
                 bf16x2_to_f16x2(wv[q].z), bf16x2_to_f16x2(wv[q].w));
+#endif
         }
     };
     auto ld_x = [&](u32 si, float4 xv[4], uint4 xb[2]) {
@@ -646,6 +656,12 @@ TESSERA_FN u16 f32_to_f16(float v) {
     return __builtin_bit_cast(u16, static_cast<_Float16>(v));
 }
 
+TESSERA_FN u16 f32_to_f16(float v) {
+    u16 h;
+    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h) : "f"(v));
+    return h;
+}
+
 TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
     return u32(f32_to_f16(lo)) | (u32(f32_to_f16(hi)) << 16u);
 }
@@ -664,17 +680,17 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 #endif
 }
 
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
 using x_t = u16;
 #else
 using x_t = float;
 #endif
-#if defined(Y_BF16)
+#if defined(Y_BF16) || defined(Y_F16)
 using y_t = u16;
 #else
 using y_t = float;
 #endif
-#if defined(O_BF16)
+#if defined(O_BF16) || defined(O_F16)
 using o_t = u16;
 #else
 using o_t = float;
@@ -733,15 +749,34 @@ TESSERA_FN void store_e4(u16* p, float4 v) {
         make_uint2(f32x2_to_bf16x2(v.x, v.y), f32x2_to_bf16x2(v.z, v.w));
 }
 
+TESSERA_FN float2 load_f16_2(const u16* p) { u32 h = *reinterpret_cast<const u32*>(p); return make_float2(f16_to_f32(h & 0xFFFFu), f16_to_f32(h >> 16u)); }
+TESSERA_FN float4 load_f16_4(const u16* p) { uint2 h = *reinterpret_cast<const uint2*>(p); return make_float4(f16_to_f32(h.x & 0xFFFFu), f16_to_f32(h.x >> 16u), f16_to_f32(h.y & 0xFFFFu), f16_to_f32(h.y >> 16u)); }
+#if defined(X_F16)
+TESSERA_FN float2 load_x2(const x_t* p) { return load_f16_2(p); }
+TESSERA_FN float4 load_x4(const x_t* p) { return load_f16_4(p); }
+#else
 TESSERA_FN float2 load_x2(const x_t* p) { return load_e2(p); }
 TESSERA_FN float4 load_x4(const x_t* p) { return load_e4(p); }
-TESSERA_FN void load_x4(const x_t* p, float v[4]) { load_e4(p, v); }
+#endif
+TESSERA_FN void load_x4(const x_t* p, float v[4]) { float4 f = load_x4(p); v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w; }
+#if defined(O_F16)
+TESSERA_FN float load_o(const o_t* p, u64 idx) { return f16_to_f32(p[idx]); }
+TESSERA_FN float2 load_o2(const o_t* p) { return load_f16_2(p); }
+TESSERA_FN void load_o4(const o_t* p, float v[4]) { float4 f = load_f16_4(p); v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w; }
+#else
 TESSERA_FN float load_o(const o_t* p, u64 idx) { return load_e(p, idx); }
 TESSERA_FN float2 load_o2(const o_t* p) { return load_e2(p); }
 TESSERA_FN void load_o4(const o_t* p, float v[4]) { load_e4(p, v); }
+#endif
+#if defined(Y_F16)
+TESSERA_FN void store_y(y_t* p, u64 idx, float v) { p[idx] = f32_to_f16(v); }
+TESSERA_FN void store_y2(y_t* p, float v0, float v1) { *reinterpret_cast<u32*>(p) = f32x2_to_f16x2(v0, v1); }
+TESSERA_FN void store_y4(y_t* p, float4 v) { *reinterpret_cast<uint2*>(p) = make_uint2(f32x2_to_f16x2(v.x, v.y), f32x2_to_f16x2(v.z, v.w)); }
+#else
 TESSERA_FN void store_y(y_t* p, u64 idx, float v) { store_e(p, idx, v); }
 TESSERA_FN void store_y2(y_t* p, float v0, float v1) { store_e2(p, v0, v1); }
 TESSERA_FN void store_y4(y_t* p, float4 v) { store_e4(p, v); }
+#endif
 
 #if defined(TESSERA_CUDA)
 TESSERA_FN float wht_shfl4(float x, u32 t) {

@@ -40,6 +40,8 @@ static __device__ __forceinline__ void bf_cp16(void* dst, const void* src, bool 
 static __device__ __forceinline__ void bf_cp16_evict(void* dst, const void* src, bool ok, u64 wp) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     matmul::cp16_evict(dst, src, ok, wp);
+#elif defined(W_F16)
+    (void)wp; *reinterpret_cast<uint4*>(dst) = ok ? matmul::ld_nc4(src) : make_uint4(0u, 0u, 0u, 0u);
 #else
     (void)wp; *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(matmul::ld_nc4(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
