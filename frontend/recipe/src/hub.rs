@@ -677,6 +677,7 @@ pub(crate) fn exlr8_files<'a>(
         let keep = match name.split_once('/') {
             None => KEEP.iter().any(|k| name.ends_with(k)),
             Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")) => true,
+            Some(("codec", "exlr8-codec.safetensors")) => true,
             Some(("dense", _)) => keep_dense.contains(name.as_str()),
             Some(("manifests", file)) => match &picked {
                 Some(want) => file.ends_with(".json") || file == want,
