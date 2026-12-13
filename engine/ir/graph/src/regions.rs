@@ -479,7 +479,7 @@ impl Keyed for Op {
             Op::Select(s) => s.key(h),
             Op::View(v) => v.key(h),
             Op::Cast(to) => to.key(h),
-            Op::Mean(axis) | Op::Mix(axis) => h.u32(*axis),
+            Op::Mean(axis) | Op::Max(axis) | Op::Mix(axis) => h.u32(*axis),
         }
     }
 }

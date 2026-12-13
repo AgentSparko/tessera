@@ -547,7 +547,7 @@ pub(super) fn preserves_lead(g: &Graph, node: &Node, pos: usize, arg: NodeId, r:
         Op::View(crate::node::View::Concat) | Op::Row(_) => src.len() == dst.len(),
         Op::Cast(to) => to.is_float() && src.len() == dst.len(),
         Op::Matmul => src.len() == dst.len() + usize::from(pos == 1),
-        Op::Mean(axis) => src.len() == dst.len() + 1 && *axis as usize >= r,
+        Op::Mean(axis) | Op::Max(axis) => src.len() == dst.len() + 1 && *axis as usize >= r,
         _ => false,
     }
 }

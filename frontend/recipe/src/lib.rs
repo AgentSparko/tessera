@@ -72,6 +72,8 @@ pub struct Weights {
     pub path: Option<PathBuf>,
     /// `owner/name@commit` on Hugging Face.
     pub hf: Option<String>,
+    /// One weight file inside the repository or directory.
+    pub file: Option<String>,
     /// More `owner/name@commit` repositories, each passed to serve
     /// as `--<name> <dir>`.
     #[serde(default)]
@@ -209,8 +211,13 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
-        match (&self.weights.path, &self.weights.hf) {
-            (Some(path), None) => Ok(self.dir.join(path)),
+        if let Some(file) = &self.weights.file
+            && (file.is_empty() || !safe_path(file))
+        {
+            return Err(Error::Source(file.into(), "unsafe weight file path"));
+        }
+        let dir = match (&self.weights.path, &self.weights.hf) {
+            (Some(path), None) => self.dir.join(path),
             (None, Some(hf)) => {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
                 hub::snapshot(
@@ -220,11 +227,16 @@ impl Recipe {
                     progress,
                     self.weights.width,
                     manifest,
+                    self.weights.file.as_deref(),
                     files,
-                )
+                )?
             }
-            _ => Err(Error::Weights),
-        }
+            _ => return Err(Error::Weights),
+        };
+        Ok(match &self.weights.file {
+            Some(file) => dir.join(file),
+            None => dir,
+        })
     }
 
     /// Each extra repository, fetched into `cache`, as a serve flag.
@@ -248,7 +260,7 @@ impl Recipe {
         let mut flags = Vec::new();
         for (name, spec) in &self.weights.extra {
             let cache = cache.ok_or(Error::NoCache)?;
-            let dir = hub::snapshot(spec, cache, token, progress, None, None, files)?;
+            let dir = hub::snapshot(spec, cache, token, progress, None, None, None, files)?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)

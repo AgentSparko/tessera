@@ -1,7 +1,7 @@
 //! Hub weights through a local model-loader, read in place.
 
 use crate::dense;
-use crate::hub::{EXLR8, MANIFESTS, components, exlr8_files, sole_manifest, wanted};
+use crate::hub::{EXLR8, MANIFESTS, components, exlr8_files, sole_manifest, wanted, wanted_file};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
@@ -280,11 +280,17 @@ pub(crate) fn find_entry(
     }
 }
 
-/// A request name per catalog model and expert selection.
-pub(crate) fn request_name(model: &str, width: Option<u32>, manifest: Option<&str>) -> String {
-    let pick = match manifest {
-        Some(manifest) => manifest.to_string(),
-        None => format!("k{}", width.unwrap_or(WIDTH)),
+/// A request name per catalog model and weight selection.
+pub(crate) fn request_name(
+    model: &str,
+    width: Option<u32>,
+    manifest: Option<&str>,
+    file: Option<&str>,
+) -> String {
+    let pick = match (file, manifest) {
+        (Some(target), _) => format!("file-{target}"),
+        (None, Some(manifest)) => manifest.to_string(),
+        (None, None) => format!("k{}", width.unwrap_or(WIDTH)),
     };
     let mut name = String::from("tessera-");
     for c in format!("{model}-{pick}").chars() {
@@ -565,6 +571,7 @@ pub(crate) fn snapshot(
     (repo, revision): (&str, &str),
     width: Option<u32>,
     manifest: Option<&str>,
+    file: Option<&str>,
     progress: &Progress,
 ) -> Result<PathBuf, Error> {
     let client = Client::new(loader)?;
@@ -576,7 +583,7 @@ pub(crate) fn snapshot(
     let mut job = Job {
         client,
         progress,
-        name: request_name(&model, width, manifest),
+        name: request_name(&model, width, manifest, file),
         model: model.clone(),
         revision: ask_rev,
         include: FIRST.iter().map(|s| s.to_string()).collect(),
@@ -603,29 +610,34 @@ pub(crate) fn snapshot(
         .map(|f| (f.path.as_str(), f.size))
         .collect();
     let dir = store.dir();
-    let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
-    let picked = match (exlr8, manifest) {
-        (false, _) => None,
-        (true, Some(name)) => Some(name),
-        (true, None) => sole_manifest(&names),
-    };
-    let read = match picked {
-        Some(name) => read_manifest(&mut job, (repo, name), (&names, &sizes), &dir)?,
-        None => Manifest::default(),
-    };
-    let folders = match names.iter().any(|n| n == "model_index.json") {
-        true => Some(components(&dir.join("model_index.json"))?),
-        false => None,
-    };
-    if exlr8 {
-        dense::validate_overrides(&names, read.dense_overrides())
-            .map_err(|e| Error::Http(repo.into(), e))?;
-        dense::validate_ple(&names, read.ple_overrides())
-            .map_err(|e| Error::Http(repo.into(), e))?;
-    }
-    let want = match exlr8 {
-        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-        false => wanted(&names, folders.as_deref()),
+    let (read, want) = if let Some(target) = file {
+        (Manifest::default(), wanted_file(&names, target)?)
+    } else {
+        let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+        let picked = match (exlr8, manifest) {
+            (false, _) => None,
+            (true, Some(name)) => Some(name),
+            (true, None) => sole_manifest(&names),
+        };
+        let read = match picked {
+            Some(name) => read_manifest(&mut job, (repo, name), (&names, &sizes), &dir)?,
+            None => Manifest::default(),
+        };
+        let folders = match names.iter().any(|n| n == "model_index.json") {
+            true => Some(components(&dir.join("model_index.json"))?),
+            false => None,
+        };
+        if exlr8 {
+            dense::validate_overrides(&names, read.dense_overrides())
+                .map_err(|e| Error::Http(repo.into(), e))?;
+            dense::validate_ple(&names, read.ple_overrides())
+                .map_err(|e| Error::Http(repo.into(), e))?;
+        }
+        let want = match exlr8 {
+            true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
+            false => wanted(&names, folders.as_deref()),
+        };
+        (read, want)
     };
     if !want.iter().all(|name| safe_path(name)) {
         return Err(Error::Source(repo.into(), "unsafe file path in repository"));

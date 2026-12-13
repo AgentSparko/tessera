@@ -927,6 +927,7 @@ impl Context<'_> {
             Op::View(v) => self.view(v, args[0]),
             Op::Cast(dtype) => Ok(args[0].cast(*dtype)?),
             Op::Mean(axis) => cpu::mean(num, args[0], *axis as usize, None),
+            Op::Max(axis) => crate::cpu_tree::max_axis(args[0], *axis as usize),
             Op::Mix(axis) => cpu::mean(num, args[0], *axis as usize, Some(args[1])),
         }
     }

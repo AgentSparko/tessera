@@ -216,6 +216,11 @@ impl Tensor {
         self.op(Op::Mean(axis), &[])
     }
 
+    /// The maximum over `axis`. The axis goes away.
+    pub fn max_axis(&self, axis: u32) -> Tensor {
+        self.op(Op::Max(axis), &[])
+    }
+
     /// The sum over `axis`, each slice scaled by `weights[.., axis]`.
     pub fn mix(&self, axis: u32, weights: &Tensor) -> Tensor {
         self.op(Op::Mix(axis), &[weights])

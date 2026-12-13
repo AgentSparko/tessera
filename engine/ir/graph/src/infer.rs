@@ -9,7 +9,7 @@ use crate::select;
 use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{attend, hca, heads_fit, ssm, ssm_rows};
 pub(crate) use rows::keeps_zero;
-use rows::{mean, mix, row, shift};
+use rows::{max_axis, mean, mix, row, shift};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -194,6 +194,7 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         Op::View(View::Concat) => select::concat(&g.dims, args[0], args[1]),
         Op::View(v) => select::view(&g.dims, v, args[0]),
         Op::Mean(axis) => mean(*axis, args[0]),
+        Op::Max(axis) => max_axis(*axis, args[0]),
         Op::Mix(axis) => mix(&g.dims, *axis, args[0], args[1]),
         Op::Cast(dtype) => {
             // Rounding each rank's share is not rounding the sum.

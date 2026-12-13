@@ -1,7 +1,7 @@
 //! The pickle subset `torch.save` writes, read as data.
 
 use crate::Error;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The largest pickle, in bytes.
@@ -57,17 +57,27 @@ impl DType {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Global {
     OrderedDict,
+    Set,
+    Size,
+    Module,
     Tensor,
     Parameter,
     Storage(DType),
 }
 
+fn is_module(module: &str) -> bool {
+    module.starts_with("torch.nn.modules.") || module.starts_with("ultralytics.nn.")
+}
+
 fn global(module: &str, name: &str) -> Result<Global, Error> {
     let found = match (module, name) {
         ("collections", "OrderedDict") => Some(Global::OrderedDict),
+        ("__builtin__" | "builtins", "set") => Some(Global::Set),
+        ("torch", "Size") => Some(Global::Size),
         ("torch._utils", "_rebuild_tensor_v2") => Some(Global::Tensor),
         ("torch._utils", "_rebuild_parameter") => Some(Global::Parameter),
         ("torch", name) => DType::storage(name).map(Global::Storage),
+        (module, _) if is_module(module) => Some(Global::Module),
         _ => None,
     };
     found.ok_or_else(|| refused(format_args!("global {module}.{name}")))
@@ -126,6 +136,7 @@ pub enum Value {
     List(Vec<Value>),
     Tuple(Vec<Value>),
     Dict(Vec<(Value, Value)>),
+    Object(Vec<(Value, Value)>),
     Global(Global),
     Storage(Storage),
     Tensor(View),
@@ -179,14 +190,31 @@ enum Val<'a> {
     List(Vec<Val<'a>>),
     Tuple(Vec<Val<'a>>),
     Dict(Vec<(Val<'a>, Val<'a>)>),
+    Obj(usize),
     Global(Global),
     Storage(RawStorage<'a>),
     Tensor(Rc<RawView<'a>>),
 }
 
-impl Val<'_> {
-    fn into_value(self) -> Value {
-        match self {
+type ObjArena<'a> = [Vec<(Val<'a>, Val<'a>)>];
+
+struct Lower<'a> {
+    objs: &'a ObjArena<'a>,
+    seen: HashSet<usize>,
+    budget: u64,
+}
+
+impl<'a> Lower<'a> {
+    fn val(&mut self, v: Val<'a>, depth: u32) -> Result<Value, Error> {
+        if depth > MAX_DEPTH {
+            return Err(bad("values nest too deep"));
+        }
+        self.budget = self.budget.saturating_add(1);
+        if self.budget > MAX_COPIED {
+            return Err(bad("output graph is too large"));
+        }
+        let d = depth + 1;
+        Ok(match v {
             Val::None => Value::None,
             Val::Bool(b) => Value::Bool(b),
             Val::Int(n) => Value::Int(n),
@@ -195,20 +223,39 @@ impl Val<'_> {
             Val::Dims(n, a) => Value::Tuple(
                 a[..n as usize]
                     .iter()
-                    .map(|&v| Value::Int(v as i64))
+                    .map(|&x| Value::Int(x as i64))
                     .collect(),
             ),
-            Val::List(xs) => Value::List(xs.into_iter().map(Val::into_value).collect()),
-            Val::Tuple(xs) => Value::Tuple(xs.into_iter().map(Val::into_value).collect()),
+            Val::List(xs) => Value::List(
+                xs.into_iter()
+                    .map(|x| self.val(x, d))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Val::Tuple(xs) => Value::Tuple(
+                xs.into_iter()
+                    .map(|x| self.val(x, d))
+                    .collect::<Result<_, _>>()?,
+            ),
             Val::Dict(xs) => Value::Dict(
                 xs.into_iter()
-                    .map(|(k, v)| (k.into_value(), v.into_value()))
-                    .collect(),
+                    .map(|(k, v)| Ok((self.val(k, d)?, self.val(v, d)?)))
+                    .collect::<Result<_, Error>>()?,
             ),
+            Val::Obj(id) => {
+                if !self.seen.insert(id) {
+                    return Ok(Value::Object(Vec::new()));
+                }
+                let mut out = Vec::with_capacity(self.objs[id].len());
+                for (k, v) in &self.objs[id] {
+                    out.push((self.val(k.clone(), d)?, self.val(v.clone(), d)?));
+                }
+                self.seen.remove(&id);
+                Value::Object(out)
+            }
             Val::Global(g) => Value::Global(g),
             Val::Storage(s) => Value::Storage(s.into_storage()),
             Val::Tensor(v) => Value::Tensor(Rc::unwrap_or_clone(v).into_view()),
-        }
+        })
     }
 }
 
@@ -304,6 +351,7 @@ struct Machine<'a> {
     stack: Vec<Slot<'a>>,
     marks: Vec<usize>,
     memo: Memo<'a>,
+    objs: Vec<Vec<(Val<'a>, Val<'a>)>>,
     copied: u64,
 }
 
@@ -542,6 +590,13 @@ impl<'a> Machine<'a> {
         };
         let out = match g {
             Global::OrderedDict if args.is_empty() => Val::Dict(Vec::new()),
+            Global::Set if args.len() <= 1 => Val::List(Vec::new()),
+            Global::Size if args.len() <= 1 => match args.first() {
+                Some(Val::List(xs) | Val::Tuple(xs)) => Val::Tuple(xs.clone()),
+                Some(v @ Val::Dims(..)) => v.clone(),
+                None => Val::Tuple(Vec::new()),
+                _ => return Err(refused("Size with these arguments")),
+            },
             Global::Tensor if (6..=7).contains(&args.len()) => {
                 Val::Tensor(Rc::new(rebuild(&args[0], &args[1], &args[2], &args[3])?))
             }
@@ -582,6 +637,15 @@ impl<'a> Machine<'a> {
         let n = self.stack.len() - mark;
         let out = match g {
             Global::OrderedDict if n == 0 => Val::Dict(Vec::new()),
+            Global::Set if n <= 1 => Val::List(Vec::new()),
+            Global::Size if n <= 1 => match n {
+                0 => Val::Tuple(Vec::new()),
+                _ => match std::mem::replace(&mut self.stack[mark].v, Val::None) {
+                    Val::List(xs) | Val::Tuple(xs) => Val::Tuple(xs),
+                    v @ Val::Dims(..) => v,
+                    _ => return Err(refused("Size with these arguments")),
+                },
+            },
             Global::Tensor if (6..=7).contains(&n) => Val::Tensor(Rc::new(rebuild(
                 &self.stack[mark].v,
                 &self.stack[mark + 1].v,
@@ -650,7 +714,12 @@ impl<'a> Machine<'a> {
                     return Err(bad("trailing bytes after stop"));
                 }
                 self.memo.clear();
-                return Ok(Some(top.v.into_value()));
+                let mut lower = Lower {
+                    objs: &self.objs,
+                    seen: HashSet::new(),
+                    budget: 0,
+                };
+                return Ok(Some(lower.val(top.v, 0)?));
             }
             b'(' => {
                 if self.marks.len() as u32 >= MAX_DEPTH {
@@ -749,10 +818,34 @@ impl<'a> Machine<'a> {
             }
             b'R' => self.reduce()?,
             b'Q' => self.persistent()?,
+            0x81 => {
+                let (args, cls) = (self.pop()?, self.pop()?);
+                if !matches!(args.v, Val::Tuple(_) | Val::Dims(..)) {
+                    return Err(refused("NEWOBJ with non-tuple args"));
+                }
+                if !matches!(cls.v, Val::Global(Global::Module)) {
+                    return Err(refused("NEWOBJ on this global"));
+                }
+                self.charge(1)?;
+                let id = self.objs.len();
+                self.objs.push(Vec::new());
+                self.push(Val::Obj(id));
+            }
             b'b' => {
-                self.pop()?;
-                if !matches!(self.top()?.v, Val::Dict(_)) {
-                    return Err(refused("BUILD on an object"));
+                let state = self.pop()?;
+                self.charge(state.size)?;
+                match (&self.top()?.v, state.v) {
+                    (Val::Dict(_), _) | (Val::Obj(_), Val::None) => {}
+                    (&Val::Obj(id), Val::Dict(pairs)) => self.objs[id].extend(pairs),
+                    (&Val::Obj(id), Val::Tuple(items)) if items.len() == 2 => {
+                        for part in items {
+                            if let Val::Dict(xs) = part {
+                                self.objs[id].extend(xs);
+                            }
+                        }
+                    }
+                    (Val::Obj(_), _) => return Err(refused("BUILD state on an object")),
+                    _ => return Err(refused("BUILD on an object")),
                 }
             }
             op => return Err(refused(format_args!("opcode {op:#04x}"))),
@@ -864,6 +957,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
         stack: Vec::with_capacity(64),
         marks: Vec::with_capacity(16),
         memo: Memo::with_capacity(bytes.len() / 32),
+        objs: Vec::new(),
         copied: 0,
     };
     loop {

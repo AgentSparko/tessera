@@ -42,6 +42,7 @@ fn grid_reaches_rules() {
         "listed_split",
         "permute_join",
         "qsa",
+        "reduce_max",
         "resid_gate",
         "rms_gather_mix",
         "ssm",

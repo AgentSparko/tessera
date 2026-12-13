@@ -333,3 +333,23 @@ pub(crate) fn delta_tree(
     }
     typed_float(vec![rows, heads, dv], v.dtype(), out)
 }
+
+/// The maximum over `axis`.
+pub(crate) fn max_axis(x: &Tensor, axis: usize) -> Result<Tensor, Error> {
+    let count = x.shape[axis];
+    let inner: usize = x.shape[axis + 1..].iter().product();
+    let outer: usize = x.shape[..axis].iter().product();
+    let xs = x.floats()?;
+    let mut out = Vec::with_capacity(outer * inner);
+    for o in 0..outer {
+        for i in 0..inner {
+            let top = (0..count)
+                .map(|t| xs[(o * count + t) * inner + i])
+                .fold(f32::NEG_INFINITY, f32::max);
+            out.push(top);
+        }
+    }
+    let mut shape = x.shape.clone();
+    shape.remove(axis);
+    Ok(Tensor::f32(shape, out))
+}
