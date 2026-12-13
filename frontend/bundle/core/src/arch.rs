@@ -60,7 +60,7 @@ impl<'a> Ask<'a> {
 pub type Built = (Graph, Weights, Pins);
 
 /// Builds a graph for an `Ask`.
-type Build = fn(&Arch, &Ask) -> Result<Built>;
+pub type Build = fn(&Arch, &Ask) -> Result<Built>;
 
 /// The host n-gram table a step graph reads, if any.
 type Table = fn(&Ask, &Weights) -> Result<Option<PleConfig>>;
@@ -77,6 +77,8 @@ pub struct Arch {
     pub step: Option<Build>,
     /// The whole-prompt logits graph.
     pub forward: Option<Build>,
+    /// The whole-prompt graph giving each row's last hidden state.
+    pub hidden: Option<Build>,
     pub part: Option<fn(&Arch, &Cut) -> Result<Part>>,
     pub embed: Option<Embeds>,
     pub ple: Option<Table>,
@@ -92,6 +94,7 @@ impl Arch {
         templates: None,
         step: None,
         forward: None,
+        hidden: None,
         part: None,
         embed: None,
         ple: None,

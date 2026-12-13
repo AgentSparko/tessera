@@ -520,7 +520,8 @@ struct Qwen4Exp<R: Routed> {
 }
 
 impl<R: Routed> Qwen4Exp<R> {
-    fn declare(m: &Model, c: &Config, with_kfly_taps: bool, host_embed: bool) -> Self {
+    fn declare(m: &Model, c: &Config, flags: [bool; 3]) -> Self {
+        let [with_kfly_taps, host_embed, headless] = flags;
         assert!(!host_embed || !c.tied, "host embed requires untied head");
         let shape = [Vocab.into(), Hidden.into()];
         let embed = (!host_embed).then(|| part(m, &mut Vec::new(), "embed", &shape));
@@ -550,7 +551,7 @@ impl<R: Routed> Qwen4Exp<R> {
             });
         }
         let final_hc = part(m, &mut Vec::new(), "final_hc", &[]);
-        let head = (!c.tied).then(|| part(m, &mut Vec::new(), "head", &shape));
+        let head = (!c.tied && !headless).then(|| part(m, &mut Vec::new(), "head", &shape));
         let kfly = c.kfly_meld.as_ref().map(|kc| {
             let mut kp = vec![PathSeg::Field("kfly".into())];
             kfly::KflyMeldWeights::declare(m, &mut kp, kc, with_kfly_taps)
@@ -584,7 +585,7 @@ struct StepState<'a> {
     layers: Vec<LayerCache>,
 }
 
-/// Runs all layers and returns logits, with optional taps.
+/// Runs all layers, giving logits or `headless` hidden rows.
 #[allow(clippy::too_many_arguments)]
 fn run<R: Routed>(
     m: &Model,
@@ -595,6 +596,7 @@ fn run<R: Routed>(
     vis: Option<&[Tensor; 3]>,
     step: Option<&StepState>,
     calib: &CalibTaps,
+    headless: bool,
 ) -> (Tensor, Option<Tensor>) {
     let taps = step.map_or(&[][..], |s| s.taps);
     let lead: Vec<DimExpr> = match step {
@@ -802,6 +804,9 @@ fn run<R: Routed>(
                 sink.record(final_mix_id, &tapped);
             }
         }
+        if headless {
+            return (h, sink.join());
+        }
         let h_head = match &w.kfly {
             Some(kw) => kw.apply_head_lock(h),
             None => h,
@@ -820,9 +825,9 @@ fn run<R: Routed>(
     (logits, Some(tapped))
 }
 
-fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
+fn traced<R: Routed>(c: &Config, calib: CalibTaps, headless: bool) -> Graph {
     let m = Model::new(c.dims());
-    let w = Qwen4Exp::<R>::declare(&m, c, false, false);
+    let w = Qwen4Exp::<R>::declare(&m, c, [false, false, headless]);
     let mut ports = vec![
         port(Role::Tokens, [Seqs, Context], DType::U32),
         port(Role::Positions, [Seqs, Context], DType::U32),
@@ -840,18 +845,33 @@ fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
     let ple = c.ple.as_ref().map(|_| next());
     let vis = c.multimodal.then(|| [next(), next(), next()]);
     let inputs = [&tokens, &positions];
-    let (logits, _) = run(&m, c, &w, inputs, ple.as_ref(), vis.as_ref(), None, &calib);
+    let (logits, _) = run(
+        &m,
+        c,
+        &w,
+        inputs,
+        ple.as_ref(),
+        vis.as_ref(),
+        None,
+        &calib,
+        headless,
+    );
     calib.finish(&m, &logits)
 }
 
 /// Whole-sequence forward graph.
 pub fn program<R: Routed>(c: &Config) -> Graph {
-    traced::<R>(c, CalibTaps::default())
+    traced::<R>(c, CalibTaps::default(), false)
+}
+
+/// Whole-sequence graph giving each row's last hidden state.
+pub fn hidden_program<R: Routed>(c: &Config) -> Graph {
+    traced::<R>(c, CalibTaps::default(), true)
 }
 
 /// Whole-sequence forward graph with per-layer calibration taps.
 pub fn calib_program<R: Routed>(c: &Config) -> Graph {
-    traced::<R>(c, CalibTaps::on())
+    traced::<R>(c, CalibTaps::on(), false)
 }
 
 /// Ragged step graph with kept KV and recurrent states.
@@ -868,7 +888,7 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.dims();
     dims.push(Dim::bounded(Rows, c.stack.max_context));
     let m = Model::new(dims);
-    let w = Qwen4Exp::<R>::declare(&m, c, !c.stack.taps.is_empty(), host_embed);
+    let w = Qwen4Exp::<R>::declare(&m, c, [!c.stack.taps.is_empty(), host_embed, false]);
     let ple_w: Option<DimExpr> = match (c.ple.is_some(), host_embed) {
         (true, false) => Some(PLE_LAYERS * PLE_DIM),
         (true, true) => Some(PLE_LAYERS * PLE_DIM + Hidden),
@@ -935,6 +955,7 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         vis.as_ref(),
         Some(&state),
         &CalibTaps::default(),
+        false,
     );
     if c.stack.taps.is_empty() {
         return pick(&m, &logits, allowed.as_ref(), taps.as_ref());

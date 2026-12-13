@@ -20,8 +20,8 @@ use tessera_checkpoint::{Error as CpError, Offer, OfferOverlay, Slice, Stored};
 use tessera_engine::Filed;
 use tessera_engine::PleConfig;
 use tessera_engine::qwen4_exp::{
-    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, program, stepper,
-    stepper_host_embed,
+    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, hidden_program, program,
+    stepper, stepper_host_embed,
 };
 use tessera_engine::qwen35::Mixing;
 
@@ -111,7 +111,16 @@ fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn 
     )))
 }
 
-fn build(ask: &Ask, is_step: bool) -> Result<Built> {
+/// Which graph a load builds.
+#[derive(Clone, Copy, PartialEq)]
+enum Out {
+    Logits,
+    Step,
+    Hidden,
+}
+
+fn build(ask: &Ask, out: Out) -> Result<Built> {
+    let is_step = out == Out::Step;
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     cfg.multimodal = is_step && tessera_bundle_core::family::vision(ask)?.is_some();
     let base_offer = SplitQkvOffer::wrap(
@@ -127,26 +136,33 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let make = rule_maker(&offer.slices());
     let hosted =
         is_step && find_host_embed(ask.dir, ask.manifest, ask.user, ask.overrides, &cfg)?.is_some();
-    let traces = match (cfg.is_dense(), hosted) {
-        (true, false) => [
+    let traces: [fn(&Config) -> tessera_engine::Graph; 4] = match (out, cfg.is_dense(), hosted) {
+        (Out::Hidden, true, _) => [hidden_program::<DenseMlp>; 4],
+        (Out::Hidden, false, _) => [
+            hidden_program::<Moe>,
+            hidden_program::<Moe>,
+            hidden_program::<RotatedMoe>,
+            hidden_program::<RotatedMoe>,
+        ],
+        (_, true, false) => [
             program::<DenseMlp>,
             stepper::<DenseMlp>,
             program::<DenseMlp>,
             stepper::<DenseMlp>,
         ],
-        (true, true) => [
+        (_, true, true) => [
             program::<DenseMlp>,
             stepper_host_embed::<DenseMlp>,
             program::<DenseMlp>,
             stepper_host_embed::<DenseMlp>,
         ],
-        (false, false) => [
+        (_, false, false) => [
             program::<Moe>,
             stepper::<Moe>,
             program::<RotatedMoe>,
             stepper::<RotatedMoe>,
         ],
-        (false, true) => [
+        (_, false, true) => [
             program::<Moe>,
             stepper_host_embed::<Moe>,
             program::<RotatedMoe>,
@@ -157,11 +173,15 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
-    build(ask, true)
+    build(ask, Out::Step)
 }
 
 fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
-    build(ask, false)
+    build(ask, Out::Logits)
+}
+
+fn hidden(_: &Arch, ask: &Ask) -> Result<Built> {
+    build(ask, Out::Hidden)
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
@@ -210,6 +230,7 @@ tessera_bundle_core::arch!(
     ],
     step: step,
     forward: forward,
+    hidden: hidden,
     part: part,
     ple: ple,
     vision: tessera_bundle_core::family::vision,

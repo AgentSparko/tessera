@@ -1,8 +1,9 @@
 //! Preset, live config match, PLE, and rotated graph tests.
 
+use tessera_graph::PathSeg;
 use tessera_models::keys::{Keys, Offered};
 use tessera_models::preset;
-use tessera_models::qwen4_exp::{Config, Moe, Ple, RotatedMoe, program, stepper};
+use tessera_models::qwen4_exp::{Config, Moe, Ple, RotatedMoe, hidden_program, program, stepper};
 
 const LIVE_CONFIG: &str = concat!(
     r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","#,
@@ -77,6 +78,18 @@ fn preset_and_ple() {
     assert_eq!(rfwd.weights, rstp.weights);
     tessera_graph::verify(&rfwd).unwrap();
     tessera_graph::verify(&rstp).unwrap();
+}
+
+#[test]
+fn hidden_has_no_head() {
+    let full = Config::qwen4_35b_a3b(1, 1024);
+    let (hidden, logits) = (hidden_program::<Moe>(&full), program::<Moe>(&full));
+    tessera_graph::verify(&hidden).unwrap();
+    let head = [PathSeg::Field("head".into())];
+    let kept: Vec<_> = logits.weights.iter().filter(|w| w.path != head).collect();
+    assert_eq!(kept.len() + 1, logits.weights.len());
+    assert!(kept.iter().zip(&hidden.weights).all(|(a, b)| *a == b));
+    assert_eq!(kept.len(), hidden.weights.len());
 }
 
 #[test]

@@ -899,11 +899,29 @@ pub fn forward(
     sizes: [u64; 2],
     overrides: &Overrides,
 ) -> Result<(Graph, Weights, Pins), Failure> {
+    whole(dir, sizes, overrides, |a| (a.forward, "forward"))
+}
+
+/// `dir`'s whole-prompt graph giving each row's last hidden state.
+pub fn hidden(
+    dir: &Path,
+    sizes: [u64; 2],
+    overrides: &Overrides,
+) -> Result<(Graph, Weights, Pins), Failure> {
+    whole(dir, sizes, overrides, |a| (a.hidden, "hidden-state"))
+}
+
+/// The whole-prompt graph `pick` names, built for `dir`.
+fn whole(
+    dir: &Path,
+    sizes: [u64; 2],
+    overrides: &Overrides,
+    pick: fn(&arch::Arch) -> (Option<arch::Build>, &'static str),
+) -> Result<(Graph, Weights, Pins), Failure> {
     let (json, arch) = arch::read(dir, overrides)?;
-    let forward = arch
-        .forward
-        .ok_or_else(|| format!("{} has no forward graph yet", arch.name))?;
-    forward(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
+    let (build, what) = pick(arch);
+    let build = build.ok_or_else(|| format!("{} has no {what} graph yet", arch.name))?;
+    build(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
 }
 
 /// End ids from `generation_config.json` and its recipe table.
