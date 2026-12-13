@@ -85,48 +85,35 @@ fn encode_b64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 {
-            T[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[(n & 63) as usize] as char
-        } else {
-            '='
-        });
+        let g = |i| u32::from(*c.get(i).unwrap_or(&0));
+        let n = (g(0) << 16) | (g(1) << 8) | g(2);
+        let ch = |i, s: u32| if c.len() > i { T[((n >> s) & 63) as usize] } else { b'=' } as char;
+        out.extend([ch(0, 18), ch(0, 12), ch(1, 6), ch(2, 0)]);
     }
     out
 }
 
 #[test]
 fn letterbox_pads() {
-    let rgb = vec![255u8; 8 * 4 * 3];
-    let (out, meta) = letterbox_rgb(&rgb, 8, 4, 8, 8);
+    let (out, m) = letterbox_rgb(&[255u8; 8 * 4 * 3], 8, 4, 8, 8);
     assert_eq!(
-        (meta.new_w, meta.new_h, meta.pad_x, meta.pad_y),
-        (8, 4, 0, 2)
+        (m.new_w, m.new_h, m.pad_x, m.pad_y, out.len()),
+        (8, 4, 0, 2, 192)
     );
-    assert_eq!(out.len(), 8 * 8 * 3);
     let pad = 114.0f32 / 255.0;
-    assert!((out[0] - pad).abs() < 1e-6);
-    assert!((out[2 * 8 * 3] - 1.0).abs() < 1e-6);
-    assert!((out[6 * 8 * 3] - pad).abs() < 1e-6);
+    assert!(
+        (out[0] - pad).abs() < 1e-6
+            && (out[48] - 1.0).abs() < 1e-6
+            && (out[144] - pad).abs() < 1e-6
+    );
 
     // Reuse one buffer across aspect ratios.
-    let mut reused = out;
-    let mut scratch = LetterboxScratch::default();
+    let (mut reused, mut scratch) = (out, LetterboxScratch::default());
     let tall = vec![51u8; 6 * 12 * 3];
     let m2 = letterbox_rgb_into(&tall, 6, 12, 8, 8, &mut reused, &mut scratch);
     assert_eq!((m2.new_w, m2.new_h, m2.pad_x, m2.pad_y), (4, 8, 2, 0));
-    assert!((reused[0] - pad).abs() < 1e-6);
-    assert!((reused[2 * 3] - 51.0 / 255.0).abs() < 1e-6);
-    assert!((reused[6 * 3] - pad).abs() < 1e-6);
+    let ok = (reused[0] - pad).abs() < 1e-6 && (reused[6] - 0.2).abs() < 1e-6;
+    assert!(ok && (reused[18] - pad).abs() < 1e-6);
 
     // Non-uniform gradient hits both 4-row and tail paths.
     let (ow, oh, tw, th) = (11, 9, 7, 7);
@@ -164,15 +151,13 @@ fn letterbox_pads() {
 
     // PixelPool bounds buffers per size and clears evicted sizes.
     let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
-    for _ in 0..6 {
+    (0..6).for_each(|_| {
         let b = take_pixels(&pool, 32);
         return_pixels(&pool, 32, b);
-    }
+    });
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(1));
     let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32)).collect();
-    for b in bufs {
-        return_pixels(&pool, 32, b);
-    }
+    bufs.into_iter().for_each(|b| return_pixels(&pool, 32, b));
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(8));
     evict_pixels(&pool, 32);
     assert!(!pool.lock().unwrap().contains_key(&32));
@@ -182,7 +167,7 @@ fn letterbox_pads() {
 fn end2end_topk() {
     let labels = default_labels(80);
     assert_eq!(
-        (labels.len(), labels[0].as_str(), labels[5].as_str()),
+        (labels.len(), &*labels[0], &*labels[5]),
         (80, "person", "bus")
     );
     let (_, meta) = letterbox_rgb(&vec![0u8; 810 * 1080 * 3], 810, 1080, 640, 640);
@@ -192,17 +177,15 @@ fn end2end_topk() {
     );
 
     let anchors = 80 * 80 + 40 * 40 + 20 * 20;
-    let mut boxes = vec![0.0f32; anchors * 4];
-    let mut scores = vec![0.0f32; anchors * 80];
+    let (mut boxes, mut scores) = (vec![0.0f32; anchors * 4], vec![0.0f32; anchors * 80]);
     let a = 10 * 80 + 20;
     boxes[a * 4..a * 4 + 4].copy_from_slice(&[2.0, 1.0, 2.0, 1.0]);
-    scores[a * 80 + 5] = 0.92;
-    scores[a * 80] = 0.70;
+    (scores[a * 80 + 5], scores[a * 80]) = (0.92, 0.70);
 
     let dec = |f, ag, ek| decode_full(&boxes, &scores, 80, &meta, 0.25, 10, &labels, f, ag, ek);
     let dets = dec(None, false, None);
     assert_eq!(
-        (dets.len(), dets[0].label.as_str(), dets[0].class_id),
+        (dets.len(), &*dets[0].label, dets[0].class_id),
         (2, "bus", 5)
     );
     assert!((dets[0].confidence - 0.92).abs() < 1e-6);
@@ -216,8 +199,7 @@ fn end2end_topk() {
     assert_eq!(rc(&["person, bus"]), Ok(Some(vec![0, 5])));
     assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
 
-    let mut cache = EmbedCache::new(3);
-    let mut encoded = Vec::<String>::new();
+    let (mut cache, mut encoded) = (EmbedCache::new(3), Vec::<String>::new());
     let mut enc = |refs: &[&str]| {
         encoded.extend(refs.iter().map(|s| (*s).to_string()));
         Ok(refs.iter().map(|s| vec![s.as_bytes()[0] as f32]).collect())
@@ -232,7 +214,7 @@ fn end2end_topk() {
     assert!(cache.get_or_encode(&mk(&["e"]), |_| Ok(vec![])).is_err());
 
     let p = dec(Some(&[0]), false, None);
-    assert_eq!((p.len(), p[0].label.as_str()), (1, "person"));
+    assert_eq!((p.len(), &*p[0].label), (1, "person"));
 
     let kp = decode_keypoints(a, &[0.5, -0.5, 0.0], 1, 3, &meta);
     assert!((kp[0][0] - (168.0 - 80.0) / (480.0 / 810.0)).abs() < 1e-3);
@@ -273,12 +255,8 @@ fn detect_http() {
     // JSON data URI payload with classes and null optionals.
     let jbody = serde_json::to_vec(&json!({
         "image": format!("data:image/png;base64,{}", encode_b64(&png)),
-        "conf": null,
-        "iou": null,
-        "max_det": null,
-        "imgsz": null,
-        "image_size": 640,
-        "classes": ["person", 5],
+        "conf": null, "iou": null, "max_det": null, "imgsz": null,
+        "image_size": 640, "classes": ["person", 5],
     }))
     .unwrap();
     let raw = handle_detect(&m, Some("application/json"), "", &jbody).unwrap();
@@ -286,10 +264,9 @@ fn detect_http() {
     assert_eq!(got["model"].as_str(), Some("yolo26n"));
 
     // Multipart form payload.
-    let mut mp = Vec::new();
-    mp.extend_from_slice(
-        b"--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n",
-    );
+    let mut mp =
+        b"--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n"
+            .to_vec();
     mp.extend_from_slice(&png);
     mp.extend_from_slice(
         b"\r\n--bnd\r\nContent-Disposition: form-data; name=\"conf\"\r\n\r\n0.5\r\n--bnd--\r\n",
@@ -432,4 +409,38 @@ fn detector_concurrent_batch_e2e() {
             assert!((g.confidence - w.confidence).abs() < 2e-3);
         }
     }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn detect_sizer_counts() {
+    use tessera_engine::{PathSeg, Pick, Settings, sizer, yolo26};
+    let g = yolo26::program(&yolo26::Config::preset(yolo26::Scale::N, 32));
+    let (mut hdr, mut off) = (serde_json::Map::new(), 0usize);
+    for w in &g.weights {
+        let dim = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
+        let sh: Vec<usize> = w.ty.shape.0.iter().map(dim).collect();
+        let n = sh.iter().product::<usize>() * 4;
+        let meta = json!({"dtype": "F32", "shape": sh, "data_offsets": [off, off + n]});
+        hdr.insert(PathSeg::dotted(&w.path), meta);
+        off += n;
+    }
+    let h = serde_json::to_vec(&Value::Object(hdr)).unwrap();
+    let mut buf = (h.len() as u64).to_le_bytes().to_vec();
+    buf.extend_from_slice(&h);
+    buf.resize(buf.len() + off, 0);
+    let tag = format!("tessera_detect_sizer_{}.safetensors", std::process::id());
+    let path = std::env::temp_dir().join(tag);
+    std::fs::write(&path, buf).unwrap();
+    let s = Settings {
+        backend: Pick::Cpu,
+        ..Default::default()
+    };
+    let (o, r, p) = Default::default();
+    let guard = sizer::sizing();
+    drop(crate::detect::Detector::open_with(&path, 32, o, &r, &s, &p).unwrap());
+    let sized = guard.sized();
+    let _ = std::fs::remove_file(&path);
+    let ok = sized.weights > 0 && sized.scratch > 0 && sized.largest > 0;
+    assert!(ok, "{sized:?}");
 }

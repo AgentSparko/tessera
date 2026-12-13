@@ -175,6 +175,9 @@ impl YoloRunner {
         let batch_buf = if max_batch > 1 {
             warm_batch_plans(&mut model, &ids, px, max_batch, &kind)?
         } else {
+            if tessera_engine::sizer::counting() {
+                let _ = warm_batch_plans(&mut model, &ids, px, 1, &kind)?;
+            }
             Vec::new()
         };
         let input = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
@@ -509,8 +512,10 @@ fn warm_batch_plans(
     };
     let big = Tensor::f32(vec![max_batch, px, 3], vec![0.0f32; max_batch * px * 3]);
     plan_one(&big)?;
-    let one = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
-    plan_one(&one)?;
+    if max_batch > 1 {
+        let one = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
+        plan_one(&one)?;
+    }
     Ok(big.into_f32().unwrap_or_default())
 }
 
@@ -670,21 +675,24 @@ impl Detector {
         let settings_owned = settings.clone();
         let progress_owned = progress.clone();
         let default_sz = image_size as u64;
+        let scopes = tessera_engine::sizer::Scopes::current();
 
         std::thread::Builder::new()
             .name("tessera-detect".into())
             .spawn(move || {
-                let first = match YoloRunner::open_inner(
-                    &path_owned,
-                    default_sz,
-                    default_sz,
-                    max_batch,
-                    &opts,
-                    None,
-                    &recipe_owned,
-                    &settings_owned,
-                    &progress_owned,
-                ) {
+                let first = match scopes.run(|| {
+                    YoloRunner::open_inner(
+                        &path_owned,
+                        default_sz,
+                        default_sz,
+                        max_batch,
+                        &opts,
+                        None,
+                        &recipe_owned,
+                        &settings_owned,
+                        &progress_owned,
+                    )
+                }) {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));

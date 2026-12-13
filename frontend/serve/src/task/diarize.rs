@@ -52,7 +52,7 @@ fn open_detect(load: &Load, settings: Settings) -> Result<(), String> {
         clip_path: load.given("--clip").map(PathBuf::from),
         classes: o.given.get("--classes").cloned().unwrap_or_default(),
     };
-    let recipe = o.lower.clone().unwrap_or_default();
+    let recipe = o.lowering(None);
     let detector = Arc::new(Detector::open_with(
         &o.model,
         image_size,

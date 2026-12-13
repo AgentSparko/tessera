@@ -731,8 +731,10 @@ impl PromptBank {
             fused: HashMap::new(),
             fused_lru: VecDeque::new(),
         };
-        let tpes = bank.encode_labels(&default_labels)?;
-        bank.default_fused = bank.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
+        if !tessera_engine::sizer::counting() {
+            let tpes = bank.encode_labels(&default_labels)?;
+            bank.default_fused = bank.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
+        }
         Ok(bank)
     }
 
