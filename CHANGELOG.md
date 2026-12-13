@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.6](https://github.com/kindlingai/tessera/compare/v0.7.5...v0.7.6) (2026-12-13)
+
+
+### Bug Fixes
+
+* **detect:** propagate sizer scopes, wire CLI lowering, and enable ureq json in load ([#3158](https://github.com/kindlingai/tessera/issues/3158)) ([5e385bb](https://github.com/kindlingai/tessera/commit/5e385bb91c1829e480d4eb1709d594a96a9d660d))
+* **recipe:** match drafter downloads to the selected runtime settings ([#3160](https://github.com/kindlingai/tessera/issues/3160)) ([c66c88c](https://github.com/kindlingai/tessera/commit/c66c88cdbf523a587cc9872b7d5239362055f1b4))
+
 ## [0.7.5](https://github.com/kindlingai/tessera/compare/v0.7.4...v0.7.5) (2026-12-13)
 
 
