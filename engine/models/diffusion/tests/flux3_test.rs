@@ -49,7 +49,7 @@ fn released_size() {
 
 #[test]
 fn rope_turns_pairs() {
-    let [cos, sin] = rope(&config(32, 2, 8, [1, 1]), &[[1.5, 0.0, 0.0, 0.0]]);
+    let [cos, sin] = rope(AXES, 10_000.0, &[[1.5, 0.0, 0.0, 0.0]]);
     let (fast, slow) = (1.5f64, 0.015f64);
     let want = [fast.cos(), fast.cos(), slow.cos(), slow.cos()];
     assert!(max_abs_diff(&cos[..4], &want.map(|v| v as f32)) < 1e-6);
@@ -283,7 +283,7 @@ fn matches_reference() {
         [input[0].clone(), input[1].clone(), input[2].clone()],
         time.clone(),
     );
-    let [cos, sin] = rope(&c, &ids);
+    let [cos, sin] = rope(c.axes, c.theta, &ids);
     let width = (c.hidden / c.heads) as usize;
     let table = |v| Tensor::f32(vec![1, 9, width], v);
     let inputs = [

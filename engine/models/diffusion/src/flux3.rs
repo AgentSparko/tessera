@@ -432,12 +432,12 @@ pub fn program(c: &Config) -> Graph {
 }
 
 /// RoPE `[cos, sin]` per row, pairs doubled, sines signed.
-pub fn rope(c: &Config, ids: &[[f32; AXES]]) -> [Vec<f32>; 2] {
+pub fn rope(axes: [u64; AXES], theta: f32, ids: &[[f32; AXES]]) -> [Vec<f32>; 2] {
     let mut out = [Vec::new(), Vec::new()];
     for row in ids {
-        for (axis, &width) in c.axes.iter().enumerate() {
+        for (axis, &width) in axes.iter().enumerate() {
             for j in 0..width as usize / 2 {
-                let turns = f64::from(c.theta).powf(-(2.0 * j as f64) / width as f64);
+                let turns = f64::from(theta).powf(-(2.0 * j as f64) / width as f64);
                 let (sin, cos) = (f64::from(row[axis]) * turns).sin_cos();
                 out[0].extend([cos as f32; 2]);
                 out[1].extend([-sin as f32, sin as f32]);

@@ -1,4 +1,4 @@
-use crate::flow::Flow;
+use crate::flow::{Flow, positions_3};
 use tessera_bundle::Overrides;
 use tessera_checkpoint::File;
 use tessera_engine::{Pick, Settings};
@@ -34,7 +34,7 @@ fn matches_torch() {
 fn mock(hook: Option<&mut dyn crate::flow::Hook>) -> Vec<f32> {
     let mut x: Vec<f32> = (0..12).map(|i| i as f32 * 0.1 - 0.5).collect();
     let mut sigmas = vec![1.0, 0.75, 0.5, 0.25, 0.0];
-    let velocity = |x: &[f32], t: f32| Ok(x.iter().map(|v| v * 0.5 - t).collect());
+    let velocity = |x: &[f32], [t, _]: [f32; 2]| Ok(x.iter().map(|v| v * 0.5 - t).collect());
     crate::flow::euler(&mut x, &mut sigmas, 2, hook, velocity).unwrap();
     x
 }
@@ -64,4 +64,14 @@ export function step(s) {
     let mut script = crate::flow::Scripted::new(script.unwrap()).unwrap();
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
+}
+
+/// Text runs along the last axis. The grid halves.
+#[test]
+fn flux3_positions() {
+    let ids = positions_3(2, 2);
+    assert_eq!(ids[1], [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(ids[2], [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(ids[5], [0.0, 0.5, 0.5, 0.0]);
+    assert_eq!(ids.len(), 6);
 }

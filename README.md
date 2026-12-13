@@ -72,6 +72,7 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 | `embeddinggemma-2` | [kindlingai/embeddinggemma-2-exlr8-k4@89e1767](https://huggingface.co/kindlingai/embeddinggemma-2-exlr8-k4/tree/89e1767badd6f15cb3b9cad8293e72019daa9d58) | EmbeddingGemma 2: one vector for each text, for search |
 | `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt |
 | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B@1498bcb](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/tree/1498bcb8aaebb230bae82c34b02ecc4087beebac) | FLUX.2 klein 9B: pictures from a text prompt |
+| `flux3-klein` | [black-forest-labs/flux-3-image-klein@3b767ff](https://huggingface.co/black-forest-labs/flux-3-image-klein/tree/3b767ff9b5261d71645e2ec49d87d298d955238d) | FLUX.3 klein: pictures from a text prompt |
 | `gemma-4-e4b` | [kindlingai/gemma-4-e4b-exlr8@0f1e200](https://huggingface.co/kindlingai/gemma-4-e4b-exlr8/tree/0f1e200dba737d3f2162950ab04614ebce2ab501) | Google Gemma 4 E4B: chat, questions and short writing tasks |
 | `qwen3-0.6b` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B: a small, fast chat model |
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |

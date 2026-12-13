@@ -324,14 +324,16 @@ pub(crate) fn usage() -> String {
     out
 }
 
-/// The pipeline class: the recipe's, else `model_index.json`'s.
+/// The pipeline class: the recipe's, else the model index's.
 fn class(options: &Options) -> Result<String, String> {
-    const FILE: &str = "model_index.json";
-    let index = options.model.join(FILE);
-    let path = index.is_file().then_some(index.as_path());
-    let class = (options.config).read(FILE, path, |k| k.need::<String>(&["_class_name"]));
+    let files = ["model_index.json", "modular_model_index.json"];
+    let held = |file: &&str| options.model.join(file).is_file();
+    let file = files.into_iter().find(held).unwrap_or(files[0]);
+    let path = options.model.join(file);
+    let path = path.is_file().then_some(path.as_path());
+    let class = (options.config).read(file, path, |k| k.need::<String>(&["_class_name"]));
     let task = options.task;
-    class.map_err(|e| format!("--task {task} needs a class in {FILE} or the recipe:\n{e}"))
+    class.map_err(|e| format!("--task {task} needs a class in {file} or the recipe:\n{e}"))
 }
 
 /// The entry the options pick.

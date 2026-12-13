@@ -147,6 +147,54 @@
    ]
   },
   {
+   "family": "flux3-klein",
+   "aliases": [
+    "flux3",
+    "flux 3",
+    "flux3 klein",
+    "flux 3 klein",
+    "black-forest-labs/flux-3-image-klein"
+   ],
+   "license": "other",
+   "gated": true,
+   "picks": [
+    {
+     "recipe": {
+      "name": "flux3-klein",
+      "about": "FLUX.3 klein: pictures from a text prompt",
+      "weights": {
+       "hf": "black-forest-labs/flux-3-image-klein@3b767ff9b5261d71645e2ec49d87d298d955238d"
+      },
+      "config": {
+       "pipeline": {
+        "text_layers": [
+         4,
+         8,
+         12,
+         16,
+         20,
+         24,
+         28,
+         32
+        ],
+        "text_rows": 1024,
+        "steps": 16
+       }
+      },
+      "serve": {
+       "task": "image"
+      }
+     },
+     "needs": {
+      "bytes": 20320947772,
+      "arch": "flux3",
+      "tesserax": ">=0.7.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "gemma-4-e4b",
    "aliases": [
     "gemma",

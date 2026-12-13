@@ -1,14 +1,34 @@
-//! FLUX.2's transformer as a velocity field over latent rows.
+//! FLUX.2 and FLUX.3 transformers as velocity fields over latent rows.
 
 use crate::Error;
 use serde_json::Value;
 use std::path::Path;
 use tessera_bundle::family::flux2::transformer;
-use tessera_bundle::{LoraSpec, Overrides};
+use tessera_bundle::family::flux3;
+use tessera_bundle::{LoraSpec, Overrides, Weights};
 use tessera_engine::flux2::{AXES, LATENT, TIME};
+use tessera_engine::flux3::rope;
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_engine::{Graph, Model, Pins, Recipe, Settings, Tensor};
 use tessera_script::Array;
+
+/// The model for a streamed graph, with its weights loaded.
+fn load(
+    (graph, weights, pins): (Graph, Weights, Pins),
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<Model, Error> {
+    let recipe = Recipe {
+        pins,
+        ..Recipe::default()
+    };
+    let count = graph.weights.len() as u32;
+    let compiling = progress.step("compile", Unit::Items, None);
+    let mut model = Model::open(graph, &recipe, settings)?;
+    compiling.finish();
+    weights.each_counted(progress, count, |_| None, |at, w| model.load_one(at, w))?;
+    Ok(model)
+}
 
 pub struct Flow {
     model: Model,
@@ -17,7 +37,7 @@ pub struct Flow {
 }
 
 /// The timestep's sinusoids, cosines first, matching diffusers.
-fn sinusoids(t: f32) -> Vec<f32> {
+pub(crate) fn sinusoids(t: f32) -> Vec<f32> {
     let half = TIME as usize / 2;
     let at = |i: usize| t * 1000.0 * (-(10_000f32).ln() * i as f32 / half as f32).exp();
     let cos = (0..half).map(|i| at(i).cos());
@@ -53,16 +73,7 @@ impl Flow {
         let reading = progress.step("read model", Unit::Items, None);
         let t = transformer(dir, [seqs as u64, text as u64, rows as u64], config, loras)?;
         reading.finish();
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        let count = t.graph.weights.len() as u32;
-        let compiling = progress.step("compile", Unit::Items, None);
-        let mut model = Model::open(t.graph, &recipe, settings)?;
-        compiling.finish();
-        t.weights
-            .each_counted(progress, count, |_| None, |at, w| model.load_one(at, w))?;
+        let model = load((t.graph, t.weights, t.pins), settings, progress)?;
         Ok(Self { model, text })
     }
 
@@ -86,6 +97,79 @@ impl Flow {
         for axis in positions(self.text, side) {
             inputs.push(Tensor::u32(vec![n, joint], axis.repeat(n)));
         }
+        Ok(self.model.run(&inputs)?[0].floats()?.to_vec())
+    }
+}
+
+/// Scales the image row positions.
+const IMAGE_SCALE: f32 = 0.5;
+
+/// FLUX.3's transformer as a velocity field over latent rows.
+pub(crate) struct Flow3 {
+    model: Model,
+    axes: [u64; AXES],
+    theta: f32,
+    /// Width of a text row.
+    width: usize,
+}
+
+/// Each row's `(t, h, w, l)`: text, then the grid.
+pub(crate) fn positions_3(text: usize, side: usize) -> Vec<[f32; AXES]> {
+    let text = (0..text).map(|l| [0.0, 0.0, 0.0, l as f32]);
+    let cell = |i: usize| {
+        let (h, w) = ((i / side) as f32, (i % side) as f32);
+        [0.0, h * IMAGE_SCALE, w * IMAGE_SCALE, 0.0]
+    };
+    text.chain((0..side * side).map(cell)).collect()
+}
+
+impl Flow3 {
+    /// The model in `dir`, sized for one launch.
+    pub fn open(
+        dir: &Path,
+        settings: &Settings,
+        [seqs, text, rows]: [usize; 3],
+        config: &Overrides,
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        let reading = progress.step("read model", Unit::Items, None);
+        let sizes = [seqs as u64, text as u64, rows as u64, 0];
+        let t = flux3::transformer(dir, sizes, config)?;
+        reading.finish();
+        let model = load((t.graph, t.weights, t.pins), settings, progress)?;
+        let (axes, theta, width) = (t.config.axes, t.config.theta, t.config.text_dim);
+        Ok(Self {
+            model,
+            axes,
+            theta,
+            width: width as usize,
+        })
+    }
+
+    /// Velocity at `t`, on the way to `next`.
+    pub fn velocity(
+        &mut self,
+        latents: &[f32],
+        text: &[f32],
+        side: usize,
+        [t, next]: [f32; 2],
+    ) -> Result<Vec<f32>, Error> {
+        let rows = side * side;
+        let n = latents.len() / (rows * LATENT as usize);
+        let words = text.len() / (n * self.width);
+        let ids = positions_3(words, side);
+        let [cos, sin] = rope(self.axes, self.theta, &ids);
+        let joint = vec![n, words + rows, cos.len() / ids.len()];
+        let time = |t: f32| Tensor::f32(vec![n, TIME as usize], sinusoids(t).repeat(n));
+        let inputs = [
+            Tensor::f32(vec![n, rows, LATENT as usize], latents.to_vec()),
+            Tensor::f32(vec![n, words, self.width], text.to_vec()),
+            time(t),
+            time(0.0),
+            time(next),
+            Tensor::f32(joint.clone(), cos.repeat(n)),
+            Tensor::f32(joint, sin.repeat(n)),
+        ];
         Ok(self.model.run(&inputs)?[0].floats()?.to_vec())
     }
 }
@@ -120,7 +204,7 @@ pub(crate) fn euler(
     sigmas: &mut [f32],
     side: usize,
     mut hook: Option<&mut dyn Hook>,
-    mut velocity: impl FnMut(&[f32], f32) -> Result<Vec<f32>, Error>,
+    mut velocity: impl FnMut(&[f32], [f32; 2]) -> Result<Vec<f32>, Error>,
 ) -> Result<(), Error> {
     let steps = sigmas.len() - 1;
     let channels = x.len() / (side * side).max(1);
@@ -137,7 +221,7 @@ pub(crate) fn euler(
         if let Some(hook) = hook.as_deref_mut() {
             hook.before(&step, x)?;
         }
-        let mut v = velocity(x, sigma)?;
+        let mut v = velocity(x, [sigma, next])?;
         if let Some(hook) = hook.as_deref_mut() {
             hook.after(&mut step, x, &mut v)?;
             if !step.next.is_finite() {

@@ -1,5 +1,5 @@
 use crate::api::Image;
-use crate::klein::sigmas;
+use crate::klein::{shifted, sigmas};
 use crate::png::encode;
 
 /// Diffusers' schedule for 512x512 in 4 steps.
@@ -7,6 +7,15 @@ use crate::png::encode;
 fn shifted_sigmas() {
     let want = [1.0, 0.958_085, 0.883_982, 0.717_497, 0.0];
     for (got, want) in sigmas(1024, 4).iter().zip(want) {
+        assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    }
+}
+
+/// FLUX.3's constant shift of 6.93 in four steps.
+#[test]
+fn constant_shift() {
+    let want = [1.0, 0.954_107, 0.873_897, 0.697_885, 0.0];
+    for (got, want) in shifted(6.93, 4).iter().zip(want) {
         assert!((got - want).abs() < 1e-6, "{got} against {want}");
     }
 }

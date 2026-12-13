@@ -1,0 +1,17 @@
+# black-forest-labs/flux-3-image-klein: a prompt to a picture.
+name = "flux3-klein"
+about = "FLUX.3 klein: pictures from a text prompt"
+
+[weights]
+hf = "black-forest-labs/flux-3-image-klein@3b767ff9b5261d71645e2ec49d87d298d955238d"
+
+# The diffusers pipeline sets these in code, not in a config file.
+[config.pipeline]
+# The Qwen3-VL layers the transformer reads, as hidden states.
+text_layers = [4, 8, 12, 16, 20, 24, 28, 32]
+# Text rows for the longest prompt. Prompts pad to a multiple of 80.
+text_rows = 1024
+steps = 16
+
+[serve]
+task = "image"
