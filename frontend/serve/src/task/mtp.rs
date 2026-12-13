@@ -384,6 +384,8 @@ fn serve_mtp(
             tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
             continue;
         }
+        let parked_profile: Option<tessera_engine::ParkedProfile> =
+            engine.park_profile().map_err(|e| e.to_string())?;
         let mut saved = engine.take_host_kv();
         drop((engine, drafter));
         let explicit_draft = asked.draft.as_ref();
@@ -422,6 +424,9 @@ fn serve_mtp(
             err,
         );
         tuner.attach(&mut engine);
+        if let Some(parked) = parked_profile {
+            engine.resume_profile(parked);
+        }
     }
     let _ = engine.dismiss();
     Ok(())

@@ -13,7 +13,7 @@ mod progress_test;
 pub use backend::{Backend, ByBackend};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Default prefill step rows, and the end of fine buckets.
@@ -67,7 +67,7 @@ type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct AsksInner {
-    count: AtomicUsize,
+    state: AtomicU64,
     on_empty: Mutex<Vec<WakeFn>>,
 }
 
@@ -78,7 +78,7 @@ pub struct Asks(Arc<AsksInner>);
 impl fmt::Debug for Asks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Asks")
-            .field(&self.0.count.load(Ordering::Relaxed))
+            .field(&(self.0.state.load(Ordering::Relaxed) as u32))
             .finish()
     }
 }
@@ -86,13 +86,14 @@ impl fmt::Debug for Asks {
 impl Asks {
     /// Counts one request until the result drops.
     pub fn hold(&self) -> Ask {
-        self.0.count.fetch_add(1, Ordering::AcqRel);
+        self.0.state.fetch_add(1, Ordering::AcqRel);
         Ask(self.0.clone())
     }
 
-    /// Whether any request wants a profile.
-    pub fn wanted(&self) -> bool {
-        self.0.count.load(Ordering::Acquire) > 0
+    /// Whether any request wants a profile, plus the window epoch.
+    pub fn state(&self) -> (bool, u64) {
+        let s = self.0.state.load(Ordering::Acquire);
+        ((s as u32) > 0, s >> 32)
     }
 
     /// Calls `wake` each time the last active `Ask` drops.
@@ -111,14 +112,23 @@ pub struct Ask(Arc<AsksInner>);
 impl fmt::Debug for Ask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Ask")
-            .field(&self.0.count.load(Ordering::Relaxed))
+            .field(&(self.0.state.load(Ordering::Relaxed) as u32))
             .finish()
     }
 }
 
 impl Drop for Ask {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let prev = self
+            .0
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                let count = (s as u32).saturating_sub(1);
+                let epoch = (s >> 32).wrapping_add(u64::from(count == 0));
+                Some((epoch << 32) | u64::from(count))
+            })
+            .unwrap_or(0);
+        if (prev as u32) == 1 {
             let hooks = self
                 .0
                 .on_empty

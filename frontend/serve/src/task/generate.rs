@@ -636,27 +636,34 @@ fn serve(
     ranked: bool,
 ) -> Result<Stopped, String> {
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
-    loop {
-        match seat.next() {
-            Turn::Step { admit } => batch.admitting(admit),
-            Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
-            Turn::Load => continue,
+    let step = || -> Result<Stopped, String> {
+        loop {
+            match seat.next() {
+                Turn::Step { admit } => batch.admitting(admit),
+                Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
+                Turn::Load => continue,
+            }
+            if let Some(recipe) = tuner.and_then(Tuner::take) {
+                seat.stepped((false, batch.running()), batch.bytes());
+                return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
+            }
+            let ready = jobs.ready(batch.busy());
+            if pager.is_none() && !ready.is_empty() {
+                batch.settle().map_err(|e| e.to_string())?;
+            }
+            for job in ready {
+                let (request, sink) = job.into_parts();
+                batch.submit(request, sink);
+            }
+            if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
+                seat.stepped((true, batch.running()), batch.bytes());
+                continue;
+            }
+            batch.step().map_err(|e| e.to_string())?;
+            seat.stepped((batch.busy(), batch.running()), batch.bytes());
         }
-        if let Some(recipe) = tuner.and_then(Tuner::take) {
-            seat.stepped((false, batch.running()), batch.bytes());
-            return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
-        }
-        for job in jobs.ready(batch.busy()) {
-            let (request, sink) = job.into_parts();
-            batch.submit(request, sink);
-        }
-        if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
-            seat.stepped((true, batch.running()), batch.bytes());
-            continue;
-        }
-        batch.step().map_err(|e| e.to_string())?;
-        seat.stepped((batch.busy(), batch.running()), batch.bytes());
-    }
+    };
+    Tuner::track(tuner, step())
 }
 
 /// Model overrides with vision path and embed-overlay fallback.

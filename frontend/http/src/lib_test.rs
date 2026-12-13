@@ -16,7 +16,7 @@ fn stub(r: &Request) -> Response {
             let _ = tx.send("[DONE]".into());
             Response {
                 status: 200,
-                body: Body::Events(rx),
+                body: Body::Events(rx.into()),
             }
         }
         ("POST", "/echo") => Response::json(200, &json!({ "len": r.body.len() })),
@@ -250,4 +250,20 @@ Connection: close
         unsafe { libc::raise(libc::SIGTERM) };
         assert!(Drain::stopped());
     }
+}
+
+#[test]
+fn events_drop_guard() {
+    let (_tx, rx) = mpsc::channel();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct Guard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let ev = crate::Events::guarded(rx, Guard(dropped.clone()));
+    assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    drop(ev);
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
 }

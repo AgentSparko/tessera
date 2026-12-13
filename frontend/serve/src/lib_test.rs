@@ -199,15 +199,23 @@ fn warm_rows_buckets() {
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
 }
 /// A plain batch for a speculative one. Fails once stopped.
-struct Plain<'a>(Batch<'a>, &'a AtomicBool);
+struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);
 
 impl SpecBatch for Plain<'_> {
     fn busy(&self) -> bool {
         self.0.busy()
     }
 
-    fn submit(&mut self, request: Request, sink: Sink) {
+    fn submit(&mut self, request: Request, mut sink: Sink) {
+        if self.2 {
+            sink(tessera_engine::Event::Done(tessera_engine::Reason::Context));
+            return;
+        }
         self.0.submit(request, sink);
+    }
+
+    fn settle(&mut self) -> Result<(), Error> {
+        self.0.settle()
     }
 
     fn step(&mut self) -> Result<bool, Error> {
@@ -239,11 +247,6 @@ fn words() -> Generate {
         audio: None,
         loop_guard: None,
     }
-}
-/// Serves `served` on `engine` in the loop draft servers use.
-fn serving(load: &Load, engine: &mut Engine, served: Served, stop: &AtomicBool) -> String {
-    let mut batch = Plain(Batch::new(engine, Box::new(Fair)), stop);
-    drive_batch(load, &mut batch, served).unwrap_err()
 }
 /// A `--tune` host engine at `shape`, its load and slot.
 fn spec_load(
@@ -288,6 +291,10 @@ impl SpecBatch for Answers {
         self.submitted += 1;
     }
 
+    fn settle(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn step(&mut self) -> Result<bool, Error> {
         self.steps += 1;
         for left in &mut self.left {
@@ -320,25 +327,48 @@ fn drain_on_apply(tuner: &Tuner) {
     drop(queue);
     assert!(drive_tuned(&mut batch, &mut feed, None).unwrap().is_none());
 }
-#[test]
-fn spec_measures() {
+fn check_spec(immediate: bool) {
     spec_load(&[], None, |load, engine, at, slot| {
-        let (live, tuner) = Served::new(load, words(), engine, Some(at), None, true, FULL);
-        let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
-        assert!(live.tune.unwrap().apply(body).is_ok());
-        drain_on_apply(&tuner.unwrap());
+        if !immediate {
+            let (live, tuner) = Served::new(load, words(), engine, Some(at), None, true, FULL);
+            let b = br#"{"recipe":{"shape":[["attn_res:warps",4]]}}"#;
+            assert!(live.tune.unwrap().apply(b).is_ok());
+            drain_on_apply(&tuner.unwrap());
+        }
         let served = Served::new(load, words(), engine, Some(at), None, true, None).0;
         let stop = AtomicBool::new(false);
         let (ended, (got, refused)) = std::thread::scope(|s| {
             let asked = s.spawn(|| ask(slot, &stop));
-            (serving(load, engine, served, &stop), asked.join().unwrap())
+            let mut b = Plain(Batch::new(engine, Box::new(Fair)), &stop, immediate);
+            let e = drive_batch(load, &mut b, served).unwrap_err();
+            (e, asked.join().unwrap())
         });
         let got = got.unwrap();
-        let made = got["launches"].as_u64() > Some(0) && got["tokens"] == 2;
-        assert!(made, "{got}");
+        let l = got["launches"].as_u64();
+        let ok = if immediate { l == Some(0) } else { l > Some(0) };
+        let tok = if immediate { 0 } else { 2 };
+        assert!(ok && got["tokens"] == tok, "{got}");
         assert!(refused.unwrap_err().contains("cannot reload"));
         assert_eq!(ended, Error::Stateful.to_string());
+        let (m, mock) = (slot.wait(), crate::mocks::MockGenerator::default());
+        let (t, tk) = (m.tune.as_deref().unwrap(), m.tokens.as_ref());
+        let b = br#"{"prompt_tokens":3,"tokens":1}"#;
+        assert_eq!(t.measure(b, tk, &mock).unwrap_err(), ended);
     });
+}
+#[test]
+fn spec_measures() {
+    [false, true].into_iter().for_each(check_spec);
+    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), mpsc::channel());
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    let saw = Arc::new(AtomicBool::new(false));
+    let (r2, s2) = (rx.clone(), saw.clone());
+    asks.on_empty(move || s2.store(r2.lock().unwrap().try_recv().is_err(), Ordering::SeqCst));
+    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()));
+    assert!(emit(crate::mocks::token(1, "a")) && asks.state() == (true, 0));
+    assert!(rx.lock().unwrap().try_recv().is_ok() && emit(crate::mocks::done("a", 1)));
+    assert!(saw.load(Ordering::SeqCst) && asks.state() == (false, 1));
+    assert!(rx.lock().unwrap().try_recv().is_ok());
 }
 #[test]
 fn spec_schema() {

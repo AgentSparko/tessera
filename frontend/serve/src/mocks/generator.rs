@@ -147,3 +147,16 @@ impl Generator for StepsMock {
         Ok(())
     }
 }
+
+/// Emits one step, then keeps `Sink` alive without sending `Done`.
+pub(crate) struct HoldMock(pub(crate) Step, pub(crate) Mutex<Option<Sink>>);
+impl Generator for HoldMock {
+    fn supports_guides(&self) -> bool {
+        false
+    }
+    fn generate(&self, _: Vec<u32>, _: Params, mut s: Sink) -> Result<(), Error> {
+        s(self.0.clone());
+        *self.1.lock().unwrap() = Some(s);
+        Ok(())
+    }
+}

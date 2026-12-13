@@ -5,7 +5,7 @@ use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseForma
 use crate::{Model, Slot, Usage, feed_stream, take_meta, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::Ask;
 use tessera_tasks::api::watch::watched;
@@ -62,6 +62,7 @@ struct Started {
     logprobs: bool,
     parsing: Parsing,
     steps: mpsc::Receiver<Step>,
+    ask: AskHold,
 }
 
 fn finish(f: Finish, called: bool) -> &'static str {
@@ -141,16 +142,41 @@ pub(crate) fn budget(
     }
 }
 
-/// Sends steps to `sink`, dropping `ask` once sending stops.
-pub(crate) fn sender(sink: mpsc::Sender<Step>, mut ask: Option<Ask>) -> impl FnMut(Step) -> bool {
-    move |step: Step| {
-        let last = matches!(step, Step::Done { .. });
+/// Shared handle releasing a request's profile hold once.
+#[derive(Clone)]
+pub(crate) struct AskHold(Option<Arc<Mutex<Option<Ask>>>>);
+impl AskHold {
+    pub(crate) fn release(&self) {
+        let ask = self
+            .0
+            .as_ref()
+            .and_then(|a| a.lock().unwrap_or_else(|e| e.into_inner()).take());
+        drop(ask);
+    }
+}
+impl Drop for AskHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+/// Sends steps to `sink`, releasing `ask` before `Done`.
+pub(crate) fn sender(
+    sink: mpsc::Sender<Step>,
+    ask: Option<Ask>,
+) -> (impl FnMut(Step) -> bool, AskHold) {
+    let shared = ask.map(|a| Arc::new(Mutex::new(Some(a))));
+    let hold = AskHold(shared.clone());
+    let emit = move |step: Step| {
+        if matches!(step, Step::Done { .. }) {
+            hold.release();
+        }
         let sent = sink.send(step).is_ok();
-        if last || !sent {
-            drop(ask.take());
+        if !sent {
+            hold.release();
         }
         sent
-    }
+    };
+    (emit, AskHold(shared))
 }
 
 /// Starts the answer to `prompt` on the model's generator.
@@ -208,7 +234,7 @@ fn start(
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
     let (id, route) = fresh_id(kind);
-    let each = sender(sink, ask);
+    let (each, ask) = sender(sink, ask);
     let each = watched(&id, route, &model.info.name, prompt_tokens, each);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
@@ -226,6 +252,7 @@ fn start(
         logprobs: logprobs.is_some(),
         parsing,
         steps,
+        ask,
     })
 }
 
@@ -487,7 +514,7 @@ impl Started {
             };
             let choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
                 Ok(choice) => choice,
-                Err(refused) => return done(out, Some(refused.body())),
+                Err(refused) => return self.done(out, Some(refused.body())),
             };
             if !send(self.body(json!([choice]), None)) {
                 return;
@@ -496,11 +523,11 @@ impl Started {
                 if self.usage {
                     send(self.body(json!([]), Some(&usage)));
                 }
-                return done(out, None);
+                return self.done(out, None);
             }
         }
         // The steps stopped before `Done`.
-        done(out, Some(refuse(500, STOPPED, None).body()));
+        self.done(out, Some(refuse(500, STOPPED, None).body()));
     }
 
     /// Streams parsed content, reasoning and tool calls.
@@ -577,7 +604,7 @@ impl Started {
                             continue;
                         }
                         if let Err(refused) = check(&tc.function.name) {
-                            return done(out, Some(refused.body()));
+                            return self.done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -594,7 +621,7 @@ impl Started {
                             continue;
                         }
                         if let Err(refused) = check(&name) {
-                            return done(out, Some(refused.body()));
+                            return self.done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -638,7 +665,7 @@ impl Started {
             }
             if let Some((reason, tokens, cached)) = end {
                 if forced && calls == 0 {
-                    return done(out, Some(missing_call(&p.tool_choice).body()));
+                    return self.done(out, Some(missing_call(&p.tool_choice).body()));
                 }
                 let chunk_lps = std::mem::take(&mut step_lp);
                 if !send_delta(json!({}), Some(finish(reason, calls > 0)), &chunk_lps) {
@@ -648,10 +675,19 @@ impl Started {
                     let u = (tokens, reasoning.min(tokens), cached, spec.take());
                     send(self.body(json!([]), Some(&u)));
                 }
-                return done(out, None);
+                return self.done(out, None);
             }
         }
-        done(out, Some(refuse(500, STOPPED, None).body()));
+        self.done(out, Some(refuse(500, STOPPED, None).body()));
+    }
+
+    /// Releases any profile hold, then sends `last` and `[DONE]`.
+    fn done(&self, out: &mpsc::Sender<String>, last: Option<Value>) {
+        self.ask.release();
+        if let Some(v) = last {
+            let _ = out.send(v.to_string());
+        }
+        let _ = out.send("[DONE]".into());
     }
 
     fn respond(self) -> Response {
@@ -659,24 +695,17 @@ impl Started {
             return self.whole();
         }
         let (out, events) = mpsc::channel();
+        let guard = self.ask.clone();
         std::thread::spawn(move || self.forward(&out));
         Response {
             status: 200,
-            body: Body::Events(events),
+            body: Body::Events(crate::http::Events::guarded(events, guard)),
         }
     }
 }
 
 /// The error when steps end before `Done`.
 pub(crate) const STOPPED: &str = "the inference worker stopped";
-
-/// Sends `last`, if any, then `[DONE]`.
-fn done(out: &mpsc::Sender<String>, last: Option<Value>) {
-    if let Some(v) = last {
-        let _ = out.send(v.to_string());
-    }
-    let _ = out.send("[DONE]".into());
-}
 
 /// Asks to profile launches while the answer runs.
 const PROFILE: &str = "x-tessera-profile";

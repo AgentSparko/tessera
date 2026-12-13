@@ -49,7 +49,7 @@ pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate
 }
 
 /// A tuner on a model that cannot reload. Applies fail.
-struct Fixed(Tuner);
+struct Fixed(Arc<Tuner>);
 
 impl Tune for Fixed {
     fn schema(&self) -> Value {
@@ -83,6 +83,7 @@ pub(crate) struct Served {
     pub generate: Generate,
     wake: Wake,
     pub tune: Option<Arc<dyn Tune>>,
+    tuner: Option<Arc<Tuner>>,
 }
 
 /// Drafter probe and initial recipe for `--tune`.
@@ -126,25 +127,42 @@ impl Served {
         mode: Option<ReloadMode>,
     ) -> (Self, Option<Arc<Tuner>>) {
         let wake = Wake::default();
-        let (tune, live) = match at {
+        let (tune, live, tuner) = match at {
             Some(at) => {
                 let tuner = build_tuner(load, engine, at, draft, &wake, batched);
                 match mode.filter(|_| load.options.ranks.alone()) {
                     Some(mode) => {
                         let tuner = Arc::new(tuner.reload_mode(mode));
-                        (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
+                        (
+                            Some(tuner.clone() as Arc<dyn Tune>),
+                            Some(tuner.clone()),
+                            Some(tuner),
+                        )
                     }
-                    None => (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None),
+                    None => {
+                        let tuner = Arc::new(tuner);
+                        (
+                            Some(Arc::new(Fixed(tuner.clone())) as Arc<dyn Tune>),
+                            None,
+                            Some(tuner),
+                        )
+                    }
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let served = Self {
             generate,
             wake,
             tune,
+            tuner,
         };
         (served, live)
+    }
+
+    /// Underlying tuner handle, even when reload is disabled.
+    pub(in crate::task) fn tuner(&self) -> Option<Arc<Tuner>> {
+        self.tuner.clone()
     }
 
     /// The job queue. A measure wakes the loop through it.

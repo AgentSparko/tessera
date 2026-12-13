@@ -121,22 +121,30 @@ fn measure_streams() {
             r.spec.as_ref() == Some(&spec) && (r.prompt_tokens, r.tokens, r.cached) == (6, 2, 3);
         assert!(ok && r.first <= r.last && r.last <= Some(r.seconds));
     }
-    let (slot, s) = (slot(), "`streams` takes 1 to 4");
+    let (slot, s, ctx) = (slot(), "`streams` takes 1 to 4", "exceeds context (16)");
     for (raw, want) in [
         (r#"{"prompt_tokens":2,"streams":0}"#, s),
         (r#"{"prompt_tokens":2,"streams":5}"#, s),
+        (r#"{"prompt_tokens":0}"#, "at least 1"),
+        (r#"{"prompt_tokens":17}"#, ctx),
         (r#"{"prompt_tokens":2,"text":""}"#, "`text` has no tokens"),
         ("{}", "give `prompt_tokens` or `prompts`"),
         (r#"{"prompts":[]}"#, "`prompts` takes 1 to 4"),
         (r#"{"prompts":[""]}"#, "`prompts` entry has no tokens"),
+        (r#"{"prompts":["0123456789abcdef0"]}"#, ctx),
         (r#"{"prompts":["a"],"text":"b"}"#, "`prompts` conflicts"),
+        (r#"{"prompts":["a"],"prompt_tokens":99}"#, "conflicts"),
         (r#"{"prompts":["a"],"streams":9}"#, "`prompts` conflicts"),
+        (r#"{"prompt_tokens":2,"tokens":0}"#, "at least 1"),
+        (r#"{"prompt_tokens":2,"tokens":17}"#, ctx),
+        (r#"{"prompt_tokens":2,"tokens":18446744073709551615}"#, ctx),
     ] {
         let mut ask: Value = serde_json::from_str(raw).unwrap();
-        ask["tokens"] = json!(1);
+        if ask.get("tokens").is_none() {
+            ask["tokens"] = json!(1);
+        }
         let (st, b) = json(&slot, "/tune/measure", Some(ask));
-        let msg = b["error"]["message"].as_str().unwrap_or("");
-        assert!(st == 400 && msg.contains(want), "{st}: {msg}");
+        assert!(st == 400 && err_text(&b).contains(want), "{st}: {b}");
     }
     for streams in [8, 65] {
         let ask = json!({"prompt_tokens": 12, "tokens": 1, "streams": streams});

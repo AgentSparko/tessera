@@ -11,7 +11,7 @@ use crate::{Model, Slot, route};
 pub(crate) use chat::{MockChat, TemplateChat};
 use embed::MockEmbed;
 pub use generator::MockGenerator;
-pub(crate) use generator::{StepsMock, done, token};
+pub(crate) use generator::{HoldMock, StepsMock, done, token};
 use image::MockImage;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};

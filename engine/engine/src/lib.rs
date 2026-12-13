@@ -52,6 +52,7 @@ pub use owned::{
     parse_spec_defaults,
 };
 pub use probe::{Launch, Probe};
+pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use step_graph::{StepInput, StepRunner};
@@ -195,13 +196,13 @@ pub struct Engine {
     vocab: Option<usize>,
     /// Carries rank 0's launches to the other ranks.
     control: Option<Box<dyn comm::Transport>>,
-    /// Launches per profile report, and launches since the last.
-    profile: Option<[u64; 2]>,
+    /// Active profiling mode, dynamic or periodic.
+    profile: Option<ranks::ProfileMode>,
     /// Requests that ask for a profile, under dynamic profiling.
     asks: Option<Asks>,
     /// A ranked profile until the next control round carries it.
     held: Option<(u64, tessera_run::Profile)>,
-    carried: Option<(u64, tessera_run::Profile)>,
+    carry: ranks::ProfileCarry,
     /// The last profiles rank 0 gathered from all ranks.
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
@@ -447,10 +448,14 @@ impl Engine {
             taps,
             vocab,
             control: None,
-            profile: settings.profile.map(|every| [every, 0]),
+            profile: settings.profile.map(|every| ranks::ProfileMode::Periodic {
+                every,
+                done: 0,
+                since: 0,
+            }),
             asks: settings.asks.clone(),
             held: None,
-            carried: None,
+            carry: ranks::ProfileCarry::default(),
             ranks: None,
             ple: None,
             slot_visual: vec![None; slots],

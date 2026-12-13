@@ -1,7 +1,9 @@
 //! Graph-sharding variants and causal zigzag ordering across ranks.
 
+use crate::Asks;
 use tessera_graph::Graph;
 use tessera_lower::{Device, Wants};
+use tessera_run::Ranks;
 
 /// Builds the two-microbatch overlap graph and its row threshold.
 pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
@@ -219,4 +221,180 @@ pub(crate) fn zigzag_order(
         }
     }
     Some((perm, inv))
+}
+
+/// Profile state preserved across engine eviction or reload.
+pub struct ParkedProfile {
+    pub(crate) carried: Option<Ranks>,
+    pub(crate) epoch: u64,
+    pub(crate) periodic: Option<(u64, Option<Ranks>)>,
+    pub(crate) asks: Option<Asks>,
+    pub(crate) sink: Option<Box<dyn FnMut(Ranks) + Send>>,
+}
+
+impl Drop for ParkedProfile {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+impl ParkedProfile {
+    /// Emits any carried profile if never resumed.
+    pub(crate) fn flush(&mut self) {
+        if let Some(ranks) = self.carried.take() {
+            match &mut self.sink {
+                Some(sink) => sink(ranks),
+                None => eprintln!("profile of {} launches:\n{ranks}", ranks.launches),
+            }
+        }
+        if let Some((_, Some(ranks))) = self.periodic.take() {
+            eprintln!("profile of {} launches:\n{ranks}", ranks.launches);
+        }
+    }
+}
+
+/// Active profiling mode: dynamic or periodic.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileMode {
+    Dynamic(u64),
+    Periodic { every: u64, done: u64, since: u64 },
+}
+
+impl ProfileMode {
+    pub(super) fn same_on(prev: Option<Self>, next: Self) -> bool {
+        match (prev, next) {
+            (Some(Self::Dynamic(_)), Self::Dynamic(_)) => true,
+            (Some(a), b) => a == b,
+            _ => false,
+        }
+    }
+
+    pub(super) fn keep_on_stop(self, has_asks: bool) -> Option<u64> {
+        match self {
+            Self::Dynamic(launches) => Some(launches),
+            Self::Periodic { since, .. } if !has_asks && since > 0 => Some(since),
+            Self::Periodic { .. } => None,
+        }
+    }
+}
+
+/// Separate dynamic and periodic carried profile state.
+#[derive(Default)]
+pub(crate) struct ProfileCarry {
+    pub(crate) dynamic: Option<tessera_run::Ranks>,
+    pub(crate) periodic: Option<tessera_run::Ranks>,
+    pub(crate) carrying: bool,
+    pub(crate) epoch: u64,
+    pub(crate) sync_periodic: bool,
+}
+
+pub(super) fn decode_profile_mode(payload: &[u8]) -> ProfileMode {
+    match payload.split_first_chunk::<16>() {
+        Some((b, _)) => ProfileMode::Periodic {
+            every: u64::from_le_bytes(b[..8].try_into().expect("8")),
+            done: u64::from_le_bytes(b[8..].try_into().expect("8")),
+            since: 0,
+        },
+        None => ProfileMode::Dynamic(0),
+    }
+}
+
+pub(super) fn encode_periodic_on(tag: u32, every: u64, done: u64) -> [u8; 20] {
+    let mut buf = [0u8; 20];
+    buf[..4].copy_from_slice(&tag.to_le_bytes());
+    buf[4..12].copy_from_slice(&every.to_le_bytes());
+    buf[12..20].copy_from_slice(&done.to_le_bytes());
+    buf
+}
+
+pub(super) fn emit_ranks(
+    profiled: &mut Option<Box<dyn FnMut(Ranks) + Send>>,
+    alone: bool,
+    ranks: &Ranks,
+) {
+    match profiled {
+        Some(sink) => sink(ranks.clone()),
+        None if alone && ranks.profiles.len() == 1 => {
+            if let Some(p) = &ranks.profiles[0] {
+                eprintln!(
+                    "profile of {} launches:\n{}",
+                    ranks.launches,
+                    p.report(ranks.launches)
+                );
+            }
+        }
+        None => eprintln!("profile of {} launches:\n{ranks}", ranks.launches),
+    }
+}
+
+pub(super) fn single_rank(launches: u64, profile: tessera_run::Profile) -> tessera_run::Ranks {
+    tessera_run::Ranks {
+        launches,
+        profiles: vec![Some(profile)],
+    }
+}
+
+pub(super) fn merge_ranks(
+    carried: Option<tessera_run::Ranks>,
+    now: Option<tessera_run::Ranks>,
+) -> Option<tessera_run::Ranks> {
+    match (carried, now) {
+        (Some(mut a), Some(b)) => {
+            a.launches += b.launches;
+            let len = a.profiles.len().max(b.profiles.len());
+            a.profiles.resize_with(len, || None);
+            for (slot, next) in a.profiles.iter_mut().zip(b.profiles) {
+                match (slot.as_mut(), next) {
+                    (Some(p0), Some(p1)) => p0.merge(p1),
+                    (None, Some(p1)) => *slot = Some(p1),
+                    _ => {}
+                }
+            }
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// Encodes COW page copies for follower ranks.
+pub(super) fn encode_copies(
+    words: &mut tessera_engine_comm::Writer,
+    copies: &[(usize, tessera_kv::PageCopy, Option<bool>)],
+) {
+    words.u32(copies.len() as u32);
+    for &(page, c, sparse) in copies {
+        let sp = match sparse {
+            None => 0u32,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        words
+            .u32(page as u32)
+            .u32(c.from)
+            .u32(c.to)
+            .u32(c.rows as u32)
+            .u32(sp);
+    }
+}
+
+/// Decodes COW page copies from `words`.
+pub(super) fn decode_copies(
+    words: &mut tessera_engine_comm::Reader<'_>,
+) -> Option<Vec<(usize, tessera_kv::PageCopy, Option<bool>)>> {
+    let n = words.u32()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let page = words.u32()? as usize;
+        let from = words.u32()?;
+        let to = words.u32()?;
+        let rows = words.u32()? as usize;
+        let sparse = match words.u32()? {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return None,
+        };
+        out.push((page, tessera_kv::PageCopy { from, to, rows }, sparse));
+    }
+    Some(out)
 }

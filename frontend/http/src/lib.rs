@@ -74,13 +74,42 @@ impl Request {
     }
 }
 
+/// Server-sent event stream with an optional drop guard.
+pub struct Events {
+    rx: Receiver<String>,
+    _guard: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl Events {
+    /// Wraps `rx` with a stream drop guard.
+    pub fn guarded(rx: Receiver<String>, guard: impl std::any::Any + Send) -> Self {
+        Self {
+            rx,
+            _guard: Some(Box::new(guard)),
+        }
+    }
+}
+
+impl From<Receiver<String>> for Events {
+    fn from(rx: Receiver<String>) -> Self {
+        Self { rx, _guard: None }
+    }
+}
+
+impl std::ops::Deref for Events {
+    type Target = Receiver<String>;
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
 pub enum Body {
     Full {
         content_type: &'static str,
         bytes: Vec<u8>,
     },
     /// One `data:` line per item, until the sender drops.
-    Events(Receiver<String>),
+    Events(Events),
     /// Raw binary chunks written with chunked transfer encoding.
     Stream {
         content_type: &'static str,

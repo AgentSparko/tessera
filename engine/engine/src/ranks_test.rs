@@ -48,8 +48,13 @@ fn buckets_under_double() {
     }
 }
 
-fn open_vis(g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>) -> Engine {
-    let settings = host_settings();
+fn open_vis(
+    g: tessera_graph::Graph,
+    links: Option<[tessera_engine_comm::Sockets; 2]>,
+    periodic: Option<u64>,
+) -> Engine {
+    let mut settings = host_settings();
+    settings.profile = periodic;
     let stored = float_weights(&g, 13);
     let mut eng = match links {
         Some([sums, ctrl]) => Engine::open_ranked(
@@ -75,9 +80,9 @@ fn ranks_sync_visual() {
     let g = stepper::<PlainLatent>(&cfg);
     let [[s0, s1], [c0, c1]] = loopback_links();
     let g1 = g.clone();
-    let follower = std::thread::spawn(move || open_vis(g1, Some([s1, c1])).follow().unwrap());
-    let mut lead = open_vis(g.clone(), Some([s0, c0]));
-    let mut alone = open_vis(g, None);
+    let follower = std::thread::spawn(move || open_vis(g1, Some([s1, c1]), None).follow().unwrap());
+    let mut lead = open_vis(g.clone(), Some([s0, c0]), None);
+    let mut alone = open_vis(g, None, None);
 
     let vis = VisualPrompt {
         embeddings: (0..2 * hidden)
@@ -265,4 +270,79 @@ fn split_batch_overlaps_glm53() {
         "expected >= 9 overlapped body comms, got {overlapped} of {}",
         comm_steps.len()
     );
+}
+
+#[test]
+fn ranks_park_profile_carries() {
+    let g = stepper::<PlainLatent>(&Config::hy4_small());
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let g1 = g.clone();
+    let follower =
+        std::thread::spawn(move || open_vis(g1, Some([s1, c1]), Some(2)).follow().unwrap());
+    let mut lead = open_vis(g.clone(), Some([s0, c0]), Some(2));
+    // Pure periodic=2 keeps cadence across park and reports 2.
+    let p = lead.park_profile().unwrap().unwrap();
+    assert!(lead.ranks().is_none());
+    lead.resume_profile(p);
+    lead.step(&[row(0, 2, 0)]).unwrap();
+    let p = lead.park_profile().unwrap().unwrap();
+    assert!(lead.ranks().is_none());
+    lead.resume_profile(p);
+    lead.step(&[row(0, 3, 1)]).unwrap();
+    lead.step(&[row(0, 4, 2)]).unwrap();
+    let p = lead.park_profile().unwrap().unwrap();
+    let ok2 = |r: &tessera_run::Ranks, n| {
+        r.launches == n && r.profiles.len() == 2 && r.profiles.iter().all(Option::is_some)
+    };
+    assert!(lead.ranks().is_some_and(|r| ok2(r, 2)));
+    lead.resume_profile(p);
+    lead.step(&[row(0, 5, 3)]).unwrap();
+    let (asks, (tx, rx)) = (crate::Asks::default(), std::sync::mpsc::channel());
+    // Attach after periodic carry discards stale periodic state.
+    lead.profile_into(asks.clone(), Box::new(move |r| _ = tx.send(r)));
+    let ticket = asks.hold();
+    let p = lead.park_profile().unwrap().unwrap();
+    assert!(rx.try_recv().is_err());
+    lead.resume_profile(p);
+    lead.settle().unwrap();
+    lead.step(&[row(0, 2, 4)]).unwrap();
+    let _ = (drop(ticket), lead.settle().unwrap());
+    let got = rx.try_recv().unwrap();
+    assert!(ok2(&got, 1) && rx.try_recv().is_err());
+    // Mid-window park carries ranked profiles until ticket release.
+    let ticket = asks.hold();
+    lead.settle().unwrap();
+    lead.step(&[row(0, 3, 5)]).unwrap();
+    let parked = lead.park_profile().unwrap().unwrap();
+    assert!(rx.try_recv().is_err());
+    lead.resume_profile(parked);
+    lead.settle().unwrap();
+    lead.step(&[row(0, 4, 6)]).unwrap();
+    drop(ticket);
+    lead.settle().unwrap();
+    let got = rx.try_recv().expect("merged ranked profile");
+    assert!(ok2(&got, 2) && rx.try_recv().is_err());
+    // Pre-launch and raced park never emit early.
+    for i in 0..8u32 {
+        let bar = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (b2, a2) = (bar.clone(), asks.clone());
+        let h = (i > 0).then(|| std::thread::spawn(move || (b2.wait(), a2.hold()).1));
+        let pre = h.is_none().then(|| asks.hold());
+        let _ = h.is_some().then(|| bar.wait());
+        let parked = lead.park_profile().unwrap().unwrap();
+        let ticket = pre.unwrap_or_else(|| h.unwrap().join().unwrap());
+        assert!(rx.try_recv().is_err(), "early emit on iter {i}");
+        lead.resume_profile(parked);
+        lead.settle().unwrap();
+        lead.step(&[row(0, 2 + (i % 4), 2 + (i % 4))]).unwrap();
+        let _ = (drop(ticket), lead.settle().unwrap());
+        let got = rx.try_recv().unwrap();
+        assert!(ok2(&got, 1) && rx.try_recv().is_err());
+    }
+    assert!(lead.dismiss().is_ok() && follower.join().is_ok());
+    // Periodic `u64::MAX` never collides with dynamic mode.
+    let mut max_eng = open_vis(g, None, Some(u64::MAX));
+    let parked = max_eng.park_profile().unwrap().unwrap();
+    assert!(parked.carried.is_none() && matches!(parked.periodic, Some((u64::MAX, None))));
+    drop(parked);
 }

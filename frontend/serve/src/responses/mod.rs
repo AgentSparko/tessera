@@ -4,7 +4,7 @@
 mod responses_test;
 mod stream;
 
-use crate::answer::{ask, budget, force_prefix, sampling, sender};
+use crate::answer::{AskHold, ask, budget, force_prefix, sampling, sender};
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
 use crate::{Model, Slot, thinking_budget, with_model};
@@ -633,6 +633,7 @@ struct Started {
     forced_prefix: String,
     steps: mpsc::Receiver<Step>,
     store: Arc<dyn ResponseStore>,
+    ask: AskHold,
 }
 
 /// Starts one `/v1/responses` generation.
@@ -754,7 +755,7 @@ fn start(
     let input_tokens = prompt.len();
     let (sink, steps) = mpsc::channel();
     let id = next_id("resp");
-    let each = sender(sink, ask);
+    let (each, ask) = sender(sink, ask);
     let each = watch::watched(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
         .generate(prompt, params, Box::new(each))
@@ -795,6 +796,7 @@ fn start(
         forced_prefix,
         steps,
         store,
+        ask,
     })
 }
 
@@ -804,10 +806,11 @@ impl Started {
             return stream::whole(self);
         }
         let (out, events) = mpsc::channel();
+        let guard = self.ask.clone();
         std::thread::spawn(move || stream::forward(self, &out));
         Response {
             status: 200,
-            body: Body::Events(events),
+            body: Body::Events(crate::http::Events::guarded(events, guard)),
         }
     }
 }

@@ -12,53 +12,16 @@ use tessera_run::{Profile, Ranks, Run};
 
 mod variants;
 
+pub use variants::ParkedProfile;
 #[cfg(test)]
 pub(crate) use variants::row_bucket_for;
 pub(crate) use variants::{
-    Variant, Variants, bucket_ranks, build_owned, build_split, graph_row_cap, order_free,
-    pick_graph, row_bucket_capped, zigzag_order,
+    ProfileCarry, ProfileMode, Variant, Variants, bucket_ranks, build_owned, build_split,
+    graph_row_cap, order_free, pick_graph, row_bucket_capped, zigzag_order,
 };
-
-/// Profile state preserved while an engine is evicted.
-pub(crate) struct ParkedProfile {
-    pub(crate) carried: Option<(u64, Profile)>,
-    pub(crate) asks: Option<Asks>,
-    pub(crate) sink: Option<Box<dyn FnMut(Ranks) + Send>>,
-}
-
-impl ParkedProfile {
-    /// Emits any carried profile if never resumed.
-    pub(crate) fn flush(&mut self) {
-        let Some((launches, profile)) = self.carried.take() else {
-            return;
-        };
-        match &mut self.sink {
-            Some(sink) => sink(Ranks {
-                launches,
-                profiles: vec![Some(profile)],
-            }),
-            None => eprintln!(
-                "profile of {launches} launches:\n{}",
-                profile.report(launches)
-            ),
-        }
-    }
-}
-
-fn merge_carried(
-    carried: Option<(u64, Profile)>,
-    now: Option<(u64, Profile)>,
-) -> Option<(u64, Profile)> {
-    match (carried, now) {
-        (Some((l0, mut p0)), Some((l1, p1))) => {
-            p0.merge(p1);
-            Some((l0 + l1, p0))
-        }
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
+use variants::{
+    decode_copies, decode_profile_mode, encode_copies, encode_periodic_on, merge_ranks, single_rank,
+};
 
 impl Engine {
     /// Opens the rank `sums` names. Launches cross on `control`.
@@ -285,7 +248,7 @@ impl Engine {
                 LAUNCH => return Ok(Heard::Launch(rest.to_vec())),
                 TUNE => return Ok(Heard::Tune(rest.to_vec())),
                 SET_VISUAL => self.apply_visual(rest),
-                tag => self.profile_ranked(tag == PROFILE_ON),
+                tag => self.profile_ranked(tag == PROFILE_ON, rest),
             }
             mine = self
                 .held
@@ -313,10 +276,20 @@ impl Engine {
             return;
         };
         let profiles = std::iter::once(Some(own)).chain(others).collect();
-        let ranks = Ranks { launches, profiles };
+        let now = Ranks { launches, profiles };
+        let carry = if self.asks.is_some() {
+            &mut self.carry.dynamic
+        } else {
+            &mut self.carry.periodic
+        };
+        let ranks = merge_ranks(carry.take(), Some(now)).expect("some");
+        if self.carry.carrying {
+            *carry = Some(ranks);
+            return;
+        }
         match &mut self.profiled {
             Some(sink) => sink(ranks.clone()),
-            None => eprintln!("profile of {launches} launches:\n{ranks}"),
+            None => eprintln!("profile of {} launches:\n{ranks}", ranks.launches),
         }
         self.ranks = Some(ranks);
     }
@@ -325,6 +298,9 @@ impl Engine {
     pub fn profile_into(&mut self, asks: Asks, sink: Box<dyn FnMut(Ranks) + Send>) {
         self.asks = Some(asks);
         self.profiled = Some(sink);
+        self.held = None;
+        self.carry.periodic = None;
+        self.carry.sync_periodic = false;
     }
 
     /// Seconds per kernel and phase since the last take.
@@ -332,73 +308,114 @@ impl Engine {
         self.runner.take_profile()
     }
 
-    /// Gives one rank's profile to the sink, else prints it.
-    fn hand(&mut self, launches: u64, profile: Profile) {
-        match &mut self.profiled {
-            Some(sink) => sink(Ranks {
-                launches,
-                profiles: vec![Some(profile)],
-            }),
-            None => eprintln!(
-                "profile of {launches} launches:\n{}",
-                profile.report(launches)
-            ),
+    /// Gives finished ranks to the sink, else prints them.
+    fn hand_ranks(&mut self, ranks: Ranks) {
+        variants::emit_ranks(&mut self.profiled, self.control.is_none(), &ranks);
+        if self.control.is_some() {
+            self.ranks = Some(ranks);
         }
     }
 
     /// Hands on the profile once every so many launches.
     pub(crate) fn report(&mut self) {
-        let Some([every, done]) = &mut self.profile else {
+        let Some(mode) = &mut self.profile else {
             return;
         };
-        *done += 1;
-        if *done < *every {
-            return;
-        }
-        let launches = std::mem::take(done);
-        let now = self.take_profile().map(|p| (launches, p));
-        let Some((launches, profile)) = merge_carried(self.carried.take(), now) else {
+        let launches = match mode {
+            ProfileMode::Dynamic(launches) => {
+                *launches += 1;
+                return;
+            }
+            ProfileMode::Periodic { every, done, since } => {
+                *done += 1;
+                *since += 1;
+                if *done < *every || self.asks.is_some() {
+                    return;
+                }
+                *done = 0;
+                std::mem::take(since)
+            }
+        };
+        let Some(profile) = self.take_profile() else {
             return;
         };
         match self.control {
             Some(_) => self.held = Some((launches, profile)),
-            None => self.hand(launches, profile),
+            None => {
+                let now = Some(single_rank(launches, profile));
+                if let Some(ranks) = merge_ranks(self.carry.periodic.take(), now) {
+                    self.hand_ranks(ranks);
+                }
+            }
         }
     }
 
     /// Starts or stops profiling. Stopping holds the profile.
-    fn profile_ranked(&mut self, on: bool) {
-        if on == self.profile.is_some() {
+    fn profile_ranked(&mut self, on: bool, payload: &[u8]) {
+        let next = decode_profile_mode(payload);
+        if (on && ProfileMode::same_on(self.profile, next)) || (!on && self.profile.is_none()) {
             return;
         }
-        let launches = self.profile.take().map_or(0, |[_, done]| done);
-        if !on {
-            let now = self.take_profile().map(|p| (launches, p));
-            self.held = merge_carried(self.carried.take(), now);
+        let keep = self
+            .profile
+            .take()
+            .filter(|_| !on)
+            .and_then(|m| m.keep_on_stop(self.asks.is_some()));
+        if let Some(launches) = keep {
+            self.held = self.take_profile().map(|p| (launches, p));
+        } else {
+            self.held = None;
+            let _ = self.take_profile();
         }
         self.runner.profiling(on);
-        self.profile = on.then_some([u64::MAX, 0]);
+        self.profile = on.then_some(next);
     }
 
     fn switch_profile(&mut self, on: bool) -> Result<(), Error> {
-        let tag = match on {
-            true => PROFILE_ON,
-            false => PROFILE_OFF,
+        let tag = if on { PROFILE_ON } else { PROFILE_OFF }.to_le_bytes();
+        let pending = if !on && self.asks.is_none() {
+            self.held.take()
+        } else {
+            None
         };
-        let tag = tag.to_le_bytes();
-        self.profile_ranked(on);
+        self.profile_ranked(on, &[]);
         if self.control.is_none() {
-            if let Some((launches, profile)) = self.held.take() {
-                self.hand(launches, profile);
+            if !on {
+                let now = self.held.take().map(|(l, p)| single_rank(l, p));
+                let carry = if self.asks.is_some() {
+                    &mut self.carry.dynamic
+                } else {
+                    &mut self.carry.periodic
+                };
+                if let Some(ranks) = merge_ranks(carry.take(), now) {
+                    if self.carry.carrying {
+                        *carry = Some(ranks);
+                    } else {
+                        self.hand_ranks(ranks);
+                    }
+                }
             }
             return Ok(());
         }
         // Other ranks send their profiles one round after the tag.
         let held = self.held.take();
-        self.round(&tag)?;
+        self.held = pending;
+        let carrying = self.carry.carrying;
+        if self.held.is_some() {
+            self.carry.carrying = false;
+        }
+        let r1 = self.round(&tag);
+        self.carry.carrying = carrying;
+        r1?;
         if !on {
             self.held = held;
             self.round(&tag)?;
+            if !self.carry.carrying
+                && self.asks.is_some()
+                && let Some(ranks) = self.carry.dynamic.take()
+            {
+                self.hand_ranks(ranks);
+            }
         }
         Ok(())
     }
@@ -408,63 +425,108 @@ impl Engine {
         let Some(asks) = &self.asks else {
             return Ok(());
         };
-        let on = asks.wanted();
+        let (on, epoch) = asks.state();
         let lead = self.control.as_ref().is_none_or(|c| c.rank() == 0);
         if !lead {
             return Ok(());
         }
         if !on && self.profile.is_none() {
-            if let Some((launches, profile)) = self.carried.take() {
-                self.hand(launches, profile);
+            if let Some(ranks) = self.carry.dynamic.take() {
+                self.hand_ranks(ranks);
             }
             return Ok(());
         }
-        if on == self.profile.is_some() {
-            return Ok(());
+        let dynamic = matches!(self.profile, Some(ProfileMode::Dynamic(_)));
+        if on && dynamic {
+            if self.carry.epoch == epoch {
+                return Ok(());
+            }
+            self.switch_profile(false)?;
+        }
+        if on {
+            if self.carry.epoch != epoch
+                && let Some(ranks) = self.carry.dynamic.take()
+            {
+                self.hand_ranks(ranks);
+            }
+            self.carry.epoch = epoch;
         }
         self.switch_profile(on)
     }
 
-    /// Saves or flushes active profile data before eviction.
-    pub(crate) fn park_profile(&mut self) -> Result<Option<ParkedProfile>, Error> {
-        self.settle()?;
-        let carried = if self.control.is_some() {
-            let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
-            if lead && self.profile.is_some() {
-                self.switch_profile(false)?;
-            }
-            self.carried.take()
-        } else {
-            let now = if let Some([_, done]) = self.profile.take() {
-                let taken = self.take_profile().map(|p| (done, p));
-                self.runner.profiling(false);
-                taken
-            } else {
-                None
-            };
-            merge_carried(self.carried.take(), now)
+    /// Saves or flushes active profile data before eviction or reload.
+    pub fn park_profile(&mut self) -> Result<Option<ParkedProfile>, Error> {
+        let lead = self.control.as_ref().is_none_or(|c| c.rank() == 0);
+        let (wanted, epoch) = self.asks.as_ref().map_or((false, 0), Asks::state);
+        let save_periodic = match (self.asks.is_none(), self.profile) {
+            (true, Some(ProfileMode::Periodic { every, .. })) => Some(every),
+            _ => None,
         };
-        let asks = self.asks.clone();
-        let sink = self.profiled.take();
-        if carried.is_none() && asks.is_none() && sink.is_none() {
+        let was_periodic = matches!(self.profile, Some(ProfileMode::Periodic { .. }));
+        let ended = self.asks.is_some() && (!wanted || self.carry.epoch != epoch);
+        self.carry.sync_periodic = false;
+        if lead && self.profile.is_some() {
+            self.carry.carrying = !ended || was_periodic;
+            let res = self.switch_profile(false);
+            self.carry.carrying = false;
+            res?;
+        }
+        if lead
+            && ended
+            && let Some(ranks) = self.carry.dynamic.take()
+        {
+            self.hand_ranks(ranks);
+        }
+        let periodic = save_periodic.map(|every| (every, self.carry.periodic.take()));
+        let (carried, asks, sink) = (
+            self.carry.dynamic.take(),
+            self.asks.clone(),
+            self.profiled.take(),
+        );
+        if carried.is_none() && periodic.is_none() && asks.is_none() && sink.is_none() {
             return Ok(None);
         }
         Ok(Some(ParkedProfile {
             carried,
+            epoch: self.carry.epoch,
+            periodic,
             asks,
             sink,
         }))
     }
 
-    /// Restores profile state preserved across eviction.
-    pub(crate) fn resume_profile(&mut self, parked: ParkedProfile) {
+    /// Restores profile state preserved across eviction or reload.
+    pub fn resume_profile(&mut self, mut parked: ParkedProfile) {
         if self.asks.is_none() {
-            self.asks = parked.asks;
+            self.asks = parked.asks.take();
         }
         if self.profiled.is_none() {
-            self.profiled = parked.sink;
+            self.profiled = parked.sink.take();
         }
-        self.carried = merge_carried(self.carried.take(), parked.carried);
+        if self.asks.is_none()
+            && let Some((every, carried)) = parked.periodic.take()
+        {
+            if self.profile.is_none() || carried.is_some() {
+                let merged = merge_ranks(self.carry.periodic.take(), carried);
+                let done = merged.as_ref().map_or(0, |r| r.launches);
+                self.runner.profiling(true);
+                self.profile = Some(ProfileMode::Periodic {
+                    every,
+                    done,
+                    since: 0,
+                });
+                self.carry.periodic = merged;
+                self.carry.sync_periodic = self.control.is_some();
+            }
+        } else {
+            parked.periodic = None;
+        }
+        if self.asks.is_some() && parked.carried.is_some() {
+            self.carry.epoch = parked.epoch;
+            self.carry.dynamic = merge_ranks(self.carry.dynamic.take(), parked.carried.take());
+        } else {
+            parked.carried = None;
+        }
     }
 
     /// The last profiles rank 0 gathered, one per rank.
@@ -483,6 +545,12 @@ impl Engine {
         match &self.control {
             Some(control) if control.rank() == 0 => {}
             _ => return Ok(()),
+        }
+        if self.carry.sync_periodic {
+            self.carry.sync_periodic = false;
+            if let Some(ProfileMode::Periodic { every, done, .. }) = self.profile {
+                self.round(&encode_periodic_on(PROFILE_ON, every, done))?;
+            }
         }
         let patches = self
             .lanes
@@ -845,44 +913,6 @@ pub(crate) fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)>
             spans,
         }),
     ))
-}
-
-/// Encodes COW page copies for follower ranks.
-fn encode_copies(words: &mut Writer, copies: &[(usize, PageCopy, Option<bool>)]) {
-    words.u32(copies.len() as u32);
-    for &(page, c, sparse) in copies {
-        let sp = match sparse {
-            None => 0u32,
-            Some(false) => 1,
-            Some(true) => 2,
-        };
-        words
-            .u32(page as u32)
-            .u32(c.from)
-            .u32(c.to)
-            .u32(c.rows as u32)
-            .u32(sp);
-    }
-}
-
-/// Decodes COW page copies from `words`.
-fn decode_copies(words: &mut Reader<'_>) -> Option<Vec<(usize, PageCopy, Option<bool>)>> {
-    let n = words.u32()? as usize;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let page = words.u32()? as usize;
-        let from = words.u32()?;
-        let to = words.u32()?;
-        let rows = words.u32()? as usize;
-        let sparse = match words.u32()? {
-            0 => None,
-            1 => Some(false),
-            2 => Some(true),
-            _ => return None,
-        };
-        out.push((page, PageCopy { from, to, rows }, sparse));
-    }
-    Some(out)
 }
 
 /// A launch as words: head, wants, patches, copies, rows, picks.

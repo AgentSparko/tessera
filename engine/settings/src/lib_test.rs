@@ -10,15 +10,17 @@ fn asks_empty_wakes() {
     asks.on_empty(move || _ = hit.fetch_add(1, Ordering::Relaxed));
     let first = asks.hold();
     let second = asks.hold();
-    assert!(asks.wanted());
+    assert_eq!(asks.state(), (true, 0));
     drop(first);
-    assert!(asks.wanted());
+    assert_eq!(asks.state(), (true, 0));
     assert_eq!(wakes.load(Ordering::Relaxed), 0);
     drop(second);
-    assert!(!asks.wanted());
+    assert_eq!(asks.state(), (false, 1));
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
     let again = asks.hold();
+    assert_eq!(asks.state(), (true, 1));
     drop(again);
+    assert_eq!(asks.state(), (false, 2));
     assert_eq!(wakes.load(Ordering::Relaxed), 2);
 }
 

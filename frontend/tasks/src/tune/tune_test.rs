@@ -2,6 +2,7 @@ use super::*;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use tessera_engine::decoder::{Config, stepper};
+use tessera_engine::testing as te;
 use tessera_engine::{Engine, KnobEntry, KnobTable, Knobs, Norm, Recipe, Target};
 
 #[test]
@@ -46,8 +47,10 @@ fn tune_helpers() {
     assert_eq!(reload_plan(true, true, true), ReloadPlan::DraftThenLive);
     assert_eq!(reload_plan(true, false, true), ReloadPlan::Both);
     let g = stepper::<Norm, tessera_engine::shared::Swiglu>(&Config::toy(1, 16));
-    let (s, now) = (tessera_engine::testing::host_settings(), Recipe::default());
-    let probe = Engine::open(g.clone(), 16, &now, &s).unwrap().probe();
+    let (mut s, now) = (te::host_settings(), Recipe::default());
+    s.profile = Some(1);
+    let mut eng = Engine::open(g.clone(), 16, &now, &s).unwrap();
+    let probe = eng.probe();
     let p = |shape: Value| Map::from_iter([("shape".into(), shape)]);
     let dup = json!([["attn_res:warps", 4], ["attn_res:warps", 4]]);
     for (s, want) in [
@@ -98,4 +101,37 @@ fn tune_helpers() {
     assert!(fk("kv", "grow_percent")["default"] == 200);
     assert!(fk("spec", "suffix_max")["live"] == true);
     assert!(fk("spec", "tree_budget")["live"] == false);
+    let bus = Arc::new(ProfileBus::default());
+    assert!(bus.check().unwrap_err().contains("stopped"));
+    let mut sink = bus.attach_sink();
+    let mk = |launches| Ranks {
+        launches,
+        profiles: vec![],
+    };
+    let _ = (sink(mk(9)), bus.check().unwrap(), sink(mk(1)));
+    let w = (bus.arm().unwrap(), sink(mk(2))).0;
+    assert_eq!(w.recv().unwrap().launches, 2);
+    let _ = (drop(bus.arm().unwrap()), sink(mk(7)));
+    let w = bus.arm().unwrap();
+    let err = std::thread::scope(|s| (s.spawn(move || w.recv()), drop(sink)).0.join().unwrap());
+    assert!(err.unwrap_err().contains("stopped"));
+    let (_s, w) = (bus.attach_sink(), bus.arm().unwrap());
+    let err = std::thread::scope(|s| {
+        let h = s.spawn(move || w.recv());
+        bus.abort("boom");
+        h.join().unwrap().unwrap_err()
+    });
+    assert_eq!(err, "boom");
+    // Periodic profile=1 and 1->0->1 rollover isolate dynamic windows.
+    eng.load(&te::float_weights(&g, 7)).unwrap();
+    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), std::sync::mpsc::channel());
+    eng.profile_into(asks.clone(), Box::new(move |r| _ = tx.send(r)));
+    let (t1, _) = (asks.hold(), eng.settle().unwrap());
+    let _ = [(2, 0), (3, 1)].map(|(t, p)| eng.step(&[te::row(0, t, p)]).unwrap());
+    let ((), t2) = (assert!(rx.try_recv().is_err()), (drop(t1), asks.hold()).1);
+    eng.settle().unwrap();
+    assert_eq!(rx.try_recv().unwrap().launches, 2);
+    assert!(eng.step(&[te::row(0, 4, 2)]).is_ok() && rx.try_recv().is_err());
+    let _ = (drop(t2), eng.settle().unwrap());
+    assert!(rx.try_recv().unwrap().launches == 1 && rx.try_recv().is_err());
 }

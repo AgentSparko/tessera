@@ -242,14 +242,6 @@ pub struct Parked {
     load: LoadGauge,
 }
 
-impl Drop for Parked {
-    fn drop(&mut self) {
-        if let Some(mut profile) = self.profile.take() {
-            profile.flush();
-        }
-    }
-}
-
 /// Many answers over one engine, a step at a time.
 pub struct Batch<'a> {
     engine: &'a mut Engine,
@@ -793,6 +785,11 @@ impl<'a> Batch<'a> {
         let w = self.waiting.len() + self.paused.len();
         self.load
             .set((self.active.len() + self.reading.len(), w), 0);
+    }
+
+    /// Starts or flushes dynamic profiling on the engine.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.engine.settle()
     }
 
     /// One step of the policy's rows. False when nothing ran.

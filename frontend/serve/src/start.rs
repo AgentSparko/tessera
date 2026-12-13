@@ -707,6 +707,9 @@ pub(crate) fn check_auth(
 /// Loads the model into `slot`.
 fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), String> {
     let mut settings = tessera_frontend_settings::read();
+    if settings.asks.is_some() {
+        settings.asks = Some(tessera_engine::Asks::default());
+    }
     settings.names = options.names.clone().or(settings.names);
     settings.weight_streaming |= options.allow_weight_streaming;
     settings.weight_staging |= options.stage_weights;

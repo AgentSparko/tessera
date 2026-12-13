@@ -455,6 +455,7 @@ impl_spec_run!(Speculate<'_>);
 pub(crate) trait SpecBatch {
     fn busy(&self) -> bool;
     fn submit(&mut self, request: Request, sink: Sink);
+    fn settle(&mut self) -> Result<(), tessera_engine::Error>;
     fn step(&mut self) -> Result<bool, tessera_engine::Error>;
     fn follow(&mut self) -> Result<(), tessera_engine::Error>;
 }
@@ -467,6 +468,9 @@ macro_rules! impl_spec_batch {
             }
             fn submit(&mut self, r: tessera_engine::Request, s: tessera_engine::Sink) {
                 self.submit(r, s);
+            }
+            fn settle(&mut self) -> Result<(), tessera_engine::Error> {
+                self.settle()
             }
             fn step(&mut self) -> Result<bool, tessera_engine::Error> {
                 self.step()
@@ -491,7 +495,11 @@ pub(crate) fn drive_batch(
         load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
-    drive_tuned(batch, &mut served.queue(load), None).map(drop)
+    let tuner = served.tuner();
+    Tuner::track(
+        tuner.as_deref(),
+        drive_tuned(batch, &mut served.queue(load), None).map(drop),
+    )
 }
 
 /// Steps `batch` until the queue closes or an apply waits.
@@ -501,26 +509,34 @@ pub(crate) fn drive_tuned(
     jobs: &mut Feed<Job>,
     tuner: Option<&Tuner>,
 ) -> Result<Option<Asked>, String> {
-    loop {
-        if let Some(tuner) = tuner.filter(|t| t.asked()) {
-            if !batch.busy() {
-                return Ok(tuner.take());
+    let mut step = || -> Result<Option<Asked>, String> {
+        loop {
+            if let Some(tuner) = tuner.filter(|t| t.asked()) {
+                if !batch.busy() {
+                    batch.settle().map_err(|e| e.to_string())?;
+                    return Ok(tuner.take());
+                }
+            } else {
+                let Some(started) = jobs.pull(batch.busy()) else {
+                    batch.settle().map_err(|e| e.to_string())?;
+                    return Ok(None);
+                };
+                let woke = started.is_empty();
+                if !started.is_empty() {
+                    batch.settle().map_err(|e| e.to_string())?;
+                }
+                for job in started {
+                    let (request, sink) = job.into_parts();
+                    batch.submit(request, sink);
+                }
+                if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
+                    continue;
+                }
             }
-        } else {
-            let Some(started) = jobs.pull(batch.busy()) else {
-                return Ok(None);
-            };
-            let woke = started.is_empty();
-            for job in started {
-                let (request, sink) = job.into_parts();
-                batch.submit(request, sink);
-            }
-            if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
-                continue;
-            }
+            batch.step().map_err(|e| e.to_string())?;
         }
-        batch.step().map_err(|e| e.to_string())?;
-    }
+    };
+    Tuner::track(tuner, step())
 }
 
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
@@ -861,7 +877,11 @@ pub(super) fn serve(
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    serve_tuned(settings, &mut served.queue(load), None, label, spec).map(drop)
+    let tuner = served.tuner();
+    Tuner::track(
+        tuner.as_deref(),
+        serve_tuned(settings, &mut served.queue(load), None, label, spec).map(drop),
+    )
 }
 
 /// As `serve`, until an apply waits. Gives its recipe.
@@ -872,32 +892,37 @@ pub(super) fn serve_tuned(
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<Option<Asked>, String> {
-    loop {
-        if let Some(tuner) = tuner.filter(|t| t.asked()) {
-            return Ok(tuner.take());
-        }
-        let Some(started) = jobs.pull(false) else {
-            return Ok(None);
-        };
-        if started.is_empty() {
-            spec.settle().map_err(|e| e.to_string())?;
-            continue;
-        }
-        for job in started {
-            let (request, mut sink) = job.into_parts();
-            let t0 = Instant::now();
-            let s = spec
-                .generate(request, &mut sink)
-                .map_err(|e| e.to_string())?;
-            if settings.profile.is_some() && s.steps > 0 {
-                let (ms, mean) = (t0.elapsed().as_secs_f64() * 1e3, s.mean_step());
-                let (em, st, df, mt, sw) =
-                    (s.emitted, s.steps, s.dflash_steps, s.mtp_steps, s.switches);
-                let per = ms / st as f64;
-                eprintln!(
-                    "{label}: {em} tok in {st} steps ({mean:.2} tok/step, {per:.1} ms/step, {ms:.1} ms, dflash {df}, mtp {mt}, sw {sw})"
-                );
+    let mut step = || -> Result<Option<Asked>, String> {
+        loop {
+            if let Some(tuner) = tuner.filter(|t| t.asked()) {
+                spec.settle().map_err(|e| e.to_string())?;
+                return Ok(tuner.take());
+            }
+            let Some(started) = jobs.pull(false) else {
+                spec.settle().map_err(|e| e.to_string())?;
+                return Ok(None);
+            };
+            if started.is_empty() {
+                spec.settle().map_err(|e| e.to_string())?;
+                continue;
+            }
+            for job in started {
+                let (request, mut sink) = job.into_parts();
+                let t0 = Instant::now();
+                let s = spec
+                    .generate(request, &mut sink)
+                    .map_err(|e| e.to_string())?;
+                if settings.profile.is_some() && s.steps > 0 {
+                    let (ms, mean) = (t0.elapsed().as_secs_f64() * 1e3, s.mean_step());
+                    let (em, st, df, mt, sw) =
+                        (s.emitted, s.steps, s.dflash_steps, s.mtp_steps, s.switches);
+                    let per = ms / st as f64;
+                    eprintln!(
+                        "{label}: {em} tok in {st} steps ({mean:.2} tok/step, {per:.1} ms/step, {ms:.1} ms, dflash {df}, mtp {mt}, sw {sw})"
+                    );
+                }
             }
         }
-    }
+    };
+    Tuner::track(tuner, step())
 }

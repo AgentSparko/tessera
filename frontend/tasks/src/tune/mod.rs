@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex};
 use tessera_engine::{
     BASES, Graph, KNOB_TABLES, KnobEntry, KnobRead, KnobTable, Knobs, LAYOUTS, Launch, MODULES, Op,
     PathSeg, Pins, Plan, Probe, Profile, Ranks, Recipe, Report, SITES, Target, form, labels,
@@ -518,4 +519,112 @@ pub fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
         Vec::<(String, u64)>::from(next.shape.clone()),
     );
     a == b && na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
+}
+
+#[derive(Default)]
+struct ProfileState {
+    ready: Option<Ranks>,
+    waiting: bool,
+    attached: usize,
+    aborted: Option<String>,
+}
+
+/// Profile delivery channel waking waiters on worker stop or error.
+#[derive(Default)]
+pub struct ProfileBus(Mutex<ProfileState>, Condvar);
+
+/// Armed wait for one profile, clearing wait state on drop.
+pub struct ProfileWait<'a>(&'a ProfileBus);
+
+impl Drop for ProfileWait<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.waiting = false;
+        s.ready = None;
+    }
+}
+
+impl ProfileWait<'_> {
+    /// Waits for one profile, or fails if the worker stopped.
+    pub fn recv(self) -> Result<Ranks, String> {
+        let mut s = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(ranks) = s.ready.take() {
+                return Ok(ranks);
+            }
+            if let Some(err) = &s.aborted {
+                return Err(err.clone());
+            }
+            if s.attached == 0 {
+                return Err("model stopped before returning a profile".into());
+            }
+            s = self.0.1.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct Attached(Arc<ProfileBus>);
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let mut s = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.attached = s.attached.saturating_sub(1);
+        if s.attached == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+impl ProfileBus {
+    /// Creates an engine sink tracked until dropped.
+    pub fn attach_sink(self: &Arc<Self>) -> Box<dyn FnMut(Ranks) + Send> {
+        let guard = Attached(self.clone());
+        {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.attached += 1;
+            s.aborted = None;
+        }
+        let bus = self.clone();
+        Box::new(move |ranks| {
+            let _keep = &guard;
+            let mut s = bus.0.lock().unwrap_or_else(|e| e.into_inner());
+            if s.waiting && s.ready.is_none() {
+                s.ready = Some(ranks);
+                bus.1.notify_all();
+            }
+        })
+    }
+
+    /// Wakes a waiting measure on worker loop error.
+    pub fn abort(&self, error: &str) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.aborted = Some(error.into());
+        self.1.notify_all();
+    }
+
+    /// Rejects dead or aborted workers before a measure runs.
+    pub fn check(&self) -> Result<(), String> {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &s.aborted {
+            return Err(err.clone());
+        }
+        if s.attached == 0 {
+            return Err("model stopped before returning a profile".into());
+        }
+        Ok(())
+    }
+
+    /// Arms delivery for the profile flushed after the current hold.
+    pub fn arm(&self) -> Result<ProfileWait<'_>, String> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &s.aborted {
+            return Err(err.clone());
+        }
+        if s.attached == 0 {
+            return Err("model stopped before returning a profile".into());
+        }
+        s.ready = None;
+        s.waiting = true;
+        Ok(ProfileWait(self))
+    }
 }

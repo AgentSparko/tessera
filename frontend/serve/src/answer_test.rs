@@ -1,9 +1,9 @@
 use crate::mocks::{
-    MockGenerator, MockTokens, StepsMock, call, chat_slot, done, events, inkling, json, loaded,
-    loaded_with, stream, token,
+    HoldMock, MockChat, MockGenerator, MockTokens, StepsMock, call, chat_slot, done, events,
+    inkling, json, loaded, loaded_with, on_chat, stream, token,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tessera_chat::ResponseParser;
 use tessera_tasks::api::{Step, Tokens};
 
@@ -19,12 +19,9 @@ fn completion_whole() {
     let usage = json!({"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6,
         "prompt_tokens_details": {"cached_tokens": 3}});
     assert_eq!(got["usage"], usage);
-    let asked = mock.took();
+    let a = mock.took();
     // The room the 16-token context leaves.
-    assert_eq!(
-        (asked.max_tokens, asked.min_tokens, asked.stop),
-        (12, 2, vec!["x".to_string()])
-    );
+    assert!((a.max_tokens, a.min_tokens) == (12, 2) && a.stop == ["x"]);
 }
 #[test]
 fn chat_streamed() {
@@ -33,21 +30,17 @@ fn chat_streamed() {
         "stream": true, "stream_options": {"include_usage": true}});
     let (status, text) = call(&slot, "/v1/chat/completions", Some(body));
     assert!(status == 200 && text.ends_with("data: [DONE]\n\n"));
-    let chunks = events(&text);
-    let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
-    assert_eq!(
-        deltas[..3],
-        [
-            &json!({"role": "assistant", "content": ""}),
-            &json!({"content": "he"}),
-            &json!({"content": "llo"})
-        ]
+    let cs = events(&text);
+    let want = json!([{"role": "assistant", "content": ""}, {"content": "he"}, {"content": "llo"}]);
+    assert!(
+        cs[..3]
+            .iter()
+            .zip(want.as_array().unwrap())
+            .all(|(c, w)| &c["choices"][0]["delta"] == w)
     );
-    assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
-    assert_eq!(chunks[3]["choices"], json!([]));
-    assert_eq!(chunks[3]["usage"]["total_tokens"], 9);
-    let objects: Vec<&Value> = chunks.iter().map(|c| &c["object"]).collect();
-    assert!(objects.iter().all(|o| **o == "chat.completion.chunk"));
+    assert!(cs[2]["choices"][0]["finish_reason"] == "stop" && cs[3]["choices"] == json!([]));
+    assert!(cs[3]["usage"]["total_tokens"] == 9);
+    assert!(cs.iter().all(|c| c["object"] == "chat.completion.chunk"));
 }
 #[test]
 fn refusals() {
@@ -101,14 +94,10 @@ fn chat_tool_calls() {
     let mut body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool],
         "tool_choice": "auto", "parallel_tool_calls": true});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
-    assert_eq!(status, 200);
-    assert!(mock.took().raw);
+    assert!(status == 200 && mock.took().raw);
     let c = &got["choices"][0];
-    assert_eq!(
-        (&c["finish_reason"], &c["message"]["content"]),
-        (&json!("tool_calls"), &Value::Null)
-    );
-    assert_eq!(c["message"]["reasoning_content"], "check");
+    assert!(c["finish_reason"] == "tool_calls" && c["message"]["content"].is_null());
+    assert!(c["message"]["reasoning_content"] == "check");
     assert_eq!(
         got["usage"]["completion_tokens_details"]["reasoning_tokens"],
         1
@@ -120,9 +109,10 @@ fn chat_tool_calls() {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body.clone()));
-    assert_eq!(s_status, 200);
     assert!(
-        sse.contains("\"finish_reason\":\"tool_calls\"") && sse.contains("\"reasoning_tokens\":1")
+        s_status == 200
+            && sse.contains("\"finish_reason\":\"tool_calls\"")
+            && sse.contains("\"reasoning_tokens\":1")
     );
     let (_, args) = streamed(&sse, 2);
     let first: Value = serde_json::from_str(&args[0].0).unwrap();
@@ -133,8 +123,7 @@ fn chat_tool_calls() {
     );
     body["parallel_tool_calls"] = json!(false);
     let (s2, sse2) = call(&slot, "/v1/chat/completions", Some(body));
-    assert_eq!(s2, 200);
-    assert!(!sse2.contains("\"go\"") && !sse2.contains("\"index\":1"));
+    assert!(s2 == 200 && !sse2.contains("\"go\"") && !sse2.contains("\"index\":1"));
 }
 #[test]
 fn sampling_params_accepted() {
@@ -157,35 +146,73 @@ fn forced_tool_choice() {
     let bad_slot = unguided_slot("pong{}<tool_call|>", tool_parser());
     let req = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool],
         "tool_choice": tool});
-    let (status, got) = json(&bad_slot, "/v1/chat/completions", Some(req.clone()));
-    assert_eq!(status, 500);
-    let message = got["error"]["message"].as_str().unwrap();
-    assert!(message.contains("pingpong"));
+    let (s, got) = json(&bad_slot, "/v1/chat/completions", Some(req.clone()));
+    let msg = got["error"]["message"].as_str().unwrap();
+    assert!(s == 500 && msg.contains("pingpong"));
     let (_, sse) = stream(&bad_slot, "/v1/chat/completions", req.clone());
-    assert!(
-        !sse.contains("\"tool_calls\"")
-            && !sse.contains("\"choices\"")
-            && sse.contains("\"error\"")
-            && sse.contains("[DONE]")
-    );
+    assert!(!sse.contains("\"tool_calls\"") && !sse.contains("\"choices\""));
+    assert!(sse.contains("\"error\"") && sse.contains("[DONE]"));
     // Matching function name succeeds on whole and SSE.
     let ok_slot = unguided_slot("{}<tool_call|>", tool_parser());
     let (status, got) = json(&ok_slot, "/v1/chat/completions", Some(req.clone()));
-    assert_eq!(status, 200);
-    assert_eq!(got["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(
-        got["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
-        "ping"
-    );
+    assert!(status == 200 && got["choices"][0]["finish_reason"] == "tool_calls");
+    let tc = &got["choices"][0]["message"]["tool_calls"][0]["function"];
+    assert_eq!(tc["name"], "ping");
     // Missing required tool call fails on whole and SSE.
     let miss_slot = unguided_slot("never mind", tool_parser());
-    let mut req_req = req;
+    let mut req_req = req.clone();
     req_req["tool_choice"] = json!("required");
     let (status, got) = json(&miss_slot, "/v1/chat/completions", Some(req_req.clone()));
-    assert_eq!(status, 500);
-    assert!(got["error"]["message"].as_str().is_some());
+    assert!(status == 500 && got["error"]["message"].as_str().is_some());
     let (_, sse) = stream(&miss_slot, "/v1/chat/completions", req_req);
     assert!(!sse.contains("never mind") && !sse.contains("\"stop\"") && sse.contains("\"error\""));
+    // Early SSE refusal and drop release active profiling.
+    let asks = tessera_engine::Asks::default();
+    let mk = |txt| {
+        let h = Arc::new(HoldMock(token(1, txt), Mutex::new(None)));
+        let mc = Arc::new(MockChat {
+            response: Some(tool_parser()),
+        });
+        let mut m = on_chat(mc, h.clone());
+        m.asks = Some(asks.clone());
+        (Arc::new(OnceLock::from(m)), h)
+    };
+    let open = |s: &_, p: &str, body: &[u8]| {
+        let headers = vec![("x-tessera-profile".into(), "1".into())];
+        let r = crate::http::Request {
+            method: "POST".into(),
+            path: p.into(),
+            query: String::new(),
+            headers,
+            body: body.to_vec(),
+        };
+        let crate::http::Body::Events(ev) = crate::route(s, &r).body else {
+            panic!("sse")
+        };
+        ev
+    };
+    let (slot, h) = mk("pong{}<tool_call|>");
+    let (chat, resp, mut b) = ("/v1/chat/completions", "/v1/responses", req);
+    b["stream"] = json!(true);
+    let rb = br#"{"input":"hi","tools":[{"type":"function","name":"ping"}],"tool_choice":{"type":"function","name":"ping"},"stream":true}"#;
+    let ev = open(&slot, chat, &b.to_string().into_bytes());
+    assert!(ev.iter().any(|e| e.contains("[DONE]")) && asks.state() == (false, 1));
+    assert!(h.1.lock().unwrap().is_some());
+    let ev = open(&slot, resp, rb);
+    assert!(ev.iter().any(|e| e.contains("response.failed")) && asks.state() == (false, 2));
+    // Non-terminal receiver drop releases while forwarder blocks.
+    let (slot2, h2) = mk("abc");
+    let cb = &br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#[..];
+    for (p, body, ep) in [
+        (chat, cb, 2),
+        (resp, &br#"{"input":"hi","stream":true}"#[..], 3),
+    ] {
+        let ev = open(&slot2, p, body);
+        while !ev.recv().unwrap().contains("abc") {}
+        assert!(asks.state() == (true, ep) && h2.1.lock().unwrap().is_some());
+        drop(ev);
+        assert!(asks.state() == (false, ep + 1) && h2.1.lock().unwrap().is_some());
+    }
 }
 fn check_think_with_content(
     pat: &str,
@@ -216,20 +243,15 @@ fn check_slot_think(slot: &crate::Slot, want_reason: &str, want_content: &str, w
         want_reason
     );
     assert_eq!(got["choices"][0]["message"]["content"], want_content);
-    assert_eq!(
-        got["usage"]["completion_tokens_details"]["reasoning_tokens"],
-        want_tokens
-    );
+    let rt = &got["usage"]["completion_tokens_details"]["reasoning_tokens"];
+    assert_eq!(*rt, want_tokens);
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
     let (s_status, sse) = call(slot, "/v1/chat/completions", Some(body));
-    assert_eq!(s_status, 200);
     let ([content, reasoning], _) = streamed(&sse, 0);
-    assert_eq!((&*content, &*reasoning), (want_content, want_reason));
-    assert!(
-        sse.contains(&format!("\"reasoning_tokens\":{want_tokens}")),
-        "sse: {sse}"
-    );
+    assert!(s_status == 200 && (&*content, &*reasoning) == (want_content, want_reason));
+    let want = format!("\"reasoning_tokens\":{want_tokens}");
+    assert!(sse.contains(&want), "sse: {sse}");
 }
 fn check_stop_tail_usage() {
     let cfg = json!({"response_template": {"fields": {
@@ -240,12 +262,14 @@ fn check_stop_tail_usage() {
     let steps = vec![token(1, "preface"), token(2, " <think>"), done("é", 2)];
     check_slot_think(&steps_slot(steps, true, parser.clone()), "é", "preface ", 1);
     // Tagged stop pieces keep third non-reasoning token uncounted.
-    let text = |token, text: &str| Step::Text {
-        token,
-        text: text.into(),
-    };
     let pieces = [(1, "<think>"), (1, "a"), (2, "</think"), (2, ">"), (3, "b")];
-    let mut steps: Vec<Step> = pieces.iter().map(|&(t, s)| text(t, s)).collect();
+    let mut steps: Vec<Step> = pieces
+        .iter()
+        .map(|&(t, s)| Step::Text {
+            token: t,
+            text: s.into(),
+        })
+        .collect();
     steps.push(done("", 3));
     check_slot_think(&steps_slot(steps, true, parser), "a", "b", 2);
 }
@@ -266,31 +290,28 @@ fn check_xml_tool_case(
     .to_string();
     let mock = Arc::new(MockGenerator::saying(pieces));
     let slot = loaded_with(&mock, true, ResponseParser::from_config(&tool_cfg).unwrap());
-    let body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
+    let body = json!({"messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "function", "function": {"name": "ping"}}],
-        "tool_choice": "auto",
-        "parallel_tool_calls": true,
-    });
+        "tool_choice": "auto", "parallel_tool_calls": true});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
-    assert_eq!(status, 200);
-    assert_eq!(got["choices"][0]["message"]["content"], want_content);
+    assert!(status == 200 && got["choices"][0]["message"]["content"] == want_content);
     let calls = got["choices"][0]["message"]["tool_calls"]
         .as_array()
         .unwrap();
     assert_eq!(calls.len(), want_args.len());
     for (call, want) in calls.iter().zip(want_args) {
-        assert_eq!(call["function"]["name"], "ping");
         let raw = call["function"]["arguments"].as_str().unwrap();
-        assert_eq!(&serde_json::from_str::<Value>(raw).unwrap(), want);
+        assert!(
+            call["function"]["name"] == "ping"
+                && &serde_json::from_str::<Value>(raw).unwrap() == want
+        );
     }
     let (s_status, sse) = stream(&slot, "/v1/chat/completions", body);
-    assert_eq!(s_status, 200);
     let ([content, _], args) = streamed(&sse, want_args.len());
+    assert!(s_status == 200 && content == want_content);
     for ((raw, _), want) in args.iter().zip(want_args) {
         assert_eq!(&serde_json::from_str::<Value>(raw).unwrap(), want);
     }
-    assert_eq!(content, want_content);
 }
 /// Streamed text and reasoning, and each call's arguments and chunks.
 fn streamed(sse: &str, calls: usize) -> ([String; 2], Vec<(String, usize)>) {
@@ -425,20 +446,13 @@ fn chat_logprobs_content() {
         done("", 1),
     ];
     let slot = steps_slot(steps, true, parser);
-    let req = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "logprobs": true,
-        "top_logprobs": 2,
-    });
+    let req = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": true, "top_logprobs": 2});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(req.clone()));
-    assert_eq!(status, 200);
     let content = got["choices"][0]["logprobs"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 1);
-    assert_eq!(content[0]["token"], "hi");
+    assert!(status == 200 && content.len() == 1 && content[0]["token"] == "hi");
     assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
     let (s_status, sse) = stream(&slot, "/v1/chat/completions", req);
-    assert_eq!(s_status, 200);
-    assert!(sse.contains("top_logprobs"));
+    assert!(s_status == 200 && sse.contains("top_logprobs"));
 }
 /// Thinking off ends the prompt by tools, and budgets resolve.
 #[test]

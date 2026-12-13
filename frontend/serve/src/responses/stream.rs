@@ -499,6 +499,7 @@ fn emit_fail(
     usage: Option<&Usage>,
     msg: &str,
 ) {
+    started.ask.release();
     let err = Some(json!({"code": "server_error", "message": msg}));
     let fail = started
         .meta
@@ -585,6 +586,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
                 Finish::Stop => "response.completed",
                 Finish::Length => "response.incomplete",
             };
+            started.ask.release();
             let _ = emit.send(out, done_ev, json!({"response": body}));
             return;
         }

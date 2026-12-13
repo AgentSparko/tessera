@@ -924,6 +924,6 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     std::thread::spawn(move || started.forward(&out));
     Response {
         status: 200,
-        body: Body::Events(events),
+        body: Body::Events(events.into()),
     }
 }

@@ -63,6 +63,11 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         res
     }
 
+    /// Starts or flushes dynamic profiling on the target engine.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.core.target.settle()
+    }
+
     /// Runs one round: admit, prefill, verify, and draft.
     pub fn step(&mut self) -> Result<bool, Error> {
         self.core.target.settle()?;

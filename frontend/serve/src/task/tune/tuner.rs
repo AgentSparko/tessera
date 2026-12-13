@@ -4,14 +4,14 @@ use crate::task::intake::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
-use tessera_engine::{Asks, Engine, Graph, Probe, Ranks, Recipe};
+use tessera_engine::{Asks, Engine, Graph, Probe, Recipe};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
 use tessera_tasks::tune::{
-    Lowers, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower, merge_recipe,
-    only_live_spec, panicked, schema_body, schema_weights, slowest,
+    Lowers, ProfileBus, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower,
+    merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest,
 };
 
 /// The body of an explain or apply request.
@@ -65,6 +65,9 @@ pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>
     let Some(prompt_tokens) = ask.prompt_tokens else {
         return Err("give `prompt_tokens` or `prompts`".into());
     };
+    if prompt_tokens == 0 {
+        return Err("`prompt_tokens` must be at least 1".into());
+    }
     let streams = ask.streams.unwrap_or(1);
     let Some(text) = &ask.text else {
         let body = encode(&SENTENCE.repeat(prompt_tokens))?;
@@ -72,7 +75,10 @@ pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>
         for i in 0..streams {
             let mut prompt = encode(&marked(i, streams))?;
             prompt.extend_from_slice(&body);
-            prompt.truncate(prompt_tokens.max(1));
+            prompt.truncate(prompt_tokens);
+            if prompt.is_empty() {
+                return Err("prompt has no tokens".into());
+            }
             out.push(prompt);
         }
         return Ok(out);
@@ -100,7 +106,7 @@ fn cycled(once: &[u32], streams: usize, prompt_tokens: usize) -> Vec<Vec<u32>> {
     let mut out = Vec::with_capacity(streams);
     for i in 0..streams {
         let cycled = once.iter().cycle().skip(i * once.len() / streams);
-        out.push(cycled.take(prompt_tokens.max(1)).copied().collect());
+        out.push(cycled.take(prompt_tokens).copied().collect());
     }
     out
 }
@@ -138,7 +144,7 @@ pub(super) fn run(
     for (at, prompt) in prompts.into_iter().enumerate() {
         let (done, prompt_tokens) = (done.clone(), prompt.len());
         let (mut first, mut last, mut seen, mut spec) = (None, None, 0, None);
-        let mut token_ids = Vec::with_capacity(tokens);
+        let mut token_ids = Vec::with_capacity(tokens.min(4096));
         let sink = move |step| {
             let now = start.elapsed().as_secs_f64();
             // A cut stop's last token shows only in `Done`.
@@ -287,6 +293,8 @@ pub(crate) struct Tuner {
     model: String,
     /// Prefill rows per step, for the prefill report.
     chunk: usize,
+    /// Maximum prompt length the target engine accepts.
+    context: usize,
     /// Locked while it lowers: its device caches costs in place.
     probe: Mutex<Probe>,
     /// Each layer's blocks and weights, from the built graph.
@@ -297,8 +305,10 @@ pub(crate) struct Tuner {
     asker: Waker,
     /// Held while a measure runs, so the engine profiles.
     asks: Asks,
-    /// Profiles the engine finishes, with their launch counts.
-    profiles: (Mutex<Receiver<Ranks>>, Sender<Ranks>),
+    /// Serializes concurrent `/tune/measure` calls.
+    measuring: Mutex<()>,
+    /// Profiles the engine finishes, with live attachment tracking.
+    profiles: Arc<ProfileBus>,
     /// Other ranks follow this one and reload with it.
     ranked: bool,
     /// Answers the engine runs at once.
@@ -320,10 +330,10 @@ impl Tuner {
         recipe: &Recipe,
         (asker, asks): (Waker, Option<Asks>),
     ) -> Self {
-        let (sender, profiles) = channel();
         Self {
             model: model.into(),
             chunk,
+            context: engine.context(),
             probe: Mutex::new(engine.probe()),
             layers: layer_shapes(graph),
             recipe: Mutex::new(recipe.clone()),
@@ -331,7 +341,8 @@ impl Tuner {
             reload: Mutex::new(Reload::default()),
             asker,
             asks: asks.unwrap_or_default(),
-            profiles: (Mutex::new(profiles), sender),
+            measuring: Mutex::new(()),
+            profiles: Arc::new(ProfileBus::default()),
             ranked: false,
             slots: 1,
             mode: ReloadMode::Full,
@@ -371,11 +382,17 @@ impl Tuner {
 
     /// Has `engine` hand its profiles here.
     pub(crate) fn attach(&self, engine: &mut Engine) {
-        let sender = self.profiles.1.clone();
-        let sink = move |ranks| {
-            let _ = sender.send(ranks);
-        };
-        engine.profile_into(self.asks.clone(), Box::new(sink));
+        engine.profile_into(self.asks.clone(), self.profiles.attach_sink());
+    }
+
+    /// Wakes a waiting measure on worker loop error.
+    pub(crate) fn track<T>(tuner: Option<&Self>, res: Result<T, String>) -> Result<T, String> {
+        if let Err(e) = &res
+            && let Some(t) = tuner
+        {
+            t.profiles.abort(e);
+        }
+        res
     }
 
     /// Whether an apply waits for the loop.
@@ -416,12 +433,14 @@ impl Tuner {
             *lock(&d.recipe) = recipe.clone();
         }
         lock(&self.reload).done(seconds, error);
+        self.asker.asked();
     }
 
     /// Records a fast-path live knob swap.
     pub(crate) fn loaded_live(&self, recipe: &Recipe, seconds: f64) {
         *lock(&self.recipe) = recipe.clone();
         lock(&self.reload).done(seconds, None);
+        self.asker.asked();
     }
 
     /// Decode and prefill reports for `recipe`.
@@ -541,26 +560,43 @@ impl Tune for Tuner {
         generator: &dyn Generator,
     ) -> Result<Value, String> {
         let ask: Measure = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        if ask.prompts.is_none() && !(1..=self.slots).contains(&ask.streams.unwrap_or(1)) {
-            return Err(format!("`streams` takes 1 to {}", self.slots));
+        if ask.tokens == 0 {
+            return Err("`tokens` must be at least 1".into());
+        }
+        let ctx = self.context;
+        if ask.tokens > ctx {
+            return Err(format!("`tokens` exceeds context ({ctx})"));
+        }
+        if ask.prompts.is_none() {
+            if !(1..=self.slots).contains(&ask.streams.unwrap_or(1)) {
+                return Err(format!("`streams` takes 1 to {}", self.slots));
+            }
+            if ask.prompt_tokens.is_some_and(|n| n > ctx) {
+                return Err(format!("`prompt_tokens` exceeds context ({ctx})"));
+            }
         }
         let prompts = prompts(tokens, &ask)?;
         if !(1..=self.slots).contains(&prompts.len()) {
             return Err(format!("`prompts` takes 1 to {}", self.slots));
         }
-        let profiles = lock(&self.profiles.0);
-        while profiles.try_recv().is_ok() {}
+        if prompts.iter().any(|p| p.len() > ctx) {
+            return Err(format!("`prompts` entry exceeds context ({ctx})"));
+        }
+        let _measuring = lock(&self.measuring);
+        self.profiles.check()?;
         let ticket = self.asks.hold();
         // Process-global counter delta. `/tune/measure` assumes exclusive traffic.
         let spec_win = tessera_engine::SpecStats::metrics_window();
         let start = Instant::now();
-        let streams = run(prompts, ask.tokens, generator)?;
+        let streams = run(prompts, ask.tokens, generator);
         let seconds = start.elapsed().as_secs_f64();
         let spec_metrics = spec_win.finish();
-        // Profiling stops at the engine's next step: wake it.
+        // Arm before releasing `ticket` so prior flushes are ignored.
+        let wait = streams.is_ok().then(|| self.profiles.arm());
         drop(ticket);
         self.asker.asked();
-        let ranks = profiles.recv().map_err(|e| e.to_string())?;
+        let streams = streams?;
+        let ranks = wait.expect("ok")?.recv()?;
         let (spent, each) = slowest(&ranks);
         let prompt_tokens: usize = streams.iter().map(|s| s.prompt_tokens).sum();
         let made: usize = streams.iter().map(|s| s.tokens).sum();
