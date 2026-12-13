@@ -22,7 +22,11 @@
 #define MM_BF128_BLK MM_BF_D128
 #endif
 #ifndef MM_BF128X128_BLK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define MM_BF128X128_BLK 1
+#else
 #define MM_BF128X128_BLK MM_BF_D128
+#endif
 #endif
 #ifndef MM_MXI8_BLK
 #define MM_MXI8_BLK 2

@@ -24,7 +24,11 @@ union alignas(16) near64_smem {
 #endif
 #define MM_NEAR_THREADS 256
 #ifndef MM_NEAR_BLK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define MM_NEAR_BLK 1
+#else
 #define MM_NEAR_BLK 2
+#endif
 #endif
 #ifndef MM_NEAR_SWIZZLE
 #define MM_NEAR_SWIZZLE 8u
