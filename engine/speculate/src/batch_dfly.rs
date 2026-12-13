@@ -149,7 +149,7 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
         self.follows
     }
     fn fast(p: &Prefill<i32>) -> bool {
-        p.request.sampling.greedy()
+        p.request.fast_greedy()
     }
 
     fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
@@ -230,11 +230,8 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let finals = packed
             .iter()
             .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len());
-        // Finals the thinking limit binds pick on the host.
-        let host = finals.clone().any(|s| {
-            let think = s.seq.request.think;
-            think.is_some_and(|l| l.binds(l.start()))
-        });
+        // Sampled, logprob, or thinking-limited finals pick on the host.
+        let host = finals.clone().any(|s| !s.seq.request.fast_greedy());
         if host {
             let picks: Vec<u32> = finals.map(|s| (s.off + s.len - 1) as u32).collect();
             let (logits, vocab, taps) = r.core.target.logits_local(rows, &picks, true, false)?;

@@ -9,7 +9,7 @@ use crate::batch_spec::{
 use crate::spec_len::{SpecLen, SpecStats};
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::sample::{Sampler, argmax};
+use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Error, Hooks, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
 };
@@ -319,19 +319,16 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 continue;
             }
             let mut sampler = D::sampler(self, &s.seq.request);
-            let anchor = match &mut logits {
+            let (anchor, lp) = match &mut logits {
                 Some((all, vocab)) => {
                     let row = &mut all[pick_i * *vocab..(pick_i + 1) * *vocab];
-                    match sampler.bound() {
-                        true => sampler.draw_row(row, None, &[]),
-                        false => argmax(row, None),
-                    }
+                    sampler.draw_lp(row, None, &[], s.seq.request.logprobs)
                 }
-                None => ids[pick_i],
+                None => (ids[pick_i], None),
             };
             pick_i += 1;
             let at = (s.pos0, s.off, s.len);
-            if let Some((act, pre)) = self.accept(s.seq, sampler, (anchor, None)) {
+            if let Some((act, pre)) = self.accept(s.seq, sampler, (anchor, lp)) {
                 jobs.extend(D::activate(self, act, pre, at, &taps, &mut host)?);
             }
         }
