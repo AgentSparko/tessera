@@ -9,8 +9,8 @@ use crate::api::{
 };
 use crate::vision::decode_image;
 use codec::{
-    EmbedCache, ExtraKpts, LetterboxMeta, LetterboxScratch, clean_labels, decode_full,
-    default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
+    FusedLevels, LetterboxMeta, LetterboxScratch, PromptBank, SharedBank, clean_labels,
+    decode_full, default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
 };
 pub use http::handle_detect;
 use std::cell::RefCell;
@@ -19,12 +19,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_bundle::family::mobileclip2::MobileClip2;
-use tessera_bundle::family::yolo26::{LoadedYolo26, Yolo26Variant, YoloeHeadData, load_rect};
+use tessera_bundle::family::yolo26::{LoadedYolo26, Yolo26Variant, load_rect_batched};
 use tessera_engine::form::F32_FORM;
 use tessera_engine::progress::Progress;
 use tessera_engine::yolo26::{Config, MAX_CLASSES, spatial_ids};
-use tessera_engine::{DimName, Model, Pick, Profile, Recipe, Settings, Tensor};
+use tessera_engine::{DimName, Model, Profile, Recipe, Settings, Tensor};
 
 thread_local! {
     static HTTP_SCRATCH: RefCell<LetterboxScratch> = RefCell::new(LetterboxScratch::default());
@@ -33,13 +32,10 @@ thread_local! {
 /// Notice text and rule counts returned by [`YoloRunner::explain_lowering`].
 pub type LoweringExplain = (String, Vec<(String, usize)>);
 
-const EMBED_CACHE_CAP: usize = 512;
-const FUSED_CACHE_CAP: usize = 32;
-
-type FusedLevels = [(Vec<f32>, Vec<f32>); 3];
-type ResolvedPrompts = (FusedLevels, Vec<String>, Option<Vec<usize>>);
 type StaticOut = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
-type SharedBank = Rc<RefCell<PromptBank>>;
+
+/// Default micro-batch ceiling for GPU HTTP serving.
+const DEFAULT_GPU_MAX_BATCH: usize = 4;
 
 /// Extra load options for YOLO26 detection, pose, and open-vocab models.
 #[derive(Clone, Debug, Default)]
@@ -47,146 +43,6 @@ pub struct YoloOptions {
     pub weight_dtype: Option<String>,
     pub clip_path: Option<PathBuf>,
     pub classes: Vec<String>,
-}
-
-/// Shared CPU MobileCLIP2 encoder and LRU-cached YOLOE prompt projections.
-struct PromptBank {
-    head: YoloeHeadData,
-    clip: MobileClip2,
-    default_labels: Vec<String>,
-    default_fused: FusedLevels,
-    embeds: EmbedCache,
-    fused: HashMap<Vec<String>, FusedLevels>,
-    fused_lru: VecDeque<Vec<String>>,
-}
-
-impl PromptBank {
-    fn open(
-        model_path: &Path,
-        head: YoloeHeadData,
-        clip_path: Option<&Path>,
-        classes: &[String],
-    ) -> Result<Self, String> {
-        let clip_src = find_clip(model_path, clip_path)?;
-        let cpu = Settings {
-            backend: Pick::Cpu,
-            ..Settings::default()
-        };
-        let clip = MobileClip2::open(&clip_src, None, &cpu)
-            .map_err(|e| format!("open MobileCLIP2 {}: {e}", clip_src.display()))?;
-        let cleaned = clean_labels(classes);
-        let default_labels = if cleaned.is_empty() {
-            default_labels(80)
-        } else {
-            cleaned
-        };
-        if default_labels.len() > MAX_CLASSES as usize {
-            return Err(format!(
-                "too many classes: {} exceeds max {MAX_CLASSES}",
-                default_labels.len()
-            ));
-        }
-        let mut bank = Self {
-            head,
-            clip,
-            default_labels: default_labels.clone(),
-            default_fused: Default::default(),
-            embeds: EmbedCache::new(EMBED_CACHE_CAP),
-            fused: HashMap::new(),
-            fused_lru: VecDeque::new(),
-        };
-        let tpes = bank.encode_labels(&default_labels)?;
-        bank.default_fused = bank.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
-        Ok(bank)
-    }
-
-    fn encode_labels(&mut self, labels: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        let clip = &mut self.clip;
-        let reprta = &self.head.reprta;
-        self.embeds.get_or_encode(labels, |refs| {
-            let raw = clip.encode(refs).map_err(|e| e.to_string())?;
-            let Some(r) = reprta else {
-                return Ok(raw);
-            };
-            raw.iter()
-                .map(|v| {
-                    if v.len() != r.dim {
-                        return Err(format!(
-                            "CLIP dim {} does not match RepRTA {}",
-                            v.len(),
-                            r.dim
-                        ));
-                    }
-                    Ok(r.apply(v))
-                })
-                .collect()
-        })
-    }
-
-    fn fuse_cached(&mut self, labels: &[String]) -> Result<FusedLevels, String> {
-        let key = labels.to_vec();
-        if let Some(hit) = self.fused.get(&key).cloned() {
-            touch_lru(&mut self.fused_lru, &key);
-            return Ok(hit);
-        }
-        let tpes = self.encode_labels(labels)?;
-        let fused = self.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
-        if self.fused.len() >= FUSED_CACHE_CAP
-            && let Some(old) = self.fused_lru.pop_front()
-        {
-            self.fused.remove(&old);
-        }
-        self.fused_lru.push_back(key.clone());
-        self.fused.insert(key, fused.clone());
-        Ok(fused)
-    }
-
-    fn resolve(&mut self, requested: Option<&[String]>) -> Result<ResolvedPrompts, String> {
-        let labels = requested.map(clean_labels).unwrap_or_default();
-        if labels.is_empty() {
-            return Ok((
-                self.default_fused.clone(),
-                self.default_labels.clone(),
-                None,
-            ));
-        }
-        if let Ok(Some(ids)) = resolve_classes(Some(&labels), &self.default_labels) {
-            return Ok((
-                self.default_fused.clone(),
-                self.default_labels.clone(),
-                Some(ids),
-            ));
-        }
-        if labels.iter().all(|s| s.parse::<usize>().is_ok()) {
-            resolve_classes(Some(&labels), &self.default_labels)?;
-        }
-        if labels.len() > MAX_CLASSES as usize {
-            return Err(format!(
-                "too many classes: {} exceeds max {MAX_CLASSES}",
-                labels.len()
-            ));
-        }
-        let fused = self.fuse_cached(&labels)?;
-        Ok((fused, labels, None))
-    }
-}
-
-fn find_clip(model_path: &Path, explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let dir = if model_path.is_dir() {
-        model_path
-    } else {
-        model_path.parent().unwrap_or(model_path)
-    };
-    for name in ["mobileclip2_b.ts", "open_clip_model.safetensors", "clip"] {
-        let p = dir.join(name);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    Err("YOLOE requires MobileCLIP2 weights: pass --clip <path> or set [weights.extra].clip".into())
 }
 
 enum RunnerKind {
@@ -202,6 +58,8 @@ pub struct YoloRunner {
     labels: Vec<String>,
     ids: Vec<Tensor>,
     input: Tensor,
+    batch_buf: Vec<f32>,
+    max_batch: usize,
     scratch: LetterboxScratch,
     device: String,
     kind: RunnerKind,
@@ -233,7 +91,9 @@ impl YoloRunner {
         settings: &Settings,
         progress: &Progress,
     ) -> Result<Self, String> {
-        Self::open_inner(path, imgsz, imgsz, opts, None, recipe, settings, progress)
+        Self::open_inner(
+            path, imgsz, imgsz, 1, opts, None, recipe, settings, progress,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,12 +101,14 @@ impl YoloRunner {
         path: &Path,
         img_h: u64,
         img_w: u64,
+        want_batch: usize,
         opts: &YoloOptions,
         shared_bank: Option<SharedBank>,
         recipe: &Recipe,
         settings: &Settings,
         progress: &Progress,
     ) -> Result<Self, String> {
+        let want_batch = want_batch.max(1) as u64;
         let LoadedYolo26 {
             config,
             variant,
@@ -254,7 +116,7 @@ impl YoloRunner {
             weights,
             pins,
             labels,
-        } = load_rect(path, img_h, img_w, opts.weight_dtype.as_deref())
+        } = load_rect_batched(path, img_h, img_w, want_batch, opts.weight_dtype.as_deref())
             .map_err(|e| e.to_string())?;
         let (kind, labels) = match variant {
             Yolo26Variant::Detect => {
@@ -296,15 +158,25 @@ impl YoloRunner {
             merged = merged.activations(F32_FORM);
         }
         eff.pins = merged.kept(F32_FORM);
-        let model = Model::open_loaded(graph, &eff, settings, &weights, progress)
+        let mut model = Model::open_loaded(graph, &eff, settings, &weights, progress)
             .map_err(|e| e.to_string())?;
         let device = model.device();
-        let ids = spatial_ids(config.img_h, config.img_w)
+        let ids: Vec<Tensor> = spatial_ids(config.img_h, config.img_w)
             .tables
             .into_iter()
             .map(|(sh, data)| Tensor::u32(sh, data))
             .collect();
         let px = (config.img_h * config.img_w) as usize;
+        let max_batch = if model.interpreted() {
+            1
+        } else {
+            config.max_seqs as usize
+        };
+        let batch_buf = if max_batch > 1 {
+            warm_batch_plans(&mut model, &ids, px, max_batch, &kind)?
+        } else {
+            Vec::new()
+        };
         let input = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
         Ok(Self {
             model,
@@ -312,6 +184,8 @@ impl YoloRunner {
             labels,
             ids,
             input,
+            batch_buf,
+            max_batch,
             scratch: LetterboxScratch::default(),
             device,
             kind,
@@ -326,6 +200,11 @@ impl YoloRunner {
     /// Model geometry and scale configuration.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Maximum dynamic batch size supported by this runner.
+    pub(crate) fn max_batch(&self) -> usize {
+        self.max_batch
     }
 
     /// Serving task tag advertised on `/v1/models`.
@@ -398,36 +277,26 @@ impl YoloRunner {
         }
     }
 
-    fn load_input(&mut self, pixels: &[f32]) -> Result<(), Error> {
-        let px = (self.config.img_h * self.config.img_w) as usize;
-        if pixels.len() != px * 3 {
-            return Err(format!("expected {} floats, got {}", px * 3, pixels.len()).into());
-        }
-        self.input.view_mut().as_f32_mut()?.copy_from_slice(pixels);
-        Ok(())
-    }
-
-    /// Runs standard or Pose26 forward pass on already-loaded `self.input`.
-    fn infer_static_loaded(&mut self) -> Result<StaticOut, Error> {
-        let mut inputs = Vec::with_capacity(1 + self.ids.len());
-        inputs.push(&self.input);
+    fn run_static_img(&mut self, img: &Tensor) -> Result<StaticOut, Error> {
+        let mut inputs = Vec::with_capacity(self.ids.len() + 1);
         for t in &self.ids {
             inputs.push(t);
         }
-        let outs = self.model.run_refs(&inputs)?;
-        let boxes = outs[0].floats()?.to_vec();
-        let scores = outs[1].floats()?.to_vec();
-        let kpts = if outs.len() >= 3 {
-            Some(outs[2].floats()?.to_vec())
-        } else {
-            None
+        inputs.push(img);
+        let outs = self.model.run_refs_static(&inputs, self.ids.len())?;
+        let mut iter = outs.into_iter();
+        let boxes = iter.next().ok_or("missing boxes output")?.into_f32()?;
+        let scores = iter.next().ok_or("missing scores output")?.into_f32()?;
+        let kpts = match iter.next() {
+            Some(t) => Some(t.into_f32()?),
+            None => None,
         };
         Ok((boxes, scores, kpts))
     }
 
-    /// Runs YOLOE-26 forward pass on already-loaded `self.input`.
-    fn infer_yoloe_loaded(
+    fn run_yoloe_img(
         &mut self,
+        img: &Tensor,
         fused: FusedLevels,
         nc: usize,
         c3: usize,
@@ -437,58 +306,111 @@ impl YoloRunner {
             extra.push(Tensor::f32(vec![nc, c3], w));
             extra.push(Tensor::f32(vec![nc], b));
         }
-        let mut inputs = Vec::with_capacity(1 + self.ids.len() + extra.len());
-        inputs.push(&self.input);
+        let mut inputs = Vec::with_capacity(self.ids.len() + 1 + extra.len());
         for t in &self.ids {
             inputs.push(t);
         }
+        inputs.push(img);
         for t in &extra {
             inputs.push(t);
         }
-        let outs = self.model.run_refs(&inputs)?;
-        Ok((outs[0].floats()?.to_vec(), outs[1].floats()?.to_vec()))
+        let outs = self.model.run_refs_static(&inputs, self.ids.len())?;
+        let mut iter = outs.into_iter();
+        let boxes = iter.next().ok_or("missing boxes output")?.into_f32()?;
+        let scores = iter.next().ok_or("missing scores output")?.into_f32()?;
+        Ok((boxes, scores))
     }
 
-    /// Runs forward pass on already-loaded `self.input` for any variant.
-    fn infer_loaded(&mut self, classes: Option<&[String]>) -> InferReply {
-        match &self.kind {
+    /// Runs a batch of `1..=max_batch` preprocessed NHWC `f32` frames.
+    fn infer_batch_img(
+        &mut self,
+        img: &Tensor,
+        batch: usize,
+        classes: Option<&[String]>,
+    ) -> Result<Vec<InferOut>, Error> {
+        let (boxes, scores, kpts, labels, filter, inf_ms) = match &self.kind {
             RunnerKind::Yoloe { c3, bank } => {
                 let c3 = *c3;
                 let (fused, labels, filter) =
                     bank.borrow_mut().resolve(classes).map_err(Error::from)?;
                 let nc = labels.len();
                 let t_inf = Instant::now();
-                let (boxes, scores) = self.infer_yoloe_loaded(fused, nc, c3)?;
+                let (boxes, scores) = self.run_yoloe_img(img, fused, nc, c3)?;
                 let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
-                Ok(InferOut {
-                    boxes,
-                    scores,
-                    kpts: None,
-                    labels: Some(labels),
-                    filter,
-                    inf_ms,
-                })
+                (boxes, scores, None, Some(labels), filter, inf_ms)
             }
             RunnerKind::Detect | RunnerKind::Pose { .. } => {
                 let t_inf = Instant::now();
-                let (boxes, scores, kpts) = self.infer_static_loaded()?;
+                let (boxes, scores, kpts) = self.run_static_img(img)?;
                 let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
-                Ok(InferOut {
-                    boxes,
-                    scores,
-                    kpts,
-                    labels: None,
-                    filter: None,
-                    inf_ms,
-                })
+                (boxes, scores, kpts, None, None, inf_ms)
             }
+        };
+        if batch == 1 {
+            return Ok(vec![InferOut {
+                boxes,
+                scores,
+                kpts,
+                labels,
+                filter,
+                inf_ms,
+            }]);
         }
+        let box_n = boxes.len() / batch;
+        let score_n = scores.len() / batch;
+        let kpt_n = kpts.as_ref().map(|k| k.len() / batch).unwrap_or(0);
+        let mut out = Vec::with_capacity(batch);
+        for i in 0..batch {
+            let b_slice = boxes[i * box_n..(i + 1) * box_n].to_vec();
+            let s_slice = scores[i * score_n..(i + 1) * score_n].to_vec();
+            let k_slice = kpts
+                .as_ref()
+                .map(|k| k[i * kpt_n..(i + 1) * kpt_n].to_vec());
+            out.push(InferOut {
+                boxes: b_slice,
+                scores: s_slice,
+                kpts: k_slice,
+                labels: labels.clone(),
+                filter: filter.clone(),
+                inf_ms,
+            });
+        }
+        Ok(out)
     }
 
-    /// Runs one worker inference job for any YOLO26/Pose26/YOLOE variant.
-    fn infer_job(&mut self, pixels: &[f32], classes: Option<&[String]>) -> InferReply {
-        self.load_input(pixels)?;
-        self.infer_loaded(classes)
+    /// Runs `1..=max_batch` pooled pixel buffers in one forward call.
+    fn infer_batch_jobs(
+        &mut self,
+        jobs: &mut [Job],
+        classes: Option<&[String]>,
+    ) -> Result<Vec<InferOut>, Error> {
+        let px = (self.config.img_h * self.config.img_w) as usize;
+        let frame_len = px * 3;
+        for job in jobs.iter() {
+            if job.pixels.len() != frame_len {
+                return Err(
+                    format!("expected {} floats, got {}", frame_len, job.pixels.len()).into(),
+                );
+            }
+        }
+        if jobs.len() == 1 {
+            let raw = std::mem::take(&mut jobs[0].pixels);
+            let img = Tensor::f32(vec![1, px, 3], raw);
+            let res = self.infer_batch_img(&img, 1, classes);
+            jobs[0].pixels = img.into_f32().unwrap_or_default();
+            return res;
+        }
+        let batch = jobs.len();
+        let mut packed = std::mem::take(&mut self.batch_buf);
+        packed.clear();
+        packed.reserve(batch * frame_len);
+        for job in jobs.iter() {
+            packed.extend_from_slice(&job.pixels);
+        }
+        let img = Tensor::f32(vec![batch, px, 3], packed);
+        let res = self.infer_batch_img(&img, batch, classes);
+        self.batch_buf = img.into_f32().unwrap_or_default();
+        res
     }
 
     /// Runs letterbox, forward pass, and NMS-free postprocessing on RGB bytes.
@@ -523,7 +445,10 @@ impl YoloRunner {
             )
         };
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-        let out = self.infer_loaded(req.classes.as_deref())?;
+        let img = std::mem::replace(&mut self.input, Tensor::f32(vec![0], Vec::new()));
+        let out_res = self.infer_batch_img(&img, 1, req.classes.as_deref());
+        self.input = img;
+        let out = out_res?.into_iter().next().ok_or("missing batch output")?;
         let t_post = Instant::now();
         let detections = decode_variant(mode, &out, &meta, req, &self.labels, filter.as_deref());
         let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
@@ -549,6 +474,44 @@ impl YoloRunner {
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         self.detect_rgb(&img.pixels, img.width, img.height, req, dec_ms)
     }
+}
+
+/// Pre-plans `max_batch` then batch-1 to stabilize device buffers.
+fn warm_batch_plans(
+    model: &mut Model,
+    ids: &[Tensor],
+    px: usize,
+    max_batch: usize,
+    kind: &RunnerKind,
+) -> Result<Vec<f32>, String> {
+    let extra: Vec<Tensor> = match kind {
+        RunnerKind::Yoloe { c3, bank } => {
+            let nc = bank.borrow().default_labels.len();
+            let mut v = Vec::with_capacity(6);
+            for _ in 0..3 {
+                v.push(Tensor::f32(vec![nc, *c3], vec![0.0f32; nc * *c3]));
+                v.push(Tensor::f32(vec![nc], vec![0.0f32; nc]));
+            }
+            v
+        }
+        RunnerKind::Detect | RunnerKind::Pose { .. } => Vec::new(),
+    };
+    let mut plan_one = |img: &Tensor| -> Result<(), String> {
+        let mut refs = Vec::with_capacity(ids.len() + 1 + extra.len());
+        for t in ids {
+            refs.push(t);
+        }
+        refs.push(img);
+        for t in &extra {
+            refs.push(t);
+        }
+        model.plan_for_refs(&refs).map_err(|e| e.to_string())
+    };
+    let big = Tensor::f32(vec![max_batch, px, 3], vec![0.0f32; max_batch * px * 3]);
+    plan_one(&big)?;
+    let one = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
+    plan_one(&one)?;
+    Ok(big.into_f32().unwrap_or_default())
 }
 
 fn decode_variant(
@@ -584,7 +547,7 @@ fn decode_variant(
             false,
             out.kpts
                 .as_deref()
-                .map(|raw| ExtraKpts { raw, kpts, kpt_dim }),
+                .map(|raw| codec::ExtraKpts { raw, kpts, kpt_dim }),
         ),
         DetectMode::Yoloe => {
             let labels = out.labels.as_deref().unwrap_or(default_labels);
@@ -640,7 +603,7 @@ pub(crate) const MAX_IMGSZ: u64 = 2048;
 /// Maximum number of non-default resolution runners cached concurrently.
 const MAX_DYNAMIC_RUNNERS: usize = 2;
 /// Maximum pooled pixel buffers per resolution.
-const MAX_POOL_PER_SIZE: usize = 4;
+const MAX_POOL_PER_SIZE: usize = 8;
 
 pub(crate) type PixelPool = Arc<Mutex<HashMap<u64, Vec<Vec<f32>>>>>;
 
@@ -693,6 +656,11 @@ impl Detector {
                 "--image-size {image_size} must be a multiple of 32 in 32..={MAX_IMGSZ}"
             ));
         }
+        let max_batch = if settings.gpu().is_some() {
+            DEFAULT_GPU_MAX_BATCH
+        } else {
+            1
+        };
         let (tx, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(DetectInfo, DetectMode), String>>();
         let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
@@ -706,10 +674,13 @@ impl Detector {
         std::thread::Builder::new()
             .name("tessera-detect".into())
             .spawn(move || {
-                let first = match YoloRunner::open_with(
+                let first = match YoloRunner::open_inner(
                     &path_owned,
                     default_sz,
+                    default_sz,
+                    max_batch,
                     &opts,
+                    None,
                     &recipe_owned,
                     &settings_owned,
                     &progress_owned,
@@ -736,26 +707,19 @@ impl Detector {
                 let worker_ctx = WorkerCtx {
                     path: path_owned,
                     opts,
+                    max_batch,
                     shared_bank,
                     recipe: recipe_owned,
                     settings: settings_owned,
                     default_sz,
                 };
-                while let Ok(job) = rx.recv() {
-                    let res = run_job(
-                        &mut runners,
-                        &mut dynamic_order,
-                        &worker_pool,
-                        &worker_ctx,
-                        job.sz,
-                        &job.pixels,
-                        job.classes.as_deref(),
-                    );
-                    if runners.contains_key(&job.sz) {
-                        return_pixels(&worker_pool, job.sz, job.pixels);
-                    }
-                    let _ = job.reply.send(res);
-                }
+                worker_loop(
+                    rx,
+                    &mut runners,
+                    &mut dynamic_order,
+                    &worker_pool,
+                    &worker_ctx,
+                );
             })
             .map_err(|e| format!("spawn detect worker: {e}"))?;
 
@@ -775,21 +739,79 @@ impl Detector {
 struct WorkerCtx {
     path: PathBuf,
     opts: YoloOptions,
+    max_batch: usize,
     shared_bank: Option<SharedBank>,
     recipe: Recipe,
     settings: Settings,
     default_sz: u64,
 }
 
-fn run_job(
+fn same_batch_key(a: &Job, b: &Job) -> bool {
+    a.sz == b.sz && a.classes == b.classes
+}
+
+fn worker_loop(
+    rx: mpsc::Receiver<Job>,
     runners: &mut HashMap<u64, YoloRunner>,
     dynamic_order: &mut VecDeque<u64>,
     pool: &PixelPool,
     ctx: &WorkerCtx,
+) {
+    let mut pending: Option<Job> = None;
+    while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
+        let sz = first.sz;
+        let classes = first.classes.clone();
+        let runner = match ensure_runner(runners, dynamic_order, pool, ctx, sz) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = first.reply.send(Err(e));
+                continue;
+            }
+        };
+        let max_b = runner.max_batch();
+        let mut batch = Vec::with_capacity(max_b);
+        batch.push(first);
+        while batch.len() < max_b {
+            match rx.try_recv() {
+                Ok(next) if same_batch_key(&batch[0], &next) => batch.push(next),
+                Ok(other) => {
+                    pending = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let res = runner.infer_batch_jobs(&mut batch, classes.as_deref());
+        let keep_pixels = runners.contains_key(&sz);
+        match res {
+            Ok(outs) => {
+                for (job, out) in batch.into_iter().zip(outs) {
+                    if keep_pixels && !job.pixels.is_empty() {
+                        return_pixels(pool, sz, job.pixels);
+                    }
+                    let _ = job.reply.send(Ok(out));
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for job in batch {
+                    if keep_pixels && !job.pixels.is_empty() {
+                        return_pixels(pool, sz, job.pixels);
+                    }
+                    let _ = job.reply.send(Err(Error::from(msg.clone())));
+                }
+            }
+        }
+    }
+}
+
+fn ensure_runner<'a>(
+    runners: &'a mut HashMap<u64, YoloRunner>,
+    dynamic_order: &mut VecDeque<u64>,
+    pool: &PixelPool,
+    ctx: &WorkerCtx,
     sz: u64,
-    pixels: &[f32],
-    classes: Option<&[String]>,
-) -> InferReply {
+) -> Result<&'a mut YoloRunner, Error> {
     if !runners.contains_key(&sz) {
         if sz != ctx.default_sz {
             while dynamic_order.len() >= MAX_DYNAMIC_RUNNERS {
@@ -803,6 +825,7 @@ fn run_job(
             &ctx.path,
             sz,
             sz,
+            ctx.max_batch,
             &ctx.opts,
             ctx.shared_bank.clone(),
             &ctx.recipe,
@@ -817,10 +840,7 @@ fn run_job(
     } else if sz != ctx.default_sz {
         touch_lru(dynamic_order, &sz);
     }
-    runners
-        .get_mut(&sz)
-        .expect("cached runner")
-        .infer_job(pixels, classes)
+    Ok(runners.get_mut(&sz).expect("cached runner"))
 }
 
 impl Detect for Detector {

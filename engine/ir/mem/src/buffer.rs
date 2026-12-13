@@ -20,6 +20,10 @@ pub trait Backing: Any {
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error>;
     /// Device to host, `at` bytes in. Synchronous.
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), Error>;
+    /// Moves owned `f32` host storage out without copying, when available.
+    fn take_f32(&mut self) -> Option<Vec<f32>> {
+        None
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -64,6 +68,14 @@ impl Host {
     }
 
     pub(crate) fn from_f32(floats: Vec<f32>) -> Self {
+        Self(Store::Floats(floats))
+    }
+
+    /// Zeroed and touched `f32` storage for zero-copy host readback.
+    #[allow(clippy::slow_vector_initialization)]
+    pub(crate) fn zeros_f32(count: usize) -> Self {
+        let mut floats = Vec::with_capacity(count);
+        floats.resize(count, 0.0);
         Self(Store::Floats(floats))
     }
 
@@ -118,6 +130,13 @@ impl Backing for Host {
         Ok(())
     }
 
+    fn take_f32(&mut self) -> Option<Vec<f32>> {
+        match &mut self.0 {
+            Store::Floats(v) => Some(std::mem::take(v)),
+            _ => None,
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -152,6 +171,17 @@ impl Buffer {
 
     pub(crate) fn host_f32(zone: u32, floats: Vec<f32>) -> Self {
         Self::new(zone, Host::from_f32(floats))
+    }
+
+    pub(crate) fn host_zeros_f32(zone: u32, count: usize) -> Self {
+        Self::new(zone, Host::zeros_f32(count))
+    }
+
+    pub(crate) fn into_f32(mut self) -> Result<Vec<f32>, Self> {
+        match self.backing.take_f32() {
+            Some(v) => Ok(v),
+            None => Err(self),
+        }
     }
 
     pub(crate) fn host_i32(zone: u32, signed: Vec<i32>) -> Self {

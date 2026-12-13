@@ -371,6 +371,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if plan.zoned() {
             return Err(Error::Zones);
         }
+        self.io_stage.borrow_mut().drain()?;
         let min_plan = self.base.held.split_var_weights(plan, false);
         let stage = (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage);
         let plan_bytes: u64 = min_plan.buffers.iter().map(|&b| b as u64).sum();

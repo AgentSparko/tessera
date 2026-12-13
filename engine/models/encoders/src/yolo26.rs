@@ -834,15 +834,10 @@ pub(crate) fn run_head(
     (all_boxes, all_scores)
 }
 
-/// Builds the 12 standard image and spatial-index entry ports.
+/// Spatial-index (`0..11`) and image (`11`) entry ports.
 pub(crate) fn entry_ports(cfg: &Config) -> Vec<Port> {
     let lv = cfg.levels();
     let mut ports = Vec::with_capacity(1 + ID_PORTS);
-    ports.push(tessera_models_core::shared::port(
-        Role::Tokens,
-        shape(&[lv[0].0 * lv[0].1, 3]),
-        DType::F32,
-    ));
     for &(h, w) in &lv[1..] {
         ports.push(tessera_models_core::shared::port(
             Role::Keys,
@@ -864,6 +859,11 @@ pub(crate) fn entry_ports(cfg: &Config) -> Vec<Port> {
             DType::U32,
         ));
     }
+    ports.push(tessera_models_core::shared::port(
+        Role::Tokens,
+        shape(&[lv[0].0 * lv[0].1, 3]),
+        DType::F32,
+    ));
     ports
 }
 
@@ -875,15 +875,10 @@ pub fn program(cfg: &Config) -> Graph {
         EntryKind::Forward,
         entry_ports(cfg).try_into().expect("twelve ports"),
     );
-    let feats = run_features(
-        &m,
-        cfg,
-        &model.backbone,
-        &model.neck,
-        &entry[0],
-        &entry[1..],
-    );
-    let (boxes, scores) = run_head(cfg, &model.head, &feats, &entry[1..]);
+    let ids = &entry[..ID_PORTS];
+    let img = &entry[ID_PORTS];
+    let feats = run_features(&m, cfg, &model.backbone, &model.neck, img, ids);
+    let (boxes, scores) = run_head(cfg, &model.head, &feats, ids);
     m.finish([(Role::Logits, &boxes), (Role::Visual, &scores)])
 }
 

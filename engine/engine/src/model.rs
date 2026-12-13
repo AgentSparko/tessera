@@ -16,6 +16,8 @@ struct Planned {
     runner: Box<dyn Run>,
     device: Device,
     plans: Cache,
+    /// Last uploaded `(held_gen, buf_idx, byte_off, byte_len)` per static input port.
+    static_ports: Vec<Option<(u64, usize, usize, usize)>>,
 }
 
 /// The graph's runner.
@@ -206,6 +208,7 @@ impl Model {
                     runner,
                     device,
                     plans,
+                    static_ports: Vec::new(),
                 }))
             }
         };
@@ -293,6 +296,12 @@ impl Model {
 
     /// Plans a launch on `inputs` without running it.
     pub fn plan_for(&mut self, inputs: &[Tensor]) -> Result<(), Error> {
+        let refs: Vec<&Tensor> = inputs.iter().collect();
+        self.plan_for_refs(&refs)
+    }
+
+    /// Plans a launch on borrowed `inputs` without running it.
+    pub fn plan_for_refs(&mut self, inputs: &[&Tensor]) -> Result<(), Error> {
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }
@@ -300,8 +309,7 @@ impl Model {
             return Ok(());
         };
         let g = &self.graph;
-        let refs: Vec<&Tensor> = inputs.iter().collect();
-        let sizes = sizes_of(g, &self.bounded, &refs)?;
+        let sizes = sizes_of(g, &self.bounded, inputs)?;
         let (plan, _) = p
             .plans
             .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
@@ -317,6 +325,15 @@ impl Model {
 
     /// One launch of the forward entry from borrowed input tensors.
     pub fn run_refs(&mut self, inputs: &[&Tensor]) -> Result<Vec<Tensor>, Error> {
+        self.run_refs_static(inputs, 0)
+    }
+
+    /// Forward launch treating ports `0..static_prefix` as invariant across calls.
+    pub fn run_refs_static(
+        &mut self,
+        inputs: &[&Tensor],
+        static_prefix: usize,
+    ) -> Result<Vec<Tensor>, Error> {
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }
@@ -328,7 +345,7 @@ impl Model {
                 tessera_interp::run_kept(g, weights, store, 0, &owned).map_err(Error::from)
             }
             Executor::Planned(p) => {
-                let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs)?;
+                let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs, static_prefix)?;
                 p.runner.submit(0..layout.plan.steps.len())?;
                 read_outputs(p, g, &self.buckets, &layout)
             }
@@ -350,7 +367,7 @@ impl Model {
         let Executor::Planned(p) = &mut self.executor else {
             unreachable!("supports_overlap requires a planned runner");
         };
-        let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs)?;
+        let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs, 0)?;
         p.runner.record_lane(0, OVERLAP_EV_TAPS)?;
         p.runner.set_lane(OVERLAP_LANE);
         let res = (|| -> Result<(), Error> {
@@ -424,13 +441,31 @@ fn prepare_and_feed(
     buckets: &[DimName],
     sizes: Vec<(DimName, u64)>,
     inputs: &[&Tensor],
+    static_prefix: usize,
 ) -> Result<Layout, Error> {
     let (plan, bound) = p.plans.upto_shared(g, 0, &sizes, buckets, &p.device)?;
     p.runner.replan_shared(plan.clone())?;
     p.runner.bind_all(&bound);
     if bound.is_empty() {
         let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
-        p.runner.feed(&views)?;
+        if static_prefix == 0 {
+            p.static_ports.clear();
+            p.runner.feed(&views)?;
+        } else {
+            let keep = static_prefix.min(plan.inputs.len());
+            p.static_ports.resize(keep, None);
+            let held_gen = p.runner.held().generation();
+            let mut skip = vec![false; inputs.len()];
+            let mut next = vec![None; keep];
+            for i in 0..keep {
+                let (buf, off, len) = p.runner.held().slot_id(plan.inputs[i]);
+                let key = (held_gen, buf, off, len);
+                skip[i] = p.static_ports[i] == Some(key);
+                next[i] = Some(key);
+            }
+            p.runner.feed_skip(&views, &skip)?;
+            p.static_ports = next;
+        }
         return Ok(Layout {
             plan,
             sizes,
@@ -438,6 +473,7 @@ fn prepare_and_feed(
             bucketed: false,
         });
     }
+    p.static_ports.clear();
     let mut planned = sizes.clone();
     for (name, n) in &bound {
         let at = planned.iter_mut().find(|(d, _)| d == name);
@@ -475,8 +511,8 @@ fn read_outputs(
     layout: &Layout,
 ) -> Result<Vec<Tensor>, Error> {
     if !layout.bucketed {
-        let read = |o: &tessera_lower::Output| Ok(p.runner.read(o.slot)?);
-        return layout.plan.outputs.iter().map(read).collect();
+        let slots: Vec<_> = layout.plan.outputs.iter().map(|o| o.slot).collect();
+        return Ok(p.runner.read_many(&slots)?);
     }
     let entry = &g.entries[0];
     let mut out = Vec::with_capacity(layout.plan.outputs.len());

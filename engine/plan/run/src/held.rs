@@ -210,6 +210,11 @@ impl Held {
         out.into_iter().map(|o| o.expect("host memory")).collect()
     }
 
+    /// Underlying `(buffer_index, byte_offset, byte_len)` for `slot`.
+    pub fn slot_id(&self, slot: Slot) -> (usize, usize, usize) {
+        (self.bound[slot.buffer as usize], slot.start(), slot.bytes())
+    }
+
     pub fn view(&self, slot: Slot) -> View<'_> {
         self.get(slot)
             .view(slot.start(), slot.form.dtype(), vec![slot.len])

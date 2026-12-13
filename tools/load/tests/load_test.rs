@@ -271,3 +271,31 @@ fn cli_errors() {
         tessera_load::USAGE
     );
 }
+
+#[test]
+fn detect_config_classes() {
+    let args = [
+        "--detect",
+        "--image",
+        "frame.jpg",
+        "--clients",
+        "1,4",
+        "--conf",
+        "0.25",
+        "--imgsz",
+        "640",
+        "--classes",
+        "person,paper bag,wheelie bin",
+    ];
+    let cfg = Config::parse(args.into_iter().map(str::to_owned)).unwrap();
+    assert!(cfg.detect);
+    assert_eq!(cfg.clients, vec![1, 4]);
+    assert_eq!(cfg.conf, Some(0.25));
+    assert_eq!(cfg.imgsz, Some(640));
+    assert_eq!(cfg.classes.as_deref(), Some("person,paper bag,wheelie bin"));
+
+    let only_classes = Config::parse(["--classes", "bus,person"].into_iter().map(str::to_owned))
+        .expect("--classes enables detect");
+    assert!(only_classes.detect);
+    assert_eq!(only_classes.classes.as_deref(), Some("bus,person"));
+}

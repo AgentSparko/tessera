@@ -169,11 +169,11 @@ fn letterbox_pads() {
         return_pixels(&pool, 32, b);
     }
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(1));
-    let bufs: Vec<_> = (0..6).map(|_| take_pixels(&pool, 32)).collect();
+    let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32)).collect();
     for b in bufs {
         return_pixels(&pool, 32, b);
     }
-    assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(4));
+    assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(8));
     evict_pixels(&pool, 32);
     assert!(!pool.lock().unwrap().contains_key(&32));
 }
@@ -382,5 +382,54 @@ fn yoloe_e2e() {
     for (g, rf) in got_a.detections.iter().zip(&ref_a) {
         assert_eq!(g.label.as_str(), rf["label"].as_str().unwrap());
         assert!((g.confidence - rf["confidence"].as_f64().unwrap() as f32).abs() < 2e-2);
+    }
+}
+
+#[test]
+fn detect_into_f32() {
+    let raw = vec![1.25f32, -2.5, 3.75, 4.0];
+    let ptr = raw.as_ptr();
+    let t = tessera_engine::Tensor::f32(vec![2, 2], raw);
+    let back = t.into_f32().unwrap();
+    assert_eq!(back.as_ptr(), ptr, "expected zero-copy move");
+    assert_eq!(back, vec![1.25, -2.5, 3.75, 4.0]);
+
+    let z = tessera_engine::Tensor::zeros(vec![4], tessera_engine::DType::F32);
+    assert_eq!(z.into_f32().unwrap(), vec![0.0; 4]);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn detector_concurrent_batch_e2e() {
+    let Ok(dir) = std::env::var("TESSERA_YOLO26_REF") else {
+        return;
+    };
+    let root = std::path::Path::new(&dir);
+    let bus = std::fs::read(root.join("bus.jpg")).unwrap();
+    let pt = root.join("yolo26n.pt");
+    let opts = YoloOptions {
+        weight_dtype: Some("f16".into()),
+        ..Default::default()
+    };
+    let (s, r, p) = (Default::default(), Default::default(), Default::default());
+    let det = Arc::new(crate::detect::Detector::open_with(&pt, 640, opts, &r, &s, &p).unwrap());
+    let want = det.detect(&DetectRequest::new(bus.clone())).unwrap();
+    assert_eq!(want.detections.len(), 5);
+    let results: Vec<_> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let d = det.clone();
+                let b = bus.clone();
+                sc.spawn(move || d.detect(&DetectRequest::new(b)).unwrap())
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for got in results {
+        assert_eq!(got.detections.len(), want.detections.len());
+        for (g, w) in got.detections.iter().zip(&want.detections) {
+            assert_eq!(g.label, w.label);
+            assert!((g.confidence - w.confidence).abs() < 2e-3);
+        }
     }
 }

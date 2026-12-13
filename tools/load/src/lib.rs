@@ -13,7 +13,8 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 pub const USAGE: &str = "usage: tessera-load [--url <http://host:port>] [--clients <list>] \
 [--requests <n>] [--rounds <n>] [--prompt-words <n>] [--prompt <text>] \
-[--max-tokens <n>] [--warmup <n>] [--detect] [--image <path>] [--conf <f>] [--imgsz <n>]";
+[--max-tokens <n>] [--warmup <n>] [--detect] [--image <path>] [--conf <f>] [--imgsz <n>] \
+[--classes <csv>]";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -29,6 +30,7 @@ pub struct Config {
     pub image: Option<PathBuf>,
     pub conf: Option<f32>,
     pub imgsz: Option<usize>,
+    pub classes: Option<String>,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             image: None,
             conf: None,
             imgsz: None,
+            classes: None,
         }
     }
 }
@@ -81,6 +84,10 @@ impl Config {
                 }
                 "--conf" => config.conf = Some(value.parse().ok()?),
                 "--imgsz" => config.imgsz = Some(value.parse().ok()?),
+                "--classes" => {
+                    config.detect = true;
+                    config.classes = Some(value);
+                }
                 _ => return None,
             }
         }
@@ -246,6 +253,19 @@ fn sweep_with(
     })
 }
 
+fn encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b',');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn detect_url(base: &str, config: &Config) -> String {
     let mut url = format!("{base}/v1/detect");
     let mut sep = '?';
@@ -255,6 +275,10 @@ fn detect_url(base: &str, config: &Config) -> String {
     }
     if let Some(imgsz) = config.imgsz {
         url.push_str(&format!("{sep}imgsz={imgsz}"));
+        sep = '&';
+    }
+    if let Some(classes) = &config.classes {
+        url.push_str(&format!("{sep}classes={}", encode_query(classes)));
     }
     url
 }

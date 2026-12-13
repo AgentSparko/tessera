@@ -1,3 +1,4 @@
+use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
 use super::{Runner, replay_chunks_for};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -119,6 +120,29 @@ impl Device for LaneMock {
     fn download(&self, _: u64, _: &mut [u8]) -> Result<(), GpuError> {
         Ok(())
     }
+    fn queue_upload(&self, _: u64, pinned: &[u8]) -> Result<(), GpuError> {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(("q_up", self.active_lane()));
+        self.0
+            .in_flight
+            .lock()
+            .unwrap()
+            .push((pinned.as_ptr() as u64, pinned.len()));
+        Ok(())
+    }
+    fn queue_download(&self, ptr: u64, pinned: &mut [u8]) -> Result<(), GpuError> {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(("q_down", self.active_lane()));
+        let tag = (ptr & 0xff) as u8;
+        pinned.fill(tag);
+        Ok(())
+    }
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), GpuError> {
         if size > 0 && dst != src {
             self.0.in_flight.lock().unwrap().push((dst, size));
@@ -167,7 +191,11 @@ impl Device for LaneMock {
         let pins = self.0.pins.lock().unwrap();
         let mut obs = self.0.observed.lock().unwrap();
         for (ptr, len) in jobs {
-            assert!(pins.get(&ptr).is_some_and(|&c| len <= c), "dead {ptr:#x}");
+            assert!(
+                pins.iter()
+                    .any(|(&b, &c)| ptr >= b && ptr + len as u64 <= b + c as u64),
+                "dead {ptr:#x}"
+            );
             obs.push(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec());
         }
         self.0.finished.fetch_max(target, Ordering::Release);
@@ -734,4 +762,36 @@ fn split_phase_overlap() {
     assert!(sync.records[1].is_none());
     let join_ev = sync.records[3].expect("join records wait event");
     assert!(sync.waits[4].contains(&join_ev));
+}
+
+#[test]
+fn stage_upload_download() {
+    let ctx: &'static LaneMock = Box::leak(Box::new(LaneMock::default()));
+    let mut stage = IoStage::new(ctx);
+    let data = vec![42u8; MIN_STAGE_BYTES];
+    assert!(!stage.upload(4096, &[1u8; 64]).unwrap());
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 0);
+
+    assert!(stage.upload(4096, &data).unwrap());
+    assert!(stage.has_pending());
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    stage.drain().unwrap();
+    assert!(!stage.has_pending());
+    assert_eq!(
+        ctx.0.observed.lock().unwrap().as_slice(),
+        std::slice::from_ref(&data)
+    );
+
+    // Steady-state reuse does not re-pin. Drop drains before unpin.
+    assert!(stage.upload(4096, &data).unwrap());
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    drop(stage);
+    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 1);
+    assert!(ctx.0.pins.lock().unwrap().is_empty());
+
+    // Unified device bypasses staging completely.
+    ctx.0.unified.store(true, Ordering::SeqCst);
+    let mut uni = IoStage::new(ctx);
+    assert!(!uni.upload(4096, &data).unwrap());
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
 }

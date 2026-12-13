@@ -150,9 +150,11 @@ pub fn program_pose(cfg: &PoseConfig) -> Graph {
         EntryKind::Forward,
         entry_ports(&cfg.base).try_into().expect("twelve ports"),
     );
-    let feats = run_features(&m, &cfg.base, &backbone, &neck, &entry[0], &entry[1..]);
-    let (boxes, scores) = run_head(&cfg.base, &head.detect, &feats, &entry[1..]);
-    let kpts = run_kpt_towers(&cfg.base, &head, &feats, &entry[1..]);
+    let ids = &entry[..ID_PORTS];
+    let img = &entry[ID_PORTS];
+    let feats = run_features(&m, &cfg.base, &backbone, &neck, img, ids);
+    let (boxes, scores) = run_head(&cfg.base, &head.detect, &feats, ids);
+    let kpts = run_kpt_towers(&cfg.base, &head, &feats, ids);
     m.finish([
         (Role::Logits, &boxes),
         (Role::Visual, &scores),
@@ -206,8 +208,9 @@ pub fn program_yoloe(cfg: &YoloeConfig) -> Graph {
         EntryKind::Forward,
         ports.try_into().expect("eighteen ports"),
     );
-    let ids = &entry[1..1 + ID_PORTS];
-    let feats = run_features(&m, &cfg.base, &backbone, &neck, &entry[0], ids);
+    let ids = &entry[..ID_PORTS];
+    let img = &entry[ID_PORTS];
+    let feats = run_features(&m, &cfg.base, &backbone, &neck, img, ids);
     let boxes = run_box_towers(&cfg.base, &head.cv2, &feats, ids);
     let head_ids = [&ids[6], &ids[7], &ids[8]];
     let mut scores = Vec::with_capacity(3);

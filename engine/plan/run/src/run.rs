@@ -870,6 +870,11 @@ pub trait Run {
         Ok(Tensor::f32(vec![slot.len], slot.form.unpack_all(&bytes)))
     }
 
+    /// Reads multiple output slots, batching device transfers when supported.
+    fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
+        slots.iter().map(|&s| self.read(s)).collect()
+    }
+
     fn ids(&self, slot: Slot) -> Result<Vec<u32>, Error> {
         self.check_ready()?;
         Ok(self.held().view(slot).to_u32()?)
@@ -942,6 +947,11 @@ pub trait Run {
     }
 
     fn feed(&mut self, inputs: &[View]) -> Result<(), Error> {
+        self.feed_skip(inputs, &[])
+    }
+
+    /// Feeds entry inputs, skipping unchanged ports where `skip[i]` is true.
+    fn feed_skip(&mut self, inputs: &[View], skip: &[bool]) -> Result<(), Error> {
         self.check_ready()?;
         let slots = self.plan().inputs.clone();
         if inputs.len() != slots.len() {
@@ -951,7 +961,9 @@ pub trait Run {
             if input.len() != slot.len || input.dtype() != slot.form.dtype() {
                 return Err(Error::InputShape(at));
             }
-            self.write(slot, input.clone())?;
+            if !skip.get(at).copied().unwrap_or(false) {
+                self.write(slot, input.clone())?;
+            }
         }
         Ok(())
     }

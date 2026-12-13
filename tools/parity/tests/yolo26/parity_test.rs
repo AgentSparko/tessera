@@ -18,6 +18,11 @@ fn yoloe_small() {
     tessera_parity::yolo26::yoloe_small_parity();
 }
 
+#[test]
+fn batch_and_static() {
+    tessera_parity::yolo26::batch_and_static_parity();
+}
+
 mod pose_yoloe {
     #[test]
     fn golden() {

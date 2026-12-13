@@ -219,7 +219,7 @@ impl Source {
                 || self.has("model.23.cv4_kpts.0.weight"))
     }
 
-    fn infer_config(&self, img_h: u64, img_w: u64) -> Result<Config> {
+    fn infer_config(&self, img_h: u64, img_w: u64, max_seqs: u64) -> Result<Config> {
         let scale = self
             .yaml_scale
             .or_else(|| {
@@ -273,7 +273,7 @@ impl Source {
             nc,
             img_h,
             img_w,
-            max_seqs: 1,
+            max_seqs: max_seqs.max(1),
             end2end,
         })
     }
@@ -726,14 +726,15 @@ fn load_yoloe_head(src: &Source, base: &Config) -> Result<(YoloeConfig, YoloeHea
 
 /// Loads a square YOLO26 model (`imgsz x imgsz`).
 pub fn load(path: &Path, imgsz: u64, weight_dtype: Option<&str>) -> Result<LoadedYolo26> {
-    load_rect(path, imgsz, imgsz, weight_dtype)
+    load_rect_batched(path, imgsz, imgsz, 1, weight_dtype)
 }
 
-/// Loads a rectangular YOLO26 model (`img_h x img_w`).
-pub fn load_rect(
+/// Loads a rectangular YOLO26 model for `max_seqs` images.
+pub fn load_rect_batched(
     path: &Path,
     img_h: u64,
     img_w: u64,
+    max_seqs: u64,
     weight_dtype: Option<&str>,
 ) -> Result<LoadedYolo26> {
     if img_h == 0 || img_w == 0 || !img_h.is_multiple_of(32) || !img_w.is_multiple_of(32) {
@@ -743,7 +744,7 @@ pub fn load_rect(
         .into());
     }
     let src = Source::open(path)?;
-    let config = src.infer_config(img_h, img_w)?;
+    let config = src.infer_config(img_h, img_w, max_seqs)?;
     let labels = src.labels_vec(config.nc as usize);
     let (graph, variant) = if src.is_yoloe() {
         let (ycfg, head) = load_yoloe_head(&src, &config)?;

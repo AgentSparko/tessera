@@ -1,8 +1,14 @@
 //! COCO labels, OpenCV LetterBox preprocessing, and NMS-free decoding.
 
 use crate::api::{BoundingBox, Detection};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use tessera_engine::yolo26::STRIDES;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use tessera_bundle::family::mobileclip2::MobileClip2;
+use tessera_bundle::family::yolo26::YoloeHeadData;
+use tessera_engine::yolo26::{MAX_CLASSES, STRIDES};
+use tessera_engine::{Pick, Settings};
 
 /// Fill byte value Ultralytics LetterBox pads with.
 const PAD_BYTE: f32 = 114.0 / 255.0;
@@ -670,4 +676,154 @@ pub(crate) fn decode_full(
         });
     }
     out
+}
+
+const EMBED_CACHE_CAP: usize = 512;
+const FUSED_CACHE_CAP: usize = 32;
+
+pub(super) type FusedLevels = [(Vec<f32>, Vec<f32>); 3];
+pub(super) type ResolvedPrompts = (FusedLevels, Vec<String>, Option<Vec<usize>>);
+pub(super) type SharedBank = Rc<RefCell<PromptBank>>;
+
+/// Shared CPU MobileCLIP2 encoder and LRU-cached YOLOE prompt projections.
+pub(super) struct PromptBank {
+    head: YoloeHeadData,
+    clip: MobileClip2,
+    pub(super) default_labels: Vec<String>,
+    default_fused: FusedLevels,
+    embeds: EmbedCache,
+    fused: HashMap<Vec<String>, FusedLevels>,
+    fused_lru: VecDeque<Vec<String>>,
+}
+
+impl PromptBank {
+    pub(super) fn open(
+        model_path: &Path,
+        head: YoloeHeadData,
+        clip_path: Option<&Path>,
+        classes: &[String],
+    ) -> Result<Self, String> {
+        let clip_src = find_clip(model_path, clip_path)?;
+        let cpu = Settings {
+            backend: Pick::Cpu,
+            ..Settings::default()
+        };
+        let clip = MobileClip2::open(&clip_src, None, &cpu)
+            .map_err(|e| format!("open MobileCLIP2 {}: {e}", clip_src.display()))?;
+        let cleaned = clean_labels(classes);
+        let default_labels = if cleaned.is_empty() {
+            default_labels(80)
+        } else {
+            cleaned
+        };
+        if default_labels.len() > MAX_CLASSES as usize {
+            return Err(format!(
+                "too many classes: {} exceeds max {MAX_CLASSES}",
+                default_labels.len()
+            ));
+        }
+        let mut bank = Self {
+            head,
+            clip,
+            default_labels: default_labels.clone(),
+            default_fused: Default::default(),
+            embeds: EmbedCache::new(EMBED_CACHE_CAP),
+            fused: HashMap::new(),
+            fused_lru: VecDeque::new(),
+        };
+        let tpes = bank.encode_labels(&default_labels)?;
+        bank.default_fused = bank.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
+        Ok(bank)
+    }
+
+    fn encode_labels(&mut self, labels: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let clip = &mut self.clip;
+        let reprta = &self.head.reprta;
+        self.embeds.get_or_encode(labels, |refs| {
+            let raw = clip.encode(refs).map_err(|e| e.to_string())?;
+            let Some(r) = reprta else {
+                return Ok(raw);
+            };
+            raw.iter()
+                .map(|v| {
+                    if v.len() != r.dim {
+                        return Err(format!(
+                            "CLIP dim {} does not match RepRTA {}",
+                            v.len(),
+                            r.dim
+                        ));
+                    }
+                    Ok(r.apply(v))
+                })
+                .collect()
+        })
+    }
+
+    fn fuse_cached(&mut self, labels: &[String]) -> Result<FusedLevels, String> {
+        let key = labels.to_vec();
+        if let Some(hit) = self.fused.get(&key).cloned() {
+            touch_lru(&mut self.fused_lru, &key);
+            return Ok(hit);
+        }
+        let tpes = self.encode_labels(labels)?;
+        let fused = self.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
+        if self.fused.len() >= FUSED_CACHE_CAP
+            && let Some(old) = self.fused_lru.pop_front()
+        {
+            self.fused.remove(&old);
+        }
+        self.fused_lru.push_back(key.clone());
+        self.fused.insert(key, fused.clone());
+        Ok(fused)
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        requested: Option<&[String]>,
+    ) -> Result<ResolvedPrompts, String> {
+        let labels = requested.map(clean_labels).unwrap_or_default();
+        if labels.is_empty() {
+            return Ok((
+                self.default_fused.clone(),
+                self.default_labels.clone(),
+                None,
+            ));
+        }
+        if let Ok(Some(ids)) = resolve_classes(Some(&labels), &self.default_labels) {
+            return Ok((
+                self.default_fused.clone(),
+                self.default_labels.clone(),
+                Some(ids),
+            ));
+        }
+        if labels.iter().all(|s| s.parse::<usize>().is_ok()) {
+            resolve_classes(Some(&labels), &self.default_labels)?;
+        }
+        if labels.len() > MAX_CLASSES as usize {
+            return Err(format!(
+                "too many classes: {} exceeds max {MAX_CLASSES}",
+                labels.len()
+            ));
+        }
+        let fused = self.fuse_cached(&labels)?;
+        Ok((fused, labels, None))
+    }
+}
+
+fn find_clip(model_path: &Path, explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let dir = if model_path.is_dir() {
+        model_path
+    } else {
+        model_path.parent().unwrap_or(model_path)
+    };
+    for name in ["mobileclip2_b.ts", "open_clip_model.safetensors", "clip"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    Err("YOLOE requires MobileCLIP2 weights: pass --clip <path> or set [weights.extra].clip".into())
 }

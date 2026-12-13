@@ -35,10 +35,12 @@ fn synthetic_inputs(imgsz: u64) -> Vec<Tensor> {
     let mut noise = Noise(0x51a7);
     let px = (imgsz * imgsz) as usize;
     let img: Vec<f32> = (0..px * 3).map(|_| (noise.draw() + 1.0) * 0.5).collect();
-    let mut inputs = vec![Tensor::f32(vec![1, px, 3], img)];
-    for (sh, data) in spatial_ids(imgsz, imgsz).tables {
-        inputs.push(Tensor::u32(sh, data));
-    }
+    let mut inputs: Vec<Tensor> = spatial_ids(imgsz, imgsz)
+        .tables
+        .into_iter()
+        .map(|(sh, data)| Tensor::u32(sh, data))
+        .collect();
+    inputs.push(Tensor::f32(vec![1, px, 3], img));
     inputs
 }
 
@@ -140,10 +142,12 @@ pub fn golden_parity() {
         .into_iter()
         .map(|v| v / 255.0)
         .collect();
-    let mut inputs = vec![Tensor::f32(vec![1, 640 * 640, 3], pixels)];
-    for (sh, data) in spatial_ids(640, 640).tables {
-        inputs.push(Tensor::u32(sh, data));
-    }
+    let mut inputs: Vec<Tensor> = spatial_ids(640, 640)
+        .tables
+        .into_iter()
+        .map(|(sh, data)| Tensor::u32(sh, data))
+        .collect();
+    inputs.push(Tensor::f32(vec![1, 640 * 640, 3], pixels));
 
     for name in ["yolo26n", "yolo26m"] {
         let pt = root.join(format!("{name}.pt"));
@@ -301,10 +305,12 @@ pub fn pose_yoloe_golden() {
         .into_iter()
         .map(|v| v / 255.0)
         .collect();
-    let mut base_inputs = vec![Tensor::f32(vec![1, 640 * 640, 3], pixels)];
-    for (sh, data) in spatial_ids(640, 640).tables {
-        base_inputs.push(Tensor::u32(sh, data));
-    }
+    let mut base_inputs: Vec<Tensor> = spatial_ids(640, 640)
+        .tables
+        .into_iter()
+        .map(|(sh, data)| Tensor::u32(sh, data))
+        .collect();
+    base_inputs.push(Tensor::f32(vec![1, 640 * 640, 3], pixels));
 
     // 1. Pose26 (`yolo26s-pose.pt`)
     let loaded =
@@ -451,4 +457,160 @@ fn check_pose_golden(tag: &str, got: &[Tensor], wb: &[f32], ws: &[f32], wk: &[f3
     let (dk, ck) = (max_abs_diff(gk, wk), cosine_f32(gk, wk));
     eprintln!("{tag}: kpt={dk:.3e} (cos={ck:.7})");
     assert!(dk < 5e-4 && ck > 0.999_999, "{tag} kpt diff={dk} cos={ck}");
+}
+
+fn check_batched_static(
+    tag: &str,
+    g: Graph,
+    weights: &[Weight],
+    ids: &[Tensor],
+    frames: &[Vec<f32>],
+    extra: &[Tensor],
+    settings: &Settings,
+) {
+    let recipe = Recipe {
+        pins: Pins::all(F32_FORM).activations(F32_FORM).kept(F32_FORM),
+        ..Recipe::default()
+    };
+    let mut model =
+        Model::open_loaded(g, &recipe, settings, weights, &Progress::default()).unwrap();
+    assert!(!model.interpreted(), "{tag}: interpreted fallback");
+    let px = frames[0].len() / 3;
+    let run_b = |m: &mut Model, imgs: &[&Vec<f32>]| -> Vec<Vec<f32>> {
+        let mut flat = Vec::with_capacity(imgs.len() * px * 3);
+        for f in imgs {
+            flat.extend_from_slice(f);
+        }
+        let img = Tensor::f32(vec![imgs.len(), px, 3], flat);
+        let mut refs: Vec<&Tensor> = ids.iter().collect();
+        refs.push(&img);
+        for t in extra {
+            refs.push(t);
+        }
+        m.run_refs_static(&refs, ids.len())
+            .unwrap()
+            .into_iter()
+            .map(|t| t.into_f32().unwrap())
+            .collect()
+    };
+    // Pre-warm B=4, then verify B=1..4 reusing static ids.
+    let ref_b4 = run_b(
+        &mut model,
+        &[&frames[0], &frames[1], &frames[2], &frames[3]],
+    );
+    let ref_b1: Vec<Vec<Vec<f32>>> = frames.iter().map(|f| run_b(&mut model, &[f])).collect();
+    for (b_idx, want_outs) in ref_b1.iter().enumerate() {
+        for (o_idx, want) in want_outs.iter().enumerate() {
+            let chunk = want.len();
+            let got = &ref_b4[o_idx][b_idx * chunk..(b_idx + 1) * chunk];
+            let d = max_abs_diff(got, want);
+            assert!(d < 1e-4, "{tag} B=4[{b_idx}] out={o_idx} diff={d}");
+        }
+    }
+    for b in [2usize, 3, 4, 1] {
+        let slice: Vec<&Vec<f32>> = frames[..b].iter().collect();
+        let got_b = run_b(&mut model, &slice);
+        for (b_idx, want_outs) in ref_b1[..b].iter().enumerate() {
+            for (o_idx, want) in want_outs.iter().enumerate() {
+                let chunk = want.len();
+                let got = &got_b[o_idx][b_idx * chunk..(b_idx + 1) * chunk];
+                let d = max_abs_diff(got, want);
+                assert!(d < 1e-4, "{tag} B={b}[{b_idx}] out={o_idx} diff={d}");
+            }
+        }
+    }
+}
+
+/// Verifies B=1..4 batching and static spatial-id reuse.
+pub fn batch_and_static_parity() {
+    let imgsz = 64u64;
+    let px = (imgsz * imgsz) as usize;
+    let ids: Vec<Tensor> = spatial_ids(imgsz, imgsz)
+        .tables
+        .into_iter()
+        .map(|(sh, data)| Tensor::u32(sh, data))
+        .collect();
+    let frames: Vec<Vec<f32>> = (0..4u64)
+        .map(|seed| {
+            let mut noise = Noise(0xB47C_0000 ^ seed);
+            (0..px * 3).map(|_| (noise.draw() + 1.0) * 0.5).collect()
+        })
+        .collect();
+    let mut backends = vec![(
+        "cpu",
+        Settings {
+            backend: Pick::Cpu,
+            ..Settings::default()
+        },
+    )];
+    if let Some(gs) = gpu_settings() {
+        backends.push(("gpu", gs));
+    }
+
+    // 1. Standard Detect (`yolo26n`)
+    let mut cfg = Config::preset(Scale::N, imgsz);
+    cfg.max_seqs = 4;
+    let g_det = program(&cfg);
+    let w_det: Vec<Weight> = synthetic_weights(&g_det)
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+
+    // 2. Pose26 (`yolo26s-pose`)
+    let mut pcfg = PoseConfig::preset(Scale::S, imgsz);
+    pcfg.base.max_seqs = 4;
+    let g_pose = program_pose(&pcfg);
+    let w_pose: Vec<Weight> = synthetic_weights(&g_pose)
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+
+    // 3. YOLOE-26 (`nc = 5`)
+    let mut ycfg = YoloeConfig::preset(Scale::N, imgsz);
+    ycfg.base.max_seqs = 4;
+    let c3 = ycfg.c3 as usize;
+    let g_ye = program_yoloe(&ycfg);
+    let w_ye: Vec<Weight> = synthetic_weights(&g_ye)
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let nc = 5usize;
+    let mut noise = Noise(0xE26B);
+    let mut extra = Vec::with_capacity(6);
+    for _ in 0..3 {
+        let w: Vec<f32> = (0..nc * c3).map(|_| noise.draw() * 0.05).collect();
+        let b: Vec<f32> = (0..nc).map(|_| noise.draw() * 0.02).collect();
+        extra.push(Tensor::f32(vec![nc, c3], w));
+        extra.push(Tensor::f32(vec![nc], b));
+    }
+
+    for (name, settings) in &backends {
+        check_batched_static(
+            &format!("detect-{name}"),
+            g_det.clone(),
+            &w_det,
+            &ids,
+            &frames,
+            &[],
+            settings,
+        );
+        check_batched_static(
+            &format!("pose-{name}"),
+            g_pose.clone(),
+            &w_pose,
+            &ids,
+            &frames,
+            &[],
+            settings,
+        );
+        check_batched_static(
+            &format!("yoloe-{name}"),
+            g_ye.clone(),
+            &w_ye,
+            &ids,
+            &frames,
+            &extra,
+            settings,
+        );
+    }
 }

@@ -53,7 +53,11 @@ impl Tensor {
     /// Zeroed host memory for `bytes` of `dtype`, under `shape`.
     fn blank(shape: Vec<usize>, dtype: DType, bytes: usize) -> Self {
         let count = bytes / dtype.bytes();
-        Self::wrap(shape, dtype, count, Buffer::host(0, bytes))
+        let buf = match dtype {
+            DType::F32 => Buffer::host_zeros_f32(0, count),
+            _ => Buffer::host(0, bytes),
+        };
+        Self::wrap(shape, dtype, count, buf)
     }
 
     pub fn f32(shape: Vec<usize>, v: Vec<f32>) -> Self {
@@ -119,6 +123,30 @@ impl Tensor {
 
     pub fn floats(&self) -> Result<&[f32], Error> {
         self.view().as_f32()
+    }
+
+    /// Unwraps an `f32` tensor into its vector without copying.
+    pub fn into_f32(self) -> Result<Vec<f32>, Error> {
+        if self.dtype != DType::F32 {
+            return mismatch(format_args!("want F32, got {:?}", self.dtype));
+        }
+        match self.buffer.into_f32() {
+            Ok(mut v) if v.len() >= self.count => {
+                v.truncate(self.count);
+                Ok(v)
+            }
+            Ok(v) => Ok(v),
+            Err(buffer) => {
+                let fallback = Self {
+                    shape: self.shape,
+                    dtype: self.dtype,
+                    count: self.count,
+                    layout: self.layout,
+                    buffer,
+                };
+                Ok(fallback.floats()?.to_vec())
+            }
+        }
     }
 
     /// Indices as usize, from either integer type.
