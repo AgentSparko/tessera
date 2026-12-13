@@ -6,7 +6,7 @@ use crate::detect::codec::{
     ExtraKpts, decode_full, decode_keypoints, default_labels, letterbox_rgb, resolve_classes,
     scale_box,
 };
-use crate::detect::{YoloOptions, YoloRunner, handle_detect};
+use crate::detect::{EmbedCache, YoloOptions, YoloRunner, handle_detect};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -79,21 +79,21 @@ fn mock_model(with_detect: bool) -> Model {
 }
 
 fn encode_b64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
         let n = (u32::from(c[0]) << 16)
             | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
             | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
         out.push(if c.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
+            T[((n >> 6) & 63) as usize] as char
         } else {
             '='
         });
         out.push(if c.len() > 2 {
-            TABLE[(n & 63) as usize] as char
+            T[(n & 63) as usize] as char
         } else {
             '='
         });
@@ -137,36 +137,40 @@ fn end2end_topk() {
     scores[a * 80 + 5] = 0.92;
     scores[a * 80] = 0.70;
 
-    let dets = decode_full(
-        &boxes, &scores, 80, &meta, 0.25, 10, &labels, None, false, None,
+    let dec = |f, ag, ek| decode_full(&boxes, &scores, 80, &meta, 0.25, 10, &labels, f, ag, ek);
+    let dets = dec(None, false, None);
+    assert_eq!(
+        (dets.len(), dets[0].label.as_str(), dets[0].class_id),
+        (2, "bus", 5)
     );
-    assert_eq!(dets.len(), 2);
-    assert_eq!((dets[0].label.as_str(), dets[0].class_id), ("bus", 5));
     assert!((dets[0].confidence - 0.92).abs() < 1e-6);
     assert_eq!(dets[0].bbox, scale_box([148.0, 76.0, 180.0, 92.0], &meta));
 
-    let filter = resolve_classes(Some(&["person".into(), "5".into()]), &labels)
-        .unwrap()
-        .unwrap();
-    assert_eq!(filter, [0, 5]);
-    assert!(resolve_classes(Some(&["not_a_class".into()]), &labels).is_err());
+    let mk = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let rc = |xs: &[&str]| resolve_classes(Some(&mk(xs)), &labels);
+    assert_eq!(rc(&["person", "5"]), Ok(Some(vec![0, 5])));
+    assert_eq!(rc(&["   ", " , "]), Ok(None));
+    assert_eq!(rc(&["0, 5"]), Ok(Some(vec![0, 5])));
+    assert_eq!(rc(&["person, bus"]), Ok(Some(vec![0, 5])));
+    assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
 
-    let only_person = decode_full(
-        &boxes,
-        &scores,
-        80,
-        &meta,
-        0.25,
-        10,
-        &labels,
-        Some(&[0]),
-        false,
-        None,
-    );
-    assert_eq!(
-        (only_person.len(), only_person[0].label.as_str()),
-        (1, "person")
-    );
+    let mut cache = EmbedCache::new(3);
+    let mut encoded = Vec::<String>::new();
+    let mut enc = |refs: &[&str]| {
+        encoded.extend(refs.iter().map(|s| (*s).to_string()));
+        Ok(refs.iter().map(|s| vec![s.as_bytes()[0] as f32]).collect())
+    };
+    cache
+        .get_or_encode(&mk(&["a", "b", "c"]), &mut enc)
+        .unwrap();
+    let got = cache.get_or_encode(&mk(&["a", "d"]), &mut enc).unwrap();
+    assert_eq!(got, vec![vec![b'a' as f32], vec![b'd' as f32]]);
+    cache.get_or_encode(&mk(&["a", "b"]), &mut enc).unwrap();
+    assert_eq!(encoded, mk(&["a", "b", "c", "d", "b"]));
+    assert!(cache.get_or_encode(&mk(&["e"]), |_| Ok(vec![])).is_err());
+
+    let p = dec(Some(&[0]), false, None);
+    assert_eq!((p.len(), p[0].label.as_str()), (1, "person"));
 
     let kp = decode_keypoints(a, &[0.5, -0.5, 0.0], 1, 3, &meta);
     assert!((kp[0][0] - (168.0 - 80.0) / (480.0 / 810.0)).abs() < 1e-3);
@@ -178,18 +182,7 @@ fn end2end_topk() {
         kpts: 1,
         kpt_dim: 3,
     };
-    let ag = decode_full(
-        &boxes,
-        &scores,
-        80,
-        &meta,
-        0.25,
-        10,
-        &labels,
-        None,
-        true,
-        Some(ek),
-    );
+    let ag = dec(None, true, Some(ek));
     assert_eq!((ag.len(), ag[0].class_id), (1, 5));
     assert!(ag[0].keypoints.as_ref().unwrap()[0][2] > 0.88);
 }
@@ -310,7 +303,7 @@ fn yoloe_e2e() {
     };
     let pt = root.join("yoloe-26l-seg.pt");
     let mut ye = YoloRunner::open_with(&pt, 640, &opts, &r, &s, &p).unwrap();
-    assert_eq!((ye.task(), ye.labels().len()), ("detect", 14));
+    assert_eq!((ye.task(), ye.labels().len()), ("open_vocab", 14));
     let cs = |t: &str| Some(t.split(',').map(Into::into).collect());
     let ref_14 = ref_json(root, "yoloe26l_14_sq640_dets.json");
     let got_14 = ye.detect_bytes(&DetectRequest::new(bus.clone())).unwrap();

@@ -585,6 +585,9 @@ fn pose_config(src: &Source, base: &Config) -> Result<PoseConfig> {
         .shape(&pk_key)
         .and_then(|s| s.first())
         .ok_or_else(|| format!("missing {pk_key}"))? as u64;
+    if c4_raw == 0 || nk == 0 {
+        return Err(format!("invalid Pose26 head dims: c4_raw={c4_raw}, nk={nk}").into());
+    }
     let from_json = src
         .cfg_json
         .as_ref()
@@ -592,10 +595,13 @@ fn pose_config(src: &Source, base: &Config) -> Result<PoseConfig> {
         .and_then(serde_json::Value::as_array)
         .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)));
     let (kpts, kpt_dim) = match from_json {
-        Some((k, d)) if k * d == nk => (k, d),
-        _ if nk.is_multiple_of(3) => (nk / 3, 3),
-        _ if nk.is_multiple_of(2) => (nk / 2, 2),
-        _ => return Err(format!("cannot infer kpt_shape from nk={nk}").into()),
+        Some((k, d)) if k > 0 && (d == 2 || d == 3) && k * d == nk => (k, d),
+        Some((k, d)) => {
+            return Err(format!("invalid Pose26 kpt_shape [{k}, {d}] for nk={nk}").into());
+        }
+        None if nk.is_multiple_of(3) => (nk / 3, 3),
+        None if nk.is_multiple_of(2) => (nk / 2, 2),
+        None => return Err(format!("cannot infer kpt_shape from nk={nk}").into()),
     };
     Ok(PoseConfig {
         base: base.clone(),
@@ -613,6 +619,7 @@ fn load_yoloe_head(src: &Source, base: &Config) -> Result<(YoloeConfig, YoloeHea
     };
     let mut levels = Vec::with_capacity(3);
     let mut c3_all = 0usize;
+    let mut embed_all = 0usize;
     for i in 0..3 {
         let w_key = format!("model.23.{p3}.{i}.2.weight");
         let b_key = format!("model.23.{p3}.{i}.2.bias");
@@ -622,10 +629,17 @@ fn load_yoloe_head(src: &Source, base: &Config) -> Result<(YoloeConfig, YoloeHea
         let [embed_dim, c3, 1, 1] = *shape else {
             return Err(format!("unexpected YOLOE head shape {shape:?} for {w_key}").into());
         };
+        if embed_dim == 0 || c3 == 0 {
+            return Err(format!("invalid YOLOE head dims {shape:?} for {w_key}").into());
+        }
         if i == 0 {
             c3_all = c3;
-        } else if c3 != c3_all {
-            return Err(format!("inconsistent YOLOE c3 across levels: {c3_all} vs {c3}").into());
+            embed_all = embed_dim;
+        } else if c3 != c3_all || embed_dim != embed_all {
+            return Err(format!(
+                "inconsistent YOLOE head dims across levels: ({embed_all},{c3_all}) vs ({embed_dim},{c3})"
+            )
+            .into());
         }
         let mut weight = src.offer.floats(&w_key)?;
         let mut bias = src.offer.floats(&b_key)?;
@@ -673,7 +687,15 @@ fn load_yoloe_head(src: &Source, base: &Config) -> Result<(YoloeConfig, YoloeHea
         });
     }
     let reprta = if src.has("model.23.reprta.m.w12.weight") {
-        Some(MobileClip2::load_reprta(&*src.offer, "model.23.reprta.m")?)
+        let r = MobileClip2::load_reprta(&*src.offer, "model.23.reprta.m")?;
+        if r.dim != embed_all {
+            return Err(format!(
+                "YOLOE RepRTA dim {} does not match head embed_dim {embed_all}",
+                r.dim
+            )
+            .into());
+        }
+        Some(r)
     } else {
         None
     };

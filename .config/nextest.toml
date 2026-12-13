@@ -18,6 +18,12 @@ filter = 'binary_id(tessera-tasks) & test(=flow_test::matches_torch)'
 test-group = 'checkpoint'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Live Pose26 and YOLOE-26L end-to-end checkpoint runs.
+[[profile.default.overrides]]
+filter = 'binary_id(tessera-tasks) & test(/^detect_test::(pose|yoloe)_e2e$/)'
+test-group = 'checkpoint'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Every planned kernel through each toolkit's compiler, for each target.
 # The kernel count grows with each new kernel, and a change to a shared
 # header compiles every kernel again. No kill: the job timeout stops a hang.

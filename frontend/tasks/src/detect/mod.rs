@@ -41,14 +41,75 @@ pub struct YoloOptions {
     pub classes: Vec<String>,
 }
 
+/// Bounded LRU cache for encoded prompt embeddings.
+pub(crate) struct EmbedCache {
+    cap: usize,
+    map: HashMap<String, Vec<f32>>,
+    lru: VecDeque<String>,
+}
+
+impl EmbedCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            map: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn get_or_encode(
+        &mut self,
+        labels: &[String],
+        mut encode: impl FnMut(&[&str]) -> Result<Vec<Vec<f32>>, String>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let mut missing: Vec<String> = Vec::new();
+        for label in labels {
+            if self.map.contains_key(label) {
+                touch_lru(&mut self.lru, label);
+            } else if !missing.contains(label) {
+                missing.push(label.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let refs: Vec<&str> = missing.iter().map(String::as_str).collect();
+            let raw = encode(&refs)?;
+            if raw.len() != missing.len() {
+                return Err(format!(
+                    "encoder returned {} embeddings for {} labels",
+                    raw.len(),
+                    missing.len()
+                ));
+            }
+            for (label, vec) in missing.into_iter().zip(raw) {
+                if self.map.len() >= self.cap
+                    && !self.map.contains_key(&label)
+                    && let Some(old) = self.lru.pop_front()
+                {
+                    self.map.remove(&old);
+                }
+                touch_lru(&mut self.lru, &label);
+                self.map.insert(label, vec);
+            }
+        }
+        let mut out = Vec::with_capacity(labels.len());
+        for label in labels {
+            let vec = self
+                .map
+                .get(label)
+                .ok_or_else(|| format!("missing cached embedding for {label:?}"))?;
+            out.push(vec.clone());
+        }
+        Ok(out)
+    }
+}
+
 /// Shared CPU MobileCLIP2 encoder and LRU-cached YOLOE prompt projections.
 struct PromptBank {
     head: YoloeHeadData,
     clip: MobileClip2,
     default_labels: Vec<String>,
     default_fused: FusedLevels,
-    embeds: HashMap<String, Vec<f32>>,
-    embed_lru: VecDeque<String>,
+    embeds: EmbedCache,
     fused: HashMap<Vec<String>, FusedLevels>,
     fused_lru: VecDeque<Vec<String>>,
 }
@@ -84,8 +145,7 @@ impl PromptBank {
             clip,
             default_labels: default_labels.clone(),
             default_fused: Default::default(),
-            embeds: HashMap::new(),
-            embed_lru: VecDeque::new(),
+            embeds: EmbedCache::new(EMBED_CACHE_CAP),
             fused: HashMap::new(),
             fused_lru: VecDeque::new(),
         };
@@ -95,40 +155,26 @@ impl PromptBank {
     }
 
     fn encode_labels(&mut self, labels: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        let mut missing: Vec<String> = Vec::new();
-        for label in labels {
-            if !self.embeds.contains_key(label) && !missing.contains(label) {
-                missing.push(label.clone());
-            }
-        }
-        if !missing.is_empty() {
-            let refs: Vec<&str> = missing.iter().map(String::as_str).collect();
-            let raw = self.clip.encode(&refs).map_err(|e| e.to_string())?;
-            for (label, emb) in missing.into_iter().zip(raw) {
-                let tpe = match &self.head.reprta {
-                    Some(r) => r.apply(&emb),
-                    None => emb,
-                };
-                self.insert_embed(label, tpe);
-            }
-        }
-        let mut out = Vec::with_capacity(labels.len());
-        for label in labels {
-            touch_lru(&mut self.embed_lru, label);
-            out.push(self.embeds[label].clone());
-        }
-        Ok(out)
-    }
-
-    fn insert_embed(&mut self, label: String, vec: Vec<f32>) {
-        if self.embeds.len() >= EMBED_CACHE_CAP
-            && !self.embeds.contains_key(&label)
-            && let Some(old) = self.embed_lru.pop_front()
-        {
-            self.embeds.remove(&old);
-        }
-        touch_lru(&mut self.embed_lru, &label);
-        self.embeds.insert(label, vec);
+        let clip = &mut self.clip;
+        let reprta = &self.head.reprta;
+        self.embeds.get_or_encode(labels, |refs| {
+            let raw = clip.encode(refs).map_err(|e| e.to_string())?;
+            let Some(r) = reprta else {
+                return Ok(raw);
+            };
+            raw.iter()
+                .map(|v| {
+                    if v.len() != r.dim {
+                        return Err(format!(
+                            "CLIP dim {} does not match RepRTA {}",
+                            v.len(),
+                            r.dim
+                        ));
+                    }
+                    Ok(r.apply(v))
+                })
+                .collect()
+        })
     }
 
     fn fuse_cached(&mut self, labels: &[String]) -> Result<FusedLevels, String> {
@@ -150,21 +196,7 @@ impl PromptBank {
     }
 
     fn resolve(&mut self, requested: Option<&[String]>) -> Result<ResolvedPrompts, String> {
-        let Some(raw) = requested.filter(|l| !l.is_empty()) else {
-            return Ok((
-                self.default_fused.clone(),
-                self.default_labels.clone(),
-                None,
-            ));
-        };
-        if let Ok(Some(ids)) = resolve_classes(Some(raw), &self.default_labels) {
-            return Ok((
-                self.default_fused.clone(),
-                self.default_labels.clone(),
-                Some(ids),
-            ));
-        }
-        let labels = clean_labels(raw);
+        let labels = requested.map(clean_labels).unwrap_or_default();
         if labels.is_empty() {
             return Ok((
                 self.default_fused.clone(),
@@ -172,8 +204,15 @@ impl PromptBank {
                 None,
             ));
         }
+        if let Ok(Some(ids)) = resolve_classes(Some(&labels), &self.default_labels) {
+            return Ok((
+                self.default_fused.clone(),
+                self.default_labels.clone(),
+                Some(ids),
+            ));
+        }
         if labels.iter().all(|s| s.parse::<usize>().is_ok()) {
-            resolve_classes(Some(raw), &self.default_labels)?;
+            resolve_classes(Some(&labels), &self.default_labels)?;
         }
         if labels.len() > MAX_CLASSES as usize {
             return Err(format!(
@@ -357,11 +396,12 @@ impl YoloRunner {
         &self.config
     }
 
-    /// Serving task tag advertised on `/v1/models` (`"detect"` or `"pose"`).
+    /// Serving task tag advertised on `/v1/models`.
     pub(crate) fn task(&self) -> &'static str {
         match self.kind {
+            RunnerKind::Detect => "detect",
             RunnerKind::Pose { .. } => "pose",
-            RunnerKind::Detect | RunnerKind::Yoloe { .. } => "detect",
+            RunnerKind::Yoloe { .. } => "open_vocab",
         }
     }
 
@@ -705,7 +745,7 @@ fn run_job(
     // Validate classes and decode image before compiling another resolution.
     if ctx.shared_bank.is_none() {
         let _ = resolve_classes(req.classes.as_deref(), &ctx.labels).map_err(Error::from)?;
-    } else if let Some(raw) = req.classes.as_deref().filter(|l| !l.is_empty()) {
+    } else if let Some(raw) = req.classes.as_deref() {
         let cleaned = clean_labels(raw);
         if cleaned.len() > MAX_CLASSES as usize {
             return Err(format!(
@@ -715,7 +755,7 @@ fn run_job(
             .into());
         }
         if !cleaned.is_empty() && cleaned.iter().all(|s| s.parse::<usize>().is_ok()) {
-            let _ = resolve_classes(Some(raw), &ctx.labels).map_err(Error::from)?;
+            let _ = resolve_classes(Some(&cleaned), &ctx.labels).map_err(Error::from)?;
         }
     }
     let t_dec = Instant::now();

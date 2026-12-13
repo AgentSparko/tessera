@@ -218,27 +218,29 @@ pub(crate) fn resolve_classes(
     };
     let mut ids = Vec::with_capacity(list.len());
     for raw in list {
-        let name = raw.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let id = if let Ok(id) = name.parse::<usize>() {
-            if id < labels.len() {
-                id
-            } else {
-                return Err(format!("unknown class id {id}"));
+        for part in raw.split(',') {
+            let name = part.trim();
+            if name.is_empty() {
+                continue;
             }
-        } else {
-            labels
-                .iter()
-                .position(|l| l.eq_ignore_ascii_case(name))
-                .ok_or_else(|| format!("unknown class label {name:?}"))?
-        };
-        if !ids.contains(&id) {
-            ids.push(id);
+            let id = if let Ok(id) = name.parse::<usize>() {
+                if id < labels.len() {
+                    id
+                } else {
+                    return Err(format!("unknown class id {id}"));
+                }
+            } else {
+                labels
+                    .iter()
+                    .position(|l| l.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("unknown class label {name:?}"))?
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
         }
     }
-    Ok(Some(ids))
+    Ok((!ids.is_empty()).then_some(ids))
 }
 
 /// Returns `(ax, ay, stride)` grid coordinates for `anchor`.
