@@ -17,7 +17,8 @@ impl Offer for Mem {
     }
     fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, CpError> {
         let hit = self.0.iter().find(|(s, _)| s.name == name);
-        hit.map(|(_, v)| v.clone())
+        hit.filter(|(_, v)| !v.is_empty())
+            .map(|(_, v)| v.clone())
             .ok_or_else(|| CpError::Missing(name.into()))
     }
     fn float_rows(
@@ -81,6 +82,10 @@ fn push(out: &mut Vec<(Slice, Vec<f32>)>, prefix: &str, table: &str, seed: &mut 
 }
 
 fn tiny_offer() -> Arc<dyn Offer> {
+    Arc::new(tiny_checkpoint())
+}
+
+fn tiny_checkpoint() -> Mem {
     let (h, f, v, e) = (32, 8, 64, 4);
     let mut seed = 17u64;
     let mut out = Vec::new();
@@ -144,7 +149,35 @@ fn tiny_offer() -> Arc<dyn Offer> {
             &mut seed,
         );
     }
-    Arc::new(Mem(out))
+    Mem(out)
+}
+
+#[test]
+fn sparse_expert_sizing() {
+    let mut checkpoint = tiny_checkpoint();
+    for (slice, data) in &mut checkpoint.0 {
+        if slice.name.contains(".mlp.experts.") {
+            data.clear();
+        }
+    }
+    let offer: Arc<dyn Offer> = Arc::new(checkpoint);
+    let open = || {
+        let json = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+        Drama3Runner::from_parts(
+            Config::small(),
+            Hf::from_json(json.as_bytes()).unwrap(),
+            Arc::clone(&offer),
+            2,
+            16,
+            &Settings::default(),
+        )
+    };
+    let guard = tessera_engine::sizer::sizing();
+    let _runner = open().unwrap();
+    let sized = guard.sized();
+    assert!(sized.weights > 0 && sized.largest > 0);
+    drop(guard);
+    assert!(open().is_err());
 }
 
 #[test]

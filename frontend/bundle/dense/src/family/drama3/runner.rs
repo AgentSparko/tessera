@@ -138,6 +138,10 @@ fn open_step_runner(
         ..Recipe::default()
     };
     let mut runner = StepRunner::open(graph.clone(), max_model_len, &recipe, settings)?;
+    // Preflight has tensor headers, not the expert payloads.
+    if tessera_engine::sizer::counting() {
+        return Ok(runner);
+    }
     numbered(&graph, offer, &[rules], &|_| None, &mut |at, w| {
         runner.load_one(at, &w)?;
         Ok(())
