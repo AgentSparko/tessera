@@ -7,7 +7,7 @@ use std::time::Instant;
 use tessera_engine::Recipe;
 use tessera_engine::progress::Progress;
 use tessera_tasks::api::{DetectRequest, Detection};
-use tessera_tasks::detect::YoloRunner;
+use tessera_tasks::detect::{YoloOptions, YoloRunner};
 
 #[derive(Serialize)]
 pub(crate) struct DetectBench {
@@ -35,11 +35,12 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 /// Benchmarks YOLO26 on an image or synthetic frame.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bench(
     model: &Path,
     imgsz: u64,
     image: Option<&Path>,
-    weight_dtype: Option<&str>,
+    opts: &YoloOptions,
     recipe_path: Option<&Path>,
     warmup: usize,
     iters: usize,
@@ -49,15 +50,9 @@ pub(crate) fn bench(
         Some(p) => Recipe::load(p)?,
         None => Recipe::default(),
     };
-    let mut runner = YoloRunner::open(
-        model,
-        imgsz,
-        weight_dtype,
-        &recipe,
-        &settings,
-        &Progress::default(),
-    )
-    .map_err(Failure::from)?;
+    let mut runner =
+        YoloRunner::open_with(model, imgsz, opts, &recipe, &settings, &Progress::default())
+            .map_err(Failure::from)?;
 
     let (rgb, width, height) = match image {
         Some(path) => {
@@ -95,7 +90,7 @@ pub(crate) fn bench(
         device: runner.device().to_string(),
         scale: runner.config().scale.tag(),
         imgsz,
-        weight_dtype: weight_dtype.unwrap_or("f32").to_string(),
+        weight_dtype: opts.weight_dtype.as_deref().unwrap_or("f32").to_string(),
         warmup,
         iters: iters.max(1),
         mean_ms,

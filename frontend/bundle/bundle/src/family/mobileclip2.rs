@@ -253,8 +253,10 @@ impl MobileClip2 {
         model.load(&weights)?;
         let tok_path = tokenizer.map(Path::to_path_buf).or_else(|| {
             let dir = if path.is_dir() { path } else { path.parent()? };
-            let candidate = dir.join("tokenizer.json");
-            candidate.is_file().then_some(candidate)
+            ["tokenizer.json", "mobileclip2_tokenizer.json"]
+                .into_iter()
+                .map(|n| dir.join(n))
+                .find(|p| p.is_file())
         });
         let tok = tok_path.as_deref().map(Hf::open).transpose()?;
         Ok(Self {

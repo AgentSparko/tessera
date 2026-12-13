@@ -18,7 +18,7 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "usage: tessera-eval --model <path> [--recipe <json>] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--m <list>] [--new <n>] \
 [--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] [--head-dtype <form>] \
-[--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--detect-bench <imgsz>] [--image <path>] [--weight-dtype <form>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
+[--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--detect-bench <imgsz>] [--image <path>] [--weight-dtype <form>] [--clip <path>] [--classes <csv>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
 
 /// A checkpoint's slices, as a manifest for the model tests.
 fn manifest(model: &Path) -> Result<String, Failure> {
@@ -57,6 +57,10 @@ struct Args {
     image: Option<PathBuf>,
     /// Optional weight dtype (`f32`, `f16`, `bf16`) for `--detect-bench`.
     weight_dtype: Option<String>,
+    /// Optional MobileCLIP2 weights path for YOLOE `--detect-bench`.
+    clip: Option<PathBuf>,
+    /// Optional comma-separated classes for YOLOE `--detect-bench`.
+    classes: Vec<String>,
     /// Warmup passes for `--embed-bench`.
     warmup: usize,
     /// Timed iterations for `--embed-bench`.
@@ -95,6 +99,8 @@ fn args() -> Option<Args> {
         detect_bench: None,
         image: None,
         weight_dtype: None,
+        clip: None,
+        classes: Vec::new(),
         warmup: 3,
         iters: 10,
         dimensions: None,
@@ -146,6 +152,8 @@ fn args() -> Option<Args> {
             "--detect-bench" => args.detect_bench = Some(value.parse().ok()?),
             "--image" => args.image = Some(value.into()),
             "--weight-dtype" => args.weight_dtype = Some(value),
+            "--clip" => args.clip = Some(value.into()),
+            "--classes" => args.classes.push(value),
             "--warmup" => args.warmup = value.parse().ok()?,
             "--iters" => args.iters = value.parse().ok()?,
             "--dimensions" => args.dimensions = Some(value.parse().ok()?),
@@ -361,11 +369,16 @@ fn main() -> ExitCode {
     let backend = tessera_frontend_settings::read().backend;
     eprintln!("backend: {}", backend.name());
     let report = if let Some(imgsz) = args.detect_bench {
+        let opts = tessera_tasks::detect::YoloOptions {
+            weight_dtype: args.weight_dtype.clone(),
+            clip_path: args.clip.clone(),
+            classes: args.classes.clone(),
+        };
         detect::bench(
             &args.model,
             imgsz,
             args.image.as_deref(),
-            args.weight_dtype.as_deref(),
+            &opts,
             args.recipe.as_deref(),
             args.warmup,
             args.iters,

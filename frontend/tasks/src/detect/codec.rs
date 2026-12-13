@@ -241,24 +241,25 @@ pub(crate) fn resolve_classes(
     Ok(Some(ids))
 }
 
-/// Decodes one anchor box in letterbox pixels.
-fn anchor_box(anchor: usize, raw: &[f32], target_h: usize, target_w: usize) -> [f32; 4] {
+/// Returns `(ax, ay, stride)` grid coordinates for `anchor`.
+fn anchor_grid(anchor: usize, target_h: usize, target_w: usize) -> (f32, f32, f32) {
     let mut offset = 0usize;
-    let (mut row, mut col, mut stride) = (0usize, 0usize, 8.0f32);
     for s in STRIDES {
         let s_u = s as usize;
         let (h, w) = (target_h / s_u, target_w / s_u);
         let n = h * w;
         if anchor < offset + n {
             let local = anchor - offset;
-            row = local / w;
-            col = local % w;
-            stride = s as f32;
-            break;
+            return ((local % w) as f32 + 0.5, (local / w) as f32 + 0.5, s as f32);
         }
         offset += n;
     }
-    let (ax, ay) = (col as f32 + 0.5, row as f32 + 0.5);
+    (0.5, 0.5, 8.0)
+}
+
+/// Decodes one anchor box in letterbox pixels.
+fn anchor_box(anchor: usize, raw: &[f32], target_h: usize, target_w: usize) -> [f32; 4] {
+    let (ax, ay, stride) = anchor_grid(anchor, target_h, target_w);
     let (l, t, r, b) = (raw[0], raw[1], raw[2], raw[3]);
     [
         (ax - l) * stride,
@@ -266,6 +267,36 @@ fn anchor_box(anchor: usize, raw: &[f32], target_h: usize, target_w: usize) -> [
         (ax + r) * stride,
         (ay + b) * stride,
     ]
+}
+
+/// Decodes and rescales Pose26 keypoints to original image pixels.
+pub(crate) fn decode_keypoints(
+    anchor: usize,
+    raw: &[f32],
+    kpts: usize,
+    kpt_dim: usize,
+    meta: &LetterboxMeta,
+) -> Vec<[f32; 3]> {
+    let (ax, ay, stride) = anchor_grid(anchor, meta.target_h, meta.target_w);
+    let gain_x = meta.new_w as f64 / meta.orig_w as f64;
+    let gain_y = meta.new_h as f64 / meta.orig_h as f64;
+    let (pad_x, pad_y) = (meta.pad_x as f64, meta.pad_y as f64);
+    let (max_x, max_y) = (meta.orig_w as f32, meta.orig_h as f32);
+    let mut out = Vec::with_capacity(kpts);
+    for j in 0..kpts {
+        let base = j * kpt_dim;
+        let lx = (raw[base] + ax) * stride;
+        let ly = (raw[base + 1] + ay) * stride;
+        let vis = if kpt_dim >= 3 {
+            1.0 / (1.0 + (-raw[base + 2]).exp())
+        } else {
+            1.0
+        };
+        let x = (((f64::from(lx) - pad_x) / gain_x) as f32).clamp(0.0, max_x);
+        let y = (((f64::from(ly) - pad_y) / gain_y) as f32).clamp(0.0, max_y);
+        out.push([x, y, vis]);
+    }
+    out
 }
 
 /// Maps letterboxed `xyxy` coordinates back to original image pixels.
@@ -285,9 +316,16 @@ pub(crate) fn scale_box(xyxy: [f32; 4], meta: &LetterboxMeta) -> BoundingBox {
     }
 }
 
-/// Decodes end-to-end YOLO26 boxes and sigmoid scores without NMS.
+/// Optional raw Pose26 keypoints attached to end-to-end decoding.
+pub(crate) struct ExtraKpts<'a> {
+    pub raw: &'a [f32],
+    pub kpts: usize,
+    pub kpt_dim: usize,
+}
+
+/// Decodes end-to-end boxes, scores, optional agnostic top-k, and keypoints.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_end2end(
+pub(crate) fn decode_full(
     boxes: &[f32],
     scores: &[f32],
     nc: usize,
@@ -296,6 +334,8 @@ pub(crate) fn decode_end2end(
     max_det: usize,
     labels: &[String],
     filter: Option<&[usize]>,
+    agnostic: bool,
+    kpts: Option<ExtraKpts<'_>>,
 ) -> Vec<Detection> {
     if nc == 0 || max_det == 0 || !boxes.len().is_multiple_of(4) {
         return Vec::new();
@@ -304,40 +344,62 @@ pub(crate) fn decode_end2end(
     if scores.len() != anchors * nc {
         return Vec::new();
     }
+    if let Some(ref ek) = kpts
+        && (ek.kpts == 0 || ek.kpt_dim < 2 || ek.raw.len() != anchors * ek.kpts * ek.kpt_dim)
+    {
+        return Vec::new();
+    }
     let k = max_det.min(anchors);
 
-    // Stage 1: top-k anchors by maximum class score.
-    let mut stage1: Vec<(usize, f32)> = Vec::new();
-    for a in 0..anchors {
-        let best = scores[a * nc..(a + 1) * nc]
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        if best > conf {
-            stage1.push((a, best));
-        }
-    }
-    stage1.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    stage1.truncate(k);
-
-    // Stage 2: top-k `(anchor, class)` pairs across stage-1 anchors.
-    let mut stage2: Vec<(usize, usize, usize, f32)> = Vec::with_capacity(stage1.len() * 2);
-    for (rank, &(a, _)) in stage1.iter().enumerate() {
-        for (c, &s) in scores[a * nc..(a + 1) * nc].iter().enumerate() {
-            if s > conf {
-                stage2.push((rank, a, c, s));
+    let winners: Vec<(usize, usize, f32)> = if agnostic {
+        let mut bests: Vec<(usize, usize, f32)> = Vec::new();
+        for a in 0..anchors {
+            let mut best = (0usize, f32::NEG_INFINITY);
+            for (c, &s) in scores[a * nc..(a + 1) * nc].iter().enumerate() {
+                if s > best.1 {
+                    best = (c, s);
+                }
+            }
+            if best.1 > conf {
+                bests.push((a, best.0, best.1));
             }
         }
-    }
-    stage2.sort_by(|a, b| {
-        b.3.total_cmp(&a.3)
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    stage2.truncate(k);
+        bests.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        bests.truncate(k);
+        bests
+    } else {
+        let mut stage1: Vec<(usize, f32)> = Vec::new();
+        for a in 0..anchors {
+            let best = scores[a * nc..(a + 1) * nc]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            if best > conf {
+                stage1.push((a, best));
+            }
+        }
+        stage1.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        stage1.truncate(k);
 
-    let mut out = Vec::with_capacity(stage2.len());
-    for (_, a, c, score) in stage2 {
+        let mut stage2: Vec<(usize, usize, usize, f32)> = Vec::with_capacity(stage1.len() * 2);
+        for (rank, &(a, _)) in stage1.iter().enumerate() {
+            for (c, &s) in scores[a * nc..(a + 1) * nc].iter().enumerate() {
+                if s > conf {
+                    stage2.push((rank, a, c, s));
+                }
+            }
+        }
+        stage2.sort_by(|a, b| {
+            b.3.total_cmp(&a.3)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        stage2.truncate(k);
+        stage2.into_iter().map(|(_, a, c, s)| (a, c, s)).collect()
+    };
+
+    let mut out = Vec::with_capacity(winners.len());
+    for (a, c, score) in winners {
         if let Some(allowed) = filter
             && !allowed.contains(&c)
         {
@@ -349,12 +411,16 @@ pub(crate) fn decode_end2end(
             .get(c)
             .cloned()
             .unwrap_or_else(|| format!("class_{c}"));
+        let keypoints = kpts.as_ref().map(|ek| {
+            let nk = ek.kpts * ek.kpt_dim;
+            decode_keypoints(a, &ek.raw[a * nk..(a + 1) * nk], ek.kpts, ek.kpt_dim, meta)
+        });
         out.push(Detection {
             label,
             class_id: c,
             confidence: score,
             bbox,
-            keypoints: None,
+            keypoints,
         });
     }
     out

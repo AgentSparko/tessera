@@ -22,7 +22,7 @@ use tessera_frontend_settings::{HUB, resolve};
 const KEEP: [&str; 5] = [".json", ".safetensors", ".jinja", ".txt", ".model"];
 
 /// PyTorch weights, kept only when a repository has no safetensors.
-const PICKLED: [&str; 2] = [".pt", ".bin"];
+const PICKLED: [&str; 3] = [".pt", ".bin", ".ts"];
 
 #[derive(Deserialize)]
 struct Info {

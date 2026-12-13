@@ -1,5 +1,6 @@
 //! YOLO26 checkpoint loader with BatchNorm folding.
 
+use super::mobileclip2::MobileClip2;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,10 @@ use tessera_bundle_core::arch::{Arch, Spot, parse_keys};
 use tessera_bundle_core::parts::{Cut, Part};
 use tessera_checkpoint::{File, Offer, Torch};
 use tessera_engine::form::{BF16_FORM, F16_FORM, F32_FORM, Load};
-use tessera_engine::yolo26::{Config, Scale, program};
+use tessera_engine::mobileclip2::RepRta;
+use tessera_engine::yolo26::{
+    Config, MAX_CLASSES, PoseConfig, Scale, YoloeConfig, program, program_pose, program_yoloe,
+};
 use tessera_engine::{Graph, Op, PathSeg, Pins, Tensor, Weight};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -15,9 +19,78 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 /// Default Ultralytics BatchNorm2d epsilon.
 const DEFAULT_BN_EPS: f64 = 1e-3;
 
-/// Loaded YOLO26 graph, folded weights, storage pins, and class labels.
+/// Pre-folded YOLOE contrastive head for one pyramid level.
+#[derive(Clone, Debug)]
+pub struct YoloeLevel {
+    pub embed_dim: usize,
+    pub c3: usize,
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub scale: f64,
+    pub head_bias: f64,
+}
+
+/// Pre-folded YOLOE-26 prompt projection state across pyramid levels.
+#[derive(Clone, Debug)]
+pub struct YoloeHeadData {
+    pub c3: usize,
+    pub levels: [YoloeLevel; 3],
+    pub reprta: Option<RepRta>,
+}
+
+impl YoloeHeadData {
+    /// Fuses L2-normalized prompt embeddings into per-level `(w_cls, b_cls)` tensors.
+    pub fn fuse_prompts(&self, tpe: &[Vec<f32>]) -> Result<[(Vec<f32>, Vec<f32>); 3]> {
+        let nc = tpe.len();
+        if nc == 0 {
+            return Err("YOLOE requires at least one class prompt".into());
+        }
+        let dim = self.levels[0].embed_dim;
+        for (i, v) in tpe.iter().enumerate() {
+            if v.len() != dim {
+                return Err(format!("prompt {i} dim {}, expected {dim}", v.len()).into());
+            }
+        }
+        let mut out: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(3);
+        for lv in &self.levels {
+            let mut w_cls = vec![0.0f32; nc * lv.c3];
+            let mut b_cls = vec![0.0f32; nc];
+            let mut acc = vec![0.0f64; lv.c3];
+            for (c, emb) in tpe.iter().enumerate() {
+                acc.fill(0.0);
+                let mut b_sum = lv.head_bias;
+                for (j, &e) in emb.iter().enumerate() {
+                    let alpha = f64::from(e) * lv.scale;
+                    b_sum += alpha * f64::from(lv.bias[j]);
+                    let w_row = &lv.weight[j * lv.c3..(j + 1) * lv.c3];
+                    for (dst, &w) in acc.iter_mut().zip(w_row) {
+                        *dst += alpha * f64::from(w);
+                    }
+                }
+                let out_row = &mut w_cls[c * lv.c3..(c + 1) * lv.c3];
+                for (dst, &v) in out_row.iter_mut().zip(&acc) {
+                    *dst = v as f32;
+                }
+                b_cls[c] = b_sum as f32;
+            }
+            out.push((w_cls, b_cls));
+        }
+        Ok(out.try_into().expect("three pyramid levels"))
+    }
+}
+
+/// Variant-specific metadata for a loaded YOLO26 model.
+#[derive(Clone, Debug)]
+pub enum Yolo26Variant {
+    Detect,
+    Pose { kpts: usize, kpt_dim: usize },
+    Yoloe(Box<YoloeHeadData>),
+}
+
+/// Loaded YOLO26 graph, folded weights, storage pins, and metadata.
 pub struct LoadedYolo26 {
     pub config: Config,
+    pub variant: Yolo26Variant,
     pub graph: Graph,
     pub weights: Vec<Weight>,
     pub pins: Pins,
@@ -77,6 +150,10 @@ impl Source {
                 && let Some(eps) = torch.scalar(&format!("{prefix}.bn.eps"))
             {
                 bn_eps.insert(prefix.to_string(), eps);
+            } else if let Some(prefix) = name.strip_suffix(".norm.weight")
+                && let Some(eps) = torch.scalar(&format!("{prefix}.norm.eps"))
+            {
+                bn_eps.insert(format!("{prefix}.norm"), eps);
             }
         }
         let yaml_scale = torch.string("yaml.scale").and_then(Scale::parse);
@@ -132,6 +209,16 @@ impl Source {
             .unwrap_or(DEFAULT_BN_EPS)
     }
 
+    fn is_yoloe(&self) -> bool {
+        self.has("model.23.one2one_cv4.0.logit_scale") || self.has("model.23.cv4.0.logit_scale")
+    }
+
+    fn is_pose(&self) -> bool {
+        !self.is_yoloe()
+            && (self.has("model.23.one2one_cv4_kpts.0.weight")
+                || self.has("model.23.cv4_kpts.0.weight"))
+    }
+
     fn infer_config(&self, img_h: u64, img_w: u64) -> Result<Config> {
         let scale = self
             .yaml_scale
@@ -157,17 +244,29 @@ impl Source {
         } else {
             "model.23.cv3.0.2.weight"
         };
-        let nc = self
-            .shape(cls_key)
-            .and_then(|s| s.first().copied())
-            .map(|n| n as u64)
-            .or_else(|| {
-                self.cfg_json
-                    .as_ref()
-                    .and_then(|v| v.get("nc"))
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .unwrap_or(80);
+        let nc = if self.is_yoloe() {
+            let fallback = if self.labels.is_empty() {
+                80
+            } else {
+                self.labels.len() as u64
+            };
+            self.cfg_json
+                .as_ref()
+                .and_then(|v| v.get("nc"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(fallback)
+        } else {
+            self.shape(cls_key)
+                .and_then(|s| s.first().copied())
+                .map(|n| n as u64)
+                .or_else(|| {
+                    self.cfg_json
+                        .as_ref()
+                        .and_then(|v| v.get("nc"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .unwrap_or(80)
+        };
 
         Ok(Config {
             scale,
@@ -317,8 +416,20 @@ fn fold_bn(src: &Source, prefix: &str) -> Result<Folded> {
     Ok((w, bias, raw_shape))
 }
 
+fn is_pose_pad(name: &str) -> bool {
+    name.contains(".one2one_cv4.")
+        || name.contains(".cv4.")
+        || name.contains(".one2one_cv4_kpts.")
+        || name.contains(".cv4_kpts.")
+}
+
 /// Reorders PyTorch conv weights into Tessera's row-major layout.
-fn layout_conv(w: Vec<f32>, raw_shape: &[usize], want_shape: &[usize]) -> Result<Vec<f32>> {
+fn layout_conv(
+    w: Vec<f32>,
+    raw_shape: &[usize],
+    want_shape: &[usize],
+    allow_pad: bool,
+) -> Result<Vec<f32>> {
     if w.len() != raw_shape.iter().product::<usize>() {
         return Err(format!(
             "weight data len {} disagrees with shape {raw_shape:?}",
@@ -326,8 +437,8 @@ fn layout_conv(w: Vec<f32>, raw_shape: &[usize], want_shape: &[usize]) -> Result
         )
         .into());
     }
-    match raw_shape {
-        [out, 1, 3, 3] if want_shape == [9, *out] => {
+    match (raw_shape, want_shape) {
+        ([out, 1, 3, 3], [9, wout]) if out == wout => {
             let mut t = vec![0.0f32; w.len()];
             for o in 0..*out {
                 for k in 0..9 {
@@ -336,18 +447,39 @@ fn layout_conv(w: Vec<f32>, raw_shape: &[usize], want_shape: &[usize]) -> Result
             }
             Ok(t)
         }
-        [out, cin, 3, 3] if want_shape == [*out, 9 * *cin] => {
-            let mut t = vec![0.0f32; w.len()];
+        ([out, cin, 3, 3], [wout, wfan])
+            if wfan.is_multiple_of(9)
+                && (*out == *wout && 9 * *cin == *wfan
+                    || allow_pad && *out <= *wout && 9 * *cin <= *wfan) =>
+        {
+            let wcin = *wfan / 9;
+            let mut t = vec![0.0f32; *wout * *wfan];
             for o in 0..*out {
                 for c in 0..*cin {
                     for k in 0..9 {
-                        t[(o * 9 + k) * cin + c] = w[(o * cin + c) * 9 + k];
+                        t[(o * 9 + k) * wcin + c] = w[(o * cin + c) * 9 + k];
                     }
                 }
             }
             Ok(t)
         }
-        [out, cin, 1, 1] if want_shape == [*out, *cin] => Ok(w),
+        ([out, cin, 1, 1], [wout, wcin])
+            if out == wout && (*cin == *wcin || allow_pad && *cin <= *wcin) =>
+        {
+            if cin == wcin {
+                return Ok(w);
+            }
+            let mut t = vec![0.0f32; *wout * *wcin];
+            for o in 0..*out {
+                t[o * *wcin..o * *wcin + *cin].copy_from_slice(&w[o * *cin..(o + 1) * *cin]);
+            }
+            Ok(t)
+        }
+        ([out], [wout]) if allow_pad && *out <= *wout => {
+            let mut t = w;
+            t.resize(*wout, 0.0);
+            Ok(t)
+        }
         _ if raw_shape == want_shape => Ok(w),
         _ => Err(format!(
             "unexpected YOLO26 weight shape {raw_shape:?} for graph shape {want_shape:?}"
@@ -399,24 +531,25 @@ fn bind_weights(
                 .map(|e| e.value(&graph.dims, &|_| None).expect("fixed weight dim") as usize)
                 .collect();
 
+        let allow_pad = is_pose_pad(&name);
         let data = if let Some(prefix) = name.strip_suffix(".conv.weight") {
             if !folded.contains_key(prefix) {
                 folded.insert(prefix.to_string(), fold_bn(src, prefix)?);
             }
             let (fw, _, rshape) = &folded[prefix];
-            layout_conv(fw.clone(), rshape, &want)?
+            layout_conv(fw.clone(), rshape, &want, allow_pad)?
         } else if let Some(prefix) = name.strip_suffix(".conv.bias") {
             if !folded.contains_key(prefix) {
                 folded.insert(prefix.to_string(), fold_bn(src, prefix)?);
             }
             let (_, fb, _) = &folded[prefix];
-            fb.clone()
+            layout_conv(fb.clone(), &[fb.len()], &want, allow_pad)?
         } else {
             let raw_shape = src
                 .shape(&name)
                 .ok_or_else(|| format!("missing tensor {name}"))?;
             let raw = src.offer.floats(&name)?;
-            layout_conv(raw, raw_shape, &want)?
+            layout_conv(raw, raw_shape, &want, allow_pad)?
         };
 
         if data.len() != want.iter().product::<usize>() {
@@ -434,6 +567,127 @@ fn bind_weights(
     }
     let pins = tessera_bundle_core::names::pins(graph, &forms, 0);
     Ok((weights, pins))
+}
+
+fn pose_config(src: &Source, base: &Config) -> Result<PoseConfig> {
+    let (p4, pk) = if base.end2end {
+        ("one2one_cv4", "one2one_cv4_kpts")
+    } else {
+        ("cv4", "cv4_kpts")
+    };
+    let c4_key = format!("model.23.{p4}.0.0.conv.weight");
+    let pk_key = format!("model.23.{pk}.0.weight");
+    let c4_raw = *src
+        .shape(&c4_key)
+        .and_then(|s| s.first())
+        .ok_or_else(|| format!("missing {c4_key}"))? as u64;
+    let nk = *src
+        .shape(&pk_key)
+        .and_then(|s| s.first())
+        .ok_or_else(|| format!("missing {pk_key}"))? as u64;
+    let from_json = src
+        .cfg_json
+        .as_ref()
+        .and_then(|v| v.get("kpt_shape"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)));
+    let (kpts, kpt_dim) = match from_json {
+        Some((k, d)) if k * d == nk => (k, d),
+        _ if nk.is_multiple_of(3) => (nk / 3, 3),
+        _ if nk.is_multiple_of(2) => (nk / 2, 2),
+        _ => return Err(format!("cannot infer kpt_shape from nk={nk}").into()),
+    };
+    Ok(PoseConfig {
+        base: base.clone(),
+        kpts,
+        kpt_dim,
+        c4_raw,
+    })
+}
+
+fn load_yoloe_head(src: &Source, base: &Config) -> Result<(YoloeConfig, YoloeHeadData)> {
+    let (p3, p4) = if base.end2end {
+        ("one2one_cv3", "one2one_cv4")
+    } else {
+        ("cv3", "cv4")
+    };
+    let mut levels = Vec::with_capacity(3);
+    let mut c3_all = 0usize;
+    for i in 0..3 {
+        let w_key = format!("model.23.{p3}.{i}.2.weight");
+        let b_key = format!("model.23.{p3}.{i}.2.bias");
+        let shape = src
+            .shape(&w_key)
+            .ok_or_else(|| format!("missing {w_key}"))?;
+        let [embed_dim, c3, 1, 1] = *shape else {
+            return Err(format!("unexpected YOLOE head shape {shape:?} for {w_key}").into());
+        };
+        if i == 0 {
+            c3_all = c3;
+        } else if c3 != c3_all {
+            return Err(format!("inconsistent YOLOE c3 across levels: {c3_all} vs {c3}").into());
+        }
+        let mut weight = src.offer.floats(&w_key)?;
+        let mut bias = src.offer.floats(&b_key)?;
+        if weight.len() != embed_dim * c3 || bias.len() != embed_dim {
+            return Err(format!("mismatched YOLOE projection lengths under {w_key}").into());
+        }
+        let norm = format!("model.23.{p4}.{i}.norm");
+        let nw_key = format!("{norm}.weight");
+        if src.has(&nw_key) {
+            let gamma = src.offer.floats(&nw_key)?;
+            let beta = src.offer.floats(&format!("{norm}.bias"))?;
+            let mean = src.offer.floats(&format!("{norm}.running_mean"))?;
+            let var = src.offer.floats(&format!("{norm}.running_var"))?;
+            if gamma.len() != embed_dim
+                || beta.len() != embed_dim
+                || mean.len() != embed_dim
+                || var.len() != embed_dim
+            {
+                return Err(format!("mismatched BNContrastiveHead shapes under {norm}").into());
+            }
+            let eps = src.eps(&norm);
+            for j in 0..embed_dim {
+                let s = f64::from(gamma[j]) / (f64::from(var[j]) + eps).sqrt();
+                for v in &mut weight[j * c3..(j + 1) * c3] {
+                    *v = (f64::from(*v) * s) as f32;
+                }
+                bias[j] =
+                    ((f64::from(bias[j]) - f64::from(mean[j])) * s + f64::from(beta[j])) as f32;
+            }
+        }
+        let ls = src
+            .offer
+            .floats(&format!("model.23.{p4}.{i}.logit_scale"))?;
+        let hb = src.offer.floats(&format!("model.23.{p4}.{i}.bias"))?;
+        if ls.len() != 1 || hb.len() != 1 {
+            return Err(format!("invalid YOLOE logit_scale/bias at level {i}").into());
+        }
+        levels.push(YoloeLevel {
+            embed_dim,
+            c3,
+            weight,
+            bias,
+            scale: f64::from(ls[0]).exp(),
+            head_bias: f64::from(hb[0]),
+        });
+    }
+    let reprta = if src.has("model.23.reprta.m.w12.weight") {
+        Some(MobileClip2::load_reprta(&*src.offer, "model.23.reprta.m")?)
+    } else {
+        None
+    };
+    let cfg = YoloeConfig {
+        base: base.clone(),
+        c3: c3_all as u64,
+        max_classes: MAX_CLASSES,
+    };
+    let data = YoloeHeadData {
+        c3: c3_all,
+        levels: levels.try_into().expect("three levels"),
+        reprta,
+    };
+    Ok((cfg, data))
 }
 
 /// Loads a square YOLO26 model (`imgsz x imgsz`).
@@ -457,11 +711,26 @@ pub fn load_rect(
     let src = Source::open(path)?;
     let config = src.infer_config(img_h, img_w)?;
     let labels = src.labels_vec(config.nc as usize);
-    let graph = program(&config);
+    let (graph, variant) = if src.is_yoloe() {
+        let (ycfg, head) = load_yoloe_head(&src, &config)?;
+        (program_yoloe(&ycfg), Yolo26Variant::Yoloe(Box::new(head)))
+    } else if src.is_pose() {
+        let pcfg = pose_config(&src, &config)?;
+        (
+            program_pose(&pcfg),
+            Yolo26Variant::Pose {
+                kpts: pcfg.kpts as usize,
+                kpt_dim: pcfg.kpt_dim as usize,
+            },
+        )
+    } else {
+        (program(&config), Yolo26Variant::Detect)
+    };
     let form = target_form(weight_dtype)?;
     let (weights, pins) = bind_weights(&src, &graph, form)?;
     Ok(LoadedYolo26 {
         config,
+        variant,
         graph,
         weights,
         pins,
