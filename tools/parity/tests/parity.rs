@@ -14,6 +14,7 @@ mod granite;
 mod hy4;
 mod inkling2;
 mod kimi_k31;
+mod mobileclip2;
 mod nanogpt;
 mod nemotron3_diarization;
 mod nemotron_asr_stream;
