@@ -109,25 +109,7 @@ impl BatchCore<'_> {
         else {
             return;
         };
-        let _ = crate::batch_dual::dual_grow_kv_pool(self, &mut (), need);
-    }
-
-    /// Shrinks an oversized idle target paged KV pool to floor.
-    pub(crate) fn maybe_shrink_kv_pool(&mut self, idle: bool) -> bool {
-        if !idle {
-            return false;
-        }
-        let (min, keep) = (self.target.min_pool_pages(), self.pool[1]);
-        if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
-            return false;
-        }
-        if self.target.resize_kv_pool(min).is_ok() {
-            if let Some(kept) = &mut self.kept {
-                kept.shrink(min);
-            }
-            return true;
-        }
-        false
+        let _ = crate::batch_dual::dual_grow_kv_pool(self, &mut (), need, false);
     }
 
     /// Retains visual keys when admission uses them.
@@ -294,7 +276,7 @@ impl BatchMtp<'_> {
         }
         let snaps = self.draft.snaps.take(slot);
         let written = std::mem::take(&mut self.draft.peak[slot as usize]);
-        let visual = if self.exact() {
+        if self.exact() {
             // Tail ends one token past the MTP KV rows.
             let rows = history.len().saturating_sub(1);
             let peak = written.max(rows + self.draft.depth);
@@ -308,9 +290,7 @@ impl BatchMtp<'_> {
             self.core.retire(slot, history, None)
         } else {
             self.core.retire(slot, Vec::new(), None)
-        };
-        self.maybe_shrink_kv_pool();
-        visual
+        }
     }
 
     /// Writes final prefill MTP rows that drafting skips.
@@ -574,7 +554,7 @@ impl BatchMtp<'_> {
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(tokens.len()))
         {
-            let _ = self.grow_kv_pool(need);
+            let _ = self.grow_kv_pool(need, true);
         }
         let Some(kept) = &mut self.core.kept else {
             return self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0));

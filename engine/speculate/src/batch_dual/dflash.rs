@@ -184,9 +184,6 @@ impl<'a> Round<'a, DFlash<'a>> {
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
             .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
-        let idle =
-            self.active.is_empty() && self.prefilling.is_empty() && self.core.waiting.is_empty();
-        self.core.maybe_shrink_kv_pool(idle);
     }
 
     fn trim_suffix_drafts(&mut self) -> bool {
@@ -475,7 +472,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted> {
-        admit_kept_queue(&mut r.core, busy, r.reuse)
+        admit_kept_queue(&mut r.core, &mut (), busy, r.reuse)
     }
 
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
@@ -666,7 +663,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             usize::from(r.reuse) * request.tokens.len().saturating_sub(1)
         };
         let exact = r.exact_reuse();
-        if follower {
+        if follower && r.core.target.rank().is_none() {
             r.core.grow_target_kv(request.tokens.len());
         }
         let adopt = if !follower {

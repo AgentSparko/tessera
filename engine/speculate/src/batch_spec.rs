@@ -487,6 +487,12 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     fn parked(&self) -> usize {
         self.paused_active.len() + self.paused_prefill.len()
     }
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        match self.drafter.lanes().is_some() {
+            true => self.drafter.resize_kv_pool(target),
+            false => Ok(target),
+        }
+    }
     fn admit_local(r: &mut BatchMtp<'a>, _busy: bool) -> Vec<Admitted> {
         if r.has_paused() {
             return Vec::new();

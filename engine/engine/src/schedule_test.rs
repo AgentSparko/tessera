@@ -1,5 +1,5 @@
 use crate::schedule::Hold;
-use crate::testing::{host_settings, open_target};
+use crate::testing::{host_settings, loopback_links, open_target, row, two_place};
 use crate::{
     Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
     Steps, VisualPrompt, VisualSpan, Weight,
@@ -63,6 +63,52 @@ fn open_toy(slots: u64, ctx: usize, seed: u64, scored: bool, recipe: &Recipe) ->
     eng
 }
 
+fn check_ranked_pool(want: &[Vec<u32>], run_all: impl Fn(&mut Engine) -> (Vec<Vec<u32>>, usize)) {
+    let open_r = |slots, max, links: [tessera_engine_comm::Sockets; 2]| {
+        let (g, raw) = crate::testing::toy_decoder(slots, 64, 19);
+        let ws: Vec<_> = raw.into_iter().map(Weight::Floats).collect();
+        let (r, s, [sm, ct]) = (paged_recipe(256, &[]), host_settings(), links);
+        let mut e =
+            Engine::open_ranked(g, 64, (&r, &s), two_place(false), sm, Box::new(ct)).unwrap();
+        e.load(&ws).unwrap();
+        (e.min_pool_pages, e.max_pool_pages) = (2, max);
+        assert_eq!(e.resize_kv_pool(2).unwrap(), 2);
+        e
+    };
+    let pair = |slots, max| {
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let f = std::thread::spawn(move || {
+            let mut e = open_r(slots, max, [s1, c1]);
+            e.follow()?;
+            Ok::<_, crate::Error>(e.lanes.as_ref().unwrap().pages())
+        });
+        (open_r(slots, 16, [s0, c0]), f)
+    };
+    let pages = |e: &Engine| e.lanes.as_ref().unwrap().pages();
+    let (mut lead, f) = pair(4, 16);
+    assert_eq!(run_all(&mut lead), (want.to_vec(), 256));
+    lead.stateful = true;
+    assert_eq!(run_all(&mut lead), (want.to_vec(), 32));
+    assert_eq!(pages(&lead), 2);
+    assert!(lead.dismiss().is_ok());
+    assert_eq!(f.join().unwrap().unwrap(), 2);
+    let (mut lead, f) = pair(4, 2);
+    assert_eq!((lead.sync_kv_pool(8).unwrap(), pages(&lead)), (2, 2));
+    assert!(lead.dismiss().is_ok());
+    assert_eq!(f.join().unwrap().unwrap(), 2);
+    let (mut lead, f) = pair(1, 2);
+    assert!(lead.step(&[row(0, 1, 32)]).is_err() && f.join().unwrap().is_err());
+    let (mut lead, f) = pair(1, 4);
+    let mut solo = open_toy(1, 64, 19, false, &paged_recipe(256, &[]));
+    let (got, exp) = (
+        lead.step(&[row(0, 1, 32)]).unwrap(),
+        solo.step(&[row(0, 1, 32)]).unwrap(),
+    );
+    assert_eq!((got, pages(&lead)), (exp, 4));
+    assert!(lead.dismiss().is_ok());
+    assert_eq!(f.join().unwrap().unwrap(), 4);
+}
+
 #[test]
 fn pool_grows_shrinks() {
     let prompts: [&[u32]; 4] = [
@@ -97,8 +143,9 @@ fn pool_grows_shrinks() {
     let peak_bytes = dynamic.bytes();
     // Idle stateful engines shrink back to minimum pages.
     dynamic.stateful = true;
-    assert_eq!(run_all(&mut dynamic), (want, 32));
+    assert_eq!(run_all(&mut dynamic), (want.clone(), 32));
     assert!(dynamic.bytes() < peak_bytes);
+    check_ranked_pool(&want, run_all);
 }
 
 #[test]

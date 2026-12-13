@@ -513,7 +513,7 @@ impl<'a> Batch<'a> {
         if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
             return;
         }
-        if self.engine.resize_kv_pool(min).is_ok()
+        if self.engine.sync_kv_pool(min).is_ok_and(|got| got == min)
             && let Some(kept) = &mut self.kept
         {
             kept.shrink(min);

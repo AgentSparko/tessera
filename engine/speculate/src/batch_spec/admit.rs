@@ -54,7 +54,7 @@ impl BatchMtp<'_> {
             let (picked, need) = pick_waiting(q, &ls, cuts, cfg, reuse, &mut ok);
             let Some((idx, ad, _)) = picked else {
                 if need > 0 && pregrow {
-                    let _ = self.grow_kv_pool(need);
+                    let _ = self.grow_kv_pool(need, false);
                     pregrow = false;
                     continue;
                 }

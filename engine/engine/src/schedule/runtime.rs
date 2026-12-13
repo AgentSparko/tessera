@@ -210,7 +210,7 @@ impl Batch<'_> {
         let Some((cur, target)) = self.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let got = self.engine.resize_kv_pool(target)?;
+        let got = self.engine.sync_kv_pool(target)?;
         if let Some(kept) = &mut self.kept {
             kept.expand(got);
         }

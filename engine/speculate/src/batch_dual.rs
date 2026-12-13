@@ -67,20 +67,8 @@ pub(crate) fn push_tail(buf: &mut Vec<f32>, src: &[f32], width: usize) {
 }
 
 impl<'a> BatchMtp<'a> {
-    pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        dual_grow_kv_pool(&mut self.core, self.draft.drafter, min_pages)
-    }
-
-    pub(crate) fn maybe_shrink_kv_pool(&mut self) {
-        let idle = self.active.is_empty()
-            && self.prefilling.is_empty()
-            && self.draft.paused_active.is_empty()
-            && self.draft.paused_prefill.is_empty()
-            && self.core.waiting.is_empty();
-        if self.core.maybe_shrink_kv_pool(idle) && self.draft.drafter.lanes().is_some() {
-            let min = self.core.target.min_pool_pages();
-            let _ = self.draft.drafter.resize_kv_pool(min);
-        }
+    pub(crate) fn grow_kv_pool(&mut self, min_pages: usize, sync: bool) -> Result<bool, Error> {
+        dual_grow_kv_pool(&mut self.core, self.draft.drafter, min_pages, sync)
     }
 
     fn drop_sliced_growth(&mut self, before: usize) {

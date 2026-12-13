@@ -248,6 +248,7 @@ impl Engine {
                 LAUNCH => return Ok(Heard::Launch(rest.to_vec())),
                 TUNE => return Ok(Heard::Tune(rest.to_vec())),
                 SET_VISUAL => self.apply_visual(rest),
+                RESIZE_KV => self.apply_kv_resize(rest)?,
                 tag => self.profile_ranked(tag == PROFILE_ON, rest),
             }
             mine = self
@@ -258,7 +259,7 @@ impl Engine {
     }
 
     /// One exchange. Rank 0 prints its held profile.
-    fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
         self.sync_owned_attn()?;
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
@@ -841,6 +842,7 @@ const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
 const SET_VISUAL: u32 = 3;
 const TUNE: u32 = 4;
+pub(crate) const RESIZE_KV: u32 = 5;
 
 /// One word from rank 0 to another rank.
 enum Heard {

@@ -6,7 +6,7 @@ use crate::batch_dual::round::{Round, SlotDraft};
 use crate::solo::decode_told;
 use crate::spec_len::SpecLen;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, queue_request};
+use tessera_engine_hooks::{Error, ExactAdopt, Kept, Request, Sink, queue_request};
 use tessera_models::dflash_ttt::TttState;
 use tessera_run::Error as RunError;
 
@@ -68,6 +68,111 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         self.core.target.settle()
     }
 
+    fn sync_pool(
+        &mut self,
+        want: usize,
+        before: usize,
+        follower: bool,
+        admitted: &[Admitted],
+    ) -> Result<(), Error> {
+        if want == 0 || self.core.target.rank().is_none() {
+            return Ok(());
+        }
+        let (mut ok, mut cur, mut t_res, mut p_res) = (true, 0, None, None);
+        if follower {
+            cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
+            if want > cur {
+                let tr = self.core.target.resize_kv_pool(want);
+                let pr = tr
+                    .as_ref()
+                    .ok()
+                    .filter(|&&g| g == want)
+                    .map(|_| self.draft.resize_peer(want));
+                ok = pr
+                    .as_ref()
+                    .is_some_and(|r| r.as_ref().is_ok_and(|&g| g >= want));
+                (t_res, p_res) = (Some(tr), pr);
+            }
+        }
+        if self.core.target.sync_min(usize::from(ok))? > 0 {
+            if follower
+                && want > cur
+                && let Some(kept) = &mut self.core.kept
+            {
+                kept.expand(want);
+            }
+            return Ok(());
+        }
+        if follower {
+            if t_res.is_some_and(|r| r.is_ok_and(|g| g != cur)) && cur > 0 {
+                let _ = self.core.target.resize_kv_pool(cur);
+            }
+            if let Some(Ok(g)) = p_res
+                && g != cur
+                && cur > 0
+            {
+                let _ = self.draft.resize_peer(cur);
+            }
+        } else {
+            for a in admitted {
+                self.core.retire(a.slot, Vec::new(), None);
+            }
+            if before > 0 && self.core.kept.as_mut().is_some_and(|k| k.shrink(before)) {
+                let _ = self.core.target.resize_kv_pool(before);
+                let _ = self.draft.resize_peer(before);
+            }
+        }
+        Err(Error::Kept(tessera_kv::Error::NoRoom(want)))
+    }
+
+    fn shrink_idle(&mut self) -> Result<(), Error> {
+        if self.core.target.lanes().is_none()
+            || !self.active.is_empty()
+            || !self.prefilling.is_empty()
+            || self.draft.parked() > 0
+        {
+            return Ok(());
+        }
+        let (min, cap) = (self.core.target.min_pool_pages(), u32::MAX as usize);
+        let floor = cap - self.core.target.sync_min(cap.saturating_sub(min))?;
+        let keep = self.core.pool[1];
+        let want = self.core.waiting.is_empty()
+            && self
+                .core
+                .kept
+                .as_ref()
+                .is_some_and(|k| k.oversized(floor, keep));
+        if self.core.target.sync_min(usize::from(want))? == 0 {
+            return Ok(());
+        }
+        let cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
+        let t_res = self.core.target.resize_kv_pool(floor);
+        let p_res = t_res
+            .as_ref()
+            .ok()
+            .filter(|&&g| g == floor)
+            .map(|_| self.draft.resize_peer(floor));
+        let ok = p_res
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|&g| g >= floor));
+        if self.core.target.sync_min(usize::from(ok))? > 0 {
+            if let Some(kept) = &mut self.core.kept {
+                kept.shrink(floor);
+            }
+            return Ok(());
+        }
+        if t_res.is_ok_and(|g| g != cur) && cur > 0 {
+            let _ = self.core.target.resize_kv_pool(cur);
+        }
+        if let Some(Ok(g)) = p_res
+            && g != cur
+            && cur > 0
+        {
+            let _ = self.draft.resize_peer(cur);
+        }
+        Ok(())
+    }
+
     /// Runs one round: admit, prefill, verify, and draft.
     pub fn step(&mut self) -> Result<bool, Error> {
         self.core.target.settle()?;
@@ -78,10 +183,13 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         let cancelled = self.active.iter().filter(|s| s.seq.cancelled);
         let cancelled: Vec<u32> = cancelled.map(|s| s.seq.slot).collect();
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
+        let before = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
         let admitted = match cancelled.is_empty() {
             true => D::admit_local(self, busy),
             false => Vec::new(),
         };
+        let after = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
+        let sync_pool = usize::from(after > before) * after;
         let timing = D::take_timing(self);
         let ttt = self.draft.ttt().map_or_else(Vec::new, TttState::take_wire);
         let spec = std::mem::take(&mut self.cfg.spec_sync).then(|| self.cfg.spec_len.clone());
@@ -92,7 +200,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         }
         if target.rank().is_some() {
             let msg = encode_round(
-                hash,
+                (hash, sync_pool),
                 &cancelled,
                 &admitted,
                 timing,
@@ -102,6 +210,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             );
             let _ = target.told(&msg)?;
         }
+        self.sync_pool(sync_pool, before, false, &admitted)?;
         self.apply_round(timing, &ttt, &cancelled);
         let counts = self.counts();
         self.core.load.set(counts, admitted.len());
@@ -109,6 +218,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         let counts = self.counts();
         self.core.load.set(counts, 0);
         res?;
+        self.shrink_idle()?;
         self.core.target.settle()?;
         Ok(true)
     }
@@ -121,7 +231,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             let Some(told) = target.told(&mine)? else {
                 return Ok(());
             };
-            let Some((want_hash, cancelled, admitted, timing, policy, ttt, spec)) =
+            let Some(((want_hash, sync_pool), cancelled, admitted, timing, policy, ttt, spec)) =
                 decode_told(&told, decode_round)?
             else {
                 return Ok(());
@@ -133,8 +243,10 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             if let Some(sl) = spec {
                 D::sync_spec(self, sl);
             }
+            self.sync_pool(sync_pool, 0, true, &[])?;
             self.apply_round(timing, &ttt, &cancelled);
             self.run_round(admitted, true)?;
+            self.shrink_idle()?;
         }
     }
 }
@@ -143,7 +255,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
 const BATCH_STEP_TAG: u32 = 2;
 
 pub(crate) fn encode_round(
-    hash: u32,
+    (hash, sync_pool): (u32, usize),
     cancelled: &[u32],
     admitted: &[Admitted],
     timing: Option<(u32, f64)>,
@@ -154,6 +266,7 @@ pub(crate) fn encode_round(
     let mut w = Writer(Vec::new());
     w.u32(BATCH_STEP_TAG)
         .u32(hash)
+        .u32(sync_pool as u32)
         .u32s(cancelled)
         .u32(admitted.len() as u32);
     for a in admitted {
@@ -175,7 +288,7 @@ pub(crate) fn encode_round(
 }
 
 pub(crate) type DecodedRound = (
-    u32,
+    (u32, usize),
     Vec<u32>,
     Vec<Admitted>,
     Option<(u32, f64)>,
@@ -189,7 +302,8 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     if r.u32()? != BATCH_STEP_TAG {
         return None;
     }
-    let (hash, cancelled, n) = (r.u32()?, r.u32s()?, r.u32()? as usize);
+    let (hash, sync_pool, cancelled, n) =
+        (r.u32()?, r.u32()? as usize, r.u32s()?, r.u32()? as usize);
     let mut admitted = Vec::with_capacity(n);
     for _ in 0..n {
         let (slot, skip, request) = (r.u32()?, r.u32()? as usize, Request::decode(&mut r)?);
@@ -216,6 +330,13 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     } else {
         Some(SpecLen::decode(&mut r)?)
     };
-    r.0.is_empty()
-        .then_some((hash, cancelled, admitted, timing, policy, ttt, spec))
+    r.0.is_empty().then_some((
+        (hash, sync_pool),
+        cancelled,
+        admitted,
+        timing,
+        policy,
+        ttt,
+        spec,
+    ))
 }

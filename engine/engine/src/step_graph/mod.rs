@@ -181,8 +181,10 @@ impl StepRunner {
             .map_or(context, |d| (d.size.max() as usize).min(context))
             .max(1);
         let device = Device::guess(settings).with(recipe);
-        let (alloc_rows, min_pool_pages, max_pool_pages) =
-            lanes::dynamic_kv_bounds(recipe, slots, context, &device);
+        let (alloc_rows, min_pool_pages, max_pool_pages) = match slots {
+            1 => lanes::dynamic_kv_bounds(recipe, slots, context, &device),
+            _ => (None, 0, 0),
+        };
         let device = match alloc_rows {
             Some(r) => device.with_kept_alloc(Some(r)),
             None => device,

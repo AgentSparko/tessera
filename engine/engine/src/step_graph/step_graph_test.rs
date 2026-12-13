@@ -189,3 +189,15 @@ fn bucketed_prefill_matches_interp() {
     assert!(max_abs_diff(got1[0].floats().unwrap(), want1[0].floats().unwrap()) < 1e-4);
     assert!(max_abs_diff(got1[1].floats().unwrap(), want1[1].floats().unwrap()) < 1e-4);
 }
+
+#[test]
+fn paged_multislot_pool() {
+    let (g, _) = crate::testing::toy_decoder(2, 20_000, 3);
+    let recipe = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        ..Recipe::default()
+    };
+    let r = StepRunner::open(g, 20_000, &recipe, &Settings::default()).unwrap();
+    let lanes = r.lanes.as_ref().expect("paged lanes");
+    assert!(!lanes.shared() && lanes.pages() == 2 * 20_000usize.div_ceil(16));
+}

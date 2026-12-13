@@ -152,8 +152,15 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
         p.request.fast_greedy()
     }
 
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        match self.drafter.lanes().is_some() {
+            true => self.drafter.resize_kv_pool(target),
+            false => Ok(target),
+        }
+    }
+
     fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
-        admit_kept_queue(&mut r.core, busy, r.reuse)
+        admit_kept_queue(&mut r.core, r.draft.drafter, busy, r.reuse)
     }
 
     fn admit(r: &mut BatchDfly<'a>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {

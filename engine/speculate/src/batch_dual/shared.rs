@@ -79,8 +79,15 @@ pub(crate) fn dual_grow_kv_pool(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     min_pages: usize,
+    sync: bool,
 ) -> Result<bool, Error> {
-    let (max, pct) = (dual_max_pool_pages(core, peer), core.pool[0]);
+    let local_max = dual_max_pool_pages(core, peer);
+    let max = if sync {
+        core.target.sync_min(local_max)?
+    } else {
+        local_max
+    };
+    let pct = core.pool[0];
     let Some((cur, target)) = core
         .kept
         .as_ref()
@@ -88,15 +95,42 @@ pub(crate) fn dual_grow_kv_pool(
     else {
         return Ok(false);
     };
-    let got = core.target.resize_kv_pool(target)?;
-    if peer.peer_lanes().is_some() && peer.peer_resize(got).is_err() {
+    let t_res = core.target.resize_kv_pool(target);
+    let p_res = match &t_res {
+        Ok(got) if *got == target && peer.peer_lanes().is_some() => Some(peer.peer_resize(*got)),
+        _ => None,
+    };
+    let ok = t_res.as_ref().is_ok_and(|&g| g == target)
+        && p_res
+            .as_ref()
+            .is_none_or(|r| r.as_ref().is_ok_and(|&g| g >= target));
+    let agreed = if sync {
+        core.target.sync_min(usize::from(ok))? > 0
+    } else {
+        ok
+    };
+    if agreed {
+        if let Some(kept) = &mut core.kept {
+            kept.expand(target);
+        }
+        return Ok(target > cur);
+    }
+    if t_res.as_ref().is_ok_and(|&g| g != cur) && cur > 0 {
         let _ = core.target.resize_kv_pool(cur);
-        return peer.peer_resize(got).map(|_| false);
     }
-    if let Some(kept) = &mut core.kept {
-        kept.expand(got);
+    if let Some(Ok(g)) = &p_res
+        && *g != cur
+        && cur > 0
+    {
+        let _ = peer.peer_resize(cur);
     }
-    Ok(got > cur)
+    if !sync || core.target.rank().is_none() {
+        t_res?;
+        if let Some(r) = p_res {
+            r?;
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn dual_with_growth<P: KeptPeer>(
@@ -109,9 +143,8 @@ pub(crate) fn dual_with_growth<P: KeptPeer>(
             Ok(()) => return Ok(()),
             Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                 let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
-                let max = dual_max_pool_pages(core, peer);
-                let target = core.grown(cur).max(cur + extra).min(max);
-                if cur >= max || !dual_grow_kv_pool(core, peer, target)? {
+                let target = core.grown(cur).max(cur + extra);
+                if !dual_grow_kv_pool(core, peer, target, true)? {
                     return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                 }
             }
@@ -199,13 +232,20 @@ pub(crate) fn init_adaptive(sl: &SpecLen, moe: Option<(usize, usize)>) -> BatchA
 
 pub(crate) fn admit_dual_queue<T: Default>(
     core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
     already_busy: bool,
     reuse: bool,
     mut try_admit: impl FnMut(&mut Kept, &[u32], usize) -> Option<(u32, T)>,
 ) -> Vec<(Admitted, T)> {
     let mut out = Vec::new();
     while let Some(front_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
-        core.grow_target_kv(front_len);
+        if let Some(need) = core
+            .kept
+            .as_ref()
+            .and_then(|k| k.grow_needed_for_admit(front_len))
+        {
+            let _ = dual_grow_kv_pool(core, peer, need, false);
+        }
         let (busy, gated) = (
             already_busy || !out.is_empty(),
             core.target.lanes().is_some(),
@@ -228,9 +268,14 @@ pub(crate) fn admit_dual_queue<T: Default>(
 }
 
 /// Admits waiting requests with their kept adopts.
-pub(crate) fn admit_kept_queue(core: &mut BatchCore<'_>, busy: bool, reuse: bool) -> Vec<Admitted> {
+pub(crate) fn admit_kept_queue(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    busy: bool,
+    reuse: bool,
+) -> Vec<Admitted> {
     let exact = reuse && core.target.exact_tail_reusable();
-    let rows = admit_dual_queue(core, busy, reuse, |kept, tokens, limit| {
+    let rows = admit_dual_queue(core, peer, busy, reuse, |kept, tokens, limit| {
         kept.admit_any(tokens, limit, (exact, 0))
             .map(|a| (a.slot, a))
     });

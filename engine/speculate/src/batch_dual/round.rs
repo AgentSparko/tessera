@@ -97,6 +97,10 @@ pub trait SlotDraft<'a>: Sized {
     fn parked(&self) -> usize {
         0
     }
+    /// Resizes any paged drafter pool alongside the target.
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        Ok(target)
+    }
     fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted>;
     /// Starts prefill for each admitted answer.
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()>;
