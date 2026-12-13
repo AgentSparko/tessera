@@ -1,6 +1,7 @@
 //! Model families, each registered with `arch!`.
 
 pub(crate) mod audio_codec;
+pub mod clef_head;
 pub mod encoder;
 pub mod flux2;
 pub mod minimax_h3;

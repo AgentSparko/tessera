@@ -2,6 +2,7 @@
 
 mod all;
 mod bailing;
+mod clef_head;
 mod deepseek;
 mod drama3;
 mod eg2;

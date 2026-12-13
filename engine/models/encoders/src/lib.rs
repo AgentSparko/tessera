@@ -1,6 +1,7 @@
 //! Embedding, document and tagging models.
 
 mod audio_codec;
+pub mod clef_head;
 pub mod inkling2_vision;
 pub mod mobileclip2;
 #[cfg(test)]
