@@ -41,7 +41,7 @@ fn cuda_slot_io() {
         .pinned(pins);
     let p = plan(&g, 8192, 32, 32, &dev);
     let e = step(&p, "flash_sunk_cuda").unwrap().kernel.entry();
-    assert_eq!(&*e, "cuda_flash_sunk_256_fp8_xbf16_ybf16");
+    assert_eq!(&*e, "cuda_flash_sunk_v2_256_fp8_xbf16_ybf16");
 }
 
 /// Flash grid blocks and the extra block argument.
@@ -172,7 +172,7 @@ fn cuda_mixed_spread_parity() {
         .pinned(Pins::default().kept(FP8_FORM));
     let p8 = lower(&g, 0, &few, &dev8).unwrap();
     let entry = step(&p8, "flash_sunk_cuda").map(|s| s.kernel.entry());
-    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_128_fp8"));
+    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_v2_128_fp8"));
     let one = rows_in(&mut rng, 128, split, pos);
     spread_parity(&settings, (&g, &few[..]), &dev8, &[one], (0.995, 8e-2));
     // FP8 D=256: 130 rows, one inner start at row 129.
@@ -183,7 +183,7 @@ fn cuda_mixed_spread_parity() {
     let late = rows_in(&mut rng, 256, slots, (0..130).collect());
     let p256 = lower(&g256, 0, &sizes256, &dev8).unwrap();
     let entry = step(&p256, "flash_sunk_cuda").map(|s| s.kernel.entry());
-    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_256_fp8"));
+    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_v2_256_fp8"));
     let case = (&g256, &sizes256[..]);
     spread_parity(&settings, case, &dev8, &[fill, late], (0.995, 8e-2));
     // BF16 KV + BF16 I/O live parity across d=64/128/256.
@@ -195,15 +195,16 @@ fn cuda_mixed_spread_parity() {
     let sz_bf = [(Context, 128), (Rows, 72), (Segments, 2)];
     let sl: Vec<u32> = [0; 40].into_iter().chain([1; 32]).collect();
     let ps: Vec<u32> = (0..40).chain(0..32).collect();
-    for (d, m, e) in [
-        (64u64, Mask::Causal, "cuda_flash_sunk_64_bf16_xbf16_ybf16"),
-        (128, Mask::Back(31), "cuda_flash_sunk_128_bf16_xbf16_ybf16"),
-        (256, Mask::Causal, "cuda_flash_sunk_256_bf16_xbf16_ybf16"),
+    for (d, m) in [
+        (64u64, Mask::Causal),
+        (128, Mask::Back(31)),
+        (256, Mask::Causal),
     ] {
+        let e = format!("cuda_flash_sunk_v2_{d}_bf16_xbf16_ybf16");
         let g = common::kept_graph_seqs(2, m, 128, 72, d, false);
         let p = lower(&with_bf16_x(g.clone()), 0, &sz_bf, &dev_bf).unwrap();
         let got_e = step(&p, "flash_sunk_cuda").map(|s| s.kernel.entry());
-        assert_eq!(got_e.as_deref(), Some(e));
+        assert_eq!(got_e.as_deref(), Some(e.as_str()));
         let mut ins = rows_in(&mut rng, d as usize, sl.clone(), ps.clone());
         let want = run_kept(&g, &[], &mut Store::default(), 0, &ins).unwrap();
         let q = BF16_FORM.pack(ins[0].floats().unwrap());

@@ -15,6 +15,7 @@ using wmma_frag = flash_frag;
 constexpr u32 LISTED_BK = 64u;
 constexpr u32 GRP_WIN = 4096u;
 constexpr u32 GRP_BK = 16u;
+constexpr u64 LISTED_NONE = ~0ull;
 
 // Finds first index >= keys in a sorted-tail id list.
 TESSERA_FN u32 listed_stop(const u32* row_ids, u32 picks, u32 keys) {
@@ -41,7 +42,8 @@ struct ListedSmem {
         } kv[SUNK_WARPS];
         float o_merge[SUNK_WARPS][16u][O_DIM];
     } stage;
-    u32 s_rows[SUNK_WARPS][16u];
+    u64 s_rows[SUNK_WARPS][16u];
+    u8 s_host[SUNK_WARPS][16u];
     float s_m[SUNK_WARPS][16u];
     float s_l[SUNK_WARPS][16u];
 };
@@ -55,6 +57,8 @@ struct ListedArgs {
     const float* sinks;
     const u32* ids;
     float* out;
+    const u8* k_host;
+    const u8* v_host;
     FlashKept kept;
     float scale;
     u32 rows, keys, heads, kv_heads, before, after, sink_mode, picks;
@@ -65,8 +69,10 @@ template <u32 D, u32 DC, u32 KV_FMT, bool IS_V>
 TESSERA_FN void listed_stage(
     _Float16 (&s_k)[16u][DC],
     _Float16 (&s_vt)[DC][16u],
-    const u32 (&w_rows)[16u],
+    const u64 (&w_rows)[16u],
+    const u8 (&w_host)[16u],
     const u8* buf,
+    const u8* host_buf,
     u32 hkv,
     u32 kv_heads,
     u32 dc_off,
@@ -79,11 +85,11 @@ TESSERA_FN void listed_stage(
     for (u32 idx = ll; idx < TOT; idx += 32u) {
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
-        u32 row_id = w_rows[kr];
+        u64 row_id = w_rows[kr];
         uint2 p = make_uint2(0u, 0u);
-        if (row_id != SUNK_NONE) {
-            u64 off = (u64(row_id) * kv_heads + hkv) * u64(D) + dc_off + kc;
-            p = flash_load4_f16<KV_FMT>(buf, off);
+        if (row_id != LISTED_NONE) {
+            u64 off = (row_id * kv_heads + hkv) * u64(D) + dc_off + kc;
+            p = flash_load4_f16<KV_FMT>((w_host[kr] != 0u) ? host_buf : buf, off);
         }
         if constexpr (IS_V) {
             flash_store_vt<DC, 16u>(s_vt, kr, kc, p.x, p.y);
@@ -147,7 +153,9 @@ TESSERA_FN void listed_body(const ListedArgs& a) {
             u32 p = p0 + lane;
             u32 c = (p < stop) ? row_ids[p] : SUNK_NONE;
             bool ok = (c >= from) && (c < to);
-            sm.s_rows[warp][lane] = ok ? a.kept.row(slot, c) : SUNK_NONE;
+            bool is_host = false;
+            sm.s_rows[warp][lane] = ok ? a.kept.row(slot, c, is_host) : LISTED_NONE;
+            sm.s_host[warp][lane] = u8(is_host);
         }
         flash_lds_wait();
 
@@ -155,8 +163,8 @@ TESSERA_FN void listed_body(const ListedArgs& a) {
         #pragma nounroll
         for (u32 dc = 0u; dc < D; dc += DC) {
             listed_stage<D, DC, KV_FMT, false>(
-                sm.stage.kv[warp].k, sm.stage.kv[warp].vt, sm.s_rows[warp],
-                a.k_buf, hkv, a.kv_heads, dc, lane);
+                sm.stage.kv[warp].k, sm.stage.kv[warp].vt, sm.s_rows[warp], sm.s_host[warp],
+                a.k_buf, a.k_host, hkv, a.kv_heads, dc, lane);
             flash_lds_wait();
             #pragma nounroll
             for (u32 ks = 0u; ks < DC_DT; ks++) {
@@ -168,7 +176,7 @@ TESSERA_FN void listed_body(const ListedArgs& a) {
         #pragma unroll
         for (u32 e = 0u; e < 8u; e++) {
             u32 kr = prim::wmma_row(half, e);
-            if (col16 >= nh || sm.s_rows[warp][kr] == SUNK_NONE) sc[e] = FLASH_FLOOR;
+            if (col16 >= nh || sm.s_rows[warp][kr] == LISTED_NONE) sc[e] = FLASH_FLOOR;
         }
 
         float a0 = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
@@ -192,8 +200,8 @@ TESSERA_FN void listed_body(const ListedArgs& a) {
         #pragma unroll
         for (u32 c = 0u; c < N_DC; c++) {
             listed_stage<D, DC, KV_FMT, true>(
-                sm.stage.kv[warp].k, sm.stage.kv[warp].vt, sm.s_rows[warp],
-                a.v_buf, hkv, a.kv_heads, c * DC, lane);
+                sm.stage.kv[warp].k, sm.stage.kv[warp].vt, sm.s_rows[warp], sm.s_host[warp],
+                a.v_buf, a.v_host, hkv, a.kv_heads, c * DC, lane);
             flash_lds_wait();
             asm volatile("" ::: "memory");
             #pragma unroll
@@ -257,8 +265,9 @@ struct ListedGrpSmem {
     _Float16 s_k[GRP_BK][D];
     _Float16 s_vt[D][GRP_BK];
     u32 mask_u32[GRP_WIN / 2u];
-    u32 act_row[144u];
+    u64 act_row[144u];
     u16 act_mask[144u];
+    u8 act_host[144u];
     u32 slot_s[16u];
     u32 from_s[16u];
     u32 to_s[16u];
@@ -271,10 +280,13 @@ template <u32 D, u32 KV_FMT>
 TESSERA_FN void listed_grp_stage(
     _Float16 (&s_k)[GRP_BK][D],
     _Float16 (&s_vt)[D][GRP_BK],
-    const u32* act_rows,
+    const u64* act_rows,
+    const u8* act_host,
     u32 n_tile,
     const u8* k_buf,
     const u8* v_buf,
+    const u8* k_host,
+    const u8* v_host,
     u32 hkv,
     u32 kv_heads,
     u32 tid) {
@@ -289,9 +301,10 @@ TESSERA_FN void listed_grp_stage(
         uint2 kp = make_uint2(0u, 0u);
         uint2 vp = make_uint2(0u, 0u);
         if (kr < n_tile) {
-            u64 off = (u64(act_rows[kr]) * kv_heads + hkv) * u64(D) + kc;
-            kp = flash_load4_f16<KV_FMT>(k_buf, off);
-            vp = flash_load4_f16<KV_FMT>(v_buf, off);
+            bool is_host = act_host[kr] != 0u;
+            u64 off = (act_rows[kr] * kv_heads + hkv) * u64(D) + kc;
+            kp = flash_load4_f16<KV_FMT>(is_host ? k_host : k_buf, off);
+            vp = flash_load4_f16<KV_FMT>(is_host ? v_host : v_buf, off);
         }
         *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = kp;
         flash_store_vt<D, GRP_BK>(s_vt, kr, kc, vp.x, vp.y);
@@ -319,7 +332,8 @@ TESSERA_FN void listed_grp_tile(
     u32 sel1,
     u32 tid) {
     listed_grp_stage<D, KV_FMT>(
-        sm.s_k, sm.s_vt, sm.act_row + t0, n_tile, a.k_buf, a.v_buf, hkv, a.kv_heads, tid);
+        sm.s_k, sm.s_vt, sm.act_row + t0, sm.act_host + t0, n_tile,
+        a.k_buf, a.v_buf, a.k_host, a.v_host, hkv, a.kv_heads, tid);
     flash_sync();
 
     u32 any_mask = 0u;
@@ -494,7 +508,9 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
                 }
                 if (hit) {
                     u32 dst = buf_cnt + w_base + l_off;
-                    sm.act_row[dst] = a.kept.row(slot, w0 + k);
+                    bool is_host = false;
+                    sm.act_row[dst] = a.kept.row(slot, w0 + k, is_host);
+                    sm.act_host[dst] = u8(is_host);
                     sm.act_mask[dst] = static_cast<u16>(m);
                 }
                 buf_cnt += added;
@@ -510,6 +526,7 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
                 if (t0 > 0u && rem > 0u) {
                     if (tid < rem) {
                         sm.act_row[tid] = sm.act_row[t0 + tid];
+                        sm.act_host[tid] = sm.act_host[t0 + tid];
                         sm.act_mask[tid] = sm.act_mask[t0 + tid];
                     }
                     flash_sync();
@@ -548,6 +565,7 @@ extern "C" __global__ ROCM_LISTED_BOUNDS(MIN_BLK) void NAME(                    
     const float* q, const u8* k_buf, const u8* v_buf,                                         \
     const u32* slots, const u32* positions, const float* sinks,                               \
     const u32* ids, const u8* unused_b, const u32* page_table, float* out,                    \
+    const u8* k_host, const u8* v_host,                                                       \
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,                                 \
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                          \
     u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask, u32 picks) {                \
@@ -555,42 +573,42 @@ extern "C" __global__ ROCM_LISTED_BOUNDS(MIN_BLK) void NAME(                    
     (void)rel_win;                                                                            \
     (void)rel_mode;                                                                           \
     ListedArgs a{                                                                             \
-        q, k_buf, v_buf, slots, positions, sinks, ids, out,                                   \
+        q, k_buf, v_buf, slots, positions, sinks, ids, out, k_host, v_host,                   \
         FlashKept{kept_mode, kept_param, page_shift, page_mask, page_table},                  \
         scale, rows, keys, heads, kv_heads, before, after, sink_mode, picks,                  \
     };                                                                                        \
     BODY<DIM, FMT>(a);                                                                        \
 }
 
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_f32, 64u, 0u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_bf16, 64u, 1u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_fp8, 64u, 2u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_int4, 64u, 3u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_nvfp4, 64u, 4u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_f32, 128u, 0u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_bf16, 128u, 1u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_fp8, 128u, 2u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_int4, 128u, 3u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_nvfp4, 128u, 4u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_f32, 256u, 0u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_bf16, 256u, 1u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_fp8, 256u, 2u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_int4, 256u, 3u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_nvfp4, 256u, 4u, 2, listed_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_64_f32, 64u, 0u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_64_bf16, 64u, 1u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_64_fp8, 64u, 2u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_64_int4, 64u, 3u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_64_nvfp4, 64u, 4u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_128_f32, 128u, 0u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_128_bf16, 128u, 1u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_128_fp8, 128u, 2u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_128_int4, 128u, 3u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_128_nvfp4, 128u, 4u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_256_f32, 256u, 0u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_256_bf16, 256u, 1u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_256_fp8, 256u, 2u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_256_int4, 256u, 3u, 1, listed_grp_body)
-ROCM_LISTED_ENTRY(rocm_listed_grp_256_nvfp4, 256u, 4u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_64_f32, 64u, 0u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_64_bf16, 64u, 1u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_64_fp8, 64u, 2u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_64_int4, 64u, 3u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_64_nvfp4, 64u, 4u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_128_f32, 128u, 0u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_128_bf16, 128u, 1u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_128_fp8, 128u, 2u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_128_int4, 128u, 3u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_128_nvfp4, 128u, 4u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_256_f32, 256u, 0u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_256_bf16, 256u, 1u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_256_fp8, 256u, 2u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_256_int4, 256u, 3u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_gqa_v2_256_nvfp4, 256u, 4u, 2, listed_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_64_f32, 64u, 0u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_64_bf16, 64u, 1u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_64_fp8, 64u, 2u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_64_int4, 64u, 3u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_64_nvfp4, 64u, 4u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_128_f32, 128u, 0u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_128_bf16, 128u, 1u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_128_fp8, 128u, 2u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_128_int4, 128u, 3u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_128_nvfp4, 128u, 4u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_256_f32, 256u, 0u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_256_bf16, 256u, 1u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_256_fp8, 256u, 2u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_256_int4, 256u, 3u, 1, listed_grp_body)
+ROCM_LISTED_ENTRY(rocm_listed_grp_v2_256_nvfp4, 256u, 4u, 1, listed_grp_body)
 
 #endif  // defined(TESSERA_HIP)

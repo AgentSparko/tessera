@@ -169,8 +169,8 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
 
             for (u32 t0 = k_start; t0 < k_end; t0 += BK) {
                 flash_stage<D, BK, DEC_GRP_THREADS, KV_FMT, false>(
-                    sm.stage.s_k, sm.stage.s_vt, a.k_buf, kept, run_slot, kvh, a.kv_heads, t0,
-                    k_end, tid);
+                    sm.stage.s_k, sm.stage.s_vt, a.k_buf, a.k_host, kept, run_slot, kvh, a.kv_heads,
+                    t0, k_end, tid);
                 flash_sync();
 
                 bool warp_on = (w_lo < w_hi) && (t0 + BK > w_lo) && (t0 < w_hi);
@@ -196,8 +196,8 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
                 }
 
                 flash_stage<D, BK, DEC_GRP_THREADS, KV_FMT, true>(
-                    sm.stage.s_k, sm.stage.s_vt, a.v_buf, kept, run_slot, kvh, a.kv_heads, t0,
-                    k_end, tid);
+                    sm.stage.s_k, sm.stage.s_vt, a.v_buf, a.v_host, kept, run_slot, kvh, a.kv_heads,
+                    t0, k_end, tid);
                 flash_sync();
 
                 if (warp_on) {

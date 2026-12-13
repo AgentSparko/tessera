@@ -44,40 +44,26 @@ TESSERA_FN float dec_exp2(float x) {
 #endif
 }
 
-TESSERA_FN u32 dec_kept_row(u32 slot, u32 pos, u32 mode, u32 param,
-                            u32 pshift, u32 pmask, const u32* table) {
-    if (mode == 0u) return slot * param + pos;
-    if (mode == 1u) return slot * param + (pos % param);
-    return (table[u64(slot) * param + (pos >> pshift)] << pshift) | (pos & pmask);
+TESSERA_FN u64 dec_kept_row(u32 slot, u32 pos, u32 mode, u32 param,
+                            u32 pshift, u32 pmask, const u32* table, bool& is_host) {
+    is_host = false;
+    if (mode == 0u) return u64(slot) * param + pos;
+    if (mode == 1u) return u64(slot) * param + (pos % param);
+    u32 entry = table[u64(slot) * param + (pos >> pshift)];
+    is_host = (entry >> 30u) != 0u;
+    return (u64(entry & 0x3fffffffu) << pshift) | u64(pos & pmask);
 }
 
 struct DecArgs {
     const float* q;
-    const u8* k_buf;
-    const u8* v_buf;
-    const u32* slots;
-    const u32* positions;
-    const float* sinks;
-    const float* rel_a;
+    const u8 *k_buf, *v_buf, *k_host, *v_host;
+    const u32 *slots, *positions, *page_table;
+    const float *sinks, *rel_a;
     const u8* rel_b;
-    const u32* page_table;
     float* out;
     float scale;
-    u32 rows;
-    u32 keys;
-    u32 heads;
-    u32 kv_heads;
-    u32 splits;
-    u32 before;
-    u32 after;
-    u32 sink_mode;
-    u32 rel_win;
-    u32 rel_mode;
-    u32 kept_mode;
-    u32 kept_param;
-    u32 page_shift;
-    u32 page_mask;
-    u32 picks;
+    u32 rows, keys, heads, kv_heads, splits, before, after;
+    u32 sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, picks;
 };
 
 // Writes zero outputs for an empty split.

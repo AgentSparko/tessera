@@ -61,20 +61,20 @@ fn sunk_entry(
     let io = x_bf16 || y_bf16;
     if !cuda {
         return match (has_rel, io) {
-            (false, false) => dec_table!("rocm_flash_sunk", "", width, kv_form),
-            (true, false) => dec_table!("rocm_flash_sunk", "_rel", width, kv_form),
+            (false, false) => dec_table!("rocm_flash_sunk_v2", "", width, kv_form),
+            (true, false) => dec_table!("rocm_flash_sunk_v2", "_rel", width, kv_form),
             (_, true) => None,
         };
     }
     match (width, kv_form, fp8_mma, io) {
-        (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_64_bf16", x_bf16, y_bf16),
-        (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_128_bf16", x_bf16, y_bf16),
-        (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_256_bf16", x_bf16, y_bf16),
-        (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_128_fp8", x_bf16, y_bf16),
-        (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_256_fp8", x_bf16, y_bf16),
-        (256, "fp8", false, false) => Some("cuda_flash_sunk_256_fp8_bf16"),
+        (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_64_bf16", x_bf16, y_bf16),
+        (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_bf16", x_bf16, y_bf16),
+        (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_bf16", x_bf16, y_bf16),
+        (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_fp8", x_bf16, y_bf16),
+        (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_fp8", x_bf16, y_bf16),
+        (256, "fp8", false, false) => Some("cuda_flash_sunk_v2_256_fp8_bf16"),
         (_, "int4_g32", _, _) | (_, _, _, true) => None,
-        _ => dec_table!("cuda_flash_sunk", "", width, kv_form),
+        _ => dec_table!("cuda_flash_sunk_v2", "", width, kv_form),
     }
 }
 
@@ -115,7 +115,7 @@ impl SunkSpec {
                 0
             };
             let bf16_total =
-                2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 4;
+                2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 9;
             let fp8_bk = cuda_bk(self.m.width, true);
             let fp8_q_sk = if self.m.width >= 256 {
                 1
@@ -127,7 +127,7 @@ impl SunkSpec {
                 + WARPS * 32 * 16
                 + BQ * 4
                 + (BQ + fp8_bk) * 16 * 2
-                + fp8_bk * 4;
+                + fp8_bk * 9;
             let body = if self.m.width >= 256 {
                 if self.fp8_mma { fp8_total } else { bf16_total }
             } else if self.m.kv_form.name() == "fp8" {

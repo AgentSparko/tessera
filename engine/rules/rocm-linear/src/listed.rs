@@ -30,46 +30,46 @@ tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", K
 
 fn listed_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static str> {
     match (grouped, width, kv_form) {
-        (false, 64, "f32") => Some("rocm_listed_gqa_64_f32"),
-        (false, 64, "bf16") => Some("rocm_listed_gqa_64_bf16"),
-        (false, 64, "fp8") => Some("rocm_listed_gqa_64_fp8"),
-        (false, 64, "int4_g32") => Some("rocm_listed_gqa_64_int4"),
-        (false, 64, "nvfp4_g16") => Some("rocm_listed_gqa_64_nvfp4"),
-        (false, 128, "f32") => Some("rocm_listed_gqa_128_f32"),
-        (false, 128, "bf16") => Some("rocm_listed_gqa_128_bf16"),
-        (false, 128, "fp8") => Some("rocm_listed_gqa_128_fp8"),
-        (false, 128, "int4_g32") => Some("rocm_listed_gqa_128_int4"),
-        (false, 128, "nvfp4_g16") => Some("rocm_listed_gqa_128_nvfp4"),
-        (false, 256, "f32") => Some("rocm_listed_gqa_256_f32"),
-        (false, 256, "bf16") => Some("rocm_listed_gqa_256_bf16"),
-        (false, 256, "fp8") => Some("rocm_listed_gqa_256_fp8"),
-        (false, 256, "int4_g32") => Some("rocm_listed_gqa_256_int4"),
-        (false, 256, "nvfp4_g16") => Some("rocm_listed_gqa_256_nvfp4"),
-        (true, 64, "f32") => Some("rocm_listed_grp_64_f32"),
-        (true, 64, "bf16") => Some("rocm_listed_grp_64_bf16"),
-        (true, 64, "fp8") => Some("rocm_listed_grp_64_fp8"),
-        (true, 64, "int4_g32") => Some("rocm_listed_grp_64_int4"),
-        (true, 64, "nvfp4_g16") => Some("rocm_listed_grp_64_nvfp4"),
-        (true, 128, "f32") => Some("rocm_listed_grp_128_f32"),
-        (true, 128, "bf16") => Some("rocm_listed_grp_128_bf16"),
-        (true, 128, "fp8") => Some("rocm_listed_grp_128_fp8"),
-        (true, 128, "int4_g32") => Some("rocm_listed_grp_128_int4"),
-        (true, 128, "nvfp4_g16") => Some("rocm_listed_grp_128_nvfp4"),
-        (true, 256, "f32") => Some("rocm_listed_grp_256_f32"),
-        (true, 256, "bf16") => Some("rocm_listed_grp_256_bf16"),
-        (true, 256, "fp8") => Some("rocm_listed_grp_256_fp8"),
-        (true, 256, "int4_g32") => Some("rocm_listed_grp_256_int4"),
-        (true, 256, "nvfp4_g16") => Some("rocm_listed_grp_256_nvfp4"),
+        (false, 64, "f32") => Some("rocm_listed_gqa_v2_64_f32"),
+        (false, 64, "bf16") => Some("rocm_listed_gqa_v2_64_bf16"),
+        (false, 64, "fp8") => Some("rocm_listed_gqa_v2_64_fp8"),
+        (false, 64, "int4_g32") => Some("rocm_listed_gqa_v2_64_int4"),
+        (false, 64, "nvfp4_g16") => Some("rocm_listed_gqa_v2_64_nvfp4"),
+        (false, 128, "f32") => Some("rocm_listed_gqa_v2_128_f32"),
+        (false, 128, "bf16") => Some("rocm_listed_gqa_v2_128_bf16"),
+        (false, 128, "fp8") => Some("rocm_listed_gqa_v2_128_fp8"),
+        (false, 128, "int4_g32") => Some("rocm_listed_gqa_v2_128_int4"),
+        (false, 128, "nvfp4_g16") => Some("rocm_listed_gqa_v2_128_nvfp4"),
+        (false, 256, "f32") => Some("rocm_listed_gqa_v2_256_f32"),
+        (false, 256, "bf16") => Some("rocm_listed_gqa_v2_256_bf16"),
+        (false, 256, "fp8") => Some("rocm_listed_gqa_v2_256_fp8"),
+        (false, 256, "int4_g32") => Some("rocm_listed_gqa_v2_256_int4"),
+        (false, 256, "nvfp4_g16") => Some("rocm_listed_gqa_v2_256_nvfp4"),
+        (true, 64, "f32") => Some("rocm_listed_grp_v2_64_f32"),
+        (true, 64, "bf16") => Some("rocm_listed_grp_v2_64_bf16"),
+        (true, 64, "fp8") => Some("rocm_listed_grp_v2_64_fp8"),
+        (true, 64, "int4_g32") => Some("rocm_listed_grp_v2_64_int4"),
+        (true, 64, "nvfp4_g16") => Some("rocm_listed_grp_v2_64_nvfp4"),
+        (true, 128, "f32") => Some("rocm_listed_grp_v2_128_f32"),
+        (true, 128, "bf16") => Some("rocm_listed_grp_v2_128_bf16"),
+        (true, 128, "fp8") => Some("rocm_listed_grp_v2_128_fp8"),
+        (true, 128, "int4_g32") => Some("rocm_listed_grp_v2_128_int4"),
+        (true, 128, "nvfp4_g16") => Some("rocm_listed_grp_v2_128_nvfp4"),
+        (true, 256, "f32") => Some("rocm_listed_grp_v2_256_f32"),
+        (true, 256, "bf16") => Some("rocm_listed_grp_v2_256_bf16"),
+        (true, 256, "fp8") => Some("rocm_listed_grp_v2_256_fp8"),
+        (true, 256, "int4_g32") => Some("rocm_listed_grp_v2_256_int4"),
+        (true, 256, "nvfp4_g16") => Some("rocm_listed_grp_v2_256_nvfp4"),
         _ => None,
     }
 }
 
 fn listed_smem(width: usize, grouped: bool) -> usize {
     if grouped {
-        (BQ * width + GRP_BK * 2 * width) * 2 + 4096 * 2 + 144 * 6 + 68 * 4
+        (BQ * width + GRP_BK * 2 * width) * 2 + 4096 * 2 + 144 * 11 + 68 * 4
     } else {
         let dc = if width >= 256 { 64 } else { width };
-        (16 * width + WARPS * 16 * dc) * 2 + WARPS * 16 * 12
+        (16 * width + WARPS * 16 * dc) * 2 + WARPS * 16 * 17
     }
 }
 

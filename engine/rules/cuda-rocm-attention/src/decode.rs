@@ -80,7 +80,7 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
 
 /// WMMA verify entry for f32, bf16, fp8, or int4_g32 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
-    dec_table!("rocm_dec_grp", "", m.width, m.kv_form.name())
+    dec_table!("rocm_dec_grp_v2", "", m.width, m.kv_form.name())
 }
 
 tessera_registry::knob_table! {
@@ -135,9 +135,9 @@ tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KE
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {
-        dec_table!("rocm_dec_verify", "", width, kv_form)
+        dec_table!("rocm_dec_verify_v2", "", width, kv_form)
     } else {
-        dec_table!("rocm_dec_sunk", "", width, kv_form)
+        dec_table!("rocm_dec_sunk_v2", "", width, kv_form)
     }
 }
 
@@ -257,13 +257,14 @@ impl RaggedMeta {
         }
     }
 
-    /// Buffer arguments `0..10` including optional page table and output.
+    /// Buffer arguments `0..12` including page table, output, and host KV.
     pub(crate) fn buffer_args(&self, step: &Step) -> Vec<Arg> {
         let page_table = step
             .kept_for(self.kept, self.is_index)
             .unwrap_or_else(|| step.read(3));
         let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
-        args.extend([page_table, step.out()]);
+        let (kh, vh) = (Arg::KeptHost(step.reads[1]), Arg::KeptHost(step.reads[2]));
+        args.extend([page_table, step.out(), kh, vh]);
         args
     }
 }
@@ -909,7 +910,7 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
         tree,
         m,
         reads,
-        "cuda_dec_verify_tc_128_fp8",
+        "cuda_dec_verify_tc_v2_128_fp8",
         true,
         Path::VerifyTc,
         None,

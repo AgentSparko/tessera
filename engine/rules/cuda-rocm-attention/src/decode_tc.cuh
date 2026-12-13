@@ -73,16 +73,21 @@ TESSERA_FN void dec_tc_stage_tile(
         u32 kr = base_r + st * 16u;
         u32 tk = t_base + kr;
         bool valid = (tk < k_end);
-        u32 kv_row = 0u;
+        u64 kv_row = 0ull; bool is_host = false;
         if (col16 == 0u && valid) {
-            kv_row = dec_kept_row(
-                slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table);
+            kv_row = dec_kept_row(slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table, is_host);
         }
         kv_row = __shfl_sync(0xffffffffu, kv_row, leader);
+        is_host = __shfl_sync(0xffffffffu, u32(is_host), leader) != 0u;
         u32 sc = (col16 ^ (kr & 7u)) << 4u;
-        u64 off = (u64(kv_row) * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
-        dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
-        dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        u64 off = (kv_row * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
+        if (valid && is_host) {
+            *reinterpret_cast<uint4*>(&sm.k[buf][kr][sc]) = *reinterpret_cast<const uint4*>(a.k_host + off);
+            *reinterpret_cast<uint4*>(&sm.v[buf][kr][sc]) = *reinterpret_cast<const uint4*>(a.v_host + off);
+        } else {
+            dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
+            dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        }
     }
 #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");

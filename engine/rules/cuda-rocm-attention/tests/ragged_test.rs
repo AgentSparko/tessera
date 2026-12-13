@@ -275,22 +275,22 @@ fn decode_selects() {
     for mask in [Back(63), Causal] {
         let k = G::Kept(2, mask, 512, 16, 128, false);
         sel! {
-            ALL, k, M0, 512, [1], None => e("rocm_dec_sunk_128_f32");
-            ALL, k, FP8, 512, [1], None => e("rocm_dec_sunk_128_fp8");
-            CU, k, FP8, 512, [8], None => e("rocm_dec_verify_128_fp8");
-            CU, k, TCM, 512, [8], None => e("cuda_dec_verify_tc_128_fp8");
-            CU, k, M0, 512, [8], None => e("rocm_dec_verify_128_f32");
-            RC, k, FP8, 512, [8], None => e("rocm_dec_grp_128_fp8");
-            RC, k, TCM, 512, [8], None => e("rocm_dec_grp_128_fp8");
-            RC, k, M0, 512, [8], None => e("rocm_dec_grp_128_f32");
-            &[Cu("sm_61", 48)], k, TCM, 512, [8], None => e("rocm_dec_verify_128_fp8");
-            &[Cu("sm_70", 48), Cu("sm_75", 48)], k, TCM, 512, [8], None => e("cuda_dec_verify_tc_128_fp8");
+            ALL, k, M0, 512, [1], None => e("rocm_dec_sunk_v2_128_f32");
+            ALL, k, FP8, 512, [1], None => e("rocm_dec_sunk_v2_128_fp8");
+            CU, k, FP8, 512, [8], None => e("rocm_dec_verify_v2_128_fp8");
+            CU, k, TCM, 512, [8], None => e("cuda_dec_verify_tc_v2_128_fp8");
+            CU, k, M0, 512, [8], None => e("rocm_dec_verify_v2_128_f32");
+            RC, k, FP8, 512, [8], None => e("rocm_dec_grp_v2_128_fp8");
+            RC, k, TCM, 512, [8], None => e("rocm_dec_grp_v2_128_fp8");
+            RC, k, M0, 512, [8], None => e("rocm_dec_grp_v2_128_f32");
+            &[Cu("sm_61", 48)], k, TCM, 512, [8], None => e("rocm_dec_verify_v2_128_fp8");
+            &[Cu("sm_70", 48), Cu("sm_75", 48)], k, TCM, 512, [8], None => e("cuda_dec_verify_tc_v2_128_fp8");
         }
     }
     let k = G::Kept(2, Causal, 64, 16, 128, false);
     sel! {
-        CU, k, EX.kv(FP8_FORM), 64, [2], None => [Uses("rocm_dec_sunk_128_fp8")];
-        CU, k, EX.kv(FP8_FORM), 64, [8], None => [Uses("rocm_dec_verify_128_fp8")];
+        CU, k, EX.kv(FP8_FORM), 64, [2], None => [Uses("rocm_dec_sunk_v2_128_fp8")];
+        CU, k, EX.kv(FP8_FORM), 64, [8], None => [Uses("rocm_dec_verify_v2_128_fp8")];
     }
     // Gated split-K decode fuses gate slice, sigmoid and mul.
     let fused = [
@@ -323,27 +323,27 @@ fn sunk_selects() {
     );
     let e = |rule, entry| [Entry(Rule(rule), entry)];
     sel! {
-        R11, fused, M0, 512, [16, 64, 384], None => [one[0], Entry(Name(ROCM_SUNK), "rocm_flash_sunk_128_f32_rel")];
+        R11, fused, M0, 512, [16, 64, 384], None => [one[0], Entry(Name(ROCM_SUNK), "rocm_flash_sunk_v2_128_f32_rel")];
         R11, s(128, 12, 4, 64, Back(31), 64, false), M0, 128, [36], None => one;
         R11, s(64, 8, 2, 128, Causal, 0, false), M0, 64, [20], None => one;
         R11, s(256, 24, 2, 256, Causal, 0, false), M0, 256, [64], None => one;
-        R11, g128, FP8, 256, [128], None => e(ROCM_SUNK, "rocm_flash_sunk_128_fp8");
+        R11, g128, FP8, 256, [128], None => e(ROCM_SUNK, "rocm_flash_sunk_v2_128_fp8");
         R11, fused, M0, 512, [4], None => [Lacks(Name(ROCM_SUNK))];
-        s120, g128, EX.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_f32");
-        s120, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_bf16");
-        s120, g128, EX.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_fp8");
-        s120, g128, EX.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_nvfp4");
-        s80, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_bf16");
-        s120, g256, BF.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_f32");
-        s120, g256, BF.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_bf16");
-        s120, g256, BF.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_fp8");
-        s120, g256, BF.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_nvfp4");
-        s80, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
-        s89, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
-        s90, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
+        s120, g128, EX.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_f32");
+        s120, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_bf16");
+        s120, g128, EX.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_fp8");
+        s120, g128, EX.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_nvfp4");
+        s80, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_bf16");
+        s120, g256, BF.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_f32");
+        s120, g256, BF.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_bf16");
+        s120, g256, BF.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_fp8");
+        s120, g256, BF.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_nvfp4");
+        s80, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_v2_256_fp8_bf16");
+        s89, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_v2_256_fp8_bf16");
+        s90, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_v2_256_fp8_bf16");
         // sm_61 lacks FP16 MMA tiles while sm_70 and sm_75 select.
         &[Cu("sm_61", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => [Lacks(Rule(FLASH))];
-        &[Cu("sm_70", 96), Cu("sm_75", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_bf16");
+        &[Cu("sm_70", 96), Cu("sm_75", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_bf16");
     }
     // D=256 CUDA falls back under Compute::Exact.
     for form in [F32_FORM, BF16_FORM, FP8_FORM] {
@@ -358,7 +358,7 @@ fn slot_selects() {
     let long = G::Kept(64, Causal, 65_536, 64, 128, false);
     sel! {
         // Single-row slots keep Path::Single past 4096 keys.
-        IG, g, M0, 4096, [8], Some(8) => [Entry(Rule(DEC), "rocm_dec_sunk_128_f32")];
+        IG, g, M0, 4096, [8], Some(8) => [Entry(Rule(DEC), "rocm_dec_sunk_v2_128_f32")];
         IG, g, M0, 8192, [64], Some(64) => [Splits(DEC, 8)];
         IG, g, M0, 8192, [64], Some(32) => flash;
         IG, g, M0.knobs(&["cuda_decode_sunk:slot_rows=2"]), 8192, [64], Some(32) => dec;
@@ -652,7 +652,7 @@ fn cuda_verify_tc_parity() {
         ..TCM
     };
     let f = |at| Feed(1.5, 4.0, false, true, at);
-    let (tol, tc) = ((0.999, 2e-2), [Uses("cuda_dec_verify_tc_128_fp8")]);
+    let (tol, tc) = ((0.999, 2e-2), [Uses("cuda_dec_verify_tc_v2_128_fp8")]);
     let fp16 = Some(Platform::fp16_tile as _);
     let t = par! {
         c(128, Causal, 1024, true), w, 128, 8, 12, f(Run), tol, fp16 => tc;

@@ -16,8 +16,8 @@ use tessera_lower::form::{
     BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored, NVFP4_FORM,
     NVFP4_G16_FORM,
 };
-use tessera_lower::{Device, Limits, Pins, Source, lower};
-use tessera_run::open;
+use tessera_lower::{Arg, Device, Limits, Pins, kept, lower};
+use tessera_run::{open, overrides};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -49,8 +49,7 @@ fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> 
 }
 
 fn check_out(got: &[f32], want: &[f32], tol: f32, tag: &str) {
-    let cos = cosine_f32(got, want);
-    let diff = max_abs_diff(got, want);
+    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
     assert!(
         cos > 0.999 && diff < tol,
         "{tag}: cos={cos:.6} diff={diff:.4e} (tol={tol})"
@@ -58,8 +57,10 @@ fn check_out(got: &[f32], want: &[f32], tol: f32, tag: &str) {
 }
 
 fn port(role: Role, shape: impl Into<Shape>, dtype: DType) -> Port {
-    let ty = TensorType::new(shape, dtype);
-    Port { role, ty }
+    Port {
+        role,
+        ty: TensorType::new(shape, dtype),
+    }
 }
 
 fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) -> Graph {
@@ -133,16 +134,11 @@ fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) 
     m.finish([(Role::Logits, &out)])
 }
 
-fn find_listed_entry(plan: &tessera_lower::Plan) -> &str {
-    let step = plan
-        .steps
+fn listed(plan: &tessera_lower::Plan) -> &tessera_lower::Step {
+    plan.steps
         .iter()
         .find(|s| s.rule == "listed_gqa_rocm")
-        .expect("missing listed_gqa_rocm");
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("listed_gqa_rocm not a fixed source");
-    };
-    entry
+        .unwrap()
 }
 
 #[test]
@@ -150,6 +146,7 @@ fn rocm_listed_selection() {
     let plat = rdna35_plat();
     let plain = build_listed_graph(2, 256, 96, None);
     let qsa = build_listed_graph(2, 160, 0, Some(32));
+    let low = |g: &Graph, d: &Device| lower(g, 0, &[(Context, 160), (Rows, 24)], d).unwrap();
     for (kv_form, suffix) in [
         (F32_FORM, "f32"),
         (BF16_FORM, "bf16"),
@@ -157,29 +154,39 @@ fn rocm_listed_selection() {
         (INT4_FORM, "int4"),
         (NVFP4_FORM, "nvfp4"),
     ] {
-        let dev = Device::default()
+        let mut dev = Device::default()
             .on(plat.clone())
             .pinned(Pins::default().kept(kv_form));
-        let p_plain = lower(&plain, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
-        assert_eq!(
-            find_listed_entry(&p_plain),
-            format!("rocm_listed_gqa_256_{suffix}")
-        );
-        let p_grp = lower(&qsa, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
-        assert_eq!(
-            find_listed_entry(&p_grp),
-            format!("rocm_listed_grp_256_{suffix}")
-        );
-        let mut dev_off = dev;
+        let gqa_e = format!("rocm_listed_gqa_v2_256_{suffix}");
+        let grp_e = format!("rocm_listed_grp_v2_256_{suffix}");
+        assert_eq!(&*listed(&low(&plain, &dev)).kernel.entry(), gqa_e);
+        assert_eq!(&*listed(&low(&qsa, &dev)).kernel.entry(), grp_e);
+        let mut dev_off = dev.clone();
         dev_off
             .knobs
             .parse("listed_gqa_rocm:grp_max_ratio=0")
             .unwrap();
-        let p_off = lower(&qsa, 0, &[(Context, 160), (Rows, 24)], &dev_off).unwrap();
-        assert_eq!(
-            find_listed_entry(&p_off),
-            format!("rocm_listed_gqa_256_{suffix}")
-        );
+        assert_eq!(&*listed(&low(&qsa, &dev_off)).kernel.entry(), gqa_e);
+        if suffix == "fp8" {
+            let ro = Backend::Rocm;
+            dev.kept = &kept::PAGED16;
+            let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("list-ov");
+            let _ = std::fs::create_dir_all(&dir);
+            let ov = overrides::Overrides::<()>::new(dir.clone(), ro);
+            for (g, want, picks) in [(&plain, &gqa_e, 96), (&qsa, &grp_e, 35)] {
+                let p = low(g, &dev);
+                let st = listed(&p);
+                let a = &st.launches()[0].args;
+                let (k, v) = (Arg::KeptHost(st.reads[1]), Arg::KeptHost(st.reads[2]));
+                assert_eq!(
+                    (&*st.kernel.entry(), &a[9..12], a[22].u32(), a[26].u32()),
+                    (&**want, &[st.out(), k, v][..], Some(2), Some(picks))
+                );
+                std::fs::write(ov.path(&want.replace("_v2_", "_")), "// old\n").unwrap();
+                assert!(ov.scan(want, false, || overrides::text(st, ro)).is_none());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -222,7 +229,8 @@ fn rocm_listed_parity() {
             .on(live.clone())
             .pinned(Pins::default().kept(kv_form));
         let plan = lower(&g, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
-        assert!(find_listed_entry(&plan).starts_with("rocm_listed_gqa_256_"));
+        let e = listed(&plan).kernel.entry();
+        assert!(e.starts_with("rocm_listed_gqa_v2_256_"));
         let mut runner = open(plan, &settings).unwrap();
         let mut store = Store::default();
         for step in 0..5usize {
@@ -268,7 +276,8 @@ fn rocm_listed_grp_parity() {
             .pinned(Pins::default().kept(kv_form));
         for interleaved in [false, true] {
             let plan = lower(&g, 0, &[(Context, 160), (Rows, 20)], &dev).unwrap();
-            assert!(find_listed_entry(&plan).starts_with("rocm_listed_grp_256_"));
+            let e = listed(&plan).kernel.entry();
+            assert!(e.starts_with("rocm_listed_grp_v2_256_"));
             let mut runner = open(plan, &settings).unwrap();
             runner.load(0, kn_t.view()).unwrap();
             let mut store = Store::default();
