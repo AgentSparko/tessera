@@ -1,0 +1,20 @@
+{
+  "time_in": "time_text_embed.timestep_embedder.linear_1",
+  "time_out": "time_text_embed.timestep_embedder.linear_2",
+  "modulation": "modulation.1",
+  "image_in": "img_in",
+  "text_norm": "txt_in.text_norm",
+  "text_in": "txt_in.in_layer",
+  "text_out": "txt_in.out_layer",
+  "out_mod": "norm_out.linear",
+  "out": "proj_out",
+  "layers.*.q": "transformer_blocks.*.attn.to_q",
+  "layers.*.k": "transformer_blocks.*.attn.to_k",
+  "layers.*.v": "transformer_blocks.*.attn.to_v",
+  "layers.*.q_norm": "transformer_blocks.*.attn.norm_q",
+  "layers.*.k_norm": "transformer_blocks.*.attn.norm_k",
+  "layers.*.out": "transformer_blocks.*.attn.to_out.0",
+  "layers.*.up": "transformer_blocks.*.img_mlp.proj",
+  "layers.*.gate": "transformer_blocks.*.img_mlp.gate_layer",
+  "layers.*.down": "transformer_blocks.*.img_mlp.out"
+}
