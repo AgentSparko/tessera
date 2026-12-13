@@ -165,9 +165,15 @@ fn rg_source(k: &RocmRouteGemv) -> Source {
 }
 
 fn rg_shape(k: &RocmRouteGemv) -> Shape {
+    let swi_base = k.width + usize::from(k.has_scale);
     let swi_g = k.swi_n.min(k.max_groups);
+    let across = if k.rows > 1 {
+        swi_base.div_ceil(2).max(swi_g)
+    } else {
+        swi_base + swi_g
+    };
     Shape::Grid {
-        across: k.width + usize::from(k.has_scale) + swi_g,
+        across,
         down: 1,
         threads: k.tune.warps() * 32,
     }

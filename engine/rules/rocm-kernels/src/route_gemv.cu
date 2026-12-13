@@ -320,6 +320,35 @@ TESSERA_FN void rg_body_1(
     }
 }
 
+template <bool X_BF16, bool FULL_R>
+TESSERA_FN void rg_accum_pair(
+    const void* __restrict__ xp, const u16* __restrict__ wr0, const u16* __restrict__ wr1,
+    bool has1, u32 rows, u32 k_dim, u32 tid, float (&acc0)[RG_MAX_ROWS],
+    float (&acc1)[RG_MAX_ROWS]) {
+#pragma unroll
+    for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+    }
+    for (u32 i = tid << 3u; i < k_dim; i += RG_STEP) {
+        uint4 h0 = *reinterpret_cast<const uint4*>(wr0 + i);
+        uint4 h1 = has1 ? *reinterpret_cast<const uint4*>(wr1 + i) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
+            if (!FULL_R && r >= rows) break;
+            const void* xr = X_BF16
+                ? static_cast<const void*>(static_cast<const u16*>(xp) + u64(r) * u64(k_dim))
+                : static_cast<const void*>(static_cast<const float*>(xp) + u64(r) * u64(k_dim));
+            float4 x0 = rg_load_x4(xr, i, X_BF16);
+            float4 x1 = rg_load_x4(xr, i + 4u, X_BF16);
+            acc0[r] = rg_dot4(acc0[r], h0.x, h0.y, x0);
+            acc0[r] = rg_dot4(acc0[r], h0.z, h0.w, x1);
+            acc1[r] = rg_dot4(acc1[r], h1.x, h1.y, x0);
+            acc1[r] = rg_dot4(acc1[r], h1.z, h1.w, x1);
+        }
+    }
+}
+
 template <bool X_BF16>
 TESSERA_FN void rg_body_m(
     const void* __restrict__ xp, const u16* __restrict__ w_router, const u8* __restrict__ bias,
@@ -332,48 +361,65 @@ TESSERA_FN void rg_body_m(
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 bid = blockIdx.x, gdim = gridDim.x;
     u32 swi_base = width + ((flags & 512u) != 0u ? 1u : 0u);
+    u32 router_g = (swi_base + 1u) >> 1u;
     bool scale_bf16 = (flags & 1024u) != 0u;
     bool scale_sig = (flags & 2048u) != 0u;
     bool swi_bf16 = (flags & 4096u) != 0u;
 
     u32 done_r = 0u;
-    for (u32 row = bid; row < swi_base; row += gdim) {
-        bool is_scale = (row == width);
-        const u16* wr = is_scale ? w_scale : (w_router + u64(row) * u64(k_dim));
-        float acc[RG_MAX_ROWS];
-#pragma unroll
-        for (u32 r = 0u; r < RG_MAX_ROWS; r++) acc[r] = 0.0f;
-        for (u32 i = tid << 3u; i < k_dim; i += RG_STEP) {
-            uint4 h = *reinterpret_cast<const uint4*>(wr + i);
-#pragma unroll
-            for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-                if (r >= rows) break;
-                const void* xr = X_BF16
-                    ? static_cast<const void*>(static_cast<const u16*>(xp) + u64(r) * u64(k_dim))
-                    : static_cast<const void*>(static_cast<const float*>(xp) + u64(r) * u64(k_dim));
-                acc[r] = rg_dot4(acc[r], h.x, h.y, rg_load_x4(xr, i, X_BF16));
-                acc[r] = rg_dot4(acc[r], h.z, h.w, rg_load_x4(xr, i + 4u, X_BF16));
-            }
+    for (u32 pair = bid; pair < router_g; pair += gdim) {
+        u32 r0 = pair << 1u;
+        u32 r1 = r0 + 1u;
+        bool has1 = (r1 < swi_base);
+        bool is_scale0 = (r0 == width);
+        bool is_scale1 = has1 && (r1 == width);
+        const u16* wr0 = is_scale0 ? w_scale : (w_router + u64(r0) * u64(k_dim));
+        const u16* wr1 = is_scale1 ? w_scale : (has1 ? (w_router + u64(r1) * u64(k_dim)) : wr0);
+        float acc0[RG_MAX_ROWS], acc1[RG_MAX_ROWS];
+        if (rows == RG_MAX_ROWS) {
+            rg_accum_pair<X_BF16, true>(xp, wr0, wr1, has1, RG_MAX_ROWS, k_dim, tid, acc0, acc1);
+        } else {
+            rg_accum_pair<X_BF16, false>(xp, wr0, wr1, has1, rows, k_dim, tid, acc0, acc1);
         }
 #pragma unroll
         for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
             if (r >= rows) break;
-            float ws = prim::wave_sum_f32(acc[r]);
-            if (lane == 0u) part[warp * RG_MAX_ROWS + r] = ws;
+            float w0 = prim::wave_sum_f32(acc0[r]);
+            if (lane == 0u) part[warp * RG_MAX_ROWS + r] = w0;
+            if (has1) {
+                float w1 = prim::wave_sum_f32(acc1[r]);
+                if (lane == 0u) part[(RG_WARPS + warp) * RG_MAX_ROWS + r] = w1;
+            }
         }
         prim::block_sync();
         if (tid < rows) {
-            float v = 0.0f;
+            float v0 = 0.0f;
 #pragma unroll
-            for (u32 wi = 0u; wi < RG_WARPS; wi++) v += part[wi * RG_MAX_ROWS + tid];
-            if (is_scale) {
-                float sv = scale_sig ? (1.0f / (1.0f + expf(-v))) : v;
+            for (u32 wi = 0u; wi < RG_WARPS; wi++) v0 += part[wi * RG_MAX_ROWS + tid];
+            if (is_scale0) {
+                float sv = scale_sig ? (1.0f / (1.0f + expf(-v0))) : v0;
                 rg_store_f(out_scale, tid, sv, scale_bf16);
             } else {
-                scratch[u64(tid) * u64(width) + row] = v;
+                scratch[u64(tid) * u64(width) + r0] = v0;
+            }
+            if (has1) {
+                float v1 = 0.0f;
+#pragma unroll
+                for (u32 wi = 0u; wi < RG_WARPS; wi++) {
+                    v1 += part[(RG_WARPS + wi) * RG_MAX_ROWS + tid];
+                }
+                if (is_scale1) {
+                    float sv = scale_sig ? (1.0f / (1.0f + expf(-v1))) : v1;
+                    rg_store_f(out_scale, tid, sv, scale_bf16);
+                } else {
+                    scratch[u64(tid) * u64(width) + r1] = v1;
+                }
             }
         }
-        if (tid == 0u && !is_scale) done_r++;
+        if (tid == 0u) {
+            if (!is_scale0) done_r++;
+            if (has1 && !is_scale1) done_r++;
+        }
         prim::block_sync();
     }
     if (tid == 0u) {
@@ -398,27 +444,10 @@ TESSERA_FN void rg_body_m(
         const u16* wrg = w_gate + u64(col) * u64(k_dim);
         const u16* wru = w_up + u64(col) * u64(k_dim);
         float ag[RG_MAX_ROWS], au[RG_MAX_ROWS];
-#pragma unroll
-        for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-            ag[r] = 0.0f;
-            au[r] = 0.0f;
-        }
-        for (u32 i = tid << 3u; i < k_dim; i += RG_STEP) {
-            uint4 hg = *reinterpret_cast<const uint4*>(wrg + i);
-            uint4 hu = *reinterpret_cast<const uint4*>(wru + i);
-#pragma unroll
-            for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-                if (r >= rows) break;
-                const void* xr = X_BF16
-                    ? static_cast<const void*>(static_cast<const u16*>(xp) + u64(r) * u64(k_dim))
-                    : static_cast<const void*>(static_cast<const float*>(xp) + u64(r) * u64(k_dim));
-                float4 x0 = rg_load_x4(xr, i, X_BF16);
-                float4 x1 = rg_load_x4(xr, i + 4u, X_BF16);
-                ag[r] = rg_dot4(ag[r], hg.x, hg.y, x0);
-                ag[r] = rg_dot4(ag[r], hg.z, hg.w, x1);
-                au[r] = rg_dot4(au[r], hu.x, hu.y, x0);
-                au[r] = rg_dot4(au[r], hu.z, hu.w, x1);
-            }
+        if (rows == RG_MAX_ROWS) {
+            rg_accum_pair<X_BF16, true>(xp, wrg, wru, true, RG_MAX_ROWS, k_dim, tid, ag, au);
+        } else {
+            rg_accum_pair<X_BF16, false>(xp, wrg, wru, true, rows, k_dim, tid, ag, au);
         }
 #pragma unroll
         for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
