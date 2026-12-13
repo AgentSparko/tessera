@@ -570,5 +570,18 @@ fn check_sparse_ranges() {
     let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
     srv.join().unwrap();
 
+    // Exclusive dir lock serializes concurrent threads.
+    let active = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let _g = crate::hub::lock_dir(&dir).unwrap().unwrap();
+                assert_eq!(active.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                assert_eq!(active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst), 1);
+            });
+        }
+    });
+
     std::fs::remove_dir_all(dir).unwrap();
 }

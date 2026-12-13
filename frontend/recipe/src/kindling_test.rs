@@ -72,4 +72,13 @@ fn picks_recipes() {
         let got = res.map_or_else(|e| e.to_string(), |e| e.path.clone());
         assert!(got.contains(want), "{spec} on {b}: {got}");
     }
+    let p = std::path::Path::new("/r/recipe.toml");
+    let w = "[weights]\nhf=\"a/b@0123456789abcdef0123456789abcdef01234567\"\n";
+    let ok = crate::Recipe::parse(&format!("name=\"k\"\n{w}"), p).unwrap();
+    assert!(crate::kindling::check_standalone(&ok, "k").is_ok());
+    for pair in "script=\"r.js\"^|module=\"m.wasm\"^|^[profile.p]\nscript=\"r.js\"|^[profile.p.weights]\npath=\"w\"|^[serve]\nhost=\"0.0.0.0\"|^[profile.p.serve]\ntune=true".split('|') {
+        let (top, tail) = pair.split_once('^').unwrap();
+        let r = crate::Recipe::parse(&format!("name=\"k\"\n{top}\n{w}{tail}\n"), p).unwrap();
+        assert!(crate::kindling::check_standalone(&r, "k").is_err(), "{pair}");
+    }
 }

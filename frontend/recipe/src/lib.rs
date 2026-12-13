@@ -135,18 +135,33 @@ pub struct Recipe {
     /// Whether `[lower.pins]` names `kept`.
     #[serde(skip)]
     pub(crate) names_kept: bool,
+    /// Whether this recipe came from a remote source.
+    #[serde(skip)]
+    pub(crate) remote: bool,
 }
 
 impl Recipe {
     /// Reads `source`, cloned into `cache` when remote.
     pub fn open(source: &str, cache: Option<&Path>) -> Result<Self, Error> {
-        let dir = Source::parse(source)?.resolve(cache)?;
-        Self::read(&dir)
+        let parsed = Source::parse(source)?;
+        let remote = matches!(parsed, Source::Git { .. });
+        let dir = parsed.resolve(cache)?;
+        let mut recipe = Self::read(&dir)?;
+        recipe.remote = remote;
+        if remote {
+            check_remote(&recipe, source)?;
+        }
+        Ok(recipe)
     }
 
-    /// Reads `recipe.toml` in `dir`.
+    /// Reads `recipe.toml` in `dir`, or a `.toml` file.
     pub fn read(dir: &Path) -> Result<Self, Error> {
-        let path = dir.join("recipe.toml");
+        let is_file = dir.is_file()
+            || (!dir.exists() && dir.extension().and_then(|e| e.to_str()) == Some("toml"));
+        let path = match is_file {
+            true => dir.to_path_buf(),
+            false => dir.join("recipe.toml"),
+        };
         let text = std::fs::read_to_string(&path).map_err(io(&path))?;
         Self::parse(&text, &path)
     }
@@ -159,7 +174,8 @@ impl Recipe {
         let pins = table.get("lower").and_then(|l| l.get("pins"));
         recipe.names_kept = pins.is_some_and(|p| p.get("kept").is_some());
         check_draft_lower(recipe.draft.as_ref().and_then(|d| d.lower.as_ref()))?;
-        recipe.dir = path.parent().unwrap_or(path).to_path_buf();
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        recipe.dir = parent.unwrap_or_else(|| Path::new(".")).to_path_buf();
         Ok(recipe)
     }
 
@@ -193,6 +209,12 @@ impl Recipe {
             return Ok(None);
         };
         let file = match path.join("Cargo.toml").is_file() {
+            true if self.remote => {
+                return Err(Error::Source(
+                    self.name.clone(),
+                    "remote recipe cannot build a crate: clone and pass a local folder",
+                ));
+            }
             true => build::module(&path, cache.ok_or(Error::NoCache)?)?,
             false => path,
         };
@@ -357,6 +379,27 @@ pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Resul
                 "[draft.lower] cannot set `{spot}`: put spec:* knobs in [lower]"
             )));
         }
+    }
+    Ok(())
+}
+
+const REMOTE_DENY: &[&str] = &["trust_chat_template", "tune", "host", "script"];
+const UNSAFE_SERVE: &str = "remote recipe cannot set trust_chat_template, tune, host, or script";
+
+/// Rejects scripts and unsafe `[serve]` flags in remote recipes.
+pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
+    let denied = |table: &toml::Table| {
+        for key in table.keys() {
+            let norm = key.replace('-', "_");
+            if REMOTE_DENY.contains(&norm.as_str()) {
+                return true;
+            }
+        }
+        false
+    };
+    let has_script = recipe.script.is_some() || recipe.profile.values().any(|p| p.script.is_some());
+    if has_script || denied(&recipe.serve) || recipe.profile.values().any(|p| denied(&p.serve)) {
+        return Err(Error::Source(source.into(), UNSAFE_SERVE));
     }
     Ok(())
 }

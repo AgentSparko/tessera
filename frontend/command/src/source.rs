@@ -221,10 +221,10 @@ pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
         return Ok(Origin::Hub(spec?));
     }
     let origin = recipe_origin(value.to_string());
-    if matches!(origin, Origin::Recipe(_))
-        && !value.starts_with("git+")
-        && !Path::new(value).join("recipe.toml").is_file()
-    {
+    let path = Path::new(value);
+    let is_recipe = path.join("recipe.toml").is_file()
+        || (path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml"));
+    if matches!(origin, Origin::Recipe(_)) && !value.starts_with("git+") && !is_recipe {
         return Ok(Origin::Model(value.to_string()));
     }
     Ok(origin)

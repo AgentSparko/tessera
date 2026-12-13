@@ -387,6 +387,26 @@ pub(crate) fn choose<'a>(
     want
 }
 
+/// Holds an exclusive lock on `dir/.lock`.
+pub(crate) fn lock_dir(dir: &Path) -> Result<Option<std::fs::File>, Error> {
+    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    let path = dir.join(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(io(&path))?;
+    match file.lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("tesserax: lock {}: {e}", path.display());
+            Ok(None)
+        }
+        Err(e) => Err(io(&path)(e)),
+    }
+}
+
 /// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot(
@@ -450,8 +470,11 @@ pub(crate) fn snapshot(
     if have(&dir) {
         return Ok(dir);
     }
+    let _lock = lock_dir(&dir)?;
+    if have(&dir) {
+        return Ok(dir);
+    }
     let info = lookup(repo, commit, token)?;
-    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let mut sizes = BTreeMap::new();
     let mut names = Vec::new();
     for sibling in info.siblings {

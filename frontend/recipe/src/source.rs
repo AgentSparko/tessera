@@ -39,7 +39,12 @@ impl Source {
         match self {
             Source::Dir(dir) => Ok(dir.clone()),
             Source::Git { url, commit } => {
-                let dir = cache.ok_or(Error::NoCache)?.join("git").join(commit);
+                let root = cache.ok_or(Error::NoCache)?.join("git");
+                let dir = root.join(commit);
+                if dir.exists() {
+                    return Ok(dir);
+                }
+                let _lock = crate::hub::lock_dir(&root)?;
                 if !dir.exists() {
                     clone(url, commit, &dir)?;
                 }
