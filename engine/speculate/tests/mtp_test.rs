@@ -406,24 +406,5 @@ fn qwen4_mtp_packs_reuse() {
 /// `spec:draft_mode=1` bypasses MTP drafting on solo and batched paths.
 #[test]
 fn mtp_draft_mode_off() {
-    let (tg, mg, tw, mw) = qwen4_pair(48, (71, 73));
-    let open_t = || ple_target(&tg, &tw, 48);
-    let prompts = [(vec![1, 3, 5, 2, 7, 4, 6, 8], 5)];
-    let want = greedy_answers(&mut open_t(), &prompts);
-    let off = |_: &str, n: &str| {
-        (n == "draft_mode")
-            .then_some(1)
-            .or((n == "suffix_min").then_some(0))
-    };
-    let (mut t, mut d) = (open_t(), open_mtp(&mg, &mw, 48, &host_settings()));
-    let mut sp = MtpSpeculate::new(&mut t, &mut d, 2)
-        .unwrap()
-        .with_knobs(off);
-    let (ev, stats) = spec_events(|e| sp.generate(req(&prompts[0].0, 5), e));
-    assert_eq!((collect_ids(&ev), stats.drafted), (want[0].clone(), 0));
-    let (mut t, mut d) = (open_t(), open_mtp(&mg, &mw, 48, &host_settings()));
-    let mut batch = BatchMtp::new(&mut t, &mut d, 2).unwrap().with_knobs(off);
-    let got = run_all(&mut batch, asks(&prompts));
-    let d_n = tessera_speculate::SpecStats::from_events(&got[0]).drafted;
-    assert_eq!((ids_of(&got), d_n), (want, 0));
+    tessera_speculate_cases::testing::guided::mtp_draft_off();
 }

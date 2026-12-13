@@ -250,24 +250,32 @@ impl BatchMtp<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        if self.core.draft_off {
-            return Ok(());
-        }
         let (n, end, slot) = (seq.request.tokens.len(), pos0 + len, seq.slot);
-        let shifted = &seq.request.tokens[pos0 + 1..end + 1];
-        let tgt = &mut *self.core.target;
-        self.draft.drafter.run_taps(
-            tgt,
-            (slot, pos0 as u32),
-            shifted,
-            taps.as_in(),
-            Wants::NONE,
-            true,
-        )?;
-        (seq.d.mtp_valid, seq.pos) = (end, end);
+        if !self.core.draft_off {
+            let shifted = &seq.request.tokens[pos0 + 1..end + 1];
+            let tgt = &mut *self.core.target;
+            self.draft.drafter.run_taps(
+                tgt,
+                (slot, pos0 as u32),
+                shifted,
+                taps.as_in(),
+                Wants::NONE,
+                true,
+            )?;
+            if seq.d.mtp_valid >= pos0 {
+                seq.d.mtp_valid = end;
+            }
+        }
+        seq.pos = end;
         let (exact, wait) = (self.exact(), !self.core.waiting.is_empty());
         let cuts = &mut self.draft.coalesce_cuts[slot as usize];
-        (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)
+        if let Err(e) =
+            (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)
+        {
+            self.retire_slot(slot, Vec::new(), 0);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub(crate) fn retire_slot(
@@ -590,6 +598,7 @@ impl BatchMtp<'_> {
         resume: ResumeState,
         sink: Option<Sink>,
         d_tail: Vec<f32>,
+        mtp_valid: usize,
     ) {
         let draft_vocab = DraftVocabState::new(&resume.history, self.core.target.draft_vocab_cap());
         let suffix = resume.suffix;
@@ -618,7 +627,7 @@ impl BatchMtp<'_> {
         let d = MtpSlot {
             mode,
             d_tail,
-            mtp_valid: resume.start,
+            mtp_valid,
             draft_lps: Vec::new(),
             draft_vocab,
         };
@@ -668,7 +677,8 @@ impl BatchMtp<'_> {
             let skip =
                 self.adopt_paused(slot, p.visual, &tokens, adopt, (reuse_req, p.resume.start))?;
             if skip >= p.resume.start {
-                self.finish_resumed(slot, p.resume, p.sink, Vec::new());
+                let start = p.resume.start;
+                self.finish_resumed(slot, p.resume, p.sink, Vec::new(), start);
             } else {
                 let s = PrefillSeq::fresh(
                     slot,
@@ -715,7 +725,7 @@ impl BatchMtp<'_> {
         let PrefillPhase::Resumed(resume) = seq.d.phase else {
             panic!("prefill is not resumed");
         };
-        self.finish_resumed(seq.slot, *resume, seq.sink, seq.d.d_buf);
+        self.finish_resumed(seq.slot, *resume, seq.sink, seq.d.d_buf, seq.d.mtp_valid);
     }
 
     pub(super) fn prefill_resumed_step(&mut self, mut seq: PrefillSeq) -> Result<(), Error> {
@@ -752,7 +762,10 @@ impl BatchMtp<'_> {
         if let Some(widths) = dual_widths {
             self.prefill_tail(&mut seq.d.d_buf, &taps, len)?;
             self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, &shifted, &taps, 0, widths)?;
-        } else {
+            if seq.d.mtp_valid >= pos0 {
+                seq.d.mtp_valid = pos0 + len;
+            }
+        } else if !self.core.draft_off {
             let tgt = &mut *self.core.target;
             self.draft.drafter.run_taps(
                 tgt,
@@ -762,8 +775,11 @@ impl BatchMtp<'_> {
                 Wants::NONE,
                 true,
             )?;
+            if seq.d.mtp_valid >= pos0 {
+                seq.d.mtp_valid = pos0 + len;
+            }
         }
-        (seq.pos, seq.d.mtp_valid) = (pos0 + len, pos0 + len);
+        seq.pos = pos0 + len;
         if seq.pos >= n {
             self.end_resumed(seq);
         } else {

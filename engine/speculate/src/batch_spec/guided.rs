@@ -259,12 +259,15 @@ impl BatchMtp<'_> {
             return Ok(());
         }
         let exact = self.exact();
-        (self.draft.snaps).save(exact, self.core.target, slot, (n, n))?;
+        if let Err(e) = (self.draft.snaps).save(exact, self.core.target, slot, (n, n)) {
+            self.retire_slot(slot, Vec::new(), 0);
+            return Err(e);
+        }
         let can_spec = (act.seq.guided.as_ref())
             .is_none_or(|g| g.can_speculate(self.core.target, !act.seq.request.fast_greedy()));
         if can_spec {
             self.draft_prefill_final(&mut act, pos0, n, shifted, taps)?;
-        } else {
+        } else if !self.core.draft_off {
             let tgt = &mut *self.core.target;
             self.draft.drafter.run_taps(
                 tgt,
@@ -274,7 +277,9 @@ impl BatchMtp<'_> {
                 Wants::NONE,
                 true,
             )?;
-            act.d.mtp_valid = n;
+            if act.d.mtp_valid >= pos0 {
+                act.d.mtp_valid = n;
+            }
         }
         self.active.push(act);
         Ok(())
@@ -330,21 +335,23 @@ impl BatchMtp<'_> {
                         let Slot { seq, d, .. } = &mut self.active[i];
                         let start = seq.start;
                         let chunk = seq.guided.as_mut().expect("long queue").drain_front(take_n);
-                        let tgt = &mut *self.core.target;
-                        self.draft.drafter.run_taps(
-                            tgt,
-                            (slot, start as u32),
-                            &chunk,
-                            taps.as_in(),
-                            Wants::NONE,
-                            true,
-                        )?;
+                        if !self.core.draft_off {
+                            let tgt = &mut *self.core.target;
+                            self.draft.drafter.run_taps(
+                                tgt,
+                                (slot, start as u32),
+                                &chunk,
+                                taps.as_in(),
+                                Wants::NONE,
+                                true,
+                            )?;
+                            if d.mtp_valid >= start {
+                                d.mtp_valid = start + take_n;
+                            }
+                        }
                         (seq.start, seq.anchor) = (start + take_n, chunk[take_n - 1]);
                         seq.history.extend_from_slice(&chunk);
                         d.draft_vocab.observe(&chunk);
-                        if d.mtp_valid >= start {
-                            d.mtp_valid = seq.start;
-                        }
                         let end = seq.start;
                         (self.draft.snaps).save(
                             self.exact(),
