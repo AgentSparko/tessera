@@ -1,5 +1,6 @@
 //! Runs a body on the host, each group in lockstep.
 
+mod conv;
 mod ops;
 
 use crate::lockstep::{Slabs, bf16_pair, leaders, round_e4m3, round_f16, to_e2m1, to_e4m3, to_f16};

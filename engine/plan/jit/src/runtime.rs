@@ -216,6 +216,301 @@ tiles! {
     dots_fp8 = &Fp8;
 }
 
+unsafe fn unpack_six<'a>(
+    a: &[usize],
+    ends: [usize; 6],
+) -> Option<tessera_host::conv::NearBufs<'a>> {
+    let out = a[0] as *mut u8;
+    let (Some(_), Some(x), Some(ids), Some(w), Some(bias), Some(resid)) = (
+        unsafe { within(out, a[1], ends[0]) },
+        unsafe { within(a[3] as *const u8, a[4], ends[1]) },
+        unsafe { within(a[6] as *const u8, a[7], ends[2]) },
+        unsafe { within(a[9] as *const u8, a[10], ends[3]) },
+        unsafe { within(a[12] as *const u8, a[13], ends[4]) },
+        unsafe { within(a[15] as *const u8, a[16], ends[5]) },
+    ) else {
+        return None;
+    };
+    // SAFETY: checked above.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, a[1]) };
+    Some(tessera_host::conv::NearBufs {
+        out,
+        out_skip: a[2],
+        x,
+        x_skip: a[5],
+        ids,
+        ids_skip: a[8],
+        w,
+        w_skip: a[11],
+        bias,
+        bias_skip: a[14],
+        resid,
+        resid_skip: a[17],
+    })
+}
+
+unsafe fn run_near(form: &'static dyn Load, args: *const usize) {
+    // SAFETY: JIT passes 26 stack-packed usize slots.
+    let a = unsafe { std::slice::from_raw_parts(args, 26) };
+    let (col_cols, n, row0, rows) = (a[18], a[19], a[20], a[21]);
+    let (pixels, in_pixels, cin, taps_flags) = (a[22], a[23], a[24], a[25]);
+    let (col, cols) = (col_cols >> 6, (col_cols & 63).min(lockstep::BLOCK));
+    let (taps, flags) = (taps_flags >> 5, (taps_flags & 31) as u32);
+    let k = if taps > 0 { taps * cin } else { cin };
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let ends = [
+        (a[2] + (row0 + rows - 1) * n + col + cols) * 4,
+        if taps == 0 {
+            (a[5] + (row0 + rows) * k) * 4
+        } else {
+            let batches = (row0 + rows - 1) / pixels + 1;
+            (a[5] + batches * in_pixels * cin) * 4
+        },
+        if taps > 0 {
+            (a[8] + pixels * taps) * 4
+        } else {
+            0
+        },
+        form.bytes(a[11] + (col + cols) * k),
+        if (flags & 1) != 0 {
+            (a[14] + col + cols) * 4
+        } else {
+            0
+        },
+        if (flags & 4) != 0 {
+            (a[17] + (row0 + rows - 1) * n + col + cols) * 4
+        } else {
+            0
+        },
+    ];
+    let Some(bufs) = (unsafe { unpack_six(a, ends) }) else {
+        return;
+    };
+    let arg = tessera_host::conv::NearArgs {
+        col,
+        n,
+        row0,
+        rows,
+        cols,
+        pixels,
+        in_pixels,
+        cin,
+        taps,
+        flags,
+    };
+    tessera_host::conv::near_dots_form(form, bufs, &arg);
+}
+
+unsafe fn run_dwconv(form: &'static dyn Load, args: *const usize) {
+    // SAFETY: JIT passes 24 stack-packed usize slots.
+    let a = unsafe { std::slice::from_raw_parts(args, 24) };
+    let (row0, rows, pixels, in_pixels, channels, taps_flags) =
+        (a[18], a[19], a[20], a[21], a[22], a[23]);
+    if rows == 0 || channels == 0 {
+        return;
+    }
+    let (taps, flags) = (taps_flags >> 4, (taps_flags & 15) as u32);
+    let batches = (row0 + rows - 1) / pixels + 1;
+    let ends = [
+        (a[2] + (row0 + rows) * channels) * 4,
+        (a[5] + batches * in_pixels * channels) * 4,
+        (a[8] + pixels * taps) * 4,
+        form.bytes(a[11] + taps * channels),
+        if (flags & 1) != 0 {
+            (a[14] + channels) * 4
+        } else {
+            0
+        },
+        if (flags & 4) != 0 {
+            (a[17] + (row0 + rows) * channels) * 4
+        } else {
+            0
+        },
+    ];
+    let Some(bufs) = (unsafe { unpack_six(a, ends) }) else {
+        return;
+    };
+    let arg = tessera_host::conv::DwArgs {
+        row0,
+        rows,
+        pixels,
+        in_pixels,
+        channels,
+        taps,
+        flags,
+    };
+    tessera_host::conv::dwconv_form(form, bufs, &arg);
+}
+
+macro_rules! conv_entries {
+    ($runner:ident; $($name:ident = $form:expr;)*) => {$(
+        pub unsafe extern "C" fn $name(args: *const usize) {
+            unsafe { $runner($form, args) };
+        }
+    )*};
+}
+
+conv_entries! {
+    run_near;
+    near_dots_f32 = F32_FORM;
+    near_dots_bf16 = BF16_FORM;
+    near_dots_f16 = &F16;
+    near_dots_fp8 = &Fp8;
+}
+
+conv_entries! {
+    run_dwconv;
+    dwconv_f32 = F32_FORM;
+    dwconv_bf16 = BF16_FORM;
+    dwconv_f16 = &F16;
+    dwconv_fp8 = &Fp8;
+}
+
+/// Vectorized row softmax across `[row0..row0 + rows]`.
+pub unsafe extern "C" fn softmax_rows_f32(args: *const usize) {
+    // SAFETY: JIT passes 9 stack-packed usize slots.
+    let a = unsafe { std::slice::from_raw_parts(args, 9) };
+    let (out, out_len, out_skip) = (a[0] as *mut u8, a[1], a[2]);
+    let (x, x_len, x_skip) = (a[3] as *const u8, a[4], a[5]);
+    let (row0, rows, width) = (a[6], a[7], a[8]);
+    if rows == 0 || width == 0 {
+        return;
+    }
+    let end = (row0 + rows) * width;
+    let (Some(_), Some(x)) = (
+        unsafe { within(out, out_len, (out_skip + end) * 4) },
+        unsafe { within(x, x_len, (x_skip + end) * 4) },
+    ) else {
+        return;
+    };
+    // SAFETY: checked above.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+    tessera_host::ops::softmax_rows(out, out_skip, x, x_skip, row0, rows, width);
+}
+
+/// Packed SIMD batched matmul for one `(batch, row_strip, col_block)`.
+pub unsafe extern "C" fn batched_dots_f32(args: *const usize) {
+    // SAFETY: JIT passes 16 stack-packed usize slots.
+    let a = unsafe { std::slice::from_raw_parts(args, 16) };
+    let (out, out_len, out_skip) = (a[0] as *mut u8, a[1], a[2]);
+    let (x, x_len, x_skip) = (a[3] as *const u8, a[4], a[5]);
+    let (w, w_len, w_skip) = (a[6] as *const u8, a[7], a[8]);
+    let (batch, row0, rows, col_cols, m, n, k) = (a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    let (col, cols) = (col_cols >> 6, (col_cols & 63).min(lockstep::BLOCK));
+    if rows == 0 || cols == 0 || k == 0 {
+        return;
+    }
+    let out_end = (out_skip + batch * m * n + (row0 + rows - 1) * n + col + cols) * 4;
+    let x_end = (x_skip + batch * m * k + (row0 + rows) * k) * 4;
+    let w_end = (w_skip + (batch * n + col + cols) * k) * 4;
+    let (Some(_), Some(x), Some(w)) = (
+        unsafe { within(out, out_len, out_end) },
+        unsafe { within(x, x_len, x_end) },
+        unsafe { within(w, w_len, w_end) },
+    ) else {
+        return;
+    };
+    // SAFETY: checked above.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+    let arg = tessera_host::ops::BatchedArgs {
+        batch,
+        row0,
+        rows,
+        col,
+        cols,
+        m,
+        n,
+        k,
+    };
+    tessera_host::ops::batched_dots(out, out_skip, x, x_skip, w, w_skip, &arg);
+}
+
+/// Row-wise `memcpy` concat of two matching buffers.
+pub unsafe extern "C" fn copy_join_raw(args: *const usize) {
+    // SAFETY: JIT passes 14 stack-packed usize slots.
+    let s = unsafe { std::slice::from_raw_parts(args, 14) };
+    let (out, out_len, out_skip) = (s[0] as *mut u8, s[1], s[2]);
+    let (a, a_len, a_skip) = (s[3] as *const u8, s[4], s[5]);
+    let (b, b_len, b_skip) = (s[6] as *const u8, s[7], s[8]);
+    let (row0, rows, left, right, elem_bytes) = (s[9], s[10], s[11], s[12], s[13]);
+    if rows == 0 || !matches!(elem_bytes, 1 | 2 | 4) {
+        return;
+    }
+    let out_end = (out_skip + (row0 + rows) * (left + right)) * elem_bytes;
+    let a_end = (a_skip + (row0 + rows) * left) * elem_bytes;
+    let b_end = (b_skip + (row0 + rows) * right) * elem_bytes;
+    let (Some(_), Some(a), Some(b)) = (
+        unsafe { within(out, out_len, out_end) },
+        unsafe { within(a, a_len, a_end) },
+        unsafe { within(b, b_len, b_end) },
+    ) else {
+        return;
+    };
+    // SAFETY: checked above.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+    tessera_host::ops::copy_join(
+        out, out_skip, a, a_skip, b, b_skip, row0, rows, left, right, elem_bytes,
+    );
+}
+
+/// Row-wise `memcpy` or strided gather for CPU views.
+pub unsafe extern "C" fn copy_strided_raw(args: *const usize) {
+    // SAFETY: JIT passes 17 stack-packed usize slots.
+    let s = unsafe { std::slice::from_raw_parts(args, 17) };
+    let (out, out_len, out_skip) = (s[0] as *mut u8, s[1], s[2]);
+    let (x, x_len, x_skip) = (s[3] as *const u8, s[4], s[5]);
+    let (row0, rows, upper, mid, inner) = (s[6], s[7], s[8], s[9], s[10]);
+    let (outer_step, upper_step, mid_step, inner_step, start, elem_bytes) =
+        (s[11], s[12], s[13], s[14], s[15], s[16]);
+    if rows == 0 || inner == 0 || upper == 0 || mid == 0 || !matches!(elem_bytes, 1 | 2 | 4) {
+        return;
+    }
+    let last = row0 + rows - 1;
+    let um = upper * mid;
+    let max_o = last / um;
+    let max_u = if max_o > row0 / um {
+        upper - 1
+    } else {
+        (last / mid) % upper
+    };
+    let max_m = if last / mid > row0 / mid {
+        mid - 1
+    } else {
+        last % mid
+    };
+    let max_src = start
+        + max_o * outer_step
+        + max_u * upper_step
+        + max_m * mid_step
+        + (inner - 1) * inner_step
+        + 1;
+    let out_end = (out_skip + (row0 + rows) * inner) * elem_bytes;
+    let x_end = (x_skip + max_src) * elem_bytes;
+    let (Some(_), Some(x)) = (unsafe { within(out, out_len, out_end) }, unsafe {
+        within(x, x_len, x_end)
+    }) else {
+        return;
+    };
+    // SAFETY: checked above.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, out_len) };
+    let arg = tessera_host::ops::StridedArgs {
+        row0,
+        rows,
+        upper,
+        mid,
+        inner,
+        outer_step,
+        upper_step,
+        mid_step,
+        inner_step,
+        start,
+        elem_bytes,
+    };
+    tessera_host::ops::copy_strided(out, out_skip, x, x_skip, &arg);
+}
+
 /// One stage over a row. Only two stages read `b`.
 #[allow(clippy::too_many_arguments, reason = "two rows, a stage and a length")]
 pub unsafe extern "C" fn stage_f32(

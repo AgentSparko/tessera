@@ -8,11 +8,12 @@ description = "CPU kernels for matmuls: short bodies over a dot primitive"
 
 [dependencies]
 tessera-codegen = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }
-tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

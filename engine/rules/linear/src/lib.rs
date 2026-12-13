@@ -17,7 +17,7 @@ pub mod trellis_form;
 mod turned;
 
 pub use dense::{Dense, launch_args};
-pub use dwconv::{DwSpec, dwconv_spec};
+pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
 pub use product::{Product, Variant};
 pub use site::{
     Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_rows, check_mm_base_with, epi_mid_bf16,

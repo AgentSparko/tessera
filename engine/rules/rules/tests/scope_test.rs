@@ -245,6 +245,13 @@ fn yolo_rule_picks() {
             assert!(max_abs_diff(got.floats().unwrap(), want.floats().unwrap()) < tol);
         }
     };
+    let cpu = tessera_lower::Settings {
+        backend: tessera_lower::Pick::Cpu,
+        ..tessera_run_device::testing::host()
+    };
+    for (form, tol) in [(F32_FORM, 1e-4), (F16_FORM, 2e-2)] {
+        run_live(&cpu, "cpu_dwconv", F32_FORM, form, true, tol);
+    }
     let find = |be| {
         tessera_run_device::testing::runs()
             .into_iter()

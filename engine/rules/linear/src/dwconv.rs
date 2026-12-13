@@ -6,23 +6,23 @@ use tessera_lower::{Arg, Launch, Load, Shape, Step, T, Term, Tree};
 
 /// Gathered-neighbour depthwise conv with optional bias, SiLU, and residual.
 #[derive(Clone, Copy, Debug)]
-struct DwConv {
-    src: T,
-    ids: T,
-    w: T,
-    bias: Option<T>,
-    resid: Option<T>,
-    silu: bool,
-    batch: usize,
-    in_pixels: usize,
-    pixels: usize,
-    channels: usize,
-    taps: usize,
+pub struct DwConv {
+    pub src: T,
+    pub ids: T,
+    pub w: T,
+    pub bias: Option<T>,
+    pub resid: Option<T>,
+    pub silu: bool,
+    pub batch: usize,
+    pub in_pixels: usize,
+    pub pixels: usize,
+    pub channels: usize,
+    pub taps: usize,
 }
 
 impl DwConv {
     /// Reads in kernel argument order: `src, ids, w, [bias], [resid]`.
-    fn reads(&self) -> Vec<T> {
+    pub fn reads(&self) -> Vec<T> {
         [self.src, self.ids, self.w]
             .into_iter()
             .chain(self.bias)
@@ -194,7 +194,7 @@ fn match_dw_body(tree: &Tree, at: T) -> Option<DwConv> {
 }
 
 /// Matches depthwise conv over gathered neighbours at `at`.
-fn find_dwconv(tree: &Tree, at: T) -> Option<DwConv> {
+pub fn find_dwconv(tree: &Tree, at: T) -> Option<DwConv> {
     if let Some(dw) = match_dw_body(tree, at) {
         return Some(dw);
     }

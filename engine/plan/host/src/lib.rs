@@ -1,6 +1,7 @@
 //! Runs kernel bodies on the host, each group in lockstep.
 
 pub mod attend;
+pub mod conv;
 pub mod exec;
 mod intrinsic {
     include!("../../codegen/src/intrinsic.rs");
@@ -8,6 +9,7 @@ mod intrinsic {
 pub mod lockstep;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+pub mod ops;
 mod simd;
 
 #[cfg(test)]
