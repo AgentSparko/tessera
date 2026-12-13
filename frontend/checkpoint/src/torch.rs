@@ -51,6 +51,16 @@ fn flatten(
                 flatten(&joined, v, tensors, scalars);
             }
         }
+        Value::Tuple(items) => {
+            for (i, v) in items.into_iter().enumerate() {
+                let joined = if name.is_empty() {
+                    i.to_string()
+                } else {
+                    format!("{name}.{i}")
+                };
+                flatten(&joined, v, tensors, scalars);
+            }
+        }
         _ => {}
     }
 }
@@ -194,18 +204,14 @@ impl Torch {
         let file = fs::File::open(path)?;
         let size = file.metadata()?.len();
         let entries = zip::entries(&file)?;
-        let mut pickles = entries.keys().filter_map(|n| n.strip_suffix("/data.pkl"));
-        let (Some(root), None) = (pickles.next(), pickles.next()) else {
-            return Err(bad("want one data.pkl"));
-        };
-        let root = root.to_string();
-        if root.contains('/') || entries.keys().any(|n| !n.starts_with(&format!("{root}/"))) {
-            return Err(bad("an entry lies outside the archive's directory"));
-        }
+        let root = archive_root(&entries)?;
         let read = |name: &str, most: usize| -> Result<Option<Vec<u8>>, Error> {
             let Some(e) = entries.get(&format!("{root}/{name}")) else {
                 return Ok(None);
             };
+            if e.compressed {
+                return Err(bad(format_args!("{name} is compressed")));
+            }
             if e.len > most as u64 {
                 return Err(bad(format_args!("{name} is too large")));
             }
@@ -216,15 +222,27 @@ impl Torch {
         {
             return Err(bad("big-endian storages are unsupported"));
         }
-        let pkl = read("data.pkl", MAX_PICKLE)?.expect("found above");
+        let has_data = entries
+            .keys()
+            .any(|n| n.starts_with(&format!("{root}/data/")));
+        let is_ts = !has_data && entries.contains_key(&format!("{root}/constants.pkl"));
+        let (pkl_name, prefix, dir) = match is_ts {
+            true => ("constants.pkl", "constants", "constants"),
+            false => ("data.pkl", "", "data"),
+        };
+        let pkl =
+            read(pkl_name, MAX_PICKLE)?.ok_or_else(|| bad(format_args!("missing {pkl_name}")))?;
         let mut found = BTreeMap::new();
         let mut scalars = BTreeMap::new();
-        flatten("", pickle::parse(&pkl)?, &mut found, &mut scalars);
+        flatten(prefix, pickle::parse(&pkl)?, &mut found, &mut scalars);
         let mut views = BTreeMap::new();
         for (name, view) in found {
             let s = &view.storage;
-            let entry = entries.get(&format!("{root}/data/{}", s.key));
+            let entry = entries.get(&format!("{root}/{dir}/{}", s.key));
             let entry = *entry.ok_or_else(|| bad(format_args!("no storage {}", s.key)))?;
+            if entry.compressed {
+                return Err(bad(format_args!("storage {} is compressed", s.key)));
+            }
             if s.count.checked_mul(s.dtype.width()) != Some(entry.len) {
                 return Err(bad(format_args!("storage {} has the wrong size", s.key)));
             }
@@ -428,13 +446,33 @@ fn slice_rows(view: &View, first: usize, count: usize) -> Result<View, Error> {
     Ok(sub)
 }
 
+/// Finds the single top-level directory containing the pickle.
+fn archive_root(entries: &BTreeMap<String, Entry>) -> Result<String, Error> {
+    let mut roots: Vec<&str> = entries
+        .keys()
+        .filter_map(|n| {
+            n.strip_suffix("/data.pkl")
+                .or_else(|| n.strip_suffix("/constants.pkl"))
+        })
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let [root] = roots.as_slice() else {
+        return Err(bad("want one data.pkl or constants.pkl"));
+    };
+    if root.contains('/') || entries.keys().any(|n| !n.starts_with(&format!("{root}/"))) {
+        return Err(bad("an entry lies outside the archive's directory"));
+    }
+    Ok((*root).to_string())
+}
+
 fn open_torch(
     path: &Path,
     _: Option<&str>,
     _: tessera_engine::Reads,
 ) -> Option<Result<Box<dyn Offer>, Error>> {
     let ext = path.extension().and_then(|e| e.to_str());
-    let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin"));
+    let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin" | "ts"));
     is_pt.then(|| Ok(Box::new(Torch::open(path)?) as Box<dyn Offer>))
 }
 

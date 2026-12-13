@@ -203,3 +203,28 @@ fn reads_contiguous_and_strided() {
     let f32t = open("c_f32", "FloatStorage", (18, 2, &[4, 4], &[4, 1]), f32b);
     assert_eq!(f32t.floats("w").unwrap(), vals[2..18]);
 }
+
+#[test]
+fn reads_torchscript_constants() {
+    let body: Vec<u8> = [1.5f32, -2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut p = b"\x80\x02(ctorch._utils\n_rebuild_tensor_v2\n((".to_vec();
+    p.extend(text("storage"));
+    p.extend(b"ctorch\nFloatStorage\n");
+    p.extend(text("0"));
+    p.extend(text("cpu"));
+    p.extend(b"K\x02tQK\x00(K\x02t(K\x01t\x89ccollections\nOrderedDict\n)RtRt.");
+    let path = archive(
+        "ts_const",
+        &[
+            ("data.pkl", b"\x80\x02c__torch__\nM\n)R.".to_vec()),
+            ("constants.pkl", p),
+            ("constants/0", body),
+        ],
+    );
+    let t = Torch::open(&path).unwrap();
+    assert_eq!(t.shape("constants.0"), Some(&[2][..]));
+    assert_eq!(t.floats("constants.0").unwrap(), [1.5, -2.0]);
+}
