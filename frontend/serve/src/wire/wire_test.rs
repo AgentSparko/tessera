@@ -60,8 +60,13 @@ fn tool_wire_checks() {
         {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "ok"}
     ]});
     assert_eq!(json(&slot, "/tokenize", Some(history)).0, 200);
-    // `truncated_args_recover` covers each argument form.
-    for (args, want) in [("{\"a\":1,\"b\":", 200), ("{\"a\":1} trailing", 400)] {
+    // `malformed_args_recover` covers each argument form.
+    for (args, want) in [
+        ("{\"a\":1,\"b\":", 200),
+        ("{\"pattern\":\"x\",\"\",\"path\":\".\"}", 200),
+        ("{\"path\":\"a\",\"end_line\":2\"}}", 200),
+        ("[1,2]", 400),
+    ] {
         let call = json!({"id": "c2", "type": "function", "function": {"name": "submit", "arguments": args}});
         let turns = json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": null, "tool_calls": [call]}]);
         let (status, error) = json(&slot, "/tokenize", Some(json!({"messages": turns})));
@@ -70,7 +75,7 @@ fn tool_wire_checks() {
     }
 }
 #[test]
-fn truncated_args_recover() {
+fn malformed_args_recover() {
     let cases = [
         ("{\"text\":\"cut", json!({"text": "cut"})),
         ("{\"text\":\"ok   ", json!({"text": "ok   "})),
@@ -83,19 +88,23 @@ fn truncated_args_recover() {
         ("{\"a\":[1,2,", json!({"a": [1, 2]})),
         ("{\"a\":{\"b\":\"x", json!({"a": {"b": "x"}})),
         ("{\"a\":tru", json!({"_raw": "{\"a\":tru"})),
+        (
+            "{\"pattern\":\"foo\",\"\",\"path\":\".\"}",
+            json!({"_raw": "{\"pattern\":\"foo\",\"\",\"path\":\".\"}"}),
+        ),
+        (
+            "{\"path\":\"a.rs\",\"end_line\":1700\"}}",
+            json!({"_raw": "{\"path\":\"a.rs\",\"end_line\":1700\"}}"}),
+        ),
+        ("{\"a\":1} trailing", json!({"_raw": "{\"a\":1} trailing"})),
+        ("{\"a\":[1}", json!({"_raw": "{\"a\":[1}"})),
+        ("{\"a\":1,}", json!({"_raw": "{\"a\":1,}"})),
     ];
     for (raw, want) in cases {
         let got = parse_args(json!(raw)).expect(raw);
         assert_eq!(got, want, "{raw}");
     }
-    for invalid in [
-        "bad",
-        "[1,2]",
-        "[1,2",
-        "{\"a\":1} trailing",
-        "{\"a\":[1}",
-        "{\"a\":1,}",
-    ] {
+    for invalid in ["bad", "[1,2]", "[1,2"] {
         assert!(parse_args(json!(invalid)).is_err(), "{invalid}");
     }
 }

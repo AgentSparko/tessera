@@ -673,7 +673,7 @@ pub(super) fn scan_json_header(src: &str, name_key: &str, args_key: &str) -> Hea
     }
 }
 
-/// Repairs truncated tool arguments, keeping unrecoverable input under `_raw`.
+/// Repairs malformed tool arguments, keeping unrecoverable input under `_raw`.
 pub fn repair_tool_args(s: &str) -> Value {
     let mut out = String::with_capacity(s.len() + 16);
     let mut stack = Vec::new();

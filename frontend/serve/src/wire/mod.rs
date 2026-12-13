@@ -478,9 +478,7 @@ pub(crate) fn parse_args(value: Value) -> Result<Value, Refusal> {
         Value::String(s) if s.trim().is_empty() => Ok(json!({})),
         Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(Value::Object(map)) => Ok(Value::Object(map)),
-            Err(err) if err.is_eof() && s.trim_start().starts_with('{') => {
-                Ok(tessera_chat::repair_tool_args(&s))
-            }
+            Err(_) if s.trim_start().starts_with('{') => Ok(tessera_chat::repair_tool_args(&s)),
             _ => Err(bad("tool call arguments must be a JSON object", "messages")),
         },
         _ => Err(bad("tool call arguments must be a JSON object", "messages")),
