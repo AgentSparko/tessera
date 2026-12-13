@@ -453,6 +453,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.dirty || self.poisoned || !self.evicted.is_empty() || !self.retired.is_empty() {
             return Err(Error::Inconsistent);
         }
+        self.fence.check_access(self.ctx)?;
         Ok(())
     }
 
@@ -461,7 +462,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.evicted.is_empty() && self.retired.is_empty() {
             return Ok(());
         }
+        self.fence.check_access(self.ctx)?;
         self.ctx.finish()?;
+        if self.ctx.thread_local_queue() {
+            self.fence.sync(self.ctx)?;
+        }
         self.fence.clear();
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();

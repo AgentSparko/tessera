@@ -332,6 +332,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.poisoned = false;
             self.fence.clear();
         }
+        self.fence.check_access(self.ctx)?;
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();
         if !pending && plan.id != 0 && plan.id == self.base.plan.id {
             return Ok(());

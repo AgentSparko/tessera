@@ -22,7 +22,7 @@ pub(crate) trait PendingOps {
     fn open_enc(&mut self, cmd: &Self::Cmd, concurrent: bool) -> Result<Self::Enc, Error>;
     fn end_enc(&mut self, enc: Self::Enc);
     fn commit(&mut self, cmd: &Self::Cmd);
-    fn wait(&mut self, cmd: &Self::Cmd) -> (f64, f64);
+    fn wait(&mut self, cmd: &Self::Cmd) -> Result<(f64, f64), Error>;
 }
 
 /// Launches encoded on one queue since the last `finish`.
@@ -150,34 +150,49 @@ impl<C: PendingCmd, E: PendingEnc + Clone, K> Pending<C, E, K> {
     }
 
     /// Ends open encoder, commits work, and waits.
-    pub(crate) fn finish<O: PendingOps<Cmd = C, Enc = E>>(mut self, ops: &mut O) -> f64 {
+    pub(crate) fn finish<O: PendingOps<Cmd = C, Enc = E>>(
+        mut self,
+        ops: &mut O,
+    ) -> Result<f64, Error> {
         if let Some(enc) = self.enc.take() {
             ops.end_enc(enc);
         }
         let mut first_start = f64::INFINITY;
         let mut last_end = 0.0f64;
-        let mut fold = |(start, end): (f64, f64)| {
-            if start > 0.0 && end >= start {
-                first_start = first_start.min(start);
-                last_end = last_end.max(end);
+        let mut err = None;
+        let mut fold = |res: Result<(f64, f64), Error>| match res {
+            Ok((start, end)) => {
+                if start > 0.0 && end >= start {
+                    first_start = first_start.min(start);
+                    last_end = last_end.max(end);
+                }
             }
+            Err(e) if err.is_none() => err = Some(e),
+            Err(_) => {}
         };
-        if let Some(cmd) = self.cmd.take()
-            && (self.dispatches > 0 || self.flushed.is_empty())
-        {
-            ops.commit(&cmd);
-            fold(ops.wait(&cmd));
+        let tail = self
+            .cmd
+            .take()
+            .filter(|_| self.dispatches > 0 || self.flushed.is_empty());
+        if let Some(cmd) = &tail {
+            ops.commit(cmd);
         }
         self.dispatches = 0;
         for prev in &self.flushed {
             fold(ops.wait(prev));
         }
         self.flushed.clear();
-        if first_start.is_finite() {
+        if let Some(cmd) = &tail {
+            fold(ops.wait(cmd));
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(if first_start.is_finite() {
             (last_end - first_start).max(0.0)
         } else {
             0.0
-        }
+        })
     }
 
     /// Fences outstanding concurrent dispatches on the open encoder.
@@ -209,7 +224,7 @@ impl<C: PendingCmd, E: PendingEnc + Clone, K> Pending<C, E, K> {
             // Another context's work ends before this one's starts.
             Some(_) => {
                 if let Some(other) = slot.take() {
-                    let _ = other.finish(ops);
+                    other.finish(ops)?;
                 }
             }
             None => {}

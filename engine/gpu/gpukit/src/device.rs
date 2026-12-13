@@ -483,6 +483,15 @@ impl QueueFence {
             0
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.poisoned.load(Ordering::Acquire) {
+            return;
+        }
+        if who != 0 && st.0 != 0 && st.1 != 0 && st.1 != who {
+            *st = (u64::MAX, 0);
+            self.poisoned.store(true, Ordering::Release);
+            self.pending.store(u64::MAX, Ordering::Release);
+            return;
+        }
         st.0 = st.0.max(ticket);
         st.1 = who;
         self.pending.store(st.0, Ordering::Release);
@@ -559,6 +568,14 @@ impl QueueFence {
             return Ok(());
         }
         ctx.finish()?;
+        if need != u64::MAX && ctx.finished_ticket() < need {
+            *st = (u64::MAX, 0);
+            self.poisoned.store(true, Ordering::Release);
+            self.pending.store(u64::MAX, Ordering::Release);
+            return Err(D::error(
+                "queued device work failed before fence drain".into(),
+            ));
+        }
         *st = (0, 0);
         self.pending.store(0, Ordering::Release);
         Ok(())
@@ -635,6 +652,14 @@ impl<D: Device> DeviceBuffer<D> {
         }
     }
 
+    fn check_sync(&self) -> Result<(), Error> {
+        if self.ctx.thread_local_queue() {
+            self.sync_host()
+        } else {
+            self.check_access()
+        }
+    }
+
     fn host(&self) -> Option<NonNull<u8>> {
         if D::BACKEND == Backend::Metal && self.ctx.capturing() {
             return None;
@@ -669,14 +694,14 @@ impl<D: Device> DeviceBuffer<D> {
     /// Host to device. Synchronous.
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
         self.assert_fits(bytes.len());
-        self.check_access()?;
+        self.check_sync()?;
         self.ctx.upload(self.ptr, bytes)
     }
 
     /// Device to host. Synchronous.
     pub fn read_bytes(&self, bytes: &mut [u8]) -> Result<(), Error> {
         self.assert_fits(bytes.len());
-        self.check_access()?;
+        self.check_sync()?;
         self.ctx.download(self.ptr, bytes)
     }
 
@@ -697,7 +722,7 @@ impl<D: Device> DeviceBuffer<D> {
 
     /// Zero the whole allocation.
     pub fn zero(&self) -> Result<(), Error> {
-        self.check_access()?;
+        self.check_sync()?;
         self.ctx.zero(self.ptr, self.size)
     }
 }
@@ -725,8 +750,6 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
 
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
         self.assert_fits(at + bytes.len());
-        self.check_access()
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
         if let Some(host) = self.host
             && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
         {
@@ -737,6 +760,8 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             dst[at..at + bytes.len()].copy_from_slice(bytes);
             return Ok(());
         }
+        self.check_sync()
+            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
         let ptr = self.ptr + at as u64;
         self.ctx
             .upload(ptr, bytes)
@@ -745,8 +770,6 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
 
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
         self.assert_fits(at + out.len());
-        self.check_access()
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
         if let Some(host) = self.host
             && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
         {
@@ -757,6 +780,8 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             out.copy_from_slice(&src[at..at + out.len()]);
             return Ok(());
         }
+        self.check_sync()
+            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
         let ptr = self.ptr + at as u64;
         self.ctx
             .download(ptr, out)

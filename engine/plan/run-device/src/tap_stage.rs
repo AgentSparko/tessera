@@ -230,6 +230,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.poisoned {
             return Err(Error::Inconsistent);
         }
+        self.fence.check_access(self.ctx)?;
         let ent = self.tap_stage.slots.get(&slot).ok_or(Error::Sizing)?;
         if ent.epoch != epoch || dst.len() > ent.buf.size() {
             return Err(Error::Sizing);

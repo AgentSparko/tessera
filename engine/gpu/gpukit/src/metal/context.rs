@@ -5,7 +5,7 @@ use crate::cache::{self, DiskCache};
 use crate::device::{Caches, Device};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::metal::expand::expand;
-use crate::metal::graph::{Buf, Graph, GraphData, Op, Recording};
+use crate::metal::graph::{Buf, Graph, KeptRef, Op, Recording};
 use crate::metal::pipeline_cache::{self as disk, Pipelines};
 use crate::pending::{Pending, PendingCmd, PendingEnc, PendingOps};
 use crate::platform::{Asked, Platform};
@@ -17,8 +17,8 @@ use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLLibrary,
-    MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary, MTLResource,
+    MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -31,20 +31,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 unsafe extern "C" {
     fn getpagesize() -> c_int;
-}
-
-/// The chip's GPU, as `applegpu_g15p`, or its newest family.
-fn gpu_arch(device: &ProtocolObject<dyn MTLDevice>) -> String {
-    let families = [
-        (MTLGPUFamily::Apple9, "apple9"),
-        (MTLGPUFamily::Apple8, "apple8"),
-        (MTLGPUFamily::Apple7, "apple7"),
-    ];
-    let newest = families.iter().find(|(f, _)| device.supportsFamily(*f));
-    match device.architecture().name().to_string() {
-        name if name.starts_with("applegpu_") => name,
-        _ => newest.map_or("apple", |(_, n)| n).into(),
-    }
 }
 
 fn page_size() -> usize {
@@ -156,7 +142,7 @@ impl Allocs {
 
 type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type CompEnc = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
-type MetalPending = Pending<CmdBuf, CompEnc, Arc<GraphData>>;
+type MetalPending = Pending<CmdBuf, CompEnc, KeptRef>;
 
 impl PendingCmd for CmdBuf {
     fn commit_open(&self) {
@@ -212,12 +198,13 @@ impl PendingOps for MetalOps<'_> {
         autoreleasepool(|_| cmd.commit());
     }
 
-    fn wait(&mut self, cmd: &CmdBuf) -> (f64, f64) {
+    fn wait(&mut self, cmd: &CmdBuf) -> Result<(f64, f64), Error> {
         autoreleasepool(|_| {
             cmd.waitUntilCompleted();
+            super::check_cmd(cmd)?;
             // The GPU's own clock leaves out the scheduling wait.
             let raw = &**cmd;
-            unsafe { (msg_send![raw, GPUStartTime], msg_send![raw, GPUEndTime]) }
+            Ok(unsafe { (msg_send![raw, GPUStartTime], msg_send![raw, GPUEndTime]) })
         })
     }
 }
@@ -268,19 +255,23 @@ pub struct ComputePipeline {
     pub pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+fn finish_pending(pending: MetalPending, ops: &mut MetalOps<'_>) -> Result<f64, Error> {
+    let owner = pending.owner;
+    let target = super::target_ticket(owner);
+    match pending.finish(ops) {
+        Ok(secs) => {
+            super::finish_ticket(owner, target);
+            Ok(secs)
+        }
+        Err(e) => {
+            super::fail_ticket(owner, target);
+            Err(e)
+        }
+    }
 }
 
-/// Core count and bandwidth for Apple Silicon, zero when unknown.
-fn apple_specs(arch: &str, name: &str) -> (usize, f64) {
-    match tessera_platform::chips::chip("metal", arch, name) {
-        Some(chip) => (
-            chip.units.expect("chips.json: metal rows give units"),
-            chip.bandwidth,
-        ),
-        None => (0, 0.0),
-    }
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn compile_error(err: Retained<NSError>) -> Error {
@@ -297,7 +288,7 @@ impl Context {
             .ok_or(Error::Gpu("failed to create Metal command queue"))?;
         Ok(Self(Arc::new(Inner {
             id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
-            arch: gpu_arch(&device),
+            arch: super::gpu_arch(&device),
             device,
             queue,
             pipelines: Pipelines::shared(),
@@ -445,7 +436,7 @@ impl Context {
         Ok(buffer)
     }
 
-    fn id(&self) -> u64 {
+    pub(super) fn id(&self) -> u64 {
         self.0.id
     }
 
@@ -464,10 +455,33 @@ impl Context {
         Ok(())
     }
 
+    fn drain_other(
+        &self,
+        pending: &mut Option<MetalPending>,
+        ops: &mut MetalOps<'_>,
+    ) -> Result<(), Error> {
+        if let Some(other) = pending.take_if(|p| p.owner != self.id()) {
+            finish_pending(other, ops)?;
+        }
+        Ok(())
+    }
+
+    fn with_recording(&self, f: impl FnOnce(&mut Recording)) -> bool {
+        CAPTURING.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(rec) = slot.as_mut().filter(|r| r.owner() == self.id()) else {
+                return false;
+            };
+            f(rec);
+            true
+        })
+    }
+
     /// This thread's open encoder, or a new command buffer's.
     fn encoder(&self, pending: &mut Option<MetalPending>) -> Result<CompEnc, Error> {
-        let want = CONCURRENT.with(Cell::get);
-        Pending::acquire(pending, self.id(), want, &mut self.ops())
+        let mut ops = self.ops();
+        self.drain_other(pending, &mut ops)?;
+        Pending::acquire(pending, self.id(), CONCURRENT.with(Cell::get), &mut ops)
     }
 
     fn fence_concurrent(&self) {
@@ -493,9 +507,7 @@ impl Context {
         autoreleasepool(|_| {
             PENDING.with(|slot| {
                 let mut pending = slot.borrow_mut();
-                if pending.as_ref().is_some_and(|p| p.owner != self.id()) {
-                    let _ = pending.take().map(|other| other.finish(&mut ops));
-                }
+                self.drain_other(&mut pending, &mut ops)?;
                 let (mut want, mut attached) = (data.initial_concurrent, false);
                 let (mut last_pipe, mut resident_enc) = (0usize, 0usize);
                 let mut chunk_limit = match &*pending {
@@ -538,7 +550,7 @@ impl Context {
                                 }
                             };
                             if !attached {
-                                p.keep.push(Arc::clone(data));
+                                p.keep.push(KeptRef::Graph(Arc::clone(data)));
                                 attached = true;
                             }
                             if p.dispatches >= chunk_limit * 2
@@ -699,7 +711,7 @@ impl Device for Context {
         let device = &self.0.device;
         let arch = self.0.arch.clone();
         let name = self.name();
-        let (units, bandwidth) = apple_specs(&arch, &name);
+        let (units, bandwidth) = super::apple_specs(&arch, &name);
         Platform::new(Asked {
             backend: crate::backend::Backend::Metal.name(),
             arch,
@@ -797,12 +809,9 @@ impl Device for Context {
         // Encode an in-stream GPU blit when a buffer is open.
         let blitted = PENDING.with(|cell| -> Result<bool, Error> {
             let mut slot = cell.borrow_mut();
-            let Some(p) = slot.as_mut() else {
+            let Some(p) = slot.as_mut().filter(|p| p.owner == self.id()) else {
                 return Ok(false);
             };
-            if p.owner != self.id() {
-                return Ok(false);
-            }
             let Some(cmd) = p.cmd.as_ref() else {
                 return Ok(false);
             };
@@ -821,6 +830,12 @@ impl Device for Context {
             }
             if let Some(enc) = p.enc.take() {
                 autoreleasepool(|_| enc.endEncoding());
+            }
+            if p.unretained {
+                p.keep.push(KeptRef::Buf(src_buf.clone()));
+                if !same_buf {
+                    p.keep.push(KeptRef::Buf(dst_buf.clone()));
+                }
             }
             autoreleasepool(|_| -> Result<(), Error> {
                 let blit = cmd.blitCommandEncoder().ok_or(Error::Gpu("blit encoder"))?;
@@ -876,18 +891,14 @@ impl Device for Context {
     /// Commits this thread's command buffer. Returns its GPU seconds.
     fn finish(&self) -> Result<Option<f64>, Error> {
         self.reject_capture("finish")?;
-        let target = super::target_ticket(self.id());
-        let taken = PENDING.with(|p| {
-            let mut p = p.borrow_mut();
-            match &*p {
-                Some(pending) if pending.owner == self.id() => p.take(),
-                _ => None,
+        let taken = PENDING.with(|p| p.borrow_mut().take_if(|q| q.owner == self.id()));
+        match taken {
+            Some(p) => finish_pending(p, &mut self.ops()).map(Some),
+            None => {
+                super::finish_ticket(self.id(), super::target_ticket(self.id()));
+                Ok(None)
             }
-        });
-        let mut ops = self.ops();
-        let out = taken.map(|p| p.finish(&mut ops));
-        super::finish_ticket(self.id(), target);
-        Ok(out)
+        }
     }
 
     fn note_queued(&self) -> u64 {
@@ -907,15 +918,7 @@ impl Device for Context {
     }
 
     fn set_concurrent(&self, on: bool) {
-        let recorded = CAPTURING.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let Some(rec) = slot.as_mut().filter(|r| r.owner() == self.id()) else {
-                return false;
-            };
-            rec.set_concurrent(on);
-            true
-        });
-        if !recorded {
+        if !self.with_recording(|rec| rec.set_concurrent(on)) {
             if !on {
                 self.fence_concurrent();
             }
@@ -924,15 +927,7 @@ impl Device for Context {
     }
 
     fn barrier(&self) -> Result<(), Error> {
-        let recorded = CAPTURING.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let Some(rec) = slot.as_mut().filter(|r| r.owner() == self.id()) else {
-                return false;
-            };
-            rec.barrier();
-            true
-        });
-        if !recorded {
+        if !self.with_recording(Recording::barrier) {
             self.fence_concurrent();
         }
         Ok(())
@@ -943,11 +938,7 @@ impl Device for Context {
     }
 
     fn capturing(&self) -> bool {
-        CAPTURING.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|r| r.owner() == self.id())
-        })
+        CAPTURING.with(|s| s.borrow().as_ref().is_some_and(|r| r.owner() == self.id()))
     }
 
     fn capture<E: From<Error>>(

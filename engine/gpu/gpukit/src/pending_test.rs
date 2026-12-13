@@ -58,30 +58,17 @@ impl Drop for Kept {
     }
 }
 
+#[derive(Default)]
 struct Ops {
     next_cmd: usize,
     next_enc: usize,
     fail_cmd: bool,
     fail_open: bool,
+    fail_wait: usize,
     cap: usize,
     live: Rc<Cell<usize>>,
     next_times: (f64, f64),
     log: Option<Rc<RefCell<Vec<&'static str>>>>,
-}
-
-impl Default for Ops {
-    fn default() -> Self {
-        Self {
-            next_cmd: 0,
-            next_enc: 0,
-            fail_cmd: false,
-            fail_open: false,
-            cap: usize::MAX,
-            live: Rc::new(Cell::new(0)),
-            next_times: (0.0, 0.0),
-            log: None,
-        }
-    }
 }
 
 impl Ops {
@@ -100,7 +87,7 @@ impl PendingOps for Ops {
     type Enc = Rc<Enc>;
 
     fn new_cmd(&mut self, unretained: bool) -> Result<Self::Cmd, Error> {
-        if self.fail_cmd || self.live.get() >= self.cap {
+        if self.fail_cmd || (self.cap != 0 && self.live.get() >= self.cap) {
             return Err(Error::Gpu("command buffer"));
         }
         self.next_cmd += 1;
@@ -139,9 +126,12 @@ impl PendingOps for Ops {
         cmd.commit_open();
     }
 
-    fn wait(&mut self, cmd: &Self::Cmd) -> (f64, f64) {
+    fn wait(&mut self, cmd: &Self::Cmd) -> Result<(f64, f64), Error> {
         cmd.wait_done();
-        cmd.times.get()
+        if self.fail_wait == cmd.id {
+            return Err(Error::Gpu("cmd failed"));
+        }
+        Ok(cmd.times.get())
     }
 }
 
@@ -170,7 +160,7 @@ fn failed_switch_retry() {
         (e2.id, e2.ends.get(), c1.id),
         (2, 0, cmd_of(slot.as_ref().unwrap()).id)
     );
-    slot.take().unwrap().finish(&mut ops);
+    slot.take().unwrap().finish(&mut ops).unwrap();
     assert_eq!((e1.ends.get(), e2.ends.get(), cm(&c1)), (1, 1, 1));
     let e3 = Pending::acquire(&mut slot, 1, true, &mut ops).unwrap();
     let c2 = cmd_of(slot.as_ref().unwrap());
@@ -181,8 +171,24 @@ fn failed_switch_retry() {
     assert_eq!(e3.barriers.get(), 1);
     ops.fail_open = true;
     assert!(Pending::acquire(&mut slot, 1, false, &mut ops).is_err());
-    slot.take().unwrap().finish(&mut ops);
+    slot.take().unwrap().finish(&mut ops).unwrap();
     assert_eq!((e3.ends.get(), cm(&c2)), (1, 1));
+}
+
+fn two_chunks(
+    ops: &mut Ops,
+    log: &Rc<RefCell<Vec<&'static str>>>,
+    n: usize,
+) -> (MockPending<Kept>, Rc<Cmd>, Rc<Cmd>) {
+    log.borrow_mut().clear();
+    let mut p: MockPending<Kept> = Pending::open(1, true, true, ops).unwrap();
+    p.keep.push(Kept(log.clone()));
+    (0..n).for_each(|_| p.mark_dispatch());
+    let pre = cmd_of(&p);
+    p.rotate(true, true, ops).unwrap();
+    let tail = cmd_of(&p);
+    p.mark_dispatch();
+    (p, pre, tail)
 }
 
 #[test]
@@ -203,25 +209,19 @@ fn rotate_and_drop() {
     ops.next_times = (0.0, 0.0);
     p.rotate(true, true, &mut ops).unwrap();
     let c3 = cmd_of(&p);
-    assert!((p.finish(&mut ops) - 0.75).abs() < 1e-9);
+    assert!((p.finish(&mut ops).unwrap() - 0.75).abs() < 1e-9);
     assert_eq!([cm(&c1), cm(&c2), cm(&c3)], [1, 1, 0]);
     drop(c3);
-    log.borrow_mut().clear();
-    let mut slot: Option<MockPending<Kept>> = Some(Pending::open(1, true, true, &mut ops).unwrap());
-    let p = slot.as_mut().unwrap();
-    p.keep.push(Kept(log.clone()));
-    for _ in 0..64 {
-        p.mark_dispatch();
-    }
-    let pre = cmd_of(p);
-    p.rotate(true, true, &mut ops).unwrap();
-    let tail = cmd_of(p);
+    let (p, pre, tail) = two_chunks(&mut ops, &log, 64);
     assert!(pre.unretained && tail.unretained);
-    p.mark_dispatch();
-    drop(slot);
+    drop(p);
     assert_eq!(
         [cm(&pre), cm(&tail), pre.waits.get(), tail.waits.get()],
         [1, 1, 1, 1]
     );
+    assert_eq!(*log.borrow(), ["N", "C", "N", "C", "W", "W", "K"]);
+    let (p, bad, _) = two_chunks(&mut ops, &log, 1);
+    ops.fail_wait = bad.id;
+    assert!(p.finish(&mut ops).is_err());
     assert_eq!(*log.borrow(), ["N", "C", "N", "C", "W", "W", "K"]);
 }

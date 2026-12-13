@@ -39,6 +39,7 @@ struct LaneState {
     fail_finish: AtomicBool,
     finishes: AtomicUsize,
     unified: AtomicBool,
+    local_queue: AtomicBool,
     queued: AtomicU64,
     finished: AtomicU64,
     log: Mutex<Vec<(&'static str, u8)>>,
@@ -175,6 +176,9 @@ impl Device for LaneMock {
     }
     fn finished_ticket(&self) -> u64 {
         self.0.finished.load(Ordering::Acquire)
+    }
+    fn thread_local_queue(&self) -> bool {
+        self.0.local_queue.load(Ordering::SeqCst)
     }
     fn finish(&self) -> Result<Option<f64>, GpuError> {
         let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
@@ -384,7 +388,7 @@ fn unified_queue_fence() {
         ..Plan::default()
     };
     let mut t = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
-    let mut d = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
+    let mut d = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
     ctx.reset(0, false);
     assert!(!DeviceBuffer::pinned(ctx, 16).unwrap().queue_safe());
     for s in [ctl, tbl, wt] {
@@ -432,6 +436,28 @@ fn unified_queue_fence() {
     ctx.0.fail_finish.store(false, Ordering::SeqCst);
     t.held_mut().upload_at(ctl, 0, &[55; 4]).unwrap();
     assert_eq!(take()[0], vec![8; 4]);
+    // Thread-local queue blocks foreign-thread runner and buffer access.
+    ctx.0.local_queue.store(true, Ordering::SeqCst);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (f, c) = (Arc::clone(&t.fence), ctx.clone());
+    let owner = std::thread::spawn(move || {
+        f.mark(&c, c.note_queued());
+        ready_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        f.sync(&c).unwrap();
+    });
+    ready_rx.recv().unwrap();
+    assert!(t.check_ready().is_err());
+    assert!(t.queue(0..1).is_err());
+    assert!(t.submit(0..1).is_err());
+    assert!(t.replan(&plan).is_err());
+    assert!(t.finish_ctx().is_err());
+    assert!(t.held().bytes(out).is_err());
+    done_tx.send(()).unwrap();
+    owner.join().unwrap();
+    t.submit(0..1).unwrap();
+    ctx.0.local_queue.store(false, Ordering::SeqCst);
     ctx.0.unified.store(false, Ordering::SeqCst);
 }
 

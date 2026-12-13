@@ -12,27 +12,30 @@ kernel void pc_k2(device float* o [[buffer(0)]], uint i [[thread_position_in_gri
 kernel void pc_k3(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 3.0f; }
 ";
 
+fn with_metal(f: impl FnOnce(Context)) {
+    if let Ok(ctx) = Context::new() {
+        f(ctx);
+    }
+}
+
 /// Pinned and registered host memory work via GPU addresses.
 #[test]
 fn pin_round_trip() {
     use crate::device::DeviceBuffer;
     use tessera_mem::Backing;
 
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
-    let mut buf = DeviceBuffer::pinned(&ctx, 16).expect("pin");
-    assert_ne!(buf.device_ptr(), 0);
-    let mapped = buf.mapped_mut().expect("host view");
-    for (i, chunk) in mapped.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *chunk = (i as f32).to_le_bytes();
-    }
-    let mut host = [1.0f32, 2.0, 3.0, 4.0];
-    let reg = ctx
-        .register(host.as_mut_ptr().cast(), size_of_val(&host))
-        .expect("register");
-    let src = "\
+    with_metal(|ctx| {
+        let mut buf = DeviceBuffer::pinned(&ctx, 16).expect("pin");
+        assert_ne!(buf.device_ptr(), 0);
+        let mapped = buf.mapped_mut().expect("host view");
+        for (i, chunk) in mapped.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *chunk = (i as f32).to_le_bytes();
+        }
+        let mut host = [1.0f32, 2.0, 3.0, 4.0];
+        let reg = ctx
+            .register(host.as_mut_ptr().cast(), size_of_val(&host))
+            .expect("register");
+        let src = "\
 #include <metal_stdlib>
 using namespace metal;
 kernel void inc(constant ulong& dst_addr [[buffer(0)]],
@@ -42,61 +45,60 @@ kernel void inc(constant ulong& dst_addr [[buffer(0)]],
     dst[i] += add[i];
 }
 ";
-    let kernel = ctx.compile_kernel(src, "inc").expect("compile");
-    let mut args = KernelArgs::new();
-    args.u64(buf.device_ptr()).device_ptr(reg);
-    ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args)
-        .expect("launch");
-    let graph = ctx
-        .capture(|| -> Result<(), crate::Error> {
-            let mut g_args = KernelArgs::new();
-            g_args.u64(buf.device_ptr()).device_ptr(reg);
-            ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut g_args)
-        })
-        .expect("capture");
-    ctx.replay(&graph).expect("replay");
-    ctx.finish().expect("finish");
-    let mut bytes = [0u8; 16];
-    buf.read_bytes(&mut bytes).expect("read");
-    let out: Vec<f32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    assert_eq!(out, [2.0, 5.0, 8.0, 11.0]);
-    ctx.unregister(host.as_mut_ptr().cast());
+        let kernel = ctx.compile_kernel(src, "inc").expect("compile");
+        let mut args = KernelArgs::new();
+        args.u64(buf.device_ptr()).device_ptr(reg);
+        ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args)
+            .expect("launch");
+        let graph = ctx
+            .capture(|| -> Result<(), crate::Error> {
+                let mut g_args = KernelArgs::new();
+                g_args.u64(buf.device_ptr()).device_ptr(reg);
+                ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut g_args)
+            })
+            .expect("capture");
+        ctx.replay(&graph).expect("replay");
+        ctx.finish().expect("finish");
+        let mut bytes = [0u8; 16];
+        buf.read_bytes(&mut bytes).expect("read");
+        let out: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(out, [2.0, 5.0, 8.0, 11.0]);
+        ctx.unregister(host.as_mut_ptr().cast());
+    });
 }
 
 /// Concurrent compiles share one set of pipelines.
 #[test]
 fn compile_race_free() {
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
-    let a = ctx.compile_library(SRC).expect("first library compile");
-    let b = ctx.compile_library(SRC).expect("cached library compile");
-    assert!(std::ptr::eq(
-        objc2::rc::Retained::as_ptr(&a),
-        objc2::rc::Retained::as_ptr(&b)
-    ));
-    let entries = ["pc_k0", "pc_k1", "pc_k2", "pc_k3"];
-    let handles: Vec<_> = (0..8)
-        .map(|_| {
-            std::thread::spawn(move || {
-                let ctx = Context::new().expect("device");
-                for _ in 0..4 {
-                    for e in entries {
-                        ctx.compile_kernel(SRC, e).expect("pipeline compile");
+    with_metal(|ctx| {
+        let a = ctx.compile_library(SRC).expect("first library compile");
+        let b = ctx.compile_library(SRC).expect("cached library compile");
+        assert!(std::ptr::eq(
+            objc2::rc::Retained::as_ptr(&a),
+            objc2::rc::Retained::as_ptr(&b)
+        ));
+        let entries = ["pc_k0", "pc_k1", "pc_k2", "pc_k3"];
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let ctx = Context::new().expect("device");
+                    for _ in 0..4 {
+                        for e in entries {
+                            ctx.compile_kernel(SRC, e).expect("pipeline compile");
+                        }
                     }
-                }
+                })
             })
-        })
-        .collect();
-    for h in handles {
-        h.join().expect("worker panicked: a pipeline race?");
-    }
+            .collect();
+        for h in handles {
+            h.join().expect("worker panicked: a pipeline race?");
+        }
+    });
 }
 
 const CHAIN_SRC: &str = "\
@@ -149,31 +151,35 @@ fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
 /// Captured graphs replay across chunked buffers with barriers.
 #[test]
 fn graph_replay_chunked() {
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
-    let ptr = ctx.alloc(16).expect("alloc");
-    let steps = 700usize;
-    let graph = capture_chain(&ctx, ptr, steps);
-
-    for round in 1..=3 {
-        let init = (round as f32) * 10.0;
-        ctx.upload(ptr, &init.to_le_bytes()).expect("upload");
-        ctx.replay(&graph).expect("replay");
-        ctx.finish().expect("finish");
-        let got = read_f32(&ctx, ptr);
-        let want = init + steps as f32;
-        assert_eq!(got, want, "round {round}: got {got}, want {want}");
-    }
-    // Worker teardown without explicit finish still commits the tail.
-    ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("reset");
-    let (w_ctx, w_graph) = (ctx.clone(), graph.clone());
-    std::thread::spawn(move || w_ctx.replay(&w_graph).expect("worker replay"))
-        .join()
-        .expect("worker join");
-    assert_eq!(read_f32(&ctx, ptr), steps as f32);
-    ctx.free(ptr);
+    with_metal(|ctx| {
+        let ptr = ctx.alloc(16).expect("alloc");
+        let steps = 700usize;
+        let graph = capture_chain(&ctx, ptr, steps);
+        for round in 1..=3 {
+            let init = (round as f32) * 10.0;
+            ctx.upload(ptr, &init.to_le_bytes()).expect("upload");
+            ctx.replay(&graph).expect("replay");
+            ctx.finish().expect("finish");
+            assert_eq!(read_f32(&ctx, ptr), init + steps as f32);
+        }
+        // Worker teardown without explicit finish still commits the tail.
+        ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("reset");
+        let (w_ctx, w_graph) = (ctx.clone(), graph.clone());
+        std::thread::spawn(move || w_ctx.replay(&w_graph).expect("worker replay"))
+            .join()
+            .expect("worker join");
+        assert_eq!(read_f32(&ctx, ptr), steps as f32);
+        // Unretained blit retains buffers freed before finish.
+        let (src, dst) = (ctx.alloc(16).unwrap(), ctx.alloc(16).unwrap());
+        ctx.upload(src, &42.5f32.to_le_bytes()).unwrap();
+        ctx.replay(&graph).unwrap();
+        ctx.copy_d2d(dst, src, 4).unwrap();
+        ctx.free(src);
+        ctx.finish().unwrap();
+        assert_eq!(read_f32(&ctx, dst), 42.5);
+        ctx.free(dst);
+        ctx.free(ptr);
+    });
 }
 
 /// Capture guards, mode flips, and mixed replay paths work.
@@ -288,47 +294,58 @@ fn disk_cache_round_trip() {
 /// Tuned chunks honor barriers without exhausting the command queue.
 #[test]
 fn graph_replay_tuned_chunks() {
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
-    let ptr = ctx.alloc(16).expect("alloc");
-    for (steps, chunks) in [(700, (8, 32)), (700, (256, 2048)), (9000, (8, 32))] {
-        let graph = capture_chain(&ctx, ptr, steps);
-        ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("upload");
-        ctx.replay_chunks(&graph, chunks).expect("replay_chunks");
-        ctx.finish().expect("finish");
-        assert_eq!(read_f32(&ctx, ptr), steps as f32);
-    }
-    ctx.free(ptr);
+    with_metal(|ctx| {
+        let ptr = ctx.alloc(16).expect("alloc");
+        for (steps, chunks) in [(700, (8, 32)), (700, (256, 2048)), (9000, (8, 32))] {
+            let graph = capture_chain(&ctx, ptr, steps);
+            ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("upload");
+            ctx.replay_chunks(&graph, chunks).expect("replay_chunks");
+            ctx.finish().expect("finish");
+            assert_eq!(read_f32(&ctx, ptr), steps as f32);
+        }
+        ctx.free(ptr);
+    });
 }
 
 #[test]
 fn metal_queue_fence() {
     use crate::device::{DeviceBuffer, QueueFence};
+    use objc2_metal::{MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
     use std::sync::Arc;
     use tessera_mem::Backing;
 
-    let Ok(ctx) = Context::new() else {
-        return;
-    };
+    let Ok(ctx) = Context::new() else { return };
     let f = Arc::new(QueueFence::new());
     let pin = DeviceBuffer::pinned(&ctx, 16)
         .unwrap()
-        .with_fence(Arc::clone(&f));
-    let dev = DeviceBuffer::alloc(&ctx, 16)
-        .unwrap()
-        .with_fence(Arc::clone(&f));
+        .with_fence(f.clone());
+    let dev = DeviceBuffer::alloc(&ctx, 16).unwrap().with_fence(f.clone());
     let t = ctx.note_queued();
     f.mark(&ctx, t);
     let err = std::thread::spawn(move || {
         pin.download(0, &mut [0; 4]).is_err()
             && dev.download(0, &mut [0; 4]).is_err()
             && dev.read_bytes(&mut [0; 4]).is_err()
-    })
-    .join()
-    .unwrap();
-    assert!(err);
+    });
+    assert!(err.join().unwrap());
     ctx.finish().unwrap();
     assert!(ctx.finished_ticket() >= t && f.sync(&ctx).is_ok());
+    // Cross-thread mark poisons instead of overwriting the owner.
+    f.mark(&ctx, ctx.note_queued());
+    let (f2, c2) = (f.clone(), ctx.clone());
+    std::thread::spawn(move || f2.mark(&c2, c2.note_queued()))
+        .join()
+        .unwrap();
+    assert!(f.is_poisoned() && f.check_access(&ctx).is_err() && f.sync(&ctx).is_err());
+    // Failed command status and failed tickets block sync.
+    let d = MTLCreateSystemDefaultDevice().unwrap();
+    let cmd = d.newCommandQueue().unwrap().commandBuffer().unwrap();
+    assert!(super::check_cmd(&cmd).is_err());
+    f.clear();
+    let dev = DeviceBuffer::alloc(&ctx, 16).unwrap().with_fence(f.clone());
+    let tf = ctx.note_queued();
+    f.mark(&ctx, tf);
+    super::fail_ticket(ctx.id(), tf);
+    ctx.finish().unwrap();
+    assert!(ctx.finished_ticket() < tf && dev.read_bytes(&mut [0; 4]).is_err() && f.is_poisoned());
 }

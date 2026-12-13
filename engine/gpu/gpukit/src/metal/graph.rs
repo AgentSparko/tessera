@@ -59,6 +59,13 @@ unsafe impl Sync for GraphData {}
 #[derive(Clone)]
 pub struct Graph(pub(super) Arc<GraphData>);
 
+/// Resources held alive until unretained command buffers finish.
+#[allow(dead_code)]
+pub(super) enum KeptRef {
+    Graph(Arc<GraphData>),
+    Buf(Buf),
+}
+
 /// In-progress Metal graph capture on one thread.
 pub(super) struct Recording {
     data: GraphData,

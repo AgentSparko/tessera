@@ -360,7 +360,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Drains the device stream.
     pub(crate) fn finish_ctx(&self) -> Result<(), Error> {
+        self.fence.check_access(self.ctx)?;
         self.ctx.finish()?;
+        if self.ctx.thread_local_queue() {
+            self.fence.sync(self.ctx)?;
+        }
         self.fence.clear();
         Ok(())
     }
