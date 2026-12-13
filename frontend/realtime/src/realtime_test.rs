@@ -222,6 +222,7 @@ fn realtime_pipeline() {
         diarize: None,
         speech: None,
         stream_asr: None,
+        detect: None,
         strict: false,
         asks: None,
         tune: None,

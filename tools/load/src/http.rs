@@ -126,3 +126,47 @@ pub(crate) fn complete(agent: &ureq::Agent, url: &str, body: &str) -> Result<Sam
         latency_ms,
     })
 }
+
+/// Minimal valid 1x1 RGB PNG fallback when `--image` is omitted.
+pub(crate) const FALLBACK_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[derive(Deserialize)]
+struct DetectOut {
+    #[serde(default)]
+    detections: Vec<serde_json::Value>,
+}
+
+/// Sends one `POST /v1/detect` raw image request and times it.
+pub(crate) fn detect(
+    agent: &ureq::Agent,
+    url: &str,
+    content_type: &str,
+    image: &[u8],
+) -> Result<Sample, Failure> {
+    let start = Instant::now();
+    let resp = match agent
+        .post(url)
+        .set("Content-Type", content_type)
+        .send_bytes(image)
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            return Err(format!("HTTP {code}: {text}").into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let parsed: DetectOut = resp.into_json()?;
+    let latency_ms = start.elapsed().as_secs_f64() * 1e3;
+    Ok(Sample {
+        tokens: parsed.detections.len(),
+        ttft_ms: latency_ms,
+        latency_ms,
+    })
+}

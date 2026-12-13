@@ -338,6 +338,13 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
             out["vad"] = "silero_vad".into();
         }
     }
+    if let Some(d) = m.detect.as_deref() {
+        let info = d.info();
+        out["detect"] = true.into();
+        out["image_size"] = info.image_size.into();
+        out["detect_task"] = info.task.into();
+        out["classes"] = info.classes.into();
+    }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();
         out["bytes"] = seat.bytes.into();

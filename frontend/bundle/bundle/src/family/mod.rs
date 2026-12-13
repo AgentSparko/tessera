@@ -17,6 +17,7 @@ pub mod silero_vad;
 mod silero_vad_test;
 pub mod tagger;
 pub mod vae;
+pub mod yolo26;
 
 pub mod mla {
     pub use tessera_bundle_moe::family::mla::{config, release, rules};

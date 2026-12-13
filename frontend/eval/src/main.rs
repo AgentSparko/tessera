@@ -1,5 +1,6 @@
 //! `tessera-eval --model <path> [--recipe <json>] [--m 1,4]`: JSON out.
 
+mod detect;
 mod embed;
 mod forward;
 #[cfg(test)]
@@ -17,7 +18,7 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "usage: tessera-eval --model <path> [--recipe <json>] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--m <list>] [--new <n>] \
 [--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] [--head-dtype <form>] \
-[--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
+[--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--detect-bench <imgsz>] [--image <path>] [--weight-dtype <form>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
 
 /// A checkpoint's slices, as a manifest for the model tests.
 fn manifest(model: &Path) -> Result<String, Failure> {
@@ -50,6 +51,12 @@ struct Args {
     embed: Option<PathBuf>,
     /// Run synthetic embedding benchmark scenarios, then stop.
     embed_bench: Option<String>,
+    /// Run YOLO26 detection benchmark at this image size.
+    detect_bench: Option<u64>,
+    /// Optional image file for `--detect-bench`.
+    image: Option<PathBuf>,
+    /// Optional weight dtype (`f32`, `f16`, `bf16`) for `--detect-bench`.
+    weight_dtype: Option<String>,
     /// Warmup passes for `--embed-bench`.
     warmup: usize,
     /// Timed iterations for `--embed-bench`.
@@ -85,6 +92,9 @@ fn args() -> Option<Args> {
         slices: None,
         embed: None,
         embed_bench: None,
+        detect_bench: None,
+        image: None,
+        weight_dtype: None,
         warmup: 3,
         iters: 10,
         dimensions: None,
@@ -133,6 +143,9 @@ fn args() -> Option<Args> {
             "--slices" => args.slices = Some(value.into()),
             "--embed" => args.embed = Some(value.into()),
             "--embed-bench" => args.embed_bench = Some(value),
+            "--detect-bench" => args.detect_bench = Some(value.parse().ok()?),
+            "--image" => args.image = Some(value.into()),
+            "--weight-dtype" => args.weight_dtype = Some(value),
             "--warmup" => args.warmup = value.parse().ok()?,
             "--iters" => args.iters = value.parse().ok()?,
             "--dimensions" => args.dimensions = Some(value.parse().ok()?),
@@ -347,21 +360,35 @@ fn main() -> ExitCode {
     }
     let backend = tessera_frontend_settings::read().backend;
     eprintln!("backend: {}", backend.name());
-    let report = match (&args.embed, &args.embed_bench) {
-        (Some(texts), _) => {
-            embed::embed(&args.model, texts, args.vectors.as_deref(), args.dimensions)
-                .map(|s| serde_json::to_string_pretty(&s))
-        }
-        (None, Some(spec)) => {
-            embed::bench(&args.model, spec, args.warmup, args.iters, args.dimensions)
-                .map(|b| serde_json::to_string_pretty(&b))
-        }
-        (None, None) => match &args.forward {
-            Some(texts) => {
-                forward::forward(&args.model, texts).map(|p| serde_json::to_string_pretty(&p))
+    let report = if let Some(imgsz) = args.detect_bench {
+        detect::bench(
+            &args.model,
+            imgsz,
+            args.image.as_deref(),
+            args.weight_dtype.as_deref(),
+            args.recipe.as_deref(),
+            args.explain_lowering,
+            args.warmup,
+            args.iters,
+        )
+        .map(|b| serde_json::to_string_pretty(&b))
+    } else {
+        match (&args.embed, &args.embed_bench) {
+            (Some(texts), _) => {
+                embed::embed(&args.model, texts, args.vectors.as_deref(), args.dimensions)
+                    .map(|s| serde_json::to_string_pretty(&s))
             }
-            None => evaluate(&args).map(|r| serde_json::to_string_pretty(&r)),
-        },
+            (None, Some(spec)) => {
+                embed::bench(&args.model, spec, args.warmup, args.iters, args.dimensions)
+                    .map(|b| serde_json::to_string_pretty(&b))
+            }
+            (None, None) => match &args.forward {
+                Some(texts) => {
+                    forward::forward(&args.model, texts).map(|p| serde_json::to_string_pretty(&p))
+                }
+                None => evaluate(&args).map(|r| serde_json::to_string_pretty(&r)),
+            },
+        }
     };
     match report {
         Ok(json) => {
