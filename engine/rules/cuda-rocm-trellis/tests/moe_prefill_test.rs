@@ -844,14 +844,12 @@ fn pf_cuda_wg2_parity() {
     };
     let picks: Vec<u32> = (0..rows).flat_map(route).collect();
     let wts: Vec<f32> = (0..rows * 2).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
-    let (k3, mix, fc) = (
-        "trellis_k3_mul1",
-        "trellis_mix_mul1",
-        "ordered=0 fused_cast=1",
-    );
-    let f16 = "mx8_f16=1 ordered=0 fused_cast=1";
+    let (k3, mix) = ("trellis_k3_mul1", "trellis_mix_mul1");
+    let (fc, f16) = ("ordered=0 fused_cast=1", "mx8_f16=1 ordered=0 fused_cast=1");
     let cases = [
+        ("trellis_k2_mul1", fc),
         (k3, fc),
+        ("trellis_k4_mul1", fc),
         (mix, fc),
         ("trellis_k4_pmul1x_f16", f16),
         ("trellis_k4p5_pmul1x_f16", f16),
