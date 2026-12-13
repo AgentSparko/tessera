@@ -326,16 +326,17 @@ fn dec_flatten_symbols() {
     }
 }
 
-#[test]
-fn dec_cuda_parity() {
+type ParityCase = (usize, bool, &'static [(&'static str, u64)]);
+
+fn run_dec_parity(form_name: &str, k2: usize, bf16_list: &[bool], cases: &[ParityCase]) {
     let Some((settings, plat)) = cuda_runner() else {
         return;
     };
     let g = ergo_moe_graph(R2Cfg::new(4, 2, 256, 256, true, true, false));
-    let form = named(K2).unwrap();
-    let mut rng = Noise(23);
+    let form = named(form_name).unwrap();
+    let mut rng = Noise(23 + k2 as u64);
     let pack = |e: usize, k: usize, n: usize, r: &mut Noise| -> Vec<u8> {
-        let raw: Vec<u8> = (0..(e * n * k * 4 / 16))
+        let raw: Vec<u8> = (0..(e * n * k * k2 / 16))
             .map(|_| (r.word() & 0xFF) as u8)
             .collect();
         trellis::packed(k, n, 0, &raw)
@@ -355,29 +356,8 @@ fn dec_cuda_parity() {
     let sg_out = rand(vec![h], &mut rng);
     let ref_w = vec![sg_in, up_w, up_su, up_sv, dn_w, dn_su, dn_sv, sg_out];
 
-    type ParityCase = (usize, bool, &'static [(&'static str, u64)]);
-    let cases: &[ParityCase] = &[
-        (
-            16,
-            false,
-            &[
-                ("picked_trellis_relu2_decode:group_min_rows", 17),
-                ("picked_trellis_relu2_decode:dual_ob_min_rows", 17),
-                ("picked_trellis_relu2_decode:up_split_k", 2),
-            ],
-        ),
-        (
-            4,
-            true,
-            &[
-                ("picked_trellis_decode:max_rows", 1),
-                ("picked_trellis_relu2_decode:dual_up", 1),
-            ],
-        ),
-        (16, true, &[]),
-    ];
-    for bf16 in [false, true] {
-        let base_dev = r2_device(&plat, [K2, K2], bf16, Compute::Bf16, 1, 0);
+    for &bf16 in bf16_list {
+        let base_dev = r2_device(&plat, [form_name, form_name], bf16, Compute::Bf16, 1, 0);
         for &(rows, grouped, overrides) in cases {
             let mut dev = base_dev.clone();
             for &(k, v) in overrides {
@@ -387,7 +367,7 @@ fn dec_cuda_parity() {
             assert_dec_picked(
                 &plan,
                 Some(grouped),
-                &format!("parity/{bf16}/{rows}/{grouped}"),
+                &format!("{form_name}/{bf16}/{rows}/{grouped}"),
             );
             let mut runner = open(plan, &settings).unwrap();
             for (i, w) in ref_w.iter().enumerate() {
@@ -409,10 +389,74 @@ fn dec_cuda_parity() {
             let lim = if bf16 { 5e-2 } else { 5e-3 };
             assert!(
                 cos > 0.999 && err < lim,
-                "bf16={bf16} r={rows} g={grouped} cos={cos} err={err}"
+                "{form_name} bf16={bf16} r={rows} g={grouped} cos={cos} err={err}"
             );
         }
     }
+}
+
+#[test]
+fn dec_cuda_parity() {
+    run_dec_parity(
+        K2,
+        4,
+        &[false, true],
+        &[
+            (
+                16,
+                false,
+                &[
+                    ("picked_trellis_relu2_decode:group_min_rows", 17),
+                    ("picked_trellis_relu2_decode:dual_ob_min_rows", 17),
+                    ("picked_trellis_relu2_decode:up_split_k", 2),
+                ],
+            ),
+            (
+                4,
+                true,
+                &[
+                    ("picked_trellis_decode:max_rows", 1),
+                    ("picked_trellis_relu2_decode:dual_up", 1),
+                ],
+            ),
+            (16, true, &[]),
+        ],
+    );
+    run_dec_parity(
+        "trellis_k2p5_pmul1x_f16",
+        5,
+        &[true],
+        &[
+            (
+                16,
+                false,
+                &[
+                    ("picked_trellis_relu2_decode:group_min_rows", 17),
+                    ("picked_trellis_relu2_decode:dual_ob_min_rows", 17),
+                    ("picked_trellis_relu2_decode:up_split_k", 2),
+                ],
+            ),
+            (
+                4,
+                true,
+                &[
+                    ("picked_trellis_decode:max_rows", 1),
+                    ("picked_trellis_relu2_decode:up_split_k", 2),
+                    ("picked_trellis_relu2_decode:dual_ob_min_rows", 17),
+                ],
+            ),
+            (
+                16,
+                true,
+                &[
+                    ("picked_trellis_decode:max_rows", 1),
+                    ("picked_trellis_relu2_decode:up_split_k", 1),
+                    ("picked_trellis_relu2_decode:dual_up", 1),
+                    ("picked_trellis_relu2_decode:dual_ob_min_rows", 2),
+                ],
+            ),
+        ],
+    );
 }
 
 #[test]

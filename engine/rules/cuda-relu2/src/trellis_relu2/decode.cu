@@ -125,11 +125,13 @@ static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
 
 #if defined(R2_ONLY_K2) && defined(R2_ONLY_BOOK)
 constexpr u32 R2_K2_WT = 256u * R2_ONLY_K2;
+constexpr bool R2_K2_BATCH = (R2_ONLY_K2 <= 6u);
 #define R2_RUN_ATTR __forceinline__
 template <template <u32, u32> class Run, class... A>
 static __device__ __forceinline__ void r2_k2_dispatch(u32, u32, A&&... a) { Run<R2_ONLY_K2, R2_ONLY_BOOK>::run(static_cast<A&&>(a)...); }
 #else
 constexpr u32 R2_K2_WT = 2048u;
+constexpr bool R2_K2_BATCH = false;
 #define R2_RUN_ATTR __noinline__
 template <template <u32, u32> class Run, class... A>
 static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
@@ -200,52 +202,59 @@ static __device__ __forceinline__ u64 r2_evict_pol() {
 #endif
 }
 
-static __device__ __forceinline__ void r2_ld_k2_evict(
-    const u8* p, bool aligned, u64 pol, u32 dst[4]) {
+template <u32 K2, u32 BOOK>
+static __device__ __forceinline__ void r2_batch_ld(
+    const u8* gb, u32 tid, bool aligned, u64 pol, u32* nw) {
+    if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
+        const u8* p = gb + (tid << 4u);
 #if R2_DEC_K2_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if (aligned) {
-        asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]) : "l"(p), "l"(pol));
-        return;
-    }
+        if (aligned) {
+            asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                : "=r"(nw[0]), "=r"(nw[1]), "=r"(nw[2]), "=r"(nw[3]) : "l"(p), "l"(pol));
+            return;
+        }
 #else
-    (void)pol;
-    if (aligned) {
-        uint4 v = *reinterpret_cast<const uint4*>(p);
-        dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w; return;
-    }
+        (void)pol;
+        if (aligned) {
+            uint4 v = *reinterpret_cast<const uint4*>(p);
+            nw[0] = v.x; nw[1] = v.y; nw[2] = v.z; nw[3] = v.w; return;
+        }
 #endif
-    dst[0] = trellis::ld_nc_u32(p); dst[1] = trellis::ld_nc_u32(p + 4u);
-    dst[2] = trellis::ld_nc_u32(p + 8u); dst[3] = trellis::ld_nc_u32(p + 12u);
+        nw[0] = trellis::ld_nc_u32(p); nw[1] = trellis::ld_nc_u32(p + 4u);
+        nw[2] = trellis::ld_nc_u32(p + 8u); nw[3] = trellis::ld_nc_u32(p + 12u);
+    } else {
+        (void)pol; trellis::blk_load_k2<K2, R2_EVICT>(gb, tid, aligned, nw);
+    }
 }
-
-static __device__ __forceinline__ void r2_st_k2_smem(const u32 reg[4], u32 tid, u32* smem) {
-    reinterpret_cast<uint4*>(smem)[tid] = make_uint4(reg[0], reg[1], reg[2], reg[3]);
+template <u32 K2, u32 BOOK>
+static __device__ __forceinline__ void r2_batch_st(const u32* nw, u32 tid, u32* smem) {
+    if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
+        reinterpret_cast<uint4*>(smem)[tid] = make_uint4(nw[0], nw[1], nw[2], nw[3]);
+    } else trellis::blk_store_k2<K2>(nw, tid, smem);
 }
-
+template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ void r2_k2_mma1(
-    const u32* wt, const u32* xb, u32 j, u32 u_stride,
-    const trellis::word_map& wm, float acc[1][4]) {
+    const u32* wt, const u32* xb, u32 j, u32 u_stride, const trellis::word_map& wm, float acc[1][4]) {
+    constexpr u32 TW = 4u * K2;
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
-        u32 fa[4];
-        trellis::decode_tile_k2<4u, trellis::BOOK_MUL1>(wt + (u * 8u + j) * 16u, wm, fa);
+        u32 fa[4]; trellis::decode_tile_k2<K2, BOOK>(wt + (u * 8u + j) * TW, wm, fa);
         uint2 b2 = *reinterpret_cast<const uint2*>(xb + u * u_stride);
-        u32 fb[2] = {b2.x, b2.y};
-        trellis::mma_m16n8k16(acc[0], fa, fb);
+        u32 fb[2] = {b2.x, b2.y}; trellis::mma_m16n8k16(acc[0], fa, fb);
     }
 }
-
+template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ void r2_k2_mma2(
     const u32* wt0, const u32* wt1, const u32* xb, u32 j, u32 u_stride,
     const trellis::word_map& wm, float acc0[1][4], float acc1[1][4]) {
+    constexpr u32 TW = 4u * K2;
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
         uint2 b2 = *reinterpret_cast<const uint2*>(xb + u * u_stride);
         u32 fb[2] = {b2.x, b2.y}, fa[4];
-        trellis::decode_tile_k2<4u, trellis::BOOK_MUL1>(wt0 + (u * 8u + j) * 16u, wm, fa);
+        trellis::decode_tile_k2<K2, BOOK>(wt0 + (u * 8u + j) * TW, wm, fa);
         trellis::mma_m16n8k16(acc0[0], fa, fb);
-        trellis::decode_tile_k2<4u, trellis::BOOK_MUL1>(wt1 + (u * 8u + j) * 16u, wm, fa);
+        trellis::decode_tile_k2<K2, BOOK>(wt1 + (u * 8u + j) * TW, wm, fa);
         trellis::mma_m16n8k16(acc1[0], fa, fb);
     }
 }
@@ -430,14 +439,13 @@ static __device__ __forceinline__ void r2_up_body(
         if (k_start < k_end) {
             u64 local = input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u));
             if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
-                u32 sG32 = (input_side ? (ffn >> 1u) : 64u) * TB;
                 u32 bm = r2_bm_eff(flags, nr), bwords = bm << 6u, u_stride = bm << 3u;
-                u32 chunk = min(8u, BTAB_W / bwords), nw[4], wbuf = 0u;
+                u32 chunk = min(8u, BTAB_W / bwords), nw[trellis::blk_regs<K2>], wbuf = 0u;
                 u32 blane = (lane < (nr << 2u)) ? lane : 0u;
                 u64 pol = r2_evict_pol();
-                const u8* gb = mat + local * TB + u64(k_start) * sG32 + (tid << 4u);
+                const u8* gb = mat + local * TB + u64(k_start) * sG;
                 bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-                r2_ld_k2_evict(gb, aligned, pol, nw);
+                r2_batch_ld<K2, BOOK>(gb, tid, aligned, pol, nw);
                 for (u32 c0 = k_start; c0 < k_end; c0 += chunk) {
                     u32 nb = min(chunk, k_end - c0);
                     if (c0 > k_start) prim::block_sync();
@@ -445,13 +453,14 @@ static __device__ __forceinline__ void r2_up_body(
                                     c0, nb, j, lane, sm.k.btab);
                     const u32* xb = sm.k.btab + (blane << 1u);
                     for (u32 g = 0u; g < nb; g++) {
-                        r2_st_k2_smem(nw, tid, sm.k.wtiles[wbuf]);
+                        r2_batch_st<K2, BOOK>(nw, tid, sm.k.wtiles[wbuf]);
                         prim::block_sync();
-                        if (c0 + g + 1u < k_end) { gb += sG32; r2_ld_k2_evict(gb, aligned, pol, nw); }
-                        r2_k2_mma1(sm.k.wtiles[wbuf], xb, j, u_stride, wm, acc);
+                        if (c0 + g + 1u < k_end) { gb += sG; r2_batch_ld<K2, BOOK>(gb, tid, aligned, pol, nw); }
+                        r2_k2_mma1<K2, BOOK>(sm.k.wtiles[wbuf], xb, j, u_stride, wm, acc);
                         xb += bwords; wbuf ^= 1u;
                     }
                 }
+                r2_scale_acc<BOOK>(acc);
             } else {
                 const u8* gb = mat + local * TB + u64(k_start) * sG;
                 bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
@@ -507,40 +516,34 @@ static __device__ __forceinline__ void r2_up_body(
         (void)mid_part; (void)cnt; (void)total_rows; (void)sk; (void)sk_idx; (void)row0;
         u32 c1 = c + 1u;
         float acc0[1][4] = {}, acc1[1][4] = {};
-        if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
+        if constexpr (WT_BUFS == 4u && ((K2 == 4u && BOOK == trellis::BOOK_MUL1) || (R2_K2_BATCH && K2 <= 6u))) {
             if (blk_per > 0u) {
-                u32 sG32 = (input_side ? (ffn >> 1u) : 64u) * TB;
-                u32 dgb = (input_side ? 64u : (hidden >> 1u)) * TB;
+                u64 dgb = (input_side ? 64ull : u64(hidden >> 1u)) * u64(TB);
                 u32 bm = r2_bm_eff(flags, nr), bwords = bm << 6u, u_stride = bm << 3u;
-                u32 chunk = min(8u, BTAB_W / bwords), nw0[4], nw1[4], wbuf = 0u;
-                u32 blane = (lane < (nr << 2u)) ? lane : 0u;
-                u64 pol = r2_evict_pol();
-                u64 local0 = input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u));
-                const u8* gb0 = mat + local0 * TB + (tid << 4u);
+                u32 chunk = min(8u, BTAB_W / bwords), wbuf = 0u, blane = (lane < (nr << 2u)) ? lane : 0u;
+                u32 nw0[trellis::blk_regs<K2>], nw1[trellis::blk_regs<K2>]; u64 pol = r2_evict_pol();
+                const u8* gb0 = mat + (input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u))) * TB;
                 bool aligned = (reinterpret_cast<u64>(gb0) & 15ull) == 0ull;
-                r2_ld_k2_evict(gb0, aligned, pol, nw0);
-                if (has1) r2_ld_k2_evict(gb0 + dgb, aligned, pol, nw1);
+                r2_batch_ld<K2, BOOK>(gb0, tid, aligned, pol, nw0);
+                if (has1) r2_batch_ld<K2, BOOK>(gb0 + dgb, tid, aligned, pol, nw1);
                 for (u32 c0 = 0u; c0 < blk_per; c0 += chunk) {
-                    u32 nb = min(chunk, blk_per - c0);
-                    if (c0 > 0u) prim::block_sync();
-                    r2_up_rot_batch(x, signs_in, sur, hidden, flags, xr0, nr, bm, bwords, rid_lane,
-                                    c0, nb, j, lane, sm.k.btab);
+                    u32 nb = min(chunk, blk_per - c0); if (c0 > 0u) prim::block_sync();
+                    r2_up_rot_batch(x, signs_in, sur, hidden, flags, xr0, nr, bm, bwords, rid_lane, c0, nb, j, lane, sm.k.btab);
                     const u32* xb = sm.k.btab + (blane << 1u);
                     for (u32 g = 0u; g < nb; g++) {
-                        u32* w0 = sm.k.wtiles[wbuf << 1u];
-                        u32* w1 = sm.k.wtiles[(wbuf << 1u) | 1u];
-                        r2_st_k2_smem(nw0, tid, w0);
-                        if (has1) r2_st_k2_smem(nw1, tid, w1);
+                        u32* w0 = sm.k.wtiles[wbuf << 1u], *w1 = sm.k.wtiles[(wbuf << 1u) | 1u];
+                        r2_batch_st<K2, BOOK>(nw0, tid, w0); if (has1) r2_batch_st<K2, BOOK>(nw1, tid, w1);
                         prim::block_sync();
                         if (c0 + g + 1u < blk_per) {
-                            gb0 += sG32; r2_ld_k2_evict(gb0, aligned, pol, nw0);
-                            if (has1) r2_ld_k2_evict(gb0 + dgb, aligned, pol, nw1);
+                            gb0 += sG; r2_batch_ld<K2, BOOK>(gb0, tid, aligned, pol, nw0);
+                            if (has1) r2_batch_ld<K2, BOOK>(gb0 + dgb, tid, aligned, pol, nw1);
                         }
-                        if (has1) r2_k2_mma2(w0, w1, xb, j, u_stride, wm, acc0, acc1);
-                        else r2_k2_mma1(w0, xb, j, u_stride, wm, acc0);
+                        if (has1) r2_k2_mma2<K2, BOOK>(w0, w1, xb, j, u_stride, wm, acc0, acc1);
+                        else r2_k2_mma1<K2, BOOK>(w0, xb, j, u_stride, wm, acc0);
                         xb += bwords; wbuf ^= 1u;
                     }
                 }
+                r2_scale_acc<BOOK>(acc0); if (has1) r2_scale_acc<BOOK>(acc1);
             }
         } else {
             u64 local0 = input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u));
@@ -604,13 +607,10 @@ static __device__ __forceinline__ void r2_up_body(
     }
 }
 
-template <bool DUAL>
-struct r2_dec_up_run {
-    template <u32 K2, u32 BOOK>
-    struct at {
-        template <class... A>
-        static __device__ R2_RUN_ATTR void run(A&&... a) {
-            r2_up_body<K2, BOOK, DUAL, R2_K2_WT, 1024u>(static_cast<A&&>(a)...);
+template <bool DUAL, u32 BTAB_W = 1024u, u32 WT_BUFS = 2u> struct r2_dec_up_run {
+    template <u32 K2, u32 BOOK> struct at {
+        template <class... A> static __device__ R2_RUN_ATTR void run(A&&... a) {
+            r2_up_body<K2, BOOK, DUAL, R2_K2_WT, BTAB_W, WT_BUFS>(static_cast<A&&>(a)...);
         }
     };
 };
@@ -634,19 +634,21 @@ struct r2_dec_up_run {
             ds.nr, rid_lane, sm);                                                                  \
     }
 
-#define R2_DEC_UP_DISP(NAME, DUAL, DISP, BLK)                                                      \
+#define R2_DEC_UP_DISP(NAME, DUAL, DISP, BTAB_W, WT_BUFS, BLK)                                     \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_UP_ARGS) {           \
-        TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, 1024u> sm;                                 \
+        TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, BTAB_W, WT_BUFS> sm;                       \
         u32 c, sk_idx, slot, rid_lane; bool has1; r2_dec_slot ds;                                  \
         if (!r2_up_setup<DUAL>(meta, up_w, total_rows, hidden, ffn, count, repeat, first, sk, uk2, \
                                flags, c, has1, sk_idx, slot, rid_lane, ds)) return;                \
-        DISP<r2_dec_up_run<DUAL>::at>(ds.ek, ubook, x, signs_in, up_w, ds.mat, up_su, up_sv,       \
-                                      down_su, down_btab, mid_part, cnt, total_rows, hidden, ffn,  \
-                                      repeat, sk, flags, c, has1, sk_idx, slot, ds.raw, ds.row0,   \
-                                      ds.nr, rid_lane, sm);                                        \
+        DISP<r2_dec_up_run<DUAL, BTAB_W, WT_BUFS>::at>(                                            \
+            ds.ek, ubook, x, signs_in, up_w, ds.mat, up_su, up_sv, down_su, down_btab, mid_part,   \
+            cnt, total_rows, hidden, ffn, repeat, sk, flags, c, has1, sk_idx, slot, ds.raw,        \
+            ds.row0, ds.nr, rid_lane, sm);                                                         \
     }
-#define R2_DEC_UP_GEN(NAME, DUAL) R2_DEC_UP_DISP(NAME, DUAL, r2_dispatch, R2_DEC_GEN_BLK)
-#define R2_DEC_UP_K2(NAME, DUAL) R2_DEC_UP_DISP(NAME, DUAL, r2_k2_dispatch, R2_DEC_K2_GEN_BLK)
+#define R2_DEC_UP_GEN(NAME, DUAL) R2_DEC_UP_DISP(NAME, DUAL, r2_dispatch, 1024u, 2u, R2_DEC_GEN_BLK)
+#define R2_DEC_UP_K2(NAME, DUAL)                                                                   \
+    R2_DEC_UP_DISP(NAME, DUAL, r2_k2_dispatch, ((R2_K2_BATCH && (DUAL)) ? 2048u : 1024u),          \
+                   ((R2_K2_BATCH && (DUAL)) ? 4u : 2u), R2_DEC_K2_GEN_BLK)
 
 #if !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 1
@@ -773,52 +775,44 @@ static __device__ __forceinline__ const u8* r2_ob_ptr(
     return mat + blk * u64(tb);
 }
 
-template <bool DUAL, u32 WT_WORDS, u32 BTAB_W, u32 WT_BUFS>
+template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS, u32 BTAB_W, u32 WT_BUFS>
 static __device__ __forceinline__ void r2_dn_k2_loop(
     const u32* bbase, const u8* base0, u32 chunks, u32 out_dim, u32 ffn, u32 bm, u32 bwords, u32 nr,
     bool input_side, bool has1, u32 tid, u32 j, u32 lane, const trellis::word_map& wm,
     r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS>& sm, float acc0[1][4], float acc1[1][4]) {
     if (chunks == 0u) return;
-    u32 sG32 = (input_side ? (out_dim >> 1u) : 64u) * 64u, u_stride = bm << 3u;
-    u32 dgb = (input_side ? 64u : (ffn >> 1u)) * 64u;
-    u32 chunk = min(chunks, BTAB_W / bwords), nw0[4], nw1[4], wbuf = 0u;
-    u32 blane = (lane < (nr << 2u)) ? lane : 0u;
-    u64 pol = r2_evict_pol();
-    const u8* gb0 = base0 + (tid << 4u);
-    bool aligned = (reinterpret_cast<u64>(gb0) & 15ull) == 0ull;
-    r2_ld_k2_evict(gb0, aligned, pol, nw0);
-    if constexpr (DUAL) { if (has1) r2_ld_k2_evict(gb0 + dgb, aligned, pol, nw1); }
+    constexpr u32 TB = 16u * K2;
+    u64 sG = (input_side ? u64(out_dim >> 1u) : 64ull) * u64(TB), dgb = (input_side ? 64ull : u64(ffn >> 1u)) * u64(TB);
+    u32 u_stride = bm << 3u, chunk = min(chunks, BTAB_W / bwords), wbuf = 0u;
+    u32 nw0[trellis::blk_regs<K2>], nw1[DUAL ? trellis::blk_regs<K2> : 1u];
+    u32 blane = (lane < (nr << 2u)) ? lane : 0u; u64 pol = r2_evict_pol();
+    const u8* gb0 = base0; bool aligned = (reinterpret_cast<u64>(gb0) & 15ull) == 0ull;
+    r2_batch_ld<K2, BOOK>(gb0, tid, aligned, pol, nw0);
+    if constexpr (DUAL) { if (has1) r2_batch_ld<K2, BOOK>(gb0 + dgb, tid, aligned, pol, nw1); }
     for (u32 c0 = 0u; c0 < chunks; c0 += chunk) {
-        u32 nb = min(chunk, chunks - c0);
-        if (c0 > 0u) prim::block_sync();
+        u32 nb = min(chunk, chunks - c0); if (c0 > 0u) prim::block_sync();
         u32 n_v4 = (nb * bwords) >> 2u;
         const uint4* src = reinterpret_cast<const uint4*>(bbase + u64(c0) * bwords);
         uint4* dst = reinterpret_cast<uint4*>(sm.k.btab);
-        if constexpr (DUAL) {
-            for (u32 i = tid; i < n_v4; i += 256u) dst[i] = src[i];
-        } else if (tid < n_v4) {
-            dst[tid] = src[tid];
-        }
+        if constexpr (BTAB_W > 1024u) { for (u32 i = tid; i < n_v4; i += 256u) dst[i] = src[i]; }
+        else if (tid < n_v4) dst[tid] = src[tid];
         const u32* xb = sm.k.btab + (blane << 1u);
         for (u32 g = 0u; g < nb; g++) {
-            u32* w0 = sm.k.wtiles[DUAL ? (wbuf << 1u) : wbuf];
-            u32* w1 = DUAL ? sm.k.wtiles[(wbuf << 1u) | 1u] : nullptr;
-            r2_st_k2_smem(nw0, tid, w0);
-            if constexpr (DUAL) { if (has1) r2_st_k2_smem(nw1, tid, w1); }
+            u32* w0 = sm.k.wtiles[DUAL ? (wbuf << 1u) : wbuf], *w1 = DUAL ? sm.k.wtiles[(wbuf << 1u) | 1u] : nullptr;
+            r2_batch_st<K2, BOOK>(nw0, tid, w0);
+            if constexpr (DUAL) { if (has1) r2_batch_st<K2, BOOK>(nw1, tid, w1); }
             prim::block_sync();
             if (c0 + g + 1u < chunks) {
-                gb0 += sG32; r2_ld_k2_evict(gb0, aligned, pol, nw0);
-                if constexpr (DUAL) { if (has1) r2_ld_k2_evict(gb0 + dgb, aligned, pol, nw1); }
+                gb0 += sG; r2_batch_ld<K2, BOOK>(gb0, tid, aligned, pol, nw0);
+                if constexpr (DUAL) { if (has1) r2_batch_ld<K2, BOOK>(gb0 + dgb, tid, aligned, pol, nw1); }
             }
-            if constexpr (DUAL) {
-                if (has1) r2_k2_mma2(w0, w1, xb, j, u_stride, wm, acc0, acc1);
-                else r2_k2_mma1(w0, xb, j, u_stride, wm, acc0);
-            } else {
-                r2_k2_mma1(w0, xb, j, u_stride, wm, acc0);
-            }
+            if constexpr (DUAL) { if (has1) r2_k2_mma2<K2, BOOK>(w0, w1, xb, j, u_stride, wm, acc0, acc1); else r2_k2_mma1<K2, BOOK>(w0, xb, j, u_stride, wm, acc0); }
+            else r2_k2_mma1<K2, BOOK>(w0, xb, j, u_stride, wm, acc0);
             xb += bwords; wbuf ^= 1u;
         }
     }
+    r2_scale_acc<BOOK>(acc0);
+    if constexpr (DUAL) { if (has1) r2_scale_acc<BOOK>(acc1); }
 }
 
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS, u32 BTAB_W, u32 WT_BUFS = 2u>
@@ -838,9 +832,9 @@ static __device__ __forceinline__ void r2_dn_body(
 
     if constexpr (!DUAL) {
         float acc[1][4] = {}, unused[1][4] = {};
-        if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
-            r2_dn_k2_loop<false>(bbase, base0, chunks, out_dim, ffn, bm, bwords, nr, input_side,
-                                 false, tid, j, lane, wm, sm, acc, unused);
+        if constexpr ((K2 == 4u && BOOK == trellis::BOOK_MUL1) || (R2_K2_BATCH && K2 <= 6u)) {
+            r2_dn_k2_loop<K2, BOOK, false>(bbase, base0, chunks, out_dim, ffn, bm, bwords, nr,
+                                           input_side, false, tid, j, lane, wm, sm, acc, unused);
         } else {
             bool aln0 = (reinterpret_cast<u64>(base0) & 15ull) == 0ull;
             u32 n_v4 = bwords >> 2u, nw[8], buf = 0u;
@@ -869,9 +863,9 @@ static __device__ __forceinline__ void r2_dn_body(
     } else {
         u32 ob1 = ob0 + 1u;
         float acc0[1][4] = {}, acc1[1][4] = {};
-        if constexpr (K2 == 4u && BOOK == trellis::BOOK_MUL1) {
-            r2_dn_k2_loop<true>(bbase, base0, chunks, out_dim, ffn, bm, bwords, nr, input_side,
-                                has1, tid, j, lane, wm, sm, acc0, acc1);
+        if constexpr (WT_BUFS == 4u && ((K2 == 4u && BOOK == trellis::BOOK_MUL1) || (R2_K2_BATCH && K2 <= 6u))) {
+            r2_dn_k2_loop<K2, BOOK, true>(bbase, base0, chunks, out_dim, ffn, bm, bwords, nr,
+                                          input_side, has1, tid, j, lane, wm, sm, acc0, acc1);
         } else {
             const u8* w0 = base0;
             const u8* w1 = has1 ? r2_ob_ptr(mat, ob1, ffn, input_side, TB) : base0;
@@ -928,13 +922,10 @@ static __device__ __forceinline__ void r2_dn_body(
     }
 }
 
-template <bool DUAL>
-struct r2_dec_dn_run {
-    template <u32 K2, u32 BOOK>
-    struct at {
-        template <class... A>
-        static __device__ R2_RUN_ATTR void run(A&&... a) {
-            r2_dn_body<K2, BOOK, DUAL, R2_K2_WT, 1024u>(static_cast<A&&>(a)...);
+template <bool DUAL, u32 BTAB_W = 1024u, u32 WT_BUFS = 2u> struct r2_dec_dn_run {
+    template <u32 K2, u32 BOOK> struct at {
+        template <class... A> static __device__ R2_RUN_ATTR void run(A&&... a) {
+            r2_dn_body<K2, BOOK, DUAL, R2_K2_WT, BTAB_W, WT_BUFS>(static_cast<A&&>(a)...);
         }
     };
 };
@@ -956,18 +947,20 @@ struct r2_dec_dn_run {
             count, flags, ob0, has1, slot, ds.raw, ds.nr, sm);                                     \
     }
 
-#define R2_DEC_DN_DISP(NAME, DUAL, DISP, BLK)                                                      \
+#define R2_DEC_DN_DISP(NAME, DUAL, DISP, BTAB_W, WT_BUFS, BLK)                                     \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_DN_ARGS) {           \
-        TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, 1024u> sm;                                 \
+        TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, BTAB_W, WT_BUFS> sm;                       \
         u32 ob0, slot; bool has1; r2_dec_slot ds;                                                  \
         if (!r2_dn_setup<DUAL>(meta, down_w, out, total_rows, out_dim, ffn, count, first, dk2,     \
                                flags, ob0, has1, slot, ds)) return;                                \
-        DISP<r2_dec_dn_run<DUAL>::at>(ds.ek, dbook, down_btab, meta, down_w, ds.mat, down_sv,      \
-                                      signs_out, out, total_rows, out_dim, ffn, count, flags, ob0, \
-                                      has1, slot, ds.raw, ds.nr, sm);                              \
+        DISP<r2_dec_dn_run<DUAL, BTAB_W, WT_BUFS>::at>(                                            \
+            ds.ek, dbook, down_btab, meta, down_w, ds.mat, down_sv, signs_out, out, total_rows,    \
+            out_dim, ffn, count, flags, ob0, has1, slot, ds.raw, ds.nr, sm);                       \
     }
-#define R2_DEC_DN_GEN(NAME, DUAL) R2_DEC_DN_DISP(NAME, DUAL, r2_dispatch, R2_DEC_GEN_BLK)
-#define R2_DEC_DN_K2(NAME, DUAL) R2_DEC_DN_DISP(NAME, DUAL, r2_k2_dispatch, R2_DEC_K2_GEN_BLK)
+#define R2_DEC_DN_GEN(NAME, DUAL) R2_DEC_DN_DISP(NAME, DUAL, r2_dispatch, 1024u, 2u, R2_DEC_GEN_BLK)
+#define R2_DEC_DN_K2(NAME, DUAL)                                                                   \
+    R2_DEC_DN_DISP(NAME, DUAL, r2_k2_dispatch, ((R2_K2_BATCH && (DUAL)) ? 2048u : 1024u),          \
+                   ((R2_K2_BATCH && (DUAL)) ? 4u : 2u), R2_DEC_K2_GEN_BLK)
 
 #if !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2

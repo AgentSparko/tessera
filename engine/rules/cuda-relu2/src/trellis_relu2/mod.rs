@@ -282,29 +282,45 @@ fn dec_entry(
     (names[idx], false, smem)
 }
 
+fn k2_gen_smem(k2: u32, dual: bool, up: bool) -> usize {
+    if !matches!(k2, 3..=6) {
+        return if up { DEC_UP_GEN_SMEM } else { DEC_DN_GEN_SMEM };
+    }
+    let wt = 256 * k2 as usize;
+    let (btab, wbufs) = if dual { (2048, 4) } else { (1024, 2) };
+    (btab + wbufs * wt) * 4
+}
+
 fn dec_up_entry(k: &Relu2DecUp) -> (&'static str, bool, usize) {
     let names = if k.dual_up { &UP2_NAMES } else { &UP1_NAMES };
+    let grouped = (k.flags & R2_GROUPED) != 0;
     let k2_smem = if k.dual_up {
         DEC_UP2_K2_SMEM
-    } else if (k.flags & R2_GROUPED) == 0 {
+    } else if !grouped {
         DEC_UP_K2_SMEM_12K
     } else {
         DEC_UP_K2_SMEM
+    };
+    let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
+        k2_gen_smem(k.opts.k2, k.dual_up, true)
+    } else {
+        DEC_UP_GEN_SMEM
     };
     dec_entry(
         k.opts.book,
         k.opts.k2,
         names,
-        [k2_smem, DEC_UP_K3_SMEM, DEC_UP_GEN_SMEM],
+        [k2_smem, DEC_UP_K3_SMEM, gen_smem],
     )
 }
 
 fn dec_up_source(k: &Relu2DecUp) -> Source {
     let (entry, k2_gen, _) = dec_up_entry(k);
     let mut defs = vec![("R2_ONLY_KIND", if k.dual_up { 4 } else { 1 })];
+    let ungrouped = !k.dual_up && (k.flags & R2_GROUPED) == 0;
     if k2_gen {
         defs.push(("R2_ONLY_K2_GEN", 1));
-    } else if !k.dual_up && (k.flags & R2_GROUPED) == 0 && k.opts.book == 1 && k.opts.k2 == 4 {
+    } else if ungrouped && k.opts.book == 1 && k.opts.k2 == 4 {
         defs.push(("R2_UP_BTAB", 1024));
     }
     push_tune_defs(&mut defs, k.opts);
@@ -457,11 +473,16 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
     } else {
         DEC_DN_K2_SMEM
     };
+    let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
+        k2_gen_smem(k.opts.k2, k.dual_ob, false)
+    } else {
+        DEC_DN_GEN_SMEM
+    };
     dec_entry(
         k.opts.book,
         k.opts.k2,
         names,
-        [k2_smem, DEC_DN_K3_SMEM, DEC_DN_GEN_SMEM],
+        [k2_smem, DEC_DN_K3_SMEM, gen_smem],
     )
 }
 
