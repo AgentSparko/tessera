@@ -19,6 +19,7 @@ const WIDE: u32 = u32::MAX;
 pub struct Entry {
     pub start: u64,
     pub len: u64,
+    pub compressed: bool,
 }
 
 fn bad(what: impl std::fmt::Display) -> Error {
@@ -113,7 +114,7 @@ fn plain(name: &str) -> bool {
         && name.split('/').all(|part| !part.is_empty() && part != "..")
 }
 
-/// Every entry by name. Entries must be stored, not compressed.
+/// Every entry by name. Encrypted entries are rejected.
 pub fn entries(file: &fs::File) -> Result<BTreeMap<String, Entry>, Error> {
     let size = file.metadata()?.len();
     let (at, len, count) = directory(file, size)?;
@@ -134,9 +135,10 @@ pub fn entries(file: &fs::File) -> Result<BTreeMap<String, Entry>, Error> {
         let tail = tail.ok_or_else(|| bad("the directory ends early"))?;
         let name = std::str::from_utf8(&tail[..lens[0]]).map_err(bad)?;
         let [stored, packed, local] = widen(&tail[lens[0]..lens[0] + lens[1]], fields)?;
-        if flags & 1 != 0 || method != 0 || stored != packed {
-            return Err(bad(format_args!("{name} is encrypted or compressed")));
+        if flags & 1 != 0 {
+            return Err(bad(format_args!("{name} is encrypted")));
         }
+        let compressed = method != 0 || stored != packed;
         if !plain(name) {
             return Err(bad(format_args!("{name:?} leaves the archive")));
         }
@@ -148,10 +150,14 @@ pub fn entries(file: &fs::File) -> Result<BTreeMap<String, Entry>, Error> {
         let start = local
             .checked_add(skip)
             .ok_or_else(|| bad(format_args!("{name} runs past the end")))?;
-        if start.checked_add(stored).is_none_or(|end| end > size) {
+        if start.checked_add(packed).is_none_or(|end| end > size) {
             return Err(bad(format_args!("{name} runs past the end")));
         }
-        let entry = Entry { start, len: stored };
+        let entry = Entry {
+            start,
+            len: stored,
+            compressed,
+        };
         if out.insert(name.to_string(), entry).is_some() {
             return Err(bad(format_args!("{name} appears twice")));
         }

@@ -206,41 +206,43 @@ fn reads_contiguous_and_strided() {
 
 #[test]
 fn reads_module_tree_checkpoint() {
-    let mut p = b"\x80\x02}".to_vec();
-    for s in [
-        &text("model")[..],
-        b"cultralytics.nn.tasks\nDetectionModel\n)\x81q\x01}",
-        &text("_modules"),
-        b"ccollections\nOrderedDict\n)R",
-        &text("0"),
-        b"ctorch.nn.modules.conv\nConv2d\n)\x81}",
-        &text("_parameters"),
-        b"}",
-        &text("weight"),
-        b"ctorch._utils\n_rebuild_tensor_v2\n((",
-        &text("storage"),
-        b"ctorch\nFloatStorage\n",
-        &text("0"),
-        &text("cpu"),
-        b"K\x02tQK\x00K\x02\x85K\x01\x85\x89}tRss",
-        &text("eps"),
-        b"G",
-        &0.001f64.to_be_bytes(),
-        b"sbss",
-        &text("names"),
-        b"}K\x00",
-        &text("person"),
-        b"ssbs.",
-    ] {
-        p.extend(s);
-    }
-    let data: Vec<u8> = [1.5f32, -2.5]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let mut p = b"\x80\x02}X\x05\x00\x00\x00modelcultralytics.nn.tasks\nDetectionModel\n)\x81q\x01}X\x08\x00\x00\x00_modulesccollections\nOrderedDict\n)RX\x01\x00\x00\x000ctorch.nn.modules.conv\nConv2d\n)\x81}X\x0b\x00\x00\x00_parameters}X\x06\x00\x00\x00weightctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x02tQK\x00K\x02\x85K\x01\x85\x89}tRssX\x03\x00\x00\x00epsG".to_vec();
+    p.extend(0.001f64.to_be_bytes());
+    p.extend(b"sbssX\x05\x00\x00\x00names}K\x00X\x06\x00\x00\x00personssbs.");
+    let data = [1.5f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
     let t = Torch::open(&archive("modtree", &[("data.pkl", p), ("data/0", data)])).unwrap();
     assert_eq!(t.floats("0.weight").unwrap(), [1.5, -2.5]);
     assert_eq!(t.scalar("0.eps"), Some(0.001));
     assert_eq!(t.labels().get(&0).map(String::as_str), Some("person"));
     assert!(parse(b"\x80\x02cbuiltins\ndict\n)\x81.").is_err());
+}
+
+#[test]
+fn reads_torchscript_constants() {
+    let body = [1.5f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat();
+    let p = b"\x80\x02(ctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x02tQK\x00(K\x02t(K\x01t\x89ccollections\nOrderedDict\n)RtRt.".to_vec();
+    let path = archive(
+        "ts_const",
+        &[
+            ("data.pkl", b"\x80\x02c__torch__\nM\n)R.".to_vec()),
+            ("constants.pkl", p),
+            ("constants/0", body),
+            ("code/m.py", vec![0]),
+        ],
+    );
+    let mut raw = std::fs::read(&path).unwrap();
+    let cd: Vec<_> = (0..raw.len())
+        .filter(|&i| raw[i..].starts_with(b"PK\x01\x02"))
+        .collect();
+    raw[cd[3] + 10] = 8;
+    std::fs::write(&path, &raw).unwrap();
+    let t = Torch::open(&path).unwrap();
+    assert_eq!(t.shape("constants.0"), Some(&[2][..]));
+    assert_eq!(t.floats("constants.0").unwrap(), [1.5, -2.0]);
+    for (idx, off, val) in [(2, 10, 8), (1, 10, 8), (3, 8, 1)] {
+        let mut b = raw.clone();
+        b[cd[idx] + off] = val;
+        std::fs::write(&path, &b).unwrap();
+        assert!(matches!(Torch::open(&path), Err(Error::Format(_))));
+    }
 }

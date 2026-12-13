@@ -3,6 +3,9 @@
 pub(crate) mod audio_codec;
 pub mod encoder;
 pub mod flux2;
+pub mod mobileclip2;
+#[cfg(test)]
+mod mobileclip2_test;
 pub mod modded_dac;
 pub mod nemotron_asr_stream;
 pub mod nemotron_diar;

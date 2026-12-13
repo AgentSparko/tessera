@@ -70,17 +70,13 @@ fn read_labels(v: Value, labels: &mut BTreeMap<usize, String>) {
 
 /// Records a scalar or string metadata leaf under `path`.
 fn put_meta(path: String, v: Value, out: &mut Extracted) {
-    let val = match v {
-        Value::Float(x) => x,
-        Value::Int(n) => n as f64,
-        Value::Bool(b) => f64::from(b),
-        Value::Str(s) => {
-            out.strings.insert(path, s);
-            return;
-        }
-        _ => return,
-    };
-    out.scalars.insert(path, val);
+    match v {
+        Value::Float(x) => _ = out.scalars.insert(path, x),
+        Value::Int(n) => _ = out.scalars.insert(path, n as f64),
+        Value::Bool(b) => _ = out.scalars.insert(path, f64::from(b)),
+        Value::Str(s) => _ = out.strings.insert(path, s),
+        _ => {}
+    }
 }
 
 /// Extracts scalar and string metadata from a nested config dict.
@@ -151,37 +147,27 @@ fn extract(root: Value) -> Extracted {
                 walk_module("", chosen, &mut out);
             }
         }
-        other => flatten("", other, &mut out.tensors, &mut out.scalars),
+        other => flatten("", other, &mut out),
     }
     out
 }
 
 /// Tensors and numeric scalars under `name` in nested dicts.
-fn flatten(
-    name: &str,
-    v: Value,
-    tensors: &mut BTreeMap<String, View>,
-    scalars: &mut BTreeMap<String, f64>,
-) {
+fn flatten(name: &str, v: Value, out: &mut Extracted) {
     match v {
-        Value::Tensor(view) => {
-            tensors.insert(name.to_string(), view);
-        }
-        Value::Float(x) if !name.is_empty() => {
-            scalars.insert(name.to_string(), x);
-        }
-        Value::Int(n) if !name.is_empty() => {
-            scalars.insert(name.to_string(), n as f64);
-        }
+        Value::Tensor(view) => _ = out.tensors.insert(name.into(), view),
+        Value::Float(x) if !name.is_empty() => _ = out.scalars.insert(name.into(), x),
+        Value::Int(n) if !name.is_empty() => _ = out.scalars.insert(name.into(), n as f64),
         Value::Dict(pairs) => {
             for (k, v) in pairs {
-                let Value::Str(k) = k else { continue };
-                let joined = if name.is_empty() {
-                    k
-                } else {
-                    format!("{name}.{k}")
-                };
-                flatten(&joined, v, tensors, scalars);
+                if let Value::Str(k) = k {
+                    flatten(&join_path(name, &k), v, out);
+                }
+            }
+        }
+        Value::Tuple(items) => {
+            for (i, v) in items.into_iter().enumerate() {
+                flatten(&join_path(name, &i.to_string()), v, out);
             }
         }
         _ => {}
@@ -227,44 +213,19 @@ fn is_contiguous(view: &View) -> bool {
 
 /// Widens contiguous bytes of `dtype` into f32 values.
 fn widen_contiguous(dtype: DType, bytes: &[u8]) -> Vec<f32> {
+    fn map<const N: usize>(b: &[u8], f: fn([u8; N]) -> f32) -> Vec<f32> {
+        b.as_chunks::<N>().0.iter().copied().map(f).collect()
+    }
     match dtype {
-        DType::F64 => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| f64::from_le_bytes(*c) as f32)
-            .collect(),
-        DType::F32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
+        DType::F64 => map(bytes, |c| f64::from_le_bytes(c) as f32),
+        DType::F32 => map(bytes, f32::from_le_bytes),
         DType::F16 => F16::floats(bytes),
-        DType::Bf16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
-            .collect(),
-        DType::I64 => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| i64::from_le_bytes(*c) as f32)
-            .collect(),
-        DType::I32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_le_bytes(*c) as f32)
-            .collect(),
-        DType::I16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| i16::from_le_bytes(*c) as f32)
-            .collect(),
+        DType::Bf16 => map(bytes, |c| {
+            f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)
+        }),
+        DType::I64 => map(bytes, |c| i64::from_le_bytes(c) as f32),
+        DType::I32 => map(bytes, |c| i32::from_le_bytes(c) as f32),
+        DType::I16 => map(bytes, |c| i16::from_le_bytes(c) as f32),
         DType::I8 => bytes.iter().map(|&b| b as i8 as f32).collect(),
         DType::U8 | DType::Bool => bytes.iter().map(|&b| f32::from(b)).collect(),
     }
@@ -327,18 +288,14 @@ impl Torch {
         let file = fs::File::open(path)?;
         let size = file.metadata()?.len();
         let entries = zip::entries(&file)?;
-        let mut pickles = entries.keys().filter_map(|n| n.strip_suffix("/data.pkl"));
-        let (Some(root), None) = (pickles.next(), pickles.next()) else {
-            return Err(bad("want one data.pkl"));
-        };
-        let root = root.to_string();
-        if root.contains('/') || entries.keys().any(|n| !n.starts_with(&format!("{root}/"))) {
-            return Err(bad("an entry lies outside the archive's directory"));
-        }
+        let root = archive_root(&entries)?;
         let read = |name: &str, most: usize| -> Result<Option<Vec<u8>>, Error> {
             let Some(e) = entries.get(&format!("{root}/{name}")) else {
                 return Ok(None);
             };
+            if e.compressed {
+                return Err(bad(format_args!("{name} is compressed")));
+            }
             if e.len > most as u64 {
                 return Err(bad(format_args!("{name} is too large")));
             }
@@ -349,13 +306,32 @@ impl Torch {
         {
             return Err(bad("big-endian storages are unsupported"));
         }
-        let pkl = read("data.pkl", MAX_PICKLE)?.expect("found above");
-        let extracted = extract(pickle::parse(&pkl)?);
+        let has_data = entries
+            .keys()
+            .any(|n| n.starts_with(&format!("{root}/data/")));
+        let is_ts = !has_data && entries.contains_key(&format!("{root}/constants.pkl"));
+        let (pkl_name, dir) = match is_ts {
+            true => ("constants.pkl", "constants"),
+            false => ("data.pkl", "data"),
+        };
+        let pkl =
+            read(pkl_name, MAX_PICKLE)?.ok_or_else(|| bad(format_args!("missing {pkl_name}")))?;
+        let parsed = pickle::parse(&pkl)?;
+        let extracted = if is_ts {
+            let mut out = Extracted::default();
+            flatten("constants", parsed, &mut out);
+            out
+        } else {
+            extract(parsed)
+        };
         let mut views = BTreeMap::new();
         for (name, view) in extracted.tensors {
             let s = &view.storage;
-            let entry = entries.get(&format!("{root}/data/{}", s.key));
+            let entry = entries.get(&format!("{root}/{dir}/{}", s.key));
             let entry = *entry.ok_or_else(|| bad(format_args!("no storage {}", s.key)))?;
+            if entry.compressed {
+                return Err(bad(format_args!("storage {} is compressed", s.key)));
+            }
             if s.count.checked_mul(s.dtype.width()) != Some(entry.len) {
                 return Err(bad(format_args!("storage {} has the wrong size", s.key)));
             }
@@ -437,12 +413,16 @@ impl Torch {
         &self.labels
     }
 
+    fn view(&self, name: &str) -> Result<(&View, &Entry), Error> {
+        self.views
+            .get(name)
+            .map(|(v, e)| (v, e))
+            .ok_or_else(|| Error::Missing(name.into()))
+    }
+
     /// A tensor's values in row-major order, widened to f32.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        let (view, entry) = self
-            .views
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let (view, entry) = self.view(name)?;
         let count: usize = view.shape.iter().product();
         if count == 0 {
             return Ok(Vec::new());
@@ -488,10 +468,7 @@ impl Offer for Torch {
     }
 
     fn float_rows(&self, name: &str, (first, count): (usize, usize)) -> Result<Vec<f32>, Error> {
-        let (view, entry) = self
-            .views
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let (view, entry) = self.view(name)?;
         #[cfg(target_endian = "little")]
         if view.storage.dtype == DType::F32 && is_contiguous(view) {
             let Some(row_elems) = Self::row_span(view, first, count)? else {
@@ -508,10 +485,7 @@ impl Offer for Torch {
     }
 
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
-        let (view, entry) = self
-            .views
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let (view, entry) = self.view(name)?;
         if half(view.storage.dtype).is_none() {
             return Err(Error::DType(format!("{name} holds floats, not a form")));
         }
@@ -535,10 +509,7 @@ impl Offer for Torch {
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        let (view, entry) = self
-            .views
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let (view, entry) = self.view(name)?;
         if half(view.storage.dtype).is_none() {
             return Err(Error::DType(format!("{name} cannot be read in rows")));
         }
@@ -571,13 +542,33 @@ fn slice_rows(view: &View, first: usize, count: usize) -> Result<View, Error> {
     Ok(sub)
 }
 
+/// Finds the single top-level directory containing the pickle.
+fn archive_root(entries: &BTreeMap<String, Entry>) -> Result<String, Error> {
+    let mut roots: Vec<&str> = entries
+        .keys()
+        .filter_map(|n| {
+            n.strip_suffix("/data.pkl")
+                .or_else(|| n.strip_suffix("/constants.pkl"))
+        })
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let [root] = roots.as_slice() else {
+        return Err(bad("want one data.pkl or constants.pkl"));
+    };
+    if root.contains('/') || entries.keys().any(|n| !n.starts_with(&format!("{root}/"))) {
+        return Err(bad("an entry lies outside the archive's directory"));
+    }
+    Ok((*root).to_string())
+}
+
 fn open_torch(
     path: &Path,
     _: Option<&str>,
     _: tessera_engine::Reads,
 ) -> Option<Result<Box<dyn Offer>, Error>> {
     let ext = path.extension().and_then(|e| e.to_str());
-    let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin"));
+    let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin" | "ts"));
     is_pt.then(|| Ok(Box::new(Torch::open(path)?) as Box<dyn Offer>))
 }
 
