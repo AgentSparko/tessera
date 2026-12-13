@@ -282,18 +282,19 @@ fn scatter_emits(k: &Scatter, form: &dyn Stored) -> bool {
 }
 
 fn scatter_source(k: &Scatter) -> Source {
-    if k.output.name() == "nvfp4_g16" {
-        let body = kept::attach(scatter_nvfp4_ir(k.input), k.kept);
-        let (o, kn, i) = (k.output.name(), k.kept.name(), k.input.name());
-        return Source::named(body, format!("plan_scatter_{o}_{kn}_{i}"));
-    }
-    if matches!(k.output.name(), "int4" | "int4_512" | "int4_g32") {
-        let rope = k.output.name() == "int4";
-        let interleaved = k.output.name() == "int4_g32";
-        let body = kept::attach(scatter_int4_ir(k.input, rope, interleaved), k.kept);
-        let (o, kn, i) = (k.output.name(), k.kept.name(), k.input.name());
-        let entry = format!("plan_scatter_{o}_{kn}_{i}");
-        return Source::named(body, entry);
+    let (o, kn, i) = (k.output.name(), k.kept.name(), k.input.name());
+    let packed = match o {
+        "nvfp4_g16" => Some(scatter_nvfp4_ir(k.input)),
+        "int4" | "int4_512" | "int4_g32" => {
+            Some(scatter_int4_ir(k.input, o == "int4", o == "int4_g32"))
+        }
+        _ => None,
+    };
+    if let Some(ir) = packed {
+        return Source::named(
+            kept::attach(ir, k.kept),
+            format!("plan_scatter_{o}_{kn}_{i}"),
+        );
     }
     let shift = k.shift();
     let body = kept::attach(scatter_ir(k.input, k.output, k.wide, shift), k.kept);
@@ -302,9 +303,9 @@ fn scatter_source(k: &Scatter) -> Source {
         (true, _) => "_x4".into(),
         (false, _) => String::new(),
     };
-    let entry = match (k.input.name(), k.output.name()) {
-        ("f32", "f32") => format!("plan_scatter{suffix}_{}", k.kept.name()),
-        (a, b) => format!("plan_scatter{suffix}_{}_{a}_{b}", k.kept.name()),
+    let entry = match (i, o) {
+        ("f32", "f32") => format!("plan_scatter{suffix}_{kn}"),
+        (a, b) => format!("plan_scatter{suffix}_{kn}_{a}_{b}"),
     };
     Source::named(body, entry)
 }
@@ -314,38 +315,18 @@ fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
     let kept = values.into_iter().map(|v| Arg::count(v as usize));
     let args = [step.read(0), step.read(1), step.read(2), step.out()];
     let table = step.kept_for(k.kept, !k.sparse);
-    if matches!(
-        k.output.name(),
-        "int4" | "int4_512" | "int4_g32" | "nvfp4_g16"
-    ) {
-        let groups = match k.output.name() {
-            "int4" => 16,
-            "nvfp4_g16" => k.width / 16,
-            _ => k.width / 32,
-        };
-        let a = args
-            .into_iter()
-            .chain(table)
-            .chain([Arg::count(k.rows), Arg::count(groups)])
-            .chain(kept);
-        return vec![Launch {
-            args: a.collect(),
-            shape: Shape::Line(k.rows * groups),
-        }];
-    }
-    let sizes = [k.rows, k.width].map(Arg::count);
-    let threads = if k.wide {
-        k.rows * (k.width / 4)
-    } else {
-        k.rows * k.width
+    // Columns passed and threads per row.
+    let (cols, per_row) = match k.output.name() {
+        "int4" => (16, 16),
+        "nvfp4_g16" => (k.width / 16, k.width / 16),
+        "int4_512" | "int4_g32" => (k.width / 32, k.width / 32),
+        _ if k.wide => (k.width, k.width / 4),
+        _ => (k.width, k.width),
     };
+    let sizes = [k.rows, cols].map(Arg::count);
+    let args = args.into_iter().chain(table).chain(sizes).chain(kept);
     vec![Launch {
-        args: args
-            .into_iter()
-            .chain(table)
-            .chain(sizes)
-            .chain(kept)
-            .collect(),
-        shape: Shape::Line(threads),
+        args: args.collect(),
+        shape: Shape::Line(k.rows * per_row),
     }]
 }

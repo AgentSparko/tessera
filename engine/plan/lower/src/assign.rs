@@ -4,7 +4,7 @@ use crate::KernelRef;
 use crate::Knobs;
 use crate::kernels::Map;
 use crate::module::Target;
-use crate::select::{Home, Selected, Val, Value};
+use crate::select::{Home, Selected, Val};
 use crate::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use std::collections::{BTreeMap, HashMap};
 use tessera_graph::DType;
@@ -183,15 +183,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool, scratch_o
                 val.home,
                 Home::Weight(_) | Home::Part(..) | Home::Kept { .. }
             ) {
-                let (len, form, dims, shape) = (val.len, val.form, val.dims, val.shape);
-                b.slots[v] = Some(Slot {
-                    buffer: u32::MAX,
-                    offset: 0,
-                    len,
-                    form,
-                    dims,
-                    shape,
-                });
+                b.slots[v] = Some(val.slot(u32::MAX, 0));
             }
         }
     } else {
@@ -323,14 +315,7 @@ impl Buffers<'_> {
             let offset = *cursor;
             let alloc = value.bytes.unwrap_or_else(|| value.form.bytes(value.len));
             *cursor += span(alloc);
-            let slot = Slot {
-                buffer: *buffer,
-                offset,
-                len: value.len,
-                form: value.form,
-                dims: value.dims,
-                shape: value.shape,
-            };
+            let slot = value.slot(*buffer, offset);
             self.slots[v] = Some(slot);
             seen.insert(key, slot);
             self.plan.weights.push(Loaded {
@@ -370,14 +355,7 @@ impl Buffers<'_> {
                 *cursor += span(value.form.bytes(room));
                 (*buffer, offset)
             };
-            let slot = Slot {
-                buffer,
-                offset,
-                len: value.len,
-                form: value.form,
-                dims: value.dims,
-                shape: value.shape,
-            };
+            let slot = value.slot(buffer, offset);
             self.slots[v] = Some(slot);
             self.plan.kept.push((index, slot));
             self.plan.kept_info.push(info);
@@ -430,14 +408,7 @@ impl Buffers<'_> {
             };
             let offset = *cursor;
             *cursor += span(value.form.bytes(value.len));
-            let slot = Slot {
-                buffer: *buffer,
-                offset,
-                len: value.len,
-                form: value.form,
-                dims: value.dims,
-                shape: value.shape,
-            };
+            let slot = value.slot(*buffer, offset);
             this.slots[v.0 as usize] = Some(slot);
             slot
         };
@@ -466,29 +437,15 @@ impl Buffers<'_> {
 
     /// Sub-allocates `v` in its zone's scratch arena.
     fn alloc_scratch(&mut self, v: Val) -> Slot {
-        let Value {
-            len,
-            zone,
-            form,
-            dims,
-            shape,
-            ..
-        } = self.s.values[v.0 as usize];
-        let bytes = form.bytes(len);
+        let value = self.s.values[v.0 as usize];
+        let (zone, bytes) = (value.zone, value.form.bytes(value.len));
         if !self.scratch.contains_key(&zone) {
             let buffer = self.buffer(0, zone);
             self.scratch.insert(zone, Scratch::new(buffer));
         }
         let arena = self.scratch.get_mut(&zone).expect("inserted above");
         let offset = arena.alloc(bytes);
-        let slot = Slot {
-            buffer: arena.buffer,
-            offset,
-            len,
-            form,
-            dims,
-            shape,
-        };
+        let slot = value.slot(arena.buffer, offset);
         self.slots[v.0 as usize] = Some(slot);
         slot
     }

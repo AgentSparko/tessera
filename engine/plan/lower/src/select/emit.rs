@@ -68,11 +68,26 @@ impl<'a> Emit<'a> {
         if let Some(copy) = self.moved.get(&(v, zone)) {
             return *copy;
         }
+        let form = self.out.values[v.0 as usize].form;
+        let write = self.unary(v, zone, form, KernelRef::new(Move), "move");
+        self.moved.insert((v, zone), write);
+        write
+    }
+
+    /// One op from `v` into a new temp in `zone`.
+    fn unary(
+        &mut self,
+        v: Val,
+        zone: u32,
+        form: &'static dyn Load,
+        kernel: KernelRef,
+        rule: &'static str,
+    ) -> Val {
         let val = self.out.values[v.0 as usize];
-        let write = self.value(val.len, Home::Temp, zone, val.form, (val.dims, val.shape));
+        let write = self.value(val.len, Home::Temp, zone, form, (val.dims, val.shape));
         self.out.ops.push(Op {
-            kernel: KernelRef::new(Move),
-            rule: "move",
+            kernel,
+            rule,
             site: None,
             reads: vec![v],
             write,
@@ -81,7 +96,6 @@ impl<'a> Emit<'a> {
             covers: Vec::new(),
             zone,
         });
-        self.moved.insert((v, zone), write);
         write
     }
 
@@ -97,12 +111,7 @@ impl<'a> Emit<'a> {
     /// `v` widened to f32, cached once per value.
     fn widen_val(&mut self, v: Val) -> Val {
         let Value {
-            len,
-            zone,
-            form,
-            dims,
-            shape,
-            ..
+            len, zone, form, ..
         } = self.out.values[v.0 as usize];
         if !form.narrow() {
             return v;
@@ -110,44 +119,22 @@ impl<'a> Emit<'a> {
         if let Some(wide) = self.widened.get(&v) {
             return *wide;
         }
-        let write = self.value(len, Home::Temp, zone, form::F32_FORM, (dims, shape));
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(Widen { len, form }),
-            rule: "widen",
-            site: None,
-            reads: vec![v],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
-        });
+        let kernel = KernelRef::new(Widen { len, form });
+        let write = self.unary(v, zone, form::F32_FORM, kernel, "widen");
         self.widened.insert(v, write);
         write
     }
 
     /// `v` narrowed from f32 into `form`.
     fn narrow(&mut self, v: Val, form: &'static dyn Load) -> Val {
-        let Value {
-            len,
+        let Value { len, zone, .. } = self.out.values[v.0 as usize];
+        self.unary(
+            v,
             zone,
-            dims,
-            shape,
-            ..
-        } = self.out.values[v.0 as usize];
-        let write = self.value(len, Home::Temp, zone, form, (dims, shape));
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(Narrow { len, form }),
-            rule: "narrow",
-            site: None,
-            reads: vec![v],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
-        });
-        write
+            form,
+            KernelRef::new(Narrow { len, form }),
+            "narrow",
+        )
     }
 
     /// `v` converted to `want` if its form differs.

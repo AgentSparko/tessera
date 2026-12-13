@@ -251,7 +251,6 @@ fn made_identity_no_leak() {
     let map = Map::plain(vec![MapStage::Add]);
     let warm = dev.seconds(&map, 16);
     assert!(warm > 0.0);
-
     // Repeated warmed Map hits retain zero bytes.
     for _ in 0..2 {
         LIVE.with(|n| n.set(0));
@@ -262,7 +261,6 @@ fn made_identity_no_leak() {
         TRACK.with(|t| t.set(false));
         assert_eq!(LIVE.with(Cell::get), 0, "made identity leaked bytes");
     }
-
     // KernelRef caches entry and identity without re-rendering source.
     let calls = Arc::new(AtomicUsize::new(0));
     let step = step_of(counting(&calls, None, None, false), 16);
@@ -354,7 +352,6 @@ fn unmeasured_map_order_independent() {
     let scale = Map::plain(vec![MapStage::Scale(1.5)]);
     assert_eq!(add.sizes(), scale.sizes());
     assert_eq!(add.work(len), scale.work(len));
-
     order_free(&add, &scale, len);
 }
 
@@ -441,7 +438,6 @@ fn derived_load_key_explicit() {
     let sb = dev.seconds(&b, len);
     assert_eq!(DERIVED_LOADS.with(Cell::get), 2);
     assert_eq!(order_free(&a, &b, len), (sa, sb));
-
     // Missing load_key stays uncached even with equal Debug text.
     let (pa, pb) = (
         PolicyKernel(LoadPolicy(true)),
@@ -457,7 +453,6 @@ fn derived_load_key_explicit() {
 #[test]
 fn gpu_skips_lacked_rules() {
     use tessera_lower::{Backend, Draft, Propose, Rule, T, select};
-
     static PROBES: AtomicUsize = AtomicUsize::new(0);
     struct MetalOnly;
     impl Propose for MetalOnly {

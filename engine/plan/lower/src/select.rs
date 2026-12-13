@@ -60,6 +60,21 @@ pub struct Value {
     pub bytes: Option<usize>,
 }
 
+impl Value {
+    /// This value at `offset` in `buffer`.
+    pub(crate) fn slot(&self, buffer: u32, offset: usize) -> crate::Slot {
+        let (len, form, dims, shape) = (self.len, self.form, self.dims, self.shape);
+        crate::Slot {
+            buffer,
+            offset,
+            len,
+            form,
+            dims,
+            shape,
+        }
+    }
+}
+
 /// One launch, before it has buffers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Op {
@@ -148,35 +163,11 @@ pub fn select(
     sizes: &[(DimName, u64)],
     device: &Device,
 ) -> Result<Selected, Error> {
-    select_upto(g, entry, Wants::ALL, sizes, &[], device)
+    Ok(select_with(g, entry, Wants::ALL, sizes, &[], device, false)?.0)
 }
 
-/// The same, with `upto` dimensions read at launch.
-pub(crate) fn select_upto(
-    g: &Graph,
-    entry: usize,
-    wants: Wants,
-    sizes: &[(DimName, u64)],
-    upto: &[DimName],
-    device: &Device,
-) -> Result<Selected, Error> {
-    Ok(select_with(g, entry, wants, sizes, upto, device, false)?.0)
-}
-
-/// Selects kernels and builds a fast-path diagnostic report.
-pub(crate) fn select_report(
-    g: &Graph,
-    entry: usize,
-    wants: Wants,
-    sizes: &[(DimName, u64)],
-    upto: &[DimName],
-    device: &Device,
-) -> Result<(Selected, Report), Error> {
-    let (selected, report) = select_with(g, entry, wants, sizes, upto, device, true)?;
-    Ok((selected, report.expect("explain produces report")))
-}
-
-fn select_with(
+/// With `upto` read at launch, and a report if `explain`.
+pub(crate) fn select_with(
     g: &Graph,
     entry: usize,
     wants: Wants,

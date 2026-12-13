@@ -58,11 +58,7 @@ fn reduce_max(
 /// `x` is `[outer, count, inner]`. The middle axis goes.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    reduce_max(
-        self.x_form,
-        self.out_form,
-        self.inner.is_multiple_of(WIDE),
-    ),
+    reduce_max(self.x_form, self.out_form, lanes(self.inner) == WIDE),
     crate = crate,
     name = "reduce_max",
     threads = self.outer.times(self.inner / lanes(self.inner)),
@@ -70,11 +66,8 @@ fn reduce_max(
     accepts = input == 0 && form.name() == self.x_form.name(),
     emits = form.name() == self.out_form.name(),
     source = max_source,
-    source_key = crate::source_key((
-        self.inner.is_multiple_of(WIDE),
-        self.x_form.name(),
-        self.out_form.name(),
-    )),
+    source_key =
+        crate::source_key((lanes(self.inner) == WIDE, self.x_form.name(), self.out_form.name())),
     load = max_load,
 )]
 struct ReduceMax {
@@ -90,14 +83,10 @@ fn lanes(n: usize) -> usize {
 }
 
 fn max_source(k: &ReduceMax) -> Source {
-    let wide = k.inner.is_multiple_of(WIDE);
-    let body = reduce_max_ir(k.x_form, k.out_form, wide);
-    let tag = if wide { "_x4" } else { "" };
-    let entry = plan_entry(
-        &format!("reduce_max{tag}"),
-        &[k.x_form.name(), k.out_form.name()],
-    );
-    Source::named(body, entry)
+    let wide = lanes(k.inner) == WIDE;
+    let forms = [k.x_form.name(), k.out_form.name()];
+    let entry = plan_entry(if wide { "reduce_max_x4" } else { "reduce_max" }, &forms);
+    Source::named(reduce_max_ir(k.x_form, k.out_form, wide), entry)
 }
 
 fn max_load(k: &ReduceMax, _: usize) -> Option<Load> {
@@ -140,11 +129,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_form: plain(x.form),
         out_form: writable(node.form),
     };
-    Some(vec![Draft::new(
-        kernel,
-        [node.args[0]],
-        outer.most() * inner,
-    )])
+    let len = outer.most() * inner;
+    Some(vec![Draft::new(kernel, [node.args[0]], len)])
 }
 
 crate::rule!("reduce_max", propose);

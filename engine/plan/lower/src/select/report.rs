@@ -55,24 +55,15 @@ impl Report {
         found || self.unused_favor.is_some() || self.weight_widens > 0
     }
 
-    fn site_count(&self, region: bool) -> usize {
-        let mut n = 0;
+    /// Site count and milliseconds of region or plain findings.
+    fn sites(&self, region: bool) -> (usize, f64) {
+        let (mut n, mut ms) = (0, 0.0);
         for f in &self.findings {
             if f.region == region {
-                n += f.count;
+                (n, ms) = (n + f.count, ms + f.ms);
             }
         }
-        n
-    }
-
-    fn site_ms(&self, region: bool) -> f64 {
-        let mut ms = 0.0;
-        for f in &self.findings {
-            if f.region == region {
-                ms += f.ms;
-            }
-        }
-        ms
+        (n, ms)
     }
 
     fn percent(&self, ms: f64) -> f64 {
@@ -88,15 +79,15 @@ impl Report {
 
     /// Count of fallback sites, excluding overlapping region summaries.
     pub fn fallback_sites(&self) -> usize {
-        match self.site_count(false) {
-            0 => self.site_count(true),
+        match self.sites(false).0 {
+            0 => self.sites(true).0,
             n => n,
         }
     }
 
     /// Estimated milliseconds spent on fallback sites.
     pub fn fallback_ms(&self) -> f64 {
-        let ms = self.site_ms(false).max(self.site_ms(true));
+        let ms = self.sites(false).1.max(self.sites(true).1);
         if self.total_ms > 0.0 {
             ms.min(self.total_ms)
         } else {

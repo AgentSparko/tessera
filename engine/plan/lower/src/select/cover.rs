@@ -27,6 +27,19 @@ pub(crate) struct Choice {
     pub(crate) ways: Vec<Way>,
 }
 
+impl Choice {
+    fn new(rule: &'static str, drafts: Vec<Draft>, cost: f64) -> Self {
+        let (offered, ways) = (Vec::new(), Vec::new());
+        Choice {
+            rule,
+            drafts,
+            cost,
+            offered,
+            ways,
+        }
+    }
+}
+
 /// Kernel names for one way, inline for one draft.
 pub(crate) enum WayKernels {
     One(&'static str),
@@ -289,13 +302,7 @@ impl<'a> Cover<'a> {
         // A zero-copy view passes its argument on.
         if self.tree.alias(t) {
             let cost = self.need(n.args[0], zone)?;
-            return Some(Choice {
-                rule: "append",
-                drafts: Vec::new(),
-                cost,
-                offered: Vec::new(),
-                ways: Vec::new(),
-            });
+            return Some(Choice::new("append", Vec::new(), cost));
         }
         let append = match n.term {
             Term::Op(Op::Append(index)) => Some(index),
@@ -366,12 +373,10 @@ impl<'a> Cover<'a> {
             let drafts = vec![draft];
             let cast = self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
             let cost = moved + cast + self.need(src, zone)?;
+            let offered = vec![rule];
             return Some(Choice {
-                rule,
-                drafts,
-                cost,
-                offered: vec![rule],
-                ways: Vec::new(),
+                offered,
+                ..Choice::new(rule, drafts, cost)
             });
         }
         let kind = self.device.cluster.kind(zone as usize);
@@ -399,13 +404,7 @@ impl<'a> Cover<'a> {
                     let len = scatter.rows * scatter.width;
                     let cost = below + self.device.seconds_in(zone, &scatter, len, false);
                     offered.push("append");
-                    best = Some(Choice {
-                        rule: "append",
-                        drafts: Vec::new(),
-                        cost,
-                        offered: Vec::new(),
-                        ways: Vec::new(),
-                    });
+                    best = Some(Choice::new("append", Vec::new(), cost));
                 }
             }
             let (rules_len, has_region) = (
@@ -505,13 +504,7 @@ impl<'a> Cover<'a> {
                     };
                     if slot.as_ref().is_none_or(beaten) {
                         *tag = Some(seen);
-                        *slot = Some(Choice {
-                            rule: rule.name,
-                            drafts,
-                            cost,
-                            offered: Vec::new(),
-                            ways: Vec::new(),
-                        });
+                        *slot = Some(Choice::new(rule.name, drafts, cost));
                     }
                 }
             }

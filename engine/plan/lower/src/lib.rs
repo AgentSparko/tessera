@@ -67,12 +67,8 @@ pub fn lower(
 }
 
 fn plan_rows(g: &Graph, sizes: &[(DimName, u64)], upto: &[DimName]) -> Option<u64> {
-    match g
-        .dims
-        .iter()
-        .find(|d| d.name == DimName::Rows)
-        .map(|d| d.size)
-    {
+    let rows = g.dims.iter().find(|d| d.name == DimName::Rows);
+    match rows.map(|d| d.size) {
         None => Some(0),
         Some(DimSize::Fixed(n)) => Some(n),
         Some(_) if upto.contains(&DimName::Rows) => None,
@@ -145,7 +141,7 @@ pub fn lower_upto(
     upto: &[DimName],
     device: &Device,
 ) -> Result<Plan, Error> {
-    let picked = select::select_upto(g, entry, wants, sizes, upto, device)?;
+    let picked = select::select_with(g, entry, wants, sizes, upto, device, false)?.0;
     Ok(pack(g, &picked, device, sizes, upto))
 }
 
@@ -168,9 +164,9 @@ pub(crate) fn explain_upto(
     upto: &[DimName],
     device: &Device,
 ) -> Result<(Plan, Report), Error> {
-    let (picked, report) = select::select_report(g, entry, wants, sizes, upto, device)?;
+    let (picked, report) = select::select_with(g, entry, wants, sizes, upto, device, true)?;
     let plan = pack(g, &picked, device, sizes, upto);
-    Ok((plan, report))
+    Ok((plan, report.expect("explain produces report")))
 }
 
 #[derive(Debug, thiserror::Error)]

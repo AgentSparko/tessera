@@ -429,12 +429,7 @@ impl<'a> Tree<'a> {
         // Sliced views of replicated nodes for owned readers.
         let mut sliced: HashMap<(T, usize, usize), T> = HashMap::new();
         for i in (0..g.nodes.len()).filter(|i| needed[*i]) {
-            let pins: &Pins = match &labels {
-                Some(l) => spotted
-                    .entry(l[i].as_str())
-                    .or_insert_with(|| base_pins.at(&l[i])),
-                None => base_pins,
-            };
+            let pins = pin::pins_for(i, base_pins, labels.as_deref(), &mut spotted);
             let n = &g.nodes[i];
             let mut extents = sized(g, sizes, upto, &n.ty.shape)?;
             let share = own::split_extents(n, &mut extents, parts, rank)?;

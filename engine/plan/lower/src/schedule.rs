@@ -300,32 +300,15 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             })
             .collect();
     let meta = op_meta(s);
-    let base = meta.greedy_order(
-        waves,
-        &after,
-        &waiting,
-        &is_comm,
-        &early,
-        &weight_only,
-        &next_strip,
-        None,
-    );
+    let greedy = |earliest: Option<&[u32]>| {
+        let (a, w, c, e) = (&after, &waiting, &is_comm, &early);
+        meta.greedy_order(waves, a, w, c, e, &weight_only, &next_strip, earliest)
+    };
+    let base = greedy(None);
     if !allowed.iter().any(|&ok| ok) {
         return base;
     }
-    let run = |al: &[bool]| {
-        let earliest = earliest_allowed(&before, &is_comm, &comms, al);
-        meta.greedy_order(
-            waves,
-            &after,
-            &waiting,
-            &is_comm,
-            &early,
-            &weight_only,
-            &next_strip,
-            Some(&earliest),
-        )
-    };
+    let run = |al: &[bool]| greedy(Some(&earliest_allowed(&before, &is_comm, &comms, al)));
     let base_scratch = packed_scratch(s, &base, waves);
     let cand = run(&allowed);
     if packed_scratch(s, &cand, waves) <= base_scratch {

@@ -282,11 +282,9 @@ fn propose_trace_lose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 #[test]
 fn knob_explain_trace() {
     use tessera_lower::{explain, find_knob, knob_faults};
-
     assert_eq!(find_knob("trace_k", "def_k").unwrap().default, Some(16));
     assert_eq!(find_knob("trace_k", "dyn_k").unwrap().default, None);
     assert!(knob_faults().is_empty());
-
     let g = stage_chain(vec![Dim::bounded(Rows, 16)], &[Stage::Softmax]);
     let mut dev = Device::default()
         .zoned(Cluster::cpu("cpu"))
@@ -333,7 +331,6 @@ fn masked_topk_f32() {
     use tessera_graph::{Mask, Numerics, Parts, Placement, Select, View, verify};
     use tessera_lower::form::{BF16_FORM, F32_FORM};
     use tessera_lower::{Site, Unsupported::Align};
-
     let (f32_n, bf16_n, all) = (F32_FORM.name(), BF16_FORM.name(), Wants::ALL);
     let (n0, n1, n2, n3) = (NodeId(0), NodeId(1), NodeId(2), NodeId(3));
     let f2 = |k: u64| TensorType::new(vec![Rows.into(), k.into()], DType::F32);

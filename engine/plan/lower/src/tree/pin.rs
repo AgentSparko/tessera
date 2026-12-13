@@ -73,7 +73,7 @@ fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
 }
 
 /// Scoped pins for graph node `id`, cached by label.
-fn pins_for<'s, 'l>(
+pub(super) fn pins_for<'s, 'l>(
     id: usize,
     base: &'s Pins,
     labels: Option<&'l [String]>,
@@ -304,12 +304,7 @@ pub(super) fn kept_forms<'a>(
         if let Op::Append(k) = n.op
             && g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float())
         {
-            let p = match labels {
-                Some(l) => spotted
-                    .entry(l[i].as_str())
-                    .or_insert_with(|| base_pins.at(&l[i])),
-                None => base_pins,
-            };
+            let p = pins_for(i, base_pins, labels, spotted);
             let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
                 kept_quant(mla_int4, k, p.kept)
             } else {

@@ -158,11 +158,7 @@ impl Pins {
 
     /// Pins default float activations to `form`.
     pub fn activations(mut self, form: &'static dyn Load) -> Self {
-        assert!(
-            form.stores(),
-            "activation form `{}` is not writable",
-            form.name()
-        );
+        writes(form.stores(), "activation", form);
         (self.activations, self.act_mode) = (form, ActMode::Pinned);
         self
     }
@@ -180,11 +176,7 @@ impl Pins {
 
     /// Pins kept rows (KV cache) to `form`.
     pub fn kept(mut self, form: &'static dyn Load) -> Self {
-        assert!(
-            kept_writable(form),
-            "kept form `{}` is not writable",
-            form.name()
-        );
+        writes(kept_writable(form), "kept", form);
         (self.kept, self.kept_mode) = (form, ActMode::Pinned);
         self
     }
@@ -251,18 +243,14 @@ impl Pins {
 
     /// Pins float entry outputs to `form`.
     pub fn outputs(mut self, form: &'static dyn Load) -> Self {
-        assert!(
-            form.stores(),
-            "output form `{}` is not writable",
-            form.name()
-        );
+        writes(form.stores(), "output", form);
         self.outputs = form;
         self
     }
 
     /// Pins one accuracy-sensitive site to `form`.
     pub fn site(mut self, site: Site, form: &'static dyn Load) -> Self {
-        assert!(form.stores(), "site form `{}` is not writable", form.name());
+        writes(form.stores(), "site", form);
         self.sites.insert(site, form);
         self
     }
@@ -295,6 +283,10 @@ impl Pins {
     pub fn site_form(&self, site: Site) -> Option<&'static dyn Load> {
         self.sites.get(&site).copied()
     }
+}
+
+fn writes(ok: bool, what: &str, form: &dyn Load) {
+    assert!(ok, "{what} form `{}` is not writable", form.name());
 }
 
 /// `form` if a plain readable float, else `F32_FORM`.
