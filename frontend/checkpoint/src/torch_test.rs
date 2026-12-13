@@ -1,3 +1,4 @@
+use crate::exlr8_fixture::floats;
 use crate::pickle::parse;
 use crate::{Error, File, Offer, Torch};
 use std::path::PathBuf;
@@ -34,12 +35,6 @@ fn pickle_as(storage: &str, count: u32, offset: u32, shape: &[u32], stride: &[u3
     tup(&mut p, stride);
     p.extend(b"\x89ccollections\nOrderedDict\n)RtRs.");
     p
-}
-
-fn pickle(count: u8, shape: &[u8], stride: &[u8]) -> Vec<u8> {
-    let s: Vec<u32> = shape.iter().map(|&v| u32::from(v)).collect();
-    let st: Vec<u32> = stride.iter().map(|&v| u32::from(v)).collect();
-    pickle_as("FloatStorage", u32::from(count), 0, &s, &st)
 }
 
 /// A stored zip of `files`, as `torch.save` lays one out.
@@ -93,27 +88,22 @@ fn refuses_code_globals() {
 
 #[test]
 fn reads_strides_within_bounds() {
-    let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let open = |name, count, stride: &[u8], data: &[u8]| {
-        let pkl = pickle(count, &[2, 2], stride);
+    let data = floats(&[1.0, 2.0, 3.0, 4.0]);
+    let open = |name, stride: &[u32], data: &[u8]| {
+        let pkl = pickle_as("FloatStorage", 4, 0, &[2, 2], stride);
         Torch::open(&archive(
             name,
             &[("data.pkl", pkl), ("data/0", data.to_vec())],
         ))
     };
-    let t = open("strided", 4, &[1, 2], &data).unwrap();
+    let t = open("strided", &[1, 2], &data).unwrap();
     assert_eq!(t.floats("w").unwrap(), [1.0, 3.0, 2.0, 4.0]);
-    assert!(matches!(
-        open("past", 4, &[4, 1], &data),
-        Err(Error::Format(_))
-    ));
-    assert!(matches!(
-        open("short", 4, &[2, 1], &data[..8]),
-        Err(Error::Format(_))
-    ));
+    for (name, stride, len) in [("past", [4, 1], 16), ("short", [2, 1], 8)] {
+        assert!(matches!(
+            open(name, &stride, &data[..len]),
+            Err(Error::Format(_))
+        ));
+    }
 }
 
 /// The cached snapshot `refs/main` names for `repo`.
@@ -158,12 +148,8 @@ fn reads_contiguous_and_strided() {
         let pkl = pickle_as(st, meta.0, meta.1, meta.2, meta.3);
         Torch::open(&archive(name, &[("data.pkl", pkl), ("data/0", body)])).unwrap()
     };
-    let t = open(
-        "c_bf16",
-        "BFloat16Storage",
-        (18, 2, &[4, 4], &[4, 1]),
-        bf16.clone(),
-    );
+    let bf = "BFloat16Storage";
+    let t = open("c_bf16", bf, (18, 2, &[4, 4], &[4, 1]), bf16.clone());
     let want: Vec<f32> = vals[2..18]
         .iter()
         .map(|&v| f32::from(Bf16::from(v)))
@@ -173,33 +159,22 @@ fn reads_contiguous_and_strided() {
     assert_eq!(t.packed_rows("w", (1, 2)).unwrap(), &bf16[12..28]);
     assert!(t.packed_rows("w", (0, 0)).unwrap().is_empty());
     assert!(matches!(t.packed_rows("w", (3, 2)), Err(Error::Format(_))));
-
-    let s = open(
-        "s_bf16",
-        "BFloat16Storage",
-        (6, 0, &[3, 2], &[1, 3]),
-        bf16[..12].to_vec(),
-    );
+    let s = open("s_bf16", bf, (6, 0, &[3, 2], &[1, 3]), bf16[..12].to_vec());
     let ord: Vec<u8> = [0, 3, 1, 4, 2, 5]
         .iter()
         .flat_map(|&i| bf16[i * 2..i * 2 + 2].iter().copied())
         .collect();
     assert_eq!(s.packed("w").unwrap(), ord);
     assert_eq!(s.packed_rows("w", (1, 2)).unwrap(), &ord[4..12]);
-
     let all_f16: Vec<u8> = (0u16..=u16::MAX).flat_map(u16::to_le_bytes).collect();
     let m = (65_536, 0, &[1, 256, 256][..], &[99_999, 256, 1][..]);
     let f = open("all_f16", "HalfStorage", m, all_f16.clone());
     assert_eq!(f.packed("w").unwrap(), all_f16);
     for (bits, got) in f.floats("w").unwrap().into_iter().enumerate() {
         let w = f32::from(F16(bits as u16));
-        assert!(if w.is_nan() {
-            got.is_nan()
-        } else {
-            got.to_bits() == w.to_bits()
-        });
+        assert!(got.to_bits() == w.to_bits() || (w.is_nan() && got.is_nan()));
     }
-    let f32b: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f32b = floats(&vals);
     let f32t = open("c_f32", "FloatStorage", (18, 2, &[4, 4], &[4, 1]), f32b);
     assert_eq!(f32t.floats("w").unwrap(), vals[2..18]);
 }

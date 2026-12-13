@@ -51,14 +51,10 @@ fn slices_cache_invalidates() {
     let first = r.slices();
     wf(&d, "dense/exlr8-dense-001", "", "b.weight", &[3.0, 4.0]);
     let second = r.slices();
+    let b1 = "model.layers.1.b.weight";
     assert_eq!(first.len(), second.len());
-    assert!(second.iter().all(|s| s.name != "model.layers.1.b.weight"));
-    let refreshed = r.width(2).slices();
-    assert!(
-        refreshed
-            .iter()
-            .any(|s| s.name == "model.layers.1.b.weight")
-    );
+    assert!(second.iter().all(|s| s.name != b1));
+    assert!(r.width(2).slices().iter().any(|s| s.name == b1));
 }
 
 #[test]
@@ -88,7 +84,6 @@ fn dense_vocab_prefix() {
 #[test]
 fn exlr8_raw_span_inode() {
     use tessera_engine::kv::file_at::FileExt;
-
     let d = tessera_testkit::Scratch::new("exlr8-raw-span");
     let (r_bf16, bad, r_fp8) = (
         le_i64(&[6, 2, 4, 0, 0, 0, 0, 0]),
@@ -117,7 +112,6 @@ fn exlr8_raw_span_inode() {
     let qm = r#""format":"exlr8-v4-manifest","manifest":"{}""#;
     let q = "manifests/exlr8-manifest-q";
     wf(&d, q, qm, "vocab.c.scale", &[1.0, 1.0]);
-
     let r = Release::open(&d).manifest("q").unwrap();
     let exp = ("BF16", vec![2, 4], 16);
     // Record-backed BF16 resolves through .bf16.
@@ -128,7 +122,6 @@ fn exlr8_raw_span_inode() {
     assert_eq!((sb.dtype.as_str(), sb.shape, sb.bytes), exp);
     // Valid record with failing checksum propagates error without fallback.
     assert!(r.raw_span("model.c.weight").is_err());
-
     // Atomic rename keeps pinned handles reading original bytes.
     let len = std::fs::metadata(&path).unwrap().len() as usize;
     let repl = d.join("dense/repl.safetensors");
@@ -165,17 +158,11 @@ fn dense_layer_full_names() {
     assert_eq!(r.floats(l0).unwrap(), [3.0, 4.0]);
     assert_eq!(r.floats(l1).unwrap(), [5.0, 6.0]);
     assert!(r.raw_span(l0).unwrap().is_some());
-
     // Override targets full name and keeps `.bias` un-suffixed.
     let qm = r#""format":"exlr8-v4-manifest","manifest":"{\"dense\":{\"0\":{\"mlp.fc1\":4}}}""#;
     let ov = "manifests/exlr8-manifest-ov";
-    wf(
-        &d,
-        ov,
-        qm,
-        "dense.L000.model.layers.0.norm.weight",
-        &[7.0, 8.0],
-    );
+    let ovn = "dense.L000.model.layers.0.norm.weight";
+    wf(&d, ov, qm, ovn, &[7.0, 8.0]);
     let h = Release::open(&d).manifest("ov").unwrap();
     assert_eq!(h.floats(l0).unwrap(), [7.0, 8.0]);
     assert_eq!(h.floats(l1).unwrap(), [5.0, 6.0]);

@@ -25,13 +25,11 @@ fn sample(alignment: u64) -> Vec<u8> {
         .map(|(ty, v)| (format!("t{ty}"), v))
         .collect();
     let hello = Meta::Str("hello".into());
+    let ints = Meta::Array(vec![Meta::I32(1), Meta::I32(2)]);
     meta.extend([
         ("t8".into(), hello.clone()),
         ("strings".into(), Meta::Array(vec![hello])),
-        (
-            "integers".into(),
-            Meta::Array(vec![Meta::I32(1), Meta::I32(2)]),
-        ),
+        ("integers".into(), ints),
         ("positive".into(), Meta::I64(3)),
         ("general.alignment".into(), Meta::U64(alignment)),
     ]);
@@ -125,30 +123,23 @@ fn rejects_damage() {
     for end in 0..good.len() {
         rejected(&good[..end]);
     }
-    for (at, value) in [(0, 0), (4, 4), (8, 255), (24, 255)] {
+    let at = table_at(&good);
+    for (i, value) in [(0, 0), (4, 4), (8, 255), (24, 255), (at + 8, 255)] {
         let mut bad = good.clone();
-        bad[at] = value;
+        bad[i] = value;
         rejected(&bad);
     }
     for alignment in [0, 3] {
         rejected(&sample(alignment));
     }
-    let at = table_at(&good);
-    let mut bad = good.clone();
-    bad[at + 9..at + 13].copy_from_slice(&u32::MAX.to_le_bytes());
-    rejected(&bad);
-    let mut bad = good.clone();
-    bad[at + 13..at + 21].copy_from_slice(&u64::MAX.to_le_bytes());
-    rejected(&bad);
-    let mut bad = good.clone();
-    bad[at + 25..at + 33].copy_from_slice(&u64::MAX.to_le_bytes());
-    rejected(&bad);
+    for (lo, hi) in [(9, 13), (13, 21), (25, 33)] {
+        let mut bad = good.clone();
+        bad[at + lo..at + hi].copy_from_slice(&u64::MAX.to_le_bytes()[..hi - lo]);
+        rejected(&bad);
+    }
     let mut bad = good.clone();
     bad[at + 21..at + 25].copy_from_slice(&99u32.to_le_bytes());
     assert!(matches!(open(&bad), Err(Error::DType(s)) if s.contains("f") && s.contains("99")));
-    let mut bad = good.clone();
-    bad[at + 8] = 255;
-    rejected(&bad);
     // Trailing payload, zero-padded end, and non-zero padding.
     let mut tail = good.clone();
     tail.extend_from_slice(b"powershell -w hidden");

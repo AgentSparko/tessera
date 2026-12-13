@@ -10,19 +10,15 @@ fn evicts_cache() {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use tessera_engine::Reads;
-
     const RWF_NOWAIT: c_int = 0x8;
-
     #[repr(C)]
     struct IoVec {
         base: *mut u8,
         len: usize,
     }
-
     unsafe extern "C" {
         fn preadv2(fd: c_int, iov: *const IoVec, cnt: c_int, off: i64, flags: c_int) -> isize;
     }
-
     fn probe_cached(file: &std::fs::File, off: i64) -> Result<bool, ErrorKind> {
         let mut buf = [0u8; 4096];
         let iov = IoVec {
@@ -39,7 +35,6 @@ fn evicts_cache() {
             kind => Err(kind),
         }
     }
-
     let payload = vec![0x3cu8; 256 << 10];
     let path = tessera_testkit::stage("evict_cache.bin", &payload);
     let raw = std::fs::File::open(&path).unwrap();
@@ -52,14 +47,12 @@ fn evicts_cache() {
         }
         other => panic!("unexpected pre-eviction probe: {other:?}"),
     }
-
     for reads in [Reads::Cached, Reads::Mmap] {
         let raw = std::fs::File::open(&path).unwrap();
         let disk = Disk::new(&path, raw);
         let mut got = vec![0u8; payload.len()];
         disk.read(0, &mut got, reads).unwrap();
         assert_eq!(got, payload);
-
         let probe = std::fs::File::open(&path).unwrap();
         assert_eq!(probe_cached(&probe, 0), Ok(false));
         assert_eq!(probe_cached(&probe, 128 << 10), Ok(false));
@@ -73,7 +66,6 @@ fn alignment_and_progress() {
     use std::sync::{Arc, Mutex};
     use tessera_engine::Reads;
     use tessera_engine::progress::{Event, Progress, Report, Unit, track_reads};
-
     assert_eq!(reader_cap(false, None), 1);
     assert_eq!(reader_cap(false, Some(8)), 8);
     assert_eq!(reader_cap(true, None), 8);
@@ -86,7 +78,6 @@ fn alignment_and_progress() {
             }
         }
     }
-
     let payload: Vec<u8> = (0..(5 << 20) + 37).map(|i| (i % 251) as u8).collect();
     let path = tessera_testkit::stage("disk_progress.bin", &payload);
     let probe = Disk::new(&path, std::fs::File::open(&path).unwrap());
@@ -112,7 +103,6 @@ fn alignment_and_progress() {
 #[test]
 fn stage_pool_cap() {
     use crate::disk::{MAX_POOLED_STAGES, StagePool, trim_read_buffers};
-
     let pool = StagePool::shared();
     for _ in 0..32 {
         pool.put(vec![0u8; 64]);

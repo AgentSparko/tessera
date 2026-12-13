@@ -20,7 +20,6 @@ fn hessian_vectors() {
     let idx = b"{\"weight_map\":{}}\n";
     let want = "24b0d8c953197327441b27e43ecf94a2f3a7adbaf84b22c9ab0123b7c22519a1";
     assert_eq!(weights_id_bytes(cfg, idx), want);
-
     let mut mat = vec![0.0f32; 16];
     for r in 0..4 {
         for c in r..4 {
@@ -55,7 +54,6 @@ fn hessian_roundtrip() {
         hessian_id: "glm53-calib-v1".into(),
         weights_id: wid.clone(),
     };
-
     let gu = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].repeat(2);
     let dn = [2.0, 1.0, 3.0].repeat(2);
     let exp_path = dir.join(expert_name(3, 0, 1));
@@ -73,7 +71,6 @@ fn hessian_roundtrip() {
     assert_eq!(f.meta("weights_id"), Some(wid.as_str()));
     assert_eq!(f.i64s("count").unwrap(), [100, 200]);
     assert_eq!(f.floats("gu").unwrap(), gu);
-
     let dense_path = dir.join(dense_name(3, false));
     let entry = DenseEntry {
         name: "mlp_in",
@@ -86,7 +83,6 @@ fn hessian_roundtrip() {
     assert_eq!(df.meta("sequences"), Some("calibration"));
     assert_eq!(df.i64s("count_mlp_in").unwrap(), [300]);
     assert_eq!(df.floats("mlp_in").unwrap(), [1.0, 2.0, 2.0, 3.0]);
-
     let inp_path = dir.join(inputs_name(3));
     let inp = Inputs {
         layer: 3,
@@ -101,19 +97,9 @@ fn hessian_roundtrip() {
     let inf = File::open(&inp_path).unwrap();
     assert_eq!(inf.floats("x").unwrap(), [1.0, -2.0, 0.5, 0.0]);
     assert_eq!(inf.floats("topk_w").unwrap(), [0.75, 0.25, 0.5, 0.5]);
-
-    let rt_path = dir.join(route_name(3));
-    write_route(
-        &rt_path,
-        3,
-        "pre",
-        &[1, -2],
-        &[0x3c00, 0xbc00],
-        [1, 1, 2],
-        &meta,
-    )
-    .unwrap();
-    let rf = File::open(&rt_path).unwrap();
+    let rt = dir.join(route_name(3));
+    write_route(&rt, 3, "pre", &[1, -2], &[0x3c00, 0xbc00], [1, 1, 2], &meta).unwrap();
+    let rf = File::open(&rt).unwrap();
     assert_eq!(rf.floats("w").unwrap(), [1.0, -1.0]);
     std::fs::remove_dir_all(&dir).unwrap();
 }

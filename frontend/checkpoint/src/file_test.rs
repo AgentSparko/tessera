@@ -1,3 +1,4 @@
+use crate::exlr8_fixture::floats;
 use crate::{Error, File, Offer, Stored};
 use std::path::PathBuf;
 use tessera_engine::Reads;
@@ -17,10 +18,7 @@ const HEADER: &str = r#"{"__metadata__":{"format":"pt"},
 
 /// `HEADER` bytes: a = [1.5, -2.0], b = [1.0, -0.5], c = 7.
 fn header_data() -> Vec<u8> {
-    let mut data = [1.5f32, -2.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect::<Vec<_>>();
+    let mut data = floats(&[1.5, -2.0]);
     data.extend([0x80, 0x3f, 0x00, 0xbf]);
     data.extend(7i64.to_le_bytes());
     data
@@ -61,11 +59,7 @@ fn refuses_short_files() {
 #[test]
 fn widens_f16() {
     let header = r#"{"h":{"dtype":"F16","shape":[3],"data_offsets":[0,6]}}"#;
-    let data: Vec<u8> = [0x3c00u16, 0x2e66, 0xc280]
-        .iter()
-        .flat_map(|h| h.to_le_bytes())
-        .collect();
-    let path = write("f16", header, &data);
+    let path = write("f16", header, &[0x00, 0x3c, 0x66, 0x2e, 0x80, 0xc2]);
     let f = File::open(&path).unwrap();
     // 0.1 is not exact in f16.
     assert_eq!(f.floats("h").unwrap(), [1.0, 0.099_975_586, -3.25]);
@@ -97,7 +91,6 @@ fn reads_filed_spans() {
 #[test]
 fn widens_large_tensors() {
     use tessera_engine::{Bf16, F16};
-
     let n = 200_003usize;
     let bf_bits: Vec<u16> = (0..n)
         .map(|i| ((i * 257) as u16) & 0x7f7f | ((i as u16 & 1) << 15))
@@ -106,26 +99,18 @@ fn widens_large_tensors() {
         .map(|i| ((i * 193) as u16) & 0x7bff | ((i as u16 & 1) << 15))
         .collect();
     let f32_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.125 - 10_000.0).collect();
-
-    let mut data = Vec::with_capacity(n * 8);
-    for &b in &bf_bits {
-        data.extend(b.to_le_bytes());
-    }
+    let le16 = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|b| b.to_le_bytes()).collect() };
+    let mut data = le16(&bf_bits);
     let f16_at = data.len();
-    for &h in &f16_bits {
-        data.extend(h.to_le_bytes());
-    }
+    data.extend(le16(&f16_bits));
     let f32_at = data.len();
-    for &x in &f32_vals {
-        data.extend(x.to_le_bytes());
-    }
+    data.extend(floats(&f32_vals));
     let end = data.len();
     let header = format!(
         r#"{{"bf":{{"dtype":"BF16","shape":[{n}],"data_offsets":[0,{f16_at}]}},"h":{{"dtype":"F16","shape":[{n}],"data_offsets":[{f16_at},{f32_at}]}},"f":{{"dtype":"F32","shape":[{n}],"data_offsets":[{f32_at},{end}]}}}}"#
     );
     let path = write("large_floats", &header, &data);
     let f = File::open(&path).unwrap();
-
     let got_bf = f.floats("bf").unwrap();
     for (g, &b) in got_bf.iter().zip(&bf_bits) {
         assert_eq!(g.to_bits(), f32::from(Bf16(b)).to_bits());
@@ -163,15 +148,12 @@ fn direct_survives_rename() {
     let twos: Vec<u8> = [2.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
     let path = write("direct_rename_orig", header, &ones);
     let repl = write("direct_rename_repl", header, &twos);
-
     let f = File::open_with(&path, Reads::Direct).unwrap();
     std::fs::rename(&repl, &path).unwrap();
-
     assert_eq!(f.floats("w").unwrap(), [1.0; 4]);
     let mut dst = [0u8; 16];
     f.filed("w").unwrap().read(&mut dst, Reads::Direct).unwrap();
     assert_eq!(dst, ones.as_slice());
-
     // A fresh open sees the replacement file.
     let fresh = File::open_with(&path, Reads::Direct).unwrap();
     assert_eq!(fresh.floats("w").unwrap(), [2.0; 4]);
