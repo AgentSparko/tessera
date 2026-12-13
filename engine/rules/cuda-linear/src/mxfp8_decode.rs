@@ -2,7 +2,8 @@
 
 use crate::{MatmulSite, match_matmul_with};
 use tessera_device::epilogue::{
-    self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
+    has_other,
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
@@ -296,7 +297,7 @@ fn draft_mm(
     let (base, c) = (site.0, epilogue::code(epi.mode));
     let bad = matches!(
         c,
-        EPI_BIAS_ADD | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
+        EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
         return None;

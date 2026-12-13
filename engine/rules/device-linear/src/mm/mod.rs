@@ -2,7 +2,9 @@
 
 use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
-use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
+use tessera_device::epilogue::{
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD,
+};
 use tessera_linear::io::{
     RocmSource, epi_accepts, mx8_code, pick_divisor, push_epi_reads, push_epi_reads_sized,
     weight_x_accepts, x_accepts,
@@ -410,7 +412,7 @@ fn mm_needs(k: &FastMm) -> Needs {
     let mxfp8 = k.kind.needs_mxfp8_tile();
     Needs {
         fp16_tile: !mxfp8 && !matches!(k.kind, MmKind::F32Narrow | MmKind::Bf16Narrow),
-        bf16_tile: w_f16,
+        bf16_tile: false,
         mxfp8_tile: mxfp8,
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
@@ -881,7 +883,10 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
     if (site.kind.is_mx_small()
-        && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode)))
+        && (matches!(
+            code,
+            EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD | EPI_BIAS_SILU
+        ) || has_bias2(epi.mode)))
         || (code == EPI_ROW_SCALE_ADD && !matches!(site.form.name(), "bf16" | "f16"))
     {
         return None;

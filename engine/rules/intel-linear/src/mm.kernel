@@ -232,7 +232,8 @@ static inline bool epi_needs_other(uint code) {
 static inline float epi_col_bias(
     OC_PTR other, global const uchar *bias_p, uint col, uint code, bool bf16) {
     // EPI_RELU2 uses zero operands, so neither branch holds it.
-    if (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU) {
+    if (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU ||
+        code == EPI_BIAS_SILU) {
         return load_bias_1((global const uchar *)other, col, bf16);
     }
     if (code == EPI_BIAS_ADD) {

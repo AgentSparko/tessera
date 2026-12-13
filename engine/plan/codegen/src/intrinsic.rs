@@ -700,6 +700,74 @@ f_fn float f_e4m3(u32 w, u32 l) {{
                 },
                 count: |c, _| c.tally(Ops { stores: 256.0, ..float(512.0) }, false),
             }
+            /// `o.near_dots(..)`: blocked near or dense conv with epilogue.
+            NearDots = method near_dots(self, u32, u32, Buf, Buf, Buf, Buf, Buf, u32, u32, u32, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_near_dots(o, a, b, x, i, w, bi, r, r0, nr, p, ip, ci, tf) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_near_dots", args),
+                wgsl: None,
+                host: |g, args, mask| g.near_dots(args, mask),
+                count: |c, _| c.tally(Ops { stores: 256.0, ..float(512.0) }, false),
+            }
+            /// `o.dw_conv(..)`: SIMD depthwise conv with bias, SiLU, residual.
+            DwConv = method dw_conv(self, Buf, Buf, Buf, Buf, Buf, u32, u32, u32, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_dw_conv(o, x, i, w, bi, rs, r0, nr, p, ip, ch, tf) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_dw_conv", args),
+                wgsl: None,
+                host: |g, args, mask| g.dw_conv(args, mask),
+                count: |c, _| c.tally(Ops { stores: 64.0, ..float(128.0) }, false),
+            }
+            /// `o.softmax_rows(x, r0, nr, w)`: SIMD row softmax.
+            SoftmaxRows = method softmax_rows(self, Buf, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_softmax_rows(o, x, r0, nr, w) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_softmax_rows", args),
+                wgsl: None,
+                host: |g, args, mask| g.softmax_rows(args, mask),
+                count: |c, _| c.tally(Ops { stores: 64.0, ..float(128.0) }, false),
+            }
+            /// `o.batched_dots(..)`: packed SIMD batched matmul tile.
+            BatchedDots = method batched_dots(self, Buf, Buf, u32, u32, u32, u32, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_batched_dots(o, x, w, b, r0, nr, cc, m, n, k) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_batched_dots", args),
+                wgsl: None,
+                host: |g, args, mask| g.batched_dots(args, mask),
+                count: |c, _| c.tally(Ops { stores: 256.0, ..float(512.0) }, false),
+            }
+            /// `o.copy_join(..)`: row-wise concat copy of two buffers.
+            CopyJoin = method copy_join(self, Buf, Buf, u32, u32, u32, u32, u32) {
+                device: {
+                    let stub = "#define f_copy_join(o, a, b, r0, nr, l, r, eb) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_copy_join", args),
+                wgsl: None,
+                host: |g, args, mask| g.copy_join(args, mask),
+                count: |c, _| c.tally(Ops { stores: 64.0, ..float(64.0) }, false),
+            }
+            /// `o.copy_strided(..)`: row-wise strided view copy.
+            CopyStrided = method copy_strided(
+                self, Buf, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32
+            ) {
+                device: {
+                    let stub = "#define f_copy_strided(o, x, r0, nr, u, m, inn, os, us, ms, is, st, eb) ((void)0)\n";
+                    [stub.into(), stub.into()]
+                },
+                text: |p, args| p.spell("f_copy_strided", args),
+                wgsl: None,
+                host: |g, args, mask| g.copy_strided(args, mask),
+                count: |c, _| c.tally(Ops { stores: 64.0, ..float(64.0) }, false),
+            }
             /// `w.e2m1(low)`: 4 bits read as an e2m1.
             E2M1 = method e2m1(self, u32) -> f32 {
                 device: spelled(

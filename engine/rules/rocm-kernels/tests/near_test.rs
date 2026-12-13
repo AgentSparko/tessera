@@ -6,7 +6,7 @@ use tessera_rocm_kernels as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Graph, Op, PathSeg, Row, Stage, TensorType};
+use tessera_graph::{Act, DType, Graph, Op, PathSeg, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F16_FORM, Load as Stored, Weight};
 use tessera_lower::{Device, Pins, Source, lower};
@@ -72,8 +72,21 @@ fn rocm_near_selection() {
             (1, 64, 0, 96, 7, "r64"),
             (8, 256, 6, 96, 7, "r64x128"),
             (8, 512, 6, 256, 7, "r128"),
+            (1, 25, 0, 16, 9, "r32"),
+            (1, 25, 0, 3, 9, "r32"),
         ] {
-            let g = near_graph(batch, pixels, pre, width, taps, true);
+            let mut g = near_graph(batch, pixels, pre, width, taps, true);
+            if width <= 16 {
+                let out = g.entries[0].outputs.last().unwrap().node;
+                let ty = g.nodes[out.0 as usize].ty.clone();
+                let act = push_node(
+                    &mut g,
+                    Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                    vec![out],
+                    ty,
+                );
+                g.entries[0].outputs.last_mut().unwrap().node = act;
+            }
             let plan = lower(&g, 0, &[(Rows, batch)], &dev).unwrap();
             let step = plan
                 .steps
@@ -114,16 +127,30 @@ fn rocm_near_parity() {
     .platform();
 
     let mut seed = 0x5EED_4EAF_1234_5678u64;
-    let cases: &[(&'static dyn Stored, [u64; 5], bool)] = &[
-        (F16_FORM, [1, 4, 6, 96, 7], true),
-        (F16_FORM, [2, 16, 6, 96, 7], true),
-        (F16_FORM, [2, 32, 0, 64, 3], false),
-        (F16_FORM, [8, 256, 6, 96, 7], true),
-        (F16_FORM, [8, 512, 6, 128, 2], true),
-        (BF16_FORM, [2, 16, 4, 64, 3], true),
+    let cases: &[(&'static dyn Stored, [u64; 5], bool, bool)] = &[
+        (F16_FORM, [1, 4, 6, 96, 7], true, false),
+        (F16_FORM, [2, 16, 6, 96, 7], true, false),
+        (F16_FORM, [2, 32, 0, 64, 3], false, false),
+        (F16_FORM, [8, 256, 6, 96, 7], true, false),
+        (F16_FORM, [8, 512, 6, 128, 2], true, false),
+        (BF16_FORM, [2, 16, 4, 64, 3], true, false),
+        (F16_FORM, [1, 25, 0, 16, 9], true, true),
+        (F16_FORM, [1, 25, 0, 3, 9], true, true),
+        (BF16_FORM, [1, 25, 0, 16, 9], true, true),
     ];
-    for &(form, [batch, pixels, pre, width, taps], with_bias) in cases {
-        let g = near_graph(batch, pixels, pre, width, taps, with_bias);
+    for &(form, [batch, pixels, pre, width, taps], with_bias, with_silu) in cases {
+        let mut g = near_graph(batch, pixels, pre, width, taps, with_bias);
+        if with_silu {
+            let out = g.entries[0].outputs.last().unwrap().node;
+            let ty = g.nodes[out.0 as usize].ty.clone();
+            let act = push_node(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+                vec![out],
+                ty,
+            );
+            g.entries[0].outputs.last_mut().unwrap().node = act;
+        }
         let dev = Device::default()
             .on(plat.clone())
             .pinned(Pins::default().pin("w", form));

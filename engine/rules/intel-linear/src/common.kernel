@@ -18,6 +18,7 @@
 #define EPI_TANH_MUL 11u
 #define EPI_TANH 12u
 #define EPI_RELU2 14u
+#define EPI_BIAS_SILU 15u
 #define EPI_CODE_MASK 15u
 #define EPI_BIAS_BF16 16u
 
@@ -143,6 +144,10 @@ static inline float apply_epi(float v, uint code, float o) {
         float r = fmax(v, 0.0f);
         return r * r;
     }
+    if (code == EPI_BIAS_SILU) {
+        float x = v + o;
+        return x / (1.0f + exp(-x));
+    }
     return v;
 }
 
@@ -161,7 +166,8 @@ static inline void store_epi_1(
         bool bf16 = (mode & EPI_BIAS_BF16) != 0u;
         // EPI_RELU2 uses zero operands: `other` and `bias_p` stay unused here.
         float o = 0.0f;
-        if (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU) {
+        if (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU ||
+            code == EPI_BIAS_SILU) {
             o = load_bias_1((global const uchar *)other, col, bf16);
         } else if (code == EPI_BIAS_ADD) {
             o = load_bias_1(bias_p, col, bf16) + O_AT(other, idx);

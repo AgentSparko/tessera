@@ -1,17 +1,44 @@
 //! RDNA 3/3.5/4 ROCm double-buffered WMMA near convolution rule.
 
 use tessera_device::epilogue::{
-    self, EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL,
-    EPI_SIGMOID, EPI_SILU, has_bias2, has_other, rocm_o_bf16,
+    self, EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH,
+    EPI_MUL, EPI_SIGMOID, EPI_SILU, has_bias2, has_other,
 };
-use tessera_device::{Backend, f32_only, needs};
+use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage};
+fn fmt_code(form: &dyn Stored) -> Option<u32> {
+    match form.name() {
+        "f32" => Some(0),
+        "bf16" => Some(1),
+        "f16" => Some(2),
+        _ => None,
+    }
+}
 use tessera_lower::form::{BF16_FORM, F16_FORM, Load as Stored, writable};
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree};
 
 const NEAR_T128: usize = 128;
 const NEAR_T256: usize = 256;
+
+fn fmt_name(code: u32) -> &'static str {
+    match code {
+        1 => "bf16",
+        2 => "f16",
+        _ => "f32",
+    }
+}
+
+fn bias_fmt(mode: u32) -> u32 {
+    let hi = (mode >> 14) & 3;
+    if hi != 0 {
+        hi
+    } else if (mode & EPI_BIAS_BF16) != 0 {
+        1
+    } else {
+        0
+    }
+}
 
 mod base {
     use super::{RocmMmNear, match_near_site};
@@ -68,7 +95,7 @@ tessera_lower::kernel_module! {
     sizes = [self.dims[0], self.dims[1], self.dims[2]],
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = near_accepts,
-    emits = f32_only,
+    emits = form.name() == fmt_name((self.mode >> 10) & 3),
     needs = Needs {
         tile: true,
         ..needs(Backend::Rocm, self.smem(), self.threads())
@@ -93,8 +120,8 @@ struct RocmMmNear {
 
 impl RocmMmNear {
     fn tile(&self) -> (usize, usize) {
-        let [m, n, ..] = self.dims;
-        if m <= 16 {
+        let [m, n, k, ..] = self.dims;
+        if m <= 16 || (n <= 64 && k >= 512 && m.div_ceil(64) * n.div_ceil(64) < 16) {
             (16, 64)
         } else if m <= 32 {
             (32, 64)
@@ -148,24 +175,22 @@ fn near_accepts(k: &RocmMmNear, input: usize, form: &dyn Stored) -> bool {
         BF16_FORM.name()
     };
     let epi_base = 3 + usize::from(k.pre_pixels > 0);
-    let bias_want = if (k.mode & EPI_BIAS_BF16) != 0 {
-        "bf16"
-    } else {
-        "f32"
-    };
+    let x_want = fmt_name((k.mode >> 8) & 3);
+    let o_want = fmt_name((k.mode >> 12) & 3);
+    let b_want = fmt_name(bias_fmt(k.mode));
     match input {
-        0 => form.name() == "f32",
+        0 => form.name() == x_want,
         1 => form.name() == w_want,
         2 => !form.narrow(),
-        3 if k.pre_pixels > 0 => form.name() == "f32",
+        3 if k.pre_pixels > 0 => form.name() == x_want,
         i if i == epi_base && has_other(k.mode) => {
             if epilogue::per_col(k.mode) {
-                form.name() == bias_want
+                form.name() == b_want
             } else {
-                form.name() == if rocm_o_bf16(k.mode) { "bf16" } else { "f32" }
+                form.name() == o_want
             }
         }
-        i if i == epi_base + 1 && has_bias2(k.mode) => form.name() == bias_want,
+        i if i == epi_base + 1 && has_bias2(k.mode) => form.name() == b_want,
         _ => false,
     }
 }
@@ -198,17 +223,20 @@ fn near_launches(k: &RocmMmNear, step: &Step) -> Vec<Launch> {
 fn near_load(k: &RocmMmNear, _: usize) -> Option<Load> {
     let [m, n, kk, pixels, in_pixels, cin, taps] = k.dims;
     let ((across, down), threads) = (k.grid(), k.threads());
+    let x_b = if ((k.mode >> 8) & 3) == 0 { 4 } else { 2 };
+    let y_b = if ((k.mode >> 10) & 3) == 0 { 4 } else { 2 };
+    let o_b = if ((k.mode >> 12) & 3) == 0 { 4 } else { 2 };
+    let bw = if bias_fmt(k.mode) == 0 { 4 } else { 2 };
     let mut reads = vec![
         (2 * n * kk) as f64,
-        (4 * (m / pixels) * (in_pixels - k.pre_pixels) * cin) as f64,
+        (x_b * (m / pixels) * (in_pixels - k.pre_pixels) * cin) as f64,
         (4 * pixels * taps) as f64,
     ];
     if k.pre_pixels > 0 {
-        reads.push((4 * (m / pixels) * k.pre_pixels * cin) as f64);
+        reads.push((x_b * (m / pixels) * k.pre_pixels * cin) as f64);
     }
-    let bw = if (k.mode & EPI_BIAS_BF16) != 0 { 2 } else { 4 };
     if epilogue::per_out(k.mode) {
-        reads.push((4 * m * n) as f64);
+        reads.push((o_b * m * n) as f64);
     } else if epilogue::per_col(k.mode) {
         reads.push((bw * n) as f64);
     }
@@ -218,9 +246,9 @@ fn near_load(k: &RocmMmNear, _: usize) -> Option<Load> {
     let mut load = Load {
         threads: across * down * threads,
         group: threads,
-        trips: (kk / 32) as f64,
+        trips: kk.div_ceil(32) as f64,
         reads,
-        written: (4 * m * n) as f64,
+        written: (y_b * m * n) as f64,
         flight: 1024.0,
         group_bytes: k.smem() as f64,
         ..Load::default()
@@ -229,13 +257,14 @@ fn near_load(k: &RocmMmNear, _: usize) -> Option<Load> {
     Some(load)
 }
 
-fn bias_flag(tree: &Tree, t: T, n: usize) -> Option<u32> {
+fn bias_bits(tree: &Tree, t: T, n: usize) -> Option<u32> {
     if tree.elements(t) != n || *tree.node(t).shape.last()? != n {
         return None;
     }
     match tree.node(t).form.name() {
         "f32" => Some(0),
         "bf16" => Some(EPI_BIAS_BF16),
+        "f16" => Some(2u32 << 14),
         _ => None,
     }
 }
@@ -246,6 +275,7 @@ struct NearMatch {
     dims: [usize; 7],
     pre_pixels: usize,
     w_f16: bool,
+    x_fmt: u32,
 }
 
 fn match_matmul(tree: &Tree, mat: T) -> Option<NearMatch> {
@@ -256,7 +286,7 @@ fn match_matmul(tree: &Tree, mat: T) -> Option<NearMatch> {
     let [x, w] = node.args[..] else {
         return None;
     };
-    if !tree.leaf(w) || writable(node.form).name() != "f32" {
+    if !tree.leaf(w) || fmt_code(writable(node.form)).is_none() {
         return None;
     }
     let w_node = tree.node(w);
@@ -269,19 +299,16 @@ fn match_matmul(tree: &Tree, mat: T) -> Option<NearMatch> {
         return None;
     };
     let x_elems = tree.elements(x);
-    if k == 0 || !x_elems.is_multiple_of(k) {
+    if n == 0 || k == 0 || !x_elems.is_multiple_of(k) {
         return None;
     }
     let m = x_elems / k;
     let near: Near = tree.site(x)?;
+    let x_fmt = fmt_code(tree.node(near.src).form)?;
     let dims = [m, n, k, near.pixels, near.in_pixels, near.cin, near.taps];
     if dims.iter().any(|&v| v == 0 || u32::try_from(v).is_err())
-        || n < 16
-        || !n.is_multiple_of(16)
-        || !near.cin.is_multiple_of(32)
         || k != near.taps * near.cin
         || tree.elements(mat) != m.checked_mul(n)?
-        || tree.node(near.src).form.name() != "f32"
     {
         return None;
     }
@@ -295,12 +322,13 @@ fn match_matmul(tree: &Tree, mat: T) -> Option<NearMatch> {
         dims,
         pre_pixels,
         w_f16,
+        x_fmt,
     })
 }
 
 fn match_bias_add(tree: &Tree, at: T) -> Option<(NearMatch, u32, T)> {
     let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Add) || writable(node.form).name() != "f32" {
+    if node.term != Term::Stage(Stage::Add) || fmt_code(writable(node.form)).is_none() {
         return None;
     }
     let [a, b] = node.args[..] else {
@@ -314,12 +342,15 @@ fn match_bias_add(tree: &Tree, at: T) -> Option<(NearMatch, u32, T)> {
             continue;
         };
         let [m, n, ..] = hit.dims;
-        if let Some(bf) = bias_flag(tree, rhs, n) {
+        if let Some(bf) = bias_bits(tree, rhs, n) {
             return Some((hit, EPI_BIAS | bf, rhs));
         }
         let rn = tree.node(rhs);
-        if tree.elements(rhs) == m * n && rn.shape == node.shape && rn.form.name() == "f32" {
-            return Some((hit, EPI_ADD, rhs));
+        if tree.elements(rhs) == m * n
+            && rn.shape == node.shape
+            && let Some(of) = fmt_code(rn.form)
+        {
+            return Some((hit, EPI_ADD | (of << 12), rhs));
         }
     }
     None
@@ -329,22 +360,27 @@ type MatchedSite = (NearMatch, u32, Option<T>, Option<T>);
 
 fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
     let node = tree.node(at);
-    if writable(node.form).name() != "f32" {
-        return None;
-    }
+    let y_fmt = fmt_code(writable(node.form))?;
+    let finish = |hit: NearMatch, mode: u32, other, bias2| {
+        let full = mode | (hit.x_fmt << 8) | (y_fmt << 10);
+        Some((hit, full, other, bias2))
+    };
     match node.term {
-        Term::Op(Op::Matmul) => Some((match_matmul(tree, at)?, 0, None, None)),
+        Term::Op(Op::Matmul) => finish(match_matmul(tree, at)?, 0, None, None),
         Term::Stage(Stage::Add) => {
             if let Some((hit, mode, rhs)) = match_bias_add(tree, at) {
-                return Some((hit, mode, Some(rhs), None));
+                return finish(hit, mode, Some(rhs), None);
             }
             let [a, b] = node.args[..] else {
                 return None;
             };
             for (inner, resid) in [(a, b), (b, a)] {
-                if inner == resid || tree.root(inner) || tree.node(resid).form.name() != "f32" {
+                if inner == resid || tree.root(inner) {
                     continue;
                 }
+                let Some(of) = fmt_code(tree.node(resid).form) else {
+                    continue;
+                };
                 let Some((hit, imode, bias)) = match_bias_add(tree, inner) else {
                     continue;
                 };
@@ -353,8 +389,8 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
                     && tree.elements(resid) == m * n
                     && tree.node(resid).shape == node.shape
                 {
-                    let bf = imode & EPI_BIAS_BF16;
-                    return Some((hit, EPI_BIAS_ADD | bf, Some(resid), Some(bias)));
+                    let bf = imode & (EPI_BIAS_BF16 | (3u32 << 14));
+                    return finish(hit, EPI_BIAS_ADD | bf | (of << 12), Some(resid), Some(bias));
                 }
             }
             None
@@ -364,15 +400,18 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
                 return None;
             };
             for (mat, rhs) in [(a, b), (b, a)] {
-                if mat == rhs || tree.root(mat) || tree.node(rhs).form.name() != "f32" {
+                if mat == rhs || tree.root(mat) {
                     continue;
                 }
+                let Some(of) = fmt_code(tree.node(rhs).form) else {
+                    continue;
+                };
                 let Some(hit) = match_matmul(tree, mat) else {
                     continue;
                 };
                 let [m, n, ..] = hit.dims;
                 if tree.elements(rhs) == m * n && tree.node(rhs).shape == node.shape {
-                    return Some((hit, EPI_MUL, Some(rhs), None));
+                    return finish(hit, EPI_MUL | (of << 12), Some(rhs), None);
                 }
             }
             None
@@ -383,8 +422,16 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
                 return None;
             }
             match act {
-                Act::Silu => Some((match_matmul(tree, arg)?, EPI_SILU, None, None)),
-                Act::Sigmoid => Some((match_matmul(tree, arg)?, EPI_SIGMOID, None, None)),
+                Act::Silu => {
+                    if let Some((hit, imode, bias)) = match_bias_add(tree, arg)
+                        && epilogue::code(imode) == EPI_BIAS
+                    {
+                        let bf = imode & (EPI_BIAS_BF16 | (3u32 << 14));
+                        return finish(hit, EPI_BIAS_SILU | bf, Some(bias), None);
+                    }
+                    finish(match_matmul(tree, arg)?, EPI_SILU, None, None)
+                }
+                Act::Sigmoid => finish(match_matmul(tree, arg)?, EPI_SIGMOID, None, None),
                 Act::Gelu | Act::GeluTanh => {
                     let (hit, imode, bias) = match_bias_add(tree, arg)?;
                     if epilogue::code(imode) != EPI_BIAS {
@@ -395,7 +442,8 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
                     } else {
                         EPI_GELU
                     };
-                    Some((hit, base | (imode & EPI_BIAS_BF16), Some(bias), None))
+                    let bf = imode & (EPI_BIAS_BF16 | (3u32 << 14));
+                    finish(hit, base | bf, Some(bias), None)
                 }
                 _ => None,
             }

@@ -1,7 +1,8 @@
 //! Warp-parallel entropy-coded MXFP8 (`ec_mxfp8`) CUDA matmul rule.
 
 use tessera_device::epilogue::{
-    self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
+    has_other,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -278,7 +279,7 @@ fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Opt
     let c = epilogue::code(epi.mode);
     let bad = matches!(
         c,
-        EPI_BIAS_ADD | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
+        EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
         return None;

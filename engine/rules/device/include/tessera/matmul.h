@@ -88,7 +88,9 @@ template <bool ALL_CODES = true>
 TESSERA_FN float epilogue(float v, const mma::o_t* other, u64 off,
                                                     u32 col, u32 mode, const u8* bias_p = nullptr) {
     u32 code = ALL_CODES ? epi::code(mode) : mode;
-    if (!ALL_CODES && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
+    if (!ALL_CODES && ((code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) || code == EPI_BIAS_SILU)) {
+        return v;
+    }
     if (code == EPI_BIAS_ADD) v = v + load_b1(bias_p, col, epi::bias_bf16(mode));
     float o = 0.0f;
     if (epi::per_out(code)) o = mma::load_o(other, off);
@@ -329,6 +331,9 @@ TESSERA_FN void drain_out(
             if constexpr (STORE_CS) {
 #if defined(Y_BF16)
                 u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]), hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
+                asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(out + off), "r"(lo), "r"(hi));
+#elif defined(Y_F16)
+                u32 lo = mma::f32x2_to_f16x2(vals[0], vals[1]), hi = mma::f32x2_to_f16x2(vals[2], vals[3]);
                 asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(out + off), "r"(lo), "r"(hi));
 #else
                 asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(out + off), "f"(vals[0]), "f"(vals[1]), "f"(vals[2]), "f"(vals[3]));
