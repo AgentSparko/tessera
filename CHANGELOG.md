@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.4](https://github.com/kindlingai/tessera/compare/v0.7.3...v0.7.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **recipe:** check GPU architecture before ranking catalog recipes ([#3116](https://github.com/kindlingai/tessera/issues/3116)) ([14973e9](https://github.com/kindlingai/tessera/commit/14973e93abe86b86fb923960c39ab91708a730d8))
+
+
+### Performance
+
+* **intel-linear:** software-pipelined 32 KiB SLM BF16 XMX prefill v2 ([#2948](https://github.com/kindlingai/tessera/issues/2948)) ([4819ff1](https://github.com/kindlingai/tessera/commit/4819ff19c5681b3f8472485b868b43e3f96572da))
+* **linear:** convert mxint8 prefill inputs to BF16 once ([#2031](https://github.com/kindlingai/tessera/issues/2031)) ([3465f03](https://github.com/kindlingai/tessera/commit/3465f03a294042795f466c7560c57cc395483c79))
+* **metal-linear:** cast F32 activations to BF16 for native Metal 4 matmul2d ([#3120](https://github.com/kindlingai/tessera/issues/3120)) ([f698949](https://github.com/kindlingai/tessera/commit/f6989493c7537e4ad7dee34f7098026778391cbf))
+* **metal-linear:** Metal 4 small-M dense trellis tensor-op kernels (BM=16/32) ([#3117](https://github.com/kindlingai/tessera/issues/3117)) ([2c47178](https://github.com/kindlingai/tessera/commit/2c4717802a3597c4436600e0508e3cc4b772e9c3))
+* **rocm-linear:** parallelize rocm_delta_ng128 epilogue and cut barriers in rocm_delta_wy128 ([#3113](https://github.com/kindlingai/tessera/issues/3113)) ([338321d](https://github.com/kindlingai/tessera/commit/338321d9c6e4447bf85e37df7509463c112c0cf5))
+
 ## [0.7.3](https://github.com/kindlingai/tessera/compare/v0.7.2...v0.7.3) (2026-12-12)
 
 
