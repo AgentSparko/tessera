@@ -7,7 +7,7 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::{HEADS, ROPE_THETA};
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, Linear, Mask, Model, Norm,
-    Pairs, PathSeg, Role, Tensor, Vector, Weights,
+    PathSeg, Role, Tensor, Vector, Weights,
 };
 
 /// Audio latent rows in the packed sequence.
@@ -22,6 +22,8 @@ const TEMB: DimName = DimName::named("Temb");
 const TIME_HIDDEN: DimName = DimName::named("TimeHidden");
 /// Sinusoid channels the host computes from the timestep.
 pub const TIME: u64 = 256;
+/// Channels at the start of each head the RoPE turns.
+const TURNED: DimName = DimName::named("Turned");
 /// Segments of the packed sequence: text, video, audio.
 const SEGMENTS: usize = 3;
 /// RoPE axes: time, height, width.
@@ -115,11 +117,12 @@ impl Config {
             Dim::fixed(AUDIO_IN, self.audio_in),
             Dim::fixed(TEMB, self.time_out),
             Dim::fixed(TIME_HIDDEN, self.time_hidden),
+            Dim::fixed(TURNED, self.turned()),
         ]
     }
 
     /// Leading channels of each head the RoPE axes turn.
-    fn turned(&self) -> u64 {
+    pub fn turned(&self) -> u64 {
         self.rope_freqs * 2 * AXES as u64
     }
 }
@@ -245,11 +248,14 @@ pub struct Inputs {
     pub text: Tensor,
     /// Timestep sinusoids per segment, `[Seqs, 3, TIME]`.
     pub time: Tensor,
-    /// `(t, h, w)` of each packed row.
-    pub pos: Tensor,
+    /// Cosines of each packed row's angles, `[Seqs, packed, turned]`.
+    pub cos: Tensor,
+    /// Sines of each packed row's angles.
+    pub sin: Tensor,
 }
 
 fn inputs(m: &Model) -> Inputs {
+    let table = || vec![Seqs.into(), packed(), TURNED.into()];
     let ports = [
         port(
             Role::Tokens,
@@ -271,19 +277,17 @@ fn inputs(m: &Model) -> Inputs {
             vec![Seqs.into(), (SEGMENTS as u64).into(), TIME.into()],
             DType::F32,
         ),
-        port(
-            Role::Positions,
-            vec![Seqs.into(), packed(), (AXES as u64).into()],
-            DType::U32,
-        ),
+        port(Role::Keys, table(), DType::F32),
+        port(Role::Keys, table(), DType::F32),
     ];
-    let [video, audio, text, time, pos] = m.entry(EntryKind::Forward, ports);
+    let [video, audio, text, time, cos, sin] = m.entry(EntryKind::Forward, ports);
     Inputs {
         video,
         audio,
         text,
         time,
-        pos,
+        cos,
+        sin,
     }
 }
 
@@ -344,6 +348,35 @@ impl Mods {
     }
 }
 
+/// Rotates the leading head channels by the row tables.
+fn turn(c: &Config, x: &Tensor, [cos, sin]: &[Tensor; 2]) -> Tensor {
+    let n = c.turned();
+    let head = x.slice(3, 0u64, n);
+    let (first, second) = (head.slice(3, 0u64, n / 2), head.slice(3, n / 2, n / 2));
+    let rotated = second.scale(-1.0).concat(&first);
+    let turned = head.mul(cos).add(&rotated.mul(sin));
+    turned.concat(&x.slice(3, n, c.head_dim - n))
+}
+
+/// Cosines then sines of each position's angles.
+pub fn rope_tables(c: &Config, positions: &[[f32; 3]]) -> [Vec<f32>; 2] {
+    let f = c.rope_freqs as usize;
+    let inverse: Vec<f32> = (0..f)
+        .map(|k| 1.0 / c.theta.powf(k as f32 / f as f32))
+        .collect();
+    let mut angles: Vec<f32> = Vec::with_capacity(positions.len() * 2 * AXES * f);
+    for p in positions {
+        let row: Vec<f32> = (p.iter())
+            .flat_map(|a| inverse.iter().map(move |i| a * i))
+            .collect();
+        angles.extend(row.iter().chain(&row));
+    }
+    [
+        angles.iter().map(|a| a.cos()).collect(),
+        angles.iter().map(|a| a.sin()).collect(),
+    ]
+}
+
 /// Bidirectional attention over `rows`, RoPE on leading channels.
 fn attend(
     m: &Model,
@@ -351,21 +384,12 @@ fn attend(
     a: &Attn,
     x: &Tensor,
     rows: DimExpr,
-    pos: Option<&Tensor>,
+    rope: Option<&[Tensor; 2]>,
 ) -> Tensor {
     let heads = vec![Seqs.into(), rows.clone(), Heads.into(), HeadDim.into()];
-    let turn = |x: &Tensor| {
-        let Some(pos) = pos else { return x.clone() };
-        let (n, f) = (c.turned(), c.rope_freqs as u32);
-        let sections = [f; AXES];
-        let head = x
-            .slice(3, 0u64, n)
-            .mrope_pairs(pos, c.theta, sections, false, Pairs::Halves);
-        head.concat(&x.slice(3, n, c.head_dim - n))
-    };
     let side = |w: &Linear, norm: &Norm| {
         let y = x.matmul(w).reshape(heads.clone()).rms_norm(norm, c.qk_eps);
-        turn(&y)
+        rope.map_or(y.clone(), |tables| turn(c, &y, tables))
     };
     let (q, k) = (side(&a.q, &a.q_norm), side(&a.k, &a.k_norm));
     let v = x.matmul(&a.v).reshape(heads.clone());
@@ -376,7 +400,7 @@ fn attend(
 }
 
 /// One block on the packed rows.
-fn block(m: &Model, c: &Config, b: &Block, x: Tensor, t: &Tensor, pos: &Tensor) -> Tensor {
+fn block(m: &Model, c: &Config, b: &Block, x: Tensor, t: &Tensor, rope: &[Tensor; 2]) -> Tensor {
     let all = b.adaln.apply(t);
     let mods = Mods {
         all,
@@ -385,7 +409,7 @@ fn block(m: &Model, c: &Config, b: &Block, x: Tensor, t: &Tensor, pos: &Tensor) 
     };
     let p = &b.plain;
     let n = mods.apply(&x.rms_norm(&p.norm1, c.eps), 0);
-    let x = mods.gate(&x, &attend(m, c, &p.attn, &n, packed(), Some(pos)), 0);
+    let x = mods.gate(&x, &attend(m, c, &p.attn, &n, packed(), Some(rope)), 0);
     let n = mods.apply(&x.rms_norm(&p.norm2, c.eps), 3);
     mods.gate(&x, &p.ff.apply(&n), 3)
 }
@@ -412,8 +436,10 @@ pub fn forward(
     }
     let text = text.rms_norm(&w.refine_norm, c.out_eps);
     let mut rows = pack(&[text, w.video_in.apply(&x.video), w.audio_in.apply(&x.audio)]);
+    let shape = vec![Seqs.into(), packed(), 1u64.into(), TURNED.into()];
+    let tables = [&x.cos, &x.sin].map(|t| t.reshape(shape.clone()).expand(2, Heads));
     for b in blocks {
-        rows = m.composite(Composite::Layer, || [block(m, c, b, rows, &t, &x.pos)])[0].clone();
+        rows = m.composite(Composite::Layer, || [block(m, c, b, rows, &t, &tables)])[0].clone();
     }
     let out = Mods {
         all: w.out_mod.apply(&t),

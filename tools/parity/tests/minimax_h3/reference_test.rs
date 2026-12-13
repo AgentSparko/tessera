@@ -3,7 +3,7 @@
 use super::config;
 use tessera_graph::{PathSeg, Weight, verify};
 use tessera_interp::{Tensor, run};
-use tessera_models::minimax_h3::{Config, program};
+use tessera_models::minimax_h3::{Config, program, rope_tables};
 use tessera_parity::plain::{Rows, Ws, gated, rotate_half, sdpa, silu};
 use tessera_testkit::{Noise, weights_with};
 
@@ -16,7 +16,7 @@ const TINY: &str = r#"{
 }"#;
 
 /// Unmasked attention, with RoPE when `pos` is given.
-fn attend(ws: &Ws, x: &[f32], name: &str, pos: Option<&[[u32; 3]]>, c: &Config) -> Rows {
+fn attend(ws: &Ws, x: &[f32], name: &str, pos: Option<&[[f32; 3]]>, c: &Config) -> Rows {
     let (h, d) = (c.heads as usize, c.head_dim as usize);
     let f = c.rope_freqs as usize;
     let split = |what: &str, normed: bool| {
@@ -24,8 +24,7 @@ fn attend(ws: &Ws, x: &[f32], name: &str, pos: Option<&[[u32; 3]]>, c: &Config) 
         for (i, head) in y.chunks_mut(d).enumerate().filter(|_| normed) {
             head.copy_from_slice(&ws.norm(head, d, &format!("{name}.{what}_norm"), c.qk_eps));
             let Some(pos) = pos else { continue };
-            let angle =
-                |j: usize| pos[i / h][j / f] as f32 * c.theta.powf(-((j % f) as f32) / f as f32);
+            let angle = |j: usize| pos[i / h][j / f] * c.theta.powf(-((j % f) as f32) / f as f32);
             rotate_half(head, &(0..3 * f).map(angle).collect::<Vec<_>>());
         }
         y
@@ -45,7 +44,7 @@ fn sum(a: &[f32], b: &[f32]) -> Rows {
 }
 
 /// The reference code, one row at a time.
-fn reference(ws: &Ws, c: &Config, ins: &[Tensor], pos: &[[u32; 3]]) -> [Rows; 2] {
+fn reference(ws: &Ws, c: &Config, ins: &[Tensor], pos: &[[f32; 3]]) -> [Rows; 2] {
     let h = c.hidden as usize;
     let floats = |i: usize| ins[i].floats().unwrap();
     let (text, rows, audio) = (c.text as usize, c.max_rows as usize, c.max_audio as usize);
@@ -127,10 +126,18 @@ fn tiny_matches_reference() {
         noise.tensor(vec![1, text, c.text_dim as usize]),
         noise.tensor(vec![1, 3, 256]),
     ];
-    let at = |r: u32| [r % 3, r / 2, r * 5 % 7];
-    let pos: Vec<[u32; 3]> = (0..(text + rows + audio) as u32).map(at).collect();
-    let flat = pos.iter().flatten().copied().collect();
-    inputs.push(Tensor::u32(vec![1, pos.len(), 3], flat));
+    let at = |r: u32| {
+        [
+            (r % 3) as f32 * 0.7 + 0.25,
+            r as f32 * 0.65,
+            (r * 5 % 7) as f32 * 0.4,
+        ]
+    };
+    let pos: Vec<[f32; 3]> = (0..(text + rows + audio) as u32).map(at).collect();
+    let turned = c.turned() as usize;
+    for table in rope_tables(&c, &pos) {
+        inputs.push(Tensor::f32(vec![1, pos.len(), turned], table));
+    }
     let got = run(&g, &ws, 0, &inputs).unwrap();
     let want = reference(&Ws::new(&g, &ws), &c, &inputs, &pos);
     for (got, want) in got.iter().zip(&want) {
