@@ -1,3 +1,4 @@
+use crate::Files;
 use crate::loader::{File, Held, find_entry, request_name, snapshot, verified};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7,6 +8,9 @@ use tessera_engine::ModelLoader;
 use tessera_engine::progress::Progress;
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const SPEC: (&str, &str) = ("org/m", COMMIT);
+const WHOLE: (Files, bool) = (Files::Whole, true);
+const HEADERS: (Files, bool) = (Files::Headers, true);
 
 /// Tensor bytes: past the span join gap.
 const T: u64 = 1 << 17;
@@ -140,7 +144,35 @@ fn mock(
 
 fn fetch(loader: &ModelLoader, width: Option<u32>, manifest: Option<&str>) -> PathBuf {
     let p = Progress::default();
-    snapshot(loader, ("org/m", COMMIT), width, manifest, None, true, &p).unwrap()
+    snapshot(loader, SPEC, width, manifest, None, WHOLE, &p).unwrap()
+}
+
+#[test]
+fn sizing_ranges() {
+    let size = 16 << 20;
+    let head = br#"{"bulk":{"data_offsets":[0,200000]},"scale":{"data_offsets":[200000,200004]}}"#;
+    let mut data = (head.len() as u64).to_le_bytes().to_vec();
+    data.extend(head);
+    let base = data.len();
+    data.resize(size, 0);
+    let model = "model.safetensors";
+    let mut files = [("config.json", b"{}".to_vec()), (model, data)];
+    let p = Progress::default();
+    let spans = json!([{"offset":0,"length":base},{"offset":base+200000,"length":4}]);
+    for (path, ranges) in [(model, spans), ("d.pack", json!([{"offset":0,"length":1}]))] {
+        files[1].0 = path;
+        let (loader, asks) = mock(path, &files, Some("secret"), "ready");
+        let file = (path != model).then_some(path);
+        let dir = snapshot(&loader, SPEC, None, None, file, HEADERS, &p).unwrap();
+        let last = asks.lock().unwrap().last().cloned().unwrap();
+        let include = last["include"].as_array().unwrap();
+        assert!(include.contains(&json!("config.json")) && !include.contains(&json!(path)));
+        assert_eq!(last["ranges"], json!([{"path":path,"ranges":ranges}]));
+        let full = snapshot(&loader, SPEC, None, None, file, WHOLE, &p).unwrap();
+        assert_eq!(full, dir);
+        let whole = asks.lock().unwrap().last().cloned().unwrap();
+        assert!(whole["include"].as_array().unwrap().contains(&json!(path)));
+    }
 }
 
 #[cfg(unix)]
@@ -215,39 +247,15 @@ fn tcp_token_plain() {
     let include = last["include"].as_array().unwrap();
     assert!(include.contains(&json!("model.safetensors")));
     assert!(!include.contains(&json!("README.md")));
-    let wrong = ModelLoader {
-        token: Some("nope".into()),
-        ..loader.clone()
-    };
-    let err = snapshot(
-        &wrong,
-        ("org/m", COMMIT),
-        None,
-        None,
-        None,
-        true,
-        &Progress::default(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("401"), "{err}");
-    let none = ModelLoader {
-        token: None,
-        ..loader
-    };
-    let err = snapshot(
-        &none,
-        ("org/m", COMMIT),
-        None,
-        None,
-        None,
-        true,
-        &Progress::default(),
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("MODEL_LOADER_LOCAL_TOKEN"),
-        "{err}"
-    );
+    let p = Progress::default();
+    for (token, why) in [(Some("nope"), "401"), (None, "MODEL_LOADER_LOCAL_TOKEN")] {
+        let bad = ModelLoader {
+            token: token.map(String::from),
+            ..loader.clone()
+        };
+        let err = snapshot(&bad, SPEC, None, None, None, WHOLE, &p).unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+    }
 }
 
 #[test]
@@ -268,19 +276,15 @@ fn catalog_entries() {
     let two = [entry("m", "main"), entry("m", COMMIT)];
     let hit = find_entry(&two, ("org/m", COMMIT), None).unwrap();
     assert_eq!(hit.1.as_deref(), Some(COMMIT));
-    assert_eq!(
-        request_name("org/d x", None, None, None, true),
-        "tessera-org_d_x-k3"
-    );
-    assert_eq!(
-        request_name("m", Some(2), Some("a b"), None, true),
-        "tessera-m-a_b"
-    );
-    assert_eq!(
-        request_name("m", None, None, Some("yolo26n.pt"), true),
-        "tessera-m-file-yolo26n.pt"
-    );
-    assert!(request_name("m", None, Some("x"), None, false).ends_with("x-nodraft"));
+    let plain = request_name("org/d x", None, None, None, WHOLE);
+    let manifest = request_name("m", Some(2), Some("a b"), None, WHOLE);
+    let file = request_name("m", None, None, Some("yolo26n.pt"), WHOLE);
+    assert_eq!(plain, "tessera-org_d_x-k3");
+    assert_eq!(manifest, "tessera-m-a_b");
+    assert_eq!(file, "tessera-m-file-yolo26n.pt");
+    let name = |files| request_name("m", None, Some("x"), None, (files, false));
+    assert!(name(Files::Whole).ends_with("x-nodraft"));
+    assert_ne!(name(Files::Whole), name(Files::Headers));
 }
 
 #[cfg(unix)]
@@ -289,7 +293,8 @@ fn errors_name_cause() {
     let files = [("config.json", b"{}".to_vec())];
     let fail = |loader: &ModelLoader, commit: &str| {
         let spec = ("org/m", commit);
-        let err = snapshot(loader, spec, None, None, None, true, &Progress::default()).unwrap_err();
+        let p = Progress::default();
+        let err = snapshot(loader, spec, None, None, None, WHOLE, &p).unwrap_err();
         err.to_string()
     };
     let (bad, _) = mock("invalid", &files, None, "invalid");

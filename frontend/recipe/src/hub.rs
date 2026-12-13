@@ -79,14 +79,16 @@ pub fn fetch(
 ) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let loader = tessera_frontend_settings::read().model_loader;
-    if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
+    if let Some(loader) = loader
+        && !pinned(revision)
+    {
         return crate::loader::snapshot(
             &loader,
             (repo, revision),
             None,
             manifest,
             None,
-            true,
+            (files, true),
             progress,
         );
     }
@@ -436,14 +438,14 @@ pub(crate) fn snapshot(
         return Err(Error::Source(spec.into(), "unsafe weight file path"));
     }
     let loader = tessera_frontend_settings::read().model_loader;
-    if let (Some(loader), Files::Whole) = (loader, files) {
+    if let Some(loader) = loader {
         return crate::loader::snapshot(
             &loader,
             (repo, commit),
             width,
             manifest,
             file,
-            draft,
+            (files, draft),
             progress,
         );
     }

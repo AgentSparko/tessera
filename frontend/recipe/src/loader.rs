@@ -1,7 +1,7 @@
 //! Hub weights through a local model-loader, read in place.
 
 use crate::dense;
-use crate::hub::{choose, components, is_exlr8, sole_manifest, wanted_file};
+use crate::hub::{Files, choose, components, header_only, is_exlr8, sole_manifest, wanted_file};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
@@ -286,7 +286,7 @@ pub(crate) fn request_name(
     width: Option<u32>,
     manifest: Option<&str>,
     file: Option<&str>,
-    draft: bool,
+    (files, draft): (Files, bool),
 ) -> String {
     let mut pick = match (file, manifest) {
         (Some(target), _) => format!("file-{target}"),
@@ -296,7 +296,11 @@ pub(crate) fn request_name(
     if !draft && file.is_none() {
         pick.push_str("-nodraft");
     }
-    let mut name = String::from("tessera-");
+    // Sizing must not replace a running model's weight request.
+    let mut name = String::from(match files {
+        Files::Whole => "tessera-",
+        Files::Headers => "tessera.size-",
+    });
     for c in format!("{model}-{pick}").chars() {
         let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
         name.push(if keep { c } else { '_' });
@@ -576,7 +580,7 @@ pub(crate) fn snapshot(
     width: Option<u32>,
     manifest: Option<&str>,
     file: Option<&str>,
-    draft: bool,
+    (files, draft): (Files, bool),
     progress: &Progress,
 ) -> Result<PathBuf, Error> {
     let client = Client::new(loader)?;
@@ -588,7 +592,7 @@ pub(crate) fn snapshot(
     let mut job = Job {
         client,
         progress,
-        name: request_name(&model, width, manifest, file, draft),
+        name: request_name(&model, width, manifest, file, (files, draft)),
         model: model.clone(),
         revision: ask_rev,
         include: FIRST.iter().map(|s| s.to_string()).collect(),
@@ -646,21 +650,32 @@ pub(crate) fn snapshot(
     }
     let widths = read.dense();
     let mut shards = Vec::new();
-    for name in &want {
-        if dense::is_layer_shard(name) && !widths.is_empty() {
-            shards.push((name.to_string(), sizes[name]));
+    let mut whole = BTreeSet::new();
+    for name in want {
+        let size = sizes[name];
+        if header_only(files, name, size) {
+            if name.ends_with(".safetensors") {
+                shards.push((name.to_string(), size));
+            } else {
+                // One segment creates a full-length sparse bin or pack.
+                job.ranges.insert(name.to_string(), vec![(0, 1)]);
+            }
+        } else if files == Files::Whole && dense::is_layer_shard(name) && !widths.is_empty() {
+            shards.push((name.to_string(), size));
+        } else {
+            whole.insert(name.to_string());
         }
     }
     let heads = headers(&mut job, &shards, &dir)?;
-    for ((name, size), head) in shards.iter().zip(heads) {
-        let spans = dense::spans(&head, *size, widths).map_err(|e| Error::Http(name.clone(), e))?;
-        job.ranges.entry(name.clone()).or_default().extend(spans);
+    for ((name, size), head) in shards.into_iter().zip(heads) {
+        let spans = match files {
+            Files::Headers => manifest::small_ranges(&name, &head, size)?,
+            Files::Whole => {
+                dense::spans(&head, size, widths).map_err(|e| Error::Http(name.clone(), e))?
+            }
+        };
+        job.ranges.entry(name).or_default().extend(spans);
     }
-    let whole: BTreeSet<String> = want
-        .iter()
-        .filter(|n| !shards.iter().any(|(s, _)| s == *n))
-        .map(|n| n.to_string())
-        .collect();
     job.include.extend(whole.iter().cloned());
     job.ask("the recipe's weights")?;
     let bad = store.settled(&whole, &job.ranges);
@@ -685,7 +700,9 @@ fn headers(job: &mut Job, files: &[(String, u64)], dir: &Path) -> Result<Vec<Vec
         let mut len = [0u8; 8];
         let mut file = std::fs::File::open(&path).map_err(io(&path))?;
         file.read_exact(&mut len).map_err(io(&path))?;
-        let end = u64::from_le_bytes(len).saturating_add(8).min(*size);
+        let len = u64::from_le_bytes(len);
+        manifest::check_header_len(name, len, Some(*size))?;
+        let end = len + 8;
         job.ranges.entry(name.clone()).or_default().push((0, end));
     }
     job.ask("headers")?;

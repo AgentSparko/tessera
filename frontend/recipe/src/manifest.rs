@@ -37,7 +37,7 @@ pub(crate) fn pick_manifest(repo: &str, name: &str, names: &[String]) -> Result<
     }
 }
 
-fn check_header_len(source: &str, len: u64, size: Option<u64>) -> Result<(), Error> {
+pub(crate) fn check_header_len(source: &str, len: u64, size: Option<u64>) -> Result<(), Error> {
     let end = len.checked_add(8).ok_or_else(|| short(source))?;
     if len == 0 || size.is_some_and(|s| end > s) {
         return Err(short(source));
@@ -205,6 +205,24 @@ pub(crate) fn remote_header(
     Ok((head, header))
 }
 
+/// Absolute file ranges of small tensors used during sizing.
+pub(crate) fn small_ranges(
+    source: &str,
+    header: &[u8],
+    size: u64,
+) -> Result<Vec<(u64, u64)>, Error> {
+    let base = 8 + header.len() as u64;
+    let mut spans = small_spans(header);
+    for (from, to) in &mut spans {
+        *to = base
+            .checked_add(*to)
+            .filter(|&end| end <= size)
+            .ok_or_else(|| short(source))?;
+        *from += base;
+    }
+    Ok(spans)
+}
+
 /// Writes `url`'s safetensors header and small spans to `path`.
 pub(crate) fn fetch_header(
     url: &str,
@@ -213,20 +231,7 @@ pub(crate) fn fetch_header(
     size: u64,
 ) -> Result<(), Error> {
     let (head, header) = remote_header(url, token, Some(size))?;
-    let data_start = 8u64
-        .checked_add(header.len() as u64)
-        .filter(|&d| d <= size)
-        .ok_or_else(|| short(url))?;
-    let mut ranges = Vec::new();
-    for (from, to) in small_spans(&header) {
-        let span_len = to.checked_sub(from).ok_or_else(|| short(url))?;
-        let at = data_start.checked_add(from).ok_or_else(|| short(url))?;
-        let end = at.checked_add(span_len).ok_or_else(|| short(url))?;
-        if end > size {
-            return Err(short(url));
-        }
-        ranges.push((at, span_len));
-    }
+    let ranges = small_ranges(url, &header, size)?;
     make_parent(path)?;
     let part = part_of(path);
     let fill = || -> Result<(), Error> {
@@ -234,8 +239,8 @@ pub(crate) fn fetch_header(
         file.write_all(&head).map_err(io(&part))?;
         file.write_all(&header).map_err(io(&part))?;
         file.set_len(size).map_err(io(&part))?;
-        for (at, span_len) in ranges {
-            let bytes = read_range(url, token, at, span_len)?;
+        for (at, end) in ranges {
+            let bytes = read_range(url, token, at, end - at)?;
             file.seek(std::io::SeekFrom::Start(at)).map_err(io(&part))?;
             file.write_all(&bytes).map_err(io(&part))?;
         }
