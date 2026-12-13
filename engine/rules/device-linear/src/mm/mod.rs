@@ -6,17 +6,21 @@ use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD,
 };
 use tessera_linear::io::{
-    RocmSource, epi_accepts, mx8_code, pick_divisor, push_epi_reads, push_epi_reads_sized,
-    weight_x_accepts, x_accepts,
+    RocmSource, epi_f16_accepts, f16_io_accepts, mx8_code, push_epi_reads_sized, x_accepts,
 };
-use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_rows, match_cuda_site, match_mm_site};
+use tessera_linear::{
+    Epi, MatmulBase, MmDims, check_mm_base_f16, match_cuda_site, match_f16_site, match_mm_site,
+};
 mod multi;
 mod mx8;
 mod norm;
 mod reduce;
 mod tune;
 
-use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, fit_splits};
+use tune::{
+    Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, bf16_ks, fit_splits,
+    mxi8_ks,
+};
 
 #[cfg(test)]
 pub(crate) use multi::propose_mm_multi_mx8;
@@ -161,10 +165,12 @@ impl MmKind {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn source(
         self,
         [blk, evict]: [Option<u32>; 2],
         [xb, yb, ob]: [bool; 3],
+        [xf, yf, of]: [bool; 3],
         [dbuf, w8a16, w_f16]: [bool; 3],
         mode: u32,
         rms_eps: Option<f32>,
@@ -173,9 +179,18 @@ impl MmKind {
         let blk_def = blk.map(|v| (self.entry_blk().1, v as usize));
         if self.in_bf16_mm() {
             let mut defs = io_defs(blk_def, xb, yb, ob);
-            if w_f16 {
-                defs.push(("W_F16", 1));
-            }
+            let f16_defs = [
+                (w_f16, "W_F16"),
+                (xf, "X_F16"),
+                (yf, "Y_F16"),
+                (of, "O_F16"),
+            ];
+            defs.extend(
+                f16_defs
+                    .into_iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, s)| (s, 1)),
+            );
             let entry = if epilogue::code(mode) == EPI_ROW_SCALE_ADD {
                 defs.push(("MM_ROW_SCALE_ADD", 1));
                 match self {
@@ -337,15 +352,6 @@ impl MmKind {
     }
 }
 
-fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
-    let aligned = n.is_multiple_of(16);
-    let chunks = if aligned { k / 128 } else { k / 256 };
-    let base = n.div_ceil(16) * m.div_ceil(16);
-    SplitK::new(192, 48, [6, 16], target)
-        .halved(aligned)
-        .ks(chunks, base)
-}
-
 /// Streaming BF16 and MXFP8 Tensor-Core small-batch matmul.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -353,12 +359,13 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
-    emits = x_accepts(self.y_bf16, form),
+    emits = f16_io_accepts(self.y_bf16, self.f16_io[1], form),
     needs = mm_needs(self),
     order = Order::PerConfig,
     source = self.kind.source(
         [self.min_blocks, self.evict],
         [self.x_bf16 || self.x_pairs, self.y_bf16, self.o_bf16],
+        self.f16_io,
         [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form)],
         self.mode,
         self.rms_eps,
@@ -372,7 +379,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.evict, self.kind,
-        self.form.name(),
+        self.form.name(), self.f16_io,
         (self.x_bf16, self.x_pairs, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
@@ -390,6 +397,7 @@ struct FastMm {
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
+    f16_io: [bool; 3],
     w8a16: bool,
     form: &'static dyn Stored,
     /// Input 0 holds BF16 pairs in an f32 scratch buffer.
@@ -401,10 +409,11 @@ fn is_f16(form: &dyn Stored) -> bool {
 }
 
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
-    if input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.o_bf16, form);
+    match input {
+        0 => f16_io_accepts(k.x_bf16, k.f16_io[0], form),
+        1 => form.name() == k.form.name(),
+        _ => epi_f16_accepts(k.mode, input, 2, [k.o_bf16, k.f16_io[2]], form),
     }
-    weight_x_accepts(input, k.x_bf16, k.form, form)
 }
 
 fn mm_needs(k: &FastMm) -> Needs {
@@ -417,7 +426,8 @@ fn mm_needs(k: &FastMm) -> Needs {
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
             Backend::Cuda,
-            k.kind.smem(k.x_bf16 || w_f16, k.k.is_multiple_of(512)),
+            k.kind
+                .smem(k.x_bf16 || k.f16_io[0] || w_f16, k.k.is_multiple_of(512)),
             k.kind.threads(),
         )
     }
@@ -426,11 +436,14 @@ fn mm_needs(k: &FastMm) -> Needs {
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
     let w_f16 = is_f16(k.form);
+    let x_half = k.x_bf16 || k.f16_io[0] || k.x_pairs;
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
-    let x_bytes = (if k.x_bf16 || k.x_pairs { 2 } else { 4 } * k.m * k.k) as f64;
+    let x_bytes = (if x_half { 2 } else { 4 } * k.m * k.k) as f64;
+    let tall_f16 = w_f16 && k.m > k.n * 8;
+    let tall_wide = tall_f16 || (k.form.name() == "bf16" && k.m > k.n * 8 && k.k >= 512);
     let (xt, xc) = match k.kind {
-        Bf16Tall | Bf16TallSplit => (64, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
-        Bf16Wide | Bf16Big => (128, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
+        Bf16Tall | Bf16TallSplit => (64, if tall_f16 { 0 } else { 2 }),
+        Bf16Wide | Bf16Big => (128, if tall_wide { 0 } else { 2 }),
         Mxint8 | Mxint8Split | Mxint8Big => (128, 2),
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit if k.m > 64 => (64, 63),
         _ => (0, 0),
@@ -439,14 +452,16 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     if xt > 0 && xc > 0 {
         reads.resize(2 + k.n.div_ceil(xt).saturating_sub(1).min(xc), x_bytes);
     }
-    push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
+    let o_elem = if k.o_bf16 || k.f16_io[2] { 2.0 } else { 4.0 };
+    push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
+    let y_elem = if k.y_bf16 || k.f16_io[1] { 2 } else { 4 };
     let mut load = Load {
         threads: across * down * threads,
         group: threads,
         trips: k.k as f64 / (k.kind.step() * k.ks as f64),
         reads,
-        written: (if k.y_bf16 { 2 } else { 4 } * out_mult * k.m * k.n) as f64,
+        written: (y_elem * out_mult * k.m * k.n) as f64,
         flight: 1024.0,
         ..Load::default()
     };
@@ -455,7 +470,11 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let set = |t: &mut tessera_lower::Ops, f: usize, ld: f64| {
         (t.bf16_flops, t.loads, t.width) = (f as f64, ld, 16.0);
     };
-    let bf16_f = if k.x_bf16 || w_f16 { 512 } else { 1024 };
+    let bf16_f = if k.x_bf16 || k.f16_io[0] || w_f16 {
+        512
+    } else {
+        1024
+    };
     match k.kind {
         Bf16 => set(t, bf16_f, 4.0),
         Bf16Split | Bf16SplitK => set(t, bf16_f, 6.0),
@@ -530,6 +549,7 @@ pub(super) struct MmSite {
     pub(super) evict: Option<u32>,
     pub(super) rms_eps: Option<f32>,
     pub(super) x_bf16: bool,
+    pub(super) x_f16: bool,
     pub(super) x_mx8: bool,
     pub(super) w8a16: bool,
     pub(super) form: &'static dyn Stored,
@@ -601,6 +621,7 @@ impl MmSite {
             x_bf16: self.x_bf16,
             y_bf16: direct && epi.y_bf16,
             o_bf16: direct && epi.o_bf16,
+            f16_io: [self.x_f16, direct && epi.y_f16, direct && epi.o_f16],
             w8a16: self.w8a16,
             form: self.form,
             x_pairs: self.x_pairs,
@@ -636,15 +657,6 @@ impl MmSite {
     }
 }
 
-/// Split-K count that fills the device with MXINT8 tiles.
-fn mxi8_ks(m: usize, n: usize, steps: usize) -> usize {
-    let base = n.div_ceil(128) * m.div_ceil(64);
-    if steps < 8 || base >= 96 {
-        return 1;
-    }
-    let cap = if base >= 32 { 4 } else { 8 }.min(steps / 4);
-    pick_divisor(steps, 96usize.div_ceil(base).clamp(1, cap), cap)
-}
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
@@ -654,13 +666,14 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         n,
         k,
         mut x_bf16,
+        x_f16,
         x_mx8,
         form,
-    } = match check_mm_base_rows(tree, mat, true, allow_mx8, 1)? {
+    } = match check_mm_base_f16(tree, mat, allow_mx8, 1)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    if !is_f16(form) && m < 2 {
+    if (!is_f16(form) && (m < 2 || x_f16)) || (is_f16(form) && x_bf16) {
         return None;
     }
     let mut rms_eps = None;
@@ -729,18 +742,19 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
-        "f16" if x_bf16 => return None,
         "f16" if k.is_multiple_of(16) => {
             let big = n.is_multiple_of(16)
                 && m >= 128
                 && n >= 128
                 && m.div_ceil(128) * n.div_ceil(128) >= 48;
-            let knd = if big {
-                MmKind::Bf16Big
-            } else {
-                MmKind::Bf16Tall
-            };
-            (knd, 1)
+            (
+                if big {
+                    MmKind::Bf16Big
+                } else {
+                    MmKind::Bf16Tall
+                },
+                1,
+            )
         }
         "f16" => return Some(Err(format!("k={k} is not a multiple of 16 for f16"))),
         f @ ("mxfp8" | "mxint8") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
@@ -859,6 +873,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         evict: kind.evict(&tree.knobs, target),
         rms_eps,
         x_bf16,
+        x_f16,
         x_mx8,
         w8a16: kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, m),
         form,
@@ -878,9 +893,21 @@ pub(super) fn mm_site_mx8(tree: &Tree, mat: T) -> Option<MmSite> {
     check_mm(tree, mat, true)?.ok()
 }
 
+fn match_site_io(
+    tree: &Tree,
+    at: T,
+    pick: fn(&Tree, T) -> Option<MmSite>,
+) -> Option<(MmSite, Epi)> {
+    let (site, epi) = match_f16_site(tree, at, pick, true)?;
+    if !is_f16(site.form) && (epi.y_f16 || epi.o_f16) {
+        return None;
+    }
+    Some((site, epi))
+}
+
 pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use MmKind::*;
-    let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
+    let (mut site, epi) = match_site_io(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
     if (site.kind.is_mx_small()
         && (matches!(
@@ -914,7 +941,12 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
     let tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, site.m));
-    let min_n = if site.x_bf16 { tune.bf128_min_n() } else { 512 };
+    let tall_cnn = site.m > site.n * 8 && site.k >= 512;
+    let min_n = if site.x_bf16 || site.x_f16 || tall_cnn {
+        tune.bf128_min_n()
+    } else {
+        512
+    };
     if !matches!(site.form.name(), "bf16" | "f16")
         || site.kind == MmKind::Bf16Big
         || !site.n.is_multiple_of(16)
@@ -929,12 +961,12 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
 }
 
 pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, bf128_site)?;
+    let (site, epi) = match_site_io(tree, at, bf128_site)?;
     Some(site.draft(epi))
 }
 
 pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
+    let (mut site, epi) = match_site_io(tree, at, mm_site)?;
     let kind = site.kind.fallback_r64()?;
     if has_bias2(epi.mode) && (!kind.takes_bias2() || !matches!(site.form.name(), "bf16" | "f16")) {
         return None;

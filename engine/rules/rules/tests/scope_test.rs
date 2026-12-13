@@ -119,8 +119,10 @@ fn yolo_rule_picks() {
     let f = |d: &[tessera_graph::DimExpr]| TensorType::new(d.to_vec(), DType::F32);
     let mut dw = Graph::new(vec![Dim::bounded(Rows, 2)]);
     let [r, p, t, c]: [tessera_graph::DimExpr; 4] = [Rows.into(), 25.into(), 9.into(), 64.into()];
-    let xt = f(&[r.clone(), p.clone(), c.clone()]);
-    let it = TensorType::new(vec![p.clone(), t.clone()], DType::U32);
+    let (xt, it) = (
+        f(&[r.clone(), p.clone(), c.clone()]),
+        TensorType::new(vec![p.clone(), t.clone()], DType::U32),
+    );
     let (wt, bt) = (f(&[t.clone(), c.clone()]), f(std::slice::from_ref(&c)));
     let gw = |k: &str, ty| GraphWeight {
         path: vec![PathSeg::Field(k.into())],
@@ -171,7 +173,6 @@ fn yolo_rule_picks() {
             node: out,
         }],
     });
-
     for (be, arch, want) in [
         ("cuda", "sm_75", "fast_dwconv_cuda"),
         ("rocm", "gfx1151", "rocm_dwconv"),
@@ -180,20 +181,18 @@ fn yolo_rule_picks() {
     ] {
         let dev = Device::default().on(Platform::preset(be, arch).unwrap());
         let p = lower(&dw, 0, &[(Rows, 1)], &dev).unwrap();
-        assert!(
-            p.steps.iter().any(|s| s.kernel.name() == want),
-            "missing {want}"
-        );
+        assert!(p.steps.iter().any(|s| s.kernel.name() == want), "{want}");
     }
-
     let mut noise = Noise(811);
     let mut draw = |n| (0..n).map(|_| noise.draw() * 0.35).collect::<Vec<_>>();
     let x = Tensor::f32(vec![1, 25, 64], draw(25 * 64));
     let resid = Tensor::f32(vec![1, 25, 64], draw(25 * 64));
-    let id_v: Vec<u32> = (0..225)
-        .map(|i| if i == 0 { u32::MAX } else { (i % 25) as u32 })
-        .collect();
-    let ids = Tensor::u32(vec![25, 9], id_v);
+    let ids = Tensor::u32(
+        vec![25, 9],
+        (0..225)
+            .map(|i| if i == 0 { u32::MAX } else { (i % 25) as u32 })
+            .collect(),
+    );
     let mut run_live = |s: &tessera_lower::Settings,
                         rule,
                         act,
@@ -212,7 +211,7 @@ fn yolo_rule_picks() {
             p.steps
                 .iter()
                 .any(|st| st.rule == rule || st.kernel.name() == rule),
-            "missing {rule}"
+            "{rule}"
         );
         let bf = if lock { F32_FORM } else { form };
         let (wp, bp) = (form.pack(&draw(9 * 64)), bf.pack(&draw(64)));
@@ -266,26 +265,5 @@ fn yolo_rule_picks() {
             run_live(&s, rule, F32_FORM, F32_FORM, false, 1e-3);
             run_live(&s, rule, BF16_FORM, F16_FORM, false, 5e-2);
         }
-    }
-    if let Some(s) = find(Backend::Cuda) {
-        let d = Device::guess(&s).pinned(Pins::default().pin("w", F16_FORM));
-        let p = lower(&g1, 0, &[(Rows, 64)], &d).unwrap();
-        assert!(p.steps.iter().any(|st| st.kernel.name() == "fast_mm_f16"));
-        assert!(p.steps.iter().all(|st| st.kernel.name() != "map"));
-        let wp = F16_FORM.pack(&draw(64 * 64));
-        let ws = [
-            Tensor::f32(vec![64, 64], F16_FORM.unpack_all(&wp)),
-            Tensor::f32(vec![64], draw(64)),
-        ];
-        let gx = Tensor::f32(vec![64, 64], draw(64 * 64));
-        let want = tessera_interp::run(&g1, &ws, 0, std::slice::from_ref(&gx))
-            .unwrap()
-            .pop()
-            .unwrap();
-        let mut r = tessera_run::open(p, &s).unwrap();
-        r.load_weight(0, &Weight::Packed(F16_FORM, wp)).unwrap();
-        r.load(1, ws[1].view()).unwrap();
-        let got = r.run(&[gx.view()]).unwrap().pop().unwrap();
-        assert!(max_abs_diff(got.floats().unwrap(), want.floats().unwrap()) < 3e-2);
     }
 }

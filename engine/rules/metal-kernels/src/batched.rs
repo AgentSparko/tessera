@@ -16,4 +16,5 @@ tessera_lower::kernel_module! {
         "bm_dec_m8",
     ],
     tiled = "bm_mma_f32",
+    tiled_f16 = "bm_mma_f16",
 }

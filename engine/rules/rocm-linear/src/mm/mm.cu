@@ -7,6 +7,9 @@
 #include "gfx12.cuh"
 
 #define ROCM_MM_BF16_IO (ROCM_MM_X_BF16 || ROCM_MM_Y_BF16 || ROCM_MM_O_BF16)
+#define ROCM_MM_F16_IO (ROCM_MM_X_F16 || ROCM_MM_Y_F16 || ROCM_MM_O_F16)
+#define ROCM_MM_HALF_X (ROCM_MM_X_BF16 || ROCM_MM_X_F16)
+#define ROCM_MM_HALF_IO (ROCM_MM_BF16_IO || ROCM_MM_F16_IO)
 
 using namespace tessera;
 
@@ -260,20 +263,20 @@ TESSERA_FN void rocm_mm_bf16_run(const X* __restrict__ x, const u16* __restrict_
     alignas(16) __shared__ short s_w[BUFS][BN][BK];
 
     if (step0 < step1) {
-#if ROCM_MM_X_BF16
+#if ROCM_MM_HALF_X
         uint4 rx[BM / (NT / (BK / 8u))];
 #else
         float4 rx[BM / (NT / (BK / 4u))];
 #endif
         uint4 rw[BN / (NT / (BK / 8u))];
         u32 kb0 = step0 * BK;
-#if ROCM_MM_X_BF16
+#if ROCM_MM_HALF_X
         fetch_w_bf16<BM, BK, NT>(x, rx, r0, kb0, m, k, tid);
 #else
         fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb0, m, k, tid);
 #endif
         fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb0, n, k, tid);
-#if ROCM_MM_X_BF16
+#if ROCM_MM_HALF_X
         store_w_bf16<BM, BK, NT>(rx, s_x[0], tid);
 #else
         store_x_bf16<BM, BK, NT, F16>(rx, s_x[0], tid);
@@ -285,7 +288,7 @@ TESSERA_FN void rocm_mm_bf16_run(const X* __restrict__ x, const u16* __restrict_
             u32 nxt = DBUF ? (cur ^ 1u) : 0u;
             if (st + 1u < step1) {
                 u32 kb = (st + 1u) * BK;
-#if ROCM_MM_X_BF16
+#if ROCM_MM_HALF_X
                 fetch_w_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid);
 #else
                 fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid);
@@ -295,7 +298,7 @@ TESSERA_FN void rocm_mm_bf16_run(const X* __restrict__ x, const u16* __restrict_
             wmma_bf16_k<WM, WN, BM, BN, BK, F16>(s_x[cur], s_w[cur], wm_id, wn_id, lane, sw, acc);
             if (st + 1u < step1) {
                 if constexpr (!DBUF) lds_sync();
-#if ROCM_MM_X_BF16
+#if ROCM_MM_HALF_X
                 store_w_bf16<BM, BK, NT>(rx, s_x[nxt], tid);
 #else
                 store_x_bf16<BM, BK, NT, F16>(rx, s_x[nxt], tid);
@@ -311,7 +314,7 @@ TESSERA_FN void rocm_mm_bf16_run(const X* __restrict__ x, const u16* __restrict_
         acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split, lane);
 }
 
-#if !ROCM_MM_BF16_IO
+#if !ROCM_MM_HALF_IO
 template <u32 WM, u32 WN, u32 BM, u32 BN>
 TESSERA_FN void wmma_blk_k32(const _Float16 (&s_xh)[BM][40], const _Float16 (&s_w)[BN][40],
                              u32 wm_id, u32 wn_id, u32 lane, v8f (&dst)[WM][WN]) {
@@ -375,6 +378,7 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
 }
 #endif
 
+#if !ROCM_MM_F16_IO
 template <u32 RN>
 TESSERA_FN void mv_load_w(const u16* __restrict__ w, u32 c0, u32 n, u32 k, u32 kk,
                           uint4 (&wv)[RN]) {
@@ -565,8 +569,9 @@ TESSERA_FN void rocm_mm_bf16_narrow_n_run(
         if (row + gridDim.x < m) prim::block_sync();
     }
 }
+#endif
 
-#if !ROCM_MM_BF16_IO
+#if !ROCM_MM_HALF_IO
 // K=128 FP16-WMMA GEMM for INT4_G32 or Q4_0, BN=64.
 template <u32 BM, bool SPLIT, bool Q4_0>
 TESSERA_FN void rocm_mm_int4_k128_run(const float* x, const u8* w, const float* other,
@@ -734,6 +739,7 @@ TESSERA_FN void rocm_mm_f32_run(const float* x, const float* w, const float* oth
 #define ROCM_MM_RED_BOUNDS __launch_bounds__(ROCM_MM_RED_THREADS)
 #endif
 
+#if !ROCM_MM_F16_IO
 #define ROCM_MM_BF16_MV_PAIR(NAME, SK_NAME, MT, RN, G, NW, U)                                  \
     extern "C" __global__ ROCM_MM_BOUNDS((G) * (NW) * 32) void NAME(                           \
         const mm_x_t* x, const u16* w, const mm_o_t* other, const u8* bias_p, mm_y_t* y,       \
@@ -774,14 +780,20 @@ extern "C" __global__ ROCM_MM_BOUNDS(256) void rocm_mm_bf16_narrow_n(
         rocm_mm_bf16_run<BM, BN, BK, NT, SPLIT, DBUF, GRP, false>(x, w, other, bias_p, y, m,   \
                                                                   n, k, mode, ks);             \
     }
+#endif
 #if !ROCM_MM_BF16_IO
-#define ROCM_MM_F16_ONE(NAME, BM, BN, BK, NT, DBUF, GRP, MINW)                                \
-    extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                            \
-        const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m,  \
-        u32 n, u32 k, u32 mode, u32 ks) {                                                     \
-        rocm_mm_bf16_run<BM, BN, BK, NT, false, DBUF, GRP, true>(x, w, other, bias_p, y, m,   \
-                                                                 n, k, mode, ks);             \
+#define ROCM_MM_F16_ONE(NAME, BM, BN, BK, NT, DBUF, GRP, MINW)                                   \
+    extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                               \
+        const mm_x_t* x, const u16* w, const mm_o_t* other, const u8* bias_p, mm_y_t* y, u32 m,  \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                        \
+        rocm_mm_bf16_run<BM, BN, BK, NT, false, DBUF, GRP, true>(x, w, other, bias_p, y, m,      \
+                                                                 n, k, mode, ks);                \
     }
+#endif
+#if ROCM_MM_F16_IO
+#define ROCM_MM_HALF_TILE(BNAME, FNAME, BM, BN, BK, NT, DBUF, GRP, MINW) \
+    ROCM_MM_F16_ONE(FNAME, BM, BN, BK, NT, DBUF, GRP, MINW)
+#elif !ROCM_MM_BF16_IO
 #define ROCM_MM_HALF_TILE(BNAME, FNAME, BM, BN, BK, NT, DBUF, GRP, MINW)                      \
     ROCM_MM_BF16_ONE(BNAME, BM, BN, BK, NT, false, DBUF, GRP, MINW, mm_y_t)                   \
     ROCM_MM_BF16_ONE(BNAME##_sk, BM, BN, BK, NT, true, DBUF, GRP, MINW, float)                \
@@ -801,12 +813,14 @@ ROCM_MM_HALF_TILE(rocm_mm_bf16_r128, rocm_mm_f16_r128, 128u, 128u, 64u, 256u, fa
 ROCM_MM_HALF_TILE(rocm_mm_bf16_r128_db, rocm_mm_f16_r128_db, 128u, 128u, 64u, 256u, true, 3u, 2)
 ROCM_MM_HALF_TILE(rocm_mm_bf16_r128x256, rocm_mm_f16_r128x256, 128u, 256u, 64u, 512u, false, 3u, 4)
 #undef ROCM_MM_HALF_TILE
+#ifdef ROCM_MM_BF16_ONE
 #undef ROCM_MM_BF16_ONE
+#endif
 #ifdef ROCM_MM_F16_ONE
 #undef ROCM_MM_F16_ONE
 #endif
 
-#if !ROCM_MM_BF16_IO
+#if !ROCM_MM_HALF_IO
 #define ROCM_MM_BLK_DEF(NAME, MX8, BM, BN, NT, SPLIT, Q4_0, MINW)                         \
     extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                        \
         const float* x, const u8* w, const float* other, const u8* bias_p, float* y,      \
@@ -874,6 +888,9 @@ extern "C" __global__ ROCM_MM_RED_BOUNDS void rocm_mm_reduce(
 }
 
 #undef ROCM_MM_BF16_IO
+#undef ROCM_MM_F16_IO
+#undef ROCM_MM_HALF_X
+#undef ROCM_MM_HALF_IO
 #undef ROCM_MM_BOUNDS
 #undef ROCM_MM_BF16_BOUNDS
 #undef ROCM_MM_RED_BOUNDS

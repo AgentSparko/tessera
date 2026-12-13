@@ -45,6 +45,18 @@ pub fn x_accepts(x_bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if x_bf16 { "bf16" } else { "f32" }
 }
 
+/// Checks whether `form` matches f32, bf16, or f16 IO.
+pub fn f16_io_accepts(bf16: bool, f16: bool, form: &dyn Stored) -> bool {
+    let want = if f16 {
+        "f16"
+    } else if bf16 {
+        "bf16"
+    } else {
+        "f32"
+    };
+    form.name() == want
+}
+
 fn weight_io_accepts(
     input: usize,
     x_bf16: bool,
@@ -111,8 +123,19 @@ pub fn epi_accepts(
     o_bf16: bool,
     form: &dyn Stored,
 ) -> bool {
+    epi_f16_accepts(mode, input, other_at, [o_bf16, false], form)
+}
+
+/// Epilogue input form check with optional f16 operand support.
+pub fn epi_f16_accepts(
+    mode: u32,
+    input: usize,
+    other_at: usize,
+    [o_bf16, o_f16]: [bool; 2],
+    form: &dyn Stored,
+) -> bool {
     if has_other(mode) && input == other_at {
-        return x_accepts(o_bf16, form);
+        return f16_io_accepts(o_bf16, o_f16, form);
     }
     if has_bias2(mode) && input == other_at + 1 {
         return x_accepts(bias_bf16(mode), form);

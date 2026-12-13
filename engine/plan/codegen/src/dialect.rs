@@ -568,6 +568,12 @@ fn narrow_stores(dialect: Dialect) -> String {
 }}
 "
     );
+    let store4_f16 = format!(
+        "f_fn void f_store4_f16({addr}u16 *p, float4 v) {{
+    *({addr}uint2 *)p = {make_u2}(f_to_f16(v.x) | (f_to_f16(v.y) << 16), f_to_f16(v.z) | (f_to_f16(v.w) << 16));
+}}
+"
+    );
     let soft_store4_e4m3 = format!(
         "f_fn void f_store4_e4m3({addr}u8 *p, float4 v) {{
     *({addr}u32 *)p = (u32)f_to_e4m3(v.x) | ((u32)f_to_e4m3(v.y) << 8)
@@ -587,13 +593,18 @@ f_fn void f_store4_bf16(device u16 *p, float4 v) {{
 }}
 #else
 {SOFT_TO_BF16}{store4_bf16}#endif
+f_fn void f_store4_f16(device u16 *p, float4 v) {{
+    *(device half4 *)p = half4(clamp(v, -65504.0f, 65504.0f));
+}}
 "
         );
         return format!("{metal_bf16}{soft_e4m3}{soft_store4_e4m3}");
     }
     if dialect == Dialect::OpenCl {
         let encode = fast_to_e4m3(false);
-        return format!("#define fmaf fma\n{SOFT_TO_BF16}{encode}{soft_store4_e4m3}{store4_bf16}");
+        return format!(
+            "#define fmaf fma\n{SOFT_TO_BF16}{encode}{soft_store4_e4m3}{store4_bf16}{store4_f16}"
+        );
     }
     let cuda_bf16 = format!(
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -625,7 +636,7 @@ f_fn void f_store4_e4m3(u8 *p, float4 v) {{
     );
     let bf16 = hip(SOFT_TO_BF16, &cuda_bf16);
     let e4m3 = hip(&format!("{soft_e4m3}{soft_store4_e4m3}"), &cuda_e4m3);
-    format!("{bf16}{e4m3}{store4_bf16}")
+    format!("{bf16}{e4m3}{store4_bf16}{store4_f16}")
 }
 
 /// The text before every kernel in `dialect`.

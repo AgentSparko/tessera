@@ -8,10 +8,10 @@ use tessera_device::{cuda_prefixed, f32_only, rocm_rule};
 use tessera_device_linear::{LOCAL, mm_draft};
 use tessera_graph::Order;
 use tessera_linear::io::{
-    RocmSource, THREADS, epi_accepts, pick_divisor, push_epi_reads, rocm_needs, weight_x_accepts,
-    x_accepts,
+    RocmSource, THREADS, epi_f16_accepts, f16_io_accepts, pick_divisor, push_epi_reads_sized,
+    rocm_needs,
 };
-use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_rows, match_cuda_site};
+use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_f16, match_f16_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 
@@ -48,6 +48,7 @@ fn mm_text(
     red_waves: Option<usize>,
     nt_min: Option<usize>,
     io: [bool; 3],
+    f16_io: [bool; 3],
 ) -> &'static str {
     let defs = [
         waves.map(|v| ("ROCM_MM_WAVES", v)),
@@ -56,6 +57,9 @@ fn mm_text(
         io[0].then_some(("ROCM_MM_X_BF16", 1)),
         io[1].then_some(("ROCM_MM_Y_BF16", 1)),
         io[2].then_some(("ROCM_MM_O_BF16", 1)),
+        f16_io[0].then_some(("ROCM_MM_X_F16", 1)),
+        f16_io[1].then_some(("ROCM_MM_Y_F16", 1)),
+        f16_io[2].then_some(("ROCM_MM_O_F16", 1)),
     ];
     cuda_prefixed(base, defs.into_iter().flatten())
 }
@@ -249,7 +253,7 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
-    emits = x_accepts(self.ks == 1 && self.y_bf16, form),
+    emits = f16_io_accepts(self.ks == 1 && self.y_bf16, self.ks == 1 && self.f16_io[1], form),
     needs = rocm_needs(
         self.smem(),
         self.threads(),
@@ -269,6 +273,11 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
                 self.ks == 1 && self.y_bf16,
                 self.ks == 1 && per_out(self.mode) && self.o_bf16,
             ],
+            [
+                self.f16_io[0],
+                self.ks == 1 && self.f16_io[1],
+                self.ks == 1 && has_other(self.mode) && self.f16_io[2],
+            ],
         ),
         self.entry(),
     ),
@@ -278,7 +287,7 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
     load_key = tessera_lower::load_key((
         (self.m, self.n, self.k, self.ks), self.mode, self.kind, self.form.name(),
         self.iu8, self.rdna4, self.mv_cap, self.wide_n_min, self.db_min_k,
-        (self.x_bf16, self.y_bf16, self.o_bf16),
+        (self.x_bf16, self.y_bf16, self.o_bf16), self.f16_io,
     )),
     unproven,
 )]
@@ -300,6 +309,7 @@ struct RocmMm {
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
+    f16_io: [bool; 3],
 }
 
 fn is_bf16_mv(kind: RocmMmForm, m: usize) -> bool {
@@ -493,24 +503,27 @@ fn mv_cap_for(n: usize, k: usize, mv_cap: usize) -> usize {
 }
 
 fn mm_accepts(k: &RocmMm, input: usize, form: &dyn Stored) -> bool {
-    if k.ks == 1 && input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.o_bf16, form);
+    match input {
+        0 => f16_io_accepts(k.x_bf16, k.f16_io[0], form),
+        1 => form.name() == k.form.name(),
+        _ if k.ks == 1 => epi_f16_accepts(k.mode, input, 2, [k.o_bf16, k.f16_io[2]], form),
+        _ => form.name() == "f32",
     }
-    weight_x_accepts(input, k.x_bf16, k.form, form)
 }
 
 fn mm_load(k: &RocmMm, _: usize) -> Option<Load> {
     let ((across, down), threads) = (k.grid(), k.threads());
     let x_bytes = if k.iu8 {
         4 * q8_buf_len(k.m, k.k)
-    } else if k.x_bf16 {
+    } else if k.x_bf16 || k.f16_io[0] {
         2 * k.m * k.k
     } else {
         4 * k.m * k.k
     };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, x_bytes as f64];
     if k.ks == 1 {
-        push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
+        let o_elem = if k.o_bf16 || k.f16_io[2] { 2.0 } else { 4.0 };
+        push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     }
     let (step_k, passes) = if is_bf16_narrow_n(k.kind, k.m, k.n, k.k) {
         (2048, k.m.div_ceil(k.m.min(k.mv_cap)))
@@ -537,7 +550,13 @@ fn mm_load(k: &RocmMm, _: usize) -> Option<Load> {
         group: threads,
         trips: (k.k.div_ceil(step_k) as f64 / k.ks as f64).max(1.0) * passes as f64,
         reads,
-        written: (if k.ks == 1 && k.y_bf16 { 2 } else { 4 } * k.ks * k.m * k.n) as f64,
+        written: (if k.ks == 1 && (k.y_bf16 || k.f16_io[1]) {
+            2
+        } else {
+            4
+        } * k.ks
+            * k.m
+            * k.n) as f64,
         flight: 1024.0,
         group_bytes: k.smem() as f64,
         ..Load::default()
@@ -589,6 +608,8 @@ impl RocmSite {
         self.mm.mode = if ks > 1 { 0 } else { mode };
         self.mm.y_bf16 = ks == 1 && epi.y_bf16;
         self.mm.o_bf16 = ks == 1 && o_bf16;
+        self.mm.f16_io[1] = ks == 1 && epi.y_f16;
+        self.mm.f16_io[2] = ks == 1 && epi.o_f16;
         let (m, n, k, iu8) = (self.mm.m, self.mm.n, self.mm.k, self.mm.iu8);
         let red_io = [false, epi.y_bf16, per_out(mode) && o_bf16];
         let drafts = mm_draft(
@@ -605,6 +626,7 @@ impl RocmSite {
                 self.red_min_blocks,
                 None,
                 red_io,
+                [false; 3],
             ))),
         );
         if iu8 {
@@ -700,16 +722,17 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
         n,
         k,
         x_bf16,
+        x_f16,
         form,
         ..
-    } = match check_mm_base_rows(tree, mat, true, false, 1)? {
+    } = match check_mm_base_f16(tree, mat, false, 1)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
     if m < 2 && form.name() != "f16" {
         return None;
     }
-    if x_bf16 && form.name() != "bf16" {
+    if (x_bf16 && form.name() != "bf16") || (x_f16 && form.name() != "f16") {
         return None;
     }
     let (kind, k_req) = match form.name() {
@@ -767,6 +790,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
             x_bf16,
             y_bf16: false,
             o_bf16: false,
+            f16_io: [x_f16, false, false],
         },
         red_min_blocks: tune.reduce_waves_per_eu(),
     }))
@@ -777,8 +801,11 @@ fn mm_site(tree: &Tree, mat: T) -> Option<RocmSite> {
 }
 
 fn propose_rocm_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_cuda_site(tree, at, mm_site)?;
-    if site.mm.kind != RocmMmForm::Bf16 && (epi.y_bf16 || (per_out(epi.mode) && epi.o_bf16)) {
+    let (site, epi) = match_f16_site(tree, at, mm_site, false)?;
+    let bad_bf16 =
+        site.mm.kind != RocmMmForm::Bf16 && (epi.y_bf16 || (per_out(epi.mode) && epi.o_bf16));
+    let bad_f16 = site.mm.kind != RocmMmForm::F16 && (epi.y_f16 || epi.o_f16);
+    if bad_bf16 || bad_f16 {
         return None;
     }
     Some(site.draft(epi))

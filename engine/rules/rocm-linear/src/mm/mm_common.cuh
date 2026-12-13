@@ -11,6 +11,15 @@
 #ifndef ROCM_MM_O_BF16
 #define ROCM_MM_O_BF16 0
 #endif
+#ifndef ROCM_MM_X_F16
+#define ROCM_MM_X_F16 0
+#endif
+#ifndef ROCM_MM_Y_F16
+#define ROCM_MM_Y_F16 0
+#endif
+#ifndef ROCM_MM_O_F16
+#define ROCM_MM_O_F16 0
+#endif
 
 namespace {
 
@@ -18,24 +27,30 @@ using v8f = prim::wmma_f32;
 using f16_frag = prim::wmma_f16;
 using bf16_frag = prim::wmma_bf16;
 
-#if ROCM_MM_X_BF16
+#if ROCM_MM_X_BF16 || ROCM_MM_X_F16
 using mm_x_t = u16;
 #else
 using mm_x_t = float;
 #endif
-#if ROCM_MM_Y_BF16
+#if ROCM_MM_Y_BF16 || ROCM_MM_Y_F16
 using mm_y_t = u16;
 #else
 using mm_y_t = float;
 #endif
-#if ROCM_MM_O_BF16
+#if ROCM_MM_O_BF16 || ROCM_MM_O_F16
 using mm_o_t = u16;
 #else
 using mm_o_t = float;
 #endif
 
 TESSERA_FN float load_o_elem(const float* p, u64 idx) { return p[idx]; }
+#if ROCM_MM_O_F16
+TESSERA_FN float load_o_elem(const u16* p, u64 idx) {
+    return static_cast<float>(__builtin_bit_cast(_Float16, p[idx]));
+}
+#else
 TESSERA_FN float load_o_elem(const u16* p, u64 idx) { return prim::from_bf16(p[idx]); }
+#endif
 
 template <bool NT = false>
 TESSERA_FN void store_y_elem(float* y, u64 idx, float v) {
@@ -45,7 +60,11 @@ TESSERA_FN void store_y_elem(float* y, u64 idx, float v) {
 
 template <bool NT = false>
 TESSERA_FN void store_y_elem(u16* y, u64 idx, float v) {
+#if ROCM_MM_Y_F16
+    u16 h = __builtin_bit_cast(u16, static_cast<_Float16>(fminf(fmaxf(v, -65504.0f), 65504.0f)));
+#else
     u16 h = prim::to_bf16(v);
+#endif
     if constexpr (NT) __builtin_nontemporal_store(h, &y[idx]);
     else y[idx] = h;
 }
@@ -63,7 +82,13 @@ TESSERA_FN float apply_mm_act(float v, u32 mode, const O* other, const u8* bias_
     if (code == EPI_BIAS_ADD) v = v + load_bias_1(bias_p, col, bf16);
     float o = 0.0f;
     if (epi::per_out(code)) o = load_o_elem(other, idx);
-    else if (epi::per_col(code)) o = load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    else if (epi::per_col(code)) {
+#if ROCM_MM_O_F16
+        o = load_o_elem(other, col);
+#else
+        o = load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+#endif
+    }
     return epi::apply(v, code, o);
 }
 
@@ -71,7 +96,13 @@ template <typename O>
 TESSERA_FN float load_mm_bias(u32 mode, const O* other, const u8* bias_p, u32 col) {
     u32 code = epi::code(mode);
     bool bf16 = epi::bias_bf16(mode);
-    if (epi::per_col(code)) return load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    if (epi::per_col(code)) {
+#if ROCM_MM_O_F16
+        return load_o_elem(other, col);
+#else
+        return load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+#endif
+    }
     return code == EPI_BIAS_ADD ? load_bias_1(bias_p, col, bf16) : 0.0f;
 }
 

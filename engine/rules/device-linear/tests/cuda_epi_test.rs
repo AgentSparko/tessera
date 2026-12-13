@@ -77,11 +77,25 @@ fn cuda_epi_selection() {
     }
     let gb10 = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
     let d121 = Device::default()
-        .on(gb10)
+        .on(gb10.clone())
         .pinned(Pins::default().pin("w", BF16_FORM));
     check_ent(6144, 128, 4096, None, false, true, &d121, wide);
     check_ent(6144, 256, 4096, None, false, true, &d121, wide);
     check_ent(6144, 512, 4096, None, false, true, &d121, big);
+    // Tall CNN 1x1 conv (6400x256x1024) stays on fast_mm_bf16 on GB10.
+    let g_cnn = linear(&[Dim::bounded(Rows, 6400)], 1024, 256);
+    let p_cnn = lower(&g_cnn, 0, &[(Rows, 6400)], &d121).unwrap();
+    assert_eq!(p_cnn.steps[0].kernel.name(), "fast_mm_bf16");
+    // Native F16 activation IO selects fast_mm_f16 with X_F16/Y_F16.
+    let f16_form = named("f16").unwrap();
+    let d_f16 = Device::default().on(gb10).pinned(
+        Pins::default()
+            .pin("w", f16_form)
+            .activations(f16_form)
+            .outputs(f16_form),
+    );
+    let p_f16 = lower(&g_cnn, 0, &[(Rows, 6400)], &d_f16).unwrap();
+    assert_eq!(p_f16.steps[0].kernel.name(), "fast_mm_f16");
 }
 #[test]
 fn cuda_epi_gpu_parity() {

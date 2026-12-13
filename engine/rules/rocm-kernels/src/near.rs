@@ -120,9 +120,9 @@ impl RocmMmNear {
             (16, 64)
         } else if m <= 32 {
             (32, 64)
-        } else if m >= 128 && n >= 128 && m.div_ceil(128) * n.div_ceil(128) >= 40 {
+        } else if m >= 1024 && n >= 1024 && k >= 1024 {
             (128, 128)
-        } else if m > 64 && n >= 96 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
+        } else if m > 64 && n >= 96 && m.div_ceil(64) * n.div_ceil(128) >= 24 {
             (64, 128)
         } else {
             (64, 64)

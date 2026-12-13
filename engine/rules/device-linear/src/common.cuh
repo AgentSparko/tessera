@@ -28,10 +28,10 @@ static __device__ __forceinline__ void dl_hilo2(float2 v, u32& hi, u32& lo) {
                          v.y - mma::f16_to_f32(hi >> 16u));
 #endif
 }
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
 static __device__ __forceinline__ void dl_stage_bf16_x4(const u16* xp, bool ok, u32* dst_h) {
     uint2 v = ok ? *reinterpret_cast<const uint2*>(xp) : make_uint2(0u, 0u);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(X_F16)
     if (ok) v = make_uint2(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y));
 #endif
     *reinterpret_cast<uint2*>(dst_h) = v;
@@ -120,7 +120,7 @@ static __device__ __forceinline__ float2 fg_epilogue2(float v0, float v1, const 
 template <u32 KS>
 struct alignas(16) fg_bf16_smem {
     u32 sxh[KS][16][36];
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
     u32 sxl[KS][16][36];
 #endif
     union {
@@ -155,7 +155,7 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
             for (u32 dr = 0u; dr < 16u; dr += 8u) {
                 u32 r = xr + dr;
                 const mma::x_t* xp = x + u64(r0 + r) * x_rs + k0 + (s << 6) + xc;
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
                 dl_stage_bf16_x4(xp, r0 + r < m, &sm.sxh[s][r][xw]);
 #else
                 dl_stage_bf16_x4(xp, r0 + r < m, &sm.sxh[s][r][xw], &sm.sxl[s][r][xw]);
@@ -176,7 +176,7 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
                          sm.sxh[kp][g + 8u][off + 4u]};
             u32 b[2] = {sm.u.sw[warp][g][off], sm.u.sw[warp][g][off + 4u]};
             matmul::mma_bf16(acc, ah, b);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
             u32 al[4] = {sm.sxl[kp][g][off], sm.sxl[kp][g + 8u][off], sm.sxl[kp][g][off + 4u],
                          sm.sxl[kp][g + 8u][off + 4u]};
             matmul::mma_bf16(acc, al, b);
@@ -216,10 +216,10 @@ union alignas(16) fg_bf16_coal_smem {
 
 static __device__ __forceinline__ void fg_bf16_load_row(
     const mma::x_t* xp, u32& ah0, u32& ah2, u32& al0, u32& al2) {
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
     ah0 = *reinterpret_cast<const u32*>(xp);
     ah2 = *reinterpret_cast<const u32*>(xp + 8u);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(X_F16)
     ah0 = mma::bf16x2_to_f16x2(ah0);
     ah2 = mma::bf16x2_to_f16x2(ah2);
 #endif
@@ -278,7 +278,7 @@ static __device__ __forceinline__ void fg_bf16_coal16(
             u32 b1[2] = {sm.sw[g + 8u][w_off + off], sm.sw[g + 8u][w_off + off + 4u]};
             matmul::mma_bf16(acc0, ah, b0);
             matmul::mma_bf16(acc1, ah, b1);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
             matmul::mma_bf16(acc0, al, b0);
             matmul::mma_bf16(acc1, al, b1);
 #endif

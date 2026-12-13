@@ -156,6 +156,39 @@ fn cpu_conv_parity() {
         Tensor::f32(vec![80], draw(&mut noise, 80)),
     ];
     verify(&gsig, 19, 0, F32_FORM, &ws_sig, &in1, 1e-4);
+
+    // Zero-copy K-blocked near (cin=64, k=576) and dense (k=512, m=300 > ROW_TILE).
+    let spec64 = Near {
+        max_rows: 4,
+        pixels: 16,
+        taps: 9,
+        width: 64,
+        pre_pixels: 0,
+        bf16_y: false,
+    };
+    let g64 = add_epi(near(&spec64), Act::Silu, false);
+    let id64 = (0..144)
+        .map(|i| if i % 17 == 0 { 20.0 } else { (i % 16) as f32 })
+        .collect();
+    let ws64 = vec![
+        Tensor::f32(vec![16, 9], id64),
+        Tensor::f32(vec![64, 576], draw(&mut noise, 64 * 576)),
+        Tensor::f32(vec![64], draw(&mut noise, 64)),
+    ];
+    let x64 = Tensor::f32(vec![2, 16, 64], draw(&mut noise, 2 * 16 * 64));
+    verify(&g64, 2, 1, F32_FORM, &ws64, &[x64.clone(), x64], 2e-4);
+
+    let gd = add_epi(
+        linear(&[Dim::bounded(Rows, 320)], 512, 48),
+        Act::Silu,
+        false,
+    );
+    let wsd = vec![
+        Tensor::f32(vec![48, 512], draw(&mut noise, 48 * 512)),
+        Tensor::f32(vec![48], draw(&mut noise, 48)),
+    ];
+    let ind = vec![Tensor::f32(vec![300, 512], draw(&mut noise, 300 * 512))];
+    verify(&gd, 300, 0, F32_FORM, &wsd, &ind, 2e-4);
 }
 
 #[test]

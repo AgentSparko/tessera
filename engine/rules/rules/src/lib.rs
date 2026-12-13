@@ -38,6 +38,7 @@ mod near_bf16;
 mod picked_bf16;
 mod resid_gate_norm;
 mod resid_gate_small;
+mod rocm_batched;
 
 #[cfg(test)]
 mod bounds_test;

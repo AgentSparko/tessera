@@ -416,8 +416,9 @@ impl Lowerer<'_, '_> {
                                 let check = |s: &mut Self| s.call("st_bf16", &[ptr, len, at, v]);
                                 self.either(fits, store, check, None);
                             }
-                            Read::Fp8 | Read::U8 => {
+                            Read::F16 | Read::Fp8 | Read::U8 => {
                                 let (st, ty) = match form.read() {
+                                    Read::F16 => ("st_f16", Ty::F32),
                                     Read::Fp8 => ("st_fp8", Ty::F32),
                                     _ => ("st_u8", Ty::U32),
                                 };

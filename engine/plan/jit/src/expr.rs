@@ -639,10 +639,15 @@ impl Lowerer<'_, '_> {
                             None,
                         );
                     }
-                    Read::Fp8 => {
+                    Read::F16 | Read::Fp8 => {
+                        let st = if form.read() == Read::F16 {
+                            "st_f16"
+                        } else {
+                            "st_fp8"
+                        };
                         for (k, part) in v.into_iter().enumerate() {
                             let pos = self.b.ins().iadd_imm_u(at, k as i64);
-                            self.call("st_fp8", &[ptr, len, pos, part]);
+                            self.call(st, &[ptr, len, pos, part]);
                         }
                     }
                     other => return Err(format!("cannot store4 into {other:?}")),

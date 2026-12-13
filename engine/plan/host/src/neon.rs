@@ -66,6 +66,24 @@ const GROUP: usize = 6;
 /// Rows held for narrow 8-column pass (20 registers).
 const NARROW_GROUP: usize = 10;
 
+#[inline(always)]
+unsafe fn step_lane<const R: usize, const NV: usize, const LANE: i32>(
+    p: *const f32,
+    xv: &[float32x4_t; R],
+    held: &mut [[float32x4_t; NV]; R],
+) {
+    // SAFETY: caller ensures `p` holds `NV * 4` floats.
+    unsafe {
+        for v in 0..NV {
+            let w = vld1q_f32(p.add(v * 4));
+            for (h, &x) in held.iter_mut().zip(xv) {
+                let dst = h.as_mut_ptr().add(v);
+                *dst = vfmaq_laneq_f32::<LANE>(*dst, w, x);
+            }
+        }
+    }
+}
+
 /// `R` rows of `x` times `NV` vectors of packed `w`.
 fn rows_v<const R: usize, const NV: usize>(
     x: [&[f32]; R],
@@ -83,12 +101,18 @@ fn rows_v<const R: usize, const NV: usize>(
                 *slot = vld1q_f32(p.add(v * 4));
             }
         }
-        let mut wv = [z; NV];
-        for kk in 0..k {
+        let whole = k & !3;
+        for kk in (0..whole).step_by(4) {
+            let xv: [float32x4_t; R] = std::array::from_fn(|r| vld1q_f32(x[r].as_ptr().add(kk)));
             let p = packed.as_ptr().add(kk * WIDE + col);
-            for (v, slot) in wv.iter_mut().enumerate() {
-                *slot = vld1q_f32(p.add(v * 4));
-            }
+            step_lane::<R, NV, 0>(p, &xv, &mut held);
+            step_lane::<R, NV, 1>(p.add(WIDE), &xv, &mut held);
+            step_lane::<R, NV, 2>(p.add(2 * WIDE), &xv, &mut held);
+            step_lane::<R, NV, 3>(p.add(3 * WIDE), &xv, &mut held);
+        }
+        for kk in whole..k {
+            let p = packed.as_ptr().add(kk * WIDE + col);
+            let wv: [float32x4_t; NV] = std::array::from_fn(|v| vld1q_f32(p.add(v * 4)));
             for (r, h) in held.iter_mut().enumerate() {
                 let a = *x[r].get_unchecked(kk);
                 for (slot, &w) in h.iter_mut().zip(&wv) {
@@ -96,7 +120,7 @@ fn rows_v<const R: usize, const NV: usize>(
                 }
             }
         }
-        for (r, h) in held.iter().enumerate() {
+        for (r, h) in held.iter_mut().enumerate() {
             let p = acc[r].as_mut_ptr().add(col);
             for (v, &slot) in h.iter().enumerate() {
                 vst1q_f32(p.add(v * 4), slot);

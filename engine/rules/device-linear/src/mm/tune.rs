@@ -1,4 +1,5 @@
 use super::MmKind;
+use crate::epi::SplitK;
 use tessera_linear::io::pick_divisor;
 use tessera_lower::Knobs;
 use tessera_lower::module::Target;
@@ -99,6 +100,25 @@ pub(super) fn mx_w8a16(knobs: &Knobs, target: Target<'_>, m: usize) -> bool {
 pub(super) fn fit_splits(want: Option<usize>, chunks: usize) -> Option<usize> {
     let want = want?;
     Some(pick_divisor(chunks, want, want))
+}
+
+pub(super) fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
+    let aligned = n.is_multiple_of(16);
+    let chunks = if aligned { k / 128 } else { k / 256 };
+    let base = n.div_ceil(16) * m.div_ceil(16);
+    SplitK::new(192, 48, [6, 16], target)
+        .halved(aligned)
+        .ks(chunks, base)
+}
+
+/// Split-K count that fills the device with MXINT8 tiles.
+pub(super) fn mxi8_ks(m: usize, n: usize, steps: usize) -> usize {
+    let base = n.div_ceil(128) * m.div_ceil(64);
+    if steps < 8 || base >= 96 {
+        return 1;
+    }
+    let cap = if base >= 32 { 4 } else { 8 }.min(steps / 4);
+    pick_divisor(steps, 96usize.div_ceil(base).clamp(1, cap), cap)
 }
 
 impl MmKind {

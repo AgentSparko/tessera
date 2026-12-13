@@ -2,12 +2,16 @@
 
 use crate::lockstep::{f32_aligned, rd_f32, rd_u32, st_f32, widen_row};
 use crate::ops::{prep_w_rows, run_panel_chunk};
-use crate::simd::{Level, WIDE, fma_row_at, pack_panel_cols, silu_at};
+use crate::simd::{Level, WIDE, fma_row_at, pack_panel_cols, panel_packed_cols, silu_at};
 use std::cell::RefCell;
 use tessera_codegen::form::{Load, Read};
 
-/// Spatial chunk gathered into L1 per packed weight strip.
+/// Spatial chunk per microkernel call.
 const CHUNK: usize = 64;
+/// Rows sharing one L1-hot packed weight block.
+const ROW_TILE: usize = 256;
+/// K-block length keeping packed weights under 32 KiB.
+const KC: usize = 256;
 
 /// Buffers for `near_dots_form`, each with its starting element skip.
 pub struct NearBufs<'a> {
@@ -207,6 +211,63 @@ fn finish_near_tile(
     }
 }
 
+fn run_kblock_zero_copy(
+    level: Level,
+    (xf, ids): (&[f32], Option<&[u32]>),
+    bufs: &NearBufs<'_>,
+    a: &NearArgs,
+    (zeros, w_packed): (&[f32], &[f32]),
+    acc: &mut [[f32; WIDE]],
+    (r_tile, cols): (usize, usize),
+) {
+    let tile_rows = acc.len();
+    let k = if a.taps > 0 { a.taps * a.cin } else { a.cin };
+    let mut xr = [&[][..]; CHUNK];
+    if a.taps == 0 {
+        for kb in (0..k).step_by(KC) {
+            let bk = (k - kb).min(KC);
+            let w_blk = &w_packed[kb * WIDE..(kb + bk) * WIDE];
+            for sub in (0..tile_rows).step_by(CHUNK) {
+                let chunk = (tile_rows - sub).min(CHUNK);
+                for (r, slot) in xr.iter_mut().enumerate().take(chunk) {
+                    let at = bufs.x_skip + (a.row0 + r_tile + sub + r) * k + kb;
+                    *slot = &xf[at..at + bk];
+                }
+                panel_packed_cols(level, &xr[..chunk], w_blk, &mut acc[sub..sub + chunk], cols);
+            }
+        }
+        return;
+    }
+    let zero_ref = zeros;
+    for t in 0..a.taps {
+        for c0 in (0..a.cin).step_by(KC) {
+            let bk = (a.cin - c0).min(KC);
+            let kb = t * a.cin + c0;
+            let w_blk = &w_packed[kb * WIDE..(kb + bk) * WIDE];
+            for sub in (0..tile_rows).step_by(CHUNK) {
+                let chunk = (tile_rows - sub).min(CHUNK);
+                for (r, slot) in xr.iter_mut().enumerate().take(chunk) {
+                    let gr = a.row0 + r_tile + sub + r;
+                    let batch = gr / a.pixels;
+                    let pix = gr - batch * a.pixels;
+                    let id_at = bufs.ids_skip + pix * a.taps + t;
+                    let id = match ids {
+                        Some(s) => s[id_at] as usize,
+                        None => rd_u32(bufs.ids, id_at) as usize,
+                    };
+                    if id < a.in_pixels {
+                        let at = bufs.x_skip + (batch * a.in_pixels + id) * a.cin + c0;
+                        *slot = &xf[at..at + bk];
+                    } else {
+                        *slot = &zero_ref[..bk];
+                    }
+                }
+                panel_packed_cols(level, &xr[..chunk], w_blk, &mut acc[sub..sub + chunk], cols);
+            }
+        }
+    }
+}
+
 /// Blocked implicit-GEMM near or dense conv with L1 fused epilogue.
 pub fn near_dots_form(form: &dyn Load, mut bufs: NearBufs<'_>, a: &NearArgs) {
     let cols = a.cols.min(WIDE);
@@ -237,6 +298,35 @@ pub fn near_dots_form(form: &dyn Load, mut bufs: NearBufs<'_>, a: &NearArgs) {
             sc.w_packed.resize(need_pack, 0.0);
         }
         let packed_ok = pack_panel_cols(level, &wr, &mut sc.w_packed[..need_pack], cols);
+        let x_aligned = f32_aligned(bufs.x, 0, bufs.x.len() / 4);
+        let zero_copy_ok = packed_ok
+            && x_aligned.is_some()
+            && ((a.taps == 0 && k > KC) || (a.taps > 0 && a.cin >= 64));
+        if zero_copy_ok && let Some(xf) = x_aligned {
+            let ids_aligned: Option<&[u32]> = {
+                // SAFETY: u32 has no invalid bit patterns.
+                let (head, body, _) = unsafe { bufs.ids.align_to::<u32>() };
+                head.is_empty().then_some(body)
+            };
+            let mut r_tile = 0;
+            while r_tile < a.rows {
+                let tile_rows = (a.rows - r_tile).min(ROW_TILE);
+                sc.acc.clear();
+                sc.acc.resize(tile_rows, [0.0f32; WIDE]);
+                run_kblock_zero_copy(
+                    level,
+                    (xf, ids_aligned),
+                    &bufs,
+                    a,
+                    (&sc.zeros[..k], &sc.w_packed[..need_pack]),
+                    &mut sc.acc,
+                    (r_tile, cols),
+                );
+                finish_near_tile(level, &mut sc.acc, &bv, &mut bufs, a, r_tile, cols);
+                r_tile += tile_rows;
+            }
+            return;
+        }
         let need_x = CHUNK.min(a.rows) * k;
         if sc.x_buf.len() < need_x {
             sc.x_buf.resize(need_x, 0.0);

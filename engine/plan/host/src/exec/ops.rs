@@ -123,6 +123,14 @@ pub(super) fn store_one(arg: &Arg, buffers: &mut [&mut [u8]], index: u64, value:
             let raw = bytes.get_mut(idx * 2..idx * 2 + 2).unwrap_or_else(fail);
             raw.copy_from_slice(&Bf16::from(value.f()).0.to_le_bytes());
         }
+        Read::F16 => {
+            let raw = bytes.get_mut(idx * 2..idx * 2 + 2).unwrap_or_else(fail);
+            raw.copy_from_slice(
+                &F16::from(value.f().clamp(-65504.0, 65504.0))
+                    .0
+                    .to_le_bytes(),
+            );
+        }
         Read::Fp8 => {
             let raw = bytes.get_mut(idx..idx + 1).unwrap_or_else(fail);
             raw[0] = E4M3::from(value.f()).0;

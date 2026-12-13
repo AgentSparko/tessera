@@ -107,6 +107,7 @@ helpers! {
     copy_strided_raw(P);
     st_f32(P, P, P, F32);
     st_bf16(P, P, P, F32);
+    st_f16(P, P, P, F32);
     st_fp8(P, P, P, F32);
     st_u32(P, P, P, I32);
     st_u8(P, P, P, I32);

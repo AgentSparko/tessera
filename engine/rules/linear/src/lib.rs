@@ -20,8 +20,9 @@ pub use dense::{Dense, launch_args};
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
 pub use product::{Product, Variant};
 pub use site::{
-    Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_rows, check_mm_base_with, epi_mid_bf16,
-    gemv_epilogue, is_io, match_cuda_scaled_site, match_cuda_site, match_epi_site, match_mm_site,
+    BatchedSite, Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_f16, check_mm_base_with,
+    epi_mid_bf16, gemv_epilogue, is_io, match_batched, match_cuda_site, match_epi_site,
+    match_f16_site, match_mm_site,
 };
 pub use stacked::blocks;
 pub use tiled::{BF16, PARTS, SCHEDULES, Schedule, Tiled};

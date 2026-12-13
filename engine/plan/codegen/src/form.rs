@@ -244,7 +244,17 @@ halves! {
             format!("f_store4_bf16({name} + {index}, {value})")
         }
     }
-    F16 = f16_text, f16_wgsl {}
+    F16 = f16_text, f16_wgsl {
+        fn stores(&self) -> bool {
+            true
+        }
+        fn store(&self, name: &str, index: &str, value: &str) -> String {
+            format!("{name}[{index}] = (u16)f_to_f16({value})")
+        }
+        fn store4(&self, name: &str, index: &str, value: &str) -> String {
+            format!("f_store4_f16({name} + {index}, {value})")
+        }
+    }
 }
 
 /// Part `h`'s word and low bit, for four halves.

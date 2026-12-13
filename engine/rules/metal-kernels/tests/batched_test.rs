@@ -15,7 +15,7 @@ use tessera_trace::{Model, Port};
 
 const OUT: DimName = DimName::named("Out");
 
-fn batched_graph(batches: u64, n: u64, k: u64) -> tessera_trace::Graph {
+fn batched_graph(batches: u64, n: u64, k: u64, act_in: bool) -> tessera_trace::Graph {
     let m = Model::new(vec![
         Dim::fixed(Heads, batches),
         Dim::bounded(Rows, 128),
@@ -35,7 +35,11 @@ fn batched_graph(batches: u64, n: u64, k: u64) -> tessera_trace::Graph {
             },
         ],
     );
-    let y = x.matmul_rows(&w);
+    let y = if act_in {
+        x.scale(1.0).matmul_rows(&w.scale(1.0))
+    } else {
+        x.matmul_rows(&w)
+    };
     m.finish([(Role::Logits, &y)])
 }
 
@@ -52,7 +56,7 @@ fn batched_metal_matches_cpu() {
         (2, 65, 35, 132),
     ];
     for (batches, rows, n, k) in cases {
-        let g = batched_graph(batches as u64, n as u64, k as u64);
+        let g = batched_graph(batches as u64, n as u64, k as u64, false);
         let x = Tensor::f32(
             vec![batches, rows, k],
             (0..batches * rows * k).map(|_| draws.draw()).collect(),
@@ -90,5 +94,44 @@ fn batched_metal_matches_cpu() {
             let case = format!("{tune:?} b={batches} r={rows} n={n} k={k}");
             assert!(off < 1e-4, "{case}: off {off:e}");
         }
+    }
+}
+
+#[test]
+fn batched_metal_f16_parity() {
+    use tessera_lower::Pins;
+    use tessera_lower::form::F16_FORM;
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal)) else {
+        return;
+    };
+    let mut draws = Noise(197);
+    for (batches, rows, n, k) in [(2usize, 64, 64, 64), (2, 37, 41, 50)] {
+        let g = batched_graph(batches as u64, n as u64, k as u64, true);
+        let x = Tensor::f32(
+            vec![batches, rows, k],
+            (0..batches * rows * k)
+                .map(|_| draws.draw() * 0.5)
+                .collect(),
+        );
+        let w = Tensor::f32(
+            vec![batches, n, k],
+            (0..batches * n * k).map(|_| draws.draw() * 0.5).collect(),
+        );
+        let want = run(&g, &[], 0, &[x.clone(), w.clone()]).unwrap();
+        let dev = Device::guess(&settings)
+            .pinned(Pins::default().activations(F16_FORM).outputs(F16_FORM));
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let bm = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "batched_metal")
+            .expect("batched_metal step");
+        assert_eq!(bm.kernel.source().entry(), "bm_mma_f16");
+        let mut runner = open(plan, &settings).unwrap();
+        let got = runner.run(&[x.view(), w.view()]).unwrap().remove(0);
+        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+        let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+        let off = max_abs_diff(got, want) / scale;
+        assert!(off < 5e-3, "f16 {batches}x{rows}x{n}x{k}: off {off:e}");
     }
 }

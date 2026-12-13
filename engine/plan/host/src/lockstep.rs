@@ -54,6 +54,12 @@ pub fn st_bf16(bytes: &mut [u8], at: usize, v: f32) {
 }
 
 #[inline(always)]
+pub fn st_f16(bytes: &mut [u8], at: usize, v: f32) {
+    bytes[at * 2..at * 2 + 2]
+        .copy_from_slice(&F16::from(v.clamp(-65504.0, 65504.0)).0.to_le_bytes());
+}
+
+#[inline(always)]
 pub fn st_fp8(bytes: &mut [u8], at: usize, v: f32) {
     bytes[at] = E4M3::from(v).0;
 }

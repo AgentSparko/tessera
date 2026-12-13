@@ -10,7 +10,7 @@ use tessera_lower::{
 };
 
 /// Target task count per launch to keep cores balanced.
-const TARGET_TASKS: usize = 48;
+const TARGET_TASKS: usize = 64;
 
 /// One thread per row strip by 32 output columns.
 #[kernel]

@@ -1,11 +1,10 @@
 //! Coalesced warp-dot batched matmul rule on CUDA.
 
-use crate::plain_bf16;
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, plan_target,
+    Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Tree, load_key, plan_target,
 };
 
 const GROUP: usize = 32;
@@ -60,12 +59,21 @@ fn dot_entry(mt: usize) -> &'static str {
     }
 }
 
-fn flag_bf16(flags: u8, bit: u8) -> bool {
-    (flags & (1 << bit)) != 0
+fn plain_fmt(f: &dyn Stored) -> Option<u8> {
+    match f.name() {
+        "f32" => Some(0),
+        "bf16" => Some(1),
+        "f16" => Some(2),
+        _ => None,
+    }
 }
 
-fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
-    (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
+fn slot_fmt(flags: u8, slot: u8) -> u8 {
+    (flags >> (slot * 2)) & 3
+}
+
+fn flag_bytes(flags: u8, slot: u8, elems: usize) -> f64 {
+    (if slot_fmt(flags, slot) == 0 { 4 } else { 2 } * elems) as f64
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -134,14 +142,14 @@ impl CudaBatched {
         if self.min_blocks != 4 {
             out.push(("BM_MIN_BLK", self.min_blocks));
         }
-        if flag_bf16(self.flags, 0) {
-            out.push(("BM_X_BF16", 1));
+        if slot_fmt(self.flags, 0) != 0 {
+            out.push(("BM_X_FMT", slot_fmt(self.flags, 0) as usize));
         }
-        if flag_bf16(self.flags, 1) {
-            out.push(("BM_W_BF16", 1));
+        if slot_fmt(self.flags, 1) != 0 {
+            out.push(("BM_W_FMT", slot_fmt(self.flags, 1) as usize));
         }
-        if flag_bf16(self.flags, 2) {
-            out.push(("BM_Y_BF16", 1));
+        if slot_fmt(self.flags, 2) != 0 {
+            out.push(("BM_Y_FMT", slot_fmt(self.flags, 2) as usize));
         }
         if self.evict {
             out.push(("BM_EVICT", 1));
@@ -157,11 +165,11 @@ impl CudaBatched {
 }
 
 fn bm_accepts(k: &CudaBatched, i: usize, f: &dyn Stored) -> bool {
-    matches!(i, 0 | 1) && plain_bf16(f) == Some(flag_bf16(k.flags, i as u8))
+    matches!(i, 0 | 1) && plain_fmt(f) == Some(slot_fmt(k.flags, i as u8))
 }
 
 fn bm_emits(k: &CudaBatched, f: &dyn Stored) -> bool {
-    plain_bf16(f) == Some(flag_bf16(k.flags, 2))
+    plain_fmt(f) == Some(slot_fmt(k.flags, 2))
 }
 
 fn bm_launches(k: &CudaBatched, step: &Step) -> Vec<Launch> {
@@ -208,36 +216,9 @@ fn bm_load(k: &CudaBatched, _: usize) -> Option<Load> {
 }
 
 fn propose_batched(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    if node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let [x, w] = node.args[..] else {
-        return None;
-    };
-    let wn = tree.node(w);
-    let picked = matches!(wn.term, Term::Op(Op::Select(_))) && !tree.appends(wn.args[0]);
-    if picked || wn.shape.len() < 3 {
-        return None;
-    }
-    let [.., n, k] = wn.shape[..] else {
-        return None;
-    };
-    if n == 0 || k == 0 {
-        return None;
-    }
-    let len = tree.elements(at);
-    let x_rows = tree.elements(x) / k;
-    let batches = tree.elements(w) / (n * k);
-    let rows = len / n;
-    if batches == 0 || x_rows == 0 || !rows.is_multiple_of(batches) || !rows.is_multiple_of(x_rows)
-    {
-        return None;
-    }
-    let m = rows / batches;
-    let x_div = rows / x_rows;
-    if m == 0
-        || u32::try_from(m.saturating_add(MAX_MT)).is_err()
+    let s: tessera_linear::BatchedSite = tessera_linear::match_batched(tree, at)?;
+    let (x, w, len, batches, m, n, k, x_div) = (s.x, s.w, s.len, s.batches, s.m, s.n, s.k, s.x_div);
+    if u32::try_from(m.saturating_add(MAX_MT)).is_err()
         || u32::try_from(n).is_err()
         || u32::try_from(k.saturating_add(2 * STEP)).is_err()
         || u32::try_from(x_div).is_err()
@@ -245,15 +226,18 @@ fn propose_batched(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let x_bf16 = plain_bf16(tree.node(x).form)?;
-    let w_bf16 = plain_bf16(wn.form)?;
-    let y_bf16 = plain_bf16(node.form)?;
-    let flags = u8::from(x_bf16) | (u8::from(w_bf16) << 1) | (u8::from(y_bf16) << 2);
+    let node = tree.node(at);
+    let wn = tree.node(w);
+    let x_fmt = plain_fmt(tree.node(x).form)?;
+    let w_fmt = plain_fmt(wn.form)?;
+    let y_fmt = plain_fmt(node.form)?;
+    let flags = x_fmt | (w_fmt << 2) | (y_fmt << 4);
+    let same_half = x_fmt != 0 && x_fmt == w_fmt;
 
     let tune = BatchedTune::at(&tree.knobs, plan_target(tree, m));
     let mt = dot_mt(m, tune.max_mt());
-    let hw16 = x_bf16 && w_bf16 && k == STEP && tune.hw16() != 0;
-    let u4 = !hw16 && x_bf16 && w_bf16 && k >= tune.u4_min_k() && k.is_multiple_of(8);
+    let hw16 = same_half && k == STEP && tune.hw16() != 0;
+    let u4 = !hw16 && same_half && k >= tune.u4_min_k() && k.is_multiple_of(8);
     let warps = tune.warps();
     let groups = warps * if hw16 { 2 } else { 1 };
     let rtiles = m.div_ceil(mt);

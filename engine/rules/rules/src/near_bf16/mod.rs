@@ -1,12 +1,9 @@
 //! Pipelined CUDA BF16/F16 Tensor-Core convolution over gathered neighbours.
 
-use tessera_device::epilogue::{
-    self, EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_MUL,
-    EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SILU, has_bias2, has_other,
-};
-use tessera_graph::{Act, Op, Order, Stage};
-use tessera_linear::io::{THREADS, cuda_needs, epi_accepts, push_epi_reads_sized};
-use tessera_linear::{Epi, MmDims, match_cuda_scaled_site};
+use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, has_bias2, has_other};
+use tessera_graph::{Op, Order};
+use tessera_linear::io::{THREADS, cuda_needs, epi_f16_accepts, push_epi_reads_sized};
+use tessera_linear::{Epi, MmDims, match_f16_site};
 use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
@@ -110,8 +107,13 @@ fn near_accepts(k: &FastMmNear, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == w_want,
         2 => !form.narrow(),
         3 if k.pre_pixels > 0 => form.name() == x_want,
-        i if i == epi_base && has_other(k.mode) && k.fmts[2] == 2 => form.name() == "f16",
-        _ => epi_accepts(k.mode, input, epi_base, k.fmts[2] == 1, form),
+        _ => epi_f16_accepts(
+            k.mode,
+            input,
+            epi_base,
+            [k.fmts[2] == 1, k.fmts[2] == 2],
+            form,
+        ),
     }
 }
 
@@ -208,7 +210,7 @@ impl MmDims for NearSite {
     }
 }
 
-fn build_site(tree: &Tree, mat: T, allow_f16_io: bool) -> Option<NearSite> {
+fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -233,7 +235,7 @@ fn build_site(tree: &Tree, mat: T, allow_f16_io: bool) -> Option<NearSite> {
         _ => return None,
     };
     let y_fmt = fmt_code(node.form.name())?;
-    if y_fmt == 2 && !allow_f16_io {
+    if (!w_f16 && y_fmt == 2) || (w_f16 && y_fmt == 1) {
         return None;
     }
     if (!w_f16 && m < 2) || m > MAX_MN || n > MAX_MN || k > MAX_K {
@@ -274,121 +276,6 @@ fn build_site(tree: &Tree, mat: T, allow_f16_io: bool) -> Option<NearSite> {
     })
 }
 
-fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
-    build_site(tree, mat, false)
-}
-
-type F16Hit = (NearSite, u32, Option<T>, Option<T>, u8);
-
-/// Matches f16-output near conv with fused epilogue.
-fn match_f16_site(tree: &Tree, at: T) -> Option<F16Hit> {
-    let out = tree.node(at);
-    if out.form.name() != "f16" {
-        return None;
-    }
-    match out.term {
-        Term::Op(Op::Matmul) => {
-            let s = build_site(tree, at, true)?;
-            s.w_f16.then_some((s, 0, None, None, 0))
-        }
-        Term::Stage(Stage::Act(act @ (Act::Silu | Act::Sigmoid))) => {
-            let arg = *out.args.first()?;
-            if tree.root(arg) {
-                return None;
-            }
-            if let Some(s) = build_site(tree, arg, true).filter(|s| s.w_f16) {
-                let code = if act == Act::Silu {
-                    EPI_SILU
-                } else {
-                    EPI_SIGMOID
-                };
-                return Some((s, code, None, None, 0));
-            }
-            if act != Act::Silu || tree.node(arg).term != Term::Stage(Stage::Add) {
-                return None;
-            }
-            let [a, b] = tree.node(arg).args[..] else {
-                return None;
-            };
-            for (mat, bias) in [(a, b), (b, a)] {
-                if mat == bias || tree.root(mat) {
-                    continue;
-                }
-                let Some(s) = build_site(tree, mat, true).filter(|s| s.w_f16) else {
-                    continue;
-                };
-                let n = s.dims[1];
-                let bn = tree.node(bias);
-                if tree.elements(bias) == n
-                    && bn.shape.last() == Some(&n)
-                    && let Some(bf) = fmt_code(bn.form.name())
-                {
-                    let flag = if bf == 1 { EPI_BIAS_BF16 } else { 0 };
-                    return Some((s, EPI_BIAS_SILU | flag, Some(bias), None, bf));
-                }
-            }
-            None
-        }
-        Term::Stage(Stage::Add | Stage::Mul) => {
-            let is_mul = out.term == Term::Stage(Stage::Mul);
-            let [a, b] = out.args[..] else {
-                return None;
-            };
-            for (cand, rhs) in [(a, b), (b, a)] {
-                if cand == rhs || tree.root(cand) {
-                    continue;
-                }
-                if let Some(s) = build_site(tree, cand, true).filter(|s| s.w_f16) {
-                    let [m, n, ..] = s.dims;
-                    let rn = tree.node(rhs);
-                    let rf = fmt_code(rn.form.name())?;
-                    if tree.elements(rhs) == m * n && rn.shape == out.shape {
-                        let code = if is_mul { EPI_MUL } else { EPI_ADD };
-                        return Some((s, code, Some(rhs), None, rf));
-                    }
-                    if !is_mul && tree.elements(rhs) == n && rn.shape.last() == Some(&n) {
-                        let flag = if rf == 1 { EPI_BIAS_BF16 } else { 0 };
-                        return Some((s, EPI_BIAS | flag, Some(rhs), None, rf));
-                    }
-                    continue;
-                }
-                if is_mul || tree.node(cand).term != Term::Stage(Stage::Add) {
-                    continue;
-                }
-                let rn = tree.node(rhs);
-                let Some(rf) = fmt_code(rn.form.name()) else {
-                    continue;
-                };
-                let [ia, ib] = tree.node(cand).args[..] else {
-                    continue;
-                };
-                for (mat, bias) in [(ia, ib), (ib, ia)] {
-                    if mat == bias || tree.root(mat) {
-                        continue;
-                    }
-                    let Some(s) = build_site(tree, mat, true).filter(|s| s.w_f16) else {
-                        continue;
-                    };
-                    let [m, n, ..] = s.dims;
-                    let bn = tree.node(bias);
-                    let bf = fmt_code(bn.form.name());
-                    if tree.elements(rhs) == m * n
-                        && rn.shape == out.shape
-                        && tree.elements(bias) == n
-                        && bn.shape.last() == Some(&n)
-                        && matches!(bf, Some(0 | 1))
-                    {
-                        let flag = if bf == Some(1) { EPI_BIAS_BF16 } else { 0 };
-                        return Some((s, EPI_BIAS_ADD | flag, Some(rhs), Some(bias), rf));
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 fn draft_near(
     tree: &Tree,
     site: NearSite,
@@ -402,9 +289,14 @@ fn draft_near(
         chip: &tree.chip,
     };
     let tune = NearTune::at(&tree.knobs, target);
-    let [_, n, _, _, _, cin, _] = site.dims;
+    let [m, n, k, _, _, cin, _] = site.dims;
     let k_unaligned = !cin.is_multiple_of(32);
-    let tile64 = k_unaligned || n < 64 || !n.is_multiple_of(16) || n <= tune.tile_64_max_n();
+    let grid128 = m.div_ceil(128) * n.div_ceil(128);
+    let tile64 = k_unaligned
+        || n < 64
+        || !n.is_multiple_of(16)
+        || n <= tune.tile_64_max_n()
+        || (grid128 < 24 && k >= 1024);
     let pre_pixels = site.pre.map_or(0, |(_, pp)| pp);
     let mm = FastMmNear {
         dims: site.dims,
@@ -427,16 +319,24 @@ fn draft_near(
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if let Some((site, mode, other, bias2, o_fmt)) = match_f16_site(tree, at) {
-        let fmts = [site.x_fmt, 2, o_fmt];
-        return Some(draft_near(tree, site, mode, other, bias2, fmts));
-    }
-    let (site, epi): (NearSite, Epi) = match_cuda_scaled_site(tree, at, near_site)?;
-    if epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
+    let (site, epi): (NearSite, Epi) = match_f16_site(tree, at, near_site, false)?;
+    if epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD
+        || (!site.w_f16 && (epi.y_f16 || epi.o_f16))
+        || (site.w_f16 && epi.y_bf16)
+    {
         return None;
     }
-    let fmts = [site.x_fmt, u8::from(epi.y_bf16), u8::from(epi.o_bf16)];
-    Some(draft_near(tree, site, epi.mode, epi.other, epi.bias2, fmts))
+    let y_fmt = if epi.y_f16 { 2 } else { u8::from(epi.y_bf16) };
+    let o_fmt = if epi.o_f16 { 2 } else { u8::from(epi.o_bf16) };
+    let x_fmt = site.x_fmt;
+    Some(draft_near(
+        tree,
+        site,
+        epi.mode,
+        epi.other,
+        epi.bias2,
+        [x_fmt, y_fmt, o_fmt],
+    ))
 }
 
 tessera_device::cuda_rule!("fast_mm_near", propose);

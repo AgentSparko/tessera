@@ -169,6 +169,7 @@ macro_rules! writers {
 writers! {
     st_f32 = st_f32: f32, F32;
     st_bf16 = st_bf16: f32, Bf16;
+    st_f16 = st_f16: f32, F16;
     st_fp8 = st_fp8: f32, Fp8;
     st_u32 = st_u32: u32, U32;
     st_u8 = st_u8: u32, U8;

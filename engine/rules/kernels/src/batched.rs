@@ -45,6 +45,21 @@ pub struct Batched {
     pub batches: usize,
 }
 
+impl Batched {
+    /// Rows per batch and input-row broadcast divisor.
+    pub fn dims(&self) -> Option<(usize, usize)> {
+        if self.n == 0 || self.batches == 0 || self.x_rows == 0 {
+            return None;
+        }
+        let rows = self.len / self.n;
+        if !rows.is_multiple_of(self.batches) || !rows.is_multiple_of(self.x_rows) {
+            return None;
+        }
+        let m = rows / self.batches;
+        (m > 0).then_some((m, rows / self.x_rows))
+    }
+}
+
 /// A matmul by a batch of matrices, with its reads.
 pub fn site(tree: &Tree, at: T) -> Option<(Batched, [T; 2])> {
     let node = tree.node(at);
@@ -63,6 +78,9 @@ pub fn site(tree: &Tree, at: T) -> Option<(Batched, [T; 2])> {
     let [.., n, k] = shape[..] else {
         return None;
     };
+    if n == 0 || k == 0 {
+        return None;
+    }
     let kernel = Batched {
         len: tree.elements(at),
         n,
@@ -87,10 +105,11 @@ tessera_lower::kernel_base! {
         // The decode entry for each row count.
         decode: [&'static str; DECODES],
         tiled: &'static str,
+        tiled_f16: &'static str,
     }
     concrete {
-        // A decode group holds at most 1024 threads.
-        warps: BM_WARPS = 4, knob 1..=32;
+        // A decode group holds at most 256 threads on Metal.
+        warps: BM_WARPS = 4, knob 1..=8;
         // A decode lane group takes this many columns.
         cols: BM_COLS = 2;
         // The same, for two to four rows.
@@ -122,6 +141,8 @@ const fn required(_: &Port) -> &'static [&'static str] {
     name = self.port.names[usize::from(self.tiled)],
     sizes = [self.batches, self.m, self.n, self.k],
     work = self.batches * self.m * self.n * self.k,
+    accepts = form.name() == if self.f16_io { "f16" } else { "f32" },
+    emits = form.name() == if self.f16_io { "f16" } else { "f32" },
     needs = self.needs(),
     order = Order::PerConfig,
     source = self.port.source(self.tune, self.entry()),
@@ -140,12 +161,17 @@ struct Ported {
     /// A decode group serves this many rows. Zero for tiles.
     mt: usize,
     tiled: bool,
+    f16_io: bool,
 }
 
 impl Ported {
     fn entry(&self) -> &'static str {
         if self.tiled {
-            self.port.tiled
+            if self.f16_io {
+                self.port.tiled_f16
+            } else {
+                self.port.tiled
+            }
         } else {
             self.port.decode[self.mt - 1]
         }
@@ -200,16 +226,17 @@ fn ported_load(k: &Ported, _: usize) -> Option<Load> {
         k.tune.step()
     };
     let threads = k.threads();
+    let elem = if k.f16_io { 2 } else { 4 };
     let x_rows = (k.batches * k.m) / k.x_div.max(1);
     Some(Load {
         threads: across * down * k.batches * threads,
         group: threads,
         trips: k.k.div_ceil(step) as f64,
         reads: vec![
-            (4 * x_rows * k.k) as f64,
-            (4 * k.batches * k.n * k.k) as f64,
+            (elem * x_rows * k.k) as f64,
+            (elem * k.batches * k.n * k.k) as f64,
         ],
-        written: (4 * k.batches * k.m * k.n) as f64,
+        written: (elem * k.batches * k.m * k.n) as f64,
         flight: 512.0,
         group_bytes: k.group_bytes() as f64,
         ..Load::default()
@@ -237,17 +264,22 @@ fn ported_launches(k: &Ported, step: &Step) -> Vec<Launch> {
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
     let (site, reads) = site(tree, at)?;
     let (len, n, k, batches) = (site.len, site.n, site.k, site.batches);
-    let rows = len / n;
-    if batches == 0 || n == 0 || k < 4 {
+    if k < 4 {
         return None;
     }
-    let m = rows / batches;
-    if m == 0 || !rows.is_multiple_of(batches) || !rows.is_multiple_of(site.x_rows) {
+    let (m, x_div) = site.dims()?;
+    let forms = [
+        tree.node(reads[0]).form.name(),
+        tree.node(reads[1]).form.name(),
+        tree.node(at).form.name(),
+    ];
+    let f16_io = forms == ["f16", "f16", "f16"];
+    if !f16_io && forms != ["f32", "f32", "f32"] {
         return None;
     }
     let (mt, tiled) = if m >= TILE_MIN_ROWS {
         (0, true)
-    } else if k.is_multiple_of(4) && k >= DECODE_MIN_K {
+    } else if !f16_io && k.is_multiple_of(4) && k >= DECODE_MIN_K {
         (m.min(DECODES), false)
     } else {
         return None;
@@ -260,9 +292,10 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         m,
         n,
         k,
-        x_div: rows / site.x_rows,
+        x_div,
         mt,
         tiled,
+        f16_io,
     };
     Some(Ok(vec![Draft::new(kernel, reads, len)]))
 }

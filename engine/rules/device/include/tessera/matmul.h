@@ -382,15 +382,19 @@ TESSERA_FN void mx8_tile(
     float acc[MH][2][4][4] = {};
     auto issue = [&](u32 st, u32 si) {
         mx8_stage<128u, 256u>(sm.k.raw[st], w, n0, n, row_bytes, si, steps, tid);
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
         for (u32 h = 0u; h < MH; h++) {
             u32 r = tr + (h << 6u);
+#if defined(X_F16)
+            cp16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
+#else
             cp16_bf16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
+#endif
         }
 #endif
         cp_commit();
     };
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
     float4 xv[MH][2];
     auto x_load = [&](u32 si) {
         for (u32 h = 0u; h < MH; h++) {
@@ -415,7 +419,7 @@ TESSERA_FN void mx8_tile(
     for (u32 pr = 0u; pr + 1u < S; pr++) {
         if (s0 + pr < s1) {
             issue(pr, s0 + pr);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
             x_load(s0 + pr); x_store(pr);
 #endif
         } else {
@@ -432,13 +436,13 @@ TESSERA_FN void mx8_tile(
         mx8_widen(sm.k.raw[st][cr], sm.k.sw[cr], cr, s, ch);
         prim::block_sync();
         if (hn) issue(ns, nxt); else cp_commit();
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
         x_load(nxt);
 #endif
 #pragma unroll
         for (u32 h = 0u; h < MH; h++)
             mma_stage<2u, 2u, 16u>(sm.k.sx[st], sm.k.sw, m_base + (h << 5u), n_base, lane, acc[h]);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
         if (hn) x_store(ns);
 #endif
         st = (st + 1u == S) ? 0u : (st + 1u); ns = (ns + 1u == S) ? 0u : (ns + 1u);

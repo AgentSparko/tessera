@@ -13,8 +13,8 @@ use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Vector, Weights};
 
-/// Step-entry matmul with optional epilogue mode 0..=5.
-fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
+/// Step-entry matmul with optional epilogue mode 0..=5 and scaled inputs.
+fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
     let model = Model::new(vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(Hidden, k),
@@ -26,12 +26,14 @@ fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
     };
     let (x, r) = if epi == 4 {
         let [x, r] = model.entry(EntryKind::Step, [port(Hidden), port(Vocab)]);
-        (x, Some(r))
+        if act_in {
+            (x.scale(1.0), Some(r.scale(1.0)))
+        } else {
+            (x, Some(r))
+        }
     } else {
-        (
-            model.entry(EntryKind::Step, [port(Hidden)])[0].clone(),
-            None,
-        )
+        let x = model.entry(EntryKind::Step, [port(Hidden)])[0].clone();
+        (if act_in { x.scale(1.0) } else { x }, None)
     };
     let mut pw = vec![PathSeg::Field("w".into())];
     let w = Linear::declare(&model, &mut pw, &[Hidden.into(), Vocab.into()]);
@@ -48,6 +50,10 @@ fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
         _ => out,
     };
     model.finish([(Role::Logits, &out)])
+}
+
+fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
+    vocab_in(max_rows, k, n, epi, false)
 }
 
 /// Weights pinned to the form named `name`.
@@ -212,6 +218,36 @@ fn mm_metal_matches() {
             }
             check(&g, m, p.clone(), &ws, &xs);
         }
+    }
+    let f16 = named("f16").unwrap();
+    let p_x = w_pin("f16").activations(f16);
+    let p_xy = p_x.clone().outputs(f16);
+    for (epi, m, n, k, act, p_io, want_e) in [
+        (0u8, 71usize, 73usize, 64usize, true, &p_xy, "mm64_f16_xy16"),
+        (1, 64, 64, 37, true, &p_xy, "mm64_f16_xy16_tail"),
+        (4, 64, 64, 64, true, &p_xy, "mm64_f16_xy16"),
+        (5, 64, 64, 64, true, &p_xy, "mm64_f16_xy16"),
+        (0, 64, 64, 64, true, &p_x, "mm64_f16_x16"),
+        (0, 64, 64, 64, false, &p_xy, "mm64_f16_y16"),
+    ] {
+        let g = vocab_in(m as u64, k as u64, n as u64, epi, act);
+        let mut xs = vec![fill(vec![m, k], &mut draws)];
+        if epi == 4 {
+            xs.push(fill(vec![m, n], &mut draws));
+        }
+        let mut ws = vec![fill(vec![n, k], &mut draws)];
+        if epi == 1 {
+            ws.push(fill(vec![n], &mut draws));
+        }
+        let want = run(&g, &ws, 0, &xs).unwrap();
+        let dev = Device::guess(&settings)
+            .favoring("mm_metal")
+            .pinned(p_io.clone());
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let mm = plan.steps.iter().find(|s| s.rule == "mm_metal").unwrap();
+        assert_eq!(mm.kernel.source().entry(), want_e);
+        let got = run_floats(plan, &settings, &ws, &xs);
+        assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 5e-2);
     }
 }
 
