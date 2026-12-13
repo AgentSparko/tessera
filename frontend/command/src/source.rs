@@ -131,12 +131,21 @@ fn release() -> Option<&'static str> {
     Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
 }
 
+/// Architecture matched against `kindlingai/recipes` entries.
+pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
+    if backend == "host" || arch == "cpu" {
+        std::env::consts::ARCH
+    } else {
+        arch
+    }
+}
+
 /// The kindlingai/recipes recipe `spec` names for this machine.
 fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let machine = Machine {
         backend: &specs.backend,
-        arch: &specs.arch,
+        arch: kindling_arch(&specs.backend, &specs.arch),
         version: release(),
         bytes: crate::size::room(&specs),
     };

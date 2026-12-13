@@ -115,13 +115,20 @@ impl Index {
                 continue;
             };
             models.insert(entry.model.as_str());
+            let arch = if tessera.backend == "host"
+                && (machine.backend != "host" || machine.arch == "cpu" || machine.arch.is_empty())
+            {
+                std::env::consts::ARCH
+            } else {
+                machine.arch
+            };
             if !entry.model.eq_ignore_ascii_case(model)
                 || entry.status == "retired"
                 || tessera.auto_select == Some(false)
                 || tessera
                     .arch
                     .as_deref()
-                    .is_some_and(|arch| !crate::profile::glob_match(arch, machine.arch))
+                    .is_some_and(|want| !crate::profile::glob_match(want, arch))
             {
                 continue;
             }

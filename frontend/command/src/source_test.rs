@@ -1,4 +1,4 @@
-use crate::source::{Origin, Source, peers_count, router_origin, split};
+use crate::source::{Origin, Source, kindling_arch, peers_count, router_origin, split};
 use tessera_engine::progress::Progress;
 
 const GLM53: &str = concat!(
@@ -120,4 +120,6 @@ fn parses_router_origin() {
     assert_eq!(peers_count(&words(&["--peers", "a:1,b:2"])), Some(2));
     assert_eq!(peers_count(&words(&["--ranks", "4"])), Some(4));
     assert_eq!(peers_count(&words(&["--ranks", "0"])), None);
+    assert_eq!(kindling_arch("host", "cpu"), std::env::consts::ARCH);
+    assert_eq!(kindling_arch("cuda", "sm_75"), "sm_75");
 }
