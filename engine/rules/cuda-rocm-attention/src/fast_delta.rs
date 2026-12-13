@@ -9,7 +9,7 @@ use tessera_lower::{
 };
 
 const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
-const LOCAL: &[(&str, &str)] = &[];
+const LOCAL: &[(&str, &str)] = &[("fast_delta_prep.cuh", include_str!("fast_delta_prep.cuh"))];
 const CHUNK_WORDS: usize = 8836;
 
 tessera_registry::knob_table! {
