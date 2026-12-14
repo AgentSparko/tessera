@@ -202,6 +202,7 @@ fn run_tune(mock: Rc<Mock>, args: Args) -> (Value, Collect) {
         mock,
         &Save::default(),
         sink,
+        None,
     )
     .unwrap();
     (out, buf.take())

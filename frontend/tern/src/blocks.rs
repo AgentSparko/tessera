@@ -18,6 +18,7 @@ pub(crate) fn view(block: &Block, now: Duration) -> Node<Msg> {
         Block::Note(text) => note_view(text).into(),
         Block::Ask { command, answer } => ask_view(command, *answer),
         Block::Shown(node) => node.clone(),
+        Block::Tune(tune) => tune.view(now),
         Block::User(text) => ui::message()
             .side(MessageSide::End)
             .child(ui::md(text.as_str()))

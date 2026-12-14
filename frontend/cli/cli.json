@@ -1568,6 +1568,10 @@
           "takes": false
         },
         {
+          "flag": "--verbose",
+          "takes": false
+        },
+        {
           "flag": "--arg",
           "takes": true
         },

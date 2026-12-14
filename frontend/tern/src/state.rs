@@ -4,6 +4,7 @@ use crate::compose::{Compose, Typed};
 use crate::page::Page;
 use crate::status::Report;
 use crate::steps::Steps;
+use crate::tune::Tune;
 use crate::{Msg, blocks, board};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,8 @@ pub(crate) enum Block {
     User(String),
     /// A result with its own view.
     Shown(Node<Msg>),
+    /// Live autotune progress and executive scorecard.
+    Tune(Box<Tune>),
 }
 
 /// A block and its last built node.
@@ -130,6 +133,46 @@ impl State {
     /// Pushes a `Shown` result.
     pub(crate) fn show(&mut self, node: Node<Msg>, now: Duration) {
         self.push(Block::Shown(node), now);
+    }
+
+    /// Updates the tune block, starting a fresh one on `init`.
+    pub(crate) fn tune(&mut self, event: &serde_json::Value, now: Duration) {
+        let is_init = event.get("kind").and_then(serde_json::Value::as_str) == Some("init");
+        if is_init {
+            self.halt_live_tune(now);
+        } else {
+            for entry in self.entries.iter_mut().rev() {
+                if let Block::Tune(tune) = &mut entry.block {
+                    entry.built = None;
+                    return tune.apply(event, now);
+                }
+            }
+        }
+        let mut tune = Box::new(Tune::new(now));
+        tune.apply(event, now);
+        self.push(Block::Tune(tune), now);
+    }
+
+    /// Marks any unfinished tune blocks stopped at `now`.
+    fn halt_live_tune(&mut self, now: Duration) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Block::Tune(tune) = &mut entry.block
+                && tune.is_live()
+            {
+                tune.halt(now);
+                entry.built = None;
+            }
+        }
+    }
+
+    /// Whether an active autotune block needs per-second clock ticks.
+    pub(crate) fn has_live_tune(&self) -> bool {
+        !self.done
+            && self
+                .entries
+                .iter()
+                .rev()
+                .any(|e| matches!(&e.block, Block::Tune(t) if t.is_live()))
     }
 
     /// Pushes `block`, settling a `Steps` group before it.
@@ -269,13 +312,13 @@ impl State {
         }
     }
 
-    /// The newest open step's percent.
+    /// The newest open step's or live tune's percent.
     fn percent(&self) -> Option<u8> {
         for entry in self.entries.iter().rev() {
-            if let Block::Steps(steps) = &entry.block
-                && !steps.is_settled()
-            {
-                return steps.percent();
+            match &entry.block {
+                Block::Steps(steps) if !steps.is_settled() => return steps.percent(),
+                Block::Tune(tune) if tune.is_live() => return Some(tune.percent()),
+                _ => {}
             }
         }
         None
@@ -405,12 +448,13 @@ impl State {
         self.push(Block::Note(format!("chat ended: {turns}")), now);
     }
 
-    /// The command returned: settles the steps.
+    /// The command returned: settles open steps and tune blocks.
     pub(crate) fn finish(&mut self, now: Duration) {
         self.seal();
         if let Some(Block::Steps(steps)) = self.last() {
             steps.settle(now);
         }
+        self.halt_live_tune(now);
         self.done = true;
     }
 
@@ -455,7 +499,8 @@ impl State {
             if hidden.contains(&i) {
                 continue;
             }
-            let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled());
+            let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled())
+                || (!self.done && matches!(&entry.block, Block::Tune(t) if t.is_live()));
             let node = match &entry.built {
                 Some(node) if !ticking => node.clone(),
                 _ => {

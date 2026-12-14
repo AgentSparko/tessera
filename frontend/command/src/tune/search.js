@@ -190,13 +190,18 @@ function lowerAsk(ctx, cand) {
   return host("explain", ask);
 }
 
+function emit(ctx, kind, payload) {
+  if (!ctx || !ctx.config || !ctx.config.ui) return;
+  host("event", Object.assign({ kind }, payload || {}));
+}
+
 function note(ctx, text) {
-  if (!ctx.config.json) host("note", text);
+  if (!ctx.config.json && !ctx.config.ui) host("note", text);
 }
 
 function record(ctx, rec) {
   ctx.trials.push(rec);
-  if (!ctx.config.json && rec.score != null) host("record", rec);
+  if (!ctx.config.json && !ctx.config.ui && rec.score != null) host("record", rec);
   return rec;
 }
 
@@ -204,18 +209,35 @@ function record(ctx, rec) {
 function trial(ctx, label, value, cand, opts) {
   if (ctx.maxTrials != null && ctx.evaluated >= ctx.maxTrials) return null;
   const base = { knob: label, value, stage: opts.stage };
+  emit(ctx, "trying", {
+    stage: opts.stage,
+    regime_index: ctx.at,
+    knob: label,
+    value,
+    evaluated: ctx.evaluated,
+    max_trials: ctx.maxTrials,
+    skipped: ctx.skipped,
+  });
   let explained = null;
   if (!opts.engine) {
     try {
       explained = lowerAsk(ctx, cand);
     } catch (e) {
+      ctx.skipped += 1;
+      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "invalid", reason: e.message, evaluated: ctx.evaluated, skipped: ctx.skipped });
       return record(ctx, Object.assign(base, { status: "invalid", error: e.message }));
     }
     if (fallbackInfo(explained).count > ctx.bestFallbacks) {
+      ctx.skipped += 1;
+      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "fallback", evaluated: ctx.evaluated, skipped: ctx.skipped });
       return record(ctx, Object.assign(base, { status: "fallback" }));
     }
     const sig = planSignature(explained) + (explained.draft ? planSignature(explained.draft) : "") + JSON.stringify([cand.launch, cand.compute]);
-    if (ctx.seen.has(sig)) return record(ctx, Object.assign(base, { status: "noop" }));
+    if (ctx.seen.has(sig)) {
+      ctx.skipped += 1;
+      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "noop", evaluated: ctx.evaluated, skipped: ctx.skipped });
+      return record(ctx, Object.assign(base, { status: "noop" }));
+    }
     ctx.seen.add(sig);
     base.sig = sig;
   }
@@ -225,9 +247,13 @@ function trial(ctx, label, value, cand, opts) {
     applied = send(ctx, cand);
   } catch (e) {
     send(ctx, ctx.best);
+    emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "refused", evaluated: ctx.evaluated, skipped: ctx.skipped });
     return record(ctx, Object.assign(base, { status: "refused", error: e.message }));
   }
-  if (applied.error) return record(ctx, Object.assign(base, { status: "error", error: applied.error }));
+  if (applied.error) {
+    emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "error", evaluated: ctx.evaluated, skipped: ctx.skipped });
+    return record(ctx, Object.assign(base, { status: "error", error: applied.error }));
+  }
   return gate(ctx, base, cand, explained, opts);
 }
 
@@ -235,11 +261,22 @@ function gate(ctx, base, cand, explained, opts) {
   const target = ctx.regimes[ctx.at].target;
   const b1 = measureRegime(ctx.regimes[ctx.at], ctx);
   const ref = ctx.scores[ctx.at];
-  const rec = (status, score, refScore) =>
-    record(ctx, Object.assign(trialRecord(base.knob, base.value, status, score, refScore, b1), { stage: base.stage }));
+  const rec = (status, score, refScore, reason) => {
+    const out = Object.assign(trialRecord(base.knob, base.value, status, score, refScore, b1), { stage: base.stage });
+    emit(ctx, "trial", {
+      regime_index: ctx.at,
+      knob: base.knob,
+      value: base.value,
+      status,
+      gain_pct: out.gain_pct,
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
+    });
+    return record(ctx, out);
+  };
   if (hasNewSpills(ctx.baseSpills, b1.spills_by_family)) {
     note(ctx, `rejected ${base.knob}=${base.value}: new register spill`);
-    return rec("spill", scoreOf(b1, target), ref);
+    return rec("spill", scoreOf(b1, target), ref, "new register spill");
   }
   let score = scoreOf(b1, target);
   if (!(score > ref * (1 + MIN_GAIN))) {
@@ -247,7 +284,7 @@ function gate(ctx, base, cand, explained, opts) {
   }
   if (ctx.parity != null && !idsEqual(ctx.parity, parityIds(ctx.config))) {
     const status = opts.precision ? "quality" : "parity";
-    const r = rec(status, score, ref);
+    const r = rec(status, score, ref, "output changed");
     if (opts.precision) ctx.pending.push(r);
     note(ctx, `rejected ${base.knob}=${base.value}: greedy token_ids mismatch (${ref.toFixed(1)} -> ${score.toFixed(1)} tok/s ${target}, +${r.gain_pct.toFixed(2)}%)`);
     return r;
@@ -255,6 +292,15 @@ function gate(ctx, base, cand, explained, opts) {
   const guards = guardCheck(ctx);
   if (!guards.ok) {
     note(ctx, `rejected ${base.knob}=${base.value}: guard ${guards.failed.label} regressed ${guards.failed.delta_pct.toFixed(2)}%`);
+    emit(ctx, "trial", {
+      regime_index: ctx.at,
+      knob: base.knob,
+      value: base.value,
+      status: "regression",
+      gain_pct: ref > 0 ? ((score - ref) / ref) * 100 : 0,
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
+    });
     return record(ctx, Object.assign(base, { status: "regression", score, ref_tps: ref, guards: guards.results }));
   }
   let refScore = ref;
@@ -271,9 +317,23 @@ function gate(ctx, base, cand, explained, opts) {
     else ctx.scores[ctx.at] = scoreOf(a2, target);
     last = b2;
   }
-  const r = rec(kept ? "accepted" : "rejected", score, refScore);
-  if (kept) accept(ctx, cand, explained, last, guards, r, base);
-  return r;
+  if (kept) {
+    const gain = refScore > 0 ? ((score - refScore) / refScore) * 100 : 0;
+    const r = Object.assign(trialRecord(base.knob, base.value, "accepted", score, refScore, last), { stage: base.stage, gain_pct: gain });
+    accept(ctx, cand, explained, last, guards, r, base);
+    emit(ctx, "trial", {
+      regime_index: ctx.at,
+      knob: base.knob,
+      value: base.value,
+      status: "accepted",
+      gain_pct: gain,
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
+      scores: ctx.scores.slice(),
+    });
+    return record(ctx, r);
+  }
+  return rec("rejected", score, refScore);
 }
 
 function accept(ctx, cand, explained, metrics, guards, r, base) {
@@ -439,6 +499,7 @@ function newContext(config, schema, current, baseExplain) {
     accepted: [],
     pending: [],
     evaluated: 0,
+    skipped: 0,
     maxTrials: config.max_trials,
     maxDrop: config.args && typeof config.args.guard_max_drop === "number" ? config.args.guard_max_drop : DEFAULT_GUARD_MAX_DROP,
   };
@@ -467,31 +528,74 @@ function baselineScores(ctx) {
   return out;
 }
 
+function runStage(ctx, stage, index, total, regimeIndex, fn) {
+  const beforeAcc = ctx.accepted.length;
+  const beforeEval = ctx.evaluated;
+  const beforeSkip = ctx.skipped;
+  const reg = ctx.regimes[regimeIndex];
+  emit(ctx, "stage_start", {
+    stage,
+    index,
+    total,
+    regime_index: regimeIndex,
+    regime_label: reg ? reg.label : "",
+  });
+  fn();
+  emit(ctx, "stage_done", {
+    stage,
+    index,
+    total,
+    regime_index: regimeIndex,
+    kept: ctx.accepted.length - beforeAcc,
+    evaluated: ctx.evaluated - beforeEval,
+    skipped: ctx.skipped - beforeSkip,
+  });
+}
+
 function runStages(ctx, stages, filters) {
   const order = [ctx.at].concat(ctx.regimes.map((_, i) => i).filter((i) => i !== ctx.at));
-  if (stages.includes("rules")) stageRules(ctx, ctx.metrics);
-  if (stages.includes("launch")) stageLaunch(ctx);
-  if (stages.includes("shape")) {
-    for (const at of order) {
-      ctx.at = at;
-      ctx.metrics = ctx.before[at];
-      stageShape(ctx, filters);
+  const total = stages.length;
+  let index = 0;
+  for (const s of stages) {
+    if (s === "rules") {
+      runStage(ctx, "rules", index, total, ctx.at, () => stageRules(ctx, ctx.metrics));
+    } else if (s === "launch") {
+      runStage(ctx, "launch", index, total, ctx.at, () => stageLaunch(ctx));
+    } else if (s === "shape") {
+      runStage(ctx, "shape", index, total, ctx.at, () => {
+        for (const at of order) {
+          ctx.at = at;
+          ctx.metrics = ctx.before[at];
+          emit(ctx, "regime", { regime_index: at, regime_label: ctx.regimes[at].label });
+          stageShape(ctx, filters);
+        }
+        ctx.at = order[0];
+        ctx.metrics = ctx.before[ctx.at];
+      });
+    } else if (s === "engine") {
+      runStage(ctx, "engine", index, total, ctx.at, () => stageEngine(ctx, filters));
+    } else if (s === "kept") {
+      runStage(ctx, "kept", index, total, ctx.at, () => stageKept(ctx));
+    } else if (s === "draft") {
+      runStage(ctx, "draft", index, total, ctx.at, () => stageDraft(ctx, filters));
     }
-    ctx.at = order[0];
-    ctx.metrics = ctx.before[ctx.at];
+    index += 1;
   }
-  if (stages.includes("engine")) stageEngine(ctx, filters);
-  if (stages.includes("kept")) stageKept(ctx);
-  if (stages.includes("draft")) stageDraft(ctx, filters);
+}
+
+function regimeUnit(r, metrics) {
+  return r.target !== "prefill" && metrics && metrics.step_rate != null ? "step/s" : "tok/s";
 }
 
 function scorecard(ctx, before, after) {
   return ctx.regimes.map((r, i) => {
-    const a = scoreOf(before[i], r.target);
-    const b = scoreOf(after[i], r.target);
+    const useStep = regimeUnit(r, before[i]) === "step/s" && regimeUnit(r, after[i]) === "step/s";
+    const a = r.target === "prefill" ? before[i].prefill_tps : (useStep ? before[i].step_rate : before[i].decode_tps);
+    const b = r.target === "prefill" ? after[i].prefill_tps : (useStep ? after[i].step_rate : after[i].decode_tps);
     return {
       regime: r.label,
       rows: r.rows,
+      unit: useStep ? "step/s" : "tok/s",
       before: a,
       after: b,
       gain_pct: a > 0 ? ((b - a) / a) * 100 : 0,
@@ -503,10 +607,16 @@ function scorecard(ctx, before, after) {
 
 function sayCard(ctx, card) {
   if (ctx.config.json) return;
+  if (ctx.config.ui) {
+    if (!ctx.config.tern && ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 && ctx.saved.text) {
+      host("say", `\n${ctx.saved.text}`);
+    }
+    return;
+  }
   host("say", "\nScorecard:\n");
   for (const c of card) {
     const sign = c.gain_pct >= 0 ? "+" : "";
-    host("say", `  ${c.regime} rows ${c.rows[0]}..${c.rows[1]}: ${c.before.toFixed(1)} -> ${c.after.toFixed(1)} tok/s (${sign}${c.gain_pct.toFixed(2)}%) spills ${c.spills_after}\n`);
+    host("say", `  ${c.regime} rows ${c.rows[0]}..${c.rows[1]}: ${c.before.toFixed(1)} -> ${c.after.toFixed(1)} ${c.unit} (${sign}${c.gain_pct.toFixed(2)}%) spills ${c.spills_after}\n`);
   }
   host("say", `${ctx.accepted.length} accepted of ${ctx.evaluated} measured\n`);
   for (const p of ctx.pending) {
@@ -525,8 +635,25 @@ export function run(config) {
   const { all } = regimesOf(config, schema);
   const baseExplain = host("explain", Object.assign({ recipe: {} }, lowerRows(config, all)));
   const ctx = newContext(config, schema, current, baseExplain);
+  const stages = config.stages && config.stages.length > 0 ? config.stages : STAGES.filter((s) => s !== "draft");
+  emit(ctx, "init", {
+    model: schema.model,
+    device: schema.device,
+    ranked: Boolean(schema.ranked),
+    regimes: ctx.regimes.map((r) => ({
+      label: r.label,
+      target: r.target,
+      streams: r.streams,
+      prompt_tokens: r.prompt_tokens,
+      rows: r.rows,
+    })),
+    stages,
+    max_trials: config.max_trials,
+    output: config.output_path || null,
+  });
+  emit(ctx, "phase", { name: "baseline", detail: "Measuring starting speeds" });
   let before = baselineScores(ctx);
-  ctx.drafted = drafted(before[ctx.at]);
+  ctx.drafted = before.some((m) => drafted(m));
   // A drafter needs real prompts, so measure the baseline again.
   if (ctx.drafted) before = baselineScores(ctx);
   if (ctx.drafted) note(ctx, "drafter active: decode varies about 6% between boots, so small decode gains are not proven");
@@ -543,22 +670,39 @@ export function run(config) {
   ctx.userGuards = guardBase.map((g) => g.score);
   // Guards share the trial prompts under a drafter.
   if (ctx.drafted) ctx.userGuards = (config.guards || []).map((g) => scoreOf(measureRegime(g, ctx), g.target));
-  emitProfile(schema, metrics, baseExplain, knobs, guardBase, probes, config);
+  emit(ctx, "baseline", {
+    drafted: ctx.drafted,
+    regimes: ctx.regimes.map((r, i) => ({
+      unit: regimeUnit(r, before[i]),
+      score: scoreOf(before[i], r.target),
+      spills: before[i].spill_kernels,
+    })),
+  });
+  if (!config.ui) emitProfile(schema, metrics, baseExplain, knobs, guardBase, probes, config);
   if (config.profile_only) return profileResult(schema, metrics, baseExplain, knobs, guardBase, probes, target);
 
   ctx.baseSpills = metrics.spills_by_family;
+  emit(ctx, "phase", { name: "parity", detail: "Locking exact output baseline" });
   ctx.parity = parityIds(config);
   if (ctx.parity != null && !idsEqual(ctx.parity, parityIds(config))) {
     ctx.parity = null;
     note(ctx, "baseline greedy token_ids are non-deterministic; skipping parity guard");
   }
-  const stages = config.stages && config.stages.length > 0 ? config.stages : STAGES.filter((s) => s !== "draft");
+  emit(ctx, "parity", { enabled: ctx.parity != null });
   runStages(ctx, stages, filters);
   // Rejected trials stay live until the next apply: restore the best.
+  emit(ctx, "phase", { name: "final", detail: "Verifying final speedup" });
   send(ctx, ctx.best);
   const after = baselineScores(ctx);
   const card = scorecard(ctx, before, after);
   save(ctx);
+  emit(ctx, "done", {
+    scorecard: card,
+    evaluated: ctx.evaluated,
+    skipped: ctx.skipped,
+    saved: ctx.saved ? ctx.saved.path : null,
+    saved_text: ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 ? ctx.saved.text || null : null,
+  });
   sayCard(ctx, card);
   const p = card[ctx.at];
   return {

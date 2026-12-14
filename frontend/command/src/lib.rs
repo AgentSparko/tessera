@@ -80,7 +80,12 @@ fn views(given: &[String]) -> bool {
     {
         return false;
     }
-    if verb == "tune" && args.iter().any(|a| a == "--json") {
+    if verb == "tune"
+        && args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--json" || a == "--verbose")
+    {
         return false;
     }
     if verb == "transcribe" && !transcribe::uses_views(&args[1..]) {

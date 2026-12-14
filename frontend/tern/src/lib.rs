@@ -20,6 +20,10 @@ mod status_test;
 mod steps;
 #[cfg(test)]
 mod steps_test;
+mod tune;
+pub mod tune_state;
+#[cfg(test)]
+mod tune_test;
 mod ui;
 
 pub use ui::{Ended, connect, leave};
@@ -134,6 +138,20 @@ impl Watch for Shared {
 /// The connected views as a sink.
 pub fn sink() -> Option<Tern> {
     SHARED.get().cloned().map(Tern)
+}
+
+/// Sends one autotune event to the connected Tern block.
+pub fn tune_event(event: &serde_json::Value) -> bool {
+    let Some(shared) = SHARED.get() else {
+        return false;
+    };
+    shared.change(|s, now| {
+        if s.closed || s.dead {
+            return false;
+        }
+        s.tune(event, now);
+        true
+    })
 }
 
 /// A sink that draws into the connected views.
