@@ -405,6 +405,24 @@ const NEMOTRON_PARSE: &[(&str, &str)] = &[
     ("vision", "encoder.model_encoder.radio_model.model.blocks."),
 ];
 
+/// Group prefixes for `qwen_image_21` releases.
+const QWEN_IMAGE: &[(&str, &str)] = &[("blocks", "transformer_blocks.")];
+
+/// Group prefixes for `flux_3_klein` releases.
+const FLUX3: &[(&str, &str)] = &[
+    ("txt_mode", "txt_mode_blocks."),
+    ("image_mode", "mode_blocks.image."),
+    ("cond_mode", "mode_blocks.image_cond."),
+    ("single", "single_transformer_blocks."),
+];
+
+/// Group prefixes for `minimax_h3` releases. `adaln` shares the block prefix.
+const MINIMAX_H3: &[(&str, &str)] = &[
+    ("blocks", "transformer_blocks."),
+    ("refiner", "token_refiner.refiner_blocks."),
+    ("adaln", "transformer_blocks."),
+];
+
 /// Whether `group` holds text backbone layers.
 fn is_text(group: &str) -> bool {
     matches!(group, "text" | "gdn" | "attn")
@@ -468,6 +486,9 @@ impl Groups {
                 &[("lm_head", "thinker.lm_head")],
             ),
             "nemotron_parse" => (NEMOTRON_PARSE, "decoder.", &[]),
+            "qwen_image_21" => (QWEN_IMAGE, "", &[]),
+            "flux_3_klein" => (FLUX3, "", &[]),
+            "minimax_h3" => (MINIMAX_H3, "", &[]),
             "" if dir.is_empty() => (EG2, "language_model.", &[]),
             _ => return Ok(None),
         };
@@ -596,7 +617,9 @@ impl Groups {
             }
         }
         if let Some(pair) = fallback {
-            return pair;
+            // Layer-prefixed tensors shipped whole sit in extras shards.
+            let shipped = self.extras.iter().find(|e| has_tensor(e, name));
+            return shipped.map_or(pair, |e| (e.clone(), name.into()));
         }
         let vocab = self.vocab_file(&exists);
         for (stem, hf) in &self.vocab {
