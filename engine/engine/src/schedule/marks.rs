@@ -358,10 +358,26 @@ impl Batch<'_> {
         wanted
     }
 
-    /// Cuts rows at snapshot points and mark boundaries.
+    /// Cuts rows at snapshot points, marks, and bounded-KV boundaries.
     pub(super) fn trim_rows(&self, rows: &mut Vec<Row>) {
         self.split_exact_tail(rows);
         self.cut_marks(rows);
+        self.cut_bounded(rows);
+    }
+
+    /// Caps each slot's rows to its bounded-KV frame headroom.
+    fn cut_bounded(&self, rows: &mut Vec<Row>) {
+        if self.engine.bounded_plan().is_none() {
+            return;
+        }
+        let mut seen = vec![0usize; self.engine.slots];
+        rows.retain(|r| {
+            let s = r.slot as usize;
+            let cap = self.engine.bounded_chunk_cap(r.slot).unwrap_or(usize::MAX);
+            let keep = seen[s] < cap;
+            seen[s] += usize::from(keep);
+            keep
+        });
     }
 
     /// Saves the slot snapshot when `snap`, then any due mark.

@@ -6,6 +6,9 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
+pub mod bounded_compact;
+mod bounded_io;
+pub mod bounded_kv;
 pub mod coalesce;
 pub mod guide;
 #[cfg(test)]
@@ -30,6 +33,16 @@ mod taps;
 mod taps_test;
 pub mod visual;
 
+#[cfg(test)]
+mod bounded_compact_test;
+#[cfg(test)]
+mod bounded_io_test;
+#[cfg(test)]
+mod bounded_kv_test;
+
+pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
+pub use bounded_io::{chunk_picks, global_kept_bytes};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
 };

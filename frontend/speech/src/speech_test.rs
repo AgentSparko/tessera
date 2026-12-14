@@ -76,11 +76,9 @@ impl Speech for MockSpeech {
 }
 
 fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
+    let (name, context) = ("drama-3".into(), 4096);
     Model {
-        info: Info {
-            name: "drama-3".into(),
-            context: 4096,
-        },
+        info: Info { name, context },
         tokens: Arc::new(ByteTokens),
         chat: None,
         default_effort: None,
@@ -99,6 +97,7 @@ fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
         strict: false,
         asks: None,
         tune: None,
+        recall: None,
     }
 }
 

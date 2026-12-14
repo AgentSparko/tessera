@@ -249,21 +249,23 @@ impl Keys<'_> {
     }
 }
 
-/// Sink logits and relative biases of one attention.
+/// Sinks, relative biases, and slot biases of one attention.
 struct Extras<'a> {
     sinks: Option<&'a [f32]>,
     per_token: bool,
     rel: Option<&'a [f32]>,
     win: usize,
+    slot: Option<&'a [f32]>,
 }
 
 impl<'a> Extras<'a> {
-    fn new([sinks, rel]: [Option<&'a Tensor>; 2]) -> Result<Self, Error> {
+    fn new([sinks, rel, slot]: [Option<&'a Tensor>; 3]) -> Result<Self, Error> {
         Ok(Self {
             sinks: sinks.map(Tensor::floats).transpose()?,
             per_token: sinks.is_some_and(|s| s.shape.len() > 1),
             rel: rel.map(Tensor::floats).transpose()?,
             win: rel.map_or(0, |r| r.shape[r.shape.len() - 1]),
+            slot: slot.map(Tensor::floats).transpose()?,
         })
     }
 
@@ -274,11 +276,12 @@ impl<'a> Extras<'a> {
     }
 
     /// The bias `row` at `pos` adds to key `j`.
-    fn bias(&self, row: usize, pos: usize, j: usize) -> f32 {
-        match self.rel {
+    fn bias(&self, row: usize, pos: usize, j: usize, kv: usize) -> f32 {
+        let r = match self.rel {
             Some(rel) if j <= pos && pos - j < self.win => rel[row * self.win + pos - j],
             _ => 0.0,
-        }
+        };
+        r + self.slot.map_or(0.0, |sb| sb[kv])
     }
 }
 
@@ -288,7 +291,7 @@ pub(crate) fn attend(
     a: &Attend,
     qkv: [&Tensor; 3],
     picked: Option<&Tensor>,
-    extras: [Option<&Tensor>; 2],
+    extras: [Option<&Tensor>; 3],
 ) -> Result<Tensor, Error> {
     let acc = Acc::new(n.accumulate)?;
     let [q, k, v] = qkv;
@@ -327,8 +330,8 @@ pub(crate) fn attend(
             for h in 0..heads {
                 let row = (s * ctx + t) * heads + h;
                 let kv_at = |j: &usize| {
-                    let bias = extras.bias(row, past + t, *j);
-                    ((s * keys + j) * kv_heads + h / group, bias)
+                    let kv = (s * keys + j) * kv_heads + h / group;
+                    (kv, extras.bias(row, past + t, *j, kv))
                 };
                 let o = &mut out[row * dv..(row + 1) * dv];
                 kv.row(
@@ -549,7 +552,7 @@ pub(crate) fn attend_rows(
     [q, k, v]: [&Tensor; 3],
     [slots, positions]: [&Tensor; 2],
     picked: Option<&Tensor>,
-    extras: [Option<&Tensor>; 2],
+    extras: [Option<&Tensor>; 3],
 ) -> Result<Tensor, Error> {
     let acc = Acc::new(n.accumulate)?;
     let [rows, heads, d] = q.shape[..] else {
@@ -593,8 +596,8 @@ pub(crate) fn attend_rows(
         for h in 0..heads {
             let row = r * heads + h;
             let kv_at = |j: &usize| {
-                let bias = extras.bias(row, at, *j);
-                ((s * keys + j) * kv_heads + h / group, bias)
+                let kv = (s * keys + j) * kv_heads + h / group;
+                (kv, extras.bias(row, at, *j, kv))
             };
             let o = &mut out[row * dv..(row + 1) * dv];
             kv.row(

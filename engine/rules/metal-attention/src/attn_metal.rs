@@ -183,6 +183,7 @@ struct Spec {
     kv_heads: usize,
     width: usize,
     scale: f32,
+    bias_stride: Option<Extent>,
     kept: &'static dyn Layout,
     kv_form: &'static dyn Stored,
     prefill: bool,
@@ -215,6 +216,8 @@ fn attn_accepts(k: &MetalAttn, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == "f32",
         1 | 2 => form.name() == k.0.kv_form.name(),
+        5 if k.0.bias_stride.is_none() => true,
+        5 => form.name() == "f32",
         _ => !form.narrow(),
     }
 }
@@ -328,6 +331,8 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         Arg::count(page_shift),
         Arg::count(page_mask),
         Arg::count(s.seqs),
+        step.read(5),
+        s.bias_stride.map_or(Arg::count(0), Arg::size),
     ];
     vec![Launch {
         args,
@@ -452,10 +457,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
     kept_params(kept, context)?;
 
+    let (slot_bias, bias_stride) = match a.slot_bias_arg() {
+        Some(i) => {
+            let sb = node.args[i];
+            if tree.node(sb).form.name() != "f32" {
+                return None;
+            }
+            (sb, Some(tree.node(sb).extents[1]))
+        }
+        None => (q, None),
+    };
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
     // Dense width-128 f32/bf16 prefill defers on Apple9+.
     if prefill
+        && bias_stride.is_none()
         && kept.name() == "dense"
         && width == 128
         && matches!(kv_form.name(), "f32" | "bf16")
@@ -491,6 +507,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kv_heads,
         width,
         scale: a.scale,
+        bias_stride,
         kept,
         kv_form,
         prefill,
@@ -502,7 +519,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if splits == 1 {
         Some(vec![Draft::new(
             MetalAttn(spec),
-            [q, k, v, slots, positions],
+            [q, k, v, slots, positions, slot_bias],
             out_len,
         )])
     } else {
@@ -522,6 +539,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     Read::Node(v),
                     Read::Node(slots),
                     Read::Node(positions),
+                    Read::Node(slot_bias),
                 ],
                 part_len,
             ),

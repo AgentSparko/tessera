@@ -105,6 +105,7 @@ pub(crate) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
         strict: false,
         asks: None,
         tune: None,
+        recall: None,
     }
 }
 

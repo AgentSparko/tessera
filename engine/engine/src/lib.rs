@@ -21,6 +21,7 @@ use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
+mod bounded;
 mod model;
 mod owned;
 mod pick;
@@ -57,8 +58,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use step_graph::{StepInput, StepRunner};
 pub use tessera_engine_hooks::{
-    Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit, ThinkPhase,
-    TokenSeq, VisualPrompt, VisualSpan, row_bucket,
+    BoundedKvConfig, BoundedKvMode, Error, Event, PhaseState, Place, Read, Reason, Request, Row,
+    Sink, ThinkLimit, ThinkPhase, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
 pub use tessera_engine_hooks::{
@@ -228,6 +229,7 @@ pub struct Engine {
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
     loaded: retune::Loaded,
     pool_gen: u64,
+    pub(crate) bounded: Option<bounded::BoundedState>,
 }
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
@@ -252,8 +254,6 @@ pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
     let at = rows.iter().enumerate().filter(|&p| last(p));
     at.map(|(i, _)| i as u32).collect()
 }
-
-use tessera_engine_hooks::pad_candidates;
 
 /// Sizes and padded counts for `rows` returning `picks`.
 pub(crate) fn launch_of(
@@ -330,6 +330,19 @@ impl Engine {
         place: Option<&Place>,
         run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
     ) -> Result<Self, Error> {
+        Self::placed_with(graph, context, recipe, settings, place, None, run)
+    }
+
+    /// As `placed`, with an optional bounded-KV rewrite plan.
+    pub(crate) fn placed_with(
+        graph: Graph,
+        context: usize,
+        recipe: &Recipe,
+        settings: &Settings,
+        place: Option<&Place>,
+        bounded_plan: Option<tessera_engine_hooks::BoundedKvPlan>,
+        run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
+    ) -> Result<Self, Error> {
         tessera_run::configure(settings);
         flatten_overrides();
         tessera_wasm::configure(settings.dump_sites.clone());
@@ -364,13 +377,17 @@ impl Engine {
         let slots = most(Seqs).map_or(1, |d| d.size.max() as usize);
         // Kept rows end at the graph's context.
         let context = most(Context).map_or(context, |d| context.min(d.size.max() as usize));
+        let pool_ctx = bounded_plan
+            .as_ref()
+            .map_or(context, |p| context.min(p.config.c_max()));
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            lanes::dynamic_kv_bounds(recipe, slots, context, &device);
+            lanes::dynamic_kv_bounds(recipe, slots, pool_ctx, &device);
         let device = match alloc_rows {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        bounded::add_frame_dim(&graph, &mut sizes);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
         let loaded = retune::Loaded::from_plan(&plan);
@@ -473,6 +490,7 @@ impl Engine {
             profiled: None,
             loaded,
             pool_gen: 0,
+            bounded: bounded_plan.map(|p| bounded::BoundedState::new(p, slots)),
         })
     }
 
@@ -548,12 +566,6 @@ impl Engine {
         self.context
     }
 
-    /// One launch of `rows`: the likeliest token after each.
-    pub fn step(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
-        let all: Vec<u32> = (0..rows.len() as u32).collect();
-        self.launch(rows, &all, Head::Full(None))
-    }
-
     /// Reads `len` floats from `slot` on the active runner.
     pub(crate) fn read_floats(&mut self, slot: Slot, len: usize) -> Result<Vec<f32>, Error> {
         let raw = self.runner.read(slot)?;
@@ -583,23 +595,6 @@ impl Engine {
         Ok((ids, taps.into_host(self.runner.as_ref(), width)?))
     }
 
-    /// One launch: the likeliest token after each slot's last row.
-    pub fn last(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
-        self.launch(rows, &ends(rows), Head::Full(None))
-    }
-
-    /// One launch of `rows` that only appends kept state.
-    pub fn fill(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let tokens = Wants::role(&self.graph, self.full, Role::Tokens);
-        // A whole-step kernel declines a step without the head.
-        if self.prefer_head(rows, &ends(rows), Wants::NONE, tokens, false)? {
-            return self.last(rows).map(drop);
-        }
-        self.run(rows, &[], Head::Full(None), Wants::NONE)?;
-        self.report();
-        Ok(())
-    }
-
     /// Steps in the plan for `rows`, `picks` and `wants`.
     pub(crate) fn steps(
         &mut self,
@@ -619,6 +614,7 @@ impl Engine {
     ) -> Result<(&Graph, &Plan, &mut dyn Run), Error> {
         let (mut sizes, [filled, _]) =
             launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
+        bounded::add_frame_dim(&self.graph, &mut sizes);
         let upto = &[Context, Segments];
         let graph = ranks::pick_graph(
             (&self.graph, &self.owned, &self.split, &self.split_owned),
@@ -633,65 +629,9 @@ impl Engine {
         Ok((graph, plan, self.runner.as_mut()))
     }
 
-    /// One launch: full logits after each slot's last row.
-    pub fn last_logits(&mut self, rows: &[Row]) -> Result<(Vec<f32>, usize), Error> {
-        let picks = ends(rows);
-        let vocab = self.vocab.ok_or(Error::Scores)?;
-        let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let outputs = self.run(rows, &picks, Head::Full(None), wants)?;
-        let logits = self.read_floats(outputs[0], picks.len() * vocab)?;
-        self.report();
-        Ok((logits, vocab))
-    }
-
-    /// As `last`, each pick from its `allowed` set.
-    pub fn last_guided(&mut self, rows: &[Row], allowed: &[Allowed]) -> Result<Vec<u32>, Error> {
-        let picks = ends(rows);
-        if allowed.len() != picks.len() {
-            return Err(Error::Mask);
-        }
-        let mut lists = Vec::with_capacity(allowed.len());
-        for a in allowed {
-            match a {
-                Allowed::One(id) => lists.push(vec![*id]),
-                Allowed::Few(ids) if !ids.is_empty() && ids.len() <= FEW => lists.push(ids.clone()),
-                _ => break,
-            }
-        }
-        let Some(words) = self.words else {
-            return self.pick_unmasked(rows, &picks, allowed);
-        };
-        if self.sparse.is_some() && lists.len() == allowed.len() {
-            let (ids, k) = pad_candidates(&lists);
-            // Past half the vocabulary, the full head reads less.
-            if 2 * picks.len().next_power_of_two() * k <= 32 * words {
-                let at = self.launch(rows, &picks, Head::Sparse(ids, k))?;
-                return Ok(lists.iter().zip(at).map(|(l, i)| l[i as usize]).collect());
-            }
-        }
-        let bits = allowed.iter().flat_map(|a| a.bits(words)).collect();
-        self.launch(rows, &picks, Head::Full(Some(bits)))
-    }
-
     /// Whether the device head takes `n` edits in one pick.
     pub fn edits_fit(&self, n: usize) -> bool {
         self.words.is_some() && self.edit_cap.is_some_and(|cap| n <= cap)
-    }
-
-    /// As `last_guided`, with each pick's logits changed by its edits.
-    pub fn last_edited(
-        &mut self,
-        rows: &[Row],
-        allowed: &[Allowed],
-        edits: &[&[Edit]],
-    ) -> Result<Vec<u32>, Error> {
-        let picks = ends(rows);
-        if allowed.len() != picks.len() {
-            return Err(Error::Mask);
-        }
-        let allowed: Vec<&Allowed> = allowed.iter().collect();
-        let head = self.edited(&allowed, edits)?;
-        self.launch(rows, &picks, head)
     }
 
     /// A full head with each pick's mask and edits.
@@ -713,28 +653,8 @@ impl Engine {
         Ok(Head::Edited(bits, packed, k))
     }
 
-    /// Each pick's logits over its `ids`, in one launch.
-    pub fn scores(
-        &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        ids: &[Vec<u32>],
-    ) -> Result<Vec<Vec<f32>>, Error> {
-        let fits = |l: &Vec<u32>| !l.is_empty() && l.len() <= FEW;
-        if self.sparse.is_none() || ids.len() != picks.len() || !ids.iter().all(fits) {
-            return Err(Error::Scores);
-        }
-        let (flat, k) = pad_candidates(ids);
-        let head = Head::Sparse(flat, k);
-        let wants = Wants::role(&self.graph, self.entry(&head)?, Role::Logits);
-        let outputs = self.run(rows, picks, head, wants)?;
-        let all = self.read_floats(outputs[0], ids.len() * k)?;
-        let each = all.chunks(k).zip(ids);
-        Ok(each.map(|(row, list)| row[..list.len()].to_vec()).collect())
-    }
-
     /// The entry `head` launches.
-    fn entry(&self, head: &Head) -> Result<usize, Error> {
+    pub(crate) fn entry(&self, head: &Head) -> Result<usize, Error> {
         match head {
             Head::Full(_) | Head::Edited(..) => Ok(self.full),
             Head::Sparse(..) => self.sparse.ok_or(Error::Scores),
@@ -742,7 +662,12 @@ impl Engine {
     }
 
     /// One launch of `rows`, the likeliest ids after `picks`.
-    fn launch(&mut self, rows: &[Row], picks: &[u32], head: Head) -> Result<Vec<u32>, Error> {
+    pub(crate) fn launch(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        head: Head,
+    ) -> Result<Vec<u32>, Error> {
         let wants = Wants::role(&self.graph, self.entry(&head)?, Role::Tokens);
         let outputs = self.run(rows, picks, head, wants)?;
         let ran = Instant::now();
@@ -753,7 +678,7 @@ impl Engine {
         Ok(ids)
     }
 
-    fn check_rows(&self, rows: &[Row]) -> Result<(), Error> {
+    pub(crate) fn check_rows(&self, rows: &[Row]) -> Result<(), Error> {
         if rows.is_empty() {
             return Err(Error::Rows);
         }
@@ -767,7 +692,7 @@ impl Engine {
     }
 
     /// One launch of `rows`. Returns the `wants` output slots.
-    fn run(
+    pub(crate) fn run(
         &mut self,
         rows: &[Row],
         picks: &[u32],
@@ -797,6 +722,7 @@ impl Engine {
         self.grow_solo_pool(rows)?;
         let (mut sizes, [filled, wanted]) =
             launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
+        bounded::add_frame_dim(&self.graph, &mut sizes);
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
         let entry = self.entry(&head)?;
@@ -920,7 +846,17 @@ impl Engine {
                 }
                 Role::Mrope | Role::Visual | Role::VisualMask => {
                     let perm = order.as_ref().map(|(p, _)| p.as_slice());
-                    visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, perm)
+                    if port.role == Role::Mrope
+                        && let Some(t) = self.bounded_mrope(filled, perm)
+                    {
+                        t
+                    } else {
+                        visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, perm)
+                    }
+                }
+                Role::FramePositions | Role::SlotBias => {
+                    let perm = order.as_ref().map(|(p, _)| p.as_slice());
+                    self.bounded_feed(port.role, filled, perm)?
                 }
                 role => return Err(Error::Port { entry, role }),
             };

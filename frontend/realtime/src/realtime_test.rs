@@ -228,6 +228,7 @@ fn realtime_pipeline() {
         strict: false,
         asks: None,
         tune: None,
+        recall: None,
     };
     let req = Request {
         method: "GET".into(),

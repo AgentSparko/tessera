@@ -3,6 +3,7 @@
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
 use crate::api::{Format, Model, Params, Refused, Step};
+use std::borrow::Cow;
 use std::sync::mpsc;
 use tessera_chat::Message;
 
@@ -35,7 +36,6 @@ impl Model {
         self.answer_with((prompt, true), max_tokens, format, each)
     }
 
-    /// The answer to `prompt`, from the template if `chat`.
     fn answer_with(
         &self,
         (prompt, chat): (&str, bool),
@@ -53,19 +53,19 @@ impl Model {
         if ids.is_empty() || room == 0 {
             return Err("the prompt does not fit the context".into());
         }
+        let max_tokens = max_tokens.map_or(room, |n| n.min(room));
         let params = Params {
-            max_tokens: max_tokens.map_or(room, |n| n.min(room)),
+            max_tokens,
             format,
             ..Params::default()
         };
-        let (sink, steps) = mpsc::channel();
+        let (mut answer, (sink, steps)) = (String::new(), mpsc::channel());
         generator.generate(ids, params, Box::new(move |step| sink.send(step).is_ok()))?;
-        let mut answer = String::new();
         while let Ok(step) = steps.recv() {
             let (text, done) = match step {
-                Step::Logprob(_) | Step::Spec(_) => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, false),
                 Step::Done { text, .. } => (text, true),
+                _ => continue,
             };
             each(&text);
             answer += &text;
@@ -84,6 +84,9 @@ pub struct Ask {
     /// The most tokens in the answer.
     #[arg(value = "<n>")]
     pub max_tokens: Option<usize>,
+    /// Flags the generate pipeline owns, passed to the load.
+    #[arg(extra)]
+    pub pipeline: Vec<String>,
     /// The prompt to answer.
     #[arg(positional)]
     pub prompt: String,
@@ -91,11 +94,15 @@ pub struct Ask {
 
 impl Run<&Model> for Ask {
     fn run(self, model: &Model, sink: &mut dyn Sink) -> Result<(), Error> {
-        let prompt = self.prompt.trim();
-        if prompt.is_empty() {
+        let raw = self.prompt.trim();
+        if raw.is_empty() {
             return Err(Usage("ask needs a prompt".into()).into());
         }
-        let each = &mut |t: &str| sink.text(t);
+        let aug = model
+            .recall
+            .as_ref()
+            .map_or(Cow::Borrowed(raw), |r| r.augment_prompt(raw));
+        let (prompt, each) = (aug.as_ref(), &mut |t: &str| sink.text(t));
         let marks = model.chat.as_ref().is_some_and(|c| c.marks_data());
         match model.render(&[Message::text("user", prompt)]) {
             Ok(text) => model.answer_chat(&text, self.max_tokens, None, each)?,
@@ -113,6 +120,9 @@ pub struct Chat {
     /// The most tokens in each answer.
     #[arg(value = "<n>")]
     pub max_tokens: Option<usize>,
+    /// Flags the generate pipeline owns, passed to the load.
+    #[arg(extra)]
+    pub pipeline: Vec<String>,
 }
 
 impl Run<&Model> for Chat {
@@ -124,10 +134,13 @@ impl Run<&Model> for Chat {
                 break;
             }
             history.push(Message::text("user", line.trim()));
-            let mut each = |t: &str| sink.text(t);
-            let answer = model.render(&history);
-            let answer =
-                answer.and_then(|text| model.answer_chat(&text, self.max_tokens, None, &mut each));
+            let (mut each, mut msgs) = (|t: &str| sink.text(t), history.clone());
+            if let Some(r) = &model.recall {
+                r.augment_messages(&mut msgs);
+            }
+            let answer = model
+                .render(&msgs)
+                .and_then(|t| model.answer_chat(&t, self.max_tokens, None, &mut each));
             match answer {
                 Ok(text) => history.push(Message::text("assistant", text.trim())),
                 Err(e) => {

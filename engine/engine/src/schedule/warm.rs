@@ -149,6 +149,7 @@ impl Engine {
             .iter()
             .map(|e| {
                 let mut sizes = e.sizes.clone();
+                crate::bounded::add_frame_dim(&self.graph, &mut sizes);
                 let graph =
                     crate::ranks::pick_graph(graphs, &self.device, !e.peek, e.filled, &mut sizes);
                 PlanSpec {

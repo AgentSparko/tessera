@@ -124,6 +124,7 @@ fn decode_and_constants() {
             sinks: false,
             rel_bias: false,
             tree: false,
+            slot_bias: false,
         })
     };
     let tys = vec![q.clone(), kv.clone(), kv.clone()];
@@ -192,6 +193,7 @@ fn picks_by_index() {
         sinks: false,
         rel_bias: false,
         tree: false,
+        slot_bias: false,
     });
     let tys = vec![q, kv.clone(), kv];
     assert_eq!(placed(tys.clone(), attend.clone()), Err(ErrorKind::Arity));
@@ -214,6 +216,7 @@ fn ragged_causal() {
             sinks: false,
             rel_bias: false,
             tree: false,
+            slot_bias: false,
         })
     };
     assert!(result(tys.clone(), attend(Mask::Causal)).is_ok());
@@ -312,6 +315,7 @@ fn attend_sinks_infer() {
         sinks: true,
         rel_bias: false,
         tree: false,
+        slot_bias: false,
     });
     let tys = vec![
         q.clone(),
@@ -353,6 +357,7 @@ fn biased(sinks: TensorType, win: DimName) -> (Vec<TensorType>, Op) {
         sinks: true,
         rel_bias: true,
         tree: false,
+        slot_bias: false,
     });
     (vec![q, kv.clone(), kv, by.clone(), by, sinks, rel], op)
 }
@@ -398,6 +403,7 @@ fn attend_bias_infer() {
         sinks: true,
         rel_bias: true,
         tree: false,
+        slot_bias: false,
     });
     let sinks = f32s([Seqs, Context, Heads], Replicated);
     let rel = f32s([Seqs, Context, Heads, Ffn], Replicated);
@@ -445,6 +451,102 @@ fn attend_bias_trims() {
     assert_eq!(gathers(&g), 3);
     // Per-head sinks stay whole.
     assert_eq!(gathers(&biased_step(f32s([Heads], Replicated))), 2);
+}
+
+#[test]
+fn slot_bias_infer() {
+    let q = f32s([Rows, Heads, HeadDim], Replicated);
+    let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
+    let by = TensorType::new([Rows], DType::U32);
+    let sb = f32s([Seqs, Context, Heads], Replicated);
+    let op = |packed, tree| {
+        Op::Attend(Attend {
+            mask: if packed {
+                Mask::Packed { causal: true }
+            } else {
+                Mask::Causal
+            },
+            scale: 0.5,
+            picked: false,
+            ragged: !packed,
+            sinks: false,
+            rel_bias: false,
+            tree,
+            slot_bias: true,
+        })
+    };
+    let ragged = op(false, false);
+    let Op::Attend(ref a) = ragged else {
+        unreachable!()
+    };
+    assert_eq!((a.arity(), a.slot_bias_arg()), (6, Some(5)));
+    let tys = vec![
+        q.clone(),
+        kv.clone(),
+        kv.clone(),
+        by.clone(),
+        by,
+        sb.clone(),
+    ];
+    assert_eq!(placed(tys.clone(), ragged.clone()), Ok(Replicated));
+    assert_eq!(
+        placed(tys[..5].to_vec(), ragged.clone()),
+        Err(ErrorKind::Arity)
+    );
+    // Wrong shape, dtype, or placement fail.
+    let mut bad = tys.clone();
+    bad[5] = f32s([Seqs, Context, HeadDim], Replicated);
+    assert_eq!(placed(bad, ragged.clone()), Err(ErrorKind::Shape));
+    let mut bad = tys.clone();
+    bad[5].dtype = DType::U32;
+    assert_eq!(placed(bad, ragged.clone()), Err(ErrorKind::DType));
+    let mut split = tys.clone();
+    split[0].placement = Placement::split(1);
+    split[1].placement = Placement::split(2);
+    split[2].placement = Placement::split(2);
+    assert_eq!(
+        placed(split.clone(), ragged.clone()),
+        Err(ErrorKind::Placement)
+    );
+    split[5].placement = Placement::split(2);
+    assert_eq!(placed(split, ragged.clone()), Ok(Placement::split(1)));
+    // Disallowed with tree or packed attention.
+    let mut tree_tys = tys.clone();
+    tree_tys.insert(
+        5,
+        TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
+    );
+    assert_eq!(placed(tree_tys, op(false, true)), Err(ErrorKind::Value));
+    let pq = f32s([Rows, Heads, HeadDim], Replicated);
+    let bnd = TensorType::new(vec![Rows.into(), 2u64.into()], DType::U32);
+    assert_eq!(
+        placed(vec![pq.clone(), pq.clone(), pq, bnd, sb], op(true, false)),
+        Err(ErrorKind::Value)
+    );
+    // Trim keeps slot_bias whole and round-trips through JSON.
+    let (mut g, ids) = inputs(tys);
+    g.entries[0].kind = EntryKind::Step;
+    g.entries[0].inputs[3].role = Role::Slots;
+    g.entries[0].inputs[4].role = Role::FramePositions;
+    g.entries[0].inputs[5].role = Role::SlotBias;
+    let node = crate::verify_test::push(&mut g, ragged, &ids);
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node,
+    });
+    verify(&g).unwrap();
+    assert_eq!(Graph::from_json(&g.to_json()).unwrap(), g);
+    let trimmed = trim(&g, 0).unwrap();
+    let attend = trimmed.node(trimmed.entries[0].outputs[0].node);
+    assert_eq!(attend.ty.shape.0[0], DimExpr::Dim(Picks));
+    assert_eq!(
+        trimmed
+            .nodes
+            .iter()
+            .filter(|n| n.op == Op::Select(Select::Gather))
+            .count(),
+        1
+    );
 }
 
 #[test]

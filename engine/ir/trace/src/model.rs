@@ -157,6 +157,7 @@ impl Model {
             sinks: sinks.is_some(),
             rel_bias: rel_bias.is_some(),
             tree: false,
+            slot_bias: false,
         });
         let args: Vec<&Tensor> = qkv
             .into_iter()
@@ -218,6 +219,33 @@ impl Model {
         self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, None])
     }
 
+    /// Attention with `[Seqs, Keys, KvHeads]` per-slot KV logit bias.
+    pub fn attend_slot_bias(
+        &self,
+        mask: Mask,
+        scale: f32,
+        qkv: [&Tensor; 3],
+        by: Option<[&Tensor; 2]>,
+        slot_bias: &Tensor,
+    ) -> Tensor {
+        let op = Op::Attend(Attend {
+            mask,
+            scale,
+            picked: false,
+            ragged: by.is_some(),
+            sinks: false,
+            rel_bias: false,
+            tree: false,
+            slot_bias: true,
+        });
+        let args: Vec<&Tensor> = qkv
+            .into_iter()
+            .chain(by.into_iter().flatten())
+            .chain(Some(slot_bias))
+            .collect();
+        push(&self.g, op, &args)
+    }
+
     /// Ragged attention with exact `[Rows, 3]` tree ancestor masks.
     pub fn attend_tree_rows(
         &self,
@@ -236,6 +264,7 @@ impl Model {
             sinks: sinks.is_some(),
             rel_bias: false,
             tree: true,
+            slot_bias: false,
         });
         let args: Vec<&Tensor> = qkv
             .into_iter()
@@ -274,6 +303,7 @@ impl Model {
             sinks: false,
             rel_bias: false,
             tree: false,
+            slot_bias: false,
         });
         push(&self.g, op, &[q, k, v, bounds])
     }

@@ -417,7 +417,7 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
     if slice && !tree.root(inner) {
         let base = tree.node(inner).args[0];
         let base_node = tree.node(base);
-        let mla_fused = matches!(&base_node.term, Term::Op(Op::Attend(a)) if a.ragged && !a.rel_bias && !a.tree)
+        let mla_fused = matches!(&base_node.term, Term::Op(Op::Attend(a)) if a.ragged && !a.rel_bias && !a.tree && !a.slot_bias)
             && base_node.args[1] == base_node.args[2]
             && base_node.shape.as_slice() == [rows, batches, 576]
             && k == 512

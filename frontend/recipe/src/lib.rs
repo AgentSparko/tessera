@@ -391,6 +391,7 @@ pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Resul
 pub const REMOTE_ALLOW: &[&str] = &[
     "allow_weight_streaming",
     "attic",
+    "bounded_kv",
     "classes",
     "default_reasoning_effort",
     "default_thinking_budget",
@@ -414,6 +415,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "moe",
     "mtp",
     "no_host_embed",
+    "recall_lru_mb",
     "parts",
     "prefix_marks",
     "priority",

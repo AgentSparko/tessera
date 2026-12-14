@@ -78,6 +78,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         strict: true,
         asks: None,
         tune: None,
+        recall: None,
     }
 }
 /// The status and body of `method` on `path`, through `route`.

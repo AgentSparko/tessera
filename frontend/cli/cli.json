@@ -158,6 +158,22 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
           "flag": "--draft",
           "takes": true
         },
@@ -505,6 +521,22 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
           "takes": true
         },
         {
@@ -922,6 +954,22 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
           "flag": "--draft",
           "takes": true
         },
@@ -1291,6 +1339,22 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
           "takes": true
         },
         {
@@ -1700,6 +1764,22 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
           "flag": "--draft",
           "takes": true
         },
@@ -1901,6 +1981,66 @@
             {
               "flag": "--max-tokens",
               "takes": true
+            },
+            {
+              "flag": "--guided",
+              "takes": false
+            },
+            {
+              "flag": "--reuse-prefix",
+              "takes": false
+            },
+            {
+              "flag": "--prefix-marks",
+              "takes": true
+            },
+            {
+              "flag": "--tune",
+              "takes": false
+            },
+            {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
+              "flag": "--weight-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv",
+              "takes": true
+            },
+            {
+              "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-lru-mb",
+              "takes": true
+            },
+            {
+              "flag": "--recall-embed",
+              "takes": true
+            },
+            {
+              "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--spec-adaptive",
+              "takes": false
+            },
+            {
+              "flag": "--spec-len",
+              "takes": true
+            },
+            {
+              "flag": "--mtp",
+              "takes": true
             }
           ],
           "words": true,
@@ -1910,6 +2050,66 @@
           "flags": [
             {
               "flag": "--max-tokens",
+              "takes": true
+            },
+            {
+              "flag": "--guided",
+              "takes": false
+            },
+            {
+              "flag": "--reuse-prefix",
+              "takes": false
+            },
+            {
+              "flag": "--prefix-marks",
+              "takes": true
+            },
+            {
+              "flag": "--tune",
+              "takes": false
+            },
+            {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
+              "flag": "--weight-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv",
+              "takes": true
+            },
+            {
+              "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-lru-mb",
+              "takes": true
+            },
+            {
+              "flag": "--recall-embed",
+              "takes": true
+            },
+            {
+              "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--spec-adaptive",
+              "takes": false
+            },
+            {
+              "flag": "--spec-len",
+              "takes": true
+            },
+            {
+              "flag": "--mtp",
               "takes": true
             }
           ],

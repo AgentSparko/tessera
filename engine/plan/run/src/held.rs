@@ -163,9 +163,11 @@ impl Held {
 
     /// Accessible bytes of `slot`: kept room, else `slot.bytes()`.
     pub fn span(&self, slot: Slot) -> usize {
-        let key = (self.bound[slot.buffer as usize], slot.start());
+        let Some(&buf) = self.bound.get(slot.buffer as usize) else {
+            return slot.bytes();
+        };
         self.kept_spans
-            .get(&key)
+            .get(&(buf, slot.start()))
             .copied()
             .unwrap_or_else(|| slot.bytes())
     }

@@ -431,7 +431,7 @@ pub(crate) fn match_tree_attend(tree: &Tree, at: T, allow_slice: bool) -> Option
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.tree || !a.ragged || !a.mask.causal() || a.rel_bias {
+    if !a.tree || !a.ragged || !a.mask.causal() || a.rel_bias || a.slot_bias {
         return None;
     }
     let (q, k, v, slots, positions) = (

@@ -248,7 +248,13 @@ impl Batch<'_> {
             end = end.min(b);
         }
         let mark = seq.marks.iter().rev().find(|&&b| b > fed).copied();
-        mark.map_or(end, |b| end.min(b)).saturating_sub(fed)
+        let limit = mark.map_or(end, |b| end.min(b)).saturating_sub(fed);
+        if fed == seq.fed
+            && let Some(cap) = self.engine.bounded_chunk_cap(seq.slot)
+        {
+            return limit.min(cap);
+        }
+        limit
     }
 
     /// Folded row count absorbing `need` past `budget`, when worthwhile.
@@ -336,6 +342,7 @@ impl Batch<'_> {
     ) {
         self.coalesce_cuts[slot as usize].clear();
         self.engine.set_slot_visual(slot, None);
+        self.engine.reset_slot(slot);
         let exact = self.exact_reuse();
         let text_end = super::visual_cut(visual, history.len());
         let matched = visual.filter(|_| self.engine.rank().is_none());

@@ -369,7 +369,7 @@ fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.picked || a.tree || a.rel_bias {
+    if !a.ragged || a.picked || a.tree || a.rel_bias || a.slot_bias {
         return None;
     }
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);

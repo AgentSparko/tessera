@@ -85,6 +85,40 @@ mod listed {
         m.finish([(Role::Tokens, &out)])
     }
 
+    /// Ragged causal step graph with optional `[Seqs, Context, KvHeads]` `slot_bias`.
+    pub fn slot_bias_step(dims: [u64; 3], max_ctx: u64, scale: f32, biased: bool) -> Graph {
+        let [heads, kv_heads, width] = dims;
+        let m = Model::new(vec![
+            Dim::bounded(Seqs, 2),
+            Dim::bounded(Rows, max_ctx),
+            Dim::bounded(Context, max_ctx),
+            Dim::fixed(Heads, heads),
+            Dim::fixed(KvHeads, kv_heads),
+            Dim::fixed(HeadDim, width),
+        ]);
+        let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+        let (ks, vs) = (m.kept(kept_ty.clone()), m.kept(kept_ty));
+        let mut ps = vec![
+            port(Role::Tokens, [Rows, Heads, HeadDim], DType::F32),
+            port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32),
+            port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32),
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::Positions, [Rows], DType::U32),
+        ];
+        if biased {
+            ps.push(port(Role::SlotBias, [Seqs, Context, KvHeads], DType::F32));
+        }
+        let ins = m.entry_many(EntryKind::Step, &ps);
+        let by = [&ins[3], &ins[4]];
+        let (k, v) = (ins[1].append(&ks, by), ins[2].append(&vs, by));
+        let out = if biased {
+            m.attend_slot_bias(Mask::Causal, scale, [&ins[0], &k, &v], Some(by), &ins[5])
+        } else {
+            m.attend_rows(Mask::Causal, scale, [&ins[0], &k, &v], by, None)
+        };
+        m.finish([(Role::Logits, &out)])
+    }
+
     fn step(spec: &Listed, m: &Model) -> tessera_trace::Tensor {
         let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
         let (kk, vk) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
@@ -348,6 +382,7 @@ mod split_mla {
             sinks: false,
             rel_bias: false,
             tree: false,
+            slot_bias: false,
         });
         let att = push_node(&mut g, attend, vec![q, k, k, slots, pos], q_ty);
         let slice = Op::View(View::Slice {
@@ -786,7 +821,7 @@ mod scores {
     }
 }
 
-pub use listed::{Listed, Queries, listed};
+pub use listed::{Listed, Queries, listed, slot_bias_step};
 pub use qsa::{QsaIndex, qsa_index};
 pub use scores::{
     AbsorbedQ, Attend, Lightning, MlaKv, PartialQ, QsaAttend, absorbed_q, attend, lightning,

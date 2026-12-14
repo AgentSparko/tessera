@@ -82,6 +82,8 @@ pub fn fillable(role: Role) -> bool {
             | Role::Mrope
             | Role::Visual
             | Role::VisualMask
+            | Role::FramePositions
+            | Role::SlotBias
     )
 }
 

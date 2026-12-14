@@ -327,6 +327,10 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                         float x01 = v01 ? (sm.s[w_m][0][g][col + 1u] + sm.s[w_m][1][g][col + 1u]) * qscale : dec_neg_inf();
                         float x10 = v10 ? (sm.s[w_m][0][g + 8u][col] + sm.s[w_m][1][g + 8u][col]) * qscale : dec_neg_inf();
                         float x11 = v11 ? (sm.s[w_m][0][g + 8u][col + 1u] + sm.s[w_m][1][g + 8u][col + 1u]) * qscale : dec_neg_inf();
+                        if (a.bias_stride > 0u) {
+                            if (v00 || v10) { float sb0 = dec_slot_bias(a, cur_slot, tk0, kvh); if (v00) x00 += sb0; if (v10) x10 += sb0; }
+                            if (v01 || v11) { float sb1 = dec_slot_bias(a, cur_slot, tk1, kvh); if (v01) x01 += sb1; if (v11) x11 += sb1; }
+                        }
                         if (tile_has_rel) {
                             if (v00) x00 += dec_tc_rel_bias(a, list0, p0, tk0);
                             if (v01) x01 += dec_tc_rel_bias(a, list0, p0, tk1);

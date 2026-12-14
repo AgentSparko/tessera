@@ -171,7 +171,7 @@ impl Served {
             self.generate,
             false,
             Waker::Feed(self.wake),
-            self.tune,
+            (self.tune, None),
         )
     }
 }

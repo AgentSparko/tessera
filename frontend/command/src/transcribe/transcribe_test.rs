@@ -113,6 +113,7 @@ fn parses_and_runs() {
         strict: false,
         asks: None,
         tune: None,
+        recall: None,
     };
     let s = run(&m, &wav, "--num-speakers 2").unwrap();
     assert_eq!(s.text, "[00:00.00 - 01:05.40] SPEAKER_00: hi\n");

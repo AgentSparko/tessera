@@ -74,7 +74,8 @@ fn remote_flags_classified() {
     use std::collections::BTreeSet;
     let loc: BTreeSet<&str> = "also api_key api_key_file clip codec_path cors_origin diarizer \
         group head host join_timeout kernel_cache lora mentat mentat_shape overlay peer_port \
-        peers port port_file rank ranks ring script trust_chat_template tune vad verbs"
+        peers port port_file rank ranks recall_embed recall_store ring script trust_chat_template \
+        tune vad verbs"
         .split_whitespace()
         .collect();
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();

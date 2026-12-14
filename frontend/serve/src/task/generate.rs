@@ -1,23 +1,27 @@
 //! Text generation, batched over slots and ranks.
 
+pub(crate) use super::config_with_vision;
 use super::intake::{Arrival, Feed, Wake, Waker};
 pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
-use super::{Entry, Flag, Load, Pick, phase};
+pub(super) use super::warm_spec_cap;
+use super::{Entry, Flag, Load, Pick, phase, warm_bucket, warm_prefill_rows, warm_rows_with};
 use crate::ranks::Links;
+use crate::recall::{DiskRecall, EmbedFn, RecallConfig, parse_bounded_spec};
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_bundle::{Pager, Weights};
+use tessera_bundle::{Overrides, Pager, Weights};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
-    SavedKv, Settings, Steps,
+    Batch, BoundedKvConfig, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
+    PleStore, Recipe, SavedKv, Settings, Steps,
 };
-use tessera_tasks::api::{Diarize, Score, Tune};
+use tessera_tasks::api::{Diarize, Embed, EmbedInput, EmbedOptions, Recall, Score, Tune};
+use tessera_tasks::embed::Threaded;
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
@@ -35,6 +39,15 @@ super::entry!(Entry {
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
         VISION_PATH,
+        Flag {
+            name: "--bounded-kv",
+            value: "<spec>",
+            check: |v| parse_bounded_spec(v).is_ok(),
+            repeat: false,
+        },
+        Flag::text("--recall-store", "<dir>"),
+        Flag::count("--recall-lru-mb", "<MiB>"),
+        Flag::text("--recall-embed", "<dir>"),
     ],
     open,
 });
@@ -192,75 +205,6 @@ pub(super) fn user_rules(settings: &Settings) -> Result<Vec<tessera_bundle::name
     }
 }
 
-/// Distinct prefill row buckets to warm at boot, largest first.
-pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
-    if chunk <= 1 {
-        return Vec::new();
-    }
-    let mut rows = vec![chunk];
-    for r in [1024, 512, 256, 128, 64, 48, 32] {
-        if r < chunk && !rows.contains(&r) {
-            rows.push(r);
-        }
-    }
-    rows
-}
-
-/// Distinct decode row buckets to warm at boot.
-#[cfg(test)]
-pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
-    warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
-}
-
-fn warm_rows_with(slots: usize, extra: Option<usize>, f: impl Fn(usize) -> usize) -> Vec<usize> {
-    let mut rows = vec![1];
-    let mut push = |b| {
-        if !rows.contains(&b) {
-            rows.push(b);
-        }
-    };
-    let mut n = 2usize;
-    while n < slots {
-        push(f(n));
-        n = n.saturating_mul(2);
-    }
-    if slots > 1 {
-        push(f(slots));
-    }
-    if let Some(cap) = extra.filter(|&r| r > 1).map(&f) {
-        let mut r = 2usize;
-        while r <= cap {
-            let b = f(r);
-            push(b);
-            r = b.saturating_add(1);
-        }
-    }
-    rows
-}
-
-/// Propagates warm errors during offline checks, else warns.
-fn warm_bucket(
-    (checking, show): (bool, bool),
-    (phase, rows, context): (&str, usize, usize),
-    res: Result<(), tessera_engine::Error>,
-) -> Result<(), String> {
-    let Err(e) = res else {
-        return Ok(());
-    };
-    if checking {
-        return Err(format!(
-            "offline warm failed (phase={phase}, rows={rows}, context={context}): {e}"
-        ));
-    }
-    if show {
-        match phase {
-            "prefill" => eprintln!("warning: prefill warm failed: {e}"),
-            _ => eprintln!("warning: decode warm ({rows}) failed: {e}"),
-        }
-    }
-    Ok(())
-}
-
 /// Waits for every rank to finish loading, if ranked.
 pub(super) fn ready_ranks(o: &Options, engine: &mut Engine, p: &Progress) -> Result<(), String> {
     if o.ranks.alone() {
@@ -318,38 +262,6 @@ fn kv_agreed(
         note!(p, "kv store: ranks differ, kinds {kinds:?}: attaching none");
     }
     Ok(None)
-}
-
-/// Upper decode row count warmed for speculative and suffix verify.
-pub(crate) fn spec_warm_rows(
-    slots: usize,
-    draft_k: usize,
-    own: usize,
-    suffix_max: usize,
-    suffix_cap: usize,
-) -> usize {
-    let base = slots.saturating_mul(draft_k.saturating_add(1)).min(own);
-    let high = if suffix_max > 0 {
-        suffix_max.saturating_add(1).min(suffix_cap)
-    } else {
-        0
-    };
-    base.max(high)
-}
-
-/// Speculative decode warm cap accounting for `spec.suffix_max`.
-pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
-    let knob = engine.knob_reader();
-    let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-        knob("spec", "suffix_max").unwrap_or(15)
-    } else {
-        0
-    };
-    let suffix_cap = engine
-        .chunk(o.max_batch_rows)
-        .min(engine.context())
-        .min(256);
-    spec_warm_rows(o.slots, draft_k, own, suf_max, suffix_cap)
 }
 
 /// Reports lowering on rank 0 and warms plans.
@@ -464,13 +376,16 @@ impl Drop for WakeGuard {
     }
 }
 
+/// Optional runtime tuning and disk-backed recall hooks.
+pub(super) type ServeHooks = (Option<Arc<dyn Tune>>, Option<Arc<dyn Recall>>);
+
 /// Fills the slot, giving the job queue. Jobs tell `waker`.
 pub(super) fn seated(
     load: &Load,
     generate: Generate,
     score: bool,
     waker: Waker,
-    tune: Option<Arc<dyn Tune>>,
+    (tune, recall): ServeHooks,
 ) -> Feed<Job> {
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
@@ -509,6 +424,7 @@ pub(super) fn seated(
             .map(|_| queued.clone() as Arc<dyn Diarize>);
         m.score = score.then_some(queued as Arc<dyn Score>);
         m.tune = tune;
+        m.recall = recall;
     });
     feed
 }
@@ -521,6 +437,7 @@ struct Source<'a> {
     recipe: Recipe,
     settings: Settings,
     ple: Option<PleConfig>,
+    bounded: Option<BoundedKvConfig>,
 }
 
 impl Source<'_> {
@@ -537,10 +454,14 @@ impl Source<'_> {
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
+            o.ranks
+                .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
+        if !sizing && let Some(cfg) = self.bounded {
+            note_bounded(progress, &engine, cfg);
+        }
         if let Some(ple) = self.ple.clone() {
             let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             let _ = (!sizing).then(|| store.prewarm_direct());
@@ -555,7 +476,11 @@ impl Source<'_> {
                 .map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
-        let kv_on = engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?;
+        let kv_on = if self.bounded.is_some() {
+            false
+        } else {
+            engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?
+        };
         if lazy && o.ranks.follows() {
             self.weights
                 .load_engine(&mut engine, progress, count)
@@ -666,19 +591,6 @@ fn serve(
     Tuner::track(tuner, step())
 }
 
-/// Model overrides with vision path and embed-overlay fallback.
-pub(crate) fn config_with_vision(o: &Options, s: &Settings) -> tessera_bundle::Overrides {
-    let mut cfg = o.config.clone();
-    let v = o.given.get("--vision-path").and_then(|v| v.last());
-    let p = v.map(Into::into).or_else(|| s.vision_path.clone());
-    p.into_iter().for_each(|p| cfg.set_vision_path(p));
-    let hit = |c: tessera_bundle::OverlayConfig| tessera_bundle::overlays_touch_embed(&c.overlays);
-    if o.overlay_config().is_ok_and(hit) {
-        cfg.device_embed();
-    }
-    cfg
-}
-
 /// Opens a multimodal tower on rank 0 when present.
 fn open_tower<T, D>(
     o: &Options,
@@ -714,6 +626,8 @@ pub(crate) fn open_towers(
 /// Loads the generator, fills the slot, then steps jobs.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
+    let bounded = bounded_cfg(load)?;
+    let recall = open_recall(load, &settings)?;
     let guided = load.on("--guided");
     let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
     let rules = user_rules(&settings)?;
@@ -739,7 +653,16 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
-    let recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
+    let recipe = if bounded.is_some() {
+        let mut r = lowering(o, loaded.pins.clone());
+        r.kept = Recipe::default().kept;
+        if r.config.is_none() {
+            r.config = loaded.config.clone();
+        }
+        r
+    } else {
+        super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone())
+    };
     let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
     let weights = loaded.weights;
     let mut source = Source {
@@ -749,6 +672,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         recipe,
         settings: settings.clone(),
         ple: loaded.ple,
+        bounded,
     };
     let seat = load.seat();
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
@@ -786,7 +710,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
-    let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
+    let mut jobs = seated(
+        load,
+        generate,
+        scores,
+        Waker::Seat(seat.asker()),
+        (tune, recall),
+    );
     let mut parked = Parked::default();
     let (mut pending, ranked) = (lazy, !o.ranks.alone());
     loop {
@@ -895,4 +825,92 @@ fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
         (engine, source.recipe) = (opened, now);
     }
     Ok(())
+}
+
+/// Parses `--bounded-kv` and rejects incompatible serving flags.
+fn bounded_cfg(load: &Load) -> Result<Option<BoundedKvConfig>, String> {
+    let Some(spec) = load.given("--bounded-kv") else {
+        return Ok(None);
+    };
+    let Some(mut cfg) = parse_bounded_spec(spec)? else {
+        return Ok(None);
+    };
+    if !spec.contains(':') {
+        let chunk = load
+            .options
+            .max_batch_rows
+            .unwrap_or(tessera_engine::settings::FAST_MAX_ROWS);
+        cfg.slack = if chunk >= 1024 { 1024 } else { 512 };
+    }
+    if !load.options.ranks.alone() {
+        return Err("--bounded-kv currently supports single-rank serving".into());
+    }
+    if !load.options.kv_stores.is_empty() {
+        return Err("--bounded-kv cannot combine with --kv-store".into());
+    }
+    if load.on("--reuse-prefix") {
+        return Err("--bounded-kv cannot combine with --reuse-prefix".into());
+    }
+    if load.on("--tune") {
+        return Err("--bounded-kv cannot combine with --tune".into());
+    }
+    Ok(Some(cfg))
+}
+
+/// Logs active bounded-KV budget and global KV memory.
+fn note_bounded(progress: &Progress, engine: &Engine, cfg: BoundedKvConfig) {
+    let mib = engine.global_kv_bytes() as f64 / (1024.0 * 1024.0);
+    note!(
+        progress,
+        "bounded kv: {:?} c_max={} (S={} M={} W={} H={}, {:.1} MiB global)",
+        cfg.mode,
+        cfg.c_max(),
+        cfg.sinks,
+        cfg.merged,
+        cfg.window,
+        cfg.slack,
+        mib
+    );
+}
+
+/// Opens disk-backed episodic recall when `--recall-store` is set.
+fn open_recall(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Recall>>, String> {
+    let Some(dir) = load.given("--recall-store") else {
+        if load.given("--recall-embed").is_some() {
+            return Err("--recall-embed requires --recall-store".into());
+        }
+        if load.given("--recall-lru-mb").is_some() {
+            return Err("--recall-lru-mb requires --recall-store".into());
+        }
+        return Ok(None);
+    };
+    if load.options.ranks.follows() {
+        return Ok(None);
+    }
+    let mut cfg = RecallConfig::cold(std::path::PathBuf::from(dir));
+    cfg.lru_bytes = load.count("--recall-lru-mb", 0).saturating_mul(1 << 20);
+    cfg.embed_model = load.given("--recall-embed").map(std::path::PathBuf::from);
+    let rec = phase(&load.options.progress, "disk recall", |p| {
+        let embedder: Option<EmbedFn> = match &cfg.embed_model {
+            Some(dir) => {
+                let emb = Threaded::open(
+                    dir.clone(),
+                    settings.clone(),
+                    Overrides::default(),
+                    p.clone(),
+                )
+                .map_err(|e| format!("recall embedder {}: {e}", dir.display()))?;
+                Some(Box::new(move |text: &str| {
+                    let input = [EmbedInput::Text(text.to_string())];
+                    emb.embed_inputs(&input, EmbedOptions::default())
+                        .ok()?
+                        .vectors
+                        .pop()
+                }))
+            }
+            None => None,
+        };
+        DiskRecall::open(cfg, embedder, p)
+    })?;
+    Ok(Some(Arc::new(rec) as Arc<dyn Recall>))
 }

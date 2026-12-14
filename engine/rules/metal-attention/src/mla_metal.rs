@@ -438,7 +438,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
-    if !a.ragged || a.tree || k != v {
+    if !a.ragged || a.tree || a.slot_bias || k != v {
         return None;
     }
     let (&[rows, heads, width], &[_, most, kv_heads, kw]) =

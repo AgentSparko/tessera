@@ -559,7 +559,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         "heads={heads} not a multiple of kv_heads={kv_heads}"
     );
     let [slots, positions] = [node.args[3], node.args[4]];
-    if a.rel_bias {
+    if a.rel_bias || a.slot_bias {
         return None;
     }
     let sinks = match a.sinks_arg() {

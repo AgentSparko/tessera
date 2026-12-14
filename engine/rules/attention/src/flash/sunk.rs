@@ -685,8 +685,8 @@ fn sunk_needs(s: &Sizes) -> Needs {
 
 /// Checks the rows, head width, forms and kept layout.
 pub fn check_sunk(s: &Sizes, bk: u32) -> Result<(), String> {
-    if !s.ragged || s.from_list {
-        return Err("needs ragged rows over every key".into());
+    if !s.ragged || s.from_list || s.bias_stride.is_some() {
+        return Err("needs ragged rows over every key without slot_bias".into());
     }
     let (w, rows) = (s.width, s.lists() / s.heads);
     if !w.is_multiple_of(16) || w > CW as usize {
@@ -712,8 +712,8 @@ pub fn check_sunk(s: &Sizes, bk: u32) -> Result<(), String> {
 
 /// The kernel and reads of a site that `fits`.
 pub fn sited(tree: &Tree, at: T, fits: fn(&Sizes) -> bool) -> Option<(FlashSunk, [Read; 7])> {
-    let (sizes, [q, k, v, _, slots, positions, sinks, rel]) = listed::site(tree, at)?;
-    if !fits(&sizes) {
+    let (sizes, [q, k, v, _, slots, positions, sinks, rel, _]) = listed::site(tree, at)?;
+    if sizes.bias_stride.is_some() || !fits(&sizes) {
         return None;
     }
     let rows = sizes.lists() / sizes.heads;

@@ -256,6 +256,7 @@ impl<'a> Load<'a> {
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,
+            recall: None,
         };
         with(&mut model);
         let _ = self.slot.set(model);
@@ -381,8 +382,6 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 }
 
 pub(crate) use generate::lowering;
-#[cfg(test)]
-pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
 
 /// Refuses `--script` unless `entry` owns that flag.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
@@ -417,4 +416,127 @@ pub(super) fn repack_target(
     );
     tessera_bundle::prepare_bundle(bundle, cfg.overlays, wd, hd, &parts, r.moe())
         .map_err(|e| e.to_string())
+}
+
+/// Distinct prefill row buckets to warm at boot, largest first.
+pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
+    if chunk <= 1 {
+        return Vec::new();
+    }
+    let mut rows = vec![chunk];
+    for r in [1024, 512, 256, 128, 64, 48, 32] {
+        if r < chunk && !rows.contains(&r) {
+            rows.push(r);
+        }
+    }
+    rows
+}
+
+/// Distinct decode row buckets to warm at boot.
+#[cfg(test)]
+pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
+    warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
+}
+
+pub(super) fn warm_rows_with(
+    slots: usize,
+    extra: Option<usize>,
+    f: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    let mut rows = vec![1];
+    let mut push = |b| {
+        if !rows.contains(&b) {
+            rows.push(b);
+        }
+    };
+    let mut n = 2usize;
+    while n < slots {
+        push(f(n));
+        n = n.saturating_mul(2);
+    }
+    if slots > 1 {
+        push(f(slots));
+    }
+    if let Some(cap) = extra.filter(|&r| r > 1).map(&f) {
+        let mut r = 2usize;
+        while r <= cap {
+            let b = f(r);
+            push(b);
+            r = b.saturating_add(1);
+        }
+    }
+    rows
+}
+
+/// Propagates warm errors during offline checks, else warns.
+pub(super) fn warm_bucket(
+    (checking, show): (bool, bool),
+    (phase, rows, context): (&str, usize, usize),
+    res: Result<(), tessera_engine::Error>,
+) -> Result<(), String> {
+    let Err(e) = res else {
+        return Ok(());
+    };
+    if checking {
+        return Err(format!(
+            "offline warm failed (phase={phase}, rows={rows}, context={context}): {e}"
+        ));
+    }
+    if show {
+        match phase {
+            "prefill" => eprintln!("warning: prefill warm failed: {e}"),
+            _ => eprintln!("warning: decode warm ({rows}) failed: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Upper decode row count warmed for speculative and suffix verify.
+pub(crate) fn spec_warm_rows(
+    slots: usize,
+    draft_k: usize,
+    own: usize,
+    suffix_max: usize,
+    suffix_cap: usize,
+) -> usize {
+    let base = slots.saturating_mul(draft_k.saturating_add(1)).min(own);
+    let high = if suffix_max > 0 {
+        suffix_max.saturating_add(1).min(suffix_cap)
+    } else {
+        0
+    };
+    base.max(high)
+}
+
+/// Speculative decode warm cap accounting for `spec.suffix_max`.
+pub(super) fn warm_spec_cap(
+    o: &Options,
+    engine: &tessera_engine::Engine,
+    draft_k: usize,
+    own: usize,
+) -> usize {
+    let knob = engine.knob_reader();
+    let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+        knob("spec", "suffix_max").unwrap_or(15)
+    } else {
+        0
+    };
+    let suffix_cap = engine
+        .chunk(o.max_batch_rows)
+        .min(engine.context())
+        .min(256);
+    spec_warm_rows(o.slots, draft_k, own, suf_max, suffix_cap)
+}
+
+/// Model overrides with vision path and embed-overlay fallback.
+pub(crate) fn config_with_vision(o: &Options, s: &Settings) -> tessera_bundle::Overrides {
+    let mut cfg = o.config.clone();
+    let v = o.given.get("--vision-path").and_then(|v| v.last());
+    let p = v.map(Into::into).or_else(|| s.vision_path.clone());
+    p.into_iter().for_each(|p| cfg.set_vision_path(p));
+    let hit = |c: tessera_bundle::OverlayConfig| tessera_bundle::overlays_touch_embed(&c.overlays);
+    if o.overlay_config().is_ok_and(hit) {
+        cfg.device_embed();
+    }
+    cfg
 }

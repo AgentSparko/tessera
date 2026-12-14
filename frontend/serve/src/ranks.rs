@@ -446,6 +446,24 @@ impl Ranks {
         };
         opened.map_err(|e| e.to_string())
     }
+
+    /// Opens an engine, applying bounded KV on single-rank serving.
+    pub(crate) fn open_bounded(
+        &self,
+        links: Option<Links>,
+        graph: Graph,
+        context: usize,
+        at: (&Recipe, &Settings),
+        bounded: Option<tessera_engine::BoundedKvConfig>,
+    ) -> Result<Engine, String> {
+        let Some(cfg) = bounded else {
+            return self.open(links, graph, context, at);
+        };
+        if links.is_some() {
+            return Err("--bounded-kv currently supports single-rank serving".into());
+        }
+        Engine::open_bounded(graph, context, at.0, at.1, cfg).map_err(|e| e.to_string())
+    }
 }
 
 /// Releases a held mentat claim when peer join returns.

@@ -219,13 +219,14 @@ impl Engine {
         active: &Plan,
         (old_own, old_split): (usize, usize),
     ) -> Result<Option<Planned>, Error> {
-        let (sizes, _) = launch_of(
+        let (mut sizes, _) = launch_of(
             &FIRST,
             &[0],
             self.slots,
             self.context,
             self.row_bucket_ctx(),
         );
+        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let next_device = self.device.clone().with(settled);
         let (new_own, new_split) = next_device.knobs.rank_thresholds();
         let owned_attn = self.used_attn || !self.runner.base().extra_weights.is_empty();
