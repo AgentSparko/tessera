@@ -27,11 +27,11 @@ static void fiber_loop(void) {
     for (;;) {
         g_st[g_cur] = ST_PARK;
         g_parked++;
-        swapcontext(&g_ctx[g_cur], &g_sched);
+        fiber_yield();
         fiber_body();
         g_st[g_cur] = ST_DONE;
         g_fired++;
-        swapcontext(&g_ctx[g_cur], &g_sched);
+        fiber_yield();
     }
 }
 
@@ -70,8 +70,7 @@ static void drain(uint nsg, uint threads, const uint *count, uint gid, uint pair
             uint t = q_pop();
             if (g_st[t] != ST_RUN) continue;
             progressed = 1;
-            g_cur = t;
-            swapcontext(&g_sched, &g_ctx[t]);
+            fiber_enter(t);
             progressed |= awake(nsg, threads, count);
         }
         progressed |= awake(nsg, threads, count);
@@ -106,11 +105,7 @@ static void run_range(uint groups, uint lo, uint hi, uint threads) {
         g_parked = 0u;
         for (uint t = 0u; t < threads; t++) {
             g_st[t] = ST_RUN;
-            getcontext(&g_ctx[t]);
-            g_ctx[t].uc_stack.ss_sp = g_stack[t];
-            g_ctx[t].uc_stack.ss_size = FIBER_STACK;
-            g_ctx[t].uc_link = NULL;
-            makecontext(&g_ctx[t], fiber_loop, 0);
+            fiber_make(t, fiber_loop);
             q_push(t);
         }
         drain(nsg, threads, &g_parked, 0u, 0u);

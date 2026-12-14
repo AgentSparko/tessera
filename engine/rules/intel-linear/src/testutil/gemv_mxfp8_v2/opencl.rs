@@ -6,6 +6,7 @@ pub(crate) const FIBER_SHIM: &str = r#"#define _XOPEN_SOURCE 700
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <string.h>
 #include <ucontext.h>
 
@@ -41,7 +42,6 @@ typedef half half4 __attribute__((ext_vector_type(4)));
 
 enum { ST_RUN = 0, ST_WG = 1, ST_SG = 2, ST_DONE = 3, ST_PARK = 4 };
 
-static ucontext_t g_sched;
 static ucontext_t g_ctx[MAX_THREADS];
 static unsigned char g_stack[MAX_THREADS][FIBER_STACK];
 static int g_st[MAX_THREADS];
@@ -54,6 +54,36 @@ static uint g_sg_wait[MAX_SG];
 static uint g_sg_u32[MAX_SG][16];
 static float g_sg_f32[MAX_SG][16];
 
+/* Switches use _setjmp and _longjmp: swapcontext makes a signal-mask
+   syscall on each switch. ucontext only starts a new fiber. */
+static jmp_buf g_sched_jb;
+static jmp_buf g_jb[MAX_THREADS];
+static int g_fresh[MAX_THREADS];
+
+static void fiber_make(uint t, void (*fn)(void)) {
+    getcontext(&g_ctx[t]);
+    g_ctx[t].uc_stack.ss_sp = g_stack[t];
+    g_ctx[t].uc_stack.ss_size = FIBER_STACK;
+    g_ctx[t].uc_link = NULL;
+    makecontext(&g_ctx[t], fn, 0);
+    g_fresh[t] = 1;
+}
+
+/* Run fiber `t` until it yields or finishes. */
+static void fiber_enter(uint t) {
+    g_cur = t;
+    if (_setjmp(g_sched_jb)) return;
+    if (g_fresh[t]) {
+        g_fresh[t] = 0;
+        setcontext(&g_ctx[t]);
+    }
+    _longjmp(g_jb[t], 1);
+}
+
+static void fiber_yield(void) {
+    if (!_setjmp(g_jb[g_cur])) _longjmp(g_sched_jb, 1);
+}
+
 static uint get_group_id(uint d) {
     return d == 0u ? g_wg_gid : (d == 1u ? g_wg_pair : 0u);
 }
@@ -65,14 +95,14 @@ static void barrier(int flags) {
     (void)flags;
     g_st[g_cur] = ST_WG;
     g_wg_wait++;
-    swapcontext(&g_ctx[g_cur], &g_sched);
+    fiber_yield();
 }
 
 static void sg_sync(void) {
     uint sg = g_cur >> 4u;
     g_st[g_cur] = ST_SG;
     g_sg_wait[sg]++;
-    swapcontext(&g_ctx[g_cur], &g_sched);
+    fiber_yield();
 }
 
 /* True when one lane waits at the sync and none is still running. */
@@ -207,7 +237,7 @@ static void fiber_entry(void) {
         INTEL_GEMV_ENTRY((A_PTR)g_x, g_w, (OC_PTR)g_other, g_bias, (O_PTR)g_out, g_m, g_n, g_k, g_mode);
     }
     g_st[g_cur] = ST_DONE;
-    setcontext(&g_sched);
+    _longjmp(g_sched_jb, 1);
 }
 
 static void run_grid(uint groups, uint threads) {
@@ -218,17 +248,13 @@ static void run_grid(uint groups, uint threads) {
         for (uint s = 0u; s < nsg; s++) g_sg_wait[s] = 0u;
         for (uint t = 0u; t < threads; t++) {
             g_st[t] = ST_RUN;
-            getcontext(&g_ctx[t]);
-            g_ctx[t].uc_stack.ss_sp = g_stack[t];
-            g_ctx[t].uc_stack.ss_size = FIBER_STACK;
-            g_ctx[t].uc_link = NULL;
-            makecontext(&g_ctx[t], fiber_entry, 0);
+            fiber_make(t, fiber_entry);
         }
         for (;;) {
             int progressed = 0; uint done = 0u;
             for (uint t = 0u; t < threads; t++) {
                 if (g_st[t] == ST_DONE) { done++; continue; }
-                if (g_st[t] == ST_RUN) { g_cur = t; progressed = 1; swapcontext(&g_sched, &g_ctx[t]); }
+                if (g_st[t] == ST_RUN) { progressed = 1; fiber_enter(t); }
             }
             if (done == threads) break;
             for (uint s = 0u; s < nsg; s++) if (g_sg_wait[s] == 16u) {
