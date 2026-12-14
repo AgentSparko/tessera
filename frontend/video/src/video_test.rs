@@ -1,12 +1,19 @@
 use crate::http::answer;
+use crate::pipeline::clip_for;
 use tessera_http::{Body, Request};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateVideo, Image, Video, VideoRequest};
+use tessera_tasks::api::{GenerateVideo, Image, Refused, Video, VideoRequest};
 
 /// A frame a second asked, at the asked width.
 struct Clip;
 impl GenerateVideo for Clip {
     fn generate(&self, r: &VideoRequest) -> Result<Video, Error> {
+        if r.prompt.is_empty() {
+            return Err(Refused("the prompt has no tokens".into(), "prompt").into());
+        }
+        if r.prompt == "boom" {
+            return Err("device fault".into());
+        }
         let frame = Image {
             width: 1,
             height: 1,
@@ -90,9 +97,21 @@ fn route_refusals() {
         (r#"{"prompt": "x", "steps": 1}"#, 400),
         (r#"{"prompt": "x", "steps": 9999}"#, 400),
         (r#"{"prompt": "x", "size": "wide"}"#, 400),
+        (r#"{"prompt": "x", "size": "0x0"}"#, 400),
+        (r#"{"prompt": "x", "size": "NaNx720"}"#, 400),
+        (r#"{"prompt": ""}"#, 400),
+        (r#"{"prompt": "boom"}"#, 500),
         (r#"{"prompt": "x", "model": "other"}"#, 404),
     ] {
-        assert_eq!(post(Some(&Clip), body).0, status, "{body}");
+        let (got, bytes) = post(Some(&Clip), body);
+        assert_eq!(got, status, "{body}");
+        if status == 500 {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains("InternalServerError"), "{text}");
+        }
     }
     assert_eq!(post(None, r#"{"prompt": "x"}"#).0, 400);
+    let max = clip_for(15.0, [5.0, 15.0], [17, 5], [768, 1344], 16).unwrap();
+    assert!(max.frames as f64 / 24.0 <= 15.0 && max.frames % 17 == 5);
+    assert!(clip_for(2.0, [5.0, 15.0], [17, 5], [768, 1344], 16).is_err());
 }

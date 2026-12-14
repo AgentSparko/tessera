@@ -4,7 +4,7 @@ use crate::archive::{tar, wav};
 use serde::Deserialize;
 use serde_json::json;
 use tessera_http::{Body, Request, Response};
-use tessera_tasks::api::{GenerateVideo, Model, VideoRequest, fresh};
+use tessera_tasks::api::{GenerateVideo, Model, Refused, VideoRequest, fresh};
 use tessera_tasks::png;
 
 /// The most seconds and steps a request may ask for.
@@ -24,10 +24,10 @@ struct Asked {
 }
 
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
-    let kind = if status == 404 {
-        "NotFoundError"
-    } else {
-        "BadRequestError"
+    let kind = match status {
+        404 => "NotFoundError",
+        500.. => "InternalServerError",
+        _ => "BadRequestError",
     };
     let error = json!({"message": message.into(), "type": kind, "param": param, "code": status});
     Response::json(status, &json!({ "error": error }))
@@ -36,7 +36,8 @@ fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Respons
 /// The width and height `size` names.
 fn aspect(size: &str) -> Option<[f64; 2]> {
     let (w, h) = size.split_once('x')?;
-    Some([w.parse().ok()?, h.parse().ok()?])
+    let (w, h): (f64, f64) = (w.parse().ok()?, h.parse().ok()?);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w, h])
 }
 
 /// `/v1/videos` over the model's clips.
@@ -94,7 +95,10 @@ pub(crate) fn answer(name: &str, make: Option<&dyn GenerateVideo>, req: &Request
     };
     let video = match make.generate(&request) {
         Ok(video) => video,
-        Err(e) => return fail(500, e.to_string(), None),
+        Err(e) => match e.downcast_ref::<Refused>() {
+            Some(why) => return fail(400, why.0.clone(), Some(why.1)),
+            None => return fail(500, e.to_string(), None),
+        },
     };
     let info = json!({"fps": video.fps, "frames": video.frames.len(), "sample_rate": video.rate});
     let mut files = vec![("clip.json".to_string(), info.to_string().into_bytes())];

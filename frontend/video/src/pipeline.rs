@@ -9,7 +9,7 @@ use tessera_engine::minimax_h3::plan::{self, Clip, FPS};
 use tessera_engine::minimax_h3::{self as h3, Config, vae};
 use tessera_engine::progress::Progress;
 use tessera_engine::{Graph, Model, Pins, Recipe, Settings, Tensor, Weight};
-use tessera_tasks::api::{GenerateVideo, Image, Tokens, Video, VideoRequest};
+use tessera_tasks::api::{GenerateVideo, Image, Refused, Tokens, Video, VideoRequest};
 use tessera_tasks::klein::noise;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
@@ -93,6 +93,39 @@ fn runner(
     Ok(model)
 }
 
+/// A clip matching `asked` seconds within `[least, most]`.
+pub(crate) fn clip_for(
+    asked: f64,
+    [least, most]: [f64; 2],
+    [per, keep]: [usize; 2],
+    canvas: [usize; 2],
+    ratio: usize,
+) -> Result<Clip, Refused> {
+    if !(least..=most).contains(&asked) {
+        return Err(Refused(
+            format!("clips run {least} to {most} seconds, not {asked}"),
+            "seconds",
+        ));
+    }
+    let frames = (asked * FPS).ceil() as usize;
+    let mut clip = Clip::new(frames, [per, keep], canvas, ratio);
+    if clip.frames as f64 / FPS > most {
+        // Step back one latent stride so `most` seconds stays valid.
+        let down = clip.frames.saturating_sub(per);
+        if down >= keep && down as f64 / FPS >= least {
+            clip = Clip::new(down, [per, keep], canvas, ratio);
+        }
+    }
+    let seconds = clip.frames as f64 / FPS;
+    if seconds > most {
+        return Err(Refused(
+            format!("{asked} seconds round up to {seconds:.1}, past {most}"),
+            "seconds",
+        ));
+    }
+    Ok(clip)
+}
+
 impl Pipeline {
     /// The repository in `dir`.
     fn open(
@@ -109,8 +142,7 @@ impl Pipeline {
             std: k.need(&["latents_std"]),
             rate: k.need(&["sampling_rate"]),
         })?;
-        progress.note("minimax-h3 ready");
-        Ok(Self {
+        let pipeline = Self {
             dir,
             settings,
             config,
@@ -118,7 +150,76 @@ impl Pipeline {
             tokenizer,
             vae,
             sound,
-        })
+        };
+        if tessera_engine::sizer::counting() {
+            pipeline.probe_size()?;
+        }
+        progress.note("minimax-h3 ready");
+        Ok(pipeline)
+    }
+
+    /// Probes each sequential stage so `tesserax size` counts weights.
+    fn probe_size(&self) -> Result<(), Error> {
+        let patch = self.patch_size()?;
+        let multiple = (self.vae.ratio[0] * patch[2]) as u64;
+        let canvas = plan::canvas(ASPECT, multiple, self.knobs.canvas[0], self.knobs.canvas[1])
+            .map_err(|e| Error::from(Refused(e, "size")))?
+            .map(|v| v as usize);
+        let clip = Clip::new(FRAMES, self.vae.per(), canvas, self.vae.ratio[0]);
+        let dirs = [self.dir.join("text_encoder"), self.dir.join("tokenizer")];
+        let te_cfg = self.config.under("text_encoder");
+        let t = tapped(
+            dirs.each_ref().map(|d| d.as_path()),
+            [1, 1],
+            &[self.knobs.layer],
+            &te_cfg,
+        )?;
+        let recipe = Recipe {
+            pins: t.pins,
+            ..Recipe::default()
+        };
+        drop(Model::open(t.graph, &recipe, &self.settings)?);
+
+        let rows = clip.video_rows(patch) as u64;
+        let audio_rows = (clip.audio * 2) as u64;
+        let tf = minimax_h3::transformer(&self.dir, [1, 1, rows, audio_rows], &self.config)?;
+        let recipe = Recipe {
+            pins: tf.pins,
+            ..Recipe::default()
+        };
+        drop(Model::open(tf.graph, &recipe, &self.settings)?);
+
+        let [_, h, w] = clip.latent;
+        let [per, chunk] = [self.vae.ratio[0], self.vae.chunk()];
+        let tile = self.vae.tile[0].map(|side| side / per);
+        let bound = 2 * chunk * tile[0].min(h) * tile[1].min(w);
+        let vae_graph = minimax_h3_vae::graph(&self.dir, [1, bound as u64], &self.config)?;
+        let (_, vae_pins) = minimax_h3_vae::weights(&self.dir, &vae_graph)?;
+        let recipe = Recipe {
+            pins: vae_pins,
+            ..Recipe::default()
+        };
+        drop(Model::open(vae_graph, &recipe, &self.settings)?);
+
+        let audio_graph = minimax_h3_audio::graph(&self.dir, [2, clip.audio as u64], &self.config)?;
+        let (_, audio_pins) = minimax_h3_audio::weights(&self.dir, &audio_graph)?;
+        let recipe = Recipe {
+            pins: audio_pins,
+            ..Recipe::default()
+        };
+        drop(Model::open(audio_graph, &recipe, &self.settings)?);
+        Ok(())
+    }
+
+    fn patch_size(&self) -> Result<[usize; 3], Error> {
+        let patch: Vec<usize> = read(&self.config, &self.dir, "transformer/config.json", |k| {
+            k.need(&["patch_size"])
+        })?;
+        let patch: [usize; 3] = patch.try_into().map_err(|_| "a 3-axis `patch_size`")?;
+        if patch[0] != 1 {
+            return Err("the transformer patches over one latent frame".into());
+        }
+        Ok(patch)
     }
 
     /// Rows of the conditioning layer for `ids`, `[ids.len(), width]`.
@@ -316,13 +417,7 @@ impl Pipeline {
 
     /// The clip `request` asks for.
     fn generate(&self, request: &VideoRequest) -> Result<Video, Error> {
-        let patch: Vec<usize> = read(&self.config, &self.dir, "transformer/config.json", |k| {
-            k.need(&["patch_size"])
-        })?;
-        let patch: [usize; 3] = patch.try_into().map_err(|_| "a 3-axis `patch_size`")?;
-        if patch[0] != 1 {
-            return Err("the transformer patches over one latent frame".into());
-        }
+        let patch = self.patch_size()?;
         let [per, keep] = self.vae.per();
         let multiple = (self.vae.ratio[0] * patch[2]) as u64;
         let [height, width] = plan::canvas(
@@ -330,22 +425,20 @@ impl Pipeline {
             multiple,
             self.knobs.canvas[0],
             self.knobs.canvas[1],
-        )?
+        )
+        .map_err(|e| Error::from(Refused(e, "size")))?
         .map(|v| v as usize);
-        let [least, most] = self.knobs.seconds;
         let asked = request.seconds.unwrap_or(FRAMES as f64 / FPS);
-        if !(least..=most).contains(&asked) {
-            return Err(format!("clips run {least} to {most} seconds, not {asked}").into());
-        }
-        let frames = (asked * FPS).ceil() as usize;
-        let clip = Clip::new(frames, [per, keep], [height, width], self.vae.ratio[0]);
-        let seconds = clip.frames as f64 / FPS;
-        if seconds > most {
-            return Err(format!("{asked} seconds round up to {seconds:.1}, past {most}").into());
-        }
+        let clip = clip_for(
+            asked,
+            self.knobs.seconds,
+            [per, keep],
+            [height, width],
+            self.vae.ratio[0],
+        )?;
         let ids = self.tokenizer.encode_special(&request.prompt)?;
         if ids.is_empty() {
-            return Err("the prompt has no tokens".into());
+            return Err(Refused("the prompt has no tokens".into(), "prompt").into());
         }
         let text = self.encode(&ids)?;
         let steps = request.steps.unwrap_or(self.knobs.steps);
