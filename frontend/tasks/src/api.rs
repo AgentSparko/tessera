@@ -503,6 +503,32 @@ pub trait GenerateImage: Send + Sync {
     -> Result<Vec<Image>, Error>;
 }
 
+/// A clip request.
+#[derive(Clone)]
+pub struct VideoRequest {
+    pub prompt: String,
+    pub seed: u32,
+    /// Seconds to make, else the model's own length.
+    pub seconds: Option<f64>,
+    /// Width and height of the picture's shape.
+    pub aspect: Option<[f64; 2]>,
+    /// Denoising steps, else the model's own.
+    pub steps: Option<usize>,
+}
+
+/// A clip: frames at `fps`, samples at `rate`.
+pub struct Video {
+    pub frames: Vec<Image>,
+    pub fps: u32,
+    pub audio: Vec<Vec<f32>>,
+    pub rate: u32,
+}
+
+/// Prompts to clips with sound. Calls can block.
+pub trait GenerateVideo: Send + Sync {
+    fn generate(&self, request: &VideoRequest) -> Result<Video, Error>;
+}
+
 mod audio;
 pub use audio::{
     AsrStream, DiarFrameChunk, DiarStream, Diarization, Diarize, DiarizeRequest, SpeakerSegment,
@@ -676,6 +702,7 @@ pub struct Model {
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
+    pub video: Option<Arc<dyn GenerateVideo>>,
     pub score: Option<Arc<dyn Score>>,
     pub decide: Option<Arc<dyn Decide>>,
     pub diarize: Option<Arc<dyn Diarize>>,

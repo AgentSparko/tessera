@@ -138,6 +138,7 @@ tessera-run-device = { path = "engine/plan/run-device" }
 tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-speech = { path = "frontend/speech" }
+tessera-video = { path = "frontend/video" }
 tessera-sim = { path = "engine/plan/sim" }
 tessera-speculate = { path = "engine/speculate" }
 tessera-speculate-cases = { path = "engine/speculate/cases" }

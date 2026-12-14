@@ -3580,6 +3580,7 @@ dependencies = [
  "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",
+ "tessera-video",
 ]
 
 [[package]]
@@ -3725,6 +3726,7 @@ dependencies = [
  "tessera-tasks",
  "tessera-testkit",
  "tessera-tokenize",
+ "tessera-video",
 ]
 
 [[package]]
@@ -3978,6 +3980,19 @@ dependencies = [
 [[package]]
 name = "tessera-turns"
 version = "0.1.0"
+
+[[package]]
+name = "tessera-video"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-tasks",
+ "tessera-tokenize",
+]
 
 [[package]]
 name = "tessera-wasm"

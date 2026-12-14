@@ -1,0 +1,24 @@
+# MiniMaxAI/MiniMax-H3: a prompt to a video with sound.
+name = "minimax-h3"
+about = "MiniMax-H3: video and stereo sound from a text prompt"
+
+[weights]
+hf = "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc"
+
+# The diffusers pipeline sets these in code, not in a config file.
+[config.pipeline]
+# The Qwen3-VL layer the transformer reads, as a hidden state.
+text_layer = 50
+steps = 50
+# Time shifts of the video and audio schedules.
+video_shift = 12.0
+audio_shift = 3.0
+# The short side aims at this many pixels, within a frame's most pixels.
+short_edge = 768
+max_pixels = 1032192
+# The shortest and longest clip.
+min_seconds = 5.0
+max_seconds = 15.0
+
+[serve]
+task = "video"

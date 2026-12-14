@@ -20,5 +20,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tessera-http = { workspace = true }
 tessera-realtime = { workspace = true }
 tessera-speech = { workspace = true }
+tessera-video = { workspace = true }
 scattered-collect = "0.22"
 tessera-tasks = { workspace = true }

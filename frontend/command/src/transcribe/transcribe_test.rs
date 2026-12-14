@@ -103,6 +103,7 @@ fn parses_and_runs() {
         generator: Some(stub.clone()),
         embed: None,
         image: None,
+        video: None,
         score: None,
         decide: None,
         diarize: Some(stub.clone()),

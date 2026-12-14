@@ -1,0 +1,16 @@
+[package]
+name = "tessera-video"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "MiniMax-H3 video and sound from a prompt, and its HTTP route"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tessera-bundle = { workspace = true }
+tessera-engine = { workspace = true }
+tessera-http = { workspace = true }
+tessera-tasks = { workspace = true }
+tessera-tokenize = { workspace = true }

@@ -1,6 +1,8 @@
 //! MiniMax-H3's joint video and audio transformer over one packed sequence.
 
 pub mod audio;
+pub mod decode;
+pub mod plan;
 pub mod vae;
 
 use serde_json::json;

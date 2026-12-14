@@ -227,6 +227,49 @@
    ]
   },
   {
+   "family": "minimax-h3",
+   "aliases": [
+    "minimax h3",
+    "minimax-h3",
+    "minimaxh3",
+    "MiniMaxAI/MiniMax-H3"
+   ],
+   "license": "other",
+   "gated": false,
+   "picks": [
+    {
+     "recipe": {
+      "name": "minimax-h3",
+      "about": "MiniMax-H3: video and stereo sound from a text prompt",
+      "weights": {
+       "hf": "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      },
+      "config": {
+       "pipeline": {
+        "text_layer": 50,
+        "steps": 50,
+        "video_shift": 12.0,
+        "audio_shift": 3.0,
+        "short_edge": 768,
+        "max_pixels": 1032192,
+        "min_seconds": 5.0,
+        "max_seconds": 15.0
+       }
+      },
+      "serve": {
+       "task": "video"
+      }
+     },
+     "needs": {
+      "bytes": 210296909532,
+      "arch": "minimax_h3",
+      "tesserax": ">=0.7.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "qwen3-0.6b",
    "aliases": [
     "qwen3 0.6b",

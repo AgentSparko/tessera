@@ -74,6 +74,7 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B@1498bcb](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/tree/1498bcb8aaebb230bae82c34b02ecc4087beebac) | FLUX.2 klein 9B: pictures from a text prompt |
 | `flux3-klein` | [black-forest-labs/flux-3-image-klein@3b767ff](https://huggingface.co/black-forest-labs/flux-3-image-klein/tree/3b767ff9b5261d71645e2ec49d87d298d955238d) | FLUX.3 klein: pictures from a text prompt |
 | `gemma-4-e4b` | [kindlingai/gemma-4-e4b-exlr8@0f1e200](https://huggingface.co/kindlingai/gemma-4-e4b-exlr8/tree/0f1e200dba737d3f2162950ab04614ebce2ab501) | Google Gemma 4 E4B: chat, questions and short writing tasks |
+| `minimax-h3` | [MiniMaxAI/MiniMax-H3@1225329](https://huggingface.co/MiniMaxAI/MiniMax-H3/tree/12253298adb81e36757eabebb81d2ba1c0cc70cc) | MiniMax-H3: video and stereo sound from a text prompt |
 | `qwen3-0.6b` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B: a small, fast chat model |
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |
 | `examples/recipes/flux2-klein-script` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt, with a step script |
@@ -280,6 +281,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/tasks">tasks/</a></td><td>tessera-tasks</td><td>Text in, answers out: generation and tagging over a loaded model</td></tr>
 <tr><td>&emsp;<a href="frontend/tern">tern/</a></td><td>tessera-tern</td><td>Tern views for the tesserax command</td></tr>
 <tr><td>&emsp;<a href="frontend/tokenize">tokenize/</a></td><td>tessera-tokenize</td><td>Text to tokens: Hugging Face vocabularies and spaCy's rules</td></tr>
+<tr><td>&emsp;<a href="frontend/video">video/</a></td><td>tessera-video</td><td>MiniMax-H3 video and sound from a prompt, and its HTTP route</td></tr>
 <tr><td>&emsp;<a href="frontend/ws">ws/</a></td><td>tessera-ws</td><td>Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport</td></tr>
 <tr><td colspan="3"><a href="tools"><b>tools/</b></a></td></tr>
 <tr><td>&emsp;<a href="tools/calibrate">calibrate/</a></td><td>tessera-calibrate</td><td>Times kernels on this machine and stores what they cost</td></tr>

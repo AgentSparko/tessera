@@ -1,5 +1,7 @@
 //! MiniMax-H3 joint video and audio transformer.
 
+mod decode_test;
+mod plan_test;
 mod reference_test;
 
 use tessera_engine::keys::{Keys, Offered};

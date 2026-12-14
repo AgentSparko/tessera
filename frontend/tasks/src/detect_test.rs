@@ -70,6 +70,7 @@ fn mock_model(with_detect: bool) -> Model {
         generator: None,
         embed: None,
         image: None,
+        video: None,
         score: None,
         decide: None,
         diarize: None,

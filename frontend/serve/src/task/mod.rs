@@ -20,6 +20,7 @@ pub(crate) mod speech;
 pub(crate) mod sprite;
 pub(crate) mod transcribe;
 pub(crate) mod tune;
+pub(crate) mod video;
 
 #[cfg(test)]
 mod draft_test;
@@ -245,6 +246,7 @@ impl<'a> Load<'a> {
             generator: None,
             embed: None,
             image: None,
+            video: None,
             score: None,
             decide: None,
             diarize: None,

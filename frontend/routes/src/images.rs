@@ -38,7 +38,12 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
 }
 
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
+crate::endpoint!("POST", "/v1/videos", "tessera:video_requests_total", "Requests to /v1/videos." => |ctx| video(ctx.slot, ctx.request));
 crate::endpoint!("POST", "/v1/detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
+
+fn video(slot: &Slot, req: &crate::http::Request) -> Response {
+    crate::with_model(slot, |m| Ok(tessera_video::route(m, req))).unwrap_or_else(Into::into)
+}
 
 fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
     crate::with_model(slot, |m| {
