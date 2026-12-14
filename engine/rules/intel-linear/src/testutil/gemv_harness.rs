@@ -9,13 +9,13 @@ use tessera_device::epilogue::{
 };
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, Graph};
+use tessera_graph::{Act, DType, Dim, Graph};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pick, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_lower::{Compute, Device, Pick, Pins, Plan, Settings, Shape, Source, lower};
 use tessera_testkit::graphs::{linear, linear_then, with_bf16_x};
 
-use super::b70_platform;
 use super::mm_harness::check_ze_limits;
+use super::{b70_platform, intel_gpu};
 
 fn gemv_step(
     plat: &tessera_gpukit::platform::Platform,
@@ -600,5 +600,123 @@ pub fn parity() {
             let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(cos >= 0.9999, "{fname} {m}x{n}x{k} cos={cos}");
         }
+    }
+}
+
+/// bf16 bits, round-to-nearest-even.
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    ((b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1)) >> 16) as u16
+}
+
+/// A bf16 tensor and the f32 values it holds exactly.
+fn bf16_tensor(shape: Vec<usize>, vals: &[f32]) -> (tessera_interp::Tensor, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(vals.len() * 2);
+    let mut q = Vec::with_capacity(vals.len());
+    for &v in vals {
+        let h = f32_to_bf16_bits(v);
+        bytes.extend_from_slice(&h.to_le_bytes());
+        q.push(f32::from_bits(u32::from(h) << 16));
+    }
+    (
+        tessera_interp::Tensor::from_bytes(shape, DType::Bf16, &bytes),
+        q,
+    )
+}
+
+/// Multi-row V2 runs match the single-row run exactly.
+pub fn mxfp8_v2_gpu_parity() {
+    // Block scales decode against an f64 reference.
+    let (settings, plat) = intel_gpu();
+    let form = named("mxfp8").expect("mxfp8");
+    let dev = Device::default()
+        .on(plat)
+        .pinned(Pins::all(form).activations(named("bf16").expect("bf16")))
+        .with_compute(Compute::Bf16);
+    let (n, k, m_max) = (2048usize, 4096usize, 16usize);
+    let ng = k / 32;
+    let mut packed = vec![0u8; n * ng * 33];
+    for c in 0..n {
+        for g in 0..ng {
+            let off = (c * ng + g) * 33;
+            packed[off] = 124 + ((c + g) % 5) as u8;
+            for j in 0..32 {
+                packed[off + 1 + j] = ((c * 31 + g * 17 + j * 13) & 0xfe) as u8;
+            }
+            if g == 0 {
+                packed[off + 1] = 0x01;
+                packed[off + 2] = 0x07;
+                packed[off + 3] = 0x81;
+                packed[off + 4] = 0x87;
+                packed[off + 5] = 0x7f;
+                packed[off + 6] = 0xff;
+            }
+        }
+    }
+    let mut noise = tessera_testkit::Noise(0x51a7_33c9_1024_u64);
+    let x_vals: Vec<f32> = (0..m_max * k).map(|_| noise.draw() * 0.25).collect();
+    let (x16, _) = bf16_tensor(vec![m_max, k], &x_vals);
+    let (x1, x1_q) = bf16_tensor(vec![1, k], &x_vals[..k]);
+    assert_eq!(x16.dtype(), DType::Bf16);
+    assert_eq!(x1.dtype(), DType::Bf16);
+
+    let g = with_bf16_x(linear(&[Dim::bounded(Rows, 16)], k as u64, n as u64));
+    let plan1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+    let mut r1 = tessera_run::open(plan1, &settings).unwrap();
+    r1.load_packed(0, &packed).unwrap();
+    let out1 = r1
+        .run(&[x1.view()])
+        .unwrap()
+        .remove(0)
+        .floats()
+        .unwrap()
+        .to_vec();
+    for (c, &got) in out1.iter().enumerate() {
+        let mut acc = 0.0f64;
+        for blk in 0..ng {
+            let off = (c * ng + blk) * 33;
+            let sc = f64::from(f32::from_bits(u32::from(packed[off]) << 23));
+            let part: f64 = (0..32)
+                .map(|j| {
+                    let b = packed[off + 1 + j];
+                    let (e, m) = ((b >> 3) & 0xf, b & 7);
+                    let v = match (e, m) {
+                        (15, 7) => 0.0,
+                        (0, _) => f64::from(m) / 512.0,
+                        _ => (1.0 + f64::from(m) / 8.0) * 2.0f64.powi(i32::from(e) - 7),
+                    };
+                    (if (b & 0x80) != 0 { -v } else { v }) * f64::from(x1_q[blk * 32 + j])
+                })
+                .sum();
+            acc += sc * part;
+        }
+        let want = f32::from_bits(u32::from(f32_to_bf16_bits(acc as f32)) << 16);
+        assert!(
+            got.is_finite() && (got - want).abs() <= 0.02 * want.abs().max(1e-2),
+            "col {c}: got {got} want {want}"
+        );
+    }
+
+    for m in [2usize, 4, 9, 16] {
+        let (xm, _) = bf16_tensor(vec![m, k], &x_vals[..m * k]);
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let mut runner = tessera_run::open(plan, &settings).unwrap();
+        runner.load_packed(0, &packed).unwrap();
+        let out = runner
+            .run(&[xm.view()])
+            .unwrap()
+            .remove(0)
+            .floats()
+            .unwrap()
+            .to_vec();
+        let diffs = out[..n]
+            .iter()
+            .zip(&out1)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "m={m}: row 0 diverged from m=1 by {diffs} elements"
+        );
     }
 }

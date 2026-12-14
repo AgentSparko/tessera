@@ -296,7 +296,7 @@ pub fn mm_smem_bounds_hold() {
 }
 
 /// Digits of each `key: value` field in readelf output.
-fn ze_fields(text: &str, key: &str) -> Vec<u32> {
+pub(crate) fn ze_fields(text: &str, key: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(i) = text[at..].find(key) {

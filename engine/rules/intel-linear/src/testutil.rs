@@ -953,12 +953,18 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
 }
 
 mod gemv_harness;
+mod gemv_mxfp8_v2;
 mod mm_harness;
 mod mm_splitk_harness;
 mod qsa_keys_gpu;
 mod qsa_keys_harness;
 pub use gemv_harness::{
-    gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, narrow_bf16_checks, parity, xe2_gemv_dispatch,
+    gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,
+    parity, xe2_gemv_dispatch,
+};
+pub use gemv_mxfp8_v2::{
+    mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate, mxfp8_v2_kill_gate, mxfp8_v2_plan_gate,
+    mxfp8_v2_probe_gate,
 };
 pub use mm_harness::{
     bf16_floor_gap, dpas_hardware_parity, gemv_hardware_parity, gemv_narrow_coop_lowering,
