@@ -38,6 +38,14 @@ fn da_source(entry: &'static str) -> Source {
     }
 }
 
+fn da_entry(mode: u8) -> &'static str {
+    match mode {
+        0 => "tessera_ds41_da_dec512",
+        1 => "tessera_ds41_da_tc512",
+        _ => "tessera_ds41_da_gen",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_ds41_dual_attend",
@@ -47,15 +55,16 @@ fn da_source(entry: &'static str) -> Source {
     emits = da_emits,
     needs = da_needs(self),
     order = Order::PerConfig,
-    source = da_source("tessera_ds41_da"),
+    source = da_source(da_entry(self.mode)),
     launches = da_launches,
     load = da_load,
-    load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16))),
+    load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16))),
     unproven,
 )]
 struct Ds41DaStep {
     mode: u8,
     ragged: bool,
+    packed_ids: bool,
     has_dep: bool,
     swa_mode: u32,
     seqs: usize,
@@ -83,7 +92,11 @@ struct Ds41DaStep {
 }
 
 fn da_needs(k: &Ds41DaStep) -> Needs {
-    let smem = if k.mode == 1 { 26 * 1024 } else { 0 };
+    let smem = match k.mode {
+        0 => 17 * 1024,
+        1 => 22 * 1024,
+        _ => 64,
+    };
     Needs {
         fp16_tile: k.mode == 1,
         ..needs(Backend::Cuda, smem, THREADS)
@@ -157,7 +170,6 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
         step.out(),
         swa_pt,
         comp_pt,
-        Arg::count(k.mode as usize),
         Arg::value(&k.scale),
         Arg::count(k.seqs),
         Arg::size(k.total_rows),
@@ -176,6 +188,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
         Arg::count(comp_param),
         Arg::count(comp_pshift),
         Arg::count(usize::from(k.ragged)),
+        Arg::count(usize::from(k.packed_ids)),
         Arg::count(usize::from(k.q_bf16)),
         Arg::count(k.swa_fmt as usize),
         Arg::count(k.comp_fmt as usize),
@@ -442,9 +455,11 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(d) = dep {
         reads.push(d);
     }
+    let packed_ids = matches!(tree.node(ids).term, Term::Op(Op::SparseIndex(_)));
     let step = Ds41DaStep {
         mode,
         ragged: cfg.ragged,
+        packed_ids,
         has_dep: dep.is_some(),
         swa_mode,
         seqs,

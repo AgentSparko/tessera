@@ -54,4 +54,5 @@ mod attend;
 mod grouped_mx4;
 mod index;
 mod pool;
+mod rope_tail;
 mod stacked_mx8;

@@ -879,4 +879,54 @@ DSI_BATCH_ENTRY(
                  bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
 #endif
 
+#define DSI_SCORE_ENTRY(NAME, CALL)                                                                \
+    extern "C" __global__ __launch_bounds__(DS_IDX_SCORE_THREADS) void NAME(                       \
+        const void* q, const void* w, const void* k_buf, const u32* cand,                          \
+        const u32* slots, const u32* positions, float* scores, const u32* pt,                      \
+        u32 nm, u32 live_rows, u32 seqs, u32 live_ctx, u32 max_cols, u32 tile_cols,                \
+        u32 ih, u32 id, u32 ratio, u32 kd, u32 has_cand, u32 cand_stride, u32 cand_off,            \
+        u32 cand_len, u32 bs, u32 ragged, u32 ctx_param, u32 pshift,                               \
+        u32 q_fmt, u32 w_fmt, u32 k_fmt) {                                                         \
+        CALL;                                                                                      \
+    }
+
+DSI_SCORE_ENTRY(
+    tessera_ds41_idx_score_tc,
+    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
+                 0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
+                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
+                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+
+DSI_SCORE_ENTRY(
+    tessera_ds41_idx_score_gen,
+    dsi_score_gen(q, w, k_buf, cand, slots, positions, scores, pt,
+                  0u, nm, live_rows, seqs, live_ctx, max_cols,
+                  ih, id, ratio, kd, has_cand, cand_stride, cand_off,
+                  cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+DSI_SCORE_ENTRY(
+    tessera_ds41_idx_score_mx8,
+    dsi_score_mx8(q, w, k_buf, slots, positions, scores, pt,
+                  0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
+                  ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+#else
+DSI_SCORE_ENTRY(
+    tessera_ds41_idx_score_mx8,
+    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
+                 0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
+                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
+                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+#endif
+
+extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS) void tessera_ds41_idx_select(
+    const float* scores, const u32* cand, const u32* slots, const u32* positions, u32* out,
+    u32 nm, u32 live_rows, u32 seqs, u32 live_ctx, u32 max_cols,
+    u32 ratio, u32 topk, u32 ctopk, u32 has_cand, u32 cand_stride, u32 cand_off, u32 bs,
+    u32 ragged) {
+    dsi_select(scores, cand, slots, positions, out,
+               0u, nm, live_rows, seqs, live_ctx, max_cols,
+               ratio, topk, ctopk, has_cand, cand_stride, cand_off, bs, ragged);
+}
+
 #endif

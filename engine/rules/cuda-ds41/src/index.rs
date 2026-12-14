@@ -26,34 +26,34 @@ tessera_registry::knob_table! {
     mx8 = 1, knob 0..=1;
 }
 
-fn idx_source(mx8: bool) -> Source {
+fn idx_entry_source(entry: &'static str) -> Source {
     let text = ds41_idx_mod();
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
-        entry: if mx8 {
-            "tessera_ds41_idx_batch_mx8"
-        } else {
-            "tessera_ds41_idx_batch"
-        },
+        entry,
     }
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "fast_ds41_index",
-    sizes = [self.seqs, self.total_rows.most(), self.max_cols, self.ih],
-    work = self.total_rows.most() * self.max_cols * self.ih,
-    accepts = idx_accepts,
-    emits = idx_emits,
-    needs = idx_needs(self),
-    order = Order::PerConfig,
-    source = idx_source(self.mx8),
-    launches = idx_launches,
-    load = idx_load,
-    load_key = load_key(((self.seqs, self.total_rows, self.context, self.max_cols, self.batch, self.tile_cols, self.ih, self.id), (self.ratio, self.kd, self.topk, self.ctopk, self.cand_stride, self.cand_off, self.cand_len, self.bs), (self.ragged, self.has_cand, self.k_sparse, self.has_dep, self.tc, self.mx8, self.k_kept.name(), self.q_bf16, self.w_bf16, self.k_fmt))),
-    unproven,
-)]
-struct Ds41IdxStep {
+fn idx_source(mx8: bool) -> Source {
+    idx_entry_source(if mx8 {
+        "tessera_ds41_idx_batch_mx8"
+    } else {
+        "tessera_ds41_idx_batch"
+    })
+}
+
+fn score_source(tc: bool, mx8: bool) -> Source {
+    idx_entry_source(if mx8 {
+        "tessera_ds41_idx_score_mx8"
+    } else if tc {
+        "tessera_ds41_idx_score_tc"
+    } else {
+        "tessera_ds41_idx_score_gen"
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IdxCore {
     ragged: bool,
     has_cand: bool,
     has_dep: bool,
@@ -64,14 +64,11 @@ struct Ds41IdxStep {
     live_ctx: Extent,
     context: usize,
     max_cols: usize,
-    batch: usize,
     tile_cols: usize,
     ih: usize,
     id: usize,
     ratio: usize,
     kd: usize,
-    topk: usize,
-    ctopk: usize,
     cand_stride: usize,
     cand_off: usize,
     cand_len: usize,
@@ -83,31 +80,146 @@ struct Ds41IdxStep {
     k_fmt: u8,
 }
 
+impl IdxCore {
+    fn key(&self) -> impl std::hash::Hash + '_ {
+        (
+            (
+                self.seqs,
+                self.total_rows,
+                self.context,
+                self.max_cols,
+                self.tile_cols,
+                self.ih,
+                self.id,
+            ),
+            (
+                self.ratio,
+                self.kd,
+                self.cand_stride,
+                self.cand_off,
+                self.cand_len,
+                self.bs,
+            ),
+            (
+                self.ragged,
+                self.has_cand,
+                self.k_sparse,
+                self.has_dep,
+                self.tc,
+                self.mx8,
+                self.k_kept.name(),
+                self.q_bf16,
+                self.w_bf16,
+                self.k_fmt,
+            ),
+        )
+    }
+
+    fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+        let cand_i = 3;
+        let sl_i = 3 + usize::from(self.has_cand);
+        let dep_i = sl_i + 2 * usize::from(self.ragged);
+        if input == 0 {
+            io_match(self.q_bf16, form)
+        } else if input == 1 {
+            io_match(self.w_bf16, form)
+        } else if input == 2 {
+            fmt_code(form.name()) == Some(self.k_fmt)
+        } else if (self.has_cand && input == cand_i)
+            || (self.ragged && (input == sl_i || input == sl_i + 1))
+        {
+            form.name() == "u32"
+        } else if self.has_dep && input == dep_i {
+            plain_io(form)
+        } else {
+            false
+        }
+    }
+
+    fn common_args(&self, step: &Step) -> (Arg, Arg, Arg, Arg, usize, usize, usize) {
+        let cand_arg = if self.has_cand {
+            step.read(3)
+        } else {
+            step.out()
+        };
+        let sl_base = 3 + usize::from(self.has_cand);
+        let (sl_arg, pos_arg) = if self.ragged {
+            (step.read(sl_base), step.read(sl_base + 1))
+        } else {
+            (step.out(), step.out())
+        };
+        let table = if self.ragged {
+            step.kept_for(self.k_kept, !self.k_sparse)
+                .unwrap_or_else(|| step.out())
+        } else {
+            step.out()
+        };
+        let pshift = if self.ragged {
+            page_shift(self.k_kept)
+        } else {
+            0
+        };
+        let ctx_param = if self.ragged {
+            kept_stride(self.k_kept, self.context).map_or(self.context, |(s, _)| s)
+        } else {
+            self.context
+        };
+        let across = if self.tc {
+            self.max_cols.div_ceil(self.tile_cols).max(1)
+        } else {
+            self.max_cols.div_ceil(SCORE_THREADS).max(1)
+        };
+        (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across)
+    }
+
+    fn push_tail_args(&self, dst: &mut Vec<Arg>, ctx_param: usize, pshift: usize) {
+        dst.extend([
+            Arg::count(usize::from(self.has_cand)),
+            Arg::count(self.cand_stride),
+            Arg::count(self.cand_off),
+            Arg::count(self.cand_len),
+            Arg::count(self.bs),
+            Arg::count(usize::from(self.ragged)),
+            Arg::count(ctx_param),
+            Arg::count(pshift),
+            Arg::count(usize::from(self.q_bf16)),
+            Arg::count(usize::from(self.w_bf16)),
+            Arg::count(self.k_fmt as usize),
+        ]);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_ds41_index",
+    sizes = [self.c.seqs, self.c.total_rows.most(), self.c.max_cols, self.c.ih],
+    work = self.c.total_rows.most() * self.c.max_cols * self.c.ih,
+    accepts = idx_accepts,
+    emits = idx_emits,
+    needs = idx_needs(self),
+    order = Order::PerConfig,
+    source = idx_source(self.c.mx8),
+    launches = idx_launches,
+    load = idx_load,
+    load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk)),
+    unproven,
+)]
+struct Ds41IdxStep {
+    c: IdxCore,
+    batch: usize,
+    topk: usize,
+    ctopk: usize,
+}
+
 fn idx_needs(k: &Ds41IdxStep) -> Needs {
     Needs {
-        fp16_tile: k.tc,
+        fp16_tile: k.c.tc,
         ..needs(Backend::Cuda, 0, SEL_THREADS)
     }
 }
 
 fn idx_accepts(k: &Ds41IdxStep, input: usize, form: &dyn Stored) -> bool {
-    let cand_i = 3;
-    let sl_i = 3 + usize::from(k.has_cand);
-    let dep_i = sl_i + 2 * usize::from(k.ragged);
-    if input == 0 {
-        io_match(k.q_bf16, form)
-    } else if input == 1 {
-        io_match(k.w_bf16, form)
-    } else if input == 2 {
-        fmt_code(form.name()) == Some(k.k_fmt)
-    } else if (k.has_cand && input == cand_i) || (k.ragged && (input == sl_i || input == sl_i + 1))
-    {
-        form.name() == "u32"
-    } else if k.has_dep && input == dep_i {
-        plain_io(form)
-    } else {
-        false
-    }
+    k.c.accepts(input, form)
 }
 
 fn idx_emits(_: &Ds41IdxStep, form: &dyn Stored) -> bool {
@@ -115,37 +227,15 @@ fn idx_emits(_: &Ds41IdxStep, form: &dyn Stored) -> bool {
 }
 
 fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
-    let cand_arg = if k.has_cand { step.read(3) } else { step.out() };
-    let sl_base = 3 + usize::from(k.has_cand);
-    let (sl_arg, pos_arg) = if k.ragged {
-        (step.read(sl_base), step.read(sl_base + 1))
-    } else {
-        (step.out(), step.out())
-    };
-    let table = if k.ragged {
-        step.kept_for(k.k_kept, !k.k_sparse)
-            .unwrap_or_else(|| step.out())
-    } else {
-        step.out()
-    };
-    let pshift = if k.ragged { page_shift(k.k_kept) } else { 0 };
-    let ctx_param = if k.ragged {
-        kept_stride(k.k_kept, k.context).map_or(k.context, |(s, _)| s)
-    } else {
-        k.context
-    };
-    let rows = k.total_rows.most().max(1);
-    let score_mode = if k.tc { 0usize } else { 1usize };
-    let across = if k.tc {
-        k.max_cols.div_ceil(k.tile_cols).max(1)
-    } else {
-        k.max_cols.div_ceil(SCORE_THREADS).max(1)
-    };
+    let c = &k.c;
+    let (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across) = c.common_args(step);
+    let rows = c.total_rows.most().max(1);
+    let score_mode = if c.tc { 0usize } else { 1usize };
     let mut out = Vec::new();
     for m0 in (0..rows).step_by(k.batch) {
         let nm = (rows - m0).min(k.batch);
         let mk = |mode: usize| {
-            vec![
+            let mut args = vec![
                 step.read(0),
                 step.read(1),
                 step.read(2),
@@ -158,31 +248,22 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
                 Arg::count(mode),
                 Arg::count(m0),
                 Arg::count(nm),
-                Arg::size(k.total_rows),
-                Arg::count(k.seqs),
-                Arg::size(k.live_ctx),
-                Arg::count(k.max_cols),
-                Arg::count(k.tile_cols),
-                Arg::count(k.ih),
-                Arg::count(k.id),
-                Arg::count(k.ratio),
-                Arg::count(k.kd),
+                Arg::size(c.total_rows),
+                Arg::count(c.seqs),
+                Arg::size(c.live_ctx),
+                Arg::count(c.max_cols),
+                Arg::count(c.tile_cols),
+                Arg::count(c.ih),
+                Arg::count(c.id),
+                Arg::count(c.ratio),
+                Arg::count(c.kd),
                 Arg::count(k.topk),
                 Arg::count(k.ctopk),
-                Arg::count(usize::from(k.has_cand)),
-                Arg::count(k.cand_stride),
-                Arg::count(k.cand_off),
-                Arg::count(k.cand_len),
-                Arg::count(k.bs),
-                Arg::count(usize::from(k.ragged)),
-                Arg::count(ctx_param),
-                Arg::count(pshift),
-                Arg::count(usize::from(k.q_bf16)),
-                Arg::count(usize::from(k.w_bf16)),
-                Arg::count(k.k_fmt as usize),
-            ]
+            ];
+            c.push_tail_args(&mut args, ctx_param, pshift);
+            args
         };
-        let score_y = if k.mx8 { nm.div_ceil(4) } else { nm };
+        let score_y = if c.mx8 { nm.div_ceil(4) } else { nm };
         out.push(Launch {
             args: mk(score_mode),
             shape: Shape::grid((across, score_y), SCORE_THREADS),
@@ -196,11 +277,191 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
 }
 
 fn idx_load(k: &Ds41IdxStep, _: usize) -> Option<Load> {
-    let bytes = (k.total_rows.most() * k.max_cols * k.id) as f64;
+    let c = &k.c;
+    let bytes = (c.total_rows.most() * c.max_cols * c.id) as f64;
+    Some(Load {
+        threads: c.total_rows.most().max(1) * SEL_THREADS,
+        group: SEL_THREADS,
+        trips: c.ih as f64,
+        trip: Ops::default(),
+        reads: vec![bytes],
+        written: (c.total_rows.most() * (k.topk + k.ctopk) * 4) as f64,
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_ds41_index",
+    sizes = [self.c.seqs, self.c.total_rows.most(), self.c.max_cols, self.c.ih],
+    work = self.c.total_rows.most() * self.c.max_cols * self.c.ih,
+    accepts = sc_accepts,
+    emits = sc_emits,
+    needs = sc_needs(self),
+    order = Order::PerConfig,
+    source = score_source(self.c.tc, self.c.mx8),
+    launches = sc_launches,
+    load = sc_load,
+    load_key = load_key(self.c.key()),
+    unproven,
+)]
+struct Ds41IdxScore {
+    c: IdxCore,
+}
+
+fn sc_needs(k: &Ds41IdxScore) -> Needs {
+    let smem = if k.c.mx8 {
+        9 * 1024
+    } else if k.c.tc {
+        18 * 1024
+    } else {
+        0
+    };
+    Needs {
+        fp16_tile: k.c.tc,
+        ..needs(Backend::Cuda, smem, SCORE_THREADS)
+    }
+}
+
+fn sc_accepts(k: &Ds41IdxScore, input: usize, form: &dyn Stored) -> bool {
+    k.c.accepts(input, form)
+}
+
+fn sc_emits(_: &Ds41IdxScore, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn sc_launches(k: &Ds41IdxScore, step: &Step) -> Vec<Launch> {
+    let c = &k.c;
+    let (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across) = c.common_args(step);
+    let rows = c.total_rows.most().max(1);
+    let score_y = if c.mx8 { rows.div_ceil(4) } else { rows };
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        cand_arg,
+        sl_arg,
+        pos_arg,
+        step.out(),
+        table,
+        Arg::count(rows),
+        Arg::size(c.total_rows),
+        Arg::count(c.seqs),
+        Arg::size(c.live_ctx),
+        Arg::count(c.max_cols),
+        Arg::count(c.tile_cols),
+        Arg::count(c.ih),
+        Arg::count(c.id),
+        Arg::count(c.ratio),
+        Arg::count(c.kd),
+    ];
+    c.push_tail_args(&mut args, ctx_param, pshift);
+    vec![Launch {
+        args,
+        shape: Shape::grid((across, score_y), SCORE_THREADS),
+    }]
+}
+
+fn sc_load(k: &Ds41IdxScore, _: usize) -> Option<Load> {
+    let c = &k.c;
+    let bytes = (c.total_rows.most() * c.max_cols * c.id) as f64;
+    Some(Load {
+        threads: c.total_rows.most().max(1) * SCORE_THREADS,
+        group: SCORE_THREADS,
+        trips: c.ih as f64,
+        trip: Ops::default(),
+        reads: vec![bytes],
+        written: (c.total_rows.most() * c.max_cols * 4) as f64,
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_ds41_index_select",
+    sizes = [self.seqs, self.total_rows.most(), self.max_cols, self.topk],
+    work = self.total_rows.most() * self.max_cols,
+    accepts = sel_accepts,
+    emits = sel_emits,
+    needs = needs(Backend::Cuda, 10 * 1024, SEL_THREADS),
+    order = Order::PerConfig,
+    source = idx_entry_source("tessera_ds41_idx_select"),
+    launches = sel_launches,
+    load = sel_load,
+    load_key = load_key((self.seqs, self.total_rows, self.max_cols, self.ratio, self.topk, self.ctopk, self.has_cand, self.cand_stride, self.cand_off, self.bs, self.ragged)),
+    unproven,
+)]
+struct Ds41IdxSelect {
+    ragged: bool,
+    has_cand: bool,
+    seqs: usize,
+    total_rows: Extent,
+    live_ctx: Extent,
+    max_cols: usize,
+    ratio: usize,
+    topk: usize,
+    ctopk: usize,
+    cand_stride: usize,
+    cand_off: usize,
+    bs: usize,
+}
+
+fn sel_accepts(k: &Ds41IdxSelect, input: usize, form: &dyn Stored) -> bool {
+    let n_u32 = usize::from(k.has_cand) + 2 * usize::from(k.ragged);
+    if input == 0 {
+        form.name() == "f32"
+    } else if input <= n_u32 {
+        form.name() == "u32"
+    } else {
+        false
+    }
+}
+
+fn sel_emits(_: &Ds41IdxSelect, form: &dyn Stored) -> bool {
+    form.name() == "u32"
+}
+
+fn sel_launches(k: &Ds41IdxSelect, step: &Step) -> Vec<Launch> {
+    let cand_arg = if k.has_cand { step.read(1) } else { step.out() };
+    let sl_base = 1 + usize::from(k.has_cand);
+    let (sl_arg, pos_arg) = if k.ragged {
+        (step.read(sl_base), step.read(sl_base + 1))
+    } else {
+        (step.out(), step.out())
+    };
+    let rows = k.total_rows.most().max(1);
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            cand_arg,
+            sl_arg,
+            pos_arg,
+            step.out(),
+            Arg::count(rows),
+            Arg::size(k.total_rows),
+            Arg::count(k.seqs),
+            Arg::size(k.live_ctx),
+            Arg::count(k.max_cols),
+            Arg::count(k.ratio),
+            Arg::count(k.topk),
+            Arg::count(k.ctopk),
+            Arg::count(usize::from(k.has_cand)),
+            Arg::count(k.cand_stride),
+            Arg::count(k.cand_off),
+            Arg::count(k.bs),
+            Arg::count(usize::from(k.ragged)),
+        ],
+        shape: Shape::grid((rows, 1), SEL_THREADS),
+    }]
+}
+
+fn sel_load(k: &Ds41IdxSelect, _: usize) -> Option<Load> {
+    let bytes = (k.total_rows.most() * k.max_cols * 4) as f64;
     Some(Load {
         threads: k.total_rows.most().max(1) * SEL_THREADS,
         group: SEL_THREADS,
-        trips: k.ih as f64,
+        trips: 4.0,
         trip: Ops::default(),
         reads: vec![bytes],
         written: (k.total_rows.most() * (k.topk + k.ctopk) * 4) as f64,
@@ -327,7 +588,9 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(d) = dep {
         reads.push(d);
     }
-    let step = Ds41IdxStep {
+    let sc_len = (batch * max_cols).max(1);
+    let out_len = total_rows.most() * cfg.out_len() as usize;
+    let core = IdxCore {
         ragged: cfg.ragged,
         has_cand: cfg.has_cand,
         has_dep: dep.is_some(),
@@ -338,14 +601,11 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         live_ctx,
         context,
         max_cols,
-        batch,
         tile_cols,
         ih,
         id,
         ratio,
         kd,
-        topk: cfg.topk as usize,
-        ctopk: cfg.cand_topk as usize,
         cand_stride,
         cand_off,
         cand_len,
@@ -356,8 +616,41 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         w_bf16,
         k_fmt,
     };
-    let sc_len = (batch * max_cols).max(1);
-    let out_len = total_rows.most() * cfg.out_len() as usize;
+    if batch >= rows {
+        let mut sel_reads = vec![Read::Draft(0)];
+        if cfg.has_cand {
+            sel_reads.push(Read::Node(node.args[3]));
+        }
+        if cfg.ragged {
+            let b = 3 + usize::from(cfg.has_cand);
+            sel_reads.push(Read::Node(node.args[b]));
+            sel_reads.push(Read::Node(node.args[b + 1]));
+        }
+        let select = Ds41IdxSelect {
+            ragged: cfg.ragged,
+            has_cand: cfg.has_cand,
+            seqs,
+            total_rows,
+            live_ctx,
+            max_cols,
+            ratio,
+            topk: cfg.topk as usize,
+            ctopk: cfg.cand_topk as usize,
+            cand_stride,
+            cand_off,
+            bs,
+        };
+        return Some(Ok(vec![
+            Draft::new(Ds41IdxScore { c: core }, reads, sc_len),
+            Draft::new(select, sel_reads, out_len),
+        ]));
+    }
+    let step = Ds41IdxStep {
+        c: core,
+        batch,
+        topk: cfg.topk as usize,
+        ctopk: cfg.cand_topk as usize,
+    };
     Some(Ok(vec![Draft::new(step, reads, out_len).scratch(sc_len)]))
 }
 

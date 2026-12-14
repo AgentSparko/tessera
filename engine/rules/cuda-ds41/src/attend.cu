@@ -21,7 +21,7 @@ struct DaArgs {
     void* out;
     float scale;
     u32 seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd;
-    u32 swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged;
+    u32 swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged, packed_ids;
     u32 q_fmt, swa_fmt, comp_fmt, out_fmt;
 };
 
@@ -154,7 +154,8 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
     u32 lo = (valid_row && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
     u32 n_swa = valid_row ? (p + 1u - lo) : 0u;
     u32 klen = valid_row ? ((p + 1u) / a.ratio) : 0u;
-    u32 total_k = valid_row ? (n_swa + a.topk) : 0u;
+    u32 eff_topk = (klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, klen) : a.topk);
+    u32 total_k = valid_row ? (n_swa + eff_topk) : 0u;
     u32 ks = 0u, ke = 0u;
     da_span(total_k, a.splits, sp, ks, ke);
     if (!valid_row || ks >= ke) {
@@ -206,18 +207,14 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
             u64 kbase = 0ull;
             u32 kfmt = 0u;
             bool ok = da_resolve_key(a, s, lo, n_swa, klen, id_base, idx, kptr, kbase, kfmt);
+            if (!ok) continue;
             float kv[8];
-            if (ok) {
-                da_ld8(kptr, kbase + u64(half) * 256ull + u64(lane) * 8ull, kfmt, kv);
-            } else {
-#pragma unroll
-                for (u32 i = 0u; i < 8u; i++) kv[i] = 0.0f;
-            }
+            da_ld8(kptr, kbase + u64(half) * 256ull + u64(lane) * 8ull, kfmt, kv);
             float dot[8];
 #pragma unroll
             for (u32 g = 0u; g < 8u; g++) {
                 dot[g] = 0.0f;
-                if (ok && g < hn) {
+                if (g < hn) {
 #pragma unroll
                     for (u32 i = 0u; i < 8u; i++) dot[g] = fmaf(sm.q[g][i][qcol], kv[i], dot[g]);
                 }
@@ -231,16 +228,14 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
                 }
             }
             asm volatile("bar.sync %0, 64;" :: "r"(pair + 1u) : "memory");
-            if (ok) {
 #pragma unroll
-                for (u32 g = 0u; g < 8u; g++) {
-                    if (g < hn) {
-                        float sc = sm.dot[pair][buf][0][g] + sm.dot[pair][buf][1][g];
-                        float corr = 1.0f, wt = 0.0f;
-                        da_step_online(sc, m_g[g], l_g[g], corr, wt);
+            for (u32 g = 0u; g < 8u; g++) {
+                if (g < hn) {
+                    float sc = sm.dot[pair][buf][0][g] + sm.dot[pair][buf][1][g];
+                    float corr = 1.0f, wt = 0.0f;
+                    da_step_online(sc, m_g[g], l_g[g], corr, wt);
 #pragma unroll
-                        for (u32 i = 0u; i < 8u; i++) acc[g][i] = fmaf(kv[i], wt, acc[g][i] * corr);
-                    }
+                    for (u32 i = 0u; i < 8u; i++) acc[g][i] = fmaf(kv[i], wt, acc[g][i] * corr);
                 }
             }
         }
@@ -292,7 +287,7 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
 
 struct alignas(16) DaTcSmem {
     u16 kv[DA_BK][DA_D + 8u];
-    float sc[8][16][16];
+    float sc[4][16][16];
     u16 p[16][16];
     float m[16], l[16], corr[16];
     u8 valid[DA_BK];
@@ -317,7 +312,8 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
     u32 lo = (valid_row && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
     u32 n_swa = valid_row ? (p + 1u - lo) : 0u;
     u32 klen = valid_row ? ((p + 1u) / a.ratio) : 0u;
-    u32 total_k = valid_row ? (n_swa + a.topk) : 0u;
+    u32 eff_topk = (klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, klen) : a.topk);
+    u32 total_k = valid_row ? (n_swa + eff_topk) : 0u;
     u32 ks = 0u, ke = 0u;
     da_span(total_k, a.splits, sp, ks, ke);
 
@@ -379,6 +375,14 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
 
     for (u32 k0 = ks; k0 < ke; k0 += DA_BK) {
         u32 kt = min(ke - k0, DA_BK);
+        if (k0 >= n_swa) {
+            u32 any_v = 0u;
+            if (tid < kt) {
+                u32 j = a.ids[id_base + u64(k0 + tid - n_swa)];
+                any_v = (j < klen) ? 1u : 0u;
+            }
+            if (__syncthreads_or(any_v) == 0) continue;
+        }
         // Load kt x 512 KV rows into shared memory.
         u32 c8 = tid & 63u;
         u32 r0 = tid >> 6u;
@@ -405,10 +409,20 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
             attn_mma<true>(s0, qr[ks_i], b);
             attn_mma<true>(s1, qr[ks_i], b + 2u);
         }
-        sm.sc[warp][rg][col] = s0[0]; sm.sc[warp][rg][col + 1u] = s0[1];
-        sm.sc[warp][rg + 8u][col] = s0[2]; sm.sc[warp][rg + 8u][col + 1u] = s0[3];
-        sm.sc[warp][rg][8u + col] = s1[0]; sm.sc[warp][rg][8u + col + 1u] = s1[1];
-        sm.sc[warp][rg + 8u][8u + col] = s1[2]; sm.sc[warp][rg + 8u][8u + col + 1u] = s1[3];
+        if (warp < 4u) {
+            sm.sc[warp][rg][col] = s0[0]; sm.sc[warp][rg][col + 1u] = s0[1];
+            sm.sc[warp][rg + 8u][col] = s0[2]; sm.sc[warp][rg + 8u][col + 1u] = s0[3];
+            sm.sc[warp][rg][8u + col] = s1[0]; sm.sc[warp][rg][8u + col + 1u] = s1[1];
+            sm.sc[warp][rg + 8u][8u + col] = s1[2]; sm.sc[warp][rg + 8u][8u + col + 1u] = s1[3];
+        }
+        __syncthreads();
+        if (warp >= 4u) {
+            u32 w4 = warp - 4u;
+            sm.sc[w4][rg][col] += s0[0]; sm.sc[w4][rg][col + 1u] += s0[1];
+            sm.sc[w4][rg + 8u][col] += s0[2]; sm.sc[w4][rg + 8u][col + 1u] += s0[3];
+            sm.sc[w4][rg][8u + col] += s1[0]; sm.sc[w4][rg][8u + col + 1u] += s1[1];
+            sm.sc[w4][rg + 8u][8u + col] += s1[2]; sm.sc[w4][rg + 8u][8u + col + 1u] += s1[3];
+        }
         __syncthreads();
 
         // Reduce warps across D and update online softmax.
@@ -418,7 +432,7 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
         if (sm.valid[kk] != 0u) {
             float sum = 0.0f;
 #pragma unroll
-            for (u32 w = 0u; w < 8u; w++) sum += sm.sc[w][hh][kk];
+            for (u32 w = 0u; w < 4u; w++) sum += sm.sc[w][hh][kk];
             logit = sum * qs;
         }
         // Warp-half (16-lane) max over kk = 0..15.
@@ -558,21 +572,24 @@ TESSERA_FN void da_gen(const DaArgs& a) {
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(DA_THREADS) void tessera_ds41_da(
-    const void* q, const u8* swa, const u8* comp, const u32* ids, const float* sinks,
-    const u32* slots, const u32* positions, void* out, const u32* swa_pt, const u32* comp_pt,
-    u32 mode, float scale, u32 seqs, u32 rows, u32 live_ctx, u32 heads, u32 splits,
-    u32 window, u32 ratio, u32 id_stride, u32 topk, u32 dim, u32 cd,
-    u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,
-    u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt) {
-    DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,
-             seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,
-             swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged,
-             q_fmt, swa_fmt, comp_fmt, out_fmt};
-    if (mode == 0u) da_dec512(a);
-    else if (mode == 1u) da_tc512(a);
-    else da_gen(a);
-}
+#define DA_ENTRY(NAME, CALL)                                                                       \
+    extern "C" __global__ __launch_bounds__(DA_THREADS) void NAME(                                 \
+        const void* q, const u8* swa, const u8* comp, const u32* ids, const float* sinks,          \
+        const u32* slots, const u32* positions, void* out, const u32* swa_pt, const u32* comp_pt,  \
+        float scale, u32 seqs, u32 rows, u32 live_ctx, u32 heads, u32 splits,                      \
+        u32 window, u32 ratio, u32 id_stride, u32 topk, u32 dim, u32 cd,                           \
+        u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,   \
+        u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt) {                       \
+        DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,          \
+                 seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,     \
+                 swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged, packed_ids,      \
+                 q_fmt, swa_fmt, comp_fmt, out_fmt};                                               \
+        CALL(a);                                                                                   \
+    }
+
+DA_ENTRY(tessera_ds41_da_dec512, da_dec512)
+DA_ENTRY(tessera_ds41_da_tc512, da_tc512)
+DA_ENTRY(tessera_ds41_da_gen, da_gen)
 
 extern "C" __global__ __launch_bounds__(DA_THREADS) void tessera_ds41_da_merge(
     const float* partials, const float* sinks, void* out,
