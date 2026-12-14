@@ -184,6 +184,11 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
             acc0[ri] += trellis::shfl_xor_f32(acc0[ri], 2u);
             acc1[ri] += trellis::shfl_xor_f32(acc1[ri], 1u);
             acc1[ri] += trellis::shfl_xor_f32(acc1[ri], 2u);
+            if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
+                constexpr float bs = trellis::book_scale<BOOK>();
+                acc0[ri] *= bs;
+                acc1[ri] *= bs;
+            }
         }
     }
 }
@@ -241,9 +246,12 @@ TESSERA_FN u32 rocm_f16_to_e4m3(u32 h) {
 #endif
 
 // Packs two E4M3-rounded f16 values into two E4M3 bytes.
+template <u32 BOOK = trellis::BOOK_PMCGX>
 TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
 #if defined(__GFX12__)
-    return prim::to_e4m3x2(prim::from_fp16(static_cast<u16>(h2)), prim::from_fp16(static_cast<u16>(h2 >> 16u)));
+    constexpr float bs = trellis::book_scale<BOOK>();
+    return prim::to_e4m3x2(prim::from_fp16(static_cast<u16>(h2)) * bs,
+                           prim::from_fp16(static_cast<u16>(h2 >> 16u)) * bs);
 #else
     return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
 #endif
@@ -256,8 +264,8 @@ TESSERA_FN prim::wmma_fp8 rocm_decode_wmma_fp8(u32 raw, const trellis::word_map&
     u32 fa[4], g = lane >> 2u, p = lane & 3u;
     trellis::decode_word<K, BOOK, false>(raw, wm, fa);
     u16* w16 = reinterpret_cast<u16*>(w_lds);
-    w16[g * 12u + p] = rocm_pack_e4m3x2(fa[0]); w16[(g + 8u) * 12u + p] = rocm_pack_e4m3x2(fa[1]);
-    w16[g * 12u + p + 4u] = rocm_pack_e4m3x2(fa[2]); w16[(g + 8u) * 12u + p + 4u] = rocm_pack_e4m3x2(fa[3]);
+    w16[g * 12u + p] = rocm_pack_e4m3x2<BOOK>(fa[0]); w16[(g + 8u) * 12u + p] = rocm_pack_e4m3x2<BOOK>(fa[1]);
+    w16[g * 12u + p + 4u] = rocm_pack_e4m3x2<BOOK>(fa[2]); w16[(g + 8u) * 12u + p + 4u] = rocm_pack_e4m3x2<BOOK>(fa[3]);
     asm volatile("" ::: "memory");
     return *reinterpret_cast<const prim::wmma_fp8*>(reinterpret_cast<const u8*>(w_lds) + (lane & 15u) * 24u + prim::wmma_koff(lane));
 }
@@ -352,6 +360,13 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
         pre_p += ib_stride;
         if (ib + 1u < wk.blk_per) { trellis::blk_store<K>(nw, tid, sm.k.wtiles[cur ^ 1u]); prim::lds_barrier(); }
     }
+#if !defined(__GFX12__)
+    if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
+        constexpr float bs = trellis::book_scale<BOOK>();
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) acc[ti] *= bs;
+    }
+#endif
 }
 
 // Stages the WMMA tiles of output pass `q` in `sm.out`.

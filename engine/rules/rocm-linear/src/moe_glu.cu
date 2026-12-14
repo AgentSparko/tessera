@@ -282,8 +282,10 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
 
 ROCM_GLU_DEC_DEF(rocm_pick_glu_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_GLU_DEC_DEF(rocm_pick_glu_mul1t, trellis::BOOK_MUL1)
+ROCM_GLU_DEC_DEF(rocm_pick_glu_p16t, trellis::BOOK_PMUL1X_F16)
 ROCM_GLU_GRP_DEF(rocm_pick_glu_grpt, trellis::BOOK_PMCGX)
 ROCM_GLU_GRP_DEF(rocm_pick_glu_grpm1, trellis::BOOK_MUL1)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_grpp16, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_GLU_DEC_DEF
 #undef ROCM_GLU_GRP_DEF
 
@@ -316,6 +318,8 @@ ROCM_GLU_PF_DEF(rocm_pick_glu_pf16_pmcgx, 1u, trellis::BOOK_PMCGX)
 ROCM_GLU_PF_DEF(rocm_pick_glu_pf32_pmcgx, 2u, trellis::BOOK_PMCGX)
 ROCM_GLU_PF_DEF(rocm_glu_pf16_mul1, 1u, trellis::BOOK_MUL1)
 ROCM_GLU_PF_DEF(rocm_glu_pf32_mul1, 2u, trellis::BOOK_MUL1)
+ROCM_GLU_PF_DEF(rocm_glu_pf16_p16, 1u, trellis::BOOK_PMUL1X_F16)
+ROCM_GLU_PF_DEF(rocm_glu_pf32_p16, 2u, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_GLU_PF_DEF
 #undef ROCM_GLU_BOUNDS
 #undef ROCM_GLU_RED_BOUNDS

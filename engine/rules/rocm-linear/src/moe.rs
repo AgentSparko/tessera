@@ -10,7 +10,17 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
-use tessera_mem::trellis::{parse_form, parse_mix_form};
+use tessera_mem::trellis::{parse_form, parse_form_half, parse_mix_half};
+
+/// Parses ROCm-supported whole-bit and mixed picked trellis forms.
+pub(crate) fn parse_rocm_moe(name: &str) -> Option<(u32, u32)> {
+    parse_form(name)
+        .or_else(|| parse_mix_half(name).map(|b| (0, b)))
+        .or_else(|| {
+            let (k2, book) = parse_form_half(name)?;
+            (book == 3 && k2.is_multiple_of(2) && matches!(k2 / 2, 2..=4)).then_some((k2 / 2, book))
+        })
+}
 
 pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
 pub(crate) const GROUPED_BM: usize = 8;
@@ -223,6 +233,18 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     Some(split_load(load, &k.site, k.ks))
 }
 
+pub(crate) fn mix_source(min_blocks: Option<usize>, book: u32, shared: bool) -> Source {
+    let entry = match (shared, book) {
+        (false, 1) => "rocm_pick_mix_mul1t",
+        (false, 3) => "rocm_pick_mix_p16t",
+        (false, _) => "rocm_pick_mix_pmcgxt",
+        (true, 1) => "rocm_mix_sh_mul1t",
+        (true, 3) => "rocm_mix_sh_p16t",
+        (true, _) => "rocm_mix_sh_pmcgxt",
+    };
+    rocm_source(rocm_moe_source(), "ROCM_MOE_WAVES", min_blocks, entry)
+}
+
 /// Fused picked trellis decode and weighted expert Mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -233,12 +255,7 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     emits = self.site.emits(form),
     needs = rocm_needs(DECODE_SMEM, THREADS, false),
     order = Order::PerConfig,
-    source = rocm_source(
-        rocm_moe_source(),
-        "ROCM_MOE_WAVES",
-        self.min_blocks,
-        if self.book == 1 { "rocm_pick_mix_mul1t" } else { "rocm_pick_mix_pmcgxt" },
-    ),
+    source = mix_source(self.min_blocks, self.book, false),
     launches = mix_launches,
     load = mix_load,
     load_key = tessera_lower::load_key((tile_key(&self.site, 0, 1), self.k_top, self.book)),
@@ -729,9 +746,8 @@ pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
     {
         return None;
     }
-    let name = site.form.name();
-    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
-    if !matches!(book, 1 | 2) {
+    let (bits, book) = parse_rocm_moe(site.form.name())?;
+    if !matches!(book, 1..=3) {
         return None;
     }
     let target = plan_target(tree, site.rows);
@@ -792,8 +808,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.any_bf16() {
         return None;
     }
-    let name = site.form.name();
-    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
+    let (bits, book) = parse_rocm_moe(site.form.name())?;
     if let Some(glu) = crate::moe_glu::propose_glu(tree, &site, &reads, bits, book) {
         return Some(glu);
     }

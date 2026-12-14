@@ -169,74 +169,84 @@ fn rocm_softcap_parity() {
     let Some(mut env) = gpu_env(0x50F7_CA99) else {
         return;
     };
-    let dev = Device::default()
-        .on(env.platform.clone())
-        .pinned(mix_pins());
-    let mix_form = named("trellis_mix_pmcgx").unwrap();
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
-    let rng = &mut env.draws;
+    for fname in ["trellis_mix_pmcgx", "trellis_mix_pmul1x_f16"] {
+        let mix_form = named(fname).unwrap();
+        let pins = Pins::default()
+            .pin("gate_w", mix_form)
+            .pin("up_w", mix_form)
+            .pin("down_w", mix_form);
+        let dev = Device::default().on(env.platform.clone()).pinned(pins);
+        let rng = &mut env.draws;
 
-    for (m, gcap, ucap, signs_in) in [
-        (1u64, 4.0f32, 25.0f32, false),
-        (4, 6.5, 15.0, false),
-        (8, 4.0, 25.0, false),
-        (9, 3.5, 18.0, false),
-        (1, 4.0, 25.0, true),
-        (4, 6.5, 15.0, true),
-        (16, 4.0, 25.0, false),
-        (32, 4.0, 25.0, false),
-        (65, 5.0, 20.0, false),
-        (100, 4.5, 22.0, false),
-    ] {
-        let [ex, tk, h, f] = [8usize, 4, 256, 256];
-        let g = inkling_moe_graph_signed(
-            [ex as u64, tk as u64, h as u64, f as u64],
-            gcap,
-            ucap,
-            signs_in,
-        );
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            !names.iter().any(|nm| nm.starts_with("map")),
-            "m={m} signs_in={signs_in} got {names:?}"
-        );
+        const ALL: &[(u64, f32, f32, bool)] = &[
+            (1, 4.0, 25.0, false),
+            (4, 6.5, 15.0, true),
+            (16, 4.0, 25.0, false),
+            (32, 4.0, 25.0, false),
+            (65, 5.0, 20.0, false),
+            (4, 6.5, 15.0, false),
+            (8, 4.0, 25.0, false),
+            (9, 3.5, 18.0, false),
+            (1, 4.0, 25.0, true),
+            (100, 4.5, 22.0, false),
+        ];
+        let cases = if fname == "trellis_mix_pmcgx" {
+            ALL
+        } else {
+            &ALL[..5]
+        };
+        for &(m, gcap, ucap, signs_in) in cases {
+            let [ex, tk, h, f] = [8usize, 4, 256, 256];
+            let g = inkling_moe_graph_signed(
+                [ex as u64, tk as u64, h as u64, f as u64],
+                gcap,
+                ucap,
+                signs_in,
+            );
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(
+                !names.iter().any(|nm| nm.starts_with("map")),
+                "{fname} m={m} signs_in={signs_in} got {names:?}"
+            );
 
-        let mut ws = Vec::new();
-        let mut packed = Vec::new();
-        for w in &g.weights {
-            let name = match &w.path[0] {
-                PathSeg::Field(s) => s.as_str(),
-                _ => "",
-            };
-            if name.ends_with("_w") {
-                let (k_d, n_d) = if name.starts_with("down") {
-                    (f, h)
-                } else {
-                    (h, f)
+            let mut ws = Vec::new();
+            let mut packed = Vec::new();
+            for w in &g.weights {
+                let name = match &w.path[0] {
+                    PathSeg::Field(s) => s.as_str(),
+                    _ => "",
                 };
-                let bytes = mixed_bytes([k_d, n_d], 2, &widths, rng);
-                ws.push(Tensor::f32(vec![ex, n_d, k_d], mix_form.unpack_all(&bytes)));
-                packed.push(Some(Weight::Packed(mix_form, bytes)));
-            } else {
-                let is_sign = matches!(name, "signs_out" | "signs_in");
-                let sh = if is_sign { vec![h] } else { vec![ex, h] };
-                ws.push(Tensor::f32(sh.clone(), signs(sh.iter().product(), rng)));
-                packed.push(None);
+                if name.ends_with("_w") {
+                    let (k_d, n_d) = if name.starts_with("down") {
+                        (f, h)
+                    } else {
+                        (h, f)
+                    };
+                    let bytes = mixed_bytes([k_d, n_d], 2, &widths, rng);
+                    ws.push(Tensor::f32(vec![ex, n_d, k_d], mix_form.unpack_all(&bytes)));
+                    packed.push(Some(Weight::Packed(mix_form, bytes)));
+                } else {
+                    let is_sign = matches!(name, "signs_out" | "signs_in");
+                    let sh = if is_sign { vec![h] } else { vec![ex, h] };
+                    ws.push(Tensor::f32(sh.clone(), signs(sh.iter().product(), rng)));
+                    packed.push(None);
+                }
             }
+            let ms = m as usize;
+            let xv: Vec<f32> = (0..ms * h).map(|_| rng.draw() * 0.5).collect();
+            let ids: Vec<u32> = (0..ms * tk)
+                .map(|i| ((rng.word() as usize + i) % ex) as u32)
+                .collect();
+            let inputs = vec![Tensor::f32(vec![ms, h], xv), Tensor::u32(vec![ms, tk], ids)];
+            let want = run(&g, &ws, 0, &inputs).unwrap();
+            let mut runner = open(plan, &env.settings).unwrap();
+            load_all(&mut *runner, &ws, &packed);
+            let tag = format!("{fname} m={m} gcap={gcap} ucap={ucap}");
+            let tol = [0.9999, f32::INFINITY];
+            run_close(&mut *runner, &inputs, &want[0], tol, &tag);
         }
-        let ms = m as usize;
-        let xv: Vec<f32> = (0..ms * h).map(|_| rng.draw() * 0.5).collect();
-        let ids: Vec<u32> = (0..ms * tk)
-            .map(|i| ((rng.word() as usize + i) % ex) as u32)
-            .collect();
-        let inputs = vec![Tensor::f32(vec![ms, h], xv), Tensor::u32(vec![ms, tk], ids)];
-        let want = run(&g, &ws, 0, &inputs).unwrap();
-        let mut runner = open(plan, &env.settings).unwrap();
-        load_all(&mut *runner, &ws, &packed);
-        let tag = format!("m={m} gcap={gcap} ucap={ucap}");
-        let tol = [0.9999, f32::INFINITY];
-        run_close(&mut *runner, &inputs, &want[0], tol, &tag);
     }
 }
 

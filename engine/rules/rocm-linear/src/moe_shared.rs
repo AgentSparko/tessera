@@ -1,9 +1,9 @@
 //! Fused ROCm picked trellis Mix with BF16 shared-expert down projection.
 
 use crate::moe::{
-    DECODE_SMEM, MixMatch, match_mix_site, rocm_moe_source, shared_tune, tile_key, tile_shape,
+    DECODE_SMEM, MixMatch, match_mix_site, mix_source, shared_tune, tile_key, tile_shape,
 };
-use crate::{plan_target, rocm_source};
+use crate::plan_target;
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
@@ -19,12 +19,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Step, T, Term, Tree};
     emits = self.site.emits(form),
     needs = rocm_needs(DECODE_SMEM, THREADS, false),
     order = Order::PerConfig,
-    source = rocm_source(
-        rocm_moe_source(),
-        "ROCM_MOE_WAVES",
-        self.min_blocks,
-        if self.book == 1 { "rocm_mix_sh_mul1t" } else { "rocm_mix_sh_pmcgxt" },
-    ),
+    source = mix_source(self.min_blocks, self.book, true),
     launches = mix_sh_launches,
     load = mix_sh_load,
     load_key = tessera_lower::load_key((

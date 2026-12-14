@@ -326,6 +326,9 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
     if (BOOK_VAR == trellis::BOOK_PMCGX) {                                 \
         if (TURNED_VAR) CALL(trellis::BOOK_PMCGX, true, post);             \
         else CALL(trellis::BOOK_PMCGX, false, 0u);                         \
+    } else if (BOOK_VAR == trellis::BOOK_PMUL1X_F16) {                     \
+        if (TURNED_VAR) CALL(trellis::BOOK_PMUL1X_F16, true, post);        \
+        else CALL(trellis::BOOK_PMUL1X_F16, false, 0u);                    \
     } else if (BOOK_VAR == trellis::BOOK_PMUL1X) {                         \
         if (TURNED_VAR) CALL(trellis::BOOK_PMUL1X, true, post);            \
         else CALL(trellis::BOOK_PMUL1X, false, 0u);                        \
@@ -533,8 +536,10 @@ TESSERA_FN void rocm_pick_mix_body(
     }
 ROCM_MIX_DEF(rocm_pick_mix_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_MIX_DEF(rocm_pick_mix_mul1t, trellis::BOOK_MUL1)
+ROCM_MIX_DEF(rocm_pick_mix_p16t, trellis::BOOK_PMUL1X_F16)
 ROCM_MIX_SH_DEF(rocm_mix_sh_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_MIX_SH_DEF(rocm_mix_sh_mul1t, trellis::BOOK_MUL1)
+ROCM_MIX_SH_DEF(rocm_mix_sh_p16t, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_MIX_DEF
 #undef ROCM_MIX_SH_DEF
 

@@ -2,8 +2,8 @@
 
 use crate::moe::{
     DECODE_SMEM, GROUPED_BM, MAX_GROUP_EXPERTS, MOE_LOCAL, RocmPickPrep, group_draft,
-    max_pick_subtiles, max_pick_tiles, meta_len, pick_ks, prefill_bm, split_load, tile_shape,
-    tile_smem,
+    max_pick_subtiles, max_pick_tiles, meta_len, parse_rocm_moe, pick_ks, prefill_bm, split_load,
+    tile_shape, tile_smem,
 };
 use crate::{plan_target, reduce_accepts, rocm_source};
 use tessera_graph::{Order, Stage};
@@ -11,7 +11,6 @@ use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree};
-use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const ROCM_GLU: &str = include_str!("moe_glu.cu");
 
@@ -40,6 +39,10 @@ fn glu_entry(bm: usize, book: u32) -> &'static str {
         (1, GROUPED_BM) => "rocm_pick_glu_grpm1",
         (1, 16) => "rocm_glu_pf16_mul1",
         (1, _) => "rocm_glu_pf32_mul1",
+        (3, 0) => "rocm_pick_glu_p16t",
+        (3, GROUPED_BM) => "rocm_pick_glu_grpp16",
+        (3, 16) => "rocm_glu_pf16_p16",
+        (3, _) => "rocm_glu_pf32_p16",
         (_, 0) => "rocm_pick_glu_pmcgxt",
         (_, GROUPED_BM) => "rocm_pick_glu_grpt",
         (_, 16) => "rocm_pick_glu_pf16_pmcgx",
@@ -279,8 +282,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T], gbook: u32) -> Option<(Coded
     if !up.turned || up.any_bf16() || !matches!(up.post, 0 | 3 | 6) {
         return None;
     }
-    let name = up.form.name();
-    let (ubits, ubook) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
+    let (ubits, ubook) = parse_rocm_moe(up.form.name())?;
     let same = ubook == gbook
         && greads[0] == ureads[0]
         && greads[2] == ureads[2]
@@ -324,7 +326,7 @@ pub(crate) fn propose_glu(
     gbits: u32,
     gbook: u32,
 ) -> Option<Vec<Draft>> {
-    if !gate.turned || !matches!(gbook, 1 | 2) || !matches!(gate.post, 2 | 4 | 7) {
+    if !gate.turned || !matches!(gbook, 1..=3) || !matches!(gate.post, 2 | 4 | 7) {
         return None;
     }
     let (up, ureads, ubits) = up_site(tree, gate, greads, gbook)?;
