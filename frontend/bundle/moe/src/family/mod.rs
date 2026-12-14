@@ -3,6 +3,9 @@
 pub mod bailing;
 #[cfg(test)]
 mod bailing_test;
+pub mod ds41;
+#[cfg(test)]
+mod ds41_test;
 pub mod ergo;
 pub mod ernie55;
 #[cfg(test)]

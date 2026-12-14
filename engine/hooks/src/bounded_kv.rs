@@ -377,79 +377,36 @@ fn remap_kept_op(op: &mut Op, map: &[Option<u32>]) {
     let mv = |k: &mut u32| *k = map[*k as usize].expect("live kept");
     match op {
         Op::Append(k) | Op::Compact(k) => mv(k),
-        Op::Delta(d) => {
-            if let Some(k) = &mut d.state {
-                mv(k);
-            }
-        }
-        Op::Ssm(s) => {
-            if let Some(k) = &mut s.state {
-                mv(k);
-            }
-        }
-        Op::Conv(c) => {
-            if let Some(k) = &mut c.state {
-                mv(k);
-            }
-        }
-        Op::Qsa(q) => {
-            if let Some(k) = &mut q.block_cache {
-                mv(k);
-            }
-        }
+        Op::Delta(d) => d.state.iter_mut().for_each(mv),
+        Op::Ssm(s) => s.state.iter_mut().for_each(mv),
+        Op::Conv(c) => c.state.iter_mut().for_each(mv),
+        Op::Qsa(q) => q.block_cache.iter_mut().for_each(mv),
         Op::GroupIndex(gi) => {
-            if let Some(k) = &mut gi.raw_state {
-                mv(k);
-            }
-            if let Some(k) = &mut gi.group_cache {
-                mv(k);
-            }
+            gi.raw_state.iter_mut().for_each(mv);
+            gi.group_cache.iter_mut().for_each(mv);
         }
-        Op::Hca(h) => {
-            if let Some(k) = &mut h.state {
-                mv(k);
-            }
-        }
+        Op::Hca(h) => h.state.iter_mut().for_each(mv),
+        Op::PoolKv(p) => p.state.iter_mut().for_each(mv),
+        Op::CacheComp(c) => mv(&mut c.kept),
         _ => {}
     }
 }
 
 fn mark_kept_used(op: &Op, used: &mut [bool]) {
+    let mut mark = |k: u32| used[k as usize] = true;
     match op {
-        Op::Append(k) | Op::Compact(k) => used[*k as usize] = true,
-        Op::Delta(d) => {
-            if let Some(k) = d.state {
-                used[k as usize] = true;
-            }
-        }
-        Op::Ssm(s) => {
-            if let Some(k) = s.state {
-                used[k as usize] = true;
-            }
-        }
-        Op::Conv(c) => {
-            if let Some(k) = c.state {
-                used[k as usize] = true;
-            }
-        }
-        Op::Qsa(q) => {
-            if let Some(k) = q.block_cache {
-                used[k as usize] = true;
-            }
-        }
+        Op::Append(k) | Op::Compact(k) => mark(*k),
+        Op::CacheComp(c) => mark(c.kept),
+        Op::Delta(d) => d.state.into_iter().for_each(&mut mark),
+        Op::Ssm(s) => s.state.into_iter().for_each(&mut mark),
+        Op::Conv(c) => c.state.into_iter().for_each(&mut mark),
+        Op::Qsa(q) => q.block_cache.into_iter().for_each(&mut mark),
         Op::GroupIndex(gi) => {
-            if let Some(k) = gi.raw_state {
-                used[k as usize] = true;
-            }
-            if let Some(k) = gi.group_cache {
-                used[k as usize] = true;
-            }
+            gi.raw_state.into_iter().for_each(&mut mark);
+            gi.group_cache.into_iter().for_each(&mut mark);
         }
-        Op::Hca(h) => {
-            if let Some(k) = h.state {
-                used[k as usize] = true;
-            }
-        }
+        Op::Hca(h) => h.state.into_iter().for_each(&mut mark),
+        Op::PoolKv(p) => p.state.into_iter().for_each(&mut mark),
         _ => {}
     }
 }

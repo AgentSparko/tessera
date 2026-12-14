@@ -625,6 +625,25 @@ fn run_on(
                         crate::hca::hca_rows(*h, &args, s.1)
                     })?
                 }
+                Op::PoolKv(p) if p.state.is_some() => {
+                    let a = [args[0], args[1], args[2], args[3], args[4]];
+                    state_op(g, &sizes, parts, store, &outs, r, n, p.state, |s| {
+                        crate::sparse::pool_kv_rows(*p, a, s.1)
+                    })?
+                }
+                Op::CacheComp(c) => {
+                    if r > 0 && n.ty.placement == Placement::Replicated {
+                        outs[0].clone()
+                    } else {
+                        let sh = sizes.shape(&g.kept[c.kept as usize].shape)?;
+                        let a = [args[0], args[1], args[2]];
+                        store.rank(r).state_rows(
+                            c.kept as usize,
+                            [sh[0], sh[1], sh[2]],
+                            |ctx, buf| crate::sparse::cache_comp_rows(*c, a, sh[0], ctx, buf),
+                        )?
+                    }
+                }
                 Op::GroupIndex(gi) if gi.raw_state.is_some() => {
                     if r > 0 && n.ty.placement == Placement::Replicated {
                         outs[0].clone()
@@ -907,6 +926,10 @@ impl Context<'_> {
                 ],
             ),
             Op::Hca(h) => crate::hca::hca(*h, args),
+            Op::PoolKv(p) => crate::sparse::pool_kv(*p, [args[0], args[1], args[2]]),
+            Op::SparseIndex(s) => crate::sparse::sparse_index(*s, args),
+            Op::DualAttend(d) => crate::sparse::dual_attend(*d, args),
+            Op::CacheComp(_) => lacks("kept rows outside a launch"),
             Op::Qsa(q) if q.ragged => {
                 let mrope = q.mrope_arg().map(|i| args[i]);
                 qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]], mrope)

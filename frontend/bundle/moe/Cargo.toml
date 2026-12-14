@@ -10,6 +10,7 @@ description = "Latent-attention and routed-expert families"
 tessera-bundle-core = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
+tessera-tokenize = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

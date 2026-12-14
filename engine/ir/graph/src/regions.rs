@@ -3,9 +3,9 @@
 use crate::dims::DimExpr;
 use crate::infer::{ErrorKind, TypeError};
 use crate::node::{
-    Act, Attend, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
-    Node, NodeId, Op, Output, Pairs, Place, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm,
-    View,
+    Act, Attend, Composite, Conv, Delta, DualAttend, Entry, EntryKind, Graph, GroupIndex, Hca,
+    Mask, Named, Node, NodeId, Op, Output, Pairs, Place, PoolKv, Port, Qsa, QsaMrope, Region, Role,
+    Row, Select, SparseIndex, Ssm, View,
 };
 use crate::stages::Stage;
 use crate::types::DType;
@@ -344,6 +344,9 @@ key_fields!(Delta { scale, tree } counts {} kept { state });
 key_fields!(Ssm {} counts {} kept { state });
 key_fields!(GroupIndex { theta, eps } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
 key_fields!(Hca { scale, eps } counts { ratio, window, rope } kept { state });
+key_fields!(PoolKv { eps } counts { ratio } kept { state });
+key_fields!(SparseIndex { has_cand, ragged } counts { ratio, topk, cand_topk, block_size, cand_off } kept {});
+key_fields!(DualAttend { scale, ragged } counts { window, ratio, topk } kept {});
 key_fields!(Qsa { theta, eps, ragged, mrope } counts { compress, budget, rotary } kept { block_cache });
 key_fields!(QsaMrope { interleaved } counts { sections } kept {});
 
@@ -466,7 +469,12 @@ impl Keyed for Op {
         h.tag(self.tag());
         match self {
             // Ports, weights and kept rows are ids.
-            Op::Input { .. } | Op::Weight(_) | Op::Append(_) | Op::Compact(_) | Op::Matmul => {}
+            Op::Input { .. }
+            | Op::Weight(_)
+            | Op::Append(_)
+            | Op::CacheComp(_)
+            | Op::Compact(_)
+            | Op::Matmul => {}
             Op::Attend(a) => a.key(h),
             Op::Delta(d) => d.key(h),
             Op::Ssm(s) => s.key(h),
@@ -474,6 +482,9 @@ impl Keyed for Op {
             Op::Conv(c) => c.key(h),
             Op::GroupIndex(g) => g.key(h),
             Op::Hca(a) => a.key(h),
+            Op::PoolKv(p) => p.key(h),
+            Op::SparseIndex(s) => s.key(h),
+            Op::DualAttend(d) => d.key(h),
             Op::Mask(m) => m.key(h),
             Op::Row(Row(stages)) => stages.iter().for_each(|s| s.key(h)),
             Op::Select(s) => s.key(h),

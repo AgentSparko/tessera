@@ -2246,6 +2246,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]

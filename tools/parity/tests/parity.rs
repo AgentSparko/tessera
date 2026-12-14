@@ -5,6 +5,7 @@ mod bailing;
 mod clef_head;
 mod deepseek;
 mod drama3;
+mod ds41;
 mod eg2;
 mod ergo;
 mod ernie55;

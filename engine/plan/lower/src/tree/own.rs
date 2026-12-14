@@ -21,6 +21,7 @@ fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
             _ => None,
         },
         Op::Hca(h) if h.state.is_some() && pos == 1 => Some(h.window.saturating_sub(1) as usize),
+        Op::DualAttend(d) if d.ragged && pos == 1 => Some(d.window.saturating_sub(1) as usize),
         _ => None,
     }
 }
@@ -43,25 +44,20 @@ fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
     }
     let mut max_back: Option<usize> = None;
     for n in &g.nodes {
-        let reads = n
-            .args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| appends.contains(a));
-        for (pos, _) in reads {
-            let b = ring_read_back(&n.op, pos)?;
-            max_back = Some(max_back.map_or(b, |m| m.max(b)));
+        for (pos, a) in n.args.iter().enumerate() {
+            if appends.contains(a) {
+                let b = ring_read_back(&n.op, pos)?;
+                max_back = Some(max_back.map_or(b, |m| m.max(b)));
+            }
         }
     }
-    let back = max_back?;
-    let window = back + 1;
+    let window = max_back? + 1;
     let rows_max = g
         .dims
         .iter()
         .find(|d| d.name == DimName::Rows)
         .map_or(RING_CHUNK, |d| d.size.max() as usize);
-    let chunk = rows_max.min(RING_CHUNK);
-    let raw = window + chunk;
+    let raw = window + rows_max.min(RING_CHUNK);
     let ring = if rows_max < 64 {
         raw
     } else {
@@ -451,6 +447,7 @@ impl<'a> Tree<'a> {
         for (idx, n) in self.nodes.iter().enumerate() {
             let k = match &n.term {
                 Term::Op(Op::Append(k)) => Some(*k),
+                Term::Op(Op::CacheComp(c)) => Some(c.kept),
                 Term::Op(Op::GroupIndex(gi)) => gi.group_cache,
                 Term::Op(Op::Qsa(qsa)) => qsa.block_cache,
                 _ => None,
@@ -613,6 +610,7 @@ impl<'a> Tree<'a> {
             let n = self.node(t);
             match n.term {
                 Term::Op(Op::Append(_)) => return n.form,
+                Term::Op(Op::CacheComp(_)) => return self.kept_form,
                 Term::Op(Op::GroupIndex(_)) => return self.group_cache_form(n.args[0]),
                 Term::Op(Op::Qsa(_)) => {
                     let bf = self.node(n.args[1]).form.name() != "f32";

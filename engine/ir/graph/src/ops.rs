@@ -1,7 +1,10 @@
 //! Ops: one table row each, with their facts.
 
 use crate::dims::{DimExpr, Shape};
-use crate::node::{Attend, Conv, Delta, GroupIndex, Hca, Mask, Qsa, Row, Select, Ssm, View};
+use crate::node::{
+    Attend, CacheComp, Conv, Delta, DualAttend, GroupIndex, Hca, Mask, PoolKv, Qsa, Row, Select,
+    SparseIndex, Ssm, View,
+};
 use crate::stages::{Pin, Stage};
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -124,6 +127,26 @@ ops! {
         state: h.state,
         pin: Pin::Attention,
     }
+    /// Softmax-gated pooling of consecutive KV rows.
+    PoolKv(p: PoolKv) => {
+        args: 3 + 2 * usize::from(p.state.is_some()),
+        reduces: true,
+        state: p.state,
+    }
+    /// Writes completed compressed rows into paged kept cache.
+    CacheComp(c: CacheComp) => { args: 3, appends: true }
+    /// Sparse ReLU MQA indexer with optional candidate blocks.
+    SparseIndex(s: SparseIndex) => {
+        args: s.arity(),
+        reduces: true,
+        pin: Pin::Attention,
+    }
+    /// Shared-softmax MQA over window, picked keys, sinks.
+    DualAttend(d: DualAttend) => {
+        args: 5 + 2 * usize::from(d.ragged),
+        reduces: true,
+        pin: Pin::Attention,
+    }
     /// Scores `[.., Queries, Keys]`. Unseen keys become negative infinity.
     Mask(m: Mask) => {}
     /// Appends rows to kept rows. The result holds all.
@@ -204,7 +227,11 @@ impl Op {
             | Op::Max(_)
             | Op::Mix(_)
             | Op::GroupIndex(_)
-            | Op::Hca(_) => self.clone(),
+            | Op::Hca(_)
+            | Op::PoolKv(_)
+            | Op::CacheComp(_)
+            | Op::SparseIndex(_)
+            | Op::DualAttend(_) => self.clone(),
         }
     }
 }

@@ -1,6 +1,9 @@
 //! Portable hierarchical compressed attention (HCA) rules for CPU and GPU.
 
 mod attend;
+mod ds_attend;
+mod ds_index;
+mod ds_pool;
 mod pool;
 
 use attend::{ATTN_THREADS, HcaAttendStep, head_group};

@@ -753,6 +753,7 @@ impl<'a> Cover<'a> {
                                     tessera_graph::Op::GroupIndex(_)
                                         | tessera_graph::Op::Qsa(_)
                                         | tessera_graph::Op::Compact(_)
+                                        | tessera_graph::Op::CacheComp(_)
                                 )
                             ) =>
                         {

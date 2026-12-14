@@ -215,7 +215,11 @@ fn rowwise(op: &Op, j: usize, arg: &TensorType) -> bool {
         | Op::Qsa(_)
         | Op::Conv(_)
         | Op::GroupIndex(_)
-        | Op::Hca(_) => false,
+        | Op::Hca(_)
+        | Op::PoolKv(_)
+        | Op::CacheComp(_)
+        | Op::SparseIndex(_)
+        | Op::DualAttend(_) => false,
     }
 }
 
