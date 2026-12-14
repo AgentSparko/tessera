@@ -7,6 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Top logprobs per token. `/v1/completions` takes at most 20.
 const TOP: usize = 20;
 
+/// The tool names.
+const NAMES: [&str; 6] = [
+    "tune_schema",
+    "tune_recipe",
+    "tune_explain",
+    "tune_apply",
+    "tune_measure",
+    "tune_quality_gate",
+];
+
+/// Recipe lists that `/tune/recipe` leaves out when empty.
+const LISTS: [&str; 3] = ["shape", "scoped", "dtype"];
+
 /// The tools, as MCP tool entries.
 pub(crate) fn tools() -> Vec<Value> {
     let ask =
@@ -21,7 +34,7 @@ pub(crate) fn tools() -> Vec<Value> {
     };
     let measure = json!({"type": "object", "description": "A /tune/measure body"});
     let target = json!({"type": "string", "enum": ["decode", "prefill"]});
-    vec![
+    let tools = vec![
         at(
             json!({}),
             &[],
@@ -60,12 +73,14 @@ pub(crate) fn tools() -> Vec<Value> {
             "Greedy top-20 KL of a patch against the live recipe.",
             "tune_quality_gate",
         ),
-    ]
+    ];
+    debug_assert!(tools.iter().zip(NAMES).all(|(t, n)| t["name"] == n));
+    tools
 }
 
 /// True when `name` is one of these tools.
 pub(crate) fn owns(name: &str) -> bool {
-    name.starts_with("tune_")
+    NAMES.contains(&name)
 }
 
 /// Runs tool `name` against the server at `url`.
@@ -77,18 +92,19 @@ pub(crate) fn call(name: &str, url: &str, args: &Map<String, Value>) -> Result<V
         "tune_recipe" => backend.recipe(),
         "tune_explain" => {
             let mut ask = need("ask")?;
-            if ask.get("spots").is_none() {
-                ask["spots"] = json!(false);
-            }
+            let map = ask.as_object_mut().ok_or("`ask` must be an object")?;
+            map.entry("spots").or_insert(json!(false));
             backend.explain(&ask)
         }
         "tune_apply" => settled(&backend, &need("ask")?),
         "tune_measure" => {
             let target = need("target")?;
             let target = target.as_str().ok_or("`target` must be a string")?;
-            match args.get("compare") {
-                Some(compare) => abba(&backend, &need("measure")?, target, compare),
-                None => one(&backend, &need("measure")?, target),
+            Speed::default().score(target)?;
+            let body = need("measure")?;
+            match args.get("compare").filter(|c| !c.is_null()) {
+                Some(compare) => abba(&backend, &body, target, compare),
+                None => one(&backend, &body, target),
             }
         }
         "tune_quality_gate" => gate(&backend, url, args),
@@ -96,44 +112,54 @@ pub(crate) fn call(name: &str, url: &str, args: &Map<String, Value>) -> Result<V
     }
 }
 
-/// Applies `ask` and fails when the reload failed.
+/// Applies `ask` and waits. Fails when the reload failed.
 fn settled(backend: &RemoteBackend, ask: &Value) -> Result<Value, String> {
-    let out = apply_and_wait(backend, ask)?;
+    let mut ask = ask.clone();
+    ask.as_object_mut()
+        .ok_or("`ask` must be an object")?
+        .remove("wait");
+    let out = apply_and_wait(backend, &ask)?;
     match out.get("error") {
         Some(Value::Null) | None => Ok(out),
         Some(error) => Err(format!("reload failed: {error}")),
     }
 }
 
-/// The patch that puts back the fields `ask` changes.
+/// The patch that puts back the whole live recipe.
 fn revert_of(backend: &RemoteBackend, ask: &Value) -> Result<Value, String> {
-    if ask.get("draft").is_some() {
-        return Err("`draft` patches cannot be compared: restart instead".into());
+    let drafts = ask.get("draft").is_some_and(|d| !d.is_null());
+    if drafts || ask.get("draft_reset") == Some(&json!(true)) {
+        return Err("drafter patches cannot be compared: restart instead".into());
     }
-    let patch = ask["recipe"]
-        .as_object()
+    ask.get("recipe")
+        .and_then(Value::as_object)
         .ok_or("the patch needs a `recipe` object")?;
     let now = backend.recipe()?;
-    let mut back = Map::new();
-    for key in patch.keys() {
-        // A recipe leaves out its empty lists.
-        let old = now["recipe"].get(key).cloned();
-        back.insert(key.clone(), old.unwrap_or_else(|| json!([])));
+    let mut back = now["recipe"]
+        .as_object()
+        .ok_or("`/tune/recipe` has no `recipe` object")?
+        .clone();
+    for key in LISTS {
+        back.entry(key).or_insert(json!([]));
     }
     Ok(json!({"recipe": back}))
 }
 
-/// Runs `body` with `ask` applied, then restores the old fields.
+/// Runs `body` with `ask` applied, then applies `back`.
 fn with_patch<T>(
     backend: &RemoteBackend,
-    ask: &Value,
+    (ask, back): (&Value, &Value),
     body: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let back = revert_of(backend, ask)?;
-    settled(backend, ask)?;
-    let out = body();
-    settled(backend, &back)?;
-    out
+    let out = settled(backend, ask).and_then(|_| body());
+    let reverted = settled(backend, back);
+    match (out, reverted) {
+        (out, Ok(_)) => out,
+        (Ok(_), Err(e)) => Err(format!("revert failed, the patch may be live: {e}")),
+        (Err(e), Err(r)) => Err(format!(
+            "{e}, and revert failed, the patch may be live: {r}"
+        )),
+    }
 }
 
 /// Speed and kernel times from one `/tune/measure` reply.
@@ -166,12 +192,13 @@ impl Speed {
                 secs += l - f;
             }
         }
-        let seconds = num(m, "seconds").ok_or("measure has no `seconds`")?;
+        let seconds = num(m, "seconds").filter(|s| *s > 0.0);
+        let seconds = seconds.ok_or("measure has no positive `seconds`")?;
         out.decode = match secs > 0.0 {
             true => tokens / secs,
             false => num(m, "tokens").unwrap_or(0.0) / seconds,
         };
-        if firsts > 0.0 {
+        if first > 0.0 {
             out.ttft_ms = first / firsts * 1000.0;
             out.prefill = num(m, "prompt_tokens").unwrap_or(0.0) / (out.ttft_ms / 1000.0);
         }
@@ -213,8 +240,9 @@ fn abba(
     target: &str,
     compare: &Value,
 ) -> Result<Value, String> {
+    let back = revert_of(backend, compare)?;
     let a1 = measured(backend, body)?;
-    let (b1, b2) = with_patch(backend, compare, || {
+    let (b1, b2) = with_patch(backend, (compare, &back), || {
         Ok((measured(backend, body)?, measured(backend, body)?))
     })?;
     let a2 = measured(backend, body)?;
@@ -268,10 +296,10 @@ impl Answer {
         let lp = &reply["choices"][0]["logprobs"];
         let bad = || format!("answer has no logprobs: {reply}");
         let tokens = lp["tokens"].as_array().ok_or_else(bad)?;
-        let tokens = tokens
-            .iter()
-            .map(|t| t.as_str().unwrap_or_default().to_string())
-            .collect();
+        let mut texts = Vec::new();
+        for token in tokens {
+            texts.push(token.as_str().ok_or_else(bad)?.to_string());
+        }
         let mut top = Vec::new();
         for step in lp["top_logprobs"].as_array().ok_or_else(bad)? {
             let mut row = BTreeMap::new();
@@ -280,16 +308,19 @@ impl Answer {
             }
             top.push(row);
         }
+        if texts.len() != top.len() {
+            return Err(bad());
+        }
         let cached = reply["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64();
         Ok(Self {
-            tokens,
+            tokens: texts,
             top,
             cached: cached.unwrap_or(0),
         })
     }
 }
 
-/// Top-token KL of `a` against `b`, floored.
+/// Top-token KL of `a` against `b`. Bad input gives infinity.
 pub(crate) fn top_kl(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f64 {
     let floor = b.values().copied().fold(f64::INFINITY, f64::min);
     let mut kl = 0.0;
@@ -297,7 +328,30 @@ pub(crate) fn top_kl(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f6
         let lb = b.get(tok).copied().unwrap_or(floor);
         kl += la.exp() * (la - lb);
     }
-    kl.max(0.0)
+    match a.is_empty() || !kl.is_finite() {
+        true => f64::INFINITY,
+        false => kl.max(0.0),
+    }
+}
+
+/// The largest of `values`, zero when empty.
+fn peak_of(values: &[f64]) -> f64 {
+    values
+        .iter()
+        .copied()
+        .fold(0.0, |m, v| if v > m { v } else { m })
+}
+
+/// A finite, non-negative number at `key`, if given.
+fn limit_of(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    let bad = || format!("`{key}` must be a finite number of at least 0");
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(Some(n)),
+            _ => Err(bad()),
+        },
+    }
 }
 
 /// Per-step KL while both answers share a context.
@@ -334,21 +388,27 @@ fn answers(
 /// Greedy top-k KL of `ask` against the live recipe.
 fn gate(backend: &RemoteBackend, url: &str, args: &Map<String, Value>) -> Result<Value, String> {
     let ask = args.get("ask").ok_or("`ask` is required")?;
-    let prompts: Vec<String> = serde_json::from_value(args["prompts"].clone())
-        .map_err(|_| "`prompts` must be an array of strings")?;
-    let tokens = args["tokens"]
-        .as_u64()
-        .ok_or("`tokens` must be an integer")?;
-    let max_mean = args["max_mean_kl"]
-        .as_f64()
-        .ok_or("`max_mean_kl` must be a number")?;
+    let prompts = args.get("prompts").cloned().unwrap_or(Value::Null);
+    let prompts: Vec<String> =
+        serde_json::from_value(prompts).map_err(|_| "`prompts` must be an array of strings")?;
+    if prompts.is_empty() {
+        return Err("`prompts` must not be empty".into());
+    }
+    let tokens = args
+        .get("tokens")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0);
+    let tokens = tokens.ok_or("`tokens` must be an integer of at least 1")?;
+    let max_mean = limit_of(args, "max_mean_kl")?.ok_or("`max_mean_kl` is required")?;
+    let max_peak = limit_of(args, "max_kl")?;
+    let back = revert_of(backend, ask)?;
     let base = answers(backend, &prompts, tokens)?;
-    let cand = with_patch(backend, ask, || answers(backend, &prompts, tokens))?;
+    let cand = with_patch(backend, (ask, &back), || answers(backend, &prompts, tokens))?;
     let mut all = Vec::new();
     let mut each = Vec::new();
     for (a, b) in base.iter().zip(&cand) {
         let (kl, split) = shared_kl(a, b);
-        let peak = kl.iter().copied().fold(0.0, f64::max);
+        let peak = peak_of(&kl);
         each.push(
             json!({"steps": kl.len(), "diverged_at": split, "max_kl": peak,
             "cached_base": a.cached, "cached_cand": b.cached}),
@@ -356,13 +416,16 @@ fn gate(backend: &RemoteBackend, url: &str, args: &Map<String, Value>) -> Result
         all.extend(kl);
     }
     let mean = all.iter().sum::<f64>() / all.len().max(1) as f64;
-    let peak = all.iter().copied().fold(0.0, f64::max);
+    let peak = peak_of(&all);
     let cached: u64 = cand.iter().map(|b| b.cached).sum();
     let mut fails = Vec::new();
+    if all.is_empty() {
+        fails.push("no step was compared".to_string());
+    }
     if mean > max_mean {
         fails.push(format!("mean KL {mean:.5} > {max_mean}"));
     }
-    if let Some(max) = args.get("max_kl").and_then(Value::as_f64)
+    if let Some(max) = max_peak
         && peak > max
     {
         fails.push(format!("max KL {peak:.5} > {max}"));

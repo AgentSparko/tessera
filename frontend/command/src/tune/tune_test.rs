@@ -541,7 +541,7 @@ let mm = false, budTo = false, lostPost = false, lateM = false, prFail = false, 
 fn mock() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let recipe = Arc::new(Mutex::new(json!({})));
+    let recipe = Arc::new(Mutex::new(json!({"pins": "bf16"})));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut reader = BufReader::new(stream.unwrap());
@@ -567,7 +567,11 @@ fn mock() -> String {
                 "/tune/recipe" => json!({"recipe": *now, "applying": false}),
                 "/tune/apply" => {
                     for (k, v) in ask["recipe"].as_object().unwrap() {
-                        now[k] = v.clone();
+                        match k.as_str() {
+                            "dtype" if v != &json!([]) => now["pins"] = json!("fp8"),
+                            "dtype" => {}
+                            _ => now[k] = v.clone(),
+                        }
                     }
                     json!({"applying": false})
                 }
@@ -607,10 +611,8 @@ fn mcp_tune_routes() {
     };
     let patch = json!({"recipe": {"shape": [["k", 1]]}});
     let job = json!({"prompt_tokens": 8, "tokens": 9});
-    let ab = call(
-        "tune_measure",
-        json!({"measure": job, "target": "decode", "compare": patch}),
-    );
+    let m = |compare: Value, target: &str| json!({"measure": job, "target": target, "compare": compare});
+    let ab = call("tune_measure", m(patch.clone(), "decode"));
     let gain = ab["gain_pct"].as_f64().map(f64::round);
     assert_eq!((&ab["split"], gain), (&json!(true), Some(200.0)));
     assert_eq!(
@@ -621,10 +623,34 @@ fn mcp_tune_routes() {
     let gate = |max: f64| json!({"ask": patch, "prompts": ["p"], "tokens": 1, "max_mean_kl": max});
     assert_eq!(call("tune_quality_gate", gate(0.1))["pass"], true);
     assert_eq!(call("tune_quality_gate", gate(1e-6))["pass"], false);
+    let dtype = json!({"recipe": {"dtype": [1]}});
+    call("tune_measure", m(dtype, "decode"));
+    assert_eq!(call("tune_recipe", json!({}))["recipe"]["pins"], "bf16");
+    let bad = [
+        ("prompts", json!(null)),
+        ("prompts", json!([])),
+        ("tokens", json!(0)),
+        ("max_kl", json!("1")),
+    ];
+    for (key, value) in bad {
+        let mut args = gate(1.0);
+        args[key] = value;
+        assert!(call("tune_quality_gate", args).is_null(), "{key}");
+    }
+    let reset = json!({"recipe": {}, "draft_reset": true});
+    for (name, args) in [
+        ("tune_measure", m(reset, "decode")),
+        ("tune_measure", m(json!(null), "x")),
+        ("tune_explain", json!({"ask": "x"})),
+    ] {
+        assert!(call(name, args).is_null(), "{name}");
+    }
     let params = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
     let unknown = ask(
         &mut servers,
         json!({"id": 2, "method": "tools/call", "params": params}),
     );
     assert_eq!(unknown["result"]["isError"], true);
+    let bogus = json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}});
+    assert_eq!(ask(&mut servers, bogus)["error"]["code"], -32602);
 }
