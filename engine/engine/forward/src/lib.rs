@@ -1,10 +1,13 @@
 //! Multi-slot runner for step graphs with kept state.
 
+mod model;
 #[cfg(test)]
 mod step_graph_test;
 
-use crate::Error;
-use tessera_engine_hooks::{context_bucket, lanes, resolve_engine, row_bucket, stored_device};
+pub use model::Model;
+use tessera_engine_hooks::{
+    Error, context_bucket, lanes, resolve_engine, row_bucket, stored_device,
+};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, DimName, EntryKind, Graph};
 use tessera_interp::Tensor;

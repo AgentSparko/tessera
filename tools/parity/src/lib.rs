@@ -3,6 +3,7 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
+mod bounded;
 mod composite;
 mod golden;
 mod gpu;
@@ -13,6 +14,7 @@ mod shard;
 mod step;
 pub mod yolo26;
 
+pub use bounded::{bounded_compact_batch, bounded_reuse_prefix, frame};
 pub use composite::{fused, fused_mxfp8, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};

@@ -1,8 +1,8 @@
 //! A forward graph with its weights, launched as a whole.
 
-use crate::{Error, resolve_activations, stored_device};
 use std::borrow::Cow;
 use std::sync::Arc;
+use tessera_engine_hooks::{Error, resolve_activations, stored_device};
 use tessera_engine_settings::Reads;
 use tessera_engine_settings::progress::{Progress, Unit};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};

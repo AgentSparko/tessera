@@ -4,6 +4,8 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
 use tessera_models::drama3::{Config, tts_stepper};
 use tessera_models::shared::PlainExperts;
+use tessera_rules as _;
+use tessera_run_device as _;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 /// A small TTS runner with its graph, weights and noise.
@@ -122,7 +124,10 @@ fn bucketed_matches_interp() {
 
 #[test]
 fn paged_multislot_pool() {
-    let (g, _) = crate::testing::toy_decoder(2, 20_000, 3);
+    let cfg = tessera_models::decoder::Config::toy(2, 20_000);
+    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
+        &cfg,
+    );
     let recipe = Recipe {
         kept: &tessera_lower::kept::PAGED16,
         ..Recipe::default()

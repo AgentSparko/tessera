@@ -2780,6 +2780,7 @@ dependencies = [
  "tessera-device",
  "tessera-device-grid",
  "tessera-engine-comm",
+ "tessera-engine-forward",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -2807,6 +2808,23 @@ dependencies = [
  "tessera-dl",
  "tessera-testkit",
  "thiserror",
+]
+
+[[package]]
+name = "tessera-engine-forward"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

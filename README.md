@@ -160,6 +160,8 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/codecs/qwen3-asr">qwen3-asr/</a></td><td>tessera-codec-qwen3-asr</td><td>The Qwen3-ASR audio codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/qwen35">qwen35/</a></td><td>tessera-codec-qwen35</td><td>The Qwen3-VL vision codec and its embedding input packing</td></tr>
 <tr><td>&emsp;<a href="engine/engine">engine/</a></td><td>tessera-engine</td><td>Runs graphs: a decode loop over a stepper, or one forward launch</td></tr>
+<tr><td colspan="3">&emsp;<a href="engine/engine"><b>engine/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/engine/forward">forward/</a></td><td>tessera-engine-forward</td><td>Runs forward graphs and individual graph steps</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/gpu"><b>gpu/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/dl">dl/</a></td><td>tessera-dl</td><td>dlopen for the runtimes that load at run time</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/gpukit">gpukit/</a></td><td>tessera-gpukit</td><td>The GPU runtimes tessera loads at run time: pipelines and buffers</td></tr>

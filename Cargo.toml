@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "engine/codecs/*",
     "engine/engine",
+    "engine/engine/forward",
     "engine/hooks",
     "engine/gpu/*",
     "engine/ir/*",
@@ -62,6 +63,7 @@ tessera-codec-qwen3-asr = { path = "engine/codecs/qwen3-asr" }
 tessera-codec-qwen35 = { path = "engine/codecs/qwen35" }
 tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }
+tessera-engine-forward = { path = "engine/engine/forward" }
 tessera-engine-hooks = { path = "engine/hooks" }
 tessera-engine = { path = "engine/engine" }
 tessera-engine-settings = { path = "engine/settings" }
