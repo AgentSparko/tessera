@@ -1,9 +1,14 @@
 use super::{Args, BUILTIN, Backend, JournalPaths, Save, SharedSink, Tune, drive, enable_tune};
+use crate::mcp::Servers;
+use crate::mcp_test::ask;
 use crate::source::Stop;
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use tessera_script::Guest;
 use tessera_tasks::task::{Collect, Sink, Task};
 fn parse(rest: &[String]) -> Result<Args, Stop> {
@@ -530,4 +535,96 @@ let mm = false, budTo = false, lostPost = false, lateM = false, prFail = false, 
     );
     assert!(v["v"] == json!(["regressed", "inconclusive", "regressed", "regressed"]));
     assert!(v["shape"] == json!([]) && v["saved"].is_null() && !out.exists());
+}
+
+/// A `/tune/*` server. `fast` lowers kernel time and shifts logprobs.
+fn mock() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let recipe = Arc::new(Mutex::new(json!({})));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let (mut head, mut len) = (String::new(), 0);
+            reader.read_line(&mut head).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let ask: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut now = recipe.lock().unwrap();
+            let fast = now["shape"] == json!([["k", 1]]);
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            let reply = match path {
+                "/tune/recipe" => json!({"recipe": *now, "applying": false}),
+                "/tune/apply" => {
+                    for (k, v) in ask["recipe"].as_object().unwrap() {
+                        now[k] = v.clone();
+                    }
+                    json!({"applying": false})
+                }
+                "/tune/measure" => {
+                    let t = if fast { 1.0 } else { 2.0 };
+                    json!({"seconds": t, "tokens": 9, "prompt_tokens": 8,
+                        "streams": [{"tokens": 9, "first": 0.5, "last": t, "cached": 0}],
+                        "spent": {"mm": {"seconds": t / 2.0}, "attn": {"seconds": 0.1}}})
+                }
+                _ => {
+                    let lp = if fast { -0.2 } else { -0.1 };
+                    json!({"choices": [{"logprobs": {"tokens": ["a"],
+                        "top_logprobs": [{"a": lp, "b": -3.0}]}}]})
+                }
+            };
+            drop(now);
+            let text = reply.to_string();
+            let mut out = reader.into_inner();
+            write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+        }
+    });
+    url
+}
+
+/// Paired ABBA, kernel deltas, revert and the KL gate.
+#[test]
+fn mcp_tune_routes() {
+    let (mut servers, url) = (Servers::default(), mock());
+    let mut call = |name: &str, mut args: Value| {
+        args["url"] = json!(url);
+        let params = json!({"name": name, "arguments": args});
+        let reply = ask(
+            &mut servers,
+            json!({"id": 1, "method": "tools/call", "params": params}),
+        );
+        reply["result"]["structuredContent"]["records"][0].clone()
+    };
+    let patch = json!({"recipe": {"shape": [["k", 1]]}});
+    let job = json!({"prompt_tokens": 8, "tokens": 9});
+    let ab = call(
+        "tune_measure",
+        json!({"measure": job, "target": "decode", "compare": patch}),
+    );
+    let gain = ab["gain_pct"].as_f64().map(f64::round);
+    assert_eq!((&ab["split"], gain), (&json!(true), Some(200.0)));
+    assert_eq!(
+        ab["kernels"][1],
+        json!({"kernel": "mm", "a_us": 1e6, "b_us": 5e5, "delta_us": -5e5})
+    );
+    assert_eq!(call("tune_recipe", json!({}))["recipe"]["shape"], json!([]));
+    let gate = |max: f64| json!({"ask": patch, "prompts": ["p"], "tokens": 1, "max_mean_kl": max});
+    assert_eq!(call("tune_quality_gate", gate(0.1))["pass"], true);
+    assert_eq!(call("tune_quality_gate", gate(1e-6))["pass"], false);
+    let params = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
+    let unknown = ask(
+        &mut servers,
+        json!({"id": 2, "method": "tools/call", "params": params}),
+    );
+    assert_eq!(unknown["result"]["isError"], true);
 }

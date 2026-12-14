@@ -1,5 +1,6 @@
 //! `tune`: scriptable knob tuning and kernel profiling.
 
+pub(crate) mod live;
 mod store;
 #[cfg(test)]
 mod tune_test;

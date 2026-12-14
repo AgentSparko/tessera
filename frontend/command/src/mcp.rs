@@ -3,6 +3,7 @@
 use crate::progress::Notify;
 use crate::source::{Origin, Stop, builtins, split};
 use crate::task::{Entry, describe, entries as all_entries};
+use crate::tune::live;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -42,6 +43,8 @@ pub(crate) struct Halt {
 #[derive(Default)]
 pub struct Servers {
     running: BTreeMap<String, Child>,
+    /// Each running server's base URL.
+    urls: BTreeMap<String, String>,
     /// Servers started so far. Names each port file.
     started: u32,
 }
@@ -50,6 +53,7 @@ impl Run<&mut Servers> for Halt {
     fn run(self, servers: &mut Servers, sink: &mut dyn Sink) -> Result<(), Error> {
         let unknown = || format!("{}: unknown handle", self.handle);
         let mut child = servers.running.remove(&self.handle).ok_or_else(unknown)?;
+        servers.urls.remove(&self.handle);
         let _ = child.kill();
         let status = child.wait()?;
         sink.record(json!({"handle": self.handle, "status": status.to_string()}));
@@ -90,6 +94,7 @@ impl Servers {
         let handle = format!("serve-{}", child.id());
         let url = format!("http://127.0.0.1:{port}");
         self.running.insert(handle.clone(), child);
+        self.urls.insert(handle.clone(), url.clone());
         sink.record(json!({"handle": handle, "url": format!("{url}/v1")}));
         let ready = format!("the model is ready when {url}/health answers 200");
         sink.note(&format!(
@@ -111,6 +116,19 @@ fn bound_port(child: &mut Child, port_file: &Path) -> Result<u16, Error> {
             return Err(format!("serve exited before it listened: {status}").into());
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Servers {
+    /// The URL that `args` names by `url` or `handle`.
+    fn url_of(&self, args: &Map<String, Value>) -> Result<String, String> {
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            return Ok(url.into());
+        }
+        let handle = args.get("handle").and_then(Value::as_str);
+        let handle = handle.ok_or("give `url` or `handle`")?;
+        let unknown = || format!("{handle}: unknown handle");
+        self.urls.get(handle).cloned().ok_or_else(unknown)
     }
 }
 
@@ -212,6 +230,7 @@ pub fn tools() -> Vec<Value> {
         }
         out.push(json!({"name": e.name, "description": e.about, "inputSchema": schema}));
     }
+    out.extend(live::tools());
     out.push(
         json!({"name": Halt::NAME, "description": Halt::ABOUT, "inputSchema": Halt::schema()}),
     );
@@ -280,7 +299,11 @@ fn call(servers: &mut Servers, params: &Value) -> Result<Value, (i64, String)> {
         out: Collect::default(),
         token,
     };
-    let ran = if name == Halt::NAME {
+    let ran = if live::owns(name) {
+        let url = servers.url_of(&args).map_err(Stop::Failed);
+        url.and_then(|url| live::call(name, &url, &args).map_err(Stop::Failed))
+            .map(|value| out.record(value))
+    } else if name == Halt::NAME {
         Halt::from_json(&Value::Object(args))
             .map_err(|e| Stop::Failed(e.0))
             .and_then(|halt| {

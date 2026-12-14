@@ -1,7 +1,7 @@
 use super::mcp::{Servers, answer};
 use serde_json::{Value, json};
 
-fn ask(servers: &mut Servers, message: Value) -> Value {
+pub(crate) fn ask(servers: &mut Servers, message: Value) -> Value {
     answer(servers, &message.to_string()).unwrap_or_default()
 }
 
@@ -45,6 +45,12 @@ fn answers_the_protocol() {
             "embed",
             "image",
             "tag",
+            "tune_schema",
+            "tune_recipe",
+            "tune_explain",
+            "tune_apply",
+            "tune_measure",
+            "tune_quality_gate",
             "stop",
         ]
     );
