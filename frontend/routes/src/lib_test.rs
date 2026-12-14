@@ -6,7 +6,24 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Generator, Params, Read, Score, Sink};
+use tessera_tasks::api::{
+    AsrStream, Generator, Params, Read, Score, Sink, StreamAsr, StreamAsrConfig, StreamAsrInfo,
+};
+struct AsrOnly;
+impl StreamAsr for AsrOnly {
+    fn info(&self) -> StreamAsrInfo {
+        StreamAsrInfo {
+            model: "asr",
+            sample_rate: 16_000,
+            frame_ms: 80,
+            default_lookahead: 0,
+            supported_lookaheads: vec![0],
+        }
+    }
+    fn open_stream(&self, _: &StreamAsrConfig) -> Result<Box<dyn AsrStream>, Error> {
+        Err("unused".into())
+    }
+}
 #[test]
 fn health_waits() {
     let empty: Slot = Arc::new(OnceLock::new());
@@ -87,6 +104,28 @@ fn speculative_usage() {
     let (_, sse) = call(&slot, "/v1/chat/completions", Some(stream));
     let last = crate::mocks::events(&sse).pop().unwrap();
     assert_eq!(last["usage"]["speculative"], want);
+}
+/// Conversations need both a generator and streaming ASR.
+#[test]
+fn conversation_card() {
+    let mock = Arc::new(MockGenerator::default());
+    let card = |change: fn(&mut Model)| {
+        let slot = crate::mocks::loaded_as(&mock, change);
+        json(&slot, "/v1/models/m", None).1
+    };
+    let both = card(|m| m.stream_asr = Some(Arc::new(AsrOnly)));
+    assert_eq!(
+        (&both["realtime"], &both["conversation"]),
+        (&json!(true), &json!(true))
+    );
+    let asr_only = card(|m| {
+        m.generator = None;
+        m.stream_asr = Some(Arc::new(AsrOnly));
+    });
+    assert_eq!(asr_only["realtime"], true);
+    assert!(asr_only.get("conversation").is_none());
+    let text = card(|_| {});
+    assert!(text.get("conversation").is_none() && text.get("realtime").is_none());
 }
 #[test]
 fn retrieve_model() {

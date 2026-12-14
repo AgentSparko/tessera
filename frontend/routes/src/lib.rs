@@ -326,6 +326,9 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
     if let Some(a) = m.stream_asr.as_deref() {
         let info = a.info();
         out["realtime"] = true.into();
+        if m.generator.is_some() {
+            out["conversation"] = true.into();
+        }
         out["stream_asr_model"] = info.model.into();
         out["stream_asr_sample_rate"] = info.sample_rate.into();
         out["stream_asr_frame_ms"] = info.frame_ms.into();
