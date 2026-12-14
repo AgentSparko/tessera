@@ -1,11 +1,11 @@
 //! Decode and split-K reduction for picked trellis experts on Metal.
 
 use crate::trellis_metal::{
-    BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed, lut_smem, metal_form,
+    BLOCK, DEC_SMEM, EPI_BIAS, GUESS, MetalSite, THREADS, fixed, lut_smem, metal_form,
 };
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
+use tessera_lower::sites::{Coded, Unscaled};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 use tessera_mem::trellis::parse_mix_half;
 
@@ -263,14 +263,16 @@ pub(crate) fn split_way(
     sizes = [self.shape[0], self.shape[1], self.splits],
     work = self.shape[0] * self.shape[1] * self.splits,
     guess = GUESS,
-    accepts = form.name() == "f32",
-    emits = crate::f32_only,
+    accepts = reduce_accepts,
+    emits = form.name() == if self.y_bf16 { "bf16" } else { "f32" },
     needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
     source = fixed("tm_reduce"),
     launches = reduce_launches,
     load = reduce_load,
-    load_key = tessera_lower::load_key((self.shape, self.splits, self.turned, self.scaled, self.epi)),
+    load_key = tessera_lower::load_key((
+        self.shape, self.splits, self.turned, self.scaled, self.epi, self.y_bf16, self.bias_bf16,
+    )),
 )]
 pub(crate) struct MetalReduce {
     pub(crate) shape: [usize; 2],
@@ -278,6 +280,17 @@ pub(crate) struct MetalReduce {
     pub(crate) turned: bool,
     pub(crate) scaled: bool,
     pub(crate) epi: u32,
+    pub(crate) y_bf16: bool,
+    pub(crate) bias_bf16: bool,
+}
+
+fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
+    let bias_idx = 1 + usize::from(r.scaled);
+    if (r.epi & EPI_BIAS) != 0 && input == bias_idx {
+        form.name() == if r.bias_bf16 { "bf16" } else { "f32" }
+    } else {
+        form.name() == "f32"
+    }
 }
 
 fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
@@ -287,14 +300,16 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
         reads.push((4 * n) as f64);
     }
     if (r.epi & EPI_BIAS) != 0 {
-        reads.push((4 * n) as f64);
+        let b = if r.bias_bf16 { 2 } else { 4 };
+        reads.push((b * n) as f64);
     }
+    let out_b = if r.y_bf16 { 2 } else { 4 };
     Some(Load {
         threads: (n / BLOCK) * m.div_ceil(64) * THREADS,
         group: THREADS,
         trips: r.splits as f64,
         reads,
-        written: (4 * m * n) as f64,
+        written: (out_b * m * n) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -308,7 +323,11 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     } else {
         step.read(0)
     };
-    let mask = usize::from(r.turned) | (usize::from(r.scaled) << 1) | ((r.epi as usize) << 2);
+    let mask = usize::from(r.turned)
+        | (usize::from(r.scaled) << 1)
+        | ((r.epi as usize) << 2)
+        | (usize::from(r.y_bf16) << 5)
+        | (usize::from(r.bias_bf16) << 6);
     let mut args = vec![step.read(0), svh, step.out()];
     args.extend([m, n, r.splits, mask].map(Arg::count));
     args.push(bias);
@@ -323,20 +342,21 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     sizes = [self.shape[0], self.shape[1]],
     work = self.shape[0] * self.shape[1],
     guess = GUESS,
-    accepts = form.name() == "f32",
+    accepts = form.name() == if input == 0 && self.x_bf16 { "bf16" } else { "f32" },
     emits = crate::f32_only,
     needs = Needs::metal(turn_in_threads(self.shape[0], self.swiz), 0),
     order = Order::PerConfig,
     source = fixed(if self.swiz { "tm_turn_in_swiz" } else { "tm_turn_in_pf" }),
     launches = turn_in_launches,
     load = turn_in_load,
-    load_key = tessera_lower::load_key((self.shape, self.turned, self.swiz, self.pad)),
+    load_key = tessera_lower::load_key((self.shape, self.turned, self.swiz, self.pad, self.x_bf16)),
 )]
 pub(crate) struct MetalTurnIn {
     pub(crate) shape: [usize; 2],
     pub(crate) turned: bool,
     pub(crate) swiz: bool,
     pub(crate) pad: usize,
+    pub(crate) x_bf16: bool,
 }
 
 fn turn_in_threads(m: usize, swiz: bool) -> usize {
@@ -355,7 +375,8 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
     let [m, k] = t.shape;
     let m_out = turn_in_rows(t);
     let th = turn_in_threads(m, t.swiz);
-    let mut reads = vec![(4 * m * k) as f64];
+    let in_b = if t.x_bf16 { 2 } else { 4 };
+    let mut reads = vec![(in_b * m * k) as f64];
     if t.turned {
         reads.push((4 * k) as f64);
     }
@@ -373,10 +394,73 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
 fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     let [m, k] = t.shape;
     let suh = if t.turned { step.read(1) } else { step.read(0) };
-    let flags = usize::from(t.turned) | (usize::from(t.pad > 0) << 1);
+    let flags =
+        usize::from(t.turned) | (usize::from(t.pad > 0) << 1) | (usize::from(t.x_bf16) << 2);
     let mut args = vec![step.read(0), suh, step.out()];
     args.extend([m, k, flags].map(Arg::count));
     let th = turn_in_threads(m, t.swiz);
     let shape = Shape::grid((k / BLOCK, turn_in_rows(t).div_ceil(8)), th);
     vec![Launch { args, shape }]
+}
+
+pub(crate) fn bf16_flag(name: &str) -> Option<bool> {
+    match name {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    }
+}
+
+/// Matches `Hadamard(Matmul(Hadamard(Mul(x, suh)), w))` without trailing `svh`.
+pub(crate) fn find_unscaled(
+    tree: &Tree,
+    at: T,
+    epi: u32,
+    bias: Option<(T, bool)>,
+    out_bf16: Option<bool>,
+) -> Option<Result<MetalSite, String>> {
+    let Unscaled { x, w, suh, block } = tree.site::<Unscaled>(at)?;
+    let form = tree.node(w).form;
+    if block != BLOCK as u32 || !form.name().starts_with("trellis") {
+        return None;
+    }
+    let Some(mid_bf16) = bf16_flag(tree.node(at).form.name()) else {
+        return Some(Err(format!("output form {}", tree.node(at).form.name())));
+    };
+    let Some((bits, book)) = metal_form(form.name()) else {
+        return Some(Err(format!("unsupported trellis form {}", form.name())));
+    };
+    let [n, k] = tree.node(w).shape[..] else {
+        return Some(Err("trellis weight is not 2D".into()));
+    };
+    if !tree.leaf(w) {
+        return Some(Err("trellis weight is not a direct leaf".into()));
+    }
+    if !n.is_multiple_of(BLOCK) || !k.is_multiple_of(BLOCK) {
+        return Some(Err(format!("shape {n}x{k} must divide by {BLOCK}")));
+    }
+    let Some(x_bf16) = bf16_flag(tree.node(x).form.name()) else {
+        return Some(Err(format!("input form {}", tree.node(x).form.name())));
+    };
+    let m = tree.elements(x) / k;
+    if m == 0 {
+        return Some(Err("m=0".into()));
+    }
+    if tree.elements(suh) != k || tree.node(suh).form.name() != "f32" {
+        return Some(Err("rotation scale mismatch".into()));
+    }
+    let (bias_t, bias_bf16) = bias.map_or((None, false), |(t, b)| (Some(t), b));
+    Some(Ok(MetalSite {
+        shape: [m, n, k],
+        bits,
+        book,
+        form,
+        xw: [x, w],
+        turn: [Some(suh), None],
+        x_bf16,
+        y_bf16: out_bf16.unwrap_or(mid_bf16),
+        bias_bf16,
+        epi,
+        bias: bias_t,
+    }))
 }

@@ -442,6 +442,30 @@ static inline void tm_dec1_run(
     }
 }
 
+static inline float4 tm_from_bf16_4(ushort4 q) {
+    return as_type<float4>(uint4(q) << 16u);
+}
+
+static inline ushort4 tm_to_bf16_4(float4 v) {
+    uint4 b = as_type<uint4>(v);
+    return ushort4((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+static inline ushort tm_to_bf16_1(float v) {
+    uint b = as_type<uint>(v);
+    return ushort((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+static inline float4 tm_load_x4(device const float *x, ulong off, bool bf16) {
+    if (bf16) return tm_from_bf16_4(*(device const ushort4 *)((device const ushort *)x + off));
+    return *(device const float4 *)(x + off);
+}
+
+static inline void tm_store_y4(device float *out, ulong off, float4 v, bool bf16) {
+    if (bf16) *(device ushort4 *)((device ushort *)out + off) = tm_to_bf16_4(v);
+    else *(device float4 *)(out + off) = v;
+}
+
 // Stages input block `b` for every `step`-th row.
 template <uint TM, bool INDEXED, typename E, uint XS_S>
 static inline void tm_pf_stage(
@@ -457,14 +481,15 @@ static inline void tm_pf_stage(
     uint step,
     uint lane,
     threadgroup E xs[TM * 8u][XS_S],
-    threadgroup const uint *row_ids) {
+    threadgroup const uint *row_ids,
+    bool x_bf16 = false) {
     uint col = (b << 7u) + (lane << 2u);
     float4 sc = turned ? *(device const float4 *)(su + col) : float4(1.0f);
     for (uint r = simd; r < TM * 8u; r += step) {
         float4 v = float4(0.0f);
         if (r < nr) {
             uint xr = INDEXED ? (row_ids[r] / repeat) : (r0 + r);
-            v = *(device const float4 *)(x + ulong(xr) * k + col);
+            v = tm_load_x4(x, ulong(xr) * k + col, x_bf16);
             if (turned) v = tm_turn_in(v, sc, lane);
         }
         tm_put4(&xs[r][lane << 2u], v);
@@ -504,7 +529,7 @@ kernel void tm_turn_in_pf(
         if (turned & 2u) out[(ulong(row) * k + col) >> 2u] = half4(0.0h);
         return;
     }
-    float4 xv = *(device const float4 *)(x + ulong(row) * k + col);
+    float4 xv = tm_load_x4(x, ulong(row) * k + col, (turned & 4u) != 0u);
     if (turned & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
     out[(ulong(row) * k + col) >> 2u] = half4(xv);
 }
@@ -518,8 +543,8 @@ kernel void tm_turn_in_swiz(
     uint simd = tid >> 5u, lane = tid & 31u, row = tg.y * 8u + simd, blk = tg.x;
     if (row >= m || blk >= (k >> 7u)) return;
     uint col = (blk << 7u) + (lane << 2u);
-    float4 xv = *(device const float4 *)(x + ulong(row) * k + col);
-    if (turned) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+    float4 xv = tm_load_x4(x, ulong(row) * k + col, (turned & 4u) != 0u);
+    if (turned & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
     half2 a0 = half2(half(xv.x), half(xv.y));
     half2 a1 = half2(half(xv.z), half(xv.w));
     half2 b0 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a0), ushort(2u)));
@@ -639,6 +664,8 @@ static inline void tm_decM_swiz_body(
 
     uint lcol = (simd << 4u) + cc;
     uint epi = (turned >> 4u) & 7u;
+    bool y_bf16 = (turned & 512u) != 0u;
+    bool bias_bf16 = (turned & 1024u) != 0u;
     if (ks > 1u) {
         if (rr == 0u) {
             device float *pp = out + (ulong(ob) * ks + p) * M * 128u;
@@ -652,20 +679,26 @@ static inline void tm_decM_swiz_body(
         if (rr == 0u) {
             uint c0 = (ob << 7u) + lcol;
             uint c1 = c0 + 8u;
-            float b0 = (epi & 1u) ? bias[c0] : 0.0f;
-            float b1 = (epi & 1u) ? bias[c1] : 0.0f;
+            float b0 = (epi & 1u) ? (bias_bf16 ? as_type<float>(uint(((device const ushort *)bias)[c0]) << 16u) : bias[c0]) : 0.0f;
+            float b1 = (epi & 1u) ? (bias_bf16 ? as_type<float>(uint(((device const ushort *)bias)[c1]) << 16u) : bias[c1]) : 0.0f;
             #pragma unroll
             for (uint r = 0u; r < M; r++) {
                 float4 v = tm_epi_act4(float4(acc0[r] + b0, acc1[r] + b1, 0.0f, 0.0f), epi);
-                out[ulong(r) * n + c0] = v.x;
-                out[ulong(r) * n + c1] = v.y;
+                if (y_bf16) {
+                    device ushort *obuf = (device ushort *)out;
+                    obuf[ulong(r) * n + c0] = tm_to_bf16_1(v.x);
+                    obuf[ulong(r) * n + c1] = tm_to_bf16_1(v.y);
+                } else {
+                    out[ulong(r) * n + c0] = v.x;
+                    out[ulong(r) * n + c1] = v.y;
+                }
             }
         }
     } else {
         constexpr uint OS_R = (M < 4u) ? M : 4u;
         uint base = (ob << 7u) + (lane << 2u);
         float4 sc = (scale_out && simd < OS_R) ? *(device const float4 *)(svh + base) : float4(1.0f);
-        float4 b4 = ((epi & 1u) && simd < OS_R) ? *(device const float4 *)(bias + base) : float4(0.0f);
+        float4 b4 = ((epi & 1u) && simd < OS_R) ? tm_load_x4(bias, base, bias_bf16) : float4(0.0f);
         #pragma unroll
         for (uint r0 = 0u; r0 < M; r0 += OS_R) {
             if (r0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -681,7 +714,7 @@ static inline void tm_decM_swiz_body(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd < OS_R && r0 + simd < M) {
                 float4 y = tm_turn_out(tm_get4(&os[simd][lane << 2u]), sc, lane);
-                *(device float4 *)(out + ulong(r0 + simd) * n + base) = tm_epi_act4(y + b4, epi);
+                tm_store_y4(out, ulong(r0 + simd) * n + base, tm_epi_act4(y + b4, epi), y_bf16);
             }
         }
     }
@@ -764,7 +797,7 @@ static inline void tm_pf_dense_body(
             }
         } else {
             tm_pf_stage<TM, false, half, TM_XS_STRIDE>(
-                x, suh, k, kb, r0, nr, 1u, turn_in, simd, 8u, lane, xs, nullptr);
+                x, suh, k, kb, r0, nr, 1u, turn_in, simd, 8u, lane, xs, nullptr, (turned & 256u) != 0u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -795,9 +828,11 @@ static inline void tm_pf_dense_body(
     uint base = (ob << 7u) + (lane << 2u);
     bool turn_out = (turned & 2u) != 0u;
     bool rot_out = HALF_IN && ((turned & 128u) != 0u);
+    bool y_bf16 = (turned & 512u) != 0u;
+    bool bias_bf16 = (turned & 1024u) != 0u;
     uint epi = (turned >> 4u) & 7u;
     float4 sc = ((turned & 4u) != 0u) ? *(device const float4 *)(svh + base) : float4(1.0f);
-    float4 b4 = (epi & 1u) ? *(device const float4 *)(bias + base) : float4(0.0f);
+    float4 b4 = (epi & 1u) ? tm_load_x4(bias, base, bias_bf16) : float4(0.0f);
     float4 sn = rot_out ? *(device const float4 *)(suh + base) : float4(1.0f);
     for (uint tm = 0u; tm < TM; tm++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -817,7 +852,7 @@ static inline void tm_pf_dense_body(
                     v = tm_turn_in(v, sn, lane);
                     *(device half4 *)((device half *)out + ulong(r0 + r) * n + base) = half4(v);
                 } else {
-                    *(device float4 *)(out + ulong(r0 + r) * n + base) = v;
+                    tm_store_y4(out, ulong(r0 + r) * n + base, v, y_bf16);
                 }
             }
         }
@@ -940,15 +975,16 @@ kernel void tm_reduce(
     if (ob >= (n >> 7u)) return;
     uint simd = tid >> 5u, lane = tid & 31u, base = (ob << 7u) + (lane << 2u);
     bool turn_out = (turned & 1u) != 0u, scale_out = (turned & 2u) != 0u;
+    bool y_bf16 = (turned & 32u) != 0u, bias_bf16 = (turned & 64u) != 0u;
     uint epi = (turned >> 2u) & 7u;
     float4 sc = scale_out ? *(device const float4 *)(svh + base) : float4(1.0f);
-    float4 b4 = (epi & 1u) ? *(device const float4 *)(bias + base) : float4(0.0f);
+    float4 b4 = (epi & 1u) ? tm_load_x4(bias, base, bias_bf16) : float4(0.0f);
     uint r0 = tg.y * 64u, r1 = min(m, r0 + 64u);
     for (uint r = r0 + simd; r < r1; r += 8u) {
         device const float *pb = part + ulong(ob) * ks * m * 128u + ulong(r) * 128u + (lane << 2u);
         float4 sum = float4(0.0f);
         for (uint p = 0u; p < ks; p++) sum += *(device const float4 *)(pb + ulong(p) * m * 128u);
         if (turn_out) sum = tm_turn_out(sum, sc, lane);
-        *(device float4 *)(out + ulong(r) * n + base) = tm_epi_act4(sum + b4, epi);
+        tm_store_y4(out, ulong(r) * n + base, tm_epi_act4(sum + b4, epi), y_bf16);
     }
 }

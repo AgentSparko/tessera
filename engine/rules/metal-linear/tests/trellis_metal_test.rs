@@ -386,4 +386,40 @@ fn knobs_tuned_parity() {
     check(p3, 1, 1, 2048, &sk, &[sw, "tm_pmcgx_k3_d1", red]);
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);
+    // Native bf16 inputs and outputs across decode and prefill.
+    let bf = named("bf16").unwrap();
+    let f4 = named("trellis_k4_mul1").unwrap();
+    for (mode, rows, inp, specs) in [
+        (1u8, 1usize, INP, &[][..]),
+        (1, 12, INP, &[][..]),
+        (1, 64, INP, &[][..]),
+        (5, 64, INP, &[][..]),
+        (1, 1, 512, &["splits=2"][..]),
+    ] {
+        let g = dense_graph_shape(mode, inp, OUT);
+        let raw = pack_codes(inp, 8, &mut draws);
+        let (su, sv, x) = (
+            noise(vec![inp], &mut draws),
+            noise(vec![OUT], &mut draws),
+            noise(vec![rows, inp], &mut draws),
+        );
+        let pins = Pins::default().pin("w", f4).activations(bf).outputs(bf);
+        let mut dev = Device::guess(&settings).favoring(RULE).pinned(pins);
+        for s in specs {
+            dev.knobs.parse(&format!("{RULE}:{s}")).unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| s.rule != "hadamard" && s.rule != "map")
+        );
+        let (got, want) = outputs(&settings, plan, &g, (f4, &raw, &su, &sv), x);
+        assert_cos(
+            got.floats().unwrap(),
+            want.floats().unwrap(),
+            0.998,
+            &format!("bf16 m={rows}"),
+        );
+    }
 }
