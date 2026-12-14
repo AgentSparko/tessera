@@ -406,7 +406,7 @@ fn hc_mix_exact_rejects() {
 }
 /// Values on a 1/8 grid tie at the threshold.
 #[test]
-fn top_k_ties_match() {
+fn top_k_ties() {
     let Some(settings) = cuda() else { return };
     let mut rng = Noise(4099);
     for (rows, width, k, knob) in [

@@ -2,20 +2,11 @@
 
 use tessera_rules as _;
 
-#[test]
-fn cases_match() {
-    let dir = tessera_rule_cases::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
-    tessera_rule_cases::testing::check_dir(
-        &dir,
-        &[
-            "cuda_bf16_multi",
-            "cuda_fp8_g128",
-            "cuda_fp8_g128_mma",
-            "cuda_gdn_ab",
-            "cuda_picked_bf16",
-            "fast_mm_near",
-            "cuda_resid_gate_norm",
-            "cuda_resid_gate_small",
-        ],
-    );
-}
+tessera_rule_cases::cases_shards!(
+    bf16_multi_cases_match: "bf16_multi.json" => ["cuda_bf16_multi"];
+    fp8_g128_cases_match: "fp8_g128.json" => ["cuda_fp8_g128", "cuda_fp8_g128_mma"];
+    gdn_ab_cases_match: "gdn_ab.json" => ["cuda_gdn_ab"];
+    near_bf16_cases_match: "near_bf16.json" => ["fast_mm_near"];
+    picked_bf16_cases_match: "picked_bf16.json" => ["cuda_picked_bf16"];
+    resid_gate_cases_match: "resid_gate.json" => ["cuda_resid_gate_norm", "cuda_resid_gate_small"];
+);

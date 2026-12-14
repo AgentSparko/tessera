@@ -41,6 +41,35 @@ macro_rules! cases_test {
     };
 }
 
+/// One test per named file, and `other_cases_match` for the rest.
+#[macro_export]
+macro_rules! cases_shards {
+    ($($name:ident: $file:literal => [$($rule:literal),* $(,)?]);+ $(;)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+                $crate::testing::check_files(
+                    &dir,
+                    $crate::testing::Files::Only($file),
+                    &[$($rule),*],
+                );
+            }
+        )+
+        #[test]
+        fn other_cases_match() {
+            let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+            $crate::testing::check_files(&dir, $crate::testing::Files::Except(&[$($file),+]), &[]);
+        }
+    };
+}
+
+/// The case files one check runs.
+pub enum Files<'a> {
+    Only(&'a str),
+    Except(&'a [&'a str]),
+}
+
 /// One case's outcome for `TESSERA_CASES_REPORT`.
 #[derive(Serialize)]
 struct Record {
@@ -77,7 +106,7 @@ fn report_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Appends JSONL case records to `path`.
+/// Appends JSONL records in one write, so lines stay whole.
 fn write_report(path: &Path, records: &[Record]) {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -89,10 +118,13 @@ fn write_report(path: &Path, records: &[Record]) {
         .append(true)
         .open(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut text = Vec::new();
     for rec in records {
-        let line = serde_json::to_string(rec).expect("report record serializes");
-        writeln!(file, "{line}").unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_json::to_writer(&mut text, rec).expect("report record serializes");
+        text.push(b'\n');
     }
+    file.write_all(&text)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
 /// Cases that share one signature, so one may dominate another.
@@ -105,13 +137,29 @@ pub struct Group {
 
 /// Runs each case in `dir`. Each of `ours` must win.
 pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
+    check_files(dir, Files::Except(&[]), ours)
+}
+
+/// Runs the cases of `files`. Each of `ours` must win.
+pub fn check_files(dir: &Path, files: Files, ours: &[&str]) -> Vec<Group> {
+    let mut cases = load(dir, &files);
+    let mut failed = Vec::new();
+    let mut groups = Vec::new();
+    match files {
+        Files::Only(name) => assert!(!cases.is_empty(), "{name} has no cases"),
+        Files::Except(names) => {
+            // Check dominance across the whole directory once, before filtering.
+            groups = self::groups(&cases);
+            failed = dominance(&cases, &groups);
+            if !names.is_empty() {
+                cases.retain(|case| !names.contains(&case.file.as_str()));
+            }
+        }
+    }
     let runs = runs();
-    let cases = load(dir);
     let mut won: Vec<&'static str> = Vec::new();
     // Rules a required GPU must run, and rules it ran.
     let (mut owed, mut ran): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
-    let groups = groups(&cases);
-    let mut failed = dominance(&cases, &groups);
     let report = report_path();
     let mut records: Vec<Record> = Vec::new();
     let mut elsewhere = 0;
@@ -290,17 +338,21 @@ fn needs_gpu(case: &Case) -> bool {
     case.want.picks() && (own || live)
 }
 
-/// Every case in `dir`'s JSON files, in file name order.
-fn load(dir: &Path) -> Vec<Case> {
-    let listing = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+/// The directory check catches duplicate names across files.
+fn load(dir: &Path, files: &Files<'_>) -> Vec<Case> {
     let mut paths = Vec::new();
-    for item in listing {
-        let path = item.expect("a directory entry").path();
-        if path.extension().is_some_and(|x| x == "json") {
-            paths.push(path);
+    if let Files::Only(name) = files {
+        paths.push(dir.join(name));
+    } else {
+        let listing = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        for item in listing {
+            let path = item.expect("a directory entry").path();
+            if path.extension().is_some_and(|x| x == "json") {
+                paths.push(path);
+            }
         }
+        paths.sort();
     }
-    paths.sort();
     assert!(!paths.is_empty(), "{} has no JSON cases", dir.display());
     let mut cases: Vec<Case> = Vec::new();
     for path in paths {

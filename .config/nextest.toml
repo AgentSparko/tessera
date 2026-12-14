@@ -2,6 +2,7 @@
 # nothing. Tests that load a real checkpoint run one at a time.
 [test-groups]
 checkpoint = { max-threads = 1 }
+gpu-cases = { max-threads = 2 }
 
 # Every test is killed after 60 s. Checkpoint tests get 5 min.
 [profile.default]
@@ -50,6 +51,11 @@ store-success-output = true
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 5 }
 failure-output = "immediate-final"
+
+# Keep the two original case binaries' GPU concurrency as their file count grows.
+[[profile.hwtest.overrides]]
+filter = 'binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-rules::cases_test)'
+test-group = 'gpu-cases'
 
 [profile.hwtest.junit]
 path = "junit.xml"
