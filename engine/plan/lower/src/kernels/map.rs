@@ -6,14 +6,14 @@ use crate::form::{F32_FORM, Load as Stored, plain, writable};
 use crate::rule::Draft;
 use crate::sites;
 use crate::sites::After;
-use crate::tree::{T, Tree};
+use crate::tree::{T, Term, Tree};
 use crate::{Arg, Launch, Shape, Source};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Param, Stmt, Ty};
 use tessera_codegen::prelude::*;
 use tessera_codegen::stage::Row;
-use tessera_graph::{Act, DType};
+use tessera_graph::{Act, DType, Op, View};
 use tessera_work::Load;
 
 /// Adds `count` f32 operands `a0..` to `body`, at `at`.
@@ -514,13 +514,45 @@ fn float_form(f: &dyn Stored) -> bool {
     )
 }
 
+/// Peels leading-axis expands into a repeating operand span.
+fn peel_expand(tree: &Tree, t: T, len: usize) -> Option<(T, usize)> {
+    let (mut cur, mut peeled) = (t, false);
+    while !tree.output(cur) && !tree.end(cur) {
+        let node = tree.node(cur);
+        let inner = match &node.term {
+            Term::Op(Op::View(View::Reshape(_))) => node.args[0],
+            Term::Op(Op::View(View::Expand { axis, .. }))
+                if node.shape[..*axis as usize].iter().all(|&d| d == 1) =>
+            {
+                peeled = true;
+                node.args[0]
+            }
+            _ => break,
+        };
+        if tree.node(inner).form.name() != node.form.name() {
+            return None;
+        }
+        cur = inner;
+    }
+    let n = tree.elements(cur);
+    (peeled && n > 0 && n < len && len.is_multiple_of(n)).then_some((cur, n))
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sites::Chain {
         stages,
-        reads,
+        mut reads,
         len,
-        spans,
+        mut spans,
     } = tree.site(at)?;
+    for (read, span) in reads[1..].iter_mut().zip(&mut spans) {
+        if span.is_none()
+            && let Some((inner, n)) = peel_expand(tree, *read, len)
+        {
+            *read = inner;
+            *span = Some(n);
+        }
+    }
     let forms: Vec<&'static dyn Stored> = reads.iter().map(|r| plain(tree.node(*r).form)).collect();
     let out = writable(tree.node(at).form);
     let wide = len > 0

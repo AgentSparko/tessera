@@ -346,3 +346,27 @@ fn clamp_swiglu_posts() {
         assert_eq!(lower(&g, 0, &[(Rows, 8)], &dev).unwrap().steps.len(), 1);
     }
 }
+
+#[test]
+fn map_peels_expand() {
+    let steps = |seqs: u64| {
+        let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
+        let full = f32t(vec![seqs.into(), Rows.into(), 8u64.into()]);
+        let one = f32t(vec![seqs.into(), 1u64.into(), 8u64.into()]);
+        let (x, s) = (inp(&mut g, 0, full.clone()), inp(&mut g, 1, one.clone()));
+        let exp = push_node(
+            &mut g,
+            Op::View(View::Expand {
+                axis: 1,
+                to: Rows.into(),
+            }),
+            vec![s],
+            full.clone(),
+        );
+        let out = stage(&mut g, Stage::Mul, &[x, exp], full.clone());
+        push_entry(&mut g, &[(Role::Tokens, full), (Role::Tokens, one)], &[out]);
+        let dev = Device::default().adding(r("mock_view", propose_mock_view));
+        lower(&g, 0, &[(Rows, 8)], &dev).unwrap().steps.len()
+    };
+    assert_eq!((steps(1), steps(2)), (1, 2));
+}
