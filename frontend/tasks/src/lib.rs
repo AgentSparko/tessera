@@ -49,7 +49,7 @@ mod vision_test;
 pub mod worker;
 
 pub use audio::AudioTower;
-pub use clef::Clef;
+pub use clef::{ClefLoad, ClefWorker};
 pub use embed::{Embedder, Threaded};
 pub use generate::{Generate, Job, Queued, Steer};
 pub use guided::{Guides, guides};

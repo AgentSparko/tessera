@@ -313,3 +313,79 @@ fn hidden_step_matches_whole() {
         }
     }
 }
+
+#[test]
+fn ragged_matches_single() {
+    use tessera_engine::{PleStore, Row, StepRunner, Wants};
+    let c = parse_config(CONFIG, [3, 8]).unwrap();
+    let dir = tessera_testkit::Scratch::new("clef-hragged");
+    write(&dir, &c, true);
+    let seqs: [&[u32]; 3] = [&[3, 1, 4], &[1, 5, 9, 2, 6, 5, 3], &[5, 8, 9, 7, 9]];
+    let h = tessera_bundle_core::hidden_step(&dir, [3, 8], &Overrides::default(), None)
+        .unwrap()
+        .unwrap();
+    let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
+    let recipe = Recipe {
+        pins: h.pins,
+        ..Recipe::default()
+    };
+    let s = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut sr = StepRunner::open(h.graph, 8, &recipe, &s).unwrap();
+    h.weights.each(|at, w| sr.load_one(at, w)).unwrap();
+    let mut want = Vec::new();
+    for ids in seqs {
+        let n = ids.len();
+        let rs: Vec<Row> = ids
+            .iter()
+            .enumerate()
+            .map(|(at, &token)| Row {
+                slot: 0,
+                token,
+                position: at as u32,
+            })
+            .collect();
+        let ins = [
+            Tensor::u32(vec![n], ids.to_vec()),
+            Tensor::u32(vec![n], (0..n as u32).collect()),
+            Tensor::u32(vec![n], vec![0; n]),
+            ple.fill(&rs, n).unwrap(),
+        ];
+        let out = sr.run_step(0, &ins, n, n - 1, 1, Wants::ALL).unwrap();
+        want.push(out[0].floats().unwrap().to_vec());
+    }
+    let total: usize = seqs.iter().map(|s| s.len()).sum();
+    let (mut toks, mut pos, mut slots, mut rs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (idx, ids) in seqs.iter().enumerate() {
+        toks.extend_from_slice(ids);
+        pos.extend(0..ids.len() as u32);
+        slots.extend(std::iter::repeat_n(idx as u32, ids.len()));
+        rs.extend(ids.iter().enumerate().map(|(at, &token)| Row {
+            slot: idx as u32,
+            token,
+            position: at as u32,
+        }));
+    }
+    let ins = [
+        Tensor::u32(vec![total], toks),
+        Tensor::u32(vec![total], pos),
+        Tensor::u32(vec![total], slots),
+        ple.fill(&rs, total).unwrap(),
+    ];
+    // Run twice to verify multi-slot pos==0 reset.
+    for _ in 0..2 {
+        let out = sr.run_step(0, &ins, total, 6, 3, Wants::ALL).unwrap();
+        let all = out[0].floats().unwrap();
+        let width = all.len() / total;
+        let mut at = 0;
+        for (ids, exp) in seqs.iter().zip(&want) {
+            let next = at + ids.len() * width;
+            for (a, b) in all[at..next].iter().zip(exp) {
+                assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            }
+            at = next;
+        }
+    }
+}

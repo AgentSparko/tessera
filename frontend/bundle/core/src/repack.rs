@@ -492,23 +492,23 @@ fn settle_upgrades(
 
 /// Repacks matching float 2D weights using `pick`.
 fn repack_matching(
-    mut bundle: crate::Bundle,
+    graph: &Graph,
+    weights: crate::Weights,
+    pins: Option<Pins>,
     parts: &Parts,
     moe: MoeShard,
     pick: impl Fn(usize, &[PathSeg]) -> [Option<Repack>; 2],
-) -> Result<crate::Bundle, Failure> {
+) -> Result<(crate::Weights, Pins), Failure> {
     let single = Parts::even(1);
     let parts = if parts.ranks() == 0 { &single } else { parts };
-    let mut pins = bundle
-        .pins
-        .unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
+    let mut pins = pins.unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
     let base = (parts.ranks() > 1)
-        .then(|| shard_mode(&bundle.graph, parts, &pins.shares(&bundle.graph), moe).ok())
+        .then(|| shard_mode(graph, parts, &pins.shares(graph), moe).ok())
         .flatten();
-    let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(bundle.graph.weights.len());
-    let mut upgrades: Vec<Option<Upgrade>> = vec![None; bundle.graph.weights.len()];
+    let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(graph.weights.len());
+    let mut upgrades: Vec<Option<Upgrade>> = vec![None; graph.weights.len()];
     let mut layers = 0u64;
-    for (idx, w) in bundle.graph.weights.iter().enumerate() {
+    for (idx, w) in graph.weights.iter().enumerate() {
         for seg in &w.path {
             if let PathSeg::Index(i) = *seg {
                 layers = layers.max(u64::from(i) + 1);
@@ -516,7 +516,7 @@ fn repack_matching(
         }
         let src = pins.form(&w.path);
         let placement = base.as_ref().map(|s| s.graph.weights[idx].ty.placement);
-        let dims = fixed_shape(&bundle.graph, &w.ty.shape.0);
+        let dims = fixed_shape(graph, &w.ty.shape.0);
         let picked = dims.and_then(|dims| {
             let cands = pick(idx, &w.path);
             let eligible = |t: Repack| {
@@ -550,47 +550,45 @@ fn repack_matching(
     }
     if let Some(base) = base.as_ref() {
         settle_upgrades(
-            &bundle.graph,
+            graph,
             &base.graph,
             (&pins, layers),
             (parts, moe),
             (&mut forms, &mut upgrades),
         );
     }
-    let rebuilt = crate::names::pins(&bundle.graph, &forms, layers);
+    let rebuilt = crate::names::pins(graph, &forms, layers);
     pins.weights = rebuilt.weights;
     pins.named = rebuilt.named;
-    bundle.weights = match bundle.weights {
+    let weights = match weights {
         crate::Weights::Streamed(inner) => crate::Weights::Streamed(Box::new(RepackStream {
             inner,
-            graph: bundle.graph.clone(),
+            graph: graph.clone(),
             pins: pins.clone(),
         })),
         crate::Weights::Held(all) => {
             let out = all
                 .into_iter()
                 .enumerate()
-                .map(|(at, w)| repack_at(&bundle.graph, &pins, at, w, None))
+                .map(|(at, w)| repack_at(graph, &pins, at, w, None))
                 .collect::<Result<Vec<_>, _>>()?;
             crate::Weights::Held(out)
         }
     };
-    bundle.pins = Some(pins);
-    Ok(bundle)
+    Ok((weights, pins))
 }
 
-/// Repacks float weights, keeping native floats in quantized checkpoints.
-pub(crate) fn repack_weights(
-    bundle: crate::Bundle,
+/// Repacks float matmul weights for any graph and weight stream.
+fn repack_graph(
+    graph: &Graph,
+    weights: crate::Weights,
+    pins: Option<Pins>,
     weight: Option<&str>,
     head: Option<&str>,
     parts: &Parts,
     moe: MoeShard,
-) -> Result<crate::Bundle, Failure> {
+) -> Result<(crate::Weights, Pins), Failure> {
     let keep_head = head == Some("native");
-    if weight.is_none() && (head.is_none() || keep_head) {
-        return Ok(bundle);
-    }
     let weight = weight.map(weight_repack).transpose()?;
     let fallback = weight
         .filter(|w| w.form.name() == "ec_mxfp8")
@@ -599,9 +597,8 @@ pub(crate) fn repack_weights(
         None | Some("native") => None,
         Some(form) => Some(head_repack(form)?),
     };
-    let matmuls = weight.map(|_| bundle.graph.matmul_weights());
-    let decoded = bundle
-        .weights
+    let matmuls = weight.map(|_| graph.matmul_weights());
+    let decoded = weights
         .stream_ref()
         .map(Stream::decoded_float)
         .unwrap_or_default();
@@ -610,7 +607,7 @@ pub(crate) fn repack_weights(
         matmuls.as_ref().is_some_and(|m| m[idx])
             && (!only_decoded || decoded.get(idx).copied().unwrap_or(false))
     };
-    repack_matching(bundle, parts, moe, |idx, path| {
+    repack_matching(graph, weights, pins, parts, moe, |idx, path| {
         if is_head(path) {
             if keep_head {
                 return [None, None];
@@ -624,6 +621,53 @@ pub(crate) fn repack_weights(
         let ok = can_weight(idx) && !keep_float(path);
         [weight.filter(|_| ok), fallback.filter(|_| ok)]
     })
+}
+
+/// Repacks float weights, keeping native floats in quantized checkpoints.
+pub(crate) fn repack_weights(
+    mut bundle: crate::Bundle,
+    weight: Option<&str>,
+    head: Option<&str>,
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<crate::Bundle, Failure> {
+    if weight.is_none() && (head.is_none() || head == Some("native")) {
+        return Ok(bundle);
+    }
+    let (weights, pins) = repack_graph(
+        &bundle.graph,
+        bundle.weights,
+        bundle.pins,
+        weight,
+        head,
+        parts,
+        moe,
+    )?;
+    bundle.weights = weights;
+    bundle.pins = Some(pins);
+    Ok(bundle)
+}
+
+/// Repacks float matmul weights of a hidden-state graph into `weight`.
+pub fn repack_hidden(
+    mut hidden: crate::Hidden,
+    weight: Option<&str>,
+) -> Result<crate::Hidden, Failure> {
+    let Some(form) = weight else {
+        return Ok(hidden);
+    };
+    let (weights, pins) = repack_graph(
+        &hidden.graph,
+        hidden.weights,
+        Some(hidden.pins),
+        Some(form),
+        None,
+        &Parts::even(1),
+        MoeShard::Ep,
+    )?;
+    hidden.weights = weights;
+    hidden.pins = pins;
+    Ok(hidden)
 }
 
 /// Repacks an untied float `head` projection of `bundle` into `form`.

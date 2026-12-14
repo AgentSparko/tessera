@@ -2,14 +2,20 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use tessera_bundle_core::arch::Spot;
 use tessera_bundle_core::names::repo;
 use tessera_bundle_core::{Overrides, pull};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::clef_head::{Config, program};
-use tessera_engine::{Filed, Graph, Pins, Tensor, Weight};
+use tessera_engine::progress::{Progress, Unit};
+use tessera_engine::{
+    Compute, Filed, Graph, Model, Pins, PleStore, Recipe, Row, Settings, StepRunner, Tensor, Wants,
+    Weight,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, CpError>;
@@ -221,11 +227,472 @@ impl Lexicon {
     }
 }
 
-/// Unique span row indices and compact mean-pool matrices.
-pub fn pack_spans(
+/// Scores added to options a field does not own.
+const OFF: f32 = -1e30;
+
+/// Schema-head buffers prepared off the GPU thread.
+pub struct PreparedHead {
+    span_ids: Vec<u32>,
+    last_id: u32,
+    fields: usize,
+    options: usize,
+    width: usize,
+    pool_f: Vec<f32>,
+    pool_o: Vec<f32>,
+    lexical: Vec<f32>,
+    owner: Vec<u32>,
+    kinds: Vec<u32>,
+    member: Vec<f32>,
+}
+
+impl PreparedHead {
+    fn inputs(self, rows: Tensor) -> [Tensor; 9] {
+        let spans = self.span_ids.len();
+        [
+            rows,
+            Tensor::u32(vec![spans], self.span_ids),
+            Tensor::u32(vec![1], vec![self.last_id]),
+            Tensor::f32(vec![self.fields, spans], self.pool_f),
+            Tensor::f32(vec![self.options, spans], self.pool_o),
+            Tensor::f32(vec![self.options, self.width], self.lexical),
+            Tensor::u32(vec![self.options], self.owner),
+            Tensor::u32(vec![self.fields], self.kinds),
+            Tensor::f32(vec![self.fields, self.options], self.member),
+        ]
+    }
+}
+
+/// Packs spans, lexicon means, and field masks for one record.
+pub fn prepare_head(
+    lexicon: &Lexicon,
+    ids: &[u32],
     questions: &[(usize, usize)],
     options: &[(usize, usize)],
-) -> (Tensor, Tensor, Tensor) {
+    owner: &[u32],
+    kinds: &[u32],
+) -> Result<PreparedHead> {
+    let (span_ids, pool_f, pool_o) = pack_spans(questions, options);
+    let mut lexical = Vec::with_capacity(options.len() * lexicon.width);
+    for &(from, to) in options {
+        lexical.extend(lexicon.mean(&ids[from..to])?);
+    }
+    let mut member = vec![OFF; kinds.len() * options.len()];
+    for (o, &f) in owner.iter().enumerate() {
+        member[f as usize * options.len() + o] = 0.0;
+    }
+    Ok(PreparedHead {
+        span_ids,
+        last_id: (ids.len() - 1) as u32,
+        fields: kinds.len(),
+        options: options.len(),
+        width: lexicon.width,
+        pool_f,
+        pool_o,
+        lexical,
+        owner: owner.to_vec(),
+        kinds: kinds.to_vec(),
+        member,
+    })
+}
+
+/// The recipe's `[config.pipeline]` bounds for Clef-2.
+#[derive(Clone, Copy)]
+pub struct ClefLimits {
+    /// Prompt tokens, the state cut to fit.
+    pub rows: usize,
+    pub fields: usize,
+    /// Options over all fields.
+    pub options: usize,
+    /// Concurrent requests per ragged backbone launch.
+    pub slots: usize,
+    /// Backbone rows per single-request prefill chunk.
+    pub chunk_rows: usize,
+    /// Max combined rows per ragged multi-slot batch.
+    pub batch_rows: usize,
+}
+
+impl ClefLimits {
+    /// Reads `[config.pipeline]` bounds, applying server overrides.
+    pub fn read(config: &Overrides, slots: Option<usize>, batch: Option<usize>) -> Result<Self> {
+        let read = config.read("pipeline", None, |k| Self {
+            rows: k.or(&["rows"], 16384),
+            fields: k.or(&["fields"], 64),
+            options: k.or(&["options"], 512),
+            slots: k.or(&["slots"], 4),
+            chunk_rows: k.or(&["chunk_rows"], 2048),
+            batch_rows: k.or(&["batch_rows"], 2048),
+        });
+        let mut l = read.map_err(|e| format!("clef [config.pipeline]:\n{e}"))?;
+        if let Some(s) = slots {
+            l.slots = s;
+        }
+        if let Some(b) = batch {
+            l.batch_rows = b;
+        }
+        let max = l.rows.max(1);
+        l.slots = l.slots.clamp(1, 64);
+        l.batch_rows = l.batch_rows.clamp(1, max);
+        l.chunk_rows = l.chunk_rows.clamp(1, l.batch_rows);
+        Ok(l)
+    }
+}
+
+/// Max coalesce window when peer requests are preparing concurrently.
+const COALESCE: Duration = Duration::from_millis(5);
+
+struct Job {
+    ids: Vec<u32>,
+    head: PreparedHead,
+    scope: Option<tessera_engine::check::Scope>,
+    reply: mpsc::Sender<Result<Vec<f32>>>,
+}
+
+type Queued = (Job, ClefFlight);
+
+/// RAII in-flight request counter for adaptive micro-batch coalescing.
+pub struct ClefFlight(Arc<AtomicUsize>);
+
+impl Drop for ClefFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Drains ready jobs and coalesces preparing peers into one batch.
+fn collect(
+    first: Job,
+    queue: &mpsc::Receiver<Queued>,
+    pending: &mut Option<Job>,
+    flight: &AtomicUsize,
+    l: ClefLimits,
+) -> Vec<Job> {
+    let mut batch = vec![first];
+    let mut rows = batch[0].ids.len();
+    if rows > l.chunk_rows || l.slots <= 1 || batch[0].scope.is_some() {
+        return batch;
+    }
+    let deadline = Instant::now() + COALESCE;
+    while batch.len() < l.slots {
+        let next = match queue.try_recv() {
+            Ok((job, f)) => {
+                drop(f);
+                Some(job)
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if flight.load(Ordering::Acquire) == 0 {
+                    None
+                } else {
+                    match deadline.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => {
+                            queue.recv_timeout(rem).ok().map(|(j, f)| {
+                                drop(f);
+                                j
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let Some(next) = next else {
+            break;
+        };
+        let n = next.ids.len();
+        if next.scope.is_none() && n <= l.chunk_rows && rows + n <= l.batch_rows {
+            rows += n;
+            batch.push(next);
+        } else {
+            *pending = Some(next);
+            break;
+        }
+    }
+    batch
+}
+
+/// Dedicated GPU worker thread with ragged multi-slot batching.
+pub struct ClefPool {
+    work: Mutex<mpsc::Sender<Queued>>,
+    flight: Arc<AtomicUsize>,
+}
+
+impl ClefPool {
+    /// Spawns the Clef-2 GPU runner in the active sizer scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        dir: PathBuf,
+        l: ClefLimits,
+        manifest: Option<String>,
+        weight_dtype: Option<String>,
+        recipe: Box<dyn FnOnce(Pins) -> Recipe + Send>,
+        settings: Settings,
+        config: Overrides,
+        progress: Progress,
+    ) -> Result<Self> {
+        let (work, queue) = mpsc::channel::<Queued>();
+        let (ready, opened) = mpsc::channel();
+        let flight = Arc::new(AtomicUsize::new(0));
+        let w_flight = Arc::clone(&flight);
+        let scopes = tessera_engine::sizer::Scopes::current();
+        std::thread::spawn(move || {
+            scopes.run(move || {
+                let bounds = [l.rows, l.fields, l.options];
+                let mut runner = match ClefRunner::open(
+                    &dir,
+                    bounds,
+                    l.slots,
+                    l.chunk_rows,
+                    manifest.as_deref(),
+                    weight_dtype.as_deref(),
+                    recipe,
+                    &settings,
+                    &config,
+                    &progress,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return drop(ready.send(Err(e))),
+                };
+                progress.note("clef loaded");
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                let mut pending: Option<Job> = None;
+                loop {
+                    let first = match pending.take() {
+                        Some(job) => job,
+                        None => match queue.recv() {
+                            Ok((job, f)) => {
+                                drop(f);
+                                job
+                            }
+                            Err(_) => break,
+                        },
+                    };
+                    let mut batch = collect(first, &queue, &mut pending, &w_flight, l);
+                    let scope = (batch.len() == 1).then(|| batch[0].scope.take()).flatten();
+                    let mut inputs = Vec::with_capacity(batch.len());
+                    let mut replies = Vec::with_capacity(batch.len());
+                    for job in batch {
+                        inputs.push((job.ids, job.head));
+                        replies.push(job.reply);
+                    }
+                    let out = match scope {
+                        Some(s) => s.run(|| runner.score_batch(inputs)),
+                        None => runner.score_batch(inputs),
+                    };
+                    for (reply, res) in replies.into_iter().zip(out) {
+                        let _ = reply.send(res);
+                    }
+                }
+            });
+        });
+        opened.recv().map_err(|_| "the model thread stopped")??;
+        Ok(Self {
+            work: Mutex::new(work),
+            flight,
+        })
+    }
+
+    /// Marks one request entering caller-side prep for batch coalescing.
+    pub fn enter(&self) -> ClefFlight {
+        self.flight.fetch_add(1, Ordering::AcqRel);
+        ClefFlight(Arc::clone(&self.flight))
+    }
+
+    /// Submits one prepared record to the GPU worker thread.
+    pub fn score(&self, ids: Vec<u32>, head: PreparedHead, flight: ClefFlight) -> Result<Vec<f32>> {
+        let scope = tessera_engine::check::current_scope();
+        let (reply, answered) = mpsc::channel();
+        let job = Job {
+            ids,
+            head,
+            scope,
+            reply,
+        };
+        let work = self.work.lock().map_err(|_| "the model stopped")?;
+        work.send((job, flight)).map_err(|_| "the model stopped")?;
+        drop(work);
+        answered.recv().map_err(|_| "the model stopped")?
+    }
+}
+
+/// Backbone and schema-head runner with ragged multi-slot batching.
+struct ClefRunner {
+    backbone: StepRunner,
+    ple: Option<PleStore>,
+    head: Model,
+    chunk_rows: usize,
+}
+
+impl ClefRunner {
+    /// Opens the backbone step graph and schema head in `dir`.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        dir: &Path,
+        bounds: [usize; 3],
+        slots: usize,
+        chunk_rows: usize,
+        manifest: Option<&str>,
+        weight_dtype: Option<&str>,
+        recipe: impl FnOnce(Pins) -> Recipe,
+        settings: &Settings,
+        config: &Overrides,
+        progress: &Progress,
+    ) -> Result<Self> {
+        let reading = progress.step("read model", Unit::Items, None);
+        let h = tessera_bundle_core::hidden_step(
+            dir,
+            [slots as u64, bounds[0] as u64],
+            config,
+            manifest,
+        )?
+        .ok_or("model has no hidden-state step graph")?;
+        let h = tessera_bundle_core::repack_hidden(h, weight_dtype)?;
+        let head = open(dir, bounds.map(|n| n as u64), config)?;
+        reading.finish();
+        let (bb_rec, count) = (recipe(h.pins), h.graph.weights.len() as u32);
+        let compiling = progress.step("compile", Unit::Items, None);
+        let mut backbone = StepRunner::open(h.graph, bounds[0], &bb_rec, settings)?;
+        compiling.finish();
+        h.weights
+            .each_counted(progress, count, |_| None, |at, w| backbone.load_one(at, w))?;
+        let ple = h.ple.map(PleStore::open).transpose()?;
+        let compute = settings.gpu().map_or(Compute::Exact, |_| Compute::Bf16);
+        let head_rec = Recipe {
+            pins: head.pins.default_native(),
+            compute,
+            ..Recipe::default()
+        };
+        let head = Model::open_loaded(head.graph, &head_rec, settings, &head.weights, progress)?;
+        Ok(Self {
+            backbone,
+            ple,
+            head,
+            chunk_rows,
+        })
+    }
+
+    fn rows(&mut self, ids: &[u32]) -> Result<Tensor> {
+        let (n, chunk, mut all, mut width) = (ids.len(), self.chunk_rows, Vec::new(), 0);
+        for start in (0..n).step_by(chunk) {
+            let end = (start + chunk).min(n);
+            let len = end - start;
+            let mut inputs = vec![
+                Tensor::u32(vec![len], ids[start..end].to_vec()),
+                Tensor::u32(vec![len], (start as u32..end as u32).collect()),
+                Tensor::u32(vec![len], vec![0u32; len]),
+            ];
+            if let Some(ple) = &mut self.ple {
+                let rs: Vec<Row> = (start..end)
+                    .map(|at| Row {
+                        slot: 0,
+                        token: ids[at],
+                        position: at as u32,
+                    })
+                    .collect();
+                inputs.push(ple.fill(&rs, len)?);
+            }
+            let hidden = self
+                .backbone
+                .run_step(0, &inputs, len, end - 1, 1, Wants::ALL)?
+                .remove(0);
+            let w = hidden.floats()?.len() / len;
+            if start == 0 && end == n {
+                return Ok(hidden.reshaped(vec![n, w]));
+            }
+            if width == 0 {
+                width = w;
+                all.reserve(n * w);
+            }
+            all.extend_from_slice(hidden.floats()?);
+        }
+        Ok(Tensor::f32(vec![n, width], all))
+    }
+
+    fn rows_batch(&mut self, seqs: &[&[u32]]) -> Result<Vec<Tensor>> {
+        let total: usize = seqs.iter().map(|s| s.len()).sum();
+        let (mut toks, mut pos, mut slots) = (
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+        );
+        let mut ple_rows = self
+            .ple
+            .as_ref()
+            .map(|_| Vec::with_capacity(total))
+            .unwrap_or_default();
+        let mut furthest = 0usize;
+        for (idx, ids) in seqs.iter().enumerate() {
+            let (s, n) = (idx as u32, ids.len());
+            furthest = furthest.max(n.saturating_sub(1));
+            toks.extend_from_slice(ids);
+            pos.extend(0..n as u32);
+            slots.extend(std::iter::repeat_n(s, n));
+            if self.ple.is_some() {
+                ple_rows.extend(ids.iter().enumerate().map(|(at, &token)| Row {
+                    slot: s,
+                    token,
+                    position: at as u32,
+                }));
+            }
+        }
+        let mut inputs = vec![
+            Tensor::u32(vec![total], toks),
+            Tensor::u32(vec![total], pos),
+            Tensor::u32(vec![total], slots),
+        ];
+        if let Some(ple) = &mut self.ple {
+            inputs.push(ple.fill(&ple_rows, total)?);
+        }
+        let hidden = self
+            .backbone
+            .run_step(0, &inputs, total, furthest, seqs.len(), Wants::ALL)?
+            .remove(0);
+        let all = hidden.floats()?;
+        let width = all.len() / total;
+        let (mut at, mut out) = (0, Vec::with_capacity(seqs.len()));
+        for ids in seqs {
+            let next = at + ids.len() * width;
+            out.push(Tensor::f32(vec![ids.len(), width], all[at..next].to_vec()));
+            at = next;
+        }
+        Ok(out)
+    }
+
+    /// Runs the backbone and schema head over a ragged batch.
+    fn score_batch(&mut self, items: Vec<(Vec<u32>, PreparedHead)>) -> Vec<Result<Vec<f32>>> {
+        if items.len() == 1 {
+            let (ids, head) = items.into_iter().next().expect("one");
+            let res = self.rows(&ids).and_then(|rows| {
+                let got = self.head.run(&head.inputs(rows))?;
+                Ok(got[0].floats()?.to_vec())
+            });
+            return vec![res];
+        }
+        let seqs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
+        let slices = match self.rows_batch(&seqs) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                return (0..items.len()).map(|_| Err(msg.clone().into())).collect();
+            }
+        };
+        items
+            .into_iter()
+            .zip(slices)
+            .map(|((_, head), rows)| {
+                let got = self.head.run(&head.inputs(rows))?;
+                Ok(got[0].floats()?.to_vec())
+            })
+            .collect()
+    }
+}
+
+/// Unique span row indices and compact mean-pool matrices.
+fn pack_spans(
+    questions: &[(usize, usize)],
+    options: &[(usize, usize)],
+) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
     let (mut seen, mut ids) = (HashMap::<usize, usize>::new(), Vec::<u32>::new());
     for &(from, to) in questions.iter().chain(options) {
         for at in from..to {
@@ -244,11 +711,7 @@ pub fn pack_spans(
                 row[seen[&at]] = w;
             }
         }
-        Tensor::f32(vec![list.len(), spans], out)
+        out
     };
-    (
-        Tensor::u32(vec![spans], ids),
-        pool(questions),
-        pool(options),
-    )
+    (ids, pool(questions), pool(options))
 }
