@@ -16,10 +16,13 @@ tessera_registry::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
     scalar_wy = 0, knob 0..=1;
+    scalar_wy = 1, chip "sm_86";
+    scalar_wy = 1, chip "sm_89";
     scalar_wy = 1, chip "sm_120";
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=4, unset;
     rec_v_tile = 32, knob 16..=32;
+    rec_v_tile = 16, chip "sm_89";
     rec_v_tile = 16, rows 1024..=u64::MAX, chip "sm_120";
     v_split, knob 1..=16, dynamic;
     small_v_split = 8, knob 1..=16;
