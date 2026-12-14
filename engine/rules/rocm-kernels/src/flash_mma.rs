@@ -1,8 +1,9 @@
 //! ROCm BF16 WMMA whole-sequence attention for D=64, 128, and 512.
 
-use tessera_device::{Backend, cuda_prefixed, io_defs, needs};
+use tessera_device::{Backend, cuda_prefixed, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
     Tree, sites,
@@ -20,8 +21,8 @@ mod base {
         }
     }
 
-    pub fn check(tree: &Tree, at: T, _: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        check_site(tree, at)
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        check_site(tree, at, port)
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
@@ -47,13 +48,19 @@ tessera_lower::kernel_module! {
     source = self.source(),
     launches = RocmFlashMma::launches,
     load = RocmFlashMma::load,
-    load_key = tessera_lower::load_key((self.a.load_key(), self.scale.to_bits(), self.y_bf16)),
+    load_key = tessera_lower::load_key((
+        self.a.load_key(),
+        self.scale.to_bits(),
+        self.y_bf16,
+        self.tune,
+    )),
     unproven,
 )]
 struct RocmFlashMma {
     a: Attn,
     scale: f32,
     y_bf16: bool,
+    tune: base::Tune,
 }
 
 impl RocmFlashMma {
@@ -74,21 +81,17 @@ impl RocmFlashMma {
     }
 
     fn source(&self) -> Source {
-        let defs = io_defs(
-            [
-                ("RFLASH_D", self.a.width),
-                ("RFLASH_T128", 128),
-                ("RFLASH_T256", 256),
-            ],
-            false,
-            self.y_bf16,
-            false,
+        let mut src = PORT.source(
+            (self.tune, Some(("RFLASH_D", self.a.width))),
+            "tessera_rocm_flash_mma",
         );
-        let text = cuda_prefixed(tessera_device::module_text(&MODULE), defs);
-        Source::Fixed {
-            text: ByBackend::from_fn(|_| text),
-            entry: "tessera_rocm_flash_mma",
+        if self.y_bf16
+            && let Source::Fixed { text, .. } = &mut src
+        {
+            let prefixed = cuda_prefixed(text[Backend::Rocm], [("Y_BF16", 1)]);
+            *text = ByBackend::from_fn(|_| prefixed);
         }
+        src
     }
 
     fn load(&self, len: usize) -> Option<Load> {
@@ -149,7 +152,7 @@ fn rf_emits(k: &RocmFlashMma, form: &dyn Stored) -> bool {
 }
 
 /// Whole 16-bit sequences on ROCm WMMA tiles.
-fn check_site(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
@@ -183,10 +186,15 @@ fn check_site(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if a.keys.runtime() && a.seqs > 1 {
         return None;
     }
+    let target = Target {
+        rows: a.queries as u64,
+        chip: &tree.chip,
+    };
     let kernel = RocmFlashMma {
         a,
         scale: site.scale,
         y_bf16: a.out_form.name() == "bf16",
+        tune: port.tune(&tree.knobs, &target),
     };
     let draft = Draft::new(
         kernel,
