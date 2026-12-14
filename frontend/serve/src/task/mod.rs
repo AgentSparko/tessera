@@ -9,6 +9,7 @@ use tessera_engine::turns::{Seated, Turns};
 use tessera_routes::{Model, Slot};
 use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Speech, StreamAsr, Tokens};
 
+mod bounded;
 pub(crate) mod clef;
 pub(crate) mod diarize;
 pub(crate) mod draft;

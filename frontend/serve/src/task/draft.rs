@@ -204,6 +204,9 @@ pub(super) fn begin<'a>(
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
     }
+    if super::bounded::config(load.options)?.is_some() {
+        return Err("--bounded-kv does not combine with --draft or --mtp".into());
+    }
     let mode = match (refuse_guided, load.options.ranks.alone()) {
         (true, _) => Some("batched speculative decoding"),
         (false, false) => Some("speculative decoding over ranks"),

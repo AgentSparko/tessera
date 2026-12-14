@@ -400,10 +400,25 @@ impl Ranks {
         links: Option<Links>,
         graph: Graph,
         context: usize,
+        at: (&Recipe, &Settings),
+    ) -> Result<Engine, String> {
+        self.open_bounded(links, graph, context, at, None)
+    }
+
+    /// As `open`, bounding each rank's own KV heads.
+    pub(crate) fn open_bounded(
+        &self,
+        links: Option<Links>,
+        graph: Graph,
+        context: usize,
         (recipe, settings): (&Recipe, &Settings),
+        bounded: Option<tessera_engine::BoundedKvConfig>,
     ) -> Result<Engine, String> {
         let opened = match links {
-            None => Engine::open(graph, context, recipe, settings),
+            None => match bounded {
+                Some(cfg) => Engine::open_bounded(graph, context, recipe, settings, cfg),
+                None => Engine::open(graph, context, recipe, settings),
+            },
             Some(([sums, control], grids, link)) => {
                 let gpu = settings.gpu().is_some();
                 let place = Place::mesh(self.count(), self.parts.clone(), gpu).with_link(
@@ -436,8 +451,13 @@ impl Ranks {
                 let place = (place.with_grid(sums_grid))
                     .with_moe(self.moe)
                     .with_wire(self.sum_wire);
-                let opened =
-                    Engine::open_ranked(graph, context, (recipe, settings), place, sums, control);
+                let at = (recipe, settings);
+                let opened = match bounded {
+                    Some(cfg) => {
+                        Engine::open_ranked_bounded(graph, context, at, place, sums, control, cfg)
+                    }
+                    None => Engine::open_ranked(graph, context, at, place, sums, control),
+                };
                 opened.and_then(|mut e| {
                     steps.map(|g| e.persist(g)).transpose()?;
                     Ok(e)

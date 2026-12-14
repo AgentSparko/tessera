@@ -6,21 +6,19 @@ pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
-use crate::recall::{DiskRecall, EmbedFn, RecallConfig};
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_bundle::{Overrides, Pager, Weights};
+use tessera_bundle::{Pager, Weights};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
-    SavedKv, Settings, Steps,
+    Batch, BoundedKvConfig, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
+    PleStore, Recipe, SavedKv, Settings, Steps,
 };
-use tessera_tasks::api::{Diarize, Embed, Recall, Score, Tune};
-use tessera_tasks::embed::Threaded;
+use tessera_tasks::api::{Diarize, Recall, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
@@ -41,6 +39,9 @@ super::entry!(Entry {
     pick: Pick::Plain,
     flags: &[
         Flag::switch("--guided"),
+        super::bounded::MODE,
+        Flag::count("--bounded-kv-prefix", "<tokens>"),
+        Flag::text("--bounded-kv-bias-scale", "<scale>"),
         Flag::switch("--reuse-prefix"),
         Flag::count("--prefix-marks", "<MiB>"),
         Flag::switch("--tune"),
@@ -553,6 +554,7 @@ struct Source<'a> {
     recipe: Recipe,
     settings: Settings,
     ple: Option<PleConfig>,
+    bounded: Option<BoundedKvConfig>,
 }
 
 impl Source<'_> {
@@ -569,7 +571,8 @@ impl Source<'_> {
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
+            o.ranks
+                .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
@@ -587,7 +590,12 @@ impl Source<'_> {
                 .map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
-        let kv_on = engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?;
+        let kv_on = if let Some(cfg) = self.bounded {
+            super::bounded::ready(o, progress, &mut engine, cfg, sizing)?;
+            false
+        } else {
+            engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?
+        };
         if lazy && o.ranks.follows() {
             self.weights
                 .load_engine(&mut engine, progress, count)
@@ -758,7 +766,8 @@ pub(crate) fn open_towers(
 /// Loads the generator, fills the slot, then steps jobs.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
-    let recall = open_recall(load, &settings)?;
+    let bounded = super::bounded::config(o)?;
+    let recall = crate::recall::open(load, &settings)?;
     let guided = load.on("--guided");
     let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
     let rules = user_rules(&settings)?;
@@ -784,7 +793,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
-    let recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
+    let mut recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
+    if bounded.is_some() {
+        recipe.kept = Recipe::default().kept;
+    }
     let live = serves_live(o);
     if live && load.on("--tune") {
         return Err("--task live cannot combine with --tune".into());
@@ -798,6 +810,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         recipe,
         settings: settings.clone(),
         ple: loaded.ple,
+        bounded,
     };
     let seat = load.seat();
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
@@ -952,45 +965,4 @@ fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
         (engine, source.recipe) = (opened, now);
     }
     Ok(())
-}
-
-/// Opens disk-backed episodic recall when `--recall-store` is set.
-fn open_recall(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Recall>>, String> {
-    let Some(dir) = load.given("--recall-store") else {
-        let needs = [
-            "--recall-embed",
-            "--recall-lru-mb",
-            "--recall-top-k",
-            "--recall-max-chars",
-        ];
-        return match needs.into_iter().find(|f| load.on(f)) {
-            Some(flag) => Err(format!("{flag} requires --recall-store")),
-            None => Ok(None),
-        };
-    };
-    if load.options.ranks.follows() {
-        return Ok(None);
-    }
-    let mut cfg = RecallConfig::cold(dir.into());
-    cfg.lru_bytes = load.count("--recall-lru-mb", 0).saturating_mul(1 << 20);
-    cfg.top_k = load.count("--recall-top-k", cfg.top_k);
-    cfg.max_chars = load.count("--recall-max-chars", cfg.max_chars);
-    cfg.embed_model = load.given("--recall-embed").map(Into::into);
-    let recall = phase(&load.options.progress, "disk recall", |p| {
-        let mut embedder: Option<EmbedFn> = None;
-        if let Some(dir) = &cfg.embed_model {
-            let opened = Threaded::open(
-                dir.clone(),
-                settings.clone(),
-                Overrides::default(),
-                p.clone(),
-            );
-            let model = opened.map_err(|e| format!("recall embedder {}: {e}", dir.display()))?;
-            embedder = Some(Box::new(move |text: &str| {
-                model.embed(&[text.to_string()]).ok()?.vectors.pop()
-            }));
-        }
-        DiskRecall::open(cfg.clone(), embedder, p)
-    })?;
-    Ok(Some(Arc::new(recall) as Arc<dyn Recall>))
 }

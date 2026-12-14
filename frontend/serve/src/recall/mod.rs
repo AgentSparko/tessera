@@ -10,26 +10,30 @@ mod chunk_test;
 mod recall_test;
 mod store;
 
+use crate::task::{Load, phase};
 use bm25::{Bm25Index, Scope, dot_unit, fuse_gated, tokenize};
 use chunk::chunk_text;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use store::{RecallStore, content_hash};
+use tessera_bundle::Overrides;
 use tessera_chat::Message;
-use tessera_engine::note;
 use tessera_engine::progress::Progress;
+use tessera_engine::{Settings, note};
+use tessera_tasks::api::{Embed, Recall};
+use tessera_tasks::embed::Threaded;
 
 /// Optional callback producing a unit-normalized dense embedding for text.
-pub(crate) type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
+type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
 
 const RECALL_HEAD: &str = "[Recalled Excerpts]";
 const RECALL_TAIL: &str = "[End Recalled Excerpts]";
 
 /// Configuration for disk-backed episodic recall.
 #[derive(Clone, Debug)]
-pub(crate) struct RecallConfig {
+struct RecallConfig {
     pub store_dir: PathBuf,
     pub lru_bytes: usize,
     pub embed_model: Option<PathBuf>,
@@ -68,9 +72,50 @@ struct RecallInner {
 }
 
 /// Thread-safe disk-backed episodic recall store.
-pub(crate) struct DiskRecall {
+struct DiskRecall {
     cfg: RecallConfig,
     inner: Mutex<RecallInner>,
+}
+
+/// Opens disk-backed episodic recall when `--recall-store` is set.
+pub(crate) fn open(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Recall>>, String> {
+    let Some(dir) = load.given("--recall-store") else {
+        let needs = [
+            "--recall-embed",
+            "--recall-lru-mb",
+            "--recall-top-k",
+            "--recall-max-chars",
+        ];
+        return match needs.into_iter().find(|f| load.on(f)) {
+            Some(flag) => Err(format!("{flag} requires --recall-store")),
+            None => Ok(None),
+        };
+    };
+    if load.options.ranks.follows() {
+        return Ok(None);
+    }
+    let mut cfg = RecallConfig::cold(dir.into());
+    cfg.lru_bytes = load.count("--recall-lru-mb", 0).saturating_mul(1 << 20);
+    cfg.top_k = load.count("--recall-top-k", cfg.top_k);
+    cfg.max_chars = load.count("--recall-max-chars", cfg.max_chars);
+    cfg.embed_model = load.given("--recall-embed").map(Into::into);
+    let recall = phase(&load.options.progress, "disk recall", |p| {
+        let mut embedder: Option<EmbedFn> = None;
+        if let Some(dir) = &cfg.embed_model {
+            let opened = Threaded::open(
+                dir.clone(),
+                settings.clone(),
+                Overrides::default(),
+                p.clone(),
+            );
+            let model = opened.map_err(|e| format!("recall embedder {}: {e}", dir.display()))?;
+            embedder = Some(Box::new(move |text: &str| {
+                model.embed(&[text.to_string()]).ok()?.vectors.pop()
+            }));
+        }
+        DiskRecall::open(cfg, embedder, p)
+    })?;
+    Ok(Some(Arc::new(recall) as Arc<dyn Recall>))
 }
 
 impl DiskRecall {
