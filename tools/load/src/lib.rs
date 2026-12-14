@@ -1,6 +1,7 @@
 //! Concurrent streamed completions against tessera-serve.
 
 mod http;
+pub mod live;
 
 use http::Sample;
 use serde::Serialize;

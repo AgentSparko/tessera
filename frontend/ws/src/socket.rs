@@ -26,9 +26,34 @@ pub enum Message {
 struct WriterState {
     stream: TcpStream,
     closed: bool,
+    /// Client frames carry a mask.
+    masked: bool,
 }
 
-/// Cloneable thread-safe sender for server-to-client WebSocket frames.
+impl WriterState {
+    fn mask(&self) -> Mask {
+        if self.masked {
+            Mask::random()
+        } else {
+            Mask::default()
+        }
+    }
+
+    fn write_frame(&mut self, head: &[u8], mut mask: Mask, payload: &[u8]) -> io::Result<()> {
+        self.stream.write_all(head)?;
+        if payload.is_empty() {
+            return Ok(());
+        }
+        if !mask.active {
+            return self.stream.write_all(payload);
+        }
+        let mut body = payload.to_vec();
+        mask.apply_slice(&mut body);
+        self.stream.write_all(&body)
+    }
+}
+
+/// Cloneable thread-safe sender for outgoing WebSocket frames.
 #[derive(Clone)]
 pub struct WsSender {
     state: Arc<Mutex<WriterState>>,
@@ -44,17 +69,23 @@ impl WsSender {
         if guard.closed && !is_close {
             return Err(ErrorKind::BrokenPipe.into());
         }
-        let mut mask = Mask::default();
+        let mut mask = guard.mask();
         let (head, hlen) = build_header(frame_type, payload.len(), &mut mask);
-        guard.stream.write_all(&head[..hlen])?;
-        if !payload.is_empty() {
-            guard.stream.write_all(payload)?;
-        }
+        guard.write_frame(&head[..hlen], mask, payload)?;
         guard.stream.flush()?;
         if is_close {
             guard.closed = true;
         }
         Ok(())
+    }
+
+    /// Unblocks a pending `recv` by shutting the socket.
+    pub fn shutdown(&self) -> io::Result<()> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("ws writer poisoned"))?;
+        guard.stream.shutdown(std::net::Shutdown::Both)
     }
 
     pub fn send_text(&self, text: &str) -> io::Result<()> {
@@ -74,13 +105,10 @@ impl WsSender {
         while cut > 0 && !reason.is_char_boundary(cut) {
             cut -= 1;
         }
-        let mut mask = Mask::default();
+        let mut mask = guard.mask();
         let ft = FrameType::Close(NonZeroU16::new(code));
         let (head, hlen) = build_header(ft, cut, &mut mask);
-        guard.stream.write_all(&head[..hlen])?;
-        if cut > 0 {
-            guard.stream.write_all(&reason.as_bytes()[..cut])?;
-        }
+        guard.write_frame(&head[..hlen], mask, &reason.as_bytes()[..cut])?;
         guard.stream.flush()
     }
 }
@@ -94,16 +122,28 @@ pub struct WebSocket {
     utf8: Utf8Validator,
     frag_buf: Vec<u8>,
     max_msg: usize,
+    /// Servers need masked frames in. Clients need unmasked.
+    require_mask: bool,
 }
 
 impl WebSocket {
     /// Creates a server WebSocket taking ownership of `stream`.
     pub fn server(stream: TcpStream, initial: Vec<u8>, max_msg: usize) -> io::Result<Self> {
+        Self::new(stream, initial, max_msg, true)
+    }
+
+    /// Creates a client WebSocket on an upgraded stream.
+    pub fn client(stream: TcpStream, initial: Vec<u8>, max_msg: usize) -> io::Result<Self> {
+        Self::new(stream, initial, max_msg, false)
+    }
+
+    fn new(stream: TcpStream, initial: Vec<u8>, max_msg: usize, server: bool) -> io::Result<Self> {
         let clone = stream.try_clone()?;
         let writer = WsSender {
             state: Arc::new(Mutex::new(WriterState {
                 stream: clone,
                 closed: false,
+                masked: !server,
             })),
         };
         Ok(Self {
@@ -114,6 +154,7 @@ impl WebSocket {
             utf8: Utf8Validator::new(),
             frag_buf: Vec::new(),
             max_msg,
+            require_mask: server,
         })
     }
 
@@ -144,7 +185,7 @@ impl WebSocket {
         let mut raw = [0u8; MAX_HEADER_SIZE];
         let got = self.ring.take(&mut raw[..hlen]);
         debug_assert_eq!(got, hlen);
-        match parse_header(&raw[..hlen], true, &mut self.frag) {
+        match parse_header(&raw[..hlen], self.require_mask, &mut self.frag) {
             Ok(parsed) => Ok(Some(parsed)),
             Err(e) => {
                 let _ = self.writer.close(1002, "protocol error");
