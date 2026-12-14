@@ -3724,6 +3724,7 @@ dependencies = [
  "tessera-http",
  "tessera-models",
  "tessera-realtime",
+ "tessera-recipe",
  "tessera-routes",
  "tessera-speech",
  "tessera-tasks",

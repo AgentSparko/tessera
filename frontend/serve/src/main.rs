@@ -27,6 +27,12 @@ fn main() -> ExitCode {
         eprintln!("usage: tessera-serve --model <dir> {} {RANKS}", flags());
         return ExitCode::from(2);
     };
+    if options.live() {
+        eprintln!(
+            "tessera-serve: --task live checks memory in tesserax: run `tesserax serve --task live`"
+        );
+        return ExitCode::from(2);
+    }
     match tessera_serve::start::run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

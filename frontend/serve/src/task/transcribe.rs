@@ -3,6 +3,9 @@
 use super::{Entry, Flag, Load, Pick};
 use tessera_engine::Settings;
 
+/// Encoder frames the streaming ASR holds for an offline clip.
+pub(super) const FRAMES: u64 = 1024;
+
 const FLAGS: &[Flag] = &[
     Flag::text("--manifest", "<name>"),
     Flag::text("--vad", "<path-or-hf-id>"),
@@ -29,7 +32,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         tokens,
         asr,
         diarize,
-    } = tessera_realtime::open(&o.model, extras, &o.config, &settings, &o.progress, 1024)?;
+    } = tessera_realtime::open(&o.model, extras, &o.config, &settings, &o.progress, FRAMES)?;
     load.fill(tokens, |m| {
         m.stream_asr = Some(asr);
         m.diarize = diarize;

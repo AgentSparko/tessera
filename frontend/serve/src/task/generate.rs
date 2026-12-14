@@ -741,7 +741,7 @@ pub(crate) fn open_towers(
 }
 
 /// Loads the generator, fills the slot, then steps jobs.
-fn open(load: &Load, settings: Settings) -> Result<(), String> {
+pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let recall = open_recall(load, &settings)?;
     let guided = load.on("--guided");

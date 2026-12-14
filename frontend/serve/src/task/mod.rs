@@ -7,7 +7,7 @@ use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
 use tessera_routes::{Model, Slot};
-use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
+use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Speech, StreamAsr, Tokens};
 
 pub(crate) mod clef;
 pub(crate) mod diarize;
@@ -15,6 +15,7 @@ pub(crate) mod draft;
 pub(crate) mod embed;
 pub(crate) mod generate;
 pub(crate) mod klein;
+pub(crate) mod live;
 pub(crate) mod mtp;
 pub(crate) mod speech;
 pub(crate) mod sprite;
@@ -136,6 +137,15 @@ pub struct Load<'a> {
     pub turns: &'a Arc<Turns>,
     /// Values for sampling knobs a request leaves unset.
     pub sampling: SamplingDefaults,
+    /// Models that `fill` adds to the filled model.
+    pub beside: Mutex<Beside>,
+}
+
+/// Models a task loads first, for `fill` to attach.
+#[derive(Default)]
+pub struct Beside {
+    pub asr: Option<Arc<dyn StreamAsr>>,
+    pub speech: Option<Arc<dyn Speech>>,
 }
 
 /// Runs `f` inside one progress step and finishes on `Ok`.
@@ -177,6 +187,7 @@ impl<'a> Load<'a> {
             asks,
             turns,
             sampling: SamplingDefaults::default(),
+            beside: Mutex::default(),
         }
     }
 
@@ -236,10 +247,13 @@ impl<'a> Load<'a> {
 
     /// Fills the slot. Traits `with` leaves empty answer 404.
     pub fn fill(&self, tokens: Arc<dyn Tokens>, with: impl FnOnce(&mut Model)) {
+        let beside = std::mem::take(&mut *self.beside.lock().expect("the beside lock"));
         let mut model = Model {
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             default_sampling: self.sampling,
+            speech: beside.speech,
+            stream_asr: beside.asr,
             strict: self.options.strict,
             asks: self.asks.clone(),
             ..Model::new(self.info.clone(), tokens)

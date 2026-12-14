@@ -447,22 +447,28 @@ impl Source {
         Err(Stop::Failed(none))
     }
 
-    /// Check local recipes before fetching full weights.
+    /// Sizes recipes before their fetch, and live models together.
     pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
-        if matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
-            && let Some(recipe) = &self.recipe
-            && (recipe.weights.hf.is_some() || !recipe.profile.is_empty())
-        {
-            let end = flags
-                .iter()
-                .position(|f| f == "--also")
-                .unwrap_or(flags.len());
-            let flags = &flags[..end];
+        let end = flags
+            .iter()
+            .position(|f| f == "--also")
+            .unwrap_or(flags.len());
+        let early = matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
+            && self
+                .recipe
+                .as_ref()
+                .is_some_and(|r| r.weights.hf.is_some() || !r.profile.is_empty());
+        if early {
             self.files = Files::Headers;
-            crate::size::preflight(self.one(flags)?)?;
+            crate::size::preflight(self.one(&flags[..end])?)?;
             self.files = Files::Whole;
         }
-        self.options(flags)
+        let options = self.options(flags)?;
+        // Live holds all its models at once: size them first.
+        if options.live() && !early {
+            crate::size::preflight(self.one(&flags[..end])?)?;
+        }
+        Ok(options)
     }
 
     /// Serve options. Each `--also` starts one more model.

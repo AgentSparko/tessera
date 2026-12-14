@@ -210,15 +210,39 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -580,15 +604,39 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -1014,15 +1062,39 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -1406,15 +1478,39 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -1828,15 +1924,39 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {

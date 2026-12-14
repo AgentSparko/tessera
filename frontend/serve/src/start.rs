@@ -232,6 +232,11 @@ impl Options {
         OverlayConfig::parse_all(&self.overlays)
     }
 
+    /// Whether the task keeps several models resident together.
+    pub fn live(&self) -> bool {
+        self.task == "live"
+    }
+
     /// Optional `--manifest` value from recipe or flags.
     pub fn manifest(&self) -> Option<&str> {
         self.given
@@ -394,7 +399,7 @@ impl Options {
 
 /// Loads the model on a thread and waits for it.
 pub fn open(options: Options) -> Result<Slot, String> {
-    let (models, failed) = spawn_all(options, SamplingSource::Greedy);
+    let (models, failed) = spawn_all(options, SamplingSource::Greedy)?;
     let slot = models.named[0].1.clone();
     loop {
         match failed.recv_timeout(Duration::from_millis(20)) {
@@ -484,7 +489,11 @@ pub(crate) fn spawn_worker<F>(
 }
 
 /// Loads each model on a thread and sends back failures.
-fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, Receiver<String>) {
+fn spawn_all(
+    mut options: Options,
+    default_source: SamplingSource,
+) -> Result<(Models, Receiver<String>), String> {
+    task::live::unshared(&options)?;
     let turns = Turns::new(options.seating());
     let responses = options
         .response_store
@@ -525,7 +534,7 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
             }
         });
     }
-    (
+    Ok((
         Models {
             named,
             fault,
@@ -533,7 +542,7 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
             responses,
         },
         failed,
-    )
+    ))
 }
 
 /// Stops the active mentat session when `run` exits.
@@ -588,7 +597,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let progress = options.progress.clone();
     let max_connections = options.max_connections;
     let drain = limits.drain.clone();
-    let (models, failed) = spawn_all(options, SamplingSource::Auto);
+    let (models, failed) = spawn_all(options, SamplingSource::Auto)?;
     let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
@@ -732,8 +741,8 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     options.progress = step.progress();
     let mut load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
     let source = options.sampling_source;
-    if options.ranks.rank() == 0 && (options.task == "generate" || source == SamplingSource::Model)
-    {
+    let samples = matches!(options.task, "generate" | "live");
+    if options.ranks.rank() == 0 && (samples || source == SamplingSource::Model) {
         load.sampling = source.read(&options.model, &options.config, |msg| {
             options.progress.note(msg)
         })?;

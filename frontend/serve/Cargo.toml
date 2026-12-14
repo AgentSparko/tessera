@@ -32,6 +32,7 @@ tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-realtime = { workspace = true }
+tessera-recipe = { workspace = true }
 tessera-routes = { workspace = true }
 tessera-speech = { workspace = true }
 tessera-video = { workspace = true }
