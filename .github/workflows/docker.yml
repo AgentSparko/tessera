@@ -1,7 +1,8 @@
 # Builds and verifies the multi-arch tesserax container image.
 # Pull requests check Docker and Kubernetes changes without pushing.
 # Pushes to main publish :main and :sha-<short> to GHCR.
-# Release tags and :latest are published by release.yml and promote.yml.
+# Release tags are published by release.yml. The :next and :latest aliases
+# move through the release canary and promote.yml.
 name: docker
 
 on:

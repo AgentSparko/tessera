@@ -1,11 +1,15 @@
 # Runs release-please on pushes to main to maintain a Release PR.
 # When a Release PR merges, release-please cuts the vX.Y.Z tag and a
-# draft GitHub Release. This workflow then builds binaries, publishes
-# crates, npm packages, multi-arch Docker images, and the GitHub Release
-# as a prerelease. None of these is a default install yet: npm packages
-# and Docker images carry the `next` tag, and tessera-cli is X.Y.Z-pre.
-# promote.yml makes them the default.
-# A manual run builds and dry-runs unless `publish` is true.
+# draft GitHub Release. This workflow then builds binaries for the four
+# native targets (Linux x64 and arm64, macOS arm64, Windows x64), smokes
+# them on GPU runners, and publishes crates, npm packages and multi-arch
+# Docker images. None of these is a default install: npm packages carry
+# the `next` tag and tessera-cli is X.Y.Z-pre.
+# The GitHub Release stays a draft until every job has succeeded, then
+# becomes a prerelease. `Candidate ready` checks the result, `Canary
+# delivery` hands the candidate to the private publisher, and `Canary
+# verified` records the install check. promote.yml makes it the default.
+# A manual run builds and dry-runs.
 name: release
 
 on:
@@ -21,10 +25,6 @@ on:
       version:
         description: Version, with or without leading v
         required: true
-      publish:
-        description: Publish crates, npm packages and GitHub release assets
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -50,8 +50,13 @@ jobs:
     env:
       HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Require the release app, which creates the tag
+        if: github.event_name == 'push' && env.HAS_APP != 'true'
+        run: |
+          echo "::error::RELEASE_PLEASE_APP_ID and RELEASE_PLEASE_APP_PRIVATE_KEY are required"
+          exit 1
       - id: app-token
-        if: github.event_name == 'push' && env.HAS_APP == 'true'
+        if: github.event_name == 'push'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
@@ -60,8 +65,8 @@ jobs:
         if: github.event_name == 'push'
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          # Mint a GitHub App token when configured so Release PRs trigger CI.
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          # The App token lets Release PRs trigger CI and creates the protected tag.
+          token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
       - id: v
@@ -72,7 +77,6 @@ jobs:
           RP_TAG: ${{ steps.rp.outputs.tag_name }}
           RP_VERSION: ${{ steps.rp.outputs.version }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           if [ "$RELEASE_CREATED" = true ]; then
@@ -80,7 +84,7 @@ jobs:
             publish=true
           else
             raw="$INPUT_VERSION"
-            publish="$INPUT_PUBLISH"
+            publish=false
           fi
           v="${raw#v}"
           if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
@@ -105,6 +109,10 @@ jobs:
             exit 1
           else
             commit="$GITHUB_SHA"
+          fi
+          if [ "$publish" = true ] && [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $tag is at $commit, but this run is at $GITHUB_SHA"
+            exit 1
           fi
           {
             echo "run=true"
@@ -174,12 +182,18 @@ jobs:
           rust-toolchain: 1.99.1
           args: --release --out dist --features ${{ matrix.features && format('tern,{0}', matrix.features) || 'tern' }}
       - name: Take the binary out of the wheel
+        env:
+          FEATURES: ${{ matrix.features }}
         run: |
           mkdir -p bin
           unzip -j -o target/publish/tessera-cli/dist/*.whl '*.data/scripts/tesserax' -d bin
           chmod +x bin/tesserax
           ./bin/tesserax --help 2>&1 | grep -q usage
-          ./bin/tesserax --version | grep -q "commit=$TESSERA_COMMIT"
+          version=$(./bin/tesserax --version)
+          grep -q "commit=$TESSERA_COMMIT" <<< "$version"
+          if [ -n "$FEATURES" ]; then
+            grep -q "features=$FEATURES" <<< "$version"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.npm }}
@@ -201,8 +215,7 @@ jobs:
 
   build-windows:
     # The Windows CUDA binary, with the NVRTC DLLs it loads at run time.
-    # github-release does not require this job, so a failure here does not
-    # stop the Linux and macOS release.
+    # The release needs it: a failure here stops the candidate.
     needs: release
     if: needs.release.outputs.run == 'true'
     runs-on: windows-latest
@@ -248,11 +261,54 @@ jobs:
           ./stage/tesserax.exe --version | grep -q "commit=$TESSERA_COMMIT"
           tar -czf tesserax-windows-x64.tar.gz -C stage tesserax.exe nvrtc64_130_0.dll nvrtc-builtins64_130.dll
           tar -tzf tesserax-windows-x64.tar.gz
+      - name: Check the archive and run the binary from a clean extraction
+        run: |
+          set -euo pipefail
+          tools/scripts/release-check.sh windows tesserax-windows-x64.tar.gz
+          mkdir clean
+          tar -xzf tesserax-windows-x64.tar.gz -C clean
+          version=$(./clean/tesserax.exe --version)
+          grep -q "commit=$TESSERA_COMMIT" <<< "$version"
+          grep -q "features=cuda" <<< "$version"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-windows-x64
           path: tesserax-windows-x64.tar.gz
           if-no-files-found: error
+
+  smoke:
+    # Probe the packaged Metal binary here. The delivery gate probes the
+    # Linux release assets on dedicated CUDA and ROCm hosts.
+    name: smoke (${{ matrix.backend }}/${{ matrix.npm }})
+    needs: [release, build]
+    if: needs.release.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { backend: metal, npm: darwin-arm64, runners: MAC }
+    runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])[format('release-smoke-{0}-{1}', matrix.backend, matrix.npm)] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
+    timeout-minutes: 30
+    env:
+      TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
+      BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          sparse-checkout: tools/scripts/release-check.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bin-${{ matrix.npm }}
+          path: bin
+      - name: Run the binary on this backend
+        run: |
+          set -euo pipefail
+          chmod +x bin/tesserax
+          ./bin/tesserax --version | grep -q "commit=$TESSERA_COMMIT"
+          env -u CI TERN_TSP=0 ./bin/tesserax machine | tee machine.json
+          tools/scripts/release-check.sh backend "$BACKEND" < machine.json
 
   crates:
     needs: [release, build]
@@ -464,8 +520,8 @@ jobs:
           path: digests/${{ matrix.arch }}
 
   docker-manifest:
-    # Publishes the multi-arch release index under vX.Y.Z, X.Y.Z, and next.
-    # promote.yml moves the latest tag after verification.
+    # Publishes the multi-arch release index under vX.Y.Z and X.Y.Z.
+    # The canary and promote jobs move the next and latest aliases.
     needs: [release, docker]
     if: needs.release.outputs.publish == 'true'
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-docker-manifest'] || fromJSON(vars.RUNNERS_X64).default }}
@@ -501,15 +557,22 @@ jobs:
           image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           amd64=$(cat digests/amd64)
           arm64=$(cat digests/arm64)
-          docker buildx imagetools create \
-            -t "$image:$TAG" \
-            -t "$image:$VERSION" \
-            -t "$image:next" \
-            --annotation "index:org.opencontainers.image.source=$SOURCE" \
-            --annotation "index:org.opencontainers.image.revision=$COMMIT" \
-            --annotation "index:org.opencontainers.image.version=$VERSION" \
-            "$image@$amd64" \
-            "$image@$arm64"
+          # A rerun keeps the published index. A tag with other content stops the run.
+          if held=$(docker buildx imagetools inspect "$image:$TAG" --raw 2> /dev/null); then
+            [ "$(jq -r '.manifests[].digest' <<< "$held" | sort)" = "$(printf '%s\n%s\n' "$amd64" "$arm64" | sort)" ] || {
+              echo "::error::$image:$TAG holds other content"
+              exit 1
+            }
+          else
+            docker buildx imagetools create \
+              -t "$image:$TAG" \
+              -t "$image:$VERSION" \
+              --annotation "index:org.opencontainers.image.source=$SOURCE" \
+              --annotation "index:org.opencontainers.image.revision=$COMMIT" \
+              --annotation "index:org.opencontainers.image.version=$VERSION" \
+              "$image@$amd64" \
+              "$image@$arm64"
+          fi
           docker buildx imagetools inspect "$image:$TAG"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")
           echo "image=$image" >> "$GITHUB_OUTPUT"
@@ -630,7 +693,8 @@ jobs:
           path: digests/${{ matrix.arch }}
 
   docker-dev-manifest:
-    # Publishes the multi-arch development image under vX.Y.Z-dev, X.Y.Z-dev and dev.
+    # Publishes the multi-arch development image under vX.Y.Z-dev and X.Y.Z-dev.
+    # The canary job moves the dev alias.
     needs: [release, docker-dev]
     if: needs.release.outputs.publish == 'true'
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-docker-dev-manifest'] || fromJSON(vars.RUNNERS_X64).default }}
@@ -666,15 +730,22 @@ jobs:
           image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           amd64=$(cat digests/amd64)
           arm64=$(cat digests/arm64)
-          docker buildx imagetools create \
-            -t "$image:$TAG-dev" \
-            -t "$image:$VERSION-dev" \
-            -t "$image:dev" \
-            --annotation "index:org.opencontainers.image.source=$SOURCE" \
-            --annotation "index:org.opencontainers.image.revision=$COMMIT" \
-            --annotation "index:org.opencontainers.image.version=$VERSION-dev" \
-            "$image@$amd64" \
-            "$image@$arm64"
+          # A rerun keeps the published index. A tag with other content stops the run.
+          if held=$(docker buildx imagetools inspect "$image:$TAG-dev" --raw 2> /dev/null); then
+            [ "$(jq -r '.manifests[].digest' <<< "$held" | sort)" = "$(printf '%s\n%s\n' "$amd64" "$arm64" | sort)" ] || {
+              echo "::error::$image:$TAG-dev holds other content"
+              exit 1
+            }
+          else
+            docker buildx imagetools create \
+              -t "$image:$TAG-dev" \
+              -t "$image:$VERSION-dev" \
+              --annotation "index:org.opencontainers.image.source=$SOURCE" \
+              --annotation "index:org.opencontainers.image.revision=$COMMIT" \
+              --annotation "index:org.opencontainers.image.version=$VERSION-dev" \
+              "$image@$amd64" \
+              "$image@$arm64"
+          fi
           docker buildx imagetools inspect "$image:$TAG-dev"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG-dev")
           echo "image=$image" >> "$GITHUB_OUTPUT"
@@ -854,14 +925,12 @@ jobs:
           oras tag "$IMAGE:metal-arm64-$TAG" "metal-arm64-sha-$SHORT_SHA"
 
   github-release:
-    # Uploads binaries, SHA256SUMS and provenance attestations to the GitHub Release.
-    # Runs when crates, npm or docker fail, so that install.sh still has its assets.
-    # Re-running a failed job also re-runs this job to update the notes.
-    needs: [release, build, build-windows, crates, npm, docker-manifest]
-    if: >-
-      !cancelled()
-      && needs.release.outputs.publish == 'true'
-      && needs.build.result == 'success'
+    # Uploads binaries, SHA256SUMS and provenance attestations to the draft
+    # GitHub Release, then turns it into a prerelease. It runs only after every
+    # build, smoke and publish job has succeeded. An asset that exists must
+    # match the new one byte for byte. Never replace an asset.
+    needs: [release, build, build-windows, smoke, crates, npm, docker-manifest, docker-dev-manifest, hwtest, hwtest-metal]
+    if: needs.release.outputs.publish == 'true'
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-github-release'] || fromJSON(vars.RUNNERS_X64).default }}
     concurrency:
       group: release-github-${{ needs.release.outputs.tag }}
@@ -870,13 +939,13 @@ jobs:
       contents: write
       attestations: write
       id-token: write
-    env:
-      HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.commit }}
-          sparse-checkout: tools/publish/install.sh
+          sparse-checkout: |
+            tools/publish/install.sh
+            tools/scripts/release-check.sh
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -889,17 +958,17 @@ jobs:
           for p in linux-x64 linux-arm64 darwin-arm64; do
             install -m 755 "bins/bin-$p/tesserax" "dist/tesserax-$p"
           done
-          if [ -f bins/bin-windows-x64/tesserax-windows-x64.tar.gz ]; then
-            cp bins/bin-windows-x64/tesserax-windows-x64.tar.gz dist/
-          fi
+          cp bins/bin-windows-x64/tesserax-windows-x64.tar.gz dist/
           install -m 755 tools/publish/install.sh dist/install.sh
           (cd dist && sha256sum tesserax-* install.sh > SHA256SUMS)
           cat dist/SHA256SUMS
+          tools/scripts/release-check.sh windows dist/tesserax-windows-x64.tar.gz
+          tools/scripts/release-check.sh assets dist
       - if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
-      - name: Upload release assets and update notes
+      - name: Upload release assets and make the release a prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -908,28 +977,19 @@ jobs:
           COMMIT: ${{ needs.release.outputs.commit }}
           CLI_VERSION: ${{ needs.release.outputs.cli }}
           PUBLIC: ${{ github.event.repository.visibility == 'public' }}
-          CRATES: ${{ needs.crates.result }}
-          NPM: ${{ needs.npm.result }}
-          DOCKER: ${{ needs.docker-manifest.result }}
         run: |
           set -euo pipefail
           {
             echo "<!-- tessera-artifacts:start -->"
             echo "### Artifacts"
             echo
-            if [ "$CRATES" = success ]; then
-              echo "- crates.io: \`tessera-engine\`, \`tessera-frontend\`, \`tessera-command\`, \`tessera-trace-derive\`, \`tessera-kernel-macro\`, \`tessera-task-derive\` (\`$VERSION\`)"
-              echo "- cargo: \`cargo install tessera-cli --version $CLI_VERSION\`"
-            fi
-            if [ "$NPM" = success ]; then
-              echo "- npm: \`npx @kindlingai/tessera@$VERSION\`"
-            fi
-            if [ "$DOCKER" = success ]; then
-              image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
-              echo "- Docker: \`docker pull $image:$TAG\` (linux/amd64, linux/arm64)"
-            fi
+            echo "- crates.io: \`tessera-engine\`, \`tessera-frontend\`, \`tessera-command\`, \`tessera-trace-derive\`, \`tessera-kernel-macro\`, \`tessera-task-derive\` (\`$VERSION\`)"
+            echo "- cargo: \`cargo install tessera-cli --version $CLI_VERSION\`"
+            echo "- npm: \`npx @kindlingai/tessera@$VERSION\`"
+            image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+            echo "- Docker: \`docker pull $image:$TAG\` (linux/amd64, linux/arm64)"
             echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/download/$TAG/install.sh | TESSERA_VERSION=$VERSION sh\`"
-            echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`tesserax-windows-x64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"
@@ -941,10 +1001,32 @@ jobs:
             echo "<!-- tessera-artifacts:end -->"
           } > artifacts.md
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            gh release view "$TAG" --json body --jq .body > body.md
-            python3 - <<'PY'
+          # gh release commands do not see a draft by tag, so use the id.
+          # shellcheck disable=SC2016
+          id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == $ENV.TAG) | .id')
+          if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+            echo "::error::there is not exactly one release for $TAG: $id"
+            exit 1
+          fi
+          held=$(gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | "\(.name) \(.id)"')
+          for f in dist/*; do
+            name=$(basename "$f")
+            aid=$(awk -v n="$name" '$1 == n {print $2}' <<< "$held")
+            if [ -z "$aid" ]; then
+              curl -sf -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+                --data-binary "@$f" "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$name" > /dev/null
+              continue
+            fi
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$aid" > "held-$name"
+            cmp "$f" "held-$name" || {
+              echo "::error::$name is on the release with other content"
+              exit 1
+            }
+            rm "held-$name"
+          done
+
+          gh api "repos/$GH_REPO/releases/$id" --jq .body > body.md
+          python3 - <<'PY'
           import pathlib, re
 
           body = pathlib.Path("body.md").read_text()
@@ -961,36 +1043,137 @@ jobs:
               updated = block + "\n"
           pathlib.Path("updated_body.md").write_text(updated)
           PY
-            gh release edit "$TAG" --notes-file updated_body.md
-            # release-please makes a draft, so no release is public before it has assets.
-            # promote.yml makes the prerelease the latest release.
-            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
-              gh release edit "$TAG" --draft=false --prerelease --latest=false
-            fi
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --prerelease --latest=false \
-              --generate-notes --notes-file artifacts.md
+          # promote.yml makes the prerelease the latest release.
+          gh api --method PATCH "repos/$GH_REPO/releases/$id" \
+            -F body=@updated_body.md -F draft=false -F prerelease=true -f make_latest=false > /dev/null
+          gh api "repos/$GH_REPO/releases/$id" --jq '(.draft | not) and .prerelease' | grep -qx true
+
+  ready:
+    # The candidate is complete when every release job succeeded and the
+    # public artifacts read back as the release assets. The private publisher
+    # reads this job's conclusion.
+    name: Candidate ready
+    needs: [release, build, build-windows, smoke, crates, npm-platform, npm, docker, docker-manifest, docker-dev, docker-dev-manifest, hwtest, hwtest-metal, github-release]
+    if: always() && needs.release.outputs.publish == 'true'
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-ready'] || fromJSON(vars.RUNNERS_X64).default }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      COMMIT: ${{ needs.release.outputs.commit }}
+      CLI_VERSION: ${{ needs.release.outputs.cli }}
+    steps:
+      - name: Require every release job
+        run: |
+          if ! jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null; then
+            jq -r 'to_entries[] | select(.value.result != "success") | "::error::\(.key) is \(.value.result)"' <<< "$NEEDS"
+            exit 1
           fi
-      - id: r2-token
-        if: env.HAS_APP == 'true'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-          owner: kindlingai
-          repositories: kindling-private
-      - name: Publish signed tesserax component to R2 canary
-        env:
-          GH_TOKEN: ${{ steps.r2-token.outputs.token }}
-          VERSION: ${{ needs.release.outputs.version }}
+          ref: ${{ needs.release.outputs.commit }}
+          sparse-checkout: tools/scripts/release-check.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Check the tag and the GitHub Release
         run: |
           set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::Skipping automatic R2 canary publish: RELEASE_PLEASE_APP is not configured."
-            exit 0
+          [ "$COMMIT" = "$GITHUB_SHA" ]
+          [ "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" = "$COMMIT" ]
+          gh release view "$TAG" --json isDraft,isPrerelease --jq '(.isDraft | not) and .isPrerelease' | grep -qx true
+          if [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2> /dev/null || true)" = "$TAG" ]; then
+            echo "::error::$TAG is already the latest release"
+            exit 1
           fi
-          gh api repos/kindlingai/kindling-private/dispatches \
-            -f event_type=component-release \
-            -f client_payload[name]=tesserax \
-            -f "client_payload[version]=$VERSION" \
-            -f client_payload[channel]=canary
+          mkdir assets
+          gh release download "$TAG" --dir assets
+          tools/scripts/release-check.sh assets assets
+          tools/scripts/release-check.sh windows assets/tesserax-windows-x64.tar.gz
+      - name: Read back the npm packages and crates as a canary
+        run: |
+          set -euo pipefail
+          tools/scripts/release-check.sh npm canary "$VERSION" assets/SHA256SUMS
+          tools/scripts/release-check.sh crates canary "$VERSION" "$CLI_VERSION"
+      - name: Check both image architectures and that latest has not moved
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+          for t in "$TAG" "$VERSION" "$TAG-dev" "$VERSION-dev"; do
+            docker buildx imagetools inspect "$image:$t" --raw \
+              | jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]' > /dev/null
+          done
+          candidate=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")
+          latest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:latest" 2> /dev/null || true)
+          if [ "$latest" = "$candidate" ]; then
+            echo "::error::$image:latest already holds the candidate"
+            exit 1
+          fi
+
+  canary:
+    # Wait for the signed canary receipt.
+    name: Canary delivery
+    needs: [release, ready]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-canary'] || fromJSON(vars.RUNNERS_X64).default }}
+    timeout-minutes: 60
+    concurrency:
+      group: component-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+        with:
+          phase: canary
+          tag: ${{ needs.release.outputs.tag }}
+          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
+          images: |
+            ghcr.io/kindlingai/tessera:${{ needs.release.outputs.tag }} canary latest
+            ghcr.io/kindlingai/tessera:${{ needs.release.outputs.tag }}-dev canary-dev dev
+
+  install:
+    name: Canary install
+    needs: [release, canary]
+    if: needs.release.outputs.publish == 'true'
+    permissions:
+      contents: read
+    uses: kindlingai/model-loader/.github/workflows/component-smoke.yml@427e3bcad971360cd8a1a7a4de98ae284b346211
+    with:
+      version: ${{ needs.release.outputs.version }}
+
+  verified:
+    name: Canary verified
+    needs: [release, install]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-verified'] || fromJSON(vars.RUNNERS_X64).default }}
+    env:
+      INSTALL: ${{ needs.install.result }}
+    steps:
+      - run: |
+          if [ "$INSTALL" != success ]; then
+            echo "::error::the canary install is $INSTALL"
+            exit 1
+          fi

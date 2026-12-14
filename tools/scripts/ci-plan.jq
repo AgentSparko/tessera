@@ -106,7 +106,7 @@ def diff_has($re): $diff_lines | any(test($re));
 ($empty_or_missing or ($paths | any(endswith(".rs")))) as $has_rs |
 ($empty_or_missing or ($paths | any(is_code_file(.)))) as $has_code |
 ($empty_or_missing or ($paths | any(. == "Cargo.toml" or . == "Cargo.lock" or endswith("/Cargo.toml")))) as $has_manifest |
-($empty_or_missing or ($paths | any(. == "tools/publish/install.sh" or . == "tools/scripts/install-test.sh"))) as $has_install |
+($empty_or_missing or ($paths | any(. == "tools/publish/install.sh" or . == "tools/scripts/install-test.sh" or . == "tools/scripts/release-check.sh" or . == "tools/scripts/release-check-test.sh"))) as $has_install |
 (
   $empty_or_missing or
   ($paths | any(startswith("tools/publish/") or . == "Cargo.toml" or . == "Cargo.lock")) or

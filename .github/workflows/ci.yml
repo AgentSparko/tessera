@@ -134,7 +134,9 @@ jobs:
           tool: cargo-deny@0.22.3
       - run: cargo deny --locked check bans
       - if: needs.changes.outputs.has_install == 'true'
-        run: tools/scripts/install-test.sh
+        run: |
+          tools/scripts/install-test.sh
+          tools/scripts/release-check-test.sh
       - id: stickler
         uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
         with:
