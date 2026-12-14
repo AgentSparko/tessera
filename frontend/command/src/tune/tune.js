@@ -3,6 +3,21 @@
 
 const MIN_GAIN = 0.005;
 const DEFAULT_GUARD_MAX_DROP = 0.015;
+const MAX_CANDIDATES = 12;
+const LOSSY_KNOBS = new Set([
+  "fp8_q",
+  "fp8_mma",
+  "fp8_score",
+  "mx8",
+  "mx8_f16",
+  "tc_mx8",
+  "fast_math",
+  "down_acc",
+  "atomic_mix",
+  "a8",
+  "a8_scale",
+  "w8a16_rows",
+]);
 const FILLER =
   "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
 const PARITY_TEXT = "parity check: " + FILLER;
@@ -16,6 +31,63 @@ function isSyntheticKey(name) {
 function kernelFamily(name) {
   const idx = name.indexOf(" ");
   return idx >= 0 ? name.slice(0, idx) : name;
+}
+
+function isLossyKnob(knob) {
+  return Boolean(knob && (knob.lossy === true || LOSSY_KNOBS.has(knob.name)));
+}
+
+function median(values) {
+  if (!values || values.length === 0) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function spentByFamily(spent) {
+  const byFamily = new Map();
+  let totalMs = 0;
+  for (const [name, s] of Object.entries(spent || {})) {
+    if (isSyntheticKey(name) || !s) continue;
+    const fam = kernelFamily(name);
+    const ms = (s.seconds || 0) * 1000;
+    totalMs += ms;
+    const cur = byFamily.get(fam) || { name: fam, ms: 0, count: 0 };
+    cur.ms += ms;
+    cur.count += s.count || 0;
+    byFamily.set(fam, cur);
+  }
+  for (const row of byFamily.values()) {
+    row.pct = totalMs > 0 ? (row.ms / totalMs) * 100 : 0;
+  }
+  return { byFamily, totalMs };
+}
+
+function familyMatches(fam, name) {
+  return Boolean(name && (fam === name || fam.startsWith(`${name}_`) || fam.startsWith(`${name}:`)));
+}
+
+function matchedFamilies(knob, byFamily) {
+  const out = [];
+  for (const fam of byFamily.keys()) {
+    if (familyMatches(fam, knob.kernel) || familyMatches(fam, knob.rule)) {
+      out.push(fam);
+    }
+  }
+  return out;
+}
+
+function familyMs(fams, byFamily) {
+  let ms = 0;
+  let pct = 0;
+  for (const fam of fams) {
+    const row = byFamily.get(fam);
+    if (row) {
+      ms += row.ms;
+      pct += row.pct;
+    }
+  }
+  return { ms, pct };
 }
 
 function collectSpills(spent) {
@@ -190,6 +262,7 @@ function activeKnobs(schema, explained, filters, target, streams) {
         most: meta.most,
         default: meta.default != null ? meta.default : meta.base,
         entries: meta.entries || [],
+        lossy: Boolean(meta.lossy),
       });
     }
   }
@@ -206,8 +279,45 @@ function knobPriority(knob, ranked) {
   return score;
 }
 
-function candidateValues(knob) {
+function capCandidates(sorted, current, limit) {
+  if (sorted.length <= limit) return sorted;
+  const keep = new Set([0, sorted.length - 1]);
+  if (typeof current === "number") {
+    let near = 0;
+    for (let i = 1; i < sorted.length; i++) {
+      if (Math.abs(sorted[i] - current) < Math.abs(sorted[near] - current)) near = i;
+    }
+    keep.add(near);
+    if (near > 0) keep.add(near - 1);
+    if (near + 1 < sorted.length) keep.add(near + 1);
+  }
+  const need = limit - keep.size;
+  if (need > 0) {
+    const step = (sorted.length - 1) / (need + 1);
+    for (let i = 1; i <= need; i++) {
+      let idx = Math.round(i * step);
+      while (keep.has(idx) && idx + 1 < sorted.length) idx += 1;
+      while (keep.has(idx) && idx > 0) idx -= 1;
+      keep.add(idx);
+    }
+  }
+  return Array.from(keep)
+    .sort((a, b) => a - b)
+    .slice(0, limit)
+    .map((i) => sorted[i]);
+}
+
+function candidateValues(knob, limit) {
+  const cap = typeof limit === "number" && limit > 0 ? Math.min(limit, MAX_CANDIDATES) : MAX_CANDIDATES;
   const vals = new Set();
+  if (Array.isArray(knob.candidates) && knob.candidates.length > 0) {
+    for (const v of knob.candidates) {
+      if (v >= knob.least && v <= knob.most) vals.add(v);
+    }
+    if (typeof knob.current === "number") vals.delete(knob.current);
+    const sorted = Array.from(vals).sort((a, b) => a - b);
+    return capCandidates(sorted, knob.current, cap);
+  }
   const span = knob.most - knob.least;
   if (span <= 6) {
     for (let v = knob.least; v <= knob.most; v++) vals.add(v);
@@ -231,7 +341,8 @@ function candidateValues(knob) {
     }
   }
   if (typeof knob.current === "number") vals.delete(knob.current);
-  return Array.from(vals).sort((a, b) => a - b);
+  const sorted = Array.from(vals).sort((a, b) => a - b);
+  return capCandidates(sorted, knob.current, cap);
 }
 
 function spotKey(key, config) {
@@ -414,6 +525,7 @@ function measureGuards(guards, config) {
       decode_tps: m.decode_tps,
       prefill_tps: m.prefill_tps,
       ttft_ms: m.ttft_ms,
+      spills_by_family: m.spills_by_family,
     });
   }
   return out;
