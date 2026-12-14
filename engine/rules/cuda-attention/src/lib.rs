@@ -14,8 +14,8 @@ mod stage;
 mod stage_test;
 mod tune;
 
-pub use stage::{KeptSpan, page_shift, parse_span};
-use stage::{StageHost, kept_context, kept_stride};
+pub use stage::{KeptSpan, kept_stride, page_shift, parse_span};
+use stage::{StageHost, kept_context};
 pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};

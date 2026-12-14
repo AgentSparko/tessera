@@ -285,5 +285,22 @@ fn on_gpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     propose(ZoneKind::Gpu, tree, at)
 }
 
+pub(crate) fn kept_comp(
+    tree: &Tree,
+    id: T,
+) -> Option<(u32, Read, Option<Read>, &'static dyn Stored)> {
+    let node = tree.node(id);
+    match node.term {
+        Term::Op(Op::Append(ki)) => Some((ki, Read::Node(id), None, plain(node.form))),
+        Term::Op(Op::CacheComp(c)) => Some((
+            c.kept,
+            Read::Kept(c.kept),
+            Some(Read::Node(id)),
+            plain(tree.kept_row_form(c.kept)),
+        )),
+        _ => None,
+    }
+}
+
 tessera_lower::rule!("cpu_hca", on_cpu);
 tessera_lower::rule!("hca", on_gpu);

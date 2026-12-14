@@ -86,7 +86,7 @@ pub fn page_shift(kept: &'static dyn Layout) -> usize {
     }
 }
 
-pub(super) fn kept_stride(
+pub fn kept_stride(
     kept: &'static dyn Layout,
     context: usize,
 ) -> Option<(usize, &'static dyn Layout)> {

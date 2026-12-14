@@ -91,6 +91,7 @@ tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
+tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }
 tessera-cuda-int8 = { path = "engine/rules/cuda-int8" }

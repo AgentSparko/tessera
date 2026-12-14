@@ -2513,6 +2513,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-ds41"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-attention",
+ "tessera-device",
+ "tessera-graph",
+ "tessera-lower",
+ "tessera-registry",
+]
+
+[[package]]
 name = "tessera-cuda-gqa256"
 version = "0.1.0"
 dependencies = [
@@ -3632,6 +3643,7 @@ dependencies = [
  "tessera-cuda-attention",
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
+ "tessera-cuda-ds41",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
  "tessera-cuda-int8",

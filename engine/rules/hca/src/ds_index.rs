@@ -622,16 +622,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let &[seqs, _, kd] = &kn.shape[..] else {
                 return None;
             };
-            let (ki, k_read, dep, kf) = match kn.term {
-                Term::Op(Op::Append(ki)) => (ki, Read::Node(k_t), None, plain(kn.form)),
-                Term::Op(Op::CacheComp(c)) => (
-                    c.kept,
-                    Read::Kept(c.kept),
-                    Some(Read::Node(k_t)),
-                    plain(tree.kept_row_form(c.kept)),
-                ),
-                _ => return None,
-            };
+            let (ki, k_read, dep, kf) = crate::kept_comp(tree, k_t)?;
             let (_, kl, ctx) = tree.kept_layout(ki)?;
             (
                 seqs,

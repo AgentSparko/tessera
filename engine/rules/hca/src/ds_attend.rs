@@ -460,16 +460,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let &[_, _, cd] = &cn.shape[..] else {
             return None;
         };
-        let (ci, comp_read, dep, cf) = match cn.term {
-            Term::Op(Op::Append(ci)) => (ci, Read::Node(comp), None, plain(cn.form)),
-            Term::Op(Op::CacheComp(c)) => (
-                c.kept,
-                Read::Kept(c.kept),
-                Some(Read::Node(comp)),
-                plain(tree.kept_row_form(c.kept)),
-            ),
-            _ => return None,
-        };
+        let (ci, comp_read, dep, cf) = crate::kept_comp(tree, comp)?;
         let (_, comp_l, ctx) = tree.kept_layout(ci)?;
         let swa_mode = match swa_l.name() {
             "ring" | "dense" => 0,
