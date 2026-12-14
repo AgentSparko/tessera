@@ -10,6 +10,7 @@ use std::sync::mpsc::channel;
 
 use tessera_engine::comm::Sockets;
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit, Weight};
+use tessera_engine_hooks::Hooks;
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_speculate::{BatchDfly, DflyDrafter, DflySpeculate, SlotDraft, SpecLen};
 
@@ -244,10 +245,10 @@ fn dfly_batch_matches_single() {
 #[test]
 fn dfly_batch_reuses() {
     let (plain_g, tapped_g, dfly_g, dcfg) =
-        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 1));
+        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 2));
     let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
-    let (recipe, settings) = (Recipe::default(), Settings::default());
-    let mut base = open_loaded(plain_g, 4096, &recipe, &settings, &target_w);
+    let settings = Settings::default();
+    let mut base = open_loaded(plain_g, 4096, &Recipe::default(), &settings, &target_w);
     let first = [1, 3, 5, 7, 9, 11];
     let ids = gen_ids(&mut base, req(&first, 12));
     let mut asks = vec![(first.to_vec(), 12), (cat(&cat(&first, &ids), &[9]), 4)];
@@ -256,33 +257,48 @@ fn dfly_batch_reuses() {
     let next = (cat(&cat(&first, &cut), &[9]), 4);
     want.extend([cut, gen_ids(&mut base, req(&next.0, 4))]);
     asks.extend([(first.to_vec(), 12), next]);
-    let mut target = open_loaded(tapped_g, 4096, &recipe, &settings, &target_w);
-    let mut drafter = DflyDrafter::open(dfly_g, 4096, dcfg.mask_token, &recipe, &settings).unwrap();
-    load_drafter(&mut drafter, &dfly_w);
-    assert!(tessera_speculate::dfly_ring_slack(&drafter) < usize::MAX);
-    let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
-    assert!(batch.reuse());
-    let mut kept_rows = Vec::new();
-    for (n, ((p, max), w)) in asks.iter().zip(&want).enumerate() {
-        let (tx, rx) = channel();
-        let stop = want[0][5..6].repeat(usize::from(n == 2));
-        let ask = Request {
-            stop,
-            ..req(p, *max)
-        };
-        batch.submit(ask, Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        let evs: Vec<_> = rx.try_iter().collect();
-        assert_eq!(&collect_ids(&evs), w);
-        kept_rows.push(kept_count(&evs));
-        if n == 2 {
-            // Turn three stops mid-block after an accepted draft.
-            let last = &evs[evs.len() - 2];
-            assert!(matches!(last, Event::Spec { accepted: 1.., .. }), "{evs:?}");
+    for (is_paged, recipe) in [(false, Recipe::default()), (true, paged())] {
+        let mut target = open_loaded(tapped_g.clone(), 4096, &recipe, &settings, &target_w);
+        let mut drafter =
+            DflyDrafter::open(dfly_g.clone(), 4096, dcfg.mask_token, &recipe, &settings).unwrap();
+        load_drafter(&mut drafter, &dfly_w);
+        assert_eq!(target.lanes().is_some(), is_paged);
+        assert!(drafter.lanes().is_none());
+        assert!(tessera_speculate::dfly_ring_slack(&drafter) < usize::MAX);
+        let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
+        assert!(batch.reuse());
+        let mut kept_rows = Vec::new();
+        for (n, ((p, max), w)) in asks.iter().zip(&want).enumerate() {
+            let (tx, rx) = channel();
+            let stop = want[0][5..6].repeat(usize::from(n == 2));
+            let ask = Request {
+                stop,
+                ..req(p, *max)
+            };
+            batch.submit(ask, Box::new(move |e| tx.send(e).is_ok()));
+            while batch.step().unwrap() {}
+            let evs: Vec<_> = rx.try_iter().collect();
+            assert_eq!(&collect_ids(&evs), w);
+            kept_rows.push(kept_count(&evs));
+            if n == 2 {
+                // Turn three stops mid-block after an accepted draft.
+                let last = &evs[evs.len() - 2];
+                assert!(matches!(last, Event::Spec { accepted: 1.., .. }), "{evs:?}");
+            }
+        }
+        // Turn one leaves its last token unwritten.
+        assert_eq!(kept_rows, [0, 6 + 12 - 1, 4, 6 + 5]);
+        if is_paged {
+            let other = [2, 4, 6, 8, 10, 12];
+            let ow = gen_ids(&mut base, req(&other, 6));
+            let oe = dfly_pair_evs(&mut batch, [req(&other, 6), req(&asks[1].0, 4)]);
+            assert_eq!(
+                [collect_ids(&oe[0]), collect_ids(&oe[1])],
+                [ow, want[1].clone()]
+            );
+            assert!(kept_count(&oe[1]) >= 4);
         }
     }
-    // Turn one leaves its last token unwritten.
-    assert_eq!(kept_rows, [0, 6 + 12 - 1, 4, 6 + 5]);
 }
 
 #[test]

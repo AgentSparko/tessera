@@ -198,8 +198,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             true => drafter.draft_k() < slack,
             false => ring == usize::MAX,
         };
-        // Paged kept needs paged drafter.
-        let follows = (target.lanes().is_none() || drafter.lanes().is_some()) && tail;
+        // In-place ring reuse keeps each slot fixed.
+        let in_place = target.exact_tail_reusable() && slack < usize::MAX;
+        let follows = (target.lanes().is_none() || drafter.lanes().is_some() || in_place) && tail;
         let (mut core, cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
