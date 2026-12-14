@@ -158,7 +158,11 @@ fn find_block_scale(idx: &RawIndex<'_>, stem: &str, bare: bool) -> Option<String
             format!("{stem}.weight_scale"),
         ]
     } else {
-        vec![format!("{stem}.weight_scale"), format!("{stem}.scales")]
+        vec![
+            format!("{stem}.weight_scale"),
+            format!("{stem}.scales"),
+            format!("{stem}.scale"),
+        ]
     };
     candidates.into_iter().find(|n| idx.has(n))
 }
@@ -202,6 +206,20 @@ fn block_pair(
     head: Option<(String, bool)>,
     code_bytes: usize,
 ) -> (String, Recipe, Vec<String>) {
+    block_repeat(logical, form, shape, codes, scales, head, code_bytes, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_repeat(
+    logical: String,
+    form: &'static dyn Form,
+    shape: Vec<usize>,
+    codes: &str,
+    scales: String,
+    head: Option<(String, bool)>,
+    code_bytes: usize,
+    scale_repeat: usize,
+) -> (String, Recipe, Vec<String>) {
     let mut used = vec![codes.to_string(), scales.clone()];
     if let Some((h, _)) = &head {
         used.push(h.clone());
@@ -214,6 +232,7 @@ fn block_pair(
         head,
         scale_bytes: 1,
         code_bytes,
+        scale_repeat,
         split: Split::Whole,
     };
     (logical, recipe, used)
@@ -248,6 +267,7 @@ fn gguf_split_pair(
         head: None,
         scale_bytes: 2,
         code_bytes,
+        scale_repeat: 1,
         split: Split::Whole,
     };
     Some((stem.to_string(), recipe, used))
@@ -323,20 +343,34 @@ pub(crate) fn match_pair(
     // MXFP8: 1-byte E8M0 scale + 32-byte E4M3 codes.
     let allow_mxfp8 =
         scheme.allows_mxfp8() || (*scheme == Scheme::NvFp4 && codes_dtype == "F8_E4M3");
-    if allow_mxfp8
-        && is_fp8_u8(codes_dtype)
-        && is_e8m0(scale_dtype)
-        && let Some(shape) = block_shape(codes_shape, scale_shape, 32, 32)
-    {
-        return Some(block_pair(
-            logical,
-            &block::MXFP8,
-            shape,
-            raw_name,
-            scales,
-            None,
-            32,
-        ));
+    if allow_mxfp8 && is_fp8_u8(codes_dtype) && is_e8m0(scale_dtype) {
+        if let Some(shape) = block_shape(codes_shape, scale_shape, 32, 32) {
+            return Some(block_pair(
+                logical,
+                &block::MXFP8,
+                shape,
+                raw_name,
+                scales,
+                None,
+                32,
+            ));
+        }
+        if let [out, inp] = *codes_shape
+            && inp.is_multiple_of(32)
+            && let Some([bm, 32]) = fp8_block([out, inp], scale_shape, scheme.fp8_block())
+            && bm > 1
+        {
+            return Some(block_repeat(
+                logical,
+                &block::MXFP8,
+                vec![out, inp],
+                raw_name,
+                scales,
+                None,
+                32,
+                bm,
+            ));
+        }
     }
 
     // NVFP4: f32 head, E4M3 scale, and 8-byte E2M1 codes.
@@ -364,7 +398,7 @@ pub(crate) fn match_pair(
 
     // MXFP4: 1-byte E8M0 scale + 16-byte E2M1 codes.
     if scheme.allows_mxfp4()
-        && codes_dtype == "U8"
+        && matches!(codes_dtype, "U8" | "I8")
         && is_e8m0(scale_dtype)
         && let Some(shape) = block_shape(codes_shape, scale_shape, 32, 16)
     {

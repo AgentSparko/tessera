@@ -438,3 +438,43 @@ fn check_exlr8_mtp_3d() {
     let e1_gate = off.packed_axes(&gate_w, (1, 1), (1, 1, 1)).unwrap();
     assert_eq!(e1_gate, bf16_bytes(&[11.0, 12.0]));
 }
+
+#[test]
+fn pairs_ue8m0_mxfp4() {
+    let cfg = r#"{"quantization_config":{"quant_method":"fp8","weight_block_size":[32,32],"scale_fmt":"ue8m0","expert_dtype":"fp4"}}"#;
+    assert_eq!(
+        Scheme::parse(cfg),
+        Some(Scheme::MixedFp8 {
+            block: Some([32, 32])
+        })
+    );
+    let mut fp8_codes = vec![0u8; 64 * 64];
+    for (i, b) in fp8_codes.iter_mut().enumerate() {
+        *b = E4M3::from(((i % 13) as f32 - 6.0) * 0.5).0;
+    }
+    let fp8_scales = vec![126u8, 127, 128, 129];
+    let vals = sample_data(4 * 64);
+    let mx4_want = block::MXFP4.pack(&vals);
+    let (_, mx4_s, mx4_c) = split_blocks(&mx4_want, 0, 1, 16);
+    let dir = stage_dir(
+        "ue8m0_mx4",
+        Some(cfg),
+        &[
+            spec("l0.attn.weight", "F8_E4M3", &[64, 64], fp8_codes.clone()),
+            spec("l0.attn.scale", "F8_E8M0", &[2, 2], fp8_scales.clone()),
+            spec("l0.exp.weight", "I8", &[4, 32], mx4_c),
+            spec("l0.exp.scale", "F8_E8M0", &[4, 2], mx4_s),
+        ],
+    );
+    let offer = crate::open(&dir, None).unwrap();
+    assert_eq!(offer.packed("l0.exp.weight").unwrap(), mx4_want);
+    let attn = offer.packed("l0.attn.weight").unwrap();
+    let row_b = 2 * 33;
+    assert_eq!(attn.len(), 64 * row_b);
+    let cut = offer.packed_rows("l0.attn.weight", (31, 2)).unwrap();
+    assert_eq!(cut, attn[31 * row_b..33 * row_b]);
+    assert_eq!(cut[0], 126);
+    assert_eq!(cut[33], 127);
+    assert_eq!(cut[row_b], 128);
+    assert_eq!(cut[row_b + 33], 129);
+}

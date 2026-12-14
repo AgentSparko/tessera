@@ -47,6 +47,8 @@ pub enum PleRowFormat {
     Fp8RowScale { stride: usize },
     /// Per-row BF16-scaled NF4 nibbles padded to `stride` bytes.
     Nf4RowScale { stride: usize },
+    /// Split FP8 E4M3 codes with per-32 E8M0 scales.
+    Fp8E8m0Group32,
     /// Row-trellis codes with external `suh` and `svh` scales.
     RowTrellis { k: u32, codebook: Codebook },
 }
@@ -57,7 +59,7 @@ impl PleRowFormat {
         match self {
             Self::F32 => row_dim * 4,
             Self::Bf16 => row_dim * 2,
-            Self::Fp8(_) => row_dim,
+            Self::Fp8(_) | Self::Fp8E8m0Group32 => row_dim,
             Self::Fp8RowScale { stride } | Self::Nf4RowScale { stride } => stride,
             Self::RowTrellis { k, codebook } => {
                 trellis::row_bytes(k, codebook, row_dim).unwrap_or(0)
@@ -65,45 +67,41 @@ impl PleRowFormat {
         }
     }
 
+    /// On-disk scale byte stride per row when stored separately.
+    pub fn scale_bytes(self, row_dim: usize) -> usize {
+        match self {
+            Self::Fp8E8m0Group32 => row_dim / 32,
+            _ => 0,
+        }
+    }
+
     pub(super) fn cache_bytes(self, row_dim: usize) -> usize {
         match self {
-            Self::F32 => row_dim * 4,
-            Self::Bf16 => row_dim * 2,
-            Self::Fp8(_) => row_dim,
             Self::Fp8RowScale { .. } => row_dim + 2,
             Self::Nf4RowScale { .. } => row_dim / 2 + 2,
-            Self::RowTrellis { k, codebook } => {
-                trellis::row_bytes(k, codebook, row_dim).unwrap_or(0)
-            }
+            Self::Fp8E8m0Group32 => row_dim + row_dim / 32,
+            _ => self.disk_bytes(row_dim),
         }
     }
 
     pub(super) fn validate(self, row_dim: usize) -> Option<String> {
         match self {
             Self::F32 | Self::Bf16 => None,
-            Self::Fp8(scale) if !scale.is_finite() => Some("FP8 scale must be finite".into()),
-            Self::Fp8(_) => None,
-            Self::Fp8RowScale { stride } if stride < row_dim + 2 => Some(format!(
-                "row stride {stride} smaller than row_dim + 2 ({})",
-                row_dim + 2
-            )),
-            Self::Fp8RowScale { .. } => None,
-            Self::Nf4RowScale { .. } if !row_dim.is_multiple_of(2) => {
+            Self::Fp8(s) => (!s.is_finite()).then(|| "FP8 scale must be finite".into()),
+            Self::Fp8RowScale { stride } => {
+                (stride < row_dim + 2).then(|| format!("row stride {stride} < {}", row_dim + 2))
+            }
+            Self::Nf4RowScale { stride } if !row_dim.is_multiple_of(2) => {
+                let _ = stride;
                 Some(format!("NF4 row_dim {row_dim} must be even"))
             }
-            Self::Nf4RowScale { stride } if stride < row_dim / 2 + 2 => Some(format!(
-                "NF4 row stride {stride} smaller than row_dim / 2 + 2 ({})",
-                row_dim / 2 + 2
-            )),
-            Self::Nf4RowScale { .. } => None,
-            Self::RowTrellis { k, codebook }
-                if trellis::row_bytes(k, codebook, row_dim).is_none() =>
-            {
-                Some(format!(
-                    "invalid row-trellis K{k} {codebook:?} width {row_dim}"
-                ))
-            }
-            Self::RowTrellis { .. } => None,
+            Self::Nf4RowScale { stride } => (stride < row_dim / 2 + 2)
+                .then(|| format!("NF4 stride {stride} < {}", row_dim / 2 + 2)),
+            Self::Fp8E8m0Group32 => (!row_dim.is_multiple_of(32))
+                .then(|| format!("FP8 E8M0 row_dim {row_dim} must divide by 32")),
+            Self::RowTrellis { k, codebook } => trellis::row_bytes(k, codebook, row_dim)
+                .is_none()
+                .then(|| format!("invalid row-trellis K{k} {codebook:?} width {row_dim}")),
         }
     }
 
@@ -121,14 +119,13 @@ impl PleRowFormat {
                     *o = f32::from(Bf16(u16::from_le_bytes(*b)));
                 }
             }
-            Self::Fp8(_) => {
-                for (o, &b) in dst.iter_mut().zip(&raw[..row_dim]) {
-                    *o = f32::from(E4M3(b)) * fp8_scale;
-                }
-            }
-            Self::Fp8RowScale { .. } => {
-                let sb = [raw[row_dim], raw[row_dim + 1]];
-                let scale = f32::from(Bf16(u16::from_le_bytes(sb)));
+            Self::Fp8(_) | Self::Fp8RowScale { .. } => {
+                let scale = match self {
+                    Self::Fp8RowScale { .. } => {
+                        f32::from(Bf16(u16::from_le_bytes([raw[row_dim], raw[row_dim + 1]])))
+                    }
+                    _ => fp8_scale,
+                };
                 for (o, &b) in dst.iter_mut().zip(&raw[..row_dim]) {
                     *o = f32::from(E4M3(b)) * scale;
                 }
@@ -143,6 +140,21 @@ impl PleRowFormat {
                 for (pair, &byte) in pairs.iter_mut().zip(&raw[..half]) {
                     pair[0] = NF4_LUT[(byte & 0x0F) as usize] * scale;
                     pair[1] = NF4_LUT[(byte >> 4) as usize] * scale;
+                }
+            }
+            Self::Fp8E8m0Group32 => {
+                let (codes, scales) = raw.split_at(row_dim);
+                let (out_blks, _) = dst[..row_dim].as_chunks_mut::<32>();
+                let (code_blks, _) = codes.as_chunks::<32>();
+                for ((out_blk, code_blk), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
+                    let scale = match sb {
+                        255 => f32::NAN,
+                        0 => f32::from_bits(0x0040_0000),
+                        b => f32::from_bits((b as u32) << 23),
+                    };
+                    for (o, &c) in out_blk.iter_mut().zip(code_blk) {
+                        *o = f32::from(Bf16::from(f32::from(E4M3(c)) * scale));
+                    }
                 }
             }
             Self::RowTrellis { .. } => unreachable!("row trellis needs scales"),
@@ -160,6 +172,8 @@ pub struct PleShard {
     pub data_offset: u64,
     /// Row count in this shard.
     pub rows: u64,
+    /// Optional byte offset for split per-row scales.
+    pub scale_offset: Option<u64>,
     /// Optional per-shard FP8 scale.
     pub fp8_scale: Option<f32>,
 }
@@ -172,6 +186,7 @@ impl PleShard {
             file: None,
             data_offset,
             rows,
+            scale_offset: None,
             fp8_scale: None,
         }
     }
@@ -197,4 +212,62 @@ impl PleShard {
         self.fp8_scale = Some(scale);
         self
     }
+
+    /// Sets the byte offset for split per-row scales.
+    pub fn with_scale_offset(mut self, offset: u64) -> Self {
+        self.scale_offset = Some(offset);
+        self
+    }
+}
+
+/// Validates shard extents and returns required rows.
+pub(super) fn check_shards(
+    shards: &[PleShard],
+    format: PleRowFormat,
+    row_dim: usize,
+    offsets: &[i64],
+    vocab_sizes: &[i64],
+) -> Result<u64, String> {
+    let mut needed = 0u64;
+    for (&o, &v) in offsets.iter().zip(vocab_sizes) {
+        if v <= 0 {
+            return Err("a head has no rows".into());
+        }
+        let end = u64::try_from(o)
+            .ok()
+            .and_then(|x| x.checked_add(v as u64))
+            .ok_or_else(|| format!("invalid head range {o}+{v}"))?;
+        needed = needed.max(end);
+    }
+    let (disk, scale) = (
+        format.disk_bytes(row_dim) as u64,
+        format.scale_bytes(row_dim) as u64,
+    );
+    let fit = |off: u64, rows: u64, st: u64| rows.checked_mul(st).and_then(|b| off.checked_add(b));
+    let (is_fp8, mut total) = (matches!(format, PleRowFormat::Fp8(_)), 0u64);
+    for (i, s) in shards.iter().enumerate() {
+        if s.rows == 0 || fit(s.data_offset, s.rows, disk).is_none() {
+            return Err(format!("PLE shard {i} invalid row range"));
+        }
+        if scale > 0
+            && !s
+                .scale_offset
+                .is_some_and(|so| fit(so, s.rows, scale).is_some())
+        {
+            return Err(format!("PLE shard {i} invalid scale range"));
+        }
+        if s.fp8_scale.is_some_and(|v| !is_fp8 || !v.is_finite()) {
+            return Err(format!("PLE shard {i} has invalid fp8_scale"));
+        }
+        total = total
+            .checked_add(s.rows)
+            .ok_or_else(|| "PLE shard row count overflows u64".to_string())?;
+    }
+    if shards.is_empty() {
+        return Err("PLE table requires at least one shard".into());
+    }
+    if total < needed {
+        return Err(format!("PLE shards cover {total} rows, need {needed}"));
+    }
+    Ok(needed)
 }
