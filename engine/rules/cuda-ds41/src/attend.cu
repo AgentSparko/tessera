@@ -1,7 +1,7 @@
 // CUDA Blackwell DualAttend kernels (split-K K==V decode + M=16 Tensor-Core prefill/verify).
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "../mla_common.cuh"
+#include "mla_common.cuh"
 
 #if defined(TESSERA_CUDA)
 

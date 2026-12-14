@@ -55,17 +55,8 @@ fn families_register() {
     let mut formats: Vec<_> = FORMATS.iter().map(|f| f.name).collect();
     formats.sort_unstable();
     let want = [
-        "deepseek",
-        "deepseek_v41",
-        "gemma4",
-        "glm53",
-        "granite",
-        "hy4",
-        "inkling2",
-        "kimi_k31",
-        "qwen3",
-        "qwen35",
-        "smollm2",
+        "deepseek", "deepseek_v41", "gemma4", "glm53", "granite", "hy4", "inkling2", "kimi_k31",
+        "qwen3", "qwen35", "smollm2",
     ];
     assert_eq!(formats, want);
     let mut dialects: Vec<_> = DIALECTS.iter().map(|d| d.name).collect();

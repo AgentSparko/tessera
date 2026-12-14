@@ -40,7 +40,7 @@ fn idx_source() -> Source {
     work = self.total_rows.most() * self.max_cols * self.ih,
     accepts = idx_accepts,
     emits = idx_emits,
-    needs = idx_needs(),
+    needs = idx_needs(self),
     order = Order::PerConfig,
     source = idx_source(),
     launches = idx_launches,
@@ -77,8 +77,11 @@ struct Ds41IdxStep {
     k_fmt: u8,
 }
 
-fn idx_needs() -> Needs {
-    needs(Backend::Cuda, 0, SEL_THREADS)
+fn idx_needs(k: &Ds41IdxStep) -> Needs {
+    Needs {
+        fp16_tile: k.tc,
+        ..needs(Backend::Cuda, 0, SEL_THREADS)
+    }
 }
 
 fn idx_accepts(k: &Ds41IdxStep, input: usize, form: &dyn Stored) -> bool {
@@ -95,7 +98,7 @@ fn idx_accepts(k: &Ds41IdxStep, input: usize, form: &dyn Stored) -> bool {
     {
         form.name() == "u32"
     } else if k.has_dep && input == dep_i {
-        form.name() == "f32"
+        plain_io(form)
     } else {
         false
     }

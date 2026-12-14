@@ -787,33 +787,34 @@ pub(crate) fn mla_int4_plan(
     let mut found = vec![false; n_kept];
     let mut gqa_found = vec![false; n_kept];
     let mut bad = vec![false; n_kept];
+    let mut no_rot = vec![false; n_kept];
     for (i, n) in g.nodes.iter().enumerate() {
-        if let Op::Append(k) = n.op {
+        if let Op::Append(k) | Op::CacheComp(tessera_graph::CacheComp { kept: k, .. }) = n.op {
             kept_of[i] = Some(k);
         }
         for (pos, a) in n.args.iter().enumerate() {
             if let Some(k) = kept_of[a.0 as usize]
                 && (k as usize) < n_kept
             {
+                let ku = k as usize;
                 match &n.op {
                     Op::View(_) => kept_of[i] = Some(k),
-                    Op::Attend(att)
-                        if att.ragged
-                            && n.args.len() >= 3
-                            && n.args[1] == n.args[2]
-                            && (pos == 1 || pos == 2) =>
-                    {
-                        found[k as usize] = true;
+                    Op::Attend(att) if att.ragged && n.args.len() >= 3 && matches!(pos, 1 | 2) => {
+                        if n.args[1] == n.args[2] {
+                            found[ku] = true
+                        } else {
+                            gqa_found[ku] = true
+                        }
                     }
-                    Op::Attend(att)
-                        if att.ragged
-                            && n.args.len() >= 3
-                            && n.args[1] != n.args[2]
-                            && (pos == 1 || pos == 2) =>
-                    {
-                        gqa_found[k as usize] = true;
+                    Op::DualAttend(d) if d.ragged && matches!(pos, 1 | 2) => {
+                        gqa_found[ku] = true;
+                        no_rot[ku] = true;
                     }
-                    _ => bad[k as usize] = true,
+                    Op::SparseIndex(s) if s.ragged && pos == 2 => {
+                        gqa_found[ku] = true;
+                        no_rot[ku] = true;
+                    }
+                    _ => bad[ku] = true,
                 }
             }
         }
@@ -838,7 +839,8 @@ pub(crate) fn mla_int4_plan(
     );
     let mut gqa_rot: Vec<bool> = gqa_kept
         .iter()
-        .map(|&w| w >= 128 && w.is_multiple_of(128))
+        .enumerate()
+        .map(|(k, &w)| !no_rot[k] && w >= 128 && w.is_multiple_of(128))
         .collect();
     for (i, n) in g.nodes.iter().enumerate() {
         let Op::Attend(att) = &n.op else {

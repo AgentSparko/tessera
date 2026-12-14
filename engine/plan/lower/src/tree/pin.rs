@@ -301,18 +301,26 @@ pub(super) fn kept_forms<'a>(
         });
     }
     for (i, n) in g.nodes.iter().enumerate() {
-        if let Op::Append(k) = n.op
-            && g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float())
-        {
-            let p = pins_for(i, base_pins, labels, spotted);
-            let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
-                kept_quant(mla_int4, k, p.kept)
-            } else {
-                p.kept
-            };
-            if let Some(slot) = forms.get_mut(k as usize) {
-                *slot = form;
+        match n.op {
+            Op::Append(k) | Op::CacheComp(tessera_graph::CacheComp { kept: k, .. })
+                if g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float()) =>
+            {
+                let p = pins_for(i, base_pins, labels, spotted);
+                let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
+                    kept_quant(mla_int4, k, p.kept)
+                } else {
+                    p.kept
+                };
+                if let Some(slot) = forms.get_mut(k as usize) {
+                    *slot = form;
+                }
             }
+            Op::PoolKv(tessera_graph::PoolKv { state: Some(k), .. }) => {
+                if let Some(slot) = forms.get_mut(k as usize) {
+                    *slot = crate::form::F32_FORM;
+                }
+            }
+            _ => {}
         }
     }
     forms

@@ -1,7 +1,7 @@
 // CUDA Blackwell Tensor-Core sparse indexer + radix top-k for DeepSeek-V4.1.
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "../mla_common.cuh"
+#include "mla_common.cuh"
 
 #if defined(TESSERA_CUDA)
 

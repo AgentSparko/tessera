@@ -1,7 +1,7 @@
 // CUDA kernels for DeepSeek-V4.1 Op::PoolKv and Op::CacheComp.
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "../mla_common.cuh"
+#include "mla_common.cuh"
 
 #if defined(TESSERA_CUDA)
 

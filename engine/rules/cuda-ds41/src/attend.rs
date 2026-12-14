@@ -84,7 +84,10 @@ struct Ds41DaStep {
 
 fn da_needs(k: &Ds41DaStep) -> Needs {
     let smem = if k.mode == 1 { 26 * 1024 } else { 0 };
-    needs(Backend::Cuda, smem, THREADS)
+    Needs {
+        fp16_tile: k.mode == 1,
+        ..needs(Backend::Cuda, smem, THREADS)
+    }
 }
 
 fn da_accepts(k: &Ds41DaStep, input: usize, form: &dyn Stored) -> bool {
@@ -95,7 +98,7 @@ fn da_accepts(k: &Ds41DaStep, input: usize, form: &dyn Stored) -> bool {
         3 => form.name() == "u32",
         4 => form.name() == "f32",
         5 | 6 => k.ragged && form.name() == "u32",
-        7 => k.has_dep && form.name() == "f32",
+        7 => k.has_dep && plain_io(form),
         _ => false,
     }
 }
@@ -421,8 +424,8 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             groups,
             seen,
             tune.split_wave().unwrap_or(192),
-            tune.split_min_keys(),
             tune.split_cap(),
+            tune.split_min_keys(),
         )
     };
     let mut reads = vec![

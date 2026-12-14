@@ -2518,9 +2518,16 @@ version = "0.1.0"
 dependencies = [
  "tessera-cuda-attention",
  "tessera-device",
+ "tessera-gpukit",
  "tessera-graph",
+ "tessera-hca",
+ "tessera-interp",
  "tessera-lower",
  "tessera-registry",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
 ]
 
 [[package]]

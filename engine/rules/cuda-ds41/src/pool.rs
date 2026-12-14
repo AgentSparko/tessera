@@ -257,7 +257,7 @@ fn cc_accepts(k: &Ds41CacheCompStep, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn cc_emits(_: &Ds41CacheCompStep, form: &dyn Stored) -> bool {
-    form.name() == "f32"
+    plain_io(form)
 }
 
 fn cc_launches(k: &Ds41CacheCompStep, step: &Step) -> Vec<Launch> {
