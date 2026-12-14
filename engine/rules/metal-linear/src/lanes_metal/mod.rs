@@ -79,18 +79,9 @@ enum Mode {
 impl Mode {
     fn tag(self) -> u8 {
         match self {
-            Self::SmallK { pair: false } => 0,
-            Self::SmallK { pair: true } => 1,
-            Self::SmallN {
-                simds: 4,
-                pair: false,
-            } => 2,
-            Self::SmallN {
-                simds: 4,
-                pair: true,
-            } => 3,
-            Self::SmallN { pair: false, .. } => 4,
-            Self::SmallN { pair: true, .. } => 5,
+            Self::SmallK { pair } => u8::from(pair),
+            Self::SmallN { simds: 4, pair } => 2 + u8::from(pair),
+            Self::SmallN { pair, .. } => 4 + u8::from(pair),
             Self::WideN {
                 simds,
                 pair,
@@ -530,18 +521,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let len = product.outputs();
-    let mut drafts = vec![
-        Draft::new(
-            LanesMetal {
-                product: product.clone(),
-                mode,
-            },
-            reads.clone(),
-            len,
-        )
-        .choice(0),
-    ];
+    let lanes = LanesMetal {
+        product: product.clone(),
+        mode,
+    };
+    let mut drafts = vec![Draft::new(lanes, reads.clone(), product.outputs()).choice(0)];
     if let Some(nat) = native::native_draft(&product, &reads, tune) {
         drafts.push(nat.choice(1));
     }

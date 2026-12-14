@@ -1,7 +1,7 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
 use crate::trellis_metal::{
-    BLOCK, GUESS, THREADS as TURN_THREADS, fixed, group_draft, max_pick_tiles,
+    BLOCK, GUESS, THREADS as TURN_THREADS, TrellisTune, fixed, group_draft, max_pick_tiles,
 };
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -28,20 +28,14 @@ pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op entries for books 0 to 4.
 const TX_ENTRIES: [&str; 5] = book_row!("picktx");
 
-pub(crate) fn dense_tx_bm(
-    m: usize,
-    n: usize,
-    min_rows: usize,
-    bm32_max: usize,
-    goal: usize,
-) -> usize {
-    if m < min_rows {
+pub(crate) fn dense_tx_bm(m: usize, n: usize, tune: TrellisTune<'_>) -> usize {
+    if m < tune.tx_min_rows() {
         return 0;
     }
-    let nb = n / BLOCK;
+    let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
     if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
         16
-    } else if m <= bm32_max || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
+    } else if m <= tune.pf32_max_rows() || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
         32
     } else {
         ROWS

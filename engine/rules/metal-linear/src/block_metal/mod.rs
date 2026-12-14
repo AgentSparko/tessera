@@ -199,13 +199,8 @@ fn reduce_launches(r: &BlockMetalReduce, step: &Step) -> Vec<Launch> {
 
 fn metal_needs(mma: bool, lut: usize) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: if mma { MMA_SMEM } else { 0 } + lut,
-        group_threads: THREADS,
         tile: mma,
-        compiler: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..Needs::metal(THREADS, if mma { MMA_SMEM } else { 0 } + lut)
     }
 }
 
@@ -246,11 +241,8 @@ fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
     if uses_split_k(b.m) || b.splits > 1 {
         args.push(Arg::count(b.splits));
     }
-    let down = if b.splits > 1 {
-        b.splits
-    } else {
-        row_tiles(b.m)
-    };
+    let rtiles = row_tiles(b.m);
+    let down = if b.splits > 1 { b.splits } else { rtiles };
     let shape = Shape::grid((b.n.div_ceil(b.cols), down), THREADS);
     vec![Launch { args, shape }]
 }
@@ -289,20 +281,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         entry(form.name(), m, n, small_n)?
     };
     let cols = cols_per_tg(form.name(), m, n, small_n);
-    let d0 = Draft::new(
-        BlockMetal {
-            m,
-            n,
-            k,
-            splits,
-            cols,
-            form,
-            entry: ent,
-        },
-        [Read::Node(x), Read::Node(w_read)],
-        splits * m * n,
-    );
-    let mut drafts = vec![d0];
+    let kernel = BlockMetal {
+        m,
+        n,
+        k,
+        splits,
+        cols,
+        form,
+        entry: ent,
+    };
+    let reads = [Read::Node(x), Read::Node(w_read)];
+    let mut drafts = vec![Draft::new(kernel, reads, splits * m * n)];
     if splits > 1 {
         drafts.push(reduce_draft(m, n, splits, Read::Draft(0)));
     }

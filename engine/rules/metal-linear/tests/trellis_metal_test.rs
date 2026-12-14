@@ -349,29 +349,38 @@ fn knobs_tuned_parity() {
     let mut draws = Noise(193);
     // Dense tuned cases: mid_rows, pf32_max_rows, split_cap, uneven mul1, epilogue split-K.
     let (sw, pf, red) = ("tm_turn_in_swiz", "tm_turn_in_pf", "tm_reduce");
+    let bf = named("bf16").unwrap();
+    // An empty `expect` runs native bf16 inputs and outputs.
     let mut check =
         |form_name: &str, mode: u8, rows: usize, inp: usize, specs: &[&str], expect: &[&str]| {
-            let form = named(form_name).unwrap();
+            let (form, bf16) = (named(form_name).unwrap(), expect.is_empty());
+            let k2 = tessera_mem::trellis::parse_form_half(form_name).unwrap().0 as usize;
             let g = dense_graph_shape(mode, inp, OUT);
-            let raw = pack_codes(inp, 6, &mut draws);
+            let raw = pack_codes(inp, k2, &mut draws);
             let (su, sv, x) = (
                 noise(vec![inp], &mut draws),
                 noise(vec![OUT], &mut draws),
                 noise(vec![rows, inp], &mut draws),
             );
-            let mut dev = Device::guess(&settings)
-                .favoring(RULE)
-                .pinned(Pins::default().pin("w", form));
+            let mut pins = Pins::default().pin("w", form);
+            if bf16 {
+                pins = pins.activations(bf).outputs(bf);
+            }
+            let mut dev = Device::guess(&settings).favoring(RULE).pinned(pins);
             for spec in specs {
                 dev.knobs.parse(&format!("{RULE}:{spec}")).unwrap();
             }
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-            assert_eq!(rule_entries(&plan, RULE), expect);
-            assert!(plan.steps.iter().all(|s| s.rule != "map"));
+            if !bf16 {
+                assert_eq!(rule_entries(&plan, RULE), expect);
+            }
+            let fused = |s: &str| s != "map" && (!bf16 || s != "hadamard");
+            assert!(plan.steps.iter().all(|s| fused(s.rule)));
             let (got, want) = outputs(&settings, plan, &g, (form, &raw, &su, &sv), x);
             let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
             assert!(want.iter().all(|v| v.is_finite()));
-            assert_cos(got, want, 0.999, &format!("tuned {specs:?} m={rows}"));
+            let min = if bf16 { 0.998 } else { 0.999 };
+            assert_cos(got, want, min, &format!("{form_name} {specs:?} m={rows}"));
         };
     let (p3, m3) = ("trellis_k3_pmcgx", "trellis_k3_mul1");
     let mid = ["mid_rows=24", "tx_min_rows=128"];
@@ -387,39 +396,9 @@ fn knobs_tuned_parity() {
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);
     // Native bf16 inputs and outputs across decode and prefill.
-    let bf = named("bf16").unwrap();
-    let f4 = named("trellis_k4_mul1").unwrap();
-    for (mode, rows, inp, specs) in [
-        (1u8, 1usize, INP, &[][..]),
-        (1, 12, INP, &[][..]),
-        (1, 64, INP, &[][..]),
-        (5, 64, INP, &[][..]),
-        (1, 1, 512, &["splits=2"][..]),
-    ] {
-        let g = dense_graph_shape(mode, inp, OUT);
-        let raw = pack_codes(inp, 8, &mut draws);
-        let (su, sv, x) = (
-            noise(vec![inp], &mut draws),
-            noise(vec![OUT], &mut draws),
-            noise(vec![rows, inp], &mut draws),
-        );
-        let pins = Pins::default().pin("w", f4).activations(bf).outputs(bf);
-        let mut dev = Device::guess(&settings).favoring(RULE).pinned(pins);
-        for s in specs {
-            dev.knobs.parse(&format!("{RULE}:{s}")).unwrap();
-        }
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .all(|s| s.rule != "hadamard" && s.rule != "map")
-        );
-        let (got, want) = outputs(&settings, plan, &g, (f4, &raw, &su, &sv), x);
-        assert_cos(
-            got.floats().unwrap(),
-            want.floats().unwrap(),
-            0.998,
-            &format!("bf16 m={rows}"),
-        );
+    let f4 = "trellis_k4_mul1";
+    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64)] {
+        check(f4, mode, rows, INP, &[], &[]);
     }
+    check(f4, 1, 1, 512, &["splits=2"], &[]);
 }

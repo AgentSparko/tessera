@@ -83,13 +83,8 @@ fn fewrow_source(f: &FewRowMetal) -> Source {
 
 fn fewrow_needs(f: &FewRowMetal) -> Needs {
     Needs {
-        lanes: LANES,
-        group_bytes: 4 * f.splits * f.cols * DEPTH,
-        group_threads: f.splits * LANES,
-        compiler: true,
         tile: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..Needs::metal(f.splits * LANES, 4 * f.splits * f.cols * DEPTH)
     }
 }
 
@@ -143,16 +138,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let len = product.outputs();
-    Some(vec![Draft::new(
-        FewRowMetal {
-            product,
-            cols,
-            splits,
-            post,
-        },
-        reads,
-        len,
-    )])
+    let kernel = FewRowMetal {
+        product,
+        cols,
+        splits,
+        post,
+    };
+    Some(vec![Draft::new(kernel, reads, len)])
 }
 
 tessera_lower::rule!("fewrow_metal", propose, lacks = LACKS);

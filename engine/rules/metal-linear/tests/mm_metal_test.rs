@@ -91,6 +91,7 @@ fn mm_metal_matches() {
             (0..s.iter().product()).map(|_| d.draw() * 0.5).collect(),
         )
     };
+    let xw = |m, n, k, d: &mut Noise| ([fill(vec![m, k], d)], [fill(vec![n, k], d)]);
     let check = |g: &Graph, m: usize, p: Pins, ws: &[Tensor], xs: &[Tensor]| {
         let d1 = Device::guess(&settings)
             .favoring("mm_metal")
@@ -133,10 +134,7 @@ fn mm_metal_matches() {
         };
     for &(m, n, k) in &shapes {
         let g = vocab(m as u64, k as u64, n as u64, 0);
-        let (x_t, w_t) = (
-            [fill(vec![m, k], &mut draws)],
-            [fill(vec![n, k], &mut draws)],
-        );
+        let (x_t, w_t) = xw(m, n, k, &mut draws);
         let want = run(&g, &w_t, 0, &x_t).unwrap();
         for &(fname, block, min_m, tol) in &forms {
             if m < min_m || (block && !k.is_multiple_of(32)) {
@@ -167,10 +165,7 @@ fn mm_metal_matches() {
             (24, 128, 2048, "mm_tx32_mxfp8"),
         ] {
             let g = vocab(m as u64, k as u64, n as u64, 0);
-            let (x_t, w_t) = (
-                [fill(vec![m, k], &mut draws)],
-                [fill(vec![n, k], &mut draws)],
-            );
+            let (x_t, w_t) = xw(m, n, k, &mut draws);
             let got = check(&g, m, pins("mxfp8"), &w_t, &x_t);
             assert_eq!(
                 check_tx(&g, m, "mxfp8", &w_t, &x_t, &got),
@@ -184,10 +179,7 @@ fn mm_metal_matches() {
             ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
         ] {
             let g = vocab(m as u64, k as u64, n as u64, 0);
-            let (x_t, w_t) = (
-                [fill(vec![m, k], &mut draws)],
-                [fill(vec![n, k], &mut draws)],
-            );
+            let (x_t, w_t) = xw(m, n, k, &mut draws);
             let got = check(&g, m, pins(fname), &w_t, &x_t);
             let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
             assert_eq!(
@@ -222,7 +214,7 @@ fn mm_metal_matches() {
     let (f16, bf16) = (named("f16").unwrap(), named("bf16").unwrap());
     let (p_x, p_bf) = (w_pin("f16").activations(f16), w_pin("bf16"));
     let (p_xy, p_bx) = (p_x.clone().outputs(f16), p_bf.clone().activations(bf16));
-    let (p_by, p_bxy) = (p_bf.clone().outputs(bf16), p_bx.clone().outputs(bf16));
+    let (p_by, bxy) = (p_bf.clone().outputs(bf16), p_bx.clone().outputs(bf16));
     let io_cases = [
         (false, 0u8, [71usize, 73, 64], true, &p_xy, "mm64_f16_xy16"),
         (false, 1, [64, 64, 37], true, &p_xy, "mm64_f16_xy16_tail"),
@@ -231,17 +223,10 @@ fn mm_metal_matches() {
         (false, 0, [64, 64, 64], true, &p_x, "mm64_f16_x16"),
         (false, 0, [64, 64, 64], false, &p_xy, "mm64_f16_y16"),
         (true, 0, [64, 64, 64], false, &p_bf, "mm64_bf16_h16"),
-        (true, 0, [71, 73, 64], true, &p_bxy, "mm64_bf16_h16_xybf"),
-        (
-            true,
-            1,
-            [64, 64, 37],
-            true,
-            &p_bxy,
-            "mm64_bf16_h16_xybf_tail",
-        ),
-        (true, 4, [64, 64, 64], true, &p_bxy, "mm64_bf16_h16_xybf"),
-        (true, 5, [64, 64, 64], true, &p_bxy, "mm64_bf16_h16_xybf"),
+        (true, 0, [71, 73, 64], true, &bxy, "mm64_bf16_h16_xybf"),
+        (true, 1, [64, 64, 37], true, &bxy, "mm64_bf16_h16_xybf_tail"),
+        (true, 4, [64, 64, 64], true, &bxy, "mm64_bf16_h16_xybf"),
+        (true, 5, [64, 64, 64], true, &bxy, "mm64_bf16_h16_xybf"),
         (true, 0, [64, 64, 64], true, &p_bx, "mm64_bf16_h16_xbf"),
         (true, 0, [64, 64, 64], false, &p_by, "mm64_bf16_h16_ybf"),
     ];

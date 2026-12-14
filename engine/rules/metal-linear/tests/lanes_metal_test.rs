@@ -131,10 +131,8 @@ fn lanes_metal_fuses_after() {
     ];
     for (k, n, fin) in cases {
         let g = finished(k, n, fin);
-        let weights = [rounded(
-            BF16_FORM,
-            &noise(vec![n as usize, k as usize], &mut draws),
-        )];
+        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let weights = [rounded(BF16_FORM, &w)];
         let x_full = noise(vec![9, k as usize], &mut draws);
         let settings = host();
         let device = Device::guess(&settings)
@@ -207,10 +205,8 @@ fn multi_row_exact() {
         .pinned(Pins::all(BF16_FORM));
     for (k, n) in [(64, 32), (256, 128), (256, 520), (260, 515)] {
         let g = linear(k, n);
-        let weights = [rounded(
-            BF16_FORM,
-            &noise(vec![n as usize, k as usize], &mut draws),
-        )];
+        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let weights = [rounded(BF16_FORM, &w)];
         let x16 = noise(vec![16, k as usize], &mut draws);
         let row0 = |rows: usize| {
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();

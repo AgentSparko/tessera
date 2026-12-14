@@ -314,18 +314,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut tmm_reads = reads;
     let x_node = tmm_reads[0];
     tmm_reads[0] = Read::Draft(0);
+    let kernel = TensorMmMetal {
+        product,
+        post,
+        tile,
+        raw_bf16: false,
+    };
     Some(vec![
         cast_draft(m, k, x_node),
-        Draft::new(
-            TensorMmMetal {
-                product,
-                post,
-                tile,
-                raw_bf16: false,
-            },
-            tmm_reads,
-            outputs,
-        ),
+        Draft::new(kernel, tmm_reads, outputs),
     ])
 }
 

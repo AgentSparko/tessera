@@ -116,15 +116,10 @@ struct MetalStacked {
 fn metal_needs(k: &MetalStacked) -> Needs {
     let e = pick_entry(k);
     Needs {
-        lanes: 32,
-        group_bytes: e.smem,
-        group_threads: e.threads,
         tile: e.tile,
         msl_bfloat: k.tensor,
         tensor_ops: k.tensor,
-        compiler: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..Needs::metal(e.threads, e.smem)
     }
 }
 

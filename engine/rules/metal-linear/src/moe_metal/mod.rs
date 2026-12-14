@@ -43,7 +43,7 @@ fn lookup(form: &str) -> Option<(&'static str, bool)> {
     guess = GUESS,
     accepts = moe_accepts,
     emits = crate::f32_only,
-    needs = moe_needs(),
+    needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = moe_launches,
@@ -61,16 +61,6 @@ fn moe_accepts(k: &MetalMoe, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == k.form.name(),
         2 => !form.narrow(),
         _ => false,
-    }
-}
-
-fn moe_needs() -> Needs {
-    Needs {
-        lanes: 32,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: LACKS,
-        ..Needs::default()
     }
 }
 

@@ -15,8 +15,7 @@ use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_trace::{
-    DType, Dim, DimExpr, Embed, EntryKind, Graph, Linears, Model, Port, Role, TensorType, Vector,
-    Weights,
+    DType, Dim, DimExpr, Embed, EntryKind, Graph, Linears, Model, Role, TensorType, Vector, Weights,
 };
 
 const RULE: &str = "picked_trellis_metal";
@@ -64,7 +63,6 @@ fn picked_graph_sized(
     }
     let m = Model::new(dims);
     let set: Set = tessera_trace::declare(&m);
-    let role = Role::Logits;
     let x_ty = TensorType::new([Rows, Hidden], DType::F32);
     let id_ty = if repeat > 1 {
         TensorType::new([Rows, TopK], DType::U32)
@@ -76,21 +74,12 @@ fn picked_graph_sized(
     } else {
         TensorType::new([Rows, Ffn], DType::F32)
     };
+    let fwd = EntryKind::Forward;
     let (x, ids, extra) = if post == 2 {
-        let [x, ids, g] = m.entry(
-            EntryKind::Forward,
-            [
-                Port { role, ty: x_ty },
-                Port { role, ty: id_ty },
-                Port { role, ty: gate_ty },
-            ],
-        );
+        let [x, ids, g] = m.entry(fwd, [logits(x_ty), logits(id_ty), logits(gate_ty)]);
         (x, ids, Some(g))
     } else {
-        let [x, ids] = m.entry(
-            EntryKind::Forward,
-            [Port { role, ty: x_ty }, Port { role, ty: id_ty }],
-        );
+        let [x, ids] = m.entry(fwd, [logits(x_ty), logits(id_ty)]);
         (x, ids, None)
     };
     let x_in = if repeat > 1 {

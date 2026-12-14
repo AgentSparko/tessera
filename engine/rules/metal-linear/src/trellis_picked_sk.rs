@@ -264,7 +264,7 @@ pub(crate) fn split_way(
     work = self.shape[0] * self.shape[1] * self.splits,
     guess = GUESS,
     accepts = reduce_accepts,
-    emits = form.name() == if self.y_bf16 { "bf16" } else { "f32" },
+    emits = form.name() == io(self.y_bf16),
     needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
     source = fixed("tm_reduce"),
@@ -285,12 +285,8 @@ pub(crate) struct MetalReduce {
 }
 
 fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
-    let bias_idx = 1 + usize::from(r.scaled);
-    if (r.epi & EPI_BIAS) != 0 && input == bias_idx {
-        form.name() == if r.bias_bf16 { "bf16" } else { "f32" }
-    } else {
-        form.name() == "f32"
-    }
+    let bias = (r.epi & EPI_BIAS) != 0 && input == 1 + usize::from(r.scaled);
+    form.name() == io(bias && r.bias_bf16)
 }
 
 fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
@@ -300,16 +296,14 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
         reads.push((4 * n) as f64);
     }
     if (r.epi & EPI_BIAS) != 0 {
-        let b = if r.bias_bf16 { 2 } else { 4 };
-        reads.push((b * n) as f64);
+        reads.push((io_bytes(r.bias_bf16) * n) as f64);
     }
-    let out_b = if r.y_bf16 { 2 } else { 4 };
     Some(Load {
         threads: (n / BLOCK) * m.div_ceil(64) * THREADS,
         group: THREADS,
         trips: r.splits as f64,
         reads,
-        written: (out_b * m * n) as f64,
+        written: (io_bytes(r.y_bf16) * m * n) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -342,7 +336,7 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     sizes = [self.shape[0], self.shape[1]],
     work = self.shape[0] * self.shape[1],
     guess = GUESS,
-    accepts = form.name() == if input == 0 && self.x_bf16 { "bf16" } else { "f32" },
+    accepts = form.name() == io(input == 0 && self.x_bf16),
     emits = crate::f32_only,
     needs = Needs::metal(turn_in_threads(self.shape[0], self.swiz), 0),
     order = Order::PerConfig,
@@ -375,8 +369,7 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
     let [m, k] = t.shape;
     let m_out = turn_in_rows(t);
     let th = turn_in_threads(m, t.swiz);
-    let in_b = if t.x_bf16 { 2 } else { 4 };
-    let mut reads = vec![(in_b * m * k) as f64];
+    let mut reads = vec![(io_bytes(t.x_bf16) * m * k) as f64];
     if t.turned {
         reads.push((4 * k) as f64);
     }
@@ -403,12 +396,17 @@ fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// The f32 or bf16 form name.
+pub(crate) fn io(bf16: bool) -> &'static str {
+    if bf16 { "bf16" } else { "f32" }
+}
+
+pub(crate) fn io_bytes(bf16: bool) -> usize {
+    if bf16 { 2 } else { 4 }
+}
+
 pub(crate) fn bf16_flag(name: &str) -> Option<bool> {
-    match name {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
+    [false, true].into_iter().find(|&b| io(b) == name)
 }
 
 /// Matches `Hadamard(Matmul(Hadamard(Mul(x, suh)), w))` without trailing `svh`.
