@@ -63,7 +63,7 @@ jobs:
             echo "tag=$tag"
             echo "commit=$commit"
           } >> "$GITHUB_OUTPUT"
-      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
         with:
           phase: prepare
           tag: ${{ steps.v.outputs.tag }}
@@ -130,7 +130,7 @@ jobs:
           set -euo pipefail
           tools/scripts/release-check.sh npm stable "$VERSION" assets/SHA256SUMS
           tools/scripts/release-check.sh crates stable "$VERSION" "$VERSION-pre"
-      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
         with:
           phase: stable
           tag: ${{ steps.v.outputs.tag }}
