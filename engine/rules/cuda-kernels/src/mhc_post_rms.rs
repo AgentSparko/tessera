@@ -48,6 +48,7 @@ tessera_lower::knob_table! {
         self.sh_stride,
         self.sh_off,
         self.bf16,
+        self.w_bf16,
         self.tune,
         self.min_blocks,
         self.stream,
@@ -66,6 +67,7 @@ struct MhcPostRms {
     rms_eps: f32,
     /// Bitmask: 0=hyper(1), 1=y(1), 2=post, 3=comb, 4=scale, 5=base, 6=out_proj.
     bf16: u8,
+    w_bf16: bool,
     port: &'static MhcPort,
     tune: MhcPortTune,
     min_blocks: Option<usize>,
@@ -75,6 +77,9 @@ struct MhcPostRms {
 fn post_rms_source(k: &MhcPostRms) -> Source {
     let mut src = k.port.source(k.tune, "tessera_mhc_post_rms");
     src = with_cuda_define(src, "MHC_POST_RMS", 1);
+    if !k.w_bf16 {
+        src = with_cuda_define(src, "MHC_W_F32", 1);
+    }
     if k.stream {
         src = with_cuda_define(src, "MHC_STREAM", 1);
     }
@@ -86,9 +91,10 @@ fn post_rms_source(k: &MhcPostRms) -> Source {
 
 fn post_rms_accepts(k: &MhcPostRms, input: usize, form: &dyn Stored) -> bool {
     let want = match input {
-        0 | 1 | 4 => true,
+        0 | 1 => true,
         2 => flag_bf16(k.bf16, 2),
         3 => flag_bf16(k.bf16, 3),
+        4 => k.w_bf16,
         5 => flag_bf16(k.bf16, 4),
         6 => flag_bf16(k.bf16, 5),
         _ => return false,
@@ -142,7 +148,8 @@ fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
         trip.float,
         trip.width,
     ) = (4.5, 1.0, 1536.0, 16.0, 8.0);
-    let rd = (2 * r * depth + 2 * r * dim + 2 * 24 * depth) as f64;
+    let wb = if k.w_bf16 { 2 } else { 4 };
+    let rd = (2 * r * depth + 2 * r * dim + wb * 24 * depth) as f64;
     let wr = (2 * r * depth) as f64 + flag_bytes(k.bf16, 6, r * 24);
     Some(Load {
         threads: r.div_ceil(32).max(1) * THREADS,
@@ -168,9 +175,10 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
     let [rms_id, w_id] = mm.args[..] else {
         return None;
     };
-    if !tree.leaf(w_id) || form_bf16(tree.node(w_id).form) != Some(true) || tree.root(rms_id) {
+    if !tree.leaf(w_id) || tree.root(rms_id) {
         return None;
     }
+    let w_bf16 = form_bf16(tree.node(w_id).form)?;
     let [24, depth] = tree.node(w_id).shape[..] else {
         return None;
     };
@@ -217,6 +225,7 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
         sh_off: pm.sh_off,
         rms_eps,
         bf16,
+        w_bf16,
         port,
         tune: port.tune(&tree.knobs, &tgt),
         min_blocks: tune_k.min_blocks(),

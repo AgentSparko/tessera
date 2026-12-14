@@ -33,22 +33,9 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn expand_hc_scale(s: &[f32], hc: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity((2 + hc) * hc);
-    out.extend(std::iter::repeat_n(s[0], hc));
-    out.extend(std::iter::repeat_n(s[1], hc));
-    out.extend(std::iter::repeat_n(s[2], hc * hc));
-    out
-}
-
-fn is_hc_scale(name: &str) -> bool {
-    name.ends_with(".hc_attn_scale") || name.ends_with(".hc_ffn_scale")
-}
-
-/// Injects RoPE tables and expands 3-entry mHC scales.
+/// Injects synthetic RoPE tables.
 pub(crate) struct Ds41Offer {
     inner: Box<dyn Offer>,
-    hc_mult: usize,
     synthetic: HashMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
@@ -64,15 +51,11 @@ impl Ds41Offer {
             (YARN_COS_R2.into(), (shape.clone(), rc)),
             (YARN_SIN_R2.into(), (shape, rs)),
         ]);
-        Self {
-            inner,
-            hc_mult: cfg.hc_mult as usize,
-            synthetic,
-        }
+        Self { inner, synthetic }
     }
 
     fn is_virtual(&self, name: &str) -> bool {
-        self.synthetic.contains_key(name) || is_hc_scale(name)
+        self.synthetic.contains_key(name)
     }
 
     fn no_slice(name: &str) -> tessera_checkpoint::Error {
@@ -89,11 +72,7 @@ impl Offer for Ds41Offer {
         if let Some((_, v)) = self.synthetic.get(name) {
             return Ok(v.clone());
         }
-        let v = self.inner.floats(name)?;
-        if is_hc_scale(name) && v.len() == 3 {
-            return Ok(expand_hc_scale(&v, self.hc_mult));
-        }
-        Ok(v)
+        self.inner.floats(name)
     }
 
     fn packed_axes(
@@ -107,19 +86,7 @@ impl Offer for Ds41Offer {
     }
 
     fn slices(&self) -> Vec<Slice> {
-        let hc_map = (2 + self.hc_mult) * self.hc_mult;
-        let mut out: Vec<Slice> = self
-            .inner
-            .slices()
-            .into_iter()
-            .map(|mut s| {
-                if is_hc_scale(&s.name) && s.shape == [3] {
-                    s.shape = vec![hc_map];
-                    s.stored = Stored::F32;
-                }
-                s
-            })
-            .collect();
+        let mut out = self.inner.slices();
         for (name, (shape, _)) in &self.synthetic {
             out.push(Slice {
                 name: name.clone(),
@@ -145,9 +112,6 @@ impl Offer for Ds41Offer {
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         if let Some((_, v)) = self.synthetic.get(name) {
             return Ok(f32_bytes(v));
-        }
-        if is_hc_scale(name) {
-            return Ok(f32_bytes(&self.floats(name)?));
         }
         self.inner.packed(name)
     }

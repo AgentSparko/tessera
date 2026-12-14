@@ -24,6 +24,7 @@ use tessera_trace::{
 
 pub(super) const HC: DimName = DimName::named("Hc");
 pub(super) const HC_MAP: DimName = DimName::named("HcMap");
+pub(super) const HC_SCALE: DimName = DimName::named("HcScale");
 pub(super) const NOPE: DimName = DimName::named("DsNope");
 pub(super) const ROPE: DimName = DimName::named("Rope");
 pub(super) const ROPE_POS: DimName = DimName::named("RopePos");
@@ -219,6 +220,7 @@ impl Config {
         let mut own = vec![
             (HC, self.hc_mult),
             (HC_MAP, hc_map),
+            (HC_SCALE, 3),
             (NOPE, nope),
             (ROPE, self.rope),
             (ROPE_POS, self.stack.max_context),
@@ -302,12 +304,12 @@ pub fn rope_tables(c: &Config) -> [[Vec<f32>; 2]; 3] {
     [plain, yarn, yarn_r2]
 }
 
-/// Shifted mHC projection, expanded 24-entry scale, and 24-entry base bias.
+/// Shifted mHC projection, 3-entry scale, and 24-entry base bias.
 #[derive(Weights)]
 pub struct ShiftedHc {
     #[shape(HC * Hidden, HC_MAP)]
     pub fn_w: Linear,
-    #[shape(HC_MAP)]
+    #[shape(HC_SCALE)]
     pub scale: Vector,
     #[shape(HC_MAP)]
     pub base: Vector,
@@ -516,7 +518,12 @@ pub(super) fn hc_mixes_at(
     let flat = state.reshape(cat(lead, [HC * Hidden]));
     let mixes = flat.rms(eps).matmul(&hc.fn_w);
     let hc_sq = hc_mult * hc_mult;
-    let biased = mixes.mul_vector(&hc.scale).add_vector(&hc.base);
+    let sc = hc.scale.stored().scale(1.0);
+    let pre_s = sc.slice(0, 0u64, 1u64).expand(0, HC);
+    let post_s = sc.slice(0, 1u64, 1u64).expand(0, HC);
+    let comb_s = sc.slice(0, 2u64, 1u64).expand(0, HC * HC);
+    let scales = pre_s.concat(&post_s).concat(&comb_s);
+    let biased = mixes.mul(&scales).add_vector(&hc.base);
     let pre = biased.slice(axis, 0u64, HC).act(Act::Sigmoid).shift(hc_eps);
     let post = biased.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
     let mut comb = biased
@@ -524,11 +531,12 @@ pub(super) fn hc_mixes_at(
         .reshape(cat(lead, [HC.into(), HC.into()]))
         .softmax()
         .shift(hc_eps);
+    // Returns transposed `comb^T` directly for `hc_apply_at` (`comb^T @ state^T`).
     let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-    comb = sinkhorn_row(&comb.permute(&swap), hc_eps).permute(&swap);
+    comb = sinkhorn_row(&comb.permute(&swap), hc_eps);
     for _ in 1..iters {
-        comb = sinkhorn_row(&comb, hc_eps);
-        comb = sinkhorn_row(&comb.permute(&swap), hc_eps).permute(&swap);
+        comb = sinkhorn_row(&comb.permute(&swap), hc_eps);
+        comb = sinkhorn_row(&comb.permute(&swap), hc_eps);
     }
     [pre, post, comb]
 }
@@ -552,8 +560,8 @@ pub(super) fn hc_apply_at(
 ) -> Tensor {
     let axis = lead.len() as u32;
     let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-    // DS4.1 combines streams as `sum_i comb[i, j] * state[i]`.
-    let mixed = comb.permute(&swap).matmul_rows(&state.permute(&swap));
+    // Combines streams with pre-transposed `comb^T`.
+    let mixed = comb.matmul_rows(&state.permute(&swap));
     hc_post(&mixed, y, post, lead, HC)
 }
 

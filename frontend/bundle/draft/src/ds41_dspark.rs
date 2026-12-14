@@ -240,28 +240,15 @@ pub fn rules(c: &Config, rotated: bool, host_embed: bool) -> Vec<Rule> {
     out
 }
 
-fn expand_scale(s: &[f32], hc: usize) -> Vec<f32> {
-    [(s[0], hc), (s[1], hc), (s[2], hc * hc)]
-        .into_iter()
-        .flat_map(|(v, n)| std::iter::repeat_n(v, n))
-        .collect()
-}
-
 fn to_le_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn is_mtp_scale(name: &str) -> bool {
-    name.starts_with("mtp.")
-        && (name.ends_with(".hc_attn_scale") || name.ends_with(".hc_ffn_scale"))
-}
-
-/// Virtual offer for plain RoPE, scales, and zero bias.
+/// Virtual offer for plain RoPE and zero confidence bias.
 pub(crate) struct DsparkOffer {
     draft: Box<dyn Offer>,
     target: Option<Box<dyn Offer>>,
     from_target: HashMap<String, ()>,
-    hc_mult: usize,
     synth: HashMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
@@ -292,7 +279,6 @@ impl DsparkOffer {
             draft,
             target,
             from_target,
-            hc_mult: cfg.hc_mult as usize,
             synth,
         }
     }
@@ -307,7 +293,7 @@ impl DsparkOffer {
     }
 
     fn is_virt(&self, name: &str) -> bool {
-        self.synth.contains_key(name) || is_mtp_scale(name)
+        self.synth.contains_key(name)
     }
 }
 
@@ -317,19 +303,7 @@ impl Offer for DsparkOffer {
     }
 
     fn slices(&self) -> Vec<Slice> {
-        let hc_map = (2 + self.hc_mult) * self.hc_mult;
-        let mut out: Vec<Slice> = self
-            .draft
-            .slices()
-            .into_iter()
-            .map(|mut s| {
-                if is_mtp_scale(&s.name) && s.shape == [3] {
-                    s.shape = vec![hc_map];
-                    s.stored = Stored::F32;
-                }
-                s
-            })
-            .collect();
+        let mut out = self.draft.slices();
         if let Some(tgt) = &self.target {
             for s in tgt.slices() {
                 if self.from_target.contains_key(&s.name) {
@@ -351,11 +325,7 @@ impl Offer for DsparkOffer {
         if let Some((_, v)) = self.synth.get(name) {
             return Ok(v.clone());
         }
-        let v = self.backend(name).floats(name)?;
-        if is_mtp_scale(name) && v.len() == 3 {
-            return Ok(expand_scale(&v, self.hc_mult));
-        }
-        Ok(v)
+        self.backend(name).floats(name)
     }
 
     fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
@@ -370,9 +340,6 @@ impl Offer for DsparkOffer {
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         if let Some((_, v)) = self.synth.get(name) {
             return Ok(to_le_bytes(v));
-        }
-        if is_mtp_scale(name) {
-            return Ok(to_le_bytes(&self.floats(name)?));
         }
         self.backend(name).packed(name)
     }

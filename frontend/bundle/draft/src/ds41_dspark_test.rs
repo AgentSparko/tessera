@@ -159,7 +159,7 @@ fn release_rules_and_offer() {
         floats,
     };
     let offer = DsparkOffer::new(Box::new(mock), None, &cfg);
-    assert_eq!(offer.floats("mtp.0.hc_attn_scale").unwrap().len(), 24);
+    assert_eq!(offer.floats("mtp.0.hc_attn_scale").unwrap().len(), 3);
     assert_eq!(
         offer.floats("mtp.2.confidence_head.proj.bias").unwrap(),
         [0.0]

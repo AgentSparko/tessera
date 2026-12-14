@@ -1,8 +1,9 @@
 //! DeepSeek-V4.1 built-in 3-layer DSpark MTP drafter.
 
 use super::{
-    HC, HC_MAP, NOPE, O_GROUP_IN, O_GROUPS, O_RANK, Q_LATENT, ROPE, ROPE_HALF, ROPE_POS, Routed,
-    SHARED_FFN, ShiftedHc, build_rope, hc_apply_at, hc_collapse_at, hc_mixes_at, rope_heads,
+    HC, HC_MAP, HC_SCALE, NOPE, O_GROUP_IN, O_GROUPS, O_RANK, Q_LATENT, ROPE, ROPE_HALF, ROPE_POS,
+    Routed, SHARED_FFN, ShiftedHc, build_rope, hc_apply_at, hc_collapse_at, hc_mixes_at,
+    rope_heads,
 };
 use tessera_models_core::shared::{Stack, join, join_rows, part, port, rows};
 use tessera_trace::DimName::*;
@@ -124,6 +125,7 @@ impl Config {
             (Embedding, self.tap_width()),
             (HC, self.hc_mult),
             (HC_MAP, (2 + self.hc_mult) * self.hc_mult),
+            (HC_SCALE, 3),
             (NOPE, s.head_dim.saturating_sub(self.rope)),
             (ROPE, self.rope),
             (ROPE_POS, s.max_context),

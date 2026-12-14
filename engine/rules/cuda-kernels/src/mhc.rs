@@ -117,6 +117,9 @@ fn mhc_source(k: &Mhc) -> Source {
     if k.stream && matches!(k.kind, MhcKind::PostMix(..) | MhcKind::PreMix(..)) {
         src = with_cuda_define(src, "MHC_STREAM", 1);
     }
+    if matches!(k.kind, MhcKind::Rms(.., true)) && !flag_bf16(k.bf16, 1) {
+        src = with_cuda_define(src, "MHC_W_F32", 1);
+    }
     let Some(mb) = k.min_blocks else {
         return src;
     };
@@ -280,7 +283,7 @@ fn post_grid(r: usize, dim: usize, m: u8) -> (bool, usize) {
 
 fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
     let (r, m, group, mut trip) = (k.rows, k.bf16, k.threads(), Ops::default());
-    let (blocks, trips, rd, wr, flight) = match k.kind {
+    let (blocks, trips, reads, wr, flight) = match k.kind {
         MhcKind::Sinkhorn(it, ..) => {
             (trip.float, trip.special) = (4.0, 1.0);
             let (b, rd, wr) = (
@@ -288,19 +291,25 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
                 flag_bytes(m, 0, r * 16),
                 flag_bytes(m, 1, r * 16),
             );
-            (b, it as f64, rd, wr, 16.0)
+            (b, it as f64, vec![rd], wr, 16.0)
         }
         MhcKind::PostMix(dim, ..) => {
             let (v8, blks) = post_grid(r, dim, m);
             (trip.loads, trip.stores, trip.float, trip.width) =
                 (2.0, 1.0, 20.0, if v8 { 8.0 } else { 4.0 });
             let rd = flag_bytes(m, 0, r * 4 * dim) + flag_bytes(m, 1, r * dim);
-            (blks, 4.0, rd, flag_bytes(m, 4, r * 4 * dim), 32.0)
+            (blks, 4.0, vec![rd], flag_bytes(m, 4, r * 4 * dim), 32.0)
         }
         MhcKind::ScaleBias => {
             trip.float = 2.0;
             let n = (r * 24).max(1);
-            (n.div_ceil(256), 1.0, (n * 2) as f64, (n * 2) as f64, 8.0)
+            (
+                n.div_ceil(256),
+                1.0,
+                vec![(n * 2) as f64],
+                (n * 2) as f64,
+                8.0,
+            )
         }
         MhcKind::PreMix(dim, _, None, _) => {
             let w = if k.pre_mix_vec8(dim) { 8 } else { 4 };
@@ -310,7 +319,7 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
                 flag_bytes(m, 0, r * 4 * dim),
                 flag_bytes(m, 3, r * dim),
             );
-            (blks, 1.0, rd, wr, (w * 4) as f64)
+            (blks, 1.0, vec![rd], wr, (w * 4) as f64)
         }
         MhcKind::PreMix(dim, _, Some(_), _) => {
             let v8 = (m & 13) == 13 && dim.is_multiple_of(8);
@@ -318,22 +327,23 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
                 (5.0, 1.0, 12.0, if v8 { 16.0 } else { 8.0 }, 1.0);
             let rd = flag_bytes(m, 0, r * 4 * dim);
             let trips = (dim / 8).div_ceil(512).max(1) as f64;
-            (r.max(1), trips, rd, flag_bytes(m, 3, r * dim), 64.0)
+            (r.max(1), trips, vec![rd], flag_bytes(m, 3, r * dim), 64.0)
         }
         MhcKind::Rms(depth, _, false) => {
             (trip.loads, trip.float, trip.width) = (2.0, 24.0, 8.0);
-            let rd = flag_bytes(m, 0, r * depth) + flag_bytes(m, 1, 24 * depth);
+            let mut reads = vec![flag_bytes(m, 0, r * depth); 24];
+            reads.push(flag_bytes(m, 1, 24 * depth));
             let trips = (depth / 8).div_ceil(256).max(1) as f64;
-            (24 * r.max(1), trips, rd, flag_bytes(m, 4, r * 24), 16.0)
+            (24 * r.max(1), trips, reads, flag_bytes(m, 4, r * 24), 16.0)
         }
         MhcKind::Rms(depth, _, true) => {
             (trip.loads, trip.bf16_flops, trip.float, trip.width) = (5.5, 1536.0, 16.0, 8.0);
-            let rd = flag_bytes(m, 0, r * depth) + (2 * 24 * depth) as f64;
+            let reads = vec![flag_bytes(m, 0, r * depth), flag_bytes(m, 1, 24 * depth)];
             let trips = (depth / 64).max(1) as f64;
             (
                 r.div_ceil(64).max(1),
                 trips,
-                rd,
+                reads,
                 flag_bytes(m, 4, r * 24),
                 24.0,
             )
@@ -344,7 +354,7 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
         group,
         trips,
         trip,
-        reads: vec![rd],
+        reads,
         written: wr,
         flight,
         group_bytes: k.smem() as f64,
@@ -393,23 +403,82 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
     }]
 }
 
+fn peel_sinkhorn_step(tree: &Tree, cur: T, rank: usize) -> Option<(T, Option<f32>)> {
+    let n = tree.node(cur);
+    if n.term == Term::Stage(Stage::UnitSum) {
+        return Some((n.args[0], None));
+    }
+    let Term::Op(Op::View(View::Slice {
+        axis, ref start, ..
+    })) = n.term
+    else {
+        return None;
+    };
+    if axis as usize != rank - 1 || tree.eval(start) != Some(0) || n.shape[rank - 1] != 4 {
+        return None;
+    }
+    let us = n.args[0];
+    if tree.root(us) || tree.node(us).term != Term::Stage(Stage::UnitSum) {
+        return None;
+    }
+    let cat = tree.node(us).args[0];
+    if tree.root(cat) || tree.node(cat).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    let [x, pad] = tree.node(cat).args[..] else {
+        return None;
+    };
+    if tree.root(pad) || tree.node(x).shape[rank - 1] != 4 || tree.node(pad).shape[rank - 1] != 1 {
+        return None;
+    }
+    let Term::Stage(Stage::Shift(pad_eps)) = tree.node(pad).term else {
+        return None;
+    };
+    let sc = tree.node(pad).args[0];
+    if tree.root(sc) || !matches!(tree.node(sc).term, Term::Stage(Stage::Scale(v)) if v == 0.0) {
+        return None;
+    }
+    let sl0 = tree.node(sc).args[0];
+    if tree.root(sl0) {
+        return None;
+    }
+    let Term::Op(Op::View(View::Slice {
+        axis: a0,
+        start: ref s0,
+        ..
+    })) = tree.node(sl0).term
+    else {
+        return None;
+    };
+    (a0 as usize == rank - 1
+        && tree.eval(s0) == Some(0)
+        && tree.node(sl0).shape[rank - 1] == 1
+        && tree.node(sl0).args[0] == x)
+        .then_some((x, Some(pad_eps)))
+}
+
 fn match_sinkhorn(tree: &Tree, at: T) -> Option<(T, usize, usize, f32, usize, usize)> {
     let end = tree.node(at);
     let rank = end.shape.len();
-    if end.term != Term::Stage(Stage::UnitSum) || rank < 2 || end.shape[rank - 2..] != [4, 4] {
+    if rank < 2 || end.shape[rank - 2..] != [4, 4] {
         return None;
     }
-    let (mut cur, mut steps) = (at, 0usize);
-    while tree.node(cur).term == Term::Stage(Stage::UnitSum) {
+    let (mut cur, mut steps, mut pad_eps) = (at, 0usize, None::<f32>);
+    while let Some((perm, pe)) = peel_sinkhorn_step(tree, cur, rank) {
         if cur != at && tree.root(cur) {
             return None;
         }
+        if let Some(v) = pe {
+            if pad_eps.is_some_and(|p| (p - v).abs() > 1e-12) {
+                return None;
+            }
+            pad_eps = Some(v);
+        }
         steps += 1;
-        let perm = tree.node(cur).args[0];
         let Term::Op(Op::View(View::Permute(order))) = &tree.node(perm).term else {
             return None;
         };
-        if tree.root(perm) || !is_swap_last2(order, rank) {
+        if (pe.is_none() && tree.root(perm)) || !is_swap_last2(order, rank) {
             return None;
         }
         cur = tree.node(perm).args[0];
@@ -420,6 +489,9 @@ fn match_sinkhorn(tree: &Tree, at: T) -> Option<(T, usize, usize, f32, usize, us
     let Term::Stage(Stage::Shift(eps)) = tree.node(cur).term else {
         return None;
     };
+    if pad_eps.is_some_and(|p| (p - eps).abs() > 1e-12) {
+        return None;
+    }
     let sm = tree.node(cur).args[0];
     if tree.root(sm) || tree.node(sm).term != Term::Stage(Stage::Softmax) {
         return None;
@@ -775,7 +847,7 @@ fn try_rms_proj(
         .choice(usize::from(wide))
     };
     let mut drafts = vec![mk(false)];
-    if rows >= 16 && x_bf16 && w_bf16 && depth.is_multiple_of(64) {
+    if rows >= 16 && x_bf16 && depth.is_multiple_of(64) {
         drafts.push(mk(true));
     }
     Some(drafts)
