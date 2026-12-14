@@ -193,6 +193,9 @@ fn mla_int4_parity() {
     chk(64, 576, 33, 2, "fws", "64_fp8_v512", "64_512_fp8");
     chk(32, 576, 128, 1, "fws", "64_fp8_v512", "64_512_fp8");
     chk(64, 512, 16, 1, "fws", "64_nope_fp8_v512", "64_nope_fp8");
+    chk(64, 576, 33, 2, "iws", "64_512_int4", "64_512_int4");
+    chk(64, 576, 33, 1, "iwsb", "64_512_int4", "64_512_int4");
+    chk(64, 512, 16, 1, "iws", "64_nope_int4", "64_nope_int4");
     // Check high-magnitude (1024) and tiny (1e-4) K/V range.
     for &(h, want) in &[(16u64, "int4_v512"), (32u64, "int4_32_v512")] {
         let g = mla_graph(h, 64, 576, false);

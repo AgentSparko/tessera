@@ -86,28 +86,49 @@ static __device__ __forceinline__ void mla64_stage_fp8_one(
     }
 }
 template <u32 K_DIM = 576u>
-static __device__ __forceinline__ void mla64_stage_int4_one(const u8* r, u32 l32, u32 r7, u32* d) {
-    u32 o0 = ((l32 * 2u) ^ r7) << 2u, o1 = ((l32 * 2u + 1u) ^ r7) << 2u;
-    if (r != nullptr) {
-        uint2 cw = __ldg(reinterpret_cast<const uint2*>(r + u64(l32) * 8ull));
-        float sc = attn_f16_to_f32(__ldg(reinterpret_cast<const u16*>(r + 256ull + u64(l32 >> 1u) * 2ull)));
-        attn_unpack_int4_word(cw.x, sc, d + o0); attn_unpack_int4_word(cw.y, sc, d + o1);
-        if constexpr (K_DIM > 512u) if (l32 < 8u)
-            *reinterpret_cast<uint4*>(d + (((64u + l32) ^ r7) << 2u)) = __ldg(reinterpret_cast<const uint4*>(r + 288ull + u64(l32) * 16ull));
-    } else {
-        *reinterpret_cast<uint4*>(d + o0) = make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(d + o1) = make_uint4(0u, 0u, 0u, 0u);
-        if constexpr (K_DIM > 512u) if (l32 < 8u) *reinterpret_cast<uint4*>(d + (((64u + l32) ^ r7) << 2u)) = make_uint4(0u, 0u, 0u, 0u);
-    }
-}
-template <u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_stage_int4(
-    const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0, u32 j1,
-    bool has_hi, u32 ctx, u32 sh, u32 l32, u32 r7, u32* d0, u32* d1) {
-    constexpr u64 ROW_BYTES = (K_DIM == 512u) ? 288ull : 416ull; bool h0 = false, h1 = false;
-    const u8* r0 = (j0 != 0xFFFFFFFFu) ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j0, ctx, sh, ROW_BYTES, h0) : nullptr;
-    const u8* r1 = (j1 != 0xFFFFFFFFu) ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j1, ctx, sh, ROW_BYTES, h1) : nullptr;
-    mla64_stage_int4_one<K_DIM>(r0, l32, r7, d0); if (has_hi) mla64_stage_int4_one<K_DIM>(r1, l32, r7, d1);
+    const mla_args& a, u32 slot, u32 p_end, const void* stage_kv, u32 p0, bool has_hi, u32 tk,
+    u32 l32, u32 r7, mla64_smem& sm) {
+    constexpr u64 ROW_BYTES = (K_DIM == 512u) ? 288ull : 416ull;
+    u32 sm_kv = u32(__cvta_generic_to_shared(&sm.kv[0][tk][0]));
+    u32 nh = has_hi ? 2u : 1u;
+#pragma unroll 1
+    for (u32 hi = 0u; hi < nh; hi++) {
+        u32 idx = (hi << 4u) + tk;
+        u32 j = (a.from_list != 0u) ? sm.tile_ids[idx] : ((p0 + idx < p_end) ? (p0 + idx) : 0xFFFFFFFFu);
+        bool h = false;
+        const u8* r = (j != 0xFFFFFFFFu)
+            ? kv_row_ptr(a.kv, a.kv_host, stage_kv, a.page_table, slot, j, a.context, a.page_shift, ROW_BYTES, h)
+            : nullptr;
+        u32 d_sm = sm_kv + hi * u32(sizeof(sm.kv[0]));
+        if (r != nullptr) {
+            float sc = attn_f16_to_f32(__ldg(reinterpret_cast<const u16*>(r + 256ull + u64(l32 >> 1u) * 2ull)));
+#pragma unroll 1
+            for (u32 wi = 0u; wi < 2u; wi++) {
+                u32 w = __ldg(reinterpret_cast<const u32*>(r + u64(l32) * 8ull + u64(wi) * 4ull));
+                u32 p0 = attn_pack2<true>(float(int(w & 0xFu) - 8) * sc, float(int((w >> 4u) & 0xFu) - 8) * sc);
+                u32 p1 = attn_pack2<true>(float(int((w >> 8u) & 0xFu) - 8) * sc, float(int((w >> 12u) & 0xFu) - 8) * sc);
+                u32 p2 = attn_pack2<true>(float(int((w >> 16u) & 0xFu) - 8) * sc, float(int((w >> 20u) & 0xFu) - 8) * sc);
+                u32 p3 = attn_pack2<true>(float(int((w >> 24u) & 0xFu) - 8) * sc, float(int((w >> 28u) & 0xFu) - 8) * sc);
+                u32 dst = d_sm + ((((l32 * 2u + wi) ^ r7) << 4u));
+                asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" :: "r"(dst), "r"(p0), "r"(p1), "r"(p2), "r"(p3) : "memory");
+            }
+            if constexpr (K_DIM > 512u) if (l32 < 8u) {
+                uint4 rv = __ldg(reinterpret_cast<const uint4*>(r + 288ull + u64(l32) * 16ull));
+                u32 ar = d_sm + (((64u + l32) ^ r7) << 4u);
+                asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" :: "r"(ar), "r"(rv.x), "r"(rv.y), "r"(rv.z), "r"(rv.w) : "memory");
+            }
+        } else {
+            u32 a0 = d_sm + ((((l32 * 2u) ^ r7) << 4u));
+            u32 a1 = d_sm + ((((l32 * 2u + 1u) ^ r7) << 4u));
+            asm volatile("st.shared.v4.b32 [%0], {0, 0, 0, 0};" :: "r"(a0) : "memory");
+            asm volatile("st.shared.v4.b32 [%0], {0, 0, 0, 0};" :: "r"(a1) : "memory");
+            if constexpr (K_DIM > 512u) if (l32 < 8u) {
+                u32 ar = d_sm + (((64u + l32) ^ r7) << 4u);
+                asm volatile("st.shared.v4.b32 [%0], {0, 0, 0, 0};" :: "r"(ar) : "memory");
+            }
+        }
+    }
 }
 
 static __device__ __forceinline__ void mla64_lds_qhi(u32 sm_base, u32 off, u32 q[4]) {
@@ -267,16 +288,21 @@ static __device__ __forceinline__ void mla64_stage_tile(
         } else attn_cp_wait0();
         return;
     }
+    if constexpr (KV_FMT == 3u) {
+        mla64_stage_int4<K_DIM>(a, slot, p_end, stage_kv, p0, has_hi, tk, l32, r7, sm);
+        return;
+    }
     u32 j0 = (a.from_list != 0u) ? sm.tile_ids[tk] : ((p0 + tk < p_end) ? (p0 + tk) : 0xFFFFFFFFu);
-    u32 j1 = has_hi ? ((a.from_list != 0u) ? sm.tile_ids[16u + tk] : ((p0 + 16u + tk < p_end) ? (p0 + 16u + tk) : 0xFFFFFFFFu)) : 0xFFFFFFFFu;
     u32 *d0 = reinterpret_cast<u32*>(sm.kv[0][tk]), *d1 = reinterpret_cast<u32*>(sm.kv[1][tk]);
     if constexpr (KV_FMT == 0u) {
         mla64_stage_fp8_one<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host), stage_kv, a.page_table, slot, j0, a.context, a.page_shift, l32, r7, d0);
-        if (has_hi) mla64_stage_fp8_one<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host), stage_kv, a.page_table, slot, j1, a.context, a.page_shift, l32, r7, d1);
+        if (has_hi) {
+            u32 j1 = (a.from_list != 0u) ? sm.tile_ids[16u + tk] : ((p0 + 16u + tk < p_end) ? (p0 + 16u + tk) : 0xFFFFFFFFu);
+            mla64_stage_fp8_one<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host), stage_kv, a.page_table, slot, j1, a.context, a.page_shift, l32, r7, d1);
+        }
     } else if constexpr (KV_FMT == 2u) {
+        u32 j1 = has_hi ? ((a.from_list != 0u) ? sm.tile_ids[16u + tk] : ((p0 + 16u + tk < p_end) ? (p0 + 16u + tk) : 0xFFFFFFFFu)) : 0xFFFFFFFFu;
         mla64_stage_f32<K_DIM>(static_cast<const float*>(a.kv), static_cast<const float*>(a.kv_host), stage_kv, a.page_table, slot, j0, j1, has_hi, a.context, a.page_shift, l32, r7, d0, d1);
-    } else {
-        mla64_stage_int4<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host), stage_kv, a.page_table, slot, j0, j1, has_hi, a.context, a.page_shift, l32, r7, d0, d1);
     }
 }
 
