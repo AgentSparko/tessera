@@ -240,16 +240,10 @@ TESSERA_FN void dsi_score_mx8(
     }
     prim::block_sync();
 
+    if (sm.max_klen == 0u || c_begin >= sm.max_klen) return;
     u32 lm = r0 + warp;
     u32 my_klen = (warp < nr) ? sm.my_klen[warp] : 0u;
     u64 sc_base = u64(lm) * u64(max_cols);
-    if (warp < nr && (m0 + lm) < live_rows) {
-        u32 fill_from = max(c_begin, my_klen);
-        for (u32 c = fill_from + lane; c < c_end; c += 32u) {
-            scores[sc_base + c] = attn_neg_inf();
-        }
-    }
-    if (sm.max_klen == 0u || c_begin >= sm.max_klen) return;
 
     u32 rg = lane >> 2u, t = lane & 3u;
     u32 qr[2][4][4], qsc[2][4];
@@ -399,13 +393,15 @@ TESSERA_FN void dsi_score_tc(
     u32 klen = (s < seqs && p < live_ctx) ? ((p + 1u) / ratio) : 0u;
     u64 sc_base = u64(lm) * u64(max_cols);
     if (klen == 0u || (has_cand == 0u && c_begin >= klen)) {
-        for (u32 c = c_begin + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
-            scores[sc_base + c] = attn_neg_inf();
+        if (has_cand != 0u) {
+            for (u32 c = c_begin + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
+                scores[sc_base + c] = attn_neg_inf();
+            }
         }
         return;
     }
     u32 c_lim = (has_cand != 0u) ? c_end : min(c_end, klen);
-    if (c_lim < c_end) {
+    if (has_cand != 0u && c_lim < c_end) {
         for (u32 c = c_lim + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
             scores[sc_base + c] = attn_neg_inf();
         }
@@ -551,10 +547,11 @@ TESSERA_FN void dsi_score_gen(
     u32 s = (ragged != 0u) ? slots[m] : (m / live_ctx);
     u32 p = (ragged != 0u) ? positions[m] : (m % live_ctx);
     if (s >= seqs || p >= live_ctx) {
-        scores[out_off] = attn_neg_inf();
+        if (has_cand != 0u) scores[out_off] = attn_neg_inf();
         return;
     }
     u32 klen = (p + 1u) / ratio;
+    if (has_cand == 0u && c >= klen) return;
     u32 tok = 0u;
     u64 c_row = u64(m) * u64(cand_stride) + u64(cand_off);
     if (!dsi_resolve_col(c, klen, has_cand, cand, c_row, cand_len, bs, tok)) {
