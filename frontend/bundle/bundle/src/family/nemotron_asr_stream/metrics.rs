@@ -12,6 +12,12 @@ tessera_engine::metric!(pub(super) QUEUE_US in ASR_STREAM = Counter "tessera:asr
 tessera_engine::metric!(pub(super) BUDGET_US in ASR_STREAM = Counter "tessera:asr_stream_chunk_budget_us_total", "Microseconds of audio between chunks, the deadline of each chunk.");
 tessera_engine::metric!(pub(super) MISSES in ASR_STREAM = Counter "tessera:asr_stream_chunk_deadline_misses_total", "Chunks that took longer than the audio between chunks, queue wait included.");
 tessera_engine::metric!(pub(super) BATCHES in ASR_STREAM = Counter "tessera:asr_stream_batches_total", "Encoder launches; chunks per launch is chunks_total over this.");
+tessera_engine::metric!(
+    pub(super) CHUNK_SECONDS = "tessera:asr_stream_chunk_seconds",
+    "Seconds from chunk enqueue to worker finish, queue wait included.",
+    1_000_000,
+    [5_000, 10_000, 20_000, 40_000, 60_000, 80_000, 100_000, 160_000, 320_000, 640_000, 1_280_000]
+);
 
 /// Enqueue time and deadline of one chunk job.
 #[derive(Clone, Copy)]
@@ -41,6 +47,7 @@ pub(super) fn chunk(budget_us: u64, queued: Duration, total: Duration) {
     let total_us = total.as_micros() as u64;
     CHUNKS.add(1);
     CHUNK_US.add(total_us);
+    CHUNK_SECONDS.observe(total_us);
     QUEUE_US.add(queued.as_micros() as u64);
     BUDGET_US.add(budget_us);
     if total_us > budget_us {

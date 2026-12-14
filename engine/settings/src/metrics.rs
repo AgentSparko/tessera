@@ -79,16 +79,97 @@ macro_rules! by_name {
     )*};
 }
 
-by_name!(Metric, Registry);
+by_name!(Metric, Registry, Histogram);
 
 gather! {
     #[gather]
     pub static REGISTRIES: ScatteredSortedSlice<Registry>;
 }
 
-/// Every registry's metrics as Prometheus text.
+/// Counts per upper bound. Text shows `value / scale`.
+pub struct Histogram {
+    pub name: &'static str,
+    pub help: &'static str,
+    scale: u64,
+    bounds: &'static [u64],
+    /// One cell per bound, then the overflow cell.
+    counts: &'static [AtomicU64],
+    sum: AtomicU64,
+}
+
+impl Histogram {
+    /// `counts` holds one more cell than `bounds`. `bounds` must rise.
+    pub const fn new(
+        name: &'static str,
+        help: &'static str,
+        scale: u64,
+        bounds: &'static [u64],
+        counts: &'static [AtomicU64],
+    ) -> Self {
+        assert!(counts.len() == bounds.len() + 1 && scale > 0);
+        let mut i = 1;
+        while i < bounds.len() {
+            assert!(bounds[i - 1] < bounds[i]);
+            i += 1;
+        }
+        Self {
+            name,
+            help,
+            scale,
+            bounds,
+            counts,
+            sum: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, value: u64) {
+        let cell = self.bounds.partition_point(|&b| b < value);
+        self.counts[cell].fetch_add(1, Relaxed);
+        self.sum.fetch_add(value, Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.counts.iter().map(|c| c.load(Relaxed)).sum()
+    }
+
+    pub fn sum(&self) -> u64 {
+        self.sum.load(Relaxed)
+    }
+
+    fn write(&self, out: &mut String) {
+        let (name, help, scale) = (self.name, self.help, self.scale as f64);
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let mut seen = 0;
+        for (cell, count) in self.counts.iter().enumerate() {
+            seen += count.load(Relaxed);
+            match self.bounds.get(cell) {
+                Some(&b) => {
+                    let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {seen}", b as f64 / scale);
+                }
+                None => {
+                    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {seen}");
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "{name}_sum {}\n{name}_count {seen}",
+            self.sum() as f64 / scale
+        );
+    }
+}
+
+gather! {
+    #[gather]
+    pub static HISTOGRAMS: ScatteredSortedReferencedSlice<Histogram>;
+}
+
+/// Every histogram and registry metric as Prometheus text.
 pub fn text() -> String {
     let mut out = String::new();
+    for h in HISTOGRAMS.iter() {
+        h.write(&mut out);
+    }
     for registry in REGISTRIES.iter() {
         for m in registry.metrics.iter() {
             let kind = match m.kind {
@@ -161,9 +242,21 @@ macro_rules! declare_registry {
     };
 }
 
-/// Adds a metric: `declare_metric!(NAME in REGISTRY = Gauge "name", "Help.")`.
+/// Adds a metric, or a histogram.
 #[macro_export]
 macro_rules! declare_metric {
+    ($(#[$doc:meta])* $vis:vis $name:ident = $metric:literal, $help:literal, $scale:expr, $bounds:expr) => {
+        $crate::metrics::scatter! {
+            #[scatter($crate::metrics::HISTOGRAMS)]
+            $(#[$doc])*
+            $vis static $name: $crate::metrics::Histogram = {
+                const BOUNDS: &[u64] = &$bounds;
+                static COUNTS: [::std::sync::atomic::AtomicU64; BOUNDS.len() + 1] =
+                    [const { ::std::sync::atomic::AtomicU64::new(0) }; BOUNDS.len() + 1];
+                $crate::metrics::Histogram::new($metric, $help, $scale, BOUNDS, &COUNTS)
+            };
+        }
+    };
     ($(#[$doc:meta])* $vis:vis $name:ident in $registry:ident = $kind:ident $metric:literal, $help:literal) => {
         $crate::metrics::scatter! {
             #[scatter($registry)]

@@ -4,6 +4,30 @@ crate::declare_registry!(TESTED = "tested");
 crate::declare_metric!(SEEN in TESTED = Counter "tessera:test_seen_total", "Calls seen.");
 crate::declare_metric!(OPEN in TESTED = Gauge "tessera:test_open", "Open calls.");
 
+crate::declare_metric!(
+    WAITED = "tessera:test_wait_seconds",
+    "Test waits.",
+    1_000,
+    [10, 100]
+);
+
+#[test]
+fn histogram_buckets_text() {
+    for v in [5, 10, 11, 100, 500] {
+        WAITED.observe(v);
+    }
+    assert_eq!((WAITED.count(), WAITED.sum()), (5, 626));
+    let out = text();
+    let want = "# HELP tessera:test_wait_seconds Test waits.\n\
+                # TYPE tessera:test_wait_seconds histogram\n\
+                tessera:test_wait_seconds_bucket{le=\"0.01\"} 2\n\
+                tessera:test_wait_seconds_bucket{le=\"0.1\"} 4\n\
+                tessera:test_wait_seconds_bucket{le=\"+Inf\"} 5\n\
+                tessera:test_wait_seconds_sum 0.626\n\
+                tessera:test_wait_seconds_count 5\n";
+    assert!(out.contains(want));
+}
+
 #[test]
 fn text_lists_registries() {
     let win = CounterWindow::start(&TESTED);

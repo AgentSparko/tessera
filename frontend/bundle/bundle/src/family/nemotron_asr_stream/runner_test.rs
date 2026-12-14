@@ -106,14 +106,14 @@ fn runner_parity() {
     assert_eq!((r.info().frame_ms, r.config().encoder.layers), (80, 2));
     assert_eq!(r.devices().len(), 4);
     let win = CounterWindow::start(&metrics::ASR_STREAM);
-    metrics::chunk(
-        80_000,
-        Duration::from_millis(10),
-        Duration::from_millis(100),
-    );
-    metrics::chunk(80_000, Duration::ZERO, Duration::from_millis(50));
+    let (n, sum) = (metrics::CHUNK_SECONDS.count(), metrics::CHUNK_SECONDS.sum());
+    let ms = Duration::from_millis;
+    metrics::chunk(80_000, ms(10), ms(100));
+    metrics::chunk(80_000, Duration::ZERO, ms(50));
     let d = win.finish();
     let got = |name: &str| d[name];
+    assert_eq!(metrics::CHUNK_SECONDS.count() - n, 2);
+    assert_eq!(metrics::CHUNK_SECONDS.sum() - sum, 150_000);
     assert_eq!(got("tessera:asr_stream_chunks_total"), 2);
     assert_eq!(got("tessera:asr_stream_chunk_us_total"), 150_000);
     assert_eq!(got("tessera:asr_stream_chunk_queue_us_total"), 10_000);
@@ -187,6 +187,7 @@ fn runner_parity() {
     assert!(d["tessera:asr_stream_chunk_queue_us_total"] <= d["tessera:asr_stream_chunk_us_total"]);
     let text = tessera_engine::metrics::text();
     assert!(text.contains("# TYPE tessera:asr_stream_chunk_deadline_misses_total counter"));
+    assert!(text.contains("tessera:asr_stream_chunk_seconds_bucket{le=\"0.08\"}"));
 }
 
 fn open(r: &NemotronAsrStreamRunner, lang: &str, lookahead: usize) -> NemotronAsrSession {
