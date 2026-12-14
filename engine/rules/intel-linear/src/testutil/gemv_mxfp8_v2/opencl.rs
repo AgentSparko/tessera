@@ -1,6 +1,6 @@
 //! The host shim and driver for the V2 kernels.
 
-pub(super) const FIBER_SHIM: &str = r#"#define _XOPEN_SOURCE 700
+pub(crate) const FIBER_SHIM: &str = r#"#define _XOPEN_SOURCE 700
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,6 +17,10 @@ typedef _Float16 half;
 typedef float float2 __attribute__((ext_vector_type(2)));
 typedef float float4 __attribute__((ext_vector_type(4)));
 typedef float float8 __attribute__((ext_vector_type(8)));
+typedef uint uint8 __attribute__((ext_vector_type(8)));
+typedef uchar uchar8 __attribute__((ext_vector_type(8)));
+typedef ushort ushort8 __attribute__((ext_vector_type(8)));
+typedef half half8 __attribute__((ext_vector_type(8)));
 typedef uint uint2 __attribute__((ext_vector_type(2)));
 typedef uint uint4 __attribute__((ext_vector_type(4)));
 typedef short short4 __attribute__((ext_vector_type(4)));
@@ -35,7 +39,7 @@ typedef half half4 __attribute__((ext_vector_type(4)));
 #define MAX_SG 16
 #define FIBER_STACK (64 * 1024)
 
-enum { ST_RUN = 0, ST_WG = 1, ST_SG = 2, ST_DONE = 3 };
+enum { ST_RUN = 0, ST_WG = 1, ST_SG = 2, ST_DONE = 3, ST_PARK = 4 };
 
 static ucontext_t g_sched;
 static ucontext_t g_ctx[MAX_THREADS];
@@ -43,13 +47,17 @@ static unsigned char g_stack[MAX_THREADS][FIBER_STACK];
 static int g_st[MAX_THREADS];
 static uint g_wg_threads;
 static uint g_wg_gid;
+static uint g_wg_pair;
 static uint g_cur;
 static uint g_wg_wait;
 static uint g_sg_wait[MAX_SG];
 static uint g_sg_u32[MAX_SG][16];
 static float g_sg_f32[MAX_SG][16];
 
-static uint get_group_id(uint d) { return d == 0u ? g_wg_gid : 0u; }
+static uint get_group_id(uint d) {
+    return d == 0u ? g_wg_gid : (d == 1u ? g_wg_pair : 0u);
+}
+static uint get_local_id(uint d) { return d == 0u ? g_cur : 0u; }
 static uint get_sub_group_id(void) { return g_cur >> 4u; }
 static uint get_sub_group_local_id(void) { return g_cur & 15u; }
 
@@ -65,6 +73,17 @@ static void sg_sync(void) {
     g_st[g_cur] = ST_SG;
     g_sg_wait[sg]++;
     swapcontext(&g_ctx[g_cur], &g_sched);
+}
+
+/* True when one lane waits at the sync and none is still running. */
+static int sg_ready(uint sg) {
+    int waiting = 0;
+    for (uint l = 0u; l < 16u; l++) {
+        int st = g_st[sg * 16u + l];
+        if (st == ST_RUN) return 0;
+        if (st == ST_SG) waiting = 1;
+    }
+    return waiting;
 }
 
 static inline uint intel_sub_group_shuffle_down(uint cur, uint next, uint delta) {
@@ -168,15 +187,18 @@ static inline void vstore4_f(float4 v, size_t o, float *p) {
 #define vstore4(v, o, p) _Generic((p), ushort *: vstore4_us, float *: vstore4_f)((v), (o), (p))
 "#;
 
-pub(super) const FIBER_HARNESS: &str = r#"
-static const void *g_x;
+/// Buffers and shape the launched kernels read.
+pub(crate) const FIBER_GLOBALS: &str = r#"static const void *g_x;
 static const uchar *g_w;
 static const void *g_other;
 static const uchar *g_bias;
 static void *g_out;
 static uint g_m, g_n, g_k, g_mode;
 
-static int g_use_m1;
+"#;
+
+/// The dense entry stub and its grid loop.
+pub(crate) const FIBER_RUNNER: &str = r#"static int g_use_m1;
 
 static void fiber_entry(void) {
     if (g_use_m1) {
@@ -222,7 +244,10 @@ static void run_grid(uint groups, uint threads) {
     }
 }
 
-static uint64_t g_seed = 0x9e3779b97f4a7c15ULL;
+"#;
+
+/// The dice and the exact format decoders.
+pub(crate) const FIBER_REFS: &str = r#"static uint64_t g_seed = 0x9e3779b97f4a7c15ULL;
 static uint next_u32(void) {
     g_seed ^= g_seed << 13;
     g_seed ^= g_seed >> 7;
@@ -248,7 +273,10 @@ static double e8m0_ref(uchar s) {
 
 static uint f32_bits(float f) { uint u; memcpy(&u, &f, 4); return u; }
 
-int main(int argc, char **argv) {
+"#;
+
+/// The dense driver: each row alone, then in a batch.
+pub(crate) const FIBER_MAIN: &str = r#"int main(int argc, char **argv) {
     if (argc < 6) return 2;
     uint m_max = (uint)atoi(argv[1]);
     uint n = (uint)atoi(argv[2]);
@@ -429,3 +457,95 @@ int main(int argc, char **argv) {
     return (max_err <= 1e-3) ? 0 : 5;
 }
 "#;
+
+/// Block collectives and wide loads for the dots file.
+pub(crate) const DOTS_BUILTINS: &str = r#"
+static inline ushort8 vload8_us(size_t o, const ushort *p) {
+    ushort8 r;
+    for (int i = 0; i < 8; i++) r[i] = p[o * 8 + i];
+    return r;
+}
+static inline float8 vload8_f8(size_t o, const float *p) {
+    float8 r;
+    for (int i = 0; i < 8; i++) r[i] = p[o * 8 + i];
+    return r;
+}
+#undef vload8
+#define vload8(o, p) _Generic((p), \
+    const ushort *: vload8_us, ushort *: vload8_us, \
+    const float *: vload8_f8, float *: vload8_f8)((o), (p))
+
+static inline uint4 blk_read4_at(const uint *p, uint lane) {
+    return (uint4){p[lane * 4u], p[lane * 4u + 1u], p[lane * 4u + 2u], p[lane * 4u + 3u]};
+}
+static inline uint8 blk_read8_at(const uint *p, uint lane) {
+    uint8 r;
+    for (uint i = 0u; i < 8u; i++) r[i] = p[lane * 8u + i];
+    return r;
+}
+static inline void blk_write4_at(uint *p, uint4 v, uint lane) {
+    for (uint i = 0u; i < 4u; i++) p[lane * 4u + i] = v[i];
+}
+static inline void blk_write8_at(uint *p, uint8 v, uint lane) {
+    for (uint i = 0u; i < 8u; i++) p[lane * 8u + i] = v[i];
+}
+
+#define intel_sub_group_block_read4(p) blk_read4_at((p), g_cur & 15u)
+#define intel_sub_group_block_read8(p) blk_read8_at((p), g_cur & 15u)
+#define intel_sub_group_block_write4(p, v) blk_write4_at((p), (v), g_cur & 15u)
+#define intel_sub_group_block_write8(p, v) blk_write8_at((p), (v), g_cur & 15u)
+#define sub_group_barrier(f) sg_sync()
+"#;
+
+/// Ring queue of ready fibers.
+pub(crate) const FIBER_QUEUE: &str = r#"
+static uint g_q[MAX_THREADS * 2];
+static uint g_qh, g_qt;
+
+static void q_push(uint t) { g_q[g_qt++ % (MAX_THREADS * 2u)] = t; }
+static uint q_pop(void) { return g_q[g_qh++ % (MAX_THREADS * 2u)]; }
+static int q_empty(void) { return g_qh == g_qt; }
+"#;
+
+/// Entry stubs: the picked call takes six trailing pick arguments.
+pub(crate) const PICKED_ENTRY: &str = r#"
+static const uint *g_ids;
+static uint g_count, g_stride, g_offset, g_repeat, g_first;
+static int g_use_picked;
+
+static void fiber_body(void) {
+    if (g_use_picked) {
+        intel_picked_mxfp8_entry((A_PTR)g_x, g_w, (OC_PTR)g_other, g_bias, (O_PTR)g_out,
+                                 g_m, g_n, g_k, g_mode, g_ids, g_count, g_stride, g_offset,
+                                 g_repeat, g_first);
+    } else {
+        intel_picked_mxfp8_dense((A_PTR)g_x, g_w, (OC_PTR)g_other, g_bias, (O_PTR)g_out,
+                                 1u, g_n, g_k, 0u);
+    }
+}
+"#;
+
+/// Output element type and bit dump for one build.
+pub(crate) fn elem_typedef(y_bf16: bool) -> &'static str {
+    if y_bf16 {
+        r#"
+typedef ushort elem_t;
+static const char *elem_hex(elem_t v) {
+    static char buf[8];
+    snprintf(buf, sizeof buf, "%04x", (unsigned)v);
+    return buf;
+}
+"#
+    } else {
+        r#"
+typedef float elem_t;
+static const char *elem_hex(elem_t v) {
+    static char buf[12];
+    uint bits;
+    memcpy(&bits, &v, 4);
+    snprintf(buf, sizeof buf, "%08x", bits);
+    return buf;
+}
+"#
+    }
+}

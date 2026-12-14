@@ -113,6 +113,41 @@ static inline float mx_v2_dot_loaded(
 
 #endif
 
+#ifdef PICKED
+
+// Picked build: one stacked matrix set, one row per pair.
+
+// The trailing arguments name the pair's matrix and rows.
+#define MX_V2_ARGS \
+    uint mode, \
+    global const uint *ids, \
+    uint count, \
+    uint set_stride, \
+    uint offset, \
+    uint repeat, \
+    uint first
+
+// `cols` zeros for one row, clipped to `n`.
+#ifndef MX_V2_PICKED_HELPERS_DEFINED
+#define MX_V2_PICKED_HELPERS_DEFINED
+
+static inline void mx_v2_zero_row(O_PTR out, ulong base, uint cols, uint n) {
+    for (uint c = 0u; c < cols; c++) {
+        uint col = base + c;
+        if (col < n) {
+            O_ST1(out, (ulong)col, 0.0f);
+        }
+    }
+}
+
+#endif
+
+#else
+
+#define MX_V2_ARGS uint mode
+
+#endif
+
 #define MX_V2_SIG \
 __attribute__((reqd_work_group_size(SG_THREADS, 1, 1))) \
 __attribute__((intel_reqd_sub_group_size(16))) \
@@ -125,7 +160,86 @@ kernel void INTEL_GEMV_ENTRY( \
     uint m, \
     uint n, \
     uint k, \
-    uint mode)
+    MX_V2_ARGS)
+
+// One coalesced four-block step for four rows.
+#if MAX_M >= 4
+#define MX_V2_STEP4 \
+    ulong base_k = (ulong)g4 << 7u; \
+    global const uint *u = (global const uint *)(wr + (ulong)g4 * 132ul); \
+    uint2 v = vload2(lane, u); \
+    uint w32 = u[32u]; \
+    float4 x00, x01, x10, x11, x20, x21, x30, x31; \
+    load_x8_coal(xr0, base_k, lane, &x00, &x01); \
+    load_x8_coal(xr1, base_k, lane, &x10, &x11); \
+    load_x8_coal(xr2, base_k, lane, &x20, &x21); \
+    load_x8_coal(xr3, base_k, lane, &x30, &x31); \
+    uint q0, q1; \
+    float sc; \
+    mx_v2_unpack(v, w32, blk, sh, &q0, &q1, &sc); \
+    float4 f0 = e4m3_u32_to_f4(q0); \
+    float4 f1 = e4m3_u32_to_f4(q1); \
+    a0 += sc * dot8_f4(f0, f1, x00, x01); \
+    a1 += sc * dot8_f4(f0, f1, x10, x11); \
+    a2 += sc * dot8_f4(f0, f1, x20, x21); \
+    a3 += sc * dot8_f4(f0, f1, x30, x31);
+#endif
+
+// One split-K step. The arguments add rows two and three.
+#define MX_V2_SK_STEP(DECL, LOAD, ACC0, ACC1, ACC2, ACC3) \
+    ulong base_k = (ulong)g4 << 7u; \
+    ulong off = (ulong)g4 * 132ul; \
+    float4 x00, x01, x10, x11 DECL; \
+    load_x8_coal(xr0, base_k, lane, &x00, &x01); \
+    load_x8_coal(xr1, base_k, lane, &x10, &x11); \
+    LOAD \
+    global const uint *u0 = (global const uint *)(wp0 + off); \
+    global const uint *u1 = (global const uint *)(wp1 + off); \
+    global const uint *u2 = (global const uint *)(wp2 + off); \
+    global const uint *u3 = (global const uint *)(wp3 + off); \
+    uint2 v0 = vload2(lane, u0); \
+    uint w32_0 = u0[32u]; \
+    uint2 v1 = vload2(lane, u1); \
+    uint w32_1 = u1[32u]; \
+    uint2 v2 = vload2(lane, u2); \
+    uint w32_2 = u2[32u]; \
+    uint2 v3 = vload2(lane, u3); \
+    uint w32_3 = u3[32u]; \
+    uint q0, q1; \
+    float sc; \
+    float4 f0, f1; \
+    mx_v2_unpack(v0, w32_0, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a00 += sc * dot8_f4(f0, f1, x00, x01); \
+    a10 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC0 \
+    mx_v2_unpack(v1, w32_1, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a01 += sc * dot8_f4(f0, f1, x00, x01); \
+    a11 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC1 \
+    mx_v2_unpack(v2, w32_2, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a02 += sc * dot8_f4(f0, f1, x00, x01); \
+    a12 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC2 \
+    mx_v2_unpack(v3, w32_3, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a03 += sc * dot8_f4(f0, f1, x00, x01); \
+    a13 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC3
+#define MX_V2_SK_NONE
+#define MX_V2_SK_X23 , x20, x21, x30, x31
+#define MX_V2_SK_LOAD23 \
+    load_x8_coal(xr2, base_k, lane, &x20, &x21); \
+    load_x8_coal(xr3, base_k, lane, &x30, &x31);
+#define MX_V2_SK_ACC23(j) \
+    a2##j += sc * dot8_f4(f0, f1, x20, x21); \
+    a3##j += sc * dot8_f4(f0, f1, x30, x31);
 
 #if defined(SCHED_SPLIT_K)
 
@@ -166,6 +280,21 @@ MX_V2_SIG {
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
     uint nb = SG_COUNT / SPLIT_K;
+#ifdef PICKED
+    // The group owns one pair's blocks, before the combine barrier.
+    uint pair = (uint)get_group_id(1);
+    uint raw = ids[pair];
+    if (raw < first || raw - first >= count) {
+        if (get_local_id(0) == 0u) {
+            mx_v2_zero_row(out + (ulong)pair * n, get_group_id(0) * nb * 4u, nb * 4u, n);
+        }
+        return;
+    }
+    m = 1u;
+    x += (ulong)(pair / repeat) * k;
+    out += (ulong)pair * n;
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+#endif
     uint band = sg / SPLIT_K;
     uint strip = sg % SPLIT_K;
     uint blk_c = get_group_id(0) * nb + band;
@@ -199,56 +328,8 @@ MX_V2_SIG {
         A_PTR xr2 = x + (ulong)(r0 + 2u) * k;
         A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
         for (uint g4 = strip; g4 < n4; g4 += SPLIT_K) {
-            ulong base_k = (ulong)g4 << 7u;
-            ulong off = (ulong)g4 * 132ul;
-            float4 x00, x01, x10, x11, x20, x21, x30, x31;
-            load_x8_coal(xr0, base_k, lane, &x00, &x01);
-            load_x8_coal(xr1, base_k, lane, &x10, &x11);
-            load_x8_coal(xr2, base_k, lane, &x20, &x21);
-            load_x8_coal(xr3, base_k, lane, &x30, &x31);
-            global const uint *u0 = (global const uint *)(wp0 + off);
-            global const uint *u1 = (global const uint *)(wp1 + off);
-            global const uint *u2 = (global const uint *)(wp2 + off);
-            global const uint *u3 = (global const uint *)(wp3 + off);
-            uint2 v0 = vload2(lane, u0);
-            uint w32_0 = u0[32u];
-            uint2 v1 = vload2(lane, u1);
-            uint w32_1 = u1[32u];
-            uint2 v2 = vload2(lane, u2);
-            uint w32_2 = u2[32u];
-            uint2 v3 = vload2(lane, u3);
-            uint w32_3 = u3[32u];
-            uint q0, q1;
-            float sc;
-            float4 f0, f1;
-            mx_v2_unpack(v0, w32_0, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a00 += sc * dot8_f4(f0, f1, x00, x01);
-            a10 += sc * dot8_f4(f0, f1, x10, x11);
-            a20 += sc * dot8_f4(f0, f1, x20, x21);
-            a30 += sc * dot8_f4(f0, f1, x30, x31);
-            mx_v2_unpack(v1, w32_1, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a01 += sc * dot8_f4(f0, f1, x00, x01);
-            a11 += sc * dot8_f4(f0, f1, x10, x11);
-            a21 += sc * dot8_f4(f0, f1, x20, x21);
-            a31 += sc * dot8_f4(f0, f1, x30, x31);
-            mx_v2_unpack(v2, w32_2, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a02 += sc * dot8_f4(f0, f1, x00, x01);
-            a12 += sc * dot8_f4(f0, f1, x10, x11);
-            a22 += sc * dot8_f4(f0, f1, x20, x21);
-            a32 += sc * dot8_f4(f0, f1, x30, x31);
-            mx_v2_unpack(v3, w32_3, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a03 += sc * dot8_f4(f0, f1, x00, x01);
-            a13 += sc * dot8_f4(f0, f1, x10, x11);
-            a23 += sc * dot8_f4(f0, f1, x20, x21);
-            a33 += sc * dot8_f4(f0, f1, x30, x31);
+            MX_V2_SK_STEP(MX_V2_SK_X23, MX_V2_SK_LOAD23, MX_V2_SK_ACC23(0), MX_V2_SK_ACC23(1),
+                          MX_V2_SK_ACC23(2), MX_V2_SK_ACC23(3))
         }
         MX_V2_SK_FLUSH(a00, a01, a02, a03, r0, true)
         MX_V2_SK_FLUSH(a10, a11, a12, a13, r0 + 1u, true)
@@ -262,46 +343,8 @@ MX_V2_SIG {
         A_PTR xr0 = x + (ulong)r0 * k;
         A_PTR xr1 = x + (ulong)(r0 + 1u) * k;
         for (uint g4 = strip; g4 < n4; g4 += SPLIT_K) {
-            ulong base_k = (ulong)g4 << 7u;
-            ulong off = (ulong)g4 * 132ul;
-            float4 x00, x01, x10, x11;
-            load_x8_coal(xr0, base_k, lane, &x00, &x01);
-            load_x8_coal(xr1, base_k, lane, &x10, &x11);
-            global const uint *u0 = (global const uint *)(wp0 + off);
-            global const uint *u1 = (global const uint *)(wp1 + off);
-            global const uint *u2 = (global const uint *)(wp2 + off);
-            global const uint *u3 = (global const uint *)(wp3 + off);
-            uint2 v0 = vload2(lane, u0);
-            uint w32_0 = u0[32u];
-            uint2 v1 = vload2(lane, u1);
-            uint w32_1 = u1[32u];
-            uint2 v2 = vload2(lane, u2);
-            uint w32_2 = u2[32u];
-            uint2 v3 = vload2(lane, u3);
-            uint w32_3 = u3[32u];
-            uint q0, q1;
-            float sc;
-            float4 f0, f1;
-            mx_v2_unpack(v0, w32_0, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a00 += sc * dot8_f4(f0, f1, x00, x01);
-            a10 += sc * dot8_f4(f0, f1, x10, x11);
-            mx_v2_unpack(v1, w32_1, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a01 += sc * dot8_f4(f0, f1, x00, x01);
-            a11 += sc * dot8_f4(f0, f1, x10, x11);
-            mx_v2_unpack(v2, w32_2, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a02 += sc * dot8_f4(f0, f1, x00, x01);
-            a12 += sc * dot8_f4(f0, f1, x10, x11);
-            mx_v2_unpack(v3, w32_3, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a03 += sc * dot8_f4(f0, f1, x00, x01);
-            a13 += sc * dot8_f4(f0, f1, x10, x11);
+            MX_V2_SK_STEP(MX_V2_SK_NONE, MX_V2_SK_NONE, MX_V2_SK_NONE, MX_V2_SK_NONE,
+                          MX_V2_SK_NONE, MX_V2_SK_NONE)
         }
         MX_V2_SK_FLUSH(a00, a01, a02, a03, r0, true)
         MX_V2_SK_FLUSH(a10, a11, a12, a13, r0 + 1u, r0 + 2u < m)
@@ -357,6 +400,21 @@ MX_V2_SIG {
     }
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
+#ifdef PICKED
+    // The group owns one column: an unowned pair writes zeros.
+    uint pair = (uint)get_group_id(1);
+    uint raw = ids[pair];
+    if (raw < first || raw - first >= count) {
+        if (get_local_id(0) == 0u) {
+            mx_v2_zero_row(out + (ulong)pair * n, col, 1u, n);
+        }
+        return;
+    }
+    m = 1u;
+    x += (ulong)(pair / repeat) * k;
+    out += (ulong)pair * n;
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+#endif
     uint n4 = k >> 7u;
     global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul);
     uint blk = lane >> 2u;
@@ -377,24 +435,7 @@ MX_V2_SIG {
         A_PTR xr2 = x + (ulong)(r0 + 2u) * k;
         A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
         for (uint g4 = sg; g4 < n4; g4 += SG_COUNT) {
-            ulong base_k = (ulong)g4 << 7u;
-            global const uint *u = (global const uint *)(wr + (ulong)g4 * 132ul);
-            uint2 v = vload2(lane, u);
-            uint w32 = u[32u];
-            float4 x00, x01, x10, x11, x20, x21, x30, x31;
-            load_x8_coal(xr0, base_k, lane, &x00, &x01);
-            load_x8_coal(xr1, base_k, lane, &x10, &x11);
-            load_x8_coal(xr2, base_k, lane, &x20, &x21);
-            load_x8_coal(xr3, base_k, lane, &x30, &x31);
-            uint q0, q1;
-            float sc;
-            mx_v2_unpack(v, w32, blk, sh, &q0, &q1, &sc);
-            float4 f0 = e4m3_u32_to_f4(q0);
-            float4 f1 = e4m3_u32_to_f4(q1);
-            a0 += sc * dot8_f4(f0, f1, x00, x01);
-            a1 += sc * dot8_f4(f0, f1, x10, x11);
-            a2 += sc * dot8_f4(f0, f1, x20, x21);
-            a3 += sc * dot8_f4(f0, f1, x30, x31);
+            MX_V2_STEP4
         }
         a0 = sub_group_reduce_add(a0);
         a1 = sub_group_reduce_add(a1);
@@ -467,6 +508,21 @@ MX_V2_SIG {
     if (col >= n) {
         return;
     }
+#ifdef PICKED
+    // `SG_COUNT` columns of one row: unowned pairs write zeros.
+    uint pair = (uint)get_group_id(1);
+    uint raw = ids[pair];
+    if (raw < first || raw - first >= count) {
+        if (get_local_id(0) == 0u) {
+            mx_v2_zero_row(out + (ulong)pair * n, get_group_id(0) * SG_COUNT, SG_COUNT, n);
+        }
+        return;
+    }
+    m = 1u;
+    x += (ulong)(pair / repeat) * k;
+    out += (ulong)pair * n;
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+#endif
     uint n4 = k >> 7u;
     global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul);
     uint blk = lane >> 2u;
@@ -482,24 +538,7 @@ MX_V2_SIG {
         A_PTR xr2 = x + (ulong)(r0 + 2u) * k;
         A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
         for (uint g4 = 0u; g4 < n4; g4++) {
-            ulong base_k = (ulong)g4 << 7u;
-            global const uint *u = (global const uint *)(wr + (ulong)g4 * 132ul);
-            uint2 v = vload2(lane, u);
-            uint w32 = u[32u];
-            float4 x00, x01, x10, x11, x20, x21, x30, x31;
-            load_x8_coal(xr0, base_k, lane, &x00, &x01);
-            load_x8_coal(xr1, base_k, lane, &x10, &x11);
-            load_x8_coal(xr2, base_k, lane, &x20, &x21);
-            load_x8_coal(xr3, base_k, lane, &x30, &x31);
-            uint q0, q1;
-            float sc;
-            mx_v2_unpack(v, w32, blk, sh, &q0, &q1, &sc);
-            float4 f0 = e4m3_u32_to_f4(q0);
-            float4 f1 = e4m3_u32_to_f4(q1);
-            a0 += sc * dot8_f4(f0, f1, x00, x01);
-            a1 += sc * dot8_f4(f0, f1, x10, x11);
-            a2 += sc * dot8_f4(f0, f1, x20, x21);
-            a3 += sc * dot8_f4(f0, f1, x30, x31);
+            MX_V2_STEP4
         }
         a0 = sub_group_reduce_add(a0);
         a1 = sub_group_reduce_add(a1);

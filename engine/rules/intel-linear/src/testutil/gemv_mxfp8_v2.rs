@@ -14,7 +14,7 @@ use tessera_testkit::graphs::{linear, with_bf16_x};
 use super::b70_platform;
 use super::mm_harness::{check_ze_limits, ze_fields};
 
-mod opencl;
+pub(crate) mod opencl;
 
 const V2_KILL_ENV: &str = "TESSERA_DISABLE_GEMV_MXFP8_V2";
 const V2_MARK: &str = "#define MXFP8_V2 1";
@@ -247,13 +247,18 @@ pub fn mxfp8_v2_compile_gate() {
     }
 }
 
-/// `check_ze_limits` budgets, then the V2-specific checks.
-fn check_v2_ze(text: &str, tag: &str, want_slm: usize, want_threads: usize) {
-    // Exact SLM, work group, CL2.0 compile, IGC guards.
-    check_ze_limits(text, tag);
-    let dir = Scratch::new(&format!("gemv-mxfp8-v2-ze-{tag}"));
+/// Compile one source twice and check the offline artifacts.
+pub(crate) fn ze_compile_pair(
+    text: &str,
+    tag: &str,
+    dir: &str,
+    want_slm: usize,
+    want_threads: usize,
+) -> Vec<(String, std::path::PathBuf)> {
+    let dir = Scratch::new(dir);
     let cl = dir.join("k.cl");
     std::fs::write(&cl, text).expect("write cl");
+    let mut got = Vec::new();
     for (stem, opts) in [("def", ""), ("cl2", "-cl-std=CL2.0")] {
         let out = dir.join(format!("o_{stem}"));
         std::fs::create_dir_all(&out).expect("out dir");
@@ -265,8 +270,8 @@ fn check_v2_ze(text: &str, tag: &str, want_slm: usize, want_threads: usize) {
             .args(["-options", opts])
             .output()
         else {
-            eprintln!("ocloc unavailable, skipping the V2 gate of {tag}");
-            return;
+            eprintln!("ocloc unavailable, skipping the ze checks of {tag}");
+            return Vec::new();
         };
         let log = format!(
             "{}{}",
@@ -294,71 +299,89 @@ fn check_v2_ze(text: &str, tag: &str, want_slm: usize, want_threads: usize) {
             .arg(&bin)
             .output()
         else {
-            eprintln!("readelf unavailable, skipping the V2 gate of {tag}");
-            return;
+            eprintln!("readelf unavailable, skipping the ze checks of {tag}");
+            return Vec::new();
         };
-        let info = String::from_utf8_lossy(&elf.stdout);
+        let info = String::from_utf8_lossy(&elf.stdout).to_string();
         assert!(
             !info.contains("spill_size:")
                 && !info.to_lowercase().contains("scratch")
                 && !info.contains("private_mem_size:"),
             "{tag} ({opts}): spill/scratch/private:\n{info}"
         );
-        let grfs = ze_fields(&info, "grf_count:");
-        assert!(
-            !grfs.is_empty() && grfs.iter().all(|&g| g <= 128),
-            "{tag}: grf {grfs:?}"
-        );
-        let eus = ze_fields(&info, "eu_thread_count:");
-        assert!(
-            !eus.is_empty() && eus.iter().all(|&e| e >= 8),
-            "{tag}: eu {eus:?}"
-        );
+        let want_wg = format!("required_work_group_size: [ {want_threads}, 1, 1 ]");
+        assert!(info.contains(&want_wg), "{tag}: missing {want_wg}");
         let slm = ze_fields(&info, "slm_size:")
             .into_iter()
             .next()
             .unwrap_or(0);
         assert_eq!(slm as usize, want_slm, "{tag} ({opts}): slm mismatch");
-        let want_wg = format!("required_work_group_size: [ {want_threads}, 1, 1 ]");
-        assert!(info.contains(&want_wg), "{tag}: missing {want_wg}");
-        if opts.is_empty() {
-            let dis = dir.join("dis");
-            std::fs::create_dir_all(&dis).expect("dis");
-            let _ = Command::new("ocloc")
-                .args(["disasm", "-file"])
-                .arg(&bin)
-                .args(["-device", "0xe223", "-dump"])
-                .arg(&dis)
-                .output();
-            if let Some(asm_path) = std::fs::read_dir(&dis)
-                .expect("dis")
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.contains("intel_gemv_") && n.ends_with(".asm"))
-                })
-            {
-                let asm = std::fs::read_to_string(&asm_path).expect("read asm");
-                assert!(
-                    !asm.contains("a0."),
-                    "{tag}: unexpected indirect register shuffle a0"
-                );
-                // IGC must not fold the byte extract onto lane 0.
-                let bad_ub: Vec<&str> = asm
-                    .lines()
-                    .filter(|l| {
-                        l.contains("mov (1|M0)")
-                            && (l.contains(".1<0;1,0>:ub") || l.contains(".2<0;1,0>:ub"))
-                    })
-                    .collect();
-                assert!(
-                    bad_ub.is_empty(),
-                    "{tag}: miscompiled IGC broadcast byte extract: {bad_ub:?}"
-                );
-            }
-        }
+        got.push((info, bin));
+    }
+    got
+}
+
+/// `check_ze_limits` budgets, then the V2-specific checks.
+fn check_v2_ze(text: &str, tag: &str, want_slm: usize, want_threads: usize) {
+    // Exact SLM, work group, CL2.0 compile, IGC guards.
+    check_ze_limits(text, tag);
+    let got = ze_compile_pair(
+        text,
+        tag,
+        &format!("gemv-mxfp8-v2-ze-{tag}"),
+        want_slm,
+        want_threads,
+    );
+    for (info, _) in &got {
+        let grfs = ze_fields(info, "grf_count:");
+        assert!(
+            !grfs.is_empty() && grfs.iter().all(|&g| g <= 128),
+            "{tag}: grf {grfs:?}"
+        );
+        let eus = ze_fields(info, "eu_thread_count:");
+        assert!(
+            !eus.is_empty() && eus.iter().all(|&e| e >= 8),
+            "{tag}: eu {eus:?}"
+        );
+    }
+    let Some((_, bin)) = got.first() else {
+        return;
+    };
+    let dis = Scratch::new(&format!("gemv-mxfp8-v2-dis-{tag}")).join("dis");
+    std::fs::create_dir_all(&dis).expect("dis");
+    let _ = Command::new("ocloc")
+        .args(["disasm", "-file"])
+        .arg(bin)
+        .args(["-device", "0xe223", "-dump"])
+        .arg(&dis)
+        .output();
+    if let Some(asm_path) = std::fs::read_dir(&dis)
+        .expect("dis")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("intel_gemv_") && n.ends_with(".asm"))
+        })
+    {
+        let asm = std::fs::read_to_string(&asm_path).expect("read asm");
+        assert!(
+            !asm.contains("a0."),
+            "{tag}: unexpected indirect register shuffle a0"
+        );
+        // IGC must not fold the byte extract onto lane 0.
+        let bad_ub: Vec<&str> = asm
+            .lines()
+            .filter(|l| {
+                l.contains("mov (1|M0)")
+                    && (l.contains(".1<0;1,0>:ub") || l.contains(".2<0;1,0>:ub"))
+            })
+            .collect();
+        assert!(
+            bad_ub.is_empty(),
+            "{tag}: miscompiled IGC broadcast byte extract: {bad_ub:?}"
+        );
     }
 }
 
@@ -451,7 +474,11 @@ pub fn mxfp8_v2_cpu_gate() {
             src.push_str(&format!("#define ROW_CHUNK {chunk}\n"));
         }
         src.push_str(V2_KERNEL);
-        src.push_str(opencl::FIBER_HARNESS);
+        src.push('\n');
+        src.push_str(opencl::FIBER_GLOBALS);
+        src.push_str(opencl::FIBER_RUNNER);
+        src.push_str(opencl::FIBER_REFS);
+        src.push_str(opencl::FIBER_MAIN);
 
         let c_file = dir.join(format!("{tag}.c"));
         let bin = dir.join(tag);

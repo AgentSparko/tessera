@@ -12,7 +12,7 @@ use tessera_lower::{
 const COMMON: &str = include_str!("common.kernel");
 const DOTS: &str = include_str!("gemv_dots.kernel");
 const SOURCE: &str = include_str!("gemv.kernel");
-const V2_SOURCE: &str = include_str!("gemv_mxfp8_v2.kernel");
+pub(crate) const V2_SOURCE: &str = include_str!("gemv_mxfp8_v2.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const SG_COUNT: usize = 8;
@@ -48,7 +48,7 @@ tessera_registry::knob_table! {
     mxfp8_mm_min_m = 17, knob 0..=64;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GemvForm {
     Bf16,
     F16,
@@ -95,8 +95,8 @@ impl GemvForm {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sched {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Sched {
     WideR2,
     Coop,
     WideM,
@@ -113,7 +113,7 @@ impl Sched {
         }
     }
 
-    fn sg_count(self, form: GemvForm, split: usize, chunk: usize) -> usize {
+    pub(crate) fn sg_count(self, form: GemvForm, split: usize, chunk: usize) -> usize {
         // Keep split=2 chunked Split-K at 8 sub-groups for zero spill.
         if self == Sched::SplitK && form.scaled() && split == 2 && chunk >= 4 {
             SG_COUNT
@@ -124,7 +124,7 @@ impl Sched {
         }
     }
 
-    fn threads(self, form: GemvForm, split: usize, chunk: usize) -> usize {
+    pub(crate) fn threads(self, form: GemvForm, split: usize, chunk: usize) -> usize {
         self.sg_count(form, split, chunk) * 16
     }
 
@@ -136,7 +136,7 @@ impl Sched {
         }
     }
 
-    fn groups(self, n: usize, form: GemvForm, split: usize, chunk: usize) -> usize {
+    pub(crate) fn groups(self, n: usize, form: GemvForm, split: usize, chunk: usize) -> usize {
         let sg = self.sg_count(form, split, chunk);
         match self {
             Sched::Coop => n,
@@ -146,7 +146,7 @@ impl Sched {
         }
     }
 
-    fn smem(
+    pub(crate) fn smem(
         self,
         form: GemvForm,
         split: usize,
@@ -409,6 +409,70 @@ impl MmDims for GemvSite {
     fn dims(&self) -> (usize, usize) {
         (self.m, self.n)
     }
+}
+
+/// The scaled schedule's strip count, chunk and register dots.
+pub(crate) fn scaled_choice(tune: &Tune, kind: GemvForm, n: usize, k: usize) -> SchedChoice {
+    let chunk = tune.row_chunk();
+    let sg_base = Sched::SplitK.sg_count(kind, 8, 1);
+    // An idle strip stalls at the work-group barrier.
+    let blocks = (k >> 5) / 16;
+    // Register dots skip the shared-memory staging path.
+    let reg = if kind == GemvForm::Mxfp8 {
+        tune.mxfp8_reg() == 1
+    } else {
+        tune.reg_dot() == 1
+    };
+    // Divisors of the sub-group count keep every strip busy.
+    let split = balanced_split(tune.split_k_scaled(), blocks, sg_base);
+    let sg = Sched::SplitK.sg_count(kind, split, chunk);
+    let strips = split >= 2 && sg.is_multiple_of(split);
+    let wide = n >= tune.r2_min_n() || n >= tune.wide_min_n();
+    let narrow = n <= tune.narrow_max_n() && k >= 512;
+    let sched = if wide && strips {
+        Sched::SplitK
+    } else if narrow {
+        Sched::Coop
+    } else {
+        Sched::WideM
+    };
+    SchedChoice {
+        sched,
+        split,
+        chunk,
+        reg,
+    }
+}
+
+/// The scaled schedule decision: schedule, strips, chunk, dots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SchedChoice {
+    pub(crate) sched: Sched,
+    pub(crate) split: usize,
+    pub(crate) chunk: usize,
+    pub(crate) reg: bool,
+}
+
+/// Launch sizes for one scaled schedule: sub-groups, threads, groups, SLM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scaled_dims(
+    kind: GemvForm,
+    choice: SchedChoice,
+    n: usize,
+    maxm: usize,
+) -> (usize, usize, usize, usize) {
+    let SchedChoice {
+        sched,
+        split,
+        chunk,
+        reg,
+    } = choice;
+    (
+        sched.sg_count(kind, split, chunk),
+        sched.threads(kind, split, chunk),
+        sched.groups(n, kind, split, chunk),
+        sched.smem(kind, split, chunk, reg, maxm, true),
+    )
 }
 
 fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {

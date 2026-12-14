@@ -956,6 +956,7 @@ mod gemv_harness;
 mod gemv_mxfp8_v2;
 mod mm_harness;
 mod mm_splitk_harness;
+pub mod picked;
 mod qsa_keys_gpu;
 mod qsa_keys_harness;
 pub use gemv_harness::{

@@ -1,6 +1,7 @@
 //! Intel Xe2 GEMV and narrow-N BF16 checks.
 
 use tessera_gpukit::testing;
+use tessera_intel_linear::testutil::picked;
 use tessera_intel_linear::testutil::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate,
     mxfp8_v2_gpu_parity, mxfp8_v2_kill_gate, mxfp8_v2_plan_gate, mxfp8_v2_probe_gate,
@@ -64,4 +65,58 @@ fn mxfp8_v2_gpu() {
         testing::require_gpu();
         mxfp8_v2_gpu_parity();
     }
+}
+
+/// Wide-M rows, bit-exact against the host walk.
+#[test]
+fn picked_parity_wide_m() {
+    picked::parity_wide_m();
+}
+
+/// The Coop body at the same shape.
+#[test]
+fn picked_parity_coop() {
+    picked::parity_coop();
+}
+
+/// The Split-K body at the same shape.
+#[test]
+fn picked_parity_split_k() {
+    picked::parity_split_k();
+}
+
+/// A shallow row the wide-M body reaches.
+#[test]
+fn picked_parity_shallow() {
+    picked::parity_shallow();
+}
+
+/// A deep matrix read at its second half.
+#[test]
+fn picked_parity_stride() {
+    picked::parity_stride();
+}
+
+/// Offline compile for every picked source.
+#[test]
+fn picked_ocloc_gate() {
+    picked::ocloc_gate();
+}
+
+/// Knob off keeps generic, on takes the GEMV.
+#[test]
+fn picked_plan_gate() {
+    picked::plan_gate();
+}
+
+/// The `0xe223` entry ships the GEMV by default.
+#[test]
+fn picked_chip_default() {
+    picked::chip_gate();
+}
+
+/// The picked schedule matches the dense GEMV.
+#[test]
+fn picked_schedule_gate() {
+    picked::schedule_gate();
 }
