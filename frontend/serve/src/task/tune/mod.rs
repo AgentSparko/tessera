@@ -47,12 +47,20 @@ pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> tesse
     })
 }
 
+/// Refusal returned when reload is disabled.
+pub(super) const FIXED_REFUSAL: &str =
+    "a speculative server cannot reload: restart it with the recipe";
+
 /// A tuner on a model that cannot reload. Applies fail.
-struct Fixed(Arc<Tuner>);
+pub(super) struct Fixed(pub(super) Arc<Tuner>);
 
 impl Tune for Fixed {
     fn schema(&self) -> Value {
-        self.0.schema()
+        let mut out = self.0.schema();
+        out["can_reload"] = serde_json::json!(false);
+        out["draft_reload"] = serde_json::json!(false);
+        out["reload_refusal"] = serde_json::json!(FIXED_REFUSAL);
+        out
     }
 
     fn recipe(&self) -> Value {
@@ -64,7 +72,7 @@ impl Tune for Fixed {
     }
 
     fn apply(&self, _ask: &[u8]) -> Result<Value, String> {
-        Err("a speculative server cannot reload: restart it with the recipe".into())
+        Err(FIXED_REFUSAL.into())
     }
 
     fn measure(

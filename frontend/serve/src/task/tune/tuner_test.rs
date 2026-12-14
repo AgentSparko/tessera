@@ -1,4 +1,5 @@
 use super::tuner::{Asked, Measure, Reload, ReloadMode, Tuner, prepare, prompts, reopen, run};
+use super::{FIXED_REFUSAL, Fixed};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -230,6 +231,28 @@ fn live_spec_apply() {
     let (st, err) = json(&slot, "/tune/apply", Some(json!({"draft": {"shape": []}})));
     assert!(st == 400 && err_text(&err).contains("no drafter"));
 }
+fn check_fast(slot: &Slot, tuner: &Arc<Tuner>, r_slot: &Slot, recipe: &Recipe, w: &Value) {
+    let sc_r = json(r_slot, "/tune/schema", None).1;
+    assert!(sc_r["can_reload"] == true && sc_r["draft_reload"] == false);
+    assert!(sc_r["explain_spots"] == true);
+    let fx = loaded_as(&Arc::new(MockGenerator::default()), |m| {
+        m.tune = Some(Arc::new(Fixed(tuner.clone())));
+    });
+    let fsc = json(&fx, "/tune/schema", None).1;
+    assert!(fsc["can_reload"] == false && fsc["draft_reload"] == false);
+    assert_eq!(fsc["reload_refusal"], FIXED_REFUSAL);
+    let (fst, ferr) = json(&fx, "/tune/apply", Some(json!({})));
+    assert!(fst == 400 && err_text(&ferr) == FIXED_REFUSAL);
+    let c_ask = json!({"recipe": w, "draft": w, "rows": 1, "spots": false});
+    let cex = json(slot, "/tune/explain", Some(c_ask)).1;
+    assert!(cex["decode"]["spots"].is_null() && cex["draft"]["decode"]["spots"].is_null());
+    let f1 = json(slot, "/tune/apply", Some(json!({"recipe": w, "rows": 1}))).1;
+    assert!(f1["lowered"]["decode"]["spots"].is_object());
+    let _ = (tuner.take(), tuner.loaded_live(recipe, 0.001));
+    let _ = json(slot, "/tune/explain", Some(json!({"recipe": w, "rows": 1})));
+    let fap = json(slot, "/tune/apply", Some(json!({"recipe": w, "rows": [1]}))).1;
+    assert!(fap["lowered"]["decode"][0]["spots"].is_object());
+}
 #[test]
 fn draft_tune_routes() {
     let (engine, g, recipe) = toy();
@@ -273,6 +296,8 @@ fn draft_tune_routes() {
     tuner.loaded_pair(None, Some((probe(), &dr)), 0.02, None);
     let rec = json(&slot, "/tune/recipe", None).1;
     assert!(rec["loads"] == 1 && rec["draft"]["shape"][0][1] == 4);
-    let (st, err) = json(&mk(true).0, "/tune/apply", Some(d_ask));
+    let r_slot = mk(true).0;
+    let (st, err) = json(&r_slot, "/tune/apply", Some(d_ask));
     assert!(st == 400 && err_text(&err).contains("single rank"));
+    check_fast(&slot, &tuner, &r_slot, &recipe, &w);
 }

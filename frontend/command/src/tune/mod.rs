@@ -9,7 +9,7 @@ mod ui_test;
 
 use crate::source::{Origin, Source, Stop};
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(feature = "tern")]
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -536,12 +536,14 @@ pub(crate) fn drive(
     on_event: Option<EventSink>,
 ) -> Result<Value, Stop> {
     let save = save.clone();
+    let explain_spots = Cell::new(false);
     let host: Host = Rc::new(RefCell::new(move |call: &str, args: Value| {
         let mut sink = sink.borrow_mut();
         dispatch(
             call,
             args,
             backend.as_ref(),
+            &explain_spots,
             &save,
             &mut **sink,
             on_event.as_deref(),
@@ -558,19 +560,35 @@ pub(crate) fn drive(
         .map_err(|e| Stop::Failed(e.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     name: &str,
     mut args: Value,
     backend: &dyn Backend,
+    explain_spots: &Cell<bool>,
     save: &Save,
     sink: &mut dyn Sink,
     on_event: Option<&EventHandler>,
 ) -> Result<Value, String> {
     match name {
-        "schema" => backend.schema(),
+        "schema" => {
+            let out = backend.schema()?;
+            explain_spots.set(
+                out.get("explain_spots")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            Ok(out)
+        }
         "recipe" => backend.recipe(),
         "explain" => {
             let keep = take_flag(&mut args, "spots");
+            if !keep
+                && explain_spots.get()
+                && let Some(map) = args.as_object_mut()
+            {
+                map.insert("spots".into(), Value::Bool(false));
+            }
             let mut out = backend.explain(&args)?;
             if !keep {
                 strip_spots(&mut out);
@@ -579,9 +597,19 @@ fn dispatch(
         }
         "apply" => {
             let keep = take_flag(&mut args, "spots");
+            if !keep
+                && explain_spots.get()
+                && let Some(map) = args.as_object_mut()
+            {
+                map.insert("spots".into(), Value::Bool(false));
+            }
             let mut out = apply_and_wait(backend, &args)?;
-            if !keep && let Some(lowered) = out.get_mut("lowered") {
-                strip_spots(lowered);
+            if !keep {
+                for key in ["lowered", "draft_lowered"] {
+                    if let Some(v) = out.get_mut(key) {
+                        strip_spots(v);
+                    }
+                }
             }
             Ok(out)
         }
@@ -630,6 +658,7 @@ fn strip_spots(report: &mut Value) {
     let drop_one = |v: &mut Value| {
         if let Some(m) = v.as_object_mut() {
             m.remove("spots");
+            m.remove("step_us");
         }
     };
     if let Some(dec) = report.get_mut("decode") {
@@ -641,6 +670,9 @@ fn strip_spots(report: &mut Value) {
     }
     if let Some(pf) = report.get_mut("prefill") {
         drop_one(pf);
+    }
+    if let Some(draft) = report.get_mut("draft") {
+        strip_spots(draft);
     }
 }
 

@@ -15,6 +15,7 @@ const BUNDLE_KERNEL_GAIN = 0.02;
 const DEFAULT_MIN_KERNEL_PCT = 1.0;
 const DEFAULT_EARLY_STOP = 8;
 const REF_HISTORY_MAX = 5;
+const SKIP_NOTE_EVERY = 10;
 const ENGINE_BYTES_GRID = [0, 8192, 12288, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 524288, 1048576];
 const ENGINE_MIB_GRID = [0, 128, 256, 512, 1024, 2048, 4096];
 const ENGINE_L2_MIB_GRID = [0, 4, 8, 12, 16, 24, 32, 48, 64];
@@ -274,7 +275,20 @@ function note(ctx, text) {
 
 function record(ctx, rec) {
   ctx.trials.push(rec);
-  if (!ctx.config.json && !ctx.config.ui && rec.score != null) host("record", rec);
+  if (!ctx.config.json && !ctx.config.ui) {
+    if (rec.score != null) {
+      host("record", rec);
+    } else if (
+      (rec.status === "noop" || rec.status === "fallback" || rec.status === "invalid") &&
+      ctx.skipped - ctx.skipNoteAt >= SKIP_NOTE_EVERY
+    ) {
+      ctx.skipNoteAt = ctx.skipped;
+      host(
+        "note",
+        `skipped ${ctx.skipped} candidates (latest: ${rec.status} ${rec.knob}=${rec.value}; measured ${ctx.evaluated}, accepted ${ctx.accepted.length})`,
+      );
+    }
+  }
   return rec;
 }
 
@@ -346,11 +360,14 @@ function trial(ctx, label, value, cand, opts) {
   try {
     applied = send(ctx, cand);
   } catch (e) {
+    if (isFatalReloadError(e)) throw e;
     sendChecked(ctx, ctx.best, "restore best after refused apply");
+    note(ctx, `refused ${label}=${value}: ${e.message}`);
     emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "refused", evaluated: ctx.evaluated, skipped: ctx.skipped });
     return record(ctx, Object.assign(base, { status: "refused", error: e.message }));
   }
   if (applied.error) {
+    note(ctx, `error ${label}=${value}: ${applied.error}`);
     emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "error", evaluated: ctx.evaluated, skipped: ctx.skipped });
     return record(ctx, Object.assign(base, { status: "error", error: applied.error }));
   }
@@ -753,12 +770,15 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
     try {
       applied = send(ctx, cand);
     } catch (e) {
+      if (isFatalReloadError(e)) throw e;
       sendChecked(ctx, ctx.best, "restore best after refused bundle");
+      note(ctx, `refused ${label}: ${e.message}`);
       emit(ctx, "trial", { stage: "shape", regime_index: ctx.at, knob: label, value: pairs.length, status: "refused", evaluated: ctx.evaluated, skipped: ctx.skipped });
       record(ctx, { knob: label, value: pairs.length, stage: "shape", status: "refused", error: e.message });
       continue;
     }
     if (applied && applied.error) {
+      note(ctx, `error ${label}: ${applied.error}`);
       emit(ctx, "trial", { stage: "shape", regime_index: ctx.at, knob: label, value: pairs.length, status: "error", evaluated: ctx.evaluated, skipped: ctx.skipped });
       record(ctx, { knob: label, value: pairs.length, stage: "shape", status: "error", error: applied.error });
       continue;
@@ -959,6 +979,10 @@ function stageKept(ctx) {
 // Drafter kernel knobs, sent as a `draft` patch. Needs a drafter.
 function stageDraft(ctx, filters) {
   if (!ctx.drafted || ctx.best.draft_shape == null) return;
+  if (ctx.schema && (ctx.schema.draft_reload === false || Boolean(ctx.schema.ranked))) {
+    note(ctx, "skipping draft stage: server cannot reload the drafter");
+    return;
+  }
   const block = (ctx.schema.draft && ctx.schema.draft.block) || 1;
   const ex = host("explain", Object.assign({ recipe: {}, draft: { shape: ctx.best.draft_shape } }, ctx.lowerAsk));
   const draftFilters = (filters || []).map((f) => (f.startsWith("draft.") ? f.slice("draft.".length) : f));
@@ -1020,6 +1044,7 @@ function newContext(config, schema, current, baseExplain) {
     userGuardSpills: [],
     evaluated: 0,
     skipped: 0,
+    skipNoteAt: 0,
     maxTrials: config.max_trials,
     budgetCap: null,
     maxDrop: config.args && typeof config.args.guard_max_drop === "number" ? config.args.guard_max_drop : DEFAULT_GUARD_MAX_DROP,
@@ -1106,6 +1131,7 @@ function runStage(ctx, stage, index, total, regimeIndex, fn) {
   const beforeEval = ctx.evaluated;
   const beforeSkip = ctx.skipped;
   const reg = ctx.regimes[regimeIndex];
+  note(ctx, `stage ${stage} (${index + 1}/${total})${reg ? ` ${reg.label}` : ""}`);
   emit(ctx, "stage_start", {
     stage,
     index,
@@ -1114,14 +1140,18 @@ function runStage(ctx, stage, index, total, regimeIndex, fn) {
     regime_label: reg ? reg.label : "",
   });
   fn();
+  const kept = ctx.accepted.length - beforeAcc;
+  const evald = ctx.evaluated - beforeEval;
+  const skipped = ctx.skipped - beforeSkip;
+  note(ctx, `stage ${stage} done: ${kept} accepted, ${evald} measured, ${skipped} skipped`);
   emit(ctx, "stage_done", {
     stage,
     index,
     total,
     regime_index: regimeIndex,
-    kept: ctx.accepted.length - beforeAcc,
-    evaluated: ctx.evaluated - beforeEval,
-    skipped: ctx.skipped - beforeSkip,
+    kept,
+    evaluated: evald,
+    skipped,
   });
 }
 
@@ -1161,6 +1191,7 @@ function runStages(ctx, stages, filters) {
           }
           ctx.at = at;
           ctx.metrics = ctx.regimeMetrics[at] || ctx.before[at];
+          note(ctx, `shape regime ${ctx.regimes[at].label} (rows ${ctx.regimes[at].rows[0]}..${ctx.regimes[at].rows[1]})`);
           emit(ctx, "regime", { regime_index: at, regime_label: ctx.regimes[at].label });
           stageShape(ctx, filters);
         }
@@ -1226,6 +1257,11 @@ function sayCard(ctx, card) {
 
 export function run(config) {
   const schema = host("schema", null);
+  if (schema && schema.can_reload === false) {
+    const reason = schema.reload_refusal || "server cannot reload recipes: restart it with the recipe";
+    if (!config.profile_only) throw new Error(reason);
+    if (config.probe_rules) throw new Error(`cannot use --probe-rules: ${reason}`);
+  }
   const current = host("recipe", null);
   const filters = config.knobs || [];
   const { all } = regimesOf(config, schema);
@@ -1266,7 +1302,10 @@ export function run(config) {
   const knobs = activeKnobs(schema, baseExplain, filters, target, config.streams);
   const ranked = rankSpent(metrics.spent, 40);
   knobs.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));
-  const probes = config.probe_rules && config.profile_only ? probeRejectedRules(baseExplain, metrics, ctx.start.shape, config, target) : [];
+  const probes =
+    config.probe_rules && config.profile_only
+      ? probeRejectedRules(baseExplain, metrics, ctx.start.shape, config, target, ctx.start.favor)
+      : [];
   const guardBase = measureGuards(config.guards, config);
   ctx.userGuards = guardBase.map((g) => g.score);
   ctx.userGuardSpills = guardBase.map((g) => g.spills_by_family || {});

@@ -15,17 +15,19 @@ use tessera_engine::{
 };
 
 /// Decode row counts: one number or a list.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum Rows {
     One(usize),
     Each(Vec<usize>),
 }
 
-/// The row counts an explain lowers.
+/// The row counts and detail level an explain lowers.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lowers {
     pub rows: Rows,
     pub prefill: usize,
+    pub spots: bool,
 }
 
 /// The text of a caught panic.
@@ -61,22 +63,29 @@ fn step_us(steps: impl Iterator<Item = (String, (f64, f64))>) -> Value {
 }
 
 /// One report for `launch` under `recipe`.
-fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
+fn report(
+    probe: &Probe,
+    recipe: &Recipe,
+    launch: Launch,
+    with_spots: bool,
+) -> Result<Value, String> {
     let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
     let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
     let (plan, report) = (&lowered.plan, &lowered.report);
     let mut out = summary(report, plan);
-    out["spots"] = spots(probe.graph_of(&lowered), plan, report);
-    let cost = probe.cost.clone().with(recipe);
-    // The estimate is timed when available.
-    let steps = plan.steps.iter().map(|s| {
-        let est = cost.step_seconds(plan, s).map_or(f64::NAN, |s| s.0);
-        (
-            Profile::key(s),
-            (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
-        )
-    });
-    out["step_us"] = step_us(steps);
+    if with_spots {
+        out["spots"] = spots(probe.graph_of(&lowered), plan, report);
+        let cost = probe.cost.clone().with(recipe);
+        // The estimate is timed when available.
+        let steps = plan.steps.iter().map(|s| {
+            let est = cost.step_seconds(plan, s).map_or(f64::NAN, |s| s.0);
+            (
+                Profile::key(s),
+                (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
+            )
+        });
+        out["step_us"] = step_us(steps);
+    }
     let rows = match launch {
         Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
     };
@@ -93,7 +102,7 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
 
 /// Decode and prefill reports for `recipe` on `probe`.
 pub fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
-    let decode = |rows| report(probe, recipe, Launch::Decode(rows));
+    let decode = |rows| report(probe, recipe, Launch::Decode(rows), lowers.spots);
     let decode = match &lowers.rows {
         Rows::One(rows) => decode(*rows)?,
         Rows::Each(each) => {
@@ -104,7 +113,7 @@ pub fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, S
             Value::Array(reports)
         }
     };
-    let prefill = report(probe, recipe, Launch::Prefill(lowers.prefill))?;
+    let prefill = report(probe, recipe, Launch::Prefill(lowers.prefill), lowers.spots)?;
     Ok(json!({"decode": decode, "prefill": prefill}))
 }
 

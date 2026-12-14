@@ -14,6 +14,10 @@ use tessera_tasks::tune::{
     merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest,
 };
 
+fn yes() -> bool {
+    true
+}
+
 /// The body of an explain or apply request.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +32,9 @@ struct Ask {
     rows: Option<Rows>,
     /// Prefill rows to lower. One step's chunk by default.
     prefill_rows: Option<usize>,
+    /// Include per-label spots and step estimates.
+    #[serde(default = "yes")]
+    spots: bool,
 }
 
 /// The text a measure repeats when the request gives none.
@@ -319,17 +326,8 @@ pub(crate) struct Tuner {
     explained: Mutex<Option<Explained>>,
 }
 
-/// A lowered recipe, its row counts and its reports.
-type Explained = (Recipe, Vec<usize>, usize, Value);
-
-/// The row counts in `lowers`, as plain numbers.
-fn rows_key(lowers: &Lowers) -> (Vec<usize>, usize) {
-    let rows = match &lowers.rows {
-        Rows::One(n) => vec![*n],
-        Rows::Each(each) => each.clone(),
-    };
-    (rows, lowers.prefill)
-}
+/// A lowered recipe, its settings and its reports.
+type Explained = (Recipe, Lowers, Value);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -442,6 +440,7 @@ impl Tuner {
         if let Some((engine, recipe)) = target {
             *lock(&self.probe) = engine.probe();
             *lock(&self.recipe) = recipe.clone();
+            *lock(&self.explained) = None;
         }
         if let (Some((probe, recipe)), Some(d)) = (draft, &self.draft) {
             *lock(&d.probe) = probe;
@@ -465,11 +464,9 @@ impl Tuner {
 
     /// Reports for `recipe`, reusing the last explain if it matches.
     fn lowered_once(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
-        let (rows, prefill) = rows_key(lowers);
-        if let Some((r, rs, p, out)) = lock(&self.explained).take()
+        if let Some((r, l, out)) = lock(&self.explained).take()
             && &r == recipe
-            && rs == rows
-            && p == prefill
+            && &l == lowers
         {
             return Ok(out);
         }
@@ -506,6 +503,7 @@ fn ask_lowers(ask: &Ask, rows: usize, prefill: usize) -> Lowers {
     Lowers {
         rows: ask.rows.clone().unwrap_or(Rows::One(rows)),
         prefill: ask.prefill_rows.unwrap_or(prefill),
+        spots: ask.spots,
     }
 }
 
@@ -524,7 +522,8 @@ pub(crate) fn prepare(
     ask: &[u8],
     chunk: usize,
 ) -> Result<Recipe, String> {
-    let (recipe, lowers) = merged(now, ask, chunk)?;
+    let (recipe, mut lowers) = merged(now, ask, chunk)?;
+    lowers.spots = false;
     lower(&engine.probe(), &recipe, &lowers)?;
     Ok(recipe)
 }
@@ -540,6 +539,9 @@ impl Tune for Tuner {
             &self.layers,
             (self.chunk, self.slots, self.ranked),
         );
+        out["can_reload"] = json!(true);
+        out["draft_reload"] = json!(!self.ranked);
+        out["explain_spots"] = json!(true);
         if let Some(d) = &self.draft {
             let dp = lock(&d.probe);
             let dpins = lock(&d.recipe).pins.clone();
@@ -576,8 +578,7 @@ impl Tune for Tuner {
         let recipe = merge_recipe(&current, std::mem::take(&mut parsed.recipe))?;
         let lowers = ask_lowers(&parsed, 1, self.chunk);
         let mut out = self.lowered(&recipe, &lowers)?;
-        let (rows, prefill) = rows_key(&lowers);
-        *lock(&self.explained) = Some((recipe, rows, prefill, out.clone()));
+        *lock(&self.explained) = Some((recipe, lowers, out.clone()));
         if let Some((draft_recipe, _)) = draft {
             out["draft"] = self.lowered_draft(&draft_recipe, &parsed)?;
         }

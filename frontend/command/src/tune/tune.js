@@ -21,6 +21,13 @@ const LOSSY_KNOBS = new Set([
 const FILLER =
   "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
 const PARITY_TEXT = "parity check: " + FILLER;
+const FIXED_RELOAD_REFUSAL = "a speculative server cannot reload; restart with the edited recipe";
+
+function isFatalReloadError(err) {
+  const raw = (err && err.message ? String(err.message) : String(err || "")).trim();
+  const body = raw.replace(/^HTTP\s+\d+:\s*/, "");
+  return body === FIXED_RELOAD_REFUSAL;
+}
 
 let measureNonce = 0;
 
@@ -531,40 +538,58 @@ function measureGuards(guards, config) {
   return out;
 }
 
-function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target) {
+function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target, baseFavor) {
   const candidates = rejectedRules(baseExplain);
   const probes = [];
   const baseScore = scoreOf(baseMetrics, target);
   const extra = { rows: explainRows(config), prefill_rows: explainPrefillRows(config) };
-  for (const c of candidates) {
-    let applied;
-    try {
-      applied = applyRecipeAndWarm({ shape: baseShape, favor: c.rule }, config, extra);
-    } catch (e) {
-      probes.push({ rule: c.rule, status: "invalid", error: e.message, fallback: c.fallback_kernel });
-      continue;
+  let changed = false;
+  let failed = false;
+  try {
+    for (const c of candidates) {
+      let applied;
+      try {
+        applied = host("apply", Object.assign({ recipe: { shape: baseShape, favor: c.rule } }, extra));
+      } catch (e) {
+        if (isFatalReloadError(e)) throw e;
+        probes.push({ rule: c.rule, status: "invalid", error: e.message, fallback: c.fallback_kernel });
+        continue;
+      }
+      if (applied && applied.error) {
+        probes.push({ rule: c.rule, status: "error", error: applied.error, fallback: c.fallback_kernel });
+        continue;
+      }
+      changed = true;
+      host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
+      const m = parseMetric(host("measure", makeMeasureAsk(config)));
+      const score = scoreOf(m, target);
+      const gainPct = baseScore > 0 ? ((score - baseScore) / baseScore) * 100 : 0;
+      probes.push({
+        rule: c.rule,
+        status: "ok",
+        fallback_rule: c.fallback_rule,
+        fallback_kernel: c.fallback_kernel,
+        fallback_count: c.count,
+        reason: c.reason,
+        score,
+        ref_score: baseScore,
+        gain_pct: gainPct,
+      });
     }
-    if (applied && applied.error) {
-      probes.push({ rule: c.rule, status: "error", error: applied.error, fallback: c.fallback_kernel });
-      continue;
+  } catch (e) {
+    failed = true;
+    throw e;
+  } finally {
+    if (changed) {
+      const restore = { shape: baseShape, favor: baseFavor != null ? baseFavor : null };
+      const restored = host("apply", Object.assign({ recipe: restore }, extra));
+      if (restored && restored.error && !failed) {
+        throw new Error(`restore after rule probe failed: ${restored.error}`);
+      }
+      if (!failed && !(restored && restored.error)) {
+        host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
+      }
     }
-    const m = parseMetric(host("measure", makeMeasureAsk(config)));
-    const score = scoreOf(m, target);
-    const gainPct = baseScore > 0 ? ((score - baseScore) / baseScore) * 100 : 0;
-    probes.push({
-      rule: c.rule,
-      status: "ok",
-      fallback_rule: c.fallback_rule,
-      fallback_kernel: c.fallback_kernel,
-      fallback_count: c.count,
-      reason: c.reason,
-      score,
-      ref_score: baseScore,
-      gain_pct: gainPct,
-    });
-  }
-  if (candidates.length > 0) {
-    applyRecipeAndWarm({ shape: baseShape, favor: null }, config, extra);
   }
   return probes;
 }

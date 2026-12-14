@@ -65,12 +65,44 @@ fn tune_helpers() {
     ] {
         assert!(merge_recipe(&now, p(s)).unwrap_err().contains(want));
     }
-    let lo = |r: &Recipe, rows| lower(&probe, r, &Lowers { rows, prefill: 4 }).unwrap();
+    let lo = |r: &Recipe, rows| {
+        lower(
+            &probe,
+            r,
+            &Lowers {
+                rows,
+                prefill: 4,
+                spots: true,
+            },
+        )
+        .unwrap()
+    };
     let rec = merge_recipe(&now, p(json!([["lanes:max_rows,rows=2..8", 4]]))).unwrap();
-    let dec = lo(&rec, Rows::Each(vec![1, 4]))["decode"].clone();
+    let full = lo(&rec, Rows::Each(vec![1, 4]));
+    let dec = full["decode"].clone();
     assert!(dec[0]["target"]["rows"] == 1 && dec[1]["target"]["rows"] == 4);
     let ok = |s: &Value| s[0].is_string() && s[1].is_f64() && s[2].as_f64() <= s[1].as_f64();
     assert!(dec[0]["step_us"].as_array().unwrap().iter().all(ok));
+    let compact = lower(
+        &probe,
+        &rec,
+        &Lowers {
+            rows: Rows::Each(vec![1, 4]),
+            prefill: 4,
+            spots: false,
+        },
+    )
+    .unwrap();
+    assert!(compact["decode"][0]["spots"].is_null() && compact["prefill"]["step_us"].is_null());
+    let mut stripped = full;
+    let drop_heavy = |v: &mut Value| {
+        v.as_object_mut().unwrap().remove("spots");
+        v.as_object_mut().unwrap().remove("step_us");
+    };
+    drop_heavy(&mut stripped["decode"][0]);
+    drop_heavy(&mut stripped["decode"][1]);
+    drop_heavy(&mut stripped["prefill"]);
+    assert_eq!(compact, stripped);
     let lf = |i: usize| {
         let a = dec[i]["values"].as_array().unwrap();
         a.iter()
