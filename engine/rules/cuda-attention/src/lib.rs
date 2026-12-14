@@ -5,6 +5,7 @@ mod attend_test;
 mod delta_dec;
 mod flash512;
 mod flash_mma;
+mod flash_mma512;
 mod gqa512;
 mod group_index;
 mod split_q;
