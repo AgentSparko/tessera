@@ -25,6 +25,7 @@ const SPEECH: &[&str] = &[
     "--tts-manifest",
     "--tts-context",
     "--tts-slots",
+    "--live-tts-ahead-ms",
     "--voc-strides",
     "--codec-path",
 ];
@@ -32,11 +33,14 @@ const SPEECH: &[&str] = &[
 const FLAGS: &[Flag] = &[
     Flag::text("--asr", "<path-or-hf-id>"),
     Flag::text("--asr-manifest", "<name>"),
+    positive("--asr-batch"),
+    Flag::switch("--asr-priority"),
     Flag::text("--vad", "<path-or-hf-id>"),
     Flag::text("--tts", "<path-or-hf-id>"),
     Flag::text("--tts-manifest", "<name>"),
     positive("--tts-context"),
     positive("--tts-slots"),
+    Flag::count("--live-tts-ahead-ms", "<ms>"),
     Flag::text("--voc-strides", "<n,...>"),
     Flag::text("--codec-path", "<path>"),
     Flag::text("--manifest", "<name>"),
@@ -119,6 +123,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let vad = directory(load, "--vad", None)?.map(|p| p.display().to_string());
     let extras = tessera_realtime::Extras {
         manifest,
+        max_batch: Some(load.count("--asr-batch", 1) as u64),
         vad: vad.as_deref(),
         diarizer: None,
         diarizer_manifest: None,
@@ -144,6 +149,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 context,
                 &settings,
             )?;
+            if let Some(gates) = &load.priority {
+                let input = gates.input.clone();
+                loaded
+                    .speech
+                    .before_step(Box::new(move || input.yield_to()))?;
+            }
             Some(loaded.speech)
         }
         None => None,

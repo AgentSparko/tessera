@@ -91,6 +91,11 @@ pub trait Speech: Send + Sync {
         None
     }
 
+    /// Runs before each speech step, installed once at startup.
+    fn before_step(&self, _wait: Box<dyn Fn() + Send + Sync>) -> Result<(), String> {
+        Err("this speech model cannot yield to ASR".into())
+    }
+
     /// Reserves a slot for clauses in a stored voice.
     fn open_clauses(
         &self,

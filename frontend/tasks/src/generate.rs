@@ -29,7 +29,7 @@ pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
 pub struct Job {
     pub request: Request,
     pub sink: tessera_engine::Sink,
-    /// A live command. Workers run it, not the request.
+    /// Run this instead of submitting the request.
     pub live: Option<Command>,
     _queued: tessera_engine::metrics::QueuedGuard,
 }
@@ -199,8 +199,9 @@ pub struct Queued {
     pub jobs: Mutex<mpsc::Sender<Job>>,
     /// Called after each job enters the queue.
     pub sent: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Whether the worker runs live commands.
-    pub live: bool,
+    /// Speech lead when live commands are enabled.
+    pub live: Option<u64>,
+    pub speech_start: Option<Box<dyn Fn() -> Box<dyn Send> + Send + Sync>>,
 }
 
 impl Queued {
@@ -300,8 +301,16 @@ impl Generator for Queued {
         self.send(Job::new(request, answer.into_sink()))
     }
 
+    fn speech_priority(&self) -> Option<Box<dyn Send>> {
+        self.speech_start.as_ref().map(|start| start())
+    }
+
+    fn speech_lead_ms(&self) -> u64 {
+        self.live.unwrap_or_default()
+    }
+
     fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
-        if !self.live {
+        if self.live.is_none() {
             return Ok(None);
         }
         let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?.clone();

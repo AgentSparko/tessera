@@ -17,9 +17,11 @@ fn live_flags() {
     assert!(o.live() && refuse(&o).is_ok());
     assert_eq!(pick(&o).unwrap().task, "live");
     assert!(o.flag("--tts-slots", "0".into()).is_none());
+    assert!(o.flag("--asr-batch", "0".into()).is_none());
     let err = |o: &Options| refuse(o).unwrap_err();
     assert!(err(&live(&[])).contains("--asr"));
     assert!(err(&live(&[("--asr", "a"), ("--codec-path", "c")])).contains("needs --tts"));
+    assert!(err(&live(&[("--asr", "a"), ("--live-tts-ahead-ms", "300")])).contains("needs --tts"));
     assert!(err(&live(&[("--asr", "a"), ("--draft", "d")])).contains("--draft"));
     let mut ranked = live(&[("--asr", "a")]);
     ranked

@@ -17,6 +17,7 @@ pub(crate) mod generate;
 pub(crate) mod klein;
 pub(crate) mod live;
 pub(crate) mod mtp;
+pub(crate) mod priority;
 pub(crate) mod speech;
 pub(crate) mod sprite;
 pub(crate) mod transcribe;
@@ -30,6 +31,8 @@ mod generate_test;
 pub(crate) mod intake;
 #[cfg(test)]
 mod intake_test;
+#[cfg(test)]
+mod priority_test;
 
 crate::gather! {
     /// Every task entry linked into this server.
@@ -137,6 +140,8 @@ pub struct Load<'a> {
     pub turns: &'a Arc<Turns>,
     /// Values for sampling knobs a request leaves unset.
     pub sampling: SamplingDefaults,
+    /// Input, then speech, then text.
+    pub priority: Option<priority::Gates>,
     /// Models that `fill` adds to the filled model.
     pub beside: Mutex<Beside>,
 }
@@ -188,6 +193,10 @@ impl<'a> Load<'a> {
             turns,
             sampling: SamplingDefaults::default(),
             beside: Mutex::default(),
+            priority: options
+                .given
+                .contains_key("--asr-priority")
+                .then(Default::default),
         }
     }
 
@@ -259,6 +268,10 @@ impl<'a> Load<'a> {
             ..Model::new(self.info.clone(), tokens)
         };
         with(&mut model);
+        if let Some(gates) = &self.priority {
+            let asr = model.stream_asr.take();
+            model.stream_asr = asr.map(|asr| priority::Prioritized::wrap(asr, gates.input.clone()));
+        }
         let _ = self.slot.set(model);
         self.ready();
     }

@@ -1,6 +1,7 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake, Waker};
+use super::priority::Gates;
 pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
@@ -523,7 +524,13 @@ pub(super) fn seated(
         generate: generate.clone(),
         jobs: Mutex::new(queue),
         sent,
-        live,
+        live: live.then(|| load.count("--live-tts-ahead-ms", 300) as u64),
+        speech_start: if let Some(gates) = &load.priority {
+            let gate = gates.output.clone();
+            Some(Box::new(move || Box::new(gate.hold())))
+        } else {
+            None
+        },
     });
     load.fill(generate.clone(), |m| {
         m.chat = Some(generate);
@@ -659,6 +666,7 @@ fn serve(
     tuner: Option<&Tuner>,
     pager: &mut Option<Pager<'_>>,
     ranked: bool,
+    gates: Option<&Gates>,
 ) -> Result<Stopped, String> {
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
     let step = || -> Result<Stopped, String> {
@@ -673,11 +681,18 @@ fn serve(
                 return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
             }
             let ready = jobs.ready(batch.busy());
+            if let Some(gates) = gates {
+                gates.output.yield_to();
+                gates.input.yield_to();
+            }
             if pager.is_none() && !ready.is_empty() {
                 batch.settle().map_err(|e| e.to_string())?;
             }
             for mut job in ready {
                 if let Some(run) = job.live.take() {
+                    if let Some(gates) = gates {
+                        gates.input.yield_to();
+                    }
                     run(&mut batch);
                     continue;
                 }
@@ -851,6 +866,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 tuner.as_deref(),
                 &mut pager,
                 ranked,
+                load.priority.as_ref(),
             );
             pending = pager.is_some();
             res

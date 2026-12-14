@@ -5,7 +5,7 @@ mod clauses;
 use clauses::{Clauses, Cmd, Stream};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
@@ -151,6 +151,7 @@ struct QueueState {
 }
 
 struct Queue {
+    before_step: OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<QueueState>,
     wake: Condvar,
 }
@@ -158,6 +159,7 @@ struct Queue {
 impl Queue {
     fn new() -> Self {
         Self {
+            before_step: OnceLock::new(),
             state: Mutex::new(QueueState {
                 speech: VecDeque::new(),
                 encode: VecDeque::new(),
@@ -259,6 +261,9 @@ struct Engine<R, C> {
 impl<R: Runner, C: Codec> Engine<R, C> {
     fn run(mut self, queue: Arc<Queue>) {
         loop {
+            if let Some(wait) = queue.before_step.get() {
+                wait();
+            }
             self.service_encodes(&queue);
             self.service_cmds(&queue);
             let active: Vec<usize> = self
@@ -776,6 +781,13 @@ impl Drop for Scheduler {
 }
 
 impl Speech for Scheduler {
+    fn before_step(&self, wait: Box<dyn Fn() + Send + Sync>) -> Result<(), String> {
+        self.queue
+            .before_step
+            .set(wait)
+            .map_err(|_| "speech step hook already installed".into())
+    }
+
     fn info(&self) -> SpeechInfo {
         self.info
     }

@@ -460,6 +460,7 @@ fn resolve_model_dir(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Extras<'a> {
     pub manifest: Option<&'a str>,
+    pub max_batch: Option<u64>,
     pub vad: Option<&'a str>,
     pub diarizer: Option<&'a str>,
     pub diarizer_manifest: Option<&'a str>,
@@ -512,8 +513,15 @@ pub fn open(
 ) -> Result<Opened, String> {
     let tokens = Hf::open_dir(dir).map_err(|e| e.to_string())?;
     let runner = Arc::new(
-        NemotronAsrStreamRunner::open_with(dir, extras.manifest, overrides, settings, max_frames)
-            .map_err(|e| e.to_string())?,
+        NemotronAsrStreamRunner::open_batched(
+            dir,
+            extras.manifest,
+            overrides,
+            settings,
+            max_frames,
+            extras.max_batch.unwrap_or(1),
+        )
+        .map_err(|e| e.to_string())?,
     );
     let vad = match extras.vad {
         Some(spec) => {

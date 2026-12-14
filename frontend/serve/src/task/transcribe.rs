@@ -24,6 +24,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let extras = tessera_realtime::Extras {
         manifest: load.given("--manifest"),
+        max_batch: None,
         vad: load.given("--vad"),
         diarizer: load.given("--diarizer"),
         diarizer_manifest: load.given("--diarizer-manifest"),

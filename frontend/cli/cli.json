@@ -218,6 +218,14 @@
           "takes": true
         },
         {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
           "flag": "--vad",
           "takes": true
         },
@@ -235,6 +243,10 @@
         },
         {
           "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
           "takes": true
         },
         {
@@ -612,6 +624,14 @@
           "takes": true
         },
         {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
           "flag": "--vad",
           "takes": true
         },
@@ -629,6 +649,10 @@
         },
         {
           "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
           "takes": true
         },
         {
@@ -1070,6 +1094,14 @@
           "takes": true
         },
         {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
           "flag": "--vad",
           "takes": true
         },
@@ -1087,6 +1119,10 @@
         },
         {
           "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
           "takes": true
         },
         {
@@ -1486,6 +1522,14 @@
           "takes": true
         },
         {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
           "flag": "--vad",
           "takes": true
         },
@@ -1503,6 +1547,10 @@
         },
         {
           "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
           "takes": true
         },
         {
@@ -1932,6 +1980,14 @@
           "takes": true
         },
         {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
           "flag": "--vad",
           "takes": true
         },
@@ -1949,6 +2005,10 @@
         },
         {
           "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
           "takes": true
         },
         {
