@@ -10,7 +10,7 @@ use crate::worker::{Words, Worker};
 use record::{Encoded, refused};
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
-use tessera_bundle::family::clef_head::{self, Lexicon};
+use tessera_bundle::family::clef_head::{self, Lexicon, pack_spans};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Model, PleStore, Recipe, Row, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
@@ -46,15 +46,6 @@ pub struct Clef {
     head: Model,
     lexicon: Lexicon,
     limits: Limits,
-}
-
-/// `spans` as rows that each hold their span's mean.
-fn pools(spans: &[(usize, usize)], rows: usize) -> Tensor {
-    let mut out = vec![0.0f32; spans.len() * rows];
-    for (row, &(from, to)) in out.chunks_mut(rows).zip(spans) {
-        row[from..to].fill(1.0 / (to - from) as f32);
-    }
-    Tensor::f32(vec![spans.len(), rows], out)
 }
 
 impl Clef {
@@ -138,6 +129,7 @@ impl Clef {
         let width = rows.floats()?.len() / n;
         let questions: Vec<_> = fields.iter().map(|f| f.question).collect();
         let spans: Vec<_> = fields.iter().flat_map(|f| f.options.clone()).collect();
+        let (span_ids, pool_f, pool_o) = pack_spans(&questions, &spans);
         let mut lexical = Vec::with_capacity(options * width);
         for &(from, to) in &spans {
             lexical.extend(self.lexicon.mean(&ids[from..to])?);
@@ -149,13 +141,12 @@ impl Clef {
         for (o, &f) in owner.iter().enumerate() {
             member[f as usize * options + o] = 0.0;
         }
-        let mut last = vec![0.0f32; n];
-        last[n - 1] = 1.0;
         let inputs = [
             rows,
-            pools(&questions, n),
-            pools(&spans, n),
-            Tensor::f32(vec![1, n], last),
+            span_ids,
+            Tensor::u32(vec![1], vec![(n - 1) as u32]),
+            pool_f,
+            pool_o,
             Tensor::f32(vec![options, width], lexical),
             Tensor::u32(vec![options], owner),
             Tensor::u32(vec![fields.len()], fields.iter().map(|f| f.kind).collect()),

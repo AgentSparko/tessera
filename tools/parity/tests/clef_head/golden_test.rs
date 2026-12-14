@@ -115,7 +115,7 @@ fn write(dir: &std::path::Path) {
     std::fs::write(dir.join("joint_head_config.json"), CONFIG).unwrap();
 }
 
-/// The eight graph inputs of the reference record.
+/// The nine graph inputs of the reference record.
 fn inputs() -> Vec<Tensor> {
     let hidden: Vec<f32> = (0..ROWS * H)
         .map(|i| ((i * 5) % 17) as f32 * 0.1 - 0.8)
@@ -123,19 +123,31 @@ fn inputs() -> Vec<Tensor> {
     let table: Vec<f32> = (0..VOCAB * H)
         .map(|i| ((i * 3) % 13) as f32 * 0.1 - 0.6)
         .collect();
+    let mut span_ids: Vec<u32> = Vec::new();
+    for (span, spans) in FIELDS {
+        for r in span.0..span.1 {
+            span_ids.push(r as u32);
+        }
+        for &(a, b) in spans {
+            for r in a..b {
+                span_ids.push(r as u32);
+            }
+        }
+    }
+    span_ids.sort_unstable();
+    span_ids.dedup();
+    let n_spans = span_ids.len();
     let (mut pool_f, mut pool_o, mut lexical) = (Vec::new(), Vec::new(), Vec::new());
     let (mut owner, mut kinds, mut member) = (Vec::new(), Vec::new(), Vec::new());
     let options = FIELDS.iter().map(|f| f.1.len()).sum::<usize>();
     let mean = |(a, b): (usize, usize)| -> Vec<f32> {
-        (0..ROWS)
-            .map(|r| {
-                if (a..b).contains(&r) {
-                    1.0 / (b - a) as f32
-                } else {
-                    0.0
-                }
-            })
-            .collect()
+        let mut row = vec![0.0f32; n_spans];
+        let w = 1.0 / (b - a) as f32;
+        for r in a..b {
+            let col = span_ids.binary_search(&(r as u32)).unwrap();
+            row[col] = w;
+        }
+        row
     };
     for (field, (span, spans)) in FIELDS.iter().enumerate() {
         pool_f.extend(mean(*span));
@@ -153,14 +165,14 @@ fn inputs() -> Vec<Tensor> {
         }
         member.extend(row);
     }
-    let mut last = vec![0.0; ROWS];
-    last[ROWS - 1] = 1.0;
+    let last_id = vec![(ROWS - 1) as u32];
     let (fields, n) = (FIELDS.len(), options);
     vec![
         Tensor::f32(vec![ROWS, H], hidden),
-        Tensor::f32(vec![fields, ROWS], pool_f),
-        Tensor::f32(vec![n, ROWS], pool_o),
-        Tensor::f32(vec![1, ROWS], last),
+        Tensor::u32(vec![n_spans], span_ids),
+        Tensor::u32(vec![1], last_id),
+        Tensor::f32(vec![fields, n_spans], pool_f),
+        Tensor::f32(vec![n, n_spans], pool_o),
         Tensor::f32(vec![n, H], lexical),
         Tensor::u32(vec![n], owner),
         Tensor::u32(vec![fields], kinds),

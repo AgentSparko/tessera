@@ -12,8 +12,11 @@ use tessera_trace::{
 const FIELDS: DimName = DimName::named("Fields");
 /// Allowed options over all fields of one record.
 const OPTIONS: DimName = DimName::named("Options");
+/// Unique backbone rows pooled into spans.
+const SPANS: DimName = DimName::named("Spans");
 const WIDTH: DimName = DimName::named("Width");
 const QKV: DimName = DimName::named("Qkv");
+const KV: DimName = DimName::named("Kv");
 const ROUTING: DimName = DimName::named("Routing");
 const TYPES: DimName = DimName::named("Types");
 const FEATURES: DimName = DimName::named("Features");
@@ -82,11 +85,13 @@ impl Config {
         vec![
             Dim::fixed(Seqs, 1),
             Dim::bounded(Rows, self.max_rows),
+            Dim::bounded(SPANS, self.max_rows),
             Dim::bounded(FIELDS, self.max_fields),
             Dim::bounded(OPTIONS, self.max_options),
             Dim::fixed(Hidden, self.hidden),
             Dim::fixed(WIDTH, self.width),
             Dim::fixed(QKV, self.width * 3),
+            Dim::fixed(KV, self.width * 2),
             Dim::fixed(Heads, self.heads),
             Dim::fixed(HeadDim, self.width / self.heads),
             Dim::fixed(Ffn, self.ffn),
@@ -108,13 +113,30 @@ struct Ln {
     bias: Vector,
 }
 
-/// Multi-head attention with fused input projection.
+/// Multi-head self-attention with fused QKV projection.
 #[derive(Weights)]
 struct Attn {
     #[shape(WIDTH, QKV)]
     qkv: Linear,
     #[shape(QKV)]
     qkv_bias: Vector,
+    #[shape(WIDTH, WIDTH)]
+    out: Linear,
+    #[shape(WIDTH)]
+    out_bias: Vector,
+}
+
+/// Multi-head cross-attention with split Q and KV projections.
+#[derive(Weights)]
+struct CrossAttn {
+    #[shape(WIDTH, WIDTH)]
+    q: Linear,
+    #[shape(WIDTH)]
+    q_bias: Vector,
+    #[shape(WIDTH, KV)]
+    kv: Linear,
+    #[shape(KV)]
+    kv_bias: Vector,
     #[shape(WIDTH, WIDTH)]
     out: Linear,
     #[shape(WIDTH)]
@@ -141,7 +163,7 @@ struct Routing {
     query_norm: Ln,
     #[shape(WIDTH)]
     memory_norm: Ln,
-    attn: Attn,
+    attn: CrossAttn,
     #[shape(WIDTH)]
     ff_norm: Ln,
     ff: Ff,
@@ -155,7 +177,7 @@ struct Layer {
     attn: Attn,
     #[shape(WIDTH)]
     norm2: Ln,
-    cross: Attn,
+    cross: CrossAttn,
     #[shape(WIDTH)]
     norm3: Ln,
     ff: Ff,
@@ -212,26 +234,37 @@ fn heads(x: &Tensor, tokens: DimName) -> Tensor {
     x.reshape(shape.to_vec())
 }
 
-/// Attention of `x` rows over `of` rows, or over itself.
-fn attend(
-    m: &Model,
-    c: &Config,
-    a: &Attn,
-    (x, of): (&Tensor, Option<(&Tensor, DimName)>),
-    rows: DimName,
-) -> Tensor {
-    let proj = |t: &Tensor| t.matmul(&a.qkv).add_vector(&a.qkv_bias);
-    let at = |t: &Tensor, i: u64| t.slice(1, i * c.width, c.width);
-    let q = proj(x);
-    let (kv, kv_rows) = match of {
-        Some((t, rows)) => (proj(t), rows),
-        None => (q.clone(), rows),
-    };
+/// Self-attention of `x` rows over itself.
+fn self_attend(m: &Model, c: &Config, a: &Attn, x: &Tensor, rows: DimName) -> Tensor {
+    let qkv = x.matmul(&a.qkv).add_vector(&a.qkv_bias);
+    let at = |i: u64| qkv.slice(1, i * c.width, c.width);
     let scale = ((c.width / c.heads) as f32).powf(-0.5);
     let (q, k, v) = (
-        heads(&at(&q, 0), rows),
-        heads(&at(&kv, 1), kv_rows),
-        heads(&at(&kv, 2), kv_rows),
+        heads(&at(0), rows),
+        heads(&at(1), rows),
+        heads(&at(2), rows),
+    );
+    let o = m.attend(Mask::Bidirectional, scale, [&q, &k, &v], None);
+    let flat = o.reshape(vec![rows.into(), WIDTH.into()]);
+    flat.matmul(&a.out).add_vector(&a.out_bias)
+}
+
+/// Cross-attention of `x` rows over `mem` rows.
+fn cross_attend(
+    m: &Model,
+    c: &Config,
+    a: &CrossAttn,
+    x: &Tensor,
+    mem: &Tensor,
+    rows: DimName,
+) -> Tensor {
+    let q_proj = x.matmul(&a.q).add_vector(&a.q_bias);
+    let kv = mem.matmul(&a.kv).add_vector(&a.kv_bias);
+    let scale = ((c.width / c.heads) as f32).powf(-0.5);
+    let (q, k, v) = (
+        heads(&q_proj, rows),
+        heads(&kv.slice(1, 0, c.width), Rows),
+        heads(&kv.slice(1, c.width, c.width), Rows),
     );
     let o = m.attend(Mask::Bidirectional, scale, [&q, &k, &v], None);
     let flat = o.reshape(vec![rows.into(), WIDTH.into()]);
@@ -269,12 +302,14 @@ pub fn program(c: &Config) -> Graph {
     let ports = [
         // Backbone rows.
         port(Role::Tokens, [Rows, Hidden], DType::F32),
-        // Mean over each field's span.
-        port(Role::Tokens, [FIELDS, Rows], DType::F32),
-        // Mean over each option's span.
-        port(Role::Tokens, [OPTIONS, Rows], DType::F32),
-        // One-hot of the last row.
-        port(Role::Tokens, [ONE, Rows], DType::F32),
+        // Unique row indices used by question or option spans.
+        port(Role::Tokens, [SPANS], DType::U32),
+        // Last backbone row index.
+        port(Role::Tokens, [ONE], DType::U32),
+        // Mean over each field's span within `span_ids`.
+        port(Role::Tokens, [FIELDS, SPANS], DType::F32),
+        // Mean over each option's span within `span_ids`.
+        port(Role::Tokens, [OPTIONS, SPANS], DType::F32),
         // Mean output embedding of each option.
         port(Role::Tokens, [OPTIONS, Hidden], DType::F32),
         // Each option's field.
@@ -285,13 +320,23 @@ pub fn program(c: &Config) -> Graph {
         port(Role::Tokens, [FIELDS, OPTIONS], DType::F32),
     ];
     let ins = m.entry_many(EntryKind::Forward, &ports);
-    let [rows, pool_f, pool_o, pool_g, lexical, owner, kinds, member]: [&Tensor; 8] =
-        std::array::from_fn(|i| &ins[i]);
+    let [
+        rows,
+        span_ids,
+        last_id,
+        pool_f,
+        pool_o,
+        lexical,
+        owner,
+        kinds,
+        member,
+    ]: [&Tensor; 9] = std::array::from_fn(|i| &ins[i]);
     let seen = norm(rows, &w.hidden_norm);
     let memory = seen.matmul(&w.memory);
-    let flipped = seen.permute(&[1, 0]);
-    let pooled = |pool: &Tensor| pool.matmul_rows(&flipped);
-    let (asked, spans, last) = (pooled(pool_f), pooled(pool_o), pooled(pool_g));
+    let span_rows = seen.gather(span_ids).permute(&[1, 0]);
+    let asked = pool_f.matmul_rows(&span_rows);
+    let spans = pool_o.matmul_rows(&span_rows);
+    let last = seen.gather(last_id);
     let mut options = spans
         .matmul(&w.option_context)
         .add(&lexical.matmul(&w.option_lexical))
@@ -299,7 +344,7 @@ pub fn program(c: &Config) -> Graph {
     for l in &w.routing {
         let q = norm(&options, &l.query_norm);
         let mem = norm(&memory, &l.memory_norm);
-        let read = attend(&m, c, &l.attn, (&q, Some((&mem, Rows))), OPTIONS);
+        let read = cross_attend(&m, c, &l.attn, &q, &mem, OPTIONS);
         options = options.add(&read);
         options = options.add(&feed(&l.ff, &norm(&options, &l.ff_norm)));
     }
@@ -316,15 +361,9 @@ pub fn program(c: &Config) -> Graph {
         .add(&m.embed(kinds, &w.kinds));
     for l in &w.layers {
         let n = norm(&x, &l.norm1);
-        x = x.add(&attend(&m, c, &l.attn, (&n, None), FIELDS));
+        x = x.add(&self_attend(&m, c, &l.attn, &n, FIELDS));
         let n = norm(&x, &l.norm2);
-        x = x.add(&attend(
-            &m,
-            c,
-            &l.cross,
-            (&n, Some((&memory, Rows))),
-            FIELDS,
-        ));
+        x = x.add(&cross_attend(&m, c, &l.cross, &n, &memory, FIELDS));
         x = x.add(&feed(&l.ff, &norm(&x, &l.norm3)));
     }
     let field = norm(&x, &w.field_norm).gather(owner);
