@@ -4,7 +4,7 @@ use super::{
     TranscribeError, Transcription, decode_pcm, file_ext, multipart_parts, transcribe_audio,
     trim_field,
 };
-use crate::api::{Diarization, DiarizeRequest, Model, Refused, WordTimestamp};
+use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
 
 /// Parsed audio transcription or diarization request fields.
@@ -21,6 +21,14 @@ pub struct AudioForm {
     pub temperature: f32,
     pub timestamps: bool,
     pub diarize: bool,
+}
+
+impl AudioForm {
+    /// The file as 16 kHz mono PCM, and its duration.
+    pub(super) fn pcm(&self) -> Result<(Vec<f32>, f64), TranscribeError> {
+        let decoded = decode_pcm(&self.file, self.ext.as_deref());
+        decoded.map_err(|e| TranscribeError::bad(e.to_string(), "file"))
+    }
 }
 
 /// Controls whether transcription runs speaker diarization.
@@ -62,6 +70,13 @@ impl AudioBody {
             content_type,
             bytes,
         }
+    }
+
+    /// `value` as a JSON body.
+    fn encode(value: &impl Serialize) -> Result<Self, TranscribeError> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))?;
+        Ok(Self::json(bytes))
     }
 }
 
@@ -131,42 +146,32 @@ fn validate_form(form: &AudioForm) -> Result<(), TranscribeError> {
 /// Parses an audio transcription or diarization multipart form body.
 pub(crate) fn parse_form(content_type: &str, body: &[u8]) -> Result<AudioForm, TranscribeError> {
     let parts = multipart_parts(content_type, body).map_err(|e| TranscribeError::bad(e, "file"))?;
-    let mut file = None;
-    let mut filename = None;
-    let mut ext = None;
-    let mut language = None;
-    let mut prompt = None;
-    let mut min_speakers = None;
-    let mut max_speakers = None;
-    let mut response_format = None;
-    let mut temperature = 0.0f32;
-    let mut timestamps = false;
-    let mut diarize = false;
+    let (mut file, mut form) = (None, AudioForm::default());
     let refuse = |field: &'static str| {
         let why = format!("{field} is not supported");
         Err(TranscribeError::bad(why, field))
     };
     for part in parts {
         if part.name == "file" {
-            filename = part.filename.map(str::to_string);
-            ext = file_ext(part.filename);
+            form.filename = part.filename.map(str::to_string);
+            form.ext = file_ext(part.filename);
             file = Some(part.data.to_vec());
             continue;
         }
-        let value = trim_field(part.data);
-        match (part.name, value) {
-            ("language", v) => language = v.or(language),
-            ("prompt", v) => prompt = v.or(prompt),
-            ("min_speakers", Some(s)) => min_speakers = Some(parse_speakers(&s, "min_speakers")?),
-            ("max_speakers", Some(s)) => max_speakers = Some(parse_speakers(&s, "max_speakers")?),
-            ("response_format", v) => response_format = v.or(response_format),
-            ("temperature", Some(s)) => temperature = parse_temp(&s)?,
-            ("timestamps", Some(s)) => timestamps = parse_bool(&s, "timestamps")?,
-            ("diarize", Some(s)) => diarize = parse_bool(&s, "diarize")?,
+        let f = &mut form;
+        match (part.name, trim_field(part.data)) {
+            ("language", v) => f.language = v.or(f.language.take()),
+            ("prompt", v) => f.prompt = v.or(f.prompt.take()),
+            ("min_speakers", Some(s)) => f.min_speakers = Some(parse_speakers(&s, "min_speakers")?),
+            ("max_speakers", Some(s)) => f.max_speakers = Some(parse_speakers(&s, "max_speakers")?),
+            ("response_format", v) => f.response_format = v.or(f.response_format.take()),
+            ("temperature", Some(s)) => f.temperature = parse_temp(&s)?,
+            ("timestamps", Some(s)) => f.timestamps = parse_bool(&s, "timestamps")?,
+            ("diarize", Some(s)) => f.diarize = parse_bool(&s, "diarize")?,
             ("timestamp_granularities[]" | "timestamp_granularities", Some(s))
                 if s.eq_ignore_ascii_case("word") =>
             {
-                timestamps = true
+                f.timestamps = true
             }
             ("known_speaker_names[]" | "known_speaker_names", Some(_)) => {
                 return refuse("known_speaker_names");
@@ -177,19 +182,7 @@ pub(crate) fn parse_form(content_type: &str, body: &[u8]) -> Result<AudioForm, T
             _ => {}
         }
     }
-    let form = AudioForm {
-        file: file.ok_or_else(|| TranscribeError::bad("missing audio file field", "file"))?,
-        filename,
-        ext,
-        language,
-        prompt,
-        min_speakers,
-        max_speakers,
-        response_format,
-        temperature,
-        timestamps,
-        diarize,
-    };
+    form.file = file.ok_or_else(|| TranscribeError::bad("missing audio file field", "file"))?;
     validate_form(&form)?;
     Ok(form)
 }
@@ -206,8 +199,7 @@ pub(crate) fn diarize_audio(
         .ok_or_else(|| TranscribeError::err(404, "the model does not diarize audio"))?;
     check_format(format)?;
     validate_form(form)?;
-    let (pcm_16k, duration) = decode_pcm(&form.file, form.ext.as_deref())
-        .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
+    let (pcm_16k, duration) = form.pcm()?;
     let req = DiarizeRequest {
         pcm_16k,
         duration,
@@ -219,12 +211,7 @@ pub(crate) fn diarize_audio(
         temperature: form.temperature,
         timestamps: form.timestamps,
     };
-    diarizer
-        .diarize(&req)
-        .map_err(|e| match e.downcast_ref::<Refused>() {
-            Some(r) => TranscribeError::bad(r.0.clone(), r.1),
-            None => TranscribeError::err(500, e.to_string()),
-        })
+    diarizer.diarize(&req).map_err(TranscribeError::model)
 }
 
 /// Decodes, diarizes, and formats an audio request.
@@ -346,7 +333,7 @@ fn format_rttm(out: &Diarization, filename: Option<&str>) -> String {
     lines.join("\n")
 }
 
-fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
+fn format_openai(out: &Diarization) -> Result<AudioBody, TranscribeError> {
     let text = match out.text.as_deref() {
         Some(t) => t.to_string(),
         None => {
@@ -385,8 +372,7 @@ fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
         segments,
         words: (!all_words.is_empty()).then_some(all_words),
     };
-    serde_json::to_vec(&body)
-        .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))
+    AudioBody::encode(&body)
 }
 
 /// Formats a plain transcription result into a response body.
@@ -423,22 +409,13 @@ pub fn format_diarize(
     filename: Option<&str>,
 ) -> Result<AudioBody, TranscribeError> {
     match format {
-        "json" => {
-            let bytes = serde_json::to_vec(out)
-                .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))?;
-            Ok(AudioBody::json(bytes))
-        }
-        "verbose_json" => {
-            let body = Verbose {
-                task: "diarize",
-                model,
-                result: out,
-            };
-            let bytes = serde_json::to_vec(&body)
-                .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))?;
-            Ok(AudioBody::json(bytes))
-        }
-        "diarized_json" => Ok(AudioBody::json(format_openai(out)?)),
+        "json" => AudioBody::encode(out),
+        "verbose_json" => AudioBody::encode(&Verbose {
+            task: "diarize",
+            model,
+            result: out,
+        }),
+        "diarized_json" => format_openai(out),
         "text" => Ok(AudioBody::text(format_text(out).into_bytes())),
         "rttm" => Ok(AudioBody::text(format_rttm(out, filename).into_bytes())),
         other => Err(unsupported(other)),

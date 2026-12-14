@@ -382,6 +382,14 @@ impl TranscribeError {
             field: None,
         }
     }
+
+    /// A model failure: refusals are 400, the rest 500.
+    pub(crate) fn model(e: Error) -> Self {
+        match e.downcast_ref::<crate::api::Refused>() {
+            Some(r) => Self::bad(r.0.clone(), r.1),
+            None => Self::err(500, e.to_string()),
+        }
+    }
 }
 
 /// Decodes, chunks, and transcribes an audio upload.
@@ -396,20 +404,14 @@ pub(crate) fn transcribe_audio(
             .and_then(|g| g.audio_model())
             .is_none()
     {
-        let (pcm, duration) = decode_pcm(&form.file, form.ext.as_deref())
-            .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
+        let (pcm, duration) = form.pcm()?;
         let cfg = crate::api::StreamAsrConfig {
             language: form.language.clone(),
             prompt: form.prompt.clone(),
             lookahead: None,
         };
-        let (text, words) = asr.transcribe_words(&pcm, &cfg).map_err(|e| {
-            if let Some(r) = e.downcast_ref::<crate::api::Refused>() {
-                TranscribeError::bad(r.0.clone(), r.1)
-            } else {
-                TranscribeError::err(500, e.to_string())
-            }
-        })?;
+        let words = asr.transcribe_words(&pcm, &cfg);
+        let (text, words) = words.map_err(TranscribeError::model)?;
         return Ok(Transcription {
             text,
             language: form.language.clone(),
@@ -430,8 +432,7 @@ pub(crate) fn transcribe_audio(
         })?),
         None => None,
     };
-    let (pcm, duration) = decode_pcm(&form.file, form.ext.as_deref())
-        .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
+    let (pcm, duration) = form.pcm()?;
     let prompt_str = codec.prompt(form.prompt.as_deref(), forced_lang);
     let prompt_ids = model
         .tokens

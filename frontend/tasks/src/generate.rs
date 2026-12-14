@@ -205,14 +205,9 @@ pub struct Queued {
 }
 
 impl Queued {
-    fn send(&self, job: Job) -> Result<(), Error> {
+    fn line(&self) -> Result<live::Line, Error> {
         let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?;
-        jobs.send(job).map_err(|_| "the engine stopped")?;
-        drop(jobs);
-        if let Some(sent) = &self.sent {
-            sent();
-        }
-        Ok(())
+        Ok(live::Line::new(jobs.clone(), self.sent.clone()))
     }
 }
 
@@ -298,7 +293,8 @@ impl Generator for Queued {
         let watch = self.watch(&prompt, &visual, &params)?;
         let request = self.generate.request(prompt, &[], visual, &params, 0)?;
         let answer = Answer::new(self.generate.clone(), params, sink, watch);
-        self.send(Job::new(request, answer.into_sink()))
+        let job = Job::new(request, answer.into_sink());
+        self.line()?.send(job)
     }
 
     fn speech_priority(&self) -> Option<Box<dyn Send>> {
@@ -313,12 +309,8 @@ impl Generator for Queued {
         if self.live.is_none() {
             return Ok(None);
         }
-        let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?.clone();
-        let line = live::Line::new(jobs, self.sent.clone());
-        Ok(Some(Box::new(live::Live::open(
-            line,
-            self.generate.clone(),
-        )?)))
+        let seq = live::Live::open(self.line()?, self.generate.clone())?;
+        Ok(Some(Box::new(seq)))
     }
 }
 
@@ -470,7 +462,7 @@ impl Queued {
             inside: params.starts_thinking,
         };
         let phase_state = phase.start();
-        let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?;
+        let line = self.line()?;
         Ok(Some(Box::new(Watch {
             guard: LoopGuard::new(spec, phrase, ids),
             prompt: prompt.to_vec(),
@@ -481,8 +473,7 @@ impl Queued {
             phase_state,
             closed: false,
             limit,
-            queue: jobs.clone(),
-            sent: self.sent.clone(),
+            line,
             cut: false,
         })))
     }
@@ -521,8 +512,7 @@ struct Watch {
     closed: bool,
     /// The request's thinking budget, over the whole answer.
     limit: Option<ThinkLimit>,
-    queue: mpsc::Sender<Job>,
-    sent: Option<Arc<dyn Fn() + Send + Sync>>,
+    line: live::Line,
     /// The run ended to resume after the guard's tokens.
     cut: bool,
 }
@@ -658,7 +648,7 @@ impl Answer {
         let request = self
             .generate
             .request(prompt, &w.reply, visual, &w.params, self.tokens);
-        let (queue, sent) = (w.queue.clone(), w.sent.clone());
+        let line = w.line.clone();
         self.watch = (!w.guard.spent()).then_some(w);
         let request = match request {
             Ok(request) => request,
@@ -668,11 +658,8 @@ impl Answer {
                 return;
             }
         };
-        if queue.send(Job::new(request, self.into_sink())).is_ok()
-            && let Some(sent) = sent
-        {
-            sent();
-        }
+        // The engine already stopped when the send fails.
+        let _ = line.send(Job::new(request, self.into_sink()));
     }
 
     fn event(&mut self, event: Event) -> bool {
@@ -859,7 +846,8 @@ impl Score for Queued {
             ..Request::default()
         };
         let (sink, taken) = mpsc::channel();
-        self.send(Job::new(request, Box::new(move |e| sink.send(e).is_ok())))?;
+        let job = Job::new(request, Box::new(move |e| sink.send(e).is_ok()));
+        self.line()?.send(job)?;
         for event in taken {
             match event {
                 Event::Scores(scores) => return Ok(scores),

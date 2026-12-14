@@ -7,6 +7,7 @@ use std::sync::{Arc, mpsc};
 use tessera_engine::{Batch, LiveId, LiveMark};
 
 /// The engine thread's queue, and its wakeup.
+#[derive(Clone)]
 pub(super) struct Line {
     jobs: mpsc::Sender<Job>,
     sent: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -17,7 +18,7 @@ impl Line {
         Self { jobs, sent }
     }
 
-    fn send(&self, job: Job) -> Result<(), Error> {
+    pub(super) fn send(&self, job: Job) -> Result<(), Error> {
         self.jobs.send(job).map_err(|_| "the engine stopped")?;
         if let Some(sent) = &self.sent {
             sent();
