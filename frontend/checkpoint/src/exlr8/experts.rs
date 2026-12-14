@@ -634,6 +634,16 @@ pub(crate) fn packed(
     let head = if tensor { "shared." } else { "" };
     let name = coded(View::plain(codes), &format!("{head}trellis.{p}"))?.0;
     let matrix = (hidden * ffn * k4 as usize / 32) as u64;
+    let (have, want) = (
+        codes.byte_len(&name)?,
+        matrix * if tensor { 1 } else { s.experts as u64 },
+    );
+    if have != want {
+        let tag = width_tag(k4);
+        return Err(Error::Format(format!(
+            "{name}: {have} bytes, but {want} at natural {tag} width"
+        )));
+    }
     let inner = if p == "down" { 2 } else { 1 };
     let alloc = |ffn_out: usize, body: usize| match p {
         "down" => trellis::alloc_packed(ffn_out, hidden, trellis::INPUT_SIDE, body),

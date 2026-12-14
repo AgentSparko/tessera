@@ -549,6 +549,11 @@ fn half_width_book(book: &str) {
     assert_eq!(form_name(&r2, &gate), form("k2p5"));
     let w25 = trellis::packed(128, 128, 1, &r2p5);
     assert_eq!(r2.packed(&gate, None).unwrap(), w25);
+    // Codes padded to whole bits fail instead of decoding wrong.
+    write_codes("k2p5", "", &ramp(2 * 128 * 128 * 8 / 16, 13));
+    let padded = Release::open(&dir).manifest("k2p5").unwrap();
+    let err = padded.packed(&gate, None).unwrap_err();
+    assert!(err.to_string().contains("natural k2p5 width"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
