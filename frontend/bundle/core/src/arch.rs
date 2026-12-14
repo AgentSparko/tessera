@@ -79,6 +79,8 @@ pub struct Arch {
     pub forward: Option<Build>,
     /// The whole-prompt graph giving each row's last hidden state.
     pub hidden: Option<Build>,
+    /// The ragged step graph giving each row's last hidden state.
+    pub hidden_step: Option<Build>,
     pub part: Option<fn(&Arch, &Cut) -> Result<Part>>,
     pub embed: Option<Embeds>,
     pub ple: Option<Table>,
@@ -95,6 +97,7 @@ impl Arch {
         step: None,
         forward: None,
         hidden: None,
+        hidden_step: None,
         part: None,
         embed: None,
         ple: None,
@@ -230,6 +233,34 @@ pub fn unknown(what: &str) -> String {
         "{what} is not a model this engine traces. Known: {}",
         known()
     )
+}
+
+/// Loads `dir`'s whole-prompt or ragged-step hidden-state graph.
+pub(crate) fn open_hidden(
+    dir: &Path,
+    sizes: [u64; 2],
+    overrides: &Overrides,
+    manifest: Option<&str>,
+    step: bool,
+) -> Result<Option<crate::Hidden>> {
+    let (json, arch) = read(dir, overrides)?;
+    let Some(build) = (if step { arch.hidden_step } else { arch.hidden }) else {
+        return Ok(None);
+    };
+    let mut ov = overrides.clone();
+    if !step {
+        ov.device_embed();
+    }
+    let mut ask = Ask::plain(dir, sizes, &ov, &json);
+    ask.manifest = manifest;
+    let (graph, weights, pins) = build(arch, &ask)?;
+    let ple = arch.ple.map(|p| p(&ask, &weights)).transpose()?.flatten();
+    Ok(Some(crate::Hidden {
+        graph,
+        weights,
+        pins,
+        ple,
+    }))
 }
 
 /// The architecture registered as `name`.

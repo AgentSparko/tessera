@@ -8,7 +8,7 @@ use tessera_chat_kimi as _;
 
 pub use tessera_bundle_core::{
     Bundle, ChatConfig, DecoderAudio, DecoderVision, LoadedAudio, LoraSpec, OverlayConfig,
-    Overrides, Pager, Weights, apply_overlays, architectures, each, forward, hidden, load,
+    Overrides, Pager, Weights, apply_overlays, architectures, each, forward, hidden_step, load,
     load_audio, load_module, load_named, load_tapped, load_vision, overlays_touch_embed, parts,
     prepare_bundle, pull, repack_head,
 };

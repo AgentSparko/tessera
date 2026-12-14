@@ -20,8 +20,8 @@ use tessera_checkpoint::{Error as CpError, Offer, OfferOverlay, Slice, Stored};
 use tessera_engine::Filed;
 use tessera_engine::PleConfig;
 use tessera_engine::qwen4_exp::{
-    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, hidden_program, program,
-    stepper, stepper_host_embed,
+    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, hidden_program,
+    hidden_stepper, hidden_stepper_host, program, stepper, stepper_host_embed,
 };
 use tessera_engine::qwen35::Mixing;
 
@@ -117,12 +117,13 @@ enum Out {
     Logits,
     Step,
     Hidden,
+    HiddenStep,
 }
 
 fn build(ask: &Ask, out: Out) -> Result<Built> {
-    let is_step = out == Out::Step;
+    let is_step = matches!(out, Out::Step | Out::HiddenStep);
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    cfg.multimodal = is_step && tessera_bundle_core::family::vision(ask)?.is_some();
+    cfg.multimodal = out == Out::Step && tessera_bundle_core::family::vision(ask)?.is_some();
     let base_offer = SplitQkvOffer::wrap(
         tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?,
         &cfg,
@@ -143,6 +144,20 @@ fn build(ask: &Ask, out: Out) -> Result<Built> {
             hidden_program::<Moe>,
             hidden_program::<RotatedMoe>,
             hidden_program::<RotatedMoe>,
+        ],
+        (Out::HiddenStep, true, false) => [hidden_stepper::<DenseMlp>; 4],
+        (Out::HiddenStep, true, true) => [hidden_stepper_host::<DenseMlp>; 4],
+        (Out::HiddenStep, false, false) => [
+            hidden_stepper::<Moe>,
+            hidden_stepper::<Moe>,
+            hidden_stepper::<RotatedMoe>,
+            hidden_stepper::<RotatedMoe>,
+        ],
+        (Out::HiddenStep, false, true) => [
+            hidden_stepper_host::<Moe>,
+            hidden_stepper_host::<Moe>,
+            hidden_stepper_host::<RotatedMoe>,
+            hidden_stepper_host::<RotatedMoe>,
         ],
         (_, true, false) => [
             program::<DenseMlp>,
@@ -182,6 +197,10 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 
 fn hidden(_: &Arch, ask: &Ask) -> Result<Built> {
     build(ask, Out::Hidden)
+}
+
+fn hidden_step(_: &Arch, ask: &Ask) -> Result<Built> {
+    build(ask, Out::HiddenStep)
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
@@ -231,6 +250,7 @@ tessera_bundle_core::arch!(
     step: step,
     forward: forward,
     hidden: hidden,
+    hidden_step: hidden_step,
     part: part,
     ple: ple,
     vision: tessera_bundle_core::family::vision,

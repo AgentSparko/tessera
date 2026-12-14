@@ -920,22 +920,18 @@ pub struct Hidden {
 
 /// `dir`'s whole-prompt hidden-state graph.
 pub fn hidden(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Hidden, Failure> {
-    let (json, arch) = arch::read(dir, overrides)?;
-    let build = arch
-        .hidden
-        .ok_or_else(|| format!("{} has no hidden-state graph", arch.name))?;
-    // Embeddings stay on the device for this graph.
-    let mut device = overrides.clone();
-    device.device_embed();
-    let ask = arch::Ask::plain(dir, sizes, &device, &json);
-    let (graph, weights, pins) = build(arch, &ask)?;
-    let ple = arch.ple.map(|p| p(&ask, &weights)).transpose()?.flatten();
-    Ok(Hidden {
-        graph,
-        weights,
-        pins,
-        ple,
-    })
+    arch::open_hidden(dir, sizes, overrides, None, false)?
+        .ok_or_else(|| "model has no hidden-state graph".into())
+}
+
+/// `dir`'s ragged hidden-state step graph, when supported.
+pub fn hidden_step(
+    dir: &Path,
+    sizes: [u64; 2],
+    overrides: &Overrides,
+    manifest: Option<&str>,
+) -> Result<Option<Hidden>, Failure> {
+    arch::open_hidden(dir, sizes, overrides, manifest, true)
 }
 
 /// End ids from `generation_config.json` and its recipe table.

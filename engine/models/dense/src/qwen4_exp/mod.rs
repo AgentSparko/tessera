@@ -876,19 +876,30 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
 
 /// Ragged step graph with kept KV and recurrent states.
 pub fn stepper<R: Routed>(c: &Config) -> Graph {
-    stepper_of::<R>(c, false)
+    stepper_of::<R>(c, false, false)
 }
 
 /// Ragged step graph taking token embeddings from host `Role::Ple`.
 pub fn stepper_host_embed<R: Routed>(c: &Config) -> Graph {
-    stepper_of::<R>(c, true)
+    stepper_of::<R>(c, true, false)
 }
 
-fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
+/// Ragged step graph giving each row's last hidden state.
+pub fn hidden_stepper<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, false, true)
+}
+
+/// Ragged hidden-state step graph with host token embeddings.
+pub fn hidden_stepper_host<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, true, true)
+}
+
+fn stepper_of<R: Routed>(c: &Config, host_embed: bool, headless: bool) -> Graph {
     let mut dims = c.dims();
     dims.push(Dim::bounded(Rows, c.stack.max_context));
     let m = Model::new(dims);
-    let w = Qwen4Exp::<R>::declare(&m, c, [!c.stack.taps.is_empty(), host_embed, false]);
+    let taps = !headless && !c.stack.taps.is_empty();
+    let w = Qwen4Exp::<R>::declare(&m, c, [taps, host_embed, headless]);
     let ple_w: Option<DimExpr> = match (c.ple.is_some(), host_embed) {
         (true, false) => Some(PLE_LAYERS * PLE_DIM),
         (true, true) => Some(PLE_LAYERS * PLE_DIM + Hidden),
@@ -955,8 +966,11 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         vis.as_ref(),
         Some(&state),
         &CalibTaps::default(),
-        false,
+        headless,
     );
+    if headless {
+        return m.finish([(Role::Taps, &logits)]);
+    }
     if c.stack.taps.is_empty() {
         return pick(&m, &logits, allowed.as_ref(), taps.as_ref());
     }
