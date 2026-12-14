@@ -1,8 +1,8 @@
 //! Generation through the engine thread's queue.
 
 use crate::api::{
-    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, Params, Refused,
-    Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob, image_slots,
+    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, LiveSequence,
+    Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob, image_slots,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -20,10 +20,17 @@ use tessera_engine::{
 };
 use tessera_tokenize::hf::Hf;
 
+mod live;
+
+/// Work for the engine thread's batch, run between steps.
+pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
+
 /// A queued request, its sink, and its waiting guard.
 pub struct Job {
     pub request: Request,
     pub sink: tessera_engine::Sink,
+    /// A live command. Workers run it, not the request.
+    pub live: Option<Command>,
     _queued: tessera_engine::metrics::QueuedGuard,
 }
 
@@ -33,7 +40,16 @@ impl Job {
         Self {
             request,
             sink,
+            live: None,
             _queued: tessera_engine::metrics::QueuedGuard::enter(),
+        }
+    }
+
+    /// Queues a command for the engine thread's batch.
+    pub fn command(run: Command) -> Self {
+        Self {
+            live: Some(run),
+            ..Self::new(Request::default(), Box::new(|_| false))
         }
     }
 
@@ -183,6 +199,8 @@ pub struct Queued {
     pub jobs: Mutex<mpsc::Sender<Job>>,
     /// Called after each job enters the queue.
     pub sent: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether the worker runs live commands.
+    pub live: bool,
 }
 
 impl Queued {
@@ -278,23 +296,20 @@ impl Generator for Queued {
     ) -> Result<(), Error> {
         let watch = self.watch(&prompt, &visual, &params)?;
         let request = self.generate.request(prompt, &[], visual, &params, 0)?;
-        let answer = Answer {
-            generate: self.generate.clone(),
-            sink,
-            raw: params.raw,
-            spool: Spool::default(),
-            stops: Stops::new(params.stop),
-            tokens: 0,
-            cached: 0,
-            resumed: false,
-            ended: false,
-            spec: SpecStats::default(),
-            pending_lp: None,
-            buffered_lps: VecDeque::new(),
-            max_tokens: params.max_tokens,
-            watch,
-        };
+        let answer = Answer::new(self.generate.clone(), params, sink, watch);
         self.send(Job::new(request, answer.into_sink()))
+    }
+
+    fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
+        if !self.live {
+            return Ok(None);
+        }
+        let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?.clone();
+        let line = live::Line::new(jobs, self.sent.clone());
+        Ok(Some(Box::new(live::Live::open(
+            line,
+            self.generate.clone(),
+        )?)))
     }
 }
 
@@ -585,6 +600,25 @@ struct Answer {
 }
 
 impl Answer {
+    fn new(generate: Arc<Generate>, params: Params, sink: Sink, watch: Option<Box<Watch>>) -> Self {
+        Self {
+            generate,
+            sink,
+            raw: params.raw,
+            spool: Spool::default(),
+            stops: Stops::new(params.stop),
+            tokens: 0,
+            cached: 0,
+            resumed: false,
+            ended: false,
+            spec: SpecStats::default(),
+            pending_lp: None,
+            buffered_lps: VecDeque::new(),
+            max_tokens: params.max_tokens,
+            watch,
+        }
+    }
+
     /// The engine sink for this answer's next run.
     fn into_sink(self) -> tessera_engine::Sink {
         let mut slot = Some(self);

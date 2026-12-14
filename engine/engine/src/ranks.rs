@@ -740,7 +740,8 @@ impl Engine {
         let mut d = d.map_err(Error::Store)?;
         let mut recipe = self.device.recipe();
         recipe.sums = self.sums.clone();
-        d.reseed(crate::recipe_key::recipe_words(&recipe, &self.graph).as_deref());
+        use tessera_engine_hooks::recipe_key::recipe_words;
+        d.reseed(recipe_words(&recipe, &self.graph).as_deref());
         self.disk = Some(d);
         Ok(())
     }

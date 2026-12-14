@@ -40,6 +40,7 @@ pub(crate) struct RealtimeSession {
     turn_samples: usize,
     turn_diar: Vec<DiarFrameChunk>,
     current_speaker: Option<String>,
+    tentative: Option<u32>,
 }
 
 fn dominant_speaker(chunks: &[DiarFrameChunk], range_ms: Option<(f64, f64)>) -> Option<String> {
@@ -131,6 +132,7 @@ impl RealtimeSession {
             turn_samples: 0,
             turn_diar: Vec::new(),
             current_speaker: None,
+            tentative: None,
         })
     }
 
@@ -163,6 +165,12 @@ impl RealtimeSession {
     /// Runs the full WebSocket session loop until close or shutdown.
     pub fn serve(mut self, mut ws: WebSocket) {
         let tx = ws.sender();
+        if let Some(dialog) = &self.dialog {
+            let feedback = self.turns.semantic(dialog.semantic);
+            if dialog.send(Action::Feedback(feedback)).is_err() {
+                return;
+            }
+        }
         let _ = ws.set_read_timeout(Some(Duration::from_millis(250)));
         let eid = self.next_event();
         if self
@@ -225,6 +233,11 @@ impl RealtimeSession {
                 patch,
                 config,
             } => {
+                let explicit = config["audio"]["input"]
+                    .get("turn_detection")
+                    .unwrap_or(&config["turn_detection"])
+                    .get("silence_duration_ms")
+                    .is_some();
                 let config = if self.dialog.is_some() {
                     match Action::update(&config) {
                         Ok(action) => Some(action),
@@ -243,7 +256,7 @@ impl RealtimeSession {
                 } else {
                     None
                 };
-                self.apply_update(patch, config, event_id, tx)
+                self.apply_update(patch, config, event_id, explicit, tx)
             }
             ClientEvent::AppendAudio { event_id, audio } => {
                 self.handle_append(&audio, event_id, tx)
@@ -277,6 +290,7 @@ impl RealtimeSession {
         patch: SessionPatch,
         config: Option<Action>,
         event_id: Option<String>,
+        explicit: bool,
         tx: &WsSender,
     ) -> std::io::Result<()> {
         let mut next_asr = self.state.asr.clone();
@@ -334,6 +348,10 @@ impl RealtimeSession {
             self.state.format = fmt;
         }
         if let Some(vad) = patch.vad {
+            self.tentative = None;
+            if let Some(dialog) = &self.dialog {
+                self.turns.semantic(dialog.semantic && !explicit);
+            }
             self.turns.set_vad(vad);
             self.state.vad = vad;
         }
@@ -385,7 +403,18 @@ impl RealtimeSession {
                     tx,
                     transcript_delta(&eid, &item, &delta.text, spk.as_deref()),
                 )?;
+                self.partial()?;
             }
+        }
+        Ok(())
+    }
+
+    fn partial(&self) -> std::io::Result<()> {
+        if let Some(d) = &self.dialog
+            && d.semantic
+            && !self.turn_text.trim().is_empty()
+        {
+            d.send(Action::Partial(self.turn_text.clone(), self.tentative))?;
         }
         Ok(())
     }
@@ -423,6 +452,11 @@ impl RealtimeSession {
                 VadAction::Audio(chunk) => {
                     self.push_audio(&chunk, &event_id, tx)?;
                 }
+                VadAction::Tentative { epoch } => {
+                    self.tentative = Some(epoch);
+                    self.partial()?;
+                }
+                VadAction::Reopened => self.tentative = None,
                 VadAction::SpeechStopped { audio_end_ms } => {
                     let eid = self.next_event();
                     let item = self.current_item.clone();
@@ -496,6 +530,7 @@ impl RealtimeSession {
             }
         }
         let transcript = std::mem::take(&mut self.turn_text);
+        self.tentative = None;
         self.turn_audio = false;
         self.turn_samples = 0;
         self.turn_diar.clear();
@@ -518,6 +553,7 @@ impl RealtimeSession {
     }
 
     fn handle_clear(&mut self, tx: &WsSender) -> std::io::Result<()> {
+        self.tentative = None;
         self.audio.reset();
         self.turns.reset_all();
         self.turn_text.clear();

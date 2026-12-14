@@ -9,7 +9,7 @@ use tessera_http::{Limits, Request, Response, base64, run};
 use tessera_tasks::{Error, api::*};
 use tessera_testkit::{tcp_bind, tcp_connect};
 
-struct Mock(bool);
+pub(crate) struct Mock(pub bool);
 impl Tokens for Mock {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         Ok(text.bytes().map(u32::from).collect())
@@ -258,10 +258,8 @@ fn realtime_pipeline() {
     assert_eq!(session["turn_detection"]["silence_duration_ms"], 200);
     let up = r#"{"type":"session.update","session":{"input_audio_format":{"type":"audio/pcm","rate":16000},"input_audio_transcription":{"lookahead":6}}}"#;
     let updated = ask(&mut s, up);
-    assert_eq!(
-        updated["session"]["input_audio_transcription"]["lookahead"],
-        6
-    );
+    let asr = &updated["session"]["input_audio_transcription"];
+    assert_eq!(asr["lookahead"], 6);
     let mut pcm = sine(960);
     pcm.extend([0; 6400]);
     append(&mut s, &pcm);
@@ -277,7 +275,6 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     model.generator = Some(Arc::new(Answers(tx)));
     let mut s = start_ws(stub, Some(model));
     let timeout = std::time::Duration::from_secs(5);
-    s.set_read_timeout(Some(timeout)).unwrap();
     assert_eq!(read_json(&mut s)["type"], "session.created");
     let config =
         r#"{"type":"session.update","session":{"instructions":"A","turn_detection":null}}"#;
@@ -296,10 +293,8 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     assert_eq!(first["type"], "response.created");
     let (ids, mut first_sink) = replies.recv_timeout(timeout).unwrap();
     let decoded: String = ids.into_iter().map(|c| c as u8 as char).collect();
-    assert_eq!(
-        decoded,
-        format!("AB{}", done["transcript"].as_str().unwrap())
-    );
+    let transcript = done["transcript"].as_str().unwrap();
+    assert_eq!(decoded, format!("AB{transcript}"));
     send_frame(&mut s, 1, system);
     send_frame(&mut s, 1, create.as_bytes());
     first_sink(Step::Token {
@@ -369,14 +364,10 @@ fn realtime_live_speaker_tags() {
     );
     assert_eq!(read_json(&mut s)["type"], "input_audio_buffer.committed");
     let done = read_json(&mut s);
-    assert_eq!(
-        (
-            &done["speaker"],
-            &done["words"][0]["word"],
-            &done["words"][0]["speaker"]
-        ),
-        (&"SPEAKER_01".into(), &"hello".into(), &"SPEAKER_01".into())
-    );
+    let word = &done["words"][0];
+    assert_eq!(done["speaker"], "SPEAKER_01");
+    assert_eq!(word["word"], "hello");
+    assert_eq!(word["speaker"], done["speaker"]);
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
 

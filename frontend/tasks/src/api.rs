@@ -262,6 +262,11 @@ pub trait Generator: Send + Sync {
         true
     }
 
+    /// Opens a live sequence. `None`: the generator has none.
+    fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
+        Ok(None)
+    }
+
     /// Encodes 16 kHz mono PCM and expands placeholder tokens.
     fn prepare_audio(
         &self,
@@ -285,6 +290,27 @@ pub trait Generator: Send + Sync {
     fn audio_model(&self) -> Option<&'static str> {
         self.audio_codec().map(|c| c.profile().model)
     }
+}
+
+/// Owns a pinned slot until drop.
+pub trait LiveSequence: Send {
+    /// Makes the rows `tokens`. Returns the rows kept.
+    fn set(&mut self, tokens: Vec<u32>) -> Result<usize, Error>;
+
+    /// The chance of each of `ids` as the next token.
+    fn peek(&mut self, ids: Vec<u32>) -> Result<Vec<f32>, Error>;
+
+    /// Replaces the saved rows for `rewind`.
+    fn mark(&mut self) -> Result<(), Error>;
+
+    /// Returns to the mark, first ending any answer.
+    fn rewind(&mut self) -> Result<(), Error>;
+
+    /// Answers from the rows. A sink must not call back.
+    fn generate(&mut self, params: Params, sink: Sink) -> Result<(), Error>;
+
+    /// Ends a running answer at once. The rows stay.
+    fn cancel(&mut self) -> Result<(), Error>;
 }
 
 /// Logits after chosen prompt rows, with no decoding.

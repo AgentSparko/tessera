@@ -1,14 +1,16 @@
 //! Serial conversation history, independent of microphone reads.
 
+use crate::prefill::Prompt;
 use crate::protocol::{ProtoError, error_event};
+use crate::vad;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use tessera_chat::{Message, RenderOptions, ResponseEvent};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Chat, Generator, Model, Params, Step, Tokens};
+use tessera_tasks::api::{Chat, Generator, LiveSequence, Model, Params, Sink, Step, Tokens};
 use tessera_ws::WsSender;
 
 pub(crate) enum Action {
@@ -16,6 +18,8 @@ pub(crate) enum Action {
         instructions: Option<String>,
         tools: Option<Vec<Value>>,
     },
+    Feedback(Arc<AtomicU64>),
+    Partial(String, Option<u32>),
     Item(Message),
     Ask(Option<String>),
     Cancel(Option<String>),
@@ -140,6 +144,7 @@ impl Reply {
 }
 
 pub(crate) struct Dialog {
+    pub semantic: bool,
     inbox: mpsc::Sender<Event>,
     capacity: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
@@ -166,12 +171,16 @@ impl Dialog {
             .clone()
             .ok_or("a conversation needs a generator")?;
         let tokens = model.tokens.clone();
+        let live = generator.open_live()?;
+        let semantic = live.is_some() && chat.marks_data();
         let context = model.info.context;
         Ok(move |tx| {
             let (inbox, rx) = mpsc::channel();
             let closed = Arc::new(AtomicBool::new(false));
             let capacity = Arc::new(AtomicUsize::new(context));
             let worker = Worker {
+                live,
+                feedback: Arc::default(),
                 chat,
                 generator,
                 tokens,
@@ -193,6 +202,7 @@ impl Dialog {
                 .name("realtime-reply".into())
                 .spawn(move || worker.run())?;
             Ok(Self {
+                semantic,
                 inbox,
                 capacity,
                 closed,
@@ -221,6 +231,8 @@ impl Dialog {
 }
 
 struct Worker {
+    live: Option<Box<dyn LiveSequence>>,
+    feedback: Arc<AtomicU64>,
     chat: Arc<dyn Chat>,
     generator: Arc<dyn Generator>,
     tokens: Arc<dyn Tokens>,
@@ -259,6 +271,15 @@ impl Worker {
             };
             self.capacity.fetch_add(1, Ordering::Relaxed);
             match action {
+                Action::Feedback(shared) => self.feedback = shared,
+                Action::Partial(text, epoch) => {
+                    if let Err(e) = self.partial(&text, epoch) {
+                        let err = ProtoError::server(e.to_string(), None);
+                        if self.emit(error_event("", &err)).is_err() {
+                            break;
+                        }
+                    }
+                }
                 Action::Configure {
                     instructions,
                     tools,
@@ -297,6 +318,29 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn partial(&mut self, text: &str, epoch: Option<u32>) -> Result<(), Error> {
+        let Some(live) = &mut self.live else {
+            return Ok(());
+        };
+        let mut prompt = Prompt {
+            chat: self.chat.as_ref(),
+            tokens: self.tokens.as_ref(),
+            history: &mut self.history,
+            instructions: self.instructions.as_deref(),
+            tools: &self.tools,
+            context: self.context,
+        };
+        let Some(epoch) = epoch else {
+            return prompt.stable(live.as_mut(), text);
+        };
+        vad::revert(&self.feedback, epoch);
+        if let Some(p) = prompt.score(live.as_mut(), text)? {
+            vad::decide(&self.feedback, epoch, p);
+            live.rewind()?;
+        }
+        Ok(())
     }
 
     fn answer(&mut self, id: &str, instructions: Option<String>) -> Result<&'static str, Error> {
@@ -350,11 +394,13 @@ impl Worker {
             active: running.clone(),
         };
         let closed = self.closed.clone();
-        self.generator.generate(
-            ids,
-            params,
-            Box::new(move |step| !closed.load(Ordering::Acquire) && reply.push(step)),
-        )?;
+        let sink: Sink = Box::new(move |step| !closed.load(Ordering::Acquire) && reply.push(step));
+        if let Some(live) = &mut self.live {
+            live.set(ids)?;
+            live.generate(params, sink)?;
+        } else {
+            self.generator.generate(ids, params, sink)?;
+        }
         let item = format!("item_{id}");
         let mut text = String::new();
         let mut raw = String::new();
@@ -366,6 +412,9 @@ impl Worker {
                     self.capacity.fetch_add(1, Ordering::Relaxed);
                     if target.as_deref().is_none_or(|s| s == id) {
                         running.store(false, Ordering::Release);
+                        if let Some(live) = &mut self.live {
+                            live.cancel()?;
+                        }
                         break "cancelled";
                     }
                     continue;

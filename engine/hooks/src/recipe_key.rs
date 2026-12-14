@@ -6,7 +6,7 @@ use tessera_lower::form::{ActMode, Load, Pins, Site, Spot};
 use tessera_lower::{Compute, Recipe, Scoped, Wires};
 
 /// Canonical words for `recipe` and resolved sum wires.
-pub(crate) fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
+pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
     let Recipe {
         pins,
         sums,

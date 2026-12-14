@@ -45,6 +45,18 @@ tessera_registry::knob_table! {
     snap_floor_mib, knob 0..=usize::MAX as u64, dynamic;
 }
 
+impl Batch<'_> {
+    /// Uploads one weight into the underlying engine.
+    pub fn load_weight(&mut self, at: u32, w: &crate::Weight) -> Result<(), Error> {
+        self.engine.load_weight(at, w)
+    }
+
+    /// Waits for every rank to be ready before stepping.
+    pub fn ready(&mut self) -> Result<(), Error> {
+        self.engine.ready()
+    }
+}
+
 impl Engine {
     fn target(&self, decoding: usize) -> Target<'_> {
         Target {

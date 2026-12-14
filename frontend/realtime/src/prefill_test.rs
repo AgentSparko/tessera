@@ -1,0 +1,64 @@
+use crate::prefill::Prompt;
+use tessera_chat::Message;
+use tessera_tasks::Error;
+use tessera_tasks::api::{Chat, LiveSequence, Params, Sink};
+
+/// Bytes as tokens. Lines are `role:text`.
+struct Bytes;
+impl Chat for Bytes {
+    fn render(&self, messages: &[Message], _: bool) -> Result<String, Error> {
+        let line = |m: &Message| format!("{}:{}\n", m.role, m.content.as_deref().unwrap_or(""));
+        Ok(messages.iter().map(line).collect())
+    }
+    fn marks_data(&self) -> bool {
+        true
+    }
+}
+
+/// Logs each call. `set` logs its text.
+#[derive(Default)]
+struct Live(Vec<String>, bool);
+impl LiveSequence for Live {
+    fn set(&mut self, ids: Vec<u32>) -> Result<usize, Error> {
+        self.0.push(ids.iter().map(|&i| i as u8 as char).collect());
+        Ok(ids.len())
+    }
+    fn peek(&mut self, ids: Vec<u32>) -> Result<Vec<f32>, Error> {
+        self.0.push(format!("peek {ids:?}"));
+        (!self.1).then(|| vec![0.5]).ok_or("peek failed".into())
+    }
+    fn mark(&mut self) -> Result<(), Error> {
+        self.0.push("mark".into());
+        Ok(())
+    }
+    fn rewind(&mut self) -> Result<(), Error> {
+        self.0.push("rewind".into());
+        Ok(())
+    }
+    fn generate(&mut self, _: Params, _: Sink) -> Result<(), Error> {
+        Err("unused".into())
+    }
+    fn cancel(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn score_marks_stable() {
+    let mut prompt = Prompt {
+        chat: &Bytes,
+        tokens: &crate::realtime_test::Mock(false),
+        history: &mut Vec::new(),
+        instructions: None,
+        tools: &[],
+        context: 1000,
+    };
+    let mut live = Live::default();
+    let mut score = |live: &mut Live| prompt.score(live, " ab cd ");
+    assert_eq!(score(&mut live).unwrap(), Some(0.5));
+    let want = ["user:ab", "mark", "user:ab cd", "peek [10]"];
+    assert_eq!(live.0, want);
+    live.1 = true;
+    assert!(score(&mut live).is_err());
+    assert_eq!(live.0.last().unwrap(), "rewind");
+}

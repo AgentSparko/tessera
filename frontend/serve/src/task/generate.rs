@@ -480,6 +480,11 @@ impl Drop for WakeGuard {
     }
 }
 
+/// Whether this worker keeps live sequences.
+fn serves_live(o: &Options) -> bool {
+    o.task == "live" && o.ranks.alone()
+}
+
 /// Fills the slot, giving the job queue. Jobs tell `waker`.
 pub(super) fn seated(
     load: &Load,
@@ -489,6 +494,7 @@ pub(super) fn seated(
     tune: Option<Arc<dyn Tune>>,
     recall: Option<Arc<dyn Recall>>,
 ) -> Feed<Job> {
+    let live = serves_live(load.options) && matches!(waker, Waker::Seat(_));
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
     let (sent, feed) = match waker {
@@ -517,6 +523,7 @@ pub(super) fn seated(
         generate: generate.clone(),
         jobs: Mutex::new(queue),
         sent,
+        live,
     });
     load.fill(generate.clone(), |m| {
         m.chat = Some(generate);
@@ -669,7 +676,11 @@ fn serve(
             if pager.is_none() && !ready.is_empty() {
                 batch.settle().map_err(|e| e.to_string())?;
             }
-            for job in ready {
+            for mut job in ready {
+                if let Some(run) = job.live.take() {
+                    run(&mut batch);
+                    continue;
+                }
                 let (request, sink) = job.into_parts();
                 batch.submit(request, sink);
             }
@@ -759,7 +770,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
     let recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
-    let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
+    let live = serves_live(o);
+    if live && load.on("--tune") {
+        return Err("--task live cannot combine with --tune".into());
+    }
+    let lazy = !live && Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
     let weights = loaded.weights;
     let mut source = Source {
         o,

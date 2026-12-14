@@ -31,6 +31,7 @@ fn make_queued(file: &[u8], steer: Steer, jobs: mpsc::Sender<crate::generate::Jo
         }),
         jobs: Mutex::new(jobs),
         sent: None,
+        live: false,
     }
 }
 

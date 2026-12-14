@@ -30,7 +30,6 @@ mod probe;
 mod ranks;
 #[cfg(test)]
 mod ranks_test;
-mod recipe_key;
 mod retune;
 #[cfg(test)]
 mod retune_test;
@@ -52,10 +51,10 @@ pub use owned::{
 pub use probe::{Launch, Probe};
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
-pub use schedule::{Batch, Fair, Parked};
+pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use step_graph::{StepInput, StepRunner};
 pub use tessera_engine_hooks::{
-    Error, Event, Model, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
+    Error, Event, LiveMark, Model, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
     ThinkPhase, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};

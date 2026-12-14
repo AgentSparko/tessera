@@ -3,11 +3,16 @@
 mod audio;
 mod dialog;
 mod nemotron;
+mod prefill;
+#[cfg(test)]
+mod prefill_test;
 mod protocol;
 #[cfg(test)]
 mod realtime_test;
 mod session;
 mod vad;
+#[cfg(test)]
+mod vad_test;
 
 pub use nemotron::{Extras, Opened, OpenedDiarize, open, open_diarize};
 

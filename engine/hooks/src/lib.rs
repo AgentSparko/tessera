@@ -15,11 +15,13 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+mod live;
 mod model;
 mod place;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
+pub mod recipe_key;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -38,6 +40,7 @@ pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
+pub use live::{Live, LiveMark};
 pub use model::Model;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
@@ -410,6 +413,8 @@ pub enum Error {
     Guided,
     #[error("a rank message does not decode")]
     Wire,
+    #[error("live sequence: {0}")]
+    Live(&'static str),
 }
 
 /// A token at a position, in a slot's sequence.
