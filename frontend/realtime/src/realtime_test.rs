@@ -377,7 +377,7 @@ fn barge_in(stub: Arc<Mock>) {
     let mut m = model(stub.clone());
     m.chat = Some(stub.clone());
     m.generator = Some(Arc::new(Answers(tx)));
-    m.speech = Some(Arc::new(crate::voice_test::Engine));
+    m.speech = Some(Arc::new(crate::voice_test::Engine::default()));
     let mut s = start_ws(stub, Some(m));
     let timeout = std::time::Duration::from_secs(5);
     assert_eq!(read_json(&mut s)["type"], "session.created");
@@ -434,7 +434,7 @@ fn barge_in(stub: Arc<Mock>) {
         text: "Sure thing, one moment. Then".into(),
     });
     let mut evs = Vec::new();
-    while pcm_bytes(&evs) < 6390 {
+    while pcm_bytes(&evs) < 6380 {
         evs.push(read_json(&mut s));
     }
     let vad = r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":20,"silence_duration_ms":40,"create_response":false}}}}}"#;

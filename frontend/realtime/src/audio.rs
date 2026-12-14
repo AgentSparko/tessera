@@ -168,7 +168,8 @@ pub(crate) struct Resampler {
     in_rate: u32,
     out_rate: u32,
     buf: Vec<f32>,
-    phase: f64,
+    whole: usize,
+    rem: u64,
     started: bool,
 }
 
@@ -178,14 +179,16 @@ impl Resampler {
             in_rate,
             out_rate,
             buf: Vec::new(),
-            phase: 0.0,
+            whole: 0,
+            rem: 0,
             started: false,
         }
     }
 
     pub fn reset(&mut self) {
         self.buf.clear();
-        self.phase = 0.0;
+        self.whole = 0;
+        self.rem = 0;
         self.started = false;
     }
 
@@ -210,31 +213,35 @@ impl Resampler {
             return Vec::new();
         }
         let ratio = f64::from(out_rate) / f64::from(in_rate);
-        let step = f64::from(in_rate) / f64::from(out_rate);
+        let step_num = u64::from(in_rate);
+        let den = u64::from(out_rate);
         let cutoff = ratio.min(1.0) * 0.99;
         let half = (8.0 / cutoff).ceil() as usize;
         if !self.started {
             self.buf.resize(half, 0.0);
-            self.phase = half as f64;
+            self.whole = half;
+            self.rem = 0;
             self.started = true;
         }
         self.buf.extend_from_slice(input);
         let avail = self.buf.len();
         let limit = if drain {
-            avail as f64
+            avail
         } else {
-            avail.saturating_sub(half) as f64
+            avail.saturating_sub(half)
         };
         let mut out = Vec::new();
-        let mut pos = self.phase;
+        let mut whole = self.whole;
+        let mut rem = self.rem;
         let half_f = half as f64;
-        while pos < limit {
-            let center = pos.floor() as usize;
-            let lo = center.saturating_sub(half);
-            let hi = (center + half + 1).min(avail);
+        let den_f = den as f64;
+        while whole < limit {
+            let frac = rem as f64 / den_f;
+            let lo = whole.saturating_sub(half);
+            let hi = (whole + half + 1).min(avail);
             let (mut sum, mut norm) = (0.0f64, 0.0f64);
             for (idx, &sample) in self.buf[lo..hi].iter().enumerate() {
-                let delta = pos - (lo + idx) as f64;
+                let delta = (whole as isize - (lo + idx) as isize) as f64 + frac;
                 let norm_d = delta / half_f;
                 if norm_d.abs() >= 1.0 {
                     continue;
@@ -254,14 +261,17 @@ impl Resampler {
             } else {
                 0.0
             });
-            pos += step;
+            let next = rem + step_num;
+            whole += (next / den) as usize;
+            rem = next % den;
         }
-        let drop_to = (pos.floor() as usize).saturating_sub(half);
+        let drop_to = whole.saturating_sub(half);
         if drop_to > 0 {
             self.buf.drain(..drop_to);
-            pos -= drop_to as f64;
+            whole -= drop_to;
         }
-        self.phase = pos;
+        self.whole = whole;
+        self.rem = rem;
         out
     }
 }

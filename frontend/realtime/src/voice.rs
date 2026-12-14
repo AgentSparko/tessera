@@ -60,10 +60,11 @@ enum Cmd {
     Cancel,
 }
 
-/// Handle to one reply. Dropping it cancels without waiting.
+/// Handle to one reply. Dropping it cancels and joins.
 pub(crate) struct Voice {
     tx: mpsc::Sender<Cmd>,
     stop: Arc<AtomicBool>,
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     finished: bool,
 }
 
@@ -102,12 +103,13 @@ impl Voice {
             pace: Pace::default(),
             ahead: Duration::from_millis(cfg.ahead_ms),
         };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("realtime-voice".into())
             .spawn(move || pipe.run())?;
         Ok(Self {
             tx,
             stop,
+            handle: std::sync::Mutex::new(Some(handle)),
             finished: false,
         })
     }
@@ -138,6 +140,9 @@ impl Voice {
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.tx.send(Cmd::Cancel);
+        if let Some(handle) = self.handle.lock().ok().and_then(|mut g| g.take()) {
+            let _ = handle.join();
+        }
     }
 
     fn send(&self, cmd: Cmd) -> Result<(), Error> {
@@ -229,6 +234,10 @@ impl Pipe {
                 self.submit()?;
             }
             if self.text_done && self.queue.is_empty() && self.flight.is_empty() {
+                let pcm = encode(&self.resampler.drain());
+                if !pcm.is_empty() {
+                    self.audio(self.next.saturating_sub(1), pcm)?;
+                }
                 let tail = mem::take(&mut self.tail);
                 self.deliver(Event::Finished { tail })?;
                 return ControlFlow::Break(());
@@ -327,7 +336,7 @@ impl Pipe {
             }
             SpeechStep::Done { .. } => {
                 self.begin(id)?;
-                if self.queue.is_empty() && self.flight.len() == 1 {
+                if self.text_done && self.queue.is_empty() && self.flight.len() == 1 {
                     let pcm = encode(&self.resampler.drain());
                     self.audio(id, pcm)?;
                 }
