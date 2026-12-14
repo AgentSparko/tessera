@@ -8,3 +8,4 @@ mod kv_norm_scatter;
 mod resid_gate;
 mod rms_gather_mix;
 mod rms_scale_mix;
+mod split_glu;

@@ -45,6 +45,7 @@ fn grid_reaches_rules() {
         "reduce_max",
         "resid_gate",
         "rms_gather_mix",
+        "split_glu",
         "ssm",
         "stacked_fused",
         "tree_causal",
