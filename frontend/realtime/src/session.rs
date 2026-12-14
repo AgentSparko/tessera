@@ -372,8 +372,9 @@ impl RealtimeSession {
                 }
                 if patch.vad.is_some() {
                     self.tentative = None;
-                    self.turns
-                        .semantic(dialog.semantic && !detection.explicit_silence);
+                    if detection.explicit_silence {
+                        self.turns.fix_silence();
+                    }
                 }
             }
             dialog.send(config)?;

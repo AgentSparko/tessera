@@ -179,6 +179,7 @@ pub(crate) struct TurnManager {
     last_voiced: Instant,
     last_voiced_ms: u64,
     semantic: bool,
+    fixed_silence: bool,
     floor: Floor,
     tentative: bool,
     epoch: u32,
@@ -198,6 +199,7 @@ impl TurnManager {
             last_voiced: Instant::now(),
             last_voiced_ms: 0,
             semantic: false,
+            fixed_silence: false,
             floor: Floor::default(),
             tentative: false,
             epoch: 1,
@@ -238,7 +240,15 @@ impl TurnManager {
 
     pub fn set_vad(&mut self, vad: Option<ServerVad>) {
         self.vad = vad;
+        if vad.is_none() {
+            self.fixed_silence = false;
+        }
         self.reset_state();
+    }
+
+    /// Use the requested silence window while tracking quiet speech.
+    pub fn fix_silence(&mut self) {
+        self.fixed_silence = true;
     }
 
     pub fn reset_state(&mut self) {
@@ -326,7 +336,11 @@ impl TurnManager {
                 self.silence_ms = 0;
             } else {
                 self.silence_ms += frame_ms;
-                if semantic && !self.tentative && self.silence_ms >= TENTATIVE_MS {
+                if semantic
+                    && !self.fixed_silence
+                    && !self.tentative
+                    && self.silence_ms >= TENTATIVE_MS
+                {
                     self.tentative = true;
                     self.shared.store(pack(self.epoch, 0), Ordering::Release);
                     actions.push(VadAction::Tentative { epoch: self.epoch });

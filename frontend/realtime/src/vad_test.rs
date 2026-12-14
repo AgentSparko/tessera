@@ -33,6 +33,24 @@ fn silence_after_reopen() {
 }
 
 #[test]
+fn fixed_silence_quiet_words() {
+    let mut turns = manager();
+    turns.semantic(true);
+    let mut vad = turns.vad().unwrap();
+    vad.silence_duration_ms = 160;
+    turns.set_vad(Some(vad));
+    turns.fix_silence();
+    vad.prefix_padding_ms = 40;
+    turns.set_vad(Some(vad));
+    turns.push(&[0.; 320]).unwrap();
+    turns.push(&[0.3; 320]).unwrap();
+    let quiet = turns.push(&[0.006; 320 * 10]).unwrap();
+    assert!(quiet.iter().all(|e| matches!(e, VadAction::Audio(_))));
+    let end = turns.push(&[0.; 320 * 8]).unwrap();
+    assert_eq!(end.iter().position(stopped), Some(8));
+}
+
+#[test]
 fn semantic_hold_level() {
     let count = |on, floor, middle: [f32; 3]| {
         let mut turns = manager();
