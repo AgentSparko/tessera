@@ -96,25 +96,53 @@ impl Pictures {
     }
 }
 
+/// Cached image axis coordinates and text K/V stacks.
+struct TextKv([Tensor; 3], Tensor, Tensor);
+
+fn cache_text(
+    model: &mut Model,
+    (text, width): (&[f32], usize),
+    side: usize,
+) -> Result<TextKv, Error> {
+    let (rows, words) = (side * side, text.len() / width);
+    let axes = ids(words, [side, side]);
+    let [t0, t1, t2] = axes
+        .each_ref()
+        .map(|a| Tensor::u32(vec![1, words], a[..words].to_vec()));
+    let img_ids = axes.map(|a| Tensor::u32(vec![1, rows], a[words..].to_vec()));
+    let txt = Tensor::f32(vec![1, words, width], text.to_vec());
+    let zero = Tensor::f32(vec![1, TIME as usize], sinusoids(0.0));
+    let out = model.run_entry_static(1, &[&txt, &zero, &t0, &t1, &t2], 0)?;
+    let (layers, hidden) = (out.len() / 2, out[0].floats()?.len() / words);
+    let stack = |slice: &[Tensor]| -> Result<Tensor, Error> {
+        let mut flat = Vec::with_capacity(layers * words * hidden);
+        for t in slice {
+            flat.extend_from_slice(t.floats()?);
+        }
+        Ok(Tensor::f32(vec![layers, 1, words, hidden], flat))
+    };
+    Ok(TextKv(
+        img_ids,
+        stack(&out[..layers])?,
+        stack(&out[layers..])?,
+    ))
+}
+
 fn velocity(
     model: &mut Model,
     latents: &[f32],
-    (text, width): (&[f32], usize),
+    kv: &TextKv,
     side: usize,
     t: f32,
+    keep: usize,
 ) -> Result<Vec<f32>, Error> {
-    let (rows, words) = (side * side, text.len() / width);
-    let time = |t| Tensor::f32(vec![1, TIME as usize], sinusoids(t));
-    let mut inputs = vec![
-        Tensor::f32(vec![1, rows, LATENT as usize], latents.to_vec()),
-        Tensor::f32(vec![1, words, width], text.to_vec()),
-        time(t),
-        time(0.0),
-    ];
-    for axis in ids(words, [side, side]) {
-        inputs.push(Tensor::u32(vec![1, words + rows], axis));
-    }
-    Ok(model.run(&inputs)?[0].floats()?.to_vec())
+    let img = Tensor::f32(vec![1, side * side, LATENT as usize], latents.to_vec());
+    let time = Tensor::f32(vec![1, TIME as usize], sinusoids(t));
+    let [i0, i1, i2] = &kv.0;
+    let inputs = [i0, i1, i2, &kv.1, &kv.2, &img, &time];
+    Ok(model.run_entry_static(2, &inputs, keep)?[0]
+        .floats()?
+        .to_vec())
 }
 
 /// The models, loaded once or per stage on small devices.
@@ -243,14 +271,18 @@ impl QwenImage {
             Some(f) => f,
             None => self.flow.insert(self.open_flow(&quiet)?),
         };
+        let pos_kv = cache_text(flow, (&text.0, text.1), side)?;
+        let neg_kv = neg
+            .as_ref()
+            .map(|(n, w)| cache_text(flow, (n, *w), side))
+            .transpose()?;
+        flow.clear_static();
+        let keep = if neg_kv.is_none() { 5 } else { 0 };
         let mut x = noise.to_vec();
         let field = |x: &[f32], [t, _]: [f32; 2]| {
-            let pos = velocity(flow, x, (&text.0, text.1), side, t)?;
-            match &neg {
-                Some((rows, width)) => {
-                    let neg = velocity(flow, x, (rows, *width), side, t)?;
-                    Ok(guide(&pos, neg, guidance))
-                }
+            let pos = velocity(flow, x, &pos_kv, side, t, keep)?;
+            match &neg_kv {
+                Some(neg) => Ok(guide(&pos, velocity(flow, x, neg, side, t, 0)?, guidance)),
                 None => Ok(pos),
             }
         };

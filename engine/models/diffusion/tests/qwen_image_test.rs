@@ -262,4 +262,56 @@ fn tiny_block_causal() {
         "the check sees nothing"
     );
     assert!(max_abs_diff(got, &want) < 1e-3);
+
+    // Cached text-KV entry + image-step entry must match full forward.
+    let txt_ids = |a: usize| {
+        Tensor::u32(
+            vec![1, TEXT],
+            pos[..TEXT].iter().map(|p| (p[a] + 4.0) as u32).collect(),
+        )
+    };
+    let img_ids = |a: usize| {
+        Tensor::u32(
+            vec![1, ROWS],
+            pos[TEXT..].iter().map(|p| (p[a] + 4.0) as u32).collect(),
+        )
+    };
+    let kv = run(
+        &g,
+        &weights,
+        1,
+        &[
+            inputs[1].clone(),
+            inputs[3].clone(),
+            txt_ids(0),
+            txt_ids(1),
+            txt_ids(2),
+        ],
+    )
+    .unwrap();
+    let layers = kv.len() / 2;
+    let pack = |part: &[Tensor]| -> Tensor {
+        let mut flat = Vec::new();
+        for t in part {
+            flat.extend_from_slice(t.floats().unwrap());
+        }
+        Tensor::f32(vec![layers, 1, TEXT, HID], flat)
+    };
+    let (k_text, v_text) = (pack(&kv[..layers]), pack(&kv[layers..]));
+    let cached = run(
+        &g,
+        &weights,
+        2,
+        &[
+            img_ids(0),
+            img_ids(1),
+            img_ids(2),
+            k_text,
+            v_text,
+            inputs[0].clone(),
+            inputs[2].clone(),
+        ],
+    )
+    .unwrap();
+    assert!(max_abs_diff(cached[0].floats().unwrap(), got) < 1e-5);
 }

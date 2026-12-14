@@ -16,6 +16,8 @@ struct Planned {
     runner: Box<dyn Run>,
     device: Device,
     plans: Cache,
+    /// Entry that last recorded `static_ports`.
+    static_entry: Option<usize>,
     /// Last uploaded `(held_gen, buf_idx, byte_off, byte_len)` per static input port.
     static_ports: Vec<Option<(u64, usize, usize, usize)>>,
 }
@@ -29,6 +31,7 @@ enum Executor {
 
 /// Planned shape metadata shared between feed and readback.
 struct Layout {
+    entry: usize,
     plan: Arc<Plan>,
     sizes: Vec<(DimName, u64)>,
     planned: Vec<(DimName, u64)>,
@@ -62,9 +65,9 @@ impl Drop for Model {
     }
 }
 
-/// Whether `name` appears bare on entry 0 inputs.
-fn ported(g: &Graph, name: DimName) -> bool {
-    g.entries[0].inputs.iter().any(|p| {
+/// Whether `name` appears bare on `entry` inputs.
+fn ported(g: &Graph, entry: usize, name: DimName) -> bool {
+    g.entries[entry].inputs.iter().any(|p| {
         p.ty.shape
             .0
             .iter()
@@ -72,14 +75,15 @@ fn ported(g: &Graph, name: DimName) -> bool {
     })
 }
 
-/// Each bounded dimension's size, read off the inputs' shapes.
+/// Each bounded dimension's size, read off `entry` inputs' shapes.
 fn sizes_of(
     g: &Graph,
+    entry: usize,
     bounded: &[DimName],
     inputs: &[&Tensor],
 ) -> Result<Vec<(DimName, u64)>, Error> {
     let mut sizes: Vec<(DimName, u64)> = Vec::new();
-    for (port, t) in g.entries[0].inputs.iter().zip(inputs) {
+    for (port, t) in g.entries[entry].inputs.iter().zip(inputs) {
         for (axis, n) in port.ty.shape.0.iter().zip(&t.shape) {
             if let DimExpr::Dim(name) = axis
                 && bounded.contains(name)
@@ -91,7 +95,7 @@ fn sizes_of(
     }
     for d in &g.dims {
         if let Size::Bounded(max) = d.size
-            && !ported(g, d.name)
+            && !ported(g, entry, d.name)
             && !sizes.iter().any(|(n, _)| *n == d.name)
         {
             sizes.push((d.name, max));
@@ -168,7 +172,9 @@ impl Model {
             .dims
             .iter()
             .filter_map(|d| match d.size {
-                Size::Bounded(max) => Some((d.name, if ported(&graph, d.name) { 1 } else { max })),
+                Size::Bounded(max) => {
+                    Some((d.name, if ported(&graph, 0, d.name) { 1 } else { max }))
+                }
                 Size::Fixed(_) => None,
             })
             .collect();
@@ -206,6 +212,7 @@ impl Model {
                     runner,
                     device,
                     plans,
+                    static_entry: None,
                     static_ports: Vec::new(),
                 }))
             }
@@ -307,7 +314,7 @@ impl Model {
             return Ok(());
         };
         let g = &self.graph;
-        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let sizes = sizes_of(g, 0, &self.bounded, inputs)?;
         let (plan, _) = p
             .plans
             .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
@@ -332,21 +339,40 @@ impl Model {
         inputs: &[&Tensor],
         static_prefix: usize,
     ) -> Result<Vec<Tensor>, Error> {
+        self.run_entry_static(0, inputs, static_prefix)
+    }
+
+    /// Launches `entry`, keeping ports `0..static_prefix` cached on device.
+    pub fn run_entry_static(
+        &mut self,
+        entry: usize,
+        inputs: &[&Tensor],
+        static_prefix: usize,
+    ) -> Result<Vec<Tensor>, Error> {
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }
         let g = &self.graph;
-        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let sizes = sizes_of(g, entry, &self.bounded, inputs)?;
         match &mut self.executor {
             Executor::Interpreted(weights, store) => {
                 let owned: Vec<Tensor> = inputs.iter().map(|t| (*t).clone()).collect();
-                tessera_interp::run_kept(g, weights, store, 0, &owned).map_err(Error::from)
+                tessera_interp::run_kept(g, weights, store, entry, &owned).map_err(Error::from)
             }
             Executor::Planned(p) => {
-                let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs, static_prefix)?;
+                let layout =
+                    prepare_and_feed(p, g, entry, &self.buckets, sizes, inputs, static_prefix)?;
                 p.runner.submit(0..layout.plan.steps.len())?;
                 read_outputs(p, g, &self.buckets, &layout)
             }
+        }
+    }
+
+    /// Clears cached static-port upload keys before new inputs.
+    pub fn clear_static(&mut self) {
+        if let Executor::Planned(p) = &mut self.executor {
+            p.static_entry = None;
+            p.static_ports.clear();
         }
     }
 
@@ -361,11 +387,11 @@ impl Model {
             return Ok(());
         }
         let g = &self.graph;
-        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let sizes = sizes_of(g, 0, &self.bounded, inputs)?;
         let Executor::Planned(p) = &mut self.executor else {
             unreachable!("supports_overlap requires a planned runner");
         };
-        let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs, 0)?;
+        let layout = prepare_and_feed(p, g, 0, &self.buckets, sizes, inputs, 0)?;
         p.runner.record_lane(0, OVERLAP_EV_TAPS)?;
         p.runner.set_lane(OVERLAP_LANE);
         let res = (|| -> Result<(), Error> {
@@ -400,16 +426,25 @@ impl Model {
         &mut self,
         sizes: &[(DimName, u64)],
     ) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
+        self.explain_entry(0, sizes)
+    }
+
+    /// Returns lowering diagnostics and plan for `entry`.
+    pub fn explain_entry(
+        &mut self,
+        entry: usize,
+        sizes: &[(DimName, u64)],
+    ) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
         let Executor::Planned(p) = &mut self.executor else {
             return Ok(None);
         };
         let wants = tessera_lower::Wants(u32::MAX);
         let report = p
             .plans
-            .explain(&self.graph, 0, wants, sizes, &[], &p.device)?;
+            .explain(&self.graph, entry, wants, sizes, &[], &p.device)?;
         let (plan, _) = p
             .plans
-            .upto_shared(&self.graph, 0, sizes, &self.buckets, &p.device)?;
+            .upto_shared(&self.graph, entry, sizes, &self.buckets, &p.device)?;
         Ok(Some((report, plan)))
     }
 
@@ -436,20 +471,26 @@ impl Model {
 fn prepare_and_feed(
     p: &mut Planned,
     g: &Graph,
+    entry: usize,
     buckets: &[DimName],
     sizes: Vec<(DimName, u64)>,
     inputs: &[&Tensor],
     static_prefix: usize,
 ) -> Result<Layout, Error> {
-    let (plan, bound) = p.plans.upto_shared(g, 0, &sizes, buckets, &p.device)?;
+    let (plan, bound) = p.plans.upto_shared(g, entry, &sizes, buckets, &p.device)?;
     p.runner.replan_shared(plan.clone())?;
     p.runner.bind_all(&bound);
     if bound.is_empty() {
         let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
         if static_prefix == 0 {
+            p.static_entry = None;
             p.static_ports.clear();
             p.runner.feed(&views)?;
         } else {
+            if p.static_entry != Some(entry) {
+                p.static_ports.clear();
+                p.static_entry = Some(entry);
+            }
             let keep = static_prefix.min(plan.inputs.len());
             p.static_ports.resize(keep, None);
             let held_gen = p.runner.held().generation();
@@ -465,12 +506,14 @@ fn prepare_and_feed(
             p.static_ports = next;
         }
         return Ok(Layout {
+            entry,
             plan,
             sizes,
             planned: Vec::new(),
             bucketed: false,
         });
     }
+    p.static_entry = None;
     p.static_ports.clear();
     let mut planned = sizes.clone();
     for (name, n) in &bound {
@@ -478,9 +521,9 @@ fn prepare_and_feed(
         at.expect("a bounded dimension").1 = u64::from(*n);
     }
     // Inputs pad with zeros to the bucket.
-    let entry = &g.entries[0];
+    let entry_def = &g.entries[entry];
     let mut fed = Vec::with_capacity(inputs.len());
-    for (at, (t, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
+    for (at, (t, port)) in inputs.iter().zip(&entry_def.inputs).enumerate() {
         let axes = &port.ty.shape;
         if !t.filled() || t.shape != extents(g, axes, &sizes) {
             return Err(tessera_run::Error::InputShape(at).into());
@@ -494,6 +537,7 @@ fn prepare_and_feed(
     let views: Vec<_> = fed.iter().map(|t| t.view()).collect();
     p.runner.feed(&views)?;
     Ok(Layout {
+        entry,
         plan,
         sizes,
         planned,
@@ -512,7 +556,7 @@ fn read_outputs(
         let slots: Vec<_> = layout.plan.outputs.iter().map(|o| o.slot).collect();
         return Ok(p.runner.read_many(&slots)?);
     }
-    let entry = &g.entries[0];
+    let entry = &g.entries[layout.entry];
     let mut out = Vec::with_capacity(layout.plan.outputs.len());
     for (o, at) in layout.plan.outputs.iter().zip(&entry.outputs) {
         let axes = &g.nodes[at.node.0 as usize].ty.shape;
