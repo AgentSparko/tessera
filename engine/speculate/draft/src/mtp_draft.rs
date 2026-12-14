@@ -242,14 +242,15 @@ impl MtpDrafter {
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut want_list = vec![Wants::NONE, self.wants()];
         want_list.extend(self.wants_conf().map(|(w, _)| w));
+        let (mut plans, mut jobs) = (Vec::new(), Vec::new());
+        let c = &mut self.core;
         for filled in mtp_buckets(cap).into_iter().rev() {
             for &wants in &want_list {
                 let cap_p = match self.has_head && wants != Wants::NONE {
-                    true => mtp_row_bucket(self.core.slots.min(filled)).min(filled),
+                    true => mtp_row_bucket(c.slots.min(filled)).min(filled),
                     false => 1,
                 };
                 for picks in mtp_buckets(cap_p) {
-                    let c = &mut self.core;
                     let sizes = [
                         (Seqs, c.slots as u64),
                         (Rows, filled as u64),
@@ -258,12 +259,22 @@ impl MtpDrafter {
                         (Picks, picks as u64),
                     ];
                     let sz = &sizes[..if self.has_head { 5 } else { 4 }];
-                    let (p, _) =
-                        c.plans
-                            .wanting(&c.graph, 0, wants, sz, &[Context, Segments], &c.device)?;
-                    c.runner.replan(p)?;
+                    let (p, _) = c.plans.wanting_shared(
+                        &c.graph,
+                        0,
+                        wants,
+                        sz,
+                        &[Context, Segments],
+                        &c.device,
+                    )?;
+                    c.runner.gather(&p, &mut jobs);
+                    plans.push(p);
                 }
             }
+        }
+        c.runner.build(jobs)?;
+        for plan in plans {
+            c.runner.replan_shared(plan)?;
         }
         Ok(())
     }
