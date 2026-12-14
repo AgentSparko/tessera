@@ -1,6 +1,7 @@
 //! OpenAI Realtime WebSocket sessions for streaming transcription and speech.
 
 mod audio;
+mod dialog;
 mod nemotron;
 mod protocol;
 #[cfg(test)]
@@ -48,6 +49,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
         Err(why) => return error_response(426, "UpgradeRequired", why, None),
     };
     let intent = match req.query_param("intent").as_deref() {
+        None if model.generator.is_some() => SessionIntent::Conversation,
         None | Some("transcription") => SessionIntent::Transcription,
         Some("conversation") => SessionIntent::Conversation,
         Some(other) => {
@@ -90,7 +92,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
             );
         }
     };
-    let sess = match RealtimeSession::open(
+    let mut sess = match RealtimeSession::open(
         asr.clone(),
         model.info.name.clone(),
         intent,
@@ -105,12 +107,29 @@ pub fn route(model: &Model, req: &Request) -> Response {
             return error_response(500, "ServerError", &e.to_string(), None);
         }
     };
+    let start = if intent == SessionIntent::Conversation && model.generator.is_some() {
+        match dialog::Dialog::prepare(model, sess.id().to_owned()) {
+            Ok(start) => Some(start),
+            Err(e) => return error_response(400, "InvalidRequestError", &e.to_string(), None),
+        }
+    } else {
+        None
+    };
     Response {
         status: 101,
         body: Body::Upgrade {
             headers,
             run: Box::new(move |stream, buf| {
                 if let Ok(socket) = WebSocket::server(stream, buf, MAX_WS_MSG) {
+                    if let Some(start) = start {
+                        match start(socket.sender()) {
+                            Ok(dialog) => sess.dialog = Some(dialog),
+                            Err(_) => {
+                                let _ = socket.sender().close(1011, "failed to start conversation");
+                                return;
+                            }
+                        }
+                    }
                     sess.serve(socket);
                 }
             }),

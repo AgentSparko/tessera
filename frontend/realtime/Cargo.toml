@@ -9,6 +9,7 @@ description = "OpenAI Realtime WebSocket sessions for streaming transcription an
 [dependencies]
 serde_json = "1"
 tessera-bundle = { workspace = true }
+tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }

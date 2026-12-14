@@ -1,6 +1,7 @@
 //! Modular OpenAI Realtime session driver over WebSocket.
 
 use crate::audio::{AudioFormat, AudioIn};
+use crate::dialog::{Action, Dialog};
 use crate::protocol::{
     ClientEvent, ProtoError, SessionIntent, SessionPatch, SessionState, buffer_cleared,
     buffer_committed, error_event, parse_client, session_event, speech_started, speech_stopped,
@@ -20,16 +21,7 @@ use tessera_ws::{Message, WebSocket, WsSender};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
-/// Extension hook notified after each completed user transcript turn.
-pub(crate) trait ResponseHook: Send {
-    fn on_transcript(&mut self, _item_id: &str, _transcript: &str, _tx: &WsSender) {}
-    fn on_cancel(&mut self) {}
-}
-
-struct NoopResponse;
-impl ResponseHook for NoopResponse {}
-
-/// Modular Realtime session: `AudioIn -> StreamAsr -> TurnManager -> ResponseHook`.
+/// One microphone stream and its optional conversation.
 pub(crate) struct RealtimeSession {
     asr: Arc<dyn StreamAsr>,
     stream: Box<dyn AsrStream>,
@@ -38,7 +30,7 @@ pub(crate) struct RealtimeSession {
     turns: TurnManager,
     default_lookahead: Option<usize>,
     state: SessionState,
-    hook: Box<dyn ResponseHook>,
+    pub dialog: Option<Dialog>,
     event_seq: u64,
     item_seq: u64,
     current_item: String,
@@ -129,7 +121,7 @@ impl RealtimeSession {
             turns: TurnManager::new(vad, detector),
             default_lookahead,
             state,
-            hook: Box::new(NoopResponse),
+            dialog: None,
             event_seq: 0,
             item_seq: 1,
             current_item: format!("item_{sid}_1"),
@@ -147,11 +139,8 @@ impl RealtimeSession {
         format!("evt_{}_{}", self.state.id, self.event_seq)
     }
 
-    /// Attaches a custom turn hook for future speech-to-speech pipelines.
-    #[cfg(test)]
-    pub fn with_hook(mut self, hook: Box<dyn ResponseHook>) -> Self {
-        self.hook = hook;
-        self
+    pub fn id(&self) -> &str {
+        &self.state.id
     }
 
     fn advance_item(&mut self) -> (Option<String>, String) {
@@ -231,15 +220,46 @@ impl RealtimeSession {
             Err(err) => return self.send_err(tx, err),
         };
         match event {
-            ClientEvent::Update { event_id, patch } => self.apply_update(patch, event_id, tx),
+            ClientEvent::Update {
+                event_id,
+                patch,
+                config,
+            } => {
+                let config = if self.dialog.is_some() {
+                    match Action::update(&config) {
+                        Ok(action) => Some(action),
+                        Err(msg) => {
+                            return self.send_err(
+                                tx,
+                                ProtoError::invalid(
+                                    "invalid_value",
+                                    msg,
+                                    Some("session"),
+                                    event_id,
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.apply_update(patch, config, event_id, tx)
+            }
             ClientEvent::AppendAudio { event_id, audio } => {
                 self.handle_append(&audio, event_id, tx)
             }
             ClientEvent::Commit { event_id } => self.handle_commit(event_id, true, tx),
             ClientEvent::Clear => self.handle_clear(tx),
-            ClientEvent::Unsupported { event_id, kind } => {
-                if kind == "response.cancel" {
-                    self.hook.on_cancel();
+            ClientEvent::Other { event_id, body } => {
+                let kind = body["type"].as_str().unwrap_or_default();
+                if let Some(dialog) = &self.dialog {
+                    return match Action::parse(kind, &body) {
+                        Ok(action) => dialog.send(action),
+                        Err(msg) => self.send_err(
+                            tx,
+                            ProtoError::invalid("invalid_value", msg, Some("type"), event_id),
+                        ),
+                    };
                 }
                 let err = ProtoError::invalid(
                     "unsupported_event",
@@ -255,6 +275,7 @@ impl RealtimeSession {
     fn apply_update(
         &mut self,
         patch: SessionPatch,
+        config: Option<Action>,
         event_id: Option<String>,
         tx: &WsSender,
     ) -> std::io::Result<()> {
@@ -315,6 +336,9 @@ impl RealtimeSession {
         if let Some(vad) = patch.vad {
             self.turns.set_vad(vad);
             self.state.vad = vad;
+        }
+        if let (Some(dialog), Some(config)) = (&self.dialog, config) {
+            dialog.send(config)?;
         }
         let eid = self.next_event();
         self.send(tx, session_event(&eid, false, &self.state))
@@ -487,7 +511,9 @@ impl RealtimeSession {
             tx,
             transcript_done(&eid, &item, &transcript, turn_speaker.as_deref(), &words),
         )?;
-        self.hook.on_transcript(&item, &transcript, tx);
+        if let Some(dialog) = &self.dialog {
+            dialog.transcript(transcript, !require_audio)?;
+        }
         Ok(())
     }
 

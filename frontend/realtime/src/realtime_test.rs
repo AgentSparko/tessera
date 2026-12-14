@@ -1,32 +1,24 @@
 use crate::audio::{AudioFormat, AudioIn};
-use crate::session::{RealtimeSession, ResponseHook};
+use crate::route;
 use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
-use crate::{protocol::SessionIntent, route};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
-use tessera_http::{Body, Limits, Request, Response, base64, run};
+use std::sync::Arc;
+use tessera_http::{Limits, Request, Response, base64, run};
 use tessera_tasks::{Error, api::*};
 use tessera_testkit::{tcp_bind, tcp_connect};
-use tessera_ws::{WebSocket, WsSender, accept};
 
 struct Mock(bool);
 impl Tokens for Mock {
-    fn encode(&self, _: &str) -> Result<Vec<u32>, Error> {
-        Ok(Vec::new())
+    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        Ok(text.bytes().map(u32::from).collect())
     }
     fn decode(&self, _: &[u32]) -> String {
         String::new()
     }
 }
-struct Spy(Arc<Mutex<Vec<String>>>);
-impl ResponseHook for Spy {
-    fn on_transcript(&mut self, _: &str, t: &str, _: &WsSender) {
-        self.0.lock().unwrap().push(t.into());
-    }
-}
-struct StubVad(Arc<Mutex<usize>>);
+struct StubVad(Arc<std::sync::Mutex<usize>>);
 impl VadDetector for StubVad {
     fn frame_samples(&self) -> usize {
         512
@@ -137,6 +129,22 @@ fn append(s: &mut TcpStream, raw: &[u8]) {
     );
     send_frame(s, 0x1, m.as_bytes());
 }
+impl Chat for Mock {
+    fn render(&self, messages: &[tessera_chat::Message], _: bool) -> Result<String, Error> {
+        Ok(messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect())
+    }
+}
+struct Answers(std::sync::mpsc::Sender<(Vec<u32>, Sink)>);
+impl Generator for Answers {
+    fn generate(&self, prompt: Vec<u32>, _: Params, sink: Sink) -> Result<(), Error> {
+        self.0
+            .send((prompt, sink))
+            .map_err(|_| "test stopped".into())
+    }
+}
 fn handshake(
     query: &str,
     handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
@@ -155,21 +163,10 @@ fn handshake(
     }
     (s, head)
 }
-fn start_ws(stub: Arc<dyn StreamAsr>, spy: Option<Arc<Mutex<Vec<String>>>>) -> TcpStream {
-    let (s, head) = handshake("intent=transcription", move |r| {
-        let headers = accept(r, &["realtime"]).unwrap();
-        let i = SessionIntent::Transcription;
-        let o = RealtimeSession::open(stub.clone(), "m".into(), i, Default::default(), false);
-        let sess = match &spy {
-            Some(s) => o.unwrap().with_hook(Box::new(Spy(s.clone()))),
-            None => o.unwrap(),
-        };
-        let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
-        Response {
-            status: 101,
-            body: Body::Upgrade { headers, run },
-        }
-    });
+fn start_ws(stub: Arc<Mock>, supplied: Option<Model>) -> TcpStream {
+    let mut model = supplied.unwrap_or_else(|| model(stub.clone()));
+    model.stream_asr = Some(stub);
+    let (s, head) = handshake("", move |r| route(&model, r));
     assert!(head.starts_with(b"HTTP/1.1 101 "));
     s
 }
@@ -224,7 +221,7 @@ fn realtime_pipeline() {
     assert!(matches!(acts[0], VadAction::SpeechStarted { .. }));
     let stopped = |x: &VadAction| matches!(x, VadAction::SpeechStopped { .. });
     assert!(acts.iter().any(stopped));
-    let resets = Arc::new(Mutex::new(0usize));
+    let resets = Arc::new(std::sync::Mutex::new(0usize));
     let mut ntm = TurnManager::new(Some(vad), Box::new(StubVad(resets.clone())));
     assert!(ntm.push(&vec![0.0; 512]).unwrap().is_empty());
     let mut nacts = ntm.push(&vec![0.5; 512]).unwrap();
@@ -246,8 +243,7 @@ fn realtime_pipeline() {
     assert_eq!(route(&m, &req).status, 404);
     m.stream_asr = Some(stub.clone());
     assert_eq!(route(&m, &req).status, 426);
-    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut s = start_ws(stub.clone(), Some(seen.clone()));
+    let mut s = start_ws(stub.clone(), None);
     let created = read_json(&mut s);
     assert_eq!(created["type"], "transcription_session.created");
     let vad = &created["session"]["turn_detection"];
@@ -275,8 +271,6 @@ fn realtime_pipeline() {
     assert!(evs.contains(".completed"));
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
-    assert_eq!(seen.lock().unwrap().len(), 2);
-
     let (mut s, _) = handshake("intent=conversation", move |r| route(&m, r));
     let session = &read_json(&mut s)["session"];
     assert_eq!(session["input_audio_transcription"]["lookahead"], 0);
@@ -293,6 +287,67 @@ fn realtime_pipeline() {
     let stopped = std::iter::repeat_with(|| read_json(&mut s)).nth(3).unwrap();
     assert_eq!(stopped["type"], "input_audio_buffer.speech_stopped");
     assert_eq!(stopped["audio_end_ms"], 260);
+    conversation(model(stub.clone()), stub);
+}
+
+fn conversation(mut model: Model, stub: Arc<Mock>) {
+    let (tx, replies) = std::sync::mpsc::channel();
+    model.chat = Some(stub.clone());
+    model.generator = Some(Arc::new(Answers(tx)));
+    let mut s = start_ws(stub, Some(model));
+    let timeout = std::time::Duration::from_secs(5);
+    s.set_read_timeout(Some(timeout)).unwrap();
+    assert_eq!(read_json(&mut s)["type"], "session.created");
+    let config =
+        r#"{"type":"session.update","session":{"instructions":"A","turn_detection":null}}"#;
+    assert_eq!(ask(&mut s, config)["type"], "session.updated");
+    let system = br#"{"type":"conversation.item.create","item":{"type":"message","role":"system","content":[{"type":"input_text","text":"B"}]}}"#;
+    send_frame(&mut s, 1, system);
+    append(&mut s, &[0; 5100]);
+    assert_eq!(read_json(&mut s)["delta"], "auto:w1 ");
+    send_frame(&mut s, 1, br#"{"type":"input_audio_buffer.commit"}"#);
+    let mut done = read_json(&mut s);
+    while done["type"] != "conversation.item.input_audio_transcription.completed" {
+        done = read_json(&mut s);
+    }
+    let create = r#"{"type":"response.create"}"#;
+    let first = ask(&mut s, create);
+    assert_eq!(first["type"], "response.created");
+    let (ids, mut first_sink) = replies.recv_timeout(timeout).unwrap();
+    let decoded: String = ids.into_iter().map(|c| c as u8 as char).collect();
+    assert_eq!(
+        decoded,
+        format!("AB{}", done["transcript"].as_str().unwrap())
+    );
+    send_frame(&mut s, 1, system);
+    send_frame(&mut s, 1, create.as_bytes());
+    first_sink(Step::Token {
+        id: 1,
+        text: "ok".into(),
+    });
+    assert_eq!(read_json(&mut s)["delta"], "ok");
+    first_sink(Step::Done {
+        text: "!".into(),
+        finish: Finish::Stop,
+        tokens: 2,
+        cached: 0,
+    });
+    assert_eq!(read_json(&mut s)["delta"], "!");
+    assert_eq!(read_json(&mut s)["text"], "ok!");
+    assert_eq!(read_json(&mut s)["response"]["status"], "completed");
+    assert_eq!(read_json(&mut s)["type"], "response.created");
+    let (ids, mut second_sink) = replies.recv_timeout(timeout).unwrap();
+    assert!(ids.ends_with(&[111, 107, 33, 66]));
+    let cancelled = ask(&mut s, r#"{"type":"response.cancel"}"#);
+    assert_eq!(cancelled["response"]["status"], "cancelled");
+    assert!(!second_sink(Step::Token {
+        id: 2,
+        text: "late".into()
+    }));
+    assert_eq!(ask(&mut s, create)["type"], "response.created");
+    drop(replies.recv_timeout(timeout).unwrap());
+    assert_eq!(read_json(&mut s)["type"], "error");
+    assert_eq!(read_json(&mut s)["response"]["status"], "failed");
 }
 
 struct StubDiar(usize);

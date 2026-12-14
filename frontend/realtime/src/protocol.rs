@@ -62,6 +62,7 @@ pub(crate) enum ClientEvent {
     Update {
         event_id: Option<String>,
         patch: SessionPatch,
+        config: Value,
     },
     AppendAudio {
         event_id: Option<String>,
@@ -71,9 +72,9 @@ pub(crate) enum ClientEvent {
         event_id: Option<String>,
     },
     Clear,
-    Unsupported {
+    Other {
         event_id: Option<String>,
-        kind: String,
+        body: Value,
     },
 }
 
@@ -287,21 +288,18 @@ fn parse_input_fields(
 }
 
 fn parse_update(
-    obj: &serde_json::Map<String, Value>,
+    mut config: Value,
     current_vad: ServerVad,
     eid: Option<String>,
 ) -> Result<ClientEvent, ProtoError> {
-    let session = obj
-        .get("session")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            ProtoError::invalid(
-                "missing_required_parameter",
-                "session update requires a `session` object",
-                Some("session"),
-                eid.clone(),
-            )
-        })?;
+    let session = config.as_object_mut().ok_or_else(|| {
+        ProtoError::invalid(
+            "missing_required_parameter",
+            "session update requires a `session` object",
+            Some("session"),
+            eid.clone(),
+        )
+    })?;
     let mut patch = SessionPatch::default();
     parse_input_fields(
         session,
@@ -340,12 +338,13 @@ fn parse_update(
     Ok(ClientEvent::Update {
         event_id: eid,
         patch,
+        config,
     })
 }
 
 /// Parses one JSON client event from a WebSocket text frame.
 pub(crate) fn parse_client(text: &str, current_vad: ServerVad) -> Result<ClientEvent, ProtoError> {
-    let val: Value = serde_json::from_str(text).map_err(|e| {
+    let mut val: Value = serde_json::from_str(text).map_err(|e| {
         ProtoError::invalid("invalid_json", format!("malformed JSON: {e}"), None, None)
     })?;
     let obj = val.as_object().ok_or_else(|| {
@@ -369,7 +368,9 @@ pub(crate) fn parse_client(text: &str, current_vad: ServerVad) -> Result<ClientE
         )
     })?;
     match kind {
-        "transcription_session.update" | "session.update" => parse_update(obj, current_vad, eid),
+        "transcription_session.update" | "session.update" => {
+            parse_update(val["session"].take(), current_vad, eid)
+        }
         "input_audio_buffer.append" => {
             let audio = obj
                 .get("audio")
@@ -390,9 +391,9 @@ pub(crate) fn parse_client(text: &str, current_vad: ServerVad) -> Result<ClientE
         }
         "input_audio_buffer.commit" => Ok(ClientEvent::Commit { event_id: eid }),
         "input_audio_buffer.clear" => Ok(ClientEvent::Clear),
-        other => Ok(ClientEvent::Unsupported {
+        _ => Ok(ClientEvent::Other {
             event_id: eid,
-            kind: other.to_string(),
+            body: val,
         }),
     }
 }
