@@ -6,8 +6,6 @@ use crate::features::Features;
 use crate::flow::{Flow, Flow3, Hook, Scripted, euler, guide};
 use crate::pictures::Pictures;
 use crate::worker::{Words, Worker};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use tessera_bundle::family::vae;
 use tessera_bundle::{LoraSpec, Overrides};
@@ -167,33 +165,6 @@ fn words(dir: &Path) -> PathBuf {
     }
 }
 
-/// Total safetensors bytes across text encoder, transformer and VAE.
-fn weight_bytes(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    for sub in ["text_encoder", "transformer", "vae"] {
-        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "safetensors")
-                && let Ok(meta) = entry.metadata()
-            {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
-}
-
-/// Whether stages load one at a time, and device memory.
-pub(crate) fn offloaded(dir: &Path, settings: &Settings) -> (bool, u64) {
-    let platform = tessera_engine::sizer::platform(settings);
-    let bytes = weight_bytes(dir);
-    let offload = platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
-    (offload, platform.memory)
-}
-
 /// The models, loaded once or per stage on small devices.
 pub struct Klein {
     /// The diffusers repository, in Hugging Face's layout.
@@ -205,7 +176,7 @@ pub struct Klein {
     tokenizer: Hf,
     features: Option<Features>,
     flow: Option<Field>,
-    pictures: HashMap<usize, Pictures>,
+    pictures: Option<(usize, Pictures)>,
     /// Drop earlier stages between encode, flow, and decode.
     offload: bool,
     /// Latent tokens a side, at most.
@@ -276,15 +247,21 @@ impl Klein {
         loras: Vec<LoraSpec>,
         progress: &Progress,
     ) -> Result<Self, Error> {
+        if largest == 0 {
+            return Err("--image-size must be positive".into());
+        }
         let patch = vae::config(&dir, [1, 1], &config)?.scale() as usize;
         let largest = largest / patch;
+        if largest == 0 {
+            return Err("--image-size is smaller than one latent token".into());
+        }
         let pipeline = Pipeline::read(&dir, &config)?;
         if pipeline.kind == Kind::Three && !loras.is_empty() {
             return Err("FLUX.3 klein rejects LoRA adapters".into());
         }
         let tokenizer = Hf::open(&words(&dir).join("tokenizer.json"))?;
         let counting = tessera_engine::sizer::counting();
-        let (offload, memory) = offloaded(&dir, &settings);
+        let (offload, memory) = tessera_engine::diffusers_offload(&dir, &settings);
         if offload && !settings.weight_streaming {
             let why = format!(
                 "klein keeps one stage loaded on a device with {memory} bytes. \
@@ -302,7 +279,7 @@ impl Klein {
             tokenizer,
             features: None,
             flow: None,
-            pictures: HashMap::new(),
+            pictures: None,
             offload,
             largest,
             patch,
@@ -339,7 +316,7 @@ impl Klein {
         let quiet = Progress::default();
         if self.offload {
             self.flow = None;
-            self.pictures.clear();
+            self.pictures = None;
         }
         let guidance = self.pipeline.guidance;
         let encode = |f: &mut Features| -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
@@ -385,18 +362,14 @@ impl Klein {
         if self.offload {
             self.flow = None;
         }
-        let pictures = match self.pictures.entry(side) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(Pictures::open(
-                &self.dir,
-                &self.settings,
-                [side, 1],
-                &self.config,
-            )?),
-        };
-        let image = pictures.decode(&x)?.remove(0);
+        if self.pictures.as_ref().is_none_or(|(s, _)| *s != side) {
+            self.pictures = None;
+            let p = Pictures::open(&self.dir, &self.settings, [side, 1], &self.config)?;
+            self.pictures = Some((side, p));
+        }
+        let image = self.pictures.as_mut().expect("vae").1.decode(&x)?.remove(0);
         if self.offload {
-            self.pictures.clear();
+            self.pictures = None;
         }
         Ok(image)
     }

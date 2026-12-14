@@ -1,6 +1,8 @@
 use crate::api::Image;
-use crate::klein::{shifted, sigmas};
+use crate::klein::{Klein, shifted, sigmas};
 use crate::png::encode;
+use tessera_bundle::Overrides;
+use tessera_engine::Settings;
 
 /// Diffusers' schedule for 512x512 in 4 steps.
 #[test]
@@ -43,4 +45,21 @@ fn png_round_trip() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn zero_image_size() {
+    let dir = tessera_testkit::Scratch::new("klein-zero");
+    let err = Klein::open(
+        dir.to_path_buf(),
+        Settings::default(),
+        0,
+        Overrides::default(),
+        vec![],
+        &Default::default(),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("--image-size"), "{err}");
 }

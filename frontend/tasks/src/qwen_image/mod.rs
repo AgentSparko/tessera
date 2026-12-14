@@ -3,10 +3,9 @@
 use crate::Error;
 use crate::api::Image;
 use crate::flow::{euler, guide, load};
-use crate::klein::{Paint, offloaded};
+use crate::klein::Paint;
 use crate::pictures::neighbours;
 use crate::worker::{Words, Worker};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
@@ -111,7 +110,7 @@ pub struct QwenImage {
     tokenizer: Hf,
     text: Option<Text>,
     flow: Option<Model>,
-    pictures: HashMap<usize, Pictures>,
+    pictures: Option<(usize, Pictures)>,
     offload: bool,
     largest: usize,
     patch: usize,
@@ -164,7 +163,7 @@ impl QwenImage {
         let schedule = schedule(&dir, &config)?;
         let tokenizer = Hf::open(&dir.join("processor/tokenizer.json"))?;
         let counting = tessera_engine::sizer::counting();
-        let (offload, _) = offloaded(&dir, &settings);
+        let (offload, _) = tessera_engine::diffusers_offload(&dir, &settings);
         if offload && !settings.weight_streaming {
             return Err("qwen image needs --allow-weight-streaming on this device".into());
         }
@@ -177,7 +176,7 @@ impl QwenImage {
             tokenizer,
             text: None,
             flow: None,
-            pictures: HashMap::new(),
+            pictures: None,
             offload,
             largest,
             patch,
@@ -209,7 +208,7 @@ impl QwenImage {
         }
         let (quiet, guidance) = (Progress::default(), self.pipeline.guidance);
         if self.offload {
-            (self.flow, _) = (None, self.pictures.clear());
+            (self.flow, self.pictures) = (None, None);
         }
         let stage = match &mut self.text {
             Some(t) => t,
@@ -242,13 +241,14 @@ impl QwenImage {
         if self.offload {
             self.flow = None;
         }
-        if !self.pictures.contains_key(&side) {
+        if self.pictures.as_ref().is_none_or(|(s, _)| *s != side) {
+            self.pictures = None;
             let p = Pictures::open(&self.dir, &self.settings, side, &self.config)?;
-            self.pictures.insert(side, p);
+            self.pictures = Some((side, p));
         }
-        let image = self.pictures.get_mut(&side).expect("vae").decode(&x)?;
+        let image = self.pictures.as_mut().expect("vae").1.decode(&x)?;
         if self.offload {
-            self.pictures.clear();
+            self.pictures = None;
         }
         Ok(image)
     }
