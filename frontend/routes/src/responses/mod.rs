@@ -705,7 +705,10 @@ fn start(
     let guided = format.is_some();
     crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
-    let msgs = to_messages(req.instructions.as_deref(), &input_items)?;
+    let mut msgs = to_messages(req.instructions.as_deref(), &input_items)?;
+    if let Some(recall) = &model.recall {
+        recall.augment_messages(&mut msgs);
+    }
     let options = RenderOptions {
         think,
         clear_thinking: None,

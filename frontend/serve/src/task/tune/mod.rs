@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::{Engine, Graph, Probe, Recipe};
 use tessera_routes::{Slot, bad, endpoint, refuse, reply};
-use tessera_tasks::api::{Generator, Model, Tokens, Tune};
+use tessera_tasks::api::{Generator, Model, Recall, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
 pub(in crate::task) use tuner::{Asked, prepare, reopen};
 pub(crate) use tuner::{ReloadMode, Tuner};
@@ -93,6 +93,7 @@ pub(crate) struct Served {
     wake: Wake,
     pub tune: Option<Arc<dyn Tune>>,
     tuner: Option<Arc<Tuner>>,
+    recall: Option<Arc<dyn Recall>>,
 }
 
 /// Drafter probe and initial recipe for `--tune`.
@@ -166,8 +167,15 @@ impl Served {
             wake,
             tune,
             tuner,
+            recall: None,
         };
         (served, live)
+    }
+
+    /// Attaches disk-backed recall to this speculative loop.
+    pub(in crate::task) fn with_recall(mut self, recall: Option<Arc<dyn Recall>>) -> Self {
+        self.recall = recall;
+        self
     }
 
     /// Underlying tuner handle, even when reload is disabled.
@@ -183,7 +191,7 @@ impl Served {
             false,
             Waker::Feed(self.wake),
             self.tune,
-            None,
+            self.recall,
         )
     }
 }

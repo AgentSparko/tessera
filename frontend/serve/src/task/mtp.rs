@@ -537,7 +537,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let at = graph.as_ref().map(|g| (g, &recipe));
     let reload = Some(ReloadMode::SpecFull);
-    let served = Served::new(load, generate, &mut engine, at, draft_init, batched, reload);
+    let recall = crate::recall::open(load, &settings)?;
+    let (served, live) = Served::new(load, generate, &mut engine, at, draft_init, batched, reload);
+    let served = (served.with_recall(recall), live);
     if let Some(t) = served.0.tuner() {
         t.mark_draft(draft_custom);
     }

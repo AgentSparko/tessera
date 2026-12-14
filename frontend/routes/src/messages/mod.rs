@@ -439,7 +439,10 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
             None,
         )
         .map_err(|(msg, _)| Fail::bad(msg))?;
-    let (msgs, images) = convert(input.system, input.messages)?;
+    let (mut msgs, images) = convert(input.system, input.messages)?;
+    if let Some(recall) = &model.recall {
+        recall.augment_messages(&mut msgs);
+    }
     let options = RenderOptions {
         think,
         clear_thinking: None,

@@ -89,7 +89,10 @@ impl RecallStore {
     pub fn next_record(&mut self) -> io::Result<Option<Record>> {
         let mut hdr = [0u8; 8];
         match self.file.read_exact(&mut hdr) {
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                self.file.set_len(self.disk_bytes)?;
+                return Ok(None);
+            }
             result => result?,
         }
         if &hdr[..4] != MAGIC {
@@ -105,6 +108,7 @@ impl RecallStore {
             .take(u64::from(len))
             .read_to_end(&mut buf)?;
         if buf.len() != len as usize {
+            self.file.set_len(self.disk_bytes)?;
             return Ok(None);
         }
         let rec: Record = serde_json::from_slice(&buf)?;
@@ -144,6 +148,7 @@ impl RecallStore {
         self.file.flush()?;
         self.seen.insert((chain, hash));
         self.disk_bytes = offset + u64::from(plen);
+        self.file.set_len(self.disk_bytes)?;
         self.metas.push(RecordMeta { offset, len: plen });
         if self.max_lru > 0 {
             self.cache_put(idx, rec.text);

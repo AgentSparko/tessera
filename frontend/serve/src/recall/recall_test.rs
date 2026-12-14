@@ -192,3 +192,36 @@ fn chat_isolation() {
         },
     );
 }
+
+#[test]
+fn torn_tail_truncates() {
+    use std::io::Write;
+    let dir = tessera_testkit::Scratch::new("recall-torn");
+    let mut s = store::RecallStore::open(&dir, 0).unwrap();
+    s.append(1, 0, "first surviving record").unwrap();
+    drop(s);
+    // Append a torn record longer than the next appended record.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("records.bin"))
+        .unwrap();
+    f.write_all(b"TRCL").unwrap();
+    f.write_all(&500u32.to_le_bytes()).unwrap();
+    f.write_all(&[b'x'; 200]).unwrap();
+    drop(f);
+    let mut s = store::RecallStore::open(&dir, 0).unwrap();
+    assert_eq!(
+        s.next_record().unwrap().unwrap().text,
+        "first surviving record"
+    );
+    assert!(s.next_record().unwrap().is_none());
+    s.append(1, 1, "short").unwrap();
+    drop(s);
+    let mut s = store::RecallStore::open(&dir, 0).unwrap();
+    assert_eq!(
+        s.next_record().unwrap().unwrap().text,
+        "first surviving record"
+    );
+    assert_eq!(s.next_record().unwrap().unwrap().text, "short");
+    assert!(s.next_record().unwrap().is_none());
+}

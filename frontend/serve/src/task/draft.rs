@@ -285,9 +285,9 @@ pub(super) fn serving(
     let graph = (load.on("--tune") && !load.options.ranks.follows()).then(|| target.graph.clone());
     let generate = front(load, mode, engine, target, s)?;
     let at = graph.as_ref().map(|g| (g, recipe));
-    Ok(Served::new(
-        load, generate, engine, at, draft, batched, reload,
-    ))
+    let recall = crate::recall::open(load, s)?;
+    let (served, live) = Served::new(load, generate, engine, at, draft, batched, reload);
+    Ok((served.with_recall(recall), live))
 }
 
 /// Transport, optional sum grid, and link speed for a drafter.
