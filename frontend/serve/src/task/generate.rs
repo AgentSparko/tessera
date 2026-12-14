@@ -613,9 +613,12 @@ impl Source<'_> {
     /// Opens under `recipe` over fresh links, else under the last.
     fn reload(
         &self,
-        recipe: Recipe,
+        mut recipe: Recipe,
         mut saved: Option<SavedKv>,
     ) -> Result<(Opened, Recipe, Option<String>), String> {
+        if self.bounded.is_some() {
+            recipe.kept = Recipe::default().kept;
+        }
         let o = self.o;
         // A rank that fails drops its links, failing every rank.
         let open = |r: &Recipe| {

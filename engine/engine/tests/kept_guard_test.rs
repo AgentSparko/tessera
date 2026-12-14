@@ -145,3 +145,31 @@ fn glm53_vision_native_exact() {
         assert_eq!(logits, Some(F32_FORM.name()), "{name}");
     }
 }
+
+#[test]
+fn bounded_rejects_int4() {
+    use tessera_engine::form::INT4_FORM;
+    use tessera_engine::{BoundedKvConfig, BoundedKvMode, Engine, Pick, Settings};
+    let (g, _) = tessera_engine::testing::toy_decoder(1, 256, 5);
+    let recipe = Recipe {
+        pins: Pins::default().kept(INT4_FORM),
+        ..Recipe::default()
+    };
+    let settings = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let cfg = BoundedKvConfig {
+        mode: BoundedKvMode::Merge,
+        sinks: 64,
+        merged: 64,
+        window: 64,
+        slack: 64,
+        ..BoundedKvConfig::default()
+    };
+    let err = Engine::open_bounded(g, 256, &recipe, &settings, cfg)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("float kept cache"), "{err}");
+}

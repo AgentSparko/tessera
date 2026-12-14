@@ -48,6 +48,31 @@ pub(crate) fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&P
     }
 }
 
+/// Fails when `form` is not a float dtype.
+fn check_float_kept(form: &str) -> Result<(), Error> {
+    if tessera_graph::DType::float_named(form).is_some() {
+        return Ok(());
+    }
+    Err(Error::Graph(VerifyError {
+        node: None,
+        error: TypeError {
+            kind: ErrorKind::Placement,
+            message: format!("bounded kv requires float kept cache (f32, bf16, fp8), not {form}"),
+        },
+    }))
+}
+
+/// Fails when `recipe` pins a non-float kept cache form.
+pub(crate) fn check_recipe(recipe: &Recipe) -> Result<(), Error> {
+    check_float_kept(recipe.pins.kept.name())?;
+    for spot in &recipe.pins.spots {
+        if let Some(form) = spot.kept {
+            check_float_kept(form.name())?;
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Opens an engine with bounded global KV cache rewriting.
     pub fn open_bounded(
@@ -74,6 +99,7 @@ impl Engine {
                 let Some(at) = plan.kept.iter().position(|&(k, _)| k == id) else {
                     continue;
                 };
+                check_float_kept(plan.kept[at].1.form.name())?;
                 let width = plan.kept_info[at].width as usize;
                 if width != l.kv_heads * dim {
                     return Err(Error::Graph(VerifyError {
