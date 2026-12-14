@@ -14,6 +14,25 @@ pub(crate) enum SessionIntent {
     Conversation,
 }
 
+impl SessionIntent {
+    /// Turn detection in effect until the client sets its own.
+    pub fn vad(self) -> ServerVad {
+        let mut vad = ServerVad::default();
+        if self == Self::Conversation {
+            vad.silence_duration_ms = 200;
+        }
+        vad
+    }
+
+    /// Conversations use the smallest supported lookahead.
+    pub fn lookahead(self, supported: &[usize]) -> Option<usize> {
+        match self {
+            Self::Conversation => supported.iter().copied().min(),
+            Self::Transcription => None,
+        }
+    }
+}
+
 /// Mutable session configuration mirrored in session events.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
@@ -127,7 +146,7 @@ fn parse_format_value(v: &Value) -> Result<AudioFormat, &'static str> {
     }
 }
 
-fn parse_vad(v: &Value, current: Option<ServerVad>) -> Result<Option<ServerVad>, &'static str> {
+fn parse_vad(v: &Value, current: ServerVad) -> Result<Option<ServerVad>, &'static str> {
     if v.is_null() {
         return Ok(None);
     }
@@ -141,7 +160,7 @@ fn parse_vad(v: &Value, current: Option<ServerVad>) -> Result<Option<ServerVad>,
     if kind != "server_vad" {
         return Err("only turn_detection.type `server_vad` is supported");
     }
-    let mut cfg = current.unwrap_or_default();
+    let mut cfg = current;
     if let Some(t) = obj.get("threshold").filter(|v| !v.is_null()) {
         cfg.threshold = t
             .as_f64()
@@ -243,7 +262,7 @@ fn parse_input_fields(
     obj: &serde_json::Map<String, Value>,
     keys: (&str, &str, &str),
     params: (&str, &str),
-    current_vad: Option<ServerVad>,
+    current_vad: ServerVad,
     eid: &Option<String>,
     patch: &mut SessionPatch,
 ) -> Result<(), ProtoError> {
@@ -269,7 +288,7 @@ fn parse_input_fields(
 
 fn parse_update(
     obj: &serde_json::Map<String, Value>,
-    current_vad: Option<ServerVad>,
+    current_vad: ServerVad,
     eid: Option<String>,
 ) -> Result<ClientEvent, ProtoError> {
     let session = obj
@@ -325,10 +344,7 @@ fn parse_update(
 }
 
 /// Parses one JSON client event from a WebSocket text frame.
-pub(crate) fn parse_client(
-    text: &str,
-    current_vad: Option<ServerVad>,
-) -> Result<ClientEvent, ProtoError> {
+pub(crate) fn parse_client(text: &str, current_vad: ServerVad) -> Result<ClientEvent, ProtoError> {
     let val: Value = serde_json::from_str(text).map_err(|e| {
         ProtoError::invalid("invalid_json", format!("malformed JSON: {e}"), None, None)
     })?;

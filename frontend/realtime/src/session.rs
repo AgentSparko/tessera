@@ -6,7 +6,7 @@ use crate::protocol::{
     buffer_committed, error_event, parse_client, session_event, speech_started, speech_stopped,
     transcript_delta, transcript_done,
 };
-use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
+use crate::vad::{EnergyVad, TurnManager, VadAction};
 use serde_json::Value;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -36,6 +36,7 @@ pub(crate) struct RealtimeSession {
     diar: Option<Box<dyn DiarStream>>,
     audio: AudioIn,
     turns: TurnManager,
+    default_lookahead: Option<usize>,
     state: SessionState,
     hook: Box<dyn ResponseHook>,
     event_seq: u64,
@@ -91,6 +92,11 @@ impl RealtimeSession {
         config: StreamAsrConfig,
         speaker_diarization: bool,
     ) -> Result<Self, tessera_tasks::Error> {
+        let default_lookahead = intent.lookahead(&asr.info().supported_lookaheads);
+        let config = StreamAsrConfig {
+            lookahead: config.lookahead.or(default_lookahead),
+            ..config
+        };
         let stream = asr.open_stream(&config)?;
         let diar = if speaker_diarization {
             Some(asr.open_diarizer().ok_or_else(|| {
@@ -104,7 +110,7 @@ impl RealtimeSession {
         };
         let sid = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let format = AudioFormat::default();
-        let vad = Some(ServerVad::default());
+        let vad = Some(intent.vad());
         let state = SessionState {
             id: format!("sess_{sid:06}"),
             model,
@@ -121,6 +127,7 @@ impl RealtimeSession {
             diar,
             audio: AudioIn::new(format),
             turns: TurnManager::new(vad, detector),
+            default_lookahead,
             state,
             hook: Box::new(NoopResponse),
             event_seq: 0,
@@ -219,7 +226,7 @@ impl RealtimeSession {
     }
 
     fn handle_text(&mut self, text: &str, tx: &WsSender) -> std::io::Result<()> {
-        let event = match parse_client(text, self.turns.vad()) {
+        let event = match parse_client(text, self.turns.vad().unwrap_or(self.state.intent.vad())) {
             Ok(ev) => ev,
             Err(err) => return self.send_err(tx, err),
         };
@@ -259,7 +266,7 @@ impl RealtimeSession {
             next_asr.prompt = prompt;
         }
         if let Some(lookahead) = patch.lookahead {
-            next_asr.lookahead = lookahead;
+            next_asr.lookahead = lookahead.or(self.default_lookahead);
         }
         if next_asr != self.state.asr {
             match self.asr.open_stream(&next_asr) {

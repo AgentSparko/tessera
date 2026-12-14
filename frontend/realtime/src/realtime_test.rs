@@ -89,9 +89,6 @@ impl StreamAsr for Mock {
         if lang == "xx" {
             return Err(Box::new(Refused("bad language".into(), "language")));
         }
-        if !cfg.lookahead.is_none_or(|la| matches!(la, 0 | 3 | 6 | 13)) {
-            return Err(Box::new(Refused("bad lookahead".into(), "lookahead")));
-        }
         Ok(Box::new(MockStream(lang, 0, 0, self.0)))
     }
     fn open_diarizer(&self) -> Option<Box<dyn DiarStream>> {
@@ -140,34 +137,67 @@ fn append(s: &mut TcpStream, raw: &[u8]) {
     );
     send_frame(s, 0x1, m.as_bytes());
 }
-fn start_ws(stub: Arc<dyn StreamAsr>, spy: Option<Arc<Mutex<Vec<String>>>>) -> TcpStream {
+fn handshake(
+    query: &str,
+    handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
+) -> (TcpStream, Vec<u8>) {
     let listener = tcp_bind().unwrap();
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        run(listener, Limits::default(), move |r| {
-            let headers = accept(r, &["realtime"]).unwrap();
-            let i = SessionIntent::Transcription;
-            let o = RealtimeSession::open(stub.clone(), "m".into(), i, Default::default(), false);
-            let sess = match &spy {
-                Some(s) => o.unwrap().with_hook(Box::new(Spy(s.clone()))),
-                None => o.unwrap(),
-            };
-            let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
-            Response {
-                status: 101,
-                body: Body::Upgrade { headers, run },
-            }
-        })
-    });
+    std::thread::spawn(move || run(listener, Limits::default(), handler));
     let mut s = tcp_connect(addr).unwrap();
-    s.write_all(b"GET /v1/realtime?intent=transcription HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(s, "GET /v1/realtime?{query} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
     let (mut head, mut b) = (Vec::new(), [0u8; 1]);
     while !head.ends_with(b"\r\n\r\n") {
         s.read_exact(&mut b).unwrap();
         head.push(b[0]);
     }
+    (s, head)
+}
+fn start_ws(stub: Arc<dyn StreamAsr>, spy: Option<Arc<Mutex<Vec<String>>>>) -> TcpStream {
+    let (s, head) = handshake("intent=transcription", move |r| {
+        let headers = accept(r, &["realtime"]).unwrap();
+        let i = SessionIntent::Transcription;
+        let o = RealtimeSession::open(stub.clone(), "m".into(), i, Default::default(), false);
+        let sess = match &spy {
+            Some(s) => o.unwrap().with_hook(Box::new(Spy(s.clone()))),
+            None => o.unwrap(),
+        };
+        let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
+        Response {
+            status: 101,
+            body: Body::Upgrade { headers, run },
+        }
+    });
     assert!(head.starts_with(b"HTTP/1.1 101 "));
     s
+}
+fn model(stub: Arc<Mock>) -> Model {
+    Model {
+        info: Info {
+            name: "m".into(),
+            context: 1024,
+        },
+        tokens: stub,
+        chat: None,
+        default_effort: None,
+        default_thinking_budget: None,
+        default_sampling: Default::default(),
+        generator: None,
+        embed: None,
+        image: None,
+        video: None,
+        score: None,
+        decide: None,
+        diarize: None,
+        speech: None,
+        stream_asr: None,
+        detect: None,
+        strict: false,
+        asks: None,
+        tune: None,
+    }
 }
 #[test]
 fn realtime_pipeline() {
@@ -205,30 +235,7 @@ fn realtime_pipeline() {
     let got = Mock(false).transcribe(&vec![0.0; 1700], &c).unwrap();
     assert_eq!(got, "auto:w1 tail");
     let stub = Arc::new(Mock(false));
-    let mut m = Model {
-        info: Info {
-            name: "m".into(),
-            context: 1024,
-        },
-        tokens: stub.clone(),
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
-        generator: None,
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
-        diarize: None,
-        speech: None,
-        stream_asr: None,
-        detect: None,
-        strict: false,
-        asks: None,
-        tune: None,
-    };
+    let mut m = model(stub.clone());
     let req = Request {
         method: "GET".into(),
         path: "/v1/realtime".into(),
@@ -241,7 +248,10 @@ fn realtime_pipeline() {
     assert_eq!(route(&m, &req).status, 426);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut s = start_ws(stub.clone(), Some(seen.clone()));
-    assert_eq!(read_json(&mut s)["type"], "transcription_session.created");
+    let created = read_json(&mut s);
+    assert_eq!(created["type"], "transcription_session.created");
+    let vad = &created["session"]["turn_detection"];
+    assert_eq!(vad["silence_duration_ms"], 500);
     let u1 = r#"{"type":"transcription_session.update","session":{"input_audio_format":"g711_ulaw","input_audio_transcription":{"language":"en","lookahead":3},"turn_detection":null}}"#;
     assert_eq!(ask(&mut s, u1)["type"], "transcription_session.updated");
     let bad = r#"{"type":"session.update","event_id":"e1","session":{"input_audio_transcription":{"language":"xx"}}}"#;
@@ -266,6 +276,23 @@ fn realtime_pipeline() {
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
     assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let (mut s, _) = handshake("intent=conversation", move |r| route(&m, r));
+    let session = &read_json(&mut s)["session"];
+    assert_eq!(session["input_audio_transcription"]["lookahead"], 0);
+    assert_eq!(session["turn_detection"]["silence_duration_ms"], 200);
+    let up = r#"{"type":"session.update","session":{"input_audio_format":{"type":"audio/pcm","rate":16000},"input_audio_transcription":{"lookahead":6}}}"#;
+    let updated = ask(&mut s, up);
+    assert_eq!(
+        updated["session"]["input_audio_transcription"]["lookahead"],
+        6
+    );
+    let mut pcm = sine(960);
+    pcm.extend([0; 6400]);
+    append(&mut s, &pcm);
+    let stopped = std::iter::repeat_with(|| read_json(&mut s)).nth(3).unwrap();
+    assert_eq!(stopped["type"], "input_audio_buffer.speech_stopped");
+    assert_eq!(stopped["audio_end_ms"], 260);
 }
 
 struct StubDiar(usize);
