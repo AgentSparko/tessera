@@ -204,21 +204,33 @@ fn shortcut(wide: &Tensor, x: &Tensor, [h, w]: [u64; 2], io: [u64; 2], pair: boo
 }
 
 /// One head over every pixel, with a residual.
-fn attend(m: &Model, d: &Decoder, x: &Tensor, [pixels, width]: [u64; 2]) -> Tensor {
+fn attend(m: &Model, c: &Config, d: &Decoder, x: &Tensor, [pixels, width]: [u64; 2]) -> Tensor {
     let h = x.rms_norm(&d.attn_norm, EPS);
     let qkv = d.qkv.apply(&h);
-    let head = |i: u64| {
-        qkv.slice(2, i * width, width)
-            .reshape(shape(&[pixels, 1, width]))
-    };
     let scale = 1.0 / (width as f32).sqrt();
-    let o = m.attend(
-        Mask::Bidirectional,
-        scale,
-        [&head(0), &head(1), &head(2)],
-        None,
-    );
-    x.add(&d.proj.apply(&o.reshape(shape(&[pixels, width]))))
+    let o = if c.max_seqs == 1 {
+        let flat = |i: u64| {
+            qkv.slice(2, i * width, width)
+                .reshape(vec![Seqs * pixels, width.into()])
+        };
+        let probs = flat(0).matmul_rows(&flat(1)).scale(scale).softmax();
+        probs
+            .matmul_rows(&flat(2).permute(&[1, 0]))
+            .reshape(shape(&[pixels, width]))
+    } else {
+        let head = |i: u64| {
+            qkv.slice(2, i * width, width)
+                .reshape(shape(&[pixels, 1, width]))
+        };
+        m.attend(
+            Mask::Bidirectional,
+            scale,
+            [&head(0), &head(1), &head(2)],
+            None,
+        )
+        .reshape(shape(&[pixels, width]))
+    };
+    x.add(&d.proj.apply(&o))
 }
 
 /// RGBA in `[-1, 1]` per pixel, `[Seqs, pixels, out]`.
@@ -232,7 +244,7 @@ pub fn forward(m: &Model, c: &Config, d: &Decoder, tokens: &Tensor, ids: &[Tenso
         .conv(&d.post_quant.apply(&x), &ids[0], [h * w, c.latent]);
     let [mut x] = m.composite(Composite::Layer, || {
         let x = d.mid[0].apply(&x, &ids[0], [h * w, top, top]);
-        let x = attend(m, d, &x, [h * w, top]);
+        let x = attend(m, c, d, &x, [h * w, top]);
         [d.mid[1].apply(&x, &ids[0], [h * w, top, top])]
     });
     let mut level = 0;

@@ -11,13 +11,14 @@ use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
 use tessera_bundle::family::qwen_image_vae::{config as vae_config, decoder as vae_decoder};
 use tessera_bundle::taps::tapped;
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen_image::host::{
     Pipeline, Schedule, causal_lists, ids, prompt, rgba_bytes, sinusoids, system,
 };
 use tessera_engine::qwen_image::{LATENT, TIME};
 use tessera_engine::vae::TAPS;
-use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_engine::{Compute, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight};
 use tessera_tokenize::hf::Hf;
 
 /// Text encoder, tokenizer, dropped system rows, max prompt rows.
@@ -46,8 +47,24 @@ struct Pictures(Model, Vec<Tensor>, usize, usize);
 
 impl Pictures {
     fn open(dir: &Path, settings: &Settings, side: usize, cfg: &Overrides) -> Result<Self, Error> {
-        let (graph, weights, sides) = vae_decoder(dir, side as u64, cfg)?;
-        let mut model = Model::open(graph, &Recipe::default(), settings)?;
+        let (graph, mut weights, sides) = vae_decoder(dir, side as u64, cfg)?;
+        let mut pins = Pins::default().activations(BF16_FORM);
+        for (meta, weight) in graph.weights.iter().zip(&mut weights) {
+            if meta.ty.shape.0.len() >= 2
+                && let Weight::Floats(tensor) = weight
+            {
+                let name = PathSeg::dotted(&meta.path);
+                let packed = BF16_FORM.pack(tensor.floats()?);
+                *weight = Weight::Packed(BF16_FORM, packed);
+                pins = pins.pin(&name, BF16_FORM);
+            }
+        }
+        let recipe = Recipe {
+            pins,
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let mut model = Model::open(graph, &recipe, settings)?;
         model.load(&weights)?;
         let list = |&[s, _]: &[u64; 2]| {
             Tensor::u32(
