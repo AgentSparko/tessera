@@ -62,6 +62,31 @@ fn utf8_and_headers() {
     assert!(parse_header(&[0x09, 0x80, 0, 0, 0, 0], true, &mut frag).is_err());
     assert!(parse_header(&[0x88, 0x81, 0, 0, 0, 0], true, &mut frag).is_err());
     assert!(parse_header(&[0x80, 0x80, 0, 0, 0, 0], true, &mut frag).is_err());
+    assert!(parse_header(&[0x88, 0xFE, 0, 2, 0, 0, 0, 0], true, &mut frag).is_err());
+    assert!(parse_header(&[0x81, 0xFE, 0, 10, 0, 0, 0, 0], true, &mut frag).is_err());
+    let listener = tcp_bind().unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut c = tcp_connect(addr).unwrap();
+    let (srv, _) = listener.accept().unwrap();
+    let mut ws = WebSocket::server(srv, Vec::new(), 1024).unwrap();
+    ws.set_read_timeout(Some(std::time::Duration::from_millis(20)))
+        .unwrap();
+    let mask = [1, 2, 3, 4];
+    let body = b"hello world";
+    let mut raw = vec![0x81, 0x80 | body.len() as u8];
+    raw.extend_from_slice(&mask);
+    raw.extend(body.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]));
+    c.write_all(&raw[..9]).unwrap();
+    let err = ws.recv().unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+    c.write_all(&raw[9..]).unwrap();
+    assert_eq!(
+        ws.recv().unwrap(),
+        Some(Message::Text("hello world".into()))
+    );
 }
 
 #[test]

@@ -113,6 +113,13 @@ impl WsSender {
     }
 }
 
+struct PendingFrame {
+    ft: FrameType,
+    mask: Mask,
+    buf: Vec<u8>,
+    filled: usize,
+}
+
 /// Blocking full-duplex RFC 6455 server WebSocket connection.
 pub struct WebSocket {
     reader: TcpStream,
@@ -121,6 +128,7 @@ pub struct WebSocket {
     frag: FragmentState,
     utf8: Utf8Validator,
     frag_buf: Vec<u8>,
+    pending: Option<PendingFrame>,
     max_msg: usize,
     /// Servers need masked frames in. Clients need unmasked.
     require_mask: bool,
@@ -153,6 +161,7 @@ impl WebSocket {
             frag: FragmentState::None,
             utf8: Utf8Validator::new(),
             frag_buf: Vec::new(),
+            pending: None,
             max_msg,
             require_mask: server,
         })
@@ -164,6 +173,15 @@ impl WebSocket {
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.set_read_timeout(timeout)
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let guard = self
+            .writer
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("ws writer poisoned"))?;
+        guard.stream.set_write_timeout(timeout)
     }
 
     pub fn close(&mut self, code: u16, reason: &str) -> io::Result<()> {
@@ -194,21 +212,16 @@ impl WebSocket {
         }
     }
 
-    fn read_payload(&mut self, len: usize, mask: &mut Mask) -> io::Result<Vec<u8>> {
-        if len > self.max_msg {
-            let _ = self.writer.close(1009, "message too large");
-            return Err(io::Error::new(ErrorKind::InvalidData, "message too large"));
-        }
-        let mut out = vec![0u8; len];
-        let mut filled = 0usize;
-        while filled < len {
-            let took = self.ring.take(&mut out[filled..]);
+    fn fill_pending(&mut self) -> io::Result<(FrameType, Vec<u8>)> {
+        let p = self.pending.as_mut().expect("pending frame");
+        while p.filled < p.buf.len() {
+            let took = self.ring.take(&mut p.buf[p.filled..]);
             if took > 0 {
-                filled += took;
+                p.filled += took;
                 continue;
             }
             let n = loop {
-                match self.reader.read(&mut out[filled..]) {
+                match self.reader.read(&mut p.buf[p.filled..]) {
                     Ok(n) => break n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
@@ -217,19 +230,32 @@ impl WebSocket {
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
-            filled += n;
+            p.filled += n;
         }
-        mask.apply_slice(&mut out);
-        Ok(out)
+        let mut done = self.pending.take().expect("pending frame");
+        done.mask.apply_slice(&mut done.buf);
+        Ok((done.ft, done.buf))
     }
 
     /// Receives the next complete message, answering pings automatically.
     pub fn recv(&mut self) -> io::Result<Option<Message>> {
         loop {
-            let Some((ft, len, mut mask)) = self.read_header()? else {
-                return Ok(None);
-            };
-            let data = self.read_payload(len, &mut mask)?;
+            if self.pending.is_none() {
+                let Some((ft, len, mask)) = self.read_header()? else {
+                    return Ok(None);
+                };
+                if len > self.max_msg {
+                    let _ = self.writer.close(1009, "message too large");
+                    return Err(io::Error::new(ErrorKind::InvalidData, "message too large"));
+                }
+                self.pending = Some(PendingFrame {
+                    ft,
+                    mask,
+                    buf: vec![0u8; len],
+                    filled: 0,
+                });
+            }
+            let (ft, data) = self.fill_pending()?;
             match ft {
                 FrameType::Ping => self.writer.write_typed(FrameType::Pong, &data)?,
                 FrameType::Pong => {}

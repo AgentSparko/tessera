@@ -118,14 +118,24 @@ pub(crate) fn parse_header(
     if require_mask != masked {
         return Err(bad("invalid frame mask flag"));
     }
-    let (mut payload_len, mut off) = match buf[1] & 0x7F {
-        126 => (usize::from(u16::from_be_bytes([buf[2], buf[3]])), 4usize),
+    let raw_len = buf[1] & 0x7F;
+    let (mut payload_len, mut off) = match raw_len {
+        126 => {
+            let n = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            if n < 126 {
+                return Err(bad("non-minimal 16-bit frame length"));
+            }
+            (n, 4usize)
+        }
         127 => {
             let raw = u64::from_be_bytes([
                 buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
             ]);
             if (raw & (1u64 << 63)) != 0 {
                 return Err(bad("64-bit payload length high bit set"));
+            }
+            if raw <= u64::from(u16::MAX) {
+                return Err(bad("non-minimal 64-bit frame length"));
             }
             let n = usize::try_from(raw).map_err(|_| bad("frame length overflow"))?;
             (n, 10usize)
@@ -144,7 +154,7 @@ pub(crate) fn parse_header(
         if !fin {
             return Err(bad("control frames must not be fragmented"));
         }
-        if payload_len > 125 {
+        if raw_len > 125 || payload_len > 125 {
             return Err(bad("control frame payload exceeds 125 bytes"));
         }
     }
@@ -187,6 +197,9 @@ pub(crate) fn parse_header(
                 return Err(bad("close frame payload length cannot be 1"));
             }
             let code = if payload_len >= 2 {
+                if buf.len() < off + 2 {
+                    return Err(bad("truncated close header"));
+                }
                 let mut pair = [buf[off], buf[off + 1]];
                 mask.apply_slice(&mut pair);
                 let code = u16::from_be_bytes(pair);
