@@ -93,17 +93,6 @@ impl Adler32 {
         }
     }
 
-    #[inline]
-    fn push_zero(&mut self) {
-        self.b += self.a;
-        self.rem -= 1;
-        if self.rem == 0 {
-            self.a %= ADLER_MOD;
-            self.b %= ADLER_MOD;
-            self.rem = ADLER_NMAX;
-        }
-    }
-
     fn update(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let take = bytes.len().min(self.rem);
@@ -194,7 +183,7 @@ pub fn encode(image: &Image) -> Vec<u8> {
                 block_left = open_block(&mut out, &mut remaining);
             }
             out.push(0);
-            adler.push_zero();
+            adler.update(&[0]);
             block_left -= 1;
             let mut slice = row;
             while !slice.is_empty() {

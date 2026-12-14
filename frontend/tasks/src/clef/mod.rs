@@ -5,8 +5,8 @@ mod record;
 mod record_test;
 
 use crate::Error;
-use crate::api::{Decide, Decided, Record, Scored, Tokens};
-use crate::worker::Worker;
+use crate::api::{Decide, Decided, Record, Scored};
+use crate::worker::{Words, Worker};
 use record::{Encoded, refused};
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
@@ -74,16 +74,7 @@ impl Clef {
         let bounds = [limits.rows, limits.fields, limits.options].map(|n| n as u64);
         let head = clef_head::open(dir, bounds, config)?;
         reading.finish();
-        let recipe = Recipe {
-            pins: h.pins,
-            ..Recipe::default()
-        };
-        let count = h.graph.weights.len() as u32;
-        let compiling = progress.step("compile", Unit::Items, None);
-        let mut backbone = Model::open(h.graph, &recipe, settings)?;
-        compiling.finish();
-        h.weights
-            .each_counted(progress, count, |_| None, |at, w| backbone.load_one(at, w))?;
+        let backbone = crate::flow::load((h.graph, h.weights, h.pins), settings, progress)?;
         let ple = h.ple.map(PleStore::open).transpose()?;
         let recipe = Recipe {
             pins: head.pins,
@@ -98,10 +89,6 @@ impl Clef {
             lexicon,
             limits,
         })
-    }
-
-    pub fn tokenizer(&self) -> &Hf {
-        &self.tokenizer
     }
 
     /// The backbone's last hidden state of each prompt row.
@@ -216,15 +203,8 @@ impl Decide for Worker<Clef> {
     }
 }
 
-impl Tokens for Worker<Clef> {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.run(move |c| c.tokenizer().encode_special(&text))?
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        self.run(move |c| c.tokenizer().decode(&ids))
-            .unwrap_or_default()
+impl Words for Clef {
+    fn words(&self) -> &Hf {
+        &self.tokenizer
     }
 }

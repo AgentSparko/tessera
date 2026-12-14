@@ -442,6 +442,11 @@ pub fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
     (Value::Object(spent), each)
 }
 
+/// Each knob's spot and value.
+fn entries(shape: &Knobs) -> Vec<(String, u64)> {
+    shape.clone().into()
+}
+
 fn spec_knob(spot: &str) -> Option<&str> {
     let (kernel, rest) = spot.split_once(':')?;
     (kernel == "spec").then(|| rest.split_once(',').map_or(rest, |(n, _)| n))
@@ -457,7 +462,7 @@ fn is_boot_spec(spot: &str) -> bool {
 
 /// Rejects `spec:*` knobs inside a drafter recipe.
 pub fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
-    for (spot, _) in Vec::<(String, u64)>::from(shape.clone()) {
+    for (spot, _) in entries(shape) {
         if spec_knob(&spot).is_some() {
             return Err(format!(
                 "draft recipe cannot set spec:* knob `{spot}`: set it on target recipe"
@@ -469,10 +474,8 @@ pub fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
 
 /// Returns `shape` with all `spec:*` entries removed.
 pub fn without_spec(shape: &Knobs) -> Knobs {
-    let kept: Vec<(String, u64)> = Vec::<(String, u64)>::from(shape.clone())
-        .into_iter()
-        .filter(|(spot, _)| spec_knob(spot).is_none())
-        .collect();
+    let mut kept = entries(shape);
+    kept.retain(|(spot, _)| spec_knob(spot).is_none());
     Knobs::try_from(kept).expect("subset of validated knobs")
 }
 
@@ -502,10 +505,7 @@ pub fn reload_plan(target_changed: bool, target_live: bool, has_draft: bool) -> 
 /// Whether `now` and `next` differ on any non-live `spec` knob.
 pub fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
     let keep = |e: &(String, u64)| is_boot_spec(&e.0);
-    let (na, nb) = (
-        Vec::<(String, u64)>::from(now.shape.clone()),
-        Vec::<(String, u64)>::from(next.shape.clone()),
-    );
+    let (na, nb) = (entries(&now.shape), entries(&next.shape));
     !na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
@@ -514,10 +514,7 @@ pub fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
     let (mut a, mut b) = (now.clone(), next.clone());
     (a.shape, b.shape) = (Knobs::default(), Knobs::default());
     let keep = |e: &(String, u64)| !is_live_entry(&e.0);
-    let (na, nb) = (
-        Vec::<(String, u64)>::from(now.shape.clone()),
-        Vec::<(String, u64)>::from(next.shape.clone()),
-    );
+    let (na, nb) = (entries(&now.shape), entries(&next.shape));
     a == b && na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
@@ -527,6 +524,19 @@ struct ProfileState {
     waiting: bool,
     attached: usize,
     aborted: Option<String>,
+}
+
+impl ProfileState {
+    /// Fails when the worker stopped or aborted.
+    fn alive(&self) -> Result<(), String> {
+        if let Some(err) = &self.aborted {
+            return Err(err.clone());
+        }
+        if self.attached == 0 {
+            return Err("model stopped before returning a profile".into());
+        }
+        Ok(())
+    }
 }
 
 /// Profile delivery channel waking waiters on worker stop or error.
@@ -552,12 +562,7 @@ impl ProfileWait<'_> {
             if let Some(ranks) = s.ready.take() {
                 return Ok(ranks);
             }
-            if let Some(err) = &s.aborted {
-                return Err(err.clone());
-            }
-            if s.attached == 0 {
-                return Err("model stopped before returning a profile".into());
-            }
+            s.alive()?;
             s = self.0.1.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -605,24 +610,13 @@ impl ProfileBus {
     /// Rejects dead or aborted workers before a measure runs.
     pub fn check(&self) -> Result<(), String> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = &s.aborted {
-            return Err(err.clone());
-        }
-        if s.attached == 0 {
-            return Err("model stopped before returning a profile".into());
-        }
-        Ok(())
+        s.alive()
     }
 
     /// Arms delivery for the profile flushed after the current hold.
     pub fn arm(&self) -> Result<ProfileWait<'_>, String> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = &s.aborted {
-            return Err(err.clone());
-        }
-        if s.attached == 0 {
-            return Err("model stopped before returning a profile".into());
-        }
+        s.alive()?;
         s.ready = None;
         s.waiting = true;
         Ok(ProfileWait(self))

@@ -1,6 +1,6 @@
 use crate::api::{
     BoundingBox, Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection, Image,
-    Info, Model, SamplingDefaults, Tokens,
+    Info, Model,
 };
 use crate::detect::codec::{
     EmbedCache, ExtraKpts, LetterboxScratch, decode_full, decode_keypoints, default_labels,
@@ -46,44 +46,21 @@ impl Detect for MockDetect {
     }
 }
 
-impl Tokens for MockDetect {
-    fn encode(&self, _: &str) -> Result<Vec<u32>, crate::Error> {
-        Err("no tokenizer".into())
-    }
-    fn decode(&self, _: &[u32]) -> String {
-        String::new()
-    }
-}
-
 fn mock_model(with_detect: bool) -> Model {
-    let d = Arc::new(MockDetect);
+    let d: Arc<dyn Detect> = Arc::new(MockDetect);
+    let info = Info {
+        name: "yolo26n".into(),
+        context: 0,
+    };
+    let detect = with_detect.then_some(d);
     Model {
-        info: Info {
-            name: "yolo26n".into(),
-            context: 0,
-        },
-        tokens: d.clone(),
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: SamplingDefaults::default(),
-        generator: None,
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
-        diarize: None,
-        speech: None,
-        stream_asr: None,
-        detect: with_detect.then_some(d),
-        strict: false,
-        asks: None,
-        tune: None,
+        info,
+        detect,
+        ..crate::audio::audio_test::stub_model(None)
     }
 }
 
-fn encode_b64(bytes: &[u8]) -> String {
+pub(crate) fn encode_b64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {

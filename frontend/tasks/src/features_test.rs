@@ -19,10 +19,8 @@ fn matches_torch() {
     let got = f.encode(&["a yellow rubber duck", "a red potion on a table"]);
     let (got, want) = (got.unwrap().concat(), r.floats("embeds").unwrap());
     // Each row by its own largest value: outliers reach thousands.
-    for (g, w) in got
-        .chunks(want.len() / 128)
-        .zip(want.chunks(want.len() / 128))
-    {
+    let row = want.len() / 128;
+    for (g, w) in got.chunks(row).zip(want.chunks(row)) {
         let scale = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let worst = (g.iter().zip(w)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(worst < 1e-4 * scale, "off {worst} of {scale}");

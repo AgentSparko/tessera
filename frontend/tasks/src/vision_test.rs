@@ -3,24 +3,7 @@ use super::embed::format_chat;
 use super::png;
 use super::vision::tower::expand_prompt;
 use super::vision::{decode_base64, decode_image, decode_uri};
-
-fn b64_enc(bytes: &[u8]) -> String {
-    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for g in bytes.chunks(3) {
-        let n = (u32::from(g[0]) << 16)
-            | (u32::from(*g.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*g.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            out.push(if i > g.len() {
-                '='
-            } else {
-                ALPHA[((n >> (18 - 6 * i)) & 63) as usize] as char
-            });
-        }
-    }
-    out
-}
+use crate::detect_test::encode_b64;
 
 #[test]
 fn decode_and_format() {
@@ -30,12 +13,12 @@ fn decode_and_format() {
         rgba: vec![128u8; 32 * 32 * 4],
     };
     let png_bytes = png::encode(&rgba);
-    let raw = decode_uri(&format!("data:image/png;base64,{}", b64_enc(&png_bytes))).unwrap();
+    let raw = decode_uri(&format!("data:image/png;base64,{}", encode_b64(&png_bytes))).unwrap();
     assert_eq!(raw, png_bytes);
     assert_eq!(decode_base64(" aGVs\n bG8= ").unwrap(), b"hello");
     assert!(decode_base64("ab=c").is_err() && decode_base64("abc").is_err());
     let big: Vec<u8> = (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect();
-    assert_eq!(decode_base64(&b64_enc(&big)).unwrap(), big);
+    assert_eq!(decode_base64(&encode_b64(&big)).unwrap(), big);
     let rgb = decode_image(&raw).unwrap();
     assert_eq!((rgb.width, rgb.height), (32, 32));
     let msgs = vec![EmbedMessage {

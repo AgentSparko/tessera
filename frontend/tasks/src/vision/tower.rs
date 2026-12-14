@@ -6,17 +6,13 @@ use tessera_bundle::DecoderVision;
 pub(crate) use tessera_engine::codec::MakeInputs;
 use tessera_engine::codec::{Params, RawSpan, Tower, VisionCodec};
 use tessera_engine::progress::Progress;
-use tessera_engine::{Dtype, Model, Recipe, Settings, Tensor, VisualPrompt, VisualSpan};
+use tessera_engine::{Dtype, Graph, Model, Pins, Recipe, Settings, Tensor, VisualPrompt};
+use tessera_engine::{VisualSpan, Weight};
 
 pub(crate) type ModelReply = mpsc::Sender<Result<Vec<f32>, String>>;
 pub(crate) type ModelJob<I> = (I, ModelReply);
 pub(crate) type ModelJobs<I> = Mutex<mpsc::Sender<ModelJob<I>>>;
-pub(crate) type LoadedParts<M> = (
-    tessera_engine::Graph,
-    Vec<tessera_engine::Weight>,
-    tessera_engine::Pins,
-    M,
-);
+pub(crate) type LoadedParts<M> = (Graph, Vec<Weight>, Pins, M);
 
 /// Spawns a worker hosting one `Model`. Sizing plans `largest` too.
 pub(crate) fn spawn_model_worker<I, M, L, F>(
@@ -33,58 +29,70 @@ where
     F: Fn(I) -> Vec<Tensor> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<ModelJob<I>>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<M, String>>();
     // Sizing counts the tower: load in the caller's scopes.
     let open = crate::worker::scoped(move || {
         let (graph, weights, pins, meta) = load()?;
-        let mut recipe = Recipe {
-            pins,
-            ..Recipe::default()
-        };
-        if recipe.pins.is_native() {
-            recipe.dtype.push(Dtype::new(":operand", "f32")?);
-            recipe.settle();
-        }
-        let opened = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
-        let mut model = opened.map_err(|e| e.to_string())?;
+        let mut model = open_stage((graph, weights, pins), &settings, true)?;
         if let Some(make) = largest {
             model.plan_for(&make()).map_err(|e| e.to_string())?;
         }
         Ok((model, meta))
     });
-    std::thread::Builder::new()
-        .name(thread_name.into())
-        .spawn(move || {
-            let mut model = match open() {
-                Ok((model, meta)) => {
-                    let _ = ready_tx.send(Ok(meta));
-                    model
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-            while let Ok((packed, reply)) = rx.recv() {
-                let inputs = into_tensors(packed);
-                let res = model
-                    .run(&inputs)
-                    .map_err(|e| e.to_string())
-                    .and_then(|out| {
-                        let mut all = Vec::new();
-                        for t in &out {
-                            all.extend_from_slice(t.floats().map_err(|e| e.to_string())?);
-                        }
-                        Ok(all)
-                    });
-                let _ = reply.send(res);
-            }
-        })?;
-    let meta = ready_rx
-        .recv()
-        .map_err(|_| format!("{thread_name} worker exited before loading"))?
-        .map_err(Error::from)?;
+    let meta = spawn_ready(thread_name, open, move |mut model: Model| {
+        while let Ok((packed, reply)) = rx.recv() {
+            let _ = reply.send(run_floats(&mut model, &into_tensors(packed)));
+        }
+    })?;
     Ok((Mutex::new(tx), meta))
+}
+
+/// Runs `open` on thread `name`, then `serve` with its state.
+pub(crate) fn spawn_ready<S, M: Send + 'static>(
+    name: &str,
+    open: impl FnOnce() -> Result<(S, M), String> + Send + 'static,
+    serve: impl FnOnce(S) + Send + 'static,
+) -> Result<M, Error> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<M, String>>();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || match open() {
+            Ok((state, meta)) => {
+                let _ = ready_tx.send(Ok(meta));
+                serve(state);
+            }
+            Err(e) => drop(ready_tx.send(Err(e))),
+        })?;
+    let ready = ready_rx.recv();
+    let meta = ready.map_err(|_| format!("{name} worker exited before loading"))?;
+    meta.map_err(Error::from)
+}
+
+/// Every output of `model` on `inputs`, end to end.
+pub(crate) fn run_floats(model: &mut Model, inputs: &[Tensor]) -> Result<Vec<f32>, String> {
+    let out = model.run(inputs).map_err(|e| e.to_string())?;
+    let mut all = Vec::new();
+    for t in &out {
+        all.extend_from_slice(t.floats().map_err(|e| e.to_string())?);
+    }
+    Ok(all)
+}
+
+/// Opens a tower stage, with `f32` operands when asked.
+pub(crate) fn open_stage(
+    (graph, weights, pins): (Graph, Vec<Weight>, Pins),
+    settings: &Settings,
+    f32_operands: bool,
+) -> Result<Model, String> {
+    let mut recipe = Recipe {
+        pins,
+        ..Recipe::default()
+    };
+    if f32_operands && recipe.pins.is_native() {
+        recipe.dtype.push(Dtype::new(":operand", "f32")?);
+        recipe.settle();
+    }
+    let progress = Progress::default();
+    Model::open_loaded(graph, &recipe, settings, &weights, &progress).map_err(|e| e.to_string())
 }
 
 /// Running multimodal vision tower for chat prompts.

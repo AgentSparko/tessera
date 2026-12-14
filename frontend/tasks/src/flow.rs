@@ -198,6 +198,14 @@ pub trait Hook {
     ) -> Result<(), Error>;
 }
 
+/// Guided velocity: `neg` moved toward `pos` by `scale`.
+pub(crate) fn guide(pos: &[f32], mut neg: Vec<f32>, scale: f32) -> Vec<f32> {
+    for (b, p) in neg.iter_mut().zip(pos) {
+        *b += scale * (p - *b);
+    }
+    neg
+}
+
 /// Euler steps from `x` over `sigmas`, through `velocity`.
 pub(crate) fn euler(
     x: &mut [f32],

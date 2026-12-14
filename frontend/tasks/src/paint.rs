@@ -1,8 +1,8 @@
 //! Prompts to 16x16 sprites by masked diffusion.
 
 use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes, Tokens};
-use crate::worker::Worker;
+use crate::api::{GenerateImage, Image, Sizes};
+use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::Overrides;
@@ -264,16 +264,9 @@ impl GenerateImage for Worker<Painter> {
     }
 }
 
-impl Tokens for Worker<Painter> {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.run(move |p| p.tokenizer.encode_special(&text))?
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        let decoded = self.run(move |p| p.tokenizer.decode(&ids));
-        decoded.unwrap_or_default()
+impl Words for Painter {
+    fn words(&self) -> &Hf {
+        &self.tokenizer
     }
 }
 

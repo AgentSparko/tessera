@@ -45,19 +45,11 @@ fn b64_chunk(src: &[u8], dst: &mut [u8]) -> Result<(), u8> {
     let (in_quads, _) = src.as_chunks::<4>();
     let (out_trips, _) = dst.as_chunks_mut::<3>();
     for (s, o) in in_quads.iter().zip(out_trips.iter_mut()) {
-        let a = B64_LUT[s[0] as usize];
-        let b = B64_LUT[s[1] as usize];
-        let c = B64_LUT[s[2] as usize];
-        let d = B64_LUT[s[3] as usize];
+        let [a, b, c, d] = s.map(|x| B64_LUT[x as usize]);
         if (a | b | c | d) >= 64 {
-            for v in [a, b, c, d] {
-                if v == B64_WS {
-                    return Err(B64_WS);
-                }
-            }
-            for v in [a, b, c, d] {
-                if v == B64_PAD {
-                    return Err(B64_PAD);
+            for code in [B64_WS, B64_PAD] {
+                if [a, b, c, d].contains(&code) {
+                    return Err(code);
                 }
             }
             return Err(B64_BAD);
@@ -108,14 +100,9 @@ fn decode_b64_clean(src: &[u8]) -> Result<Vec<u8>, u8> {
             return Err(code);
         }
     }
-    let a = B64_LUT[tail[0] as usize];
-    let b = B64_LUT[tail[1] as usize];
-    let c = B64_LUT[tail[2] as usize];
-    let d = B64_LUT[tail[3] as usize];
-    for v in [a, b, c, d] {
-        if v == B64_WS {
-            return Err(B64_WS);
-        }
+    let [a, b, c, d] = [tail[0], tail[1], tail[2], tail[3]].map(|x| B64_LUT[x as usize]);
+    if [a, b, c, d].contains(&B64_WS) {
+        return Err(B64_WS);
     }
     if a >= 64 || b >= 64 {
         return Err(if a == B64_PAD || b == B64_PAD {
@@ -164,12 +151,8 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, Error> {
             Err(_) => return Err("invalid base64 character".into()),
         }
     }
-    let mut clean = Vec::with_capacity(raw.len());
-    for &b in raw {
-        if !b.is_ascii_whitespace() {
-            clean.push(b);
-        }
-    }
+    let mut clean = raw.to_vec();
+    clean.retain(|b| !b.is_ascii_whitespace());
     if clean.is_empty() {
         return Ok(Vec::new());
     }

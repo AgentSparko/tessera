@@ -1,11 +1,11 @@
 //! FLUX.2 klein: a prompt to a picture.
 
 use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes, Tokens};
+use crate::api::{GenerateImage, Image, Sizes};
 use crate::features::Features;
-use crate::flow::{Flow, Flow3, Hook, Scripted, euler};
+use crate::flow::{Flow, Flow3, Hook, Scripted, euler, guide};
 use crate::pictures::Pictures;
-use crate::worker::Worker;
+use crate::worker::{Words, Worker};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
@@ -168,7 +168,7 @@ fn words(dir: &Path) -> PathBuf {
 }
 
 /// Total safetensors bytes across text encoder, transformer and VAE.
-pub(crate) fn weight_bytes(dir: &Path) -> u64 {
+fn weight_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     for sub in ["text_encoder", "transformer", "vae"] {
         let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
@@ -184,6 +184,14 @@ pub(crate) fn weight_bytes(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Whether stages load one at a time, and device memory.
+pub(crate) fn offloaded(dir: &Path, settings: &Settings) -> (bool, u64) {
+    let platform = tessera_engine::sizer::platform(settings);
+    let bytes = weight_bytes(dir);
+    let offload = platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
+    (offload, platform.memory)
 }
 
 /// The models, loaded once or per stage on small devices.
@@ -276,12 +284,8 @@ impl Klein {
         }
         let tokenizer = Hf::open(&words(&dir).join("tokenizer.json"))?;
         let counting = tessera_engine::sizer::counting();
-        let platform = tessera_engine::sizer::platform(&settings);
-        let bytes = weight_bytes(&dir);
-        let offload =
-            platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
+        let (offload, memory) = offloaded(&dir, &settings);
         if offload && !settings.weight_streaming {
-            let memory = platform.memory;
             let why = format!(
                 "klein keeps one stage loaded on a device with {memory} bytes. \
                  --allow-weight-streaming loads each stage per picture"
@@ -324,11 +328,6 @@ impl Klein {
             }
         }
         Ok(klein)
-    }
-
-    /// The text model's tokenizer.
-    pub fn tokenizer(&self) -> &Hf {
-        &self.tokenizer
     }
 
     /// A picture `patch * side` pixels a side, from `noise` latents.
@@ -377,14 +376,10 @@ impl Klein {
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
         let velocity = |x: &[f32], at| {
             let pos = flow.velocity(x, &text, side, at)?;
-            let Some(neg) = &neg else {
-                return Ok(pos);
-            };
-            let mut base = flow.velocity(x, neg, side, at)?;
-            for (b, p) in base.iter_mut().zip(&pos) {
-                *b += guidance * (p - *b);
+            match &neg {
+                Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, side, at)?, guidance)),
+                None => Ok(pos),
             }
-            Ok(base)
         };
         euler(&mut x, &mut times, side, hook, velocity)?;
         if self.offload {
@@ -430,15 +425,20 @@ impl Worker<Klein> {
 }
 
 /// A pipeline that paints square pictures from prompts.
-pub(crate) trait Paint: 'static {
+pub(crate) trait Paint: Words {
     /// Pixels a token, most tokens a side, default size.
     fn extent(&self) -> [usize; 3];
     /// Tokens a side per size step.
     const STEP: usize;
     /// Values per latent token.
     const WIDTH: usize;
-    fn words(&self) -> &Hf;
     fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error>;
+}
+
+impl Words for Klein {
+    fn words(&self) -> &Hf {
+        &self.tokenizer
+    }
 }
 
 impl Paint for Klein {
@@ -447,10 +447,6 @@ impl Paint for Klein {
 
     fn extent(&self) -> [usize; 3] {
         [self.patch, self.largest, 512]
-    }
-
-    fn words(&self) -> &Hf {
-        self.tokenizer()
     }
 
     fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
@@ -482,18 +478,5 @@ impl<T: Paint> GenerateImage for Worker<T> {
             let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * T::WIDTH);
             (0..n).map(|i| p.picture(&prompt, side, &one(i))).collect()
         })?
-    }
-}
-
-impl<T: Paint> Tokens for Worker<T> {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.run(move |p| p.words().encode_special(&text))?
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        self.run(move |p| p.words().decode(&ids))
-            .unwrap_or_default()
     }
 }

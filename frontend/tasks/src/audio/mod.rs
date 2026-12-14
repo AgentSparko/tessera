@@ -4,11 +4,12 @@ mod diarize;
 pub mod tower;
 
 #[cfg(test)]
-mod audio_test;
+pub(crate) mod audio_test;
 #[cfg(test)]
 mod diarize_test;
 
 use crate::Error;
+use crate::api::Step;
 use std::f64::consts::PI;
 use std::io::Cursor;
 use symphonia::core::audio::SampleBuffer;
@@ -472,14 +473,12 @@ pub(crate) fn transcribe_audio(
         let mut raw = String::new();
         for step in rx {
             match step {
-                crate::api::Step::Token { text, .. } | crate::api::Step::Text { text, .. } => {
-                    raw.push_str(&text);
-                }
-                crate::api::Step::Done { text, .. } => {
+                Step::Token { text, .. } | Step::Text { text, .. } => raw.push_str(&text),
+                Step::Done { text, .. } => {
                     raw.push_str(&text);
                     break;
                 }
-                crate::api::Step::Logprob(_) | crate::api::Step::Spec(_) => {}
+                Step::Logprob(_) | Step::Spec(_) => {}
             }
         }
         let (lang, text) = codec.parse(&raw, forced_lang);

@@ -6,7 +6,7 @@ use tessera_bundle::Overrides;
 use tessera_bundle::taps::tapped;
 use tessera_chat::{Message, Template};
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_engine::{Model, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 pub struct Features {
@@ -35,16 +35,7 @@ impl Features {
         let reading = progress.step("read model", Unit::Items, None);
         let t = tapped(dirs, [seqs as u64, rows as u64], layers, config)?;
         reading.finish();
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        let count = t.graph.weights.len() as u32;
-        let compiling = progress.step("compile", Unit::Items, None);
-        let mut model = Model::open(t.graph, &recipe, settings)?;
-        compiling.finish();
-        t.weights
-            .each_counted(progress, count, |_| None, |at, w| model.load_one(at, w))?;
+        let model = crate::flow::load((t.graph, t.weights, t.pins), settings, progress)?;
         Ok(Self {
             model,
             tokenizer: t.tokenizer,

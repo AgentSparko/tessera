@@ -63,13 +63,7 @@ pub trait Chat: Send + Sync {
         options: &RenderOptions<'_>,
     ) -> Result<(String, Vec<usize>), Error> {
         let prompt = self.render_options(messages, options)?;
-        let count = messages
-            .iter()
-            .filter_map(|m| m.parts.as_deref())
-            .flatten()
-            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
-            .count();
-        Ok((prompt, (0..count).collect()))
+        Ok((prompt, image_slots(messages)))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
@@ -85,6 +79,15 @@ pub trait Chat: Send + Sync {
     fn marks_data(&self) -> bool {
         false
     }
+}
+
+/// One slot per image part, in order.
+pub(crate) fn image_slots(messages: &[Message]) -> Vec<usize> {
+    let parts = messages.iter().filter_map(|m| m.parts.as_deref()).flatten();
+    let count = parts
+        .filter(|p| matches!(p, MessagePart::ImageUrl {}))
+        .count();
+    (0..count).collect()
 }
 
 /// Settings for one answer, beyond the prompt.

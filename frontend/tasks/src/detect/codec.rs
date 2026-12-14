@@ -14,93 +14,22 @@ use tessera_engine::{Pick, Settings};
 const PAD_BYTE: f32 = 114.0 / 255.0;
 
 /// COCO 2017 class labels in Ultralytics index order.
-pub(crate) const COCO_LABELS: [&str; 80] = [
-    "person",
-    "bicycle",
-    "car",
-    "motorcycle",
-    "airplane",
-    "bus",
-    "train",
-    "truck",
-    "boat",
-    "traffic light",
-    "fire hydrant",
-    "stop sign",
-    "parking meter",
-    "bench",
-    "bird",
-    "cat",
-    "dog",
-    "horse",
-    "sheep",
-    "cow",
-    "elephant",
-    "bear",
-    "zebra",
-    "giraffe",
-    "backpack",
-    "umbrella",
-    "handbag",
-    "tie",
-    "suitcase",
-    "frisbee",
-    "skis",
-    "snowboard",
-    "sports ball",
-    "kite",
-    "baseball bat",
-    "baseball glove",
-    "skateboard",
-    "surfboard",
-    "tennis racket",
-    "bottle",
-    "wine glass",
-    "cup",
-    "fork",
-    "knife",
-    "spoon",
-    "bowl",
-    "banana",
-    "apple",
-    "sandwich",
-    "orange",
-    "broccoli",
-    "carrot",
-    "hot dog",
-    "pizza",
-    "donut",
-    "cake",
-    "chair",
-    "couch",
-    "potted plant",
-    "bed",
-    "dining table",
-    "toilet",
-    "tv",
-    "laptop",
-    "mouse",
-    "remote",
-    "keyboard",
-    "cell phone",
-    "microwave",
-    "oven",
-    "toaster",
-    "sink",
-    "refrigerator",
-    "book",
-    "clock",
-    "vase",
-    "scissors",
-    "teddy bear",
-    "hair drier",
-    "toothbrush",
-];
+const COCO_LABELS: &str = concat!(
+    "person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,",
+    "fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow,elephant,",
+    "bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee,skis,snowboard,",
+    "sports ball,kite,baseball bat,baseball glove,skateboard,surfboard,tennis racket,",
+    "bottle,wine glass,cup,fork,knife,spoon,bowl,banana,apple,sandwich,orange,broccoli,",
+    "carrot,hot dog,pizza,donut,cake,chair,couch,potted plant,bed,dining table,toilet,tv,",
+    "laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,refrigerator,",
+    "book,clock,vase,scissors,teddy bear,hair drier,toothbrush",
+);
 
 /// Returns default labels for `nc` classes.
 pub(crate) fn default_labels(nc: usize) -> Vec<String> {
-    if nc == COCO_LABELS.len() {
-        COCO_LABELS.iter().map(|&s| s.to_string()).collect()
+    let coco: Vec<&str> = COCO_LABELS.split(',').collect();
+    if nc == coco.len() {
+        coco.iter().map(|&s| s.to_string()).collect()
     } else {
         (0..nc).map(|i| format!("class_{i}")).collect()
     }
@@ -491,6 +420,14 @@ pub(crate) struct ExtraKpts<'a> {
     pub kpt_dim: usize,
 }
 
+/// Refuses more than `MAX_CLASSES` labels.
+pub(crate) fn check_classes(n: usize) -> Result<(), String> {
+    match n > MAX_CLASSES as usize {
+        true => Err(format!("too many classes: {n} exceeds max {MAX_CLASSES}")),
+        false => Ok(()),
+    }
+}
+
 /// Moves `key` to the back (most-recent) position of `lru`.
 pub(crate) fn touch_lru<T: PartialEq + Clone>(lru: &mut VecDeque<T>, key: &T) {
     if let Some(pos) = lru.iter().position(|k| k == key) {
@@ -716,12 +653,7 @@ impl PromptBank {
         } else {
             cleaned
         };
-        if default_labels.len() > MAX_CLASSES as usize {
-            return Err(format!(
-                "too many classes: {} exceeds max {MAX_CLASSES}",
-                default_labels.len()
-            ));
-        }
+        check_classes(default_labels.len())?;
         let mut bank = Self {
             head,
             clip,
@@ -784,29 +716,15 @@ impl PromptBank {
         requested: Option<&[String]>,
     ) -> Result<ResolvedPrompts, String> {
         let labels = requested.map(clean_labels).unwrap_or_default();
-        if labels.is_empty() {
-            return Ok((
-                self.default_fused.clone(),
-                self.default_labels.clone(),
-                None,
-            ));
-        }
-        if let Ok(Some(ids)) = resolve_classes(Some(&labels), &self.default_labels) {
-            return Ok((
-                self.default_fused.clone(),
-                self.default_labels.clone(),
-                Some(ids),
-            ));
+        let known = resolve_classes(Some(&labels), &self.default_labels);
+        if labels.is_empty() || matches!(known, Ok(Some(_))) {
+            let (fused, labels) = (self.default_fused.clone(), self.default_labels.clone());
+            return Ok((fused, labels, known.ok().flatten()));
         }
         if labels.iter().all(|s| s.parse::<usize>().is_ok()) {
-            resolve_classes(Some(&labels), &self.default_labels)?;
+            known?;
         }
-        if labels.len() > MAX_CLASSES as usize {
-            return Err(format!(
-                "too many classes: {} exceeds max {MAX_CLASSES}",
-                labels.len()
-            ));
-        }
+        check_classes(labels.len())?;
         let fused = self.fuse_cached(&labels)?;
         Ok((fused, labels, None))
     }

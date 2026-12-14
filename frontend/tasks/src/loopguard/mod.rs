@@ -26,15 +26,9 @@ pub enum Mode {
 
 impl Mode {
     fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "log" => Ok(Mode::Log),
-            "phrase" => Ok(Mode::Phrase),
-            "phrase-close" => Ok(Mode::PhraseClose),
-            "close" => Ok(Mode::Close),
-            _ => Err(format!(
-                "mode={s:?}: want log, phrase, phrase-close or close"
-            )),
-        }
+        let all = [Mode::Log, Mode::Phrase, Mode::PhraseClose, Mode::Close];
+        let found = all.into_iter().find(|m| m.name() == s);
+        found.ok_or_else(|| format!("mode={s:?}: want log, phrase, phrase-close or close"))
     }
 
     pub fn name(self) -> &'static str {

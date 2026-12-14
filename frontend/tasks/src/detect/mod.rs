@@ -9,8 +9,8 @@ use crate::api::{
 };
 use crate::vision::decode_image;
 use codec::{
-    FusedLevels, LetterboxMeta, LetterboxScratch, PromptBank, SharedBank, clean_labels,
-    decode_full, default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
+    FusedLevels, LetterboxMeta, LetterboxScratch, PromptBank, SharedBank, check_classes,
+    clean_labels, decode_full, default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
 };
 pub use http::handle_detect;
 use std::cell::RefCell;
@@ -22,7 +22,7 @@ use std::time::Instant;
 use tessera_bundle::family::yolo26::{LoadedYolo26, Yolo26Variant, load_rect_batched};
 use tessera_engine::form::F32_FORM;
 use tessera_engine::progress::Progress;
-use tessera_engine::yolo26::{Config, MAX_CLASSES, spatial_ids};
+use tessera_engine::yolo26::{Config, spatial_ids};
 use tessera_engine::{DimName, Model, Profile, Recipe, Settings, Tensor};
 
 thread_local! {
@@ -151,13 +151,13 @@ impl YoloRunner {
             }
         };
         let mut eff = recipe.clone();
-        let mut merged = pins;
-        if recipe.pins.activations.name() != F32_FORM.name() {
-            merged = merged.activations(recipe.pins.activations);
+        let act = recipe.pins.activations;
+        let act = if act.name() != F32_FORM.name() {
+            act
         } else {
-            merged = merged.activations(F32_FORM);
-        }
-        eff.pins = merged.kept(F32_FORM);
+            F32_FORM
+        };
+        eff.pins = pins.activations(act).kept(F32_FORM);
         let mut model = Model::open_loaded(graph, &eff, settings, &weights, progress)
             .map_err(|e| e.to_string())?;
         let device = model.device();
@@ -280,48 +280,29 @@ impl YoloRunner {
         }
     }
 
-    fn run_static_img(&mut self, img: &Tensor) -> Result<StaticOut, Error> {
-        let mut inputs = Vec::with_capacity(self.ids.len() + 1);
-        for t in &self.ids {
-            inputs.push(t);
-        }
-        inputs.push(img);
+    /// Boxes, scores and keypoints for `img`, then `extra` inputs.
+    fn run_img(&mut self, img: &Tensor, extra: &[Tensor]) -> Result<StaticOut, Error> {
+        let inputs: Vec<&Tensor> = self.ids.iter().chain([img]).chain(extra).collect();
         let outs = self.model.run_refs_static(&inputs, self.ids.len())?;
         let mut iter = outs.into_iter();
         let boxes = iter.next().ok_or("missing boxes output")?.into_f32()?;
         let scores = iter.next().ok_or("missing scores output")?.into_f32()?;
+        // Only detect and pose read a third output.
         let kpts = match iter.next() {
-            Some(t) => Some(t.into_f32()?),
-            None => None,
+            Some(t) if extra.is_empty() => Some(t.into_f32()?),
+            _ => None,
         };
         Ok((boxes, scores, kpts))
     }
 
-    fn run_yoloe_img(
-        &mut self,
-        img: &Tensor,
-        fused: FusedLevels,
-        nc: usize,
-        c3: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>), Error> {
+    /// The open-vocab head's prompt inputs for three levels.
+    fn prompt_inputs(fused: FusedLevels, nc: usize, c3: usize) -> Vec<Tensor> {
         let mut extra = Vec::with_capacity(6);
         for (w, b) in fused {
             extra.push(Tensor::f32(vec![nc, c3], w));
             extra.push(Tensor::f32(vec![nc], b));
         }
-        let mut inputs = Vec::with_capacity(self.ids.len() + 1 + extra.len());
-        for t in &self.ids {
-            inputs.push(t);
-        }
-        inputs.push(img);
-        for t in &extra {
-            inputs.push(t);
-        }
-        let outs = self.model.run_refs_static(&inputs, self.ids.len())?;
-        let mut iter = outs.into_iter();
-        let boxes = iter.next().ok_or("missing boxes output")?.into_f32()?;
-        let scores = iter.next().ok_or("missing scores output")?.into_f32()?;
-        Ok((boxes, scores))
+        extra
     }
 
     /// Runs a batch of `1..=max_batch` preprocessed NHWC `f32` frames.
@@ -336,15 +317,15 @@ impl YoloRunner {
                 let c3 = *c3;
                 let (fused, labels, filter) =
                     bank.borrow_mut().resolve(classes).map_err(Error::from)?;
-                let nc = labels.len();
                 let t_inf = Instant::now();
-                let (boxes, scores) = self.run_yoloe_img(img, fused, nc, c3)?;
+                let extra = Self::prompt_inputs(fused, labels.len(), c3);
+                let (boxes, scores, _) = self.run_img(img, &extra)?;
                 let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
                 (boxes, scores, None, Some(labels), filter, inf_ms)
             }
             RunnerKind::Detect | RunnerKind::Pose { .. } => {
                 let t_inf = Instant::now();
-                let (boxes, scores, kpts) = self.run_static_img(img)?;
+                let (boxes, scores, kpts) = self.run_img(img, &[])?;
                 let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
                 (boxes, scores, kpts, None, None, inf_ms)
             }
@@ -359,20 +340,15 @@ impl YoloRunner {
                 inf_ms,
             }]);
         }
-        let box_n = boxes.len() / batch;
-        let score_n = scores.len() / batch;
-        let kpt_n = kpts.as_ref().map(|k| k.len() / batch).unwrap_or(0);
+        let (box_n, score_n) = (boxes.len() / batch, scores.len() / batch);
+        let kpt_n = kpts.as_ref().map_or(0, |k| k.len() / batch);
+        let part = |v: &[f32], n: usize, i: usize| v[i * n..(i + 1) * n].to_vec();
         let mut out = Vec::with_capacity(batch);
         for i in 0..batch {
-            let b_slice = boxes[i * box_n..(i + 1) * box_n].to_vec();
-            let s_slice = scores[i * score_n..(i + 1) * score_n].to_vec();
-            let k_slice = kpts
-                .as_ref()
-                .map(|k| k[i * kpt_n..(i + 1) * kpt_n].to_vec());
             out.push(InferOut {
-                boxes: b_slice,
-                scores: s_slice,
-                kpts: k_slice,
+                boxes: part(&boxes, box_n, i),
+                scores: part(&scores, score_n, i),
+                kpts: kpts.as_ref().map(|k| part(k, kpt_n, i)),
                 labels: labels.clone(),
                 filter: filter.clone(),
                 inf_ms,
@@ -459,13 +435,7 @@ impl YoloRunner {
             width,
             height,
             detections,
-            timing_ms: DetectTiming {
-                decode: decode_ms,
-                preprocess: pre_ms,
-                inference: out.inf_ms,
-                postprocess: post_ms,
-                total: decode_ms + pre_ms + out.inf_ms + post_ms,
-            },
+            timing_ms: out.timing(decode_ms, pre_ms, post_ms),
         })
     }
 
@@ -490,24 +460,13 @@ fn warm_batch_plans(
     let extra: Vec<Tensor> = match kind {
         RunnerKind::Yoloe { c3, bank } => {
             let nc = bank.borrow().default_labels.len();
-            let mut v = Vec::with_capacity(6);
-            for _ in 0..3 {
-                v.push(Tensor::f32(vec![nc, *c3], vec![0.0f32; nc * *c3]));
-                v.push(Tensor::f32(vec![nc], vec![0.0f32; nc]));
-            }
-            v
+            let level = || (vec![0.0f32; nc * *c3], vec![0.0f32; nc]);
+            YoloRunner::prompt_inputs([level(), level(), level()], nc, *c3)
         }
         RunnerKind::Detect | RunnerKind::Pose { .. } => Vec::new(),
     };
     let mut plan_one = |img: &Tensor| -> Result<(), String> {
-        let mut refs = Vec::with_capacity(ids.len() + 1 + extra.len());
-        for t in ids {
-            refs.push(t);
-        }
-        refs.push(img);
-        for t in &extra {
-            refs.push(t);
-        }
+        let refs: Vec<&Tensor> = ids.iter().chain([img]).chain(&extra).collect();
         model.plan_for_refs(&refs).map_err(|e| e.to_string())
     };
     let big = Tensor::f32(vec![max_batch, px, 3], vec![0.0f32; max_batch * px * 3]);
@@ -527,49 +486,22 @@ fn decode_variant(
     default_labels: &[String],
     filter: Option<&[usize]>,
 ) -> Vec<Detection> {
-    match mode {
-        DetectMode::Detect { nc } => decode_full(
-            &out.boxes,
-            &out.scores,
-            nc,
-            meta,
-            req.conf,
-            req.max_det,
-            default_labels,
-            filter,
-            false,
-            None,
-        ),
-        DetectMode::Pose { nc, kpts, kpt_dim } => decode_full(
-            &out.boxes,
-            &out.scores,
-            nc,
-            meta,
-            req.conf,
-            req.max_det,
-            default_labels,
-            filter,
-            false,
-            out.kpts
-                .as_deref()
-                .map(|raw| codec::ExtraKpts { raw, kpts, kpt_dim }),
-        ),
+    let (nc, labels, filter, agnostic, extra) = match mode {
+        DetectMode::Detect { nc } => (nc, default_labels, filter, false, None),
+        DetectMode::Pose { nc, kpts, kpt_dim } => {
+            let extra = (out.kpts.as_deref()).map(|raw| codec::ExtraKpts { raw, kpts, kpt_dim });
+            (nc, default_labels, filter, false, extra)
+        }
         DetectMode::Yoloe => {
             let labels = out.labels.as_deref().unwrap_or(default_labels);
-            decode_full(
-                &out.boxes,
-                &out.scores,
-                labels.len(),
-                meta,
-                req.conf,
-                req.max_det,
-                labels,
-                out.filter.as_deref(),
-                true,
-                None,
-            )
+            (labels.len(), labels, out.filter.as_deref(), true, None)
         }
-    }
+    };
+    let (conf, max_det) = (req.conf, req.max_det);
+    let (boxes, scores) = (&out.boxes, &out.scores);
+    decode_full(
+        boxes, scores, nc, meta, conf, max_det, labels, filter, agnostic, extra,
+    )
 }
 
 struct InferOut {
@@ -579,6 +511,21 @@ struct InferOut {
     labels: Option<Vec<String>>,
     filter: Option<Vec<usize>>,
     inf_ms: f64,
+}
+
+impl InferOut {
+    /// Stage times in milliseconds, with this inference.
+    fn timing(&self, decode: f64, preprocess: f64, postprocess: f64) -> DetectTiming {
+        let inference = self.inf_ms;
+        let total = decode + preprocess + inference + postprocess;
+        DetectTiming {
+            decode,
+            preprocess,
+            inference,
+            postprocess,
+            total,
+        }
+    }
 }
 
 type InferReply = Result<InferOut, Error>;
@@ -670,36 +617,31 @@ impl Detector {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(DetectInfo, DetectMode), String>>();
         let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
         let worker_pool = pool.clone();
-        let path_owned = path.to_path_buf();
-        let recipe_owned = recipe.clone();
-        let settings_owned = settings.clone();
-        let progress_owned = progress.clone();
+        let (path, recipe) = (path.to_path_buf(), recipe.clone());
+        let (settings, progress) = (settings.clone(), progress.clone());
         let default_sz = image_size as u64;
         let scopes = tessera_engine::sizer::Scopes::current();
 
         std::thread::Builder::new()
             .name("tessera-detect".into())
             .spawn(move || {
-                let first = match scopes.run(|| {
-                    YoloRunner::open_inner(
-                        &path_owned,
-                        default_sz,
-                        default_sz,
-                        max_batch,
-                        &opts,
-                        None,
-                        &recipe_owned,
-                        &settings_owned,
-                        &progress_owned,
-                    )
-                }) {
+                let mut ctx = WorkerCtx {
+                    path,
+                    opts,
+                    max_batch,
+                    shared_bank: None,
+                    recipe,
+                    settings,
+                    default_sz,
+                };
+                let first = match scopes.run(|| ctx.open(default_sz, &progress)) {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let shared_bank = first.shared_bank();
+                ctx.shared_bank = first.shared_bank();
                 let mode = first.detect_mode();
                 let labels = first.labels().to_vec();
                 let info = DetectInfo {
@@ -709,25 +651,9 @@ impl Detector {
                 };
                 let _ = ready_tx.send(Ok((info, mode)));
 
-                let mut runners: HashMap<u64, YoloRunner> = HashMap::new();
-                runners.insert(default_sz, first);
-                let mut dynamic_order: VecDeque<u64> = VecDeque::new();
-                let worker_ctx = WorkerCtx {
-                    path: path_owned,
-                    opts,
-                    max_batch,
-                    shared_bank,
-                    recipe: recipe_owned,
-                    settings: settings_owned,
-                    default_sz,
-                };
-                worker_loop(
-                    rx,
-                    &mut runners,
-                    &mut dynamic_order,
-                    &worker_pool,
-                    &worker_ctx,
-                );
+                let mut runners = HashMap::from([(default_sz, first)]);
+                let mut dynamic_order = VecDeque::new();
+                worker_loop(rx, &mut runners, &mut dynamic_order, &worker_pool, &ctx);
             })
             .map_err(|e| format!("spawn detect worker: {e}"))?;
 
@@ -752,6 +678,23 @@ struct WorkerCtx {
     recipe: Recipe,
     settings: Settings,
     default_sz: u64,
+}
+
+impl WorkerCtx {
+    /// A runner for `sz` pixels a side.
+    fn open(&self, sz: u64, progress: &Progress) -> Result<YoloRunner, String> {
+        YoloRunner::open_inner(
+            &self.path,
+            sz,
+            sz,
+            self.max_batch,
+            &self.opts,
+            self.shared_bank.clone(),
+            &self.recipe,
+            &self.settings,
+            progress,
+        )
+    }
 }
 
 fn same_batch_key(a: &Job, b: &Job) -> bool {
@@ -791,24 +734,20 @@ fn worker_loop(
         }
         let res = runner.infer_batch_jobs(&mut batch, classes.as_deref());
         let keep_pixels = runners.contains_key(&sz);
-        match res {
-            Ok(outs) => {
-                for (job, out) in batch.into_iter().zip(outs) {
-                    if keep_pixels && !job.pixels.is_empty() {
-                        return_pixels(pool, sz, job.pixels);
-                    }
-                    let _ = job.reply.send(Ok(out));
-                }
-            }
+        let replies: Vec<InferReply> = match res {
+            Ok(outs) => outs.into_iter().map(Ok).collect(),
             Err(e) => {
                 let msg = e.to_string();
-                for job in batch {
-                    if keep_pixels && !job.pixels.is_empty() {
-                        return_pixels(pool, sz, job.pixels);
-                    }
-                    let _ = job.reply.send(Err(Error::from(msg.clone())));
-                }
+                (batch.iter())
+                    .map(|_| Err(Error::from(msg.clone())))
+                    .collect()
             }
+        };
+        for (job, reply) in batch.into_iter().zip(replies) {
+            if keep_pixels && !job.pixels.is_empty() {
+                return_pixels(pool, sz, job.pixels);
+            }
+            let _ = job.reply.send(reply);
         }
     }
 }
@@ -829,18 +768,7 @@ fn ensure_runner<'a>(
                 }
             }
         }
-        let r = YoloRunner::open_inner(
-            &ctx.path,
-            sz,
-            sz,
-            ctx.max_batch,
-            &ctx.opts,
-            ctx.shared_bank.clone(),
-            &ctx.recipe,
-            &ctx.settings,
-            &Progress::default(),
-        )
-        .map_err(Error::from)?;
+        let r = ctx.open(sz, &Progress::default()).map_err(Error::from)?;
         runners.insert(sz, r);
         if sz != ctx.default_sz {
             dynamic_order.push_back(sz);
@@ -868,13 +796,7 @@ impl Detect for Detector {
             DetectMode::Yoloe => {
                 if let Some(raw) = req.classes.as_deref() {
                     let cleaned = clean_labels(raw);
-                    if cleaned.len() > MAX_CLASSES as usize {
-                        return Err(format!(
-                            "too many classes: {} exceeds max {MAX_CLASSES}",
-                            cleaned.len()
-                        )
-                        .into());
-                    }
+                    check_classes(cleaned.len())?;
                     if !cleaned.is_empty() && cleaned.iter().all(|s| s.parse::<usize>().is_ok()) {
                         let _ = resolve_classes(Some(&cleaned), &self.info.classes)
                             .map_err(Error::from)?;
@@ -935,13 +857,7 @@ impl Detect for Detector {
             width: img.width,
             height: img.height,
             detections,
-            timing_ms: DetectTiming {
-                decode: decode_ms,
-                preprocess: pre_ms,
-                inference: out.inf_ms,
-                postprocess: post_ms,
-                total: decode_ms + pre_ms + out.inf_ms + post_ms,
-            },
+            timing_ms: out.timing(decode_ms, pre_ms, post_ms),
         })
     }
 }

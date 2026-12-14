@@ -2,10 +2,10 @@
 
 use crate::Error;
 use crate::api::Image;
-use crate::flow::load;
-use crate::klein::{Paint, weight_bytes};
+use crate::flow::{euler, guide, load};
+use crate::klein::{Paint, offloaded};
 use crate::pictures::neighbours;
-use crate::worker::Worker;
+use crate::worker::{Words, Worker};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
@@ -163,13 +163,8 @@ impl QwenImage {
         let pipeline = config.read("pipeline", None, Pipeline::read)?;
         let schedule = schedule(&dir, &config)?;
         let tokenizer = Hf::open(&dir.join("processor/tokenizer.json"))?;
-        let (counting, platform, bytes) = (
-            tessera_engine::sizer::counting(),
-            tessera_engine::sizer::platform(&settings),
-            weight_bytes(&dir),
-        );
-        let offload =
-            platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
+        let counting = tessera_engine::sizer::counting();
+        let (offload, _) = offloaded(&dir, &settings);
         if offload && !settings.weight_streaming {
             return Err("qwen image needs --allow-weight-streaming on this device".into());
         }
@@ -227,23 +222,23 @@ impl QwenImage {
         if self.offload {
             self.text = None;
         }
-        let times = self.schedule.times(rows, self.pipeline.steps);
+        let mut times = self.schedule.times(rows, self.pipeline.steps);
         let flow = match &mut self.flow {
             Some(f) => f,
             None => self.flow.insert(self.open_flow(&quiet)?),
         };
         let mut x = noise.to_vec();
-        for w in times.windows(2) {
-            let mut v = velocity(flow, &x, (&text.0, text.1), side, w[0])?;
-            if let Some((rows, width)) = &neg {
-                let base = velocity(flow, &x, (rows, *width), side, w[0])?;
-                v.iter_mut()
-                    .zip(&base)
-                    .for_each(|(v, b)| *v = b + guidance * (*v - b));
+        let field = |x: &[f32], [t, _]: [f32; 2]| {
+            let pos = velocity(flow, x, (&text.0, text.1), side, t)?;
+            match &neg {
+                Some((rows, width)) => {
+                    let neg = velocity(flow, x, (rows, *width), side, t)?;
+                    Ok(guide(&pos, neg, guidance))
+                }
+                None => Ok(pos),
             }
-            let dt = w[1] - w[0];
-            x.iter_mut().zip(&v).for_each(|(x, v)| *x += dt * v);
-        }
+        };
+        euler(&mut x, &mut times, side, None, field)?;
         if self.offload {
             self.flow = None;
         }
@@ -276,6 +271,12 @@ impl Worker<QwenImage> {
     }
 }
 
+impl Words for QwenImage {
+    fn words(&self) -> &Hf {
+        &self.tokenizer
+    }
+}
+
 impl Paint for QwenImage {
     // Pictures are a multiple of two tokens.
     const STEP: usize = 2;
@@ -283,10 +284,6 @@ impl Paint for QwenImage {
 
     fn extent(&self) -> [usize; 3] {
         [self.patch, self.largest, 1024]
-    }
-
-    fn words(&self) -> &Hf {
-        &self.tokenizer
     }
 
     fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {

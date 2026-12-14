@@ -2,16 +2,15 @@
 
 use crate::Error;
 use crate::api::{Diarization, DiarizeRequest, Params};
-use crate::vision::tower::expand_prompt;
+use crate::vision::tower::{expand_prompt, open_stage, run_floats, spawn_ready};
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
-use tessera_bundle::{DecoderAudio, LoadedAudio, LoadedVision};
+use tessera_bundle::{DecoderAudio, LoadedAudio};
 use tessera_engine::codec::audio::{
     AudioCodec, Encode, Frames, Host, HostTensors, Job, Plan, Profile, Session, Source, Stages,
     Tower,
 };
-use tessera_engine::progress::Progress;
-use tessera_engine::{Dtype, Model, Recipe, Settings, Tensor, VisualPrompt};
+use tessera_engine::{Model, Settings, Tensor, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
 /// The opened encoder stages, in loader order.
@@ -20,31 +19,8 @@ struct Opened(Vec<Model>);
 impl Stages for Opened {
     fn run(&mut self, stage: usize, inputs: &[Tensor]) -> Result<Vec<f32>, Error> {
         let model = self.0.get_mut(stage).ok_or("unknown audio stage")?;
-        let out = model.run(inputs).map_err(|e| e.to_string())?;
-        let mut all = Vec::new();
-        for t in &out {
-            all.extend_from_slice(t.floats().map_err(|e| e.to_string())?);
-        }
-        Ok(all)
+        Ok(run_floats(model, inputs)?)
     }
-}
-
-fn open_stage(
-    stage: LoadedVision,
-    settings: &Settings,
-    f32_operands: bool,
-) -> Result<Model, String> {
-    let mut recipe = Recipe {
-        pins: stage.pins,
-        ..Recipe::default()
-    };
-    if f32_operands && recipe.pins.is_native() {
-        recipe.dtype.push(Dtype::new(":operand", "f32")?);
-        recipe.settle();
-    }
-    let progress = Progress::default();
-    Model::open_loaded(stage.graph, &recipe, settings, &stage.weights, &progress)
-        .map_err(|e| e.to_string())
 }
 
 fn open_stages(
@@ -60,7 +36,8 @@ fn open_stages(
         let stage = loaded
             .next()
             .ok_or_else(|| format!("missing {name} stage"))?;
-        models.push(open_stage(stage, settings, plan.f32_operands)?);
+        let parts = (stage.graph, stage.weights, stage.pins);
+        models.push(open_stage(parts, settings, plan.f32_operands)?);
     }
     if let Some((stage, make)) = plan.largest {
         let model = models.get_mut(stage).ok_or("unknown audio stage")?;
@@ -88,7 +65,6 @@ impl Host for Opening {
 
     fn start(&mut self, mut plan: Plan) -> Result<HostTensors, Error> {
         let (tx, rx) = mpsc::channel::<Job>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<HostTensors, String>>();
         let thread = plan.thread;
         if !tessera_engine::sizer::counting() {
             plan.largest = None;
@@ -96,27 +72,11 @@ impl Host for Opening {
         let (aud, settings) = (self.aud.clone(), self.settings.clone());
         // Sizing counts the tower: load in the caller's scopes.
         let open = crate::worker::scoped(move || open_stages(&aud, &settings, plan));
-        std::thread::Builder::new()
-            .name(thread.into())
-            .spawn(move || {
-                let mut stages = match open() {
-                    Ok((stages, tensors)) => {
-                        let _ = ready_tx.send(Ok(tensors));
-                        stages
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                while let Ok(job) = rx.recv() {
-                    job(&mut stages);
-                }
-            })?;
-        let tensors = ready_rx
-            .recv()
-            .map_err(|_| format!("{thread} worker exited before loading"))?
-            .map_err(Error::from)?;
+        let tensors = spawn_ready(thread, open, move |mut stages: Opened| {
+            while let Ok(job) = rx.recv() {
+                job(&mut stages);
+            }
+        })?;
         self.jobs = Some(Mutex::new(tx));
         Ok(tensors)
     }

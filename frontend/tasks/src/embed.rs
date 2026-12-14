@@ -241,48 +241,41 @@ impl Embedder {
             ..Recipe::default()
         };
         let model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;
-        let (prep, vision) = match e.vision {
-            Some(v) => {
-                let v_recipe = Recipe {
-                    pins: v.pins,
-                    ..Recipe::default()
-                };
-                let v_model =
-                    Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
-                let prep = Prep {
-                    tokenizer: e.tokenizer,
-                    shape,
-                    has_vision: true,
-                    pos_grid: v.pos_grid,
-                    min_pixels: v.min_pixels,
-                    max_pixels: v.max_pixels,
-                    image_token: v.image_token,
-                    max_merged: v.max_merged,
-                    hidden: e.hidden,
-                };
-                let runner = VisionRunner {
-                    model: v_model,
-                    deepstack: v.deepstack,
-                    max_merged: v.max_merged,
-                    hidden: e.hidden,
-                };
-                (Arc::new(prep), Some(runner))
-            }
-            None => (
-                Arc::new(Prep {
-                    tokenizer: e.tokenizer,
-                    shape,
-                    has_vision: false,
-                    pos_grid: 48,
-                    min_pixels: qwen35::MIN_PIXELS,
-                    max_pixels: qwen35::MAX_PIXELS,
-                    image_token: qwen35::IMAGE_TOKEN,
-                    max_merged: 0,
-                    hidden: e.hidden,
-                }),
-                None,
-            ),
+        let mut prep = Prep {
+            tokenizer: e.tokenizer,
+            shape,
+            has_vision: false,
+            pos_grid: 48,
+            min_pixels: qwen35::MIN_PIXELS,
+            max_pixels: qwen35::MAX_PIXELS,
+            image_token: qwen35::IMAGE_TOKEN,
+            max_merged: 0,
+            hidden: e.hidden,
         };
+        let mut vision = None;
+        if let Some(v) = e.vision {
+            let v_recipe = Recipe {
+                pins: v.pins,
+                ..Recipe::default()
+            };
+            let v_model = Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
+            prep = Prep {
+                has_vision: true,
+                pos_grid: v.pos_grid,
+                min_pixels: v.min_pixels,
+                max_pixels: v.max_pixels,
+                image_token: v.image_token,
+                max_merged: v.max_merged,
+                ..prep
+            };
+            vision = Some(VisionRunner {
+                model: v_model,
+                deepstack: v.deepstack,
+                max_merged: v.max_merged,
+                hidden: e.hidden,
+            });
+        }
+        let prep = Arc::new(prep);
         Ok(Self {
             model,
             vision,
@@ -401,12 +394,8 @@ impl Embedder {
                 merged += m;
                 end += 1;
             }
-            let mut chunk_imgs: Vec<&EncodedImage> = Vec::new();
-            for &seq_imgs in &imgs[start..end] {
-                for im in seq_imgs {
-                    chunk_imgs.push(im);
-                }
-            }
+            let chunk_imgs: Vec<&EncodedImage> =
+                imgs[start..end].iter().copied().flatten().collect();
             let vis_outs: Vec<Tensor> = if chunk_imgs.is_empty() {
                 (0..=deepstack)
                     .map(|_| Tensor::zeros(vec![1, hidden], DType::F32))
@@ -414,11 +403,8 @@ impl Embedder {
             } else {
                 let vis_in = qwen35::pack_vision(&chunk_imgs);
                 let raw = self.vision.as_mut().unwrap().model.run(&vis_in)?;
-                let mut reshaped = Vec::with_capacity(raw.len());
-                for t in raw {
-                    reshaped.push(t.reshaped(vec![merged, hidden]));
-                }
-                reshaped
+                let reshape = |t: Tensor| t.reshaped(vec![merged, hidden]);
+                raw.into_iter().map(reshape).collect()
             };
             let mut text_in = qwen35::pack_text(&ids[start..end], &spans[start..end]);
             text_in.extend(vis_outs);
@@ -599,14 +585,8 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
                     drain_batch(&mut guard.pending, limits)
                 };
                 let scope = batch[0].scope.clone();
-                let (mut payloads, mut replies) = (
-                    Vec::with_capacity(batch.len()),
-                    Vec::with_capacity(batch.len()),
-                );
-                for job in batch {
-                    payloads.push(job.payload);
-                    replies.push(job.reply);
-                }
+                let (payloads, replies): (Vec<P>, Vec<_>) =
+                    batch.into_iter().map(|j| (j.payload, j.reply)).unzip();
                 let res = match scope {
                     Some(scope) => scope.run(|| run(&mut target, &payloads)),
                     None => run(&mut target, &payloads),
@@ -709,10 +689,7 @@ impl Threaded {
 
 impl Embed for Threaded {
     fn embed(&self, texts: &[String]) -> Result<Embedded, Error> {
-        let mut inputs = Vec::with_capacity(texts.len());
-        for t in texts {
-            inputs.push(EmbedInput::Text(t.clone()));
-        }
+        let inputs: Vec<EmbedInput> = texts.iter().cloned().map(EmbedInput::Text).collect();
         self.embed_inputs(&inputs, EmbedOptions::default())
     }
 
