@@ -152,6 +152,7 @@ for offline analysis.
 <tr><td colspan="3"><a href="engine"><b>engine/</b></a></td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/codecs"><b>codecs/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/codec">codec/</a></td><td>tessera-codec</td><td>Vision and audio codec traits, their registries and shared code</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/ds41">ds41/</a></td><td>tessera-codec-ds41</td><td>The DeepSeek-V4.1 vision codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/glm53">glm53/</a></td><td>tessera-codec-glm53</td><td>The GLM-5.3 vision codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/hy4">hy4/</a></td><td>tessera-codec-hy4</td><td>The Hy4 vision codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/inkling2">inkling2/</a></td><td>tessera-codec-inkling2</td><td>The Inkling-2 vision codec</td></tr>
@@ -181,6 +182,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/models/core">core/</a></td><td>tessera-models-core</td><td>Parts that model descriptions share</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/dense">dense/</a></td><td>tessera-models-dense</td><td>Dense decoder and encoder model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/diffusion">diffusion/</a></td><td>tessera-models-diffusion</td><td>Diffusion model descriptions and their text and image coders</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/ds41">ds41/</a></td><td>tessera-models-ds41</td><td>DeepSeek-V4.1-Flash model, DSpark drafter, and vision descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/encoders">encoders/</a></td><td>tessera-models-encoders</td><td>Embedding, document and tagging model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>

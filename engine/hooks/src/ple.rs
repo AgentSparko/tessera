@@ -285,6 +285,7 @@ fn hash_table_token(
         }
         return;
     }
+    let pad_c = compress(pad_token);
     let per = cfg.heads() / (m.len() - 1);
     let (mut mix, mut ended) = (0i64, false);
     for (j, &mj) in m.iter().enumerate() {
@@ -292,10 +293,17 @@ fn hash_table_token(
             Some(at) if !ended => history[at],
             _ => pad_token,
         };
-        if stop_at_eos {
-            ended |= j > 0 && raw == pad_token;
-        }
-        mix ^= compress(raw).wrapping_mul(mj);
+        let c = compress(raw);
+        let val = if cfg.token_map.is_some() && c < 0 {
+            ended = true;
+            pad_c
+        } else {
+            if stop_at_eos {
+                ended |= j > 0 && raw == pad_token;
+            }
+            c
+        };
+        mix ^= val.wrapping_mul(mj);
         let heads = j.saturating_sub(1) * per..j * per;
         let sizes = cfg.vocab_sizes[heads.clone()].iter();
         let rows = sizes.zip(&cfg.offsets[heads.clone()]);

@@ -6,6 +6,7 @@ use tessera_rules as _;
 mod bounded;
 mod col_scale;
 mod composite;
+pub mod ds41_vision;
 mod golden;
 mod gpu;
 mod live;

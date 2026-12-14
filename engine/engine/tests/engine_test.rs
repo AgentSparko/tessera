@@ -701,8 +701,8 @@ fn model_honors_reads() {
 
 #[test]
 fn codecs_registered() {
-    for kind in ["glm53", "hy4", "inkling2", "nemotron_parse", "qwen35"] {
-        assert!(tessera_engine::codec::find(kind).is_some(), "{kind}");
+    for k in "ds41 glm53 hy4 inkling2 nemotron_parse qwen35".split_whitespace() {
+        assert!(tessera_engine::codec::find(k).is_some(), "{k}");
     }
 }
 

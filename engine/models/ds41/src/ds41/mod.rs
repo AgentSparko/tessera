@@ -3,22 +3,23 @@
 #[cfg(test)]
 mod ds41_test;
 pub mod dspark;
-#[cfg(test)]
-mod dspark_test;
 mod engram;
 mod moe;
+pub mod vision;
 
-pub use crate::ernie55::Yarn;
 use engram::DsEngram;
 pub use engram::engram_specs;
 pub use moe::{Moe, RotatedMoe, Routed};
+use tessera_models_moe::ernie55::Yarn;
 
-use tessera_models_core::shared::{Stack, Steps, cat, hc_post, part, port, rows};
+use tessera_models_core::shared::{
+    Stack, Steps, cat, hc_post, part, port, push_visual, rows, step_ports_vis,
+};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, DualAttend, Embed, EntryKind, Graph, Kept,
     Linear, Mask, Model, Norm, PathSeg, PoolKv, Role, Size, SparseIndex, Tensor, TensorType,
-    Vector, Weights, pick, step_ports_with,
+    Vector, Weights, pick,
 };
 
 pub(super) const HC: DimName = DimName::named("Hc");
@@ -99,6 +100,7 @@ pub struct Config {
     pub hc_sinkhorn_iters: u64,
     pub engram: Option<EngramCfg>,
     pub eps: f32,
+    pub multimodal: bool,
 }
 
 impl Config {
@@ -161,6 +163,7 @@ impl Config {
                 compressed_vocab: 99_092,
             }),
             eps: 1e-20,
+            multimodal: false,
         }
     }
 
@@ -435,13 +438,16 @@ impl<R: Routed> Ds41<R> {
                 p.pop();
                 e
             });
+            p.push(PathSeg::Field("ffn".into()));
+            let ffn = R::declare(m, &mut p, c);
+            p.pop();
             layers.push(Layer {
                 hc_attn: part(m, &mut p, "hc_attn", &[]),
                 attn_norm: part(m, &mut p, "attn_norm", &[Hidden.into()]),
                 attn,
                 hc_ffn: part(m, &mut p, "hc_ffn", &[]),
                 ffn_norm: part(m, &mut p, "ffn_norm", &[Hidden.into()]),
-                ffn: part(m, &mut p, "ffn", &[]),
+                ffn,
                 engram,
             });
         }
@@ -489,7 +495,8 @@ pub(super) fn rope_heads(
         .into_iter()
         .chain(lead.iter().cloned())
         .collect();
-    crate::ernie55::rope_tail_at(&x.permute(&to), r + 1, nope, cs, [&pre, lead], inv).permute(&back)
+    tessera_models_moe::ernie55::rope_tail_at(&x.permute(&to), r + 1, nope, cs, [&pre, lead], inv)
+        .permute(&back)
 }
 
 fn sinkhorn_row(x: &Tensor, eps: f32) -> Tensor {
@@ -573,7 +580,7 @@ impl Pass<'_> {
     }
 
     fn group_out(&self, o: &Tensor, w: &Linear) -> Tensor {
-        crate::ernie55::group_out_proj(o, w, &self.lead([]), self.step.is_some())
+        tessera_models_moe::ernie55::group_out_proj(o, w, &self.lead([]), self.step.is_some())
     }
 
     fn attn(
@@ -624,7 +631,7 @@ impl Pass<'_> {
                 } else {
                     [cos.clone(), sin.clone()]
                 };
-                let comp_row = crate::ernie55::rope_tail_at(
+                let comp_row = tessera_models_moe::ernie55::rope_tail_at(
                     &pre,
                     feat,
                     NOPE,
@@ -650,7 +657,7 @@ impl Pass<'_> {
                     let k_raw = pre
                         .matmul(ix.wk.as_ref().expect("idx wk"))
                         .rms_norm(ix.k_norm.as_ref().expect("idx k_norm"), c.eps);
-                    let k_row = crate::ernie55::rope_tail_at(
+                    let k_row = tessera_models_moe::ernie55::rope_tail_at(
                         &k_raw,
                         feat,
                         INDEX_NOPE,
@@ -710,7 +717,7 @@ impl Pass<'_> {
                 .reshape(cat(&lead, [Heads.into(), HeadDim.into()]));
             let q = rope_heads(&q_raw, Heads, NOPE, [&cos, &sin], &lead, false);
             let kv_raw = h.matmul(&w.wkv).rms_norm(&w.kv_norm, c.eps);
-            let win_kv = crate::ernie55::rope_tail_at(
+            let win_kv = tessera_models_moe::ernie55::rope_tail_at(
                 &kv_raw,
                 feat,
                 NOPE,
@@ -770,6 +777,7 @@ impl Pass<'_> {
         w: &Ds41<R>,
         tokens: &Tensor,
         ple: Option<&Tensor>,
+        visual: Option<(&Tensor, &Tensor)>,
         tap_layers: &[u64],
     ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
@@ -781,7 +789,12 @@ impl Pass<'_> {
             [&w.yarn_cos_r2, &w.yarn_sin_r2],
         ];
         let body = || {
-            let emb = m.embed(tokens, &w.embed);
+            let base_emb = m.embed(tokens, &w.embed);
+            let emb = match visual {
+                Some((embeds, mask)) => base_emb.mul(&mask.expand(axis, Hidden)).add(embeds),
+                None => base_emb,
+            };
+            let vis_mask = visual.map(|(_, mask)| mask);
             let mut state = emb
                 .reshape(cat(&lead, [1u64.into(), Hidden.into()]))
                 .expand(axis, HC);
@@ -798,7 +811,7 @@ impl Pass<'_> {
                 {
                     let off = slot as u64 * c.engram.as_ref().expect("engram").layer_dim();
                     let raw = ple_t.slice(axis, off, ENGRAM_DIM);
-                    state = eng.apply(c, &state, &raw, &lead);
+                    state = eng.apply(c, &state, &raw, &lead, vis_mask);
                 }
                 if tap_layers.contains(&(l as u64)) {
                     tapped.push(state.mean(axis));
@@ -810,7 +823,8 @@ impl Pass<'_> {
 
                 let [ffn_pre, ffn_post, ffn_comb] = self.hc_mixes(&layer.hc_ffn, &mid);
                 let x_ffn = self.hc_contract(&mid, Some(&attn_pre), &layer.ffn_norm);
-                let [y_ffn] = m.composite(Composite::Moe, || [layer.ffn.apply(m, c, &x_ffn)]);
+                let [y_ffn] =
+                    m.composite(Composite::Moe, || [layer.ffn.apply(m, c, &x_ffn, vis_mask)]);
                 state = self.hc_apply(&mid, &y_ffn, &ffn_post, &ffn_comb);
                 pre_prev = Some(ffn_pre);
             }
@@ -883,15 +897,24 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
         let s = vec![Seqs.into(), Context.into(), ENGRAM_LAYERS * ENGRAM_DIM];
         ports.push(port(Role::Ple, s, DType::F32));
     }
+    if c.multimodal {
+        push_visual(&mut ports, &rows([]), false);
+    }
     let ins = m.entry_many(EntryKind::Forward, &ports);
-    let ple = c.engram.is_some().then(|| &ins[2]);
+    let mut at = 2usize;
+    let ple = c.engram.is_some().then(|| {
+        let t = &ins[at];
+        at += 1;
+        t
+    });
+    let vis = c.multimodal.then(|| (&ins[at], &ins[at + 1]));
     let pass = Pass {
         m: &m,
         c,
         positions: &ins[1],
         step: None,
     };
-    let (logits, _) = pass.run(&w, &ins[0], ple, &[]);
+    let (logits, _) = pass.run(&w, &ins[0], ple, vis, &[]);
     m.finish([(Role::Logits, &logits)])
 }
 
@@ -912,7 +935,9 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
             DType::F32,
         )
     });
-    let ([tokens, positions, slots], ple_in, allowed) = step_ports_with(&m, masked, ple_port);
+    let ([tokens, positions, slots], ple_in, vis_raw, allowed) =
+        step_ports_vis(&m, masked, ple_port, c.multimodal, false);
+    let visual = vis_raw.as_ref().map(|(_, e, mk)| (e, mk));
     let caches = make_caches(&m, c);
     let pass = Pass {
         m: &m,
@@ -920,7 +945,7 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         positions: &positions,
         step: Some((&slots, caches)),
     };
-    let (logits, taps) = pass.run(&w, &tokens, ple_in.as_ref(), &c.stack.taps);
+    let (logits, taps) = pass.run(&w, &tokens, ple_in.as_ref(), visual, &c.stack.taps);
     pick(&m, &logits, allowed.as_ref(), taps.as_ref())
 }
 

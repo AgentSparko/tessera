@@ -6,6 +6,7 @@ mod bailing_test;
 pub mod ds41;
 #[cfg(test)]
 mod ds41_test;
+mod ds41_vision;
 pub mod ergo;
 pub mod ernie55;
 #[cfg(test)]

@@ -360,6 +360,7 @@ struct DsparkWeights<R: Routed> {
 impl<R: Routed> DsparkWeights<R> {
     fn declare(m: &Model, c: &Config, host_embed: bool) -> Self {
         let mut r = Vec::new();
+        let moe_c = c.moe_cfg();
         let rs = [ROPE_POS.into(), ROPE_HALF.into()];
         let embed = (!host_embed).then(|| part(m, &mut r, "embed", &[Vocab.into(), Hidden.into()]));
         let layers = (0..c.stack.layers as usize)
@@ -368,13 +369,16 @@ impl<R: Routed> DsparkWeights<R> {
                 p.push(PathSeg::Field("attn".into()));
                 let attn = DsparkAttn::declare(m, &mut p);
                 p.pop();
+                p.push(PathSeg::Field("ffn".into()));
+                let ffn = R::declare(m, &mut p, &moe_c);
+                p.pop();
                 DsparkLayer {
                     hc_attn: part(m, &mut p, "hc_attn", &[]),
                     attn_norm: part(m, &mut p, "attn_norm", &[Hidden.into()]),
                     attn,
                     hc_ffn: part(m, &mut p, "hc_ffn", &[]),
                     ffn_norm: part(m, &mut p, "ffn_norm", &[Hidden.into()]),
-                    ffn: part(m, &mut p, "ffn", &[]),
+                    ffn,
                 }
             })
             .collect();
@@ -479,8 +483,9 @@ fn dspark_attn(
     let kv_raw = kv_in.matmul(&w.wkv).rms_norm(&w.kv_norm, c.eps);
     let kv_l = [kv_rows.clone()];
     let kv_cs = [cos_kv, sin_kv];
-    let win_kv = crate::ernie55::rope_tail_at(&kv_raw, 1, NOPE, kv_cs, [&kv_l, &kv_l], false)
-        .reshape(vec![kv_rows, 1u64.into(), HeadDim.into()]);
+    let win_kv =
+        tessera_models_moe::ernie55::rope_tail_at(&kv_raw, 1, NOPE, kv_cs, [&kv_l, &kv_l], false)
+            .reshape(vec![kv_rows, 1u64.into(), HeadDim.into()]);
     let swa = win_kv.append(kept, [&p.kv_slots, &p.kv_pos]);
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
     let mask = Mask::Back(c.sliding_window + c.block_size - 1);
@@ -559,7 +564,7 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let mid = hc_apply_at(&state, &y_a, &apost, &acomb, &lead);
             let [fpre, fpost, fcomb] = hc_mixes_at(&layer.hc_ffn, &mid, &lead, hc_cfg, eps_cfg);
             let x_f = hc_collapse_at(&mid, Some(&apre), &lead).rms_norm(&layer.ffn_norm, c.eps);
-            let [y_f] = m.composite(Composite::Moe, || [layer.ffn.apply(&m, &moe_c, &x_f)]);
+            let [y_f] = m.composite(Composite::Moe, || [layer.ffn.apply(&m, &moe_c, &x_f, None)]);
             state = hc_apply_at(&mid, &y_f, &fpost, &fcomb, &lead);
             pre_prev = Some(fpre);
         }
@@ -595,8 +600,9 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let (rl, by) = ([Rows.into()], [&ctx_slots, &ctx_pos]);
     for (i, l) in w.layers.iter().enumerate() {
         let kv_raw = main_x2.matmul(&l.attn.wkv).rms_norm(&l.attn.kv_norm, c.eps);
-        let win_kv = crate::ernie55::rope_tail_at(&kv_raw, 1, NOPE, cs2, [&rl, &rl], false)
-            .reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
+        let win_kv =
+            tessera_models_moe::ernie55::rope_tail_at(&kv_raw, 1, NOPE, cs2, [&rl, &rl], false)
+                .reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
         let _ = win_kv.append(&kept[i], by);
     }
     m.finish([])

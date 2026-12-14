@@ -1,8 +1,8 @@
 //! DeepSeek-V4.1 host Engram injection and hash-table layout.
 
 use super::{Config, ENGRAM_DIM, HC};
-use crate::hy4::pcg64_odd_multipliers;
 use tessera_models_core::shared::{cat, part};
+use tessera_models_moe::hy4::pcg64_odd_multipliers;
 use tessera_trace::DimName::Hidden;
 use tessera_trace::{Act, DType, DimExpr, Linear, Model, PathSeg, Shape, Tensor, TensorType};
 
@@ -35,7 +35,14 @@ impl DsEngram {
     }
 
     /// Applies vectorized gated Engram injection to 4-stream hyper state `h`.
-    pub(super) fn apply(&self, c: &Config, h: &Tensor, raw: &Tensor, lead: &[DimExpr]) -> Tensor {
+    pub(super) fn apply(
+        &self,
+        c: &Config,
+        h: &Tensor,
+        raw: &Tensor,
+        lead: &[DimExpr],
+        vis_mask: Option<&Tensor>,
+    ) -> Tensor {
         let axis = lead.len() as u32;
         let hc_hid = cat(lead, [HC.into(), Hidden.into()]);
         let kv = raw.matmul(&self.wkv);
@@ -47,12 +54,16 @@ impl DsEngram {
         let q_n = h.rms(c.eps).mul(&self.q_weight);
         let k_n = keys.rms(c.eps).mul(&self.k_weight);
         let scale = (c.stack.hidden as f32).sqrt();
-        let gate = q_n
+        let mut gate_hc = q_n
             .mul(&k_n)
             .mean(axis + 1)
             .scale(scale)
             .act(Act::SignedSqrt)
-            .act(Act::Sigmoid)
+            .act(Act::Sigmoid);
+        if let Some(mask) = vis_mask {
+            gate_hc = gate_hc.mul(&mask.expand(axis, HC));
+        }
+        let gate = gate_hc
             .reshape(cat(lead, [HC.into(), 1u64.into()]))
             .expand(axis + 1, Hidden);
         h.add(&value.mul(&gate))

@@ -1,10 +1,10 @@
-use super::dspark::{Config, stepper, stepper_host_embed};
-use super::{Config as TargetCfg, Moe, RotatedMoe};
 use tessera_graph::{DimName, Graph, Parts, PathSeg, Placement, verify};
 use tessera_interp::{Store, Tensor, run_kept, run_parts};
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{Device, Pins, Wants, lower, lower_upto};
-use tessera_models_core::dflash_shard;
+use tessera_models::dflash_shard;
+use tessera_models::ds41::dspark::{Config, stepper, stepper_host_embed};
+use tessera_models::ds41::{Config as TargetCfg, Moe, RotatedMoe};
 use tessera_rules as _;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;

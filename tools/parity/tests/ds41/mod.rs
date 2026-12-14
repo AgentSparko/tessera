@@ -1,8 +1,11 @@
 //! DeepSeek-V4.1-Flash parity suite.
 
+mod dspark_test;
+mod vision_test;
+
 use tessera_models::ds41::{Config, Moe, program, stepper};
 use tessera_parity::{Spec, Stepper, suite};
-use tessera_trace::Composite::{Model, Moe as MoeRegion};
+use tessera_trace::Composite::{Attention, Model, Moe as MoeRegion};
 use tessera_trace::Graph;
 
 fn small() -> Graph {
@@ -23,7 +26,7 @@ const SPEC: Spec = Spec {
     name: "ds41",
     release,
     parameters: 551_880_870_656,
-    regions: &[(MoeRegion, 40), (Model, 1)],
+    regions: &[(Attention, 40), (MoeRegion, 40), (Model, 1)],
     stepper: Some(STEPPER),
     small: Some(small),
     files: &[],

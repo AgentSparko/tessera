@@ -570,7 +570,7 @@ impl DsaAttn {
 }
 
 /// Clamped SwiGLU: `silu(min(gate, lim)) * clamp(up, -lim, lim)`.
-pub(crate) fn clamped_swiglu(gate: Tensor, up: Tensor, limit: Option<f32>) -> Tensor {
+pub fn clamped_swiglu(gate: Tensor, up: Tensor, limit: Option<f32>) -> Tensor {
     match limit {
         Some(lim) => gate.min(lim).act(Act::Silu).mul(&up.min(lim).max(-lim)),
         None => gate.act(Act::Silu).mul(&up),

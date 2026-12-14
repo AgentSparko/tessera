@@ -2341,6 +2341,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-codec-ds41"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
 name = "tessera-codec-glm53"
 version = "0.1.0"
 dependencies = [
@@ -2789,6 +2798,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tessera-codec",
+ "tessera-codec-ds41",
  "tessera-codec-glm53",
  "tessera-codec-hy4",
  "tessera-codec-inkling2",
@@ -3294,6 +3304,7 @@ dependencies = [
  "tessera-models-core",
  "tessera-models-dense",
  "tessera-models-diffusion",
+ "tessera-models-ds41",
  "tessera-models-encoders",
  "tessera-models-moe",
  "tessera-trace",
@@ -3342,6 +3353,22 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-models-core",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-ds41"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models-core",
+ "tessera-models-moe",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]

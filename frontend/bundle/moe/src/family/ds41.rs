@@ -1,5 +1,6 @@
 //! DeepSeek-V4.1-Flash (`deepseek_v41`) config, weight rules, and host Engram PLE.
 
+use super::ds41_vision;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::error::Error;
@@ -8,13 +9,14 @@ use std::io::{Read as IoRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle_core::Weights;
-use tessera_bundle_core::arch::{Ask, Spot, push_rules};
+use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_rules, streamed};
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::parts::Family;
+use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::{
-    Config, EngramCfg, IndexCfg, Moe, RotatedMoe, Yarn, engram_specs, program, rope_tables, stepper,
+    Config, EngramCfg, IndexCfg, Moe, RotatedMoe, engram_specs, program, rope_tables, stepper,
 };
+use tessera_engine::ernie55::Yarn;
 use tessera_engine::{Filed, PleConfig, PleRowFormat, PleShard, PleTable, Stack};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -201,22 +203,49 @@ impl Offer for Ds41Offer {
     }
 }
 
-const FAMILY: Family<Config> = Family {
-    config: parse_config,
-    open: |dir, manifest, cfg| {
+fn build(ask: &Ask, is_step: bool) -> Result<Built> {
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if is_step && ds41_vision::has_vision(ask.dir, ask.json, ask.manifest, ask.overrides)? {
+        cfg.multimodal = true;
+    }
+    let inner = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
+    let offer: Box<dyn Offer> = Box::new(Ds41Offer::with_rope(inner, &cfg));
+    streamed(
+        offer,
+        ask,
+        is_step,
+        cfg,
+        |c| &mut c.stack,
+        rules,
+        [
+            program::<Moe>,
+            stepper::<Moe>,
+            program::<RotatedMoe>,
+            stepper::<RotatedMoe>,
+        ],
+    )
+}
+
+fn part(_: &Arch, cut: &Cut) -> Result<Part> {
+    let mut cfg = parse_config(cut.json, cut.sized(4096))?;
+    if ds41_vision::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)? {
+        cfg.multimodal = true;
+    }
+    let layers = cfg.stack.layers;
+    let open_cfg = cfg.clone();
+    let open = move |dir: &Path, manifest: Option<&str>| -> Result<Box<dyn Offer>> {
         let inner = tessera_bundle_core::offer(dir, manifest)?;
-        Ok(Box::new(Ds41Offer::with_rope(inner, cfg)))
-    },
-    rules: |_| Box::new(rules),
-    stack: |c| &mut c.stack,
-    traces: [
-        program::<Moe>,
-        stepper::<Moe>,
-        program::<RotatedMoe>,
-        stepper::<RotatedMoe>,
-    ],
-    part_context: 4096,
-};
+        Ok(Box::new(Ds41Offer::with_rope(inner, &open_cfg)))
+    };
+    from_opened(
+        cut,
+        cfg,
+        layers,
+        rules,
+        [stepper::<Moe>, stepper::<RotatedMoe>],
+        open,
+    )
+}
 
 tessera_bundle_core::arch!(
     "ds41",
@@ -225,10 +254,11 @@ tessera_bundle_core::arch!(
         Spot::Type("deepseek_v41_text"),
         Spot::Class("DeepseekV41ForCausalLM"),
     ],
-    step: |_, ask| FAMILY.build(ask, true),
-    forward: |_, ask| FAMILY.build(ask, false),
-    part: |_, cut| FAMILY.part(cut),
+    step: |_, ask| build(ask, true),
+    forward: |_, ask| build(ask, false),
+    part: part,
     ple: ple,
+    vision: ds41_vision::vision,
 );
 
 #[derive(Deserialize)]
@@ -369,6 +399,7 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         hc_sinkhorn_iters: h.hc_sinkhorn_iters.unwrap_or(20),
         engram,
         eps: h.rms_norm_eps.unwrap_or(1e-20),
+        multimodal: false,
     })
 }
 
@@ -427,6 +458,12 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
         }
         let ffn = format!("{at}.ffn");
         push_rules(&mut rules, &ffn, &ffn, "router=gate router_bias=gate.bias");
+        if c.multimodal {
+            rules.push((
+                format!("{ffn}.router_bias_vl"),
+                format!("{ffn}.gate.bias_vl"),
+            ));
+        }
         push_rules(
             &mut rules,
             &format!("{ffn}.shared"),
@@ -509,13 +546,18 @@ pub(crate) fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
     let idx: StIndex = serde_json::from_str(&std::fs::read_to_string(&idx_path)?)?;
     let specs = engram_specs(eng)?;
     let tok = tessera_tokenize::hf::Hf::open_dir(ask.dir)?;
-    let (token_map, cvocab) = tok.compressed_vocab()?;
+    let (mut token_map, cvocab) = tok.compressed_vocab()?;
     if cvocab as u64 != eng.compressed_vocab {
         return Err(format!(
             "engram compressed vocab {cvocab} != config {}",
             eng.compressed_vocab
         )
         .into());
+    }
+    if let Some(vis) = ds41_vision::vision(ask)?
+        && let Some(slot) = token_map.get_mut(vis.image_token as usize)
+    {
+        *slot = -1;
     }
     let mut tables = Vec::with_capacity(specs.len());
     for sp in specs {

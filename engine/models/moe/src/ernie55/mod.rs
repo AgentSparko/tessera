@@ -447,7 +447,7 @@ fn scale_by_one(x: &Tensor, s: &Vector, shape: Vec<DimExpr>) -> Tensor {
     x.reshape(with_one).mul_vector(s).reshape(shape)
 }
 
-pub(crate) fn rope_tail_at(
+pub fn rope_tail_at(
     x: &Tensor,
     ax: u32,
     nope: DimName,
@@ -469,7 +469,7 @@ pub(crate) fn rope_tail_at(
         .concat(&re.concat(&ro).reshape(cat(pre, [ROPE.into()])))
 }
 
-pub(crate) fn group_out_proj(o: &Tensor, w: &Linear, lead: &[DimExpr], step: bool) -> Tensor {
+pub fn group_out_proj(o: &Tensor, w: &Linear, lead: &[DimExpr], step: bool) -> Tensor {
     let n_rows = if step { Rows.into() } else { Seqs * Context };
     let og = o.reshape(vec![n_rows, O_GROUPS.into(), O_GROUP_IN.into()]);
     let wo = w

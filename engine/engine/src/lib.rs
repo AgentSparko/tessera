@@ -1,6 +1,7 @@
 //! Graphs on runners: decode loops and single launches.
 
 // Linking the crates registers their rules and codecs.
+use tessera_codec_ds41 as _;
 use tessera_codec_glm53 as _;
 use tessera_codec_hy4 as _;
 use tessera_codec_inkling2 as _;

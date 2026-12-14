@@ -10,6 +10,7 @@ description = "Model descriptions, traced into graphs"
 tessera-models-core = { workspace = true }
 tessera-models-dense = { workspace = true }
 tessera-models-diffusion = { workspace = true }
+tessera-models-ds41 = { workspace = true }
 tessera-models-encoders = { workspace = true }
 tessera-models-moe = { workspace = true }
 tessera-trace = { workspace = true }
