@@ -666,6 +666,53 @@ enum Stopped {
     Retune(Parked, Box<Asked>),
 }
 
+/// Drains jobs, yields before compute, and steps once.
+pub(super) fn step_serve(
+    batch: &mut Batch<'_>,
+    jobs: &mut Feed<Job>,
+    pager: &mut Option<Pager<'_>>,
+    ranked: bool,
+    gates: Option<&Gates>,
+) -> Result<bool, String> {
+    let ready = jobs.ready(batch.busy());
+    if pager.is_none() && !ready.is_empty() {
+        batch.settle().map_err(|e| e.to_string())?;
+    }
+    let mut deferred = Vec::new();
+    for mut job in ready {
+        if !job.live_compute
+            && let Some(run) = job.live.take()
+        {
+            run(batch);
+            continue;
+        }
+        deferred.push(job);
+    }
+    for mut job in deferred {
+        if let Some(run) = job.live.take() {
+            if let Some(gates) = gates {
+                gates.output.yield_to();
+                gates.input.yield_to();
+            }
+            run(batch);
+            continue;
+        }
+        let (request, sink) = job.into_parts();
+        batch.submit(request, sink);
+    }
+    if Pager::advance(pager, batch, ranked).map_err(|e| e.to_string())? {
+        return Ok(true);
+    }
+    if batch.busy()
+        && let Some(gates) = gates
+    {
+        gates.output.yield_to();
+        gates.input.yield_to();
+    }
+    batch.step().map_err(|e| e.to_string())?;
+    Ok(batch.busy())
+}
+
 /// Steps `batch` until the model must leave or reload.
 fn serve(
     mut batch: Batch,
@@ -688,31 +735,8 @@ fn serve(
                 seat.stepped((false, batch.running()), batch.bytes());
                 return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
             }
-            let ready = jobs.ready(batch.busy());
-            if let Some(gates) = gates {
-                gates.output.yield_to();
-                gates.input.yield_to();
-            }
-            if pager.is_none() && !ready.is_empty() {
-                batch.settle().map_err(|e| e.to_string())?;
-            }
-            for mut job in ready {
-                if let Some(run) = job.live.take() {
-                    if let Some(gates) = gates {
-                        gates.input.yield_to();
-                    }
-                    run(&mut batch);
-                    continue;
-                }
-                let (request, sink) = job.into_parts();
-                batch.submit(request, sink);
-            }
-            if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
-                seat.stepped((true, batch.running()), batch.bytes());
-                continue;
-            }
-            batch.step().map_err(|e| e.to_string())?;
-            seat.stepped((batch.busy(), batch.running()), batch.bytes());
+            let busy = step_serve(&mut batch, jobs, pager, ranked, gates)?;
+            seat.stepped((busy, batch.running()), batch.bytes());
         }
     };
     Tuner::track(tuner, step())

@@ -31,6 +31,8 @@ pub struct Job {
     pub sink: tessera_engine::Sink,
     /// Run this instead of submitting the request.
     pub live: Option<Command>,
+    /// Runs device compute and yields to priority gates.
+    pub live_compute: bool,
     _queued: tessera_engine::metrics::QueuedGuard,
 }
 
@@ -41,14 +43,16 @@ impl Job {
             request,
             sink,
             live: None,
+            live_compute: false,
             _queued: tessera_engine::metrics::QueuedGuard::enter(),
         }
     }
 
     /// Queues a command for the engine thread's batch.
-    pub fn command(run: Command) -> Self {
+    pub fn command(run: Command, compute: bool) -> Self {
         Self {
             live: Some(run),
+            live_compute: compute,
             ..Self::new(Request::default(), Box::new(|_| false))
         }
     }
