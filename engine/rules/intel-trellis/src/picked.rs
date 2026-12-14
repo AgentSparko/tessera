@@ -1,0 +1,630 @@
+//! Picked EXLR8 decode over gathered expert matrices.
+
+use tessera_graph::Order;
+use tessera_linear::io::x_accepts;
+use tessera_lower::form::Load as Stored;
+use tessera_lower::sites::Coded;
+use tessera_lower::{
+    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+    load_key,
+};
+
+use crate::decode::dense_flags;
+use crate::standalone::standalone_pre_eligible;
+use crate::{
+    BLOCK, INTEL_LACKS, PICKED_ENTRY, PICKED_SLM, PICKED_SPLIT_SLM, THREADS, parse_book,
+    picked_meta, prefill_half_ok,
+};
+
+tessera_lower::knob_table! {
+    kernel "intel_trellis_picked" as PickedTune;
+    // The generic trellis rules keep every plan while off.
+    on = 0, knob 0..=1;
+    // The picked walk ships on the `0xe223` chip entry.
+    on = 1, chip "0xe223";
+    k_stripes = 16, knob 1..=64;
+    min_wgs = 512, knob 1..=512;
+    group_bytes = 32768, knob 4096..=524288;
+    tile_read = 1, knob 0..=1;
+}
+
+/// Weight bytes one group reads per 128-channel block.
+const PICKED_BLOCK_BYTES: usize = 8 * 16 * 4;
+
+/// Runtime kill switch for the picked decode kernels.
+pub(crate) const PICKED_KILL: &str = "TESSERA_DISABLE_TRELLIS_PICKED";
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the picked decode kernels"
+)]
+fn picked_allowed() -> bool {
+    std::env::var_os(PICKED_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
+/// The `on` knob at the plan target.
+fn picked_on(tree: &Tree, rows: usize) -> bool {
+    let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
+    tune.on() == 1 && picked_allowed()
+}
+
+/// Bytes one thread waits on at a time.
+const PICKED_FLIGHT_TILES: f64 = 4.0;
+
+/// Minimum stripes for deep grids over thin columns.
+const PICKED_THIN_STRIPE_FLOOR: usize = 3;
+
+/// Max column blocks considered thin for stripe floor.
+const PICKED_THIN_COLS: usize = 8;
+
+/// Minimum K-blocks before applying the stripe floor.
+const PICKED_FLOOR_BLOCKS: usize = 16;
+
+/// K-stripes for one picked decode: thin grids split K.
+pub(crate) fn picked_stripes(
+    tune: &PickedTune,
+    k: usize,
+    n: usize,
+    repeat: usize,
+    k2: u32,
+) -> usize {
+    // Every group keeps its weight stream inside `group_bytes`.
+
+    // The count stays at or below the block count.
+
+    // `min_wgs` is the occupancy target: 512 work-groups default.
+
+    // `repeat` is the single-token pick count, shared by a verify.
+
+    // Callers cap the grid axis with `picked_stripe_cap(rows)`.
+    let base_rows = repeat.max(1);
+    let blocks = (k >> 7).max(1);
+    let groups = (n / BLOCK).max(1) * base_rows;
+    // Blocks per stripe from the per-group weight budget.
+    let per_block = PICKED_BLOCK_BYTES.saturating_mul(k2 as usize).max(1);
+    let per_stripe = (tune.group_bytes() / per_block).max(1);
+    // Occupancy of a thin grid, at most the block count.
+    let occupancy = tune
+        .min_wgs()
+        .div_ceil(groups)
+        .min(blocks)
+        .min(tune.k_stripes());
+    let budget = blocks.div_ceil(per_stripe).min(tune.k_stripes());
+    // A thin grid is latency bound: occupancy sets the count.
+
+    // Wider grids keep the weight budget a deep decode needs.
+    let want = if base_rows <= 8 && groups < tune.min_wgs() {
+        occupancy
+    } else {
+        occupancy.max(budget)
+    };
+    // Hold deep thin-column grids at the stripe floor.
+    let thin =
+        base_rows >= 8 && blocks >= PICKED_FLOOR_BLOCKS && (n / BLOCK).max(1) <= PICKED_THIN_COLS;
+    let want = if thin {
+        want.max(PICKED_THIN_STRIPE_FLOOR.min(blocks).min(tune.k_stripes()))
+    } else {
+        want
+    };
+    want.clamp(1, blocks)
+}
+
+/// One block read per tile for whole-word windows.
+pub(crate) fn picked_read(tune: &PickedTune, k2: u32) -> usize {
+    usize::from(tune.tile_read() != 0 && matches!(k2, 4 | 6 | 8))
+}
+
+/// Bytes one thread waits on during a prefetch batch.
+pub(crate) fn picked_flight(k2: u32) -> f64 {
+    let words = if k2 > 4 { 2.0 } else { 1.0 };
+    PICKED_FLIGHT_TILES * words * 4.0
+}
+
+/// One grid axis holds 65,535 rows: `picks * stripes`.
+pub(crate) fn picked_stripe_cap(picks: usize) -> usize {
+    (65535 / picks.max(1)).max(1)
+}
+
+/// Group needs shared by the three picked entries.
+fn picked_wants(group_bytes: usize) -> Needs {
+    Needs {
+        group_bytes,
+        group_threads: THREADS,
+        compiler: true,
+        lacks: INTEL_LACKS,
+        ..Needs::default()
+    }
+}
+
+/// One picked decode site and its reads.
+struct Site {
+    x: T,
+    w: T,
+    ids: T,
+    turn: Option<[T; 2]>,
+    picks: usize,
+    n: usize,
+    k: usize,
+    count: usize,
+    first: usize,
+    su_first: usize,
+    sv_first: usize,
+    repeat: usize,
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    x_bf16: bool,
+    y_bf16: bool,
+    form: &'static dyn Stored,
+}
+
+fn site_at(tree: &Tree, at: T) -> Option<Site> {
+    let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
+    // Off ships no draft from this rule.
+    if !picked_on(tree, site.rows) {
+        return None;
+    }
+    let other = if site.has_extra() {
+        Some(reads[if site.turned { 5 } else { 3 }])
+    } else {
+        None
+    };
+    // Prefill shapes ride the XMX chain, decode rows stay here.
+    if standalone_pre_eligible(tree, &site, other) {
+        return None;
+    }
+    // Gated and capped post-ops stay generic.
+    if site.post != 0 {
+        return None;
+    }
+    let (k2, book) = parse_book(site.form.name())?;
+    // The picked walk decodes the whole-word half-widths.
+
+    // Any other width stays on the generic rules.
+    if !prefill_half_ok(k2) {
+        return None;
+    }
+    let turn = site.turned.then(|| [reads[3], reads[4]]);
+    let target = tessera_lower::plan_target(tree, site.rows);
+    let tune = PickedTune::at(&tree.knobs, target);
+    Some(Site {
+        x: reads[0],
+        w: reads[1],
+        ids: reads[2],
+        turn,
+        picks: site.rows,
+        n: site.n,
+        k: site.k,
+        count: site.count,
+        first: site.first,
+        su_first: if site.turned { site.su_first } else { 0 },
+        sv_first: if site.turned { site.sv_first } else { 0 },
+        repeat: site.repeat,
+        k2,
+        book,
+        stripes: picked_stripes(&tune, site.k, site.n, site.repeat, k2)
+            .min(picked_stripe_cap(site.rows)),
+        tile_read: picked_read(&tune, k2),
+        x_bf16: site.x_bf16,
+        y_bf16: site.y_bf16,
+        form: site.form,
+    })
+}
+
+/// Picked trellis decode, one expert column block per group row.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    sizes = [self.picks, self.n, self.k],
+    work = self.picks * self.n * self.k,
+    guess = 1.0e-12,
+    name = PICKED_ENTRY,
+    accepts = picked_accepts,
+    emits = picked_emits,
+    needs = picked_needs(self),
+    order = Order::PerConfig,
+    source = picked_source(self),
+    launches = picked_launches,
+    shape = picked_shape(self),
+    load = picked_load,
+    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.tile_read, self.turn.is_some(), self.x_bf16, self.y_bf16), self.form.name())),
+)]
+struct IntelPicked {
+    picks: usize,
+    n: usize,
+    k: usize,
+    count: usize,
+    first: usize,
+    su_first: usize,
+    sv_first: usize,
+    repeat: usize,
+    k2: u32,
+    book: u32,
+    tile_read: usize,
+    turn: Option<[T; 2]>,
+    x_bf16: bool,
+    y_bf16: bool,
+    form: &'static dyn Stored,
+}
+
+fn picked_source(k: &IntelPicked) -> Source {
+    Source::only(
+        Backend::Intel,
+        picked_meta(k.k2, k.book, 1, k.tile_read).text,
+        PICKED_ENTRY,
+    )
+}
+
+fn picked_needs(_: &IntelPicked) -> Needs {
+    picked_wants(PICKED_SLM)
+}
+
+fn picked_shape(k: &IntelPicked) -> Shape {
+    Shape::grid((k.n / BLOCK, k.picks), THREADS)
+}
+
+fn picked_accepts(k: &IntelPicked, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => x_accepts(k.x_bf16, form),
+        1 => form.name() == k.form.name(),
+        2 => form.name() == "u32",
+        3 | 4 => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn picked_emits(k: &IntelPicked, form: &dyn Stored) -> bool {
+    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
+}
+
+fn picked_launches(k: &IntelPicked, step: &Step) -> Vec<Launch> {
+    let turn = |i: usize, at: usize| {
+        if k.turn.is_some() {
+            Arg::at(step.reads[i], at)
+        } else {
+            step.read(0)
+        }
+    };
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            turn(3, k.su_first * k.k),
+            turn(4, k.sv_first * k.n),
+            step.read(2),
+            step.out(),
+            Arg::count(k.picks),
+            Arg::count(k.n),
+            Arg::count(k.k),
+            Arg::count(k.count),
+            Arg::count(k.first),
+            Arg::count(k.repeat),
+            Arg::value(&dense_flags(k.x_bf16, k.y_bf16, k.turn.is_some())),
+        ],
+        shape: picked_shape(k),
+    }]
+}
+
+fn picked_load(k: &IntelPicked, _: usize) -> Option<Load> {
+    let xe = if k.x_bf16 { 2.0 } else { 4.0 };
+    let ye = if k.y_bf16 { 2.0 } else { 4.0 };
+    let mut reads = vec![
+        k.form.bytes(k.picks * k.k * k.n) as f64,
+        xe * (k.picks / k.repeat) as f64 * k.k as f64,
+        (4 * k.picks) as f64,
+    ];
+    if k.turn.is_some() {
+        reads.push((4 * k.picks * k.k) as f64);
+        reads.push((4 * k.picks * k.n) as f64);
+    }
+    Some(Load {
+        threads: (k.n / BLOCK) * k.picks * THREADS,
+        group: THREADS,
+        trips: (k.k / BLOCK) as f64,
+        trip: picked_trip(),
+        reads,
+        written: ye * k.picks as f64 * k.n as f64,
+        // Four prefetched tiles stay outstanding while the batch decodes.
+        flight: picked_flight(k.k2),
+        group_bytes: PICKED_SLM as f64,
+    })
+}
+
+/// Per-thread work of one 128-channel block.
+fn picked_trip() -> Ops {
+    Ops {
+        int: 6.0 * BLOCK as f64,
+        float: BLOCK as f64,
+        decode: BLOCK as f64,
+        loads: 16.0,
+        width: 4.0,
+        fresh: 1.0,
+        ..Ops::default()
+    }
+}
+
+/// Picked trellis decode with K split across `grid.y` stripes.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    sizes = [self.picks, self.n, self.k],
+    work = self.picks * self.n * self.k,
+    guess = 1.0e-12,
+    name = split_entry(self),
+    accepts = split_accepts,
+    emits = split_emits,
+    needs = split_needs(self),
+    order = Order::PerConfig,
+    source = split_source(self),
+    launches = split_launches,
+    shape = split_shape(self),
+    load = split_load,
+    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.stripes, self.tile_read, self.turn.is_some(), self.x_bf16), self.form.name())),
+)]
+struct IntelPickedSplit {
+    picks: usize,
+    n: usize,
+    k: usize,
+    count: usize,
+    first: usize,
+    su_first: usize,
+    repeat: usize,
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    turn: Option<T>,
+    x_bf16: bool,
+    form: &'static dyn Stored,
+}
+
+fn split_entry(k: &IntelPickedSplit) -> &'static str {
+    picked_meta(k.k2, k.book, k.stripes, k.tile_read).split
+}
+
+fn split_source(k: &IntelPickedSplit) -> Source {
+    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read);
+    Source::only(Backend::Intel, spec.text, spec.split)
+}
+
+fn split_needs(_: &IntelPickedSplit) -> Needs {
+    picked_wants(PICKED_SPLIT_SLM)
+}
+
+fn split_shape(k: &IntelPickedSplit) -> Shape {
+    Shape::grid((k.n / BLOCK, k.picks * k.stripes), THREADS)
+}
+
+fn split_accepts(k: &IntelPickedSplit, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => x_accepts(k.x_bf16, form),
+        1 => form.name() == k.form.name(),
+        2 => form.name() == "u32",
+        3 => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn split_emits(_: &IntelPickedSplit, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn split_launches(k: &IntelPickedSplit, step: &Step) -> Vec<Launch> {
+    let su = if k.turn.is_some() {
+        Arg::at(step.reads[3], k.su_first * k.k)
+    } else {
+        step.read(0)
+    };
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            su,
+            step.read(2),
+            step.out(),
+            Arg::count(k.picks),
+            Arg::count(k.n),
+            Arg::count(k.k),
+            Arg::count(k.count),
+            Arg::count(k.first),
+            Arg::count(k.repeat),
+            Arg::value(&dense_flags(k.x_bf16, false, k.turn.is_some())),
+        ],
+        shape: split_shape(k),
+    }]
+}
+
+fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
+    let xe = if k.x_bf16 { 2.0 } else { 4.0 };
+    let mut reads = vec![
+        k.form.bytes(k.picks * k.k * k.n) as f64,
+        xe * (k.picks / k.repeat) as f64 * k.k as f64,
+        (4 * k.picks) as f64,
+    ];
+    if k.turn.is_some() {
+        reads.push((4 * k.picks * k.k) as f64);
+    }
+    Some(Load {
+        threads: (k.n / BLOCK) * k.picks * k.stripes * THREADS,
+        group: THREADS,
+        trips: (k.k / BLOCK / k.stripes) as f64,
+        trip: picked_trip(),
+        reads,
+        written: (4 * k.stripes * k.picks * k.n) as f64,
+        // Four prefetched tiles stay outstanding while the batch decodes.
+        flight: picked_flight(k.k2),
+        group_bytes: PICKED_SPLIT_SLM as f64,
+    })
+}
+
+/// Sums the picked stripes, then rotates and scales each row.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    sizes = [self.picks, self.n],
+    work = self.picks * self.n,
+    guess = 1.0e-13,
+    name = red_entry(self),
+    accepts = red_accepts,
+    emits = red_emits,
+    needs = red_needs(self),
+    order = Order::PerConfig,
+    source = red_source(self),
+    launches = red_launches,
+    shape = red_shape(self),
+    load = red_load,
+    load_key = load_key(((self.picks, self.n, self.count, self.first, self.k2, self.book), (self.stripes, self.tile_read, self.turn.is_some(), self.y_bf16))),
+)]
+struct IntelPickedRed {
+    picks: usize,
+    n: usize,
+    count: usize,
+    first: usize,
+    sv_first: usize,
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    turn: Option<T>,
+    y_bf16: bool,
+}
+
+fn red_entry(k: &IntelPickedRed) -> &'static str {
+    picked_meta(k.k2, k.book, k.stripes, k.tile_read).red
+}
+
+fn red_source(k: &IntelPickedRed) -> Source {
+    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read);
+    Source::only(Backend::Intel, spec.text, spec.red)
+}
+
+fn red_needs(_: &IntelPickedRed) -> Needs {
+    picked_wants(PICKED_SLM)
+}
+
+fn red_shape(k: &IntelPickedRed) -> Shape {
+    Shape::grid((k.n / BLOCK, k.picks), THREADS)
+}
+
+fn red_accepts(_: &IntelPickedRed, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 | 1 => form.name() == "f32",
+        2 => form.name() == "u32",
+        _ => false,
+    }
+}
+
+fn red_emits(k: &IntelPickedRed, form: &dyn Stored) -> bool {
+    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
+}
+
+fn red_launches(k: &IntelPickedRed, step: &Step) -> Vec<Launch> {
+    let sv = if k.turn.is_some() {
+        Arg::at(step.reads[1], k.sv_first * k.n)
+    } else {
+        step.read(0)
+    };
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            sv,
+            step.read(2),
+            step.out(),
+            Arg::count(k.n),
+            Arg::count(k.count),
+            Arg::count(k.first),
+            Arg::value(&dense_flags(false, k.y_bf16, k.turn.is_some())),
+        ],
+        shape: red_shape(k),
+    }]
+}
+
+fn red_load(k: &IntelPickedRed, _: usize) -> Option<Load> {
+    let ye = if k.y_bf16 { 2.0 } else { 4.0 };
+    let mut reads = vec![(4 * k.stripes * k.picks * k.n) as f64];
+    if k.turn.is_some() {
+        reads.push((4 * k.picks * k.n) as f64);
+    }
+    Some(Load {
+        threads: (k.n / BLOCK) * k.picks * THREADS,
+        group: THREADS,
+        trips: k.stripes as f64,
+        reads,
+        written: ye * k.picks as f64 * k.n as f64,
+        flight: 64.0,
+        group_bytes: PICKED_SLM as f64,
+        ..Load::default()
+    })
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let s = site_at(tree, at)?;
+    let [suh, svh] = s.turn.unwrap_or([s.x, s.x]);
+    let reads = vec![Read::Node(s.x), Read::Node(s.w), Read::Node(s.ids)];
+    if s.stripes > 1 {
+        let split = IntelPickedSplit {
+            picks: s.picks,
+            n: s.n,
+            k: s.k,
+            count: s.count,
+            first: s.first,
+            su_first: s.su_first,
+            repeat: s.repeat,
+            k2: s.k2,
+            book: s.book,
+            stripes: s.stripes,
+            tile_read: s.tile_read,
+            turn: s.turn.map(|[suh, _]| suh),
+            x_bf16: s.x_bf16,
+            form: s.form,
+        };
+        let red = IntelPickedRed {
+            picks: s.picks,
+            n: s.n,
+            count: s.count,
+            first: s.first,
+            sv_first: s.sv_first,
+            k2: s.k2,
+            book: s.book,
+            stripes: s.stripes,
+            tile_read: s.tile_read,
+            turn: s.turn.map(|[_, svh]| svh),
+            y_bf16: s.y_bf16,
+        };
+        let mut split_reads = reads;
+        if s.turn.is_some() {
+            split_reads.push(Read::Node(suh));
+        }
+        return Some(vec![
+            Draft::new(split, split_reads, s.stripes * s.picks * s.n),
+            Draft::new(
+                red,
+                vec![Read::Draft(0), Read::Node(svh), Read::Node(s.ids)],
+                s.picks * s.n,
+            ),
+        ]);
+    }
+    let kernel = IntelPicked {
+        picks: s.picks,
+        n: s.n,
+        k: s.k,
+        count: s.count,
+        first: s.first,
+        su_first: s.su_first,
+        sv_first: s.sv_first,
+        repeat: s.repeat,
+        k2: s.k2,
+        book: s.book,
+        tile_read: s.tile_read,
+        turn: s.turn,
+        x_bf16: s.x_bf16,
+        y_bf16: s.y_bf16,
+        form: s.form,
+    };
+    let mut reads = reads;
+    if let Some([suh, svh]) = s.turn {
+        reads.push(Read::Node(suh));
+        reads.push(Read::Node(svh));
+    }
+    Some(vec![Draft::new(kernel, reads, s.picks * s.n)])
+}
+
+tessera_device::device_rule!(INTEL_LACKS, "intel_trellis_picked", propose);

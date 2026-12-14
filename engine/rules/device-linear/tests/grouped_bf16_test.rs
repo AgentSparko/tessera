@@ -17,7 +17,12 @@ const HID: usize = 256;
 const OUT: usize = 256;
 type Forms = [&'static dyn Stored; 3];
 fn moe_graph(fused: bool, out_n: usize, max_rows: u64) -> Graph {
-    picked_ffn(max_rows, [EXPS, TOPK, HID, out_n].map(|d| d as u64), fused)
+    picked_ffn(
+        max_rows,
+        [EXPS, TOPK, HID, out_n].map(|d| d as u64),
+        fused,
+        false,
+    )
 }
 fn picked_dev(platform: Platform, [w, a, o]: Forms, specs: &[&str]) -> Device {
     let d = Device::default()

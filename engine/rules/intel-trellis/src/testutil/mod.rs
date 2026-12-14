@@ -1,9 +1,11 @@
 //! Shared harness for decode parity and XMX prefill checks.
 
 mod decode_r1;
+mod picked;
 mod route;
 
 pub use decode_r1::*;
+pub use picked::*;
 use route::ze_field;
 pub use route::*;
 
@@ -49,6 +51,13 @@ pub fn b70(memory: u64) -> Platform {
 /// The B70 preset platform.
 pub fn b70_preset() -> Platform {
     Platform::preset("intel", "0xe223").expect("B70 preset")
+}
+
+/// The B70 preset under another chip id.
+pub(crate) fn other_intel() -> Platform {
+    let mut plat = b70_preset();
+    plat.arch = "0xe20b".into();
+    plat
 }
 
 /// The Intel OpenCL text of a fixed kernel source.
@@ -711,4 +720,43 @@ pub fn check_wt_barrier(src: &str, form: &str) {
         src[init..init + body].contains("barrier(CLK_LOCAL_MEM_FENCE);"),
         "{form}: missing wt init barrier"
     );
+}
+
+/// Rule, entry, grid and module text of every step.
+pub(crate) fn shipped(plan: &tessera_lower::Plan) -> Vec<(String, String, String, String)> {
+    plan.steps
+        .iter()
+        .map(|s| {
+            let grid = s
+                .launches()
+                .iter()
+                .map(|l| format!("{:?}", l.shape))
+                .collect::<Vec<_>>()
+                .join("+");
+            let text = match s.kernel.source() {
+                tessera_lower::Source::Fixed { text, .. } => {
+                    text[tessera_lower::Backend::Intel].to_string()
+                }
+                tessera_lower::Source::Made(body) => format!("{body:?}"),
+            };
+            (s.rule.to_string(), s.kernel.name().to_string(), grid, text)
+        })
+        .collect()
+}
+
+/// The steps this rule shipped into a plan.
+pub(crate) fn walked(plan: &tessera_lower::Plan) -> Vec<String> {
+    plan.steps
+        .iter()
+        .filter(|s| {
+            s.rule == crate::PICKED_ENTRY || s.kernel.name().starts_with(crate::PICKED_ENTRY)
+        })
+        .map(|s| format!("{}:{}", s.rule, s.kernel.name()))
+        .collect()
+}
+
+/// Refuses any step of the picked rule.
+pub(crate) fn no_walk(plan: &tessera_lower::Plan, tag: &str) {
+    let taken = walked(plan);
+    assert!(taken.is_empty(), "{tag}: the picked walk shipped {taken:?}");
 }

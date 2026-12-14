@@ -68,7 +68,7 @@ fn calib_syrk_accuracy() {
     }
 }
 fn moe_graph(fused: bool) -> Graph {
-    picked_ffn(64, [256, 8, 6144, 2048], fused)
+    picked_ffn(64, [256, 8, 6144, 2048], fused, false)
 }
 #[test]
 fn picked_bf16_selection() {
@@ -98,7 +98,7 @@ fn picked_bf16_selection() {
         }
     }
     for (n, tiles) in [(64u64, 1usize), (192, 2), (1856, 15)] {
-        let g = picked_ffn(64, [8, 4, 256, n], false);
+        let g = picked_ffn(64, [8, 4, 256, n], false, false);
         for wf in [BF16_FORM, mxfp8] {
             let t = pinned_tree(&g, 16, Pins::all(wf), Knobs::default());
             let drafts = propose_picked_bf16(&t, t.outputs[0].0).unwrap();
@@ -174,7 +174,7 @@ fn picked_mx8_tc_selection() {
     let rpe0 = Some("picked_bf16:mx8_tc_min_rpe=0");
     let off = Some("picked_bf16:mx8_tc=0");
     for fused in [false, true] {
-        let g = picked_ffn(128, [8, 4, 256, 128], fused);
+        let g = picked_ffn(128, [8, 4, 256, 128], fused, false);
         for (rows, chip, comp, sp, tc, smem) in [
             (96, "sm_121", Bf16, None, true, 33_536),
             (96, "sm_120", Bf16, None, true, 42_496),

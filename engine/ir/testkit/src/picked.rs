@@ -4,13 +4,18 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role, Row, Select, Stage,
-    TensorType, Weight,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role, Row,
+    Select, Shape, Stage, TensorType, View, Weight,
 };
 use tessera_trace::{Linears, Model, Weights};
 
-/// Picked expert matmuls over explicit ids, optionally SiLU gated.
-pub fn picked_ffn(max_rows: u64, [experts, top_k, hidden, ffn]: [u64; 4], gated: bool) -> Graph {
+/// Picked expert matmuls over ids, gated and rotated or plain.
+pub fn picked_ffn(
+    max_rows: u64,
+    [experts, top_k, hidden, ffn]: [u64; 4],
+    gated: bool,
+    turned: bool,
+) -> Graph {
     let mut g = Graph::new(vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(Experts, experts),
@@ -23,20 +28,85 @@ pub fn picked_ffn(max_rows: u64, [experts, top_k, hidden, ffn]: [u64; 4], gated:
     let ids_ty = TensorType::new([Rows, TopK], DType::U32);
     let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
     let out_ty = TensorType::new([Rows, TopK, Ffn], DType::F32);
+    let su_ty = TensorType::new([Rows, TopK, Hidden], DType::F32);
     let input = |port| Op::Input { entry: 0, port };
     let x_in = push_node(&mut g, input(0), vec![], x_ty.clone());
     let scale = Op::Row(Row(vec![Stage::Scale(1.0)]));
     let x = push_node(&mut g, scale, vec![x_in], x_ty.clone());
     let ids = push_node(&mut g, input(1), vec![], ids_ty.clone());
+    // A rotated pick needs one x row per expert slot.
+    let x_exp = if turned {
+        let (rows, one) = (DimExpr::from(Rows), DimExpr::Const(1));
+        let (hidden_d, top) = (DimExpr::from(Hidden), DimExpr::Const(top_k));
+        let flat = push_node(
+            &mut g,
+            Op::View(View::Reshape(Shape(vec![
+                rows.clone(),
+                one.clone(),
+                hidden_d.clone(),
+            ]))),
+            vec![x],
+            TensorType::new(
+                vec![rows.clone(), one.clone(), hidden_d.clone()],
+                DType::F32,
+            ),
+        );
+        push_node(
+            &mut g,
+            Op::View(View::Expand {
+                axis: 1,
+                to: top.clone(),
+            }),
+            vec![flat],
+            TensorType::new(
+                vec![rows.clone(), top.clone(), hidden_d.clone()],
+                DType::F32,
+            ),
+        )
+    } else {
+        x
+    };
     let project = |g: &mut Graph, name: &str| {
         let idx = g.weights.len() as u32;
         let path = vec![PathSeg::Field(name.into())];
         let ty = w_ty.clone();
         g.weights.push(Weight { path, ty });
         let w = push_node(g, Op::Weight(idx), vec![], w_ty.clone());
-        let gather = Op::Select(Select::Gather);
-        let pick = push_node(g, gather, vec![w, ids], pick_ty.clone());
-        push_node(g, Op::Matmul, vec![x, pick], out_ty.clone())
+        let gather = || Op::Select(Select::Gather);
+        let pick = push_node(g, gather(), vec![w, ids], pick_ty.clone());
+        if !turned {
+            return push_node(g, Op::Matmul, vec![x_exp, pick], out_ty.clone());
+        }
+        let side = |g: &mut Graph, name: String, shape: Shape, out: TensorType| {
+            let idx = g.weights.len() as u32;
+            let path = vec![PathSeg::Field(name)];
+            let ty = TensorType::new(shape, DType::F32);
+            g.weights.push(Weight {
+                path,
+                ty: ty.clone(),
+            });
+            let w = push_node(g, Op::Weight(idx), vec![], ty);
+            push_node(g, gather(), vec![w, ids], out)
+        };
+        let su = side(
+            g,
+            format!("{name}_su"),
+            Shape(vec![Experts.into(), Hidden.into()]),
+            su_ty.clone(),
+        );
+        let sv = side(
+            g,
+            format!("{name}_sv"),
+            Shape(vec![Experts.into(), Ffn.into()]),
+            out_ty.clone(),
+        );
+        let mul = || Op::Row(Row(vec![Stage::Mul]));
+        let turn = || Op::Row(Row(vec![Stage::Hadamard { block: 128 }]));
+        let xs = push_node(g, mul(), vec![x_exp, su], su_ty.clone());
+        let xr = push_node(g, turn(), vec![xs], su_ty.clone());
+        let mm = push_node(g, Op::Matmul, vec![xr, pick], out_ty.clone());
+        let yr = push_node(g, turn(), vec![mm], out_ty.clone());
+        push_node(g, mul(), vec![yr, sv], out_ty.clone())
     };
     let mut out = project(&mut g, "gate");
     if gated {

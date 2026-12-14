@@ -1,0 +1,597 @@
+// Picked EXLR8 decode: one expert matrix per workgroup row.
+
+#ifndef INTEL_TRELLIS_PICKED
+#define INTEL_TRELLIS_PICKED
+
+// intel_sub_group_block_read* for full 16- and 32-word tiles.
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+
+#ifndef INTEL_TRELLIS_PICKED_ENTRY
+#define INTEL_TRELLIS_PICKED_ENTRY intel_trellis_picked
+#endif
+#ifndef INTEL_TRELLIS_PICKED_SPLIT
+#define INTEL_TRELLIS_PICKED_SPLIT intel_trellis_picked_s2
+#endif
+#ifndef INTEL_TRELLIS_PICKED_RED
+#define INTEL_TRELLIS_PICKED_RED intel_trellis_picked_s2_red
+#endif
+#ifndef TRELLIS_PICKED_STRIPES
+#define TRELLIS_PICKED_STRIPES 1u
+#endif
+#ifndef TRELLIS_PICKED_READ
+#define TRELLIS_PICKED_READ 1u
+#endif
+
+#ifndef TRELLIS_FLAG_XBF16
+#define TRELLIS_FLAG_XBF16 1u
+#endif
+#ifndef TRELLIS_FLAG_YBF16
+#define TRELLIS_FLAG_YBF16 2u
+#endif
+#ifndef TRELLIS_FLAG_TURNED
+#define TRELLIS_FLAG_TURNED 4u
+#endif
+
+// Tile loads issued before their tile decodes.
+
+// The depth divides the eight tiles: 4u, 2u, 1u.
+#ifndef TRELLIS_PICKED_PREFETCH
+#define TRELLIS_PICKED_PREFETCH 4u
+#endif
+#if (TRELLIS_PICKED_PREFETCH != 4u) && (TRELLIS_PICKED_PREFETCH != 2u) && \
+    (TRELLIS_PICKED_PREFETCH != 1u)
+#error "TRELLIS_PICKED_PREFETCH must be 4u, 2u or 1u"
+#endif
+
+// One block read per tile for whole-word windows.
+
+// Word `q` of a tile's two block-read halves.
+
+// `w0` carries words 0..15, `w1` the tail.
+static inline uint tword(uint q, uint w0, uint w1) {
+    uint lo = sub_group_shuffle(w0, q & 15u);
+    uint hi = sub_group_shuffle(w1, q & 15u);
+    return q < 16u ? lo : hi;
+}
+
+#if TRELLIS_PICKED_READ != 0u && TRELLIS_K2 >= 4u && TRELLIS_K2 <= 8u
+#define PICKED_TILE_BLOCK 1
+#else
+#define PICKED_TILE_BLOCK 0
+#endif
+
+// 32 bits from bit H of two block-read words.
+#define PICKED_WINDOW(WA, WB, H)                                                \
+    ((uint)((WA) << (H)) | ((uint)(WB) >> 1u) >> (31u - (H)))
+
+// Both halfwords of one quad share one e4m3 round.
+#define PICKED_NARROW_PAIR(H0, H1) te4m3_fast_f16x2(((H1) << 16u) | (H0))
+
+// 128-point WHT of one block, in registers only.
+
+// Four lane shuffles rotate channel bits 0-3.
+
+// Three butterflies cover bits 4-6 in the `twht` order.
+static inline void picked_wht128_reg(float v[8]) {
+    uint lane = (uint)get_sub_group_local_id();
+#pragma unroll
+    for (uint m = 1u; m < 16u; m <<= 1u) {
+        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
+        }
+    }
+#pragma unroll
+    for (uint b = 1u; b < 8u; b <<= 1u) {
+        float t[8];
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            t[i] = v[i];
+        }
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
+        }
+    }
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] *= TRELLIS_INV_SQRT128;
+    }
+}
+
+// Per-lane window slots of k2 = 8, hoisted once.
+
+// `tstart` is affine in the tile slot, both books.
+
+// Word and bit follow `p`, `hi` and `r`.
+
+// One bit selects the upper words for pairs 4..7.
+
+// Six hoisted words cover every pair.
+
+// Constant indexes keep the walk out of private memory.
+#define PICKED_WINDOWS8(K2, BOOK, C, Q0, R)                                     \
+    do {                                                                       \
+        uint s_ = tstart(tslot(0u, (C)), (K2), (BOOK));                        \
+        (Q0) = s_ >> 5u;                                                       \
+        (R) = s_ & 31u;                                                        \
+    } while (0)
+
+
+static inline ushort picked_f2bf_v2(float v) {
+#ifdef __OPENCL_C_VERSION__
+    return intel_convert_bfloat16_as_ushort(v);
+#else
+    return (ushort)tbfbits(v);
+#endif
+}
+
+static inline void picked_storef_v2(global float *p, ulong i, float v, bool bf) {
+    if (bf) {
+        ((global ushort *)p)[i] = picked_f2bf_v2(v);
+    } else {
+        p[i] = v;
+    }
+}
+
+#if PICKED_TILE_BLOCK == 1
+static inline uint2 picked_tile_words_v2(global const uint *tw, uint lane) {
+    if (TRELLIS_K2 == 8u) {
+        return intel_sub_group_block_read2(tw);
+    }
+    uint w0 = intel_sub_group_block_read(tw);
+    uint w1 = (TRELLIS_K2 == 6u && lane < 8u) ? tw[16u + lane] : 0u;
+    return (uint2)(w0, w1);
+}
+#endif
+
+#if PICKED_TILE_BLOCK == 1
+#define PICKED_TILE_WORDS_V2_RAW(TW, LANE, WC, W0, W1)                          \
+    do {                                                                        \
+        uint2 pwv_ = picked_tile_words_v2((TW), (LANE));                        \
+        (W0) = pwv_.x;                                                          \
+        (W1) = pwv_.y;                                                          \
+    } while (0)
+#else
+#define PICKED_TILE_WORDS_V2_RAW(TW, LANE, WC, W0, W1)                          \
+    do {                                                                        \
+        (W0) = (LANE) < (WC) ? (TW)[(LANE)] : 0u;                               \
+        (W1) = ((TRELLIS_K2) > 4u && ((LANE) + 16u) < (WC))                     \
+                   ? (TW)[(LANE) + 16u] : 0u;                                   \
+    } while (0)
+#endif
+
+#define PICKED_TILE_WORDS_V2(TW, LANE, WC, W0, W1)                              \
+    PICKED_TILE_WORDS_V2_RAW((TW), (LANE), (WC), W0, W1)
+
+// Both weights of one state pair share one round.
+
+// Each book reads the same codebook bits as `tweight`.
+#if TRELLIS_BOOK == BOOK_MCG
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
+    do {                                                                        \
+        uint a0_ = (((ST0) * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;         \
+        uint a1_ = (((ST1) * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;         \
+        float2 w_ = te4m3_fast_f16x2(                                           \
+            (TRELLIS_HADD(a1_, a1_ >> 16u) << 16u) |                            \
+            TRELLIS_HADD(a0_, a0_ >> 16u));                                     \
+        (V0) = w_.s0;                                                           \
+        (V1) = w_.s1;                                                           \
+    } while (0)
+#elif TRELLIS_BOOK == BOOK_PMCGX
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
+    do {                                                                        \
+        uint pa_ = (ST0) * TRELLIS_MCG, pb_ = (ST0) * TRELLIS_PMCG2;            \
+        uint h0_ = TRELLIS_HADD((pa_ & 0x8FFF8FFFu) ^ 0x3B603B60u,              \
+                                ((pb_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u);    \
+        uint h1_ = TRELLIS_HADD(((pa_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u,     \
+                                (pb_ & 0x8FFF8FFFu) ^ 0x3B603B60u);             \
+        float2 w_ = PICKED_NARROW_PAIR(h0_, h1_);                               \
+        (V0) = w_.s0;                                                           \
+        (V1) = w_.s1;                                                           \
+        (void)(ST1);                                                            \
+    } while (0)
+#elif TRELLIS_BOOK == BOOK_MUL1
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
+    do {                                                                        \
+        uint z0_ = (ST0) * TRELLIS_MUL1;                                        \
+        uint s0_ = (z0_ & 255u) + ((z0_ >> 8u) & 255u) +                        \
+                   ((z0_ >> 16u) & 255u) + (z0_ >> 24u);                        \
+        uint z1_ = (ST1) * TRELLIS_MUL1;                                        \
+        uint s1_ = (z1_ & 255u) + ((z1_ >> 8u) & 255u) +                        \
+                   ((z1_ >> 16u) & 255u) + (z1_ >> 24u);                        \
+        uint h0_ = (uint)as_ushort(convert_half_rte(                            \
+            (float)(1024u + s0_) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET));  \
+        uint h1_ = (uint)as_ushort(convert_half_rte(                            \
+            (float)(1024u + s1_) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET));  \
+        float2 w_ = te4m3_fast_f16x2((h1_ << 16u) | h0_);                       \
+        (V0) = w_.s0;                                                           \
+        (V1) = w_.s1;                                                           \
+    } while (0)
+#elif TRELLIS_BOOK == BOOK_PMUL1X_F16
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
+    do {                                                                        \
+        uint a_ = (ST0) * TRELLIS_PMUL1X1;                                      \
+        uint b_ = (ST0) * TRELLIS_PMUL1X2;                                      \
+        uint s0_ = (a_ & 255u) + ((a_ >> 8u) & 255u) +                          \
+                   ((b_ >> 16u) & 255u) + (b_ >> 24u);                          \
+        uint s1_ = ((a_ >> 16u) & 255u) + (a_ >> 24u) +                         \
+                   (b_ & 255u) + ((b_ >> 8u) & 255u);                           \
+        (V0) = (float)((int)s0_ - 510) * TRELLIS_MUL1_SCALE;                    \
+        (V1) = (float)((int)s1_ - 510) * TRELLIS_MUL1_SCALE;                    \
+        (void)(ST1);                                                            \
+    } while (0)
+#else
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
+    do {                                                                        \
+        uint a_ = (ST0) * TRELLIS_PMUL1X1;                                      \
+        uint b_ = (ST0) * TRELLIS_PMUL1X2;                                      \
+        uint s0_ = (a_ & 255u) + ((a_ >> 8u) & 255u) +                          \
+                   ((b_ >> 16u) & 255u) + (b_ >> 24u);                          \
+        uint s1_ = ((a_ >> 16u) & 255u) + (a_ >> 24u) +                         \
+                   (b_ & 255u) + ((b_ >> 8u) & 255u);                           \
+        uint h0_ = (uint)as_ushort(convert_half_rte(                            \
+            (float)(1024u + s0_) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET));  \
+        uint h1_ = (uint)as_ushort(convert_half_rte(                            \
+            (float)(1024u + s1_) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET));  \
+        float2 w_ = te4m3_fast_f16x2((h1_ << 16u) | h0_);                       \
+        (V0) = w_.s0;                                                           \
+        (V1) = w_.s1;                                                           \
+        (void)(ST1);                                                            \
+    } while (0)
+#endif
+
+static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_bf,
+                                    global const float *suh, ulong sbase, bool turned,
+                                    float xv[8]) {
+    if (x_bf) {
+        ushort8 u = intel_sub_group_block_read_us8((global const ushort *)x + xbase);
+        xv[0] = tbf(u.s0); xv[1] = tbf(u.s1); xv[2] = tbf(u.s2); xv[3] = tbf(u.s3);
+        xv[4] = tbf(u.s4); xv[5] = tbf(u.s5); xv[6] = tbf(u.s6); xv[7] = tbf(u.s7);
+    } else {
+        uint8 u = intel_sub_group_block_read8((global const uint *)x + xbase);
+        xv[0] = as_float(u.s0); xv[1] = as_float(u.s1);
+        xv[2] = as_float(u.s2); xv[3] = as_float(u.s3);
+        xv[4] = as_float(u.s4); xv[5] = as_float(u.s5);
+        xv[6] = as_float(u.s6); xv[7] = as_float(u.s7);
+    }
+    if (turned) {
+        uint8 su = intel_sub_group_block_read8((global const uint *)(suh + sbase));
+        xv[0] *= as_float(su.s0); xv[1] *= as_float(su.s1);
+        xv[2] *= as_float(su.s2); xv[3] *= as_float(su.s3);
+        xv[4] *= as_float(su.s4); xv[5] *= as_float(su.s5);
+        xv[6] *= as_float(su.s6); xv[7] *= as_float(su.s7);
+        picked_wht128_reg(xv);
+    }
+}
+
+#define PICKED_PAIR_V2(WA, WB, SH, XT, P, BOOK, STSH, STEP, A0, A1, A2, A3)     \
+    do {                                                                        \
+        uint win_ = (TRELLIS_K2 == 8u)                                          \
+                        ? (((WA) << (SH)) | ((WB) >> (32u - (SH))))             \
+                        : PICKED_WINDOW((WA), (WB), (SH));                      \
+        uint st0_ = win_ >> (STSH);                                             \
+        uint st1_ = ((BOOK) >= BOOK_PMCGX)                                      \
+                        ? st0_                                                  \
+                        : (win_ >> ((STSH) - (STEP))) & 0xFFFFu;                \
+        float v0_, v1_;                                                         \
+        PICKED_TWO_WEIGHTS_V2(v0_, v1_, st0_, st1_);                            \
+        float xe_ = sub_group_broadcast((XT), (P) << 1u);                       \
+        float xo_ = sub_group_broadcast((XT), ((P) << 1u) + 1u);                \
+        if ((BOOK) >= BOOK_PMCGX) {                                             \
+            (A0) = fma(v0_, xe_, (A0));                                         \
+            (A1) = fma(v1_, xo_, (A1));                                         \
+        } else if (((P) & 1u) == 0u) {                                          \
+            (A2) = fma(v0_, xe_, (A2));                                         \
+            (A3) = fma(v1_, xo_, (A3));                                         \
+        } else {                                                                \
+            (A0) = fma(v0_, xe_, (A0));                                         \
+            (A1) = fma(v1_, xo_, (A1));                                         \
+        }                                                                       \
+    } while (0)
+
+#if TRELLIS_K2 == 4u
+#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
+    do {                                                                        \
+        uint q0_ = sub_group_shuffle((W0), ((Q0) + 0u) & 15u);                  \
+        uint q1_ = sub_group_shuffle((W0), ((Q0) + 1u) & 15u);                  \
+        uint q2_ = sub_group_shuffle((W0), ((Q0) + 2u) & 15u);                  \
+        uint q3_ = sub_group_shuffle((W0), ((Q0) + 3u) & 15u);                  \
+        uint s0_ = (R0), s1_ = ((R0) + 16u) & 31u;                              \
+        uint s4_ = (R0) + 4u, s5_ = ((R0) + 20u) & 31u;                         \
+        (void)(W1); (void)(HI);                                                 \
+        PICKED_PAIR_V2(q0_, q1_, s0_, (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, s1_, (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, s0_, (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q2_, q3_, s1_, (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q0_, q1_, s4_, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, s5_, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, s4_, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q2_, q3_, s5_, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    } while (0)
+#elif TRELLIS_K2 == 6u
+#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
+    do {                                                                        \
+        uint i0_ = (Q0);                                                        \
+        uint i1_ = i0_ + 1u; i1_ = i1_ >= 24u ? i1_ - 24u : i1_;                \
+        uint i2_ = i0_ + 2u; i2_ = i2_ >= 24u ? i2_ - 24u : i2_;                \
+        uint i3_ = i0_ + 3u; i3_ = i3_ >= 24u ? i3_ - 24u : i3_;                \
+        uint i4_ = i0_ + 4u; i4_ = i4_ >= 24u ? i4_ - 24u : i4_;                \
+        uint q0_ = tword(i0_, (W0), (W1));                                      \
+        uint q1_ = tword(i1_, (W0), (W1));                                      \
+        uint q2_ = tword(i2_, (W0), (W1));                                      \
+        uint q3_ = tword(i3_, (W0), (W1));                                      \
+        uint q4_ = tword(i4_, (W0), (W1));                                      \
+        uint p3a_ = (HI) ? q3_ : q2_, p3b_ = (HI) ? q4_ : q3_;                  \
+        uint p4a_ = (HI) ? q1_ : q0_, p4b_ = (HI) ? q2_ : q1_;                  \
+        PICKED_PAIR_V2(q0_, q1_, (R0), (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, ((R0) + 24u) & 31u, (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q2_, q3_, ((R0) + 16u) & 31u, (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(p3a_, p3b_, ((R0) + 8u) & 31u, (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(p4a_, p4b_, ((R0) + 6u) & 31u, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, ((R0) + 30u) & 31u, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q2_, q3_, ((R0) + 22u) & 31u, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q3_, q4_, ((R0) + 14u) & 31u, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    } while (0)
+#elif TRELLIS_K2 == 8u
+#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
+    do {                                                                        \
+        uint q0_ = tword(((Q0) + 0u) & 31u, (W0), (W1));                        \
+        uint q1_ = tword(((Q0) + 1u) & 31u, (W0), (W1));                        \
+        uint q2_ = tword(((Q0) + 2u) & 31u, (W0), (W1));                        \
+        uint q3_ = tword(((Q0) + 3u) & 31u, (W0), (W1));                        \
+        uint q4_ = tword(((Q0) + 4u) & 31u, (W0), (W1));                        \
+        uint shhi_ = (R0) + 8u;                                                 \
+        (void)(HI);                                                             \
+        PICKED_PAIR_V2(q0_, q1_, (R0), (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, (R0), (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q2_, q3_, (R0), (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q3_, q4_, (R0), (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q0_, q1_, shhi_, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q1_, q2_, shhi_, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q2_, q3_, shhi_, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIR_V2(q3_, q4_, shhi_, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    } while (0)
+#endif
+
+#if TRELLIS_K2 == 4u || TRELLIS_K2 == 6u || TRELLIS_K2 == 8u
+#define PICKED_BLOCK_V2(X, XROW, SUH, SROW, LANE, W, WBASE, K, N, SIDE, CB, TO, \
+                        BOOK, STSH, STEP, WC, Q0, R0, HI, TURNED, XBF,          \
+                        A0, A1, A2, A3)                                         \
+    do {                                                                        \
+        global const uchar *tb_ = (global const uchar *)((W) + (WBASE) +        \
+            tlocal((CB) >> 7u << 3u, (TO), (K), (N), (SIDE)) * (16u * TRELLIS_K2)); \
+        uint2 wv0_, wv1_, wv2_, wv3_;                                           \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 0u * (128u * TRELLIS_K2)), (LANE), (WC), wv0_.x, wv0_.y); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 1u * (128u * TRELLIS_K2)), (LANE), (WC), wv1_.x, wv1_.y); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 2u * (128u * TRELLIS_K2)), (LANE), (WC), wv2_.x, wv2_.y); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 3u * (128u * TRELLIS_K2)), (LANE), (WC), wv3_.x, wv3_.y); \
+        float xv_[8];                                                           \
+        picked_load_x_v2((X), (XROW) + (ulong)(CB), (XBF),                      \
+                         (SUH), (SROW) + (ulong)(CB), (TURNED), xv_);           \
+        PICKED_DOT_V2(wv0_.x, wv0_.y, (Q0), (R0), (HI), xv_[0], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT_V2(wv1_.x, wv1_.y, (Q0), (R0), (HI), xv_[1], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT_V2(wv2_.x, wv2_.y, (Q0), (R0), (HI), xv_[2], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT_V2(wv3_.x, wv3_.y, (Q0), (R0), (HI), xv_[3], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 4u * (128u * TRELLIS_K2)), (LANE), (WC), wv0_.x, wv0_.y); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 5u * (128u * TRELLIS_K2)), (LANE), (WC), wv1_.x, wv1_.y); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 6u * (128u * TRELLIS_K2)), (LANE), (WC), wv2_.x, wv2_.y); \
+        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 7u * (128u * TRELLIS_K2)), (LANE), (WC), wv3_.x, wv3_.y); \
+        PICKED_DOT_V2(wv0_.x, wv0_.y, (Q0), (R0), (HI), xv_[4], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT_V2(wv1_.x, wv1_.y, (Q0), (R0), (HI), xv_[5], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT_V2(wv2_.x, wv2_.y, (Q0), (R0), (HI), xv_[6], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT_V2(wv3_.x, wv3_.y, (Q0), (R0), (HI), xv_[7], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    } while (0)
+#endif
+
+static inline void picked_epilogue_v2(float acc, local float *sm, uint lid,
+                                      uint col, global const float *svh,
+                                      ulong vrow, global float *out, ulong orow,
+                                      bool turned, bool y_bf) {
+    if (turned) {
+        uint lane = lid & 15u;
+        uint sg = lid >> 4u;
+#pragma unroll
+        for (uint m = 1u; m < 16u; m <<= 1u) {
+            float o = sub_group_shuffle_xor(acc, m);
+            acc = (lane & m) ? o - acc : acc + o;
+        }
+        sm[lid] = acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float s0 = sm[(0u << 4u) + lane], s1 = sm[(1u << 4u) + lane];
+        float s2 = sm[(2u << 4u) + lane], s3 = sm[(3u << 4u) + lane];
+        float s4 = sm[(4u << 4u) + lane], s5 = sm[(5u << 4u) + lane];
+        float s6 = sm[(6u << 4u) + lane], s7 = sm[(7u << 4u) + lane];
+        bool b0 = (sg & 1u) != 0u;
+        float a0 = b0 ? (s0 - s1) : (s0 + s1);
+        float a2 = b0 ? (s2 - s3) : (s2 + s3);
+        float a4 = b0 ? (s4 - s5) : (s4 + s5);
+        float a6 = b0 ? (s6 - s7) : (s6 + s7);
+        bool b1 = (sg & 2u) != 0u;
+        float c0 = b1 ? (a0 - a2) : (a0 + a2);
+        float c4 = b1 ? (a4 - a6) : (a4 + a6);
+        bool b2 = (sg & 4u) != 0u;
+        acc = ((b2 ? (c0 - c4) : (c0 + c4)) * TRELLIS_INV_SQRT128) * svh[vrow + col];
+    }
+    picked_storef_v2(out, orow + col, acc, y_bf);
+}
+
+// One column per work-item, one picked matrix per group row.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_PICKED_ENTRY(
+    global const float *x,
+    global const uchar *w,
+    global const float *suh,
+    global const float *svh,
+    global const uint *ids,
+    global float *out,
+    uint picks,
+    uint n,
+    uint k,
+    uint count,
+    uint first,
+    uint repeat,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    uint lane = get_sub_group_local_id();
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    uint pick = get_group_id(1);
+    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
+    // A zero count writes zeros: the output is scratch.
+    if (count == 0u) {
+        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
+        return;
+    }
+    uint id = ids[pick];
+    // Off-slice pick writes zero and exits uniformly.
+    bool live = id >= first && (id - first) < count;
+    if (!live) {
+        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
+        return;
+    }
+    uint e = id - first;
+    uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
+    uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    uint step = k2 >> 1u;
+    uint wc = 4u * k2;
+    uint c = col & 15u, to = col >> 4u;
+    uint side = (*(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK);
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool x_bf = (flags & TRELLIS_FLAG_XBF16) != 0u;
+    ulong wbase = twbase(w, e, k, n, k2);
+    ulong xrow = (ulong)(pick / repeat) * k;
+    ulong srow = (ulong)e * k;
+    ulong vrow = (ulong)e * n;
+    // The tail rotation still exchanges across the whole group.
+    local float sm[128];
+#if TRELLIS_K2 == 4u || TRELLIS_K2 == 6u || TRELLIS_K2 == 8u
+    uint q0, wr;
+    PICKED_WINDOWS8(k2, book, c, q0, wr);
+    bool hi = c >= 8u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint blocks = k >> 7u;
+    for (uint b = 0u; b < blocks; b++) {
+        PICKED_BLOCK_V2(x, xrow, suh, srow, lane, w, wbase, k, n, side, b << 7u, to,
+                        book, st_sh, step, wc, q0, wr, hi, turned, x_bf,
+                        a0, a1, a2, a3);
+    }
+    float acc = a0 + a1 + a2 + a3;
+    picked_epilogue_v2(acc, sm, lid, col, svh, vrow, out, (ulong)pick * n, turned, y_bf);
+#endif
+}
+
+#if TRELLIS_PICKED_STRIPES > 1u
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_PICKED_SPLIT(
+    global const float *x,
+    global const uchar *w,
+    global const float *suh,
+    global const uint *ids,
+    global float *part,
+    uint picks,
+    uint n,
+    uint k,
+    uint count,
+    uint first,
+    uint repeat,
+    uint flags)
+{
+    // A zero count skips the walk, the reduce publishes.
+    if (count == 0u) {
+        return;
+    }
+    uint lid = get_local_id(0);
+    uint lane = get_sub_group_local_id();
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    uint down = get_group_id(1);
+    uint pick = down / TRELLIS_PICKED_STRIPES;
+    uint stripe = down % TRELLIS_PICKED_STRIPES;
+    if (pick >= picks) {
+        return;
+    }
+    uint id = ids[pick];
+    // Uniform off-slice early exit publishes zero partial.
+    bool live = id >= first && (id - first) < count;
+    if (!live) {
+        part[(ulong)down * n + col] = 0.0f;
+        return;
+    }
+    uint e = id - first;
+    uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
+    uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    uint step = k2 >> 1u;
+    uint wc = 4u * k2;
+    uint c = col & 15u, to = col >> 4u;
+    uint side = (*(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK);
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool x_bf = (flags & TRELLIS_FLAG_XBF16) != 0u;
+    ulong wbase = twbase(w, e, k, n, k2);
+    ulong xrow = (ulong)(pick / repeat) * k;
+    ulong srow = (ulong)e * k;
+#if TRELLIS_K2 == 4u || TRELLIS_K2 == 6u || TRELLIS_K2 == 8u
+    uint q0, wr;
+    PICKED_WINDOWS8(k2, book, c, q0, wr);
+    bool hi = c >= 8u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint blocks = k >> 7u;
+    for (uint b = stripe; b < blocks; b += TRELLIS_PICKED_STRIPES) {
+        PICKED_BLOCK_V2(x, xrow, suh, srow, lane, w, wbase, k, n, side, b << 7u, to,
+                        book, st_sh, step, wc, q0, wr, hi, turned, x_bf,
+                        a0, a1, a2, a3);
+    }
+    part[(ulong)down * n + col] = a0 + a1 + a2 + a3;
+#endif
+}
+
+// Sums the stripes, then rotates and scales the picked row.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_PICKED_RED(
+    global const float *part,
+    global const float *svh,
+    global const uint *ids,
+    global float *out,
+    uint n,
+    uint count,
+    uint first,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    uint pick = get_group_id(1);
+    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
+    // A zero count writes zeros: partials are scratch.
+    if (count == 0u) {
+        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
+        return;
+    }
+    uint id = ids[pick];
+    bool live = id >= first && (id - first) < count;
+    // Uniform off-slice early exit writes zero directly.
+    if (!live) {
+        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
+        return;
+    }
+    uint e = id - first;
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    ulong vrow = (ulong)e * n;
+    local float sm[128];
+    float acc = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < TRELLIS_PICKED_STRIPES; s++) {
+        // The stripes of one pick are consecutive rows.
+        acc += part[((ulong)pick * TRELLIS_PICKED_STRIPES + (ulong)s) * n + col];
+    }
+    picked_epilogue_v2(acc, sm, lid, col, svh, vrow, out, (ulong)pick * n, turned, y_bf);
+}
+
+#endif
+
+#endif

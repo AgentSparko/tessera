@@ -3086,6 +3086,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
