@@ -1,7 +1,7 @@
 //! Knobs the scheduler reads each step, scoped by decoding answers.
 
 use super::{Batch, Policy, Seq};
-use crate::kept::Kept;
+use crate::kept::{Kept, SnapTrack};
 use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Event, Reason, Row};
 use tessera_engine_hooks::{
@@ -56,6 +56,9 @@ impl Batch<'_> {
         self.engine.ready()
     }
 }
+
+/// Device snapshot id the sink band keeps.
+const BAND_SNAP: u32 = 3;
 
 impl Engine {
     fn target(&self, decoding: usize) -> Target<'_> {
@@ -233,7 +236,8 @@ impl Batch<'_> {
     /// Target position before `prompt_len` for exact prefix reuse.
     fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
         let split = prompt_tail_split(seq.prompt_len, seq.start_pos, EXACT_TAIL_SPLIT);
-        if !self.exact_reuse() || split == 0 || seq.prompt_len < 2 {
+        let bounded = self.engine.bounded_plan().is_some();
+        if !self.exact_reuse() || bounded || split == 0 || seq.prompt_len < 2 {
             return None;
         }
         let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
@@ -260,7 +264,13 @@ impl Batch<'_> {
             end = end.min(b);
         }
         let mark = seq.marks.iter().rev().find(|&&b| b > fed).copied();
-        mark.map_or(end, |b| end.min(b)).saturating_sub(fed)
+        let limit = mark.map_or(end, |b| end.min(b)).saturating_sub(fed);
+        if fed == seq.fed
+            && let Some(cap) = self.engine.bounded_chunk_cap(seq.slot)
+        {
+            return limit.min(cap);
+        }
+        limit
     }
 
     /// Folded row count absorbing `need` past `budget`, when worthwhile.
@@ -319,14 +329,19 @@ impl Batch<'_> {
             let s = &self.active[idx];
             (s.slot, s.fed, s.prompt_len)
         };
-        if fed == 0 || fed > prompt_len {
+        let band = self.engine.bounded_plan().map(|p| p.config.fixed());
+        // Compaction changes rows past the band.
+        if fed == 0 || fed > prompt_len || band.is_some_and(|f| fed > f) {
             return Ok(());
         }
         let forced = tessera_engine_hooks::take_cut(&mut self.coalesce_cuts[slot as usize], fed)
             && !self.waiting.is_empty();
-        let id = self.active[idx]
-            .snaps
-            .pick_or_force(fed, prompt_len, forced);
+        let id = match band {
+            Some(f) if fed == f => BAND_SNAP,
+            _ => self.active[idx]
+                .snaps
+                .pick_or_force(fed, prompt_len, forced),
+        };
         let saved = if forced {
             self.engine.copy_state(slot, id, true).unwrap_or(false)
         } else {
@@ -334,6 +349,11 @@ impl Batch<'_> {
         };
         if saved {
             self.active[idx].snaps.record(fed, id);
+        }
+        if saved && band == Some(fed) {
+            // Pinned, later snapshots leave the band's id alone.
+            let snaps = std::mem::take(&mut self.active[idx].snaps).into_snaps();
+            self.active[idx].snaps = SnapTrack::adopted(snaps, Some(id));
         }
         Ok(())
     }
@@ -348,6 +368,7 @@ impl Batch<'_> {
     ) {
         self.coalesce_cuts[slot as usize].clear();
         self.engine.set_slot_visual(slot, None);
+        self.engine.reset_slot(slot);
         let exact = self.exact_reuse();
         let text_end = super::visual_cut(visual, history.len());
         let matched = visual.filter(|_| self.engine.rank().is_none());
@@ -358,6 +379,17 @@ impl Batch<'_> {
             history.clear();
             snaps.clear();
         }
+        let mut stale = false;
+        if let Some(fixed) = self.engine.bounded_plan().map(|p| p.config.fixed()) {
+            if visual.is_some() {
+                history.clear();
+                snaps.clear();
+            } else if self.engine.stateful() && written > fixed {
+                snaps.retain(|&(p, _)| p <= fixed);
+                stale = true;
+            }
+            history.truncate(fixed);
+        }
         if !self.engine.stateful() {
             let spill_end = text_end.min(history.len());
             self.engine
@@ -367,7 +399,11 @@ impl Batch<'_> {
             if !exact && self.engine.stateful() {
                 history.clear();
             }
-            let key = tessera_engine_hooks::match_key(&history, matched).unwrap_or_default();
+            let mut key = tessera_engine_hooks::match_key(&history, matched).unwrap_or_default();
+            // State is past the band: only snapshots match.
+            if stale && !key.is_empty() {
+                key.push(u128::MAX);
+            }
             if exact {
                 kept.finish_exact_key(slot, key, snaps, (0, written));
             } else {

@@ -3,6 +3,7 @@
 use super::{Batch, REQUESTS, visual_cut};
 use crate::kept::Kept;
 use crate::{Engine, Error, Request, Row};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tessera_lower::Slot;
 use tessera_lower::module::Target;
@@ -41,6 +42,8 @@ fn charge(tokens: usize, bytes: usize) -> usize {
 /// Saved prefixes in a byte budget, least used out first.
 pub(super) struct Marks {
     grain: usize,
+    /// Under bounded KV the only boundary, else zero.
+    band: usize,
     budget: usize,
     list: Vec<Mark>,
     /// Bytes `list` charges, also added to `MARK_BYTES`.
@@ -53,9 +56,10 @@ pub(super) struct Marks {
 }
 
 impl Marks {
-    fn new(grain: usize, budget: usize, seen_cap: usize) -> Self {
+    fn new(grain: usize, band: usize, budget: usize, seen_cap: usize) -> Self {
         Self {
             grain,
+            band,
             budget,
             list: Vec::new(),
             held: 0,
@@ -73,8 +77,9 @@ impl Marks {
             for b in t.to_le_bytes() {
                 h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
             }
-            if (i + 1) % self.grain == 0 {
-                out.push((i + 1, h));
+            let at = i + 1;
+            if at == self.band || (self.band == 0 && at % self.grain == 0) {
+                out.push((at, h));
             }
         }
         out
@@ -278,7 +283,8 @@ impl Batch<'_> {
         };
         let grain = MarkKnobs::at(&self.engine.device.knobs, target).grain();
         let seen_cap = self.engine.slots * self.engine.context.div_ceil(grain);
-        self.marks = Some(Marks::new(grain, budget, seen_cap));
+        let band = self.engine.bounded_plan().map_or(0, |p| p.config.fixed());
+        self.marks = Some(Marks::new(grain, band, budget, seen_cap));
         if let Some(kept) = &mut self.kept {
             kept.hold_evicted();
         }
@@ -358,10 +364,62 @@ impl Batch<'_> {
         wanted
     }
 
-    /// Cuts rows at snapshot points and mark boundaries.
+    /// Cuts rows at snapshot points, marks, and bounded-KV boundaries.
     pub(super) fn trim_rows(&self, rows: &mut Vec<Row>) {
         self.split_exact_tail(rows);
         self.cut_marks(rows);
+        self.cut_bounded(rows);
+    }
+
+    /// Caps each slot's rows to frame headroom and band cuts.
+    fn cut_bounded(&self, rows: &mut Vec<Row>) {
+        let Some(plan) = self.engine.bounded_plan() else {
+            return;
+        };
+        let cap = |s| self.engine.bounded_chunk_cap(s).unwrap_or(usize::MAX);
+        let mut caps: Vec<usize> = (0..self.engine.slots as u32).map(cap).collect();
+        let band = plan.config.fixed();
+        // A checkpoint saves where the prompt crosses the band.
+        let cross = |s: &&super::Seq| s.fed < band && band <= s.prompt_len;
+        for s in self
+            .active
+            .iter()
+            .filter(cross)
+            .filter(|_| self.exact_reuse())
+        {
+            let c = &mut caps[s.slot as usize];
+            *c = (*c).min(band - s.fed);
+        }
+        let mut seen = vec![0usize; caps.len()];
+        rows.retain(|r| {
+            let s = r.slot as usize;
+            let keep = seen[s] < caps[s];
+            seen[s] += usize::from(keep);
+            keep
+        });
+    }
+
+    /// `rows` at their bounded frame positions, for page growth.
+    pub(super) fn frame_rows<'r>(&self, rows: &'r [Row]) -> Cow<'r, [Row]> {
+        let Some(b) = &self.engine.bounded else {
+            return Cow::Borrowed(rows);
+        };
+        let cfg = b.plan.config;
+        let mut next = vec![None; b.slots.len()];
+        Cow::Owned(
+            rows.iter()
+                .map(|r| {
+                    let at = next[r.slot as usize].get_or_insert_with(|| {
+                        let t = b.slots[r.slot as usize].t_frame;
+                        // A full frame compacts to `c_keep` before its next rows.
+                        if t >= cfg.c_max() { cfg.c_keep() } else { t }
+                    });
+                    let position = (*at).min(cfg.c_max() - 1) as u32;
+                    *at += 1;
+                    Row { position, ..*r }
+                })
+                .collect(),
+        )
     }
 
     /// Saves the slot snapshot when `snap`, then any due mark.

@@ -40,7 +40,8 @@ impl Engine {
             token: 0,
             position: 0,
         }];
-        let (sizes, _) = launch_of(&r, &[0], self.slots, self.context, self.row_bucket_ctx());
+        let (mut sizes, _) = launch_of(&r, &[0], self.slots, self.context, self.row_bucket_ctx());
+        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let want = Wants::role(&self.graph, self.full, Role::Tokens);
         let dyn_d = &[Context, Segments];
         let res = self
@@ -138,7 +139,10 @@ impl Engine {
         let Some((cur, page)) = (self.slots == 1).then(|| self.resizable_pool()).flatten() else {
             return Ok(());
         };
-        let max_pos = rows.iter().map(|r| r.position as usize).max().unwrap_or(0);
+        let mut max_pos = rows.iter().map(|r| r.position as usize).max().unwrap_or(0);
+        if let Some(c_max) = self.bounded_c_max() {
+            max_pos = max_pos.min(c_max.saturating_sub(1));
+        }
         let need = (max_pos + 1).div_ceil(page);
         if need <= cur {
             return Ok(());

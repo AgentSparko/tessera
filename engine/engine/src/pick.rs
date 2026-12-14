@@ -1,10 +1,19 @@
 //! Banned greedy picks on graphs without a mask port.
 
-use crate::{Allowed, Engine, Error, Head, Row};
+use crate::{Allowed, Edit, Engine, Error, FEW, Head, Row, ends};
+use std::borrow::Cow;
 use std::ops::Range;
+use tessera_engine_hooks::pad_candidates;
 use tessera_graph::{DimExpr, Graph, Op, Role, Select, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Slot, Wants};
+
+fn selected<'a, T: Clone>(all: &'a [T], idx: Option<&[usize]>) -> Cow<'a, [T]> {
+    match idx {
+        Some(ids) => Cow::Owned(ids.iter().map(|&i| all[i].clone()).collect()),
+        None => Cow::Borrowed(all),
+    }
+}
 
 /// Whether `entry`'s token output is its logits' top 1.
 pub(crate) fn top_of_logits(graph: &Graph, entry: usize) -> bool {
@@ -151,19 +160,105 @@ impl Engine {
         rows: &[Row],
         params: &[tessera_run::SampleRow],
     ) -> Result<Vec<u32>, Error> {
-        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
-        let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let out = self.run(rows, &picks, crate::Head::Full(None), wants)?[0];
-        let ids = match self.runner.sample_rows(out, vocab, params)? {
-            Some(ids) => ids,
-            // Packed logits draw on the host, with the same units.
-            None => {
-                let mut logits = self.read_floats(out, picks.len() * vocab)?;
-                crate::sample::host_draws(&mut logits, vocab, params)
+        let picks = ends(rows);
+        self.bounded_picks(rows, &picks, 0, |e, chunk, local, idx| {
+            let sub = selected(params, idx);
+            let vocab = e.vocab.ok_or(Error::Scores)?;
+            let wants = Wants::role(&e.graph, e.full, Role::Logits);
+            let out = e.run(chunk, local, Head::Full(None), wants)?[0];
+            let ids = match e.runner.sample_rows(out, vocab, &sub)? {
+                Some(ids) => ids,
+                // Packed logits draw on the host, with the same units.
+                None => {
+                    let mut logits = e.read_floats(out, local.len() * vocab)?;
+                    crate::sample::host_draws(&mut logits, vocab, &sub)
+                }
+            };
+            e.report();
+            Ok(ids)
+        })
+    }
+
+    /// As `last`, each pick from its `allowed` set.
+    pub fn last_guided(&mut self, rows: &[Row], allowed: &[Allowed]) -> Result<Vec<u32>, Error> {
+        let picks = ends(rows);
+        if allowed.len() != picks.len() {
+            return Err(Error::Mask);
+        }
+        self.bounded_picks(rows, &picks, 0, |e, chunk, local, idx| {
+            let sub = selected(allowed, idx);
+            let mut lists = Vec::with_capacity(sub.len());
+            for a in sub.iter() {
+                match a {
+                    Allowed::One(id) => lists.push(vec![*id]),
+                    Allowed::Few(ids) if !ids.is_empty() && ids.len() <= FEW => {
+                        lists.push(ids.clone())
+                    }
+                    _ => break,
+                }
             }
-        };
-        self.report();
-        Ok(ids)
+            let Some(words) = e.words else {
+                return e.pick_unmasked(chunk, local, &sub);
+            };
+            if e.sparse.is_some() && lists.len() == sub.len() {
+                let (ids, k) = pad_candidates(&lists);
+                // Past half the vocabulary, the full head reads less.
+                if 2 * local.len().next_power_of_two() * k <= 32 * words {
+                    let at = e.launch(chunk, local, Head::Sparse(ids, k))?;
+                    return Ok(lists.iter().zip(at).map(|(l, i)| l[i as usize]).collect());
+                }
+            }
+            let bits = sub.iter().flat_map(|a| a.bits(words)).collect();
+            e.launch(chunk, local, Head::Full(Some(bits)))
+        })
+    }
+
+    /// As `last_guided`, with each pick's logits changed by its edits.
+    pub fn last_edited(
+        &mut self,
+        rows: &[Row],
+        allowed: &[Allowed],
+        edits: &[&[Edit]],
+    ) -> Result<Vec<u32>, Error> {
+        let picks = ends(rows);
+        if allowed.len() != picks.len() || edits.len() != picks.len() {
+            return Err(Error::Mask);
+        }
+        self.bounded_picks(rows, &picks, 0, |e, chunk, local, idx| {
+            let a: Vec<&Allowed> = match idx {
+                Some(ids) => ids.iter().map(|&k| &allowed[k]).collect(),
+                None => allowed.iter().collect(),
+            };
+            let ed = selected(edits, idx);
+            let head = e.edited(&a, &ed)?;
+            e.launch(chunk, local, head)
+        })
+    }
+
+    /// Each pick's logits over its `ids`, in one launch.
+    pub fn scores(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        ids: &[Vec<u32>],
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let fits = |l: &Vec<u32>| !l.is_empty() && l.len() <= FEW;
+        if self.sparse.is_none() || ids.len() != picks.len() || !ids.iter().all(fits) {
+            return Err(Error::Scores);
+        }
+        self.bounded_picks(rows, picks, Vec::new(), |e, chunk, local, idx| {
+            let sub = selected(ids, idx);
+            let (flat, k) = pad_candidates(&sub);
+            let head = Head::Sparse(flat, k);
+            let wants = Wants::role(&e.graph, e.entry(&head)?, Role::Logits);
+            let outputs = e.run(chunk, local, head, wants)?;
+            let all = e.read_floats(outputs[0], sub.len() * k)?;
+            Ok(all
+                .chunks(k)
+                .zip(sub.iter())
+                .map(|(r, l)| r[..l.len()].to_vec())
+                .collect())
+        })
     }
 
     pub(crate) fn logits_with(

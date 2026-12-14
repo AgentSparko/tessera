@@ -506,6 +506,11 @@ fn slot_bias_infer() {
     split[2].placement = Placement::split(2);
     assert_eq!(
         placed(split.clone(), ragged.clone()),
+        Ok(Placement::split(1))
+    );
+    split[5].placement = Placement::split(1);
+    assert_eq!(
+        placed(split.clone(), ragged.clone()),
         Err(ErrorKind::Placement)
     );
     split[5].placement = Placement::split(2);

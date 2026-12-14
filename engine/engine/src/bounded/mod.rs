@@ -1,0 +1,327 @@
+//! Thin `Engine` adapter over `tessera_engine_hooks::BoundedState`.
+
+use crate::ranks::BOUNDED_OPS;
+use crate::{Engine, Error, Head, Place, Row, ends};
+use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::{
+    BoundedKvConfig, BoundedKvPlan, BoundedStats, apply_bounded_kv, chunk_picks, global_kept_bytes,
+};
+pub(crate) use tessera_engine_hooks::{BoundedState, add_frame_dim};
+use tessera_graph::{ErrorKind, Graph, Op, Placement, Role, TypeError, VerifyError};
+use tessera_interp::Tensor;
+use tessera_lower::{Recipe, Settings, Wants};
+use tessera_run::open;
+
+/// Reset word. Others rewind to that row count.
+const RESET: u32 = u32::MAX;
+
+/// Rewrites `graph` for `cfg`. None without global attention.
+pub(crate) fn rewrite(
+    graph: &mut Graph,
+    cfg: Option<&BoundedKvConfig>,
+) -> Result<Option<BoundedKvPlan>, Error> {
+    let Some(cfg) = cfg else {
+        return Ok(None);
+    };
+    let plan = apply_bounded_kv(graph, cfg)?;
+    Ok(plan.active().then_some(plan))
+}
+
+/// Narrows layers to this rank's key heads.
+pub(crate) fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&Place>) {
+    let Some(place) = place else {
+        return;
+    };
+    for l in &mut plan.layers {
+        let Some(k) = graph.nodes.iter().find(|n| n.op == Op::Append(l.k_kept)) else {
+            continue;
+        };
+        if let Placement::Split { groups, .. } = k.ty.placement
+            && let Some((first, count)) =
+                place
+                    .parts
+                    .split_part(l.kv_heads, groups, place.rank as usize)
+        {
+            l.bias_offset += first;
+            l.kv_heads = count;
+        }
+    }
+}
+
+impl Engine {
+    /// Opens an engine with bounded global KV cache rewriting.
+    pub fn open_bounded(
+        mut graph: Graph,
+        context: usize,
+        recipe: &Recipe,
+        settings: &Settings,
+        bounded: BoundedKvConfig,
+    ) -> Result<Self, Error> {
+        let plan = rewrite(&mut graph, Some(&bounded))?;
+        Self::placed_with(graph, context, recipe, settings, None, plan, |p| {
+            Ok(open(p, settings)?)
+        })
+    }
+
+    /// Fails when kept rows differ from planned heads.
+    pub(crate) fn check_bounded_layout(&self) -> Result<(), Error> {
+        let Some(b) = &self.bounded else {
+            return Ok(());
+        };
+        let plan = self.runner.plan();
+        for l in &b.plan.layers {
+            for (id, dim) in [(l.k_kept, l.k_head_dim), (l.v_kept, l.v_head_dim)] {
+                let Some(at) = plan.kept.iter().position(|&(k, _)| k == id) else {
+                    continue;
+                };
+                let width = plan.kept_info[at].width as usize;
+                if width != l.kv_heads * dim {
+                    return Err(Error::Graph(VerifyError {
+                        node: None,
+                        error: TypeError {
+                            kind: ErrorKind::Placement,
+                            message: format!(
+                                "bounded kv: kept {id} is {width} wide, planned {} heads of {dim}",
+                                l.kv_heads
+                            ),
+                        },
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Active bounded-KV plan, when opened via [`Engine::open_bounded`].
+    pub fn bounded_plan(&self) -> Option<&BoundedKvPlan> {
+        self.bounded.as_ref().map(|b| &b.plan)
+    }
+
+    pub(crate) fn bounded_c_max(&self) -> Option<usize> {
+        self.bounded.as_ref().map(|b| b.plan.config.c_max())
+    }
+
+    /// Resets bounded-KV state of `slot` on every rank.
+    pub fn reset_slot(&mut self, slot: u32) {
+        let Some(b) = &mut self.bounded else {
+            return;
+        };
+        let used = b.slots.get(slot as usize).is_some_and(|s| s.t_true > 0);
+        if used {
+            b.reset_slot(slot as usize);
+            self.queue_bounded(slot, RESET);
+        }
+    }
+
+    /// Rewinds `slot` to `rows` on all ranks. False: refused.
+    pub fn rewind_bounded(&mut self, slot: u32, rows: usize) -> bool {
+        let Some(b) = &mut self.bounded else {
+            return false;
+        };
+        let Some(word) = u32::try_from(rows).ok().filter(|&w| w != RESET) else {
+            return false;
+        };
+        let ok = b.rewind(slot as usize, rows);
+        if ok {
+            self.queue_bounded(slot, word);
+        }
+        ok
+    }
+
+    /// Queues a reset or rewind for the other ranks.
+    fn queue_bounded(&mut self, slot: u32, word: u32) {
+        if self.is_lead() && self.control.as_ref().is_some_and(|c| c.ranks() > 1) {
+            self.pending_bounded.push([slot, word]);
+        }
+    }
+
+    /// Hands queued resets and rewinds to the other ranks.
+    pub(crate) fn flush_bounded(&mut self) -> Result<(), Error> {
+        if self.pending_bounded.is_empty() {
+            return Ok(());
+        }
+        let mut w = Writer(Vec::new());
+        w.u32(BOUNDED_OPS).u32s(self.pending_bounded.as_flattened());
+        self.pending_bounded.clear();
+        self.round(&w.0).map(drop)
+    }
+
+    /// Applies the lead's queued resets and rewinds.
+    pub(crate) fn apply_bounded(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let flat = Reader(bytes).u32s().ok_or(Error::Wire)?;
+        let b = self.bounded.as_mut().ok_or(Error::Wire)?;
+        let (ops, []) = flat.as_chunks::<2>() else {
+            return Err(Error::Wire);
+        };
+        for &[slot, word] in ops {
+            let slot = slot as usize;
+            let ok = match word {
+                RESET => {
+                    b.reset_slot(slot);
+                    true
+                }
+                rows => b.rewind(slot, rows as usize),
+            };
+            ok.then_some(()).ok_or(Error::Wire)?;
+        }
+        Ok(())
+    }
+
+    /// Places a follower's launch as the lead did.
+    pub(crate) fn follow_bounded(&mut self, rows: &[Row]) -> Result<(), Error> {
+        let Some(b) = &mut self.bounded else {
+            return Ok(());
+        };
+        let end = b.prepare_chunk(self.runner.as_mut(), rows, 0, self.ring_chunk)?;
+        (end == rows.len()).then_some(()).ok_or(Error::Wire)
+    }
+
+    /// Advances a follower's cursors past `rows` it ran.
+    pub(crate) fn commit_bounded(&mut self, rows: &[Row]) {
+        if let Some(b) = &mut self.bounded {
+            b.commit_chunk(rows);
+        }
+    }
+
+    /// Resident bytes across owned global KV kept buffers.
+    pub fn global_kv_bytes(&self) -> u64 {
+        self.bounded.as_ref().map_or_else(
+            || global_kept_bytes(&self.graph, self.runner.as_ref()),
+            |b| b.global_bytes(self.runner.as_ref()),
+        )
+    }
+
+    /// Compaction telemetry and cursors for `slot`, when active.
+    pub fn bounded_stats(&self, slot: u32) -> Option<BoundedStats> {
+        self.bounded
+            .as_ref()?
+            .stats(slot as usize, self.runner.as_ref())
+    }
+
+    /// Max rows `slot` accepts before compaction.
+    pub fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
+        let cap = self.bounded.as_ref()?.chunk_cap(slot as usize)?;
+        Some(if self.ring_chunk > 0 {
+            cap.min(self.ring_chunk)
+        } else {
+            cap
+        })
+    }
+
+    /// One launch of `rows`: the likeliest token after each.
+    pub fn step(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
+        let all: Vec<u32> = (0..rows.len() as u32).collect();
+        self.bounded_picks(rows, &all, 0, |e, c, l, _| e.launch(c, l, Head::Full(None)))
+    }
+
+    /// One launch: the likeliest token after each slot's last row.
+    pub fn last(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
+        let picks = ends(rows);
+        self.bounded_picks(rows, &picks, 0, |e, c, l, _| {
+            e.launch(c, l, Head::Full(None))
+        })
+    }
+
+    /// One launch of `rows` that only appends kept state.
+    pub fn fill(&mut self, rows: &[Row]) -> Result<(), Error> {
+        if self.bounded.is_some() {
+            self.bounded_picks(rows, &[], (), |_, _, _, _| Ok(Vec::new()))?;
+            return Ok(());
+        }
+        self.fill_chunk(rows)
+    }
+
+    /// One launch: full logits after each slot's last row.
+    pub fn last_logits(&mut self, rows: &[Row]) -> Result<(Vec<f32>, usize), Error> {
+        self.logits_for(rows, &ends(rows))
+    }
+
+    /// Full F32 logits for selected rows, in pick order.
+    pub fn logits_for(&mut self, rows: &[Row], picks: &[u32]) -> Result<(Vec<f32>, usize), Error> {
+        let vocab = self.vocab.ok_or(Error::Scores)?;
+        let wants = Wants::role(&self.graph, self.full, Role::Logits);
+        let mut out = Vec::new();
+        self.bounded_picks(rows, picks, (), |e, c, l, idx| {
+            let outs = e.run(c, l, Head::Full(None), wants)?;
+            let logits = e.read_floats(outs[0], l.len() * vocab)?;
+            e.report();
+            let Some(idx) = idx else {
+                out = logits;
+                return Ok(Vec::new());
+            };
+            out.resize(picks.len() * vocab, 0.0);
+            for (j, &k) in idx.iter().enumerate() {
+                out[k * vocab..(k + 1) * vocab]
+                    .copy_from_slice(&logits[j * vocab..(j + 1) * vocab]);
+            }
+            Ok(vec![(); l.len()])
+        })?;
+        Ok((out, vocab))
+    }
+
+    pub(crate) fn bounded_feed(
+        &self,
+        role: Role,
+        filled: usize,
+        order: Option<&[usize]>,
+    ) -> Result<Tensor, Error> {
+        let b = self.bounded.as_ref().ok_or(Error::Rows)?;
+        b.feed_port(role, self.slots, filled, order)
+    }
+
+    pub(crate) fn bounded_mrope(&self, filled: usize, order: Option<&[usize]>) -> Option<Tensor> {
+        self.bounded.as_ref()?.feed_mrope(filled, order)
+    }
+
+    fn fill_chunk(&mut self, chunk: &[Row]) -> Result<(), Error> {
+        let tokens = Wants::role(&self.graph, self.full, Role::Tokens);
+        // A whole-step kernel declines a step without the head.
+        if self.prefer_head(chunk, &ends(chunk), Wants::NONE, tokens, false)? {
+            let picks = ends(chunk);
+            self.run(chunk, &picks, Head::Full(None), tokens)?;
+        } else {
+            self.run(chunk, &[], Head::Full(None), Wants::NONE)?;
+        }
+        self.report();
+        Ok(())
+    }
+
+    /// Runs `rows`, chunking when bounded KV is active.
+    pub(crate) fn bounded_picks<T: Clone>(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        default: T,
+        mut pick: impl FnMut(&mut Self, &[Row], &[u32], Option<&[usize]>) -> Result<Vec<T>, Error>,
+    ) -> Result<Vec<T>, Error> {
+        if self.bounded.is_none() {
+            return pick(self, rows, picks, None);
+        }
+        self.check_rows(rows)?;
+        if picks.iter().any(|&p| p as usize >= rows.len()) {
+            return Err(Error::Rows);
+        }
+        let (mut out, mut cur) = (vec![default; picks.len()], 0);
+        while cur < rows.len() {
+            let b = self.bounded.as_mut().ok_or(Error::Rows)?;
+            let end = b.prepare_chunk(self.runner.as_mut(), rows, cur, self.ring_chunk)?;
+            let (local, idx) = chunk_picks(picks, cur, end);
+            if local.is_empty() {
+                self.fill_chunk(&rows[cur..end])?;
+            } else {
+                for (k, val) in
+                    idx.iter()
+                        .copied()
+                        .zip(pick(self, &rows[cur..end], &local, Some(&idx))?)
+                {
+                    out[k] = val;
+                }
+            }
+            if let Some(b) = &mut self.bounded {
+                b.commit_chunk(&rows[cur..end]);
+            }
+            cur = end;
+        }
+        Ok(out)
+    }
+}

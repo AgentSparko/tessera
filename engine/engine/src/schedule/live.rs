@@ -17,6 +17,9 @@ impl Batch<'_> {
         if self.engine.rank().is_some() {
             return Err(Error::Live("ranks do not keep live sequences"));
         }
+        if self.engine.bounded_plan().is_some() {
+            return Err(Error::Live("live rewind requires uncompressed KV"));
+        }
         if let Some(need) = self.kept.as_ref().and_then(|k| k.grow_needed_for_admit(1)) {
             let _ = self.grow_kv_pool(need);
         }

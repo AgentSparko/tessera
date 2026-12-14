@@ -305,7 +305,12 @@ pub(crate) fn stage_owned(
         bucket_ranks(device),
         graph_row_cap(&g, slots, context, crate::schedule::ring_chunk(&g)),
     );
-    let (mut seed_sz, _) = launch_of(&make_rows(r0), &[0], slots, context, bctx);
+    let sizes_for = |rows: &[Row], picks: &[u32]| {
+        let (mut sizes, _) = launch_of(rows, picks, slots, context, bctx);
+        crate::bounded::add_frame_dim(base, &mut sizes);
+        sizes
+    };
+    let mut seed_sz = sizes_for(&make_rows(r0), &[0]);
     seed_sz.iter_mut().for_each(|(k, v)| match *k {
         Rows => *v = r0 as u64,
         Picks => *v = (*v).min(r0 as u64),
@@ -353,25 +358,25 @@ pub(crate) fn stage_owned(
         r = filled.saturating_add(1);
         let picks: Vec<u32> = (0..filled as u32).collect();
         let rows = make_rows(filled);
-        let (mut sizes, _) = launch_of(&rows, &picks, slots, context, bctx);
+        let mut sizes = sizes_for(&rows, &picks);
         let gr = ranks::pick_graph(variants, device, true, filled, &mut sizes);
         if !check(gr, &sizes) {
             return fb();
         }
         // Agreed threshold can rise, falling back to base or split.
-        let (mut fb_sz, _) = launch_of(&rows, &picks, slots, context, bctx);
+        let mut fb_sz = sizes_for(&rows, &picks);
         let fb_gr = ranks::pick_graph(fb_variants, device, true, filled, &mut fb_sz);
         if !std::ptr::eq(fb_gr, gr) && !check(fb_gr, &fb_sz) {
             return fb();
         }
         if stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1) {
-            let (mut sizes, _) = launch_of(&rows, &picks, slots, context, bctx);
+            let mut sizes = sizes_for(&rows, &picks);
             sizes.push((tessera_lower::PEEK, 1));
             let gr = ranks::pick_graph(variants, device, false, filled, &mut sizes);
             if !check(gr, &sizes) {
                 return fb();
             }
-            let (mut fb_sz, _) = launch_of(&rows, &picks, slots, context, bctx);
+            let mut fb_sz = sizes_for(&rows, &picks);
             fb_sz.push((tessera_lower::PEEK, 1));
             let fb_gr = ranks::pick_graph(fb_variants, device, false, filled, &mut fb_sz);
             if !std::ptr::eq(fb_gr, gr) && !check(fb_gr, &fb_sz) {
@@ -454,13 +459,14 @@ impl Engine {
             token: 0,
             position: 0,
         };
-        let (sizes, _) = launch_of(
+        let (mut sizes, _) = launch_of(
             &[row],
             &[0],
             self.slots,
             self.context,
             self.row_bucket_ctx(),
         );
+        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let (base, _) = self.plans.wanting(
             &self.graph,
             self.full,

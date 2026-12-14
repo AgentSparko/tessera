@@ -25,17 +25,45 @@ impl Engine {
     pub fn open_ranked<T: Transport + 'static>(
         graph: Graph,
         context: usize,
+        at: (&Recipe, &Settings),
+        place: Place,
+        sums: T,
+        control: Box<dyn Transport>,
+    ) -> Result<Self, Error> {
+        Self::open_ranked_with(graph, context, at, place, sums, control, None)
+    }
+
+    /// As `open_ranked`, with each rank bounding its own KV heads.
+    pub fn open_ranked_bounded<T: Transport + 'static>(
+        graph: Graph,
+        context: usize,
+        at: (&Recipe, &Settings),
+        place: Place,
+        sums: T,
+        control: Box<dyn Transport>,
+        bounded: hooks::BoundedKvConfig,
+    ) -> Result<Self, Error> {
+        Self::open_ranked_with(graph, context, at, place, sums, control, Some(bounded))
+    }
+
+    fn open_ranked_with<T: Transport + 'static>(
+        mut graph: Graph,
+        context: usize,
         (recipe, settings): (&Recipe, &Settings),
         mut place: Place,
         sums: T,
         control: Box<dyn Transport>,
+        bounded: Option<hooks::BoundedKvConfig>,
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         let grid = place.grid.take();
         place.settle(grid.as_deref(), &recipe.pins);
+        let plan = crate::bounded::rewrite(&mut graph, bounded.as_ref())?;
         let run = |plan| hooks::open_rank(plan, settings, sums, grid);
-        let mut engine = Self::placed(graph, context, recipe, settings, Some(&place), run)?;
+        let mut engine =
+            Self::placed_with(graph, context, recipe, settings, Some(&place), plan, run)?;
         engine.control = Some(control);
+        engine.check_bounded_layout()?;
         Ok(engine)
     }
 
@@ -89,7 +117,9 @@ impl Engine {
                 }
             }
             self.replay_state_ops(&t.state_ops)?;
+            self.follow_bounded(&t.rows)?;
             self.run(&t.rows, &t.picks, t.head, t.wants)?;
+            self.commit_bounded(&t.rows);
             self.report();
         }
     }
@@ -271,6 +301,7 @@ impl Engine {
                 LAUNCH if !rest.is_empty() => return Ok(Heard::Launch(rest.to_vec())),
                 TUNE => return Ok(Heard::Tune(rest.to_vec())),
                 SET_VISUAL => self.apply_visual(rest),
+                BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 STATE_OPS => {
                     self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
@@ -574,6 +605,7 @@ impl Engine {
             return Ok(());
         }
         self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        self.flush_bounded()?;
         if self.carry.sync_periodic {
             self.carry.sync_periodic = false;
             if let Some(ProfileMode::Periodic { every, done, .. }) = self.profile {
@@ -879,6 +911,7 @@ const SET_VISUAL: u32 = 3;
 const TUNE: u32 = 4;
 pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
+pub(crate) const BOUNDED_OPS: u32 = 7;
 
 /// One word from rank 0 to another rank.
 enum Heard {

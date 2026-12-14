@@ -289,15 +289,47 @@ pub(crate) fn slice_matmul_k(
     if x_ty.placement != Placement::Replicated || w_ty.rank() != 2 {
         return;
     }
-    let x = tree.node(args[0]).clone();
-    let last = x.shape.len() - 1;
-    let whole = x.shape[last];
+    let whole = tree.node(args[0]).shape.last().copied().unwrap_or(0);
     let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
         return;
     };
-    if count == whole && first == 0 {
+    if count != whole {
+        args[0] = slice_last(tree, args[0], first, count);
+    }
+}
+
+/// Slices a replicated slot bias to this rank's heads.
+pub(crate) fn slice_bias_heads(
+    tree: &mut Tree<'_>,
+    g: &Graph,
+    n: &tessera_graph::Node,
+    args: &mut [T],
+) {
+    let Op::Attend(a) = &n.op else {
+        return;
+    };
+    let Some(at) = a.slot_bias_arg().filter(|_| tree.parts.ranks() > 1) else {
+        return;
+    };
+    let Placement::Split { groups, .. } = g.node(n.args[1]).ty.placement else {
+        return;
+    };
+    if g.node(n.args[at]).ty.placement != Placement::Replicated {
         return;
     }
+    let whole = tree.node(args[at]).shape.last().copied().unwrap_or(0);
+    let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
+        return;
+    };
+    if count != whole {
+        args[at] = slice_last(tree, args[at], first, count);
+    }
+}
+
+/// Slices `t`'s last axis to `count` entries from `first`.
+fn slice_last(tree: &mut Tree<'_>, t: T, first: usize, count: usize) -> T {
+    let x = tree.node(t).clone();
+    let last = x.shape.len() - 1;
     let mut extents = x.extents;
     extents[last] = Extent::Fixed(count);
     let shape = extents.iter().map(Extent::most).collect();
@@ -308,12 +340,12 @@ pub(crate) fn slice_matmul_k(
     };
     let node = Node::new(
         Term::Op(Op::View(view)),
-        vec![args[0]],
+        vec![t],
         (shape, extents),
         x.form,
         x.from,
     );
-    args[0] = tree.add(node, None);
+    tree.add(node, None)
 }
 
 /// Sparse KV and dense index kept row widths.
