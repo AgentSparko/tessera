@@ -1,5 +1,6 @@
 //! Nemotron-3.5-ASR-Streaming-0.6B (`Nemotron3_5AsrForRNNT`) bundle and runner.
 
+mod metrics;
 mod offer;
 mod runner;
 #[cfg(test)]

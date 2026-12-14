@@ -1,0 +1,52 @@
+//! Chunk deadline counters for the streaming ASR worker.
+
+use std::time::{Duration, Instant};
+
+/// Microseconds per mel frame: 160 samples at 16 kHz.
+const MEL_US: u64 = 10_000;
+
+tessera_engine::metric_registry!(pub(super) ASR_STREAM = "asr_stream");
+tessera_engine::metric!(pub(super) CHUNKS in ASR_STREAM = Counter "tessera:asr_stream_chunks_total", "Streaming chunks the ASR worker finished.");
+tessera_engine::metric!(pub(super) CHUNK_US in ASR_STREAM = Counter "tessera:asr_stream_chunk_us_total", "Microseconds from chunk enqueue to worker finish, queue wait included.");
+tessera_engine::metric!(pub(super) QUEUE_US in ASR_STREAM = Counter "tessera:asr_stream_chunk_queue_us_total", "Microseconds chunks waited before the worker started them.");
+tessera_engine::metric!(pub(super) BUDGET_US in ASR_STREAM = Counter "tessera:asr_stream_chunk_budget_us_total", "Microseconds of audio between chunks, the deadline of each chunk.");
+tessera_engine::metric!(pub(super) MISSES in ASR_STREAM = Counter "tessera:asr_stream_chunk_deadline_misses_total", "Chunks that took longer than the audio between chunks, queue wait included.");
+
+/// Enqueue time and deadline of one chunk job.
+#[derive(Clone, Copy)]
+pub(super) struct Clock {
+    enqueued: Instant,
+    budget_us: u64,
+}
+
+impl Clock {
+    /// Starts the clock for a chunk of `step_mels` frames.
+    pub fn new(step_mels: usize) -> Self {
+        Self {
+            enqueued: Instant::now(),
+            budget_us: step_mels as u64 * MEL_US,
+        }
+    }
+
+    /// Runs the job and counts it if it succeeds.
+    pub fn run<T, E>(self, job: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let queued = self.enqueued.elapsed();
+        let res = job();
+        if res.is_ok() {
+            chunk(self.budget_us, queued, self.enqueued.elapsed());
+        }
+        res
+    }
+}
+
+/// Counts one finished chunk against its deadline.
+pub(super) fn chunk(budget_us: u64, queued: Duration, total: Duration) {
+    let total_us = total.as_micros() as u64;
+    CHUNKS.add(1);
+    CHUNK_US.add(total_us);
+    QUEUE_US.add(queued.as_micros() as u64);
+    BUDGET_US.add(budget_us);
+    if total_us > budget_us {
+        MISSES.add(1);
+    }
+}

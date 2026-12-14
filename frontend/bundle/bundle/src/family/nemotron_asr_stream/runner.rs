@@ -1,5 +1,6 @@
 //! Multi-session streaming and offline runner for `Nemotron3_5AsrForRNNT`.
 
+use super::metrics::Clock;
 use super::offer::{AsrStreamOffer, dec_rules, enc_rules, joint_rules, sub_rules};
 use super::words::{AsrDelta, OfflineOutput, TimedWord, words_from_tokens};
 use std::fmt;
@@ -87,6 +88,7 @@ struct ChunkReq {
     dec_out: Vec<f32>,
     h_state: Vec<f32>,
     c_state: Vec<f32>,
+    clock: Clock,
     reply: mpsc::Sender<Result<ChunkReply, String>>,
 }
 
@@ -501,7 +503,8 @@ impl NemotronAsrStreamRunner {
                     match job {
                         Job::Chunk(req) => {
                             let reply = req.reply.clone();
-                            let res = state.run_chunk(*req);
+                            let clock = req.clock;
+                            let res = clock.run(|| state.run_chunk(*req));
                             let _ = reply.send(res);
                         }
                         Job::Offline(req) => {
@@ -883,6 +886,7 @@ impl NemotronAsrSession {
             dec_out: std::mem::take(&mut self.dec_out),
             h_state: std::mem::take(&mut self.h_state),
             c_state: std::mem::take(&mut self.c_state),
+            clock: Clock::new(e.step_chunk_mels(self.lookahead)),
             reply,
         };
         self.jobs
