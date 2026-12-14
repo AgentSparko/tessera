@@ -1,15 +1,15 @@
 //! A forward graph with its weights, launched as a whole.
 
-use crate::progress::{Progress, Unit};
-use crate::{Error, Reads};
+use crate::{Error, resolve_activations, stored_device};
 use std::borrow::Cow;
 use std::sync::Arc;
-use tessera_engine_hooks::{resolve_activations, stored_device};
+use tessera_engine_settings::Reads;
+use tessera_engine_settings::progress::{Progress, Unit};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Plan, Recipe, Settings, Weight};
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
-use tessera_run::{Run, open};
+use tessera_run::{Run, open, trim_heap};
 
 /// Plans on a runner, lowered once per launch sizes.
 struct Planned {
@@ -26,8 +26,6 @@ enum Executor {
     /// The interpreter, for graphs without a lowering rule yet.
     Interpreted(Vec<Tensor>, tessera_interp::Store),
 }
-
-pub(crate) use tessera_run::trim_heap;
 
 /// Planned shape metadata shared between feed and readback.
 struct Layout {

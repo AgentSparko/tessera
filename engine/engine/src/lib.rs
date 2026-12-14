@@ -21,7 +21,6 @@ use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
-mod model;
 mod owned;
 mod pick;
 #[cfg(test)]
@@ -46,7 +45,6 @@ mod tree;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use model::Model;
 pub use owned::{
     DEFAULT_RAM_CAP, draft_knobs, draft_recipe, host_tier_split, layer_knobs, lower_recipe,
     parse_spec_defaults,
@@ -57,8 +55,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use step_graph::{StepInput, StepRunner};
 pub use tessera_engine_hooks::{
-    Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit, ThinkPhase,
-    TokenSeq, VisualPrompt, VisualSpan, row_bucket,
+    Error, Event, Model, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
+    ThinkPhase, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
 pub use tessera_engine_hooks::{
@@ -491,7 +489,7 @@ impl Engine {
         for (at, w) in weights.iter().enumerate() {
             self.load_weight(at as u32, w)?;
         }
-        model::trim_heap();
+        trim_heap();
         Ok(())
     }
 

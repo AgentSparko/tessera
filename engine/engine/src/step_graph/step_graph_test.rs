@@ -47,7 +47,7 @@ fn matches_interp_wants() {
 }
 
 #[test]
-fn bucketed_prefill_matches_interp() {
+fn bucketed_matches_interp() {
     let (g, ws, mut noise, mut runner) = opened(19);
     let cfg = Config::small();
     // 10 rows pad into row_bucket(10) = 12, then decode row 10.

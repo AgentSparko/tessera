@@ -90,7 +90,7 @@ impl Engine {
         }
         flush(self, &mut entries, &mut checks, &mut buckets);
         let res = self.runner.build(jobs);
-        crate::model::trim_heap();
+        crate::trim_heap();
         Ok(res?)
     }
 
@@ -135,7 +135,7 @@ impl Engine {
             }
             Ok(())
         })();
-        crate::model::trim_heap();
+        crate::trim_heap();
         res
     }
 

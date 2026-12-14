@@ -41,7 +41,7 @@ impl Engine {
 
     /// Waits for every rank to finish loading.
     pub fn ready(&mut self) -> Result<(), Error> {
-        crate::model::trim_heap();
+        crate::trim_heap();
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();
         }
