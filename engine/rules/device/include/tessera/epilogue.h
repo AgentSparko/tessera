@@ -26,6 +26,8 @@ TESSERA_FN bool bias_bf16(u32 mode) { return (mode & EPI_BIAS_BF16) != 0u; }
 
 TESSERA_FN bool rot_out(u32 mode) { return (mode & EPI_ROT_OUT) != 0u; }
 
+TESSERA_FN bool col_scale(u32 mode) { return (mode & EPI_COL_SCALE) != 0u; }
+
 // Whether the operand holds one value per output.
 TESSERA_FN bool per_out(u32 code) {
     return code == EPI_ADD || code == EPI_SILU_MUL || code == EPI_MUL || code == EPI_BIAS_ADD ||

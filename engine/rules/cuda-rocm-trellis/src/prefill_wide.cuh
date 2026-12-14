@@ -151,7 +151,7 @@ static __device__ __forceinline__ void dtr_apply_epi4(
         else mma::load_o4(other + off, o);
         if (code == EPI_BIAS_ADD) {
 #pragma unroll
-            for (u32 i = 0u; i < 4u; i++) o[i] = b[i] + o[i];
+            for (u32 i = 0u; i < 4u; i++) { if (epi::col_scale(mode)) v[i] *= b[i]; else o[i] += b[i]; }
         }
     }
 #pragma unroll

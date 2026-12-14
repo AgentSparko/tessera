@@ -2,9 +2,9 @@
 
 use crate::Dense;
 use tessera_device::epilogue::{
-    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH,
-    EPI_MUL, EPI_RELU2, EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL,
-    EPI_TANH, EPI_TANH_MUL, code,
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_COL_SCALE, EPI_GELU,
+    EPI_GELU_TANH, EPI_MUL, EPI_RELU2, EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU,
+    EPI_SILU_MUL, EPI_TANH, EPI_TANH_MUL, code,
 };
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -426,15 +426,41 @@ fn peel_row_scale(
     }
 }
 
-fn match_row_scale_add<S: MmDims>(
+/// Peels leading-axis broadcasts down to a per-column scale vector.
+fn peel_col_scale(tree: &Tree, mut cur: T, n: usize, allow_bf16_io: bool) -> Option<T> {
+    loop {
+        let node = tree.node(cur);
+        if !is_io(node.form, allow_bf16_io) {
+            return None;
+        }
+        if tree.elements(cur) == n && node.shape.last() == Some(&n) {
+            return Some(cur);
+        }
+        if tree.root(cur) {
+            return None;
+        }
+        let Term::Op(Op::View(View::Expand { axis, .. })) = node.term else {
+            return None;
+        };
+        if (axis as usize) + 1 >= node.shape.len() {
+            return None;
+        }
+        cur = *node.args.first()?;
+    }
+}
+
+fn match_scale_add<S: MmDims>(
     tree: &Tree,
+    at: T,
     inner_t: T,
     resid: T,
-    target_shape: &[usize],
-    y_bf16: bool,
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
+    per_col: bool,
 ) -> Option<(S, Epi)> {
+    let target = tree.node(at);
+    let target_shape = target.shape.as_slice();
+    let y_bf16 = target.form.name() == "bf16";
     let mul = tree.node(inner_t);
     if mul.term != Term::Stage(Stage::Mul) || !is_io(mul.form, allow_bf16_io) {
         return None;
@@ -442,30 +468,42 @@ fn match_row_scale_add<S: MmDims>(
     let [ma, mb] = mul.args[..] else {
         return None;
     };
-    for (mat, exp_t) in [(ma, mb), (mb, ma)] {
-        if mat == exp_t || mat == resid || tree.root(mat) {
+    for (mat, scale_in) in [(ma, mb), (mb, ma)] {
+        if mat == scale_in || mat == resid || tree.root(mat) {
             continue;
         }
         let Some(site) = pick(tree, mat) else {
             continue;
         };
-        let x = tree.node(mat).args[0];
-        if tree.node(x).form.name() != "bf16" && tree.compute_at(mat) != Compute::Bf16 {
-            continue;
+        if !per_col {
+            let x = tree.node(mat).args[0];
+            if tree.node(x).form.name() != "bf16" && tree.compute_at(mat) != Compute::Bf16 {
+                continue;
+            }
         }
         let (m, n) = site.dims();
         if tree.elements(resid) != m * n || tree.node(resid).shape != target_shape {
             continue;
         }
-        let Some(scale) = peel_row_scale(tree, exp_t, target_shape, m, n, allow_bf16_io) else {
+        let scale = if per_col {
+            peel_col_scale(tree, scale_in, n, allow_bf16_io)
+        } else {
+            peel_row_scale(tree, scale_in, target_shape, m, n, allow_bf16_io)
+        };
+        let Some(scale) = scale else {
             continue;
         };
         if scale == mat {
             continue;
         }
+        let base_mode = if per_col {
+            EPI_BIAS_ADD | EPI_COL_SCALE
+        } else {
+            EPI_ROW_SCALE_ADD
+        };
         let scale_bf16 = tree.node(scale).form.name() == "bf16";
         let epi = Epi {
-            mode: EPI_ROW_SCALE_ADD | if scale_bf16 { EPI_BIAS_BF16 } else { 0 },
+            mode: base_mode | if scale_bf16 { EPI_BIAS_BF16 } else { 0 },
             other: Some(resid),
             bias2: Some(scale),
             y_bf16,
@@ -484,6 +522,7 @@ fn match_epi_with<S: MmDims>(
     io: IoFlags,
     extra_acts: bool,
     row_scale: bool,
+    col_scale: bool,
 ) -> Option<(S, Epi)> {
     let bf16_bias_bit = !io.bf16;
     let node = tree.node(at);
@@ -544,20 +583,15 @@ fn match_epi_with<S: MmDims>(
                         return Some((site, epi));
                     }
                 }
-                if row_scale
-                    && !y_f16
-                    && tree.node(resid).form.name() != "f16"
-                    && let Some(hit) = match_row_scale_add(
-                        tree,
-                        inner_t,
-                        resid,
-                        &node.shape,
-                        y_bf16,
-                        pick,
-                        io.bf16,
-                    )
-                {
-                    return Some(hit);
+                if !y_f16 && tree.node(resid).form.name() != "f16" {
+                    for (enabled, per_col) in [(row_scale, false), (col_scale, true)] {
+                        if enabled
+                            && let Some(hit) =
+                                match_scale_add(tree, at, inner_t, resid, pick, io.bf16, per_col)
+                        {
+                            return Some(hit);
+                        }
+                    }
                 }
             }
         }
@@ -583,7 +617,32 @@ pub fn match_cuda_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, IoFlags::plain(true, false), true, false)
+    match_epi_with(
+        tree,
+        at,
+        pick,
+        IoFlags::plain(true, false),
+        true,
+        false,
+        false,
+    )
+}
+
+/// Matches a CUDA/ROCm trellis epilogue including column-scaled residual add.
+pub fn match_trellis_site<S: MmDims>(
+    tree: &Tree,
+    at: T,
+    pick: fn(&Tree, T) -> Option<S>,
+) -> Option<(S, Epi)> {
+    match_epi_with(
+        tree,
+        at,
+        pick,
+        IoFlags::plain(true, false),
+        true,
+        false,
+        true,
+    )
 }
 
 /// Matches a matmul epilogue allowing f32, bf16, and f16 IO.
@@ -593,7 +652,15 @@ pub fn match_f16_site<S: MmDims>(
     pick: fn(&Tree, T) -> Option<S>,
     row_scale: bool,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, IoFlags::plain(true, true), true, row_scale)
+    match_epi_with(
+        tree,
+        at,
+        pick,
+        IoFlags::plain(true, true),
+        true,
+        row_scale,
+        false,
+    )
 }
 
 pub fn match_epi_site<S: MmDims>(
@@ -601,7 +668,15 @@ pub fn match_epi_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, IoFlags::plain(false, false), true, false)
+    match_epi_with(
+        tree,
+        at,
+        pick,
+        IoFlags::plain(false, false),
+        true,
+        false,
+        false,
+    )
 }
 
 pub fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)> {

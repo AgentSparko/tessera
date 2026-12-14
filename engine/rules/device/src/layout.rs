@@ -314,6 +314,8 @@ numbers!(
         EPI_ROT_OUT: u32 = 32,
         /// Two bits that pick a pre-rotated input slot.
         EPI_SLOT_SHIFT: u32 = 6,
+        /// Multiplies output by per-column `bias2` before residual add.
+        EPI_COL_SCALE: u32 = 256,
     }
 );
 

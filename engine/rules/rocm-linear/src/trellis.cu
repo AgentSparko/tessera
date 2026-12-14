@@ -50,26 +50,32 @@ TESSERA_FN void load_epi_bias(const trellis::o_t* other, const u8* bias_p, u32 c
     else if (allow_ba && eb == EPI_BIAS_ADD) load_bias4(bias_p, col, epi::bias_bf16(mode), b);
 }
 
-TESSERA_FN float4 apply_epi4_at(const trellis::o_t* other, u64 off, float4 b, float4 v, u32 code) {
+TESSERA_FN float4 apply_epi4_at(const trellis::o_t* other, u64 off, float4 b, float4 v, u32 code,
+                                bool col_scale) {
     float4 o = b;
     if (epi::per_out(code)) {
         o = trellis::load_e4(other + off);
-        if (code == EPI_BIAS_ADD) o = make_float4(b.x + o.x, b.y + o.y, b.z + o.z, b.w + o.w);
+        if (code == EPI_BIAS_ADD) {
+            if (col_scale) v = make_float4(v.x * b.x, v.y * b.y, v.z * b.z, v.w * b.w);
+            else o = make_float4(b.x + o.x, b.y + o.y, b.z + o.z, b.w + o.w);
+        }
     }
     return make_float4(epi::apply(v.x, code, o.x), epi::apply(v.y, code, o.y),
                        epi::apply(v.z, code, o.z), epi::apply(v.w, code, o.w));
 }
 
-// Bias and residual add before `v` for EPI_BIAS_ADD.
+// Bias or column-scale with residual add for EPI_BIAS_ADD.
 __device__ __attribute__((noinline)) float4 apply_epi4(const trellis::o_t* other, u64 off,
                                                        float4 b, float4 v, u32 mode) {
-    return apply_epi4_at(other, off, b, v, epi::code(mode));
+    return apply_epi4_at(other, off, b, v, epi::code(mode), epi::col_scale(mode));
 }
 
 TESSERA_FN float4 finish_epi4(const trellis::o_t* other, u64 off, const float b[4],
                               const float v[4], u32 mode) {
     float4 fv = make_float4(v[0], v[1], v[2], v[3]), bv = make_float4(b[0], b[1], b[2], b[3]);
-    if constexpr (DTR_EPI != 0) return apply_epi4_at(other, off, bv, fv, u32(DTR_EPI));
+    if constexpr (DTR_EPI != 0) {
+        return apply_epi4_at(other, off, bv, fv, u32(DTR_EPI), epi::col_scale(mode));
+    }
     return apply_epi4(other, off, bv, fv, mode);
 }
 

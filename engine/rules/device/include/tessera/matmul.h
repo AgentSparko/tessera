@@ -91,7 +91,10 @@ TESSERA_FN float epilogue(float v, const mma::o_t* other, u64 off,
     if (!ALL_CODES && ((code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) || code == EPI_BIAS_SILU)) {
         return v;
     }
-    if (code == EPI_BIAS_ADD) v = v + load_b1(bias_p, col, epi::bias_bf16(mode));
+    if (code == EPI_BIAS_ADD) {
+        float b1 = load_b1(bias_p, col, epi::bias_bf16(mode));
+        v = epi::col_scale(mode) ? (v * b1) : (v + b1);
+    }
     float o = 0.0f;
     if (epi::per_out(code)) o = mma::load_o(other, off);
     else if (epi::per_col(code)) o = mma::load_o(other, col);
@@ -106,8 +109,13 @@ TESSERA_FN void apply_epi4(const mma::o_t* other, u64 off,
     if (epi::per_out(code)) {
         mma::load_o4(other + off, o);
         if (code == EPI_BIAS_ADD) {
+            if (epi::col_scale(mode)) {
 #pragma unroll
-            for (u32 i = 0u; i < 4u; i++) o[i] = b[i] + o[i];
+                for (u32 i = 0u; i < 4u; i++) v[i] *= b[i];
+            } else {
+#pragma unroll
+                for (u32 i = 0u; i < 4u; i++) o[i] = b[i] + o[i];
+            }
         }
     }
 #pragma unroll
