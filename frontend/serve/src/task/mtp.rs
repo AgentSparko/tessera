@@ -319,6 +319,7 @@ fn serve_mtp(
         };
         return followed.map_err(|e| e.to_string());
     }
+    let _abort = tuner.as_deref().map(Tuner::guard);
     let mut jobs = served.queue(load);
     loop {
         let asked = match batched {
@@ -334,7 +335,7 @@ fn serve_mtp(
         let (Some(asked), Some(tuner), Some(kept)) = (asked, &tuner, &mut kept) else {
             break;
         };
-        let start = Instant::now();
+        let (start, reset) = (Instant::now(), asked.draft_reset);
         if asked.live {
             engine.set_knobs(&asked.recipe.shape);
             tuner.loaded_live(&asked.recipe, start.elapsed().as_secs_f64());
@@ -346,7 +347,8 @@ fn serve_mtp(
             only_live_spec(&kept.recipe, &asked.recipe),
             asked.draft.is_some(),
         );
-        if matches!(plan, ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive)
+        if !asked.force
+            && matches!(plan, ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive)
             && let Some(next_draft) = asked.draft
         {
             drop(drafter);
@@ -361,8 +363,9 @@ fn serve_mtp(
             let (d, d_now, err) = reopen(&kept.draft_recipe, next_draft, open_d)?;
             (drafter, kept.draft_recipe) = (d, d_now);
             if err.is_none() {
-                kept.draft_custom = true;
+                kept.draft_custom = !reset;
             }
+            tuner.mark_draft(kept.draft_custom);
             let applied_target = err.is_none() && plan == ReloadPlan::DraftThenLive;
             if applied_target {
                 engine.set_knobs(&asked.recipe.shape);
@@ -378,10 +381,13 @@ fn serve_mtp(
         let mut saved = engine.take_host_kv();
         drop((engine, drafter));
         let explicit_draft = asked.draft.as_ref();
+        let mut fallback = false;
         let open = |r: &Recipe| {
+            let fb = fallback;
+            fallback = true;
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
             let mut engine = open_engine(o, None, parts, r, settings)?;
-            let dr = if r == &kept.recipe {
+            let dr = if fb {
                 kept.draft_recipe.clone()
             } else if let Some(dr) = explicit_draft {
                 dr.clone()
@@ -403,8 +409,9 @@ fn serve_mtp(
         ((engine, drafter, dr), now, err) = reopen(&kept.recipe, asked.recipe, open)?;
         (kept.recipe, kept.draft_recipe) = (now, dr);
         if err.is_none() && explicit_draft.is_some() {
-            kept.draft_custom = true;
+            kept.draft_custom = !reset;
         }
+        tuner.mark_draft(kept.draft_custom);
         let draft_arg = Some((Probe::for_draft(drafter.probe_parts()), &kept.draft_recipe));
         tuner.loaded_pair(
             Some((&engine, &kept.recipe)),
@@ -516,13 +523,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
     let graph = tuned.then(|| target.graph.clone());
     let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
+    let draft_custom = o.draft_lower.is_some() || !o.draft_shapes.is_empty();
     let kept = (tuned && o.ranks.alone()).then(|| Kept {
         graph: target.graph.clone(),
         weights: std::mem::replace(&mut target.weights, Weights::Held(Vec::new())),
         ple: target.ple.clone(),
         recipe: recipe.clone(),
         draft_recipe: draft_recipe.clone(),
-        draft_custom: o.draft_lower.is_some() || !o.draft_shapes.is_empty(),
+        draft_custom,
         mtp_kv,
         layer: &layer,
     });
@@ -530,6 +538,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let at = graph.as_ref().map(|g| (g, &recipe));
     let reload = Some(ReloadMode::SpecFull);
     let served = Served::new(load, generate, &mut engine, at, draft_init, batched, reload);
+    if let Some(t) = served.0.tuner() {
+        t.mark_draft(draft_custom);
+    }
     serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }
 

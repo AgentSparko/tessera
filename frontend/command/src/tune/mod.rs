@@ -1,5 +1,6 @@
 //! `tune`: scriptable knob tuning and kernel profiling.
 
+mod store;
 #[cfg(test)]
 mod tune_test;
 #[cfg(feature = "tern")]
@@ -15,7 +16,9 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+pub(crate) use store::JournalPaths;
+use store::{journal_append, journal_commit, journal_read, write_atomic};
 use tessera_routes::Slot;
 use tessera_script::{Guest, Host, Limits, Script};
 use tessera_tasks::Error;
@@ -107,6 +110,8 @@ pub(crate) trait Backend {
     fn explain(&self, ask: &Value) -> Result<Value, String>;
     fn apply(&self, ask: &Value) -> Result<Value, String>;
     fn measure(&self, ask: &Value) -> Result<Value, String>;
+    /// Bounds apply, recipe and explain calls until `deadline`.
+    fn bound(&self, _deadline: Option<Instant>) {}
 }
 
 /// Profile kernels and sweep runtime tuning knobs via script.
@@ -335,7 +340,7 @@ impl Run<Option<Origin>> for Tune {
         args.tern = args.ui && tern_active;
         let (name, source) = load_source(args.script.as_deref())?;
         let guest = load_guest(args.guest.as_deref())?;
-        let config = script_config(&args);
+        let mut config = script_config(&args);
         let base = match &args.base {
             Some(path) => Some(
                 std::fs::read_to_string(path)
@@ -343,10 +348,13 @@ impl Run<Option<Origin>> for Tune {
             ),
             None => None,
         };
+        // The journal header binds the base recipe by hash.
+        config["base_text"] = base.clone().map_or(Value::Null, Value::String);
         let save = Save {
             output: args.output.clone(),
             base,
         };
+        let journal = JournalPaths::of(&args.extra, args.output.as_deref())?;
         let (driver_sink, captured) = if sink.passthrough() {
             (Rc::new(RefCell::new(crate::task::terminal())), None)
         } else {
@@ -363,26 +371,15 @@ impl Run<Option<Origin>> for Tune {
         };
         #[cfg(not(feature = "tern"))]
         let on_event: Option<EventSink> = None;
-        let result = match &args.url {
+        let backend: Rc<dyn Backend> = match &args.url {
             Some(url) => {
                 if !args.serve.is_empty() {
-                    return Err(Stop::Failed(format!(
-                        "unexpected flags with --url: {}",
-                        args.serve.join(" ")
-                    ))
-                    .into());
+                    let flags = args.serve.join(" ");
+                    return Err(
+                        Stop::Failed(format!("unexpected flags with --url: {flags}")).into(),
+                    );
                 }
-                let backend: Rc<dyn Backend> = Rc::new(RemoteBackend::new(url));
-                drive(
-                    &guest,
-                    &name,
-                    &source,
-                    &config,
-                    backend,
-                    &save,
-                    driver_sink,
-                    on_event,
-                )?
+                Rc::new(RemoteBackend::new(url))
             }
             None => {
                 let progress = sink.progress();
@@ -394,20 +391,21 @@ impl Run<Option<Origin>> for Tune {
                     .map(|g| g.streams)
                     .fold(args.streams, usize::max);
                 enable_tune(&mut options, max_streams)?;
-                let slot = crate::task::load(options)?;
-                let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
-                drive(
-                    &guest,
-                    &name,
-                    &source,
-                    &config,
-                    backend,
-                    &save,
-                    driver_sink,
-                    on_event,
-                )?
+                Rc::new(LocalBackend(crate::task::load(options)?))
             }
         };
+        let (save, journal) = (&save, &journal);
+        let result = drive(
+            &guest,
+            &name,
+            &source,
+            &config,
+            backend,
+            save,
+            journal,
+            driver_sink,
+            on_event,
+        )?;
         if let Some(buf) = captured {
             let collected = buf.borrow();
             if !collected.text.is_empty() {
@@ -447,17 +445,10 @@ pub(crate) fn enable_tune(
 
 /// JSON configuration passed into the script's `run(config)`.
 pub(crate) fn script_config(args: &Args) -> Value {
+    let journal = JournalPaths::parse(&args.extra);
     let work = |list: &[Guard]| -> Vec<Value> {
-        let mut out = Vec::with_capacity(list.len());
-        for g in list {
-            out.push(json!({
-                "prompt_tokens": g.prompt_tokens,
-                "tokens": g.tokens,
-                "streams": g.streams,
-                "target": g.target,
-            }));
-        }
-        out
+        let row = |g: &Guard| json!({"prompt_tokens": g.prompt_tokens, "tokens": g.tokens, "streams": g.streams, "target": g.target});
+        list.iter().map(row).collect()
     };
     json!({
         "profile_only": args.profile_only,
@@ -478,6 +469,8 @@ pub(crate) fn script_config(args: &Args) -> Value {
         "ui": args.ui,
         "tern": args.tern,
         "output_path": args.output.as_ref().map(|p| p.display().to_string()),
+        "journal": journal.journal.map(|p| p.display().to_string()),
+        "resume": journal.resume.is_some(),
         "args": args.extra,
     })
 }
@@ -532,12 +525,18 @@ pub(crate) fn drive(
     config: &Value,
     backend: Rc<dyn Backend>,
     save: &Save,
+    journal: &JournalPaths,
     sink: Rc<RefCell<Box<dyn Sink>>>,
     on_event: Option<EventSink>,
 ) -> Result<Value, Stop> {
     let save = save.clone();
+    let journal = journal.clone();
     let explain_spots = Cell::new(false);
+    let t0 = Instant::now();
     let host: Host = Rc::new(RefCell::new(move |call: &str, args: Value| {
+        if call == "clock" {
+            return Ok(json!(t0.elapsed().as_secs_f64()));
+        }
         let mut sink = sink.borrow_mut();
         dispatch(
             call,
@@ -545,6 +544,7 @@ pub(crate) fn drive(
             backend.as_ref(),
             &explain_spots,
             &save,
+            &journal,
             &mut **sink,
             on_event.as_deref(),
         )
@@ -567,6 +567,7 @@ fn dispatch(
     backend: &dyn Backend,
     explain_spots: &Cell<bool>,
     save: &Save,
+    journal: &JournalPaths,
     sink: &mut dyn Sink,
     on_event: Option<&EventHandler>,
 ) -> Result<Value, String> {
@@ -580,29 +581,17 @@ fn dispatch(
             );
             Ok(out)
         }
-        "recipe" => backend.recipe(),
+        "recipe" => wait_recipe(backend, &args),
         "explain" => {
-            let keep = take_flag(&mut args, "spots");
-            if !keep
-                && explain_spots.get()
-                && let Some(map) = args.as_object_mut()
-            {
-                map.insert("spots".into(), Value::Bool(false));
-            }
-            let mut out = backend.explain(&args)?;
+            let keep = spots_flag(&mut args, explain_spots);
+            let mut out = bound_call(backend, &mut args, |a| backend.explain(a))?;
             if !keep {
                 strip_spots(&mut out);
             }
             Ok(out)
         }
         "apply" => {
-            let keep = take_flag(&mut args, "spots");
-            if !keep
-                && explain_spots.get()
-                && let Some(map) = args.as_object_mut()
-            {
-                map.insert("spots".into(), Value::Bool(false));
-            }
+            let keep = spots_flag(&mut args, explain_spots);
             let mut out = apply_and_wait(backend, &args)?;
             if !keep {
                 for key in ["lowered", "draft_lowered"] {
@@ -615,13 +604,16 @@ fn dispatch(
         }
         "measure" => {
             let keep = take_flag(&mut args, "ranks");
-            let mut out = backend.measure(&args)?;
+            let mut out = bound_call(backend, &mut args, |a| backend.measure(a))?;
             if !keep && let Some(map) = out.as_object_mut() {
                 map.remove("ranks");
             }
             Ok(out)
         }
         "save" => save_recipe(&args, save),
+        "journal_read" => journal_read(journal),
+        "journal_commit" => journal_commit(journal, &args),
+        "journal_append" => journal_append(journal, &args),
         "say" => {
             sink.text(&text_arg(&args)?);
             Ok(Value::Null)
@@ -645,6 +637,18 @@ fn dispatch(
         }
         other => Err(format!("unknown tune host call `{other}`")),
     }
+}
+
+/// Takes the `spots` flag. Spot-capable servers then omit spots.
+fn spots_flag(args: &mut Value, explain_spots: &Cell<bool>) -> bool {
+    let keep = take_flag(args, "spots");
+    if !keep
+        && explain_spots.get()
+        && let Some(map) = args.as_object_mut()
+    {
+        map.insert("spots".into(), Value::Bool(false));
+    }
+    keep
 }
 
 fn take_flag(args: &mut Value, key: &str) -> bool {
@@ -688,28 +692,129 @@ fn text_arg(args: &Value) -> Result<String, String> {
     }
 }
 
-/// Applies `ask` and waits until reload settles.
+/// Applies `ask` and waits, bounded, until exactly its reload settles.
+fn bound_call(
+    backend: &dyn Backend,
+    args: &mut Value,
+    call: impl FnOnce(&Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let limit = args
+        .as_object_mut()
+        .and_then(|m| m.remove("timeout_s"))
+        .and_then(|v| v.as_f64())
+        .filter(|s| *s > 0.0 && *s < 1e9);
+    if let Some(s) = limit {
+        backend.bound(Some(Instant::now() + Duration::from_secs_f64(s)));
+    }
+    let res = call(args);
+    if limit.is_some() {
+        backend.bound(None);
+    }
+    res
+}
+
+fn poll_settle(
+    backend: &dyn Backend,
+    want: u64,
+    deadline: Instant,
+    limit: Duration,
+) -> Result<Value, String> {
+    let late = || format!("reload #{want} did not settle within {limit:?}");
+    loop {
+        if Instant::now() >= deadline {
+            return Err(late());
+        }
+        let s = backend.recipe().map_err(|e| format!("{}: {e}", late()))?;
+        if s.get("closed") == Some(&Value::Bool(true)) {
+            let why = s.get("error").and_then(Value::as_str).unwrap_or("closed");
+            return Err(format!("reload worker stopped: {why}"));
+        }
+        let num = |k: &str| s.get(k).and_then(Value::as_u64);
+        let id = num("load_id").or_else(|| num("loads"));
+        let idle = s.get("applying") == Some(&Value::Bool(false));
+        match id {
+            Some(i) if i > want => {
+                return Err(format!("reload superseded: load {i}, wanted {want}"));
+            }
+            Some(i) if idle && i == want => return Ok(s),
+            None if idle => return Err("reload did not settle: status has no load_id".into()),
+            _ => sleep(POLL),
+        }
+    }
+}
+
+fn wait_recipe(backend: &dyn Backend, args: &Value) -> Result<Value, String> {
+    let Some(secs) = args
+        .get("wait_s")
+        .and_then(Value::as_f64)
+        .filter(|s| *s > 0.0 && *s < 1e9)
+    else {
+        return backend.recipe();
+    };
+    let want = args
+        .get("wait_load_id")
+        .and_then(Value::as_u64)
+        .ok_or("recipe wait requires wait_load_id")?;
+    let limit = Duration::from_secs_f64(secs);
+    let deadline = Instant::now() + limit;
+    backend.bound(Some(deadline));
+    let out = poll_settle(backend, want, deadline, limit);
+    backend.bound(None);
+    out
+}
+
 fn apply_and_wait(backend: &dyn Backend, args: &Value) -> Result<Value, String> {
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
     let mut ask = args.clone();
     if let Some(map) = ask.as_object_mut() {
         map.remove("wait");
+        map.remove("timeout_s");
     }
-    let started = backend.apply(&ask)?;
-    if !wait {
+    let limit = args.get("timeout_s").and_then(Value::as_f64);
+    let limit = Duration::from_secs_f64(limit.filter(|s| *s > 0.0 && *s < 1e9).unwrap_or(600.0));
+    let deadline = Instant::now() + limit;
+    backend.bound(Some(deadline));
+    let out = settle(backend, &ask, wait, deadline, limit);
+    backend.bound(None);
+    out
+}
+
+fn settle(
+    backend: &dyn Backend,
+    ask: &Value,
+    wait: bool,
+    deadline: Instant,
+    limit: Duration,
+) -> Result<Value, String> {
+    let started = backend.apply(ask)?;
+    if !wait || started.get("applying") == Some(&Value::Bool(false)) {
         return Ok(started);
     }
-    let mut state = backend.recipe()?;
-    while state.get("applying").and_then(Value::as_bool) == Some(true) {
-        sleep(POLL);
-        state = backend.recipe()?;
-    }
+    // A reload id is required to prove this reload finished.
+    let want = started
+        .get("load_id")
+        .and_then(Value::as_u64)
+        .ok_or("reload did not settle: apply reply has no load_id")?;
+    let state = poll_settle(backend, want, deadline, limit)?;
+    let field = |k: &str| state.get(k).cloned().unwrap_or(Value::Null);
+    // A failed reload settles on nothing the script may adopt.
+    let failed = !field("error").is_null();
+    let kept = |k: &str| if failed { Value::Null } else { field(k) };
+    let from = |k: &str| started.get(k).cloned().unwrap_or(Value::Null);
     Ok(json!({
-        "lowered": started.get("lowered").cloned().unwrap_or(Value::Null),
-        "recipe": state.get("recipe").cloned().unwrap_or(Value::Null),
-        "loads": state.get("loads").cloned().unwrap_or(Value::Null),
-        "seconds": state.get("seconds").cloned().unwrap_or(Value::Null),
-        "error": state.get("error").cloned().unwrap_or(Value::Null),
+        "lowered": from("lowered"),
+        "draft_lowered": from("draft_lowered"),
+        "live": from("live"),
+        "load_id": want,
+        "recipe": field("recipe"),
+        "loads": field("loads"),
+        "seconds": field("seconds"),
+        "error": field("error"),
+        "closed": field("closed"),
+        "recovered": field("recovered"),
+        "settled_recipe": kept("recipe"),
+        "settled_draft": kept("draft"),
+        "draft_custom": kept("draft_custom"),
     }))
 }
 
@@ -744,7 +849,7 @@ pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
     };
     let saved_path = match output {
         Some(path) => {
-            std::fs::write(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+            write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
             Value::String(path.display().to_string())
         }
         None => Value::Null,
@@ -798,7 +903,14 @@ impl Backend for LocalBackend {
 struct RemoteBackend {
     base: String,
     agent: ureq::Agent,
+    deadline: Cell<Option<Instant>>,
 }
+
+/// Read timeout for status calls outside an apply wait.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Read timeout for one measurement.
+const MEASURE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 impl RemoteBackend {
     fn new(url: &str) -> Self {
@@ -809,17 +921,30 @@ impl RemoteBackend {
         let agent = tessera_http::client::builder()
             .timeout_connect(Duration::from_secs(15))
             .build();
-        Self { base, agent }
+        let deadline = Cell::new(None);
+        Self {
+            base,
+            agent,
+            deadline,
+        }
+    }
+
+    /// Time left before the apply deadline, else `fallback`.
+    fn left(&self, fallback: Duration) -> Duration {
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        let t = self.deadline.get().map_or(fallback, left);
+        t.max(Duration::from_millis(1))
     }
 
     fn get(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{path}", self.base);
-        read_http(self.agent.get(&url).call())
+        let req = self.agent.get(&url).timeout(self.left(STATUS_TIMEOUT));
+        read_http(req.call())
     }
 
-    fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
+    fn post(&self, path: &str, body: &Value, limit: Duration) -> Result<Value, String> {
         let url = format!("{}{path}", self.base);
-        read_http(self.agent.post(&url).send_json(body.clone()))
+        read_http(self.agent.post(&url).timeout(limit).send_json(body.clone()))
     }
 }
 
@@ -849,14 +974,26 @@ impl Backend for RemoteBackend {
     }
 
     fn explain(&self, ask: &Value) -> Result<Value, String> {
-        self.post("/tune/explain", ask)
+        self.post("/tune/explain", ask, self.left(STATUS_TIMEOUT))
     }
 
     fn apply(&self, ask: &Value) -> Result<Value, String> {
-        self.post("/tune/apply", ask)
+        let out = self.post("/tune/apply", ask, self.left(STATUS_TIMEOUT));
+        // A lost reply leaves the reload outcome unknown.
+        out.map_err(|e| {
+            if e.starts_with("HTTP ") {
+                e
+            } else {
+                format!("reload did not settle: {e}")
+            }
+        })
     }
 
     fn measure(&self, ask: &Value) -> Result<Value, String> {
-        self.post("/tune/measure", ask)
+        self.post("/tune/measure", ask, self.left(MEASURE_TIMEOUT))
+    }
+
+    fn bound(&self, deadline: Option<Instant>) {
+        self.deadline.set(deadline);
     }
 }

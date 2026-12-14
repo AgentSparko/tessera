@@ -22,12 +22,23 @@ pub enum Rows {
     Each(Vec<usize>),
 }
 
-/// The row counts and detail level an explain lowers.
+/// Which reports an explain lowers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    #[default]
+    Both,
+    Decode,
+    Prefill,
+}
+
+/// The row counts, detail level and phase an explain lowers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lowers {
     pub rows: Rows,
     pub prefill: usize,
     pub spots: bool,
+    pub phase: Phase,
 }
 
 /// The text of a caught panic.
@@ -103,18 +114,30 @@ fn report(
 /// Decode and prefill reports for `recipe` on `probe`.
 pub fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
     let decode = |rows| report(probe, recipe, Launch::Decode(rows), lowers.spots);
-    let decode = match &lowers.rows {
-        Rows::One(rows) => decode(*rows)?,
-        Rows::Each(each) => {
-            let mut reports = Vec::new();
-            for &rows in each {
-                reports.push(decode(rows)?);
-            }
-            Value::Array(reports)
-        }
+    let decode_all = || match &lowers.rows {
+        Rows::One(rows) => decode(*rows),
+        Rows::Each(each) => each.iter().map(|&r| decode(r)).collect(),
     };
-    let prefill = report(probe, recipe, Launch::Prefill(lowers.prefill), lowers.spots)?;
-    Ok(json!({"decode": decode, "prefill": prefill}))
+    let prefill = || report(probe, recipe, Launch::Prefill(lowers.prefill), lowers.spots);
+    match lowers.phase {
+        Phase::Both => Ok(json!({"decode": decode_all()?, "prefill": prefill()?})),
+        Phase::Decode => {
+            check_rows(&lowers.rows)?;
+            Ok(json!({"decode": decode_all()?}))
+        }
+        Phase::Prefill if lowers.prefill == 0 => Err("`prefill_rows` must be at least 1".into()),
+        Phase::Prefill => Ok(json!({"prefill": prefill()?})),
+    }
+}
+
+/// Rejects empty or zero decode rows.
+fn check_rows(rows: &Rows) -> Result<(), String> {
+    match rows {
+        Rows::Each(each) if each.is_empty() => Err("`rows` must not be empty".into()),
+        Rows::One(0) => Err("`rows` must be at least 1".into()),
+        Rows::Each(each) if each.contains(&0) => Err("`rows` must be at least 1".into()),
+        _ => Ok(()),
+    }
 }
 
 /// Each knob value the files of `rules` read at `target`.
@@ -372,7 +395,7 @@ pub fn schema_body(
     probe: &Probe,
     pins: &Pins,
     layers: &Value,
-    (chunk, slots, ranked): (usize, usize, bool),
+    (chunk, slots, ranked, world_size): (usize, usize, bool, usize),
 ) -> Value {
     let forms: Vec<_> = form::LOADS
         .iter()
@@ -404,6 +427,11 @@ pub fn schema_body(
         "prefill_rows": chunk,
         "slots": slots,
         "ranked": ranked,
+        "world_size": world_size,
+        "build": match option_env!("TESSERA_BUILD") {
+            Some(tag) if !tag.is_empty() => format!("{}+{tag}", env!("CARGO_PKG_VERSION")),
+            _ => env!("CARGO_PKG_VERSION").to_string(),
+        },
         "layers": layers,
     })
 }

@@ -51,6 +51,26 @@ fn tune_helpers() {
     s.profile = Some(1);
     let mut eng = Engine::open(g.clone(), 16, &now, &s).unwrap();
     let probe = eng.probe();
+    let ph = |phase, rows, prefill| {
+        let spots = false;
+        lower(
+            &probe,
+            &now,
+            &Lowers {
+                rows,
+                prefill,
+                spots,
+                phase,
+            },
+        )
+        .unwrap()
+    };
+    let both = ph(Phase::Both, Rows::Each(vec![1, 2]), 4);
+    // A zero row count proves the other phase never lowers.
+    let dec = ph(Phase::Decode, Rows::Each(vec![1, 2]), 0);
+    assert_eq!(dec, json!({"decode": both["decode"]}));
+    let pre = ph(Phase::Prefill, Rows::One(0), 4);
+    assert_eq!(pre, json!({"prefill": both["prefill"]}));
     let p = |shape: Value| Map::from_iter([("shape".into(), shape)]);
     let dup = json!([["attn_res:warps", 4], ["attn_res:warps", 4]]);
     for (s, want) in [
@@ -73,6 +93,7 @@ fn tune_helpers() {
                 rows,
                 prefill: 4,
                 spots: true,
+                phase: Phase::Both,
             },
         )
         .unwrap()
@@ -90,6 +111,7 @@ fn tune_helpers() {
             rows: Rows::Each(vec![1, 4]),
             prefill: 4,
             spots: false,
+            phase: Phase::Both,
         },
     )
     .unwrap();
@@ -118,7 +140,7 @@ fn tune_helpers() {
     assert_eq!(fp(json!([["add_rms_norm:block_min,rows=4..4", 256]])), base);
     assert_ne!(fp(json!([["listed_fused:warps,rows=4..4", 4]])), base);
     assert_ne!(fp(json!([["argmax:argmax_threads,rows=4..4", 128]])), base);
-    let sc = schema_body("m", &probe, &now.pins, &layer_shapes(&g), (4, 1, false));
+    let sc = schema_body("m", &probe, &now.pins, &layer_shapes(&g), (4, 1, false, 1));
     let ks = sc["knobs"].as_array().unwrap();
     let fk = |k, n| {
         ks.iter()

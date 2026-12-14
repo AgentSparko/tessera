@@ -1,4 +1,4 @@
-use super::draft::{SpecRun, retune_step, serve_tuned};
+use super::draft::{SpecRun, retune_step, serve_tuned, settle};
 use super::intake::{Arrival, Feed, Waker};
 use super::tune::{Asked, ReloadMode, Tuner};
 use std::sync::mpsc;
@@ -70,8 +70,7 @@ fn retune_target_paths() {
         .reload_mode(ReloadMode::Retune);
     let call = |e: &mut Engine, c: &mut Recipe, a: Asked| {
         let (err, fatal) = retune_step((&o, &s), (e, c), a.recipe, (4, 8));
-        t.loaded(e, c, 0.0, err);
-        fatal.map_or(Ok(()), Err)
+        settle(&t, fatal, |t| t.loaded(e, c, 0.0, err))
     };
     let ok = br#"{"recipe":{"shape":[["spec:tree_budget",8],["attn_res:warps",4]]}}"#;
     let step = tessera_engine::turns::Turn::Step { admit: true };
@@ -94,7 +93,19 @@ fn retune_target_paths() {
         draft: None,
         ask: vec![],
         live: false,
+        draft_reset: false,
+        force: false,
     };
-    let err = call(&mut eng, &mut cur, a).unwrap_err();
-    assert_eq!(t.recipe()["error"].as_str(), Some(err.as_str()));
+    let err = {
+        t.apply(br#"{"force":true}"#).unwrap();
+        t.take().unwrap();
+        call(&mut eng, &mut cur, a).unwrap_err()
+    };
+    let r = t.recipe();
+    assert_eq!(
+        (r["error"].as_str(), &r["closed"]),
+        (Some(err.as_str()), &true.into())
+    );
+    assert_eq!(r["recipe"], serde_json::json!(cur));
+    assert!(t.apply(ok).unwrap_err().contains("worker stopped"));
 }

@@ -692,6 +692,7 @@ fn serve_dflash(
         }
         .map_err(|e| e.to_string());
     }
+    let _abort = tuner.map(Tuner::guard);
     let mut jobs = served.queue(load);
     loop {
         let slow = if batched {
@@ -771,10 +772,31 @@ fn apply_slow_dflash(
             de
         }
     };
-    let target_arg = target_done.then_some((&*engine, &*current));
-    let draft_arg = draft_done.then(|| (Probe::for_draft(drafter.probe_parts()), &*draft_recipe));
-    tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
-    fatal.map_or(Ok(drafter), Err)
+    settle(tuner, fatal, |t| {
+        let target_arg = target_done.then_some((&*engine, &*current));
+        let draft_arg =
+            draft_done.then(|| (Probe::for_draft(drafter.probe_parts()), &*draft_recipe));
+        t.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
+    })?;
+    Ok(drafter)
+}
+
+/// Closes `tuner` on a failed rollback, else runs `record`.
+pub(in crate::task) fn settle(
+    tuner: &Tuner,
+    fatal: Option<String>,
+    record: impl FnOnce(&Tuner),
+) -> Result<(), String> {
+    match fatal {
+        Some(f) => {
+            tuner.close(f.clone());
+            Err(f)
+        }
+        None => {
+            record(tuner);
+            Ok(())
+        }
+    }
 }
 
 fn dflash_batch<'a>(
@@ -823,8 +845,17 @@ pub(in crate::task) fn retune_step(
         Ok(true) => {
             let own = own_rows(&recipe, settings);
             let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
-            *current = recipe;
-            (check_lowering(o, engine, Some(max_rows)).err(), None)
+            let Err(e) = check_lowering(o, engine, Some(max_rows)) else {
+                *current = recipe;
+                return (None, None);
+            };
+            // Roll back, so the engine never serves the failed recipe.
+            let fatal = match engine.retune(current) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("{e}: rollback needs a full reload")),
+                Err(r) => Some(format!("{e}: rollback failed: {r}")),
+            };
+            (Some(e), fatal)
         }
         Ok(false) => (
             Some("recipe requires a full reload: restart with the recipe".into()),

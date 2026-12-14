@@ -782,9 +782,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let asker = (Waker::Seat(seat.asker()), load.asks.clone());
         let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
         tuner.attach(&mut engine);
-        Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots))
+        Arc::new(
+            tuner
+                .ranked(!o.ranks.alone())
+                .world_size(o.ranks.count())
+                .slots(o.slots),
+        )
     });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
+    let _abort = tuner.as_deref().map(Tuner::guard);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
     let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
     let mut parked = Parked::default();

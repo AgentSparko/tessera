@@ -3,15 +3,17 @@
 use crate::task::intake::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tessera_engine::{Asks, Engine, Graph, Probe, Recipe};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
 use tessera_tasks::tune::{
-    Lowers, ProfileBus, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower,
-    merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest,
+    Lowers, Phase, ProfileBus, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower,
+    merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest, without_spec,
 };
 
 fn yes() -> bool {
@@ -35,6 +37,15 @@ struct Ask {
     /// Include per-label spots and step estimates.
     #[serde(default = "yes")]
     spots: bool,
+    /// Reports to lower on explain. Apply takes only `both`.
+    #[serde(default)]
+    phase: Phase,
+    /// Reload on apply even when the recipe is unchanged.
+    #[serde(default)]
+    force: bool,
+    /// Reset an MTP drafter to inherit the target recipe.
+    #[serde(default)]
+    draft_reset: bool,
 }
 
 /// The text a measure repeats when the request gives none.
@@ -228,6 +239,10 @@ pub(crate) struct Asked {
     pub(crate) ask: Vec<u8>,
     /// True when only live speculation knobs changed.
     pub(crate) live: bool,
+    /// The drafter goes back to inheriting the target.
+    pub(crate) draft_reset: bool,
+    /// Forces a full reload instead of live updates.
+    pub(crate) force: bool,
 }
 
 /// Which reload paths a tuner accepts on `/tune/apply`.
@@ -243,9 +258,16 @@ pub(crate) enum ReloadMode {
 #[derive(Debug, Default)]
 pub(super) struct Reload {
     stage: Stage,
-    loads: u32,
+    /// Last finished reload id.
+    loads: u64,
+    /// Bumped on every finished reload.
+    pub(super) generation: u64,
     seconds: f64,
     error: Option<String>,
+    /// The worker left, so applies are refused.
+    closed: bool,
+    /// True once a reload failed without clean fallback.
+    unrecovered: bool,
 }
 
 impl Reload {
@@ -277,13 +299,54 @@ impl Reload {
     /// Loading to running, with the reload's time and error.
     pub(super) fn done(&mut self, seconds: f64, error: Option<String>) {
         self.stage = Stage::Running;
-        self.loads += 1;
+        self.loads = self.loads.saturating_add(1);
+        self.generation += 1;
         self.seconds = seconds;
         self.error = error;
+        self.unrecovered = self.closed;
+    }
+
+    /// Fails any pending reload with `error` and refuses later applies.
+    pub(super) fn close(&mut self, error: String) {
+        let was = self.closed;
+        self.closed = true;
+        self.unrecovered = true;
+        if self.applying() {
+            self.done(0.0, Some(error));
+        } else if !was {
+            self.generation += 1;
+        }
     }
 
     pub(super) fn applying(&self) -> bool {
         !matches!(self.stage, Stage::Running)
+    }
+
+    /// Asks `asked` unless a reload ran since `generation`.
+    pub(super) fn fenced(&mut self, generation: u64, asked: Option<Asked>) -> Result<u64, String> {
+        if self.closed {
+            return Err("tuner worker stopped".into());
+        }
+        if self.applying() {
+            return Err("a reload is already running".into());
+        }
+        if self.generation != generation {
+            return Err("recipe changed during apply; retry".into());
+        }
+        let id = self.loads.checked_add(1).ok_or("load ids exhausted")?;
+        if let Some(asked) = asked {
+            self.ask(asked)?;
+        }
+        Ok(id)
+    }
+}
+
+/// Fails a pending apply when its worker leaves.
+pub(crate) struct Abort<'a>(&'a Tuner);
+
+impl Drop for Abort<'_> {
+    fn drop(&mut self) {
+        self.0.close("reload aborted".into());
     }
 }
 
@@ -293,6 +356,10 @@ struct DraftTune {
     layers: Value,
     recipe: Mutex<Recipe>,
     block: usize,
+    /// False while the drafter inherits the target's spec.
+    custom: AtomicBool,
+    /// Set by MTP: the drafter can inherit the target.
+    inherits: AtomicBool,
 }
 
 /// Shared by the HTTP routes and the generator loop.
@@ -318,16 +385,21 @@ pub(crate) struct Tuner {
     profiles: Arc<ProfileBus>,
     /// Other ranks follow this one and reload with it.
     ranked: bool,
+    /// Ranks in this run.
+    world_size: usize,
     /// Answers the engine runs at once.
     slots: usize,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
-    /// Last explained recipe. A matching apply skips lowering.
-    explained: Mutex<Option<Explained>>,
+    /// Recent explains, oldest first. A matching apply skips lowering.
+    explained: Mutex<VecDeque<Explained>>,
 }
 
 /// A lowered recipe, its settings and its reports.
-type Explained = (Recipe, Lowers, Value);
+pub(super) type Explained = (Recipe, Lowers, Value);
+
+/// Explains the tuner keeps.
+const EXPLAINED: usize = 16;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -356,9 +428,10 @@ impl Tuner {
             measuring: Mutex::new(()),
             profiles: Arc::new(ProfileBus::default()),
             ranked: false,
+            world_size: 1,
             slots: 1,
             mode: ReloadMode::Full,
-            explained: Mutex::new(None),
+            explained: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -371,8 +444,24 @@ impl Tuner {
             layers,
             recipe: Mutex::new(recipe.clone()),
             block,
+            custom: AtomicBool::new(true),
+            inherits: AtomicBool::new(false),
         });
         self
+    }
+
+    /// Marks whether the drafter recipe is explicit.
+    pub(crate) fn mark_draft(&self, custom: bool) {
+        if let Some(d) = &self.draft {
+            d.custom.store(custom, Ordering::Relaxed);
+            d.inherits.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Fails any pending apply and refuses later ones.
+    pub(crate) fn close(&self, error: String) {
+        lock(&self.reload).close(error);
+        self.asker.asked();
     }
 
     /// Sets which reload paths `/tune/apply` accepts.
@@ -384,6 +473,12 @@ impl Tuner {
     /// The same tuner, leading the ranks that follow.
     pub(crate) fn ranked(mut self, ranked: bool) -> Self {
         self.ranked = ranked;
+        self
+    }
+
+    /// The same tuner, across `n` ranks.
+    pub(crate) fn world_size(mut self, n: usize) -> Self {
+        self.world_size = n.max(1);
         self
     }
 
@@ -418,6 +513,18 @@ impl Tuner {
         lock(&self.reload).take()
     }
 
+    /// Hold while the worker runs. See `Abort`.
+    pub(crate) fn guard(&self) -> Abort<'_> {
+        Abort(self)
+    }
+
+    /// Target and drafter recipes, with the reload generation.
+    fn snapshot(&self) -> (Recipe, Option<Recipe>, u64) {
+        let reload = lock(&self.reload);
+        let draft = self.draft.as_ref().map(|d| lock(&d.recipe).clone());
+        (lock(&self.recipe).clone(), draft, reload.generation)
+    }
+
     /// Records a target reload. `engine` runs `recipe` now.
     pub(crate) fn loaded(
         &self,
@@ -437,23 +544,31 @@ impl Tuner {
         seconds: f64,
         error: Option<String>,
     ) {
+        let mut reload = lock(&self.reload);
         if let Some((engine, recipe)) = target {
-            *lock(&self.probe) = engine.probe();
+            let mut probe = lock(&self.probe);
+            *probe = engine.probe();
+            lock(&self.explained).clear();
             *lock(&self.recipe) = recipe.clone();
-            *lock(&self.explained) = None;
         }
         if let (Some((probe, recipe)), Some(d)) = (draft, &self.draft) {
             *lock(&d.probe) = probe;
             *lock(&d.recipe) = recipe.clone();
         }
-        lock(&self.reload).done(seconds, error);
+        reload.done(seconds, error);
+        drop(reload);
         self.asker.asked();
     }
 
     /// Records a fast-path live knob swap.
     pub(crate) fn loaded_live(&self, recipe: &Recipe, seconds: f64) {
-        *lock(&self.recipe) = recipe.clone();
-        lock(&self.reload).done(seconds, None);
+        {
+            let mut reload = lock(&self.reload);
+            let _probe = lock(&self.probe);
+            lock(&self.explained).clear();
+            *lock(&self.recipe) = recipe.clone();
+            reload.done(seconds, None);
+        }
         self.asker.asked();
     }
 
@@ -462,29 +577,56 @@ impl Tuner {
         lower(&lock(&self.probe), recipe, lowers)
     }
 
-    /// Reports for `recipe`, reusing the last explain if it matches.
+    /// Reports for `recipe`, reusing a matching explain.
     fn lowered_once(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
-        if let Some((r, l, out)) = lock(&self.explained).take()
-            && &r == recipe
-            && &l == lowers
-        {
+        match self.cached(recipe, lowers) {
+            Some(out) => Ok(out),
+            None => self.lowered(recipe, lowers),
+        }
+    }
+
+    /// Lowers and keeps a miss. Holds the probe until kept.
+    fn explain_target(&self, recipe: Recipe, lowers: Lowers) -> Result<Value, String> {
+        if let Some(out) = self.cached(&recipe, &lowers) {
             return Ok(out);
         }
-        self.lowered(recipe, lowers)
+        let probe = lock(&self.probe);
+        let out = lower(&probe, &recipe, &lowers)?;
+        self.remember((recipe, lowers, out.clone()));
+        Ok(out)
+    }
+
+    /// A kept explain's reports, marked most recent.
+    pub(super) fn cached(&self, recipe: &Recipe, lowers: &Lowers) -> Option<Value> {
+        let mut kept = lock(&self.explained);
+        let at = kept
+            .iter()
+            .position(|(r, l, _)| r == recipe && l == lowers)?;
+        let hit = kept.remove(at)?;
+        let out = hit.2.clone();
+        kept.push_back(hit);
+        Some(out)
+    }
+
+    /// Keeps an explain, dropping the oldest past `EXPLAINED`.
+    pub(super) fn remember(&self, entry: Explained) {
+        let mut kept = lock(&self.explained);
+        kept.retain(|(r, l, _)| (r, l) != (&entry.0, &entry.1));
+        while kept.len() >= EXPLAINED {
+            kept.pop_front();
+        }
+        kept.push_back(entry);
     }
 
     /// Merges an optional `draft` patch onto the active drafter recipe.
     fn merge_draft(
-        &self,
         patch: Option<serde_json::Map<String, Value>>,
+        cur: Option<Recipe>,
     ) -> Result<Option<(Recipe, bool)>, String> {
         let Some(patch) = patch else {
             return Ok(None);
         };
-        let Some(d) = &self.draft else {
-            return Err("no drafter is attached".into());
-        };
-        let cur = lock(&d.recipe).clone();
+        let cur = cur.ok_or("no drafter is attached")?;
         let next = merge_recipe(&cur, patch)?;
         check_draft_spec(&next.shape)?;
         let changed = next != cur;
@@ -494,23 +636,33 @@ impl Tuner {
     /// Lowers a drafter recipe on the attached drafter probe.
     fn lowered_draft(&self, recipe: &Recipe, ask: &Ask) -> Result<Value, String> {
         let d = self.draft.as_ref().ok_or("no drafter is attached")?;
-        lower(&lock(&d.probe), recipe, &ask_lowers(ask, d.block, d.block))
+        lower(&lock(&d.probe), recipe, &ask_lowers(ask, d.block, d.block)?)
     }
 }
 
 /// Lowers settings for `ask`, defaulting decode and prefill rows.
-fn ask_lowers(ask: &Ask, rows: usize, prefill: usize) -> Lowers {
-    Lowers {
+fn ask_lowers(ask: &Ask, rows: usize, prefill: usize) -> Result<Lowers, String> {
+    match ask.phase {
+        Phase::Decode if ask.prefill_rows.is_some() => {
+            return Err("`prefill_rows` conflicts with `phase: decode`".into());
+        }
+        Phase::Prefill if ask.rows.is_some() => {
+            return Err("`rows` conflicts with `phase: prefill`".into());
+        }
+        _ => {}
+    }
+    Ok(Lowers {
         rows: ask.rows.clone().unwrap_or(Rows::One(rows)),
         prefill: ask.prefill_rows.unwrap_or(prefill),
         spots: ask.spots,
-    }
+        phase: ask.phase,
+    })
 }
 
 /// `now` with the asked fields replaced, and rows to lower.
 fn merged(now: &Recipe, ask: &[u8], chunk: usize) -> Result<(Recipe, Lowers), String> {
     let ask: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-    let lowers = ask_lowers(&ask, 1, chunk);
+    let lowers = ask_lowers(&ask, 1, chunk)?;
     let recipe = merge_recipe(now, ask.recipe)?;
     Ok((recipe, lowers))
 }
@@ -537,11 +689,18 @@ impl Tune for Tuner {
             &probe,
             &pins,
             &self.layers,
-            (self.chunk, self.slots, self.ranked),
+            (self.chunk, self.slots, self.ranked, self.world_size),
         );
         out["can_reload"] = json!(true);
         out["draft_reload"] = json!(!self.ranked);
         out["explain_spots"] = json!(true);
+        out["explain_phase"] = json!(true);
+        out["apply_force"] = json!(true);
+        out["reload_mode"] = json!(match self.mode {
+            ReloadMode::Full => "full",
+            ReloadMode::SpecFull => "spec_full",
+            ReloadMode::Retune => "retune",
+        });
         if let Some(d) = &self.draft {
             let dp = lock(&d.probe);
             let dpins = lock(&d.recipe).pins.clone();
@@ -556,29 +715,31 @@ impl Tune for Tuner {
     }
 
     fn recipe(&self) -> Value {
-        let recipe = lock(&self.recipe).clone();
         let reload = lock(&self.reload);
         let mut out = json!({
-            "recipe": recipe,
+            "recipe": lock(&self.recipe).clone(),
             "applying": reload.applying(),
             "loads": reload.loads,
+            "load_id": reload.loads,
+            "closed": reload.closed,
+            "recovered": !reload.closed && !reload.unrecovered,
             "seconds": reload.seconds,
             "error": reload.error,
         });
         if let Some(d) = &self.draft {
             out["draft"] = json!(lock(&d.recipe).clone());
+            out["draft_custom"] = json!(d.custom.load(Ordering::Relaxed));
         }
         out
     }
 
     fn explain(&self, ask: &[u8]) -> Result<Value, String> {
         let mut parsed: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        let draft = self.merge_draft(parsed.draft.take())?;
-        let current = lock(&self.recipe).clone();
+        let (current, draft_cur, _) = self.snapshot();
+        let draft = Self::merge_draft(parsed.draft.take(), draft_cur)?;
         let recipe = merge_recipe(&current, std::mem::take(&mut parsed.recipe))?;
-        let lowers = ask_lowers(&parsed, 1, self.chunk);
-        let mut out = self.lowered(&recipe, &lowers)?;
-        *lock(&self.explained) = Some((recipe, lowers, out.clone()));
+        let lowers = ask_lowers(&parsed, 1, self.chunk)?;
+        let mut out = self.explain_target(recipe, lowers)?;
         if let Some((draft_recipe, _)) = draft {
             out["draft"] = self.lowered_draft(&draft_recipe, &parsed)?;
         }
@@ -641,9 +802,37 @@ impl Tune for Tuner {
 
     fn apply(&self, ask: &[u8]) -> Result<Value, String> {
         let mut parsed: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        let draft = self.merge_draft(parsed.draft.take())?;
-        let current = lock(&self.recipe).clone();
+        if parsed.phase != Phase::Both {
+            return Err("`phase` is explain-only: apply lowers both phases".into());
+        }
+        let (current, draft_cur, generation) = self.snapshot();
+        let reset = parsed.draft_reset;
+        if reset && parsed.draft.is_some() {
+            return Err("`draft_reset` conflicts with `draft`".into());
+        }
+        let inherits = self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.inherits.load(Ordering::Relaxed));
+        if reset && !inherits {
+            return Err("draft_reset is only supported for inherited MTP drafters".into());
+        }
+        let draft_custom = self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.custom.load(Ordering::Relaxed));
         let recipe = merge_recipe(&current, std::mem::take(&mut parsed.recipe))?;
+        let draft = match reset {
+            true => draft_cur.map(|mut d| {
+                d.shape = without_spec(&recipe.shape);
+                (d, true)
+            }),
+            false => {
+                // Pinning an inherited drafter is a mode transition.
+                let pin = parsed.draft.is_some() && !draft_custom;
+                Self::merge_draft(parsed.draft.take(), draft_cur)?.map(|(d, c)| (d, c || pin))
+            }
+        };
         let target_changed = recipe != current;
         let target_live = only_live_spec(&current, &recipe);
         let draft_changed = draft.as_ref().is_some_and(|(_, c)| *c);
@@ -656,24 +845,31 @@ impl Tune for Tuner {
                     .into(),
             );
         }
-        if !draft_changed && self.mode != ReloadMode::Full && target_live {
+        if !target_changed && !draft_changed && !parsed.force {
+            lock(&self.reload).fenced(generation, None)?;
+            return Ok(json!({"applying": false, "live": false, "unchanged": true}));
+        }
+        let live_ok = !parsed.force && self.mode != ReloadMode::Full;
+        if !draft_changed && live_ok && target_live {
             let asked = Asked {
                 recipe,
                 draft: None,
                 ask: ask.to_vec(),
                 live: true,
+                draft_reset: false,
+                force: false,
             };
-            lock(&self.reload).ask(asked)?;
+            let load_id = lock(&self.reload).fenced(generation, Some(asked))?;
             self.asker.asked();
-            return Ok(json!({"applying": true, "live": true}));
+            return Ok(json!({"applying": true, "live": true, "load_id": load_id}));
         }
-        let target_slow = !draft_changed || (target_changed && !target_live);
+        let target_slow = parsed.force || !draft_changed || (target_changed && !target_live);
         if target_slow && self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {
             return Err("boot-only spec knobs cannot reload: restart with the recipe".into());
         }
         // Any recipe that does not lower never reaches the engine.
         let lowered = target_slow
-            .then(|| self.lowered_once(&recipe, &ask_lowers(&parsed, 1, self.chunk)))
+            .then(|| self.lowered_once(&recipe, &ask_lowers(&parsed, 1, self.chunk)?))
             .transpose()?;
         let draft_lowered = if let Some((ref dr, true)) = draft {
             Some(self.lowered_draft(dr, &parsed)?)
@@ -685,10 +881,12 @@ impl Tune for Tuner {
             draft: draft.and_then(|(dr, c)| c.then_some(dr)),
             ask: ask.to_vec(),
             live: false,
+            draft_reset: reset,
+            force: parsed.force,
         };
-        lock(&self.reload).ask(asked)?;
+        let load_id = lock(&self.reload).fenced(generation, Some(asked))?;
         self.asker.asked();
-        let mut res = json!({"applying": true, "live": false});
+        let mut res = json!({"applying": true, "live": false, "load_id": load_id});
         if let Some(l) = lowered {
             res["lowered"] = l;
         }

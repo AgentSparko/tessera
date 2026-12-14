@@ -22,11 +22,14 @@ const FILLER =
   "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
 const PARITY_TEXT = "parity check: " + FILLER;
 const FIXED_RELOAD_REFUSAL = "a speculative server cannot reload; restart with the edited recipe";
+const FIXED_REFUSALS = [FIXED_RELOAD_REFUSAL, "a speculative server cannot reload: restart it with the recipe"];
+// Unknown or broken server state: stop rather than guess.
+const FATAL_RELOAD = /did not settle|superseded|worker stopped|reload aborted|rollback failed|rollback needs a full reload|draft reset refused|control state mismatch/;
 
 function isFatalReloadError(err) {
   const raw = (err && err.message ? String(err.message) : String(err || "")).trim();
   const body = raw.replace(/^HTTP\s+\d+:\s*/, "");
-  return body === FIXED_RELOAD_REFUSAL;
+  return FIXED_REFUSALS.includes(body) || FATAL_RELOAD.test(body);
 }
 
 let measureNonce = 0;
@@ -97,12 +100,17 @@ function familyMs(fams, byFamily) {
   return { ms, pct };
 }
 
+// Drops row-scope suffixes so scoped kernels share one spill key.
+function spillKey(name) {
+  return kernelFamily(String(name).replace(/[,_]rows=\d+\.\.\d+/g, ""));
+}
+
 function collectSpills(spent) {
   const byFamily = {};
   const details = new Map();
   for (const [name, row] of Object.entries(spent || {})) {
     if (isSyntheticKey(name) || !row || !row.attrs || !(row.attrs.local > 0)) continue;
-    const fam = kernelFamily(name);
+    const fam = spillKey(name);
     const local = row.attrs.local;
     if (!byFamily[fam] || local > byFamily[fam]) byFamily[fam] = local;
     const cur = details.get(fam) || {
@@ -128,11 +136,110 @@ function collectSpills(spent) {
   return { byFamily, list };
 }
 
-function hasNewSpills(baseMap, candMap) {
+// The first family whose local bytes grew, or null.
+function newSpill(baseMap, candMap) {
   for (const [fam, local] of Object.entries(candMap || {})) {
-    if (local > (baseMap[fam] || 0)) return true;
+    const was = (baseMap && baseMap[fam]) || 0;
+    if (local > was) return { fam, a: was, b: local };
   }
-  return false;
+  return null;
+}
+
+function spillReason(sp) {
+  return `new spill: ${sp.fam} lmem ${sp.a}->${sp.b}`;
+}
+
+// Merges spill maps, keeping the largest local bytes.
+function mergeSpills(into, from) {
+  for (const [fam, local] of Object.entries(from || {})) {
+    if (local > (into[fam] || 0)) into[fam] = local;
+  }
+  return into;
+}
+
+// One-sided 90% Student-t critical values by degrees of freedom.
+const T90 = [3.078, 1.886, 1.638, 1.533, 1.476, 1.44, 1.415, 1.397, 1.383, 1.372];
+const T95 = [6.314, 2.92, 2.353, 2.132, 2.015, 1.943, 1.895, 1.86, 1.833, 1.812];
+
+function tCrit90(df) {
+  if (!(df >= 1)) return T90[0];
+  if (df <= T90.length) return T90[Math.floor(df) - 1];
+  return df >= 30 ? 1.282 : 1.33;
+}
+
+// One-sided 95%, which is also the two-sided 90% critical value.
+function tCrit95(df) {
+  if (!(df >= 1)) return T95[0];
+  if (df <= T95.length) return T95[Math.floor(df) - 1];
+  return df >= 30 ? 1.645 : 1.796;
+}
+
+// Largest df a learned sigma prior may lend.
+const PRIOR_DF_MAX = 8;
+
+// Mean and t bounds of paired log ratios.
+// From three pairs, half the prior floors sd and lends its df.
+function pairStats(ratios, sigmaPrior, priorN) {
+  const n = ratios.length;
+  const m = n > 0 ? ratios.reduce((a, b) => a + b, 0) / n : 0;
+  let sd = 0;
+  if (n > 1) sd = Math.sqrt(ratios.reduce((a, r) => a + (r - m) * (r - m), 0) / (n - 1));
+  let df = n - 1;
+  const floor = n >= 3 ? 0.5 * (sigmaPrior || 0) : 0;
+  if (floor > sd) {
+    sd = floor;
+    df = Math.min(PRIOR_DF_MAX, Math.max(n - 1, Math.floor(priorN || 0)));
+  }
+  const se = n > 0 ? sd / Math.sqrt(n) : Infinity;
+  const t = tCrit90(df);
+  return { n, m, sd, se, df, t, lo: m - t * se, hi: m + t * se };
+}
+
+// Per-look one-sided alpha for 5% overall over looks 2..K.
+const POCOCK = [0.05, 0.0285, 0.0213, 0.0175, 0.0152, 0.0137, 0.0125, 0.0115, 0.0107, 0.0102];
+
+// Upper tail of Student t with integer `nu` degrees of freedom.
+function tTail(t, nu) {
+  const th = Math.atan(t / Math.sqrt(nu));
+  const c2 = Math.cos(th) * Math.cos(th);
+  const odd = nu % 2 === 1;
+  let term = odd ? Math.cos(th) : 1;
+  let sum = odd && nu === 1 ? 0 : term;
+  for (let k = odd ? 3 : 2; k <= nu - 2; k += 2) {
+    term *= (c2 * (k - 1)) / k;
+    sum += term;
+  }
+  const a = odd ? (2 / Math.PI) * (th + Math.sin(th) * sum) : Math.sin(th) * sum;
+  return (1 - a) / 2;
+}
+
+// Pocock critical t at `df` when up to `max` pairs run.
+function tPocock(df, max) {
+  const alpha = POCOCK[Math.min(11, Math.max(2, Math.floor(max))) - 2];
+  const nu = Math.max(1, Math.floor(df));
+  let lo = 0;
+  let hi = 1e4;
+  for (let i = 0; i < 64; i++) {
+    const mid = (lo + hi) / 2;
+    if (tTail(mid, nu) > alpha) lo = mid;
+    else hi = mid;
+  }
+  return hi;
+}
+
+// Accept, reject, continue, or inconclusive for a paired test.
+// One Pocock bar at every look, the last included.
+function pairDecision(st, minGain, max) {
+  const bar = Math.log(1 + minGain);
+  if (st.n < 2) return "continue";
+  const df = st.df != null ? st.df : st.n - 1;
+  if (st.m - tPocock(df, max) * st.se > bar) return "accept";
+  if (st.m + tCrit95(df) * st.se < bar) return "reject";
+  return st.n >= max ? "inconclusive" : "continue";
+}
+
+function pctOf(logRatio) {
+  return (Math.exp(logRatio) - 1) * 100;
 }
 
 function parseMetric(m) {
@@ -364,21 +471,36 @@ function withKnob(shape, spot, value) {
   return next;
 }
 
-function planSignature(explained) {
-  const strip = (rep) => {
-    if (!rep) return null;
-    if (typeof rep.fingerprint === "string" && rep.fingerprint.length > 0) {
-      return {
-        fallbacks: Boolean(rep.fallbacks),
-        fingerprint: rep.fingerprint,
-      };
-    }
+function planStrip(rep) {
+  if (!rep) return null;
+  if (typeof rep.fingerprint === "string" && rep.fingerprint.length > 0) {
     return {
       fallbacks: Boolean(rep.fallbacks),
-      kernels: rep.kernels,
-      values: rep.values,
+      fingerprint: rep.fingerprint,
     };
+  }
+  return {
+    fallbacks: Boolean(rep.fallbacks),
+    kernels: rep.kernels,
+    values: rep.values,
   };
+}
+
+// The fingerprinted plan one regime runs, or null when unknown.
+function regimePlan(explained, regime) {
+  if (!explained) return null;
+  let rep = null;
+  if (regime.target === "prefill") rep = explained.prefill;
+  else {
+    const all = Array.isArray(explained.decode) ? explained.decode : [explained.decode];
+    rep = all.find((r) => r && r.target && r.target.rows === regime.streams);
+  }
+  if (!rep || typeof rep.fingerprint !== "string" || rep.fingerprint.length === 0) return null;
+  return JSON.stringify(planStrip(rep));
+}
+
+function planSignature(explained) {
+  const strip = planStrip;
   const dec = Array.isArray(explained.decode)
     ? explained.decode.map(strip)
     : strip(explained.decode);
@@ -457,13 +579,14 @@ function guardLabel(g) {
   return `${g.prompt_tokens}x${g.tokens}x${g.streams}:${g.target}`;
 }
 
-function parityIds(config) {
+function parityIds(config, timeoutS) {
   const ask = {
     prompt_tokens: Math.min(32, config.prompt_tokens),
     tokens: Math.min(16, config.tokens),
     streams: 1,
     text: PARITY_TEXT,
   };
+  if (timeoutS > 0) ask.timeout_s = timeoutS;
   const res = host("measure", ask);
   const s = res && res.streams && res.streams[0];
   if (!s || !Array.isArray(s.token_ids) || s.token_ids.length === 0) return null;
@@ -519,39 +642,37 @@ function applyRecipeAndWarm(recipe, config, extra) {
   return applied;
 }
 
-function measureGuards(guards, config) {
-  const reuse = Boolean(config.args && config.args.reuse_prefix);
-  const out = [];
-  for (const g of guards || []) {
-    host("measure", makeWorkloadAsk(g, reuse, Math.min(2, g.tokens)));
-    const m = parseMetric(host("measure", makeWorkloadAsk(g, reuse)));
-    out.push({
-      label: guardLabel(g),
-      target: g.target,
-      score: scoreOf(m, g.target),
-      decode_tps: m.decode_tps,
-      prefill_tps: m.prefill_tps,
-      ttft_ms: m.ttft_ms,
-      spills_by_family: m.spills_by_family,
-    });
-  }
-  return out;
+// One profile row for a user guard and its metrics.
+function guardRow(g, m) {
+  return {
+    label: guardLabel(g),
+    target: g.target,
+    score: scoreOf(m, g.target),
+    decode_tps: m.decode_tps,
+    prefill_tps: m.prefill_tps,
+    ttft_ms: m.ttft_ms,
+    spills_by_family: m.spills_by_family,
+  };
 }
 
-function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target, baseFavor) {
+function probeRejectedRules(ctx, baseExplain, baseMetrics, target) {
   const candidates = rejectedRules(baseExplain);
   const probes = [];
   const baseScore = scoreOf(baseMetrics, target);
-  const extra = { rows: explainRows(config), prefill_rows: explainPrefillRows(config) };
-  let changed = false;
-  let failed = false;
+  let fatal = false;
+  let threw = false;
   try {
     for (const c of candidates) {
+      const cand = withFields(ctx.start, { favor: c.rule });
       let applied;
       try {
-        applied = host("apply", Object.assign({ recipe: { shape: baseShape, favor: c.rule } }, extra));
+        applied = send(ctx, cand);
       } catch (e) {
-        if (isFatalReloadError(e)) throw e;
+        if (e instanceof BudgetError) throw e;
+        if (isFatalReloadError(e)) {
+          fatal = true;
+          throw e;
+        }
         probes.push({ rule: c.rule, status: "invalid", error: e.message, fallback: c.fallback_kernel });
         continue;
       }
@@ -559,9 +680,7 @@ function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target,
         probes.push({ rule: c.rule, status: "error", error: applied.error, fallback: c.fallback_kernel });
         continue;
       }
-      changed = true;
-      host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
-      const m = parseMetric(host("measure", makeMeasureAsk(config)));
+      const m = measureRegimeTokens(ctx.regimes[ctx.at], ctx);
       const score = scoreOf(m, target);
       const gainPct = baseScore > 0 ? ((score - baseScore) / baseScore) * 100 : 0;
       probes.push({
@@ -577,17 +696,17 @@ function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target,
       });
     }
   } catch (e) {
-    failed = true;
+    threw = true;
+    if (isFatalReloadError(e)) fatal = true;
     throw e;
   } finally {
-    if (changed) {
-      const restore = { shape: baseShape, favor: baseFavor != null ? baseFavor : null };
-      const restored = host("apply", Object.assign({ recipe: restore }, extra));
-      if (restored && restored.error && !failed) {
-        throw new Error(`restore after rule probe failed: ${restored.error}`);
-      }
-      if (!failed && !(restored && restored.error)) {
-        host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
+    if (!fatal && !sameState(ctx.live, ctx.start)) {
+      if (!threw) {
+        if (!restoreStart(ctx, "restore start after rule probe")) {
+          throw new Error("restore after rule probe failed: state mismatch");
+        }
+      } else {
+        safeRestore(ctx, "restore start after rule probe");
       }
     }
   }

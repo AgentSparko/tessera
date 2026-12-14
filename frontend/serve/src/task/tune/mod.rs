@@ -60,6 +60,8 @@ impl Tune for Fixed {
         out["can_reload"] = serde_json::json!(false);
         out["draft_reload"] = serde_json::json!(false);
         out["reload_refusal"] = serde_json::json!(FIXED_REFUSAL);
+        out["apply_force"] = serde_json::json!(false);
+        out["reload_mode"] = serde_json::json!("fixed");
         out
     }
 
@@ -114,6 +116,7 @@ fn build_tuner(
     let waker = (Waker::Feed(wake.clone()), load.asks.clone());
     let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
         .ranked(!o.ranks.alone())
+        .world_size(o.ranks.count())
         .slots(slots);
     if let Some((probe, dr)) = draft {
         tuner = tuner.with_draft(probe, dr);
