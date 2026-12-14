@@ -237,25 +237,12 @@ impl<'a> Load<'a> {
     /// Fills the slot. Traits `with` leaves empty answer 404.
     pub fn fill(&self, tokens: Arc<dyn Tokens>, with: impl FnOnce(&mut Model)) {
         let mut model = Model {
-            info: self.info.clone(),
-            tokens,
-            chat: None,
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             default_sampling: self.sampling,
-            generator: None,
-            embed: None,
-            image: None,
-            video: None,
-            score: None,
-            decide: None,
-            diarize: None,
-            speech: None,
-            stream_asr: None,
-            detect: None,
             strict: self.options.strict,
             asks: self.asks.clone(),
-            tune: None,
+            ..Model::new(self.info.clone(), tokens)
         };
         with(&mut model);
         let _ = self.slot.set(model);

@@ -3717,6 +3717,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-engine",
  "tessera-frontend-comm",
  "tessera-frontend-settings",

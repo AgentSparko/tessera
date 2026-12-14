@@ -1,0 +1,194 @@
+//! Unit tests for disk-backed recall.
+
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) fn run_recall(
+    tag: &str,
+    tweak: impl FnOnce(&mut RecallConfig),
+    body: impl FnOnce(&DiskRecall),
+) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = tessera_testkit::scratch(&format!("recall_{tag}_{}_{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = RecallConfig::cold(dir.clone());
+    tweak(&mut cfg);
+    let rec = DiskRecall::open(cfg, None, &Progress::default()).unwrap();
+    body(&rec);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+pub(super) fn turns(spec: &str) -> Vec<Message> {
+    spec.split('|')
+        .enumerate()
+        .map(|(i, s)| Message::text(if i % 2 == 0 { "user" } else { "assistant" }, s))
+        .collect()
+}
+
+pub(super) fn last_msg(msgs: &[Message]) -> &str {
+    msgs.last().unwrap().content.as_deref().unwrap()
+}
+
+pub(super) fn excerpt_of(text: &str) -> String {
+    let s = text.find(RECALL_HEAD).expect("missing recall header");
+    let e = text.find(RECALL_TAIL).expect("missing recall tail");
+    text[s..e].to_string()
+}
+
+pub(super) fn filler(off: usize, count: usize, tag: &str) -> String {
+    (off..off + count)
+        .map(|i| format!("Routine {tag} entry #{i} nominal across stations.\n\n"))
+        .collect()
+}
+
+#[test]
+fn disk_dedup() {
+    run_recall(
+        "code",
+        |_| {},
+        |rec| {
+            let mut msgs = turns(
+                "--- SOURCE FILE: alpha.rs ---\n\n```rust\npub fn quantum_flux_gate() -> u32 { 42 }\n```|Ok.|Weather.|Sunny.|Lunch.|Pasta.|Return value of quantum_flux_gate?",
+            );
+            rec.augment_messages(&mut msgs);
+            assert!(excerpt_of(last_msg(&msgs)).contains("quantum_flux_gate"));
+            let st1 = rec.stats();
+            assert!(st1.disk_reads >= 1 && st1.lru_bytes == 0 && st1.disk_bytes > 0);
+            rec.augment_messages(&mut msgs);
+            assert_eq!(
+                (
+                    rec.stats().records,
+                    last_msg(&msgs).matches(RECALL_HEAD).count()
+                ),
+                (st1.records, 1)
+            );
+        },
+    );
+    run_recall(
+        "gate",
+        |c| c.window_turns = 2,
+        |rec| {
+            let mut msgs = turns(
+                "Budget cap for Orion launch is $1850.|Logged.|Updated budget cap for Orion launch is $1425.|Updated.|Recent A.|Ack.|Say hello in French.",
+            );
+            rec.augment_messages(&mut msgs);
+            assert!(!last_msg(&msgs).contains(RECALL_HEAD));
+            msgs.last_mut().unwrap().content = Some("State the Orion launch budget cap?".into());
+            rec.augment_messages(&mut msgs);
+            let ex = excerpt_of(last_msg(&msgs));
+            assert!(ex.contains("$1425") && ex.find("$1850").unwrap() < ex.find("$1425").unwrap());
+        },
+    );
+}
+
+#[test]
+fn boilerplate_and_sessions() {
+    run_recall(
+        "boiler",
+        |c| c.window_chars = 120,
+        |rec| {
+            let hdr =
+                "Licensed under Apache 2.0. Standard telemetry specification header.\n".repeat(12);
+            let pad = filler(0, 10, "sensor");
+            let pa = format!(
+                "{hdr}\nSecret vault token for Project Orion is AMBER-42.\n\n{pad}State the Orion vault token?"
+            );
+            let pb = format!(
+                "{hdr}\nQuarterly cafeteria schedule lists pasta on Tuesday.\n\n{pad}State the Orion vault token?"
+            );
+            let (aa, ab) = (rec.augment_prompt(&pa), rec.augment_prompt(&pb));
+            assert!(hdr.len() > 600 && excerpt_of(&aa).contains("AMBER-42"));
+            assert!(!ab.contains("AMBER-42") && !ab.contains(RECALL_HEAD));
+        },
+    );
+    run_recall(
+        "late",
+        |c| (c.window_turns, c.window_chars) = (2, 140),
+        |rec| {
+            let mut sa = turns(
+                "Secret vault key for Helios is RUBY-99.|Ok.|Sky.|Clear.|A.|Ok.|Give the Helios vault key?",
+            );
+            let mut sb =
+                turns("Favorite color is teal.|Ok.|Soup.|Nice.|B.|Ok.|Give the Helios vault key?");
+            rec.augment_messages(&mut sa);
+            rec.augment_messages(&mut sb);
+            assert!(
+                excerpt_of(last_msg(&sa)).contains("RUBY-99")
+                    && !last_msg(&sb).contains(RECALL_HEAD)
+            );
+            let pad = filler(0, 10, "conveyor");
+            let big = format!(
+                "Blueprint code for Reactor Delta is KRYPTON-91.\n\n{pad}Give Reactor Delta blueprint code and prior badge id?"
+            );
+            let mut late = turns(&format!(
+                "Prior operator badge id for Reactor Delta is BADGE-77.|Ok.|Sky.|Ok.|Live turn LIVE-SECRET-55.|Ok.|{big}"
+            ));
+            rec.augment_messages(&mut late);
+            let ex = excerpt_of(last_msg(&late));
+            assert!(
+                ex.contains("KRYPTON-91")
+                    && ex.contains("BADGE-77")
+                    && !ex.contains("LIVE-SECRET-55")
+            );
+        },
+    );
+}
+
+#[test]
+fn cross_file_deps() {
+    run_recall(
+        "deps",
+        |c| c.window_turns = 1,
+        |rec| {
+            let alpha = "--- SOURCE FILE: alpha.rs ---\n\n```rust\npub fn quantum_flux_gate(x: u32) -> u32 { x * 42 }\n```";
+            let beta = "--- SOURCE FILE: beta.rs ---\n\n```rust\nuse crate::alpha::quantum_flux_gate;\n\nfn calibrate_margin() -> u32 {\n    quantum_flux_gate(3)\n}\n```";
+            let mut msgs = turns(&format!("{alpha}|Ok.|{beta}|Ok.|Explain calibrate_margin?"));
+            rec.augment_messages(&mut msgs);
+            let ex = excerpt_of(last_msg(&msgs));
+            assert!(ex.contains("quantum_flux_gate(3)") && ex.contains("x * 42"));
+        },
+    );
+}
+
+#[test]
+fn store_reopen() {
+    let dir = tessera_testkit::scratch("recall_reopen");
+    let open = || DiskRecall::open(RecallConfig::cold(dir.clone()), None, &Progress::default());
+    let rec = open().unwrap();
+    assert!(open().is_err());
+    let chat = "Shared opener.|Ok.|Vault code for Vega is OMEGA-7.|Ok.|Filler one.|Ok.|Filler two.|Ok.|Give the Vega vault code?";
+    rec.augment_messages(&mut turns(chat));
+    let n = rec.stats().records;
+    drop(rec);
+    let rec = open().unwrap();
+    assert_eq!(rec.stats().records, n);
+    let mut msgs = turns(chat);
+    rec.augment_messages(&mut msgs);
+    assert!(excerpt_of(last_msg(&msgs)).contains("OMEGA-7"));
+    assert_eq!(rec.stats().records, n);
+    drop(rec);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn chat_isolation() {
+    run_recall(
+        "chains",
+        |_| {},
+        |rec| {
+            let chat = |mid: &str| {
+                let tail = "Ok.|Filler one.|Ok.|Filler two.|Ok.|Give the Vega vault code?";
+                turns(&format!("Shared opener.|Ok.|{mid}|{tail}"))
+            };
+            let (mut a, mut b) = (
+                chat("Vault code for Vega is OMEGA-7."),
+                chat("Favorite snack is pretzels."),
+            );
+            rec.augment_messages(&mut a);
+            rec.augment_messages(&mut b);
+            assert!(excerpt_of(last_msg(&a)).contains("OMEGA-7"));
+            assert!(!last_msg(&b).contains(RECALL_HEAD));
+        },
+    );
+}

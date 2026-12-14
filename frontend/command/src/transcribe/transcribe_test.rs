@@ -94,25 +94,9 @@ fn parses_and_runs() {
         context: 64,
     };
     let mut m = Model {
-        info,
-        tokens: stub.clone(),
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
         generator: Some(stub.clone()),
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
         diarize: Some(stub.clone()),
-        speech: None,
-        stream_asr: None,
-        detect: None,
-        strict: false,
-        asks: None,
-        tune: None,
+        ..Model::new(info, stub.clone())
     };
     let s = run(&m, &wav, "--num-speakers 2").unwrap();
     assert_eq!(s.text, "[00:00.00 - 01:05.40] SPEAKER_00: hi\n");

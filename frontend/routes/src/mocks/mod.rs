@@ -55,29 +55,15 @@ fn model(generator: &Arc<MockGenerator>, strict: bool, response: Option<Response
 }
 /// Model `m` on `chat` alone, 256 tokens of context.
 pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Model {
+    let info = Info {
+        name: "m".into(),
+        context: 256,
+    };
     Model {
-        info: Info {
-            name: "m".into(),
-            context: 256,
-        },
-        tokens: Arc::new(MockTokens),
         chat: Some(chat),
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
         generator: Some(generator),
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
-        diarize: None,
-        speech: None,
-        stream_asr: None,
-        detect: None,
         strict: true,
-        asks: None,
-        tune: None,
+        ..Model::new(info, Arc::new(MockTokens))
     }
 }
 /// The status and body of `method` on `path`, through `route`.

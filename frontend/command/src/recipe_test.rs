@@ -72,9 +72,11 @@ fn mtp_auto_parses() {
 #[test]
 fn remote_flags_classified() {
     use std::collections::BTreeSet;
+    use tessera_serve::{ranks, start};
     let loc: BTreeSet<&str> = "also api_key api_key_file clip codec_path cors_origin diarizer \
         group head host join_timeout kernel_cache lora mentat mentat_shape overlay peer_port \
-        peers port port_file rank ranks ring script trust_chat_template tune vad verbs"
+        peers port port_file rank ranks recall_embed recall_lru_mb recall_max_chars recall_store \
+        recall_top_k ring script trust_chat_template tune vad verbs"
         .split_whitespace()
         .collect();
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();
@@ -85,11 +87,7 @@ fn remote_flags_classified() {
         .flat_map(|e| e.flags)
         .map(|f| f.name.trim_start_matches("--").replace('-', "_"))
         .collect();
-    let text = format!(
-        "{} {}",
-        tessera_serve::start::flags(),
-        tessera_serve::ranks::FLAGS
-    );
+    let text = format!("{} {}", start::flags(), ranks::FLAGS);
     for t in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
         if let Some(n) = t.strip_prefix("--").filter(|n| !n.is_empty()) {
             known.insert(n.replace('-', "_"));

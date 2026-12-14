@@ -5,6 +5,7 @@ mod loading_test;
 pub mod ranks;
 #[cfg(test)]
 mod ranks_test;
+pub(crate) mod recall;
 pub mod start;
 #[cfg(test)]
 mod start_test;

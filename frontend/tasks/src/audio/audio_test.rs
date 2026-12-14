@@ -82,29 +82,13 @@ pub(super) fn diarizer(kind: Option<&'static str>) -> Model {
 }
 
 pub(crate) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
+    let info = Info {
+        name: "m".into(),
+        context: 16,
+    };
     Model {
-        info: Info {
-            name: "m".into(),
-            context: 16,
-        },
-        tokens: Arc::new(StubTokens),
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
-        generator: None,
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
         diarize,
-        speech: None,
-        stream_asr: None,
-        detect: None,
-        strict: false,
-        asks: None,
-        tune: None,
+        ..Model::new(info, Arc::new(StubTokens))
     }
 }
 

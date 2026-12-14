@@ -76,29 +76,13 @@ impl Speech for MockSpeech {
 }
 
 fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
+    let info = Info {
+        name: "drama-3".into(),
+        context: 4096,
+    };
     Model {
-        info: Info {
-            name: "drama-3".into(),
-            context: 4096,
-        },
-        tokens: Arc::new(ByteTokens),
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
-        generator: None,
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
-        diarize: None,
         speech,
-        stream_asr: None,
-        detect: None,
-        strict: false,
-        asks: None,
-        tune: None,
+        ..Model::new(info, Arc::new(ByteTokens))
     }
 }
 

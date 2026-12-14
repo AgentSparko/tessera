@@ -5,10 +5,11 @@ pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
+use crate::recall::{DiskRecall, EmbedFn, RecallConfig};
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_bundle::{Pager, Weights};
+use tessera_bundle::{Overrides, Pager, Weights};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
@@ -17,12 +18,22 @@ use tessera_engine::{
     Batch, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
     SavedKv, Settings, Steps,
 };
-use tessera_tasks::api::{Diarize, Score, Tune};
+use tessera_tasks::api::{Diarize, Embed, Recall, Score, Tune};
+use tessera_tasks::embed::Threaded;
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
+
+/// A recall limit flag, which must be above zero.
+const fn recall_limit(name: &'static str, value: &'static str) -> Flag {
+    let check = |v: &str| v.parse::<usize>().is_ok_and(|n| n > 0);
+    Flag {
+        check,
+        ..Flag::text(name, value)
+    }
+}
 
 super::entry!(Entry {
     task: "generate",
@@ -35,6 +46,11 @@ super::entry!(Entry {
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
         VISION_PATH,
+        Flag::text("--recall-store", "<dir>"),
+        Flag::count("--recall-lru-mb", "<MiB>"),
+        Flag::text("--recall-embed", "<dir>"),
+        recall_limit("--recall-top-k", "<n>"),
+        recall_limit("--recall-max-chars", "<n>"),
     ],
     open,
 });
@@ -471,6 +487,7 @@ pub(super) fn seated(
     score: bool,
     waker: Waker,
     tune: Option<Arc<dyn Tune>>,
+    recall: Option<Arc<dyn Recall>>,
 ) -> Feed<Job> {
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
@@ -509,6 +526,7 @@ pub(super) fn seated(
             .map(|_| queued.clone() as Arc<dyn Diarize>);
         m.score = score.then_some(queued as Arc<dyn Score>);
         m.tune = tune;
+        m.recall = recall;
     });
     feed
 }
@@ -714,6 +732,7 @@ pub(crate) fn open_towers(
 /// Loads the generator, fills the slot, then steps jobs.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
+    let recall = open_recall(load, &settings)?;
     let guided = load.on("--guided");
     let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
     let rules = user_rules(&settings)?;
@@ -792,7 +811,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
     let _abort = tuner.as_deref().map(Tuner::guard);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
-    let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
+    let waker = Waker::Seat(seat.asker());
+    let mut jobs = seated(load, generate, scores, waker, tune, recall);
     let mut parked = Parked::default();
     let (mut pending, ranked) = (lazy, !o.ranks.alone());
     loop {
@@ -901,4 +921,45 @@ fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
         (engine, source.recipe) = (opened, now);
     }
     Ok(())
+}
+
+/// Opens disk-backed episodic recall when `--recall-store` is set.
+fn open_recall(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Recall>>, String> {
+    let Some(dir) = load.given("--recall-store") else {
+        let needs = [
+            "--recall-embed",
+            "--recall-lru-mb",
+            "--recall-top-k",
+            "--recall-max-chars",
+        ];
+        return match needs.into_iter().find(|f| load.on(f)) {
+            Some(flag) => Err(format!("{flag} requires --recall-store")),
+            None => Ok(None),
+        };
+    };
+    if load.options.ranks.follows() {
+        return Ok(None);
+    }
+    let mut cfg = RecallConfig::cold(dir.into());
+    cfg.lru_bytes = load.count("--recall-lru-mb", 0).saturating_mul(1 << 20);
+    cfg.top_k = load.count("--recall-top-k", cfg.top_k);
+    cfg.max_chars = load.count("--recall-max-chars", cfg.max_chars);
+    cfg.embed_model = load.given("--recall-embed").map(Into::into);
+    let recall = phase(&load.options.progress, "disk recall", |p| {
+        let mut embedder: Option<EmbedFn> = None;
+        if let Some(dir) = &cfg.embed_model {
+            let opened = Threaded::open(
+                dir.clone(),
+                settings.clone(),
+                Overrides::default(),
+                p.clone(),
+            );
+            let model = opened.map_err(|e| format!("recall embedder {}: {e}", dir.display()))?;
+            embedder = Some(Box::new(move |text: &str| {
+                model.embed(&[text.to_string()]).ok()?.vectors.pop()
+            }));
+        }
+        DiskRecall::open(cfg.clone(), embedder, p)
+    })?;
+    Ok(Some(Arc::new(recall) as Arc<dyn Recall>))
 }

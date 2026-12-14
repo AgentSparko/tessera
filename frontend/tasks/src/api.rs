@@ -692,6 +692,12 @@ impl SamplingDefaults {
     }
 }
 
+/// Disk-backed episodic recall hook.
+pub trait Recall: Send + Sync {
+    fn augment_messages(&self, messages: &mut [tessera_chat::Message]);
+    fn augment_prompt<'a>(&self, prompt: &'a str) -> std::borrow::Cow<'a, str>;
+}
+
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
@@ -719,6 +725,36 @@ pub struct Model {
     pub asks: Option<tessera_engine::Asks>,
     /// Recipe changes at run time, under `--tune`.
     pub tune: Option<Arc<dyn Tune>>,
+    /// Disk-backed episodic recall, under `--recall-store`.
+    pub recall: Option<Arc<dyn Recall>>,
+}
+
+impl Model {
+    /// Starts a model with no task handlers.
+    pub fn new(info: Info, tokens: Arc<dyn Tokens>) -> Self {
+        Self {
+            info,
+            tokens,
+            chat: None,
+            default_effort: None,
+            default_thinking_budget: None,
+            default_sampling: SamplingDefaults::default(),
+            generator: None,
+            embed: None,
+            image: None,
+            video: None,
+            score: None,
+            decide: None,
+            diarize: None,
+            speech: None,
+            stream_asr: None,
+            detect: None,
+            strict: false,
+            asks: None,
+            tune: None,
+            recall: None,
+        }
+    }
 }
 
 pub mod watch {

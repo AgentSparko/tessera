@@ -3,6 +3,7 @@
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
 use crate::api::{Format, Model, Params, Refused, Step};
+use std::borrow::Cow;
 use std::sync::mpsc;
 use tessera_chat::Message;
 
@@ -84,6 +85,9 @@ pub struct Ask {
     /// The most tokens in the answer.
     #[arg(value = "<n>")]
     pub max_tokens: Option<usize>,
+    /// Flags the generate pipeline owns, passed to the load.
+    #[arg(extra)]
+    pub pipeline: Vec<String>,
     /// The prompt to answer.
     #[arg(positional)]
     pub prompt: String,
@@ -96,6 +100,11 @@ impl Run<&Model> for Ask {
             return Err(Usage("ask needs a prompt".into()).into());
         }
         let each = &mut |t: &str| sink.text(t);
+        let aug = match &model.recall {
+            Some(recall) => recall.augment_prompt(prompt),
+            None => Cow::Borrowed(prompt),
+        };
+        let prompt = aug.as_ref();
         let marks = model.chat.as_ref().is_some_and(|c| c.marks_data());
         match model.render(&[Message::text("user", prompt)]) {
             Ok(text) => model.answer_chat(&text, self.max_tokens, None, each)?,
@@ -113,6 +122,9 @@ pub struct Chat {
     /// The most tokens in each answer.
     #[arg(value = "<n>")]
     pub max_tokens: Option<usize>,
+    /// Flags the generate pipeline owns, passed to the load.
+    #[arg(extra)]
+    pub pipeline: Vec<String>,
 }
 
 impl Run<&Model> for Chat {
@@ -125,9 +137,16 @@ impl Run<&Model> for Chat {
             }
             history.push(Message::text("user", line.trim()));
             let mut each = |t: &str| sink.text(t);
-            let answer = model.render(&history);
-            let answer =
-                answer.and_then(|text| model.answer_chat(&text, self.max_tokens, None, &mut each));
+            let rendered = match &model.recall {
+                Some(recall) => {
+                    let mut messages = history.clone();
+                    recall.augment_messages(&mut messages);
+                    model.render(&messages)
+                }
+                None => model.render(&history),
+            };
+            let answer = rendered
+                .and_then(|text| model.answer_chat(&text, self.max_tokens, None, &mut each));
             match answer {
                 Ok(text) => history.push(Message::text("assistant", text.trim())),
                 Err(e) => {

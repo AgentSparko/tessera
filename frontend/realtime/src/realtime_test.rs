@@ -171,30 +171,11 @@ fn start_ws(stub: Arc<Mock>, supplied: Option<Model>) -> TcpStream {
     s
 }
 fn model(stub: Arc<Mock>) -> Model {
-    Model {
-        info: Info {
-            name: "m".into(),
-            context: 1024,
-        },
-        tokens: stub,
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
-        generator: None,
-        embed: None,
-        image: None,
-        video: None,
-        score: None,
-        decide: None,
-        diarize: None,
-        speech: None,
-        stream_asr: None,
-        detect: None,
-        strict: false,
-        asks: None,
-        tune: None,
-    }
+    let info = Info {
+        name: "m".into(),
+        context: 1024,
+    };
+    Model::new(info, stub)
 }
 #[test]
 fn realtime_pipeline() {

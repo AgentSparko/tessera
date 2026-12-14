@@ -262,6 +262,11 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
         Prompt::Ids(ids) => ids,
         Prompt::Text(texts) => match texts.list().as_slice() {
             [text] => {
+                let aug = match &model.recall {
+                    Some(rec) => rec.augment_prompt(text),
+                    None => std::borrow::Cow::Borrowed(text.as_str()),
+                };
+                let text = aug.as_ref();
                 let parser = model.chat.as_ref().and_then(|ch| ch.response());
                 parsing.thinking = parser.is_some_and(|p| p.starts_thinking(text));
                 model

@@ -167,6 +167,9 @@ fn render(
         messages.push(msg);
         images.extend(imgs);
     }
+    if let Some(rec) = &model.recall {
+        rec.augment_messages(&mut messages);
+    }
     let mut tools = Vec::new();
     if allow_tools && let Some(given) = m.tools {
         for tool in given {
