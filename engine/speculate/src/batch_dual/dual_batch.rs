@@ -221,10 +221,11 @@ impl BatchMtp<'_> {
         if self.prefilling.iter().any(is_sampled_final) {
             return self.dual_prefill_sampled_finals();
         }
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
         let (rows, packed) = loop {
             let (rows, mut packed) = pack_prefill(
                 &mut self.prefilling,
-                self.core.prefill_chunk,
+                chunk,
                 |_| 0,
                 |s| {
                     (

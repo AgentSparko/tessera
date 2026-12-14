@@ -287,9 +287,10 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Runs one packed prefill chunk and starts finished prompts.
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
         let (rows, packed) = pack_prefill(
             &mut self.prefilling,
-            self.core.prefill_chunk,
+            chunk,
             |s| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
@@ -302,7 +303,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         hint_prefill_ple(
             self.core.target,
             (&packed, !self.prefilling.is_empty()),
-            self.core.prefill_chunk,
+            chunk,
             |s| (s.slot, &s.request.tokens),
         );
         let Some((ids, taps, mut logits)) = D::launch(self, &rows, &packed)? else {

@@ -89,7 +89,7 @@ impl BatchMtp<'_> {
         let tail_split = usize::from(exact) * EXACT_TAIL_SPLIT;
         let split =
             |s: &PrefillSeq| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail_split);
-        let budget = self.core.prefill_chunk;
+        let budget = self.core.prefill_cap(!self.active.is_empty());
         // Up to half the budget stays with the oldest prompt.
         let mut head = VecDeque::from([self.prefilling.pop_front().expect("prefill seq")]);
         let (mut rows, mut packed) =

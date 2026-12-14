@@ -717,7 +717,7 @@ impl BatchMtp<'_> {
             self.end_resumed(seq);
             return Ok(());
         }
-        let len = (n - pos0).min(self.core.prefill_chunk);
+        let len = (n - pos0).min(self.core.prefill_cap(!self.active.is_empty()));
         let mut rows = Vec::with_capacity(len);
         span(
             &mut rows,

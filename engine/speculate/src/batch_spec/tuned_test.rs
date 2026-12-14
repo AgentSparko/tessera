@@ -38,7 +38,6 @@ fn probe(core: &mut BatchCore) -> (usize, [usize; 2], bool) {
 #[test]
 fn knobs_set_policies() {
     with_core(|core| {
-        core.tune(&|_, _| None);
         assert_eq!(
             (probe(core), core.grown(8)),
             ((2048, [200, 200], false), 16)
@@ -48,7 +47,16 @@ fn knobs_set_policies() {
         assert_eq!(probe(core), (150, [150, 200], true));
         assert_eq!(core.draft_temp_cap_milli, 150);
         assert_eq!(core.draft_temp_cap(), Some(0.15));
+        assert_eq!(core.prefill_cap(false), 150);
+        assert_eq!(core.prefill_cap(true), 150);
+        let cap = |k: &str, name: &str| (k == "batch" && name == "prefill_rows").then_some(64);
+        core.tune(&cap);
+        assert_eq!((core.prefill_cap(false), core.prefill_cap(true)), (150, 64));
         core.tune(&|_, _| None);
+        assert_eq!(
+            (core.prefill_cap(false), core.prefill_cap(true)),
+            (150, 150)
+        );
         assert_eq!(core.draft_temp_cap_milli, 0);
         assert_eq!(core.draft_temp_cap(), None);
         assert_eq!(probe(core), (150, [200, 200], false));
@@ -61,6 +69,7 @@ fn knobs_set_policies() {
 fn policy_sends_depth_probe() {
     let sent = Policy {
         chunk: 64,
+        prefill_rows: 0,
         pool: [150, 200],
         lone: lone(&|_, _| Some(3)),
         probe: 7,
@@ -92,6 +101,13 @@ fn policy_sends_depth_probe() {
     let mut wo = Writer(Vec::new());
     off.encode(&mut wo);
     assert_eq!(Policy::decode(&mut Reader(&wo.0)), Some(off));
+    let capped_pf = Policy {
+        prefill_rows: 32,
+        ..off
+    };
+    let mut wp = Writer(Vec::new());
+    capped_pf.encode(&mut wp);
+    assert_eq!(Policy::decode(&mut Reader(&wp.0)), Some(capped_pf));
     let round = encode_round((9, 0), &[1], &[], None, sent, &[], None);
     assert!(decode_told(&round, decode_round).unwrap().is_some());
     let spec = crate::spec_len::SpecLen::fixed(3).tuned(&|_, n| (n == "lp_scale").then_some(1450));

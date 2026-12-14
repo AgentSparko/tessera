@@ -92,7 +92,7 @@ impl SuffixCfg {
         });
     }
 
-    /// Encodes batch policy header, suffix thresholds, `gumbel`, cap, and `draft_off`.
+    /// Encodes batch policy header, suffix thresholds, and runtime flags.
     pub fn encode_batch(
         self,
         w: &mut Writer,
@@ -100,6 +100,7 @@ impl SuffixCfg {
         gumbel: bool,
         draft_temp_cap_milli: usize,
         draft_off: bool,
+        prefill_rows: usize,
     ) {
         let [a, b, c, d, e, f] = head;
         let def = Self::default_bypass(self.max_k);
@@ -116,9 +117,12 @@ impl SuffixCfg {
             self.bypass_min,
             draft_temp_cap_milli,
             usize::from(draft_off),
+            prefill_rows,
         ]
         .map(|v| v as u64);
-        let len = if draft_off {
+        let len = if prefill_rows != 0 {
+            13
+        } else if draft_off {
             12
         } else if draft_temp_cap_milli != 0 {
             11
@@ -132,19 +136,32 @@ impl SuffixCfg {
         w.u64s(&ext[..len]);
     }
 
-    /// Decodes batch policy header, suffix thresholds, `gumbel`, cap, and `draft_off`.
-    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize, bool)> {
+    /// Decodes batch policy header, suffix thresholds, and runtime flags.
+    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize, bool, usize)> {
         let raw = r.u64s()?;
         let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
             .ok()?
             .map(|v| v as usize);
         let def = Self::default_bypass(max_k);
-        let (gumbel, bypass_min, draft_temp_cap_milli, draft_off) = match raw.len() {
-            8 => (false, def, 0, false),
-            9 => (raw[8] != 0, def, 0, false),
-            10 => (raw[8] != 0, raw[9] as usize, 0, false),
-            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, false),
-            12 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, raw[11] != 0),
+        let (gumbel, bypass_min, draft_temp_cap_milli, draft_off, prefill_rows) = match raw.len() {
+            8 => (false, def, 0, false, 0),
+            9 => (raw[8] != 0, def, 0, false, 0),
+            10 => (raw[8] != 0, raw[9] as usize, 0, false, 0),
+            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, false, 0),
+            12 => (
+                raw[8] != 0,
+                raw[9] as usize,
+                raw[10] as usize,
+                raw[11] != 0,
+                0,
+            ),
+            13 => (
+                raw[8] != 0,
+                raw[9] as usize,
+                raw[10] as usize,
+                raw[11] != 0,
+                raw[12] as usize,
+            ),
             _ => return None,
         };
         Some((
@@ -157,6 +174,7 @@ impl SuffixCfg {
             gumbel,
             draft_temp_cap_milli,
             draft_off,
+            prefill_rows,
         ))
     }
 

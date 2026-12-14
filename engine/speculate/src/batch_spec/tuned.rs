@@ -88,6 +88,7 @@ pub(crate) fn draft_temp_cap_of(milli: usize) -> Option<f32> {
 
 struct Tuned {
     chunk: Option<usize>,
+    prefill_rows: Option<usize>,
     slices: usize,
     pack: bool,
     pool: [usize; 2],
@@ -103,6 +104,7 @@ impl Tuned {
         let percent = |name| knob("kv", name).unwrap_or(200);
         Self {
             chunk: knob("batch", "rows").map(|r| r.max(1)),
+            prefill_rows: knob("batch", "prefill_rows").map(|r| r.max(1)),
             slices: knob("spec", "prefill_slices")
                 .unwrap_or(DEFAULT_SLICES)
                 .clamp(1, 64),
@@ -137,6 +139,7 @@ impl BatchCore<'_> {
         if let Some(rows) = t.chunk {
             self.prefill_chunk = rows;
         }
+        self.prefill_rows = t.prefill_rows;
         (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
         self.admit = Box::new(Headroom { rows: t.headroom });
         self.suffix = t.suffix;
@@ -181,6 +184,8 @@ impl BatchMtp<'_> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Policy {
     pub chunk: usize,
+    /// Prompt row cap while answers decode, zero when unset.
+    pub prefill_rows: usize,
     pub pool: [usize; 2],
     pub lone: Lone,
     /// The MTP depth probe interval, zero when off or absent.
@@ -201,6 +206,7 @@ impl Policy {
         let core = &r.core;
         Self {
             chunk: core.prefill_chunk,
+            prefill_rows: core.prefill_rows.unwrap_or(0),
             pool: core.pool,
             lone,
             probe,
@@ -221,6 +227,7 @@ impl Policy {
         }
         let core = &mut r.core;
         core.prefill_chunk = self.chunk;
+        core.prefill_rows = (self.prefill_rows > 0).then_some(self.prefill_rows);
         core.pool = self.pool;
         core.suffix = self.suffix;
         core.gumbel_coupled = self.gumbel;
@@ -244,6 +251,7 @@ impl Policy {
             self.gumbel,
             self.draft_temp_cap_milli,
             self.draft_off,
+            self.prefill_rows,
         );
     }
 
@@ -254,9 +262,11 @@ impl Policy {
             gumbel,
             draft_temp_cap_milli,
             draft_off,
+            prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
         Some(Self {
             chunk,
+            prefill_rows,
             pool: [grow, keep],
             lone: Lone { least, near },
             probe,

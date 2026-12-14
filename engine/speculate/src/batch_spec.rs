@@ -50,6 +50,8 @@ pub(crate) type Snap = (Vec<(usize, u32)>, usize, usize);
 pub struct BatchCore<'a> {
     pub target: &'a mut dyn Hooks,
     pub prefill_chunk: usize,
+    /// Prompt row cap while answers decode (`batch:prefill_rows`).
+    pub prefill_rows: Option<usize>,
     pub(crate) prefill_slices: usize,
     /// Whether several prompts may share one prefill launch.
     pub(crate) pack: bool,
@@ -97,6 +99,7 @@ impl<'a> BatchCore<'a> {
         Self {
             target,
             prefill_chunk: DEFAULT_CHUNK,
+            prefill_rows: None,
             prefill_slices: DEFAULT_SLICES,
             pack: true,
             max_ctx,
@@ -113,6 +116,16 @@ impl<'a> BatchCore<'a> {
             load: LoadGauge::default(),
             visual_reuse: false,
             slack,
+        }
+    }
+
+    /// Prefill row budget, capped by `batch:prefill_rows` while decoding.
+    pub(crate) fn prefill_cap(&self, decoding: bool) -> usize {
+        match decoding {
+            true => self
+                .prefill_rows
+                .map_or(self.prefill_chunk, |r| r.min(self.prefill_chunk)),
+            false => self.prefill_chunk,
         }
     }
 
@@ -710,7 +723,8 @@ impl BatchMtp<'_> {
             usize::from(self.exact()) * EXACT_TAIL_SPLIT,
         );
         let fast = Mtp::fast(&seq);
-        let len = prefill_len(n, pos0, self.core.prefill_chunk, fast);
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let len = prefill_len(n, pos0, chunk, fast);
         let len = split_len(n, pos0, len, split);
         let len = coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], pos0, len);
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
