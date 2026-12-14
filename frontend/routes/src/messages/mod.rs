@@ -459,7 +459,8 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)
             .map_err(|e| Fail::bad(e.message))?;
-    if thinking_budget.is_none()
+    // Leave room to close thinking and start the answer.
+    if thinking_budget.is_none_or(|n| n as usize >= input.max_tokens - 1)
         && think != Some(false)
         && forced_prefix.is_empty()
         && parser.as_ref().is_some_and(|p| {

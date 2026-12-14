@@ -78,7 +78,7 @@ fn messages_tools_and_stream() {
     for thinking in [adaptive, budgeted] {
         assert_eq!(json(&slot, "/v1/messages", Some(thinking)).0, 200);
     }
-    assert_eq!(mock.took().thinking_budget, Some(512));
+    assert_eq!(mock.took().thinking_budget, Some(0));
 }
 #[test]
 fn messages_stream_tool_deltas() {
@@ -167,18 +167,21 @@ fn glm53_vision_messages() {
 #[test]
 fn messages_default_think_budget() {
     let mock = Arc::new(MockGenerator::saying(&["ok"]));
-    let off = json!({"type": "disabled"});
-    for (parser, thinking, want) in [
-        (Some(tool_parser()), Value::Null, Some(19)),
-        (Some(tool_parser()), off, None),
-        (None, Value::Null, None),
+    let slot = chat_slot(mock.clone(), Some(tool_parser()));
+    let off = json!({"thinking": {"type": "disabled"}});
+    let enabled = json!({"thinking": {"type": "enabled", "budget_tokens": 39}});
+    for (model, mut req, want) in [
+        (slot.clone(), json!({}), Some(19)),
+        (slot.clone(), enabled, Some(19)),
+        (slot.clone(), json!({"thinking_budget": 40}), Some(19)),
+        (slot.clone(), json!({"thinking_budget": 30}), Some(30)),
+        (slot, off, None),
+        (inkling(&mock, "low", Some(1024)), json!({}), Some(19)),
+        (chat_slot(mock.clone(), None), json!({}), None),
     ] {
-        let slot = chat_slot(mock.clone(), parser);
-        let mut req = json!({"model": "m", "max_tokens": 40, "messages": [{"role": "user", "content": "hi"}]});
-        if !thinking.is_null() {
-            req["thinking"] = thinking;
-        }
-        assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 200);
+        req["max_tokens"] = json!(40);
+        req["messages"] = json!([{"role": "user", "content": "hi"}]);
+        assert_eq!(json(&model, "/v1/messages", Some(req)).0, 200);
         assert_eq!(mock.took().thinking_budget, want);
     }
 }
