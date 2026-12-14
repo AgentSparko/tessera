@@ -4,7 +4,7 @@ use tessera_tasks::Error;
 use tessera_tasks::api::{Chat, LiveSequence, Params, Sink};
 
 /// Bytes as tokens. Lines are `role:text`.
-struct Bytes;
+pub(crate) struct Bytes;
 impl Chat for Bytes {
     fn render(&self, messages: &[Message], _: bool) -> Result<String, Error> {
         let line = |m: &Message| format!("{}:{}\n", m.role, m.content.as_deref().unwrap_or(""));
@@ -15,9 +15,17 @@ impl Chat for Bytes {
     }
 }
 
-/// Logs each call. `set` logs its text.
 #[derive(Default)]
-struct Live(Vec<String>, bool);
+pub(crate) struct Live(
+    Vec<String>,
+    bool,
+    Option<std::sync::mpsc::Sender<(Vec<u32>, Sink)>>,
+);
+impl Live {
+    pub(crate) fn with_tx(tx: std::sync::mpsc::Sender<(Vec<u32>, Sink)>) -> Self {
+        Self(Vec::new(), false, Some(tx))
+    }
+}
 impl LiveSequence for Live {
     fn set(&mut self, ids: Vec<u32>) -> Result<usize, Error> {
         self.0.push(ids.iter().map(|&i| i as u8 as char).collect());
@@ -35,8 +43,9 @@ impl LiveSequence for Live {
         self.0.push("rewind".into());
         Ok(())
     }
-    fn generate(&mut self, _: Params, _: Sink) -> Result<(), Error> {
-        Err("unused".into())
+    fn generate(&mut self, _: Params, sink: Sink) -> Result<(), Error> {
+        let tx = self.2.as_ref().ok_or("unused")?;
+        tx.send((Vec::new(), sink)).map_err(|_| "stopped".into())
     }
     fn cancel(&mut self) -> Result<(), Error> {
         Ok(())
@@ -54,11 +63,9 @@ fn score_marks_stable() {
         context: 1000,
     };
     let mut live = Live::default();
-    let mut score = |live: &mut Live| prompt.score(live, " ab cd ");
-    assert_eq!(score(&mut live).unwrap(), Some(0.5));
-    let want = ["user:ab", "mark", "user:ab cd", "peek [10]"];
-    assert_eq!(live.0, want);
+    assert_eq!(prompt.score(&mut live, " ab cd ").unwrap(), Some(0.5));
+    assert_eq!(live.0, ["user:ab", "mark", "user:ab cd", "peek [10]"]);
     live.1 = true;
-    assert!(score(&mut live).is_err());
+    assert!(prompt.score(&mut live, " ab cd ").is_err());
     assert_eq!(live.0.last().unwrap(), "rewind");
 }

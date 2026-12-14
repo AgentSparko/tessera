@@ -53,10 +53,12 @@ impl Action {
     pub fn update(v: &Value) -> Result<Self, &'static str> {
         let instructions = v
             .get("instructions")
+            .filter(|x| !x.is_null())
             .map(|_| string(v, "instructions"))
             .transpose()?;
         let tools = v
             .get("tools")
+            .filter(|x| !x.is_null())
             .map(|tools| {
                 tools
                     .as_array()
@@ -86,6 +88,7 @@ impl Action {
             "conversation.item.truncate" => Ok(Self::Truncate(Report::parse(v)?)),
             "response.cancel" => Ok(Self::Cancel(
                 v.get("response_id")
+                    .filter(|x| !x.is_null())
                     .map(|_| string(v, "response_id"))
                     .transpose()?,
             )),
@@ -93,6 +96,7 @@ impl Action {
                 let r = &v["response"];
                 Ok(Self::Ask(
                     r.get("instructions")
+                        .filter(|x| !x.is_null())
                         .map(|_| string(r, "instructions"))
                         .transpose()?,
                 ))
@@ -169,6 +173,8 @@ impl Reply {
 pub(crate) struct Dialog {
     pub semantic: bool,
     inbox: mpsc::Sender<Event>,
+    tx: WsSender,
+    handle: Option<std::thread::JoinHandle<()>>,
     capacity: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
 }
@@ -177,6 +183,10 @@ impl Drop for Dialog {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         let _ = self.inbox.send(Event::Closed);
+        let _ = self.tx.shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -198,7 +208,7 @@ impl Dialog {
         let semantic = live.is_some() && chat.marks_data();
         let speech = model.speech.clone();
         let context = model.info.context;
-        Ok(move |tx| {
+        Ok(move |tx: WsSender| {
             let (inbox, rx) = mpsc::channel();
             let closed = Arc::new(AtomicBool::new(false));
             let capacity = Arc::new(AtomicUsize::new(context));
@@ -206,7 +216,7 @@ impl Dialog {
                 live,
                 speech,
                 output: Output::default(),
-                spoken: None,
+                spoken: Vec::new(),
                 spans: Spans::default(),
                 feedback: Arc::default(),
                 chat,
@@ -216,7 +226,7 @@ impl Dialog {
                 history: Vec::new(),
                 instructions: None,
                 tools: Vec::new(),
-                tx,
+                tx: tx.clone(),
                 session,
                 serial: 0,
                 sent: 0,
@@ -226,12 +236,14 @@ impl Dialog {
                 capacity: capacity.clone(),
                 closed: closed.clone(),
             };
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("realtime-reply".into())
                 .spawn(move || worker.run())?;
             Ok(Self {
                 semantic,
                 inbox,
+                tx,
+                handle: Some(handle),
                 capacity,
                 closed,
             })
@@ -253,7 +265,7 @@ struct Worker {
     speech: Option<Arc<dyn Speech>>,
     output: Output,
     feedback: Arc<AtomicU64>,
-    spoken: Option<Spoken>,
+    spoken: Vec<Spoken>,
     spans: Spans,
     chat: Arc<dyn Chat>,
     generator: Arc<dyn Generator>,
@@ -295,6 +307,7 @@ impl Worker {
             if let Err(error) = self.handle(action) {
                 let err = ProtoError::server(error.to_string(), None);
                 if self.emit(error_event("", &err)).is_err() {
+                    let _ = self.tx.shutdown();
                     break;
                 }
             }
@@ -370,7 +383,7 @@ impl Worker {
     }
 
     fn truncate(&mut self, report: Report) -> Result<Option<String>, Error> {
-        let valid = self.spoken.as_mut().filter(|s| s.item == report.item);
+        let valid = self.spoken.iter_mut().rev().find(|s| s.item == report.item);
         let played = valid.and_then(|s| {
             s.playback
                 .truncate(report.end)
@@ -408,11 +421,14 @@ impl Worker {
         }
         self.spans.start();
         let result = self.answer(&id, instructions, &mut tentative);
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if tentative {
             self.history.pop();
             self.spans.reopened();
             self.live.as_mut().unwrap().rewind()?;
-            return result.map(|_| ());
+            return Ok(());
         }
         let status = match result {
             Ok(s) => s,
@@ -491,7 +507,7 @@ impl Worker {
     ) -> Result<(), Error> {
         let rate = staged.as_ref().map_or(0, |s| s.rate);
         if let Some(spoken) = staged.take() {
-            self.spoken = Some(spoken);
+            self.spoken.push(spoken);
         }
         if let Some(voice) = voice {
             voice.release();
@@ -582,7 +598,7 @@ impl Worker {
             self.generator.generate(ids, params, sink)?;
         }
         let item = format!("item_{id}");
-        let mut voice = None;
+        let mut voice: Option<Voice> = None;
         let mut held = Vec::new();
         let mut staged = None;
         let mut failure: Option<Error> = None;
@@ -597,6 +613,9 @@ impl Worker {
             if *tentative && matches!(next, Event::Input(_) | Event::Closed) {
                 if !self.vote(next) {
                     running.store(false, Ordering::Release);
+                    if let Some(v) = voice {
+                        v.cancel();
+                    }
                     return Ok("cancelled");
                 }
                 *tentative = false;
@@ -604,7 +623,13 @@ impl Worker {
                 continue;
             }
             let (piece, done) = match next {
-                Event::Closed => return Ok("cancelled"),
+                Event::Closed => {
+                    running.store(false, Ordering::Release);
+                    if let Some(v) = voice {
+                        v.cancel();
+                    }
+                    return Ok("cancelled");
+                }
                 Event::Input(
                     action @ (Action::Cancel(_) | Action::Interrupt | Action::Truncate(_)),
                 ) => {
@@ -619,6 +644,10 @@ impl Worker {
                             if !current {
                                 continue;
                             }
+                            spoken_text = played
+                                .strip_suffix(" [interrupted]")
+                                .unwrap_or(&played)
+                                .to_owned();
                             text = played;
                         }
                         Action::Interrupt => {
@@ -641,7 +670,7 @@ impl Worker {
                 Event::Audio(n, event) if n == serial => {
                     let spoken = match staged.as_mut() {
                         Some(spoken) => spoken,
-                        None => self.spoken.as_mut().unwrap(),
+                        None => self.spoken.last_mut().unwrap(),
                     };
                     spoken.playback.observe(&event);
                     let rate = spoken.rate;
@@ -714,7 +743,7 @@ impl Worker {
                                     if *tentative {
                                         staged = Some(spoken);
                                     } else {
-                                        self.spoken = Some(spoken);
+                                        self.spoken.push(spoken);
                                     }
                                     voice = Some(opened);
                                 }
@@ -752,16 +781,23 @@ impl Worker {
                 }
             }
         };
+        if let Some(e) = failure {
+            running.store(false, Ordering::Release);
+            if let Some(v) = voice {
+                v.cancel();
+            }
+            return Err(e);
+        }
         if *tentative {
             if !self.settle()? {
                 running.store(false, Ordering::Release);
+                if let Some(v) = voice {
+                    v.cancel();
+                }
                 return Ok("cancelled");
             }
             *tentative = false;
             self.commit(id, &mut held, &mut staged, voice.as_ref())?;
-        }
-        if let Some(e) = failure {
-            return Err(e);
         }
         if let Some(v) = voice {
             v.cancel();

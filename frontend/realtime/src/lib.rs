@@ -120,7 +120,15 @@ pub fn route(model: &Model, req: &Request) -> Response {
     let start = if intent == SessionIntent::Conversation && model.generator.is_some() {
         match dialog::Dialog::prepare(model, sess.id().to_owned()) {
             Ok(start) => Some(start),
-            Err(e) => return error_response(400, "InvalidRequestError", &e.to_string(), None),
+            Err(e) => {
+                let msg = e.to_string();
+                let (status, kind) = if msg.contains("no free slot") {
+                    (503, "ServiceUnavailableError")
+                } else {
+                    (400, "InvalidRequestError")
+                };
+                return error_response(status, kind, &msg, None);
+            }
         }
     } else {
         None

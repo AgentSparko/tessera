@@ -185,6 +185,7 @@ impl RealtimeSession {
             }
         }
         let _ = ws.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = ws.set_write_timeout(Some(Duration::from_secs(10)));
         let eid = self.next_event();
         if self
             .send(&tx, session_event(&eid, true, &self.state))
@@ -294,6 +295,23 @@ impl RealtimeSession {
         }
     }
 
+    fn reset_turn(&mut self, reset_stream: bool) -> std::io::Result<()> {
+        if let Some(d) = &self.dialog {
+            d.send(Action::Resume)?;
+        }
+        self.started = None;
+        self.tentative = None;
+        self.marks = None;
+        self.turn_text.clear();
+        self.turn_audio = false;
+        self.turn_samples = 0;
+        self.turn_diar.clear();
+        if reset_stream {
+            let _ = self.stream.reset();
+        }
+        Ok(())
+    }
+
     fn apply_update(
         &mut self,
         patch: SessionPatch,
@@ -311,14 +329,9 @@ impl RealtimeSession {
         if let Some(lookahead) = patch.lookahead {
             next_asr.lookahead = lookahead.or(self.default_lookahead);
         }
-        if next_asr != self.state.asr {
+        let next_stream = if next_asr != self.state.asr {
             match self.asr.open_stream(&next_asr) {
-                Ok(stream) => {
-                    self.stream = stream;
-                    self.state.asr = next_asr;
-                    self.turn_text.clear();
-                    self.turn_audio = false;
-                }
+                Ok(stream) => Some(stream),
                 Err(e) => {
                     let err = match e.downcast_ref::<Refused>() {
                         Some(r) => {
@@ -329,8 +342,10 @@ impl RealtimeSession {
                     return self.send_err(tx, err);
                 }
             }
-        }
-        if let Some(sd) = patch.speaker_diarization
+        } else {
+            None
+        };
+        let next_diar = if let Some(sd) = patch.speaker_diarization
             && sd != self.state.speaker_diarization
         {
             if sd {
@@ -343,21 +358,41 @@ impl RealtimeSession {
                     );
                     return self.send_err(tx, err);
                 };
-                self.diar = Some(diar);
+                Some(Some(diar))
             } else {
-                self.diar = None;
+                Some(None)
+            }
+        } else {
+            None
+        };
+        let asr_changed = next_stream.is_some();
+        if let Some(stream) = next_stream {
+            self.stream = stream;
+            self.state.asr = next_asr;
+        }
+        if let Some(diar) = next_diar {
+            let on = diar.is_some();
+            self.diar = diar;
+            if !on {
                 self.turn_diar.clear();
                 self.current_speaker = None;
             }
-            self.state.speaker_diarization = sd;
+            self.state.speaker_diarization = on;
         }
         if let Some(fmt) = patch.format {
             self.audio.set_format(fmt);
             self.state.format = fmt;
         }
+        let mid_turn = self.turns.in_speech() || self.started.is_some() || self.tentative.is_some();
         if let Some(vad) = patch.vad {
             self.turns.set_vad(vad);
             self.state.vad = vad;
+        }
+        if asr_changed || (patch.vad.is_some() && mid_turn) {
+            if asr_changed {
+                self.turns.reset_state();
+            }
+            self.reset_turn(!asr_changed)?;
         }
         if let (Some(dialog), Some(config)) = (&self.dialog, config) {
             if let Action::Configure { detection, .. } = &config {
@@ -434,6 +469,7 @@ impl RealtimeSession {
         let deltas = match self.stream.push_pcm_16k(pcm) {
             Ok(d) => d,
             Err(e) => {
+                self.reset_turn(true)?;
                 return self.send_err(tx, ProtoError::server(e.to_string(), event_id.clone()));
             }
         };
@@ -572,7 +608,10 @@ impl RealtimeSession {
         };
         let tail = match self.stream.flush() {
             Ok(d) => d,
-            Err(e) => return self.send_err(tx, ProtoError::server(e.to_string(), event_id)),
+            Err(e) => {
+                self.reset_turn(true)?;
+                return self.send_err(tx, ProtoError::server(e.to_string(), event_id));
+            }
         };
         if !tail.text.is_empty() {
             self.turn_text.push_str(&tail.text);
@@ -613,6 +652,15 @@ impl RealtimeSession {
         if require_audio {
             self.turns.reset_state();
         }
+        let confirmed = self.started.take().is_none();
+        self.tentative = None;
+        if let Some(dialog) = &self.dialog
+            && !require_audio
+            && !confirmed
+        {
+            dialog.send(Action::Resume)?;
+            return Ok(());
+        }
         let (prev, item) = self.advance_item();
         let eid = self.next_event();
         self.send(tx, buffer_committed(&eid, prev.as_deref(), &item))?;
@@ -622,8 +670,6 @@ impl RealtimeSession {
             transcript_done(&eid, &item, &transcript, turn_speaker.as_deref(), &words),
         )?;
         metrics::transcribed(marks.map_or(self.arrived, |m| m.endpoint));
-        let confirmed = self.started.take().is_none();
-        self.tentative = None;
         if let Some(dialog) = &self.dialog {
             dialog.send(Action::Transcript {
                 text: transcript,

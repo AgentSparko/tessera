@@ -21,11 +21,13 @@ impl Detection {
             .unwrap_or(&session["turn_detection"]);
         let flag = |key: &str| {
             td.get(key)
+                .filter(|v| !v.is_null())
                 .map(|v| v.as_bool().ok_or("expected boolean turn detection flag"))
                 .transpose()
         };
         let min_words = td
             .get("min_interruption_words")
+            .filter(|v| !v.is_null())
             .map(|v| {
                 v.as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -36,7 +38,7 @@ impl Detection {
         Ok(Self {
             respond: flag("create_response")?,
             interrupt: flag("interrupt_response")?,
-            explicit_silence: td.get("silence_duration_ms").is_some(),
+            explicit_silence: td.get("silence_duration_ms").is_some_and(|v| !v.is_null()),
             min_words,
         })
     }
@@ -55,9 +57,13 @@ impl Output {
         let voice = out
             .get("voice")
             .or_else(|| v.get("voice"))
+            .filter(|v| !v.is_null())
             .map(|v| v.as_str().map(str::to_owned).ok_or("expected voice name"))
             .transpose()?;
-        let format = out.get("format").or_else(|| v.get("output_audio_format"));
+        let format = out
+            .get("format")
+            .or_else(|| v.get("output_audio_format"))
+            .filter(|v| !v.is_null());
         let rate = match format.map(parse_format_value).transpose()? {
             Some(AudioFormat::Pcm16 { sample_rate }) => Some(sample_rate),
             Some(_) => return Err("expected PCM16 output"),
@@ -66,6 +72,7 @@ impl Output {
         let audio = v
             .get("output_modalities")
             .or_else(|| v.get("modalities"))
+            .filter(|v| !v.is_null())
             .map(|v| {
                 let list = v.as_array().ok_or("expected output modalities")?;
                 if list.is_empty() || !list.iter().all(|v| v == "audio" || v == "text") {

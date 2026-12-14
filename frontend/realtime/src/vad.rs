@@ -238,6 +238,10 @@ impl TurnManager {
         self.vad
     }
 
+    pub fn in_speech(&self) -> bool {
+        self.in_speech
+    }
+
     pub fn set_vad(&mut self, vad: Option<ServerVad>) {
         self.vad = vad;
         if vad.is_none() {
