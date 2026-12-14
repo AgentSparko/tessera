@@ -114,11 +114,19 @@ fn revert_of(backend: &RemoteBackend, ask: &Value) -> Result<Value, String> {
         .as_object()
         .ok_or("the patch needs a `recipe` object")?;
     let now = backend.recipe()?;
+    let defaults = serde_json::to_value(tessera_engine::Recipe::default())
+        .map_err(|e| format!("default recipe: {e}"))?;
     let mut back = Map::new();
     for key in patch.keys() {
-        // A recipe leaves out its empty lists.
-        let old = now["recipe"].get(key).cloned();
-        back.insert(key.clone(), old.unwrap_or_else(|| json!([])));
+        let old = now["recipe"]
+            .get(key)
+            .cloned()
+            .or_else(|| match key.as_str() {
+                "shape" | "dtype" | "scoped" | "barred" => Some(json!([])),
+                _ => defaults.get(key).cloned(),
+            });
+        let value = old.ok_or_else(|| format!("cannot revert unknown recipe field `{key}`"))?;
+        back.insert(key.clone(), value);
     }
     Ok(json!({"recipe": back}))
 }
@@ -167,13 +175,18 @@ impl Speed {
             }
         }
         let seconds = num(m, "seconds").ok_or("measure has no `seconds`")?;
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return Err("measure `seconds` must be positive".into());
+        }
         out.decode = match secs > 0.0 {
             true => tokens / secs,
             false => num(m, "tokens").unwrap_or(0.0) / seconds,
         };
         if firsts > 0.0 {
             out.ttft_ms = first / firsts * 1000.0;
-            out.prefill = num(m, "prompt_tokens").unwrap_or(0.0) / (out.ttft_ms / 1000.0);
+            if out.ttft_ms > 0.0 {
+                out.prefill = num(m, "prompt_tokens").unwrap_or(0.0) / (out.ttft_ms / 1000.0);
+            }
         }
         for (key, row) in m["spent"].as_object().into_iter().flatten() {
             out.spent
@@ -278,7 +291,13 @@ impl Answer {
             for (tok, v) in step.as_object().ok_or_else(bad)? {
                 row.insert(tok.clone(), v.as_f64().ok_or_else(bad)?);
             }
+            if row.is_empty() {
+                return Err(bad());
+            }
             top.push(row);
+        }
+        if top.is_empty() {
+            return Err(bad());
         }
         let cached = reply["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64();
         Ok(Self {
@@ -291,7 +310,9 @@ impl Answer {
 
 /// Top-token KL of `a` against `b`, floored.
 pub(crate) fn top_kl(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f64 {
-    let floor = b.values().copied().fold(f64::INFINITY, f64::min);
+    let Some(floor) = b.values().copied().reduce(f64::min) else {
+        return 0.0;
+    };
     let mut kl = 0.0;
     for (tok, la) in a {
         let lb = b.get(tok).copied().unwrap_or(floor);
@@ -334,14 +355,30 @@ fn answers(
 /// Greedy top-k KL of `ask` against the live recipe.
 fn gate(backend: &RemoteBackend, url: &str, args: &Map<String, Value>) -> Result<Value, String> {
     let ask = args.get("ask").ok_or("`ask` is required")?;
-    let prompts: Vec<String> = serde_json::from_value(args["prompts"].clone())
+    let raw_prompts = args.get("prompts").ok_or("`prompts` is required")?;
+    let prompts: Vec<String> = serde_json::from_value(raw_prompts.clone())
         .map_err(|_| "`prompts` must be an array of strings")?;
-    let tokens = args["tokens"]
-        .as_u64()
-        .ok_or("`tokens` must be an integer")?;
-    let max_mean = args["max_mean_kl"]
-        .as_f64()
-        .ok_or("`max_mean_kl` must be a number")?;
+    if prompts.is_empty() {
+        return Err("`prompts` must be non-empty".into());
+    }
+    let tokens = args
+        .get("tokens")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .ok_or("`tokens` must be a positive integer")?;
+    let max_mean = args
+        .get("max_mean_kl")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or("`max_mean_kl` must be a non-negative number")?;
+    let max_kl = match args.get("max_kl") {
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or("`max_kl` must be a non-negative number")?,
+        ),
+        None => None,
+    };
     let base = answers(backend, &prompts, tokens)?;
     let cand = with_patch(backend, ask, || answers(backend, &prompts, tokens))?;
     let mut all = Vec::new();
@@ -355,14 +392,17 @@ fn gate(backend: &RemoteBackend, url: &str, args: &Map<String, Value>) -> Result
         );
         all.extend(kl);
     }
-    let mean = all.iter().sum::<f64>() / all.len().max(1) as f64;
+    if all.is_empty() {
+        return Err("no token steps to compare".into());
+    }
+    let mean = all.iter().sum::<f64>() / all.len() as f64;
     let peak = all.iter().copied().fold(0.0, f64::max);
     let cached: u64 = cand.iter().map(|b| b.cached).sum();
     let mut fails = Vec::new();
     if mean > max_mean {
         fails.push(format!("mean KL {mean:.5} > {max_mean}"));
     }
-    if let Some(max) = args.get("max_kl").and_then(Value::as_f64)
+    if let Some(max) = max_kl
         && peak > max
     {
         fails.push(format!("max KL {peak:.5} > {max}"));

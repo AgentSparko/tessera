@@ -621,10 +621,32 @@ fn mcp_tune_routes() {
     let gate = |max: f64| json!({"ask": patch, "prompts": ["p"], "tokens": 1, "max_mean_kl": max});
     assert_eq!(call("tune_quality_gate", gate(0.1))["pass"], true);
     assert_eq!(call("tune_quality_gate", gate(1e-6))["pass"], false);
+    let cmp = json!({"recipe": {"compute": "bf16", "favor": "fast_mm"}});
+    let _ = call(
+        "tune_measure",
+        json!({"measure": job, "target": "decode", "compare": cmp}),
+    );
+    let live = &call("tune_recipe", json!({}))["recipe"];
+    assert_eq!(
+        (&live["compute"], &live["favor"]),
+        (&json!("exact"), &json!(null))
+    );
     let params = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
     let unknown = ask(
         &mut servers,
         json!({"id": 2, "method": "tools/call", "params": params}),
     );
     assert_eq!(unknown["result"]["isError"], true);
+    let mut bad = |mut a: Value| {
+        a["url"] = json!(url);
+        let p = json!({"name": "tune_quality_gate", "arguments": a});
+        let q = json!({"id": 3, "method": "tools/call", "params": p});
+        assert_eq!(ask(&mut servers, q)["result"]["isError"], true);
+    };
+    bad(json!({"ask": patch}));
+    bad(json!({"ask": patch, "prompts": [], "tokens": 1, "max_mean_kl": 0.1}));
+    bad(json!({"ask": patch, "prompts": ["p"], "tokens": 0, "max_mean_kl": 0.1}));
+    bad(json!({"ask": patch, "prompts": ["p"], "tokens": 1, "max_mean_kl": -1.0}));
+    bad(json!({"ask": patch, "prompts": ["p"], "tokens": 1, "max_mean_kl": 0.1, "max_kl": "x"}));
+    assert!(super::live::Speed::of(&json!({"seconds": 0.0, "tokens": 1, "streams": []})).is_err());
 }
