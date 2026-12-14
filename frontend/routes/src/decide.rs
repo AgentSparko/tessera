@@ -352,6 +352,11 @@ struct Laid {
 
 /// The field for question `id`, checked.
 fn field(id: &str, q: &Value) -> Result<Field, Refusal> {
+    let id = id.trim();
+    if id.is_empty() || id.contains(['\n', '\r']) {
+        let message = format!("question id {id:?} must be non-empty with no newline");
+        return Err(invalid(message));
+    }
     let why = |what: &str| invalid(format!("question {id:?}: {what}"));
     let Value::Object(q) = q else {
         return Err(why("must be an object"));

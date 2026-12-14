@@ -44,8 +44,8 @@ fn small_routes() {
     let (_, models) = json(&slot, "/v1/models", None);
     let first = &models["data"][0];
     assert_eq!(
-        (&first["id"], &first["max_model_len"]),
-        (&json!("m"), &json!(16))
+        (&first["id"], &first["max_model_len"], &first["image"]),
+        (&json!("m"), &json!(16), &json!(true))
     );
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
     assert_eq!(

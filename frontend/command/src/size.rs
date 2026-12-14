@@ -84,6 +84,7 @@ impl Run<Option<Origin>> for Size {
 crate::task::register!(Size, crate::task::OnOrigin<true>, "", false);
 
 /// The device and memory of this machine, in bytes.
+#[derive(Default)]
 pub struct Specs {
     pub name: String,
     pub backend: String,
@@ -292,6 +293,18 @@ fn first_step(model: &Model) -> Value {
         };
         let req = tessera_tasks::api::DetectRequest::new(tessera_tasks::png::encode(&img));
         detect.detect(&req).map(|_| "detect")
+    } else if let Some(decide) = &model.decide {
+        let field = tessera_tasks::api::Field {
+            id: "ok".into(),
+            kind: tessera_tasks::api::FieldKind::Noul,
+            instructions: Some(json!("Is this ok?")),
+            criteria: None,
+        };
+        let rec = tessera_tasks::api::Record {
+            state: json!("Hello"),
+            fields: vec![field],
+        };
+        decide.decide(&rec).map(|_| "decide")
     } else {
         Ok("none")
     };

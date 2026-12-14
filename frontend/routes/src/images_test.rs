@@ -1,6 +1,21 @@
-use crate::mocks::{MockGenerator, json, loaded, refused};
+use crate::mocks::{MockGenerator, json, loaded, loaded_as, refused};
 use serde_json::json;
 use std::sync::Arc;
+use tessera_tasks::Error;
+use tessera_tasks::api::{GenerateImage, Image, Refused, Sizes};
+struct Refusing;
+impl GenerateImage for Refusing {
+    fn sizes(&self) -> Sizes {
+        Sizes {
+            step: 4,
+            largest: 4,
+            default: 4,
+        }
+    }
+    fn generate(&self, _: &str, _: usize, _: u32, _: usize) -> Result<Vec<Image>, Error> {
+        Err(Box::new(Refused("too long".into(), "prompt")))
+    }
+}
 #[test]
 fn pictures() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
@@ -22,6 +37,16 @@ fn pictures() {
         let body = json!({"prompt": "a", field: value});
         refused(&slot, "/v1/images/generations", body, field);
     }
+    let bad = loaded_as(&Arc::new(MockGenerator::default()), |m| {
+        m.image = Some(Arc::new(Refusing));
+        m.strict = false;
+    });
+    refused(
+        &bad,
+        "/v1/images/generations",
+        json!({"prompt": "x"}),
+        "prompt",
+    );
 }
 #[test]
 fn chat_image_url_parts() {

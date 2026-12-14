@@ -345,6 +345,15 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["detect_task"] = info.task.into();
         out["classes"] = info.classes.into();
     }
+    if m.image.is_some() {
+        out["image"] = true.into();
+    }
+    if m.video.is_some() {
+        out["video"] = true.into();
+    }
+    if m.decide.is_some() {
+        out["decide"] = true.into();
+    }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();
         out["bytes"] = seat.bytes.into();

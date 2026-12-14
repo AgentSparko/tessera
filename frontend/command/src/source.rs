@@ -140,6 +140,18 @@ pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
     }
 }
 
+/// Memory bytes for picking a `kindling:` recipe.
+pub(crate) fn kindling_bytes(spec: &str, specs: &crate::size::Specs) -> u64 {
+    let host = tessera_recipe::kindling::Spec::parse(spec)
+        .ok()
+        .and_then(|s| s.backend)
+        .is_some_and(|b| b == "host");
+    match host {
+        true => specs.host[1],
+        false => crate::size::room(specs),
+    }
+}
+
 /// The kindlingai/recipes recipe `spec` names for this machine.
 fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
@@ -147,7 +159,7 @@ fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
         backend: &specs.backend,
         arch: kindling_arch(&specs.backend, &specs.arch),
         version: release(),
-        bytes: crate::size::room(&specs),
+        bytes: kindling_bytes(spec, &specs),
     };
     Ok(tessera_recipe::kindling::open(spec, &machine, cache)?)
 }

@@ -81,10 +81,12 @@ fn views(given: &[String]) -> bool {
         return false;
     }
     if verb == "tune"
-        && args
-            .iter()
-            .take_while(|a| *a != "--")
-            .any(|a| a == "--json" || a == "--verbose")
+        && args.iter().take_while(|a| *a != "--").any(|a| {
+            matches!(
+                a.as_str(),
+                "--json" | "--verbose" | "--profile-only" | "--script"
+            ) || a.starts_with("--script=")
+        })
     {
         return false;
     }

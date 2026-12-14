@@ -78,9 +78,13 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
         }
         let size = side(r.size.as_deref(), paint.sizes())?;
         let seed = r.seed.unwrap_or_else(fresh);
-        let images = paint
-            .generate(&r.prompt, n, seed, size)
-            .map_err(|e| refuse(500, e.to_string(), None))?;
+        let images =
+            paint
+                .generate(&r.prompt, n, seed, size)
+                .map_err(|e| match e.downcast_ref::<tessera_tasks::api::Refused>() {
+                    Some(why) => bad(why.0.clone(), why.1),
+                    None => refuse(500, e.to_string(), None),
+                })?;
         let data: Vec<Value> = (images.iter())
             .map(|i| json!({"b64_json": base64(&png::encode(i))}))
             .collect();

@@ -134,4 +134,9 @@ fn joint_answers() {
         let (status, _) = json(&slot, "/v1/systemone", Some(bad));
         assert_eq!(status, 422, "{key}");
     }
+    for bad_id in ["", "   ", "a\nb"] {
+        let bad = json!({"model": "m", "state": "s", "questions": {bad_id: {"type": "noul"}}});
+        let (status, _) = json(&slot, "/v1/systemone", Some(bad));
+        assert_eq!(status, 422, "{bad_id:?}");
+    }
 }
