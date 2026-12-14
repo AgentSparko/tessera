@@ -26,6 +26,7 @@ pub enum Wait {
     Transcript,
     FirstAudio,
     ResponseDone,
+    TextDone,
 }
 
 /// The server's own breakdown of one response.
@@ -55,6 +56,7 @@ pub enum Event {
     Delta(String),
     Completed(String),
     Stopped,
+    ReplyText,
     /// Decoded bytes of one reply audio chunk.
     Audio(usize),
     Done {
@@ -108,6 +110,11 @@ pub(super) fn parse_event(v: &Value) -> Option<Event> {
             Some(Event::Completed(text("transcript")))
         }
         "input_audio_buffer.speech_stopped" => Some(Event::Stopped),
+        "response.output_text.delta" | "response.text.delta"
+            if v["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+        {
+            Some(Event::ReplyText)
+        }
         "response.output_audio.delta" | "response.audio.delta" => {
             let b64 = text("delta");
             let pad = b64.bytes().rev().take_while(|&b| b == b'=').count();
@@ -148,6 +155,8 @@ pub struct TurnReport {
     pub speech_stopped_ms: Option<f64>,
     /// Last voiced sample sent to the last `transcription.completed`.
     pub final_ms: Option<f64>,
+    /// Last voiced sample sent to first reply text.
+    pub first_text_ms: Option<f64>,
     /// Last voiced sample sent to first reply audio.
     pub first_audio_ms: Option<f64>,
     /// Last voiced sample sent to the last `response.done`.
@@ -203,6 +212,7 @@ fn turn_report(turn: usize, a: &Anchor, seen: &[&Seen], wait: Wait) -> TurnRepor
         text_complete_ms: None,
         speech_stopped_ms: None,
         final_ms: None,
+        first_text_ms: None,
         first_audio_ms: None,
         response_done_ms: None,
         response_status: None,
@@ -231,6 +241,9 @@ fn turn_report(turn: usize, a: &Anchor, seen: &[&Seen], wait: Wait) -> TurnRepor
                 finals.push(t.as_str());
             }
             Event::Stopped => r.speech_stopped_ms = after_last,
+            Event::ReplyText => {
+                r.first_text_ms.get_or_insert(s.at_ms - a.last_ms);
+            }
             Event::Audio(n) if *n > 0 => {
                 r.first_audio_ms.get_or_insert(s.at_ms - a.last_ms);
                 r.audio_bytes += n;
@@ -257,12 +270,13 @@ fn turn_report(turn: usize, a: &Anchor, seen: &[&Seen], wait: Wait) -> TurnRepor
     r.transcript = finals.join(" ");
     r.text_complete_ms = completes(&deltas, &r.transcript).map(|at| at - a.last_ms);
     let done = r.response_done_ms.is_some();
-    let no_audio = wait != Wait::Transcript && r.first_audio_ms.is_none();
+    let no_audio =
+        matches!(wait, Wait::FirstAudio | Wait::ResponseDone) && r.first_audio_ms.is_none();
     r.pending = r.final_ms.is_none()
         || match wait {
             Wait::Transcript => false,
             Wait::FirstAudio => no_audio && !done,
-            Wait::ResponseDone => !done,
+            Wait::ResponseDone | Wait::TextDone => !done,
         };
     r.error = if r.final_ms.is_none() {
         Some("no_final")
@@ -272,7 +286,9 @@ fn turn_report(turn: usize, a: &Anchor, seen: &[&Seen], wait: Wait) -> TurnRepor
         Some("bad_turn_latency")
     } else if no_audio {
         Some("no_first_audio")
-    } else if wait == Wait::ResponseDone && !done {
+    } else if wait == Wait::TextDone && r.first_text_ms.is_none() {
+        Some("no_first_text")
+    } else if matches!(wait, Wait::ResponseDone | Wait::TextDone) && !done {
         Some("no_response_done")
     } else {
         None

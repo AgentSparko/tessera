@@ -27,7 +27,7 @@ pub struct Config {
     pub lookahead: Vec<usize>,
     pub runs: usize,
     pub warmup: usize,
-    /// Conversation session. Times the first reply audio.
+    /// Times first reply audio or explicitly requested text.
     pub conversation: bool,
     /// Stop waiting at first reply audio, not `response.done`.
     pub first_audio_only: bool,
@@ -87,11 +87,21 @@ fn address(url: &str) -> Result<String, Failure> {
 
 impl Config {
     pub fn wait(&self) -> Wait {
-        match (self.conversation, self.first_audio_only) {
-            (false, _) => Wait::Transcript,
-            (true, true) => Wait::FirstAudio,
-            (true, false) => Wait::ResponseDone,
+        if !self.conversation {
+            return Wait::Transcript;
         }
+        if self.first_audio_only {
+            return Wait::FirstAudio;
+        }
+        if let Some(session) = &self.session
+            && let Some(modes) = session
+                .get("output_modalities")
+                .or_else(|| session.get("modalities"))
+            && matches!(modes.as_array().map(Vec::as_slice), Some([mode]) if mode == "text")
+        {
+            return Wait::TextDone;
+        }
+        Wait::ResponseDone
     }
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, Failure> {

@@ -119,6 +119,19 @@ fn scores_turns() {
         seen(4600.0, Event::Audio(960)),
         seen(4700.0, done("cancelled", None)),
     ];
+    let text = [
+        events[4].clone(),
+        seen(700.0, Event::ReplyText),
+        seen(810.0, Event::ReplyText),
+        events[6].clone(),
+    ];
+    assert!(score(&anchors, &text[..3], Wait::TextDone)[0].pending);
+    let reply = &score(&anchors, &text, Wait::TextDone)[0];
+    assert_eq!((reply.first_text_ms, reply.error), (Some(200.0), None));
+    assert_eq!(
+        score(&anchors, &events, Wait::TextDone)[0].error,
+        Some("no_first_text")
+    );
     let turns = score(&anchors, &events, Wait::ResponseDone);
     let first = &turns[0];
     assert_eq!(first.first_partial_ms, Some(200.0));
@@ -199,6 +212,8 @@ fn reply(behavior: Behavior, tx: &WsSender) {
     for event in events {
         let kind = event["type"].as_str().unwrap();
         if behavior == Behavior::NoAudio && kind == "response.output_audio.delta" {
+            tx.send_text(r#"{"type":"response.output_text.delta","delta":"Hi"}"#)
+                .unwrap();
             continue;
         }
         tx.send_text(&event.to_string()).unwrap();
@@ -333,6 +348,16 @@ fn reports_failures() {
     let turn = &report.profiles[0].runs[0].turns[0];
     assert_eq!(turn.error, Some("no_first_audio"));
     assert_eq!(report.profiles[0].failed_turns, 2);
+
+    let (addr, _) = serve(Behavior::NoAudio, 3840 + 640);
+    let mut cfg = config(addr);
+    cfg.session = Some(json!({"output_modalities":["text"]}));
+    let report = run_pcm(&cfg, clip()).unwrap();
+    assert!(!report.failed(), "{report:?}");
+    assert_eq!(
+        report.profiles[0].summary.first_text_ms.as_ref().unwrap().n,
+        2
+    );
 
     let (addr, _) = serve(Behavior::Cancelled, 3840 + 640);
     let report = run_pcm(
