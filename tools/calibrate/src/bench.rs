@@ -6,7 +6,7 @@ use tessera_engine::{Error, trellis};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{Graph, Mask};
 use tessera_lower::form::{BF16_FORM, Load};
-use tessera_lower::{Device, Pins, Settings, Tensor, View, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, Tensor, View, lower};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{attention, linear};
 
@@ -74,15 +74,17 @@ fn timed(
     g: &Graph,
     sizes: &[(DimName, u64)],
     pins: &Pins,
+    compute: Compute,
     settings: &Settings,
 ) -> Result<f64, Error> {
     let mut noise = Noise(7);
-    let plan = lower(g, 0, sizes, &Device::guess(settings).pinned(pins.clone()))?;
+    let plan_dev = |d: Device| d.with_compute(compute).pinned(pins.clone());
+    let plan = lower(g, 0, sizes, &plan_dev(Device::guess(settings)))?;
     let mut runner = opened(g, plan, &mut noise, settings)?;
     // Stored samples choose kernels, as a model run does.
     let device =
         Device::stored(runner.platform(), settings).unwrap_or_else(|_| Device::guess(settings));
-    let plan = lower(g, 0, sizes, &device.pinned(pins.clone()))?;
+    let plan = lower(g, 0, sizes, &plan_dev(device))?;
     runner.replan(&plan)?;
     let sizes = sizes.to_vec();
     let ports = g.entries[0].inputs.iter();
@@ -116,6 +118,7 @@ pub fn bench(settings: &Settings) -> Result<Vec<Mark>, Error> {
             &linear(&one, k, n),
             &[(Rows, m)],
             &Pins::default(),
+            Compute::Exact,
             settings,
         )?;
         let name = format!("gemm m={m} k={k} n={n}");
@@ -131,7 +134,7 @@ pub fn bench(settings: &Settings) -> Result<Vec<Mark>, Error> {
         let g = attention(&three, heads);
         for [queries, keys] in SPANS {
             let sizes = [(Seqs, 1), (Rows, queries), (Context, keys)];
-            let seconds = timed(&g, &sizes, &Pins::default(), settings)?;
+            let seconds = timed(&g, &sizes, &Pins::default(), Compute::Exact, settings)?;
             let [h, kv, width] = heads;
             let name = format!("attend h={h}/{kv}x{width} q={queries} k={keys}");
             let flops = 4.0 * (h * queries * keys * width) as f64;
@@ -161,7 +164,7 @@ fn dit(settings: &Settings) -> Result<Vec<Mark>, Error> {
         for book in books {
             let pins = bf16(Pins::default().pin("w", book));
             for m in DIT_ROWS {
-                let seconds = timed(&g, &[(Rows, m)], &pins, settings)?;
+                let seconds = timed(&g, &[(Rows, m)], &pins, Compute::Bf16, settings)?;
                 let name = format!("dit gemm m={m} k={k} n={n} {}", book.name());
                 let flops = 2.0 * (m * k * n) as f64;
                 marks.push(Mark {
@@ -176,7 +179,7 @@ fn dit(settings: &Settings) -> Result<Vec<Mark>, Error> {
     for [h, width] in DIT_HEADS {
         let g = dit_attention(h, width, Mask::Bidirectional);
         for n in DIT_SPANS {
-            let seconds = timed(&g, &[(Rows, n)], &pins, settings)?;
+            let seconds = timed(&g, &[(Rows, n)], &pins, Compute::Bf16, settings)?;
             let name = format!("dit attend h={h}x{width} n={n}");
             let flops = 4.0 * (h * n * n * width) as f64;
             marks.push(Mark {
@@ -222,7 +225,13 @@ pub fn sentinels(settings: &Settings) -> Result<Vec<f64>, Error> {
     let mut seconds = Vec::new();
     for [m, k, n] in SENTINELS {
         let g = linear(&one, k, n);
-        seconds.push(timed(&g, &[(Rows, m)], &Pins::default(), settings)?);
+        seconds.push(timed(
+            &g,
+            &[(Rows, m)],
+            &Pins::default(),
+            Compute::Exact,
+            settings,
+        )?);
     }
     Ok(seconds)
 }
