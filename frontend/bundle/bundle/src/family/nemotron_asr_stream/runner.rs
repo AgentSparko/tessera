@@ -1,24 +1,16 @@
 //! Multi-session streaming and offline runner for `Nemotron3_5AsrForRNNT`.
 
 use super::metrics::Clock;
-use super::offer::{AsrStreamOffer, dec_rules, enc_rules, joint_rules, sub_rules};
 use super::words::{AsrDelta, OfflineOutput, TimedWord, words_from_tokens};
+use super::worker::{ChunkReply, ChunkReq, Job, OfflineReq, WorkerState, serve};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::{Overrides, pull};
-use tessera_checkpoint::Offer;
-use tessera_engine::nemotron_asr_stream::decode::{
-    PromptDict, SubInputs, offline_mask, pack_offline, pack_stream, prompt_one_hot, rel_pos_embed,
-    rel_shift_ids, stable_prefix_len, stream_mask,
-};
+use tessera_bundle_core::Overrides;
+use tessera_engine::Settings;
+use tessera_engine::nemotron_asr_stream::Config;
+use tessera_engine::nemotron_asr_stream::decode::{PromptDict, pack_stream, stable_prefix_len};
 use tessera_engine::nemotron_asr_stream::mel::{MelExtractor, SILENCE_LOG_MEL, StreamMel};
-use tessera_engine::nemotron_asr_stream::{
-    Config, decoder_program, encoder_program, joint_program, subsampling_program,
-};
-use tessera_engine::progress::Progress;
-use tessera_engine::{Graph, Linear, Model, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 /// Typed error distinguishing bad caller config from runtime failures.
@@ -60,374 +52,6 @@ pub struct AsrSessionConfig {
     pub lookahead: Option<usize>,
 }
 
-/// One streaming chunk's intermediate outputs and updated states.
-struct ChunkReply {
-    enc_hidden: Vec<f32>,
-    enc_proj: Vec<f32>,
-    sub_c1: Vec<f32>,
-    sub_c2: Vec<f32>,
-    k_cache: Vec<f32>,
-    v_cache: Vec<f32>,
-    conv_cache: Vec<f32>,
-    dec_out: Vec<f32>,
-    h_state: Vec<f32>,
-    c_state: Vec<f32>,
-    tokens: Vec<u32>,
-    token_frames: Vec<usize>,
-    valid_frames: usize,
-}
-
-struct ChunkReq {
-    sub: SubInputs,
-    prompt_id: usize,
-    valid_cache: usize,
-    k_cache: Vec<f32>,
-    v_cache: Vec<f32>,
-    conv_cache: Vec<f32>,
-    dec_ready: bool,
-    dec_out: Vec<f32>,
-    h_state: Vec<f32>,
-    c_state: Vec<f32>,
-    clock: Clock,
-    reply: mpsc::Sender<Result<ChunkReply, String>>,
-}
-
-struct OfflineReq {
-    mel: Vec<f32>,
-    valid_mel: usize,
-    total_mel: usize,
-    prompt_id: usize,
-    lookahead: usize,
-    reply: mpsc::Sender<Result<OfflineOutput, String>>,
-}
-
-enum Job {
-    Chunk(Box<ChunkReq>),
-    Offline(Box<OfflineReq>),
-}
-
-fn open_graph(
-    graph: Graph,
-    offer: &dyn Offer,
-    layers: u64,
-    rules: &[Rule],
-    settings: &Settings,
-) -> Result<Model, String> {
-    let (weights, pins) = pull(&graph, offer, layers, &[rules]).map_err(|e| e.to_string())?;
-    let recipe = Recipe {
-        pins,
-        ..Recipe::default()
-    };
-    Model::open_loaded(graph, &recipe, settings, &weights, &Progress::default())
-        .map_err(|e| e.to_string())
-}
-
-fn sub_tensors(s: &SubInputs, ch: usize, f3: usize) -> Vec<Tensor> {
-    vec![
-        Tensor::f32(vec![s.p0_in, 1], s.x0.clone()),
-        Tensor::u32(vec![s.n1, 9], s.ids0.clone()),
-        Tensor::f32(vec![s.n1, 1], s.mask1.clone()),
-        Tensor::f32(vec![s.pad1_rows, ch], s.pad1.clone()),
-        Tensor::u32(vec![s.n2, 9], s.ids1.clone()),
-        Tensor::f32(vec![s.n2, 1], s.mask2.clone()),
-        Tensor::f32(vec![s.pad2_rows, ch], s.pad2.clone()),
-        Tensor::u32(vec![s.frames, f3, 9], s.ids2.clone()),
-        Tensor::f32(vec![s.frames, f3, 1], s.mask3.clone()),
-        Tensor::u32(vec![s.c1_ids.len()], s.c1_ids.clone()),
-        Tensor::u32(vec![s.c2_ids.len()], s.c2_ids.clone()),
-    ]
-}
-
-struct DecState {
-    out: Vec<f32>,
-    h: Vec<f32>,
-    c: Vec<f32>,
-}
-
-struct WorkerState {
-    sub: Model,
-    enc: Model,
-    dec: Model,
-    joint: Model,
-    embed: Vec<f32>,
-    cfg: Config,
-    rel_cache: Option<(usize, usize, Tensor, Tensor)>,
-}
-
-impl WorkerState {
-    fn open(
-        dir: &Path,
-        manifest: Option<&str>,
-        cfg: Config,
-        settings: &Settings,
-    ) -> Result<Self, String> {
-        let base = tessera_bundle_core::offer(dir, manifest).map_err(|e| e.to_string())?;
-        let embed = base
-            .floats("decoder.embedding.weight")
-            .map_err(|e| format!("decoder.embedding.weight: {e}"))?;
-        let offer = AsrStreamOffer::wrap(base.as_ref());
-        let sub = open_graph(
-            subsampling_program(&cfg.encoder),
-            &offer,
-            0,
-            &sub_rules(),
-            settings,
-        )?;
-        let enc = open_graph(
-            encoder_program::<Linear>(&cfg),
-            &offer,
-            cfg.encoder.layers,
-            &enc_rules(cfg.encoder.layers),
-            settings,
-        )?;
-        let dec = open_graph(
-            decoder_program(&cfg),
-            &offer,
-            cfg.decoder_layers,
-            &dec_rules(cfg.decoder_layers),
-            settings,
-        )?;
-        let joint = open_graph(joint_program(&cfg), &offer, 0, &joint_rules(), settings)?;
-        Ok(Self {
-            sub,
-            enc,
-            dec,
-            joint,
-            embed,
-            cfg,
-            rel_cache: None,
-        })
-    }
-
-    fn rel_tensors(&mut self, q_len: usize, k_len: usize) -> (Tensor, Tensor) {
-        if let Some((cq, ck, ref pos, ref ids)) = self.rel_cache
-            && cq == q_len
-            && ck == k_len
-        {
-            return (pos.clone(), ids.clone());
-        }
-        let h = self.cfg.encoder.hidden as usize;
-        let heads = self.cfg.encoder.heads as usize;
-        let pos = Tensor::f32(vec![q_len + k_len - 1, h], rel_pos_embed(q_len, k_len, h));
-        let ids = Tensor::u32(
-            vec![heads, q_len, k_len],
-            rel_shift_ids(heads, q_len, k_len),
-        );
-        self.rel_cache = Some((q_len, k_len, pos.clone(), ids.clone()));
-        (pos, ids)
-    }
-
-    fn step_decoder(&mut self, tok: u32, st: DecState) -> Result<DecState, String> {
-        let dh = self.cfg.decoder_hidden as usize;
-        let dl = self.cfg.decoder_layers as usize;
-        let off = (tok as usize) * dh;
-        let emb = self
-            .embed
-            .get(off..off + dh)
-            .ok_or_else(|| format!("token id {tok} out of vocab"))?
-            .to_vec();
-        let out = self
-            .dec
-            .run(&[
-                Tensor::f32(vec![1, dh], emb),
-                Tensor::f32(vec![dl, dh], st.h),
-                Tensor::f32(vec![dl, dh], st.c),
-            ])
-            .map_err(|e| e.to_string())?;
-        Ok(DecState {
-            out: out[0].floats().map_err(|e| e.to_string())?.to_vec(),
-            h: out[1].floats().map_err(|e| e.to_string())?.to_vec(),
-            c: out[2].floats().map_err(|e| e.to_string())?.to_vec(),
-        })
-    }
-
-    fn greedy_decode(
-        &mut self,
-        enc_proj: &[f32],
-        valid_frames: usize,
-        dec_ready: bool,
-        mut st: DecState,
-    ) -> Result<(Vec<u32>, Vec<usize>, DecState), String> {
-        let dh = self.cfg.decoder_hidden as usize;
-        let blank = self.cfg.blank_token_id;
-        let max_sym = self.cfg.max_symbols_per_step;
-        if !dec_ready {
-            st = self.step_decoder(blank, st)?;
-        }
-        let mut emitted = Vec::new();
-        let mut frames = Vec::new();
-        for t in 0..valid_frames {
-            let frame = &enc_proj[t * dh..(t + 1) * dh];
-            let mut syms = 0usize;
-            while syms < max_sym {
-                let jout = self
-                    .joint
-                    .run(&[
-                        Tensor::f32(vec![1, dh], frame.to_vec()),
-                        Tensor::f32(vec![1, dh], st.out.clone()),
-                    ])
-                    .map_err(|e| e.to_string())?;
-                let tok = jout[0].indices().map_err(|e| e.to_string())?[0] as u32;
-                if tok == blank {
-                    break;
-                }
-                emitted.push(tok);
-                frames.push(t);
-                st = self.step_decoder(tok, st)?;
-                syms += 1;
-            }
-        }
-        Ok((emitted, frames, st))
-    }
-
-    fn run_chunk(&mut self, req: ChunkReq) -> Result<ChunkReply, String> {
-        let e = &self.cfg.encoder;
-        let (ch, h, layers, heads, hd) = (
-            e.subsampling_channels as usize,
-            e.hidden as usize,
-            e.layers as usize,
-            e.heads as usize,
-            e.head_dim() as usize,
-        );
-        let [_, _, f3] = e.sub_freq_dims().map(|v| v as usize);
-        let cache_cap = e.cache_cap();
-        let conv_pad = (e.conv_kernel - 1) as usize;
-
-        let sout = self
-            .sub
-            .run(&sub_tensors(&req.sub, ch, f3))
-            .map_err(|err| err.to_string())?;
-        let embeds = sout[0].floats().map_err(|e| e.to_string())?.to_vec();
-        let sub_c1 = sout[1].floats().map_err(|e| e.to_string())?.to_vec();
-        let sub_c2 = sout[2].floats().map_err(|e| e.to_string())?.to_vec();
-
-        let q_len = req.sub.frames;
-        let k_len = cache_cap + q_len;
-        let (pos_t, ids_t) = self.rel_tensors(q_len, k_len);
-        let oh = prompt_one_hot(req.prompt_id, self.cfg.num_prompts as usize);
-        let eout = self
-            .enc
-            .run(&[
-                Tensor::f32(vec![q_len, h], embeds),
-                pos_t,
-                ids_t,
-                Tensor::f32(
-                    vec![1, q_len, k_len],
-                    stream_mask(q_len, cache_cap, req.valid_cache),
-                ),
-                Tensor::f32(vec![q_len, 1], vec![1.0; q_len]),
-                Tensor::f32(vec![1, self.cfg.num_prompts as usize], oh),
-                Tensor::f32(vec![layers, heads, hd, cache_cap], req.k_cache),
-                Tensor::f32(vec![layers, heads, hd, cache_cap], req.v_cache),
-                Tensor::f32(vec![layers, conv_pad, h], req.conv_cache),
-            ])
-            .map_err(|err| err.to_string())?;
-        let enc_hidden = eout[0].floats().map_err(|e| e.to_string())?.to_vec();
-        let enc_proj = eout[1].floats().map_err(|e| e.to_string())?.to_vec();
-        let k_cache = eout[2].floats().map_err(|e| e.to_string())?.to_vec();
-        let v_cache = eout[3].floats().map_err(|e| e.to_string())?.to_vec();
-        let conv_cache = eout[4].floats().map_err(|e| e.to_string())?.to_vec();
-
-        let (tokens, token_frames, st) = self.greedy_decode(
-            &enc_proj,
-            req.sub.valid_frames,
-            req.dec_ready,
-            DecState {
-                out: req.dec_out,
-                h: req.h_state,
-                c: req.c_state,
-            },
-        )?;
-        Ok(ChunkReply {
-            enc_hidden,
-            enc_proj,
-            sub_c1,
-            sub_c2,
-            k_cache,
-            v_cache,
-            conv_cache,
-            dec_out: st.out,
-            h_state: st.h,
-            c_state: st.c,
-            tokens,
-            token_frames,
-            valid_frames: req.sub.valid_frames,
-        })
-    }
-
-    fn run_offline(&mut self, req: OfflineReq) -> Result<OfflineOutput, String> {
-        let e = &self.cfg.encoder;
-        let (ch, h, layers, heads, hd) = (
-            e.subsampling_channels as usize,
-            e.hidden as usize,
-            e.layers as usize,
-            e.heads as usize,
-            e.head_dim() as usize,
-        );
-        let [_, _, f3] = e.sub_freq_dims().map(|v| v as usize);
-        let cache_cap = e.cache_cap();
-        let conv_pad = (e.conv_kernel - 1) as usize;
-        let sub_in = pack_offline(e, &req.mel, req.total_mel, req.valid_mel);
-        let frames = sub_in.frames;
-        let valid_frames = sub_in.valid_frames;
-
-        let sout = self
-            .sub
-            .run(&sub_tensors(&sub_in, ch, f3))
-            .map_err(|err| err.to_string())?;
-        let embeds = sout[0].floats().map_err(|e| e.to_string())?.to_vec();
-
-        let k_len = 1 + frames;
-        let (pos_t, ids_t) = self.rel_tensors(frames, k_len);
-        let mut conv_mask = vec![0.0f32; frames];
-        conv_mask[..valid_frames.min(frames)].fill(1.0);
-        let oh = prompt_one_hot(req.prompt_id, self.cfg.num_prompts as usize);
-        let eout = self
-            .enc
-            .run(&[
-                Tensor::f32(vec![frames, h], embeds),
-                pos_t,
-                ids_t,
-                Tensor::f32(
-                    vec![1, frames, k_len],
-                    offline_mask(frames, valid_frames, cache_cap, req.lookahead),
-                ),
-                Tensor::f32(vec![frames, 1], conv_mask),
-                Tensor::f32(vec![1, self.cfg.num_prompts as usize], oh),
-                Tensor::f32(vec![layers, heads, hd, 1], vec![0.0; layers * heads * hd]),
-                Tensor::f32(vec![layers, heads, hd, 1], vec![0.0; layers * heads * hd]),
-                Tensor::f32(vec![layers, conv_pad, h], vec![0.0; layers * conv_pad * h]),
-            ])
-            .map_err(|err| err.to_string())?;
-        let enc_hidden = eout[0].floats().map_err(|e| e.to_string())?.to_vec();
-        let enc_proj = eout[1].floats().map_err(|e| e.to_string())?.to_vec();
-
-        let dl = self.cfg.decoder_layers as usize;
-        let dh = self.cfg.decoder_hidden as usize;
-        let (token_ids, token_frames, _) = self.greedy_decode(
-            &enc_proj,
-            valid_frames,
-            false,
-            DecState {
-                out: vec![0.0; dh],
-                h: vec![0.0; dl * dh],
-                c: vec![0.0; dl * dh],
-            },
-        )?;
-        Ok(OfflineOutput {
-            mel: req.mel,
-            mel_frames: req.total_mel,
-            enc_hidden,
-            enc_proj,
-            enc_frames: frames,
-            token_ids,
-            token_frames,
-            words: Vec::new(),
-            text: String::new(),
-        })
-    }
-}
-
 /// Multi-session runner for `nvidia/nemotron-3.5-asr-streaming-0.6b`.
 pub struct NemotronAsrStreamRunner {
     jobs: Arc<Mutex<mpsc::Sender<Job>>>,
@@ -444,7 +68,7 @@ impl NemotronAsrStreamRunner {
         Self::open_with(dir, None, &Overrides::default(), settings, 1024)
     }
 
-    /// Loads with explicit manifest, config overrides, and offline frame bound.
+    /// Loads with one stream per launch.
     pub fn open_with(
         dir: &Path,
         manifest: Option<&str>,
@@ -452,9 +76,22 @@ impl NemotronAsrStreamRunner {
         settings: &Settings,
         max_frames: u64,
     ) -> Result<Self, AsrStreamError> {
-        let cfg: Config = overrides
+        Self::open_batched(dir, manifest, overrides, settings, max_frames, 1)
+    }
+
+    /// Loads with up to `max_batch` streams per launch.
+    pub fn open_batched(
+        dir: &Path,
+        manifest: Option<&str>,
+        overrides: &Overrides,
+        settings: &Settings,
+        max_frames: u64,
+        max_batch: u64,
+    ) -> Result<Self, AsrStreamError> {
+        let mut cfg: Config = overrides
             .config(dir, |k| Config::read(k, max_frames))
             .map_err(|e| AsrStreamError::Runtime(e.to_string()))?;
+        cfg.max_batch = max_batch.max(1);
         let proc_path = dir.join("processor_config.json");
         let proc_text = proc_path
             .is_file()
@@ -476,7 +113,7 @@ impl NemotronAsrStreamRunner {
         std::thread::Builder::new()
             .name("tessera-asr-stream".into())
             .spawn(move || {
-                let mut state = match scopes.run(|| {
+                let state = match scopes.run(|| {
                     WorkerState::open(
                         &dir_owned,
                         manifest_owned.as_deref(),
@@ -485,13 +122,7 @@ impl NemotronAsrStreamRunner {
                     )
                 }) {
                     Ok(s) => {
-                        let devs = [
-                            s.sub.device(),
-                            s.enc.device(),
-                            s.dec.device(),
-                            s.joint.device(),
-                        ];
-                        let _ = ready_tx.send(Ok(devs));
+                        let _ = ready_tx.send(Ok(s.devices()));
                         s
                     }
                     Err(e) => {
@@ -499,21 +130,7 @@ impl NemotronAsrStreamRunner {
                         return;
                     }
                 };
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        Job::Chunk(req) => {
-                            let reply = req.reply.clone();
-                            let clock = req.clock;
-                            let res = clock.run(|| state.run_chunk(*req));
-                            let _ = reply.send(res);
-                        }
-                        Job::Offline(req) => {
-                            let reply = req.reply.clone();
-                            let res = state.run_offline(*req);
-                            let _ = reply.send(res);
-                        }
-                    }
-                }
+                serve(state, rx);
             })
             .map_err(|e| AsrStreamError::Runtime(format!("spawn asr worker: {e}")))?;
 
@@ -676,6 +293,13 @@ impl NemotronAsrStreamRunner {
             lookahead,
         ))
     }
+}
+
+/// A chunk awaiting its worker reply.
+pub(super) struct Inflight {
+    rx: mpsc::Receiver<Result<ChunkReply, String>>,
+    next_mel_cache: Vec<f32>,
+    q_len: usize,
 }
 
 /// Independent per-session cache-aware streaming ASR state.
@@ -857,11 +481,8 @@ impl NemotronAsrSession {
         }
     }
 
-    fn run_mel_chunk(
-        &mut self,
-        mels: &[f32],
-        t_mel: usize,
-    ) -> Result<(Vec<u32>, Vec<usize>), AsrStreamError> {
+    /// Packs a mel chunk, taking this session's caches.
+    pub(super) fn begin_chunk(&mut self, mels: &[f32], t_mel: usize) -> (ChunkReq, Inflight) {
         let e = &self.cfg.encoder;
         let sub = pack_stream(
             e,
@@ -889,15 +510,29 @@ impl NemotronAsrSession {
             clock: Clock::new(e.step_chunk_mels(self.lookahead)),
             reply,
         };
-        self.jobs
-            .lock()
-            .map_err(|_| AsrStreamError::Runtime("asr worker poisoned".into()))?
-            .send(Job::Chunk(Box::new(req)))
-            .map_err(|_| AsrStreamError::Runtime("asr worker stopped".into()))?;
+        let inflight = Inflight {
+            rx,
+            next_mel_cache,
+            q_len,
+        };
+        (req, inflight)
+    }
+
+    /// Applies the worker's reply to this session.
+    pub(super) fn finish_chunk(
+        &mut self,
+        inflight: Inflight,
+    ) -> Result<(Vec<u32>, Vec<usize>), AsrStreamError> {
+        let Inflight {
+            rx,
+            next_mel_cache,
+            q_len,
+        } = inflight;
         let out = rx
             .recv()
             .map_err(|_| AsrStreamError::Runtime("asr worker dropped reply".into()))?
             .map_err(AsrStreamError::Runtime)?;
+        let cache_cap = self.cfg.encoder.cache_cap();
 
         let frame_base = self.total_enc_frames;
         let abs_frames: Vec<usize> = out.token_frames.iter().map(|&f| frame_base + f).collect();
@@ -909,7 +544,7 @@ impl NemotronAsrSession {
         self.k_cache = out.k_cache;
         self.v_cache = out.v_cache;
         self.conv_cache = out.conv_cache;
-        self.valid_cache = (self.valid_cache + q_len).min(e.cache_cap());
+        self.valid_cache = (self.valid_cache + q_len).min(cache_cap);
         self.dec_ready = true;
         self.dec_out = out.dec_out;
         self.h_state = out.h_state;
@@ -919,6 +554,20 @@ impl NemotronAsrSession {
         self.tokens.extend_from_slice(&out.tokens);
         self.token_frames.extend_from_slice(&abs_frames);
         Ok((out.tokens, abs_frames))
+    }
+
+    fn run_mel_chunk(
+        &mut self,
+        mels: &[f32],
+        t_mel: usize,
+    ) -> Result<(Vec<u32>, Vec<usize>), AsrStreamError> {
+        let (req, inflight) = self.begin_chunk(mels, t_mel);
+        self.jobs
+            .lock()
+            .map_err(|_| AsrStreamError::Runtime("asr worker poisoned".into()))?
+            .send(Job::Chunk(Box::new(req)))
+            .map_err(|_| AsrStreamError::Runtime("asr worker stopped".into()))?;
+        self.finish_chunk(inflight)
     }
 
     fn take_text_delta(&mut self, flush_all: bool) -> String {
@@ -939,7 +588,7 @@ impl NemotronAsrSession {
         delta
     }
 
-    fn pop_mel_chunk(&mut self, pad_tail: bool) -> Option<(Vec<f32>, usize)> {
+    pub(super) fn pop_mel_chunk(&mut self, pad_tail: bool) -> Option<(Vec<f32>, usize)> {
         if self.mel_queue.is_empty() {
             return None;
         }
@@ -958,10 +607,15 @@ impl NemotronAsrSession {
         Some((chunk, need))
     }
 
-    /// Feeds 16 kHz mono PCM and returns incremental deltas.
-    pub fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<AsrDelta>, AsrStreamError> {
+    /// Turns PCM into queued mel frames without running any chunk.
+    pub(super) fn buffer_pcm(&mut self, pcm_16k: &[f32]) {
         let new_mels = self.stream_mel.push(&self.mel_ext, pcm_16k);
         self.mel_queue.extend_from_slice(&new_mels);
+    }
+
+    /// Feeds 16 kHz mono PCM and returns incremental deltas.
+    pub fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<AsrDelta>, AsrStreamError> {
+        self.buffer_pcm(pcm_16k);
         let mut deltas = Vec::new();
         while let Some((chunk, t_mel)) = self.pop_mel_chunk(false) {
             let (token_ids, token_frames) = self.run_mel_chunk(&chunk, t_mel)?;

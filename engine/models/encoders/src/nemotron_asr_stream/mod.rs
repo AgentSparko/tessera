@@ -5,7 +5,7 @@ pub mod graphs;
 pub mod mel;
 
 pub use graphs::{
-    CACHE_LEN, FRAMES, N1, N2, P0_IN, PAD1, PAD2, POS_LEN, decoder_program, encoder_program,
+    BATCH, CACHE_LEN, FRAMES, N1, N2, P0_IN, PAD1, PAD2, POS_LEN, decoder_program, encoder_program,
     joint_program, subsampling_program,
 };
 
@@ -175,6 +175,8 @@ pub struct Config {
     pub default_prompt_id: usize,
     pub prompt_intermediate: u64,
     pub max_symbols_per_step: usize,
+    /// Stream limit per encoder, decoder, or joint launch.
+    pub max_batch: u64,
 }
 
 impl Config {
@@ -193,6 +195,7 @@ impl Config {
             default_prompt_id: k.read_or(&top, "default_prompt_id", 101u64) as usize,
             prompt_intermediate: k.read_or(&top, "prompt_intermediate_size", 2048),
             max_symbols_per_step: k.read_or(&top, "max_symbols_per_step", 10u64) as usize,
+            max_batch: 1,
         }
     }
 
@@ -208,6 +211,7 @@ impl Config {
             default_prompt_id: 101,
             prompt_intermediate: 2048,
             max_symbols_per_step: 10,
+            max_batch: 1,
         }
     }
 
@@ -235,6 +239,7 @@ impl Config {
             default_prompt_id: 0,
             prompt_intermediate: 24,
             max_symbols_per_step: 5,
+            max_batch: 1,
         }
     }
 
@@ -246,6 +251,7 @@ impl Config {
         let max_cache = e.sliding_window.saturating_sub(1).max(1);
         let max_pos = 2 * (e.max_frames + max_cache);
         vec![
+            Dim::bounded(BATCH, self.max_batch),
             Dim::bounded(FRAMES, e.max_frames),
             Dim::bounded(CACHE_LEN, max_cache),
             Dim::bounded(POS_LEN, max_pos),
@@ -267,6 +273,7 @@ impl Config {
     /// Dimensions declared by `decoder_program`.
     pub fn decoder_dims(&self) -> Vec<Dim> {
         vec![
+            Dim::bounded(BATCH, self.max_batch),
             Dim::fixed(DEC_HID, self.decoder_hidden),
             Dim::fixed(DEC_GATES, 4 * self.decoder_hidden),
             Dim::fixed(DEC_LAYERS, self.decoder_layers),
@@ -276,6 +283,7 @@ impl Config {
     /// Dimensions declared by `joint_program`.
     pub fn joint_dims(&self) -> Vec<Dim> {
         vec![
+            Dim::bounded(BATCH, self.max_batch),
             Dim::fixed(DEC_HID, self.decoder_hidden),
             Dim::fixed(RNNT_VOCAB, self.vocab_size),
         ]

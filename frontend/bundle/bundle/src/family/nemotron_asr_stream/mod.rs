@@ -6,6 +6,7 @@ mod runner;
 #[cfg(test)]
 mod runner_test;
 mod words;
+mod worker;
 
 pub use runner::{
     AsrRunnerInfo, AsrSessionConfig, AsrStreamError, NemotronAsrSession, NemotronAsrStreamRunner,

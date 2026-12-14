@@ -8,7 +8,9 @@ use tessera_trace::{
     Vector, Weights, declare,
 };
 
-/// Encoder frames in one launch.
+/// Independent streams sharing one launch.
+pub const BATCH: DimName = DimName::named("Batch");
+/// Encoder frames per stream in one launch.
 pub const FRAMES: DimName = DimName::named("Frames");
 /// Cached KV frames per layer (`1` offline, `sliding_window - 1` streaming).
 pub const CACHE_LEN: DimName = DimName::named("CacheLen");
@@ -47,6 +49,14 @@ fn cat_rows(a: &Tensor, b: &Tensor, r1: DimExpr, r2: DimExpr, width: DimExpr) ->
     let flat_a = a.reshape(vec![1u64.into(), r1.clone() * width.clone()]);
     let flat_b = b.reshape(vec![1u64.into(), r2.clone() * width.clone()]);
     flat_a.concat(&flat_b).reshape(vec![r1 + r2, width])
+}
+
+/// Concatenates two `[batch, rows, w]` tensors along rows.
+fn cat_seqs(a: &Tensor, b: &Tensor, batch: DimExpr, r: [DimExpr; 2], width: DimExpr) -> Tensor {
+    let [r1, r2] = r;
+    let flat_a = a.reshape(vec![batch.clone(), r1.clone() * width.clone()]);
+    let flat_b = b.reshape(vec![batch.clone(), r2.clone() * width.clone()]);
+    flat_a.concat(&flat_b).reshape(vec![batch, r1 + r2, width])
 }
 
 /// Stacks equal-shaped tensors along axis 0 via binary tree.
@@ -283,13 +293,15 @@ fn ffn_half<D: Dense>(x: &Tensor, ln: &Norm, ln_b: &Vector, l1: &D, l2: &D, eps:
     x.add(&out.scale(0.5))
 }
 
-/// Unified offline and cache-aware FastConformer encoder graph.
+/// Offline and cache-aware FastConformer encoder over `BATCH` streams.
 pub fn encoder_program<D: Dense>(c: &Config) -> Graph {
     let m = Model::new(c.encoder_dims());
     let w: EncoderStack<D> = declare(&m);
     let enc = &c.encoder;
-    let k_len: DimExpr = DimExpr::from(CACHE_LEN) + DimExpr::from(FRAMES);
-    let conv_tot: DimExpr = DimExpr::from(CONV_PAD) + DimExpr::from(FRAMES);
+    let d = |n: DimName| DimExpr::from(n);
+    let k_len = d(CACHE_LEN) + d(FRAMES);
+    let rows = d(BATCH) * d(FRAMES);
+    let seq_heads = d(BATCH) * d(Heads);
     let [
         embeds,
         pos_emb,
@@ -303,42 +315,59 @@ pub fn encoder_program<D: Dense>(c: &Config) -> Graph {
     ] = m.entry(
         EntryKind::Forward,
         [
-            port(Role::Tokens, [FRAMES, Hidden], DType::F32),
+            port(Role::Tokens, [BATCH, FRAMES, Hidden], DType::F32),
             port(Role::Visual, [POS_LEN, Hidden], DType::F32),
             port(
                 Role::Positions,
-                vec![Heads.into(), FRAMES.into(), k_len.clone()],
+                vec![d(Heads), d(BATCH), d(FRAMES), k_len.clone()],
                 DType::U32,
             ),
             port(
                 Role::Allowed,
-                vec![1u64.into(), FRAMES.into(), k_len],
-                DType::F32,
-            ),
-            port(Role::Allowed, vec![FRAMES.into(), 1u64.into()], DType::F32),
-            port(Role::Visual, vec![1u64.into(), PROMPTS.into()], DType::F32),
-            port(
-                Role::Visual,
-                [Layers, Heads, HeadDim, CACHE_LEN],
+                vec![d(BATCH), 1u64.into(), d(FRAMES), k_len.clone()],
                 DType::F32,
             ),
             port(
-                Role::Visual,
-                [Layers, Heads, HeadDim, CACHE_LEN],
+                Role::Allowed,
+                vec![d(BATCH), d(FRAMES), 1u64.into()],
                 DType::F32,
             ),
-            port(Role::Visual, [Layers, CONV_PAD, Hidden], DType::F32),
+            port(
+                Role::Visual,
+                vec![d(BATCH), 1u64.into(), d(PROMPTS)],
+                DType::F32,
+            ),
+            port(
+                Role::Visual,
+                [Layers, BATCH, Heads, HeadDim, CACHE_LEN],
+                DType::F32,
+            ),
+            port(
+                Role::Visual,
+                [Layers, BATCH, Heads, HeadDim, CACHE_LEN],
+                DType::F32,
+            ),
+            port(Role::Visual, [Layers, BATCH, CONV_PAD, Hidden], DType::F32),
         ],
     );
 
+    let embeds = embeds.reshape(vec![rows.clone(), d(Hidden)]);
     let mut x = if enc.scale_input {
         embeds.scale((enc.hidden as f32).sqrt())
     } else {
         embeds
     };
     let scale = (enc.head_dim() as f32).sqrt().recip();
-    let mask_h = attn_mask.expand(0, Heads);
-    let conv_m = conv_mask.expand(1, Hidden);
+    // Attention rows of all streams share one relative-position table.
+    let rel_ids = rel_ids.reshape(vec![d(Heads), rows.clone(), k_len.clone()]);
+    let mask_h =
+        attn_mask
+            .expand(1, Heads)
+            .reshape(vec![seq_heads.clone(), d(FRAMES), k_len.clone()]);
+    let conv_m = conv_mask
+        .reshape(vec![rows.clone(), 1u64.into()])
+        .expand(1, Hidden);
+    let split = |t: &Tensor| t.reshape(vec![d(BATCH), d(FRAMES), d(Heads), d(HeadDim)]);
     let mut k_nexts = Vec::with_capacity(w.layers.len());
     let mut v_nexts = Vec::with_capacity(w.layers.len());
     let mut c_nexts = Vec::with_capacity(w.layers.len());
@@ -357,32 +386,27 @@ pub fn encoder_program<D: Dense>(c: &Config) -> Graph {
         // Relative-position sliding-window self-attention.
         let ha = layer_norm(&x, &b.norm_attn, &b.norm_attn_bias, enc.eps);
         let q_raw = b.q_proj.apply(&ha);
-        let q_u = q_raw
-            .add_vector(&b.bias_u)
-            .reshape([FRAMES, Heads, HeadDim])
-            .permute(&[1, 0, 2]);
+        let q_u = split(&q_raw.add_vector(&b.bias_u))
+            .permute(&[0, 2, 1, 3])
+            .reshape(vec![seq_heads.clone(), d(FRAMES), d(HeadDim)]);
         let q_v = q_raw
             .add_vector(&b.bias_v)
-            .reshape([FRAMES, Heads, HeadDim])
+            .reshape(vec![rows.clone(), d(Heads), d(HeadDim)])
             .permute(&[1, 0, 2]);
-        let k_new_t = b
-            .k_proj
-            .apply(&ha)
-            .reshape([FRAMES, Heads, HeadDim])
-            .permute(&[1, 2, 0]);
-        let v_new_t = b
-            .v_proj
-            .apply(&ha)
-            .reshape([FRAMES, Heads, HeadDim])
-            .permute(&[1, 2, 0]);
-        let k_old = k_cache
-            .slice(0, li, 1u64)
-            .reshape([Heads, HeadDim, CACHE_LEN]);
-        let v_old = v_cache
-            .slice(0, li, 1u64)
-            .reshape([Heads, HeadDim, CACHE_LEN]);
-        let k_full_t = k_old.concat(&k_new_t);
-        let v_full_t = v_old.concat(&v_new_t);
+        let by_stream_t = |t: Tensor| {
+            split(&t)
+                .permute(&[0, 2, 3, 1])
+                .reshape(vec![seq_heads.clone(), d(HeadDim), d(FRAMES)])
+        };
+        let k_new_t = by_stream_t(b.k_proj.apply(&ha));
+        let v_new_t = by_stream_t(b.v_proj.apply(&ha));
+        let old = |cache: &Tensor| {
+            cache
+                .slice(0, li, 1u64)
+                .reshape(vec![seq_heads.clone(), d(HeadDim), d(CACHE_LEN)])
+        };
+        let k_full_t = old(&k_cache).concat(&k_new_t);
+        let v_full_t = old(&v_cache).concat(&v_new_t);
         k_nexts.push(k_full_t.slice(2, FRAMES, CACHE_LEN));
         v_nexts.push(v_full_t.slice(2, FRAMES, CACHE_LEN));
 
@@ -393,13 +417,19 @@ pub fn encoder_program<D: Dense>(c: &Config) -> Graph {
             .reshape([POS_LEN, Heads, HeadDim])
             .permute(&[1, 0, 2]);
         let ac = q_u.matmul_rows(&k_full);
-        let bd = q_v.matmul_rows(&rel_k).take(&rel_ids);
+        let bd = q_v
+            .matmul_rows(&rel_k)
+            .take(&rel_ids)
+            .reshape(vec![d(Heads), d(BATCH), d(FRAMES), k_len.clone()])
+            .permute(&[1, 0, 2, 3])
+            .reshape(vec![seq_heads.clone(), d(FRAMES), k_len.clone()]);
         let scores = ac.add(&bd).scale(scale).add(&mask_h);
         let attn = scores
             .softmax()
             .matmul_rows(&v_full_t)
-            .permute(&[1, 0, 2])
-            .reshape([FRAMES, Hidden]);
+            .reshape(vec![d(BATCH), d(Heads), d(FRAMES), d(HeadDim)])
+            .permute(&[0, 2, 1, 3])
+            .reshape(vec![rows.clone(), d(Hidden)]);
         x = x.add(&b.o_proj.apply(&attn));
 
         // Causal depthwise Conformer convolution module.
@@ -408,15 +438,17 @@ pub fn encoder_program<D: Dense>(c: &Config) -> Graph {
         let glu = pw1
             .slice(1, 0u64, Hidden)
             .mul(&pw1.slice(1, Hidden, Hidden).act(Act::Sigmoid))
-            .mul(&conv_m);
-        let c_old = conv_cache.slice(0, li, 1u64).reshape([CONV_PAD, Hidden]);
-        let c_full = cat_rows(&c_old, &glu, CONV_PAD.into(), FRAMES.into(), Hidden.into());
-        c_nexts.push(c_full.slice(0, FRAMES, CONV_PAD));
+            .mul(&conv_m)
+            .reshape(vec![d(BATCH), d(FRAMES), d(Hidden)]);
+        let c_old = conv_cache
+            .slice(0, li, 1u64)
+            .reshape(vec![d(BATCH), d(CONV_PAD), d(Hidden)]);
+        let c_full = cat_seqs(&c_old, &glu, d(BATCH), [d(CONV_PAD), d(FRAMES)], d(Hidden));
+        c_nexts.push(c_full.slice(1, FRAMES, CONV_PAD));
         let dw = c_full
-            .reshape(vec![1u64.into(), conv_tot.clone(), Hidden.into()])
             .conv(&b.dw_conv)
-            .reshape(vec![conv_tot.clone(), Hidden.into()])
-            .slice(0, CONV_PAD, FRAMES);
+            .slice(1, CONV_PAD, FRAMES)
+            .reshape(vec![rows.clone(), d(Hidden)]);
         let dw = layer_norm(&dw, &b.conv_norm, &b.conv_norm_bias, enc.eps).act(Act::Silu);
         x = x.add(&b.pw2.apply(&dw));
 
@@ -432,25 +464,22 @@ pub fn encoder_program<D: Dense>(c: &Config) -> Graph {
     }
 
     // Language-ID prompt conditioning and encoder projection.
-    let oh = prompt_oh.expand(0, FRAMES);
+    let oh = prompt_oh
+        .expand(1, FRAMES)
+        .reshape(vec![rows.clone(), d(PROMPTS)]);
     let fused = affine(&x.concat(&oh), &w.prompt_l1, &w.prompt_l1_bias).act(Act::Relu);
     let fused = affine(&fused, &w.prompt_l2, &w.prompt_l2_bias);
     let proj = affine(&fused, &w.enc_proj, &w.enc_proj_bias);
 
-    let kv_elems = DimExpr::from(Heads) * DimExpr::from(HeadDim) * DimExpr::from(CACHE_LEN);
-    let kv_shape = vec![
-        Layers.into(),
-        Heads.into(),
-        HeadDim.into(),
-        CACHE_LEN.into(),
-    ];
+    let kv_elems = seq_heads * d(HeadDim) * d(CACHE_LEN);
+    let kv_shape = vec![d(Layers), d(BATCH), d(Heads), d(HeadDim), d(CACHE_LEN)];
     let k_out = stack_axis0(k_nexts, kv_elems.clone(), kv_shape.clone());
     let v_out = stack_axis0(v_nexts, kv_elems, kv_shape);
-    let c_elems = DimExpr::from(CONV_PAD) * DimExpr::from(Hidden);
+    let c_elems = d(BATCH) * d(CONV_PAD) * d(Hidden);
     let c_out = stack_axis0(
         c_nexts,
         c_elems,
-        vec![Layers.into(), CONV_PAD.into(), Hidden.into()],
+        vec![d(Layers), d(BATCH), d(CONV_PAD), d(Hidden)],
     );
     m.finish([
         (Role::Logits, &x),
@@ -481,16 +510,16 @@ struct RnntDecoder {
     proj_bias: Vector,
 }
 
-/// Single-step multi-layer LSTM RNN-T predictor graph.
+/// Single-step multi-layer LSTM RNN-T predictor graph over `BATCH` streams.
 pub fn decoder_program(c: &Config) -> Graph {
     let m = Model::new(c.decoder_dims());
     let w: RnntDecoder = declare(&m);
     let [x_emb, h_in, c_in] = m.entry(
         EntryKind::Forward,
         [
-            port(Role::Tokens, vec![1u64.into(), DEC_HID.into()], DType::F32),
-            port(Role::Visual, [DEC_LAYERS, DEC_HID], DType::F32),
-            port(Role::Visual, [DEC_LAYERS, DEC_HID], DType::F32),
+            port(Role::Tokens, [BATCH, DEC_HID], DType::F32),
+            port(Role::Visual, [DEC_LAYERS, BATCH, DEC_HID], DType::F32),
+            port(Role::Visual, [DEC_LAYERS, BATCH, DEC_HID], DType::F32),
         ],
     );
     let d2 = DimExpr::Const(2) * DimExpr::from(DEC_HID);
@@ -500,8 +529,8 @@ pub fn decoder_program(c: &Config) -> Graph {
     let mut c_nexts = Vec::with_capacity(w.layers.len());
     for (idx, l) in w.layers.iter().enumerate() {
         let li = idx as u64;
-        let hp = h_in.slice(0, li, 1u64);
-        let cp = c_in.slice(0, li, 1u64);
+        let hp = h_in.slice(0, li, 1u64).reshape([BATCH, DEC_HID]);
+        let cp = c_in.slice(0, li, 1u64).reshape([BATCH, DEC_HID]);
         let gates = x.matmul(&l.ih).add(&hp.matmul(&l.hh)).add_vector(&l.bias);
         let ig = gates.slice(1, 0u64, DEC_HID).act(Act::Sigmoid);
         let fg = gates.slice(1, DEC_HID, DEC_HID).act(Act::Sigmoid);
@@ -514,9 +543,10 @@ pub fn decoder_program(c: &Config) -> Graph {
         x = hn;
     }
     let out = affine(&x, &w.proj, &w.proj_bias);
-    let s_shape = vec![DEC_LAYERS.into(), DEC_HID.into()];
-    let h_out = stack_axis0(h_nexts, DEC_HID.into(), s_shape.clone());
-    let c_out = stack_axis0(c_nexts, DEC_HID.into(), s_shape);
+    let s_elems = DimExpr::from(BATCH) * DimExpr::from(DEC_HID);
+    let s_shape = vec![DEC_LAYERS.into(), BATCH.into(), DEC_HID.into()];
+    let h_out = stack_axis0(h_nexts, s_elems.clone(), s_shape.clone());
+    let c_out = stack_axis0(c_nexts, s_elems, s_shape);
     m.finish([
         (Role::Logits, &out),
         (Role::Visual, &h_out),
@@ -532,19 +562,19 @@ struct RnntJoint {
     head_bias: Vector,
 }
 
-/// Single-step RNN-T joint network returning the greedy argmax token id.
+/// Single-step RNN-T joint returning each stream's argmax token.
 pub fn joint_program(c: &Config) -> Graph {
     let m = Model::new(c.joint_dims());
     let w: RnntJoint = declare(&m);
     let [enc, dec] = m.entry(
         EntryKind::Forward,
         [
-            port(Role::Tokens, vec![1u64.into(), DEC_HID.into()], DType::F32),
-            port(Role::Visual, vec![1u64.into(), DEC_HID.into()], DType::F32),
+            port(Role::Tokens, [BATCH, DEC_HID], DType::F32),
+            port(Role::Visual, [BATCH, DEC_HID], DType::F32),
         ],
     );
     let h = enc.add(&dec).act(Act::Relu);
     let logits = affine(&h, &w.head, &w.head_bias);
-    let tok = logits.top_k(1u64).reshape(vec![1u64.into()]);
+    let tok = logits.top_k(1u64).reshape([BATCH]);
     m.finish([(Role::Tokens, &tok)])
 }

@@ -11,6 +11,7 @@ tessera_engine::metric!(pub(super) CHUNK_US in ASR_STREAM = Counter "tessera:asr
 tessera_engine::metric!(pub(super) QUEUE_US in ASR_STREAM = Counter "tessera:asr_stream_chunk_queue_us_total", "Microseconds chunks waited before the worker started them.");
 tessera_engine::metric!(pub(super) BUDGET_US in ASR_STREAM = Counter "tessera:asr_stream_chunk_budget_us_total", "Microseconds of audio between chunks, the deadline of each chunk.");
 tessera_engine::metric!(pub(super) MISSES in ASR_STREAM = Counter "tessera:asr_stream_chunk_deadline_misses_total", "Chunks that took longer than the audio between chunks, queue wait included.");
+tessera_engine::metric!(pub(super) BATCHES in ASR_STREAM = Counter "tessera:asr_stream_batches_total", "Encoder launches; chunks per launch is chunks_total over this.");
 
 /// Enqueue time and deadline of one chunk job.
 #[derive(Clone, Copy)]
@@ -28,14 +29,10 @@ impl Clock {
         }
     }
 
-    /// Runs the job and counts it if it succeeds.
-    pub fn run<T, E>(self, job: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-        let queued = self.enqueued.elapsed();
-        let res = job();
-        if res.is_ok() {
-            chunk(self.budget_us, queued, self.enqueued.elapsed());
-        }
-        res
+    /// Counts a finished chunk picked up at `started`.
+    pub fn finish(self, started: Instant) {
+        let queued = started.saturating_duration_since(self.enqueued);
+        chunk(self.budget_us, queued, self.enqueued.elapsed());
     }
 }
 
