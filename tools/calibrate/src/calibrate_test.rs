@@ -33,10 +33,12 @@ fn grid_reaches_rules() {
     assert!(device.samples() > 0 && !device.name.is_empty());
     // The tiny grid does not build these rules' ops.
     let unmatched = [
+        "adaln",
         "balance_ids",
         "balance_ids_wide",
         "conv_span",
         "dflash_conv",
+        "gated_resid",
         "group_index",
         "kv_norm_scatter",
         "listed_split",

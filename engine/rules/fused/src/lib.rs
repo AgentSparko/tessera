@@ -2,6 +2,7 @@
 
 pub(crate) use tessera_lower::plan_target;
 
+mod adaln;
 mod hadamard_scale;
 mod hc;
 mod kv_norm_scatter;
