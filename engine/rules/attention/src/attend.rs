@@ -10,6 +10,8 @@ use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Needs, Read, Shape, Source
 
 /// Threads in a group: one group per query and head.
 const THREADS: u32 = 256;
+/// The most threads a group takes, as the knob's top.
+const MOST: u32 = 1024;
 
 tessera_registry::knob_table! {
     kernel "attend";
@@ -458,8 +460,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         site.sizes.seqs * site.sizes.queries
     };
-    let threads = Tune::at(&tree.knobs, crate::plan_target(tree, fallback)).threads() as u32;
-    if !threads.is_power_of_two() || site.sizes.width > 2 * threads as usize {
+    let tuned = Tune::at(&tree.knobs, crate::plan_target(tree, fallback)).threads() as u32;
+    // A thread holds two values of a head row.
+    let needed = site.sizes.width.div_ceil(2).next_power_of_two() as u32;
+    let threads = tuned.max(needed);
+    if !tuned.is_power_of_two() || threads > MOST || site.sizes.width > 2 * threads as usize {
         return None;
     }
     if site.packed.is_some() {

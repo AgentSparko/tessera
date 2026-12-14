@@ -1,5 +1,21 @@
 [
   {
+    "name": "attend_bidirectional_head_1152",
+    "graph": {"attend": {"seqs": 1, "max_rows": 16, "context": 16, "heads": 1, "head_dim": 1152, "mask": "Bidirectional", "scale": 0.029462782}},
+    "sizes": {"Seqs": 1, "Rows": 16, "Context": 16},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
     "name": "attend_causal_whole_2x70x93",
     "graph": {"attend": {"seqs": 4, "max_rows": 128, "context": 256, "heads": 4, "head_dim": 64, "mask": "Causal", "scale": 0.125}},
     "sizes": {"Seqs": 2, "Rows": 70, "Context": 93},

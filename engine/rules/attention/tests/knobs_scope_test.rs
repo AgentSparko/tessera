@@ -104,16 +104,17 @@ fn flash_attend_scope() {
 
     let pg = graphs::packed_attention(&[Dim::bounded(Rows, 16)], [2, 1, 768]);
     let pp = Probe(&pg, CUDA, "attend/attend_packed");
-    let pw = "attend:threads=512,rows=8..8,chip=sm_120";
-    let (_, shape, thr, entry) = pp.step(&[(Rows, 8)], "sm_120", pw).expect("packed 512");
-    assert_eq!((shape, thr), (Shape::grid((16, 1), 512), 512));
-    assert!(entry.ends_with("_t512"), "unexpected packed entry {entry}");
+    let pw = "attend:threads=1024,rows=8..8,chip=sm_120";
+    let (_, shape, thr, entry) = pp.step(&[(Rows, 8)], "sm_120", pw).expect("packed 1024");
+    assert_eq!((shape, thr), (Shape::grid((16, 1), 1024), 1024));
+    assert!(entry.ends_with("_t1024"), "unexpected packed entry {entry}");
     for (rows, chip, sp) in [(8, "sm_120", ""), (4, "sm_120", pw), (8, "sm_121", pw)] {
-        let e = lower(&pg, 0, &[(Rows, rows)], &tuned("cuda", chip, "attend", sp)).err();
-        let Some(Error::Unsupported(Unsupported::Uncovered(u))) = &e else {
-            panic!("{e:?}")
-        };
-        assert!(matches!(u.term, Term::Op(Op::Attend(_))), "{e:?}");
+        let (_, shape, thr, entry) = pp.step(&[(Rows, rows)], chip, sp).expect("packed 512");
+        assert_eq!(
+            (shape, thr),
+            (Shape::grid((2 * rows as usize, 1), 512), 512)
+        );
+        assert!(entry.ends_with("_t512"), "unexpected packed entry {entry}");
     }
 }
 
@@ -157,4 +158,22 @@ fn indexer_knobs_scope() {
     let m = [(Seqs, 2), (Context, 8), (Rows, 16)];
     let sp = "indexer:warps=4,rows=64..64,chip=sm_120";
     Probe(&rg, CUDA, "indexer/indexer_warp").check(&h, &m, sp);
+}
+
+#[test]
+fn wide_head_needs_group() {
+    let lowered = |width, limit| {
+        let pg = graphs::packed_attention(&[Dim::bounded(Rows, 16)], [2, 1, width]);
+        let mut d = tuned("cuda", "sm_120", "attend", "");
+        d.platform.limits.group_threads = limit;
+        lower(&pg, 0, &[(Rows, 8)], &d).err()
+    };
+    assert!(lowered(1152, 1024).is_none());
+    for (width, limit) in [(2560, 1024), (1152, 512)] {
+        let e = lowered(width, limit);
+        let Some(Error::Unsupported(Unsupported::Uncovered(u))) = &e else {
+            panic!("{e:?}")
+        };
+        assert!(matches!(u.term, Term::Op(Op::Attend(_))), "{e:?}");
+    }
 }
