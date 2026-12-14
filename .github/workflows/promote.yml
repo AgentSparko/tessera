@@ -23,7 +23,7 @@ jobs:
       github.ref == 'refs/heads/main'
       && (github.actor_id == '137969418' || github.actor_id == '512240')
       && github.triggering_actor == github.actor
-    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['promote-promote'] || fromJSON(vars.RUNNERS_X64).default }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     environment: release
     concurrency:
@@ -32,6 +32,7 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
     env:
       INPUT_VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
@@ -85,8 +86,7 @@ jobs:
           secret-access-key: ${{ secrets.SCCACHE_RELEASE_R2_SECRET_ACCESS_KEY }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24.24.0
       - name: Check the candidate bytes on npm and crates.io
         env:
           VERSION: ${{ steps.v.outputs.version }}
@@ -114,9 +114,10 @@ jobs:
       - name: Move the npm latest tag, launcher last
         env:
           VERSION: ${{ steps.v.outputs.version }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?npm dist-tag requires id-token: write}"
+          : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?Missing GitHub Actions OIDC credentials}"
           for p in tessera-linux-x64 tessera-linux-arm64 tessera-darwin-arm64 tessera; do
             if [ "$(npm view "@kindlingai/$p" dist-tags.latest)" != "$VERSION" ]; then
               npm dist-tag add "@kindlingai/$p@$VERSION" latest
