@@ -4,8 +4,8 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
-    sites,
+    Arg, Attn, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree,
+    plan_target, sites,
 };
 
 const THREADS: usize = 256;
@@ -14,9 +14,15 @@ const BQ: usize = 64;
 const BK: usize = 32;
 const PS_STRIDE: usize = 36;
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("flash_metal.metal");
 /// Low default guess so Metal prefers native whole-sequence attention.
 const GUESS: f64 = 1.0e-12;
+
+crate::metal_module! {
+    file = "flash_metal.metal",
+    rule = "flash_metal",
+    check = propose,
+    define = threads: FM_THREADS = 256,
+}
 
 macro_rules! fm_entries {
     ($($w:literal),* $(,)?) => {
@@ -92,7 +98,7 @@ fn slice_source(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usi
     emits = emits,
     needs = needs(self),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, self.entry),
+    source = PORT.source(self.tune, self.entry),
     launches = launches,
     load = load,
     load_key = tessera_lower::load_key((
@@ -110,6 +116,7 @@ struct FlashMetal {
     strides: [usize; 3],
     cols: [usize; 3],
     entry: &'static str,
+    tune: base::Tune,
 }
 
 fn emits(k: &FlashMetal, form: &dyn Stored) -> bool {
@@ -184,7 +191,7 @@ fn launches(k: &FlashMetal, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
@@ -228,8 +235,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         strides: [qs, ks, vs],
         cols: [qc, kc, vc],
         entry,
+        tune: port.tune(&tree.knobs, &plan_target(tree, a.queries)),
     };
     Some(vec![Draft::new(kernel, [q, k, v], a.seqs * site.out())])
 }
-
-tessera_lower::rule!("flash_metal", propose, lacks = LACKS);

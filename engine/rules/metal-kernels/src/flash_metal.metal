@@ -3,7 +3,9 @@
 
 using namespace metal;
 
-constant uint FM_THREADS = 256u;
+#ifndef FM_THREADS
+#define FM_THREADS 256u
+#endif
 constant uint FM_WARPS = 8u;
 constant uint FM_BQ = 64u;
 constant uint FM_BK = 32u;
