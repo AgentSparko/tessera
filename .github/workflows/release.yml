@@ -1155,7 +1155,7 @@ jobs:
     if: needs.release.outputs.publish == 'true'
     permissions:
       contents: read
-    uses: kindlingai/model-loader/.github/workflows/component-smoke.yml@427e3bcad971360cd8a1a7a4de98ae284b346211
+    uses: kindlingai/model-loader/.github/workflows/component-smoke.yml@5829b56de73c528dfcfc71f719dd39276eaef07c
     with:
       version: ${{ needs.release.outputs.version }}
 
