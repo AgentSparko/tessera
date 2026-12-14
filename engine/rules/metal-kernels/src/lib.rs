@@ -4,6 +4,7 @@ mod argmax;
 mod attn_res;
 mod batched;
 mod dflash_bridge_metal;
+mod flash_metal;
 mod hc_mix_metal;
 mod hc_post_metal;
 mod neighbours;
