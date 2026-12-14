@@ -544,12 +544,16 @@ fn picked_mxfp4_cuda_parity() {
     // Bitmask for .fl(): 1=bf16, 2=relu2, 4=ep, 8=no-repeat.
     let cases = [
         (p(8, 4, 67, 32).sl(80, 7), 2, None, 0, WIDE),
+        (p(7, 4, 67, 576).fl(9), 2, None, 0, WIDE),
+        (p(5, 4, 65, 992).fl(1), 2, None, 0, WIDE),
         (p(8, 4, 131, 1056).sl(140, 5).fl(3), 2, None, 0, WIDE),
         (p(16, 4, 300, 1536).fl(8), 2, None, 0, WIDE),
         (p(32, 4, 1028, 2048).fl(7), 2, e4(2), 2, WIDE),
         (p(32, 4, 512, 2048).fl(14), 2, e4(1), 1, WIDE),
         (p(32, 4, 64, 2080).sl(72, 4).fl(6), 2, e4(2), 1, NAR4),
         (p(8, 4, 64, 4096).fl(1), 2, None, 0, NAR8),
+        (p(12, 4, 131, 576).fl(9), 12, None, 0, GRP4),
+        (p(12, 4, 131, 992).fl(1), 8, None, 0, GRP4),
         (p(12, 4, 131, 1536).sl(144, 5).fl(2), 16, None, 0, GRP4),
         (p(16, 4, 256, 1056).fl(9), 12, None, 0, GRP4),
         (p(64, 4, 260, 2048).fl(7), 16, e4(1), 1, GRP4),
@@ -676,9 +680,11 @@ fn picked_mxfp4_codes_scale() {
 
     let configs = [
         (1usize, 4u64, 300u64, 128u64, WIDE),
+        (1, 4, 300, 576, WIDE),
         (1, 4, 1028, 2048, WIDE),
         (1, 4, 64, 2048, NAR4),
         (1, 4, 64, 4096, NAR8),
+        (6, 4, 300, 576, GRP4),
         (6, 4, 300, 2048, GRP4),
     ];
     let blk = |eb: u8, nibs: u8| {

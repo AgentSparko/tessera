@@ -164,6 +164,9 @@ fn common_defs(
             defs.push(("MID_BF16", 1));
         }
     }
+    if k < 1024 {
+        defs.push(("MX4_NO_MAIN", 1));
+    }
     if k.is_multiple_of(512) {
         defs.push(("MX4_K512", 1));
     }
