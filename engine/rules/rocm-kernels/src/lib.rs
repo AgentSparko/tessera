@@ -2,6 +2,7 @@
 
 mod argmax;
 mod attn_res;
+mod flash_mma;
 mod fp8_g128;
 mod gate;
 mod lmhead;
