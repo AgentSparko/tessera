@@ -125,7 +125,7 @@ impl Live {
         slot: u32,
         (len, from): (usize, Option<usize>),
     ) -> Result<(), Error> {
-        if self.peak - len > target.exact_tail_slack() {
+        if len > 0 && self.peak - len > target.exact_tail_slack() {
             return Err(Error::Live("the rewind passes the sliding window"));
         }
         let mut logits = None;
@@ -146,6 +146,9 @@ impl Live {
             kept.truncate(slot, len)?;
         }
         self.tokens.truncate(len);
+        if len == 0 {
+            self.peak = 0;
+        }
         self.logits = logits;
         self.marks.retain(|m| m.len <= len);
         target.clear_state_snaps(slot, &self.keep());
