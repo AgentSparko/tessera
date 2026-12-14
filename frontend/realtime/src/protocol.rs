@@ -126,7 +126,7 @@ fn opt_str(v: &Value) -> Result<Option<String>, &'static str> {
     }
 }
 
-fn parse_format_value(v: &Value) -> Result<AudioFormat, &'static str> {
+pub(crate) fn parse_format_value(v: &Value) -> Result<AudioFormat, &'static str> {
     match v {
         Value::String(s) => AudioFormat::parse_str(s),
         Value::Object(map) => {

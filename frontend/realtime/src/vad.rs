@@ -4,6 +4,7 @@ use crate::audio::TARGET_RATE;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use tessera_tasks::Error;
 use tessera_tasks::api::VadDetector;
 
@@ -135,6 +136,17 @@ impl ServerVad {
     }
 }
 
+/// Server clock marks of one VAD turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TurnMarks {
+    /// Arrival of the append that held the last voiced frame.
+    pub last_voiced: Instant,
+    /// End of the last voiced frame on the audio timeline.
+    pub last_voiced_ms: u64,
+    /// When the stop was decided, after the silence window.
+    pub endpoint: Instant,
+}
+
 /// Ordered turn events produced by [`TurnManager`] per appended chunk.
 #[derive(Debug, PartialEq)]
 pub(crate) enum VadAction {
@@ -145,6 +157,7 @@ pub(crate) enum VadAction {
     Audio(Vec<f32>),
     SpeechStopped {
         audio_end_ms: u64,
+        marks: TurnMarks,
     },
     /// Score this pause with [`decide`].
     Tentative {
@@ -163,6 +176,8 @@ pub(crate) struct TurnManager {
     total_samples: u64,
     in_speech: bool,
     silence_ms: u64,
+    last_voiced: Instant,
+    last_voiced_ms: u64,
     semantic: bool,
     floor: Floor,
     tentative: bool,
@@ -180,6 +195,8 @@ impl TurnManager {
             total_samples: 0,
             in_speech: false,
             silence_ms: 0,
+            last_voiced: Instant::now(),
+            last_voiced_ms: 0,
             semantic: false,
             floor: Floor::default(),
             tentative: false,
@@ -252,6 +269,7 @@ impl TurnManager {
             }
             return Ok(vec![VadAction::Audio(pcm_16k.to_vec())]);
         };
+        let arrived = Instant::now();
         self.pending.extend_from_slice(pcm_16k);
         let mut actions = Vec::new();
         let frame_samples = self.detector.frame_samples().max(1);
@@ -274,6 +292,10 @@ impl TurnManager {
                 }
             }
             let voiced = prob > 0.0 && prob >= bar;
+            if voiced {
+                self.last_voiced = arrived;
+                self.last_voiced_ms = Self::samples_to_ms(self.total_samples);
+            }
             if !self.in_speech {
                 if voiced {
                     self.in_speech = true;
@@ -317,6 +339,11 @@ impl TurnManager {
                     self.detector.reset();
                     actions.push(VadAction::SpeechStopped {
                         audio_end_ms: Self::samples_to_ms(self.total_samples),
+                        marks: TurnMarks {
+                            last_voiced: self.last_voiced,
+                            last_voiced_ms: self.last_voiced_ms,
+                            endpoint: Instant::now(),
+                        },
                     });
                 }
             }

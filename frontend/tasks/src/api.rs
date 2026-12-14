@@ -267,6 +267,16 @@ pub trait Generator: Send + Sync {
         Ok(None)
     }
 
+    /// Hold text steps while speech catches up.
+    fn speech_priority(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
+    /// Speech lead for a live conversation, in milliseconds.
+    fn speech_lead_ms(&self) -> u64 {
+        300
+    }
+
     /// Encodes 16 kHz mono PCM and expands placeholder tokens.
     fn prepare_audio(
         &self,

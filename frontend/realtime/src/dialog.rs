@@ -1,25 +1,42 @@
 //! Serial conversation history, independent of microphone reads.
 
+use crate::metrics::Spans;
+use crate::output::{Detection, Output, Report, Spoken};
 use crate::prefill::Prompt;
 use crate::protocol::{ProtoError, error_event};
-use crate::vad;
+use crate::vad::{self, TurnMarks};
+use crate::voice::{Event as Audio, Voice};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 use tessera_chat::{Message, RenderOptions, ResponseEvent};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Chat, Generator, LiveSequence, Model, Params, Sink, Step, Tokens};
+use tessera_tasks::api::{Chat, Generator, Model, Params, Step, Tokens};
+use tessera_tasks::api::{LiveSequence, Sink, Speech};
 use tessera_ws::WsSender;
 
 pub(crate) enum Action {
     Configure {
         instructions: Option<String>,
         tools: Option<Vec<Value>>,
+        output: Output,
+        detection: Detection,
     },
     Feedback(Arc<AtomicU64>),
     Partial(String, Option<u32>),
+    Resume,
+    Interrupt,
+    Truncate(Report),
+    Transcript {
+        text: String,
+        respond: bool,
+        marks: Option<TurnMarks>,
+        transcribed: Instant,
+    },
     Item(Message),
     Ask(Option<String>),
     Cancel(Option<String>),
@@ -59,11 +76,14 @@ impl Action {
         Ok(Self::Configure {
             instructions,
             tools,
+            output: Output::parse(v)?,
+            detection: Detection::parse(v)?,
         })
     }
 
     pub fn parse(kind: &str, v: &Value) -> Result<Self, &'static str> {
         match kind {
+            "conversation.item.truncate" => Ok(Self::Truncate(Report::parse(v)?)),
             "response.cancel" => Ok(Self::Cancel(
                 v.get("response_id")
                     .map(|_| string(v, "response_id"))
@@ -110,9 +130,12 @@ impl Action {
     }
 }
 
+type Held = (Value, usize);
+
 enum Event {
     Input(Action),
     Step(u64, Step),
+    Audio(u64, Audio),
     Lost(u64),
     Closed,
 }
@@ -173,6 +196,7 @@ impl Dialog {
         let tokens = model.tokens.clone();
         let live = generator.open_live()?;
         let semantic = live.is_some() && chat.marks_data();
+        let speech = model.speech.clone();
         let context = model.info.context;
         Ok(move |tx| {
             let (inbox, rx) = mpsc::channel();
@@ -180,6 +204,10 @@ impl Dialog {
             let capacity = Arc::new(AtomicUsize::new(context));
             let worker = Worker {
                 live,
+                speech,
+                output: Output::default(),
+                spoken: None,
+                spans: Spans::default(),
                 feedback: Arc::default(),
                 chat,
                 generator,
@@ -218,21 +246,15 @@ impl Dialog {
             .send(Event::Input(action))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
-
-    pub fn transcript(&self, text: String, respond: bool) -> io::Result<()> {
-        if !text.trim().is_empty() {
-            self.send(Action::Item(Message::text("user", text)))?;
-            if respond {
-                self.send(Action::Ask(None))?;
-            }
-        }
-        Ok(())
-    }
 }
 
 struct Worker {
     live: Option<Box<dyn LiveSequence>>,
+    speech: Option<Arc<dyn Speech>>,
+    output: Output,
     feedback: Arc<AtomicU64>,
+    spoken: Option<Spoken>,
+    spans: Spans,
     chat: Arc<dyn Chat>,
     generator: Arc<dyn Generator>,
     tokens: Arc<dyn Tokens>,
@@ -265,85 +287,243 @@ impl Worker {
                 Some(a) => a,
                 None => match self.rx.recv() {
                     Ok(Event::Input(a)) => a,
-                    Ok(Event::Step(..) | Event::Lost(_)) => continue,
+                    Ok(Event::Step(..) | Event::Audio(..) | Event::Lost(_)) => continue,
                     _ => break,
                 },
             };
             self.capacity.fetch_add(1, Ordering::Relaxed);
-            match action {
-                Action::Feedback(shared) => self.feedback = shared,
-                Action::Partial(text, epoch) => {
-                    if let Err(e) = self.partial(&text, epoch) {
-                        let err = ProtoError::server(e.to_string(), None);
-                        if self.emit(error_event("", &err)).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Action::Configure {
-                    instructions,
-                    tools,
-                } => {
-                    if instructions.is_some() {
-                        self.instructions = instructions;
-                    }
-                    if let Some(tools) = tools {
-                        self.tools = tools;
-                    }
-                }
-                Action::Item(msg) => {
-                    if self.history.len() >= self.context {
-                        let err = ProtoError::server("conversation exceeds model context", None);
-                        let _ = self.emit(error_event("", &err));
-                        break;
-                    }
-                    self.history.push(msg);
-                }
-                Action::Cancel(_) => (),
-                Action::Ask(instructions) => {
-                    self.serial += 1;
-                    let id = format!("resp_{}_{}", self.session, self.serial);
-                    if self.emit(json!({"type":"response.created","response":{"id":id,"object":"realtime.response","status":"in_progress","output":[]}})).is_err() { break; }
-                    let status = match self.answer(&id, instructions) {
-                        Ok(status) => status,
-                        Err(e) => {
-                            let err = ProtoError::server(e.to_string(), None);
-                            if self.emit(error_event("", &err)).is_err() {
-                                break;
-                            }
-                            "failed"
-                        }
-                    };
-                    if self.emit(json!({"type":"response.done","response":{"id":id,"object":"realtime.response","status":status}})).is_err() { break; }
+            if let Err(error) = self.handle(action) {
+                let err = ProtoError::server(error.to_string(), None);
+                if self.emit(error_event("", &err)).is_err() {
+                    break;
                 }
             }
         }
     }
 
-    fn partial(&mut self, text: &str, epoch: Option<u32>) -> Result<(), Error> {
-        let Some(live) = &mut self.live else {
-            return Ok(());
-        };
-        let mut prompt = Prompt {
-            chat: self.chat.as_ref(),
-            tokens: self.tokens.as_ref(),
-            history: &mut self.history,
-            instructions: self.instructions.as_deref(),
-            tools: &self.tools,
-            context: self.context,
-        };
-        let Some(epoch) = epoch else {
-            return prompt.stable(live.as_mut(), text);
-        };
-        vad::revert(&self.feedback, epoch);
-        if let Some(p) = prompt.score(live.as_mut(), text)? {
-            vad::decide(&self.feedback, epoch, p);
-            live.rewind()?;
+    fn handle(&mut self, action: Action) -> Result<(), Error> {
+        match action {
+            Action::Feedback(feedback) => self.feedback = feedback,
+            Action::Resume | Action::Interrupt | Action::Cancel(_) => (),
+            Action::Truncate(report) => {
+                self.truncate(report)?;
+            }
+            Action::Partial(text, epoch) => {
+                let Some(live) = &mut self.live else {
+                    return Ok(());
+                };
+                let mut prompt = Prompt {
+                    chat: self.chat.as_ref(),
+                    tokens: self.tokens.as_ref(),
+                    history: &mut self.history,
+                    instructions: self.instructions.as_deref(),
+                    tools: &self.tools,
+                    context: self.context,
+                };
+                let Some(epoch) = epoch else {
+                    return prompt.stable(live.as_mut(), &text);
+                };
+                vad::revert(&self.feedback, epoch);
+                if let Some(p) = prompt.score(live.as_mut(), &text)? {
+                    vad::decide(&self.feedback, epoch, p);
+                    self.history.push(Message::text("user", text));
+                    self.respond(None, true)?;
+                }
+            }
+            Action::Transcript {
+                text,
+                respond,
+                marks,
+                transcribed,
+            } => {
+                if !text.trim().is_empty() {
+                    self.handle(Action::Item(Message::text("user", text)))?;
+                    if respond {
+                        self.spans.commit(marks, transcribed);
+                        self.respond(None, false)?;
+                    }
+                }
+            }
+            Action::Configure {
+                instructions,
+                tools,
+                output,
+                ..
+            } => {
+                self.output.apply(output);
+                if instructions.is_some() {
+                    self.instructions = instructions;
+                }
+                if let Some(tools) = tools {
+                    self.tools = tools;
+                }
+            }
+            Action::Item(msg) => {
+                if self.history.len() >= self.context {
+                    return Err("conversation exceeds model context".into());
+                }
+                self.history.push(msg);
+            }
+            Action::Ask(instructions) => self.respond(instructions, false)?,
         }
         Ok(())
     }
 
-    fn answer(&mut self, id: &str, instructions: Option<String>) -> Result<&'static str, Error> {
+    fn truncate(&mut self, report: Report) -> Result<Option<String>, Error> {
+        let valid = self.spoken.as_mut().filter(|s| s.item == report.item);
+        let played = valid.and_then(|s| {
+            s.playback
+                .truncate(report.end)
+                .ok()
+                .map(|text| (s.history, format!("{text} [interrupted]")))
+        });
+        let Some((index, text)) = played else {
+            let err = ProtoError::invalid(
+                "invalid_truncation",
+                "unknown, stale or out-of-range playback report",
+                Some("audio_end_ms"),
+                report.event,
+            );
+            self.emit(error_event("", &err))?;
+            return Ok(None);
+        };
+        if let Some(msg) = self.history.get_mut(index) {
+            msg.content = Some(text.clone());
+        }
+        self.emit(json!({"type":"conversation.item.truncated","item_id":report.item,"content_index":0,"audio_end_ms":report.end}))?;
+        Ok(Some(text))
+    }
+
+    fn created(&mut self, id: &str) -> Result<(), Error> {
+        self.emit(json!({"type":"response.created","response":{"id":id,"object":"realtime.response","status":"in_progress","output":[]}}))
+    }
+
+    fn respond(&mut self, instructions: Option<String>, mut tentative: bool) -> Result<(), Error> {
+        self.serial += 1;
+        let id = format!("resp_{}_{}", self.session, self.serial);
+        if tentative {
+            self.spans.speculative();
+        } else {
+            self.created(&id)?;
+        }
+        self.spans.start();
+        let result = self.answer(&id, instructions, &mut tentative);
+        if tentative {
+            self.history.pop();
+            self.spans.reopened();
+            self.live.as_mut().unwrap().rewind()?;
+            return result.map(|_| ());
+        }
+        let status = match result {
+            Ok(s) => s,
+            Err(error) => {
+                if let Some(live) = &mut self.live {
+                    live.cancel()?;
+                }
+                self.emit(error_event(
+                    "",
+                    &ProtoError::server(error.to_string(), None),
+                ))?;
+                "failed"
+            }
+        };
+        let metadata = self.spans.metadata(&id, status);
+        self.spans = Spans::default();
+        self.emit(json!({"type":"response.done","response":{"id":id,"object":"realtime.response","status":status,"metadata":metadata}}))
+    }
+
+    /// A matching final transcript commits the held reply.
+    fn vote(&mut self, event: Event) -> bool {
+        match event {
+            Event::Input(Action::Transcript {
+                text,
+                respond: true,
+                marks,
+                transcribed,
+            }) if self.history.last().and_then(|m| m.content.as_deref()) == Some(&text) => {
+                self.capacity.fetch_add(1, Ordering::Relaxed);
+                self.spans.commit(marks, transcribed);
+                true
+            }
+            Event::Input(action) => {
+                self.pending.push_back(action);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Waits for the commit of a finished held reply.
+    fn settle(&mut self) -> Result<bool, Error> {
+        loop {
+            let event = self.rx.recv()?;
+            if matches!(event, Event::Input(_) | Event::Closed) {
+                return Ok(self.vote(event));
+            }
+        }
+    }
+
+    /// Buffers speculative events until commit.
+    fn put(
+        &mut self,
+        held: &mut Vec<Held>,
+        hold: bool,
+        event: Value,
+        pcm: usize,
+        rate: u32,
+    ) -> Result<(), Error> {
+        if hold {
+            held.push((event, pcm));
+            return Ok(());
+        }
+        self.emit(event)?;
+        self.spans.sent(pcm, rate);
+        Ok(())
+    }
+
+    /// Starts playback and sends buffered events in order.
+    fn commit(
+        &mut self,
+        id: &str,
+        held: &mut Vec<Held>,
+        staged: &mut Option<Spoken>,
+        voice: Option<&Voice>,
+    ) -> Result<(), Error> {
+        let rate = staged.as_ref().map_or(0, |s| s.rate);
+        if let Some(spoken) = staged.take() {
+            self.spoken = Some(spoken);
+        }
+        if let Some(voice) = voice {
+            voice.release();
+        }
+        self.created(id)?;
+        for (event, pcm) in held.drain(..) {
+            self.emit(event)?;
+            self.spans.sent(pcm, rate);
+        }
+        Ok(())
+    }
+
+    fn open_voice(&self, item: &str, serial: u64, hold: bool) -> Result<(Voice, Spoken), Error> {
+        let speech = self.speech.as_ref().ok_or("audio needs a speech model")?;
+        let cfg = self.output.config(self.generator.speech_lead_ms());
+        let spoken = Spoken::new(item, self.history.len(), cfg.rate);
+        let inbox = self.inbox.clone();
+        let voice = Voice::open(speech.as_ref(), self.generator.clone(), cfg, move |ev| {
+            inbox.send(Event::Audio(serial, ev)).is_ok()
+        })?;
+        if hold {
+            voice.hold()?;
+        }
+        Ok((voice, spoken))
+    }
+
+    fn answer(
+        &mut self,
+        id: &str,
+        instructions: Option<String>,
+        tentative: &mut bool,
+    ) -> Result<&'static str, Error> {
         let options = RenderOptions {
             think: Some(false),
             tools: &self.tools,
@@ -402,29 +582,105 @@ impl Worker {
             self.generator.generate(ids, params, sink)?;
         }
         let item = format!("item_{id}");
+        let mut voice = None;
+        let mut held = Vec::new();
+        let mut staged = None;
+        let mut failure: Option<Error> = None;
+        let mut spoken_text = String::new();
+        let mut finish_status = None;
+        let audio = self.output.audio.unwrap_or(self.speech.is_some());
         let mut text = String::new();
         let mut raw = String::new();
         let mut events = Vec::new();
-        let status = loop {
-            let (piece, done) = match self.rx.recv()? {
+        let status = 'turn: loop {
+            let next = self.rx.recv()?;
+            if *tentative && matches!(next, Event::Input(_) | Event::Closed) {
+                if !self.vote(next) {
+                    running.store(false, Ordering::Release);
+                    return Ok("cancelled");
+                }
+                *tentative = false;
+                self.commit(id, &mut held, &mut staged, voice.as_ref())?;
+                continue;
+            }
+            let (piece, done) = match next {
                 Event::Closed => return Ok("cancelled"),
-                Event::Input(Action::Cancel(target)) => {
+                Event::Input(
+                    action @ (Action::Cancel(_) | Action::Interrupt | Action::Truncate(_)),
+                ) => {
                     self.capacity.fetch_add(1, Ordering::Relaxed);
-                    if target.as_deref().is_none_or(|s| s == id) {
-                        running.store(false, Ordering::Release);
-                        if let Some(live) = &mut self.live {
-                            live.cancel()?;
+                    match action {
+                        Action::Cancel(Some(target)) if target != id => continue,
+                        Action::Truncate(report) => {
+                            let current = report.item == item;
+                            let Some(played) = self.truncate(report)? else {
+                                continue;
+                            };
+                            if !current {
+                                continue;
+                            }
+                            text = played;
                         }
-                        break "cancelled";
+                        Action::Interrupt => {
+                            self.spans.interrupted();
+                            if !text.is_empty() {
+                                text.push_str(" [interrupted]");
+                            }
+                        }
+                        _ => (),
+                    }
+                    running.store(false, Ordering::Release);
+                    if let Some(v) = &voice {
+                        v.cancel();
+                    }
+                    if let Some(live) = &mut self.live {
+                        live.cancel()?;
+                    }
+                    break 'turn "cancelled";
+                }
+                Event::Audio(n, event) if n == serial => {
+                    let spoken = match staged.as_mut() {
+                        Some(spoken) => spoken,
+                        None => self.spoken.as_mut().unwrap(),
+                    };
+                    spoken.playback.observe(&event);
+                    let rate = spoken.rate;
+                    match event {
+                        Audio::Queued => self.spans.clause(),
+                        Audio::Start { text: delta, .. } => {
+                            spoken_text.push_str(&delta);
+                            let event = json!({"type":"response.output_audio_transcript.delta","response_id":id,"item_id":item,"output_index":0,"content_index":0,"delta":delta});
+                            self.put(&mut held, *tentative, event, 0, rate)?;
+                        }
+                        Audio::Audio { pcm, .. } => {
+                            self.spans.pcm();
+                            let event = json!({"type":"response.output_audio.delta","response_id":id,"item_id":item,"output_index":0,"content_index":0,"delta":tessera_http::base64(&pcm)});
+                            self.put(&mut held, *tentative, event, pcm.len(), rate)?;
+                        }
+                        Audio::End { .. } => self.spans.clause_done(),
+                        Audio::Failed(e) => {
+                            failure = Some(e.into());
+                            break 'turn "failed";
+                        }
+                        Audio::Finished { tail } => {
+                            spoken_text.push_str(&tail);
+                            let Some(status) = finish_status else {
+                                failure = Some("audio finished before the answer".into());
+                                break 'turn "failed";
+                            };
+                            break 'turn status;
+                        }
                     }
                     continue;
                 }
+                Event::Audio(..) => continue,
                 Event::Input(a) => {
                     self.pending.push_back(a);
                     continue;
                 }
                 Event::Lost(n) if n == serial => {
-                    return Err("generation stopped without completion".into());
+                    failure = Some("generation stopped without completion".into());
+                    break 'turn "failed";
                 }
                 Event::Lost(_) => continue,
                 Event::Step(n, _) if n != serial => continue,
@@ -432,6 +688,9 @@ impl Worker {
                 Event::Step(_, Step::Done { text, finish, .. }) => (text, Some(finish)),
                 Event::Step(..) => continue,
             };
+            if done.is_none() {
+                self.spans.token();
+            }
             if tools {
                 raw.push_str(&piece);
             }
@@ -448,18 +707,67 @@ impl Worker {
                     && !delta.is_empty()
                 {
                     text.push_str(&delta);
-                    self.emit(json!({"type":"response.output_text.delta","response_id":id,"item_id":item,"output_index":0,"content_index":0,"delta":delta}))?;
+                    if audio {
+                        if voice.is_none() {
+                            match self.open_voice(&item, serial, *tentative) {
+                                Ok((opened, spoken)) => {
+                                    if *tentative {
+                                        staged = Some(spoken);
+                                    } else {
+                                        self.spoken = Some(spoken);
+                                    }
+                                    voice = Some(opened);
+                                }
+                                Err(e) => {
+                                    failure = Some(e);
+                                    break 'turn "failed";
+                                }
+                            }
+                        }
+                        if let Err(e) = voice.as_mut().unwrap().text(&delta) {
+                            failure = Some(e);
+                            break 'turn "failed";
+                        }
+                    } else {
+                        let event = json!({"type":"response.output_text.delta","response_id":id,"item_id":item,"output_index":0,"content_index":0,"delta":delta});
+                        self.put(&mut held, *tentative, event, 0, 0)?;
+                    }
                 }
             }
             if let Some(finish) = done {
-                break if finish == tessera_tasks::api::Finish::Stop {
+                self.spans.generated();
+                let status = if finish == tessera_tasks::api::Finish::Stop {
                     "completed"
                 } else {
                     "incomplete"
                 };
+                if let Some(v) = voice.as_mut() {
+                    if let Err(e) = v.finish() {
+                        failure = Some(e);
+                        break 'turn "failed";
+                    }
+                    finish_status = Some(status);
+                } else {
+                    break 'turn status;
+                }
             }
         };
-        if !text.is_empty() {
+        if *tentative {
+            if !self.settle()? {
+                running.store(false, Ordering::Release);
+                return Ok("cancelled");
+            }
+            *tentative = false;
+            self.commit(id, &mut held, &mut staged, voice.as_ref())?;
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if let Some(v) = voice {
+            v.cancel();
+            self.emit(json!({"type":"response.output_audio_transcript.done","response_id":id,"item_id":item,"output_index":0,"content_index":0,"transcript":spoken_text}))?;
+            self.emit(json!({"type":"response.output_audio.done","response_id":id,"item_id":item,"output_index":0,"content_index":0}))?;
+        } else if !text.is_empty() {
             self.emit(json!({"type":"response.output_text.done","response_id":id,"item_id":item,"output_index":0,"content_index":0,"text":text}))?;
         }
         let mut msg = Message::text("assistant", text);

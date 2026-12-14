@@ -107,32 +107,26 @@ fn alaw_sample(byte: u8) -> f32 {
 /// Stateful streaming decoder and windowed-sinc resampler to 16 kHz mono.
 pub(crate) struct AudioIn {
     format: AudioFormat,
-    buf: Vec<f32>,
-    phase: f64,
-    started: bool,
+    resampler: Resampler,
 }
 
 impl AudioIn {
     pub fn new(format: AudioFormat) -> Self {
         Self {
             format,
-            buf: Vec::new(),
-            phase: 0.0,
-            started: false,
+            resampler: Resampler::new(format.sample_rate(), TARGET_RATE),
         }
     }
 
     pub fn set_format(&mut self, format: AudioFormat) {
         if self.format != format {
             self.format = format;
-            self.reset();
+            self.resampler = Resampler::new(format.sample_rate(), TARGET_RATE);
         }
     }
 
     pub fn reset(&mut self) {
-        self.buf.clear();
-        self.phase = 0.0;
-        self.started = false;
+        self.resampler.reset();
     }
 
     /// Decodes base64 wire audio and resamples into 16 kHz mono.
@@ -160,26 +154,63 @@ impl AudioIn {
             AudioFormat::G711Ulaw => raw.iter().copied().map(ulaw_sample).collect(),
             AudioFormat::G711Alaw => raw.iter().copied().map(alaw_sample).collect(),
         };
-        Ok(self.resample(&samples, false))
+        Ok(self.resampler.process(&samples, false))
     }
 
     /// Flushes remaining resampler lookahead samples at turn end.
     pub fn flush(&mut self) -> Vec<f32> {
-        let out = self.resample(&[], true);
+        self.resampler.drain()
+    }
+}
+
+/// Stateful streaming windowed-sinc resampler between two mono rates.
+pub(crate) struct Resampler {
+    in_rate: u32,
+    out_rate: u32,
+    buf: Vec<f32>,
+    phase: f64,
+    started: bool,
+}
+
+impl Resampler {
+    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        Self {
+            in_rate,
+            out_rate,
+            buf: Vec::new(),
+            phase: 0.0,
+            started: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.phase = 0.0;
+        self.started = false;
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.in_rate == self.out_rate
+    }
+
+    /// Emits the remaining lookahead samples and restarts the stream.
+    pub fn drain(&mut self) -> Vec<f32> {
+        let out = self.process(&[], true);
         self.reset();
         out
     }
 
-    fn resample(&mut self, input: &[f32], drain: bool) -> Vec<f32> {
-        let in_rate = self.format.sample_rate();
-        if in_rate == TARGET_RATE {
+    /// Resamples `input`, holding back samples that need lookahead.
+    pub fn process(&mut self, input: &[f32], drain: bool) -> Vec<f32> {
+        let (in_rate, out_rate) = (self.in_rate, self.out_rate);
+        if in_rate == out_rate {
             return input.to_vec();
         }
         if input.is_empty() && (!drain || !self.started) {
             return Vec::new();
         }
-        let ratio = f64::from(TARGET_RATE) / f64::from(in_rate);
-        let step = f64::from(in_rate) / f64::from(TARGET_RATE);
+        let ratio = f64::from(out_rate) / f64::from(in_rate);
+        let step = f64::from(in_rate) / f64::from(out_rate);
         let cutoff = ratio.min(1.0) * 0.99;
         let half = (8.0 / cutoff).ceil() as usize;
         if !self.started {

@@ -266,7 +266,8 @@ fn realtime_pipeline() {
     let stopped = std::iter::repeat_with(|| read_json(&mut s)).nth(3).unwrap();
     assert_eq!(stopped["type"], "input_audio_buffer.speech_stopped");
     assert_eq!(stopped["audio_end_ms"], 260);
-    conversation(model(stub.clone()), stub);
+    conversation(model(stub.clone()), stub.clone());
+    barge_in(stub);
 }
 
 fn conversation(mut model: Model, stub: Arc<Mock>) {
@@ -324,6 +325,161 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     drop(replies.recv_timeout(timeout).unwrap());
     assert_eq!(read_json(&mut s)["type"], "error");
     assert_eq!(read_json(&mut s)["response"]["status"], "failed");
+}
+
+fn until(s: &mut TcpStream, stop: &[&str]) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        out.push(read_json(s));
+        if stop.contains(&out.last().unwrap()["type"].as_str().unwrap()) {
+            return out;
+        }
+    }
+}
+fn pcm_bytes(evs: &[Value]) -> usize {
+    let deltas = evs
+        .iter()
+        .filter(|e| e["type"] == "response.output_audio.delta");
+    deltas
+        .map(|e| {
+            let d = e["delta"].as_str().unwrap();
+            d.len() / 4 * 3 - d.bytes().filter(|&b| b == b'=').count()
+        })
+        .sum()
+}
+fn truncate(s: &mut TcpStream, item: &str, ms: u64, id: &str) -> Value {
+    let raw = format!(
+        r#"{{"type":"conversation.item.truncate","event_id":"{id}","item_id":"{item}","content_index":0,"audio_end_ms":{ms}}}"#
+    );
+    send_frame(s, 1, raw.as_bytes());
+    until(s, &["conversation.item.truncated", "error"])
+        .pop()
+        .unwrap()
+}
+fn user(s: &mut TcpStream, text: &str) {
+    let raw = format!(
+        r#"{{"type":"conversation.item.create","item":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#
+    );
+    send_frame(s, 1, raw.as_bytes());
+    send_frame(s, 1, br#"{"type":"response.create"}"#);
+}
+fn find<'a>(evs: &'a [Value], ty: &str) -> &'a Value {
+    evs.iter()
+        .find(|e| e["type"] == ty)
+        .unwrap_or_else(|| panic!("{ty} missing"))
+}
+fn prompt(ids: Vec<u32>) -> String {
+    ids.into_iter().map(|c| c as u8 as char).collect()
+}
+
+fn barge_in(stub: Arc<Mock>) {
+    let (tx, replies) = std::sync::mpsc::channel();
+    let mut m = model(stub.clone());
+    m.chat = Some(stub.clone());
+    m.generator = Some(Arc::new(Answers(tx)));
+    m.speech = Some(Arc::new(crate::voice_test::Engine));
+    let mut s = start_ws(stub, Some(m));
+    let timeout = std::time::Duration::from_secs(5);
+    assert_eq!(read_json(&mut s)["type"], "session.created");
+    let cfg = r#"{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}},"turn_detection":null}}"#;
+    assert_eq!(ask(&mut s, cfg)["type"], "session.updated");
+    user(&mut s, "U1");
+    let (_, mut sink) = replies.recv_timeout(timeout).unwrap();
+    for text in ["Hello there, my fr", "iend. How are you"] {
+        sink(Step::Token {
+            id: 1,
+            text: text.into(),
+        });
+    }
+    sink(Step::Done {
+        text: "?".into(),
+        finish: Finish::Stop,
+        tokens: 2,
+        cached: 0,
+    });
+    let evs = until(&mut s, &["response.done"]);
+    for t in [
+        "response.output_audio_transcript.delta",
+        "response.output_audio.done",
+    ] {
+        find(&evs, t);
+    }
+    assert!(pcm_bytes(&evs).abs_diff(9600) <= 32);
+    let transcript = find(&evs, "response.output_audio_transcript.done");
+    assert_eq!(
+        transcript["transcript"],
+        "Hello there, my friend. How are you?"
+    );
+    let item = find(&evs, "response.output_audio.delta")["item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (item, ms, id) in [(item.as_str(), 99_999, "t1"), ("nope", 250, "t2")] {
+        assert_eq!(truncate(&mut s, item, ms, id)["error"]["event_id"], id);
+    }
+    let ack = truncate(&mut s, &item, 250, "t3");
+    assert_eq!(
+        (&ack["type"], &ack["audio_end_ms"]),
+        (&"conversation.item.truncated".into(), &250.into())
+    );
+    assert_eq!(
+        truncate(&mut s, &item, 250, "t4")["error"]["event_id"],
+        "t4"
+    );
+    user(&mut s, "U2");
+    let (ids, mut sink) = replies.recv_timeout(timeout).unwrap();
+    let before = prompt(ids);
+    sink(Step::Token {
+        id: 1,
+        text: "Sure thing, one moment. Then".into(),
+    });
+    let mut evs = Vec::new();
+    while pcm_bytes(&evs) < 6390 {
+        evs.push(read_json(&mut s));
+    }
+    let vad = r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":20,"silence_duration_ms":40,"create_response":false}}}}}"#;
+    assert_eq!(ask(&mut s, vad)["type"], "session.updated");
+    let mut mic: Vec<u8> = (0..4800)
+        .flat_map(|i| (((i as f32 * 0.2).sin() * 12000.0) as i16).to_le_bytes())
+        .collect();
+    mic.extend([0u8; 9600]);
+    append(&mut s, &mic);
+    let more = until(&mut s, &["response.done"]);
+    let at = |t: &str| {
+        more.iter()
+            .position(|e| e["type"] == t)
+            .unwrap_or(usize::MAX)
+    };
+    assert!(
+        at("conversation.item.input_audio_transcription.delta")
+            < at("input_audio_buffer.speech_started")
+    );
+    assert!(at("input_audio_buffer.speech_started") < at("response.done"));
+    assert_eq!(more.last().unwrap()["response"]["status"], "cancelled");
+    assert!(!sink(Step::Token {
+        id: 2,
+        text: "late".into()
+    }));
+    let item = find(&evs, "response.output_audio.delta")["item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(truncate(&mut s, &item, 100, "t5")["audio_end_ms"], 100);
+    // Turn 3: history keeps only fully played clauses, marked interrupted.
+    send_frame(&mut s, 1, br#"{"type":"response.create"}"#);
+    let (ids, _) = replies.recv_timeout(timeout).unwrap();
+    let history = prompt(ids);
+    assert!(before.contains("[interrupted]") && !before.contains("How are"));
+    assert_eq!(history.matches("[interrupted]").count(), 2);
+    for spoken in ["Hello there, my friend.", "Sure thing,"] {
+        let rest = &history[history.find(spoken).unwrap() + spoken.len()..];
+        assert!(rest.trim_start().starts_with("[interrupted]"), "{spoken}");
+    }
+    assert!(
+        !history.contains("How are")
+            && !history.contains("one moment")
+            && !history.contains("Then")
+    );
 }
 
 struct StubDiar(usize);

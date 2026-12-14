@@ -2,17 +2,18 @@
 
 use crate::audio::{AudioFormat, AudioIn};
 use crate::dialog::{Action, Dialog};
+use crate::metrics;
 use crate::protocol::{
     ClientEvent, ProtoError, SessionIntent, SessionPatch, SessionState, buffer_cleared,
     buffer_committed, error_event, parse_client, session_event, speech_started, speech_stopped,
     transcript_delta, transcript_done,
 };
-use crate::vad::{EnergyVad, TurnManager, VadAction};
+use crate::vad::{EnergyVad, TurnManager, TurnMarks, VadAction};
 use serde_json::Value;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tessera_http::Drain;
 use tessera_tasks::api::{
     AsrStream, DiarFrameChunk, DiarStream, Refused, StreamAsr, StreamAsrConfig, WordTimestamp,
@@ -40,7 +41,13 @@ pub(crate) struct RealtimeSession {
     turn_samples: usize,
     turn_diar: Vec<DiarFrameChunk>,
     current_speaker: Option<String>,
+    arrived: Instant,
+    marks: Option<TurnMarks>,
     tentative: Option<u32>,
+    started: Option<u64>,
+    interrupt: bool,
+    auto_reply: bool,
+    min_words: usize,
 }
 
 fn dominant_speaker(chunks: &[DiarFrameChunk], range_ms: Option<(f64, f64)>) -> Option<String> {
@@ -132,7 +139,13 @@ impl RealtimeSession {
             turn_samples: 0,
             turn_diar: Vec::new(),
             current_speaker: None,
+            arrived: Instant::now(),
+            marks: None,
             tentative: None,
+            started: None,
+            interrupt: true,
+            auto_reply: true,
+            min_words: 1,
         })
     }
 
@@ -223,6 +236,7 @@ impl RealtimeSession {
     }
 
     fn handle_text(&mut self, text: &str, tx: &WsSender) -> std::io::Result<()> {
+        self.arrived = Instant::now();
         let event = match parse_client(text, self.turns.vad().unwrap_or(self.state.intent.vad())) {
             Ok(ev) => ev,
             Err(err) => return self.send_err(tx, err),
@@ -233,11 +247,6 @@ impl RealtimeSession {
                 patch,
                 config,
             } => {
-                let explicit = config["audio"]["input"]
-                    .get("turn_detection")
-                    .unwrap_or(&config["turn_detection"])
-                    .get("silence_duration_ms")
-                    .is_some();
                 let config = if self.dialog.is_some() {
                     match Action::update(&config) {
                         Ok(action) => Some(action),
@@ -256,7 +265,7 @@ impl RealtimeSession {
                 } else {
                     None
                 };
-                self.apply_update(patch, config, event_id, explicit, tx)
+                self.apply_update(patch, config, event_id, tx)
             }
             ClientEvent::AppendAudio { event_id, audio } => {
                 self.handle_append(&audio, event_id, tx)
@@ -290,7 +299,6 @@ impl RealtimeSession {
         patch: SessionPatch,
         config: Option<Action>,
         event_id: Option<String>,
-        explicit: bool,
         tx: &WsSender,
     ) -> std::io::Result<()> {
         let mut next_asr = self.state.asr.clone();
@@ -348,18 +356,53 @@ impl RealtimeSession {
             self.state.format = fmt;
         }
         if let Some(vad) = patch.vad {
-            self.tentative = None;
-            if let Some(dialog) = &self.dialog {
-                self.turns.semantic(dialog.semantic && !explicit);
-            }
             self.turns.set_vad(vad);
             self.state.vad = vad;
         }
         if let (Some(dialog), Some(config)) = (&self.dialog, config) {
+            if let Action::Configure { detection, .. } = &config {
+                if let Some(on) = detection.interrupt {
+                    self.interrupt = on;
+                }
+                if let Some(on) = detection.respond {
+                    self.auto_reply = on;
+                }
+                if let Some(n) = detection.min_words {
+                    self.min_words = n;
+                }
+                if patch.vad.is_some() {
+                    self.tentative = None;
+                    self.turns
+                        .semantic(dialog.semantic && !detection.explicit_silence);
+                }
+            }
             dialog.send(config)?;
         }
         let eid = self.next_event();
         self.send(tx, session_event(&eid, false, &self.state))
+    }
+
+    fn confirm(&mut self, tx: &WsSender) -> std::io::Result<()> {
+        let Some(start) = self.started else {
+            return Ok(());
+        };
+        let words = self
+            .turn_text
+            .split_whitespace()
+            .filter(|s| s.chars().any(char::is_alphanumeric));
+        if words.take(self.min_words).count() < self.min_words {
+            return Ok(());
+        }
+        self.started = None;
+        let mut ev = speech_started(&self.next_event(), start, &self.current_item);
+        ev["interrupt_response"] = self.interrupt.into();
+        self.send(tx, ev)?;
+        if self.interrupt
+            && let Some(d) = &self.dialog
+        {
+            d.send(Action::Interrupt)?;
+        }
+        Ok(())
     }
 
     fn push_audio(
@@ -403,18 +446,15 @@ impl RealtimeSession {
                     tx,
                     transcript_delta(&eid, &item, &delta.text, spk.as_deref()),
                 )?;
-                self.partial()?;
+                self.confirm(tx)?;
+                if let Some(d) = &self.dialog
+                    && d.semantic
+                    && self.auto_reply
+                {
+                    d.send(Action::Partial(self.turn_text.clone(), self.tentative))?;
+                }
+                metrics::partial(self.arrived);
             }
-        }
-        Ok(())
-    }
-
-    fn partial(&self) -> std::io::Result<()> {
-        if let Some(d) = &self.dialog
-            && d.semantic
-            && !self.turn_text.trim().is_empty()
-        {
-            d.send(Action::Partial(self.turn_text.clone(), self.tentative))?;
         }
         Ok(())
     }
@@ -444,9 +484,13 @@ impl RealtimeSession {
                     audio_start_ms,
                     prefix,
                 } => {
-                    let eid = self.next_event();
-                    let item = self.current_item.clone();
-                    self.send(tx, speech_started(&eid, audio_start_ms, &item))?;
+                    if self.dialog.is_some() {
+                        self.started = Some(audio_start_ms);
+                    } else {
+                        let eid = self.next_event();
+                        let item = self.current_item.clone();
+                        self.send(tx, speech_started(&eid, audio_start_ms, &item))?;
+                    }
                     self.push_audio(&prefix, &event_id, tx)?;
                 }
                 VadAction::Audio(chunk) => {
@@ -454,13 +498,31 @@ impl RealtimeSession {
                 }
                 VadAction::Tentative { epoch } => {
                     self.tentative = Some(epoch);
-                    self.partial()?;
+                    if let Some(d) = &self.dialog
+                        && self.auto_reply
+                        && !self.turn_text.trim().is_empty()
+                    {
+                        d.send(Action::Partial(self.turn_text.clone(), Some(epoch)))?;
+                    }
                 }
-                VadAction::Reopened => self.tentative = None,
-                VadAction::SpeechStopped { audio_end_ms } => {
-                    let eid = self.next_event();
-                    let item = self.current_item.clone();
-                    self.send(tx, speech_stopped(&eid, audio_end_ms, &item))?;
+                VadAction::Reopened => {
+                    self.tentative = None;
+                    if let Some(d) = &self.dialog {
+                        d.send(Action::Resume)?;
+                    }
+                }
+                VadAction::SpeechStopped {
+                    audio_end_ms,
+                    marks,
+                } => {
+                    metrics::endpoint(&marks);
+                    self.marks = Some(marks);
+                    self.tentative = None;
+                    if self.started.is_none() {
+                        let eid = self.next_event();
+                        let item = self.current_item.clone();
+                        self.send(tx, speech_stopped(&eid, audio_end_ms, &item))?;
+                    }
                     self.handle_commit(None, false, tx)?;
                 }
             }
@@ -474,6 +536,7 @@ impl RealtimeSession {
         require_audio: bool,
         tx: &WsSender,
     ) -> std::io::Result<()> {
+        let marks = self.marks.take();
         if require_audio {
             let rem = self.audio.flush();
             if !rem.is_empty() {
@@ -512,6 +575,18 @@ impl RealtimeSession {
         };
         if !tail.text.is_empty() {
             self.turn_text.push_str(&tail.text);
+            if self.started.is_some() {
+                self.confirm(tx)?;
+                if self.started.is_none()
+                    && let Some(mark) = marks
+                {
+                    let eid = self.next_event();
+                    self.send(
+                        tx,
+                        speech_stopped(&eid, mark.last_voiced_ms, &self.current_item),
+                    )?;
+                }
+            }
             let eid = self.next_event();
             let item = self.current_item.clone();
             self.send(
@@ -530,7 +605,6 @@ impl RealtimeSession {
             }
         }
         let transcript = std::mem::take(&mut self.turn_text);
-        self.tentative = None;
         self.turn_audio = false;
         self.turn_samples = 0;
         self.turn_diar.clear();
@@ -546,13 +620,25 @@ impl RealtimeSession {
             tx,
             transcript_done(&eid, &item, &transcript, turn_speaker.as_deref(), &words),
         )?;
+        metrics::transcribed(marks.map_or(self.arrived, |m| m.endpoint));
+        let confirmed = self.started.take().is_none();
+        self.tentative = None;
         if let Some(dialog) = &self.dialog {
-            dialog.transcript(transcript, !require_audio)?;
+            dialog.send(Action::Transcript {
+                text: transcript,
+                marks,
+                transcribed: Instant::now(),
+                respond: confirmed && !require_audio && self.auto_reply,
+            })?;
         }
         Ok(())
     }
 
     fn handle_clear(&mut self, tx: &WsSender) -> std::io::Result<()> {
+        if let Some(d) = &self.dialog {
+            d.send(Action::Resume)?;
+        }
+        self.started = None;
         self.tentative = None;
         self.audio.reset();
         self.turns.reset_all();
