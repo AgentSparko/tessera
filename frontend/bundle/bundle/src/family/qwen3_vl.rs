@@ -47,16 +47,19 @@ fn encoder(
     // Warm cached slice inventory once before pulling weights.
     let _ = offer.slices();
     let tok_path = dir.join("tokenizer.json");
+    let scopes = tessera_engine::sizer::Scopes::current();
     let (text_res, vis_res, tok_res) = std::thread::scope(|scope| {
         let t_tok = scope.spawn(|| Hf::open(&tok_path));
         let t_vis = scope.spawn(|| {
-            pull_raw(
-                &vis_graph,
-                offer.as_ref(),
-                cfg.vision.depth,
-                &[&rules],
-                &|_| None,
-            )
+            scopes.clone().run(|| {
+                pull_raw(
+                    &vis_graph,
+                    offer.as_ref(),
+                    cfg.vision.depth,
+                    &[&rules],
+                    &|_| None,
+                )
+            })
         });
         let text_res = pull_raw(
             &text_graph,

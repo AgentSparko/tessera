@@ -49,3 +49,30 @@ fn user_rules_step() {
     let err = built.err().unwrap().to_string();
     assert!(err.contains("odd.weight has another shape"), "{err}");
 }
+
+struct HeadersOnly(Vec<tessera_checkpoint::Slice>);
+impl tessera_checkpoint::Offer for HeadersOnly {
+    fn slices(&self) -> Vec<tessera_checkpoint::Slice> {
+        self.0.clone()
+    }
+    fn floats(&self, _: &str) -> Result<Vec<f32>, tessera_checkpoint::Error> {
+        panic!("sizing must not read float weights");
+    }
+    fn packed(&self, _: &str) -> Result<Vec<u8>, tessera_checkpoint::Error> {
+        panic!("sizing must not read packed weights");
+    }
+}
+
+#[test]
+fn sizing_skips_reads() {
+    let mut cfg = tessera_engine::decoder::Config::toy(1, 8);
+    cfg.tied = false;
+    let g = tessera_engine::decoder::stepper::<tessera_engine::Norm, tessera_engine::shared::Swiglu>(
+        &cfg,
+    );
+    let offer = HeadersOnly(offered(&g, false));
+    let _guard = tessera_engine::sizer::sizing();
+    let (weights, pins) = pull(&g, &offer, 1, &[]).unwrap();
+    assert!(weights.is_empty());
+    assert_eq!(pins.weights.name(), "f32");
+}

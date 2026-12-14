@@ -624,6 +624,9 @@ pub fn pull_raw(
     rules: &[&[Rule]],
     shares: &dyn Fn(u32) -> Option<WeightShare>,
 ) -> Result<(Vec<Loaded>, Pins), Failure> {
+    if tessera_engine::sizer::counting() {
+        return Ok((Vec::new(), pins(graph, offer, layers, rules)?));
+    }
     let slices = offer.slices();
     let claims = names::resolve_offer(graph, offer, &slices, rules)?;
     let by_name: std::collections::HashMap<_, _> =
