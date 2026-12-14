@@ -35,14 +35,36 @@ pub(super) fn unstack_layers(all: &[f32], layers: usize, streams: usize, s: usiz
 type Replies = Vec<Result<ChunkReply, String>>;
 
 impl WorkerState {
+    fn caches_valid(&self, r: &ChunkReq) -> bool {
+        let e = &self.cfg.encoder;
+        let kv = e.layers as usize * e.heads as usize * e.head_dim() as usize * e.cache_cap();
+        let conv = e.layers as usize * (e.conv_kernel - 1) as usize * e.hidden as usize;
+        let dh = self.cfg.decoder_hidden as usize;
+        let st = self.cfg.decoder_layers as usize * dh;
+        r.k_cache.len() == kv
+            && r.v_cache.len() == kv
+            && r.conv_cache.len() == conv
+            && r.dec_out.len() == dh
+            && r.h_state.len() == st
+            && r.c_state.len() == st
+    }
+
     /// Runs same-shape chunks together, answering each stream.
     pub fn run_chunks(&mut self, reqs: Vec<ChunkReq>) {
-        if reqs.is_empty() {
+        let mut valid = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            if self.caches_valid(&r) {
+                valid.push(r);
+            } else {
+                let _ = r.reply.send(Err("asr stream cache length mismatch".into()));
+            }
+        }
+        if valid.is_empty() {
             return;
         }
         let started = Instant::now();
-        let to: Vec<_> = reqs.iter().map(|r| (r.clock, r.reply.clone())).collect();
-        match self.chunk_batch(reqs) {
+        let to: Vec<_> = valid.iter().map(|r| (r.clock, r.reply.clone())).collect();
+        match self.chunk_batch(valid) {
             Ok(outs) => {
                 BATCHES.add(1);
                 for ((clock, reply), out) in to.into_iter().zip(outs) {

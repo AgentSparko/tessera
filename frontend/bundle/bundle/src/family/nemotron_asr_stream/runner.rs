@@ -528,10 +528,17 @@ impl NemotronAsrSession {
             next_mel_cache,
             q_len,
         } = inflight;
-        let out = rx
-            .recv()
-            .map_err(|_| AsrStreamError::Runtime("asr worker dropped reply".into()))?
-            .map_err(AsrStreamError::Runtime)?;
+        let out = match rx.recv() {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                self.init_caches();
+                return Err(AsrStreamError::Runtime(e));
+            }
+            Err(_) => {
+                self.init_caches();
+                return Err(AsrStreamError::Runtime("asr worker dropped reply".into()));
+            }
+        };
         let cache_cap = self.cfg.encoder.cache_cap();
 
         let frame_base = self.total_enc_frames;
@@ -562,11 +569,18 @@ impl NemotronAsrSession {
         t_mel: usize,
     ) -> Result<(Vec<u32>, Vec<usize>), AsrStreamError> {
         let (req, inflight) = self.begin_chunk(mels, t_mel);
-        self.jobs
+        let sent = self
+            .jobs
             .lock()
-            .map_err(|_| AsrStreamError::Runtime("asr worker poisoned".into()))?
-            .send(Job::Chunk(Box::new(req)))
-            .map_err(|_| AsrStreamError::Runtime("asr worker stopped".into()))?;
+            .map_err(|_| AsrStreamError::Runtime("asr worker poisoned".into()))
+            .and_then(|jobs| {
+                jobs.send(Job::Chunk(Box::new(req)))
+                    .map_err(|_| AsrStreamError::Runtime("asr worker stopped".into()))
+            });
+        if let Err(err) = sent {
+            self.init_caches();
+            return Err(err);
+        }
         self.finish_chunk(inflight)
     }
 

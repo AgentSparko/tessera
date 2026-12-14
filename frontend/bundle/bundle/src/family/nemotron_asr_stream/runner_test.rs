@@ -123,18 +123,17 @@ fn runner_parity() {
         language: l.map(Into::into),
         lookahead,
     };
-    let e1 = r.open_stream(&mk(Some("zz"), None)).err();
-    let e2 = r.open_stream(&mk(None, Some(99))).err();
-    assert!(matches!(e1, Some(AsrStreamError::InvalidConfig { .. })));
-    assert!(matches!(e2, Some(AsrStreamError::InvalidConfig { .. })));
+    for bad in [mk(Some("zz"), None), mk(None, Some(99))] {
+        assert!(matches!(
+            r.open_stream(&bad),
+            Err(AsrStreamError::InvalidConfig { .. })
+        ));
+    }
 
     let pcm: Vec<f32> = (0..9120).map(|i| (i as f32 * 0.031).sin() * 0.25).collect();
     let scfg = mk(Some("en"), Some(3));
     let off = r.encode_offline(&pcm, &scfg).unwrap();
-    assert_eq!(
-        (off.enc_frames, off.mel_frames, off.mel.len()),
-        (9, 58, 58 * 128)
-    );
+    assert!(off.enc_frames == 9 && off.mel_frames == 58 && off.mel.len() == 58 * 128);
     assert_eq!(r.transcribe(&pcm, &scfg).unwrap(), off.text);
 
     let mut s1 = r.open_stream(&scfg).unwrap();
@@ -151,8 +150,7 @@ fn runner_parity() {
     let _ = s2.flush().unwrap();
     assert!(tail.is_final && s1.tokens() == off.token_ids.as_slice());
     assert_eq!((text, s1.valid_cache()), (off.text, 8));
-    assert_eq!(s1.k_cache_layer0().len(), 256);
-    assert_eq!(s1.v_cache_layer0().len(), 256);
+    assert!(s1.k_cache_layer0().len() == 256 && s1.v_cache_layer0().len() == 256);
     assert!(max_abs_diff(s1.last_enc_hidden(), &off.enc_hidden[128..256]) < 1e-3);
     assert!(max_abs_diff(s1.last_enc_proj(), &off.enc_proj[64..128]) < 1e-3);
     s1.reset().unwrap();
@@ -163,15 +161,12 @@ fn runner_parity() {
     fs::write(dir.join("words_tok.json"), tok_json).unwrap();
     let hf = tessera_tokenize::hf::Hf::open(&dir.join("words_tok.json")).unwrap();
     let ws = super::words::words_from_tokens(&hf, &[0, 1, 2, 3], &[1, 2, 5, 8], 0.08, 0.70);
-    assert_eq!(ws.len(), 4);
-    assert_eq!(
-        (ws[0].word.as_str(), ws[1].word.as_str()),
-        ("hello", "world")
-    );
+    let names: Vec<_> = ws.iter().map(|w| w.word.as_str()).collect();
+    assert_eq!(names, ["hello", "world", "a", "b"]);
     assert!((ws[0].start - 0.08).abs() < 1e-9 && (ws[0].end - 0.24).abs() < 1e-9);
-    assert!((ws[1].start - 0.40).abs() < 1e-9 && (ws[1].end - 0.48).abs() < 1e-9);
-    assert_eq!((ws[2].word.as_str(), ws[3].word.as_str()), ("a", "b"));
-    assert!(ws[3].end <= 0.70);
+    assert!(
+        (ws[1].start - 0.40).abs() < 1e-9 && (ws[1].end - 0.48).abs() < 1e-9 && ws[3].end <= 0.70
+    );
     assert!(super::words::words_from_tokens(&hf, &[0], &[], 0.08, 1.0).is_empty());
 
     let win = CounterWindow::start(&metrics::ASR_STREAM);
@@ -179,11 +174,7 @@ fn runner_parity() {
     let _ = (s3.push_pcm_16k(&pcm).unwrap(), s3.flush().unwrap());
     let d = win.finish();
     let chunks = d["tessera:asr_stream_chunks_total"];
-    assert!(chunks >= 2);
-    assert_eq!(
-        d["tessera:asr_stream_chunk_budget_us_total"],
-        chunks * 80_000
-    );
+    assert!(chunks >= 2 && d["tessera:asr_stream_chunk_budget_us_total"] == chunks * 80_000);
     assert!(d["tessera:asr_stream_chunk_queue_us_total"] <= d["tessera:asr_stream_chunk_us_total"]);
     let text = tessera_engine::metrics::text();
     assert!(text.contains("# TYPE tessera:asr_stream_chunk_deadline_misses_total counter"));
@@ -215,25 +206,26 @@ fn batched_sessions_match() {
     let win = CounterWindow::start(&metrics::ASR_STREAM);
     for round in 0..8 {
         for i in (0..3).filter(|&i| round == if i < 2 { 0 } else { 2 }) {
-            solo[i].buffer_pcm(&tone(i, 24_000));
-            both[i].buffer_pcm(&tone(i, 24_000));
+            let p = tone(i, 24_000);
+            solo[i].buffer_pcm(&p);
+            both[i].buffer_pcm(&p);
         }
         let (mut reqs, mut flights) = (Vec::new(), Vec::new());
         for i in 0..3 {
-            let (Some((mels, t)), _) = (both[i].pop_mel_chunk(false), solo[i].pop_mel_chunk(false))
-            else {
+            let Some((m, t)) = both[i].pop_mel_chunk(false) else {
                 continue;
             };
-            let (req, flight) = solo[i].begin_chunk(&mels, t);
-            w.run_chunks(vec![req]);
-            solo[i].finish_chunk(flight).unwrap();
-            let (req, flight) = both[i].begin_chunk(&mels, t);
-            reqs.push(req);
-            flights.push((i, flight));
+            let _ = solo[i].pop_mel_chunk(false);
+            let (r0, f0) = solo[i].begin_chunk(&m, t);
+            w.run_chunks(vec![r0]);
+            solo[i].finish_chunk(f0).unwrap();
+            let (r1, f1) = both[i].begin_chunk(&m, t);
+            reqs.push(r1);
+            flights.push((i, f1));
         }
         w.run_chunks(reqs);
-        for (i, flight) in flights {
-            both[i].finish_chunk(flight).unwrap();
+        for (i, fl) in flights {
+            both[i].finish_chunk(fl).unwrap();
         }
         for (a, b) in solo.iter().zip(&both) {
             assert_eq!((a.tokens(), a.valid_cache()), (b.tokens(), b.valid_cache()));
@@ -244,17 +236,26 @@ fn batched_sessions_match() {
     assert!(d["tessera:asr_stream_batches_total"] < d["tessera:asr_stream_chunks_total"]);
     // Threads with mixed lookaheads share the queue.
     let run = |i: usize| {
-        let mut sess = open(&r, ["en", "de", "es", "auto"][i], i % 2 * 3);
-        for c in tone(i, 20_000).chunks(1000) {
-            sess.push_pcm_16k(c).unwrap();
-        }
-        sess.tokens().to_vec()
+        let mut s = open(&r, ["en", "de", "es", "auto"][i], i % 2 * 3);
+        tone(i, 20_000)
+            .chunks(1000)
+            .for_each(|c| _ = s.push_pcm_16k(c).unwrap());
+        s.tokens().to_vec()
     };
     let want: Vec<_> = (0..4).map(&run).collect();
     let got: Vec<_> = std::thread::scope(|sc| {
-        let run = &run;
         let hs: Vec<_> = (0..4).map(|i| sc.spawn(move || run(i))).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     assert_eq!(want, got);
+    let step = |s: &mut NemotronAsrSession, i: usize| {
+        s.buffer_pcm(&tone(i, 8_000));
+        let (m, t) = s.pop_mel_chunk(false).unwrap();
+        s.begin_chunk(&m, t)
+    };
+    let ((r0, f0), (mut r1, f1)) = (step(&mut both[0], 0), step(&mut both[1], 1));
+    r1.k_cache.clear();
+    w.run_chunks(vec![r0, r1]);
+    assert!(both[0].finish_chunk(f0).is_ok() && both[1].finish_chunk(f1).is_err());
+    assert!(both[1].push_pcm_16k(&tone(1, 8_000)).is_ok());
 }
