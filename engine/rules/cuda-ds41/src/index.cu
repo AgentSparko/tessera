@@ -400,11 +400,31 @@ TESSERA_FN void dsi_score_tc(
         }
         return;
     }
+    u64 c_row = u64(m) * u64(cand_stride) + u64(cand_off);
     u32 c_lim = (has_cand != 0u) ? c_end : min(c_end, klen);
-    if (has_cand != 0u && c_lim < c_end) {
-        for (u32 c = c_lim + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
-            scores[sc_base + c] = attn_neg_inf();
+    if (has_cand != 0u) {
+        u32 cb0 = c_begin / bs;
+        u32 cb1 = min((c_end + bs - 1u) / bs, cand_len);
+        u32 last = c_begin;
+        for (u32 cb = cb0 + tid; cb < cb1; cb += DS_IDX_SCORE_THREADS) {
+            u32 b = cand[c_row + cb];
+            if (b != 0xFFFFFFFFu && u64(b) * u64(bs) < u64(klen)) {
+                last = max(last, min((cb + 1u) * bs, c_end));
+            }
         }
+#pragma unroll
+        for (u32 o = 16u; o > 0u; o >>= 1u) last = max(last, __shfl_xor_sync(0xFFFFFFFFu, last, o));
+        if (lane == 0u) sm.red[warp][0] = __uint_as_float(last);
+        prim::block_sync();
+        c_lim = max(max(__float_as_uint(sm.red[0][0]), __float_as_uint(sm.red[1][0])),
+                    max(__float_as_uint(sm.red[2][0]), __float_as_uint(sm.red[3][0])));
+        if (c_lim < c_end) {
+            for (u32 c = c_lim + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
+                scores[sc_base + c] = attn_neg_inf();
+            }
+        }
+        if (c_lim <= c_begin) return;
+        prim::block_sync();
     }
 
     u32 rg = lane >> 2u, t = lane & 3u, col = t << 1u;
@@ -428,7 +448,6 @@ TESSERA_FN void dsi_score_tc(
     w0 = dsi_ld_f(w, u64(m) * u64(ih) + h_part * 16u + rg, w_fmt);
     w8 = dsi_ld_f(w, u64(m) * u64(ih) + h_part * 16u + rg + 8u, w_fmt);
 
-    u64 c_row = u64(m) * u64(cand_stride) + u64(cand_off);
     auto load_tile = [&](u32 st, u32 j0) {
         u32 kr = tid >> 3u;
         u32 c8 = tid & 7u;

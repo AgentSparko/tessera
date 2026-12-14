@@ -14,7 +14,7 @@ use tessera_lower::{
 const IDX_SRC: &str = include_str!("index.cu");
 const SCORE_THREADS: usize = 128;
 const SEL_THREADS: usize = 256;
-const SCRATCH_FLOATS: usize = 4 * 1024 * 1024;
+const SCRATCH_FLOATS: usize = 16 * 1024 * 1024;
 const MAX_PICK: usize = 2048;
 
 tessera_device::device_module!(ds41_idx_mod = Cuda("ds41_index.cu", IDX_SRC, LOCAL));
@@ -290,20 +290,16 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     };
     let cand_off = (cfg.cand_off as usize).min(cand_stride);
     let cand_len = cand_stride.saturating_sub(cand_off);
+    let live_cols = (live_ctx.most().min(context) / ratio).max(1);
     let max_cols = if cfg.has_cand {
         (cand_len * bs).max(1)
     } else {
-        (context / ratio).max(1)
+        live_cols
     };
     let rows = total_rows.most().max(1);
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let auto_batch = (SCRATCH_FLOATS / max_cols).clamp(1, rows);
     let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
-    let auto_tc = max_cols
-        .div_ceil(96usize.div_ceil(batch).max(1))
-        .next_multiple_of(32)
-        .clamp(32, 2048);
-    let tile_cols = tune.tile_cols(|| auto_tc).next_multiple_of(32).max(32);
     let tc = id == 128 && ih >= 16 && ih.is_multiple_of(16);
     let mx8 = tc
         && !cfg.has_cand
@@ -312,6 +308,12 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && matches!(k_fmt, 2 | 4)
         && tune.mx8() != 0
         && tree.chip.starts_with("sm_12");
+    let score_y = if mx8 { batch.div_ceil(4) } else { batch };
+    let auto_tc = max_cols
+        .div_ceil(96usize.div_ceil(score_y).max(1))
+        .next_multiple_of(32)
+        .clamp(32, 2048);
+    let tile_cols = tune.tile_cols(|| auto_tc).next_multiple_of(32).max(32);
 
     let mut reads = vec![Read::Node(q), Read::Node(w), k_read];
     if cfg.has_cand {
