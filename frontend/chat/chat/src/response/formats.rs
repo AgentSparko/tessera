@@ -686,7 +686,7 @@ fn valid_tag_body(
             return None;
         }
         let tag_type = TagType::parse(kind);
-        if matches!(tag_type, TagType::Object | TagType::Array)
+        if tag_type.is_structured()
             && let Some(d) = delims
         {
             let (at, len) =

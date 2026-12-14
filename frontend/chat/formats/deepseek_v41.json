@@ -1,0 +1,36 @@
+{
+  "requires": [
+    "｜DSML｜"
+  ],
+  "fields": {
+    "content": {
+      "close": "<｜end▁of▁sentence｜>",
+      "content": "text"
+    },
+    "thinking": {
+      "open": "<think>",
+      "close": "</think>",
+      "content": "text"
+    },
+    "tool_calls": {
+      "outer": [
+        "<｜DSML｜ calls>",
+        "</｜DSML｜ calls>"
+      ],
+      "open_pattern": "<｜DSML｜ invoke\\s+name=\"(?P<name>[^\"]+)\">",
+      "call_prefix": "\n<｜DSML｜ invoke name=\"{name}\">\n",
+      "close": "</｜DSML｜ invoke>",
+      "content": "tags",
+      "content_args": {
+        "pattern": "(?s)<｜DSML｜ parameter name=\"(?P<key>[^\"]+)\" string=\"(?P<type>[^\"]+)\">(?P<value>.*?)</｜DSML｜ parameter>"
+      },
+      "transform": {
+        "type": "function",
+        "function": {
+          "name": "{name}",
+          "arguments": "{content}"
+        }
+      }
+    }
+  }
+}

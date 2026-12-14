@@ -1,0 +1,680 @@
+{
+  "templates": {
+    "ds41_1214": "{#- DeepSeek-V4.1 chat template, ported from encoding/encoding.py in the model repo.\n    Extra kwargs: thinking_mode (\"thinking\" | \"chat\", default \"thinking\"; thinking=true/false and enable_thinking=true/false\n    are accepted as aliases), drop_thinking (default true), reasoning_effort (int in [1, 100] or \"low\"/\"high\"/\"max\",\n    default \"high\"; the OpenAI values \"none\"/\"minimal\"/\"medium\"/\"xhigh\" map like DeepSeek's Chat Completions adapter, and\n    \"none\" turns thinking off unless it is set explicitly). Assistant reasoning is read from reasoning_content, or from\n    thinking as an alias. Tool call arguments must be dicts. -#}\n{%- set IMG = \"<｜deepseek_image｜>\" -%}\n{%- set DSML = \"｜DSML｜\" -%}\n\n{%- if thinking_mode is not defined -%}\n    {%- if thinking is defined and thinking is not none -%}\n        {%- set thinking_mode = \"thinking\" if thinking else \"chat\" -%}\n    {%- elif enable_thinking is defined and enable_thinking is not none -%}\n        {%- set thinking_mode = \"thinking\" if enable_thinking else \"chat\" -%}\n    {%- else -%}\n        {%- set thinking_mode = \"chat\" if (reasoning_effort is defined and reasoning_effort == \"none\") else \"thinking\" -%}\n    {%- endif -%}\n{%- endif -%}\n{%- if thinking_mode not in [\"chat\", \"thinking\"] -%}\n    {{- raise_exception(\"Invalid thinking_mode `\" ~ thinking_mode ~ \"`, should be \\\"chat\\\" or \\\"thinking\\\"\") -}}\n{%- endif -%}\n{%- if drop_thinking is not defined -%}{%- set drop_thinking = true -%}{%- endif -%}\n{%- if add_generation_prompt is not defined -%}{%- set add_generation_prompt = false -%}{%- endif -%}\n{%- if tools is not defined -%}{%- set tools = none -%}{%- endif -%}\n\n{%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = \"high\" -%}{%- endif -%}\n{%- set effort_map = {\"none\": 75, \"minimal\": 50, \"low\": 50, \"medium\": 75, \"high\": 75, \"xhigh\": 75, \"max\": 100} -%}\n{%- if reasoning_effort is string and reasoning_effort in effort_map -%}\n    {%- set budget = effort_map[reasoning_effort] -%}\n{%- elif reasoning_effort is integer and 1 <= reasoning_effort <= 100 -%}\n    {%- set budget = reasoning_effort -%}\n{%- else -%}\n    {{- raise_exception(\"Invalid reasoning effort: \" ~ reasoning_effort ~ \", should be int within [1,100] or one of \\\"low\\\", \\\"high\\\", \\\"max\\\"\") -}}\n{%- endif -%}\n\n{#- Text of text/image blocks joined by blank lines; other block types are dropped. -#}\n{%- macro joined_text(blocks) -%}\n    {%- set jt = namespace(parts=[]) -%}\n    {%- for b in blocks -%}\n        {%- if b.type == \"text\" -%}\n            {%- if IMG in (b.text or \"\") -%}{{- raise_exception(\"Text block contains image placeholder \" ~ IMG ~ \". Images should be separate content blocks.\") -}}{%- endif -%}\n            {%- set jt.parts = jt.parts + [b.text or \"\"] -%}\n        {%- elif b.type in [\"image\", \"image_url\"] -%}\n            {%- set jt.parts = jt.parts + [IMG] -%}\n        {%- endif -%}\n    {%- endfor -%}\n    {{- jt.parts | join(\"\\n\\n\") -}}\n{%- endmacro -%}\n\n{#- Splits/validates \"ns::name\" against an explicit namespace and returns the qualified name. -#}\n{%- macro qualified_name(name, ns) -%}\n    {%- if ns is mapping -%}{%- set ns = ns.name -%}{%- endif -%}\n    {%- set parts = name.split(\"::\", 1) -%}\n    {%- if parts | length == 2 -%}\n        {%- if ns is not none and ns != parts[0] -%}{{- raise_exception(\"Conflicting tool namespaces: \" ~ ns ~ \" != \" ~ parts[0]) -}}{%- endif -%}\n        {%- set ns = parts[0] -%}\n        {%- set name = parts[1] -%}\n    {%- endif -%}\n    {%- if \"::\" in name -%}{{- raise_exception(\"Tool name must not contain '::': \" ~ name) -}}{%- endif -%}\n    {%- if ns is not none and \"::\" in ns -%}{{- raise_exception(\"Tool namespace must not contain '::': \" ~ ns) -}}{%- endif -%}\n    {{- name if ns is none else ns ~ \"::\" ~ name -}}\n{%- endmacro -%}\n\n{%- macro render_tools(tool_list) -%}\n    {%- set ts = namespace(schemas=[]) -%}\n    {%- for tool in tool_list -%}\n        {%- set fn = tool.function if tool.function is defined else tool -%}\n        {%- set ns = tool.namespace if tool.namespace is defined and tool.namespace is not none else fn.get(\"namespace\") -%}\n        {%- set schema = namespace(d={}) -%}\n        {%- for k, v in fn.items() if k != \"namespace\" -%}{%- set schema.d = dict(schema.d, **{k: v}) -%}{%- endfor -%}\n        {%- set schema.d = dict(schema.d, name=qualified_name(fn.name, ns)) -%}\n        {%- if ns is mapping and ns.description -%}\n            {%- set schema.d = dict(schema.d, description=ns.description ~ \"\\n\" ~ (fn.description or \"\")) -%}\n        {%- endif -%}\n        {%- set ts.schemas = ts.schemas + [schema.d | tojson] -%}\n    {%- endfor -%}\n    {{- \"## Tools\\n\\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \\\"<｜DSML｜ calls>\\\" block like the following:\\n\\n<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"$TOOL_NAME\\\">\\n<｜DSML｜ parameter name=\\\"$PARAMETER_NAME\\\" string=\\\"true|false\\\">$PARAMETER_VALUE</｜DSML｜ parameter>\\n...\\n</｜DSML｜ invoke>\\n<｜DSML｜ invoke name=\\\"$TOOL_NAME2\\\">\\n...\\n</｜DSML｜ invoke>\\n</｜DSML｜ calls>\\n\\nString parameters should be specified as is and set `string=\\\"true\\\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\\\"false\\\"`.\\n\\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\\n\\nOtherwise, output directly after </think> with tool calls or final response.\\n\\n### Available Tool Schemas\\n\\n\" -}}\n    {{- ts.schemas | join(\"\\n\") -}}\n    {{- \"\\n\\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\\n\" -}}\n{%- endmacro -%}\n\n{#- 1. Merge tool results (and consecutive user turns) into user messages made of content blocks. -#}\n{%- set mns = namespace(list=[]) -%}\n{%- for msg in messages -%}\n    {%- set content = msg.get(\"content\") -%}\n    {%- if msg.role == \"user\" and msg.get(\"content_blocks\") is not none -%}\n        {%- set content = msg.content_blocks -%}\n    {%- elif msg.role == \"tool\" and msg.get(\"content_blocks\") and content is not string -%}\n        {%- set content = msg.content_blocks -%}\n    {%- endif -%}\n    {%- set is_blocks = content is iterable and content is not string and content is not mapping -%}\n    {%- if content is string and IMG in content -%}\n        {{- raise_exception(\"Message content contains image special token \" ~ IMG ~ \". Images should be provided as image content blocks.\") -}}\n    {%- endif -%}\n    {%- set rc = msg.reasoning_content if msg.get(\"reasoning_content\") is not none else msg.get(\"thinking\") -%}\n    {%- if rc is string and IMG in rc -%}\n        {{- raise_exception(\"reasoning_content contains image special token \" ~ IMG) -}}\n    {%- endif -%}\n    {%- set prev = mns.list[-1] if mns.list else none -%}\n    {%- if msg.role == \"tool\" -%}\n        {%- set tblock = {\"type\": \"tool_result\", \"tool_use_id\": msg.get(\"tool_call_id\", \"\"), \"content\": content if is_blocks else (content or \"\")} -%}\n        {%- if prev is not none and prev.role == \"user\" -%}\n            {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + [tblock])] -%}\n        {%- else -%}\n            {%- set mns.list = mns.list + [{\"role\": \"user\", \"content_blocks\": [tblock]}] -%}\n        {%- endif -%}\n    {%- elif msg.role == \"user\" -%}\n        {%- set blocks = content if is_blocks else [{\"type\": \"text\", \"text\": content or \"\"}] -%}\n        {%- if prev is not none and prev.role == \"user\" and prev.get(\"task\") is none -%}\n            {%- set mns.list = mns.list[:-1] + [dict(prev, content_blocks=prev.content_blocks + blocks)] -%}\n        {%- else -%}\n            {%- set mns.list = mns.list + [dict(msg, content_blocks=blocks)] -%}\n        {%- endif -%}\n    {%- else -%}\n        {%- set mns.list = mns.list + [msg] -%}\n    {%- endif -%}\n{%- endfor -%}\n\n{#- Top-level tools attach to a leading system message, or to a new empty one. -#}\n{%- if tools -%}\n    {%- if mns.list and mns.list[0].role == \"system\" -%}\n        {%- if not mns.list[0].get(\"tools\") -%}{%- set mns.list = [dict(mns.list[0], tools=tools)] + mns.list[1:] -%}{%- endif -%}\n    {%- else -%}\n        {%- set mns.list = [{\"role\": \"system\", \"content\": \"\", \"tools\": tools}] + mns.list -%}\n    {%- endif -%}\n{%- endif -%}\n\n{#- 2. Reorder tool results to match the tool_calls order of the preceding assistant message. -#}\n{%- set sns = namespace(list=[], ids=[]) -%}\n{%- for m in mns.list -%}\n    {%- if m.role == \"assistant\" and m.get(\"tool_calls\") -%}\n        {%- set sns.ids = [] -%}\n        {%- for tc in m.tool_calls -%}\n            {%- set sns.ids = sns.ids + [tc.get(\"id\") or tc.get(\"function\", {}).get(\"id\", \"\")] -%}\n        {%- endfor -%}\n        {%- set sns.list = sns.list + [m] -%}\n    {%- elif m.role == \"user\" and m.content_blocks -%}\n        {%- set tb = namespace(blocks=[]) -%}\n        {%- for b in m.content_blocks if b.type == \"tool_result\" -%}\n            {%- set order = namespace(idx=0) -%}\n            {%- for tc_id in sns.ids -%}\n                {%- if tc_id and tc_id == b.get(\"tool_use_id\", \"\") -%}{%- set order.idx = loop.index0 -%}{%- endif -%}\n            {%- endfor -%}\n            {%- set tb.blocks = tb.blocks + [dict(b, _order=order.idx)] -%}\n        {%- endfor -%}\n        {%- if tb.blocks | length > 1 -%}\n            {%- set sorted_blocks = tb.blocks | sort(attribute=\"_order\") -%}\n            {%- set rb = namespace(blocks=[], i=0) -%}\n            {%- for b in m.content_blocks -%}\n                {%- if b.type == \"tool_result\" -%}\n                    {%- set rb.blocks = rb.blocks + [sorted_blocks[rb.i]] -%}\n                    {%- set rb.i = rb.i + 1 -%}\n                {%- else -%}\n                    {%- set rb.blocks = rb.blocks + [b] -%}\n                {%- endif -%}\n            {%- endfor -%}\n            {%- set sns.list = sns.list + [dict(m, content_blocks=rb.blocks)] -%}\n        {%- else -%}\n            {%- set sns.list = sns.list + [m] -%}\n        {%- endif -%}\n    {%- else -%}\n        {%- set sns.list = sns.list + [m] -%}\n    {%- endif -%}\n{%- endfor -%}\n{%- set msgs = sns.list -%}\n\n{#- Mid-conversation system messages count as user turns; user messages holding only tool results do not.\n    Tools anywhere disable drop_thinking. -#}\n{%- set state = namespace(last_user=-1, has_tools=false) -%}\n{%- for m in msgs -%}\n    {%- set starts_turn = (m.role == \"system\" and loop.index0 > 0) -%}\n    {%- if m.role == \"user\" -%}\n        {%- set turn = namespace(found=not m.content_blocks) -%}\n        {%- for b in m.content_blocks or [] -%}\n            {%- if b.type in [\"text\", \"image\", \"image_url\"] -%}{%- set turn.found = true -%}{%- endif -%}\n        {%- endfor -%}\n        {%- set starts_turn = turn.found -%}\n    {%- endif -%}\n    {%- if starts_turn -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}\n    {%- if m.get(\"tools\") -%}{%- set state.has_tools = true -%}{%- endif -%}\n{%- endfor -%}\n{%- set effective_drop = drop_thinking and not state.has_tools -%}\n{%- set thinking = thinking_mode == \"thinking\" -%}\n\n{{- \"<｜begin▁of▁sentence｜>\" -}}\n{#- 3. Render each message. -#}\n{%- for m in msgs -%}\n    {%- set idx = loop.index0 -%}\n    {%- set content = m.get(\"content\") -%}\n    {%- if m.role != \"user\" and content is not string and m.get(\"content_blocks\") -%}{%- set content = m.content_blocks -%}{%- endif -%}\n    {%- if content is iterable and content is not string and content is not mapping -%}{%- set content = joined_text(content) -%}{%- endif -%}\n\n    {%- if idx == 0 -%}\n        {%- if thinking or m.role == \"system\" -%}{{- \"<｜System｜>\" -}}{%- endif -%}\n        {%- if thinking -%}{{- \"Reasoning Effort: \" ~ budget ~ \" (range 1-100, the higher the value, the more thorough the reasoning)\\n\\n\" -}}{%- endif -%}\n    {%- endif -%}\n\n    {%- if m.role == \"system\" -%}\n        {%- if idx > 0 -%}{{- \"<｜System｜>\" -}}{%- endif -%}\n        {{- content or \"\" -}}\n        {%- if m.get(\"tools\") -%}{{- \"\\n\\n\" ~ render_tools(m.tools) -}}{%- endif -%}\n        {%- if m.get(\"response_format\") -%}\n            {{- \"\\n\\n## Response Format:\\n\\nYou MUST strictly adhere to the following schema to reply:\\n\" ~ (m.response_format | tojson) -}}\n        {%- endif -%}\n\n    {%- elif m.role == \"user\" -%}\n        {{- \"<｜User｜>\" -}}\n        {%- set up = namespace(parts=[]) -%}\n        {%- for b in m.content_blocks -%}\n            {%- if b.type == \"text\" -%}\n                {%- if IMG in (b.text or \"\") -%}{{- raise_exception(\"Text block contains image placeholder \" ~ IMG ~ \". Images should be separate content blocks.\") -}}{%- endif -%}\n                {%- set up.parts = up.parts + [b.text or \"\"] -%}\n            {%- elif b.type in [\"image\", \"image_url\"] -%}\n                {%- set up.parts = up.parts + [IMG] -%}\n            {%- elif b.type == \"tool_result\" -%}\n                {%- set tc = b.get(\"content\", \"\") -%}\n                {%- if tc is iterable and tc is not string and tc is not mapping -%}\n                    {%- set sub = namespace(parts=[]) -%}\n                    {%- for s in tc -%}\n                        {%- if s.type == \"text\" -%}\n                            {%- if IMG in (s.get(\"text\") or \"\") -%}{{- raise_exception(\"Text block contains image placeholder \" ~ IMG ~ \". Images should be separate content blocks.\") -}}{%- endif -%}\n                            {%- set sub.parts = sub.parts + [s.get(\"text\") or \"\"] -%}\n                        {%- elif s.type in [\"image\", \"image_url\"] -%}{%- set sub.parts = sub.parts + [IMG] -%}\n                        {%- else -%}{%- set sub.parts = sub.parts + [\"[Unsupported \" ~ s.type ~ \"]\"] -%}\n                        {%- endif -%}\n                    {%- endfor -%}\n                    {%- set tc = sub.parts | join(\"\\n\\n\") -%}\n                {%- endif -%}\n                {%- set up.parts = up.parts + [\"<tool_result>\" ~ tc ~ \"</tool_result>\"] -%}\n            {%- else -%}\n                {%- set up.parts = up.parts + [\"[Unsupported \" ~ b.type ~ \"]\"] -%}\n            {%- endif -%}\n        {%- endfor -%}\n        {{- up.parts | join(\"\\n\\n\") -}}\n\n    {%- elif m.role == \"latest_reminder\" -%}\n        {{- \"<｜latest_reminder｜>\" ~ content -}}\n\n    {%- elif m.role == \"assistant\" -%}\n        {%- set prev_has_task = idx > 0 and msgs[idx - 1].get(\"task\") is not none -%}\n        {%- if thinking and not prev_has_task and (not effective_drop or idx > state.last_user) -%}\n            {{- ((m.reasoning_content if m.get(\"reasoning_content\") is not none else m.get(\"thinking\")) or \"\") ~ \"</think>\" -}}\n        {%- endif -%}\n        {{- content or \"\" -}}\n        {%- if m.get(\"tool_calls\") -%}\n            {%- set tcs = namespace(lines=[]) -%}\n            {%- for tc in m.tool_calls -%}\n                {%- set fn = tc.function -%}\n                {%- set params = namespace(lines=[]) -%}\n                {%- if fn.arguments is string -%}{{- raise_exception(\"Tool call arguments must be a dict, not a JSON string\") -}}{%- endif -%}\n                {%- set args = fn.arguments if fn.arguments is mapping else {\"arguments\": fn.arguments} -%}\n                {%- for k, v in args.items() -%}\n                    {%- set params.lines = params.lines + [\"<\" ~ DSML ~ \" parameter name=\\\"\" ~ k ~ \"\\\" string=\\\"\" ~ (\"true\" if v is string else \"false\") ~ \"\\\">\" ~ (v if v is string else v | tojson) ~ \"</\" ~ DSML ~ \" parameter>\"] -%}\n                {%- endfor -%}\n                {%- set name = qualified_name(fn.name, tc.get(\"namespace\") or fn.get(\"namespace\")) -%}\n                {%- set tcs.lines = tcs.lines + [\"<\" ~ DSML ~ \" invoke name=\\\"\" ~ name ~ \"\\\">\\n\" ~ params.lines | join(\"\\n\") ~ \"\\n</\" ~ DSML ~ \" invoke>\"] -%}\n            {%- endfor -%}\n            {{- \"\\n\\n<\" ~ DSML ~ \" calls>\\n\" ~ tcs.lines | join(\"\\n\") ~ \"\\n</\" ~ DSML ~ \" calls>\" -}}\n        {%- endif -%}\n        {%- if not m.get(\"wo_eos\", false) -%}{{- \"<｜end▁of▁sentence｜>\" -}}{%- endif -%}\n\n    {%- else -%}\n        {{- raise_exception(\"Unknown role: \" ~ m.role) -}}\n    {%- endif -%}\n\n    {#- Transition tokens, only when the next message is an assistant/latest_reminder turn or this is the last one. -#}\n    {%- if loop.last or msgs[idx + 1].role in [\"assistant\", \"latest_reminder\"] -%}\n        {%- set task = m.get(\"task\") -%}\n        {%- if task is not none -%}\n            {%- set task_tokens = {\"action\": \"<｜action｜>\", \"query\": \"<｜query｜>\", \"authority\": \"<｜authority｜>\", \"domain\": \"<｜domain｜>\", \"title\": \"<｜title｜>\", \"read_url\": \"<｜read_url｜>\"} -%}\n            {%- if task not in task_tokens -%}{{- raise_exception(\"Invalid task: '\" ~ task ~ \"'\") -}}{%- endif -%}\n            {%- if task == \"action\" -%}{{- \"<｜Assistant｜>\" ~ (\"<think>\" if thinking else \"</think>\") -}}{%- endif -%}\n            {{- task_tokens[task] -}}\n        {%- elif (m.role == \"user\" or (m.role == \"system\" and idx > 0)) and (add_generation_prompt or not loop.last) -%}\n            {{- \"<｜Assistant｜>\" ~ (\"<think>\" if thinking and (not effective_drop or idx >= state.last_user) else \"</think>\") -}}\n        {%- endif -%}\n    {%- endif -%}\n{%- endfor -%}\n"
+  },
+  "cases": [
+    {
+      "kind": "check_effort",
+      "name": "ds41_check_effort",
+      "template_ref": "ds41_1214",
+      "efforts": [
+        [
+          "none",
+          true
+        ],
+        [
+          "minimal",
+          true
+        ],
+        [
+          "low",
+          true
+        ],
+        [
+          "medium",
+          true
+        ],
+        [
+          "high",
+          true
+        ],
+        [
+          "xhigh",
+          true
+        ],
+        [
+          "max",
+          true
+        ],
+        [
+          "1",
+          true
+        ],
+        [
+          "50",
+          true
+        ],
+        [
+          "100",
+          true
+        ],
+        [
+          "0",
+          false
+        ],
+        [
+          "101",
+          false
+        ],
+        [
+          "50.5",
+          false
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_in_thinking_single_call",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "plan it</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>ignored",
+      "in_thinking": true,
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "plan it",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": {
+              "city": "Paris",
+              "days": 3
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_no_tools_passthrough",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "no_tools": true,
+      "raw": "<think>note</think>Use:\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+      "want": {
+        "reasoning": "note",
+        "content": "Use:\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_parallel_calls",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "<think>two tools</think>\n\nChecking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Rome</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"fs::read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/x</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"opts\" string=\"false\">{\"a\": [1, 2]}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "two tools",
+        "content": "Checking.\n\n",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": {
+              "city": "Rome"
+            }
+          },
+          {
+            "name": "fs::read",
+            "arguments": {
+              "path": "/tmp/x",
+              "opts": {
+                "a": [
+                  1,
+                  2
+                ]
+              }
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_stream_early_args",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "chunks": [
+        "plan</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke ",
+        "name=\"write_file\">\n",
+        "<｜DSML｜ parameter name=\"body\" string=\"true\">",
+        "8443",
+        " line two\n\"quoted\"",
+        "</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"count\" string=\"false\">",
+        "42",
+        "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+      ],
+      "in_thinking": true,
+      "want": {
+        "reasoning": "plan",
+        "started_at": 1,
+        "early_args": {
+          "by_chunk": 4,
+          "min": 3
+        },
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "body": "8443 line two\n\"quoted\"",
+              "count": 42
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_string_true_vs_false",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "also_parsers": [
+        {
+          "format_patch": {
+            "format": "deepseek_v41",
+            "set": {
+              "fields.tool_calls.close": null,
+              "fields.tool_calls.close_pattern": "[<]/｜DSML｜ invoke>"
+            }
+          }
+        }
+      ],
+      "raw": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"configure\">\n<｜DSML｜ parameter name=\"port_str\" string=\"true\">8443</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"bool_str\" string=\"true\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"false_str\" string=\"true\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"null_str\" string=\"true\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"arr_str\" string=\"true\">[1,2]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"obj_str\" string=\"true\">{\"a\":1}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"empty_str\" string=\"true\"></｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"multi_str\" string=\"true\">line1\n\"quoted\"</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"port_num\" string=\"false\">8443</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"ratio\" string=\"false\">3.14</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"flag\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"off\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"nil\" string=\"false\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"items\" string=\"false\">[1, 2]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"k\": \"v\", \"tag\": \"</｜DSML｜ parameter>\"}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"fallback\" string=\"false\">three</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+      "splits": "chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "configure",
+            "arguments": {
+              "port_str": "8443",
+              "bool_str": "true",
+              "false_str": "false",
+              "null_str": "null",
+              "arr_str": "[1,2]",
+              "obj_str": "{\"a\":1}",
+              "empty_str": "",
+              "multi_str": "line1\n\"quoted\"",
+              "port_num": 8443,
+              "ratio": 3.14,
+              "flag": true,
+              "off": false,
+              "nil": null,
+              "items": [
+                1,
+                2
+              ],
+              "meta": {
+                "k": "v",
+                "tag": "</｜DSML｜ parameter>"
+              },
+              "fallback": "three"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_think_contains_dsml",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "maybe\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n</｜DSML｜ calls>\nno</think>Final.<｜end▁of▁sentence｜>",
+      "in_thinking": true,
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "maybe\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n</｜DSML｜ calls>\nno",
+        "content": "Final."
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_think_content_eos",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "<think>step one</think>\n\nThe answer is 42.<｜end▁of▁sentence｜>leaked",
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "step one",
+        "content": "The answer is 42."
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_truncated_call",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"say\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">partial",
+      "truncated": true
+    },
+    {
+      "kind": "parse",
+      "name": "ds41_parse_unclosed_thinking_stopped",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "Direct answer.<｜end▁of▁sentence｜>",
+      "in_thinking": true,
+      "stopped": true,
+      "want": {
+        "content": "Direct answer."
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "ds41_parser_builtin_meta",
+      "parser": {
+        "builtin_for": "{{ '<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"$TOOL_NAME\\\">' }}"
+      },
+      "supports_tools": true,
+      "markers": {
+        "think_open": [
+          "<think>"
+        ],
+        "think_close": [
+          "</think>"
+        ],
+        "call_open": [
+          "<｜DSML｜ invoke"
+        ],
+        "call_close": [
+          "</｜DSML｜ invoke>"
+        ]
+      },
+      "starts_thinking": [
+        [
+          "<｜Assistant｜><think>",
+          true
+        ],
+        [
+          "<｜Assistant｜></think>",
+          false
+        ]
+      ],
+      "call_prefix": [
+        {
+          "non_empty": true,
+          "want": "<｜DSML｜ calls><｜DSML｜ invoke"
+        },
+        {
+          "name": "get_weather",
+          "want": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n",
+          "roundtrip_suffix": "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        },
+        {
+          "name": "fs::read",
+          "want": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"fs::read\">\n",
+          "roundtrip_suffix": "<｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/a</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        }
+      ]
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_default_thinking",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hi<｜Assistant｜><think>",
+        "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_effort_int_50",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "reasoning_effort": "50",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hi<｜Assistant｜><think>",
+        "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_effort_low",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "reasoning_effort": "low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hi<｜Assistant｜><think>",
+        "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_effort_max",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "reasoning_effort": "max",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hi<｜Assistant｜><think>",
+        "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_effort_minimal",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "reasoning_effort": "minimal",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hi<｜Assistant｜><think>",
+        "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_effort_none",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "reasoning_effort": "none",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>",
+        "starts_thinking": false
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_image_blocks",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "think": false,
+      "messages": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "image_url"
+            },
+            {
+              "type": "text",
+              "text": "Describe this"
+            }
+          ]
+        }
+      ],
+      "multimodal": {
+        "mark": "<｜deepseek_image｜>",
+        "wrap": "<｜deepseek_image｜>"
+      },
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜User｜><｜deepseek_image｜>\n\nDescribe this<｜Assistant｜></think>",
+        "order": [
+          0
+        ],
+        "starts_thinking": false
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_image_token_rejected",
+      "template_ref": "ds41_1214",
+      "messages": [
+        {
+          "role": "user",
+          "content": "bad <｜deepseek_image｜>"
+        }
+      ],
+      "want": {
+        "error": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_multiturn_drop_thinking",
+      "template_ref": "ds41_1214",
+      "messages": [
+        {
+          "role": "developer",
+          "content": "be brief"
+        },
+        {
+          "role": "user",
+          "content": "a"
+        },
+        {
+          "role": "assistant",
+          "content": "x",
+          "reasoning": "why"
+        },
+        {
+          "role": "user",
+          "content": "b"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nbe brief<｜User｜>a<｜Assistant｜></think>x<｜end▁of▁sentence｜><｜User｜>b<｜Assistant｜><think>"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_multiturn_keep_thinking",
+      "template_ref": "ds41_1214",
+      "clear_thinking": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "be brief"
+        },
+        {
+          "role": "user",
+          "content": "a"
+        },
+        {
+          "role": "assistant",
+          "content": "x",
+          "reasoning": "why"
+        },
+        {
+          "role": "user",
+          "content": "b"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nbe brief<｜User｜>a<｜Assistant｜><think>why</think>x<｜end▁of▁sentence｜><｜User｜>b<｜Assistant｜><think>"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_think_false",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "think": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>",
+        "starts_thinking": false
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_tools_and_results",
+      "template_ref": "ds41_1214",
+      "think": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "fs::read",
+            "description": "Read file",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "S"
+        },
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris",
+                  "days": 3
+                }
+              }
+            },
+            {
+              "id": "c2",
+              "type": "function",
+              "function": {
+                "name": "fs::read",
+                "arguments": {
+                  "path": "/tmp/a"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c2",
+          "content": "two"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "one"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}\n{\"name\": \"fs::read\", \"description\": \"Read file\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>go<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"fs::read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/a</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>one</tool_result>\n\n<tool_result>two</tool_result><｜Assistant｜></think>"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "ds41_render_tools_preserve_thinking",
+      "template_ref": "ds41_1214",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "a"
+        },
+        {
+          "role": "assistant",
+          "content": "x",
+          "reasoning": "why"
+        },
+        {
+          "role": "user",
+          "content": "b"
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>a<｜Assistant｜><think>why</think>x<｜end▁of▁sentence｜><｜User｜>b<｜Assistant｜><think>"
+      }
+    }
+  ]
+}

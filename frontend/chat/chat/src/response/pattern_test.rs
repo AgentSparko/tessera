@@ -6,7 +6,7 @@ use tessera_chat_formats as _;
 fn tag_inline_flags() {
     let base = r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter>";
     assert!(TagDelims::from_pattern(&format!("(?s){base}")).is_some());
-    for name in ["qwen35", "glm53"] {
+    for name in ["qwen35", "glm53", "deepseek_v41"] {
         let format = crate::FORMATS.iter().find(|f| f.name == name);
         let v: Value = serde_json::from_str(format.expect(name).json).unwrap();
         let pat = v["fields"]["tool_calls"]["content_args"]["pattern"]
@@ -104,6 +104,19 @@ fn forced_call_syntax() {
     let ds = "{\"x\":1}<｜tool▁call▁end｜>\t```json\n{\"x\":1}```<｜tool▁call▁end｜>\t{\"x\":1}\u{00a0}<｜tool▁call▁end｜>";
     let dsb = "\tfree\tfalse\tnull\t{\"x\":\"<｜tool▁call▁end｜>\"}\n<｜tool▁call▁end｜>\t{\"x\":1}\n<｜tool▁call▁e\t{\"x\":1}\u{00a0}";
     f("deepseek", s, ds, dsb);
+    let d41 = "</｜DSML｜ invoke>\n</｜DSML｜ calls>\t<｜DSML｜ parameter name=\"p\" string=\"true\">8443</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"o\" string=\"false\">{\"s\":\"</｜DSML｜ parameter>\"}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    f(
+        "deepseek_v41",
+        s,
+        d41,
+        "\tfree\tfree</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    );
+    f(
+        "deepseek_v41",
+        None,
+        " name=\"go\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        " name=\"go\">\nfree</｜DSML｜ invoke>",
+    );
     f(
         "gemma4",
         s,

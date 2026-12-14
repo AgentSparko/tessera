@@ -126,9 +126,7 @@ impl ToolState {
             Self::Tags(TagState {
                 phase: TagPhase::DetectVal { meta, scan, .. },
                 ..
-            }) if matches!(meta.tag_type, TagType::Object | TagType::Array) => {
-                scan.find_closer(closers, buf, eof)
-            }
+            }) if meta.tag_type.is_structured() => scan.find_closer(closers, buf, eof),
             _ => closers.find_for(buf, eof),
         }
     }
@@ -603,7 +601,7 @@ impl ToolState {
                 prefix,
             } => {
                 let (first, key, tag_type) = (meta.first, &meta.key, meta.tag_type);
-                let structured = matches!(tag_type, TagType::Object | TagType::Array);
+                let structured = tag_type.is_structured();
                 let val_needles = delims.val_needles();
                 let (mut val_hit, mut blk_hit) = if structured {
                     (
@@ -937,13 +935,11 @@ fn finish_tags(
         TagPhase::DetectVal {
             meta, held, scan, ..
         } => {
-            let allow_lt = matches!(meta.tag_type, TagType::Object | TagType::Array)
-                && rest.ends_with('<')
-                && {
-                    let mut probe = scan.clone();
-                    probe.feed(&rest[..rest.len() - 1]);
-                    probe.done()
-                };
+            let allow_lt = meta.tag_type.is_structured() && rest.ends_with('<') && {
+                let mut probe = scan.clone();
+                probe.feed(&rest[..rest.len() - 1]);
+                probe.done()
+            };
             held.push_str(trim_partial_tag(rest, delims, spec, allow_lt));
             if !held.is_empty() {
                 let prefix = if meta.first { "" } else { "," };
