@@ -359,3 +359,62 @@ fn prefix_cache_matches_uncached() {
         );
     }
 }
+
+#[test]
+fn append_matches_prefill() {
+    let cfg = Config::small();
+    let tok_json = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let offer = tiny_offer();
+    let settings = Settings::default();
+    let open = || {
+        let tok = Hf::from_json(tok_json.as_bytes()).unwrap();
+        Drama3Runner::from_parts(cfg.clone(), tok, Arc::clone(&offer), 2, 64, &settings).unwrap()
+    };
+    let (mut live, mut fresh) = (open(), open());
+    let samp = FrameSampling {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 8,
+        repetition_penalty: 1.0,
+        seed: 7,
+    };
+    let text_rows = |mains: &[i32]| -> Vec<i32> {
+        let mut flat = vec![0i32; mains.len() * 11];
+        for (i, &t) in mains.iter().enumerate() {
+            flat[i * 11] = t;
+        }
+        flat
+    };
+    let mut prompt = text_rows(&[3, 17, 18, 19, 4]);
+    // 17 text rows fill the sampler history.
+    let suffix = text_rows(&[5; 17]);
+    // The second pass leaves one frame unfed.
+    for feed_last in [true, false] {
+        live.prefill_slot(0, &prompt, 5, &samp).unwrap();
+        let mut history = prompt.clone();
+        for step in 0..3 {
+            let row = live.step_tower(&[0]).unwrap()[0];
+            if row[0] == cfg.special.eos as i32 {
+                break;
+            }
+            history.extend_from_slice(&row);
+            if feed_last || step < 2 {
+                live.step_backbone(&[0]).unwrap();
+            }
+        }
+        live.append_rows(0, &suffix, 17, &samp).unwrap();
+        history.extend_from_slice(&suffix);
+        let n = history.len() / 11;
+        fresh.prefill_slot(1, &history, n, &samp).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                live.step_frames(&[0]).unwrap(),
+                fresh.step_frames(&[1]).unwrap()
+            );
+        }
+        prompt = text_rows(&[3, 17, 18, 19, 4, 6]);
+    }
+    assert!(live.append_rows(0, &[0; 11 * 64], 64, &samp).is_err());
+    let mut empty = open();
+    assert!(empty.append_rows(0, &suffix, 17, &samp).is_err());
+}

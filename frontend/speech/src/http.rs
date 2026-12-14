@@ -568,8 +568,9 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
         emit_pcm: true,
         emit_codes: need_codes,
     };
+    let tokens = speech.tokens().unwrap_or_else(|| model.tokens.clone());
     let first_rows = chunk_rows(
-        model.tokens.as_ref(),
+        tokens.as_ref(),
         model.info.context,
         info,
         &chunks[0],
@@ -583,7 +584,7 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
         as_wav,
         stream,
         mode: PreparedMode::Drama3 {
-            tokens: model.tokens.clone(),
+            tokens,
             context: model.info.context,
             chunks,
             refs,

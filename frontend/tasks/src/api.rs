@@ -535,8 +535,9 @@ pub trait GenerateVideo: Send + Sync {
 mod audio;
 pub use audio::{
     AsrStream, DiarFrameChunk, DiarStream, Diarization, Diarize, DiarizeRequest, SpeakerSegment,
-    Speech, SpeechChunk, SpeechInfo, SpeechParams, SpeechSink, SpeechStep, StreamAsr,
-    StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector, WordTimestamp,
+    Speech, SpeechChunk, SpeechClauses, SpeechInfo, SpeechParams, SpeechSink, SpeechStep,
+    StreamAsr, StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector,
+    WordTimestamp,
 };
 mod detect;
 pub use detect::{

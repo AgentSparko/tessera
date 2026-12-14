@@ -1,11 +1,16 @@
 //! Multi-slot streaming scheduler for autoregressive speech synthesis.
 
+mod clauses;
+
+use clauses::{Clauses, Cmd, Stream};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
-    Finish, Speech, SpeechChunk, SpeechInfo, SpeechParams, SpeechSink, SpeechStep,
+    Finish, Speech, SpeechChunk, SpeechClauses, SpeechInfo, SpeechParams, SpeechSink, SpeechStep,
+    Tokens,
 };
 
 /// Supported streaming codec strides ordered largest first for tail flushes.
@@ -18,6 +23,16 @@ const DEFAULT_SEED: u64 = 0x1234_5678_9abc_def0;
 /// Dual-AR model runner backing the speech scheduler.
 pub(crate) trait Runner {
     fn prefill_slot(
+        &mut self,
+        slot: usize,
+        rows: &[i32],
+        num_rows: usize,
+        params: &SpeechParams,
+        seed: u64,
+    ) -> Result<(), String>;
+
+    /// Extends the slot after its last audio.
+    fn append_rows(
         &mut self,
         slot: usize,
         rows: &[i32],
@@ -131,6 +146,7 @@ struct EncodeJob {
 struct QueueState {
     speech: VecDeque<SpeechJob>,
     encode: VecDeque<EncodeJob>,
+    cmds: VecDeque<Cmd>,
     closed: bool,
 }
 
@@ -145,10 +161,29 @@ impl Queue {
             state: Mutex::new(QueueState {
                 speech: VecDeque::new(),
                 encode: VecDeque::new(),
+                cmds: VecDeque::new(),
                 closed: false,
             }),
             wake: Condvar::new(),
         }
+    }
+
+    fn push_cmd(&self, cmd: Cmd) -> Result<(), Error> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Err("speech engine stopped".into());
+        }
+        g.cmds.push_back(cmd);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn pop_cmd(&self) -> Option<Cmd> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cmds
+            .pop_front()
     }
 
     fn push_speech(&self, job: SpeechJob) -> Result<(), Error> {
@@ -189,10 +224,10 @@ impl Queue {
 
     fn wait_work(&self) -> bool {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while g.speech.is_empty() && g.encode.is_empty() && !g.closed {
+        while g.speech.is_empty() && g.encode.is_empty() && g.cmds.is_empty() && !g.closed {
             g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        !(g.speech.is_empty() && g.encode.is_empty() && g.closed)
+        !(g.speech.is_empty() && g.encode.is_empty() && g.cmds.is_empty() && g.closed)
     }
 
     fn close(&self) {
@@ -216,13 +251,16 @@ struct Engine<R, C> {
     info: SpeechInfo,
     strides: Vec<usize>,
     slots: Vec<Option<Slot>>,
+    streams: Vec<Option<Stream>>,
     next_seed: u64,
+    next_stream: u64,
 }
 
 impl<R: Runner, C: Codec> Engine<R, C> {
     fn run(mut self, queue: Arc<Queue>) {
         loop {
             self.service_encodes(&queue);
+            self.service_cmds(&queue);
             let active: Vec<usize> = self
                 .slots
                 .iter()
@@ -244,18 +282,19 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                     self.finish_slot(s, Finish::Length);
                 }
             }
-            if !self.slots.iter().any(Option::is_some) && !queue.wait_work() {
+            let idle = !self.slots.iter().any(Option::is_some) && !self.has_queued();
+            if idle && !queue.wait_work() {
                 break;
             }
         }
         for s in 0..self.slots.len() {
             if let Some(mut st) = self.slots[s].take() {
-                self.runner.deactivate_slot(s);
                 let _ = (st.sink)(SpeechStep::Error {
                     status: 503,
                     message: "speech engine stopped".into(),
                 });
             }
+            self.abort(s, Some((503, "speech engine stopped")));
         }
     }
 
@@ -273,8 +312,8 @@ impl<R: Runner, C: Codec> Engine<R, C> {
             if self.slots[s].is_some() {
                 continue;
             }
-            let Some(mut job) = queue.pop_speech() else {
-                break;
+            let Some(mut job) = self.next_job(queue, s) else {
+                continue;
             };
             if job.params.max_frames == 0 {
                 let _ = (job.sink)(SpeechStep::Done {
@@ -290,14 +329,12 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                 .params
                 .seed
                 .unwrap_or_else(|| next_lcg(&mut self.next_seed));
-            if let Err(message) = self.codec.reset_slot(s).and_then(|()| {
-                self.runner
-                    .prefill_slot(s, &job.rows, job.num_rows, &job.params, seed)
-            }) {
+            if let Err(message) = self.load_job(s, &job, seed) {
                 let _ = (job.sink)(SpeechStep::Error {
                     status: 500,
-                    message,
+                    message: message.clone(),
                 });
+                self.abort(s, Some((500, &message)));
                 if had_active {
                     break;
                 }
@@ -343,7 +380,7 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                     frames: 0,
                 });
             }
-            self.runner.deactivate_slot(s);
+            self.end_clause(s, 0);
             return false;
         }
         let cb = self.info.codebooks;
@@ -382,7 +419,7 @@ impl<R: Runner, C: Codec> Engine<R, C> {
         }));
         if !keep {
             self.slots[s] = None;
-            self.runner.deactivate_slot(s);
+            self.abort(s, None);
             return false;
         }
         if st.frames_done >= st.params.max_frames {
@@ -392,7 +429,7 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                 frames,
             });
             self.slots[s] = None;
-            self.runner.deactivate_slot(s);
+            self.end_clause(s, frames);
             return false;
         }
         true
@@ -458,7 +495,7 @@ impl<R: Runner, C: Codec> Engine<R, C> {
             }
             if !alive {
                 self.slots[s] = None;
-                self.runner.deactivate_slot(s);
+                self.abort(s, None);
             } else if st.frames_done >= st.params.max_frames {
                 if queued_pcm {
                     length_done.push(s);
@@ -568,7 +605,7 @@ impl<R: Runner, C: Codec> Engine<R, C> {
             }));
             if !keep {
                 self.slots[s] = None;
-                self.runner.deactivate_slot(s);
+                self.abort(s, None);
             }
         }
     }
@@ -601,9 +638,9 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                         Err(message) => {
                             let _ = (st.sink)(SpeechStep::Error {
                                 status: 500,
-                                message,
+                                message: message.clone(),
                             });
-                            self.runner.deactivate_slot(s);
+                            self.abort(s, Some((500, &message)));
                             return;
                         }
                     }
@@ -627,18 +664,20 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                 finish,
                 frames: st.frames_done,
             });
+            self.end_clause(s, st.frames_done);
+        } else {
+            self.abort(s, None);
         }
-        self.runner.deactivate_slot(s);
     }
 
     fn fail_slot(&mut self, s: usize, message: String) {
         if let Some(mut st) = self.slots[s].take() {
             let _ = (st.sink)(SpeechStep::Error {
                 status: 500,
-                message,
+                message: message.clone(),
             });
         }
-        self.runner.deactivate_slot(s);
+        self.abort(s, Some((500, &message)));
     }
 
     fn fail_slots(&mut self, slots: &[usize], message: &str) {
@@ -653,6 +692,8 @@ pub(crate) struct Scheduler {
     info: SpeechInfo,
     queue: Arc<Queue>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    tokens: Arc<dyn Tokens>,
+    voices: PathBuf,
 }
 
 impl Scheduler {
@@ -660,6 +701,8 @@ impl Scheduler {
     pub(crate) fn spawn<R, C, F>(
         max_slots: usize,
         strides: Vec<usize>,
+        tokens: Arc<dyn Tokens>,
+        voices: PathBuf,
         init: F,
     ) -> Result<Self, String>
     where
@@ -695,7 +738,9 @@ impl Scheduler {
                     info,
                     strides,
                     slots,
+                    streams: (0..max_slots).map(|_| None).collect(),
                     next_seed: DEFAULT_SEED,
+                    next_stream: 0,
                 };
                 engine.run(q);
             })
@@ -715,6 +760,8 @@ impl Scheduler {
             info,
             queue,
             worker: Mutex::new(Some(handle)),
+            tokens,
+            voices,
         })
     }
 }
@@ -731,6 +778,19 @@ impl Drop for Scheduler {
 impl Speech for Scheduler {
     fn info(&self) -> SpeechInfo {
         self.info
+    }
+
+    fn tokens(&self) -> Option<Arc<dyn Tokens>> {
+        Some(self.tokens.clone())
+    }
+
+    fn open_clauses(
+        &self,
+        voice: Option<&str>,
+        params: SpeechParams,
+    ) -> Result<Box<dyn SpeechClauses>, Error> {
+        let shared = (&self.queue, &self.tokens, self.info);
+        Clauses::open(shared, &self.voices, voice, params)
     }
 
     fn synthesize(

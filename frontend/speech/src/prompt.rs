@@ -500,18 +500,28 @@ pub(crate) fn build_segments(
         let loc = format!("history {index}");
         validate_text(&h.text, &loc)?;
         check_codes(&h.codes, codebooks, &loc)?;
-        segs.push(PromptSegment::Text("<|im_start|>user\n".into()));
-        segs.push(PromptSegment::Text(with_speaker(&h.text)));
-        segs.push(PromptSegment::Text(MESSAGE_END.into()));
-        segs.push(PromptSegment::Text(GENERATION_START.into()));
+        turn_segments(&h.text, &mut segs);
         segs.push(PromptSegment::Audio(h.codes.clone()));
         segs.push(PromptSegment::Text(MESSAGE_END.into()));
     }
 
+    turn_segments(text, &mut segs);
+    Ok(segs)
+}
+
+/// Pushes a user turn up to the audio start.
+fn turn_segments(text: &str, segs: &mut Vec<PromptSegment>) {
     segs.push(PromptSegment::Text("<|im_start|>user\n".into()));
     segs.push(PromptSegment::Text(with_speaker(text)));
     segs.push(PromptSegment::Text(MESSAGE_END.into()));
     segs.push(PromptSegment::Text(GENERATION_START.into()));
+}
+
+/// Builds segments that follow audio of an earlier turn.
+pub(crate) fn build_suffix_segments(text: &str) -> Result<Vec<PromptSegment>, String> {
+    validate_text(text, "text")?;
+    let mut segs = vec![PromptSegment::Text(MESSAGE_END.into())];
+    turn_segments(text, &mut segs);
     Ok(segs)
 }
 
@@ -523,12 +533,42 @@ pub(crate) fn build_rows_with<F>(
     codebooks: usize,
     semantic_start: i32,
     max_rows: usize,
-    mut encode: F,
+    encode: F,
 ) -> Result<(Vec<i32>, usize), String>
 where
     F: FnMut(&str) -> Result<Vec<u32>, String>,
 {
     let segs = build_segments(text, refs, history, codebooks)?;
+    rows_from_segments(segs, codebooks, semantic_start, max_rows, encode)
+}
+
+/// Rows that extend a slot after earlier audio.
+pub(crate) fn build_suffix_rows(
+    text: &str,
+    tokens: &dyn Tokens,
+    codebooks: usize,
+    semantic_start: i32,
+    max_rows: usize,
+) -> Result<(Vec<i32>, usize), String> {
+    rows_from_segments(
+        build_suffix_segments(text)?,
+        codebooks,
+        semantic_start,
+        max_rows,
+        |seg| tokens.encode(seg).map_err(|e| format!("tokenize: {e}")),
+    )
+}
+
+fn rows_from_segments<F>(
+    segs: Vec<PromptSegment>,
+    codebooks: usize,
+    semantic_start: i32,
+    max_rows: usize,
+    mut encode: F,
+) -> Result<(Vec<i32>, usize), String>
+where
+    F: FnMut(&str) -> Result<Vec<u32>, String>,
+{
     let width = 1 + codebooks;
     let mut rows = Vec::new();
     let mut count = 0usize;

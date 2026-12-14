@@ -67,12 +67,18 @@ struct SlotState {
     last_row: [i32; ROW_WIDTH],
     last_hidden: Vec<f32>,
     last_logits: Vec<f32>,
+    /// Prompt rows are cached, so rows can follow.
+    loaded: bool,
+    /// `last_row` was sampled but not yet fed to the backbone.
+    unfed: bool,
 }
 
 impl SlotState {
     fn empty(hidden: usize, head_rows: usize) -> Self {
         Self {
             active: false,
+            loaded: false,
+            unfed: false,
             pos: 0,
             frame_idx: 0,
             sampling: FrameSampling::default(),
@@ -82,6 +88,18 @@ impl SlotState {
             last_logits: vec![0.0; head_rows],
         }
     }
+}
+
+/// Where `feed_rows` starts and its carried state.
+struct Feed {
+    /// Cache position of row 0 of the fed rows.
+    base: usize,
+    /// First row to compute.
+    start: usize,
+    /// Backbone hidden row before `start`, when `start > 0`.
+    carry_hid: Option<Vec<f32>>,
+    save_p: Option<usize>,
+    save_slot: Option<usize>,
 }
 
 enum CarriedHidden {
@@ -369,7 +387,7 @@ impl Drama3Runner {
         if rows_flat.len() < num_rows * ROW_WIDTH {
             return Err("rows_flat shorter than num_rows * 11".into());
         }
-        let (mut start, mut carry_hid) = match self.prefix.lookup(rows_flat, num_rows, ROW_WIDTH) {
+        let (start, carry_hid) = match self.prefix.lookup(rows_flat, num_rows, ROW_WIDTH) {
             Some((cache_slot, hit_len, last_hid)) => {
                 let bb_ok = self.backbone.copy_slot_prefix(cache_slot, slot, hit_len)?;
                 let tw_ok = if hit_len > 1 {
@@ -395,6 +413,121 @@ impl Drama3Runner {
         );
         let save_slot = save_p.and_then(|p| self.prefix.alloc_slot(rows_flat, p, ROW_WIDTH));
 
+        self.slots[slot].loaded = false;
+        let out = self.feed_rows(
+            slot,
+            rows_flat,
+            num_rows,
+            Feed {
+                base: 0,
+                start,
+                carry_hid,
+                save_p,
+                save_slot,
+            },
+        )?;
+        self.prefix.note_prompt(rows_flat, num_rows, ROW_WIDTH);
+        self.commit_rows(slot, (rows_flat, num_rows, 0), sampling, out);
+        self.slots[slot]
+            .ras
+            .init_from_prompt(rows_flat, num_rows, ROW_WIDTH);
+        Ok(())
+    }
+
+    /// Appends rows after the slot's audio, keeping its state.
+    pub fn append_rows(
+        &mut self,
+        slot: usize,
+        rows_flat: &[i32],
+        num_rows: usize,
+        sampling: &FrameSampling,
+    ) -> Result<()> {
+        let st = self
+            .slots
+            .get(slot)
+            .filter(|st| st.loaded)
+            .ok_or_else(|| format!("slot {slot} has no prompt to append to"))?;
+        if num_rows == 0 || rows_flat.len() < num_rows * ROW_WIDTH {
+            return Err(format!("invalid append rows {num_rows}").into());
+        }
+        let base = st.pos;
+        let total = num_rows + 1;
+        if base + total > self.max_context {
+            return Err(format!(
+                "context full: {} rows in slot, {num_rows} appended, {} allowed",
+                base + 1,
+                self.max_context
+            )
+            .into());
+        }
+        let mut ext = Vec::with_capacity(total * ROW_WIDTH);
+        ext.extend_from_slice(&st.last_row);
+        ext.extend_from_slice(&rows_flat[..num_rows * ROW_WIDTH]);
+        // The last row is cached unless it was never fed.
+        let (start, carry_hid) = if st.unfed {
+            (0, None)
+        } else {
+            (1, Some(st.last_hidden.clone()))
+        };
+        self.slots[slot].loaded = false;
+        let out = self.feed_rows(
+            slot,
+            &ext,
+            total,
+            Feed {
+                base,
+                start,
+                carry_hid,
+                save_p: None,
+                save_slot: None,
+            },
+        )?;
+        self.commit_rows(slot, (&ext, total, base), sampling, out);
+        let ras = &mut self.slots[slot].ras;
+        for r in 0..num_rows {
+            ras.push(rows_flat[r * ROW_WIDTH]);
+        }
+        Ok(())
+    }
+
+    /// Marks `slot` ready to emit frames.
+    fn commit_rows(
+        &mut self,
+        slot: usize,
+        (rows_flat, num_rows, base): (&[i32], usize, usize),
+        sampling: &FrameSampling,
+        (last_hidden, last_logits): (Vec<f32>, Vec<f32>),
+    ) {
+        let last_idx = num_rows - 1;
+        let st = &mut self.slots[slot];
+        st.active = true;
+        st.loaded = true;
+        st.unfed = false;
+        st.pos = base + last_idx;
+        st.frame_idx = 0;
+        st.sampling = *sampling;
+        st.last_row
+            .copy_from_slice(&rows_flat[last_idx * ROW_WIDTH..(last_idx + 1) * ROW_WIDTH]);
+        st.last_hidden = last_hidden;
+        st.last_logits = last_logits;
+    }
+
+    /// Feeds rows from `start`, returning last hidden and logits.
+    fn feed_rows(
+        &mut self,
+        slot: usize,
+        rows_flat: &[i32],
+        num_rows: usize,
+        feed: Feed,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let Feed {
+            base,
+            start,
+            carry_hid,
+            save_p,
+            save_slot,
+        } = feed;
+        let (mut start, mut carry_hid) = (start, carry_hid);
         let cb_max = self.cfg.tower.vocab as i32 - 1;
         let n_res = self.cfg.tower.residual_layers as usize;
         let h = self.cfg.stack.hidden as usize;
@@ -414,7 +547,10 @@ impl Drama3Runner {
                 .map(|r| &rows_flat[r * ROW_WIDTH..(r + 1) * ROW_WIDTH])
                 .collect();
             let ple = self.backbone_embed_rows(&bb_refs);
-            let bb_pos = Tensor::u32(vec![bb_len], (start as u32..end as u32).collect());
+            let bb_pos = Tensor::u32(
+                vec![bb_len],
+                ((base + start) as u32..(base + end) as u32).collect(),
+            );
             let bb_sl = Tensor::u32(vec![bb_len], vec![slot as u32; bb_len]);
 
             let tw_start = if carry_hid.is_some() {
@@ -432,7 +568,7 @@ impl Drama3Runner {
                     StepInput::Host(&bb_sl),
                 ],
                 bb_len,
-                end - 1,
+                base + end - 1,
                 1,
                 bb_taps,
                 tw_len == 0,
@@ -476,7 +612,10 @@ impl Drama3Runner {
                     })
                     .collect();
                 let is_sem = Tensor::f32(vec![tw_len, 1], is_sem_vals);
-                let tw_pos = Tensor::u32(vec![tw_len], (tw_start as u32..tw_end as u32).collect());
+                let tw_pos = Tensor::u32(
+                    vec![tw_len],
+                    ((base + tw_start) as u32..(base + tw_end) as u32).collect(),
+                );
                 let tw_sl = Tensor::u32(vec![tw_len], vec![slot as u32; tw_len]);
                 let code_tensors: Vec<Tensor> = (0..n_res)
                     .map(|r| {
@@ -506,9 +645,15 @@ impl Drama3Runner {
                 for ct in &code_tensors {
                     tw_in.push(StepInput::Host(ct));
                 }
-                let _ =
-                    self.tower
-                        .launch_step(0, &tw_in, tw_len, tw_end - 1, 1, Wants::NONE, true)?;
+                let _ = self.tower.launch_step(
+                    0,
+                    &tw_in,
+                    tw_len,
+                    base + tw_end - 1,
+                    1,
+                    Wants::NONE,
+                    true,
+                )?;
             }
 
             let chunk_last = self.backbone.read_row(bb_slots[0], bb_len - 1, bb_filled)?;
@@ -528,21 +673,7 @@ impl Drama3Runner {
         let last_hidden = last_hidden.ok_or("missing last hidden row")?;
         let h_in = Tensor::f32(vec![1, h], last_hidden.clone());
         let logits_out = self.backbone.run_step(1, &[h_in], 1, 0, 1, Wants::ALL)?;
-
-        self.prefix.note_prompt(rows_flat, num_rows, ROW_WIDTH);
-
-        let last_idx = num_rows - 1;
-        let last_slice = &rows_flat[last_idx * ROW_WIDTH..(last_idx + 1) * ROW_WIDTH];
-        let st = &mut self.slots[slot];
-        st.active = true;
-        st.pos = last_idx;
-        st.frame_idx = 0;
-        st.sampling = *sampling;
-        st.ras.init_from_prompt(rows_flat, num_rows, ROW_WIDTH);
-        st.last_row.copy_from_slice(last_slice);
-        st.last_hidden = last_hidden;
-        st.last_logits = logits_out[0].floats()?.to_vec();
-        Ok(())
+        Ok((last_hidden, logits_out[0].floats()?.to_vec()))
     }
 
     /// Samples main tokens and runs the tower on active slots.
@@ -777,6 +908,7 @@ impl Drama3Runner {
             st.last_row = results[out_i];
             st.pos = (st.pos + 1).min(self.max_context - 1);
             st.frame_idx += 1;
+            st.unfed = true;
         }
         Ok(results)
     }
@@ -819,6 +951,7 @@ impl Drama3Runner {
             let st = &mut self.slots[s];
             st.last_hidden.copy_from_slice(&h_all[i * h..(i + 1) * h]);
             st.last_logits.copy_from_slice(&l_all[i * l..(i + 1) * l]);
+            st.unfed = false;
         }
         Ok(())
     }

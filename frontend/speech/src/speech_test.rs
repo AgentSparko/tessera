@@ -298,6 +298,14 @@ struct Trace {
 }
 
 struct FakeRunner(Vec<usize>, Arc<Mutex<Trace>>, Option<usize>, usize);
+impl FakeRunner {
+    fn load(&mut self, kind: &str, s: usize, r: &[i32]) -> Result<(), String> {
+        self.0[s] = r[0] as usize;
+        let text: String = r.chunks(11).map(|c| c[0] as u8 as char).collect();
+        self.1.lock().unwrap().log.push(format!("{kind}:{text}"));
+        Ok(())
+    }
+}
 impl Runner for FakeRunner {
     fn prefill_slot(
         &mut self,
@@ -307,8 +315,17 @@ impl Runner for FakeRunner {
         _: &SpeechParams,
         _: u64,
     ) -> Result<(), String> {
-        self.0[s] = r[0] as usize;
-        Ok(())
+        self.load("prefill", s, r)
+    }
+    fn append_rows(
+        &mut self,
+        s: usize,
+        r: &[i32],
+        _: usize,
+        _: &SpeechParams,
+        _: u64,
+    ) -> Result<(), String> {
+        self.load("append", s, r)
     }
     fn step_tower(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
         Ok(slots
@@ -338,6 +355,7 @@ impl Runner for FakeRunner {
 struct FakeCodec(Arc<Mutex<Trace>>, Option<Vec<i16>>);
 impl Codec for FakeCodec {
     fn reset_slot(&mut self, _: usize) -> Result<(), String> {
+        self.0.lock().unwrap().log.push("reset".into());
         Ok(())
     }
     fn decode_frames(&mut self, slots: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
@@ -374,12 +392,69 @@ fn spawn_fake(fail_bb: Option<usize>) -> (Scheduler, Arc<Mutex<Trace>>) {
     let tr = Arc::new(Mutex::new(Trace::default()));
     let mut info = MockSpeech(None).info();
     info.frame_samples = 4;
+    info.max_prompt_rows = 600;
     let tc = tr.clone();
     let mk = move || {
         let r = FakeRunner(vec![0; 4], tc.clone(), fail_bb, 0);
         Ok((r, FakeCodec(tc, None), info))
     };
-    (Scheduler::spawn(4, vec![1, 1, 2, 4], mk).unwrap(), tr)
+    let voices = std::path::PathBuf::from("/no-voices");
+    let sc = Scheduler::spawn(4, vec![1, 1, 2, 4], Arc::new(ByteTokens), voices, mk).unwrap();
+    (sc, tr)
+}
+
+fn say(c: &mut dyn SpeechClauses, text: &str) -> mpsc::Receiver<SpeechStep> {
+    let (tx, rx) = mpsc::channel();
+    c.say(text, Box::new(move |s| tx.send(s).is_ok())).unwrap();
+    rx
+}
+
+fn clause_params(max_frames: usize) -> SpeechParams {
+    SpeechParams {
+        max_frames,
+        temperature: 1.0,
+        top_p: 0.98,
+        top_k: 30,
+        repetition_penalty: 1.0,
+        seed: Some(1),
+        emit_pcm: true,
+        emit_codes: false,
+    }
+}
+
+#[test]
+fn clauses_keep_state() {
+    let (sc, tr) = spawn_fake(None);
+    let mut c = sc.open_clauses(None, clause_params(3)).unwrap();
+    let (a, b) = (say(&mut *c, "one"), say(&mut *c, "two"));
+    for rx in [a, b] {
+        assert_eq!(drain_steps(rx).1, Some((Finish::Length, 3)));
+    }
+    let log = tr.lock().unwrap().log.join("|");
+    assert!(log.contains("prefill:<|im_start|>system\n"));
+    assert!(log.contains("append:<|im_end|>\n<|im_start|>user\n<|speaker:0|> two<|im_end|>"));
+    assert_eq!(log.matches("reset").count(), 1);
+}
+
+#[test]
+fn clauses_free_slots() {
+    let (sc, _) = spawn_fake(None);
+    let params = clause_params(8);
+    let open = || sc.open_clauses(None, params).unwrap();
+    let mut first = open();
+    let (tx, rx) = mpsc::channel();
+    first
+        .say("one", Box::new(move |s| tx.send(s).is_err()))
+        .unwrap();
+    rx.recv().unwrap();
+    let mut held: Vec<_> = (0..4).map(|_| open()).collect();
+    assert!(sc.open_clauses(None, params).is_err());
+    held.pop();
+    let mut last = open();
+    let (ok, long) = (say(&mut *last, "a"), say(&mut *last, &"b".repeat(500)));
+    assert_eq!(drain_steps(ok).1, Some((Finish::Length, 8)));
+    let end = long.into_iter().last();
+    assert!(matches!(end, Some(SpeechStep::Error { message, .. }) if message.contains("full")));
 }
 
 #[test]
@@ -390,14 +465,8 @@ fn sched_flow() {
     let (sc, tr) = spawn_fake(None);
     assert_eq!(sc.encode_audio(&[0.0; 8]).unwrap(), vec![8; CB]);
     let p = SpeechParams {
-        max_frames: 10,
-        temperature: 1.0,
-        top_p: 0.98,
-        top_k: 30,
-        repetition_penalty: 1.0,
-        seed: Some(1),
-        emit_pcm: true,
         emit_codes: true,
+        ..clause_params(10)
     };
     let (tx, rx) = mpsc::channel();
     sc.synthesize(vec![7], 1, p, Box::new(move |s| tx.send(s).is_ok()))

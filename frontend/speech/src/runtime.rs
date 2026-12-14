@@ -1,6 +1,7 @@
 //! Wires Drama-3 runner and `modded_dac` codec to `Speech`.
 
 use crate::sched::{self, Codec, Runner, Scheduler};
+use crate::voices;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::drama3::{Drama3Runner, FrameSampling};
@@ -24,6 +25,16 @@ impl Tokens for HfTokens {
 
 struct Drama3Backend(Drama3Runner);
 
+fn sampling(params: &SpeechParams, seed: u64) -> FrameSampling {
+    FrameSampling {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        top_k: params.top_k,
+        repetition_penalty: params.repetition_penalty,
+        seed,
+    }
+}
+
 impl Runner for Drama3Backend {
     fn prefill_slot(
         &mut self,
@@ -33,15 +44,21 @@ impl Runner for Drama3Backend {
         params: &SpeechParams,
         seed: u64,
     ) -> Result<(), String> {
-        let sampling = FrameSampling {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            top_k: params.top_k,
-            repetition_penalty: params.repetition_penalty,
-            seed,
-        };
         self.0
-            .prefill_slot(slot, rows, num_rows, &sampling)
+            .prefill_slot(slot, rows, num_rows, &sampling(params, seed))
+            .map_err(|e| e.to_string())
+    }
+
+    fn append_rows(
+        &mut self,
+        slot: usize,
+        rows: &[i32],
+        num_rows: usize,
+        params: &SpeechParams,
+        seed: u64,
+    ) -> Result<(), String> {
+        self.0
+            .append_rows(slot, rows, num_rows, &sampling(params, seed))
             .map_err(|e| e.to_string())
     }
 
@@ -157,36 +174,42 @@ pub fn open(
         let model_dir = dir.to_path_buf();
         let manifest = manifest.map(str::to_string);
         let settings = settings.clone();
-        Arc::new(Scheduler::spawn(max_slots, strides, move || {
-            let runner = Drama3Runner::open(
-                &model_dir,
-                manifest.as_deref(),
-                max_slots,
-                max_model_len,
-                &settings,
-            )
-            .map_err(|e| e.to_string())?;
-            let codec = ModdedDac::open(&cpath, max_slots, max_stride, &settings)
+        Arc::new(Scheduler::spawn(
+            max_slots,
+            strides,
+            tokens.clone(),
+            voices::default_dir(),
+            move || {
+                let runner = Drama3Runner::open(
+                    &model_dir,
+                    manifest.as_deref(),
+                    max_slots,
+                    max_model_len,
+                    &settings,
+                )
                 .map_err(|e| e.to_string())?;
-            let meta = runner.meta();
-            let codec_cb = codec.num_codebooks();
-            if meta.num_codebooks != codec_cb {
-                return Err(format!(
-                    "codebook count mismatch: model expects {}, codec has {codec_cb}",
-                    meta.num_codebooks
-                ));
-            }
-            let info = SpeechInfo {
-                sample_rate: codec.sample_rate(),
-                codebooks: meta.num_codebooks,
-                frame_samples: codec.frame_samples(),
-                eos_token: meta.eos_token_id,
-                semantic_start: meta.semantic_start_id,
-                max_prompt_rows: max_model_len,
-                model: "drama-3",
-            };
-            Ok((Drama3Backend(runner), DacBackend(codec), info))
-        })?)
+                let codec = ModdedDac::open(&cpath, max_slots, max_stride, &settings)
+                    .map_err(|e| e.to_string())?;
+                let meta = runner.meta();
+                let codec_cb = codec.num_codebooks();
+                if meta.num_codebooks != codec_cb {
+                    return Err(format!(
+                        "codebook count mismatch: model expects {}, codec has {codec_cb}",
+                        meta.num_codebooks
+                    ));
+                }
+                let info = SpeechInfo {
+                    sample_rate: codec.sample_rate(),
+                    codebooks: meta.num_codebooks,
+                    frame_samples: codec.frame_samples(),
+                    eos_token: meta.eos_token_id,
+                    semantic_start: meta.semantic_start_id,
+                    max_prompt_rows: max_model_len,
+                    model: "drama-3",
+                };
+                Ok((Drama3Backend(runner), DacBackend(codec), info))
+            },
+        )?)
     };
     Ok(Loaded { tokens, speech })
 }

@@ -1,7 +1,8 @@
 //! Audio model calls: diarization, speech, streaming ASR.
 
-use super::Finish;
+use super::{Finish, Tokens};
 use crate::Error;
+use std::sync::Arc;
 pub use tessera_engine::codec::audio::{
     Diarization, DiarizeRequest, SpeakerSegment, WordTimestamp,
 };
@@ -72,9 +73,32 @@ pub struct TextSpeechReq {
     pub params: SpeechParams,
 }
 
+/// Voices text clauses in order in one slot.
+pub trait SpeechClauses: Send {
+    /// Queues `text` after earlier clauses.
+    fn say(&mut self, text: &str, sink: SpeechSink) -> Result<(), Error>;
+
+    /// Drops queued clauses and frees the slot.
+    fn cancel(&mut self);
+}
+
 /// Text-to-speech synthesis and reference audio encoding.
 pub trait Speech: Send + Sync {
     fn info(&self) -> SpeechInfo;
+
+    /// Tokenizer for prompts built from text.
+    fn tokens(&self) -> Option<Arc<dyn Tokens>> {
+        None
+    }
+
+    /// Reserves a slot for clauses in a stored voice.
+    fn open_clauses(
+        &self,
+        _voice: Option<&str>,
+        _params: SpeechParams,
+    ) -> Result<Box<dyn SpeechClauses>, Error> {
+        Err("this speech model cannot stream clauses".into())
+    }
 
     fn synthesize(
         &self,
