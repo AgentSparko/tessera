@@ -212,6 +212,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         || !s.from_list
         || s.sink_mode != 0
         || s.rel_win != 0
+        || a.slot_bias
         || a.packed()
         || !ok_heads
         || s.width == 0

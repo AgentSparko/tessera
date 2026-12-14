@@ -6,6 +6,7 @@ pub mod cuda;
 mod kit;
 mod parity;
 pub mod scope;
+pub mod slot_bias;
 pub mod trellis;
 pub mod trellis_graphs;
 

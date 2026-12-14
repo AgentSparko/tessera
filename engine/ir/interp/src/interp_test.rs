@@ -349,3 +349,124 @@ fn rows_read_slots() {
     close(&out[0], &want);
     assert!(matches!(rows_over(vec![0, 3]), Err(Error::Mismatch(_))));
 }
+
+/// Merging duplicate keys with `ln(2)` matches 2-copy attention.
+#[test]
+fn slot_bias_invariance() {
+    let (seqs, heads, kvh, dim, ctx, dup) = (2, 4, 2, 4, 5, 1);
+    let make_kv = |n: usize, copy: Option<usize>, off: f32| {
+        let mut out = Vec::with_capacity(seqs * n * kvh * dim);
+        for s in 0..seqs {
+            for t in 0..n {
+                let src = if copy.is_some_and(|c| t > c) {
+                    t - 1
+                } else {
+                    t
+                };
+                for h in 0..kvh {
+                    for d in 0..dim {
+                        out.push(
+                            (((s * 31 + src * 17 + h * 7 + d * 3) % 19) as f32 - 9.0) * 0.1 + off,
+                        );
+                    }
+                }
+            }
+        }
+        Tensor::f32(vec![seqs, n, kvh, dim], out)
+    };
+    let (k_u, v_u) = (
+        make_kv(ctx + 1, Some(dup), 0.1),
+        make_kv(ctx + 1, Some(dup), -0.05),
+    );
+    let (k_m, v_m) = (make_kv(ctx, None, 0.1), make_kv(ctx, None, -0.05));
+    let mut sb = vec![0.0f32; seqs * ctx * kvh];
+    for s in 0..seqs {
+        for h in 0..kvh {
+            sb[(s * ctx + dup) * kvh + h] = 2.0f32.ln();
+        }
+    }
+    let sb_t = Tensor::f32(vec![seqs, ctx, kvh], sb);
+    let run_case = |ragged: bool, n: usize, biased: bool, ins: &[Tensor]| {
+        let m = Model::new(vec![
+            Dim::fixed(Seqs, seqs as u64),
+            Dim::fixed(Rows, 2),
+            Dim::fixed(Context, n as u64),
+            Dim::fixed(Heads, heads as u64),
+            Dim::fixed(KvHeads, kvh as u64),
+            Dim::fixed(HeadDim, dim as u64),
+        ]);
+        let q_p = if ragged {
+            port([Rows, Heads, HeadDim])
+        } else {
+            port([Seqs, Rows, Heads, HeadDim])
+        };
+        let kv_p = port([Seqs, Context, KvHeads, HeadDim]);
+        let mut ps = vec![q_p, kv_p.clone(), kv_p];
+        if ragged {
+            ps.extend([typed([Rows], DType::U32), typed([Rows], DType::U32)]);
+        }
+        if biased {
+            ps.push(port([Seqs, Context, KvHeads]));
+        }
+        let a = m.entry_many(EntryKind::Forward, &ps);
+        let by = ragged.then(|| [&a[3], &a[4]]);
+        let out = if biased {
+            m.attend_slot_bias(
+                Mask::Causal,
+                0.5,
+                [&a[0], &a[1], &a[2]],
+                by,
+                a.last().unwrap(),
+            )
+        } else if let Some(by) = by {
+            m.attend_rows(Mask::Causal, 0.5, [&a[0], &a[1], &a[2]], by, None)
+        } else {
+            m.attend(Mask::Causal, 0.5, [&a[0], &a[1], &a[2]], None)
+        };
+        run(&m.finish([(Role::Logits, &out)]), &[], 0, ins)
+            .unwrap()
+            .remove(0)
+    };
+    let qr = Tensor::f32(
+        vec![2, heads, dim],
+        (0..2 * heads * dim)
+            .map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.12)
+            .collect(),
+    );
+    let sl = Tensor::u32(vec![2], vec![0, 1]);
+    let r_u = run_case(
+        true,
+        ctx + 1,
+        false,
+        &[
+            qr.clone(),
+            k_u.clone(),
+            v_u.clone(),
+            sl.clone(),
+            Tensor::u32(vec![2], vec![4, 5]),
+        ],
+    );
+    let r_m = run_case(
+        true,
+        ctx,
+        true,
+        &[
+            qr,
+            k_m.clone(),
+            v_m.clone(),
+            sl,
+            Tensor::u32(vec![2], vec![3, 4]),
+            sb_t.clone(),
+        ],
+    );
+    close(&r_m, r_u.floats().unwrap());
+    let qw = Tensor::f32(
+        vec![seqs, 2, heads, dim],
+        (0..seqs * 2 * heads * dim)
+            .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.1)
+            .collect(),
+    );
+    let w_u = run_case(false, ctx + 1, false, &[qw.clone(), k_u, v_u]);
+    let w_m = run_case(false, ctx, true, &[qw, k_m, v_m, sb_t]);
+    close(&w_m, w_u.floats().unwrap());
+}

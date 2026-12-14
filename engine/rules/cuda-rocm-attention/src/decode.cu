@@ -197,7 +197,7 @@ template <u32 GC, u32 NC, u32 CW>
 TESSERA_FN void dec_score_k(
     const float qv[GC][NC][CW], const float rv[GC], const float kv[NC][CW],
     const float* rel_a, const u8* rel_b, u32 row, u32 pos, u32 t, u32 kvh, u32 g0, u32 gn,
-    u32 gqa, u32 heads, u32 rel_win, u32 rel_mode, u32 lane,
+    u32 gqa, u32 heads, u32 rel_win, u32 rel_mode, float sb, u32 lane,
     float m_g[GC], float l_g[GC], float corr_g[GC], float wt_g[GC]) {
     bool has_rel = (rel_win > 0u) && (t <= pos) && ((pos - t) < rel_win);
     u32 dist = pos - t;
@@ -216,7 +216,7 @@ TESSERA_FN void dec_score_k(
                     dot = fmaf(qv[g][c][i], kv[c][i], dot);
                 }
             }
-            float score = dec_warp_sum(dot);
+            float score = dec_warp_sum(dot) + sb;
             if (has_rel && rel_mode == 0u) {
                 u64 list = u64(row) * heads + u64(kvh * gqa + g0 + g);
                 score += rel_a[list * rel_win + dist] * DEC_LOG2E;
@@ -301,9 +301,10 @@ TESSERA_FN void dec_step_global(
     for (u32 c = 0u; c < NC; c++) dec_load<CW, KV_FMT>(v_src, kv_base + u64(c * 128u + lane * CW), vv[c]);
     float corr_g[GC];
     float wt_g[GC];
+    float sb = dec_slot_bias(a, slot, t, kvh);
     dec_score_k<GC, NC, CW>(
         qv, rv, kv, a.rel_a, a.rel_b, row, pos, t, kvh, g0, gn, gqa, a.heads,
-        a.rel_win, a.rel_mode, lane, m_g, l_g, corr_g, wt_g);
+        a.rel_win, a.rel_mode, sb, lane, m_g, l_g, corr_g, wt_g);
     dec_accum_v<GC, NC, CW>(vv, gn, corr_g, wt_g, acc);
 }
 
@@ -450,7 +451,7 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     }
     float qscale = a.scale * DEC_LOG2E;
     if constexpr (D == 64u && KV_FMT == 1u) {
-        if (a.picks == 0u && a.rel_win == 0u && gqa <= 2u) {
+        if (a.picks == 0u && a.rel_win == 0u && a.bias_stride == 0u && gqa <= 2u) {
             dec_sunk_d64_sub8(a, row, kvh, sp, slot, gqa, k_start, k_end, tid, warp, lane, qscale, sm_o, sm_m, sm_l);
             return;
         }
@@ -644,6 +645,7 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
                                     u32 dist = pos_w - t;
                                     float kb = (has_rel && a.rel_mode > 0u && lane < DEC_REL_DIM)
                                         ? dec_rel_kb(a.rel_b, dist, a.rel_mode, lane) : 0.0f;
+                                    float sb = dec_slot_bias(a, slot0, t, kvh);
                                     #pragma unroll
                                     for (u32 g = 0u; g < Dim::GC; g++) {
                                         if (g < gn) {
@@ -652,7 +654,7 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
                                             dot = fmaf(qv[g][0][1], kf.y, dot);
                                             dot = fmaf(qv[g][0][2], kf.z, dot);
                                             dot = fmaf(qv[g][0][3], kf.w, dot);
-                                            float score = dec_warp_sum(dot);
+                                            float score = dec_warp_sum(dot) + sb;
                                             if (has_rel && a.rel_mode == 0u) {
                                                 u64 list = u64(row) * a.heads + u64(kvh * gqa + g0 + g);
                                                 score += a.rel_a[list * a.rel_win + dist] * DEC_LOG2E;
@@ -744,9 +746,10 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
                         }
                         float corr_g[Dim::GC];
                         float wt_g[Dim::GC];
+                        float sb = dec_slot_bias(a, slot0, t, kvh);
                         dec_score_k<Dim::GC, Dim::NC, Dim::CW>(
                             qv, rv, kv, a.rel_a, a.rel_b, row, pos_w, t, kvh, g0, gn, gqa, a.heads,
-                            a.rel_win, a.rel_mode, lane, m_g, l_g, corr_g, wt_g);
+                            a.rel_win, a.rel_mode, sb, lane, m_g, l_g, corr_g, wt_g);
 
                         float vv[Dim::NC][Dim::CW];
                         #pragma unroll
@@ -818,11 +821,13 @@ extern "C" __global__ BOUNDS void NAME(                                         
     const u8* k_host, const u8* v_host,                                                      \
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads, u32 splits,                    \
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                         \
-    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask, u32 picks) {               \
+    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask, u32 picks,                 \
+    const float* slot_bias, u32 bias_stride) {                                               \
     DecArgs args{                                                                            \
         q, k_buf, v_buf, k_host, v_host, slots, positions, page_table, sinks, rel_a, rel_b,  \
         out, scale, rows, keys, heads, kv_heads, splits, before, after, sink_mode,           \
-        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, picks};             \
+        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, picks,              \
+        bias_stride, slot_bias};                                                             \
     BODY<DIM, FMT>(args);                                                                    \
 }
 

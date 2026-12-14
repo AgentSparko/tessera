@@ -136,6 +136,7 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
         sinks,
         rel_bias: false,
         tree: false,
+        slot_bias: false,
     };
     let out = push(&mut g, Op::Attend(att), args, q_ty);
     set_out(&mut g, out);

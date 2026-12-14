@@ -338,7 +338,7 @@ macro_rules! key_fields {
     };
 }
 
-key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree } counts {} kept {});
+key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree, slot_bias } counts {} kept {});
 key_fields!(Conv { tree } counts { dilation } kept { state });
 key_fields!(Delta { scale, tree } counts {} kept { state });
 key_fields!(Ssm {} counts {} kept { state });

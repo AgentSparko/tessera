@@ -28,7 +28,7 @@ impl Pattern for Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree {
+        if a.tree || a.slot_bias {
             return None;
         }
         let wide = |t: T| &tree.node(t).shape;
@@ -73,7 +73,7 @@ impl Pattern for Attend {
             });
         }
         // Ragged kernels read every key, not a list.
-        if a.sinks || a.rel_bias || a.ragged && a.picked {
+        if a.sinks || a.rel_bias || a.slot_bias || a.ragged && a.picked {
             return None;
         }
         if a.ragged {
@@ -135,7 +135,7 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree {
+        if a.tree || a.slot_bias {
             return None;
         }
         let site = Self::whole(tree, at).filter(|_| a.picked && !a.ragged)?;
@@ -148,10 +148,10 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree {
+        if a.tree || a.slot_bias {
             return None;
         }
-        if a.sinks || a.rel_bias {
+        if a.sinks || a.rel_bias || a.slot_bias {
             return None;
         }
         let wide = |t: T| &tree.node(t).shape;

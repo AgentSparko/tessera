@@ -155,6 +155,9 @@ pub struct Attend {
     /// Final argument carries `[Rows, 3]` tree masks `[base, lo, hi]`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree: bool,
+    /// Final argument biases each key slot: `[Seqs, Keys, KvHeads]`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slot_bias: bool,
 }
 
 impl Attend {
@@ -169,6 +172,7 @@ impl Attend {
             + usize::from(self.sinks)
             + usize::from(self.rel_bias)
             + usize::from(self.tree)
+            + usize::from(self.slot_bias)
     }
 
     /// Arguments before any sinks or bias.
@@ -196,6 +200,16 @@ impl Attend {
     pub fn tree_meta_arg(&self) -> Option<usize> {
         self.tree
             .then_some(self.listed() + usize::from(self.sinks) + usize::from(self.rel_bias))
+    }
+
+    /// Argument index of the `[Seqs, Keys, KvHeads]` slot bias.
+    pub fn slot_bias_arg(&self) -> Option<usize> {
+        self.slot_bias.then_some(
+            self.listed()
+                + usize::from(self.sinks)
+                + usize::from(self.rel_bias)
+                + usize::from(self.tree),
+        )
     }
 }
 
@@ -624,4 +638,8 @@ pub enum Role {
     CompactSrc,
     /// Destination KV positions for snapshot compaction.
     CompactDst,
+    /// Per-row bounded-frame KV position.
+    FramePositions,
+    /// Per-slot KV logit bias `[Seqs, FrameContext, TotalBiasKvHeads]`.
+    SlotBias,
 }

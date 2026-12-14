@@ -200,6 +200,14 @@ pub(crate) fn attend(
             Placement::Replicated,
         )?;
     }
+    if let Some(i) = op.slot_bias_arg() {
+        let b = a[i];
+        let fits = b.rank() == 3 && same_shape(dims, &b.shape, &front(&k.shape, 3))?;
+        need(fits, ErrorKind::Shape, || {
+            format!("slot_bias {} must match key lead {}", b.shape, k.shape)
+        })?;
+        side("slot_bias", b, DType::F32, k.placement)?;
+    }
     Ok(valued(q, v))
 }
 

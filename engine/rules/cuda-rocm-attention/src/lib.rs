@@ -60,6 +60,7 @@ const LOCAL: &[(&str, &str)] = &[
     ("decode.cuh", include_str!("decode.cuh")),
     ("decode_grp.cuh", include_str!("decode_grp.cuh")),
     ("decode_tc.cuh", include_str!("decode_tc.cuh")),
+    ("sunk_cuda.cuh", include_str!("sunk_cuda.cuh")),
 ];
 
 /// Whether `form` is BF16 when `bf16` is set, else F32.

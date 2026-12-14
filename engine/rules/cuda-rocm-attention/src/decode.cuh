@@ -63,8 +63,18 @@ struct DecArgs {
     float* out;
     float scale;
     u32 rows, keys, heads, kv_heads, splits, before, after;
-    u32 sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, picks;
+    u32 sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask, picks, bias_stride;
+    const float* slot_bias;
 };
+TESSERA_FN float dec_slot_bias(const DecArgs& a, u32 slot, u32 t, u32 kvh) {
+    if (a.bias_stride == 0u) return 0.0f;
+    u64 at = (u64(slot) * u64(a.bias_stride) + u64(t)) * u64(a.kv_heads) + u64(kvh);
+#if defined(TESSERA_CUDA)
+    return __ldg(a.slot_bias + at) * DEC_LOG2E;
+#else
+    return a.slot_bias[at] * DEC_LOG2E;
+#endif
+}
 
 // Writes zero outputs for an empty split.
 template <u32 D, u32 NTHREADS = DEC_THREADS>

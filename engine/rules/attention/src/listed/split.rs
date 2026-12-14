@@ -55,7 +55,8 @@ pub(super) fn load(k: &ListedAttend, _: usize) -> Option<Load> {
     // At worst, every row reads its own slot.
     let slots = (s.lists() / s.heads).min(s.seqs.max(1)) as f64;
     let kv = 2.0 * eb * keys * (slots * (s.kv_heads * s.width) as f64);
-    let rel = if s.rel_win > 0 { 1.0 } else { 0.0 };
+    let rel =
+        if s.rel_win > 0 { 1.0 } else { 0.0 } + if s.bias_stride.is_some() { 1.0 } else { 0.0 };
     Some(Load {
         threads: s.lists() * splits * group,
         group,

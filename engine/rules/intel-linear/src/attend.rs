@@ -347,6 +347,8 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         || a.tree
         || a.picked
         || a.sinks
+        || a.rel_bias
+        || a.slot_bias
         || a.mask != Mask::Causal
         || node.form.name() != "f32"
     {
