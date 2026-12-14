@@ -1,8 +1,8 @@
 //! CUDA split-K GQA decode and verify attention for D=512.
 
-use super::{LOCAL, io_match, page_shift, parse_span, plain_io, wave_splits};
+use super::{KeptSpan, LOCAL, io_match, parse_span, plain_io, wave_splits};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
-use tessera_graph::{DimName, Op, Order};
+use tessera_graph::{Attend, DimName, Op, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
@@ -10,7 +10,7 @@ use tessera_lower::{
     T, Term, Tree, load_key, plan_target,
 };
 
-const WIDTH: usize = 512;
+pub(super) const WIDTH: usize = 512;
 const STRIDE: usize = WIDTH + 4;
 const DEC4_THREADS: usize = 128;
 const DEC8_THREADS: usize = 256;
@@ -241,34 +241,41 @@ fn dec_load(k: &Gqa512Decode, _: usize) -> Option<Load> {
     Some(load)
 }
 
+// Decode inserts the split count before the mask.
+macro_rules! attention_args {
+    ($k:ident, $step:ident, $sink:expr $(, $splits:expr)?) => {{
+        use tessera_lower::Arg;
+        let table = $step.kept_for($k.kept, $k.is_index).unwrap_or_else(|| $step.read(3));
+        vec![
+            $step.read(0),
+            $step.read(1),
+            $step.read(2),
+            $step.read(3),
+            $step.read(4),
+            $step.read(5),
+            table,
+            $step.out(),
+            Arg::KeptHost($step.reads[1]),
+            Arg::KeptHost($step.reads[2]),
+            Arg::value(&$k.scale),
+            Arg::size($k.rows),
+            Arg::size($k.keys),
+            Arg::count($k.context),
+            Arg::count($k.heads),
+            Arg::count($k.kv_heads),
+            $(Arg::count($splits),)?
+            Arg::count($k.window.0),
+            Arg::count($k.window.1),
+            Arg::count($crate::page_shift($k.kept)),
+            Arg::count($sink),
+        ]
+    }};
+}
+pub(super) use attention_args;
+
 fn dec_launches(k: &Gqa512Decode, step: &Step) -> Vec<Launch> {
-    let table = step
-        .kept_for(k.kept, k.is_index)
-        .unwrap_or_else(|| step.read(3));
     let sink = if k.splits > 1 { 0 } else { k.sink_mode };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        table,
-        step.out(),
-        Arg::KeptHost(step.reads[1]),
-        Arg::KeptHost(step.reads[2]),
-        Arg::value(&k.scale),
-        Arg::size(k.rows),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.heads),
-        Arg::count(k.kv_heads),
-        Arg::count(k.splits),
-        Arg::count(k.window.0),
-        Arg::count(k.window.1),
-        Arg::count(page_shift(k.kept)),
-        Arg::count(sink),
-    ];
+    let args = attention_args!(k, step, sink, k.splits);
     let across = k.mode.row_groups(k.rows.most()) * k.kv_heads * k.splits;
     vec![Launch {
         args,
@@ -364,7 +371,7 @@ fn merge_launches(k: &Gqa512Merge, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+pub(super) fn geometry<'a>(tree: &'a Tree, at: T) -> Option<(&'a Attend, KeptSpan, usize, usize)> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
@@ -372,7 +379,7 @@ fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if !a.ragged || a.picked || a.tree || a.rel_bias || a.slot_bias {
         return None;
     }
-    let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
+    let (k, v) = (node.args[1], node.args[2]);
     let &[seqs, most, kv_heads, WIDTH] = &tree.node(k).shape[..] else {
         return None;
     };
@@ -383,6 +390,26 @@ fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if span.rows == 0 || kv_heads == 0 || !span.heads.is_multiple_of(kv_heads) {
         return None;
     }
+    Some((a, span, most, kv_heads))
+}
+
+pub(super) fn page_pool(tree: &Tree, k: T, v: T) -> Result<bool, String> {
+    let (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) =
+        (&tree.node(k).term, &tree.node(v).term)
+    else {
+        return Ok(false);
+    };
+    let sparse = tree.is_sparse_kept(*ki);
+    if sparse != tree.is_sparse_kept(*vi) {
+        return Err("D=512 key and value use different page pools".into());
+    }
+    Ok(!sparse)
+}
+
+fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let (a, span, most, kv_heads) = geometry(tree, at)?;
+    let node = tree.node(at);
+    let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
     let tune = Gqa512Tune::at(&tree.knobs, plan_target(tree, span.rows));
     let max_rows = tune.max_rows();
     if span.rows >= max_rows {
@@ -410,15 +437,9 @@ fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         }
         None => (q, 0),
     };
-    let is_index = match (&tree.node(k).term, &tree.node(v).term) {
-        (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-            let (ks, vs) = (tree.is_sparse_kept(*ki), tree.is_sparse_kept(*vi));
-            if ks != vs {
-                return Some(Err("gqa512 key and value use different page pools".into()));
-            }
-            !ks
-        }
-        _ => false,
+    let is_index = match page_pool(tree, k, v) {
+        Ok(index) => index,
+        Err(e) => return Some(Err(e)),
     };
     let segments = tree
         .size(DimName::Segments)

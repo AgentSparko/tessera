@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod attend_test;
 mod delta_dec;
+mod flash512;
 mod flash_mma;
 mod gqa512;
 mod group_index;
