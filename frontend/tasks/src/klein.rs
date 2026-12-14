@@ -168,7 +168,7 @@ fn words(dir: &Path) -> PathBuf {
 }
 
 /// Total safetensors bytes across text encoder, transformer and VAE.
-fn weight_bytes(dir: &Path) -> u64 {
+pub(crate) fn weight_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     for sub in ["text_encoder", "transformer", "vae"] {
         let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
@@ -429,15 +429,43 @@ impl Worker<Klein> {
     }
 }
 
-impl GenerateImage for Worker<Klein> {
+/// A pipeline that paints square pictures from prompts.
+pub(crate) trait Paint: 'static {
+    /// Pixels a token, most tokens a side, default size.
+    fn extent(&self) -> [usize; 3];
+    /// Tokens a side per size step.
+    const STEP: usize;
+    /// Values per latent token.
+    const WIDTH: usize;
+    fn words(&self) -> &Hf;
+    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error>;
+}
+
+impl Paint for Klein {
+    const STEP: usize = 1;
+    const WIDTH: usize = LATENT;
+
+    fn extent(&self) -> [usize; 3] {
+        [self.patch, self.largest, 512]
+    }
+
+    fn words(&self) -> &Hf {
+        self.tokenizer()
+    }
+
+    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
+        self.paint(prompt, side, noise)
+    }
+}
+
+impl<T: Paint> GenerateImage for Worker<T> {
     fn sizes(&self) -> Sizes {
-        let (largest, patch) = self
-            .run(|k| (k.largest * k.patch, k.patch))
-            .unwrap_or((1, 1));
+        let [patch, largest, size] = self.run(|p| p.extent()).unwrap_or([1; 3]);
+        let largest = largest * patch;
         Sizes {
-            step: patch,
+            step: patch * T::STEP,
             largest,
-            default: largest.min(512),
+            default: largest.min(size),
         }
     }
 
@@ -449,23 +477,23 @@ impl GenerateImage for Worker<Klein> {
         size: usize,
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
-        self.run(move |k| {
-            let side = size / k.patch;
-            let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * LATENT);
-            (0..n).map(|i| k.paint(&prompt, side, &one(i))).collect()
+        self.run(move |p| {
+            let side = size / p.extent()[0];
+            let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * T::WIDTH);
+            (0..n).map(|i| p.picture(&prompt, side, &one(i))).collect()
         })?
     }
 }
 
-impl Tokens for Worker<Klein> {
+impl<T: Paint> Tokens for Worker<T> {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         let text = text.to_string();
-        self.run(move |k| k.tokenizer().encode_special(&text))?
+        self.run(move |p| p.words().encode_special(&text))?
     }
 
     fn decode(&self, ids: &[u32]) -> String {
         let ids = ids.to_vec();
-        self.run(move |k| k.tokenizer().decode(&ids))
+        self.run(move |p| p.words().decode(&ids))
             .unwrap_or_default()
     }
 }

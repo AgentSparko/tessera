@@ -270,6 +270,44 @@
    ]
   },
   {
+   "family": "qwen-image-2.1",
+   "aliases": [
+    "qwen image",
+    "qwen-image",
+    "qwen image 2.1",
+    "Qwen/Qwen-Image-2.1"
+   ],
+   "license": "other",
+   "gated": false,
+   "picks": [
+    {
+     "recipe": {
+      "name": "qwen-image-2.1",
+      "about": "Qwen-Image 2.1: pictures from a text prompt",
+      "weights": {
+       "hf": "Qwen/Qwen-Image-2.1@d26bb61231c349cf6b7896fa83353113880e1ba3"
+      },
+      "config": {
+       "pipeline": {
+        "text_layer": 36,
+        "text_rows": 1024,
+        "steps": 40
+       }
+      },
+      "serve": {
+       "task": "image"
+      }
+     },
+     "needs": {
+      "bytes": 33115613408,
+      "arch": "qwen_image",
+      "tesserax": ">=0.7.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "qwen3-0.6b",
    "aliases": [
     "qwen3 0.6b",

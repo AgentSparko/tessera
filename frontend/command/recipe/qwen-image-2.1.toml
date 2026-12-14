@@ -1,0 +1,17 @@
+# Qwen/Qwen-Image-2.1: a prompt to a picture.
+name = "qwen-image-2.1"
+about = "Qwen-Image 2.1: pictures from a text prompt"
+
+[weights]
+hf = "Qwen/Qwen-Image-2.1@d26bb61231c349cf6b7896fa83353113880e1ba3"
+
+# The diffusers pipeline sets these in code, not in a config file.
+[config.pipeline]
+# The Qwen3-VL layer read before its final norm.
+text_layer = 36
+# Rows of the longest prompt, template included.
+text_rows = 1024
+steps = 40
+
+[serve]
+task = "image"

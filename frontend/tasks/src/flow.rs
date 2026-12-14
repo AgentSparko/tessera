@@ -13,7 +13,7 @@ use tessera_engine::{Graph, Model, Pins, Recipe, Settings, Tensor};
 use tessera_script::Array;
 
 /// The model for a streamed graph, with its weights loaded.
-fn load(
+pub(crate) fn load(
     (graph, weights, pins): (Graph, Weights, Pins),
     settings: &Settings,
     progress: &Progress,

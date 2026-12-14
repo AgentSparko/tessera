@@ -1,5 +1,6 @@
 //! Qwen-Image 2.1's flow transformer: one stream, block-causal attention.
 
+pub mod host;
 pub mod vae;
 
 use serde_json::json;
@@ -27,7 +28,7 @@ pub struct Config {
     pub ffn: u64,
     /// Width of the text encoder's rows.
     pub text_dim: u64,
-    /// Text rows, first and fixed: image rows start after them.
+    /// The most text rows in a launch. Image rows follow.
     pub text: u64,
     pub layers: u64,
     /// Channels each RoPE axis turns, in order.
@@ -39,7 +40,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// The transformer `k` describes, `text` rows and up to `max_rows`.
+    /// The transformer `k` describes, with the launch bounds.
     pub fn read(k: &mut Keys, max_seqs: u64, text: u64, max_rows: u64) -> Self {
         k.fixed("in_channels", json!(LATENT));
         k.fixed("out_channels", json!(LATENT));
@@ -76,7 +77,7 @@ impl Config {
         vec![
             Dim::bounded(Seqs, self.max_seqs),
             Dim::bounded(Rows, self.max_rows),
-            Dim::fixed(Context, self.text),
+            Dim::bounded(Context, self.text),
             Dim::fixed(Layers, self.layers),
             Dim::fixed(Hidden, self.hidden),
             Dim::fixed(Heads, self.heads),
@@ -231,9 +232,9 @@ fn attend(m: &Model, c: &Config, [q, k, v]: [&Tensor; 3], ids: &[Tensor; AXES]) 
     };
     let (q, k, v) = (turn(q), turn(k), v.reshape(heads.clone()));
     let scale = 1.0 / ((c.hidden / c.heads) as f32).sqrt();
-    let text = |t: &Tensor| t.slice(1, 0u64, c.text);
+    let text = |t: &Tensor| t.slice(1, 0u64, Context);
     let before = m.attend(Mask::Causal, scale, [&text(&q), &text(&k), &text(&v)], None);
-    let image = q.slice(1, c.text, Rows);
+    let image = q.slice(1, Context, Rows);
     let after = m.attend(Mask::Bidirectional, scale, [&image, &k, &v], None);
     let flat = |t: Tensor, n: DimExpr| t.reshape(vec![Seqs.into(), n, Hidden.into()]);
     join(&flat(before, Context.into()), &flat(after, Rows.into()))
@@ -268,7 +269,7 @@ pub fn forward(m: &Model, c: &Config, w: &QwenImage, x: &Inputs) -> Tensor {
     for b in &w.layers {
         [xs] = m.composite(Composite::Layer, || [block(m, c, b, xs, &mods, &x.ids)]);
     }
-    let n = xs.slice(1, c.text, Rows).center().rms(c.eps);
+    let n = xs.slice(1, Context, Rows).center().rms(c.eps);
     let scale = spread(&silu(&real).matmul(&w.out_mod), Rows);
     n.mul(&scale).add(&n).matmul(&w.out)
 }

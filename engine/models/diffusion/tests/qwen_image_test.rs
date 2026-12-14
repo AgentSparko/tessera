@@ -182,7 +182,8 @@ fn sinusoid(t: f32) -> Vec<f32> {
 
 #[test]
 fn tiny_block_causal() {
-    let g = program(&read(TINY, TEXT as u64, ROWS as u64));
+    // The bound exceeds the rows this launch sends.
+    let g = program(&read(TINY, TEXT as u64 + 2, ROWS as u64));
     let mut noise = Noise(7);
     let spread = |w: &tessera_graph::Weight| match PathSeg::dotted(&w.path) {
         n if n.ends_with("_norm") && !n.starts_with("text") => (1.0, 0.2),

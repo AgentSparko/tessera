@@ -31,6 +31,7 @@ pub mod pictures;
 #[cfg(test)]
 mod pictures_test;
 pub mod png;
+pub mod qwen_image;
 pub mod scopes;
 #[cfg(test)]
 mod scopes_test;
