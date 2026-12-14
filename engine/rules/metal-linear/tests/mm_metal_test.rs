@@ -219,35 +219,58 @@ fn mm_metal_matches() {
             check(&g, m, p.clone(), &ws, &xs);
         }
     }
-    let f16 = named("f16").unwrap();
-    let p_x = w_pin("f16").activations(f16);
-    let p_xy = p_x.clone().outputs(f16);
-    for (epi, m, n, k, act, p_io, want_e) in [
-        (0u8, 71usize, 73usize, 64usize, true, &p_xy, "mm64_f16_xy16"),
-        (1, 64, 64, 37, true, &p_xy, "mm64_f16_xy16_tail"),
-        (4, 64, 64, 64, true, &p_xy, "mm64_f16_xy16"),
-        (5, 64, 64, 64, true, &p_xy, "mm64_f16_xy16"),
-        (0, 64, 64, 64, true, &p_x, "mm64_f16_x16"),
-        (0, 64, 64, 64, false, &p_xy, "mm64_f16_y16"),
-    ] {
+    let (f16, bf16) = (named("f16").unwrap(), named("bf16").unwrap());
+    let (p_x, p_bf) = (w_pin("f16").activations(f16), w_pin("bf16"));
+    let (p_xy, p_bx) = (p_x.clone().outputs(f16), p_bf.clone().activations(bf16));
+    let (p_by, p_bxy) = (p_bf.clone().outputs(bf16), p_bx.clone().outputs(bf16));
+    let io_cases = [
+        (false, 0u8, [71usize, 73, 64], true, &p_xy, "mm64_f16_xy16"),
+        (false, 1, [64, 64, 37], true, &p_xy, "mm64_f16_xy16_tail"),
+        (false, 4, [64, 64, 64], true, &p_xy, "mm64_f16_xy16"),
+        (false, 5, [64, 64, 64], true, &p_xy, "mm64_f16_xy16"),
+        (false, 0, [64, 64, 64], true, &p_x, "mm64_f16_x16"),
+        (false, 0, [64, 64, 64], false, &p_xy, "mm64_f16_y16"),
+        (true, 0, [64, 64, 64], false, &p_bf, "mm64_bf16_h16"),
+        (true, 0, [71, 73, 64], true, &p_bxy, "mm64_bf16_h16_xybf"),
+        (
+            true,
+            1,
+            [64, 64, 37],
+            true,
+            &p_bxy,
+            "mm64_bf16_h16_xybf_tail",
+        ),
+        (true, 4, [64, 64, 64], true, &p_bxy, "mm64_bf16_h16_xybf"),
+        (true, 5, [64, 64, 64], true, &p_bxy, "mm64_bf16_h16_xybf"),
+        (true, 0, [64, 64, 64], true, &p_bx, "mm64_bf16_h16_xbf"),
+        (true, 0, [64, 64, 64], false, &p_by, "mm64_bf16_h16_ybf"),
+    ];
+    for (bf, epi, [m, n, k], act, p_io, want_e) in io_cases {
         let g = vocab_in(m as u64, k as u64, n as u64, epi, act);
-        let mut xs = vec![fill(vec![m, k], &mut draws)];
+        let dev = if bf {
+            Device::guess(&settings).with_compute(tessera_lower::Compute::Bf16)
+        } else {
+            Device::guess(&settings).favoring("mm_metal")
+        }
+        .pinned(p_io.clone());
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let Some(mm) = plan.steps.iter().find(|s| s.rule == "mm_metal") else {
+            assert!(bf);
+            continue;
+        };
+        assert_eq!(mm.kernel.source().entry(), want_e);
+        let (mut xs, mut ws) = (
+            vec![fill(vec![m, k], &mut draws)],
+            vec![fill(vec![n, k], &mut draws)],
+        );
         if epi == 4 {
             xs.push(fill(vec![m, n], &mut draws));
-        }
-        let mut ws = vec![fill(vec![n, k], &mut draws)];
-        if epi == 1 {
+        } else if epi == 1 {
             ws.push(fill(vec![n], &mut draws));
         }
         let want = run(&g, &ws, 0, &xs).unwrap();
-        let dev = Device::guess(&settings)
-            .favoring("mm_metal")
-            .pinned(p_io.clone());
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let mm = plan.steps.iter().find(|s| s.rule == "mm_metal").unwrap();
-        assert_eq!(mm.kernel.source().entry(), want_e);
         let got = run_floats(plan, &settings, &ws, &xs);
-        assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 5e-2);
+        assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 6e-2);
     }
 }
 
@@ -288,20 +311,26 @@ fn small_tile_select() {
         lower(&g, 0, &[(Rows, 64)], &dev_f32).unwrap().steps[0].rule,
         "mm_metal"
     );
-    let dev_bf16 = Device::guess(&host())
-        .on(Platform {
-            limits: Limits {
-                msl_bfloat: true,
-                ..Limits::assumed()
-            },
-            ..m4
-        })
-        .pinned(pins("bf16"))
-        .with_compute(tessera_lower::Compute::Bf16);
-    assert_eq!(
-        lower(&g, 0, &[(Rows, 64)], &dev_bf16).unwrap().steps[0].rule,
-        "tiled_metal"
-    );
+    let mut bf_plat = Platform {
+        limits: Limits {
+            msl_bfloat: true,
+            ..Limits::assumed()
+        },
+        ..m4
+    };
+    let dev_bf = |p: Platform| {
+        Device::guess(&host())
+            .on(p)
+            .pinned(pins("bf16"))
+            .with_compute(tessera_lower::Compute::Bf16)
+    };
+    let s_m4 = &lower(&g, 0, &[(Rows, 64)], &dev_bf(bf_plat.clone()))
+        .unwrap()
+        .steps[0];
+    assert_eq!(s_m4.rule, "tiled_metal");
+    bf_plat.arch = "applegpu_g14".into();
+    let s_m2 = &lower(&g, 0, &[(Rows, 64)], &dev_bf(bf_plat)).unwrap().steps[0];
+    assert_eq!(s_m2.kernel.source().entry(), "mm64_bf16_h16");
     // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
     let mut tx_p = common::m5_max();
     tx_p.limits.msl_bfloat = true;

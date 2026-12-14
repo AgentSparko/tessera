@@ -132,8 +132,14 @@ static inline float mm_epi_act(float v, uint epi) {
     return v;
 }
 
+// Round-to-nearest-even float to bf16 bits.
+static inline ushort mm_to_bf16(float v) {
+    uint b = as_type<uint>(v);
+    return ushort((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
+}
+
 // Stages acc through sa/sb to keep matrix registers hot.
-template <uint TM, uint TN, uint BN, uint WM_WARPS, uint WN_WARPS, bool Y_F16 = false>
+template <uint TM, uint TN, uint BN, uint WM_WARPS, uint WN_WARPS, uint Y_FMT = 0u>
 static inline void mm_store_tg(
     device uchar *out, device const uchar *other, threadgroup float *buf,
     uint m, uint n, uint row0, uint col0, uint sg, uint wn, uint tid, uint epi,
@@ -157,16 +163,19 @@ static inline void mm_store_tg(
             float v = buf[r * BN + c];
             ulong idx = ulong(gr) * n + gc;
             if (epi & 1u) v += bv;
-            else if (epi & 2u) v += (epi & 256u) ? float(((device const half *)other)[idx]) : ((device const float *)other)[idx];
+            else if (epi & 2u) v += (epi & 256u) ? float(((device const half *)other)[idx])
+                : ((epi & 32u) ? as_type<float>(uint(((device const ushort *)other)[idx]) << 16u)
+                               : ((device const float *)other)[idx]);
             if (epi & 28u) v = mm_epi_act(v, epi);
-            if constexpr (Y_F16) ((device half *)out)[idx] = half(clamp(v, -65504.0f, 65504.0f));
+            if constexpr (Y_FMT == 1u) ((device half *)out)[idx] = half(clamp(v, -65504.0f, 65504.0f));
+            else if constexpr (Y_FMT == 2u) ((device ushort *)out)[idx] = mm_to_bf16(v);
             else ((device float *)out)[idx] = v;
         }
     }
 }
 
 // Loads an N x MM_BK tile into threadgroup half memory.
-template <uint N, bool K_ALIGNED, bool FROM_F16>
+template <uint N, bool K_ALIGNED, uint SRC_FMT>
 static inline void mm_load_h16(
     device const uchar *src, threadgroup half dst[][40u], uint base, uint limit, uint k, uint k0,
     uint tid, uint row_step, uint c, bool ok_c) {
@@ -174,10 +183,16 @@ static inline void mm_load_h16(
         uint g = base + r;
         if (g < limit && ok_c) {
             ulong off = ulong(g) * k + k0 + c;
-            if constexpr (FROM_F16) {
+            if constexpr (SRC_FMT == 1u) {
                 device const half *p = (device const half *)src + off;
                 *(threadgroup half4 *)(&dst[r][c]) = half4(*(device const packed_half4 *)p);
                 *(threadgroup half4 *)(&dst[r][c + 4u]) = half4(*(device const packed_half4 *)(p + 4u));
+            } else if constexpr (SRC_FMT == 2u) {
+                device const ushort *p = (device const ushort *)src + off;
+                float4 f0 = as_type<float4>(uint4(ushort4(*(device const packed_ushort4 *)p)) << 16u);
+                float4 f1 = as_type<float4>(uint4(ushort4(*(device const packed_ushort4 *)(p + 4u))) << 16u);
+                *(threadgroup half4 *)(&dst[r][c]) = half4(clamp(f0, -65504.0f, 65504.0f));
+                *(threadgroup half4 *)(&dst[r][c + 4u]) = half4(clamp(f1, -65504.0f, 65504.0f));
             } else {
                 device const float *p = (device const float *)src + off;
                 *(threadgroup half4 *)(&dst[r][c]) = half4(clamp(float4(*(device const packed_float4 *)p), -65504.0f, 65504.0f));
@@ -190,15 +205,16 @@ static inline void mm_load_h16(
             for (uint i = 0u; i < 8u; i++) {
                 bool ok = g < limit && k0 + c + i < k;
                 ulong off = ulong(g) * k + k0 + c + i;
-                if constexpr (FROM_F16) dst[r][c + i] = ok ? ((device const half *)src)[off] : half(0.0h);
+                if constexpr (SRC_FMT == 1u) dst[r][c + i] = ok ? ((device const half *)src)[off] : half(0.0h);
+                else if constexpr (SRC_FMT == 2u) dst[r][c + i] = ok ? half(clamp(as_type<float>(uint(((device const ushort *)src)[off]) << 16u), -65504.0f, 65504.0f)) : half(0.0h);
                 else dst[r][c + i] = ok ? half(clamp(((device const float *)src)[off], -65504.0f, 65504.0f)) : half(0.0h);
             }
         }
     }
 }
 
-// Native FP16 simdgroup_half8x8 GEMM for half activations and weights.
-template <uint BM, uint BN, uint WM_WARPS, uint WN_WARPS, bool K_ALIGNED, bool X_F16, bool Y_F16>
+// Native FP16 simdgroup_half8x8 GEMM for half or bf16 weights.
+template <uint BM, uint BN, uint WM_WARPS, uint WN_WARPS, bool K_ALIGNED, uint X_FMT, uint W_FMT, uint Y_FMT>
 static inline void mm_body_h16(
     device const uchar *x, device const uchar *w, device uchar *out,
     uint m, uint n, uint k, uint epi, device const uchar *other, uint tg_id, uint tid,
@@ -219,14 +235,14 @@ static inline void mm_body_h16(
     uint row_step = THREADS >> 2u, c = (tid & 3u) * 8u;
     for (uint k0 = 0u; k0 < k; k0 += MM_BK) {
         bool ok_c = K_ALIGNED || (k0 + c + 8u <= k);
-        mm_load_h16<BM, K_ALIGNED, X_F16>(x, sa, row0, m, k, k0, tid, row_step, c, ok_c);
-        mm_load_h16<BN, K_ALIGNED, true>(w, sb, col0, n, k, k0, tid, row_step, c, ok_c);
+        mm_load_h16<BM, K_ALIGNED, X_FMT>(x, sa, row0, m, k, k0, tid, row_step, c, ok_c);
+        mm_load_h16<BN, K_ALIGNED, W_FMT>(w, sb, col0, n, k, k0, tid, row_step, c, ok_c);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mm_mma_step<half, simdgroup_half8x8, TM, TN, MM_BK, HSTRIDE>(sa, sb, wm, wn, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (!Y_F16 && epi == 0u && row0 + BM <= m && col0 + BN <= n) mm_store_full((device float *)out, n, row0, col0, wm, wn, acc);
-    else mm_store_tg<TM, TN, BN, WM_WARPS, WN_WARPS, Y_F16>(out, other, (threadgroup float *)raw_u, m, n, row0, col0, sg, wn, tid, epi, acc);
+    if (Y_FMT == 0u && epi == 0u && row0 + BM <= m && col0 + BN <= n) mm_store_full((device float *)out, n, row0, col0, wm, wn, acc);
+    else mm_store_tg<TM, TN, BN, WM_WARPS, WN_WARPS, Y_FMT>(out, other, (threadgroup float *)raw_u, m, n, row0, col0, sg, wn, tid, epi, acc);
 }
 
 // Direct simdgroup_float8x8 tiled GEMM (max 8 accs/warp to avoid spills).
@@ -367,13 +383,17 @@ MM_PAIR_BK(S, K, MM_BK, MM_STRIDE, true)
 MM_DENSE(f16, MM_F16, MM_BK, MM_STRIDE)
 
 #define MM_H16_ARGS device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]], device uchar *out [[buffer(2)]], constant uint &m [[buffer(3)]], constant uint &n [[buffer(4)]], constant uint &k [[buffer(5)]], constant uint &epi [[buffer(6)]], device const uchar *other [[buffer(7)]], uint tg_id [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-#define MM_H16_PAIR(S, AL, XF, YF) \
-kernel void mm32_f16_##S(MM_H16_ARGS) { threadgroup uint u[((32u + MM_BN) * 40u) / 2u]; mm_body_h16<32u, MM_BN, 2u, 2u, AL, XF, YF>(x, w, out, m, n, k, epi, other, tg_id, tid, u); } \
-kernel void mm64_f16_##S(MM_H16_ARGS) { threadgroup uint u[((64u + MM_BN) * 40u) / 2u]; mm_body_h16<64u, MM_BN, 2u, 4u, AL, XF, YF>(x, w, out, m, n, k, epi, other, tg_id, tid, u); }
-#define MM_H16_SET(S, XF, YF) MM_H16_PAIR(S, true, XF, YF) MM_H16_PAIR(S##_tail, false, XF, YF)
-MM_H16_SET(xy16, true, true)
-MM_H16_SET(x16, true, false)
-MM_H16_SET(y16, false, true)
+#define MM_H16_PAIR(P, S, AL, XF, WF, YF) \
+kernel void mm32_##P##_##S(MM_H16_ARGS) { threadgroup uint u[((32u + MM_BN) * 40u) / 2u]; mm_body_h16<32u, MM_BN, 2u, 2u, AL, XF, WF, YF>(x, w, out, m, n, k, epi, other, tg_id, tid, u); } \
+kernel void mm64_##P##_##S(MM_H16_ARGS) { threadgroup uint u[((64u + MM_BN) * 40u) / 2u]; mm_body_h16<64u, MM_BN, 2u, 4u, AL, XF, WF, YF>(x, w, out, m, n, k, epi, other, tg_id, tid, u); }
+#define MM_H16_SET(P, S, XF, WF, YF) MM_H16_PAIR(P, S, true, XF, WF, YF) MM_H16_PAIR(P, S##_tail, false, XF, WF, YF)
+MM_H16_SET(f16, xy16, 1u, 1u, 1u)
+MM_H16_SET(f16, x16, 1u, 1u, 0u)
+MM_H16_SET(f16, y16, 0u, 1u, 1u)
+MM_H16_SET(bf16, h16, 0u, 2u, 0u)
+MM_H16_SET(bf16, h16_ybf, 0u, 2u, 2u)
+MM_H16_SET(bf16, h16_xbf, 2u, 2u, 0u)
+MM_H16_SET(bf16, h16_xybf, 2u, 2u, 2u)
 MM_DENSE(bf16, MM_BF16, 16u, 20u)
 MM_DENSE(fp8, MM_FP8, MM_BK, MM_STRIDE)
 MM_BLOCK(mxfp8, MM_MXFP8)

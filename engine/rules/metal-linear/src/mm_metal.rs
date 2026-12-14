@@ -87,6 +87,47 @@ fn f16_io_entry(m32: bool, aligned: bool, x_f16: bool, y_f16: bool) -> &'static 
         [(usize::from(aligned) << 1) | usize::from(m32)]
 }
 
+/// True on Apple9+ with native `simdgroup_bfloat8x8`.
+pub(crate) fn native_bf16(arch: &str) -> bool {
+    !(arch.starts_with("apple7")
+        || arch.starts_with("apple8")
+        || arch.starts_with("applegpu_g13")
+        || arch.starts_with("applegpu_g14"))
+}
+
+fn bf16_io_entry(m32: bool, aligned: bool, x_bf16: bool, y_bf16: bool) -> &'static str {
+    macro_rules! p {
+        ($s:literal) => {
+            [
+                concat!("mm64_bf16_h16", $s, "_tail"),
+                concat!("mm32_bf16_h16", $s, "_tail"),
+                concat!("mm64_bf16_h16", $s),
+                concat!("mm32_bf16_h16", $s),
+            ]
+        };
+    }
+    const T: [[&str; 4]; 4] = [p!(""), p!("_ybf"), p!("_xbf"), p!("_xybf")];
+    T[(usize::from(x_bf16) << 1) | usize::from(y_bf16)]
+        [(usize::from(aligned) << 1) | usize::from(m32)]
+}
+
+fn io_name(fmt: u8) -> &'static str {
+    match fmt {
+        1 => "f16",
+        2 => "bf16",
+        _ => "f32",
+    }
+}
+
+fn io_code(name: &str) -> Option<u8> {
+    match name {
+        "f32" => Some(0),
+        "f16" => Some(1),
+        "bf16" => Some(2),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "mm_metal",
@@ -95,14 +136,14 @@ fn f16_io_entry(m32: bool, aligned: bool, x_f16: bool, y_f16: bool) -> &'static 
     sizes = [self.m, self.n, self.k, usize::from(self.tensor) + 1],
     work = self.m * self.n * self.k,
     guess = GUESS,
-    emits = form.name() == if self.y_f16 { "f16" } else { "f32" },
+    emits = form.name() == io_name(self.y_fmt),
     accepts = mm_accepts,
     needs = mm_needs(self),
     launches = mm_launches,
     load = mm_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.k, self.epi, self.splits, self.x_f16, self.y_f16, self.form.name(),
-        self.entry,
+        self.m, self.n, self.k, self.epi, self.splits, self.x_fmt, self.y_fmt, self.h16,
+        self.form.name(), self.entry,
     )),
 )]
 struct MetalMm {
@@ -115,8 +156,9 @@ struct MetalMm {
     epi: u32,
     splits: usize,
     tensor: bool,
-    x_f16: bool,
-    y_f16: bool,
+    x_fmt: u8,
+    y_fmt: u8,
+    h16: bool,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -128,7 +170,7 @@ fn mm_source(k: &MetalMm) -> tessera_lower::Source {
 
 fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == if k.x_f16 { "f16" } else { "f32" },
+        0 => form.name() == io_name(k.x_fmt),
         1 => form.name() == k.form.name(),
         2 if (k.epi & EPI_O_F16) != 0 => form.name() == "f16",
         2 if (k.epi & EPI_BIAS_BF16) != 0 => form.name() == "bf16",
@@ -145,7 +187,7 @@ fn mm_smem(k: &MetalMm) -> usize {
     if k.tensor {
         let lut = 1024 * usize::from(matches!(k.form.name(), "mxfp8" | "fp8"));
         k.bn * (k.bk + 8) * 2 + lut
-    } else if k.x_f16 || k.y_f16 {
+    } else if k.h16 {
         (k.bm + k.bn) * 40 * 2
     } else {
         (k.bm + k.bn) * (k.bk + 4) * 4
@@ -170,7 +212,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     let (gm, gn) = (k.m.div_ceil(k.bm), k.n.div_ceil(k.bn));
     let threads = mm_threads(k);
     let bytes = |half: bool| if half { 2 } else { 4 };
-    let (x_b, y_b) = (bytes(k.x_f16), bytes(k.y_f16));
+    let (x_b, y_b) = (bytes(k.x_fmt != 0), bytes(k.y_fmt != 0));
     let o_b = bytes((k.epi & (EPI_BIAS_BF16 | EPI_O_F16)) != 0);
     let mut reads = vec![
         (x_b * k.m * k.k) as f64,
@@ -332,35 +374,36 @@ fn tx_kernel(site: &sites::Matmul, bk: usize, cfg: MmKnobs<'_>) -> Option<MetalM
         epi: 0,
         splits,
         tensor: true,
-        x_f16: false,
-        y_f16: false,
+        x_fmt: 0,
+        y_fmt: 0,
+        h16: false,
         form: site.form,
         entry,
     })
 }
 
-fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_f16: bool) -> Option<Vec<Draft>> {
+fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Option<Vec<Draft>> {
     let site: sites::Matmul = tree.site(at)?;
-    let x_name = tree.node(site.x).form.name();
-    let mid_name = tree.node(at).form.name();
-    let x_f16 = x_name == "f16";
-    if site.picked.is_some()
-        || site.m < 9
-        || site.k == 0
-        || site.n == 0
-        || !matches!(x_name, "f32" | "f16")
-        || !matches!(mid_name, "f32" | "f16")
-    {
+    let x_fmt = io_code(tree.node(site.x).form.name())?;
+    let mid_fmt = io_code(tree.node(at).form.name())?;
+    if site.picked.is_some() || site.m < 9 || site.k == 0 || site.n == 0 {
         return None;
     }
-    let half_io = x_f16 || y_f16 || (epi & EPI_O_F16) != 0;
-    if half_io && site.form.name() != "f16" {
-        return None;
-    }
-    let &(fname, bk, min_m, e16, e32, e64) = ENTRIES.iter().find(|e| e.0 == site.form.name())?;
-    let aligned = site.k.is_multiple_of(bk);
+    let &(fname, base_bk, min_m, e16, e32, e64) =
+        ENTRIES.iter().find(|e| e.0 == site.form.name())?;
     let compute = tree.compute_at(at);
-    if (fname == "bf16" && compute == Compute::Bf16)
+    let bf16_h16 = fname == "bf16" && compute == Compute::Bf16 && !native_bf16(&tree.chip);
+    let f16_io = x_fmt == 1 || y_fmt == 1 || mid_fmt == 1 || (epi & EPI_O_F16) != 0;
+    let bf16_io = x_fmt == 2
+        || y_fmt == 2
+        || mid_fmt == 2
+        || (epi & (EPI_ADD | EPI_BIAS_BF16)) == (EPI_ADD | EPI_BIAS_BF16);
+    if (f16_io && fname != "f16") || (bf16_io && !bf16_h16) || (f16_io && bf16_io) {
+        return None;
+    }
+    let bk = if bf16_h16 { 32 } else { base_bk };
+    let aligned = site.k.is_multiple_of(bk);
+    if (fname == "bf16" && compute == Compute::Bf16 && !bf16_h16)
         || site.m < min_m
         || (e16.is_some() && !aligned)
     {
@@ -372,8 +415,10 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_f16: bool) -> Opt
         (16, 32, e16)
     } else {
         let m32 = site.m <= 32;
-        let e = if fname == "f16" && (x_f16 || y_f16) {
-            f16_io_entry(m32, aligned, x_f16, y_f16)
+        let e = if bf16_h16 {
+            bf16_io_entry(m32, aligned, x_fmt == 2, y_fmt == 2)
+        } else if fname == "f16" && (x_fmt == 1 || y_fmt == 1) {
+            f16_io_entry(m32, aligned, x_fmt == 1, y_fmt == 1)
         } else {
             match (aligned, m32) {
                 (true, true) => e32,
@@ -394,8 +439,9 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_f16: bool) -> Opt
         epi,
         splits: 1,
         tensor: false,
-        x_f16,
-        y_f16,
+        x_fmt,
+        y_fmt,
+        h16: bf16_h16 || x_fmt == 1 || y_fmt == 1,
         form,
         entry,
     };
@@ -411,7 +457,7 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_f16: bool) -> Opt
         "fp8" => Some("mm_dequant_fp8_bf16"),
         _ => None,
     };
-    if epi == 0 && !half_io && compute == Compute::Bf16 && aligned {
+    if epi == 0 && !f16_io && !bf16_io && compute == Compute::Bf16 && aligned {
         if let Some(entry) = deq_entry
             && u32::try_from(n.saturating_mul(k) / 4).is_ok()
             && let Some(tmm) =
@@ -445,9 +491,9 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_f16: bool) -> Opt
     Some(drafts)
 }
 
-fn match_add(tree: &Tree, add: T, act: u32, y_f16: bool) -> Option<Vec<Draft>> {
+fn match_add(tree: &Tree, add: T, act: u32, y_fmt: u8) -> Option<Vec<Draft>> {
     let node = tree.node(add);
-    if node.term != Term::Stage(Stage::Add) || !matches!(node.form.name(), "f32" | "f16") {
+    if node.term != Term::Stage(Stage::Add) || io_code(node.form.name()).is_none() {
         return None;
     }
     let (&a, &b) = (node.args.first()?, node.args.get(1)?);
@@ -461,12 +507,13 @@ fn match_add(tree: &Tree, add: T, act: u32, y_f16: bool) -> Option<Vec<Draft>> {
         let bits = match (o.form.name(), o.shape == node.shape, bias) {
             ("f32", true, _) => EPI_ADD,
             ("f16", true, _) => EPI_ADD | EPI_O_F16,
+            ("bf16", true, _) => EPI_ADD | EPI_BIAS_BF16,
             ("f32", false, true) => EPI_BIAS,
             ("bf16", false, true) => EPI_BIAS | EPI_BIAS_BF16,
             ("f16", false, true) => EPI_BIAS | EPI_O_F16,
             _ => continue,
         };
-        if let Some(d) = base_site(tree, mm, act | bits, Some(other), y_f16) {
+        if let Some(d) = base_site(tree, mm, act | bits, Some(other), y_fmt) {
             return Some(d);
         }
     }
@@ -475,15 +522,12 @@ fn match_add(tree: &Tree, add: T, act: u32, y_f16: bool) -> Option<Vec<Draft>> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
-    let y_f16 = node.form.name() == "f16";
-    if !matches!(node.form.name(), "f32" | "f16") {
-        return None;
-    }
-    if let Some(d) = base_site(tree, at, 0, None, y_f16) {
+    let y_fmt = io_code(node.form.name())?;
+    if let Some(d) = base_site(tree, at, 0, None, y_fmt) {
         return Some(d);
     }
     let act = match node.term {
-        Term::Stage(Stage::Add) => return match_add(tree, at, 0, y_f16),
+        Term::Stage(Stage::Add) => return match_add(tree, at, 0, y_fmt),
         Term::Stage(Stage::Act(Act::Gelu)) => EPI_GELU,
         Term::Stage(Stage::Act(Act::GeluTanh)) => EPI_GELU_TANH,
         Term::Stage(Stage::Act(Act::Silu)) => EPI_SILU,
@@ -491,7 +535,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let inner = *node.args.first()?;
     (!tree.root(inner)).then(|| {
-        match_add(tree, inner, act, y_f16).or_else(|| base_site(tree, inner, act, None, y_f16))
+        match_add(tree, inner, act, y_fmt).or_else(|| base_site(tree, inner, act, None, y_fmt))
     })?
 }
 
