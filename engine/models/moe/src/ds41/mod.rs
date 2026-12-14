@@ -2,6 +2,9 @@
 
 #[cfg(test)]
 mod ds41_test;
+pub mod dspark;
+#[cfg(test)]
+mod dspark_test;
 mod engram;
 mod moe;
 
@@ -18,20 +21,20 @@ use tessera_trace::{
     Vector, Weights, pick, step_ports_with,
 };
 
-const HC: DimName = DimName::named("Hc");
-const HC_MAP: DimName = DimName::named("HcMap");
-const NOPE: DimName = DimName::named("DsNope");
-const ROPE: DimName = DimName::named("Rope");
-const ROPE_POS: DimName = DimName::named("RopePos");
-const ROPE_HALF: DimName = DimName::named("RopeHalf");
-const Q_LATENT: DimName = DimName::named("QLatent");
-const O_GROUPS: DimName = DimName::named("OGroups");
-const O_RANK: DimName = DimName::named("ORank");
-const O_GROUP_IN: DimName = DimName::named("OGroupIn");
+pub(super) const HC: DimName = DimName::named("Hc");
+pub(super) const HC_MAP: DimName = DimName::named("HcMap");
+pub(super) const NOPE: DimName = DimName::named("DsNope");
+pub(super) const ROPE: DimName = DimName::named("Rope");
+pub(super) const ROPE_POS: DimName = DimName::named("RopePos");
+pub(super) const ROPE_HALF: DimName = DimName::named("RopeHalf");
+pub(super) const Q_LATENT: DimName = DimName::named("QLatent");
+pub(super) const O_GROUPS: DimName = DimName::named("OGroups");
+pub(super) const O_RANK: DimName = DimName::named("ORank");
+pub(super) const O_GROUP_IN: DimName = DimName::named("OGroupIn");
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_NOPE: DimName = DimName::named("IndexNope");
-const SHARED_FFN: DimName = DimName::named("SharedFfn");
+pub(super) const SHARED_FFN: DimName = DimName::named("SharedFfn");
 const ENGRAM_DIM: DimName = DimName::named("EngramDim");
 const ENGRAM_LAYERS: DimName = DimName::named("EngramLayers");
 const COMP_R2_KV: DimName = DimName::named("CompR2Kv");
@@ -239,7 +242,7 @@ impl Config {
     }
 }
 
-fn build_rope(
+pub(super) fn build_rope(
     max_pos: usize,
     dim: usize,
     base: f32,
@@ -471,7 +474,7 @@ struct SharedAttn {
     cand: Option<Tensor>,
 }
 
-fn rope_heads(
+pub(super) fn rope_heads(
     x: &Tensor,
     heads: DimName,
     nope: DimName,
@@ -495,56 +498,78 @@ fn sinkhorn_row(x: &Tensor, eps: f32) -> Tensor {
     x.concat(&pad).unit_sum().slice(last, 0u64, HC)
 }
 
+pub(super) fn hc_mixes_at(
+    hc: &ShiftedHc,
+    state: &Tensor,
+    lead: &[DimExpr],
+    (hc_mult, iters): (u64, u64),
+    (eps, hc_eps): (f32, f32),
+) -> [Tensor; 3] {
+    let axis = lead.len() as u32;
+    let flat = state.reshape(cat(lead, [HC * Hidden]));
+    let mixes = flat.rms(eps).matmul(&hc.fn_w);
+    let hc_sq = hc_mult * hc_mult;
+    let biased = mixes.mul_vector(&hc.scale).add_vector(&hc.base);
+    let pre = biased.slice(axis, 0u64, HC).act(Act::Sigmoid).shift(hc_eps);
+    let post = biased.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
+    let mut comb = biased
+        .slice(axis, 2 * hc_mult, hc_sq)
+        .reshape(cat(lead, [HC.into(), HC.into()]))
+        .softmax()
+        .shift(hc_eps);
+    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
+    comb = sinkhorn_row(&comb.permute(&swap), hc_eps).permute(&swap);
+    for _ in 1..iters {
+        comb = sinkhorn_row(&comb, hc_eps);
+        comb = sinkhorn_row(&comb.permute(&swap), hc_eps).permute(&swap);
+    }
+    [pre, post, comb]
+}
+
+pub(super) fn hc_collapse_at(state: &Tensor, pre: Option<&Tensor>, lead: &[DimExpr]) -> Tensor {
+    let axis = lead.len() as u32;
+    match pre {
+        Some(p) => state.mix(axis, p),
+        None => state
+            .slice(axis, 0u64, 1u64)
+            .reshape(cat(lead, [Hidden.into()])),
+    }
+}
+
+pub(super) fn hc_apply_at(
+    state: &Tensor,
+    y: &Tensor,
+    post: &Tensor,
+    comb: &Tensor,
+    lead: &[DimExpr],
+) -> Tensor {
+    let axis = lead.len() as u32;
+    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
+    // DS4.1 combines streams as `sum_i comb[i, j] * state[i]`.
+    let mixed = comb.permute(&swap).matmul_rows(&state.permute(&swap));
+    hc_post(&mixed, y, post, lead, HC)
+}
+
 tessera_models_core::pass!('a, Config, StepCaches);
 
 impl Pass<'_> {
     fn hc_mixes(&self, hc: &ShiftedHc, state: &Tensor) -> [Tensor; 3] {
         let c = self.c;
-        let lead = self.lead([]);
-        let axis = lead.len() as u32;
-        let flat = state.reshape(cat(&lead, [HC * Hidden]));
-        let mixes = flat.rms(c.eps).matmul(&hc.fn_w);
-        let hc_n = c.hc_mult;
-        let hc_sq = hc_n * hc_n;
-        let biased = mixes.mul_vector(&hc.scale).add_vector(&hc.base);
-        let pre = biased
-            .slice(axis, 0u64, HC)
-            .act(Act::Sigmoid)
-            .shift(c.hc_eps);
-        let post = biased.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
-        let mut comb = biased
-            .slice(axis, 2 * hc_n, hc_sq)
-            .reshape(cat(&lead, [HC.into(), HC.into()]))
-            .softmax()
-            .shift(c.hc_eps);
-        let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps).permute(&swap);
-        for _ in 1..c.hc_sinkhorn_iters {
-            comb = sinkhorn_row(&comb, c.hc_eps);
-            comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps).permute(&swap);
-        }
-        [pre, post, comb]
+        hc_mixes_at(
+            hc,
+            state,
+            &self.lead([]),
+            (c.hc_mult, c.hc_sinkhorn_iters),
+            (c.eps, c.hc_eps),
+        )
     }
 
     fn hc_contract(&self, state: &Tensor, pre: Option<&Tensor>, norm: &Norm) -> Tensor {
-        let lead = self.lead([]);
-        let axis = lead.len() as u32;
-        let collapsed = match pre {
-            Some(p) => state.mix(axis, p),
-            None => state
-                .slice(axis, 0u64, 1u64)
-                .reshape(cat(&lead, [Hidden.into()])),
-        };
-        collapsed.rms_norm(norm, self.c.eps)
+        hc_collapse_at(state, pre, &self.lead([])).rms_norm(norm, self.c.eps)
     }
 
     fn hc_apply(&self, state: &Tensor, y: &Tensor, post: &Tensor, comb: &Tensor) -> Tensor {
-        let lead = self.lead([]);
-        let axis = lead.len() as u32;
-        let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        // DS4.1 combines streams as `sum_i comb[i, j] * state[i]`.
-        let mixed = comb.permute(&swap).matmul_rows(&state.permute(&swap));
-        hc_post(&mixed, y, post, &lead, HC)
+        hc_apply_at(state, y, post, comb, &self.lead([]))
     }
 
     fn group_out(&self, o: &Tensor, w: &Linear) -> Tensor {
@@ -567,40 +592,8 @@ impl Pass<'_> {
         let cos = m.embed(self.positions, cos_e);
         let sin = m.embed(self.positions, sin_e);
         let qr = h.matmul(&w.wq_a).rms_norm(&w.q_norm, c.eps);
-        let q_raw = qr
-            .matmul(&w.wq_b)
-            .reshape(cat(&lead, [Heads.into(), HeadDim.into()]));
-        let q = rope_heads(&q_raw, Heads, NOPE, [&cos, &sin], &lead, false);
-        let kv_raw = h.matmul(&w.wkv).rms_norm(&w.kv_norm, c.eps);
-        let win_kv =
-            crate::ernie55::rope_tail_at(&kv_raw, feat, NOPE, [&cos, &sin], [&lead, &lead], false)
-                .reshape(cat(&lead, [1u64.into(), HeadDim.into()]));
-        let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-        let swa_all = match &self.step {
-            None => win_kv,
-            Some((slots, caches)) => win_kv.append(&caches.swa[l], [*slots, self.positions]),
-        };
-        let out = if ratio == 0 {
-            let mask = Mask::Back(c.sliding_window.saturating_sub(1));
-            match &self.step {
-                None => m.attend_sinks(
-                    mask,
-                    scale,
-                    [&q, &swa_all, &swa_all],
-                    None,
-                    w.attn_sink.stored(),
-                ),
-                Some((slots, _)) => m.attend_rows_sinks(
-                    mask,
-                    scale,
-                    [&q, &swa_all, &swa_all],
-                    [*slots, self.positions],
-                    None,
-                    w.attn_sink.stored(),
-                ),
-            }
-        } else {
-            let step_ids = self.step.as_ref().map(|(sl, _)| [*sl, self.positions]);
+        let step_ids = self.step.as_ref().map(|(sl, _)| [*sl, self.positions]);
+        if ratio > 0 {
             let mut latent_pre = None;
             if let Some(comp) = &w.compressor {
                 let raw_kv = h.matmul(&comp.wkv);
@@ -710,23 +703,66 @@ impl Pass<'_> {
                 }
                 shared.ids = Some(raw_ids);
             }
-            let dcfg = DualAttend {
-                window: c.sliding_window as u32,
-                ratio: ratio as u32,
-                scale,
-                topk: c.index.topk as u32,
-                ragged: step_ids.is_some(),
-            };
-            let comp_kv = shared.comp.as_ref().expect("shared comp_kv");
-            let ids = shared.ids.as_ref().expect("shared topk ids");
-            m.dual_attend(
-                dcfg,
-                [&q, &swa_all, comp_kv, ids, w.attn_sink.stored()],
-                step_ids,
+        }
+        let [y] = m.composite(Composite::Attention, || {
+            let q_raw = qr
+                .matmul(&w.wq_b)
+                .reshape(cat(&lead, [Heads.into(), HeadDim.into()]));
+            let q = rope_heads(&q_raw, Heads, NOPE, [&cos, &sin], &lead, false);
+            let kv_raw = h.matmul(&w.wkv).rms_norm(&w.kv_norm, c.eps);
+            let win_kv = crate::ernie55::rope_tail_at(
+                &kv_raw,
+                feat,
+                NOPE,
+                [&cos, &sin],
+                [&lead, &lead],
+                false,
             )
-        };
-        let o = rope_heads(&out, Heads, NOPE, [&cos, &sin], &lead, true);
-        self.group_out(&o, &w.wo_a).matmul(&w.wo_b)
+            .reshape(cat(&lead, [1u64.into(), HeadDim.into()]));
+            let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
+            let swa_all = match &self.step {
+                None => win_kv,
+                Some((slots, caches)) => win_kv.append(&caches.swa[l], [*slots, self.positions]),
+            };
+            let out = if ratio == 0 {
+                let mask = Mask::Back(c.sliding_window.saturating_sub(1));
+                match &self.step {
+                    None => m.attend_sinks(
+                        mask,
+                        scale,
+                        [&q, &swa_all, &swa_all],
+                        None,
+                        w.attn_sink.stored(),
+                    ),
+                    Some((slots, _)) => m.attend_rows_sinks(
+                        mask,
+                        scale,
+                        [&q, &swa_all, &swa_all],
+                        [*slots, self.positions],
+                        None,
+                        w.attn_sink.stored(),
+                    ),
+                }
+            } else {
+                let dcfg = DualAttend {
+                    window: c.sliding_window as u32,
+                    ratio: ratio as u32,
+                    scale,
+                    topk: c.index.topk as u32,
+                    ragged: step_ids.is_some(),
+                };
+                let comp_kv = shared.comp.as_ref().expect("shared comp_kv");
+                let ids = shared.ids.as_ref().expect("shared topk ids");
+                m.dual_attend(
+                    dcfg,
+                    [&q, &swa_all, comp_kv, ids, w.attn_sink.stored()],
+                    step_ids,
+                )
+            };
+            let o = rope_heads(&out, Heads, NOPE, [&cos, &sin], &lead, true);
+            [self.group_out(&o, &w.wo_a).matmul(&w.wo_b)]
+        });
+        y
     }
 
     fn run<R: Routed>(

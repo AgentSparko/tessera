@@ -482,6 +482,12 @@ fn mtp_depth(load: &Load) -> usize {
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
+    if tessera_bundle::ds41_dspark::is_dspark(&o.model, &o.config, o.manifest())
+        .map_err(|e| e.to_string())?
+    {
+        let cap = (!mtp_auto(load)).then_some(depth);
+        return super::draft::open_dflash(load, settings, &o.model, cap);
+    }
     if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
         .map_err(|e| e.to_string())?
     {

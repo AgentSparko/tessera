@@ -388,22 +388,20 @@ fn insert_stage_topk(g: &mut Graph, at: NodeId, stage: Stage) {
     }
 }
 
-/// Shards shortlist Markov head with batched gather and reduce.
-fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId]) -> bool {
-    let mut from_gather = vec![false; tried.nodes.len()];
-    for &g in w2_gathers {
-        from_gather[g.0 as usize] = true;
-    }
-    for i in 0..tried.nodes.len() {
-        if !from_gather[i]
-            && tried.nodes[i]
-                .args
-                .iter()
-                .any(|a| from_gather[a.0 as usize])
-        {
-            from_gather[i] = true;
+/// Nodes transitively reachable from `seed` indices.
+fn reachable(g: &Graph, seed: impl Fn(usize, &Node) -> bool) -> Vec<bool> {
+    let mut seen = vec![false; g.nodes.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if seed(i, n) || n.args.iter().any(|a| seen[a.0 as usize]) {
+            seen[i] = true;
         }
     }
+    seen
+}
+
+/// Shards shortlist Markov head with batched gather and reduce.
+fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId], from_head: &[bool]) -> bool {
+    let from_gather = reachable(tried, |i, _| w2_gathers.contains(&NodeId(i as u32)));
     let logits_outs: Vec<NodeId> = tried
         .entries
         .iter()
@@ -418,6 +416,7 @@ fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId]) -> bool {
     for n in &tried.nodes {
         if let Op::Select(Select::TopK { .. }) = n.op
             && let Some(&src) = n.args.first()
+            && from_head[src.0 as usize]
             && !from_gather[src.0 as usize]
             && !logits_outs.contains(&src)
         {
@@ -460,6 +459,10 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
         return false;
     }
     w2_ty.placement = Placement::split(0);
+    let Op::Weight(head_u32) = tried.node(head_w).op else {
+        return false;
+    };
+    let from_head = reachable(tried, |_, n| n.op == Op::Weight(head_u32));
     let w2_u32 = w2_idx as u32;
     let w2_gathers: Vec<NodeId> = tried
         .nodes
@@ -471,13 +474,15 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
         })
         .collect();
     if !w2_gathers.is_empty() {
-        return split_shortlist_markov(tried, &w2_gathers);
+        return split_shortlist_markov(tried, &w2_gathers, &from_head);
     }
     let mut ats: Vec<NodeId> = tried
         .nodes
         .iter()
         .filter_map(|n| match &n.op {
-            Op::Select(Select::TopK { .. }) => n.args.first().copied(),
+            Op::Select(Select::TopK { .. }) => {
+                n.args.first().copied().filter(|a| from_head[a.0 as usize])
+            }
             _ => None,
         })
         .collect();
