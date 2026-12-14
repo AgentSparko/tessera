@@ -69,7 +69,7 @@ pub struct Summary {
     pub pace_lag_ms: Option<Dist>,
     /// Responses that were cancelled, failed or incomplete.
     pub bad_responses: usize,
-    /// The server's own timings per field, over all turns.
+    /// Server timings over successful turns only, like client timings.
     pub server: BTreeMap<String, Dist>,
 }
 
@@ -159,12 +159,16 @@ fn run_once(
     report
 }
 
+/// Canceled replies can precede the last voiced sample.
+fn timed_turns(runs: &[RunReport]) -> impl Iterator<Item = &TurnReport> {
+    runs.iter()
+        .filter(|r| r.error.is_none())
+        .flat_map(|r| &r.turns)
+        .filter(|t| t.error.is_none())
+}
+
 fn turn_dist(runs: &[RunReport], pick: fn(&TurnReport) -> Option<f64>) -> Option<Dist> {
-    let mut values = Vec::new();
-    for run in runs {
-        values.extend(run.turns.iter().filter_map(pick));
-    }
-    dist(values)
+    dist(timed_turns(runs).filter_map(pick).collect())
 }
 
 fn run_dist(runs: &[RunReport], pick: fn(&RunReport) -> Option<f64>) -> Option<Dist> {
@@ -173,7 +177,7 @@ fn run_dist(runs: &[RunReport], pick: fn(&RunReport) -> Option<f64>) -> Option<D
 
 fn server_dist(runs: &[RunReport]) -> BTreeMap<String, Dist> {
     let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for turn in runs.iter().flat_map(|r| &r.turns) {
+    for turn in timed_turns(runs) {
         let Some(server) = &turn.server else {
             continue;
         };

@@ -284,6 +284,11 @@ fn turn_report(turn: usize, a: &Anchor, seen: &[&Seen], wait: Wait) -> TurnRepor
         bad
     } else if bad_metadata {
         Some("bad_turn_latency")
+    } else if wait != Wait::Transcript
+        && (r.first_audio_ms.is_some_and(|ms| ms < 0.0)
+            || r.first_text_ms.is_some_and(|ms| ms < 0.0))
+    {
+        Some("reply_before_speech_end")
     } else if no_audio {
         Some("no_first_audio")
     } else if wait == Wait::TextDone && r.first_text_ms.is_none() {

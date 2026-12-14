@@ -128,6 +128,16 @@ fn scores_turns() {
     assert!(score(&anchors, &text[..3], Wait::TextDone)[0].pending);
     let reply = &score(&anchors, &text, Wait::TextDone)[0];
     assert_eq!((reply.first_text_ms, reply.error), (Some(200.0), None));
+    for (event, wait) in [
+        (Event::ReplyText, Wait::TextDone),
+        (Event::Audio(960), Wait::ResponseDone),
+    ] {
+        let early = [seen(410.0, event), events[4].clone(), events[6].clone()];
+        assert_eq!(
+            score(&anchors, &early, wait)[0].error,
+            Some("reply_before_speech_end")
+        );
+    }
     assert_eq!(
         score(&anchors, &events, Wait::TextDone)[0].error,
         Some("no_first_text")
@@ -370,7 +380,12 @@ fn reports_failures() {
     .unwrap();
     let turn = &report.profiles[0].runs[0].turns[0];
     assert_eq!(turn.error, Some("response_cancelled"));
-    assert_eq!(report.profiles[0].summary.bad_responses, 1);
+    assert!(turn.first_audio_ms.is_some() && turn.server.is_some());
+    let summary = &report.profiles[0].summary;
+    assert_eq!(summary.bad_responses, 1);
+    assert!(summary.first_audio_ms.is_none());
+    assert!(summary.server.is_empty());
+    assert_eq!(summary.wer.as_ref().unwrap().n, 1);
 
     let (addr, _) = serve(Behavior::Silent, 0);
     let report = run_pcm(
