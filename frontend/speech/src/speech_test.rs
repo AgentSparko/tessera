@@ -480,6 +480,7 @@ fn sched_flow() {
         .into_iter()
         .any(|s| matches!(s, SpeechStep::Error { .. }));
     assert!(err);
+    drop(sc2);
     let g2 = tr2.lock().unwrap();
     let ei = g2.log.iter().position(|e| e == "launch:[0]:1").unwrap();
     assert_eq!(&g2.log[ei..ei + 3], ["launch:[0]:1", "bb:[0]", "finish"]);
