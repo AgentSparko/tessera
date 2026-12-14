@@ -15,6 +15,9 @@ pub mod kindling;
 mod kindling_test;
 #[cfg(test)]
 mod lib_test;
+mod live;
+#[cfg(test)]
+mod live_test;
 mod loader;
 #[cfg(test)]
 mod loader_test;
@@ -297,7 +300,10 @@ impl Recipe {
             }
             let cache = cache.ok_or(Error::NoCache)?;
             // Extras are fetched whole, drafter included.
-            let dir = hub::snapshot(spec, cache, token, progress, None, None, None, true, files)?;
+            let manifest = self.companion_manifest(name);
+            let dir = hub::snapshot(
+                spec, cache, token, progress, None, manifest, None, true, files,
+            )?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)
@@ -442,14 +448,27 @@ pub const REMOTE_ALLOW: &[&str] = &[
 ];
 
 /// `[serve]` flags allowed in remote recipes with restricted values.
-pub const REMOTE_CHECKED: &[&str] = &["draft", "kv_store", "vision_path"];
+pub const REMOTE_CHECKED: &[&str] = &[
+    "asr_batch",
+    "asr_manifest",
+    "asr_priority",
+    "draft",
+    "kv_store",
+    "live_tts_ahead_ms",
+    "tts_context",
+    "tts_manifest",
+    "tts_slots",
+    "vision_path",
+];
 
 /// Companion weight flags allowed in remote `[weights.extra]`.
 pub const REMOTE_EXTRA: &[&str] = &[
+    "asr",
     "clip",
     "codec_path",
     "diarizer",
     "draft",
+    "tts",
     "vad",
     "vision_path",
 ];
@@ -496,15 +515,15 @@ fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
         "draft" => safe_draft(value),
         "vision_path" => safe_vision(value),
         "kv_store" => safe_kv_store(value),
-        other => REMOTE_ALLOW.contains(&other),
+        other => live::knob(other, value).unwrap_or_else(|| REMOTE_ALLOW.contains(&other)),
     }
 }
 
-/// Whether `[weights.extra]` keys are safe for remote recipes.
+/// Whether `[weights.extra]` keys and repositories are safe for remote recipes.
 fn safe_extras(extra: &BTreeMap<String, String>) -> bool {
     extra
-        .keys()
-        .all(|k| REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()))
+        .iter()
+        .all(|(k, spec)| REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()) && live::pin(spec))
 }
 
 /// Rejects disallowed scripts, serve, or extra weights remotely.
@@ -522,6 +541,11 @@ pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
         || !recipe.profile.values().all(|p| allowed(&p.serve))
     {
         return Err(Error::Source(source.into(), UNSAFE_SERVE));
+    }
+    live::check(recipe).map_err(|why| Error::Source(source.into(), why))?;
+    for (name, prof) in &recipe.profile {
+        let flat = profile::apply(recipe, name, prof)?;
+        live::check(&flat).map_err(|why| Error::Source(source.into(), why))?;
     }
     Ok(())
 }

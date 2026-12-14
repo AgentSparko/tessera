@@ -523,6 +523,14 @@ impl Source {
             if rest.windows(2).any(|w| w[0] == "--draft" && w[1] == "auto") {
                 r.serve.insert("draft".into(), "auto".into());
             }
+            // A given manifest picks the companion files to fetch.
+            for w in rest.windows(2) {
+                if matches!(w[0].as_str(), "--asr-manifest" | "--tts-manifest") {
+                    let key = w[0].trim_start_matches("--");
+                    r.serve.remove(key);
+                    r.serve.insert(key.replace('-', "_"), w[1].clone().into());
+                }
+            }
             r
         });
         if let Some(r) = &resolved {

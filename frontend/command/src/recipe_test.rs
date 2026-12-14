@@ -73,11 +73,10 @@ fn mtp_auto_parses() {
 fn remote_flags_classified() {
     use std::collections::BTreeSet;
     use tessera_serve::{ranks, start};
-    let loc: BTreeSet<&str> = "also api_key api_key_file asr asr_batch asr_manifest asr_priority \
-        clip codec_path cors_origin diarizer group head host join_timeout kernel_cache \
-        live_tts_ahead_ms lora mentat mentat_shape overlay peer_port peers port port_file \
-        rank ranks recall_embed recall_lru_mb recall_max_chars recall_store recall_top_k \
-        ring script trust_chat_template tts tts_context tts_manifest tts_slots tune vad verbs"
+    let loc: BTreeSet<&str> = "also api_key api_key_file asr clip codec_path cors_origin diarizer \
+        group head host join_timeout kernel_cache lora mentat mentat_shape overlay peer_port \
+        peers port port_file rank ranks recall_embed recall_lru_mb recall_max_chars \
+        recall_store recall_top_k ring script trust_chat_template tts tune vad verbs"
         .split_whitespace()
         .collect();
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();
