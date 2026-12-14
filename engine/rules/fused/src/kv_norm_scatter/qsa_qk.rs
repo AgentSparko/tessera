@@ -53,7 +53,9 @@ pub(super) fn resolve_rope(
                     return None;
                 }
                 (rot_w / 8) as u32
-            } else if chunks == 2 && rot_w == lane_cap * 2 && rm.mrope.is_none() {
+            } else if chunks >= 2 && rot_w == lane_cap * 2 && rm.mrope.is_none() {
+                if chunks == 4 { 32 } else { 0 }
+            } else if chunks == 4 && rot_w == lane_cap * 4 && rm.mrope.is_none() {
                 0
             } else {
                 return None;
@@ -113,6 +115,8 @@ pub(super) fn build_scatter(
         1
     } else if head_width <= lane_cap * 2 {
         2
+    } else if head_width <= lane_cap * 4 {
+        4
     } else {
         0
     };

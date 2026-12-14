@@ -110,6 +110,8 @@ impl KvNormScatter {
             1
         } else if self.head_width <= cap * 2 {
             2
+        } else if self.head_width <= cap * 4 {
+            4
         } else {
             0
         }
@@ -232,6 +234,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
         (1, _) => call_ir!(1, 0),
         (_, 1) => call_ir!(WIDE, 1),
         (_, 2) => call_ir!(WIDE, 2),
+        (_, 4) => call_ir!(WIDE, 4),
         (_, _) => call_ir!(WIDE, 0),
     };
     if out_quant != 0 {
@@ -286,6 +289,7 @@ fn norm_scatter_source(k: &KvNormScatter) -> Source {
         (1, _) => "_v1",
         (_, 1) => "_c1",
         (_, 2) => "_c2",
+        (_, 4) => "_c4",
         _ => "",
     };
     let z_tag = if k.zero_centered { "_zc" } else { "" };

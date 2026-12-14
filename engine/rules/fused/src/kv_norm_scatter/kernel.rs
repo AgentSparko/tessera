@@ -8,6 +8,8 @@ pub(super) const WIDE: u32 = 4;
 pub(super) const ROPE_NONE: u32 = 0;
 pub(super) const ROPE_ADJ: u32 = 1;
 pub(super) const ROPE_HALF: u32 = 2;
+const MAX_CHUNKS: u32 = 4;
+const MAX_VALS: usize = 16;
 
 #[kernel]
 fn quant_code(x: f32, #[build] out_quant: u32) -> u32 {
@@ -87,16 +89,10 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         && positions[(tok + 1u32) as u64] == pos_u;
     let l = lane();
     let col = l * WIDE;
-    let col2 = col + lanes * WIDE;
+    let stride = lanes * WIDE;
     let mut is_v = false;
-    let mut o0 = 0.0f32;
-    let mut o1 = 0.0f32;
-    let mut o2 = 0.0f32;
-    let mut o3 = 0.0f32;
-    let mut r0 = 0.0f32;
-    let mut r1 = 0.0f32;
-    let mut r2 = 0.0f32;
-    let mut r3 = 0.0f32;
+    let mut o = [0.0f32; MAX_VALS];
+    let mut y = [0.0f32; MAX_VALS];
     let mut is_q = false;
     let mut h = slot_h;
     if qkv {
@@ -111,25 +107,22 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             if out_quant != 0u32 {
                 is_v = true;
                 h = vh;
-                if col < head_width {
-                    let vv = v_in.load4(v_in_at + col as u64);
-                    o0 = vv.x;
-                    o1 = vv.y;
-                    o2 = vv.z;
-                    o3 = vv.w;
-                }
-                if CHUNKS == 2 && col2 < head_width {
-                    let vv2 = v_in.load4(v_in_at + col2 as u64);
-                    r0 = vv2.x;
-                    r1 = vv2.y;
-                    r2 = vv2.z;
-                    r3 = vv2.w;
+                for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                    let cc = col + c * stride;
+                    if cc < head_width {
+                        let vv = v_in.load4(v_in_at + cc as u64);
+                        let b = (c * 4u32) as usize;
+                        o[b] = vv.x;
+                        o[b + 1] = vv.y;
+                        o[b + 2] = vv.z;
+                        o[b + 3] = vv.w;
+                    }
                 }
             } else {
                 let v_out_at = kept_row(slots[tok as u64], pos_u) as u64 * total_width as u64
                     + vh as u64 * head_width as u64;
-                for c in 0u32..CHUNKS {
-                    let cc = if c == 0u32 { col } else { col2 };
+                for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                    let cc = col + c * stride;
                     if cc < head_width && !dup {
                         let vv = v_in.load4(v_in_at + cc as u64);
                         out.store4(v_out_at + cc as u64, vv);
@@ -162,15 +155,11 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         }
     }
     let mut out_at = 0u64;
-    if out_quant == 0u32 {
-        if !is_q {
-            out_at = kept_row(slots[tok as u64], pos_u) as u64 * total_width as u64
-                + h as u64 * head_width as u64;
-        }
+    if out_quant == 0u32 && !is_q {
+        out_at = kept_row(slots[tok as u64], pos_u) as u64 * total_width as u64
+            + h as u64 * head_width as u64;
     }
 
-    let mut v = F32x4::new(0.0, 0.0, 0.0, 0.0);
-    let mut v2 = F32x4::new(0.0, 0.0, 0.0, 0.0);
     let mut acc = 0.0f32;
     if WIDE == 1 {
         for i in (col..head_width).by(lanes) {
@@ -178,37 +167,35 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             acc += item * item;
         }
     }
-    if CHUNKS > 0 {
-        if !is_v {
-            for c in 0u32..CHUNKS {
-                let cc = if c == 0u32 { col } else { col2 };
-                let mut t = F32x4::new(0.0, 0.0, 0.0, 0.0);
-                if cc < head_width {
-                    if qkv {
-                        if k_plain {
+    if CHUNKS > 0 && !is_v {
+        for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+            let cc = col + c * stride;
+            let mut t = F32x4::new(0.0, 0.0, 0.0, 0.0);
+            if cc < head_width {
+                if qkv {
+                    if k_plain {
+                        t = q_in.load4(in_at + cc as u64);
+                    } else {
+                        if is_q {
                             t = q_in.load4(in_at + cc as u64);
                         } else {
-                            if is_q {
-                                t = q_in.load4(in_at + cc as u64);
-                            } else {
-                                t = x.load4(in_at + cc as u64);
-                            }
+                            t = x.load4(in_at + cc as u64);
                         }
-                    } else {
-                        t = x.load4(in_at + cc as u64);
                     }
-                }
-                acc += (t.x * t.x + t.y * t.y) + (t.z * t.z + t.w * t.w);
-                if c == 0u32 {
-                    v = t;
                 } else {
-                    v2 = t;
+                    t = x.load4(in_at + cc as u64);
                 }
             }
+            acc += (t.x * t.x + t.y * t.y) + (t.z * t.z + t.w * t.w);
+            let b = (c * 4u32) as usize;
+            y[b] = t.x;
+            y[b + 1] = t.y;
+            y[b + 2] = t.z;
+            y[b + 3] = t.w;
         }
     }
     if CHUNKS == 0 && WIDE != 1 {
-        for i in (col..head_width).by(lanes * WIDE) {
+        for i in (col..head_width).by(stride) {
             let s = x.load4(in_at + i as u64);
             acc += (s.x * s.x + s.y * s.y) + (s.z * s.z + s.w * s.w);
         }
@@ -247,18 +234,15 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     }
     if CHUNKS > 0 {
         if !is_v {
-            let mut y0 = v.x * by;
-            let mut y1 = v.y * by;
-            let mut y2 = v.z * by;
-            let mut y3 = v.w * by;
-            let mut z0 = v2.x * by;
-            let mut z1 = v2.y * by;
-            let mut z2 = v2.z * by;
-            let mut z3 = v2.w * by;
-            if weighted {
-                let zc = if zero_centered { 1.0f32 } else { 0.0f32 };
-                for c in 0u32..CHUNKS {
-                    let cc = if c == 0u32 { col } else { col2 };
+            let zc = if zero_centered { 1.0f32 } else { 0.0f32 };
+            for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                let b = (c * 4u32) as usize;
+                let mut t0 = y[b] * by;
+                let mut t1 = y[b + 1] * by;
+                let mut t2 = y[b + 2] * by;
+                let mut t3 = y[b + 3] * by;
+                if weighted {
+                    let cc = col + c * stride;
                     let mut wt = F32x4::new(0.0, 0.0, 0.0, 0.0);
                     if cc < head_width {
                         if qkv {
@@ -275,31 +259,24 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                             wt = w.load4(cc as u64);
                         }
                     }
-                    if c == 0u32 {
-                        y0 = y0 * (wt.x + zc);
-                        y1 = y1 * (wt.y + zc);
-                        y2 = y2 * (wt.z + zc);
-                        y3 = y3 * (wt.w + zc);
-                    } else {
-                        z0 = z0 * (wt.x + zc);
-                        z1 = z1 * (wt.y + zc);
-                        z2 = z2 * (wt.z + zc);
-                        z3 = z3 * (wt.w + zc);
-                    }
+                    t0 = t0 * (wt.x + zc);
+                    t1 = t1 * (wt.y + zc);
+                    t2 = t2 * (wt.z + zc);
+                    t3 = t3 * (wt.w + zc);
                 }
+                y[b] = t0;
+                y[b + 1] = t1;
+                y[b + 2] = t2;
+                y[b + 3] = t3;
+                o[b] = t0;
+                o[b + 1] = t1;
+                o[b + 2] = t2;
+                o[b + 3] = t3;
             }
-            o0 = y0;
-            o1 = y1;
-            o2 = y2;
-            o3 = y3;
-            r0 = z0;
-            r1 = z1;
-            r2 = z2;
-            r3 = z3;
             if rope_mode == ROPE_ADJ {
                 let pos = pos_u as f32;
-                for c in 0u32..CHUNKS {
-                    let cc = if c == 0u32 { col } else { col2 };
+                for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                    let cc = col + c * stride;
                     if cc < head_width {
                         let p0 = (c * lanes + l) * 2;
                         let a0 = if p0 < turned {
@@ -316,17 +293,11 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                         let s0 = sin(a0);
                         let c1 = cos(a1);
                         let s1 = sin(a1);
-                        if c == 0u32 {
-                            o0 = y0 * c0 - y1 * s0;
-                            o1 = y0 * s0 + y1 * c0;
-                            o2 = y2 * c1 - y3 * s1;
-                            o3 = y2 * s1 + y3 * c1;
-                        } else {
-                            r0 = z0 * c0 - z1 * s0;
-                            r1 = z0 * s0 + z1 * c0;
-                            r2 = z2 * c1 - z3 * s1;
-                            r3 = z2 * s1 + z3 * c1;
-                        }
+                        let b = (c * 4u32) as usize;
+                        o[b] = y[b] * c0 - y[b + 1] * s0;
+                        o[b + 1] = y[b] * s0 + y[b + 1] * c0;
+                        o[b + 2] = y[b + 2] * c1 - y[b + 3] * s1;
+                        o[b + 3] = y[b + 2] * s1 + y[b + 3] * c1;
                     }
                 }
             } else {
@@ -339,16 +310,16 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                         ph = mrope[(tok * 3 + 1) as u64] as f32;
                         pw = mrope[(tok * 3 + 2) as u64] as f32;
                     }
-                    if rope_xor > 0 {
-                        let p0 = shfl_xor(y0, rope_xor);
-                        let p1 = shfl_xor(y1, rope_xor);
-                        let p2 = shfl_xor(y2, rope_xor);
-                        let p3 = shfl_xor(y3, rope_xor);
+                    if rope_xor > 0 && rope_xor < 32 {
+                        let p0 = shfl_xor(y[0], rope_xor);
+                        let p1 = shfl_xor(y[1], rope_xor);
+                        let p2 = shfl_xor(y[2], rope_xor);
+                        let p3 = shfl_xor(y[3], rope_xor);
                         if l < rope_xor * 2 {
                             let base_p = (l % rope_xor) * 4;
                             let sgn = if l < rope_xor { -1.0f32 } else { 1.0f32 };
                             let mut a = [0.0f32; 4];
-                            for k in 0u32..4u32 {
+                            for k in (0u32..4u32).unroll(4) {
                                 let bk = base_p + k;
                                 let mut ck = pt;
                                 if has_mrope {
@@ -364,56 +335,71 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                                     a[k as usize] = ck * exp(step_ln * bk as f32);
                                 }
                             }
-                            o0 = y0 * cos(a[0]) + sgn * p0 * sin(a[0]);
-                            o1 = y1 * cos(a[1]) + sgn * p1 * sin(a[1]);
-                            o2 = y2 * cos(a[2]) + sgn * p2 * sin(a[2]);
-                            o3 = y3 * cos(a[3]) + sgn * p3 * sin(a[3]);
+                            o[0] = y[0] * cos(a[0]) + sgn * p0 * sin(a[0]);
+                            o[1] = y[1] * cos(a[1]) + sgn * p1 * sin(a[1]);
+                            o[2] = y[2] * cos(a[2]) + sgn * p2 * sin(a[2]);
+                            o[3] = y[3] * cos(a[3]) + sgn * p3 * sin(a[3]);
                         }
                     } else {
-                        if CHUNKS == 2 {
+                        if (CHUNKS == 2 && rope_xor == 0) || (CHUNKS == 4 && rope_xor == 32) {
                             let base_p = l * 4;
-                            let mut a = [0.0f32; 4];
-                            for k in 0u32..4u32 {
+                            for k in (0u32..4u32).unroll(4) {
                                 let bk = base_p + k;
+                                let idx = k as usize;
                                 if bk < turned {
-                                    a[k as usize] = pt * exp(step_ln * bk as f32);
+                                    let ang = pt * exp(step_ln * bk as f32);
+                                    let cs = cos(ang);
+                                    let sn = sin(ang);
+                                    o[idx] = y[idx] * cs - y[4 + idx] * sn;
+                                    o[4 + idx] = y[idx] * sn + y[4 + idx] * cs;
                                 }
                             }
-                            o0 = y0 * cos(a[0]) - z0 * sin(a[0]);
-                            o1 = y1 * cos(a[1]) - z1 * sin(a[1]);
-                            o2 = y2 * cos(a[2]) - z2 * sin(a[2]);
-                            o3 = y3 * cos(a[3]) - z3 * sin(a[3]);
-                            r0 = y0 * sin(a[0]) + z0 * cos(a[0]);
-                            r1 = y1 * sin(a[1]) + z1 * cos(a[1]);
-                            r2 = y2 * sin(a[2]) + z2 * cos(a[2]);
-                            r3 = y3 * sin(a[3]) + z3 * cos(a[3]);
+                        } else {
+                            if CHUNKS == 4 && rope_xor == 0 {
+                                for hc in (0u32..2u32).unroll(2) {
+                                    let base_p = (hc * lanes + l) * 4u32;
+                                    let lo = (hc * 4u32) as usize;
+                                    let hi = ((hc + 2u32) * 4u32) as usize;
+                                    for k in (0u32..4u32).unroll(4) {
+                                        let bk = base_p + k;
+                                        let idx = k as usize;
+                                        if bk < turned {
+                                            let ang = pt * exp(step_ln * bk as f32);
+                                            let cs = cos(ang);
+                                            let sn = sin(ang);
+                                            o[lo + idx] = y[lo + idx] * cs - y[hi + idx] * sn;
+                                            o[hi + idx] = y[lo + idx] * sn + y[hi + idx] * cs;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         if hadamard {
-            let h0 = spin(o0, o1, o2, o3);
-            o0 = h0.a;
-            o1 = h0.b;
-            o2 = h0.c;
-            o3 = h0.d;
-            if CHUNKS == 2 {
-                let h1 = spin(r0, r1, r2, r3);
-                r0 = h1.a;
-                r1 = h1.b;
-                r2 = h1.c;
-                r3 = h1.d;
+            for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                let b = (c * 4u32) as usize;
+                let hs = spin(o[b], o[b + 1], o[b + 2], o[b + 3]);
+                o[b] = hs.a;
+                o[b + 1] = hs.b;
+                o[b + 2] = hs.c;
+                o[b + 3] = hs.d;
             }
         }
         if out_quant != 0u32 {
             if qkv {
                 if is_q {
-                    if col < head_width {
-                        q_out.store4(q_out_at + col as u64, F32x4::new(o0, o1, o2, o3));
-                    }
-                    if CHUNKS == 2 && col2 < head_width {
-                        q_out.store4(q_out_at + col2 as u64, F32x4::new(r0, r1, r2, r3));
+                    for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                        let cc = col + c * stride;
+                        if cc < head_width {
+                            let b = (c * 4u32) as usize;
+                            q_out.store4(
+                                q_out_at + cc as u64,
+                                F32x4::new(o[b], o[b + 1], o[b + 2], o[b + 3]),
+                            );
+                        }
                     }
                 }
             }
@@ -429,12 +415,13 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                 };
                 let row_b = row_id * ((total_width / g_elems) * g_bytes) as u64
                     + h as u64 * ((head_width / g_elems) * g_bytes) as u64;
-                for c in 0u32..CHUNKS {
-                    let a0 = if c == 0u32 { o0 } else { r0 };
-                    let a1 = if c == 0u32 { o1 } else { r1 };
-                    let a2 = if c == 0u32 { o2 } else { r2 };
-                    let a3 = if c == 0u32 { o3 } else { r3 };
-                    let col_c = if c == 0u32 { col } else { col2 };
+                for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                    let b = (c * 4u32) as usize;
+                    let a0 = o[b];
+                    let a1 = o[b + 1];
+                    let a2 = o[b + 2];
+                    let a3 = o[b + 3];
+                    let col_c = col + c * stride;
                     let mut neg_lo = max(0.0f32, max(max(-a0, -a1), max(-a2, -a3)));
                     let mut hi = max(0.0f32, max(max(a0, a1), max(a2, a3)));
                     neg_lo = max(neg_lo, shfl_xor(neg_lo, 1u32));
@@ -495,14 +482,11 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                 }
             }
         } else {
-            for c in 0u32..CHUNKS {
-                let col_c = if c == 0u32 { col } else { col2 };
+            for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                let col_c = col + c * stride;
                 if col_c < head_width {
-                    let res = if c == 0u32 {
-                        F32x4::new(o0, o1, o2, o3)
-                    } else {
-                        F32x4::new(r0, r1, r2, r3)
-                    };
+                    let b = (c * 4u32) as usize;
+                    let res = F32x4::new(o[b], o[b + 1], o[b + 2], o[b + 3]);
                     if qkv {
                         if k_plain {
                             q_out.store4(q_out_at + col_c as u64, res);
@@ -525,25 +509,25 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         }
     }
     if CHUNKS == 0 && WIDE != 1 {
-        for i in (col..head_width).by(lanes * WIDE) {
+        for i in (col..head_width).by(stride) {
             let s = x.load4(in_at + i as u64);
-            let mut o = F32x4::new(s.x * by, s.y * by, s.z * by, s.w * by);
+            let mut v_out = F32x4::new(s.x * by, s.y * by, s.z * by, s.w * by);
             if weighted {
                 let wt = w.load4(i as u64);
                 if zero_centered {
-                    o.x += o.x * wt.x;
-                    o.y += o.y * wt.y;
-                    o.z += o.z * wt.z;
-                    o.w += o.w * wt.w;
+                    v_out.x += v_out.x * wt.x;
+                    v_out.y += v_out.y * wt.y;
+                    v_out.z += v_out.z * wt.z;
+                    v_out.w += v_out.w * wt.w;
                 } else {
-                    o.x *= wt.x;
-                    o.y *= wt.y;
-                    o.z *= wt.z;
-                    o.w *= wt.w;
+                    v_out.x *= wt.x;
+                    v_out.y *= wt.y;
+                    v_out.z *= wt.z;
+                    v_out.w *= wt.w;
                 }
             }
             if !dup {
-                out.store4(out_at + i as u64, o);
+                out.store4(out_at + i as u64, v_out);
             }
         }
     }

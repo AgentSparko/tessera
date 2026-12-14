@@ -18,6 +18,7 @@ use tessera_trace::{EntryKind, Mask, Model, Norm, Port, Qsa, Vector};
 enum Mode {
     L2Clip,
     BareRms,
+    TurnedRms(u32),
     WeightedRms(Option<Pairs>),
     QkvWeighted(Option<Pairs>),
     ZeroCenteredPartial { rotary: u64 },
@@ -32,7 +33,7 @@ impl Mode {
             Mode::QkvWeighted(_)
             | Mode::QkvZeroCenteredPartial { .. }
             | Mode::QkvMropePartial { .. } => 2,
-            Mode::WeightedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
+            Mode::WeightedRms(_) | Mode::TurnedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
             Mode::L2Clip | Mode::BareRms => 0,
         }
     }
@@ -126,6 +127,14 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
     let (q_in, k_in, v_in) = (ins[0].clone(), ins[1].clone(), ins[2].clone());
     let (slots, pos) = (ins[3 + w_n].clone(), ins[4 + w_n].clone());
     let (q, k_ready, v_ready) = match mode {
+        Mode::TurnedRms(turned) => {
+            let normed = k_in.rms_norm(&Norm::of(ins[3].clone()), 1e-6);
+            (
+                q_in,
+                normed.rope_part(&pos, 1_000_000.0, Pairs::Halves, turned),
+                v_in,
+            )
+        }
         Mode::WeightedRms(pairs) => {
             let normed = k_in.rms_norm(&Norm::of(ins[3].clone()), 1e-6);
             let k_ready = match pairs {
@@ -198,65 +207,52 @@ fn sm_120() -> Platform {
     gpu("cuda", "sm_120", 170, 1792e9)
 }
 
-struct Case<'a> {
-    q_heads: usize,
-    heads: usize,
-    dim: usize,
-    window: Option<u64>,
-    mode: Mode,
-    expect: &'a str,
-    vec_one: bool,
-    batches: &'a [(Vec<u32>, Vec<u32>)],
-    forms: &'a [(&'static dyn Stored, &'static dyn Stored, f32)],
-}
+type Forms<'a> = &'a [(&'static dyn Stored, &'static dyn Stored, f32)];
 
-fn verify_case(case: &Case<'_>, draws: &mut Noise) {
-    let g = scatter_graph(
-        case.q_heads as u64,
-        case.heads as u64,
-        case.dim as u64,
-        case.window,
-        case.mode,
-    );
-    let q_dim = if case.mode.wide_q() {
-        case.dim * 2
-    } else {
-        case.dim
-    };
-    let weights: Vec<Tensor> = (0..case.mode.weights())
+fn verify_case(
+    spec: ([usize; 3], Option<u64>, bool),
+    mode: Mode,
+    expect: &str,
+    batches: &[(Vec<u32>, Vec<u32>)],
+    forms: Forms<'_>,
+    draws: &mut Noise,
+) {
+    let ([q_heads, heads, dim], window, vec_one) = spec;
+    let g = scatter_graph(q_heads as u64, heads as u64, dim as u64, window, mode);
+    let q_dim = if mode.wide_q() { dim * 2 } else { dim };
+    let weights: Vec<Tensor> = (0..mode.weights())
         .map(|_| {
             Tensor::f32(
-                vec![case.dim],
-                (0..case.dim).map(|_| 0.5 + draws.draw() * 0.2).collect(),
+                vec![dim],
+                (0..dim).map(|_| 0.5 + draws.draw() * 0.2).collect(),
             )
         })
         .collect();
-    let q_elems = case.q_heads * q_dim;
-    let elems = case.heads * case.dim;
+    let (q_elems, elems) = (q_heads * q_dim, heads * dim);
     for settings in runs() {
-        for &(x_f, kv_f, tol) in case.forms {
+        for &(x_f, kv_f, tol) in forms {
             let mut store = Store::default();
             let mut runner: Option<Box<dyn Run>> = None;
-            for (slots, pos) in case.batches {
+            for (slots, pos) in batches {
                 let n = slots.len();
                 let mut inputs = vec![
                     Tensor::f32(
-                        vec![n, case.q_heads, q_dim],
+                        vec![n, q_heads, q_dim],
                         (0..n * q_elems).map(|_| draws.draw()).collect(),
                     ),
                     Tensor::f32(
-                        vec![n, case.heads, case.dim],
+                        vec![n, heads, dim],
                         (0..n * elems).map(|_| draws.draw()).collect(),
                     ),
                     Tensor::f32(
-                        vec![n, case.heads, case.dim],
+                        vec![n, heads, dim],
                         (0..n * elems).map(|_| draws.draw()).collect(),
                     ),
                 ];
                 inputs.extend(weights.iter().cloned());
                 inputs.push(Tensor::u32(vec![n], slots.clone()));
                 inputs.push(Tensor::u32(vec![n], pos.clone()));
-                if matches!(case.mode, Mode::QkvMropePartial { .. }) {
+                if matches!(mode, Mode::QkvMropePartial { .. }) {
                     let coords: Vec<u32> =
                         pos.iter().flat_map(|&p| [p, p + 3, p * 2 + 1]).collect();
                     inputs.push(Tensor::u32(vec![n, 3], coords));
@@ -266,20 +262,13 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
                     .with_compute(Compute::Exact)
                     .pinned(Pins::all(x_f).kept(kv_f))
                     .favoring("kv_norm_scatter");
-                if case.vec_one {
+                if vec_one {
                     dev.knobs.parse("kv_norm_scatter:vec=1").unwrap();
                 }
                 let plan = lower(&g, 0, &[(Context, 32), (Rows, n as u64)], &dev).unwrap();
                 if settings.gpu().is_some() {
-                    assert!(
-                        plan.steps.iter().any(|s| s.kernel.name() == case.expect),
-                        "expected {} in {:?}",
-                        case.expect,
-                        plan.steps
-                            .iter()
-                            .map(|s| s.kernel.name())
-                            .collect::<Vec<_>>()
-                    );
+                    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                    assert!(names.contains(&expect), "expected {expect} in {names:?}");
                 }
                 if let Some(r) = runner.as_mut() {
                     r.replan(&plan).unwrap();
@@ -289,7 +278,7 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
                 let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
                 let got = runner.as_mut().unwrap().run(&views).unwrap().remove(0);
                 let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(off < tol, "expect={} n={n}: off {off:e}", case.expect);
+                assert!(off < tol, "expect={expect} n={n}: off {off:e}");
             }
         }
     }
@@ -298,30 +287,24 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
 #[test]
 fn kv_norm_scatter_matches() {
     let mut draws = Noise(73);
-    let batches = [
+    let bs = [
         (vec![0; 10], (0..10).collect()),
         (vec![0, 0, 0, 1, 1, 1, 1], vec![10, 11, 12, 0, 1, 2, 3]),
         // The last of repeated rows keeps the row.
         (vec![0, 0, 0, 0], vec![13, 14, 14, 14]),
     ];
-    let forms: &[(&'static dyn Stored, &'static dyn Stored, f32)] = &[(F32_FORM, F32_FORM, 1e-3)];
-    for (window, mode, expect) in [
+    let fs: Forms<'_> = &[(F32_FORM, F32_FORM, 1e-3)];
+    for (win, mode, expect) in [
         (None, Mode::L2Clip, "l2_clip_scatter"),
         (Some(12), Mode::L2Clip, "l2_clip_scatter"),
         (Some(12), Mode::BareRms, "rms_scatter"),
     ] {
         verify_case(
-            &Case {
-                q_heads: 4,
-                heads: 4,
-                dim: 64,
-                window,
-                mode,
-                expect,
-                vec_one: window.is_some(),
-                batches: &batches,
-                forms,
-            },
+            ([4, 4, 64], win, win.is_some()),
+            mode,
+            expect,
+            &bs,
+            fs,
             &mut draws,
         );
     }
@@ -337,50 +320,25 @@ fn kv_norm_scatter_matches() {
 
 #[test]
 fn kv_rope_scatter_matches() {
+    use Mode::{QkvWeighted as Qkv, WeightedRms as Rms};
+    use Pairs::{Adjacent as Adj, Halves as Hlv};
     let mut draws = Noise(91);
-    let batches = [(vec![0; 6], (0..6).collect()), (vec![0, 1], vec![6, 0])];
-    let forms: &[(&'static dyn Stored, &'static dyn Stored, f32)] =
-        &[(F32_FORM, F32_FORM, 5e-3), (BF16_FORM, FP8_FORM, 8e-2)];
-    for (q_heads, window, mode, expect) in [
-        (2, None, Mode::WeightedRms(None), "rms_scatter"),
-        (
-            2,
-            Some(12),
-            Mode::WeightedRms(Some(Pairs::Adjacent)),
-            "rms_rope_scatter",
-        ),
-        (
-            2,
-            None,
-            Mode::WeightedRms(Some(Pairs::Halves)),
-            "rms_rope_scatter",
-        ),
-        (8, None, Mode::QkvWeighted(None), "qkv_norm_scatter"),
-        (
-            8,
-            Some(12),
-            Mode::QkvWeighted(Some(Pairs::Adjacent)),
-            "qkv_rope_scatter",
-        ),
-        (
-            8,
-            None,
-            Mode::QkvWeighted(Some(Pairs::Halves)),
-            "qkv_rope_scatter",
-        ),
+    let bs = [(vec![0; 6], (0..6).collect()), (vec![0, 1], vec![6, 0])];
+    let fs: Forms<'_> = &[(F32_FORM, F32_FORM, 5e-3), (BF16_FORM, FP8_FORM, 8e-2)];
+    for (qh, win, mode, expect) in [
+        (2, None, Rms(None), "rms_scatter"),
+        (2, Some(12), Rms(Some(Adj)), "rms_rope_scatter"),
+        (2, None, Rms(Some(Hlv)), "rms_rope_scatter"),
+        (8, None, Qkv(None), "qkv_norm_scatter"),
+        (8, Some(12), Qkv(Some(Adj)), "qkv_rope_scatter"),
+        (8, None, Qkv(Some(Hlv)), "qkv_rope_scatter"),
     ] {
         verify_case(
-            &Case {
-                q_heads,
-                heads: 2,
-                dim: 128,
-                window,
-                mode,
-                expect,
-                vec_one: false,
-                batches: &batches,
-                forms,
-            },
+            ([qh, 2, 128], win, false),
+            mode,
+            expect,
+            &bs,
+            fs,
             &mut draws,
         );
     }
@@ -388,24 +346,20 @@ fn kv_rope_scatter_matches() {
 
 #[test]
 fn kv_partial_rope_matches() {
+    use Mode::{QkvMropePartial as Qmr, QkvZeroCenteredPartial as Qzp, ZeroCenteredPartial as Zp};
     let mut draws = Noise(107);
-    let batches = [(vec![0; 4], (0..4).collect()), (vec![0, 1], vec![4, 0])];
-    let forms: &[(&'static dyn Stored, &'static dyn Stored, f32)] = &[
+    let bs = [(vec![0; 4], (0..4).collect()), (vec![0, 1], vec![4, 0])];
+    let fs: Forms<'_> = &[
         (F32_FORM, F32_FORM, 5e-3),
         (BF16_FORM, BF16_FORM, 2e-2),
         (BF16_FORM, FP8_FORM, 2e-1),
     ];
-    for (q_heads, dim, mode, expect) in [
-        (
-            4,
-            256,
-            Mode::ZeroCenteredPartial { rotary: 64 },
-            "rms_rope_scatter",
-        ),
+    for (qh, dim, mode, expect) in [
+        (4, 256, Zp { rotary: 64 }, "rms_rope_scatter"),
         (
             8,
             256,
-            Mode::QkvZeroCenteredPartial {
+            Qzp {
                 rotary: 64,
                 strided_q: true,
             },
@@ -414,7 +368,7 @@ fn kv_partial_rope_matches() {
         (
             4,
             256,
-            Mode::QkvZeroCenteredPartial {
+            Qzp {
                 rotary: 256,
                 strided_q: false,
             },
@@ -423,7 +377,7 @@ fn kv_partial_rope_matches() {
         (
             8,
             256,
-            Mode::QkvMropePartial {
+            Qmr {
                 rotary: 64,
                 sections: [11, 11, 10],
             },
@@ -431,22 +385,16 @@ fn kv_partial_rope_matches() {
         ),
     ] {
         verify_case(
-            &Case {
-                q_heads,
-                heads: 2,
-                dim,
-                window: None,
-                mode,
-                expect,
-                vec_one: false,
-                batches: &batches,
-                forms,
-            },
+            ([qh, 2, dim], None, false),
+            mode,
+            expect,
+            &bs,
+            fs,
             &mut draws,
         );
     }
     // Verify default lowering picks qkv_rope_scatter on CUDA and ROCm int4/nvfp4.
-    let mode = Mode::QkvMropePartial {
+    let mode = Qmr {
         rotary: 64,
         sections: [11, 11, 10],
     };
@@ -654,4 +602,34 @@ fn qsa_qk_scatter_matches() {
             assert_eq!(got[1].indices().unwrap(), want[1].indices().unwrap());
         }
     }
+}
+
+#[test]
+fn kv_d512_matches() {
+    let (cuda, bf, fp, f3, n4) = (sm_120(), BF16_FORM, FP8_FORM, F32_FORM, NVFP4_FORM);
+    let (mut draws, bs) = (Noise(0x512c_4a11), [(vec![0, 0, 1, 1], vec![0, 1, 0, 1])]);
+    let (rp, qk) = ("rms_rope_scatter", "qkv_rope_scatter");
+    let mut run = |mode, kv, expect, rkv, tol| {
+        let g = scatter_graph(8, 2, 512, None, mode);
+        let d = Device::default()
+            .on(cuda.clone())
+            .pinned(Pins::all(bf).activations(f3).kept(kv));
+        let p = lower(&g, 0, &[(Context, 32), (Rows, 4)], &d).unwrap();
+        let st = p.steps.iter().find(|s| s.kernel.name() == expect).unwrap();
+        assert!(st.kernel.entry().contains("_c4"), "{}", st.kernel.entry());
+        verify_case(
+            ([8, 2, 512], None, false),
+            mode,
+            expect,
+            &bs,
+            &[(f3, rkv, tol)],
+            &mut draws,
+        );
+    };
+    run(Mode::TurnedRms(64), bf, rp, f3, 1e-4);
+    run(Mode::WeightedRms(Some(Pairs::Halves)), fp, rp, bf, 2e-2);
+    run(Mode::WeightedRms(Some(Pairs::Adjacent)), bf, rp, f3, 1e-4);
+    run(Mode::ZeroCenteredPartial { rotary: 256 }, bf, rp, f3, 1e-4);
+    run(Mode::QkvWeighted(Some(Pairs::Halves)), bf, qk, f3, 1e-4);
+    run(Mode::BareRms, n4, "rms_scatter", f3, 1e-4);
 }
