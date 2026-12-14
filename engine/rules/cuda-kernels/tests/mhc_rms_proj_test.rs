@@ -113,6 +113,7 @@ fn mhc_rms_proj_lowers() {
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
     let db = Device::guess(&Settings::default()).pinned(pins).on(plat);
     let d120 = db.clone().on(Platform::preset("cuda", "sm_120").unwrap());
+    let d90 = db.clone().on(Platform::preset("cuda", "sm_90").unwrap());
     for (r, h, bf, want, other) in [
         (1, 64, true, KP, KW),
         (16, 64, true, KP, KW),
@@ -127,14 +128,16 @@ fn mhc_rms_proj_lowers() {
         assert!(has(want) && !has(other), "r={r} h={h}");
     }
     for fused in [false, true] {
-        for (r, h) in [(16u64, 64u64), (33, 64), (64, 64), (16384, 4096)] {
-            let plan = lower(&mhc_graph(r, h, Some(fused)), 0, &[], &db).unwrap();
-            let ks: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(ks.contains(&KPR) && !ks.contains(&KW) && !ks.contains(&"cuda_mhc_post_mix"));
-        }
-        for (r, h) in [(16u64, 64u64), (1024, 64), (1025, 64), (2048, 4096)] {
-            let plan = lower(&mhc_graph(r, h, Some(fused)), 0, &[], &d120).unwrap();
-            assert_eq!(plan.steps.iter().any(|s| s.kernel.name() == KPR), r > 1024);
+        let s121 = [(16u64, 64u64), (128, 64), (129, 64), (16384, 4096)];
+        let s120 = [(16u64, 64u64), (1024, 64), (1025, 64), (2048, 4096)];
+        let s90 = [(16u64, 64u64), (128, 64)];
+        for (dev, cap, cases) in [(&db, 128, &s121[..]), (&d120, 1024, &s120), (&d90, 0, &s90)] {
+            for &(r, h) in cases {
+                let plan = lower(&mhc_graph(r, h, Some(fused)), 0, &[], dev).unwrap();
+                let ks: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                assert_eq!(ks.contains(&KPR), r > cap, "cap={cap} r={r}");
+                assert!(!(r > cap && (ks.contains(&KW) || ks.contains(&"cuda_mhc_post_mix"))));
+            }
         }
     }
 }

@@ -19,6 +19,7 @@ tessera_lower::knob_table! {
     kernel "mhc_post_rms" as PostRmsTune;
     enable = 1, knob 0..=1;
     enable = 0, rows 1..=1024, chip "sm_120";
+    enable = 0, rows 1..=128, chip "sm_121";
     min_blocks, knob 1..=3, unset;
     stream = 0, knob 0..=1;
     stream = 1, rows 256..=u64::MAX, chip "sm_121";
