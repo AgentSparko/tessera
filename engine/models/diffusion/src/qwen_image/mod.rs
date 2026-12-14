@@ -1,5 +1,7 @@
 //! Qwen-Image 2.1's flow transformer: one stream, block-causal attention.
 
+pub mod vae;
+
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{join, port, spread};

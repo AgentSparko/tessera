@@ -19,7 +19,7 @@ const DENSE: [&str; 11] = [
 const MOE: [&str; 7] = [
     "mla", "kimi_k31", "ernie55", "glm53f", "hy4", "inkling2", "ergo",
 ];
-const FACADE: [&str; 13] = [
+const FACADE: [&str; 14] = [
     "eg2",
     "flux2",
     "flux3",
@@ -31,6 +31,7 @@ const FACADE: [&str; 13] = [
     "nemotron_parse",
     "qwen3_vl",
     "qwen_image",
+    "qwen_image_vae",
     "silero_vad",
     "vae",
 ];

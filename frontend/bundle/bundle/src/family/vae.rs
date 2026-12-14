@@ -37,7 +37,7 @@ pub struct Decoder {
 }
 
 /// `[out, in, k, k]` kernels as `[out, k, k, in]`.
-fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
+pub(crate) fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
     let [out, cin, kh, kw] = shape[..] else {
         return v.to_vec();
     };

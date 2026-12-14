@@ -120,6 +120,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `qwen3_vl` | `qwen3_vl` |  |
 | `qwen4_exp` | `qwen4_exp`, `qwen4_exp_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`, `Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM`, `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` |
 | `qwen_image` |  | `QwenImage21Transformer2DModel` |
+| `qwen_image_vae` |  | `AutoencoderKLQwenImage21` |
 | `silero_vad` | `silero_vad` | `SileroVad` |
 | `vae` |  | `AutoencoderKLFlux2` |
 | `yolo26` | `yolo26` | `Yolo26` |

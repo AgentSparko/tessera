@@ -126,13 +126,13 @@ pub struct Decoder {
 }
 
 /// Declares weights under one path, with diffusers' names.
-struct At<'a> {
-    m: &'a Model,
-    path: Vec<PathSeg>,
+pub(crate) struct At<'a> {
+    pub(crate) m: &'a Model,
+    pub(crate) path: Vec<PathSeg>,
 }
 
 impl At<'_> {
-    fn sub(&self, parts: &[&str]) -> Self {
+    pub(crate) fn sub(&self, parts: &[&str]) -> Self {
         let mut path = self.path.clone();
         for p in parts {
             path.push(match p.parse::<u32>() {
@@ -143,13 +143,13 @@ impl At<'_> {
         At { m: self.m, path }
     }
 
-    fn leaf<W: Weights>(&self, name: &str, shape: &[u64]) -> W {
+    pub(crate) fn leaf<W: Weights>(&self, name: &str, shape: &[u64]) -> W {
         let shape: Vec<DimExpr> = shape.iter().map(|&n| n.into()).collect();
         W::declare(self.m, &mut self.sub(&[name]).path, &shape)
     }
 
     /// A convolution `k` wide from `cin` to `cout` channels.
-    fn conv(&self, name: &str, k: u64, [cin, cout]: [u64; 2]) -> Affine {
+    pub(crate) fn conv(&self, name: &str, k: u64, [cin, cout]: [u64; 2]) -> Affine {
         let at = self.sub(&[name]);
         Affine {
             weight: at.leaf("weight", &[cin * k * k, cout]),
@@ -221,19 +221,19 @@ pub fn declare(m: &Model, c: &Config) -> Decoder {
     }
 }
 
-fn shape(dims: &[u64]) -> Vec<DimExpr> {
+pub(crate) fn shape(dims: &[u64]) -> Vec<DimExpr> {
     std::iter::once(Seqs.into())
         .chain(dims.iter().map(|&n| n.into()))
         .collect()
 }
 
 impl Affine {
-    fn apply(&self, x: &Tensor) -> Tensor {
+    pub(crate) fn apply(&self, x: &Tensor) -> Tensor {
         x.matmul(&self.weight).add_vector(&self.bias)
     }
 
     /// A 3x3 convolution: gather neighbours, then multiply.
-    fn conv(&self, x: &Tensor, ids: &Tensor, [pixels, width]: [u64; 2]) -> Tensor {
+    pub(crate) fn conv(&self, x: &Tensor, ids: &Tensor, [pixels, width]: [u64; 2]) -> Tensor {
         let near = x.permute(&[1, 0, 2]).gather(ids).permute(&[2, 0, 1, 3]);
         self.apply(&near.reshape(shape(&[pixels, TAPS * width])))
     }
