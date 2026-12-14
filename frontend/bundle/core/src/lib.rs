@@ -921,7 +921,10 @@ pub fn hidden(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Hidd
     let build = arch
         .hidden
         .ok_or_else(|| format!("{} has no hidden-state graph", arch.name))?;
-    let ask = arch::Ask::plain(dir, sizes, overrides, &json);
+    // Embeddings stay on the device for this graph.
+    let mut device = overrides.clone();
+    device.device_embed();
+    let ask = arch::Ask::plain(dir, sizes, &device, &json);
     let (graph, weights, pins) = build(arch, &ask)?;
     let ple = arch.ple.map(|p| p(&ask, &weights)).transpose()?.flatten();
     Ok(Hidden {

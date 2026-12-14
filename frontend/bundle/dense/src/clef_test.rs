@@ -136,7 +136,10 @@ fn rows(dir: &std::path::Path, hidden: bool) -> Vec<f32> {
     let (graph, weights, pins) = match hidden {
         true => {
             let h = tessera_bundle_core::hidden(dir, sizes, &overrides).unwrap();
-            assert_eq!(h.ple.unwrap().tables[0].shards.len(), SHARDS);
+            let ple = h.ple.unwrap();
+            // Only n-gram rows: the graph embeds on the device.
+            assert_eq!(ple.tables.len(), 1);
+            assert_eq!(ple.tables[0].shards.len(), SHARDS);
             (h.graph, h.weights, h.pins)
         }
         false => tessera_bundle_core::forward(dir, sizes, &overrides).unwrap(),
