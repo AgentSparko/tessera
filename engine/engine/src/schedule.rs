@@ -880,7 +880,7 @@ impl<'a> Batch<'a> {
             .all(|&(at, keep)| !keep || self.engine.edits_fit(self.active[at].edits.len()));
         // Every pick is dropped, so skip the head.
         if owners.iter().all(|&(_, keep)| !keep) {
-            if self.engine.has_ple() && owners.len() == 1 && self.active.len() == 1 {
+            if self.engine.has_ple() && owners.len() == 1 {
                 let seq = &self.active[owners[0].0];
                 let fed_now = rows.len();
                 let rem = self.cut_limit_at(seq, seq.fed + fed_now);
@@ -959,7 +959,8 @@ impl<'a> Batch<'a> {
         };
         self.launched(&owners, rows.len());
         // Advance every slot before optional checkpoint saves.
-        let (mut done, mut save) = (Vec::new(), Vec::new());
+        let (mut done, mut save, mut warm) = (Vec::new(), Vec::new(), Vec::new());
+        let has_ple = self.engine.has_ple();
         for (i, seq) in self.active.iter_mut().enumerate() {
             let n = rows.iter().filter(|r| r.slot == seq.slot).count();
             let Some(k) = ends.iter().position(|e| rows[*e as usize].slot == seq.slot) else {
@@ -971,8 +972,14 @@ impl<'a> Batch<'a> {
                 (seq.sink)(Event::Done(reason));
                 done.push(i);
             } else {
+                if has_ple && !seq.prefilling() {
+                    warm.extend(seq.row(0));
+                }
                 save.push((i, at_prefill));
             }
+        }
+        if !warm.is_empty() {
+            self.engine.warm_ple(warm);
         }
         let mut err = None;
         for (i, at_prefill) in save {

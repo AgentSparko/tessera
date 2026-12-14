@@ -1,5 +1,9 @@
 //! On-disk row encodings and decoders for host PLE tables.
 
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
 use tessera_graph::{Bf16, E4M3};
 use tessera_mem::trellis::{self, Codebook};
 
@@ -143,5 +147,54 @@ impl PleRowFormat {
             }
             Self::RowTrellis { .. } => unreachable!("row trellis needs scales"),
         }
+    }
+}
+
+/// One contiguous row shard of an on-disk PLE table.
+#[derive(Clone, Debug)]
+pub struct PleShard {
+    pub path: PathBuf,
+    /// Optional already-open file handle pinned to the resolved inode.
+    pub file: Option<Arc<File>>,
+    /// Byte offset where shard rows begin in `path`.
+    pub data_offset: u64,
+    /// Row count in this shard.
+    pub rows: u64,
+    /// Optional per-shard FP8 scale.
+    pub fp8_scale: Option<f32>,
+}
+
+impl PleShard {
+    /// Creates a shard without a per-shard FP8 scale.
+    pub fn new(path: PathBuf, data_offset: u64, rows: u64) -> Self {
+        Self {
+            path,
+            file: None,
+            data_offset,
+            rows,
+            fp8_scale: None,
+        }
+    }
+
+    /// Creates a shard spanning the rest of `path` after `data_offset`.
+    pub fn from_file(path: PathBuf, data_offset: u64, row_bytes: usize) -> io::Result<Self> {
+        let bad = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if row_bytes == 0 {
+            return Err(bad("PLE row_bytes must be positive"));
+        }
+        let avail = std::fs::metadata(&path)?
+            .len()
+            .checked_sub(data_offset)
+            .ok_or_else(|| bad("PLE shard offset exceeds file size"))?;
+        if !avail.is_multiple_of(row_bytes as u64) {
+            return Err(bad("PLE shard size is not divisible by row_bytes"));
+        }
+        Ok(Self::new(path, data_offset, avail / row_bytes as u64))
+    }
+
+    /// Sets a per-shard FP8 scale override.
+    pub fn with_fp8_scale(mut self, scale: f32) -> Self {
+        self.fp8_scale = Some(scale);
+        self
     }
 }

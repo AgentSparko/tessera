@@ -927,11 +927,11 @@ impl Engine {
             return Err(Error::Mask);
         }
         if !ple_feeds.is_empty()
-            && (rows.len() > 16 || self.plans.len() == 0)
+            && (rows.len() > 1 || self.plans.len() == 0)
             && let Some(ple) = &mut self.ple
             && !ple.is_busy()
         {
-            ple.warm_cache(rows.to_vec());
+            ple.warm_rows(rows);
         }
         let start = Instant::now();
         let (plan, bound) = self.plans.wanting_shared(
