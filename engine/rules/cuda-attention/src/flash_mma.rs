@@ -22,6 +22,12 @@ tessera_registry::knob_table! {
     warps = 8, knob 2..=16;
     block_keys = 64, knob 16..=128;
     min_blocks, knob 1..=4, unset;
+    warps = 4, chip "sm_86";
+    block_keys = 48, chip "sm_86";
+    warps = 4, chip "sm_89";
+    block_keys = 48, chip "sm_89";
+    warps = 4, chip "sm_120";
+    block_keys = 48, chip "sm_120";
 }
 
 /// Query rows of one block, at 16 rows per warp.
