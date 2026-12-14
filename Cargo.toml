@@ -203,3 +203,16 @@ opt-level = 3
 
 [profile.dev.package.proc-macro2]
 opt-level = 2
+
+# Script tests interpret the whole QuickJS guest through wasmi.
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+
+[profile.dev.package.wasmi_collections]
+opt-level = 3
