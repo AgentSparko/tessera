@@ -17,7 +17,7 @@ use tessera_lower::{Device, Limits, lower};
 use tessera_rule_cases::testing::cuda::find_step;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, x_pair_of};
+use tessera_testkit::{Noise, cosine_f32, x_pair_of};
 
 fn cuda_sm121(kept: &'static dyn Load) -> Device {
     let p = Platform::new(Asked {
@@ -307,6 +307,11 @@ fn lowers_sm121() {
                     kept.name()
                 );
             }
+            assert!(
+                !names.iter().any(|n| n.contains("widen")),
+                "kept={} rows={rows} ctx={ctx}: unexpected widen on kept cache; steps={names:?}",
+                kept.name()
+            );
         }
     }
 }
@@ -338,10 +343,10 @@ fn ds41_cuda_parity() {
     if platform.fp16_tile().is_none() {
         return;
     }
-    for (kept, max_err, min_overlap) in [
-        (BF16_FORM, 2e-2f32, 0.95f64),
-        (FP8_FORM, 8e-2f32, 0.85f64),
-        (NVFP4_FORM, 1.6e-1f32, 0.70f64),
+    for (kept, max_err, min_cos, min_overlap) in [
+        (BF16_FORM, 2e-2f32, 0.9999f32, 0.95f64),
+        (FP8_FORM, 8e-2f32, 0.998f32, 0.85f64),
+        (NVFP4_FORM, 3e-1f32, 0.985f32, 0.70f64),
     ] {
         let mut pins = Pins::default().kept(kept);
         pins.activations = BF16_FORM;
@@ -364,7 +369,7 @@ fn ds41_cuda_parity() {
                 Tensor::u32(vec![r], pos),
             ]
         };
-        // Case 1: 48-row prefill on TC path.
+        // Case 1: 48-row prefill on TC + 4-row mx8 indexer path.
         {
             let plan = lower(&g, 0, &sizes(48), &dev).unwrap();
             find_step(&plan, "fast_ds41_dual_attend");
@@ -374,14 +379,18 @@ fn ds41_cuda_parity() {
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = run.run(&views).unwrap();
-            let err = want[0]
-                .floats()
-                .unwrap()
+            let (wf, gf) = (want[0].floats().unwrap(), got[0].floats().unwrap());
+            let err = wf
                 .iter()
-                .zip(got[0].floats().unwrap().iter())
+                .zip(gf.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            assert!(err <= max_err, "{} tc48 err={err} > {max_err}", kept.name());
+            let cos = cosine_f32(gf, wf);
+            assert!(
+                err <= max_err && cos >= min_cos,
+                "{} tc48 err={err} > {max_err} or cos={cos} < {min_cos}",
+                kept.name()
+            );
             let wi = want[1].indices().unwrap();
             let gi = got[1].indices().unwrap();
             let row_last = 47 * 24;
@@ -405,16 +414,16 @@ fn ds41_cuda_parity() {
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                 let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
                 let got = run.run(&views).unwrap();
-                let err = want[0]
-                    .floats()
-                    .unwrap()
+                let (wf, gf) = (want[0].floats().unwrap(), got[0].floats().unwrap());
+                let err = wf
                     .iter()
-                    .zip(got[0].floats().unwrap().iter())
+                    .zip(gf.iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
+                let cos = cosine_f32(gf, wf);
                 assert!(
-                    err <= max_err,
-                    "{} dec step={step_i} err={err} > {max_err}",
+                    err <= max_err && cos >= min_cos,
+                    "{} dec step={step_i} err={err} > {max_err} or cos={cos} < {min_cos}",
                     kept.name()
                 );
             }

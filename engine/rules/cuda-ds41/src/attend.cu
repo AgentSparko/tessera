@@ -443,11 +443,11 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
         __syncthreads();
 
         // Rescale O and run P @ KV via m16n8k16 MMAs.
-        float c0 = sm.corr[rg], c8 = sm.corr[rg + 8u];
+        float sc0 = sm.corr[rg], sc8 = sm.corr[rg + 8u];
 #pragma unroll
         for (u32 n = 0u; n < 8u; n++) {
-            acc[n][0] *= c0; acc[n][1] *= c0;
-            acc[n][2] *= c8; acc[n][3] *= c8;
+            acc[n][0] *= sc0; acc[n][1] *= sc0;
+            acc[n][2] *= sc8; acc[n][3] *= sc8;
         }
         u32 pa[4] = {
             *reinterpret_cast<const u32*>(&sm.p[rg][col]),

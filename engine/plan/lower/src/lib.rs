@@ -50,7 +50,7 @@ pub use tessera_steps::{
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
 pub use tree::{
-    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,
+    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack, yoco_tail,
 };
 
 use tessera_graph::{DimName, Graph, Size as DimSize};

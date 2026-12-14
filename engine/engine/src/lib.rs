@@ -216,6 +216,8 @@ pub struct Engine {
     ring_chunk: usize,
     /// Max tokens past a boundary before sliding rings wrap.
     ring_slack: usize,
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    yoco_tail: usize,
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
@@ -421,6 +423,7 @@ impl Engine {
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
         let ring_chunk = schedule::ring_chunk(&graph);
         let ring_slack = tessera_lower::sliding_ring_slack(&graph);
+        let yoco_tail = tessera_lower::yoco_tail(&graph, full);
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
@@ -490,6 +493,7 @@ impl Engine {
             recurrent,
             ring_chunk,
             ring_slack,
+            yoco_tail,
             verified: None,
             head_pref: HashMap::new(),
             kept_plan: None,
@@ -506,6 +510,11 @@ impl Engine {
     /// Whether slots carry state that a kept prefix cannot restore.
     pub fn stateful(&self) -> bool {
         self.stateful
+    }
+
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    pub fn yoco_tail(&self) -> usize {
+        self.yoco_tail
     }
 
     /// Runs resident steps through `grid` from now on.

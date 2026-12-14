@@ -370,6 +370,9 @@ impl Engine {
         if prefill && sample.len() > 1 {
             let headless = self.fill_wants();
             let headless_idx = push(&sample, &[], headless, false);
+            if self.yoco_tail > 0 {
+                push(&sample, &[], Wants::EARLY, false);
+            }
             checks.push(HeadCheck {
                 wants_idx,
                 headless_idx,
@@ -886,32 +889,25 @@ impl<'a> Batch<'a> {
         // Every pick is dropped, so skip the head.
         if owners.iter().all(|&(_, keep)| !keep) {
             if self.engine.has_ple() && owners.len() == 1 {
-                let seq = &self.active[owners[0].0];
-                let fed_now = rows.len();
-                let rem = self.cut_limit_at(seq, seq.fed + fed_now);
-                if rem > 0 {
-                    let take = self.fold_take(budget, 0, rem).unwrap_or(rem.min(budget));
-                    let next_rows: Vec<Row> = (fed_now..fed_now + take)
-                        .filter_map(|i| seq.row(i))
-                        .collect();
-                    if !next_rows.is_empty() {
-                        self.engine.hint_next_ple(next_rows);
-                    }
-                }
+                self.hint_ple(owners[0].0, rows.len(), budget);
             }
-            self.engine.fill(&rows)?;
+            let early = self.can_yoco_early(&rows, &owners);
+            if early {
+                self.engine.fill_early(&rows)?;
+            } else {
+                self.engine.fill(&rows)?;
+            }
             self.launched(&owners, rows.len());
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
                 if sampling {
-                    // Draws stay in step with launches that pick.
                     seq.sampler.unit();
                 }
                 let n = rows.iter().filter(|r| r.slot == seq.slot).count();
                 seq.advance(n, Target::Ids(&[]), None);
             }
             for &(at, _) in &owners {
-                self.save_points(at, true)?;
+                self.save_points(at, !early)?;
             }
             return Ok(true);
         }

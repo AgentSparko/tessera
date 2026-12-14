@@ -686,6 +686,14 @@ pub trait Hooks {
     }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    fn yoco_tail(&self) -> usize {
+        0
+    }
+    /// Local early-prefix prefill skipping trailing sliding-window layers.
+    fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.fill_local(rows)
+    }
     /// Whether this target carries a host PLE store.
     fn has_ple(&self) -> bool {
         false

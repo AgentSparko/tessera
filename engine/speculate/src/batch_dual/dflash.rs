@@ -574,7 +574,17 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             end == s.seq.request.tokens.len() || r.ingests(&s.seq, end)
         });
         if !need_taps {
-            r.core.target.fill_local(rows)?;
+            let tail = r.core.target.yoco_tail();
+            let early = tail > 0
+                && packed.iter().all(|s| {
+                    let end = s.pos0 + s.len;
+                    s.seq.request.tokens.len().saturating_sub(end) >= tail
+                });
+            if early {
+                r.core.target.fill_early_local(rows)?;
+            } else {
+                r.core.target.fill_local(rows)?;
+            }
             return Ok(None);
         }
         let (ids, taps) =
@@ -590,7 +600,10 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
 
     fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&TapsBuf>) -> Res<()> {
         let (n, end, seq) = (s.seq.request.tokens.len(), s.pos0 + s.len, &s.seq);
-        r.save_prefill_snap(seq.slot, end, n)?;
+        let tail = r.core.target.yoco_tail();
+        if tail == 0 || n.saturating_sub(end) < tail || taps.is_some() {
+            r.save_prefill_snap(seq.slot, end, n)?;
+        }
         let Some(raw_taps) = taps.filter(|_| r.ingests(seq, end)) else {
             return Ok(());
         };

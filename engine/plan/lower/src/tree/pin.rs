@@ -658,3 +658,57 @@ fn align_owned_op(
     }
     Some(ta)
 }
+
+/// Sliding-window span for a pure bounded-window append, if any.
+fn ring_append_window(g: &Graph, op: &Op) -> Option<usize> {
+    let Op::Append(index) = *op else { return None };
+    let mut max_back: Option<usize> = None;
+    for n in &g.nodes {
+        for (pos, a) in n.args.iter().enumerate() {
+            if g.nodes[a.0 as usize].op == Op::Append(index) {
+                let b = own::ring_read_back(&n.op, pos)?;
+                max_back = Some(max_back.map_or(b, |m| m.max(b)));
+            }
+        }
+    }
+    Some(max_back? + 1)
+}
+
+/// Kept-mutating nodes in `full` that are not pure sliding-ring appends.
+pub(super) fn early_keeps(g: &Graph, full: &[bool]) -> Vec<usize> {
+    (0..g.nodes.len())
+        .filter(|&i| {
+            full[i] && g.nodes[i].op.keeps() && ring_append_window(g, &g.nodes[i].op).is_none()
+        })
+        .collect()
+}
+
+/// Full-depth tail tokens required before `Wants::EARLY` is exact.
+pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
+    let Some(e) = g.entries.get(entry) else {
+        return 0;
+    };
+    let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
+    let full = if all.is_empty() {
+        entry_owned(g, entry)
+    } else {
+        super::needed(g, &all)
+    };
+    let roots = early_keeps(g, &full);
+    if roots.is_empty() {
+        return 0;
+    }
+    let early = super::needed(g, &roots);
+    let (mut tail, mut omitted) = (0usize, false);
+    for i in 0..g.nodes.len() {
+        if !full[i] || early[i] || !g.nodes[i].op.keeps() {
+            continue;
+        }
+        let Some(w) = ring_append_window(g, &g.nodes[i].op) else {
+            return 0;
+        };
+        tail = tail.saturating_add(w.saturating_sub(1));
+        omitted = true;
+    }
+    if omitted { tail.saturating_add(1) } else { 0 }
+}

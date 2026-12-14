@@ -262,3 +262,76 @@ pub fn check() {
         );
     }
 }
+
+/// Checks DS4.1 YOCO tail bound and bit-for-bit prefill truncation parity.
+pub fn check_yoco() {
+    use tessera_engine::ds41::{Config, Moe, stepper};
+    use tessera_engine::testing::{collect_ids, open_engine, req, row};
+    use tessera_engine::{Batch, Fair, Recipe, Row};
+    use tessera_lower::{Wants, lower_upto, yoco_tail};
+    use tessera_run_device::testing::host;
+    use tessera_testkit::weights;
+    use tessera_trace::DimName::{Context, Rows, Seqs};
+
+    let rel = stepper::<Moe>(&Config::ds41_flash(1, 4096));
+    assert_eq!(yoco_tail(&rel, 0), 20 * 127 + 1);
+    let dev = Device::guess(&host());
+    let sz = [(Seqs, 1), (Context, 4096), (Rows, 64)];
+    let full = lower_upto(&rel, 0, Wants::NONE, &sz, &[], &dev).unwrap();
+    let early = lower_upto(&rel, 0, Wants::EARLY, &sz, &[], &dev).unwrap();
+    assert!(
+        early.steps.len() * 100 < full.steps.len() * 60,
+        "early={} vs full={}",
+        early.steps.len(),
+        full.steps.len()
+    );
+
+    let mut cfg = Config::ds41_small();
+    cfg.stack.max_context = 32;
+    let g = stepper::<Moe>(&cfg);
+    assert_eq!(yoco_tail(&g, 0), 7);
+    let ws = weights(&g, &mut Noise(4107));
+    let prompt: Vec<u32> = (0..14u32).map(|i| (i * 7 + 3) % 64).collect();
+    let rows_all: Vec<Row> = prompt
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| row(0, t, i as u32))
+        .collect();
+
+    for settings in runs() {
+        let mut e_full = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
+        let mut e_yoco = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
+        assert_eq!(e_yoco.yoco_tail(), 7);
+        e_full.fill(&rows_all[..7]).unwrap();
+        let (want_logits, _) = e_full.last_logits(&rows_all[7..]).unwrap();
+        e_yoco.fill_early(&rows_all[..7]).unwrap();
+        let (got_logits, _) = e_yoco.last_logits(&rows_all[7..]).unwrap();
+        let diff = max_abs_diff(&got_logits, &want_logits);
+        assert_eq!(diff, 0.0, "yoco diff={diff} on {:?}", settings.backend);
+
+        let next_tok = got_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        for step in 0..4u32 {
+            let r = [row(0, (next_tok + step) % 64, 14 + step)];
+            let (wl, _) = e_full.last_logits(&r).unwrap();
+            let (gl, _) = e_yoco.last_logits(&r).unwrap();
+            assert_eq!(max_abs_diff(&gl, &wl), 0.0, "decode step {step}");
+        }
+
+        let mut e_ref = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
+        let mut e_bat = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
+        let run_batch = |eng: &mut tessera_engine::Engine, budget: usize| {
+            let mut b = Batch::new(eng, Box::new(Fair));
+            b.budget(budget);
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.submit(req(&prompt, 4), Box::new(move |e| tx.send(e).is_ok()));
+            while b.step().unwrap() {}
+            collect_ids(&rx.try_iter().collect::<Vec<_>>())
+        };
+        assert_eq!(run_batch(&mut e_bat, 4), run_batch(&mut e_ref, 32));
+    }
+}

@@ -797,16 +797,27 @@ impl Hooks for Engine {
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.check_rows(rows)?;
-        let headless = self.fill_wants();
-        let with_head = self.wants_full();
+        let (headless, with_head) = (self.fill_wants(), self.wants_full());
         let last = [rows.len() as u32 - 1];
         if self.prefer_head(rows, &last, headless, with_head, true)? {
-            self.launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)?;
-            return Ok(());
+            return self
+                .launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)
+                .map(|_| ());
         }
         self.run_local(rows, &[], Head::Full(None), headless, false)?;
         self.report();
         Ok(())
+    }
+
+    fn yoco_tail(&self) -> usize {
+        self.yoco_tail
+    }
+
+    fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        if self.yoco_tail == 0 || self.bounded.is_some() {
+            return self.fill_local(rows);
+        }
+        self.fill_early_local_impl(rows)
     }
 
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error> {

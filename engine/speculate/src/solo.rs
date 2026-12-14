@@ -417,6 +417,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
             if need_taps {
                 let taps = target.step_taps_only(&rows)?;
                 drafter.on_chunk(target, pos, &prompt, len, taps)?;
+            } else if target.yoco_tail() > 0 && n.saturating_sub(pos + len) >= target.yoco_tail() {
+                target.fill_early_local(&rows)?;
             } else {
                 target.fill_local(&rows)?;
             }

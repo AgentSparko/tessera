@@ -2,6 +2,7 @@
 
 mod dspark_test;
 mod vision_test;
+mod yoco_test;
 
 use tessera_models::ds41::{Config, Moe, program, stepper};
 use tessera_parity::{Spec, Stepper, suite};

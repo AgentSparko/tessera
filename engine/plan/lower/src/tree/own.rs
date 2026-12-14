@@ -14,7 +14,7 @@ use tessera_graph::{
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
 /// Ring capacity and window size for sliding-window kept `index`.
-fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
+pub(super) fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
     match op {
         Op::Attend(a) if a.ragged && !a.picked && matches!(pos, 1 | 2) => match a.mask {
             Mask::Back(back) => Some(back as usize),
@@ -610,7 +610,6 @@ impl<'a> Tree<'a> {
             let n = self.node(t);
             match n.term {
                 Term::Op(Op::Append(_)) => return n.form,
-                Term::Op(Op::CacheComp(_)) => return self.kept_form,
                 Term::Op(Op::GroupIndex(_)) => return self.group_cache_form(n.args[0]),
                 Term::Op(Op::Qsa(_)) => {
                     let bf = self.node(n.args[1]).form.name() != "f32";

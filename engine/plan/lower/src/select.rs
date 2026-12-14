@@ -309,7 +309,7 @@ pub(crate) fn select_with(
         .entries
         .iter()
         .filter(|en| en.kind == tessera_graph::EntryKind::Step);
-    e.out.split_kept = steps.count() > 1;
+    e.out.split_kept = steps.count() > 1 || crate::tree::yoco_tail(tree.g, entry) > 0;
     e.out.offered = std::mem::take(&mut cover.offered);
     for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
         let val = e.value(

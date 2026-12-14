@@ -23,13 +23,18 @@ tessera_registry::knob_table! {
     kernel "fast_ds41_index";
     score_batch, knob 1..=2048, dynamic;
     tile_cols, knob 32..=8192, dynamic;
+    mx8 = 1, knob 0..=1;
 }
 
-fn idx_source() -> Source {
+fn idx_source(mx8: bool) -> Source {
     let text = ds41_idx_mod();
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
-        entry: "tessera_ds41_idx_batch",
+        entry: if mx8 {
+            "tessera_ds41_idx_batch_mx8"
+        } else {
+            "tessera_ds41_idx_batch"
+        },
     }
 }
 
@@ -42,10 +47,10 @@ fn idx_source() -> Source {
     emits = idx_emits,
     needs = idx_needs(self),
     order = Order::PerConfig,
-    source = idx_source(),
+    source = idx_source(self.mx8),
     launches = idx_launches,
     load = idx_load,
-    load_key = load_key(((self.seqs, self.total_rows, self.context, self.max_cols, self.batch, self.tile_cols, self.ih, self.id), (self.ratio, self.kd, self.topk, self.ctopk, self.cand_stride, self.cand_off, self.cand_len, self.bs), (self.ragged, self.has_cand, self.k_sparse, self.has_dep, self.tc, self.k_kept.name(), self.q_bf16, self.w_bf16, self.k_fmt))),
+    load_key = load_key(((self.seqs, self.total_rows, self.context, self.max_cols, self.batch, self.tile_cols, self.ih, self.id), (self.ratio, self.kd, self.topk, self.ctopk, self.cand_stride, self.cand_off, self.cand_len, self.bs), (self.ragged, self.has_cand, self.k_sparse, self.has_dep, self.tc, self.mx8, self.k_kept.name(), self.q_bf16, self.w_bf16, self.k_fmt))),
     unproven,
 )]
 struct Ds41IdxStep {
@@ -53,6 +58,7 @@ struct Ds41IdxStep {
     has_cand: bool,
     has_dep: bool,
     tc: bool,
+    mx8: bool,
     seqs: usize,
     total_rows: Extent,
     live_ctx: Extent,
@@ -176,9 +182,10 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
                 Arg::count(k.k_fmt as usize),
             ]
         };
+        let score_y = if k.mx8 { nm.div_ceil(4) } else { nm };
         out.push(Launch {
             args: mk(score_mode),
-            shape: Shape::grid((across, nm), SCORE_THREADS),
+            shape: Shape::grid((across, score_y), SCORE_THREADS),
         });
         out.push(Launch {
             args: mk(2),
@@ -298,6 +305,13 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         .clamp(32, 2048);
     let tile_cols = tune.tile_cols(|| auto_tc).next_multiple_of(32).max(32);
     let tc = id == 128 && ih >= 16 && ih.is_multiple_of(16);
+    let mx8 = tc
+        && !cfg.has_cand
+        && cfg.ragged
+        && batch >= 2
+        && matches!(k_fmt, 2 | 4)
+        && tune.mx8() != 0
+        && tree.chip.starts_with("sm_12");
 
     let mut reads = vec![Read::Node(q), Read::Node(w), k_read];
     if cfg.has_cand {
@@ -316,6 +330,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         has_cand: cfg.has_cand,
         has_dep: dep.is_some(),
         tc,
+        mx8,
         seqs,
         total_rows,
         live_ctx,

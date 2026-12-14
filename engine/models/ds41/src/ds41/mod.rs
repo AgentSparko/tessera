@@ -167,10 +167,10 @@ impl Config {
         }
     }
 
-    /// Six-layer test config covering SWA, ratio-2, ratio-1, 2-level index, Engram.
+    /// Four-layer test config covering SWA, ratio-2, ratio-1, 2-level index, YOCO.
     pub fn ds41_small() -> Self {
         Self {
-            stack: Stack::sized([64, 128, 6, 8, 32, 128], 2, 16),
+            stack: Stack::sized([64, 128, 4, 8, 32, 128], 2, 16),
             shared_ffn: 128,
             experts: 8,
             top_k: 2,
@@ -179,14 +179,14 @@ impl Config {
             o_groups: 4,
             o_rank: 16,
             sliding_window: 4,
-            compress_ratios: vec![0, 0, 2, 2, 1, 1],
-            kv_sources: vec![2, 4],
-            index_sources: vec![2, 4, 5],
+            compress_ratios: vec![0, 2, 1, 1],
+            kv_sources: vec![1, 2],
+            index_sources: vec![1, 2, 3],
             index: IndexCfg {
                 heads: 4,
                 dim: 16,
-                topk: 4,
-                candidate_source: Some(4),
+                topk: 8,
+                candidate_source: Some(2),
                 candidate_topk_blocks: 4,
                 candidate_block_size: 2,
             },

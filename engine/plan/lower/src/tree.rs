@@ -13,6 +13,7 @@ use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
 pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
+pub use pin::yoco_tail;
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
@@ -31,6 +32,8 @@ impl Wants {
     pub const ALL: Self = Self(u32::MAX);
     /// No outputs: the launch only appends kept rows and state.
     pub const NONE: Self = Self(0);
+    /// Global kept caches only: skips trailing sliding-window layers.
+    pub const EARLY: Self = Self(1 << 31);
 
     /// The outputs of `entry` with `role`.
     pub fn role(g: &Graph, entry: usize, role: Role) -> Self {
@@ -44,15 +47,15 @@ impl Wants {
             .iter()
             .enumerate()
             .filter(|(_, o)| roles.contains(&o.role));
-        let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(31)));
+        let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(30)));
         // Wide entries take all or none, `upto` refuses the rest.
-        let some = outputs.len() > 32 && n > 0 && n < outputs.len();
+        let some = outputs.len() > 31 && n > 0 && n < outputs.len();
         Self(if some { 1 } else { bits })
     }
 
     /// Whether the launch reads output `output`.
     pub fn has(self, output: usize) -> bool {
-        self.0 >> output.min(31) & 1 == 1
+        self != Self::EARLY && (self.0 >> output.min(30) & 1 == 1)
     }
 }
 
@@ -343,7 +346,7 @@ impl<'a> Tree<'a> {
         let Some(e) = g.entries.get(entry) else {
             return Err(Unsupported::Entry(entry).into());
         };
-        if e.outputs.len() > 32 && wants != Wants::ALL && wants != Wants::NONE {
+        if e.outputs.len() > 31 && !matches!(wants, Wants::ALL | Wants::NONE | Wants::EARLY) {
             return Err(Unsupported::Wants(entry).into());
         }
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
@@ -354,7 +357,9 @@ impl<'a> Tree<'a> {
             false => needed(g, &all),
         };
         let mut roots = outputs.clone();
-        if wants != Wants::ALL {
+        if wants == Wants::EARLY {
+            roots.extend(pin::early_keeps(g, &full));
+        } else if wants != Wants::ALL {
             // Keep every append a full launch would make.
             roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
         }

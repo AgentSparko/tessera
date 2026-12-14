@@ -24,6 +24,16 @@ fn pool_source(entry: &'static str) -> Source {
     }
 }
 
+fn pool_entry(k: &Ds41PoolStep) -> &'static str {
+    if !k.ragged {
+        "tessera_ds41_pool_fwd"
+    } else if k.rows.most() > 1 {
+        "tessera_ds41_pool_par"
+    } else {
+        "tessera_ds41_pool_serial"
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_ds41_pool",
@@ -33,7 +43,7 @@ fn pool_source(entry: &'static str) -> Source {
     emits = p_emits,
     needs = needs(Backend::Cuda, 0, THREADS),
     order = Order::PerConfig,
-    source = pool_source("tessera_ds41_pool_kv"),
+    source = pool_source(pool_entry(self)),
     launches = p_launches,
     commit = p_commit,
     load = p_load,
@@ -74,55 +84,66 @@ fn p_commit(k: &Ds41PoolStep) -> Option<KernelRef> {
 }
 
 fn p_launches(k: &Ds41PoolStep, step: &Step) -> Vec<Launch> {
-    let mk = |mode: usize| {
-        vec![
+    if !k.ragged {
+        return vec![Launch {
+            args: vec![
+                step.read(0),
+                step.read(1),
+                step.read(2),
+                step.out(),
+                Arg::count(k.seqs),
+                Arg::size(k.rows),
+                Arg::count(k.ratio),
+                Arg::count(k.dim),
+                Arg::value(&k.eps),
+                Arg::count(usize::from(k.val_bf16)),
+                Arg::count(usize::from(k.norm_bf16)),
+                Arg::count(usize::from(k.out_bf16)),
+            ],
+            shape: Shape::grid(((k.seqs * k.rows.most()).max(1), 1), THREADS),
+        }];
+    }
+    let rows_arg = Arg::size(k.keeping.rows(k.rows));
+    let tail = |extra: Option<usize>| {
+        let mut args = vec![
             step.read(0),
             step.read(1),
             step.read(2),
-            if k.ragged { step.read(3) } else { step.read(0) },
-            if k.ragged { step.read(4) } else { step.read(0) },
-            if k.ragged { step.read(5) } else { step.read(0) },
-            if k.ragged {
-                k.keeping.keep(step)
-            } else {
-                step.out()
-            },
+            step.read(3),
+            step.read(4),
+            step.read(5),
+            k.keeping.keep(step),
             step.out(),
-            Arg::count(mode),
+        ];
+        if let Some(flag) = extra {
+            args.push(Arg::count(flag));
+        }
+        args.extend([
             Arg::count(k.seqs),
-            if k.ragged {
-                Arg::size(k.keeping.rows(k.rows))
-            } else {
-                Arg::size(k.rows)
-            },
+            rows_arg.clone(),
             Arg::count(k.ratio),
             Arg::count(k.dim),
             Arg::value(&k.eps),
             Arg::count(usize::from(k.val_bf16)),
             Arg::count(usize::from(k.norm_bf16)),
             Arg::count(usize::from(k.out_bf16)),
-        ]
+        ]);
+        args
     };
-    if !k.ragged {
-        return vec![Launch {
-            args: mk(3),
-            shape: Shape::grid(((k.seqs * k.rows.most()).max(1), 1), THREADS),
-        }];
-    }
     if k.rows.most() > 1 {
         vec![
             Launch {
-                args: mk(1),
+                args: tail(Some(0)),
                 shape: Shape::grid((k.rows.most().max(1), 1), THREADS),
             },
             Launch {
-                args: mk(2),
+                args: tail(Some(1)),
                 shape: Shape::grid((k.seqs.max(1), 1), THREADS),
             },
         ]
     } else {
         vec![Launch {
-            args: mk(0),
+            args: tail(None),
             shape: Shape::grid((k.seqs.max(1), 1), THREADS),
         }]
     }

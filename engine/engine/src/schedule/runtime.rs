@@ -320,6 +320,39 @@ impl Batch<'_> {
         }
     }
 
+    /// Hints the next host-PLE chunk during single-sequence prefill.
+    pub(super) fn hint_ple(&mut self, at: usize, fed_now: usize, budget: usize) {
+        let seq = &self.active[at];
+        let rem = self.cut_limit_at(seq, seq.fed + fed_now);
+        if rem == 0 {
+            return;
+        }
+        let take = self.fold_take(budget, 0, rem).unwrap_or(rem.min(budget));
+        let next: Vec<Row> = (fed_now..fed_now + take)
+            .filter_map(|i| seq.row(i))
+            .collect();
+        if !next.is_empty() {
+            self.engine.hint_next_ple(next);
+        }
+    }
+
+    /// Whether `rows` can skip trailing sliding-window layers via `Wants::EARLY`.
+    pub(super) fn can_yoco_early(&self, rows: &[Row], owners: &[(usize, bool)]) -> bool {
+        let tail = self.engine.yoco_tail();
+        if tail == 0 || self.engine.bounded_plan().is_some() {
+            return false;
+        }
+        owners.iter().all(|&(at, _)| {
+            let seq = &self.active[at];
+            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+            let end = seq.fed + n;
+            let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
+            seq.pending().saturating_sub(n) >= tail
+                && !hits(&seq.marks)
+                && !hits(&self.coalesce_cuts[seq.slot as usize])
+        })
+    }
+
     /// Saves a recurrent checkpoint for `active[idx]` at its current `fed`.
     pub(super) fn save_seq_snap(&mut self, idx: usize) -> Result<(), Error> {
         if !self.exact_reuse() {
