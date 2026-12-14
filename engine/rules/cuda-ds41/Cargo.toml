@@ -17,6 +17,8 @@ tessera-registry = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-hca = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }

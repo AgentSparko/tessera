@@ -2,21 +2,24 @@
 
 use tessera_cuda_ds41 as _;
 use tessera_hca as _;
+use tessera_kernels as _;
+use tessera_linear as _;
 
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{
-    CacheComp, DType, Dim, DimExpr, DualAttend, Entry, EntryKind, Graph, Node, NodeId, Op, Output,
-    PoolKv, Port, Role, SparseIndex, TensorType, View,
+    Act, CacheComp, DType, Dim, DimExpr, DualAttend, Entry, EntryKind, Graph, Node, NodeId, Op,
+    Output, PoolKv, Port, Role, Row, SparseIndex, Stage, TensorType, View, Weight as GWeight,
 };
-use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, NVFP4_FORM, Pins};
-use tessera_lower::{Device, Limits, lower};
+use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM, Pins, named};
+use tessera_lower::{Compute, Device, Limits, Weight, lower};
 use tessera_rule_cases::testing::cuda::find_step;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32, x_pair_of};
 
 fn cuda_sm121(kept: &'static dyn Load) -> Device {
@@ -428,5 +431,304 @@ fn ds41_cuda_parity() {
                 );
             }
         }
+    }
+}
+
+fn clamped_ffn(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
+    let mut g = picked_ffn(max_rows, dims, true);
+    let mul = g.entries[0].outputs[0].node;
+    let silu = g.nodes[mul.0 as usize].args[0];
+    let up = g.nodes[mul.0 as usize].args[1];
+    let gate = g.nodes[silu.0 as usize].args[0];
+    let ty = g.nodes[gate.0 as usize].ty.clone();
+    let gmin = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Min(lim)])),
+        vec![gate],
+        ty.clone(),
+    );
+    let gsilu = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+        vec![gmin],
+        ty.clone(),
+    );
+    let umin = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Min(lim)])),
+        vec![up],
+        ty.clone(),
+    );
+    let umax = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Max(-lim)])),
+        vec![umin],
+        ty.clone(),
+    );
+    let out = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Mul])),
+        vec![gsilu, umax],
+        ty,
+    );
+    g.entries[0].outputs[0].node = out;
+    g
+}
+
+fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType) -> Graph {
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
+    let ty = |d: DType, dims: Vec<DimExpr>| TensorType::new(dims, d);
+    let w_ty = ty(DType::F32, vec![(b * n).into(), k.into()]);
+    g.weights.push(GWeight {
+        path: vec![],
+        ty: w_ty.clone(),
+    });
+    let wl = push_node(&mut g, Op::Weight(0), vec![], w_ty);
+    let in_ty = ty(dt, vec![Rows.into(), b.into(), k.into()]);
+    let x0 = push_node(
+        &mut g,
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        in_ty.clone(),
+    );
+    let xp = push_node(
+        &mut g,
+        Op::View(View::Permute(vec![1, 0, 2])),
+        vec![x0],
+        ty(dt, vec![b.into(), Rows.into(), k.into()]),
+    );
+    let wr = push_node(
+        &mut g,
+        Op::View(View::Reshape(vec![b.into(), n.into(), k.into()].into())),
+        vec![wl],
+        ty(DType::F32, vec![b.into(), n.into(), k.into()]),
+    );
+    let mm = push_node(
+        &mut g,
+        Op::Matmul,
+        vec![xp, wr],
+        ty(DType::F32, vec![b.into(), Rows.into(), n.into()]),
+    );
+    let out = push_node(
+        &mut g,
+        Op::View(View::Permute(vec![1, 0, 2])),
+        vec![mm],
+        ty(DType::F32, vec![Rows.into(), b.into(), n.into()]),
+    );
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: vec![Port {
+            role: Role::Tokens,
+            ty: in_ty,
+        }],
+        outputs: vec![Output {
+            role: Role::Tokens,
+            node: out,
+        }],
+    });
+    g
+}
+
+fn pack_wt(form: &'static dyn Load, shape: Vec<usize>, rng: &mut Noise) -> (Tensor, Weight) {
+    let raw: Vec<f32> = (0..shape.iter().product())
+        .map(|_| rng.draw() * 0.25)
+        .collect();
+    let bytes = form.pack(&raw);
+    let t = Tensor::f32(shape, form.unpack_all(&bytes));
+    (t, Weight::Packed(form, bytes))
+}
+
+fn mx_dev(arch: &str, form: &'static dyn Load, comp: Compute) -> Device {
+    let mut d = cuda_sm121(BF16_FORM);
+    d.platform.arch = arch.into();
+    if arch == "sm_121" {
+        d.platform.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    }
+    d.pinned(Pins::all(form).activations(BF16_FORM).outputs(BF16_FORM))
+        .with_compute(comp)
+}
+
+#[test]
+fn ds41_mx4_lowering() {
+    let mx4 = named("mxfp4").unwrap();
+    let plain = picked_ffn(256, [8, 4, 576, 576], false);
+    let clamped = clamped_ffn(256, [8, 4, 576, 576], 10.0);
+    let g1 = mx_dev("sm_121", mx4, Compute::Bf16);
+    for (g, rows, want) in [
+        (&plain, 16u64, "ds41_mx4_gemm_bm64_bf16_bf16"),
+        (&plain, 128, "ds41_mx4_gemm_bf16_bf16"),
+        (&clamped, 16, "ds41_mx4_gu_bm64_bf16_bf16"),
+        (&clamped, 128, "ds41_mx4_gu_bf16_bf16"),
+    ] {
+        let plan = lower(g, 0, &[(Rows, rows)], &g1).unwrap();
+        let last = plan.steps.last().unwrap();
+        assert_eq!(last.rule, "cuda_grouped_mx4", "rows={rows}");
+        assert_eq!(last.kernel.source().entry(), want, "rows={rows}");
+    }
+    let p_lo = lower(&clamped, 0, &[(Rows, 4)], &g1).unwrap();
+    assert!(!p_lo.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    let p_ex = lower(
+        &clamped,
+        0,
+        &[(Rows, 16)],
+        &mx_dev("sm_121", mx4, Compute::Exact),
+    )
+    .unwrap();
+    assert!(!p_ex.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    let p_90 = lower(
+        &clamped,
+        0,
+        &[(Rows, 16)],
+        &mx_dev("sm_90", mx4, Compute::Bf16),
+    )
+    .unwrap();
+    assert!(!p_90.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+}
+
+#[test]
+fn ds41_stacked_mx8_lowering() {
+    let mx8 = named("mxfp8").unwrap();
+    let g = stacked_wo_graph(8, 256, 512, DType::Bf16);
+    let bf16 = mx_dev("sm_121", mx8, Compute::Bf16);
+    let exact = mx_dev("sm_121", mx8, Compute::Exact);
+    for (d, rows, want) in [
+        (&bf16, 1u64, "ds41_stacked_mx8_r1"),
+        (&bf16, 4, "ds41_stacked_mx8_r4"),
+        (&bf16, 8, "ds41_stacked_mx8_r8"),
+        (&bf16, 16, "ds41_stacked_mx8_tc64"),
+        (&bf16, 2048, "ds41_stacked_mx8_tc64"),
+        (&exact, 64, "ds41_stacked_mx8_r8"),
+    ] {
+        let plan = lower(&g, 0, &[(Rows, rows)], d).unwrap();
+        assert_eq!(
+            plan.steps.len(),
+            1,
+            "rows={rows} steps={}",
+            plan.steps.len()
+        );
+        assert_eq!(plan.steps[0].rule, "cuda_stacked_mx8");
+        assert_eq!(plan.steps[0].kernel.source().entry(), want);
+    }
+}
+
+#[test]
+fn ds41_mx4_cuda_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let g0 = picked_ffn(80, [8, 4, 576, 576], false);
+    let probe = lower(&g0, 0, &[(Rows, 16)], &Device::guess(&settings)).unwrap();
+    let plat = open(probe, &settings).unwrap().platform();
+    if plat.mxfp8_tile().is_none() {
+        return;
+    }
+    let mx4 = named("mxfp4").unwrap();
+    let (rows, exps, topk, k, n) = (75usize, 8usize, 4usize, 576usize, 576usize);
+    let mut rng = Noise(0x4141_4D58);
+    let x_raw: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+    let x_bf = Tensor::f32(vec![rows, k], BF16_FORM.roundtrip(&x_raw));
+    let counts = [0usize, 1, 63, 64, 65, 107, 0, 0];
+    let raw_ids: Vec<u32> = counts
+        .iter()
+        .enumerate()
+        .flat_map(|(e, &c)| std::iter::repeat_n(e as u32, c))
+        .collect();
+    let mut mixed = vec![0u32; raw_ids.len()];
+    for (i, &id) in raw_ids.iter().enumerate() {
+        mixed[(i * 73) % raw_ids.len()] = id;
+    }
+    let ids = Tensor::u32(vec![rows, topk], mixed);
+    let (wg_r, wg) = pack_wt(mx4, vec![exps, n, k], &mut rng);
+    let (wu_r, wu) = pack_wt(mx4, vec![exps, n, k], &mut rng);
+    for (g, fused) in [
+        (picked_ffn(80, [8, 4, 576, 576], false), false),
+        (picked_ffn(80, [8, 4, 576, 576], true), true),
+        (clamped_ffn(80, [8, 4, 576, 576], 10.0), true),
+    ] {
+        let (ref_w, dev_w): (Vec<Tensor>, Vec<&Weight>) = if fused {
+            (vec![wg_r.clone(), wu_r.clone()], vec![&wg, &wu])
+        } else {
+            (vec![wg_r.clone()], vec![&wg])
+        };
+        let want = run(&g, &ref_w, 0, &[x_bf.clone(), ids.clone()]).unwrap();
+        for bm in [64u32, 128] {
+            let mut dev = Device::default()
+                .on(plat.clone())
+                .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM))
+                .with_compute(Compute::Bf16);
+            dev.knobs
+                .parse(&format!("cuda_grouped_mx4:bm={bm}"))
+                .unwrap();
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            assert_eq!(plan.steps.last().unwrap().rule, "cuda_grouped_mx4");
+            let mut exe = open(plan, &settings).unwrap();
+            for (i, w) in dev_w.iter().enumerate() {
+                exe.load_weight(i as u32, w).unwrap();
+            }
+            let got = exe.run(&[x_bf.view(), ids.view()]).unwrap().remove(0);
+            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(cos > 0.999, "mx4 fused={fused} bm={bm} cos={cos}");
+        }
+    }
+}
+
+#[test]
+fn ds41_stacked_mx8_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let g0 = stacked_wo_graph(8, 128, 256, DType::F32);
+    let probe = lower(&g0, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
+    let plat = open(probe, &settings).unwrap().platform();
+    let mx8 = named("mxfp8").unwrap();
+    let mut rng = Noise(0x8841_57AC);
+    for (rows, k, bf16, comp) in [
+        (1u64, 512u64, true, Compute::Bf16),
+        (1, 96, false, Compute::Exact),
+        (4, 512, true, Compute::Bf16),
+        (8, 512, true, Compute::Bf16),
+        (64, 512, true, Compute::Bf16),
+        (64, 512, false, Compute::Bf16),
+        (75, 256, true, Compute::Bf16),
+    ] {
+        let (b, n) = (8u64, 128u64);
+        let g = stacked_wo_graph(b, n, k, DType::F32);
+        let io = if bf16 { BF16_FORM } else { F32_FORM };
+        let dev = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::all(mx8).activations(io).outputs(io))
+            .with_compute(comp);
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert!(plan.steps.len() <= 2, "steps={}", plan.steps.len());
+        assert_eq!(plan.steps.last().unwrap().rule, "cuda_stacked_mx8");
+        let (wr, w) = pack_wt(mx8, vec![(b * n) as usize, k as usize], &mut rng);
+        let x_raw: Vec<f32> = (0..(rows * b * k) as usize)
+            .map(|_| rng.draw() * 0.5)
+            .collect();
+        let x_t = Tensor::f32(
+            vec![rows as usize, b as usize, k as usize],
+            if bf16 {
+                BF16_FORM.roundtrip(&x_raw)
+            } else {
+                x_raw
+            },
+        );
+        let want = run(&g, &[wr], 0, std::slice::from_ref(&x_t)).unwrap();
+        let mut exe = open(plan, &settings).unwrap();
+        exe.load_weight(0, &w).unwrap();
+        let got = exe.run(&[x_t.view()]).unwrap().remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        let tol = if comp == Compute::Bf16 && rows >= 16 && plat.mxfp8_tile().is_some() {
+            0.999
+        } else {
+            0.9999
+        };
+        assert!(cos > tol, "mx8 rows={rows} k={k} bf16={bf16}: cos={cos}");
     }
 }

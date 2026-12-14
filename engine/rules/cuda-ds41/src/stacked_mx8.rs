@@ -1,0 +1,285 @@
+//! CUDA stacked MXFP8 matmul with Blackwell Tensor-Core path.
+
+use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
+use tessera_graph::{Op, Order, View};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+    load_key, plan_target,
+};
+
+const KERNEL: &str = include_str!("stacked_mx8.cu");
+const WARPS: usize = 8;
+const THREADS: usize = 256;
+const TC_SMEM: usize = 20_992;
+
+tessera_device::device_module!(
+    smx8_source,
+    smx8_source_with = Cuda("ds41_stacked_mx8.cu", KERNEL)
+);
+
+tessera_registry::knob_table! {
+    kernel "cuda_stacked_mx8" as Smx8Tune;
+    enabled = 1, knob 0..=1;
+    tc = 1, knob 0..=1;
+    tc_min_rows = 16, knob 1..=4096;
+    min_blocks, knob 1..=16, unset;
+    tc_min_blocks, knob 1..=16, unset;
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "ds41_stacked_mx8",
+    sizes = [
+        self.batches, self.rows, self.n, self.k,
+        self.x_stride[0], self.x_stride[1], self.o_stride[0], self.o_stride[1],
+    ],
+    work = self.len * self.k,
+    accepts = smx8_accepts,
+    emits = form_bf16(form) == Some(self.y_bf16),
+    needs = smx8_needs(self),
+    order = Order::PerConfig,
+    source = smx8_source_for(self),
+    launches = smx8_launches,
+    load = smx8_load,
+    load_key = load_key((
+        (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
+        (self.x_stride, self.o_stride, self.use_tc, self.min_blocks, self.x_bf16, self.y_bf16),
+    )),
+    unproven,
+)]
+struct StackedMx8 {
+    len: usize,
+    batches: usize,
+    rows: usize,
+    n: usize,
+    k: usize,
+    block: usize,
+    first: usize,
+    step: usize,
+    x_stride: [usize; 2],
+    o_stride: [usize; 2],
+    use_tc: bool,
+    min_blocks: Option<u32>,
+    x_bf16: bool,
+    y_bf16: bool,
+}
+
+fn smx8_accepts(k: &StackedMx8, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form_bf16(form) == Some(k.x_bf16),
+        1 => form.name() == "mxfp8",
+        _ => false,
+    }
+}
+
+fn smx8_needs(k: &StackedMx8) -> Needs {
+    if k.use_tc {
+        Needs {
+            mxfp8_tile: true,
+            ..needs(Backend::Cuda, TC_SMEM, THREADS)
+        }
+    } else {
+        needs(Backend::Cuda, WARPS * 288, THREADS)
+    }
+}
+
+fn smx8_source_for(k: &StackedMx8) -> Source {
+    let (entry, blk) = if k.use_tc {
+        ("ds41_stacked_mx8_tc64", "DS41_SMX8_TC_BLK")
+    } else {
+        let e = match k.rows {
+            1 => "ds41_stacked_mx8_r1",
+            2 => "ds41_stacked_mx8_r2",
+            3..=4 => "ds41_stacked_mx8_r4",
+            _ => "ds41_stacked_mx8_r8",
+        };
+        (e, "DS41_SMX8_BLK")
+    };
+    let defs = io_defs(
+        k.min_blocks.map(|v| (blk, v as usize)),
+        k.x_bf16,
+        k.y_bf16,
+        false,
+    );
+    smx8_source_with(entry, defs)
+}
+
+fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
+    let elem = |bf16| if bf16 { 2 } else { 4 };
+    let rtiles = k.rows.div_ceil(if k.use_tc { 64 } else { 8 });
+    let w_bytes = k.batches * rtiles * k.n * (k.k / 32) * 33;
+    let x_bytes = elem(k.x_bf16) * k.batches * k.rows * k.k;
+    let (groups, trips, trip, flight) = if k.use_tc {
+        let ops = Ops {
+            fresh: 1.0,
+            ..Ops::default()
+        };
+        (
+            (k.n / 64) * k.batches * rtiles,
+            k.k as f64 / 64.0,
+            ops,
+            1024.0,
+        )
+    } else {
+        let r = k.rows.min(8);
+        let xl = if k.x_bf16 { 1 } else { 2 };
+        let xb = if k.x_bf16 { 16 } else { 32 };
+        let loads = (1 + xl * r) as f64;
+        let ops = Ops {
+            float: (8 * r) as f64,
+            int: 4.0,
+            loads,
+            width: (8 + xb * r) as f64 / loads,
+            fresh: 1.0,
+            ..Ops::default()
+        };
+        (
+            (k.batches * k.n).div_ceil(WARPS) * rtiles,
+            k.k as f64 / 256.0,
+            ops,
+            512.0,
+        )
+    };
+    Some(Load {
+        threads: groups * THREADS,
+        group: THREADS,
+        trips,
+        trip,
+        reads: vec![w_bytes as f64, x_bytes as f64],
+        written: (elem(k.y_bf16) * k.len) as f64,
+        flight,
+        ..Load::default()
+    })
+}
+
+fn smx8_launches(k: &StackedMx8, step: &Step) -> Vec<Launch> {
+    let ([xb, xr], [ob, or]) = (k.x_stride, k.o_stride);
+    let dims = [k.rows, k.n, k.k, k.block, k.first, k.step, xb, xr, ob, or];
+    let bn = k.batches * k.n;
+    let (across, down) = if k.use_tc {
+        (k.n / 64, k.batches * k.rows.div_ceil(64))
+    } else {
+        (bn.div_ceil(WARPS), k.rows.div_ceil(8))
+    };
+    let mut args = vec![step.read(0), step.read(1), step.out()];
+    args.push(Arg::count(if k.use_tc { k.batches } else { bn }));
+    args.extend(dims.map(Arg::count));
+    vec![Launch {
+        args,
+        shape: Shape::grid((across, down), THREADS),
+    }]
+}
+
+fn is_swap_102(term: &Term) -> bool {
+    if let Term::Op(Op::View(View::Permute(order))) = term {
+        order.as_slice() == [1, 0, 2]
+    } else {
+        false
+    }
+}
+
+fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
+    let want = tree.node(x).form.name();
+    if !is_swap_102(&tree.node(x).term)
+        || tree.root(x)
+        || tree.node(tree.node(x).args[0]).form.name() != want
+    {
+        return (x, [rows * k, k]);
+    }
+    let inner = tree.node(x).args[0];
+    (inner, [k, batches * k])
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let outer = tree.node(at);
+    let (mat_t, node, out_swap) = if is_swap_102(&outer.term) {
+        let inner = outer.args[0];
+        if tree.root(inner) || tree.node(inner).term != Term::Op(Op::Matmul) {
+            return None;
+        }
+        (inner, tree.node(inner), true)
+    } else if outer.term == Term::Op(Op::Matmul) {
+        (at, outer, false)
+    } else {
+        return None;
+    };
+    let (x, mut w) = (node.args[0], node.args[1]);
+    let (&[batches, n, k], &[xb, rows, xk]) =
+        (tree.node(w).shape.as_slice(), tree.node(x).shape.as_slice())
+    else {
+        return None;
+    };
+    if xb != batches || xk != k || rows == 0 || n == 0 || k == 0 || !k.is_multiple_of(32) {
+        return None;
+    }
+    let y_bf16 = form_bf16(outer.form)?;
+    form_bf16(node.form)?;
+    let x_bf16 = form_bf16(tree.node(x).form)?;
+    let mut first_row = 0usize;
+    if let Term::Op(Op::View(View::Slice { axis: 1, start, .. })) = &tree.node(w).term {
+        first_row = start.value(&tree.g.dims, &|d| tree.size(d))? as usize;
+        w = tree.node(w).args[0];
+    }
+    if !matches!(&tree.node(w).term, Term::Op(Op::View(View::Reshape(_)))) {
+        return None;
+    }
+    let leaf = tree.node(w).args[0];
+    let (&[_, block_rows, width], &[_, stored_w]) = (
+        tree.node(w).shape.as_slice(),
+        tree.node(leaf).shape.as_slice(),
+    ) else {
+        return None;
+    };
+    if !tree.leaf(leaf)
+        || tree.node(leaf).form.name() != "mxfp8"
+        || stored_w != width
+        || !width.is_multiple_of(32)
+    {
+        return None;
+    }
+    let target = plan_target(tree, rows);
+    let tune = Smx8Tune::at(&tree.knobs, target);
+    if tune.enabled() == 0 {
+        return None;
+    }
+    let (x, x_stride) = peel_input(tree, x, batches, rows, k);
+    let o_stride = if out_swap {
+        [n, batches * n]
+    } else {
+        [rows * n, n]
+    };
+    let rb = (width / 32) * 33;
+    let use_tc = tune.tc() != 0
+        && rows >= tune.tc_min_rows()
+        && n.is_multiple_of(64)
+        && k.is_multiple_of(64)
+        && tree.compute_at(mat_t) == Compute::Bf16
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let min_blocks = if use_tc {
+        tune.tc_min_blocks().or_else(|| tune.min_blocks())
+    } else {
+        tune.min_blocks()
+    }
+    .map(|v| v as u32);
+    let len = batches * rows * n;
+    let kern = StackedMx8 {
+        len,
+        batches,
+        rows,
+        n,
+        k,
+        block: block_rows * rb,
+        first: first_row * rb,
+        step: rb,
+        x_stride,
+        o_stride,
+        use_tc,
+        min_blocks,
+        x_bf16,
+        y_bf16,
+    };
+    Some(vec![Draft::new(kern, [x, leaf], len)])
+}
+
+cuda_rule!("cuda_stacked_mx8", propose);

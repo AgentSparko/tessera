@@ -2531,6 +2531,8 @@ dependencies = [
  "tessera-graph",
  "tessera-hca",
  "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
  "tessera-registry",
  "tessera-rule-cases",

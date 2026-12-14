@@ -51,5 +51,7 @@ pub(crate) fn resolve_cache(tree: &Tree, id: T) -> Option<KeptCache> {
 }
 
 mod attend;
+mod grouped_mx4;
 mod index;
 mod pool;
+mod stacked_mx8;
