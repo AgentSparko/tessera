@@ -315,6 +315,35 @@ impl<'a> Round<'a, DFlash<'a>> {
         }))
     }
 
+    fn warm_ple(&mut self, finished: Option<&[bool]>) {
+        if !self.core.target.has_ple() {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.active.len() * 4);
+        for (i, item) in self.active.iter().enumerate() {
+            if finished.is_some_and(|f| f[i]) {
+                continue;
+            }
+            let (slot, start, anchor) = (item.seq.slot, item.seq.start, item.seq.anchor);
+            rows.push(Row {
+                slot,
+                position: start as u32,
+                token: anchor,
+            });
+            let room = item.seq.room(self.core.max_ctx);
+            for (k, &token) in item.seq.drafts.iter().take(room).enumerate() {
+                rows.push(Row {
+                    slot,
+                    position: (start + 1 + k) as u32,
+                    token,
+                });
+            }
+        }
+        if !rows.is_empty() {
+            self.core.target.warm_ple(rows);
+        }
+    }
+
     fn run_draft_jobs(
         &mut self,
         jobs: Vec<DFlashJob>,
@@ -323,8 +352,10 @@ impl<'a> Round<'a, DFlash<'a>> {
         finished: Option<&[bool]>,
     ) -> Result<f64, Error> {
         if jobs.is_empty() {
+            self.warm_ple(finished);
             return Ok(0.0);
         }
+        self.warm_ple(finished);
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
         let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
@@ -380,6 +411,7 @@ impl<'a> Round<'a, DFlash<'a>> {
                 (&it.spec, it.d.last_lp.as_deref(), slim),
             );
         }
+        self.warm_ple(finished);
         Ok(draft_ms)
     }
 
