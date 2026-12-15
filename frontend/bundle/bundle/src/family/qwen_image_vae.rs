@@ -39,13 +39,13 @@ pub fn config(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> R
     overrides.read(FILE, Some(&dir.join(FILE)), |k| Config::read(k, grid, seqs))
 }
 
-/// Graph, weights and level sides for a `side` grid.
+/// Graph, weights and level sides for a `[h, w]` grid.
 pub fn decoder(
     dir: &Path,
-    side: u64,
+    grid: [u64; 2],
     overrides: &Overrides,
 ) -> Result<(Graph, Vec<Weight>, Vec<[u64; 2]>)> {
-    let c = config(dir, [side, side], 1, overrides)?;
+    let c = config(dir, grid, 1, overrides)?;
     let graph = program(&c);
     let weights = weights(dir, &c, &graph)?;
     Ok((graph, weights, c.sides()))

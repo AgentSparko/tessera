@@ -1,7 +1,7 @@
 //! Qwen-Image 2.1: a prompt to a picture.
 
 use crate::Error;
-use crate::api::{Image, Refused};
+use crate::api::Image;
 use crate::flow::{Lower, euler, guide, load_with};
 use crate::klein::Paint;
 use crate::pictures::{neighbours, open_bf16_vae};
@@ -41,28 +41,28 @@ impl Text {
     }
 }
 
-/// VAE decoder, neighbour lists, latent count, pixel side.
-struct Pictures(Model, Vec<Tensor>, usize, usize);
+/// VAE decoder, neighbour lists, latent count, output height and width.
+struct Pictures(Model, Vec<Tensor>, usize, [usize; 2]);
 
 impl Pictures {
     fn open(
         dir: &Path,
         settings: &Settings,
-        side: usize,
+        grid: [usize; 2],
         (cfg, lower): (&Overrides, &Lower),
         progress: &Progress,
     ) -> Result<Self, Error> {
-        let (graph, weights, sides) = vae_decoder(dir, side as u64, cfg)?;
+        let (graph, weights, sides) = vae_decoder(dir, grid.map(|n| n as u64), cfg)?;
         let model = open_bf16_vae(graph, weights, lower, settings, progress)?;
-        let list = |&[s, _]: &[u64; 2]| {
-            let s = s as usize;
-            Tensor::u32(vec![s * s, TAPS as usize], neighbours([s, s]))
+        let list = |&[h, w]: &[u64; 2]| {
+            let [h, w] = [h as usize, w as usize];
+            Tensor::u32(vec![h * w, TAPS as usize], neighbours([h, w]))
         };
-        let out = sides.last().map_or(1, |s| s[0] as usize);
+        let out = sides.last().map_or([1, 1], |s| s.map(|n| n as usize));
         Ok(Self(
             model,
             sides.iter().map(list).collect(),
-            side * side,
+            grid[0] * grid[1],
             out,
         ))
     }
@@ -75,8 +75,8 @@ impl Pictures {
         inputs.extend(self.1.iter().cloned());
         let rgba = rgba_bytes(self.0.run(&inputs)?[0].floats()?);
         Ok(Image {
-            width: self.3,
-            height: self.3,
+            width: self.3[1],
+            height: self.3[0],
             rgba,
         })
     }
@@ -88,10 +88,10 @@ struct TextKv([Tensor; 3], Tensor, Tensor);
 fn cache_text(
     model: &mut Model,
     (text, width): (&[f32], usize),
-    side: usize,
+    grid: [usize; 2],
 ) -> Result<TextKv, Error> {
-    let (rows, words) = (side * side, text.len() / width);
-    let axes = ids(words, [side, side]);
+    let (rows, words) = (grid[0] * grid[1], text.len() / width);
+    let axes = ids(words, grid);
     let [t0, t1, t2] = axes
         .each_ref()
         .map(|a| Tensor::u32(vec![1, words], a[..words].to_vec()));
@@ -118,11 +118,11 @@ fn velocity(
     model: &mut Model,
     latents: &[f32],
     kv: &TextKv,
-    side: usize,
+    rows: usize,
     t: f32,
     keep: usize,
 ) -> Result<Vec<f32>, Error> {
-    let img = Tensor::f32(vec![1, side * side, LATENT as usize], latents.to_vec());
+    let img = Tensor::f32(vec![1, rows, LATENT as usize], latents.to_vec());
     let time = Tensor::f32(vec![1, TIME as usize], sinusoids(t));
     let [i0, i1, i2] = &kv.0;
     let inputs = [i0, i1, i2, &kv.1, &kv.2, &img, &time];
@@ -142,7 +142,7 @@ pub struct QwenImage {
     tokenizer: Hf,
     text: Option<Text>,
     flow: Option<Model>,
-    pictures: Option<(usize, Pictures)>,
+    pictures: Option<([usize; 2], Pictures)>,
     offload: bool,
     largest: usize,
     patch: usize,
@@ -220,17 +220,22 @@ impl QwenImage {
         }
         if counting {
             let (d, s, p) = (&qwen.dir, &qwen.settings, (&qwen.config, &qwen.lower));
-            drop(Pictures::open(d, s, largest, p, progress)?);
+            drop(Pictures::open(d, s, [largest, largest], p, progress)?);
         }
         Ok(qwen)
     }
 
-    /// A picture `patch * side` pixels a side, from `noise` latents.
-    pub fn paint(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
-        let rows = side * side;
-        if side == 0 || side > self.largest || noise.len() != rows * LATENT as usize {
-            return Err(format!("{} noise values for {rows} tokens", noise.len()).into());
-        }
+    /// A picture of `grid` (`[height, width]`) latent tokens from `noise`.
+    pub fn paint(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
+        let [h, w] = grid;
+        let max_side = self.largest.saturating_mul(2);
+        let rows = (h > 0 && w > 0 && h <= max_side && w <= max_side)
+            .then(|| h.checked_mul(w))
+            .flatten()
+            .filter(|&r| r <= self.largest.saturating_mul(self.largest));
+        let Some(rows) = rows.filter(|&r| noise.len() == r * LATENT as usize) else {
+            return Err(format!("{} noise values for {h}x{w} tokens", noise.len()).into());
+        };
         let (quiet, guidance) = (Progress::default(), self.pipeline.guidance);
         if self.offload {
             (self.flow, self.pictures) = (None, None);
@@ -251,30 +256,30 @@ impl QwenImage {
             Some(f) => f,
             None => self.flow.insert(self.open_flow(&quiet)?),
         };
-        let pos_kv = cache_text(flow, (&text.0, text.1), side)?;
+        let pos_kv = cache_text(flow, (&text.0, text.1), grid)?;
         let neg_kv = neg
             .as_ref()
-            .map(|(n, w)| cache_text(flow, (n, *w), side))
+            .map(|(n, w)| cache_text(flow, (n, *w), grid))
             .transpose()?;
         flow.clear_static();
         let keep = if neg_kv.is_none() { 5 } else { 0 };
         let mut x = noise.to_vec();
         let field = |x: &[f32], [t, _]: [f32; 2]| {
-            let pos = velocity(flow, x, &pos_kv, side, t, keep)?;
+            let pos = velocity(flow, x, &pos_kv, rows, t, keep)?;
             match &neg_kv {
-                Some(neg) => Ok(guide(&pos, velocity(flow, x, neg, side, t, 0)?, guidance)),
+                Some(neg) => Ok(guide(&pos, velocity(flow, x, neg, rows, t, 0)?, guidance)),
                 None => Ok(pos),
             }
         };
-        euler(&mut x, &mut times, [side, side], None, field)?;
+        euler(&mut x, &mut times, grid, None, field)?;
         if self.offload {
             self.flow = None;
         }
-        if self.pictures.as_ref().is_none_or(|(s, _)| *s != side) {
+        if self.pictures.as_ref().is_none_or(|(g, _)| *g != grid) {
             self.pictures = None;
             let pair = (&self.config, &self.lower);
-            let p = Pictures::open(&self.dir, &self.settings, side, pair, &quiet)?;
-            self.pictures = Some((side, p));
+            let p = Pictures::open(&self.dir, &self.settings, grid, pair, &quiet)?;
+            self.pictures = Some((grid, p));
         }
         let image = self.pictures.as_mut().expect("vae").1.decode(&x)?;
         if self.offload {
@@ -311,16 +316,13 @@ impl Paint for QwenImage {
     // Pictures are a multiple of two tokens.
     const STEP: usize = 2;
     const WIDTH: usize = LATENT as usize;
-    const RECTANGULAR: bool = false;
+    const RECTANGULAR: bool = true;
 
     fn extent(&self) -> [usize; 3] {
         [self.patch, self.largest, 1024]
     }
 
-    fn picture(&mut self, prompt: &str, [h, w]: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
-        if h != w {
-            return Err(Box::new(Refused("`size` must be square".into(), "size")));
-        }
-        self.paint(prompt, h, noise)
+    fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
+        self.paint(prompt, grid, noise)
     }
 }
