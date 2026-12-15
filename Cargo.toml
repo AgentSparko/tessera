@@ -101,6 +101,7 @@ tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
 tessera-cuda-rocm-qsa = { path = "engine/rules/cuda-rocm-qsa" }
 tessera-cuda-rocm-trellis = { path = "engine/rules/cuda-rocm-trellis" }
 tessera-cuda-trellis-a8 = { path = "engine/rules/cuda-trellis-a8" }
+tessera-cuda-trellis-moe = { path = "engine/rules/cuda-trellis-moe" }
 tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }
 tessera-device-linear = { path = "engine/rules/device-linear" }

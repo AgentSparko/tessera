@@ -1,6 +1,7 @@
 //! Tests for non-gated ReLU^2 decode trellis MoE.
 
 use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, DimExpr, Graph, NodeId, Op, Row, Select, Stage, TensorType};

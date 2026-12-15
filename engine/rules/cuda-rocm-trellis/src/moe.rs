@@ -280,7 +280,7 @@ struct PickGroup {
 }
 
 /// Sorts `site`'s picks at `ids` into `bm`-row tiles.
-pub(crate) fn group_draft(tree: &Tree, site: &Coded, ids: T, bm: usize) -> Draft {
+pub fn group_draft(tree: &Tree, site: &Coded, ids: T, bm: usize) -> Draft {
     let min_blocks =
         PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows)).group_min_blocks();
     let group = PickGroup {
@@ -599,7 +599,7 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
     };
     let down = max_tiles(s.rows, s.count, k.bm);
     if k.mix_k > 0 {
-        return crate::moe_decode::down_two_phase(
+        return down_two_phase(
             s.rows / k.mix_k as usize,
             s.n,
             down,
@@ -926,3 +926,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 cuda_rule!("picked_trellis_prefill", propose_prefill);
 cuda_rule!("picked_trellis", propose);
+
+pub fn down_two_phase(
+    out_rows: usize,
+    out_dim: usize,
+    down_grid: usize,
+    dual_ob: bool,
+    zero_args: Vec<Arg>,
+    main_args: Vec<Arg>,
+) -> Vec<Launch> {
+    let n_ob = out_dim / BLOCK;
+    let across = if dual_ob { n_ob.div_ceil(2) } else { n_ob };
+    vec![
+        Launch {
+            args: zero_args,
+            shape: Shape::grid(((out_rows * out_dim / 4).div_ceil(THREADS), 1), THREADS),
+        },
+        Launch {
+            args: main_args,
+            shape: Shape::grid((across, down_grid), THREADS),
+        },
+    ]
+}

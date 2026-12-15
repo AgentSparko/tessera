@@ -88,7 +88,7 @@ pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u3
 }
 
 const MAX_SPLIT_MIN_BLOCKS: u32 = 4;
-pub(crate) fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)> {
+pub fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)> {
     const WIDE: [((u32, u32), &str, usize); 3] = [
         ((12, 5), "TRELLIS_K6", 3072),
         ((10, 5), "TRELLIS_K5", 2560),

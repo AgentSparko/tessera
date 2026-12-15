@@ -182,7 +182,7 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
 }
 
 /// True when any listed knob is user-set at `tgt`.
-pub(crate) fn any_knob_set(tree: &Tree, kernel: &str, names: &[&str], tgt: &Target<'_>) -> bool {
+pub fn any_knob_set(tree: &Tree, kernel: &str, names: &[&str], tgt: &Target<'_>) -> bool {
     names
         .iter()
         .any(|k| tree.knobs.lookup_at(kernel, k, tgt).is_some())

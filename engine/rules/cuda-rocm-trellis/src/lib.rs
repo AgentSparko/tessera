@@ -5,9 +5,6 @@ mod chain;
 mod knobs_test;
 mod mma;
 pub(crate) mod moe;
-mod moe_decode;
-mod moe_decode_plain;
-mod moe_prefill;
 mod moe_split;
 #[cfg(test)]
 mod moe_split_test;
@@ -19,9 +16,10 @@ mod tune;
 
 use tune::PreSkTune;
 
-pub use chain::{MixSite, match_mix};
+pub use chain::{CodedChain, MixSite, match_mix, walk_chain};
 pub use mma::{TrellisMma, TrellisPreMma};
-pub use moe::{coded_compute, parse_trellis, prefill_min_rows};
+pub use moe::{coded_compute, down_two_phase, group_draft, parse_trellis, prefill_min_rows};
+pub use moe_split::wide_k2_def;
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
@@ -34,7 +32,7 @@ pub(crate) use tessera_linear::trellis_form::{
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_trellis_site};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
-pub use tune::{DtrTune, plan_target, pre_sk_splits};
+pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
@@ -289,12 +287,12 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     trellis_drafts(tree, at, &d, epi)
 }
 
-pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {
+pub fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {
     let tile = if mx8 { 272 } else { 512 };
     max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * tile
 }
 
-pub(crate) fn pre_needs(bytes: usize) -> Needs {
+pub fn pre_needs(bytes: usize) -> Needs {
     Needs {
         mxfp8_tile: true,
         ..dtr_needs(bytes)
@@ -350,18 +348,18 @@ pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
     load = cast_bf16_load,
     load_key = tessera_lower::load_key((self.len, self.min_blocks)),
 )]
-pub(crate) struct PtrCastBf16 {
+pub struct PtrCastBf16 {
     pub(crate) len: usize,
     pub(crate) min_blocks: Option<usize>,
 }
 
-pub(crate) fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
+pub fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
     let min_blocks = tune::PickedTune::at(&tree.knobs, plan_target(tree, rows)).cast_min_blocks();
     PtrCastBf16 { len, min_blocks }
 }
 
 /// One launch of `args` over `shape`.
-pub(crate) fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
+pub fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 

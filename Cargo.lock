@@ -2622,6 +2622,7 @@ dependencies = [
  "tessera-cuda-linear",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-a8",
+ "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
  "tessera-graph",
@@ -2681,6 +2682,7 @@ name = "tessera-cuda-rocm-trellis"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-trellis-a8",
+ "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
@@ -2710,6 +2712,25 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-registry",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-cuda-trellis-moe"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-rocm-trellis",
+ "tessera-device",
+ "tessera-device-linear",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
  "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
@@ -3663,6 +3684,7 @@ dependencies = [
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
+ "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
  "tessera-fused",

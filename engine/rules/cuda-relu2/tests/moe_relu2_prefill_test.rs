@@ -18,6 +18,7 @@ use tessera_testkit::{Noise, cosine_f32, graphs::with_bf16_x, x_pair_of};
 
 use form::{Load as Stored, named};
 use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;

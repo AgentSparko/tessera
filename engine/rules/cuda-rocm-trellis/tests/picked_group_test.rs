@@ -1,6 +1,7 @@
 //! Lowering selection and large-bucket parity tests for CUDA `picked_trellis` grouping.
 
 use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;

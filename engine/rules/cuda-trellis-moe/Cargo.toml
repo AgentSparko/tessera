@@ -1,0 +1,24 @@
+[package]
+name = "tessera-cuda-trellis-moe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules"
+
+[dependencies]
+tessera-cuda-rocm-trellis = { workspace = true }
+tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-registry = { workspace = true }
+
+[dev-dependencies]
+tessera-device-linear = { workspace = true }
+tessera-gpukit = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-rule-cases = { workspace = true }
+tessera-run = { workspace = true }
+tessera-testkit = { workspace = true }

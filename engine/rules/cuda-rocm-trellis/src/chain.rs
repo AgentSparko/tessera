@@ -7,25 +7,25 @@ use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, T, Term, Tree};
 
 /// Coded down, gate and up of a gated MoE chain.
-pub(crate) struct CodedChain {
-    pub(crate) down: Coded,
-    pub(crate) down_reads: Vec<T>,
-    pub(crate) dk2: u32,
-    pub(crate) dbook: u32,
-    pub(crate) gate: Coded,
-    pub(crate) gate_reads: Vec<T>,
-    pub(crate) gk2: u32,
-    pub(crate) gbook: u32,
-    pub(crate) up: Coded,
-    pub(crate) up_reads: Vec<T>,
-    pub(crate) uk2: u32,
-    pub(crate) ubook: u32,
+pub struct CodedChain {
+    pub down: Coded,
+    pub down_reads: Vec<T>,
+    pub dk2: u32,
+    pub dbook: u32,
+    pub gate: Coded,
+    pub gate_reads: Vec<T>,
+    pub gk2: u32,
+    pub gbook: u32,
+    pub up: Coded,
+    pub up_reads: Vec<T>,
+    pub uk2: u32,
+    pub ubook: u32,
     /// The compute all three projections share.
-    pub(crate) compute: Compute,
+    pub compute: Compute,
 }
 
 /// Walks the rotated trellis down, gate and up below `down_at`.
-pub(crate) fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
+pub fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
     let (down, down_reads) = Coded::find_capped(tree, down_at, BLOCK)?;
     let (dk2, dbook) = parse_trellis(&down)?;
     if !down.turned || !matches!(down.post, 0 | 1) || down.repeat != 1 {

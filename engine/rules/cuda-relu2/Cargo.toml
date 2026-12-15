@@ -17,6 +17,7 @@ tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
 
 [dev-dependencies]
+tessera-cuda-trellis-moe = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }

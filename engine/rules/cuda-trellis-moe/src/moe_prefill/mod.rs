@@ -7,11 +7,9 @@ use self::wg2::{
     pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick, push_pf_prune};
-use super::moe::group_draft;
-use super::moe_split::wide_k2_def;
 use super::{
-    cast_kernel, dtr_needs, elem, is_q7x, max_tiles, meta_len, mx8_codes, pre_len, pre_needs,
-    sm_arch,
+    cast_kernel, dtr_needs, elem, group_draft, is_q7x, max_tiles, meta_len, mx8_codes, pre_len,
+    pre_needs, sm_arch, wide_k2_def,
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
@@ -532,7 +530,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
         a.extend([k.code.0, k.code.1, flags].iter().map(Arg::value));
         a
     };
-    let mut launches = crate::moe_decode::down_two_phase(
+    let mut launches = crate::down_two_phase(
         k.b.rows / k.k_top,
         k.out_dim,
         max_tiles(k.b.rows, k.b.count, k.b.bm),

@@ -1,7 +1,6 @@
 //! WG2 BM=128 Blackwell MXFP8 MoE prefill helpers.
 
-use super::super::is_k2_form;
-use super::super::moe_split::wide_k2_def;
+use crate::{is_k2_form, wide_k2_def};
 use tessera_device::{Backend, needs};
 use tessera_lower::{Load, Needs};
 

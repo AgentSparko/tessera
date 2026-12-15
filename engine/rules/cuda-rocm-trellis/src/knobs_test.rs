@@ -171,45 +171,29 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
     let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
-    for (chip, sm, md, qa, o, rpe, sw, dks, fsk, gmr, dec) in [
-        ("sm_120", 128, 128, 6, 2, 8, 0, (8, 16), 0, 32, (32, 2, 2)),
-        ("sm_121", 64, 128, 1, 1, 2, 1, (1, 8), 8, 12, (32, 2, 2)),
-        ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0, 32, (8, 0, 4)),
+    for (chip, sm, md, qa, o, dks, gmr) in [
+        ("sm_120", 128, 128, 6, 2, (8, 16), 32),
+        ("sm_121", 64, 128, 1, 1, (1, 8), 12),
+        ("sm_90", 64, 64, 1, 1, (8, 16), 32),
     ] {
         let t = scoped_tree(&g, 512, chip, &[] as &[&str]);
-        let tgt = plan_target(&t, 512);
-        let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, tgt);
-        let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
         let tile = |n| resolve_tile(&t, "trellis_turned", 512, n);
         let sk = |n, k| cuda_pre_ks(&t, "trellis_turned", 512, n, k, 128);
         assert_eq!(
             (tile(128), tile(512), sk(2048, 6144), sk(6144, 4096)),
             (Ok(sm), Ok(md), qa, o)
         );
-        assert_eq!(pf.fuse_f16_max_rpe(), if chip == "sm_120" { 24 } else { 0 });
-        let got = (
-            pf.min_rows_per_expert(),
-            pf.down_swizzle(),
-            dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
-            dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
-            dm.fc1_split_k(),
-            dm.fc1_split_k_wide(),
-            gm(&t),
+        assert_eq!(
+            (
+                dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
+                dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
+                gm(&t),
+            ),
+            (dks.0, dks.1, gmr)
         );
-        let wide = match chip {
-            "sm_120" => 4,
-            "sm_121" => 6,
-            _ => 0,
-        };
-        assert_eq!(got, (rpe, sw, dks.0, dks.1, fsk, wide, gmr));
-        let dec_rows = (dm.max_rows(), dm.max_rows_per_expert(), dm.group_min_rows());
-        assert_eq!(dec_rows, dec, "{chip}");
         if chip == "sm_121" {
             let ks = |m, n, k| dtr_ks(m, n, k, &t, "trellis_turned");
             let s121_got = (
-                pf.bm16_max_rpe(),
-                pf.bm32_max_rpe(),
-                pf.fuse_wide_max_rpe(),
                 ks(8, 6144, 4096),
                 ks(1, 4096, 2048),
                 ks(16, 4096, 512),
@@ -217,23 +201,8 @@ fn scoped_trellis_knobs() {
                 ks(16, 6144, 2048),
                 ks(16, 128, 512),
             );
-            assert_eq!(s121_got, (3, 6, 6, 2, 4, 1, 2, 1, 4));
+            assert_eq!(s121_got, (2, 4, 1, 2, 1, 4));
         }
-    }
-    for (ovr, want) in [
-        (&[] as &[&str], [8, 7, 6]),
-        (&["picked_trellis_decode:fc1_split_k=4"], [4, 4, 4]),
-    ] {
-        let t = scoped_tree(&g, 4, "sm_121", ovr);
-        let (tgt, dm) = (
-            plan_target(&t, 4),
-            super::moe_decode::DecodeMoeTune::at(&t.knobs, plan_target(&t, 4)),
-        );
-        let got = [(6144, 512, 64), (3584, 512, 16), (3584, 512, 128)].map(|(h, f, s)| {
-            let sk = super::moe_decode::eff_split_k(&t, tgt, &dm, (f / 128) * 2 * s);
-            super::moe_decode::pick_split_k(h, f, s, sk)
-        });
-        assert_eq!(got, want);
     }
     let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);
     assert_eq!(gm(&lo), 8);

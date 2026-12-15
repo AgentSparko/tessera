@@ -1,6 +1,7 @@
 //! CUDA selection and parity: `pmul1x`, `pmul1x-f16`, half widths.
 
 use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
