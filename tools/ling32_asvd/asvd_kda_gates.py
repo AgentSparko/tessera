@@ -188,17 +188,49 @@ def compute_gate_jacobian_diag(
     return rms.clamp_min(eps_d)
 
 
-def _scaled_fro_norm(t: torch.Tensor) -> float:
-    """Overflow- and underflow-safe Frobenius norm in float64."""
+def _scaled_norm_parts(t: torch.Tensor) -> Tuple[float, float]:
+    """Return `(scale, unit_norm)` with `||t||_F == scale * unit_norm`."""
     if t.numel() == 0:
-        return 0.0
+        return 0.0, 0.0
     t64 = t.to(dtype=torch.float64)
+    if not torch.isfinite(t64).all():
+        return float("inf"), 1.0
     scale = float(t64.abs().max().item())
     if scale == 0.0:
+        return 0.0, 0.0
+    return scale, float(torch.linalg.vector_norm(t64.reshape(-1) / scale))
+
+
+def _scaled_fro_norm(t: torch.Tensor) -> float:
+    """Overflow- and underflow-safe Frobenius norm in float64."""
+    scale, unit = _scaled_norm_parts(t)
+    if scale == 0.0 or unit == 0.0:
         return 0.0
-    if not math.isfinite(scale):
+    return scale * unit
+
+
+def _scaled_fro_ratio(
+    num_scale: float,
+    num_unit: float,
+    den_scale: float,
+    den_unit: float,
+) -> float:
+    """Compute `(num_scale * num_unit) / (den_scale * den_unit)` in common scaled units."""
+    if not math.isfinite(num_scale) or not math.isfinite(num_unit):
         return float("inf")
-    return scale * float(torch.linalg.vector_norm(t64.reshape(-1) / scale))
+    if den_scale == 0.0 or den_unit == 0.0:
+        return 0.0 if (num_scale == 0.0 or num_unit == 0.0) else float("inf")
+    if num_scale == 0.0 or num_unit == 0.0:
+        return 0.0
+    if not math.isfinite(den_scale) or not math.isfinite(den_unit):
+        return 0.0
+    m_n, e_n = math.frexp(num_scale)
+    m_d, e_d = math.frexp(den_scale)
+    m_u, e_u = math.frexp(num_unit / den_unit)
+    try:
+        return math.ldexp((m_n / m_d) * m_u, (e_n - e_d) + e_u)
+    except OverflowError:
+        return float("inf")
 
 
 def exact_svd_tall(
@@ -342,19 +374,16 @@ def asvd_factorize(
     b_out = b_r.to(dtype=w.dtype)
 
     # Exact float64 theoretical tail lower bound from Eckart-Young-Mirsky.
-    total_norm = _scaled_fro_norm(s)
+    den_scale, den_unit = _scaled_norm_parts(s)
     theoretical_tail_err = _scaled_fro_norm(s[rank:]) if rank < s.numel() else 0.0
 
     # Measure ||D (W - A_out B_out) L||_F directly on the returned factors.
     w_hat = a_out.to(dtype=torch.float64) @ b_out.to(dtype=torch.float64)
     diff = w64 - w_hat
     diff_l = diff if l64 is None else (diff @ l64)
-    weighted_fro_err = _scaled_fro_norm(diff_l * d64.unsqueeze(1))
-    weighted_fro_rel = (
-        weighted_fro_err / total_norm
-        if total_norm > 0.0
-        else (0.0 if weighted_fro_err == 0.0 else float("inf"))
-    )
+    num_scale, num_unit = _scaled_norm_parts(diff_l * d64.unsqueeze(1))
+    weighted_fro_err = 0.0 if (num_scale == 0.0 or num_unit == 0.0) else (num_scale * num_unit)
+    weighted_fro_rel = _scaled_fro_ratio(num_scale, num_unit, den_scale, den_unit)
 
     return AsvdFactors(
         a=a_out,
@@ -409,16 +438,23 @@ def waterfill_ranks(
 
     # Greedy exact marginal energy gain per `step`-rank increment (optimal since
     # singular values are monotonically non-increasing -> concave objective).
-    sq_spectra = [(s.to(dtype=torch.float64) ** 2).tolist() for s in spectra]
+    # Compare log ||slice||_2 so decisions are strictly invariant to rescaling
+    # and never underflow/overflow across extreme or mixed-scale spectra.
+    s64_list = [s.to(dtype=torch.float64) for s in spectra]
     while used + step <= budget:
         best_l = -1
-        best_gain = -1.0
-        for l_idx, sq in enumerate(sq_spectra):
+        best_gain: Optional[float] = None
+        for l_idx, s64 in enumerate(s64_list):
             r = ranks[l_idx]
-            if r + step > max_rank or r + step > len(sq):
+            if r + step > max_rank or r + step > int(s64.numel()):
                 continue
-            gain = sum(sq[r : r + step])
-            if gain > best_gain:
+            sc, unit = _scaled_norm_parts(s64[r : r + step])
+            gain = (
+                float("-inf")
+                if (sc == 0.0 or unit == 0.0)
+                else (math.log(sc) + math.log(unit))
+            )
+            if best_gain is None or gain > best_gain:
                 best_gain = gain
                 best_l = l_idx
         if best_l < 0:
