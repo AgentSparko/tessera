@@ -810,6 +810,14 @@ fn ds41_pmx4_parity() {
     assert!(has(1, "ds41_pmx4_gu") && has(1, "ds41_pmx4_dmix"));
     assert!(has(5, "ds41_pmx4_grp") && has(5, "ds41_pmx4_dmix"));
     assert!(has(64, "ds41_mx4_gu"));
+    let g_real = moe_down_graph(256, [384, 8, 5120, 576], 10.0);
+    let p_real = lower(&g_real, 0, &[(Rows, 1)], &dev).unwrap();
+    assert!(
+        p_real
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "ds41_pmx4_dmix")
+    );
     if picked() != Some(Backend::Cuda) {
         return;
     }

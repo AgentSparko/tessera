@@ -202,6 +202,13 @@ TESSERA_FN void dsi_mx8_reduce_store(
     }
 }
 
+TESSERA_FN u32 dsi_pack4_e2m1(u32 w16, float se) {
+    return mla_pack4_fp8(
+        make_float4(prim::from_e2m1(w16 & 0xFu), prim::from_e2m1((w16 >> 4u) & 0xFu),
+                    prim::from_e2m1((w16 >> 8u) & 0xFu), prim::from_e2m1(w16 >> 12u)),
+        se);
+}
+
 // Blackwell 4-row mma_mx8 scorer for has_cand==0, id==128, ih%16==0.
 TESSERA_FN void dsi_score_mx8(
     const void* q, const void* w, const void* k_buf,
@@ -257,6 +264,7 @@ TESSERA_FN void dsi_score_mx8(
     }
     auto load_k = [&](u32 st, u32 j0) {
         u32 r_lo = tid >> 3u, c = tid & 7u, ds = c >> 1u;
+#pragma unroll 1
         for (u32 rep = 0u; rep < 2u; rep++) {
             u32 kr = r_lo + rep * 16u;
             u32 cc = j0 + kr;
@@ -271,48 +279,57 @@ TESSERA_FN void dsi_score_mx8(
                 }
                 *reinterpret_cast<uint4*>(&sm.k[st][kr][sw]) = v;
                 if ((c & 1u) == 0u) sm.ksc[st][kr][ds] = 0x7Fu;
-            } else {
-                float vals[16];
-                float amax = 0.0f;
+            } else if (k_fmt == 4u) {
+                u32 b_lo = 0u, b_hi = 0u;
+                float sc = 0.0f, amax = 0.0f;
                 if (ok) {
                     u64 prow = dsi_krow(ragged, pt, sm.cur_slot, cc, ratio, ctx_param, pshift);
                     u64 off = prow * u64(kd) + u64(c) * 16ull;
-                    if (k_fmt == 4u) {
-                        const u8* p = static_cast<const u8*>(k_buf) + (off >> 4u) * 9ull;
-                        float sc = prim::from_e4m3(p[0]);
+                    const u8* p = static_cast<const u8*>(k_buf) + (off >> 4u) * 9ull;
+                    sc = prim::from_e4m3(p[0]);
+                    b_lo = u32(p[1]) | (u32(p[2]) << 8u) | (u32(p[3]) << 16u) | (u32(p[4]) << 24u);
+                    b_hi = u32(p[5]) | (u32(p[6]) << 8u) | (u32(p[7]) << 16u) | (u32(p[8]) << 24u);
+                    u32 mx = 0u;
 #pragma unroll
-                        for (u32 i = 0u; i < 8u; i++) {
-                            u32 b = p[1u + i];
-                            float v0 = prim::from_e2m1(b & 0xFu) * sc;
-                            float v1 = prim::from_e2m1(b >> 4u) * sc;
-                            vals[2u * i] = v0;
-                            vals[2u * i + 1u] = v1;
-                            amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
-                        }
-                    } else {
-#pragma unroll
-                        for (u32 g4 = 0u; g4 < 4u; g4++) {
-                            float4 fv = dsi_ld_f4(k_buf, off + g4 * 4u, k_fmt);
-                            vals[g4 * 4u] = fv.x;
-                            vals[g4 * 4u + 1u] = fv.y;
-                            vals[g4 * 4u + 2u] = fv.z;
-                            vals[g4 * 4u + 3u] = fv.w;
-                            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)),
-                                                     fmaxf(fabsf(fv.z), fabsf(fv.w))));
-                        }
+                    for (u32 sh = 0u; sh < 32u; sh += 4u) {
+                        mx = max(mx, (b_lo >> sh) & 7u);
+                        mx = max(mx, (b_hi >> sh) & 7u);
                     }
-                } else {
-#pragma unroll
-                    for (u32 i = 0u; i < 16u; i++) vals[i] = 0.0f;
+                    amax = prim::from_e2m1(mx) * sc;
                 }
                 amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
                 float inv;
                 u32 sb = mma::mx_scale(amax, inv);
+                float se = ok ? (sc * inv) : 0.0f;
                 uint4 pk = make_uint4(
-                    mla_pack4_fp8(make_float4(vals[0], vals[1], vals[2], vals[3]), inv),
-                    mla_pack4_fp8(make_float4(vals[4], vals[5], vals[6], vals[7]), inv),
-                    mla_pack4_fp8(make_float4(vals[8], vals[9], vals[10], vals[11]), inv),
-                    mla_pack4_fp8(make_float4(vals[12], vals[13], vals[14], vals[15]), inv));
+                    dsi_pack4_e2m1(b_lo & 0xFFFFu, se), dsi_pack4_e2m1(b_lo >> 16u, se),
+                    dsi_pack4_e2m1(b_hi & 0xFFFFu, se), dsi_pack4_e2m1(b_hi >> 16u, se));
+                *reinterpret_cast<uint4*>(&sm.k[st][kr][sw]) = pk;
+                if ((c & 1u) == 0u) sm.ksc[st][kr][ds] = u8(sb);
+            } else {
+                float amax = 0.0f;
+                u64 off = 0ull;
+                if (ok) {
+                    u64 prow = dsi_krow(ragged, pt, sm.cur_slot, cc, ratio, ctx_param, pshift);
+                    off = prow * u64(kd) + u64(c) * 16ull;
+#pragma unroll
+                    for (u32 g4 = 0u; g4 < 4u; g4++) {
+                        float4 fv = dsi_ld_f4(k_buf, off + g4 * 4u, k_fmt);
+                        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)),
+                                                 fmaxf(fabsf(fv.z), fabsf(fv.w))));
+                    }
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
+                float inv;
+                u32 sb = mma::mx_scale(amax, inv);
+                uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+                if (ok) {
+                    pk = make_uint4(
+                        mla_pack4_fp8(dsi_ld_f4(k_buf, off, k_fmt), inv),
+                        mla_pack4_fp8(dsi_ld_f4(k_buf, off + 4u, k_fmt), inv),
+                        mla_pack4_fp8(dsi_ld_f4(k_buf, off + 8u, k_fmt), inv),
+                        mla_pack4_fp8(dsi_ld_f4(k_buf, off + 12u, k_fmt), inv));
+                }
                 *reinterpret_cast<uint4*>(&sm.k[st][kr][sw]) = pk;
                 if ((c & 1u) == 0u) sm.ksc[st][kr][ds] = u8(sb);
             }

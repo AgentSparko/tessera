@@ -289,7 +289,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     Some(Load {
         threads: k.n.div_ceil(WARPS) * k.x_rows * THREADS,
         group: THREADS,
-        trips: (k.top_k as f64) * (k.k as f64 / 512.0).max(1.0),
+        trips: (k.top_k as f64) * (k.k as f64 / 1024.0).max(0.5),
         trip: mx4_ops(20.0),
         reads: vec![
             (rows * k.n * w_row) as f64,
