@@ -278,57 +278,7 @@ fn twy_cuda_parity() {
         }
         rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
     }
-    // Seed (16, -5.875) and test 4-row cancellation.
-    let sp = |bx: &mut (T7, T7), i, sh: &[usize], pts: &[(usize, f32)]| {
-        let mut v = vec![0.0f32; sh.iter().product()];
-        for &(k, x) in pts {
-            v[k] = x;
-        }
-        (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
-    };
-    let (mut sd, mut c4, mut u4) = (
-        vdb(2, 0, 610, Some(0.0)),
-        vdb(4, 2, 611, Some(0.0)),
-        vdb(4, 1, 612, Some(0.0)),
-    );
-    sp(&mut sd, 0, &[2, 2, 128], &[(0, 1.0)]);
-    sp(&mut sd, 1, &[2, 2, 128], &[(0, 1.0), (257, 1.0)]);
-    sp(&mut sd, 2, &[2, 4, 128], &[(0, 16.0), (512, -5.875)]);
-    (sd.0[4], sd.1[4]) = pack(&[2, 4], Bf, &[1.0; 8]);
-    sp(&mut c4, 0, &[4, 2, 128], &[(0, 1.0), (1, 1.0)]);
-    sp(&mut c4, 1, &[4, 2, 128], &[]);
-    sp(&mut c4, 2, &[4, 4, 128], &[]);
-    sp(&mut c4, 3, &[4, 4, 128], &[(0, -1.0)]);
-    sp(&mut c4, 4, &[4, 4], &[]);
-    // Four-row nonzero update CQ residual regression: S=(-16,0), k=(1,2^-9).
-    let mut su = vdb(1, 0, 613, Some(0.0));
-    sp(&mut su, 0, &[1, 2, 128], &[(0, 1.0)]);
-    sp(&mut su, 1, &[1, 2, 128], &[(0, 1.0)]);
-    sp(&mut su, 2, &[1, 4, 128], &[(0, -16.0)]);
-    (su.0[4], su.1[4]) = pack(&[1, 4], Bf, &[1.0; 4]);
-    sp(&mut u4, 0, &[4, 2, 128], &[(0, 1.0), (1, 1.0)]);
-    sp(&mut u4, 1, &[4, 2, 128], &[(0, 1.0), (1, 2.0f32.powi(-9))]);
-    sp(&mut u4, 2, &[4, 4, 128], &[]);
-    sp(&mut u4, 4, &[4, 4], &[(0, 1.0)]);
-    // Four-row CQ dot cancellation + 17-row cross-warp U-solve cancellation.
-    let (mut cd, mut u17) = (vdb(4, 0, 614, Some(0.0)), vdb(17, 0, 615, Some(0.0)));
-    let (c4q, c4k) = (
-        [(0, 1.0), (1, 2.0f32.powi(-25)), (8, 1.0)],
-        [(0, 1.0), (1, 1.0), (8, -1.0)],
-    );
-    sp(&mut cd, 0, &[4, 2, 128], &c4q);
-    sp(&mut cd, 1, &[4, 2, 128], &c4k);
-    sp(&mut cd, 2, &[4, 4, 128], &[(0, 67_108_864.0)]);
-    sp(&mut cd, 4, &[4, 4], &[(0, 0.5)]);
-    let uq = [(0, 1.0), (256, 1.0), (4096, 1.0)];
-    let (uv, ur) = (
-        [(0, 1.0), (512, 2.0), (8192, 2.03125)],
-        [(0, 1.0), (4, 1.0), (64, 1.0)],
-    );
-    sp(&mut u17, 0, &[17, 2, 128], &uq);
-    sp(&mut u17, 1, &[17, 2, 128], &uq);
-    sp(&mut u17, 2, &[17, 4, 128], &uv);
-    sp(&mut u17, 4, &[17, 4], &ur);
+    // Sparse vector-decay cancellation and residual regressions.
     let (pkv, bpk) = (
         lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
         vdb(8, 40, 608, None),
@@ -342,18 +292,91 @@ fn twy_cuda_parity() {
     run_kept(&gvr, &[], &mut svd, 0, &take(&bpk.1, &[0, 1, 2, 3, 4])).unwrap();
     rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
     rok(rvd.as_mut(), &gvr, &mut svd, &vdb(4, 45, 609, None), "vcm");
-    rvd.replan(&lo(&gvd, &[(Rows, 2)], &d_bf).unwrap()).unwrap();
-    rok(rvd.as_mut(), &gvr, &mut svd, &sd, "v2_seed");
-    rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
-    rok(rvd.as_mut(), &gvr, &mut svd, &c4, "v4_cancel");
-    rvd.replan(&lo(&gvd, &[(Rows, 1)], &d_bf).unwrap()).unwrap();
-    rok(rvd.as_mut(), &gvr, &mut svd, &su, "v1_cq_seed");
-    rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
-    rok(rvd.as_mut(), &gvr, &mut svd, &u4, "v4_cq_update");
-    rok(rvd.as_mut(), &gvr, &mut svd, &cd, "v4_cq_cancel");
-    rvd.replan(&lo(&gvd, &[(Rows, 17)], &d_bf).unwrap())
-        .unwrap();
-    rok(rvd.as_mut(), &gvr, &mut svd, &u17, "v17_u_cancel");
+    let qs_p: Vec<(usize, usize, f32)> = (0..4)
+        .flat_map(|r| [(0, r * 256, 1.0), (0, r * 256 + 1, 1.0), (4, r * 4, 1.0)])
+        .collect();
+    let mut ks_p: Vec<_> = (0..4).map(|r| (0, r * 256 + 2, 1.0)).collect();
+    ks_p.extend([(1, 0, 1.0), (1, 1, 1.0), (1, 2, 1.0), (4, 0, 0.5)]);
+    let mut u17_p = vec![(2, 0, 1.0), (2, 512, 2.0), (2, 8192, 2.03125)];
+    for r in [0, 1, 16] {
+        u17_p.extend([(0, r * 256, 1.0), (1, r * 256, 1.0), (4, r * 4, 1.0)]);
+    }
+    let cd_p = [
+        (0, 0, 1.0),
+        (0, 1, 2.0f32.powi(-25)),
+        (0, 8, 1.0),
+        (1, 0, 1.0),
+        (1, 1, 1.0),
+        (1, 8, -1.0),
+        (2, 0, 67_108_864.0),
+        (4, 0, 0.5),
+    ];
+    let s3_p = [
+        (1, 0, 1.0),
+        (1, 256, 0.5),
+        (1, 512, 0.5),
+        (2, 0, 4.0),
+        (2, 512, 1024.0),
+        (2, 1024, 262_144.0),
+        (4, 0, 1.0),
+        (4, 4, 2.0),
+        (4, 8, 2.0),
+    ];
+    let s2_p = [
+        (1, 1, 1.0),
+        (1, 257, 0.5),
+        (2, 0, -1024.0),
+        (2, 512, -262_144.0),
+        (4, 0, 1.0),
+        (4, 4, 2.0),
+    ];
+    let sd_p = [
+        (0, 0, 1.0),
+        (1, 0, 1.0),
+        (1, 257, 1.0),
+        (2, 0, 16.0),
+        (2, 512, -5.875),
+        (4, 0, 1.0),
+        (4, 4, 1.0),
+    ];
+    let u4_p = [
+        (0, 0, 1.0),
+        (0, 1, 1.0),
+        (1, 0, 1.0),
+        (1, 1, 2.0f32.powi(-9)),
+        (4, 0, 1.0),
+    ];
+    let su_p = [(0, 0, 1.0), (1, 0, 1.0), (2, 0, -16.0), (4, 0, 1.0)];
+    let c4_p = [(0, 0, 1.0), (0, 1, 1.0), (3, 0, -1.0)];
+    for &(n, off, pts, tag) in &[
+        (2usize, 0u32, &sd_p[..], "v2_seed"),
+        (4, 2, &c4_p[..], "v4_cancel"),
+        (1, 0, &su_p[..], "v1_cq_seed"),
+        (4, 1, &u4_p[..], "v4_cq_update"),
+        (4, 0, &cd_p[..], "v4_cq_cancel"),
+        (3, 0, &s3_p[..], "v3_s0_seed"),
+        (2, 3, &s2_p[..], "v2_s1_seed"),
+        (4, 5, &qs_p[..], "v4_qs_cancel"),
+        (4, 9, &ks_p[..], "v4_ks_cancel"),
+        (17, 0, &u17_p[..], "v17_u_cancel"),
+    ] {
+        let mut bx = vdb(n, off, 610, Some(0.0));
+        let shs: [&[usize]; 5] = [
+            &[n, 2, 128],
+            &[n, 2, 128],
+            &[n, 4, 128],
+            &[n, 4, 128],
+            &[n, 4],
+        ];
+        for (i, sh) in shs.into_iter().enumerate() {
+            let mut v = vec![0.0f32; sh.iter().product()];
+            pts.iter().filter(|p| p.0 == i).for_each(|p| v[p.1] = p.2);
+            (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
+        }
+        rvd.replan(&lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap())
+            .unwrap();
+        rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
+    }
 }
 
 #[test]

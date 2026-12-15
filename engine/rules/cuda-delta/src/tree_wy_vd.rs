@@ -141,8 +141,10 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     // Single read-only projection [H_k, H_q] = [K_tilde, Q_tilde] * S_0.
     let mut rhs = vec![vec![0.0f32; dv]; m];
     let mut h_q = vec![vec![0.0f32; dv]; m];
+    let mut h_qa = vec![vec![0.0f32; dv]; m];
     let mut cancel = false;
-    let can = |v: f32, l1: f32| l1 > 0.0 && v.abs() < 1e-2 * l1;
+    let can =
+        |v: f32, l1: f32| !v.is_finite() || !l1.is_finite() || (l1 > 0.0 && v.abs() < 1e-2 * l1);
     for t in 0..m {
         let (qk_off, v_off, beta) = (t * dk, t * dv, inp.rate[t]);
         for j in 0..dv {
@@ -153,9 +155,10 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
                 (hk, hqv, hka, hqa) = (hk + tk, hqv + tq, hka + tk.abs(), hqa + tq.abs());
             }
             let vv = inp.v[v_off + j];
-            cancel |= can(vv - hk, vv.abs() + hka) || can(hqv, hqa);
+            cancel |=
+                (beta != 0.0 && (can(hk, hka) || can(vv - hk, vv.abs() + hka))) || can(hqv, hqa);
             rhs[t][j] = beta * (vv - hk);
-            h_q[t][j] = hqv;
+            (h_q[t][j], h_qa[t][j]) = (hqv, hqa);
         }
     }
 
@@ -208,7 +211,7 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     for t in 0..m {
         let o_off = t * dv;
         for v_i in 0..dv {
-            let (mut acc, mut l1) = (h_q[t][v_i], h_q[t][v_i].abs());
+            let (mut acc, mut l1) = (h_q[t][v_i], h_qa[t][v_i]);
             for j in 0..=t {
                 if ((anc[t] >> j) & 1) != 0 {
                     let term = mat_cq[t][j] * u_mat[j][v_i];
@@ -557,6 +560,51 @@ pub fn verify_vd_special() {
     assert_eq!(wy17.out, rf17.out);
     assert_eq!(wy17.leaf_state, rf17.leaf_state);
     assert_eq!(wy17.out[16 * dv], 2.03125);
+    // Seeded non-reset q·S and k·S cancellation (both state signs).
+    for sgn in [1.0f32, -1.0] {
+        let mut ss = vec![0.0f32; dk * dv];
+        (ss[0], ss[dv]) = (sgn * 262_657.0, -sgn * 262_656.0);
+        let mut qq = vec![0.0f32; 4 * dk];
+        for r in 0..4 {
+            (qq[r * dk], qq[r * dk + 1]) = (1.0, 1.0);
+        }
+        let inp_qs = TreeWyInput {
+            q: &qq,
+            k: &z4d,
+            v: &z4v,
+            decay: &z4d,
+            rate: &[1.0; 4],
+            parents: &[TREE_ROOT, 0, 1, 2],
+            state0: &ss,
+            scale: 1.0,
+            dk,
+            dv,
+        };
+        let (wyq, rfq) = (eval_vd_tree(&inp_qs, 3), serial_tree_kda(&inp_qs, 3));
+        assert_eq!(wyq.out, rfq.out);
+        assert!((0..4).all(|r| wyq.out[r * dv] == sgn));
+        let (bfq, fvq, l1q) = verify_vd_bf16(&[(1.0, 0.0, ss[0]), (1.0, 0.0, ss[dv])]);
+        assert_eq!((bfq, fvq), (sgn, sgn));
+        assert!(vd_bf16_close(bfq, fvq, l1q));
+        let (mut qk, mut kk) = (vec![0.0f32; 4 * dk], vec![0.0f32; 4 * dk]);
+        for r in 0..4 {
+            qk[r * dk + 2] = 1.0;
+        }
+        (kk[0], kk[1], kk[2]) = (1.0, 1.0, 1.0);
+        let inp_ks = TreeWyInput {
+            q: &qk,
+            k: &kk,
+            rate: &[0.5, 0.0, 0.0, 0.0],
+            ..inp_qs
+        };
+        let (wyk, rfk) = (eval_vd_tree(&inp_ks, 3), serial_tree_kda(&inp_ks, 3));
+        assert_eq!(wyk.out, rfk.out);
+        assert_eq!(wyk.leaf_state, rfk.leaf_state);
+        assert_eq!(
+            (wyk.out[0], wyk.leaf_state[2 * dv]),
+            (-0.5 * sgn, -0.5 * sgn)
+        );
+    }
     for ts in [
         &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
         &[(2.0f32.powi(-40), -80.0, 1e12)],
@@ -625,12 +673,21 @@ pub fn verify_vd_bf16(terms: &[(f32, f32, f32)]) -> (f32, f32, f32) {
         return (seq_out, rf.out[0], cond_l1);
     }
     // Device splits `q*exp(c_cum)` and `s0` into BF16 `hi+lo` pairs.
-    let (mut hi_acc, mut lo_acc) = (0.0f32, 0.0f32);
+    let (mut hi_acc, mut lo_acc, mut pqa) = (0.0f32, 0.0f32, 0.0f32);
     for d in 0..dk {
         let (qt, s0) = (q[d] * decay[d].exp(), state0[d * dv]);
         let ((qh, ql), (sh, sl)) = (bf16_hilo(qt), bf16_hilo(s0));
         hi_acc += qh * sh + qh * sl;
         lo_acc += ql * sh;
+        pqa += (qh * sh).abs();
     }
-    (hi_acc + lo_acc, rf.out[0], cond_l1)
+    let proj = hi_acc + lo_acc;
+    let l1 = pqa.max(proj.abs());
+    if !proj.is_finite() || !l1.is_finite() || (l1 > 0.0 && proj.abs() < 1e-2 * l1) {
+        let seq_out = (0..dk).fold(0.0f32, |acc, d| {
+            acc + (state0[d * dv] * decay[d].exp()) * q[d]
+        });
+        return (seq_out, rf.out[0], cond_l1);
+    }
+    (proj, rf.out[0], cond_l1)
 }

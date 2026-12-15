@@ -263,16 +263,17 @@ template <bool DUAL = true> TESSERA_FN void twy_gemm_kk_qk_k64(float kk[2][4], f
         if constexpr (DUAL) { u32 qa[4]; twy_ldm4(qa, aq_row + a_off); twy_mma(qk[0], qa, kb); twy_mma(qk[1], qa, kb + 2u); }
     }
 }
-template <bool DUAL = true, bool S0_ONLY = false> TESSERA_FN void twy_gemm_kq_s_k64(float pk[4], float pq[4], u32 a_k, u32 a_q, u32 a_s0, u32 a_s1, u32 mb, u32 nb) {
+template <bool DUAL = true, bool S0_ONLY = false, bool ACC_L1 = false> TESSERA_FN void twy_gemm_kq_s_k64(float pk[4], float pq[4], u32 a_k, u32 a_q, u32 a_s0, u32 a_s1, u32 mb, u32 nb, float pka[4] = nullptr, float pqa[4] = nullptr) {
     u32 lane = threadIdx.x & 31u, ar = mb + (lane & 15u), br = nb + (lane & 7u);
     u32 ak_row = a_k + (ar << 8u), aq_row = a_q + (ar << 8u), bs0_row = a_s0 + (br << 8u), bs1_row = a_s1 + (br << 8u);
     u32 a_sw = ar & 7u, b_sw = br & 7u, a_c0 = lane >> 4u, b_c0 = (lane >> 3u) & 1u;
 #pragma unroll 1
     for (u32 step = 0u; step < 8u; step++) {
-        u32 b0[2], b1[2], ka[4], a_off = (((step << 1u) | a_c0) ^ a_sw) << 4u, b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
+        u32 b0[2], b1[2], ka[4], ab0[2], a_off = (((step << 1u) | a_c0) ^ a_sw) << 4u, b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
         twy_ldm2(b0, bs0_row + b_off); if constexpr (!S0_ONLY) twy_ldm2(b1, bs1_row + b_off);
         twy_ldm4(ka, ak_row + a_off); twy_mma(pk, ka, b0); if constexpr (!S0_ONLY) twy_mma(pk, ka, b1);
-        if constexpr (DUAL) { u32 qa[4]; twy_ldm4(qa, aq_row + a_off); twy_mma(pq, qa, b0); if constexpr (!S0_ONLY) twy_mma(pq, qa, b1); }
+        if constexpr (ACC_L1) { ab0[0] = b0[0] & 0x7FFF7FFFu; ab0[1] = b0[1] & 0x7FFF7FFFu; u32 aka[4] = {ka[0] & 0x7FFF7FFFu, ka[1] & 0x7FFF7FFFu, ka[2] & 0x7FFF7FFFu, ka[3] & 0x7FFF7FFFu}; twy_mma(pka, aka, ab0); }
+        if constexpr (DUAL) { u32 qa[4]; twy_ldm4(qa, aq_row + a_off); twy_mma(pq, qa, b0); if constexpr (!S0_ONLY) twy_mma(pq, qa, b1); if constexpr (ACC_L1) { u32 aqa[4] = {qa[0] & 0x7FFF7FFFu, qa[1] & 0x7FFF7FFFu, qa[2] & 0x7FFF7FFFu, qa[3] & 0x7FFF7FFFu}; twy_mma(pqa, aqa, ab0); } }
     }
 }
 template <bool HILO_A> TESSERA_FN void twy_gemm_32x16_tc(float acc[4], u32 a0, u32 a1, u32 b0, u32 b1, u32 wm, u32 wn, u32 lane, u32 k_steps, u32 b_st0 = 0u) {
@@ -470,17 +471,22 @@ template <bool SSD, typename Smem> TESSERA_FN bool twy_scan_decay_rate(Smem& sm,
     return bad;
 }
 
-template <typename Smem> TESSERA_FN void twy_rhs_row(
-    Smem& sm, const void* v, u32 rr, u32 dr, u32 heads, u32 h, u32 width, u32 vb, u32 c0, u32 c1, u32 cnt, u32 v_fmt, float pk0, float pk1) {
-    float br = twy_aux(sm, 1u, rr), eg = twy_aux(sm, 2u, rr), (&rhs)[TWY_CHUNK][16] = twy_rhs(sm);
+TESSERA_FN bool twy_vd_can(float v, float l1) { return !isfinite(v) || !isfinite(l1) || (l1 > 0.0f && fabsf(v) < 1e-2f * l1); }
+template <bool VEC_DECAY = false, typename Smem> TESSERA_FN bool twy_rhs_row(
+    Smem& sm, const void* v, u32 rr, u32 dr, u32 heads, u32 h, u32 width, u32 vb, u32 c0, u32 c1, u32 cnt, u32 v_fmt,
+    float pk0, float pk1, float pa0 = 0.0f, float pa1 = 0.0f) {
+    float br = twy_aux(sm, 1u, rr), eg = twy_aux(sm, 2u, rr), (&rhs)[TWY_CHUNK][16] = twy_rhs(sm); bool can = false;
     if (rr < cnt && vb + c1 < width) {
         u64 v_off = (u64(twy_row(sm, rr)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0);
         float2 vv = ((v_off & 1ull) == 0ull) ? twy_load_pair(v, v_off >> 1u, v_fmt) : make_float2(twy_load_io(v, v_off, v_fmt), twy_load_io(v, v_off + 1ull, v_fmt));
-        rhs[dr][c0] = br * (vv.x - eg * pk0); rhs[dr][c1] = br * (vv.y - eg * pk1);
+        float d0 = vv.x - eg * pk0, d1 = vv.y - eg * pk1; rhs[dr][c0] = br * d0; rhs[dr][c1] = br * d1;
+        if constexpr (VEC_DECAY) if (br != 0.0f) can = twy_vd_can(pk0, pa0) || twy_vd_can(d0, fabsf(vv.x) + fmaxf(fabsf(pk0), pa0)) || twy_vd_can(pk1, pa1) || twy_vd_can(d1, fabsf(vv.y) + fmaxf(fabsf(pk1), pa1));
     } else {
-        rhs[dr][c0] = (rr < cnt && vb + c0 < width) ? br * (twy_load_io(v, (u64(twy_row(sm, rr)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), v_fmt) - eg * pk0) : 0.0f;
-        rhs[dr][c1] = 0.0f;
+        float v0 = (rr < cnt && vb + c0 < width) ? twy_load_io(v, (u64(twy_row(sm, rr)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), v_fmt) : 0.0f, d0 = v0 - eg * pk0;
+        rhs[dr][c0] = (rr < cnt && vb + c0 < width) ? (br * d0) : 0.0f; rhs[dr][c1] = 0.0f;
+        if constexpr (VEC_DECAY) if (rr < cnt && vb + c0 < width && br != 0.0f) can = twy_vd_can(pk0, pa0) || twy_vd_can(d0, fabsf(v0) + fmaxf(fabsf(pk0), pa0));
     }
+    return can;
 }
 template <bool COMMIT, typename Smem> TESSERA_FN void twy_tri_write(
     Smem& sm, u32 r0, u32 r1, u32 c0, u32 c1, u32 cnt, float gr0, float gr1, float br0, float br1,
@@ -518,12 +524,8 @@ TESSERA_FN void twy_vd_kpair(const u32* row_idx, const float c_cum[TWY_CHUNK][TW
 }
 TESSERA_FN bool twy_vd_ok(float x, float hi) { return (x == 0.0f) || (fabsf(x) >= 1e-18f && fabsf(x) <= hi); }
 TESSERA_FN bool twy_vd_sok(float x, float e, float hi) { float xe = x * e; return (x == 0.0f) || (fabsf(x) >= 1e-18f && fabsf(x) <= hi && fabsf(xe) >= 1e-18f && fabsf(xe) <= hi); }
-TESSERA_FN bool twy_vd_can(float v, float l1) { return l1 > 0.0f && fabsf(v) < 1e-2f * l1; }
 TESSERA_FN float twy_vd_dot_l1(const float (&m)[TWY_CHUNK][TWY_CHUNK], const float (&r)[TWY_CHUNK][16], u32 row, u32 rb, u32 col, float init) {
     float l1 = init; for (u32 j = 0u; j <= row; j++) l1 += fabsf(m[row][twy_sw32(row, j)] * r[rb + j][col]); return l1;
-}
-TESSERA_FN bool twy_vd_rhs_can(const float (&rhs)[TWY_CHUNK][16], u32 rr, u32 dr, u32 vb, u32 c0, u32 c1, u32 cnt, u32 width, float br, float p0, float p1) {
-    return (rr < cnt && vb + c0 < width) && (twy_vd_can(rhs[dr][c0], fabsf(br * p0)) || (vb + c1 < width && twy_vd_can(rhs[dr][c1], fabsf(br * p1))));
 }
 template <bool COMMIT, bool TAKE_LO, typename Smem> TESSERA_FN bool twy_vd_pack_kq(
     Smem& sm, const float c_cum[TWY_CHUNK][TWY_DK], const void* q, const void* k,
@@ -544,7 +546,7 @@ template <bool COMMIT, bool TAKE_LO, typename Smem> TESSERA_FN bool twy_vd_pack_
                 if constexpr (!TAKE_LO) if (!twy_vd_sok(qv.x, e0, 64.0f) || !twy_vd_sok(qv.y, e1, 64.0f)) bad = true;
                 twy_pack_hilo(qv.x * e0, qv.y * e1, hi, lo); sm.work_a.buf_q[r][sw] = TAKE_LO ? lo : hi;
             }
-        }
+        } else { u32 sw = twy_sw64(r, cu); sm.buf_k[r][sw] = 0u; if constexpr (!COMMIT) sm.work_a.buf_q[r][sw] = 0u; }
     }
     if constexpr (TAKE_LO) __syncthreads();
     return bad;
@@ -633,7 +635,7 @@ TESSERA_FN void twy_run(
         u32 r0 = (wm << 4u) + g, r1 = r0 + 8u, a_k = twy_smem_addr(&sm.buf_k[0][0]);
         u32 a_s0 = twy_smem_addr(&sm.wb.buf_s[0][0][0]), a_s1 = twy_smem_addr(&sm.wb.buf_s[1][0][0]);
         bool short_c = (cnt <= 16u);
-        float pk[TWY_VH][4] = {{0.0f}}, pq[COMMIT ? 1u : TWY_VH][4] = {{0.0f}};
+        float pk[TWY_VH][4] = {{0.0f}}, pq[COMMIT ? 1u : TWY_VH][4] = {{0.0f}}, pka[TWY_VH][4] = {{0.0f}}, pqa[COMMIT ? 1u : TWY_VH][4] = {{0.0f}};
         if constexpr (VEC_DECAY) {
             bad |= twy_vd_tri<COMMIT>(sm, sm_full.c_cum, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, tid, warp, lane);
             __syncthreads();
@@ -671,16 +673,16 @@ TESSERA_FN void twy_run(
         }
         if constexpr (COMMIT) {
             if (short_c) {
-                if constexpr (VEC_DECAY) { if (wm == 1u) twy_gemm_kq_s_k64<false>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, 0u, wn << 3u); __syncthreads(); }
-                if constexpr (TWY_VH == 2u) { twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 2u, warp, g, t); __syncthreads(); if (wm == 0u) twy_gemm_kq_s_k64<false>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, 0u, wn << 3u); }
+                if constexpr (VEC_DECAY) { if (wm == 1u) twy_gemm_kq_s_k64<false, false, true>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, 0u, wn << 3u, pka[0]); __syncthreads(); }
+                if constexpr (TWY_VH == 2u) { twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 2u, warp, g, t); __syncthreads(); if (wm == 0u) twy_gemm_kq_s_k64<false, false, VEC_DECAY>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, 0u, wn << 3u, pka[0]); }
             } else {
-                twy_gemm_kq_s_k64<false>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, wm << 4u, wn << 3u);
-                if constexpr (TWY_VH == 2u) { __syncthreads(); twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 2u, warp, g, t); __syncthreads(); twy_gemm_kq_s_k64<false>(pk[1], pq[0], a_k, 0u, a_s0, a_s1, wm << 4u, wn << 3u); }
+                twy_gemm_kq_s_k64<false, false, VEC_DECAY>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, wm << 4u, wn << 3u, pka[0]);
+                if constexpr (TWY_VH == 2u) { __syncthreads(); twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 2u, warp, g, t); __syncthreads(); twy_gemm_kq_s_k64<false, false, VEC_DECAY>(pk[1], pq[0], a_k, 0u, a_s0, a_s1, wm << 4u, wn << 3u, pka[1]); }
             }
         } else {
             u32 a_q = twy_smem_addr(&sm.work_a.buf_q[0][0]);
-            twy_gemm_kq_s_k64<true>(pk[0], pq[0], a_k, a_q, a_s0, a_s1, wm << 4u, wn << 3u);
-            if constexpr (TWY_VH == 2u) { __syncthreads(); twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 2u, warp, g, t); __syncthreads(); twy_gemm_kq_s_k64<true>(pk[1], pq[1], a_k, a_q, a_s0, a_s1, wm << 4u, wn << 3u); }
+            twy_gemm_kq_s_k64<true, false, VEC_DECAY>(pk[0], pq[0], a_k, a_q, a_s0, a_s1, wm << 4u, wn << 3u, pka[0], pqa[0]);
+            if constexpr (TWY_VH == 2u) { __syncthreads(); twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 2u, warp, g, t); __syncthreads(); twy_gemm_kq_s_k64<true, false, VEC_DECAY>(pk[1], pq[1], a_k, a_q, a_s0, a_s1, wm << 4u, wn << 3u, pka[1], pqa[1]); }
         }
         if constexpr (VEC_DECAY) {
             __syncthreads();
@@ -718,9 +720,9 @@ TESSERA_FN void twy_run(
         bool need_state = COMMIT || (store != 0u) || (c.cursor < rows), cancel = false;
         if constexpr (COMMIT) {
             if (short_c) {
-                u32 sr0 = g, sr1 = g + 8u; float b0 = twy_aux(sm, 1u, sr0), b1 = twy_aux(sm, 1u, sr1);
-                if (wm == 1u) { twy_rhs_row(sm, v, sr0, sr0, heads, h, width, v_base, c0, c1, cnt, v_fmt, pk[0][0], pk[0][1]); twy_rhs_row(sm, v, sr1, sr1, heads, h, width, v_base, c0, c1, cnt, v_fmt, pk[0][2], pk[0][3]); if constexpr (VEC_DECAY) cancel |= twy_vd_rhs_can(sm.wb.tc.rhs, sr0, sr0, v_base, c0, c1, cnt, width, b0, pk[0][0], pk[0][1]) || twy_vd_rhs_can(sm.wb.tc.rhs, sr1, sr1, v_base, c0, c1, cnt, width, b1, pk[0][2], pk[0][3]); }
-                else if constexpr (TWY_VH == 2u) { twy_rhs_row(sm, v, sr0, 16u + sr0, heads, h, width, v_base + 16u, c0, c1, cnt, v_fmt, pk[0][0], pk[0][1]); twy_rhs_row(sm, v, sr1, 16u + sr1, heads, h, width, v_base + 16u, c0, c1, cnt, v_fmt, pk[0][2], pk[0][3]); if constexpr (VEC_DECAY) cancel |= twy_vd_rhs_can(sm.wb.tc.rhs, sr0, 16u + sr0, v_base + 16u, c0, c1, cnt, width, b0, pk[0][0], pk[0][1]) || twy_vd_rhs_can(sm.wb.tc.rhs, sr1, 16u + sr1, v_base + 16u, c0, c1, cnt, width, b1, pk[0][2], pk[0][3]); }
+                u32 sr0 = g, sr1 = g + 8u;
+                if (wm == 1u) { cancel |= twy_rhs_row<VEC_DECAY>(sm, v, sr0, sr0, heads, h, width, v_base, c0, c1, cnt, v_fmt, pk[0][0], pk[0][1], pka[0][0], pka[0][1]); cancel |= twy_rhs_row<VEC_DECAY>(sm, v, sr1, sr1, heads, h, width, v_base, c0, c1, cnt, v_fmt, pk[0][2], pk[0][3], pka[0][2], pka[0][3]); }
+                else if constexpr (TWY_VH == 2u) { cancel |= twy_rhs_row<VEC_DECAY>(sm, v, sr0, 16u + sr0, heads, h, width, v_base + 16u, c0, c1, cnt, v_fmt, pk[0][0], pk[0][1], pka[0][0], pka[0][1]); cancel |= twy_rhs_row<VEC_DECAY>(sm, v, sr1, 16u + sr1, heads, h, width, v_base + 16u, c0, c1, cnt, v_fmt, pk[0][2], pk[0][3], pka[0][2], pka[0][3]); }
                 __syncthreads();
                 for (u32 it = 0u; it < TWY_VH; it++) {
                     u32 lin = tid + (it << 7u), j = (TWY_VH == 2u) ? (lin >> 4u) : (lin >> 3u), ap = (TWY_VH == 2u) ? (lin & 15u) : (lin & 7u), a0 = ap << 1u, a1 = a0 + 1u, hi, lo, sw = twy_sw16(j, ap);
@@ -744,15 +746,14 @@ TESSERA_FN void twy_run(
             }
         }
         if (!COMMIT || !short_c) {
-            float eg0 = twy_aux(sm, 2u, r0), eg1 = twy_aux(sm, 2u, r1), br0 = twy_aux(sm, 1u, r0), br1 = twy_aux(sm, 1u, r1);
+            float eg0 = twy_aux(sm, 2u, r0), eg1 = twy_aux(sm, 2u, r1);
 #pragma unroll
             for (u32 vh = 0u; vh < TWY_VH; vh++) {
                 u32 vb = v_base + (vh << 4u);
                 if (vh > 0u) __syncthreads();
                 if constexpr (!COMMIT) { pq[vh][0] *= eg0; pq[vh][1] *= eg0; pq[vh][2] *= eg1; pq[vh][3] *= eg1; }
-                twy_rhs_row(sm, v, r0, r0, heads, h, width, vb, c0, c1, cnt, v_fmt, pk[vh][0], pk[vh][1]);
-                twy_rhs_row(sm, v, r1, r1, heads, h, width, vb, c0, c1, cnt, v_fmt, pk[vh][2], pk[vh][3]);
-                if constexpr (VEC_DECAY) cancel |= twy_vd_rhs_can(twy_rhs(sm), r0, r0, vb, c0, c1, cnt, width, br0, pk[vh][0], pk[vh][1]) || twy_vd_rhs_can(twy_rhs(sm), r1, r1, vb, c0, c1, cnt, width, br1, pk[vh][2], pk[vh][3]);
+                cancel |= twy_rhs_row<VEC_DECAY>(sm, v, r0, r0, heads, h, width, vb, c0, c1, cnt, v_fmt, pk[vh][0], pk[vh][1], pka[vh][0], pka[vh][1]);
+                cancel |= twy_rhs_row<VEC_DECAY>(sm, v, r1, r1, heads, h, width, vb, c0, c1, cnt, v_fmt, pk[vh][2], pk[vh][3], pka[vh][2], pka[vh][3]);
                 __syncthreads();
                 for (u32 it = 0u; it < 2u; it++) {
                     u32 lin = tid + (it << 7u), j = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo, sw = twy_sw16(j, ap);
@@ -776,7 +777,11 @@ TESSERA_FN void twy_run(
                     __syncthreads();
                     float b0 = pq[vh][0], b1 = pq[vh][1], b2 = pq[vh][2], b3 = pq[vh][3];
                     twy_gemm_32x16_tc<VEC_DECAY>(pq[vh], twy_smem_addr(&sm.wb.tc.cq_bf[0][0]), twy_smem_addr(&sm.wb.tc.cq_lo[0][0]), twy_smem_addr(&sm.work_a.solve.u_hilo[0][vh << 4u][0]), twy_smem_addr(&sm.work_a.solve.u_hilo[1][vh << 4u][0]), wm, wn, lane, (wm == 0u) ? 1u : ks);
-                    if constexpr (VEC_DECAY) { if (r0 < cnt && vb + c0 < width) { cancel |= twy_vd_can(pq[vh][0], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r0, 0u, c0, fabsf(b0))); if (vb + c1 < width) cancel |= twy_vd_can(pq[vh][1], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r0, 0u, c1, fabsf(b1))); } if (r1 < cnt && vb + c0 < width) { cancel |= twy_vd_can(pq[vh][2], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r1, 0u, c0, fabsf(b2))); if (vb + c1 < width) cancel |= twy_vd_can(pq[vh][3], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r1, 0u, c1, fabsf(b3))); } }
+                    if constexpr (VEC_DECAY) {
+                        float a0 = fmaxf(fabsf(b0), pqa[vh][0]), a1 = fmaxf(fabsf(b1), pqa[vh][1]), a2 = fmaxf(fabsf(b2), pqa[vh][2]), a3 = fmaxf(fabsf(b3), pqa[vh][3]);
+                        if (r0 < cnt && vb + c0 < width) { cancel |= twy_vd_can(b0, a0) || twy_vd_can(pq[vh][0], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r0, 0u, c0, a0)); if (vb + c1 < width) cancel |= twy_vd_can(b1, a1) || twy_vd_can(pq[vh][1], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r0, 0u, c1, a1)); }
+                        if (r1 < cnt && vb + c0 < width) { cancel |= twy_vd_can(b2, a2) || twy_vd_can(pq[vh][2], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r1, 0u, c0, a2)); if (vb + c1 < width) cancel |= twy_vd_can(b3, a3) || twy_vd_can(pq[vh][3], twy_vd_dot_l1(sm.work_lcq.tri.CQ, twy_rhs(sm), r1, 0u, c1, a3)); }
+                    }
                 }
             }
             if constexpr (VEC_DECAY) if (__syncthreads_or(cancel ? 1 : 0) != 0) goto seq_replay;
