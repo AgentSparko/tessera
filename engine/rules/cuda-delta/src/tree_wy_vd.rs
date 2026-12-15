@@ -663,6 +663,53 @@ pub fn verify_vd_special() {
         assert!(s_l1 > 0.0 && s_fast.abs() < 1e-2 * s_l1);
         assert_eq!(so[0] + (sgn - so[0]), sgn);
     }
+    // Long wide commit: zero first half, second-half read.
+    let dv_w = 128usize;
+    let (mut kw, mut vw, mut bw) = (vec![0.0; 17 * dk], vec![0.0; 17 * dv_w], vec![0.0; 17]);
+    (kw[0], kw[dk], kw[dk + 1], bw[0], bw[1]) = (1.0, 1.0, 1.0, 1.0, 1.0);
+    (vw[16], vw[dv_w + 16]) = (262_656.0, 262_657.0);
+    let (zwq, zws) = (vec![0.0; 17 * dk], vec![0.0; dk * dv_w]);
+    let inp_wc = TreeWyInput {
+        q: &zwq,
+        k: &kw,
+        v: &vw,
+        decay: &zwq,
+        rate: &bw,
+        parents: &p17,
+        state0: &zws,
+        scale: 1.0,
+        dk,
+        dv: dv_w,
+    };
+    let (wyw, rfw) = (eval_vd_tree(&inp_wc, 16), serial_tree_kda(&inp_wc, 16));
+    assert_eq!((wyw.out, wyw.leaf_state[dv_w + 16]), (rfw.out, 1.0));
+    assert_eq!(wyw.leaf_state, rfw.leaf_state);
+    let mut qw = vec![0.0f32; dk];
+    qw[1] = 1.0;
+    let inp_wrd = TreeWyInput {
+        q: &qw,
+        k: &zwq[..dk],
+        v: &zws[..dv_w],
+        decay: &zwq[..dk],
+        rate: &[0.0],
+        parents: &[TREE_ROOT],
+        state0: &wyw.leaf_state,
+        scale: 1.0,
+        dk,
+        dv: dv_w,
+    };
+    let rdw = eval_vd_tree(&inp_wrd, 0);
+    assert_eq!(rdw.out[16], 1.0);
+    assert!(
+        rdw.out
+            .iter()
+            .enumerate()
+            .all(|(c, &x)| x == f32::from(c == 16))
+    );
+    let ((r0h, r0l), (r1h, r1l)) = (bf16_hilo(vw[16]), bf16_hilo(vw[dv_w + 16]));
+    let (u1_fast, l1_live) = (-(r0h + r0l) + (r1h + r1l), vw[16] + vw[dv_w + 16]);
+    assert_eq!((u1_fast, l1_live), (0.0, 525_313.0));
+    assert!(u1_fast.abs() < 1e-2 * l1_live && (vw[dv_w + 16] - vw[16]) == 1.0);
     for ts in [
         &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
         &[(2.0f32.powi(-40), -80.0, 1e12)],

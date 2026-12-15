@@ -94,15 +94,19 @@ fn twy_cuda_parity() {
     assert!(hit(&dg(2, [4, 2, 128, 24], Fh, Bf), 16, &d16, TWY));
     assert!(hit(&dg(1, [32, 16, 128, 128], Bf, F32), 16, &d_mx, TWY));
     let no_d = |a, kb, c| !hit(&q4, 16, &dev(a, kb, c, p_bf.clone()), TWY);
-    assert!(
-        no_d("sm_121", 48, Exact)
-            && no_d("sm_75", 48, Cbf)
-            && !no_d("sm_121", 32, Cbf)
-            && no_d("sm_121", 31, Cbf)
-    );
-    let mut gvd = dg(2, [4, 2, 128, 128], Bf, Bf);
-    gvd.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
-    gvd.nodes[3].ty.shape.0.push(HeadDim.into());
+    assert!(no_d("sm_121", 48, Exact) && no_d("sm_75", 48, Cbf));
+    assert!(!no_d("sm_121", 32, Cbf) && no_d("sm_121", 31, Cbf));
+    let vd_g = |mut g: Graph, sc: Option<f32>| {
+        g.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
+        g.nodes[3].ty.shape.0.push(HeadDim.into());
+        for n in &mut g.nodes {
+            if let (Some(s), Op::Delta(d)) = (sc, &mut n.op) {
+                d.scale = s;
+            }
+        }
+        g
+    };
+    let gvd = vd_g(dg(2, [4, 2, 128, 128], Bf, Bf), None);
     let mut gvt = gvd.clone();
     gvt.entries[0].inputs.push(gvd.entries[0].inputs[6].clone());
     let (mut pn, pid) = (gvd.nodes[6].clone(), NodeId(gvt.nodes.len() as u32));
@@ -143,12 +147,25 @@ fn twy_cuda_parity() {
     let txt = |d| step_text(&lo(&q4, &[(Rows, 16)], d).unwrap().steps[0]);
     assert!(txt(&s1).contains("TWY_GROUPS 3\n"));
     assert!(txt(&td(&s1, "delta_tree_wy:twy_groups=1")).contains("TWY_GROUPS 1\n"));
+    let gvwr = vd_g(ragged_delta(1, [1, 1, 128, 128], 128), Some(1.0));
+    let (gvw, d_fb0) = (retyped(gvwr.clone(), F32, Bf), d1(pin(F32_FORM, BF16_FORM)));
+    let wkn = [
+        (1, "delta_tree_wy:twy_wide=1"),
+        (0, "delta_tree_wy:twy_wide=0"),
+    ];
+    for (w, kn) in wkn {
+        let p = lo(&gvw, &[(Rows, 17), (PEEK, 1)], &td(&d_fb0, kn)).unwrap();
+        let cm = p.commit().start;
+        assert!(step_entry(&p.steps[0]) == TWY_VD && step_entry(&p.steps[cm]) == TWY_VD_CM);
+        assert!(step_text(&p.steps[cm]).contains(&format!("TWY_WIDE {w}\n")));
+    }
     let Some(set) = gpu_runs(Backend::Cuda) else {
         return;
     };
     let base = tuned(&Device::guess(&set).with_compute(Cbf), &all);
     let (d_bf, d_f16) = (base.clone().pinned(p_bf), base.clone().pinned(pf16));
-    let d_mx = base.pinned(pin(BF16_FORM, F32_FORM));
+    let d_mx = base.clone().pinned(pin(BF16_FORM, F32_FORM));
+    let d_fb = base.pinned(pin(F32_FORM, BF16_FORM));
     let (g_bf, g_ref) = (dg(4, d4, Bf, Bf), ragged_delta(4, d4, 128));
     let lp = |n: usize| lo(&g_bf, &[(Rows, n as u64)], &d_bf).unwrap();
     let (mut st, mut run) = (Store::default(), open(lp(16), &set).unwrap());
@@ -228,36 +245,28 @@ fn twy_cuda_parity() {
         rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
     }
     // Vector-decay WY device parity across cutoff, commit, special decays.
-    let mut gvr = ragged_delta(2, d4, 128);
-    gvr.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
-    gvr.nodes[3].ty.shape.0.push(HeadDim.into());
+    let gvr = vd_g(ragged_delta(2, d4, 128), None);
+    let lv = |n| lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap();
     let vdb = |n: usize, off: u32, sd: i64, f: Option<f32>| {
-        let (mut xy, mut r) = (
-            batch(dm, &vec![0; n], &seq(n, off), Bf, sd),
-            Noise(sd as u64 + 77),
-        );
-        let gv: Vec<_> = (0..n * 512)
-            .map(|_| f.unwrap_or(-0.02 - 2.0 * r.draw().abs()))
-            .collect();
-        (xy.0[3], xy.1[3]) = pack(&[n, 4, 128], Bf, &gv);
+        let mut xy = batch(dm, &vec![0; n], &seq(n, off), Bf, sd);
+        let mut r = Noise(sd as u64 + 77);
+        let g = (0..n * 512).map(|_| f.unwrap_or(-0.02 - 2.0 * r.draw().abs()));
+        (xy.0[3], xy.1[3]) = pack(&[n, 4, 128], Bf, &g.collect::<Vec<_>>());
         xy
     };
-    let (mut svd, mut rvd) = (
-        Store::default(),
-        open(lo(&gvd, &[(Rows, 16)], &d_bf).unwrap(), &set).unwrap(),
-    );
-    let vcases = [
+    let (mut svd, mut rvd) = (Store::default(), open(lv(16), &set).unwrap());
+    let ni = Some(f32::NEG_INFINITY);
+    for (n, off, sd, f, tag) in [
         (3, 0, 601, None, "v3"),
         (4, 3, 602, None, "v4"),
         (4, 7, 603, Some(0.0), "v4_store_z"),
         (16, 11, 604, None, "v16"),
-        (3, 27, 605, Some(f32::NEG_INFINITY), "vi3"),
-        (4, 30, 606, Some(f32::NEG_INFINITY), "vi4"),
+        (3, 27, 605, ni, "vi3"),
+        (4, 30, 606, ni, "vi4"),
         (4, 34, 607, Some(-120.0), "vh4"),
         (4, 38, 608, Some(0.05), "vp4"),
-    ];
-    for (n, off, sd, f, tag) in vcases {
-        let p = lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap();
+    ] {
+        let p = lv(n);
         assert_eq!(step_entry(&p.steps[0]), TWY_VD);
         rvd.replan(&p).unwrap();
         let mut bx = vdb(n, off, sd, f);
@@ -268,34 +277,33 @@ fn twy_cuda_parity() {
         rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
     }
     // Sparse vector-decay cancellation and residual regressions.
-    let lv = |n| lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap();
     let pkv = lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap();
     assert_eq!(step_entry(&pkv.steps[pkv.commit().start]), TWY_VD_CM);
+    let do_cm = |r: &mut dyn Run, x: &T7, k: u32| {
+        r.feed(&x.each_ref().map(Tensor::view)).unwrap();
+        r.submit(r.plan().forward()).unwrap();
+        r.bind(COMMIT, k);
+        r.submit(r.plan().commit()).unwrap();
+    };
     let cm_vd = |rvd: &mut dyn Run, svd: &mut Store, bx: &(T7, T7), k: usize| {
         rvd.replan(&pkv).unwrap();
-        rvd.feed(&bx.0.each_ref().map(Tensor::view)).unwrap();
-        rvd.submit(rvd.plan().forward()).unwrap();
-        rvd.bind(COMMIT, k as u32);
-        rvd.submit(pkv.commit()).unwrap();
-        let rs: Vec<_> = (0..k).collect();
-        run_kept(&gvr, &[], svd, 0, &take(&bx.1, &rs)).unwrap();
+        do_cm(rvd, &bx.0, k as u32);
+        run_kept(&gvr, &[], svd, 0, &take(&bx.1, &(0..k).collect::<Vec<_>>())).unwrap();
     };
     cm_vd(rvd.as_mut(), &mut svd, &vdb(8, 40, 608, None), 5);
     rvd.replan(&lv(4)).unwrap();
     rok(rvd.as_mut(), &gvr, &mut svd, &vdb(4, 45, 609, None), "vcm");
     let mk_vd = |n: usize, off: u32, pts: &[(usize, usize, f32)]| {
         let mut bx = vdb(n, off, 610, Some(0.0));
-        let shs: [&[usize]; 5] = [
-            &[n, 2, 128],
-            &[n, 2, 128],
-            &[n, 4, 128],
-            &[n, 4, 128],
-            &[n, 4],
-        ];
-        for (i, sh) in shs.into_iter().enumerate() {
+        for i in 0..5 {
+            let sh = if i == 4 {
+                vec![n, 4]
+            } else {
+                vec![n, if i < 2 { 2 } else { 4 }, 128]
+            };
             let mut v = vec![0.0f32; sh.iter().product()];
             pts.iter().filter(|p| p.0 == i).for_each(|p| v[p.1] = p.2);
-            (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
+            (bx.0[i], bx.1[i]) = pack(&sh, Bf, &v);
         }
         bx
     };
@@ -313,21 +321,12 @@ fn twy_cuda_parity() {
     for r in [0, 1, 16] {
         u17_p.extend([(0, r * 256, 1.0), (1, r * 256, 1.0), (4, r * 4, 1.0)]);
     }
-    let mut cd_p = vec![
-        (0, 0, 1.0),
-        (0, 1, 2.0f32.powi(-25)),
-        (0, 8, 1.0),
-        (4, 0, 0.5),
-    ];
+    let e25 = 2.0f32.powi(-25);
+    let mut cd_p = vec![(0, 0, 1.0), (0, 1, e25), (0, 8, 1.0), (4, 0, 0.5)];
     cd_p.extend([(1, 0, 1.0), (1, 1, 1.0), (1, 8, -1.0), (2, 0, 67_108_864.0)]);
     let mut s3_p = vec![(1, 0, 1.0), (1, 256, 0.5), (1, 512, 0.5), (4, 0, 1.0)];
-    s3_p.extend([
-        (2, 0, 4.0),
-        (2, 512, 1024.0),
-        (2, 1024, 262_144.0),
-        (4, 4, 2.0),
-        (4, 8, 2.0),
-    ]);
+    s3_p.extend([(2, 0, 4.0), (2, 512, 1024.0), (2, 1024, 262_144.0)]);
+    s3_p.extend([(4, 4, 2.0), (4, 8, 2.0)]);
     let s2_p = s2_pts(1, -1.0);
     let mut sd_p = vec![(0, 0, 1.0), (1, 0, 1.0), (1, 257, 1.0), (4, 0, 1.0)];
     sd_p.extend([(2, 0, 16.0), (2, 512, -5.875), (4, 4, 1.0)]);
@@ -354,14 +353,11 @@ fn twy_cuda_parity() {
     let (p1, p2, p4, p33, rd) = (lv(1), lv(2), lv(4), lv(33), mk_vd(1, 6, &[(0, 0, 1.0)]));
     for (si, sgn) in [1.0f32, -1.0].into_iter().enumerate() {
         let sd = mk_vd(2, 0, &s2_pts(0, sgn));
+        let p_up = [(1, 0, 1.0), (2, 0, sgn), (4, 0, 1.0)];
         for cm in [false, true] {
             rvd.replan(&p2).unwrap();
             rok(rvd.as_mut(), &gvr, &mut svd, &sd, "vos_sd");
-            let up = mk_vd(
-                if cm { 8 } else { 4 },
-                2,
-                &[(1, 0, 1.0), (2, 0, sgn), (4, 0, 1.0)],
-            );
+            let up = mk_vd(if cm { 8 } else { 4 }, 2, &p_up);
             if cm {
                 cm_vd(rvd.as_mut(), &mut svd, &up, 4);
             } else {
@@ -373,28 +369,48 @@ fn twy_cuda_parity() {
         }
         rvd.replan(&p2).unwrap();
         rok(rvd.as_mut(), &gvr, &mut svd, &sd, "vos_sd33");
-        let u33 = mk_vd(
-            33,
-            2,
-            &[(1, 0, 1.0), (2, 0, sgn), (4, 0, 1.0), (0, 8192, 1.0)],
-        );
+        let u33 = mk_vd(33, 2, &[p_up[0], p_up[1], p_up[2], (0, 8192, 1.0)]);
         rvd.replan(&p33).unwrap();
         rok(rvd.as_mut(), &gvr, &mut svd, &u33, &format!("vos33_{si}"));
+    }
+    // Long wide commit (zero first half, second-half read) + narrow control.
+    let mk_w = |n: usize, off: u32, pts: &[(usize, usize, f32)]| -> T7 {
+        let mut t = std::array::from_fn(|i| {
+            let sh = if i < 4 { vec![n, 1, 128] } else { vec![n, 1] };
+            let mut v = vec![0.0f32; sh.iter().product()];
+            pts.iter().filter(|p| p.0 == i).for_each(|p| v[p.1] = p.2);
+            Tensor::f32(sh, v)
+        });
+        t[5] = Tensor::u32(vec![n], vec![0; n]);
+        t[6] = Tensor::u32(vec![n], seq(n, off));
+        t
+    };
+    let mut wp = vec![(1, 0, 1.0), (1, 128, 1.0), (1, 129, 1.0), (4, 0, 1.0)];
+    wp.extend([(2, 16, 262_656.0), (2, 144, 262_657.0), (4, 1, 1.0)]);
+    let (w17, wrd) = (mk_w(17, 1, &wp), mk_w(1, 18, &[(0, 1, 1.0)]));
+    for (w, kn) in wkn {
+        let dw = td(&d_fb, kn);
+        let p17 = lo(&gvw, &[(Rows, 17), (PEEK, 1)], &dw).unwrap();
+        assert_eq!(step_entry(&p17.steps[p17.commit().start]), TWY_VD_CM);
+        let (mut sw, mut rw) = (Store::default(), open(p17, &set).unwrap());
+        do_cm(rw.as_mut(), &w17, 17);
+        run_kept(&gvwr, &[], &mut sw, 0, &w17).unwrap();
+        rw.replan(&lo(&gvw, &[(Rows, 1)], &dw).unwrap()).unwrap();
+        let out = to_f32(&rw.run(&wrd.each_ref().map(Tensor::view)).unwrap()[0]);
+        let rf = run_kept(&gvwr, &[], &mut sw, 0, &wrd).unwrap();
+        ok(&out, rf[0].floats().unwrap(), ["vwc_0", "vwc_1"][w]);
+        assert_eq!(out[16], 1.0);
     }
 }
 
 #[test]
 fn twy_vd_tree_verify() {
-    let r = TREE_ROOT;
-    let c8: Vec<u32> = (0..8).map(|i| if i == 0 { r } else { i - 1 }).collect();
-    let s12: Vec<u32> = (0..12).map(|i| if i == 0 { r } else { 0 }).collect();
-    let t16 = vec![r, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
-    let f24: Vec<u32> = (0..24)
-        .map(|i| if i % 6 == 0 { r } else { i - 1 })
-        .collect();
-    let t32: Vec<u32> = (0..32u32)
-        .map(|i| if i == 0 { r } else { (i - 1) / 2 })
-        .collect();
+    let mk = |n, f: fn(u32) -> u32| (0..n).map(f).collect::<Vec<_>>();
+    let c8 = mk(8, |i| if i == 0 { TREE_ROOT } else { i - 1 });
+    let s12 = mk(12, |i| if i == 0 { TREE_ROOT } else { 0 });
+    let t16 = vec![TREE_ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
+    let f24 = mk(24, |i| if i % 6 == 0 { TREE_ROOT } else { i - 1 });
+    let t32 = mk(32, |i| if i == 0 { TREE_ROOT } else { (i - 1) / 2 });
     for &(pa, leaf) in &[(&c8[..], 7), (&s12, 11), (&t16, 13), (&f24, 23), (&t32, 31)] {
         for (lo, sd) in [(-5.0f32, 100u64), (-40.0, 200)] {
             let (ma, mn) = verify_vd_tree(pa, leaf, lo, sd + pa.len() as u64);

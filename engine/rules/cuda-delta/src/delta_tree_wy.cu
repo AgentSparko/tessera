@@ -72,7 +72,7 @@ struct alignas(16) SsdSmem {
 static_assert(sizeof(SsdSmem) == 29360u, "SsdSmem size");
 // Compact 32-row WY commit workspace (21,168 B).
 struct alignas(16) TwyCommitSmem {
-    u32 row_idx[TWY_CHUNK], meta[12]; float aux[4][TWY_CHUNK]; u32 buf_k[TWY_CHUNK][TWY_STRIDE_K];
+    u32 row_idx[TWY_CHUNK], meta[12]; float aux[4][TWY_CHUNK]; union { u32 buf_k[TWY_CHUNK][TWY_STRIDE_K]; u32 vd_u_hilo[2][32][TWY_STRIDE_U]; };
     union {
         u32 buf_s[2][16][TWY_STRIDE_K];
         struct { u32 l_hi[TWY_CHUNK][TWY_STRIDE_U], l_lo[TWY_CHUNK][TWY_STRIDE_U], rhs_hilo[2][16][TWY_STRIDE_U]; float rhs[TWY_CHUNK][16]; } tc;
@@ -116,7 +116,9 @@ TESSERA_FN auto twy_mat_l(TwyCommitSmem& sm) -> float (&)[TWY_CHUNK][TWY_CHUNK] 
 TESSERA_FN auto twy_rhs(TwySmem& sm) -> float (&)[TWY_CHUNK][16] { return sm.work_a.solve.rhs; }
 TESSERA_FN auto twy_rhs(TwyCommitSmem& sm) -> float (&)[TWY_CHUNK][16] { return sm.wb.tc.rhs; }
 TESSERA_FN auto twy_u_hilo(TwySmem& sm) -> u32 (&)[2][32][TWY_STRIDE_U] { return sm.work_a.solve.u_hilo; }
+TESSERA_FN auto twy_u_hilo(TwyVdSmem& sm) -> u32 (&)[2][32][TWY_STRIDE_U] { return sm.base.work_a.solve.u_hilo; }
 TESSERA_FN auto twy_u_hilo(TwyCommitSmem& sm) -> u32 (&)[2][32][TWY_STRIDE_U] { return sm.lu.u_hilo; }
+TESSERA_FN auto twy_u_hilo(TwyVdCommitSmem& sm) -> u32 (&)[2][32][TWY_STRIDE_U] { return sm.base.vd_u_hilo; }
 TESSERA_FN auto twy_seq(TwySmem& sm) -> decltype(sm.work_a.seq)& { return sm.work_a.seq; }
 TESSERA_FN auto twy_seq(TwyCommitSmem& sm) -> decltype(sm.wb.seq)& { return sm.wb.seq; }
 
@@ -732,7 +734,7 @@ TESSERA_FN void twy_run(
                 for (u32 it = 0u; it < TWY_VH; it++) {
                     u32 lin = tid + (it << 7u), row_u = lin >> 3u, ap = lin & 7u, vh = row_u >> 4u, j = row_u & 15u, t0 = ap << 1u, t1 = t0 + 1u, hi, lo, sw = twy_sw16(row_u, ap);
                     twy_pack_hilo((t0 < cnt) ? sm.wb.tc.rhs[(vh << 4u) + t0][j] : 0.0f, (t1 < cnt) ? sm.wb.tc.rhs[(vh << 4u) + t1][j] : 0.0f, hi, lo);
-                    sm.lu.u_hilo[0][row_u][sw] = hi; sm.lu.u_hilo[1][row_u][sw] = lo;
+                    twy_u_hilo(sm_full)[0][row_u][sw] = hi; twy_u_hilo(sm_full)[1][row_u][sw] = lo;
                 }
             }
         }
@@ -761,7 +763,7 @@ TESSERA_FN void twy_run(
                 for (u32 it = 0u; it < 2u; it++) {
                     u32 lin = tid + (it << 7u), j = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo, row_u = (vh << 4u) + j, sw = twy_sw16(row_u, ap);
                     twy_pack_hilo((a0 < cnt) ? twy_rhs(sm)[a0][j] : 0.0f, (a1 < cnt) ? twy_rhs(sm)[a1][j] : 0.0f, hi, lo);
-                    twy_u_hilo(sm)[0][row_u][sw] = hi; twy_u_hilo(sm)[1][row_u][sw] = lo;
+                    twy_u_hilo(sm_full)[0][row_u][sw] = hi; twy_u_hilo(sm_full)[1][row_u][sw] = lo;
                 }
                 if constexpr (!COMMIT) {
                     if constexpr (VEC_DECAY) for (u32 it = 0u; it < 4u; it++) { u32 lin = tid + (it << 7u), r = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo, sw = twy_sw16(r, ap); float q0 = (r < cnt && a0 <= r) ? sm.work_lcq.tri.CQ[r][twy_sw32(r, a0)] : 0.0f, q1 = (r < cnt && a1 <= r) ? sm.work_lcq.tri.CQ[r][twy_sw32(r, a1)] : 0.0f; twy_pack_hilo(q0, q1, hi, lo); sm.wb.tc.cq_lo[r][sw] = lo; }
@@ -805,7 +807,7 @@ TESSERA_FN void twy_run(
                     sm.wb.kdec.hi[d0][sw0] = hi0; sm.wb.kdec.lo[d0][sw0] = lo0; sm.wb.kdec.hi[d0 + 1u][sw1] = hi1; sm.wb.kdec.lo[d0 + 1u][sw1] = lo1;
                 }
                 __syncthreads();
-                twy_gemm_state_update<true, VEC_DECAY>(VEC_DECAY ? s_new : s_reg, twy_smem_addr(&sm.wb.kdec.hi[0][0]), twy_smem_addr(&sm.wb.kdec.lo[0][0]), twy_smem_addr(&sm.lu.u_hilo[0][0][0]), twy_smem_addr(&sm.lu.u_hilo[1][0][0]), warp, st, st + 1u, s_l1);
+                twy_gemm_state_update<true, VEC_DECAY>(VEC_DECAY ? s_new : s_reg, twy_smem_addr(&sm.wb.kdec.hi[0][0]), twy_smem_addr(&sm.wb.kdec.lo[0][0]), twy_smem_addr(&twy_u_hilo(sm_full)[0][0][0]), twy_smem_addr(&twy_u_hilo(sm_full)[1][0][0]), warp, st, st + 1u, s_l1);
             }
         } else {
             if constexpr (VEC_DECAY) { if (warp == 0u) sm.work_a.solve.row_save[lane] = twy_row(sm, lane); __syncthreads(); twy_vd_init_s<TWY_NT>(s_new, s_l1, s_reg, sm_full.c_cum[cnt - 1u], warp, g); }
