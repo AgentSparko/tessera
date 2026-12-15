@@ -26,6 +26,7 @@ pub enum RansError {
     InvalidLut(&'static str),
     InvalidState(&'static str),
     AliasedBuffers(&'static str),
+    AllocationFailed(&'static str),
     InvalidBlockDim,
     InvalidGridDim,
     UnsupportedM(usize),
@@ -198,6 +199,18 @@ fn step_rans(state: u32, entry: u32, prob_bits: u32) -> Result<u32, RansError> {
     u32::try_from(next).map_err(|_| RansError::InvalidState("rANS state overflow"))
 }
 
+fn try_alloc_zeroed<T: Copy>(len: usize, zero: T, name: &'static str) -> Result<Vec<T>, RansError> {
+    let _bytes = len
+        .checked_mul(size_of::<T>())
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or(RansError::OffsetOverflow(name))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| RansError::AllocationFailed(name))?;
+    buf.resize(len, zero);
+    Ok(buf)
+}
+
 impl PackedDeviceEcMxInt8 {
     /// Exact GPU-resident byte footprint including LUTs and 160B descriptors.
     pub fn device_bytes(&self) -> usize {
@@ -219,9 +232,15 @@ impl PackedDeviceEcMxInt8 {
                 "rows and cols must be > 0 and cols divisible by 32",
             ));
         }
-        if (self.rows as u64).checked_mul(self.cols as u64).is_none() {
-            return Err(RansError::InvalidDimensions("rows * cols overflow"));
-        }
+        let rows = usize::try_from(self.rows)
+            .map_err(|_| RansError::OffsetOverflow("rows exceeds usize"))?;
+        let cols = usize::try_from(self.cols)
+            .map_err(|_| RansError::OffsetOverflow("cols exceeds usize"))?;
+        let elems = rows
+            .checked_mul(cols)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(RansError::OffsetOverflow("rows * cols exceeds isize::MAX"))?;
+        let _ = elems;
         if self.q_lut.len() != Q_PROB_SCALE as usize {
             return Err(RansError::InvalidLutSize("q_lut must have 4096 entries"));
         }
@@ -444,8 +463,14 @@ impl PackedDeviceEcMxInt8 {
         let (rows, cols) = (self.rows as usize, self.cols as usize);
         let groups_per_row = cols / MX_BLOCK;
         let (q_mask, s_mask) = (Q_PROB_SCALE - 1, S_PROB_SCALE - 1);
-        let mut q = vec![0i8; rows * cols];
-        let mut s = vec![0u8; rows * groups_per_row];
+        let q_len = rows
+            .checked_mul(cols)
+            .ok_or(RansError::OffsetOverflow("decode q extent overflow"))?;
+        let s_len = rows
+            .checked_mul(groups_per_row)
+            .ok_or(RansError::OffsetOverflow("decode s extent overflow"))?;
+        let mut q = try_alloc_zeroed(q_len, 0i8, "decode q")?;
+        let mut s = try_alloc_zeroed(s_len, 0u8, "decode s")?;
 
         for td in &self.tiles {
             let mut st_q = td.q_init;
@@ -516,12 +541,19 @@ impl PackedDeviceEcMxInt8 {
     pub fn gemv_warp_checked(&self, x: &[f32], m: usize) -> Result<Vec<f32>, RansError> {
         self.validate_metadata()?;
         let (rows, cols) = (self.rows as usize, self.cols as usize);
-        if x.len() != m.saturating_mul(cols) {
+        let need_x = m
+            .checked_mul(cols)
+            .ok_or(RansError::OffsetOverflow("m * cols overflow"))?;
+        if x.len() != need_x {
             return Err(RansError::InvalidDimensions("x length != m * cols"));
         }
         let groups_per_row = cols / MX_BLOCK;
         let (q_mask, s_mask) = (Q_PROB_SCALE - 1, S_PROB_SCALE - 1);
-        let mut y = vec![0.0f32; m * rows];
+        let y_len = m
+            .checked_mul(rows)
+            .ok_or(RansError::OffsetOverflow("m * rows overflow"))?;
+        let mut y = try_alloc_zeroed(y_len, 0.0f32, "gemv y")?;
+        let mut lanes = try_alloc_zeroed(m, [0.0f32; WARP_LANES], "gemv lanes")?;
 
         for td in &self.tiles {
             let mut st_q = td.q_init;
@@ -537,7 +569,7 @@ impl PackedDeviceEcMxInt8 {
 
             for r_off in 0..(td.row_count as usize) {
                 let r = (td.row_start as usize) + r_off;
-                let mut lanes = vec![[0.0f32; WARP_LANES]; m];
+                lanes.fill([0.0f32; WARP_LANES]);
 
                 for g in 0..groups_per_row {
                     let se = self.s_lut[(st_s & s_mask) as usize];
