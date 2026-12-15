@@ -32,6 +32,9 @@ using namespace tessera;
 #ifndef PBF16_DEC_EVICT
 #define PBF16_DEC_EVICT 0
 #endif
+#ifndef PBF16_GRP_RN
+#define PBF16_GRP_RN 1u
+#endif
 #ifndef PBF16_SORT_THREADS
 #define PBF16_SORT_THREADS 256u
 #endif
@@ -459,69 +462,82 @@ TESSERA_FN void pbf16_mx8_grp_finish(u32* sm_w, const u8* __restrict__ x, const 
                                      const u8* __restrict__ w1, u8* __restrict__ out,
                                      const u32* __restrict__ order, u32 start, u32 n, u32 k,
                                      u64 w_row, u32 repeat, u32 col, u32 lane) {
+    constexpr u32 GRP_RN = FUSED ? 1u : PBF16_GRP_RN;
     u32 x_row[NR];
 #pragma unroll
     for (u32 r = 0u; r < NR; r++) {
         u32 row = order[start + r];
         x_row[r] = (repeat == 1u) ? row : (row / repeat);
     }
-    float ga[NR], ua[NR];
-#pragma unroll
-    for (u32 r = 0u; r < NR; r++) {
-        ga[r] = 0.0f;
-        if constexpr (FUSED) ua[r] = 0.0f;
-    }
-    u64 pol = pbf16_evict_pol(), row_bytes = u64(k >> 5u) * 33ull, base_off = w_row * row_bytes;
+    u64 pol = pbf16_evict_pol(), row_bytes = u64(k >> 5u) * 33ull;
     u32 k512 = k & ~511u;
-    if (k512 > 0u) {
-        Pbf16Mx512 cur = pbf16_mx8_pre512(w0 + base_off, lane, pol);
+    bool pipe_cols = !FUSED && (GRP_RN > 1u) && (k512 == k);
+    Pbf16Mx512 cur;
+    if (k512 > 0u) cur = pbf16_mx8_pre512(w0 + w_row * row_bytes, lane, pol);
 #pragma unroll 1
-        for (u32 i0 = 0u; i0 < k512; i0 += 512u) {
-            u64 w_off = base_off + u64(i0 >> 5u) * 33ull;
-            pbf16_mx8_st512(cur, lane, sm_w);
-            Pbf16Mx512 nxt;
-            if constexpr (FUSED) nxt = pbf16_mx8_pre512(w1 + w_off, lane, pol);
-            else if (i0 + 512u < k512) nxt = pbf16_mx8_pre512(w0 + w_off + 528ull, lane, pol);
-            pbf16_mx8_dot256_nr<X_BF16, NR>(ga, x, x_row, k, i0 + (lane << 3u), sm_w,
-                                            cur.rc & 255u, lane);
-            pbf16_mx8_dot256_nr<X_BF16, NR>(ga, x, x_row, k, i0 + 256u + (lane << 3u), sm_w,
-                                            (cur.rc & 255u) + 264u, lane);
-            __syncwarp();
-            if constexpr (FUSED) {
-                pbf16_mx8_st512(nxt, lane, sm_w);
-                if (i0 + 512u < k512) cur = pbf16_mx8_pre512(w0 + w_off + 528ull, lane, pol);
-                pbf16_mx8_dot256_nr<X_BF16, NR>(ua, x, x_row, k, i0 + 256u + (lane << 3u), sm_w,
-                                                (nxt.rc & 255u) + 264u, lane);
-                pbf16_mx8_dot256_nr<X_BF16, NR>(ua, x, x_row, k, i0 + (lane << 3u), sm_w,
-                                                nxt.rc & 255u, lane);
-                __syncwarp();
-            } else {
-                cur = nxt;
-            }
-        }
-    }
-    for (u32 i0 = k512; i0 < k; i0 += 256u) {
-        u32 i = i0 + (lane << 3u), n_bytes = (min(k - i0, 256u) >> 5u) * 33u;
-        bool active = i < k;
-        u64 w_off = base_off + u64(i0 >> 5u) * 33ull;
-        pbf16_mx8_step_nr<X_BF16, NR>(ga, x, x_row, k, i, w0 + w_off, n_bytes, lane, active, sm_w,
-                                      pol);
-        if constexpr (FUSED) {
-            pbf16_mx8_step_nr<X_BF16, NR>(ua, x, x_row, k, i, w1 + w_off, n_bytes, lane, active,
-                                          sm_w, pol);
-        }
-    }
+    for (u32 cr = 0u; cr < GRP_RN; cr++) {
+        u32 col_r = col + cr;
+        if (col_r >= n) break;
+        u64 base_off = (w_row + u64(cr)) * row_bytes;
+        float ga[NR], ua[NR];
 #pragma unroll
-    for (u32 r = 0u; r < NR; r++) {
-        float gs = pbf16_warp_sum(ga[r]);
-        if constexpr (FUSED) {
-            float us = pbf16_warp_sum(ua[r]);
-            if (lane == 0u) {
-                pbf16_store_y<Y_BF16>(out, u64(order[start + r]) * u64(n) + u64(col),
-                                      pbf16_silu(gs) * us);
+        for (u32 r = 0u; r < NR; r++) {
+            ga[r] = 0.0f;
+            if constexpr (FUSED) ua[r] = 0.0f;
+        }
+        if (k512 > 0u) {
+            if (cr > 0u && !pipe_cols) cur = pbf16_mx8_pre512(w0 + base_off, lane, pol);
+#pragma unroll 1
+            for (u32 i0 = 0u; i0 < k512; i0 += 512u) {
+                u64 w_off = base_off + u64(i0 >> 5u) * 33ull;
+                pbf16_mx8_st512(cur, lane, sm_w);
+                Pbf16Mx512 nxt;
+                if constexpr (FUSED) nxt = pbf16_mx8_pre512(w1 + w_off, lane, pol);
+                else if (i0 + 512u < k512) nxt = pbf16_mx8_pre512(w0 + w_off + 528ull, lane, pol);
+                else if (pipe_cols && (cr + 1u < GRP_RN) && (col_r + 1u < n)) {
+                    nxt = pbf16_mx8_pre512(w0 + base_off + row_bytes, lane, pol);
+                }
+                pbf16_mx8_dot256_nr<X_BF16, NR>(ga, x, x_row, k, i0 + (lane << 3u), sm_w,
+                                                cur.rc & 255u, lane);
+                pbf16_mx8_dot256_nr<X_BF16, NR>(ga, x, x_row, k, i0 + 256u + (lane << 3u), sm_w,
+                                                (cur.rc & 255u) + 264u, lane);
+                __syncwarp();
+                if constexpr (FUSED) {
+                    pbf16_mx8_st512(nxt, lane, sm_w);
+                    if (i0 + 512u < k512) cur = pbf16_mx8_pre512(w0 + w_off + 528ull, lane, pol);
+                    pbf16_mx8_dot256_nr<X_BF16, NR>(ua, x, x_row, k, i0 + 256u + (lane << 3u), sm_w,
+                                                    (nxt.rc & 255u) + 264u, lane);
+                    pbf16_mx8_dot256_nr<X_BF16, NR>(ua, x, x_row, k, i0 + (lane << 3u), sm_w,
+                                                    nxt.rc & 255u, lane);
+                    __syncwarp();
+                } else {
+                    cur = nxt;
+                }
             }
-        } else if (lane == 0u) {
-            pbf16_store_y<Y_BF16>(out, u64(order[start + r]) * u64(n) + u64(col), gs);
+        }
+        for (u32 i0 = k512; i0 < k; i0 += 256u) {
+            u32 i = i0 + (lane << 3u), n_bytes = (min(k - i0, 256u) >> 5u) * 33u;
+            bool active = i < k;
+            u64 w_off = base_off + u64(i0 >> 5u) * 33ull;
+            pbf16_mx8_step_nr<X_BF16, NR>(ga, x, x_row, k, i, w0 + w_off, n_bytes, lane, active,
+                                          sm_w, pol);
+            if constexpr (FUSED) {
+                pbf16_mx8_step_nr<X_BF16, NR>(ua, x, x_row, k, i, w1 + w_off, n_bytes, lane, active,
+                                              sm_w, pol);
+            }
+        }
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) {
+            float gs = pbf16_warp_sum(ga[r]);
+            if constexpr (FUSED) {
+                float us = pbf16_warp_sum(ua[r]);
+                if (lane == 0u) {
+                    pbf16_store_y<Y_BF16>(out, u64(order[start + r]) * u64(n) + u64(col_r),
+                                          pbf16_silu(gs) * us);
+                }
+            } else if (lane == 0u) {
+                pbf16_store_y<Y_BF16>(out, u64(order[start + r]) * u64(n) + u64(col_r), gs);
+            }
         }
     }
 }
@@ -531,16 +547,22 @@ TESSERA_FN void pbf16_mx8_grp4_body(const u8* __restrict__ x, const u8* __restri
                                     const u8* __restrict__ w1, const u32* __restrict__ meta,
                                     u8* __restrict__ out, u32 n, u32 k, u32 count, u32 stride,
                                     u32 offset, u32 repeat, u32 max_tiles) {
+    constexpr u32 GRP_RN = FUSED ? 1u : PBF16_GRP_RN;
     __shared__ alignas(16) u32 sm_buf[PBF16_DEC_WARPS][136];
     u32 tile_idx = blockIdx.y;
     if (tile_idx >= meta[0]) return;
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 col = blockIdx.x * PBF16_DEC_WARPS + warp;
+    u32 col = (blockIdx.x * PBF16_DEC_WARPS + warp) * GRP_RN;
     if (col >= n) return;
     u32 e = meta[1u + 3u * tile_idx], start = meta[2u + 3u * tile_idx], nr = meta[3u + 3u * tile_idx];
     const u32* order = meta + 1u + 3u * max_tiles;
     if (e == count) {
-        if (lane < nr) pbf16_store_y<Y_BF16>(out, u64(order[start + lane]) * u64(n) + u64(col), 0.0f);
+        if (lane < nr) {
+            u64 row_off = u64(order[start + lane]) * u64(n);
+            for (u32 cr = 0u; cr < GRP_RN; cr++) {
+                if (col + cr < n) pbf16_store_y<Y_BF16>(out, row_off + u64(col + cr), 0.0f);
+            }
+        }
         return;
     }
     u64 w_row = u64(e) * u64(stride) + u64(offset) + u64(col);

@@ -146,7 +146,7 @@ fn picked_mx8_grp4_parity() {
     let Some((settings, plat)) = cuda_runner() else {
         return;
     };
-    let (exps, topk, n, rows) = (16usize, 4usize, 128usize, 16usize);
+    let (exps, topk, n, rows) = (16usize, 4usize, 130usize, 16usize);
     let mxfp8 = named("mxfp8").unwrap();
     let mut rng = Noise(0x5A3C_71D9);
     let ids = Tensor::u32(
@@ -155,13 +155,6 @@ fn picked_mx8_grp4_parity() {
             .map(|i| ((i * 7 + i / 5) % exps) as u32)
             .collect(),
     );
-    let mut knobs = Knobs::default();
-    knobs.parse("cuda_picked_bf16:grp_min_rows=16").unwrap();
-    knobs.parse("cuda_picked_bf16:grp_max_rpe=8").unwrap();
-    let recipe = Recipe {
-        shape: knobs,
-        ..Recipe::default()
-    };
     for &k in &[128usize, 288, 512] {
         let x_raw: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
         let act_cases = [
@@ -183,9 +176,9 @@ fn picked_mx8_grp4_parity() {
                 (raw, t)
             })
             .collect();
-        for (fused, want) in [
-            (false, "cuda_picked_mxfp8_grp4"),
-            (true, "cuda_picked_mxfp8_gu_grp4"),
+        for (fused, want, rns) in [
+            (false, "cuda_picked_mxfp8_grp4", &[1usize, 4, 8][..]),
+            (true, "cuda_picked_mxfp8_gu_grp4", &[1usize][..]),
         ] {
             let g = trace_grouped_moe(fused, false, exps as u64, topk as u64, n as u64, k as u64);
             let ref_w: Vec<Tensor> = weights
@@ -193,30 +186,42 @@ fn picked_mx8_grp4_parity() {
                 .take(if fused { 2 } else { 1 })
                 .map(|(_, t)| t.clone())
                 .collect();
-            for (form, x_t, tol) in &act_cases {
-                let pins = Pins::all(mxfp8).activations(*form).outputs(*form);
-                let dev = Device::default()
-                    .on(plat.clone())
-                    .with(&recipe)
-                    .pinned(pins);
-                let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                assert!(plan.steps.iter().any(|s| s.kernel.name() == want));
-                let mut rt = open(plan, &settings).unwrap();
-                for (slot, (raw, _)) in weights.iter().take(ref_w.len()).enumerate() {
-                    rt.load_weight(slot as u32, &Weight::Packed(mxfp8, raw.clone()))
-                        .unwrap();
+            for &rn in rns {
+                let mut knobs = Knobs::default();
+                knobs.parse("cuda_picked_bf16:grp_min_rows=16").unwrap();
+                knobs.parse("cuda_picked_bf16:grp_max_rpe=8").unwrap();
+                knobs
+                    .parse(&format!("cuda_picked_bf16:grp_rn={rn}"))
+                    .unwrap();
+                let recipe = Recipe {
+                    shape: knobs,
+                    ..Recipe::default()
+                };
+                for (form, x_t, tol) in &act_cases {
+                    let pins = Pins::all(mxfp8).activations(*form).outputs(*form);
+                    let dev = Device::default()
+                        .on(plat.clone())
+                        .with(&recipe)
+                        .pinned(pins);
+                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                    assert!(plan.steps.iter().any(|s| s.kernel.name() == want));
+                    let mut rt = open(plan, &settings).unwrap();
+                    for (slot, (raw, _)) in weights.iter().take(ref_w.len()).enumerate() {
+                        rt.load_weight(slot as u32, &Weight::Packed(mxfp8, raw.clone()))
+                            .unwrap();
+                    }
+                    let ins = [x_t.clone(), ids.clone()];
+                    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+                    let got = rt.run(&views).unwrap().remove(0);
+                    let exp = run(&g, &ref_w, 0, &ins).unwrap().remove(0);
+                    let (gv, ev) = (got.floats().unwrap(), exp.floats().unwrap());
+                    let (max_abs, cos) = (max_abs_diff(gv, ev), cosine_f32(gv, ev));
+                    assert!(
+                        max_abs < *tol && cos > 0.99999,
+                        "grp4 k={k} fused={fused} rn={rn} act={}: max_abs={max_abs} cos={cos}",
+                        form.name()
+                    );
                 }
-                let ins = [x_t.clone(), ids.clone()];
-                let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-                let got = rt.run(&views).unwrap().remove(0);
-                let exp = run(&g, &ref_w, 0, &ins).unwrap().remove(0);
-                let (gv, ev) = (got.floats().unwrap(), exp.floats().unwrap());
-                let (max_abs, cos) = (max_abs_diff(gv, ev), cosine_f32(gv, ev));
-                assert!(
-                    max_abs < *tol && cos > 0.99999,
-                    "grp4 k={k} fused={fused} act={}: max_abs={max_abs} cos={cos}",
-                    form.name()
-                );
             }
         }
     }

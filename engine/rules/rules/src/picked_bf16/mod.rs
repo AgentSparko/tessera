@@ -33,6 +33,8 @@ tessera_registry::knob_table! {
     grp_max_rpe = 6, chip "sm_121";
     grp_warps = 4, knob 1..=8;
     grp_min_blocks = 4, knob 1..=8;
+    grp_rn = 1, knob 1..=8;
+    grp_rn = 4, chip "sm_121";
 }
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -181,26 +183,55 @@ fn dec_shape(k: &CudaPickedBf16) -> Shape {
     Shape::grid((k.n.div_ceil(k.warps * k.rn), down), k.warps * 32)
 }
 
+pub(crate) struct DecSourceSpec {
+    pub(crate) warps: usize,
+    pub(crate) min_blocks: usize,
+    pub(crate) x_bf16: bool,
+    pub(crate) y_bf16: bool,
+    pub(crate) w_mxfp8: bool,
+    pub(crate) evict: Option<usize>,
+}
+
+pub(crate) fn picked_dec_source(
+    entry: &'static str,
+    spec: DecSourceSpec,
+    extra: &[(&'static str, usize)],
+) -> Source {
+    let mut defs = Vec::with_capacity(6 + extra.len());
+    defs.extend([
+        ("PBF16_DEC_WARPS", spec.warps),
+        ("PBF16_DEC_MIN_BLK", spec.min_blocks),
+        ("PBF16_DEC_X_BF16", usize::from(spec.x_bf16)),
+        ("PBF16_DEC_Y_BF16", usize::from(spec.y_bf16)),
+        ("PBF16_DEC_W_MXFP8", usize::from(spec.w_mxfp8)),
+    ]);
+    defs.extend_from_slice(extra);
+    if let Some(ev) = spec.evict {
+        defs.push(("PBF16_DEC_EVICT", ev));
+    }
+    picked_bf16_source_with(entry, defs)
+}
+
 fn dec_source(k: &CudaPickedBf16) -> Source {
     let entry = match k.kind {
         PickKind::Plain => "cuda_picked_bf16_dec",
         PickKind::Swiglu => "cuda_picked_bf16_gu",
         PickKind::Mix => "cuda_picked_bf16_mix",
     };
-    let mut defs = vec![
-        ("PBF16_DEC_WARPS", k.warps),
+    let spec = DecSourceSpec {
+        warps: k.warps,
+        min_blocks: k.min_blocks,
+        x_bf16: k.x_bf16,
+        y_bf16: k.y_bf16,
+        w_mxfp8: k.w_mxfp8,
+        evict: k.evict,
+    };
+    let extra = [
         ("PBF16_DEC_RN", k.rn),
         ("PBF16_DEC_RM", k.rm),
-        ("PBF16_DEC_MIN_BLK", k.min_blocks),
-        ("PBF16_DEC_X_BF16", usize::from(k.x_bf16)),
-        ("PBF16_DEC_Y_BF16", usize::from(k.y_bf16)),
         ("PBF16_DEC_G_BF16", usize::from(k.g_bf16)),
-        ("PBF16_DEC_W_MXFP8", usize::from(k.w_mxfp8)),
     ];
-    if let Some(ev) = k.evict {
-        defs.push(("PBF16_DEC_EVICT", ev));
-    }
-    picked_bf16_source_with(entry, defs)
+    picked_dec_source(entry, spec, &extra)
 }
 
 fn dec_launches(k: &CudaPickedBf16, step: &Step) -> Vec<Launch> {

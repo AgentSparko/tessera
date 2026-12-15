@@ -1,6 +1,8 @@
 //! Expert-grouped BM=4 warp-cooperative CUDA MXFP8 picked kernels.
 
-use super::{PickKind, PickedBf16Tune, picked_bf16_source_with, plain_bf16};
+use super::{
+    DecSourceSpec, PickKind, PickedBf16Tune, picked_bf16_source_with, picked_dec_source, plain_bf16,
+};
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -87,6 +89,7 @@ struct GrpCfg {
     dims: [usize; 8],
     flags: u8,
     warps: usize,
+    rn: usize,
     min_blocks: usize,
     evict: Option<usize>,
 }
@@ -125,6 +128,9 @@ impl GrpCfg {
     fn fused(self) -> bool {
         (self.flags & 4) != 0
     }
+    fn col_groups(self) -> usize {
+        self.n().div_ceil(self.warps * self.rn)
+    }
 }
 
 /// Expert-grouped BM=4 warp-cooperative MXFP8 matmul or fused SwiGLU.
@@ -140,7 +146,7 @@ impl GrpCfg {
     order = Order::PerConfig,
     source = grp_source(self),
     launches = grp_launches,
-    shape = Shape::grid((self.cfg.n().div_ceil(self.cfg.warps), self.cfg.max_tiles()), self.cfg.warps * 32),
+    shape = Shape::grid((self.cfg.col_groups(), self.cfg.max_tiles()), self.cfg.warps * 32),
     load = grp_load,
     load_key = load_key(self.cfg),
 )]
@@ -165,17 +171,16 @@ fn grp_source(k: &CudaPickedMx8Grp) -> Source {
     } else {
         "cuda_picked_mxfp8_grp4"
     };
-    let mut defs = vec![
-        ("PBF16_DEC_WARPS", k.cfg.warps),
-        ("PBF16_DEC_MIN_BLK", k.cfg.min_blocks),
-        ("PBF16_DEC_X_BF16", usize::from(k.cfg.x_bf16())),
-        ("PBF16_DEC_Y_BF16", usize::from(k.cfg.y_bf16())),
-        ("PBF16_DEC_W_MXFP8", 1usize),
-    ];
-    if let Some(ev) = k.cfg.evict {
-        defs.push(("PBF16_DEC_EVICT", ev));
-    }
-    picked_bf16_source_with(entry, defs)
+    let spec = DecSourceSpec {
+        warps: k.cfg.warps,
+        min_blocks: k.cfg.min_blocks,
+        x_bf16: k.cfg.x_bf16(),
+        y_bf16: k.cfg.y_bf16(),
+        w_mxfp8: true,
+        evict: k.cfg.evict,
+    };
+    let rn = [("PBF16_GRP_RN", k.cfg.rn)];
+    picked_dec_source(entry, spec, if k.cfg.rn > 1 { &rn } else { &[] })
 }
 
 fn grp_launches(k: &CudaPickedMx8Grp, step: &Step) -> Vec<Launch> {
@@ -203,7 +208,7 @@ fn grp_launches(k: &CudaPickedMx8Grp, step: &Step) -> Vec<Launch> {
     args.extend(counts.into_iter().map(Arg::count));
     vec![Launch {
         args,
-        shape: Shape::grid((c.n().div_ceil(c.warps), c.max_tiles()), c.warps * 32),
+        shape: Shape::grid((c.col_groups(), c.max_tiles()), c.warps * 32),
     }]
 }
 
@@ -216,7 +221,7 @@ fn grp_load(k: &CudaPickedMx8Grp, _: usize) -> Option<Load> {
     let x_rows = c.rows() / c.repeat();
     let active = c.rows().min(c.count());
     let est_tiles = c.rows().div_ceil(GRP_BM).max(active);
-    let groups = c.n().div_ceil(c.warps) * est_tiles;
+    let groups = c.col_groups() * est_tiles;
     let threads = c.warps * 32;
     let w_row_bytes = (c.k() / 32) * 33;
     let w_bytes = (est_tiles * c.n() * w_row_bytes) as f64;
@@ -229,7 +234,7 @@ fn grp_load(k: &CudaPickedMx8Grp, _: usize) -> Option<Load> {
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: (c.k().div_ceil(256) as f64).max(1.0),
+        trips: ((c.k().div_ceil(256) * c.rn) as f64).max(1.0),
         trip: Ops {
             float: 16.0,
             int: 8.0,
@@ -270,7 +275,8 @@ pub(crate) fn make_grouped_draft(
     u16::try_from(mt).ok()?;
     u32::try_from(mlen).ok()?;
     let warps = tune.grp_warps();
-    u32::try_from(site.n.div_ceil(warps)).ok()?;
+    let fused = kind == PickKind::Swiglu;
+    let rn = if fused { 1 } else { tune.grp_rn() };
     let first = pick.first.unwrap_or(0);
     let group = CudaPickedMx8Group {
         rows: site.m,
@@ -278,26 +284,26 @@ pub(crate) fn make_grouped_draft(
         first,
         bm: GRP_BM,
     };
-    let fused = kind == PickKind::Swiglu;
     let flags = u8::from(x_bf16) | (u8::from(y_bf16) << 1) | (u8::from(fused) << 2);
-    let grp = CudaPickedMx8Grp {
-        cfg: GrpCfg {
-            dims: [
-                site.m,
-                site.n,
-                site.k,
-                pick.count,
-                pick.stride,
-                pick.offset,
-                pick.repeat,
-                mt,
-            ],
-            flags,
-            warps,
-            min_blocks: tune.grp_min_blocks(),
-            evict: tune.evict(),
-        },
+    let cfg = GrpCfg {
+        dims: [
+            site.m,
+            site.n,
+            site.k,
+            pick.count,
+            pick.stride,
+            pick.offset,
+            pick.repeat,
+            mt,
+        ],
+        flags,
+        warps,
+        rn,
+        min_blocks: tune.grp_min_blocks(),
+        evict: tune.evict(),
     };
+    u32::try_from(cfg.col_groups()).ok()?;
+    let grp = CudaPickedMx8Grp { cfg };
     let reads = if fused {
         vec![
             Read::Node(site.x),
