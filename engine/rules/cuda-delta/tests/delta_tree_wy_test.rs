@@ -1,7 +1,8 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
 
 use tessera_cuda_delta::tree_wy_vd::{
-    TREE_ROOT, VD_BF16_ABS_TOL, VD_BF16_COS_MIN, verify_vd_bf16, verify_vd_special, verify_vd_tree,
+    TREE_ROOT, VD_BF16_COS_MIN, VD_BF16_REL_TOL, vd_bf16_close, verify_vd_bf16, verify_vd_special,
+    verify_vd_tree,
 };
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
@@ -259,17 +260,23 @@ fn twy_cuda_parity() {
     let vcases = [
         (3, 0, 601, None, "v3"),
         (4, 3, 602, None, "v4"),
-        (16, 7, 603, None, "v16"),
-        (3, 23, 604, Some(f32::NEG_INFINITY), "vi3"),
-        (4, 26, 605, Some(f32::NEG_INFINITY), "vi4"),
-        (4, 30, 606, Some(-120.0), "vh4"),
-        (4, 34, 607, Some(0.05), "vp4"),
+        (4, 7, 603, Some(0.0), "v4_store_z"),
+        (16, 11, 604, None, "v16"),
+        (3, 27, 605, Some(f32::NEG_INFINITY), "vi3"),
+        (4, 30, 606, Some(f32::NEG_INFINITY), "vi4"),
+        (4, 34, 607, Some(-120.0), "vh4"),
+        (4, 38, 608, Some(0.05), "vp4"),
     ];
     for (n, off, sd, f, tag) in vcases {
         let p = lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap();
         assert_eq!(step_entry(&p.steps[0]), TWY_VD);
         rvd.replan(&p).unwrap();
-        rok(rvd.as_mut(), &gvr, &mut svd, &vdb(n, off, sd, f), tag);
+        let mut bx = vdb(n, off, sd, f);
+        if tag == "v4_store_z" {
+            // Stateful forward (store=1, beta=0) exercises row_save writeback.
+            (bx.0[4], bx.1[4]) = pack(&[4, 4], Bf, &[0.0; 16]);
+        }
+        rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
     }
     let (pkv, bpk) = (
         lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
@@ -306,7 +313,11 @@ fn twy_vd_tree_verify() {
         }
     }
     verify_vd_special();
-    let (bf, fv) = verify_vd_bf16();
-    assert!((bf - 0.3671875).abs() < 1e-7 && (fv - (-1.0f32).exp()).abs() < 1e-7);
-    assert!((bf - fv).abs() > 1e-5 && (bf - fv).abs() < VD_BF16_ABS_TOL && VD_BF16_COS_MIN > 0.99);
+    for (sc, want_bf) in [(1.0f32, 0.3671875f32), (16.0, 5.875), (1024.0, 376.0)] {
+        let (bf, fv) = verify_vd_bf16(sc);
+        assert!((bf - want_bf).abs() < 1e-6 && (fv - sc * (-1.0f32).exp()).abs() < 1e-4);
+        assert!(vd_bf16_close(bf, fv) && (bf - fv).abs() / fv.abs() < VD_BF16_REL_TOL);
+    }
+    let (bf16, fv16) = verify_vd_bf16(16.0);
+    assert!((bf16 - fv16).abs() > 8e-3 && VD_BF16_COS_MIN > 0.99);
 }

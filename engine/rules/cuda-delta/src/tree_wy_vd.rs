@@ -5,10 +5,19 @@ use tessera_graph::Bf16;
 /// Sentinel parent value for a tree root reading `state0`.
 pub const TREE_ROOT: u32 = u32::MAX;
 
-/// Approximate device tolerance matching `Compute::Bf16` scalar WY.
-pub const VD_BF16_ABS_TOL: f32 = 8e-3;
-/// Approximate device cosine floor matching `Compute::Bf16` scalar WY.
+/// Scale-aware relative tolerance for `Compute::Bf16` vector-decay projections.
+pub const VD_BF16_REL_TOL: f32 = 8e-3;
+/// Absolute floor near zero for `Compute::Bf16` vector-decay projections.
+const VD_BF16_ABS_FLOOR: f32 = 1e-4;
+/// Scale-invariant cosine floor matching `Compute::Bf16` scalar WY.
 pub const VD_BF16_COS_MIN: f32 = 0.999;
+
+/// Scale-aware BF16 closeness gate.
+pub fn vd_bf16_close(got: f32, want: f32) -> bool {
+    got.is_finite()
+        && want.is_finite()
+        && (got - want).abs() <= VD_BF16_REL_TOL * want.abs() + VD_BF16_ABS_FLOOR
+}
 
 /// Single-head inputs for arbitrary-tree vector-decay KDA evaluation.
 struct TreeWyInput<'a> {
@@ -57,7 +66,9 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     let (m, dk, dv) = (inp.parents.len(), inp.dk, inp.dv);
     assert!(m > 0 && m <= 32 && leaf < m);
 
-    let slow_d = inp.decay.iter().any(|&x| !fast_decay(x));
+    if inp.decay.iter().any(|&x| !fast_decay(x)) {
+        return serial_tree_kda(inp, leaf);
+    }
     let mut anc = vec![0u32; m];
     let mut par_idx = vec![usize::MAX; m];
     let mut c_buf = vec![vec![0.0f32; dk]; m];
@@ -71,11 +82,7 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
         } else {
             anc[t] = 1u32 << t;
         }
-        if slow_d {
-            for (dst, &raw) in c_buf[t].iter_mut().zip(&inp.decay[d_off..d_off + dk]) {
-                *dst = raw.exp();
-            }
-        } else if par_idx[t] != usize::MAX {
+        if par_idx[t] != usize::MAX {
             let pu = par_idx[t];
             let (prev, rest) = c_buf.split_at_mut(t);
             for ((dst, &par), &raw) in rest[0]
@@ -90,29 +97,11 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
         }
     }
 
-    let root_g = |t: usize, d: usize| -> f32 {
-        if !slow_d {
-            return c_buf[t][d].exp();
-        }
-        let (mut p, mut cur) = (1.0f32, t);
-        while cur != usize::MAX {
-            p *= c_buf[cur][d];
-            cur = par_idx[cur];
-        }
-        p
-    };
+    let root_g = |t: usize, d: usize| -> f32 { c_buf[t][d].exp() };
     let pair_g = |t: usize, j: usize, d: usize| -> f32 {
-        if !slow_d {
-            let diff = c_buf[t][d] - c_buf[j][d];
-            debug_assert!(diff <= 0.0);
-            return diff.exp();
-        }
-        let (mut p, mut cur) = (1.0f32, t);
-        while cur != j && cur != usize::MAX {
-            p *= c_buf[cur][d];
-            cur = par_idx[cur];
-        }
-        p
+        let diff = c_buf[t][d] - c_buf[j][d];
+        debug_assert!(diff <= 0.0);
+        diff.exp()
     };
 
     // Single read-only projection [H_k, H_q] = [K_tilde, Q_tilde] * S_0.
@@ -346,15 +335,36 @@ pub fn verify_vd_special() {
     let (wy, rf) = (eval_vd_tree(&inp, 3), serial_tree_kda(&inp, 3));
     assert!(wy.out.iter().all(|x| x.is_nan()) && rf.out.iter().all(|x| x.is_nan()));
     assert!(wy.leaf_state.iter().all(|x| x.is_nan()) && rf.leaf_state.iter().all(|x| x.is_nan()));
+    // Finite +50,+50 chain where exp(50)*exp(50) overflows f32.
+    let (mut qp, mut sp) = (vec![0.0f32; 2 * dk], vec![0.0f32; dk * dv]);
+    (qp[0], qp[dk], sp[0]) = (1.0, 1.0, 1e-30);
+    let dp = vec![50.0f32; 2 * dk];
+    let p2 = [TREE_ROOT, 0];
+    let inp_p = TreeWyInput {
+        q: &qp,
+        k: &kz[..2 * dk],
+        v: &vz[..2 * dv],
+        decay: &dp,
+        rate: &[0.0, 0.0],
+        parents: &p2,
+        state0: &sp,
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let (wyp, rfp) = (eval_vd_tree(&inp_p, 1), serial_tree_kda(&inp_p, 1));
+    assert_eq!(wyp.out, rfp.out);
+    assert_eq!(wyp.leaf_state, rfp.leaf_state);
+    assert!(wyp.out[dv].is_finite() && wyp.out[dv] > 1e13);
 }
 
-/// Models `delta_tree_wy.cu` BF16-rounded query projection on basis input.
-pub fn verify_vd_bf16() -> (f32, f32) {
+/// CPU model of `delta_tree_wy.cu` BF16 query rounding.
+pub fn verify_vd_bf16(state_scale: f32) -> (f32, f32) {
     let (m, dk, dv) = (4usize, 128usize, 16usize);
     let mut q = vec![0.0f32; m * dk];
     q[0] = 1.0;
     let mut state0 = vec![0.0f32; dk * dv];
-    state0[0] = 1.0;
+    state0[0] = state_scale;
     let (k, v, decay, rate) = (
         vec![0.0f32; m * dk],
         vec![0.0f32; m * dv],
