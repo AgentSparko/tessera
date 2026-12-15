@@ -7,7 +7,7 @@ use super::{
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
 use tessera_device::epilogue::{self, EPI_RELU2, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
-use tessera_graph::{Order, Stage};
+use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
 use tessera_linear::{Epi, is_io, match_cuda_site};
@@ -67,14 +67,21 @@ fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
         ["trellis_prep_rms3", "rocm_trellis_prep_rms3"],
         ["trellis_prep_pair", "rocm_trellis_prep_pair"],
         ["trellis_prep_multi", "rocm_trellis_prep_multi"],
+        ["trellis_prep_silu", "rocm_trellis_prep_silu"],
     ];
-    let row = match (p.flags & 32 != 0, p.flags & 16 != 0, p.count) {
-        (true, true, _) => 0,
-        (true, false, 1) => 1,
-        (true, false, 2) => 2,
-        (true, false, _) => 3,
-        (false, _, 2) => 4,
-        (false, _, _) => 5,
+    let row = match (
+        p.flags & 128 != 0,
+        p.flags & 32 != 0,
+        p.flags & 16 != 0,
+        p.count,
+    ) {
+        (true, _, _, _) => 6,
+        (_, true, true, _) => 0,
+        (_, true, false, 1) => 1,
+        (_, true, false, 2) => 2,
+        (_, true, false, _) => 3,
+        (_, false, _, 2) => 4,
+        (_, false, _, _) => 5,
     };
     names[row][usize::from(p.rocm)]
 }
@@ -132,17 +139,15 @@ fn prep_fused_accepts(p: &TrellisPrepFused, input: usize, form: &dyn Stored) -> 
 fn prep_fused_load(p: &TrellisPrepFused, _: usize) -> Option<Load> {
     let share = p.count.max(1) as f64;
     let across = if (p.flags & 32) != 0 { 1 } else { p.k / BLOCK };
-    let mut reads = vec![(elem(p.x_bf16) * p.m * p.k) as f64 / share];
-    if (p.flags & 1) != 0 {
-        reads.push((elem((p.flags & 2) != 0) * p.k) as f64 / share);
-    }
-    if (p.flags & 4) != 0 {
-        reads.push((elem((p.flags & 8) != 0) * p.k) as f64 / share);
+    let x_cols = if (p.flags & 128) != 0 { 2 * p.k } else { p.k };
+    let mut reads = vec![(elem(p.x_bf16) * p.m * x_cols) as f64 / share];
+    for (has, bf) in [(1, 2), (4, 8)] {
+        if (p.flags & has) != 0 {
+            reads.push((elem((p.flags & bf) != 0) * p.k) as f64 / share);
+        }
     }
     if (p.flags & 64) != 0 {
-        for _ in 0..p.count {
-            reads.push((4 * p.k) as f64 / share);
-        }
+        reads.extend(std::iter::repeat_n((4 * p.k) as f64 / share, p.count));
     }
     Some(Load {
         threads: across * p.m.div_ceil(8) * THREADS,
@@ -183,6 +188,7 @@ fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
         suh(0),
         suh(1),
         suh(2),
+        suh(3),
         step.out(),
         Arg::count(p.m),
         Arg::count(p.k),
@@ -314,8 +320,10 @@ fn build_fused_prep(
     suhs: &[T],
     [m, k]: [usize; 2],
     cfg: PrepCfg,
+    extra: u32,
 ) -> Draft {
-    let mut flags = 64u32;
+    let mut flags = extra | if suhs.is_empty() { 0 } else { 64 };
+    let count = suhs.len().max(1);
     let mut reads = Vec::with_capacity(3 + suhs.len());
     let (eps, x_bf16) = if let Some(ns) = norm {
         flags |= 32 | if ns.center { 16 } else { 0 };
@@ -340,18 +348,17 @@ fn build_fused_prep(
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
     let stream_mb =
         DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned").prep_stream_mb();
-    let x_bytes = m * k * elem(x_bf16);
-    let out_bytes = suhs.len() * m * k * if mx8 { 1 } else { 2 };
-    let stream_bytes = if norm.is_some() {
-        x_bytes.saturating_add(out_bytes)
+    let out_bytes = count * m * k * if mx8 { 1 } else { 2 };
+    let stream_bytes = out_bytes.saturating_add(if norm.is_some() {
+        m * k * elem(x_bf16)
     } else {
-        out_bytes
-    };
+        0
+    });
     let stream_out = !cfg.rocm.is_some() && stream_mb > 0 && stream_bytes >= (stream_mb << 20);
     let kernel = TrellisPrepFused {
         m,
         k,
-        count: suhs.len(),
+        count,
         eps,
         flags,
         min_blocks: cfg.prep_blk,
@@ -360,7 +367,7 @@ fn build_fused_prep(
         stream_out,
         rocm: cfg.rocm.is_some(),
     };
-    Draft::new(kernel, reads, suhs.len() * pre_len(m, k))
+    Draft::new(kernel, reads, count * pre_len(m, k))
 }
 
 /// Finds shared norm and multi-suh prep for rotated trellis readers.
@@ -432,7 +439,7 @@ fn shared_prep_plan(
     }
     suhs.sort_by_key(|t| t.0);
     suhs.dedup();
-    if suhs.is_empty() || suhs.len() > 3 {
+    if suhs.is_empty() || suhs.len() > 4 {
         return None;
     }
     let all_trellis = all_mul && found == direct;
@@ -447,7 +454,7 @@ fn shared_prep_plan(
     if norm.is_none() && suhs.len() < 2 {
         return None;
     }
-    let draft = build_fused_prep(tree, h, norm, &suhs, [m, k], cfg);
+    let draft = build_fused_prep(tree, h, norm, &suhs, [m, k], cfg, 0);
     Some((draft, suhs))
 }
 
@@ -715,7 +722,7 @@ fn try_fuse_chain(
                     slot_of(&suhs, p_suh).unwrap(),
                 );
                 (
-                    build_fused_prep(tree, p.x, None, &suhs, [p.m, p.k], cfg),
+                    build_fused_prep(tree, p.x, None, &suhs, [p.m, p.k], cfg, 0),
                     us,
                     gs,
                 )
@@ -781,6 +788,45 @@ fn try_fuse_chain(
     Ok(Some(drafts))
 }
 
+/// Matches unshared split-half `silu(x[.., 0..k]) * x[.., k..2k]`.
+fn match_split_silu(tree: &Tree, h: T, [m, k]: [usize; 2]) -> Option<T> {
+    let hn = tree.node(h);
+    if tree.root(h)
+        || tree.outputs.iter().any(|(o, _)| *o == h)
+        || tree.appends(h)
+        || hn.term != Term::Stage(Stage::Mul)
+        || hn.args.len() != 2
+        || tree.elements(h) != m * k
+    {
+        return None;
+    }
+    let slice_at = |s: T, want: u64| -> Option<T> {
+        let sn = tree.node(s);
+        let Term::Op(Op::View(View::Slice { axis, start, len })) = &sn.term else {
+            return None;
+        };
+        let last = sn.shape.len().checked_sub(1)?;
+        (!tree.root(s)
+            && *axis as usize == last
+            && tree.eval(start) == Some(want)
+            && tree.eval(len) == Some(k as u64))
+        .then_some(sn.args[0])
+    };
+    for (g, v) in [(hn.args[0], hn.args[1]), (hn.args[1], hn.args[0])] {
+        if !tree.root(g)
+            && tree.node(g).term == Term::Stage(Stage::Act(Act::Silu))
+            && let Some(raw) = slice_at(tree.node(g).args[0], 0)
+            && slice_at(v, k as u64) == Some(raw)
+            && tree.node(raw).shape.last() == Some(&(2 * k))
+            && tree.elements(raw) == m * 2 * k
+            && is_io(tree.node(raw).form, true)
+        {
+            return Some(raw);
+        }
+    }
+    None
+}
+
 /// Plans prefill trellis drafts with fused prep and chains.
 pub fn plan_trellis_pre(
     tree: &Tree,
@@ -797,6 +843,14 @@ pub fn plan_trellis_pre(
         && let Some(pos) = suhs.iter().position(|&s| s == my_suh)
     {
         (pd, pos as u32)
+    } else if cfg.a8 == 0
+        && let Some(raw) = match_split_silu(tree, d.x, [d.m, d.k])
+    {
+        let suh: Vec<T> = d.turn.map(|[u, _]| u).into_iter().collect();
+        (
+            build_fused_prep(tree, raw, None, &suh, [d.m, d.k], cfg, 128),
+            0,
+        )
     } else {
         (plain_prep_draft(d, cfg), 0)
     };

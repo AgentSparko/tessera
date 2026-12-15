@@ -22,6 +22,10 @@ fn cuda_fuse_parity() {
             (2, 512, 512, 192, "trellis_prep_multi", false, false, false),
             (3, 2048, 1024, 768, "trellis_prep_ln", true, false, false),
             (4, 2048, 1024, 512, "trellis_prep_pair", false, false, false),
+            (5, 512, 512, 65, "trellis_prep_multi", false, false, false),
+            (5, 512, 512, 192, "trellis_prep_multi", false, false, false),
+            (6, 1024, 512, 65, "trellis_prep_silu", false, false, false),
+            (6, 1024, 512, 192, "trellis_prep_silu", false, false, false),
         ],
         0.99999,
     );
@@ -31,6 +35,8 @@ fn cuda_fuse_parity() {
             (1, 2048, 1024, 768, "trellis_prep_ln", true, true, false),
             (3, 2048, 1024, 768, "trellis_prep_ln", true, true, true),
             (4, 2048, 1024, 512, "trellis_prep_pair", false, true, true),
+            (5, 512, 512, 192, "trellis_prep_multi", false, true, true),
+            (6, 1024, 512, 192, "trellis_prep_silu", false, true, true),
         ],
         0.9999,
     );

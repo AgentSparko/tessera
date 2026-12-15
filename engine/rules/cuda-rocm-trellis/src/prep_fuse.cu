@@ -87,6 +87,15 @@ static __device__ __forceinline__ float pf_warp_sum(float v) {
     return v;
 }
 
+static __device__ __forceinline__ void pf_rot(float t[4], const float vn[4], const float* suh,
+                                              u32 col, bool valid, bool turned) {
+    if (!valid) { t[0] = t[1] = t[2] = t[3] = 0.0f; return; }
+    float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (turned) trellis::load4(suh + col, sc);
+    for (u32 i = 0u; i < 4u; i++) t[i] = vn[i] * sc[i];
+    if (turned) trellis::wht128(t, trellis::INV_SQRT128);
+}
+
 // Fused norm and multi-output trellis input rotation per 8-row tile.
 #if !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused_f16(
@@ -94,9 +103,11 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused_f16(
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
 #endif
     const trellis::x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
-    const float* suh2, float* out, u32 m, u32 k, float eps, u32 count, u32 flags) {
+    const float* suh2, const float* suh3, float* out, u32 m, u32 k, float eps, u32 count,
+    u32 flags) {
     u32 r0 = blockIdx.y << 3u, nblk = k >> 7u;
     bool do_norm = (flags & 32u) != 0u;
+    bool split_silu = (flags & 128u) != 0u;
     if (r0 >= m || (!do_norm && blockIdx.x >= nblk)) return;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, r = r0 + j;
     bool valid = r < m;
@@ -139,75 +150,52 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
         u32 col = (c0 << 7u) + (lane << 2u);
         float vn[4] = {};
         if (valid) {
-            trellis::load_x4(x + u64(r) * k + col, vn);
-            if (do_norm) {
-                vn[0] = (vn[0] - mean) * inv;
-                vn[1] = (vn[1] - mean) * inv;
-                vn[2] = (vn[2] - mean) * inv;
-                vn[3] = (vn[3] - mean) * inv;
-                if (has_w) {
-                    float w[4];
-                    pf_load4(w_norm, col, w_bf16, w);
-                    vn[0] *= w[0];
-                    vn[1] *= w[1];
-                    vn[2] *= w[2];
-                    vn[3] *= w[3];
-                }
-                if (has_b) {
-                    float b[4];
-                    pf_load4(b_norm, col, b_bf16, b);
-                    vn[0] += b[0];
-                    vn[1] += b[1];
-                    vn[2] += b[2];
-                    vn[3] += b[3];
+            if (split_silu) {
+                u64 row_base = u64(r) * (u64(k) << 1u) + col;
+                float g[4], v[4];
+                trellis::load_x4(x + row_base, g);
+                trellis::load_x4(x + row_base + k, v);
+                for (u32 i = 0u; i < 4u; i++) vn[i] = (g[i] / (1.0f + expf(-g[i]))) * v[i];
+            } else {
+                trellis::load_x4(x + u64(r) * k + col, vn);
+                if (do_norm) {
+                    for (u32 i = 0u; i < 4u; i++) vn[i] = (vn[i] - mean) * inv;
+                    if (has_w) {
+                        float w[4];
+                        pf_load4(w_norm, col, w_bf16, w);
+                        for (u32 i = 0u; i < 4u; i++) vn[i] *= w[i];
+                    }
+                    if (has_b) {
+                        float b[4];
+                        pf_load4(b_norm, col, b_bf16, b);
+                        for (u32 i = 0u; i < 4u; i++) vn[i] += b[i];
+                    }
                 }
             }
         }
         u64 blk_off = (u64(rt) * nblk + c0) * DTR_STRIDE;
-        if (count == 2u) {
-            float t0[4] = {}, t1[4] = {};
-            if (valid) {
-                float s0[4] = {1.0f, 1.0f, 1.0f, 1.0f}, s1[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                if (turned) {
-                    trellis::load4(suh0 + col, s0);
-                    trellis::load4(suh1 + col, s1);
+        if (count == 2u || count == 4u) {
+            for (u32 pair = 0u; pair < (count >> 1u); pair++) {
+                u32 base = buf << 1u;
+                float t[4];
+                pf_rot(t, vn, (pair == 0u) ? suh0 : suh2, col, valid, turned);
+                pf_store_frag(sm[base], j, lane, valid, t);
+                pf_rot(t, vn, (pair == 0u) ? suh1 : suh3, col, valid, turned);
+                pf_store_frag(sm[base + 1u], j, lane, valid, t);
+                prim::block_sync();
+                u32 s = tid >> 7u, idx = tid & 127u;
+                if (idx < NV4) {
+                    pf_write_v4(out, sm[base + s], u64((pair << 1u) + s) * slot_stride, blk_off,
+                                ti, idx);
                 }
-                for (u32 i = 0u; i < 4u; i++) {
-                    t0[i] = vn[i] * s0[i];
-                    t1[i] = vn[i] * s1[i];
-                }
-                if (turned) {
-                    trellis::wht128(t0, trellis::INV_SQRT128);
-                    trellis::wht128(t1, trellis::INV_SQRT128);
-                }
+                buf ^= 1u;
             }
-            u32 base = buf << 1u;
-            pf_store_frag(sm[base], j, lane, valid, t0);
-            pf_store_frag(sm[base + 1u], j, lane, valid, t1);
-            prim::block_sync();
-            u32 s = tid >> 7u, idx = tid & 127u;
-            if (idx < NV4) pf_write_v4(out, sm[base + s], u64(s) * slot_stride, blk_off, ti, idx);
-            buf ^= 1u;
             continue;
         }
         for (u32 s = 0u; s < count; s++) {
-            const float* suh_p = (s == 0u) ? suh0 : ((s == 1u) ? suh1 : suh2);
-            float t[4] = {};
-            if (valid) {
-                t[0] = vn[0];
-                t[1] = vn[1];
-                t[2] = vn[2];
-                t[3] = vn[3];
-                if (turned) {
-                    float sc[4];
-                    trellis::load4(suh_p + col, sc);
-                    t[0] *= sc[0];
-                    t[1] *= sc[1];
-                    t[2] *= sc[2];
-                    t[3] *= sc[3];
-                    trellis::wht128(t, trellis::INV_SQRT128);
-                }
-            }
+            const float* suh_p = (s == 0u) ? suh0 : ((s == 1u) ? suh1 : ((s == 2u) ? suh2 : suh3));
+            float t[4];
+            pf_rot(t, vn, suh_p, col, valid, turned);
             pf_store_frag(sm[buf], j, lane, valid, t);
             prim::block_sync();
             if (tid < NV4) pf_write_v4(out, sm[buf], u64(s) * slot_stride, blk_off, ti, tid);

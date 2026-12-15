@@ -3,7 +3,7 @@
 use super::trellis::{live_cuda, push_weight};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType,
+    Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
@@ -113,6 +113,40 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
             let ug = push_row(&mut g, Stage::Add, vec![up, gt], h_ty.clone());
             push_row(&mut g, Stage::Add, vec![ug, rt], h_ty)
         }
+        5 => {
+            let norm = rms(&mut g, x);
+            let wq = push_weight(&mut g, "q", w_kh.clone());
+            let wk = push_weight(&mut g, "k", w_kh.clone());
+            let wv = push_weight(&mut g, "v", w_kh.clone());
+            let wf = push_weight(&mut g, "ff", w_kh);
+            let q = push_mm(&mut g, norm, wq, h_ty.clone());
+            let k_out = push_mm(&mut g, norm, wk, h_ty.clone());
+            let v = push_mm(&mut g, norm, wv, h_ty.clone());
+            let f = push_mm(&mut g, norm, wf, h_ty.clone());
+            let qk = push_row(&mut g, Stage::Add, vec![q, k_out], h_ty.clone());
+            let vf = push_row(&mut g, Stage::Add, vec![v, f], h_ty.clone());
+            push_row(&mut g, Stage::Add, vec![qk, vf], h_ty)
+        }
+        6 => {
+            let slice = |g: &mut Graph, start: u64| {
+                push_node(
+                    g,
+                    Op::View(View::Slice {
+                        axis: 1,
+                        start: start.into(),
+                        len: h.into(),
+                    }),
+                    vec![x],
+                    h_ty.clone(),
+                )
+            };
+            let gs = slice(&mut g, 0);
+            let vs = slice(&mut g, h);
+            let act = push_row(&mut g, Stage::Act(Act::Silu), vec![gs], h_ty.clone());
+            let glu = push_row(&mut g, Stage::Mul, vec![act, vs], h_ty);
+            let w_dn = push_weight(&mut g, "down", w_hk);
+            push_mm(&mut g, glu, w_dn, x_ty)
+        }
         _ => {
             let nb = push_weight(&mut g, "nb", vec_k);
             let ln = ln(&mut g, nb);
@@ -163,6 +197,10 @@ pub fn check_prep_fuse(cases: &[FuseCase], min_cos: f32) {
         assert!(
             !(absorbs_norm && names.iter().any(unfused)),
             "kind={kind} m={m}: unfused norm or prep in {names:?}"
+        );
+        assert!(
+            !(kind == 6 && names.contains(&"split_silu")),
+            "kind=6 m={m}: unfused split_silu in {names:?}"
         );
         let (mut ws, mut packed) = (Vec::new(), Vec::new());
         for (i, w) in g.weights.iter().enumerate() {
