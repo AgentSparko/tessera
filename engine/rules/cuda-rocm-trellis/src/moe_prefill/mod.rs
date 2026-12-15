@@ -612,21 +612,19 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
-    let is_set = |k| {
-        tree.knobs
-            .lookup_at("picked_trellis_moe_prefill", k, &tgt)
-            .is_some()
-    };
+    let is_set = |k| crate::tune::any_knob_set(tree, "picked_trellis_moe_prefill", &[k], &tgt);
+    let p_knobs = ["pre_min_rows", "pre_min_rows_per_expert"];
+    let picked_set = crate::tune::any_knob_set(tree, "picked_trellis", &p_knobs, &tgt);
     let mut rpe = tune.min_rows_per_expert();
     if !is_set("min_rows_per_expert") && !mx8 && rpe == 8 {
         rpe = 2;
     }
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let mut pre_min = m.pre_min;
-    if rpe > 0 && pre_min == ex * 24 {
+    if rpe > 0 && pre_min == ex * 24 && !picked_set {
         pre_min = ex * rpe;
     }
-    if !is_set("min_rows_per_expert") && sm_arch(&tree.chip) == Some(121) {
+    if !is_set("min_rows_per_expert") && !picked_set && sm_arch(&tree.chip) == Some(121) {
         let dec_max = crate::moe_decode::DecodeMoeTune::at(&tree.knobs, tgt).max_rows();
         pre_min = pre_min.min(dec_max.saturating_add(1).saturating_mul(m.k_top));
     }

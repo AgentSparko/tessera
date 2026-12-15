@@ -216,6 +216,12 @@ fn module_takes_shards() {
                             .unwrap();
                         [first as u32, count as u32]
                     }
+                    MoeShard::GridBal(tp, extra) => {
+                        let (first, count) = Parts::even(ranks)
+                            .group_overlap(32, tp, extra, rank as usize)
+                            .unwrap();
+                        [first as u32, count as u32]
+                    }
                 };
                 assert_eq!(counts[5..], want);
                 taken += 1;

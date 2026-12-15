@@ -248,6 +248,54 @@ fn ragged_grid_parity() {
 }
 
 #[test]
+fn grid_bal_rank_masks() {
+    use tessera_graph::Parts;
+    let p4 = Parts::even(4);
+    // Exact ownership: TP partners match, each active expert runs once.
+    for (e, extra, ids) in [
+        (16usize, 4u32, vec![0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]),
+        (16, 4, vec![4, 5, 6, 7, 8, 9, 10, 11, 16, 16, 0, 15]),
+        (
+            512,
+            64,
+            vec![0, 191, 192, 255, 256, 319, 320, 511, 512, 200, 201, 202],
+        ),
+    ] {
+        let sk = Tensor::u32(vec![3, 4], ids.clone());
+        let masks: Vec<Vec<u32>> = (0..4)
+            .map(|r| {
+                crate::balance::balance(&sk, e, extra, 2, &p4, r)
+                    .unwrap()
+                    .indices()
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v as u32)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(masks[0], masks[1]);
+        assert_eq!(masks[2], masks[3]);
+        for (i, &orig) in ids.iter().enumerate() {
+            let (m0, m1) = (masks[0][i], masks[2][i]);
+            if (orig as usize) >= e {
+                assert_eq!((m0, m1), (u32::MAX, u32::MAX));
+            } else {
+                assert!((m0 == orig && m1 == u32::MAX) ^ (m0 == u32::MAX && m1 == orig));
+            }
+        }
+        if e == 16 && ids[0] == 0 {
+            let uniq = |v: &[u32]| {
+                let mut s: Vec<_> = v.iter().copied().filter(|&x| (x as usize) < e).collect();
+                s.sort_unstable();
+                s.dedup();
+                s.len()
+            };
+            assert_eq!((uniq(&masks[0]), uniq(&masks[2])), (5, 5));
+        }
+    }
+}
+
+#[test]
 fn grid_bal_parity() {
     use tessera_graph::{EpPart, MoeShard, Outer, Parts, Placement, shard_mode};
     let p4 = Parts::even(4);
@@ -275,6 +323,7 @@ fn grid_bal_parity() {
             kind: EpPart::Overlap { extra: 4 },
         }
     );
+    // Tolerance-based parity: TP/EP partials reassociate binary32 sums.
     for rows in [3usize, 16] {
         let xi = fill_seq(vec![rows, 4], 0.03);
         let want = run(&g, &ws, 0, std::slice::from_ref(&xi)).unwrap();
@@ -291,28 +340,6 @@ fn grid_bal_parity() {
     let wr = run(&gr, &wsr, 0, std::slice::from_ref(&xr)).unwrap();
     let got_r = run_ranks(&sh_r, &wsr, 0, &[xr], 4).unwrap();
     close(&got_r[0], wr[0].floats().unwrap());
-    // Skewed routing 0..10 balances 5/5 across EP halves.
-    let sk = Tensor::u32(vec![3, 4], vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]);
-    let masks: Vec<Vec<u32>> = (0..4)
-        .map(|r| {
-            crate::balance::balance(&sk, 16, 4, 2, &p4, r)
-                .unwrap()
-                .indices()
-                .unwrap()
-                .into_iter()
-                .map(|v| v as u32)
-                .collect()
-        })
-        .collect();
-    assert_eq!(masks[0], masks[1]);
-    assert_eq!(masks[2], masks[3]);
-    let uniq = |v: &[u32]| {
-        let mut s: Vec<_> = v.iter().copied().filter(|&e| e < 16).collect();
-        s.sort_unstable();
-        s.dedup();
-        s.len()
-    };
-    assert_eq!((uniq(&masks[0]), uniq(&masks[2])), (5, 5));
 }
 
 #[test]
