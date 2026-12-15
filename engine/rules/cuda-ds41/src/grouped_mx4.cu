@@ -246,11 +246,30 @@ static __device__ __forceinline__ void mx4_store2(void* out_ptr, u64 off, float 
     else *reinterpret_cast<u32*>(static_cast<u16*>(out_ptr) + off) = mma::f32x2_to_bf16x2(v0, v1);
 }
 
-template <bool X_F32, bool OUT_F32, bool FUSED, u32 BM>
+template <bool OUT_F32>
+static __device__ __forceinline__ void mx4_add2(void* out_ptr, u64 off, float v0, float v1) {
+    if constexpr (OUT_F32) {
+        float* p = static_cast<float*>(out_ptr) + off;
+        asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(v0) : "memory");
+        asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p + 1u), "f"(v1) : "memory");
+    } else {
+        u32 pk = mma::f32x2_to_bf16x2(v0, v1);
+        u16* p = static_cast<u16*>(out_ptr) + off;
+        asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(p), "r"(pk) : "memory");
+    }
+}
+
+static __device__ __forceinline__ float mx4_ld_g(const void* gates, u32 idx, u32 g_bf16) {
+    if (g_bf16 != 0u) return __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + idx)) << 16u);
+    return __ldg(static_cast<const float*>(gates) + idx);
+}
+
+template <bool X_F32, bool OUT_F32, bool FUSED, u32 BM, bool DMIX = false>
 static __device__ __forceinline__ void mx4_grouped_body(
     const void* x_ptr, const u8* w0, const u8* w1, const u32* offsets, const u32* perm,
     const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat,
-    float swiglu_lim, mx4_smem<BM>& sm) {
+    float swiglu_lim, mx4_smem<BM>& sm, const void* gates = nullptr, u32 g_bf16 = 0u,
+    u32 top_k = 1u) {
     if (repeat == 0u) {
         u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
         u64 total_v4 = (u64(k) * n) >> (OUT_F32 ? 2u : 3u);
@@ -335,13 +354,25 @@ static __device__ __forceinline__ void mx4_grouped_body(
         u32 t_r0 = m0 + ((wm * MI + mi) << 4) + g, t_r1 = t_r0 + 8u;
         bool ok0 = t_r0 < n_tok, ok1 = t_r1 < n_tok;
         u32 pick0 = ok0 ? perm[start + t_r0] : 0u, pick1 = ok1 ? perm[start + t_r1] : 0u;
-        constexpr u32 N_OUT = FUSED ? 4u : 8u;
+        if constexpr (DMIX) {
+            u32 row0 = ok0 ? (pick0 / top_k) : 0u, row1 = ok1 ? (pick1 / top_k) : 0u;
+            float g0 = ok0 ? mx4_ld_g(gates, pick0, g_bf16) : 0.0f;
+            float g1 = ok1 ? mx4_ld_g(gates, pick1, g_bf16) : 0.0f;
 #pragma unroll
-        for (u32 ni = 0u; ni < N_OUT; ni++) {
-            u32 col = n0 + (wn << (FUSED ? 5u : 6u)) + (ni << 3) + (t4 << 1);
-            u32 ui = FUSED ? (ni + 4u) : ni;
-            if (ok0) emit_pair(pick0, col, acc[mi][ni][0], acc[mi][ni][1], acc[mi][ui][0], acc[mi][ui][1]);
-            if (ok1) emit_pair(pick1, col, acc[mi][ni][2], acc[mi][ni][3], acc[mi][ui][2], acc[mi][ui][3]);
+            for (u32 ni = 0u; ni < 8u; ni++) {
+                u32 col = n0 + (wn << 6u) + (ni << 3) + (t4 << 1);
+                if (ok0) mx4_add2<OUT_F32>(out_ptr, u64(row0) * n + col, acc[mi][ni][0] * g0, acc[mi][ni][1] * g0);
+                if (ok1) mx4_add2<OUT_F32>(out_ptr, u64(row1) * n + col, acc[mi][ni][2] * g1, acc[mi][ni][3] * g1);
+            }
+        } else {
+            constexpr u32 N_OUT = FUSED ? 4u : 8u;
+#pragma unroll
+            for (u32 ni = 0u; ni < N_OUT; ni++) {
+                u32 col = n0 + (wn << (FUSED ? 5u : 6u)) + (ni << 3) + (t4 << 1);
+                u32 ui = FUSED ? (ni + 4u) : ni;
+                if (ok0) emit_pair(pick0, col, acc[mi][ni][0], acc[mi][ni][1], acc[mi][ui][0], acc[mi][ui][1]);
+                if (ok1) emit_pair(pick1, col, acc[mi][ni][2], acc[mi][ni][3], acc[mi][ui][2], acc[mi][ui][3]);
+            }
         }
     }
 }
@@ -363,6 +394,14 @@ static __device__ __forceinline__ void mx4_grouped_body(
         __shared__ mx4_smem<BM> sm;                                                                \
         mx4_grouped_body<XF, OF, true, BM>(x, wg, wu, o, p, tm, out, n, k, s, 0u, r, lim, sm);     \
     }
+#define DS41_MX4_DMIX_DEF(NAME, XF, OF, BM)                                                        \
+    extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void NAME(      \
+        const void* x, const u8* w, const void* gates, const u32* o, const u32* p, const u32* tm,  \
+        void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk) {                           \
+        __shared__ mx4_smem<BM> sm;                                                                \
+        mx4_grouped_body<XF, OF, false, BM, true>(x, w, nullptr, o, p, tm, out, n, k, s, wo, r,    \
+                                                  0.0f, sm, gates, gb, tk);                        \
+    }
 #else
 #define DS41_MX4_GEMM_DEF(NAME, XF, OF, BM)                                                        \
     extern "C" __global__ void NAME(const void*, const u8*, const u32*, const u32*, const u32*,    \
@@ -370,6 +409,9 @@ static __device__ __forceinline__ void mx4_grouped_body(
 #define DS41_MX4_GU_DEF(NAME, XF, OF, BM)                                                          \
     extern "C" __global__ void NAME(const void*, const u8*, const u8*, const u32*, const u32*,     \
                                     const u32*, void*, u32, u32, u32, u32, float) {}
+#define DS41_MX4_DMIX_DEF(NAME, XF, OF, BM)                                                        \
+    extern "C" __global__ void NAME(const void*, const u8*, const void*, const u32*, const u32*,   \
+                                    const u32*, void*, u32, u32, u32, u32, u32, u32, u32) {}
 #endif
 
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16_bf16, false, false, DS41_MX4_TILE)
@@ -388,5 +430,13 @@ DS41_MX4_GU_DEF(ds41_mx4_gu_bm64_bf16_bf16, false, false, 64u)
 DS41_MX4_GU_DEF(ds41_mx4_gu_bm64_bf16_f32, false, true, 64u)
 DS41_MX4_GU_DEF(ds41_mx4_gu_bm64_f32_bf16, true, false, 64u)
 DS41_MX4_GU_DEF(ds41_mx4_gu_bm64_f32_f32, true, true, 64u)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_bf16_bf16, false, false, DS41_MX4_TILE)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_bf16_f32, false, true, DS41_MX4_TILE)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_f32_bf16, true, false, DS41_MX4_TILE)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_f32_f32, true, true, DS41_MX4_TILE)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_bm64_bf16_bf16, false, false, 64u)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_bm64_bf16_f32, false, true, 64u)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_bm64_f32_bf16, true, false, 64u)
+DS41_MX4_DMIX_DEF(ds41_mx4_dmix_bm64_f32_f32, true, true, 64u)
 
 #endif

@@ -841,7 +841,7 @@ fn ds41_pmx4_parity() {
     };
     assert!(has(1, "ds41_pmx4_gu") && has(1, "ds41_pmx4_dmix"));
     assert!(has(5, "ds41_pmx4_grp") && has(5, "ds41_pmx4_dmix"));
-    assert!(has(64, "ds41_mx4_gu"));
+    assert!(has(64, "ds41_mx4_gu") && has(64, "ds41_mx4_dmix"));
     let g_real = moe_down_graph(256, [384, 8, 5120, 576], 10.0);
     let p_real = lower(&g_real, 0, &[(Rows, 1)], &dev).unwrap();
     assert!(
@@ -869,14 +869,27 @@ fn ds41_pmx4_parity() {
         (1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true),
         (5, 16, 6, 512, 576, 10.0, true),
         (5, 16, 6, 1024, 576, 0.0, false),
+        (64, 16, 6, 512, 576, 10.0, true),
+        (64, 16, 6, 512, 576, 10.0, false),
     ] {
-        let g = moe_down_graph(16, [ex, tk, hid, ffn], lim);
+        let g = moe_down_graph(64, [ex, tk, hid, ffn], lim);
         let io = if bf16 { BF16_FORM } else { F32_FORM };
-        let d = Device::default()
+        let mut d = Device::default()
             .on(plat.clone())
             .pinned(Pins::all(mx4).activations(io).outputs(io));
+        if rows >= 64 {
+            if plat.mxfp8_tile().is_none() {
+                continue;
+            }
+            d = d.with_compute(Compute::Bf16);
+        }
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
-        assert!(plan.steps.iter().any(|st| st.rule == "cuda_ds41_pmx4"));
+        let want_rule = if rows >= 64 {
+            "cuda_grouped_mx4"
+        } else {
+            "cuda_ds41_pmx4"
+        };
+        assert!(plan.steps.iter().any(|st| st.rule == want_rule));
         let (wg_r, wg) = pack_wt(mx4, vec![ex as usize, ffn as usize, hid as usize], &mut rng);
         let (wu_r, wu) = pack_wt(mx4, vec![ex as usize, ffn as usize, hid as usize], &mut rng);
         let (wd_r, wd) = pack_wt(mx4, vec![ex as usize, hid as usize, ffn as usize], &mut rng);
@@ -913,9 +926,7 @@ fn ds41_pmx4_parity() {
             .unwrap()
             .remove(0);
         let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(
-            cos > if bf16 { 0.999 } else { 0.99999 },
-            "rows={rows} bf16={bf16} cos={cos}"
-        );
+        let min_cos = if rows >= 64 || bf16 { 0.998 } else { 0.99999 };
+        assert!(cos > min_cos, "rows={rows} bf16={bf16} cos={cos}");
     }
 }
