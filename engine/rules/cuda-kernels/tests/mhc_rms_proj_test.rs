@@ -35,7 +35,7 @@ fn port(s: Shape) -> Port {
     }
 }
 
-fn mhc_graph(r: u64, h: u64, post: Option<bool>, pad: bool, sl: Option<(u64, u64)>) -> Graph {
+fn mhc_graph(r: u64, h: u64, post: Option<bool>, fl: u8, sl: Option<(u64, u64)>) -> Graph {
     let sub = DimName::named("Sub");
     let out_r = sl.map_or(Rows, |_| sub);
     let mut d = vec![(Rows, r), (HC, 4), (Hidden, h), (PROJ, 24), (SCALES, 3)];
@@ -53,10 +53,8 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, pad: bool, sl: Option<(u64, u64
         let [hyper] = m.entry(EntryKind::Forward, [port([Rows, HC, Hidden].into())]);
         return m.finish([(Role::Logits, &rms_proj(&hyper.scale(1.0)))]);
     };
-    let (p0, p1) = (
-        port([Rows, HC, Hidden].into()),
-        port([out_r, Hidden].into()),
-    );
+    let p0 = port([Rows, HC, Hidden].into());
+    let p1 = port([out_r, Hidden].into());
     let [hyper, y, sc] = m.entry(EntryKind::Forward, [p0, p1, port([Rows, PROJ].into())]);
     let psh = vec![Rows.into(), HC.into(), 1u64.into()];
     let mut pw = sc.slice(1, 4u64, 4u64).act(Act::Sigmoid).scale(2.0);
@@ -65,7 +63,7 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, pad: bool, sl: Option<(u64, u64
     let mut comb = sc.slice(1, 8u64, 16u64).reshape(csh).softmax().shift(1e-6);
     for _ in 0..usize::from(fused) * 7 {
         let t = comb.permute(&[0, 2, 1]);
-        comb = if pad {
+        comb = if fl & 1 != 0 {
             let p = t.slice(2, 0u64, 1u64).scale(0.0).shift(1e-6);
             t.concat(&p).unit_sum().slice(2, 0u64, 4u64)
         } else {
@@ -78,8 +76,12 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, pad: bool, sl: Option<(u64, u64
     }
     let ysh = vec![out_r.into(), 1u64.into(), Hidden.into()];
     let h_next = mixed.add(&y.scale(1.0).reshape(ysh).expand(1, HC).mul(&pw));
-    let (o0, o1) = (rms_proj(&h_next), h_next.scale(1.0));
-    m.finish([(Role::Logits, &o0), (Role::Logits, &o1)])
+    let (l, o0, o1) = (Role::Logits, rms_proj(&h_next), h_next.scale(1.0));
+    if fl & 2 != 0 {
+        m.finish([(l, &o0), (l, &o1), (l, &mixed)])
+    } else {
+        m.finish([(l, &o0), (l, &o1)])
+    }
 }
 
 fn draw(r: &mut Noise, sh: &[usize], sc: f32) -> Tensor {
@@ -143,7 +145,7 @@ fn mhc_rms_proj_lowers() {
         (2048, 4096, &df, KP, KW),
         (512, 5120, &dm, KW, KP),
     ] {
-        let ks = names(&mhc_graph(r, h, None, false, None), dev);
+        let ks = names(&mhc_graph(r, h, None, 0, None), dev);
         assert!(ks.contains(&want) && !ks.contains(&other), "r={r} h={h}");
     }
     for fused in [false, true] {
@@ -157,7 +159,7 @@ fn mhc_rms_proj_lowers() {
             (&d90, 0, false, &s90),
         ] {
             for &(r, h) in cases {
-                let ks = names(&mhc_graph(r, h, Some(fused), pad, None), dev);
+                let ks = names(&mhc_graph(r, h, Some(fused), u8::from(pad), None), dev);
                 assert_eq!(ks.contains(&KPR), r > cap, "cap={cap} r={r}");
                 assert!(!ks.contains(&"unit_sum") && !(r > cap && ks.contains(&KW)));
             }
@@ -168,10 +170,11 @@ fn mhc_rms_proj_lowers() {
         (64, 32, 16, "cuda_mhc_post_mix"),
         (1024, 256, 256, KPR),
     ] {
-        let g = mhc_graph(w, 64, Some(true), true, Some((off, tk)));
-        let ks = names(&g, &dm);
+        let ks = names(&mhc_graph(w, 64, Some(true), 1, Some((off, tk))), &dm);
         assert!(ks.contains(&want) && !ks.contains(&"cuda_batched") && !ks.contains(&"unit_sum"));
     }
+    let lk = names(&mhc_graph(256, 64, Some(true), 3, None), &dm);
+    assert!(lk.contains(&KW) && !lk.contains(&KPR) && lk.iter().all(|k| !k.starts_with("tiled")));
 }
 
 #[test]
@@ -187,7 +190,7 @@ fn mhc_rms_proj_parity() {
         let (mut saw_p, mut saw_w) = (false, false);
         for rows in [1usize, 4, 33, 513, 4096] {
             let (w, xs) = (mhc_w(&mut rng, 64), [draw(&mut rng, &[rows, 4, 64], 0.5)]);
-            let g = mhc_graph(rows as u64, 64, None, false, None);
+            let g = mhc_graph(rows as u64, 64, None, 0, None);
             let ks = run_parity(&g, &dev, &s, (&w, &xs), lim);
             let (hp, hw) = (ks.contains(&KP), ks.contains(&KW));
             assert!(hp ^ hw, "rows={rows} {}: {ks:?}", wf.name());
@@ -214,7 +217,7 @@ fn mhc_rms_proj_parity() {
                 draw(&mut rng, &[yr, h], 0.5),
                 draw(&mut rng, &[r, 24], 0.5),
             );
-            let g = mhc_graph(r as u64, h as u64, Some(fused), pad, sl);
+            let g = mhc_graph(r as u64, h as u64, Some(fused), u8::from(pad), sl);
             assert!(run_parity(&g, &d, &s, (&w, &[a, b, c]), (3e-2, 0.9998)).contains(&want));
         }
     }

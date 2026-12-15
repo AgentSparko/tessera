@@ -296,6 +296,8 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
     };
     let reads = [pm.hyper, pm.y, pm.post, pm.comb_in, w_id, scale, base];
     Some(vec![
-        Draft::new(kernel, reads, rows * 24).also(post_id, rows * depth),
+        Draft::new(kernel, reads, rows * 24)
+            .also(post_id, rows * depth)
+            .choice(2),
     ])
 }

@@ -940,11 +940,18 @@ fn propose_scale_bias(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     )])
 }
 
+fn propose_hc_proj(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let mut out = crate::mhc_post_rms::propose_post_rms(tree, at, port).unwrap_or_default();
+    if let Some(sb) = propose_scale_bias(tree, at, port) {
+        out.extend(sb);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     propose_sinkhorn(tree, at, port)
         .or_else(|| propose_post_mix(tree, at, port))
-        .or_else(|| crate::mhc_post_rms::propose_post_rms(tree, at, port))
-        .or_else(|| propose_scale_bias(tree, at, port))
+        .or_else(|| propose_hc_proj(tree, at, port))
         .or_else(|| propose_pre_mix(tree, at, port))
         .map(Ok)
 }
