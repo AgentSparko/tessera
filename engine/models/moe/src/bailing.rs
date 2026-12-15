@@ -5,13 +5,15 @@ use crate::kda;
 use crate::mla::{self, Attention, DENSE_FFN, DENSE_LAYERS, MOE_LAYERS, MoeOf};
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{
-    CodedExperts, ExpertSet, NormGate, PlainExperts, Stack, Steps, Swiglu, TapSink, cat, port, rows,
+    CodedExperts, Dense, ExpertSet, NormGate, PlainExperts, PreRotated, ROTATION, Rotated, Stack,
+    Steps, Swiglu, TapSink, cat, part, port, rows,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TOP_K, VOCAB};
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model,
-    Norm, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with, tokens,
+    Norm, PathSeg, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with,
+    tokens,
 };
 
 const WINDOW: DimName = DimName::named("Window");
@@ -21,6 +23,10 @@ const MLA_LAYERS: DimName = DimName::named("MlaLayers");
 const GROUPS: DimName = DimName::named("Groups");
 const GROUP_SIZE: DimName = DimName::named("GroupSize");
 const KEEP_GROUPS: DimName = DimName::named("KeepGroups");
+/// Bottleneck rank for ASVD-factored KDA decay gate (`f_a`, `f_b`).
+pub(crate) const KDA_F_RANK: DimName = DimName::named("KdaFRank");
+/// Bottleneck rank for ASVD-factored KDA output gate (`g_a`, `g_b`).
+pub(crate) const KDA_G_RANK: DimName = DimName::named("KdaGRank");
 /// A group scores the sum of its best two experts.
 const GROUP_BEST: u64 = 2;
 /// Moves a one-ulp gap past the clamp at `-1`.
@@ -48,6 +54,8 @@ pub struct Config {
     pub limits: Vec<Option<f32>>,
     /// Per layer clamp on the shared expert.
     pub shared_limits: Vec<Option<f32>>,
+    /// Optional low-rank `[r_f, r_g]` for KDA `f`, `g`.
+    pub kda_gate_ranks: Option<[u64; 2]>,
 }
 
 /// MLA each `every`-th layer and on the tail.
@@ -149,6 +157,7 @@ impl Config {
             keep_groups: k.read(&at, "topk_group"),
             limits: limits(&routed),
             shared_limits: limits(&shared),
+            kda_gate_ranks: None,
         }
     }
 
@@ -181,7 +190,15 @@ impl Config {
             keep_groups: 4,
             limits: (0..72).map(clamp).collect(),
             shared_limits: (0..72).map(clamp).collect(),
+            kda_gate_ranks: None,
         }
+    }
+
+    /// Sets ASVD ranks `[r_f, r_g]` on KDA gates.
+    pub fn with_gate_ranks(mut self, r_f: u64, r_g: u64) -> Self {
+        assert!(r_f > 0 && r_g > 0, "KDA gate ranks must be non-zero");
+        self.kda_gate_ranks = Some([r_f, r_g]);
+        self
     }
 
     /// Four layers: both mixers, dense MLP, plain and clamped MoE.
@@ -222,7 +239,7 @@ impl Config {
 
     pub fn dims(&self) -> Vec<Dim> {
         let groups = self.groups.max(1);
-        self.base.dims_with(&[
+        let mut own = vec![
             (WINDOW, self.conv_window),
             (KDA_HIST, self.conv_window.saturating_sub(1)),
             (KDA_LAYERS, self.count(Mixing::Kda)),
@@ -230,21 +247,377 @@ impl Config {
             (GROUPS, groups),
             (GROUP_SIZE, self.base.experts / groups),
             (KEEP_GROUPS, self.keep_groups),
-        ])
+        ];
+        if let Some([r_f, r_g]) = self.kda_gate_ranks {
+            own.push((KDA_F_RANK, r_f));
+            own.push((KDA_G_RANK, r_g));
+        }
+        self.base.dims_with(&own)
+    }
+
+    /// Per-rank dense and head bytes per MTP-2 step.
+    pub fn dense_bytes(&self, tp: u64, plan: &DenseBitPlan) -> DenseFootprint {
+        let kda_layers = self.count(Mixing::Kda);
+        let mla_layers = self.count(Mixing::Mla);
+        let dense_layers = self.base.dense_layers;
+        let moe_layers = self.base.stack.layers - dense_layers;
+        let hidden = self.base.stack.hidden;
+        let kda_width = self.base.stack.heads * self.base.stack.head_dim;
+        let kda_local = kda_width / tp;
+        let heads_local = self.base.stack.heads / tp;
+        let ffn_local = self.base.stack.ffn / tp;
+        let dense_ffn_local = self.base.dense_ffn / tp;
+        let vocab_local = self.base.stack.vocab / tp;
+
+        let b = |elems: u64, bpw_q4: f64| (elems as f64) * (bpw_q4 / 8.0);
+
+        // KDA q, k, v: 3 * [hidden, kda_local] per layer.
+        let kda_qkv = kda_layers as f64 * 3.0 * b(hidden * kda_local, plan.kda_qkv_bpw);
+        // Full-rank or ASVD-factored `f`, `g` gates with optional residual.
+        let gate_bytes = |rank: Option<u64>, rank_bpw: f64, full_bpw: f64, res_bpw: f64| -> f64 {
+            match rank {
+                None => b(hidden * kda_local, full_bpw),
+                Some(r) => {
+                    let lr = b(hidden * r + r * kda_local, rank_bpw);
+                    let res = if res_bpw > 0.0 {
+                        b(hidden * kda_local, res_bpw)
+                    } else {
+                        0.0
+                    };
+                    lr + res
+                }
+            }
+        };
+        let kda_fg = kda_layers as f64
+            * (gate_bytes(
+                plan.asvd_f_rank,
+                plan.asvd_bpw,
+                plan.kda_fg_bpw,
+                plan.asvd_res_bpw,
+            ) + gate_bytes(
+                plan.asvd_g_rank,
+                plan.asvd_bpw,
+                plan.kda_fg_bpw,
+                plan.asvd_res_bpw,
+            ));
+        let kda_o = kda_layers as f64 * b(kda_local * hidden, plan.kda_o_bpw);
+        let kda_b = kda_layers as f64 * b(hidden * heads_local, plan.kda_b_bpw);
+
+        // MLA projections (q_a, q_b, kv_a replicated, gate, o).
+        let q_a_elems = hidden * (self.base.q_latent / tp);
+        let q_b_elems = self.base.q_latent * (heads_local * (self.base.nope + self.base.rope));
+        let kv_a_elems = hidden * (self.base.latent + self.base.rope);
+        let mla_gate_elems = hidden * heads_local;
+        let mla_o_elems = kda_local * hidden;
+        let mla = mla_layers as f64
+            * (b(q_a_elems + q_b_elems + kv_a_elems, plan.mla_qkv_bpw)
+                + b(mla_o_elems, plan.mla_o_bpw)
+                + b(mla_gate_elems, plan.kda_b_bpw));
+
+        let dense_mlp = dense_layers as f64 * 3.0 * b(hidden * dense_ffn_local, plan.dense_mlp_bpw);
+        let shared = moe_layers as f64 * 3.0 * b(hidden * ffn_local, plan.shared_bpw);
+        // Replicated router: [hidden, experts] per MoE layer.
+        let router = moe_layers as f64 * b(hidden * self.base.experts, plan.router_bpw);
+        // LM head: 1x verify + 2x MTP draft (MTP-2 steady state).
+        let head_elems = vocab_local * hidden;
+        let head = b(head_elems, plan.head_verify_bpw) + 2.0 * b(head_elems, plan.head_draft_bpw);
+
+        DenseFootprint {
+            kda_qkv_mb: kda_qkv / 1e6,
+            kda_fg_mb: kda_fg / 1e6,
+            kda_o_mb: kda_o / 1e6,
+            kda_b_mb: kda_b / 1e6,
+            mla_mb: mla / 1e6,
+            dense_mlp_mb: dense_mlp / 1e6,
+            shared_mb: shared / 1e6,
+            router_mb: router / 1e6,
+            head_mb: head / 1e6,
+        }
     }
 }
 
-/// KDA with a full-rank decay projection.
+/// Per-role bitwidth and low-rank policy for Ling-3.2 dense + head projections.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseBitPlan {
+    /// Bits per weight for KDA `q, k, v` projections.
+    pub kda_qkv_bpw: f64,
+    /// Bitwidth for full-rank KDA `f`, `g` gates.
+    pub kda_fg_bpw: f64,
+    /// Bits per weight for KDA `o_proj`.
+    pub kda_o_bpw: f64,
+    /// Bits per weight for tiny KDA `b_proj` and MLA `g_proj`.
+    pub kda_b_bpw: f64,
+    /// Bits per weight for MLA `q_a, q_b, kv_a`.
+    pub mla_qkv_bpw: f64,
+    /// Bits per weight for MLA `o_proj`.
+    pub mla_o_bpw: f64,
+    /// Bits per weight for first-4 dense MLPs.
+    pub dense_mlp_bpw: f64,
+    /// Bits per weight for shared experts (`gate, up, down`).
+    pub shared_bpw: f64,
+    /// Bits per weight for MoE routers.
+    pub router_bpw: f64,
+    /// Effective bits per weight for verify LM head read.
+    pub head_verify_bpw: f64,
+    /// Effective bits per weight for draft LM head.
+    pub head_draft_bpw: f64,
+    /// Optional ASVD rank for KDA `f_proj`.
+    pub asvd_f_rank: Option<u64>,
+    /// Optional ASVD rank for KDA `g_proj`.
+    pub asvd_g_rank: Option<u64>,
+    /// Bits per weight for ASVD low-rank factors `A_r, B_r`.
+    pub asvd_bpw: f64,
+    /// Optional residual bitwidth for `W - A_r B_r`.
+    pub asvd_res_bpw: f64,
+}
+
+impl DenseBitPlan {
+    /// Stock baseline: MXINT8 dense, BF16 router and head.
+    pub fn baseline_mxint8() -> Self {
+        Self {
+            kda_qkv_bpw: 8.25,
+            kda_fg_bpw: 8.25,
+            kda_o_bpw: 8.25,
+            kda_b_bpw: 8.25,
+            mla_qkv_bpw: 8.25,
+            mla_o_bpw: 8.25,
+            dense_mlp_bpw: 8.25,
+            shared_bpw: 8.25,
+            router_bpw: 16.0,
+            head_verify_bpw: 16.0,
+            head_draft_bpw: 16.0,
+            asvd_f_rank: None,
+            asvd_g_rank: None,
+            asvd_bpw: 0.0,
+            asvd_res_bpw: 0.0,
+        }
+    }
+
+    /// Mixed-bit Hadamard EXLR8 dense with Q8_0 router and DualHead.
+    pub fn exlr8_mixed() -> Self {
+        Self {
+            kda_qkv_bpw: 3.5,
+            kda_fg_bpw: 2.5,
+            kda_o_bpw: 4.0,
+            kda_b_bpw: 8.25,
+            mla_qkv_bpw: 3.5,
+            mla_o_bpw: 4.0,
+            dense_mlp_bpw: 4.0,
+            shared_bpw: 3.0,
+            router_bpw: 8.5, // Q8_0 = 34 B / 32 elems = 8.5 bpw
+            // DualHead INT4 screen plus 5.6% BF16 verify rescore.
+            head_verify_bpw: 4.75 + 0.056 * 16.0,
+            head_draft_bpw: 4.75,
+            asvd_f_rank: None,
+            asvd_g_rank: None,
+            asvd_bpw: 0.0,
+            asvd_res_bpw: 0.0,
+        }
+    }
+
+    /// Mixed-bit EXLR8 dense stacked with ASVD KDA gates.
+    pub fn exlr8_mixed_asvd(r_f: u64, r_g: u64, res_bpw: f64) -> Self {
+        Self {
+            asvd_f_rank: Some(r_f),
+            asvd_g_rank: Some(r_g),
+            asvd_bpw: 4.0,
+            asvd_res_bpw: res_bpw,
+            ..Self::exlr8_mixed()
+        }
+    }
+}
+
+/// Breakdown of per-rank dense + head MB/step for a Ling-3.2 configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseFootprint {
+    pub kda_qkv_mb: f64,
+    pub kda_fg_mb: f64,
+    pub kda_o_mb: f64,
+    pub kda_b_mb: f64,
+    pub mla_mb: f64,
+    pub dense_mlp_mb: f64,
+    pub shared_mb: f64,
+    pub router_mb: f64,
+    pub head_mb: f64,
+}
+
+impl DenseFootprint {
+    pub fn total_mb(&self) -> f64 {
+        self.kda_qkv_mb
+            + self.kda_fg_mb
+            + self.kda_o_mb
+            + self.kda_b_mb
+            + self.mla_mb
+            + self.dense_mlp_mb
+            + self.shared_mb
+            + self.router_mb
+            + self.head_mb
+    }
+
+    pub fn total_gb(&self) -> f64 {
+        self.total_mb() / 1e3
+    }
+
+    /// Speed-of-light lower bound (ms/step) on GB10 273 GB/s LPDDR5x.
+    pub fn gb10_sol_ms(&self) -> f64 {
+        self.total_mb() / 273.0
+    }
+}
+
+/// Input gauge convention for dense projections (`PreRotated` shares one `hadamard(128)`).
+pub trait DenseGauge: Dense {
+    const PRE_ROTATED: bool = false;
+}
+
+/// Applies `D` to an unrotated activation, inserting `hadamard(ROTATION)` when `D::PRE_ROTATED`.
+struct UnrotatedInput<'a, D: DenseGauge>(&'a D);
+
+impl<D: DenseGauge> Weights for UnrotatedInput<'_, D> {
+    fn declare(_: &Model, _: &mut Vec<PathSeg>, _: &[DimExpr]) -> Self {
+        unreachable!("UnrotatedInput is a borrowing adapter")
+    }
+}
+
+impl<D: DenseGauge> Dense for UnrotatedInput<'_, D> {
+    fn apply(&self, x: &Tensor) -> Tensor {
+        if D::PRE_ROTATED {
+            self.0.apply(&x.hadamard(ROTATION))
+        } else {
+            self.0.apply(x)
+        }
+    }
+}
+
+impl DenseGauge for Linear {}
+impl DenseGauge for Rotated {}
+impl DenseGauge for PreRotated {
+    const PRE_ROTATED: bool = true;
+}
+
+/// Factored `x -> (x @ a) @ b` gate projection.
+#[allow(dead_code)]
+pub(crate) struct Factored<D: Dense = Linear, const SLOT: u8 = 0> {
+    pub a: D,
+    pub b: D,
+}
+
+/// ASVD-factored KDA decay gate (`f.a`, `f.b`).
+#[allow(dead_code)]
+pub(crate) type FactoredF<D = Linear> = Factored<D, 0>;
+/// ASVD-factored KDA output gate (`g.a`, `g.b`).
+#[allow(dead_code)]
+pub(crate) type FactoredG<D = Linear> = Factored<D, 1>;
+
+impl<D: Dense, const SLOT: u8> Weights for Factored<D, SLOT> {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        let [inp, out] = match shape {
+            [inp, out] => [inp.clone(), out.clone()],
+            _ => panic!("{path:?}: Factored expects [in, out] shape"),
+        };
+        let rank: DimExpr = match SLOT {
+            0 => KDA_F_RANK.into(),
+            1 => KDA_G_RANK.into(),
+            _ => panic!("unsupported Factored slot {SLOT}"),
+        };
+        Self {
+            a: part(m, path, "a", &[inp, rank.clone()]),
+            b: part(m, path, "b", &[rank, out]),
+        }
+    }
+}
+
+impl<D: DenseGauge, const SLOT: u8> Dense for Factored<D, SLOT> {
+    fn apply(&self, x: &Tensor) -> Tensor {
+        let low = self.a.apply(x);
+        if D::PRE_ROTATED {
+            self.b.apply(&low.hadamard(ROTATION))
+        } else {
+            self.b.apply(&low)
+        }
+    }
+}
+
+impl<D: DenseGauge, const SLOT: u8> DenseGauge for Factored<D, SLOT> {
+    const PRE_ROTATED: bool = D::PRE_ROTATED;
+}
+
+/// Decay projection supporting fused `KDA_DECAY` and rotated dense.
+pub trait KdaDecay: DenseGauge {
+    fn eval_decay(
+        &self,
+        m: &Model,
+        h: &Tensor,
+        dt_bias: &Vector,
+        a_log: &Vector,
+        lower: f32,
+        heads: [DimName; 2],
+    ) -> Tensor;
+}
+
+impl KdaDecay for Linear {
+    fn eval_decay(
+        &self,
+        m: &Model,
+        h: &Tensor,
+        dt_bias: &Vector,
+        a_log: &Vector,
+        lower: f32,
+        heads: [DimName; 2],
+    ) -> Tensor {
+        let stored = [self.stored(), dt_bias.stored(), a_log.stored()];
+        kda::decay(m, h, (self, dt_bias, stored), lower, heads)
+    }
+}
+
+impl KdaDecay for Factored<Linear, 0> {
+    fn eval_decay(
+        &self,
+        m: &Model,
+        h: &Tensor,
+        dt_bias: &Vector,
+        a_log: &Vector,
+        lower: f32,
+        heads: [DimName; 2],
+    ) -> Tensor {
+        let low = h.matmul(&self.a);
+        let stored = [self.b.stored(), dt_bias.stored(), a_log.stored()];
+        kda::decay(m, &low, (&self.b, dt_bias, stored), lower, heads)
+    }
+}
+
+macro_rules! impl_logit_decay {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl KdaDecay for $t {
+                fn eval_decay(
+                    &self,
+                    _m: &Model,
+                    h: &Tensor,
+                    dt_bias: &Vector,
+                    a_log: &Vector,
+                    lower: f32,
+                    heads: [DimName; 2],
+                ) -> Tensor {
+                    kda::decay_from_logits(self.apply(h), dt_bias, a_log, lower, heads)
+                }
+            }
+        )+
+    };
+}
+
+impl_logit_decay!(Rotated, PreRotated, Factored<Rotated, 0>, Factored<PreRotated, 0>);
+
+/// KDA parameterized over dense `D` and gates `F`, `G`.
 #[derive(Weights)]
-struct Kda {
+struct Kda<D: DenseGauge = Linear, F: KdaDecay = D, G: DenseGauge = D> {
     #[shape(Hidden)]
     pub norm: Norm,
     #[shape(Hidden, Heads * HeadDim)]
-    pub q: Linear,
+    pub q: D,
     #[shape(Hidden, Heads * HeadDim)]
-    pub k: Linear,
+    pub k: D,
     #[shape(Hidden, Heads * HeadDim)]
-    pub v: Linear,
+    pub v: D,
     #[shape(Heads * HeadDim, WINDOW)]
     pub conv_q: Taps,
     #[shape(Heads * HeadDim, WINDOW)]
@@ -252,7 +625,7 @@ struct Kda {
     #[shape(Heads * HeadDim, WINDOW)]
     pub conv_v: Taps,
     #[shape(Hidden, Heads * HeadDim)]
-    pub f: Linear,
+    pub f: F,
     #[shape(Heads * HeadDim)]
     pub dt_bias: Vector,
     #[shape(Heads)]
@@ -260,20 +633,20 @@ struct Kda {
     #[shape(Hidden, Heads)]
     pub b: Linear,
     #[shape(Hidden, Heads * HeadDim)]
-    pub g: Linear,
+    pub g: G,
     #[shape(HeadDim)]
     pub o_norm: Norm,
     #[shape(Heads * HeadDim, Hidden)]
-    pub o: Linear,
+    pub o: D,
 }
 
-/// Full Ling weights.
+/// Full Ling weights over `E`, `D`, `F`, `G`.
 #[derive(Weights)]
-struct Bailing<E: ExpertSet> {
+struct Bailing<E: ExpertSet, D: DenseGauge = Linear, F: KdaDecay = D, G: DenseGauge = D> {
     #[shape(Vocab, Hidden)]
     pub embed: Embed,
     #[shape(KDA_LAYERS)]
-    pub kda: Vec<Kda>,
+    pub kda: Vec<Kda<D, F, G>>,
     /// The MLA layers, with `norm` as their input norm.
     #[shape(MLA_LAYERS)]
     pub mla: Vec<Attention>,
@@ -283,9 +656,9 @@ struct Bailing<E: ExpertSet> {
     #[shape(Layers, Hidden)]
     pub mlp_norm: Vec<Norm>,
     #[shape(DENSE_LAYERS, Hidden, DENSE_FFN)]
-    pub dense: Vec<Swiglu>,
+    pub dense: Vec<Swiglu<D>>,
     #[shape(MOE_LAYERS)]
-    pub moe: Vec<MoeOf<E>>,
+    pub moe: Vec<MoeOf<E, D>>,
     #[shape(Hidden)]
     pub norm: Norm,
     #[shape(Hidden, Vocab)]
@@ -337,19 +710,23 @@ pub fn route(
     [ids, gates]
 }
 
-/// A SwiGLU MLP, clamped when `limit` is set.
-fn shared_mlp(s: &Swiglu, h: &Tensor, limit: Option<f32>) -> Tensor {
-    match limit {
-        Some(lim) => clamp_join(h.matmul(&s.gate), h.matmul(&s.up), lim).matmul(&s.down),
-        None => {
-            let [out, _] = s.eval_tapped(h);
-            out
-        }
+/// A SwiGLU MLP over `D`, clamped when `limit` is set.
+fn shared_mlp<D: DenseGauge>(s: &Swiglu<D>, h: &Tensor, limit: Option<f32>) -> Tensor {
+    let h_rot = D::PRE_ROTATED.then(|| h.hadamard(ROTATION));
+    let h_in = h_rot.as_ref().unwrap_or(h);
+    let inner = match limit {
+        Some(lim) => clamp_join(s.gate.apply(h_in), s.up.apply(h_in), lim),
+        None => s.gate.apply(h_in).act(Act::Silu).mul(&s.up.apply(h_in)),
+    };
+    if D::PRE_ROTATED {
+        s.down.apply(&inner.hadamard(ROTATION))
+    } else {
+        s.down.apply(&inner)
     }
 }
 
-pub(crate) fn apply_moe<E: ExpertSet>(
-    w: &MoeOf<E>,
+pub(crate) fn apply_moe<E: ExpertSet, D: DenseGauge>(
+    w: &MoeOf<E, D>,
     m: &Model,
     c: &Config,
     l: usize,
@@ -393,7 +770,12 @@ impl Pass<'_> {
         }
     }
 
-    fn kda(&self, slot: usize, w: &Kda, h: &Tensor) -> Tensor {
+    fn kda<D: DenseGauge, F: KdaDecay, G: DenseGauge>(
+        &self,
+        slot: usize,
+        w: &Kda<D, F, G>,
+        h: &Tensor,
+    ) -> Tensor {
         let (m, c) = (self.m, self.c);
         let step = self.step.as_ref().map(|(slots, caches)| {
             let at = &caches[slot];
@@ -402,11 +784,33 @@ impl Pass<'_> {
         let lead = self.lead();
         let heads = (&lead[..], [Heads, HeadDim]);
         let width = c.base.stack.head_dim as f32;
+        let h_rot =
+            (D::PRE_ROTATED || F::PRE_ROTATED || G::PRE_ROTATED).then(|| h.hadamard(ROTATION));
+        let input_for = |pre: bool| {
+            if pre {
+                h_rot.as_ref().expect("pre-rotated input")
+            } else {
+                h
+            }
+        };
         let taps = [&w.conv_q, &w.conv_k, &w.conv_v];
-        let [q, k, v] = kda::qkv(h, [&w.q, &w.k, &w.v], taps, heads, width, step);
-        let stored = [w.f.stored(), w.dt_bias.stored(), w.a_log.stored()];
-        let parts = (&w.f, &w.dt_bias, stored);
-        let decay = kda::decay(m, h, parts, c.gate_lower_bound, [Heads, HeadDim])
+        let [q, k, v] = kda::qkv(
+            input_for(D::PRE_ROTATED),
+            [&w.q, &w.k, &w.v],
+            taps,
+            heads,
+            width,
+            step,
+        );
+        let decay =
+            w.f.eval_decay(
+                m,
+                input_for(F::PRE_ROTATED),
+                &w.dt_bias,
+                &w.a_log,
+                c.gate_lower_bound,
+                [Heads, HeadDim],
+            )
             .reshape(cat(&lead, [Heads.into(), HeadDim.into()]));
         let rate = h.matmul(&w.b).act(Act::Sigmoid);
         let by = NormGate {
@@ -415,12 +819,18 @@ impl Pass<'_> {
             act: Act::Sigmoid,
             gate_first: true,
         };
-        let z = h.matmul(&w.g);
+        let z = w.g.apply(input_for(G::PRE_ROTATED));
         let gates = [&decay, &rate];
-        kda::mix(m, [&q, &k, &v], gates, heads, (&by, &z), &w.o, width, step)
+        let o = UnrotatedInput(&w.o);
+        kda::mix(m, [&q, &k, &v], gates, heads, (&by, &z), &o, width, step)
     }
 
-    fn layer<E: ExpertSet>(&self, w: &Bailing<E>, l: usize, x: &Tensor) -> Tensor {
+    fn layer<E: ExpertSet, D: DenseGauge, F: KdaDecay, G: DenseGauge>(
+        &self,
+        w: &Bailing<E, D, F, G>,
+        l: usize,
+        x: &Tensor,
+    ) -> Tensor {
         let (m, c) = (self.m, self.c);
         let (slot, eps) = (c.slot(l), c.base.eps);
         let slots = self.step.as_ref().map(|(s, _)| *s);
@@ -456,9 +866,9 @@ impl Pass<'_> {
     }
 
     /// Logits, and joined 1-based layer taps when requested.
-    fn logits<E: ExpertSet>(
+    fn logits<E: ExpertSet, D: DenseGauge, F: KdaDecay, G: DenseGauge>(
         &self,
-        w: &Bailing<E>,
+        w: &Bailing<E, D, F, G>,
         tokens: &Tensor,
         taps: &[u64],
     ) -> (Tensor, Option<Tensor>) {
@@ -489,8 +899,13 @@ impl Pass<'_> {
 
 /// One forward entry: tokens and positions in, logits out.
 pub fn program<E: ExpertSet>(c: &Config) -> Graph {
+    program_with::<E, Linear, Linear, Linear>(c)
+}
+
+/// Forward entry parameterized over `D`, `F`, and `G`.
+pub fn program_with<E: ExpertSet, D: DenseGauge, F: KdaDecay, G: DenseGauge>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
-    let w: Bailing<E> = tessera_trace::declare(&m);
+    let w: Bailing<E, D, F, G> = tessera_trace::declare(&m);
     let [tokens, positions] = tokens(&m);
     let pass = Pass {
         m: &m,
@@ -504,13 +919,18 @@ pub fn program<E: ExpertSet>(c: &Config) -> Graph {
 
 /// One step entry: ragged rows in, tokens and logits out.
 pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
+    stepper_with::<E, Linear, Linear, Linear>(c)
+}
+
+/// Step entry parameterized over `D`, `F`, and `G`.
+pub fn stepper_with<E: ExpertSet, D: DenseGauge, F: KdaDecay, G: DenseGauge>(c: &Config) -> Graph {
     let mut dims = c.dims();
     dims.push(Dim {
         name: Rows,
         size: Size::Bounded(c.base.stack.max_context),
     });
     let m = Model::new(dims);
-    let w: Bailing<E> = tessera_trace::declare(&m);
+    let w: Bailing<E, D, F, G> = tessera_trace::declare(&m);
     let masked = c.base.stack.steps == Steps::Masked;
     let ([tok, pos, slots], _, allowed) = step_ports_with(&m, masked, None);
     let conv_ty = TensorType::new(
