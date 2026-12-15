@@ -256,7 +256,9 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None => (up_reads[0], up.x_bf16, None),
     };
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
-    let knob_sk = super::moe_decode::eff_split_k(tree, tgt, &tune, (up.n / BLOCK) * max_slots);
+    let base_ctas = (up.n / BLOCK) * max_slots;
+    let (knob_sk, _) =
+        super::moe_decode::decode_knob_sk(tree, tgt, &tune, [up.n, total_rows, ex, 1], base_ctas);
     let split_k = pick_plain_split_k(up.k, up.n, max_slots, knob_sk);
     let (w_t, out_dim) = (down_reads[4], down.n);
     let coded = CodedChain {

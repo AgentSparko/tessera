@@ -626,6 +626,10 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if rpe > 0 && pre_min == ex * 24 {
         pre_min = ex * rpe;
     }
+    if !is_set("min_rows_per_expert") && sm_arch(&tree.chip) == Some(121) {
+        let dec_max = crate::moe_decode::DecodeMoeTune::at(&tree.knobs, tgt).max_rows();
+        pre_min = pre_min.min(dec_max.saturating_add(1).saturating_mul(m.k_top));
+    }
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }

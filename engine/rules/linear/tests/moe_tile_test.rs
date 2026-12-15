@@ -2,8 +2,8 @@
 
 use tessera_graph::{Dim, DimName::Rows, DimName::Segments, DimName::Seqs};
 use tessera_linear::trellis_form::{
-    allow_split_k, batch_seqs, batched_sk_cap, exp_active_tiles, experts_from_share, is_batched,
-    pick_pf_bm, rpe_at_most,
+    allow_split_k, batch_seqs, batched_sk_cap, cta_target_sk, exp_active_tiles, experts_from_share,
+    is_batched, pick_pf_bm, rpe_at_most,
 };
 use tessera_lower::{Pins, Share, Tree, kept::Dense};
 use tessera_testkit::graphs::linear;
@@ -32,6 +32,10 @@ fn bm_and_sk() {
     assert_eq!(batched_sk_cap([1536, 128, 256, 128, 2], [true, false], 6, rtx).map(|(_, k)| k), Some(6));
     assert_eq!(batched_sk_cap([1536, 128, 256, 128, 2], [true, true], 6, gb), Some((128, 6)));
     assert_eq!(batched_sk_cap([1536, 128, 256, 128, 2], [true, false], 6, [0, 0]), Some((128, 6)));
+    assert_eq!([8, 24, 64, 128, 256].map(|r| cta_target_sk([384, r, 512, 2], 8, 384, false)), [8, 3, 2, 1, 1]);
+    assert_eq!([8, 24, 64, 128, 256].map(|r| cta_target_sk([640, r, 512, 2], 8, 384, false)), [5, 2, 1, 1, 1]);
+    assert_eq!(cta_target_sk([384, 128, 512, 2], 8, 384, true), 8);
+    assert_eq!(cta_target_sk([384, 128, 512, 2], 8, 0, false), 8);
     let g = linear(&[Dim::bounded(Seqs, 64), Dim::bounded(Segments, 64), Dim::bounded(Rows, 4096)], 128, 128);
     let mk = |sq, sg, r| Tree::new(&g, 0, &[(Seqs, sq), (Segments, sg), (Rows, r)], &Pins::default(), &Dense).unwrap();
     assert_eq!((batch_seqs(&mk(64, 1, 4096)), is_batched(&mk(64, 1, 4096))), (1, false));

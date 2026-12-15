@@ -209,3 +209,16 @@ fn summed_k_loopback() {
             .all(|(a, b)| (a - b).abs() < 1e-5)
     );
 }
+
+#[test]
+#[rustfmt::skip]
+fn ling_sm121_dispatch() {
+    use tessera_rule_cases::testing::trellis::{grid, low, moe_dev, moe_graph, moe_spec, sm120};
+    let mut gb10 = sm120("NVIDIA GB10", 48, 273e9); gb10.arch = "sm_121".into(); let dev = moe_dev(&gb10, tessera_lower::Compute::Bf16, "trellis_k4_mul1", true);
+    let (mut ovr, mut raw) = (dev.clone(), dev.clone()); ovr.knobs.set("picked_trellis_decode:fc1_split_k", 4).unwrap(); raw.knobs.set("picked_trellis_decode:fc1_sk_target", 0).unwrap();
+    for (ffn, want_sk) in [(384usize, [8usize, 3, 2, 1, 1]), (640, [5, 2, 1, 1, 1])] {
+        let g = moe_graph(moe_spec([512, 8, 4096, ffn], [true, true], None, true), None);
+        for (m, sk) in [1u64, 3, 8, 16, 32].into_iter().zip(want_sk) { let p = low(&g, m, &dev); assert!(p.steps.iter().any(|s| s.rule == "picked_trellis_decode") && grid(&p, "picked_trellis_dec_fc1").1 == (ffn / 128) * 2 * sk); }
+        assert_eq!((grid(&low(&g, 16, &ovr), "picked_trellis_dec_fc1").1, grid(&low(&g, 16, &raw), "picked_trellis_dec_fc1").1), ((ffn / 128) * 2 * 4, (ffn / 128) * 2 * if ffn > 384 { 6 } else { 8 }));
+        for m in [40u64, 64, 128] { let p = low(&g, m, &dev); assert!(p.steps.iter().any(|s| s.rule == "picked_trellis_moe_prefill") && p.steps.iter().any(|s| s.kernel.name() == "picked_trellis_group" && s.kernel.sizes()[2] == 16)); } }
+}
