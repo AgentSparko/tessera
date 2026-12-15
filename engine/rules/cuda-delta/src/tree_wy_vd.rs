@@ -11,6 +11,18 @@ pub const VD_BF16_COND_TOL: f32 = 1e-4;
 const VD_BF16_ABS_FLOOR: f32 = 1e-5;
 /// Scale-invariant cosine floor matching `Compute::Bf16` scalar WY.
 pub const VD_BF16_COS_MIN: f32 = 0.999;
+const VD_OP_MIN: f32 = 1e-18;
+const VD_OP_MAX: f32 = 1e12;
+const VD_K_MAX: f32 = 64.0;
+const VD_BETA_MAX: f32 = 16.0;
+
+fn vd_op_ok(x: f32, hi: f32) -> bool {
+    x == 0.0 || (VD_OP_MIN..=hi).contains(&x.abs())
+}
+
+fn vd_scaled_ok(x: f32, g: f32, hi: f32) -> bool {
+    x == 0.0 || (vd_op_ok(x, hi) && (VD_OP_MIN..=hi).contains(&(x * g).abs()))
+}
 
 /// Conditioning-aware BF16 closeness gate using L1 term norm.
 pub fn vd_bf16_close(got: f32, want: f32, cond_l1: f32) -> bool {
@@ -68,7 +80,13 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     let (m, dk, dv) = (inp.parents.len(), inp.dk, inp.dv);
     assert!(m > 0 && m <= 32 && leaf < m);
 
-    if inp.decay.iter().any(|&x| !fast_decay(x)) {
+    if inp.decay.iter().any(|&x| !fast_decay(x))
+        || inp.rate.iter().any(|&b| !vd_op_ok(b, VD_BETA_MAX))
+        || inp.k.iter().any(|&x| !vd_op_ok(x, VD_K_MAX))
+        || inp.q.iter().any(|&x| !vd_op_ok(x, VD_K_MAX))
+        || inp.v.iter().any(|&x| !vd_op_ok(x, VD_OP_MAX))
+        || inp.state0.iter().any(|&x| !vd_op_ok(x, VD_OP_MAX))
+    {
         return serial_tree_kda(inp, leaf);
     }
     let mut anc = vec![0u32; m];
@@ -102,6 +120,17 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
         }
     }
 
+    let min_c: Vec<f32> = (0..dk)
+        .map(|d| c_buf.iter().map(|r| r[d]).fold(0.0f32, f32::min))
+        .collect();
+    for (t, cb) in c_buf.iter().enumerate() {
+        for (d, &mc) in min_c.iter().enumerate() {
+            let (kv, qv) = (inp.k[t * dk + d], inp.q[t * dk + d]);
+            if !vd_scaled_ok(kv, mc.exp(), VD_K_MAX) || !vd_scaled_ok(qv, cb[d].exp(), VD_K_MAX) {
+                return serial_tree_kda(inp, leaf);
+            }
+        }
+    }
     let root_g = |t: usize, d: usize| -> f32 { c_buf[t][d].exp() };
     let pair_g = |t: usize, j: usize, d: usize| -> f32 {
         let diff = c_buf[t][d] - c_buf[j][d];
@@ -381,8 +410,31 @@ pub fn verify_vd_special() {
     assert_eq!(wyu.out, rfu.out);
     assert_eq!(wyu.leaf_state, rfu.leaf_state);
     assert!(wyu.out[dv].is_finite() && (wyu.out[dv] - 6.813_557e12).abs() / 6.813_557e12 < 1e-4);
+    // Finite q=k=2^70, v=2^-70 where q*k overflows f32.
+    let (mut qo, mut ko, mut vo) = (vec![0.0; dk], vec![0.0; dk], vec![0.0; dv]);
+    (qo[0], ko[0], vo[0]) = (2.0f32.powi(70), 2.0f32.powi(70), 2.0f32.powi(-70));
+    let inp_o = TreeWyInput {
+        q: &qo,
+        k: &ko,
+        v: &vo,
+        decay: &vec![0.0; dk],
+        rate: &[1.0],
+        parents: &[TREE_ROOT],
+        state0: &vec![0.0; dk * dv],
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let (wyo, rfo) = (eval_vd_tree(&inp_o, 0), serial_tree_kda(&inp_o, 0));
+    assert_eq!(wyo.out, rfo.out);
+    assert_eq!(wyo.leaf_state, rfo.leaf_state);
+    assert!(wyo.out[0] == 2.0f32.powi(70) && wyo.leaf_state[0] == 1.0);
     for ts in [
-        &[(1.0, -1.0, 1024.0), (1.0, 0.0, -376.7085)][..],
+        &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
+        &[(2.0f32.powi(-40), -80.0, 1e12)],
+        &[(2.0f32.powi(-22), -80.0, 1e10)],
+        &[(1.0, -40.0, 1e12)],
+        &[(1.0, -1.0, 1024.0), (1.0, 0.0, -376.7085)],
         &[
             (1.0, -1.0, 16.03125),
             (1.0, 0.0, -5.8975),
@@ -427,14 +479,30 @@ pub fn verify_vd_bf16(terms: &[(f32, f32, f32)]) -> (f32, f32, f32) {
         dv,
     };
     let rf = serial_tree_kda(&inp, 3);
+    // Replay sequentially when operands leave MMA domain.
+    let mut bad = false;
+    let mut cond_l1 = 0.0f32;
+    for d in 0..dk {
+        let (qd, gd, s0) = (q[d], decay[d], state0[d * dv]);
+        let g = gd.exp();
+        if !fast_decay(gd) || !vd_op_ok(s0, VD_OP_MAX) || !vd_scaled_ok(qd, g, VD_K_MAX) {
+            bad = true;
+        }
+        cond_l1 += ((s0 * g) * qd).abs();
+    }
+    if bad {
+        let seq_out = (0..dk).fold(0.0f32, |acc, d| {
+            acc + (state0[d * dv] * decay[d].exp()) * q[d]
+        });
+        return (seq_out, rf.out[0], cond_l1);
+    }
     // Device splits `q*exp(c_cum)` and `s0` into BF16 `hi+lo` pairs.
-    let (mut hi_acc, mut lo_acc, mut cond_l1) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut hi_acc, mut lo_acc) = (0.0f32, 0.0f32);
     for d in 0..dk {
         let (qt, s0) = (q[d] * decay[d].exp(), state0[d * dv]);
         let ((qh, ql), (sh, sl)) = (bf16_hilo(qt), bf16_hilo(s0));
         hi_acc += qh * sh + qh * sl;
         lo_acc += ql * sh;
-        cond_l1 += (qt * s0).abs();
     }
     (hi_acc + lo_acc, rf.out[0], cond_l1)
 }

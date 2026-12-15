@@ -529,10 +529,13 @@ TESSERA_FN void twy_vd_kpair(const u32* row_idx, const float c_cum[TWY_CHUNK][TW
     if (a0 < cnt) { float2 kv = twy_load_pair(k, (u64(row_idx[a0]) * u64(kv_heads) + u64(kh)) * 64ull + u64(dp), k_fmt); k00 = kv.x * __expf(c_cum[cnt - 1u][d0] - c_cum[a0][d0]); k10 = kv.y * __expf(c_cum[cnt - 1u][d0 + 1u] - c_cum[a0][d0 + 1u]); }
     if (a1 < cnt) { float2 kv = twy_load_pair(k, (u64(row_idx[a1]) * u64(kv_heads) + u64(kh)) * 64ull + u64(dp), k_fmt); k01 = kv.x * __expf(c_cum[cnt - 1u][d0] - c_cum[a1][d0]); k11 = kv.y * __expf(c_cum[cnt - 1u][d0 + 1u] - c_cum[a1][d0 + 1u]); }
 }
+TESSERA_FN bool twy_vd_ok(float x, float hi) { return (x == 0.0f) || (fabsf(x) >= 1e-18f && fabsf(x) <= hi); }
+TESSERA_FN bool twy_vd_sok(float x, float e, float hi) { float xe = x * e; return (x == 0.0f) || (fabsf(x) >= 1e-18f && fabsf(x) <= hi && fabsf(xe) >= 1e-18f && fabsf(xe) <= hi); }
 template <bool COMMIT, bool TAKE_LO, typename Smem>
-TESSERA_FN void twy_vd_pack_kq(
+TESSERA_FN bool twy_vd_pack_kq(
     Smem& sm, const float c_cum[TWY_CHUNK][TWY_DK], const void* q, const void* k,
     u32 kv_heads, u32 kh, u32 cnt, u32 q_fmt, u32 k_fmt, bool short_c, u32 tid) {
+    bool bad = false;
 #pragma unroll 1
     for (u32 it = 0u, nit = (COMMIT && short_c) ? 8u : 16u; it < nit; it++) {
         u32 lin = tid + (it << 7u), r = lin >> 6u, cu = lin & 63u;
@@ -541,28 +544,29 @@ TESSERA_FN void twy_vd_pack_kq(
             u64 pair = (u64(twy_row(sm, r)) * u64(kv_heads) + u64(kh)) * 64ull + u64(cu);
             float e0 = __expf(c_cum[r][d0]), e1 = __expf(c_cum[r][d0 + 1u]);
             float2 kv = twy_load_pair(k, pair, k_fmt);
-            twy_pack_hilo(kv.x * e0, kv.y * e1, hi, lo);
-            sm.buf_k[r][sw] = TAKE_LO ? lo : hi;
+            if constexpr (!TAKE_LO) { float el0 = __expf(c_cum[cnt - 1u][d0]), el1 = __expf(c_cum[cnt - 1u][d0 + 1u]); if (!twy_vd_sok(kv.x, el0, 64.0f) || !twy_vd_sok(kv.y, el1, 64.0f)) bad = true; }
+            twy_pack_hilo(kv.x * e0, kv.y * e1, hi, lo); sm.buf_k[r][sw] = TAKE_LO ? lo : hi;
             if constexpr (!COMMIT) {
                 float2 qv = twy_load_pair(q, pair, q_fmt);
-                twy_pack_hilo(qv.x * e0, qv.y * e1, hi, lo);
-                sm.work_a.buf_q[r][sw] = TAKE_LO ? lo : hi;
+                if constexpr (!TAKE_LO) if (!twy_vd_sok(qv.x, e0, 64.0f) || !twy_vd_sok(qv.y, e1, 64.0f)) bad = true;
+                twy_pack_hilo(qv.x * e0, qv.y * e1, hi, lo); sm.work_a.buf_q[r][sw] = TAKE_LO ? lo : hi;
             }
         }
     }
-    __syncthreads();
+    if constexpr (TAKE_LO) __syncthreads();
+    return bad;
 }
 template <typename Smem>
-TESSERA_FN bool twy_scan_vd(Smem& sm, float c_cum[TWY_CHUNK][TWY_DK], const void* decay, const void* rate, u32 heads, u32 h, u32 cnt, u32 g_fmt, u32 r_fmt, u32 tid) {
+TESSERA_FN bool twy_scan_vd(Smem& sm, float c_cum[TWY_CHUNK][TWY_DK], const void* v, const void* decay, const void* rate, u32 heads, u32 h, u32 width, u32 v_base, u32 cnt, u32 v_fmt, u32 g_fmt, u32 r_fmt, u32 tid) {
     bool bad = false; float acc = 0.0f;
 #pragma unroll 1
     for (u32 r = 0u; r < cnt; r++) {
         u64 rh = u64(twy_row(sm, r)) * u64(heads) + u64(h);
         float rg = twy_load_io(decay, rh * u64(TWY_DK) + u64(tid), g_fmt);
-        if (!(rg >= -80.0f && rg <= 0.0f)) bad = true;
-        else { acc += rg; if (!(acc >= -80.0f && acc <= 0.0f)) bad = true; }
+        if (!(rg >= -80.0f && rg <= 0.0f)) bad = true; else { acc += rg; if (!(acc >= -80.0f && acc <= 0.0f)) bad = true; }
         c_cum[r][tid] = acc;
-        if (tid == 0u) { float bv = twy_load_io(rate, rh, r_fmt); if (!(fabsf(bv) <= 16.0f)) bad = true; twy_aux(sm, 1u, r) = bv; twy_aux(sm, 2u, r) = 1.0f; }
+        if (tid < TWY_VTILE && v_base + tid < width && !twy_vd_ok(twy_load_io(v, rh * u64(width) + u64(v_base + tid), v_fmt), 1e12f)) bad = true;
+        if (tid == 0u) { float bv = twy_load_io(rate, rh, r_fmt); if (!twy_vd_ok(bv, 16.0f)) bad = true; twy_aux(sm, 1u, r) = bv; twy_aux(sm, 2u, r) = 1.0f; }
     }
     return bad;
 }
@@ -625,8 +629,11 @@ TESSERA_FN void twy_run(
             continue;
         }
         bool bad = false;
-        if constexpr (VEC_DECAY) bad = twy_scan_vd(sm, sm_full.c_cum, decay, rate, heads, h, cnt, g_fmt, r_fmt, tid);
-        else bad = (warp == 0u) && twy_scan_decay_rate<false>(sm, decay, rate, heads, h, cnt, g_fmt, r_fmt, lane);
+        if constexpr (VEC_DECAY) {
+            bad = twy_scan_vd(sm, sm_full.c_cum, v, decay, rate, heads, h, width, v_base, cnt, v_fmt, g_fmt, r_fmt, tid);
+#pragma unroll
+            for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < TWY_NT; ni++) for (u32 e = 0u; e < 4u; e++) if (!twy_vd_ok(s_reg[mi][ni][e], 1e12f)) bad = true;
+        } else bad = (warp == 0u) && twy_scan_decay_rate<false>(sm, decay, rate, heads, h, cnt, g_fmt, r_fmt, lane);
         if constexpr (COMMIT) bad |= twy_load_qk<false, false>(sm.buf_k, sm.buf_k, sm, nullptr, k, kv_heads, kh, cnt, 0u, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
         else bad |= twy_load_qk<false, true>(sm.buf_k, sm.work_a.buf_q, sm, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
         twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 0u, warp, g, t);
@@ -638,6 +645,8 @@ TESSERA_FN void twy_run(
         float pk[TWY_VH][4] = {{0.0f}}, pq[COMMIT ? 1u : TWY_VH][4] = {{0.0f}};
         if constexpr (VEC_DECAY) {
             bad |= twy_vd_tri<COMMIT>(sm, sm_full.c_cum, cnt, tid, warp, lane);
+            __syncthreads();
+            bad |= twy_vd_pack_kq<COMMIT, false>(sm, sm_full.c_cum, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, short_c, tid);
         } else if constexpr (COMMIT) {
             if (short_c) {
                 u32 sr0 = g, sr1 = g + 8u; float kk[2][4] = {{0}}, dkk[2][4];
@@ -672,7 +681,6 @@ TESSERA_FN void twy_run(
             }
             continue;
         }
-        if constexpr (VEC_DECAY) twy_vd_pack_kq<COMMIT, false>(sm, sm_full.c_cum, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, short_c, tid);
         if constexpr (COMMIT) {
             if (short_c) {
                 if constexpr (VEC_DECAY) { if (wm == 1u) twy_gemm_kq_s_k64<false>(pk[0], pq[0], a_k, 0u, a_s0, a_s1, 0u, wn << 3u); __syncthreads(); }

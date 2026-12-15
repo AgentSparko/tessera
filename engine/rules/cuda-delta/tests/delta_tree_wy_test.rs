@@ -342,4 +342,6 @@ fn twy_vd_tree_verify() {
     let (cg, cw, cl) = verify_vd_bf16(&[(1.0, -1.0, 16.0), (1.0, 0.0, -5.875)]);
     assert!(cg > 0.01 && cw > 0.01 && (cg - cw).abs() < 1e-4 && vd_bf16_close(cg, cw, cl));
     assert!((cg - cw).abs() / cw.abs() < 8e-3 && VD_BF16_COS_MIN > 0.99);
+    let (ug, uw, ul) = verify_vd_bf16(&[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))]);
+    assert!(ug == uw && uw > 3e-4 && vd_bf16_close(ug, uw, ul));
 }
