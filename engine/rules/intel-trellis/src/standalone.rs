@@ -9,9 +9,9 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Step, T, Tree, load_
 use tessera_mem::trellis::parse_mix_half;
 
 use crate::prefill::{
-    PRE_BM, PRE_BN, PRE_THREADS, PTR_OP_MASK, PTR_OTHER_BF16, PTR_PREP1, PreGroup, PreMma,
-    WT_MAX_K2, args_of, frag_len, max_pairs, max_tiles, pair_slots, pre_needs, pre_source_pair,
-    prep_bytes_pair, prep_shape,
+    PRE_BM, PRE_BN, PTR_OP_MASK, PTR_OTHER_BF16, PTR_PREP1, PreGroup, PreMma, WT_MAX_K2, args_of,
+    frag_len, max_pairs, max_tiles, pair_slots, pre_needs, pre_source_pair, prep_bytes_pair,
+    prep_cost, prep_shape,
 };
 use crate::tune::PickedPrefillTune;
 use crate::{BLOCK, INTEL_LACKS, parse_book, prefill_half_ok};
@@ -83,34 +83,13 @@ fn single_prep_launches(k: &SinglePrep, step: &Step) -> Vec<Launch> {
 }
 
 fn single_prep_load(k: &SinglePrep, _: usize) -> Option<Load> {
-    let (entries, slots, stride) = if k.pair {
-        (
-            max_pairs(k.total_rows, k.count),
-            pair_slots(k.total_rows, k.count),
-            4,
-        )
+    let sizes = [k.total_rows, k.hidden, k.count];
+    let scale = if k.turned != 0 {
+        8 * k.hidden * k.count
     } else {
-        let t = max_tiles(k.total_rows, k.count);
-        (t, t, 3)
+        0
     };
-    Some(Load {
-        threads: (k.hidden / BLOCK) * entries * PRE_THREADS,
-        group: PRE_THREADS,
-        trips: (k.hidden / BLOCK) as f64,
-        reads: vec![
-            ((if k.x_bf16 { 2 } else { 4 }) * k.total_rows * k.hidden) as f64,
-            (4 * (1 + stride * entries + k.total_rows)) as f64,
-            if k.turned != 0 {
-                (8 * k.hidden * k.count) as f64
-            } else {
-                0.0
-            },
-        ],
-        written: (4 * frag_len(slots, k.hidden / BLOCK, 1)) as f64,
-        flight: 1024.0,
-        group_bytes: prep_bytes_pair(k.pair) as f64,
-        ..Load::default()
-    })
+    Some(prep_cost(sizes, k.pair, k.x_bf16, scale, 1))
 }
 
 /// Whether a picked site belongs on the XMX prefill chain.

@@ -363,3 +363,31 @@ pub fn ssm_scan(spec: &SsmScan) -> Graph {
     let out = m.ssm([&x, &b, &c], [&decay, &dt]);
     m.finish([(Role::Logits, &out)])
 }
+
+/// A ragged SSM step over numeric head and state dims.
+pub fn ssm_step(seqs: u64, max_rows: u64, [h, g, dk, dv]: [u64; 4]) -> Graph {
+    let m = Model::new(vec![Dim::fixed(Seqs, seqs), Dim::bounded(Rows, max_rows)]);
+    let rows = |tail: &[u64]| {
+        let mut shape: Vec<DimExpr> = vec![Rows.into()];
+        for &d in tail {
+            shape.push(d.into());
+        }
+        floats(shape)
+    };
+    let ports = [
+        rows(&[h, dv]),
+        rows(&[g, dk]),
+        rows(&[g, dk]),
+        rows(&[h]),
+        rows(&[h]),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+    ];
+    let [x, b, c, decay, dt, slots, pos] = m.entry(EntryKind::Step, ports);
+    let kept = m.kept(TensorType::new(
+        vec![Seqs.into(), h.into(), dk.into(), dv.into()],
+        DType::F32,
+    ));
+    let out = m.ssm_rows(&kept, [&x, &b, &c], [&decay, &dt], [&slots, &pos]);
+    m.finish([(Role::Logits, &out)])
+}

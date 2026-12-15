@@ -9,7 +9,7 @@ use tessera_lower::{
     load_key,
 };
 
-use crate::decode::dense_flags;
+use crate::decode::{dense_flags, red_cost};
 use crate::standalone::standalone_pre_eligible;
 use crate::{
     BLOCK, INTEL_LACKS, PICKED_ENTRY, PICKED_SLM, PICKED_SPLIT_SLM, THREADS, parse_book,
@@ -285,49 +285,70 @@ fn picked_launches(k: &IntelPicked, step: &Step) -> Vec<Launch> {
             step.read(0)
         }
     };
+    let turned = vec![turn(3, k.su_first * k.k), turn(4, k.sv_first * k.n)];
+    let counts = [k.picks, k.n, k.k, k.count, k.first, k.repeat];
+    let flags = Arg::value(&dense_flags(k.x_bf16, k.y_bf16, k.turn.is_some()));
     vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            turn(3, k.su_first * k.k),
-            turn(4, k.sv_first * k.n),
-            step.read(2),
-            step.out(),
-            Arg::count(k.picks),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.repeat),
-            Arg::value(&dense_flags(k.x_bf16, k.y_bf16, k.turn.is_some())),
-        ],
+        args: picked_args(step, turned, counts, flags),
         shape: picked_shape(k),
     }]
 }
 
-fn picked_load(k: &IntelPicked, _: usize) -> Option<Load> {
-    let xe = if k.x_bf16 { 2.0 } else { 4.0 };
-    let ye = if k.y_bf16 { 2.0 } else { 4.0 };
-    let mut reads = vec![
-        k.form.bytes(k.picks * k.k * k.n) as f64,
-        xe * (k.picks / k.repeat) as f64 * k.k as f64,
-        (4 * k.picks) as f64,
-    ];
-    if k.turn.is_some() {
-        reads.push((4 * k.picks * k.k) as f64);
-        reads.push((4 * k.picks * k.n) as f64);
+/// Launch args of the picked walks around the turn reads.
+fn picked_args(step: &Step, turned: Vec<Arg>, counts: [usize; 6], flags: Arg) -> Vec<Arg> {
+    let mut args = vec![step.read(0), step.read(1)];
+    args.extend(turned);
+    args.push(step.read(2));
+    args.push(step.out());
+    for count in counts {
+        args.push(Arg::count(count));
     }
+    args.push(flags);
+    args
+}
+
+fn picked_load(k: &IntelPicked, _: usize) -> Option<Load> {
+    let ye = if k.y_bf16 { 2.0 } else { 4.0 };
+    let turn = if k.turn.is_some() {
+        vec![k.k, k.n]
+    } else {
+        Vec::new()
+    };
+    let sizes = [k.picks, k.n, k.k, k.repeat, 1];
     Some(Load {
-        threads: (k.n / BLOCK) * k.picks * THREADS,
+        written: ye * k.picks as f64 * k.n as f64,
+        group_bytes: PICKED_SLM as f64,
+        ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
+    })
+}
+
+/// Load of a picked walk over its turn read widths.
+fn picked_cost(
+    form: &dyn Stored,
+    [picks, n, k, repeat, stripes]: [usize; 5],
+    k2: u32,
+    x_bf16: bool,
+    turn: &[usize],
+) -> Load {
+    let xe = if x_bf16 { 2.0 } else { 4.0 };
+    let mut reads = vec![
+        form.bytes(picks * k * n) as f64,
+        xe * (picks / repeat) as f64 * k as f64,
+        (4 * picks) as f64,
+    ];
+    for &width in turn {
+        reads.push((4 * picks * width) as f64);
+    }
+    Load {
+        threads: (n / BLOCK) * picks * stripes * THREADS,
         group: THREADS,
-        trips: (k.k / BLOCK) as f64,
+        trips: (k / BLOCK / stripes) as f64,
         trip: picked_trip(),
         reads,
-        written: ye * k.picks as f64 * k.n as f64,
         // Four prefetched tiles stay outstanding while the batch decodes.
-        flight: picked_flight(k.k2),
-        group_bytes: PICKED_SLM as f64,
-    })
+        flight: picked_flight(k2),
+        ..Load::default()
+    }
 }
 
 /// Per-thread work of one 128-channel block.
@@ -414,45 +435,25 @@ fn split_launches(k: &IntelPickedSplit, step: &Step) -> Vec<Launch> {
     } else {
         step.read(0)
     };
+    let counts = [k.picks, k.n, k.k, k.count, k.first, k.repeat];
+    let flags = Arg::value(&dense_flags(k.x_bf16, false, k.turn.is_some()));
     vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            su,
-            step.read(2),
-            step.out(),
-            Arg::count(k.picks),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.repeat),
-            Arg::value(&dense_flags(k.x_bf16, false, k.turn.is_some())),
-        ],
+        args: picked_args(step, vec![su], counts, flags),
         shape: split_shape(k),
     }]
 }
 
 fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
-    let xe = if k.x_bf16 { 2.0 } else { 4.0 };
-    let mut reads = vec![
-        k.form.bytes(k.picks * k.k * k.n) as f64,
-        xe * (k.picks / k.repeat) as f64 * k.k as f64,
-        (4 * k.picks) as f64,
-    ];
-    if k.turn.is_some() {
-        reads.push((4 * k.picks * k.k) as f64);
-    }
+    let turn = if k.turn.is_some() {
+        vec![k.k]
+    } else {
+        Vec::new()
+    };
+    let sizes = [k.picks, k.n, k.k, k.repeat, k.stripes];
     Some(Load {
-        threads: (k.n / BLOCK) * k.picks * k.stripes * THREADS,
-        group: THREADS,
-        trips: (k.k / BLOCK / k.stripes) as f64,
-        trip: picked_trip(),
-        reads,
         written: (4 * k.stripes * k.picks * k.n) as f64,
-        // Four prefetched tiles stay outstanding while the batch decodes.
-        flight: picked_flight(k.k2),
         group_bytes: PICKED_SPLIT_SLM as f64,
+        ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
     })
 }
 
@@ -538,20 +539,11 @@ fn red_launches(k: &IntelPickedRed, step: &Step) -> Vec<Launch> {
 }
 
 fn red_load(k: &IntelPickedRed, _: usize) -> Option<Load> {
-    let ye = if k.y_bf16 { 2.0 } else { 4.0 };
-    let mut reads = vec![(4 * k.stripes * k.picks * k.n) as f64];
-    if k.turn.is_some() {
-        reads.push((4 * k.picks * k.n) as f64);
-    }
     Some(Load {
         threads: (k.n / BLOCK) * k.picks * THREADS,
-        group: THREADS,
-        trips: k.stripes as f64,
-        reads,
-        written: ye * k.picks as f64 * k.n as f64,
         flight: 64.0,
         group_bytes: PICKED_SLM as f64,
-        ..Load::default()
+        ..red_cost(k.stripes, k.picks * k.n, k.turn.is_some(), k.y_bf16)
     })
 }
 

@@ -303,11 +303,21 @@ fn match_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(
         })
 }
 
-/// Matches fused unit-sum or softmax router patterns.
-fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Vec<Draft>> {
+/// The scale, unit-sum or softmax head of a fused router.
+pub struct RouteHead {
+    pub out_bf16: bool,
+    pub unit_bf16: bool,
+    pub scale: f32,
+    pub post_softmax: bool,
+    /// The `take` under the unit sum or softmax.
+    pub take: T,
+}
+
+/// Matches the head of a fused router at `at`.
+pub fn route_head(tree: &Tree, at: T) -> Option<RouteHead> {
     let node = tree.node(at);
     let out_bf16 = form_is_bf16(node.form.name())?;
-    let (unit_id, route_scale) = match node.term {
+    let (unit_id, scale) = match node.term {
         Term::Stage(Stage::Scale(scale)) => {
             let inner = node.args[0];
             if tree.root(inner) {
@@ -324,9 +334,25 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
         Term::Stage(Stage::Softmax) => true,
         _ => return None,
     };
-    let unit_form_bf16 = form_is_bf16(un.form.name())?;
-    let unit_bf16 = unit_id != at && unit_form_bf16;
-    let take_id = un.args[0];
+    let unit_bf16 = unit_id != at && form_is_bf16(un.form.name())?;
+    Some(RouteHead {
+        out_bf16,
+        unit_bf16,
+        scale,
+        post_softmax,
+        take: un.args[0],
+    })
+}
+
+/// Matches fused unit-sum or softmax router patterns.
+fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Vec<Draft>> {
+    let RouteHead {
+        out_bf16,
+        unit_bf16,
+        scale: route_scale,
+        post_softmax,
+        take: take_id,
+    } = route_head(tree, at)?;
     let &[scores, ids] = tree.inner(take_id, &Term::Op(Op::Select(Select::Take)))? else {
         return None;
     };

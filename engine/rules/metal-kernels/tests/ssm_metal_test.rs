@@ -2,60 +2,19 @@
 
 use tessera_metal_kernels as _;
 
-use tessera_graph::DimName::{Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
+use tessera_graph::DimName::Rows;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Backend, COMMIT, Device, PEEK, Pick, Pins, Source, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::ssm_step;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::Model;
 
 fn metal_settings() -> Option<tessera_lower::Settings> {
     runs()
         .into_iter()
         .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-}
-
-fn ssm_model(seqs: u64, max_rows: u64, dims: [u64; 4]) -> Graph {
-    let [h, g, dk, dv] = dims;
-    let m = Model::new(vec![Dim::fixed(Seqs, seqs), Dim::bounded(Rows, max_rows)]);
-    let fp = |tail: &[u64]| {
-        let mut sh = vec![Rows.into()];
-        sh.extend(tail.iter().copied().map(Into::into));
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new(sh, DType::F32),
-        }
-    };
-    let idx = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
-    let ins = m.entry(
-        EntryKind::Step,
-        [
-            fp(&[h, dv]),
-            fp(&[g, dk]),
-            fp(&[g, dk]),
-            fp(&[h]),
-            fp(&[h]),
-            idx(Role::Slots),
-            idx(Role::Positions),
-        ],
-    );
-    let kept = m.kept(TensorType::new(
-        vec![Seqs.into(), h.into(), dk.into(), dv.into()],
-        DType::F32,
-    ));
-    let y = m.ssm_rows(
-        &kept,
-        [&ins[0], &ins[1], &ins[2]],
-        [&ins[3], &ins[4]],
-        [&ins[5], &ins[6]],
-    );
-    m.finish([(Role::Logits, &y)])
 }
 
 fn entry_name(plan: &tessera_lower::Plan) -> &str {
@@ -89,7 +48,7 @@ fn metal_ssm_selection() {
     assert!(tessera_lower::knob_faults().is_empty());
     let dev =
         Device::default().on(tessera_lower::Platform::preset("metal", "applegpu_g16g").unwrap());
-    let g128 = ssm_model(4, 256, [64, 8, 128, 64]);
+    let g128 = ssm_step(4, 256, [64, 8, 128, 64]);
     for (rows, want) in [(1, "msm_one128_s3"), (4, "msm_dec128"), (20, "msm_scan128")] {
         let p = lower(&g128, 0, &[(Rows, rows)], &dev).unwrap();
         assert_eq!(p.steps[0].kernel.name(), "metal_ssm_rows");
@@ -97,7 +56,7 @@ fn metal_ssm_selection() {
         let peek = lower(&g128, 0, &[(Rows, rows), (PEEK, 1)], &dev).unwrap();
         assert!(peek.steps[0].kernel.commit().is_some());
     }
-    let g64 = ssm_model(2, 64, [8, 2, 64, 64]);
+    let g64 = ssm_step(2, 64, [8, 2, 64, 64]);
     assert_eq!(
         entry_name(&lower(&g64, 0, &[(Rows, 1)], &dev).unwrap()),
         "msm_scan64"
@@ -135,7 +94,7 @@ fn metal_ssm_parity() {
         return;
     };
     let mut rng = Noise(73);
-    let g = ssm_model(4, 256, [64, 8, 128, 64]);
+    let g = ssm_step(4, 256, [64, 8, 128, 64]);
     let dev = Device::guess(&settings).pinned(Pins::default().kept(F32_FORM));
     let p_scan = lower(&g, 0, &[(Rows, 20)], &dev).unwrap();
     let p_dec = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
@@ -169,7 +128,7 @@ fn metal_ssm_parity() {
     }
 
     // Check head_dim=48, PEEK non-mutation, COMMIT=0 no-op, and COMMIT=1.
-    let g48 = ssm_model(2, 64, [8, 2, 128, 48]);
+    let g48 = ssm_step(2, 64, [8, 2, 128, 48]);
     let p48 = lower(&g48, 0, &[(Rows, 1)], &dev).unwrap();
     let p48_peek = lower(&g48, 0, &[(Rows, 1), (PEEK, 1)], &dev).unwrap();
     let a = sample_batch([8, 2, 128, 48], vec![1], vec![0], &mut rng);
@@ -233,7 +192,7 @@ fn metal_ssm_parity() {
     }
 
     // State dim 64 parity.
-    let g64 = ssm_model(2, 64, [8, 2, 64, 64]);
+    let g64 = ssm_step(2, 64, [8, 2, 64, 64]);
     let p64 = lower(&g64, 0, &[(Rows, 8)], &dev).unwrap();
     let ins64 = sample_batch(
         [8, 2, 64, 64],

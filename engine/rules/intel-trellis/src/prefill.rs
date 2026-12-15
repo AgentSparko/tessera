@@ -394,30 +394,43 @@ fn ptr_prep_launches(k: &PickedPrep, step: &Step) -> Vec<Launch> {
 }
 
 fn ptr_prep_load(k: &PickedPrep, _: usize) -> Option<Load> {
-    let (entries, slots, stride) = if k.pair {
+    let sizes = [k.total_rows, k.hidden, k.count];
+    let scale = 8 * k.hidden * k.count;
+    Some(prep_cost(sizes, k.pair, k.x_bf16, scale, 2))
+}
+
+/// Load of one prep: `scale` bytes read, `per_slot` fragments.
+pub(crate) fn prep_cost(
+    [total_rows, hidden, count]: [usize; 3],
+    pair: bool,
+    x_bf16: bool,
+    scale: usize,
+    per_slot: usize,
+) -> Load {
+    let (entries, slots, stride) = if pair {
         (
-            max_pairs(k.total_rows, k.count),
-            pair_slots(k.total_rows, k.count),
+            max_pairs(total_rows, count),
+            pair_slots(total_rows, count),
             4,
         )
     } else {
-        let t = max_tiles(k.total_rows, k.count);
+        let t = max_tiles(total_rows, count);
         (t, t, 3)
     };
-    Some(Load {
-        threads: (k.hidden / BLOCK) * entries * PRE_THREADS,
+    Load {
+        threads: (hidden / BLOCK) * entries * PRE_THREADS,
         group: PRE_THREADS,
-        trips: (k.hidden / BLOCK) as f64,
+        trips: (hidden / BLOCK) as f64,
         reads: vec![
-            ((if k.x_bf16 { 2 } else { 4 }) * k.total_rows * k.hidden) as f64,
-            (4 * (1 + stride * entries + k.total_rows)) as f64,
-            (8 * k.hidden * k.count) as f64,
+            ((if x_bf16 { 2 } else { 4 }) * total_rows * hidden) as f64,
+            (4 * (1 + stride * entries + total_rows)) as f64,
+            scale as f64,
         ],
-        written: (4 * frag_len(slots, k.hidden / BLOCK, 2)) as f64,
+        written: (4 * frag_len(slots, hidden / BLOCK, per_slot)) as f64,
         flight: 1024.0,
-        group_bytes: prep_bytes_pair(k.pair) as f64,
+        group_bytes: prep_bytes_pair(pair) as f64,
         ..Load::default()
-    })
+    }
 }
 
 /// DPAS BF16 tile over an expert pass or dense rows.

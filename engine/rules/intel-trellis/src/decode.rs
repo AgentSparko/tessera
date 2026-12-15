@@ -346,20 +346,27 @@ fn red_launches(k: &IntelRed, step: &Step) -> Vec<Launch> {
 }
 
 fn red_load(k: &IntelRed, _: usize) -> Option<Load> {
-    let mut reads = vec![(4 * k.stripes * k.n) as f64];
-    if k.turned {
-        reads.push((4 * k.n) as f64);
-    }
     Some(Load {
         threads: red_blocks(k.n) * THREADS,
-        group: THREADS,
-        trips: k.stripes as f64,
-        reads,
-        written: ((if k.y_bf16 { 2 } else { 4 }) * k.n) as f64,
         flight: 1024.0,
         group_bytes: 0.0,
-        ..Load::default()
+        ..red_cost(k.stripes, k.n, k.turned, k.y_bf16)
     })
+}
+
+/// Load of a stripe reduce over `outs` outputs.
+pub(crate) fn red_cost(stripes: usize, outs: usize, turned: bool, y_bf16: bool) -> Load {
+    let mut reads = vec![(4 * stripes * outs) as f64];
+    if turned {
+        reads.push((4 * outs) as f64);
+    }
+    Load {
+        group: THREADS,
+        trips: stripes as f64,
+        reads,
+        written: ((if y_bf16 { 2 } else { 4 }) * outs) as f64,
+        ..Load::default()
+    }
 }
 
 fn check_dense(tree: &Tree, at: T) -> Option<Result<IntelDense, String>> {

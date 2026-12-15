@@ -5,49 +5,15 @@ use tessera_rocm_kernels as _;
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{Rows, Seqs};
+use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{COMMIT, Device, Knobs, PEEK, Pins, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::ssm_step;
 use tessera_trace::{Model, Vector};
-
-fn ssm_graph(seqs: u64, max_rows: u64, [h, g, dk, dv]: [u64; 4]) -> Graph {
-    let m = Model::new(vec![Dim::fixed(Seqs, seqs), Dim::bounded(Rows, max_rows)]);
-    let f = |s: &[u64]| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(
-            std::iter::once(Rows.into())
-                .chain(s.iter().copied().map(Into::into))
-                .collect::<Vec<_>>(),
-            DType::F32,
-        ),
-    };
-    let u = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
-    let [x, b, c, decay, dt, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            f(&[h, dv]),
-            f(&[g, dk]),
-            f(&[g, dk]),
-            f(&[h]),
-            f(&[h]),
-            u(Role::Slots),
-            u(Role::Positions),
-        ],
-    );
-    let kept = m.kept(TensorType::new(
-        vec![Seqs.into(), h.into(), dk.into(), dv.into()],
-        DType::F32,
-    ));
-    let out = m.ssm_rows(&kept, [&x, &b, &c], [&decay, &dt], [&slots, &pos]);
-    m.finish([(Role::Logits, &out)])
-}
 
 fn entry_of(plan: &tessera_lower::Plan) -> &str {
     let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
@@ -104,9 +70,9 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 fn rocm_ssm_selection() {
     assert!(tessera_lower::knob_faults().is_empty());
     let dev = rocm_dev("gfx1151", &[]);
-    let g128 = ssm_graph(4, 256, [64, 8, 128, 64]);
-    let g1 = ssm_graph(1, 256, [64, 8, 128, 64]);
-    let g8 = ssm_graph(8, 256, [64, 8, 128, 64]);
+    let g128 = ssm_step(4, 256, [64, 8, 128, 64]);
+    let g1 = ssm_step(1, 256, [64, 8, 128, 64]);
+    let g8 = ssm_step(8, 256, [64, 8, 128, 64]);
     for arch in ["gfx1151", "gfx1100", "gfx1200", "gfx1201"] {
         let d = rocm_dev(arch, &[]);
         for (rows, name, want) in [
@@ -141,7 +107,7 @@ fn rocm_ssm_selection() {
             "ssm_rows"
         );
     }
-    let g64 = ssm_graph(2, 64, [8, 2, 64, 64]);
+    let g64 = ssm_step(2, 64, [8, 2, 64, 64]);
     for rows in [1u64, 8, 64] {
         assert_eq!(
             entry_of(&lower(&g64, 0, &[(Rows, rows)], &dev).unwrap()),
@@ -149,13 +115,13 @@ fn rocm_ssm_selection() {
         );
     }
     for hd in [48u64, 80] {
-        let g = ssm_graph(2, 64, [8, 2, 128, hd]);
+        let g = ssm_step(2, 64, [8, 2, 128, hd]);
         assert_eq!(
             entry_of(&lower(&g, 0, &[(Rows, 32)], &dev).unwrap()),
             "rocm_ssm_ssd_128"
         );
     }
-    let narrow = ssm_graph(2, 64, [4, 2, 128, 8]);
+    let narrow = ssm_step(2, 64, [4, 2, 128, 8]);
     assert_eq!(
         entry_of(&lower(&narrow, 0, &[(Rows, 1)], &dev).unwrap()),
         "rocm_ssm_128"
@@ -189,14 +155,14 @@ fn rocm_ssm_selection() {
                 .all(|s| !s.kernel.name().starts_with("rocm_ssm_"))
         );
     }
-    let bad_dk = ssm_graph(2, 64, [8, 2, 16, 64]);
+    let bad_dk = ssm_step(2, 64, [8, 2, 16, 64]);
     assert_eq!(
         lower(&bad_dk, 0, &[(Rows, 1)], &dev).unwrap().steps[0]
             .kernel
             .name(),
         "ssm_rows"
     );
-    let bad_dv = ssm_graph(2, 64, [8, 2, 128, 12]);
+    let bad_dv = ssm_step(2, 64, [8, 2, 128, 12]);
     assert_eq!(
         lower(&bad_dv, 0, &[(Rows, 1)], &dev).unwrap().steps[0]
             .kernel
@@ -220,7 +186,7 @@ fn live_rocm(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Device)> 
 #[test]
 fn rocm_ssm_parity() {
     let dims = [64usize, 8, 128, 64];
-    let g = ssm_graph(4, 256, [64, 8, 128, 64]);
+    let g = ssm_step(4, 256, [64, 8, 128, 64]);
     let Some((settings, dev)) = live_rocm(&g, 1) else {
         return;
     };
@@ -288,7 +254,7 @@ fn rocm_ssm_parity() {
     }
 
     // Check non-multiple-of-32 head_dim, PEEK non-mutation, and commit.
-    let g48 = ssm_graph(2, 64, [8, 2, 128, 48]);
+    let g48 = ssm_step(2, 64, [8, 2, 128, 48]);
     assert_peek_commit(
         &g48,
         [8, 2, 128, 48],
@@ -301,7 +267,7 @@ fn rocm_ssm_parity() {
     );
 
     // State dim 64 parity.
-    let g64 = ssm_graph(2, 64, [8, 2, 64, 64]);
+    let g64 = ssm_step(2, 64, [8, 2, 64, 64]);
     let p64 = lower(&g64, 0, &[(Rows, 8)], &dev).unwrap();
     assert_eq!(entry_of(&p64), "rocm_ssm_64");
     let ins64 = make_inputs(
@@ -407,7 +373,7 @@ fn assert_peek_commit(
 #[test]
 fn rocm_ssm_ssd_parity() {
     let dims = [64usize, 8, 128, 64];
-    let g = ssm_graph(4, 256, [64, 8, 128, 64]);
+    let g = ssm_step(4, 256, [64, 8, 128, 64]);
     let Some((settings, dev)) = live_rocm(&g, 32) else {
         return;
     };
@@ -492,7 +458,7 @@ fn rocm_ssm_ssd_parity() {
     }
 
     // Multi-V-tile head_dim=80 and PEEK / COMMIT=0 non-mutation.
-    let g80 = ssm_graph(2, 64, [8, 2, 128, 80]);
+    let g80 = ssm_step(2, 64, [8, 2, 128, 80]);
     assert_peek_commit(
         &g80,
         [8, 2, 128, 80],

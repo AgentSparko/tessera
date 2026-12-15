@@ -2,6 +2,7 @@
 
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Select, Stage};
+use tessera_kernels::route::{RouteHead, route_head};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -456,27 +457,17 @@ fn find_swiglu(
 }
 
 fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let out_bf16 = plain_bf16(node.form)?;
-    let (unit_id, route_scale) = match node.term {
-        Term::Stage(Stage::Scale(s)) => {
-            let inner = node.args[0];
-            if tree.root(inner) || !s.is_finite() {
-                return None;
-            }
-            (inner, s)
-        }
-        Term::Stage(Stage::UnitSum | Stage::Softmax) => (at, 1.0f32),
-        _ => return None,
-    };
-    let un = tree.node(unit_id);
-    let post_softmax = match un.term {
-        Term::Stage(Stage::UnitSum) => false,
-        Term::Stage(Stage::Softmax) => true,
-        _ => return None,
-    };
-    let unit_bf16 = unit_id != at && plain_bf16(un.form)?;
-    let &[scores, ids] = tree.inner(un.args[0], &Term::Op(Op::Select(Select::Take)))? else {
+    let RouteHead {
+        out_bf16,
+        unit_bf16,
+        scale: route_scale,
+        post_softmax,
+        take,
+    } = route_head(tree, at)?;
+    if !route_scale.is_finite() {
+        return None;
+    }
+    let &[scores, ids] = tree.inner(take, &Term::Op(Op::Select(Select::Take)))? else {
         return None;
     };
     let top: tessera_lower::sites::Top = tree.site(ids)?;
