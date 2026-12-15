@@ -69,7 +69,8 @@ impl Flow {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
-        let t = transformer(dir, [seqs as u64, text as u64, rows as u64], config, loras)?;
+        let s = [seqs as u64, text as u64, rows as u64];
+        let t = transformer(dir, s, config, loras, lower.diffusers_manifest(dir, true))?;
         reading.finish();
         let built = (t.graph, t.weights, t.pins);
         let model = load_with(built, "transformer", lower, settings, progress)?;
@@ -133,7 +134,7 @@ impl Flow3 {
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
         let sizes = [seqs as u64, text as u64, rows as u64, 0];
-        let t = flux3::transformer(dir, sizes, config)?;
+        let t = flux3::transformer(dir, sizes, config, lower.diffusers_manifest(dir, true))?;
         reading.finish();
         let built = (t.graph, t.weights, t.pins);
         let model = load_with(built, "transformer", lower, settings, progress)?;

@@ -62,6 +62,7 @@ pub fn tapped(
     [seqs, context]: [u64; 2],
     layers: &[u64],
     overrides: &Overrides,
+    manifest: Option<&str>,
 ) -> Result<Tapped> {
     let (arch, mut config, rules) = decoder(dir, [seqs, context], overrides)?;
     let deepest = layers.iter().copied().max().ok_or("no layers to tap")?;
@@ -70,7 +71,7 @@ pub fn tapped(
     }
     config.stack.layers = deepest;
     let graph = (family(&arch)?.taps)(&config, layers);
-    let offer = tessera_bundle_core::offer(dir, None)?;
+    let offer = tessera_bundle_core::offer(dir, manifest)?;
     let (graph, weights, pins) = streamed(graph, offer, deepest, rules)?;
     let tokenizer = Hf::open(&words.join("tokenizer.json"))?;
     Ok(Tapped {

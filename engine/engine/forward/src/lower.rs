@@ -1,6 +1,7 @@
 //! Lowering choices and diagnostics for forward-only pipelines.
 
 use crate::Model;
+use std::path::Path;
 use tessera_engine_settings::note;
 use tessera_engine_settings::progress::{Progress, Unit};
 use tessera_graph::Graph;
@@ -11,6 +12,7 @@ use tessera_lower::{Compute, Pins, Recipe, Settings};
 #[derive(Clone, Default)]
 pub struct Lower {
     pub recipe: Recipe,
+    pub manifest: Option<String>,
     pub explain: bool,
     pub require_fast: bool,
 }
@@ -45,6 +47,24 @@ impl Lower {
             recipe.compute = Compute::Bf16;
         }
         recipe
+    }
+
+    /// Selects a diffusers component manifest when present.
+    pub fn manifest_for(&self, sub: &Path, peer: &Path, primary: bool) -> Option<&str> {
+        let name = self.manifest.as_deref()?;
+        if sub.join("manifests").is_dir() || (primary && !peer.join("manifests").is_dir()) {
+            return Some(name);
+        }
+        None
+    }
+
+    /// Selects a manifest for `dir/transformer` or `dir/text_encoder`.
+    pub fn diffusers_manifest(&self, dir: &Path, primary: bool) -> Option<&str> {
+        let (tf, te) = (dir.join("transformer"), dir.join("text_encoder"));
+        match primary {
+            true => self.manifest_for(&tf, &te, true),
+            false => self.manifest_for(&te, &tf, false),
+        }
     }
 
     /// Compiles `graph` under staged `pins` and runs diagnostics.

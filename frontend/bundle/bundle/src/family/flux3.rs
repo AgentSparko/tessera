@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Spot};
 use tessera_bundle_core::names::repo;
 use tessera_bundle_core::parts::{Cut, Part};
-use tessera_bundle_core::{Overrides, Weights, pull, streamed};
+use tessera_bundle_core::{Overrides, Weights, pull};
 use tessera_engine::DimName::Rows;
 use tessera_engine::flux3::{COND, Config, program};
 use tessera_engine::{Graph, Pins, Weight};
@@ -35,11 +35,15 @@ pub struct Transformer {
 }
 
 /// `dir/transformer`, sized by `sizes`: sequences, text, image and reference rows.
-pub fn transformer(dir: &Path, sizes: [u64; 4], overrides: &Overrides) -> Result<Transformer> {
+pub fn transformer(
+    dir: &Path,
+    sizes: [u64; 4],
+    overrides: &Overrides,
+    manifest: Option<&str>,
+) -> Result<Transformer> {
     let config = config(dir, sizes, overrides)?;
-    let offer = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
-    let rules = repo("flux3").unwrap_or_default();
-    let (graph, weights, pins) = streamed(program(&config), offer, 0, rules)?;
+    let (graph, weights, pins) =
+        super::stream_transformer(dir, program(&config), "flux3", manifest)?;
     Ok(Transformer {
         graph,
         weights,

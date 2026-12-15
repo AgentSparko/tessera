@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Spot};
 use tessera_bundle_core::names::repo;
 use tessera_bundle_core::parts::{Cut, Part};
-use tessera_bundle_core::{Overrides, Weights, pull, streamed};
+use tessera_bundle_core::{Overrides, Weights, pull};
 use tessera_engine::DimName::Rows;
 use tessera_engine::qwen_image as dit;
 use tessera_engine::qwen_image::host::Schedule;
@@ -33,11 +33,10 @@ pub fn transformer(
     dir: &Path,
     sizes: [u64; 3],
     overrides: &Overrides,
+    manifest: Option<&str>,
 ) -> Result<(Graph, Weights, Pins)> {
     let config = config(dir, sizes, overrides)?;
-    let offer = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
-    let rules = repo("qwen_image").unwrap_or_default();
-    streamed(dit::program(&config), offer, 0, rules)
+    super::stream_transformer(dir, dit::program(&config), "qwen_image", manifest)
 }
 
 /// The config in `dir/transformer/config.json`, sized by `sizes`.

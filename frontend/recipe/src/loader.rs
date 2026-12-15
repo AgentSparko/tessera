@@ -644,7 +644,13 @@ pub(crate) fn snapshot(
             dense::validate_ple(&names, read.ple_overrides())
                 .map_err(|e| Error::Http(repo.into(), e))?;
         }
-        let want = choose(&names, width, picked, &read, (folders.as_deref(), draft));
+        let want = choose(
+            &names,
+            width,
+            picked.or(manifest),
+            &read,
+            (folders.as_deref(), draft),
+        );
         (read, want)
     };
     if !want.iter().all(|name| safe_path(name)) {

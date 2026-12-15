@@ -381,7 +381,21 @@ pub(crate) fn choose<'a>(
 ) -> Vec<&'a str> {
     let mut want = match is_exlr8(names) {
         true => exlr8_files(names, width.unwrap_or(WIDTH), picked, read),
-        false => wanted(names, folders),
+        false => {
+            let mut files = wanted(names, folders);
+            if folders.is_some()
+                && let Some(m) = picked
+            {
+                let keep = format!("{MANIFESTS}{m}.safetensors");
+                files.retain(|name| {
+                    let Some((_, rest)) = name.split_once('/') else {
+                        return true;
+                    };
+                    !(rest.starts_with(MANIFESTS) && rest.ends_with(".safetensors") && rest != keep)
+                });
+            }
+            files
+        }
     };
     if !draft {
         want.retain(|name| !drafter(name));
@@ -528,7 +542,13 @@ pub(crate) fn snapshot(
             dense::validate_ple(&names, read.ple_overrides())
                 .map_err(|e| Error::Http(repo.into(), e))?;
         }
-        let want = choose(&names, width, picked, &read, (folders.as_deref(), draft));
+        let want = choose(
+            &names,
+            width,
+            picked.or(manifest),
+            &read,
+            (folders.as_deref(), draft),
+        );
         (read, want)
     };
     let widths = read.dense();

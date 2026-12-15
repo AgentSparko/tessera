@@ -34,7 +34,10 @@ impl Features {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
-        let t = tapped(dirs, [seqs as u64, rows as u64], layers, config)?;
+        let m = dirs[0]
+            .parent()
+            .and_then(|p| lower.diffusers_manifest(p, false));
+        let t = tapped(dirs, [seqs as u64, rows as u64], layers, config, m)?;
         reading.finish();
         let built = (t.graph, t.weights, t.pins);
         let model = crate::flow::load_with(built, "text encoder", lower, settings, progress)?;

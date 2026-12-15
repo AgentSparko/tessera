@@ -177,6 +177,7 @@ impl Pipeline {
             [1, 1],
             &[self.knobs.layer],
             &te_cfg,
+            self.lower.diffusers_manifest(&self.dir, false),
         )?;
         drop(Model::open(
             t.graph,
@@ -186,10 +187,12 @@ impl Pipeline {
 
         let rows = clip.video_rows(patch) as u64;
         let audio_rows = (clip.audio * 2) as u64;
-        let tf = minimax_h3::transformer(&self.dir, [1, 1, rows, audio_rows], &self.config)?;
+        let m = self.lower.diffusers_manifest(&self.dir, true);
+        let (tf_graph, _, tf_pins) =
+            minimax_h3::transformer(&self.dir, [1, 1, rows, audio_rows], &self.config, m)?;
         drop(Model::open(
-            tf.graph,
-            &self.lower.stage(tf.pins),
+            tf_graph,
+            &self.lower.stage(tf_pins),
             &self.settings,
         )?);
 
@@ -231,11 +234,13 @@ impl Pipeline {
         let n = ids.len();
         let dirs = [self.dir.join("text_encoder"), self.dir.join("tokenizer")];
         let config = self.config.under("text_encoder");
+        let m = self.lower.diffusers_manifest(&self.dir, false);
         let t = tapped(
             dirs.each_ref().map(|d| d.as_path()),
             [1, n as u64],
             &[self.knobs.layer],
             &config,
+            m,
         )?;
         let mut model = flow::load_with(
             (t.graph, t.weights, t.pins),
@@ -267,14 +272,15 @@ impl Pipeline {
         let rows = clip.video_rows(patch);
         let audio_rows = clip.audio * 2;
         let sizes = [1, n as u64, rows as u64, audio_rows as u64];
-        let t = minimax_h3::transformer(&self.dir, sizes, &self.config)?;
+        let m = self.lower.diffusers_manifest(&self.dir, true);
+        let built = minimax_h3::transformer(&self.dir, sizes, &self.config, m)?;
         let config = read(&self.config, &self.dir, "transformer/config.json", |k| {
             Config::read(k, 1, n as u64, [rows as u64, audio_rows as u64])
         })?;
         let [width, video_in, audio_in] =
             [config.text_dim, config.patch, config.audio_in].map(|v| v as usize);
         let mut model = flow::load_with(
-            (t.graph, t.weights, t.pins),
+            built,
             "transformer",
             &self.lower,
             &self.settings,

@@ -156,7 +156,9 @@ impl QwenImage {
         let dirs = [self.dir.join("text_encoder"), self.dir.join("processor")];
         let (layer, rows) = (self.pipeline.layer, self.pipeline.rows);
         let (cfg, sizes) = (&self.config.under("text_encoder"), [1, rows as u64]);
-        let t = tapped(dirs.each_ref().map(PathBuf::as_path), sizes, &[layer], cfg)?;
+        let m = self.lower.diffusers_manifest(&self.dir, false);
+        let paths = dirs.each_ref().map(PathBuf::as_path);
+        let t = tapped(paths, sizes, &[layer], cfg, m)?;
         let (built, p) = ((t.graph, t.weights, t.pins), step.progress());
         let model = load_with(built, "text encoder", &self.lower, &self.settings, &p)?;
         let skip = t.tokenizer.encode_special(&system())?.len();
@@ -167,10 +169,9 @@ impl QwenImage {
     fn open_flow(&self, progress: &Progress) -> Result<Model, Error> {
         let step = progress.step("transformer", Unit::Items, None);
         let (rows, side) = (self.pipeline.rows as u64, self.largest as u64);
-        let (built, p) = (
-            transformer(&self.dir, [1, rows, side * side], &self.config)?,
-            step.progress(),
-        );
+        let m = self.lower.diffusers_manifest(&self.dir, true);
+        let built = transformer(&self.dir, [1, rows, side * side], &self.config, m)?;
+        let p = step.progress();
         let model = load_with(built, "transformer", &self.lower, &self.settings, &p)?;
         step.finish();
         Ok(model)

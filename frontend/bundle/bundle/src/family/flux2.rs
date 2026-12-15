@@ -41,9 +41,10 @@ pub fn transformer(
     sizes: [u64; 3],
     overrides: &Overrides,
     loras: &[LoraSpec],
+    manifest: Option<&str>,
 ) -> Result<Transformer> {
     let graph = graph(dir, sizes, overrides)?;
-    let base = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
+    let base = tessera_bundle_core::offer(&dir.join("transformer"), manifest)?;
     let offer: Box<dyn Offer> = if loras.is_empty() {
         base
     } else {

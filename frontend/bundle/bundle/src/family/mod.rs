@@ -33,3 +33,22 @@ pub mod mla {
 pub mod qwen35 {
     pub use tessera_bundle_dense::family::qwen35::{config, open};
 }
+
+/// Streams `dir/transformer` weights for `family` under optional `manifest`.
+pub(super) fn stream_transformer(
+    dir: &std::path::Path,
+    graph: tessera_engine::Graph,
+    family: &str,
+    manifest: Option<&str>,
+) -> Result<
+    (
+        tessera_engine::Graph,
+        tessera_bundle_core::Weights,
+        tessera_engine::Pins,
+    ),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let offer = tessera_bundle_core::offer(&dir.join("transformer"), manifest)?;
+    let rules = tessera_bundle_core::names::repo(family).unwrap_or_default();
+    tessera_bundle_core::streamed(graph, offer, 0, rules)
+}

@@ -26,4 +26,9 @@ fn lower_stage_merges() {
         assert!(g.pins.activations.name() == "f32" && g.compute == Compute::Exact);
         assert!(!l.stage(Pins::default()).pins.is_native());
     }
+    let dir = tessera_testkit::Scratch::new("lower-manifest");
+    std::fs::create_dir_all(dir.join("transformer/manifests")).unwrap();
+    lo.manifest = Some("k4".into());
+    assert_eq!(lo.diffusers_manifest(&dir, true), Some("k4"));
+    assert_eq!(lo.diffusers_manifest(&dir, false), None);
 }

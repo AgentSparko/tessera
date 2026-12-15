@@ -404,6 +404,7 @@ pub(super) fn forward_lower(load: &Load) -> tessera_tasks::flow::Lower {
     let o = load.options;
     tessera_tasks::flow::Lower {
         recipe: o.lowering(Some(tessera_engine::Pins::default())),
+        manifest: o.manifest().map(str::to_string),
         explain: o.explain_lowering,
         require_fast: o.require_fast_path,
     }

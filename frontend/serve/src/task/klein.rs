@@ -9,6 +9,7 @@ use tessera_tasks::qwen_image::QwenImage;
 
 const FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
+    Flag::text("--manifest", "<name>"),
     Flag::text("--script", "<file.js>"),
 ];
 
@@ -49,7 +50,10 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
 super::entry!(Entry {
     task: "image",
     pick: Pick::Class("QwenImage21Pipeline"),
-    flags: &[Flag::count("--image-size", "<px>")],
+    flags: &[
+        Flag::count("--image-size", "<px>"),
+        Flag::text("--manifest", "<name>"),
+    ],
     open: qwen,
 });
 

@@ -2465,6 +2465,10 @@
               "takes": true
             },
             {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
               "flag": "--script",
               "takes": true
             },

@@ -34,6 +34,30 @@ fn diffusers_folders() {
     names.extend(owned(&drop));
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
     assert_eq!(wanted(&names, Some(&folders)), keep);
+
+    let manifests = owned(&[
+        "model_index.json",
+        "transformer/manifests/exlr8-manifest-k3.safetensors",
+        "transformer/manifests/exlr8-manifest-k4.safetensors",
+        "transformer/manifests/exlr8-manifest-k4.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    ]);
+    let picked = choose(
+        &manifests,
+        None,
+        Some("k4"),
+        &Manifest::default(),
+        (Some(&folders), false),
+    );
+    assert_eq!(
+        picked,
+        [
+            "model_index.json",
+            "transformer/manifests/exlr8-manifest-k4.safetensors",
+            "transformer/manifests/exlr8-manifest-k4.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ]
+    );
 }
 
 #[test]
