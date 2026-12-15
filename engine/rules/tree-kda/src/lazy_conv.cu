@@ -52,8 +52,8 @@ struct LcTap4;
 template <>
 struct LcTap4<true> {
     uint4 q0, q1;
-    TESSERA_FN void load(const u8* w, u32 c) {
-        const uint4* wp = reinterpret_cast<const uint4*>(w + (u64(c) << 3u));
+    TESSERA_FN void load(const u8* w, u64 c) {
+        const uint4* wp = reinterpret_cast<const uint4*>(w + (c << 3u));
         q0 = wp[0];
         q1 = wp[1];
     }
@@ -69,7 +69,7 @@ struct LcTap4<true> {
 template <>
 struct LcTap4<false> {
     float4 t0, t1, t2, t3;
-    TESSERA_FN void load(const u8* w, u32 c) {
+    TESSERA_FN void load(const u8* w, u64 c) {
         const float4* wp = reinterpret_cast<const float4*>(w) + c;
         t0 = wp[0];
         t1 = wp[1];
@@ -104,8 +104,8 @@ TESSERA_FN float4 lc_post(float4 s, float eps, float scale, u32 rms_dim) {
 template <bool W_BF16, bool POST_RMS, bool IO_BF16, bool FLUSH_ONLY>
 TESSERA_FN void lconv_run(
     const void* x, const u8* w, const u32* slots, const u32* positions, const u32* parents,
-    const void* prev_x, const u32* prev_slots, const u32* prev_pos, const u32* prev_acc_idx,
-    u32 prev_rows, u32 k_acc,
+    const void* prev_x, const u32* prev_slots, const u32* prev_pos, const u32* prev_parents,
+    const u32* prev_acc_idx, u32 prev_rows, u32 k_acc,
     const float* state, void* out, float* keep,
     float eps, float scale, u32 rows_peek, u32 seqs, u32 width, u32 rms_dim) {
     if (blockDim.x != LCONV_THREADS || blockDim.y != 1u || blockDim.z != 1u) return;
@@ -123,14 +123,28 @@ TESSERA_FN void lconv_run(
     u64 io_align = IO_BF16 ? 7ull : 15ull;
     if (state == nullptr || (reinterpret_cast<u64>(state) & 15ull) != 0ull) return;
     if (keep != nullptr && (reinterpret_cast<u64>(keep) & 15ull) != 0ull) return;
+    u32 s = blockIdx.y;
+    if (s >= seqs) return;
     if (k_acc > 0u) {
         if (prev_rows == 0u || prev_rows > LCONV_MAX_M || prev_x == nullptr ||
-            prev_slots == nullptr || prev_acc_idx == nullptr ||
-            (reinterpret_cast<u64>(prev_x) & io_align) != 0ull) {
+            prev_slots == nullptr || prev_pos == nullptr || prev_parents == nullptr ||
+            prev_acc_idx == nullptr || (reinterpret_cast<u64>(prev_x) & io_align) != 0ull) {
             return;
         }
+        bool seen = false;
+        u32 last_idx = 0xFFFFFFFFu;
         for (u32 i = 0u; i < k_acc; i++) {
-            if (prev_acc_idx[i] >= prev_rows) return;
+            u32 idx = prev_acc_idx[i];
+            if (idx >= prev_rows || prev_slots[idx] >= seqs) return;
+            if (prev_slots[idx] != s) continue;
+            u32 par = prev_parents[idx];
+            if (!seen) {
+                if (par != 0xFFFFFFFFu) return;
+            } else if (par != last_idx || par >= idx) {
+                return;
+            }
+            last_idx = idx;
+            seen = true;
         }
     }
     if (lim > 0u) {
@@ -142,12 +156,10 @@ TESSERA_FN void lconv_run(
         }
     }
 
-    u32 s = blockIdx.y;
-    if (s >= seqs) return;
-    u32 c = (blockIdx.x * LCONV_THREADS + threadIdx.x) << 2u;
-    bool on = c < width;
+    u64 c = (u64(blockIdx.x) * u64(LCONV_THREADS) + u64(threadIdx.x)) << 2ull;
+    bool on = c < u64(width);
 
-    u64 st_base = u64(s) * 3ull * u64(width) + u64(c);
+    u64 st_base = u64(s) * 3ull * u64(width) + c;
     float4 h0 = lc_zero4(), h1 = lc_zero4(), h2 = lc_zero4();
     if (on) {
         h0 = lc_ld_f4(state + st_base);
@@ -155,17 +167,17 @@ TESSERA_FN void lconv_run(
         h2 = lc_ld_f4(state + st_base + 2ull * u64(width));
     }
 
-    // Apply slot-filtered step N-1 accepts with duplicate-before-reset order.
+    // Apply rooted per-slot accepts, duplicate before reset.
     if (k_acc > 0u) {
         u32 last_p = 0xFFFFFFFFu;
         bool committed = false;
         for (u32 i = 0u; i < k_acc; i++) {
             u32 idx = prev_acc_idx[i];
             if (prev_slots[idx] != s) continue;
-            u32 po = (prev_pos != nullptr) ? prev_pos[idx] : (i + 1u);
+            u32 po = prev_pos[idx];
             if (committed && po == last_p) continue;
             if (po == 0u) h0 = h1 = h2 = lc_zero4();
-            float4 cur = on ? lc_ld_io4<IO_BF16>(prev_x, u64(idx) * u64(width) + u64(c)) : lc_zero4();
+            float4 cur = on ? lc_ld_io4<IO_BF16>(prev_x, u64(idx) * u64(width) + c) : lc_zero4();
             h0 = h1;
             h1 = h2;
             h2 = cur;
@@ -198,12 +210,12 @@ TESSERA_FN void lconv_run(
         u32 r_slot = slots[r];
         if (r_slot != s) {
             if (s == 0u && r_slot >= seqs && on) {
-                lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + u64(c), lc_zero4());
+                lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + c, lc_zero4());
             }
             continue;
         }
         if (((active >> r) & 1u) == 0u) {
-            if (on) lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + u64(c), lc_zero4());
+            if (on) lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + c, lc_zero4());
             continue;
         }
         // Collapse duplicate position onto its canonical ancestor.
@@ -213,7 +225,7 @@ TESSERA_FN void lconv_run(
             if (p < cur && positions[cur] == positions[p]) cur = p;
             else break;
         }
-        float4 cur_x = on ? lc_ld_io4<IO_BF16>(x, u64(cur) * u64(width) + u64(c)) : lc_zero4();
+        float4 cur_x = on ? lc_ld_io4<IO_BF16>(x, u64(cur) * u64(width) + c) : lc_zero4();
         float4 lag[3] = {lc_zero4(), lc_zero4(), lc_zero4()};
         u32 walk = cur, in_tree = 1u, root_pos = positions[cur], live_off = 0u;
         if (root_pos == 0u) in_tree = 0u;
@@ -229,7 +241,7 @@ TESSERA_FN void lconv_run(
                         if (gp < walk && positions[walk] == positions[gp]) walk = gp;
                         else break;
                     }
-                    if (on) v = lc_ld_io4<IO_BF16>(x, u64(walk) * u64(width) + u64(c));
+                    if (on) v = lc_ld_io4<IO_BF16>(x, u64(walk) * u64(width) + c);
                     if (positions[walk] == 0u) {
                         in_tree = 0u;
                         root_pos = 0u;
@@ -249,7 +261,7 @@ TESSERA_FN void lconv_run(
         }
         float4 sum = on ? taps4.sum(lag[0], lag[1], lag[2], cur_x) : lc_zero4();
         float4 y = lc_post<POST_RMS>(sum, eps, scale, rms_dim);
-        if (on) lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + u64(c), y);
+        if (on) lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + c, y);
     }
 }
 
@@ -258,13 +270,14 @@ TESSERA_FN void lconv_run(
 #define LCONV_ENTRY(NAME, W_BF16, POST_RMS, IO_BF16, FLUSH_ONLY)                                 \
 extern "C" __global__ __launch_bounds__(LCONV_THREADS, LCONV_MIN_BLOCKS) void NAME(              \
     const void* x, const u8* w, const u32* slots, const u32* positions, const u32* parents,      \
-    const void* prev_x, const u32* prev_slots, const u32* prev_pos, const u32* prev_acc_idx,     \
-    u32 prev_rows, u32 k_acc,                                                                    \
+    const void* prev_x, const u32* prev_slots, const u32* prev_pos, const u32* prev_parents,     \
+    const u32* prev_acc_idx, u32 prev_rows, u32 k_acc,                                           \
     const float* state, void* out, float* keep,                                                  \
     float eps, float scale, u32 rows_peek, u32 seqs, u32 width, u32 rms_dim) {                   \
     lconv_run<W_BF16, POST_RMS, IO_BF16, FLUSH_ONLY>(                                            \
-        x, w, slots, positions, parents, prev_x, prev_slots, prev_pos, prev_acc_idx,             \
-        prev_rows, k_acc, state, out, keep, eps, scale, rows_peek, seqs, width, rms_dim);        \
+        x, w, slots, positions, parents, prev_x, prev_slots, prev_pos, prev_parents,             \
+        prev_acc_idx, prev_rows, k_acc, state, out, keep, eps, scale, rows_peek, seqs, width,    \
+        rms_dim);                                                                                \
 }
 
 LCONV_ENTRY(cuda_conv_lazy_128, false, false, false, false)

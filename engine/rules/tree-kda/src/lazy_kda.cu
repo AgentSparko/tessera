@@ -88,7 +88,7 @@ TESSERA_FN void lkda_run(
     const void* q, const void* k, const void* v, const void* decay, const void* rate,
     const u32* slots, const u32* positions, const u32* parents,
     const float* prev_c, const float* prev_k, const float* prev_d,
-    const u32* prev_slots, const u32* prev_pos, const u32* prev_acc_idx,
+    const u32* prev_slots, const u32* prev_pos, const u32* prev_parents, const u32* prev_acc_idx,
     u32 prev_rows, u32 k_acc,
     const float* state, void* out, float* keep,
     float* next_c, float* next_k, float* next_d,
@@ -104,7 +104,8 @@ TESSERA_FN void lkda_run(
     if (state == nullptr) return;
     if (k_acc > 0u &&
         (prev_rows == 0u || prev_rows > LKDA_MAX_M || prev_c == nullptr || prev_k == nullptr ||
-         prev_d == nullptr || prev_slots == nullptr || prev_acc_idx == nullptr)) {
+         prev_d == nullptr || prev_slots == nullptr || prev_pos == nullptr ||
+         prev_parents == nullptr || prev_acc_idx == nullptr)) {
         return;
     }
     if (lim > 0u &&
@@ -113,16 +114,16 @@ TESSERA_FN void lkda_run(
         return;
     }
 
-    u32 v_tiles = (width + LKDA_VTILE - 1u) / LKDA_VTILE;
+    u32 v_tiles = (width - 1u) / LKDA_VTILE + 1u;
     u32 v_tile = blockIdx.x % v_tiles;
     u32 sh = blockIdx.x / v_tiles;
     if (u64(sh) >= u64(seqs) * u64(heads)) return;
     u32 s = sh / heads, h = sh % heads, kh = h / (heads / kv_heads);
-    u32 v_base = v_tile * LKDA_VTILE;
+    u64 v_base = u64(v_tile) * u64(LKDA_VTILE);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 k_part = tid >> 4u, j_sub = tid & 15u;
-    u32 j_col = v_base + j_sub;
-    bool col_ok = j_col < width;
+    u64 j_col = v_base + u64(j_sub);
+    bool col_ok = j_col < u64(width);
 
     const bool bf_q = HAS_BF16 && ((io_flags & (1u << 0u)) != 0u);
     const bool bf_k = HAS_BF16 && ((io_flags & (1u << 1u)) != 0u);
@@ -133,18 +134,29 @@ TESSERA_FN void lkda_run(
 
     __shared__ LkdaSmem sm;
 
-    // Compact slot-filtered step N-1 accepts with duplicate-before-reset order.
+    // Validate rooted per-slot accepts, duplicate before reset.
     if (tid == 0u) {
-        u32 k_eff = 0u, has_rst = 0u, last_p = 0xFFFFFFFFu, bad_acc = 0u;
+        u32 k_eff = 0u, has_rst = 0u, last_p = 0xFFFFFFFFu, last_idx = 0xFFFFFFFFu, bad_acc = 0u;
         bool seen = false;
         for (u32 i = 0u; i < k_acc; i++) {
             u32 idx = prev_acc_idx[i];
-            if (idx >= prev_rows) {
+            if (idx >= prev_rows || prev_slots[idx] >= seqs) {
                 bad_acc = 1u;
                 break;
             }
             if (prev_slots[idx] != s) continue;
-            u32 po = (prev_pos != nullptr) ? prev_pos[idx] : (i + 1u);
+            u32 par = prev_parents[idx];
+            if (!seen) {
+                if (par != 0xFFFFFFFFu) {
+                    bad_acc = 1u;
+                    break;
+                }
+            } else if (par != last_idx || par >= idx) {
+                bad_acc = 1u;
+                break;
+            }
+            u32 po = prev_pos[idx];
+            last_idx = idx;
             if (seen && po == last_p) continue;
             if (po == 0u) {
                 k_eff = 0u;
@@ -163,7 +175,7 @@ TESSERA_FN void lkda_run(
     u32 k_eff = sm.k_eff, has_rst = sm.has_rst;
 
     // Single read of recurrent state S_old with L2 retention.
-    u64 st_base = u64(sh) * u64(LKDA_DK) * u64(width) + u64(j_col);
+    u64 st_base = u64(sh) * u64(LKDA_DK) * u64(width) + j_col;
     float s_reg[16];
     if (has_rst != 0u || !col_ok) {
 #pragma unroll
@@ -185,9 +197,9 @@ TESSERA_FN void lkda_run(
             sm.c_cum[0][tid] = expf(prev_d[d_off]);
             sm.tmp_q[tid] = prev_k[k_off];
             if (tid < LKDA_VTILE) {
-                u32 vc = v_base + tid;
-                u64 c_off = (u64(idx) * u64(heads) + u64(h)) * u64(width) + u64(vc);
-                sm.red_k[0][tid] = (vc < width) ? prev_c[c_off] : 0.0f;
+                u64 vc = v_base + u64(tid);
+                u64 c_off = (u64(idx) * u64(heads) + u64(h)) * u64(width) + vc;
+                sm.red_k[0][tid] = (vc < u64(width)) ? prev_c[c_off] : 0.0f;
             }
             __syncthreads();
             if (col_ok) {
@@ -287,114 +299,171 @@ TESSERA_FN void lkda_run(
     }
     __syncthreads();
 
-    // Project H_k, H_q and build L, A matrices.
-    for (u32 r = 0u; r < lim; r++) {
-        if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
-        u64 qk_row = (u64(r) * u64(kv_heads) + u64(kh)) * u64(LKDA_DK);
-        sm.tmp_q[tid] = lkda_ld<HAS_BF16>(q, qk_row + u64(tid), bf_q);
-        __syncthreads();
-
-        if ((sm.zero_rt[r] == 0u || slow_d) && col_ok) {
-            float hk = 0.0f, hq = 0.0f;
-#pragma unroll
-            for (u32 u = 0u; u < 16u; u++) {
-                u32 d = (k_part << 4u) + u;
-                float eg;
-                if (slow_d) {
-                    eg = 1.0f;
-                    for (u32 cur = r; cur != LKDA_NONE; cur = u32(sm.eff_par[cur])) {
-                        eg *= sm.c_cum[cur][d];
-                    }
-                } else {
-                    eg = __expf(sm.c_cum[r][d]);
-                }
-                float sv = (sm.zero_rt[r] == 0u) ? s_reg[u] : 0.0f;
-                float esv = eg * sv;
-                hk = fmaf(sm.k_buf[r][d], esv, hk);
-                hq = fmaf(sm.tmp_q[d], esv, hq);
-            }
-            sm.red_k[k_part][j_sub] = hk;
-            sm.red_q[k_part][j_sub] = hq;
-        } else {
-            sm.red_k[k_part][j_sub] = 0.0f;
-            sm.red_q[k_part][j_sub] = 0.0f;
-        }
-        __syncthreads();
-        if (k_part == 0u) {
-            float sh_k = 0.0f, sh_q = 0.0f;
-#pragma unroll
-            for (u32 p = 0u; p < 8u; p++) {
-                sh_k += sm.red_k[p][j_sub];
-                sh_q += sm.red_q[p][j_sub];
-            }
-            u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + u64(j_col);
-            float vv = col_ok ? lkda_ld<HAS_BF16>(v, vo, bf_v) : 0.0f;
-            sm.c_sol[r][j_sub] = sm.beta[r] * (vv - sh_k);
-            sm.h_q[r][j_sub] = sh_q;
-        }
-        __syncthreads();
-
-        u32 amask = sm.anc_mask[r];
-        float cr_d = sm.c_cum[r][tid], kr_d = sm.k_buf[r][tid], qr_d = sm.tmp_q[tid];
-        while (amask != 0u) {
-            u32 j = u32(__ffs(int(amask)) - 1);
-            amask &= (amask - 1u);
-            float pg;
-            if (slow_d) {
-                pg = 1.0f;
-                for (u32 cur = r; cur != j && cur != LKDA_NONE; cur = u32(sm.eff_par[cur])) {
-                    pg *= sm.c_cum[cur][tid];
-                }
-            } else {
-                pg = __expf(cr_d - sm.c_cum[j][tid]);
-            }
-            float w = pg * sm.k_buf[j][tid];
-            float sk = (j < r) ? (kr_d * w) : 0.0f;
-            float sq = qr_d * w;
-#pragma unroll
-            for (u32 off = 16u; off > 0u; off >>= 1u) {
-                sk += __shfl_xor_sync(0xFFFFFFFFu, sk, int(off));
-                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, int(off));
-            }
-            if (lane == 0u) {
-                sm.red_k[warp][0] = sk;
-                sm.red_q[warp][0] = sq;
-            }
-            __syncthreads();
-            if (tid == 0u) {
-                float tk = (sm.red_k[0][0] + sm.red_k[1][0]) + (sm.red_k[2][0] + sm.red_k[3][0]);
-                float tq = (sm.red_q[0][0] + sm.red_q[1][0]) + (sm.red_q[2][0] + sm.red_q[3][0]);
-                sm.mat_l[r][j] = (j < r) ? (sm.beta[r] * tk) : 0.0f;
-                sm.mat_a[r][j] = tq;
-            }
-            __syncthreads();
-        }
-    }
-
-    // Solve (I + L) C = rhs and save C.
-    if (k_part == 0u && col_ok) {
+    if (slow_d) {
+        // Sequential tree fallback matches serial commit step-by-step.
         for (u32 r = 0u; r < lim; r++) {
             if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
-            float val = sm.c_sol[r][j_sub];
-            u32 smask = sm.anc_mask[r] & ~(1u << r);
-            while (smask != 0u) {
-                u32 j = u32(__ffs(int(smask)) - 1);
-                smask &= (smask - 1u);
-                val = fmaf(-sm.mat_l[r][j], sm.c_sol[j][j_sub], val);
+            u64 qk_row = (u64(r) * u64(kv_heads) + u64(kh)) * u64(LKDA_DK);
+            sm.tmp_q[tid] = lkda_ld<HAS_BF16>(q, qk_row + u64(tid), bf_q);
+            __syncthreads();
+
+            float cur_s[16];
+            if (sm.zero_rt[r] != 0u || !col_ok) {
+#pragma unroll
+                for (u32 u = 0u; u < 16u; u++) cur_s[u] = 0.0f;
+            } else {
+#pragma unroll
+                for (u32 u = 0u; u < 16u; u++) cur_s[u] = s_reg[u];
             }
-            sm.c_sol[r][j_sub] = val;
-            if (next_c != nullptr) {
-                u64 c_off = (u64(r) * u64(heads) + u64(h)) * u64(width) + u64(j_col);
-                next_c[c_off] = val;
+            if (col_ok) {
+                u32 am = sm.anc_mask[r] & ~(1u << r);
+                while (am != 0u) {
+                    u32 a = u32(__ffs(int(am)) - 1);
+                    am &= (am - 1u);
+                    float ca = sm.c_sol[a][j_sub];
+#pragma unroll
+                    for (u32 u = 0u; u < 16u; u++) {
+                        u32 d = (k_part << 4u) + u;
+                        cur_s[u] = fmaf(sm.k_buf[a][d], ca, cur_s[u] * sm.c_cum[a][d]);
+                    }
+                }
+                float hk = 0.0f;
+#pragma unroll
+                for (u32 u = 0u; u < 16u; u++) {
+                    u32 d = (k_part << 4u) + u;
+                    cur_s[u] *= sm.c_cum[r][d];
+                    hk = fmaf(sm.k_buf[r][d], cur_s[u], hk);
+                }
+                sm.red_k[k_part][j_sub] = hk;
+            } else {
+                sm.red_k[k_part][j_sub] = 0.0f;
+            }
+            __syncthreads();
+            if (k_part == 0u) {
+                float sh_k = 0.0f;
+#pragma unroll
+                for (u32 p = 0u; p < 8u; p++) sh_k += sm.red_k[p][j_sub];
+                u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
+                float vv = col_ok ? lkda_ld<HAS_BF16>(v, vo, bf_v) : 0.0f;
+                float cv = sm.beta[r] * (vv - sh_k);
+                sm.c_sol[r][j_sub] = cv;
+                if (col_ok && next_c != nullptr) next_c[vo] = cv;
+            }
+            __syncthreads();
+            if (col_ok) {
+                float cv = sm.c_sol[r][j_sub], hq = 0.0f;
+#pragma unroll
+                for (u32 u = 0u; u < 16u; u++) {
+                    u32 d = (k_part << 4u) + u;
+                    cur_s[u] = fmaf(sm.k_buf[r][d], cv, cur_s[u]);
+                    hq = fmaf(sm.tmp_q[d], cur_s[u], hq);
+                }
+                sm.red_q[k_part][j_sub] = hq;
+            } else {
+                sm.red_q[k_part][j_sub] = 0.0f;
+            }
+            __syncthreads();
+            if (k_part == 0u) {
+                float sh_q = 0.0f;
+#pragma unroll
+                for (u32 p = 0u; p < 8u; p++) sh_q += sm.red_q[p][j_sub];
+                sm.h_q[r][j_sub] = sh_q;
+            }
+            __syncthreads();
+        }
+    } else {
+        // Fast log-domain WY path for decays in [-80, 0].
+        for (u32 r = 0u; r < lim; r++) {
+            if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
+            u64 qk_row = (u64(r) * u64(kv_heads) + u64(kh)) * u64(LKDA_DK);
+            sm.tmp_q[tid] = lkda_ld<HAS_BF16>(q, qk_row + u64(tid), bf_q);
+            __syncthreads();
+
+            if (sm.zero_rt[r] == 0u && col_ok) {
+                float hk = 0.0f, hq = 0.0f;
+#pragma unroll
+                for (u32 u = 0u; u < 16u; u++) {
+                    u32 d = (k_part << 4u) + u;
+                    float esv = __expf(sm.c_cum[r][d]) * s_reg[u];
+                    hk = fmaf(sm.k_buf[r][d], esv, hk);
+                    hq = fmaf(sm.tmp_q[d], esv, hq);
+                }
+                sm.red_k[k_part][j_sub] = hk;
+                sm.red_q[k_part][j_sub] = hq;
+            } else {
+                sm.red_k[k_part][j_sub] = 0.0f;
+                sm.red_q[k_part][j_sub] = 0.0f;
+            }
+            __syncthreads();
+            if (k_part == 0u) {
+                float sh_k = 0.0f, sh_q = 0.0f;
+#pragma unroll
+                for (u32 p = 0u; p < 8u; p++) {
+                    sh_k += sm.red_k[p][j_sub];
+                    sh_q += sm.red_q[p][j_sub];
+                }
+                u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
+                float vv = col_ok ? lkda_ld<HAS_BF16>(v, vo, bf_v) : 0.0f;
+                sm.c_sol[r][j_sub] = sm.beta[r] * (vv - sh_k);
+                sm.h_q[r][j_sub] = sh_q;
+            }
+            __syncthreads();
+
+            u32 amask = sm.anc_mask[r];
+            float cr_d = sm.c_cum[r][tid], kr_d = sm.k_buf[r][tid], qr_d = sm.tmp_q[tid];
+            while (amask != 0u) {
+                u32 j = u32(__ffs(int(amask)) - 1);
+                amask &= (amask - 1u);
+                float w = __expf(cr_d - sm.c_cum[j][tid]) * sm.k_buf[j][tid];
+                float sk = (j < r) ? (kr_d * w) : 0.0f;
+                float sq = qr_d * w;
+#pragma unroll
+                for (u32 off = 16u; off > 0u; off >>= 1u) {
+                    sk += __shfl_xor_sync(0xFFFFFFFFu, sk, int(off));
+                    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, int(off));
+                }
+                if (lane == 0u) {
+                    sm.red_k[warp][0] = sk;
+                    sm.red_q[warp][0] = sq;
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    float tk =
+                        (sm.red_k[0][0] + sm.red_k[1][0]) + (sm.red_k[2][0] + sm.red_k[3][0]);
+                    float tq =
+                        (sm.red_q[0][0] + sm.red_q[1][0]) + (sm.red_q[2][0] + sm.red_q[3][0]);
+                    sm.mat_l[r][j] = (j < r) ? (sm.beta[r] * tk) : 0.0f;
+                    sm.mat_a[r][j] = tq;
+                }
+                __syncthreads();
             }
         }
-    }
-    __syncthreads();
 
-    // Emit outputs O = scale * (H_q + A * C) in parallel.
+        // Solve (I + L) C = rhs and save C.
+        if (k_part == 0u && col_ok) {
+            for (u32 r = 0u; r < lim; r++) {
+                if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
+                float val = sm.c_sol[r][j_sub];
+                u32 smask = sm.anc_mask[r] & ~(1u << r);
+                while (smask != 0u) {
+                    u32 j = u32(__ffs(int(smask)) - 1);
+                    smask &= (smask - 1u);
+                    val = fmaf(-sm.mat_l[r][j], sm.c_sol[j][j_sub], val);
+                }
+                sm.c_sol[r][j_sub] = val;
+                if (next_c != nullptr) {
+                    u64 c_off = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
+                    next_c[c_off] = val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Emit outputs O in parallel.
     if (col_ok) {
         for (u32 r = k_part; r < lim; r += 8u) {
-            u64 o_off = (u64(r) * u64(heads) + u64(h)) * u64(width) + u64(j_col);
+            u64 o_off = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
             u32 r_slot = slots[r];
             if (r_slot != s) {
                 if (s == 0u && r_slot >= seqs) lkda_st<HAS_BF16>(out, o_off, 0.0f, bf_o);
@@ -406,11 +475,13 @@ TESSERA_FN void lkda_run(
             }
             u32 src = (sm.dup_src[r] != LKDA_NONE) ? u32(sm.dup_src[r]) : r;
             float acc = sm.h_q[src][j_sub];
-            u32 amask = sm.anc_mask[src];
-            while (amask != 0u) {
-                u32 j = u32(__ffs(int(amask)) - 1);
-                amask &= (amask - 1u);
-                acc = fmaf(sm.mat_a[src][j], sm.c_sol[j][j_sub], acc);
+            if (!slow_d) {
+                u32 amask = sm.anc_mask[src];
+                while (amask != 0u) {
+                    u32 j = u32(__ffs(int(amask)) - 1);
+                    amask &= (amask - 1u);
+                    acc = fmaf(sm.mat_a[src][j], sm.c_sol[j][j_sub], acc);
+                }
             }
             lkda_st<HAS_BF16>(out, o_off, acc * scale, bf_o);
         }
@@ -424,15 +495,15 @@ extern "C" __global__ __launch_bounds__(LKDA_THREADS, LKDA_MIN_BLOCKS) void NAME
     const void* q, const void* k, const void* v, const void* decay, const void* rate,            \
     const u32* slots, const u32* positions, const u32* parents,                                  \
     const float* prev_c, const float* prev_k, const float* prev_d,                               \
-    const u32* prev_slots, const u32* prev_pos, const u32* prev_acc_idx,                         \
-    u32 prev_rows, u32 k_acc,                                                                    \
+    const u32* prev_slots, const u32* prev_pos, const u32* prev_parents,                         \
+    const u32* prev_acc_idx, u32 prev_rows, u32 k_acc,                                           \
     const float* state, void* out, float* keep,                                                  \
     float* next_c, float* next_k, float* next_d,                                                 \
     float scale, u32 seqs, u32 rows_peek, u32 heads, u32 kv_heads, u32 width, u32 io_flags) {    \
     lkda_run<HAS_BF16, FLUSH_ONLY>(                                                              \
         q, k, v, decay, rate, slots, positions, parents,                                         \
-        prev_c, prev_k, prev_d, prev_slots, prev_pos, prev_acc_idx, prev_rows, k_acc,            \
-        state, out, keep, next_c, next_k, next_d,                                                \
+        prev_c, prev_k, prev_d, prev_slots, prev_pos, prev_parents, prev_acc_idx, prev_rows,     \
+        k_acc, state, out, keep, next_c, next_k, next_d,                                         \
         scale, seqs, rows_peek, heads, kv_heads, width, io_flags);                               \
 }
 
