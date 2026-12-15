@@ -11,6 +11,8 @@ fn write(name: &str, header: &str, data: &[u8]) -> PathBuf {
     tessera_testkit::stage(&format!("{name}.safetensors"), &bytes)
 }
 
+const B: [u8; 4] = [0x80, 0x3f, 0x00, 0xbf];
+
 const HEADER: &str = r#"{"__metadata__":{"format":"pt"},
 "a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},
 "b":{"dtype":"BF16","shape":[1,2],"data_offsets":[8,12]},
@@ -19,7 +21,7 @@ const HEADER: &str = r#"{"__metadata__":{"format":"pt"},
 /// `HEADER` bytes: a = [1.5, -2.0], b = [1.0, -0.5], c = 7.
 fn header_data() -> Vec<u8> {
     let mut data = floats(&[1.5, -2.0]);
-    data.extend([0x80, 0x3f, 0x00, 0xbf]);
+    data.extend(B);
     data.extend(7i64.to_le_bytes());
     data
 }
@@ -36,13 +38,9 @@ fn widens_to_f32() {
     let stored: Vec<Stored> = f.slices().iter().map(|s| s.stored).collect();
     assert_eq!(stored, [Stored::F32, Stored::BF16, Stored::Other]);
     assert!(matches!(Offer::packed(&f, "a"), Err(Error::DType(_))));
-    assert_eq!(Offer::packed(&f, "b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
-    assert_eq!(
-        Offer::packed_rows(&f, "b", (0, 1)).unwrap(),
-        [0x80, 0x3f, 0x00, 0xbf]
-    );
-    let opened = crate::open(&path, None).unwrap();
-    assert_eq!(opened.packed("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+    assert_eq!(Offer::packed(&f, "b").unwrap(), B);
+    assert_eq!(Offer::packed_rows(&f, "b", (0, 1)).unwrap(), B);
+    assert_eq!(crate::open(&path, None).unwrap().packed("b").unwrap(), B);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -92,12 +90,12 @@ fn reads_filed_spans() {
 fn widens_large_tensors() {
     use tessera_engine::{Bf16, F16};
     let n = 200_003usize;
-    let bf_bits: Vec<u16> = (0..n)
-        .map(|i| ((i * 257) as u16) & 0x7f7f | ((i as u16 & 1) << 15))
-        .collect();
-    let f16_bits: Vec<u16> = (0..n)
-        .map(|i| ((i * 193) as u16) & 0x7bff | ((i as u16 & 1) << 15))
-        .collect();
+    let bits = |m: usize, mask: u16| -> Vec<u16> {
+        (0..n)
+            .map(|i| ((i * m) as u16) & mask | ((i as u16 & 1) << 15))
+            .collect()
+    };
+    let (bf_bits, f16_bits) = (bits(257, 0x7f7f), bits(193, 0x7bff));
     let f32_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.125 - 10_000.0).collect();
     let le16 = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|b| b.to_le_bytes()).collect() };
     let mut data = le16(&bf_bits);
@@ -119,8 +117,7 @@ fn widens_large_tensors() {
     for (g, &h) in got_f16.iter().zip(&f16_bits) {
         assert_eq!(g.to_bits(), f32::from(F16(h)).to_bits());
     }
-    let got_f32 = f.floats("f").unwrap();
-    assert_eq!(got_f32, f32_vals);
+    assert_eq!(f.floats("f").unwrap(), f32_vals);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -131,12 +128,12 @@ fn honors_reads_mode() {
         let f = File::open_with(&path, reads).unwrap();
         assert_eq!(f.reads(), reads);
         assert_eq!(f.floats("a").unwrap(), [1.5, -2.0]);
-        assert_eq!(f.bytes("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+        assert_eq!(f.bytes("b").unwrap(), B);
         let mut dst = [0u8; 4];
         f.read_into("b", 0, &mut dst).unwrap();
-        assert_eq!(dst, [0x80, 0x3f, 0x00, 0xbf]);
+        assert_eq!(dst, B);
         let opened = crate::open_with(&path, None, reads).unwrap();
-        assert_eq!(opened.packed("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+        assert_eq!(opened.packed("b").unwrap(), B);
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -144,8 +141,7 @@ fn honors_reads_mode() {
 #[test]
 fn direct_survives_rename() {
     let header = r#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
-    let ones: Vec<u8> = [1.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
-    let twos: Vec<u8> = [2.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
+    let (ones, twos) = (floats(&[1.0; 4]), floats(&[2.0; 4]));
     let path = write("direct_rename_orig", header, &ones);
     let repl = write("direct_rename_repl", header, &twos);
     let f = File::open_with(&path, Reads::Direct).unwrap();

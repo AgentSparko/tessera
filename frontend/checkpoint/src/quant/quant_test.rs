@@ -49,36 +49,28 @@ fn verify_block_pair(offer: &dyn Offer, name: &str, want: &[u8], row_bytes: usiz
 
 #[test]
 fn parses_quant_schemes() {
+    let q = |body: &str| Scheme::parse(&format!(r#"{{"quantization_config":{{{body}}}}}"#));
+    let fp8 = Scheme::Fp8 {
+        block: Some([128, 128]),
+    };
     assert_eq!(
-        Scheme::parse(
-            r#"{"quantization_config":{"quant_method":"fp8","weight_block_size":[128,128]}}"#
-        ),
-        Some(Scheme::Fp8 {
-            block: Some([128, 128])
-        })
+        q(r#""quant_method":"fp8","weight_block_size":[128,128]"#),
+        Some(fp8)
     );
+    let nested = r#"{"text_config":{"quantization_config":{"quant_method":"mxfp4"}}}"#;
+    assert_eq!(Scheme::parse(nested), Some(Scheme::MxFp4));
+    let nv = q(r#""quant_method":"modelopt","quant_algo":"NVFP4""#);
+    assert_eq!(nv, Some(Scheme::NvFp4));
     assert_eq!(
-        Scheme::parse(r#"{"text_config":{"quantization_config":{"quant_method":"mxfp4"}}}"#),
-        Some(Scheme::MxFp4)
-    );
-    assert_eq!(
-        Scheme::parse(
-            r#"{"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}"#
-        ),
-        Some(Scheme::NvFp4)
-    );
-    assert_eq!(
-        Scheme::parse(r#"{"quantization_config":{"quant_method":"compressed-tensors"}}"#),
+        q(r#""quant_method":"compressed-tensors""#),
         Some(Scheme::Mixed)
     );
+    let hf = |algo: &str| Scheme::parse_hf_quant(&format!(r#"{{"quantization":{algo}}}"#));
     assert_eq!(
-        Scheme::parse_hf_quant(r#"{"quantization":{"quant_algo":"MIXED_PRECISION"}}"#),
+        hf(r#"{"quant_algo":"MIXED_PRECISION"}"#),
         Some(Scheme::Mixed)
     );
-    assert_eq!(
-        Scheme::parse_hf_quant(r#"{"quantization":{"quant_algo":"NVFP4"}}"#),
-        Some(Scheme::NvFp4)
-    );
+    assert_eq!(hf(r#"{"quant_algo":"NVFP4"}"#), Some(Scheme::NvFp4));
     assert_eq!(Scheme::parse(r#"{"hidden_size":64}"#), None);
 }
 
@@ -133,36 +125,23 @@ fn pairs_quant_forms() {
     verify_block_pair(&*offer, "l0.q_proj.weight", &mxfp8_want, 2 * 33, 0);
     verify_block_pair(&*offer, "l0.k_proj.weight", &mxfp4_want, 2 * 17, 0);
     verify_block_pair(&*offer, "l0.v_proj.weight", &nvfp4_want, 4 * 9, 4);
-    assert_eq!(
-        offer.floats("l0.o_proj.weight").unwrap(),
-        block::NVFP4.unpack_all(&nvfp4_want)
-    );
+    let nv_all = block::NVFP4.unpack_all(&nvfp4_want);
+    assert_eq!(offer.floats("l0.o_proj.weight").unwrap(), nv_all);
     let col_share = offer.packed_axis("l0.q_proj.weight", 1, (32, 32)).unwrap();
-    let want_col = block::MXFP8
-        .share(&mxfp8_want, [4, 64, 1], [32, 32])
-        .unwrap();
-    assert_eq!(col_share, want_col);
+    let want_col = block::MXFP8.share(&mxfp8_want, [4, 64, 1], [32, 32]);
+    assert_eq!(Some(col_share), want_col);
     let got_fp8 = offer.floats("l0.gate_proj.weight").unwrap();
     let want_fp8: Vec<f32> = (0..16)
         .map(|i| f32::from(E4M3(fp8_codes[i])) * scales[(i / 4 / 2) * 2 + (i % 4) / 2])
         .collect();
     assert_eq!(got_fp8, want_fp8);
-    assert_eq!(
-        offer.packed_rows("l0.gate_proj.weight", (2, 2)).unwrap(),
-        bf16_bytes(&want_fp8[8..16])
-    );
+    let gate_rows = offer.packed_rows("l0.gate_proj.weight", (2, 2)).unwrap();
+    assert_eq!(gate_rows, bf16_bytes(&want_fp8[8..16]));
     assert!(offer.filed("l0.norm.weight").is_some());
     assert_eq!(offer.packed("l0.norm.weight").unwrap(), norm);
-    let df = |n| offer.is_decoded_float(n);
-    assert_eq!(
-        (
-            df("l0.gate_proj.weight"),
-            df("l0.q_proj.weight"),
-            df("l0.v_proj.weight"),
-            df("l0.norm.weight")
-        ),
-        (true, false, false, false)
-    );
+    let df = |n: &str| offer.is_decoded_float(&format!("l0.{n}.weight"));
+    let decoded = ["gate_proj", "q_proj", "v_proj", "norm"].map(df);
+    assert_eq!(decoded, [true, false, false, false]);
     // Direct `Quant::new` with explicit `Scheme::Fp8`.
     let shards = Shards::from_files(vec![File::open(&dir.join("model.safetensors")).unwrap()]);
     let fp8_only = Quant::new(
@@ -200,19 +179,15 @@ fn pairs_split_gguf_blocks() {
     assert_eq!(find("l0.q_proj.weight").shape, vec![4, 64]);
     verify_block_pair(&*offer, "l0.q_proj.weight", &q4_want, 2 * 18, 0);
     verify_block_pair(&*offer, "l0.k_proj.weight", &q8_want, 2 * 34, 0);
-    assert_eq!(
-        offer.floats("l0.q_proj.weight").unwrap(),
-        block::Q4_0.unpack_all(&q4_want)
-    );
+    let q4_all = block::Q4_0.unpack_all(&q4_want);
+    assert_eq!(offer.floats("l0.q_proj.weight").unwrap(), q4_all);
 }
 
 #[test]
 fn fp8_parallel_matches_scalar() {
     // Exceeds PARALLEL_ELEMS with non-multiple block edges.
     let (rows, cols, bm, bk) = (260usize, 260usize, 128usize, 128usize);
-    let codes: Vec<u8> = (0..rows * cols)
-        .map(|i| ((i * 53 + 17) & 0xff) as u8)
-        .collect();
+    let codes: Vec<u8> = (0..rows * cols).map(|i| (i * 53 + 17) as u8).collect();
     let (sm, sk) = (rows.div_ceil(bm), cols.div_ceil(bk));
     let scales: Vec<f32> = (0..sm * sk).map(|i| 0.25 + (i % 7) as f32 * 0.25).collect();
     let scale_bytes = floats(&scales);
@@ -418,13 +393,10 @@ fn check_exlr8_mtp_3d() {
     let off = crate::open(&dir, None).unwrap();
     let names: Vec<String> = off.slices().into_iter().map(|s| s.name).collect();
     let has = |n: &str| names.iter().any(|k| k == n);
-    assert!(has(emb_name));
-    assert!(has("mtp.fc_hidden.weight"));
-    assert!(has(&format!("{ex}gate_proj.weight")));
-    assert!(has(&format!("{ex}up_proj.weight")));
-    assert!(has(&format!("{ex}down_proj.weight")));
-    assert!(!has(&gu));
-    assert!(!has(&dn));
+    for p in ["gate_proj", "up_proj", "down_proj"] {
+        assert!(has(&format!("{ex}{p}.weight")), "{p}");
+    }
+    assert!(has(emb_name) && has("mtp.fc_hidden.weight") && !has(&gu) && !has(&dn));
     // Split gate (rows 0..2) and up (rows 2..4).
     let fl = |n: &str| off.floats(n).unwrap();
     let gate_w = format!("{ex}gate_proj.weight");

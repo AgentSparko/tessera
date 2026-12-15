@@ -5,7 +5,7 @@ use super::overlay::View;
 use super::pack::{fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
 use crate::RawSpan;
 use crate::file::{Error, File};
-use crate::offer::{e4m3_lut, narrow};
+use crate::offer::{e4m3_lut, narrow, words};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use tessera_engine::storage::Form;
@@ -767,12 +767,7 @@ pub(crate) fn read_checksums(
     if bytes.len() != elems * 8 {
         return Err(Error::Format(format!("{name}: wrong byte length")));
     }
-    Ok(bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| u64::from_le_bytes(*b))
-        .collect())
+    Ok(words(&bytes, u64::from_le_bytes))
 }
 
 fn slice_dim0(file: &File, name: &str, r0: usize, r1: usize) -> Result<Vec<u8>, Error> {
@@ -863,21 +858,15 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
             let (q, s) = (format!("{stem}.{q}"), format!("{stem}.{s}"));
             hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
         }
-        MXFP8 => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
-        }
-        FP8_ROW => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
-        }
-        FP8_BLOCK => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 1)], &[], &want)?;
-        }
-        8 => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
-            let (sq, ss) = if in_side { (1, 1) } else { (128, 4) };
+        MXFP8 | FP8_ROW | FP8_BLOCK | 8 => {
+            let (scale, sq, ss) = match rec.format {
+                FP8_ROW => ("scale", 128, 128),
+                FP8_BLOCK => ("scale", 128, 1),
+                8 if in_side => ("e8m0", 1, 1),
+                8 => ("e8m0", 128, 4),
+                _ => ("e8m0", 128, 128),
+            };
+            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.{scale}"));
             hash_blocks(base, &label, [(&q, sq), (&s, ss)], &[], &want)?;
         }
         BF16 | FP32 => {

@@ -446,48 +446,27 @@ fn check_dit_groups() {
         write_meta(&path, &meta(profile), items);
     };
     let ship = |name: &str, v: f32| (name.to_string(), "BF16", vec![2], bf16_bytes(&[v; 2]));
+    let rec = record(5, 2, 4, 1);
     let row = [
-        (
-            "adaln_proj.linear.record",
-            "I64",
-            vec![8],
-            record(5, 2, 4, 1),
-        ),
+        ("adaln_proj.linear.record", "I64", vec![8], rec),
         ("adaln_proj.linear.fp8", "U8", vec![2, 4], ramp(8, 5)),
         f32t("adaln_proj.linear.scale", &[1.0, 2.0]),
     ];
     let cases = [
-        (
-            "flux",
-            "flux_3_klein",
-            "single",
-            "single_transformer_blocks.0.",
-        ),
-        ("h3", "minimax_h3", "blocks", "transformer_blocks.0."),
-        ("qwen", "qwen_image_21", "blocks", "transformer_blocks.0."),
-        (
-            "cond",
-            "flux_3_klein",
-            "cond_mode",
-            "mode_blocks.image_cond.0.",
-        ),
+        ("flux_3_klein", "single", "single_transformer_blocks.0."),
+        ("minimax_h3", "blocks", "transformer_blocks.0."),
+        ("qwen_image_21", "blocks", "transformer_blocks.0."),
+        ("flux_3_klein", "cond_mode", "mode_blocks.image_cond.0."),
     ];
-    for (root, profile, tower, at) in cases {
+    for (profile, tower, at) in cases {
+        let root = format!("{profile}-{tower}");
         let shipped = format!("{at}attn.norm_k.weight");
-        put(root, "exlr8-vocab", profile, &[]);
-        put(
-            root,
-            &format!("exlr8-dense-{tower}-000"),
-            profile,
-            &refs(&tr),
-        );
-        put(
-            root,
-            "exlr8-extra-shipped-000",
-            profile,
-            &refs(&[ship(&shipped, 3.0)]),
-        );
-        let release = Release::open(&dir.join(root));
+        put(&root, "exlr8-vocab", profile, &[]);
+        let dense = format!("exlr8-dense-{tower}-000");
+        put(&root, &dense, profile, &refs(&tr));
+        let extra = [ship(&shipped, 3.0)];
+        put(&root, "exlr8-extra-shipped-000", profile, &refs(&extra));
+        let release = Release::open(&dir.join(&root));
         let slices = release.slices();
         let name = format!("{at}attn.to_q.weight");
         let found = slices.iter().find(|s| s.name == name).expect(&name);
@@ -495,8 +474,13 @@ fn check_dit_groups() {
         assert_eq!(release.floats(&shipped).unwrap(), [3.0; 2], "{shipped}");
     }
     // `adaln` shares the block prefix and has its own file.
-    put("h3", "exlr8-dense-adaln-000", "minimax_h3", &row);
-    let h3 = Release::open(&dir.join("h3"));
+    put(
+        "minimax_h3-blocks",
+        "exlr8-dense-adaln-000",
+        "minimax_h3",
+        &row,
+    );
+    let h3 = Release::open(&dir.join("minimax_h3-blocks"));
     let adaln = "transformer_blocks.0.adaln_proj.linear.weight";
     assert_eq!(h3.floats(adaln).unwrap().len(), 8);
     assert!(h3.floats("transformer_blocks.0.attn.to_q.weight").is_ok());

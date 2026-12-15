@@ -40,10 +40,8 @@ fn check_overlay_dense(dir: &Path) {
     let l0n = "model.layers.0.norm.weight";
     assert_eq!(ov.floats(l0n).unwrap(), [2.0; 4]);
     assert_eq!(Offer::packed(&ov, l0n).unwrap(), bf16_bytes(&[2.0; 4]));
-    assert_eq!(
-        Offer::packed_rows(&ov, l0n, (1, 2)).unwrap(),
-        bf16_bytes(&[2.0; 2])
-    );
+    let rows = Offer::packed_rows(&ov, l0n, (1, 2)).unwrap();
+    assert_eq!(rows, bf16_bytes(&[2.0; 2]));
     let loc = ov.raw_location("model.norm.weight").unwrap().unwrap();
     assert_eq!(loc.path, ov_file);
     assert_eq!(ov.floats("model.norm.weight").unwrap(), [3.0; 4]);
@@ -323,11 +321,8 @@ fn check_overlay_bad(dir: &Path) {
         check_err(&format!("ns{i}"), &ok_meta, &t, inv);
     }
     let (nf, ne) = ("non-finite", "not an eligible");
-    let (e, s, v) = (
-        "extra.aux.aux.norm.weight",
-        "slices.tp2.k4.rank0.L000.f8",
-        "vocab.norm.weight",
-    );
+    let e = "extra.aux.aux.norm.weight";
+    let (s, v) = ("slices.tp2.k4.rank0.L000.f8", "vocab.norm.weight");
     let (f4, suh) = (floats(&[1.0; 4]), "dense.L000.tr.suh");
     let (ch, tt) = ("slices.tp2.k4.rank0.L000.chan", "dense.L000.tr.trellis");
     let (qt, tr) = ("dense.L000.q.k3.trellis.pmcgx", "dense.L000.tr.record");
@@ -429,10 +424,8 @@ fn check_corrupt_base(dir: &Path) {
 
 /// Malformed base `.record` tensors return format errors without panicking.
 fn check_malformed_record(dir: &Path) {
-    let (v1, ov) = (
-        [f32t("norm.weight", &[1.0])],
-        [f16t("dense.L000.tr.suh", &[128], &[1.0; 128])],
-    );
+    let v1 = [f32t("norm.weight", &[1.0])];
+    let ov = [f16t("dense.L000.tr.suh", &[128], &[1.0; 128])];
     let neg = i64s(&[1, -4, 128, 2, 1, 0, 0, 0]);
     let side = i64s(&[1, 128, 128, 2, 9, 0, 0, 0]);
     let cases = [
@@ -672,11 +665,8 @@ fn check_int8(dir: &Path) {
                     i
                 }
             };
-            want.push(
-                (0..out * inp)
-                    .map(|i| f32::from(q[at(i)] as i8) * s[at(i) / g])
-                    .collect(),
-            );
+            let value = |i| f32::from(q[at(i)] as i8) * s[at(i) / g];
+            want.push((0..out * inp).map(value).collect());
             let (blocks, cols) = if by_in { (inp / 128, 128) } else { (1, inp) };
             let sh = halves(&s);
             let (qn, sn) = (q.len() / blocks, sh.len() / blocks);
@@ -760,11 +750,8 @@ fn check_matrices_width(dir: &Path) {
     let open = |name: &str, fmt: &str, rec: [i64; 8]| {
         let path = dir.join(format!("{name}.safetensors"));
         let meta = format!(r#"{{"tr":{{"format":"{fmt}","side":"replicated","solve":"rtn"}}}}"#);
-        write_meta(
-            &path,
-            &[("matrices", &meta)],
-            &[("tr.record", "I64", vec![8], i64s(&rec))],
-        );
+        let t = [("tr.record", "I64", vec![8], i64s(&rec))];
+        write_meta(&path, &[("matrices", &meta)], &t);
         format::record(View::plain(&File::open(&path).unwrap()), "tr")
     };
     let cases = [
@@ -831,10 +818,8 @@ fn check_dense_overrides(dir: &Path) {
         ("comb", 1.0, 1.5, 4.0),
     ] {
         let r = Release::open(dir).manifest(name).unwrap();
-        assert_eq!(
-            [fl(&r, l0n)[0], fl(&r, l1n)[0], fl(&r, p0)[0]],
-            [e0, e1, e0 + 0.5]
-        );
+        let got = [fl(&r, l0n)[0], fl(&r, l1n)[0], fl(&r, p0)[0]];
+        assert_eq!(got, [e0, e1, e0 + 0.5]);
         assert_eq!([fl(&r, vn)[0], fl(&r, "aux.norm.weight")[0]], [ev, ev]);
         if name == "comb" {
             assert_eq!(fl(&r.manifest("base").unwrap(), vn), [1.0; 4]);
@@ -902,14 +887,8 @@ fn encoder_weights_match() {
             let side = |s: &str| read_halves(f, &format!("{name}.{s}")).unwrap();
             let (suh, svh) = (side("suh"), side("svh"));
             let got = rotated(&codes(f, name).unwrap(), r.inp, r.out, &suh, &svh);
-            let want: Vec<u16> = dw
-                .bytes(&format!("model.layers.44.{name}.weight"))
-                .unwrap()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b))
-                .collect();
+            let raw = dw.bytes(&format!("model.layers.44.{name}.weight")).unwrap();
+            let want = crate::offer::words(&raw, u16::from_le_bytes);
             let rms = (got.iter().map(|x| x * x).sum::<f32>() / got.len() as f32).sqrt();
             let (mut wrong, mut worst) = (0usize, 0f32);
             for (x, w) in got.iter().zip(&want) {

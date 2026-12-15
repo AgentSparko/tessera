@@ -134,10 +134,8 @@ pub(crate) fn make_overlay_release(dir: &Path) {
     let (tr_codes, tr_svh) = (ramp(4096, 3), halves(&[2.0; 128]));
     let (q2_codes, q3_codes) = (ramp(4096, 5), ramp(6144, 9));
     let (i4_q, i4_s) = (ramp(64, 11), halves(&[0.5, 1.0, 2.0, 4.0]));
-    let (i4i_q, i4i_s) = (
-        ramp(128, 13),
-        halves(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
-    );
+    let i4i_s = halves(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let i4i_q = ramp(128, 13);
     let (mx_fp8, mx_e8) = (fp8[..128].to_vec(), vec![126u8, 128, 127, 129]);
     let blk_s = floats(&[0.5]);
     let (row_fp8, row_s) = (ramp(8, 5), floats(&[1.0, 2.0]));
@@ -202,13 +200,13 @@ pub(crate) fn make_overlay_release(dir: &Path) {
             bf16t("norm.weight", &[1.0; 4]),
         ],
     );
-    write(
-        &dir.join("dense/exlr8-extra-aux.safetensors"),
-        &[f32t("aux.norm.weight", &[1.0, 2.0])],
-    );
+    let aux = [f32t("aux.norm.weight", &[1.0, 2.0])];
+    write(&dir.join("dense/exlr8-extra-aux.safetensors"), &aux);
     let base_json = r#"{"format":"exlr8-v4-manifest","name":"bit225","dense":{"0":{"q":3}}}"#;
     write_manifest(dir, "bit225", base_json);
     let ov_json = r#"{"format":"exlr8-v4-manifest","name":"ov225","set_id":"s1","requires":{"trellis":["k3 pmcgx"]},"dense":{"0":{"q":3}}}"#;
+    let i4i_ov: Vec<f32> = (1..=8).map(|i| i as f32 * 2.0).collect();
+    let mx_ov = vec![127u8, 129, 128, 130];
     write_overlay(
         dir,
         "ov225",
@@ -225,17 +223,8 @@ pub(crate) fn make_overlay_release(dir: &Path) {
             f16t("dense.L000.tr.svh", &[128], &[4.0; 128]),
             f16t("dense.L000.q.k3.svh", &[128], &[1.5; 128]),
             f16t("dense.L000.i4.s4", &[2, 2], &[1.0, 2.0, 4.0, 8.0]),
-            f16t(
-                "dense.L000.i4i.s4",
-                &[1, 2, 4],
-                &[2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0],
-            ),
-            (
-                "dense.L000.mx.e8m0",
-                "U8",
-                vec![2, 2],
-                vec![127, 129, 128, 130],
-            ),
+            f16t("dense.L000.i4i.s4", &[1, 2, 4], &i4i_ov),
+            ("dense.L000.mx.e8m0", "U8", vec![2, 2], mx_ov),
             ("dense.L000.blk.scale", "F32", vec![1, 1], floats(&[1.5])),
             f32t("dense.L000.row.scale", &[2.0, 4.0]),
             ("dense.L000.b32.e8m0", "U8", vec![1, 1], vec![128]),
@@ -277,31 +266,22 @@ where
                 body: Vec::new(),
             };
         };
-        let (span, mut reply) = if let Some(r) = range {
+        let span = range.map(|r| {
             let (a, b) = r.split_once('-').unwrap();
-            let start: usize = a.parse().unwrap();
             let end = b.parse::<usize>().unwrap().min(bytes.len() - 1);
-            (
-                Some((start, end)),
-                tessera_testkit::HttpReply {
-                    status: "206 Partial Content",
-                    headers: vec![format!(
-                        "Content-Range: bytes {start}-{end}/{}",
-                        bytes.len()
-                    )],
-                    body: bytes[start..=end].to_vec(),
-                },
-            )
-        } else {
-            (
-                None,
-                tessera_testkit::HttpReply {
-                    status: "200 OK",
-                    headers: Vec::new(),
-                    body: bytes,
-                },
-            )
+            (a.parse::<usize>().unwrap(), end)
+        });
+        let mut reply = tessera_testkit::HttpReply {
+            status: "200 OK",
+            headers: Vec::new(),
+            body: bytes,
         };
+        if let Some((start, end)) = span {
+            let total = reply.body.len();
+            reply.status = "206 Partial Content";
+            reply.headers = vec![format!("Content-Range: bytes {start}-{end}/{total}")];
+            reply.body = reply.body[start..=end].to_vec();
+        }
         hook(path, span, &mut reply);
         reply
     })

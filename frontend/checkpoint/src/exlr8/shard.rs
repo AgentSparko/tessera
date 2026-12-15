@@ -464,18 +464,11 @@ impl Groups {
     /// Reads a multi-group layout from its vocab shard metadata.
     pub(crate) fn read(f: &File, dir: &str) -> Result<Option<Self>, Error> {
         let profile = f.meta("model_profile").unwrap_or("");
+        let (lang, lm): (_, &[(&str, &str)]) = ("model.language_model.", &[("lm_head", "lm_head")]);
         let (groups, default_prefix, default_renames): (_, &str, &[(&str, &str)]) = match profile {
-            "qwen3_vl" | "qwen4" | "qwen4_moe" | "qwen4_exp" => {
-                (QWEN3_VL, "model.language_model.", &[("lm_head", "lm_head")])
-            }
-            "fish_omni" => (
-                FISH_OMNI,
-                "model.language_model.",
-                &[("lm_head", "lm_head")],
-            ),
-            "qwen4_text" | "qwen4_moe_text" | "qwen4_exp_text" => {
-                (QWEN4_TEXT, "model.", &[("lm_head", "lm_head")])
-            }
+            "qwen3_vl" | "qwen4" | "qwen4_moe" | "qwen4_exp" => (QWEN3_VL, lang, lm),
+            "fish_omni" => (FISH_OMNI, lang, lm),
+            "qwen4_text" | "qwen4_moe_text" | "qwen4_exp_text" => (QWEN4_TEXT, "model.", lm),
             "embedding_gemma2" => (EG2, "language_model.", &[]),
             "qwen3_asr" => (
                 QWEN3_ASR,
@@ -545,10 +538,8 @@ impl Groups {
     }
 
     fn layer_file(&self, group: &str, layer: usize, exists: &impl Fn(&str) -> bool) -> String {
-        self.resolve(
-            &format!("{}exlr8-dense-{group}-{layer:03}", self.dir),
-            exists,
-        )
+        let base = format!("{}exlr8-dense-{group}-{layer:03}", self.dir);
+        self.resolve(&base, exists)
     }
 
     /// Stem of the vocabulary shard file.
@@ -634,10 +625,8 @@ impl Groups {
                 return (extra.clone(), name.into());
             }
         }
-        (
-            self.resolve(&format!("{}exlr8-dense-global-000", self.dir), &exists),
-            name.into(),
-        )
+        let global = format!("{}exlr8-dense-global-000", self.dir);
+        (self.resolve(&global, &exists), name.into())
     }
 
     /// Every shard in this layout, probed by `exists`.
@@ -658,10 +647,8 @@ impl Groups {
         }
         for &(group, prefix) in self.groups {
             let push = |layer: usize| {
-                let mut shard = Shard::new(
-                    self.layer_file(group, layer, &exists),
-                    format!("{prefix}{layer}."),
-                );
+                let file = self.layer_file(group, layer, &exists);
+                let mut shard = Shard::new(file, format!("{prefix}{layer}."));
                 if is_text(group) {
                     shard.picked.extend(
                         self.widths
@@ -702,11 +689,8 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
         let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
             // Other formats decode to the HF weight.
             if let Ok(r) = r {
-                out.push(Slice::new(
-                    name("weight"),
-                    vec![r.out, r.inp],
-                    dense_stored(&r),
-                ));
+                let whole = Slice::new(name("weight"), vec![r.out, r.inp], dense_stored(&r));
+                out.push(whole);
             }
             continue;
         };

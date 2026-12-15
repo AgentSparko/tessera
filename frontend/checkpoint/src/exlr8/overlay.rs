@@ -56,6 +56,16 @@ pub(crate) struct View<'a> {
     composed: Option<&'a File>,
 }
 
+/// Reads `name` through `$call` from the file `View::target` picks.
+macro_rules! via_target {
+    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $call:path;)+) => {$(
+        pub(crate) fn $fn(&self, name: &str $(, $arg: $ty)*) -> Result<$ret, Error> {
+            let (f, key) = self.target(name)?;
+            $call(f, key $(, $arg)*)
+        }
+    )+};
+}
+
 impl<'a> View<'a> {
     pub(crate) fn plain(base: &'a File) -> Self {
         Self {
@@ -116,54 +126,16 @@ impl<'a> View<'a> {
         self.base.is_half(name)
     }
 
-    pub(crate) fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
-        let (f, key) = self.target(name)?;
-        crate::Offer::raw_span(f, key)
-    }
-
-    pub(crate) fn byte_len(&self, name: &str) -> Result<u64, Error> {
-        let (f, key) = self.target(name)?;
-        f.byte_len(key)
-    }
-
-    pub(crate) fn bytes(&self, name: &str) -> Result<Vec<u8>, Error> {
-        let (f, key) = self.target(name)?;
-        f.bytes(key)
-    }
-
-    pub(crate) fn bytes_at(
-        &self,
-        name: &str,
-        from: u64,
-        len: Option<u64>,
-    ) -> Result<Vec<u8>, Error> {
-        let (f, key) = self.target(name)?;
-        f.bytes_at(key, from, len)
-    }
-
-    pub(crate) fn read_into(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
-        let (f, key) = self.target(name)?;
-        f.read_into(key, from, dst)
-    }
-
-    pub(crate) fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        let (f, key) = self.target(name)?;
-        f.floats(key)
-    }
-
-    pub(crate) fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
-        let (f, key) = self.target(name)?;
-        Offer::float_rows(f, key, rows)
-    }
-
-    pub(crate) fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        let (f, key) = self.target(name)?;
-        Offer::packed_rows(f, key, rows)
-    }
-
-    pub(crate) fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
-        let (f, key) = self.target(name)?;
-        f.i64s(key)
+    via_target! {
+        raw_span() -> Option<crate::RawSpan> = Offer::raw_span;
+        byte_len() -> u64 = File::byte_len;
+        bytes() -> Vec<u8> = File::bytes;
+        bytes_at(from: u64, len: Option<u64>) -> Vec<u8> = File::bytes_at;
+        read_into(from: u64, dst: &mut [u8]) -> () = File::read_into;
+        floats() -> Vec<f32> = File::floats;
+        float_rows(rows: (usize, usize)) -> Vec<f32> = Offer::float_rows;
+        packed_rows(rows: (usize, usize)) -> Vec<u8> = Offer::packed_rows;
+        i64s() -> Vec<i64> = File::i64s;
     }
 }
 
@@ -525,9 +497,8 @@ impl Overlay {
     ) -> Result<(), Error> {
         for (stored, full) in self.sorted_pairs(shard) {
             let (Some(b_dt), Some(b_sh)) = (base.dtype(stored), base.shape(stored)) else {
-                return Err(Error::Format(format!(
-                    "overlay {full}: absent from {shard}.safetensors"
-                )));
+                let absent = format!("absent from {shard}.safetensors");
+                return Err(overlay_err(full, absent));
             };
             let (Some(o_dt), Some(o_sh)) = (self.file.dtype(full), self.file.shape(full)) else {
                 return Err(Error::Missing(full.into()));
@@ -576,19 +547,15 @@ impl Overlay {
     }
 
     fn ensure_base(&self, shard: &str, base: &File, stored: &str, full: &str) -> Result<(), Error> {
-        if let Some(layer) = expert_layer(shard) {
+        if let Some(layer) = experts::index_layer(shard) {
             let Some((shared, k, proj)) = parse_expert(stored) else {
-                return Err(Error::Format(format!(
-                    "overlay {full}: invalid expert target"
-                )));
+                return Err(overlay_err(full, "invalid expert target"));
             };
             let key = expert_key(layer, shared, k, proj);
             if self.verified.lock().expect("verified lock").contains(&key) {
                 return Ok(());
             }
-            return Err(Error::Format(format!(
-                "overlay {full}: unverified base expert checksum"
-            )));
+            return Err(overlay_err(full, "unverified base expert checksum"));
         }
         let Some((stem, _)) = stored.rsplit_once('.') else {
             return Ok(());
@@ -658,9 +625,7 @@ fn check_dense(
             .and_then(|l| dense.widths.get(&(l, matrix.to_string())))
             .copied();
         if picked.is_none() || w.parse::<u32>().ok() != picked {
-            return Err(Error::Format(format!(
-                "overlay {full}: unpicked dense width {stem}"
-            )));
+            return Err(overlay_err(full, format!("unpicked dense width {stem}")));
         }
     }
     let rec = format::record(View::plain(base), stem)?;
@@ -674,11 +639,14 @@ fn check_dense(
         _ => matches!(suffix, "suh" | "svh" | "s4" | "s8" | "scale" | "e8m0"),
     };
     if !ok {
-        return Err(Error::Format(format!(
-            "overlay {full}: not an eligible dense scale or vector"
-        )));
+        return Err(overlay_err(full, "not an eligible dense scale or vector"));
     }
     Ok(())
+}
+
+/// A format error about overlay tensor `full`.
+fn overlay_err(full: &str, m: impl std::fmt::Display) -> Error {
+    Error::Format(format!("overlay {full}: {m}"))
 }
 
 /// Splits `<prefix><layer>.<rest>` into `(layer, rest)`.
@@ -699,23 +667,15 @@ fn parse_layer(rest: &str) -> Option<(usize, &str)> {
 
 /// Whether `full` names a bundled TP index slice tensor.
 fn is_slice(full: &str) -> bool {
-    let Some(rest) = full.strip_prefix("slices.tp") else {
-        return false;
-    };
-    let Some((tp, rest)) = rest.split_once('.') else {
-        return false;
-    };
-    let Some((store, rest)) = rest.split_once('.') else {
-        return false;
-    };
-    let Some((rank, tensor)) = rest.split_once('.') else {
-        return false;
-    };
-    let Some(rank_num) = rank.strip_prefix("rank") else {
+    let parts: Vec<&str> = full
+        .strip_prefix("slices.tp")
+        .map_or(Vec::new(), |r| r.splitn(4, '.').collect());
+    let [tp, store, rank, tensor] = parts[..] else {
         return false;
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    digits(tp) && !store.is_empty() && digits(rank_num) && !tensor.is_empty()
+    let rank_ok = rank.strip_prefix("rank").is_some_and(digits);
+    digits(tp) && !store.is_empty() && rank_ok && !tensor.is_empty()
 }
 
 /// Splits one manifest safetensors tensor key into its namespace.
@@ -750,19 +710,14 @@ fn is_width(w: &str) -> bool {
 /// Whether `local` names an eligible expert side vector.
 fn is_expert(local: &str) -> bool {
     let rest = local.strip_prefix("shared.").unwrap_or(local);
-    let Some((width, tail)) = rest.split_once('.') else {
+    let Some((Some(k), tail)) = rest.split_once('.').map(|(w, t)| (w.strip_prefix('k'), t)) else {
         return false;
     };
-    let Some(k) = width.strip_prefix('k') else {
-        return false;
-    };
-    if !is_width(k) {
-        return false;
-    }
-    matches!(
-        tail,
-        "gate.su_block" | "gate.svh" | "up.su_block" | "up.svh" | "down.sv_block" | "down.suh"
-    )
+    is_width(k)
+        && matches!(
+            tail,
+            "gate.su_block" | "gate.svh" | "up.su_block" | "up.svh" | "down.sv_block" | "down.suh"
+        )
 }
 
 /// Whether `local` names a banned dense code or metadata tensor.
@@ -817,16 +772,10 @@ fn check_finite(file: &File, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn expert_layer(shard: &str) -> Option<usize> {
-    experts::index_layer(shard)
-}
-
 fn parse_expert(local: &str) -> Option<(bool, u32, experts::Proj)> {
-    let (shared, rest) = match local.strip_prefix("shared.") {
-        Some(r) => (true, r),
-        None => (false, local),
-    };
-    let (width, tail) = rest.split_once('.')?;
+    let rest = local.strip_prefix("shared.");
+    let (width, tail) = rest.unwrap_or(local).split_once('.')?;
+    let shared = rest.is_some();
     let k2 = experts::parse_tag(width)?;
     let (proj, _) = tail.split_once('.')?;
     Some((shared, k2, experts::Proj::named(proj)?))

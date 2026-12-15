@@ -154,74 +154,55 @@ macro_rules! forward_offer {
     ($s:ident . $inner:ident, $n:ident => $real:expr; $($m:ident),+ $(,)?) => {
         $($crate::forward_offer!(@one $m, $s, $inner, $n, $real);)+
     };
-    (@one packed_rows, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn packed_rows(
-            &$s,
-            $n: &str,
-            rows: (usize, usize),
-        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
-            $s.$inner.packed_rows($real, rows)
+    (@one origin, $($t:tt)*) => { $crate::forward_offer!(@bare origin -> Option<String>, $($t)*); };
+    (@one notes, $($t:tt)*) => { $crate::forward_offer!(@bare notes -> Vec<String>, $($t)*); };
+    (@one max_readers, $($t:tt)*) => {
+        $crate::forward_offer!(@bare max_readers -> usize, $($t)*);
+    };
+    (@one mixed_widths, $($t:tt)*) => {
+        $crate::forward_offer!(@fn mixed_widths() -> Option<Vec<u32>>, $($t)*);
+    };
+    (@one is_decoded_float, $($t:tt)*) => {
+        $crate::forward_offer!(@fn is_decoded_float() -> bool, $($t)*);
+    };
+    (@one i64s, $($t:tt)*) => { $crate::forward_offer!(@res i64s() -> Vec<i64>, $($t)*); };
+    (@one packed_rows, $($t:tt)*) => {
+        $crate::forward_offer!(@res packed_rows(rows: (usize, usize)) -> Vec<u8>, $($t)*);
+    };
+    (@one packed_share, $($t:tt)*) => {
+        $crate::forward_offer!(@res packed_share(rows: (usize, usize)) -> Vec<u8>, $($t)*);
+    };
+    (@one packed_axis, $($t:tt)*) => {
+        $crate::forward_offer!(
+            @res packed_axis(axis: u32, range: (usize, usize)) -> Vec<u8>, $($t)*
+        );
+    };
+    (@one packed_axes, $($t:tt)*) => {
+        $crate::forward_offer!(
+            @res packed_axes(axis0: (usize, usize), inner: (u32, usize, usize)) -> Vec<u8>, $($t)*
+        );
+    };
+    (@bare $m:ident -> $ret:ty, $s:ident, $inner:ident, $($rest:tt)*) => {
+        fn $m(&$s) -> $ret {
+            $s.$inner.$m()
         }
     };
-    (@one packed_share, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn packed_share(
-            &$s,
-            $n: &str,
-            rows: (usize, usize),
-        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
-            $s.$inner.packed_share($real, rows)
+    (@res $m:ident($($a:ident: $ty:ty),*) -> $ret:ty, $($t:tt)*) => {
+        $crate::forward_offer!(
+            @fn $m($($a: $ty),*) -> ::core::result::Result<$ret, $crate::Error>, $($t)*
+        );
+    };
+    (@fn $m:ident($($a:ident: $ty:ty),*) -> $ret:ty,
+        $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn $m(&$s, $n: &str $(, $a: $ty)*) -> $ret {
+            $s.$inner.$m($real $(, $a)*)
         }
     };
-    (@one packed_axis, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn packed_axis(
-            &$s,
-            $n: &str,
-            axis: u32,
-            range: (usize, usize),
-        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
-            $s.$inner.packed_axis($real, axis, range)
-        }
-    };
-    (@one packed_axes, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn packed_axes(
-            &$s,
-            $n: &str,
-            axis0: (usize, usize),
-            inner: (u32, usize, usize),
-        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
-            $s.$inner.packed_axes($real, axis0, inner)
-        }
-    };
-    (@one i64s, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn i64s(&$s, $n: &str) -> ::core::result::Result<Vec<i64>, $crate::Error> {
-            $s.$inner.i64s($real)
-        }
-    };
-    (@one mixed_widths, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn mixed_widths(&$s, $n: &str) -> Option<Vec<u32>> {
-            $s.$inner.mixed_widths($real)
-        }
-    };
-    (@one is_decoded_float, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn is_decoded_float(&$s, $n: &str) -> bool {
-            $s.$inner.is_decoded_float($real)
-        }
-    };
-    (@one origin, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn origin(&$s) -> Option<String> {
-            $s.$inner.origin()
-        }
-    };
-    (@one notes, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn notes(&$s) -> Vec<String> {
-            $s.$inner.notes()
-        }
-    };
-    (@one max_readers, $s:ident, $inner:ident, $n:ident, $real:expr) => {
-        fn max_readers(&$s) -> usize {
-            $s.$inner.max_readers()
-        }
-    };
+}
+
+/// Each `N`-byte word of `bytes` through `word`.
+pub(crate) fn words<const N: usize, T>(bytes: &[u8], word: impl Fn([u8; N]) -> T) -> Vec<T> {
+    bytes.as_chunks::<N>().0.iter().map(|b| word(*b)).collect()
 }
 
 /// A float's bf16 bytes.
@@ -268,12 +249,7 @@ pub(crate) fn for_row_strips<T: Send>(
 /// Widens little-endian F32, BF16 or F16 bytes to f32.
 pub(crate) fn widen_floats(kind: Stored, bytes: &[u8]) -> Vec<f32> {
     if kind == Stored::F32 {
-        return bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
+        return words(bytes, f32::from_le_bytes);
     }
     let convert: fn([u8; 2]) -> f32 = if kind == Stored::BF16 {
         |b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)

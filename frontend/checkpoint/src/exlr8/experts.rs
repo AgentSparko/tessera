@@ -439,11 +439,8 @@ pub(crate) fn sizes(idx: &File, probe_k2: u32, shared_k2: u32) -> Option<Sizes> 
 /// A projection's codebook, from its codes file tensor names.
 pub(crate) fn codebook(codes: &File, shared: bool, proj: Proj) -> Result<Codebook, Error> {
     let head = if shared { "shared." } else { "" };
-    Ok(coded(
-        View::plain(codes),
-        &format!("{head}trellis.{}", proj.name()),
-    )?
-    .1)
+    let stem = format!("{head}trellis.{}", proj.name());
+    Ok(coded(View::plain(codes), &stem)?.1)
 }
 
 /// The layer's slices: codes as trellis sets, rotations as floats.
@@ -463,38 +460,26 @@ pub(crate) fn offered(
     let mut push = |name: String, shape: Vec<usize>, stored| {
         out.push(Slice::new(format!("{at}{name}"), shape, stored));
     };
-    for (p, [rows, cols], shared_shape) in [
-        (
-            Proj::Gate,
-            [s.ffn, s.hidden],
-            [s.shared_ffn, s.shared_hidden],
-        ),
-        (Proj::Up, [s.ffn, s.hidden], [s.shared_ffn, s.shared_hidden]),
-        (
-            Proj::Down,
-            [s.hidden, s.ffn],
-            [s.shared_hidden, s.shared_ffn],
-        ),
-    ] {
+    let (rs, ss) = ([s.ffn, s.hidden], [s.shared_ffn, s.shared_hidden]);
+    let flip = |[a, b]: [usize; 2]| [b, a];
+    let projs = [
+        (Proj::Gate, rs, ss),
+        (Proj::Up, rs, ss),
+        (Proj::Down, flip(rs), flip(ss)),
+    ];
+    for (p, [rows, cols], shared_shape) in projs {
         let Some(rform) = forms.routed[p as usize] else {
             continue;
         };
         let name = p.name();
-        push(
-            format!("experts.{name}.weight"),
-            vec![s.experts, rows, cols],
-            Stored::Form(rform),
-        );
-        push(
-            format!("experts.{name}.su"),
-            vec![s.experts, cols],
-            Stored::F32,
-        );
-        push(
-            format!("experts.{name}.sv"),
-            vec![s.experts, rows],
-            Stored::F32,
-        );
+        let routed = [
+            ("weight", vec![s.experts, rows, cols], Stored::Form(rform)),
+            ("su", vec![s.experts, cols], Stored::F32),
+            ("sv", vec![s.experts, rows], Stored::F32),
+        ];
+        for (end, shape, stored) in routed {
+            push(format!("experts.{name}.{end}"), shape, stored);
+        }
         if let Some(sform) = forms.shared.and_then(|sh| sh[p as usize]) {
             let stem = format!("shared_experts.{name}_proj");
             push(
@@ -528,12 +513,8 @@ pub(crate) fn floats(idx: View<'_>, local: &str, k2: u32) -> Result<Vec<f32>, Er
     let half = |name: String| idx.floats(&name);
     let tag = width_tag(k2);
     let signed = |which: &str, v: Vec<f32>| -> Result<Vec<f32>, Error> {
-        let prefix = if idx.shape(&format!("shared.signs.{which}")).is_some() {
-            "shared."
-        } else {
-            ""
-        };
-        let s = signs(idx, prefix, which)?;
+        let shared = idx.shape(&format!("shared.signs.{which}")).is_some();
+        let s = signs(idx, if shared { "shared." } else { "" }, which)?;
         Ok(v.iter().zip(s).map(|(a, b)| a * b).collect())
     };
     match local {
@@ -633,10 +614,8 @@ pub(crate) fn packed(
     let head = if tensor { "shared." } else { "" };
     let name = coded(View::plain(codes), &format!("{head}trellis.{p}"))?.0;
     let matrix = (hidden * ffn * k4 as usize / 32) as u64;
-    let (have, want) = (
-        codes.byte_len(&name)?,
-        matrix * if tensor { 1 } else { s.experts as u64 },
-    );
+    let have = codes.byte_len(&name)?;
+    let want = matrix * if tensor { 1 } else { s.experts as u64 };
     if have != want {
         let tag = width_tag(k4);
         return Err(Error::Format(format!(
@@ -796,16 +775,12 @@ pub(crate) fn side_vectors(shared: bool, k2: u32, proj: Proj) -> (String, String
     let pre = if shared { "shared." } else { "" };
     let tag = width_tag(k2);
     let p = proj.name();
-    match proj {
-        Proj::Down => (
-            format!("{pre}{tag}.down.suh"),
-            format!("{pre}{tag}.down.sv_block"),
-        ),
-        _ => (
-            format!("{pre}{tag}.{p}.svh"),
-            format!("{pre}{tag}.{p}.su_block"),
-        ),
-    }
+    let (chan, block) = match proj {
+        Proj::Down => ("suh", "sv_block"),
+        _ => ("svh", "su_block"),
+    };
+    let name = |end: &str| format!("{pre}{tag}.{p}.{end}");
+    (name(chan), name(block))
 }
 
 /// Checks shared side vectors and signs.
@@ -816,22 +791,18 @@ pub(crate) fn check_shared_side(
     proj: Proj,
 ) -> Result<(), String> {
     let (chan, block) = side_vectors(true, k2, proj);
+    let file = index_file(layer);
+    let lacks = |key: &str| format!("layer {layer}: {file}.safetensors lacks {key}");
     for key in [chan, block] {
         if idx.shape(&key).is_none() {
-            return Err(format!(
-                "layer {layer}: {}.safetensors lacks {key}",
-                index_file(layer)
-            ));
+            return Err(lacks(&key));
         }
     }
     let sign = if proj == Proj::Down { "out" } else { "in" };
     if idx.shape(&format!("shared.signs.{sign}")).is_none()
         && idx.shape(&format!("signs.{sign}")).is_none()
     {
-        return Err(format!(
-            "layer {layer}: {}.safetensors lacks signs.{sign}",
-            index_file(layer)
-        ));
+        return Err(lacks(&format!("signs.{sign}")));
     }
     Ok(())
 }
@@ -862,6 +833,7 @@ pub(crate) fn verify_base(
     let wtag = width_tag(k4);
     let tag = format!("{pre}{wtag}.");
     let p = proj.name();
+    let bad = |m: &str| Error::Format(format!("layer {layer} {tag}{p}: {m}"));
     let (chan_k, block_k) = side_vectors(shared, k4, proj);
     let &[e_count, inter] = idx
         .shape(&chan_k)
@@ -876,23 +848,17 @@ pub(crate) fn verify_base(
         return Err(Error::Format(format!("{block_k}: expected 2D shape")));
     };
     if e_count == 0 || b_e != e_count || inter == 0 || !inter.is_multiple_of(128) || blocks == 0 {
-        return Err(Error::Format(format!(
-            "layer {layer} {tag}{p}: invalid expert vector shapes"
-        )));
+        return Err(bad("invalid expert vector shapes"));
     }
     if idx.dtype(&chan_k) != Some("F16") || idx.dtype(&block_k) != Some("F16") {
-        return Err(Error::Format(format!(
-            "layer {layer} {tag}{p}: expected F16 side vectors"
-        )));
+        return Err(bad("expected F16 side vectors"));
     }
     let units = inter / 128;
     let hidden = blocks * 128;
     let chan = idx.bytes(&chan_k)?;
     let block = idx.bytes(&block_k)?;
     if chan.len() != e_count * inter * 2 || block.len() != e_count * blocks * 2 {
-        return Err(Error::Format(format!(
-            "layer {layer} {tag}{p}: wrong side vector byte length"
-        )));
+        return Err(bad("wrong side vector byte length"));
     }
     let idx_k = format!("{tag}index");
     let gated = idx.shape(&format!("{tag}gate.svh")).is_some();
@@ -924,10 +890,8 @@ pub(crate) fn verify_base(
         }
         (mix_k, Some(ids))
     } else {
-        (
-            coded(View::plain(codes), &format!("{pre}trellis.{p}"))?.0,
-            None,
-        )
+        let name = coded(View::plain(codes), &format!("{pre}trellis.{p}"))?.0;
+        (name, None)
     };
     let (data_a, data_b) = codes
         .data_range(&tensor)
@@ -935,14 +899,12 @@ pub(crate) fn verify_base(
     let unit_bytes = 4usize
         .checked_mul(k4 as usize)
         .and_then(|v| v.checked_mul(hidden))
-        .ok_or_else(|| Error::Format(format!("layer {layer} {tag}{p}: unit size overflow")))?;
+        .ok_or_else(|| bad("unit size overflow"))?;
     if let Some(each) = mix
         && each.len() != e_count
     {
-        return Err(Error::Format(format!(
-            "layer {layer} {tag}{p}: {} widths for {e_count} experts",
-            each.len()
-        )));
+        let n = each.len();
+        return Err(bad(&format!("{n} widths for {e_count} experts")));
     }
     let mut raw = vec![0u8; unit_bytes];
     for j in 0..e_count {

@@ -330,6 +330,12 @@ impl File {
         }
     }
 
+    fn entry(&self, name: &str) -> Result<&Entry, Error> {
+        self.entries
+            .get(name)
+            .ok_or_else(|| Error::Missing(name.into()))
+    }
+
     /// A `__metadata__` value.
     pub fn meta(&self, key: &str) -> Option<&str> {
         self.meta.get(key).map(String::as_str)
@@ -372,24 +378,11 @@ impl File {
 
     /// An `I64` or `I32` tensor's values, in little-endian order.
     pub fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
-        let e = self
-            .entries
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let e = self.entry(name)?;
         let bytes = self.bytes(name)?;
         match e.dtype.as_str() {
-            "I64" => Ok(bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|b| i64::from_le_bytes(*b))
-                .collect()),
-            "I32" => Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| i64::from(i32::from_le_bytes(*b)))
-                .collect()),
+            "I64" => Ok(offer::words(&bytes, i64::from_le_bytes)),
+            "I32" => Ok(offer::words(&bytes, |b| i64::from(i32::from_le_bytes(b)))),
             other => Err(Error::DType(format!("{name} is {other}, not I64/I32"))),
         }
     }
@@ -401,10 +394,7 @@ impl File {
 
     /// Byte length of tensor `name`.
     pub fn byte_len(&self, name: &str) -> Result<u64, Error> {
-        let e = self
-            .entries
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let e = self.entry(name)?;
         Ok(e.data_offsets[1] - e.data_offsets[0])
     }
 
@@ -427,10 +417,7 @@ impl File {
     }
 
     fn entry_span(&self, name: &str, from: u64, len: Option<u64>) -> Result<(u64, u64), Error> {
-        let e = self
-            .entries
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let e = self.entry(name)?;
         let [start, end] = e.data_offsets;
         let at = start + from;
         let to = len.map_or(end, |n| at + n);
@@ -468,8 +455,7 @@ impl File {
     }
 
     fn floats_span(&self, name: &str, rows: Option<(usize, usize)>) -> Result<Vec<f32>, Error> {
-        let missing = || Error::Missing(name.into());
-        let e = self.entries.get(name).ok_or_else(missing)?;
+        let e = self.entry(name)?;
         let unknown = || Error::DType(format!("{name} is {}", e.dtype));
         let kind = stored(&e.dtype);
         let width = match kind {
@@ -536,10 +522,7 @@ impl Offer for File {
     }
 
     fn packed_rows(&self, name: &str, (first, count): (usize, usize)) -> Result<Vec<u8>, Error> {
-        let e = self
-            .entries
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
+        let e = self.entry(name)?;
         if !half(&e.dtype) {
             return Err(Error::DType(format!("{name} cannot be read in rows")));
         }

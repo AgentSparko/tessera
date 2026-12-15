@@ -91,18 +91,14 @@ fn reads_strides_within_bounds() {
     let data = floats(&[1.0, 2.0, 3.0, 4.0]);
     let open = |name, stride: &[u32], data: &[u8]| {
         let pkl = pickle_as("FloatStorage", 4, 0, &[2, 2], stride);
-        Torch::open(&archive(
-            name,
-            &[("data.pkl", pkl), ("data/0", data.to_vec())],
-        ))
+        let files = [("data.pkl", pkl), ("data/0", data.to_vec())];
+        Torch::open(&archive(name, &files))
     };
     let t = open("strided", &[1, 2], &data).unwrap();
     assert_eq!(t.floats("w").unwrap(), [1.0, 3.0, 2.0, 4.0]);
     for (name, stride, len) in [("past", [4, 1], 16), ("short", [2, 1], 8)] {
-        assert!(matches!(
-            open(name, &stride, &data[..len]),
-            Err(Error::Format(_))
-        ));
+        let got = open(name, &stride, &data[..len]);
+        assert!(matches!(got, Err(Error::Format(_))));
     }
 }
 
@@ -133,10 +129,8 @@ fn clip_matches_safetensors() {
         return eprintln!("no CLIP checkpoints here; skipped");
     };
     let torch = Torch::open(&clip.join("pytorch_model.bin")).unwrap();
-    same(
-        &torch,
-        &File::open(&dir.join("clip/model.safetensors")).unwrap(),
-    );
+    let want = File::open(&dir.join("clip/model.safetensors")).unwrap();
+    same(&torch, &want);
 }
 
 #[test]
