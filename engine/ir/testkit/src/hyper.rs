@@ -213,3 +213,165 @@ pub fn mhc_cases(bf16: bool) -> Vec<(Graph, Vec<Data>)> {
     }
     out
 }
+
+/// Fused iHC pre-mix or head-mix followed by RMSNorm.
+pub fn hc_pre_norm(
+    rows: u64,
+    count: u64,
+    dim: u64,
+    head: bool,
+    share: bool,
+    bounded: bool,
+) -> Graph {
+    let (m, rd): (Model, DimExpr) = if bounded {
+        (Model::new(vec![Dim::bounded(Rows, rows)]), Rows.into())
+    } else {
+        (Model::new(vec![]), rows.into())
+    };
+    let (cols, br) = if head { (count, 1) } else { (count * 2, 2) };
+    let [hyper, mixes, scale, base, gain] = m.entry(
+        EntryKind::Forward,
+        [
+            port([rd.clone(), count.into(), dim.into()]),
+            port([rd.clone(), cols.into()]),
+            port([br.into()]),
+            port([cols.into()]),
+            port([dim.into()]),
+        ],
+    );
+    let (sv, bv) = (Vector::of(scale), Vector::of(base));
+    let sc = if head {
+        mixes
+            .reshape(vec![rd.clone(), count.into(), 1u64.into()])
+            .mul_vector(&sv)
+            .reshape(vec![rd.clone(), count.into()])
+            .add_vector(&bv)
+    } else {
+        let perm = [0u32, 2, 1];
+        mixes
+            .reshape(vec![rd.clone(), 2u64.into(), count.into()])
+            .permute(&perm)
+            .mul_vector(&sv)
+            .permute(&perm)
+            .reshape(vec![rd.clone(), cols.into()])
+            .add_vector(&bv)
+    };
+    let pre = if head {
+        sc.act(Act::Sigmoid).shift(1e-6)
+    } else {
+        sc.slice(1, 0u64, count).act(Act::Sigmoid).shift(1e-6)
+    };
+    let post = (!head).then(|| {
+        sc.slice(1, count, count)
+            .act(Act::Sigmoid)
+            .scale(2.0)
+            .shift(1e-6)
+    });
+    let mix = hyper.mix(1, &pre);
+    let out = mix.rms_norm(&Norm::of(gain), 1e-5);
+    if head {
+        return if share {
+            m.finish([(Role::Logits, &out), (Role::Logits, &mix)])
+        } else {
+            m.finish([(Role::Logits, &out)])
+        };
+    }
+    let post = post.unwrap();
+    if share {
+        m.finish([
+            (Role::Logits, &out),
+            (Role::Logits, &post),
+            (Role::Logits, &mix),
+        ])
+    } else {
+        m.finish([(Role::Logits, &out), (Role::Logits, &post)])
+    }
+}
+
+/// Standard iHC pre-norm, head-norm, and overflow parity cases.
+pub fn hc_pre_cases(bf16: bool) -> Vec<(Graph, Vec<Data>, Vec<Data>)> {
+    let mut rng = Noise(20261214);
+    let to_f32 = |xs: &[Data]| -> Vec<Data> {
+        xs.iter()
+            .map(|t| Data::f32(t.shape.to_vec(), t.view().to_f32().unwrap()))
+            .collect()
+    };
+    let mut out: Vec<_> = [
+        (1, 4, 3072, false),
+        (6, 4, 3072, false),
+        (33, 4, 512, false),
+        (4, 4, 5120, false),
+        (6, 4, 3072, true),
+        (3, 6, 512, false),
+    ]
+    .into_iter()
+    .map(|(r, c, d, head)| {
+        let (cols, br) = if head { (c, 1) } else { (c * 2, 2) };
+        let xs = to_f32(&[
+            rng.scaled(&[r, c, d], bf16, 0.5),
+            rng.scaled(&[r, cols], bf16, 0.5),
+            rng.scaled(&[br], bf16, 0.5),
+            rng.scaled(&[cols], bf16, 0.25),
+            rng.scaled(&[d], bf16, 1.0),
+        ]);
+        let g = hc_pre_norm(r as u64, c as u64, d as u64, head, false, false);
+        (g, xs.clone(), xs)
+    })
+    .collect();
+    if !bf16 {
+        for dim in [3072usize, 5120] {
+            let unit = vec![
+                rng.scaled(&[4, 4, dim], false, 1.0),
+                rng.scaled(&[4, 8], false, 0.5),
+                rng.scaled(&[2], false, 0.5),
+                rng.scaled(&[8], false, 0.25),
+                rng.scaled(&[dim], false, 1.0),
+            ];
+            let mut big = unit.clone();
+            let hi = unit[0]
+                .view()
+                .to_f32()
+                .unwrap()
+                .into_iter()
+                .map(|v| v * 1e19_f32)
+                .collect();
+            big[0] = Data::f32(unit[0].shape.to_vec(), hi);
+            out.push((
+                hc_pre_norm(4, 4, dim as u64, false, false, false),
+                big,
+                unit,
+            ));
+        }
+    }
+    out
+}
+
+/// Active and padded-to-`cap` inputs for bounded `hc_pre_norm`.
+pub fn hc_pre_padded(active: usize, cap: usize, dim: usize) -> (Vec<Data>, Vec<Data>) {
+    let mut rng = Noise(20261215 ^ active as u64);
+    let small = [
+        rng.scaled(&[active, 4, dim], true, 0.5),
+        rng.scaled(&[active, 8], true, 0.5),
+        rng.scaled(&[2], true, 0.5),
+        rng.scaled(&[8], true, 0.25),
+        rng.scaled(&[dim], true, 1.0),
+    ];
+    let pad = small
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mut v = t.view().to_f32().unwrap();
+            let mut sh = t.shape.to_vec();
+            if i < 2 {
+                v.resize(v.len() / active * cap, 0.0);
+                sh[0] = cap;
+            }
+            Data::f32(sh, v)
+        })
+        .collect();
+    let sf = small
+        .iter()
+        .map(|t| Data::f32(t.shape.to_vec(), t.view().to_f32().unwrap()))
+        .collect();
+    (sf, pad)
+}

@@ -399,6 +399,27 @@ fn hc_post_source(k: &HcPost) -> Source {
     Source::named(body, hc_entry("hc_post", wide, &forms))
 }
 
+/// Matched iHC pre-mix and sibling post-weight chain feeding `Op::Mix`.
+#[derive(Clone, Copy, Debug)]
+pub struct HcPreMatch {
+    pub mixes: T,
+    pub scale: T,
+    pub base: T,
+    pub post: T,
+    pub pre_eps: f32,
+    pub post_mag: f32,
+    pub post_eps: f32,
+}
+
+/// Matched final `HyperHead` weight chain feeding `Op::Mix`.
+#[derive(Clone, Copy, Debug)]
+pub struct HcHeadMatch {
+    pub mixes: T,
+    pub scale: T,
+    pub base: T,
+    pub pre_eps: f32,
+}
+
 /// Checks whether `order` swaps `axis` and `axis + 1` alone.
 fn is_swap_last2(order: &[u32], axis: usize) -> bool {
     order.len() == axis + 2
@@ -438,14 +459,14 @@ fn only_child(tree: &Tree, parent: T, before: T, want: &Term) -> Option<T> {
 }
 
 /// Matches the dual `pre` + `post` weight chain feeding `Op::Mix`.
-fn match_hc_pre(
+pub fn match_hc_pre(
     tree: &Tree,
     at: T,
     pre_w: T,
     axis: usize,
     outer_len: usize,
     count: usize,
-) -> Option<(T, T, T, T, f32, f32, f32)> {
+) -> Option<HcPreMatch> {
     if tree.root(pre_w) {
         return None;
     }
@@ -580,11 +601,19 @@ fn match_hc_pre(
         }
     }
     let (post, post_eps) = post?;
-    Some((mixes, scale, base, post, pre_eps, post_mag, post_eps))
+    Some(HcPreMatch {
+        mixes,
+        scale,
+        base,
+        post,
+        pre_eps,
+        post_mag,
+        post_eps,
+    })
 }
 
 /// Matches the final `HyperHead` weight chain feeding `Op::Mix`.
-fn match_hc_head(tree: &Tree, pre_w: T, outer_len: usize, count: usize) -> Option<(T, T, T, f32)> {
+pub fn match_hc_head(tree: &Tree, pre_w: T, outer_len: usize, count: usize) -> Option<HcHeadMatch> {
     if tree.root(pre_w) {
         return None;
     }
@@ -614,7 +643,12 @@ fn match_hc_head(tree: &Tree, pre_w: T, outer_len: usize, count: usize) -> Optio
     if tree.elements(mixes) != outer_len * count {
         return None;
     }
-    Some((mixes, scale, base, pre_eps))
+    Some(HcHeadMatch {
+        mixes,
+        scale,
+        base,
+        pre_eps,
+    })
 }
 
 /// Proposes fused hyper-connection pre-mix or head-mix.
@@ -640,42 +674,49 @@ fn propose_hc_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let x_form = plain(x.form);
     let out_form = writable(node.form);
-    if let Some((mixes, scale, base, post, pre_eps, post_mag, post_eps)) =
-        match_hc_pre(tree, at, pre_w, axis, outer_len, count)
-    {
+    if let Some(m) = match_hc_pre(tree, at, pre_w, axis, outer_len, count) {
         let kernel = HcPreMix {
             outer,
             count,
             inner,
-            pre_eps,
-            post_mag,
-            post_eps,
+            pre_eps: m.pre_eps,
+            post_mag: m.post_mag,
+            post_eps: m.post_eps,
             x_form,
-            m_form: plain(tree.node(mixes).form),
-            s_form: plain(tree.node(scale).form),
-            b_form: plain(tree.node(base).form),
+            m_form: plain(tree.node(m.mixes).form),
+            s_form: plain(tree.node(m.scale).form),
+            b_form: plain(tree.node(m.base).form),
             out_form,
-            post_form: writable(tree.node(post).form),
+            post_form: writable(tree.node(m.post).form),
         };
-        let draft = Draft::new(kernel, [hyper, mixes, scale, base], outer.most() * inner)
-            .also(post, outer.most() * count)
-            .choice(0);
+        let draft = Draft::new(
+            kernel,
+            [hyper, m.mixes, m.scale, m.base],
+            outer.most() * inner,
+        )
+        .also(m.post, outer.most() * count)
+        .choice(0);
         return Some(vec![draft]);
     }
-    if let Some((mixes, scale, base, pre_eps)) = match_hc_head(tree, pre_w, outer_len, count) {
+    if let Some(m) = match_hc_head(tree, pre_w, outer_len, count) {
         let kernel = HcHeadMix {
             outer,
             count,
             inner,
-            pre_eps,
+            pre_eps: m.pre_eps,
             x_form,
-            m_form: plain(tree.node(mixes).form),
-            s_form: plain(tree.node(scale).form),
-            b_form: plain(tree.node(base).form),
+            m_form: plain(tree.node(m.mixes).form),
+            s_form: plain(tree.node(m.scale).form),
+            b_form: plain(tree.node(m.base).form),
             out_form,
         };
         return Some(vec![
-            Draft::new(kernel, [hyper, mixes, scale, base], outer.most() * inner).choice(0),
+            Draft::new(
+                kernel,
+                [hyper, m.mixes, m.scale, m.base],
+                outer.most() * inner,
+            )
+            .choice(0),
         ]);
     }
     None

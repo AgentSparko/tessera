@@ -2573,6 +2573,7 @@ dependencies = [
  "tessera-attention",
  "tessera-composites",
  "tessera-device",
+ "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",

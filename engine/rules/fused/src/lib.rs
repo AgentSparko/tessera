@@ -7,6 +7,7 @@ mod axes_rope;
 mod group_norm;
 mod hadamard_scale;
 mod hc;
+pub use hc::{match_hc_head, match_hc_pre};
 mod kv_norm_scatter;
 mod resid_gate;
 mod rms_gather_mix;
