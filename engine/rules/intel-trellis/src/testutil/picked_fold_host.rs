@@ -40,6 +40,7 @@ const HOST_SHIM: &str = r##"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <string.h>
 #include <ucontext.h>
 
@@ -114,10 +115,14 @@ static inline fold_vt fold_x(float (*xsm)[128], uint at) {
 #define FIBER_STACK (64 * 1024)
 enum { F_RUN = 0, F_WG_BAR = 1, F_SG_BAR = 2, F_DONE = 3 };
 
-static ucontext_t g_sched_ctx;
 static ucontext_t g_ctx[MAX_WG_N];
 static unsigned char g_stack[MAX_WG_N][FIBER_STACK];
 static int g_state[MAX_WG_N];
+// Switches use _setjmp, as swapcontext makes a syscall each.
+static jmp_buf g_sched_jb;
+static jmp_buf g_jb[MAX_WG_N];
+static int g_fresh[MAX_WG_N];
+static int g_made[MAX_WG_N];
 static uint g_wg_n = 128u;
 static uint g_sg_n = 16u;
 static uint g_cur_tid;
@@ -132,7 +137,22 @@ static void (*g_cur_fn)(void);
 static void fiber_trampoline(void) {
     g_cur_fn();
     g_state[g_cur_tid] = F_DONE;
-    swapcontext(&g_ctx[g_cur_tid], &g_sched_ctx);
+    _longjmp(g_sched_jb, 1);
+}
+
+// Runs fiber `i` until it yields or finishes.
+static void fiber_enter(uint i) {
+    g_cur_tid = i;
+    if (_setjmp(g_sched_jb)) return;
+    if (g_fresh[i]) {
+        g_fresh[i] = 0;
+        setcontext(&g_ctx[i]);
+    }
+    _longjmp(g_jb[i], 1);
+}
+
+static void fiber_yield(void) {
+    if (!_setjmp(g_jb[g_cur_tid])) _longjmp(g_sched_jb, 1);
 }
 
 static void run_wg_ex(void (*fn)(void), uint wg_n, uint sg_n, uint gx, uint gy) {
@@ -144,12 +164,16 @@ static void run_wg_ex(void (*fn)(void), uint wg_n, uint sg_n, uint gx, uint gy) 
     for (uint i = 0u; i < wg_n; i++) {
         g_state[i] = F_RUN;
         g_exch[i] = 0u;
-        getcontext(&g_ctx[i]);
+        if (!g_made[i]) {
+            getcontext(&g_ctx[i]);
+            g_made[i] = 1;
+        }
         g_ctx[i].uc_stack.ss_sp = g_stack[i];
         g_ctx[i].uc_stack.ss_size = FIBER_STACK;
-        g_ctx[i].uc_link = &g_sched_ctx;
+        g_ctx[i].uc_link = NULL;
         g_ctx[i].uc_stack.ss_flags = 0;
         makecontext(&g_ctx[i], fiber_trampoline, 0);
+        g_fresh[i] = 1;
     }
     uint epoch = 0u;
     for (;;) {
@@ -167,8 +191,7 @@ static void run_wg_ex(void (*fn)(void), uint wg_n, uint sg_n, uint gx, uint gy) 
                     if (g_state[i] == F_RUN) {
                         any_run = 1;
                         sg_prog = 1;
-                        g_cur_tid = i;
-                        swapcontext(&g_sched_ctx, &g_ctx[i]);
+                        fiber_enter(i);
                     }
                 }
             } while (sg_prog);
@@ -196,7 +219,7 @@ static inline void barrier(int flags) {
     if (all) {
         for (uint i = 0u; i < g_wg_n; i++) g_state[i] = F_RUN;
     }
-    swapcontext(&g_ctx[g_cur_tid], &g_sched_ctx);
+    fiber_yield();
 }
 
 static inline uint get_local_id(uint d) { return d == 0u ? g_cur_tid : 0u; }
@@ -217,7 +240,7 @@ static inline void sg_sync(void) {
     if (all) {
         for (uint i = 0u; i < g_sg_n; i++) g_state[base + i] = F_RUN;
     }
-    swapcontext(&g_ctx[g_cur_tid], &g_sched_ctx);
+    fiber_yield();
 }
 
 static inline uint intel_sub_group_block_read(const uint *p) {
