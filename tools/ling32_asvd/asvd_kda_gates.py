@@ -213,27 +213,58 @@ def _scaled_fro_norm(t: torch.Tensor) -> float:
     return scale * unit
 
 
-def _scaled_fro_ratio(
-    num_scale: float,
-    num_unit: float,
-    den_scale: float,
-    den_unit: float,
-) -> float:
-    """Compute `(num_scale * num_unit) / (den_scale * den_unit)` in common scaled units."""
-    if not math.isfinite(num_scale) or not math.isfinite(num_unit):
+def _factors_frexp(factors: Sequence[float]) -> Optional[Tuple[float, int]]:
+    """Combine non-negative factors into `(mantissa, exp)` without overflow/underflow.
+
+    Returns `None` if any factor is non-finite, or `(0.0, 0)` if all are finite and any is `0.0`.
+    """
+    vals = [float(raw) for raw in factors]
+    if any(not math.isfinite(v) for v in vals):
+        return None
+    if any(v == 0.0 for v in vals):
+        return (0.0, 0)
+    mant = 1.0
+    exp = 0
+    for v in vals:
+        m, e = math.frexp(abs(v))
+        mant, e_adj = math.frexp(mant * m)
+        exp += e + e_adj
+    return (mant, exp)
+
+
+def _scaled_factors_product(factors: Sequence[float]) -> float:
+    """Compute product of non-negative factors via `frexp`/`ldexp` without intermediate overflow."""
+    comb = _factors_frexp(factors)
+    if comb is None:
         return float("inf")
-    if den_scale == 0.0 or den_unit == 0.0:
-        return 0.0 if (num_scale == 0.0 or num_unit == 0.0) else float("inf")
-    if num_scale == 0.0 or num_unit == 0.0:
+    mant, exp = comb
+    if mant == 0.0:
         return 0.0
-    if not math.isfinite(den_scale) or not math.isfinite(den_unit):
-        return 0.0
-    m_ns, e_ns = math.frexp(num_scale)
-    m_nu, e_nu = math.frexp(num_unit)
-    m_ds, e_ds = math.frexp(den_scale)
-    m_du, e_du = math.frexp(den_unit)
     try:
-        return math.ldexp((m_ns * m_nu) / (m_ds * m_du), (e_ns + e_nu) - (e_ds + e_du))
+        return math.ldexp(mant, exp)
+    except OverflowError:
+        return float("inf")
+
+
+def _scaled_factors_ratio(
+    num_factors: Sequence[float],
+    den_factors: Sequence[float],
+) -> float:
+    """Compute `prod(num_factors) / prod(den_factors)` without intermediate overflow/underflow."""
+    num = _factors_frexp(num_factors)
+    if num is None:
+        return float("inf")
+    den = _factors_frexp(den_factors)
+    if den is None:
+        return 0.0
+    num_m, num_e = num
+    den_m, den_e = den
+    if den_m == 0.0:
+        return 0.0 if num_m == 0.0 else float("inf")
+    if num_m == 0.0:
+        return 0.0
+    try:
+        return math.ldexp(num_m / den_m, num_e - den_e)
     except OverflowError:
         return float("inf")
 
@@ -401,13 +432,12 @@ def asvd_factorize(
         m = mw * d64.unsqueeze(1)
         u, s_sc, v, svd_scale = _exact_svd_scaled(m, rank=rank)
         sqrt_s = torch.sqrt(s_sc[:rank].clamp_min(0.0)) * math.sqrt(svd_scale)
-        den_scale, den_unit = svd_scale, _scaled_fro_norm(s_sc)
-        tail_sc = _scaled_fro_norm(s_sc[rank:]) if rank < s_sc.numel() else 0.0
-        theoretical_tail_err = (
-            0.0
-            if (svd_scale == 0.0 or tail_sc == 0.0)
-            else _scaled_fro_ratio(svd_scale, tail_sc, 1.0, 1.0)
+        s_scale, s_unit = _scaled_norm_parts(s_sc)
+        den_factors: Tuple[float, ...] = (svd_scale, s_scale, s_unit)
+        tail_scale, tail_unit = (
+            _scaled_norm_parts(s_sc[rank:]) if rank < s_sc.numel() else (0.0, 0.0)
         )
+        theoretical_tail_err = _scaled_factors_product((svd_scale, tail_scale, tail_unit))
         singular_values = (s_sc * svd_scale).to(dtype=torch.float64)
     elif len(precomputed_svd) == 3:
         u_in, s_raw, v_in = precomputed_svd
@@ -417,10 +447,12 @@ def asvd_factorize(
         if not torch.isfinite(s_raw64).all():
             raise ValueError("precomputed singular values contain non-finite entries")
         sqrt_s = torch.sqrt(s_raw64[:rank].clamp_min(0.0))
-        den_scale, den_unit = _scaled_norm_parts(s_raw64)
-        theoretical_tail_err = (
-            _scaled_fro_norm(s_raw64[rank:]) if rank < s_raw64.numel() else 0.0
+        s_scale, s_unit = _scaled_norm_parts(s_raw64)
+        den_factors = (s_scale, s_unit)
+        tail_scale, tail_unit = (
+            _scaled_norm_parts(s_raw64[rank:]) if rank < s_raw64.numel() else (0.0, 0.0)
         )
+        theoretical_tail_err = _scaled_factors_product((tail_scale, tail_unit))
         singular_values = s_raw64
     elif len(precomputed_svd) == 4:
         u_in, s_sc_in, v_in, svd_scale_raw = precomputed_svd
@@ -433,13 +465,12 @@ def asvd_factorize(
         if not torch.isfinite(s_sc).all():
             raise ValueError("precomputed singular values contain non-finite entries")
         sqrt_s = torch.sqrt(s_sc[:rank].clamp_min(0.0)) * math.sqrt(svd_scale)
-        den_scale, den_unit = svd_scale, _scaled_fro_norm(s_sc)
-        tail_sc = _scaled_fro_norm(s_sc[rank:]) if rank < s_sc.numel() else 0.0
-        theoretical_tail_err = (
-            0.0
-            if (svd_scale == 0.0 or tail_sc == 0.0)
-            else _scaled_fro_ratio(svd_scale, tail_sc, 1.0, 1.0)
+        s_scale, s_unit = _scaled_norm_parts(s_sc)
+        den_factors = (svd_scale, s_scale, s_unit)
+        tail_scale, tail_unit = (
+            _scaled_norm_parts(s_sc[rank:]) if rank < s_sc.numel() else (0.0, 0.0)
         )
+        theoretical_tail_err = _scaled_factors_product((svd_scale, tail_scale, tail_unit))
         singular_values = (s_sc * svd_scale).to(dtype=torch.float64)
     else:
         raise ValueError("precomputed_svd must be (U, S, V) or scaled (U, S_sc, V, scale)")
@@ -467,8 +498,8 @@ def asvd_factorize(
     diff = w64 - w_hat
     diff_l = diff if l64 is None else (diff @ l64)
     num_scale, num_unit = _scaled_norm_parts(diff_l * d64.unsqueeze(1))
-    weighted_fro_err = 0.0 if (num_scale == 0.0 or num_unit == 0.0) else (num_scale * num_unit)
-    weighted_fro_rel = _scaled_fro_ratio(num_scale, num_unit, den_scale, den_unit)
+    weighted_fro_err = _scaled_factors_product((num_scale, num_unit))
+    weighted_fro_rel = _scaled_factors_ratio((num_scale, num_unit), den_factors)
 
     return AsvdFactors(
         a=a_out,
