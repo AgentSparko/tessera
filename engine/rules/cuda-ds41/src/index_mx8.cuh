@@ -63,29 +63,25 @@ struct alignas(16) DsIdxCandMx8Smem {
     float red[4][16];
 };
 
-TESSERA_FN uint2 dsi_pack8_e2m1(u32 q, float se) {
+TESSERA_FN u32 dsi_pack4_e2m1(u32 q16, u32 se_h2, float se) {
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
-    u32 h0, h1, h2, h3;
-    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
-        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
-        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
-        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
-        : "r"(q));
-    return make_uint2(
-        mla_pack4_fp8(make_float4(mma::f16_to_f32(h0 & 0xFFFFu), mma::f16_to_f32(h0 >> 16u),
-                                  mma::f16_to_f32(h1 & 0xFFFFu), mma::f16_to_f32(h1 >> 16u)),
-                      se),
-        mla_pack4_fp8(make_float4(mma::f16_to_f32(h2 & 0xFFFFu), mma::f16_to_f32(h2 >> 16u),
-                                  mma::f16_to_f32(h3 & 0xFFFFu), mma::f16_to_f32(h3 >> 16u)),
-                      se));
+    (void)se;
+    u32 r;
+    asm("{.reg .b8 b0, b1; .reg .b16 lo, hi, q0, q1; .reg .b32 h0, h1; "
+        "mov.b32 {lo, hi}, %1; mov.b16 {b0, b1}, lo; "
+        "cvt.rn.f16x2.e2m1x2 h0, b0; cvt.rn.f16x2.e2m1x2 h1, b1; "
+        "mul.rn.f16x2 h0, h0, %2; mul.rn.f16x2 h1, h1, %2; "
+        "cvt.rn.satfinite.e4m3x2.f16x2 q0, h0; cvt.rn.satfinite.e4m3x2.f16x2 q1, h1; "
+        "mov.b32 %0, {q0, q1};}"
+        : "=r"(r)
+        : "r"(q16), "r"(se_h2));
+    return r;
 #else
-    auto p4 = [&](u32 w) {
-        return mla_pack4_fp8(
-            make_float4(prim::from_e2m1(w & 0xFu), prim::from_e2m1((w >> 4u) & 0xFu),
-                        prim::from_e2m1((w >> 8u) & 0xFu), prim::from_e2m1(w >> 12u)),
-            se);
-    };
-    return make_uint2(p4(q & 0xFFFFu), p4(q >> 16u));
+    (void)se_h2;
+    return mla_pack4_fp8(
+        make_float4(prim::from_e2m1(q16 & 0xFu), prim::from_e2m1((q16 >> 4u) & 0xFu),
+                    prim::from_e2m1((q16 >> 8u) & 0xFu), prim::from_e2m1((q16 >> 12u) & 0xFu)),
+        se);
 #endif
 }
 
@@ -101,7 +97,7 @@ TESSERA_FN void dsi_load_k16_mx8(
         *reinterpret_cast<uint4*>(&k_dst[sw]) = v;
         if ((c & 1u) == 0u) ksc_dst[ds] = 0x7Fu;
     } else if (k_fmt == 4u) {
-        u32 b_lo = 0u, b_hi = 0u;
+        u32 b_lo = 0u, b_hi = 0u, mx = 0u;
         float sc = 0.0f, amax = 0.0f;
         if (ok) {
             u64 off = prow * u64(kd) + u64(c) * 16ull;
@@ -109,7 +105,6 @@ TESSERA_FN void dsi_load_k16_mx8(
             sc = prim::from_e4m3(p[0]);
             b_lo = u32(p[1]) | (u32(p[2]) << 8u) | (u32(p[3]) << 16u) | (u32(p[4]) << 24u);
             b_hi = u32(p[5]) | (u32(p[6]) << 8u) | (u32(p[7]) << 16u) | (u32(p[8]) << 24u);
-            u32 mx = 0u;
 #pragma unroll
             for (u32 sh = 0u; sh < 32u; sh += 4u) {
                 mx = max(mx, (b_lo >> sh) & 7u);
@@ -120,10 +115,16 @@ TESSERA_FN void dsi_load_k16_mx8(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
         float inv;
         u32 sb = mma::mx_scale(amax, inv);
-        float se = ok ? (sc * inv) : 0.0f;
-        uint2 p0 = dsi_pack8_e2m1(b_lo, se);
-        uint2 p1 = dsi_pack8_e2m1(b_hi, se);
-        *reinterpret_cast<uint4*>(&k_dst[sw]) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+        float se = (ok && mx != 0u) ? (sc * inv) : 0.0f;
+        u32 se_h2 = 0u;
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+        asm("cvt.rn.f16x2.f32 %0, %1, %1;" : "=r"(se_h2) : "f"(se));
+#endif
+        u32* dst4 = reinterpret_cast<u32*>(&k_dst[sw]);
+        dst4[0] = dsi_pack4_e2m1(b_lo, se_h2, se);
+        dst4[1] = dsi_pack4_e2m1(b_lo >> 16u, se_h2, se);
+        dst4[2] = dsi_pack4_e2m1(b_hi, se_h2, se);
+        dst4[3] = dsi_pack4_e2m1(b_hi >> 16u, se_h2, se);
         if ((c & 1u) == 0u) ksc_dst[ds] = u8(sb);
     } else {
         float amax = 0.0f;
@@ -337,6 +338,7 @@ TESSERA_FN void dsi_score_mx8(
                 }
                 if (ih > 32u) {
                     u32 m = m0 + lm;
+#pragma unroll 1
                     for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
                         u32 qh[4][4], hsc[4];
                         float hw0, hw8;
@@ -466,6 +468,7 @@ TESSERA_FN void dsi_score_cand_mx8(
         dsi_relu_pair(acc + 0u, s0, w0, w8);
         dsi_relu_pair(acc + 2u, s1, w0, w8);
 
+#pragma unroll 1
         for (u32 h0 = h_step + h_part * 16u; h0 < ih; h0 += h_step) {
             u32 qh[4][4], hsc[4];
             float hw0, hw8;
