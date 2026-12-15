@@ -268,11 +268,12 @@ const SMALL: &str = r#"{
 
 /// Header, loaded and served pins of a written small release.
 fn small_pins() -> [Pins; 3] {
+    use tessera_engine::{MoeShard, Parts, Placement, WeightShare, shard_mode};
     let dir = tessera_testkit::Scratch::new("inkling2-pins");
     std::fs::write(dir.join("config.json"), SMALL).unwrap();
     let mut st = St::default();
     for s in small_release(&parse_config(SMALL, [1, 16]).unwrap(), false) {
-        st.zeros(&s.name, "F32", &s.shape);
+        st.zeros(&s.name, "BF16", &s.shape);
     }
     st.write(&dir.join("model.safetensors"));
     let overrides = tessera_bundle_core::Overrides::default();
@@ -285,9 +286,23 @@ fn small_pins() -> [Pins; 3] {
     };
     let part = tessera_bundle_core::parts::open_with(&dir, "model", &spec).unwrap();
     let loaded = part.weights(&part.graph).unwrap().1;
-    let served = build(&Ask::plain(&dir, [1, 16], &overrides, SMALL), true)
-        .unwrap()
-        .2;
+    let (graph, weights, served) =
+        build(&Ask::plain(&dir, [1, 16], &overrides, SMALL), true).unwrap();
+    let parts = Parts::even(2);
+    let sharded = shard_mode(&graph, &parts, &|_, _, _, _| true, MoeShard::Tp).unwrap();
+    assert!(sharded.whole.is_empty());
+    let share = |at: u32| -> Option<WeightShare> {
+        let w = &sharded.graph.weights[at as usize];
+        let Placement::Split { axis, groups } = w.ty.placement else {
+            return None;
+        };
+        let full = w.ty.shape.0[axis as usize].value(&sharded.graph.dims, &|_| None)? as usize;
+        let (first, len) = parts.split_part(full, groups, 1)?;
+        Some(WeightShare::axis(axis, first, len))
+    };
+    weights
+        .each_share(share, |_, _| Ok::<_, std::convert::Infallible>(()))
+        .unwrap();
     [part.pins.unwrap(), loaded, served]
 }
 
@@ -310,4 +325,8 @@ fn turned_bf16_rows() {
     let offer = Inkling2Offer::new(tessera_checkpoint::open(&path, None).unwrap());
     let full = offer.packed(name).unwrap();
     assert_eq!(offer.packed_rows(name, (1, 2)).unwrap(), full[2..6]);
+    assert_eq!(offer.packed_share(name, (1, 2)).unwrap(), full[2..6]);
+    assert_eq!(offer.packed_axis(name, 0, (1, 2)).unwrap(), full[2..6]);
+    assert!(offer.packed_axis(name, 0, (3, 2)).is_err());
+    assert!(offer.packed_axis(name, 1, (0, 1)).is_err());
 }

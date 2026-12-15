@@ -320,13 +320,21 @@ impl Inkling2Offer {
             let full = turn.apply_bf16(shape, &raw).ok_or_else(|| {
                 tessera_checkpoint::Error::DType(format!("{name} bf16 turn size"))
             })?;
-            Ok(match rows {
+            match rows {
                 Some((first, count)) => {
                     let row = shape[1] * 2;
-                    full[first * row..(first + count) * row].to_vec()
+                    let start = first.checked_mul(row);
+                    let end = first.checked_add(count).and_then(|n| n.checked_mul(row));
+                    start
+                        .zip(end)
+                        .and_then(|(s, e)| full.get(s..e))
+                        .map(<[u8]>::to_vec)
+                        .ok_or_else(|| {
+                            tessera_checkpoint::Error::DType(format!("{name} bf16 turn rows"))
+                        })
                 }
-                None => full,
-            })
+                None => Ok(full),
+            }
         }))
     }
 }
@@ -377,11 +385,19 @@ impl Offer for Inkling2Offer {
     }
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
+        if let Some(res) = self.turned_bf16(name, Some(rows)) {
+            return res;
+        }
         self.refuse(name)?;
         self.inner.packed_share(name, rows)
     }
 
     fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
+        if axis == 0
+            && let Some(res) = self.turned_bf16(name, Some(range))
+        {
+            return res;
+        }
         self.refuse(name)?;
         self.inner.packed_axis(name, axis, range)
     }
