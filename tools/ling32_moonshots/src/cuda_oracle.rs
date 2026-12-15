@@ -30,18 +30,56 @@ pub struct DeviceHeadBuffers {
 }
 
 impl DeviceHeadBuffers {
-    /// Serializes `head` into exact separate dense arrays matching CUDA ABI.
-    pub fn from_pca_head(head: &PcaHead) -> Self {
+    /// Serializes `head` into CUDA ABI arrays, rejecting unsupported shapes.
+    pub fn from_pca_head(head: &PcaHead) -> Result<Self, String> {
+        if head.vocab == 0 || head.rows.len() != head.vocab {
+            return Err(format!(
+                "invalid vocab {} (rows={})",
+                head.vocab,
+                head.rows.len()
+            ));
+        }
+        if head.pca_dim != 256 {
+            return Err(format!(
+                "CUDA ABI requires pca_dim == 256, got {}",
+                head.pca_dim
+            ));
+        }
+        if head.group_size != 256 {
+            return Err(format!(
+                "CUDA ABI requires group_size == 256, got {}",
+                head.group_size
+            ));
+        }
+        if head.hidden == 0 || !head.hidden.is_multiple_of(256) {
+            return Err(format!(
+                "CUDA ABI requires positive hidden multiple of 256, got {}",
+                head.hidden
+            ));
+        }
         let v = head.vocab;
-        let groups = head.hidden / head.group_size;
-        let mut pca_q = Vec::with_capacity(v * head.pca_dim);
+        let groups = head.hidden / 256;
+        let res_row_bytes = head.hidden / 4;
+        let err_step = head.rows[0].err_step;
+        for (i, row) in head.rows.iter().enumerate() {
+            if row.pca_q.len() != 256
+                || row.res_codes.len() != res_row_bytes
+                || row.res_scales.len() != groups
+                || row.res_errs.len() != groups
+                || row.err_step.to_bits() != err_step.to_bits()
+            {
+                return Err(format!("row {i} buffer layout mismatches CUDA ABI"));
+            }
+        }
+
+        let mut pca_q = Vec::with_capacity(v * 256);
         let mut pca_scale = Vec::with_capacity(v);
         let mut pca_delta_up = Vec::with_capacity(v);
         let mut row_dr_norm_up = Vec::with_capacity(v);
         let mut row_aux_norm_up = Vec::with_capacity(v);
         let mut row_norm_up = Vec::with_capacity(v);
         let mut row_force_rescore = Vec::with_capacity(v);
-        let mut res_codes = Vec::with_capacity(v * (head.hidden / 4));
+        let mut res_codes = Vec::with_capacity(v * res_row_bytes);
         let mut res_scales = Vec::with_capacity(v * groups);
         let mut res_errs = Vec::with_capacity(v * groups);
 
@@ -62,11 +100,11 @@ impl DeviceHeadBuffers {
             res_errs.extend_from_slice(&row.res_errs);
         }
 
-        Self {
+        Ok(Self {
             vocab_rank: v,
             hidden: head.hidden,
-            pca_dim: head.pca_dim,
-            group_size: head.group_size,
+            pca_dim: 256,
+            group_size: 256,
             pca_q,
             pca_scale,
             pca_delta_up,
@@ -77,8 +115,8 @@ impl DeviceHeadBuffers {
             res_codes,
             res_scales,
             res_errs,
-            err_step: head.rows[0].err_step,
-        }
+            err_step,
+        })
     }
 
     /// Actual serialized payload bytes across `pca_q`, `res_codes`, `res_scales`, `res_errs`.
@@ -378,10 +416,13 @@ pub fn cuda_screen_row(
     assert_eq!(buf.pca_dim, 256);
     assert_eq!(x_par.len(), 256);
     assert!(buf.pca_q.len() >= (row + 1) * 256);
-    assert!(buf.hidden.is_multiple_of(256));
+    assert!(buf.hidden > 0 && buf.hidden.is_multiple_of(256));
     assert_eq!(x_rot.len(), buf.hidden);
     let groups = buf.hidden / 256;
     assert_eq!(g_norms_up.len(), groups);
+    assert!(buf.res_codes.len() >= (row + 1) * (buf.hidden / 4));
+    assert!(buf.res_scales.len() >= (row + 1) * groups);
+    assert!(buf.res_errs.len() >= (row + 1) * groups);
 
     if buf.row_force_rescore[row] != 0 {
         return CudaEvalTrace {

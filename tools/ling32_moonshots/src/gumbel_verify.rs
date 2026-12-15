@@ -221,8 +221,19 @@ fn engine_gumbel_score(
     Some((q as f64).ln() + gumbel::noise(seed, pos, global_id))
 }
 
-/// Direct oracle invoking Tessera's actual `Sampler::weights_with_temp` + `draw_gumbel`.
+/// Full-vocab (`vocab_offset == 0`) oracle invoking engine `Sampler::draw_gumbel`.
 pub fn engine_oracle_gumbel(head: &PcaHead, x: &[f32], cfg: SparseSample) -> u32 {
+    assert_eq!(
+        cfg.vocab_offset, 0,
+        "engine_oracle_gumbel requires full-vocab vocab_offset == 0, got {}",
+        cfg.vocab_offset
+    );
+    assert!(
+        cfg.total_vocab == 0 || cfg.total_vocab == head.vocab,
+        "engine_oracle_gumbel requires full-vocab total_vocab (0 or {}), got {}",
+        head.vocab,
+        cfg.total_vocab
+    );
     let mut logits = head.brute_logits(x);
     let sampler = Sampler::new(Sampling {
         temperature: cfg.temp,
@@ -233,8 +244,7 @@ pub fn engine_oracle_gumbel(head: &PcaHead, x: &[f32], cfg: SparseSample) -> u32
         ..Sampling::default()
     });
     let weights = sampler.weights_with_temp(cfg.temp, &mut logits, None, &[]);
-    let local = weights.draw_gumbel(cfg.seed, cfg.pos);
-    cfg.vocab_offset + local
+    weights.draw_gumbel(cfg.seed, cfg.pos)
 }
 
 /// Exact sparse Philox4x32 Gumbel-Max draw with engine-exact parity.

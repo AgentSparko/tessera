@@ -90,7 +90,7 @@ fn pca_head_h4096_counterexample() {
     assert_eq!(head.abi_row_payload_bytes(), budget.abi_row_payload_bytes);
 
     // Verify dense CUDA ABI serializer matches modeled byte counts.
-    let dev = DeviceHeadBuffers::from_pca_head(&head);
+    let dev = DeviceHeadBuffers::from_pca_head(&head).expect("H=4096 k=256 G=256 is valid");
     assert_eq!(dev.payload_bytes(), budget.abi_payload_bytes);
     assert_eq!(dev.row_meta_bytes(), budget.abi_row_meta_bytes);
 
@@ -116,6 +116,57 @@ fn pca_head_h4096_counterexample() {
         assert_eq!(got.token, want.0);
         assert_eq!(got.logit.to_bits(), want.1.to_bits());
     }
+}
+
+#[test]
+fn cuda_abi_shape_check() {
+    // Reject pca_dim=1 with H=256, group_size=256.
+    let bad_pca = PcaHead::pack(
+        vec![Bf16::from(0.0f32); 256],
+        1,
+        256,
+        vec![vec![0.0f32; 256]; 1],
+        256,
+    );
+    assert!(DeviceHeadBuffers::from_pca_head(&bad_pca).is_err());
+
+    // Reject group_size=512 with H=512, pca_dim=256.
+    let mut basis_512 = vec![vec![0.0f32; 512]; 256];
+    for (r, row) in basis_512.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    let bad_grp = PcaHead::pack(vec![Bf16::from(0.0f32); 512], 1, 512, basis_512, 512);
+    assert!(DeviceHeadBuffers::from_pca_head(&bad_grp).is_err());
+
+    // Accept valid H=256, pca_dim=256, group_size=256 and run oracle.
+    let mut basis_256 = vec![vec![0.0f32; 256]; 256];
+    for (r, row) in basis_256.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    let valid = PcaHead::pack(vec![Bf16::from(0.0f32); 256], 1, 256, basis_256, 256);
+    let dev = DeviceHeadBuffers::from_pca_head(&valid).expect("valid 256/256 CUDA ABI");
+    assert_eq!(dev.pca_q.len(), 256);
+    assert_eq!(dev.res_codes.len(), 64);
+    assert_eq!(dev.res_scales.len(), 1);
+    assert_eq!(dev.res_errs.len(), 1);
+    let meta = CudaScreenMeta {
+        mu_x: 0.0,
+        mu_x_err_up: 0.0,
+        x_norm_up: 0.0,
+        x_par_norm_up: 0.0,
+        dx_total_up: 0.0,
+        fp_gamma_h_up: 0.0,
+    };
+    let tr = cuda_screen_row(
+        &dev,
+        0,
+        &vec![0.0f32; 256],
+        &vec![0.0f32; 256],
+        &[0.0f32],
+        meta,
+    );
+    assert_eq!(tr.acc_par, 0.0f32);
+    assert_eq!(tr.acc_perp, 0.0f32);
 }
 
 #[test]
@@ -660,6 +711,30 @@ fn gumbel_tp_unbounded_panics() {
         total_vocab: 4,
     };
     let _ = sparse_shard_from_max(&shard, &x, &sc, cfg, 0.0, ShardTopK::Unbounded, None, None);
+}
+
+#[test]
+#[should_panic(expected = "requires full-vocab")]
+fn gumbel_oracle_offset_panics() {
+    let h = 64usize;
+    let basis = vec![vec![0.0f32; h]; 4];
+    let shard = PcaHead::pack(vec![Bf16::from(0.0f32); 2 * h], 2, h, basis, 64);
+    let x = vec![1.0f32; h];
+    let cfg = SparseSample {
+        temp: 1.0,
+        min_p: 0.0,
+        top_k: 0,
+        seed: 0,
+        pos: 0,
+        vocab_offset: 1,
+        total_vocab: 3,
+    };
+    // Global IDs 1 and 2 select token 1.
+    let sc = shard.screen(&x);
+    let hit = sparse_shard_from_max(&shard, &x, &sc, cfg, 0.0, ShardTopK::Unbounded, None, None);
+    assert!(hit.has_candidate && hit.global_token == 1);
+    // Single-vocab oracle rejects nonzero vocab_offset cleanly.
+    let _ = engine_oracle_gumbel(&shard, &x, cfg);
 }
 
 #[test]
