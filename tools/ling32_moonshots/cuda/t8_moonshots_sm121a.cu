@@ -153,7 +153,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void fwht64_norm_kernel(
 
     uint32_t local_warp = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
-    uint32_t global_warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint64_t global_warp =
+        (static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x) >> 5;
     size_t base = static_cast<size_t>(global_warp) * 64u;
     bool active = (base + 64u) <= static_cast<size_t>(hidden);
 
@@ -182,7 +183,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void fwht64_norm_kernel(
 
     // Threads 0 and 128 finalize the 2 block groups.
     if (lane == 0u && (local_warp & 3u) == 0u && active) {
-        uint32_t grp = base >> 8;
+        size_t grp = base >> 8;
         float g_in = __fadd_ru(__fadd_ru(sm_in_ss[local_warp], sm_in_ss[local_warp + 1u]),
                                __fadd_ru(sm_in_ss[local_warp + 2u], sm_in_ss[local_warp + 3u]));
         float g_rot = __fadd_ru(__fadd_ru(sm_rot_ss[local_warp], sm_rot_ss[local_warp + 1u]),
@@ -229,9 +230,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void pca256_gumbel_screen_kernel
     uint64_t pos) {
     if ((blockDim.x & 31u) != 0u || (hidden & 255u) != 0u) return;
 
-    uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint64_t warp =
+        (static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x) >> 5;
     uint32_t lane = threadIdx.x & 31u;
-    if (warp >= vocab_rank) return;
+    if (warp >= static_cast<uint64_t>(vocab_rank)) return;
 
     if (row_force_rescore[warp] != 0u) {
         if (lane == 0u) {
@@ -360,7 +362,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void pca256_gumbel_screen_kernel
                     upper_gumbel_out[warp] = -INFINITY;
                 } else {
                     double log_q_up = t8::next_up_k(log(static_cast<double>(q_up)), 4);
-                    double g_up = t8::philox_gumbel_upper(seed, pos, vocab_offset + warp);
+                    double g_up =
+                        t8::philox_gumbel_upper(seed, pos, vocab_offset + static_cast<uint32_t>(warp));
                     upper_gumbel_out[warp] = __dadd_ru(log_q_up, g_up);
                 }
             }

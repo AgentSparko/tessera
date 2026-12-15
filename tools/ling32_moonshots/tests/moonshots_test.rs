@@ -803,6 +803,31 @@ fn moe_tail_prune_exact() {
         );
     }
 
+    // Extreme negative finite logits keep winning expert and normalized weights.
+    for &(lo, hi) in &[(-90.0f32, -89.0f32), (-1000.0f32, -999.0f32)] {
+        let mut neg_logits = vec![lo; LING_EXPERTS];
+        neg_logits[LING_EXPERTS - 1] = hi;
+        let p = group_route(
+            &neg_logits,
+            &tied_bias,
+            LING_GROUPS,
+            LING_KEEP_GROUPS,
+            LING_TOP_K,
+        );
+        assert_eq!(p.ids[0], (LING_EXPERTS - 1) as u16);
+        assert!(p.probs[0] > 0.27 && p.probs[0] < 0.29);
+        assert!((p.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+    // Unrepresentably small -inf fallback returns normalized uniform weights.
+    let inf_pick = group_route(
+        &vec![f32::NEG_INFINITY; LING_EXPERTS],
+        &tied_bias,
+        LING_GROUPS,
+        LING_KEEP_GROUPS,
+        LING_TOP_K,
+    );
+    assert_eq!(inf_pick.probs, vec![0.125f32; LING_TOP_K]);
+
     // Nonfinite rejection in `certify_greedy`.
     assert_eq!(
         certify_greedy(&[f32::NAN, 1.0, 2.0], 0.01).0,
