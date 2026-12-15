@@ -8,7 +8,7 @@ pub(crate) const LING_SPLIT_LAYER: usize = 48;
 pub(crate) const LING_MLA_EVERY: usize = 8;
 pub(crate) const LING_CONV_WINDOW: usize = 4;
 
-/// Configuration matching Ling's 72-layer KDA and MLA schedule.
+/// Compact 72-layer KDA and MLA schedule configuration.
 #[derive(Clone, Debug)]
 pub(crate) struct TrunkConfig {
     pub layers: usize,
@@ -28,7 +28,7 @@ pub(crate) struct TrunkConfig {
 }
 
 impl TrunkConfig {
-    /// 72-layer Ling schedule (`63 KDA + 9 MLA`, L48 split).
+    /// Compact 72-layer Ling mixer schedule (`63 KDA + 9 MLA`).
     pub(crate) fn ling72_compact() -> Self {
         Self {
             layers: LING_LAYERS,
@@ -58,7 +58,7 @@ impl TrunkConfig {
         }
     }
 
-    /// Verifies exact schedule parity against `bailing::Config::ling32_flash`.
+    /// Verifies exact 72-layer mixer-type schedule parity against `bailing::Config::ling32_flash`.
     pub(crate) fn matches_bailing(&self) -> bool {
         let cfg = bailing::Config::ling32_flash(1, 64);
         if cfg.layers.len() != self.layers {
@@ -240,13 +240,12 @@ pub(crate) fn conv_step(
     out
 }
 
-/// Batched causal Conv1D committing `accept` rows to `hist`.
-pub(crate) fn conv_batch(
+/// Read-only batched causal Conv1D pass (does not mutate `hist`).
+pub(crate) fn conv_batch_probe(
     raw_rows: &[Vec<f32>],
     taps: &[f32],
-    hist: &mut [Vec<f32>],
+    hist: &[Vec<f32>],
     window: usize,
-    accept: usize,
 ) -> Vec<Vec<f32>> {
     let m = raw_rows.len();
     let dim = raw_rows[0].len();
@@ -269,6 +268,17 @@ pub(crate) fn conv_batch(
         }
         out.push(y);
     }
+    out
+}
+
+/// Commits `accept` rows of raw conv inputs into `hist`.
+pub(crate) fn conv_commit(
+    raw_rows: &[Vec<f32>],
+    hist: &mut [Vec<f32>],
+    window: usize,
+    accept: usize,
+) {
+    let past = window - 1;
     if accept > 0 && past > 0 {
         let mut combined: Vec<Vec<f32>> = Vec::with_capacity(past + accept);
         combined.extend_from_slice(hist);
@@ -278,38 +288,93 @@ pub(crate) fn conv_batch(
             hist[t].copy_from_slice(&combined[start + t]);
         }
     }
-    out
 }
 
-/// Computes max absolute differences across KDA, conv, and MLA caches.
+/// Accumulates max finite difference without swallowing `NaN` or infinities.
+#[inline]
+pub(crate) fn acc_abs_diff(acc: f32, x: f32, y: f32) -> f32 {
+    if !acc.is_finite() || !x.is_finite() || !y.is_finite() {
+        return f32::INFINITY;
+    }
+    let d = (x - y).abs();
+    if !d.is_finite() {
+        f32::INFINITY
+    } else {
+        acc.max(d)
+    }
+}
+
+/// Computes max KDA, conv, and MLA state diffs strictly.
 pub(crate) fn diff_states(a: &TrunkState, b: &TrunkState) -> (f32, f32, f32) {
+    if a.kda.len() != b.kda.len() || a.mla.len() != b.mla.len() {
+        return (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    }
     let mut max_kda = 0.0f32;
     let mut max_conv = 0.0f32;
     let mut max_mla = 0.0f32;
     for l in 0..a.kda.len() {
-        if let (Some(ka), Some(kb)) = (&a.kda[l], &b.kda[l]) {
-            for h in 0..ka.s.len() {
-                for i in 0..ka.s[h].len() {
-                    max_kda = max_kda.max((ka.s[h][i] - kb.s[h][i]).abs());
+        match (&a.kda[l], &b.kda[l]) {
+            (Some(ka), Some(kb)) => {
+                if ka.s.len() != kb.s.len() {
+                    max_kda = f32::INFINITY;
+                } else {
+                    for h in 0..ka.s.len() {
+                        if ka.s[h].len() != kb.s[h].len() {
+                            max_kda = f32::INFINITY;
+                        } else {
+                            for i in 0..ka.s[h].len() {
+                                max_kda = acc_abs_diff(max_kda, ka.s[h][i], kb.s[h][i]);
+                            }
+                        }
+                    }
                 }
-            }
-            for c in 0..3 {
-                for t in 0..ka.conv[c].len() {
-                    for i in 0..ka.conv[c][t].len() {
-                        max_conv = max_conv.max((ka.conv[c][t][i] - kb.conv[c][t][i]).abs());
+                for c in 0..3 {
+                    if ka.conv[c].len() != kb.conv[c].len() {
+                        max_conv = f32::INFINITY;
+                    } else {
+                        for t in 0..ka.conv[c].len() {
+                            if ka.conv[c][t].len() != kb.conv[c][t].len() {
+                                max_conv = f32::INFINITY;
+                            } else {
+                                for i in 0..ka.conv[c][t].len() {
+                                    max_conv =
+                                        acc_abs_diff(max_conv, ka.conv[c][t][i], kb.conv[c][t][i]);
+                                }
+                            }
+                        }
                     }
                 }
             }
+            (None, None) => {}
+            _ => {
+                max_kda = f32::INFINITY;
+                max_conv = f32::INFINITY;
+            }
         }
-        if let (Some(ma), Some(mb)) = (&a.mla[l], &b.mla[l]) {
-            assert_eq!(ma.c_kv.len(), mb.c_kv.len());
-            for t in 0..ma.c_kv.len() {
-                for i in 0..ma.c_kv[t].len() {
-                    max_mla = max_mla.max((ma.c_kv[t][i] - mb.c_kv[t][i]).abs());
+        match (&a.mla[l], &b.mla[l]) {
+            (Some(ma), Some(mb)) => {
+                if ma.c_kv.len() != mb.c_kv.len() || ma.k_pe.len() != mb.k_pe.len() {
+                    max_mla = f32::INFINITY;
+                } else {
+                    for t in 0..ma.c_kv.len() {
+                        if ma.c_kv[t].len() != mb.c_kv[t].len()
+                            || ma.k_pe[t].len() != mb.k_pe[t].len()
+                        {
+                            max_mla = f32::INFINITY;
+                        } else {
+                            for i in 0..ma.c_kv[t].len() {
+                                max_mla = acc_abs_diff(max_mla, ma.c_kv[t][i], mb.c_kv[t][i]);
+                            }
+                            for i in 0..ma.k_pe[t].len() {
+                                max_mla = acc_abs_diff(max_mla, ma.k_pe[t][i], mb.k_pe[t][i]);
+                            }
+                        }
+                    }
                 }
-                for i in 0..ma.k_pe[t].len() {
-                    max_mla = max_mla.max((ma.k_pe[t][i] - mb.k_pe[t][i]).abs());
-                }
+            }
+            (None, None) => {}
+            _ => {
+                max_mla = f32::INFINITY;
             }
         }
     }

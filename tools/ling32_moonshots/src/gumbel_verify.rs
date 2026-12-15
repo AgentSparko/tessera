@@ -1,24 +1,63 @@
-//! Coupled Philox4x32 Gumbel-Max exact sparse verifier.
+//! Coupled Philox4x32 Gumbel-Max exact sparse verifier with engine-exact sampler parity.
 
-use crate::math::Rng;
-use crate::pca_head::{PcaHead, ScreenRow, cmp_desc, sample_aniso, synth_head};
+use crate::math::{Rng, add_up, f64_to_f32_up, mul_up};
+use crate::pca_audit::{sample_aniso, synth_head};
+use crate::pca_head::{PcaHead, ScreenRow};
 use tessera_engine_hooks::gumbel;
+use tessera_engine_hooks::sample::{Sampler, Sampling};
 
-/// Stochastic sampling parameters for sparse Gumbel-Max verification.
+/// Stochastic sampling parameters matching `tessera_engine_hooks::sample::Sampler`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SparseSample {
+pub struct SparseSample {
     pub temp: f32,
     pub min_p: f32,
     pub top_k: usize,
     pub seed: u64,
     pub pos: u64,
+    /// Global token offset for this TP shard.
+    pub vocab_offset: u32,
+    /// Total global vocab size (`0` uses `head.vocab`).
+    pub total_vocab: usize,
+}
+
+impl SparseSample {
+    /// Builds single-rank (`vocab_offset = 0`) sampling parameters.
+    pub fn single(temp: f32, min_p: f32, top_k: usize, seed: u64, pos: u64) -> Self {
+        Self {
+            temp,
+            min_p,
+            top_k,
+            seed,
+            pos,
+            vocab_offset: 0,
+            total_vocab: 0,
+        }
+    }
+
+    #[inline]
+    fn resolved_total_vocab(self, local_vocab: usize) -> usize {
+        if self.total_vocab == 0 {
+            local_vocab
+        } else {
+            self.total_vocab
+        }
+    }
 }
 
 /// Result of one exact sparse Gumbel-Max draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DrawHit {
+pub struct DrawHit {
     pub token: u32,
     pub score: f64,
+    pub rescored: usize,
+}
+
+/// Local TP-shard sparse Gumbel-Max candidate for cross-rank MAX reduction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShardHit {
+    pub global_token: u32,
+    pub score: f64,
+    pub has_candidate: bool,
     pub rescored: usize,
 }
 
@@ -28,58 +67,109 @@ pub(crate) struct BlockHit {
     pub accepted: usize,
     pub bonus: u32,
     pub rescored: usize,
+    pub visited_slots: usize,
     pub total_slots: usize,
 }
 
-/// Exact perturbed Gumbel score `z + T * G(seed, pos, id)`.
+/// Unrolled Cephes `expf` matching `sample.rs::exp_f32` bit-for-bit.
 #[inline]
-pub(crate) fn gumbel_score(logit: f32, temp: f32, seed: u64, pos: u64, id: u32) -> f64 {
-    f64::from(logit) + f64::from(temp) * gumbel::noise(seed, pos, id)
+pub(crate) fn engine_exp_f32(x: f32) -> f32 {
+    let x = x.max(-87.0);
+    let n = (x * std::f32::consts::LOG2_E + 0.5).floor();
+    let r = (x - n * 0.693_359_4) - n * -2.121_944_4e-4;
+    let y = 1.987_569_1e-4_f32 * r + 1.398_199_9e-3;
+    let y = y * r + 8.333_452e-3;
+    let y = y * r + 4.166_579_6e-2;
+    let y = y * r + 0.166_666_66;
+    let y = y * r + 0.5;
+    let y = (y * (r * r) + r) + 1.0;
+    y * f32::from_bits(((n as i32 + 127) as u32) << 23)
 }
 
-/// Brute-force full-vocab exact BF16 Philox4x32 Gumbel-Max draw.
-pub(crate) fn brute_gumbel(head: &PcaHead, x: &[f32], cfg: SparseSample) -> DrawHit {
-    assert!(cfg.temp > 0.0 && cfg.temp.is_finite());
-    let logits = head.brute_logits(x);
-    let mut cands: Vec<(u32, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &z)| (i as u32, z))
-        .collect();
-
-    let max_z = cands.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
-
-    if cfg.top_k > 0 && cfg.top_k < cands.len() {
-        cands.sort_unstable_by(cmp_desc);
-        cands.truncate(cfg.top_k);
+/// Candidate weight matching `engine/hooks/src/sample.rs::weight`.
+#[inline]
+pub(crate) fn engine_weight(v: f32, max: f32, temp: f32) -> f32 {
+    if v == max || temp.is_infinite() {
+        return 1.0;
     }
-
-    if cfg.min_p > 0.0 {
-        let floor = f64::from(max_z) + f64::from(cfg.temp) * f64::from(cfg.min_p).ln();
-        cands.retain(|&(_, z)| f64::from(z) >= floor);
-    }
-
-    let mut best_id = 0u32;
-    let mut best_score = f64::NEG_INFINITY;
-    let mut found = false;
-    for &(id, z) in &cands {
-        let s = gumbel_score(z, cfg.temp, cfg.seed, cfg.pos, id);
-        if !found || s > best_score || (s == best_score && id < best_id) {
-            best_score = s;
-            best_id = id;
-            found = true;
-        }
-    }
-
-    DrawHit {
-        token: best_id,
-        score: best_score,
-        rescored: head.vocab,
-    }
+    engine_exp_f32((v - max) / temp)
 }
 
-/// Exact sparse Philox4x32 Gumbel-Max draw with zero full-vocab softmax.
-pub(crate) fn sparse_gumbel(
+/// Fixed-point weight scale matching `engine/hooks/src/sample.rs::fixed_scale`.
+#[inline]
+pub(crate) fn engine_fixed_scale(width: usize) -> f32 {
+    let bits = usize::BITS - width.leading_zeros();
+    2f32.powi(63 - bits as i32)
+}
+
+/// Fixed-point weight conversion matching `engine/hooks/src/sample.rs::fixed`.
+#[inline]
+pub(crate) fn engine_fixed(w: f32, scale: f32) -> u64 {
+    (w * scale) as u64
+}
+
+/// Exact engine cutoff floor matching `engine/hooks/src/sample.rs::weights_with_temp`.
+#[inline]
+pub(crate) fn engine_floor(max_z: f32, temp: f32, min_p: f32) -> f32 {
+    let mut floor = max_z - 20.0 * temp;
+    if min_p > 0.0 {
+        floor = floor.max(max_z + temp * min_p.ln());
+    }
+    floor
+}
+
+/// Certified upper bound on `engine_weight(z, max_z, temp)` for `z <= upper_z`.
+#[inline]
+pub(crate) fn engine_weight_upper(upper_z: f64, max_z: f32, temp: f32) -> f32 {
+    if !upper_z.is_finite() || temp.is_infinite() {
+        return 1.0;
+    }
+    let uz = f64_to_f32_up(upper_z);
+    if !uz.is_finite() || uz >= max_z {
+        return 1.0;
+    }
+    let x_up = (uz - max_z) / temp;
+    let x_clamped = f64::from(x_up).max(-87.0);
+    // Cephes error is `< 2e-7`, safely under `1 + 1e-4`.
+    f64_to_f32_up(mul_up(x_clamped.exp(), 1.0 + 1e-4)).min(1.0)
+}
+
+/// Engine Gumbel score `ln(fixed(weight)) + G`.
+#[inline]
+fn engine_gumbel_score(
+    z: f32,
+    max_z: f32,
+    temp: f32,
+    scale: f32,
+    seed: u64,
+    pos: u64,
+    global_id: u32,
+) -> Option<f64> {
+    let q = engine_fixed(engine_weight(z, max_z, temp), scale);
+    if q == 0 {
+        return None;
+    }
+    Some((q as f64).ln() + gumbel::noise(seed, pos, global_id))
+}
+
+/// Direct oracle invoking Tessera's actual `Sampler::weights_with_temp` + `draw_gumbel`.
+pub fn engine_oracle_gumbel(head: &PcaHead, x: &[f32], cfg: SparseSample) -> u32 {
+    let mut logits = head.brute_logits(x);
+    let sampler = Sampler::new(Sampling {
+        temperature: cfg.temp,
+        top_p: 1.0,
+        top_k: cfg.top_k,
+        min_p: cfg.min_p,
+        seed: Some(cfg.seed),
+        ..Sampling::default()
+    });
+    let weights = sampler.weights_with_temp(cfg.temp, &mut logits, None, &[]);
+    let local = weights.draw_gumbel(cfg.seed, cfg.pos);
+    cfg.vocab_offset + local
+}
+
+/// Exact sparse Philox4x32 Gumbel-Max draw with engine-exact parity.
+pub fn sparse_gumbel(
     head: &PcaHead,
     x: &[f32],
     cfg: SparseSample,
@@ -89,7 +179,7 @@ pub(crate) fn sparse_gumbel(
     sparse_from_screen(head, x, &sc, cfg, draft_hint)
 }
 
-/// Exact sparse draw using a precomputed `ScreenRow`.
+/// Exact sparse draw using precomputed `ScreenRow`.
 pub(crate) fn sparse_from_screen(
     head: &PcaHead,
     x: &[f32],
@@ -97,170 +187,283 @@ pub(crate) fn sparse_from_screen(
     cfg: SparseSample,
     draft_hint: Option<u32>,
 ) -> DrawHit {
-    assert!(cfg.temp > 0.0 && cfg.temp.is_finite());
+    // Greedy dispatch for `temp <= 0.0` (matching `sample.rs:259-261`).
+    if cfg.temp <= 0.0 || cfg.temp.is_nan() {
+        let arg = head.argmax_from_screen(x, sc);
+        return DrawHit {
+            token: cfg.vocab_offset + arg.token,
+            score: f64::from(arg.logit),
+            rescored: arg.rescored,
+        };
+    }
 
-    // Exact `top_k` path: recover exact BF16 top-k set, then draw.
+    // Exact `top_k` path: recover top-k, apply floor, draw.
     if cfg.top_k > 0 && cfg.top_k < head.vocab {
         let top = head.topk_from_screen(x, sc, cfg.top_k);
+        if top.items.is_empty() {
+            return DrawHit {
+                token: cfg.vocab_offset,
+                score: f64::NEG_INFINITY,
+                rescored: top.rescored,
+            };
+        }
         let max_z = top.items[0].1;
-        let floor = if cfg.min_p > 0.0 {
-            f64::from(max_z) + f64::from(cfg.temp) * f64::from(cfg.min_p).ln()
-        } else {
-            f64::NEG_INFINITY
-        };
-        let mut best_id = 0u32;
+        let arg_id = top.items[0].0;
+        let floor = engine_floor(max_z, cfg.temp, cfg.min_p);
+        let kept: Vec<(u32, f32)> = top
+            .items
+            .iter()
+            .copied()
+            .filter(|&(_, z)| z.is_finite() && z >= floor)
+            .collect();
+        if kept.is_empty() {
+            return DrawHit {
+                token: cfg.vocab_offset + arg_id,
+                score: f64::from(max_z),
+                rescored: top.rescored,
+            };
+        }
+        if kept.len() == 1 {
+            return DrawHit {
+                token: cfg.vocab_offset + kept[0].0,
+                score: f64::from(kept[0].1),
+                rescored: top.rescored,
+            };
+        }
+        let scale = engine_fixed_scale(cfg.resolved_total_vocab(head.vocab));
+        let mut best_id = kept[0].0;
         let mut best_score = f64::NEG_INFINITY;
         let mut found = false;
-        for &(id, z) in &top.items {
-            if f64::from(z) < floor {
+        for &(local_id, z) in &kept {
+            let gid = cfg.vocab_offset + local_id;
+            let Some(s) = engine_gumbel_score(z, max_z, cfg.temp, scale, cfg.seed, cfg.pos, gid)
+            else {
                 continue;
-            }
-            let s = gumbel_score(z, cfg.temp, cfg.seed, cfg.pos, id);
-            if !found || s > best_score || (s == best_score && id < best_id) {
+            };
+            if !found || s > best_score || (s == best_score && gid < cfg.vocab_offset + best_id) {
                 best_score = s;
-                best_id = id;
+                best_id = local_id;
                 found = true;
             }
         }
         return DrawHit {
-            token: best_id,
+            token: cfg.vocab_offset + best_id,
             score: best_score,
             rescored: top.rescored,
         };
     }
 
-    // Exact `min_p` path: prune excluded tokens BEFORE Gumbel noise.
-    if cfg.min_p > 0.0 {
-        let arg = head.argmax_from_screen(x, sc);
-        let floor = f64::from(arg.logit) + f64::from(cfg.temp) * f64::from(cfg.min_p).ln();
-        let mut eligible = Vec::new();
-        for i in 0..head.vocab {
-            let upper_z = f64::from(sc.approx[i]) + f64::from(sc.bound[i]);
-            if upper_z >= floor {
-                eligible.push(i as u32);
-            }
-        }
-
-        // Seed with exact argmax token (always satisfies `min_p`).
-        let mut best_id = arg.token;
-        let mut best_score = gumbel_score(arg.logit, cfg.temp, cfg.seed, cfg.pos, arg.token);
-        let mut rescored = arg.rescored;
-
-        // Also seed with best approximate Gumbel score among eligible rows.
-        let mut approx_best = arg.token;
-        let mut approx_score = f64::NEG_INFINITY;
-        let mut noises = Vec::with_capacity(eligible.len());
-        for &id in &eligible {
-            let g = gumbel::noise(cfg.seed, cfg.pos, id);
-            noises.push(g);
-            let s = f64::from(sc.approx[id as usize]) + f64::from(cfg.temp) * g;
-            if s > approx_score {
-                approx_score = s;
-                approx_best = id;
-            }
-        }
-
-        let mut seeded_extra = None;
-        if approx_best != arg.token {
-            let z = head.exact_logit(approx_best, x);
-            rescored += 1;
-            seeded_extra = Some(approx_best);
-            if f64::from(z) >= floor {
-                let s = gumbel_score(z, cfg.temp, cfg.seed, cfg.pos, approx_best);
-                if s > best_score || (s == best_score && approx_best < best_id) {
-                    best_score = s;
-                    best_id = approx_best;
-                }
-            }
-        }
-
-        for (idx, &id) in eligible.iter().enumerate() {
-            if id == arg.token || seeded_extra == Some(id) {
-                continue;
-            }
-            let i = id as usize;
-            let upper_s = f64::from(sc.approx[i])
-                + f64::from(sc.bound[i])
-                + f64::from(cfg.temp) * noises[idx];
-            if upper_s >= best_score {
-                let z = head.exact_logit(id, x);
-                rescored += 1;
-                if f64::from(z) >= floor {
-                    let s = f64::from(z) + f64::from(cfg.temp) * noises[idx];
-                    if s > best_score || (s == best_score && id < best_id) {
-                        best_score = s;
-                        best_id = id;
-                    }
-                }
-            }
-        }
-
+    // Exact full-vocab / `min_p` path: find exact finite max first.
+    let arg = head.argmax_from_screen(x, sc);
+    if !arg.logit.is_finite() {
         return DrawHit {
-            token: best_id,
-            score: best_score,
-            rescored,
+            token: cfg.vocab_offset + arg.token,
+            score: f64::NEG_INFINITY,
+            rescored: arg.rescored,
         };
     }
 
-    // Pure `T > 0` path: additive Gumbel bound pruning, zero softmax.
-    let mut noises = Vec::with_capacity(head.vocab);
-    let mut approx_best = 0u32;
-    let mut approx_val = f64::NEG_INFINITY;
+    let floor = engine_floor(arg.logit, cfg.temp, cfg.min_p);
+    // Empty candidate set (`min_p > 1.0`) falls back to argmax.
+    if floor > arg.logit {
+        return DrawHit {
+            token: cfg.vocab_offset + arg.token,
+            score: f64::from(arg.logit),
+            rescored: arg.rescored,
+        };
+    }
+
+    let hit = sparse_shard_from_max(
+        head,
+        x,
+        sc,
+        cfg,
+        arg.logit,
+        Some((arg.token, arg.logit)),
+        draft_hint,
+    );
+    DrawHit {
+        token: if hit.has_candidate {
+            hit.global_token
+        } else {
+            cfg.vocab_offset + arg.token
+        },
+        score: hit.score,
+        rescored: arg.rescored + hit.rescored,
+    }
+}
+
+/// Sparse Gumbel-Max on one TP shard given global `max_z`.
+pub fn sparse_shard_from_max(
+    head: &PcaHead,
+    x: &[f32],
+    sc: &ScreenRow,
+    cfg: SparseSample,
+    max_z: f32,
+    pre_seed: Option<(u32, f32)>,
+    draft_hint: Option<u32>,
+) -> ShardHit {
+    let floor = engine_floor(max_z, cfg.temp, cfg.min_p);
+    let scale = engine_fixed_scale(cfg.resolved_total_vocab(head.vocab));
+
+    // Prune rows whose certified upper bound falls below floor.
+    let mut eligible = Vec::new();
     for i in 0..head.vocab {
-        let g = gumbel::noise(cfg.seed, cfg.pos, i as u32);
+        let uz = sc.upper(i);
+        if !uz.is_finite() || uz >= f64::from(floor) {
+            eligible.push(i as u32);
+        }
+    }
+
+    if eligible.is_empty() {
+        return ShardHit {
+            global_token: cfg.vocab_offset,
+            score: f64::NEG_INFINITY,
+            has_candidate: false,
+            rescored: 0,
+        };
+    }
+
+    // Compute Philox Gumbel noise once per eligible global ID.
+    let mut noises = Vec::with_capacity(eligible.len());
+    let mut approx_best = eligible[0];
+    let mut approx_score = f64::NEG_INFINITY;
+    for &local_id in &eligible {
+        let gid = cfg.vocab_offset + local_id;
+        let g = gumbel::noise(cfg.seed, cfg.pos, gid);
         noises.push(g);
-        let s = f64::from(sc.approx[i]) + f64::from(cfg.temp) * g;
-        if s > approx_val {
-            approx_val = s;
-            approx_best = i as u32;
-        }
-    }
-
-    // Seed with draft token first when provided, plus approximate top-1.
-    let mut best_id = approx_best;
-    let mut best_score = f64::NEG_INFINITY;
-    let mut rescored = 0usize;
-    let mut seeded_draft = None;
-
-    if let Some(d) = draft_hint.filter(|&d| (d as usize) < head.vocab) {
-        let z = head.exact_logit(d, x);
-        rescored += 1;
-        best_id = d;
-        best_score = f64::from(z) + f64::from(cfg.temp) * noises[d as usize];
-        seeded_draft = Some(d);
-    }
-
-    if seeded_draft != Some(approx_best) {
-        let z = head.exact_logit(approx_best, x);
-        rescored += 1;
-        let s = f64::from(z) + f64::from(cfg.temp) * noises[approx_best as usize];
-        if s > best_score || (s == best_score && approx_best < best_id) {
-            best_score = s;
-            best_id = approx_best;
-        }
-    }
-
-    for (i, &noise_val) in noises.iter().enumerate() {
-        let id = i as u32;
-        if id == approx_best || seeded_draft == Some(id) {
-            continue;
-        }
-        let upper_s =
-            f64::from(sc.approx[i]) + f64::from(sc.bound[i]) + f64::from(cfg.temp) * noise_val;
-        if upper_s >= best_score {
-            let z = head.exact_logit(id, x);
-            rescored += 1;
-            let s = f64::from(z) + f64::from(cfg.temp) * noise_val;
-            if s > best_score || (s == best_score && id < best_id) {
-                best_score = s;
-                best_id = id;
+        let a = sc.approx[local_id as usize];
+        if a.is_finite() {
+            let w_est = engine_weight((a as f32).min(max_z), max_z, cfg.temp);
+            let q_est = engine_fixed(w_est, scale);
+            if q_est > 0 {
+                let s = (q_est as f64).ln() + g;
+                if s > approx_score {
+                    approx_score = s;
+                    approx_best = local_id;
+                }
             }
         }
     }
 
-    DrawHit {
-        token: best_id,
+    let mut best_gid = cfg.vocab_offset + eligible[0];
+    let mut best_score = f64::NEG_INFINITY;
+    let mut found = false;
+    let mut rescored = 0usize;
+    let mut seen_a = None;
+    let mut seen_b = None;
+    let mut seen_c = None;
+
+    let update_best = |local_id: u32,
+                       z: f32,
+                       g: f64,
+                       best_gid: &mut u32,
+                       best_score: &mut f64,
+                       found: &mut bool| {
+        if !z.is_finite() || z < floor {
+            return;
+        }
+        let q = engine_fixed(engine_weight(z, max_z, cfg.temp), scale);
+        if q == 0 {
+            return;
+        }
+        let gid = cfg.vocab_offset + local_id;
+        let s = (q as f64).ln() + g;
+        if !*found || s > *best_score || (s == *best_score && gid < *best_gid) {
+            *best_score = s;
+            *best_gid = gid;
+            *found = true;
+        }
+    };
+
+    if let Some((pid, pz)) = pre_seed
+        && let Ok(pos_idx) = eligible.binary_search(&pid)
+    {
+        update_best(
+            pid,
+            pz,
+            noises[pos_idx],
+            &mut best_gid,
+            &mut best_score,
+            &mut found,
+        );
+        seen_a = Some(pid);
+    }
+
+    if let Some(d_global) = draft_hint
+        && d_global >= cfg.vocab_offset
+    {
+        let d_local = d_global - cfg.vocab_offset;
+        if seen_a != Some(d_local)
+            && let Ok(pos_idx) = eligible.binary_search(&d_local)
+        {
+            let z = head.exact_logit(d_local, x);
+            rescored += 1;
+            update_best(
+                d_local,
+                z,
+                noises[pos_idx],
+                &mut best_gid,
+                &mut best_score,
+                &mut found,
+            );
+            seen_b = Some(d_local);
+        }
+    }
+
+    if seen_a != Some(approx_best)
+        && seen_b != Some(approx_best)
+        && let Ok(pos_idx) = eligible.binary_search(&approx_best)
+    {
+        let z = head.exact_logit(approx_best, x);
+        rescored += 1;
+        update_best(
+            approx_best,
+            z,
+            noises[pos_idx],
+            &mut best_gid,
+            &mut best_score,
+            &mut found,
+        );
+        seen_c = Some(approx_best);
+    }
+
+    for (idx, &local_id) in eligible.iter().enumerate() {
+        if seen_a == Some(local_id) || seen_b == Some(local_id) || seen_c == Some(local_id) {
+            continue;
+        }
+        let uz = sc.upper(local_id as usize);
+        let need_rescore = if !uz.is_finite() {
+            true
+        } else {
+            let w_up = engine_weight_upper(uz, max_z, cfg.temp);
+            let q_up = engine_fixed(w_up, scale);
+            if q_up == 0 {
+                false
+            } else {
+                let log_q_up = (q_up as f64).ln().next_up();
+                let upper_s = add_up(log_q_up, noises[idx]);
+                !found || !upper_s.is_finite() || upper_s >= best_score
+            }
+        };
+        if need_rescore {
+            let z = head.exact_logit(local_id, x);
+            rescored += 1;
+            update_best(
+                local_id,
+                z,
+                noises[idx],
+                &mut best_gid,
+                &mut best_score,
+                &mut found,
+            );
+        }
+    }
+
+    ShardHit {
+        global_token: best_gid,
         score: best_score,
+        has_candidate: found,
         rescored,
     }
 }
@@ -287,6 +490,7 @@ pub(crate) fn verify_draft_block(
                 accepted: pos_off,
                 bonus: hit.token,
                 rescored: total_rescored,
+                visited_slots: (pos_off + 1) * head.vocab,
                 total_slots: hidden_rows.len() * head.vocab,
             };
         }
@@ -294,20 +498,24 @@ pub(crate) fn verify_draft_block(
     unreachable!("loop always terminates at drafts.len()")
 }
 
-/// Summary metrics from randomized coupled Gumbel-Max verification.
+/// Summary metrics from randomized coupled Gumbel-Max verification against engine `Sampler`.
 #[derive(Clone, Copy, Debug)]
 pub struct GumbelAudit {
     pub trials: usize,
     pub mismatches: usize,
+    pub greedy_t0_pct: f64,
     pub pure_t_pct: f64,
     pub min_p_pct: f64,
     pub top_k_pct: f64,
     pub combo_pct: f64,
     pub block_mismatches: usize,
-    pub block_rescore_pct: f64,
+    /// Rescore rate over visited rows only.
+    pub block_visited_rescore_pct: f64,
+    /// Rescore rate over all `M` block slots.
+    pub block_total_rescore_pct: f64,
 }
 
-/// Runs `trials` randomized trials proving bit-identical Gumbel-Max draws.
+/// Runs `trials` randomized trials proving bit-identical parity with engine `Sampler`.
 pub fn audit_gumbel_verify(
     seed: u64,
     vocab: usize,
@@ -320,66 +528,42 @@ pub fn audit_gumbel_verify(
     let (head, true_u) = synth_head(&mut rng, vocab, hidden, pca_dim, group_size, 0.0);
 
     let mut mismatches = 0usize;
-    let mut pure_sum = 0usize;
-    let mut minp_sum = 0usize;
-    let mut topk_sum = 0usize;
-    let mut combo_sum = 0usize;
-    let mut counts = [0usize; 4];
+    let mut sums = [0usize; 5];
+    let mut counts = [0usize; 5];
 
     for t in 0..trials {
         let x = sample_aniso(&mut rng, &true_u, hidden, 3.6, 2.0, 0.04);
 
-        let temp = match t % 3 {
-            0 => 0.6f32,
-            1 => 0.8f32,
-            _ => 1.0f32,
+        let mode = t % 5;
+        let (temp, min_p, top_k) = match mode {
+            0 => (0.0f32, 0.0f32, 0usize),
+            1 => (0.6f32, 0.0f32, 0usize),
+            2 => (0.8f32, 0.05f32, 0usize),
+            3 => (1.0f32, 0.0f32, 16usize),
+            _ => (0.8f32, 0.05f32, 32usize),
         };
-        let mode = t % 4;
-        let (min_p, top_k) = match mode {
-            0 => (0.0, 0),
-            1 => (0.05, 0),
-            2 => (0.0, 16),
-            _ => (0.05, 32),
-        };
-        let cfg = SparseSample {
-            temp,
-            min_p,
-            top_k,
-            seed: rng.next_u64(),
-            pos: t as u64,
-        };
+        let cfg = SparseSample::single(temp, min_p, top_k, rng.next_u64(), t as u64);
 
         let got = sparse_gumbel(&head, &x, cfg, None);
-        let want = brute_gumbel(&head, &x, cfg);
-        if got.token != want.token || got.score.to_bits() != want.score.to_bits() {
+        let want = engine_oracle_gumbel(&head, &x, cfg);
+        if got.token != want {
             mismatches += 1;
         }
         counts[mode] += 1;
-        match mode {
-            0 => pure_sum += got.rescored,
-            1 => minp_sum += got.rescored,
-            2 => topk_sum += got.rescored,
-            _ => combo_sum += got.rescored,
-        }
+        sums[mode] += got.rescored;
     }
 
-    // Speculative draft-block verification check (64 blocks of M=8).
+    // Verify 64 speculative `M=8` draft blocks against engine oracle.
     let mut block_mismatches = 0usize;
     let mut block_rescored = 0usize;
-    let mut block_slots = 0usize;
+    let mut block_visited_slots = 0usize;
+    let mut block_total_slots = 0usize;
     for b in 0..64 {
         let mut hidden_rows = Vec::with_capacity(8);
         for _ in 0..8 {
             hidden_rows.push(sample_aniso(&mut rng, &true_u, hidden, 3.6, 2.0, 0.04));
         }
-        let base_cfg = SparseSample {
-            temp: 0.7,
-            min_p: 0.05,
-            top_k: 0,
-            seed: rng.next_u64(),
-            pos: (b * 8) as u64,
-        };
-        // Construct drafts matching first ~2-3 positions then diverging.
+        let base_cfg = SparseSample::single(0.7, 0.05, 0, rng.next_u64(), (b * 8) as u64);
         let match_len = b % 5;
         let mut drafts = Vec::with_capacity(7);
         for (j, h_row) in hidden_rows.iter().enumerate().take(7) {
@@ -387,7 +571,7 @@ pub fn audit_gumbel_verify(
                 pos: base_cfg.pos + j as u64,
                 ..base_cfg
             };
-            let exact = brute_gumbel(&head, h_row, row_cfg).token;
+            let exact = engine_oracle_gumbel(&head, h_row, row_cfg);
             if j < match_len {
                 drafts.push(exact);
             } else {
@@ -396,9 +580,9 @@ pub fn audit_gumbel_verify(
         }
         let got = verify_draft_block(&head, &hidden_rows, &drafts, base_cfg);
         block_rescored += got.rescored;
-        block_slots += got.total_slots;
+        block_visited_slots += got.visited_slots;
+        block_total_slots += got.total_slots;
 
-        // Brute-force sequential verification reference.
         let mut want_acc = 7usize;
         let mut want_bonus = 0u32;
         for j in 0..8 {
@@ -406,7 +590,7 @@ pub fn audit_gumbel_verify(
                 pos: base_cfg.pos + j as u64,
                 ..base_cfg
             };
-            let exact = brute_gumbel(&head, &hidden_rows[j], row_cfg).token;
+            let exact = engine_oracle_gumbel(&head, &hidden_rows[j], row_cfg);
             if j == 7 || exact != drafts[j] {
                 want_acc = j;
                 want_bonus = exact;
@@ -429,11 +613,13 @@ pub fn audit_gumbel_verify(
     GumbelAudit {
         trials,
         mismatches,
-        pure_t_pct: pct(pure_sum, counts[0]),
-        min_p_pct: pct(minp_sum, counts[1]),
-        top_k_pct: pct(topk_sum, counts[2]),
-        combo_pct: pct(combo_sum, counts[3]),
+        greedy_t0_pct: pct(sums[0], counts[0]),
+        pure_t_pct: pct(sums[1], counts[1]),
+        min_p_pct: pct(sums[2], counts[2]),
+        top_k_pct: pct(sums[3], counts[3]),
+        combo_pct: pct(sums[4], counts[4]),
         block_mismatches,
-        block_rescore_pct: 100.0 * (block_rescored as f64) / (block_slots as f64),
+        block_visited_rescore_pct: 100.0 * (block_rescored as f64) / (block_visited_slots as f64),
+        block_total_rescore_pct: 100.0 * (block_rescored as f64) / (block_total_slots as f64),
     }
 }

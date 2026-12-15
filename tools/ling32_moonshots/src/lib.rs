@@ -3,6 +3,7 @@
 pub mod gumbel_verify;
 pub mod math;
 pub mod moe_tail_prune;
+pub mod pca_audit;
 pub mod pca_head;
 pub mod split_trunk;
 pub mod supergraph;

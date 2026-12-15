@@ -1,11 +1,14 @@
-//! Exact causal split-trunk L0..47 draft and L48..71 batched flush.
+//! Causal split-trunk L0..47 draft and single-pass L48..71 flush.
 
 use crate::math::{Rng, dot_f32};
 use crate::trunk_state::{
-    KdaState, Mat, MlaState, TrunkConfig, TrunkState, apply_rope, conv_batch, conv_step,
-    diff_states, l2_head_norm, rms_norm, sigmoid, silu,
+    KdaState, Mat, MlaState, TrunkConfig, TrunkState, acc_abs_diff, apply_rope, conv_batch_probe,
+    conv_commit, conv_step, diff_states, l2_head_norm, rms_norm, sigmoid, silu,
 };
 use tessera_models_moe::bailing::Mixing;
+
+/// Margin threshold triggering sequential F32 top-trunk fallback.
+const DEFAULT_NEAR_TIE_EPS: f32 = 1e-4;
 
 struct KdaWeights {
     norm: Vec<f32>,
@@ -52,7 +55,23 @@ struct LayerWeights {
     ffn: FfnWeights,
 }
 
-/// 72-layer hybrid Ling-style model for state-invariance proof.
+/// Cached per-layer probe delta for prefix commit.
+enum LayerDelta {
+    Kda {
+        rqs: Vec<Vec<f32>>,
+        rks: Vec<Vec<f32>>,
+        rvs: Vec<Vec<f32>>,
+        ks: Vec<Vec<f32>>,
+        head_cum: Vec<Vec<Vec<f64>>>,
+        head_u: Vec<Vec<Vec<f64>>>,
+    },
+    Mla {
+        new_ckv: Vec<Vec<f32>>,
+        new_kpe: Vec<Vec<f32>>,
+    },
+}
+
+/// Compact 72-layer hybrid model for split-trunk audit.
 pub(crate) struct SplitTrunkModel {
     pub cfg: TrunkConfig,
     embed: Vec<Vec<f32>>,
@@ -184,24 +203,23 @@ impl SplitTrunkModel {
         mid
     }
 
-    /// Batched layer pass using Chunked WY KDA or Batched MLA.
-    fn batch_layer(
+    /// Read-only batched layer probe producing outputs and committable prefix deltas.
+    fn probe_layer(
         &self,
         l: usize,
         xs: &[Vec<f32>],
         positions: &[usize],
-        state: &mut TrunkState,
-        accept: usize,
-    ) -> Vec<Vec<f32>> {
+        state: &TrunkState,
+    ) -> (Vec<Vec<f32>>, LayerDelta) {
         let lw = &self.layers[l];
-        let attns = match &lw.mixer {
+        let (attns, delta) = match &lw.mixer {
             MixerWeights::Kda(kw) => {
-                let st = state.kda[l].as_mut().expect("kda state");
-                self.kda_batch_wy(kw, xs, st, accept)
+                let st = state.kda[l].as_ref().expect("kda state");
+                self.kda_batch_wy_probe(kw, xs, st)
             }
             MixerWeights::Mla(mw) => {
-                let st = state.mla[l].as_mut().expect("mla state");
-                self.mla_batch(mw, xs, positions, st, accept)
+                let st = state.mla[l].as_ref().expect("mla state");
+                self.mla_batch_probe(mw, xs, positions, st)
             }
         };
         let mut outs = Vec::with_capacity(xs.len());
@@ -216,7 +234,61 @@ impl SplitTrunkModel {
             }
             outs.push(mid);
         }
-        outs
+        (outs, delta)
+    }
+
+    /// Commits `accept` rows of cached deltas into layer `l`.
+    fn commit_layer_delta(
+        &self,
+        l: usize,
+        delta: &LayerDelta,
+        state: &mut TrunkState,
+        accept: usize,
+    ) {
+        if accept == 0 {
+            return;
+        }
+        match delta {
+            LayerDelta::Kda {
+                rqs,
+                rks,
+                rvs,
+                ks,
+                head_cum,
+                head_u,
+            } => {
+                let st = state.kda[l].as_mut().expect("kda state");
+                conv_commit(rqs, &mut st.conv[0], self.cfg.conv_window, accept);
+                conv_commit(rks, &mut st.conv[1], self.cfg.conv_window, accept);
+                conv_commit(rvs, &mut st.conv[2], self.cfg.conv_window, accept);
+                let dim = self.cfg.head_dim;
+                let a = accept - 1;
+                for hd in 0..self.cfg.heads {
+                    let base = hd * dim;
+                    let cum = &head_cum[hd];
+                    let u_mat = &head_u[hd];
+                    let s_dst = &mut st.s[hd];
+                    for i in 0..dim {
+                        let gam0 = cum[a][i].exp();
+                        for j in 0..dim {
+                            let mut val = gam0 * f64::from(s_dst[i * dim + j]);
+                            for r in 0..=a {
+                                let gam = (cum[a][i] - cum[r][i]).exp();
+                                val += gam * f64::from(ks[r][base + i]) * u_mat[r][j];
+                            }
+                            s_dst[i * dim + j] = val as f32;
+                        }
+                    }
+                }
+            }
+            LayerDelta::Mla { new_ckv, new_kpe } => {
+                let st = state.mla[l].as_mut().expect("mla state");
+                for i in 0..accept {
+                    st.c_kv.push(new_ckv[i].clone());
+                    st.k_pe.push(new_kpe[i].clone());
+                }
+            }
+        }
     }
 
     fn kda_step(&self, kw: &KdaWeights, x: &[f32], st: &mut KdaState) -> Vec<f32> {
@@ -291,14 +363,13 @@ impl SplitTrunkModel {
         kw.wo.mul_vec(&o_all)
     }
 
-    /// Exact Chunked Vector-Decay WY KDA (LS-09 Theorem C1).
-    fn kda_batch_wy(
+    /// Read-only Chunked WY KDA probe returning outputs and deltas.
+    fn kda_batch_wy_probe(
         &self,
         kw: &KdaWeights,
         xs: &[Vec<f32>],
-        st: &mut KdaState,
-        accept: usize,
-    ) -> Vec<Vec<f32>> {
+        st: &KdaState,
+    ) -> (Vec<Vec<f32>>, LayerDelta) {
         let m = xs.len();
         let heads = self.cfg.heads;
         let dim = self.cfg.head_dim;
@@ -321,40 +392,23 @@ impl SplitTrunkModel {
             zs.push(kw.wg.mul_vec(&h_in));
         }
 
-        let mut qs = conv_batch(
-            &rqs,
-            &kw.conv_q,
-            &mut st.conv[0],
-            self.cfg.conv_window,
-            accept,
-        );
-        let mut ks = conv_batch(
-            &rks,
-            &kw.conv_k,
-            &mut st.conv[1],
-            self.cfg.conv_window,
-            accept,
-        );
-        let vs = conv_batch(
-            &rvs,
-            &kw.conv_v,
-            &mut st.conv[2],
-            self.cfg.conv_window,
-            accept,
-        );
+        let mut qs = conv_batch_probe(&rqs, &kw.conv_q, &st.conv[0], self.cfg.conv_window);
+        let mut ks = conv_batch_probe(&rks, &kw.conv_k, &st.conv[1], self.cfg.conv_window);
+        let vs = conv_batch_probe(&rvs, &kw.conv_v, &st.conv[2], self.cfg.conv_window);
         for t in 0..m {
             l2_head_norm(&mut qs[t], heads, dim, 1.0);
             l2_head_norm(&mut ks[t], heads, dim, d_f.sqrt().recip());
         }
 
         let mut o_rows = vec![vec![0.0f32; heads * dim]; m];
+        let mut head_cum = Vec::with_capacity(heads);
+        let mut head_u = Vec::with_capacity(heads);
 
         for (hd, &a_val) in kw.a_log.iter().enumerate() {
             let a_exp = a_val.exp();
             let base = hd * dim;
             let s0 = &st.s[hd];
 
-            // Non-positive cumulative log-decays guarantee `exp(C_t - C_j) <= 1`.
             let mut cum = vec![vec![0.0f64; dim]; m];
             for t in 0..m {
                 for i in 0..dim {
@@ -366,7 +420,6 @@ impl SplitTrunkModel {
                 }
             }
 
-            // Solve unit lower-triangular `(I + L) U = RHS`.
             let mut u_mat = vec![vec![0.0f64; dim]; m];
             for t in 0..m {
                 let beta = f64::from(sigmoid(betas[t][hd]));
@@ -394,7 +447,6 @@ impl SplitTrunkModel {
                 u_mat[t] = rhs;
             }
 
-            // Compute outputs `O = (Q_tilde S_0 + M U) / d`.
             for t in 0..m {
                 let mut out_t = vec![0.0f64; dim];
                 for j in 0..dim {
@@ -420,25 +472,20 @@ impl SplitTrunkModel {
                 }
             }
 
-            // Commit exact rank-`accept` state update `S_a`.
-            if accept > 0 {
-                let a = accept - 1;
-                let s_dst = &mut st.s[hd];
-                for i in 0..dim {
-                    let gam0 = cum[a][i].exp();
-                    for j in 0..dim {
-                        let mut val = gam0 * f64::from(s_dst[i * dim + j]);
-                        for r in 0..=a {
-                            let gam = (cum[a][i] - cum[r][i]).exp();
-                            val += gam * f64::from(ks[r][base + i]) * u_mat[r][j];
-                        }
-                        s_dst[i * dim + j] = val as f32;
-                    }
-                }
-            }
+            head_cum.push(cum);
+            head_u.push(u_mat);
         }
 
-        o_rows.iter().map(|o| kw.wo.mul_vec(o)).collect()
+        let outs = o_rows.iter().map(|o| kw.wo.mul_vec(o)).collect();
+        let delta = LayerDelta::Kda {
+            rqs,
+            rks,
+            rvs,
+            ks,
+            head_cum,
+            head_u,
+        };
+        (outs, delta)
     }
 
     fn mla_step(&self, mw: &MlaWeights, x: &[f32], pos: usize, st: &mut MlaState) -> Vec<f32> {
@@ -464,29 +511,34 @@ impl SplitTrunkModel {
         )
     }
 
-    /// Batched causal Gated MLA committing `accept` KV rows.
-    fn mla_batch(
+    /// Read-only batched MLA probe returning outputs and KV deltas.
+    fn mla_batch_probe(
         &self,
         mw: &MlaWeights,
         xs: &[Vec<f32>],
         positions: &[usize],
-        st: &mut MlaState,
-        accept: usize,
-    ) -> Vec<Vec<f32>> {
+        st: &MlaState,
+    ) -> (Vec<Vec<f32>>, LayerDelta) {
         let base_len = st.c_kv.len();
         let mut all_ckv = st.c_kv.clone();
         let mut all_kpe = st.k_pe.clone();
         let mut q_nopes = Vec::with_capacity(xs.len());
         let mut q_ropes = Vec::with_capacity(xs.len());
         let mut gates_all = Vec::with_capacity(xs.len());
+        let mut new_ckv = Vec::with_capacity(xs.len());
+        let mut new_kpe = Vec::with_capacity(xs.len());
 
         for (i, x) in xs.iter().enumerate() {
             let h_in = rms_norm(x, &mw.norm, self.cfg.eps);
             q_nopes.push(mw.wq_nope.mul_vec(&h_in));
             q_ropes.push(mw.wq_rope.mul_vec(&h_in));
             gates_all.push(mw.wgate.mul_vec(&h_in));
-            all_ckv.push(mw.wkv_a.mul_vec(&h_in));
-            all_kpe.push(apply_rope(&mw.wkr.mul_vec(&h_in), positions[i]));
+            let ckv = mw.wkv_a.mul_vec(&h_in);
+            let kpe = apply_rope(&mw.wkr.mul_vec(&h_in), positions[i]);
+            all_ckv.push(ckv.clone());
+            all_kpe.push(kpe.clone());
+            new_ckv.push(ckv);
+            new_kpe.push(kpe);
         }
 
         let mut outs = Vec::with_capacity(xs.len());
@@ -504,11 +556,7 @@ impl SplitTrunkModel {
             ));
         }
 
-        for i in 0..accept {
-            st.c_kv.push(all_ckv[base_len + i].clone());
-            st.k_pe.push(all_kpe[base_len + i].clone());
-        }
-        outs
+        (outs, LayerDelta::Mla { new_ckv, new_kpe })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -594,7 +642,7 @@ impl SplitTrunkModel {
             h = self.step_layer(l, &h, pos, state);
         }
         let logits = self.final_logits(&h);
-        (argmax_f32(&logits), logits)
+        (argmax_f32(&logits).0, logits)
     }
 
     pub(crate) fn bottom_step(&self, tok: u32, pos: usize, state: &mut TrunkState) -> Vec<f32> {
@@ -605,77 +653,145 @@ impl SplitTrunkModel {
         h
     }
 
-    /// Deferred batched Top-Trunk flush over buffered `h_48` rows.
-    pub(crate) fn flush_top(
+    /// Sequential F32 top trunk `L48..L71` for near-tie fallback.
+    pub(crate) fn seq_top_step(&self, h48: &[f32], pos: usize, state: &mut TrunkState) -> Vec<f32> {
+        let mut h = h48.to_vec();
+        for l in self.cfg.split_layer..self.cfg.layers {
+            h = self.step_layer(l, &h, pos, state);
+        }
+        self.final_logits(&h)
+    }
+
+    /// Single-pass batched top-trunk probe returning logits and committable per-layer deltas.
+    fn probe_top(
         &self,
         h48_rows: &[Vec<f32>],
         positions: &[usize],
-        state: &mut TrunkState,
-        accept: usize,
-    ) -> Vec<Vec<f32>> {
+        state: &TrunkState,
+    ) -> (Vec<Vec<f32>>, Vec<LayerDelta>) {
         let mut cur = h48_rows.to_vec();
+        let mut deltas = Vec::with_capacity(self.cfg.layers - self.cfg.split_layer);
         for l in self.cfg.split_layer..self.cfg.layers {
-            cur = self.batch_layer(l, &cur, positions, state, accept);
+            let (next, delta) = self.probe_layer(l, &cur, positions, state);
+            cur = next;
+            deltas.push(delta);
         }
-        cur.iter().map(|h| self.final_logits(h)).collect()
+        let logits = cur.iter().map(|h| self.final_logits(h)).collect();
+        (logits, deltas)
+    }
+
+    /// Commits `accept` cached deltas without a second forward pass.
+    fn commit_top(&self, state: &mut TrunkState, deltas: &[LayerDelta], accept: usize) {
+        for (off, delta) in deltas.iter().enumerate() {
+            self.commit_layer_delta(self.cfg.split_layer + off, delta, state, accept);
+        }
     }
 }
 
-fn argmax_f32(logits: &[f32]) -> u32 {
-    let mut best_id = 0u32;
-    let mut best = f32::NEG_INFINITY;
+/// Returns `(argmax_id, top1_minus_top2_margin)` over finite logits.
+fn argmax_f32(logits: &[f32]) -> (u32, f32) {
+    let mut best1_id = 0u32;
+    let mut best1 = f32::NEG_INFINITY;
+    let mut best2 = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
-        if v > best || (v == best && (i as u32) < best_id) {
-            best = v;
-            best_id = i as u32;
+        if !v.is_finite() {
+            return (0, f32::NAN);
+        }
+        let id = i as u32;
+        if v > best1 || (v == best1 && id < best1_id) {
+            best2 = best1;
+            best1 = v;
+            best1_id = id;
+        } else if v > best2 {
+            best2 = v;
         }
     }
-    best_id
+    (best1_id, best1 - best2)
 }
 
-/// Metrics proving state and token invariance vs sequential 72L decode.
+/// Metrics from causal split-trunk audit against sequential 72-layer F32 decode.
 #[derive(Clone, Copy, Debug)]
 pub struct SplitTrunkAudit {
     pub schedule_matches_bailing: bool,
     pub total_tokens: usize,
+    /// Actual top-trunk batched forward passes executed.
     pub top_flushes: usize,
     pub rollbacks: usize,
+    pub near_tie_fallbacks: usize,
     pub token_mismatches: usize,
     pub max_kda_state_diff: f32,
     pub max_conv_hist_diff: f32,
     pub max_mla_kv_diff: f32,
+    /// Max logit diff across all emitted positions.
     pub max_logit_diff: f32,
 }
 
-/// Runs split-trunk deferred flush against sequential 72-layer reference decode.
+/// Runs single-pass split-trunk flush against sequential 72-layer decode.
 pub fn audit_split_trunk(
     seed: u64,
     total_tokens: usize,
     flush_batch: usize,
     oracle_early_exit: bool,
 ) -> SplitTrunkAudit {
+    audit_split_eps(
+        seed,
+        total_tokens,
+        flush_batch,
+        oracle_early_exit,
+        DEFAULT_NEAR_TIE_EPS,
+    )
+}
+
+/// Runs split-trunk audit with configurable near-tie fallback `near_tie_eps`.
+pub fn audit_split_eps(
+    seed: u64,
+    total_tokens: usize,
+    flush_batch: usize,
+    oracle_early_exit: bool,
+    near_tie_eps: f32,
+) -> SplitTrunkAudit {
     let cfg = TrunkConfig::ling72_compact();
     let schedule_matches_bailing = cfg.matches_bailing();
+    if total_tokens == 0 {
+        return SplitTrunkAudit {
+            schedule_matches_bailing,
+            total_tokens: 0,
+            top_flushes: 0,
+            rollbacks: 0,
+            near_tie_fallbacks: 0,
+            token_mismatches: 0,
+            max_kda_state_diff: 0.0,
+            max_conv_hist_diff: 0.0,
+            max_mla_kv_diff: 0.0,
+            max_logit_diff: 0.0,
+        };
+    }
+    assert!(
+        flush_batch > 0,
+        "flush_batch must be >= 1 when total_tokens > 0"
+    );
+
     let model = SplitTrunkModel::random(cfg.clone(), seed);
 
     let mut seq_state = model.fresh_state();
     let mut seq_tokens = Vec::with_capacity(total_tokens);
-    let mut seq_last_logits = Vec::new();
+    let mut seq_all_logits = Vec::with_capacity(total_tokens);
     let mut cur_tok = 3u32;
     for pos in 0..total_tokens {
         let (next, logits) = model.seq_step(cur_tok, pos, &mut seq_state);
         seq_tokens.push(next);
-        seq_last_logits = logits;
+        seq_all_logits.push(logits);
         cur_tok = next;
     }
 
     let mut st_state = model.fresh_state();
     let mut emitted = Vec::with_capacity(total_tokens);
-    let mut st_last_logits = Vec::new();
+    let mut st_all_logits = Vec::with_capacity(total_tokens);
     let mut cur_input = 3u32;
     let mut pos = 0usize;
     let mut top_flushes = 0usize;
     let mut rollbacks = 0usize;
+    let mut near_tie_fallbacks = 0usize;
 
     while emitted.len() < total_tokens {
         let want_m = flush_batch.min(total_tokens - emitted.len());
@@ -688,12 +804,11 @@ pub fn audit_split_trunk(
         for step in 0..want_m {
             let p = pos + step;
             let h48 = model.bottom_step(inp, p, &mut st_state);
-            // Snapshot bottom trunk after processing position `p`.
             snaps.push(st_state.snap_bottom(cfg.split_layer));
             let drafted = if oracle_early_exit {
                 seq_tokens[p]
             } else {
-                argmax_f32(&model.exit_logits(&h48))
+                argmax_f32(&model.exit_logits(&h48)).0
             };
             h48_buf.push(h48);
             pos_buf.push(p);
@@ -701,65 +816,87 @@ pub fn audit_split_trunk(
             inp = drafted;
         }
 
-        // Probe Top Trunk in one batched pass before committing.
-        let mut probe_top = st_state.clone();
-        let batch_logits = model.flush_top(&h48_buf, &pos_buf, &mut probe_top, 0);
+        // Single-pass top-trunk batched probe (zero state mutation yet).
+        let (mut batch_logits, deltas) = model.probe_top(&h48_buf, &pos_buf, &st_state);
         top_flushes += 1;
 
-        // Verify prefix against exact L71 argmax.
+        // Fall back to sequential F32 on any near-tie margin.
+        let needs_seq_check = batch_logits.iter().any(|row| {
+            let (_, margin) = argmax_f32(row);
+            !margin.is_finite() || margin < near_tie_eps
+        });
+
         let mut accept_len = want_m;
         let mut corrected = None;
-        for step in 0..want_m {
-            let target_tok = argmax_f32(&batch_logits[step]);
-            if step + 1 < want_m && target_tok != draft_next[step] {
-                // Mismatch stops acceptance after valid position `step`.
-                accept_len = step + 1;
-                corrected = Some(target_tok);
-                break;
+        if needs_seq_check {
+            near_tie_fallbacks += 1;
+            let mut seq_top = st_state.clone();
+            for step in 0..want_m {
+                let row = model.seq_top_step(&h48_buf[step], pos_buf[step], &mut seq_top);
+                batch_logits[step] = row;
+                let (target_tok, _) = argmax_f32(&batch_logits[step]);
+                if step + 1 < want_m && target_tok != draft_next[step] {
+                    accept_len = step + 1;
+                    corrected = Some(target_tok);
+                    break;
+                }
+                if step + 1 == want_m {
+                    corrected = Some(target_tok);
+                }
             }
-            if step + 1 == want_m {
-                corrected = Some(target_tok);
+            // Copy exact sequential top-trunk state for `0..accept_len`.
+            st_state.kda[cfg.split_layer..].clone_from_slice(&seq_top.kda[cfg.split_layer..]);
+            st_state.mla[cfg.split_layer..].clone_from_slice(&seq_top.mla[cfg.split_layer..]);
+        } else {
+            for step in 0..want_m {
+                let (target_tok, _) = argmax_f32(&batch_logits[step]);
+                if step + 1 < want_m && target_tok != draft_next[step] {
+                    accept_len = step + 1;
+                    corrected = Some(target_tok);
+                    break;
+                }
+                if step + 1 == want_m {
+                    corrected = Some(target_tok);
+                }
             }
+            // Commit cached `0..accept_len` state deltas with ZERO second forward pass.
+            model.commit_top(&mut st_state, &deltas, accept_len);
         }
 
-        // Commit exact `accept_len` rows into Top Trunk.
-        let committed_logits = model.flush_top(&h48_buf, &pos_buf, &mut st_state, accept_len);
-
-        // Restore Bottom Trunk snapshot when a mismatch occurred.
         if accept_len < want_m {
             st_state.restore_bottom(&snaps[accept_len - 1]);
             rollbacks += 1;
         }
 
-        for row_logits in committed_logits.iter().take(accept_len) {
-            let tok = argmax_f32(row_logits);
+        for row_logits in batch_logits.iter().take(accept_len) {
+            let (tok, _) = argmax_f32(row_logits);
             emitted.push(tok);
-            if emitted.len() == total_tokens {
-                st_last_logits = row_logits.clone();
-            }
+            st_all_logits.push(row_logits.clone());
         }
         cur_input = corrected.expect("at least one output token");
         pos += accept_len;
     }
 
     let mut token_mismatches = 0usize;
-    for i in 0..total_tokens {
-        if emitted[i] != seq_tokens[i] {
+    let mut max_logit_diff = 0.0f32;
+    for t in 0..total_tokens {
+        if emitted[t] != seq_tokens[t] {
             token_mismatches += 1;
+        }
+        for v in 0..seq_all_logits[t].len() {
+            max_logit_diff =
+                acc_abs_diff(max_logit_diff, seq_all_logits[t][v], st_all_logits[t][v]);
         }
     }
     let (max_kda_state_diff, max_conv_hist_diff, max_mla_kv_diff) =
         diff_states(&seq_state, &st_state);
-    let mut max_logit_diff = 0.0f32;
-    for i in 0..seq_last_logits.len() {
-        max_logit_diff = max_logit_diff.max((seq_last_logits[i] - st_last_logits[i]).abs());
-    }
 
     SplitTrunkAudit {
         schedule_matches_bailing,
         total_tokens,
         top_flushes,
         rollbacks,
+        near_tie_fallbacks,
         token_mismatches,
         max_kda_state_diff,
         max_conv_hist_diff,
