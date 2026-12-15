@@ -156,12 +156,8 @@ fn lazy_commit_regressions() {
     let (q3, k3) = (det(48, 701, 0.1, 0.3), det(48, 702, 0.1, 0.3));
     let v3 = [vec![1.0f32; 8], vec![9.0f32; 8], vec![2.0f32; 8]].concat();
     let d3 = [vec![-0.2f32; 16], vec![-3.0f32; 16], vec![-0.4f32; 16]].concat();
-    let dk = KdaStep::new(
-        [&q3, &k3, &v3, &d3, &[0.5, 0.9, 0.4]],
-        [&[0, 0, 0], &[0, 0, 1], &[ROOT, 0, 1]],
-        d1,
-        1.0,
-    );
+    let t3d = [&[0, 0, 0][..], &[0, 0, 1], &[ROOT, 0, 1]];
+    let dk = KdaStep::new([&q3, &k3, &v3, &d3, &[0.5, 0.9, 0.4]], t3d, d1, 1.0);
     let (odk, mut pbd) = lazy_kda_step(&mut dkl, None, &[], Some(&dk), d1);
     let rdk = serial_kda_peek_commit(&mut dkr, &dk, &[0, 1, 2]);
     pbd.c[8..16].fill(f32::NAN);
@@ -182,7 +178,7 @@ fn lazy_commit_regressions() {
     let (q2, k2, v2, kz) = (&q3[..32], &k3[..32], &v3[..16], vec![0.0f32; 32]);
     let (z128, t2, r2) = (
         vec![0.0f32; 128],
-        [&[0, 0][..], &[1, 2][..], &[ROOT, 0][..]],
+        [&[0, 0][..], &[1, 2], &[ROOT, 0]],
         [0.5, 0.9],
     );
     for dv in [f32::NEG_INFINITY, -120.0, 0.0, 0.5] {
@@ -308,6 +304,13 @@ fn lazy_commit_regressions() {
     let st15 = KdaStep::new([&q15, &k15, &v15, &d15, &[1.0; 15]], t15, d_u, 1.0);
     let (ol15, or15, sl15, sr15) = peek_flush(&z128, &st15, &a15, d_u);
     assert!(ol15[..14] == [0.0; 14] && ol15 == or15 && ol15[14] == 0.173_273_09 && sl15 == sr15);
+    // Zero-key cumulative decay subnormal underflow replays sequentially.
+    let (mut s_zf, mut q_zf, mut d_zf) = (z128.clone(), vec![0.0; 256], vec![-62.0f32; 256]);
+    (s_zf[0], q_zf[128]) = (1e-18, 64.0);
+    d_zf[128..].fill(-0.625);
+    let st_zf = KdaStep::new([&q_zf, &ku, &vu, &d_zf, &[0.0, 0.0]], t2, d_u, 64.0);
+    let (o_zf, r_zf, sl_zf, sr_zf) = peek_flush(&s_zf, &st_zf, &[0, 1], d_u);
+    assert!(o_zf == [0.0, f32::from_bits(4096)] && o_zf == r_zf && sl_zf == sr_zf);
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &[f32::NAN; 16], &[0.5]],
         t1,
