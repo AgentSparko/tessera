@@ -221,9 +221,9 @@ pub struct Attention {
     pub o: Linear,
 }
 
-/// Routed experts stored as `E`, and a shared one.
+/// Routed experts `E` with shared expert over `D`.
 #[derive(Weights)]
-pub struct MoeOf<E: ExpertSet> {
+pub struct MoeOf<E: ExpertSet, D: Dense = Linear> {
     #[shape(Hidden, Experts)]
     pub router: Linear,
     /// Added to scores for the pick only.
@@ -231,7 +231,7 @@ pub struct MoeOf<E: ExpertSet> {
     pub router_bias: Vector,
     #[flatten]
     pub experts: E,
-    pub shared: Swiglu,
+    pub shared: Swiglu<D>,
 }
 
 pub type Moe = MoeOf<PlainExperts>;

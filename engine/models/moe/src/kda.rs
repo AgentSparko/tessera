@@ -1,6 +1,6 @@
 //! Kimi Delta Attention parts that several models share.
 
-use tessera_models_core::shared::{NormGate, cat, norm_gate};
+use tessera_models_core::shared::{Dense, NormGate, cat, norm_gate};
 use tessera_trace::{Act, DimExpr, DimName, Kept, Linear, Model, Taps, Tensor, Vector};
 
 /// The `f_b` projection with the vector-decay gate.
@@ -14,15 +14,15 @@ pub(crate) type Step<'a> = Option<([&'a Kept; 3], &'a Kept, [&'a Tensor; 2])>;
 pub(crate) type HeadDims = [DimName; 2];
 
 /// Queries, keys and values: short conv, SiLU, then L2 norm.
-pub(crate) fn qkv(
+pub(crate) fn qkv<D: Dense>(
     h: &Tensor,
-    proj: [&Linear; 3],
+    proj: [&D; 3],
     taps: [&Taps; 3],
     (lead, [heads, dim]): (&[DimExpr], HeadDims),
     width: f32,
     step: Step,
 ) -> [Tensor; 3] {
-    let raw = proj.map(|p| h.matmul(p));
+    let raw = proj.map(|p| p.apply(h));
     let mut idx = 0;
     let [q, k, v] = raw.map(|raw| {
         let filtered = match step {
@@ -73,15 +73,33 @@ pub(crate) fn decay(
     scaled
 }
 
+/// Vector decay directly from precomputed projection logits `x W_f`.
+pub(crate) fn decay_from_logits(
+    logits: Tensor,
+    dt_bias: &Vector,
+    a_log: &Vector,
+    lower: f32,
+    [heads, dim]: HeadDims,
+) -> Tensor {
+    let fb = logits.add_vector(dt_bias);
+    let a_exp = a_log
+        .stored()
+        .act(Act::Exp)
+        .reshape(vec![heads.into(), 1u64.into()])
+        .expand(1, dim)
+        .reshape(vec![heads * dim]);
+    fb.mul(&a_exp).act(Act::Sigmoid).scale(lower)
+}
+
 /// Delta rule, sigmoid-gated head norm, then output projection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn mix(
+pub(crate) fn mix<D: Dense>(
     m: &Model,
     qkv: [&Tensor; 3],
     gates: [&Tensor; 2],
     (lead, [heads, dim]): (&[DimExpr], HeadDims),
     (by, z): (&NormGate, &Tensor),
-    o: &Linear,
+    o: &D,
     width: f32,
     step: Step,
 ) -> Tensor {
@@ -89,7 +107,7 @@ pub(crate) fn mix(
         Some((_, state, ids)) => m.delta_rows(width.recip(), state, qkv, gates, ids),
         None => m.delta(width.recip(), qkv, gates),
     };
-    norm_gate(m, by, &out, z, cat(lead, [heads.into(), dim.into()]))
-        .reshape(cat(lead, [heads * dim]))
-        .matmul(o)
+    let flat = norm_gate(m, by, &out, z, cat(lead, [heads.into(), dim.into()]))
+        .reshape(cat(lead, [heads * dim]));
+    o.apply(&flat)
 }
