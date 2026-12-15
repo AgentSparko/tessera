@@ -170,6 +170,29 @@ class TestLing32Asvd(unittest.TestCase):
         self.assertEqual(fac_huge.theoretical_tail_err, 0.0)
         self.assertLess(fac_huge.weighted_fro_rel, 1e-12)
 
+        # Astra R3 MINOR #4 counterexample: near-DBL_MAX relative error must stay 0.5.
+        w_max = torch.eye(4, dtype=torch.float64) * 1e308
+        fac_max = asvd_factorize(w_max, l_chol=None, d_diag=None, rank=3)
+        self.assertAlmostEqual(fac_max.weighted_fro_err, 1e308, delta=1e296)
+        self.assertAlmostEqual(fac_max.weighted_fro_rel, 0.5, places=12)
+
+        # Astra R3 MINOR waterfill rescaling invariance across extreme scales.
+        for scale in (1e-200, 1.0, 1e200):
+            s_a = torch.tensor([1.0, 1.0], dtype=torch.float64) * scale
+            s_b = torch.tensor([2.0, 2.0], dtype=torch.float64) * scale
+            got = waterfill_ranks([s_a, s_b], target_avg_rank=1, min_rank=0, max_rank=2, step=1)
+            self.assertEqual(got, [0, 2], f"scale={scale}: got {got}")
+        # Mixed-scale spectra must still distinguish 1e-200 vs 2e-200 after saturating 1.0.
+        mixed = [
+            torch.tensor([1.0, 0.0], dtype=torch.float64),
+            torch.tensor([1e-200, 1e-200], dtype=torch.float64),
+            torch.tensor([2e-200, 2e-200], dtype=torch.float64),
+        ]
+        self.assertEqual(
+            waterfill_ranks(mixed, target_avg_rank=1, min_rank=0, max_rank=2, step=1),
+            [1, 0, 2],
+        )
+
         # Narrowed float16 factor underflow to zero must report true relative error 1.0.
         w_f16 = torch.eye(16, dtype=torch.float16) * (2.0**-14)
         d_big = torch.full((16,), 1e11, dtype=torch.float64)
