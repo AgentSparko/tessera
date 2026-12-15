@@ -204,6 +204,22 @@ class TestLing32Asvd(unittest.TestCase):
         self.assertEqual(fac_w2.theoretical_tail_err, 0.0)
         self.assertTrue(torch.equal(fac_w2.singular_values, s_wide))
 
+        # Astra R6 MINOR: equivalent 3-tuple and 4-tuple caches must match at extreme scales.
+        eye3 = torch.eye(3, dtype=torch.float64)
+        s_hi = torch.full((3,), 1.5e308, dtype=torch.float64)
+        k_lo = 1e-308
+        s_lo = torch.full((3,), 1e-308, dtype=torch.float64)
+        k_hi = 1.5e308
+        w_eq = torch.diag(s_hi * k_lo)
+        ref_eq = asvd_factorize(
+            w_eq, l_chol=None, d_diag=None, rank=1, precomputed_svd=(eye3, s_hi * k_lo, eye3)
+        )
+        for cache in ((eye3, s_hi, eye3, k_lo), (eye3, s_lo, eye3, k_hi)):
+            got_eq = asvd_factorize(w_eq, l_chol=None, d_diag=None, rank=1, precomputed_svd=cache)
+            self.assertAlmostEqual(got_eq.theoretical_tail_err, ref_eq.theoretical_tail_err, places=12)
+            self.assertAlmostEqual(got_eq.weighted_fro_rel, ref_eq.weighted_fro_rel, places=12)
+            self.assertAlmostEqual(got_eq.weighted_fro_err, ref_eq.weighted_fro_err, places=12)
+
         # Astra R3, R4 & R5 MINOR: exact waterfill ordering across scales and near ties.
         self.assertEqual(
             waterfill_ranks(
