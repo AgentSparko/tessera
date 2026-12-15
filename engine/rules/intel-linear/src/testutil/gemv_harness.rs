@@ -10,11 +10,16 @@ use tessera_device::epilogue::{
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph};
-use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Pick, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_lower::form::{Load, named};
+use tessera_lower::{Compute, Device, Loaded, Pick, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, linear_then, with_bf16_x};
 
 use super::mm_harness::check_ze_limits;
+use super::picked::{
+    PICKED_EXPERTS, PICKED_OFF, PICKED_ON, PICKED_ROWS, PICKED_SHAPES, bf16_grid, picked_plan,
+    picked_reference, picked_slot, picked_tensors,
+};
 use super::{b70_platform, intel_gpu};
 
 fn gemv_step(
@@ -175,18 +180,9 @@ static inline OV ushort4 vload4(size_t o, const ushort *p) {
 static inline OV uint4 vload4(size_t o, const uint *p) {
     return (uint4)(p[o * 4], p[o * 4 + 1], p[o * 4 + 2], p[o * 4 + 3]);
 }
-static inline OV ushort8 vload8(size_t o, const ushort *p) {
-    size_t b = o * 8;
-    return (ushort8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]);
-}
-static inline OV float8 vload8(size_t o, const float *p) {
-    size_t b = o * 8;
-    return (float8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]);
-}
-static inline OV uchar8 vload8(size_t o, const uchar *p) {
-    size_t b = o * 8;
-    return (uchar8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]);
-}
+static inline OV ushort8 vload8(size_t o, const ushort *p) { size_t b = o * 8; return (ushort8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]); }
+static inline OV float8 vload8(size_t o, const float *p) { size_t b = o * 8; return (float8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]); }
+static inline OV uchar8 vload8(size_t o, const uchar *p) { size_t b = o * 8; return (uchar8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]); }
 static inline OV void vstore4(float4 v, size_t o, float *p) {
     p[o*4]=v.x; p[o*4+1]=v.y; p[o*4+2]=v.z; p[o*4+3]=v.w;
 }
@@ -204,22 +200,18 @@ const PARITY_DRIVER: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
-
 typedef uint32_t uint;
 typedef uint16_t ushort;
 typedef uint8_t uchar;
 typedef uint32_t uint8_v __attribute__((ext_vector_type(8)));
-
 #define MAX_T 256
 #define STACK_SZ 16384
-
 static ucontext_t g_sched, g_ctx[MAX_T];
 static char g_stacks[MAX_T][STACK_SZ];
 static int g_state[MAX_T], g_nt;
 static uint g_tid, g_gid0, g_gid1;
 static float g_sg[16][16];
 static void (*g_fn)(void);
-
 uint host_gid(uint d) { return d == 0u ? g_gid0 : g_gid1; }
 uint host_lid(void) { return g_tid; }
 uint host_sg(void) { return g_tid >> 4u; }
@@ -243,13 +235,11 @@ float host_expf(float x) { return expf(x); }
 float host_tanhf(float x) { return tanhf(x); }
 float host_erff(float x) { return erff(x); }
 float host_fmaf(float a, float b, float c) { return fmaf(a, b, c); }
-
 static void tramp(void) {
     g_fn();
     g_state[g_tid] = 3;
     swapcontext(&g_ctx[g_tid], &g_sched);
 }
-
 static void run_grid(uint g0, uint g1, int nt, void (*fn)(void)) {
     g_fn = fn; g_nt = nt;
     for (uint y = 0; y < g1; y++) {
@@ -288,7 +278,6 @@ extern void mx_sk_m1(const ushort*, const uchar*, const ushort*, const uchar*, u
 extern void mx_sk_c4(const ushort*, const uchar*, const ushort*, const uchar*, ushort*, uint, uint, uint, uint);
 extern void nar_elem(const uchar*, const ushort*, const uchar*, uchar*, uint, uint, uint, uint, float, float, uint);
 extern void nar_row4(const uchar*, const ushort*, const uchar*, uchar*, uint, uint, uint, uint, float, float, uint);
-
 static struct { const ushort *x; const uchar *w; ushort *y; uint m, n, k; int c4; } g_mx;
 static void call_mx(void) {
     static const ushort zb[1] = {0};
@@ -296,18 +285,15 @@ static void call_mx(void) {
     if (!g_mx.c4) mx_sk_m1(g_mx.x, g_mx.w, zb, zu, g_mx.y, g_mx.m, g_mx.n, g_mx.k, 0u);
     else mx_sk_c4(g_mx.x, g_mx.w, zb, zu, g_mx.y, g_mx.m, g_mx.n, g_mx.k, 0u);
 }
-
 static struct { const uchar *x, *other; const ushort *w; uchar *y; uint m, n, k, mode, flags; float pre, post; int row4; } g_nar;
 static void call_nar(void) {
     if (!g_nar.row4) nar_elem(g_nar.x, g_nar.w, g_nar.other, g_nar.y, g_nar.m, g_nar.n, g_nar.k, g_nar.mode, g_nar.pre, g_nar.post, g_nar.flags);
     else nar_row4(g_nar.x, g_nar.w, g_nar.other, g_nar.y, g_nar.m, g_nar.n, g_nar.k, g_nar.mode, g_nar.pre, g_nar.post, g_nar.flags);
 }
-
 static uint g_rng = 0x12345679u;
 static uint next_u(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng; }
 static ushort f2bf_h(float f) { uint u; memcpy(&u, &f, 4); return (ushort)((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u); }
 static float bf2f_h(ushort h) { uint u = (uint)h << 16u; float f; memcpy(&f, &u, 4); return f; }
-
 int main(void) {
     const uint n = 12u, k = 2048u, ng = k >> 5u;
     ushort *x = (ushort *)malloc(9u * k * sizeof(ushort));
@@ -604,7 +590,7 @@ pub fn parity() {
 }
 
 /// bf16 bits, round-to-nearest-even.
-fn f32_to_bf16_bits(v: f32) -> u16 {
+pub(crate) fn f32_to_bf16_bits(v: f32) -> u16 {
     let b = v.to_bits();
     ((b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1)) >> 16) as u16
 }
@@ -635,31 +621,13 @@ pub fn mxfp8_v2_gpu_parity() {
         .with_compute(Compute::Bf16);
     let (n, k, m_max) = (2048usize, 4096usize, 16usize);
     let ng = k / 32;
-    let mut packed = vec![0u8; n * ng * 33];
-    for c in 0..n {
-        for g in 0..ng {
-            let off = (c * ng + g) * 33;
-            packed[off] = 124 + ((c + g) % 5) as u8;
-            for j in 0..32 {
-                packed[off + 1 + j] = ((c * 31 + g * 17 + j * 13) & 0xfe) as u8;
-            }
-            if g == 0 {
-                packed[off + 1] = 0x01;
-                packed[off + 2] = 0x07;
-                packed[off + 3] = 0x81;
-                packed[off + 4] = 0x87;
-                packed[off + 5] = 0x7f;
-                packed[off + 6] = 0xff;
-            }
-        }
-    }
+    let packed = picked_weights(n, k);
     let mut noise = tessera_testkit::Noise(0x51a7_33c9_1024_u64);
     let x_vals: Vec<f32> = (0..m_max * k).map(|_| noise.draw() * 0.25).collect();
     let (x16, _) = bf16_tensor(vec![m_max, k], &x_vals);
     let (x1, x1_q) = bf16_tensor(vec![1, k], &x_vals[..k]);
     assert_eq!(x16.dtype(), DType::Bf16);
     assert_eq!(x1.dtype(), DType::Bf16);
-
     let g = with_bf16_x(linear(&[Dim::bounded(Rows, 16)], k as u64, n as u64));
     let plan1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
     let mut r1 = tessera_run::open(plan1, &settings).unwrap();
@@ -696,7 +664,6 @@ pub fn mxfp8_v2_gpu_parity() {
             "col {c}: got {got} want {want}"
         );
     }
-
     for m in [2usize, 4, 9, 16] {
         let (xm, _) = bf16_tensor(vec![m, k], &x_vals[..m * k]);
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
@@ -718,5 +685,299 @@ pub fn mxfp8_v2_gpu_parity() {
             diffs, 0,
             "m={m}: row 0 diverged from m=1 by {diffs} elements"
         );
+    }
+}
+
+/// Bytes the plan holds for `weight`, the tightest span.
+fn picked_span(plan: &Plan, weight: u32) -> usize {
+    plan.weights
+        .iter()
+        .filter(|l| l.weight == weight)
+        .map(Loaded::bytes)
+        .min()
+        .expect("a span")
+}
+
+/// The storage form the plan holds for `weight`.
+fn picked_form(plan: &Plan, weight: u32) -> &'static dyn Load {
+    plan.weights
+        .iter()
+        .find(|l| l.weight == weight)
+        .expect("a span")
+        .slot
+        .form
+}
+
+/// The tensor axes the plan holds for `weight`.
+fn picked_axes(plan: &Plan, weight: u32) -> Vec<usize> {
+    let mut want: Option<Vec<usize>> = None;
+    for l in plan.weights.iter().filter(|l| l.weight == weight) {
+        let (axes, dims) = l.slot.axes();
+        let here = axes[..dims].to_vec();
+        match &want {
+            None => want = Some(here),
+            Some(old) => assert_eq!(old, &here, "weight {weight} loads at two shapes"),
+        }
+    }
+    want.unwrap_or_else(|| panic!("weight {weight} needs a span"))
+}
+
+/// Bytes for `rows` packed rows of `wide` values.
+fn picked_len(rows: usize, wide: usize) -> usize {
+    rows * (wide / 32) * 33
+}
+
+/// Model codes for `rows` packed rows of `wide` values.
+fn picked_weights(rows: usize, wide: usize) -> Vec<u8> {
+    let ng = wide / 32;
+    let mut packed = vec![0u8; picked_len(rows, wide)];
+    for (c, row) in packed.chunks_exact_mut(ng * 33).enumerate() {
+        let (blocks, _) = row.as_chunks_mut::<33>();
+        for (g, blk) in blocks.iter_mut().enumerate() {
+            blk[0] = 124 + ((c + g) % 5) as u8;
+            for j in 0..32 {
+                blk[1 + j] = ((c * 31 + g * 17 + j * 13) & 0xfe) as u8;
+            }
+        }
+        row[1..7].copy_from_slice(&[0x01u8, 0x07, 0x81, 0x87, 0x7e, 0xfe]);
+    }
+    packed
+}
+
+/// Checks `bytes` fills every span the plan holds for `weight`.
+pub(crate) fn picked_fill(plan: &Plan, weight: u32, bytes: &[u8]) {
+    let axes = picked_axes(plan, weight);
+    let wide = *axes.last().expect("packed axes");
+    assert_eq!(wide % 32, 0, "block axis {wide} leaves a partial block");
+    for l in plan.weights.iter().filter(|l| l.weight == weight) {
+        assert!(
+            l.slot.form.fits_shape(&axes, bytes),
+            "weight {weight}: {} bytes miss {} over {axes:?}",
+            bytes.len(),
+            l.slot.form.name(),
+        );
+    }
+    assert_eq!(
+        bytes.len(),
+        picked_span(plan, weight),
+        "weight {weight} fills its span"
+    );
+}
+
+/// Packed bytes for `weight`, one row per output row.
+pub(crate) fn picked_packed(plan: &Plan, weight: u32) -> Vec<u8> {
+    let axes = picked_axes(plan, weight);
+    let wide = *axes.last().expect("packed axes");
+    let rows = axes[..axes.len() - 1].iter().product();
+    let bytes = picked_weights(rows, wide);
+    picked_fill(plan, weight, &bytes);
+    bytes
+}
+
+/// Bytes `data` fills for `weight`, checked against each span.
+pub(crate) fn picked_view(plan: &Plan, weight: u32, data: &tessera_interp::Tensor) -> usize {
+    let mut spans = 0;
+    for l in plan.weights.iter().filter(|l| l.weight == weight) {
+        spans += 1;
+        assert_eq!(
+            data.len(),
+            l.slot.len,
+            "weight {weight}: {} cells for {}",
+            data.len(),
+            l.slot.len,
+        );
+    }
+    assert!(spans > 0, "weight {weight} needs a span");
+    let cells = picked_form(plan, weight).bytes(data.len());
+    assert_eq!(
+        cells,
+        picked_span(plan, weight),
+        "weight {weight} fills its span"
+    );
+    cells
+}
+
+/// The router tensor at the plan's own axes.
+pub(crate) fn picked_router(plan: &Plan, weight: u32, noise: &mut Noise) -> tessera_interp::Tensor {
+    let axes = picked_axes(plan, weight);
+    let raw: Vec<f32> = (0..axes.iter().product())
+        .map(|_| noise.draw() * 0.25)
+        .collect();
+    let router = tessera_interp::Tensor::f32(axes, raw);
+    picked_view(plan, weight, &router);
+    router
+}
+
+/// `rows` activations, five pair rows sharing one vector.
+pub(crate) fn picked_feed(
+    plan: &Plan,
+    rows: usize,
+    k: usize,
+    noise: &mut Noise,
+) -> tessera_interp::Tensor {
+    let base: Vec<f32> = (0..4 * k).map(|_| noise.draw() * 0.25).collect();
+    let vals: Vec<f32> = (0..rows * k).map(|i| base[i / k / 5 * k + i % k]).collect();
+    assert_eq!(plan.inputs.len(), 1, "the picked entry feeds one tensor");
+    let want = plan.inputs[0].form.dtype();
+    let fed = match want {
+        DType::F32 => tessera_interp::Tensor::f32(vec![rows, k], vals),
+        DType::Bf16 => bf16_tensor(vec![rows, k], &vals).0,
+        form => panic!("fed form {form:?}"),
+    };
+    assert_eq!(fed.len(), rows * k, "fed cells");
+    assert_eq!(
+        fed.len(),
+        plan.inputs[0].len,
+        "fed cells for {}",
+        plan.inputs[0].len
+    );
+    assert_eq!(
+        fed.bytes().len(),
+        plan.inputs[0].bytes(),
+        "fed bytes fill the input span"
+    );
+    fed
+}
+
+/// The output cells of the picked entry.
+pub(crate) fn picked_cells(plan: &Plan) -> usize {
+    assert_eq!(plan.outputs.len(), 1, "the picked entry returns one tensor");
+    plan.outputs[0].slot.len
+}
+
+/// Prints `got` against `want`. Returns cells past tolerance.
+pub(crate) fn picked_close(tag: &str, got: &[f32], want: &[f32]) -> usize {
+    // Tolerance matches the dense MXFP8 device test.
+    assert_eq!(got.len(), want.len(), "{tag}: cells");
+    let (mut over, mut worst, mut at) = (0usize, 0f32, 0usize);
+    for (c, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let gap = (g - w).abs() / w.abs().max(1e-2);
+        if !g.is_finite() || gap > 0.02 {
+            over += 1;
+        }
+        // A NaN gap counts as the worst cell.
+        if gap.is_nan() || gap > worst {
+            (worst, at) = (gap, c);
+        }
+    }
+    eprintln!(
+        "{tag}: {} cells, {over} past tolerance, worst {worst:.3e} at col {at} \
+         (got {} want {}), first {:?} want {:?}",
+        got.len(),
+        got[at],
+        want[at],
+        &got[..4.min(got.len())],
+        &want[..4.min(want.len())],
+    );
+    over
+}
+
+/// Prints both outputs. Returns differing cells and the worst ratio.
+pub(crate) fn picked_gap(tag: &str, a: &[f32], b: &[f32]) -> (usize, f64) {
+    let mut bits = 0usize;
+    let (mut abs, mut rel) = (0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        if x.to_bits() != y.to_bits() {
+            bits += 1;
+        }
+        let d = f64::from((x - y).abs());
+        abs = abs.max(d);
+        rel = rel.max(d / f64::from(x.abs().max(y.abs()).max(1e-6)));
+    }
+    let bad = |v: &[f32]| v.iter().filter(|x| !x.is_finite()).count();
+    eprintln!(
+        "{tag}: {} elements, {bits} bit-differing, max abs {abs:.3e}, max rel {rel:.3e}, \
+         non-finite {}/{}, first {:?} vs {:?}",
+        a.len(),
+        bad(a),
+        bad(b),
+        &a[..4.min(a.len())],
+        &b[..4.min(b.len())],
+    );
+    (bits, rel)
+}
+
+/// Every buffer fills its span, and the reference is checked.
+pub fn picked_size_gate() {
+    let (_, plat) = intel_gpu();
+    let deep = *PICKED_ROWS.last().expect("a row count");
+    let mut noise = Noise(0x51a7_33c9_1024_u64);
+    let host = Settings {
+        backend: Pick::Host,
+        ..Settings::default()
+    };
+    let host_plat = Device::guess(&host).platform;
+    for (n, k) in PICKED_SHAPES {
+        // The set ignores `rows`, so one build serves every plan.
+        let (g, plan) = picked_plan(&plat, PICKED_ON, deep, n, k, Compute::Bf16);
+        let (gate, set) = (picked_slot(&g, 2), picked_slot(&g, 3));
+        let packed = picked_packed(&plan, set);
+        assert_eq!(
+            packed.len(),
+            PICKED_EXPERTS * 2 * n * picked_len(1, k),
+            "the set size"
+        );
+        let mut weights: Option<Vec<tessera_interp::Tensor>> = None;
+        for rows in PICKED_ROWS {
+            let (g, plan) = picked_plan(&plat, PICKED_ON, rows, n, k, Compute::Bf16);
+            let router = picked_router(&plan, gate, &mut noise);
+            let fed = picked_feed(&plan, rows, k, &mut noise);
+            let list = weights.get_or_insert_with(|| {
+                picked_tensors(&g, gate, set, &bf16_grid(&router), &packed, n, k)
+            });
+            list[gate as usize] = bf16_grid(&router);
+            let want = picked_reference(&g, list, &bf16_grid(&fed));
+            assert!(
+                want.iter().all(|v| v.is_finite()),
+                "reference is finite at out {n} in {k} pairs {}",
+                2 * rows
+            );
+            assert!(
+                want.iter().any(|v| *v != 0.0),
+                "reference is non-zero at out {n} in {k} pairs {}",
+                2 * rows
+            );
+            let (hg, hplan) = picked_plan(&host_plat, PICKED_OFF, rows, n, k, Compute::Exact);
+            let (hgate, hset) = (picked_slot(&hg, 2), picked_slot(&hg, 3));
+            let mut runner = tessera_run::open(hplan, &host).expect("host open");
+            runner
+                .load(hgate, bf16_grid(&router).view())
+                .expect("load router");
+            runner.load_packed(hset, &packed).expect("load packed");
+            let got = runner
+                .run(&[bf16_grid(&fed).view()])
+                .expect("host run")
+                .remove(0)
+                .floats()
+                .expect("floats")
+                .to_vec();
+            let tag = format!("host out {n} in {k} pairs {}", 2 * rows);
+            assert_eq!(picked_close(&tag, &got, &want), 0, "{tag}: past tolerance");
+            for spec in [PICKED_OFF, PICKED_ON] {
+                let (g, plan) = picked_plan(&plat, spec, rows, n, k, Compute::Bf16);
+                assert_eq!(picked_slot(&g, 2), gate, "the router slot stays");
+                assert_eq!(picked_slot(&g, 3), set, "the set slot stays");
+                let want = [gate.min(set), gate.max(set)];
+                let mut seen: Vec<u32> = plan.weights.iter().map(|l| l.weight).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen, want, "the device run loads every plan weight");
+                assert_eq!(picked_form(&plan, set).name(), "mxfp8", "the packed weight");
+                assert_eq!(picked_form(&plan, gate).name(), "bf16", "the plain weight");
+                picked_fill(&plan, set, &packed);
+                let cells = picked_cells(&plan);
+                assert_eq!(router.len(), PICKED_EXPERTS * k, "router cells");
+                assert_eq!(fed.len(), rows * k, "fed cells");
+                assert_eq!(cells, rows * 2 * n, "output cells");
+                println!(
+                    "sizes {spec}: out {n} in {k} pairs {}: packed {} bytes, router {} cells, \
+                     input {} cells, output {cells} cells",
+                    2 * rows,
+                    packed.len(),
+                    router.len(),
+                    fed.len(),
+                );
+            }
+        }
     }
 }

@@ -4,25 +4,41 @@
 
 use std::process::Command;
 
-use tessera_graph::Dim;
+use tessera_gpukit::LowerPlatform;
 use tessera_graph::DimName::Rows;
+use tessera_graph::{Dim, Graph};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Knobs, Pins, Recipe, Source, lower};
+use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Recipe, Settings, Source, lower};
 use tessera_testkit::Scratch;
-use tessera_testkit::graphs::picked;
+use tessera_testkit::{Noise, graphs::picked};
 
 use super::b70_platform;
+use super::gemv_harness::{
+    f32_to_bf16_bits, picked_cells, picked_close, picked_feed, picked_fill, picked_gap,
+    picked_packed, picked_router, picked_view,
+};
 use super::gemv_mxfp8_v2::{opencl, ze_compile_pair};
+use super::intel_gpu;
 use crate::gemv::{GemvForm, Sched, V2_SOURCE, scaled_choice, scaled_dims};
 use crate::picked_mxfp8::{COMMON, DOTS_END, Variant};
 
 const FIRST: u32 = 128;
 const COUNT: u32 = 128;
 
+/// Knobs with `spec` applied, panicking on a bad one.
+fn knobs_from(spec: Option<&str>) -> Knobs {
+    let mut knobs = Knobs::default();
+    if let Some(spec) = spec {
+        knobs
+            .parse(spec)
+            .unwrap_or_else(|e| panic!("knob {spec}: {e}"));
+    }
+    knobs
+}
+
 /// Fibers park, run, then park again across groups.
 const PICKED_SCHED: &str = r#"
 static uint g_parked, g_fired;
-
 static void fiber_loop(void) {
     for (;;) {
         g_st[g_cur] = ST_PARK;
@@ -34,7 +50,6 @@ static void fiber_loop(void) {
         fiber_yield();
     }
 }
-
 /* Wake each sub-group with sixteen parked lanes, then the group barrier. */
 static int awake(uint nsg, uint threads, const uint *count) {
     int woke = 0;
@@ -61,7 +76,6 @@ static int awake(uint nsg, uint threads, const uint *count) {
     }
     return woke;
 }
-
 /* Run ready fibers until `count` reaches the thread count. */
 static void drain(uint nsg, uint threads, const uint *count, uint gid, uint pair) {
     while (*count < threads) {
@@ -81,7 +95,6 @@ static void drain(uint nsg, uint threads, const uint *count, uint gid, uint pair
         }
     }
 }
-
 /* Move every fiber in state `from` to ready, then run until `count` is full. */
 static void wake(uint nsg, uint threads, uint *count, int from, uint gid, uint pair) {
     g_qh = g_qt = 0u;
@@ -93,9 +106,7 @@ static void wake(uint nsg, uint threads, uint *count, int from, uint gid, uint p
     }
     drain(nsg, threads, count, gid, pair);
 }
-
 static uint g_spun;
-
 static void run_range(uint groups, uint lo, uint hi, uint threads) {
     g_wg_threads = threads;
     uint nsg = threads >> 4u;
@@ -127,12 +138,9 @@ static void run_range(uint groups, uint lo, uint hi, uint threads) {
 const PICKED_GUARDS: &str = r#"
 #define GUARD 8u
 #define POISON 0xA5A5A5A5u
-
 static elem_t *g_buf;
 static size_t g_row_elems;
-
 static elem_t *row_of(uint pair) { return g_buf + GUARD + (size_t)pair * g_row_elems; }
-
 static int rows_match(uint pair, const elem_t *want) {
     const elem_t *got = row_of(pair);
     for (uint c = 0u; c < g_n; c++) {
@@ -144,7 +152,6 @@ static int rows_match(uint pair, const elem_t *want) {
     }
     return 1;
 }
-
 static int rows_zero(uint pair) {
     const elem_t *got = row_of(pair);
     elem_t zero;
@@ -158,7 +165,6 @@ static int rows_zero(uint pair) {
     }
     return 1;
 }
-
 static int row_poison(uint pair) {
     const unsigned *raw = (const unsigned *)(g_buf + GUARD + (size_t)pair * g_row_elems);
     size_t words = g_row_elems * (sizeof(elem_t) / 4u);
@@ -170,7 +176,6 @@ static int row_poison(uint pair) {
     }
     return 1;
 }
-
 static int guards_clean(uint pairs) {
     const unsigned *raw = (const unsigned *)g_buf;
     size_t words = (GUARD + (size_t)pairs * g_row_elems) * (sizeof(elem_t) / 4u);
@@ -197,7 +202,6 @@ static float *g_xf;
 static ushort *g_xb;
 static uchar *g_wbase;
 static size_t g_rb;
-
 static const void *x_ptr(void) {
 #ifdef X_BF16
     return g_xb;
@@ -205,7 +209,6 @@ static const void *x_ptr(void) {
     return g_xf;
 #endif
 }
-
 int main(int argc, char **argv) {
     if (argc < 13) return 2;
     uint n = (uint)atoi(argv[1]);
@@ -265,7 +268,6 @@ int main(int argc, char **argv) {
     g_buf = (elem_t *)malloc(cells * sizeof(elem_t));
     if (!g_buf) { fprintf(stderr, "oom out\n"); return 2; }
     memset(g_buf, 0xA5, cells * sizeof(elem_t));
-
     g_n = n; g_k = k; g_mode = 0u; g_m = pairs;
     g_ids = ids; g_count = count; g_stride = stride; g_offset = offset;
     g_repeat = repeat; g_first = first;
@@ -281,7 +283,6 @@ int main(int argc, char **argv) {
         if (p >= lo && p < hi) continue;
         if (!row_poison(p)) return 9;
     }
-
     elem_t *ref = (elem_t *)malloc((size_t)n * sizeof(elem_t));
     double max_err = 0.0;
     uint checked = 0u, zeroed = 0u;
@@ -573,17 +574,6 @@ pub fn parity_stride() {
     }
 }
 
-/// The offline compiler gate for one generated picked source.
-fn assert_ocloc(text: &str, tag: &str, want_slm: usize, want_threads: usize) {
-    ze_compile_pair(
-        text,
-        tag,
-        &format!("picked-mxfp8-ocloc-{tag}"),
-        want_slm,
-        want_threads,
-    );
-}
-
 /// The offline gate for every generated picked source.
 pub fn ocloc_gate() {
     for (tag, n, k, spec) in [
@@ -602,7 +592,14 @@ pub fn ocloc_gate() {
                 let t = texts(n, k, xb, yb, spec);
                 let text = format!("{}{}{}{}", t.picked_defines, t.common, t.dots, t.body);
                 assert!(text.contains("#define PICKED 1"), "{tag}: picked define");
-                assert_ocloc(&text, &format!("{tag}_{xtag}{ytag}"), t.smem, t.threads);
+                let otag = format!("{tag}_{xtag}{ytag}");
+                ze_compile_pair(
+                    &text,
+                    &otag,
+                    &format!("picked-mxfp8-ocloc-{otag}"),
+                    t.smem,
+                    t.threads,
+                );
             }
         }
     }
@@ -613,12 +610,7 @@ fn lower_picked(pairs: u64, n: u64, k: u64, spec: Option<&str>) -> Vec<(String, 
     let form = named("mxfp8").expect("mxfp8 form");
     let mut pins = Pins::all(form);
     pins = pins.pin("router", named("bf16").expect("bf16"));
-    let mut knobs = Knobs::default();
-    if let Some(spec) = spec {
-        knobs
-            .parse(spec)
-            .unwrap_or_else(|e| panic!("knob {spec}: {e}"));
-    }
+    let knobs = knobs_from(spec);
     let recipe = Recipe {
         pins,
         shape: knobs,
@@ -718,6 +710,226 @@ pub fn schedule_gate() {
     };
 }
 
+/// Knob off keeps the generic walk, on takes the GEMV.
+pub(crate) const PICKED_OFF: &str = "intel_picked_mxfp8:on=0";
+
+/// The knob that moves the picked site onto the GEMV.
+pub(crate) const PICKED_ON: &str = "intel_picked_mxfp8:on=1";
+
+/// Experts per case, so one packed set stays one buffer.
+pub(crate) const PICKED_EXPERTS: usize = 16;
+
+/// Out x in shapes for both picked runs.
+pub(crate) const PICKED_SHAPES: [(usize, usize); 2] = [(640, 2560), (2560, 640)];
+
+/// Pair rows per case: ten picks, then forty over four.
+pub(crate) const PICKED_ROWS: [usize; 2] = [5, 20];
+
+/// The graph and plan one run lowers to under `spec`.
+pub(crate) fn picked_plan(
+    plat: &LowerPlatform,
+    spec: &str,
+    rows: usize,
+    n: usize,
+    k: usize,
+    compute: Compute,
+) -> (tessera_graph::Graph, Plan) {
+    let form = named("mxfp8").expect("mxfp8");
+    let bf16 = named("bf16").expect("bf16");
+    let knobs = knobs_from(Some(spec));
+    let pins = Pins::all(form).pin("router", bf16).activations(bf16);
+    let dev = Device::default()
+        .on(plat.clone())
+        .with(&Recipe {
+            pins,
+            shape: knobs,
+            ..Recipe::default()
+        })
+        .with_compute(compute);
+    let g = picked(
+        &[Dim::bounded(Rows, (2 * rows).max(16) as u64 / 2)],
+        [PICKED_EXPERTS as u64, k as u64, n as u64],
+    );
+    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).expect("lower");
+    (g, plan)
+}
+
+/// The weight slot whose tensor has `rank` dimensions.
+pub(crate) fn picked_slot(g: &tessera_graph::Graph, rank: usize) -> u32 {
+    g.weights
+        .iter()
+        .position(|w| w.ty.rank() == rank)
+        .unwrap_or_else(|| panic!("weight rank {rank}")) as u32
+}
+
+/// One picked device case: its shape, feeds, and shared set.
+pub(crate) struct PickedCase<'a> {
+    plat: &'a LowerPlatform,
+    settings: &'a Settings,
+    rows: usize,
+    n: usize,
+    k: usize,
+    packed: &'a [u8],
+    x: &'a tessera_interp::Tensor,
+    router: &'a tessera_interp::Tensor,
+}
+
+impl PickedCase<'_> {
+    /// Lowers with `spec`, loads every buffer, returns output bits.
+    fn device(&self, spec: &str) -> Vec<u32> {
+        let (g, plan) = picked_plan(self.plat, spec, self.rows, self.n, self.k, Compute::Bf16);
+        let taken: Vec<String> = plan
+            .steps
+            .iter()
+            .filter(|s| s.rule == "intel_picked_mxfp8")
+            .map(|s| s.kernel.entry().to_string())
+            .collect();
+        if spec == PICKED_ON {
+            assert_eq!(taken.len(), 1, "{spec}: one GEMV step: {taken:?}");
+            assert!(
+                taken[0].starts_with("intel_picked_mxfp8"),
+                "entry {}",
+                taken[0]
+            );
+        } else {
+            assert!(taken.is_empty(), "{spec}: GEMV stepped in: {taken:?}");
+        }
+        let gate = picked_slot(&g, 2);
+        let set = picked_slot(&g, 3);
+        picked_view(&plan, gate, self.router);
+        picked_fill(&plan, set, self.packed);
+        let mut runner = tessera_run::open(plan, self.settings).expect("open");
+        runner.load(gate, self.router.view()).expect("load router");
+        runner.load_packed(set, self.packed).expect("load packed");
+        let out = runner.run(&[self.x.view()]).expect("run").remove(0);
+        out.floats()
+            .expect("floats")
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    }
+}
+
+/// One e4m3 code at its e8m0 block scale.
+fn mxfp8_value(scale: u8, b: u8) -> f32 {
+    let sc = f32::from_bits(u32::from(scale) << 23);
+    let (e, m) = ((b >> 3) & 0xf, b & 7);
+    let mag = match (e, m) {
+        (15, 7) => 0.0,
+        (0, _) => f32::from(m) / 512.0,
+        _ => (1.0 + f32::from(m) / 8.0) * 2f32.powi(i32::from(e) - 7),
+    };
+    (if b & 0x80 != 0 { -mag } else { mag }) * sc
+}
+
+/// The set's values, decoded from the bytes the device loads.
+pub(crate) fn picked_set(n: usize, k: usize, packed: &[u8]) -> tessera_interp::Tensor {
+    let out = 2 * n;
+    let ng = k / 32;
+    let mut vals = vec![0f32; PICKED_EXPERTS * k * out];
+    for (row, blocks) in packed.chunks_exact(ng * 33).enumerate() {
+        for (g, blk) in blocks.as_chunks::<33>().0.iter().enumerate() {
+            for (j, &b) in blk[1..].iter().enumerate() {
+                vals[row * k + g * 32 + j] = mxfp8_value(blk[0], b);
+            }
+        }
+    }
+    tessera_interp::Tensor::f32(vec![PICKED_EXPERTS, out, k], vals)
+}
+
+/// `t`'s values on the bf16 grid, same cells.
+pub(crate) fn bf16_grid(t: &tessera_interp::Tensor) -> tessera_interp::Tensor {
+    let vals: Vec<f32> = t
+        .floats()
+        .expect("floats")
+        .iter()
+        .map(|&v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16))
+        .collect();
+    let (rows, cols) = t.rows();
+    tessera_interp::Tensor::f32(vec![rows, cols], vals)
+}
+
+/// The router and decoded set in the graph's weight slots.
+pub(crate) fn picked_tensors(
+    g: &Graph,
+    gate: u32,
+    set: u32,
+    router: &tessera_interp::Tensor,
+    packed: &[u8],
+    n: usize,
+    k: usize,
+) -> Vec<tessera_interp::Tensor> {
+    let mut slots: Vec<Option<tessera_interp::Tensor>> = vec![None; g.weights.len()];
+    slots[set as usize] = Some(picked_set(n, k, packed));
+    slots[gate as usize] = Some(router.clone());
+    slots.into_iter().map(|t| t.expect("a weight")).collect()
+}
+
+/// The interpreter's output for one picked case.
+pub(crate) fn picked_reference(
+    g: &Graph,
+    weights: &[tessera_interp::Tensor],
+    x: &tessera_interp::Tensor,
+) -> Vec<f32> {
+    let out = tessera_interp::run(g, weights, 0, std::slice::from_ref(x)).expect("interp run");
+    out[0].floats().expect("floats").to_vec()
+}
+
+/// The new picked kernel against the old one on device.
+pub fn picked_gpu_parity() {
+    let (settings, plat) = intel_gpu();
+    let mut noise = Noise(0x51a7_33c9_1024_u64);
+    let mut failed = Vec::new();
+    for (n, k) in PICKED_SHAPES {
+        let mut packed: Option<Vec<u8>> = None;
+        for rows in PICKED_ROWS {
+            let (g, plan) = picked_plan(&plat, PICKED_ON, rows, n, k, Compute::Bf16);
+            let (gate, set) = (picked_slot(&g, 2), picked_slot(&g, 3));
+            // The set ignores `rows`, so one build serves every plan.
+            let bytes = packed.get_or_insert_with(|| picked_packed(&plan, set));
+            let router = picked_router(&plan, gate, &mut noise);
+            let x = picked_feed(&plan, rows, k, &mut noise);
+            let cells = picked_cells(&plan);
+            // The plan reads `x` as fed, so the reference matches.
+            let fed = x.floats().expect("fed floats").to_vec();
+            let want = picked_reference(
+                &g,
+                &picked_tensors(&g, gate, set, &bf16_grid(&router), bytes, n, k),
+                &tessera_interp::Tensor::f32(vec![rows, k], fed),
+            );
+            let case = PickedCase {
+                plat: &plat,
+                settings: &settings,
+                rows,
+                n,
+                k,
+                packed: bytes,
+                x: &x,
+                router: &router,
+            };
+            let off = case.device(PICKED_OFF);
+            let on = case.device(PICKED_ON);
+            assert_eq!(off.len(), cells, "output cells");
+            assert_eq!(on.len(), cells, "output cells");
+            let bits = |v: &[u32]| v.iter().map(|b| f32::from_bits(*b)).collect::<Vec<_>>();
+            let (off, on) = (bits(&off), bits(&on));
+            let tag = format!("out {n} in {k} pairs {}", 2 * rows);
+            // Every case reports before any of them fails the test.
+            let over_off = picked_close(&format!("{tag} {PICKED_OFF}"), &off, &want);
+            let over_on = picked_close(&format!("{tag} {PICKED_ON}"), &on, &want);
+            let (bits, rel) = picked_gap(&tag, &off, &on);
+            // The new kernel may differ in a few BF16 steps.
+            let few = bits <= cells / 200 && rel <= 0.02;
+            if !(few && over_off == 0 && over_on == 0) {
+                failed.push(format!(
+                    "{tag}: {bits} differ, gap {rel:.3e}, past off {over_off} on {over_on}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "cases out of bounds: {failed:#?}");
+}
+
 /// Compile pieces for one harness over both entries.
 pub(crate) struct Texts {
     pub(crate) entry: String,
@@ -734,12 +946,7 @@ pub(crate) struct Texts {
 
 /// The schedule, grid and compile pieces for one shape.
 pub(crate) fn texts(n: usize, k: usize, x_bf16: bool, y_bf16: bool, spec: Option<&str>) -> Texts {
-    let mut knobs = Knobs::default();
-    if let Some(spec) = spec {
-        knobs
-            .parse(spec)
-            .unwrap_or_else(|e| panic!("knob {spec}: {e}"));
-    }
+    let knobs = knobs_from(spec);
     let tune = crate::gemv::Tune::of(&knobs);
     let choice = scaled_choice(&tune, GemvForm::Mxfp8, n, k);
     let (sg, threads, groups, smem) = scaled_dims(GemvForm::Mxfp8, choice, n, 1);

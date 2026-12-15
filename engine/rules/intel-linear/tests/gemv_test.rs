@@ -5,7 +5,7 @@ use tessera_intel_linear::testutil::picked;
 use tessera_intel_linear::testutil::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate,
     mxfp8_v2_gpu_parity, mxfp8_v2_kill_gate, mxfp8_v2_plan_gate, mxfp8_v2_probe_gate,
-    narrow_bf16_checks, parity, xe2_gemv_dispatch,
+    narrow_bf16_checks, parity, picked_size_gate, xe2_gemv_dispatch,
 };
 
 #[test]
@@ -67,6 +67,15 @@ fn mxfp8_v2_gpu() {
     }
 }
 
+/// Both picked kernels agree bit for bit on device.
+#[test]
+fn picked_gpu() {
+    if testing::intel_requested() {
+        testing::require_gpu();
+        picked::picked_gpu_parity();
+    }
+}
+
 /// Wide-M rows, bit-exact against the host walk.
 #[test]
 fn picked_parity_wide_m() {
@@ -119,4 +128,10 @@ fn picked_chip_default() {
 #[test]
 fn picked_schedule_gate() {
     picked::schedule_gate();
+}
+
+/// Each loaded buffer fills its plan byte span.
+#[test]
+fn picked_gpu_sizes() {
+    picked_size_gate();
 }

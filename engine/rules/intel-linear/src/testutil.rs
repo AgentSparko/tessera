@@ -961,7 +961,7 @@ mod qsa_keys_gpu;
 mod qsa_keys_harness;
 pub use gemv_harness::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,
-    parity, xe2_gemv_dispatch,
+    parity, picked_size_gate, xe2_gemv_dispatch,
 };
 pub use gemv_mxfp8_v2::{
     mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate, mxfp8_v2_kill_gate, mxfp8_v2_plan_gate,
