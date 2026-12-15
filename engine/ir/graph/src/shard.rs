@@ -24,7 +24,6 @@ use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::{EpPart, Outer, Placement};
 use crate::verify::{VerifyError, verify};
-
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
 pub struct Sharded {
@@ -173,6 +172,7 @@ pub fn shard_with(
         out = merged;
     }
     summed_k::gather_heavy(&mut out, fit, &mut whole);
+    coalesce::shard_argmax(&mut out, fit);
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
 }
