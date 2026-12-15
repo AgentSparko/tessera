@@ -724,6 +724,8 @@ pub struct SplitTrunkAudit {
     pub max_mla_kv_diff: f32,
     /// Max logit diff across all emitted positions.
     pub max_logit_diff: f32,
+    /// Max diff vs sequential evaluation from pre-chunk snapshot on fallbacks.
+    pub max_fallback_local_diff: f32,
 }
 
 /// Runs single-pass split-trunk flush against sequential 72-layer decode.
@@ -750,6 +752,23 @@ pub fn audit_split_eps(
     oracle_early_exit: bool,
     near_tie_eps: f32,
 ) -> SplitTrunkAudit {
+    audit_split_sched(
+        seed,
+        total_tokens,
+        flush_batch,
+        oracle_early_exit,
+        &[near_tie_eps],
+    )
+}
+
+/// Runs split-trunk audit with per-flush near-tie fallback thresholds.
+pub fn audit_split_sched(
+    seed: u64,
+    total_tokens: usize,
+    flush_batch: usize,
+    oracle_early_exit: bool,
+    eps_schedule: &[f32],
+) -> SplitTrunkAudit {
     let cfg = TrunkConfig::ling72_compact();
     let schedule_matches_bailing = cfg.matches_bailing();
     if total_tokens == 0 {
@@ -764,12 +783,14 @@ pub fn audit_split_eps(
             max_conv_hist_diff: 0.0,
             max_mla_kv_diff: 0.0,
             max_logit_diff: 0.0,
+            max_fallback_local_diff: 0.0,
         };
     }
     assert!(
         flush_batch > 0,
         "flush_batch must be >= 1 when total_tokens > 0"
     );
+    assert!(!eps_schedule.is_empty(), "eps_schedule must be non-empty");
 
     let model = SplitTrunkModel::random(cfg.clone(), seed);
 
@@ -792,6 +813,7 @@ pub fn audit_split_eps(
     let mut top_flushes = 0usize;
     let mut rollbacks = 0usize;
     let mut near_tie_fallbacks = 0usize;
+    let mut max_fallback_local_diff = 0.0f32;
 
     while emitted.len() < total_tokens {
         let want_m = flush_batch.min(total_tokens - emitted.len());
@@ -818,9 +840,11 @@ pub fn audit_split_eps(
 
         // Single-pass top-trunk batched probe (zero state mutation yet).
         let (mut batch_logits, deltas) = model.probe_top(&h48_buf, &pos_buf, &st_state);
+        let flush_idx = top_flushes;
         top_flushes += 1;
+        let near_tie_eps = eps_schedule[flush_idx.min(eps_schedule.len() - 1)];
 
-        // Fall back to sequential F32 on any near-tie margin.
+        // Fall back to sequential F32 from current snapshot on near-tie.
         let needs_seq_check = batch_logits.iter().any(|row| {
             let (_, margin) = argmax_f32(row);
             !margin.is_finite() || margin < near_tie_eps
@@ -830,6 +854,7 @@ pub fn audit_split_eps(
         let mut corrected = None;
         if needs_seq_check {
             near_tie_fallbacks += 1;
+            let pre_chunk_snap = st_state.clone();
             let mut seq_top = st_state.clone();
             for step in 0..want_m {
                 let row = model.seq_top_step(&h48_buf[step], pos_buf[step], &mut seq_top);
@@ -844,9 +869,21 @@ pub fn audit_split_eps(
                     corrected = Some(target_tok);
                 }
             }
-            // Copy exact sequential top-trunk state for `0..accept_len`.
+            // Copy exact sequential top-trunk state from current snapshot for `0..accept_len`.
             st_state.kda[cfg.split_layer..].clone_from_slice(&seq_top.kda[cfg.split_layer..]);
             st_state.mla[cfg.split_layer..].clone_from_slice(&seq_top.mla[cfg.split_layer..]);
+
+            // Cross-check sequential replay from pre-chunk snapshot matches bitwise.
+            let mut verify_top = pre_chunk_snap;
+            for step in 0..accept_len {
+                let row = model.seq_top_step(&h48_buf[step], pos_buf[step], &mut verify_top);
+                for v in 0..row.len() {
+                    max_fallback_local_diff =
+                        acc_abs_diff(max_fallback_local_diff, row[v], batch_logits[step][v]);
+                }
+            }
+            let (dk, dc, dm) = diff_states(&verify_top, &st_state);
+            max_fallback_local_diff = max_fallback_local_diff.max(dk).max(dc).max(dm);
         } else {
             for step in 0..want_m {
                 let (target_tok, _) = argmax_f32(&batch_logits[step]);
@@ -902,5 +939,26 @@ pub fn audit_split_eps(
         max_conv_hist_diff,
         max_mla_kv_diff,
         max_logit_diff,
+        max_fallback_local_diff,
     }
+}
+
+/// Checks malformed `TrunkState` handling returns infinity without panicking.
+pub fn check_malformed_state() -> (f32, f32, f32, f32) {
+    use crate::trunk_state::{MlaState, TrunkState};
+    let bad_mla = TrunkState {
+        kda: vec![None],
+        mla: vec![Some(MlaState {
+            c_kv: vec![vec![1.0f32; 4]],
+            k_pe: Vec::new(),
+        })],
+    };
+    let (_, _, dm1) = diff_states(&bad_mla, &bad_mla);
+
+    let mismatched_len = TrunkState {
+        kda: vec![None, None],
+        mla: vec![None],
+    };
+    let (dk2, dc2, dm2) = diff_states(&mismatched_len, &mismatched_len);
+    (dm1, dk2, dc2, dm2)
 }

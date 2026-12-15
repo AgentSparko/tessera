@@ -6,16 +6,20 @@ use crate::math::Rng;
 pub(crate) const EOS_STOP_BIT: u64 = 1u64 << 31;
 /// Lower 31 bits hold inverted token id (`id < 2^31`).
 pub(crate) const ID_MASK: u64 = 0x7fff_ffff;
-/// High word beating every finite or infinite non-stop logit.
-pub(crate) const STOP_HI: u64 = 0xffff_ffffu64 << 32;
+/// Collective cancel sentinel beating every normal key.
+pub const STOP_CANCEL_KEY: u64 = 0xffff_ffff_8000_0000;
+/// Collective invalid-ID sentinel beating cancel and normal keys.
+pub const STOP_INVALID_ID_KEY: u64 = 0xffff_ffff_ffff_ffff;
 
 /// Decoded result of an 8-byte `AllReduce(MAX)` key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EosReduced {
     /// Exact global argmax winner `(logit, id)`.
     Token { logit: f32, id: u32 },
-    /// Collective stop consensus with sentinel payload discarded.
+    /// Collective cancel consensus with sentinel payload discarded.
     Stop,
+    /// Collective invalid-ID error (`id >= 2^31`) aborting all ranks consistently.
+    InvalidId,
 }
 
 /// Order-preserving non-NaN F32 map (`-0.0` equals `+0.0`, `NaN` -> `0`).
@@ -49,25 +53,35 @@ pub(crate) fn ord_to_float(ord: u32) -> f32 {
     f32::from_bits(ord ^ mask)
 }
 
-/// Packs `(logit, id, stop)` into 8B `u64 MAX` key.
+/// Packs `(logit, id, stop)` into 8B key (`id < 2^31`).
 #[inline]
 pub fn pack_eos_key(logit: f32, id: u32, stop_flag: bool) -> u64 {
     assert!(
         u64::from(id) <= ID_MASK,
         "token id {id} exceeds 31-bit EOS key range (< 2^31)"
     );
-    let inv_id = (!u64::from(id)) & ID_MASK;
-    if stop_flag {
-        // Sentinel beats every non-stop key and discards payload.
-        STOP_HI | EOS_STOP_BIT | inv_id
-    } else {
-        (u64::from(float_to_ord(logit)) << 32) | inv_id
-    }
+    pack_eos_key_device(logit, id, stop_flag)
 }
 
-/// Unpacks an 8-byte `AllReduce(MAX)` key, structurally discarding stop sentinel payloads.
+/// Device-ABI packer encoding `id >= 2^31` as `STOP_INVALID_ID_KEY` for collective abort.
+#[inline]
+pub fn pack_eos_key_device(logit: f32, id: u32, stop_flag: bool) -> u64 {
+    if u64::from(id) > ID_MASK {
+        return STOP_INVALID_ID_KEY;
+    }
+    if stop_flag {
+        return STOP_CANCEL_KEY;
+    }
+    let inv_id = (!u64::from(id)) & ID_MASK;
+    (u64::from(float_to_ord(logit)) << 32) | inv_id
+}
+
+/// Unpacks an 8-byte `AllReduce(MAX)` key, distinguishing cancel vs invalid-ID abort.
 #[inline]
 pub fn unpack_eos_key(key: u64) -> EosReduced {
+    if key == STOP_INVALID_ID_KEY {
+        return EosReduced::InvalidId;
+    }
     if (key & EOS_STOP_BIT) != 0 {
         return EosReduced::Stop;
     }
@@ -82,13 +96,15 @@ pub fn allreduce_max(keys: [u64; 4]) -> u64 {
     keys[0].max(keys[1]).max(keys[2]).max(keys[3])
 }
 
-/// Output of one lockstep collective-synced `WHILE` iteration.
+/// Output of one collective-synced `WHILE` step under replicated inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhileStepOutcome {
     /// Valid tokens emitted, clipped to EOS and `max_tokens`.
     pub emitted_tokens: Vec<u32>,
     /// Collective conditional handle (`1` continue, `0` exit).
     pub keep_going: u32,
+    /// Protocol error flag set on `InvalidId` sentinel or invalid `eos_id`.
+    pub invalid_id_error: bool,
 }
 
 /// Device-resident control block for collective-synced Blackwell `CU_GRAPH_COND_TYPE_WHILE`.
@@ -115,13 +131,21 @@ impl WhileCtrl {
         }
     }
 
-    /// Evaluates one post-AR step from collective inputs only.
+    /// Evaluates one post-AR step assuming replicated counters/drafts and healthy AR.
     pub fn step_collective(
         &mut self,
         reduced_key: u64,
         accepted_drafts: &[u32],
     ) -> WhileStepOutcome {
         let reduced = unpack_eos_key(reduced_key);
+        if matches!(reduced, EosReduced::InvalidId) || u64::from(self.eos_id) > ID_MASK {
+            self.stop_flag = true;
+            return WhileStepOutcome {
+                emitted_tokens: Vec::new(),
+                keep_going: 0,
+                invalid_id_error: true,
+            };
+        }
         let remaining = self.max_tokens.saturating_sub(self.emitted) as usize;
         let mut emitted_tokens = Vec::with_capacity(accepted_drafts.len() + 1);
         let mut hit_stop = matches!(reduced, EosReduced::Stop);
@@ -164,16 +188,17 @@ impl WhileCtrl {
         WhileStepOutcome {
             emitted_tokens,
             keep_going,
+            invalid_id_error: false,
         }
     }
 }
 
-/// Summary of 4-rank collective-synced `WHILE` lockstep deadlock audit.
+/// Summary of 4-rank replicated-input `WHILE` simulation (not runtime NCCL liveness).
 #[derive(Clone, Copy, Debug)]
 pub struct MultiRankWhileAudit {
     pub bursts: usize,
     pub total_steps: usize,
-    pub rank_divergence_deadlocks: usize,
+    pub predicate_mismatches: usize,
     pub token_mismatches: usize,
     pub cancel_stops: usize,
     pub prefix_eos_stops: usize,
@@ -224,8 +249,8 @@ pub fn audit_eos_ar(seed: u64, trials: usize, vocab_per_rank: usize) -> (usize, 
         let reduced = allreduce_max(keys);
         match (inject_stop, unpack_eos_key(reduced)) {
             (true, EosReduced::Stop) => {}
-            (true, EosReduced::Token { .. }) => stop_errors += 1,
-            (false, EosReduced::Stop) => argmax_errors += 1,
+            (true, EosReduced::Token { .. } | EosReduced::InvalidId) => stop_errors += 1,
+            (false, EosReduced::Stop | EosReduced::InvalidId) => argmax_errors += 1,
             (false, EosReduced::Token { logit, id }) => {
                 let want_z = if global_best_z == 0.0 {
                     0.0f32
@@ -247,7 +272,7 @@ pub fn audit_multirank_while(seed: u64, bursts: usize) -> MultiRankWhileAudit {
     let mut rng = Rng::new(seed);
     let eos_id = 2u32;
     let mut total_steps = 0usize;
-    let mut rank_divergence_deadlocks = 0usize;
+    let mut predicate_mismatches = 0usize;
     let mut token_mismatches = 0usize;
     let mut cancel_stops = 0usize;
     let mut prefix_eos_stops = 0usize;
@@ -298,7 +323,7 @@ pub fn audit_multirank_while(seed: u64, bursts: usize) -> MultiRankWhileAudit {
             let kg0 = outcomes[0].keep_going;
             for r in 1..4 {
                 if outcomes[r].keep_going != kg0 {
-                    rank_divergence_deadlocks += 1;
+                    predicate_mismatches += 1;
                 }
                 if outcomes[r].emitted_tokens != outcomes[0].emitted_tokens {
                     token_mismatches += 1;
@@ -339,7 +364,7 @@ pub fn audit_multirank_while(seed: u64, bursts: usize) -> MultiRankWhileAudit {
     MultiRankWhileAudit {
         bursts,
         total_steps,
-        rank_divergence_deadlocks,
+        predicate_mismatches,
         token_mismatches,
         cancel_stops,
         prefix_eos_stops,

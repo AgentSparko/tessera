@@ -19,6 +19,9 @@ pub struct PcaAudit {
     pub mean_topk_pct: f64,
     pub max_lower_viol: f64,
     pub max_upper_viol: f64,
+    pub nonfinite_oracle_rows: usize,
+    pub fail_open_rows: usize,
+    pub nonfinite_viol: usize,
 }
 
 /// Samples one anisotropic hidden state aligned with `true_u`.
@@ -98,6 +101,9 @@ pub fn audit_pca_head(
     let mut max_lower_viol = 0.0f64;
     let mut max_upper_viol = 0.0f64;
     let mut interval_rows_checked = 0usize;
+    let mut nonfinite_oracle_rows = 0usize;
+    let mut fail_open_rows = 0usize;
+    let mut nonfinite_viol = 0usize;
 
     for t in 0..trials {
         let x = if t % 20 == 19 {
@@ -118,15 +124,29 @@ pub fn audit_pca_head(
             let ex_d = f64::from(ex);
             let lo = sc.lower(i);
             let hi = sc.upper(i);
+            if !ex_d.is_finite() {
+                nonfinite_oracle_rows += 1;
+                if lo.is_finite() || hi.is_finite() {
+                    nonfinite_viol += 1;
+                }
+                continue;
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                fail_open_rows += 1;
+            }
             if lo.is_finite() {
                 let lv = lo - ex_d;
-                if lv > max_lower_viol {
+                if lv.is_nan() {
+                    nonfinite_viol += 1;
+                } else if lv > max_lower_viol {
                     max_lower_viol = lv;
                 }
             }
             if hi.is_finite() {
                 let uv = ex_d - hi;
-                if uv > max_upper_viol {
+                if uv.is_nan() {
+                    nonfinite_viol += 1;
+                } else if uv > max_upper_viol {
                     max_upper_viol = uv;
                 }
             }
@@ -161,5 +181,8 @@ pub fn audit_pca_head(
         mean_topk_pct: 100.0 * (sum_topk as f64) / denom,
         max_lower_viol,
         max_upper_viol,
+        nonfinite_oracle_rows,
+        fail_open_rows,
+        nonfinite_viol,
     }
 }

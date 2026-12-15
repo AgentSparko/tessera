@@ -23,6 +23,12 @@ constexpr float GAMMA_14_F32_UP = 8.344658e-7f;
 constexpr float GAMMA_256_F32_UP = 1.525903e-5f;
 // Half of smallest positive FP32 subnormal (2^-150).
 constexpr double ETA32_HALF_D = 7.006492321624085e-46;
+// Smallest positive FP64 subnormal (2^-1074).
+constexpr double ETA64_UP_D = 4.9406564584124654e-324;
+// Collective cancel sentinel beating all normal keys.
+constexpr uint64_t STOP_CANCEL_KEY = 0xffffffff80000000ull;
+// Collective invalid-ID sentinel beating cancel and normal keys.
+constexpr uint64_t STOP_INVALID_ID_KEY = 0xffffffffffffffffull;
 
 __device__ __forceinline__ double next_up_k(double x, uint64_t k) {
     if (isnan(x) || x == INFINITY) return x;
@@ -84,7 +90,7 @@ __device__ __forceinline__ float engine_weight_upper(double upper_z, float max_z
     if (!isfinite(upper_z) || isinf(temp)) return 1.0f;
     float uz = __double2float_ru(upper_z);
     if (!isfinite(uz) || uz >= max_z) return 1.0f;
-    float x_up = (uz - max_z) / temp;
+    float x_up = __fdiv_ru(__fsub_ru(uz, max_z), temp);
     double x_clamped = fmax(static_cast<double>(x_up), -87.0);
     double w_d = __dmul_ru(exp(x_clamped), 1.0001);
     float w_f = __double2float_ru(w_d);
@@ -121,10 +127,13 @@ __device__ __forceinline__ uint32_t float_to_ord(float z) {
 
 // Packs `(logit, id, stop)` into 8B `u64 MAX` key.
 __device__ __forceinline__ uint64_t pack_eos_key(float z, uint32_t id, uint32_t stop_flag) {
-    uint64_t inv_id = (~static_cast<uint64_t>(id)) & 0x7fffffffull;
-    if (stop_flag != 0u) {
-        return 0xffffffff80000000ull | inv_id;
+    if (id > 0x7fffffffu) {
+        return STOP_INVALID_ID_KEY;
     }
+    if (stop_flag != 0u) {
+        return STOP_CANCEL_KEY;
+    }
+    uint64_t inv_id = (~static_cast<uint64_t>(id)) & 0x7fffffffull;
     return (static_cast<uint64_t>(float_to_ord(z)) << 32) | inv_id;
 }
 
@@ -145,8 +154,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void fwht64_norm_kernel(
     uint32_t local_warp = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t global_warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    uint32_t base = global_warp * 64u;
-    bool active = (base + 64u) <= hidden;
+    size_t base = static_cast<size_t>(global_warp) * 64u;
+    bool active = (base + 64u) <= static_cast<size_t>(hidden);
 
     float in_ss = 0.0f;
     float rot_ss = 0.0f;
@@ -180,7 +189,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void fwht64_norm_kernel(
                                 __fadd_ru(sm_rot_ss[local_warp + 2u], sm_rot_ss[local_warp + 3u]));
         float in_norm_up = __fsqrt_ru(g_in);
         float rot_norm_up = __fsqrt_ru(g_rot);
-        float fwht_err = __fmul_ru(t8::GAMMA_6_F32_UP, in_norm_up);
+        float fwht_err = __fadd_ru(__fmul_ru(t8::GAMMA_6_F32_UP, in_norm_up), __uint_as_float(8u));
         g_norms_up[grp] = __fadd_ru(rot_norm_up, fwht_err);
         g_fwht_err_up[grp] = fwht_err;
     }
@@ -253,6 +262,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void pca256_gumbel_screen_kernel
     float acc_perp = 0.0f;
     float abs_perp = 0.0f;
     double bnd_perp = 0.0;
+    double scale_sum_up = 0.0;
     for (uint32_t g = 0; g < groups; ++g) {
         float s = __half2float(rs[g]);
         float as = fabsf(s);
@@ -273,6 +283,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void pca256_gumbel_screen_kernel
         acc_perp = fmaf(s, g_dot, acc_perp);
         abs_perp = __fmaf_ru(as, g_abs, abs_perp);
         if (lane == 0u) {
+            scale_sum_up = __dadd_ru(scale_sum_up, static_cast<double>(as));
             double unit_up =
                 __dmul_ru(fmax(static_cast<double>(as), 1.0 / 4194304.0), static_cast<double>(err_step));
             double g_bnd = __dmul_ru(__dmul_ru(unit_up, static_cast<double>(re[g])),
@@ -296,24 +307,35 @@ extern "C" __global__ __launch_bounds__(256, 4) void pca256_gumbel_screen_kernel
         double s1 = mu_x + a_par;
         double est = s1 + a_perp;
 
-        // Outward FP32/FP64 evaluation slack (covers cancellation in `s1` and `est`).
+        // Outward FP32/FP64 evaluation slack with pre-scale underflow bounds.
         constexpr double U64_UNIT_D = 1.1102230246251565e-16;
-        double err_d_sum = __dadd_ru(
-            __dmul_ru(U64_UNIT_D, __dadd_ru(fabs(mu_x), fabs(a_par))),
-            __dadd_ru(__dmul_ru(U64_UNIT_D, __dadd_ru(fabs(s1), fabs(a_perp))),
-                      __dmul_ru(U64_UNIT_D, fabs(a_par))));
-        double eval_par = __dadd_ru(
-            __dmul_ru(static_cast<double>(t8::GAMMA_14_F32_UP),
-                      __dmul_ru(fabs(ps), static_cast<double>(abs_par))),
-            __dmul_ru(256.0, t8::ETA32_HALF_D));
+        double abs_acc_par_ps = __dmul_ru(fabs(static_cast<double>(acc_par)), fabs(ps));
+        double err_a_par_d = __dadd_ru(__dmul_ru(U64_UNIT_D, abs_acc_par_ps), t8::ETA64_UP_D);
+        double err_s1_d =
+            __dadd_ru(__dmul_ru(U64_UNIT_D, __dadd_ru(fabs(mu_x), fabs(a_par))), t8::ETA64_UP_D);
+        double err_est_d =
+            __dadd_ru(__dmul_ru(U64_UNIT_D, __dadd_ru(fabs(s1), fabs(a_perp))), t8::ETA64_UP_D);
+        double err_d_sum = __dadd_ru(err_a_par_d, __dadd_ru(err_s1_d, err_est_d));
+
+        double eval_par_inner = __dadd_ru(
+            __dmul_ru(static_cast<double>(t8::GAMMA_14_F32_UP), static_cast<double>(abs_par)),
+            __dmul_ru(288.0, t8::ETA32_HALF_D));
+        double eval_par = __dmul_ru(fabs(ps), eval_par_inner);
+
+        double sub_ops_perp = __dadd_ru(__dmul_ru(256.0, scale_sum_up),
+                                        static_cast<double>(32u * groups + 31u));
+        double sub_perp = __dmul_ru(__dadd_ru(1.0, static_cast<double>(t8::GAMMA_256_F32_UP)),
+                                    __dmul_ru(sub_ops_perp, t8::ETA32_HALF_D));
         double eval_perp = __dadd_ru(
             __dmul_ru(static_cast<double>(t8::GAMMA_256_F32_UP), static_cast<double>(abs_perp)),
-            __dmul_ru(static_cast<double>(hidden), t8::ETA32_HALF_D));
+            sub_perp);
         double b_par = __dmul_ru(static_cast<double>(pca_delta_up[warp]), x_par_norm_up);
         double wn = static_cast<double>(row_norm_up[warp]);
         double prod = __dmul_ru(wn, x_norm_up);
-        double b_bf16 = __dadd_ru(__dmul_ru(fp_gamma_h_up, prod),
-                                  __dmul_ru(static_cast<double>(hidden), t8::ETA32_HALF_D));
+        double b_bf16 = __dadd_ru(
+            __dmul_ru(fp_gamma_h_up, prod),
+            __dmul_ru(__dadd_ru(1.0, fp_gamma_h_up),
+                      __dmul_ru(static_cast<double>(hidden), t8::ETA32_HALF_D)));
         double b_orth = __dadd_ru(__dmul_ru(static_cast<double>(row_dr_norm_up[warp]), x_norm_up),
                                   __dmul_ru(static_cast<double>(row_aux_norm_up[warp]), dx_total_up));
         double total_b = __dadd_ru(
@@ -367,7 +389,7 @@ extern "C" __global__ __launch_bounds__(32, 8) void tail_intersect_mask_kernel(
         uint32_t b = budgets[r];
         if (lane == 0u) {
             uint32_t miss_mask = 0u;
-            uint32_t row_off = r * top_k;
+            size_t row_off = static_cast<size_t>(r) * static_cast<size_t>(top_k);
             for (uint32_t k = 0; k < top_k; ++k) {
                 uint32_t e = ids_in[row_off + k];
                 if (e >= 512u) {
@@ -419,7 +441,7 @@ extern "C" __global__ __launch_bounds__(32, 8) void while_pack_key_kernel(
     *send_key_out = t8::pack_eos_key(*local_best_logit_ptr, *local_best_id_ptr, local_cancel);
 }
 
-// Kernel 4b: Post-AR collective-synced WHILE step (`grid=1`, thread 0).
+// Kernel 4b: Post-AR WHILE step under replicated drafts.
 extern "C" __global__ __launch_bounds__(32, 8) void while_eos_step_kernel(
     const uint64_t* __restrict__ reduced_key,
     const uint32_t* __restrict__ accepted_drafts,
@@ -427,6 +449,7 @@ extern "C" __global__ __launch_bounds__(32, 8) void while_eos_step_kernel(
     uint32_t* __restrict__ iter_ptr,
     uint32_t* __restrict__ emitted_ptr,
     uint32_t* __restrict__ step_emitted_out,
+    uint32_t* __restrict__ err_flag_out,
     uint32_t max_iters,
     uint32_t max_tokens,
     uint32_t eos_id,
@@ -434,6 +457,14 @@ extern "C" __global__ __launch_bounds__(32, 8) void while_eos_step_kernel(
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
 
     uint64_t key = *reduced_key;
+    uint32_t invalid_err = (key == t8::STOP_INVALID_ID_KEY || eos_id > 0x7fffffffu) ? 1u : 0u;
+    if (err_flag_out != nullptr) *err_flag_out = invalid_err;
+    if (invalid_err != 0u) {
+        *step_emitted_out = 0u;
+        cudaGraphSetConditional(while_handle, 0u);
+        return;
+    }
+
     uint32_t remote_stop = static_cast<uint32_t>((key >> 31) & 1ull);
     uint32_t win_id = static_cast<uint32_t>((~key) & 0x7fffffffull);
 

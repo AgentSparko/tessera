@@ -371,14 +371,27 @@ pub fn simulate_zipf(seed: u64, blocks: usize, budgets: [usize; 8]) -> ZipfSim {
     }
 }
 
+/// Pinned IEEE-754 `z / (1 + |z|)` with zero libm calls.
+#[inline]
+pub fn softsign_f32(z: f32) -> f32 {
+    if !z.is_finite() {
+        return f32::NAN;
+    }
+    let az = z.abs();
+    if az >= 16_777_216.0 {
+        return z.signum();
+    }
+    z / (1.0f32 + az)
+}
+
 /// Compact multi-layer MoE model for fixed-route Lipschitz certificate testing.
 struct ToyMoeStack {
     hidden: usize,
     vocab: usize,
-    /// Per-layer, per-expert rank-1 output vectors (`u_e * tanh(v_e . x)`).
+    /// Per-layer, per-expert rank-1 output vectors (`u_e * softsign(v_e . x)`).
     expert_v: Vec<Vec<Vec<f32>>>,
     expert_u: Vec<Vec<Vec<f32>>>,
-    /// Outward upper bound `max_e ||u_e||_2` (bounds `||E_e(x)||_2` since `|tanh| <= 1`).
+    /// Outward upper bound `max_e ||u_e||_2` (bounds `||E_e(x)||_2` since `|softsign| <= 1`).
     expert_cap_up: Vec<f64>,
     /// Outward upper bound `max_e ||v_e||_2`.
     expert_v_cap_up: Vec<f64>,
@@ -455,12 +468,12 @@ impl ToyMoeStack {
         }
     }
 
-    /// Evaluates one MoE layer in sequential F32.
+    /// Evaluates one MoE layer in sequential F32 using pinned `softsign_f32`.
     fn apply_layer(&self, l: usize, x: &[f32], ids: &[u16], probs: &[f32]) -> Vec<f32> {
         let mut out = x.to_vec();
         for (&id, &p) in ids.iter().zip(probs) {
             let e = id as usize;
-            let gate = dot_f32(&self.expert_v[l][e], x).tanh();
+            let gate = softsign_f32(dot_f32(&self.expert_v[l][e], x));
             let scale = LING_ROUTE_SCALE * p * gate;
             let u = &self.expert_u[l][e];
             for d in 0..self.hidden {
@@ -470,31 +483,40 @@ impl ToyMoeStack {
         out
     }
 
-    /// Outward F32 rounding bound for `apply_layer`.
+    /// Outward IEEE-754 elementary-op F32 rounding bound for `apply_layer`.
     fn layer_fp32_err_up(&self, l: usize, x_norm_up: f64, prob_sum_up: f64, k: usize) -> f64 {
         let s_r = f64::from(LING_ROUTE_SCALE);
         let r_up = self.expert_cap_up[l];
         let v_up = self.expert_v_cap_up[l];
-        // Gate input dot + tanh libm rounding (<= 4 ulp).
+        let g2 = gamma_up(2, U32_UNIT);
+        // Gate input dot + IEEE-754 `softsign_f32` error (`<= gamma_2 + eta32/2`).
         let dot_err = dot_err_f32_up(self.hidden, v_up, x_norm_up);
-        let gate_err = add_up(dot_err, mul_up(4.0, U32_UNIT));
+        let softsign_err = add_up(g2, ETA32_HALF);
+        let gate_err = add_up(dot_err, softsign_err);
+
         // Scale product `s_r * p * gate` error summed over `k` experts.
-        let scale_rel = gamma_up(2, U32_UNIT);
-        let coeff_err = mul_up(mul_up(s_r, prob_sum_up), add_up(gate_err, scale_rel));
+        let one_plus_g2 = add_up(1.0, g2);
+        let sp_up = mul_up(s_r, prob_sum_up);
+        let coeff_err = mul_up(sp_up, add_up(mul_up(gate_err, one_plus_g2), g2));
+        let scale_sub = mul_up(add_up(2.0, U32_UNIT), ETA32_HALF);
         let term_err = add_up(
             mul_up(coeff_err, r_up),
-            mul_up(mul_up(k as f64, mul_up(2.0, ETA32_HALF)), r_up),
+            mul_up(mul_up(k as f64, scale_sub), r_up),
         );
+
         // Sequential residual accumulation `out[d] += scale * u[d]` across `k` experts.
         let g_k1 = gamma_up(k + 1, U32_UNIT);
-        let mag_sum = add_up(x_norm_up, mul_up(mul_up(s_r, prob_sum_up), r_up));
-        let acc_err = add_up(
-            mul_up(g_k1, mag_sum),
-            mul_up(
-                sqrt_up(self.hidden as f64),
-                mul_up((k + 1) as f64, ETA32_HALF),
-            ),
+        let g_k = gamma_up(k, U32_UNIT);
+        let scale_sum_up = add_up(mul_up(sp_up, one_plus_g2), mul_up(k as f64, scale_sub));
+        let mag_sum = add_up(x_norm_up, mul_up(scale_sum_up, r_up));
+        if mul_up(mag_sum, add_up(1.0, g_k1)) >= f64::from(f32::MAX) {
+            return f64::INFINITY;
+        }
+        let acc_sub = mul_up(
+            sqrt_up(self.hidden as f64),
+            mul_up(mul_up((2 * k) as f64, ETA32_HALF), add_up(1.0, g_k)),
         );
+        let acc_err = add_up(mul_up(g_k1, mag_sum), acc_sub);
         add_up(term_err, acc_err)
     }
 
@@ -527,6 +549,8 @@ pub struct CertAudit {
     pub uncertified_flips_caught: usize,
     pub total_errors_with_fallback: usize,
     pub max_bound_viol: f64,
+    pub nonfinite_logits: usize,
+    pub nonfinite_bounds: usize,
     pub mean_unpruned_u8: f64,
     pub mean_pruned_u8: f64,
 }
@@ -547,6 +571,8 @@ pub fn audit_moe_cert(seed: u64, blocks: usize, budgets: [usize; 8]) -> CertAudi
     let mut uncertified_flips_caught = 0usize;
     let mut total_errors_with_fallback = 0usize;
     let mut max_bound_viol = 0.0f64;
+    let mut nonfinite_logits = 0usize;
+    let mut nonfinite_bounds = 0usize;
     let mut sum_raw_u = 0usize;
     let mut sum_pruned_u = 0usize;
 
@@ -640,9 +666,19 @@ pub fn audit_moe_cert(seed: u64, blocks: usize, budgets: [usize; 8]) -> CertAudi
             );
 
             for v in 0..vocab {
+                if !z_pruned[v].is_finite() || !z_exact[v].is_finite() {
+                    nonfinite_logits += 1;
+                    continue;
+                }
+                if !delta_logit.is_finite() {
+                    nonfinite_bounds += 1;
+                    continue;
+                }
                 let err = (f64::from(z_pruned[v]) - f64::from(z_exact[v])).abs();
                 let viol = err - delta_logit;
-                if viol > max_bound_viol {
+                if viol.is_nan() {
+                    nonfinite_logits += 1;
+                } else if viol > max_bound_viol {
                     max_bound_viol = viol;
                 }
             }
@@ -685,6 +721,8 @@ pub fn audit_moe_cert(seed: u64, blocks: usize, budgets: [usize; 8]) -> CertAudi
         uncertified_flips_caught,
         total_errors_with_fallback,
         max_bound_viol,
+        nonfinite_logits,
+        nonfinite_bounds,
         mean_unpruned_u8: (sum_raw_u as f64) / denom,
         mean_pruned_u8: (sum_pruned_u as f64) / denom,
     }

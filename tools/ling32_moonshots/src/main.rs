@@ -10,21 +10,22 @@ use tessera_ling32_moonshots::supergraph::{audit_eos_ar, audit_multirank_while};
 fn main() {
     let b = HeadBudget::ling32_tp4();
     println!(
-        "[1a] Ling-3.2-Flash TP=4 Head Accounting: BF16={:.2} MB, PackedPayload={:.2} MB (stride={} B), RowMeta={:.2} MB, SharedBasis={:.2} MB, ScreenResident={:.2} MB, TotalWithBF16={:.2} MB, stream_ratio={:.2}x (payload_ratio={:.2}x)",
+        "[1a] Ling-3.2-Flash TP=4 Logical Layout (before allocator align): BF16={:.2} MB, AbiPayload={:.2} MB ({} B/row), AbiRowMeta={:.2} MB (21 B/row), SharedBasis={:.2} MB, AbiScreenRes={:.2} MB, AbiTotalWithBF16={:.2} MB, modeled_ratio={:.2}x (modeled 4B-pad={} B/row, {:.2} MB)",
         b.bf16_bytes as f64 / 1e6,
-        b.packed_payload_bytes as f64 / 1e6,
-        b.packed_row_stride_bytes,
-        b.row_meta_bytes as f64 / 1e6,
+        b.abi_payload_bytes as f64 / 1e6,
+        b.abi_row_payload_bytes,
+        b.abi_row_meta_bytes as f64 / 1e6,
         b.shared_basis_bytes as f64 / 1e6,
-        b.total_screen_resident_bytes as f64 / 1e6,
-        b.total_resident_with_bf16_bytes as f64 / 1e6,
-        b.streaming_ratio,
-        b.payload_ratio
+        b.abi_screen_resident_bytes as f64 / 1e6,
+        b.abi_total_with_bf16_bytes as f64 / 1e6,
+        b.modeled_stream_ratio,
+        b.padded_row_stride_bytes,
+        b.padded_payload_bytes as f64 / 1e6
     );
 
     let pca = audit_pca_head(0x7801_0001, 512, 256, 32, 64, 8, 1000);
     println!(
-        "[1a] Outward PCA+FWHT Audit (V={}, H={}, k={}, G={}, {} trials, {} rows checked): argmax_err={}, topk_err={}, argmax_rescore={:.2}%, topk_rescore={:.2}%, max_lo_viol={:.3e}, max_hi_viol={:.3e}",
+        "[1a] Outward PCA+FWHT Audit (V={}, H={}, k={}, G={}, {} trials, {} rows checked): argmax_err={}, topk_err={}, argmax_rescore={:.2}%, topk_rescore={:.2}%, max_lo_viol={:.3e}, max_hi_viol={:.3e}, nonfinite_oracle={}, fail_open={}, nonfinite_viol={}",
         pca.vocab,
         pca.hidden,
         pca.pca_dim,
@@ -36,7 +37,10 @@ fn main() {
         pca.mean_argmax_pct,
         pca.mean_topk_pct,
         pca.max_lower_viol,
-        pca.max_upper_viol
+        pca.max_upper_viol,
+        pca.nonfinite_oracle_rows,
+        pca.fail_open_rows,
+        pca.nonfinite_viol
     );
 
     let gumbel = audit_gumbel_verify(0x7802_0002, 512, 256, 32, 64, 1000);
@@ -67,14 +71,16 @@ fn main() {
 
     let cert = audit_moe_cert(0x7804_0004, 1000, DEFAULT_BUDGETS);
     println!(
-        "[2]  Fixed-Route MoE Outward Certificate ({} tail pos, real replay fallback): certified={}, fallback={}, cert_err={}, flips_caught={}, total_err_after_replay={}, max_bound_viol={:.3e}",
+        "[2]  Fixed-Route MoE Outward Certificate (pinned softsign, {} tail pos, real replay): certified={}, fallback={}, cert_err={}, flips_caught={}, total_err_after_replay={}, max_bound_viol={:.3e}, nonfinite_z={}, nonfinite_b={}",
         cert.tail_positions,
         cert.certified_count,
         cert.fallback_count,
         cert.certified_errors,
         cert.uncertified_flips_caught,
         cert.total_errors_with_fallback,
-        cert.max_bound_viol
+        cert.max_bound_viol,
+        cert.nonfinite_logits,
+        cert.nonfinite_bounds
     );
 
     let st_oracle = audit_split_trunk(0x7805_0005, 20, 20, true);
@@ -105,10 +111,10 @@ fn main() {
     let (ar_err, stop_err) = audit_eos_ar(0x7806_0007, 1000, 128);
     let wh = audit_multirank_while(0x7807_0008, 1000);
     println!(
-        "[3b] 8B EOS-Bit-31 AR (1000 trials): argmax_err={ar_err}, stop_err={stop_err} | 4-Rank WHILE ({} bursts, {} steps): deadlocks={}, tok_err={}, cancels={}, prefix_eos={}, cap_clips={}",
+        "[3b] 8B EOS-Bit-31 AR (1000 trials): argmax_err={ar_err}, stop_err={stop_err} | Replicated 4-Rank WHILE Sim ({} bursts, {} steps): pred_mismatch={}, tok_err={}, cancels={}, prefix_eos={}, cap_clips={}",
         wh.bursts,
         wh.total_steps,
-        wh.rank_divergence_deadlocks,
+        wh.predicate_mismatches,
         wh.token_mismatches,
         wh.cancel_stops,
         wh.prefix_eos_stops,

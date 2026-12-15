@@ -16,10 +16,12 @@ pub(crate) const LM2_THRESH: f32 = 0.981_598_8;
 const ERR_MAX: u32 = 255;
 /// Minimum scale guarding near-zero residual groups.
 const MIN_SCALE: f32 = 1.0 / (1u32 << 22) as f32;
-/// Per-row device scalar metadata footprint (`6 x f32`).
-const DEVICE_ROW_META_BYTES: usize = 24;
+/// Per-row CUDA ABI scalar metadata (`5 f32 + 1 u8`).
+pub(crate) const ABI_ROW_META_BYTES: usize = 21;
+/// Modeled 4B-padded row metadata (`21 B + 3 B pad`).
+const PADDED_ROW_META_BYTES: usize = 24;
 
-/// Exact Ling-3.2-Flash TP=4 LM head byte accounting summary.
+/// Ling-3.2-Flash TP=4 LM head logical byte accounting (before allocator alignment).
 #[derive(Clone, Copy, Debug)]
 pub struct HeadBudget {
     pub vocab_rank: usize,
@@ -28,46 +30,56 @@ pub struct HeadBudget {
     pub group_size: usize,
     /// Exact BF16 weight matrix retained for sparse exact rescoring.
     pub bf16_bytes: usize,
-    /// Packed INT8 PCA payload across all rank rows (`vocab_rank * pca_dim`).
+    /// Packed INT8 PCA payload (`vocab_rank * pca_dim`).
     pub pca_bytes: usize,
-    /// Packed 2-bit FWHT residual payload (`vocab_rank * groups * (group_size/4 + 4)`).
-    pub fwht2_bytes: usize,
-    /// Packed per-row device stride (`pca_dim + groups * (group_size/4 + 4)`).
-    pub packed_row_stride_bytes: usize,
-    /// Total packed screen payload bytes (`pca_bytes + fwht2_bytes`).
-    pub packed_payload_bytes: usize,
-    /// Per-row metadata bytes (`vocab_rank * 24` for 6 scalars).
-    pub row_meta_bytes: usize,
+    /// Separate-array CUDA ABI per-row payload (`pca_dim + groups * (G/4 + 3)`).
+    pub abi_row_payload_bytes: usize,
+    /// Separate-array CUDA ABI total payload (`vocab_rank * abi_row_payload_bytes`).
+    pub abi_payload_bytes: usize,
+    /// Separate-array CUDA ABI row metadata (`vocab_rank * 21` bytes).
+    pub abi_row_meta_bytes: usize,
+    /// Modeled 4B-padded per-row stride (`pca_dim + groups * (G/4 + 4)`).
+    pub padded_row_stride_bytes: usize,
+    /// Modeled 4B-padded total payload (`vocab_rank * padded_row_stride_bytes`).
+    pub padded_payload_bytes: usize,
+    /// Modeled 4B-padded row metadata (`vocab_rank * 24`).
+    pub padded_row_meta_bytes: usize,
     /// Shared FP32 PCA basis `U_k` and mean vector `mean_w`.
     pub shared_basis_bytes: usize,
-    /// Total resident screen structures excluding retained BF16 weights.
-    pub total_screen_resident_bytes: usize,
-    /// Total VRAM bytes including retained BF16 weights.
-    pub total_resident_with_bf16_bytes: usize,
-    /// Per-step HBM streaming ratio (`bf16_bytes / (packed_payload_bytes + row_meta_bytes)`).
-    pub streaming_ratio: f64,
-    /// Payload-only ratio (`bf16_bytes / packed_payload_bytes`).
-    pub payload_ratio: f64,
+    /// Separate-array resident screen bytes excluding retained BF16 weights.
+    pub abi_screen_resident_bytes: usize,
+    /// Separate-array total resident bytes including retained BF16 weights.
+    pub abi_total_with_bf16_bytes: usize,
+    /// Modeled resident byte ratio (`bf16 / (abi_payload + abi_row_meta)`), unmeasured HBM.
+    pub modeled_stream_ratio: f64,
+    /// Modeled payload-only ratio (`bf16 / abi_payload`).
+    pub modeled_payload_ratio: f64,
 }
 
 impl HeadBudget {
-    /// Computes exact per-rank memory and streaming accounting for given dimensions.
+    /// Computes logical resident byte accounting before device allocator alignment.
     pub fn compute(vocab_rank: usize, hidden: usize, pca_dim: usize, group_size: usize) -> Self {
         let bf16_bytes = vocab_rank * hidden * 2;
         let groups = hidden / group_size;
         let pca_bytes = vocab_rank * pca_dim;
-        // Per group: 2-bit codes + F16 scale + u8 err + u8 pad.
-        let group_bytes = group_size / 4 + 4;
-        let packed_row_stride_bytes = pca_dim + groups * group_bytes;
-        let fwht2_bytes = vocab_rank * groups * group_bytes;
-        let packed_payload_bytes = pca_bytes + fwht2_bytes;
-        let row_meta_bytes = vocab_rank * DEVICE_ROW_META_BYTES;
+        // Separate CUDA arrays: 2-bit codes + F16 scale + u8 err.
+        let abi_group_bytes = group_size / 4 + 3;
+        let abi_row_payload_bytes = pca_dim + groups * abi_group_bytes;
+        let abi_payload_bytes = vocab_rank * abi_row_payload_bytes;
+        let abi_row_meta_bytes = vocab_rank * ABI_ROW_META_BYTES;
+
+        // Modeled 4B-padded layout adds 1B/group and 3B/row.
+        let padded_group_bytes = group_size / 4 + 4;
+        let padded_row_stride_bytes = pca_dim + groups * padded_group_bytes;
+        let padded_payload_bytes = vocab_rank * padded_row_stride_bytes;
+        let padded_row_meta_bytes = vocab_rank * PADDED_ROW_META_BYTES;
+
         let shared_basis_bytes = (pca_dim * hidden + hidden) * 4;
-        let total_screen_resident_bytes =
-            packed_payload_bytes + row_meta_bytes + shared_basis_bytes;
-        let total_resident_with_bf16_bytes = total_screen_resident_bytes + bf16_bytes;
-        let streaming_ratio = bf16_bytes as f64 / (packed_payload_bytes + row_meta_bytes) as f64;
-        let payload_ratio = bf16_bytes as f64 / packed_payload_bytes as f64;
+        let abi_screen_resident_bytes = abi_payload_bytes + abi_row_meta_bytes + shared_basis_bytes;
+        let abi_total_with_bf16_bytes = abi_screen_resident_bytes + bf16_bytes;
+        let modeled_stream_ratio =
+            bf16_bytes as f64 / (abi_payload_bytes + abi_row_meta_bytes) as f64;
+        let modeled_payload_ratio = bf16_bytes as f64 / abi_payload_bytes as f64;
         Self {
             vocab_rank,
             hidden,
@@ -75,19 +87,21 @@ impl HeadBudget {
             group_size,
             bf16_bytes,
             pca_bytes,
-            fwht2_bytes,
-            packed_row_stride_bytes,
-            packed_payload_bytes,
-            row_meta_bytes,
+            abi_row_payload_bytes,
+            abi_payload_bytes,
+            abi_row_meta_bytes,
+            padded_row_stride_bytes,
+            padded_payload_bytes,
+            padded_row_meta_bytes,
             shared_basis_bytes,
-            total_screen_resident_bytes,
-            total_resident_with_bf16_bytes,
-            streaming_ratio,
-            payload_ratio,
+            abi_screen_resident_bytes,
+            abi_total_with_bf16_bytes,
+            modeled_stream_ratio,
+            modeled_payload_ratio,
         }
     }
 
-    /// Exact Ling-3.2-Flash TP=4 budget (`39296 x 4096`, `k=256`, `G=256`).
+    /// Ling-3.2-Flash TP=4 budget (`39296 x 4096`, `k=256`, `G=256`).
     pub fn ling32_tp4() -> Self {
         Self::compute(39_296, 4_096, 256, 256)
     }
@@ -129,9 +143,9 @@ pub(crate) struct PackedRow {
 }
 
 impl PackedRow {
-    /// Packed device stride in bytes matching `HeadBudget::packed_row_stride_bytes`.
-    pub(crate) fn packed_stride_bytes(&self, group_size: usize) -> usize {
-        self.pca_q.len() + self.res_scales.len() * (group_size / 4 + 4)
+    /// Separate-array CUDA ABI payload bytes for this serialized row.
+    pub(crate) fn abi_payload_bytes(&self) -> usize {
+        self.pca_q.len() + self.res_codes.len() + self.res_scales.len() * 2 + self.res_errs.len()
     }
 }
 
@@ -539,9 +553,9 @@ impl PcaHead {
         }
     }
 
-    /// Packed device row stride in bytes for row 0.
-    pub fn packed_row_stride_bytes(&self) -> usize {
-        self.rows[0].packed_stride_bytes(self.group_size)
+    /// Separate-array CUDA ABI payload bytes measured on packed row 0.
+    pub fn abi_row_payload_bytes(&self) -> usize {
+        self.rows[0].abi_payload_bytes()
     }
 
     /// Exact sequential BF16 dot product for vocabulary row `id`.

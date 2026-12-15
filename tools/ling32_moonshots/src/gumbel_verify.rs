@@ -61,6 +61,64 @@ pub struct ShardHit {
     pub rescored: usize,
 }
 
+/// Distributed `top_k` support cutoff across TP shards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShardTopK {
+    /// Full support (`top_k == 0` or `top_k >= total_vocab`).
+    Unbounded,
+    /// Exact global `k`-th boundary `(global_id, logit)` under descending-logit, ascending-ID order.
+    Edge { global_id: u32, logit: f32 },
+    /// Globally verified fewer than `top_k` finite candidates exist.
+    AllFinite,
+}
+
+/// Merges per-shard local top-k lists into `(global_max, ShardTopK)`.
+pub fn merge_shard_cutoff(local_tops: &[Vec<(u32, f32)>], top_k: usize) -> (f32, ShardTopK) {
+    let mut all: Vec<(u32, f32)> = local_tops
+        .iter()
+        .flat_map(|v| v.iter().copied())
+        .filter(|&(_, z)| z.is_finite())
+        .collect();
+    if all.is_empty() {
+        return (f32::NEG_INFINITY, ShardTopK::AllFinite);
+    }
+    all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max_z = all[0].1;
+    if top_k == 0 {
+        (max_z, ShardTopK::Unbounded)
+    } else if all.len() >= top_k {
+        let edge = all[top_k - 1];
+        (
+            max_z,
+            ShardTopK::Edge {
+                global_id: edge.0,
+                logit: edge.1,
+            },
+        )
+    } else {
+        (max_z, ShardTopK::AllFinite)
+    }
+}
+
+/// Reduces per-shard `ShardHit` outputs by `(score, -global_token)`.
+pub fn reduce_shard_hits(hits: &[ShardHit]) -> u32 {
+    let mut best_gid = 0u32;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut found = false;
+    for hit in hits {
+        if hit.has_candidate
+            && (!found
+                || hit.score > best_score
+                || (hit.score == best_score && hit.global_token < best_gid))
+        {
+            best_score = hit.score;
+            best_gid = hit.global_token;
+            found = true;
+        }
+    }
+    best_gid
+}
+
 /// Result of speculative block verification with prefix short-circuiting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockHit {
@@ -279,6 +337,7 @@ pub(crate) fn sparse_from_screen(
         sc,
         cfg,
         arg.logit,
+        ShardTopK::Unbounded,
         Some((arg.token, arg.logit)),
         draft_hint,
     );
@@ -293,26 +352,82 @@ pub(crate) fn sparse_from_screen(
     }
 }
 
-/// Sparse Gumbel-Max on one TP shard given global `max_z`.
+/// Sparse Gumbel-Max or greedy draw on one TP shard.
+#[allow(clippy::too_many_arguments)]
 pub fn sparse_shard_from_max(
     head: &PcaHead,
     x: &[f32],
     sc: &ScreenRow,
     cfg: SparseSample,
     max_z: f32,
+    top_k_mode: ShardTopK,
     pre_seed: Option<(u32, f32)>,
     draft_hint: Option<u32>,
 ) -> ShardHit {
-    let floor = engine_floor(max_z, cfg.temp, cfg.min_p);
-    let scale = engine_fixed_scale(cfg.resolved_total_vocab(head.vocab));
+    // Dispatch greedy cleanly for `temp <= 0`, `NaN`, or empty/nonfinite support.
+    let greedy_fallback = cfg.temp <= 0.0 || cfg.temp.is_nan() || !max_z.is_finite();
+    if greedy_fallback {
+        let arg = head.argmax_from_screen(x, sc);
+        return ShardHit {
+            global_token: cfg.vocab_offset + arg.token,
+            score: f64::from(arg.logit),
+            has_candidate: arg.logit.is_finite(),
+            rescored: arg.rescored,
+        };
+    }
 
-    // Prune rows whose certified upper bound falls below floor.
+    let floor = engine_floor(max_z, cfg.temp, cfg.min_p);
+    // Empty candidate set (`min_p > 1.0`) falls back to global argmax.
+    if floor > max_z {
+        let arg = head.argmax_from_screen(x, sc);
+        return ShardHit {
+            global_token: cfg.vocab_offset + arg.token,
+            score: f64::from(arg.logit),
+            has_candidate: arg.logit.is_finite(),
+            rescored: arg.rescored,
+        };
+    }
+
+    let total_v = cfg.resolved_total_vocab(head.vocab);
+    if cfg.top_k > 0 && cfg.top_k < total_v {
+        assert!(
+            !matches!(top_k_mode, ShardTopK::Unbounded),
+            "top_k={} < total_vocab={} requires distributed ShardTopK::Edge or AllFinite",
+            cfg.top_k,
+            total_v
+        );
+    }
+
+    let scale = engine_fixed_scale(total_v);
+    let admits_exact = |gid: u32, z: f32| -> bool {
+        if !z.is_finite() || z < floor {
+            return false;
+        }
+        match top_k_mode {
+            ShardTopK::Unbounded | ShardTopK::AllFinite => true,
+            ShardTopK::Edge { global_id, logit } => z > logit || (z == logit && gid <= global_id),
+        }
+    };
+
+    // Prune rows whose upper bound misses floor or `top_k` edge.
     let mut eligible = Vec::new();
     for i in 0..head.vocab {
         let uz = sc.upper(i);
-        if !uz.is_finite() || uz >= f64::from(floor) {
+        if !uz.is_finite() {
             eligible.push(i as u32);
+            continue;
         }
+        if uz < f64::from(floor) {
+            continue;
+        }
+        if let ShardTopK::Edge { global_id, logit } = top_k_mode {
+            let gid = cfg.vocab_offset + i as u32;
+            let ez = f64::from(logit);
+            if uz < ez || (uz == ez && gid > global_id) {
+                continue;
+            }
+        }
+        eligible.push(i as u32);
     }
 
     if eligible.is_empty() {
@@ -360,14 +475,14 @@ pub fn sparse_shard_from_max(
                        best_gid: &mut u32,
                        best_score: &mut f64,
                        found: &mut bool| {
-        if !z.is_finite() || z < floor {
+        let gid = cfg.vocab_offset + local_id;
+        if !admits_exact(gid, z) {
             return;
         }
         let q = engine_fixed(engine_weight(z, max_z, cfg.temp), scale);
         if q == 0 {
             return;
         }
-        let gid = cfg.vocab_offset + local_id;
         let s = (q as f64).ln() + g;
         if !*found || s > *best_score || (s == *best_score && gid < *best_gid) {
             *best_score = s;

@@ -306,7 +306,7 @@ pub(crate) fn acc_abs_diff(acc: f32, x: f32, y: f32) -> f32 {
 
 /// Computes max KDA, conv, and MLA state diffs strictly.
 pub(crate) fn diff_states(a: &TrunkState, b: &TrunkState) -> (f32, f32, f32) {
-    if a.kda.len() != b.kda.len() || a.mla.len() != b.mla.len() {
+    if a.kda.len() != b.kda.len() || a.mla.len() != b.mla.len() || a.kda.len() != a.mla.len() {
         return (f32::INFINITY, f32::INFINITY, f32::INFINITY);
     }
     let mut max_kda = 0.0f32;
@@ -353,7 +353,10 @@ pub(crate) fn diff_states(a: &TrunkState, b: &TrunkState) -> (f32, f32, f32) {
         }
         match (&a.mla[l], &b.mla[l]) {
             (Some(ma), Some(mb)) => {
-                if ma.c_kv.len() != mb.c_kv.len() || ma.k_pe.len() != mb.k_pe.len() {
+                if ma.c_kv.len() != ma.k_pe.len()
+                    || mb.c_kv.len() != mb.k_pe.len()
+                    || ma.c_kv.len() != mb.c_kv.len()
+                {
                     max_mla = f32::INFINITY;
                 } else {
                     for t in 0..ma.c_kv.len() {

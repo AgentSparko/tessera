@@ -1,5 +1,6 @@
 //! Track 8 R&D moonshot prototypes for Ling-3.2-Flash.
 
+pub mod cuda_oracle;
 pub mod gumbel_verify;
 pub mod math;
 pub mod moe_tail_prune;
