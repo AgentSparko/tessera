@@ -205,7 +205,7 @@ fn rope_tail_parity() {
         let dev = Device::default()
             .on(plat.clone())
             .pinned(Pins::default().activations(io).outputs(io));
-        let plan = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert!(plan.steps.iter().any(|s| s.rule == "fast_ds41_rope_tail"));
         let raw: Vec<f32> = (0..rows * heads.unwrap_or(1) as usize * dim)
             .map(|_| rng.draw())
