@@ -46,6 +46,63 @@ TESSERA_FN float da_wsum(float v) {
     return v;
 }
 
+// Decodes 4 packed bytes (8 E2M1 nibbles) scaled by `sc`.
+TESSERA_FN void da_decode8_nvfp4(u32 q, float sc, float dst[8]) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    u32 h0, h1, h2, h3;
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+    u32 sh = u32(mma::f32_to_f16(sc));
+    sh |= sh << 16u;
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h0) : "r"(sh));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h1) : "r"(sh));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h2) : "r"(sh));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h3) : "r"(sh));
+    dst[0] = mma::f16_to_f32(h0 & 0xFFFFu); dst[1] = mma::f16_to_f32(h0 >> 16u);
+    dst[2] = mma::f16_to_f32(h1 & 0xFFFFu); dst[3] = mma::f16_to_f32(h1 >> 16u);
+    dst[4] = mma::f16_to_f32(h2 & 0xFFFFu); dst[5] = mma::f16_to_f32(h2 >> 16u);
+    dst[6] = mma::f16_to_f32(h3 & 0xFFFFu); dst[7] = mma::f16_to_f32(h3 >> 16u);
+#else
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 b = (q >> (i << 3u)) & 0xFFu;
+        dst[2u * i] = prim::from_e2m1(b & 0xFu) * sc;
+        dst[2u * i + 1u] = prim::from_e2m1(b >> 4u) * sc;
+    }
+#endif
+}
+
+// Decodes 4 packed NVFP4 bytes into 8 packed BF16 values.
+TESSERA_FN uint4 da_decode8_nvfp4_bf16(u32 q, u32 sh16, float sc) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    (void)sc;
+    u32 h0, h1, h2, h3;
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h0) : "r"(sh16));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h1) : "r"(sh16));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h2) : "r"(sh16));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h3) : "r"(sh16));
+    return make_uint4(
+        mma::f32x2_to_bf16x2(mma::f16_to_f32(h0 & 0xFFFFu), mma::f16_to_f32(h0 >> 16u)),
+        mma::f32x2_to_bf16x2(mma::f16_to_f32(h1 & 0xFFFFu), mma::f16_to_f32(h1 >> 16u)),
+        mma::f32x2_to_bf16x2(mma::f16_to_f32(h2 & 0xFFFFu), mma::f16_to_f32(h2 >> 16u)),
+        mma::f32x2_to_bf16x2(mma::f16_to_f32(h3 & 0xFFFFu), mma::f16_to_f32(h3 >> 16u)));
+#else
+    (void)sh16;
+    float v[8];
+    da_decode8_nvfp4(q, sc, v);
+    return make_uint4(prim::to_bf16x2(v[0], v[1]), prim::to_bf16x2(v[2], v[3]),
+                      prim::to_bf16x2(v[4], v[5]), prim::to_bf16x2(v[6], v[7]));
+#endif
+}
+
 // Loads 8 floats from f32/bf16/fp8/nvfp4_g16 at 8-aligned offset.
 TESSERA_FN void da_ld8(const u8* buf, u64 off, u32 fmt, float dst[8]) {
     if (fmt == 0u) {
@@ -71,13 +128,14 @@ TESSERA_FN void da_ld8(const u8* buf, u64 off, u32 fmt, float dst[8]) {
         const u8* p = buf + (off >> 4u) * 9ull;
         float sc = prim::from_e4m3(p[0]);
         u32 bo = 1u + (static_cast<u32>(off & 15u) >> 1u);
-#pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            u32 b = p[bo + i];
-            dst[2u * i] = prim::from_e2m1(b & 0xfu) * sc;
-            dst[2u * i + 1u] = prim::from_e2m1(b >> 4u) * sc;
-        }
+        u32 q = u32(p[bo]) | (u32(p[bo + 1u]) << 8u) | (u32(p[bo + 2u]) << 16u) | (u32(p[bo + 3u]) << 24u);
+        da_decode8_nvfp4(q, sc, dst);
     }
+}
+
+TESSERA_FN void da_st2(void* p, u64 idx, float a, float b, u32 fmt) {
+    if (fmt == 1u) *reinterpret_cast<u32*>(static_cast<u16*>(p) + idx) = mma::f32x2_to_bf16x2(a, b);
+    else *reinterpret_cast<float2*>(static_cast<float*>(p) + idx) = make_float2(a, b);
 }
 
 TESSERA_FN uint4 da_ld8_bf16(const u8* buf, u64 off, u32 fmt) {
@@ -287,9 +345,15 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
 
 struct alignas(16) DaTcSmem {
     u16 kv[DA_BK][DA_D + 8u];
-    float sc[4][16][16];
-    u16 p[16][16];
-    float m[16], l[16], corr[16];
+    union alignas(16) {
+        u32 raw[DA_BK][72u];
+        float sc[8u][16u][16u];
+    };
+    u16 p[16u][16u];
+    const u8* kptr[DA_BK];
+    u64 kbase[DA_BK];
+    float m[16u], l[16u], corr[16u];
+    u8 kfmt[DA_BK];
     u8 valid[DA_BK];
 };
 
@@ -375,27 +439,62 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
 
     for (u32 k0 = ks; k0 < ke; k0 += DA_BK) {
         u32 kt = min(ke - k0, DA_BK);
-        if (k0 >= n_swa) {
-            u32 any_v = 0u;
-            if (tid < kt) {
-                u32 j = a.ids[id_base + u64(k0 + tid - n_swa)];
-                any_v = (j < klen) ? 1u : 0u;
-            }
-            if (__syncthreads_or(any_v) == 0) continue;
+        u32 any_v = 0u;
+        if (tid < DA_BK) {
+            const u8* kp = nullptr;
+            u64 kb = 0ull;
+            u32 kf = 0u;
+            bool ok = (tid < kt) && da_resolve_key(a, s, lo, n_swa, klen, id_base, k0 + tid, kp, kb, kf);
+            sm.kptr[tid] = kp;
+            sm.kbase[tid] = kb;
+            sm.kfmt[tid] = u8(kf);
+            sm.valid[tid] = ok ? 1u : 0u;
+            any_v = ok ? 1u : 0u;
         }
-        // Load kt x 512 KV rows into shared memory.
-        u32 c8 = tid & 63u;
-        u32 r0 = tid >> 6u;
+        if (__syncthreads_or(any_v) == 0) continue;
+
+        // Warp-coalesced 16B load and decode into shared BF16 KV.
 #pragma unroll
-        for (u32 st = 0u; st < 4u; st++) {
-            u32 r = r0 + st * 4u;
-            const u8* kptr = nullptr;
-            u64 kbase = 0ull;
-            u32 kfmt = 0u;
-            bool ok = (r < kt) && da_resolve_key(a, s, lo, n_swa, klen, id_base, k0 + r, kptr, kbase, kfmt);
-            if (c8 == 0u) sm.valid[r] = ok ? 1u : 0u;
-            uint4 v = ok ? da_ld8_bf16(kptr, kbase + u64(c8) * 8ull, kfmt) : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&sm.kv[r][c8 * 8u]) = v;
+        for (u32 rep = 0u; rep < 2u; rep++) {
+            u32 r = (warp << 1u) + rep;
+            if (sm.valid[r] == 0u) {
+                *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u + 8u]) = make_uint4(0u, 0u, 0u, 0u);
+                continue;
+            }
+            const u8* kp = sm.kptr[r];
+            u64 kb = sm.kbase[r];
+            u32 kf = u32(sm.kfmt[r]);
+            if (kf == 4u) {
+                const u8* rp = kp + (kb >> 4u) * 9ull;
+                if ((reinterpret_cast<u64>(rp) & 15ull) == 0ull) {
+                    if (lane < 18u) {
+                        uint4 v = __ldg(reinterpret_cast<const uint4*>(rp) + lane);
+                        *reinterpret_cast<uint4*>(&sm.raw[r][lane * 4u]) = v;
+                    }
+                    __syncwarp();
+                    u32 bo = lane * 9u;
+                    const u8* sb = reinterpret_cast<const u8*>(sm.raw[r]);
+                    float sc_f = prim::from_e4m3(sb[bo]);
+                    u32 sh16 = u32(mma::f32_to_f16(sc_f));
+                    sh16 |= sh16 << 16u;
+                    u32 b1 = bo + 1u, w0 = b1 >> 2u, sh = (b1 & 3u) << 3u;
+                    u32 q0 = sh ? __funnelshift_r(sm.raw[r][w0], sm.raw[r][w0 + 1u], sh) : sm.raw[r][w0];
+                    u32 q1 = sh ? __funnelshift_r(sm.raw[r][w0 + 1u], sm.raw[r][w0 + 2u], sh) : sm.raw[r][w0 + 1u];
+                    *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u]) = da_decode8_nvfp4_bf16(q0, sh16, sc_f);
+                    *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u + 8u]) = da_decode8_nvfp4_bf16(q1, sh16, sc_f);
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u]) = da_ld8_bf16(kp, kb + u64(lane) * 16ull, kf);
+                    *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u + 8u]) = da_ld8_bf16(kp, kb + u64(lane) * 16ull + 8ull, kf);
+                }
+            } else if (kf == 1u) {
+                const u16* p16 = reinterpret_cast<const u16*>(kp) + kb + u64(lane) * 16ull;
+                *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u]) = __ldg(reinterpret_cast<const uint4*>(p16));
+                *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u + 8u]) = __ldg(reinterpret_cast<const uint4*>(p16 + 8u));
+            } else {
+                *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u]) = da_ld8_bf16(kp, kb + u64(lane) * 16ull, kf);
+                *reinterpret_cast<uint4*>(&sm.kv[r][lane * 16u + 8u]) = da_ld8_bf16(kp, kb + u64(lane) * 16ull + 8ull, kf);
+            }
         }
         __syncthreads();
 
@@ -409,20 +508,10 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
             attn_mma<true>(s0, qr[ks_i], b);
             attn_mma<true>(s1, qr[ks_i], b + 2u);
         }
-        if (warp < 4u) {
-            sm.sc[warp][rg][col] = s0[0]; sm.sc[warp][rg][col + 1u] = s0[1];
-            sm.sc[warp][rg + 8u][col] = s0[2]; sm.sc[warp][rg + 8u][col + 1u] = s0[3];
-            sm.sc[warp][rg][8u + col] = s1[0]; sm.sc[warp][rg][8u + col + 1u] = s1[1];
-            sm.sc[warp][rg + 8u][8u + col] = s1[2]; sm.sc[warp][rg + 8u][8u + col + 1u] = s1[3];
-        }
-        __syncthreads();
-        if (warp >= 4u) {
-            u32 w4 = warp - 4u;
-            sm.sc[w4][rg][col] += s0[0]; sm.sc[w4][rg][col + 1u] += s0[1];
-            sm.sc[w4][rg + 8u][col] += s0[2]; sm.sc[w4][rg + 8u][col + 1u] += s0[3];
-            sm.sc[w4][rg][8u + col] += s1[0]; sm.sc[w4][rg][8u + col + 1u] += s1[1];
-            sm.sc[w4][rg + 8u][8u + col] += s1[2]; sm.sc[w4][rg + 8u][8u + col + 1u] += s1[3];
-        }
+        sm.sc[warp][rg][col] = s0[0]; sm.sc[warp][rg][col + 1u] = s0[1];
+        sm.sc[warp][rg + 8u][col] = s0[2]; sm.sc[warp][rg + 8u][col + 1u] = s0[3];
+        sm.sc[warp][rg][8u + col] = s1[0]; sm.sc[warp][rg][8u + col + 1u] = s1[1];
+        sm.sc[warp][rg + 8u][8u + col] = s1[2]; sm.sc[warp][rg + 8u][8u + col + 1u] = s1[3];
         __syncthreads();
 
         // Reduce warps across D and update online softmax.
@@ -432,7 +521,7 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
         if (sm.valid[kk] != 0u) {
             float sum = 0.0f;
 #pragma unroll
-            for (u32 w = 0u; w < 4u; w++) sum += sm.sc[w][hh][kk];
+            for (u32 w = 0u; w < 8u; w++) sum += sm.sc[w][hh][kk];
             logit = sum * qs;
         }
         // Warp-half (16-lane) max over kk = 0..15.
@@ -479,7 +568,6 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
             attn_mma<true>(acc[dp * 2u], pa, vb);
             attn_mma<true>(acc[dp * 2u + 1u], pa, vb + 2u);
         }
-        __syncthreads();
     }
 
     // Store O[16, 64] per warp.
@@ -499,10 +587,8 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
 #pragma unroll
     for (u32 n = 0u; n < 8u; n++) {
         u32 d = d_base + n * 8u + col;
-        da_st_f(a.out, ob0 + d, acc[n][0] * inv0, ofmt);
-        da_st_f(a.out, ob0 + d + 1u, acc[n][1] * inv0, ofmt);
-        da_st_f(a.out, ob8 + d, acc[n][2] * inv8, ofmt);
-        da_st_f(a.out, ob8 + d + 1u, acc[n][3] * inv8, ofmt);
+        da_st2(a.out, ob0 + d, acc[n][0] * inv0, acc[n][1] * inv0, ofmt);
+        da_st2(a.out, ob8 + d, acc[n][2] * inv8, acc[n][3] * inv8, ofmt);
     }
 }
 
@@ -572,8 +658,8 @@ TESSERA_FN void da_gen(const DaArgs& a) {
 
 }  // namespace
 
-#define DA_ENTRY(NAME, CALL)                                                                       \
-    extern "C" __global__ __launch_bounds__(DA_THREADS) void NAME(                                 \
+#define DA_ENTRY(NAME, CALL, MIN_BLK)                                                              \
+    extern "C" __global__ __launch_bounds__(DA_THREADS, MIN_BLK) void NAME(                        \
         const void* q, const u8* swa, const u8* comp, const u32* ids, const float* sinks,          \
         const u32* slots, const u32* positions, void* out, const u32* swa_pt, const u32* comp_pt,  \
         float scale, u32 seqs, u32 rows, u32 live_ctx, u32 heads, u32 splits,                      \
@@ -587,9 +673,9 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         CALL(a);                                                                                   \
     }
 
-DA_ENTRY(tessera_ds41_da_dec512, da_dec512)
-DA_ENTRY(tessera_ds41_da_tc512, da_tc512)
-DA_ENTRY(tessera_ds41_da_gen, da_gen)
+DA_ENTRY(tessera_ds41_da_dec512, da_dec512, 1)
+DA_ENTRY(tessera_ds41_da_tc512, da_tc512, 2)
+DA_ENTRY(tessera_ds41_da_gen, da_gen, 1)
 
 extern "C" __global__ __launch_bounds__(DA_THREADS) void tessera_ds41_da_merge(
     const float* partials, const float* sinks, void* out,

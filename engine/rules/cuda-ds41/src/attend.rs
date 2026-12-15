@@ -94,7 +94,7 @@ struct Ds41DaStep {
 fn da_needs(k: &Ds41DaStep) -> Needs {
     let smem = match k.mode {
         0 => 17 * 1024,
-        1 => 22 * 1024,
+        1 => 26 * 1024,
         _ => 64,
     };
     Needs {
