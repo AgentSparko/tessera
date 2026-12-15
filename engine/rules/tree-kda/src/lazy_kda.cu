@@ -25,8 +25,13 @@ struct alignas(16) LkdaSmem {
     float k_buf[LKDA_MAX_M][LKDA_DK];
     float c_sol[LKDA_MAX_M][LKDA_VTILE];
     float h_q[LKDA_MAX_M][LKDA_VTILE];
-    float mat_l[LKDA_MAX_M][LKDA_MAX_M];
-    float mat_a[LKDA_MAX_M][LKDA_MAX_M];
+    union {
+        struct {
+            float l[LKDA_MAX_M][LKDA_MAX_M];
+            float a[LKDA_MAX_M][LKDA_MAX_M];
+        } wy;
+        float slow_s[LKDA_DK][LKDA_VTILE];
+    } mat;
     float red_k[8][LKDA_VTILE];
     float red_q[8][LKDA_VTILE];
     float tmp_q[LKDA_DK];
@@ -433,8 +438,8 @@ TESSERA_FN void lkda_run(
                         (sm.red_k[0][1] + sm.red_k[1][1]) + (sm.red_k[2][1] + sm.red_k[3][1]);
                     float tqa =
                         (sm.red_q[0][1] + sm.red_q[1][1]) + (sm.red_q[2][1] + sm.red_q[3][1]);
-                    sm.mat_l[r][j] = (j < r) ? (sm.beta[r] * tk) : 0.0f;
-                    sm.mat_a[r][j] = tq;
+                    sm.mat.wy.l[r][j] = (j < r) ? (sm.beta[r] * tk) : 0.0f;
+                    sm.mat.wy.a[r][j] = tq;
                     if ((j < r && lkda_can(tk, tka)) || lkda_can(tq, tqa)) {
                         cancel = true;
                     }
@@ -452,7 +457,7 @@ TESSERA_FN void lkda_run(
                 while (smask != 0u) {
                     u32 j = u32(__ffs(int(smask)) - 1);
                     smask &= (smask - 1u);
-                    float lj = sm.mat_l[r][j], cj = sm.c_sol[j][j_sub], t = lj * cj;
+                    float lj = sm.mat.wy.l[r][j], cj = sm.c_sol[j][j_sub], t = lj * cj;
                     if (!lkda_nz_ok(t, lj, cj)) cancel = true;
                     val -= t;
                     l1 += fabsf(t);
@@ -470,7 +475,7 @@ TESSERA_FN void lkda_run(
                 while (amask != 0u) {
                     u32 j = u32(__ffs(int(amask)) - 1);
                     amask &= (amask - 1u);
-                    float aj = sm.mat_a[r][j], cj = sm.c_sol[j][j_sub], t = aj * cj;
+                    float aj = sm.mat.wy.a[r][j], cj = sm.c_sol[j][j_sub], t = aj * cj;
                     if (!lkda_nz_ok(t, aj, cj)) cancel = true;
                     acc += t;
                     l1 += fabsf(t);
@@ -527,41 +532,30 @@ TESSERA_FN void lkda_run(
                         cur_s[u] = fmaf(sm.k_buf[a][d], ca, cur_s[u] * sm.c_cum[a][d]);
                     }
                 }
-                float hk = 0.0f;
 #pragma unroll
                 for (u32 u = 0u; u < 16u; u++) {
                     u32 d = (k_part << 4u) + u;
-                    cur_s[u] *= sm.c_cum[r][d];
-                    hk = fmaf(sm.k_buf[r][d], cur_s[u], hk);
+                    sm.mat.slow_s[d][j_sub] = cur_s[u] * sm.c_cum[r][d];
                 }
-                sm.red_k[k_part][j_sub] = hk;
-            } else {
-                sm.red_k[k_part][j_sub] = 0.0f;
             }
             __syncthreads();
-            if (k_part == 0u) {
-                float sh_k = lkda_sum8(sm.red_k, j_sub);
+            if (k_part == 0u && col_ok) {
+                float sh_k = 0.0f;
+                for (u32 d = 0u; d < LKDA_DK; d++) {
+                    sh_k = fmaf(sm.k_buf[r][d], sm.mat.slow_s[d][j_sub], sh_k);
+                }
                 u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
-                float vv = col_ok ? lkda_ld<HAS_BF16>(v, vo, bf_v) : 0.0f;
+                float vv = lkda_ld<HAS_BF16>(v, vo, bf_v);
                 float cv = sm.beta[r] * (vv - sh_k);
                 sm.c_sol[r][j_sub] = cv;
-                if (col_ok && next_c != nullptr) next_c[vo] = cv;
-            }
-            __syncthreads();
-            if (col_ok) {
-                float cv = sm.c_sol[r][j_sub], hq = 0.0f;
-#pragma unroll
-                for (u32 u = 0u; u < 16u; u++) {
-                    u32 d = (k_part << 4u) + u;
-                    cur_s[u] = fmaf(sm.k_buf[r][d], cv, cur_s[u]);
-                    hq = fmaf(sm.tmp_q[d], cur_s[u], hq);
+                if (next_c != nullptr) next_c[vo] = cv;
+                float sh_q = 0.0f;
+                for (u32 d = 0u; d < LKDA_DK; d++) {
+                    float sv = fmaf(sm.k_buf[r][d], cv, sm.mat.slow_s[d][j_sub]);
+                    sh_q = fmaf(sm.tmp_q[d], sv, sh_q);
                 }
-                sm.red_q[k_part][j_sub] = hq;
-            } else {
-                sm.red_q[k_part][j_sub] = 0.0f;
+                sm.h_q[r][j_sub] = sh_q;
             }
-            __syncthreads();
-            if (k_part == 0u) sm.h_q[r][j_sub] = lkda_sum8(sm.red_q, j_sub);
             __syncthreads();
         }
     }
