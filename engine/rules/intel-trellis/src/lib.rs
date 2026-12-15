@@ -3,6 +3,8 @@
 mod decode;
 mod mix;
 mod moe_decode;
+#[cfg(test)]
+mod narrow_test;
 mod picked;
 #[cfg(test)]
 mod plan_test;
@@ -180,11 +182,17 @@ pub(crate) fn dense_meta_stripes(
 }
 
 /// Picked source for one codebook, stripe count and tile read.
-pub(crate) fn picked_meta(k2: u32, book: u32, stripes: usize, tile_read: usize) -> &'static Picked {
+pub(crate) fn picked_meta(
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    narrow: usize,
+) -> &'static Picked {
     static CACHE: std::sync::OnceLock<PickedCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (k2, book, stripes, tile_read);
+    let key = (k2, book, stripes, tile_read, narrow);
     if let Some(hit) = guard.get(&key) {
         return hit;
     }
@@ -195,6 +203,7 @@ pub(crate) fn picked_meta(k2: u32, book: u32, stripes: usize, tile_read: usize) 
          #define TRELLIS_BOOK {book}u\n\
          #define TRELLIS_PICKED_STRIPES {stripes}u\n\
          #define TRELLIS_PICKED_READ {tile_read}u\n\
+         #define TRELLIS_NARROW_SHORT {narrow}u\n\
          #define INTEL_TRELLIS_PICKED_ENTRY {PICKED_ENTRY}\n\
          #define INTEL_TRELLIS_PICKED_SPLIT {split}\n\
          #define INTEL_TRELLIS_PICKED_RED {red}\n\
@@ -220,4 +229,4 @@ pub(crate) struct Picked {
 }
 
 type PickedCache =
-    std::sync::Mutex<std::collections::HashMap<(u32, u32, usize, usize), &'static Picked>>;
+    std::sync::Mutex<std::collections::HashMap<(u32, u32, usize, usize, usize), &'static Picked>>;

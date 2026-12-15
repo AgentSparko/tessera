@@ -224,6 +224,16 @@ static inline float te4m3_fast_f16(uint h) {
     return (float)(((h & 0x7C00u) < 0x2400u) ? s : as_half((ushort)r));
 }
 
+// The same narrow on one path, sign restored last.
+static inline float te4m3_short(half hx) {
+    ushort h = as_ushort(hx);
+    ushort sg = (ushort)(h & (ushort)0x8000u);
+    ushort e = max((ushort)(h & (ushort)0x7C00u), (ushort)0x2400u);
+    half s = as_half((ushort)(sg | e));
+    half r = fma(s, (half)(-128.0f), fma(s, (half)128.0f, hx));
+    return (float)as_half((ushort)(as_ushort(r) | sg));
+}
+
 // The same narrow for two f16 patterns, one shared round.
 static inline float2 te4m3_fast_f16x2(uint h01) {
     uint r = (h01 + 0x003F003Fu + ((h01 >> 7u) & 0x00010001u)) & 0xFF80FF80u;
@@ -248,7 +258,18 @@ static inline float2 te4m3_fast_f16x2(uint h01) {
         (V1) = w_.s1;                                                           \
     } while (0)
 
-// PMCGX weights of one state, one shared round.
+// `TRELLIS_NARROW_SHORT == 1` narrows each half on one path.
+#ifndef TRELLIS_NARROW_SHORT
+#define TRELLIS_NARROW_SHORT 0u
+#endif
+#if TRELLIS_NARROW_SHORT == 1u
+#define TRELLIS_NARROW_PAIR(H0, H1)                                             \
+    ((float2)(te4m3_short(as_half((ushort)(H0))), te4m3_short(as_half((ushort)(H1)))))
+#else
+#define TRELLIS_NARROW_PAIR(H0, H1) te4m3_fast_f16x2(((H1) << 16u) | (H0))
+#endif
+
+// PMCGX weights of one state, one narrow per half.
 #define TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1)                                     \
     do {                                                                        \
         uint pa_ = (ST0) * TRELLIS_MCG, pb_ = (ST0) * TRELLIS_PMCG2;            \
@@ -256,7 +277,7 @@ static inline float2 te4m3_fast_f16x2(uint h01) {
                                 ((pb_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u);    \
         uint h1_ = TRELLIS_HADD(((pa_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u,     \
                                 (pb_ & 0x8FFF8FFFu) ^ 0x3B603B60u);             \
-        float2 w_ = te4m3_fast_f16x2((h1_ << 16u) | h0_);                       \
+        float2 w_ = TRELLIS_NARROW_PAIR(h0_, h1_);                              \
         (V0) = w_.s0;                                                           \
         (V1) = w_.s1;                                                           \
         (void)(ST1);                                                            \

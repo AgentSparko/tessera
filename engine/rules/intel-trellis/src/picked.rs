@@ -26,6 +26,10 @@ tessera_lower::knob_table! {
     min_wgs = 512, knob 1..=512;
     group_bytes = 32768, knob 4096..=524288;
     tile_read = 1, knob 0..=1;
+    // The two-path narrow stays while this is 0.
+    narrow = 0, knob 0..=1;
+    // The single-path narrow ships on the `0xe223` chip entry.
+    narrow = 1, chip "0xe223";
 }
 
 /// Weight bytes one group reads per 128-channel block.
@@ -114,6 +118,11 @@ pub(crate) fn picked_read(tune: &PickedTune, k2: u32) -> usize {
     usize::from(tune.tile_read() != 0 && matches!(k2, 4 | 6 | 8))
 }
 
+/// Single-path narrow for the paired MCG book.
+pub(crate) fn picked_narrow(tune: &PickedTune, book: u32) -> usize {
+    usize::from(tune.narrow() != 0 && book == 2)
+}
+
 /// Bytes one thread waits on during a prefetch batch.
 pub(crate) fn picked_flight(k2: u32) -> f64 {
     let words = if k2 > 4 { 2.0 } else { 1.0 };
@@ -154,6 +163,7 @@ struct Site {
     book: u32,
     stripes: usize,
     tile_read: usize,
+    narrow: usize,
     x_bf16: bool,
     y_bf16: bool,
     form: &'static dyn Stored,
@@ -206,6 +216,7 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
         stripes: picked_stripes(&tune, site.k, site.n, site.repeat, k2)
             .min(picked_stripe_cap(site.rows)),
         tile_read: picked_read(&tune, k2),
+        narrow: picked_narrow(&tune, book),
         x_bf16: site.x_bf16,
         y_bf16: site.y_bf16,
         form: site.form,
@@ -227,7 +238,7 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
     launches = picked_launches,
     shape = picked_shape(self),
     load = picked_load,
-    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.tile_read, self.turn.is_some(), self.x_bf16, self.y_bf16), self.form.name())),
+    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.tile_read, self.narrow, self.turn.is_some(), self.x_bf16, self.y_bf16), self.form.name())),
 )]
 struct IntelPicked {
     picks: usize,
@@ -241,6 +252,7 @@ struct IntelPicked {
     k2: u32,
     book: u32,
     tile_read: usize,
+    narrow: usize,
     turn: Option<[T; 2]>,
     x_bf16: bool,
     y_bf16: bool,
@@ -250,7 +262,7 @@ struct IntelPicked {
 fn picked_source(k: &IntelPicked) -> Source {
     Source::only(
         Backend::Intel,
-        picked_meta(k.k2, k.book, 1, k.tile_read).text,
+        picked_meta(k.k2, k.book, 1, k.tile_read, k.narrow).text,
         PICKED_ENTRY,
     )
 }
@@ -379,7 +391,7 @@ fn picked_trip() -> Ops {
     launches = split_launches,
     shape = split_shape(self),
     load = split_load,
-    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.stripes, self.tile_read, self.turn.is_some(), self.x_bf16), self.form.name())),
+    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.stripes, self.tile_read, self.narrow, self.turn.is_some(), self.x_bf16), self.form.name())),
 )]
 struct IntelPickedSplit {
     picks: usize,
@@ -393,17 +405,18 @@ struct IntelPickedSplit {
     book: u32,
     stripes: usize,
     tile_read: usize,
+    narrow: usize,
     turn: Option<T>,
     x_bf16: bool,
     form: &'static dyn Stored,
 }
 
 fn split_entry(k: &IntelPickedSplit) -> &'static str {
-    picked_meta(k.k2, k.book, k.stripes, k.tile_read).split
+    picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow).split
 }
 
 fn split_source(k: &IntelPickedSplit) -> Source {
-    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read);
+    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow);
     Source::only(Backend::Intel, spec.text, spec.split)
 }
 
@@ -472,7 +485,7 @@ fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
     launches = red_launches,
     shape = red_shape(self),
     load = red_load,
-    load_key = load_key(((self.picks, self.n, self.count, self.first, self.k2, self.book), (self.stripes, self.tile_read, self.turn.is_some(), self.y_bf16))),
+    load_key = load_key(((self.picks, self.n, self.count, self.first, self.k2, self.book), (self.stripes, self.tile_read, self.narrow, self.turn.is_some(), self.y_bf16))),
 )]
 struct IntelPickedRed {
     picks: usize,
@@ -484,16 +497,17 @@ struct IntelPickedRed {
     book: u32,
     stripes: usize,
     tile_read: usize,
+    narrow: usize,
     turn: Option<T>,
     y_bf16: bool,
 }
 
 fn red_entry(k: &IntelPickedRed) -> &'static str {
-    picked_meta(k.k2, k.book, k.stripes, k.tile_read).red
+    picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow).red
 }
 
 fn red_source(k: &IntelPickedRed) -> Source {
-    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read);
+    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow);
     Source::only(Backend::Intel, spec.text, spec.red)
 }
 
@@ -564,6 +578,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             book: s.book,
             stripes: s.stripes,
             tile_read: s.tile_read,
+            narrow: s.narrow,
             turn: s.turn.map(|[suh, _]| suh),
             x_bf16: s.x_bf16,
             form: s.form,
@@ -578,6 +593,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             book: s.book,
             stripes: s.stripes,
             tile_read: s.tile_read,
+            narrow: s.narrow,
             turn: s.turn.map(|[_, svh]| svh),
             y_bf16: s.y_bf16,
         };
@@ -606,6 +622,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k2: s.k2,
         book: s.book,
         tile_read: s.tile_read,
+        narrow: s.narrow,
         turn: s.turn,
         x_bf16: s.x_bf16,
         y_bf16: s.y_bf16,
