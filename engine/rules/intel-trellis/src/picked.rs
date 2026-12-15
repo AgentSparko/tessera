@@ -13,7 +13,7 @@ use crate::decode::{dense_flags, red_cost};
 use crate::standalone::standalone_pre_eligible;
 use crate::{
     BLOCK, INTEL_LACKS, PICKED_ENTRY, PICKED_SLM, PICKED_SPLIT_SLM, THREADS, parse_book,
-    picked_meta, prefill_half_ok,
+    picked_fold_meta, picked_meta, prefill_half_ok,
 };
 
 tessera_lower::knob_table! {
@@ -30,6 +30,10 @@ tessera_lower::knob_table! {
     narrow = 0, knob 0..=1;
     // The single-path narrow ships on the `0xe223` chip entry.
     narrow = 1, chip "0xe223";
+    // The one-row entries stay while this is 0.
+    fold = 0, knob 0..=1;
+    // Same-expert rows share one walk on the `0xe223` chip entry.
+    fold = 1, chip "0xe223";
 }
 
 /// Weight bytes one group reads per 128-channel block.
@@ -50,6 +54,40 @@ fn picked_allowed() -> bool {
 fn picked_on(tree: &Tree, rows: usize) -> bool {
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     tune.on() == 1 && picked_allowed()
+}
+
+/// Runtime kill switch for the expert-bucketed multi-row fold.
+pub(crate) const PICKED_FOLD_KILL: &str = "TESSERA_DISABLE_TRELLIS_PICKED_FOLD";
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the picked fold"
+)]
+fn fold_allowed() -> bool {
+    std::env::var_os(PICKED_FOLD_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
+/// Rows one fold tile carries through its expert's weight stream.
+const PICKED_FOLD_BM: usize = 4;
+
+/// Group memory of one fold group: staged rows and ids.
+fn picked_fold_slm(bm: usize) -> usize {
+    bm * 128 * 4 + (4 * bm).next_multiple_of(32)
+}
+
+/// Tokens whose picks one site decodes, from the ids.
+fn site_tokens(tree: &Tree, ids: T, picks: usize, repeat: usize) -> usize {
+    match tree.node(ids).shape.as_slice() {
+        [tokens, _] => *tokens,
+        _ => picks / repeat.max(1),
+    }
+}
+
+/// Rows of one fold tile, zero for the split walk.
+fn picked_fold_rows(tune: &PickedTune, k2: u32, stripes: usize, tokens: usize) -> usize {
+    // The fold copies the three-bit split walk: it needs stripes.
+    let fits = k2 == 6 && stripes > 1 && tokens > 1;
+    usize::from(tune.fold() != 0 && fold_allowed() && fits) * PICKED_FOLD_BM
 }
 
 /// Bytes one thread waits on at a time.
@@ -164,6 +202,7 @@ struct Site {
     stripes: usize,
     tile_read: usize,
     narrow: usize,
+    fold3: usize,
     x_bf16: bool,
     y_bf16: bool,
     form: &'static dyn Stored,
@@ -198,6 +237,9 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
     let turn = site.turned.then(|| [reads[3], reads[4]]);
     let target = tessera_lower::plan_target(tree, site.rows);
     let tune = PickedTune::at(&tree.knobs, target);
+    let stripes =
+        picked_stripes(&tune, site.k, site.n, site.repeat, k2).min(picked_stripe_cap(site.rows));
+    let tokens = site_tokens(tree, reads[2], site.rows, site.repeat);
     Some(Site {
         x: reads[0],
         w: reads[1],
@@ -213,10 +255,10 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
         repeat: site.repeat,
         k2,
         book,
-        stripes: picked_stripes(&tune, site.k, site.n, site.repeat, k2)
-            .min(picked_stripe_cap(site.rows)),
+        stripes,
         tile_read: picked_read(&tune, k2),
         narrow: picked_narrow(&tune, book),
+        fold3: picked_fold_rows(&tune, k2, stripes, tokens),
         x_bf16: site.x_bf16,
         y_bf16: site.y_bf16,
         form: site.form,
@@ -391,7 +433,7 @@ fn picked_trip() -> Ops {
     launches = split_launches,
     shape = split_shape(self),
     load = split_load,
-    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.stripes, self.tile_read, self.narrow, self.turn.is_some(), self.x_bf16), self.form.name())),
+    load_key = load_key(((self.picks, self.n, self.k, self.count), (self.first, self.repeat, self.k2, self.book), (self.stripes, self.tile_read, self.narrow, self.fold3, self.turn.is_some(), self.x_bf16), self.form.name())),
 )]
 struct IntelPickedSplit {
     picks: usize,
@@ -406,22 +448,40 @@ struct IntelPickedSplit {
     stripes: usize,
     tile_read: usize,
     narrow: usize,
+    /// Rows of the fold tile, zero for the split walk.
+    fold3: usize,
     turn: Option<T>,
     x_bf16: bool,
     form: &'static dyn Stored,
 }
 
 fn split_entry(k: &IntelPickedSplit) -> &'static str {
+    if k.fold3 != 0 {
+        return picked_fold_meta(k.k2, k.book, k.stripes, k.tile_read, k.fold3, k.narrow).entry;
+    }
     picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow).split
 }
 
 fn split_source(k: &IntelPickedSplit) -> Source {
+    if k.fold3 != 0 {
+        let fold = picked_fold_meta(k.k2, k.book, k.stripes, k.tile_read, k.fold3, k.narrow);
+        return Source::only(Backend::Intel, fold.text, fold.entry);
+    }
     let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow);
     Source::only(Backend::Intel, spec.text, spec.split)
 }
 
-fn split_needs(_: &IntelPickedSplit) -> Needs {
-    picked_wants(PICKED_SPLIT_SLM)
+fn split_needs(k: &IntelPickedSplit) -> Needs {
+    picked_wants(split_slm(k))
+}
+
+/// Group memory one split group stages, if folded.
+fn split_slm(k: &IntelPickedSplit) -> usize {
+    if k.fold3 == 0 {
+        PICKED_SPLIT_SLM
+    } else {
+        picked_fold_slm(k.fold3)
+    }
 }
 
 fn split_shape(k: &IntelPickedSplit) -> Shape {
@@ -465,7 +525,7 @@ fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
     let sizes = [k.picks, k.n, k.k, k.repeat, k.stripes];
     Some(Load {
         written: (4 * k.stripes * k.picks * k.n) as f64,
-        group_bytes: PICKED_SPLIT_SLM as f64,
+        group_bytes: split_slm(k) as f64,
         ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
     })
 }
@@ -579,6 +639,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             stripes: s.stripes,
             tile_read: s.tile_read,
             narrow: s.narrow,
+            fold3: s.fold3,
             turn: s.turn.map(|[suh, _]| suh),
             x_bf16: s.x_bf16,
             form: s.form,

@@ -2,10 +2,13 @@
 
 mod decode_r1;
 mod picked;
+mod picked_fold;
+mod picked_fold_host;
 mod route;
 
 pub use decode_r1::*;
 pub use picked::*;
+pub use picked_fold::*;
 use route::ze_field;
 pub use route::*;
 

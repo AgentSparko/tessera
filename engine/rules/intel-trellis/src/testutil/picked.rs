@@ -908,7 +908,7 @@ pub fn check_thin_stripes(plan: &Plan, n: u64, k: u64) {
 }
 
 /// Builds `file` with `ocloc` and reads its `ze_info`.
-fn ze_info(file: &Path, device: &str, out: &Path, tag: &str) -> Option<String> {
+pub(super) fn ze_info(file: &Path, device: &str, out: &Path, tag: &str) -> Option<String> {
     let build = Command::new("ocloc")
         .args(["compile", "-file"])
         .arg(file)
@@ -950,7 +950,7 @@ fn sh(cmd: &mut Command, tag: &str) -> String {
 }
 
 /// One `ze_info` metric of one kernel entry.
-fn metric(info: &str, name: &str, key: &str) -> Option<u32> {
+pub(super) fn metric(info: &str, name: &str, key: &str) -> Option<u32> {
     let text = info.replace("\\n", "\n");
     let mut hit = false;
     for line in text.lines() {

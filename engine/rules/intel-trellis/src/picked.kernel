@@ -212,7 +212,9 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
     }
 }
 
-#define PICKED_PAIR_V2(WA, WB, SH, XT, P, BOOK, STSH, STEP, A0, A1, A2, A3)     \
+// One pair, on operands `XOP` gives for index `I`.
+#define PICKED_PAIR_ON(XOP, ACC, WA, WB, SH, XS, J, P, BOOK, STSH, STEP,        \
+                       A0, A1, A2, A3)                                          \
     do {                                                                        \
         uint win_ = (TRELLIS_K2 == 8u)                                          \
                         ? (((WA) << (SH)) | ((WB) >> (32u - (SH))))             \
@@ -223,33 +225,41 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
                         : (win_ >> ((STSH) - (STEP))) & 0xFFFFu;                \
         float v0_, v1_;                                                         \
         PICKED_TWO_WEIGHTS_V2(v0_, v1_, st0_, st1_);                            \
-        float xe_ = sub_group_broadcast((XT), (P) << 1u);                       \
-        float xo_ = sub_group_broadcast((XT), ((P) << 1u) + 1u);                \
         if ((BOOK) >= BOOK_PMCGX) {                                             \
-            (A0) = fma(v0_, xe_, (A0));                                         \
-            (A1) = fma(v1_, xo_, (A1));                                         \
+            (A0) = ACC(v0_, XOP((XS), (J), (P) << 1u), (A0));                   \
+            (A1) = ACC(v1_, XOP((XS), (J), ((P) << 1u) + 1u), (A1));            \
         } else if (((P) & 1u) == 0u) {                                          \
-            (A2) = fma(v0_, xe_, (A2));                                         \
-            (A3) = fma(v1_, xo_, (A3));                                         \
+            (A2) = ACC(v0_, XOP((XS), (J), (P) << 1u), (A2));                   \
+            (A3) = ACC(v1_, XOP((XS), (J), ((P) << 1u) + 1u), (A3));            \
         } else {                                                                \
-            (A0) = fma(v0_, xe_, (A0));                                         \
-            (A1) = fma(v1_, xo_, (A1));                                         \
+            (A0) = ACC(v0_, XOP((XS), (J), (P) << 1u), (A0));                   \
+            (A1) = ACC(v1_, XOP((XS), (J), ((P) << 1u) + 1u), (A1));            \
         }                                                                       \
     } while (0)
 
+// One row's activation, broadcast from the lane holding it.
+#define PICKED_X_LANE(XS, J, I) sub_group_broadcast((XS)[(J)], (I))
+
+// One decoded weight against one staged activation value.
+#define PICKED_ACC_FMA(V, X, A) fma((V), (X), (A))
+
+#define PICKED_PAIR_V2(WA, WB, SH, XS, J, P, BOOK, STSH, STEP, A0, A1, A2, A3)  \
+    PICKED_PAIR_ON(PICKED_X_LANE, PICKED_ACC_FMA, (WA), (WB), (SH), (XS), (J),  \
+                   (P), (BOOK), (STSH), (STEP), A0, A1, A2, A3)
+
 // Eight pairs, in pair order, from word and shift triples.
-#define PICKED_PAIRS8(XT, BOOK, STSH, STEP, A0, A1, A2, A3,                     \
+#define PICKED_PAIRS8(PAIR, XS, J, BOOK, STSH, STEP, A0, A1, A2, A3,            \
                       WA0, WB0, SH0, WA1, WB1, SH1, WA2, WB2, SH2,              \
                       WA3, WB3, SH3, WA4, WB4, SH4, WA5, WB5, SH5,              \
                       WA6, WB6, SH6, WA7, WB7, SH7)                             \
-    PICKED_PAIR_V2(WA0, WB0, SH0, XT, 0u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA1, WB1, SH1, XT, 1u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA2, WB2, SH2, XT, 2u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA3, WB3, SH3, XT, 3u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA4, WB4, SH4, XT, 4u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA5, WB5, SH5, XT, 5u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA6, WB6, SH6, XT, 6u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
-    PICKED_PAIR_V2(WA7, WB7, SH7, XT, 7u, BOOK, STSH, STEP, A0, A1, A2, A3)
+    PAIR(WA0, WB0, SH0, XS, J, 0u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA1, WB1, SH1, XS, J, 1u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA2, WB2, SH2, XS, J, 2u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA3, WB3, SH3, XS, J, 3u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA4, WB4, SH4, XS, J, 4u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA5, WB5, SH5, XS, J, 5u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA6, WB6, SH6, XS, J, 6u, BOOK, STSH, STEP, A0, A1, A2, A3);           \
+    PAIR(WA7, WB7, SH7, XS, J, 7u, BOOK, STSH, STEP, A0, A1, A2, A3)
 
 // Expands ARGS before M sees them.
 #define PICKED_CALL(M, ARGS) M ARGS
@@ -304,12 +314,27 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
     q0_, q1_, shhi_, q1_, q2_, shhi_, q2_, q3_, shhi_, q3_, q4_, shhi_
 #endif
 
-#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
+#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XS, J, BOOK, STSH, STEP,               \
+                      A0, A1, A2, A3)                                           \
     do {                                                                        \
         PICKED_WORDS_V2(W0, W1, Q0, R0, HI)                                     \
-        PICKED_CALL(PICKED_PAIRS8, (XT, BOOK, STSH, STEP, A0, A1, A2, A3,       \
-                                    PICKED_TRIPLES_V2(R0)));                    \
+        PICKED_CALL(PICKED_PAIRS8, (PICKED_PAIR_V2, (XS), (J), BOOK, STSH,       \
+                                    STEP, A0, A1, A2, A3, PICKED_TRIPLES_V2(R0))); \
     } while (0)
+
+// Four tiles' words from tile `T0` on.
+#define PICKED_LOAD4(TB, T0, LANE, WC)                                          \
+    PICKED_TILE_WORDS_V2((global const uint *)((TB) + ((T0) + 0u) * (128u * TRELLIS_K2)), (LANE), (WC), wv0_.x, wv0_.y); \
+    PICKED_TILE_WORDS_V2((global const uint *)((TB) + ((T0) + 1u) * (128u * TRELLIS_K2)), (LANE), (WC), wv1_.x, wv1_.y); \
+    PICKED_TILE_WORDS_V2((global const uint *)((TB) + ((T0) + 2u) * (128u * TRELLIS_K2)), (LANE), (WC), wv2_.x, wv2_.y); \
+    PICKED_TILE_WORDS_V2((global const uint *)((TB) + ((T0) + 3u) * (128u * TRELLIS_K2)), (LANE), (WC), wv3_.x, wv3_.y)
+
+// Four tiles' dots from tile `T0` on.
+#define PICKED_DOT4(DOT, T0, XS, Q0, R0, HI, BOOK, STSH, STEP, A0, A1, A2, A3)  \
+    DOT(wv0_.x, wv0_.y, (Q0), (R0), (HI), (XS), (T0) + 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    DOT(wv1_.x, wv1_.y, (Q0), (R0), (HI), (XS), (T0) + 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    DOT(wv2_.x, wv2_.y, (Q0), (R0), (HI), (XS), (T0) + 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+    DOT(wv3_.x, wv3_.y, (Q0), (R0), (HI), (XS), (T0) + 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3)
 
 #if TRELLIS_K2 == 4u || TRELLIS_K2 == 6u || TRELLIS_K2 == 8u
 #define PICKED_BLOCK_V2(X, XROW, SUH, SROW, LANE, W, WBASE, K, N, SIDE, CB, TO, \
@@ -319,25 +344,15 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         global const uchar *tb_ = (global const uchar *)((W) + (WBASE) +        \
             tlocal((CB) >> 7u << 3u, (TO), (K), (N), (SIDE)) * (16u * TRELLIS_K2)); \
         uint2 wv0_, wv1_, wv2_, wv3_;                                           \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 0u * (128u * TRELLIS_K2)), (LANE), (WC), wv0_.x, wv0_.y); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 1u * (128u * TRELLIS_K2)), (LANE), (WC), wv1_.x, wv1_.y); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 2u * (128u * TRELLIS_K2)), (LANE), (WC), wv2_.x, wv2_.y); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 3u * (128u * TRELLIS_K2)), (LANE), (WC), wv3_.x, wv3_.y); \
+        PICKED_LOAD4(tb_, 0u, (LANE), (WC));                                    \
         float xv_[8];                                                           \
         picked_load_x_v2((X), (XROW) + (ulong)(CB), (XBF),                      \
                          (SUH), (SROW) + (ulong)(CB), (TURNED), xv_);           \
-        PICKED_DOT_V2(wv0_.x, wv0_.y, (Q0), (R0), (HI), xv_[0], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_DOT_V2(wv1_.x, wv1_.y, (Q0), (R0), (HI), xv_[1], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_DOT_V2(wv2_.x, wv2_.y, (Q0), (R0), (HI), xv_[2], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_DOT_V2(wv3_.x, wv3_.y, (Q0), (R0), (HI), xv_[3], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 4u * (128u * TRELLIS_K2)), (LANE), (WC), wv0_.x, wv0_.y); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 5u * (128u * TRELLIS_K2)), (LANE), (WC), wv1_.x, wv1_.y); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 6u * (128u * TRELLIS_K2)), (LANE), (WC), wv2_.x, wv2_.y); \
-        PICKED_TILE_WORDS_V2((global const uint *)(tb_ + 7u * (128u * TRELLIS_K2)), (LANE), (WC), wv3_.x, wv3_.y); \
-        PICKED_DOT_V2(wv0_.x, wv0_.y, (Q0), (R0), (HI), xv_[4], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_DOT_V2(wv1_.x, wv1_.y, (Q0), (R0), (HI), xv_[5], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_DOT_V2(wv2_.x, wv2_.y, (Q0), (R0), (HI), xv_[6], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_DOT_V2(wv3_.x, wv3_.y, (Q0), (R0), (HI), xv_[7], (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_DOT4(PICKED_DOT_V2, 0u, xv_, (Q0), (R0), (HI), (BOOK), (STSH),   \
+                    (STEP), A0, A1, A2, A3);                                    \
+        PICKED_LOAD4(tb_, 4u, (LANE), (WC));                                    \
+        PICKED_DOT4(PICKED_DOT_V2, 4u, xv_, (Q0), (R0), (HI), (BOOK), (STSH),   \
+                    (STEP), A0, A1, A2, A3);                                    \
     } while (0)
 #endif
 
@@ -441,42 +456,38 @@ kernel void INTEL_TRELLIS_PICKED_ENTRY(
 
 #if TRELLIS_PICKED_STRIPES > 1u
 
+// Arguments of the split entry and of the fold entry.
+#define PICKED_SPLIT_ARGS                                                       \
+    global const float *x, global const uchar *w, global const float *suh,     \
+    global const uint *ids, global float *part, uint picks, uint n, uint k,     \
+    uint count, uint first, uint repeat, uint flags
+
+// Column, pick, stripe and the zero-count and off-slice exits.
+#define PICKED_SPLIT_HEAD()                                                     \
+    if (count == 0u) {                                                          \
+        return;                                                                 \
+    }                                                                           \
+    uint lid = get_local_id(0);                                                 \
+    uint lane = get_sub_group_local_id();                                       \
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;                            \
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));                    \
+    uint down = get_group_id(1);                                                \
+    uint pick = down / TRELLIS_PICKED_STRIPES;                                  \
+    uint stripe = down % TRELLIS_PICKED_STRIPES;                                \
+    if (pick >= picks) {                                                        \
+        return;                                                                 \
+    }                                                                           \
+    uint id = ids[pick];                                                        \
+    bool live = id >= first && (id - first) < count;                            \
+    if (!live) {                                                                \
+        part[(ulong)down * n + col] = 0.0f;                                     \
+        return;                                                                 \
+    }
+
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void INTEL_TRELLIS_PICKED_SPLIT(
-    global const float *x,
-    global const uchar *w,
-    global const float *suh,
-    global const uint *ids,
-    global float *part,
-    uint picks,
-    uint n,
-    uint k,
-    uint count,
-    uint first,
-    uint repeat,
-    uint flags)
+kernel void INTEL_TRELLIS_PICKED_SPLIT(PICKED_SPLIT_ARGS)
 {
-    // A zero count skips the walk, the reduce publishes.
-    if (count == 0u) {
-        return;
-    }
-    uint lid = get_local_id(0);
-    uint lane = get_sub_group_local_id();
-    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
-    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
-    uint down = get_group_id(1);
-    uint pick = down / TRELLIS_PICKED_STRIPES;
-    uint stripe = down % TRELLIS_PICKED_STRIPES;
-    if (pick >= picks) {
-        return;
-    }
-    uint id = ids[pick];
-    // Uniform off-slice early exit publishes zero partial.
-    bool live = id >= first && (id - first) < count;
-    if (!live) {
-        part[(ulong)down * n + col] = 0.0f;
-        return;
-    }
+    PICKED_SPLIT_HEAD();
     uint e = id - first;
     uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
     uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;

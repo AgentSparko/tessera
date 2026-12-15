@@ -1,0 +1,185 @@
+// Folded picked decode: one expert tile per group row.
+
+// Up to `TRELLIS_PICKED_BM` rows of one expert share one walk.
+
+// A batched decode picks many matrices, and tokens share experts.
+
+// The one-row entries stream a shared expert once per pick.
+
+// Leaders start a tile every `TRELLIS_PICKED_BM` same-expert picks.
+
+// Its groups decode the tile once, for each row.
+
+// Stripes, K order and the loader match the one-row split.
+
+// Each row's chain is that kernel's, step for step.
+
+// So a folded row lands on the one-row kernel's bits.
+
+// Group memory: staged rows plus the tile's row ids.
+
+#ifndef INTEL_TRELLIS_PICKED_FOLD
+#define INTEL_TRELLIS_PICKED_FOLD
+
+#ifndef TRELLIS_PICKED_BM
+#define TRELLIS_PICKED_BM 4u
+#endif
+
+#if TRELLIS_K2 == 6u && TRELLIS_PICKED_BM == 4u
+
+// A host build may override the row vector and fma.
+#ifndef PICKED_FOLD_VT
+#define PICKED_FOLD_VT float4
+#define PICKED_FOLD_X(XSM, I)                                                   \
+    ((float4)((XSM)[0][(I)], (XSM)[1][(I)], (XSM)[2][(I)], (XSM)[3][(I)]))
+#define PICKED_FOLD_SPLAT(V) ((float4)(V))
+#define PICKED_FOLD_FMA(A, B, C) fma((A), (B), (C))
+#endif
+
+// Component `r` is bucket row `r`, read at index `I`.
+#define PICKED_FOLD_XR(XSM, J, I) PICKED_FOLD_X((XSM), (J) + (I))
+
+// One decoded weight, broadcast to every row of the tile.
+#define PICKED_FOLD_ACC(V, X, A) PICKED_FOLD_FMA(PICKED_FOLD_SPLAT(V), (X), (A))
+
+// `PICKED_PAIR_V2` on the bucket's rows: same window, weights, phases.
+#define PICKED_FOLD_PAIR(WA, WB, SH, XSM, J, P, BOOK, STSH, STEP,               \
+                         A0, A1, A2, A3)                                        \
+    PICKED_PAIR_ON(PICKED_FOLD_XR, PICKED_FOLD_ACC, (WA), (WB), (SH), (XSM),    \
+                   (J), (P), (BOOK), (STSH), (STEP), A0, A1, A2, A3)
+
+// The one-row dot on the bucket rows, tile `J>>4`.
+#define PICKED_FOLD_DOT(W0, W1, Q0, R0, HI, XSM, J, BOOK, STSH, STEP,           \
+                        A0, A1, A2, A3)                                         \
+    do {                                                                        \
+        PICKED_WORDS_V2(W0, W1, Q0, R0, HI)                                     \
+        PICKED_CALL(PICKED_PAIRS8, (PICKED_FOLD_PAIR, (XSM), ((J) << 4u),       \
+                                    (BOOK), (STSH), (STEP), A0, A1, A2, A3,     \
+                                    PICKED_TRIPLES_V2(R0)));                    \
+    } while (0)
+
+// One expert tile for this thread's output column.
+
+// `tl[0]` live rows of expert `e`, at stripe `stripe`.
+
+// Row 0 is pick `r0`, row `r` is pick `tl[r]`.
+
+// One sub-group stages its own bucket row.
+static inline void picked_fold_tile(global const float *x, global const uchar *w,
+                                    global const float *suh, global float *part,
+                                    uint n, uint k, uint e, uint r0,
+                                    local const uint *tl, uint repeat, uint flags,
+                                    uint stripe, uint col, uint sg, uint lane,
+                                    local float (*xsm)[128]) {
+    uint nr = tl[0];
+    uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
+    uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    uint step = k2 >> 1u;
+    uint wc = 4u * k2;
+    uint c = col & 15u, to = col >> 4u;
+    uint side = (*(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK);
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool x_bf = (flags & TRELLIS_FLAG_XBF16) != 0u;
+    ulong wbase = twbase(w, e, k, n, k2);
+    ulong srow = (ulong)e * k;
+    uint q0, wr;
+    PICKED_WINDOWS8(k2, book, c, q0, wr);
+    bool hi = c >= 8u;
+    PICKED_FOLD_VT a0 = PICKED_FOLD_SPLAT(0.0f), a1 = PICKED_FOLD_SPLAT(0.0f);
+    PICKED_FOLD_VT a2 = PICKED_FOLD_SPLAT(0.0f), a3 = PICKED_FOLD_SPLAT(0.0f);
+    uint blocks = k >> 7u;
+#pragma unroll 1
+    for (uint b = stripe; b < blocks; b += TRELLIS_PICKED_STRIPES) {
+        uint cb = b << 7u;
+        if (sg < nr) {
+            // `repeat` picks of one token share one activation row.
+            uint mine = (sg == 0u) ? r0 : tl[sg];
+            ulong xrow = (ulong)(mine / repeat) * k;
+            float xv_[8];
+            picked_load_x_v2(x, xrow + (ulong)cb, x_bf, suh, srow + (ulong)cb,
+                             turned, xv_);
+#pragma unroll
+            for (uint j = 0u; j < 8u; j++) {
+                xsm[sg][(j << 4u) + lane] = xv_[j];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        global const uchar *tb_ = (global const uchar *)(w + wbase +
+            tlocal(cb >> 7u << 3u, to, k, n, side) * (16u * TRELLIS_K2));
+        uint2 wv0_, wv1_, wv2_, wv3_;
+        PICKED_LOAD4(tb_, 0u, lane, wc);
+        PICKED_DOT4(PICKED_FOLD_DOT, 0u, xsm, q0, wr, hi, book, st_sh, step,
+                    a0, a1, a2, a3);
+        PICKED_LOAD4(tb_, 4u, lane, wc);
+        PICKED_DOT4(PICKED_FOLD_DOT, 4u, xsm, q0, wr, hi, book, st_sh, step,
+                    a0, a1, a2, a3);
+        // The next block restages the whole of `xsm`.
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    PICKED_FOLD_VT tot = a0 + a1 + a2 + a3;
+    ulong at = (ulong)stripe * n + col;
+    ulong wide = (ulong)TRELLIS_PICKED_STRIPES * n;
+    part[(ulong)r0 * wide + at] = tot.s0;
+    if (nr > 1u) {
+        part[(ulong)tl[1u] * wide + at] = tot.s1;
+    }
+    if (nr > 2u) {
+        part[(ulong)tl[2u] * wide + at] = tot.s2;
+    }
+    if (nr > 3u) {
+        part[(ulong)tl[3u] * wide + at] = tot.s3;
+    }
+}
+
+#ifdef INTEL_TRELLIS_PICKED_GROUP
+// Self-grouping entry: the split's arguments, grid and partials.
+
+// No routing table and no grouping launch.
+
+// One sub-group scans the ids to group the picks.
+
+// A tile leader publishes the partials of every row.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_PICKED_GROUP(PICKED_SPLIT_ARGS)
+{
+    PICKED_SPLIT_HEAD();
+    uint sg = lid >> 4u;
+    local uint tl[TRELLIS_PICKED_BM];
+    local float xsm[TRELLIS_PICKED_BM][128];
+    if (sg == 0u) {
+        uint before = 0u;
+#pragma unroll 1
+        for (uint p = 0u; p < pick; p++) {
+            before += (ids[p] == id) ? 1u : 0u;
+        }
+        uint nr = 0u;
+        if ((before & (TRELLIS_PICKED_BM - 1u)) == 0u) {
+            nr = 1u;
+#pragma unroll 1
+            for (uint p = pick + 1u; p < picks && nr < TRELLIS_PICKED_BM; p++) {
+                if (ids[p] == id) {
+                    if (lane == 0u) {
+                        tl[nr] = p;
+                    }
+                    nr++;
+                }
+            }
+        }
+        if (lane == 0u) {
+            tl[0] = nr;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // A pick a leading group already covers publishes nothing here.
+    if (tl[0] == 0u) {
+        return;
+    }
+    picked_fold_tile(x, w, suh, part, n, k, id - first, pick, tl, repeat, flags,
+                     stripe, col, sg, lane, xsm);
+}
+#endif // self-grouping entry
+
+#endif // three-bit four-row fold
+
+#endif // INTEL_TRELLIS_PICKED_FOLD
