@@ -55,9 +55,10 @@ enum RansStatus : int {
     RANS_ERR_ALIAS = 11,
     RANS_ERR_GRID_DIM = 12,
     RANS_ERR_CUDA_MEM = 13,
+    RANS_ERR_HANDLE_IN_USE = 14,
 };
 
-// Owned device snapshot created by `rans32_upload_checked`.
+// Owned device snapshot. Zero-init before upload, free before reuse.
 struct Rans32DeviceMatrix {
     uint32_t rows;
     uint32_t cols;
@@ -520,30 +521,30 @@ extern "C" int rans32_validate_host_tiles(
     return RANS_OK;
 }
 
+static inline void free_dev_ptr(void** p, int* status) {
+    if (*p != nullptr) {
+        if (cudaFree(*p) != cudaSuccess && *status == RANS_OK) {
+            *status = RANS_ERR_CUDA_MEM;
+        }
+        *p = nullptr;
+    }
+}
+
 extern "C" int rans32_free_device_matrix(Rans32DeviceMatrix* mat) {
     if (mat == nullptr) {
         return RANS_ERR_NULL_PTR;
     }
-    if (mat->d_q_lut) {
-        cudaFree(mat->d_q_lut);
-    }
-    if (mat->d_s_lut) {
-        cudaFree(mat->d_s_lut);
-    }
-    if (mat->d_tiles) {
-        cudaFree(mat->d_tiles);
-    }
-    if (mat->d_q_words) {
-        cudaFree(mat->d_q_words);
-    }
-    if (mat->d_s_words) {
-        cudaFree(mat->d_s_words);
-    }
+    int status = RANS_OK;
+    free_dev_ptr(reinterpret_cast<void**>(&mat->d_q_lut), &status);
+    free_dev_ptr(reinterpret_cast<void**>(&mat->d_s_lut), &status);
+    free_dev_ptr(reinterpret_cast<void**>(&mat->d_tiles), &status);
+    free_dev_ptr(reinterpret_cast<void**>(&mat->d_q_words), &status);
+    free_dev_ptr(reinterpret_cast<void**>(&mat->d_s_words), &status);
     *mat = Rans32DeviceMatrix{};
-    return RANS_OK;
+    return status;
 }
 
-// Validates host snapshot and uploads an owned device copy.
+// Validates and uploads into an empty handle without clobbering.
 extern "C" int rans32_upload_checked(
     const uint32_t* h_q_lut,
     const uint32_t* h_s_lut,
@@ -560,7 +561,10 @@ extern "C" int rans32_upload_checked(
     if (out == nullptr) {
         return RANS_ERR_NULL_PTR;
     }
-    *out = Rans32DeviceMatrix{};
+    if (out->d_q_lut != nullptr || out->d_s_lut != nullptr || out->d_tiles != nullptr ||
+        out->d_q_words != nullptr || out->d_s_words != nullptr) {
+        return RANS_ERR_HANDLE_IN_USE;
+    }
     if (rows == 0u || cols == 0u || (cols & 31u) != 0u || num_tiles == 0u) {
         return RANS_ERR_DIMS;
     }

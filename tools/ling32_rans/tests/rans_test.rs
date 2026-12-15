@@ -282,23 +282,17 @@ fn launch_contract_checks() {
     ad1.out_s_ptr = ad1.out_q_ptr + 64;
     ad2.out_q_ptr = ad2.tiles_ptr;
     ag.y_ptr = ag.x_ptr;
-    assert!(matches!(
+    for res in [
         packed.validate_decode_launch(&ad1),
-        Err(RansError::AliasedBuffers(_))
-    ));
-    assert!(matches!(
         packed.validate_decode_launch(&ad2),
-        Err(RansError::AliasedBuffers(_))
-    ));
-    assert!(matches!(
         packed.validate_gemv_launch(&ag),
-        Err(RansError::AliasedBuffers(_))
-    ));
+    ] {
+        assert!(matches!(res, Err(RansError::AliasedBuffers(_))));
+    }
 }
 
 #[test]
 fn rejects_malformed_metadata() {
-    // Astra R2 counterexample: s_init=u32::MAX, s_lut=0x00fff000.
     let mx = MxInt8 {
         rows: 1,
         cols: 32,
@@ -307,37 +301,43 @@ fn rejects_malformed_metadata() {
     };
     let base = EcMxInt8::encode(&mx, 1).pack_device().unwrap();
     let x = vec![1.0f32; 32];
+    let chk_lut = |p: &ling32_rans::PackedDeviceEcMxInt8| {
+        assert!(matches!(p.decode_checked(), Err(RansError::InvalidLut(_))));
+        assert!(matches!(
+            p.gemv_warp_checked(&x, 1),
+            Err(RansError::InvalidLut(_))
+        ));
+    };
 
     let mut bad_s = base.clone();
     bad_s.tiles[0].s_init = u32::MAX;
     bad_s.s_lut = vec![0x00ff_f000; S_PROB_SCALE as usize];
-    assert!(matches!(
-        bad_s.decode_checked(),
-        Err(RansError::InvalidLut(_))
-    ));
-    assert!(matches!(
-        bad_s.gemv_warp_checked(&x, 1),
-        Err(RansError::InvalidLut(_))
-    ));
-
-    // Malformed q_lut (bias >= freq, non-uniform freq) and s_init < L.
+    chk_lut(&bad_s);
     for entry in [1u32, 10u32 << 12] {
         let mut bad_q = base.clone();
         bad_q.q_lut[0] = entry;
-        assert!(matches!(
-            bad_q.decode_checked(),
-            Err(RansError::InvalidLut(_))
-        ));
-        assert!(matches!(
-            bad_q.gemv_warp_checked(&x, 1),
-            Err(RansError::InvalidLut(_))
-        ));
+        chk_lut(&bad_q);
     }
-    let mut bad_init = base;
+    let mut bad_init = base.clone();
     bad_init.tiles[0].s_init = 123;
     assert!(matches!(
         bad_init.decode_checked(),
         Err(RansError::InvalidInitialState(_))
+    ));
+
+    // Astra R3 counterexample: rows * cols > isize::MAX and 4 PiB OOM.
+    let (mut huge, mut oom) = (base.clone(), base);
+    (huge.rows, huge.cols) = (u32::MAX, u32::MAX - 31);
+    huge.tiles[0].row_count = huge.rows;
+    assert!(matches!(
+        huge.decode_checked(),
+        Err(RansError::OffsetOverflow(_))
+    ));
+    (oom.rows, oom.cols) = (1 << 26, 1 << 26);
+    oom.tiles[0].row_count = oom.rows;
+    assert!(matches!(
+        oom.decode_checked(),
+        Err(RansError::AllocationFailed(_))
     ));
 }
 
