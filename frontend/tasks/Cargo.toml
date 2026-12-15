@@ -21,6 +21,7 @@ tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-grammar = { workspace = true, optional = true }
+tessera-http = { workspace = true }
 tessera-script = { workspace = true }
 tessera-task-derive = { workspace = true }
 serde = { version = "1", features = ["derive"] }

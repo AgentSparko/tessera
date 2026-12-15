@@ -4,6 +4,7 @@ use crate::api::{DetectRequest, Model};
 use crate::audio::multipart_parts;
 use crate::vision::decode_uri;
 use serde_json::{Value, json};
+use tessera_http::pct_bytes;
 
 /// HTTP error returned by `handle_detect`.
 #[derive(Debug)]
@@ -29,30 +30,10 @@ fn refuse(status: u16, message: impl Into<String>) -> DetectError {
     }
 }
 
-fn pct_decode(raw: &str) -> String {
-    let b = raw.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(s) = std::str::from_utf8(&b[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(s, 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        (k == key).then(|| pct_decode(v))
+        (k == key).then(|| String::from_utf8_lossy(&pct_bytes(v, true)).into_owned())
     })
 }
 

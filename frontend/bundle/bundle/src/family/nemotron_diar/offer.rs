@@ -49,43 +49,14 @@ impl Offer for DiarOffer<'_> {
         self.inner.packed(name)
     }
 
-    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, CpError> {
-        self.inner.packed_rows(name, rows)
-    }
-
-    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, CpError> {
-        self.inner.packed_share(name, rows)
-    }
-
-    fn packed_axis(
-        &self,
-        name: &str,
-        axis: u32,
-        range: (usize, usize),
-    ) -> Result<Vec<u8>, CpError> {
-        self.inner.packed_axis(name, axis, range)
-    }
-
-    fn packed_axes(
-        &self,
-        name: &str,
-        axis0: (usize, usize),
-        inner: (u32, usize, usize),
-    ) -> Result<Vec<u8>, CpError> {
-        self.inner.packed_axes(name, axis0, inner)
-    }
-
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         self.inner.filed(name)
     }
 
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        self.inner.mixed_widths(name)
-    }
-
-    fn is_decoded_float(&self, name: &str) -> bool {
-        self.inner.is_decoded_float(name)
-    }
+    tessera_checkpoint::forward_offer!(
+        self.inner, name => name;
+        packed_rows, packed_share, packed_axis, packed_axes, mixed_widths, is_decoded_float,
+    );
 }
 
 /// Weight mapping rules for `nemotron_diar::program`.

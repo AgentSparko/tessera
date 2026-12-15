@@ -21,14 +21,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let [_, max_frames] = cut.sized(684);
     let cfg = parse_keys(cut.json, |k| StandaloneConfig::read(k, max_frames))?;
-    let dir = cut.dir.clone();
-    let manifest = cut.manifest.map(str::to_string);
     let layers = cfg.diar.encoder.layers;
     let rules = diar_rules(layers);
-    Ok(Part::new(program::<Linear>(&cfg), move |g| {
-        let base = tessera_bundle_core::offer(&dir, manifest.as_deref())?;
-        let offer = DiarOffer::wrap(base.as_ref());
-        pull(g, &offer, layers, &[&rules])
+    let graph = program::<Linear>(&cfg);
+    Ok(super::offer_part(cut, graph, move |g, base| {
+        pull(g, &DiarOffer::wrap(base), layers, &[&rules])
     }))
 }
 

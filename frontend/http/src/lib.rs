@@ -11,6 +11,11 @@ pub use base64::{decode as base64_decode, encode as base64};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
+    String::from_utf8(pct_bytes(raw, false)).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Decodes `%XX` escapes. `plus` maps a bare `+` to space.
+pub fn pct_bytes(raw: &str, plus: bool) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -24,10 +29,14 @@ pub fn decode_pct(raw: &str) -> String {
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        if plus && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+    out
 }
 
 use std::io::{self, ErrorKind, Read, Write};

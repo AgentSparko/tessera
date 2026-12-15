@@ -3914,6 +3914,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-grammar",
+ "tessera-http",
  "tessera-recipe",
  "tessera-script",
  "tessera-task-derive",

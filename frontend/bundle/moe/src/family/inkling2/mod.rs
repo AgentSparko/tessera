@@ -412,23 +412,8 @@ impl Offer for Inkling2Offer {
         self.inner.packed_axes(name, axis0, inner)
     }
 
-    fn origin(&self) -> Option<String> {
-        self.inner.origin()
-    }
-
-    fn notes(&self) -> Vec<String> {
-        self.inner.notes()
-    }
-
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        self.inner.mixed_widths(name)
-    }
-
-    fn is_decoded_float(&self, name: &str) -> bool {
-        self.inner.is_decoded_float(name)
-    }
-
-    fn max_readers(&self) -> usize {
-        self.inner.max_readers()
-    }
+    tessera_checkpoint::forward_offer!(
+        self.inner, name => name;
+        origin, notes, mixed_widths, is_decoded_float, max_readers,
+    );
 }

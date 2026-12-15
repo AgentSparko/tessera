@@ -140,6 +140,82 @@ pub trait Offer: Send + Sync {
     }
 }
 
+/// Forwards the listed `Offer` methods to `$s.$inner`, reading `$real`.
+#[macro_export]
+macro_rules! forward_offer {
+    ($s:ident . $inner:ident, $n:ident => $real:expr; $($m:ident),+ $(,)?) => {
+        $($crate::forward_offer!(@one $m, $s, $inner, $n, $real);)+
+    };
+    (@one packed_rows, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn packed_rows(
+            &$s,
+            $n: &str,
+            rows: (usize, usize),
+        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
+            $s.$inner.packed_rows($real, rows)
+        }
+    };
+    (@one packed_share, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn packed_share(
+            &$s,
+            $n: &str,
+            rows: (usize, usize),
+        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
+            $s.$inner.packed_share($real, rows)
+        }
+    };
+    (@one packed_axis, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn packed_axis(
+            &$s,
+            $n: &str,
+            axis: u32,
+            range: (usize, usize),
+        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
+            $s.$inner.packed_axis($real, axis, range)
+        }
+    };
+    (@one packed_axes, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn packed_axes(
+            &$s,
+            $n: &str,
+            axis0: (usize, usize),
+            inner: (u32, usize, usize),
+        ) -> ::core::result::Result<Vec<u8>, $crate::Error> {
+            $s.$inner.packed_axes($real, axis0, inner)
+        }
+    };
+    (@one i64s, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn i64s(&$s, $n: &str) -> ::core::result::Result<Vec<i64>, $crate::Error> {
+            $s.$inner.i64s($real)
+        }
+    };
+    (@one mixed_widths, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn mixed_widths(&$s, $n: &str) -> Option<Vec<u32>> {
+            $s.$inner.mixed_widths($real)
+        }
+    };
+    (@one is_decoded_float, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn is_decoded_float(&$s, $n: &str) -> bool {
+            $s.$inner.is_decoded_float($real)
+        }
+    };
+    (@one origin, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn origin(&$s) -> Option<String> {
+            $s.$inner.origin()
+        }
+    };
+    (@one notes, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn notes(&$s) -> Vec<String> {
+            $s.$inner.notes()
+        }
+    };
+    (@one max_readers, $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn max_readers(&$s) -> usize {
+            $s.$inner.max_readers()
+        }
+    };
+}
+
 /// A float's bf16 bytes.
 pub(crate) fn narrow(x: &f32) -> [u8; 2] {
     tessera_engine::Bf16::from(*x).0.to_le_bytes()

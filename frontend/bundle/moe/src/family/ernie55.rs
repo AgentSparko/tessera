@@ -215,29 +215,14 @@ impl Offer for ErnieOffer {
         self.inner.packed_rows(name, rows)
     }
 
-    fn notes(&self) -> Vec<String> {
-        self.inner.notes()
-    }
-
-    fn origin(&self) -> Option<String> {
-        self.inner.origin()
-    }
-
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        self.inner.mixed_widths(name)
-    }
-
     fn is_decoded_float(&self, name: &str) -> bool {
         !self.synthetic.contains_key(name) && self.inner.is_decoded_float(name)
     }
 
-    fn i64s(&self, name: &str) -> Read<Vec<i64>> {
-        self.inner.i64s(name)
-    }
-
-    fn max_readers(&self) -> usize {
-        self.inner.max_readers()
-    }
+    tessera_checkpoint::forward_offer!(
+        self.inner, name => name;
+        notes, origin, mixed_widths, i64s, max_readers,
+    );
 }
 
 /// Layers whose shared experts live under `mlp.shared_experts` (EXLR8 layout).
