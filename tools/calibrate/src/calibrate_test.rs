@@ -50,6 +50,7 @@ fn grid_reaches_rules() {
         "split_glu",
         "ssm",
         "stacked_fused",
+        "table_rope",
         "tree_causal",
     ];
     // CPU and backend-only rules need matching hardware.

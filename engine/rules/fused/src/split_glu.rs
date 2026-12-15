@@ -158,7 +158,7 @@ impl SplitGlu {
     }
 }
 
-fn float_form(f: &dyn Stored) -> bool {
+pub(crate) fn float_form(f: &dyn Stored) -> bool {
     matches!(
         f.dtype(),
         DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8
@@ -202,7 +202,7 @@ fn glu_load(k: &SplitGlu, len: usize) -> Option<Load> {
 }
 
 /// Leading extents as one row count.
-fn leading_rows(extents: &[Extent]) -> Option<Extent> {
+pub(crate) fn leading_rows(extents: &[Extent]) -> Option<Extent> {
     let mut fixed = 1usize;
     let mut runtime = None;
     for &e in extents {
