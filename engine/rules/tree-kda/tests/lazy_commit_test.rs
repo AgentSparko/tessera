@@ -112,6 +112,19 @@ fn lazy_commit_parity() {
     }
 }
 
+fn peek_flush(
+    s0: &[f32],
+    st: &KdaStep<'_>,
+    acc: &[usize],
+    d: [usize; 5],
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (mut sl, mut sr) = (s0.to_vec(), s0.to_vec());
+    let (ol, pb) = lazy_kda_step(&mut sl, None, &[], Some(st), d);
+    let or = serial_kda_peek_commit(&mut sr, st, acc);
+    let _ = lazy_kda_step(&mut sl, Some(&pb), acc, None, d);
+    (ol, or, sl, sr)
+}
+
 #[test]
 fn lazy_commit_regressions() {
     // 1. Multi-slot: slot 0 commits, idle slot 1 unchanged.
@@ -166,95 +179,95 @@ fn lazy_commit_regressions() {
     assert!(odc == rdc && dcl == dcr && dcl[16..] == vec![1.5f32; wl][..]);
 
     // 3. Exceptional decays: -inf, NaN, -120, +0.5, and +50,+50.
-    let (q2, k2, v2) = (&q3[..32], &k3[..32], &v3[..16]);
-    let kz = vec![0.0f32; 32];
+    let (q2, k2, v2, kz) = (&q3[..32], &k3[..32], &v3[..16], vec![0.0f32; 32]);
+    let (z128, t2, r2) = (
+        vec![0.0f32; 128],
+        [&[0, 0][..], &[1, 2][..], &[ROOT, 0][..]],
+        [0.5, 0.9],
+    );
     for dv in [f32::NEG_INFINITY, -120.0, 0.0, 0.5] {
-        let (mut sl, mut sr, dd) = (vec![2.0f32; 128], vec![2.0f32; 128], vec![dv; 32]);
-        let st = KdaStep::new(
-            [q2, &kz, v2, &dd, &[0.5, 0.9]],
-            [&[0, 0], &[1, 2], &[ROOT, 0]],
-            d1,
-            1.0,
-        );
-        let (ol, pb) = lazy_kda_step(&mut sl, None, &[], Some(&st), d1);
-        let or = serial_kda_peek_commit(&mut sr, &st, &[0, 1]);
-        let _ = lazy_kda_step(&mut sl, Some(&pb), &[0, 1], None, d1);
+        let dd = vec![dv; 32];
+        let st = KdaStep::new([q2, &kz, v2, &dd, &r2], t2, d1, 1.0);
+        let (ol, or, sl, sr) = peek_flush(&vec![2.0; 128], &st, &[0, 1], d1);
         assert!(err_b(&ol, &or).0 < 1e-5 && err_b(&sl, &sr).0 < 1e-5);
         assert!(
             !dv.is_infinite() || (sl.iter().all(|&x| x == 0.0) && ol.iter().all(|&x| x == 0.0))
         );
     }
-    let (mut sp_l, mut sp_r) = (vec![0.0f32; 128], vec![0.0f32; 128]);
-    (sp_l[0], sp_r[0]) = (1e-30, 1e-30);
-    let mut qp = vec![0.0f32; 32];
-    (qp[0], qp[16]) = (1.0, 1.0);
+    let (mut sp0, mut qp) = (z128.clone(), vec![0.0f32; 32]);
+    (sp0[0], qp[0], qp[16]) = (1e-30, 1.0, 1.0);
     let (vz, dp) = (vec![0.0f32; 16], vec![50.0f32; 32]);
-    let stp = KdaStep::new(
-        [&qp, &kz, &vz, &dp, &[0.0, 0.0]],
-        [&[0, 0], &[1, 2], &[ROOT, 0]],
-        d1,
-        1.0,
-    );
-    let (opl, pbp) = lazy_kda_step(&mut sp_l, None, &[], Some(&stp), d1);
-    let opr = serial_kda_peek_commit(&mut sp_r, &stp, &[0, 1]);
-    let _ = lazy_kda_step(&mut sp_l, Some(&pbp), &[0, 1], None, d1);
+    let stp = KdaStep::new([&qp, &kz, &vz, &dp, &[0.0, 0.0]], t2, d1, 1.0);
+    let (opl, opr, sp_l, sp_r) = peek_flush(&sp0, &stp, &[0, 1], d1);
     assert!(opl == opr && sp_l == sp_r && opl[8].is_finite() && opl[8] > 1e13);
     assert!(opl[1..8].iter().all(|&x| x == 0.0) && opl[9..16].iter().all(|&x| x == 0.0));
 
     // Cumulative underflow (-52,-52) vs fast boundary (-40,-40).
-    let d_u = [1, 1, 1, 128, 1];
-    let (ku, vu) = (vec![0.0f32; 256], vec![0.0f32; 2]);
-    let mut qu = vec![0.0f32; 256];
-    qu[128] = 1e20;
-    let (mut sul, mut sur, du) = (vec![0.0f32; 128], vec![0.0f32; 128], vec![-52.0f32; 256]);
-    (sul[0], sur[0]) = (1e38, 1e38);
-    let stu = KdaStep::new(
-        [&qu, &ku, &vu, &du, &[0.0, 0.0]],
-        [&[0, 0], &[1, 2], &[ROOT, 0]],
-        d_u,
-        1.0,
+    let (d_u, ku, vu, mut su0) = (
+        [1, 1, 1, 128, 1],
+        vec![0.0; 256],
+        vec![0.0; 2],
+        z128.clone(),
     );
-    let (oul, pbu) = lazy_kda_step(&mut sul, None, &[], Some(&stu), d_u);
-    let our = serial_kda_peek_commit(&mut sur, &stu, &[0, 1]);
-    let _ = lazy_kda_step(&mut sul, Some(&pbu), &[0, 1], None, d_u);
+    let (mut qu, du) = (vec![0.0f32; 256], vec![-52.0f32; 256]);
+    (qu[128], su0[0]) = (1e20, 1e38);
+    let stu = KdaStep::new([&qu, &ku, &vu, &du, &[0.0, 0.0]], t2, d_u, 1.0);
+    let (oul, our, sul, sur) = peek_flush(&su0, &stu, &[0, 1], d_u);
     assert!(oul == our && sul == sur && oul[1].is_finite());
     assert!((oul[1] - 6.813_557e12).abs() / 6.813_557e12 < 1e-4);
     assert!((sul[0] - 6.813_556e-8).abs() / 6.813_556e-8 < 1e-4);
     let stz = KdaStep::new(
-        [&qu[128..], &ku[..128], &vu[..1], &[0.0; 128], &[0.0]],
+        [&qu[128..], &ku[..128], &vu[..1], &z128, &[0.0]],
         [&[0], &[3], &[ROOT]],
         d_u,
         1.0,
     );
-    let (ozl, _) = lazy_kda_step(&mut sul.clone(), None, &[], Some(&stz), d_u);
-    assert_eq!(ozl[0], oul[1]);
-    // Accepted fast domain cum=-80 preserves finite output.
-    let (mut sfl, mut sfr, df) = (vec![0.0f32; 128], vec![0.0f32; 128], vec![-40.0f32; 256]);
-    (sfl[0], sfr[0]) = (1e38, 1e38);
-    let mut qf = vec![0.0f32; 256];
-    qf[128] = 1e6;
-    let stf = KdaStep::new(
-        [&qf, &ku, &vu, &df, &[0.0, 0.0]],
-        [&[0, 0], &[1, 2], &[ROOT, 0]],
-        d_u,
-        1.0,
+    assert_eq!(
+        lazy_kda_step(&mut sul.clone(), None, &[], Some(&stz), d_u).0[0],
+        oul[1]
     );
-    let (ofl, pbf) = lazy_kda_step(&mut sfl, None, &[], Some(&stf), d_u);
-    let ofr = serial_kda_peek_commit(&mut sfr, &stf, &[0, 1]);
-    let _ = lazy_kda_step(&mut sfl, Some(&pbf), &[0, 1], None, d_u);
+    // Accepted fast domain cum=-80 preserves finite output.
+    let (mut qf, df) = (vec![0.0f32; 256], vec![-40.0f32; 256]);
+    qf[128] = 1e6;
+    let stf = KdaStep::new([&qf, &ku, &vu, &df, &[0.0, 0.0]], t2, d_u, 1.0);
+    let (ofl, ofr, sfl, sfr) = peek_flush(&su0, &stf, &[0, 1], d_u);
     assert!((-80.0f32).exp() > 0.0 && ofl[1].is_finite() && ofl[1] > 1e9);
     assert!((ofl[1] - ofr[1]).abs() / ofr[1].abs() < 1e-5 && sfl == sfr);
-
-    let (mut snl, mut snr, dn) = (vec![2.0f32; 128], vec![2.0f32; 128], vec![f32::NAN; 16]);
+    // Intermediate overflow (q=k=2^70) and underflow (q=k=2^-75) replay.
+    for (qk_v, vv) in [
+        (2.0f32.powi(70), 2.0f32.powi(-70)),
+        (2.0f32.powi(-75), 2.0f32.powi(75)),
+    ] {
+        let (mut sq, mut sk, sv) = (z128.clone(), z128.clone(), [vv]);
+        (sq[0], sk[0]) = (qk_v, qk_v);
+        let sto = KdaStep::new(
+            [&sq, &sk, &sv, &z128, &[1.0]],
+            [&[0], &[1], &[ROOT]],
+            d_u,
+            1.0,
+        );
+        let (olo, oro, sl_o, sr_o) = peek_flush(&z128, &sto, &[0], d_u);
+        assert!(olo == oro && sl_o == sr_o && olo[0] == qk_v && sl_o[0] == 1.0);
+    }
+    // Small beta * exp(-68) underflow in L replays sequentially.
+    let (mut sqb, mut skb, mut db, rb) = (
+        vec![0.0; 256],
+        vec![0.0; 256],
+        vec![0.0; 256],
+        [1.0, 2.0f32.powi(-60)],
+    );
+    (skb[0], skb[128], skb[129], sqb[129], db[128]) = (1.0, 1.0, 1.0, 1.0, -68.0);
+    let stb = KdaStep::new([&sqb, &skb, &[1e12, 0.0], &db, &rb], t2, d_u, 1.0);
+    let (olb, orb, sl_b, sr_b) = peek_flush(&z128, &stb, &[0, 1], d_u);
+    assert!(olb == orb && sl_b == sr_b && sl_b[1] < -1e-36 && sl_b[1].is_normal());
+    let dn = vec![f32::NAN; 16];
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &dn, &[0.5]],
         [&[0], &[1], &[ROOT]],
         d1,
         1.0,
     );
-    let (onl, pbn) = lazy_kda_step(&mut snl, None, &[], Some(&sn), d1);
-    let onr = serial_kda_peek_commit(&mut snr, &sn, &[0]);
-    let _ = lazy_kda_step(&mut snl, Some(&pbn), &[0], None, d1);
+    let (onl, onr, snl, snr) = peek_flush(&vec![2.0; 128], &sn, &[0], d1);
     assert!(
         [&onl, &onr, &snl, &snr]
             .iter()

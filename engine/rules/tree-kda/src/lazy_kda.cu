@@ -266,16 +266,23 @@ TESSERA_FN void lkda_run(
     u32 active = sm.active;
 
     // Save (k, d) and pick fast or serial decay.
-    bool bad_d = false;
+    bool bad_d = false, has_k = false, has_q = false;
+    float min_cum = 0.0f, min_k = 1.0f, min_q = 1.0f, max_q = 0.0f, min_b = 1.0f;
     for (u32 r = 0u; r < lim; r++) {
         if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
         u64 qk_row = (u64(r) * u64(kv_heads) + u64(kh)) * u64(LKDA_DK);
         u64 d_row = (u64(r) * u64(heads) + u64(h)) * u64(LKDA_DK);
         float kd = lkda_ld<HAS_BF16>(k, qk_row + u64(tid), bf_k);
+        float qd = lkda_ld<HAS_BF16>(q, qk_row + u64(tid), bf_q);
         float dd = lkda_ld<HAS_BF16>(decay, d_row + u64(tid), bf_d);
         u32 ep = u32(sm.eff_par[r]);
         float cum = (ep == LKDA_NONE) ? dd : (sm.c_cum[ep][tid] + dd);
         if (!(dd >= -80.0f && dd <= 0.0f && cum >= -80.0f && cum <= 0.0f)) bad_d = true;
+        if (!(fabsf(kd) <= 64.0f) || !isfinite(qd)) bad_d = true;
+        if (kd != 0.0f) { has_k = true; min_k = fminf(min_k, fabsf(kd)); }
+        if (qd != 0.0f) { has_q = true; min_q = fminf(min_q, fabsf(qd)); }
+        max_q = fmaxf(max_q, fabsf(qd));
+        min_cum = fminf(min_cum, cum);
         sm.c_cum[r][tid] = cum;
         sm.k_buf[r][tid] = kd;
         if (v_tile == 0u) {
@@ -285,7 +292,29 @@ TESSERA_FN void lkda_run(
             }
         }
         if (tid == 0u) {
-            sm.beta[r] = lkda_ld<HAS_BF16>(rate, u64(r) * u64(heads) + u64(h), bf_r);
+            float bv = lkda_ld<HAS_BF16>(rate, u64(r) * u64(heads) + u64(h), bf_r);
+            sm.beta[r] = bv;
+            if (!(fabsf(bv) <= 16.0f)) bad_d = true;
+            if (bv != 0.0f) min_b = fminf(min_b, fabsf(bv));
+        }
+        if (k_part == 0u && col_ok) {
+            u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
+            float vv = lkda_ld<HAS_BF16>(v, vo, bf_v);
+            if (vv != 0.0f && !(fabsf(vv) >= 1e-18f && fabsf(vv) <= 1e12f)) bad_d = true;
+        }
+    }
+    if (tid == 0u) sm.red_k[0][0] = min_b;
+    if (__syncthreads_or(has_k ? 1 : 0) != 0) {
+        if (!(max_q <= 64.0f)) bad_d = true;
+        float emin = __expf(min_cum), mb = sm.red_k[0][0];
+        if (has_k && !(min_k * emin >= 1e-30f && mb * (min_k * (min_k * emin)) >= 1e-30f)) bad_d = true;
+        if (has_k && has_q && !(min_q * (min_k * emin) >= 1e-30f)) bad_d = true;
+        if (col_ok) {
+#pragma unroll
+            for (u32 u = 0u; u < 16u; u++) {
+                float sv = s_reg[u];
+                if (sv != 0.0f && !(fabsf(sv) >= 1e-18f && fabsf(sv) <= 1e12f)) bad_d = true;
+            }
         }
     }
     bool slow_d = (__syncthreads_or(bad_d ? 1 : 0) != 0);

@@ -43,13 +43,18 @@ fn check_parents(parents: &[u32], msg: &'static str) -> Result<(), &'static str>
     Ok(())
 }
 
+fn checked_prod(xs: &[usize], msg: &'static str) -> Result<usize, &'static str> {
+    xs.iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or(msg)
+}
+
 /// Validates that `prev_acc` forms a rooted ordered path per slot.
 fn validate_prev_path(
     seqs: usize,
     prev_rows: usize,
-    prev_slots: &[u32],
-    prev_pos: &[u32],
-    prev_parents: &[u32],
+    [prev_slots, prev_pos, prev_parents]: [&[u32]; 3],
     prev_acc: &[u32],
 ) -> Result<(), &'static str> {
     if prev_rows == 0 || prev_rows > MAX_NODES {
@@ -68,11 +73,10 @@ fn validate_prev_path(
         if iu >= prev_rows {
             return Err("prev_acc index out of prev_rows bounds");
         }
-        let s = prev_slots[iu];
+        let (s, par) = (prev_slots[iu], prev_parents[iu]);
         if s as usize >= seqs {
             return Err("prev_acc slot out of seqs bounds");
         }
-        let par = prev_parents[iu];
         if let Some((_, last_idx)) = touched.iter_mut().find(|(ts, _)| *ts == s) {
             if par != *last_idx || par >= idx {
                 return Err("prev_acc must follow parent-child chain per slot");
@@ -154,10 +158,9 @@ pub fn check_kda_launch(p: &LazyKdaLaunch<'_>) -> Result<LazyKdaGrid, &'static s
     if p.dk != LKDA_DK || p.dv == 0 {
         return Err("dk must be 128 and dv > 0");
     }
-    if u32::try_from(p.seqs).is_err()
-        || u32::try_from(p.heads).is_err()
-        || u32::try_from(p.kv_heads).is_err()
-        || u32::try_from(p.dv).is_err()
+    if [p.seqs, p.heads, p.kv_heads, p.dv]
+        .iter()
+        .any(|&x| u32::try_from(x).is_err())
     {
         return Err("KDA dimension exceeds u32 kernel ABI");
     }
@@ -169,9 +172,7 @@ pub fn check_kda_launch(p: &LazyKdaLaunch<'_>) -> Result<LazyKdaGrid, &'static s
         validate_prev_path(
             p.seqs,
             p.prev_rows,
-            p.prev_slots,
-            p.prev_pos,
-            p.prev_parents,
+            [p.prev_slots, p.prev_pos, p.prev_parents],
             p.prev_acc,
         )?;
     }
@@ -184,15 +185,14 @@ pub fn check_kda_launch(p: &LazyKdaLaunch<'_>) -> Result<LazyKdaGrid, &'static s
             return Err("saved buffer byte footprint overflow");
         }
     }
-    let _st = [p.seqs, p.heads, p.dk, p.dv, 4]
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .ok_or("state buffer byte footprint overflow")?;
-    let v_tiles = (p.dv - 1) / LKDA_VTILE + 1;
-    let blocks = [p.seqs, p.heads, v_tiles]
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .ok_or("grid overflow")?;
+    let _st = checked_prod(
+        &[p.seqs, p.heads, p.dk, p.dv, 4],
+        "state buffer byte footprint overflow",
+    )?;
+    let blocks = checked_prod(
+        &[p.seqs, p.heads, (p.dv - 1) / LKDA_VTILE + 1],
+        "grid overflow",
+    )?;
     if blocks > CUDA_MAX_GRID_X {
         return Err("grid_x exceeds CUDA maxGridSize[0]");
     }
@@ -268,9 +268,9 @@ pub fn check_conv_launch(p: &LazyConvLaunch<'_>) -> Result<LazyConvGrid, &'stati
     if p.seqs == 0 || p.width == 0 || !p.width.is_multiple_of(4) {
         return Err("seqs > 0 and width must be positive multiple of 4");
     }
-    if u32::try_from(p.seqs).is_err()
-        || u32::try_from(p.width).is_err()
-        || u32::try_from(p.rms_dim).is_err()
+    if [p.seqs, p.width, p.rms_dim]
+        .iter()
+        .any(|&x| u32::try_from(x).is_err())
     {
         return Err("conv dimension exceeds u32 kernel ABI");
     }
@@ -278,21 +278,19 @@ pub fn check_conv_launch(p: &LazyConvLaunch<'_>) -> Result<LazyConvGrid, &'stati
     if lim > MAX_NODES || p.prev_acc.len() > MAX_NODES {
         return Err("rows_peek and prev_acc must be <= 32");
     }
-    if lim > 0 && p.rms_dim != 0 {
-        let valid_rms = p.rms_dim.is_power_of_two()
+    if lim > 0
+        && p.rms_dim != 0
+        && !(p.rms_dim.is_power_of_two()
             && (4..=128).contains(&p.rms_dim)
-            && p.width.is_multiple_of(p.rms_dim);
-        if !valid_rms {
-            return Err("rms_dim must be power-of-2 in 4..=128 dividing width");
-        }
+            && p.width.is_multiple_of(p.rms_dim))
+    {
+        return Err("rms_dim must be power-of-2 in 4..=128 dividing width");
     }
     if !p.prev_acc.is_empty() {
         validate_prev_path(
             p.seqs,
             p.prev_rows,
-            p.prev_slots,
-            p.prev_pos,
-            p.prev_parents,
+            [p.prev_slots, p.prev_pos, p.prev_parents],
             p.prev_acc,
         )?;
     }
@@ -303,10 +301,10 @@ pub fn check_conv_launch(p: &LazyConvLaunch<'_>) -> Result<LazyConvGrid, &'stati
         check_parents(p.parents, "parent index must precede child row")?;
     }
     let _ = p.io_bf16;
-    let _st = [p.seqs, 3, p.width, 4]
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .ok_or("conv state byte footprint overflow")?;
+    let _st = checked_prod(
+        &[p.seqs, 3, p.width, 4],
+        "conv state byte footprint overflow",
+    )?;
     let gx = (p.width / 4).div_ceil(LCONV_THREADS as usize);
     if gx > CUDA_MAX_GRID_X {
         return Err("grid_x exceeds CUDA maxGridSize[0]");
@@ -395,6 +393,14 @@ fn fast_decay(d: f32) -> bool {
     (-80.0..=0.0).contains(&d)
 }
 
+fn validate_prev_usize(seqs: usize, rows: usize, meta: [&[u32]; 3], acc: &[usize]) {
+    let u: Vec<u32> = acc
+        .iter()
+        .map(|&i| u32::try_from(i).expect("prev_acc u32"))
+        .collect();
+    validate_prev_path(seqs, rows, meta, &u).expect("invalid prev_acc path");
+}
+
 /// Exact single-pass lazy KDA: commits `prev_acc`, peeks `step`.
 pub fn lazy_kda_step(
     state: &mut [f32],
@@ -413,17 +419,10 @@ pub fn lazy_kda_step(
     if let Some(pb) = prev
         && !prev_acc.is_empty()
     {
-        let acc_u32: Vec<u32> = prev_acc
-            .iter()
-            .map(|&i| u32::try_from(i).expect("prev_acc index fits u32"))
-            .collect();
-        validate_prev_path(seqs, pb.rows, &pb.slots, &pb.pos, &pb.parents, &acc_u32)
-            .expect("invalid prev_acc path");
+        validate_prev_usize(seqs, pb.rows, [&pb.slots, &pb.pos, &pb.parents], prev_acc);
         for s in 0..seqs {
-            let mut eff = Vec::with_capacity(prev_acc.len());
-            let mut has_rst = false;
-            let mut last_p = u32::MAX;
-            let mut seen = false;
+            let (mut eff, mut has_rst, mut last_p, mut seen) =
+                (Vec::with_capacity(prev_acc.len()), false, u32::MAX, false);
             for &idx in prev_acc {
                 if pb.slots[idx] != s as u32 {
                     continue;
@@ -437,8 +436,7 @@ pub fn lazy_kda_step(
                     has_rst = true;
                 }
                 eff.push(idx);
-                last_p = po;
-                seen = true;
+                (last_p, seen) = (po, true);
             }
             if eff.is_empty() {
                 continue;
@@ -449,15 +447,14 @@ pub fn lazy_kda_step(
             }
             for &idx in &eff {
                 for h in 0..heads {
-                    let kh = h / g_ratio;
-                    let s_off = h * dk * dv;
-                    let d_off = (idx * heads + h) * dk;
-                    let k_off = (idx * kv_heads + kh) * dk;
-                    let c_off = (idx * heads + h) * dv;
+                    let (kh, s_off) = (h / g_ratio, h * dk * dv);
+                    let (d_off, k_off, c_off) = (
+                        (idx * heads + h) * dk,
+                        (idx * kv_heads + kh) * dk,
+                        (idx * heads + h) * dv,
+                    );
                     for d in 0..dk {
-                        let g = pb.d[d_off + d].exp();
-                        let kv = pb.k[k_off + d];
-                        let row = s_off + d * dv;
+                        let (g, kv, row) = (pb.d[d_off + d].exp(), pb.k[k_off + d], s_off + d * dv);
                         for j in 0..dv {
                             st[row + j] = kv.mul_add(pb.c[c_off + j], st[row + j] * g);
                         }
@@ -525,33 +522,68 @@ pub fn lazy_kda_step(
         }
         let slot_s = &state[s * slot_stride..(s + 1) * slot_stride];
         for h in 0..heads {
-            let kh = h / g_ratio;
-            let s_off = h * dk * dv;
-            let mut c_buf = vec![vec![0.0f32; dk]; m];
-            let mut h_q = vec![vec![0.0f32; dv]; m];
-            let mut c_sol = vec![vec![0.0f32; dv]; m];
-            let mut mat_l = vec![vec![0.0f32; m]; m];
-            let mut mat_a = vec![vec![0.0f32; m]; m];
-            let mut slow_d = false;
+            let (kh, s_off) = (h / g_ratio, h * dk * dv);
+            let (mut c_buf, mut h_q, mut c_sol) = (
+                vec![vec![0.0f32; dk]; m],
+                vec![vec![0.0f32; dv]; m],
+                vec![vec![0.0f32; dv]; m],
+            );
+            let (mut mat_l, mut mat_a) = (vec![vec![0.0f32; m]; m], vec![vec![0.0f32; m]; m]);
+            let (mut slow_d, mut any_k, mut max_q, mut min_b) = (false, false, 0.0f32, 1.0f32);
+            let (mut min_c, mut min_k, mut min_q) = (
+                vec![0.0f32; dk],
+                vec![f32::INFINITY; dk],
+                vec![f32::INFINITY; dk],
+            );
+            let op_ok = |x: f32| x == 0.0 || (1e-18..=1e12).contains(&x.abs());
             for r in 0..m {
                 if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
                     continue;
                 }
-                let (qk_off, d_off, ep) =
-                    ((r * kv_heads + kh) * dk, (r * heads + h) * dk, eff_par[r]);
+                let (qk_off, d_off, v_off, ep, bv) = (
+                    (r * kv_heads + kh) * dk,
+                    (r * heads + h) * dk,
+                    (r * heads + h) * dv,
+                    eff_par[r],
+                    st.rate[r * heads + h],
+                );
+                if bv != 0.0 {
+                    min_b = min_b.min(bv.abs());
+                }
+                slow_d |= !(-16.0..=16.0).contains(&bv)
+                    || st.v[v_off..v_off + dv].iter().any(|&vv| !op_ok(vv));
                 for d in 0..dk {
-                    let dd = st.decay[d_off + d];
+                    let (dd, kd, qd) = (st.decay[d_off + d], st.k[qk_off + d], st.q[qk_off + d]);
                     let cum = if ep == usize::MAX {
                         dd
                     } else {
                         c_buf[ep][d] + dd
                     };
-                    if !fast_decay(dd) || !fast_decay(cum) {
-                        slow_d = true;
+                    slow_d |= !fast_decay(dd)
+                        || !fast_decay(cum)
+                        || !(-64.0..=64.0).contains(&kd)
+                        || !qd.is_finite();
+                    if kd != 0.0 {
+                        (any_k, min_k[d]) = (true, min_k[d].min(kd.abs().min(1.0)));
                     }
-                    c_buf[r][d] = cum;
-                    next_d[d_off + d] = dd;
-                    next_k[qk_off + d] = st.k[qk_off + d];
+                    if qd != 0.0 {
+                        min_q[d] = min_q[d].min(qd.abs().min(1.0));
+                    }
+                    (max_q, min_c[d]) = (max_q.max(qd.abs()), min_c[d].min(cum));
+                    (c_buf[r][d], next_d[d_off + d], next_k[qk_off + d]) = (cum, dd, kd);
+                }
+            }
+            if any_k {
+                let ok30 = |x: f32| (1e-30..=f32::MAX).contains(&x);
+                slow_d |= !(0.0..=64.0).contains(&max_q)
+                    || slot_s[s_off..s_off + dk * dv].iter().any(|&sv| !op_ok(sv));
+                for d in 0..dk {
+                    let (em, mk, mq) = (min_c[d].exp(), min_k[d], min_q[d]);
+                    if mk.is_finite() {
+                        slow_d |= !ok30(mk * em)
+                            || !ok30(min_b * (mk * (mk * em)))
+                            || (mq.is_finite() && !ok30(mq * (mk * em)));
+                    }
                 }
             }
             if slow_d {
@@ -564,8 +596,6 @@ pub fn lazy_kda_step(
                         *dst = dd.exp();
                     }
                 }
-            }
-            if slow_d {
                 // Sequential tree fallback matches serial commit step-by-step.
                 for r in 0..m {
                     if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
@@ -697,21 +727,17 @@ pub fn lazy_kda_step(
 pub fn serial_kda_peek_commit(state: &mut [f32], st: &KdaStep<'_>, acc: &[usize]) -> Vec<f32> {
     let (m, seqs, heads, kv_heads, dk, dv) =
         (st.pos.len(), st.seqs, st.heads, st.kv_heads, st.dk, st.dv);
-    let g_ratio = heads / kv_heads;
-    let slot_stride = heads * dk * dv;
+    let (g_ratio, slot_stride) = (heads / kv_heads, heads * dk * dv);
     assert_eq!(state.len(), seqs * slot_stride);
-    let mut out = vec![0.0f32; m * heads * dv];
-    let mut node_s: Vec<Vec<f32>> = vec![Vec::new(); m];
+    let (mut out, mut node_s) = (vec![0.0f32; m * heads * dv], vec![Vec::new(); m]);
     for s in 0..seqs {
-        let mut active = 0u32;
-        let mut dup_src = vec![usize::MAX; m];
+        let (mut active, mut dup_src) = (0u32, vec![usize::MAX; m]);
         let slot_s = &state[s * slot_stride..(s + 1) * slot_stride];
         for r in 0..m {
-            if st.slots[r] != s as u32 {
-                continue;
-            }
             let p = st.parents[r];
-            if p != ROOT && ((p as usize) >= r || ((active >> p) & 1) == 0) {
+            if st.slots[r] != s as u32
+                || (p != ROOT && ((p as usize) >= r || ((active >> p) & 1) == 0))
+            {
                 continue;
             }
             active |= 1u32 << r;
@@ -722,11 +748,9 @@ pub fn serial_kda_peek_commit(state: &mut [f32], st: &KdaStep<'_>, acc: &[usize]
                 } else {
                     pu
                 };
-                dup_src[r] = src;
-                node_s[r] = node_s[src].clone();
+                (dup_src[r], node_s[r]) = (src, node_s[src].clone());
                 for h in 0..heads {
-                    let dst = (r * heads + h) * dv;
-                    let s0 = (src * heads + h) * dv;
+                    let (dst, s0) = ((r * heads + h) * dv, (src * heads + h) * dv);
                     out.copy_within(s0..s0 + dv, dst);
                 }
                 continue;
@@ -834,18 +858,15 @@ fn silu(v: f32) -> f32 {
 }
 
 fn apply_post(vals: &mut [f32], rms_dim: usize, eps: f32, scale: f32) {
-    for v in vals.iter_mut() {
-        *v = silu(*v);
-    }
+    vals.iter_mut().for_each(|v| *v = silu(*v));
     if rms_dim == 0 {
         return;
     }
     for chunk in vals.chunks_exact_mut(rms_dim) {
-        let ss: f32 = chunk.iter().map(|&y| y * y).sum();
-        let inv = (ss / rms_dim as f32 + eps).sqrt().recip();
-        for y in chunk {
-            *y = (*y * inv) * scale;
-        }
+        let inv = (chunk.iter().map(|&y| y * y).sum::<f32>() / rms_dim as f32 + eps)
+            .sqrt()
+            .recip();
+        chunk.iter_mut().for_each(|y| *y = (*y * inv) * scale);
     }
 }
 
@@ -869,24 +890,17 @@ pub fn lazy_conv_step(
     seqs: usize,
     width: usize,
 ) -> (Vec<f32>, LazyConvBuf) {
-    assert!(seqs > 0 && width > 0 && width.is_multiple_of(4));
-    assert!(prev_acc.len() <= MAX_NODES);
+    assert!(seqs > 0 && width > 0 && width.is_multiple_of(4) && prev_acc.len() <= MAX_NODES);
     let slot_stride = 3 * width;
     assert_eq!(state.len(), seqs * slot_stride);
 
     if let Some(pb) = prev
         && !prev_acc.is_empty()
     {
-        let acc_u32: Vec<u32> = prev_acc
-            .iter()
-            .map(|&i| u32::try_from(i).expect("prev_acc index fits u32"))
-            .collect();
-        validate_prev_path(seqs, pb.rows, &pb.slots, &pb.pos, &pb.parents, &acc_u32)
-            .expect("invalid prev_acc path");
+        validate_prev_usize(seqs, pb.rows, [&pb.slots, &pb.pos, &pb.parents], prev_acc);
         for s in 0..seqs {
             let st = &mut state[s * slot_stride..(s + 1) * slot_stride];
-            let mut last_p = u32::MAX;
-            let mut committed = false;
+            let (mut last_p, mut committed) = (u32::MAX, false);
             for &idx in prev_acc {
                 if pb.slots[idx] != s as u32 {
                     continue;
@@ -899,12 +913,10 @@ pub fn lazy_conv_step(
                     st.fill(0.0);
                 }
                 for c in 0..width {
-                    st[c] = st[width + c];
-                    st[width + c] = st[2 * width + c];
-                    st[2 * width + c] = pb.x[idx * width + c];
+                    (st[c], st[width + c], st[2 * width + c]) =
+                        (st[width + c], st[2 * width + c], pb.x[idx * width + c]);
                 }
-                last_p = po;
-                committed = true;
+                (last_p, committed) = (po, true);
             }
         }
     }
@@ -917,11 +929,10 @@ pub fn lazy_conv_step(
     for s in 0..seqs {
         let mut active = 0u32;
         for r in 0..m {
-            if st.slots[r] != s as u32 {
-                continue;
-            }
             let p = st.parents[r];
-            if p == ROOT || ((p as usize) < r && ((active >> p) & 1) != 0) {
+            if st.slots[r] == s as u32
+                && (p == ROOT || ((p as usize) < r && ((active >> p) & 1) != 0))
+            {
                 active |= 1u32 << r;
             }
         }
@@ -931,12 +942,9 @@ pub fn lazy_conv_step(
                 continue;
             }
             let cur = collapse_dup(r, st.pos, st.parents);
-            let mut row_out = vec![0.0f32; width];
-            let mut lags = [None; 3];
-            let mut walk = cur;
-            let mut in_tree = st.pos[cur] != 0;
-            let mut root_pos = st.pos[cur];
-            let mut live_off = 0usize;
+            let (mut row_out, mut lags) = (vec![0.0f32; width], [None; 3]);
+            let (mut walk, mut in_tree, mut root_pos, mut live_off) =
+                (cur, st.pos[cur] != 0, st.pos[cur], 0usize);
             for k in 0..3 {
                 if in_tree {
                     let p = st.parents[walk];
@@ -944,13 +952,11 @@ pub fn lazy_conv_step(
                         walk = collapse_dup(p as usize, st.pos, st.parents);
                         lags[2 - k] = Some((true, walk));
                         if st.pos[walk] == 0 {
-                            in_tree = false;
-                            root_pos = 0;
+                            (in_tree, root_pos) = (false, 0);
                         }
                         continue;
                     }
-                    in_tree = false;
-                    root_pos = st.pos[walk];
+                    (in_tree, root_pos) = (false, st.pos[walk]);
                 }
                 if !in_tree && root_pos != 0 {
                     lags[2 - k] = Some((false, 2 - live_off));
@@ -958,19 +964,16 @@ pub fn lazy_conv_step(
                 }
             }
             for c in 0..width {
-                let w0 = st.w[c * 4];
-                let w1 = st.w[c * 4 + 1];
-                let w2 = st.w[c * 4 + 2];
-                let w3 = st.w[c * 4 + 3];
                 let get = |l: Option<(bool, usize)>| match l {
                     Some((true, row)) => st.x[row * width + c],
                     Some((false, slot)) => slot_s[slot * width + c],
                     None => 0.0,
                 };
-                row_out[c] = get(lags[0]) * w0
-                    + get(lags[1]) * w1
-                    + get(lags[2]) * w2
-                    + st.x[cur * width + c] * w3;
+                let w = &st.w[c * 4..c * 4 + 4];
+                row_out[c] = get(lags[0]) * w[0]
+                    + get(lags[1]) * w[1]
+                    + get(lags[2]) * w[2]
+                    + st.x[cur * width + c] * w[3];
             }
             apply_post(&mut row_out, st.rms_dim, st.eps, st.scale);
             out[r * width..(r + 1) * width].copy_from_slice(&row_out);
