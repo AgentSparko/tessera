@@ -609,12 +609,14 @@ pub fn lazy_kda_step(
                         if ((anc_mask[r] >> j) & 1) == 0 {
                             continue;
                         }
-                        let (kj_off, mut sk, mut sq) = ((j * kv_heads + kh) * dk, 0.0f32, 0.0f32);
+                        let (kj_off, mut sk, mut ska, mut sq, mut sqa) =
+                            ((j * kv_heads + kh) * dk, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
                         for (d, (&cr, &cj)) in c_buf[r].iter().zip(&c_buf[j]).enumerate() {
                             let w = (cr - cj).exp() * st.k[kj_off + d];
-                            sk = st.k[qk_off + d].mul_add(w, sk);
-                            sq = st.q[qk_off + d].mul_add(w, sq);
+                            let (tk, tq) = (st.k[qk_off + d] * w, st.q[qk_off + d] * w);
+                            (sk, ska, sq, sqa) = (sk + tk, ska + tk.abs(), sq + tq, sqa + tq.abs());
                         }
+                        cancel |= (j < r && can(sk, ska)) || can(sq, sqa);
                         (l_row[j], a_row[j]) = (beta * sk, sq);
                     }
                     let mut c_l1: Vec<f32> = c_sol[r].iter().map(|x| x.abs()).collect();

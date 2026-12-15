@@ -261,14 +261,10 @@ fn lazy_commit_regressions() {
     let (olb, orb, sl_b, sr_b) = peek_flush(&z128, &stb, &[0, 1], d_u);
     assert!(olb == orb && sl_b == sr_b && sl_b[1] < -1e-36 && sl_b[1].is_normal());
     // Cancellation-sensitive erasure: peek matches serial and flushed projection.
+    let t1 = [&[0][..], &[1], &[ROOT]];
     let (mut sc0, mut sqc, mut skc) = (z128.clone(), z128.clone(), z128.clone());
     (sc0[0], sc0[1], skc[0], sqc[0], sqc[1]) = (2.0f32.powi(38), 1.0, 1.0, 1.0, 1.0);
-    let stc = KdaStep::new(
-        [&sqc, &skc, &[0.0], &z128, &[1.0]],
-        [&[0], &[1], &[ROOT]],
-        d_u,
-        1.0,
-    );
+    let stc = KdaStep::new([&sqc, &skc, &[0.0], &z128, &[1.0]], t1, d_u, 1.0);
     let (olc, orc, slc, src) = peek_flush(&sc0, &stc, &[0], d_u);
     let fproj: f32 = sqc.iter().zip(&slc).map(|(a, b)| a * b).sum();
     assert_eq!(
@@ -276,6 +272,12 @@ fn lazy_commit_regressions() {
         (1.0, 1.0, 0.0, 1.0, 1.0)
     );
     assert_eq!(slc, src);
+    // Dot-product cancellation inside A = q·k before projection.
+    let (mut sqd, mut skd) = (z128.clone(), z128.clone());
+    (skd[0], skd[1], skd[2], sqd[0], sqd[1], sqd[2]) = (1.0, -1.0, 1.0, 1.0, 1.0, 2.0f32.powi(-25));
+    let std = KdaStep::new([&sqd, &skd, &[67_108_864.0], &z128, &[0.5]], t1, d_u, 1.0);
+    let (old, ord, sld, srd) = peek_flush(&z128, &std, &[0], d_u);
+    assert_eq!((old[0], ord[0], sld == srd), (1.0, 1.0, true));
     let dn = vec![f32::NAN; 16];
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &dn, &[0.5]],

@@ -383,16 +383,20 @@ TESSERA_FN void lkda_run(
                 u32 j = u32(__ffs(int(amask)) - 1);
                 amask &= (amask - 1u);
                 float w = __expf(cr_d - sm.c_cum[j][tid]) * sm.k_buf[j][tid];
-                float sk = (j < r) ? (kr_d * w) : 0.0f;
-                float sq = qr_d * w;
+                float sk = (j < r) ? (kr_d * w) : 0.0f, sq = qr_d * w;
+                float ska = fabsf(sk), sqa = fabsf(sq);
 #pragma unroll
                 for (u32 off = 16u; off > 0u; off >>= 1u) {
                     sk += __shfl_xor_sync(0xFFFFFFFFu, sk, int(off));
                     sq += __shfl_xor_sync(0xFFFFFFFFu, sq, int(off));
+                    ska += __shfl_xor_sync(0xFFFFFFFFu, ska, int(off));
+                    sqa += __shfl_xor_sync(0xFFFFFFFFu, sqa, int(off));
                 }
                 if (lane == 0u) {
                     sm.red_k[warp][0] = sk;
                     sm.red_q[warp][0] = sq;
+                    sm.red_k[warp][1] = ska;
+                    sm.red_q[warp][1] = sqa;
                 }
                 __syncthreads();
                 if (tid == 0u) {
@@ -400,8 +404,16 @@ TESSERA_FN void lkda_run(
                         (sm.red_k[0][0] + sm.red_k[1][0]) + (sm.red_k[2][0] + sm.red_k[3][0]);
                     float tq =
                         (sm.red_q[0][0] + sm.red_q[1][0]) + (sm.red_q[2][0] + sm.red_q[3][0]);
+                    float tka =
+                        (sm.red_k[0][1] + sm.red_k[1][1]) + (sm.red_k[2][1] + sm.red_k[3][1]);
+                    float tqa =
+                        (sm.red_q[0][1] + sm.red_q[1][1]) + (sm.red_q[2][1] + sm.red_q[3][1]);
                     sm.mat_l[r][j] = (j < r) ? (sm.beta[r] * tk) : 0.0f;
                     sm.mat_a[r][j] = tq;
+                    if (any_k && ((j < r && tka > 0.0f && fabsf(tk) < 1e-2f * tka)
+                                  || (tqa > 0.0f && fabsf(tq) < 1e-2f * tqa))) {
+                        cancel = true;
+                    }
                 }
                 __syncthreads();
             }
