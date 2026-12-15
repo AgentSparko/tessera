@@ -15,6 +15,7 @@ fn views_gates_non_views() {
     for flag in ["--json", "--verbose", "--profile-only", "--script=a.js"] {
         assert!(!views(&args(&["tune", flag])));
     }
+    assert!(!views(&args(&["tune", "--events-jsonl"])));
     assert!(!views(&args(&["tune", "--script", "a.js"])));
     assert!(views(&args(&["tune", "--", "--verbose"])));
     assert!(!views(&args(&["teleport", "--host", "a@h", "models"])));

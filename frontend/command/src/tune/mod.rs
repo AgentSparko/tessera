@@ -14,13 +14,18 @@ use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 #[cfg(feature = "tern")]
 use std::io::IsTerminal;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) use store::JournalPaths;
-use store::{journal_append, journal_commit, journal_read, write_atomic};
-use tessera_routes::Slot;
+use store::{
+    LocalBackend, MEASURE_TIMEOUT, RemoteBackend, journal_append, journal_commit, journal_read,
+    write_atomic,
+};
 use tessera_script::{Guest, Host, Limits, Script};
 use tessera_tasks::Error;
 use tessera_tasks::task::{Collect, Run, Sink, Task};
@@ -48,6 +53,7 @@ pub(crate) struct Args {
     pub script: Option<PathBuf>,
     pub guest: Option<PathBuf>,
     pub url: Option<String>,
+    pub api_key: Option<String>,
     pub profile_only: bool,
     pub target: String,
     pub scope_rows: bool,
@@ -65,6 +71,7 @@ pub(crate) struct Args {
     pub abba: bool,
     pub output: Option<PathBuf>,
     pub json: bool,
+    pub events_jsonl: bool,
     pub verbose: bool,
     pub ui: bool,
     pub tern: bool,
@@ -78,6 +85,7 @@ impl Default for Args {
             script: None,
             guest: None,
             url: None,
+            api_key: None,
             profile_only: false,
             target: "decode".into(),
             scope_rows: false,
@@ -95,6 +103,7 @@ impl Default for Args {
             abba: true,
             output: None,
             json: false,
+            events_jsonl: false,
             verbose: false,
             ui: false,
             tern: false,
@@ -127,6 +136,9 @@ pub(crate) struct Tune {
     /// Base URL of a running `tesserax serve --tune` server.
     #[arg(value = "<url>")]
     pub url: Option<String>,
+    /// Bearer token for authenticating against a remote `--url` server.
+    #[arg(value = "<key>")]
+    pub api_key: Option<String>,
     /// Measure baseline and rank hotspots without sweeping knobs.
     pub profile_only: bool,
     /// Primary metric to optimize: decode or prefill.
@@ -172,6 +184,8 @@ pub(crate) struct Tune {
     pub output: Option<PathBuf>,
     /// Print the final result as JSON.
     pub json: bool,
+    /// Stream structured progress events as JSON Lines on stdout.
+    pub events_jsonl: bool,
     /// Print raw kernel profiles, all active knobs, and every trial.
     pub verbose: bool,
     /// Extra script argument as key=value.
@@ -188,6 +202,7 @@ impl Tune {
             script: self.script,
             guest: self.guest,
             url: self.url,
+            api_key: self.api_key,
             profile_only: self.profile_only,
             scope_rows: self.scope_rows,
             probe_rules: self.probe_rules,
@@ -196,6 +211,7 @@ impl Tune {
             abba: !self.no_abba || self.abba,
             output: self.output,
             json: self.json,
+            events_jsonl: self.events_jsonl,
             verbose: self.verbose,
             serve: self.flags,
             ..Args::default()
@@ -321,6 +337,62 @@ fn parse_guard(raw: &str) -> Result<Guard, Stop> {
     })
 }
 
+/// Routes script prose to stderr to keep stdout JSONL.
+struct StderrSink;
+
+impl Sink for StderrSink {
+    fn text(&mut self, piece: &str) {
+        let mut err = std::io::stderr();
+        let _ = write!(err, "{piece}");
+        let _ = err.flush();
+    }
+
+    fn record(&mut self, record: Value) {
+        eprintln!("{record}");
+    }
+
+    fn file(&mut self, path: &Path) {
+        eprintln!("{}", path.display());
+    }
+
+    fn note(&mut self, text: &str) {
+        eprintln!("tesserax: {text}");
+    }
+}
+
+/// Current Unix epoch time in milliseconds.
+pub(crate) fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Formats one `search.js` event as a compact JSONL envelope.
+pub(crate) fn format_event_jsonl(ev: &Value, ts_ms: u64) -> String {
+    let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+    let mut data = ev.clone();
+    if let Some(map) = data.as_object_mut() {
+        map.remove("kind");
+    }
+    serde_json::to_string(&json!({
+        "type": "event",
+        "kind": kind,
+        "ts_ms": ts_ms,
+        "data": data,
+    }))
+    .unwrap_or_default()
+}
+
+/// Minimum local slot count covering `--streams`, `--guard`, and `--regime`.
+pub(crate) fn required_streams(args: &Args) -> usize {
+    args.guards
+        .iter()
+        .chain(args.regimes.iter())
+        .map(|g| g.streams)
+        .fold(args.streams.max(1), usize::max)
+}
+
 impl Run<Option<Origin>> for Tune {
     fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
         let mut args = self.into_args()?;
@@ -333,6 +405,7 @@ impl Run<Option<Origin>> for Tune {
         #[cfg(not(feature = "tern"))]
         let (tern_active, interactive_tty) = (false, false);
         args.ui = sink.passthrough()
+            && !args.events_jsonl
             && !args.json
             && !args.verbose
             && !args.profile_only
@@ -357,21 +430,39 @@ impl Run<Option<Origin>> for Tune {
         };
         let journal = JournalPaths::of(&args.extra, args.output.as_deref())?;
         let (driver_sink, captured) = if sink.passthrough() {
-            (Rc::new(RefCell::new(crate::task::terminal())), None)
+            if args.events_jsonl {
+                let boxed: Box<dyn Sink> = Box::new(StderrSink);
+                (Rc::new(RefCell::new(boxed)), None)
+            } else {
+                (Rc::new(RefCell::new(crate::task::terminal())), None)
+            }
         } else {
             let buf = Rc::new(RefCell::new(Collect::default()));
             let boxed: Box<dyn Sink> = Box::new(SharedSink(buf.clone()));
             (Rc::new(RefCell::new(boxed)), Some(buf))
         };
-        #[cfg(feature = "tern")]
-        let on_event: Option<EventSink> = if args.ui && !args.tern {
-            let mut dash = ui::Dashboard::stdio();
-            Some(Rc::new(RefCell::new(move |ev: &Value| dash.handle(ev))))
+        let on_event: Option<EventSink> = if args.events_jsonl {
+            Some(Rc::new(RefCell::new(move |ev: &Value| {
+                let line = format_event_jsonl(ev, unix_ms());
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            })))
         } else {
-            None
+            #[cfg(feature = "tern")]
+            {
+                if args.ui && !args.tern {
+                    let mut dash = ui::Dashboard::stdio();
+                    Some(Rc::new(RefCell::new(move |ev: &Value| dash.handle(ev))))
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "tern"))]
+            {
+                None
+            }
         };
-        #[cfg(not(feature = "tern"))]
-        let on_event: Option<EventSink> = None;
         let backend: Rc<dyn Backend> = match &args.url {
             Some(url) => {
                 if !args.serve.is_empty() {
@@ -380,21 +471,18 @@ impl Run<Option<Origin>> for Tune {
                         Stop::Failed(format!("unexpected flags with --url: {flags}")).into(),
                     );
                 }
-                Rc::new(RemoteBackend::new(url))
+                Rc::new(RemoteBackend::new(url).with_api_key(args.api_key.clone()))
             }
             None => {
                 let progress = sink.progress();
                 let src = Source::open_or_kind(origin, Some("generate"), progress)?;
                 let mut options = src.options(&args.serve)?;
-                let max_streams = args
-                    .guards
-                    .iter()
-                    .map(|g| g.streams)
-                    .fold(args.streams, usize::max);
-                enable_tune(&mut options, max_streams)?;
+                enable_tune(&mut options, required_streams(&args))?;
                 Rc::new(LocalBackend(crate::task::load(options)?))
             }
         };
+        tessera_http::Drain::catch_stop();
+        let cancel = Arc::new(AtomicBool::new(false));
         let (save, journal) = (&save, &journal);
         let result = drive(
             &guest,
@@ -406,7 +494,9 @@ impl Run<Option<Origin>> for Tune {
             journal,
             driver_sink,
             on_event,
+            Some(cancel),
         )?;
+        let cancelled = result.get("final_verdict").and_then(Value::as_str) == Some("cancelled");
         if let Some(buf) = captured {
             let collected = buf.borrow();
             if !collected.text.is_empty() {
@@ -422,9 +512,12 @@ impl Run<Option<Origin>> for Tune {
                 sink.file(file);
             }
             sink.record(result);
-        } else if args.json {
+        } else if args.json && !args.events_jsonl {
             let pretty = serde_json::to_string_pretty(&result).unwrap_or_default();
             sink.text(&format!("{pretty}\n"));
+        }
+        if cancelled {
+            return Err(Stop::Code(130).into());
         }
         Ok(())
     }
@@ -467,6 +560,9 @@ pub(crate) fn script_config(args: &Args) -> Value {
         "max_trials": args.max_trials,
         "abba": args.abba,
         "json": args.json,
+        "events_jsonl": args.events_jsonl,
+        "remote": args.url.is_some(),
+        "tesserax_version": env!("CARGO_PKG_VERSION"),
         "ui": args.ui,
         "tern": args.tern,
         "output_path": args.output.as_ref().map(|p| p.display().to_string()),
@@ -529,6 +625,7 @@ pub(crate) fn drive(
     journal: &JournalPaths,
     sink: Rc<RefCell<Box<dyn Sink>>>,
     on_event: Option<EventSink>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Value, Stop> {
     let save = save.clone();
     let journal = journal.clone();
@@ -537,6 +634,11 @@ pub(crate) fn drive(
     let host: Host = Rc::new(RefCell::new(move |call: &str, args: Value| {
         if call == "clock" {
             return Ok(json!(t0.elapsed().as_secs_f64()));
+        }
+        if call == "cancelled" {
+            let stopped = cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+                || tessera_http::Drain::stopped();
+            return Ok(Value::Bool(stopped));
         }
         let mut sink = sink.borrow_mut();
         dispatch(
@@ -856,145 +958,4 @@ pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
         None => Value::Null,
     };
     Ok(json!({ "path": saved_path, "text": text }))
-}
-
-/// In-process backend backed by a loaded `--tune` model slot.
-struct LocalBackend(Slot);
-
-impl LocalBackend {
-    fn tuner(&self) -> Result<&dyn tessera_tasks::api::Tune, String> {
-        crate::task::model(&self.0)
-            .tune
-            .as_deref()
-            .ok_or_else(|| "model was not loaded with --tune".into())
-    }
-}
-
-impl Backend for LocalBackend {
-    fn schema(&self) -> Result<Value, String> {
-        Ok(self.tuner()?.schema())
-    }
-
-    fn recipe(&self) -> Result<Value, String> {
-        Ok(self.tuner()?.recipe())
-    }
-
-    fn explain(&self, ask: &Value) -> Result<Value, String> {
-        let bytes = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
-        self.tuner()?.explain(&bytes)
-    }
-
-    fn apply(&self, ask: &Value) -> Result<Value, String> {
-        let bytes = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
-        self.tuner()?.apply(&bytes)
-    }
-
-    fn measure(&self, ask: &Value) -> Result<Value, String> {
-        let m = crate::task::model(&self.0);
-        let generator = m
-            .generator
-            .as_deref()
-            .ok_or("loaded model does not generate")?;
-        let bytes = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
-        self.tuner()?.measure(&bytes, m.tokens.as_ref(), generator)
-    }
-}
-
-/// Remote HTTP backend talking to `tesserax serve --tune`.
-struct RemoteBackend {
-    base: String,
-    agent: ureq::Agent,
-    deadline: Cell<Option<Instant>>,
-}
-
-/// Read timeout for status calls outside an apply wait.
-const STATUS_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Read timeout for one measurement.
-const MEASURE_TIMEOUT: Duration = Duration::from_secs(3600);
-
-impl RemoteBackend {
-    fn new(url: &str) -> Self {
-        let base = url
-            .trim_end_matches('/')
-            .trim_end_matches("/v1")
-            .to_string();
-        let agent = tessera_http::client::builder()
-            .timeout_connect(Duration::from_secs(15))
-            .build();
-        let deadline = Cell::new(None);
-        Self {
-            base,
-            agent,
-            deadline,
-        }
-    }
-
-    /// Time left before the apply deadline, else `fallback`.
-    fn left(&self, fallback: Duration) -> Duration {
-        let left = |d: Instant| d.saturating_duration_since(Instant::now());
-        let t = self.deadline.get().map_or(fallback, left);
-        t.max(Duration::from_millis(1))
-    }
-
-    fn get(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base);
-        let req = self.agent.get(&url).timeout(self.left(STATUS_TIMEOUT));
-        read_http(req.call())
-    }
-
-    fn post(&self, path: &str, body: &Value, limit: Duration) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base);
-        read_http(self.agent.post(&url).timeout(limit).send_json(body.clone()))
-    }
-}
-
-fn read_http(resp: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
-    match resp {
-        Ok(ok) => ok.into_json::<Value>().map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
-            if let Ok(val) = serde_json::from_str::<Value>(&text)
-                && let Some(msg) = val.pointer("/error/message").and_then(Value::as_str)
-            {
-                return Err(format!("HTTP {code}: {msg}"));
-            }
-            Err(format!("HTTP {code}: {text}"))
-        }
-        Err(ureq::Error::Transport(e)) => Err(e.to_string()),
-    }
-}
-
-impl Backend for RemoteBackend {
-    fn schema(&self) -> Result<Value, String> {
-        self.get("/tune/schema")
-    }
-
-    fn recipe(&self) -> Result<Value, String> {
-        self.get("/tune/recipe")
-    }
-
-    fn explain(&self, ask: &Value) -> Result<Value, String> {
-        self.post("/tune/explain", ask, self.left(STATUS_TIMEOUT))
-    }
-
-    fn apply(&self, ask: &Value) -> Result<Value, String> {
-        let out = self.post("/tune/apply", ask, self.left(STATUS_TIMEOUT));
-        // A lost reply leaves the reload outcome unknown.
-        out.map_err(|e| {
-            if e.starts_with("HTTP ") {
-                e
-            } else {
-                format!("reload did not settle: {e}")
-            }
-        })
-    }
-
-    fn measure(&self, ask: &Value) -> Result<Value, String> {
-        self.post("/tune/measure", ask, self.left(MEASURE_TIMEOUT))
-    }
-
-    fn bound(&self, deadline: Option<Instant>) {
-        self.deadline.set(deadline);
-    }
 }

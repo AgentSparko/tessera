@@ -271,3 +271,165 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
 }
+
+/// Read timeout for status calls outside an apply wait.
+const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Read timeout for one measurement.
+pub(super) const MEASURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// In-process backend backed by a loaded `--tune` model slot.
+pub(super) struct LocalBackend(pub(super) tessera_routes::Slot);
+
+impl LocalBackend {
+    fn tuner(&self) -> Result<&dyn tessera_tasks::api::Tune, String> {
+        crate::task::model(&self.0)
+            .tune
+            .as_deref()
+            .ok_or_else(|| "model was not loaded with --tune".into())
+    }
+}
+
+impl super::Backend for LocalBackend {
+    fn schema(&self) -> Result<Value, String> {
+        Ok(self.tuner()?.schema())
+    }
+
+    fn recipe(&self) -> Result<Value, String> {
+        Ok(self.tuner()?.recipe())
+    }
+
+    fn explain(&self, ask: &Value) -> Result<Value, String> {
+        let bytes = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
+        self.tuner()?.explain(&bytes)
+    }
+
+    fn apply(&self, ask: &Value) -> Result<Value, String> {
+        let bytes = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
+        self.tuner()?.apply(&bytes)
+    }
+
+    fn measure(&self, ask: &Value) -> Result<Value, String> {
+        let m = crate::task::model(&self.0);
+        let generator = m
+            .generator
+            .as_deref()
+            .ok_or("loaded model does not generate")?;
+        let bytes = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
+        self.tuner()?.measure(&bytes, m.tokens.as_ref(), generator)
+    }
+}
+
+/// Remote HTTP backend talking to `tesserax serve --tune`.
+pub(super) struct RemoteBackend {
+    base: String,
+    api_key: Option<String>,
+    agent: ureq::Agent,
+    deadline: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl RemoteBackend {
+    pub(super) fn new(url: &str) -> Self {
+        let base = url
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_string();
+        let agent = tessera_http::client::builder()
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .build();
+        Self {
+            base,
+            api_key: None,
+            agent,
+            deadline: std::cell::Cell::new(None),
+        }
+    }
+
+    pub(super) fn with_api_key(mut self, api_key: Option<String>) -> Self {
+        self.api_key = api_key.filter(|k| !k.is_empty());
+        self
+    }
+
+    fn auth(&self, req: ureq::Request) -> ureq::Request {
+        match &self.api_key {
+            Some(key) => req.set("Authorization", &format!("Bearer {key}")),
+            None => req,
+        }
+    }
+
+    /// Time left before the apply deadline, else `fallback`.
+    fn left(&self, fallback: std::time::Duration) -> std::time::Duration {
+        let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
+        self.deadline
+            .get()
+            .map_or(fallback, left)
+            .max(std::time::Duration::from_millis(1))
+    }
+
+    fn get(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{path}", self.base);
+        let req = self.auth(self.agent.get(&url).timeout(self.left(STATUS_TIMEOUT)));
+        read_http(req.call())
+    }
+
+    pub(super) fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        limit: std::time::Duration,
+    ) -> Result<Value, String> {
+        let url = format!("{}{path}", self.base);
+        let req = self.auth(self.agent.post(&url).timeout(limit));
+        read_http(req.send_json(body.clone()))
+    }
+}
+
+fn read_http(resp: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
+    match resp {
+        Ok(ok) => ok.into_json::<Value>().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            if let Ok(val) = serde_json::from_str::<Value>(&text)
+                && let Some(msg) = val.pointer("/error/message").and_then(Value::as_str)
+            {
+                return Err(format!("HTTP {code}: {msg}"));
+            }
+            Err(format!("HTTP {code}: {text}"))
+        }
+        Err(ureq::Error::Transport(e)) => Err(e.to_string()),
+    }
+}
+
+impl super::Backend for RemoteBackend {
+    fn schema(&self) -> Result<Value, String> {
+        self.get("/tune/schema")
+    }
+
+    fn recipe(&self) -> Result<Value, String> {
+        self.get("/tune/recipe")
+    }
+
+    fn explain(&self, ask: &Value) -> Result<Value, String> {
+        self.post("/tune/explain", ask, self.left(STATUS_TIMEOUT))
+    }
+
+    fn apply(&self, ask: &Value) -> Result<Value, String> {
+        let out = self.post("/tune/apply", ask, self.left(STATUS_TIMEOUT));
+        // A lost reply leaves the reload outcome unknown.
+        out.map_err(|e| {
+            if e.starts_with("HTTP ") {
+                e
+            } else {
+                format!("reload did not settle: {e}")
+            }
+        })
+    }
+
+    fn measure(&self, ask: &Value) -> Result<Value, String> {
+        self.post("/tune/measure", ask, self.left(MEASURE_TIMEOUT))
+    }
+
+    fn bound(&self, deadline: Option<std::time::Instant>) {
+        self.deadline.set(deadline);
+    }
+}

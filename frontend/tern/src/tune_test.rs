@@ -40,4 +40,11 @@ fn tune_block_lifecycle() {
     assert!(done.contains("Complete"));
     assert!(done.contains("Needs Quality Gate (1)"));
     assert!(done.contains("tuned.toml"));
+
+    let mut cancelled = crate::tune_state::TuneState::default();
+    let msg = cancelled
+        .apply_event("cancelled", &json!({"evaluated": 4, "skipped": 2}))
+        .expect("cancelled log line");
+    assert!(cancelled.finished && cancelled.evaluated == 4 && cancelled.skipped == 2);
+    assert!(msg.contains("cancelled"));
 }

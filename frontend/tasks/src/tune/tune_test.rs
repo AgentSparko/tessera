@@ -141,6 +141,9 @@ fn tune_helpers() {
     assert_ne!(fp(json!([["listed_fused:warps,rows=4..4", 4]])), base);
     assert_ne!(fp(json!([["argmax:argmax_threads,rows=4..4", 128]])), base);
     let sc = schema_body("m", &probe, &now.pins, &layer_shapes(&g), (4, 1, false, 1));
+    assert!(sc["backend"].is_string() && sc["chip"].is_string());
+    assert!(sc["vram_bytes"].is_u64() && sc["tesserax_version"].is_string());
+    assert!(sc["base_hash"].is_null() && sc["schema_hash"].as_str().is_some_and(|s| !s.is_empty()));
     let ks = sc["knobs"].as_array().unwrap();
     let fk = |k, n| {
         ks.iter()

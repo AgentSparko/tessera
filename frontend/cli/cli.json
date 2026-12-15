@@ -1804,6 +1804,10 @@
           "takes": true
         },
         {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
           "flag": "--profile-only",
           "takes": false
         },
@@ -1869,6 +1873,10 @@
         },
         {
           "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--events-jsonl",
           "takes": false
         },
         {
@@ -2129,10 +2137,6 @@
         },
         {
           "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
           "takes": true
         },
         {

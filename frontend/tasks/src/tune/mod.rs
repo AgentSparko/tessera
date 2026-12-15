@@ -415,25 +415,50 @@ pub fn schema_body(
     rules.dedup();
     let layouts: Vec<&str> = LAYOUTS.iter().map(|l| l.name()).collect();
     let sites: Vec<&str> = SITES.iter().map(|(name, _)| *name).collect();
+    let (backend, chip) = probe.chip();
+    let tesserax_version = env!("CARGO_PKG_VERSION").to_string();
+    let build = match option_env!("TESSERA_BUILD") {
+        Some(tag) if !tag.is_empty() => format!("{tesserax_version}+{tag}"),
+        _ => tesserax_version.clone(),
+    };
+    let weights = schema_weights(probe.graph(), pins);
+    let schema_hash = fnv1a_hex(
+        &json!([
+            &knobs, &rules, &sites, &layouts, &forms, chunk, slots, layers,
+        ])
+        .to_string(),
+    );
     json!({
         "model": model,
         "device": probe.device(),
+        "backend": backend,
+        "chip": chip,
+        "vram_bytes": probe.memory(),
+        "tesserax_version": tesserax_version,
+        "base_hash": Value::Null,
+        "schema_hash": schema_hash,
         "forms": forms,
         "sites": sites,
         "knobs": knobs,
         "rules": rules,
         "layouts": layouts,
-        "weights": schema_weights(probe.graph(), pins),
+        "weights": weights,
         "prefill_rows": chunk,
         "slots": slots,
         "ranked": ranked,
         "world_size": world_size,
-        "build": match option_env!("TESSERA_BUILD") {
-            Some(tag) if !tag.is_empty() => format!("{}+{tag}", env!("CARGO_PKG_VERSION")),
-            _ => env!("CARGO_PKG_VERSION").to_string(),
-        },
+        "build": build,
         "layers": layers,
     })
+}
+
+/// FNV-1a 32-bit hex digest matching `search.js`'s `hashOf`.
+fn fnv1a_hex(text: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for b in text.as_bytes() {
+        h = (h ^ u32::from(*b)).wrapping_mul(0x01000193);
+    }
+    format!("{h:x}")
 }
 
 /// Device bytes by use: weights, kept rows and the rest.

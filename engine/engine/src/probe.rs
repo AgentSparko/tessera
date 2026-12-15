@@ -157,6 +157,8 @@ pub struct Probe {
     context: usize,
     pub cost: Device,
     name: String,
+    /// Bytes the device reports, or zero when unknown.
+    memory: u64,
     /// Drafter `(wants, block)` when probing a drafter.
     draft: Option<(Wants, usize)>,
 }
@@ -175,6 +177,7 @@ impl Probe {
             context: p.context,
             cost: p.cost.clone(),
             name: p.name,
+            memory: p.cost.platform.host_memory,
             draft: Some((p.wants, p.block.max(1))),
         }
     }
@@ -261,6 +264,11 @@ impl Probe {
         (&platform.backend, &platform.arch)
     }
 
+    /// Bytes the device reports, or zero when unknown.
+    pub fn memory(&self) -> u64 {
+        self.memory
+    }
+
     /// The graph lowering reads, before any row split.
     pub fn graph(&self) -> &Graph {
         &self.graph
@@ -292,6 +300,7 @@ impl Engine {
             context: self.context,
             cost: self.device.clone(),
             name: self.device(),
+            memory: self.memory(),
             draft: None,
         }
     }

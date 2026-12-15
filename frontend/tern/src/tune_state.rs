@@ -145,6 +145,7 @@ impl TuneState {
             "trying" => self.on_trying(ev),
             "trial" => self.on_trial(ev),
             "done" => self.on_done(ev),
+            "cancelled" => self.on_cancelled(ev),
             _ => None,
         }
     }
@@ -355,6 +356,18 @@ impl TuneState {
             }
         }
         None
+    }
+
+    fn on_cancelled(&mut self, ev: &Value) -> Option<String> {
+        self.finished = true;
+        self.evaluated = u64_field(ev, "evaluated") as usize;
+        self.skipped = u64_field(ev, "skipped") as usize;
+        self.now_action = "Cancelled".into();
+        self.now_detail.clear();
+        Some(format!(
+            "[cancelled] {} tested, {} skipped",
+            self.evaluated, self.skipped
+        ))
     }
 
     fn set_stage(&mut self, key: &str, state: StageState) {

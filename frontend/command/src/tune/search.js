@@ -186,19 +186,39 @@ function checkLate(ctx) {
   if (ctx.phase !== "restore" && remainingS(ctx) != null && remainingS(ctx) <= 0) throw budgetStop(ctx);
 }
 
+// Thrown when the host signals cooperative cancellation (SIGTERM/SIGINT).
+class CancelError extends Error {}
+
+function isCancelled() {
+  try {
+    return host("cancelled", null) === true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function checkCancel(ctx) {
+  if (ctx && ctx.phase !== "restore" && isCancelled()) {
+    ctx.cancelled = true;
+    throw new CancelError("cancelled");
+  }
+}
+
 function timedCall(ctx, call) {
+  checkCancel(ctx);
   try {
     const out = call();
     checkLate(ctx);
     return out;
   } catch (e) {
-    if (e instanceof BudgetError) throw e;
+    if (e instanceof BudgetError || e instanceof CancelError) throw e;
     checkLate(ctx);
     throw e;
   }
 }
 
 function measureRegimeTokens(regime, ctx, tokensOverride) {
+  checkCancel(ctx);
   const tok = tokensOverride != null ? tokensOverride : regime.tokens;
   const ranked = Boolean(ctx.schema && ctx.schema.ranked);
   const warmTok = Math.min(numArg(ctx, "warm_tokens", ranked ? 16 : 4), tok);
@@ -208,7 +228,8 @@ function measureRegimeTokens(regime, ctx, tokensOverride) {
   ctx.measures += 1;
   try {
     timedCall(ctx, () => host("measure", withTimeout(ctx, regimeAsk(regime, ctx, warm))));
-    // Recheck hard deadline between warm and timed RPCs.
+    // Recheck cancel and hard deadline between warm and timed RPCs.
+    checkCancel(ctx);
     spend(ctx, 0, 1);
     ctx.measures += 1;
     return parseMetric(timedCall(ctx, () => host("measure", withTimeout(ctx, regimeAsk(regime, ctx, tok)))));
@@ -400,7 +421,7 @@ function send(ctx, state, force) {
   try {
     done = applyOnce(ctx, state, {}, rest);
   } catch (e) {
-    if (isFatalReloadError(e)) throw e;
+    if (isFatalReloadError(e) || e instanceof CancelError) throw e;
     done = { error: e.message, thrown: e };
   }
   if (!done.error) return done;
@@ -420,6 +441,7 @@ function send(ctx, state, force) {
 }
 
 function applyOnce(ctx, state, ask, draft, force) {
+  checkCancel(ctx);
   const body = Object.assign({ recipe: ask }, ctx.lowerAsk, draft || {});
   if (force) body.force = true;
   spend(ctx, 1, 0, state);
@@ -663,18 +685,18 @@ function lowerAsk(ctx, cand, full) {
 }
 
 function emit(ctx, kind, payload) {
-  if (!ctx || !ctx.config || !ctx.config.ui) return;
+  if (!ctx || !ctx.config || (!ctx.config.ui && !ctx.config.events_jsonl)) return;
   host("event", Object.assign({ kind }, payload || {}));
 }
 
 function note(ctx, text) {
-  if (!ctx.config.json && !ctx.config.ui) host("note", text);
+  if (!ctx.config.json && !ctx.config.ui && !ctx.config.events_jsonl) host("note", text);
 }
 
 function record(ctx, rec) {
   ctx.trials.push(rec);
   if (rec.status === "noop") ctx.noopSkipped += 1;
-  if (!ctx.config.json && !ctx.config.ui) {
+  if (!ctx.config.json && !ctx.config.ui && !ctx.config.events_jsonl) {
     if (rec.score != null) {
       host("record", rec);
     } else if (
@@ -727,6 +749,7 @@ function ensureFastRef(ctx, regime, screenTokens) {
 
 // One gated trial: lower, apply, spill, speed, confirm, parity, guards.
 function trial(ctx, label, value, cand, opts) {
+  checkCancel(ctx);
   if (budgetLeft(ctx) <= 0) return null;
   try {
     return trialBody(ctx, label, value, cand, opts);
@@ -768,6 +791,7 @@ function trialBody(ctx, label, value, cand, opts) {
     try {
       explained = lowerAsk(ctx, cand);
     } catch (e) {
+      if (e instanceof BudgetError || e instanceof CancelError) throw e;
       return skip(ctx, opts.stage, label, value, "invalid", e.message);
     }
     if (fallbackInfo(explained).count > ctx.bestFallbacks) return skip(ctx, opts.stage, label, value, "fallback");
@@ -780,12 +804,13 @@ function trialBody(ctx, label, value, cand, opts) {
   if (ctx.evaluated - ctx.anchorAt[ctx.at] >= ctx.anchorEvery) anchor(ctx, ctx.at);
   const screenTokens = fastScreenTokens(ctx, regime, opts);
   const fastRef = ensureFastRef(ctx, regime, screenTokens);
+  checkCancel(ctx);
   ctx.evaluated += 1;
   let applied;
   try {
     applied = send(ctx, cand);
   } catch (e) {
-    if (isFatalReloadError(e) || e instanceof BudgetError) throw e;
+    if (isFatalReloadError(e) || e instanceof BudgetError || e instanceof CancelError) throw e;
     sendChecked(ctx, ctx.best, "restore best after refused apply");
     note(ctx, `refused ${label}=${value}: ${e.message}`);
     emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "refused", evaluated: ctx.evaluated, skipped: ctx.skipped });
@@ -801,14 +826,14 @@ function trialBody(ctx, label, value, cand, opts) {
   try {
     fb = fallbackGate(ctx, cand, applied, explained);
   } catch (e) {
-    if (isFatalReloadError(e) || e instanceof BudgetError) throw e;
+    if (isFatalReloadError(e) || e instanceof BudgetError || e instanceof CancelError) throw e;
     return skip(ctx, opts.stage, label, value, "invalid", e.message);
   }
   if (fb) return skip(ctx, opts.stage, label, value, "fallback", fb);
   try {
     return gate(ctx, base, cand, explained, opts, screenTokens, fastRef);
   } catch (e) {
-    if (isFatalReloadError(e) || e instanceof BudgetError) throw e;
+    if (isFatalReloadError(e) || e instanceof BudgetError || e instanceof CancelError) throw e;
     sendChecked(ctx, ctx.best, "restore best after measurement error");
     throw e;
   }
@@ -839,6 +864,7 @@ function confirm(ctx, cand, regime, baseSpills) {
   let unit = null;
   const leg = (m) => ({ score: scoreOf(m, target), unit: regimeUnit(regime, m), tps: m.decode_tps });
   const legB = () => {
+    checkCancel(ctx);
     freshLoad(ctx, cand, "apply candidate for confirm");
     const m = measureRegime(regime, ctx);
     spill = spill || newSpill(baseSpills, m.spills_by_family);
@@ -846,6 +872,7 @@ function confirm(ctx, cand, regime, baseSpills) {
     return leg(m);
   };
   const legA = () => {
+    checkCancel(ctx);
     freshLoad(ctx, ctx.best, "restore best for confirm");
     const m = measureRegime(regime, ctx);
     pushAnchor(ctx, i, scoreOf(m, target), m);
@@ -1025,7 +1052,13 @@ function accept(ctx, cand, explained, metrics, guards, r, base, samples) {
     const full = explainAsk(ctx) === ctx.lowerAsk ? explained : tagged || lowerAsk(ctx, cand, true);
     ctx.bestFullFallbacks = fallbackInfo(full).count;
   } else refreshBestPlan(ctx);
-  const row = { knob: base.knob, value: base.value, stage: base.stage, gain_pct: r.gain_pct };
+  const row = {
+    knob: base.knob,
+    value: base.value,
+    stage: base.stage,
+    regime: ctx.regimes[ctx.at] ? ctx.regimes[ctx.at].label : null,
+    gain_pct: r.gain_pct,
+  };
   ctx.accepted.push(row);
   journal(ctx, Object.assign({ kind: "accept", best: ctx.best }, row));
   note(ctx, `accepted ${base.knob}=${base.value}: +${r.gain_pct.toFixed(2)}%`);
@@ -1179,12 +1212,13 @@ function prefilterCandidates(ctx, knob, spot, baseSig, stage, values) {
   const localSeen = new Set([baseSig]);
   const valid = [];
   for (const val of values || candidateValues(knob)) {
+    checkCancel(ctx);
     const cand = withFields(ctx.best, { shape: withKnob(ctx.best.shape, spot, val) });
     let ex;
     try {
       ex = lowerAsk(ctx, cand);
     } catch (e) {
-      if (e instanceof BudgetError) throw e;
+      if (e instanceof BudgetError || e instanceof CancelError) throw e;
       skip(ctx, st, spot, val, "invalid", e.message);
       continue;
     }
@@ -1264,6 +1298,7 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
   }
   const baseSpills = (ctx.spillsByRegime && ctx.spillsByRegime[ctx.at]) || ctx.baseSpills;
   for (let r = 0; r < rounds; r++) {
+    checkCancel(ctx);
     if (budgetLeft(ctx) <= reserve) break;
     let shape = ctx.best.shape;
     const pairs = [];
@@ -1280,6 +1315,7 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
     try {
       ex = lowerAsk(ctx, cand);
     } catch (e) {
+      if (e instanceof BudgetError || e instanceof CancelError) throw e;
       skip(ctx, "shape", label, pairs.length, "invalid", e.message);
       continue;
     }
@@ -1296,12 +1332,13 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
       max_trials: ctx.maxTrials,
       skipped: ctx.skipped,
     });
+    checkCancel(ctx);
     ctx.evaluated += 1;
     let applied;
     try {
       applied = send(ctx, cand);
     } catch (e) {
-      if (isFatalReloadError(e) || e instanceof BudgetError) throw e;
+      if (isFatalReloadError(e) || e instanceof BudgetError || e instanceof CancelError) throw e;
       sendChecked(ctx, ctx.best, "restore best after refused bundle");
       note(ctx, `refused ${label}: ${e.message}`);
       emit(ctx, "trial", { stage: "shape", regime_index: ctx.at, knob: label, value: pairs.length, status: "refused", evaluated: ctx.evaluated, skipped: ctx.skipped });
@@ -1318,7 +1355,7 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
     try {
       fb = fallbackGate(ctx, cand, applied, ex);
     } catch (e) {
-      if (isFatalReloadError(e) || e instanceof BudgetError) throw e;
+      if (isFatalReloadError(e) || e instanceof BudgetError || e instanceof CancelError) throw e;
       skip(ctx, "shape", label, pairs.length, "invalid", e.message);
       continue;
     }
@@ -1330,7 +1367,7 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
     try {
       m = measureRegime(regime, ctx);
     } catch (e) {
-      if (isFatalReloadError(e) || e instanceof BudgetError) throw e;
+      if (isFatalReloadError(e) || e instanceof BudgetError || e instanceof CancelError) throw e;
       sendChecked(ctx, ctx.best, "restore best after bundle measure error");
       throw e;
     }
@@ -1558,6 +1595,63 @@ function stageDraft(ctx, filters) {
       if (!trial(ctx, label, val, withFields(ctx.best, { draft_shape, draft_custom: custom }), opts)) return;
     }
   }
+}
+
+function overlayOf(ctx) {
+  if (!ctx || ctx.accepted.length === 0 || ctx.rolledBack) return null;
+  const lower = changed(ctx.start, ctx.best);
+  const serve = {};
+  if (lower.pins) {
+    serve.kv_dtype = lower.pins.kept;
+    delete lower.pins;
+  }
+  const out = {};
+  if (Object.keys(lower).length > 0) out.lower = lower;
+  if (Object.keys(serve).length > 0) out.serve = serve;
+  const b = ctx.best;
+  // A mode change pins the drafter even when the shape matches.
+  const moved = modeOf(b) !== modeOf(ctx.start) || !same(b.draft_shape, ctx.start.draft_shape);
+  if (b.draft_shape != null && modeOf(b) !== false && moved) out.draft = { lower: { shape: b.draft_shape } };
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function guardStatsOf(ctx) {
+  let spill_blocks = 0;
+  let parity_blocks = 0;
+  let regression_blocks = 0;
+  for (const t of (ctx && ctx.trials) || []) {
+    if (t.status === "spill") spill_blocks += 1;
+    else if (t.status === "parity" || t.status === "quality") parity_blocks += 1;
+    else if (t.status === "regression") regression_blocks += 1;
+  }
+  return {
+    parity_enabled: ctx && ctx.parity !== undefined ? ctx.parity != null : null,
+    spill_blocks,
+    parity_blocks,
+    regression_blocks,
+  };
+}
+
+function metaOf(ctx) {
+  const s = (ctx && ctx.schema) || {};
+  const c = (ctx && ctx.config) || {};
+  const head = sessionHeader(ctx);
+  const version =
+    typeof s.tesserax_version === "string" && s.tesserax_version
+      ? s.tesserax_version
+      : typeof c.tesserax_version === "string" && c.tesserax_version
+        ? c.tesserax_version
+        : typeof s.build === "string"
+          ? s.build.split("+")[0]
+          : null;
+  return {
+    backend: typeof s.backend === "string" ? s.backend : null,
+    chip: typeof s.chip === "string" ? s.chip : null,
+    vram_bytes: typeof s.vram_bytes === "number" ? s.vram_bytes : null,
+    tesserax_version: version,
+    base_hash: head.base_hash || hashOf(JSON.stringify(ctx.start)),
+    schema_hash: head.schema_hash,
+  };
 }
 
 function save(ctx) {
@@ -1965,7 +2059,7 @@ function resumeApply(ctx, replay) {
     else if (rec.kind === "tried") ctx.resumeDone.add(rec.key);
     else if (rec.kind === "accept") {
       ctx.best = rec.best;
-      ctx.accepted.push({ knob: rec.knob, value: rec.value, stage: rec.stage, gain_pct: rec.gain_pct });
+      ctx.accepted.push({ knob: rec.knob, value: rec.value, stage: rec.stage, regime: rec.regime || null, gain_pct: rec.gain_pct });
     }
   }
   note(ctx, `resumed ${lines.length} journal lines: ${ctx.accepted.length} accepted, ${ctx.resumeDone.size} knobs done`);
@@ -2001,6 +2095,7 @@ function finalPairs(ctx) {
   const out = { a: [], b: [], ga: [], gb: [] };
   for (let p = 0; p < n; p++) {
     for (const isBest of p % 2 === 0 ? [true, false] : [false, true]) {
+      checkCancel(ctx);
       freshLoad(ctx, isBest ? ctx.best : ctx.start, "final verification");
       (isBest ? out.b : out.a).push(baselineScores(ctx));
       (isBest ? out.gb : out.ga).push(guards.map((g) => measureRegime(g, ctx)));
@@ -2269,7 +2364,7 @@ function elapsedS(ctx) {
 }
 
 function sayCard(ctx, card, guardRows) {
-  if (ctx.config.json) return;
+  if (ctx.config.json || ctx.config.events_jsonl) return;
   if (ctx.config.ui) {
     if (!ctx.config.tern && ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 && ctx.saved.text) {
       host("say", `\n${ctx.saved.text}`);
@@ -2295,6 +2390,75 @@ function sayCard(ctx, card, guardRows) {
   for (const b of BOUNDARY) host("say", `  ${b.field}: ${b.reason}. Next: ${b.next}\n`);
   if (ctx.saved && ctx.saved.text) host("say", `\n${ctx.saved.text}`);
   if (ctx.saved && ctx.saved.path) host("note", `saved recipe to ${ctx.saved.path}`);
+}
+
+function finishCancelled(ctx, schema, target, stages) {
+  if (ctx.config && ctx.config.remote) {
+    safeRestore(ctx, "restore start after cancel");
+  }
+  ctx.finalVerdict = "cancelled";
+  ctx.verdict = "cancelled";
+  ctx.saved = null;
+  const meta = metaOf(ctx);
+  const guards = guardStatsOf(ctx);
+  emit(
+    ctx,
+    "cancelled",
+    Object.assign(
+      {
+        verdict: "cancelled",
+        final_verdict: "cancelled",
+        evaluated: ctx.evaluated,
+        skipped: ctx.skipped,
+        wins: ctx.accepted,
+        pending: ctx.pending,
+        guards,
+      },
+      meta,
+    ),
+  );
+  return Object.assign(
+    {
+      mode: "tune",
+      target,
+      model: schema.model,
+      device: schema.device,
+      stages,
+      cancelled: true,
+      baseline: null,
+      best: null,
+      scorecard: [],
+      guard_card: [],
+      recipe: {},
+      rejected: null,
+      shape: ctx.start.shape,
+      accepted: ctx.accepted,
+      wins: ctx.accepted,
+      pending: ctx.pending,
+      guards,
+      quarantined: ctx.quarantined,
+      verdict: "cancelled",
+      final_verdict: "cancelled",
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
+      reloads: ctx.reloads,
+      measures: ctx.measures,
+      elapsed_s: elapsedS(ctx),
+      noop_skipped: ctx.noopSkipped,
+      journal: ctx.journal,
+      noise_floor: [],
+      boundary: BOUNDARY,
+      trials: ctx.trials,
+      saved: null,
+      saved_text: null,
+      toml: null,
+      overlay: null,
+      top_kernels: [],
+      spills: [],
+      fallbacks: ctx.startExplain ? fallbackInfo(ctx.startExplain).count > 0 : false,
+    },
+    meta,
+  );
 }
 
 export function run(config) {
@@ -2325,21 +2489,28 @@ export function run(config) {
   ctx.stages = stages;
   // Checks a resume journal before any reload or file change.
   const replay = config.profile_only ? null : resumeRead(ctx);
-  emit(ctx, "init", {
-    model: schema.model,
-    device: schema.device,
-    ranked: Boolean(schema.ranked),
-    regimes: ctx.regimes.map((r) => ({
-      label: r.label,
-      target: r.target,
-      streams: r.streams,
-      prompt_tokens: r.prompt_tokens,
-      rows: r.rows,
-    })),
-    stages,
-    max_trials: config.max_trials,
-    output: config.output_path || null,
-  });
+  emit(
+    ctx,
+    "init",
+    Object.assign(
+      {
+        model: schema.model,
+        device: schema.device,
+        ranked: Boolean(schema.ranked),
+        regimes: ctx.regimes.map((r) => ({
+          label: r.label,
+          target: r.target,
+          streams: r.streams,
+          prompt_tokens: r.prompt_tokens,
+          rows: r.rows,
+        })),
+        stages,
+        max_trials: config.max_trials,
+        output: config.output_path || null,
+      },
+      metaOf(ctx),
+    ),
+  );
   emit(ctx, "phase", { name: "baseline", detail: "Measuring starting speeds" });
   const target = ctx.regimes[ctx.at].target;
   let baseExplain;
@@ -2349,6 +2520,7 @@ export function run(config) {
   let guardBase;
   let probes;
   try {
+    checkCancel(ctx);
     const initAsk = Object.assign({ recipe: {} }, ctx.lowerAsk);
     if (current.draft) initAsk.draft = { shape: draftShapeOf(current) };
     baseExplain = timedCall(ctx, () => {
@@ -2402,8 +2574,47 @@ export function run(config) {
         spills: before[i].spill_kernels,
       })),
     });
-    if (!config.ui) emitProfile(schema, metrics, baseExplain, knobs, guardBase, probes, config);
-    if (config.profile_only) return profileResult(schema, metrics, baseExplain, knobs, guardBase, probes, target);
+    if (!config.ui && !config.events_jsonl) emitProfile(schema, metrics, baseExplain, knobs, guardBase, probes, config);
+    if (config.profile_only) {
+      const meta = metaOf(ctx);
+      const guards = guardStatsOf(ctx);
+      emit(
+        ctx,
+        "done",
+        Object.assign(
+          {
+            scorecard: [],
+            guard_card: [],
+            verdict: "profile_only",
+            final_verdict: "profile_only",
+            verdict_detail: "profile only",
+            primary_gain_pct: 0,
+            wins: [],
+            pending: [],
+            guards,
+            evaluated: 0,
+            skipped: 0,
+            saved: null,
+            saved_text: null,
+            overlay: null,
+          },
+          meta,
+        ),
+      );
+      return Object.assign(
+        profileResult(schema, metrics, baseExplain, knobs, guardBase, probes, target),
+        {
+          verdict: "profile_only",
+          final_verdict: "profile_only",
+          wins: [],
+          pending: [],
+          guards,
+          saved_text: null,
+          overlay: null,
+        },
+        meta,
+      );
+    }
 
     ctx.baseSpills = metrics.spills_by_family;
     if (explainAsk(ctx) !== ctx.lowerAsk) refreshBestPlan(ctx);
@@ -2414,6 +2625,7 @@ export function run(config) {
       lockParity(ctx);
     }
   } catch (e) {
+    if (e instanceof CancelError) return finishCancelled(ctx, schema, target, stages);
     if (!(e instanceof BudgetError)) {
       if (!isFatalReloadError(e)) safeRestore(ctx, "restore start after setup error");
       throw e;
@@ -2422,54 +2634,77 @@ export function run(config) {
     ctx.finalVerdict = "setup_budget_exceeded";
     ctx.verdict = `setup_budget_exceeded: ${e.message}${restored ? "; restored start" : ""}; output not written`;
     note(ctx, ctx.verdict);
-    emit(ctx, "done", {
-      scorecard: [],
-      guard_card: [],
-      verdict: ctx.verdict,
-      final_verdict: ctx.finalVerdict,
-      evaluated: 0,
-      skipped: 0,
-      saved: null,
-      saved_text: null,
-    });
-    return {
-      mode: "tune",
-      target,
-      model: schema.model,
-      device: schema.device,
-      stages,
-      baseline: null,
-      best: null,
-      scorecard: [],
-      guard_card: [],
-      recipe: {},
-      rejected: null,
-      shape: ctx.start.shape,
-      accepted: [],
-      pending: [],
-      quarantined: [],
-      verdict: ctx.verdict,
-      final_verdict: ctx.finalVerdict,
-      reloads: ctx.reloads,
-      measures: ctx.measures,
-      elapsed_s: elapsedS(ctx),
-      noop_skipped: 0,
-      journal: ctx.journal,
-      noise_floor: [],
-      boundary: BOUNDARY,
-      trials: [],
-      saved: null,
-      toml: null,
-      top_kernels: [],
-      spills: [],
-      fallbacks: fallbackInfo(ctx.startExplain).count > 0,
-    };
+    const meta = metaOf(ctx);
+    const guards = guardStatsOf(ctx);
+    emit(
+      ctx,
+      "done",
+      Object.assign(
+        {
+          scorecard: [],
+          guard_card: [],
+          verdict: ctx.finalVerdict,
+          final_verdict: ctx.finalVerdict,
+          verdict_detail: ctx.verdict,
+          primary_gain_pct: 0,
+          wins: [],
+          pending: [],
+          guards,
+          evaluated: 0,
+          skipped: 0,
+          saved: null,
+          saved_text: null,
+          overlay: null,
+        },
+        meta,
+      ),
+    );
+    return Object.assign(
+      {
+        mode: "tune",
+        target,
+        model: schema.model,
+        device: schema.device,
+        stages,
+        baseline: null,
+        best: null,
+        scorecard: [],
+        guard_card: [],
+        recipe: {},
+        rejected: null,
+        shape: ctx.start.shape,
+        accepted: [],
+        wins: [],
+        pending: [],
+        guards,
+        quarantined: [],
+        verdict: ctx.verdict,
+        final_verdict: ctx.finalVerdict,
+        reloads: ctx.reloads,
+        measures: ctx.measures,
+        elapsed_s: elapsedS(ctx),
+        noop_skipped: 0,
+        journal: ctx.journal,
+        noise_floor: [],
+        boundary: BOUNDARY,
+        trials: [],
+        saved: null,
+        saved_text: null,
+        toml: null,
+        overlay: null,
+        top_kernels: [],
+        spills: [],
+        fallbacks: fallbackInfo(ctx.startExplain).count > 0,
+      },
+      meta,
+    );
   }
   emit(ctx, "parity", { enabled: ctx.parity != null });
   ctx.phase = "search";
   try {
     runStages(ctx, stages, filters);
   } catch (e) {
+    if (e instanceof CancelError) return finishCancelled(ctx, schema, target, stages);
     if (!isFatalReloadError(e)) safeRestore(ctx, "restore start after search error");
     throw e;
   }
@@ -2480,6 +2715,7 @@ export function run(config) {
   let after = null;
   let gm = null;
   try {
+    checkCancel(ctx);
     if (ctx.accepted.length > 0 && config.abba !== false) {
       paired = finalPairs(ctx);
       after = paired.after;
@@ -2489,6 +2725,7 @@ export function run(config) {
       gm = (config.guards || []).map((g) => measureRegime(g, ctx));
     }
   } catch (e) {
+    if (e instanceof CancelError) return finishCancelled(ctx, schema, target, stages);
     if (!(e instanceof BudgetError)) {
       if (!isFatalReloadError(e)) safeRestore(ctx, "restore start after final error");
       throw e;
@@ -2520,57 +2757,81 @@ export function run(config) {
     const p = card[ctx.at];
     ctx.rejected.best = { decode_tps: after[ctx.at].decode_tps, prefill_tps: after[ctx.at].prefill_tps, ttft_ms: after[ctx.at].ttft_ms, gain_pct: p.gain_pct };
   }
-  emit(ctx, "done", {
-    scorecard: card,
-    guard_card: guardRows,
-    verdict: ctx.verdict || null,
-    final_verdict: ctx.finalVerdict,
-    evaluated: ctx.evaluated,
-    skipped: ctx.skipped,
-    saved: ctx.saved ? ctx.saved.path : null,
-    saved_text: ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 ? ctx.saved.text || null : null,
-  });
-  sayCard(ctx, card, guardRows);
   const gain = ctx.rolledBack ? 0 : card[ctx.at].gain_pct;
-  return {
-    mode: "tune",
-    target,
-    model: schema.model,
-    device: schema.device,
-    stages,
-    baseline: { decode_tps: before[ctx.at].decode_tps, prefill_tps: before[ctx.at].prefill_tps, ttft_ms: before[ctx.at].ttft_ms },
-    best: { decode_tps: kept[ctx.at].decode_tps, prefill_tps: kept[ctx.at].prefill_tps, ttft_ms: kept[ctx.at].ttft_ms, gain_pct: gain },
-    scorecard: card,
-    guard_card: guardRows,
-    recipe: changed(ctx.start, ctx.best),
-    rejected: ctx.rejected || null,
-    shape: ctx.best.shape,
-    accepted: ctx.accepted,
-    pending: ctx.pending,
-    quarantined: ctx.quarantined,
-    verdict: ctx.verdict || null,
-    final_verdict: ctx.finalVerdict,
-    reloads: ctx.reloads,
-    measures: ctx.measures,
-    elapsed_s: elapsedS(ctx),
-    noop_skipped: ctx.noopSkipped,
-    journal: ctx.journal,
-    noise_floor: ctx.regimes.map((r, i) => ({
-      regime: r.label,
-      samples: ctx.noiseSamples,
-      half_spread_pct: (ctx.noise[i] || 0) * 100,
-      min_gain_pct: ctx.minGain * 100,
-      sigma_pair_pct: sigmaOf(ctx, i) * 100,
-      min_detectable_pct: ((tPocock(ctx.confirmMax - 1, ctx.confirmMax) * sigmaOf(ctx, i)) / Math.sqrt(ctx.confirmMax)) * 100,
-      reload_penalty_pct: ctx.reloadPenalty[i],
-      drift_pct: ctx.driftPct[i],
-    })),
-    boundary: BOUNDARY,
-    trials: ctx.trials,
-    saved: ctx.saved ? ctx.saved.path : null,
-    toml: ctx.saved ? ctx.saved.text : null,
-    top_kernels: rankSpent(kept[ctx.at].spent, 20),
-    spills: kept[ctx.at].spills_list,
-    fallbacks: fallbackInfo(ctx.bestExplain).count > 0,
-  };
+  const meta = metaOf(ctx);
+  const guards = guardStatsOf(ctx);
+  const overlay = ctx.saved ? overlayOf(ctx) : null;
+  const savedText = ctx.saved && ctx.accepted.length > 0 ? ctx.saved.text || null : null;
+  emit(
+    ctx,
+    "done",
+    Object.assign(
+      {
+        scorecard: card,
+        guard_card: guardRows,
+        verdict: ctx.finalVerdict || "unchanged",
+        final_verdict: ctx.finalVerdict || "unchanged",
+        verdict_detail: ctx.verdict || null,
+        primary_gain_pct: gain,
+        wins: ctx.accepted,
+        pending: ctx.pending,
+        guards,
+        evaluated: ctx.evaluated,
+        skipped: ctx.skipped,
+        saved: ctx.saved ? ctx.saved.path : null,
+        saved_text: savedText,
+        overlay,
+      },
+      meta,
+    ),
+  );
+  sayCard(ctx, card, guardRows);
+  return Object.assign(
+    {
+      mode: "tune",
+      target,
+      model: schema.model,
+      device: schema.device,
+      stages,
+      baseline: { decode_tps: before[ctx.at].decode_tps, prefill_tps: before[ctx.at].prefill_tps, ttft_ms: before[ctx.at].ttft_ms },
+      best: { decode_tps: kept[ctx.at].decode_tps, prefill_tps: kept[ctx.at].prefill_tps, ttft_ms: kept[ctx.at].ttft_ms, gain_pct: gain },
+      scorecard: card,
+      guard_card: guardRows,
+      recipe: changed(ctx.start, ctx.best),
+      rejected: ctx.rejected || null,
+      shape: ctx.best.shape,
+      accepted: ctx.accepted,
+      wins: ctx.accepted,
+      pending: ctx.pending,
+      guards,
+      quarantined: ctx.quarantined,
+      verdict: ctx.verdict || null,
+      final_verdict: ctx.finalVerdict,
+      reloads: ctx.reloads,
+      measures: ctx.measures,
+      elapsed_s: elapsedS(ctx),
+      noop_skipped: ctx.noopSkipped,
+      journal: ctx.journal,
+      noise_floor: ctx.regimes.map((r, i) => ({
+        regime: r.label,
+        samples: ctx.noiseSamples,
+        half_spread_pct: (ctx.noise[i] || 0) * 100,
+        min_gain_pct: ctx.minGain * 100,
+        sigma_pair_pct: sigmaOf(ctx, i) * 100,
+        min_detectable_pct: ((tPocock(ctx.confirmMax - 1, ctx.confirmMax) * sigmaOf(ctx, i)) / Math.sqrt(ctx.confirmMax)) * 100,
+        reload_penalty_pct: ctx.reloadPenalty[i],
+        drift_pct: ctx.driftPct[i],
+      })),
+      boundary: BOUNDARY,
+      trials: ctx.trials,
+      saved: ctx.saved ? ctx.saved.path : null,
+      saved_text: savedText,
+      toml: ctx.saved ? ctx.saved.text : null,
+      overlay,
+      top_kernels: rankSpent(kept[ctx.at].spent, 20),
+      spills: kept[ctx.at].spills_list,
+      fallbacks: fallbackInfo(ctx.bestExplain).count > 0,
+    },
+    meta,
+  );
 }

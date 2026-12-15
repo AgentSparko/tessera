@@ -1,4 +1,7 @@
-use super::{Args, BUILTIN, Backend, JournalPaths, Save, SharedSink, Tune, drive, enable_tune};
+use super::{
+    Args, BUILTIN, Backend, JournalPaths, RemoteBackend, Save, SharedSink, Tune, drive,
+    enable_tune, format_event_jsonl, required_streams,
+};
 use crate::mcp::Servers;
 use crate::mcp_test::ask;
 use crate::source::Stop;
@@ -8,6 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tessera_script::Guest;
 use tessera_tasks::task::{Collect, Sink, Task};
@@ -89,7 +93,7 @@ impl Backend for Mock {
             );
         }
         Ok(
-            json!({"model":"toy","device":"mock-gpu","slots":4,"prefill_rows":256,"ranked":matches!(m,3|6),"knobs":k,"explain_spots":matches!(m,2|7),"can_reload":m!=7,"explain_phase":m>=10,"apply_force":m>=10}),
+            json!({"model":"toy","device":"mock-gpu","backend":"cuda","chip":"sm_120a","vram_bytes":34359738368u64,"tesserax_version":"0.4.9","slots":4,"prefill_rows":256,"ranked":matches!(m,3|6),"knobs":k,"explain_spots":matches!(m,2|7),"can_reload":m!=7,"explain_phase":m>=10,"apply_force":m>=10}),
         )
     }
     fn recipe(&self) -> Result<Value, String> {
@@ -263,12 +267,18 @@ fn run_src(mock: Rc<Mock>, args: Args, src: &str) -> Result<(Value, Collect), St
     let buf = Rc::new(RefCell::new(Collect::default()));
     let sink: Rc<RefCell<Box<dyn Sink>>> = Rc::new(RefCell::new(Box::new(SharedSink(buf.clone()))));
     let (g, c) = (Guest::shared().unwrap(), super::script_config(&args));
+    let bc = buf.clone();
+    let cb = args.events_jsonl.then(|| {
+        let f = move |e: &Value| bc.borrow_mut().text.push_str(&format_event_jsonl(e, 1));
+        Rc::new(RefCell::new(f)) as Rc<RefCell<dyn FnMut(&Value)>>
+    });
+    let fl = (args.events_jsonl && args.url.is_some()).then(|| Arc::new(AtomicBool::new(true)));
     let j = JournalPaths::of(&args.extra, args.output.as_deref())?;
     let s = Save {
         output: args.output.clone(),
         base: None,
     };
-    let out = drive(g, "t.js", src, &c, mock, &s, &j, sink, None)?;
+    let out = drive(g, "t.js", src, &c, mock, &s, &j, sink, cb, fl)?;
     Ok((out, buf.take()))
 }
 fn run_res(mock: Rc<Mock>, args: Args) -> Result<(Value, Collect), Stop> {
@@ -294,12 +304,14 @@ fn parse_and_toml() {
     assert!(p.profile_only && p.scope_rows && p.probe_rules && p.target == "prefill");
     assert!(p.guards.len() == 2 && p.guards[0].streams == 8 && p.guards[1].target == "prefill");
     assert!(parse(&words("--target bogus")).is_err() && parse(&words("--guard bad")).is_err());
-    let p = parse(&words("--regime auto,1x8x2 --stages rules,shape,draft")).unwrap();
-    assert!(p.regimes_auto && p.regimes[0].streams == 2 && p.stages == ["rules", "shape", "draft"]);
+    let raw2 = "--events-jsonl --api-key k1 --regime auto,1x8x6 --stages rules,shape,draft";
+    let p = parse(&words(raw2)).unwrap();
+    assert!(p.events_jsonl && p.api_key.as_deref() == Some("k1") && p.regimes_auto);
+    assert!(required_streams(&p) == 6 && p.stages == ["rules", "shape", "draft"]);
     assert!(parse(&words("--stages bogus")).is_err());
     let mut opts = tessera_serve::start::Options::default();
-    enable_tune(&mut opts, 4).unwrap();
-    assert_eq!(opts.slots, 4);
+    enable_tune(&mut opts, required_streams(&p)).unwrap();
+    assert_eq!(opts.slots, 6);
     let tune = crate::task::find("", "tune").expect("tune");
     for flag in ["--help", "-h"] {
         let mut out = Collect::default();
@@ -355,6 +367,12 @@ fn parity_reject_logs() {
     assert!(*mock.calls.borrow() == 2 && t["shape"] == json!([["k:w", 5]]));
     assert!(out.notes.iter().any(|n| n.contains("non-deterministic")));
     assert!(!has(&t, "trials", "status", "parity"));
+    assert!(t["backend"] == "cuda" && t["chip"] == "sm_120a");
+    assert!(t["overlay"]["lower"]["shape"].is_array());
+    let mut ca = guarded();
+    (ca.events_jsonl, ca.url) = (true, Some("http://127.0.0.1:9".into()));
+    let (cr, cout) = run_tune(Mock::of(0), ca);
+    assert!(cr["cancelled"] == true && cout.text.contains("\"cancelled\""));
 }
 #[test]
 fn fingerprint_skips_noops() {
@@ -545,13 +563,16 @@ fn mock() -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut reader = BufReader::new(stream.unwrap());
-            let (mut head, mut len) = (String::new(), 0);
+            let (mut head, mut len, mut auth) = (String::new(), 0, None);
             reader.read_line(&mut head).unwrap();
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                let lo = line.to_lowercase();
+                if let Some(n) = lo.strip_prefix("content-length:") {
                     len = n.trim().parse().unwrap();
+                } else if lo.starts_with("authorization:") {
+                    auth = line.split_once(':').map(|(_, v)| v.trim().to_string());
                 }
                 if line.trim().is_empty() {
                     break;
@@ -564,6 +585,7 @@ fn mock() -> String {
             let fast = now["shape"] == json!([["k", 1]]);
             let path = head.split(' ').nth(1).unwrap_or_default();
             let reply = match path {
+                "/tune/schema" => json!({"auth": auth}),
                 "/tune/recipe" => json!({"recipe": *now, "applying": false}),
                 "/tune/apply" => {
                     for (k, v) in ask["recipe"].as_object().unwrap() {
@@ -653,4 +675,6 @@ fn mcp_tune_routes() {
     assert_eq!(unknown["result"]["isError"], true);
     let bogus = json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}});
     assert_eq!(ask(&mut servers, bogus)["error"]["code"], -32602);
+    let b = RemoteBackend::new(&url).with_api_key(Some("k1".into()));
+    assert_eq!(b.schema().unwrap()["auth"], "Bearer k1");
 }

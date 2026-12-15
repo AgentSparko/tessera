@@ -668,7 +668,7 @@ function probeRejectedRules(ctx, baseExplain, baseMetrics, target) {
       try {
         applied = send(ctx, cand);
       } catch (e) {
-        if (e instanceof BudgetError) throw e;
+        if (e instanceof BudgetError || e instanceof CancelError) throw e;
         if (isFatalReloadError(e)) {
           fatal = true;
           throw e;
@@ -714,7 +714,7 @@ function probeRejectedRules(ctx, baseExplain, baseMetrics, target) {
 }
 
 function emitProfile(schema, metrics, explained, knobs, guardBase, ruleProbes, config) {
-  if (config.json) return;
+  if (config.json || config.events_jsonl) return;
   const top = rankSpent(metrics.spent, 15);
   const fb = fallbackInfo(explained);
   host("say", `Model: ${schema.model} (${schema.device})\n`);
