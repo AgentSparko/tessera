@@ -5,7 +5,7 @@ use crate::mhc::{
     MhcPort, MhcPortTune, PostMixMatch, bf16_mask, match_post_mix, match_scale_bias_site,
 };
 use tessera_device::{Backend, needs};
-use tessera_graph::{Op, Order, Stage};
+use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
@@ -42,6 +42,7 @@ tessera_lower::knob_table! {
     load = post_rms_load,
     load_key = load_key((
         self.rows,
+        self.row_off,
         self.dim,
         self.fused,
         self.sh_iters,
@@ -57,6 +58,7 @@ tessera_lower::knob_table! {
 )]
 struct MhcPostRms {
     rows: usize,
+    row_off: usize,
     dim: usize,
     scale_post: f32,
     fused: bool,
@@ -114,10 +116,70 @@ fn post_rms_emits_at(k: &MhcPostRms, output: usize, form: &dyn Stored) -> bool {
     }
 }
 
+/// Peels a leading-axis row slice inserted by row-owned sharding.
+pub(crate) fn peel_row_slice(
+    tree: &Tree,
+    t: T,
+    rows: usize,
+    rank: usize,
+) -> Option<(T, usize, usize)> {
+    if tree.root(t) || rank < 3 {
+        return None;
+    }
+    let n = tree.node(t);
+    let Term::Op(Op::View(View::Slice {
+        axis: 0, ref start, ..
+    })) = n.term
+    else {
+        return None;
+    };
+    let off = usize::try_from(tree.eval(start)?).ok()?;
+    let inner = n.args[0];
+    let in_sh = &tree.node(inner).shape;
+    if in_sh.len() != rank || in_sh[1..] != n.shape[1..] {
+        return None;
+    }
+    let lead_rest: usize = n.shape[1..rank - 2].iter().product();
+    let whole0 = in_sh[0];
+    (n.shape[0] * lead_rest == rows && whole0 > n.shape[0] && off + n.shape[0] <= whole0)
+        .then_some((inner, off * lead_rest, whole0 * lead_rest))
+}
+
+/// Builds offset read args for a row-sliced post-mix launch.
+pub(crate) fn post_read_args(
+    step: &Step,
+    dim: usize,
+    fused: bool,
+    sh_iters: usize,
+    sh_stride: usize,
+    row_off: usize,
+) -> [Arg; 4] {
+    if row_off == 0 {
+        return [step.read(0), step.read(1), step.read(2), step.read(3)];
+    }
+    let post_st = if fused { 24 } else { 4 };
+    let comb_st = if sh_iters > 0 { sh_stride } else { 16 };
+    [
+        Arg::at(step.reads[0], row_off * 4 * dim),
+        step.read(1),
+        Arg::at(step.reads[2], row_off * post_st),
+        Arg::at(step.reads[3], row_off * comb_st),
+    ]
+}
+
 fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
     let c = Arg::count;
     let v = Arg::value::<f32>;
-    let mut args: Vec<Arg> = (0..7).map(|i| step.read(i)).collect();
+    let mut args = Vec::with_capacity(20);
+    args.extend(post_read_args(
+        step,
+        k.dim,
+        k.fused,
+        k.sh_iters,
+        k.sh_stride,
+        k.row_off,
+    ));
+    args.extend((4..7).map(|i| step.read(i)));
     args.extend([
         step.out_at(0),
         step.out_at(1),
@@ -216,6 +278,7 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
     ]);
     let kernel = MhcPostRms {
         rows,
+        row_off: pm.row_off,
         dim: pm.dim,
         scale_post: pm.scale,
         fused: pm.fused,
