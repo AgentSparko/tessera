@@ -255,16 +255,22 @@ impl Config {
         self.base.dims_with(&own)
     }
 
-    /// Checked per-rank dense and head bytes per MTP-2 step.
+    /// Checked average bit-rate byte estimate per MTP-2 step.
     pub fn try_dense_bytes(
         &self,
         tp: u64,
         plan: &DenseBitPlan,
     ) -> Result<DenseFootprint, &'static str> {
+        let ov = "dense footprint integer overflow";
         if tp == 0 {
             return Err("tp must be >= 1");
         }
-        let kda_width = self.base.stack.heads * self.base.stack.head_dim;
+        let kda_width = self
+            .base
+            .stack
+            .heads
+            .checked_mul(self.base.stack.head_dim)
+            .ok_or(ov)?;
         let sharded = [
             kda_width,
             self.base.stack.heads,
@@ -302,85 +308,99 @@ impl Config {
             self.count(Mixing::Mla) as f64,
             self.base.dense_layers as f64,
         );
-        let moel = (self.base.stack.layers - self.base.dense_layers) as f64;
+        let moel = self
+            .base
+            .stack
+            .layers
+            .checked_sub(self.base.dense_layers)
+            .ok_or("dense_layers exceeds layers")? as f64;
         let (h, kw, hl) = (
             self.base.stack.hidden,
             kda_width / tp,
             self.base.stack.heads / tp,
         );
+        let mul = |a: u64, c: u64| a.checked_mul(c).ok_or(ov);
+        let add = |a: u64, c: u64| a.checked_add(c).ok_or(ov);
         let b = |elems: u64, bpw: f64| (elems as f64) * (bpw / 8.0);
-        let gate = |rk: Option<u64>| match rk {
-            None => b(h * kw, plan.kda_fg_bpw),
-            Some(r) => {
-                b(h * r + r * kw, plan.asvd_bpw)
-                    + if plan.asvd_res_bpw > 0.0 {
-                        b(h * kw, plan.asvd_res_bpw)
-                    } else {
-                        0.0
-                    }
-            }
+        let hw = mul(h, kw)?;
+        let gate = |rk: Option<u64>| -> Result<f64, &'static str> {
+            Ok(match rk {
+                None => b(hw, plan.kda_fg_bpw),
+                Some(r) => {
+                    let fac = add(mul(h, r)?, mul(r, kw)?)?;
+                    b(fac, plan.asvd_bpw)
+                        + if plan.asvd_res_bpw > 0.0 {
+                            b(hw, plan.asvd_res_bpw)
+                        } else {
+                            0.0
+                        }
+                }
+            })
         };
-        let mla_qkv = h * (self.base.q_latent / tp)
-            + self.base.q_latent * hl * (self.base.nope + self.base.rope)
-            + h * (self.base.latent + self.base.rope);
-        let head_elems = (self.base.stack.vocab / tp) * h;
+        let nr = add(self.base.nope, self.base.rope)?;
+        let lr = add(self.base.latent, self.base.rope)?;
+        let mla_qkv = add(
+            add(
+                mul(h, self.base.q_latent / tp)?,
+                mul(mul(self.base.q_latent, hl)?, nr)?,
+            )?,
+            mul(h, lr)?,
+        )?;
+        let head_elems = mul(self.base.stack.vocab / tp, h)?;
+        let (h_hl, d_ffn, s_ffn, r_exp) = (
+            mul(h, hl)?,
+            mul(h, self.base.dense_ffn / tp)?,
+            mul(h, self.base.stack.ffn / tp)?,
+            mul(h, self.base.experts)?,
+        );
         Ok(DenseFootprint {
-            kda_qkv_mb: kl * 3.0 * b(h * kw, plan.kda_qkv_bpw) / 1e6,
-            kda_fg_mb: kl * (gate(plan.asvd_f_rank) + gate(plan.asvd_g_rank)) / 1e6,
-            kda_o_mb: kl * b(kw * h, plan.kda_o_bpw) / 1e6,
-            kda_b_mb: kl * b(h * hl, plan.kda_b_bpw) / 1e6,
+            kda_qkv_mb: kl * 3.0 * b(hw, plan.kda_qkv_bpw) / 1e6,
+            kda_fg_mb: kl * (gate(plan.asvd_f_rank)? + gate(plan.asvd_g_rank)?) / 1e6,
+            kda_o_mb: kl * b(hw, plan.kda_o_bpw) / 1e6,
+            kda_b_mb: kl * b(h_hl, plan.kda_b_bpw) / 1e6,
             mla_mb: ml
-                * (b(mla_qkv, plan.mla_qkv_bpw)
-                    + b(kw * h, plan.mla_o_bpw)
-                    + b(h * hl, plan.kda_b_bpw))
+                * (b(mla_qkv, plan.mla_qkv_bpw) + b(hw, plan.mla_o_bpw) + b(h_hl, plan.kda_b_bpw))
                 / 1e6,
-            dense_mlp_mb: dl * 3.0 * b(h * (self.base.dense_ffn / tp), plan.dense_mlp_bpw) / 1e6,
-            shared_mb: moel * 3.0 * b(h * (self.base.stack.ffn / tp), plan.shared_bpw) / 1e6,
-            router_mb: moel * b(h * self.base.experts, plan.router_bpw) / 1e6,
+            dense_mlp_mb: dl * 3.0 * b(d_ffn, plan.dense_mlp_bpw) / 1e6,
+            shared_mb: moel * 3.0 * b(s_ffn, plan.shared_bpw) / 1e6,
+            router_mb: moel * b(r_exp, plan.router_bpw) / 1e6,
             head_mb: (b(head_elems, plan.head_verify_bpw)
                 + 2.0 * b(head_elems, plan.head_draft_bpw))
                 / 1e6,
         })
     }
 
-    /// Per-rank dense and head bytes per MTP-2 step.
+    /// Average bit-rate byte estimate per MTP-2 step.
     pub fn dense_bytes(&self, tp: u64, plan: &DenseBitPlan) -> DenseFootprint {
         self.try_dense_bytes(tp, plan).expect("valid TP and plan")
     }
 }
 
-/// Per-role bitwidth and low-rank policy for Ling-3.2 dense + head projections.
+/// Exact OCP MXINT8 row-wise bytes including partial 32-element blocks.
+pub fn mxint8_padded_bytes(rows: u64, cols: u64) -> Result<u64, &'static str> {
+    let row = cols
+        .checked_add(cols.div_ceil(32))
+        .ok_or("MXINT8 byte count overflow")?;
+    rows.checked_mul(row).ok_or("MXINT8 byte count overflow")
+}
+
+/// Average-bpw policy for dense projections (excludes partial-block padding).
 #[derive(Clone, Copy, Debug)]
 pub struct DenseBitPlan {
-    /// Bits per weight for KDA `q, k, v` projections.
     pub kda_qkv_bpw: f64,
-    /// Bitwidth for full-rank KDA `f`, `g` gates.
     pub kda_fg_bpw: f64,
-    /// Bits per weight for KDA `o_proj`.
     pub kda_o_bpw: f64,
-    /// Bits per weight for tiny KDA `b_proj` and MLA `g_proj`.
     pub kda_b_bpw: f64,
-    /// Bits per weight for MLA `q_a, q_b, kv_a`.
     pub mla_qkv_bpw: f64,
-    /// Bits per weight for MLA `o_proj`.
     pub mla_o_bpw: f64,
-    /// Bits per weight for first-4 dense MLPs.
     pub dense_mlp_bpw: f64,
-    /// Bits per weight for shared experts (`gate, up, down`).
     pub shared_bpw: f64,
-    /// Bits per weight for MoE routers.
     pub router_bpw: f64,
-    /// Effective bits per weight for verify LM head read.
     pub head_verify_bpw: f64,
-    /// Effective bits per weight for draft LM head.
     pub head_draft_bpw: f64,
-    /// Optional ASVD rank for KDA `f_proj`.
     pub asvd_f_rank: Option<u64>,
-    /// Optional ASVD rank for KDA `g_proj`.
     pub asvd_g_rank: Option<u64>,
-    /// Bits per weight for ASVD low-rank factors `A_r, B_r`.
     pub asvd_bpw: f64,
-    /// Optional residual bitwidth for `W - A_r B_r`.
     pub asvd_res_bpw: f64,
 }
 
@@ -412,7 +432,6 @@ impl DenseBitPlan {
             kda_qkv_bpw: 3.5,
             kda_fg_bpw: 2.5,
             kda_o_bpw: 4.0,
-            kda_b_bpw: 8.25,
             mla_qkv_bpw: 3.5,
             mla_o_bpw: 4.0,
             dense_mlp_bpw: 4.0,
@@ -421,10 +440,7 @@ impl DenseBitPlan {
             // DualHead INT4 screen plus 5.6% BF16 verify rescore.
             head_verify_bpw: 4.75 + 0.056 * 16.0,
             head_draft_bpw: 4.75,
-            asvd_f_rank: None,
-            asvd_g_rank: None,
-            asvd_bpw: 0.0,
-            asvd_res_bpw: 0.0,
+            ..Self::baseline_mxint8()
         }
     }
 

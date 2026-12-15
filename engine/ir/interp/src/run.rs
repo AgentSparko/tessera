@@ -48,8 +48,12 @@ struct Held {
 impl Store {
     /// Positions kept tensor `i` has room for in each slot.
     pub fn len(&self, i: usize) -> usize {
-        let kept = self.ranks.first().and_then(|h| h.kept.get(i));
-        kept.and_then(Option::as_ref).map_or(0, |t| t.shape[1])
+        self.kept(i).map_or(0, |t| t.shape[1])
+    }
+
+    /// Kept tensor `i` on rank 0, when allocated.
+    pub fn kept(&self, i: usize) -> Option<&Tensor> {
+        self.ranks.first()?.kept.get(i)?.as_ref()
     }
 
     /// Rank `r`'s kept rows.

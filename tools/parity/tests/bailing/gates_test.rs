@@ -6,8 +6,8 @@ use tessera_graph::{DType, Graph, Op, Parts, PathSeg, Placement, Stage, shard_mo
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_ranks};
 use tessera_lower::{Cluster, Device, Platform, ZoneKind, lower};
 use tessera_models::bailing::{
-    Config, DenseBitPlan, FactoredF, FactoredG, Moe, RotatedMoe, program, program_with, stepper,
-    stepper_with,
+    Config, DenseBitPlan, FactoredF, FactoredG, Moe, RotatedMoe, mxint8_padded_bytes, program,
+    program_with, stepper, stepper_with,
 };
 use tessera_models::shared::{PreRotated, ROTATION, Rotated, Stack};
 use tessera_rules as _;
@@ -70,6 +70,33 @@ fn conjugate_hadamard(t: &T) -> T {
     T::f32(t.shape.clone(), out)
 }
 
+fn conjugate_3d(t: &T) -> T {
+    let (e, rows, cols) = (t.shape[0], t.shape[1], t.shape[2]);
+    let stride = rows * cols;
+    let src = t.floats().unwrap();
+    let mut out = Vec::with_capacity(src.len());
+    for s in 0..e {
+        let slice = T::f32(vec![rows, cols], src[s * stride..(s + 1) * stride].to_vec());
+        out.extend_from_slice(conjugate_hadamard(&slice).floats().unwrap());
+    }
+    T::f32(t.shape.clone(), out)
+}
+
+fn matmul_2d(b: &T, a: &T) -> T {
+    let (out_dim, rank, in_dim) = (b.shape[0], b.shape[1], a.shape[1]);
+    let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
+    let mut prod = vec![0.0f32; out_dim * in_dim];
+    for i in 0..out_dim {
+        for r in 0..rank {
+            let bv = bf[i * rank + r];
+            for j in 0..in_dim {
+                prod[i * in_dim + j] += bv * af[r * in_dim + j];
+            }
+        }
+    }
+    T::f32(vec![out_dim, in_dim], prod)
+}
+
 fn expand_weights(full: &Graph, alt: &Graph, alt_w: &[T]) -> Vec<T> {
     let by_name: HashMap<String, usize> = alt
         .weights
@@ -82,25 +109,20 @@ fn expand_weights(full: &Graph, alt: &Graph, alt_w: &[T]) -> Vec<T> {
         .map(|wt| {
             let name = PathSeg::dotted(&wt.path);
             if let Some(&i) = by_name.get(&name) {
+                if by_name.contains_key(&format!("{name}_su")) {
+                    return conjugate_3d(&alt_w[i]);
+                }
                 return alt_w[i].clone();
             }
             if let Some(&i) = by_name.get(&format!("{name}.w")) {
                 return conjugate_hadamard(&alt_w[i]);
             }
-            let a = &alt_w[by_name[&format!("{name}.a")]];
-            let b = &alt_w[by_name[&format!("{name}.b")]];
-            let (out_dim, rank, in_dim) = (b.shape[0], b.shape[1], a.shape[1]);
-            let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
-            let mut prod = vec![0.0f32; out_dim * in_dim];
-            for i in 0..out_dim {
-                for r in 0..rank {
-                    let bv = bf[i * rank + r];
-                    for j in 0..in_dim {
-                        prod[i * in_dim + j] += bv * af[r * in_dim + j];
-                    }
-                }
+            if let Some(&ai) = by_name.get(&format!("{name}.a")) {
+                return matmul_2d(&alt_w[by_name[&format!("{name}.b")]], &alt_w[ai]);
             }
-            T::f32(vec![out_dim, in_dim], prod)
+            let a = conjugate_hadamard(&alt_w[by_name[&format!("{name}.a.w")]]);
+            let b = conjugate_hadamard(&alt_w[by_name[&format!("{name}.b.w")]]);
+            matmul_2d(&b, &a)
         })
         .collect()
 }
@@ -183,6 +205,16 @@ fn check_factored_rectangular() {
         }
         for k in 0..sf.kept.len() {
             assert_eq!(kl.len(k), kf.len(k));
+            let (a, b) = (kl.kept(k).unwrap(), kf.kept(k).unwrap());
+            assert_eq!((&a.shape, a.dtype()), (&b.shape, b.dtype()));
+            if a.dtype() == DType::F32 {
+                assert!(
+                    max_abs_diff(a.floats().unwrap(), b.floats().unwrap()) < 1e-4,
+                    "step {t} kept[{k}] content mismatch"
+                );
+            } else {
+                assert_eq!(a.bytes(), b.bytes(), "step {t} kept[{k}] bytes mismatch");
+            }
         }
         let (lf, ll) = (logits(&yf, 2), logits(&yl, 2));
         assert!(max_abs_diff(ll, lf) < 1e-4);
@@ -222,29 +254,55 @@ fn check_factored_tp4() {
 
     let gpu = Platform::preset("cuda", "sm_121").expect("GB10 preset");
     let mesh = Cluster::mesh(4, ZoneKind::Gpu);
-    let wired = ssl.clone().wired(DType::F32);
-    let mut rank_comms = Vec::new();
-    for rank in 0..4u32 {
+    let wired_low = ssl.clone().wired(DType::F32);
+    let wired_full = ssf.clone().wired(DType::F32);
+    let dims = [(Seqs, 2), (Rows, 4), (Context, 16)];
+    let collect_comms = |g: &Graph, rank: u32| {
         let dev = Device::default()
             .on(gpu.clone())
             .zoned(mesh.clone())
             .ranked(vec![0, 1, 2, 3])
             .as_rank(rank);
-        let plan = lower(&wired, 0, &[(Seqs, 2), (Rows, 4), (Context, 16)], &dev).unwrap();
-        let ks: Vec<String> = plan
-            .steps
+        let plan = lower(g, 0, &dims, &dev).unwrap();
+        assert_eq!((plan.ranks, plan.rank), (4, rank));
+        plan.steps
             .iter()
-            .map(|s| s.kernel.name().to_string())
-            .filter(|n| {
-                ["sum", "reduce", "gather", "scatter", "arx"]
+            .filter_map(|s| {
+                let c = s.kernel.crossing()?;
+                assert!(c.len > 0 && !s.reads.is_empty());
+                let reads: Vec<_> = s
+                    .reads
                     .iter()
-                    .any(|k| n.contains(k))
+                    .map(|r| (r.len, r.bytes(), r.form.name()))
+                    .collect();
+                let write = (s.write.len, s.write.bytes(), s.write.form.name());
+                Some((
+                    s.kernel.name(),
+                    c,
+                    s.kernel.wire(),
+                    s.kernel.sizes(),
+                    s.zone,
+                    reads,
+                    write,
+                ))
             })
-            .collect();
-        rank_comms.push(ks);
+            .collect::<Vec<_>>()
+    };
+    let mut low_comms = Vec::new();
+    let mut full_comms = Vec::new();
+    for rank in 0..4u32 {
+        low_comms.push(collect_comms(&wired_low, rank));
+        full_comms.push(collect_comms(&wired_full, rank));
     }
-    assert!(!rank_comms[0].is_empty());
-    assert!(rank_comms.iter().all(|p| p == &rank_comms[0]));
+    assert!(!low_comms[0].is_empty());
+    assert!(low_comms[0].iter().all(|(n, ..)| {
+        matches!(
+            *n,
+            "all_reduce" | "all_gather" | "reduce_scatter" | "gather_rows"
+        )
+    }));
+    assert!(low_comms.iter().all(|p| p == &low_comms[0]));
+    assert_eq!(low_comms, full_comms);
 
     let wl = weights(&gl, &mut Noise(41));
     let wf = expand_weights(&gf, &gl, &wl);
@@ -351,11 +409,28 @@ fn check_rotated_hybrid() {
     let sa = stepper_with::<RotatedMoe, PreRotated, FactoredF<PreRotated>, FactoredG<PreRotated>>(
         &full_rot,
     );
-    let wa = weights(&ga, &mut Noise(97));
-    let aref = run(&ga, &wa, 0, &fwd_in).unwrap()[0]
+    let mut wa = weights(&ga, &mut Noise(97));
+    for (i, w) in ga.weights.iter().enumerate() {
+        let n = PathSeg::dotted(&w.path);
+        if n.ends_with(".suh")
+            || n.ends_with(".svh")
+            || n.ends_with(".signs_in")
+            || n.ends_with(".signs_out")
+            || n.ends_with("_su")
+            || n.ends_with("_sv")
+        {
+            wa[i] = T::f32(wa[i].shape.clone(), vec![1.0; wa[i].len()]);
+        }
+    }
+    let aref = run(&gf, &expand_weights(&gf, &ga, &wa), 0, &fwd_in).unwrap()[0]
         .floats()
         .unwrap()
         .to_vec();
+    let agot = run(&ga, &wa, 0, &fwd_in).unwrap()[0]
+        .floats()
+        .unwrap()
+        .to_vec();
+    assert!(max_abs_diff(&agot, &aref) < 1e-3);
     check_step_seq(&sa, &wa, &toks, &aref, 1e-3);
 }
 
@@ -369,6 +444,13 @@ fn check_dense_bytes() {
     assert!(f.try_dense_bytes(4, &bad).is_err());
     let bad_rank = DenseBitPlan::exlr8_mixed_asvd(0, 256, 0.0);
     assert!(f.try_dense_bytes(4, &bad_rank).is_err());
+    let ov_rank = DenseBitPlan::exlr8_mixed_asvd(u64::MAX, 256, 0.0);
+    assert!(f.try_dense_bytes(4, &ov_rank).is_err());
+    assert_eq!(
+        mxint8_padded_bytes(1, 128).unwrap() + mxint8_padded_bytes(64, 1).unwrap(),
+        260
+    );
+    assert!(mxint8_padded_bytes(u64::MAX, 32).is_err());
 
     let b = f.dense_bytes(4, &base);
     let m = f.dense_bytes(4, &DenseBitPlan::exlr8_mixed());
