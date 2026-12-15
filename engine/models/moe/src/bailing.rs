@@ -255,84 +255,97 @@ impl Config {
         self.base.dims_with(&own)
     }
 
-    /// Per-rank dense and head bytes per MTP-2 step.
-    pub fn dense_bytes(&self, tp: u64, plan: &DenseBitPlan) -> DenseFootprint {
-        let kda_layers = self.count(Mixing::Kda);
-        let mla_layers = self.count(Mixing::Mla);
-        let dense_layers = self.base.dense_layers;
-        let moe_layers = self.base.stack.layers - dense_layers;
-        let hidden = self.base.stack.hidden;
+    /// Checked per-rank dense and head bytes per MTP-2 step.
+    pub fn try_dense_bytes(
+        &self,
+        tp: u64,
+        plan: &DenseBitPlan,
+    ) -> Result<DenseFootprint, &'static str> {
+        if tp == 0 {
+            return Err("tp must be >= 1");
+        }
         let kda_width = self.base.stack.heads * self.base.stack.head_dim;
-        let kda_local = kda_width / tp;
-        let heads_local = self.base.stack.heads / tp;
-        let ffn_local = self.base.stack.ffn / tp;
-        let dense_ffn_local = self.base.dense_ffn / tp;
-        let vocab_local = self.base.stack.vocab / tp;
-
-        let b = |elems: u64, bpw_q4: f64| (elems as f64) * (bpw_q4 / 8.0);
-
-        // KDA q, k, v: 3 * [hidden, kda_local] per layer.
-        let kda_qkv = kda_layers as f64 * 3.0 * b(hidden * kda_local, plan.kda_qkv_bpw);
-        // Full-rank or ASVD-factored `f`, `g` gates with optional residual.
-        let gate_bytes = |rank: Option<u64>, rank_bpw: f64, full_bpw: f64, res_bpw: f64| -> f64 {
-            match rank {
-                None => b(hidden * kda_local, full_bpw),
-                Some(r) => {
-                    let lr = b(hidden * r + r * kda_local, rank_bpw);
-                    let res = if res_bpw > 0.0 {
-                        b(hidden * kda_local, res_bpw)
+        let sharded = [
+            kda_width,
+            self.base.stack.heads,
+            self.base.stack.ffn,
+            self.base.dense_ffn,
+            self.base.stack.vocab,
+            self.base.q_latent,
+        ];
+        if sharded.iter().any(|&d| !d.is_multiple_of(tp)) {
+            return Err("sharded dimension not divisible by tp");
+        }
+        let bpws = [
+            plan.kda_qkv_bpw,
+            plan.kda_fg_bpw,
+            plan.kda_o_bpw,
+            plan.kda_b_bpw,
+            plan.mla_qkv_bpw,
+            plan.mla_o_bpw,
+            plan.dense_mlp_bpw,
+            plan.shared_bpw,
+            plan.router_bpw,
+            plan.head_verify_bpw,
+            plan.head_draft_bpw,
+            plan.asvd_bpw,
+            plan.asvd_res_bpw,
+        ];
+        if bpws.iter().any(|&v| !v.is_finite() || v < 0.0)
+            || matches!(plan.asvd_f_rank, Some(0))
+            || matches!(plan.asvd_g_rank, Some(0))
+        {
+            return Err("invalid bitwidth or zero ASVD rank");
+        }
+        let (kl, ml, dl) = (
+            self.count(Mixing::Kda) as f64,
+            self.count(Mixing::Mla) as f64,
+            self.base.dense_layers as f64,
+        );
+        let moel = (self.base.stack.layers - self.base.dense_layers) as f64;
+        let (h, kw, hl) = (
+            self.base.stack.hidden,
+            kda_width / tp,
+            self.base.stack.heads / tp,
+        );
+        let b = |elems: u64, bpw: f64| (elems as f64) * (bpw / 8.0);
+        let gate = |rk: Option<u64>| match rk {
+            None => b(h * kw, plan.kda_fg_bpw),
+            Some(r) => {
+                b(h * r + r * kw, plan.asvd_bpw)
+                    + if plan.asvd_res_bpw > 0.0 {
+                        b(h * kw, plan.asvd_res_bpw)
                     } else {
                         0.0
-                    };
-                    lr + res
-                }
+                    }
             }
         };
-        let kda_fg = kda_layers as f64
-            * (gate_bytes(
-                plan.asvd_f_rank,
-                plan.asvd_bpw,
-                plan.kda_fg_bpw,
-                plan.asvd_res_bpw,
-            ) + gate_bytes(
-                plan.asvd_g_rank,
-                plan.asvd_bpw,
-                plan.kda_fg_bpw,
-                plan.asvd_res_bpw,
-            ));
-        let kda_o = kda_layers as f64 * b(kda_local * hidden, plan.kda_o_bpw);
-        let kda_b = kda_layers as f64 * b(hidden * heads_local, plan.kda_b_bpw);
+        let mla_qkv = h * (self.base.q_latent / tp)
+            + self.base.q_latent * hl * (self.base.nope + self.base.rope)
+            + h * (self.base.latent + self.base.rope);
+        let head_elems = (self.base.stack.vocab / tp) * h;
+        Ok(DenseFootprint {
+            kda_qkv_mb: kl * 3.0 * b(h * kw, plan.kda_qkv_bpw) / 1e6,
+            kda_fg_mb: kl * (gate(plan.asvd_f_rank) + gate(plan.asvd_g_rank)) / 1e6,
+            kda_o_mb: kl * b(kw * h, plan.kda_o_bpw) / 1e6,
+            kda_b_mb: kl * b(h * hl, plan.kda_b_bpw) / 1e6,
+            mla_mb: ml
+                * (b(mla_qkv, plan.mla_qkv_bpw)
+                    + b(kw * h, plan.mla_o_bpw)
+                    + b(h * hl, plan.kda_b_bpw))
+                / 1e6,
+            dense_mlp_mb: dl * 3.0 * b(h * (self.base.dense_ffn / tp), plan.dense_mlp_bpw) / 1e6,
+            shared_mb: moel * 3.0 * b(h * (self.base.stack.ffn / tp), plan.shared_bpw) / 1e6,
+            router_mb: moel * b(h * self.base.experts, plan.router_bpw) / 1e6,
+            head_mb: (b(head_elems, plan.head_verify_bpw)
+                + 2.0 * b(head_elems, plan.head_draft_bpw))
+                / 1e6,
+        })
+    }
 
-        // MLA projections (q_a, q_b, kv_a replicated, gate, o).
-        let q_a_elems = hidden * (self.base.q_latent / tp);
-        let q_b_elems = self.base.q_latent * (heads_local * (self.base.nope + self.base.rope));
-        let kv_a_elems = hidden * (self.base.latent + self.base.rope);
-        let mla_gate_elems = hidden * heads_local;
-        let mla_o_elems = kda_local * hidden;
-        let mla = mla_layers as f64
-            * (b(q_a_elems + q_b_elems + kv_a_elems, plan.mla_qkv_bpw)
-                + b(mla_o_elems, plan.mla_o_bpw)
-                + b(mla_gate_elems, plan.kda_b_bpw));
-
-        let dense_mlp = dense_layers as f64 * 3.0 * b(hidden * dense_ffn_local, plan.dense_mlp_bpw);
-        let shared = moe_layers as f64 * 3.0 * b(hidden * ffn_local, plan.shared_bpw);
-        // Replicated router: [hidden, experts] per MoE layer.
-        let router = moe_layers as f64 * b(hidden * self.base.experts, plan.router_bpw);
-        // LM head: 1x verify + 2x MTP draft (MTP-2 steady state).
-        let head_elems = vocab_local * hidden;
-        let head = b(head_elems, plan.head_verify_bpw) + 2.0 * b(head_elems, plan.head_draft_bpw);
-
-        DenseFootprint {
-            kda_qkv_mb: kda_qkv / 1e6,
-            kda_fg_mb: kda_fg / 1e6,
-            kda_o_mb: kda_o / 1e6,
-            kda_b_mb: kda_b / 1e6,
-            mla_mb: mla / 1e6,
-            dense_mlp_mb: dense_mlp / 1e6,
-            shared_mb: shared / 1e6,
-            router_mb: router / 1e6,
-            head_mb: head / 1e6,
-        }
+    /// Per-rank dense and head bytes per MTP-2 step.
+    pub fn dense_bytes(&self, tp: u64, plan: &DenseBitPlan) -> DenseFootprint {
+        self.try_dense_bytes(tp, plan).expect("valid TP and plan")
     }
 }
 
@@ -495,18 +508,15 @@ impl DenseGauge for PreRotated {
 }
 
 /// Factored `x -> (x @ a) @ b` gate projection.
-#[allow(dead_code)]
-pub(crate) struct Factored<D: Dense = Linear, const SLOT: u8 = 0> {
+pub struct Factored<D: Dense = Linear, const SLOT: u8 = 0> {
     pub a: D,
     pub b: D,
 }
 
 /// ASVD-factored KDA decay gate (`f.a`, `f.b`).
-#[allow(dead_code)]
-pub(crate) type FactoredF<D = Linear> = Factored<D, 0>;
+pub type FactoredF<D = Linear> = Factored<D, 0>;
 /// ASVD-factored KDA output gate (`g.a`, `g.b`).
-#[allow(dead_code)]
-pub(crate) type FactoredG<D = Linear> = Factored<D, 1>;
+pub type FactoredG<D = Linear> = Factored<D, 1>;
 
 impl<D: Dense, const SLOT: u8> Weights for Factored<D, SLOT> {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
