@@ -1,0 +1,16 @@
+[package]
+name = "ling32-rans"
+version = "0.1.0"
+edition = "2021"
+description = "Warp-parallel lossless rANS-32 entropy codec for OCP MXINT8 weights"
+
+[lib]
+name = "ling32_rans"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ling32-rans-bench"
+path = "src/main.rs"
+
+[workspace]
+
