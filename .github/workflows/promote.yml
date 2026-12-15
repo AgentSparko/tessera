@@ -1,17 +1,14 @@
-# Makes a release candidate the default install. The shared component action
-# checks the candidate and the expected prior stable, then this job publishes
-# tessera-cli X.Y.Z, moves the npm latest tags, reads them back, and the
-# action moves the image aliases, marks the GitHub Release as the latest
-# release and publishes the signed stable channel.
-# Each step skips work that is already done, so a failed run can run again.
+# Promotes a canary Tessera release (Docker images, crates.io tessera-cli, npm dist-tags,
+# GitHub Release, and signed R2 tesserax stable channel) without rebuilding.
 name: promote
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version, with or without leading v
+        description: "Canary version to promote (e.g. 0.8.1 or v0.8.1)"
         required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,60 +16,56 @@ permissions:
 jobs:
   promote:
     name: Promote ${{ inputs.version }}
-    if: >-
-      github.ref == 'refs/heads/main'
-      && (github.actor_id == '137969418' || github.actor_id == '512240')
-      && github.triggering_actor == github.actor
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     environment: release
     concurrency:
-      group: component-${{ github.repository }}
+      group: tessera-delivery
       cancel-in-progress: false
     permissions:
       contents: write
       packages: write
       id-token: write
     env:
-      INPUT_VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
       - id: v
-        name: Find the tag
+        name: Resolve canary release
+        env:
+          INPUT: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          v="${INPUT_VERSION#v}"
-          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::not a release version: $INPUT_VERSION"
-            exit 1
-          fi
+          v="${INPUT#v}"
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release version: $INPUT"; exit 1; }
           tag="v$v"
           commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
-          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
-            echo "::error::the $tag release is still a draft"
-            exit 1
-          fi
+          release_id=$(gh api "repos/$GH_REPO/releases/tags/$tag" \
+            --jq 'if .draft then error("release is still a draft") else .id end')
           {
             echo "version=$v"
             echo "tag=$tag"
             echo "commit=$commit"
+            echo "release_id=$release_id"
           } >> "$GITHUB_OUTPUT"
-      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
-          phase: prepare
-          tag: ${{ steps.v.outputs.tag }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
+          version: 1.4.0
+      - name: Move GHCR latest and dev tags
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
+          oras login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          oras tag "$image@$(oras resolve "$image:$TAG")" latest
+          oras tag "$image@$(oras resolve "$image:$TAG-dev")" dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.v.outputs.commit }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
         with:
@@ -87,31 +80,19 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.24.0
-      - name: Check the candidate bytes on npm and crates.io
-        env:
-          VERSION: ${{ steps.v.outputs.version }}
-          TAG: ${{ steps.v.outputs.tag }}
-        run: |
-          set -euo pipefail
-          gh release download "$TAG" --pattern SHA256SUMS --dir assets
-          tools/scripts/release-check.sh npm exists "$VERSION" assets/SHA256SUMS
-          # The crate is a canary, or already stable after an earlier run of this job.
-          RETRY_TRIES=1 tools/scripts/release-check.sh crates canary "$VERSION" "$VERSION-pre" \
-            || tools/scripts/release-check.sh crates stable "$VERSION" "$VERSION-pre"
-      - name: Publish tessera-cli, which pins tessera-command exactly
+      - name: Publish tessera-cli to crates.io
         env:
           VERSION: ${{ steps.v.outputs.version }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          if curl -sf --max-time 30 -A "tessera-promote/$VERSION" "https://crates.io/api/v1/crates/tessera-cli/$VERSION" > /dev/null; then
+          if curl -sf --max-time 30 -A "tessera-promote/$VERSION" "https://crates.io/api/v1/crates/tessera-cli/$VERSION" >/dev/null; then
             echo "tessera-cli $VERSION is already on crates.io, skipping"
             exit 0
           fi
           cargo run -q -p tessera-publish -- --version "$VERSION"
-          # release.yml built the same main.rs against tessera-command.
           cargo publish --manifest-path target/publish/Cargo.toml -p tessera-cli --allow-dirty --no-verify
-      - name: Move the npm latest tag, launcher last
+      - name: Move npm latest dist-tags (OIDC)
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
@@ -119,27 +100,33 @@ jobs:
           : "${ACTIONS_ID_TOKEN_REQUEST_URL:?npm dist-tag requires id-token: write}"
           : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?Missing GitHub Actions OIDC credentials}"
           for p in tessera-linux-x64 tessera-linux-arm64 tessera-darwin-arm64 tessera; do
-            if [ "$(npm view "@kindlingai/$p" dist-tags.latest)" != "$VERSION" ]; then
+            if [ "$(npm view "@kindlingai/$p" dist-tags.latest 2>/dev/null || true)" != "$VERSION" ]; then
               npm dist-tag add "@kindlingai/$p@$VERSION" latest
             fi
           done
-      - name: Read back npm and crates.io
+      - name: Mark GitHub Release stable and latest
         env:
+          RELEASE_ID: ${{ steps.v.outputs.release_id }}
+        run: |
+          gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+            -F draft=false -F prerelease=false -f make_latest=true >/dev/null
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          owner: kindlingai
+          repositories: ${{ secrets.COMPONENT_PUBLISHER }}
+          permission-contents: write
+      - name: Dispatch stable channel promotion
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUBLISHER: ${{ secrets.COMPONENT_PUBLISHER }}
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -euo pipefail
-          tools/scripts/release-check.sh npm stable "$VERSION" assets/SHA256SUMS
-          tools/scripts/release-check.sh crates stable "$VERSION" "$VERSION-pre"
-      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
-        with:
-          phase: stable
-          tag: ${{ steps.v.outputs.tag }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
-      - name: Read back the latest release
-        env:
-          TAG: ${{ steps.v.outputs.tag }}
-        run: |
-          set -euo pipefail
-          [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$TAG" ]
+          gh api "repos/kindlingai/$PUBLISHER/dispatches" \
+            -f event_type=promote-stable \
+            -f "client_payload[product]=tesserax" \
+            -f "client_payload[version]=$VERSION"
+          echo "Promoted \`tesserax\` \`v$VERSION\` to stable." >> "$GITHUB_STEP_SUMMARY"

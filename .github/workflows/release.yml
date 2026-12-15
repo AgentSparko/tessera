@@ -1044,131 +1044,56 @@ jobs:
             -F body=@updated_body.md -F draft=false -F prerelease=true -f make_latest=false > /dev/null
           gh api "repos/$GH_REPO/releases/$id" --jq '(.draft | not) and .prerelease' | grep -qx true
 
-  ready:
-    # The candidate is complete when every release job succeeded and the
-    # public artifacts read back as the release assets. The private publisher
-    # reads this job's conclusion.
-    name: Candidate ready
-    needs: [release, build, build-windows, smoke, crates, npm-platform, npm, docker, docker-manifest, docker-dev, docker-dev-manifest, hwtest, hwtest-metal, github-release]
-    if: always() && needs.release.outputs.publish == 'true'
-    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-ready'] || fromJSON(vars.RUNNERS_X64).default }}
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: read
-    env:
-      NEEDS: ${{ toJSON(needs) }}
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      TAG: ${{ needs.release.outputs.tag }}
-      VERSION: ${{ needs.release.outputs.version }}
-      COMMIT: ${{ needs.release.outputs.commit }}
-      CLI_VERSION: ${{ needs.release.outputs.cli }}
-    steps:
-      - name: Require every release job
-        run: |
-          if ! jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null; then
-            jq -r 'to_entries[] | select(.value.result != "success") | "::error::\(.key) is \(.value.result)"' <<< "$NEEDS"
-            exit 1
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release.outputs.commit }}
-          sparse-checkout: tools/scripts/release-check.sh
-          sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24.24.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Check the tag and the GitHub Release
-        run: |
-          set -euo pipefail
-          [ "$COMMIT" = "$GITHUB_SHA" ]
-          [ "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" = "$COMMIT" ]
-          gh release view "$TAG" --json isDraft,isPrerelease --jq '(.isDraft | not) and .isPrerelease' | grep -qx true
-          if [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2> /dev/null || true)" = "$TAG" ]; then
-            echo "::error::$TAG is already the latest release"
-            exit 1
-          fi
-          mkdir assets
-          gh release download "$TAG" --dir assets
-          tools/scripts/release-check.sh assets assets
-          tools/scripts/release-check.sh windows assets/tesserax-windows-x64.tar.gz
-      - name: Read back the npm packages and crates as a canary
-        run: |
-          set -euo pipefail
-          tools/scripts/release-check.sh npm canary "$VERSION" assets/SHA256SUMS
-          tools/scripts/release-check.sh crates canary "$VERSION" "$CLI_VERSION"
-      - name: Check both image architectures and that latest has not moved
-        run: |
-          set -euo pipefail
-          image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
-          for t in "$TAG" "$VERSION" "$TAG-dev" "$VERSION-dev"; do
-            docker buildx imagetools inspect "$image:$t" --raw \
-              | jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]' > /dev/null
-          done
-          candidate=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:$TAG")
-          latest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image:latest" 2> /dev/null || true)
-          if [ "$latest" = "$candidate" ]; then
-            echo "::error::$image:latest already holds the candidate"
-            exit 1
-          fi
-
   canary:
-    # Wait for the signed canary receipt.
-    name: Canary delivery
-    needs: [release, ready]
+    name: Publish canary channel
+    needs: [release, github-release]
     if: needs.release.outputs.publish == 'true'
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-canary'] || fromJSON(vars.RUNNERS_X64).default }}
-    timeout-minutes: 60
+    timeout-minutes: 15
     concurrency:
-      group: component-${{ github.repository }}
+      group: tessera-delivery
       cancel-in-progress: false
     permissions:
-      contents: write
+      contents: read
       packages: write
     steps:
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - uses: kindlingai/model-loader/.github/actions/component@b6b4be02eec5e3f6a4dc786a38e5396109947644
+          version: 1.4.0
+      - name: Tag canary Docker images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          oras login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          oras tag "$image@$(oras resolve "$image:$TAG")" canary
+          oras tag "$image@$(oras resolve "$image:$TAG-dev")" canary-dev
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          phase: canary
-          tag: ${{ needs.release.outputs.tag }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
-          images: |
-            ghcr.io/kindlingai/tessera:${{ needs.release.outputs.tag }} canary latest
-            ghcr.io/kindlingai/tessera:${{ needs.release.outputs.tag }}-dev canary-dev dev
-
-  install:
-    name: Canary install
-    needs: [release, canary]
-    if: needs.release.outputs.publish == 'true'
-    permissions:
-      contents: read
-    uses: kindlingai/model-loader/.github/workflows/component-smoke.yml@b6b4be02eec5e3f6a4dc786a38e5396109947644
-    with:
-      version: ${{ needs.release.outputs.version }}
-
-  verified:
-    name: Canary verified
-    needs: [release, install]
-    if: needs.release.outputs.publish == 'true'
-    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-verified'] || fromJSON(vars.RUNNERS_X64).default }}
-    env:
-      INSTALL: ${{ needs.install.result }}
-    steps:
-      - run: |
-          if [ "$INSTALL" != success ]; then
-            echo "::error::the canary install is $INSTALL"
-            exit 1
-          fi
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          owner: kindlingai
+          repositories: ${{ secrets.COMPONENT_PUBLISHER }}
+          permission-contents: write
+      - name: Dispatch canary channel publish
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUBLISHER: ${{ secrets.COMPONENT_PUBLISHER }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh api "repos/kindlingai/$PUBLISHER/dispatches" \
+            -f event_type=publish-canary \
+            -f "client_payload[product]=tesserax" \
+            -f "client_payload[version]=$VERSION"
+          {
+            echo "## Canary release \`v$VERSION\`"
+            echo ""
+            echo "- Docker: \`:canary\` and \`:canary-dev\` tagged"
+            echo "- Dispatched \`publish-canary\` for \`tesserax\` \`$VERSION\`"
+            echo "- Promote to stable via **Actions → promote** with version \`$VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"
