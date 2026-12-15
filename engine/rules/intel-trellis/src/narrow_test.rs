@@ -88,10 +88,13 @@ fn sweep(narrow: u32) -> Option<String> {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let (src, bin) = (dir.join("sweep.c"), dir.join("sweep"));
     std::fs::write(&src, program(narrow)).expect("write the sweep");
-    let built = Command::new("clang")
-        .args(["-O2", "-ffp-contract=off", "-fexcess-precision=16", "-o"])
-        .args([&bin, &src])
-        .output();
+    let mut cc = Command::new("clang");
+    cc.args(["-O2", "-ffp-contract=off"]);
+    // AArch64 rounds each half op already and rejects this flag.
+    if cfg!(target_arch = "x86_64") {
+        cc.arg("-fexcess-precision=16");
+    }
+    let built = cc.arg("-o").args([&bin, &src]).output();
     let Ok(built) = built else {
         eprintln!("clang unavailable, skipping the narrow sweep");
         return None;
