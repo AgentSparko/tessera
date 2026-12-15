@@ -1,6 +1,8 @@
 // CUDA fused partial-RoPE tail kernels for DeepSeek-V4.1.
 #include <tessera/1/core>
 
+using namespace tessera;
+
 #if defined(TESSERA_CUDA)
 
 namespace {
