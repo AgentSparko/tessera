@@ -52,6 +52,14 @@ using namespace tessera;
 #define R2_PF_SCALES 0u
 #endif
 #define R2_PF_SLOT(NT) ((NT) * (R2_PF_TILE + R2_PF_SCALES))
+// Two output blocks hold 64 accumulators: sums go per tile.
+#if defined(R2_PF_KIND) && R2_PF_KIND == 4
+constexpr bool R2P_A8_STREAM = false;
+constexpr u32 R2P_A8_CHUNK = 1u;
+#else
+constexpr bool R2P_A8_STREAM = true;
+constexpr u32 R2P_A8_CHUNK = 4u;
+#endif
 #ifndef R2_PF_PREP_BLK
 #define R2_PF_PREP_BLK (R2_PF_MX8 ? 6 : 4)
 #endif
@@ -202,7 +210,7 @@ template <u32 K2, u32 BOOK, u32 NT> static __device__ __forceinline__ void r2p_r
         }
     }
 #elif defined(R2_PF_A8)
-    a8::block<K2, NT>(wtiles, btab, j, lane, active_ti, wm, acc);
+    a8::block<K2, NT, R2P_A8_STREAM, R2P_A8_CHUNK>(wtiles, btab, j, lane, active_ti, wm, acc);
 #else
     const u32* x_ptr = btab + (lane << 1u);
     if (active_ti <= 1u) {

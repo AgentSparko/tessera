@@ -23,12 +23,10 @@ static __device__ __forceinline__ void pair(u32 w, int& q0, int& q1) {
     q0 = (q0 - (q0 >> 31)) >> 2; q1 = (q1 - (q1 >> 31)) >> 2;
 }
 
-// Packs four int32 values into saturated int8 bytes, low first.
+// Packs the low bytes of four codes, low first.
 static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
-    u32 hi, out;
-    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(v3), "r"(v2), "r"(0u));
-    asm("cvt.pack.sat.s8.s32.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(v1), "r"(v0), "r"(hi));
-    return out;
+    u32 lo = trellis::prmt(u32(v0), u32(v1), 0x0040u), hi = trellis::prmt(u32(v2), u32(v3), 0x0040u);
+    return trellis::prmt(lo, hi, 0x5410u);
 }
 
 // Decodes one tile to int8 A words, two rows.
@@ -45,6 +43,32 @@ static __device__ __forceinline__ void tile(const u32* tw, const trellis::word_m
     hi8 = pack4(q[4], q[5], q[6], q[7]);
 }
 
+static __device__ __forceinline__ void mma(int d[4], const u32 a[4], uint2 b) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+}
+
+// One block's int8 sums, decoding ahead by one k32 slice.
+template <u32 K2, u32 NT>
+static __device__ __forceinline__ void stream(const u32* wt, const u32* xb, u32 j, u32 active_ti,
+                                              const trellis::word_map& wm, int ia[NT][4]) {
+    constexpr u32 TW = 4u * K2;
+    u32 fa[4], fn[4];
+    tile<K2>(wt + j * TW, wm, fa[0], fa[1]);
+    tile<K2>(wt + (8u + j) * TW, wm, fa[2], fa[3]);
+#pragma unroll
+    for (u32 kk = 0u; kk < 4u; kk++) {
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if (ti < active_ti) mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
+            if (kk < 3u && ti == 0u) tile<K2>(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
+            if (kk < 3u && ti == NT / 2u) tile<K2>(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
+        }
+        if (kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
+    }
+}
+
 // A words of one 128-input block for warp `j`.
 template <u32 K2>
 static __device__ __forceinline__ void decode(const u32* wtiles, u32 j, const trellis::word_map& wm, u32 fa[4][4]) {
@@ -55,40 +79,53 @@ static __device__ __forceinline__ void decode(const u32* wtiles, u32 j, const tr
     }
 }
 
-static __device__ __forceinline__ void mma(int d[4], const u32 a[4], uint2 b) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
-}
-
-static __device__ __forceinline__ void mma4(int d[4], const u32 fa[4][4], const u32* xb) {
-#pragma unroll
-    for (u32 kk = 0u; kk < 4u; kk++) mma(d, fa[kk], *reinterpret_cast<const uint2*>(xb + (kk << 6u)));
-}
-
-// Adds one block's int8 products times row scales `sx`.
-template <u32 NT>
+// Adds scaled int8 sums, `CHUNK` tiles at a time.
+template <u32 NT, u32 CHUNK = 4u>
 static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32* btab, const float* sx, u32 lane,
                                                   u32 active_ti, float acc[NT][4]) {
     const u32* xb = btab + (lane << 1u);
+    constexpr u32 CH = NT < CHUNK ? NT : CHUNK;
 #pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        if (ti >= active_ti) break;
-        int t[4] = {0, 0, 0, 0};
-        mma4(t, fa, xb + ti * TILE);
-        float2 s = *reinterpret_cast<const float2*>(sx + (ti << 3u) + ((lane & 3u) << 1u));
-        acc[ti][0] += float(t[0]) * s.x; acc[ti][1] += float(t[1]) * s.y;
-        acc[ti][2] += float(t[2]) * s.x; acc[ti][3] += float(t[3]) * s.y;
+    for (u32 t0 = 0u; t0 < NT; t0 += CH) {
+        if (t0 >= active_ti) break;
+        int t[CH][4] = {};
+#pragma unroll
+        for (u32 kk = 0u; kk < 4u; kk++) {
+#pragma unroll
+            for (u32 c = 0u; c < CH; c++) {
+                if (t0 + c < active_ti) mma(t[c], fa[kk], *reinterpret_cast<const uint2*>(xb + (t0 + c) * TILE + (kk << 6u)));
+            }
+        }
+#pragma unroll
+        for (u32 c = 0u; c < CH; c++) {
+            if (t0 + c >= active_ti) break;
+            float2 s = *reinterpret_cast<const float2*>(sx + ((t0 + c) << 3u) + ((lane & 3u) << 1u));
+            acc[t0 + c][0] += float(t[c][0]) * s.x; acc[t0 + c][1] += float(t[c][1]) * s.y;
+            acc[t0 + c][2] += float(t[c][2]) * s.x; acc[t0 + c][3] += float(t[c][3]) * s.y;
+        }
     }
 }
 
-// One staged block whose row scales follow its tiles.
-template <u32 K2, u32 NT>
+// One staged block. `STREAM` holds NT more int sums.
+template <u32 K2, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 4u>
 static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
                                              const trellis::word_map& wm, float acc[NT][4]) {
-    u32 fa[4][4];
-    decode<K2>(wtiles, j, wm, fa);
-    mma_scaled<NT>(fa, btab, reinterpret_cast<const float*>(btab + NT * TILE), lane, active_ti, acc);
+    const float* sx = reinterpret_cast<const float*>(btab + NT * TILE);
+    if constexpr (STREAM) {
+        int t[NT][4] = {};
+        stream<K2, NT>(wtiles, btab + (lane << 1u), j, active_ti, wm, t);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if (ti >= active_ti) break;
+            float2 s = *reinterpret_cast<const float2*>(sx + (ti << 3u) + ((lane & 3u) << 1u));
+            acc[ti][0] += float(t[ti][0]) * s.x; acc[ti][1] += float(t[ti][1]) * s.y;
+            acc[ti][2] += float(t[ti][2]) * s.x; acc[ti][3] += float(t[ti][3]) * s.y;
+        }
+    } else {
+        u32 fa[4][4];
+        decode<K2>(wtiles, j, wm, fa);
+        mma_scaled<NT, CHUNK>(fa, btab, sx, lane, active_ti, acc);
+    }
 }
 
 static __device__ __forceinline__ float warp_max(float v) {
@@ -120,7 +157,7 @@ static __device__ __forceinline__ float row_max(const float v[4]) {
 template <u32 NT, u32 K2, bool TOKEN>
 union alignas(16) smem {
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
-    static constexpr u32 WS = ((2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
+    static constexpr u32 WS = (TOKEN && (2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
     static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
     static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
@@ -151,46 +188,20 @@ static __device__ __forceinline__ void dense(
         }
         if (!TOKEN && tid < 2u * active_ti) matmul::cp16(sm.k.btab[b] + NT * TILE + (tid << 2u), sx + u64(c0) * mpad + r0 + (tid << 2u), true);
     };
-    constexpr u32 TW = 4u * K2;
+    u64 pol = matmul::evict_pol();
     auto load_w = [&](u32* dst, const u8* src) {
 #pragma unroll
         for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
             if (!trellis::blk_part<K2>(c, tid)) continue;
             u32* p = dst + 1024u * c + (tid << 2u);
             asm volatile("" : "+l"(p));
-            if (aligned) matmul::cp16(p, src + 4096u * c + (tid << 4u), true);
+            if (aligned) matmul::cp16_evict(p, src + 4096u * c + (tid << 4u), true, pol);
             else for (u32 i = 0u; i < 4u; i++) p[i] = trellis::ld_nc_u32(src + 4096u * c + (tid << 4u) + (i << 2u));
         }
     };
     auto compute = [&](const u32* wt, u32 b) {
-        if constexpr (TOKEN) {
-            const u32* xb = sm.k.btab[b] + (lane << 1u);
-            constexpr bool AHEAD = S::WS == 2u;
-            u32 fa[4], fn[4];
-            tile<K2>(wt + j * TW, wm, fa[0], fa[1]);
-            tile<K2>(wt + (8u + j) * TW, wm, fa[2], fa[3]);
-#pragma unroll
-            for (u32 kk = 0u; kk < 4u; kk++) {
-                if (!AHEAD && kk > 0u) {
-                    tile<K2>(wt + ((kk << 4u) + j) * TW, wm, fa[0], fa[1]);
-                    tile<K2>(wt + ((kk << 4u) + 8u + j) * TW, wm, fa[2], fa[3]);
-                }
-                if (AHEAD && kk < 3u) {
-                    tile<K2>(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
-                    tile<K2>(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
-                }
-#pragma unroll
-                for (u32 ti = 0u; ti < NT; ti++) {
-                    if (ti >= active_ti) break;
-                    mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
-                }
-                if (AHEAD && kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
-            }
-        } else {
-            u32 fa[4][4];
-            decode<K2>(wt, j, wm, fa);
-            mma_scaled<NT>(fa, sm.k.btab[b], reinterpret_cast<const float*>(sm.k.btab[b] + NT * TILE), lane, active_ti, acc);
-        }
+        if constexpr (TOKEN) stream<K2, NT>(wt, sm.k.btab[b] + (lane << 1u), j, active_ti, wm, ia);
+        else block<K2, NT>(wt, sm.k.btab[b], j, lane, active_ti, wm, acc);
     };
     if constexpr (S::WS == 2u) {
         load_w(sm.k.wtiles[0], gb);

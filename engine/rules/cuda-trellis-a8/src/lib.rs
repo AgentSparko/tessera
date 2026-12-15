@@ -161,7 +161,7 @@ pub fn slot_words(bm: usize) -> usize {
 pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     let slot = nt * TILE_WORDS + if token { 0 } else { 8 * nt };
     let words = |ws: usize| (2 * slot + ws * TILE_WORDS * k2 as usize) * 4;
-    let k_bytes = if words(2) <= 48 * 1024 {
+    let k_bytes = if token && words(2) <= 48 * 1024 {
         words(2)
     } else {
         words(1)
