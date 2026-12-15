@@ -347,6 +347,23 @@ TESSERA_FN void flash_rel_bias(float (&rb)[16u][W], flash_f32x8 sc[NT_K], const 
     }
 }
 
+// Adds per-slot KV logit bias to active WMMA scores.
+template <u32 NT_K>
+TESSERA_FN void flash_add_slot_bias(flash_f32x8 sc[NT_K], const float* slot_bias, u32 bias_stride,
+                                    u32 slot, u32 hkv, u32 kv_heads, u32 k0, u32 k_end, u32 half) {
+#if defined(ROCM_SLOT_BIAS)
+    if (bias_stride == 0u) return;
+    const float* bp = slot_bias + ((u64(slot) * u64(bias_stride) + u64(k0)) * u64(kv_heads) + u64(hkv));
+    u32 rem = (k0 < k_end) ? (k_end - k0) : 0u;
+    #pragma unroll
+    for (u32 nt = 0u; nt < NT_K; nt++) {
+        #pragma unroll
+        for (u32 e = 0u; e < 8u; e++) { u32 off = nt * 16u + prim::wmma_row(half, e); if (off < rem) sc[nt][e] += bp[off * kv_heads] * FLASH_LOG2E; }
+        asm volatile("" ::: "memory");
+    }
+#endif
+}
+
 // Floors scores outside the row window or past `k_end`.
 template <u32 NT_K>
 TESSERA_FN void flash_mask(flash_f32x8 sc[NT_K], const FlashRow& r, u32 k0, u32 k_end, u32 half) {

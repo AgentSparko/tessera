@@ -535,6 +535,10 @@ impl DecodeSpec {
             let defs = [
                 self.bound.map(|v| ("DEC_ROCM_WAVES", v)),
                 self.sunk_gc.map(|v| ("DEC_SUNK_GC", v)),
+                self.m
+                    .bias_stride
+                    .is_some()
+                    .then_some(("ROCM_SLOT_BIAS", 1)),
             ];
             Source::rocm(
                 cuda_prefixed(rocm_decode_source(), defs.into_iter().flatten()),
@@ -885,7 +889,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         None => (at, None),
     };
     let decline = |msg: String| gate_arm.is_none().then_some(Err(msg));
-    let (m, reads) = match parse_ragged_all(tree, att_at, false, true, cuda)? {
+    let (m, reads) = match parse_ragged_all(tree, att_at, false, true, true)? {
         Ok(ok) => ok,
         Err(e) => return decline(e),
     };

@@ -207,7 +207,7 @@ TESSERA_FN void sunk_rocm_body(
     const float* sinks, const float* rel_a, const u8* rel_b, const u32* page_table, float* out,
     const u8* k_host, const u8* v_host, float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode, u32 kept_mode, u32 kept_param,
-    u32 page_shift, u32 page_mask) {
+    u32 page_shift, u32 page_mask, const float* slot_bias, u32 bias_stride) {
     constexpr u32 DT = D / 16u;
     constexpr u32 BK = SunkSmem<D, HAS_REL>::BK;
     constexpr u32 NT_K = BK / 16u;
@@ -357,6 +357,7 @@ TESSERA_FN void sunk_rocm_body(
                 if (warp_on) {
                     f32x8 sc[NT_K];
                     sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, lane, true, sc);
+                    flash_add_slot_bias<NT_K>(sc, slot_bias, bias_stride, slot, hkv, kv_heads, k0, kv_end, half);
                     bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
                     if (!all_in || !my_active) flash_mask<NT_K>(sc, row, k0, kv_end, half);
                     rocm_flash_pv<NT_K, DT, FlashSoft>(
@@ -378,6 +379,7 @@ TESSERA_FN void sunk_rocm_body(
                 }
                 f32x8 sc[NT_K];
                 sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, lane, warp_on, sc);
+                if (warp_on) flash_add_slot_bias<NT_K>(sc, slot_bias, bias_stride, slot, hkv, kv_heads, k0, kv_end, half);
                 if (use_toep || block_rel) {
                     flash_sync();
                     if (warp_on) {
@@ -428,49 +430,26 @@ TESSERA_FN void sunk_rocm_body(
 
 #define ROCM_SUNK_ENTRY(NAME, DIM, FMT, REL, MIN_BLK)                                         \
 extern "C" __global__ ROCM_SUNK_BOUNDS(MIN_BLK) void NAME(                                    \
-    const float* q, const u8* k_buf, const u8* v_buf,                                         \
-    const u32* slots, const u32* positions, const float* sinks,                               \
-    const float* rel_a, const u8* rel_b, const u32* page_table, float* out,                   \
-    const u8* k_host, const u8* v_host,                                                       \
-    float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,                                 \
-    u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                          \
-    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {                           \
+    const float* q, const u8* k_buf, const u8* v_buf, const u32* slots, const u32* positions, \
+    const float* sinks, const float* rel_a, const u8* rel_b, const u32* page_table,           \
+    float* out, const u8* k_host, const u8* v_host, float scale, u32 rows, u32 keys,          \
+    u32 heads, u32 kv_heads, u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode, \
+    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask,                             \
+    const float* slot_bias, u32 bias_stride) {                                                \
     sunk_rocm_body<DIM, FMT, REL>(                                                            \
-        q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,              \
-        k_host, v_host,                                                                       \
-        scale, rows, keys, heads, kv_heads, before, after, sink_mode,                         \
-        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask);                     \
+        q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out, k_host,      \
+        v_host, scale, rows, keys, heads, kv_heads, before, after, sink_mode, rel_win,        \
+        rel_mode, kept_mode, kept_param, page_shift, page_mask, slot_bias, bias_stride);      \
 }
 
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_f32, 64u, 0u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_bf16, 64u, 1u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_fp8, 64u, 2u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_int4, 64u, 3u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_nvfp4, 64u, 4u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_f32, 128u, 0u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_bf16, 128u, 1u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_fp8, 128u, 2u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_int4, 128u, 3u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_nvfp4, 128u, 4u, false, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_f32, 256u, 0u, false, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_bf16, 256u, 1u, false, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_fp8, 256u, 2u, false, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_int4, 256u, 3u, false, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_nvfp4, 256u, 4u, false, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_f32_rel, 64u, 0u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_bf16_rel, 64u, 1u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_fp8_rel, 64u, 2u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_int4_rel, 64u, 3u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_64_nvfp4_rel, 64u, 4u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_f32_rel, 128u, 0u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_bf16_rel, 128u, 1u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_fp8_rel, 128u, 2u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_int4_rel, 128u, 3u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_128_nvfp4_rel, 128u, 4u, true, 2)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_f32_rel, 256u, 0u, true, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_bf16_rel, 256u, 1u, true, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_fp8_rel, 256u, 2u, true, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_int4_rel, 256u, 3u, true, 1)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_256_nvfp4_rel, 256u, 4u, true, 1)
+#define ROCM_SUNK_DIM(DIM, SFX, REL, MB)                                                      \
+ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_##DIM##_f32##SFX, DIM##u, 0u, REL, MB)                     \
+ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_##DIM##_bf16##SFX, DIM##u, 1u, REL, MB)                    \
+ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_##DIM##_fp8##SFX, DIM##u, 2u, REL, MB)                     \
+ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_##DIM##_int4##SFX, DIM##u, 3u, REL, MB)                    \
+ROCM_SUNK_ENTRY(rocm_flash_sunk_v2_##DIM##_nvfp4##SFX, DIM##u, 4u, REL, MB)
+
+ROCM_SUNK_DIM(64, , false, 2) ROCM_SUNK_DIM(128, , false, 2) ROCM_SUNK_DIM(256, , false, 1)
+ROCM_SUNK_DIM(64, _rel, true, 2) ROCM_SUNK_DIM(128, _rel, true, 2) ROCM_SUNK_DIM(256, _rel, true, 1)
 
 #endif  // defined(TESSERA_HIP)

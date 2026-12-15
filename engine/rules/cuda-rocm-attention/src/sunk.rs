@@ -167,8 +167,16 @@ impl SunkSpec {
             let defs = self.min_blocks.map(|mb| (name, mb));
             cuda_sunk_source_with(self.entry, defs)
         } else {
-            let defs = self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w));
-            Source::rocm(cuda_prefixed(rocm_sunk_source(), defs), self.entry)
+            let bias_def = self
+                .m
+                .bias_stride
+                .is_some()
+                .then_some(("ROCM_SLOT_BIAS", 1));
+            let defs = [self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w)), bias_def];
+            Source::rocm(
+                cuda_prefixed(rocm_sunk_source(), defs.into_iter().flatten()),
+                self.entry,
+            )
         }
     }
 }
@@ -267,12 +275,9 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
 fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     let m = &k.0.m;
     let mut args = sunk_args(m, step, None, m.sink_mode);
+    args.extend([step.read(8), m.bias_stride.map_or(Arg::count(0), Arg::size)]);
     if k.0.cuda {
-        args.extend([
-            step.read(8),
-            m.bias_stride.map_or(Arg::count(0), Arg::size),
-            Arg::count(k.0.extra()),
-        ]);
+        args.push(Arg::count(k.0.extra()));
     }
     let shape = Shape::Grid {
         across: (m.rows.most().div_ceil(BQ) + k.0.extra()) * m.heads,
@@ -339,7 +344,7 @@ fn check_sunk_for(
     fallback: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
     let allow_bf16 = cuda && !fallback;
-    let (m, reads) = match parse_ragged_all(tree, at, allow_bf16, !cuda, cuda)? {
+    let (m, reads) = match parse_ragged_all(tree, at, allow_bf16, !cuda, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -409,7 +414,7 @@ fn check_sunk_for(
     };
     Some(Ok(vec![Draft::new(
         FlashSunk(spec),
-        reads.into_iter().take(if cuda { 9 } else { 8 }),
+        reads,
         rows_n * m.heads * m.width,
     )]))
 }

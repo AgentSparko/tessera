@@ -179,6 +179,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
                     sm.s_q, sm.stage.s_k, q_local, lane, warp_on, sc);
                 // Release stage.s_k before rb or stage.s_vt.
                 flash_sync();
+                if (warp_on) flash_add_slot_bias<NT_K>(sc, a.slot_bias, a.bias_stride, run_slot, kvh, a.kv_heads, t0, k_end, half);
 
                 bool tile_rel = (a.rel_win > 0u) && (t0 <= run_max_pos) &&
                                 (u64(t0) + u64(BK) + u64(a.rel_win) > u64(run_min_pos) + 1u);
