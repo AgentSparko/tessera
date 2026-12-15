@@ -265,7 +265,7 @@ TESSERA_FN void lkda_run(
     __syncthreads();
     u32 active = sm.active;
 
-    // Save raw (k, d) and select log or multiplicative decay.
+    // Save (k, d) and pick fast or serial decay.
     bool bad_d = false;
     for (u32 r = 0u; r < lim; r++) {
         if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
@@ -273,8 +273,10 @@ TESSERA_FN void lkda_run(
         u64 d_row = (u64(r) * u64(heads) + u64(h)) * u64(LKDA_DK);
         float kd = lkda_ld<HAS_BF16>(k, qk_row + u64(tid), bf_k);
         float dd = lkda_ld<HAS_BF16>(decay, d_row + u64(tid), bf_d);
-        if (!(dd >= -80.0f && dd <= 0.0f)) bad_d = true;
-        sm.c_cum[r][tid] = dd;
+        u32 ep = u32(sm.eff_par[r]);
+        float cum = (ep == LKDA_NONE) ? dd : (sm.c_cum[ep][tid] + dd);
+        if (!(dd >= -80.0f && dd <= 0.0f && cum >= -80.0f && cum <= 0.0f)) bad_d = true;
+        sm.c_cum[r][tid] = cum;
         sm.k_buf[r][tid] = kd;
         if (v_tile == 0u) {
             if (next_d != nullptr) next_d[d_row + u64(tid)] = dd;
@@ -287,17 +289,14 @@ TESSERA_FN void lkda_run(
         }
     }
     bool slow_d = (__syncthreads_or(bad_d ? 1 : 0) != 0);
-    for (u32 r = 0u; r < lim; r++) {
-        if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
-        float dd = sm.c_cum[r][tid];
-        if (slow_d) {
-            sm.c_cum[r][tid] = expf(dd);
-        } else {
-            u32 ep = u32(sm.eff_par[r]);
-            sm.c_cum[r][tid] = (ep == LKDA_NONE) ? dd : (sm.c_cum[ep][tid] + dd);
+    if (slow_d) {
+        for (u32 r = 0u; r < lim; r++) {
+            if (((active >> r) & 1u) == 0u || sm.dup_src[r] != LKDA_NONE) continue;
+            u64 d_row = (u64(r) * u64(heads) + u64(h)) * u64(LKDA_DK);
+            sm.c_cum[r][tid] = expf(lkda_ld<HAS_BF16>(decay, d_row + u64(tid), bf_d));
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (slow_d) {
         // Sequential tree fallback matches serial commit step-by-step.

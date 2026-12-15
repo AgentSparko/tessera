@@ -537,31 +537,31 @@ pub fn lazy_kda_step(
                 if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
                     continue;
                 }
-                let qk_off = (r * kv_heads + kh) * dk;
-                let d_off = (r * heads + h) * dk;
+                let (qk_off, d_off, ep) =
+                    ((r * kv_heads + kh) * dk, (r * heads + h) * dk, eff_par[r]);
                 for d in 0..dk {
                     let dd = st.decay[d_off + d];
-                    if !fast_decay(dd) {
+                    let cum = if ep == usize::MAX {
+                        dd
+                    } else {
+                        c_buf[ep][d] + dd
+                    };
+                    if !fast_decay(dd) || !fast_decay(cum) {
                         slow_d = true;
                     }
-                    c_buf[r][d] = dd;
+                    c_buf[r][d] = cum;
                     next_d[d_off + d] = dd;
                     next_k[qk_off + d] = st.k[qk_off + d];
                 }
             }
-            for r in 0..m {
-                if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
-                    continue;
-                }
-                let (prev_rows, cur_rows) = c_buf.split_at_mut(r);
-                let cur = &mut cur_rows[0];
-                if slow_d {
-                    for v in cur.iter_mut() {
-                        *v = v.exp();
+            if slow_d {
+                for r in 0..m {
+                    if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
+                        continue;
                     }
-                } else if eff_par[r] != usize::MAX {
-                    for (v, &pv) in cur.iter_mut().zip(&prev_rows[eff_par[r]]) {
-                        *v += pv;
+                    let d_off = (r * heads + h) * dk;
+                    for (dst, &dd) in c_buf[r].iter_mut().zip(&st.decay[d_off..d_off + dk]) {
+                        *dst = dd.exp();
                     }
                 }
             }

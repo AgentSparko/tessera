@@ -201,6 +201,50 @@ fn lazy_commit_regressions() {
     assert!(opl == opr && sp_l == sp_r && opl[8].is_finite() && opl[8] > 1e13);
     assert!(opl[1..8].iter().all(|&x| x == 0.0) && opl[9..16].iter().all(|&x| x == 0.0));
 
+    // Cumulative underflow (-52,-52) vs fast boundary (-40,-40).
+    let d_u = [1, 1, 1, 128, 1];
+    let (ku, vu) = (vec![0.0f32; 256], vec![0.0f32; 2]);
+    let mut qu = vec![0.0f32; 256];
+    qu[128] = 1e20;
+    let (mut sul, mut sur, du) = (vec![0.0f32; 128], vec![0.0f32; 128], vec![-52.0f32; 256]);
+    (sul[0], sur[0]) = (1e38, 1e38);
+    let stu = KdaStep::new(
+        [&qu, &ku, &vu, &du, &[0.0, 0.0]],
+        [&[0, 0], &[1, 2], &[ROOT, 0]],
+        d_u,
+        1.0,
+    );
+    let (oul, pbu) = lazy_kda_step(&mut sul, None, &[], Some(&stu), d_u);
+    let our = serial_kda_peek_commit(&mut sur, &stu, &[0, 1]);
+    let _ = lazy_kda_step(&mut sul, Some(&pbu), &[0, 1], None, d_u);
+    assert!(oul == our && sul == sur && oul[1].is_finite());
+    assert!((oul[1] - 6.813_557e12).abs() / 6.813_557e12 < 1e-4);
+    assert!((sul[0] - 6.813_556e-8).abs() / 6.813_556e-8 < 1e-4);
+    let stz = KdaStep::new(
+        [&qu[128..], &ku[..128], &vu[..1], &[0.0; 128], &[0.0]],
+        [&[0], &[3], &[ROOT]],
+        d_u,
+        1.0,
+    );
+    let (ozl, _) = lazy_kda_step(&mut sul.clone(), None, &[], Some(&stz), d_u);
+    assert_eq!(ozl[0], oul[1]);
+    // Accepted fast domain cum=-80 preserves finite output.
+    let (mut sfl, mut sfr, df) = (vec![0.0f32; 128], vec![0.0f32; 128], vec![-40.0f32; 256]);
+    (sfl[0], sfr[0]) = (1e38, 1e38);
+    let mut qf = vec![0.0f32; 256];
+    qf[128] = 1e6;
+    let stf = KdaStep::new(
+        [&qf, &ku, &vu, &df, &[0.0, 0.0]],
+        [&[0, 0], &[1, 2], &[ROOT, 0]],
+        d_u,
+        1.0,
+    );
+    let (ofl, pbf) = lazy_kda_step(&mut sfl, None, &[], Some(&stf), d_u);
+    let ofr = serial_kda_peek_commit(&mut sfr, &stf, &[0, 1]);
+    let _ = lazy_kda_step(&mut sfl, Some(&pbf), &[0, 1], None, d_u);
+    assert!((-80.0f32).exp() > 0.0 && ofl[1].is_finite() && ofl[1] > 1e9);
+    assert!((ofl[1] - ofr[1]).abs() / ofr[1].abs() < 1e-5 && sfl == sfr);
+
     let (mut snl, mut snr, dn) = (vec![2.0f32; 128], vec![2.0f32; 128], vec![f32::NAN; 16]);
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &dn, &[0.5]],
