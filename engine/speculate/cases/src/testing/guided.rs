@@ -213,6 +213,67 @@ pub fn batch_dflash_guided() {
         "scripts",
     );
 
+    // Multi-span guide verifies GaaD cursor alignment across forced spans.
+    #[derive(Clone)]
+    struct MultiSpanGuide {
+        stage: usize,
+        picks: Vec<Allowed>,
+        spans: Vec<Vec<u32>>,
+    }
+    impl Guide for MultiSpanGuide {
+        fn allowed(&mut self) -> Result<Allowed, Fault> {
+            Ok(self
+                .picks
+                .get(self.stage / 2)
+                .cloned()
+                .unwrap_or(Allowed::Any))
+        }
+        fn forced(&mut self) -> Vec<u32> {
+            if self.stage % 2 == 1
+                && let Some(s) = self.spans.get(self.stage / 2)
+            {
+                self.stage += 1;
+                return s.clone();
+            }
+            Vec::new()
+        }
+        fn accept(&mut self, id: u32) -> Result<(), Fault> {
+            if !self.allowed()?.allows(id) {
+                return Err("disallowed".into());
+            }
+            self.stage += 1;
+            Ok(())
+        }
+        fn done(&self) -> bool {
+            self.stage >= self.picks.len() * 2
+        }
+        fn fork(&self) -> Option<Box<dyn Guide>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+    let multi = MultiSpanGuide {
+        stage: 0,
+        picks: vec![
+            Allowed::Few(vec![1, 2, 3, 4]),
+            Allowed::Few(vec![0, 2, 4, 6]),
+            Allowed::Few(vec![1, 3, 5, 7]),
+        ],
+        spans: vec![vec![2, 4], vec![6]],
+    };
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r0 = req(&p0, 12);
+            r0.guide = Some(Box::new(multi.clone()));
+            let mut r1 = req(&p1, 12);
+            r1.guide = Some(Box::new(multi.clone()));
+            (r1.sampling, r1.logprobs) = (sp, Some(2));
+            vec![r0, r1]
+        },
+        "multi_span",
+    );
+
     // Follow-up unguided request stays clean after early-done reuse.
     check_guided_batch(&mut batch, &mut baseline, || vec![req(&p1, 8)], "after");
 }

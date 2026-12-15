@@ -57,26 +57,30 @@ fn walk_ff_splices_span() {
             Action::Pick(Allowed::Few(vec![10, 11])),
             Action::Force(vec![20, 21, 22]),
             Action::Pick(Allowed::Few(vec![30, 31])),
+            Action::Force(vec![40]),
+            Action::Pick(Allowed::Few(vec![50, 51])),
             Action::End,
         ],
     );
     let first: Rules = (Allowed::Few(vec![10, 11]), Vec::new());
-    let plan = walk_ff(&g, first.clone(), &[10, 99], 8, &[], 0, Some(None), |_| {
-        true
-    });
+    let w = |d: &[u32], m, s| walk_ff(&g, first.clone(), d, m, s, 0, Some(None), |_| true);
+    let plan = w(&[10, 99], 8, &[]);
     assert_eq!(plan.tokens, vec![10, 20, 21, 22]);
     assert_eq!(plan.forced, vec![false, true, true, true]);
     assert_eq!(plan.rules[4].0, Allowed::Few(vec![30, 31]));
-    let (picks, rules) = plan.pick_rows(5);
-    assert_eq!((picks, rules.len()), (vec![5, 9], 2));
+    assert_eq!(plan.pick_rows(5).0, vec![5, 9]);
     assert_eq!(plan.expand_ids(&[10, 31]), vec![10, 20, 21, 22, 31]);
-    assert!(
-        walk_ff(&g, first.clone(), &[10], 3, &[], 0, Some(None), |_| true)
-            .tokens
-            .is_empty()
+    assert!(w(&[10], 3, &[]).tokens.is_empty());
+    assert_eq!(w(&[10], 8, &[21]).tokens, vec![10, 20]);
+    // Cursor aligns across multiple forced spans when drafts match.
+    let mp = w(&[10, 20, 21, 22, 30, 40, 50], 8, &[]);
+    assert_eq!(mp.tokens, vec![10, 20, 21, 22, 30, 40, 50]);
+    assert_eq!(mp.forced, vec![false, true, true, true, false, true, false]);
+    assert_eq!(mp.pick_rows(0).0, vec![0, 4, 6, 7]);
+    assert_eq!(
+        w(&[10, 20, 21, 22, 30, 99], 8, &[]).tokens,
+        vec![10, 20, 21, 22, 30, 40]
     );
-    let stop_plan = walk_ff(&g, first, &[10], 8, &[21], 0, Some(None), |_| true);
-    assert_eq!(stop_plan.tokens, vec![10, 20]);
 }
 
 #[test]
@@ -91,37 +95,41 @@ fn seq_drains_forced() {
             Action::Pick(Allowed::Few(vec![50])),
         ],
     );
-    let mut req = Request {
-        guide: Some(Box::new(g)),
-        ..Request::default()
-    };
-    let mut gs = GuidedSeq::of(&mut req).unwrap();
-    let mut out = Vec::new();
-    assert!(
-        gs.settle(None, |id, _| {
-            out.push(id);
-            None
-        })
-        .is_none()
-    );
     let plan = WalkPlan {
-        tokens: vec![10, 20, 21],
-        forced: vec![false, true, true],
+        tokens: vec![10, 20, 21, 30, 40],
+        forced: vec![false, true, true, false, true],
         rules: vec![
             (Allowed::Few(vec![10, 11]), Vec::new()),
             (Allowed::Any, Vec::new()),
             (Allowed::Any, Vec::new()),
             (Allowed::Few(vec![30, 31]), Vec::new()),
+            (Allowed::Any, Vec::new()),
+            (Allowed::Few(vec![50]), Vec::new()),
         ],
     };
-    let done = gs.apply_accepted(&plan, 0, 3, 30, Vec::new(), None, |id, _| {
-        out.push(id);
-        None
-    });
-    assert_eq!(
-        (done, out, gs.queue()),
-        (None, vec![10, 20, 21, 30, 40], &[40][..])
-    );
+    for (acc, bonus, want, q) in [
+        (3, 30, vec![10, 20, 21, 30, 40], &[40u32][..]),
+        (5, 50, vec![10, 20, 21, 30, 40, 50], &[][..]),
+    ] {
+        let mut req = Request {
+            guide: Some(Box::new(g.clone())),
+            ..Request::default()
+        };
+        let mut gs = GuidedSeq::of(&mut req).unwrap();
+        let mut out = Vec::new();
+        assert!(
+            gs.settle(None, |id, _| {
+                out.push(id);
+                None
+            })
+            .is_none()
+        );
+        let done = gs.apply_accepted(&plan, 0, acc, bonus, Vec::new(), None, |id, _| {
+            out.push(id);
+            None
+        });
+        assert_eq!((done, out, gs.queue()), (None, want, q));
+    }
 }
 
 #[test]

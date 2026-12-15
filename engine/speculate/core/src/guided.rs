@@ -48,7 +48,9 @@ pub(crate) fn walk_ff(
             rules,
         };
     };
-    for &d in drafts {
+    let mut di = 0usize;
+    while di < drafts.len() {
+        let d = drafts[di];
         if tokens.len() >= max_block || !rules[rules.len() - 1].0.allows(d) {
             break;
         }
@@ -83,7 +85,8 @@ pub(crate) fn walk_ff(
                 if !fits(&next) {
                     break;
                 }
-                let had_span = !span.is_empty();
+                let matched = drafts[di + 1..].starts_with(&span);
+                let skip = span.len();
                 tokens.push(d);
                 forced.push(false);
                 for f in span {
@@ -92,9 +95,10 @@ pub(crate) fn walk_ff(
                     rules.push((Allowed::Any, Vec::new()));
                 }
                 rules.push(next);
-                if had_span {
+                if !matched {
                     break;
                 }
+                di += 1 + skip;
             }
             Err(Reason::Stop) => {
                 tokens.push(d);
