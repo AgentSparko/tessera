@@ -34,6 +34,7 @@ fn grid_reaches_rules() {
     // The tiny grid does not build these rules' ops.
     let unmatched = [
         "adaln",
+        "axes_rope",
         "balance_ids",
         "balance_ids_wide",
         "conv_span",

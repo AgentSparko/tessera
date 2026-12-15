@@ -219,32 +219,56 @@ impl TableRope {
     }
 
     fn fits(&self) -> bool {
-        let max = u32::MAX as usize;
-        let rows = self.rows.most();
-        if rows == 0
-            || self.heads == 0
-            || self.head_dim == 0
-            || !self.head_dim.is_multiple_of(2)
-            || rows > max
-            || self.heads > max
-            || self.head_dim > max
-        {
-            return false;
-        }
-        let Some(hr) = rows.checked_mul(self.heads) else {
-            return false;
-        };
-        if hr > max || hr.checked_mul(self.head_dim).is_none() {
-            return false;
-        }
-        let threads = if self.has_norm {
-            hr.checked_mul(self.lanes)
-        } else {
-            let step = if self.wide() { WIDE } else { 2 };
-            hr.checked_mul(self.head_dim / step)
-        };
-        threads.is_some_and(|t| t > 0 && t <= max)
+        self.head_dim.is_multiple_of(2)
+            && rope_fits(
+                self.rows.most(),
+                self.heads,
+                self.head_dim,
+                self.lanes,
+                self.has_norm,
+                self.wide(),
+            )
     }
+}
+
+pub(crate) fn rope_stride(
+    heads: usize,
+    head_dim: usize,
+    lanes: usize,
+    has_norm: bool,
+    wide: bool,
+) -> usize {
+    if has_norm {
+        heads * lanes
+    } else {
+        heads * (head_dim / if wide { WIDE } else { 2 })
+    }
+}
+
+pub(crate) fn rope_fits(
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    lanes: usize,
+    has_norm: bool,
+    wide: bool,
+) -> bool {
+    let max = u32::MAX as usize;
+    if rows == 0 || heads == 0 || head_dim == 0 || rows > max || heads > max || head_dim > max {
+        return false;
+    }
+    let Some(hr) = rows.checked_mul(heads) else {
+        return false;
+    };
+    if hr > max || hr.checked_mul(head_dim).is_none() {
+        return false;
+    }
+    let threads = if has_norm {
+        hr.checked_mul(lanes)
+    } else {
+        hr.checked_mul(head_dim / if wide { WIDE } else { 2 })
+    };
+    threads.is_some_and(|t| t > 0 && t <= max)
 }
 
 fn rope_accepts(k: &TableRope, input: usize, form: &dyn Stored) -> bool {
@@ -323,16 +347,31 @@ fn rope_launches(k: &TableRope, step: &Step) -> Vec<Launch> {
     if k.has_norm {
         args.push(Arg::value(&k.eps));
     }
-    let stride = if k.has_norm {
-        k.heads * k.lanes
-    } else {
-        let step = if k.wide() { WIDE } else { 2 };
-        k.heads * (k.head_dim / step)
-    };
+    let stride = rope_stride(k.heads, k.head_dim, k.lanes, k.has_norm, k.wide());
     vec![Launch {
         args,
         shape: Shape::line(k.rows.times(stride)),
     }]
+}
+
+pub(crate) fn rope_cost(
+    threads: usize,
+    group: usize,
+    wide: bool,
+    x_form: &dyn Stored,
+    out_form: &dyn Stored,
+    len: usize,
+    reads: Vec<f64>,
+) -> Option<Load> {
+    Some(Load {
+        threads,
+        group,
+        trips: 1.0,
+        reads,
+        written: out_form.bytes(len) as f64,
+        flight: x_form.element_bytes() * if wide { WIDE } else { 2 } as f64,
+        ..Load::default()
+    })
 }
 
 fn rope_load(k: &TableRope, len: usize) -> Option<Load> {
@@ -345,24 +384,13 @@ fn rope_load(k: &TableRope, len: usize) -> Option<Load> {
     if let Some(w_form) = k.w_form {
         reads.push(w_form.bytes(k.head_dim) as f64);
     }
-    let threads = if k.has_norm {
-        rows * k.heads * k.lanes
-    } else {
-        len / if k.wide() { WIDE } else { 2 }
-    };
-    Some(Load {
-        threads,
-        group: if k.has_norm { k.lanes } else { 256 },
-        trips: 1.0,
-        reads,
-        written: k.out_form.bytes(len) as f64,
-        flight: k.x_form.element_bytes() * if k.wide() { WIDE } else { 2 } as f64,
-        ..Load::default()
-    })
+    let threads = rows * rope_stride(k.heads, k.head_dim, k.lanes, k.has_norm, k.wide());
+    let group = if k.has_norm { k.lanes } else { 256 };
+    rope_cost(threads, group, k.wide(), k.x_form, k.out_form, len, reads)
 }
 
 /// Peels pure reshape views without skipping outside readers.
-fn peel_reshapes(tree: &Tree, mut t: T) -> T {
+pub(crate) fn peel_reshapes(tree: &Tree, mut t: T) -> T {
     while let Term::Op(Op::View(View::Reshape(_))) = &tree.node(t).term {
         let p = tree.node(t).args[0];
         if tree.node(p).form.name() != tree.node(t).form.name() {

@@ -3,6 +3,7 @@
 pub(crate) use tessera_lower::plan_target;
 
 mod adaln;
+mod axes_rope;
 mod group_norm;
 mod hadamard_scale;
 mod hc;
