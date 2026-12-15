@@ -1,6 +1,8 @@
 // Warp-parallel lossless rANS-32 MXINT8 decode and GEMV kernels.
 
+#ifndef RANS32_HOST_STUB_TEST
 #include <cuda_runtime.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -17,7 +19,7 @@ static constexpr uint32_t WARP_LANES = 32u;
 static constexpr uint32_t WARPS_PER_BLOCK = 4u;
 static constexpr uint32_t BLOCK_THREADS = WARPS_PER_BLOCK * WARP_LANES;
 
-struct __align__(16) RansTileDesc {
+struct alignas(16) RansTileDesc {
     uint32_t row_start;
     uint32_t row_count;
     uint32_t q_word_off;
@@ -72,6 +74,7 @@ struct Rans32DeviceMatrix {
     uint16_t* d_s_words;
 };
 
+#ifndef RANS32_HOST_STUB_TEST
 __device__ __forceinline__ uint32_t lanemask_lt() {
     uint32_t mask;
     asm("mov.u32 %0, %%lanemask_lt;" : "=r"(mask));
@@ -401,6 +404,7 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 4) void rans32_mxint8_gem
         q_words_len,
         s_words_len);
 }
+#endif // RANS32_HOST_STUB_TEST
 
 // Host-side checked validator, owned upload, and checked launcher.
 static inline bool ptr_aligned(const void* p, size_t align) {
@@ -521,25 +525,27 @@ extern "C" int rans32_validate_host_tiles(
     return RANS_OK;
 }
 
-static inline void free_dev_ptr(void** p, int* status) {
-    if (*p != nullptr) {
-        if (cudaFree(*p) != cudaSuccess && *status == RANS_OK) {
+template <typename T>
+static inline void free_dev_ptr(T*& p, int* status) {
+    if (p != nullptr) {
+        if (cudaFree(p) != cudaSuccess && *status == RANS_OK) {
             *status = RANS_ERR_CUDA_MEM;
         }
-        *p = nullptr;
+        p = nullptr;
     }
 }
 
+// Frees buffers and always clears `*mat`, even on error.
 extern "C" int rans32_free_device_matrix(Rans32DeviceMatrix* mat) {
     if (mat == nullptr) {
         return RANS_ERR_NULL_PTR;
     }
     int status = RANS_OK;
-    free_dev_ptr(reinterpret_cast<void**>(&mat->d_q_lut), &status);
-    free_dev_ptr(reinterpret_cast<void**>(&mat->d_s_lut), &status);
-    free_dev_ptr(reinterpret_cast<void**>(&mat->d_tiles), &status);
-    free_dev_ptr(reinterpret_cast<void**>(&mat->d_q_words), &status);
-    free_dev_ptr(reinterpret_cast<void**>(&mat->d_s_words), &status);
+    free_dev_ptr(mat->d_q_lut, &status);
+    free_dev_ptr(mat->d_s_lut, &status);
+    free_dev_ptr(mat->d_tiles, &status);
+    free_dev_ptr(mat->d_q_words, &status);
+    free_dev_ptr(mat->d_s_words, &status);
     *mat = Rans32DeviceMatrix{};
     return status;
 }
@@ -697,6 +703,7 @@ extern "C" int rans32_launch_decode_checked(
     if (grid_x == 0u || grid_x > 0x7FFFFFFFu) {
         return RANS_ERR_GRID_DIM;
     }
+#ifndef RANS32_HOST_STUB_TEST
     rans32_decode_mxint8_kernel<<<dim3(grid_x, 1u, 1u), dim3(BLOCK_THREADS, 1u, 1u), 0, stream>>>(
         mat->d_q_lut,
         mat->d_s_lut,
@@ -710,6 +717,7 @@ extern "C" int rans32_launch_decode_checked(
         mat->cols,
         mat->q_words_len,
         mat->s_words_len);
+#endif
     if (cudaGetLastError() != cudaSuccess) {
         return RANS_ERR_CUDA_LAUNCH;
     }
@@ -757,6 +765,7 @@ extern "C" int rans32_launch_gemv_checked(
     if (grid_x == 0u || grid_x > 0x7FFFFFFFu) {
         return RANS_ERR_GRID_DIM;
     }
+#ifndef RANS32_HOST_STUB_TEST
     const dim3 grid(grid_x, 1u, 1u);
     const dim3 block(BLOCK_THREADS, 1u, 1u);
     if (m_rows == 1u) {
@@ -802,6 +811,7 @@ extern "C" int rans32_launch_gemv_checked(
             mat->q_words_len,
             mat->s_words_len);
     }
+#endif
     if (cudaGetLastError() != cudaSuccess) {
         return RANS_ERR_CUDA_LAUNCH;
     }
