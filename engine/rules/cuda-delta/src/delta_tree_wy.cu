@@ -535,8 +535,9 @@ TESSERA_FN bool twy_scan_vd(Smem& sm, float c_cum[TWY_CHUNK][TWY_DK], const void
     for (u32 r = 0u; r < cnt; r++) {
         u64 rh = u64(twy_row(sm, r)) * u64(heads) + u64(h);
         float rg = twy_load_io(decay, rh * u64(TWY_DK) + u64(tid), g_fmt);
-        if (!(rg <= 0.0f)) bad = true;
-        acc += fmaxf(fminf(rg, 0.0f), -88.0f); c_cum[r][tid] = acc;
+        if (!(rg >= -80.0f && rg <= 0.0f)) bad = true;
+        else acc += rg;
+        c_cum[r][tid] = acc;
         if (tid == 0u) { float bv = twy_load_io(rate, rh, r_fmt); if (!(fabsf(bv) <= 16.0f)) bad = true; twy_aux(sm, 1u, r) = bv; twy_aux(sm, 2u, r) = 1.0f; }
     }
     return bad;

@@ -1,9 +1,11 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
 
-use tessera_cuda_delta::tree_wy_vd::{TREE_ROOT, verify_vd_tree};
+use tessera_cuda_delta::tree_wy_vd::{
+    TREE_ROOT, VD_BF16_ABS_TOL, VD_BF16_COS_MIN, verify_vd_bf16, verify_vd_special, verify_vd_tree,
+};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
-use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph};
+use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, NodeId, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
@@ -100,8 +102,20 @@ fn twy_cuda_parity() {
     let mut gvd = dg(2, [4, 2, 128, 128], Bf, Bf);
     gvd.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
     gvd.nodes[3].ty.shape.0.push(HeadDim.into());
+    let mut gvt = gvd.clone();
+    gvt.entries[0].inputs.push(gvd.entries[0].inputs[6].clone());
+    let (mut pn, pid) = (gvd.nodes[6].clone(), NodeId(gvt.nodes.len() as u32));
+    pn.op = Op::Input { entry: 0, port: 7 };
+    gvt.nodes.push(pn);
+    for n in &mut gvt.nodes {
+        if let Op::Delta(ref mut d) = n.op {
+            d.tree = true;
+            n.args.push(pid);
+        }
+    }
     let no_g = |dm| !hit(&dg(2, dm, Bf, Bf), 16, &s1, TWY);
-    assert!(hit(&gvd, 16, &s1, TWY_VD) && no_g([4, 2, 64, 128]) && no_g([4, 2, 128, 20]));
+    assert!(hit(&gvd, 16, &s1, TWY_VD) && !hit(&gvt, 16, &s1, TWY_VD));
+    assert!(no_g([4, 2, 64, 128]) && no_g([4, 2, 128, 20]));
     let pk_vd = lo(&gvd, &[(Rows, 16), (PEEK, 1)], &s1).unwrap();
     assert_eq!(step_entry(&pk_vd.steps[0]), TWY_VD);
     assert_eq!(step_entry(&pk_vd.steps[pk_vd.commit().start]), TWY_VD_CM);
@@ -223,32 +237,76 @@ fn twy_cuda_parity() {
         let mut r = open(p, &set).unwrap();
         rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
     }
+    // Vector-decay WY device parity across cutoff, commit, special decays.
+    let mut gvr = ragged_delta(2, d4, 128);
+    gvr.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
+    gvr.nodes[3].ty.shape.0.push(HeadDim.into());
+    let vdb = |n: usize, off: u32, sd: i64, f: Option<f32>| {
+        let (mut xy, mut r) = (
+            batch(dm, &vec![0; n], &seq(n, off), Bf, sd),
+            Noise(sd as u64 + 77),
+        );
+        let gv: Vec<_> = (0..n * 512)
+            .map(|_| f.unwrap_or(-0.02 - 2.0 * r.draw().abs()))
+            .collect();
+        (xy.0[3], xy.1[3]) = pack(&[n, 4, 128], Bf, &gv);
+        xy
+    };
+    let (mut svd, mut rvd) = (
+        Store::default(),
+        open(lo(&gvd, &[(Rows, 16)], &d_bf).unwrap(), &set).unwrap(),
+    );
+    let vcases = [
+        (3, 0, 601, None, "v3"),
+        (4, 3, 602, None, "v4"),
+        (16, 7, 603, None, "v16"),
+        (3, 23, 604, Some(f32::NEG_INFINITY), "vi3"),
+        (4, 26, 605, Some(f32::NEG_INFINITY), "vi4"),
+        (4, 30, 606, Some(-120.0), "vh4"),
+        (4, 34, 607, Some(0.05), "vp4"),
+    ];
+    for (n, off, sd, f, tag) in vcases {
+        let p = lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap();
+        assert_eq!(step_entry(&p.steps[0]), TWY_VD);
+        rvd.replan(&p).unwrap();
+        rok(rvd.as_mut(), &gvr, &mut svd, &vdb(n, off, sd, f), tag);
+    }
+    let (pkv, bpk) = (
+        lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
+        vdb(8, 40, 608, None),
+    );
+    assert_eq!(step_entry(&pkv.steps[pkv.commit().start]), TWY_VD_CM);
+    rvd.replan(&pkv).unwrap();
+    rvd.feed(&bpk.0.each_ref().map(Tensor::view)).unwrap();
+    rvd.submit(rvd.plan().forward()).unwrap();
+    rvd.bind(COMMIT, 5u32);
+    rvd.submit(pkv.commit()).unwrap();
+    run_kept(&gvr, &[], &mut svd, 0, &take(&bpk.1, &[0, 1, 2, 3, 4])).unwrap();
+    rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
+    rok(rvd.as_mut(), &gvr, &mut svd, &vdb(4, 45, 609, None), "vcm");
 }
 
 #[test]
 fn twy_vd_tree_verify() {
     let r = TREE_ROOT;
-    let chain8: Vec<u32> = (0..8).map(|i| if i == 0 { r } else { i - 1 }).collect();
-    let star12: Vec<u32> = (0..12).map(|i| if i == 0 { r } else { 0 }).collect();
-    let tree16 = vec![r, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
-    let forest24: Vec<u32> = (0..24)
-        .map(|i| if i % 6 == 0 { r } else { (i - 1) as u32 })
+    let c8: Vec<u32> = (0..8).map(|i| if i == 0 { r } else { i - 1 }).collect();
+    let s12: Vec<u32> = (0..12).map(|i| if i == 0 { r } else { 0 }).collect();
+    let t16 = vec![r, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
+    let f24: Vec<u32> = (0..24)
+        .map(|i| if i % 6 == 0 { r } else { i - 1 })
         .collect();
-    let mut tree32 = vec![r];
-    for i in 1u32..32 {
-        tree32.push((i - 1) / 2);
-    }
-    let cases: &[(&[u32], usize, &str)] = &[
-        (&chain8, 7, "chain8"),
-        (&star12, 11, "star12"),
-        (&tree16, 13, "tree16"),
-        (&forest24, 23, "forest24"),
-        (&tree32, 31, "tree32"),
-    ];
-    for &(pa, leaf, tag) in cases {
-        for (decay_lo, seed) in [(-5.0f32, 100u64), (-40.0f32, 200u64)] {
-            let (ma, mr) = verify_vd_tree(pa, leaf, decay_lo, seed + pa.len() as u64);
-            assert!(ma < 1e-5 && mr < 1e-5, "{tag} d={decay_lo}: {ma}/{mr}");
+    let t32: Vec<u32> = (0..32u32)
+        .map(|i| if i == 0 { r } else { (i - 1) / 2 })
+        .collect();
+    let cs: &[(&[u32], usize)] = &[(&c8, 7), (&s12, 11), (&t16, 13), (&f24, 23), (&t32, 31)];
+    for &(pa, leaf) in cs {
+        for (lo, sd) in [(-5.0f32, 100u64), (-40.0, 200)] {
+            let (ma, mn) = verify_vd_tree(pa, leaf, lo, sd + pa.len() as u64);
+            assert!(ma < 1e-5 && mn < 1e-5, "d={lo}: abs={ma} norm={mn}");
         }
     }
+    verify_vd_special();
+    let (bf, fv) = verify_vd_bf16();
+    assert!((bf - 0.3671875).abs() < 1e-7 && (fv - (-1.0f32).exp()).abs() < 1e-7);
+    assert!((bf - fv).abs() > 1e-5 && (bf - fv).abs() < VD_BF16_ABS_TOL && VD_BF16_COS_MIN > 0.99);
 }

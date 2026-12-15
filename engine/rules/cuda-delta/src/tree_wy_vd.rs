@@ -1,7 +1,14 @@
-//! Generalized log-domain vector-decay Tree-WY evaluator and verifier.
+//! CPU reference for vector-decay Tree-WY and BF16 projection model.
+
+use tessera_graph::Bf16;
 
 /// Sentinel parent value for a tree root reading `state0`.
 pub const TREE_ROOT: u32 = u32::MAX;
+
+/// Approximate device tolerance matching `Compute::Bf16` scalar WY.
+pub const VD_BF16_ABS_TOL: f32 = 8e-3;
+/// Approximate device cosine floor matching `Compute::Bf16` scalar WY.
+pub const VD_BF16_COS_MIN: f32 = 0.999;
 
 /// Single-head inputs for arbitrary-tree vector-decay KDA evaluation.
 struct TreeWyInput<'a> {
@@ -23,8 +30,8 @@ struct TreeWyResult {
     pub leaf_state: Vec<f32>,
 }
 
-fn clamp_d(x: f32) -> f32 {
-    x.clamp(-88.0, 0.0)
+fn fast_decay(x: f32) -> bool {
+    (-80.0..=0.0).contains(&x)
 }
 
 /// Exact in-place inversion of unit lower-triangular `(I + L)`.
@@ -45,72 +52,99 @@ fn invert_unit_lower(mat_l: &[Vec<f32>]) -> Vec<Vec<f32>> {
     inv
 }
 
-/// Evaluates arbitrary-tree vector-decay KDA via non-expansive log-domain WY.
+/// Evaluates arbitrary-tree vector-decay KDA on CPU in FP32.
 fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     let (m, dk, dv) = (inp.parents.len(), inp.dk, inp.dv);
     assert!(m > 0 && m <= 32 && leaf < m);
 
-    // Build ancestor bitmasks and per-dim cumulative log-decays C_{t,d}.
+    let slow_d = inp.decay.iter().any(|&x| !fast_decay(x));
     let mut anc = vec![0u32; m];
-    let mut c_cum = vec![vec![0.0f32; dk]; m];
+    let mut par_idx = vec![usize::MAX; m];
+    let mut c_buf = vec![vec![0.0f32; dk]; m];
     for t in 0..m {
         let p = inp.parents[t];
         let d_off = t * dk;
         if p != TREE_ROOT && (p as usize) < t {
             let pu = p as usize;
+            par_idx[t] = pu;
             anc[t] = anc[pu] | (1u32 << t);
-            let (prev, rest) = c_cum.split_at_mut(t);
+        } else {
+            anc[t] = 1u32 << t;
+        }
+        if slow_d {
+            for (dst, &raw) in c_buf[t].iter_mut().zip(&inp.decay[d_off..d_off + dk]) {
+                *dst = raw.exp();
+            }
+        } else if par_idx[t] != usize::MAX {
+            let pu = par_idx[t];
+            let (prev, rest) = c_buf.split_at_mut(t);
             for ((dst, &par), &raw) in rest[0]
                 .iter_mut()
                 .zip(&prev[pu])
                 .zip(&inp.decay[d_off..d_off + dk])
             {
-                *dst = par + clamp_d(raw);
+                *dst = par + raw;
             }
         } else {
-            anc[t] = 1u32 << t;
-            for (dst, &raw) in c_cum[t].iter_mut().zip(&inp.decay[d_off..d_off + dk]) {
-                *dst = clamp_d(raw);
-            }
+            c_buf[t].copy_from_slice(&inp.decay[d_off..d_off + dk]);
         }
     }
+
+    let root_g = |t: usize, d: usize| -> f32 {
+        if !slow_d {
+            return c_buf[t][d].exp();
+        }
+        let (mut p, mut cur) = (1.0f32, t);
+        while cur != usize::MAX {
+            p *= c_buf[cur][d];
+            cur = par_idx[cur];
+        }
+        p
+    };
+    let pair_g = |t: usize, j: usize, d: usize| -> f32 {
+        if !slow_d {
+            let diff = c_buf[t][d] - c_buf[j][d];
+            debug_assert!(diff <= 0.0);
+            return diff.exp();
+        }
+        let (mut p, mut cur) = (1.0f32, t);
+        while cur != j && cur != usize::MAX {
+            p *= c_buf[cur][d];
+            cur = par_idx[cur];
+        }
+        p
+    };
 
     // Single read-only projection [H_k, H_q] = [K_tilde, Q_tilde] * S_0.
     let mut rhs = vec![vec![0.0f32; dv]; m];
     let mut h_q = vec![vec![0.0f32; dv]; m];
     for t in 0..m {
-        let qk_off = t * dk;
-        let v_off = t * dv;
-        let beta = inp.rate[t];
+        let (qk_off, v_off, beta) = (t * dk, t * dv, inp.rate[t]);
         for j in 0..dv {
             let (mut hk, mut hqv) = (0.0f32, 0.0f32);
-            for (d, &ct) in c_cum[t].iter().enumerate() {
-                let eg = ct.exp();
-                let sv = inp.state0[d * dv + j];
-                hk = (eg * inp.k[qk_off + d]).mul_add(sv, hk);
-                hqv = (eg * inp.q[qk_off + d]).mul_add(sv, hqv);
+            for d in 0..dk {
+                let esv = root_g(t, d) * inp.state0[d * dv + j];
+                hk = inp.k[qk_off + d].mul_add(esv, hk);
+                hqv = inp.q[qk_off + d].mul_add(esv, hqv);
             }
             rhs[t][j] = beta * (inp.v[v_off + j] - hk);
             h_q[t][j] = hqv;
         }
     }
 
-    // Non-expansive log-domain pair inner products (C_t - C_j <= 0).
+    // Causal pair inner products along ancestor paths.
     let mut mat_l = vec![vec![0.0f32; m]; m];
     let mut mat_cq = vec![vec![0.0f32; m]; m];
     for t in 0..m {
-        let qk_t = t * dk;
-        let beta = inp.rate[t];
+        let (qk_t, beta) = (t * dk, inp.rate[t]);
         for j in 0..=t {
             if ((anc[t] >> j) & 1) == 0 {
                 continue;
             }
             let k_j = j * dk;
             let (mut sk, mut sq) = (0.0f32, 0.0f32);
-            for (d, (&ct, &cj)) in c_cum[t].iter().zip(&c_cum[j]).enumerate() {
-                let diff = ct - cj;
-                debug_assert!(diff <= 0.0);
-                let w = diff.exp() * inp.k[k_j + d];
+            for d in 0..dk {
+                let w = pair_g(t, j, d) * inp.k[k_j + d];
                 if j < t {
                     sk = inp.k[qk_t + d].mul_add(w, sk);
                 }
@@ -153,8 +187,8 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
 
     // Reconstruct committed state at `leaf` via rank-|anc(leaf)| update.
     let mut leaf_state = vec![0.0f32; dk * dv];
-    for (d, &cl) in c_cum[leaf].iter().enumerate() {
-        let sc = cl.exp();
+    for d in 0..dk {
+        let sc = root_g(leaf, d);
         let row = d * dv;
         for (dst, &s0) in leaf_state[row..row + dv]
             .iter_mut()
@@ -162,11 +196,11 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
         {
             *dst = s0 * sc;
         }
-        for (j, (cj_row, uj_row)) in c_cum.iter().zip(&u_mat).enumerate().take(leaf + 1) {
+        for (j, uj_row) in u_mat.iter().enumerate().take(leaf + 1) {
             if ((anc[leaf] >> j) & 1) == 0 {
                 continue;
             }
-            let kw = (cl - cj_row[d]).exp() * inp.k[j * dk + d];
+            let kw = pair_g(leaf, j, d) * inp.k[j * dk + d];
             for (dst, &uv) in leaf_state[row..row + dv].iter_mut().zip(uj_row) {
                 *dst = kw.mul_add(uv, *dst);
             }
@@ -190,7 +224,7 @@ fn serial_tree_kda(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
         let (qk_off, v_off, beta) = (t * dk, t * dv, inp.rate[t]);
         let mut pred = vec![0.0f32; dv];
         for d in 0..dk {
-            let g = clamp_d(inp.decay[qk_off + d]).exp();
+            let g = inp.decay[qk_off + d].exp();
             let kv = inp.k[qk_off + d];
             let row = d * dv;
             for (pv, cell) in pred.iter_mut().zip(&mut s[row..row + dv]) {
@@ -226,17 +260,18 @@ fn det_vec(n: usize, mut s: u64, lo: f32, hi: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Returns `(max_abs_err, max_norm_err)` where `norm = |a-b|/max(1,|b|)`.
 fn max_err(a: &[f32], b: &[f32]) -> (f32, f32) {
     a.iter()
         .zip(b)
-        .fold((0.0f32, 0.0f32), |(ma, mr), (&x, &y)| {
+        .fold((0.0f32, 0.0f32), |(ma, mn), (&x, &y)| {
             assert!(x.is_finite() && y.is_finite(), "non-finite value");
             let d = (x - y).abs();
-            (ma.max(d), mr.max(d / y.abs().max(1.0)))
+            (ma.max(d), mn.max(d / y.abs().max(1.0)))
         })
 }
 
-/// Verifies vector-decay Tree-WY vs serial KDA across one tree.
+/// CPU FP32 Tree-WY check (not BF16 device parity).
 pub fn verify_vd_tree(parents: &[u32], leaf: usize, decay_lo: f32, seed: u64) -> (f32, f32) {
     let (m, dk, dv) = (parents.len(), 128usize, 32usize);
     let q = det_vec(m * dk, seed + 1, -0.25, 0.25);
@@ -259,7 +294,89 @@ pub fn verify_vd_tree(parents: &[u32], leaf: usize, decay_lo: f32, seed: u64) ->
     };
     let wy = eval_vd_tree(&inp, leaf);
     let rf = serial_tree_kda(&inp, leaf);
-    let (oa, or) = max_err(&wy.out, &rf.out);
-    let (sa, sr) = max_err(&wy.leaf_state, &rf.leaf_state);
-    (oa.max(sa), or.max(sr))
+    let (oa, on) = max_err(&wy.out, &rf.out);
+    let (sa, sn) = max_err(&wy.leaf_state, &rf.leaf_state);
+    (oa.max(sa), on.max(sn))
+}
+
+/// Verifies `-inf`, `NaN`, `-120`, and `+0.5` decays on CPU evaluators.
+pub fn verify_vd_special() {
+    let (m, dk, dv) = (4usize, 16usize, 8usize);
+    let parents = [TREE_ROOT, 0, 1, 2];
+    let q = det_vec(m * dk, 901, -0.3, 0.3);
+    let kz = vec![0.0f32; m * dk];
+    let vz = vec![0.0f32; m * dv];
+    let rate = vec![0.5f32; m];
+    let state0 = vec![1.5f32; dk * dv];
+    for val in [f32::NEG_INFINITY, -120.0, 0.0, 0.5] {
+        let decay = vec![val; m * dk];
+        let inp = TreeWyInput {
+            q: &q,
+            k: &kz,
+            v: &vz,
+            decay: &decay,
+            rate: &rate,
+            parents: &parents,
+            state0: &state0,
+            scale: 1.0,
+            dk,
+            dv,
+        };
+        let (wy, rf) = (eval_vd_tree(&inp, 3), serial_tree_kda(&inp, 3));
+        assert!(
+            max_err(&wy.out, &rf.out).0 < 1e-5 && max_err(&wy.leaf_state, &rf.leaf_state).0 < 1e-5
+        );
+        if val.is_infinite() {
+            assert!(wy.out.iter().all(|&x| x == 0.0) && wy.leaf_state.iter().all(|&x| x == 0.0));
+        }
+    }
+    let decay = vec![f32::NAN; m * dk];
+    let inp = TreeWyInput {
+        q: &q,
+        k: &kz,
+        v: &vz,
+        decay: &decay,
+        rate: &rate,
+        parents: &parents,
+        state0: &state0,
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let (wy, rf) = (eval_vd_tree(&inp, 3), serial_tree_kda(&inp, 3));
+    assert!(wy.out.iter().all(|x| x.is_nan()) && rf.out.iter().all(|x| x.is_nan()));
+    assert!(wy.leaf_state.iter().all(|x| x.is_nan()) && rf.leaf_state.iter().all(|x| x.is_nan()));
+}
+
+/// Models `delta_tree_wy.cu` BF16-rounded query projection on basis input.
+pub fn verify_vd_bf16() -> (f32, f32) {
+    let (m, dk, dv) = (4usize, 128usize, 16usize);
+    let mut q = vec![0.0f32; m * dk];
+    q[0] = 1.0;
+    let mut state0 = vec![0.0f32; dk * dv];
+    state0[0] = 1.0;
+    let (k, v, decay, rate) = (
+        vec![0.0f32; m * dk],
+        vec![0.0f32; m * dv],
+        vec![-1.0f32; m * dk],
+        vec![0.5f32; m],
+    );
+    let parents = [TREE_ROOT, 0, 1, 2];
+    let inp = TreeWyInput {
+        q: &q,
+        k: &k,
+        v: &v,
+        decay: &decay,
+        rate: &rate,
+        parents: &parents,
+        state0: &state0,
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let rf = serial_tree_kda(&inp, 3);
+    // Device rounds `bf16(q) * exp(c_cum)` to BF16 before `Q_tilde * S_0`.
+    let q_bf = f32::from(Bf16::from(f32::from(Bf16::from(q[0])) * (-1.0f32).exp()));
+    let dev_model_out = q_bf * state0[0];
+    (dev_model_out, rf.out[0])
 }

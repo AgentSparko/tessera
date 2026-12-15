@@ -1,4 +1,4 @@
-//! WY GDN rule: BF16 QK MMA, F32 state.
+//! Linear/chunked WY GDN rule: BF16 QK MMA, F32 state.
 
 use crate::kit::{
     Backend, cuda_rule, delta_args, kernel_file, needs, plan_target, ssm_io_load, ssm_to_delta,
@@ -214,6 +214,7 @@ fn twy_commit(k: &CudaDeltaTreeWy) -> Option<KernelRef> {
     k.keeping.twin(|keeping| CudaDeltaTreeWy { keeping, ..*k })
 }
 
+// Linear/chunked per-slot sites only, no parents, Compute::Bf16.
 fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
