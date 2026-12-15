@@ -26,11 +26,15 @@ import argparse
 import json
 import math
 from dataclasses import dataclass, asdict
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import torch
 
 GateKind = Literal["f", "g"]
+PrecomputedSvd = Union[
+    Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float],
+]
 
 # Ling-3.2-Flash released geometry (`engine/models/moe/src/bailing.rs`).
 LING32_HIDDEN = 4096
@@ -224,25 +228,56 @@ def _scaled_fro_ratio(
         return 0.0
     if not math.isfinite(den_scale) or not math.isfinite(den_unit):
         return 0.0
-    m_n, e_n = math.frexp(num_scale)
-    m_d, e_d = math.frexp(den_scale)
-    m_u, e_u = math.frexp(num_unit / den_unit)
+    m_ns, e_ns = math.frexp(num_scale)
+    m_nu, e_nu = math.frexp(num_unit)
+    m_ds, e_ds = math.frexp(den_scale)
+    m_du, e_du = math.frexp(den_unit)
     try:
-        return math.ldexp((m_n / m_d) * m_u, (e_n - e_d) + e_u)
+        return math.ldexp((m_ns * m_nu) / (m_ds * m_du), (e_ns + e_nu) - (e_ds + e_du))
     except OverflowError:
         return float("inf")
 
 
-def _scaled_norm_key(t: torch.Tensor) -> Tuple[int, int]:
-    """Exact power-of-two rescaling-invariant `(exp, mantissa)` key for `||t||_2`."""
-    scale, unit = _scaled_norm_parts(t)
-    if scale == 0.0 or unit == 0.0:
-        return (-10**9, 0)
-    m_s, e_s = math.frexp(scale)
-    m_u, e_u = math.frexp(unit)
-    prod = int(math.ldexp(m_s, 53)) * int(math.ldexp(m_u, 53))
-    bits = prod.bit_length()
-    return (e_s + e_u + bits, prod << (106 - bits))
+class _ExactEnergy:
+    """Exact dyadic rational `mantissa * 2**shift` for sum-of-squares ordering."""
+
+    __slots__ = ("mantissa", "shift")
+
+    def __init__(self, mantissa: int, shift: int) -> None:
+        self.mantissa = mantissa
+        self.shift = shift
+
+    def __gt__(self, other: "_ExactEnergy") -> bool:
+        if self.mantissa == 0:
+            return False
+        if other.mantissa == 0:
+            return True
+        msb_self = self.shift + self.mantissa.bit_length()
+        msb_other = other.shift + other.mantissa.bit_length()
+        if msb_self != msb_other:
+            return msb_self > msb_other
+        if self.shift >= other.shift:
+            return (self.mantissa << (self.shift - other.shift)) > other.mantissa
+        return self.mantissa > (other.mantissa << (other.shift - self.shift))
+
+
+def _exact_slice_energy(t: torch.Tensor) -> _ExactEnergy:
+    """Exact mathematical sum of squares `sum(t_i^2)` over finite float64 entries."""
+    terms: List[Tuple[int, int]] = []
+    for raw in t.reshape(-1).tolist():
+        v = abs(float(raw))
+        if v == 0.0:
+            continue
+        m, e = math.frexp(v)
+        im = int(math.ldexp(m, 53))
+        terms.append((im * im, 2 * (e - 53)))
+    if not terms:
+        return _ExactEnergy(0, 0)
+    min_shift = min(sh for _, sh in terms)
+    total = 0
+    for sq, sh in terms:
+        total += sq << (sh - min_shift)
+    return _ExactEnergy(total, min_shift)
 
 
 def _exact_svd_scaled(
@@ -315,7 +350,7 @@ def asvd_factorize(
     l_chol: Optional[torch.Tensor],
     d_diag: Optional[torch.Tensor],
     rank: int,
-    precomputed_svd: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    precomputed_svd: Optional[PrecomputedSvd] = None,
 ) -> AsvdFactors:
     """Closed-form Eckart-Young rank-r factorization of M = D W L.
 
@@ -324,7 +359,7 @@ def asvd_factorize(
         l_chol: Lower-triangular nonsingular Cholesky factor L of C_x ([K, K]), or None for I.
         d_diag: Strictly positive finite diagonal Jacobian weights D ([N]), or None for 1.
         rank: Target bottleneck rank r <= min(N, K).
-        precomputed_svd: Optional (U, S, V) of M = D W L to sweep multiple ranks fast.
+        precomputed_svd: Optional `(U, S, V)` or scaled `(U, S_sc, V, scale)` of `M = D W L`.
 
     Returns:
         AsvdFactors with balanced factors A in [N, r], B in [r, K] so W_hat = A @ B.
@@ -365,18 +400,52 @@ def asvd_factorize(
         mw = w64 if l64 is None else (w64 @ l64)
         m = mw * d64.unsqueeze(1)
         u, s_sc, v, svd_scale = _exact_svd_scaled(m, rank=rank)
-    else:
-        u, s_raw, v = precomputed_svd
+        sqrt_s = torch.sqrt(s_sc[:rank].clamp_min(0.0)) * math.sqrt(svd_scale)
+        den_scale, den_unit = svd_scale, _scaled_fro_norm(s_sc)
+        tail_sc = _scaled_fro_norm(s_sc[rank:]) if rank < s_sc.numel() else 0.0
+        theoretical_tail_err = (
+            0.0
+            if (svd_scale == 0.0 or tail_sc == 0.0)
+            else _scaled_fro_ratio(svd_scale, tail_sc, 1.0, 1.0)
+        )
+        singular_values = (s_sc * svd_scale).to(dtype=torch.float64)
+    elif len(precomputed_svd) == 3:
+        u_in, s_raw, v_in = precomputed_svd
+        u = u_in.to(dtype=torch.float64)
+        v = v_in.to(dtype=torch.float64)
         s_raw64 = s_raw.to(dtype=torch.float64)
         if not torch.isfinite(s_raw64).all():
             raise ValueError("precomputed singular values contain non-finite entries")
-        svd_scale = float(s_raw64.abs().max().item()) if s_raw64.numel() > 0 else 0.0
-        s_sc = (s_raw64 / svd_scale) if svd_scale > 0.0 else s_raw64
+        sqrt_s = torch.sqrt(s_raw64[:rank].clamp_min(0.0))
+        den_scale, den_unit = _scaled_norm_parts(s_raw64)
+        theoretical_tail_err = (
+            _scaled_fro_norm(s_raw64[rank:]) if rank < s_raw64.numel() else 0.0
+        )
+        singular_values = s_raw64
+    elif len(precomputed_svd) == 4:
+        u_in, s_sc_in, v_in, svd_scale_raw = precomputed_svd
+        u = u_in.to(dtype=torch.float64)
+        v = v_in.to(dtype=torch.float64)
+        svd_scale = float(svd_scale_raw)
+        if not math.isfinite(svd_scale) or svd_scale < 0.0:
+            raise ValueError("precomputed SVD scale must be finite and non-negative")
+        s_sc = s_sc_in.to(dtype=torch.float64)
+        if not torch.isfinite(s_sc).all():
+            raise ValueError("precomputed singular values contain non-finite entries")
+        sqrt_s = torch.sqrt(s_sc[:rank].clamp_min(0.0)) * math.sqrt(svd_scale)
+        den_scale, den_unit = svd_scale, _scaled_fro_norm(s_sc)
+        tail_sc = _scaled_fro_norm(s_sc[rank:]) if rank < s_sc.numel() else 0.0
+        theoretical_tail_err = (
+            0.0
+            if (svd_scale == 0.0 or tail_sc == 0.0)
+            else _scaled_fro_ratio(svd_scale, tail_sc, 1.0, 1.0)
+        )
+        singular_values = (s_sc * svd_scale).to(dtype=torch.float64)
+    else:
+        raise ValueError("precomputed_svd must be (U, S, V) or scaled (U, S_sc, V, scale)")
 
     u_r = u[:, :rank]
-    s_r_sc = s_sc[:rank]
     v_r = v[:, :rank]
-    sqrt_s = torch.sqrt(s_r_sc.clamp_min(0.0)) * math.sqrt(svd_scale)
 
     # A_r = D^{-1} U_r S_r^{1/2}
     a_r = (u_r * sqrt_s.unsqueeze(0)) / d64.unsqueeze(1)
@@ -393,12 +462,6 @@ def asvd_factorize(
     a_out = a_r.to(dtype=w.dtype)
     b_out = b_r.to(dtype=w.dtype)
 
-    # Exact float64 theoretical tail lower bound from Eckart-Young-Mirsky.
-    s_sc_norm = _scaled_fro_norm(s_sc)
-    den_scale, den_unit = svd_scale, s_sc_norm
-    tail_sc = _scaled_fro_norm(s_sc[rank:]) if rank < s_sc.numel() else 0.0
-    theoretical_tail_err = 0.0 if (svd_scale == 0.0 or tail_sc == 0.0) else (svd_scale * tail_sc)
-
     # Measure ||D (W - A_out B_out) L||_F directly on the returned factors.
     w_hat = a_out.to(dtype=torch.float64) @ b_out.to(dtype=torch.float64)
     diff = w64 - w_hat
@@ -410,7 +473,7 @@ def asvd_factorize(
     return AsvdFactors(
         a=a_out,
         b=b_out,
-        singular_values=(s_sc * svd_scale).to(dtype=torch.float64),
+        singular_values=singular_values,
         weighted_fro_err=weighted_fro_err,
         theoretical_tail_err=theoretical_tail_err,
         weighted_fro_rel=weighted_fro_rel,
@@ -458,17 +521,21 @@ def waterfill_ranks(
     ranks = [min_rank for _ in range(n_layers)]
     used = min_rank * n_layers
 
-    # Compare exact (exp, mantissa) norm keys without log so adjacent-ULP gains
-    # remain strictly invariant under any power-of-two rescaling.
+    # Compare exact dyadic sum-of-squares energies so multi-entry near ties
+    # and arbitrary power-of-two rescalings are ordered with zero rounding loss.
     s64_list = [s.to(dtype=torch.float64) for s in spectra]
+    next_gain: List[Optional[_ExactEnergy]] = [
+        _exact_slice_energy(s64[min_rank : min_rank + step])
+        if (min_rank + step <= max_rank and min_rank + step <= int(s64.numel()))
+        else None
+        for s64 in s64_list
+    ]
     while used + step <= budget:
         best_l = -1
-        best_key: Optional[Tuple[int, int]] = None
-        for l_idx, s64 in enumerate(s64_list):
-            r = ranks[l_idx]
-            if r + step > max_rank or r + step > int(s64.numel()):
+        best_key: Optional[_ExactEnergy] = None
+        for l_idx, key in enumerate(next_gain):
+            if key is None:
                 continue
-            key = _scaled_norm_key(s64[r : r + step])
             if best_key is None or key > best_key:
                 best_key = key
                 best_l = l_idx
@@ -476,6 +543,13 @@ def waterfill_ranks(
             break
         ranks[best_l] += step
         used += step
+        r = ranks[best_l]
+        s64 = s64_list[best_l]
+        next_gain[best_l] = (
+            _exact_slice_energy(s64[r : r + step])
+            if (r + step <= max_rank and r + step <= int(s64.numel()))
+            else None
+        )
     return ranks
 
 
@@ -696,7 +770,7 @@ def benchmark_synthetic_ling32(
             m_mat = w64 if l_use is None else (w64 @ l_use)
             if d_use is not None:
                 m_mat = m_mat * d_use.unsqueeze(1)
-            svd_cache = exact_svd_tall(m_mat, rank=max(ranks))
+            svd_cache = _exact_svd_scaled(m_mat, rank=max(ranks))
 
             for r in ranks:
                 fac = asvd_factorize(
