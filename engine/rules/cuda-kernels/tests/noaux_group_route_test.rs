@@ -15,8 +15,7 @@ fn noaux(e: u64, g: u64, kg: u64, k: u64, sig: bool, bias: bool, exp: bool) -> G
     let (m, ty) = (Model::new(ds), TensorType::new([D::Rows, D::Experts], DType::F32));
     let [x] = m.entry(EntryKind::Step, [Port { role: Role::Tokens, ty }]);
     let sc = if sig { x.act(Act::Sigmoid) } else { x };
-    let v = Vector::declare(&m, &mut vec![PathSeg::Field("b".into())], &[D::Experts.into()]);
-    let bv = if bias { sc.add_vector(&v) } else { sc.clone() };
+    let bv = if bias { sc.add_vector(&Vector::declare(&m, &mut vec![PathSeg::Field("b".into())], &[D::Experts.into()])) } else { sc.clone() };
     let grp = bv.reshape(vec![D::Rows.into(), g0.into(), g1.into()]);
     let scg = grp.take(&grp.top_k(2u64)).mean(2).scale(2.0);
     let kept = scg.take(&scg.top_k(g2)).scale(-1.0);
@@ -76,17 +75,20 @@ fn noaux_route_exact() {
                 for rows in [1, 3, 8, 16, 40] { let st = &lower(&gr, 0, &[(D::Rows, rows)], &dev).unwrap().steps; assert!(st.len() == 1 && st[0].kernel.name() == "cuda_noaux_group_route"); } } } }
     assert_eq!(lower(&noaux(512, 8, 4, 8, true, true, true), 0, &[(D::Rows, 3)], &base).unwrap().steps.len(), 2);
     let (w, mut rng) = (512, Noise(20261214)); let bias: Vec<f32> = (0..w).map(|_| (rng.draw() - 0.5) * 0.4).collect();
-    let (x, gr) = (crafted_rows(w, 8, 4, &mut rng), noaux(512, 8, 4, 8, true, true, false)); let xt = Tensor::f32(vec![8, w], x.clone());
-    for b in [bias, vec![0.0; w]] {
-        let want = run(&gr, &[Tensor::f32(vec![w], b.clone())], 0, from_ref(&xt)).unwrap();
-        let (gi, gg) = ref_noaux(&x, Some(&b), [w, 8, 4, 8], true, false); assert_eq!(gi, want[0].indices().unwrap());
+    let (x, zb) = (crafted_rows(w, 8, 4, &mut rng), vec![0.0f32; w]); let xt = Tensor::f32(vec![8, w], x.clone());
+    for (sig, b) in [(true, Some(&bias[..])), (true, Some(&zb[..])), (true, None), (false, None)] {
+        let gr = noaux(512, 8, 4, 8, sig, b.is_some(), false);
+        let ws: Vec<Tensor> = b.into_iter().map(|v| Tensor::f32(vec![w], v.to_vec())).collect();
+        let want = run(&gr, &ws, 0, from_ref(&xt)).unwrap();
+        let (gi, gg) = ref_noaux(&x, b, [w, 8, 4, 8], sig, false); assert_eq!(gi, want[0].indices().unwrap());
         assert!(gg.iter().zip(want[1].floats().unwrap()).all(|(a, c)| (c.is_nan() && a.is_nan()) || a.to_bits() == c.to_bits())); }
 }
 /// Device-launch parity: F32/BF16, vector/scalar, bias, ties, poisoned.
 #[test]
 #[rustfmt::skip]
+#[allow(clippy::disallowed_methods, reason = "explicit CUDA gate check")]
 fn noaux_route_device_parity() {
-    let Some(settings) = cuda() else { return }; let mut rng = Noise(20261215);
+    let Some(settings) = cuda() else { assert!(!std::env::var("TESSERA_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("cuda")), "CUDA requested via TESSERA_BACKEND=cuda but unavailable (build with --features tessera-run-device/cuda)"); return; }; let mut rng = Noise(20261215);
     for bf16 in [false, true] {
         let (dt, dev) = if bf16 { (DType::Bf16, Device::guess(&settings).pinned(bf16_io(Pins::all(BF16_FORM))).with_compute(Compute::Bf16)) } else { (DType::F32, Device::guess(&settings).with_compute(Compute::Exact)) };
         for (w, g, kg, k, mis) in [(512, 8, 4, 8, false), (512, 8, 4, 8, true), (256, 8, 4, 8, false), (8, 4, 2, 2, false)] {
@@ -94,11 +96,9 @@ fn noaux_route_device_parity() {
             for (sig, ub) in [(true, true), (true, false), (false, true), (false, false)] {
                 let gr = noaux(w as u64, g as u64, kg as u64, k as u64, sig, ub, false);
                 for b in if ub { vec![Some(&bv[..]), Some(&zb[..])] } else { vec![None] } {
-                    let mut plan = lower(&gr, 0, &[(D::Rows, 8)], &dev).unwrap();
-                    assert!(plan.steps.len() == 1 && plan.steps[0].kernel.name() == "cuda_noaux_group_route");
+                    let mut plan = lower(&gr, 0, &[(D::Rows, 8)], &dev).unwrap(); assert!(plan.steps.len() == 1 && plan.steps[0].kernel.name() == "cuda_noaux_group_route");
                     if mis { shift_input(&mut plan, if bf16 { 2 } else { 4 }); }
-                    let ws: Vec<Tensor> = b.into_iter().map(|v| typed(vec![w], dt, v.to_vec())).collect();
-                    let got = exec(plan, &ws, &[typed(vec![8, w], dt, x.clone())], &settings);
+                    let ws: Vec<Tensor> = b.into_iter().map(|v| typed(vec![w], dt, v.to_vec())).collect(); let got = exec(plan, &ws, &[typed(vec![8, w], dt, x.clone())], &settings);
                     let tag = format!("bf16={bf16} w={w} g={g} mis={mis} sig={sig} b={}", b.is_some());
                     let (wi, wg) = if !bf16 { let out = run(&gr, &b.into_iter().map(|v| Tensor::f32(vec![w], v.to_vec())).collect::<Vec<_>>(), 0, &[Tensor::f32(vec![8, w], x.clone())]).unwrap(); (out[0].indices().unwrap(), out[1].floats().unwrap().to_vec()) } else { ref_noaux(&x, b, [w, g, kg, k], sig, true) };
                     assert_eq!(got[0].indices().unwrap(), wi, "{tag} ids"); assert_close(&to_f32(&got[1]), &wg, if bf16 { 2e-2 } else if sig { 1e-5 } else { 1e-6 }, &tag); } } } }

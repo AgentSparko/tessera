@@ -180,6 +180,7 @@ fn module_takes_shards() {
         (256, 2usize, MoeShard::Ep),
         (512, 2, MoeShard::Tp),
         (512, 4, MoeShard::Grid(2)),
+        (512, 4, MoeShard::GridBal(2, 4)),
     ] {
         let mut c = small();
         c.stack.heads = ranks as u64;
