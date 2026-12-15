@@ -7,11 +7,15 @@ use crate::hub::{
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::BuildHasher;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tessera_checkpoint::exlr8::Manifest;
 use tessera_engine::ModelLoader;
@@ -23,6 +27,12 @@ const WIDTH: u32 = 3;
 
 /// Seconds each long poll waits.
 const WAIT: u64 = 60;
+
+/// Seconds a placed request lives without renewal.
+const TTL: u64 = 300;
+
+/// Interval between lease renewals.
+const RENEW: Duration = Duration::from_secs(60);
 
 /// How long the saved state may lag a ready answer.
 const LAG: Duration = Duration::from_secs(5);
@@ -40,6 +50,7 @@ const FIRST: [&str; 2] = ["*.json", "manifests/*.json"];
 mod owner;
 
 /// The local request API.
+#[derive(Clone)]
 pub(crate) struct Client {
     addr: String,
     token: Option<String>,
@@ -141,11 +152,24 @@ impl Client {
         }
     }
 
-    /// `PUT /requests/{name}`.
+    /// `PUT /requests/{name}?ttl=`.
     pub(crate) fn put(&self, name: &str, ask: &Ask) -> Result<Status, Error> {
         let body = serde_json::to_vec(ask).map_err(|e| self.fail(e))?;
-        let (code, body) = self.call("PUT", &format!("/requests/{name}"), Some(&body), 0)?;
+        let path = format!("/requests/{name}?ttl={TTL}s");
+        let (code, body) = self.call("PUT", &path, Some(&body), 0)?;
         self.status(code, &body, &[200])
+    }
+
+    /// `DELETE /requests/{name}`.
+    pub(crate) fn delete(&self, name: &str) -> Result<(), Error> {
+        let (code, body) = self.call("DELETE", &format!("/requests/{name}"), None, 0)?;
+        match code {
+            200 | 204 | 404 => Ok(()),
+            _ => Err(self.fail(format!(
+                "DELETE /requests/{name}: HTTP {code}: {}",
+                text(&body)
+            ))),
+        }
     }
 
     /// `GET /requests/{name}?wait=`, until ready, invalid or the wait ends.
@@ -210,7 +234,7 @@ pub(crate) struct Origin {
 }
 
 /// A request body.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Ask {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,14 +246,14 @@ pub(crate) struct Ask {
 }
 
 /// Byte ranges of one file.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Ranges {
     pub path: String,
     pub ranges: Vec<Span>,
 }
 
 /// One byte range.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Span {
     pub offset: u64,
     pub length: u64,
@@ -513,6 +537,116 @@ struct Job<'a> {
     revision: Option<String>,
     include: BTreeSet<String>,
     ranges: BTreeMap<String, Vec<(u64, u64)>>,
+    placed: bool,
+    kept: bool,
+}
+
+impl Drop for Job<'_> {
+    fn drop(&mut self) {
+        if self.placed && !self.kept {
+            let _ = self.client.delete(&self.name);
+        }
+    }
+}
+
+struct Lease {
+    client: Client,
+    name: String,
+    ask: Ask,
+}
+
+struct Leases {
+    active: Mutex<BTreeMap<(String, String), Lease>>,
+    wake: Condvar,
+    io: Mutex<()>,
+    started: AtomicBool,
+}
+
+static LEASES: OnceLock<Leases> = OnceLock::new();
+
+fn leases() -> &'static Leases {
+    LEASES.get_or_init(|| Leases {
+        active: Mutex::new(BTreeMap::new()),
+        wake: Condvar::new(),
+        io: Mutex::new(()),
+        started: AtomicBool::new(false),
+    })
+}
+
+fn keep_lease(client: Client, name: String, ask: Ask) {
+    let state = leases();
+    let key = (client.addr.clone(), name.clone());
+    let lease = Lease { client, name, ask };
+    state
+        .active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, lease);
+    if !state.started.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("model-loader-lease".into())
+            .spawn(move || renew_loop(state));
+    }
+}
+
+fn renew_loop(state: &'static Leases) {
+    let mut guard = state.active.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let (next, _) = state
+            .wake
+            .wait_timeout(guard, RENEW)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if guard.is_empty() {
+            continue;
+        }
+        drop(guard);
+        renew_once(state);
+        guard = state.active.lock().unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn renew_once(state: &Leases) {
+    let _io = state.io.lock().unwrap_or_else(|e| e.into_inner());
+    let items: Vec<(Client, String, Ask)> = {
+        let active = state.active.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .values()
+            .map(|l| (l.client.clone(), l.name.clone(), l.ask.clone()))
+            .collect()
+    };
+    for (client, name, ask) in items {
+        let _ = client.put(&name, &ask);
+    }
+}
+
+/// Releases every model-loader request held by this process.
+pub fn release_requests() {
+    let Some(state) = LEASES.get() else {
+        return;
+    };
+    let _io = state.io.lock().unwrap_or_else(|e| e.into_inner());
+    let items: Vec<Lease> = {
+        let mut active = state.active.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *active).into_values().collect()
+    };
+    for lease in items {
+        let _ = lease.client.delete(&lease.name);
+    }
+}
+
+fn process_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        let id = RandomState::new().hash_one(std::process::id()) as u32;
+        format!("{id:08x}")
+    })
+}
+
+fn scoped_name(base: &str) -> String {
+    let tag = process_tag();
+    let head: String = base.chars().take(128 - tag.len() - 1).collect();
+    format!("{head}-{tag}")
 }
 
 impl Job<'_> {
@@ -541,6 +675,7 @@ impl Job<'_> {
     /// Puts the request and waits until it is held.
     fn ask(&mut self, what: &str) -> Result<Status, Error> {
         let mut st = self.client.put(&self.name, &self.body())?;
+        self.placed = true;
         let label = format!("model-loader {}: {what}", self.model);
         let step = self.progress.step(label, Unit::Bytes, Some(st.bytes_total));
         let mut stuck = 0;
@@ -594,11 +729,13 @@ pub(crate) fn snapshot(
     let mut job = Job {
         client,
         progress,
-        name: request_name(&model, width, manifest, file, (files, draft)),
+        name: scoped_name(&request_name(&model, width, manifest, file, (files, draft))),
         model: model.clone(),
         revision: ask_rev,
         include: FIRST.iter().map(|s| s.to_string()).collect(),
         ranges: BTreeMap::new(),
+        placed: false,
+        kept: false,
     };
     let st = job.ask("the file list")?;
     let store = Store::new(&loader.store, &model, &st.revision)?;
@@ -691,6 +828,8 @@ pub(crate) fn snapshot(
         let why = format!("ready, but the store does not hold {}", bad.join(", "));
         return Err(Error::Http(where_(), why));
     }
+    job.kept = true;
+    keep_lease(job.client.clone(), job.name.clone(), job.body());
     Ok(dir)
 }
 

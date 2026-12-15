@@ -1,5 +1,5 @@
 use crate::Files;
-use crate::loader::{File, Held, find_entry, request_name, snapshot, verified};
+use crate::loader::{File, Held, find_entry, release_requests, request_name, snapshot, verified};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -50,10 +50,17 @@ fn store(dir: &Path, files: &[(&str, Vec<u8>)]) {
 }
 
 /// Answers the local API as `state`, recording each request body.
-fn answer(mut s: impl Read + Write, token: Option<&str>, state: &str, asks: &Mutex<Vec<Value>>) {
+fn answer(
+    mut s: impl Read + Write,
+    token: Option<&str>,
+    state: &str,
+    asks: &Mutex<Vec<Value>>,
+    deleted: &Mutex<Vec<String>>,
+) {
     let mut reader = BufReader::new(&mut s);
     let (mut line, mut len, mut auth) = (String::new(), 0, String::new());
     reader.read_line(&mut line).unwrap();
+    let method = line.split(' ').next().unwrap_or_default().to_string();
     let target = line.split(' ').nth(1).unwrap_or_default().to_string();
     loop {
         let mut h = String::new();
@@ -71,12 +78,18 @@ fn answer(mut s: impl Read + Write, token: Option<&str>, state: &str, asks: &Mut
     let mut body = vec![0; len];
     reader.read_exact(&mut body).unwrap();
     let (code, out) = if token.is_some_and(|t| auth != format!("Bearer {t}")) {
-        (401, json!({}))
+        (401, json!({}).to_string())
     } else if target == "/catalog" {
         let entry = json!({"name": "m", "revision": "main",
             "source": {"type": "huggingface", "repo": "Org/M"}});
-        (200, json!({"models": [entry]}))
+        (200, json!({"models": [entry]}).to_string())
+    } else if method == "DELETE" {
+        deleted.lock().unwrap().push(target);
+        (204, String::new())
     } else {
+        if method == "PUT" {
+            assert!(target.ends_with("?ttl=300s"), "missing ttl: {target}");
+        }
         if !body.is_empty() {
             asks.lock()
                 .unwrap()
@@ -84,26 +97,29 @@ fn answer(mut s: impl Read + Write, token: Option<&str>, state: &str, asks: &Mut
         }
         (
             200,
-            json!({"state": state, "revision": "main", "error": "bad"}),
+            json!({"state": state, "revision": "main", "error": "bad"}).to_string(),
         )
     };
-    let out = out.to_string();
     let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n\r\n", out.len());
     s.write_all(head.as_bytes()).unwrap();
     s.write_all(out.as_bytes()).unwrap();
 }
 
+/// Recorded requests or deletions from a mock server.
+type Log<T> = Arc<Mutex<Vec<T>>>;
+
 /// A mock model-loader over `files`, on a socket or TCP.
-fn mock(
+fn mock_full(
     name: &str,
     files: &[(&str, Vec<u8>)],
     tcp: Option<&str>,
     state: &'static str,
-) -> (ModelLoader, Arc<Mutex<Vec<Value>>>) {
+) -> (ModelLoader, Log<Value>, Log<String>) {
     let dir = tessera_testkit::scratch(&format!("{}-loader-{name}", std::process::id()));
     store(&dir, files);
     let asks = Arc::new(Mutex::new(Vec::new()));
-    let (seen, token) = (asks.clone(), tcp.map(String::from));
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let (seen, gone, token) = (asks.clone(), deleted.clone(), tcp.map(String::from));
     let addr = match tcp {
         #[cfg(not(unix))]
         None => unreachable!("unix sockets need a Unix host"),
@@ -115,7 +131,7 @@ fn mock(
             let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             std::thread::spawn(move || {
                 for s in listener.incoming() {
-                    answer(s.unwrap(), None, state, &seen);
+                    answer(s.unwrap(), None, state, &seen, &gone);
                 }
             });
             format!("unix:{}", sock.display())
@@ -125,7 +141,7 @@ fn mock(
             let addr = listener.local_addr().unwrap().to_string();
             std::thread::spawn(move || {
                 for s in listener.incoming() {
-                    answer(s.unwrap(), token.as_deref(), state, &seen);
+                    answer(s.unwrap(), token.as_deref(), state, &seen, &gone);
                 }
             });
             addr
@@ -139,6 +155,16 @@ fn mock(
         owner: None,
         model: None,
     };
+    (loader, asks, deleted)
+}
+
+fn mock(
+    name: &str,
+    files: &[(&str, Vec<u8>)],
+    tcp: Option<&str>,
+    state: &'static str,
+) -> (ModelLoader, Log<Value>) {
+    let (loader, asks, _) = mock_full(name, files, tcp, state);
     (loader, asks)
 }
 
@@ -297,17 +323,46 @@ fn errors_name_cause() {
         let err = snapshot(loader, spec, None, None, None, WHOLE, &p).unwrap_err();
         err.to_string()
     };
-    let (bad, _) = mock("invalid", &files, None, "invalid");
+    let (bad, _, bad_del) = mock_full("invalid", &files, None, "invalid");
     assert!(fail(&bad, COMMIT).contains("is invalid: bad"));
-    let (stuck, _) = mock("stuck", &files, None, "fetching");
-    assert!(fail(&stuck, COMMIT).contains("tessera-m-k3 is stuck after 10 polls: bad"));
-    let (loader, _) = mock("pins", &files, None, "ready");
+    assert!(
+        bad_del
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/requests/tessera-m-k3-"))
+    );
+    let (stuck, _, _) = mock_full("stuck", &files, None, "fetching");
+    let msg = fail(&stuck, COMMIT);
+    assert!(msg.contains("tessera-m-k3-") && msg.contains("is stuck after 10 polls: bad"));
+    let (loader, _, del) = mock_full("pins", &files, None, "ready");
     assert!(fail(&loader, &"f".repeat(40)).contains("the recipe pins"));
+    assert!(
+        del.lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/requests/tessera-m-k3-"))
+    );
     let down = ModelLoader {
         addr: "unix:/tmp/tl-none.sock".into(),
         ..loader
     };
     assert!(fail(&down, COMMIT).contains("is it running"));
+}
+
+#[test]
+fn lease_releases() {
+    let files = [("config.json", b"{}".to_vec())];
+    let (loader, _, deleted) = mock_full("release", &files, Some("secret"), "ready");
+    fetch(&loader, None, None);
+    release_requests();
+    assert!(
+        deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/requests/tessera-m-k3-"))
+    );
 }
 
 #[test]

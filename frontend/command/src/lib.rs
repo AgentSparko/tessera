@@ -168,8 +168,18 @@ fn finish(result: Result<(), Stop>) -> u8 {
     }
 }
 
+/// Releases model-loader requests when the command finishes.
+struct ReleaseGuard;
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        tessera_recipe::release_requests();
+    }
+}
+
 /// Runs the command line with the process arguments.
 pub fn main() -> ExitCode {
+    let _release = ReleaseGuard;
     let given: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "tern")]
     if views(&given)
