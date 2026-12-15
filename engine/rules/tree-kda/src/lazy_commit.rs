@@ -631,7 +631,10 @@ pub fn lazy_kda_step(
                             (*dst, *l1) = (*dst - t, *l1 + t.abs());
                         }
                     }
-                    cancel |= c_sol[r].iter().zip(&c_l1).any(|(&v, &l1)| can(v, l1));
+                    cancel |= c_sol[r]
+                        .iter()
+                        .zip(&c_l1)
+                        .any(|(&v, &l1)| !op_ok(v) || can(v, l1));
                     next_c[v_off..v_off + dv].copy_from_slice(&c_sol[r]);
                     for v_i in 0..dv {
                         let (mut acc, mut l1) = (h_q[r][v_i], h_q[r][v_i].abs());

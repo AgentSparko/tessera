@@ -280,32 +280,36 @@ fn lazy_commit_regressions() {
     (dqz[0], dqz[1], dqz[128], sqz[128], sqz[129]) = (-1.0, -2.0, -1.0, 1.0, -1.0);
     let stz0 = KdaStep::new([&sqz, &ku, &vu, &dqz, &[1.0, 1.0]], t2, d_u, 1.0);
     let (olz0, orz0, slz0, srz0) = peek_flush(&sz0, &stz0, &[0, 1], d_u);
-    assert_eq!(
-        (olz0, orz0, slz0 == srz0),
-        (vec![0.0, 64.0], vec![0.0, 64.0], true)
-    );
+    assert!(olz0 == [0.0, 64.0] && olz0 == orz0 && slz0 == srz0);
     // All-zero-key subnormal state and huge query replay sequential decay.
     let (mut ssub, mut qsub, mut dsub) = (z128.clone(), vec![0.0; 256], vec![0.0; 256]);
     (ssub[0], dsub[0], dsub[128], qsub[128]) = (2.0f32.powi(-126), -16.5, -0.5, 2.0f32.powi(127));
     let st_sub = KdaStep::new([&qsub, &ku, &vu, &dsub, &[1.0, 1.0]], t2, d_u, 16_777_216.0);
     let (ol_s, or_s, sl_s, sr_s) = peek_flush(&ssub, &st_sub, &[0, 1], d_u);
-    assert_eq!(
-        (ol_s, or_s, sl_s == sr_s),
-        (vec![0.0, 4.0], vec![0.0, 4.0], true)
-    );
+    assert!(ol_s == [0.0, 4.0] && ol_s == or_s && sl_s == sr_s);
     // Output-scale overflow replays, while scale 1.0 stays accurate.
     let (mut s_sc, mut q_sc, mut d_sc) = (z128.clone(), vec![0.0; 256], vec![0.0; 256]);
     (s_sc[0], q_sc[128], d_sc[0], d_sc[128]) = (1.0, 64.0, -1.0 / 64.0, -15.0 / 64.0);
     let sc_ov = f32::from_bits(0x7ca4_5af2);
     let st_ov = KdaStep::new([&q_sc, &ku, &vu, &d_sc, &[1.0, 1.0]], t2, d_u, sc_ov);
     let (o_ov, r_ov, s_ov, sr_ov) = peek_flush(&s_sc, &st_ov, &[0, 1], d_u);
-    assert_eq!(
-        (o_ov, r_ov, s_ov == sr_ov),
-        (vec![0.0, f32::MAX], vec![0.0, f32::MAX], true)
-    );
+    assert!(o_ov == [0.0, f32::MAX] && o_ov == r_ov && s_ov == sr_ov);
     let st_n1 = KdaStep::new([&q_sc, &ku, &vu, &d_sc, &[1.0, 1.0]], t2, d_u, 1.0);
     let (o_n1, r_n1, s_n1, sr_n1) = peek_flush(&s_sc, &st_n1, &[0, 1], d_u);
     assert!(o_n1[0] == 0.0 && err_b(&o_n1, &r_n1).1 < 1e-5 && s_n1 == sr_n1);
+    // Multi-row recurrent state overflow replays sequentially to -inf.
+    let (mut q6, mut k6, d6, p6) = (vec![0.0; 768], vec![0.0; 768], vec![0.0; 768], lin(6));
+    (0..6).for_each(|r| k6[r * 128] = 64.0);
+    q6[5 * 128] = 1.0 / 64.0;
+    let t6 = [&[0u32; 6][..], &[1, 2, 3, 4, 5, 6][..], &p6[..]];
+    let st6 = KdaStep::new(
+        [&q6, &k6, &[1e12, 0.0, 0.0, 0.0, 0.0, 0.0], &d6, &[16.0; 6]],
+        t6,
+        d_u,
+        1.0,
+    );
+    let (ol6, or6, sl6, sr6) = peek_flush(&z128, &st6, &[0, 1, 2, 3, 4, 5], d_u);
+    assert!(ol6[..5] == [0.0; 5] && ol6 == or6 && ol6[5] == f32::NEG_INFINITY && sl6 == sr6);
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &[f32::NAN; 16], &[0.5]],
         t1,

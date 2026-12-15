@@ -83,6 +83,10 @@ TESSERA_FN float lkda_ld_state(const float* p) {
 #endif
 }
 
+TESSERA_FN bool lkda_op_ok(float x) {
+    return x == 0.0f || (fabsf(x) >= 1e-18f && fabsf(x) <= 1e12f);
+}
+
 TESSERA_FN bool lkda_can(float v, float l1) {
     return !isfinite(v) || !isfinite(l1) || (l1 > 0.0f && fabsf(v) < 1e-2f * l1);
 }
@@ -310,8 +314,7 @@ TESSERA_FN void lkda_run(
         }
         if (k_part == 0u && col_ok) {
             u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
-            float vv = lkda_ld<HAS_BF16>(v, vo, bf_v);
-            if (vv != 0.0f && !(fabsf(vv) >= 1e-18f && fabsf(vv) <= 1e12f)) bad_d = true;
+            if (!lkda_op_ok(lkda_ld<HAS_BF16>(v, vo, bf_v))) bad_d = true;
         }
     }
     if (tid == 0u) sm.red_k[0][0] = min_b;
@@ -321,8 +324,7 @@ TESSERA_FN void lkda_run(
     if (col_ok) {
 #pragma unroll
         for (u32 u = 0u; u < 16u; u++) {
-            float sv = s_reg[u];
-            if (sv != 0.0f && !(fabsf(sv) >= 1e-18f && fabsf(sv) <= 1e12f)) bad_d = true;
+            if (!lkda_op_ok(s_reg[u])) bad_d = true;
         }
     }
     bool any_k = (__syncthreads_or(has_k ? 1 : 0) != 0);
@@ -434,7 +436,7 @@ TESSERA_FN void lkda_run(
                     val -= t;
                     l1 += fabsf(t);
                 }
-                if (lkda_can(val, l1)) cancel = true;
+                if (!lkda_op_ok(val) || lkda_can(val, l1)) cancel = true;
                 sm.c_sol[r][j_sub] = val;
             }
         }
