@@ -11,6 +11,7 @@ import torch
 from asvd_kda_gates import (
     LING32_HIDDEN,
     LING32_KDA_WIDTH,
+    _exact_svd_scaled,
     asvd_factorize,
     benchmark_synthetic_ling32,
     compute_gate_jacobian_diag,
@@ -176,14 +177,64 @@ class TestLing32Asvd(unittest.TestCase):
         self.assertAlmostEqual(fac_max.weighted_fro_err, 1e308, delta=1e296)
         self.assertAlmostEqual(fac_max.weighted_fro_rel, 0.5, places=12)
 
-        # Astra R4 MINOR counterexample: rank-1 all-1e308 matrix has finite 1e154 factors.
+        # Astra R4 & R5 MINOR: rank-1 all-1e308 direct and scaled-cache sweep paths.
         w_r1 = torch.full((2, 2), 1e308, dtype=torch.float64)
-        fac_r1 = asvd_factorize(w_r1, l_chol=None, d_diag=None, rank=1)
-        self.assertTrue(torch.isfinite(fac_r1.a).all() and torch.isfinite(fac_r1.b).all())
-        self.assertLess(fac_r1.weighted_fro_rel, 1e-12)
-        self.assertEqual(fac_r1.theoretical_tail_err, 0.0)
+        for cache in (None, _exact_svd_scaled(w_r1, rank=1)):
+            fac_r1 = asvd_factorize(w_r1, l_chol=None, d_diag=None, rank=1, precomputed_svd=cache)
+            self.assertTrue(torch.isfinite(fac_r1.a).all() and torch.isfinite(fac_r1.b).all())
+            self.assertLess(fac_r1.weighted_fro_rel, 1e-12)
+            self.assertEqual(fac_r1.theoretical_tail_err, 0.0)
 
-        # Astra R3 & R4 MINOR waterfill rescaling invariance including adjacent-ULP 2^700.
+        # Astra R5 MINOR: wide dynamic-range unscaled precomputed SVD preserves small mode.
+        s_wide = torch.tensor([1e200, 1e-150], dtype=torch.float64)
+        w_wide = torch.diag(s_wide)
+        eye2 = torch.eye(2, dtype=torch.float64)
+        fac_w1 = asvd_factorize(
+            w_wide, l_chol=None, d_diag=None, rank=1, precomputed_svd=(eye2, s_wide, eye2)
+        )
+        self.assertAlmostEqual(fac_w1.theoretical_tail_err, 1e-150, delta=1e-162)
+        self.assertAlmostEqual(fac_w1.weighted_fro_err, 1e-150, delta=1e-162)
+        self.assertTrue(torch.equal(fac_w1.singular_values, s_wide))
+        fac_w2 = asvd_factorize(
+            w_wide, l_chol=None, d_diag=None, rank=2, precomputed_svd=(eye2, s_wide, eye2)
+        )
+        recon_w2 = fac_w2.a @ fac_w2.b
+        self.assertAlmostEqual(float(recon_w2[0, 0]), 1e200, delta=1e188)
+        self.assertAlmostEqual(float(recon_w2[1, 1]), 1e-150, delta=1e-162)
+        self.assertEqual(fac_w2.theoretical_tail_err, 0.0)
+        self.assertTrue(torch.equal(fac_w2.singular_values, s_wide))
+
+        # Astra R3, R4 & R5 MINOR: exact waterfill ordering across scales and near ties.
+        self.assertEqual(
+            waterfill_ranks(
+                [
+                    torch.tensor([1.0, 0.0], dtype=torch.float64),
+                    torch.tensor([1.0, 1e-8], dtype=torch.float64),
+                ],
+                target_avg_rank=1,
+                min_rank=0,
+                max_rank=2,
+                step=2,
+            ),
+            [0, 2],
+        )
+        for exp in (-700, 0, 700):
+            base = math.ldexp(1.0, exp)
+            tiny = math.ldexp(1.0, exp - 100)
+            self.assertEqual(
+                waterfill_ranks(
+                    [
+                        torch.tensor([base, 0.0], dtype=torch.float64),
+                        torch.tensor([base, tiny], dtype=torch.float64),
+                    ],
+                    target_avg_rank=1,
+                    min_rank=0,
+                    max_rank=2,
+                    step=2,
+                ),
+                [0, 2],
+                f"near-tie exp={exp}",
+            )
         for scale in (1e-200, 1.0, 1e200):
             s_a = torch.tensor([1.0, 1.0], dtype=torch.float64) * scale
             s_b = torch.tensor([2.0, 2.0], dtype=torch.float64) * scale
