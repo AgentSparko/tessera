@@ -425,6 +425,7 @@ struct Route {
     ids: NodeId,
     rows0: u64,
     ids_rank: usize,
+    extra: u32,
 }
 
 pub(crate) fn check_routes(g: &Graph) -> Result<(), VerifyError> {
@@ -483,22 +484,26 @@ fn check_route(
     if !ep_routed(n.ty.placement) {
         return Ok(None);
     }
-    if let Op::Select(Select::Balance { experts, tp, .. }) = n.op
+    if let Op::Select(Select::Balance { experts, extra, tp }) = n.op
         && tp > 1
     {
         return Ok(Some(Route {
             ids: NodeId(idx as u32),
             rows0: u64::from(experts),
             ids_rank: n.ty.rank(),
+            extra,
         }));
     }
-    let table_outer = n.op == Op::Select(Select::Gather)
-        && match g.node(n.args[0]).ty.placement {
-            Placement::GroupEp { kind, .. } => kind.is_table(),
-            Placement::Group { outer, .. } => outer.is_table(),
-            _ => false,
-        };
-    if table_outer {
+    let table_extra = if n.op == Op::Select(Select::Gather) {
+        match g.node(n.args[0]).ty.placement {
+            Placement::GroupEp { kind, .. } => kind.table_extra(),
+            Placement::Group { outer, .. } => outer.table_extra(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(extra) = table_extra {
         let rows0 = poly(&g.dims, &g.node(n.args[0]).ty.shape.0[0])?
             .as_const()
             .ok_or_else(|| ErrorKind::Placement.err("outer EP gather needs constant table rows"))?;
@@ -507,6 +512,7 @@ fn check_route(
             ids: n.args[1],
             rows0,
             ids_rank,
+            extra,
         };
         if let Some(prev) = found {
             need(prev == route, ErrorKind::Placement, || {

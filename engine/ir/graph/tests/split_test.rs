@@ -542,7 +542,7 @@ fn overlap_balance_after_route() {
 fn grid_bal_ling_even() {
     use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
     use tessera_graph::{
-        EpPart, MoeShard, Outer, Placement, Select, Shape, View, shard_mode, verify,
+        EpPart, ErrorKind, MoeShard, Outer, Placement, Select, Shape, View, shard_mode, verify,
     };
     let p4 = Parts::even(4);
     assert_eq!(p4.group_overlap(512, 2, 64, 0), Some((0, 320)));
@@ -727,4 +727,43 @@ fn grid_bal_ling_even() {
         })
         .collect();
     assert_eq!(per_rank, vec![320 * 640 * 4096; 4]);
+
+    for bad_extra in [128, 32] {
+        let mut bad = gb.clone();
+        for n in &mut bad.nodes {
+            if let Op::Select(Select::Balance { extra, .. }) = &mut n.op {
+                *extra = bad_extra;
+            }
+        }
+        let err = verify(&bad).unwrap_err();
+        assert_eq!(err.error.kind, ErrorKind::Placement);
+    }
+    for (w, place) in [
+        (
+            0usize,
+            Placement::Group {
+                axis: 1,
+                tp: 2,
+                outer: Outer::Overlap { extra: 32 },
+                groups: 0,
+            },
+        ),
+        (
+            2usize,
+            Placement::GroupEp {
+                tp: 2,
+                kind: EpPart::Overlap { extra: 32 },
+            },
+        ),
+    ] {
+        let mut bad = gb.clone();
+        bad.weights[w].ty.placement = place;
+        for n in &mut bad.nodes {
+            if n.op == Op::Weight(w as u32) {
+                n.ty.placement = place;
+            }
+        }
+        let err = verify(&bad).unwrap_err();
+        assert_eq!(err.error.kind, ErrorKind::Placement);
+    }
 }
