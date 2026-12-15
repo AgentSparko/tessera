@@ -22,7 +22,9 @@ tessera_registry::knob_table! {
     kernel "cuda_grouped_mx4" as Mx4Tune;
     enabled = 1, knob 0..=1;
     min_rows = 16, knob 1..=1024;
+    min_rows = 32, chip "sm_121";
     min_rpe = 4, knob 0..=4096;
+    min_rpe = 1, chip "sm_121";
     sort_blocks = SORT_BLOCKS, knob 1..=1024;
     min_blocks, knob 1..=16, unset;
     group_m, knob 1..=64, unset;

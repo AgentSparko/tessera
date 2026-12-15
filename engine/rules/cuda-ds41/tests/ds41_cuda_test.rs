@@ -856,7 +856,10 @@ fn ds41_pmx4_parity() {
             .any(|s| s.kernel.name() == k)
     };
     assert!(
-        has_r(1, "ds41_pmx4_dmix") && has_r(5, "ds41_pmx4_dgrp") && has_r(80, "ds41_pmx4_dgrp")
+        has_r(1, "ds41_pmx4_dmix")
+            && has_r(5, "ds41_pmx4_dgrp")
+            && has_r(48, "ds41_pmx4_dgrp")
+            && has_r(64, "ds41_mx4_dmix")
     );
     if picked() != Some(Backend::Cuda) {
         return;

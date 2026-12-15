@@ -66,6 +66,18 @@ static __device__ __forceinline__ void pmx4_ld_safe(u32* dst4, const u8* w, u64 
     *reinterpret_cast<uint4*>(dst4) = make_uint4(v[0], v[1], v[2], v[3]);
 }
 
+static __device__ __forceinline__ uint4 pmx4_ld_chunk(
+    const u8* w, u64 chunk_off, u64 w_total, u32 nb, u32 lane, u32& align_rem) {
+    align_rem = static_cast<u32>(chunk_off & 15ull);
+    u64 base_a = chunk_off - u64(align_rem);
+    u32 n_vec = (align_rem + nb * 17u + 15u) >> 4u;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (lane < n_vec) {
+        pmx4_ld_safe(reinterpret_cast<u32*>(&v), w, base_a + (u64(lane) << 4u), w_total);
+    }
+    return v;
+}
+
 static __device__ __forceinline__ void pmx4_stage_blks(
     u32* sm_u32, const u8* w, u64 chunk_off, u64 w_total, u32 nb, u32 lane, u32& align_rem) {
     align_rem = static_cast<u32>(chunk_off & 15ull);
@@ -169,14 +181,24 @@ static __device__ __forceinline__ void pmx4_gu_accum(
     u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
     const u8* g8 = reinterpret_cast<const u8*>(sm_g);
     const u8* u8p = reinterpret_cast<const u8*>(sm_u);
+    u32 rg = 0u, ru = 0u, nrg = 0u, nru = 0u;
+    u32 nb0 = min(16u, k_blks);
+    uint4 pg = pmx4_ld_chunk(wg, row_off, w_total, nb0, lane, rg);
+    uint4 pu = pmx4_ld_chunk(wu, row_off, w_total, nb0, lane, ru);
 #pragma unroll 1
     for (u32 b0 = 0u; b0 < k_blks; b0 += 16u) {
         u32 nb = min(16u, k_blks - b0);
-        u64 coff = row_off + u64(b0) * 17ull;
-        u32 rg, ru;
-        pmx4_stage_blks(sm_g, wg, coff, w_total, nb, lane, rg);
-        pmx4_stage_blks(sm_u, wu, coff, w_total, nb, lane, ru);
+        if (lane < 18u) {
+            *reinterpret_cast<uint4*>(sm_g + (lane << 2u)) = pg;
+            *reinterpret_cast<uint4*>(sm_u + (lane << 2u)) = pu;
+        }
         __syncwarp();
+        if (b0 + 16u < k_blks) {
+            u32 nnb = min(16u, k_blks - (b0 + 16u));
+            u64 ncoff = row_off + u64(b0 + 16u) * 17ull;
+            pg = pmx4_ld_chunk(wg, ncoff, w_total, nnb, lane, nrg);
+            pu = pmx4_ld_chunk(wu, ncoff, w_total, nnb, lane, nru);
+        }
 #pragma unroll
         for (u32 step = 0u; step < 2u; step++) {
             u32 bi = step * 8u + lb;
@@ -199,6 +221,8 @@ static __device__ __forceinline__ void pmx4_gu_accum(
                 }
             }
         }
+        rg = nrg;
+        ru = nru;
         __syncwarp();
     }
 }
@@ -467,37 +491,68 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
     u32* sm = sm_w[warp];
     const u8* sm8 = reinterpret_cast<const u8*>(sm);
     float tot = 0.0f;
-#pragma unroll 1
-    for (u32 ki = 0u; ki < top_k; ki++) {
-        u32 p_idx = tok * top_k + ki;
-        u32 raw = ids[p_idx];
-        if (raw < first || (raw - first) >= count) continue;
-        float gw = g_bf16 ? __uint_as_float(u32(static_cast<const u16*>(gates)[p_idx]) << 16u)
-                          : static_cast<const float*>(gates)[p_idx];
-        u64 w_row = u64(raw - first) * u64(stride) + u64(offset) + u64(col);
-        u64 row_off = w_row * row_bytes;
-        const mma::x_t* xp = x + u64(p_idx) * u64(k);
-        float acc = 0.0f;
-        if (k_blks <= 18u) {
-            u32 rem;
-            pmx4_stage_blks(sm, w, row_off, w_total, k_blks, lane, rem);
-            __syncwarp();
-#pragma unroll
-            for (u32 step = 0u; step < 3u; step++) {
-                u32 bi = step * 8u + lb;
-                if (bi < k_blks) {
-                    u32 bo = rem + bi * 17u;
-                    float sc = pmx4_e8m0(sm8[bo]);
-                    u32 qo = bo + sub_off;
-                    u32 q = pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u);
-                    float4 w0, w1, xa, xb;
-                    pmx4_decode8_raw(q, w0, w1);
-                    pmx4_ld_x8(xp + (u64(step * 8u) << 5u) + u64(lane << 3u), xa, xb);
-                    acc = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
-                }
+    if (k_blks <= 18u) {
+        auto find_next = [&](u32 from) -> u32 {
+            for (u32 j = from; j < top_k; j++) {
+                u32 r = ids[tok * top_k + j];
+                if (r >= first && (r - first) < count) return j;
             }
-            __syncwarp();
-        } else {
+            return top_k;
+        };
+        u32 ki = find_next(0u);
+        if (ki < top_k) {
+            u32 p_idx = tok * top_k + ki;
+            u64 w_row = u64(ids[p_idx] - first) * u64(stride) + u64(offset) + u64(col);
+            u32 rem = 0u, nrem = 0u;
+            uint4 cur = pmx4_ld_chunk(w, w_row * row_bytes, w_total, k_blks, lane, rem);
+#pragma unroll 1
+            while (ki < top_k) {
+                if (lane < 21u) *reinterpret_cast<uint4*>(sm + (lane << 2u)) = cur;
+                __syncwarp();
+                u32 nki = find_next(ki + 1u);
+                if (nki < top_k) {
+                    u32 np = tok * top_k + nki;
+                    u64 nw = u64(ids[np] - first) * u64(stride) + u64(offset) + u64(col);
+                    cur = pmx4_ld_chunk(w, nw * row_bytes, w_total, k_blks, lane, nrem);
+                }
+                float gw = g_bf16
+                               ? __uint_as_float(u32(static_cast<const u16*>(gates)[p_idx]) << 16u)
+                               : static_cast<const float*>(gates)[p_idx];
+                const mma::x_t* xp = x + u64(p_idx) * u64(k);
+                float acc = 0.0f;
+#pragma unroll
+                for (u32 step = 0u; step < 3u; step++) {
+                    u32 bi = step * 8u + lb;
+                    if (bi < k_blks) {
+                        u32 bo = rem + bi * 17u;
+                        float sc = pmx4_e8m0(sm8[bo]);
+                        u32 qo = bo + sub_off;
+                        u32 q = pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u);
+                        float4 w0, w1, xa, xb;
+                        pmx4_decode8_raw(q, w0, w1);
+                        pmx4_ld_x8(xp + (u64(step * 8u) << 5u) + u64(lane << 3u), xa, xb);
+                        acc = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
+                    }
+                }
+                tot = fmaf(gw, pmx4_warp_sum(acc), tot);
+                __syncwarp();
+                ki = nki;
+                p_idx = tok * top_k + ki;
+                rem = nrem;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (u32 ki = 0u; ki < top_k; ki++) {
+            u32 p_idx = tok * top_k + ki;
+            u32 raw = ids[p_idx];
+            if (raw < first || (raw - first) >= count) continue;
+            float gw = g_bf16 ? __uint_as_float(u32(static_cast<const u16*>(gates)[p_idx]) << 16u)
+                              : static_cast<const float*>(gates)[p_idx];
+            u64 w_row = u64(raw - first) * u64(stride) + u64(offset) + u64(col);
+            u64 row_off = w_row * row_bytes;
+            const mma::x_t* xp = x + u64(p_idx) * u64(k);
+            float acc = 0.0f;
 #pragma unroll 1
             for (u32 b0 = 0u; b0 < k_blks; b0 += 16u) {
                 u32 nb = min(16u, k_blks - b0);
@@ -520,8 +575,8 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
                 }
                 __syncwarp();
             }
+            tot = fmaf(gw, pmx4_warp_sum(acc), tot);
         }
-        tot = fmaf(gw, pmx4_warp_sum(acc), tot);
     }
     if (lane == 0u) mma::store_y(out, u64(tok) * u64(n) + u64(col), tot);
 }

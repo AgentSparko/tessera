@@ -26,10 +26,12 @@ tessera_registry::knob_table! {
     enabled = 1, knob 0..=1;
     group_min_rows = 16, knob 1..=4096;
     gu_max_rpe = 4, knob 0..=64;
+    gu_max_rpe = 1, chip "sm_121";
     down_mix_max_rows = 16, knob 0..=256;
     dmix_grp = 1, knob 0..=1;
     dmix_min_rows = 16, knob 1..=4096;
     dmix_max_rpe = 4, knob 0..=64;
+    dmix_max_rpe = 1, chip "sm_121";
     evict, knob 0..=1, unset;
     gu_min_blocks, knob 1..=6, unset;
     dmix_min_blocks, knob 1..=6, unset;
@@ -418,8 +420,10 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let (gs, w_up, lim) = match_swiglu_pair(tree, at)?;
     let x_rows = gs.rows / gs.repeat;
     let tune = Pmx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let gu_lim = gs.count.saturating_mul(tune.gu_max_rpe()).max(32);
     if tune.enabled() == 0
-        || gs.rows >= gs.count.saturating_mul(tune.gu_max_rpe())
+        || tune.gu_max_rpe() == 0
+        || gs.rows >= gu_lim
         || u32::try_from(gs.rows).is_err()
         || u32::try_from(gs.n).is_err()
         || u32::try_from(gs.k).is_err()
@@ -452,7 +456,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
             y_bf16,
             lim: lim.to_bits(),
             mb,
-            evict: tune.evict().is_some_and(|v| v != 0),
+            evict: tune.evict() != Some(0),
         };
         return Some(vec![
             Draft::new(group, [Read::Node(gs.ids)], mlen),
@@ -570,11 +574,13 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     }
     let mb = tune.dmix_min_blocks().map(|v| v as u32);
     let bf16_red_ok = !y_bf16 || tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 90);
+    let dmix_lim = site.count.saturating_mul(tune.dmix_max_rpe()).max(32);
     if tune.dmix_grp() != 0
+        && tune.dmix_max_rpe() > 0
         && bf16_red_ok
         && n.is_multiple_of(8)
         && site.rows >= tune.dmix_min_rows()
-        && site.rows < site.count.saturating_mul(tune.dmix_max_rpe())
+        && site.rows < dmix_lim
         && u32::try_from(site.rows).is_ok()
         && u32::try_from(n).is_ok()
         && u32::try_from(site.k).is_ok()
@@ -600,7 +606,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
             g_bf16,
             y_bf16,
             mb,
-            evict: tune.evict().is_some_and(|v| v != 0),
+            evict: tune.evict() != Some(0),
         };
         return Some(vec![
             Draft::new(group, [Read::Node(site.ids)], mlen),
@@ -632,7 +638,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         g_bf16,
         y_bf16,
         mb,
-        evict: tune.evict().map_or(x_rows <= 1, |v| v != 0),
+        evict: tune.evict() != Some(0),
     };
     Some(vec![Draft::new(
         kern,
