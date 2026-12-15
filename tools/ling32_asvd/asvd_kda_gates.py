@@ -188,16 +188,29 @@ def compute_gate_jacobian_diag(
     return rms.clamp_min(eps_d)
 
 
+def _scaled_fro_norm(t: torch.Tensor) -> float:
+    """Overflow- and underflow-safe Frobenius norm in float64."""
+    if t.numel() == 0:
+        return 0.0
+    t64 = t.to(dtype=torch.float64)
+    scale = float(t64.abs().max().item())
+    if scale == 0.0:
+        return 0.0
+    if not math.isfinite(scale):
+        return float("inf")
+    return scale * float(torch.linalg.vector_norm(t64.reshape(-1) / scale))
+
+
 def exact_svd_tall(
     m: torch.Tensor,
     rank: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact thin SVD M = U diag(S) V^T with residual-checked Gram acceleration.
+    """Exact thin SVD M = U diag(S) V^T with scale-normalized Gram acceleration.
 
+    Normalizes M by max(|M|) before Gram/SVD computation so extreme float64
+    scales (e.g. 1e-200 or 1e+200) neither underflow nor overflow M^T M.
     Uses direct `torch.linalg.svd` whenever `N < K`, `min(N, K) <= 256`, or when
-    normal equations `M^T M` would lose accuracy on retained modes (small singular
-    ratio or reconstruction residual mismatch). Retained modes are never silently
-    truncated.
+    normal equations `M^T M` would lose accuracy on retained modes.
     """
     m64 = m.to(dtype=torch.float64)
     if not torch.isfinite(m64).all():
@@ -205,43 +218,49 @@ def exact_svd_tall(
     n, k = m64.shape
     k_eff = min(n, k)
     k_check = k_eff if rank is None else min(rank, k_eff)
-    if k_eff == 0 or n < k or k_eff <= 256:
+    if k_eff == 0:
+        u, s, vh = torch.linalg.svd(m64, full_matrices=False)
+        return u, s, vh.T
+    scale = float(m64.abs().max().item())
+    if scale == 0.0:
         u, s, vh = torch.linalg.svd(m64, full_matrices=False)
         return u, s, vh.T
 
-    # Candidate fast path via float64 Gram eigendecomposition (exact when well-conditioned).
-    gram = m64.T @ m64
+    m_scaled = m64 / scale
+    if n < k or k_eff <= 256:
+        u, s_sc, vh = torch.linalg.svd(m_scaled, full_matrices=False)
+        return u, s_sc * scale, vh.T
+
+    # Candidate fast path via normalized float64 Gram eigendecomposition.
+    gram = m_scaled.T @ m_scaled
     evals, evecs = torch.linalg.eigh(gram)
     evals = torch.flip(evals, dims=[0]).clamp_min(0.0)
     v = torch.flip(evecs, dims=[1])
-    s = torch.sqrt(evals)
-    s0 = float(s[0]) if s.numel() > 0 else 0.0
+    s_sc = torch.sqrt(evals)
+    s0 = float(s_sc[0]) if s_sc.numel() > 0 else 0.0
     if s0 == 0.0:
-        return torch.zeros((n, k_eff), dtype=torch.float64, device=m.device), s, v
+        u, s_dir, vh = torch.linalg.svd(m_scaled, full_matrices=False)
+        return u, s_dir * scale, vh.T
 
     # Normal equations square condition number: fall back to direct SVD if any
     # retained singular value is below 1e-6 * s0 (where evals <= 1e-12 * evals[0]).
-    s_min_retained = float(s[k_check - 1]) if k_check > 0 else s0
+    s_min_retained = float(s_sc[k_check - 1]) if k_check > 0 else s0
     if s_min_retained <= s0 * 1e-6:
-        u, s_dir, vh = torch.linalg.svd(m64, full_matrices=False)
-        return u, s_dir, vh.T
+        u, s_dir, vh = torch.linalg.svd(m_scaled, full_matrices=False)
+        return u, s_dir * scale, vh.T
 
-    inv_s = torch.where(s > 0.0, 1.0 / s.clamp_min(1e-300), torch.zeros_like(s))
-    u = (m64 @ v) * inv_s.unsqueeze(0)
+    inv_s = torch.where(s_sc > 0.0, 1.0 / s_sc.clamp_min(1e-300), torch.zeros_like(s_sc))
+    u = (m_scaled @ v) * inv_s.unsqueeze(0)
 
     # Verify reconstruction residual on retained modes before accepting Gram fast path.
-    recon = (u[:, :k_check] * s[:k_check].unsqueeze(0)) @ v[:, :k_check].T
-    emp_err = float(torch.linalg.norm(m64 - recon, ord="fro"))
-    tail_err = (
-        math.sqrt(max(float(torch.sum(s[k_check:] * s[k_check:])), 0.0))
-        if k_check < k_eff
-        else 0.0
-    )
-    m_norm = float(torch.linalg.norm(m64, ord="fro"))
+    recon = (u[:, :k_check] * s_sc[:k_check].unsqueeze(0)) @ v[:, :k_check].T
+    emp_err = _scaled_fro_norm(m_scaled - recon)
+    tail_err = _scaled_fro_norm(s_sc[k_check:]) if k_check < k_eff else 0.0
+    m_norm = _scaled_fro_norm(m_scaled)
     if abs(emp_err - tail_err) > 1e-9 * max(m_norm, 1.0):
-        u, s_dir, vh = torch.linalg.svd(m64, full_matrices=False)
-        return u, s_dir, vh.T
-    return u, s, v
+        u, s_dir, vh = torch.linalg.svd(m_scaled, full_matrices=False)
+        return u, s_dir * scale, vh.T
+    return u, s_sc * scale, v
 
 
 def asvd_factorize(
@@ -292,6 +311,8 @@ def asvd_factorize(
             )
         if not torch.isfinite(l64).all() or not bool((torch.diag(l64).abs() > 0.0).all()):
             raise ValueError("l_chol must be finite with nonzero diagonal")
+        if not bool(torch.equal(l64, torch.tril(l64))):
+            raise ValueError("l_chol must be lower-triangular")
 
     if precomputed_svd is None:
         mw = w64 if l64 is None else (w64 @ l64)
@@ -321,25 +342,24 @@ def asvd_factorize(
     b_out = b_r.to(dtype=w.dtype)
 
     # Exact float64 theoretical tail lower bound from Eckart-Young-Mirsky.
-    total_energy = float(torch.sum(s * s))
-    tail_energy = float(torch.sum(s[rank:] * s[rank:])) if rank < s.numel() else 0.0
-    theoretical_tail_err = math.sqrt(max(tail_energy, 0.0))
+    total_norm = _scaled_fro_norm(s)
+    theoretical_tail_err = _scaled_fro_norm(s[rank:]) if rank < s.numel() else 0.0
 
     # Measure ||D (W - A_out B_out) L||_F directly on the returned factors.
     w_hat = a_out.to(dtype=torch.float64) @ b_out.to(dtype=torch.float64)
     diff = w64 - w_hat
     diff_l = diff if l64 is None else (diff @ l64)
-    weighted_fro_err = float(torch.linalg.norm(diff_l * d64.unsqueeze(1), ord="fro"))
+    weighted_fro_err = _scaled_fro_norm(diff_l * d64.unsqueeze(1))
     weighted_fro_rel = (
-        weighted_fro_err / math.sqrt(total_energy)
-        if total_energy > 0.0
+        weighted_fro_err / total_norm
+        if total_norm > 0.0
         else (0.0 if weighted_fro_err == 0.0 else float("inf"))
     )
 
     return AsvdFactors(
         a=a_out,
         b=b_out,
-        singular_values=s.to(dtype=torch.float32),
+        singular_values=s.to(dtype=torch.float64),
         weighted_fro_err=weighted_fro_err,
         theoretical_tail_err=theoretical_tail_err,
         weighted_fro_rel=weighted_fro_rel,

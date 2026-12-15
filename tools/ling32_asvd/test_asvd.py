@@ -156,6 +156,34 @@ class TestLing32Asvd(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asvd_factorize(w_bf16, l_chol=None, d_diag=bad_d, rank=16)
 
+    def test_extreme_scales_and_lower_triangular_l_contract(self) -> None:
+        # Astra R2 MINOR #4 counterexample: 1e-200 scale must not underflow Gram/norms.
+        w_tiny = torch.eye(257, dtype=torch.float64) * 1e-200
+        fac_tiny = asvd_factorize(w_tiny, l_chol=None, d_diag=None, rank=257)
+        self.assertEqual(fac_tiny.theoretical_tail_err, 0.0)
+        self.assertLess(fac_tiny.weighted_fro_rel, 1e-12)
+        self.assertLess(float(torch.max(torch.abs(fac_tiny.a @ fac_tiny.b - w_tiny))), 1e-212)
+
+        # Symmetric extreme scale 1e+200 must not overflow Gram/norms.
+        w_huge = torch.eye(257, dtype=torch.float64) * 1e200
+        fac_huge = asvd_factorize(w_huge, l_chol=None, d_diag=None, rank=257)
+        self.assertEqual(fac_huge.theoretical_tail_err, 0.0)
+        self.assertLess(fac_huge.weighted_fro_rel, 1e-12)
+
+        # Narrowed float16 factor underflow to zero must report true relative error 1.0.
+        w_f16 = torch.eye(16, dtype=torch.float16) * (2.0**-14)
+        d_big = torch.full((16,), 1e11, dtype=torch.float64)
+        fac_u = asvd_factorize(w_f16, l_chol=None, d_diag=d_big, rank=16)
+        self.assertEqual(float(fac_u.a.abs().max()), 0.0)
+        self.assertTrue(torch.isfinite(fac_u.b).all())
+        self.assertAlmostEqual(fac_u.weighted_fro_rel, 1.0, places=6)
+
+        # Non-triangular L (e.g. 2x2 all-ones, singular) must be rejected.
+        w_small = torch.eye(4, dtype=torch.float64)
+        bad_l = torch.ones((4, 4), dtype=torch.float64)
+        with self.assertRaises(ValueError):
+            asvd_factorize(w_small, l_chol=bad_l, d_diag=None, rank=2)
+
     def test_waterfill_rejects_invalid_and_hanging_inputs(self) -> None:
         # Astra R1 MAJOR #7 counterexample: step=0 must raise, never hang.
         spec = [torch.linspace(10.0, 1.0, 128)]
