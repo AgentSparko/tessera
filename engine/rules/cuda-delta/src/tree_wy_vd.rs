@@ -57,30 +57,88 @@ fn fast_decay(x: f32) -> bool {
     (-80.0..=0.0).contains(&x)
 }
 
-/// Inverts unit lower-triangular `(I + L)` with conditioning check.
+/// Inverts unit lower-triangular `(I + L)` via 3-stage block mirror.
 fn invert_unit_lower(mat_l: &[Vec<f32>]) -> (Vec<Vec<f32>>, bool) {
     let m = mat_l.len();
-    let mut inv = vec![vec![0.0f32; m]; m];
+    assert!(m <= 32);
+    let mut l = [[0.0f32; 32]; 32];
+    for (i, row) in mat_l.iter().enumerate() {
+        l[i][..i].copy_from_slice(&row[..i]);
+    }
+    let inv_can = |v: f32, l1: f32| {
+        !v.is_finite()
+            || !l1.is_finite()
+            || v.abs() > VD_OP_MAX
+            || (l1 > 0.0 && v.abs() < 1e-2 * l1)
+    };
+    let inv_acc = |a: f32, b: f32, s: &mut f32, sa: &mut f32| -> bool {
+        let p = a * b;
+        *s = a.mul_add(b, *s);
+        *sa += p.abs();
+        a != 0.0 && b != 0.0 && (!p.is_finite() || p.abs() < 1e-37)
+    };
     let mut cancel = false;
-    for i in 0..m {
-        inv[i][i] = 1.0;
-        let (prev, rest) = inv.split_at_mut(i);
-        for (j, slot) in rest[0].iter_mut().enumerate().take(i) {
-            let (mut acc, mut l1) = (0.0f32, 0.0f32);
-            for (k, prev_row) in prev.iter().enumerate().skip(j) {
-                let (a, b) = (mat_l[i][k], prev_row[j]);
-                let p = a * b;
-                acc = a.mul_add(b, acc);
-                l1 += p.abs();
-                cancel |= a != 0.0 && b != 0.0 && (!p.is_finite() || p.abs() < 1e-37);
-            }
-            let val = -acc;
-            cancel |= !val.is_finite()
-                || !l1.is_finite()
-                || val.abs() > VD_OP_MAX
-                || (l1 > 0.0 && val.abs() < 1e-2 * l1);
-            *slot = val;
+    // Stage 1: four 8x8 diagonal blocks.
+    for warp in 0..4usize {
+        let o = warp * 8;
+        if o >= m {
+            continue;
         }
+        l[o][o] = 1.0;
+        for r in 1..8usize {
+            let mut vals = [0.0f32; 8];
+            for (lane, val) in vals.iter_mut().enumerate().take(r) {
+                let mut sum = l[o + r][o + lane];
+                let mut asum = sum.abs();
+                for kk in (lane + 1)..r {
+                    cancel |= inv_acc(l[o + r][o + kk], l[o + kk][o + lane], &mut sum, &mut asum);
+                }
+                *val = -sum;
+                if o + r < m {
+                    cancel |= inv_can(*val, asum);
+                }
+            }
+            l[o + r][o..o + r].copy_from_slice(&vals[..r]);
+            l[o + r][o + r] = 1.0;
+        }
+    }
+    // Stages 2 & 3: 8x8 and 16x16 off-diagonal blocks.
+    let mut offdiag = |rb: usize, cb: usize, sz: usize| {
+        for lr in 0..sz {
+            for lc in 0..sz {
+                let (mut z, mut za) = (0.0f32, 0.0f32);
+                for kk in 0..=lr {
+                    cancel |= inv_acc(l[rb + lr][rb + kk], l[rb + kk][cb + lc], &mut z, &mut za);
+                }
+                if rb + lr < m {
+                    cancel |= inv_can(z, za);
+                }
+                l[cb + lr][rb + lc] = -z;
+            }
+        }
+        for lr in 0..sz {
+            for lc in 0..sz {
+                let (mut tv, mut tva) = (0.0f32, 0.0f32);
+                for kk in lc..sz {
+                    cancel |= inv_acc(l[cb + lr][rb + kk], l[cb + kk][cb + lc], &mut tv, &mut tva);
+                }
+                if rb + lr < m {
+                    cancel |= inv_can(tv, tva);
+                }
+                l[rb + lr][cb + lc] = tv;
+            }
+        }
+    };
+    if m > 8 {
+        offdiag(8, 0, 8);
+        if m > 16 {
+            offdiag(24, 16, 8);
+            offdiag(16, 0, 16);
+        }
+    }
+    let mut inv = vec![vec![0.0f32; m]; m];
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[..=i].copy_from_slice(&l[i][..=i]);
     }
     (inv, cancel)
 }
@@ -775,6 +833,42 @@ pub fn verify_vd_special() {
         (ml[r3][r0], ml[r3][r1], ml[r3][r2]) = (1.0, 1.0, 1.0);
         let (inv_m, inv_can) = invert_unit_lower(&ml);
         assert_eq!((inv_m[r2][r0], inv_can), (0.0, true));
+    }
+    // Stage 2a/3a intermediate-product branch witness + control.
+    for (n, [r0, r1, r2, r3]) in [(10usize, [0usize, 1, 8, 9]), (18, [0, 1, 16, 17])] {
+        let (mut ki, mut bi) = (vec![0.0f32; n * dk], vec![0.0f32; n]);
+        (ki[r0 * dk], ki[r0 * dk + 1], ki[r0 * dk + 2], bi[r0]) = (1.0, 1.0, 1.0, 0.5);
+        (ki[r1 * dk], bi[r1], ki[r2 * dk + 1], bi[r2]) = (1.0, 1.0, 1.0, 1.0);
+        (ki[r3 * dk], ki[r3 * dk + 1], ki[r3 * dk + 2], bi[r3]) = (2.0, 1.0, -2.0, 0.125);
+        let pi: Vec<u32> = (0..n as u32)
+            .map(|i| if i == 0 { TREE_ROOT } else { i - 1 })
+            .collect();
+        let (zi, zvi) = (vec![0.0f32; n * dk], vec![0.0f32; n * dv_w]);
+        let inp_b = TreeWyInput {
+            q: &zi,
+            k: &ki,
+            v: &zvi,
+            decay: &zi,
+            rate: &bi,
+            parents: &pi,
+            state0: &zws,
+            scale: 1.0,
+            dk,
+            dv: dv_w,
+        };
+        let (wyb, rfb) = (eval_vd_tree(&inp_b, n - 1), serial_tree_kda(&inp_b, n - 1));
+        assert_eq!((wyb.out, wyb.leaf_state), (rfb.out, rfb.leaf_state));
+        let mut ml = vec![vec![0.0f32; n]; n];
+        (ml[r1][r0], ml[r2][r0], ml[r3][r0]) = (1.0, 1.0, 0.125);
+        (ml[r3][r1], ml[r3][r2]) = (0.25, 0.125);
+        let (inv_b, can_b) = invert_unit_lower(&ml);
+        assert_eq!((inv_b[r3][r0], can_b), (0.25, true));
+        ml[r3][r0] = 0.375;
+        let (inv_ok, can_ok) = invert_unit_lower(&ml);
+        assert_eq!((inv_ok[r3][r0], can_ok), (0.0, true));
+        ml[r3][r1] = 0.0;
+        let (inv_nc, can_nc) = invert_unit_lower(&ml);
+        assert_eq!((inv_nc[r3][r0], can_nc), (-0.25, false));
     }
     for ts in [
         &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
