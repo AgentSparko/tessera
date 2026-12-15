@@ -659,8 +659,13 @@ impl<'a> Tree<'a> {
     }
 
     /// `(ranks, rank, count)` for an overlapping expert window.
-    pub fn overlap_info(&self, whole: usize, extra: u32) -> Option<(usize, usize, usize)> {
+    pub fn overlap_info(&self, whole: usize, extra: u32, tp: u32) -> Option<(usize, usize, usize)> {
         let rank = self.rank as usize;
+        if tp > 1 {
+            let (ep, _, ep_rank) = self.parts.group(tp, rank)?;
+            let (_, count) = Parts::even(ep).overlap_part(whole, extra, ep_rank)?;
+            return Some((ep, ep_rank, count));
+        }
         let (_, count) = self.parts.overlap_part(whole, extra, rank)?;
         Some((self.parts.ranks(), rank, count))
     }

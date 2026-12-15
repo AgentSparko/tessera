@@ -17,6 +17,19 @@ pub(crate) fn group_outer(
         .ok_or_else(|| Error::Mismatch(format!("bad group tp {tp} for {whole}")))
 }
 
+/// Rank `r`'s outer EP overlap slice `(first, count)`.
+pub(crate) fn group_overlap(
+    parts: &Parts,
+    whole: usize,
+    tp: u32,
+    extra: u32,
+    r: usize,
+) -> Result<(usize, usize), Error> {
+    parts
+        .group_overlap(whole, tp, extra, r)
+        .ok_or_else(|| Error::Mismatch(format!("bad group overlap ({tp}, {extra}) for {whole}")))
+}
+
 /// Restricts `wants` for each rank under a group placement.
 pub(crate) fn group_wants(
     placement: Placement,
@@ -36,8 +49,12 @@ pub(crate) fn group_wants(
         } => {
             for (r, want) in wants.iter_mut().enumerate() {
                 let (_, tp_rank, _) = crate::run::group_of(parts, tp, r)?;
-                if outer == Outer::Split {
-                    want[0] = group_outer(parts, whole[0], tp, r)?.1;
+                match outer {
+                    Outer::Split => want[0] = group_outer(parts, whole[0], tp, r)?.1,
+                    Outer::Overlap { extra } => {
+                        want[0] = group_overlap(parts, whole[0], tp, extra, r)?.1;
+                    }
+                    _ => {}
                 }
                 let tp_p = Parts::even(tp as usize);
                 want[axis as usize] = part(&tp_p, axis, groups, whole[axis as usize], tp_rank)?.1;
@@ -49,6 +66,14 @@ pub(crate) fn group_wants(
         } => {
             for (r, want) in wants.iter_mut().enumerate() {
                 want[0] = group_outer(parts, whole[0], tp, r)?.1;
+            }
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Overlap { extra },
+        } => {
+            for (r, want) in wants.iter_mut().enumerate() {
+                want[0] = group_overlap(parts, whole[0], tp, extra, r)?.1;
             }
         }
         _ => {}
@@ -85,6 +110,15 @@ pub(crate) fn first_row(
             tp,
             kind: EpPart::Split,
         } => Ok(group_outer(parts, rows0(t)?, tp, r)?.0),
+        Placement::Group {
+            tp,
+            outer: Outer::Overlap { extra },
+            ..
+        }
+        | Placement::GroupEp {
+            tp,
+            kind: EpPart::Overlap { extra },
+        } => Ok(group_overlap(parts, rows0(t)?, tp, extra, r)?.0),
         _ => Ok(0),
     }
 }
@@ -104,14 +138,23 @@ pub(crate) fn overlap_part(
 /// Row ceiling for unique-expert decode weighting.
 const DECODE_ROWS: usize = 72;
 
-/// Masks `ids` so one rank owns each active expert.
+/// Masks `ids` so one rank or group owns each expert.
 pub(crate) fn balance(
     ids: &Tensor,
     experts: usize,
     extra: u32,
+    tp: u32,
     parts: &Parts,
     rank: usize,
 ) -> Result<Tensor, Error> {
+    let ep_parts;
+    let (parts, rank) = if tp > 1 {
+        let (ep, _, ep_rank) = crate::run::group_of(parts, tp, rank)?;
+        ep_parts = Parts::even(ep);
+        (&ep_parts, ep_rank)
+    } else {
+        (parts, rank)
+    };
     let ranks = parts.ranks();
     let (_, count) = parts
         .overlap_part(experts, extra, rank)

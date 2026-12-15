@@ -115,7 +115,11 @@ use tessera_graph::{Placement, Port, Role, Select, TensorType};
 fn bal_node(g: &Graph, experts: u32, extra: u32) -> Node {
     let mut ty = g.nodes[0].ty.clone();
     ty.placement = Placement::Routed;
-    let op = Op::Select(Select::Balance { experts, extra });
+    let op = Op::Select(Select::Balance {
+        experts,
+        extra,
+        tp: 0,
+    });
     Node {
         op,
         args: vec![NodeId(0)],
@@ -298,4 +302,85 @@ fn balance_dynamic_wide() {
         let z = run_b(&mut *r, sl, &[(ns[32], 0)], &f33);
         assert!(h[16..].iter().all(|&x| x == 0xFF) && z.iter().all(|&x| x == 0xFF));
     }
+}
+
+/// 2D GridBal lowers `balance_ids` with identical TP-pair masks.
+#[test]
+fn grid_bal_lanes() {
+    use DimName::{Experts, Hidden, TopK};
+    use tessera_graph::{EpPart, Parts};
+    use tessera_testkit::graphs::{floats, ids};
+    let (e, extra, tp, ranks) = (512u64, 64u32, 2u32, 4u32);
+    let m = tessera_trace::Model::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Experts, e),
+        Dim::fixed(TopK, 8),
+        Dim::fixed(Hidden, 4),
+    ]);
+    let [ix, w] = m.entry(
+        EntryKind::Forward,
+        [ids([Rows, TopK]), floats([Rows, TopK])],
+    );
+    let t = m.weight(
+        &[PathSeg::Index(0)],
+        TensorType::new([Experts, Hidden], DType::F32),
+    );
+    let mut g = m.finish([(Role::Logits, &t.gather(&ix).mix(1, &w))]);
+    let ov = Placement::GroupEp {
+        tp,
+        kind: EpPart::Overlap { extra },
+    };
+    (g.weights[0].ty.placement, g.nodes[2].ty.placement) = (ov, ov);
+    let mut bty = g.nodes[0].ty.clone();
+    bty.placement = Placement::GroupEp {
+        tp,
+        kind: EpPart::Routed,
+    };
+    let bal = Node {
+        op: Op::Select(Select::Balance {
+            experts: e as u32,
+            extra,
+            tp,
+        }),
+        args: vec![NodeId(0)],
+        ty: bty,
+        numerics: None,
+    };
+    g.nodes.insert(3, bal);
+    (g.nodes[4].args[1], g.nodes[4].ty.placement) = (
+        NodeId(3),
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Routed,
+        },
+    );
+    (g.nodes[5].args[0], g.nodes[5].ty.placement) = (NodeId(4), Placement::Partial);
+    g.entries[0].outputs[0].node = NodeId(3);
+    let s = host();
+    let iv: Vec<u32> = (0..24).map(|i| (180 + i * 2) as u32).collect();
+    let ins = [
+        Tensor::u32(vec![3, 8], iv),
+        Tensor::f32(vec![3, 8], vec![0.125; 24]),
+    ];
+    let tbl = Tensor::f32(vec![e as usize, 4], vec![1.0; e as usize * 4]);
+    let mut rids = Vec::new();
+    for rk in 0..ranks {
+        let dev = Device::guess(&s).ranked((0..ranks).collect()).as_rank(rk);
+        let pl = lower(&g, 0, &[(Rows, 3)], &dev).unwrap();
+        assert!(pl.steps.iter().any(|st| st.rule == "balance_ids"));
+        let mut rr = open(pl, &s).unwrap();
+        rr.load(0, tbl.view()).unwrap();
+        rids.push(
+            rr.run(&[ins[0].view(), ins[1].view()]).unwrap()[0]
+                .bytes()
+                .to_vec(),
+        );
+    }
+    assert_eq!(rids[0], rids[1]);
+    assert_eq!(rids[2], rids[3]);
+    assert_eq!(Parts::even(4).group_overlap(512, 2, 64, 0), Some((0, 320)));
+    assert_eq!(
+        Parts::even(4).group_overlap(512, 2, 64, 2),
+        Some((192, 320))
+    );
 }

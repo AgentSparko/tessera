@@ -393,11 +393,11 @@ fn split_row_extents(exts: &[Extent]) -> (usize, Vec<Extent>) {
 
 fn build_draft(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let node = tree.node(at);
-    let Term::Op(Op::Select(Select::Balance { experts, extra })) = node.term else {
+    let Term::Op(Op::Select(Select::Balance { experts, extra, tp })) = node.term else {
         return None;
     };
     let experts = experts as usize;
-    let (ranks, rank, count) = tree.overlap_info(experts, extra)?;
+    let (ranks, rank, count) = tree.overlap_info(experts, extra, tp)?;
     let ids = node.args[0];
     let total = tree.elements(ids);
     let (rows_fixed, row_extents) =

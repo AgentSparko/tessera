@@ -537,3 +537,194 @@ fn overlap_balance_after_route() {
         "expected scale ({scale_pos}) < balance ({bal_pos}) < gather ({gather_pos})"
     );
 }
+
+#[test]
+fn grid_bal_ling_even() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
+    use tessera_graph::{
+        EpPart, MoeShard, Outer, Placement, Select, Shape, View, shard_mode, verify,
+    };
+    let p4 = Parts::even(4);
+    assert_eq!(p4.group_overlap(512, 2, 64, 0), Some((0, 320)));
+    assert_eq!(p4.group_overlap(512, 2, 64, 1), Some((0, 320)));
+    assert_eq!(p4.group_overlap(512, 2, 64, 2), Some((192, 320)));
+    assert_eq!(p4.group_overlap(512, 2, 64, 3), Some((192, 320)));
+
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Hidden, 4096),
+        Dim::fixed(Ffn, 1280),
+        Dim::fixed(Experts, 512),
+        Dim::fixed(TopK, 8),
+    ]);
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: vec![
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            },
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, TopK], DType::U32),
+            },
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, TopK], DType::F32),
+            },
+        ],
+        outputs: Vec::new(),
+    });
+    let mut add = |op: Op, args, ty: TensorType| {
+        let id = NodeId(g.nodes.len() as u32);
+        let numerics = op.reduces().then(Numerics::default);
+        g.nodes.push(Node {
+            op,
+            args,
+            ty,
+            numerics,
+        });
+        id
+    };
+    let x = add(
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        TensorType::new([Rows, Hidden], DType::F32),
+    );
+    let ids = add(
+        Op::Input { entry: 0, port: 1 },
+        vec![],
+        TensorType::new([Rows, TopK], DType::U32),
+    );
+    let rw = add(
+        Op::Input { entry: 0, port: 2 },
+        vec![],
+        TensorType::new([Rows, TopK], DType::F32),
+    );
+    for (name, ty) in [
+        ("gate", TensorType::new([Experts, Ffn, Hidden], DType::F32)),
+        ("down", TensorType::new([Experts, Hidden, Ffn], DType::F32)),
+        ("gate_su", TensorType::new([Experts, Hidden], DType::F32)),
+        ("gate_sv", TensorType::new([Experts, Ffn], DType::F32)),
+    ] {
+        g.weights.push(Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty,
+        });
+    }
+    let wg = add(Op::Weight(0), vec![], g.weights[0].ty.clone());
+    let wd = add(Op::Weight(1), vec![], g.weights[1].ty.clone());
+    let su = add(Op::Weight(2), vec![], g.weights[2].ty.clone());
+    let sv = add(Op::Weight(3), vec![], g.weights[3].ty.clone());
+    let xr_sh = vec![DimExpr::Dim(Rows), DimExpr::Const(1), DimExpr::Dim(Hidden)];
+    let xr = add(
+        Op::View(View::Reshape(Shape::from(xr_sh.clone()))),
+        vec![x],
+        TensorType::new(xr_sh, DType::F32),
+    );
+    let xe = add(
+        Op::View(View::Expand {
+            axis: 1,
+            to: DimExpr::Dim(TopK),
+        }),
+        vec![xr],
+        TensorType::new([Rows, TopK, Hidden], DType::F32),
+    );
+    let su_g = add(
+        Op::Select(Select::Gather),
+        vec![su, ids],
+        TensorType::new([Rows, TopK, Hidden], DType::F32),
+    );
+    let xs = add(
+        Op::Row(Row(vec![Stage::Mul, Stage::Hadamard { block: 128 }])),
+        vec![xe, su_g],
+        TensorType::new([Rows, TopK, Hidden], DType::F32),
+    );
+    let wg_g = add(
+        Op::Select(Select::Gather),
+        vec![wg, ids],
+        TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32),
+    );
+    let h0 = add(
+        Op::Matmul,
+        vec![xs, wg_g],
+        TensorType::new([Rows, TopK, Ffn], DType::F32),
+    );
+    let sv_g = add(
+        Op::Select(Select::Gather),
+        vec![sv, ids],
+        TensorType::new([Rows, TopK, Ffn], DType::F32),
+    );
+    let h = add(
+        Op::Row(Row(vec![Stage::Hadamard { block: 128 }, Stage::Mul])),
+        vec![h0, sv_g],
+        TensorType::new([Rows, TopK, Ffn], DType::F32),
+    );
+    let wd_g = add(
+        Op::Select(Select::Gather),
+        vec![wd, ids],
+        TensorType::new([Rows, TopK, Hidden, Ffn], DType::F32),
+    );
+    let y = add(
+        Op::Matmul,
+        vec![h, wd_g],
+        TensorType::new([Rows, TopK, Hidden], DType::F32),
+    );
+    let mixed = add(
+        Op::Mix(1),
+        vec![y, rw],
+        TensorType::new([Rows, Hidden], DType::F32),
+    );
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: mixed,
+    });
+
+    let trellis =
+        |_: u32, _: &[usize], axis: usize, count: usize| axis == 0 || count.is_multiple_of(128);
+    let tp = shard_mode(&g, &p4, &trellis, MoeShard::Tp).unwrap().graph;
+    assert_eq!(
+        tp.weights[0].ty.placement,
+        Placement::Split {
+            axis: 1,
+            groups: 10
+        }
+    );
+    assert_eq!(p4.split_counts(1280, 10), Some(vec![256, 384, 256, 384]));
+
+    let gb = shard_mode(&g, &p4, &trellis, MoeShard::GridBal(2, 64))
+        .unwrap()
+        .graph;
+    verify(&gb).unwrap();
+    let gp = |axis| Placement::Group {
+        axis,
+        tp: 2,
+        outer: Outer::Overlap { extra: 64 },
+        groups: 0,
+    };
+    assert_eq!(gb.weights[0].ty.placement, gp(1));
+    assert_eq!(gb.weights[1].ty.placement, gp(2));
+    assert_eq!(
+        gb.weights[2].ty.placement,
+        Placement::GroupEp {
+            tp: 2,
+            kind: EpPart::Overlap { extra: 64 }
+        }
+    );
+    assert_eq!(gb.weights[3].ty.placement, gp(1));
+    assert!(gb.nodes.iter().any(|n| n.op
+        == Op::Select(Select::Balance {
+            experts: 512,
+            extra: 64,
+            tp: 2
+        })));
+    let per_rank: Vec<usize> = (0..4)
+        .map(|r| {
+            let (_, e_cnt) = p4.group_overlap(512, 2, 64, r).unwrap();
+            let (_, tp_r, _) = p4.group(2, r).unwrap();
+            let (_, ffn_cnt) = Parts::even(2).split_part(1280, 0, tp_r).unwrap();
+            e_cnt * ffn_cnt * 4096
+        })
+        .collect();
+    assert_eq!(per_rank, vec![320 * 640 * 4096; 4]);
+}

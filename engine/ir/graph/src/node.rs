@@ -449,7 +449,16 @@ pub enum Select {
         k: DimExpr,
     },
     /// Masks expert indices to one balanced owning rank.
-    Balance { experts: u32, extra: u32 },
+    Balance {
+        experts: u32,
+        extra: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        tp: u32,
+    },
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Layout changes. They move data but compute nothing.

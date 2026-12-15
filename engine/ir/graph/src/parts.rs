@@ -121,4 +121,31 @@ impl Parts {
         }
         Some((start(rank), count))
     }
+
+    /// Rank `rank`'s `(first, count)` overlapping outer EP window.
+    pub fn group_overlap(
+        &self,
+        whole: usize,
+        tp: u32,
+        extra: u32,
+        rank: usize,
+    ) -> Option<(usize, usize)> {
+        let (ep, _, ep_rank) = self.group(tp, rank)?;
+        Parts::even(ep).overlap_part(whole, extra, ep_rank)
+    }
+
+    /// Rank `rank`'s outer EP slice, disjoint when `extra == 0`.
+    pub fn group_ep_part(
+        &self,
+        whole: usize,
+        tp: u32,
+        extra: u32,
+        rank: usize,
+    ) -> Option<(usize, usize)> {
+        if extra > 0 {
+            self.group_overlap(whole, tp, extra, rank)
+        } else {
+            self.group_outer(whole, tp, rank)
+        }
+    }
 }

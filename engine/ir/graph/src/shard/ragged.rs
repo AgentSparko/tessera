@@ -812,7 +812,7 @@ fn prune_ep_cands(g: &Graph, cands: &mut Vec<MixCand>, bad_ids: Option<&mut Vec<
     }
 }
 
-fn insert_ep_reduces(out: &mut Graph, mix_ids: Vec<NodeId>) {
+pub(super) fn insert_ep_reduces(out: &mut Graph, mix_ids: Vec<NodeId>) {
     for id in mix_ids.into_iter().rev() {
         let sum = Node {
             op: Op::Row(Row(vec![Stage::AllReduce])),
@@ -920,13 +920,16 @@ pub(super) fn route_overlap(g: &Graph, extra: u32, fit: &Fit) -> Graph {
         .collect();
     inserts.sort_by_key(|&(at, _, _)| std::cmp::Reverse(at.0));
     for (new, ids_node, experts) in inserts {
+        let (tp, placement) = (0, Placement::Routed);
+        let op = Op::Select(Select::Balance { experts, extra, tp });
+        let ty = TensorType {
+            placement,
+            ..out.node(ids_node).ty.clone()
+        };
         let node = Node {
-            op: Op::Select(Select::Balance { experts, extra }),
+            op,
             args: vec![ids_node],
-            ty: TensorType {
-                placement: Placement::Routed,
-                ..out.node(ids_node).ty.clone()
-            },
+            ty,
             numerics: None,
         };
         open(&mut out, new, node);

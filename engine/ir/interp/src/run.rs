@@ -329,9 +329,17 @@ fn share<'w>(
         } => {
             let (_, tp_rank, _) = group_of(parts, tp, r)?;
             let mut cur = Cow::Borrowed(w);
-            if outer == Outer::Split {
-                let (first, count) = crate::balance::group_outer(parts, cur.shape[0], tp, r)?;
-                cur = Cow::Owned(slice(&cur, 0, first, count));
+            match outer {
+                Outer::Split => {
+                    let (first, count) = crate::balance::group_outer(parts, cur.shape[0], tp, r)?;
+                    cur = Cow::Owned(slice(&cur, 0, first, count));
+                }
+                Outer::Overlap { extra } => {
+                    let (first, count) =
+                        crate::balance::group_overlap(parts, cur.shape[0], tp, extra, r)?;
+                    cur = Cow::Owned(slice(&cur, 0, first, count));
+                }
+                _ => {}
             }
             let (first, count) = part(
                 &Parts::even(tp as usize),
@@ -347,6 +355,13 @@ fn share<'w>(
             kind: EpPart::Split,
         } => {
             let (first, count) = crate::balance::group_outer(parts, w.shape[0], tp, r)?;
+            Ok(Cow::Owned(slice(w, 0, first, count)))
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Overlap { extra },
+        } => {
+            let (first, count) = crate::balance::group_overlap(parts, w.shape[0], tp, extra, r)?;
             Ok(Cow::Owned(slice(w, 0, first, count)))
         }
         Placement::Overlap { extra } => {
@@ -697,8 +712,8 @@ fn run_on(
                     let k = *wants[r].last().expect("verified rank");
                     cpu::top_k(args[0], k, first, whole_col)?
                 }
-                Op::Select(Select::Balance { experts, extra }) => {
-                    crate::balance::balance(args[0], *experts as usize, *extra, parts, r)?
+                Op::Select(Select::Balance { experts, extra, tp }) => {
+                    crate::balance::balance(args[0], *experts as usize, *extra, *tp, parts, r)?
                 }
                 Op::Row(row) if joins(row).is_some() => {
                     let at = joins(row).expect("found");

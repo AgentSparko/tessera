@@ -86,7 +86,7 @@ pub fn verify(g: &Graph) -> Result<(), VerifyError> {
                 ty.placement,
                 Placement::GroupEp { .. }
                     | Placement::Group {
-                        outer: Outer::Split | Outer::Routed,
+                        outer: Outer::Split | Outer::Overlap { .. } | Outer::Routed,
                         ..
                     }
             ),
@@ -113,7 +113,7 @@ pub fn verify(g: &Graph) -> Result<(), VerifyError> {
         let ty = infer(g, &n.op, &args).map_err(at)?;
         agree(&g.dims, &ty, &n.ty).map_err(at)?;
         numerics(&n.op, n.numerics.as_ref()).map_err(at)?;
-        routes.push(check_route(g, n, &routes).map_err(at)?);
+        routes.push(check_route(g, i, n, &routes).map_err(at)?);
     }
     for o in g.entries.iter().flat_map(|e| &e.outputs) {
         need(
@@ -347,17 +347,25 @@ fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
                 format!("group tp {tp} must exceed 1")
             })?;
             split_axis(dims, t, axis, groups, "group")?;
-            need(
-                outer != Outer::Split || axis > 0,
-                ErrorKind::Placement,
-                || "2D group split needs inner axis > 0".into(),
-            )?;
+            need(!outer.is_table() || axis > 0, ErrorKind::Placement, || {
+                "2D group split needs inner axis > 0".into()
+            })?;
+            if let Outer::Overlap { extra } = outer {
+                need(extra > 0, ErrorKind::Placement, || {
+                    "group overlap extra must exceed 0".into()
+                })?;
+            }
         }
         Placement::GroupEp { tp, kind } => {
             need(tp > 1, ErrorKind::Placement, || {
                 format!("group tp {tp} must exceed 1")
             })?;
-            if kind == EpPart::Split {
+            if let EpPart::Overlap { extra } = kind {
+                need(extra > 0, ErrorKind::Placement, || {
+                    "group overlap extra must exceed 0".into()
+                })?;
+            }
+            if kind.is_table() {
                 split_axis(dims, t, 0, 0, "group-ep")?;
             }
         }
@@ -426,13 +434,18 @@ pub(crate) fn check_routes(g: &Graph) -> Result<(), VerifyError> {
             node: Some(i as u32),
             error,
         };
-        routes.push(check_route(g, n, &routes).map_err(at)?);
+        routes.push(check_route(g, i, n, &routes).map_err(at)?);
     }
     Ok(())
 }
 
 /// Checks outer-EP routing compatibility for node `n`.
-fn check_route(g: &Graph, n: &Node, routes: &[Option<Route>]) -> Result<Option<Route>, TypeError> {
+fn check_route(
+    g: &Graph,
+    idx: usize,
+    n: &Node,
+    routes: &[Option<Route>],
+) -> Result<Option<Route>, TypeError> {
     let mut found = None;
     for a in &n.args {
         if let Some(r) = routes[a.0 as usize] {
@@ -470,27 +483,37 @@ fn check_route(g: &Graph, n: &Node, routes: &[Option<Route>]) -> Result<Option<R
     if !ep_routed(n.ty.placement) {
         return Ok(None);
     }
-    if n.op == Op::Select(Select::Gather)
-        && matches!(
-            g.node(n.args[0]).ty.placement,
-            Placement::GroupEp {
-                kind: EpPart::Split,
-                ..
-            } | Placement::Group {
-                outer: Outer::Split,
-                ..
-            }
-        )
+    if let Op::Select(Select::Balance { experts, tp, .. }) = n.op
+        && tp > 1
     {
+        return Ok(Some(Route {
+            ids: NodeId(idx as u32),
+            rows0: u64::from(experts),
+            ids_rank: n.ty.rank(),
+        }));
+    }
+    let table_outer = n.op == Op::Select(Select::Gather)
+        && match g.node(n.args[0]).ty.placement {
+            Placement::GroupEp { kind, .. } => kind.is_table(),
+            Placement::Group { outer, .. } => outer.is_table(),
+            _ => false,
+        };
+    if table_outer {
         let rows0 = poly(&g.dims, &g.node(n.args[0]).ty.shape.0[0])?
             .as_const()
             .ok_or_else(|| ErrorKind::Placement.err("outer EP gather needs constant table rows"))?;
         let ids_rank = g.node(n.args[1]).ty.rank();
-        return Ok(Some(Route {
+        let route = Route {
             ids: n.args[1],
             rows0,
             ids_rank,
-        }));
+        };
+        if let Some(prev) = found {
+            need(prev == route, ErrorKind::Placement, || {
+                "operands use mismatched outer EP routing".into()
+            })?;
+        }
+        return Ok(Some(route));
     }
     let route =
         found.ok_or_else(|| ErrorKind::Placement.err("outer EP value has no gather source"))?;

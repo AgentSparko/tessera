@@ -312,22 +312,26 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
             if !axis_fits(target, dims, (axis as usize, groups), &tp_parts) {
                 return false;
             }
-            if outer_mode == Outer::Split {
-                let Some(n0) = outer else {
-                    return false;
-                };
-                let Some(counts) = parts.outer_counts(n0, tp) else {
-                    return false;
-                };
-                let shape = [n0, r, c];
-                if !counts
-                    .into_iter()
-                    .all(|n| n > 0 && target.form.shares(&shape, 0, n))
-                {
-                    return false;
-                }
-            }
-            true
+            let ok_outer = match outer_mode {
+                Outer::Split => outer.and_then(|n0| {
+                    let shape = [n0, r, c];
+                    parts.outer_counts(n0, tp).map(|cs| {
+                        cs.into_iter()
+                            .all(|n| n > 0 && target.form.shares(&shape, 0, n))
+                    })
+                }),
+                Outer::Overlap { extra } => outer.map(|n0| {
+                    let shape = [n0, r, c];
+                    let ok = |x: usize| target.form.shares(&shape, 0, x);
+                    (0..parts.ranks()).all(|rk| {
+                        parts
+                            .group_overlap(n0, tp, extra, rk)
+                            .is_some_and(|(f, n)| n > 0 && ok(f) && ok(n))
+                    })
+                }),
+                _ => Some(true),
+            };
+            ok_outer.unwrap_or(false)
         }
         Placement::GroupEp {
             tp,
@@ -340,6 +344,21 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
             parts.outer_counts(n0, tp).is_some_and(|cs| {
                 cs.into_iter()
                     .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, 0, n))
+            })
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Overlap { extra },
+        } => {
+            let (n0, align, shape): (usize, usize, &[usize]) = match outer {
+                Some(e) => (e, 1, &[e, r, c]),
+                None => (r, target.align[0].max(1), &[r, c]),
+            };
+            let ok = |x: usize| x.is_multiple_of(align) && target.form.shares(shape, 0, x);
+            (0..parts.ranks()).all(|rk| {
+                parts
+                    .group_overlap(n0, tp, extra, rk)
+                    .is_some_and(|(f, n)| n > 0 && ok(f) && ok(n))
             })
         }
         Placement::Overlap { extra } => {

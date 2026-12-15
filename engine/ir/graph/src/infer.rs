@@ -201,10 +201,10 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
                     && !matches!(
                         args[0].placement,
                         Placement::GroupEp {
-                            kind: EpPart::Split | EpPart::Partial,
+                            kind: EpPart::Split | EpPart::Overlap { .. } | EpPart::Partial,
                             ..
                         } | Placement::Group {
-                            outer: Outer::Split,
+                            outer: Outer::Split | Outer::Overlap { .. },
                             ..
                         } | Placement::Overlap { .. }
                     ),
@@ -304,7 +304,7 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
                 outer,
                 groups,
             },
-        ) if axis == n && outer != Outer::Split => Group {
+        ) if axis == n && !outer.is_table() => Group {
             axis: out_last,
             tp,
             outer,
@@ -344,8 +344,8 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
             && k == n + 1
             && tp == t2
             && g1 == g2
-            && o1 != Outer::Split
-            && o2 != Outer::Split =>
+            && !o1.is_table()
+            && !o2.is_table() =>
         {
             if o1 == Outer::Routed && o2 == Outer::Routed {
                 GroupEp {

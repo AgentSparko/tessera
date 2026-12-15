@@ -9,7 +9,7 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DimExpr, DimName, EpPart, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
+    DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -131,8 +131,8 @@ pub(crate) fn split_extents(
     };
     let r = rank as usize;
     let fits = |&(f, c): &(usize, usize)| u32::try_from(f).is_ok() && u32::try_from(c).is_ok();
-    let outer = |extents: &mut [Extent], tp| {
-        take(extents, 0, |w| parts.group_outer(w, tp, r).filter(fits)).ok_or_else(|| bad(0))
+    let outer = |e: &mut [Extent], tp, x| {
+        take(e, 0, |w| parts.group_ep_part(w, tp, x, r).filter(fits)).ok_or_else(|| bad(0))
     };
     let got = match n.ty.placement {
         Placement::Split { axis, groups } => {
@@ -154,21 +154,22 @@ pub(crate) fn split_extents(
             let a = axis as usize;
             let (_, tp_rank, _) = parts.group(tp, r).ok_or_else(|| bad(a))?;
             let even = Parts::even(tp as usize);
-            let got = take(extents, a, |w| even.split_part(w, groups, tp_rank));
-            let got = got.ok_or_else(|| bad(a))?;
-            let outer_axis = match side == Outer::Split {
-                true => Some(outer(extents, tp)?),
-                false => None,
-            };
+            let got =
+                take(extents, a, |w| even.split_part(w, groups, tp_rank)).ok_or_else(|| bad(a))?;
+            let outer_axis = side
+                .table_extra()
+                .map(|x| outer(extents, tp, x))
+                .transpose()?;
             Share {
                 outer_axis,
                 ..share(axis, got, extents)
             }
         }
-        Placement::GroupEp {
-            tp,
-            kind: EpPart::Split,
-        } => share(0, outer(extents, tp)?, extents),
+        Placement::GroupEp { tp, kind } if kind.is_table() => share(
+            0,
+            outer(extents, tp, kind.table_extra().unwrap_or(0))?,
+            extents,
+        ),
         _ => return Ok(None),
     };
     Ok(Some(got))
