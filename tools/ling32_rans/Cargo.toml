@@ -13,4 +13,3 @@ name = "ling32-rans-bench"
 path = "src/main.rs"
 
 [workspace]
-
