@@ -1,3 +1,4 @@
+use crate::flow::Lower;
 use crate::pictures::Pictures;
 use tessera_bundle::Overrides;
 use tessera_checkpoint::File;
@@ -13,7 +14,14 @@ fn matches_torch() {
         backend: Pick::Cpu,
         ..Settings::default()
     };
-    let mut p = Pictures::open(&dir.join("model"), &s, [8, 1], &Overrides::default()).unwrap();
+    let mut p = Pictures::open(
+        &dir.join("model"),
+        &s,
+        [8, 1],
+        (&Overrides::default(), &Lower::default()),
+        &Default::default(),
+    )
+    .unwrap();
     let got = p.decode(&r.floats("tokens").unwrap()).unwrap().remove(0);
     // Torch's planes `[3, H, W]` against our RGBA rows.
     let (want, px) = (r.floats("image").unwrap(), got.width * got.height);

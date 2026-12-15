@@ -1,5 +1,8 @@
 //! Multi-slot runner for step graphs with kept state.
 
+mod lower;
+#[cfg(test)]
+mod lower_test;
 mod model;
 mod offload;
 #[cfg(test)]
@@ -7,17 +10,17 @@ mod offload_test;
 #[cfg(test)]
 mod step_graph_test;
 
+pub use lower::Lower;
 pub use model::Model;
 pub use offload::diffusers_offload;
-use std::sync::Arc;
 use tessera_engine_hooks::{
     Error, context_bucket, lanes, resolve_engine, row_bucket, stored_device,
 };
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, DimName, EntryKind, Graph};
 use tessera_interp::Tensor;
-use tessera_lower::{Cache, Device, Plan, Recipe, Report, Settings, Slot, Wants, Weight};
-use tessera_run::{Error as RunError, Profile, Run, TapStageOp, TapStageOut, open};
+use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
+use tessera_run::{Error as RunError, Run, TapStageOp, TapStageOut, open};
 
 const VARY: [DimName; 2] = [Context, Segments];
 type PlanSizes = (Vec<(DimName, u64)>, &'static [DimName], usize);
@@ -705,34 +708,5 @@ impl StepRunner {
             .into_iter()
             .map(|slot| self.read_rows(slot, rows, filled))
             .collect()
-    }
-
-    /// Toggles per-step kernel profiling on the runner.
-    pub fn set_profiling(&mut self, on: bool) {
-        self.runner.profiling(on);
-    }
-
-    /// Takes the accumulated kernel profile from the runner.
-    pub fn take_profile(&mut self) -> Option<Profile> {
-        self.runner.take_profile()
-    }
-
-    /// Returns lowering diagnostics and the lowered step plan.
-    pub fn explain_launch(
-        &mut self,
-        entry: usize,
-        rows: usize,
-        furthest_pos: usize,
-        segments: usize,
-        wants: Wants,
-    ) -> Result<(Report, Arc<Plan>), Error> {
-        let (sizes, vary, _) = self.plan_sizes(entry, rows, furthest_pos, segments)?;
-        let report = self
-            .plans
-            .explain(&self.graph, entry, wants, &sizes, vary, &self.device)?;
-        let (plan, _) =
-            self.plans
-                .wanting_shared(&self.graph, entry, wants, &sizes, vary, &self.device)?;
-        Ok((report, plan))
     }
 }

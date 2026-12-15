@@ -2,23 +2,22 @@
 
 use crate::Error;
 use crate::api::Image;
-use crate::flow::{euler, guide, load};
+use crate::flow::{Lower, euler, guide, load_with};
 use crate::klein::Paint;
-use crate::pictures::neighbours;
+use crate::pictures::{neighbours, open_bf16_vae};
 use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
 use tessera_bundle::family::qwen_image_vae::{config as vae_config, decoder as vae_decoder};
 use tessera_bundle::taps::tapped;
-use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen_image::host::{
     Pipeline, Schedule, causal_lists, ids, prompt, rgba_bytes, sinusoids, system,
 };
 use tessera_engine::qwen_image::{LATENT, TIME};
 use tessera_engine::vae::TAPS;
-use tessera_engine::{Compute, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight};
+use tessera_engine::{Model, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 /// Text encoder, tokenizer, dropped system rows, max prompt rows.
@@ -46,26 +45,15 @@ impl Text {
 struct Pictures(Model, Vec<Tensor>, usize, usize);
 
 impl Pictures {
-    fn open(dir: &Path, settings: &Settings, side: usize, cfg: &Overrides) -> Result<Self, Error> {
-        let (graph, mut weights, sides) = vae_decoder(dir, side as u64, cfg)?;
-        let mut pins = Pins::default().activations(BF16_FORM);
-        for (meta, weight) in graph.weights.iter().zip(&mut weights) {
-            if meta.ty.shape.0.len() >= 2
-                && let Weight::Floats(tensor) = weight
-            {
-                let name = PathSeg::dotted(&meta.path);
-                let packed = BF16_FORM.pack(tensor.floats()?);
-                *weight = Weight::Packed(BF16_FORM, packed);
-                pins = pins.pin(&name, BF16_FORM);
-            }
-        }
-        let recipe = Recipe {
-            pins,
-            compute: Compute::Bf16,
-            ..Recipe::default()
-        };
-        let mut model = Model::open(graph, &recipe, settings)?;
-        model.load(&weights)?;
+    fn open(
+        dir: &Path,
+        settings: &Settings,
+        side: usize,
+        (cfg, lower): (&Overrides, &Lower),
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        let (graph, weights, sides) = vae_decoder(dir, side as u64, cfg)?;
+        let model = open_bf16_vae(graph, weights, lower, settings, progress)?;
         let list = |&[s, _]: &[u64; 2]| {
             Tensor::u32(
                 vec![(s * s) as usize, TAPS as usize],
@@ -150,6 +138,7 @@ pub struct QwenImage {
     dir: PathBuf,
     settings: Settings,
     config: Overrides,
+    lower: Lower,
     pipeline: Pipeline,
     schedule: Schedule,
     tokenizer: Hf,
@@ -166,14 +155,10 @@ impl QwenImage {
         let step = progress.step("text encoder", Unit::Items, None);
         let dirs = [self.dir.join("text_encoder"), self.dir.join("processor")];
         let (layer, rows) = (self.pipeline.layer, self.pipeline.rows);
-        let t = tapped(
-            dirs.each_ref().map(PathBuf::as_path),
-            [1, rows as u64],
-            &[layer],
-            &self.config.under("text_encoder"),
-        )?;
-        let (settings, shown) = (&self.settings, step.progress());
-        let model = load((t.graph, t.weights, t.pins), settings, &shown)?;
+        let (cfg, sizes) = (&self.config.under("text_encoder"), [1, rows as u64]);
+        let t = tapped(dirs.each_ref().map(PathBuf::as_path), sizes, &[layer], cfg)?;
+        let (built, p) = ((t.graph, t.weights, t.pins), step.progress());
+        let model = load_with(built, "text encoder", &self.lower, &self.settings, &p)?;
         let skip = t.tokenizer.encode_special(&system())?.len();
         step.finish();
         Ok(Text(model, t.tokenizer, skip, rows))
@@ -182,8 +167,11 @@ impl QwenImage {
     fn open_flow(&self, progress: &Progress) -> Result<Model, Error> {
         let step = progress.step("transformer", Unit::Items, None);
         let (rows, side) = (self.pipeline.rows as u64, self.largest as u64);
-        let built = transformer(&self.dir, [1, rows, side * side], &self.config)?;
-        let model = load(built, &self.settings, &step.progress())?;
+        let (built, p) = (
+            transformer(&self.dir, [1, rows, side * side], &self.config)?,
+            step.progress(),
+        );
+        let model = load_with(built, "transformer", &self.lower, &self.settings, &p)?;
         step.finish();
         Ok(model)
     }
@@ -193,13 +181,11 @@ impl QwenImage {
         dir: PathBuf,
         settings: Settings,
         largest: usize,
-        config: Overrides,
+        (config, lower): (Overrides, Lower),
         progress: &Progress,
     ) -> Result<Self, Error> {
-        let patch = vae_config(&dir, [1, 1], 1, &config)?
-            .sides()
-            .last()
-            .map_or(1, |s| s[0] as usize);
+        let sides = vae_config(&dir, [1, 1], 1, &config)?.sides();
+        let patch = sides.last().map_or(1, |s| s[0] as usize);
         let largest = largest / patch;
         if largest == 0 {
             return Err("image size is smaller than one latent token".into());
@@ -216,6 +202,7 @@ impl QwenImage {
             dir,
             settings,
             config,
+            lower,
             pipeline,
             schedule,
             tokenizer,
@@ -227,20 +214,14 @@ impl QwenImage {
             patch,
         };
         if !offload {
-            (qwen.text, qwen.flow) = (
-                Some(qwen.open_text(progress)?),
-                Some(qwen.open_flow(progress)?),
-            );
+            qwen.text = Some(qwen.open_text(progress)?);
+            qwen.flow = Some(qwen.open_flow(progress)?);
         } else if counting {
             drop((qwen.open_text(progress)?, qwen.open_flow(progress)?));
         }
         if counting {
-            drop(Pictures::open(
-                &qwen.dir,
-                &qwen.settings,
-                largest,
-                &qwen.config,
-            )?);
+            let (d, s, p) = (&qwen.dir, &qwen.settings, (&qwen.config, &qwen.lower));
+            drop(Pictures::open(d, s, largest, p, progress)?);
         }
         Ok(qwen)
     }
@@ -292,7 +273,8 @@ impl QwenImage {
         }
         if self.pictures.as_ref().is_none_or(|(s, _)| *s != side) {
             self.pictures = None;
-            let p = Pictures::open(&self.dir, &self.settings, side, &self.config)?;
+            let pair = (&self.config, &self.lower);
+            let p = Pictures::open(&self.dir, &self.settings, side, pair, &quiet)?;
             self.pictures = Some((side, p));
         }
         let image = self.pictures.as_mut().expect("vae").1.decode(&x)?;
@@ -309,11 +291,11 @@ impl Worker<QwenImage> {
         dir: PathBuf,
         settings: Settings,
         largest: usize,
-        config: Overrides,
+        (config, lower): (Overrides, Lower),
         progress: Progress,
     ) -> Result<Self, Error> {
         Worker::spawn(move || {
-            let qwen = QwenImage::open(dir, settings, largest, config, &progress)?;
+            let qwen = QwenImage::open(dir, settings, largest, (config, lower), &progress)?;
             progress.note("qwen image loaded");
             Ok(qwen)
         })

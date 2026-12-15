@@ -399,6 +399,16 @@ pub(crate) use generate::lowering;
 #[cfg(test)]
 pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
 
+/// Lowering choices and diagnostics for forward-only tasks.
+pub(super) fn forward_lower(load: &Load) -> tessera_tasks::flow::Lower {
+    let o = load.options;
+    tessera_tasks::flow::Lower {
+        recipe: o.lowering(Some(tessera_engine::Pins::default())),
+        explain: o.explain_lowering,
+        require_fast: o.require_fast_path,
+    }
+}
+
 /// Refuses `--script` unless `entry` owns that flag.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
     let takes = entry.flags.iter().any(|f| f.name == "--script");

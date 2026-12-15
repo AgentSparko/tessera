@@ -9,23 +9,21 @@ use tessera_bundle::{LoraSpec, Overrides, Weights};
 use tessera_engine::flux2::{AXES, LATENT, TIME};
 use tessera_engine::flux3::rope;
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Graph, Model, Pins, Recipe, Settings, Tensor};
+use tessera_engine::{Graph, Model, Pins, Settings, Tensor};
 use tessera_script::Array;
 
-/// The model for a streamed graph, with its weights loaded.
-pub(crate) fn load(
+pub use tessera_engine::Lower;
+
+/// The model for a streamed graph, lowered and loaded.
+pub fn load_with(
     (graph, weights, pins): (Graph, Weights, Pins),
+    label: &str,
+    lower: &Lower,
     settings: &Settings,
     progress: &Progress,
 ) -> Result<Model, Error> {
-    let recipe = Recipe {
-        pins,
-        ..Recipe::default()
-    };
     let count = graph.weights.len() as u32;
-    let compiling = progress.step("compile", Unit::Items, None);
-    let mut model = Model::open(graph, &recipe, settings)?;
-    compiling.finish();
+    let mut model = lower.open(label, graph, pins, settings, progress)?;
     weights.each_counted(progress, count, |_| None, |at, w| model.load_one(at, w))?;
     Ok(model)
 }
@@ -66,14 +64,15 @@ impl Flow {
         dir: &Path,
         settings: &Settings,
         [seqs, text, rows]: [usize; 3],
-        config: &Overrides,
+        (config, lower): (&Overrides, &Lower),
         loras: &[LoraSpec],
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
         let t = transformer(dir, [seqs as u64, text as u64, rows as u64], config, loras)?;
         reading.finish();
-        let model = load((t.graph, t.weights, t.pins), settings, progress)?;
+        let built = (t.graph, t.weights, t.pins);
+        let model = load_with(built, "transformer", lower, settings, progress)?;
         Ok(Self { model, text })
     }
 
@@ -129,20 +128,21 @@ impl Flow3 {
         dir: &Path,
         settings: &Settings,
         [seqs, text, rows]: [usize; 3],
-        config: &Overrides,
+        (config, lower): (&Overrides, &Lower),
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
         let sizes = [seqs as u64, text as u64, rows as u64, 0];
         let t = flux3::transformer(dir, sizes, config)?;
         reading.finish();
-        let model = load((t.graph, t.weights, t.pins), settings, progress)?;
-        let (axes, theta, width) = (t.config.axes, t.config.theta, t.config.text_dim);
+        let built = (t.graph, t.weights, t.pins);
+        let model = load_with(built, "transformer", lower, settings, progress)?;
+        let (axes, theta, width) = (t.config.axes, t.config.theta, t.config.text_dim as usize);
         Ok(Self {
             model,
             axes,
             theta,
-            width: width as usize,
+            width,
         })
     }
 

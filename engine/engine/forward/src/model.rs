@@ -448,6 +448,20 @@ impl Model {
         Ok(Some((report, plan)))
     }
 
+    /// Returns lowering diagnostics at maximum bounded graph sizes.
+    pub fn explain_max(&mut self) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
+        let probe: Vec<(DimName, u64)> = self
+            .graph
+            .dims
+            .iter()
+            .filter_map(|d| match d.size {
+                Size::Bounded(max) => Some((d.name, max)),
+                Size::Fixed(_) => None,
+            })
+            .collect();
+        self.explain_launch(&probe)
+    }
+
     /// Waits for and reads outputs from the active overlapped launch.
     pub fn finish_overlap(&mut self) -> Result<Option<Vec<Tensor>>, Error> {
         let Some(pending) = self.pending.take() else {

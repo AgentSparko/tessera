@@ -1,4 +1,5 @@
 use crate::api::Image;
+use crate::flow::Lower;
 use crate::klein::{Klein, shifted, sigmas};
 use crate::png::encode;
 use tessera_bundle::Overrides;
@@ -50,11 +51,12 @@ fn png_round_trip() {
 #[test]
 fn zero_image_size() {
     let dir = tessera_testkit::Scratch::new("klein-zero");
+    let pair = (Overrides::default(), Lower::default());
     let err = Klein::open(
         dir.to_path_buf(),
         Settings::default(),
         0,
-        Overrides::default(),
+        pair,
         vec![],
         &Default::default(),
     )

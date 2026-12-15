@@ -94,7 +94,14 @@ fn main() -> Result<(), Error> {
         (dir, Overrides::new(recipe.overrides()))
     };
     let started = Instant::now();
-    let mut klein = Klein::open(dir, settings, side * 16, config, loras, &progress)?;
+    let mut klein = Klein::open(
+        dir,
+        settings,
+        side * 16,
+        (config, Default::default()),
+        loras,
+        &progress,
+    )?;
     eprintln!("opened in {:?}", started.elapsed());
     let names: Vec<String> = named
         .iter()

@@ -52,7 +52,7 @@ pub use probe::{Launch, Probe};
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
-pub use tessera_engine_forward::{Model, StepInput, StepRunner, diffusers_offload};
+pub use tessera_engine_forward::{Lower, Model, StepInput, StepRunner, diffusers_offload};
 pub use tessera_engine_hooks::{
     BoundedKvConfig, BoundedKvMode, Error, Event, LiveMark, PhaseState, Place, Read, Reason,
     Request, Row, Sink, ThinkLimit, ThinkPhase, TokenSeq, VisualPrompt, VisualSpan, row_bucket,

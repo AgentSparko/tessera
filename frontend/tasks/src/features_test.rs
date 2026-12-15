@@ -14,8 +14,8 @@ fn matches_torch() {
     };
     // The layers FLUX.2 klein reads.
     let m = dir.join("model");
-    let (c, p) = (Default::default(), Default::default());
-    let mut f = Features::open([&m; 2], &s, &[9, 18, 27], [2, 64], &c, &p).unwrap();
+    let (c, l, p) = (Default::default(), Default::default(), Default::default());
+    let mut f = Features::open([&m; 2], &s, &[9, 18, 27], [2, 64], (&c, &l), &p).unwrap();
     let got = f.encode(&["a yellow rubber duck", "a red potion on a table"]);
     let (got, want) = (got.unwrap().concat(), r.floats("embeds").unwrap());
     // Each row by its own largest value: outliers reach thousands.

@@ -1,4 +1,4 @@
-use crate::flow::{Flow, positions_3};
+use crate::flow::{Flow, Lower, positions_3};
 use tessera_bundle::Overrides;
 use tessera_checkpoint::File;
 use tessera_engine::{Pick, Settings};
@@ -19,7 +19,7 @@ fn matches_torch() {
         &dir.join("model"),
         &s,
         [1, 64, 256],
-        &Overrides::default(),
+        (&Overrides::default(), &Lower::default()),
         &[],
         q,
     )

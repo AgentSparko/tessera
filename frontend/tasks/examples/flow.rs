@@ -29,7 +29,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
         dir.as_ref(),
         &tessera_frontend_settings::read(),
         [1, TEXT, side * side],
-        &Default::default(),
+        (&Default::default(), &Default::default()),
         &loras,
         &Default::default(),
     )?;

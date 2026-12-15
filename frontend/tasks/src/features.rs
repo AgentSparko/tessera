@@ -1,6 +1,7 @@
 //! Prompts as a decoder's residual rows, as FLUX.2 reads text.
 
 use crate::Error;
+use crate::flow::Lower;
 use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::taps::tapped;
@@ -29,13 +30,14 @@ impl Features {
         settings: &Settings,
         layers: &[u64],
         [seqs, rows]: [usize; 2],
-        config: &Overrides,
+        (config, lower): (&Overrides, &Lower),
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
         let t = tapped(dirs, [seqs as u64, rows as u64], layers, config)?;
         reading.finish();
-        let model = crate::flow::load((t.graph, t.weights, t.pins), settings, progress)?;
+        let built = (t.graph, t.weights, t.pins);
+        let model = crate::flow::load_with(built, "text encoder", lower, settings, progress)?;
         Ok(Self {
             model,
             tokenizer: t.tokenizer,

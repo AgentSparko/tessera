@@ -8,8 +8,9 @@ use tessera_engine::minimax_h3::decode::{Cube, Vae};
 use tessera_engine::minimax_h3::plan::{self, Clip, FPS};
 use tessera_engine::minimax_h3::{self as h3, Config, vae};
 use tessera_engine::progress::Progress;
-use tessera_engine::{Graph, Model, Pins, Recipe, Settings, Tensor, Weight};
+use tessera_engine::{Graph, Model, Pins, Settings, Tensor, Weight};
 use tessera_tasks::api::{GenerateVideo, Image, Refused, Tokens, Video, VideoRequest};
+use tessera_tasks::flow::{self, Lower};
 use tessera_tasks::klein::noise;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
@@ -61,6 +62,8 @@ struct Pipeline {
     dir: PathBuf,
     settings: Settings,
     config: Overrides,
+    lower: Lower,
+    progress: Progress,
     knobs: Knobs,
     tokenizer: Hf,
     vae: Vae,
@@ -79,16 +82,15 @@ fn read<T>(
 
 /// A runner for `graph` with `weights` loaded.
 fn runner(
-    graph: Graph,
-    weights: &[Weight],
-    pins: Pins,
+    (graph, weights, pins): (Graph, &[Weight], Pins),
+    label: &str,
+    lower: &Lower,
     settings: &Settings,
+    progress: &Progress,
 ) -> Result<Model, Error> {
-    let recipe = Recipe {
-        pins,
-        ..Recipe::default()
-    };
+    let recipe = lower.stage(pins);
     let mut model = Model::open(graph, &recipe, settings)?;
+    lower.check(label, &mut model, progress)?;
     model.load(weights)?;
     Ok(model)
 }
@@ -131,8 +133,8 @@ impl Pipeline {
     fn open(
         dir: PathBuf,
         settings: Settings,
-        config: Overrides,
-        progress: &Progress,
+        (config, lower): (Overrides, Lower),
+        progress: Progress,
     ) -> Result<Self, Error> {
         let knobs = Knobs::read(&config)?;
         let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
@@ -146,6 +148,8 @@ impl Pipeline {
             dir,
             settings,
             config,
+            lower,
+            progress,
             knobs,
             tokenizer,
             vae,
@@ -154,7 +158,7 @@ impl Pipeline {
         if tessera_engine::sizer::counting() {
             pipeline.probe_size()?;
         }
-        progress.note("minimax-h3 ready");
+        pipeline.progress.note("minimax-h3 ready");
         Ok(pipeline)
     }
 
@@ -174,20 +178,20 @@ impl Pipeline {
             &[self.knobs.layer],
             &te_cfg,
         )?;
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        drop(Model::open(t.graph, &recipe, &self.settings)?);
+        drop(Model::open(
+            t.graph,
+            &self.lower.stage(t.pins),
+            &self.settings,
+        )?);
 
         let rows = clip.video_rows(patch) as u64;
         let audio_rows = (clip.audio * 2) as u64;
         let tf = minimax_h3::transformer(&self.dir, [1, 1, rows, audio_rows], &self.config)?;
-        let recipe = Recipe {
-            pins: tf.pins,
-            ..Recipe::default()
-        };
-        drop(Model::open(tf.graph, &recipe, &self.settings)?);
+        drop(Model::open(
+            tf.graph,
+            &self.lower.stage(tf.pins),
+            &self.settings,
+        )?);
 
         let [_, h, w] = clip.latent;
         let [per, chunk] = [self.vae.ratio[0], self.vae.chunk()];
@@ -195,19 +199,19 @@ impl Pipeline {
         let bound = 2 * chunk * tile[0].min(h) * tile[1].min(w);
         let vae_graph = minimax_h3_vae::graph(&self.dir, [1, bound as u64], &self.config)?;
         let (_, vae_pins) = minimax_h3_vae::weights(&self.dir, &vae_graph)?;
-        let recipe = Recipe {
-            pins: vae_pins,
-            ..Recipe::default()
-        };
-        drop(Model::open(vae_graph, &recipe, &self.settings)?);
+        drop(Model::open(
+            vae_graph,
+            &self.lower.stage(vae_pins),
+            &self.settings,
+        )?);
 
         let audio_graph = minimax_h3_audio::graph(&self.dir, [2, clip.audio as u64], &self.config)?;
         let (_, audio_pins) = minimax_h3_audio::weights(&self.dir, &audio_graph)?;
-        let recipe = Recipe {
-            pins: audio_pins,
-            ..Recipe::default()
-        };
-        drop(Model::open(audio_graph, &recipe, &self.settings)?);
+        drop(Model::open(
+            audio_graph,
+            &self.lower.stage(audio_pins),
+            &self.settings,
+        )?);
         Ok(())
     }
 
@@ -233,17 +237,12 @@ impl Pipeline {
             &[self.knobs.layer],
             &config,
         )?;
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        let count = t.graph.weights.len() as u32;
-        let mut model = Model::open(t.graph, &recipe, &self.settings)?;
-        t.weights.each_counted(
-            &Progress::default(),
-            count,
-            |_| None,
-            |at, w| model.load_one(at, w),
+        let mut model = flow::load_with(
+            (t.graph, t.weights, t.pins),
+            "text_encoder",
+            &self.lower,
+            &self.settings,
+            &self.progress,
         )?;
         // Each row reads the rows before it, and itself.
         let lists = (0..n).flat_map(|r| (0..n).map(move |j| if j <= r { j } else { n }));
@@ -274,17 +273,12 @@ impl Pipeline {
         })?;
         let [width, video_in, audio_in] =
             [config.text_dim, config.patch, config.audio_in].map(|v| v as usize);
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        let count = t.graph.weights.len() as u32;
-        let mut model = Model::open(t.graph, &recipe, &self.settings)?;
-        t.weights.each_counted(
-            &Progress::default(),
-            count,
-            |_| None,
-            |at, w| model.load_one(at, w),
+        let mut model = flow::load_with(
+            (t.graph, t.weights, t.pins),
+            "transformer",
+            &self.lower,
+            &self.settings,
+            &self.progress,
         )?;
         let at = plan::positions(n, clip, patch, 2);
         let turned = config.turned() as usize;
@@ -347,7 +341,13 @@ impl Pipeline {
         })?;
         let graph = minimax_h3_vae::graph(&self.dir, [1, bound as u64], &self.config)?;
         let (weights, pins) = minimax_h3_vae::weights(&self.dir, &graph)?;
-        let mut model = runner(graph, &weights, pins, &self.settings)?;
+        let mut model = runner(
+            (graph, &weights, pins),
+            "vae",
+            &self.lower,
+            &self.settings,
+            &self.progress,
+        )?;
         let pixel = [3, self.vae.ratio[1], per];
         let mut decode = |z: &Cube| -> Result<Cube, Error> {
             let [c, f, h, w] = z.dims;
@@ -408,7 +408,13 @@ impl Pipeline {
             .collect();
         let graph = minimax_h3_audio::graph(&self.dir, [2, clip.audio as u64], &self.config)?;
         let (weights, pins) = minimax_h3_audio::weights(&self.dir, &graph)?;
-        let mut model = runner(graph, &weights, pins, &self.settings)?;
+        let mut model = runner(
+            (graph, &weights, pins),
+            "audio_vae",
+            &self.lower,
+            &self.settings,
+            &self.progress,
+        )?;
         let input = Tensor::f32(vec![2, clip.audio, width], latents);
         let out = model.run_refs(&[&input])?;
         let wave = out[0].floats()?;
@@ -459,10 +465,10 @@ pub struct Clips(Worker<Pipeline>);
 pub fn open(
     dir: PathBuf,
     settings: Settings,
-    config: Overrides,
+    (config, lower): (Overrides, Lower),
     progress: Progress,
 ) -> Result<Clips, Error> {
-    Worker::spawn(move || Pipeline::open(dir, settings, config, &progress)).map(Clips)
+    Worker::spawn(move || Pipeline::open(dir, settings, (config, lower), progress)).map(Clips)
 }
 
 impl GenerateVideo for Clips {

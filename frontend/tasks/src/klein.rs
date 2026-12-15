@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::api::{GenerateImage, Image, Sizes};
 use crate::features::Features;
-use crate::flow::{Flow, Flow3, Hook, Scripted, euler, guide};
+use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
 use crate::pictures::Pictures;
 use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
@@ -171,6 +171,7 @@ pub struct Klein {
     dir: PathBuf,
     settings: Settings,
     config: Overrides,
+    lower: Lower,
     loras: Vec<LoraSpec>,
     pipeline: Pipeline,
     tokenizer: Hf,
@@ -198,7 +199,7 @@ impl Klein {
             &self.settings,
             &self.pipeline.layers,
             [seqs, self.pipeline.rows],
-            &self.config.under("text_encoder"),
+            (&self.config.under("text_encoder"), &self.lower),
             &encoding.progress(),
         )?;
         encoding.finish();
@@ -213,26 +214,15 @@ impl Klein {
     fn open_flow(&self, progress: &Progress) -> Result<Field, Error> {
         let sizes = [1, self.pipeline.rows, self.largest * self.largest];
         let flowing = progress.step("transformer", Unit::Items, None);
-        let (dir, settings, config) = (&self.dir, &self.settings, &self.config);
+        let (dir, settings, pair, prog) = (
+            &self.dir,
+            &self.settings,
+            (&self.config, &self.lower),
+            &flowing.progress(),
+        );
         let flow = match self.pipeline.kind {
-            Kind::Two => {
-                let loras = &self.loras;
-                Field::Two(Flow::open(
-                    dir,
-                    settings,
-                    sizes,
-                    config,
-                    loras,
-                    &flowing.progress(),
-                )?)
-            }
-            Kind::Three => Field::Three(Flow3::open(
-                dir,
-                settings,
-                sizes,
-                config,
-                &flowing.progress(),
-            )?),
+            Kind::Two => Field::Two(Flow::open(dir, settings, sizes, pair, &self.loras, prog)?),
+            Kind::Three => Field::Three(Flow3::open(dir, settings, sizes, pair, prog)?),
         };
         flowing.finish();
         Ok(flow)
@@ -243,7 +233,7 @@ impl Klein {
         dir: PathBuf,
         settings: Settings,
         largest: usize,
-        config: Overrides,
+        (config, lower): (Overrides, Lower),
         loras: Vec<LoraSpec>,
         progress: &Progress,
     ) -> Result<Self, Error> {
@@ -274,6 +264,7 @@ impl Klein {
             dir,
             settings,
             config,
+            lower,
             loras,
             pipeline,
             tokenizer,
@@ -286,23 +277,18 @@ impl Klein {
             steps,
             hook: None,
         };
+        let pair = (&klein.config, &klein.lower);
         if offload {
             if counting {
                 drop(klein.open_features(progress)?);
                 drop(klein.open_flow(progress)?);
-                drop(Pictures::open(
-                    &klein.dir,
-                    &klein.settings,
-                    [largest, 1],
-                    &klein.config,
-                )?);
             }
         } else {
             klein.features = Some(klein.open_features(progress)?);
             klein.flow = Some(klein.open_flow(progress)?);
-            if counting {
-                let _ = Pictures::open(&klein.dir, &klein.settings, [largest, 1], &klein.config)?;
-            }
+        }
+        if counting {
+            let _ = Pictures::open(&klein.dir, &klein.settings, [largest, 1], pair, progress)?;
         }
         Ok(klein)
     }
@@ -315,8 +301,7 @@ impl Klein {
         }
         let quiet = Progress::default();
         if self.offload {
-            self.flow = None;
-            self.pictures = None;
+            (self.flow, self.pictures) = (None, None);
         }
         let guidance = self.pipeline.guidance;
         let encode = |f: &mut Features| -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
@@ -327,17 +312,11 @@ impl Klein {
             }
             Ok((f.encode(&[prompt])?.remove(0), None))
         };
-        let (text, neg) = match &mut self.features {
-            Some(f) => encode(f)?,
-            None => {
-                let mut f = self.open_features(&quiet)?;
-                let pair = encode(&mut f)?;
-                if !self.offload {
-                    self.features = Some(f);
-                }
-                pair
-            }
+        let features = match &mut self.features {
+            Some(f) => f,
+            None => self.features.insert(self.open_features(&quiet)?),
         };
+        let (text, neg) = encode(features)?;
         if self.offload {
             self.features = None;
         }
@@ -364,7 +343,8 @@ impl Klein {
         }
         if self.pictures.as_ref().is_none_or(|(s, _)| *s != side) {
             self.pictures = None;
-            let p = Pictures::open(&self.dir, &self.settings, [side, 1], &self.config)?;
+            let pair = (&self.config, &self.lower);
+            let p = Pictures::open(&self.dir, &self.settings, [side, 1], pair, &quiet)?;
             self.pictures = Some((side, p));
         }
         let image = self.pictures.as_mut().expect("vae").1.decode(&x)?.remove(0);
@@ -381,7 +361,7 @@ impl Worker<Klein> {
         dir: PathBuf,
         settings: Settings,
         largest: usize,
-        config: Overrides,
+        (config, lower): (Overrides, Lower),
         loras: Vec<LoraSpec>,
         script: Option<PathBuf>,
         progress: Progress,
@@ -389,7 +369,7 @@ impl Worker<Klein> {
         Worker::spawn(move || {
             // The script runtime is not `Send`, so it opens here.
             let hook = script.as_deref().map(Scripted::open).transpose()?;
-            let mut klein = Klein::open(dir, settings, largest, config, loras, &progress)?;
+            let mut klein = Klein::open(dir, settings, largest, (config, lower), loras, &progress)?;
             klein.hook = hook.map(|h| Box::new(h) as Box<dyn Hook>);
             progress.note("klein loaded");
             Ok(klein)

@@ -18,6 +18,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
         dir.as_ref(),
         &tessera_frontend_settings::read(),
         [side, 1],
+        (&Default::default(), &Default::default()),
         &Default::default(),
     )?;
     let started = Instant::now();

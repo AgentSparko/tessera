@@ -2,12 +2,14 @@
 
 use crate::Error;
 use crate::api::Image;
+use crate::flow::Lower;
 use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae::decoder;
 use tessera_engine::form::BF16_FORM;
+use tessera_engine::progress::Progress;
 use tessera_engine::vae::{TAPS, TOKEN};
-use tessera_engine::{Compute, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight};
+use tessera_engine::{Graph, Model, PathSeg, Pins, Settings, Tensor, Weight};
 
 pub struct Pictures {
     model: Model,
@@ -133,33 +135,43 @@ pub(crate) fn rgb_to_rgba(px: &[f32]) -> Vec<u8> {
     rgba
 }
 
+/// Packs VAE weights to BF16 and opens the model.
+pub(crate) fn open_bf16_vae(
+    graph: Graph,
+    mut weights: Vec<Weight>,
+    lower: &Lower,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<Model, Error> {
+    let mut pins = Pins::default();
+    for (meta, weight) in graph.weights.iter().zip(&mut weights) {
+        if meta.ty.shape.0.len() >= 2
+            && let Weight::Floats(tensor) = weight
+        {
+            let name = PathSeg::dotted(&meta.path);
+            let packed = BF16_FORM.pack(tensor.floats()?);
+            *weight = Weight::Packed(BF16_FORM, packed);
+            pins = pins.pin(&name, BF16_FORM);
+        }
+    }
+    let recipe = lower.stage_bf16(pins);
+    let mut model = Model::open(graph, &recipe, settings)?;
+    lower.check("vae", &mut model, progress)?;
+    model.load(&weights)?;
+    Ok(model)
+}
+
 impl Pictures {
     /// The VAE in `dir`, sized for one launch.
     pub fn open(
         dir: &Path,
         settings: &Settings,
         [side, seqs]: [usize; 2],
-        config: &Overrides,
+        (config, lower): (&Overrides, &Lower),
+        progress: &Progress,
     ) -> Result<Self, Error> {
-        let mut d = decoder(dir, [side as u64, seqs as u64], config)?;
-        let mut pins = Pins::default().activations(BF16_FORM);
-        for (meta, weight) in d.graph.weights.iter().zip(&mut d.weights) {
-            if meta.ty.shape.0.len() >= 2
-                && let Weight::Floats(tensor) = weight
-            {
-                let name = PathSeg::dotted(&meta.path);
-                let packed = BF16_FORM.pack(tensor.floats()?);
-                *weight = Weight::Packed(BF16_FORM, packed);
-                pins = pins.pin(&name, BF16_FORM);
-            }
-        }
-        let recipe = Recipe {
-            pins,
-            compute: Compute::Bf16,
-            ..Recipe::default()
-        };
-        let mut model = Model::open(d.graph, &recipe, settings)?;
-        model.load(&d.weights)?;
+        let d = decoder(dir, [side as u64, seqs as u64], config)?;
+        let model = open_bf16_vae(d.graph, d.weights, lower, settings, progress)?;
         let neighbours = d
             .sides
             .iter()
