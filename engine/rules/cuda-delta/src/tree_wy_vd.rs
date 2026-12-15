@@ -141,16 +141,20 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     // Single read-only projection [H_k, H_q] = [K_tilde, Q_tilde] * S_0.
     let mut rhs = vec![vec![0.0f32; dv]; m];
     let mut h_q = vec![vec![0.0f32; dv]; m];
+    let mut cancel = false;
+    let can = |v: f32, l1: f32| l1 > 0.0 && v.abs() < 1e-2 * l1;
     for t in 0..m {
         let (qk_off, v_off, beta) = (t * dk, t * dv, inp.rate[t]);
         for j in 0..dv {
-            let (mut hk, mut hqv) = (0.0f32, 0.0f32);
+            let (mut hk, mut hqv, mut hka, mut hqa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for d in 0..dk {
                 let esv = root_g(t, d) * inp.state0[d * dv + j];
-                hk = inp.k[qk_off + d].mul_add(esv, hk);
-                hqv = inp.q[qk_off + d].mul_add(esv, hqv);
+                let (tk, tq) = (inp.k[qk_off + d] * esv, inp.q[qk_off + d] * esv);
+                (hk, hqv, hka, hqa) = (hk + tk, hqv + tq, hka + tk.abs(), hqa + tq.abs());
             }
-            rhs[t][j] = beta * (inp.v[v_off + j] - hk);
+            let vv = inp.v[v_off + j];
+            cancel |= can(vv - hk, vv.abs() + hka) || can(hqv, hqa);
+            rhs[t][j] = beta * (vv - hk);
             h_q[t][j] = hqv;
         }
     }
@@ -184,28 +188,36 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     let inv = invert_unit_lower(&mat_l);
     let mut u_mat = vec![vec![0.0f32; dv]; m];
     for t in 0..m {
+        let mut u_l1 = vec![0.0f32; dv];
         for j in 0..=t {
             let w = inv[t][j];
             if w == 0.0 {
                 continue;
             }
-            for (dst, &rv) in u_mat[t].iter_mut().zip(&rhs[j]) {
-                *dst = w.mul_add(rv, *dst);
+            for ((dst, l1), &rv) in u_mat[t].iter_mut().zip(&mut u_l1).zip(&rhs[j]) {
+                let term = w * rv;
+                (*dst, *l1) = (*dst + term, *l1 + term.abs());
             }
         }
+        cancel |= u_mat[t].iter().zip(&u_l1).any(|(&u, &l1)| can(u, l1));
     }
     let mut out = vec![0.0f32; m * dv];
     for t in 0..m {
         let o_off = t * dv;
         for v_i in 0..dv {
-            let mut acc = h_q[t][v_i];
+            let (mut acc, mut l1) = (h_q[t][v_i], h_q[t][v_i].abs());
             for j in 0..=t {
                 if ((anc[t] >> j) & 1) != 0 {
-                    acc = mat_cq[t][j].mul_add(u_mat[j][v_i], acc);
+                    let term = mat_cq[t][j] * u_mat[j][v_i];
+                    (acc, l1) = (acc + term, l1 + term.abs());
                 }
             }
+            cancel |= can(acc, l1);
             out[o_off + v_i] = acc * inp.scale;
         }
+    }
+    if cancel {
+        return serial_tree_kda(inp, leaf);
     }
 
     // Reconstruct committed state at `leaf` via rank-|anc(leaf)| update.
@@ -429,6 +441,52 @@ pub fn verify_vd_special() {
     assert_eq!(wyo.out, rfo.out);
     assert_eq!(wyo.leaf_state, rfo.leaf_state);
     assert!(wyo.out[0] == 2.0f32.powi(70) && wyo.leaf_state[0] == 1.0);
+    // Four-row CQ BF16 residual case: S=(-16,0), q=(1,1), k=(1,2^-9).
+    let (mut q4, mut k4, mut s4) = (vec![0.0; 4 * dk], vec![0.0; 4 * dk], vec![0.0; dk * dv]);
+    (s4[0], q4[0], q4[1], k4[0], k4[1]) = (-16.0, 1.0, 1.0, 1.0, 2.0f32.powi(-9));
+    let inp_c = TreeWyInput {
+        q: &q4,
+        k: &k4,
+        v: &vec![0.0; 4 * dv],
+        decay: &vec![0.0; 4 * dk],
+        rate: &[1.0, 0.0, 0.0, 0.0],
+        parents: &[TREE_ROOT, 0, 1, 2],
+        state0: &s4,
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let (wyc, rfc) = (eval_vd_tree(&inp_c, 3), serial_tree_kda(&inp_c, 3));
+    assert_eq!(wyc.out, rfc.out);
+    assert_eq!(wyc.leaf_state, rfc.leaf_state);
+    assert!((wyc.out[0] - 1.0 / 32.0).abs() < 1e-7);
+    let ((cq_hi, cq_lo), (u_hi, u_lo)) = (bf16_hilo(1.0 + 2.0f32.powi(-9)), bf16_hilo(16.0));
+    assert_eq!(
+        -16.0 + cq_hi * u_hi + cq_hi * u_lo + cq_lo * u_hi,
+        1.0 / 32.0
+    );
+    // Cancellation-sensitive erasure S=(2^38, 1), k=(1,0), q=(1,1).
+    let (mut qe, mut ke, mut se) = (vec![0.0; dk], vec![0.0; dk], vec![0.0; dk * dv]);
+    (se[0], se[dv], ke[0], qe[0], qe[1]) = (2.0f32.powi(38), 1.0, 1.0, 1.0, 1.0);
+    let inp_e = TreeWyInput {
+        q: &qe,
+        k: &ke,
+        v: &vec![0.0; dv],
+        decay: &vec![0.0; dk],
+        rate: &[1.0],
+        parents: &[TREE_ROOT],
+        state0: &se,
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let (wye, rfe) = (eval_vd_tree(&inp_e, 0), serial_tree_kda(&inp_e, 0));
+    assert_eq!(wye.out, rfe.out);
+    assert_eq!(wye.leaf_state, rfe.leaf_state);
+    assert_eq!(
+        (wye.out[0], wye.leaf_state[0], wye.leaf_state[dv]),
+        (1.0, 0.0, 1.0)
+    );
     for ts in [
         &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
         &[(2.0f32.powi(-40), -80.0, 1e12)],

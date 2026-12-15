@@ -286,7 +286,11 @@ fn twy_cuda_parity() {
         }
         (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
     };
-    let (mut sd, mut c4) = (vdb(2, 0, 610, Some(0.0)), vdb(4, 2, 611, Some(0.0)));
+    let (mut sd, mut c4, mut u4) = (
+        vdb(2, 0, 610, Some(0.0)),
+        vdb(4, 2, 611, Some(0.0)),
+        vdb(4, 1, 612, Some(0.0)),
+    );
     sp(&mut sd, 0, &[2, 2, 128], &[(0, 1.0)]);
     sp(&mut sd, 1, &[2, 2, 128], &[(0, 1.0), (257, 1.0)]);
     sp(&mut sd, 2, &[2, 4, 128], &[(0, 16.0), (512, -5.875)]);
@@ -296,6 +300,16 @@ fn twy_cuda_parity() {
     sp(&mut c4, 2, &[4, 4, 128], &[]);
     sp(&mut c4, 3, &[4, 4, 128], &[(0, -1.0)]);
     sp(&mut c4, 4, &[4, 4], &[]);
+    // Four-row nonzero update CQ residual regression: S=(-16,0), k=(1,2^-9).
+    let mut su = vdb(1, 0, 613, Some(0.0));
+    sp(&mut su, 0, &[1, 2, 128], &[(0, 1.0)]);
+    sp(&mut su, 1, &[1, 2, 128], &[(0, 1.0)]);
+    sp(&mut su, 2, &[1, 4, 128], &[(0, -16.0)]);
+    (su.0[4], su.1[4]) = pack(&[1, 4], Bf, &[1.0; 4]);
+    sp(&mut u4, 0, &[4, 2, 128], &[(0, 1.0), (1, 1.0)]);
+    sp(&mut u4, 1, &[4, 2, 128], &[(0, 1.0), (1, 2.0f32.powi(-9))]);
+    sp(&mut u4, 2, &[4, 4, 128], &[]);
+    sp(&mut u4, 4, &[4, 4], &[(0, 1.0)]);
     let (pkv, bpk) = (
         lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
         vdb(8, 40, 608, None),
@@ -313,6 +327,10 @@ fn twy_cuda_parity() {
     rok(rvd.as_mut(), &gvr, &mut svd, &sd, "v2_seed");
     rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
     rok(rvd.as_mut(), &gvr, &mut svd, &c4, "v4_cancel");
+    rvd.replan(&lo(&gvd, &[(Rows, 1)], &d_bf).unwrap()).unwrap();
+    rok(rvd.as_mut(), &gvr, &mut svd, &su, "v1_cq_seed");
+    rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
+    rok(rvd.as_mut(), &gvr, &mut svd, &u4, "v4_cq_update");
 }
 
 #[test]
