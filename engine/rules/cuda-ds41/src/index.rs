@@ -1,6 +1,6 @@
 //! CUDA Tensor-Core rule for DeepSeek-V4.1 `Op::SparseIndex`.
 
-use crate::{LOCAL, fmt_code, resolve_cache};
+use crate::{fmt_code, resolve_cache};
 use tessera_cuda_attention::{io_match, kept_stride, page_shift, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
@@ -12,12 +12,18 @@ use tessera_lower::{
 };
 
 const IDX_SRC: &str = include_str!("index.cu");
+const IDX_MX8_CUH: &str = include_str!("index_mx8.cuh");
+const IDX_LOCAL: &[(&str, &str)] = &[
+    ("mla_common.cuh", tessera_cuda_attention::MLA_COMMON_CUH),
+    ("index_mx8.cuh", IDX_MX8_CUH),
+];
 const SCORE_THREADS: usize = 128;
+const MX8_THREADS: usize = 256;
 const SEL_THREADS: usize = 256;
 const SCRATCH_FLOATS: usize = 16 * 1024 * 1024;
 const MAX_PICK: usize = 2048;
 
-tessera_device::device_module!(ds41_idx_mod = Cuda("ds41_index.cu", IDX_SRC, LOCAL));
+tessera_device::device_module!(ds41_idx_mod = Cuda("ds41_index.cu", IDX_SRC, IDX_LOCAL));
 
 tessera_registry::knob_table! {
     kernel "fast_ds41_index";
@@ -34,22 +40,40 @@ fn idx_entry_source(entry: &'static str) -> Source {
     }
 }
 
-fn idx_source(mx8: bool) -> Source {
-    idx_entry_source(if mx8 {
-        "tessera_ds41_idx_batch_mx8"
-    } else {
-        "tessera_ds41_idx_batch"
+fn idx_source(mx8: bool, has_cand: bool) -> Source {
+    idx_entry_source(match (mx8, has_cand) {
+        (true, true) => "tessera_ds41_idx_batch_cand_mx8",
+        (true, false) => "tessera_ds41_idx_batch_mx8",
+        (false, _) => "tessera_ds41_idx_batch",
     })
 }
 
-fn score_source(tc: bool, mx8: bool) -> Source {
-    idx_entry_source(if mx8 {
+fn score_source(tc: bool, mx8: bool, has_cand: bool) -> Source {
+    idx_entry_source(if mx8 && has_cand {
+        "tessera_ds41_idx_score_cand_mx8"
+    } else if mx8 {
         "tessera_ds41_idx_score_mx8"
     } else if tc {
         "tessera_ds41_idx_score_tc"
     } else {
         "tessera_ds41_idx_score_gen"
     })
+}
+
+fn score_threads(mx8: bool, has_cand: bool) -> usize {
+    if mx8 && !has_cand {
+        MX8_THREADS
+    } else {
+        SCORE_THREADS
+    }
+}
+
+fn score_grid_y(rows: usize, mx8: bool, has_cand: bool) -> usize {
+    if mx8 && !has_cand {
+        rows.div_ceil(8)
+    } else {
+        rows
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +222,7 @@ impl IdxCore {
     emits = idx_emits,
     needs = idx_needs(self),
     order = Order::PerConfig,
-    source = idx_source(self.c.mx8),
+    source = idx_source(self.c.mx8, self.c.has_cand),
     launches = idx_launches,
     load = idx_load,
     load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk)),
@@ -263,10 +287,11 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
             c.push_tail_args(&mut args, ctx_param, pshift);
             args
         };
-        let score_y = if c.mx8 { nm.div_ceil(4) } else { nm };
+        let score_y = score_grid_y(nm, c.mx8, c.has_cand);
+        let sth = score_threads(c.mx8, c.has_cand);
         out.push(Launch {
             args: mk(score_mode),
-            shape: Shape::grid((across, score_y), SCORE_THREADS),
+            shape: Shape::grid((across, score_y), sth),
         });
         out.push(Launch {
             args: mk(2),
@@ -299,7 +324,7 @@ fn idx_load(k: &Ds41IdxStep, _: usize) -> Option<Load> {
     emits = sc_emits,
     needs = sc_needs(self),
     order = Order::PerConfig,
-    source = score_source(self.c.tc, self.c.mx8),
+    source = score_source(self.c.tc, self.c.mx8, self.c.has_cand),
     launches = sc_launches,
     load = sc_load,
     load_key = load_key(self.c.key()),
@@ -319,7 +344,7 @@ fn sc_needs(k: &Ds41IdxScore) -> Needs {
     };
     Needs {
         fp16_tile: k.c.tc,
-        ..needs(Backend::Cuda, smem, SCORE_THREADS)
+        ..needs(Backend::Cuda, smem, score_threads(k.c.mx8, k.c.has_cand))
     }
 }
 
@@ -335,7 +360,8 @@ fn sc_launches(k: &Ds41IdxScore, step: &Step) -> Vec<Launch> {
     let c = &k.c;
     let (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across) = c.common_args(step);
     let rows = c.total_rows.most().max(1);
-    let score_y = if c.mx8 { rows.div_ceil(4) } else { rows };
+    let score_y = score_grid_y(rows, c.mx8, c.has_cand);
+    let sth = score_threads(c.mx8, c.has_cand);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -359,7 +385,7 @@ fn sc_launches(k: &Ds41IdxScore, step: &Step) -> Vec<Launch> {
     c.push_tail_args(&mut args, ctx_param, pshift);
     vec![Launch {
         args,
-        shape: Shape::grid((across, score_y), SCORE_THREADS),
+        shape: Shape::grid((across, score_y), sth),
     }]
 }
 
@@ -563,13 +589,12 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
     let tc = id == 128 && ih >= 16 && ih.is_multiple_of(16);
     let mx8 = tc
-        && !cfg.has_cand
         && cfg.ragged
-        && batch >= 2
+        && (cfg.has_cand || batch >= 2)
         && matches!(k_fmt, 2 | 4)
         && tune.mx8() != 0
         && tree.chip.starts_with("sm_12");
-    let score_y = if mx8 { batch.div_ceil(4) } else { batch };
+    let score_y = score_grid_y(batch, mx8, cfg.has_cand);
     let auto_tc = max_cols
         .div_ceil(96usize.div_ceil(score_y).max(1))
         .next_multiple_of(32)

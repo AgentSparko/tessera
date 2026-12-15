@@ -244,6 +244,23 @@ fn ds41_pipeline_graph(c: PipeCfg) -> Graph {
             DType::U32,
         ),
     );
+    let idx2 = push_op(
+        &mut g,
+        Op::SparseIndex(SparseIndex {
+            ratio,
+            topk,
+            cand_topk: 0,
+            has_cand: true,
+            cand_off: topk,
+            block_size: 8,
+            ragged: true,
+        }),
+        vec![idx_q, idx_w, ck, idx, slots, pos],
+        TensorType::new(
+            vec![Rows.into(), DimExpr::Const(u64::from(topk))],
+            DType::U32,
+        ),
+    );
     let out = push_op(
         &mut g,
         Op::DualAttend(DualAttend {
@@ -267,6 +284,10 @@ fn ds41_pipeline_graph(c: PipeCfg) -> Graph {
             Output {
                 role: Role::Candidates,
                 node: idx,
+            },
+            Output {
+                role: Role::Candidates,
+                node: idx2,
             },
         ],
     });
@@ -403,6 +424,17 @@ fn ds41_cuda_parity() {
             assert!(
                 ov >= min_overlap,
                 "{} tc48 overlap={ov} < {min_overlap}",
+                kept.name()
+            );
+            let wi2 = want[2].indices().unwrap();
+            let gi2 = got[2].indices().unwrap();
+            let r2 = 47 * 16;
+            let ws2: BTreeSet<usize> = wi2[r2..r2 + 16].iter().copied().collect();
+            let gs2: BTreeSet<usize> = gi2[r2..r2 + 16].iter().copied().collect();
+            let ov2 = ws2.intersection(&gs2).count() as f64 / ws2.len().max(1) as f64;
+            assert!(
+                ov2 >= min_overlap,
+                "{} tc48 cand overlap={ov2} < {min_overlap}",
                 kept.name()
             );
         }
