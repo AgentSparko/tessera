@@ -86,6 +86,39 @@ fn router_competing_pairs() {
         group_route(&[-1000.0, -1000.0, -999.3068, -2000.0], &z4, 2, 1, 2).ids,
         vec![2, 3]
     );
+    // Astra R8 shifted witness (-51,-99) vs (-52,-52) in both orders.
+    assert_eq!(
+        group_route(&[-51.0, -99.0, -52.0, -52.0], &z4, 2, 1, 2).ids,
+        vec![0, 1]
+    );
+    assert_eq!(
+        group_route(&[-52.0, -52.0, -51.0, -99.0], &z4, 2, 1, 2).ids,
+        vec![2, 3]
+    );
+    // Both sides of ln(2) crossing around y = -51.
+    assert_eq!(
+        group_route(&[-51.0, -51.0, -50.306854, -1000.0], &z4, 2, 1, 2).ids,
+        vec![0, 1]
+    );
+    assert_eq!(
+        group_route(&[-51.0, -51.0, -50.30685, -1000.0], &z4, 2, 1, 2).ids,
+        vec![2, 3]
+    );
+    // Taxicab 5th-order cancellation (1,12) vs (9,10) resolves at p=1024.
+    let (u1, u12) = (f32::from_bits(2), f32::from_bits(24));
+    let (u9, u10, b3) = (f32::from_bits(18), f32::from_bits(20), f32::from_bits(3));
+    assert_eq!(
+        group_route(&[u1, u12, u9, u10], &[b3, 0.0, 0.0, 0.0], 2, 1, 2).ids,
+        vec![1, 0]
+    );
+    assert_eq!(
+        group_route(&[u9, u10, u1, u12], &[0.0, 0.0, b3, 0.0], 2, 1, 2).ids,
+        vec![3, 2]
+    );
+    assert_eq!(
+        group_route(&[-u1, -u12, -u9, -u10], &[-b3, 0.0, 0.0, 0.0], 2, 1, 2).ids,
+        vec![2, 3]
+    );
     let p_gap = group_route(&[0.0, -1000.0], &[0.0, 0.0], 1, 1, 2);
     assert_eq!(p_gap.ids, vec![0, 1]);
     assert_eq!(p_gap.probs, vec![1.0, 0.0]);

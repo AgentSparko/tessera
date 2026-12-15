@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use crate::math::{add_up, mul_down};
+
 /// Little-endian base-`2^32` unsigned integer with no trailing zero limbs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BigUint {
@@ -280,13 +282,13 @@ pub(crate) fn f32_scaled(x: f32, p: usize) -> BigUint {
     if bits == 0 {
         return BigUint::zero();
     }
-    let exp = ((bits >> 23) & 0xff) as i32;
+    let exp = ((bits >> 23) & 0xff) as usize;
     let frac = bits & 0x7f_ffff;
     if exp == 0 {
         BigUint::from_u64(u64::from(frac)).shl_bits(p - 149)
     } else {
         let mant = u64::from((1u32 << 23) | frac);
-        BigUint::from_u64(mant).shl_bits((p as i32 + exp - 150) as usize)
+        BigUint::from_u64(mant).shl_bits(p + exp - 150)
     }
 }
 
@@ -348,7 +350,7 @@ pub(crate) fn big_exp_neg(x_scaled: &BigUint, p: usize) -> (BigUint, BigUint) {
 
 /// Certified `[lo, hi]` bounds for `sigmoid(y)` with `y < -0.5`.
 pub(crate) fn big_sig_neg(y: f32, p: usize) -> (BigUint, BigUint) {
-    if f64::from(-y) * 1.442 > (p + 2) as f64 {
+    if mul_down(f64::from(-y), 1.442) > add_up(p as f64, 2.0) {
         return (BigUint::zero(), BigUint::from_u64(1));
     }
     let x_scaled = f32_scaled(y, p);

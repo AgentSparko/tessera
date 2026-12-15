@@ -3,20 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::big_interval::{BigUint, big_exp_neg, big_half_tanh, big_sig_neg, f32_scaled};
-use crate::math::add_up;
-
-/// Numerically stable sigmoid in `f64` avoiding overflowing reciprocals.
-#[inline]
-fn stable_sigmoid(x: f64) -> f64 {
-    if x.is_nan() {
-        0.0
-    } else if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let ex = x.exp();
-        ex / (1.0 + ex)
-    }
-}
+use crate::math::{add_up, div_up, mul_down, mul_up, sub_down};
 
 /// Numerically stable `ln(sigmoid(x))` avoiding denominator overflow.
 #[inline]
@@ -78,6 +65,20 @@ fn exp_sign(e: &[f64]) -> i8 {
 #[inline]
 fn add_down(a: f64, b: f64) -> f64 {
     -add_up(-a, -b)
+}
+
+/// Outward downward-rounded `f64` division for nonnegative `a`, positive `b`.
+#[inline]
+fn div_down(a: f64, b: f64) -> f64 {
+    if a == 0.0 && b > 0.0 && b.is_finite() {
+        return 0.0;
+    }
+    let q = a / b;
+    if q.is_nan() {
+        f64::NAN
+    } else {
+        q.next_down().max(0.0)
+    }
 }
 
 /// Exact inputs for one expert or top-2 group pair.
@@ -323,7 +324,96 @@ impl RouteScore {
     }
 }
 
-/// Shifted `f64` interval filter for deep negative tails.
+/// Certified zero-libm `f64` bounds for `exp(r) - 1`.
+fn f64_expm1_iv(r: f64) -> (f64, f64) {
+    debug_assert!((0.0..=0.5).contains(&r));
+    if r == 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut t_lo = r;
+    let mut t_hi = r;
+    let mut s_lo = r;
+    let mut s_hi = r;
+    for n in 2..=16 {
+        let nf = n as f64;
+        t_lo = div_down(mul_down(t_lo, r), nf);
+        t_hi = div_up(mul_up(t_hi, r), nf);
+        s_lo = add_down(s_lo, t_lo);
+        s_hi = add_up(s_hi, t_hi);
+    }
+    // For r <= 0.5, tail after n=16 is < t_hi/32.
+    s_hi = add_up(s_hi, div_up(t_hi, 32.0));
+    (s_lo.max(0.0), s_hi)
+}
+
+/// Certified zero-libm `f64` bounds for `sigmoid(u) - 0.5`.
+fn f64_tanh_iv(u: f32) -> (f64, f64) {
+    let (em1_lo, em1_hi) = f64_expm1_iv(f64::from(u));
+    let den_lo_up = add_up(4.0, mul_up(2.0, em1_lo));
+    let den_hi_dn = add_down(4.0, mul_down(2.0, em1_hi));
+    (div_down(em1_lo, den_lo_up), div_up(em1_hi, den_hi_dn))
+}
+
+/// Certified zero-libm `f64` bounds for `exp(-x)` (`x >= 0`).
+fn f64_expneg_iv(x: f64) -> (f64, f64) {
+    debug_assert!(x >= 0.0 && x.is_finite());
+    if x == 0.0 {
+        return (1.0, 1.0);
+    }
+    if x > 700.0 {
+        return (0.0, 1e-303);
+    }
+    let mut r = x;
+    let mut k = 0u32;
+    while r > 0.5 {
+        r *= 0.5;
+        k += 1;
+    }
+    let (em1_lo, em1_hi) = f64_expm1_iv(r);
+    let e_lo = add_down(1.0, em1_lo).max(1.0);
+    let e_hi = add_up(1.0, em1_hi);
+    let mut inv_lo = div_down(1.0, e_hi);
+    let mut inv_hi = div_up(1.0, e_lo).min(1.0);
+    for _ in 0..k {
+        inv_lo = mul_down(inv_lo, inv_lo);
+        inv_hi = mul_up(inv_hi, inv_hi).min(1.0);
+    }
+    (inv_lo, inv_hi)
+}
+
+/// Certified zero-libm `f64` bounds for `sigmoid(y)` (`y < -0.5`).
+fn f64_signeg_iv(y: f32) -> (f64, f64) {
+    let (e_lo, e_hi) = f64_expneg_iv(f64::from(-y));
+    let lo = div_down(e_lo, add_up(1.0, e_lo));
+    let hi = div_up(e_hi, add_down(1.0, e_hi).max(1.0));
+    (lo, hi)
+}
+
+/// Certified zero-libm `f64` bounds for `exp(-max_y) * sigmoid(y)`.
+fn f64_shift_iv(y: f32, max_y: f32) -> (f64, f64) {
+    debug_assert!(y <= max_y && max_y < -50.0);
+    let (e_lo, e_hi) = if y == max_y {
+        (1.0, 1.0)
+    } else {
+        let d_lo = sub_down(f64::from(max_y), f64::from(y)).max(0.0);
+        let d_hi = add_up(f64::from(max_y), -f64::from(y));
+        let lo = if d_hi.is_finite() {
+            f64_expneg_iv(d_hi).0
+        } else {
+            0.0
+        };
+        let hi = if d_lo.is_finite() {
+            f64_expneg_iv(d_lo).1
+        } else {
+            1e-303
+        };
+        (lo, hi)
+    };
+    // For y < -50, 1/(1+exp(y)) lies strictly in (1.next_down(), 1).
+    (mul_down(e_lo, 1.0f64.next_down()), e_hi)
+}
+
+/// Shifted zero-libm `f64` interval filter for deep negative tails.
 fn f64_shifted_filter(terms: &[(i8, TailKind)], max_y: f32) -> Option<Ordering> {
     let mut lo = 0.0f64;
     let mut hi = 0.0f64;
@@ -331,15 +421,7 @@ fn f64_shifted_filter(terms: &[(i8, TailKind)], max_y: f32) -> Option<Ordering> 
         let TailKind::NegTail(y) = kind else {
             unreachable!()
         };
-        let d = f64::from(y) - f64::from(max_y);
-        let (t_lo, t_hi) = if d == 0.0 {
-            (1.0 - 1e-21, 1.0)
-        } else if d >= -700.0 {
-            let e = d.exp();
-            (e * (1.0 - 1e-12), e * (1.0 + 1e-12))
-        } else {
-            (0.0, 1e-303)
-        };
+        let (t_lo, t_hi) = f64_shift_iv(y, max_y);
         if sign > 0 {
             lo = add_down(lo, t_lo);
             hi = add_up(hi, t_hi);
@@ -357,25 +439,14 @@ fn f64_shifted_filter(terms: &[(i8, TailKind)], max_y: f32) -> Option<Ordering> 
     }
 }
 
-/// General certified `f64` interval filter combining `db` and canonical tails.
+/// General zero-libm certified `f64` filter for `db` and tails.
 fn f64_general_filter(db_lo: f64, db_hi: f64, terms: &[(i8, TailKind)]) -> Option<Ordering> {
     let mut lo = db_lo;
     let mut hi = db_hi;
     for &(sign, kind) in terms {
         let (t_lo, t_hi) = match kind {
-            TailKind::Small(u) => {
-                let em1 = f64::from(u).exp_m1();
-                let v = em1 / (2.0 * (2.0 + em1));
-                (v * (1.0 - 1e-12), v * (1.0 + 1e-12))
-            }
-            TailKind::NegTail(y) => {
-                if y >= -700.0 {
-                    let v = stable_sigmoid(f64::from(y));
-                    (v * (1.0 - 1e-12), v * (1.0 + 1e-12))
-                } else {
-                    (0.0, 1e-303)
-                }
-            }
+            TailKind::Small(u) => f64_tanh_iv(u),
+            TailKind::NegTail(y) => f64_signeg_iv(y),
         };
         if sign > 0 {
             lo = add_down(lo, t_lo);
@@ -396,7 +467,8 @@ fn f64_general_filter(db_lo: f64, db_hi: f64, terms: &[(i8, TailKind)]) -> Optio
 
 /// Exact shifted `BigUint` interval refinement for deep negative tails.
 fn big_shifted_cmp(terms: &[(i8, TailKind)], max_y: f32) -> Ordering {
-    for &p in &[256usize, 512, 1024, 2048, 4096, 8192, 16384] {
+    let mut p = 256usize;
+    loop {
         let one_p = BigUint::from_u64(1).shl_bits(p);
         let m_scaled = f32_scaled(max_y, p);
         let mut pos_lo = BigUint::zero();
@@ -411,12 +483,13 @@ fn big_shifted_cmp(terms: &[(i8, TailKind)], max_y: f32) -> Ordering {
             let d_scaled = f32_scaled(y, p).sub(&m_scaled);
             let (e_lo, e_hi) = if d_scaled.is_zero() {
                 (one_p.clone(), one_p.clone())
-            } else if (f64::from(max_y) - f64::from(y)) > (p as f64 + 4.0) * 0.70 {
+            } else if sub_down(f64::from(max_y), f64::from(y)) > mul_up(add_up(p as f64, 4.0), 0.70)
+            {
                 (BigUint::zero(), BigUint::from_u64(1))
             } else {
                 big_exp_neg(&d_scaled, p)
             };
-            let (t_lo, t_hi) = if f64::from(-y) * 1.442 > (p + 2) as f64 {
+            let (t_lo, t_hi) = if mul_down(f64::from(-y), 1.442) > add_up(p as f64, 2.0) {
                 (e_lo.sub_sat_one(), e_hi)
             } else {
                 let (ey_lo, ey_hi) = big_exp_neg(&f32_scaled(y, p), p);
@@ -439,13 +512,14 @@ fn big_shifted_cmp(terms: &[(i8, TailKind)], max_y: f32) -> Ordering {
         if pos_hi.cmp_u(&neg_lo) == Ordering::Less {
             return Ordering::Less;
         }
+        p = p.checked_mul(2).expect("precision overflow");
     }
-    unreachable!("non-cancelled rational sigmoid combination cannot vanish")
 }
 
 /// Exact general `BigUint` interval refinement for arbitrary finite `f32` inputs.
 fn big_general_cmp(biases: [f32; 4], half_bias: i32, terms: &[(i8, TailKind)]) -> Ordering {
-    for &p in &[256usize, 512, 1024, 2048, 4096, 8192, 16384] {
+    let mut p = 256usize;
+    loop {
         let mut pos_lo = BigUint::zero();
         let mut pos_hi = BigUint::zero();
         let mut neg_lo = BigUint::zero();
@@ -492,6 +566,6 @@ fn big_general_cmp(biases: [f32; 4], half_bias: i32, terms: &[(i8, TailKind)]) -
         if pos_hi.cmp_u(&neg_lo) == Ordering::Less {
             return Ordering::Less;
         }
+        p = p.checked_mul(2).expect("precision overflow");
     }
-    unreachable!("non-cancelled rational sigmoid combination cannot vanish")
 }
