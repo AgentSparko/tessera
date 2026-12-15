@@ -176,12 +176,33 @@ class TestLing32Asvd(unittest.TestCase):
         self.assertAlmostEqual(fac_max.weighted_fro_err, 1e308, delta=1e296)
         self.assertAlmostEqual(fac_max.weighted_fro_rel, 0.5, places=12)
 
-        # Astra R3 MINOR waterfill rescaling invariance across extreme scales.
+        # Astra R4 MINOR counterexample: rank-1 all-1e308 matrix has finite 1e154 factors.
+        w_r1 = torch.full((2, 2), 1e308, dtype=torch.float64)
+        fac_r1 = asvd_factorize(w_r1, l_chol=None, d_diag=None, rank=1)
+        self.assertTrue(torch.isfinite(fac_r1.a).all() and torch.isfinite(fac_r1.b).all())
+        self.assertLess(fac_r1.weighted_fro_rel, 1e-12)
+        self.assertEqual(fac_r1.theoretical_tail_err, 0.0)
+
+        # Astra R3 & R4 MINOR waterfill rescaling invariance including adjacent-ULP 2^700.
         for scale in (1e-200, 1.0, 1e200):
             s_a = torch.tensor([1.0, 1.0], dtype=torch.float64) * scale
             s_b = torch.tensor([2.0, 2.0], dtype=torch.float64) * scale
             got = waterfill_ranks([s_a, s_b], target_avg_rank=1, min_rank=0, max_rank=2, step=1)
             self.assertEqual(got, [0, 2], f"scale={scale}: got {got}")
+        for exp in (-700, 0, 700):
+            a = math.ldexp(1.0, exp)
+            b = math.nextafter(a, math.inf)
+            got = waterfill_ranks(
+                [
+                    torch.tensor([a, a], dtype=torch.float64),
+                    torch.tensor([b, b], dtype=torch.float64),
+                ],
+                target_avg_rank=1,
+                min_rank=0,
+                max_rank=2,
+                step=1,
+            )
+            self.assertEqual(got, [0, 2], f"exp={exp}: got {got}")
         # Mixed-scale spectra must still distinguish 1e-200 vs 2e-200 after saturating 1.0.
         mixed = [
             torch.tensor([1.0, 0.0], dtype=torch.float64),

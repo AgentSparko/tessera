@@ -233,17 +233,23 @@ def _scaled_fro_ratio(
         return float("inf")
 
 
-def exact_svd_tall(
+def _scaled_norm_key(t: torch.Tensor) -> Tuple[int, int]:
+    """Exact power-of-two rescaling-invariant `(exp, mantissa)` key for `||t||_2`."""
+    scale, unit = _scaled_norm_parts(t)
+    if scale == 0.0 or unit == 0.0:
+        return (-10**9, 0)
+    m_s, e_s = math.frexp(scale)
+    m_u, e_u = math.frexp(unit)
+    prod = int(math.ldexp(m_s, 53)) * int(math.ldexp(m_u, 53))
+    bits = prod.bit_length()
+    return (e_s + e_u + bits, prod << (106 - bits))
+
+
+def _exact_svd_scaled(
     m: torch.Tensor,
     rank: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact thin SVD M = U diag(S) V^T with scale-normalized Gram acceleration.
-
-    Normalizes M by max(|M|) before Gram/SVD computation so extreme float64
-    scales (e.g. 1e-200 or 1e+200) neither underflow nor overflow M^T M.
-    Uses direct `torch.linalg.svd` whenever `N < K`, `min(N, K) <= 256`, or when
-    normal equations `M^T M` would lose accuracy on retained modes.
-    """
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Exact thin SVD `M = scale * U diag(S_sc) V^T` without overflow on `S`."""
     m64 = m.to(dtype=torch.float64)
     if not torch.isfinite(m64).all():
         raise ValueError("input matrix to exact_svd_tall contains non-finite values")
@@ -252,16 +258,16 @@ def exact_svd_tall(
     k_check = k_eff if rank is None else min(rank, k_eff)
     if k_eff == 0:
         u, s, vh = torch.linalg.svd(m64, full_matrices=False)
-        return u, s, vh.T
+        return u, s, vh.T, 1.0
     scale = float(m64.abs().max().item())
     if scale == 0.0:
         u, s, vh = torch.linalg.svd(m64, full_matrices=False)
-        return u, s, vh.T
+        return u, s, vh.T, 0.0
 
     m_scaled = m64 / scale
     if n < k or k_eff <= 256:
         u, s_sc, vh = torch.linalg.svd(m_scaled, full_matrices=False)
-        return u, s_sc * scale, vh.T
+        return u, s_sc, vh.T, scale
 
     # Candidate fast path via normalized float64 Gram eigendecomposition.
     gram = m_scaled.T @ m_scaled
@@ -272,14 +278,14 @@ def exact_svd_tall(
     s0 = float(s_sc[0]) if s_sc.numel() > 0 else 0.0
     if s0 == 0.0:
         u, s_dir, vh = torch.linalg.svd(m_scaled, full_matrices=False)
-        return u, s_dir * scale, vh.T
+        return u, s_dir, vh.T, scale
 
     # Normal equations square condition number: fall back to direct SVD if any
     # retained singular value is below 1e-6 * s0 (where evals <= 1e-12 * evals[0]).
     s_min_retained = float(s_sc[k_check - 1]) if k_check > 0 else s0
     if s_min_retained <= s0 * 1e-6:
         u, s_dir, vh = torch.linalg.svd(m_scaled, full_matrices=False)
-        return u, s_dir * scale, vh.T
+        return u, s_dir, vh.T, scale
 
     inv_s = torch.where(s_sc > 0.0, 1.0 / s_sc.clamp_min(1e-300), torch.zeros_like(s_sc))
     u = (m_scaled @ v) * inv_s.unsqueeze(0)
@@ -291,7 +297,16 @@ def exact_svd_tall(
     m_norm = _scaled_fro_norm(m_scaled)
     if abs(emp_err - tail_err) > 1e-9 * max(m_norm, 1.0):
         u, s_dir, vh = torch.linalg.svd(m_scaled, full_matrices=False)
-        return u, s_dir * scale, vh.T
+        return u, s_dir, vh.T, scale
+    return u, s_sc, v, scale
+
+
+def exact_svd_tall(
+    m: torch.Tensor,
+    rank: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact thin SVD M = U diag(S) V^T with scale-normalized Gram acceleration."""
+    u, s_sc, v, scale = _exact_svd_scaled(m, rank=rank)
     return u, s_sc * scale, v
 
 
@@ -349,14 +364,19 @@ def asvd_factorize(
     if precomputed_svd is None:
         mw = w64 if l64 is None else (w64 @ l64)
         m = mw * d64.unsqueeze(1)
-        u, s, v = exact_svd_tall(m, rank=rank)
+        u, s_sc, v, svd_scale = _exact_svd_scaled(m, rank=rank)
     else:
-        u, s, v = precomputed_svd
+        u, s_raw, v = precomputed_svd
+        s_raw64 = s_raw.to(dtype=torch.float64)
+        if not torch.isfinite(s_raw64).all():
+            raise ValueError("precomputed singular values contain non-finite entries")
+        svd_scale = float(s_raw64.abs().max().item()) if s_raw64.numel() > 0 else 0.0
+        s_sc = (s_raw64 / svd_scale) if svd_scale > 0.0 else s_raw64
 
     u_r = u[:, :rank]
-    s_r = s[:rank]
+    s_r_sc = s_sc[:rank]
     v_r = v[:, :rank]
-    sqrt_s = torch.sqrt(s_r.clamp_min(0.0))
+    sqrt_s = torch.sqrt(s_r_sc.clamp_min(0.0)) * math.sqrt(svd_scale)
 
     # A_r = D^{-1} U_r S_r^{1/2}
     a_r = (u_r * sqrt_s.unsqueeze(0)) / d64.unsqueeze(1)
@@ -374,8 +394,10 @@ def asvd_factorize(
     b_out = b_r.to(dtype=w.dtype)
 
     # Exact float64 theoretical tail lower bound from Eckart-Young-Mirsky.
-    den_scale, den_unit = _scaled_norm_parts(s)
-    theoretical_tail_err = _scaled_fro_norm(s[rank:]) if rank < s.numel() else 0.0
+    s_sc_norm = _scaled_fro_norm(s_sc)
+    den_scale, den_unit = svd_scale, s_sc_norm
+    tail_sc = _scaled_fro_norm(s_sc[rank:]) if rank < s_sc.numel() else 0.0
+    theoretical_tail_err = 0.0 if (svd_scale == 0.0 or tail_sc == 0.0) else (svd_scale * tail_sc)
 
     # Measure ||D (W - A_out B_out) L||_F directly on the returned factors.
     w_hat = a_out.to(dtype=torch.float64) @ b_out.to(dtype=torch.float64)
@@ -388,7 +410,7 @@ def asvd_factorize(
     return AsvdFactors(
         a=a_out,
         b=b_out,
-        singular_values=s.to(dtype=torch.float64),
+        singular_values=(s_sc * svd_scale).to(dtype=torch.float64),
         weighted_fro_err=weighted_fro_err,
         theoretical_tail_err=theoretical_tail_err,
         weighted_fro_rel=weighted_fro_rel,
@@ -436,26 +458,19 @@ def waterfill_ranks(
     ranks = [min_rank for _ in range(n_layers)]
     used = min_rank * n_layers
 
-    # Greedy exact marginal energy gain per `step`-rank increment (optimal since
-    # singular values are monotonically non-increasing -> concave objective).
-    # Compare log ||slice||_2 so decisions are strictly invariant to rescaling
-    # and never underflow/overflow across extreme or mixed-scale spectra.
+    # Compare exact (exp, mantissa) norm keys without log so adjacent-ULP gains
+    # remain strictly invariant under any power-of-two rescaling.
     s64_list = [s.to(dtype=torch.float64) for s in spectra]
     while used + step <= budget:
         best_l = -1
-        best_gain: Optional[float] = None
+        best_key: Optional[Tuple[int, int]] = None
         for l_idx, s64 in enumerate(s64_list):
             r = ranks[l_idx]
             if r + step > max_rank or r + step > int(s64.numel()):
                 continue
-            sc, unit = _scaled_norm_parts(s64[r : r + step])
-            gain = (
-                float("-inf")
-                if (sc == 0.0 or unit == 0.0)
-                else (math.log(sc) + math.log(unit))
-            )
-            if best_gain is None or gain > best_gain:
-                best_gain = gain
+            key = _scaled_norm_key(s64[r : r + step])
+            if best_key is None or key > best_key:
+                best_key = key
                 best_l = l_idx
         if best_l < 0:
             break
