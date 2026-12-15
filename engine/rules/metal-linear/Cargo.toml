@@ -13,6 +13,7 @@ tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-metal-trellis-a8 = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

@@ -170,6 +170,7 @@ macro_rules! trellis_fns {
 
 crate::trellis_fns!(host_fns);
 
+pub mod int8;
 mod parse;
 pub use parse::{
     MUL1_F16_BOOK, Q7X_BOOK, parse_form, parse_form_cuda, parse_form_half, parse_mix_form,

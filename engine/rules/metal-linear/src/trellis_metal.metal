@@ -29,10 +29,12 @@ enum TmBook : uint {
     TM_BOOK_PMUL1X_F16 = 3u,
     TM_BOOK_PMUL1X = 4u,
     TM_BOOK_MUL1_F16 = 5u,
+    TM_BOOK_PMUL1X_I8 = 6u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
-    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X_F16 || book == TM_BOOK_PMUL1X;
+    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X_F16 || book == TM_BOOK_PMUL1X
+        || book == TM_BOOK_PMUL1X_I8;
 }
 
 // The accumulator factor: f16 books use `128 * half(0x1EEE)`.
@@ -162,16 +164,24 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
     return fma(h, half4(0.0078125h), half4(-11.984375h));
 }
 
+// Two pairs as int8 `(S - 510) / 4`, ties to zero.
+static inline vec<int8_t, 4> tm_decode_pmul1x_i8_2(uint w0, uint w1) {
+    uint2 t = tm_pmul1x_f16_sums(w0, w1) + 0x00030003u;
+    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
+    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+}
+
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
     uint4 s = tm_pmul1x_sums(w0, w1);
     return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
 }
 
 template <uint BOOK>
-static inline half4 tm_decode_pair2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
+static inline auto tm_decode_pair2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
     if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1, lut);
-    if constexpr (BOOK == TM_BOOK_PMUL1X_F16) return tm_decode_pmul1x_f16_2(w0, w1);
-    return tm_decode_pmcgx2(w0, w1);
+    else if constexpr (BOOK == TM_BOOK_PMUL1X_F16) return tm_decode_pmul1x_f16_2(w0, w1);
+    else if constexpr (BOOK == TM_BOOK_PMUL1X_I8) return tm_decode_pmul1x_i8_2(w0, w1);
+    else return tm_decode_pmcgx2(w0, w1);
 }
 
 struct TmWordMap {
@@ -207,9 +217,9 @@ static inline uint tm_extract(uint hi, uint lo) {
 }
 
 // Decodes a tile from ring words at offset `sh`.
-template <uint K2, uint BOOK>
+template <uint K2, uint BOOK, typename V>
 static inline void tm_decode_words(
-    uint w0, uint w1, uint sh, uint rsh, uint rsh3, thread half4 &wa, thread half4 &wb,
+    uint w0, uint w1, uint sh, uint rsh, uint rsh3, thread V &wa, thread V &wb,
     threadgroup const ushort *lut = nullptr, uint w2 = 0u) {
     if constexpr (tm_is_pair(BOOK)) {
         // Four 20-bit fields, `K2` bits apart.
@@ -265,9 +275,9 @@ static inline void tm_decode_words(
 }
 
 // Decodes one SIMD-held tile word.
-template <uint K2, uint BOOK>
+template <uint K2, uint BOOK, typename V>
 static inline void tm_decode_tile(
-    uint raw, TmWordMap wm, thread half4 &wa, thread half4 &wb,
+    uint raw, TmWordMap wm, thread V &wa, thread V &wb,
     const threadgroup ushort *lut = nullptr) {
     uint w0 = simd_shuffle(raw, wm.i0);
     uint w1 = (K2 == 8u) ? raw : simd_shuffle(raw, wm.i1);
@@ -391,10 +401,10 @@ static inline void tm_fetch_tile(
 }
 
 // Decodes fetched tile words into two weight quads.
-template <uint K2, uint BOOK>
+template <uint K2, uint BOOK, typename V>
 static inline void tm_decode_fetched(
     uint a, uint b, uint c, TmWordMap wm, uint sh, uint rsh, uint rsh3,
-    thread half4 &wa, thread half4 &wb, threadgroup const ushort *lut = nullptr) {
+    thread V &wa, thread V &wb, threadgroup const ushort *lut = nullptr) {
     if constexpr (K2 == 8u) tm_decode_tile<8u, BOOK>(a, wm, wa, wb, lut);
     else tm_decode_words<K2, BOOK>(a, b, sh, rsh, rsh3, wa, wb, lut, (K2 > 8u) ? c : 0u);
 }

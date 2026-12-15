@@ -7,6 +7,7 @@ use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
+pub use tessera_mem::trellis::int8::{quantize, weight_code};
 
 /// Device code that `prefill.cu` includes for `DTR_A8` entries.
 pub const A8_CUH: &str = include_str!("a8.cuh");
@@ -165,22 +166,6 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     };
     let stride = if k_bytes >= 32 * 132 * 4 { 132 } else { 128 };
     k_bytes.max(step * 8 * stride * 4)
-}
-
-/// Int8 code of step `S - 510`, ties toward zero.
-pub fn weight_code(d: i32) -> i32 {
-    let e = d + 1;
-    (e - (e >> 31)) >> 2
-}
-
-/// Int8 codes and dequant scale of one rotated span.
-pub fn quantize(v: &[f32]) -> (Vec<i32>, f32) {
-    let amax = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-    let s = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-    let q = v
-        .iter()
-        .map(|x| ((x * s).round_ties_even() as i32).clamp(-127, 127));
-    (q.collect(), amax / 127.0)
 }
 
 /// Rotates rows and quantizes them to int8 tiles with scales.

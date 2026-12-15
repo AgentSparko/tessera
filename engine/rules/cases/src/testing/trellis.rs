@@ -271,6 +271,16 @@ pub fn first_out(runner: &mut dyn Run, inputs: &[Tensor]) -> Vec<f32> {
     got.floats().unwrap().to_vec()
 }
 
+/// Runs `plan` of a `turned` graph on rows `x`.
+pub fn run_turned(plan: Plan, at: &Settings, w: Weight, [suh, svh, x]: &[Tensor; 3]) -> Vec<f32> {
+    let mut runner = open(plan, at).unwrap();
+    let ws = [Weight::Floats(suh.clone()), w, Weight::Floats(svh.clone())];
+    for (i, w) in (0..).zip(ws) {
+        runner.load_weight(i, &w).unwrap();
+    }
+    first_out(&mut *runner, std::slice::from_ref(x))
+}
+
 /// Adds an F32 weight named `name` and its node.
 pub fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     let idx = g.weights.len() as u32;
