@@ -53,6 +53,26 @@ pub use tree::{
     RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack, yoco_tail,
 };
 
+/// Sliding-ring chunk cap from `kv:ring_chunk`, defaulting to `RING_CHUNK`.
+pub fn ring_chunk_cap(knobs: &Knobs) -> usize {
+    knobs.get("kv", "ring_chunk").unwrap_or(RING_CHUNK).max(1)
+}
+
+/// Ring capacity for sliding-window kept `index` under `cap`.
+pub fn sliding_ring_with(g: &Graph, index: u32, cap: usize) -> Option<usize> {
+    tree::sliding_ring_window(g, index, cap).map(|(ring, _)| ring)
+}
+
+/// Max tokens before sliding rings wrap under `knobs`.
+pub fn sliding_ring_slack_with(g: &Graph, knobs: &Knobs) -> usize {
+    let cap = ring_chunk_cap(knobs);
+    (0..g.kept.len() as u32)
+        .filter_map(|i| tree::sliding_ring_window(g, i, cap))
+        .map(|(ring, win)| ring.saturating_sub(win))
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
 use tessera_graph::{DimName, Graph, Size as DimSize};
 use tessera_steps::pack_shape;
 

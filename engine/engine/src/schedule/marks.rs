@@ -200,8 +200,9 @@ impl Engine {
             let mut runs = vec![(slot as usize * width, width)];
             if context > 1 {
                 // A ring holds the last window, wrapped at `context`.
-                let slack =
-                    tessera_lower::sliding_ring(&self.graph, index).map(|_| self.ring_slack);
+                let cap = tessera_lower::ring_chunk_cap(&self.device.knobs);
+                let slack = tessera_lower::sliding_ring_with(&self.graph, index, cap)
+                    .map(|_| self.ring_slack);
                 runs = mark_rows(slot, upto, (context, width), slack)?;
             }
             for (at, elems) in runs {

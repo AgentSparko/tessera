@@ -26,7 +26,7 @@ pub(super) fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
     }
 }
 
-fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
+pub(crate) fn sliding_ring_window(g: &Graph, index: u32, cap: usize) -> Option<(usize, usize)> {
     let k = g.kept.get(index as usize)?;
     let DimExpr::Dim(axis) = k.shape.0.get(1)? else {
         return None;
@@ -56,8 +56,8 @@ fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
         .dims
         .iter()
         .find(|d| d.name == DimName::Rows)
-        .map_or(RING_CHUNK, |d| d.size.max() as usize);
-    let raw = window + rows_max.min(RING_CHUNK);
+        .map_or(cap, |d| d.size.max() as usize);
+    let raw = window + rows_max.min(cap);
     let ring = if rows_max < 64 {
         raw
     } else {
@@ -68,14 +68,14 @@ fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
 
 /// Ring capacity for sliding-window kept `index`, if smaller than context.
 pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
-    sliding_ring_window(g, index).map(|(ring, _)| ring)
+    sliding_ring_window(g, index, RING_CHUNK).map(|(ring, _)| ring)
 }
 
 /// Max tokens written past a boundary before sliding rings wrap.
 pub fn sliding_ring_slack(g: &Graph) -> usize {
     let mut slack = usize::MAX;
     for i in 0..g.kept.len() as u32 {
-        if let Some((ring, window)) = sliding_ring_window(g, i) {
+        if let Some((ring, window)) = sliding_ring_window(g, i, RING_CHUNK) {
             slack = slack.min(ring.saturating_sub(window));
         }
     }
@@ -346,7 +346,7 @@ fn slice_last(tree: &mut Tree<'_>, t: T, first: usize, count: usize) -> T {
 
 /// Sparse KV and dense index kept row widths.
 pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
-    let (sparse, rings) = kept_flags(g);
+    let (sparse, rings) = kept_flags(g, RING_CHUNK);
     let dim_max = |expr: &DimExpr| {
         expr.value(&g.dims, &|name| {
             g.dims.iter().find(|d| d.name == name).map(|d| d.size.max())
@@ -369,7 +369,7 @@ pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
 }
 
 /// Precomputes sparse-kept flags and sliding-ring capacities in one graph pass.
-pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<usize>>) {
+pub(crate) fn kept_flags(g: &Graph, cap: usize) -> (Vec<bool>, Vec<Option<usize>>) {
     let n_kept = g.kept.len();
     if n_kept == 0 {
         return (Vec::new(), Vec::new());
@@ -415,8 +415,8 @@ pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<usize>>) {
         .dims
         .iter()
         .find(|d| d.name == DimName::Rows)
-        .map_or(RING_CHUNK, |d| d.size.max() as usize);
-    let chunk = rows_max.min(RING_CHUNK);
+        .map_or(cap, |d| d.size.max() as usize);
+    let chunk = rows_max.min(cap);
     let kept_rings = (0..n_kept)
         .map(|index| {
             if ring_bad[index] {
@@ -467,7 +467,8 @@ impl<'a> Tree<'a> {
             }
         }
         self.kept_appends = kept_appends;
-        (self.sparse_kept, self.kept_rings) = kept_flags(self.g);
+        (self.sparse_kept, self.kept_rings) =
+            kept_flags(self.g, crate::ring_chunk_cap(&self.knobs));
     }
 
     /// A screened weight's leaves: BF16 rows, then INT4 records.

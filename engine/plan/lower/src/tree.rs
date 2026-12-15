@@ -12,6 +12,7 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
+pub(crate) use own::sliding_ring_window;
 pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
 pub use pin::yoco_tail;
 use std::collections::HashMap;

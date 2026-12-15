@@ -122,7 +122,8 @@ pub use tessera_wasm as wasm;
 
 /// Whether `graph` holds recurrent or sliding-ring slot state.
 pub fn graph_stateful(graph: &Graph) -> bool {
-    graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
+    graph.nodes.iter().any(|n| n.op.recurrent())
+        || schedule::ring_chunk(graph, &tessera_lower::Knobs::default()) > 0
 }
 
 /// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
@@ -421,8 +422,8 @@ impl Engine {
         let taps = width(&graph, full, Role::Taps);
         let vocab = width(&graph, full, Role::Logits);
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
-        let ring_chunk = schedule::ring_chunk(&graph);
-        let ring_slack = tessera_lower::sliding_ring_slack(&graph);
+        let ring_chunk = schedule::ring_chunk(&graph, &device.knobs);
+        let ring_slack = tessera_lower::sliding_ring_slack_with(&graph, &device.knobs);
         let yoco_tail = tessera_lower::yoco_tail(&graph, full);
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
         let stateful = recurrent || ring_chunk > 0;

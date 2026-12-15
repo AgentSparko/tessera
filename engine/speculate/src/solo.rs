@@ -488,10 +488,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
         let mut start = n;
         let mut round = 0usize;
         let max_ctx = solo_max_ctx(target);
+        let ring_cap = target
+            .knob("kv", "ring_chunk")
+            .unwrap_or(tessera_lower::RING_CHUNK);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
-            .min(tessera_lower::RING_CHUNK)
+            .min(ring_cap)
             .min(max_ctx)
             .saturating_sub(1)
             .max(1);

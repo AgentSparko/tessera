@@ -237,7 +237,12 @@ fn probe_shapes(
     let reserve = (max_k("reserve_mib") as u64).saturating_mul(1 << 20);
     let held_reserve = (max_k("held_mib") as u64).saturating_mul(1 << 20);
     let ranks = bucket_ranks(device);
-    let cap = graph_row_cap(g, slots, context, crate::schedule::ring_chunk(g));
+    let cap = graph_row_cap(
+        g,
+        slots,
+        context,
+        crate::schedule::ring_chunk(g, &device.knobs),
+    );
     let bucket_clamped = |raw: usize| {
         let clamped = raw.clamp(1, cap.max(1));
         let bucket = row_bucket_capped(clamped, ranks, cap);
@@ -283,7 +288,8 @@ pub(crate) fn stage_owned(
         .and_then(|(sg, smin)| ranks::build_owned(sg, *smin, true));
     // Probe full KV capacity without initial dynamic-pool capping.
     let probe_dev = device.clone().with_kept_alloc(None);
-    let stateful = g.nodes.iter().any(|n| n.op.recurrent()) || crate::schedule::ring_chunk(&g) > 0;
+    let stateful = g.nodes.iter().any(|n| n.op.recurrent())
+        || crate::schedule::ring_chunk(&g, &device.knobs) > 0;
     let ((prefill, verify), reserve) = probe_shapes(&g, full, (slots, context), device);
     let hi = prefill.max(verify);
     if hi < r0 {
@@ -303,7 +309,12 @@ pub(crate) fn stage_owned(
     let upto = &[Context, Segments];
     let bctx = (
         bucket_ranks(device),
-        graph_row_cap(&g, slots, context, crate::schedule::ring_chunk(&g)),
+        graph_row_cap(
+            &g,
+            slots,
+            context,
+            crate::schedule::ring_chunk(&g, &device.knobs),
+        ),
     );
     let sizes_for = |rows: &[Row], picks: &[u32]| {
         let (mut sizes, _) = launch_of(rows, picks, slots, context, bctx);

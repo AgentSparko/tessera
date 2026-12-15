@@ -43,6 +43,8 @@ tessera_registry::knob_table! {
     keep_percent = 200, knob 100..=1_000;
     // Host MiB snapshots keep free. Unset: min(8 GiB, total/4).
     snap_floor_mib, knob 0..=usize::MAX as u64, dynamic;
+    // Max rows per launch a sliding KV ring reserves.
+    ring_chunk = tessera_lower::RING_CHUNK, knob 64..=65_536;
 }
 
 impl Batch<'_> {
@@ -719,8 +721,10 @@ impl Seq {
 }
 
 /// Launch row limit when `graph` uses sliding KV rings.
-pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
-    let any = (0..graph.kept.len() as u32).any(|i| tessera_lower::sliding_ring(graph, i).is_some());
+pub(crate) fn ring_chunk(graph: &tessera_graph::Graph, knobs: &tessera_lower::Knobs) -> usize {
+    let cap = tessera_lower::ring_chunk_cap(knobs);
+    let any = (0..graph.kept.len() as u32)
+        .any(|i| tessera_lower::sliding_ring_with(graph, i, cap).is_some());
     if !any {
         return 0;
     }
@@ -728,7 +732,5 @@ pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
         .dims
         .iter()
         .find(|d| d.name == tessera_graph::DimName::Rows)
-        .map_or(tessera_lower::RING_CHUNK, |d| {
-            (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
-        })
+        .map_or(cap, |d| (d.size.max() as usize).min(cap))
 }
