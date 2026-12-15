@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.8.1](https://github.com/kindlingai/tessera/compare/v0.8.0...v0.8.1) (2026-12-15)
+
+
+### Features
+
+* **serve:** bind /health early to report model-loader download progress ([#3341](https://github.com/kindlingai/tessera/issues/3341)) ([e89a64b](https://github.com/kindlingai/tessera/commit/e89a64b3d51853a5d07d3b5d2097f6dfcd680208))
+* **speculate-tree:** add Pando Gumbel mix, cost pruning, logits trees, and spec:tree_* knobs ([#3324](https://github.com/kindlingai/tessera/issues/3324)) ([47deed0](https://github.com/kindlingai/tessera/commit/47deed0954ca803f26c0c293ebcfb2d40337efb1))
+* **tune:** add --events-jsonl streaming, cooperative cancel, and hardware/overlay metadata ([#3334](https://github.com/kindlingai/tessera/issues/3334)) ([c4d9417](https://github.com/kindlingai/tessera/commit/c4d94170fea122f35ffcd669730ed0f2e43c5269))
+
+
+### Bug Fixes
+
+* **ci:** simplify tessera canary release and promote workflows ([#3332](https://github.com/kindlingai/tessera/issues/3332)) ([7cc9418](https://github.com/kindlingai/tessera/commit/7cc9418114c92c55d77c798e5a61e6bfeeade1e3))
+* **intel-linear:** store the indexer's cached block keys in the cache's form ([#3313](https://github.com/kindlingai/tessera/issues/3313)) ([46a69ee](https://github.com/kindlingai/tessera/commit/46a69ee2fc98631524cc96ca8cea17b6ef070fb1))
+* **intel-trellis:** pass -fexcess-precision=16 to the narrow sweep only on x86 ([#3336](https://github.com/kindlingai/tessera/issues/3336)) ([f1639ac](https://github.com/kindlingai/tessera/commit/f1639acdcd8c5f41d798a7a9bb544d848a081821))
+* **intel-trellis:** switch fold host fibers with setjmp so fold_k3_bits stays under the timeout ([#3340](https://github.com/kindlingai/tessera/issues/3340)) ([8905188](https://github.com/kindlingai/tessera/commit/890518803a10399b91539d7b48c14bed1512ea99))
+
+
+### Performance
+
+* **cuda-picked:** column-pipeline non-fused cuda_picked_mxfp8_grp4 (grp_rn=4 on sm_121) ([#3315](https://github.com/kindlingai/tessera/issues/3315)) ([c31fa01](https://github.com/kindlingai/tessera/commit/c31fa0174395e79934cb8fd120fafb3b4383f5fb))
+* **intel-trellis:** fold same-expert rows of a picked three-bit launch ([#3338](https://github.com/kindlingai/tessera/issues/3338)) ([520c7ca](https://github.com/kindlingai/tessera/commit/520c7ca13a4a601298b4cc73c82f93f27e4cc8fd))
+* **intel-trellis:** narrow the picked pair on a single path ([#3333](https://github.com/kindlingai/tessera/issues/3333)) ([cc5dc87](https://github.com/kindlingai/tessera/commit/cc5dc87b7ab91a148b4a306b8b8054d10bc43f26))
+* **speculate-guided:** align draft cursor across forced spans ([#3325](https://github.com/kindlingai/tessera/issues/3325)) ([4a0eacf](https://github.com/kindlingai/tessera/commit/4a0eacf72e707d45040f7c19f108a38edc4ae200))
+
 ## [0.8.0](https://github.com/kindlingai/tessera/compare/v0.7.7...v0.8.0) (2026-12-15)
 
 
