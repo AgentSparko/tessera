@@ -188,29 +188,59 @@ def compute_gate_jacobian_diag(
     return rms.clamp_min(eps_d)
 
 
-def exact_svd_tall(m: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact thin SVD M = U diag(S) V^T optimized for N >= K via M^T M eigendecomp.
+def exact_svd_tall(
+    m: torch.Tensor,
+    rank: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact thin SVD M = U diag(S) V^T with residual-checked Gram acceleration.
 
-    For Ling-3.2's [8192, 4096] KDA gate matrices, forming G = M^T M in [4096, 4096]
-    and running symmetric `eigh` is ~4x faster on CPU than full rectangular SVD
-    while returning the exact singular spectrum and top singular vectors.
-    For small matrices (min(N, K) <= 256) or N < K, falls back to direct `linalg.svd`.
+    Uses direct `torch.linalg.svd` whenever `N < K`, `min(N, K) <= 256`, or when
+    normal equations `M^T M` would lose accuracy on retained modes (small singular
+    ratio or reconstruction residual mismatch). Retained modes are never silently
+    truncated.
     """
-    n, k = m.shape
-    if n < k or min(n, k) <= 256:
-        u, s, vh = torch.linalg.svd(m, full_matrices=False)
-        return u, s, vh.T
-    # Float64 Gram eigendecomposition preserves full accuracy for top singular vectors.
     m64 = m.to(dtype=torch.float64)
+    if not torch.isfinite(m64).all():
+        raise ValueError("input matrix to exact_svd_tall contains non-finite values")
+    n, k = m64.shape
+    k_eff = min(n, k)
+    k_check = k_eff if rank is None else min(rank, k_eff)
+    if k_eff == 0 or n < k or k_eff <= 256:
+        u, s, vh = torch.linalg.svd(m64, full_matrices=False)
+        return u, s, vh.T
+
+    # Candidate fast path via float64 Gram eigendecomposition (exact when well-conditioned).
     gram = m64.T @ m64
     evals, evecs = torch.linalg.eigh(gram)
     evals = torch.flip(evals, dims=[0]).clamp_min(0.0)
     v = torch.flip(evecs, dims=[1])
     s = torch.sqrt(evals)
-    # Compute U = M V S^{-1} safely for nonzero singular values.
-    tol = float(s[0]) * 1e-12 if s.numel() > 0 else 0.0
-    inv_s = torch.where(s > tol, 1.0 / s.clamp_min(1e-30), torch.zeros_like(s))
+    s0 = float(s[0]) if s.numel() > 0 else 0.0
+    if s0 == 0.0:
+        return torch.zeros((n, k_eff), dtype=torch.float64, device=m.device), s, v
+
+    # Normal equations square condition number: fall back to direct SVD if any
+    # retained singular value is below 1e-6 * s0 (where evals <= 1e-12 * evals[0]).
+    s_min_retained = float(s[k_check - 1]) if k_check > 0 else s0
+    if s_min_retained <= s0 * 1e-6:
+        u, s_dir, vh = torch.linalg.svd(m64, full_matrices=False)
+        return u, s_dir, vh.T
+
+    inv_s = torch.where(s > 0.0, 1.0 / s.clamp_min(1e-300), torch.zeros_like(s))
     u = (m64 @ v) * inv_s.unsqueeze(0)
+
+    # Verify reconstruction residual on retained modes before accepting Gram fast path.
+    recon = (u[:, :k_check] * s[:k_check].unsqueeze(0)) @ v[:, :k_check].T
+    emp_err = float(torch.linalg.norm(m64 - recon, ord="fro"))
+    tail_err = (
+        math.sqrt(max(float(torch.sum(s[k_check:] * s[k_check:])), 0.0))
+        if k_check < k_eff
+        else 0.0
+    )
+    m_norm = float(torch.linalg.norm(m64, ord="fro"))
+    if abs(emp_err - tail_err) > 1e-9 * max(m_norm, 1.0):
+        u, s_dir, vh = torch.linalg.svd(m64, full_matrices=False)
+        return u, s_dir, vh.T
     return u, s, v
 
 
@@ -225,28 +255,48 @@ def asvd_factorize(
 
     Args:
         w: Weight matrix of shape [N, K] (PyTorch Linear convention: y = x @ W^T).
-        l_chol: Lower-triangular Cholesky factor L of C_x ([K, K]), or None for I.
-        d_diag: Diagonal Jacobian weights D ([N]), or None for 1.
+        l_chol: Lower-triangular nonsingular Cholesky factor L of C_x ([K, K]), or None for I.
+        d_diag: Strictly positive finite diagonal Jacobian weights D ([N]), or None for 1.
         rank: Target bottleneck rank r <= min(N, K).
         precomputed_svd: Optional (U, S, V) of M = D W L to sweep multiple ranks fast.
 
     Returns:
         AsvdFactors with balanced factors A in [N, r], B in [r, K] so W_hat = A @ B.
+        `weighted_fro_err` and `weighted_fro_rel` are measured on the returned
+        factors *after* conversion to `w.dtype`.
     """
     w64 = w.to(dtype=torch.float64)
+    if w64.ndim != 2:
+        raise ValueError(f"w must be 2D [N, K], got shape {tuple(w64.shape)}")
+    if not torch.isfinite(w64).all():
+        raise ValueError("w contains non-finite values")
     n, k = w64.shape
     if not (1 <= rank <= min(n, k)):
         raise ValueError(f"rank={rank} must be in [1, {min(n, k)}]")
 
-    d64 = (
-        torch.ones(n, dtype=torch.float64, device=w.device)
-        if d_diag is None
-        else d_diag.to(dtype=torch.float64)
-    )
+    if d_diag is None:
+        d64 = torch.ones(n, dtype=torch.float64, device=w.device)
+    else:
+        d64 = d_diag.to(dtype=torch.float64)
+        if d64.ndim != 1 or d64.shape[0] != n:
+            raise ValueError(f"d_diag must have shape ({n},), got {tuple(d64.shape)}")
+        if not torch.isfinite(d64).all() or not bool((d64 > 0.0).all()):
+            raise ValueError("d_diag must be finite and strictly positive")
+
+    l64: Optional[torch.Tensor] = None
+    if l_chol is not None:
+        l64 = l_chol.to(dtype=torch.float64)
+        if l64.ndim != 2 or tuple(l64.shape) != (k, k):
+            raise ValueError(
+                f"l_chol must have shape ({k}, {k}), got {tuple(l64.shape)}"
+            )
+        if not torch.isfinite(l64).all() or not bool((torch.diag(l64).abs() > 0.0).all()):
+            raise ValueError("l_chol must be finite with nonzero diagonal")
+
     if precomputed_svd is None:
-        mw = w64 if l_chol is None else (w64 @ l_chol.to(dtype=torch.float64))
+        mw = w64 if l64 is None else (w64 @ l64)
         m = mw * d64.unsqueeze(1)
-        u, s, v = exact_svd_tall(m)
+        u, s, v = exact_svd_tall(m, rank=rank)
     else:
         u, s, v = precomputed_svd
 
@@ -260,29 +310,35 @@ def asvd_factorize(
 
     # B_r = S_r^{1/2} V_r^T L^{-1}  <=>  L^T B_r^T = V_r S_r^{1/2}
     rhs = v_r * sqrt_s.unsqueeze(0)  # [K, r]
-    if l_chol is None:
+    if l64 is None:
         b_r = rhs.T
     else:
-        b_t = torch.linalg.solve_triangular(
-            l_chol.to(dtype=torch.float64).T, rhs, upper=True
-        )
+        b_t = torch.linalg.solve_triangular(l64.T, rhs, upper=True)
         b_r = b_t.T
 
-    # Exact theoretical tail error from Eckart-Young-Mirsky.
+    # Narrow to target weight dtype BEFORE measuring returned-factor error.
+    a_out = a_r.to(dtype=w.dtype)
+    b_out = b_r.to(dtype=w.dtype)
+
+    # Exact float64 theoretical tail lower bound from Eckart-Young-Mirsky.
     total_energy = float(torch.sum(s * s))
     tail_energy = float(torch.sum(s[rank:] * s[rank:])) if rank < s.numel() else 0.0
     theoretical_tail_err = math.sqrt(max(tail_energy, 0.0))
 
-    # Direct verification of ||D (W - A_r B_r) L||_F without materializing huge error twice.
-    w_hat = a_r @ b_r
+    # Measure ||D (W - A_out B_out) L||_F directly on the returned factors.
+    w_hat = a_out.to(dtype=torch.float64) @ b_out.to(dtype=torch.float64)
     diff = w64 - w_hat
-    diff_l = diff if l_chol is None else (diff @ l_chol.to(dtype=torch.float64))
+    diff_l = diff if l64 is None else (diff @ l64)
     weighted_fro_err = float(torch.linalg.norm(diff_l * d64.unsqueeze(1), ord="fro"))
-    weighted_fro_rel = weighted_fro_err / math.sqrt(max(total_energy, 1e-30))
+    weighted_fro_rel = (
+        weighted_fro_err / math.sqrt(total_energy)
+        if total_energy > 0.0
+        else (0.0 if weighted_fro_err == 0.0 else float("inf"))
+    )
 
     return AsvdFactors(
-        a=a_r.to(dtype=w.dtype),
-        b=b_r.to(dtype=w.dtype),
+        a=a_out,
+        b=b_out,
         singular_values=s.to(dtype=torch.float32),
         weighted_fro_err=weighted_fro_err,
         theoretical_tail_err=theoretical_tail_err,
@@ -302,16 +358,34 @@ def waterfill_ranks(
     Minimizes sum_l sum_{j >= r_l} sigma_{l, j}^2 subject to
     mean(r_l) <= target_avg_rank, with each r_l aligned to `step`.
     """
-    n_layers = len(spectra)
-    if n_layers == 0:
-        return []
-    budget = target_avg_rank * n_layers
-    ranks = [min_rank for _ in range(n_layers)]
-    used = min_rank * n_layers
-    if used > budget:
+    if step <= 0:
+        raise ValueError(f"step must be positive, got {step}")
+    if min_rank < 0 or max_rank < min_rank:
+        raise ValueError(f"invalid rank bounds: min_rank={min_rank}, max_rank={max_rank}")
+    if min_rank % step != 0 or max_rank % step != 0:
+        raise ValueError(
+            f"min_rank={min_rank} and max_rank={max_rank} must be multiples of step={step}"
+        )
+    if target_avg_rank < min_rank:
         raise ValueError(
             f"min_rank={min_rank} exceeds target_avg_rank={target_avg_rank}"
         )
+    n_layers = len(spectra)
+    if n_layers == 0:
+        return []
+    for l_idx, s in enumerate(spectra):
+        if s.ndim != 1 or s.numel() == 0:
+            raise ValueError(f"layer {l_idx}: spectrum must be non-empty 1D tensor")
+        if not torch.isfinite(s).all():
+            raise ValueError(f"layer {l_idx}: spectrum contains non-finite values")
+        if min_rank > s.numel():
+            raise ValueError(
+                f"layer {l_idx}: min_rank={min_rank} exceeds spectrum length {s.numel()}"
+            )
+
+    budget = target_avg_rank * n_layers
+    ranks = [min_rank for _ in range(n_layers)]
+    used = min_rank * n_layers
 
     # Greedy exact marginal energy gain per `step`-rank increment (optimal since
     # singular values are monotonically non-increasing -> concave objective).
@@ -334,6 +408,12 @@ def waterfill_ranks(
     return ranks
 
 
+def _mxint8_matrix_bytes(rows: int, inner: int, block: int = 32) -> int:
+    """Exact OCP MXINT8 byte count for `[rows, inner]` accounting for partial blocks."""
+    scale_blocks = (inner + block - 1) // block
+    return rows * (inner + scale_blocks)
+
+
 def tp4_gate_bytes_mb(
     rank: Optional[int],
     n_global: int = LING32_KDA_WIDTH,
@@ -341,19 +421,31 @@ def tp4_gate_bytes_mb(
     tp: int = 4,
     layers: int = LING32_KDA_LAYERS,
 ) -> float:
-    """Exact per-rank MXINT8 MB/step for ONE KDA gate (`f` or `g`) across 63 layers.
+    """Exact per-rank MXINT8 MB/step for ONE KDA gate (`f` or `g`) across layers.
 
-    Full-rank (rank=None): each rank holds [n_global/tp, k_in] = [2048, 4096].
-    Factored (rank=r): B_r ([r, k_in]) replicated + A_r ([n_global/tp, r]) sharded,
-    requiring ZERO extra all-reduce.
+    Validates TP divisibility (`n_global % tp == 0`) and counts exact MXINT8
+    32-element scale blocks (`ceil(inner / 32)` scale bytes per row).
+    Full-rank (rank=None): each rank holds `[n_global/tp, k_in]`.
+    Factored (rank=r): `B_r ([r, k_in])` replicated + `A_r ([n_global/tp, r])` sharded.
     """
+    if tp <= 0:
+        raise ValueError(f"tp must be >= 1, got {tp}")
+    if layers <= 0 or n_global <= 0 or k_in <= 0:
+        raise ValueError(
+            f"layers={layers}, n_global={n_global}, k_in={k_in} must be positive"
+        )
+    if n_global % tp != 0:
+        raise ValueError(f"n_global={n_global} must be divisible by tp={tp}")
     n_local = n_global // tp
     if rank is None:
-        elems = n_local * k_in
+        per_layer_bytes = _mxint8_matrix_bytes(n_local, k_in)
     else:
-        elems = rank * k_in + n_local * rank
-    total_bytes = layers * elems * MXINT8_BYTES_PER_ELEM
-    return total_bytes / 1e6
+        if rank <= 0:
+            raise ValueError(f"rank must be >= 1, got {rank}")
+        per_layer_bytes = _mxint8_matrix_bytes(rank, k_in) + _mxint8_matrix_bytes(
+            n_local, rank
+        )
+    return (layers * per_layer_bytes) / 1e6
 
 
 def bernoulli_kl(p: torch.Tensor, q: torch.Tensor, eps: float = 1e-7) -> float:
@@ -533,7 +625,7 @@ def benchmark_synthetic_ling32(
             m_mat = w64 if l_use is None else (w64 @ l_use)
             if d_use is not None:
                 m_mat = m_mat * d_use.unsqueeze(1)
-            svd_cache = exact_svd_tall(m_mat)
+            svd_cache = exact_svd_tall(m_mat, rank=max(ranks))
 
             for r in ranks:
                 fac = asvd_factorize(
