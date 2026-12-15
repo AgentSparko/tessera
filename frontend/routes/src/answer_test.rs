@@ -499,7 +499,23 @@ fn thinking_off_prefills() {
     let low = json!({"messages": said, "tools": ping, "reasoning_effort": "low"});
     let (prompt, _, budget) = heard(0, chat, low);
     assert!(prompt.ends_with("0.2 hi") && budget.is_none());
-    for bad in [json!(-1), json!(1.5), json!("8")] {
+    for (raw, want) in [
+        (json!("2048"), Some(2048)),
+        (json!(" 0 "), Some(0)),
+        (json!(null), None),
+    ] {
+        let body = json!({"messages": said, "thinking_budget": raw});
+        assert_eq!(heard(0, chat, body).2, want);
+    }
+    for bad in [
+        json!(-1),
+        json!(1.5),
+        json!("-1"),
+        json!("1.5"),
+        json!("x"),
+        json!(""),
+        json!(true),
+    ] {
         let body = json!({"messages": said, "thinking_budget": bad});
         assert_eq!(call(&slots[0], chat, Some(body)).0, 400);
     }

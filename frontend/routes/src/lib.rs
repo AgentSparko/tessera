@@ -226,19 +226,28 @@ pub(crate) fn skip_thinking(
     asked.or(model.default_thinking_budget).or(format)
 }
 
-/// A `thinking_budget`: a whole number of tokens from 0.
+/// A `thinking_budget`: whole tokens from 0, number or string.
 pub(crate) fn thinking_budget<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<u32>, D::Error> {
     let Some(v) = Option::<Value>::deserialize(d)?.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    match v.as_u64().map(u32::try_from) {
-        Some(Ok(n)) => Ok(Some(n)),
-        _ => Err(serde::de::Error::custom(format!(
+    let parsed = match &v {
+        Value::Number(n) => n.as_u64().and_then(|u| u32::try_from(u).ok()),
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| t.parse::<u32>().ok())
+                .flatten()
+        }
+        _ => None,
+    };
+    parsed.map(Some).ok_or_else(|| {
+        serde::de::Error::custom(format!(
             "thinking_budget must be a whole number of tokens from 0, not {v}"
-        ))),
-    }
+        ))
+    })
 }
 
 /// A JSON answer, or the refusal.
