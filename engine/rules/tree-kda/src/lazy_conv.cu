@@ -104,16 +104,48 @@ TESSERA_FN float4 lc_post(float4 s, float eps, float scale, u32 rms_dim) {
 template <bool W_BF16, bool POST_RMS, bool IO_BF16, bool FLUSH_ONLY>
 TESSERA_FN void lconv_run(
     const void* x, const u8* w, const u32* slots, const u32* positions, const u32* parents,
-    const void* prev_x, const u32* prev_pos, const u32* prev_acc_idx, u32 k_acc,
+    const void* prev_x, const u32* prev_slots, const u32* prev_pos, const u32* prev_acc_idx,
+    u32 prev_rows, u32 k_acc,
     const float* state, void* out, float* keep,
     float eps, float scale, u32 rows_peek, u32 seqs, u32 width, u32 rms_dim) {
+    if (blockDim.x != LCONV_THREADS || blockDim.y != 1u || blockDim.z != 1u) return;
+    if (seqs == 0u || width == 0u || (width & 3u) != 0u) return;
+    if constexpr (POST_RMS) {
+        if (rms_dim < 4u || rms_dim > 128u || (rms_dim & (rms_dim - 1u)) != 0u ||
+            (width % rms_dim) != 0u) {
+            return;
+        }
+    }
+    if (k_acc > LCONV_MAX_M) return;
+    u32 lim = FLUSH_ONLY ? 0u : rows_peek;
+    if (lim > LCONV_MAX_M) return;
+    if (k_acc == 0u && lim == 0u) return;
+    u64 io_align = IO_BF16 ? 7ull : 15ull;
+    if (state == nullptr || (reinterpret_cast<u64>(state) & 15ull) != 0ull) return;
+    if (keep != nullptr && (reinterpret_cast<u64>(keep) & 15ull) != 0ull) return;
+    if (k_acc > 0u) {
+        if (prev_rows == 0u || prev_rows > LCONV_MAX_M || prev_x == nullptr ||
+            prev_slots == nullptr || prev_acc_idx == nullptr ||
+            (reinterpret_cast<u64>(prev_x) & io_align) != 0ull) {
+            return;
+        }
+        for (u32 i = 0u; i < k_acc; i++) {
+            if (prev_acc_idx[i] >= prev_rows) return;
+        }
+    }
+    if (lim > 0u) {
+        if (x == nullptr || w == nullptr || slots == nullptr || positions == nullptr ||
+            out == nullptr || (reinterpret_cast<u64>(x) & io_align) != 0ull ||
+            (reinterpret_cast<u64>(out) & io_align) != 0ull ||
+            (reinterpret_cast<u64>(w) & 15ull) != 0ull) {
+            return;
+        }
+    }
+
     u32 s = blockIdx.y;
     if (s >= seqs) return;
     u32 c = (blockIdx.x * LCONV_THREADS + threadIdx.x) << 2u;
     bool on = c < width;
-    u32 lim_acc = (k_acc < LCONV_MAX_M) ? k_acc : LCONV_MAX_M;
-    u32 lim = FLUSH_ONLY ? 0u : ((rows_peek < LCONV_MAX_M) ? rows_peek : LCONV_MAX_M);
-    if (lim_acc == 0u && lim == 0u) return;
 
     u64 st_base = u64(s) * 3ull * u64(width) + u64(c);
     float4 h0 = lc_zero4(), h1 = lc_zero4(), h2 = lc_zero4();
@@ -123,14 +155,15 @@ TESSERA_FN void lconv_run(
         h2 = lc_ld_f4(state + st_base + 2ull * u64(width));
     }
 
-    // Apply step N-1 accepted shift-commit directly in registers.
-    if (lim_acc > 0u) {
+    // Apply slot-filtered step N-1 accepts with duplicate-before-reset order.
+    if (k_acc > 0u) {
         u32 last_p = 0xFFFFFFFFu;
         bool committed = false;
-        for (u32 i = 0u; i < lim_acc; i++) {
+        for (u32 i = 0u; i < k_acc; i++) {
             u32 idx = prev_acc_idx[i];
+            if (prev_slots[idx] != s) continue;
             u32 po = (prev_pos != nullptr) ? prev_pos[idx] : (i + 1u);
-            if (committed && po == last_p && po != 0u) continue;
+            if (committed && po == last_p) continue;
             if (po == 0u) h0 = h1 = h2 = lc_zero4();
             float4 cur = on ? lc_ld_io4<IO_BF16>(prev_x, u64(idx) * u64(width) + u64(c)) : lc_zero4();
             h0 = h1;
@@ -225,12 +258,13 @@ TESSERA_FN void lconv_run(
 #define LCONV_ENTRY(NAME, W_BF16, POST_RMS, IO_BF16, FLUSH_ONLY)                                 \
 extern "C" __global__ __launch_bounds__(LCONV_THREADS, LCONV_MIN_BLOCKS) void NAME(              \
     const void* x, const u8* w, const u32* slots, const u32* positions, const u32* parents,      \
-    const void* prev_x, const u32* prev_pos, const u32* prev_acc_idx, u32 k_acc,                 \
+    const void* prev_x, const u32* prev_slots, const u32* prev_pos, const u32* prev_acc_idx,     \
+    u32 prev_rows, u32 k_acc,                                                                    \
     const float* state, void* out, float* keep,                                                  \
     float eps, float scale, u32 rows_peek, u32 seqs, u32 width, u32 rms_dim) {                   \
     lconv_run<W_BF16, POST_RMS, IO_BF16, FLUSH_ONLY>(                                            \
-        x, w, slots, positions, parents, prev_x, prev_pos, prev_acc_idx, k_acc,                  \
-        state, out, keep, eps, scale, rows_peek, seqs, width, rms_dim);                          \
+        x, w, slots, positions, parents, prev_x, prev_slots, prev_pos, prev_acc_idx,             \
+        prev_rows, k_acc, state, out, keep, eps, scale, rows_peek, seqs, width, rms_dim);        \
 }
 
 LCONV_ENTRY(cuda_conv_lazy_128, false, false, false, false)

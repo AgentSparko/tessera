@@ -1,12 +1,15 @@
-//! Multi-step parity tests for single-pass lazy KDA and conv.
+//! Multi-step, multi-slot, and regression tests for lazy KDA and conv.
 
+use tessera_graph::Bf16;
 use tessera_lower::{Backend, module::bare_bounds};
 use tessera_tree_kda::lazy_commit::{
     ConvStep, KdaStep, LAZY_CONV_CU, LAZY_CONV_ENTRIES, LAZY_KDA_CU, LAZY_KDA_ENTRIES, LazyConvBuf,
-    LazyKdaBuf, lazy_conv_step, lazy_kda_step, serial_conv_peek_commit, serial_kda_peek_commit,
+    LazyConvLaunch, LazyKdaBuf, LazyKdaLaunch, check_conv_launch, check_kda_launch, lazy_conv_step,
+    lazy_kda_step, serial_conv_peek_commit, serial_kda_peek_commit,
 };
 
 const ROOT: u32 = u32::MAX;
+type Case = (usize, Vec<u32>, Vec<u32>, Vec<usize>);
 
 fn det(n: usize, mut s: u64, lo: f32, hi: f32) -> Vec<f32> {
     (0..n)
@@ -16,140 +19,201 @@ fn det(n: usize, mut s: u64, lo: f32, hi: f32) -> Vec<f32> {
         })
         .collect()
 }
-
-fn err_bounds(a: &[f32], b: &[f32]) -> (f32, f32) {
+fn q_bf(xs: Vec<f32>) -> Vec<f32> {
+    xs.into_iter().map(|x| f32::from(Bf16::from(x))).collect()
+}
+/// Returns `(max_abs, max_norm)` where `norm = |a-b|/max(1,|b|)`.
+fn err_b(a: &[f32], b: &[f32]) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
     a.iter()
         .zip(b)
-        .fold((0.0f32, 0.0f32), |(ma, mr), (&x, &y)| {
+        .fold((0.0f32, 0.0f32), |(ma, mn), (&x, &y)| {
             assert!(x.is_finite() && y.is_finite());
             let d = (x - y).abs();
-            (ma.max(d), mr.max(d / y.abs().max(1.0)))
+            (ma.max(d), mn.max(d / y.abs().max(1.0)))
         })
 }
-
 fn lin(m: usize) -> Vec<u32> {
     (0..m)
         .map(|i| if i == 0 { ROOT } else { (i - 1) as u32 })
         .collect()
 }
-
-type Case = (usize, Vec<u32>, Vec<u32>, Vec<usize>);
-
 fn steps() -> Vec<Case> {
+    let (mut out, mut base) = (Vec::new(), 1u32);
+    for m in 1..=4usize {
+        for k in 0..=m {
+            let po = (0..m as u32).map(|i| base + i).collect();
+            out.push((m, lin(m), po, (0..k).collect()));
+            base += k as u32;
+        }
+    }
     let tpa = vec![ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
     let tdp = vec![
         10, 11, 12, 13, 11, 12, 12, 13, 11, 12, 13, 12, 13, 14, 13, 14,
     ];
     let trs = vec![5, 6, 7, 8, 0, 1, 1, 2, 6, 7, 8, 7, 8, 9, 8, 9];
-    vec![
-        (1, vec![ROOT], vec![1], vec![0]),
-        (3, lin(3), vec![2, 3, 4], vec![]),
-        (3, lin(3), vec![2, 3, 4], vec![0, 1]),
-        (
-            8,
-            lin(8),
-            vec![4, 5, 5, 6, 7, 8, 9, 10],
-            vec![0, 1, 2, 3, 4, 5],
-        ),
+    out.extend([
+        (8, lin(8), vec![4, 5, 5, 6, 7, 8, 9, 10], (0..6).collect()),
         (16, tpa.clone(), tdp, vec![0, 8, 11, 12, 13]),
-        (
-            8,
-            lin(8),
-            vec![15, 16, 0, 1, 2, 2, 3, 4],
-            vec![0, 1, 2, 3, 4, 5, 6],
-        ),
+        (8, lin(8), vec![15, 16, 0, 1, 2, 2, 3, 4], (0..7).collect()),
         (16, tpa, trs, vec![0, 4, 6, 7]),
-        (4, lin(4), vec![3, 4, 5, 6], vec![0, 1, 2, 3]),
-    ]
+    ]);
+    out
 }
-
-fn run_kda_seq(decay_lo: f32, seed: u64) {
-    let (h, kvh, dk, dv, sc) = (4, 2, 16, 16, 0.25f32);
-    let init = det(h * dk * dv, seed, -0.25, 0.25);
-    let (mut s_lazy, mut s_ref) = (init.clone(), init);
+fn run_kda(d4: [usize; 4], lo: f32, sd0: u64, bf: bool, cases: &[Case]) {
+    let ([h, kvh, dk, dv], sc) = (d4, 1.0 / (d4[2] as f32).sqrt());
+    let (init, d5) = (det(h * dk * dv, sd0, -0.2, 0.2), [1, h, kvh, dk, dv]);
+    let (mut sl, mut sr) = (init.clone(), init);
     let (mut prev, mut pacc) = (None::<LazyKdaBuf>, Vec::<usize>::new());
-    for (idx, (m, pa, po, acc)) in steps().iter().enumerate() {
-        let sd = seed + 100 * (idx as u64 + 1);
-        let (q, k) = (
-            det(m * kvh * dk, sd + 1, -0.3, 0.3),
-            det(m * kvh * dk, sd + 2, -0.25, 0.25),
-        );
-        let (v, d) = (
-            det(m * h * dv, sd + 3, -0.5, 0.5),
-            det(m * h * dk, sd + 4, decay_lo, -0.02),
-        );
-        let r = det(m * h, sd + 5, 0.05, 0.9);
-        let st = KdaStep {
-            q: &q,
-            k: &k,
-            v: &v,
-            decay: &d,
-            rate: &r,
-            pos: po,
-            parents: pa,
-            scale: sc,
-            heads: h,
-            kv_heads: kvh,
-            dk,
-            dv,
-        };
-        let (ol, nb) = lazy_kda_step(
-            &mut s_lazy,
-            prev.as_ref(),
-            &pacc,
-            Some(&st),
-            [h, kvh, dk, dv],
-        );
-        let or = serial_kda_peek_commit(&mut s_ref, &st, acc);
-        let (ea, er) = err_bounds(&ol, &or);
-        assert!(ea < 1e-5 && er < 1e-5, "step {idx}: abs={ea} rel={er}");
+    let qz = |v| if bf { q_bf(v) } else { v };
+    for (i, (m, pa, po, acc)) in cases.iter().enumerate() {
+        let s = sd0 + 100 * (i as u64 + 1);
+        let q = qz(det(m * kvh * dk, s + 1, -0.25, 0.25));
+        let k = qz(det(m * kvh * dk, s + 2, -0.2, 0.2));
+        let v = qz(det(m * h * dv, s + 3, -0.5, 0.5));
+        let d = qz(det(m * h * dk, s + 4, lo, -0.02));
+        let (r, ss) = (qz(det(m * h, s + 5, 0.05, 0.9)), vec![0u32; *m]);
+        let st = KdaStep::new([&q, &k, &v, &d, &r], [&ss, po, pa], d5, sc);
+        let (ol, nb) = lazy_kda_step(&mut sl, prev.as_ref(), &pacc, Some(&st), d5);
+        let (ea, en) = err_b(&ol, &serial_kda_peek_commit(&mut sr, &st, acc));
+        assert!(ea < 1e-5 && en < 1e-5, "step {i}: abs={ea} norm={en}");
         (prev, pacc) = (Some(nb), acc.clone());
     }
-    let (of, _) = lazy_kda_step(&mut s_lazy, prev.as_ref(), &pacc, None, [h, kvh, dk, dv]);
-    let (sa, sr) = err_bounds(&s_lazy, &s_ref);
-    assert!(
-        of.is_empty() && sa < 1e-5 && sr < 1e-5,
-        "final: abs={sa} rel={sr}"
-    );
+    let (of, _) = lazy_kda_step(&mut sl, prev.as_ref(), &pacc, None, d5);
+    assert!(of.is_empty() && err_b(&sl, &sr).0 < 1e-5 && err_b(&sl, &sr).1 < 1e-5);
 }
 
 #[test]
-fn lazy_kda_parity() {
+fn lazy_commit_parity() {
     assert_eq!(bare_bounds(LAZY_KDA_CU, Backend::Cuda), 0);
     assert_eq!(bare_bounds(LAZY_CONV_CU, Backend::Cuda), 0);
     assert_eq!((LAZY_KDA_ENTRIES.len(), LAZY_CONV_ENTRIES.len()), (3, 6));
     assert!(LAZY_KDA_CU.contains("L2::evict_last"));
-    assert!(LazyKdaBuf::bytes(4, 16, 16, 128, 128) < 16 * 128 * 128 * 4 / 8);
-    run_kda_seq(-5.0, 1001);
-    run_kda_seq(-30.0, 2002);
+    let all = steps();
+    run_kda([4, 2, 16, 16], -5.0, 1001, false, &all);
+    run_kda([4, 2, 16, 16], -30.0, 2002, true, &all);
+    run_kda([2, 1, 128, 128], -5.0, 3003, true, &all[..8]);
+    let (wl, w) = (32usize, det(128, 777, -0.5, 0.5));
+    for (rms, bf) in [(0, false), (16, false), (16, true)] {
+        let init = det(3 * wl, 900 + rms as u64, -1.0, 1.0);
+        let (mut sl, mut sr) = (init.clone(), init);
+        let (mut prev, mut pacc) = (None::<LazyConvBuf>, Vec::<usize>::new());
+        for (i, (m, pa, po, acc)) in all.iter().enumerate() {
+            let raw = det(m * wl, 3000 + i as u64 * 17 + rms as u64, -1.0, 1.0);
+            let (x, ss) = (if bf { q_bf(raw) } else { raw }, vec![0u32; *m]);
+            let st = ConvStep::new(&x, &w, [&ss, po, pa], [1, wl, rms], 1.25);
+            let (ol, nb) = lazy_conv_step(&mut sl, prev.as_ref(), &pacc, Some(&st), 1, wl);
+            assert_eq!(ol, serial_conv_peek_commit(&mut sr, &st, acc));
+            (prev, pacc) = (Some(nb), acc.clone());
+        }
+        let (of, _) = lazy_conv_step(&mut sl, prev.as_ref(), &pacc, None, 1, wl);
+        assert!(of.is_empty() && sl == sr);
+    }
 }
 
 #[test]
-fn lazy_conv_parity() {
-    let (w_len, w) = (32usize, det(128, 777, -0.5, 0.5));
-    for rms in [0usize, 16usize] {
-        let init = det(3 * w_len, 900 + rms as u64, -1.0, 1.0);
-        let (mut s_lazy, mut s_ref) = (init.clone(), init);
-        let (mut prev, mut pacc) = (None::<LazyConvBuf>, Vec::<usize>::new());
-        for (idx, (m, pa, po, acc)) in steps().iter().enumerate() {
-            let x = det(m * w_len, 3000 + idx as u64 * 17 + rms as u64, -1.0, 1.0);
-            let st = ConvStep {
-                x: &x,
-                w: &w,
-                pos: po,
-                parents: pa,
-                width: w_len,
-                rms_dim: rms,
-                eps: 1e-6,
-                scale: 1.25,
-            };
-            let (ol, nb) = lazy_conv_step(&mut s_lazy, prev.as_ref(), &pacc, Some(&st), w_len);
-            let or = serial_conv_peek_commit(&mut s_ref, &st, acc);
-            assert_eq!(ol, or, "conv step {idx} rms={rms}");
-            (prev, pacc) = (Some(nb), acc.clone());
-        }
-        let (of, _) = lazy_conv_step(&mut s_lazy, prev.as_ref(), &pacc, None, w_len);
-        assert!(of.is_empty() && s_lazy == s_ref, "conv final rms={rms}");
+fn lazy_commit_regressions() {
+    // 1. Multi-slot: slot 0 commits, idle slot 1 unchanged.
+    let (dm, sz) = ([2, 2, 1, 128, 16], 2 * 128 * 16);
+    let init = det(2 * sz, 501, -0.2, 0.2);
+    let s1_bits: Vec<u32> = init[sz..].iter().map(|v| v.to_bits()).collect();
+    let (mut skl, mut skr) = (init.clone(), init);
+    let q = det(128, 502, -0.2, 0.2);
+    let k = det(128, 503, 0.1, 0.3);
+    let (v, d, r) = (det(32, 504, 0.2, 0.6), vec![-0.25f32; 256], vec![0.5; 2]);
+    let st0 = KdaStep::new([&q, &k, &v, &d, &r], [&[0], &[1], &[ROOT]], dm, 0.1);
+    let (ok0, pbk) = lazy_kda_step(&mut skl, None, &[], Some(&st0), dm);
+    let rk0 = serial_kda_peek_commit(&mut skr, &st0, &[0]);
+    let _ = lazy_kda_step(&mut skl, Some(&pbk), &[0], None, dm);
+    assert!(err_b(&ok0, &rk0).0 < 1e-5 && err_b(&skl, &skr).0 < 1e-5);
+    let got_bits: Vec<u32> = skl[sz..].iter().map(|x| x.to_bits()).collect();
+    assert_eq!(got_bits, s1_bits);
+    let (wl, cw, x1) = (8usize, det(32, 601, -0.5, 0.5), vec![2.5f32; 8]);
+    let (mut scl, mut scr) = (vec![0.0f32; 48], vec![0.0f32; 48]);
+    let cst0 = ConvStep::new(&x1, &cw, [&[0], &[1], &[ROOT]], [2, wl, 0], 1.0);
+    let (_, pbc) = lazy_conv_step(&mut scl, None, &[], Some(&cst0), 2, wl);
+    let _ = serial_conv_peek_commit(&mut scr, &cst0, &[0]);
+    let _ = lazy_conv_step(&mut scl, Some(&pbc), &[0], None, 2, wl);
+    assert!(scl == scr && scl[24..].iter().all(|&x| x.to_bits() == 0));
+
+    // 2. Consecutive pos==0 duplicate with distinct inputs and poisoned scratch.
+    let (d1, mut dkl, mut dkr) = ([1, 1, 1, 16, 8], vec![1.0f32; 128], vec![1.0f32; 128]);
+    let (q2, k2) = (det(32, 701, 0.1, 0.3), det(32, 702, 0.1, 0.3));
+    let v2 = [vec![1.0f32; 8], vec![9.0f32; 8]].concat();
+    let d2 = [vec![-0.2f32; 16], vec![-3.0f32; 16]].concat();
+    let dk = KdaStep::new(
+        [&q2, &k2, &v2, &d2, &[0.5, 0.9]],
+        [&[0, 0], &[0, 0], &[ROOT, 0]],
+        d1,
+        1.0,
+    );
+    let (odk, mut pbd) = lazy_kda_step(&mut dkl, None, &[], Some(&dk), d1);
+    let rdk = serial_kda_peek_commit(&mut dkr, &dk, &[0, 1]);
+    pbd.c[8..16].fill(f32::NAN);
+    pbd.k[16..32].fill(f32::NAN);
+    pbd.d[16..32].fill(f32::NAN);
+    let _ = lazy_kda_step(&mut dkl, Some(&pbd), &[0, 1], None, d1);
+    assert!(err_b(&odk, &rdk).0 < 1e-5 && err_b(&dkl, &dkr).0 < 1e-5);
+    let (mut dcl, mut dcr) = (vec![0.5f32; 24], vec![0.5f32; 24]);
+    let cx2 = [vec![1.5; wl], vec![-7.0; wl]].concat();
+    let dc = ConvStep::new(&cx2, &cw, [&[0, 0], &[0, 0], &[ROOT, 0]], [1, wl, 0], 1.0);
+    let (odc, pbc2) = lazy_conv_step(&mut dcl, None, &[], Some(&dc), 1, wl);
+    let rdc = serial_conv_peek_commit(&mut dcr, &dc, &[0, 1]);
+    let _ = lazy_conv_step(&mut dcl, Some(&pbc2), &[0, 1], None, 1, wl);
+    assert!(odc == rdc && dcl == dcr && dcl[16..] == vec![1.5f32; wl][..]);
+
+    // 3. Exceptional decays: -inf forgets, NaN propagates, -120/+0.5 match serial.
+    let kz = vec![0.0f32; 32];
+    for dv in [f32::NEG_INFINITY, -120.0, 0.0, 0.5] {
+        let (mut sl, mut sr, dd) = (vec![2.0f32; 128], vec![2.0f32; 128], vec![dv; 32]);
+        let st = KdaStep::new(
+            [&q2, &kz, &v2, &dd, &[0.5, 0.9]],
+            [&[0, 0], &[1, 2], &[ROOT, 0]],
+            d1,
+            1.0,
+        );
+        let (ol, pb) = lazy_kda_step(&mut sl, None, &[], Some(&st), d1);
+        let or = serial_kda_peek_commit(&mut sr, &st, &[0, 1]);
+        let _ = lazy_kda_step(&mut sl, Some(&pb), &[0, 1], None, d1);
+        assert!(err_b(&ol, &or).0 < 1e-5 && err_b(&sl, &sr).0 < 1e-5);
+        assert!(
+            !dv.is_infinite() || (sl.iter().all(|&x| x == 0.0) && ol.iter().all(|&x| x == 0.0))
+        );
     }
+    let (mut snl, mut snr, dn) = (vec![2.0f32; 128], vec![2.0f32; 128], vec![f32::NAN; 16]);
+    let sn = KdaStep::new(
+        [&q2[..16], &k2[..16], &v2[..8], &dn, &[0.5]],
+        [&[0], &[1], &[ROOT]],
+        d1,
+        1.0,
+    );
+    let (onl, pbn) = lazy_kda_step(&mut snl, None, &[], Some(&sn), d1);
+    let onr = serial_kda_peek_commit(&mut snr, &sn, &[0]);
+    let _ = lazy_kda_step(&mut snl, Some(&pbn), &[0], None, d1);
+    assert!(
+        [&onl, &onr, &snl, &snr]
+            .iter()
+            .all(|v| v.iter().all(|x| x.is_nan()))
+    );
+
+    // 4. Checked footprint overflow and host launch validation.
+    assert_eq!(LazyKdaBuf::bytes(usize::MAX / 4 + 1, 1, 0, 0, 1), None);
+    assert!(LazyKdaBuf::bytes(4, 16, 16, 128, 128).unwrap() < 16 * 128 * 128 * 4 / 8);
+    let ok_k = LazyKdaLaunch::new([2, 4, 2, 128, 128], 2, 2, &[0, 1], &[ROOT, 0]);
+    let ok_c = LazyConvLaunch::new([2, 128, 16], 2, 2, &[0, 1], &[ROOT, 0]);
+    assert!(check_kda_launch(&ok_k).is_ok() && check_conv_launch(&ok_c).is_ok());
+    let mut bk = [ok_k; 5];
+    bk[0].heads = 0;
+    bk[1].kv_heads = 3;
+    bk[2].rows_peek = 33;
+    bk[3].prev_acc = &[2];
+    bk[4].block_dim[0] = 64;
+    assert!(bk.iter().all(|b| check_kda_launch(b).is_err()));
+    let mut bc = [ok_c; 5];
+    bc[0].width = 129;
+    bc[1].rms_dim = 6;
+    bc[2].rows_peek = 33;
+    bc[3].prev_acc = &[2];
+    bc[4].align_ok = false;
+    assert!(bc.iter().all(|b| check_conv_launch(b).is_err()));
 }
