@@ -66,42 +66,6 @@ static inline uint tword(uint q, uint w0, uint w1) {
 #define PICKED_WINDOW(WA, WB, H)                                                \
     ((uint)((WA) << (H)) | ((uint)(WB) >> 1u) >> (31u - (H)))
 
-// Both halfwords of one quad share one e4m3 round.
-#define PICKED_NARROW_PAIR(H0, H1) te4m3_fast_f16x2(((H1) << 16u) | (H0))
-
-// 128-point WHT of one block, in registers only.
-
-// Four lane shuffles rotate channel bits 0-3.
-
-// Three butterflies cover bits 4-6 in the `twht` order.
-static inline void picked_wht128_reg(float v[8]) {
-    uint lane = (uint)get_sub_group_local_id();
-#pragma unroll
-    for (uint m = 1u; m < 16u; m <<= 1u) {
-        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
-        }
-    }
-#pragma unroll
-    for (uint b = 1u; b < 8u; b <<= 1u) {
-        float t[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            t[i] = v[i];
-        }
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
-        }
-    }
-#pragma unroll
-    for (uint i = 0u; i < 8u; i++) {
-        v[i] *= TRELLIS_INV_SQRT128;
-    }
-}
-
 // Per-lane window slots of k2 = 8, hoisted once.
 
 // `tstart` is affine in the tile slot, both books.
@@ -171,29 +135,9 @@ static inline uint2 picked_tile_words_v2(global const uint *tw, uint lane) {
 
 // Each book reads the same codebook bits as `tweight`.
 #if TRELLIS_BOOK == BOOK_MCG
-#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
-    do {                                                                        \
-        uint a0_ = (((ST0) * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;         \
-        uint a1_ = (((ST1) * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;         \
-        float2 w_ = te4m3_fast_f16x2(                                           \
-            (TRELLIS_HADD(a1_, a1_ >> 16u) << 16u) |                            \
-            TRELLIS_HADD(a0_, a0_ >> 16u));                                     \
-        (V0) = w_.s0;                                                           \
-        (V1) = w_.s1;                                                           \
-    } while (0)
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1) TRELLIS_TWO_MCG(V0, V1, ST0, ST1)
 #elif TRELLIS_BOOK == BOOK_PMCGX
-#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
-    do {                                                                        \
-        uint pa_ = (ST0) * TRELLIS_MCG, pb_ = (ST0) * TRELLIS_PMCG2;            \
-        uint h0_ = TRELLIS_HADD((pa_ & 0x8FFF8FFFu) ^ 0x3B603B60u,              \
-                                ((pb_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u);    \
-        uint h1_ = TRELLIS_HADD(((pa_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u,     \
-                                (pb_ & 0x8FFF8FFFu) ^ 0x3B603B60u);             \
-        float2 w_ = PICKED_NARROW_PAIR(h0_, h1_);                               \
-        (V0) = w_.s0;                                                           \
-        (V1) = w_.s1;                                                           \
-        (void)(ST1);                                                            \
-    } while (0)
+#define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1) TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1)
 #elif TRELLIS_BOOK == BOOK_MUL1
 #define PICKED_TWO_WEIGHTS_V2(V0, V1, ST0, ST1)                                 \
     do {                                                                        \
@@ -264,7 +208,7 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         xv[2] *= as_float(su.s2); xv[3] *= as_float(su.s3);
         xv[4] *= as_float(su.s4); xv[5] *= as_float(su.s5);
         xv[6] *= as_float(su.s6); xv[7] *= as_float(su.s7);
-        picked_wht128_reg(xv);
+        twht128_reg(xv);
     }
 }
 
@@ -293,69 +237,79 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         }                                                                       \
     } while (0)
 
+// Eight pairs, in pair order, from word and shift triples.
+#define PICKED_PAIRS8(XT, BOOK, STSH, STEP, A0, A1, A2, A3,                     \
+                      WA0, WB0, SH0, WA1, WB1, SH1, WA2, WB2, SH2,              \
+                      WA3, WB3, SH3, WA4, WB4, SH4, WA5, WB5, SH5,              \
+                      WA6, WB6, SH6, WA7, WB7, SH7)                             \
+    PICKED_PAIR_V2(WA0, WB0, SH0, XT, 0u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA1, WB1, SH1, XT, 1u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA2, WB2, SH2, XT, 2u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA3, WB3, SH3, XT, 3u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA4, WB4, SH4, XT, 4u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA5, WB5, SH5, XT, 5u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA6, WB6, SH6, XT, 6u, BOOK, STSH, STEP, A0, A1, A2, A3);    \
+    PICKED_PAIR_V2(WA7, WB7, SH7, XT, 7u, BOOK, STSH, STEP, A0, A1, A2, A3)
+
+// Expands ARGS before M sees them.
+#define PICKED_CALL(M, ARGS) M ARGS
+
+// Per-width tile words, then the triple of each pair.
 #if TRELLIS_K2 == 4u
-#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
-    do {                                                                        \
-        uint q0_ = sub_group_shuffle((W0), ((Q0) + 0u) & 15u);                  \
-        uint q1_ = sub_group_shuffle((W0), ((Q0) + 1u) & 15u);                  \
-        uint q2_ = sub_group_shuffle((W0), ((Q0) + 2u) & 15u);                  \
-        uint q3_ = sub_group_shuffle((W0), ((Q0) + 3u) & 15u);                  \
-        uint s0_ = (R0), s1_ = ((R0) + 16u) & 31u;                              \
-        uint s4_ = (R0) + 4u, s5_ = ((R0) + 20u) & 31u;                         \
-        (void)(W1); (void)(HI);                                                 \
-        PICKED_PAIR_V2(q0_, q1_, s0_, (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s1_, (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s0_, (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, s1_, (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q0_, q1_, s4_, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s5_, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s4_, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, s5_, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-    } while (0)
+#define PICKED_WORDS_V2(W0, W1, Q0, R0, HI)                                     \
+    uint q0_ = sub_group_shuffle((W0), ((Q0) + 0u) & 15u);                      \
+    uint q1_ = sub_group_shuffle((W0), ((Q0) + 1u) & 15u);                      \
+    uint q2_ = sub_group_shuffle((W0), ((Q0) + 2u) & 15u);                      \
+    uint q3_ = sub_group_shuffle((W0), ((Q0) + 3u) & 15u);                      \
+    uint s0_ = (R0), s1_ = ((R0) + 16u) & 31u;                                  \
+    uint s4_ = (R0) + 4u, s5_ = ((R0) + 20u) & 31u;                             \
+    (void)(W1); (void)(HI);
+#define PICKED_TRIPLES_V2(R0)                                                   \
+    q0_, q1_, s0_, q1_, q2_, s1_, q1_, q2_, s0_, q2_, q3_, s1_,                 \
+    q0_, q1_, s4_, q1_, q2_, s5_, q1_, q2_, s4_, q2_, q3_, s5_
 #elif TRELLIS_K2 == 6u
-#define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
-    do {                                                                        \
-        uint i0_ = (Q0);                                                        \
-        uint i1_ = i0_ + 1u; i1_ = i1_ >= 24u ? i1_ - 24u : i1_;                \
-        uint i2_ = i0_ + 2u; i2_ = i2_ >= 24u ? i2_ - 24u : i2_;                \
-        uint i3_ = i0_ + 3u; i3_ = i3_ >= 24u ? i3_ - 24u : i3_;                \
-        uint i4_ = i0_ + 4u; i4_ = i4_ >= 24u ? i4_ - 24u : i4_;                \
-        uint q0_ = tword(i0_, (W0), (W1));                                      \
-        uint q1_ = tword(i1_, (W0), (W1));                                      \
-        uint q2_ = tword(i2_, (W0), (W1));                                      \
-        uint q3_ = tword(i3_, (W0), (W1));                                      \
-        uint q4_ = tword(i4_, (W0), (W1));                                      \
-        uint p3a_ = (HI) ? q3_ : q2_, p3b_ = (HI) ? q4_ : q3_;                  \
-        uint p4a_ = (HI) ? q1_ : q0_, p4b_ = (HI) ? q2_ : q1_;                  \
-        PICKED_PAIR_V2(q0_, q1_, (R0), (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, ((R0) + 24u) & 31u, (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, ((R0) + 16u) & 31u, (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(p3a_, p3b_, ((R0) + 8u) & 31u, (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(p4a_, p4b_, ((R0) + 6u) & 31u, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, ((R0) + 30u) & 31u, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, ((R0) + 22u) & 31u, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q3_, q4_, ((R0) + 14u) & 31u, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-    } while (0)
+#define PICKED_WORDS_V2(W0, W1, Q0, R0, HI)                                     \
+    uint i0_ = (Q0);                                                            \
+    uint i1_ = i0_ + 1u; i1_ = i1_ >= 24u ? i1_ - 24u : i1_;                    \
+    uint i2_ = i0_ + 2u; i2_ = i2_ >= 24u ? i2_ - 24u : i2_;                    \
+    uint i3_ = i0_ + 3u; i3_ = i3_ >= 24u ? i3_ - 24u : i3_;                    \
+    uint i4_ = i0_ + 4u; i4_ = i4_ >= 24u ? i4_ - 24u : i4_;                    \
+    uint q0_ = tword(i0_, (W0), (W1));                                          \
+    uint q1_ = tword(i1_, (W0), (W1));                                          \
+    uint q2_ = tword(i2_, (W0), (W1));                                          \
+    uint q3_ = tword(i3_, (W0), (W1));                                          \
+    uint q4_ = tword(i4_, (W0), (W1));                                          \
+    uint p3a_ = (HI) ? q3_ : q2_, p3b_ = (HI) ? q4_ : q3_;                      \
+    uint p4a_ = (HI) ? q1_ : q0_, p4b_ = (HI) ? q2_ : q1_;
+#define PICKED_TRIPLES_V2(R0)                                                   \
+    q0_, q1_, (R0),                                                             \
+    q1_, q2_, ((R0) + 24u) & 31u,                                               \
+    q2_, q3_, ((R0) + 16u) & 31u,                                               \
+    p3a_, p3b_, ((R0) + 8u) & 31u,                                              \
+    p4a_, p4b_, ((R0) + 6u) & 31u,                                              \
+    q1_, q2_, ((R0) + 30u) & 31u,                                               \
+    q2_, q3_, ((R0) + 22u) & 31u,                                               \
+    q3_, q4_, ((R0) + 14u) & 31u
 #elif TRELLIS_K2 == 8u
+#define PICKED_WORDS_V2(W0, W1, Q0, R0, HI)                                     \
+    uint q0_ = tword(((Q0) + 0u) & 31u, (W0), (W1));                            \
+    uint q1_ = tword(((Q0) + 1u) & 31u, (W0), (W1));                            \
+    uint q2_ = tword(((Q0) + 2u) & 31u, (W0), (W1));                            \
+    uint q3_ = tword(((Q0) + 3u) & 31u, (W0), (W1));                            \
+    uint q4_ = tword(((Q0) + 4u) & 31u, (W0), (W1));                            \
+    uint shhi_ = (R0) + 8u;                                                     \
+    (void)(HI);
+#define PICKED_TRIPLES_V2(R0)                                                   \
+    q0_, q1_, (R0), q1_, q2_, (R0), q2_, q3_, (R0), q3_, q4_, (R0),             \
+    q0_, q1_, shhi_, q1_, q2_, shhi_, q2_, q3_, shhi_, q3_, q4_, shhi_
+#endif
+
 #define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
     do {                                                                        \
-        uint q0_ = tword(((Q0) + 0u) & 31u, (W0), (W1));                        \
-        uint q1_ = tword(((Q0) + 1u) & 31u, (W0), (W1));                        \
-        uint q2_ = tword(((Q0) + 2u) & 31u, (W0), (W1));                        \
-        uint q3_ = tword(((Q0) + 3u) & 31u, (W0), (W1));                        \
-        uint q4_ = tword(((Q0) + 4u) & 31u, (W0), (W1));                        \
-        uint shhi_ = (R0) + 8u;                                                 \
-        (void)(HI);                                                             \
-        PICKED_PAIR_V2(q0_, q1_, (R0), (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, (R0), (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, (R0), (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q3_, q4_, (R0), (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q0_, q1_, shhi_, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, shhi_, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, shhi_, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q3_, q4_, shhi_, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_WORDS_V2(W0, W1, Q0, R0, HI)                                     \
+        PICKED_CALL(PICKED_PAIRS8, (XT, BOOK, STSH, STEP, A0, A1, A2, A3,       \
+                                    PICKED_TRIPLES_V2(R0)));                    \
     } while (0)
-#endif
 
 #if TRELLIS_K2 == 4u || TRELLIS_K2 == 6u || TRELLIS_K2 == 8u
 #define PICKED_BLOCK_V2(X, XROW, SUH, SROW, LANE, W, WBASE, K, N, SIDE, CB, TO, \

@@ -85,30 +85,9 @@ static inline uint tword(uint q, uint w0, uint w1) {
 
 // Narrowed weights of two states, one round.
 #if TRELLIS_BOOK == BOOK_MCG
-#define TRELLIS_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                        \
-        uint a0_ = ((ST0) * TRELLIS_MCG) & 0x8FFF8FFFu;                         \
-        uint a1_ = ((ST1) * TRELLIS_MCG) & 0x8FFF8FFFu;                         \
-        a0_ ^= 0x3B603B60u;                                                     \
-        a1_ ^= 0x3B603B60u;                                                     \
-        float2 w_ = te4m3_fast_f16x2(                                           \
-            (TRELLIS_HADD(a1_, a1_ >> 16u) << 16u) | TRELLIS_HADD(a0_, a0_ >> 16u)); \
-        (V0) = w_.s0;                                                           \
-        (V1) = w_.s1;                                                           \
-    } while (0)
+#define TRELLIS_TWO_WEIGHTS(V0, V1, ST0, ST1) TRELLIS_TWO_MCG(V0, V1, ST0, ST1)
 #elif TRELLIS_BOOK == BOOK_PMCGX
-#define TRELLIS_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                        \
-        uint pa_ = (ST0) * TRELLIS_MCG, pb_ = (ST0) * TRELLIS_PMCG2;            \
-        uint h0_ = TRELLIS_HADD((pa_ & 0x8FFF8FFFu) ^ 0x3B603B60u,              \
-                                ((pb_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u);    \
-        uint h1_ = TRELLIS_HADD(((pa_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u,     \
-                                (pb_ & 0x8FFF8FFFu) ^ 0x3B603B60u);             \
-        float2 w_ = te4m3_fast_f16x2((h1_ << 16u) | h0_);                       \
-        (V0) = w_.s0;                                                           \
-        (V1) = w_.s1;                                                           \
-        (void)(ST1);                                                            \
-    } while (0)
+#define TRELLIS_TWO_WEIGHTS(V0, V1, ST0, ST1) TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1)
 #elif TRELLIS_BOOK == BOOK_MUL1
 #define TRELLIS_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
     do {                                                                        \

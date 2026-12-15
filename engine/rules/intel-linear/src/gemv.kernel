@@ -664,60 +664,18 @@ GEMV_SIG {
         (P1) += DOT_BLK_R(bp_, MX_CHUNK_X(1u)); \
     }
     // Reduce chunk partials across strips and store per column.
+#undef SPLITK_HINT
+#define SPLITK_HINT
 #define MX_STORE_COL(P0, P1, P2, P3, C) \
     { \
-        float v0_ = sub_group_reduce_add(P0); \
-        float v1_ = sub_group_reduce_add(P1); \
-        float v2_ = sub_group_reduce_add(P2); \
-        float v3_ = sub_group_reduce_add(P3); \
-        if (lane == 0u && blk * 4u < n) { \
-            pbuf[sg * 4u + 0u] = v0_; \
-            pbuf[sg * 4u + 1u] = v1_; \
-            pbuf[sg * 4u + 2u] = v2_; \
-            pbuf[sg * 4u + 3u] = v3_; \
-        } \
-        barrier(CLK_LOCAL_MEM_FENCE); \
-        if (sg == 0u) { \
-            uint total_ = nb * 4u; \
-            for (uint cl_ = lane; cl_ < total_; cl_ += 16u) { \
-                uint b2_ = cl_ >> 2u; \
-                uint r2_ = cl_ & 3u; \
-                float tot_ = 0.0f; \
-                for (uint s_ = 0u; s_ < SPLIT_K; s_++) { \
-                    tot_ += pbuf[(b2_ * SPLIT_K + s_) * 4u + r2_]; \
-                } \
-                uint col_ = (get_group_id(0) * nb + b2_) * 4u + (C); \
-                if (col_ < n) { \
-                    store_epi_1(tot_, other, bias_p, out, r0 + r2_, col_, n, mode); \
-                } \
-            } \
-        } \
+        SPLITK_PUT4(blk * 4u < n, P0, P1, P2, P3) \
+        SPLITK_SUM(nb * 4u, 2u, 3u, C, r0 + r2_) \
         barrier(CLK_LOCAL_MEM_FENCE); \
     }
 #define MX_STORE_COL2(P0, P1, C) \
     { \
-        float v0_ = sub_group_reduce_add(P0); \
-        float v1_ = sub_group_reduce_add(P1); \
-        if (lane == 0u && blk * 4u < n) { \
-            pbuf[sg * 4u + 0u] = v0_; \
-            pbuf[sg * 4u + 1u] = v1_; \
-        } \
-        barrier(CLK_LOCAL_MEM_FENCE); \
-        if (sg == 0u) { \
-            uint total_ = nb * 2u; \
-            for (uint cl_ = lane; cl_ < total_; cl_ += 16u) { \
-                uint b2_ = cl_ >> 1u; \
-                uint r2_ = cl_ & 1u; \
-                float tot_ = 0.0f; \
-                for (uint s_ = 0u; s_ < SPLIT_K; s_++) { \
-                    tot_ += pbuf[(b2_ * SPLIT_K + s_) * 4u + r2_]; \
-                } \
-                uint col_ = (get_group_id(0) * nb + b2_) * 4u + (C); \
-                if (col_ < n) { \
-                    store_epi_1(tot_, other, bias_p, out, r0 + r2_, col_, n, mode); \
-                } \
-            } \
-        } \
+        SPLITK_PUT2(blk * 4u < n, P0, P1) \
+        SPLITK_SUM(nb * 2u, 1u, 1u, C, r0 + r2_) \
         barrier(CLK_LOCAL_MEM_FENCE); \
     }
     bool aligned = ((((ulong)wp0) & 3ul) == 0ul) && ((stride & 3ul) == 0ul);

@@ -50,35 +50,6 @@
 
 #if TRELLIS_MOE_V2 == 1u
 
-// 128-point WHT in registers, matching `twht` stage order.
-static inline void moe_wht128(float v[8]) {
-    uint lane = (uint)get_sub_group_local_id();
-#pragma unroll
-    for (uint m = 1u; m < 16u; m <<= 1u) {
-        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
-        }
-    }
-#pragma unroll
-    for (uint b = 1u; b < 8u; b <<= 1u) {
-        float t[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            t[i] = v[i];
-        }
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
-        }
-    }
-#pragma unroll
-    for (uint i = 0u; i < 8u; i++) {
-        v[i] *= TRELLIS_INV_SQRT128;
-    }
-}
-
 // Shuffle word `q` out of a 32-word sub-group window.
 static inline uint moe_word(uint q, uint w0, uint w1) {
     return (q < 16u) ? sub_group_shuffle(w0, q) : sub_group_shuffle(w1, q - 16u);
@@ -249,7 +220,7 @@ static inline float moe_dot_tile(uint w0, uint w1, float xt, uint lane,
                         ulong ch_ = (ulong)(cb_ + (i_ << 4u)) + (ulong)lane;                \
                         xv_[i_] = tloadf(x, xrow + ch_, x_bf) * su_[srow + ch_];            \
                     }                                                                       \
-                    moe_wht128(xv_);                                                        \
+                    twht128_reg(xv_);                                                       \
                     _Pragma("unroll") for (uint i_ = 0u; i_ < 8u; i_++) {                   \
                         sm_red[buf_ + sg][(i_ << 4u) + lane] = xv_[i_];                     \
                     }                                                                       \
@@ -463,8 +434,8 @@ kernel void intel_trellis_fc1(
     if (sg != 0u) {
         return;
     }
-    moe_wht128(g);
-    moe_wht128(u);
+    twht128_reg(g);
+    twht128_reg(u);
     float a[8];
 #pragma unroll
     for (uint j = 0u; j < 8u; j++) {
@@ -474,7 +445,7 @@ kernel void intel_trellis_fc1(
                    gate_capf, gate_clamp, inner_bf, up_cap, gate_cap, act);
         a[j] = act * dsu[ci];
     }
-    moe_wht128(a);
+    twht128_reg(a);
 #pragma unroll
     for (uint j = 0u; j < 8u; j++) {
         mid[(ulong)slot * ffn + (ulong)(col_base + (j << 4u) + lane)] = a[j];
@@ -618,7 +589,7 @@ kernel void intel_trellis_fc1_red(
         float v[8];                                                                  \
         MOE_RED_SG0(acc, v);                                                         \
         if (sg == 0u) {                                                              \
-            moe_wht128(v);                                                           \
+            twht128_reg(v);                                                          \
             float wt = w_bf ? tbf(((global const ushort *)wts)[slot]) : wts[slot];   \
             _Pragma("unroll") for (uint j = 0u; j < 8u; j++) {                       \
                 uint cj = col_base + (j << 4u) + lane;                               \

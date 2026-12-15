@@ -179,3 +179,47 @@ static inline void store_epi_1(
     }
     O_ST1(out, idx, v);
 }
+
+// Split-K: reduce strip partials into pbuf, then barrier.
+#define SPLITK_PUT2(OK, P0, P1) \
+    { \
+        float v0_ = sub_group_reduce_add(P0); \
+        float v1_ = sub_group_reduce_add(P1); \
+        if (lane == 0u && (OK)) { \
+            pbuf[sg * 4u + 0u] = v0_; \
+            pbuf[sg * 4u + 1u] = v1_; \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE);
+#define SPLITK_PUT4(OK, P0, P1, P2, P3) \
+    { \
+        float v0_ = sub_group_reduce_add(P0); \
+        float v1_ = sub_group_reduce_add(P1); \
+        float v2_ = sub_group_reduce_add(P2); \
+        float v3_ = sub_group_reduce_add(P3); \
+        if (lane == 0u && (OK)) { \
+            pbuf[sg * 4u + 0u] = v0_; \
+            pbuf[sg * 4u + 1u] = v1_; \
+            pbuf[sg * 4u + 2u] = v2_; \
+            pbuf[sg * 4u + 3u] = v3_; \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE);
+// Sub-group 0 sums strips per slot. Needs `SPLITK_HINT`.
+#define SPLITK_SUM(TOTAL, SH, MASK, COL, ROW) \
+    if (sg == 0u) { \
+        uint total_ = (TOTAL); \
+        for (uint cl_ = lane; cl_ < total_; cl_ += 16u) { \
+            uint b2_ = cl_ >> (SH); \
+            uint r2_ = cl_ & (MASK); \
+            float tot_ = 0.0f; \
+            SPLITK_HINT \
+            for (uint s_ = 0u; s_ < SPLIT_K; s_++) { \
+                tot_ += pbuf[(b2_ * SPLIT_K + s_) * 4u + r2_]; \
+            } \
+            uint col_ = (get_group_id(0) * nb + b2_) * 4u + (COL); \
+            if (col_ < n) { \
+                store_epi_1(tot_, other, bias_p, out, (ROW), col_, n, mode); \
+            } \
+        } \
+    }

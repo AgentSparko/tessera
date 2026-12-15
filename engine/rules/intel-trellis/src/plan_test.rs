@@ -304,7 +304,7 @@ fn dense_f32_kept() {
 #[test]
 fn prefill_kernel_markers() {
     // WHT128 butterfly keeps the partner-minus-self sign on set lanes.
-    assert!(PREFILL.contains("t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i])"));
+    assert!(crate::COMMON.contains("t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i])"));
     assert!(PREFILL.contains("intel_sub_group_bf16_bf16_matrix_mad_k16"));
     assert!(PREFILL.contains("wht128_simd16"));
     for e in ["PTR_PRE", "PTR_PREP", "DTR_PREP", "PTR_GROUP", "PTR_MIX"] {

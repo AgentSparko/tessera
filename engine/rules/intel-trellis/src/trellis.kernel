@@ -236,6 +236,32 @@ static inline float2 te4m3_fast_f16x2(uint h01) {
     return (float2)(v0, v1);
 }
 
+// MCG weights of two states, one shared round.
+#define TRELLIS_TWO_MCG(V0, V1, ST0, ST1)                                       \
+    do {                                                                        \
+        uint a0_ = (((ST0) * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;         \
+        uint a1_ = (((ST1) * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;         \
+        float2 w_ = te4m3_fast_f16x2(                                           \
+            (TRELLIS_HADD(a1_, a1_ >> 16u) << 16u) |                            \
+            TRELLIS_HADD(a0_, a0_ >> 16u));                                     \
+        (V0) = w_.s0;                                                           \
+        (V1) = w_.s1;                                                           \
+    } while (0)
+
+// PMCGX weights of one state, one shared round.
+#define TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1)                                     \
+    do {                                                                        \
+        uint pa_ = (ST0) * TRELLIS_MCG, pb_ = (ST0) * TRELLIS_PMCG2;            \
+        uint h0_ = TRELLIS_HADD((pa_ & 0x8FFF8FFFu) ^ 0x3B603B60u,              \
+                                ((pb_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u);    \
+        uint h1_ = TRELLIS_HADD(((pa_ >> 16u) & 0x8FFF8FFFu) ^ 0x3B603B60u,     \
+                                (pb_ & 0x8FFF8FFFu) ^ 0x3B603B60u);             \
+        float2 w_ = te4m3_fast_f16x2((h1_ << 16u) | h0_);                       \
+        (V0) = w_.s0;                                                           \
+        (V1) = w_.s1;                                                           \
+        (void)(ST1);                                                            \
+    } while (0)
+
 // mul1's narrowed weight, no call.
 static inline float tmul1_fast(uint st) {
     uint z = st * TRELLIS_MUL1;
@@ -263,9 +289,8 @@ static inline float tpmul1x_fast(uint st, uint odd) {
                                 TRELLIS_MUL1_OFFSET));
 }
 
-// 128-point WHT per SIMD16 sub-group.
-static inline void mix_wht128_reg(float v[8]) {
-    uint lane = (uint)get_sub_group_local_id();
+// Register butterflies over channel bits 4-6.
+static inline void twht_bfly(float v[8]) {
 #pragma unroll
     for (uint b = 1u; b < 8u; b <<= 1u) {
         float t[8];
@@ -278,6 +303,11 @@ static inline void mix_wht128_reg(float v[8]) {
             v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
         }
     }
+}
+
+// Lane shuffles over channel bits 0-3.
+static inline void twht_lanes(float v[8]) {
+    uint lane = (uint)get_sub_group_local_id();
 #pragma unroll
     for (uint m = 1u; m < 16u; m <<= 1u) {
         float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
@@ -286,6 +316,22 @@ static inline void mix_wht128_reg(float v[8]) {
             v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
         }
     }
+}
+
+// 128-point WHT per SIMD16 sub-group.
+static inline void mix_wht128_reg(float v[8]) {
+    twht_bfly(v);
+    twht_lanes(v);
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] *= TRELLIS_INV_SQRT128;
+    }
+}
+
+// The same WHT, lane stages first as in `twht`.
+static inline void twht128_reg(float v[8]) {
+    twht_lanes(v);
+    twht_bfly(v);
 #pragma unroll
     for (uint i = 0u; i < 8u; i++) {
         v[i] *= TRELLIS_INV_SQRT128;

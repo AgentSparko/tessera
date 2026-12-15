@@ -217,25 +217,8 @@ static inline uint slot_j(uint r, uint c) {
 
 // 128-point WHT over one SIMD16 sub-group.
 static inline void wht128_simd16(float v[8], float scale) {
-    uint lane = (uint)get_sub_group_local_id();
-#pragma unroll
-    for (uint b = 1u; b < 8u; b <<= 1u) {
-        float t[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) t[i] = v[i];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
-        }
-    }
-#pragma unroll
-    for (uint m = 1u; m < 16u; m <<= 1u) {
-        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
-        }
-    }
+    twht_bfly(v);
+    twht_lanes(v);
 #pragma unroll
     for (uint i = 0u; i < 8u; i++) v[i] *= scale;
 }
@@ -341,6 +324,42 @@ static inline void prep_body(global const float *x, local const uint *rids,
     prep_pack(xsm, sg, lane, out + tile_off);
 }
 
+// Picked prep tile header: bucket, offset, row counts.
+#if PRE_PAIR
+#define PREP_TILE_META                                                          \
+    uint max_p = min(rows, rows / (2u * bm) + count + 1u);                      \
+    uint b = tiles[4u * t];                                                     \
+    uint off = tiles[4u * t + 1u];                                              \
+    uint nr = tiles[4u * t + 2u];                                               \
+    uint nr1 = tiles[4u * t + 3u];                                              \
+    global const uint *order = tiles + 4u * max_p;                              \
+    ulong tile_off = ((ulong)(2u * t) * nblk + c0) * PRE_FRAG;
+#else
+#define PREP_TILE_META                                                          \
+    uint max_t = min(rows, (rows / bm) + count + 1u);                           \
+    uint b = tiles[3u * t];                                                     \
+    uint off = tiles[3u * t + 1u];                                              \
+    uint nr = tiles[3u * t + 2u];                                               \
+    uint nr1 = 0u;                                                              \
+    global const uint *order = tiles + 3u * max_t;                              \
+    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
+#endif
+// Tile header and row ids of one picked prep group.
+#define PREP_TILE_HEAD                                                          \
+    uint c0 = get_group_id(0);                                                  \
+    uint t = get_group_id(1);                                                   \
+    uint num_t = meta[0];                                                       \
+    if (t >= num_t || bm != PREP_ROWS) return;                                  \
+    global const uint *tiles = meta + 1u;                                       \
+    uint nblk = k >> 7;                                                         \
+    PREP_TILE_META                                                              \
+    if (b >= count) return;                                                     \
+    local uint sm_rids[PREP_ROWS * PRE_TILES];                                  \
+    local ushort xsm[PREP_ROWS * 128u];                                         \
+    uint tid = get_local_id(0);                                                 \
+    if (tid < nr + nr1) sm_rids[tid] = order[off + tid] / repeat;               \
+    barrier(CLK_LOCAL_MEM_FENCE);
+
 // Picked prep: up and gate slots, per-channel su scales.
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -348,37 +367,12 @@ kernel void INTEL_TRELLIS_PTR_PREP(global const float *x, global const uint *met
                                    global const float *su_up, global const float *su_gate,
                                    global uint *out, uint rows, uint k, uint count,
                                    uint repeat, uint first, uint bm, uint x_bf) {
-    uint c0 = get_group_id(0);
-    uint t = get_group_id(1);
-    uint num_t = meta[0];
-    if (t >= num_t || bm != PREP_ROWS) return;
-    global const uint *tiles = meta + 1u;
-    uint nblk = k >> 7;
+    PREP_TILE_HEAD
 #if PRE_PAIR
-    uint max_p = min(rows, rows / (2u * bm) + count + 1u);
-    uint b = tiles[4u * t];
-    uint off = tiles[4u * t + 1u];
-    uint nr = tiles[4u * t + 2u];
-    uint nr1 = tiles[4u * t + 3u];
-    global const uint *order = tiles + 4u * max_p;
     ulong slot_stride = (ulong)(2u * max_p) * nblk * PRE_FRAG;
-    ulong tile_off = ((ulong)(2u * t) * nblk + c0) * PRE_FRAG;
 #else
-    uint max_t = min(rows, (rows / bm) + count + 1u);
-    uint b = tiles[3u * t];
-    uint off = tiles[3u * t + 1u];
-    uint nr = tiles[3u * t + 2u];
-    uint nr1 = 0u;
-    global const uint *order = tiles + 3u * max_t;
     ulong slot_stride = (ulong)max_t * nblk * PRE_FRAG;
-    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
 #endif
-    if (b >= count) return;
-    local uint sm_rids[PREP_ROWS * PRE_TILES];
-    local ushort xsm[PREP_ROWS * 128u];
-    uint tid = get_local_id(0);
-    if (tid < nr + nr1) sm_rids[tid] = order[off + tid] / repeat;
-    barrier(CLK_LOCAL_MEM_FENCE);
     (void)first;
     uint e = b;
     prep_body(x, sm_rids, su_up + (ulong)e * k, 1u, x_bf, out, tile_off, nr, k, c0, xsm);
@@ -404,35 +398,7 @@ kernel void INTEL_TRELLIS_PTR_PREP1(global const float *x, global const uint *me
                                     global const float *su, global uint *out,
                                     uint rows, uint k, uint count, uint repeat,
                                     uint bm, uint x_bf, uint turned) {
-    uint c0 = get_group_id(0);
-    uint t = get_group_id(1);
-    uint num_t = meta[0];
-    if (t >= num_t || bm != PREP_ROWS) return;
-    global const uint *tiles = meta + 1u;
-    uint nblk = k >> 7;
-#if PRE_PAIR
-    uint max_p = min(rows, rows / (2u * bm) + count + 1u);
-    uint b = tiles[4u * t];
-    uint off = tiles[4u * t + 1u];
-    uint nr = tiles[4u * t + 2u];
-    uint nr1 = tiles[4u * t + 3u];
-    global const uint *order = tiles + 4u * max_p;
-    ulong tile_off = ((ulong)(2u * t) * nblk + c0) * PRE_FRAG;
-#else
-    uint max_t = min(rows, (rows / bm) + count + 1u);
-    uint b = tiles[3u * t];
-    uint off = tiles[3u * t + 1u];
-    uint nr = tiles[3u * t + 2u];
-    uint nr1 = 0u;
-    global const uint *order = tiles + 3u * max_t;
-    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
-#endif
-    if (b >= count) return;
-    local uint sm_rids[PREP_ROWS * PRE_TILES];
-    local ushort xsm[PREP_ROWS * 128u];
-    uint tid = get_local_id(0);
-    if (tid < nr + nr1) sm_rids[tid] = order[off + tid] / repeat;
-    barrier(CLK_LOCAL_MEM_FENCE);
+    PREP_TILE_HEAD
     uint e = b;
     // Unturned sites hand `x` in as unread `su`.
     global const float *sup = turned != 0u ? su + (ulong)e * k : su;

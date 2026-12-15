@@ -142,6 +142,21 @@ static inline void mx_v2_zero_row(O_PTR out, ulong base, uint cols, uint n) {
 
 #endif
 
+// One picked pair per group: unowned pairs write zeros.
+#define MX_V2_PICK(BASE, COLS) \
+    uint pair = (uint)get_group_id(1); \
+    uint raw = ids[pair]; \
+    if (raw < first || raw - first >= count) { \
+        if (get_local_id(0) == 0u) { \
+            mx_v2_zero_row(out + (ulong)pair * n, (BASE), (COLS), n); \
+        } \
+        return; \
+    } \
+    m = 1u; \
+    x += (ulong)(pair / repeat) * k; \
+    out += (ulong)pair * n; \
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+
 #else
 
 #define MX_V2_ARGS uint mode
@@ -162,8 +177,27 @@ kernel void INTEL_GEMV_ENTRY( \
     uint k, \
     MX_V2_ARGS)
 
-// One coalesced four-block step for four rows.
+// Weight row and lane block shift for column `col`.
+#define MX_V2_COL \
+    uint n4 = k >> 7u; \
+    global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul); \
+    uint blk = lane >> 2u; \
+    uint sh = ((blk + 1u) & 3u) << 3u;
+
 #if MAX_M >= 4
+// Four x rows and their column partials.
+#define MX_V2_ROWS4 \
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    A_PTR xr0 = x + (ulong)r0 * k; \
+    A_PTR xr1 = x + (ulong)(r0 + 1u) * k; \
+    A_PTR xr2 = x + (ulong)(r0 + 2u) * k; \
+    A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
+#define MX_V2_REDUCE4 \
+    a0 = sub_group_reduce_add(a0); \
+    a1 = sub_group_reduce_add(a1); \
+    a2 = sub_group_reduce_add(a2); \
+    a3 = sub_group_reduce_add(a3);
+// One coalesced four-block step for four rows.
 #define MX_V2_STEP4 \
     ulong base_k = (ulong)g4 << 7u; \
     global const uint *u = (global const uint *)(wr + (ulong)g4 * 132ul); \
@@ -243,34 +277,12 @@ kernel void INTEL_GEMV_ENTRY( \
 
 #if defined(SCHED_SPLIT_K)
 
+#undef SPLITK_HINT
+#define SPLITK_HINT _Pragma("unroll")
 #define MX_V2_SK_FLUSH(A0, A1, A2, A3, ROW_IDX, MORE) \
     { \
-        float s0_ = sub_group_reduce_add(A0); \
-        float s1_ = sub_group_reduce_add(A1); \
-        float s2_ = sub_group_reduce_add(A2); \
-        float s3_ = sub_group_reduce_add(A3); \
-        if (lane == 0u && blk_c * 4u < n) { \
-            pbuf[sg * 4u + 0u] = s0_; \
-            pbuf[sg * 4u + 1u] = s1_; \
-            pbuf[sg * 4u + 2u] = s2_; \
-            pbuf[sg * 4u + 3u] = s3_; \
-        } \
-        barrier(CLK_LOCAL_MEM_FENCE); \
-        if (sg == 0u) { \
-            for (uint cl_ = lane; cl_ < total; cl_ += 16u) { \
-                uint b2_ = cl_ >> 2u; \
-                uint c2_ = cl_ & 3u; \
-                float tot_ = 0.0f; \
-                _Pragma("unroll") \
-                for (uint s_ = 0u; s_ < SPLIT_K; s_++) { \
-                    tot_ += pbuf[(b2_ * SPLIT_K + s_) * 4u + c2_]; \
-                } \
-                uint col_ = (get_group_id(0) * nb + b2_) * 4u + c2_; \
-                if (col_ < n) { \
-                    store_epi_1(tot_, other, bias_p, out, (ROW_IDX), col_, n, mode); \
-                } \
-            } \
-        } \
+        SPLITK_PUT4(blk_c * 4u < n, A0, A1, A2, A3) \
+        SPLITK_SUM(total, 2u, 3u, r2_, (ROW_IDX)) \
         if (MORE) { \
             barrier(CLK_LOCAL_MEM_FENCE); \
         } \
@@ -282,18 +294,7 @@ MX_V2_SIG {
     uint nb = SG_COUNT / SPLIT_K;
 #ifdef PICKED
     // The group owns one pair's blocks, before the combine barrier.
-    uint pair = (uint)get_group_id(1);
-    uint raw = ids[pair];
-    if (raw < first || raw - first >= count) {
-        if (get_local_id(0) == 0u) {
-            mx_v2_zero_row(out + (ulong)pair * n, get_group_id(0) * nb * 4u, nb * 4u, n);
-        }
-        return;
-    }
-    m = 1u;
-    x += (ulong)(pair / repeat) * k;
-    out += (ulong)pair * n;
-    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+    MX_V2_PICK(get_group_id(0) * nb * 4u, nb * 4u)
 #endif
     uint band = sg / SPLIT_K;
     uint strip = sg % SPLIT_K;
@@ -402,23 +403,9 @@ MX_V2_SIG {
     uint lane = get_sub_group_local_id();
 #ifdef PICKED
     // The group owns one column: an unowned pair writes zeros.
-    uint pair = (uint)get_group_id(1);
-    uint raw = ids[pair];
-    if (raw < first || raw - first >= count) {
-        if (get_local_id(0) == 0u) {
-            mx_v2_zero_row(out + (ulong)pair * n, col, 1u, n);
-        }
-        return;
-    }
-    m = 1u;
-    x += (ulong)(pair / repeat) * k;
-    out += (ulong)pair * n;
-    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+    MX_V2_PICK(col, 1u)
 #endif
-    uint n4 = k >> 7u;
-    global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul);
-    uint blk = lane >> 2u;
-    uint sh = ((blk + 1u) & 3u) << 3u;
+    MX_V2_COL
 #if MAX_M >= 4
     local float sm[SG_COUNT * 4u];
 #else
@@ -429,18 +416,11 @@ MX_V2_SIG {
 #endif
 #if MAX_M >= 4
     for (; r0 + 4u <= m; r0 += 4u) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        A_PTR xr0 = x + (ulong)r0 * k;
-        A_PTR xr1 = x + (ulong)(r0 + 1u) * k;
-        A_PTR xr2 = x + (ulong)(r0 + 2u) * k;
-        A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
+        MX_V2_ROWS4
         for (uint g4 = sg; g4 < n4; g4 += SG_COUNT) {
             MX_V2_STEP4
         }
-        a0 = sub_group_reduce_add(a0);
-        a1 = sub_group_reduce_add(a1);
-        a2 = sub_group_reduce_add(a2);
-        a3 = sub_group_reduce_add(a3);
+        MX_V2_REDUCE4
         if (lane == 0u) {
             sm[sg * 4u + 0u] = a0;
             sm[sg * 4u + 1u] = a1;
@@ -510,40 +490,19 @@ MX_V2_SIG {
     }
 #ifdef PICKED
     // `SG_COUNT` columns of one row: unowned pairs write zeros.
-    uint pair = (uint)get_group_id(1);
-    uint raw = ids[pair];
-    if (raw < first || raw - first >= count) {
-        if (get_local_id(0) == 0u) {
-            mx_v2_zero_row(out + (ulong)pair * n, get_group_id(0) * SG_COUNT, SG_COUNT, n);
-        }
-        return;
-    }
-    m = 1u;
-    x += (ulong)(pair / repeat) * k;
-    out += (ulong)pair * n;
-    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+    MX_V2_PICK(get_group_id(0) * SG_COUNT, SG_COUNT)
 #endif
-    uint n4 = k >> 7u;
-    global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul);
-    uint blk = lane >> 2u;
-    uint sh = ((blk + 1u) & 3u) << 3u;
+    MX_V2_COL
 #if MAX_M > 1
     uint r0 = 0u;
 #endif
 #if MAX_M >= 4
     for (; r0 + 4u <= m; r0 += 4u) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        A_PTR xr0 = x + (ulong)r0 * k;
-        A_PTR xr1 = x + (ulong)(r0 + 1u) * k;
-        A_PTR xr2 = x + (ulong)(r0 + 2u) * k;
-        A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
+        MX_V2_ROWS4
         for (uint g4 = 0u; g4 < n4; g4++) {
             MX_V2_STEP4
         }
-        a0 = sub_group_reduce_add(a0);
-        a1 = sub_group_reduce_add(a1);
-        a2 = sub_group_reduce_add(a2);
-        a3 = sub_group_reduce_add(a3);
+        MX_V2_REDUCE4
         if (lane == 0u) {
             store_epi_1(a0, other, bias_p, out, r0, col, n, mode);
             store_epi_1(a1, other, bias_p, out, r0 + 1u, col, n, mode);
