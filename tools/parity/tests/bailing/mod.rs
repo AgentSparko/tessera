@@ -1,5 +1,7 @@
 //! Ling (`bailing_hybrid`) parity suite.
 
+mod gates_test;
+
 use tessera_models::bailing::{Config, Moe, program, stepper};
 use tessera_parity::{Spec, Stepper, suite};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe as MoeRegion, Named};
