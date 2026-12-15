@@ -468,10 +468,8 @@ fn sched_flow() {
     assert!(matches!(rx2.recv().unwrap(), SpeechStep::Chunk(c) if c.frames == 1));
     drop(sc);
     let g = tr.lock().unwrap();
-    let li = g.log.iter().position(|e| e == "launch:[0]:1").unwrap();
     assert_eq!(&g.dec[..5], &[1, 1, 2, 2, 1]);
-    assert_eq!(&g.log[li..li + 3], ["launch:[0]:1", "bb:[0]", "finish"]);
-    assert!(g.off.contains(&0));
+    assert!(g.off.contains(&overlapped_slot(&g.log)));
     let (sc2, tr2) = spawn_fake(Some(2));
     let (tx3, rx3) = mpsc::channel();
     sc2.synthesize(vec![5], 1, p, Box::new(move |s| tx3.send(s).is_ok()))
@@ -481,9 +479,25 @@ fn sched_flow() {
         .any(|s| matches!(s, SpeechStep::Error { .. }));
     assert!(err);
     drop(sc2);
-    let g2 = tr2.lock().unwrap();
-    let ei = g2.log.iter().position(|e| e == "launch:[0]:1").unwrap();
-    assert_eq!(&g2.log[ei..ei + 3], ["launch:[0]:1", "bb:[0]", "finish"]);
+    overlapped_slot(&tr2.lock().unwrap().log);
+}
+
+/// Returns the slot whose first launch overlaps one backbone step.
+fn overlapped_slot(log: &[String]) -> usize {
+    let at = log.iter().position(|e| e.starts_with("launch:[")).unwrap();
+    let slot: usize = log[at]["launch:[".len()..]
+        .split(']')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let want = [
+        format!("launch:[{slot}]:1"),
+        format!("bb:[{slot}]"),
+        "finish".into(),
+    ];
+    assert_eq!(&log[at..at + 3], want);
+    slot
 }
 
 const Q3_CB: usize = 16;
