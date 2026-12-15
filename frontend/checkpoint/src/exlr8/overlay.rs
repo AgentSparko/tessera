@@ -198,44 +198,47 @@ pub(crate) fn list_manifests(dir: &Path) -> Vec<String> {
     out
 }
 
+fn manifest_rels(name: &str) -> (String, String) {
+    (
+        format!("manifests/exlr8-manifest-{name}.json"),
+        format!("manifests/exlr8-manifest-{name}.safetensors"),
+    )
+}
+
+fn ambiguous_err(name: &str, json_rel: &str, safe_rel: &str) -> Error {
+    Error::Format(format!(
+        "ambiguous manifest {name}: found both {json_rel} and {safe_rel}"
+    ))
+}
+
 /// Opens a local manifest, refusing ambiguous `.json` and `.safetensors`.
 pub(crate) fn open_dir(
     dir: &Path,
     name: &str,
     reads: tessera_engine::Reads,
 ) -> Result<Opened, Error> {
-    let json_rel = format!("manifests/exlr8-manifest-{name}.json");
-    let safe_rel = format!("manifests/exlr8-manifest-{name}.safetensors");
+    let (json_rel, safe_rel) = manifest_rels(name);
     let (json_path, safe_path) = (dir.join(&json_rel), dir.join(&safe_rel));
-    let (has_json, has_safe) = (json_path.is_file(), safe_path.is_file());
-    if has_json && has_safe {
-        return Err(Error::Format(format!(
-            "ambiguous manifest {name}: found both {json_rel} and {safe_rel}"
-        )));
-    }
-    if has_safe {
-        return Ok(Opened::Safe(
+    match (json_path.is_file(), safe_path.is_file()) {
+        (true, true) => Err(ambiguous_err(name, &json_rel, &safe_rel)),
+        (_, true) => Ok(Opened::Safe(
             safe_path.display().to_string(),
             File::open_with(&safe_path, reads)?,
-        ));
+        )),
+        _ => Ok(Opened::Json(
+            json_path.display().to_string(),
+            std::fs::read_to_string(&json_path)?,
+        )),
     }
-    Ok(Opened::Json(
-        json_path.display().to_string(),
-        std::fs::read_to_string(&json_path)?,
-    ))
 }
 
 /// Opens a remote manifest, refusing ambiguous `.json` and `.safetensors`.
 pub(crate) fn open_url(base: &str, name: &str) -> Result<Opened, Error> {
-    let json_rel = format!("manifests/exlr8-manifest-{name}.json");
-    let safe_rel = format!("manifests/exlr8-manifest-{name}.safetensors");
+    let (json_rel, safe_rel) = manifest_rels(name);
     let (json_url, safe_url) = (format!("{base}{json_rel}"), format!("{base}{safe_rel}"));
-    let safe = File::remote_opt(&safe_url)?;
-    let json = fetch_text(&json_url)?;
+    let (safe, json) = (File::remote_opt(&safe_url)?, fetch_text(&json_url)?);
     match (json, safe) {
-        (Some(_), Some(_)) => Err(Error::Format(format!(
-            "ambiguous manifest {name}: found both {json_rel} and {safe_rel}"
-        ))),
+        (Some(_), Some(_)) => Err(ambiguous_err(name, &json_rel, &safe_rel)),
         (None, Some(file)) => Ok(Opened::Safe(safe_url, file)),
         (Some(text), None) => Ok(Opened::Json(json_url, text)),
         (None, None) => Err(Error::Net(format!("{json_url}: status 404"))),
@@ -371,6 +374,11 @@ impl Overlay {
                     "{source}: invalid manifest tensor namespace {full}"
                 ))
             })?;
+            let bad_dense = || {
+                Error::Format(format!(
+                    "{source}: overlay {full}: not an eligible dense scale or vector"
+                ))
+            };
             let (shard, stored, kind) = match entry {
                 Entry::Slice => {
                     if eager_finite {
@@ -380,9 +388,7 @@ impl Overlay {
                 }
                 Entry::Dense(layer, local) => {
                     if is_banned(local) {
-                        return Err(Error::Format(format!(
-                            "{source}: overlay {full}: not an eligible dense scale or vector"
-                        )));
+                        return Err(bad_dense());
                     }
                     match &dense.single {
                         Some(single) => (
@@ -402,9 +408,7 @@ impl Overlay {
                         && dense.single.is_some()
                         && split_layer(local, &dense.prefix).is_some_and(|(_, t)| is_banned(t));
                     if is_banned(local) || layer_banned {
-                        return Err(Error::Format(format!(
-                            "{source}: overlay {full}: not an eligible dense scale or vector"
-                        )));
+                        return Err(bad_dense());
                     }
                     match &dense.single {
                         Some(single) if dense.plain => {
@@ -415,9 +419,7 @@ impl Overlay {
                 }
                 Entry::Extra(extra, local) => {
                     if is_banned(local) {
-                        return Err(Error::Format(format!(
-                            "{source}: overlay {full}: not an eligible dense scale or vector"
-                        )));
+                        return Err(bad_dense());
                     }
                     let shard = resolve(&format!("dense/exlr8-extra-{extra}"));
                     if !extras.contains(&shard) {
@@ -470,6 +472,16 @@ impl Overlay {
         })
     }
 
+    fn sorted_pairs(&self, shard: &str) -> Vec<(&str, &str)> {
+        let Some(map) = self.shards.get(shard) else {
+            return Vec::new();
+        };
+        let mut pairs: Vec<(&str, &str)> =
+            map.iter().map(|(s, f)| (s.as_str(), f.as_str())).collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
     /// Rejects overrides targeting the same vocab tensor changed by `vocab`.
     pub(crate) fn check_vocab_conflict(
         &self,
@@ -478,12 +490,7 @@ impl Overlay {
         vocab: &File,
         vocab_path: &Path,
     ) -> Result<(), Error> {
-        let Some(map) = self.shards.get(shard) else {
-            return Ok(());
-        };
-        let mut pairs: Vec<_> = map.iter().collect();
-        pairs.sort_unstable();
-        for (stored, full) in pairs {
+        for (stored, full) in self.sorted_pairs(shard) {
             let (Some(v_dt), Some(v_sh)) = (vocab.dtype(stored), vocab.shape(stored)) else {
                 return Err(Error::Format(format!(
                     "overlay {full}: absent from target vocab override {}",
@@ -526,19 +533,14 @@ impl Overlay {
         kind: Kind,
         dense: &Dense,
     ) -> Result<(), Error> {
-        let Some(map) = self.shards.get(shard) else {
-            return Ok(());
-        };
-        let mut pairs: Vec<_> = map.iter().collect();
-        pairs.sort_unstable();
-        for (stored, full) in pairs {
+        for (stored, full) in self.sorted_pairs(shard) {
             let (Some(b_dt), Some(b_sh)) = (base.dtype(stored), base.shape(stored)) else {
                 return Err(Error::Format(format!(
                     "overlay {full}: absent from {shard}.safetensors"
                 )));
             };
             let (Some(o_dt), Some(o_sh)) = (self.file.dtype(full), self.file.shape(full)) else {
-                return Err(Error::Missing(full.clone()));
+                return Err(Error::Missing(full.into()));
             };
             if o_dt != b_dt || o_sh != b_sh {
                 return Err(Error::Format(format!(
@@ -807,27 +809,14 @@ fn check_finite(file: &File, name: &str) -> Result<(), Error> {
     if !bytes.len().is_multiple_of(elem) {
         return Err(Error::Format(format!("{name} has the wrong byte count")));
     }
+    fn all_chunks<const N: usize>(bytes: &[u8], ok: fn([u8; N]) -> bool) -> bool {
+        bytes.as_chunks::<N>().0.iter().copied().all(ok)
+    }
     let finite = match dtype {
-        "F32" => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|b| f32::from_le_bytes(*b).is_finite()),
-        "F64" => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .all(|b| f64::from_le_bytes(*b).is_finite()),
-        "F16" => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|b| (u16::from_le_bytes(*b) & 0x7C00) != 0x7C00),
-        "BF16" => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|b| (u16::from_le_bytes(*b) & 0x7F80) != 0x7F80),
+        "F32" => all_chunks::<4>(&bytes, |b| f32::from_le_bytes(b).is_finite()),
+        "F64" => all_chunks::<8>(&bytes, |b| f64::from_le_bytes(b).is_finite()),
+        "F16" => all_chunks::<2>(&bytes, |b| (u16::from_le_bytes(b) & 0x7C00) != 0x7C00),
+        "BF16" => all_chunks::<2>(&bytes, |b| (u16::from_le_bytes(b) & 0x7F80) != 0x7F80),
         "F8_E4M3" => bytes.iter().all(|&b| (b & 0x7F) != 0x7F),
         "F8_E5M2" => bytes.iter().all(|&b| (b & 0x7C) != 0x7C),
         _ => true,
@@ -839,11 +828,7 @@ fn check_finite(file: &File, name: &str) -> Result<(), Error> {
 }
 
 fn expert_layer(shard: &str) -> Option<usize> {
-    shard
-        .strip_prefix("experts/exlr8-layer-")?
-        .strip_suffix(".index")?
-        .parse()
-        .ok()
+    experts::index_layer(shard)
 }
 
 fn parse_expert(local: &str) -> Option<(bool, u32, experts::Proj)> {
@@ -883,11 +868,7 @@ fn sha256_file_cached(path: &Path) -> Result<String, Error> {
         }
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex = crate::hessian::hex_bytes(&hasher.finalize());
     cache.lock().expect("sha256 cache").insert(key, hex.clone());
     Ok(hex)
 }

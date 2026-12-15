@@ -1,7 +1,7 @@
 //! One safetensors file: a JSON header, then tensor bytes.
 
 use crate::disk::{Disk, Span};
-use crate::offer::{Offer, Slice, Stored};
+use crate::offer::{self, Offer, Slice, Stored};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
-use tessera_engine::{F16, Filed, Reads};
+use tessera_engine::{Filed, Reads};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -69,33 +69,6 @@ fn stored(dtype: &str) -> Stored {
         "F16" => Stored::F16,
         _ => Stored::Other,
     }
-}
-
-/// Minimum element count before parallel widening across threads.
-const PARALLEL_ELEMS: usize = 65_536;
-
-/// Widens two-byte little-endian floats to f32 in parallel.
-fn widen_halves(bytes: &[u8], convert: impl Fn([u8; 2]) -> f32 + Copy + Send + Sync) -> Vec<f32> {
-    let src = bytes.as_chunks::<2>().0;
-    let count = src.len();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(count / PARALLEL_ELEMS);
-    if threads <= 1 {
-        return src.iter().map(|b| convert(*b)).collect();
-    }
-    let mut out = vec![0.0f32; count];
-    let per = count.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (dst, part) in out.chunks_mut(per).zip(src.chunks(per)) {
-            scope.spawn(move || {
-                for (o, b) in dst.iter_mut().zip(part) {
-                    *o = convert(*b);
-                }
-            });
-        }
-    });
-    out
 }
 
 /// Whether a safetensors dtype is a two-byte float.
@@ -433,17 +406,22 @@ impl File {
         }
     }
 
-    fn read_slice(&self, name: &str, from: u64, dst: &mut [u8], single: bool) -> Result<(), Error> {
+    fn entry_span(&self, name: &str, from: u64, len: Option<u64>) -> Result<(u64, u64), Error> {
         let e = self
             .entries
             .get(name)
             .ok_or_else(|| Error::Missing(name.into()))?;
         let [start, end] = e.data_offsets;
         let at = start + from;
-        let to = at + dst.len() as u64;
+        let to = len.map_or(end, |n| at + n);
         if to > end {
             return Err(format(format_args!("{name}: bytes {from}.. past its end")));
         }
+        Ok((at, to))
+    }
+
+    fn read_slice(&self, name: &str, from: u64, dst: &mut [u8], single: bool) -> Result<(), Error> {
+        let (at, _) = self.entry_span(name, from, Some(dst.len() as u64))?;
         match &self.backing {
             Backing::Disk(disk) if single => disk.read_one(self.data + at, dst, self.reads)?,
             Backing::Disk(disk) => disk.read(self.data + at, dst, self.reads)?,
@@ -457,16 +435,7 @@ impl File {
 
     /// `len` bytes of a tensor from `from`, or the rest.
     pub fn bytes_at(&self, name: &str, from: u64, len: Option<u64>) -> Result<Vec<u8>, Error> {
-        let e = self
-            .entries
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
-        let [start, end] = e.data_offsets;
-        let at = start + from;
-        let to = len.map_or(end, |n| at + n);
-        if to > end {
-            return Err(format(format_args!("{name}: bytes {from}.. past its end")));
-        }
+        let (at, to) = self.entry_span(name, from, len)?;
         self.read(at, to)
     }
 
@@ -516,26 +485,14 @@ impl File {
             return Ok(out);
         }
         let bytes = self.read(off, off + count as u64 * width)?;
-        Ok(match kind {
-            k if k == Stored::F32 => (bytes.as_chunks::<4>().0.iter())
-                .map(|b| f32::from_le_bytes(*b))
-                .collect(),
-            k if k == Stored::BF16 => widen_halves(&bytes, |b| {
-                f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
-            }),
-            _ => widen_halves(&bytes, |b| f32::from(F16(u16::from_le_bytes(b)))),
-        })
+        Ok(offer::widen_floats(kind, &bytes))
     }
 }
 
 impl Offer for File {
     fn slices(&self) -> Vec<Slice> {
         (self.entries.iter())
-            .map(|(name, e)| Slice {
-                name: name.clone(),
-                shape: e.shape.clone(),
-                stored: stored(&e.dtype),
-            })
+            .map(|(name, e)| Slice::new(name.clone(), e.shape.clone(), stored(&e.dtype)))
             .collect()
     }
 
@@ -573,11 +530,7 @@ impl Offer for File {
     }
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        match self.packed_rows(name, rows) {
-            Ok(bytes) => Ok(bytes),
-            Err(Error::DType(_)) => self.packed(name),
-            Err(e) => Err(e),
-        }
+        offer::packed_share(self, name, rows)
     }
 
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
@@ -694,33 +647,26 @@ impl Shards {
     }
 }
 
+macro_rules! fwd_shard {
+    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {$(
+        fn $fn(&self, name: &str $(, $arg: $ty)*) -> $ret {
+            Offer::$fn(self.holding(name)?, name $(, $arg)*)
+        }
+    )+};
+}
+
 impl Offer for Shards {
     fn slices(&self) -> Vec<Slice> {
         self.0.iter().flat_map(Offer::slices).collect()
     }
 
-    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        self.holding(name)?.floats(name)
-    }
-
-    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
-        Offer::float_rows(self.holding(name)?, name, rows)
-    }
-
-    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
-        Offer::packed(self.holding(name)?, name)
-    }
-
-    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        Offer::packed_rows(self.holding(name)?, name, rows)
-    }
-
-    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        Offer::packed_share(self.holding(name)?, name, rows)
-    }
-
-    fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
-        self.holding(name)?.i64s(name)
+    fwd_shard! {
+        floats() -> Result<Vec<f32>, Error>;
+        float_rows(rows: (usize, usize)) -> Result<Vec<f32>, Error>;
+        packed() -> Result<Vec<u8>, Error>;
+        packed_rows(rows: (usize, usize)) -> Result<Vec<u8>, Error>;
+        packed_share(rows: (usize, usize)) -> Result<Vec<u8>, Error>;
+        i64s() -> Result<Vec<i64>, Error>;
     }
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {

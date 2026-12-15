@@ -15,6 +15,17 @@ pub(crate) struct StTensor<'a> {
     pub data: &'a [u8],
 }
 
+impl<'a> StTensor<'a> {
+    pub(crate) fn new(name: &'a str, dtype: &'a str, shape: Vec<usize>, data: &'a [u8]) -> Self {
+        Self {
+            name,
+            dtype,
+            shape,
+            data,
+        }
+    }
+}
+
 /// Encodes `s` as an ASCII JSON string.
 fn json_str(out: &mut String, s: &str) {
     out.push('"');

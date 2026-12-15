@@ -427,10 +427,8 @@ impl Torch {
 impl Offer for Torch {
     fn slices(&self) -> Vec<Slice> {
         (self.views.iter())
-            .map(|(name, (v, _))| Slice {
-                name: name.clone(),
-                shape: v.shape.clone(),
-                stored: stored(v.storage.dtype),
+            .map(|(name, (v, _))| {
+                Slice::new(name.clone(), v.shape.clone(), stored(v.storage.dtype))
             })
             .collect()
     }
@@ -473,11 +471,7 @@ impl Offer for Torch {
     }
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        match self.packed_rows(name, rows) {
-            Ok(bytes) => Ok(bytes),
-            Err(Error::DType(_)) => self.packed(name),
-            Err(e) => Err(e),
-        }
+        crate::offer::packed_share(self, name, rows)
     }
 
     fn origin(&self) -> Option<String> {

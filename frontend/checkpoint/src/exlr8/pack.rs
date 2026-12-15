@@ -3,17 +3,11 @@
 use super::format::coded;
 use super::overlay::View;
 use crate::file::{Error, File, Shards};
-use crate::offer::{Offer, narrow};
+use crate::offer::{Offer, e4m3_lut, for_row_strips, narrow};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use tessera_engine::{E4M3, Reads, trellis};
-
-/// Lookup table for all 256 E4M3 byte values.
-pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
-    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|b| f32::from(E4M3(b as u8))))
-}
+use std::sync::{Arc, Mutex};
+use tessera_engine::{Reads, trellis};
 
 /// Packs rows `first..first + count` of block scales and codes.
 pub(crate) fn pack_blocks(
@@ -28,7 +22,8 @@ pub(crate) fn pack_blocks(
     let blk = scale_bytes + code_bytes;
     let row_bytes = groups * blk;
     let mut out = vec![0u8; count * row_bytes];
-    let pack = |row_off: usize, dst: &mut [u8]| {
+    let max_t = if count * groups >= 4_096 { count } else { 1 };
+    for_row_strips(&mut out, row_bytes, count, max_t, |row_off, dst| {
         for (ri, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
             let o = first + row_off + ri;
             for (g, slot) in dst_row.chunks_exact_mut(blk).enumerate() {
@@ -41,27 +36,7 @@ pub(crate) fn pack_blocks(
                 c_dst.copy_from_slice(&codes[at * code_bytes..(at + 1) * code_bytes]);
             }
         }
-    };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(count);
-    if threads <= 1 || count * groups < 4_096 {
-        pack(0, &mut out);
-    } else {
-        let per = count.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let mut rest = out.as_mut_slice();
-            let mut row_off = 0usize;
-            while !rest.is_empty() {
-                let take = per.min(rest.len() / row_bytes);
-                let (head, tail) = rest.split_at_mut(take * row_bytes);
-                rest = tail;
-                let start = row_off;
-                row_off += take;
-                scope.spawn(move || pack(start, head));
-            }
-        });
-    }
+    });
     out
 }
 
@@ -92,27 +67,13 @@ fn fp8_row_map(
         Some((count * 4) as u64),
     )?;
     let mut out = vec![0u8; count * row_bytes];
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(count);
-    if threads <= 1 || count * inp < 65_536 {
-        convert(&codes, &scales, &mut out);
-    } else {
-        let per = count.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let (mut c_rest, mut s_rest, mut o_rest) =
-                (codes.as_slice(), scales.as_slice(), out.as_mut_slice());
-            while !s_rest.is_empty() {
-                let take = per.min(s_rest.len() / 4);
-                let (c_head, c_tail) = c_rest.split_at(take * inp);
-                let (s_head, s_tail) = s_rest.split_at(take * 4);
-                let (o_head, o_tail) = o_rest.split_at_mut(take * row_bytes);
-                (c_rest, s_rest, o_rest) = (c_tail, s_tail, o_tail);
-                let conv = &convert;
-                scope.spawn(move || conv(c_head, s_head, o_head));
-            }
-        });
-    }
+    let max_t = if count * inp >= 65_536 { count } else { 1 };
+    for_row_strips(&mut out, row_bytes, count, max_t, |start, dst| {
+        let take = dst.len() / row_bytes;
+        let c_head = &codes[start * inp..(start + take) * inp];
+        let s_head = &scales[start * 4..(start + take) * 4];
+        convert(c_head, s_head, dst);
+    });
     Ok(out)
 }
 

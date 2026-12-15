@@ -14,33 +14,15 @@ pub(crate) fn write(path: &Path, tensors: &[Tensor]) {
 
 /// `tensors` and `meta` strings as one safetensors file at `path`.
 pub(crate) fn write_meta(path: &Path, meta: &[(&str, &str)], tensors: &[Tensor]) {
-    let (mut header, mut data): (Vec<String>, Vec<u8>) = (Vec::new(), Vec::new());
-    if !meta.is_empty() {
-        let map: serde_json::Map<_, _> = meta
-            .iter()
-            .map(|(k, v)| (k.to_string(), (*v).into()))
-            .collect();
-        header.push(format!(
-            r#""__metadata__":{}"#,
-            serde_json::Value::Object(map)
-        ));
-    }
-    for (name, dtype, shape, bytes) in tensors {
-        let at = data.len();
-        data.extend(bytes);
-        let shape: Vec<String> = shape.iter().map(usize::to_string).collect();
-        let end = data.len();
-        header.push(format!(
-            r#""{name}":{{"dtype":"{dtype}","shape":[{}],"data_offsets":[{at},{end}]}}"#,
-            shape.join(",")
-        ));
-    }
-    let header = format!("{{{}}}", header.join(","));
-    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-    bytes.extend(header.as_bytes());
-    bytes.extend(data);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
+    let map: std::collections::BTreeMap<String, String> = meta
+        .iter()
+        .map(|(k, v)| ((*k).into(), (*v).into()))
+        .collect();
+    let st: Vec<_> = tensors
+        .iter()
+        .map(|(n, d, s, b)| crate::st_write::StTensor::new(n, d, s.clone(), b))
+        .collect();
+    crate::st_write::write_file(path, &map, &st).unwrap();
 }
 
 /// A record: format, out, in, K, side, then zeros.

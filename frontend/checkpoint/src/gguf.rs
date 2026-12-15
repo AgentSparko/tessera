@@ -534,21 +534,12 @@ impl Gguf {
         let mut bytes = vec![0; count * stride];
         self.file.read_exact_at(&mut bytes, at).map_err(format)?;
         tessera_pagecache::evict_cache(&self.file);
-        Ok(match entry.ty {
-            GgufType::F32 => bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect(),
-            GgufType::BF16 => bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| f32::from(tessera_engine::Bf16(u16::from_le_bytes(*b))))
-                .collect(),
-            _ => tessera_engine::F16::floats(&bytes),
-        })
+        let kind = match entry.ty {
+            GgufType::F32 => Stored::F32,
+            GgufType::BF16 => Stored::BF16,
+            _ => Stored::F16,
+        };
+        Ok(crate::offer::widen_floats(kind, &bytes))
     }
 }
 
@@ -563,10 +554,9 @@ impl Offer for Gguf {
             GgufType::Q4_0 => Stored::Form(&block::Q4_0),
         };
         (self.entries.iter())
-            .map(|(name, e)| Slice {
-                name: name.clone(),
-                shape: e.dims.iter().rev().map(|d| *d as usize).collect(),
-                stored: stored(e.ty),
+            .map(|(name, e)| {
+                let shape = e.dims.iter().rev().map(|d| *d as usize).collect();
+                Slice::new(name.clone(), shape, stored(e.ty))
             })
             .collect()
     }
@@ -594,11 +584,7 @@ impl Offer for Gguf {
     }
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        match self.packed_rows(name, rows) {
-            Ok(bytes) => Ok(bytes),
-            Err(Error::DType(_)) => self.packed(name),
-            Err(e) => Err(e),
-        }
+        crate::offer::packed_share(self, name, rows)
     }
 
     fn origin(&self) -> Option<String> {

@@ -29,39 +29,19 @@ fn meta_size(v: &Meta) -> usize {
 
 /// Writes `v` into `out` and returns its GGUF type id.
 fn value(out: &mut Vec<u8>, v: &Meta) -> u32 {
+    let mut put = |bytes: &[u8], id: u32| {
+        out.extend_from_slice(bytes);
+        id
+    };
     match v {
-        Meta::U8(x) => {
-            out.push(*x);
-            0
-        }
-        Meta::I8(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            1
-        }
-        Meta::U16(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            2
-        }
-        Meta::I16(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            3
-        }
-        Meta::U32(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            4
-        }
-        Meta::I32(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            5
-        }
-        Meta::F32(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            6
-        }
-        Meta::Bool(x) => {
-            out.push(u8::from(*x));
-            7
-        }
+        Meta::U8(x) => put(&[*x], 0),
+        Meta::I8(x) => put(&x.to_le_bytes(), 1),
+        Meta::U16(x) => put(&x.to_le_bytes(), 2),
+        Meta::I16(x) => put(&x.to_le_bytes(), 3),
+        Meta::U32(x) => put(&x.to_le_bytes(), 4),
+        Meta::I32(x) => put(&x.to_le_bytes(), 5),
+        Meta::F32(x) => put(&x.to_le_bytes(), 6),
+        Meta::Bool(x) => put(&[u8::from(*x)], 7),
         Meta::Str(s) => {
             text(out, s);
             8
@@ -77,18 +57,9 @@ fn value(out: &mut Vec<u8>, v: &Meta) -> u32 {
             out[elem_at..elem_at + 4].copy_from_slice(&elem.to_le_bytes());
             9
         }
-        Meta::U64(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            10
-        }
-        Meta::I64(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            11
-        }
-        Meta::F64(x) => {
-            out.extend_from_slice(&x.to_le_bytes());
-            12
-        }
+        Meta::U64(x) => put(&x.to_le_bytes(), 10),
+        Meta::I64(x) => put(&x.to_le_bytes(), 11),
+        Meta::F64(x) => put(&x.to_le_bytes(), 12),
     }
 }
 

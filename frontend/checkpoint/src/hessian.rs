@@ -156,24 +156,9 @@ pub fn write_experts(
     m.insert("layout".into(), EXPERT_LAYOUT.into());
     let ct_b = as_le_bytes(shard.counts);
     let tensors = [
-        StTensor {
-            name: "gu",
-            dtype: "F32",
-            shape: vec![n, th],
-            data: shard.gu,
-        },
-        StTensor {
-            name: "down",
-            dtype: "F32",
-            shape: vec![n, ti],
-            data: shard.down,
-        },
-        StTensor {
-            name: "count",
-            dtype: "I64",
-            shape: vec![n],
-            data: &ct_b,
-        },
+        StTensor::new("gu", "F32", vec![n, th], shard.gu),
+        StTensor::new("down", "F32", vec![n, ti], shard.down),
+        StTensor::new("count", "I64", vec![n], &ct_b),
     ];
     write_file(path, &m, &tensors)
 }
@@ -213,12 +198,7 @@ pub fn write_dense(
     }
     let tensors: Vec<StTensor<'_>> = owned
         .iter()
-        .map(|(name, dtype, shape, data)| StTensor {
-            name,
-            dtype,
-            shape: shape.clone(),
-            data,
-        })
+        .map(|(n, d, s, b)| StTensor::new(n, d, s.clone(), b))
         .collect();
     write_file(path, &m, &tensors)
 }
@@ -253,24 +233,9 @@ pub fn write_inputs(path: &Path, inp: &Inputs<'_>, meta: &HessianMeta) -> Result
     let idx_b = as_le_bytes(inp.topk_idx);
     let w_b = as_le_bytes(inp.topk_w);
     let tensors = [
-        StTensor {
-            name: "x",
-            dtype: "BF16",
-            shape: vec![n_tok, hidden],
-            data: &x_b,
-        },
-        StTensor {
-            name: "topk_idx",
-            dtype: "I32",
-            shape: vec![n_tok, top_k],
-            data: &idx_b,
-        },
-        StTensor {
-            name: "topk_w",
-            dtype: "F32",
-            shape: vec![n_tok, top_k],
-            data: &w_b,
-        },
+        StTensor::new("x", "BF16", vec![n_tok, hidden], &x_b),
+        StTensor::new("topk_idx", "I32", vec![n_tok, top_k], &idx_b),
+        StTensor::new("topk_w", "F32", vec![n_tok, top_k], &w_b),
     ];
     write_file(path, &m, &tensors)
 }
@@ -294,18 +259,8 @@ pub fn write_route(
     let idx_b = as_le_bytes(idx_i16);
     let w_b = as_le_bytes(w_f16);
     let tensors = [
-        StTensor {
-            name: "idx",
-            dtype: "I16",
-            shape: shape.to_vec(),
-            data: &idx_b,
-        },
-        StTensor {
-            name: "w",
-            dtype: "F16",
-            shape: shape.to_vec(),
-            data: &w_b,
-        },
+        StTensor::new("idx", "I16", shape.to_vec(), &idx_b),
+        StTensor::new("w", "F16", shape.to_vec(), &w_b),
     ];
     write_file(path, &m, &tensors)
 }
@@ -322,6 +277,16 @@ pub(crate) fn weights_id_bytes(config: &[u8], index: &[u8]) -> String {
     sha256_hex(&[config, index])
 }
 
+/// Formats `bytes` as lowercase hex.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Lowercase hex SHA-256 of `parts` read one after another.
 pub fn sha256_hex(parts: &[&[u8]]) -> String {
     use sha2::Digest as _;
@@ -329,10 +294,5 @@ pub fn sha256_hex(parts: &[&[u8]]) -> String {
     for part in parts {
         ctx.update(part);
     }
-    let mut out = String::with_capacity(64);
-    for b in ctx.finalize() {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    hex_bytes(&ctx.finalize())
 }

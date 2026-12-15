@@ -290,12 +290,7 @@ pub(crate) fn merge_extras(dst: &mut Vec<String>, added: &[String]) {
 pub(crate) fn expert_layers(dir: &Path) -> Vec<usize> {
     dir_stems(dir, "experts/")
         .into_iter()
-        .filter_map(|s| {
-            s.strip_prefix("exlr8-layer-")?
-                .strip_suffix(".index")?
-                .parse()
-                .ok()
-        })
+        .filter_map(|s| experts::index_layer(&format!("experts/{s}")))
         .collect()
 }
 
@@ -705,11 +700,11 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
         let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
             // Other formats decode to the HF weight.
             if let Ok(r) = r {
-                out.push(Slice {
-                    name: name("weight"),
-                    shape: vec![r.out, r.inp],
-                    stored: dense_stored(&r),
-                });
+                out.push(Slice::new(
+                    name("weight"),
+                    vec![r.out, r.inp],
+                    dense_stored(&r),
+                ));
             }
             continue;
         };
@@ -733,11 +728,7 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
             ("svh", vec![outp], Stored::F16),
         ];
         for (part, shape, stored) in parts {
-            out.push(Slice {
-                name: name(part),
-                shape,
-                stored,
-            });
+            out.push(Slice::new(name(part), shape, stored));
         }
     }
     // Each matrix's stored parts, then codebook-named codes.

@@ -129,57 +129,41 @@ fn fp8_layout(
     }
 }
 
+fn find_suffix(stem: &str, suffixes: &[&str], pred: impl Fn(&str) -> bool) -> Option<String> {
+    suffixes
+        .iter()
+        .map(|s| format!("{stem}{s}"))
+        .find(|n| pred(n))
+}
+
 /// Finds float scale name for FP8 weights.
 fn find_fp8_scale(idx: &RawIndex<'_>, stem: &str, bare: bool) -> Option<String> {
-    let candidates: Vec<String> = if bare {
-        vec![
-            format!("{stem}_scale_inv"),
-            format!("{stem}_scale"),
-            format!("{stem}_weight_scale"),
-            format!("{stem}.weight_scale"),
-        ]
-    } else {
-        vec![
-            format!("{stem}.weight_scale_inv"),
-            format!("{stem}.weight_scale"),
-        ]
-    };
-    candidates
-        .into_iter()
-        .find(|n| idx.dtype(n).is_some_and(is_float_dtype))
+    const BARE: &[&str] = &["_scale_inv", "_scale", "_weight_scale", ".weight_scale"];
+    const FULL: &[&str] = &[".weight_scale_inv", ".weight_scale"];
+    find_suffix(stem, if bare { BARE } else { FULL }, |n| {
+        idx.dtype(n).is_some_and(is_float_dtype)
+    })
 }
 
 /// Finds block scale name for MXFP8/NVFP4/MXFP4 weights.
 fn find_block_scale(idx: &RawIndex<'_>, stem: &str, bare: bool) -> Option<String> {
-    let candidates: Vec<String> = if bare {
-        vec![
-            format!("{stem}_scale"),
-            format!("{stem}_weight_scale"),
-            format!("{stem}.weight_scale"),
-        ]
-    } else {
-        vec![format!("{stem}.weight_scale"), format!("{stem}.scales")]
-    };
-    candidates.into_iter().find(|n| idx.has(n))
+    const BARE: &[&str] = &["_scale", "_weight_scale", ".weight_scale"];
+    const FULL: &[&str] = &[".weight_scale", ".scales"];
+    find_suffix(stem, if bare { BARE } else { FULL }, |n| idx.has(n))
 }
 
 /// Optional NVFP4 global scale tensor and whether it is inverted.
 fn find_head(idx: &RawIndex<'_>, stem: &str, bare: bool, outer: usize) -> Option<(String, bool)> {
-    let candidates: Vec<(String, bool)> = if bare {
-        vec![
-            (format!("{stem}_scale_2"), false),
-            (format!("{stem}_weight_scale_2"), false),
-            (format!("{stem}.weight_scale_2"), false),
-            (format!("{stem}_global_scale"), true),
-            (format!("{stem}.weight_global_scale"), true),
-        ]
-    } else {
-        vec![
-            (format!("{stem}.weight_scale_2"), false),
-            (format!("{stem}.weight_global_scale"), true),
-        ]
-    };
-    for (name, invert) in candidates {
+    const BARE: &[(&str, bool)] = &[
+        ("_scale_2", false),
+        ("_weight_scale_2", false),
+        (".weight_scale_2", false),
+        ("_global_scale", true),
+        (".weight_global_scale", true),
+    ];
+    const FULL: &[(&str, bool)] = &[(".weight_scale_2", false), (".weight_global_scale", true)];
+    for &(sfx, invert) in if bare { BARE } else { FULL } {
+        let name = format!("{stem}{sfx}");
         if idx.has(&name)
             && idx.dtype(&name).is_some_and(is_float_dtype)
             && idx.shape(&name).is_some_and(|s| {
@@ -410,11 +394,7 @@ pub(crate) fn add_split(
     half[row_axis] /= 2;
     for (name, split) in [(gate, Split::First), (up, Split::Second)] {
         let sub = recipe.with_split(half.clone(), split);
-        virtual_slices.push(Slice {
-            name: name.clone(),
-            shape: half.clone(),
-            stored: sub.stored(),
-        });
+        virtual_slices.push(Slice::new(name.clone(), half.clone(), sub.stored()));
         recipes.insert(name, sub);
     }
 }

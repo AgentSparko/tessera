@@ -5,13 +5,13 @@ mod pair;
 mod quant_test;
 
 use crate::file::{Error, File, Shards};
-use crate::offer::{Offer, Slice, Stored, narrow};
+use crate::offer::{Offer, Slice, Stored, e4m3_lut, for_row_strips, narrow, widen_floats};
 use pair::{RawIndex, add_split, bare_expert, match_pair};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tessera_engine::storage::Form;
-use tessera_engine::{Bf16, E4M3, F16, Filed};
+use tessera_engine::{E4M3, Filed};
 
 /// Minimum elements before FP8 decoding fans out across threads.
 const PARALLEL_ELEMS: usize = 65_536;
@@ -25,10 +25,6 @@ const AUX_SUFFIXES: [&str; 6] = [
     ".q_scale",
     ".kv_scale",
 ];
-
-/// Precomputed f32 table for every OCP E4M3 byte value.
-static E4M3_LUT: LazyLock<[f32; 256]> =
-    LazyLock::new(|| std::array::from_fn(|b| f32::from(E4M3(b as u8))));
 
 /// Decodes one FP8 row into f32 using block scales.
 fn decode_fp8_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize, dst: &mut [f32]) {
@@ -46,34 +42,6 @@ fn encode_fp8_bf16_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize
             *pair = narrow(&(lut[usize::from(c)] * scale));
         }
     }
-}
-
-/// Runs `work` over contiguous row strips, in parallel when large.
-fn for_row_strips<T: Send>(
-    dst: &mut [T],
-    row_len: usize,
-    rows: usize,
-    work: impl Fn(usize, &mut [T]) + Sync,
-) {
-    let threads = if rows * row_len >= PARALLEL_ELEMS {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(rows)
-    } else {
-        1
-    };
-    if threads <= 1 {
-        work(0, dst);
-        return;
-    }
-    let per = rows.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (ti, chunk) in dst.chunks_mut(per * row_len).enumerate() {
-            let start = ti * per;
-            let f = &work;
-            scope.spawn(move || f(start, chunk));
-        }
-    });
 }
 
 /// Quantization layout parsed from `config.json`.
@@ -278,23 +246,23 @@ fn dir_scheme(dir: &Path) -> Scheme {
     Scheme::Mixed
 }
 
-/// Wraps `shards` in `Quant` when quantized or fused tensors exist.
-pub(crate) fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
-    let quant = Quant::new(shards, dir_scheme(dir));
+fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
+    let quant = Quant::new(shards, scheme);
     if quant.recipes.is_empty() {
         return Ok(Box::new(quant.shards));
     }
     Ok(Box::new(quant))
 }
 
+/// Wraps `shards` in `Quant` when quantized or fused tensors exist.
+pub(crate) fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
+    wrap_with(shards, dir_scheme(dir))
+}
+
 /// Wraps one safetensors `file` when quantized or fused tensors exist.
 pub(crate) fn wrap_file(path: &Path, file: File) -> Result<Box<dyn Offer>, Error> {
     let scheme = path.parent().map_or(Scheme::Mixed, dir_scheme);
-    let quant = Quant::new(Shards::from_files(vec![file]), scheme);
-    if quant.recipes.is_empty() {
-        return Ok(Box::new(quant.shards));
-    }
-    Ok(Box::new(quant))
+    wrap_with(Shards::from_files(vec![file]), scheme)
 }
 
 /// Checks `(first, count)` rows against `dim0` and returns `(first, count)`.
@@ -335,11 +303,11 @@ impl Quant {
                 consumed.insert(u);
             }
             add_split(&idx, &s.name, &recipe, &mut recipes, &mut virtual_slices);
-            virtual_slices.push(Slice {
-                name: logical.clone(),
-                shape: recipe.shape().to_vec(),
-                stored: recipe.stored(),
-            });
+            virtual_slices.push(Slice::new(
+                logical.clone(),
+                recipe.shape().to_vec(),
+                recipe.stored(),
+            ));
             recipes.insert(logical, recipe);
         }
         for s in &raw {
@@ -357,11 +325,7 @@ impl Quant {
                 let logical = format!("{}.weight", s.name);
                 if !idx.has(&logical) && !recipes.contains_key(&logical) {
                     consumed.insert(s.name.clone());
-                    virtual_slices.push(Slice {
-                        name: logical.clone(),
-                        shape: s.shape.clone(),
-                        stored: s.stored,
-                    });
+                    virtual_slices.push(Slice::new(logical.clone(), s.shape.clone(), s.stored));
                     recipes.insert(logical, plain);
                 }
             }
@@ -559,48 +523,12 @@ impl Quant {
         let scale_vals = self.shards.floats(scales)?;
         let scale_cols = inp.div_ceil(*bk);
         let scale_rows = raw_rows.div_ceil(*bm);
-        let lut = &*E4M3_LUT;
+        let lut = e4m3_lut();
         let row_len = inp * elem_stride;
-        if shape.len() == 2 {
-            let code_raw = self.shards.bytes_at(
-                codes,
-                ((row_base + first) * inp) as u64,
-                Some((count * inp) as u64),
-            )?;
-            let mut out = vec![T::default(); count * row_len];
-            for_row_strips(&mut out, row_len, count, |start, chunk| {
-                for (dr, dst_row) in chunk.chunks_exact_mut(row_len).enumerate() {
-                    let r = start + dr;
-                    let sr = (row_base + first + r) / bm * scale_cols;
-                    let row_codes = &code_raw[r * inp..(r + 1) * inp];
-                    row_fn(
-                        lut,
-                        row_codes,
-                        &scale_vals[sr..sr + scale_cols],
-                        *bk,
-                        dst_row,
-                    );
-                }
-            });
-            return Ok(out);
-        }
-        let mut out = vec![T::default(); count * mat_rows * row_len];
-        for d in 0..count {
-            let o = first + d;
-            let raw_r0 = o * raw_rows + row_base;
-            let code_raw = self.shards.bytes_at(
-                codes,
-                (raw_r0 * inp) as u64,
-                Some((mat_rows * inp) as u64),
-            )?;
-            let o_scale = if *per_outer {
-                o * scale_rows * scale_cols
-            } else {
-                0
-            };
-            let dst_slice = &mut out[d * mat_rows * row_len..(d + 1) * mat_rows * row_len];
-            for (r, dst_row) in dst_slice.chunks_exact_mut(row_len).enumerate() {
-                let sr = o_scale + (row_base + r) / bm * scale_cols;
+        let run_strip = |code_raw: &[u8], dst: &mut [T], row0: usize, o_scale: usize, r0: usize| {
+            for (dr, dst_row) in dst.chunks_exact_mut(row_len).enumerate() {
+                let r = r0 + dr;
+                let sr = o_scale + (row0 + r) / bm * scale_cols;
                 let row_codes = &code_raw[r * inp..(r + 1) * inp];
                 row_fn(
                     lut,
@@ -610,6 +538,39 @@ impl Quant {
                     dst_row,
                 );
             }
+        };
+        if shape.len() == 2 {
+            let code_raw = self.shards.bytes_at(
+                codes,
+                ((row_base + first) * inp) as u64,
+                Some((count * inp) as u64),
+            )?;
+            let mut out = vec![T::default(); count * row_len];
+            let max_t = if count * row_len >= PARALLEL_ELEMS {
+                count
+            } else {
+                1
+            };
+            for_row_strips(&mut out, row_len, count, max_t, |start, chunk| {
+                run_strip(&code_raw, chunk, row_base + first, 0, start)
+            });
+            return Ok(out);
+        }
+        let mut out = vec![T::default(); count * mat_rows * row_len];
+        for d in 0..count {
+            let o = first + d;
+            let code_raw = self.shards.bytes_at(
+                codes,
+                ((o * raw_rows + row_base) * inp) as u64,
+                Some((mat_rows * inp) as u64),
+            )?;
+            let o_scale = if *per_outer {
+                o * scale_rows * scale_cols
+            } else {
+                0
+            };
+            let dst_slice = &mut out[d * mat_rows * row_len..(d + 1) * mat_rows * row_len];
+            run_strip(&code_raw, dst_slice, row_base, o_scale, 0);
         }
         Ok(out)
     }
@@ -696,25 +657,7 @@ impl Offer for Quant {
             Recipe::Fp8 { .. } => self.decode_fp8(recipe, None),
             Recipe::Plain { .. } => {
                 let (stored, raw) = self.read_plain(recipe, None)?;
-                Ok(if stored == Stored::F32 {
-                    raw.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from_le_bytes(*b))
-                        .collect()
-                } else if stored == Stored::BF16 {
-                    raw.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from(Bf16(u16::from_le_bytes(*b))))
-                        .collect()
-                } else {
-                    raw.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from(F16(u16::from_le_bytes(*b))))
-                        .collect()
-                })
+                Ok(widen_floats(stored, &raw))
             }
         }
     }
@@ -805,9 +748,7 @@ impl Offer for Quant {
         }
     }
 
-    fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
-        self.shards.i64s(name)
-    }
+    crate::forward_offer!(self.shards, name => name; i64s, origin, notes, max_readers);
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         if self.recipes.contains_key(name) {
@@ -821,17 +762,5 @@ impl Offer for Quant {
             return Ok(None);
         }
         self.shards.raw_span(name)
-    }
-
-    fn origin(&self) -> Option<String> {
-        self.shards.origin()
-    }
-
-    fn notes(&self) -> Vec<String> {
-        self.shards.notes()
-    }
-
-    fn max_readers(&self) -> usize {
-        self.shards.max_readers()
     }
 }

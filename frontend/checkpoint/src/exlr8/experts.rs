@@ -349,6 +349,14 @@ pub(crate) fn file_layer(stem: &str) -> Option<usize> {
     rest.split_once('.')?.0.parse().ok()
 }
 
+/// The layer of an index file stem.
+pub(crate) fn index_layer(stem: &str) -> Option<usize> {
+    stem.strip_prefix("experts/exlr8-layer-")?
+        .strip_suffix(".index")?
+        .parse()
+        .ok()
+}
+
 /// A layer's trellis codes at quarter-bit width `k4`.
 pub(crate) fn codes_file(layer: usize, k4: u32) -> String {
     format!("experts/exlr8-layer-{layer:03}.{}", width_tag(k4))
@@ -451,13 +459,11 @@ pub(crate) fn offered(
         return Vec::new();
     };
     let at = format!("{prefix}{layer}.mlp.");
-    let slice = |name: String, shape: Vec<usize>, stored| Slice {
-        name: format!("{at}{name}"),
-        shape,
-        stored,
-    };
     let mut out = Vec::new();
-    for (p, shape, shared_shape) in [
+    let mut push = |name: String, shape: Vec<usize>, stored| {
+        out.push(Slice::new(format!("{at}{name}"), shape, stored));
+    };
+    for (p, [rows, cols], shared_shape) in [
         (
             Proj::Gate,
             [s.ffn, s.hidden],
@@ -474,41 +480,34 @@ pub(crate) fn offered(
             continue;
         };
         let name = p.name();
-        let [rows, cols] = shape;
-        let set = vec![s.experts, rows, cols];
-        out.push(slice(
+        push(
             format!("experts.{name}.weight"),
-            set,
+            vec![s.experts, rows, cols],
             Stored::Form(rform),
-        ));
-        let (into, from) = (format!("experts.{name}.su"), format!("experts.{name}.sv"));
-        out.push(slice(into, vec![s.experts, cols], Stored::F32));
-        out.push(slice(from, vec![s.experts, rows], Stored::F32));
-        if let Some(sform) = forms.shared.and_then(|s| s[p as usize]) {
+        );
+        push(
+            format!("experts.{name}.su"),
+            vec![s.experts, cols],
+            Stored::F32,
+        );
+        push(
+            format!("experts.{name}.sv"),
+            vec![s.experts, rows],
+            Stored::F32,
+        );
+        if let Some(sform) = forms.shared.and_then(|sh| sh[p as usize]) {
             let stem = format!("shared_experts.{name}_proj");
-            out.push(slice(
+            push(
                 format!("{stem}.weight"),
                 shared_shape.to_vec(),
                 Stored::Form(sform),
-            ));
-            out.push(slice(
-                format!("{stem}.suh"),
-                vec![shared_shape[1]],
-                Stored::F32,
-            ));
-            out.push(slice(
-                format!("{stem}.svh"),
-                vec![shared_shape[0]],
-                Stored::F32,
-            ));
+            );
+            push(format!("{stem}.suh"), vec![shared_shape[1]], Stored::F32);
+            push(format!("{stem}.svh"), vec![shared_shape[0]], Stored::F32);
         }
     }
     for side in ["signs_in", "signs_out"] {
-        out.push(slice(
-            format!("experts.{side}"),
-            vec![s.hidden],
-            Stored::F32,
-        ));
+        push(format!("experts.{side}"), vec![s.hidden], Stored::F32);
     }
     out
 }
