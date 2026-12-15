@@ -306,16 +306,25 @@ TESSERA_FN void lkda_run(
                 next_k[qk_row + u64(tid)] = kd;
             }
         }
+        float k2 = kd * kd;
+#pragma unroll
+        for (u32 off = 16u; off > 0u; off >>= 1u) {
+            k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, int(off));
+        }
+        if (lane == 0u) sm.red_k[warp][0] = k2;
+        __syncthreads();
         if (tid == 0u) {
             float bv = lkda_ld<HAS_BF16>(rate, u64(r) * u64(heads) + u64(h), bf_r);
+            float kn2 = (sm.red_k[0][0] + sm.red_k[1][0]) + (sm.red_k[2][0] + sm.red_k[3][0]);
             sm.beta[r] = bv;
-            if (!(fabsf(bv) <= 16.0f)) bad_d = true;
-            if (bv != 0.0f) min_b = fminf(min_b, fabsf(bv));
+            if (!(bv >= 0.0f && bv <= 16.0f && bv * kn2 <= 1.5f)) bad_d = true;
+            if (bv > 0.0f) min_b = fminf(min_b, bv);
         }
         if (k_part == 0u && col_ok) {
             u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
             if (!lkda_op_ok(lkda_ld<HAS_BF16>(v, vo, bf_v))) bad_d = true;
         }
+        __syncthreads();
     }
     if (tid == 0u) sm.red_k[0][0] = min_b;
     if ((scale != 0.0f && !(fabsf(scale) >= 1e-18f && fabsf(scale) <= 64.0f)) || !(max_q <= 64.0f)) {

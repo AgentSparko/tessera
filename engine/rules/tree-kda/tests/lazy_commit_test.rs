@@ -203,22 +203,18 @@ fn lazy_commit_regressions() {
     assert!(opl[1..8].iter().all(|&x| x == 0.0) && opl[9..16].iter().all(|&x| x == 0.0));
 
     // Cumulative underflow (-52,-52) vs fast boundary (-40,-40).
-    let (d_u, ku, vu, mut su0) = (
-        [1, 1, 1, 128, 1],
-        vec![0.0; 256],
-        vec![0.0; 2],
-        z128.clone(),
-    );
-    let (mut qu, du) = (vec![0.0f32; 256], vec![-52.0f32; 256]);
+    let (d_u, ku, vu) = ([1, 1, 1, 128, 1], vec![0.0; 256], vec![0.0; 2]);
+    let (mut su0, mut qu, du) = (z128.clone(), vec![0.0f32; 256], vec![-52.0f32; 256]);
     (qu[128], su0[0]) = (1e20, 1e38);
     let stu = KdaStep::new([&qu, &ku, &vu, &du, &[0.0, 0.0]], t2, d_u, 1.0);
     let (oul, our, sul, sur) = peek_flush(&su0, &stu, &[0, 1], d_u);
     assert!(oul == our && sul == sur && oul[1].is_finite());
     assert!((oul[1] - 6.813_557e12).abs() / 6.813_557e12 < 1e-4);
     assert!((sul[0] - 6.813_556e-8).abs() / 6.813_556e-8 < 1e-4);
+    let t3 = [&[0][..], &[3], &[ROOT]];
     let stz = KdaStep::new(
         [&qu[128..], &ku[..128], &vu[..1], &z128, &[0.0]],
-        [&[0], &[3], &[ROOT]],
+        t3,
         d_u,
         1.0,
     );
@@ -234,18 +230,14 @@ fn lazy_commit_regressions() {
     assert!((-80.0f32).exp() > 0.0 && ofl[1].is_finite() && ofl[1] > 1e9);
     assert!((ofl[1] - ofr[1]).abs() / ofr[1].abs() < 1e-5 && sfl == sfr);
     // Intermediate overflow (q=k=2^70) and underflow (q=k=2^-75) replay.
+    let t1 = [&[0][..], &[1], &[ROOT]];
     for (qk_v, vv) in [
         (2.0f32.powi(70), 2.0f32.powi(-70)),
         (2.0f32.powi(-75), 2.0f32.powi(75)),
     ] {
         let (mut sq, mut sk, sv) = (z128.clone(), z128.clone(), [vv]);
         (sq[0], sk[0]) = (qk_v, qk_v);
-        let sto = KdaStep::new(
-            [&sq, &sk, &sv, &z128, &[1.0]],
-            [&[0], &[1], &[ROOT]],
-            d_u,
-            1.0,
-        );
+        let sto = KdaStep::new([&sq, &sk, &sv, &z128, &[1.0]], t1, d_u, 1.0);
         let (olo, oro, sl_o, sr_o) = peek_flush(&z128, &sto, &[0], d_u);
         assert!(olo == oro && sl_o == sr_o && olo[0] == qk_v && sl_o[0] == 1.0);
     }
@@ -257,7 +249,6 @@ fn lazy_commit_regressions() {
     let (olb, orb, sl_b, sr_b) = peek_flush(&z128, &stb, &[0, 1], d_u);
     assert!(olb == orb && sl_b == sr_b && sl_b[1] < -1e-36 && sl_b[1].is_normal());
     // Cancellation-sensitive erasure: peek matches serial and flushed projection.
-    let t1 = [&[0][..], &[1], &[ROOT]];
     let (mut sc0, mut sqc, mut skc) = (z128.clone(), z128.clone(), z128.clone());
     (sc0[0], sc0[1], skc[0], sqc[0], sqc[1]) = (2.0f32.powi(38), 1.0, 1.0, 1.0, 1.0);
     let stc = KdaStep::new([&sqc, &skc, &[0.0], &z128, &[1.0]], t1, d_u, 1.0);
@@ -302,14 +293,21 @@ fn lazy_commit_regressions() {
     (0..6).for_each(|r| k6[r * 128] = 64.0);
     q6[5 * 128] = 1.0 / 64.0;
     let t6 = [&[0u32; 6][..], &[1, 2, 3, 4, 5, 6][..], &p6[..]];
-    let st6 = KdaStep::new(
-        [&q6, &k6, &[1e12, 0.0, 0.0, 0.0, 0.0, 0.0], &d6, &[16.0; 6]],
-        t6,
-        d_u,
-        1.0,
-    );
+    let v6 = [1e12, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let st6 = KdaStep::new([&q6, &k6, &v6, &d6, &[16.0; 6]], t6, d_u, 1.0);
     let (ol6, or6, sl6, sr6) = peek_flush(&z128, &st6, &[0, 1, 2, 3, 4, 5], d_u);
     assert!(ol6[..5] == [0.0; 5] && ol6 == or6 && ol6[5] == f32::NEG_INFINITY && sl6 == sr6);
+    // Non-contractive beta*||k||^2 > 1.5 replays without amplification.
+    let (mut q15, mut k15, d15) = (vec![0.0; 1920], vec![0.0; 1920], vec![0.0; 1920]);
+    let v15: Vec<f32> = (0..15).map(|r| [0.1, 0.3][r & 1]).collect();
+    let (po15, p15, a15): (Vec<u32>, Vec<u32>, Vec<usize>) =
+        ((1..=15).collect(), lin(15), (0..15).collect());
+    (0..15).for_each(|r| k15[r * 128] = 2.0);
+    q15[14 * 128] = 1.0;
+    let t15 = [&[0u32; 15][..], &po15[..], &p15[..]];
+    let st15 = KdaStep::new([&q15, &k15, &v15, &d15, &[1.0; 15]], t15, d_u, 1.0);
+    let (ol15, or15, sl15, sr15) = peek_flush(&z128, &st15, &a15, d_u);
+    assert!(ol15[..14] == [0.0; 14] && ol15 == or15 && ol15[14] == 0.173_273_09 && sl15 == sr15);
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &[f32::NAN; 16], &[0.5]],
         t1,

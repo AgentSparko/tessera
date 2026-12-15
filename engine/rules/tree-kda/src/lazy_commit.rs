@@ -538,22 +538,18 @@ pub fn lazy_kda_step(
                     eff_par[r],
                     st.rate[r * heads + h],
                 );
-                if bv != 0.0 {
-                    min_b = min_b.min(bv.abs());
+                if bv > 0.0 {
+                    min_b = min_b.min(bv);
                 }
-                slow_d |= !(-16.0..=16.0).contains(&bv)
-                    || st.v[v_off..v_off + dv].iter().any(|&vv| !op_ok(vv));
+                let mut kn2 = 0.0f32;
                 for d in 0..dk {
                     let (dd, kd, qd) = (st.decay[d_off + d], st.k[qk_off + d], st.q[qk_off + d]);
-                    let cum = if ep == usize::MAX {
-                        dd
-                    } else {
-                        c_buf[ep][d] + dd
-                    };
+                    let cum = c_buf.get(ep).map_or(dd, |p| p[d] + dd);
                     slow_d |= !fast_decay(dd)
                         || !fast_decay(cum)
                         || !(-64.0..=64.0).contains(&kd)
                         || !qd.is_finite();
+                    kn2 += kd * kd;
                     if kd != 0.0 {
                         (any_k, min_k[d]) = (true, min_k[d].min(kd.abs().min(1.0)));
                     }
@@ -563,6 +559,9 @@ pub fn lazy_kda_step(
                     (max_q, min_c[d]) = (max_q.max(qd.abs()), min_c[d].min(cum));
                     (c_buf[r][d], next_d[d_off + d], next_k[qk_off + d]) = (cum, dd, kd);
                 }
+                slow_d |= !(0.0..=16.0).contains(&bv)
+                    || !(0.0..=1.5).contains(&(bv * kn2))
+                    || st.v[v_off..v_off + dv].iter().any(|&vv| !op_ok(vv));
             }
             slow_d |= !(st.scale == 0.0 || (1e-18..=64.0).contains(&st.scale.abs()))
                 || !(0.0..=64.0).contains(&max_q)
@@ -874,14 +873,13 @@ fn apply_post(vals: &mut [f32], rms_dim: usize, eps: f32, scale: f32) {
 }
 
 fn collapse_dup(mut idx: usize, pos: &[u32], parents: &[u32]) -> usize {
-    loop {
-        let p = parents[idx];
-        if p != ROOT && (p as usize) < idx && pos[idx] == pos[p as usize] {
-            idx = p as usize;
-        } else {
-            return idx;
-        }
+    while parents[idx] != ROOT
+        && (parents[idx] as usize) < idx
+        && pos[idx] == pos[parents[idx] as usize]
+    {
+        idx = parents[idx] as usize;
     }
+    idx
 }
 
 /// Exact single-pass lazy conv: commits `prev_acc`, peeks `step`.
