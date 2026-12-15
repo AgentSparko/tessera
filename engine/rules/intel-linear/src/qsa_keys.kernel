@@ -1,5 +1,6 @@
 // Intel Xe2 QSA pooled block keys with norm and rotary.
 
+#pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
 #ifndef QK_THREADS
@@ -8,12 +9,46 @@
 #define QK_SCALE_UP 0x5f800000u
 #define QK_SCALE_DN 0x1f800000u
 
-// Scalar key load, f32 or bf16.
-static inline float qk_ld1(global const uchar *base, ulong idx, uint bf16) {
-    if (bf16 != 0u) {
+// Branchless OCP FP8 e4m3 to f32 decode (matching tessera_codegen).
+static inline float qk_e4m3_to_f32(uchar b) {
+    uint x = (uint)b;
+    uint e = (x >> 3u) & 0x0fu;
+    uint m = x & 7u;
+    bool nan = (e == 15u) && (m == 7u);
+    uint sgn = nan ? 0u : ((x & 0x80u) << 24u);
+    uint norm = ((e + 120u) << 23u) | (m << 20u);
+    uint sub = as_uint((float)m * 0.001953125f);
+    uint body = nan ? 0u : (e == 0u ? sub : norm);
+    return as_float(sgn | body);
+}
+
+// Round-to-nearest-even f32 to bf16.
+static inline ushort qk_to_bf16(float x) {
+    uint b = as_uint(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return (ushort)((b >> 16u) | 0x0040u);
+    }
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+// Scalar key load by kind: f32, bf16 or fp8.
+static inline float qk_ld1(global const uchar *base, ulong idx, uint kind) {
+    if (kind == 2u) {
+        return qk_e4m3_to_f32(base[idx]);
+    }
+    if (kind == 1u) {
         return as_float((uint)((global const ushort *)base)[idx] << 16u);
     }
     return ((global const float *)base)[idx];
+}
+
+// Scalar block-key store: f32 or bf16.
+static inline void qk_st1(global uchar *base, ulong idx, float v, uint bf16) {
+    if (bf16 != 0u) {
+        ((global ushort *)base)[idx] = qk_to_bf16(v);
+        return;
+    }
+    ((global float *)base)[idx] = v;
 }
 
 // Kept row of one slot position.
@@ -132,7 +167,7 @@ static inline void qk_emit(
     uint inc,
     global const uchar *k_buf,
     global const uchar *kn_buf,
-    global float *out_buf,
+    global uchar *out_buf,
     ulong dst_base,
     global const uint *table,
     float theta,
@@ -162,8 +197,9 @@ static inline void qk_emit(
     uint tid = get_local_id(0);
     uint mode = flags & 3u;
     uint row_w = dim / compress;
-    uint k_bf = (flags >> 2u) & 1u;
+    uint k_kind = (((flags >> 7u) & 1u) != 0u) ? 2u : ((flags >> 2u) & 1u);
     uint n_bf = (flags >> 3u) & 1u;
+    uint out_bf = (flags >> 8u) & 1u;
     // Block kept rows staged once, not per (d, o).
     for (uint o = tid; o < compress; o += QK_THREADS) {
         rows[o] = qk_row(mode, param, shift, mask, table, slot, start + o);
@@ -176,7 +212,7 @@ static inline void qk_emit(
         acc.hi_err = 0.0f;
         acc.lo_err = 0.0f;
         for (uint o = 0u; o < compress; ++o) {
-            qk_acc_add(&acc, qk_ld1(k_buf, rows[o] * dim + d, k_bf));
+            qk_acc_add(&acc, qk_ld1(k_buf, rows[o] * dim + d, k_kind));
         }
         pool[d] = qk_acc_done(&acc, compress);
     }
@@ -233,11 +269,11 @@ static inline void qk_emit(
         float cs = cos(ang[j]);
         float a = pool[j];
         float c = pool[j + pairs];
-        out_buf[dstt[j]] = a * cs - c * sn;
-        out_buf[dstt[j + pairs]] = a * sn + c * cs;
+        qk_st1(out_buf, dstt[j], a * cs - c * sn, out_bf);
+        qk_st1(out_buf, dstt[j + pairs], a * sn + c * cs, out_bf);
     }
     for (uint e = rotary + tid; e < dim; e += QK_THREADS) {
-        out_buf[dstt[e]] = pool[e];
+        qk_st1(out_buf, dstt[e], pool[e], out_bf);
     }
 }
 
@@ -248,7 +284,7 @@ kernel void qk_keys(
     global const uchar *kn_buf,
     global const uint *slots,
     global const uint *positions,
-    global float *out_buf,
+    global uchar *out_buf,
     global const uint *page_table,
     global const uint *mrope_buf,
     float theta,
@@ -276,6 +312,7 @@ kernel void qk_keys(
     local ulong qk_dstt[QK_DIM];
     local float qk_red[QK_THREADS / 32u];
     uint inc = (flags >> 6u) & 1u;
+    uint out_bf = (flags >> 8u) & 1u;
     uint slot = get_group_id(1);
     uint blk = get_group_id(0);
     uint row_w = dim / compress;
@@ -295,7 +332,7 @@ kernel void qk_keys(
     } else {
         if (blk >= live_keys / compress) {
             for (uint e = get_local_id(0); e < dim; e += QK_THREADS) {
-                out_buf[((ulong)slot * max_blocks + blk) * dim + e] = 0.0f;
+                qk_st1(out_buf, ((ulong)slot * max_blocks + blk) * dim + e, 0.0f, out_bf);
             }
             return;
         }

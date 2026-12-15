@@ -229,9 +229,11 @@ pub fn prepares_ragged_keys() {
 
 pub fn prepares_exlr8_keys() {
     for cached in [false, true] {
-        let g = ragged_at_rows(8192, 128, 4, 64, EXLR8, cached, 64);
-        let p = plan(&g, 8192, &kept::PAGED16, Some(BF16_FORM));
-        assert_keys(&p, "qk_keys");
+        for form in [BF16_FORM, tessera_lower::form::FP8_FORM] {
+            let g = ragged_at_rows(8192, 128, 4, 64, EXLR8, cached, 64);
+            let p = plan(&g, 8192, &kept::PAGED16, Some(form));
+            assert_keys(&p, "qk_keys");
+        }
     }
 }
 
@@ -309,7 +311,10 @@ pub fn emits_slm_tables() {
         assert!(text.contains("local ulong qk_rows["), "{dim} lost rows");
         assert!(text.contains("local ulong qk_dstt["), "{dim} lost indices");
         assert!(text.contains("ang[j]"), "{dim} lost the angle read");
-        assert!(text.contains("out_buf[dstt[j]]"), "{dim} lost dstt writes");
+        assert!(
+            text.contains("qk_st1(out_buf, dstt[j],"),
+            "{dim} lost dstt writes"
+        );
         assert!(
             text.contains("qk_grp_max_store"),
             "{dim} lost the butterfly"

@@ -48,8 +48,10 @@ struct KeysSite {
     live_keys: Extent,
     cached: bool,
     kept: Kept,
-    k_bf16: bool,
+    /// `0` f32, `1` bf16, `2` fp8 (e4m3).
+    k_form: u8,
     kn_bf16: bool,
+    out_bf16: bool,
     mrope: Option<Mr>,
 }
 
@@ -57,15 +59,21 @@ impl KeysSite {
     /// Flags the kernel reads for forms and modes.
     fn flags(&self) -> usize {
         self.kept.mode
-            | (usize::from(self.k_bf16) << 2)
+            | (usize::from(self.k_form == 1) << 2)
             | (usize::from(self.kn_bf16) << 3)
             | (usize::from(self.mrope.is_some()) << 4)
             | (usize::from(self.mrope.is_some_and(|m| m.interleaved)) << 5)
             | (usize::from(self.cached) << 6)
+            | (usize::from(self.k_form == 2) << 7)
+            | (usize::from(self.out_bf16) << 8)
     }
 
     fn k_name(&self) -> &'static str {
-        if self.k_bf16 { "bf16" } else { "f32" }
+        match self.k_form {
+            1 => "bf16",
+            2 => "fp8",
+            _ => "f32",
+        }
     }
 }
 
@@ -132,21 +140,30 @@ fn keys_accepts(k: &IntelQsaKeys, input: usize, form: &dyn Stored) -> bool {
         0 => form.name() == key,
         1 => form.name() == if s.kn_bf16 { "bf16" } else { "f32" },
         2 | 3 if !s.cached => true,
-        4 if s.cached => form.name() == "f32",
+        4 if s.cached => form.name() == if s.out_bf16 { "bf16" } else { "f32" },
         i if i == 4 + usize::from(s.cached) && s.mrope.is_some() => form.name() == "u32",
         _ => !form.narrow(),
     }
 }
 
-fn keys_emits(_: &IntelQsaKeys, form: &dyn Stored) -> bool {
-    form.name() == "f32"
+fn keys_emits(k: &IntelQsaKeys, form: &dyn Stored) -> bool {
+    if k.0.cached {
+        form.name() == "f32"
+    } else {
+        form.name() == if k.0.out_bf16 { "bf16" } else { "f32" }
+    }
 }
 
 fn keys_load(k: &IntelQsaKeys, _: usize) -> Option<Load> {
     let s = &k.0;
     let groups = if s.cached { s.rows } else { s.seqs * s.blocks };
     let threads = keys_threads(s.dim);
-    let elem = if s.k_bf16 { 2.0 } else { 4.0 };
+    let elem = match s.k_form {
+        2 => 1.0,
+        1 => 2.0,
+        _ => 4.0,
+    };
+    let out_elem = if s.out_bf16 { 2.0 } else { 4.0 };
     let norm = if s.kn_bf16 { 2.0 } else { 4.0 };
     let pooled = elem * (s.dim * s.compress) as f64 * groups as f64;
     let mrope = if s.mrope.is_some() { 12.0 } else { 0.0 };
@@ -155,7 +172,7 @@ fn keys_load(k: &IntelQsaKeys, _: usize) -> Option<Load> {
         group: threads,
         trips: (s.dim.div_ceil(threads) as f64).max(1.0),
         reads: vec![pooled, norm * s.dim as f64],
-        written: ((elem + 4.0) * s.dim as f64 + mrope) * groups as f64,
+        written: ((elem + out_elem) * s.dim as f64 + mrope) * groups as f64,
         flight: 256.0,
         ..Load::default()
     })
@@ -267,9 +284,16 @@ fn site(tree: &Tree, at: T, keys: &Draft) -> Option<KeysSite> {
     let param = *layout.values(seqs, context).first()? as usize;
     let k_name = plain(tree.node(k).form).name();
     let n_name = plain(tree.node(kn).form).name();
-    if !matches!(k_name, "f32" | "bf16") || !matches!(n_name, "f32" | "bf16") {
+    let k_form = match k_name {
+        "f32" => 0u8,
+        "bf16" => 1u8,
+        "fp8" => 2u8,
+        _ => return None,
+    };
+    if !matches!(n_name, "f32" | "bf16") {
         return None;
     }
+    let out_bf16 = cached && k_form != 0;
     let mrope = match op.mrope_arg() {
         Some(idx) => {
             let mr = node.args[idx];
@@ -318,8 +342,9 @@ fn site(tree: &Tree, at: T, keys: &Draft) -> Option<KeysSite> {
             shift,
             mask,
         },
-        k_bf16: k_name == "bf16",
+        k_form,
         kn_bf16: n_name == "bf16",
+        out_bf16,
         mrope,
     })
 }
