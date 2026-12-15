@@ -199,185 +199,121 @@ fn check_hetero(
     assert!(off < tol, "d={d} r={rows} hetero slot_bias off={off:e}");
 }
 
-/// Checks `sm_121` CUDA rule and entry selection for `slot_bias`.
-fn check_cuda_lowering() {
-    let base = Device::guess(&Settings::default()).on(test_platform("cuda", "sm_121", 96 << 10));
-    let bf16_c = base.clone().with_compute(Compute::Bf16);
-    let fp8_dev = bf16_c.clone().pinned(Pins::default().kept(FP8_FORM));
-    let bf16_dev = bf16_c.clone().pinned(Pins::default().kept(BF16_FORM));
-    let check_entry =
-        |dev: &Device, dims: [u64; 3], ctx: usize, rows: usize, rule: &str, ent: &str| {
-            let g = slot_bias_step(dims, (ctx + 8) as u64, 0.0625, true);
-            let sz = [
-                (Seqs, 2),
-                (Rows, rows as u64),
-                (Context, ctx as u64),
-                (Segments, 1),
-            ];
-            let plan = lower(&g, 0, &sz, dev).unwrap();
-            let hit = plan
-                .steps
-                .iter()
-                .any(|s| s.rule == rule && &*s.kernel.entry() == ent);
-            assert!(
-                hit,
-                "dims={dims:?} ctx={ctx} rows={rows} wanted {rule}/{ent}, got {:?}",
-                plan.steps
-                    .iter()
-                    .map(|s| (s.rule, s.kernel.name(), s.kernel.entry()))
-                    .collect::<Vec<_>>()
-            );
-        };
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        32,
-        1,
-        "cuda_decode_sunk",
-        "rocm_dec_sunk_v2_256_fp8",
-    );
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        520,
-        1,
-        "cuda_decode_sunk",
-        "rocm_dec_sunk_v2_256_fp8",
-    );
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        32,
-        8,
-        "cuda_decode_sunk",
-        "rocm_dec_verify_v2_256_fp8",
-    );
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        72,
-        72,
-        "flash_sunk_cuda",
-        "cuda_flash_sunk_v2_256_fp8",
-    );
-    check_entry(
-        &base,
-        [8, 2, 128],
-        32,
-        1,
-        "cuda_decode_sunk",
-        "rocm_dec_sunk_v2_128_f32",
-    );
-    check_entry(
-        &fp8_dev,
-        [8, 2, 128],
-        600,
-        8,
-        "cuda_decode_verify_tc",
-        "cuda_dec_verify_tc_v2_128_fp8",
-    );
-    check_entry(
-        &bf16_dev,
-        [8, 2, 128],
-        72,
-        72,
-        "flash_sunk_cuda",
-        "cuda_flash_sunk_v2_128_bf16",
-    );
-    let g512 = slot_bias_step([8, 2, 512], 40, 1.0, true);
-    let sz512 = [(Seqs, 2), (Rows, 1), (Context, 32), (Segments, 1)];
-    let p512 = lower(&g512, 0, &sz512, &bf16_dev).unwrap();
-    assert!(has_step(&p512, "listed_attend"));
+#[derive(Copy, Clone)]
+enum DevKind {
+    Base,
+    Fp8,
+    Bf16,
 }
 
-/// Checks `gfx1201` ROCm rule and entry selection for `slot_bias`.
-fn check_rocm_lowering() {
-    let base = Device::guess(&Settings::default()).on(test_platform("rocm", "gfx1201", 64 << 10));
-    let fp8_dev = base.clone().pinned(Pins::default().kept(FP8_FORM));
-    let bf16_dev = base.clone().pinned(Pins::default().kept(BF16_FORM));
-    let check_entry =
-        |dev: &Device, dims: [u64; 3], ctx: usize, rows: usize, rule: &str, ent: &str| {
-            let g = slot_bias_step(dims, (ctx + 8) as u64, 0.0625, true);
-            let sz = [
-                (Seqs, 2),
-                (Rows, rows as u64),
-                (Context, ctx as u64),
-                (Segments, 1),
-            ];
-            let plan = lower(&g, 0, &sz, dev).unwrap();
+/// Checks CUDA and ROCm `slot_bias` rule selection.
+fn check_gpu_lowering() {
+    let cuda_base =
+        Device::guess(&Settings::default()).on(test_platform("cuda", "sm_121", 96 << 10));
+    let cuda_bf = cuda_base.clone().with_compute(Compute::Bf16);
+    let cuda_devs = [
+        cuda_base,
+        cuda_bf.clone().pinned(Pins::default().kept(FP8_FORM)),
+        cuda_bf.pinned(Pins::default().kept(BF16_FORM)),
+    ];
+    let rocm_base =
+        Device::guess(&Settings::default()).on(test_platform("rocm", "gfx1201", 64 << 10));
+    let rocm_devs = [
+        rocm_base.clone(),
+        rocm_base.clone().pinned(Pins::default().kept(FP8_FORM)),
+        rocm_base.pinned(Pins::default().kept(BF16_FORM)),
+    ];
+    use DevKind::{Base, Bf16, Fp8};
+    let shapes = [
+        (
+            [16, 2, 256],
+            32,
+            1,
+            (Fp8, "cuda_decode_sunk", "rocm_dec_sunk_v2_256_fp8"),
+            (Fp8, "rocm_decode_sunk", "rocm_dec_sunk_v2_256_fp8"),
+        ),
+        (
+            [16, 2, 256],
+            520,
+            1,
+            (Fp8, "cuda_decode_sunk", "rocm_dec_sunk_v2_256_fp8"),
+            (Fp8, "rocm_decode_sunk", "rocm_dec_sunk_v2_256_fp8"),
+        ),
+        (
+            [16, 2, 256],
+            32,
+            8,
+            (Fp8, "cuda_decode_sunk", "rocm_dec_verify_v2_256_fp8"),
+            (Fp8, "rocm_decode_sunk", "rocm_dec_grp_v2_256_fp8"),
+        ),
+        (
+            [16, 2, 256],
+            72,
+            72,
+            (Fp8, "flash_sunk_cuda", "cuda_flash_sunk_v2_256_fp8"),
+            (Fp8, "flash_sunk_rocm", "rocm_flash_sunk_v2_256_fp8"),
+        ),
+        (
+            [8, 2, 128],
+            32,
+            1,
+            (Base, "cuda_decode_sunk", "rocm_dec_sunk_v2_128_f32"),
+            (Bf16, "rocm_decode_sunk", "rocm_dec_sunk_v2_128_bf16"),
+        ),
+        (
+            [8, 2, 128],
+            600,
+            8,
+            (
+                Fp8,
+                "cuda_decode_verify_tc",
+                "cuda_dec_verify_tc_v2_128_fp8",
+            ),
+            (Bf16, "rocm_decode_sunk", "rocm_dec_grp_v2_128_bf16"),
+        ),
+        (
+            [8, 2, 128],
+            72,
+            72,
+            (Bf16, "flash_sunk_cuda", "cuda_flash_sunk_v2_128_bf16"),
+            (Bf16, "flash_sunk_rocm", "rocm_flash_sunk_v2_128_bf16"),
+        ),
+    ];
+    for (dims, ctx, rows, cuda_want, rocm_want) in shapes {
+        let g = slot_bias_step(dims, (ctx + 8) as u64, 0.0625, true);
+        let sz = [
+            (Seqs, 2),
+            (Rows, rows as u64),
+            (Context, ctx as u64),
+            (Segments, 1),
+        ];
+        for (tag, devs, (kind, rule, ent)) in [
+            ("cuda", &cuda_devs, cuda_want),
+            ("rocm", &rocm_devs, rocm_want),
+        ] {
+            let plan = lower(&g, 0, &sz, &devs[kind as usize]).unwrap();
             let hit = plan
                 .steps
                 .iter()
                 .any(|s| s.rule == rule && &*s.kernel.entry() == ent);
             assert!(
                 hit,
-                "rocm dims={dims:?} ctx={ctx} rows={rows} wanted {rule}/{ent}, got {:?}",
+                "{tag} dims={dims:?} ctx={ctx} rows={rows} wanted {rule}/{ent}, got {:?}",
                 plan.steps
                     .iter()
                     .map(|s| (s.rule, s.kernel.name(), s.kernel.entry()))
                     .collect::<Vec<_>>()
             );
-        };
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        32,
-        1,
-        "rocm_decode_sunk",
-        "rocm_dec_sunk_v2_256_fp8",
-    );
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        520,
-        1,
-        "rocm_decode_sunk",
-        "rocm_dec_sunk_v2_256_fp8",
-    );
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        32,
-        8,
-        "rocm_decode_sunk",
-        "rocm_dec_grp_v2_256_fp8",
-    );
-    check_entry(
-        &fp8_dev,
-        [16, 2, 256],
-        72,
-        72,
-        "flash_sunk_rocm",
-        "rocm_flash_sunk_v2_256_fp8",
-    );
-    check_entry(
-        &bf16_dev,
-        [8, 2, 128],
-        32,
-        1,
-        "rocm_decode_sunk",
-        "rocm_dec_sunk_v2_128_bf16",
-    );
-    check_entry(
-        &bf16_dev,
-        [8, 2, 128],
-        600,
-        8,
-        "rocm_decode_sunk",
-        "rocm_dec_grp_v2_128_bf16",
-    );
-    check_entry(
-        &bf16_dev,
-        [8, 2, 128],
-        72,
-        72,
-        "flash_sunk_rocm",
-        "rocm_flash_sunk_v2_128_bf16",
-    );
+        }
+    }
     let g512 = slot_bias_step([8, 2, 512], 40, 1.0, true);
     let sz512 = [(Seqs, 2), (Rows, 1), (Context, 32), (Segments, 1)];
-    let p512 = lower(&g512, 0, &sz512, &bf16_dev).unwrap();
-    assert!(has_step(&p512, "listed_attend"));
+    for dev in [&cuda_devs[2], &rocm_devs[2]] {
+        assert!(has_step(
+            &lower(&g512, 0, &sz512, dev).unwrap(),
+            "listed_attend"
+        ));
+    }
 }
 
 /// Runs Gate 0 `ln(2)` invariance across Metal kernels.
@@ -467,6 +403,22 @@ fn run_metal_gate0(st: &Settings) {
     check_hetero(st, &dev, [4, 2, 64], 20, 0.125, "attn_metal_pf", 1e-3);
 }
 
+type GateCase<'a> = (
+    &'a Device,
+    [u64; 3],
+    (usize, usize, f32),
+    &'a [&'a str],
+    f32,
+);
+
+fn run_cases(st: &Settings, layouts: &[&'static dyn Layout], cases: &[GateCase<'_>]) {
+    for &lay in layouts {
+        for &(d, dims, shape, steps, tol) in cases {
+            check_invariance(st, d, lay, dims, shape, steps, tol);
+        }
+    }
+}
+
 /// Runs Gate 0 `ln(2)` invariance across CUDA kernels.
 fn run_cuda_gate0(st: &Settings) {
     let dev = Device::guess(st);
@@ -475,110 +427,32 @@ fn run_cuda_gate0(st: &Settings) {
     let dev_fp8 = dev_bf.clone().pinned(Pins::default().kept(FP8_FORM));
     let (s256, s128) = ((256.0f32).sqrt().recip(), (128.0f32).sqrt().recip());
     let split = &["cuda_decode_split", "cuda_decode_merge"];
-    for lay in [&kept::Dense as &dyn Layout, &kept::PAGED16] {
-        // Qwen4 d=256 decode and prefill.
-        check_invariance(
-            st,
-            &dev,
-            lay,
-            [16, 2, 256],
-            (32, 1, s256),
-            &["cuda_decode_sunk"],
-            1e-5,
-        );
-        check_invariance(
-            st,
-            &dev_fp8,
-            lay,
-            [16, 2, 256],
-            (32, 1, s256),
-            &["cuda_decode_sunk"],
-            1e-5,
-        );
-        check_invariance(
-            st,
-            &dev_bf16,
-            lay,
-            [16, 2, 256],
-            (80, 72, s256),
-            &["flash_sunk_cuda"],
-            5e-3,
-        );
-        // Dense GQA d=128: ref uses MMA, biased uses F32.
-        check_invariance(
-            st,
-            &dev,
-            lay,
-            [8, 2, 128],
-            (32, 1, s128),
-            &["cuda_decode_sunk"],
-            5e-4,
-        );
-        check_invariance(
-            st,
-            &dev_bf16,
-            lay,
-            [8, 2, 128],
-            (80, 72, s128),
-            &["flash_sunk_cuda"],
-            5e-3,
-        );
-    }
-    check_invariance(
+    let dec = &["cuda_decode_sunk"];
+    let flash = &["flash_sunk_cuda"];
+    // Qwen4 d=256 and dense GQA d=128 across Dense and PAGED16.
+    run_cases(
         st,
-        &dev_fp8,
-        &kept::Dense,
-        [16, 2, 256],
-        (520, 1, s256),
-        split,
-        1e-5,
+        &[&kept::Dense, &kept::PAGED16],
+        &[
+            (&dev, [16, 2, 256], (32, 1, s256), dec, 1e-5),
+            (&dev_fp8, [16, 2, 256], (32, 1, s256), dec, 1e-5),
+            (&dev_bf16, [16, 2, 256], (80, 72, s256), flash, 5e-3),
+            (&dev, [8, 2, 128], (32, 1, s128), dec, 5e-4),
+            (&dev_bf16, [8, 2, 128], (80, 72, s128), flash, 5e-3),
+        ],
     );
-    check_invariance(
+    // Split-KV, verify, FP8 flash, and d=512 fallback.
+    run_cases(
         st,
-        &dev_fp8,
-        &kept::Dense,
-        [16, 2, 256],
-        (32, 8, s256),
-        &["cuda_decode_sunk"],
-        1e-5,
-    );
-    // FP8 MMA P-staging uses E4M3 quantization when bias shifts max.
-    check_invariance(
-        st,
-        &dev_fp8,
-        &kept::Dense,
-        [16, 2, 256],
-        (80, 72, s256),
-        &["flash_sunk_cuda"],
-        2e-2,
-    );
-    check_invariance(
-        st,
-        &dev_bf16,
-        &kept::Dense,
-        [8, 2, 128],
-        (520, 1, s128),
-        split,
-        5e-4,
-    );
-    check_invariance(
-        st,
-        &dev_fp8,
-        &kept::Dense,
-        [8, 2, 128],
-        (600, 8, s128),
-        split,
-        5e-3,
-    );
-    // Gemma 4 d=512 falls back cleanly to listed_attend.
-    check_invariance(
-        st,
-        &dev,
-        &kept::Dense,
-        [8, 2, 512],
-        (32, 1, 1.0),
-        &["listed_attend"],
-        1e-5,
+        &[&kept::Dense],
+        &[
+            (&dev_fp8, [16, 2, 256], (520, 1, s256), split, 1e-5),
+            (&dev_fp8, [16, 2, 256], (32, 8, s256), dec, 1e-5),
+            (&dev_fp8, [16, 2, 256], (80, 72, s256), flash, 2e-2),
+            (&dev_bf16, [8, 2, 128], (520, 1, s128), split, 5e-4),
+            (&dev_fp8, [8, 2, 128], (600, 8, s128), split, 5e-3),
+            (&dev, [8, 2, 512], (32, 1, 1.0), &["listed_attend"], 1e-5),
+        ],
     );
     check_hetero(
         st,
@@ -599,61 +473,27 @@ fn run_rocm_gate0(st: &Settings) {
     let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
     let (s256, s128) = ((256.0f32).sqrt().recip(), (128.0f32).sqrt().recip());
     let split = &["rocm_decode_split", "rocm_decode_merge"];
-    type Case<'a> = (
-        &'a Device,
-        [u64; 3],
-        (usize, usize, f32),
-        &'a [&'a str],
-        f32,
+    let dec = &["rocm_decode_sunk"];
+    let flash = &["flash_sunk_rocm"];
+    run_cases(
+        st,
+        &[&kept::Dense, &kept::PAGED16],
+        &[
+            (&dev, [16, 2, 256], (32, 1, s256), dec, 1e-5),
+            (&dev_fp8, [16, 2, 256], (32, 1, s256), dec, 1e-5),
+            (&dev_bf16, [16, 2, 256], (80, 72, s256), flash, 5e-3),
+            (&dev_fp8, [16, 2, 256], (32, 8, s256), dec, 5e-3),
+            (&dev_bf16, [8, 2, 128], (80, 72, s128), flash, 5e-3),
+        ],
     );
-    let cases: [Case<'_>; 5] = [
-        (
-            &dev,
-            [16, 2, 256],
-            (32, 1, s256),
-            &["rocm_decode_sunk"],
-            1e-5,
-        ),
-        (
-            &dev_fp8,
-            [16, 2, 256],
-            (32, 1, s256),
-            &["rocm_decode_sunk"],
-            1e-5,
-        ),
-        (
-            &dev_bf16,
-            [16, 2, 256],
-            (80, 72, s256),
-            &["flash_sunk_rocm"],
-            5e-3,
-        ),
-        (
-            &dev_fp8,
-            [16, 2, 256],
-            (32, 8, s256),
-            &["rocm_decode_sunk"],
-            5e-3,
-        ),
-        (
-            &dev_bf16,
-            [8, 2, 128],
-            (80, 72, s128),
-            &["flash_sunk_rocm"],
-            5e-3,
-        ),
-    ];
-    for lay in [&kept::Dense as &dyn Layout, &kept::PAGED16] {
-        for &(d, dims, shape, steps, tol) in &cases {
-            check_invariance(st, d, lay, dims, shape, steps, tol);
-        }
-    }
-    for (d, dims, shape, tol) in [
-        (&dev_fp8, [16, 2, 256], (520, 1, s256), 1e-5),
-        (&dev_fp8, [8, 2, 128], (600, 8, s128), 5e-3),
-    ] {
-        check_invariance(st, d, &kept::Dense, dims, shape, split, tol);
-    }
+    run_cases(
+        st,
+        &[&kept::Dense],
+        &[
+            (&dev_fp8, [16, 2, 256], (520, 1, s256), split, 1e-5),
+            (&dev_fp8, [8, 2, 128], (600, 8, s128), split, 5e-3),
+        ],
+    );
     check_hetero(
         st,
         &dev_bf16,
@@ -689,8 +529,7 @@ pub fn run_gate0() {
         &["listed_scores"],
         1e-5,
     );
-    check_cuda_lowering();
-    check_rocm_lowering();
+    check_gpu_lowering();
     if let Some(st) = gpu_runs(Backend::Metal) {
         run_metal_gate0(&st);
     }
