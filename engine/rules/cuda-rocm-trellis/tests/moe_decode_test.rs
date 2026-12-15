@@ -174,14 +174,16 @@ fn decode_moe_selection() {
         ([150, 16, 2048, 7168], 8),
         ([149, 16, 3584, 3072], 1),
     ] {
-        let p = low(
-            &moe_graph(moe_spec(dims, [true, true], Some(4.0), true), None),
-            m,
-            &d_kimi,
-        );
+        let spec = moe_spec(dims, [true, true], Some(4.0), true);
+        let p = low(&moe_graph(spec, None), m, &d_kimi);
         let es = plan_entries(&p);
         assert!(es.contains(&e_f) && es.contains(&e_d));
-        assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, (dims[3] / 128) * 2);
+        let blk = dims[2] / 128;
+        let max_slots = (m as usize * dims[1]).min(dims[0]);
+        let wide = (dims[3] / 128) * 2 * max_slots > 800;
+        let sk = blk.div_ceil(blk.div_ceil(if wide { 6 } else { 8 }));
+        let want = (dims[3] / 128) * 2 * sk;
+        assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, want);
     }
 }
 #[test]

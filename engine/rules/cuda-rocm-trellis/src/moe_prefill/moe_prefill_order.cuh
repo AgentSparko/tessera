@@ -90,10 +90,10 @@ static __device__ __forceinline__ u32 pf_ld_acq(const u32* p) {
     return atomicAdd(const_cast<u32*>(p), 0u);
 #endif
 }
-static __device__ __forceinline__ u32 pf_add_rel(u32* p, u32 v) {
+static __device__ __forceinline__ u32 pf_add_acq_rel(u32* p, u32 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     u32 prev;
-    asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(p), "r"(v) : "memory");
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(p), "r"(v) : "memory");
     return prev;
 #else
     __threadfence();
@@ -146,8 +146,9 @@ static __device__ __forceinline__ void pf_cast_empty(float* out, u32 n, u32 rows
 static __device__ __forceinline__ void pf_cast_finish(
     const pf_order& o, u32 ob, u32 num_t, float* out, u32 n, bool out_bf16, bool f16_pick, bool& last) {
     u32 tid = threadIdx.x;
+    __threadfence();
     prim::block_sync();
-    if (tid == 0u) last = (pf_add_rel(o.done + ob, 1u) == num_t - 1u);
+    if (tid == 0u) last = (pf_add_acq_rel(o.done + ob, 1u) == num_t - 1u);
     prim::block_sync();
     if (!last) return;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

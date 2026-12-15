@@ -78,7 +78,6 @@ tessera_registry::knob_table! {
     group_min_rows = 2, chip "sm_121";
     fc1_split_k = 8, chip "sm_121";
     fc1_split_k_wide = 6, chip "sm_121";
-    fc1_sk_target = 384, chip "sm_121";
     wide_min_blocks = 2, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
@@ -153,17 +152,17 @@ pub(crate) fn decode_knob_sk(
     tree: &Tree,
     tgt: tessera_registry::Target<'_>,
     tune: &DecodeMoeTune<'_>,
-    dims: [usize; 4],
+    [ffn, rows, local, ex, mats]: [usize; 5],
     base_ctas: usize,
 ) -> (usize, bool) {
-    let u = any_knob_set(
-        tree,
-        "picked_trellis_decode",
-        &["fc1_split_k", "fc1_split_k_wide"],
-        &tgt,
-    );
+    let ks = ["fc1_split_k", "fc1_split_k_wide"];
+    let u = any_knob_set(tree, "picked_trellis_decode", &ks, &tgt);
+    let loc = rows.saturating_mul(local).div_ceil(ex.max(1));
     let raw = eff_split_k(tree, tgt, tune, base_ctas);
-    (cta_target_sk(dims, raw, tune.fc1_sk_target(), u), u)
+    (
+        cta_target_sk([ffn, loc, local, mats], raw, tune.fc1_sk_target(), u),
+        u,
+    )
 }
 pub(crate) fn eff_split_k(
     tree: &Tree,
@@ -714,7 +713,8 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
     let base_ctas = (m.gate.n / BLOCK) * 2 * max_slots;
-    let (knob_sk, u) = decode_knob_sk(tree, tgt, &tune, [m.gate.n, m.total_rows, ex, 2], base_ctas);
+    let dims = [m.gate.n, m.total_rows, m.down.count, ex, 2];
+    let (knob_sk, u) = decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
     let sk = batched_sk_cap(
         [m.gate.n, m.total_rows, ex, max_slots, 2],
         [is_batched(tree), u],
