@@ -212,6 +212,10 @@ Docker reads only this file format.""" },
     { path = "frontend/tern/src/chat.css", reason = """\
 The look of the tesserax chat composer inside Tern. \
 Tern takes a program's style as CSS text, so this sheet cannot be Rust.""" },
+    { path = "tools/ling32_asvd/asvd_kda_gates.py", reason = """\
+Offline PyTorch Gram and Jacobian weighted SVD compression script for Ling-3.2 KDA gates.""" },
+    { path = "tools/ling32_asvd/test_asvd.py", reason = """\
+Unit tests for the offline PyTorch Ling-3.2 ASVD compression script.""" },
 ]
 
 # Rules that report in the findings and do not fail the run.
