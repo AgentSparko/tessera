@@ -315,7 +315,9 @@ TESSERA_FN void lkda_run(
         }
     }
     if (tid == 0u) sm.red_k[0][0] = min_b;
-    if (!(max_q <= 64.0f)) bad_d = true;
+    if ((scale != 0.0f && !(fabsf(scale) >= 1e-18f && fabsf(scale) <= 64.0f)) || !(max_q <= 64.0f)) {
+        bad_d = true;
+    }
     if (col_ok) {
 #pragma unroll
         for (u32 u = 0u; u < 16u; u++) {
@@ -449,7 +451,9 @@ TESSERA_FN void lkda_run(
                     acc += t;
                     l1 += fabsf(t);
                 }
-                if (lkda_can(acc, l1)) cancel = true;
+                if (lkda_can(acc, l1) || fabs(double(acc) * double(scale)) > 1.7014117331926443e38) {
+                    cancel = true;
+                }
                 sm.h_q[r][j_sub] = acc;
             }
         }

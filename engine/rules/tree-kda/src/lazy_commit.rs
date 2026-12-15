@@ -564,7 +564,8 @@ pub fn lazy_kda_step(
                     (c_buf[r][d], next_d[d_off + d], next_k[qk_off + d]) = (cum, dd, kd);
                 }
             }
-            slow_d |= !(0.0..=64.0).contains(&max_q)
+            slow_d |= !(st.scale == 0.0 || (1e-18..=64.0).contains(&st.scale.abs()))
+                || !(0.0..=64.0).contains(&max_q)
                 || slot_s[s_off..s_off + dk * dv].iter().any(|&sv| !op_ok(sv));
             if any_k {
                 let ok30 = |x: f32| (1e-30..=f32::MAX).contains(&x);
@@ -640,7 +641,8 @@ pub fn lazy_kda_step(
                                 (acc, l1) = (acc + t, l1 + t.abs());
                             }
                         }
-                        cancel |= can(acc, l1);
+                        let sc_mag = (acc as f64).abs() * (st.scale as f64).abs();
+                        cancel |= can(acc, l1) || sc_mag > (f32::MAX as f64) * 0.5;
                         h_q[r][v_i] = acc;
                     }
                 }
