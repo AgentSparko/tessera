@@ -17,7 +17,8 @@ fn main() -> Result<(), tessera_tasks::Error> {
     let mut p = Pictures::open(
         dir.as_ref(),
         &tessera_frontend_settings::read(),
-        [side, 1],
+        [side, side],
+        1,
         (&Default::default(), &Default::default()),
         &Default::default(),
     )?;

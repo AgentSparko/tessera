@@ -1,7 +1,7 @@
 //! Qwen-Image 2.1: a prompt to a picture.
 
 use crate::Error;
-use crate::api::Image;
+use crate::api::{Image, Refused};
 use crate::flow::{Lower, euler, guide, load_with};
 use crate::klein::Paint;
 use crate::pictures::{neighbours, open_bf16_vae};
@@ -55,10 +55,8 @@ impl Pictures {
         let (graph, weights, sides) = vae_decoder(dir, side as u64, cfg)?;
         let model = open_bf16_vae(graph, weights, lower, settings, progress)?;
         let list = |&[s, _]: &[u64; 2]| {
-            Tensor::u32(
-                vec![(s * s) as usize, TAPS as usize],
-                neighbours(s as usize),
-            )
+            let s = s as usize;
+            Tensor::u32(vec![s * s, TAPS as usize], neighbours([s, s]))
         };
         let out = sides.last().map_or(1, |s| s[0] as usize);
         Ok(Self(
@@ -268,7 +266,7 @@ impl QwenImage {
                 None => Ok(pos),
             }
         };
-        euler(&mut x, &mut times, side, None, field)?;
+        euler(&mut x, &mut times, [side, side], None, field)?;
         if self.offload {
             self.flow = None;
         }
@@ -313,12 +311,16 @@ impl Paint for QwenImage {
     // Pictures are a multiple of two tokens.
     const STEP: usize = 2;
     const WIDTH: usize = LATENT as usize;
+    const RECTANGULAR: bool = false;
 
     fn extent(&self) -> [usize; 3] {
         [self.patch, self.largest, 1024]
     }
 
-    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
-        self.paint(prompt, side, noise)
+    fn picture(&mut self, prompt: &str, [h, w]: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
+        if h != w {
+            return Err(Box::new(Refused("`size` must be square".into(), "size")));
+        }
+        self.paint(prompt, h, noise)
     }
 }

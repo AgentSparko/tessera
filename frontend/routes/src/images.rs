@@ -12,29 +12,18 @@ const MOST: usize = 10;
 
 pub use crate::http::base64;
 
-/// The side a square `size` ("WxH") asks for.
-fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
+/// `[width, height]` a `size` ("WxH") asks for.
+fn dimensions(size: Option<&str>, s: Sizes) -> Result<[usize; 2], Refusal> {
     let Some(size) = size else {
-        return Ok(s.default);
+        return Ok([s.default, s.default]);
     };
-    let wrong = || {
-        bad(
-            format!(
-                "`size` must be square, a multiple of {} up to {}",
-                s.step, s.largest
-            ),
-            "size",
-        )
-    };
-    let (w, h) = size.split_once('x').ok_or_else(wrong)?;
+    let parse = || bad("`size` must be `WxH` positive integers", "size");
+    let (w, h) = size.split_once('x').ok_or_else(parse)?;
     let (w, h): (usize, usize) = (
-        w.parse().map_err(|_| wrong())?,
-        h.parse().map_err(|_| wrong())?,
+        w.parse().map_err(|_| parse())?,
+        h.parse().map_err(|_| parse())?,
     );
-    match w == h {
-        true => s.square(w).map_err(|_| wrong()),
-        false => Err(wrong()),
-    }
+    s.check(w, h).map_err(|why| bad(why, "size"))
 }
 
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
@@ -76,7 +65,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
         {
             return Err(bad("`b64_json` is the supported format", "response_format"));
         }
-        let size = side(r.size.as_deref(), paint.sizes())?;
+        let size = dimensions(r.size.as_deref(), paint.sizes())?;
         let seed = r.seed.unwrap_or_else(fresh);
         let images =
             paint

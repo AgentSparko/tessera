@@ -506,25 +506,38 @@ impl Image {
     }
 }
 
-/// The square sizes a painter makes, in pixels a side.
+/// The image sizes a painter makes, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
-    /// Sizes are multiples of this.
+    /// Width and height are multiples of this.
     pub step: usize,
+    /// Largest square side. Rectangles stay within `largest^2` pixels.
     pub largest: usize,
     pub default: usize,
+    /// Whether non-square sizes are accepted.
+    pub rectangular: bool,
 }
 
 impl Sizes {
     /// `side` if a painter with these sizes makes it.
     pub fn square(&self, side: usize) -> Result<usize, String> {
-        match side > 0 && side <= self.largest && side.is_multiple_of(self.step) {
-            true => Ok(side),
-            false => Err(format!(
-                "`size` must be square, a multiple of {} up to {}",
-                self.step, self.largest
-            )),
+        self.check(side, side).map(|[w, _]| w)
+    }
+
+    /// `[width, height]` if a painter with these sizes makes it.
+    pub fn check(&self, w: usize, h: usize) -> Result<[usize; 2], String> {
+        let (step, big, rect) = (self.step, self.largest, self.rectangular);
+        let max = big.saturating_mul(1 + usize::from(rect));
+        let aligned = w > 0 && h > 0 && w.is_multiple_of(step) && h.is_multiple_of(step);
+        let area = (w as u128) * (h as u128) <= (big as u128).pow(2);
+        if aligned && w <= max && h <= max && (rect || w == h) && area {
+            return Ok([w, h]);
         }
+        Err(if rect {
+            format!("`size` must be multiples of {step}, max {max}/side, {big}x{big} px")
+        } else {
+            format!("`size` must be square, a multiple of {step} up to {big}")
+        })
     }
 }
 
@@ -537,9 +550,14 @@ pub fn fresh() -> u32 {
 /// Prompts to pictures. Calls can block.
 pub trait GenerateImage: Send + Sync {
     fn sizes(&self) -> Sizes;
-    /// `n` pictures, `size` a side, repeatable from `seed`.
-    fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)
-    -> Result<Vec<Image>, Error>;
+    /// `n` pictures of `[width, height]` pixels, from `seed`.
+    fn generate(
+        &self,
+        prompt: &str,
+        n: usize,
+        seed: u32,
+        size: [usize; 2],
+    ) -> Result<Vec<Image>, Error>;
 }
 
 /// A clip request.

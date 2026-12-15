@@ -42,8 +42,8 @@ pub(crate) fn sinusoids(t: f32) -> Vec<f32> {
     cos.chain((0..half).map(|i| at(i).sin())).collect()
 }
 
-/// Each axis's positions: text by index, then the grid.
-fn positions(text: usize, side: usize) -> [Vec<u32>; AXES] {
+/// Each axis's positions: text by index, then `[h, w]` grid.
+pub(crate) fn positions(text: usize, [h, w]: [usize; 2]) -> [Vec<u32>; AXES] {
     let mut ids: [Vec<u32>; AXES] = Default::default();
     for l in 0..text {
         [0, 0, 0, l]
@@ -51,9 +51,13 @@ fn positions(text: usize, side: usize) -> [Vec<u32>; AXES] {
             .zip(&mut ids)
             .for_each(|(&v, a)| a.push(v as u32));
     }
-    for cell in 0..side * side {
-        let at = [0, cell / side, cell % side, 0];
-        at.iter().zip(&mut ids).for_each(|(&v, a)| a.push(v as u32));
+    for y in 0..h {
+        for x in 0..w {
+            [0, y, x, 0]
+                .iter()
+                .zip(&mut ids)
+                .for_each(|(&v, a)| a.push(v as u32));
+        }
     }
     ids
 }
@@ -77,15 +81,15 @@ impl Flow {
         Ok(Self { model, text })
     }
 
-    /// Velocity for square latents at time `t`.
+    /// Velocity for `[height, width]` latents at time `t`.
     pub fn velocity(
         &mut self,
         latents: &[f32],
         text: &[f32],
-        side: usize,
+        grid: [usize; 2],
         t: f32,
     ) -> Result<Vec<f32>, Error> {
-        let rows = side * side;
+        let rows = grid[0] * grid[1];
         let n = latents.len() / (rows * LATENT as usize);
         let width = text.len() / (n * self.text);
         let joint = self.text + rows;
@@ -94,7 +98,7 @@ impl Flow {
             Tensor::f32(vec![n, self.text, width], text.to_vec()),
             Tensor::f32(vec![n, TIME as usize], sinusoids(t).repeat(n)),
         ];
-        for axis in positions(self.text, side) {
+        for axis in positions(self.text, grid) {
             inputs.push(Tensor::u32(vec![n, joint], axis.repeat(n)));
         }
         Ok(self.model.run(&inputs)?[0].floats()?.to_vec())
@@ -113,14 +117,13 @@ pub(crate) struct Flow3 {
     width: usize,
 }
 
-/// Each row's `(t, h, w, l)`: text, then the grid.
-pub(crate) fn positions_3(text: usize, side: usize) -> Vec<[f32; AXES]> {
+/// Each row's `(t, h, w, l)` positions.
+pub(crate) fn positions_3(text: usize, [h, w]: [usize; 2]) -> Vec<[f32; AXES]> {
     let text = (0..text).map(|l| [0.0, 0.0, 0.0, l as f32]);
-    let cell = |i: usize| {
-        let (h, w) = ((i / side) as f32, (i % side) as f32);
-        [0.0, h * IMAGE_SCALE, w * IMAGE_SCALE, 0.0]
-    };
-    text.chain((0..side * side).map(cell)).collect()
+    let grid = (0..h).flat_map(move |y| {
+        (0..w).map(move |x| [0.0, y as f32 * IMAGE_SCALE, x as f32 * IMAGE_SCALE, 0.0])
+    });
+    text.chain(grid).collect()
 }
 
 impl Flow3 {
@@ -152,13 +155,13 @@ impl Flow3 {
         &mut self,
         latents: &[f32],
         text: &[f32],
-        side: usize,
+        grid: [usize; 2],
         [t, next]: [f32; 2],
     ) -> Result<Vec<f32>, Error> {
-        let rows = side * side;
+        let rows = grid[0] * grid[1];
         let n = latents.len() / (rows * LATENT as usize);
         let words = text.len() / (n * self.width);
-        let ids = positions_3(words, side);
+        let ids = positions_3(words, grid);
         let [cos, sin] = rope(self.axes, self.theta, &ids);
         let joint = vec![n, words + rows, cos.len() / ids.len()];
         let time = |t: f32| Tensor::f32(vec![n, TIME as usize], sinusoids(t).repeat(n));
@@ -182,8 +185,8 @@ pub struct Step {
     pub sigma: f32,
     /// The time this step moves to, which `after` may change.
     pub next: f32,
-    /// Latent tokens a side.
-    pub side: usize,
+    /// Latent `[height, width]` tokens.
+    pub grid: [usize; 2],
     /// Values per latent token.
     pub channels: usize,
 }
@@ -211,12 +214,12 @@ pub(crate) fn guide(pos: &[f32], mut neg: Vec<f32>, scale: f32) -> Vec<f32> {
 pub(crate) fn euler(
     x: &mut [f32],
     sigmas: &mut [f32],
-    side: usize,
+    grid: [usize; 2],
     mut hook: Option<&mut dyn Hook>,
     mut velocity: impl FnMut(&[f32], [f32; 2]) -> Result<Vec<f32>, Error>,
 ) -> Result<(), Error> {
     let steps = sigmas.len() - 1;
-    let channels = x.len() / (side * side).max(1);
+    let channels = x.len() / (grid[0] * grid[1]).max(1);
     for index in 0..steps {
         let (sigma, next) = (sigmas[index], sigmas[index + 1]);
         let mut step = Step {
@@ -224,7 +227,7 @@ pub(crate) fn euler(
             steps,
             sigma,
             next,
-            side,
+            grid,
             channels,
         };
         if let Some(hook) = hook.as_deref_mut() {
@@ -308,7 +311,9 @@ impl Scripted {
             "steps": step.steps,
             "sigma": step.sigma,
             "next": step.next,
-            "side": step.side,
+            "height": step.grid[0],
+            "width": step.grid[1],
+            "side": step.grid[1],
             "channels": step.channels,
         });
         Ok(self.0.call("step", &context, arrays)?)

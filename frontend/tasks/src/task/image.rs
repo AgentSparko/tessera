@@ -58,7 +58,7 @@ impl Run<&Model> for Image {
         let sizes = image.sizes();
         let size = sizes.square(self.size.unwrap_or(sizes.default))?;
         let seed = self.seed.unwrap_or_else(fresh);
-        let pictures = image.generate(prompt, n, seed, size)?;
+        let pictures = image.generate(prompt, n, seed, [size, size])?;
         for (i, picture) in pictures.iter().enumerate() {
             let to = path(&self.out, seed, i, n);
             let wrote = std::fs::write(&to, png::encode(picture));

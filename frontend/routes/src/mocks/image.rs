@@ -9,13 +9,20 @@ impl GenerateImage for MockImage {
             step: 2,
             largest: 8,
             default: 2,
+            rectangular: true,
         }
     }
-    fn generate(&self, _: &str, n: usize, seed: u32, size: usize) -> Result<Vec<Image>, Error> {
+    fn generate(
+        &self,
+        _: &str,
+        n: usize,
+        seed: u32,
+        [width, height]: [usize; 2],
+    ) -> Result<Vec<Image>, Error> {
         let one = |i: usize| Image {
-            width: size,
-            height: size,
-            rgba: [seed as u8, 0, i as u8, 255].repeat(size * size),
+            width,
+            height,
+            rgba: [seed as u8, 0, i as u8, 255].repeat(width * height),
         };
         Ok((0..n).map(one).collect())
     }

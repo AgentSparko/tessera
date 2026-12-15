@@ -241,6 +241,7 @@ impl GenerateImage for Worker<Painter> {
             step: GRID,
             largest: 1024,
             default: 256,
+            rectangular: false,
         }
     }
 
@@ -249,7 +250,7 @@ impl GenerateImage for Worker<Painter> {
         prompt: &str,
         n: usize,
         seed: u32,
-        size: usize,
+        [width, _]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
         self.run(move |p| {
@@ -258,7 +259,7 @@ impl GenerateImage for Worker<Painter> {
                 ..Options::default()
             };
             let sprites = p.paint(&prompt, n, &options)?;
-            let scaled = |t: &Vec<u32>| p.image(t).scaled(size / GRID);
+            let scaled = |t: &Vec<u32>| p.image(t).scaled(width / GRID);
             Ok(sprites.iter().map(scaled).collect())
         })?
     }

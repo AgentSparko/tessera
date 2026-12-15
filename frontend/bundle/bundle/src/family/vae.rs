@@ -20,7 +20,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
         return Err(format!("{rows} rows do not make a square").into());
     }
     let root = cut.root();
-    let c = config(&root, [side, cut.at(Seqs, 1)], &Overrides::default())?;
+    let c = config(&root, [side, side], cut.at(Seqs, 1), &Overrides::default())?;
     let eps = c.bn_eps;
     Ok(Part::new(program(&c), move |g| {
         Ok((weights(&root, eps, g)?, Pins::default()))
@@ -32,8 +32,8 @@ tessera_bundle_core::arch!("vae", [Spot::Class("AutoencoderKLFlux2")], part: par
 pub struct Decoder {
     pub graph: Graph,
     pub weights: Vec<Weight>,
-    /// Pixels a side at each level, the latent first.
-    pub sides: Vec<u64>,
+    /// `[height, width]` pixels at each level, the latent first.
+    pub sides: Vec<[u64; 2]>,
 }
 
 /// `[out, in, k, k]` kernels as `[out, k, k, in]`.
@@ -52,9 +52,9 @@ pub(crate) fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
     t
 }
 
-/// `dir/vae`, `side` tokens a side, `seqs` per launch.
-pub fn decoder(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Decoder> {
-    let config = config(dir, sizes, overrides)?;
+/// `dir/vae`, `[height, width]` tokens, `seqs` per launch.
+pub fn decoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Decoder> {
+    let config = config(dir, grid, seqs, overrides)?;
     let graph = program(&config);
     let weights = weights(dir, config.bn_eps, &graph)?;
     let sides = config.sides();
@@ -66,9 +66,9 @@ pub fn decoder(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Dec
 }
 
 /// The decoder `dir/vae/config.json` describes.
-pub fn config(dir: &Path, [side, seqs]: [u64; 2], overrides: &Overrides) -> Result<Config> {
+pub fn config(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Config> {
     const FILE: &str = "vae/config.json";
-    overrides.read(FILE, Some(&dir.join(FILE)), |k| Config::read(k, side, seqs))
+    overrides.read(FILE, Some(&dir.join(FILE)), |k| Config::read(k, grid, seqs))
 }
 
 /// The weights `graph` reads from `dir/vae`. `bn_eps` is the config's.

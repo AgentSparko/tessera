@@ -19,8 +19,8 @@ pub const TAPS: u64 = 9;
 const LEVELS: usize = 4;
 
 pub struct Config {
-    /// Transformer tokens per side. The latent is twice that.
-    pub side: u64,
+    /// Transformer tokens `[height, width]`. The latent is twice that.
+    pub grid: [u64; 2],
     /// Channels from the deepest block out, as the decoder runs.
     pub widths: Vec<u64>,
     /// Resnets per up block.
@@ -31,8 +31,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// The decoder `k` describes, `side` tokens a side.
-    pub fn read(k: &mut Keys, side: u64, max_seqs: u64) -> Self {
+    /// The decoder `k` describes, for `[height, width]` tokens.
+    pub fn read(k: &mut Keys, grid: [u64; 2], max_seqs: u64) -> Self {
         k.fixed("latent_channels", json!(LATENT));
         k.fixed("norm_num_groups", json!(GROUPS));
         k.fixed("patch_size", json!([2, 2]));
@@ -55,7 +55,7 @@ impl Config {
         }
         let layers: u64 = k.need(&["layers_per_block"]);
         Self {
-            side,
+            grid,
             widths,
             depth: layers + 1,
             bn_eps: k.need(&["batch_norm_eps"]),
@@ -68,10 +68,10 @@ impl Config {
         2 << (self.widths.len() - 1)
     }
 
-    /// Pixels a side at each level, the latent first.
-    pub fn sides(&self) -> Vec<u64> {
+    /// `[height, width]` pixels at each level, the latent first.
+    pub fn sides(&self) -> Vec<[u64; 2]> {
         (0..self.widths.len() as u32)
-            .map(|i| (2 * self.side) << i)
+            .map(|i| self.grid.map(|g| (2 * g) << i))
             .collect()
     }
 
@@ -285,52 +285,53 @@ impl Attention {
 }
 
 /// Each pixel twice as wide and twice as tall.
-fn upsample(x: &Tensor, [side, width]: [u64; 2]) -> Tensor {
-    let cells = x.reshape(shape(&[side, 1, side, 1, width]));
+fn upsample(x: &Tensor, [h, w, width]: [u64; 3]) -> Tensor {
+    let cells = x.reshape(shape(&[h, 1, w, 1, width]));
     let wide = cells.expand(2, 2u64).expand(4, 2u64);
-    wide.reshape(shape(&[4 * side * side, width]))
+    wide.reshape(shape(&[4 * h * w, width]))
 }
 
-/// Tokens to latent pixels, twice as many a side.
-fn unpatchify(x: &Tensor, side: u64) -> Tensor {
+/// Tokens to latent pixels, twice as many on each axis.
+fn unpatchify(x: &Tensor, [h, w]: [u64; 2]) -> Tensor {
     let cells = x
-        .reshape(shape(&[side, side, LATENT, 2, 2]))
+        .reshape(shape(&[h, w, LATENT, 2, 2]))
         .permute(&[0, 1, 2, 4, 5, 3]);
     let rows = cells.permute(&[0, 1, 3, 2, 4, 5]);
-    rows.reshape(shape(&[4 * side * side, LATENT]))
+    rows.reshape(shape(&[4 * h * w, LATENT]))
 }
 
-/// RGB in `[-1, 1]` per pixel, `[Seqs, (16 side)^2, 3]`.
+/// RGB in `[-1, 1]` per pixel.
 pub fn forward(m: &Model, c: &Config, d: &Decoder, tokens: &Tensor, ids: &[Tensor]) -> Tensor {
     let sides = c.sides();
     let x = tokens.mul_vector(&d.std).add_vector(&d.mean);
-    let x = d.post_quant.apply(&unpatchify(&x, c.side));
-    let (mut side, mut level) = (sides[0], 0);
+    let x = d.post_quant.apply(&unpatchify(&x, c.grid));
+    let (mut size, mut level) = (sides[0], 0);
+    let pixels = |s: [u64; 2]| s[0] * s[1];
     let top = c.widths[0];
-    let x = d.conv_in.conv(&x, &ids[0], [side * side, LATENT]);
+    let x = d.conv_in.conv(&x, &ids[0], [pixels(size), LATENT]);
     let [mut x] = m.composite(Composite::Layer, || {
-        let x = d.mid[0].apply(&x, &ids[0], [side * side, top, top]);
-        let x = d.attention.apply(m, &x, [side * side, top]);
-        [d.mid[1].apply(&x, &ids[0], [side * side, top, top])]
+        let x = d.mid[0].apply(&x, &ids[0], [pixels(size), top, top]);
+        let x = d.attention.apply(m, &x, [pixels(size), top]);
+        [d.mid[1].apply(&x, &ids[0], [pixels(size), top, top])]
     });
     let mut cin = top;
     for (up, &cout) in d.ups.iter().zip(&c.widths) {
         [x] = m.composite(Composite::Layer, || {
             for (j, r) in up.resnets.iter().enumerate() {
                 let from = if j == 0 { cin } else { cout };
-                x = r.apply(&x, &ids[level], [side * side, from, cout]);
+                x = r.apply(&x, &ids[level], [pixels(size), from, cout]);
             }
             if let Some(conv) = &up.upsample {
-                x = upsample(&x, [side, cout]);
-                (side, level) = (side * 2, level + 1);
-                x = conv.conv(&x, &ids[level], [side * side, cout]);
+                x = upsample(&x, [size[0], size[1], cout]);
+                (size, level) = (size.map(|s| s * 2), level + 1);
+                x = conv.conv(&x, &ids[level], [pixels(size), cout]);
             }
             [x]
         });
         cin = cout;
     }
-    let x = d.norm_out.apply(&x, [side * side, cin]).act(Act::Silu);
-    d.conv_out.conv(&x, &ids[level], [side * side, cin])
+    let x = d.norm_out.apply(&x, [pixels(size), cin]).act(Act::Silu);
+    d.conv_out.conv(&x, &ids[level], [pixels(size), cin])
 }
 
 /// One entry: tokens and neighbour lists in, RGB out.
@@ -339,13 +340,13 @@ pub fn program(c: &Config) -> Graph {
     let d = declare(&m, c);
     let mut ports = vec![tessera_models_core::shared::port(
         Role::Tokens,
-        shape(&[c.side * c.side, TOKEN]),
+        shape(&[c.grid[0] * c.grid[1], TOKEN]),
         DType::F32,
     )];
-    for s in c.sides() {
+    for [h, w] in c.sides() {
         ports.push(tessera_models_core::shared::port(
             Role::Keys,
-            vec![(s * s).into(), TAPS.into()],
+            vec![(h * w).into(), TAPS.into()],
             DType::U32,
         ));
     }
@@ -353,4 +354,66 @@ pub fn program(c: &Config) -> Graph {
         m.entry(EntryKind::Forward, ports.try_into().expect("four levels"));
     let rgb = forward(&m, c, &d, &entry[0], &entry[1..]);
     m.finish([(Role::Logits, &rgb)])
+}
+
+fn edge_pixel(slot: &mut [u32; 9], r: isize, c: isize, [h, w]: [isize; 2], pad: u32) {
+    let mut k = 0;
+    for dr in -1..=1 {
+        let rr = r + dr;
+        let row_ok = (0..h).contains(&rr);
+        let row_base = rr * w;
+        for dc in -1..=1 {
+            let cc = c + dc;
+            slot[k] = if row_ok && (0..w).contains(&cc) {
+                (row_base + cc) as u32
+            } else {
+                pad
+            };
+            k += 1;
+        }
+    }
+}
+
+/// Each pixel's 3x3 neighbours, row-major. Past the edge reads zero.
+pub fn neighbours([h, w]: [usize; 2]) -> Vec<u32> {
+    let total = h * w;
+    if total == 0 {
+        return Vec::new();
+    }
+    let pad = total as u32;
+    let mut ids = vec![0u32; total * TAPS as usize];
+    let slots = ids.as_chunks_mut::<9>().0;
+    let dims = [h as isize, w as isize];
+    if h < 3 || w < 3 {
+        for r in 0..h {
+            for c in 0..w {
+                edge_pixel(&mut slots[r * w + c], r as isize, c as isize, dims, pad);
+            }
+        }
+        return ids;
+    }
+    for c in 0..w {
+        edge_pixel(&mut slots[c], 0, c as isize, dims, pad);
+        edge_pixel(
+            &mut slots[(h - 1) * w + c],
+            dims[0] - 1,
+            c as isize,
+            dims,
+            pad,
+        );
+    }
+    let w_u32 = w as u32;
+    for r in 1..h - 1 {
+        let row_slots = &mut slots[r * w..(r + 1) * w];
+        edge_pixel(&mut row_slots[0], r as isize, 0, dims, pad);
+        edge_pixel(&mut row_slots[w - 1], r as isize, dims[1] - 1, dims, pad);
+        let mid_base = (r as u32) * w_u32;
+        let (prev_base, next_base) = (mid_base - w_u32, mid_base + w_u32);
+        for (idx, slot) in row_slots[1..w - 1].iter_mut().enumerate() {
+            let c = (idx + 1) as u32;
+            let (p, m, n) = (prev_base + c, mid_base + c, next_base + c);
+            *slot = [p - 1, p, p + 1, m - 1, m, m + 1, n - 1, n, n + 1];
+        }
+    }
+    ids
 }

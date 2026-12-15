@@ -119,7 +119,7 @@ fn main() -> Result<(), Error> {
             }));
         }
         let started = Instant::now();
-        let picture = klein.paint(&prompt.join(" "), side, &start)?;
+        let picture = klein.paint(&prompt.join(" "), [side, side], &start)?;
         let elapsed = started.elapsed();
         eprintln!(
             "painted {}x{} in {elapsed:?}",

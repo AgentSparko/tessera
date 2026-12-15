@@ -282,7 +282,9 @@ fn first_step(model: &Model) -> Value {
             .map(|_| "generate")
     } else if let Some(image) = &model.image {
         let size = image.sizes().default;
-        image.generate("a red circle", 1, 0, size).map(|_| "image")
+        image
+            .generate("a red circle", 1, 0, [size, size])
+            .map(|_| "image")
     } else if let Some(embed) = &model.embed {
         embed.embed(&["Hello".into()]).map(|_| "embed")
     } else if let Some(detect) = &model.detect {

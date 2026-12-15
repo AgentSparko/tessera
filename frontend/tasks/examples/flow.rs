@@ -44,7 +44,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
     let text = vec![0.5f32; TEXT * text_dim];
     for k in 0..steps {
         let started = Instant::now();
-        let v = flow.velocity(&x, &text, side, 1.0 - k as f32 / steps as f32)?;
+        let v = flow.velocity(&x, &text, [side, side], 1.0 - k as f32 / steps as f32)?;
         x.iter_mut()
             .zip(&v)
             .for_each(|(x, v)| *x -= v / steps as f32);
