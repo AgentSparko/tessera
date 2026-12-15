@@ -59,3 +59,73 @@ fn nf4_row_scale() {
         .collect();
     assert_eq!((&eo[0..64], &eo[128..192], eo[96]), (&w0[..], &w0[..], 0.0));
 }
+
+#[test]
+fn fp8_e8m0_exact() {
+    let codes: Vec<u8> = (0u8..=255).collect();
+    let mut got = vec![0.0f32; 256];
+    for sb in 0u8..=255 {
+        let scales = [sb; 8];
+        super::format::decode_fp8_e8m0(&codes, &scales, &mut got);
+        let scale = match sb {
+            255 => f32::NAN,
+            0 => f32::from_bits(0x0040_0000),
+            b => f32::from_bits((b as u32) << 23),
+        };
+        for (c, &g) in got.iter().enumerate() {
+            let ref_v = f32::from(Bf16::from(f32::from(tessera_graph::E4M3(c as u8)) * scale));
+            if ref_v.is_nan() {
+                assert!(g.is_nan(), "sb={sb} c={c:#x} expected NaN, got {g}");
+            } else {
+                assert_eq!(
+                    g.to_bits(),
+                    ref_v.to_bits(),
+                    "sb={sb} c={c:#x} mismatch: {g} vs {ref_v}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fp8_e8m0_par_parity() {
+    let dir = Scratch::new("ple-par");
+    let path = dir.join("par.bin");
+    let (rows, dim) = (3072usize, 256usize);
+    let mut raw = vec![0u8; rows * (dim + dim / 32)];
+    for r in 0..rows {
+        for c in 0..dim {
+            raw[r * dim + c] = ((r * 37 + c * 13) & 0x7E) as u8;
+        }
+        let sb_off = rows * dim + r * (dim / 32);
+        for g in 0..(dim / 32) {
+            raw[sb_off + g] = 115 + ((r + g) % 25) as u8;
+        }
+    }
+    std::fs::write(&path, &raw).unwrap();
+    let mut cfg = PleConfig::direct(
+        path.clone(),
+        0,
+        PleRowFormat::Fp8E8m0Group32,
+        rows,
+        dim,
+        4096,
+    );
+    cfg.tables[0].shards[0] =
+        PleShard::new(path, 0, rows as u64).with_scale_offset((rows * dim) as u64);
+    let mut store = PleStore::open(cfg).unwrap();
+    let toks: Vec<u32> = (0..rows as u32).rev().collect();
+    let cold = store.fill_tokens(&toks, rows).unwrap();
+    let warm = store.fill_tokens(&toks, rows).unwrap();
+    let cf = cold.floats().unwrap();
+    let wf = warm.floats().unwrap();
+    assert_eq!(cf, wf);
+    let mut want = vec![0.0f32; dim];
+    for &(idx, r) in &[(0usize, rows - 1), (1024, rows - 1025), (rows - 1, 0)] {
+        let codes = &raw[r * dim..(r + 1) * dim];
+        let sb_off = rows * dim + r * (dim / 32);
+        let scales = &raw[sb_off..sb_off + dim / 32];
+        super::format::decode_fp8_e8m0(codes, scales, &mut want);
+        assert_eq!(&cf[idx * dim..(idx + 1) * dim], &want[..]);
+    }
+}

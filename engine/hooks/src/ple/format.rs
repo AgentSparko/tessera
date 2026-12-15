@@ -144,21 +144,208 @@ impl PleRowFormat {
             }
             Self::Fp8E8m0Group32 => {
                 let (codes, scales) = raw.split_at(row_dim);
-                let (out_blks, _) = dst[..row_dim].as_chunks_mut::<32>();
-                let (code_blks, _) = codes.as_chunks::<32>();
-                for ((out_blk, code_blk), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
-                    let scale = match sb {
-                        255 => f32::NAN,
-                        0 => f32::from_bits(0x0040_0000),
-                        b => f32::from_bits((b as u32) << 23),
-                    };
-                    for (o, &c) in out_blk.iter_mut().zip(code_blk) {
-                        *o = f32::from(Bf16::from(f32::from(E4M3(c)) * scale));
-                    }
-                }
+                decode_fp8_e8m0(codes, scales, &mut dst[..row_dim]);
             }
             Self::RowTrellis { .. } => unreachable!("row trellis needs scales"),
         }
+    }
+}
+
+/// Decodes FP8 E4M3 codes with per-32 E8M0 scales.
+pub(super) fn decode_fp8_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
+    let (out_blks, _) = dst.as_chunks_mut::<32>();
+    let (code_blks, _) = codes.as_chunks::<32>();
+    for ((out_blk, code_blk), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
+        if (10..255).contains(&sb) {
+            let scale = f32::from_bits((sb as u32) << 23);
+            for (o, &c) in out_blk.iter_mut().zip(code_blk) {
+                *o = f32::from(E4M3(c)) * scale;
+            }
+        } else {
+            let scale = match sb {
+                255 => f32::NAN,
+                0 => f32::from_bits(0x0040_0000),
+                b => f32::from_bits((b as u32) << 23),
+            };
+            for (o, &c) in out_blk.iter_mut().zip(code_blk) {
+                *o = f32::from(Bf16::from(f32::from(E4M3(c)) * scale));
+            }
+        }
+    }
+}
+
+/// Minimum decoded floats before fanning out across worker threads.
+pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
+
+/// Maximum worker threads used for parallel PLE decoding.
+const MAX_DECODE_THREADS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+
+// SAFETY: Callers guarantee disjoint `[dst_off..dst_off + dim]` output slices.
+unsafe impl Send for OutPtr {}
+// SAFETY: Each item writes its own disjoint output slice.
+unsafe impl Sync for OutPtr {}
+
+fn decode_threads(items: usize, dim: usize) -> usize {
+    if items.saturating_mul(dim) < PAR_DECODE_ELEMS {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    avail
+        .min(MAX_DECODE_THREADS)
+        .min(items.div_ceil(256))
+        .max(1)
+}
+
+pub(super) fn decode_hits_par(
+    table: &super::TableReader,
+    hits: &[(u64, usize, usize)],
+    out: &mut [f32],
+) {
+    let (dim, cb, out_len) = (table.row_dim, table.cache_bytes, out.len());
+    let n_threads = decode_threads(hits.len(), dim);
+    if n_threads <= 1 {
+        for &(row_id, off, dst_off) in hits {
+            let scale = if table.has_shard_scales {
+                table.shards[table.shard_for(row_id)].fp8_scale
+            } else {
+                table.uniform_scale
+            };
+            table.decode(
+                row_id,
+                &table.data[off..off + cb],
+                scale,
+                &mut out[dst_off..dst_off + dim],
+            );
+        }
+        return;
+    }
+    for &(_, _, dst_off) in hits {
+        assert!(dst_off + dim <= out_len, "PLE hit output out of bounds");
+    }
+    let out_ptr = OutPtr(out.as_mut_ptr());
+    let chunk = hits.len().div_ceil(n_threads);
+    std::thread::scope(|s| {
+        for part in hits.chunks(chunk) {
+            s.spawn(move || {
+                let ptr = out_ptr;
+                for &(row_id, off, dst_off) in part {
+                    let scale = if table.has_shard_scales {
+                        table.shards[table.shard_for(row_id)].fp8_scale
+                    } else {
+                        table.uniform_scale
+                    };
+                    // SAFETY: Disjoint `dst_off..dst_off + dim` bounds-checked above.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(ptr.0.add(dst_off), dim) };
+                    table.decode(row_id, &table.data[off..off + cb], scale, dst);
+                }
+            });
+        }
+    });
+}
+
+pub(super) fn decode_misses_par(table: &super::TableReader, out: &mut [f32]) {
+    let (dim, rb, sb, out_len) = (
+        table.row_dim,
+        table.disk_bytes as u64,
+        table.scale_bytes as u64,
+        out.len(),
+    );
+    let n_threads = decode_threads(table.misses.len(), dim);
+    if n_threads <= 1 {
+        for s in &table.spans {
+            decode_span(table, s, dim, rb, sb, out);
+        }
+        return;
+    }
+    for &(_, dst_off) in &table.misses {
+        assert!(dst_off + dim <= out_len, "PLE miss output out of bounds");
+    }
+    let out_ptr = OutPtr(out.as_mut_ptr());
+    let per_thread = table.misses.len().div_ceil(n_threads);
+    let mut ranges = Vec::with_capacity(n_threads);
+    let (mut cur, mut acc) = (0usize, 0usize);
+    for (si, s) in table.spans.iter().enumerate() {
+        acc += s.span.end - s.span.start;
+        if acc >= per_thread || si + 1 == table.spans.len() {
+            ranges.push(cur..si + 1);
+            cur = si + 1;
+            acc = 0;
+        }
+    }
+    std::thread::scope(|sc| {
+        for range in ranges {
+            sc.spawn(move || {
+                let ptr = out_ptr;
+                for s in &table.spans[range] {
+                    let (start, end, buf_off, s_off) =
+                        (s.span.start, s.span.end, s.span.buf_off, s.scale_buf_off);
+                    let (r0, scale) = (table.misses[start].0, table.shards[s.shard_idx].fp8_scale);
+                    for &(row_id, dst_off) in &table.misses[start..end] {
+                        let rel = buf_off + ((row_id - r0) * rb) as usize;
+                        // SAFETY: Disjoint `dst_off..dst_off + dim` bounds-checked above.
+                        let dst =
+                            unsafe { std::slice::from_raw_parts_mut(ptr.0.add(dst_off), dim) };
+                        decode_raw(table, row_id, rel, s_off, row_id - r0, sb, scale, dst);
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn decode_span(
+    table: &super::TableReader,
+    s: &super::ShardSpan,
+    dim: usize,
+    rb: u64,
+    sb: u64,
+    out: &mut [f32],
+) {
+    let (start, end, buf_off, s_off) = (s.span.start, s.span.end, s.span.buf_off, s.scale_buf_off);
+    let (r0, scale) = (table.misses[start].0, table.shards[s.shard_idx].fp8_scale);
+    for &(row_id, dst_off) in &table.misses[start..end] {
+        let rel = buf_off + ((row_id - r0) * rb) as usize;
+        decode_raw(
+            table,
+            row_id,
+            rel,
+            s_off,
+            row_id - r0,
+            sb,
+            scale,
+            &mut out[dst_off..dst_off + dim],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_raw(
+    table: &super::TableReader,
+    row_id: u64,
+    rel: usize,
+    s_off: usize,
+    dr: u64,
+    sb: u64,
+    scale: f32,
+    dst: &mut [f32],
+) {
+    if matches!(table.cfg.format, PleRowFormat::Fp8E8m0Group32) {
+        let srel = s_off + (dr * sb) as usize;
+        decode_fp8_e8m0(
+            &table.read_buf[rel..rel + table.disk_bytes],
+            &table.scale_buf[srel..srel + table.scale_bytes],
+            dst,
+        );
+    } else {
+        table.decode(
+            row_id,
+            &table.read_buf[rel..rel + table.cache_bytes],
+            scale,
+            dst,
+        );
     }
 }
 

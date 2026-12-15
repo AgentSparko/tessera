@@ -244,6 +244,7 @@ struct TableReader {
     set_mask: usize,
     read_buf: Vec<u8>,
     scale_buf: Vec<u8>,
+    hits: Vec<(u64, usize, usize)>,
     misses: Vec<(u64, usize)>,
     spans: Vec<ShardSpan>,
 }
@@ -391,6 +392,7 @@ impl TableReader {
             set_mask: sets - 1,
             read_buf,
             scale_buf: Vec::new(),
+            hits: Vec::new(),
             misses: Vec::new(),
             spans: Vec::new(),
             cfg,
@@ -492,11 +494,15 @@ impl TableReader {
     fn prepare(&mut self, jobs: &[(u64, usize)], mut out: Option<&mut [f32]>) -> bool {
         let dim = self.row_dim;
         let consume = out.is_some();
+        let par_hits = consume && jobs.len().saturating_mul(dim) >= format::PAR_DECODE_ELEMS;
+        self.hits.clear();
         self.misses.clear();
         self.spans.clear();
         for &(row_id, dst_off) in jobs {
             if let Some(idx) = self.lookup(row_id, consume) {
-                if let Some(out) = out.as_deref_mut() {
+                if par_hits {
+                    self.hits.push((row_id, idx * self.cache_bytes, dst_off));
+                } else if let Some(out) = out.as_deref_mut() {
                     let off = idx * self.cache_bytes;
                     let scale = if self.has_shard_scales {
                         self.shards[self.shard_for(row_id)].fp8_scale
@@ -513,6 +519,12 @@ impl TableReader {
             } else {
                 self.misses.push((row_id, dst_off));
             }
+        }
+        if par_hits
+            && !self.hits.is_empty()
+            && let Some(out) = out
+        {
+            format::decode_hits_par(self, &self.hits, out);
         }
         self.build_spans();
         !self.spans.is_empty()
@@ -574,6 +586,8 @@ impl TableReader {
             self.disk_bytes as u64,
             self.scale_bytes as u64,
         );
+        let par_misses =
+            out.is_some() && self.misses.len().saturating_mul(dim) >= format::PAR_DECODE_ELEMS;
         for si in 0..self.spans.len() {
             let s = &self.spans[si];
             let (start, end, buf_off, s_off) =
@@ -583,7 +597,7 @@ impl TableReader {
             for k in start..end {
                 let (row_id, dst_off) = self.misses[k];
                 let need_cache = row_id != prev_cached;
-                if out.is_none() && !need_cache {
+                if (out.is_none() || par_misses) && !need_cache {
                     continue;
                 }
                 if need_cache {
@@ -602,11 +616,14 @@ impl TableReader {
                     self.tags[at / self.cache_bytes] = row_id;
                     (prev_cached, prev_at) = (row_id, at);
                 }
-                if let Some(out) = out.as_deref_mut() {
+                if !par_misses && let Some(out) = out.as_deref_mut() {
                     let src = &self.data[prev_at..prev_at + self.cache_bytes];
                     self.decode(row_id, src, scale, &mut out[dst_off..dst_off + dim]);
                 }
             }
+        }
+        if par_misses && let Some(out) = out {
+            format::decode_misses_par(self, out);
         }
     }
 }
