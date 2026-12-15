@@ -383,3 +383,82 @@ pub(crate) fn diff_states(a: &TrunkState, b: &TrunkState) -> (f32, f32, f32) {
     }
     (max_kda, max_conv, max_mla)
 }
+
+/// Checks bitwise F32 slice equality using `to_bits`.
+#[inline]
+pub(crate) fn slice_bit_eq(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// Checks bitwise equality of all F32 buffers in `TrunkState`.
+pub(crate) fn states_bit_eq(a: &TrunkState, b: &TrunkState) -> bool {
+    if a.kda.len() != b.kda.len() || a.mla.len() != b.mla.len() || a.kda.len() != a.mla.len() {
+        return false;
+    }
+    for l in 0..a.kda.len() {
+        match (&a.kda[l], &b.kda[l]) {
+            (Some(ka), Some(kb)) => {
+                if ka.s.len() != kb.s.len()
+                    || !ka.s.iter().zip(&kb.s).all(|(x, y)| slice_bit_eq(x, y))
+                {
+                    return false;
+                }
+                for c in 0..3 {
+                    if ka.conv[c].len() != kb.conv[c].len()
+                        || !ka.conv[c]
+                            .iter()
+                            .zip(&kb.conv[c])
+                            .all(|(x, y)| slice_bit_eq(x, y))
+                    {
+                        return false;
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => return false,
+        }
+        match (&a.mla[l], &b.mla[l]) {
+            (Some(ma), Some(mb)) => {
+                if ma.c_kv.len() != ma.k_pe.len()
+                    || mb.c_kv.len() != mb.k_pe.len()
+                    || ma.c_kv.len() != mb.c_kv.len()
+                    || !ma
+                        .c_kv
+                        .iter()
+                        .zip(&mb.c_kv)
+                        .all(|(x, y)| slice_bit_eq(x, y))
+                    || !ma
+                        .k_pe
+                        .iter()
+                        .zip(&mb.k_pe)
+                        .all(|(x, y)| slice_bit_eq(x, y))
+                {
+                    return false;
+                }
+            }
+            (None, None) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Checks `+0.0` vs `-0.0` numeric diff against `to_bits()` equality.
+pub(crate) fn check_zero_state() -> (f32, bool) {
+    let a = TrunkState {
+        kda: vec![None],
+        mla: vec![Some(MlaState {
+            c_kv: vec![vec![0.0f32]],
+            k_pe: vec![vec![0.0f32]],
+        })],
+    };
+    let b = TrunkState {
+        kda: vec![None],
+        mla: vec![Some(MlaState {
+            c_kv: vec![vec![-0.0f32]],
+            k_pe: vec![vec![0.0f32]],
+        })],
+    };
+    let (_, _, dm) = diff_states(&a, &b);
+    (dm, states_bit_eq(&a, &b))
+}

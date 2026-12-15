@@ -3,6 +3,7 @@
 use crate::math::{Rng, add_up, f64_to_f32_up, mul_up};
 use crate::pca_audit::{sample_aniso, synth_head};
 use crate::pca_head::{PcaHead, ScreenRow};
+use std::cmp::Ordering;
 use tessera_engine_hooks::gumbel;
 use tessera_engine_hooks::sample::{Sampler, Sampling};
 
@@ -70,6 +71,16 @@ pub enum ShardTopK {
     Edge { global_id: u32, logit: f32 },
     /// Globally verified fewer than `top_k` finite candidates exist.
     AllFinite,
+}
+
+/// Exact engine top-k admission under `total_cmp` and global ID.
+#[inline]
+pub fn admits_topk_edge(gid: u32, z: f32, edge_id: u32, edge_logit: f32) -> bool {
+    match z.total_cmp(&edge_logit) {
+        Ordering::Greater => true,
+        Ordering::Equal => gid <= edge_id,
+        Ordering::Less => false,
+    }
 }
 
 /// Merges per-shard local top-k lists into `(global_max, ShardTopK)`.
@@ -405,7 +416,7 @@ pub fn sparse_shard_from_max(
         }
         match top_k_mode {
             ShardTopK::Unbounded | ShardTopK::AllFinite => true,
-            ShardTopK::Edge { global_id, logit } => z > logit || (z == logit && gid <= global_id),
+            ShardTopK::Edge { global_id, logit } => admits_topk_edge(gid, z, global_id, logit),
         }
     };
 
@@ -423,7 +434,8 @@ pub fn sparse_shard_from_max(
         if let ShardTopK::Edge { global_id, logit } = top_k_mode {
             let gid = cfg.vocab_offset + i as u32;
             let ez = f64::from(logit);
-            if uz < ez || (uz == ez && gid > global_id) {
+            // Rescore zero upper bounds so signed-zero order stays exact.
+            if uz < ez || (uz == ez && ez != 0.0 && gid > global_id) {
                 continue;
             }
         }

@@ -3,7 +3,8 @@
 use crate::math::{Rng, dot_f32};
 use crate::trunk_state::{
     KdaState, Mat, MlaState, TrunkConfig, TrunkState, acc_abs_diff, apply_rope, conv_batch_probe,
-    conv_commit, conv_step, diff_states, l2_head_norm, rms_norm, sigmoid, silu,
+    conv_commit, conv_step, diff_states, l2_head_norm, rms_norm, sigmoid, silu, slice_bit_eq,
+    states_bit_eq,
 };
 use tessera_models_moe::bailing::Mixing;
 
@@ -726,6 +727,10 @@ pub struct SplitTrunkAudit {
     pub max_logit_diff: f32,
     /// Max diff vs sequential evaluation from pre-chunk snapshot on fallbacks.
     pub max_fallback_local_diff: f32,
+    /// Bitwise `to_bits()` match against pre-chunk sequential replay on fallbacks.
+    pub fallback_local_bit_eq: bool,
+    /// Bitwise `to_bits()` match against token-0 sequential baseline.
+    pub baseline_bit_eq: bool,
 }
 
 /// Runs single-pass split-trunk flush against sequential 72-layer decode.
@@ -784,6 +789,8 @@ pub fn audit_split_sched(
             max_mla_kv_diff: 0.0,
             max_logit_diff: 0.0,
             max_fallback_local_diff: 0.0,
+            fallback_local_bit_eq: true,
+            baseline_bit_eq: true,
         };
     }
     assert!(
@@ -814,6 +821,7 @@ pub fn audit_split_sched(
     let mut rollbacks = 0usize;
     let mut near_tie_fallbacks = 0usize;
     let mut max_fallback_local_diff = 0.0f32;
+    let mut fallback_local_bit_eq = true;
 
     while emitted.len() < total_tokens {
         let want_m = flush_batch.min(total_tokens - emitted.len());
@@ -873,15 +881,17 @@ pub fn audit_split_sched(
             st_state.kda[cfg.split_layer..].clone_from_slice(&seq_top.kda[cfg.split_layer..]);
             st_state.mla[cfg.split_layer..].clone_from_slice(&seq_top.mla[cfg.split_layer..]);
 
-            // Cross-check sequential replay from pre-chunk snapshot matches bitwise.
+            // Cross-check sequential replay from pre-chunk snapshot with `to_bits()`.
             let mut verify_top = pre_chunk_snap;
             for step in 0..accept_len {
                 let row = model.seq_top_step(&h48_buf[step], pos_buf[step], &mut verify_top);
+                fallback_local_bit_eq &= slice_bit_eq(&row, &batch_logits[step]);
                 for v in 0..row.len() {
                     max_fallback_local_diff =
                         acc_abs_diff(max_fallback_local_diff, row[v], batch_logits[step][v]);
                 }
             }
+            fallback_local_bit_eq &= states_bit_eq(&verify_top, &st_state);
             let (dk, dc, dm) = diff_states(&verify_top, &st_state);
             max_fallback_local_diff = max_fallback_local_diff.max(dk).max(dc).max(dm);
         } else {
@@ -916,10 +926,12 @@ pub fn audit_split_sched(
 
     let mut token_mismatches = 0usize;
     let mut max_logit_diff = 0.0f32;
+    let mut logits_bit_eq = true;
     for t in 0..total_tokens {
         if emitted[t] != seq_tokens[t] {
             token_mismatches += 1;
         }
+        logits_bit_eq &= slice_bit_eq(&seq_all_logits[t], &st_all_logits[t]);
         for v in 0..seq_all_logits[t].len() {
             max_logit_diff =
                 acc_abs_diff(max_logit_diff, seq_all_logits[t][v], st_all_logits[t][v]);
@@ -927,6 +939,7 @@ pub fn audit_split_sched(
     }
     let (max_kda_state_diff, max_conv_hist_diff, max_mla_kv_diff) =
         diff_states(&seq_state, &st_state);
+    let baseline_bit_eq = logits_bit_eq && states_bit_eq(&seq_state, &st_state);
 
     SplitTrunkAudit {
         schedule_matches_bailing,
@@ -940,6 +953,8 @@ pub fn audit_split_sched(
         max_mla_kv_diff,
         max_logit_diff,
         max_fallback_local_diff,
+        fallback_local_bit_eq,
+        baseline_bit_eq,
     }
 }
 
@@ -961,4 +976,9 @@ pub fn check_malformed_state() -> (f32, f32, f32, f32) {
     };
     let (dk2, dc2, dm2) = diff_states(&mismatched_len, &mismatched_len);
     (dm1, dk2, dc2, dm2)
+}
+
+/// Checks signed-zero state equality under numeric diff vs `to_bits()`.
+pub fn check_zero_state() -> (f32, bool) {
+    crate::trunk_state::check_zero_state()
 }

@@ -1,7 +1,8 @@
 //! Instruction-equivalent CPU oracle and dense ABI packer for CUDA kernels.
 
-use crate::math::{ETA32_HALF, ETA64_UP, U64_UNIT, add_up, f64_to_f32_up, mul_up};
+use crate::math::{ETA32_HALF, ETA64_UP, U64_UNIT, add_up, f64_to_f32_up};
 use crate::pca_head::{LM2_CENTERS, PcaHead};
+use std::cmp::Ordering;
 use tessera_graph::F16;
 
 const GAMMA_6_F32_UP: f32 = 3.576_281e-7;
@@ -111,61 +112,167 @@ pub struct CudaEvalTrace {
     pub upper_logit: f32,
 }
 
-/// Bit-exact IEEE-754 binary32 upward-rounded addition for nonnegative finite inputs.
+/// Decodes finite nonzero `f64` into `(neg, normalized mantissa, exp)`.
 #[inline]
-fn f32_add_ru(a: f32, b: f32) -> f32 {
+fn decode_f64(x: f64) -> (bool, u64, i32) {
+    let bits = x.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e) = if exp_bits == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), exp_bits - 1075)
+    };
+    let lz = m.leading_zeros() - 11;
+    m <<= lz;
+    e -= lz as i32;
+    (neg, m, e)
+}
+
+/// Exact upward `f64` sum matching CUDA `__dadd_ru`.
+#[inline]
+pub fn f64_add_ru(a: f64, b: f64) -> f64 {
     if !a.is_finite() || !b.is_finite() {
         return a + b;
     }
-    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-    if lo == 0.0 {
-        return hi;
+    let (hi, lo) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    let s = hi + lo;
+    if s == f64::INFINITY {
+        return f64::INFINITY;
     }
-    let y = f64_to_f32_up(f64::from(hi) + f64::from(lo));
-    if y == hi { hi.next_up() } else { y }
+    if s == f64::NEG_INFINITY {
+        return -f64::MAX;
+    }
+    let err = lo - (s - hi);
+    if err > 0.0 { s.next_up() } else { s }
 }
 
-/// Bit-exact IEEE-754 binary32 upward-rounded multiply for nonnegative finite inputs.
+/// Exact upward `f64` product matching CUDA `__dmul_ru`.
 #[inline]
-fn f32_mul_ru(a: f32, b: f32) -> f32 {
-    if !a.is_finite() || !b.is_finite() {
+pub fn f64_mul_ru(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
         return a * b;
     }
-    f64_to_f32_up(f64::from(a) * f64::from(b))
+    let p = a * b;
+    if p == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if p == f64::NEG_INFINITY {
+        return -f64::MAX;
+    }
+    let (na, ma, ea) = decode_f64(a);
+    let (nb, mb, eb) = decode_f64(b);
+    let neg = na ^ nb;
+    if p == 0.0 {
+        return if neg { -0.0 } else { f64::from_bits(1) };
+    }
+    let (_, mp, ep) = decode_f64(p);
+    let prod_m = u128::from(ma) * u128::from(mb);
+    let diff = ep - (ea + eb);
+    let cmp = if diff > 75 {
+        Ordering::Less
+    } else if diff < 0 {
+        Ordering::Greater
+    } else {
+        prod_m.cmp(&(u128::from(mp) << (diff as u32)))
+    };
+    let round_up = if neg {
+        cmp == Ordering::Less
+    } else {
+        cmp == Ordering::Greater
+    };
+    if round_up { p.next_up() } else { p }
 }
 
-/// Bit-exact IEEE-754 binary32 upward-rounded FMA for nonnegative finite inputs.
+/// Exact upward `f64` to `f32` cast matching `__double2float_ru`.
 #[inline]
-fn f32_fma_ru(a: f32, b: f32, c: f32) -> f32 {
-    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
-        return a.mul_add(b, c);
+pub fn f64_f32_ru(x: f64) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        return x as f32;
     }
-    let p = f64::from(a) * f64::from(b);
-    if p == 0.0 {
-        return c;
+    let y = x as f32;
+    if y == f32::INFINITY {
+        return f32::INFINITY;
     }
-    if c == 0.0 {
-        return f64_to_f32_up(p);
+    if y == f32::NEG_INFINITY {
+        return -f32::MAX;
     }
-    let cd = f64::from(c);
-    let sum = p + cd;
-    let y = f64_to_f32_up(sum);
-    if f64::from(y) <= cd {
-        c.next_up()
-    } else if sum == p && f64::from(y) == p {
+    if y == 0.0 {
+        return if x > 0.0 { f32::from_bits(1) } else { -0.0f32 };
+    }
+    if f64::from(y) < x { y.next_up() } else { y }
+}
+
+/// Exact upward `f32` sum of two exact `f64` terms.
+#[inline]
+fn pair_f32_ru(p: f64, q: f64) -> f32 {
+    let (hi, lo) = if p.abs() >= q.abs() { (p, q) } else { (q, p) };
+    let s = hi + lo;
+    let err = lo - (s - hi);
+    if s == 0.0 {
+        return 0.0f32;
+    }
+    let y = s as f32;
+    if y == f32::INFINITY {
+        return f32::INFINITY;
+    }
+    if y == f32::NEG_INFINITY {
+        return -f32::MAX;
+    }
+    if y == 0.0 {
+        return if s > 0.0 { f32::from_bits(1) } else { -0.0f32 };
+    }
+    let yd = f64::from(y);
+    if s > yd || (s == yd && err > 0.0) {
         y.next_up()
     } else {
         y
     }
 }
 
-/// Bit-exact IEEE-754 binary32 upward-rounded square root for nonnegative inputs.
+/// Exact upward `f32` addition matching CUDA `__fadd_ru`.
 #[inline]
-fn f32_sqrt_ru(a: f32) -> f32 {
+pub fn f32_add_ru(a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
+        return a + b;
+    }
+    pair_f32_ru(f64::from(a), f64::from(b))
+}
+
+/// Exact upward `f32` multiply matching CUDA `__fmul_ru`.
+#[inline]
+pub fn f32_mul_ru(a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
+        return a * b;
+    }
+    f64_f32_ru(f64::from(a) * f64::from(b))
+}
+
+/// Exact upward `f32` FMA matching CUDA `__fmaf_ru`.
+#[inline]
+pub fn f32_fma_ru(a: f32, b: f32, c: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return a.mul_add(b, c);
+    }
+    if a == 0.0 || b == 0.0 {
+        return f32_add_ru(a * b, c);
+    }
+    if c == 0.0 {
+        return f32_mul_ru(a, b);
+    }
+    pair_f32_ru(f64::from(a) * f64::from(b), f64::from(c))
+}
+
+/// Exact upward `f32` square root matching CUDA `__fsqrt_ru`.
+#[inline]
+pub fn f32_sqrt_ru(a: f32) -> f32 {
     if !a.is_finite() || a <= 0.0 {
         return a.sqrt();
     }
-    f64_to_f32_up(f64::from(a).sqrt())
+    let y = f64::from(a).sqrt() as f32;
+    let y2 = f64::from(y) * f64::from(y);
+    if y2 < f64::from(a) { y.next_up() } else { y }
 }
 
 /// Instruction-equivalent CPU mirror of `fwht64_norm_kernel`.
@@ -268,6 +375,9 @@ pub fn cuda_screen_row(
     meta: CudaScreenMeta,
 ) -> CudaEvalTrace {
     assert_eq!(buf.group_size, 256);
+    assert_eq!(buf.pca_dim, 256);
+    assert_eq!(x_par.len(), 256);
+    assert!(buf.pca_q.len() >= (row + 1) * 256);
     assert!(buf.hidden.is_multiple_of(256));
     assert_eq!(x_rot.len(), buf.hidden);
     let groups = buf.hidden / 256;
@@ -295,22 +405,20 @@ pub fn cuda_screen_row(
     let mut real_perp_dot = 0.0f64;
 
     let ps = f64::from(buf.pca_scale[row]);
-    if buf.pca_dim == 256 && x_par.len() == 256 {
-        let pq_base = row * 256;
-        for lane in 0..32 {
-            let mut ap = 0.0f32;
-            let mut ab = 0.0f32;
-            for k in 0..8 {
-                let idx = lane + k * 32;
-                let qf = f32::from(buf.pca_q[pq_base + idx]);
-                let xv = x_par[idx];
-                ap = qf.mul_add(xv, ap);
-                ab = f32_fma_ru(qf.abs(), xv.abs(), ab);
-                real_par_dot += ps * f64::from(qf) * f64::from(xv);
-            }
-            acc_par_l[lane] = ap;
-            abs_par_l[lane] = ab;
+    let pq_base = row * 256;
+    for lane in 0..32 {
+        let mut ap = 0.0f32;
+        let mut ab = 0.0f32;
+        for k in 0..8 {
+            let idx = lane + k * 32;
+            let qf = f32::from(buf.pca_q[pq_base + idx]);
+            let xv = x_par[idx];
+            ap = qf.mul_add(xv, ap);
+            ab = f32_fma_ru(qf.abs(), xv.abs(), ab);
+            real_par_dot += ps * f64::from(qf) * f64::from(xv);
         }
+        acc_par_l[lane] = ap;
+        abs_par_l[lane] = ab;
     }
 
     let rc_base = row * (buf.hidden / 4);
@@ -321,16 +429,16 @@ pub fn cuda_screen_row(
     for (g, &gn) in g_norms_up.iter().enumerate() {
         let s = f32::from(buf.res_scales[rs_base + g]);
         let as_f = s.abs();
-        scale_sum_up = add_up(scale_sum_up, f64::from(as_f));
-        let unit_up = mul_up(
+        scale_sum_up = f64_add_ru(scale_sum_up, f64::from(as_f));
+        let unit_up = f64_mul_ru(
             f64::from(as_f).max(1.0 / 4_194_304.0),
             f64::from(buf.err_step),
         );
-        let g_bnd = mul_up(
-            mul_up(unit_up, f64::from(buf.res_errs[rs_base + g])),
+        let g_bnd = f64_mul_ru(
+            f64_mul_ru(unit_up, f64::from(buf.res_errs[rs_base + g])),
             f64::from(gn),
         );
-        bnd_perp = add_up(bnd_perp, g_bnd);
+        bnd_perp = f64_add_ru(bnd_perp, g_bnd);
 
         for lane in 0..32 {
             let b_off = rc_base + g * 64 + lane * 2;
@@ -381,62 +489,65 @@ pub fn cuda_screen_row(
     let s1 = meta.mu_x + a_par;
     let est = s1 + a_perp;
 
-    let abs_acc_par_ps = mul_up(f64::from(acc_par).abs(), ps.abs());
-    let err_a_par_d = add_up(mul_up(U64_UNIT, abs_acc_par_ps), ETA64_UP);
-    let err_s1_d = add_up(
-        mul_up(U64_UNIT, add_up(meta.mu_x.abs(), a_par.abs())),
+    let abs_acc_par_ps = f64_mul_ru(f64::from(acc_par).abs(), ps.abs());
+    let err_a_par_d = f64_add_ru(f64_mul_ru(U64_UNIT, abs_acc_par_ps), ETA64_UP);
+    let err_s1_d = f64_add_ru(
+        f64_mul_ru(U64_UNIT, f64_add_ru(meta.mu_x.abs(), a_par.abs())),
         ETA64_UP,
     );
-    let err_est_d = add_up(mul_up(U64_UNIT, add_up(s1.abs(), a_perp.abs())), ETA64_UP);
-    let err_d_sum = add_up(err_a_par_d, add_up(err_s1_d, err_est_d));
-
-    let eval_par_inner = add_up(
-        mul_up(f64::from(GAMMA_14_F32_UP), f64::from(abs_par)),
-        mul_up(288.0, ETA32_HALF),
+    let err_est_d = f64_add_ru(
+        f64_mul_ru(U64_UNIT, f64_add_ru(s1.abs(), a_perp.abs())),
+        ETA64_UP,
     );
-    let eval_par = mul_up(ps.abs(), eval_par_inner);
+    let err_d_sum = f64_add_ru(err_a_par_d, f64_add_ru(err_s1_d, err_est_d));
 
-    let sub_ops_perp = add_up(mul_up(256.0, scale_sum_up), (32 * groups + 31) as f64);
-    let sub_perp = mul_up(
-        add_up(1.0, f64::from(GAMMA_256_F32_UP)),
-        mul_up(sub_ops_perp, ETA32_HALF),
+    let eval_par_inner = f64_add_ru(
+        f64_mul_ru(f64::from(GAMMA_14_F32_UP), f64::from(abs_par)),
+        f64_mul_ru(288.0, ETA32_HALF),
     );
-    let eval_perp = add_up(
-        mul_up(f64::from(GAMMA_256_F32_UP), f64::from(abs_perp)),
+    let eval_par = f64_mul_ru(ps.abs(), eval_par_inner);
+
+    let sub_ops_perp = f64_add_ru(f64_mul_ru(256.0, scale_sum_up), (32 * groups + 31) as f64);
+    let sub_perp = f64_mul_ru(
+        f64_add_ru(1.0, f64::from(GAMMA_256_F32_UP)),
+        f64_mul_ru(sub_ops_perp, ETA32_HALF),
+    );
+    let eval_perp = f64_add_ru(
+        f64_mul_ru(f64::from(GAMMA_256_F32_UP), f64::from(abs_perp)),
         sub_perp,
     );
 
-    let b_par = mul_up(f64::from(buf.pca_delta_up[row]), meta.x_par_norm_up);
+    let b_par = f64_mul_ru(f64::from(buf.pca_delta_up[row]), meta.x_par_norm_up);
     let wn = f64::from(buf.row_norm_up[row]);
-    let prod = mul_up(wn, meta.x_norm_up);
-    let b_bf16 = add_up(
-        mul_up(meta.fp_gamma_h_up, prod),
-        mul_up(
-            add_up(1.0, meta.fp_gamma_h_up),
-            mul_up(buf.hidden as f64, ETA32_HALF),
+    let prod = f64_mul_ru(wn, meta.x_norm_up);
+    let b_bf16 = f64_add_ru(
+        f64_mul_ru(meta.fp_gamma_h_up, prod),
+        f64_mul_ru(
+            f64_add_ru(1.0, meta.fp_gamma_h_up),
+            f64_mul_ru(buf.hidden as f64, ETA32_HALF),
         ),
     );
-    let b_orth = add_up(
-        mul_up(f64::from(buf.row_dr_norm_up[row]), meta.x_norm_up),
-        mul_up(f64::from(buf.row_aux_norm_up[row]), meta.dx_total_up),
+    let b_orth = f64_add_ru(
+        f64_mul_ru(f64::from(buf.row_dr_norm_up[row]), meta.x_norm_up),
+        f64_mul_ru(f64::from(buf.row_aux_norm_up[row]), meta.dx_total_up),
     );
-    let total_b = add_up(
-        add_up(b_par, bnd_perp),
-        add_up(
-            add_up(b_orth, b_bf16),
-            add_up(
-                add_up(meta.mu_x_err_up, err_d_sum),
-                add_up(eval_par, eval_perp),
+    let total_b = f64_add_ru(
+        f64_add_ru(b_par, bnd_perp),
+        f64_add_ru(
+            f64_add_ru(b_orth, b_bf16),
+            f64_add_ru(
+                f64_add_ru(meta.mu_x_err_up, err_d_sum),
+                f64_add_ru(eval_par, eval_perp),
             ),
         ),
     );
 
     let overflow_guard =
-        groups > 240 || mul_up(prod, add_up(1.0, meta.fp_gamma_h_up)) >= 3.402_823_4e38;
+        groups > 240 || f64_mul_ru(prod, f64_add_ru(1.0, meta.fp_gamma_h_up)) >= 3.402_823_4e38;
     let upper_z = if overflow_guard || !est.is_finite() || !total_b.is_finite() {
         f64::INFINITY
     } else {
-        add_up(est, total_b)
+        f64_add_ru(est, total_b)
     };
 
     CudaEvalTrace {
@@ -448,6 +559,6 @@ pub fn cuda_screen_row(
         eval_perp,
         real_par_dot,
         real_perp_dot,
-        upper_logit: f64_to_f32_up(upper_z),
+        upper_logit: f64_f32_ru(upper_z),
     }
 }

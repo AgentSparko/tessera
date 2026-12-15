@@ -4,11 +4,12 @@ use std::collections::HashSet;
 use tessera_engine_hooks::sample::{Sampler, Sampling};
 use tessera_graph::{Bf16, F16};
 use tessera_ling32_moonshots::cuda_oracle::{
-    CudaScreenMeta, DeviceHeadBuffers, cuda_fwht64_norm, cuda_screen_row,
+    CudaScreenMeta, DeviceHeadBuffers, cuda_fwht64_norm, cuda_screen_row, f32_add_ru, f32_fma_ru,
+    f32_mul_ru, f32_sqrt_ru, f64_add_ru, f64_f32_ru, f64_mul_ru,
 };
 use tessera_ling32_moonshots::gumbel_verify::{
-    ShardTopK, SparseSample, audit_gumbel_verify, engine_oracle_gumbel, merge_shard_cutoff,
-    reduce_shard_hits, sparse_gumbel, sparse_shard_from_max,
+    ShardTopK, SparseSample, admits_topk_edge, audit_gumbel_verify, engine_oracle_gumbel,
+    merge_shard_cutoff, reduce_shard_hits, sparse_gumbel, sparse_shard_from_max,
 };
 use tessera_ling32_moonshots::math::Rng;
 use tessera_ling32_moonshots::moe_tail_prune::{
@@ -18,7 +19,7 @@ use tessera_ling32_moonshots::moe_tail_prune::{
 use tessera_ling32_moonshots::pca_audit::audit_pca_head;
 use tessera_ling32_moonshots::pca_head::{HeadBudget, PcaHead};
 use tessera_ling32_moonshots::split_trunk::{
-    audit_split_eps, audit_split_sched, audit_split_trunk, check_malformed_state,
+    audit_split_eps, audit_split_sched, audit_split_trunk, check_malformed_state, check_zero_state,
 };
 use tessera_ling32_moonshots::supergraph::{
     EosReduced, STOP_CANCEL_KEY, STOP_INVALID_ID_KEY, WhileCtrl, allreduce_max, audit_eos_ar,
@@ -118,8 +119,111 @@ fn pca_head_h4096_counterexample() {
 }
 
 #[test]
+fn cuda_directed_ops_exact() {
+    // Astra R3 MAJOR witness: exact sum 1 + 2^-69 -> 1 + 2^-23.
+    let a = 1.0f32 + 2.0f32.powi(-23);
+    let b = 1.0f32 - 2.0f32.powi(-23);
+    let c = 2.0f32.powi(-46) + 2.0f32.powi(-69);
+    assert_eq!(f32_fma_ru(a, b, c).to_bits(), a.to_bits());
+    assert!(f32_fma_ru(a, b, c) > 1.0f32);
+
+    // Exact FP64 operations must not inflate exact results.
+    assert_eq!(f64_add_ru(0.0, 1.0).to_bits(), 1.0f64.to_bits());
+    assert_eq!(f64_mul_ru(1.0, 1.0).to_bits(), 1.0f64.to_bits());
+    assert_eq!(f64_add_ru(-0.0, -0.0).to_bits(), (-0.0f64).to_bits());
+    assert_eq!(f64_add_ru(0.0, -0.0).to_bits(), 0.0f64.to_bits());
+    assert_eq!(f64_add_ru(f64::MAX, 1.0), f64::INFINITY);
+    assert_eq!(f64_add_ru(-f64::MAX, -f64::MAX), -f64::MAX);
+    assert_eq!(f64_mul_ru(f64::from_bits(1), 0.5).to_bits(), 1u64);
+    assert_eq!(
+        f64_mul_ru(-f64::from_bits(1), 0.5).to_bits(),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(f64_mul_ru(-f64::MAX, 2.0), -f64::MAX);
+    let p_lo = 1.0f64 - 2.0f64.powi(-52);
+    let p_hi = 1.0f64 + 2.0f64.powi(-52);
+    assert_eq!(f64_mul_ru(p_hi, p_lo).to_bits(), 1.0f64.to_bits());
+    assert_eq!(
+        f64_mul_ru(p_hi, p_hi).to_bits(),
+        (1.0f64 + 2.0f64.powi(-51)).next_up().to_bits()
+    );
+    assert_eq!(f64_add_ru(1.0, 2.0f64.powi(-100)), 1.0f64.next_up());
+    assert_eq!(
+        f64_add_ru(1.0, -2.0f64.powi(-100)).to_bits(),
+        1.0f64.to_bits()
+    );
+    assert_eq!(f64_mul_ru(f64::from_bits(3), 0.5).to_bits(), 2u64);
+    assert_eq!(f64_mul_ru(f64::from_bits(5), 0.25).to_bits(), 2u64);
+    assert_eq!(
+        f64_mul_ru(-f64::from_bits(3), 0.5).to_bits(),
+        (-f64::from_bits(1)).to_bits()
+    );
+    assert_eq!(
+        f64_mul_ru(-f64::from_bits(1), 0.75).to_bits(),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(f64_f32_ru(-1.0e100), -f32::MAX);
+    assert_eq!(f64_f32_ru(2.0f64.powi(-200)).to_bits(), 1u32);
+    assert_eq!(
+        f64_f32_ru(-2.0f64.powi(-200)).to_bits(),
+        (-0.0f32).to_bits()
+    );
+
+    // Exact FP32 directed rounding boundaries including subnormal cancellation.
+    assert_eq!(f32_add_ru(0.0, 1.0).to_bits(), 1.0f32.to_bits());
+    assert_eq!(f32_add_ru(1.0, 2.0f32.powi(-100)), 1.0f32.next_up());
+    assert_eq!(f32_mul_ru(f32::from_bits(1), 0.5).to_bits(), 1u32);
+    assert_eq!(
+        f32_mul_ru(-f32::from_bits(1), 0.5).to_bits(),
+        (-0.0f32).to_bits()
+    );
+    assert_eq!(
+        f32_fma_ru(f32::from_bits(1), f32::from_bits(1), -f32::from_bits(1)).to_bits(),
+        (-0.0f32).to_bits()
+    );
+    assert_eq!(f32_sqrt_ru(4.0).to_bits(), 2.0f32.to_bits());
+
+    // Randomized exactness checks for mul, sqrt, and FMA RU.
+    let mut rng = Rng::new(0xdead_f00d);
+    for _ in 0..5_000 {
+        let x = rng.normal();
+        let y = rng.normal();
+        let z = rng.normal();
+        let m = f32_mul_ru(x, y);
+        let exact_m = f64::from(x) * f64::from(y);
+        assert!(f64::from(m) >= exact_m);
+        if m.is_finite() {
+            assert!(f64::from(m.next_down()) < exact_m);
+        }
+        let ax = x.abs();
+        let r = f32_sqrt_ru(ax);
+        assert!(f64::from(r) * f64::from(r) >= f64::from(ax));
+        if ax > 0.0 {
+            let rd = r.next_down();
+            assert!(f64::from(rd) * f64::from(rd) < f64::from(ax));
+        }
+        let f = f32_fma_ru(x, y, z);
+        let p = f64::from(x) * f64::from(y);
+        let zd = f64::from(z);
+        let (hi, lo) = if p.abs() >= zd.abs() {
+            (p, zd)
+        } else {
+            (zd, p)
+        };
+        let s = hi + lo;
+        let err = lo - (s - hi);
+        let fd = f64::from(f);
+        assert!(fd > s || (fd == s && err <= 0.0));
+        if f.is_finite() {
+            let prev = f64::from(f.next_down());
+            assert!(prev < s || (prev == s && err > 0.0));
+        }
+    }
+}
+
+#[test]
 fn cuda_underflow_counterexample() {
-    // Astra R2 BLOCKER 1: t=2^-149, H=256, G=256, codes=2, s=65504.
+    // Astra R2 BLOCKER 1 with launchable 256-zero PCA buffers.
     let t = f32::from_bits(1);
     assert_eq!(f64::from(t), 2.0f64.powi(-149));
 
@@ -132,13 +236,13 @@ fn cuda_underflow_counterexample() {
         assert_eq!(v.to_bits(), t.to_bits());
     }
 
-    // All 256 codes = 2 (`0b10_10_10_10 = 0xAA`), F16 scale = 65504.
+    // Launchable row: 256 zero PCA codes, all residual codes=2, s=65504.
     let buf = DeviceHeadBuffers {
         vocab_rank: 1,
         hidden: 256,
-        pca_dim: 0,
+        pca_dim: 256,
         group_size: 256,
-        pca_q: Vec::new(),
+        pca_q: vec![0i8; 256],
         pca_scale: vec![0.0f32],
         pca_delta_up: vec![0.0f32],
         row_dr_norm_up: vec![0.0f32],
@@ -159,7 +263,8 @@ fn cuda_underflow_counterexample() {
         dx_total_up: 0.0,
         fp_gamma_h_up: 0.0,
     };
-    let tr = cuda_screen_row(&buf, 0, &[], &x_rot, &g_norms_up, meta);
+    let x_par_zero = vec![0.0f32; 256];
+    let tr = cuda_screen_row(&buf, 0, &x_par_zero, &x_rot, &g_norms_up, meta);
     // Confirm gradual underflow zeroed `acc_perp` while real dot > 7.5M * t.
     assert_eq!(tr.acc_perp, 0.0f32);
     assert!(tr.real_perp_dot > 7.5e6 * f64::from(t));
@@ -171,7 +276,7 @@ fn cuda_underflow_counterexample() {
     );
     assert!(f64::from(tr.upper_logit) >= tr.real_perp_dot);
 
-    // Also test PCA-side subnormal underflow multiplied by huge `pca_scale`.
+    // Subnormal-input PCA test scaled by stored binary32 `pca_scale`.
     let buf_par = DeviceHeadBuffers {
         vocab_rank: 1,
         hidden: 256,
@@ -191,10 +296,11 @@ fn cuda_underflow_counterexample() {
     };
     let x_par_sub = vec![t; 256];
     let tr_par = cuda_screen_row(&buf_par, 0, &x_par_sub, &vec![0.0f32; 256], &[0.0f32], meta);
-    let par_err = (tr_par.real_par_dot - f64::from(tr_par.acc_par) * 1.0e20).abs();
+    let stored_ps = f64::from(buf_par.pca_scale[0]);
+    let par_err = (tr_par.real_par_dot - f64::from(tr_par.acc_par) * stored_ps).abs();
     assert!(
         tr_par.eval_par >= par_err,
-        "CUDA eval_par={} failed to bound subnormal error={par_err}",
+        "CUDA eval_par={} failed to bound subnormal-input error={par_err}",
         tr_par.eval_par
     );
 }
@@ -369,6 +475,62 @@ fn gumbel_tp_shard_parity() {
     let ce_want = engine_oracle_gumbel(&ce_full, &x_ce, SparseSample::single(1.0, 0.0, 1, 0, 0));
     assert_eq!(ce_got, 0);
     assert_eq!(ce_got, ce_want);
+
+    // Mixed signed-zero cutoff comparator on both edge signs.
+    let (_, pos_edge) = merge_shard_cutoff(&[vec![(0, -0.0f32)], vec![(1, 0.0f32)]], 1);
+    match pos_edge {
+        ShardTopK::Edge { global_id, logit } => {
+            assert_eq!(global_id, 1);
+            assert_eq!(logit.to_bits(), 0.0f32.to_bits());
+            assert!(!admits_topk_edge(0, -0.0f32, global_id, logit));
+            assert!(admits_topk_edge(1, 0.0f32, global_id, logit));
+            assert!(!admits_topk_edge(2, 0.0f32, global_id, logit));
+        }
+        other => panic!("expected +0.0 edge, got {other:?}"),
+    }
+    let (_, neg_edge) = merge_shard_cutoff(&[vec![(1, -0.0f32)], vec![(2, 0.0f32)]], 2);
+    match neg_edge {
+        ShardTopK::Edge { global_id, logit } => {
+            assert_eq!(global_id, 1);
+            assert_eq!(logit.to_bits(), (-0.0f32).to_bits());
+            assert!(admits_topk_edge(2, 0.0f32, global_id, logit));
+            assert!(admits_topk_edge(1, -0.0f32, global_id, logit));
+            assert!(!admits_topk_edge(2, -0.0f32, global_id, logit));
+        }
+        other => panic!("expected -0.0 edge, got {other:?}"),
+    }
+    // Zero upper bound rescores and admits +0.0 past -0.0 edge.
+    let sz_cfg = SparseSample {
+        temp: 1.0,
+        min_p: 0.0,
+        top_k: 2,
+        seed: 0,
+        pos: 0,
+        vocab_offset: 2,
+        total_vocab: 4,
+    };
+    let hit_neg_edge = sparse_shard_from_max(
+        &ce_shards[2],
+        &x_ce,
+        &ce_screens[2],
+        sz_cfg,
+        0.0f32,
+        neg_edge,
+        None,
+        None,
+    );
+    assert!(hit_neg_edge.has_candidate && hit_neg_edge.global_token == 2);
+    let hit_pos_edge = sparse_shard_from_max(
+        &ce_shards[2],
+        &x_ce,
+        &ce_screens[2],
+        sz_cfg,
+        0.0f32,
+        pos_edge,
+        None,
+        None,
+    );
+    assert!(!hit_pos_edge.has_candidate);
 
     // 200 randomized 4-rank TP trials across greedy, min_p, and top_k.
     let mut rng = Rng::new(0x5eed_7777);
@@ -599,6 +761,10 @@ fn split_trunk_invariant() {
     // Malformed TrunkState checks return infinity without panicking.
     let (dm1, dk2, dc2, dm2) = check_malformed_state();
     assert!(dm1.is_infinite() && dk2.is_infinite() && dc2.is_infinite() && dm2.is_infinite());
+    // Signed-zero difference is zero numerically but fails `to_bits()`.
+    let (z_diff, z_bit_eq) = check_zero_state();
+    assert_eq!(z_diff, 0.0);
+    assert!(!z_bit_eq);
 
     // Zero-token edge case with zero flush_batch does not panic.
     let empty = audit_split_trunk(0x5eed_0500, 0, 0, true);
@@ -624,12 +790,14 @@ fn split_trunk_invariant() {
     assert!(probe.max_mla_kv_diff.is_finite() && probe.max_mla_kv_diff < 1e-6);
     assert!(probe.max_logit_diff.is_finite() && probe.max_logit_diff < 1e-6);
 
-    // Fallback from token 0 matches baseline bitwise.
+    // Fallback from token 0 matches baseline with `to_bits()`.
     let tie = audit_split_eps(0x5eed_0507, 12, 6, false, 10.0);
     assert!(tie.near_tie_fallbacks > 0);
     assert_eq!(tie.token_mismatches, 0);
     assert_eq!(tie.max_kda_state_diff, 0.0);
     assert_eq!(tie.max_fallback_local_diff, 0.0);
+    assert!(tie.fallback_local_bit_eq);
+    assert!(tie.baseline_bit_eq);
 
     // Mixed Chunk 1 (approximate) then Chunk 2 (sequential fallback).
     let mixed = audit_split_sched(0x7805_0005, 22, 20, true, &[1e-4, 10.0]);
@@ -637,6 +805,8 @@ fn split_trunk_invariant() {
     assert_eq!(mixed.near_tie_fallbacks, 1);
     assert_eq!(mixed.token_mismatches, 0);
     assert_eq!(mixed.max_fallback_local_diff, 0.0);
+    assert!(mixed.fallback_local_bit_eq);
+    assert!(!mixed.baseline_bit_eq);
     assert!(
         mixed.max_kda_state_diff > 0.0
             && mixed.max_kda_state_diff < 1e-6
