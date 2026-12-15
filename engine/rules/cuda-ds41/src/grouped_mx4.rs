@@ -363,26 +363,21 @@ fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
     vec![zero, main]
 }
 
-struct PickSite {
-    x: T,
-    w: T,
-    ids: T,
-    rows: usize,
-    n: usize,
-    k: usize,
-    count: usize,
-    first: usize,
-    shared: bool,
-    repeat: usize,
-    x_f32: bool,
+pub(crate) struct PickSite {
+    pub(crate) x: T,
+    pub(crate) w: T,
+    pub(crate) ids: T,
+    pub(crate) rows: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) count: usize,
+    pub(crate) first: usize,
+    pub(crate) shared: bool,
+    pub(crate) repeat: usize,
+    pub(crate) x_f32: bool,
 }
 
-fn match_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
-    if !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
-        || tree.compute_at(mat) != Compute::Bf16
-    {
-        return None;
-    }
+fn match_pick_raw(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -412,13 +407,7 @@ fn match_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     }
     let rows = tree.elements(ids);
     let x_rows = tree.elements(x) / k;
-    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
-    if tune.enabled() == 0
-        || rows < tune.min_rows()
-        || rows < count.saturating_mul(tune.min_rpe())
-        || x_rows == 0
-        || !rows.is_multiple_of(x_rows)
-    {
+    if rows == 0 || x_rows == 0 || !rows.is_multiple_of(x_rows) {
         return None;
     }
     Some(PickSite {
@@ -434,6 +423,24 @@ fn match_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         repeat: rows / x_rows,
         x_f32: x_form.name() == "f32",
     })
+}
+
+fn match_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
+    if !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+        || tree.compute_at(mat) != Compute::Bf16
+    {
+        return None;
+    }
+    let site = match_pick_raw(tree, mat, n_align)?;
+    let x_rows = site.rows / site.repeat;
+    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    if tune.enabled() == 0
+        || site.rows < tune.min_rows()
+        || site.rows < site.count.saturating_mul(tune.min_rpe())
+    {
+        return None;
+    }
+    Some(site)
 }
 
 fn build_drafts(
@@ -536,7 +543,7 @@ fn peel_up_clamp(tree: &Tree, node: T, lim: f32) -> Option<T> {
     }
 }
 
-fn match_fused(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<Draft>> {
+pub(crate) fn match_swiglu_pair(tree: &Tree, at: T) -> Option<(PickSite, T, f32)> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) {
         return None;
@@ -565,16 +572,37 @@ fn match_fused(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<
             }
             _ => (g_in, other, 0.0f32),
         };
-        let (Some(gs), Some(us)) = (match_pick(tree, gate_mat, 64), match_pick(tree, up_mat, 64))
-        else {
+        let (Some(gs), Some(us)) = (
+            match_pick_raw(tree, gate_mat, 1),
+            match_pick_raw(tree, up_mat, 1),
+        ) else {
             continue;
         };
         let key = |s: &PickSite| (s.x, s.ids, s.n, s.k, s.count, s.first, s.shared);
         if key(&gs) == key(&us) {
-            return Some(build_drafts(tree, &gs, out_form, Some(us.w), lim));
+            return Some((gs, us.w, lim));
         }
     }
     None
+}
+
+fn match_fused(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<Draft>> {
+    let (gs, w_up, lim) = match_swiglu_pair(tree, at)?;
+    if !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+        || !gs.n.is_multiple_of(64)
+        || tree.compute_at(at) != Compute::Bf16
+    {
+        return None;
+    }
+    let x_rows = gs.rows / gs.repeat;
+    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    if tune.enabled() == 0
+        || gs.rows < tune.min_rows()
+        || gs.rows < gs.count.saturating_mul(tune.min_rpe())
+    {
+        return None;
+    }
+    Some(build_drafts(tree, &gs, out_form, Some(w_up), lim))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

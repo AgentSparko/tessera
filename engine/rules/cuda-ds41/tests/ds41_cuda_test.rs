@@ -732,3 +732,150 @@ fn ds41_stacked_mx8_parity() {
         assert!(cos > tol, "mx8 rows={rows} k={k} bf16={bf16}: cos={cos}");
     }
 }
+
+fn moe_down_graph(max_rows: u64, [ex, tk, hid, ffn]: [u64; 4], lim: f32) -> Graph {
+    let mut g = if lim > 0.0 {
+        clamped_ffn(max_rows, [ex, tk, hid, ffn], lim)
+    } else {
+        picked_ffn(max_rows, [ex, tk, hid, ffn], true)
+    };
+    let mid = g.entries[0].outputs[0].node;
+    let ids = NodeId(g.entries[0].inputs.len() as u32 - 1);
+    let ids_node = g
+        .nodes
+        .iter()
+        .position(|n| matches!(n.op, Op::Input { port: 1, .. }))
+        .unwrap();
+    let _ = ids;
+    let wi = g.weights.len() as u32;
+    let wd_sh = vec![ex.into(), hid.into(), ffn.into()];
+    g.weights.push(tessera_graph::Weight {
+        path: vec![tessera_graph::PathSeg::Field("wd".into())],
+        ty: TensorType::new(wd_sh.clone(), DType::F32),
+    });
+    let wd = push_node(
+        &mut g,
+        Op::Weight(wi),
+        vec![],
+        TensorType::new(wd_sh, DType::F32),
+    );
+    let gp = g.entries[0].inputs.len() as u32;
+    g.entries[0].inputs.push(tessera_graph::Port {
+        role: Role::Tokens,
+        ty: TensorType::new(vec![Rows.into(), tk.into()], DType::F32),
+    });
+    let gates = push_node(
+        &mut g,
+        Op::Input { entry: 0, port: gp },
+        vec![],
+        TensorType::new(vec![Rows.into(), tk.into()], DType::F32),
+    );
+    let pd = push_node(
+        &mut g,
+        Op::Select(tessera_graph::Select::Gather),
+        vec![wd, NodeId(ids_node as u32)],
+        TensorType::new(
+            vec![Rows.into(), tk.into(), hid.into(), ffn.into()],
+            DType::F32,
+        ),
+    );
+    let down = push_node(
+        &mut g,
+        Op::Matmul,
+        vec![mid, pd],
+        TensorType::new(vec![Rows.into(), tk.into(), hid.into()], DType::F32),
+    );
+    let out = push_node(
+        &mut g,
+        Op::Mix(1),
+        vec![down, gates],
+        TensorType::new(vec![Rows.into(), hid.into()], DType::F32),
+    );
+    g.entries[0].outputs[0].node = out;
+    g
+}
+
+#[test]
+fn ds41_pmx4_parity() {
+    let mx4 = named("mxfp4").unwrap();
+    let g_lo = moe_down_graph(256, [32, 6, 512, 576], 10.0);
+    let dev = mx_dev("sm_121", mx4, Compute::Bf16);
+    let has = |r, k| {
+        lower(&g_lo, 0, &[(Rows, r)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == k)
+    };
+    assert!(has(1, "ds41_pmx4_gu") && has(1, "ds41_pmx4_dmix"));
+    assert!(has(5, "ds41_pmx4_grp") && has(5, "ds41_pmx4_dmix"));
+    assert!(has(64, "ds41_mx4_gu"));
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let p0 = lower(
+        &moe_down_graph(16, [8, 4, 128, 128], 10.0),
+        0,
+        &[(Rows, 2)],
+        &Device::guess(&s),
+    )
+    .unwrap();
+    let plat = open(p0, &s).unwrap().platform();
+    let mut rng = Noise(0x504D_5834);
+    for (rows, ex, tk, hid, ffn, lim, bf16) in [
+        (1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true),
+        (5, 16, 6, 512, 576, 10.0, true),
+        (5, 16, 6, 1024, 576, 0.0, false),
+    ] {
+        let g = moe_down_graph(16, [ex, tk, hid, ffn], lim);
+        let io = if bf16 { BF16_FORM } else { F32_FORM };
+        let d = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::all(mx4).activations(io).outputs(io));
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
+        assert!(plan.steps.iter().any(|st| st.rule == "cuda_ds41_pmx4"));
+        let (wg_r, wg) = pack_wt(mx4, vec![ex as usize, ffn as usize, hid as usize], &mut rng);
+        let (wu_r, wu) = pack_wt(mx4, vec![ex as usize, ffn as usize, hid as usize], &mut rng);
+        let (wd_r, wd) = pack_wt(mx4, vec![ex as usize, hid as usize, ffn as usize], &mut rng);
+        let xr: Vec<f32> = (0..rows * hid as usize).map(|_| rng.draw() * 0.5).collect();
+        let xt = Tensor::f32(
+            vec![rows, hid as usize],
+            if bf16 { BF16_FORM.roundtrip(&xr) } else { xr },
+        );
+        let it = Tensor::u32(
+            vec![rows, tk as usize],
+            (0..rows * tk as usize)
+                .map(|i| ((i * 7 + 3) as u32) % ex as u32)
+                .collect(),
+        );
+        let gt = Tensor::f32(
+            vec![rows, tk as usize],
+            (0..rows * tk as usize)
+                .map(|i| 0.1 + 0.05 * (i % 5) as f32)
+                .collect(),
+        );
+        let want = run(
+            &g,
+            &[wg_r, wu_r, wd_r],
+            0,
+            &[xt.clone(), it.clone(), gt.clone()],
+        )
+        .unwrap();
+        let mut exe = open(plan, &s).unwrap();
+        for (i, w) in [&wg, &wu, &wd].into_iter().enumerate() {
+            exe.load_weight(i as u32, w).unwrap();
+        }
+        let got = exe
+            .run(&[xt.view(), it.view(), gt.view()])
+            .unwrap()
+            .remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            cos > if bf16 { 0.999 } else { 0.99999 },
+            "rows={rows} bf16={bf16} cos={cos}"
+        );
+    }
+}
