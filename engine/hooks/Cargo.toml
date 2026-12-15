@@ -10,6 +10,7 @@ description = "Engine calls and types that speculative decoders share with the e
 tessera-engine-comm = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-host = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }

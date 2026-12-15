@@ -2,6 +2,7 @@
 
 use super::{Flag, generate};
 use crate::start::Options;
+use std::path::PathBuf;
 use tessera_engine::progress::Progress;
 use tessera_engine::{BoundedKvConfig, BoundedKvMode, Engine, note};
 
@@ -16,6 +17,29 @@ pub(super) const MODE: Flag = Flag {
     )
 };
 
+pub(super) const POOL: Flag = Flag {
+    check: |v| parse_pool(v).is_ok(),
+    ..Flag::text("--bounded-kv-pool", "<sysmem|nvme:dir>")
+};
+
+fn parse_pool(spec: &str) -> Result<Option<PathBuf>, String> {
+    let spec = spec.trim();
+    if matches!(spec, "sysmem" | "ram") {
+        return Ok(None);
+    }
+    if let Some(dir) = spec.strip_prefix("nvme:") {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return Err("--bounded-kv-pool nvme:<dir> needs a directory".into());
+        }
+        return Ok(Some(PathBuf::from(dir)));
+    }
+    if spec == "gpu" {
+        return Err("--bounded-kv-pool gpu is unsupported, use sysmem or nvme:<dir>".into());
+    }
+    Err("--bounded-kv-pool expects sysmem or nvme:<dir>".into())
+}
+
 pub(super) fn ready(
     o: &Options,
     progress: &Progress,
@@ -26,14 +50,32 @@ pub(super) fn ready(
     if engine.bounded_plan().is_none() {
         return Err("--bounded-kv needs global causal KV attention".into());
     }
+    let pool_spec = o
+        .given
+        .get("--bounded-kv-pool")
+        .and_then(|v| v.last())
+        .map(String::as_str);
+    let pool_dir = match pool_spec {
+        Some(s) => parse_pool(s)?,
+        None => None,
+    };
+    if let Some(mut dir) = pool_dir.clone() {
+        if !o.ranks.alone() {
+            dir = dir.join(format!("rank_{}", o.ranks.rank()));
+        }
+        engine
+            .set_bounded_pool_dir(dir)
+            .map_err(|e| format!("bounded kv pool: {e}"))?;
+    }
     generate::ready_ranks(o, engine, progress)?;
     if sizing || o.ranks.follows() {
         return Ok(());
     }
     let mib = engine.global_kv_bytes() as f64 / (1024.0 * 1024.0);
+    let tier = if pool_dir.is_some() { "nvme" } else { "sysmem" };
     note!(
         progress,
-        "bounded kv: {:?} c_max={} (S={} P={} M={} W={} H={}, bias={}, {mib:.1} MiB global)",
+        "bounded kv: {:?} c_max={} (S={} P={} M={} W={} H={}, bias={}, pool={tier}, {mib:.1} MiB global)",
         cfg.mode,
         cfg.c_max(),
         cfg.sinks,
@@ -94,9 +136,10 @@ pub(super) fn config(o: &Options) -> Result<Option<BoundedKvConfig>, String> {
     let get = |name: &str| o.given.get(name).and_then(|v| v.last());
     let prefix = get("--bounded-kv-prefix");
     let bias = get("--bounded-kv-bias-scale");
+    let pool = get("--bounded-kv-pool");
     let spec = get("--bounded-kv").map_or("off", String::as_str);
     let Some(mut cfg) = parse(spec)? else {
-        if prefix.is_some() || bias.is_some() {
+        if prefix.is_some() || bias.is_some() || pool.is_some() {
             return Err("bounded KV adjustments require --bounded-kv".into());
         }
         return Ok(None);
@@ -121,6 +164,12 @@ pub(super) fn config(o: &Options) -> Result<Option<BoundedKvConfig>, String> {
             return Err("--bounded-kv-bias-scale needs merge or code".into());
         }
         cfg.bias_scale = n.parse().map_err(|_| "invalid --bounded-kv-bias-scale")?;
+    }
+    if let Some(p) = pool
+        && parse_pool(p)?.is_some()
+        && cfg.mode != BoundedKvMode::Merge
+    {
+        return Err("--bounded-kv-pool nvme needs merge or code".into());
     }
     cfg.validate()?;
     Ok(Some(cfg))

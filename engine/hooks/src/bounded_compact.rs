@@ -9,11 +9,34 @@ use crate::bounded_io::{
 use crate::bounded_kv::{
     BoundedKvConfig, BoundedKvMode, BoundedKvPlan, FRAME_CONTEXT, GlobalKvLayer,
 };
+use crate::bounded_pool::{load_slot_pools, release_slot_pools, save_slot_pools};
+use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Instant;
 use tessera_graph::{DType, DimName, Graph, Role};
+use tessera_host::ops::{dot_f32 as simd_dot_f32, mix_f32};
 use tessera_interp::Tensor;
 use tessera_lower::KeptInfo;
 use tessera_run::Run;
+
+/// Exact integer `ln(w)` lookup table for `w in 1..256`.
+static LN_INT_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate().skip(1) {
+        *slot = (i as f32).ln();
+    }
+    lut
+});
+
+#[inline]
+fn fast_weight_ln(w: f32) -> f32 {
+    let idx = w as usize;
+    if (1..256).contains(&idx) && (idx as f32) == w {
+        LN_INT_LUT[idx]
+    } else {
+        w.ln()
+    }
+}
 
 /// Runtime telemetry for one bounded-KV sequence slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -28,19 +51,7 @@ pub struct BoundedStats {
 
 #[inline]
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut s = [0.0f32; 8];
-    let (ca, ra) = a.as_chunks::<8>();
-    let (cb, rb) = b.as_chunks::<8>();
-    for (xa, xb) in ca.iter().zip(cb.iter()) {
-        for t in 0..8 {
-            s[t] += xa[t] * xb[t];
-        }
-    }
-    let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
-    for (&xa, &xb) in ra.iter().zip(rb.iter()) {
-        sum += xa * xb;
-    }
-    sum
+    simd_dot_f32(a, b)
 }
 
 #[inline]
@@ -50,10 +61,10 @@ fn l2_norm(v: &[f32]) -> f32 {
 
 /// Reusable per-head scratch avoiding compaction heap allocations.
 #[derive(Default)]
-struct MergeScratch {
-    norms: Vec<f32>,
-    unit_k: Vec<f32>,
-    dirty: Vec<bool>,
+pub(crate) struct MergeScratch {
+    pub(crate) norms: Vec<f32>,
+    pub(crate) unit_k: Vec<f32>,
+    pub(crate) dirty: Vec<bool>,
     cands: Vec<(f32, f32, u32, u32)>,
     used: Vec<bool>,
     removed: Vec<bool>,
@@ -75,7 +86,8 @@ pub(crate) struct HeadPool {
     pub(crate) pos_true: Vec<f32>,
     kd: usize,
     vd: usize,
-    scratch: MergeScratch,
+    pub(crate) norms_ready: bool,
+    pub(crate) scratch: MergeScratch,
 }
 
 impl HeadPool {
@@ -87,6 +99,7 @@ impl HeadPool {
             pos_true: vec![0.0; m],
             kd,
             vd,
+            norms_ready: false,
             scratch: MergeScratch::default(),
         }
     }
@@ -114,10 +127,16 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
         pool.pos_true.push((spill_pos0 + r) as f32);
     }
 
+    let reuse =
+        pool.norms_ready && sc.norms.len() == m && sc.unit_k.len() == m * kd && sc.dirty.len() == m;
     sc.norms.resize(n, 0.0);
     sc.unit_k.resize(n * kd, 0.0);
-    sc.dirty.clear();
-    sc.dirty.resize(n, true);
+    if reuse {
+        sc.dirty.resize(n, true);
+    } else {
+        sc.dirty.clear();
+        sc.dirty.resize(n, true);
+    }
     sc.used.resize(n, false);
     sc.removed.resize(n, false);
 
@@ -147,7 +166,7 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
             for j in (i + 1)..end {
                 let cos = dot_f32(ui, &sc.unit_k[j * kd..(j + 1) * kd]);
                 let score = if use_penalty {
-                    cos - cfg.weight_penalty * (wi_cur + pool.weight[j]).ln()
+                    cos - cfg.weight_penalty * fast_weight_ln(wi_cur + pool.weight[j])
                 } else {
                     cos
                 };
@@ -186,9 +205,7 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
                 let (wi, wj) = (wi_val / w_sum, wj_val / w_sum);
                 let (ki_off, kj_off) = (i * kd, j * kd);
                 let (k_lo, k_hi) = pool.keys.split_at_mut(kj_off);
-                for (d, &s) in k_lo[ki_off..ki_off + kd].iter_mut().zip(&k_hi[..kd]) {
-                    *d = wi * *d + wj * s;
-                }
+                mix_f32(&mut k_lo[ki_off..ki_off + kd], &k_hi[..kd], wi, wj);
                 if let Some(gate) = cfg.cos_norm_gate
                     && cos_ij >= gate
                 {
@@ -203,9 +220,7 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
                 }
                 let (vi_off, vj_off) = (i * vd, j * vd);
                 let (v_lo, v_hi) = pool.vals.split_at_mut(vj_off);
-                for (d, &s) in v_lo[vi_off..vi_off + vd].iter_mut().zip(&v_hi[..vd]) {
-                    *d = wi * *d + wj * s;
-                }
+                mix_f32(&mut v_lo[vi_off..vi_off + vd], &v_hi[..vd], wi, wj);
                 pool.pos_true[i] = wi * pool.pos_true[i] + wj * pool.pos_true[j];
                 pool.weight[i] = w_sum;
             }
@@ -230,14 +245,12 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
         sc.sv.clear();
         sc.sw.clear();
         sc.sp.clear();
+        sc.snorms.clear();
+        sc.sunit.clear();
+        sc.sdirty.clear();
         sc.sk.reserve(sc.order.len() * kd);
         sc.sv.reserve(sc.order.len() * vd);
-        if !final_round {
-            sc.snorms.clear();
-            sc.sunit.clear();
-            sc.sdirty.clear();
-            sc.sunit.reserve(sc.order.len() * kd);
-        }
+        sc.sunit.reserve(sc.order.len() * kd);
         for &idx in &sc.order {
             sc.sk
                 .extend_from_slice(&pool.keys[idx * kd..(idx + 1) * kd]);
@@ -245,23 +258,22 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
                 .extend_from_slice(&pool.vals[idx * vd..(idx + 1) * vd]);
             sc.sw.push(pool.weight[idx]);
             sc.sp.push(pool.pos_true[idx]);
-            if !final_round {
-                sc.snorms.push(sc.norms[idx]);
-                sc.sunit
-                    .extend_from_slice(&sc.unit_k[idx * kd..(idx + 1) * kd]);
-                sc.sdirty.push(sc.dirty[idx]);
-            }
+            sc.snorms.push(sc.norms[idx]);
+            sc.sunit
+                .extend_from_slice(&sc.unit_k[idx * kd..(idx + 1) * kd]);
+            sc.sdirty.push(sc.dirty[idx]);
         }
         std::mem::swap(&mut pool.keys, &mut sc.sk);
         std::mem::swap(&mut pool.vals, &mut sc.sv);
         std::mem::swap(&mut pool.weight, &mut sc.sw);
         std::mem::swap(&mut pool.pos_true, &mut sc.sp);
-        if final_round {
-            return;
-        }
         std::mem::swap(&mut sc.norms, &mut sc.snorms);
         std::mem::swap(&mut sc.unit_k, &mut sc.sunit);
         std::mem::swap(&mut sc.dirty, &mut sc.sdirty);
+        if final_round {
+            pool.norms_ready = true;
+            return;
+        }
         n = sc.order.len();
     }
 }
@@ -293,6 +305,7 @@ fn load_head(
         r * rb + hi * hb
     };
     if need_init {
+        hp.norms_ready = false;
         for i in 0..m {
             let ko = row_off(s + i, i, ki, k_rb, k_hb);
             let vo = row_off(s + i, i, vi, v_rb, v_hb);
@@ -475,6 +488,7 @@ impl SlotState {
             for head in layer {
                 head.weight.fill(1.0);
                 head.pos_true.fill(0.0);
+                head.norms_ready = false;
             }
         }
     }
@@ -508,6 +522,7 @@ pub struct BoundedState {
     slot_bias: Vec<f32>,
     pub active_frame_pos: Vec<u32>,
     stage: BulkStage,
+    pool_dir: Option<PathBuf>,
 }
 
 impl BoundedState {
@@ -526,13 +541,34 @@ impl BoundedState {
             slot_bias: vec![0.0; bias_len],
             active_frame_pos: Vec::new(),
             stage: BulkStage::default(),
+            pool_dir: None,
         }
+    }
+
+    /// Spills idle merged shadow pools to NVMe inside `dir`.
+    pub fn set_pool_dir(&mut self, dir: PathBuf) -> Result<(), Error> {
+        std::fs::create_dir_all(&dir).map_err(|_| Error::Rows)?;
+        for st in &mut self.slots {
+            release_slot_pools(&mut st.pools);
+        }
+        self.pool_dir = Some(dir);
+        Ok(())
+    }
+
+    fn pool_path(&self, slot: usize) -> Option<PathBuf> {
+        self.pool_dir
+            .as_ref()
+            .map(|d| d.join(format!("slot_{slot}.pool")))
     }
 
     /// Resets `slot`'s cursors, shadow pools, and bias entries.
     pub fn reset_slot(&mut self, slot: usize) {
         if slot < self.slots.len() {
             self.slots[slot].reset();
+            if let Some(p) = self.pool_path(slot) {
+                let _ = std::fs::remove_file(p);
+                release_slot_pools(&mut self.slots[slot].pools);
+            }
             self.zero_bias(slot);
         }
     }
@@ -548,6 +584,10 @@ impl BoundedState {
         st.reset();
         st.t_frame = rows;
         st.t_true = rows;
+        if let Some(p) = self.pool_path(slot) {
+            let _ = std::fs::remove_file(p);
+            release_slot_pools(&mut self.slots[slot].pools);
+        }
         self.zero_bias(slot);
         true
     }
@@ -718,6 +758,11 @@ impl BoundedState {
             BoundedKvMode::Merge => {
                 let need_init = !self.slots[slot].pool_ready;
                 let spill_pos0 = self.slots[slot].t_true.saturating_sub(w + h);
+                if let Some(path) = self.pool_path(slot)
+                    && !need_init
+                {
+                    load_slot_pools(&path, &mut self.slots[slot].pools).map_err(|_| Error::Rows)?;
+                }
 
                 if all_mapped && !meta.is_empty() {
                     let reqs = mapped_reqs(runner);
@@ -857,12 +902,17 @@ impl BoundedState {
                     for (li, layer) in self.plan.layers.iter().enumerate() {
                         for hi in 0..layer.kv_heads {
                             for i in 0..m {
-                                let bias = self.slots[slot].pools[li][hi].weight[i].ln() * scale;
+                                let bias = fast_weight_ln(self.slots[slot].pools[li][hi].weight[i])
+                                    * scale;
                                 let idx = (slot * c_max + s + i) * heads + layer.bias_offset + hi;
                                 self.slot_bias[idx] = bias;
                             }
                         }
                     }
+                }
+                if let Some(path) = self.pool_path(slot) {
+                    save_slot_pools(&path, &self.slots[slot].pools).map_err(|_| Error::Rows)?;
+                    release_slot_pools(&mut self.slots[slot].pools);
                 }
             }
         }

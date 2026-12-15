@@ -2836,6 +2836,7 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-host",
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",

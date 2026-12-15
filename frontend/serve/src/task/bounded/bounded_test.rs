@@ -29,4 +29,7 @@ fn bounded_serving_budget() {
     ] {
         assert!(parse(bad).is_err());
     }
+    assert!(super::parse_pool("sysmem").unwrap().is_none());
+    assert!(super::parse_pool("nvme:/tmp/p").unwrap().is_some());
+    assert!(super::parse_pool("gpu").is_err() && super::parse_pool("nvme:").is_err());
 }

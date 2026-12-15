@@ -173,3 +173,36 @@ fn parallel_serial_exact() {
         }
     }
 }
+
+#[test]
+fn nvme_pool_exact() {
+    let dir = tessera_testkit::scratch(&format!("bkv_pool_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ropes = [RopeSpec {
+        offset: 0,
+        width: 16,
+        turned: 8,
+        theta: 1e4,
+        pairs: Pairs::Halves,
+        mrope: None,
+    }];
+    let (plan, bplan) = fixture(BoundedKvMode::Merge, F32_FORM, CAP, 1, 16, &ropes);
+    let (mut r_mem, mut r_nvme) = (runner(&plan, true).0, runner(&plan, true).0);
+    let (mut s_mem, mut s_nvme) = (
+        BoundedState::new(bplan.clone(), 1),
+        BoundedState::new(bplan, 1),
+    );
+    s_nvme.set_pool_dir(dir.clone()).unwrap();
+    for round in 0..3usize {
+        for s in [&mut s_mem, &mut s_nvme] {
+            (s.slots[0].t_frame, s.slots[0].t_true) = (CAP, CAP + round * 64);
+        }
+        s_mem.compact_slot_with(r_mem.as_mut(), 0, 1).unwrap();
+        s_nvme.compact_slot_with(r_nvme.as_mut(), 0, 1).unwrap();
+        same(r_mem.as_ref(), r_nvme.as_ref(), &s_mem, &s_nvme);
+    }
+    assert!(dir.join("slot_0.pool").exists());
+    s_nvme.reset_slot(0);
+    assert!(!dir.join("slot_0.pool").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

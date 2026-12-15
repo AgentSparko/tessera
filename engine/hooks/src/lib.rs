@@ -9,6 +9,7 @@ use tessera_run::{Profile, Run};
 pub mod bounded_compact;
 mod bounded_io;
 pub mod bounded_kv;
+mod bounded_pool;
 pub mod coalesce;
 pub mod guide;
 #[cfg(test)]

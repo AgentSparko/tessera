@@ -320,3 +320,13 @@ pub fn copy_strided(out: &mut [u8], out_skip: usize, x: &[u8], x_skip: usize, a:
         }
     }
 }
+
+/// SIMD dot product of two F32 slices.
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    crate::simd::dot_at(Level::best(), a, b)
+}
+
+/// SIMD linear blend `out = keep * out + p * b`.
+pub fn mix_f32(out: &mut [f32], b: &[f32], keep: f32, p: f32) {
+    crate::simd::mix_at(Level::best(), out, b, keep, p);
+}

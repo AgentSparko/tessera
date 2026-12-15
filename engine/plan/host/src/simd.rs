@@ -337,6 +337,43 @@ level!(
     _mm512_set1_ps
 );
 
+/// Four-accumulator NEON FMA dot product for aarch64.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    let mut i = 0usize;
+    let (mut s0, mut s1, mut s2, mut s3) = (
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+    );
+    // SAFETY: `i + 16 <= n` bounds every load.
+    unsafe {
+        while i + 16 <= n {
+            s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            s1 = vfmaq_f32(s1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+            s2 = vfmaq_f32(s2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+            s3 = vfmaq_f32(s3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+            i += 16;
+        }
+        s0 = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+        while i + 4 <= n {
+            s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            i += 4;
+        }
+    }
+    let mut sum = vaddvq_f32(s0);
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
 /// The sum of `a` times `b` at `level`.
 pub(crate) fn dot_at(level: Level, a: &[f32], b: &[f32]) -> f32 {
     match level {
@@ -345,6 +382,9 @@ pub(crate) fn dot_at(level: Level, a: &[f32], b: &[f32]) -> f32 {
         Level::Avx2 => unsafe { avx2::dot(a, b) },
         #[cfg(target_arch = "x86_64")]
         Level::Avx512 => unsafe { avx512::dot(a, b) },
+        // SAFETY: aarch64 always has NEON.
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => unsafe { dot_neon(a, b) },
         _ => dot_in::<16, FUSED>(a, b),
     }
 }

@@ -123,6 +123,14 @@ impl Engine {
         self.bounded.as_ref().map(|b| &b.plan)
     }
 
+    /// Spills idle bounded-KV shadow pools to NVMe inside `dir`.
+    pub fn set_bounded_pool_dir(&mut self, dir: std::path::PathBuf) -> Result<(), Error> {
+        let Some(b) = &mut self.bounded else {
+            return Ok(());
+        };
+        b.set_pool_dir(dir)
+    }
+
     pub(crate) fn bounded_c_max(&self) -> Option<usize> {
         self.bounded.as_ref().map(|b| b.plan.config.c_max())
     }

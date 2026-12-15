@@ -42,6 +42,7 @@ super::entry!(Entry {
         super::bounded::MODE,
         Flag::count("--bounded-kv-prefix", "<tokens>"),
         Flag::text("--bounded-kv-bias-scale", "<scale>"),
+        super::bounded::POOL,
         Flag::switch("--reuse-prefix"),
         Flag::count("--prefix-marks", "<MiB>"),
         Flag::switch("--tune"),
