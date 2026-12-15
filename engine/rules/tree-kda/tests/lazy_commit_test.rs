@@ -250,12 +250,8 @@ fn lazy_commit_regressions() {
         assert!(olo == oro && sl_o == sr_o && olo[0] == qk_v && sl_o[0] == 1.0);
     }
     // Small beta * exp(-68) underflow in L replays sequentially.
-    let (mut sqb, mut skb, mut db, rb) = (
-        vec![0.0; 256],
-        vec![0.0; 256],
-        vec![0.0; 256],
-        [1.0, 2.0f32.powi(-60)],
-    );
+    let (mut sqb, mut skb, mut db) = (vec![0.0; 256], vec![0.0; 256], vec![0.0; 256]);
+    let rb = [1.0, 2.0f32.powi(-60)];
     (skb[0], skb[128], skb[129], sqb[129], db[128]) = (1.0, 1.0, 1.0, 1.0, -68.0);
     let stb = KdaStep::new([&sqb, &skb, &[1e12, 0.0], &db, &rb], t2, d_u, 1.0);
     let (olb, orb, sl_b, sr_b) = peek_flush(&z128, &stb, &[0, 1], d_u);
@@ -278,16 +274,25 @@ fn lazy_commit_regressions() {
     let std = KdaStep::new([&sqd, &skd, &[67_108_864.0], &z128, &[0.5]], t1, d_u, 1.0);
     let (old, ord, sld, srd) = peek_flush(&z128, &std, &[0], d_u);
     assert_eq!((old[0], ord[0], sld == srd), (1.0, 1.0, true));
-    let dn = vec![f32::NAN; 16];
+    // All-zero-key q·state cancellation replays sequential decay.
+    let (mut sz0, mut sqz, mut dqz) = (z128.clone(), vec![0.0; 256], vec![0.0; 256]);
+    (sz0[0], sz0[1]) = (2.0f32.powi(32), 2.0f32.powi(32));
+    (dqz[0], dqz[1], dqz[128], sqz[128], sqz[129]) = (-1.0, -2.0, -1.0, 1.0, -1.0);
+    let stz0 = KdaStep::new([&sqz, &ku, &vu, &dqz, &[1.0, 1.0]], t2, d_u, 1.0);
+    let (olz0, orz0, slz0, srz0) = peek_flush(&sz0, &stz0, &[0, 1], d_u);
+    assert_eq!(
+        (olz0, orz0, slz0 == srz0),
+        (vec![0.0, 64.0], vec![0.0, 64.0], true)
+    );
     let sn = KdaStep::new(
-        [&q2[..16], &k2[..16], &v2[..8], &dn, &[0.5]],
-        [&[0], &[1], &[ROOT]],
+        [&q2[..16], &k2[..16], &v2[..8], &[f32::NAN; 16], &[0.5]],
+        t1,
         d1,
         1.0,
     );
     let (onl, onr, snl, snr) = peek_flush(&vec![2.0; 128], &sn, &[0], d1);
     assert!(
-        [&onl, &onr, &snl, &snr]
+        [onl, onr, snl, snr]
             .iter()
             .all(|v| v.iter().all(|x| x.is_nan()))
     );
@@ -300,16 +305,8 @@ fn lazy_commit_regressions() {
     let ok_c = LazyConvLaunch::new([2, 128, 16], 2, pm, &[0, 1], &[ROOT, 0]);
     assert!(check_kda_launch(&ok_k).is_ok() && check_conv_launch(&ok_c).is_ok());
     let pm_m = [&[0u32, 1, 0][..], &[1u32, 1, 2][..], &[ROOT, ROOT, 0][..]];
-    assert!(
-        check_kda_launch(&LazyKdaLaunch::new(
-            [2, 4, 2, 128, 128],
-            1,
-            pm_m,
-            &[0, 1, 2],
-            &[ROOT]
-        ))
-        .is_ok()
-    );
+    let l_m = LazyKdaLaunch::new([2, 4, 2, 128, 128], 1, pm_m, &[0, 1, 2], &[ROOT]);
+    assert!(check_kda_launch(&l_m).is_ok());
     let mut bk = [ok_k; 11];
     bk[0].heads = 0;
     bk[1].kv_heads = 3;

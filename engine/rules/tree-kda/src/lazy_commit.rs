@@ -579,7 +579,7 @@ pub fn lazy_kda_step(
             }
             if !slow_d {
                 let (mut cancel, can) = (false, |v: f32, l1: f32| {
-                    any_k && l1 > 0.0 && v.abs() < 1e-2 * l1
+                    !v.is_finite() || !l1.is_finite() || (l1 > 0.0 && v.abs() < 1e-2 * l1)
                 });
                 let (mut l_row, mut a_row) = (vec![0.0f32; m], vec![0.0f32; m]);
                 for r in 0..m {

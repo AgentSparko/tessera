@@ -83,6 +83,17 @@ TESSERA_FN float lkda_ld_state(const float* p) {
 #endif
 }
 
+TESSERA_FN bool lkda_can(float v, float l1) {
+    return !isfinite(v) || !isfinite(l1) || (l1 > 0.0f && fabsf(v) < 1e-2f * l1);
+}
+
+TESSERA_FN float lkda_sum8(const float (&red)[8][LKDA_VTILE], u32 j) {
+    float acc = 0.0f;
+#pragma unroll
+    for (u32 p = 0u; p < 8u; p++) acc += red[p][j];
+    return acc;
+}
+
 template <bool HAS_BF16, bool FLUSH_ONLY>
 TESSERA_FN void lkda_run(
     const void* q, const void* k, const void* v, const void* decay, const void* rate,
@@ -350,11 +361,8 @@ TESSERA_FN void lkda_run(
             __syncthreads();
             float sh_k = 0.0f, sh_q = 0.0f, vv = 0.0f;
             if (k_part == 0u) {
-#pragma unroll
-                for (u32 p = 0u; p < 8u; p++) {
-                    sh_k += sm.red_k[p][j_sub];
-                    sh_q += sm.red_q[p][j_sub];
-                }
+                sh_k = lkda_sum8(sm.red_k, j_sub);
+                sh_q = lkda_sum8(sm.red_q, j_sub);
                 u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
                 vv = col_ok ? lkda_ld<HAS_BF16>(v, vo, bf_v) : 0.0f;
                 sm.c_sol[r][j_sub] = sm.beta[r] * (vv - sh_k);
@@ -364,16 +372,9 @@ TESSERA_FN void lkda_run(
             sm.red_k[k_part][j_sub] = hk_a;
             sm.red_q[k_part][j_sub] = hq_a;
             __syncthreads();
-            if (k_part == 0u && any_k && col_ok) {
-                float sa_k = 0.0f, sa_q = 0.0f;
-#pragma unroll
-                for (u32 p = 0u; p < 8u; p++) {
-                    sa_k += sm.red_k[p][j_sub];
-                    sa_q += sm.red_q[p][j_sub];
-                }
-                float ra = fabsf(vv) + sa_k;
-                if (ra > 0.0f && fabsf(vv - sh_k) < 1e-2f * ra) cancel = true;
-                if (sa_q > 0.0f && fabsf(sh_q) < 1e-2f * sa_q) cancel = true;
+            if (k_part == 0u && col_ok) {
+                float sa_k = lkda_sum8(sm.red_k, j_sub), sa_q = lkda_sum8(sm.red_q, j_sub);
+                if (lkda_can(vv - sh_k, fabsf(vv) + sa_k) || lkda_can(sh_q, sa_q)) cancel = true;
             }
             __syncthreads();
 
@@ -410,8 +411,7 @@ TESSERA_FN void lkda_run(
                         (sm.red_q[0][1] + sm.red_q[1][1]) + (sm.red_q[2][1] + sm.red_q[3][1]);
                     sm.mat_l[r][j] = (j < r) ? (sm.beta[r] * tk) : 0.0f;
                     sm.mat_a[r][j] = tq;
-                    if (any_k && ((j < r && tka > 0.0f && fabsf(tk) < 1e-2f * tka)
-                                  || (tqa > 0.0f && fabsf(tq) < 1e-2f * tqa))) {
+                    if ((j < r && lkda_can(tk, tka)) || lkda_can(tq, tqa)) {
                         cancel = true;
                     }
                 }
@@ -432,7 +432,7 @@ TESSERA_FN void lkda_run(
                     val -= t;
                     l1 += fabsf(t);
                 }
-                if (any_k && l1 > 0.0f && fabsf(val) < 1e-2f * l1) cancel = true;
+                if (lkda_can(val, l1)) cancel = true;
                 sm.c_sol[r][j_sub] = val;
             }
         }
@@ -449,7 +449,7 @@ TESSERA_FN void lkda_run(
                     acc += t;
                     l1 += fabsf(t);
                 }
-                if (any_k && l1 > 0.0f && fabsf(acc) < 1e-2f * l1) cancel = true;
+                if (lkda_can(acc, l1)) cancel = true;
                 sm.h_q[r][j_sub] = acc;
             }
         }
@@ -510,9 +510,7 @@ TESSERA_FN void lkda_run(
             }
             __syncthreads();
             if (k_part == 0u) {
-                float sh_k = 0.0f;
-#pragma unroll
-                for (u32 p = 0u; p < 8u; p++) sh_k += sm.red_k[p][j_sub];
+                float sh_k = lkda_sum8(sm.red_k, j_sub);
                 u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + j_col;
                 float vv = col_ok ? lkda_ld<HAS_BF16>(v, vo, bf_v) : 0.0f;
                 float cv = sm.beta[r] * (vv - sh_k);
@@ -533,12 +531,7 @@ TESSERA_FN void lkda_run(
                 sm.red_q[k_part][j_sub] = 0.0f;
             }
             __syncthreads();
-            if (k_part == 0u) {
-                float sh_q = 0.0f;
-#pragma unroll
-                for (u32 p = 0u; p < 8u; p++) sh_q += sm.red_q[p][j_sub];
-                sm.h_q[r][j_sub] = sh_q;
-            }
+            if (k_part == 0u) sm.h_q[r][j_sub] = lkda_sum8(sm.red_q, j_sub);
             __syncthreads();
         }
     }
