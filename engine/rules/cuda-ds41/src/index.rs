@@ -60,20 +60,12 @@ fn score_source(tc: bool, mx8: bool, has_cand: bool) -> Source {
     })
 }
 
-fn score_threads(mx8: bool, has_cand: bool) -> usize {
-    if mx8 && !has_cand {
-        MX8_THREADS
-    } else {
-        SCORE_THREADS
-    }
+fn score_threads(mx8: bool) -> usize {
+    if mx8 { MX8_THREADS } else { SCORE_THREADS }
 }
 
-fn score_grid_y(rows: usize, mx8: bool, has_cand: bool) -> usize {
-    if mx8 && !has_cand {
-        rows.div_ceil(8)
-    } else {
-        rows
-    }
+fn score_grid_y(rows: usize, mx8: bool) -> usize {
+    if mx8 { rows.div_ceil(8) } else { rows }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -287,8 +279,8 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
             c.push_tail_args(&mut args, ctx_param, pshift);
             args
         };
-        let score_y = score_grid_y(nm, c.mx8, c.has_cand);
-        let sth = score_threads(c.mx8, c.has_cand);
+        let score_y = score_grid_y(nm, c.mx8);
+        let sth = score_threads(c.mx8);
         out.push(Launch {
             args: mk(score_mode),
             shape: Shape::grid((across, score_y), sth),
@@ -344,7 +336,7 @@ fn sc_needs(k: &Ds41IdxScore) -> Needs {
     };
     Needs {
         fp16_tile: k.c.tc,
-        ..needs(Backend::Cuda, smem, score_threads(k.c.mx8, k.c.has_cand))
+        ..needs(Backend::Cuda, smem, score_threads(k.c.mx8))
     }
 }
 
@@ -360,8 +352,8 @@ fn sc_launches(k: &Ds41IdxScore, step: &Step) -> Vec<Launch> {
     let c = &k.c;
     let (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across) = c.common_args(step);
     let rows = c.total_rows.most().max(1);
-    let score_y = score_grid_y(rows, c.mx8, c.has_cand);
-    let sth = score_threads(c.mx8, c.has_cand);
+    let score_y = score_grid_y(rows, c.mx8);
+    let sth = score_threads(c.mx8);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -594,7 +586,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && matches!(k_fmt, 2 | 4)
         && tune.mx8() != 0
         && tree.chip.starts_with("sm_12");
-    let score_y = score_grid_y(batch, mx8, cfg.has_cand);
+    let score_y = score_grid_y(batch, mx8);
     let auto_tc = max_cols
         .div_ceil(96usize.div_ceil(score_y).max(1))
         .next_multiple_of(32)

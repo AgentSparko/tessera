@@ -359,7 +359,7 @@ fn ds41_cuda_parity() {
         window: 16,
         ratio: 2,
         topk: 16,
-        ctopk: 8,
+        ctopk: 4,
     });
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
     let probe = lower(&g, 0, &sizes(1), &Device::guess(&settings)).unwrap();
@@ -393,50 +393,52 @@ fn ds41_cuda_parity() {
                 Tensor::u32(vec![r], pos),
             ]
         };
-        // Case 1: 48-row prefill on TC + 4-row mx8 indexer path.
+        // Case 1: 48-row prefill covering identity and diverse candidates.
         {
             let plan = lower(&g, 0, &sizes(48), &dev).unwrap();
             find_step(&plan, "fast_ds41_dual_attend");
             let mut run = open(plan, &settings).unwrap();
             let mut store = Store::default();
-            let inputs = mk(vec![0; 48], (0u32..48).collect());
-            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = run.run(&views).unwrap();
-            let (wf, gf) = (want[0].floats().unwrap(), got[0].floats().unwrap());
-            let err = wf
-                .iter()
-                .zip(gf.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            let cos = cosine_f32(gf, wf);
-            assert!(
-                err <= max_err && cos >= min_cos,
-                "{} tc48 err={err} > {max_err} or cos={cos} < {min_cos}",
-                kept.name()
-            );
-            let wi = want[1].indices().unwrap();
-            let gi = got[1].indices().unwrap();
-            let row_last = 47 * 24;
-            let ws: BTreeSet<usize> = wi[row_last..row_last + 16].iter().copied().collect();
-            let gs: BTreeSet<usize> = gi[row_last..row_last + 16].iter().copied().collect();
-            let ov = ws.intersection(&gs).count() as f64 / ws.len().max(1) as f64;
-            assert!(
-                ov >= min_overlap,
-                "{} tc48 overlap={ov} < {min_overlap}",
-                kept.name()
-            );
-            let wi2 = want[2].indices().unwrap();
-            let gi2 = got[2].indices().unwrap();
-            let r2 = 47 * 16;
-            let ws2: BTreeSet<usize> = wi2[r2..r2 + 16].iter().copied().collect();
-            let gs2: BTreeSet<usize> = gi2[r2..r2 + 16].iter().copied().collect();
-            let ov2 = ws2.intersection(&gs2).count() as f64 / ws2.len().max(1) as f64;
-            assert!(
-                ov2 >= min_overlap,
-                "{} tc48 cand overlap={ov2} < {min_overlap}",
-                kept.name()
-            );
+            for base in [0u32, 48u32] {
+                let inputs = mk(vec![0; 48], (base..base + 48).collect());
+                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+                let got = run.run(&views).unwrap();
+                let (wf, gf) = (want[0].floats().unwrap(), got[0].floats().unwrap());
+                let err = wf
+                    .iter()
+                    .zip(gf.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let cos = cosine_f32(gf, wf);
+                assert!(
+                    err <= max_err && cos >= min_cos,
+                    "{} tc48 base={base} err={err} > {max_err} or cos={cos} < {min_cos}",
+                    kept.name()
+                );
+                let wi = want[1].indices().unwrap();
+                let gi = got[1].indices().unwrap();
+                let row_last = 47 * 20;
+                let ws: BTreeSet<usize> = wi[row_last..row_last + 16].iter().copied().collect();
+                let gs: BTreeSet<usize> = gi[row_last..row_last + 16].iter().copied().collect();
+                let ov = ws.intersection(&gs).count() as f64 / ws.len().max(1) as f64;
+                assert!(
+                    ov >= min_overlap,
+                    "{} tc48 base={base} overlap={ov} < {min_overlap}",
+                    kept.name()
+                );
+                let wi2 = want[2].indices().unwrap();
+                let gi2 = got[2].indices().unwrap();
+                let r2 = 47 * 16;
+                let ws2: BTreeSet<usize> = wi2[r2..r2 + 16].iter().copied().collect();
+                let gs2: BTreeSet<usize> = gi2[r2..r2 + 16].iter().copied().collect();
+                let ov2 = ws2.intersection(&gs2).count() as f64 / ws2.len().max(1) as f64;
+                assert!(
+                    ov2 >= min_overlap,
+                    "{} tc48 base={base} cand overlap={ov2} < {min_overlap}",
+                    kept.name()
+                );
+            }
         }
         // Case 2: 20-step decode on split-K path.
         {

@@ -496,15 +496,44 @@ TESSERA_FN void dsi_select(
 
     const float* sc = scores + u64(lm) * u64(max_cols);
     u64 c_row = u64(m) * u64(cand_stride) + u64(cand_off);
-    u32 n_cols = (has_cand != 0u) ? max_cols : min(klen, max_cols);
+    u32 n_cols = min(klen, max_cols);
+    if (has_cand != 0u) {
+        u32 clen = (max_cols + bs - 1u) / bs;
+        u32 last = 0u;
+        for (u32 cb = tid; cb < clen; cb += DS_IDX_SEL_THREADS) {
+            u32 b = cand[c_row + cb];
+            if (b != 0xFFFFFFFFu && u64(b) * u64(bs) < u64(klen)) {
+                last = max(last, min((cb + 1u) * bs, max_cols));
+            }
+        }
+#pragma unroll
+        for (u32 o = 16u; o > 0u; o >>= 1u) last = max(last, __shfl_xor_sync(0xFFFFFFFFu, last, o));
+        if ((tid & 31u) == 0u) s_scan[tid >> 5u] = last;
+        prim::block_sync();
+        if (tid == 0u) {
+            u32 mx = 0u;
+            for (u32 w = 0u; w < 8u; w++) mx = max(mx, s_scan[w]);
+            s_valid = mx;
+        }
+        prim::block_sync();
+        n_cols = s_valid;
+    }
 
     if (has_cand == 0u && klen <= topk) {
         for (u32 i = tid; i < klen; i += DS_IDX_SEL_THREADS) dst[i] = i;
         prim::block_sync();
-    } else {
+    } else if (n_cols > 0u) {
         dsi_radix_topk(
             n_cols, topk, dst, tid, hist, s_scan, s_pick, s_prefix, s_rem, s_valid,
-            [&](u32 c) { return sc[c]; },
+            [&](u32 c) {
+                if (has_cand != 0u) {
+                    u32 b = cand[c_row + c / bs];
+                    if (b == 0xFFFFFFFFu || u64(b) * u64(bs) + u64(c % bs) >= u64(klen)) {
+                        return attn_neg_inf();
+                    }
+                }
+                return sc[c];
+            },
             [&](u32 c) {
                 if (has_cand == 0u) return c;
                 u32 b = cand[c_row + c / bs];
@@ -624,7 +653,7 @@ DSI_SCORE_ENTRY(
                   0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
                   ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
 DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_cand_mx8, DS_IDX_SCORE_THREADS,
+    tessera_ds41_idx_score_cand_mx8, DS_IDX_MX8_THREADS,
     dsi_score_cand_mx8(q, w, k_buf, cand, slots, positions, scores, pt,
                        0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
                        ih, ratio, kd, cand_stride, cand_off, cand_len, bs,
@@ -637,7 +666,7 @@ DSI_SCORE_ENTRY(
                  ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
                  bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
 DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_cand_mx8, DS_IDX_SCORE_THREADS,
+    tessera_ds41_idx_score_cand_mx8, DS_IDX_MX8_THREADS,
     dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
                  0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
                  ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
