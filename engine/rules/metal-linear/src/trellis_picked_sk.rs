@@ -20,11 +20,17 @@ pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
     name.starts_with("trellis").then_some(())?;
     if s.any_bf16() {
         Some("bf16 picked input or output".into())
-    } else if !matches!(s.post, 0 | 1 | 2 | 5) {
+    } else if s.post > 7 {
         Some(format!("unsupported picked post {}", s.post))
+    } else if metal_form(name).is_none() && parse_mix_half(name).is_none() {
+        Some(format!("unsupported trellis form {name}"))
+    } else if matches!(s.post, 3 | 4 | 6 | 7) {
+        Some(format!(
+            "capped picked post {} needs prefill or split-K",
+            s.post
+        ))
     } else {
-        (metal_form(name).is_none() && parse_mix_half(name).is_none())
-            .then(|| format!("unsupported trellis form {name}"))
+        None
     }
 }
 
@@ -206,7 +212,7 @@ fn red_load(r: &MetalPickReduce, _: usize) -> Option<Load> {
     ];
     match s.post {
         1 => reads.push((4 * s.n) as f64),
-        2 => reads.push((4 * out) as f64),
+        2 | 4 | 7 => reads.push((4 * out) as f64),
         _ => {}
     }
     Some(Load {
@@ -227,6 +233,7 @@ fn red_launches(r: &MetalPickReduce, step: &Step) -> Vec<Launch> {
     args.push(step.out());
     args.extend([s.rows, s.n, s.count, s.first, r.splits].map(Arg::count));
     args.push(Arg::value(&s.post));
+    args.push(Arg::value(&s.cap));
     let shape = Shape::grid((s.n / BLOCK, s.rows), REDUCE_THREADS);
     vec![Launch { args, shape }]
 }

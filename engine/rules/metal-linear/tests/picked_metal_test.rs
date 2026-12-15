@@ -39,7 +39,9 @@ struct Set {
     signs: Vector,
 }
 
-/// Picked experts graph. `post`: 0, 1 signs, 2 gate.
+const CAP: f32 = 3.5;
+
+/// Picked experts graph. `post`: 0..=7.
 fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -> Graph {
     picked_graph_sized([INP, OUT], count, rotated, post, repeat)
 }
@@ -75,7 +77,7 @@ fn picked_graph_sized(
         TensorType::new([Rows, Ffn], DType::F32)
     };
     let fwd = EntryKind::Forward;
-    let (x, ids, extra) = if post == 2 {
+    let (x, ids, extra) = if matches!(post, 2 | 4 | 7) {
         let [x, ids, g] = m.entry(fwd, [logits(x_ty), logits(id_ty), logits(gate_ty)]);
         (x, ids, Some(g))
     } else {
@@ -100,10 +102,18 @@ fn picked_graph_sized(
     match post {
         1 => out = out.mul_vector(&set.signs),
         2 => out = out.act(Act::Silu).mul(extra.as_ref().unwrap()),
+        3 => out = out.scale(CAP.recip()).act(Act::Tanh).scale(CAP),
+        4 => {
+            let half = out.scale(CAP.recip()).act(Act::Tanh).scale(CAP * 0.5);
+            let swung = half.mul(&out.scale(0.5).act(Act::Tanh));
+            out = half.add(&swung).mul(extra.as_ref().unwrap());
+        }
         5 => {
             let r = out.act(Act::Relu);
             out = r.mul(&r);
         }
+        6 => out = out.min(CAP).max(-CAP),
+        7 => out = out.min(CAP).act(Act::Silu).mul(extra.as_ref().unwrap()),
         _ => {}
     }
     m.finish([(Role::Logits, &out)])
@@ -173,6 +183,17 @@ fn prefill_takes_mma() {
         assert_eq!(entries(&p), want, "rows={rows}");
         let needs = p.steps[2].kernel.needs();
         assert_eq!((needs.group_threads, needs.group_bytes), (256, bytes));
+    }
+    for post in [3u32, 4, 6, 7] {
+        let g = picked_graph_experts(COUNT, true, post, 1);
+        let p = plan_rows(&g, "trellis_mix_pmcgx", 64, apple());
+        assert_eq!(entries(&p), PF16, "post={post}");
+        assert!(p.steps.iter().all(|s| s.rule != "map"), "post={post}");
+        let a = p.steps[2].kernel.launches(&p.steps[2]).remove(0).args;
+        assert_eq!(
+            (a[16].u32(), a[17].u32()),
+            (Some(post), Some(CAP.to_bits()))
+        );
     }
     let plain = plan_rows(&picked(false, false), "trellis_k3_pmcgx", 80, apple());
     assert_eq!(entries(&plain), PF32_GEN);
@@ -273,7 +294,7 @@ fn picked_inputs(
     lead.push(n);
     let gate = noise(lead, draws);
     let mut ins = vec![x, ids];
-    if post == 2 {
+    if matches!(post, 2 | 4 | 7) {
         ins.push(gate);
     }
     ins
@@ -484,29 +505,34 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         let c = (form, (io, count, rows, repeat, post), want, tensor);
         check_case(&settings, c, &mut draws);
     };
-    // Direct decode (small K, no split-K), plain and ReLU^2.
+    let extra: &[u32] = if form == "trellis_k4_pmcgx" {
+        &[3, 4, 6, 7]
+    } else {
+        &[]
+    };
+    // Direct and grouped decode, plain and ReLU^2.
     for post in [0, 5] {
         case([256, 256], 4, 2, 1, post, &[&direct], false);
+        case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
     }
     // Split-K decode across all post modes, including prime-K uneven split.
     let sk = [&split[..], "tm_pick_reduce"];
-    for post in [0, 1, 2, 5] {
+    for &post in [0, 1, 2, 5].iter().chain(extra) {
         case([1408, 512], 8, 1, 8, post, &sk, false);
     }
-    // Grouped decode, plain and ReLU^2.
-    for post in [0, 5] {
-        case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
-    }
-    // Half-MMA prefill, 16, 32 and 64 rows a tile.
+    // Half-MMA and Metal 4 tensor-op prefill.
     fn turned(last: &str) -> [&str; 3] {
         ["tm_pick_group", "tm_pick_turn_x", last]
     }
-    case([256, 256], 4, 64, 1, 2, &turned(&pf16), false);
-    case([256, 256], 4, 80, 1, 5, &turned(&pf32), false);
-    case([256, 256], 4, 200, 1, 5, &turned(&pf64), false);
-    // Metal 4 tensor-op prefill.
-    if tensor_ops {
-        case([256, 256], 4, 64, 1, 5, &turned(&tx), true);
+    for &post in [2].iter().chain(extra) {
+        case([256, 256], 4, 64, 1, post, &turned(&pf16), false);
+    }
+    for &post in [5].iter().chain(extra) {
+        case([256, 256], 4, 80, 1, post, &turned(&pf32), false);
+        case([256, 256], 4, 200, 1, post, &turned(&pf64), false);
+        if tensor_ops {
+            case([256, 256], 4, 64, 1, post, &turned(&tx), true);
+        }
     }
 }
 
@@ -531,5 +557,6 @@ fn pmul1x_f16_matches_cpu() {
     check_ways("trellis_k2p5_pmul1x_f16", "pmul1xf16", 0x9f16_0005);
     check_ways("trellis_k1p5_pmul1x_f16", "pmul1xf16", 0x9f16_0003);
     check_ways("trellis_k2p5_pmcgx", "pmcgx", 0x9f16_0105);
+    check_ways("trellis_k4_pmcgx", "pmcgx", 0x9f16_0108);
     check_ways("trellis_k1p5_pmul1x", "pmul1x", 0x9f16_0203);
 }

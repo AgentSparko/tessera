@@ -544,7 +544,7 @@ fn metal_waves_compact() {
         let picked = select(&g, 0, &[(Seqs, 1), (Rows, rows), (Context, 4096)], &device).unwrap();
         let b_base = count_barriers(&assign(&picked, &schedule(&picked)));
         let b_wave = count_barriers(&assign_waves(&picked, &schedule_waves(&picked)));
-        assert!(b_wave + 500 < b_base, "drop: {b_base} -> {b_wave}");
+        assert!(b_wave * 5 < b_base * 4, "drop: {b_base} -> {b_wave}");
     }
 }
 

@@ -123,6 +123,27 @@ static inline float4 tm_pick_post(
     return y;
 }
 
+// Clamped tanh avoiding overflow in fast-math exp on Metal.
+static inline float4 tm_tanh4(float4 v) {
+    return tanh(clamp(v, float4(-10.0f), float4(10.0f)));
+}
+
+// Applies full picked post-op set including softcap and clamp variants.
+static inline float4 tm_pick_post_cap(
+    float4 y, uint post, float cap, device const float *extra, uint base, ulong off) {
+    if (post == 3u) return cap * tm_tanh4(y * (1.0f / cap));
+    if (post == 4u) {
+        float4 h = (cap * tm_tanh4(y * (1.0f / cap))) * 0.5f;
+        return (h + h * tm_tanh4(y * 0.5f)) * *(device const float4 *)(extra + off);
+    }
+    if (post == 6u) return clamp(y, float4(-cap), float4(cap));
+    if (post == 7u) {
+        float4 g = min(y, float4(cap));
+        return (g / (1.0f + exp(-g))) * *(device const float4 *)(extra + off);
+    }
+    return tm_pick_post(y, post, extra, base, off);
+}
+
 // One output row and block on its picked matrix.
 template <uint K, uint BOOK, bool TURNED>
 static inline void tm_picked_body(
@@ -170,6 +191,9 @@ static inline void tm_picked_body(
     constant uint &book [[buffer(14)]], constant uint &turned [[buffer(15)]], \
     constant uint &post [[buffer(16)]], uint3 tg [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]
+
+#define TM_PICKED_PF_ARGS \
+    TM_PICKED_ARGS, constant float &cap [[buffer(17)]]
 
 // Finds the group's matrix. Rows off this rank store zeros.
 #define TM_PICKED_START \
@@ -269,8 +293,8 @@ kernel void tm_pick_reduce(
     device float *out [[buffer(4)]], constant uint &rows [[buffer(5)]],
     constant uint &n [[buffer(6)]], constant uint &count [[buffer(7)]],
     constant uint &first [[buffer(8)]], constant uint &ks [[buffer(9)]],
-    constant uint &post [[buffer(10)]], uint3 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_threadgroup]]) {
+    constant uint &post [[buffer(10)]], constant float &cap [[buffer(11)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     uint ob = tg.x, r = tg.y;
     if (ob >= (n >> 7u) || r >= rows) return;
     uint base = (ob << 7u) + (lane << 2u), raw_id = ids[r];
@@ -283,7 +307,8 @@ kernel void tm_pick_reduce(
     ulong stride = ulong(rows) * n, off = ulong(r) * n + base;
     for (uint p = 0u; p < ks; p++) sum += *(device const float4 *)(partial + ulong(p) * stride + off);
     float4 sc = *(device const float4 *)(sv + ulong(e) * n + base);
-    *(device float4 *)(out + off) = tm_pick_post(tm_turn_out(sum, sc, lane), post, extra, base, off);
+    *(device float4 *)(out + off) =
+        tm_pick_post_cap(tm_turn_out(sum, sc, lane), post, cap, extra, base, off);
 }
 
 // Picked experts of any width, book and rotation.
@@ -386,7 +411,7 @@ template <uint K2, uint BOOK, uint TM, uint MAX_TM>
 static inline void tm_pickmix_pf_body(
     device const half *xh, device const uchar *w, device const uchar *mat,
     device const float *sv, device const float *extra, device float *out,
-    uint n, uint k, uint post, uint e, uint ob,
+    uint n, uint k, uint post, float cap, uint e, uint ob,
     uint nr, uint t, uint tid,
     threadgroup half xs[MAX_TM * 8u][TM_PF_XS_STRIDE],
     threadgroup half ws[8][16 * TM_PF_WST_STRIDE],
@@ -446,7 +471,8 @@ static inline void tm_pickmix_pf_body(
             uint rr_idx = row_ids[r];
             ulong off = ulong(rr_idx) * n + base;
             float4 y = tm_get4(os + simd * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
-            *(device float4 *)(out + off) = tm_pick_post(tm_turn_out(y, sc, lane), post, extra, base, off);
+            *(device float4 *)(out + off) =
+                tm_pick_post_cap(tm_turn_out(y, sc, lane), post, cap, extra, base, off);
         }
     }
 }
@@ -457,7 +483,7 @@ static inline void tm_pick_pf_body(
     device const float *x, device const uchar *w, device const uchar *mat,
     device const float *su, device const float *sv,
     device const float *extra, device float *out,
-    uint n, uint k, uint repeat, uint post, uint e, uint ob,
+    uint n, uint k, uint repeat, uint post, float cap, uint e, uint ob,
     uint nr, uint tid,
     threadgroup float xs[TM * 8u][TM_XS_STRIDE],
     threadgroup float ws[8][16 * TM_WS_STRIDE],
@@ -477,7 +503,7 @@ static inline void tm_pick_pf_body(
         ulong off = ulong(rr_idx) * n + base;
         float4 y = tm_get4(&xs[r][lane << 2u]) * tm_book_scale<BOOK>();
         if constexpr (TURNED) {
-            y = tm_pick_post(tm_turn_out(y, sv_sc, lane), post, extra, base, off);
+            y = tm_pick_post_cap(tm_turn_out(y, sv_sc, lane), post, cap, extra, base, off);
         }
         *(device float4 *)(out + off) = y;
     }
@@ -683,18 +709,18 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
 }
 
 #define TM_PICK_PF_CALL(K2, BOOK, TM, TURNED, POST) \
-    tm_pick_pf_body<K2, BOOK, TM, TURNED>(x, w, mat, su, sv, extra, out, n, k, repeat, POST, e, ob, nr, tid, xs, ws, row_ids)
+    tm_pick_pf_body<K2, BOOK, TM, TURNED>(x, w, mat, su, sv, extra, out, n, k, repeat, POST, cap, e, ob, nr, tid, xs, ws, row_ids)
 #define TM_PICK_PF_K(BOOK, TM, TURNED, POST) TM_DISPATCH_K2(BOOK, ek, TM_PICK_PF_CALL, TM, TURNED, POST)
 
 #define TM_PICK_PF_BOOK(BOOK, TM) \
     if (turned) { TM_PICK_PF_K(BOOK, TM, true, post) } else { TM_PICK_PF_K(BOOK, TM, false, 0u) }
 
 #define TM_PICKMIX_PF_CALL(K2, BOOK, TM, MAX_TM, LUT) \
-    tm_pickmix_pf_body<K2, BOOK, TM, MAX_TM>(xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, xs, ws, row_ids, LUT)
+    tm_pickmix_pf_body<K2, BOOK, TM, MAX_TM>(xh, w, mat, sv, extra, out, n, k, post, cap, e, ob, nr, t, tid, xs, ws, row_ids, LUT)
 #define TM_PICKMIX_PF_DISPATCH(BOOK, TM, MAX_TM, LUT) TM_DISPATCH_K2(BOOK, ek, TM_PICKMIX_PF_CALL, TM, MAX_TM, LUT)
 
 #define TM_PICKMIX_PF_KERNEL(NAME, BOOK, MAX_TM) \
-    kernel void NAME(TM_PICKED_ARGS, device const half *xh [[buffer(17)]]) { \
+    kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) { \
         (void)x; (void)su; (void)repeat; (void)book; (void)turned; \
         threadgroup half xs[MAX_TM * 8u][TM_PF_XS_STRIDE]; \
         threadgroup half ws[8][16 * TM_PF_WST_STRIDE]; \
@@ -724,7 +750,7 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
     TM_PICKMIX_PF_KERNEL(tm_pickmix_pf64_##PFX##_t, BOOK, 8u)
 
 #define TM_PICK_PF_GEN_KERNEL(NAME, TM) \
-    kernel void NAME(TM_PICKED_ARGS) { \
+    kernel void NAME(TM_PICKED_PF_ARGS) { \
         threadgroup float xs[TM * 8u][TM_XS_STRIDE]; \
         threadgroup float ws[8][16 * TM_WS_STRIDE]; \
         TM_PICK_TILE_START(TM * 8u) \

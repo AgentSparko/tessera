@@ -193,7 +193,7 @@ fn tx_load(p: &PickedTrellisTx, _: usize) -> Option<Load> {
     ];
     match s.post {
         1 => reads.push((4 * s.n) as f64),
-        2 => reads.push((4 * out) as f64),
+        2 | 4 | 7 => reads.push((4 * out) as f64),
         _ => {}
     }
     let mut load = Load {
@@ -222,6 +222,7 @@ pub(crate) fn mma_flops(s: &Coded, bm: usize, step: usize, load: &Load) -> f64 {
 fn tx_launches(p: &PickedTrellisTx, step: &Step) -> Vec<Launch> {
     let tiles = max_pick_tiles(p.site.rows, p.site.count, ROWS);
     let mut args = p.site.args(step, p.bits, p.book);
+    args.push(Arg::value(&p.site.cap));
     args.push(step.read(p.turned_at));
     let shape = Shape::grid((p.site.n / BLOCK, tiles), THREADS);
     vec![Launch { args, shape }]

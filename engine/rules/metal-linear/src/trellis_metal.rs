@@ -818,7 +818,7 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
     }
     match s.post {
         1 => reads.push((4 * s.n) as f64),
-        2 => reads.push((4 * out) as f64),
+        2 | 4 | 7 => reads.push((4 * out) as f64),
         _ => {}
     }
     let mut load = Load {
@@ -855,6 +855,9 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     };
     let shape = Shape::grid((across, down), THREADS);
     let mut args = p.site.args(step, p.bits, p.book);
+    if p.bm != GRP_BM {
+        args.push(Arg::value(&p.site.cap));
+    }
     if let Some(at) = p.turned_at {
         args.push(step.read(at));
     }
@@ -864,9 +867,10 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
 /// Matches rotated or plain picked trellis matmuls of either kind.
 fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
-    if site.any_bf16() || !matches!(site.post, 0 | 1 | 2 | 5) {
+    if site.any_bf16() || site.post > 7 {
         return None;
     }
+    let capped = matches!(site.post, 3 | 4 | 6 | 7);
     let name = site.form.name();
     let mixed = parse_mix_half(name).map(|book| (0, book));
     let (bits, book) = metal_form(name)
@@ -876,6 +880,9 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
         let per = |n: usize| site.count.saturating_mul(n);
         let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
+        if capped && !prefill {
+            return None;
+        }
         let fast_pf = prefill && fast_book(book) && site.turned;
         let bm = if !prefill {
             GRP_BM
@@ -920,6 +927,9 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if splits > 1 {
             return Some(split_way(site, &reads, (bits, book), splits));
         }
+    }
+    if capped {
+        return None;
     }
     let kernel = PickedTrellisMetal { site, bits, book };
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
