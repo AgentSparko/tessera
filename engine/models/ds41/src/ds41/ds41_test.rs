@@ -87,6 +87,16 @@ fn trace_and_shard() {
         .filter(|w| !matches!(w.ty.placement, Placement::Replicated))
         .count();
     assert!(split_n > 20, "expected TP=4 sharded weights, got {split_n}");
+    let fl = stepper::<Moe>(&Config::ds41_flash(16, 1_048_576));
+    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
+    let sh_fl =
+        tessera_graph::shard_with(&fl, &parts, &any, tessera_graph::MoeShard::Tp, 200_000_000)
+            .unwrap()
+            .graph
+            .wired(tessera_graph::DType::Fp8);
+    let ow = tessera_graph::own_rows(&sh_fl).unwrap();
+    assert!(ow.nodes.iter().any(|n| matches!(&n.op, tessera_graph::Op::Row(r) if r.0.contains(&tessera_graph::Stage::ReduceScatter))));
+    assert!(tessera_graph::own_rows_attn(&sh_fl).is_err());
 
     // Forward vs TP=4 sharded forward vs chunked+decode step parity.
     let ws = fill_weights(&fwd, &cfg);

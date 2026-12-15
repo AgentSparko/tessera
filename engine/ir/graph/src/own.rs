@@ -494,11 +494,11 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             continue;
         }
         let retyped = retype_node(&mut out, at);
-        let bad_int = retyped.is_ok()
-            && owned(&out, NodeId(at as u32))
-            && !out.nodes[at].ty.dtype.is_float()
-            && !in_owned_attn(&out, at, &owned_attn);
-        if retyped.is_ok() && !bad_int {
+        let bad_own = retyped.is_ok()
+            && !in_owned_attn(&out, at, &owned_attn)
+            && ((owned(&out, NodeId(at as u32)) && !out.nodes[at].ty.dtype.is_float())
+                || matches!(out.nodes[at].ty.placement, Placement::Owned { axis } if axis != 0));
+        if retyped.is_ok() && !bad_own {
             at += 1;
             continue;
         }
