@@ -23,36 +23,6 @@ using namespace tessera;
 namespace {
 
 using v8f = prim::wmma_f32;
-using f16_frag = prim::wmma_f16;
-using bf16_frag = prim::wmma_bf16;
-
-TESSERA_FN u32 pack2_bf16(float a, float b) {
-    u32 ba = __float_as_uint(a), bb = __float_as_uint(b);
-    ba += 0x7FFFu + ((ba >> 16u) & 1u);
-    bb += 0x7FFFu + ((bb >> 16u) & 1u);
-    return __builtin_amdgcn_perm(bb, ba, 0x07060302u);
-}
-
-TESSERA_FN _Float16 clamp_f16(float x) {
-    return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
-}
-
-TESSERA_FN u32 pack2_f16(float a, float b) {
-    typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-    return __builtin_bit_cast(u32, f16x2{clamp_f16(a), clamp_f16(b)});
-}
-
-TESSERA_FN float load_io_1(const u8* p, u64 idx, u32 fmt) {
-    if (fmt == 0u) return reinterpret_cast<const float*>(p)[idx];
-    if (fmt == 1u) return prim::from_bf16(reinterpret_cast<const u16*>(p)[idx]);
-    return static_cast<float>(__builtin_bit_cast(_Float16, reinterpret_cast<const u16*>(p)[idx]));
-}
-
-TESSERA_FN void store_y_1(u8* p, u64 idx, float v, u32 fmt) {
-    if (fmt == 0u) reinterpret_cast<float*>(p)[idx] = v;
-    else if (fmt == 1u) reinterpret_cast<u16*>(p)[idx] = prim::to_bf16(v);
-    else reinterpret_cast<u16*>(p)[idx] = __builtin_bit_cast(u16, clamp_f16(v));
-}
 
 template <bool F16>
 TESSERA_FN uint2 load_x4_packed(const u8* base, u64 idx, u32 x_fmt) {
@@ -67,36 +37,19 @@ TESSERA_FN uint2 load_x4_packed(const u8* base, u64 idx, u32 x_fmt) {
     }
     if (x_fmt == 0u) {
         float4 f = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + idx);
-        u32 p0 = F16 ? pack2_f16(f.x, f.y) : pack2_bf16(f.x, f.y);
-        u32 p1 = F16 ? pack2_f16(f.z, f.w) : pack2_bf16(f.z, f.w);
+        u32 p0 = prim::pack_half2<F16>(f.x, f.y);
+        u32 p1 = prim::pack_half2<F16>(f.z, f.w);
         return make_uint2(p0, p1);
     }
-    float f0 = load_io_1(base, idx, x_fmt), f1 = load_io_1(base, idx + 1u, x_fmt);
-    float f2 = load_io_1(base, idx + 2u, x_fmt), f3 = load_io_1(base, idx + 3u, x_fmt);
-    u32 p0 = F16 ? pack2_f16(f0, f1) : pack2_bf16(f0, f1);
-    u32 p1 = F16 ? pack2_f16(f2, f3) : pack2_bf16(f2, f3);
+    float f0 = prim::load_fmt(base, idx, x_fmt), f1 = prim::load_fmt(base, idx + 1u, x_fmt);
+    float f2 = prim::load_fmt(base, idx + 2u, x_fmt), f3 = prim::load_fmt(base, idx + 3u, x_fmt);
+    u32 p0 = prim::pack_half2<F16>(f0, f1);
+    u32 p1 = prim::pack_half2<F16>(f2, f3);
     return make_uint2(p0, p1);
 }
 
-template <bool F16> struct NearFrag { using type = bf16_frag; };
-template <> struct NearFrag<true> { using type = f16_frag; };
-
 TESSERA_FN u32 swiz32(u32 idx) {
     return ((idx >> 1u) & 3u) << 3u;
-}
-
-template <typename V>
-TESSERA_FN V load_frag32(const short row_p[32], u32 sw, u32 kk, u32 lane) {
-#if defined(__GFX12__)
-    uint4 v = *reinterpret_cast<const uint4*>(&row_p[(kk + prim::wmma_koff(lane)) ^ sw]);
-    return __builtin_bit_cast(V, v);
-#else
-    (void)lane;
-    uint4 lo = *reinterpret_cast<const uint4*>(&row_p[kk ^ sw]);
-    uint4 hi = *reinterpret_cast<const uint4*>(&row_p[(kk + 8u) ^ sw]);
-    u32 v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    return __builtin_bit_cast(V, v);
-#endif
 }
 
 TESSERA_FN float load_bias(u32 mode, const u8* __restrict__ other,
@@ -106,32 +59,15 @@ TESSERA_FN float load_bias(u32 mode, const u8* __restrict__ other,
     if (b_fmt == 0u && epi::bias_bf16(mode)) b_fmt = 1u;
     const u8* src = epi::per_col(code) ? other : (code == EPI_BIAS_ADD ? bias_p : nullptr);
     if (!src) return 0.0f;
-    return load_io_1(src, u64(col), b_fmt);
+    return prim::load_fmt(src, u64(col), b_fmt);
 }
 
 template <u32 WM, u32 WN, u32 BM, u32 BN, bool F16>
 TESSERA_FN void wmma_k32(const short s_x[BM][32], const short s_w[BN][32], u32 wm_id, u32 wn_id,
                          u32 lane, u32 sw, v8f (&acc)[WM][WN]) {
-    using frag_t = typename NearFrag<F16>::type;
-    u32 lane16 = lane & 15u;
 #pragma unroll
     for (u32 kk = 0u; kk < 32u; kk += 16u) {
-        frag_t wf[WN];
-#pragma unroll
-        for (u32 ni = 0u; ni < WN; ni++) {
-            u32 lc = (wn_id * WN + ni) * 16u + lane16;
-            wf[ni] = load_frag32<frag_t>(s_w[lc], sw, kk, lane);
-        }
-#pragma unroll
-        for (u32 mi = 0u; mi < WM; mi++) {
-            u32 lr = (wm_id * WM + mi) * 16u + lane16;
-            frag_t xh = load_frag32<frag_t>(s_x[lr], sw, kk, lane);
-#pragma unroll
-            for (u32 ni = 0u; ni < WN; ni++) {
-                if constexpr (F16) acc[mi][ni] = prim::mma_f16(acc[mi][ni], xh, wf[ni]);
-                else acc[mi][ni] = prim::mma_bf16(acc[mi][ni], xh, wf[ni]);
-            }
-        }
+        prim::wmma_kstep<WM, WN, F16>(s_x, s_w, wm_id, wn_id, lane, sw, kk, acc);
     }
 }
 
@@ -158,7 +94,7 @@ TESSERA_FN void store_bias(const v8f acc[WM][WN], const u8* __restrict__ other,
 #pragma unroll
                 for (u32 e = 0u; e < 8u; e++) {
                     u32 row = rm + prim::wmma_row(half_r, e);
-                    ov[e] = row < m ? load_io_1(other, u64(row) * n + col, o_fmt) : 0.0f;
+                    ov[e] = row < m ? prim::load_fmt(other, u64(row) * n + col, o_fmt) : 0.0f;
                 }
             }
 #pragma unroll
@@ -167,7 +103,7 @@ TESSERA_FN void store_bias(const v8f acc[WM][WN], const u8* __restrict__ other,
                 if (row < m) {
                     float v = acc[mi][ni][e] + bv[ni];
                     if constexpr (ADD_OTHER) v += ov[e];
-                    store_y_1(y, u64(row) * n + col, v, y_fmt);
+                    prim::store_fmt(y, u64(row) * n + col, v, y_fmt);
                 }
             }
         }
@@ -191,7 +127,7 @@ TESSERA_FN void store_out(const v8f acc[WM][WN], const u8* __restrict__ other,
 #pragma unroll
                 for (u32 e = 0u; e < 8u; e++) {
                     u32 row = rm + prim::wmma_row(half_r, e);
-                    if (row < m) store_y_1(y, u64(row) * n + col, acc[mi][ni][e], y_fmt);
+                    if (row < m) prim::store_fmt(y, u64(row) * n + col, acc[mi][ni][e], y_fmt);
                 }
             }
         }
@@ -222,10 +158,10 @@ TESSERA_FN void store_out(const v8f acc[WM][WN], const u8* __restrict__ other,
                     u64 idx = u64(row) * n + col;
                     float o = bv;
                     if (epi::per_out(code)) {
-                        float oe = load_io_1(other, idx, o_fmt);
+                        float oe = prim::load_fmt(other, idx, o_fmt);
                         o = code == EPI_BIAS_ADD ? bv + oe : oe;
                     }
-                    store_y_1(y, idx, epi::apply(acc[mi][ni][e], code, o), y_fmt);
+                    prim::store_fmt(y, idx, epi::apply(acc[mi][ni][e], code, o), y_fmt);
                 }
             }
         }
@@ -371,12 +307,12 @@ TESSERA_FN void near_run(const u8* __restrict__ x, const u16* __restrict__ w,
                                     u64 idx = (pre_pixels > 0u && id < pre_pixels)
                                                   ? (u64(batch_s[s] * pre_pixels + id) * cin + ch)
                                                   : (u64(base_b[s] + (id - pre_pixels)) * cin + ch);
-                                    fv[j] = load_io_1(base, idx, x_fmt);
+                                    fv[j] = prim::load_fmt(base, idx, x_fmt);
                                 }
                             }
                         }
-                        u32 p0 = F16 ? pack2_f16(fv[0], fv[1]) : pack2_bf16(fv[0], fv[1]);
-                        u32 p1 = F16 ? pack2_f16(fv[2], fv[3]) : pack2_bf16(fv[2], fv[3]);
+                        u32 p0 = prim::pack_half2<F16>(fv[0], fv[1]);
+                        u32 p1 = prim::pack_half2<F16>(fv[2], fv[3]);
                         xv = make_uint2(p0, p1);
                     }
                 }

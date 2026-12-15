@@ -149,6 +149,22 @@ TESSERA_FN void tree_mx8_ldm4(u32 d[4], const void* s) {
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
 }
 
+TESSERA_FN void tree_mx8_mma2(float s0[4], float s1[4], const u32 a[4], const u32 kb[4], u32 sa) {
+    mma::mma_mx8(s0, a, kb, sa, 0x7F7F7F7Fu);
+    mma::mma_mx8(s1, a, kb + 2u, sa, 0x7F7F7F7Fu);
+}
+
+// Sets `acc[0..3]` to the summed ReLU scores of all heads.
+template <u32 H_BLKS>
+TESSERA_FN void tree_idx_accum_all(float acc[4], const float s0[H_BLKS][4],
+                                   const float s1[H_BLKS][4], const float w_reg[H_BLKS][2]) {
+    acc[0] = 0.f; acc[1] = 0.f; acc[2] = 0.f; acc[3] = 0.f;
+#pragma unroll
+    for (u32 hi = 0u; hi < H_BLKS; hi++) {
+        tree_idx_accum_head(acc, s0[hi], s1[hi], w_reg[hi][0], w_reg[hi][1]);
+    }
+}
+
 TESSERA_FN void tree_mx8_stage_q(
     tree_idx_mx8_smem& sm, const void* q_ptr, const void* w_ptr, u32 row, u32 heads, u32 tid,
     u32 q_bf16, u32 w_bf16) {
@@ -331,9 +347,7 @@ TESSERA_FN void tree_qt_score_sub32(
             for (u32 ds = 0u; ds < 4u; ds++) {
 #pragma unroll
                 for (u32 hi = 0u; hi < H_BLKS; hi++) {
-                    u32 sa = q_sa[hi] >> (ds << 3u);
-                    mma::mma_mx8(s0[hi], qa[hi][ds], kb, sa, 0x7F7F7F7Fu);
-                    mma::mma_mx8(s1[hi], qa[hi][ds], kb + 2u, sa, 0x7F7F7F7Fu);
+                    tree_mx8_mma2(s0[hi], s1[hi], qa[hi][ds], kb, q_sa[hi] >> (ds << 3u));
                 }
                 if (ds < 3u) {
                     tree_mx8_ldm4(
@@ -365,11 +379,7 @@ TESSERA_FN void tree_qt_score_sub32(
                     }
                 }
             }
-            acc[0] = 0.f; acc[1] = 0.f; acc[2] = 0.f; acc[3] = 0.f;
-#pragma unroll
-            for (u32 hi = 0u; hi < H_BLKS; hi++) {
-                tree_idx_accum_head(acc, s0[hi], s1[hi], w_reg[hi][0], w_reg[hi][1]);
-            }
+            tree_idx_accum_all<H_BLKS>(acc, s0, s1, w_reg);
         }
         {
             float s0[H_BLKS][4] = {}, s1[H_BLKS][4] = {};
@@ -377,20 +387,14 @@ TESSERA_FN void tree_qt_score_sub32(
             for (u32 ds = 0u; ds < 4u; ds++) {
 #pragma unroll
                 for (u32 hi = 0u; hi < H_BLKS; hi++) {
-                    u32 sa = q_sa[hi] >> (ds << 3u);
-                    mma::mma_mx8(s0[hi], qa[hi][ds], kb, sa, 0x7F7F7F7Fu);
-                    mma::mma_mx8(s1[hi], qa[hi][ds], kb + 2u, sa, 0x7F7F7F7Fu);
+                    tree_mx8_mma2(s0[hi], s1[hi], qa[hi][ds], kb, q_sa[hi] >> (ds << 3u));
                 }
                 if (ds < 3u) {
                     tree_mx8_ldm4(
                         kb, &tile[krow0 + 16u][((((ds + 1u) << 1u) | l_ch) ^ l_row7) << 4u]);
                 }
             }
-            acc[4] = 0.f; acc[5] = 0.f; acc[6] = 0.f; acc[7] = 0.f;
-#pragma unroll
-            for (u32 hi = 0u; hi < H_BLKS; hi++) {
-                tree_idx_accum_head(acc + 4u, s0[hi], s1[hi], w_reg[hi][0], w_reg[hi][1]);
-            }
+            tree_idx_accum_all<H_BLKS>(acc + 4u, s0, s1, w_reg);
         }
     } else {
         if constexpr (FLUSH_PREV) {
@@ -413,9 +417,7 @@ TESSERA_FN void tree_qt_score_sub32(
                 float s0[4] = {}, s1[4] = {};
 #pragma unroll
                 for (u32 ds = 0u; ds < 4u; ds++) {
-                    u32 sa = q_sa[hi] >> (ds << 3u);
-                    mma::mma_mx8(s0, qa[hi][ds], kb[ds], sa, 0x7F7F7F7Fu);
-                    mma::mma_mx8(s1, qa[hi][ds], kb[ds] + 2u, sa, 0x7F7F7F7Fu);
+                    tree_mx8_mma2(s0, s1, qa[hi][ds], kb[ds], q_sa[hi] >> (ds << 3u));
                 }
                 tree_idx_accum_head(acc + (half << 2u), s0, s1, w_reg[hi][0], w_reg[hi][1]);
             }

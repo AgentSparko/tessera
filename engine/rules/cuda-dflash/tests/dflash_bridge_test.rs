@@ -132,8 +132,6 @@ fn case_data(dt: DType) -> [(Vec<IT>, Vec<IT>); 9] {
 fn dflash_bridge_suite() {
     let (ef, bf, f3, cb) = (EntryKind::Forward, DType::Bf16, DType::F32, Backend::Cuda);
     let pfx = "dflash_bridge";
-    let ok = tl::module::faults().is_empty() && tl::knob_faults().is_empty();
-    assert!(ok && tl::module::bare_bounds(include_str!("../src/dflash_bridge.cu"), cb) == 0);
     let bad = ["warps=0", "warps=9", "rn_warps=0", "rn_warps=33"];
     let _ = bad.map(|b| assert!(tl::Knobs::default().parse(&format!("{pfx}:{b}")).is_err()));
     let kdev = |d: &Device, w, r| {

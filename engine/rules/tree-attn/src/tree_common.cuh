@@ -269,6 +269,51 @@ TESSERA_FN float tree_exp2(float x) {
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+TESSERA_FN void tree_ldm_x4(u32 d[4], const void* s) {
+    u32 a = u32(__cvta_generic_to_shared(s));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+}
+
+TESSERA_FN void tree_ldm_x4_t(u32 d[4], const void* s) {
+    u32 a = u32(__cvta_generic_to_shared(s));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+}
+
+template <bool BF16>
+TESSERA_FN u32 tree_pack2(float lo, float hi) {
+    if constexpr (BF16) {
+        u32 o;
+        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi));
+        return o;
+    }
+    return mma::f32x2_to_f16x2(lo, hi);
+}
+
+template <bool BF16>
+TESSERA_FN u32 tree_load_q2(const void* q, u64 idx, u32 q_bf16) {
+    if constexpr (BF16) {
+        if (q_bf16 != 0u) return *reinterpret_cast<const u32*>(static_cast<const u16*>(q) + idx);
+    }
+    return tree_pack2<BF16>(
+        tree_load_f32_or_bf16(q, idx, q_bf16), tree_load_f32_or_bf16(q, idx + 1ull, q_bf16));
+}
+
+template <bool BF16>
+TESSERA_FN void tree_mma16(float d[4], const u32 a[4], const u32 b[2]) {
+    if constexpr (BF16) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    } else {
+        mma::mma_m16n8k16(d, a, b);
+    }
+}
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 TESSERA_FN float4 tree_load_q4(const void* q, u64 idx, u32 q_bf16) {

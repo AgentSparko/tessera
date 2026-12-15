@@ -442,6 +442,38 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
     }
     prim::block_sync();
 }
+template <typename SM>
+TESSERA_FN float mv_red_sum(const SM& sm, u32 tr, u32 col) {
+    return sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] + sm.red[3][tr][col];
+}
+TESSERA_FN float mv_part_sum(const float* pb, u32 ks, u64 tile_elems) {
+    float s = 0.0f;
+    for (u32 sp = 0u; sp < ks; sp++) s += __ldcg(pb + u64(sp) * tile_elems);
+    return s;
+}
+// Counts a finished split. True in the last block.
+TESSERA_FN bool mv_split_done(u32* __restrict__ cnt, u32 ob, u32 total, u32 tid, u32& is_last) {
+    prim::block_sync();
+    if (tid == 0u) {
+        u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
+        is_last = (done == total) ? 1u : 0u;
+        if (is_last) prim::store_relaxed_gpu(cnt + ob, 0u);
+    }
+    prim::block_sync();
+    return is_last != 0u;
+}
+// Writes this split's tile partials, then counts the split.
+template <u32 NT, typename SM>
+TESSERA_FN bool mv_split_last(const SM& sm, float* __restrict__ part, u32* __restrict__ cnt,
+                              u64 p_base, u32 ob, u32 total, u32 m, u32 tid, u32& is_last) {
+    u32 col = tid & 15u, tr0 = tid >> 4u;
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 tr = tr0 + (ti << 3u);
+        if (tr < m) part[p_base + (u64(tr) << 4u) + u64(col)] = mv_red_sum(sm, tr, col);
+    }
+    return mv_split_done(cnt, ob, total, tid, is_last);
+}
 template <u32 NT, bool SPLIT>
 TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                        const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
@@ -464,34 +496,18 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 tr = tr0 + (ti << 3u);
             if (tr < m && gc < n) {
-                float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] + sm.red[3][tr][col];
+                float v = mv_red_sum(sm, tr, col);
                 mma::store_y(out, u64(tr) * u64(n) + u64(gc), mv_epi(v, mode, other, tr, gc, n));
             }
         }
     } else {
         u64 tile_elems = u64(m) << 4u, ob_base = u64(ob) * u64(ks) * tile_elems, p_base = ob_base + u64(p) * tile_elems;
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            u32 tr = tr0 + (ti << 3u);
-            if (tr < m) {
-                float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] + sm.red[3][tr][col];
-                part[p_base + (u64(tr) << 4u) + u64(col)] = v;
-            }
-        }
-        prim::block_sync();
-        if (tid == 0u) {
-            u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
-            is_last = (done == ks) ? 1u : 0u;
-            if (is_last) prim::store_relaxed_gpu(cnt + ob, 0u);
-        }
-        prim::block_sync();
-        if (!is_last) return;
+        if (!mv_split_last<NT>(sm, part, cnt, p_base, ob, ks, m, tid, is_last)) return;
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 tr = tr0 + (ti << 3u);
             if (tr < m && gc < n) {
-                float s = 0.0f; const float* pb = part + ob_base + (u64(tr) << 4u) + u64(col);
-                for (u32 sp = 0u; sp < ks; sp++) s += __ldcg(pb + u64(sp) * tile_elems);
+                float s = mv_part_sum(part + ob_base + (u64(tr) << 4u) + u64(col), ks, tile_elems);
                 mma::store_y(out, u64(tr) * u64(n) + u64(gc), mv_epi(s, mode, other, tr, gc, n));
             }
         }

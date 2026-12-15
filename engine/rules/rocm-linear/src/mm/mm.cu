@@ -36,9 +36,6 @@ TESSERA_FN u32 pack2_f16_fast(float a, float b) {
     return __builtin_bit_cast(u32, f16x2{to_f16_safe(a), to_f16_safe(b)});
 }
 
-template <bool F16> struct HalfFrag { using type = bf16_frag; };
-template <> struct HalfFrag<true> { using type = f16_frag; };
-
 // Loads FP16 activation tile into LDS.
 template <u32 BM, u32 NT>
 TESSERA_FN void load_x_tile(const float* x, _Float16 s_xh[BM][40], u32 r0, u32 kb, u32 m, u32 k,
@@ -123,26 +120,9 @@ TESSERA_FN void store_w_bf16(const uint4 rw[BN / (NT / (BK / 8u))], short s_w[BN
 template <u32 WM, u32 WN, u32 BM, u32 BN, u32 BK, bool F16 = false>
 TESSERA_FN void wmma_bf16_k(const short s_x[BM][BK], const short s_w[BN][BK], u32 wm_id, u32 wn_id,
                             u32 lane, u32 sw, v8f (&acc)[WM][WN]) {
-    using frag_t = typename HalfFrag<F16>::type;
-    u32 lane16 = lane & 15u;
 #pragma clang loop unroll(disable)
     for (u32 kk = 0u; kk < BK; kk += 16u) {
-        frag_t wf[WN];
-#pragma unroll
-        for (u32 ni = 0u; ni < WN; ni++) {
-            u32 lc = (wn_id * WN + ni) * 16u + lane16;
-            wf[ni] = load_bf16_frag<BK, frag_t>(s_w[lc], sw, kk, lane);
-        }
-#pragma unroll
-        for (u32 mi = 0u; mi < WM; mi++) {
-            u32 lr = (wm_id * WM + mi) * 16u + lane16;
-            frag_t xh = load_bf16_frag<BK, frag_t>(s_x[lr], sw, kk, lane);
-#pragma unroll
-            for (u32 ni = 0u; ni < WN; ni++) {
-                if constexpr (F16) acc[mi][ni] = prim::mma_f16(acc[mi][ni], xh, wf[ni]);
-                else acc[mi][ni] = prim::mma_bf16(acc[mi][ni], xh, wf[ni]);
-            }
-        }
+        prim::wmma_kstep<WM, WN, F16>(s_x, s_w, wm_id, wn_id, lane, sw, kk, acc);
     }
 }
 

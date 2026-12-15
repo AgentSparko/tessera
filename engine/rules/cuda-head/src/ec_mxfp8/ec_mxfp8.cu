@@ -105,6 +105,51 @@ struct EcTileState {
     u64 bb;
 };
 
+struct EcRow {
+    const u32* tile_offs;
+    const u8* exp_buf;
+    const u8* f_row;
+    u32* sm_f;
+    u8* my_exp;
+    u32 chunks, tile_ch, n_tiles;
+};
+
+// Copies the decode LUT to shared memory.
+TESSERA_FN void ec_lut_load(const u8* w, u8* sm_lut, u32 tid) {
+    if (tid < 64u) {
+        reinterpret_cast<u32*>(sm_lut)[tid] = reinterpret_cast<const u32*>(w + 64u)[tid];
+    }
+    prim::block_sync();
+}
+
+// Reads the weight header and this warp's slices.
+TESSERA_FN EcRow ec_row_at(const u8* w, u8* dyn_smem, u32 k, u32 row, u32 warp, u32 exp_stride) {
+    u32 tile_k = *reinterpret_cast<const u32*>(w + 12u);
+    u64 fixed_off = *reinterpret_cast<const u64*>(w + 16u);
+    u64 exp_off = *reinterpret_cast<const u64*>(w + 24u);
+    EcRow r;
+    r.tile_offs = reinterpret_cast<const u32*>(w + EC_HEAD);
+    r.exp_buf = w + exp_off;
+    r.chunks = k >> 9u;
+    r.tile_ch = tile_k >> 9u;
+    r.n_tiles = (r.chunks + r.tile_ch - 1u) / r.tile_ch;
+    r.f_row = w + fixed_off + u64(row) * (u64(r.chunks) * u64(EC_FIXED_CH));
+    r.sm_f = reinterpret_cast<u32*>(dyn_smem + 256u) + warp * (EC_FIXED_CH >> 2u);
+    r.my_exp = dyn_smem + 256u + EC_WARPS * EC_FIXED_CH + warp * exp_stride;
+    return r;
+}
+
+TESSERA_FN uint4 ec_fix_ld(const EcRow& r, u32 ch, u32 lane, u64 pol) {
+    return ec_ld4(r.f_row + u64(ch) * u64(EC_FIXED_CH) + (lane << 4u), pol);
+}
+
+// Stages chunk `ch` fixed data, then prefetches the next chunk.
+TESSERA_FN void ec_fix_stage(const EcRow& r, uint4& fcur, u32 ch, bool more, u32 lane, u64 pol) {
+    if (lane < 17u) *reinterpret_cast<uint4*>(r.sm_f + (lane << 2u)) = fcur;
+    __syncwarp();
+    if (more && lane < 17u) fcur = ec_fix_ld(r, ch + 1u, lane, pol);
+}
+
 TESSERA_FN EcTileState ec_load_tile(
     const u8* exp_buf, const u32* tile_offs, u32 tidx, u32 lane,
     u32 exp_stride, u8* my_exp, u64 pol) {
@@ -165,14 +210,8 @@ TESSERA_FN void ec_run(
     mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 exp_stride) {
     extern __shared__ __align__(16) u8 dyn_smem[];
     u8* sm_lut = dyn_smem;
-    u32* sm_fix_all = reinterpret_cast<u32*>(dyn_smem + 256u);
-    u8* sm_exp_all = dyn_smem + 256u + EC_WARPS * EC_FIXED_CH;
-
     u32 tid = threadIdx.x;
-    if (tid < 64u) {
-        reinterpret_cast<u32*>(sm_lut)[tid] = reinterpret_cast<const u32*>(w + 64u)[tid];
-    }
-    prim::block_sync();
+    ec_lut_load(w, sm_lut, tid);
 
     u32 warp = tid >> 5u, lane = tid & 31u;
     u32 row = blockIdx.x * EC_WARPS + warp;
@@ -180,45 +219,30 @@ TESSERA_FN void ec_run(
     if (row >= n || (TILED && r0 >= m)) return;
     u32 active_m = TILED ? min(M, m - r0) : M;
 
-    u32 tile_k = *reinterpret_cast<const u32*>(w + 12u);
-    u64 fixed_off = *reinterpret_cast<const u64*>(w + 16u);
-    u64 exp_off = *reinterpret_cast<const u64*>(w + 24u);
-    const u32* tile_offs = reinterpret_cast<const u32*>(w + EC_HEAD);
-    const u8* fixed_buf = w + fixed_off;
-    const u8* exp_buf = w + exp_off;
-
-    u32 chunks = k >> 9u;
-    u32 tile_ch = tile_k >> 9u;
-    u32 n_tiles = (chunks + tile_ch - 1u) / tile_ch;
+    EcRow rw = ec_row_at(w, dyn_smem, k, row, warp, exp_stride);
     u64 pol = ec_evict_pol();
-    const u8* f_row = fixed_buf + u64(row) * (u64(chunks) * u64(EC_FIXED_CH));
-    u32* sm_f = sm_fix_all + warp * (EC_FIXED_CH >> 2u);
-    const u8* sm_f8 = reinterpret_cast<const u8*>(sm_f);
-    u8* my_exp = sm_exp_all + warp * exp_stride;
-    const u32* sm_exp_u32 = reinterpret_cast<const u32*>(my_exp);
+    const u8* sm_f8 = reinterpret_cast<const u8*>(rw.sm_f);
+    const u32* sm_exp_u32 = reinterpret_cast<const u32*>(rw.my_exp);
 
     float acc[M];
 #pragma unroll
     for (u32 r = 0u; r < M; r++) acc[r] = 0.0f;
 
-    for (u32 ti = 0u; ti < n_tiles; ti++) {
-        u32 ch0 = ti * tile_ch;
-        u32 ch_cnt = min(tile_ch, chunks - ch0);
+    for (u32 ti = 0u; ti < rw.n_tiles; ti++) {
+        u32 ch0 = ti * rw.tile_ch;
+        u32 ch_cnt = min(rw.tile_ch, rw.chunks - ch0);
         uint4 fcur;
-        if (lane < 17u) fcur = ec_ld4(f_row + u64(ch0) * u64(EC_FIXED_CH) + (lane << 4u), pol);
-        EcTileState st = ec_load_tile(exp_buf, tile_offs, row * n_tiles + ti, lane, exp_stride, my_exp, pol);
+        if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
+        EcTileState st = ec_load_tile(
+            rw.exp_buf, rw.tile_offs, row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
 
         for (u32 lc = 0u; lc < ch_cnt; lc++) {
             u32 ch = ch0 + lc;
-            if (lane < 17u) *reinterpret_cast<uint4*>(sm_f + (lane << 2u)) = fcur;
-            __syncwarp();
-            if (lc + 1u < ch_cnt && lane < 17u) {
-                fcur = ec_ld4(f_row + u64(ch + 1u) * u64(EC_FIXED_CH) + (lane << 4u), pol);
-            }
+            ec_fix_stage(rw, fcur, ch, lc + 1u < ch_cnt, lane, pol);
 #pragma unroll
             for (u32 step = 0u; step < 2u; step++) {
                 float sc = ec_e8m0(sm_f8[step * 8u + (lane >> 2u)]);
-                u32 nibs = sm_f[4u + step * 32u + lane];
+                u32 nibs = rw.sm_f[4u + step * 32u + lane];
                 u64 col = (u64(ch) << 9u) + (u64(step) << 8u) + u64(lane << 3u);
                 u32 e[8];
                 ec_dec8(sm_lut, sm_exp_u32, st, lc, step, lane, e);
@@ -252,56 +276,35 @@ TESSERA_FN void ec_unpack_run(
     const u8* __restrict__ w, u8* __restrict__ dst, u32 n, u32 k, u32 exp_stride) {
     extern __shared__ __align__(16) u8 dyn_smem[];
     u8* sm_lut = dyn_smem;
-    u32* sm_fix_all = reinterpret_cast<u32*>(dyn_smem + 256u);
-    u8* sm_exp_all = dyn_smem + 256u + EC_WARPS * EC_FIXED_CH;
-    u8* sm_out_all = sm_exp_all + EC_WARPS * exp_stride;
-
+    u8* sm_out_all = dyn_smem + 256u + EC_WARPS * EC_FIXED_CH + EC_WARPS * exp_stride;
     u32 tid = threadIdx.x;
-    if (tid < 64u) {
-        reinterpret_cast<u32*>(sm_lut)[tid] = reinterpret_cast<const u32*>(w + 64u)[tid];
-    }
-    prim::block_sync();
+    ec_lut_load(w, sm_lut, tid);
 
     u32 warp = tid >> 5u, lane = tid & 31u;
     u32 row = blockIdx.x * EC_WARPS + warp;
     if (row >= n) return;
 
-    u32 tile_k = *reinterpret_cast<const u32*>(w + 12u);
-    u64 fixed_off = *reinterpret_cast<const u64*>(w + 16u);
-    u64 exp_off = *reinterpret_cast<const u64*>(w + 24u);
-    const u32* tile_offs = reinterpret_cast<const u32*>(w + EC_HEAD);
-    const u8* fixed_buf = w + fixed_off;
-    const u8* exp_buf = w + exp_off;
-
-    u32 chunks = k >> 9u;
-    u32 tile_ch = tile_k >> 9u;
-    u32 n_tiles = (chunks + tile_ch - 1u) / tile_ch;
+    EcRow rw = ec_row_at(w, dyn_smem, k, row, warp, exp_stride);
     u64 pol = ec_evict_pol();
-    u64 row_bytes = u64(chunks) * 528ull;
-    const u8* f_row = fixed_buf + u64(row) * (u64(chunks) * u64(EC_FIXED_CH));
-    u32* sm_f = sm_fix_all + warp * (EC_FIXED_CH >> 2u);
-    const u8* sm_f8 = reinterpret_cast<const u8*>(sm_f);
-    u8* my_exp = sm_exp_all + warp * exp_stride;
-    const u32* sm_exp_u32 = reinterpret_cast<const u32*>(my_exp);
+    u64 row_bytes = u64(rw.chunks) * 528ull;
+    const u8* sm_f8 = reinterpret_cast<const u8*>(rw.sm_f);
+    const u32* sm_exp_u32 = reinterpret_cast<const u32*>(rw.my_exp);
     u8* sm_out = sm_out_all + warp * 528u;
 
-    for (u32 ti = 0u; ti < n_tiles; ti++) {
-        u32 ch0 = ti * tile_ch;
-        u32 ch_cnt = min(tile_ch, chunks - ch0);
+    for (u32 ti = 0u; ti < rw.n_tiles; ti++) {
+        u32 ch0 = ti * rw.tile_ch;
+        u32 ch_cnt = min(rw.tile_ch, rw.chunks - ch0);
         uint4 fcur;
-        if (lane < 17u) fcur = ec_ld4(f_row + u64(ch0) * u64(EC_FIXED_CH) + (lane << 4u), pol);
-        EcTileState st = ec_load_tile(exp_buf, tile_offs, row * n_tiles + ti, lane, exp_stride, my_exp, pol);
+        if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
+        EcTileState st = ec_load_tile(
+            rw.exp_buf, rw.tile_offs, row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
 
         for (u32 lc = 0u; lc < ch_cnt; lc++) {
             u32 ch = ch0 + lc;
-            if (lane < 17u) *reinterpret_cast<uint4*>(sm_f + (lane << 2u)) = fcur;
-            __syncwarp();
-            if (lc + 1u < ch_cnt && lane < 17u) {
-                fcur = ec_ld4(f_row + u64(ch + 1u) * u64(EC_FIXED_CH) + (lane << 4u), pol);
-            }
+            ec_fix_stage(rw, fcur, ch, lc + 1u < ch_cnt, lane, pol);
 #pragma unroll
             for (u32 step = 0u; step < 2u; step++) {
-                u32 nibs = sm_f[4u + step * 32u + lane];
+                u32 nibs = rw.sm_f[4u + step * 32u + lane];
                 u32 e[8];
                 ec_dec8(sm_lut, sm_exp_u32, st, lc, step, lane, e);
                 u32 p0 = ec_pack2(nibs, e[0], e[1]) | (ec_pack2(nibs >> 8u, e[2], e[3]) << 16u);

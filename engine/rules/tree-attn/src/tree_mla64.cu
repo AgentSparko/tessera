@@ -46,52 +46,6 @@ static_assert(sizeof(tree_mla_mx8_smem<4u>) <= sizeof(tree_mla_tc_smem<4u>), "mx
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-template <bool BF16>
-TESSERA_FN u32 t64_pack2(float lo, float hi) {
-    if constexpr (BF16) {
-        u32 o;
-        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi));
-        return o;
-    }
-    return mma::f32x2_to_f16x2(lo, hi);
-}
-
-template <bool BF16>
-TESSERA_FN u32 t64_load_q2(const void* q, u64 idx, u32 q_bf16) {
-    if constexpr (BF16) {
-        if (q_bf16 != 0u) {
-            return *reinterpret_cast<const u32*>(static_cast<const u16*>(q) + idx);
-        }
-    }
-    float lo = tree_load_f32_or_bf16(q, idx, q_bf16);
-    float hi = tree_load_f32_or_bf16(q, idx + 1ull, q_bf16);
-    return t64_pack2<BF16>(lo, hi);
-}
-
-template <bool BF16>
-TESSERA_FN void t64_mma(float d[4], const u32 a[4], const u32 b[2]) {
-    if constexpr (BF16) {
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-    } else {
-        mma::mma_m16n8k16(d, a, b);
-    }
-}
-
-TESSERA_FN void t64_ldm_x4(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
-}
-
-TESSERA_FN void t64_ldm_x4_t(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
-}
-
 #ifndef TREE_KV_L1
 #define TREE_KV_L1 0
 #endif
@@ -130,8 +84,8 @@ TESSERA_FN void t64_unpack_int4(u32 w, float sc, u32* d) {
     float x6 = float(int((w >> 24u) & 0xFu) - 8) * sc;
     float x7 = float(int((w >> 28u) & 0xFu) - 8) * sc;
     *reinterpret_cast<uint4*>(d) = make_uint4(
-        t64_pack2<true>(x0, x1), t64_pack2<true>(x2, x3),
-        t64_pack2<true>(x4, x5), t64_pack2<true>(x6, x7));
+        tree_pack2<true>(x0, x1), tree_pack2<true>(x2, x3),
+        tree_pack2<true>(x4, x5), tree_pack2<true>(x6, x7));
 }
 
 TESSERA_FN u32 t64_pick_id(
@@ -239,10 +193,10 @@ TESSERA_FN void t64_qk_half(
 #pragma unroll
     for (u32 s = 0u; s < K_STEPS; s++) {
         u32 bk[4];
-        t64_ldm_x4(bk, &kv[krow][(wl * K_STEPS + s) * 16u + kcol]);
+        tree_ldm_x4(bk, &kv[krow][(wl * K_STEPS + s) * 16u + kcol]);
         u32 a0[2] = {bk[0], bk[2]}, a1[2] = {bk[1], bk[3]};
-        t64_mma<USE_BF16>(s0, q_reg[s], a0);
-        t64_mma<USE_BF16>(s1, q_reg[s], a1);
+        tree_mma16<USE_BF16>(s0, q_reg[s], a0);
+        tree_mma16<USE_BF16>(s1, q_reg[s], a1);
     }
     *reinterpret_cast<float2*>(&red[g][c_off + t * 2u]) = make_float2(s0[0], s0[1]);
     *reinterpret_cast<float2*>(&red[g + 8u][c_off + t * 2u]) = make_float2(s0[2], s0[3]);
@@ -313,8 +267,8 @@ TESSERA_FN void t64_softmax(SM& sm, u32 vmask, float scale, u32 tid) {
         if (sp == 0u) sm.p_sc[shg][shl] = pscale;
 #endif
     } else {
-        sm.p16[shg][shl][sp] = t64_pack2<USE_BF16>(pv0, pv1);
-        sm.p16[shg][shl][8u + sp] = t64_pack2<USE_BF16>(pv2, pv3);
+        sm.p16[shg][shl][sp] = tree_pack2<USE_BF16>(pv0, pv1);
+        sm.p16[shg][shl][8u + sp] = tree_pack2<USE_BF16>(pv2, pv3);
     }
     if (sp == 0u) { sm.m[sh] = nm; sm.l[sh] = ol * cv + ps; sm.corr[sh] = cv; }
 }
@@ -328,10 +282,10 @@ TESSERA_FN void t64_pv_half(
 #pragma unroll
     for (u32 nt = 0u; nt < NT; nt += 2u) {
         u32 bv[4];
-        t64_ldm_x4_t(bv, &kv[vrow][d_base + nt * 8u + vcol]);
+        tree_ldm_x4_t(bv, &kv[vrow][d_base + nt * 8u + vcol]);
         u32 b0[2] = {bv[0], bv[1]}, b1[2] = {bv[2], bv[3]};
-        t64_mma<USE_BF16>(o[nt], ap, b0);
-        t64_mma<USE_BF16>(o[nt + 1u], ap, b1);
+        tree_mma16<USE_BF16>(o[nt], ap, b0);
+        tree_mma16<USE_BF16>(o[nt + 1u], ap, b1);
     }
 }
 
@@ -458,7 +412,7 @@ TESSERA_FN void t64_store_o(
                     float v2 = o[nt][hi * 2u + 1u] * inv, v3 = o[nt + 1u][hi * 2u + 1u] * inv;
                     if (a.y_bf16 != 0u) {
                         *reinterpret_cast<uint2*>(static_cast<u16*>(a.out_ptr) + ob + u64(dc)) =
-                            make_uint2(t64_pack2<true>(v0, v1), t64_pack2<true>(v2, v3));
+                            make_uint2(tree_pack2<true>(v0, v1), tree_pack2<true>(v2, v3));
                     } else {
                         *reinterpret_cast<float4*>(static_cast<float*>(a.out_ptr) + ob + u64(dc)) =
                             make_float4(v0, v1, v2, v3);
@@ -537,10 +491,10 @@ TESSERA_FN void tree_mla_tc_body(const Mla64Args& a, tree_mla_tc_smem<HG>& sm) {
 #pragma unroll
     for (u32 s = 0u; s < K_STEPS; s++) {
         u32 off = (wl * K_STEPS + s) * 16u + (t << 1u);
-        q_reg[s][0] = t64_load_q2<USE_BF16>(q_ptr, qb0 + u64(off), q_bf16);
-        q_reg[s][1] = t64_load_q2<USE_BF16>(q_ptr, qb8 + u64(off), q_bf16);
-        q_reg[s][2] = t64_load_q2<USE_BF16>(q_ptr, qb0 + u64(off + 8u), q_bf16);
-        q_reg[s][3] = t64_load_q2<USE_BF16>(q_ptr, qb8 + u64(off + 8u), q_bf16);
+        q_reg[s][0] = tree_load_q2<USE_BF16>(q_ptr, qb0 + u64(off), q_bf16);
+        q_reg[s][1] = tree_load_q2<USE_BF16>(q_ptr, qb8 + u64(off), q_bf16);
+        q_reg[s][2] = tree_load_q2<USE_BF16>(q_ptr, qb0 + u64(off + 8u), q_bf16);
+        q_reg[s][3] = tree_load_q2<USE_BF16>(q_ptr, qb8 + u64(off + 8u), q_bf16);
     }
 
     float o[NT][4];
@@ -709,9 +663,9 @@ TESSERA_FN void t64_mx8_qk_half(
     auto ldm_k = [&](u32 d[4], u32 st) {
         if (st < 4u) {
             u32 kk = (wl * 4u + st) << 5u;
-            t64_ldm_x4(d, t64_nope_at(sm, cur, krow, kk + kcol));
+            tree_ldm_x4(d, t64_nope_at(sm, cur, krow, kk + kcol));
         } else {
-            t64_ldm_x4(d, &sm.rope[cur][krow][(wl << 5u) + kcol]);
+            tree_ldm_x4(d, &sm.rope[cur][krow][(wl << 5u) + kcol]);
         }
     };
     float s0[4] = {}, s1[4] = {};
@@ -823,10 +777,10 @@ TESSERA_FN void tree_mla_mx8_body(const Mla64Args& a, tree_mla_mx8_smem<HG>& sm)
                      *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][8u + (t << 1u)])};
         u32 sa = sm.p_sc[hg][g + ((lane & 1u) << 3u)];
         u32 raw[4], raw_n[4];
-        t64_ldm_x4_t(raw, t64_nope_at(sm, cur, vrow, d_base));
+        tree_ldm_x4_t(raw, t64_nope_at(sm, cur, vrow, d_base));
 #pragma unroll
         for (u32 nt = 0u; nt < NT; nt += 2u) {
-            if (nt + 2u < NT) t64_ldm_x4_t(raw_n, t64_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
+            if (nt + 2u < NT) tree_ldm_x4_t(raw_n, t64_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
             u32 even[2] = {tree_prmt(raw[0], raw[1], 0x6420u), tree_prmt(raw[2], raw[3], 0x6420u)};
             u32 odd[2] = {tree_prmt(raw[0], raw[1], 0x7531u), tree_prmt(raw[2], raw[3], 0x7531u)};
             mma::mma_mx8(o[nt], pa, even, sa, 127u);
@@ -866,26 +820,24 @@ TESSERA_FN void tree_mla_mx8_body(const Mla64Args& a, tree_mla_mx8_smem<HG>& sm)
         IF_SM80_CALL(FMT, KDIM, OUTW, HG);                                                        \
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && TREE_MLA_MX8
-#define IF_SM80_CALL(FMT, KDIM, OUTW, HG)                                                         \
+#define MLA64_ARGS                                                                                \
     extern __shared__ u8 raw_smem[];                                                              \
     Mla64Args args = {q, kv, kv_host, ids, slots, positions, sinks, tree_meta, out, scale, rows,  \
                       keys, context, heads, picks, from_list, back_win, splits, page_table,       \
-                      page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};                          \
+                      page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};
+#define MLA64_TC(FMT, KDIM, OUTW, HG) \
+    tree_mla_tc_body<FMT, KDIM, OUTW, HG>(args, *reinterpret_cast<tree_mla_tc_smem<HG>*>(raw_smem))
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && TREE_MLA_MX8
+#define IF_SM80_CALL(FMT, KDIM, OUTW, HG)                                                         \
+    MLA64_ARGS                                                                                    \
     if constexpr ((FMT) == 0u) {                                                                  \
         tree_mla_mx8_body<KDIM, OUTW, HG>(                                                        \
             args, *reinterpret_cast<tree_mla_mx8_smem<HG>*>(raw_smem));                           \
     } else {                                                                                      \
-        tree_mla_tc_body<FMT, KDIM, OUTW, HG>(                                                    \
-            args, *reinterpret_cast<tree_mla_tc_smem<HG>*>(raw_smem));                            \
+        MLA64_TC(FMT, KDIM, OUTW, HG);                                                            \
     }
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define IF_SM80_CALL(FMT, KDIM, OUTW, HG)                                                         \
-    extern __shared__ u8 raw_smem[];                                                              \
-    Mla64Args args = {q, kv, kv_host, ids, slots, positions, sinks, tree_meta, out, scale, rows,  \
-                      keys, context, heads, picks, from_list, back_win, splits, page_table,       \
-                      page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};                          \
-    tree_mla_tc_body<FMT, KDIM, OUTW, HG>(args, *reinterpret_cast<tree_mla_tc_smem<HG>*>(raw_smem))
+#define IF_SM80_CALL(FMT, KDIM, OUTW, HG) MLA64_ARGS MLA64_TC(FMT, KDIM, OUTW, HG)
 #else
 #define IF_SM80_CALL(FMT, KDIM, OUTW, HG) do {} while (0)
 #endif

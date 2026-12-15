@@ -1,8 +1,11 @@
 //! Pick, guard, knob, and CUDA parity tests for `cuda_dspark_markov`.
 
+mod common;
+
+use common::{pt, rs, wt};
 use tessera_cuda_dflash::{MARKOV_ENTRIES as ALL, MARKOV_RULE as RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
-use tessera_graph::{Act, DType, Dim, DimExpr, DimName::*, Graph, PathSeg, TensorType};
+use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
 use tessera_interp::{Tensor as IT, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Settings, lower};
@@ -10,26 +13,8 @@ use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Linear, Model, Port, Role, Tensor, Vector};
+use tessera_trace::{EntryKind, Linear, Model, Role, Tensor, Vector};
 
-fn de(d: &[u64]) -> Vec<DimExpr> {
-    d.iter().map(|&x| x.into()).collect()
-}
-fn pt(d: &[u64], dt: DType) -> Port {
-    Port {
-        role: Role::Tokens,
-        ty: TensorType::new(de(d), dt),
-    }
-}
-fn wt(m: &Model, k: &str, d: &[u64]) -> Tensor {
-    m.weight(
-        &[PathSeg::Field(k.into())],
-        TensorType::new(de(d), DType::F32),
-    )
-}
-fn rs(t: &Tensor, d: &[u64]) -> Tensor {
-    t.reshape(de(d))
-}
 fn j1(a: &Tensor, b: &Tensor) -> Tensor {
     let p = |t: &Tensor| t.permute(&[0, 2, 1]);
     p(&p(a).concat(&p(b)))

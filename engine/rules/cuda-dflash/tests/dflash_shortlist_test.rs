@@ -1,8 +1,11 @@
 //! Pick, guard, knob, and CUDA parity tests for `cuda_dspark_shortlist`.
 
+mod common;
+
+use common::{de, pt, rs, wt};
 use tessera_cuda_dflash::{SHORTLIST_ENTRIES as ALL, SHORTLIST_RULE as RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
-use tessera_graph::{Act, DType, Dim, DimExpr, DimName::*, Graph, PathSeg, TensorType};
+use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
 use tessera_interp::{Tensor as IT, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::module::bare_bounds;
@@ -11,25 +14,7 @@ use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Linear, Model, Port, Role, Tensor, Vector};
-
-fn de(d: &[u64]) -> Vec<DimExpr> {
-    d.iter().map(|&x| x.into()).collect()
-}
-fn pt(d: &[u64], dt: DType) -> Port {
-    let ty = TensorType::new(de(d), dt);
-    Port {
-        role: Role::Tokens,
-        ty,
-    }
-}
-fn wt(m: &Model, k: &str, d: &[u64]) -> Tensor {
-    let p = [PathSeg::Field(k.into())];
-    m.weight(&p, TensorType::new(de(d), DType::F32))
-}
-fn rs(t: &Tensor, d: &[u64]) -> Tensor {
-    t.reshape(de(d))
-}
+use tessera_trace::{EntryKind, Linear, Model, Role, Tensor, Vector};
 
 fn case_graph(idx: usize) -> Graph {
     let (ef, u, f) = (EntryKind::Forward, DType::U32, DType::F32);

@@ -619,6 +619,28 @@ TESSERA_FN void mk_hc4_reduce8(
               mk_scale4(s0, 0.25f), mk_scale4(s1, 0.25f));
 }
 
+// Swizzled tile origin. False when out of range.
+template <u32 BM, u32 N_TILE>
+TESSERA_FN bool mk_tile_at(u32 m, u32 out_cols, u32& n0, u32& r0) {
+    u32 nb_tiles = (out_cols + N_TILE - 1u) / N_TILE;
+    u32 mb_tiles = (m + BM - 1u) / BM;
+    if (blockIdx.x >= nb_tiles || blockIdx.y >= mb_tiles) return false;
+    u32 bx, by;
+    matmul::swizzle(nb_tiles, mb_tiles, blockIdx.x, blockIdx.y, bx, by);
+    n0 = bx * N_TILE;
+    r0 = by * BM;
+    return n0 < out_cols && r0 < m;
+}
+
+template <u32 WM>
+TESSERA_FN void mk_acc_zero(float (&acc)[WM][2][4]) {
+#pragma unroll
+    for (u32 mi = 0u; mi < WM; mi++)
+#pragma unroll
+        for (u32 ni = 0u; ni < 2u; ni++)
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+}
+
 template <bool HC4, u32 BM>
 TESSERA_FN void mk_tc_fast(
     const u8* __restrict__ x,
@@ -631,15 +653,8 @@ TESSERA_FN void mk_tc_fast(
     u32 flags) {
     constexpr u32 WM = BM >> 4u;
     constexpr u32 N_TILE = HC4 ? 32u : 128u;
-    u32 nb_tiles = (out_cols + N_TILE - 1u) / N_TILE;
-    u32 mb_tiles = (m + BM - 1u) / BM;
-    if (blockIdx.x >= nb_tiles || blockIdx.y >= mb_tiles) return;
-    u32 bx;
-    u32 by;
-    matmul::swizzle(nb_tiles, mb_tiles, blockIdx.x, blockIdx.y, bx, by);
-    u32 n0 = bx * N_TILE;
-    u32 r0 = by * BM;
-    if (n0 >= out_cols || r0 >= m) return;
+    u32 n0, r0;
+    if (!mk_tile_at<BM, N_TILE>(m, out_cols, n0, r0)) return;
 
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;
@@ -657,11 +672,7 @@ TESSERA_FN void mk_tc_fast(
     bool y_bf16 = (flags & MK_Y_BF16) != 0u;
 
     float acc[WM][2][4];
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++)
-#pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++)
-            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+    mk_acc_zero<WM>(acc);
 
     __shared__ MkFastSmem<BM> sm;
     u32 nchunks = (nblk + 1u) >> 1u;
@@ -860,24 +871,16 @@ template <u32 BM>
 TESSERA_FN void mk_tc_fast_n16(const u8* __restrict__ x, const u8* __restrict__ w,
                                const u8* __restrict__ hn, u8* __restrict__ out, u32 m,
                                u32 out_cols, u32 k, u32 flags) {
-    constexpr u32 WM = BM >> 4u, N_TILE = 16u;
-    u32 nb_tiles = (out_cols + N_TILE - 1u) / N_TILE, mb_tiles = (m + BM - 1u) / BM;
-    if (blockIdx.x >= nb_tiles || blockIdx.y >= mb_tiles) return;
-    u32 bx, by;
-    matmul::swizzle(nb_tiles, mb_tiles, blockIdx.x, blockIdx.y, bx, by);
-    u32 n0 = bx * N_TILE, r0 = by * BM;
-    if (n0 >= out_cols || r0 >= m) return;
+    constexpr u32 WM = BM >> 4u;
+    u32 n0, r0;
+    if (!mk_tile_at<BM, 16u>(m, out_cols, n0, r0)) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 n_base = warp << 4u, nblk = k >> 5u;
     u64 row_bytes = u64(nblk) * 33ull, w_total = u64(4u * out_cols) * row_bytes;
     bool x_bf16 = (flags & MK_X_BF16) != 0u, hn_bf16 = (flags & MK_HN_BF16) != 0u,
          y_bf16 = (flags & MK_Y_BF16) != 0u;
     float acc[WM][2][4];
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++)
-#pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++)
-            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+    mk_acc_zero<WM>(acc);
 
 #if MK_BLACKWELL
     __shared__ MkN16Smem<BM> sm;

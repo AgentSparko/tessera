@@ -228,17 +228,9 @@ template <u32 K, u32 BOOK, u32 NT, bool EVICT = false, typename Acc>
 TESSERA_FN void blk_stream_b(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
                              bool aligned, const word_map& wm, u32* nw, u32* wtiles, const u32* xb,
                              u32 xts, Acc* acc) {
-    for (u32 g = 0u; g < nb; g++) {
-        if (g > 0u) prim::block_sync();
-        blk_store_b<K, BOOK>(nw, tid, wtiles);
-        prim::block_sync();
-        if (c0 + g + 1u < total) {
-            gb += sG;
-            blk_load_b<K, BOOK, EVICT>(gb, tid, aligned, nw);
-        }
-        blk_mma_b<K, BOOK, NT>(wtiles, xb, xts, j, wm, acc);
-        xb += 512u;
-    }
+    TESSERA_BLK_STREAM((blk_store_b<K, BOOK>(nw, tid, wtiles)),
+                       (blk_load_b<K, BOOK, EVICT>(gb, tid, aligned, nw)),
+                       (blk_mma_b<K, BOOK, NT>(wtiles, xb, xts, j, wm, acc)))
 }
 
 // Streams nb 64-tile blocks through double-buffered wtiles.

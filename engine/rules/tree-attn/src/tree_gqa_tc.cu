@@ -90,49 +90,6 @@ TESSERA_FN void gqa_cp16(void* dst, const void* src, u32 bytes) {
 TESSERA_FN void gqa_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 TESSERA_FN void gqa_cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 
-TESSERA_FN void gqa_ldm_x4(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
-}
-
-TESSERA_FN void gqa_ldm_x4_t(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
-}
-
-template <bool BF16>
-TESSERA_FN u32 gqa_pack2(float lo, float hi) {
-    if constexpr (BF16) {
-        u32 o;
-        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi));
-        return o;
-    }
-    return mma::f32x2_to_f16x2(lo, hi);
-}
-
-template <bool BF16>
-TESSERA_FN u32 gqa_load_q2(const void* q, u64 idx, u32 q_bf16) {
-    if constexpr (BF16) {
-        if (q_bf16 != 0u) return *reinterpret_cast<const u32*>(static_cast<const u16*>(q) + idx);
-    }
-    return gqa_pack2<BF16>(
-        tree_load_f32_or_bf16(q, idx, q_bf16), tree_load_f32_or_bf16(q, idx + 1ull, q_bf16));
-}
-
-template <bool BF16>
-TESSERA_FN void gqa_mma16(float d[4], const u32 a[4], const u32 b[2]) {
-    if constexpr (BF16) {
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-    } else {
-        mma::mma_m16n8k16(d, a, b);
-    }
-}
-
 struct GqaQueryInfo {
     bool valid;
     u32 row, h, slot, from, base;
@@ -351,7 +308,7 @@ TESSERA_FN void gqa_store_out(
                     float v3 = (hi_row ? o[nt + 1u][3] : o[nt + 1u][1]) * inv_l;
                     if (a.y_bf16 != 0u) {
                         *reinterpret_cast<uint2*>(static_cast<u16*>(a.out) + ob + u64(c)) =
-                            make_uint2(gqa_pack2<true>(v0, v1), gqa_pack2<true>(v2, v3));
+                            make_uint2(tree_pack2<true>(v0, v1), tree_pack2<true>(v2, v3));
                     } else {
                         *reinterpret_cast<float4*>(static_cast<float*>(a.out) + ob + u64(c)) =
                             make_float4(v0, v1, v2, v3);
@@ -365,7 +322,7 @@ TESSERA_FN void gqa_store_out(
                     float v1 = (hi_row ? o[nt][3] : o[nt][1]) * inv_l;
                     if (a.y_bf16 != 0u) {
                         *reinterpret_cast<u32*>(static_cast<u16*>(a.out) + ob + u64(c)) =
-                            gqa_pack2<true>(v0, v1);
+                            tree_pack2<true>(v0, v1);
                     } else {
                         *reinterpret_cast<float2*>(static_cast<float*>(a.out) + ob + u64(c)) =
                             make_float2(v0, v1);
@@ -603,10 +560,10 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
             u32* d = reinterpret_cast<u32*>(&sm.q[qi][gqa_swz_b16(qi, c) << 3u]);
             if (ok) {
                 u64 qb = (u64(qrow) * u64(a.heads) + u64(qh)) * u64(D) + u64(c << 3u);
-                d[0] = gqa_load_q2<USE_BF16>(a.q, qb, a.q_bf16);
-                d[1] = gqa_load_q2<USE_BF16>(a.q, qb + 2ull, a.q_bf16);
-                d[2] = gqa_load_q2<USE_BF16>(a.q, qb + 4ull, a.q_bf16);
-                d[3] = gqa_load_q2<USE_BF16>(a.q, qb + 6ull, a.q_bf16);
+                d[0] = tree_load_q2<USE_BF16>(a.q, qb, a.q_bf16);
+                d[1] = tree_load_q2<USE_BF16>(a.q, qb + 2ull, a.q_bf16);
+                d[2] = tree_load_q2<USE_BF16>(a.q, qb + 4ull, a.q_bf16);
+                d[3] = tree_load_q2<USE_BF16>(a.q, qb + 6ull, a.q_bf16);
             } else {
                 *reinterpret_cast<uint4*>(d) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -617,10 +574,10 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
 #pragma unroll
         for (u32 ks = 0u; ks < K_STEPS; ks++) {
             u64 c0 = u64((ks << 4u) + (t << 1u));
-            q_reg[ks][0] = q0.valid ? gqa_load_q2<USE_BF16>(a.q, qb0 + c0, a.q_bf16) : 0u;
-            q_reg[ks][1] = q1.valid ? gqa_load_q2<USE_BF16>(a.q, qb1 + c0, a.q_bf16) : 0u;
-            q_reg[ks][2] = q0.valid ? gqa_load_q2<USE_BF16>(a.q, qb0 + c0 + 8ull, a.q_bf16) : 0u;
-            q_reg[ks][3] = q1.valid ? gqa_load_q2<USE_BF16>(a.q, qb1 + c0 + 8ull, a.q_bf16) : 0u;
+            q_reg[ks][0] = q0.valid ? tree_load_q2<USE_BF16>(a.q, qb0 + c0, a.q_bf16) : 0u;
+            q_reg[ks][1] = q1.valid ? tree_load_q2<USE_BF16>(a.q, qb1 + c0, a.q_bf16) : 0u;
+            q_reg[ks][2] = q0.valid ? tree_load_q2<USE_BF16>(a.q, qb0 + c0 + 8ull, a.q_bf16) : 0u;
+            q_reg[ks][3] = q1.valid ? tree_load_q2<USE_BF16>(a.q, qb1 + c0 + 8ull, a.q_bf16) : 0u;
         }
     }
     prim::block_sync();
@@ -644,7 +601,7 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
                 u32 qa[4];
                 if constexpr (Q_IN_SMEM) {
                     u32 qc = gqa_swz_b16(qrow_ld, (ks << 1u) + qcol_bit);
-                    gqa_ldm_x4(qa, &sm.q[qrow_ld][qc << 3u]);
+                    tree_ldm_x4(qa, &sm.q[qrow_ld][qc << 3u]);
                 } else {
                     qa[0] = q_reg[ks][0];
                     qa[1] = q_reg[ks][1];
@@ -656,11 +613,11 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
                     u32 kr = (nb << 3u) + krow;
                     u32 kc = gqa_swz_b16(kr, (ks << 1u) + kcol_bit);
                     u32 kb[4];
-                    gqa_ldm_x4(kb, &sm.k[kr][kc << 3u]);
+                    tree_ldm_x4(kb, &sm.k[kr][kc << 3u]);
                     u32 b0[2] = {kb[0], kb[1]};
                     u32 b1[2] = {kb[2], kb[3]};
-                    gqa_mma16<USE_BF16>(s[nb], qa, b0);
-                    gqa_mma16<USE_BF16>(s[nb + 1u], qa, b1);
+                    tree_mma16<USE_BF16>(s[nb], qa, b0);
+                    tree_mma16<USE_BF16>(s[nb + 1u], qa, b1);
                 }
             }
         },
@@ -668,21 +625,21 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
 #pragma unroll
             for (u32 ks = 0u; ks < (BN >> 4u); ks++) {
                 u32 pa[4] = {
-                    gqa_pack2<USE_BF16>(s[ks * 2u][0], s[ks * 2u][1]),
-                    gqa_pack2<USE_BF16>(s[ks * 2u][2], s[ks * 2u][3]),
-                    gqa_pack2<USE_BF16>(s[ks * 2u + 1u][0], s[ks * 2u + 1u][1]),
-                    gqa_pack2<USE_BF16>(s[ks * 2u + 1u][2], s[ks * 2u + 1u][3]),
+                    tree_pack2<USE_BF16>(s[ks * 2u][0], s[ks * 2u][1]),
+                    tree_pack2<USE_BF16>(s[ks * 2u][2], s[ks * 2u][3]),
+                    tree_pack2<USE_BF16>(s[ks * 2u + 1u][0], s[ks * 2u + 1u][1]),
+                    tree_pack2<USE_BF16>(s[ks * 2u + 1u][2], s[ks * 2u + 1u][3]),
                 };
                 u32 vr = (ks << 4u) + vrow;
 #pragma unroll
                 for (u32 nt = 0u; nt < NT_D; nt += 2u) {
                     u32 vc = gqa_swz_b16(vr, nt + vcol_bit);
                     u32 vb[4];
-                    gqa_ldm_x4_t(vb, &sm.v[vr][vc << 3u]);
+                    tree_ldm_x4_t(vb, &sm.v[vr][vc << 3u]);
                     u32 b0[2] = {vb[0], vb[1]};
                     u32 b1[2] = {vb[2], vb[3]};
-                    gqa_mma16<USE_BF16>(o[nt], pa, b0);
-                    gqa_mma16<USE_BF16>(o[nt + 1u], pa, b1);
+                    tree_mma16<USE_BF16>(o[nt], pa, b0);
+                    tree_mma16<USE_BF16>(o[nt + 1u], pa, b1);
                 }
             }
         });
@@ -790,7 +747,7 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
                     u32 kr = (nb << 3u) + krow;
                     u32 kc = gqa_swz_b8<D>(kr, (ks << 1u) + kcol_bit);
                     u32 kb[4];
-                    gqa_ldm_x4(kb, &sm.k[kr][kc << 4u]);
+                    tree_ldm_x4(kb, &sm.k[kr][kc << 4u]);
                     u32 b0[2] = {kb[0], kb[1]};
                     u32 b1[2] = {kb[2], kb[3]};
                     mma::mma_mx8(s[nb], qcur, b0, sa, 127u, bid_a);
@@ -817,7 +774,7 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
             for (u32 nt = 0u; nt < NT_D; nt += 2u) {
                 u32 raw[4];
                 u32 vc = gqa_swz_b8<D>(lane, nt >> 1u);
-                gqa_ldm_x4_t(raw, &sm.v[lane][vc << 4u]);
+                tree_ldm_x4_t(raw, &sm.v[lane][vc << 4u]);
                 u32 even[2] = {tree_prmt(raw[0], raw[1], 0x6420u),
                                tree_prmt(raw[2], raw[3], 0x6420u)};
                 u32 odd[2] = {tree_prmt(raw[0], raw[1], 0x7531u),
@@ -834,26 +791,23 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
 
 }  // namespace
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && TREE_GQA_MX8
-#define GQA_TC_CALL(FMT, D, BN, QSMEM)                                                             \
+#define GQA_TC_ARGS                                                                                \
     extern __shared__ u8 raw_smem[];                                                               \
     GqaTcArgs args = {q, k, v, k_host, v_host, ids, slots, positions, sinks, tree_meta, out,       \
                       scale, rows, keys, context, heads, kv_heads, picks, from_list, back_win,     \
-                      splits, page_table, page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};       \
+                      splits, page_table, page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};
+#define GQA_TC_BF16(FMT, D, BN, QSMEM) \
+    tree_gqa_bf16_body<FMT, D, BN, QSMEM>(args, *reinterpret_cast<GqaBf16Smem<D, BN, QSMEM>*>(raw_smem))
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && TREE_GQA_MX8
+#define GQA_TC_CALL(FMT, D, BN, QSMEM)                                                             \
+    GQA_TC_ARGS                                                                                    \
     if constexpr ((FMT) == 0u) {                                                                   \
         tree_gqa_mx8_body<D>(args, *reinterpret_cast<GqaMx8Smem<D>*>(raw_smem));                   \
     } else {                                                                                       \
-        tree_gqa_bf16_body<FMT, D, BN, QSMEM>(                                                     \
-            args, *reinterpret_cast<GqaBf16Smem<D, BN, QSMEM>*>(raw_smem));                        \
+        GQA_TC_BF16(FMT, D, BN, QSMEM);                                                            \
     }
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define GQA_TC_CALL(FMT, D, BN, QSMEM)                                                             \
-    extern __shared__ u8 raw_smem[];                                                               \
-    GqaTcArgs args = {q, k, v, k_host, v_host, ids, slots, positions, sinks, tree_meta, out,       \
-                      scale, rows, keys, context, heads, kv_heads, picks, from_list, back_win,     \
-                      splits, page_table, page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};       \
-    tree_gqa_bf16_body<FMT, D, BN, QSMEM>(                                                         \
-        args, *reinterpret_cast<GqaBf16Smem<D, BN, QSMEM>*>(raw_smem))
+#define GQA_TC_CALL(FMT, D, BN, QSMEM) GQA_TC_ARGS GQA_TC_BF16(FMT, D, BN, QSMEM)
 #else
 #define GQA_TC_CALL(FMT, D, BN, QSMEM) do {} while (0)
 #endif

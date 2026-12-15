@@ -582,13 +582,9 @@ TESSERA_FN void rocm_up_mix(
 #endif
 
 TESSERA_FN uint4 hc_ld_u4_nc(const u16* p) {
-#if defined(TESSERA_CUDA)
     u32 d[4];
     mma::ld_nc_v4(reinterpret_cast<const u8*>(p), d);
     return make_uint4(d[0], d[1], d[2], d[3]);
-#else
-    return *reinterpret_cast<const uint4*>(p);
-#endif
 }
 
 TESSERA_FN float hc_dot8_w(uint4 w, float4 x0, float4 x1, float acc) {

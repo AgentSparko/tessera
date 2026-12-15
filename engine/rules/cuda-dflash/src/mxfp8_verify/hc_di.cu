@@ -91,22 +91,13 @@ __device__ __noinline__ void mv_inj_tile(const mma::x_t* __restrict__ x, const u
     if constexpr (!SPLIT) {
         (void)cnt; (void)inj_last; return;
     } else {
-        prim::block_sync();
-        if (tid == 0u) {
-            u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
-            inj_last = (done == ks) ? 1u : 0u;
-            if (inj_last) prim::store_relaxed_gpu(cnt + ob, 0u);
-        }
-        prim::block_sync();
-        if (!inj_last) return;
+        if (!mv_split_done(cnt, ob, ks, tid, inj_last)) return;
         u32 col = tid & 15u, tr0 = tid >> 4u, gc = inj_n0 + col;
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 tr = tr0 + (ti << 3u);
             if (tr < m && col < cols) {
-                float s = 0.0f;
-                const float* pb = part + ob_base + (u64(tr) << 4u) + u64(col);
-                for (u32 sp = 0u; sp < ks; sp++) s += __ldcg(pb + u64(sp) * tile_elems);
+                float s = mv_part_sum(part + ob_base + (u64(tr) << 4u) + u64(col), ks, tile_elems);
                 mv_store_hc<INJ_BF16 != 0>(inj_out, u64(tr) * u64(n_inj) + u64(gc),
                                            mv_sig_scaled(s, s1_inj, s2_inj));
             }
@@ -144,34 +135,18 @@ TESSERA_FN void mv_hc_di_run(const mma::x_t* __restrict__ x, const u8* __restric
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 tr = tr0 + (ti << 3u);
             if (tr < m && gc < n_dn) {
-                float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] + sm.red[3][tr][col];
+                float v = mv_red_sum(sm, tr, col);
                 mv_store_hc<DN_BF16 != 0>(down_out, u64(tr) * u64(n_dn) + u64(gc), mv_silu_scaled(v, s1_dn));
             }
         }
     } else {
         u64 tile_elems = u64(m) << 4u, ob_base = u64(ob) * u64(ks) * tile_elems, p_base = ob_base + u64(p) * tile_elems;
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            u32 tr = tr0 + (ti << 3u);
-            if (tr < m) {
-                float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] + sm.red[3][tr][col];
-                part[p_base + (u64(tr) << 4u) + u64(col)] = v;
-            }
-        }
-        prim::block_sync();
-        if (tid == 0u) {
-            u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
-            is_last = (done == ks) ? 1u : 0u;
-            if (is_last) prim::store_relaxed_gpu(cnt + ob, 0u);
-        }
-        prim::block_sync();
-        if (!is_last) return;
+        if (!mv_split_last<NT>(sm, part, cnt, p_base, ob, ks, m, tid, is_last)) return;
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 tr = tr0 + (ti << 3u);
             if (tr < m && gc < n_dn) {
-                float s = 0.0f; const float* pb = part + ob_base + (u64(tr) << 4u) + u64(col);
-                for (u32 sp = 0u; sp < ks; sp++) s += __ldcg(pb + u64(sp) * tile_elems);
+                float s = mv_part_sum(part + ob_base + (u64(tr) << 4u) + u64(col), ks, tile_elems);
                 mv_store_hc<DN_BF16 != 0>(down_out, u64(tr) * u64(n_dn) + u64(gc), mv_silu_scaled(s, s1_dn));
             }
         }

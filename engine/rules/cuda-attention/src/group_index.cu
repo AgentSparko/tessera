@@ -381,6 +381,24 @@ static __device__ __forceinline__ bool gi_qt_init(
     return sm.max_comp >= group_topk && sm.j_begin < sm.max_comp;
 }
 
+template <typename SM>
+static __device__ __forceinline__ void gi_qt_pass_begin(
+    SM& sm, const u32* slots, u32 m0, u32 pass, u32 tid) {
+    if (tid == 0u) {
+        sm.cur_slot = slots[m0 + sm.r0 + pass];
+        sm.lim = sm.same_slot ? sm.max_comp : sm.my_comp[pass];
+        sm.j_lim = min(sm.lim, sm.j_end);
+    }
+    prim::block_sync();
+}
+
+template <typename SM>
+static __device__ __forceinline__ bool gi_qt_active(
+    const SM& sm, u32 warp, u32 pass, u32 my_comp, u32 group_topk, u32 j0) {
+    return sm.same_slot ? (my_comp >= group_topk && j0 < my_comp)
+                        : (warp == pass && my_comp >= group_topk && j0 < my_comp);
+}
+
 static __device__ __forceinline__ void gi_qt_load_k_fp8(
     const void* grp, u8 dst[32][128], u32 slot, u32 ratio, u32 ctx_param, u32 page_shift,
     const u32* page_table, u32 j0, u32 lim, u32 tid) {
@@ -509,12 +527,7 @@ static __device__ __forceinline__ void gi_score_tc_body(
     u32 kcol = ((lane >> 3u) & 1u) * 8u;
     u32 passes = sm.same_slot ? 1u : sm.nr;
     for (u32 pass = 0u; pass < passes; pass++) {
-        if (tid == 0u) {
-            sm.cur_slot = slots[m0 + sm.r0 + pass];
-            sm.lim = sm.same_slot ? sm.max_comp : sm.my_comp[pass];
-            sm.j_lim = min(sm.lim, sm.j_end);
-        }
-        prim::block_sync();
+        gi_qt_pass_begin(sm, slots, m0, pass, tid);
         u32 st = 0u;
         u32 j0 = sm.j_begin;
         if (j0 < sm.j_lim) {
@@ -527,9 +540,7 @@ static __device__ __forceinline__ void gi_score_tc_body(
             if (has_next) {
                 gi_qt_load_k(grp, sm.k[nst], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u, sm.lim, tid, g_bf16);
             }
-            bool active = sm.same_slot ? (my_comp >= group_topk && j0 < my_comp)
-                                       : (warp == pass && my_comp >= group_topk && j0 < my_comp);
-            if (active) {
+            if (gi_qt_active(sm, warp, pass, my_comp, group_topk, j0)) {
                 float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
 #pragma unroll
                 for (u32 ks = 0u; ks < 8u; ks++) {
@@ -673,12 +684,7 @@ static __device__ __forceinline__ void gi_score_mx8_body(
     u32 l_row7 = lane & 7u;
     u32 passes = sm.same_slot ? 1u : sm.nr;
     for (u32 pass = 0u; pass < passes; pass++) {
-        if (tid == 0u) {
-            sm.cur_slot = slots[m0 + sm.r0 + pass];
-            sm.lim = sm.same_slot ? sm.max_comp : sm.my_comp[pass];
-            sm.j_lim = min(sm.lim, sm.j_end);
-        }
-        prim::block_sync();
+        gi_qt_pass_begin(sm, slots, m0, pass, tid);
         u32 st = 0u;
         u32 j0 = sm.j_begin;
         if (j0 < sm.j_lim) {
@@ -691,9 +697,7 @@ static __device__ __forceinline__ void gi_score_mx8_body(
             if (has_next) {
                 gi_qt_load_k_fp8(grp, sm.k[nst], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u, sm.lim, tid);
             }
-            bool active = sm.same_slot ? (my_comp >= group_topk && j0 < my_comp)
-                                       : (warp == pass && my_comp >= group_topk && j0 < my_comp);
-            if (active) {
+            if (gi_qt_active(sm, warp, pass, my_comp, group_topk, j0)) {
                 float acc[8];
                 gi_mma_mx8_16h(sm.k[st], qr[0], qsc[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
                 if (heads >= 32u) {

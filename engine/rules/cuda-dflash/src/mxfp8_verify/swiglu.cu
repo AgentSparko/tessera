@@ -32,22 +32,7 @@ TESSERA_FN void mv_swiglu_run(const mma::x_t* __restrict__ x, const u8* __restri
     u64 tile_elems = u64(m) << 4u;
     u64 ob_base = u64(ob) * u64(2u * ks) * tile_elems;
     u64 p_base = ob_base + u64(half * ks + p) * tile_elems;
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        u32 tr = tr0 + (ti << 3u);
-        if (tr < m) {
-            float v = sm.red[0][tr][col] + sm.red[1][tr][col] + sm.red[2][tr][col] + sm.red[3][tr][col];
-            part[p_base + (u64(tr) << 4u) + u64(col)] = v;
-        }
-    }
-    prim::block_sync();
-    if (tid == 0u) {
-        u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
-        is_last = (done == 2u * ks) ? 1u : 0u;
-        if (is_last) prim::store_relaxed_gpu(cnt + ob, 0u);
-    }
-    prim::block_sync();
-    if (!is_last) return;
+    if (!mv_split_last<NT>(sm, part, cnt, p_base, ob, 2u * ks, m, tid, is_last)) return;
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 tr = tr0 + (ti << 3u);

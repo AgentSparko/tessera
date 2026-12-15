@@ -201,6 +201,50 @@ TESSERA_FN wmma_i32 mma_iu8(wmma_i32 acc, wmma_i8, wmma_i8) { return acc; }
 #endif
 #endif
 
+#if defined(__GFX11__) || defined(__GFX12__)
+template <bool F16> struct wmma_half { using type = wmma_bf16; };
+template <> struct wmma_half<true> { using type = wmma_f16; };
+
+// Loads one 16-bit WMMA fragment from a swizzled LDS row.
+template <typename V, typename E>
+TESSERA_FN V wmma_frag_ld(const E* row_p, u32 sw, u32 kk, u32 lane) {
+#if defined(__GFX12__)
+    uint4 v = *reinterpret_cast<const uint4*>(&row_p[(kk + wmma_koff(lane)) ^ sw]);
+    return __builtin_bit_cast(V, v);
+#else
+    (void)lane;
+    uint4 lo = *reinterpret_cast<const uint4*>(&row_p[kk ^ sw]);
+    uint4 hi = *reinterpret_cast<const uint4*>(&row_p[(kk + 8u) ^ sw]);
+    u32 v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    return __builtin_bit_cast(V, v);
+#endif
+}
+
+// One K=16 half-precision WMMA step over the warp tiles.
+template <u32 WM, u32 WN, bool F16, u32 BK>
+TESSERA_FN void wmma_kstep(const short (*s_x)[BK], const short (*s_w)[BK], u32 wm_id, u32 wn_id,
+                           u32 lane, u32 sw, u32 kk, wmma_f32 (&acc)[WM][WN]) {
+    using frag_t = typename wmma_half<F16>::type;
+    u32 lane16 = lane & 15u;
+    frag_t wf[WN];
+#pragma unroll
+    for (u32 ni = 0u; ni < WN; ni++) {
+        u32 lc = (wn_id * WN + ni) * 16u + lane16;
+        wf[ni] = wmma_frag_ld<frag_t>(s_w[lc], sw, kk, lane);
+    }
+#pragma unroll
+    for (u32 mi = 0u; mi < WM; mi++) {
+        u32 lr = (wm_id * WM + mi) * 16u + lane16;
+        frag_t xh = wmma_frag_ld<frag_t>(s_x[lr], sw, kk, lane);
+#pragma unroll
+        for (u32 ni = 0u; ni < WN; ni++) {
+            if constexpr (F16) acc[mi][ni] = mma_f16(acc[mi][ni], xh, wf[ni]);
+            else acc[mi][ni] = mma_bf16(acc[mi][ni], xh, wf[ni]);
+        }
+    }
+}
+#endif
+
 // Wall clock ticks, at hipDeviceAttributeWallClockRate kHz.
 TESSERA_FN u64 clock_ticks() {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
@@ -623,6 +667,42 @@ TESSERA_FN u32 pack_f16x2_rtz(float a, float b) {
     float cb = fminf(fmaxf(b, -65504.0f), 65504.0f);
 #endif
     return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(ca, cb));
+}
+
+// Packs two floats as BF16, rounding to nearest even.
+TESSERA_FN u32 pack_bf16x2_rne(float a, float b) {
+    u32 ba = __float_as_uint(a), bb = __float_as_uint(b);
+    ba += 0x7FFFu + ((ba >> 16u) & 1u);
+    bb += 0x7FFFu + ((bb >> 16u) & 1u);
+    return __builtin_amdgcn_perm(bb, ba, 0x07060302u);
+}
+
+// Clamps to the finite FP16 range, then converts.
+TESSERA_FN _Float16 to_f16_clamped(float x) {
+    return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
+}
+
+TESSERA_FN u32 pack_f16x2_clamped(float a, float b) {
+    typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+    return __builtin_bit_cast(u32, f16x2{to_f16_clamped(a), to_f16_clamped(b)});
+}
+
+template <bool F16>
+TESSERA_FN u32 pack_half2(float a, float b) {
+    return F16 ? pack_f16x2_clamped(a, b) : pack_bf16x2_rne(a, b);
+}
+
+// Format 0 is F32, 1 is BF16, 2 is F16.
+TESSERA_FN float load_fmt(const u8* p, u64 idx, u32 fmt) {
+    if (fmt == 0u) return reinterpret_cast<const float*>(p)[idx];
+    if (fmt == 1u) return from_bf16(reinterpret_cast<const u16*>(p)[idx]);
+    return static_cast<float>(__builtin_bit_cast(_Float16, reinterpret_cast<const u16*>(p)[idx]));
+}
+
+TESSERA_FN void store_fmt(u8* p, u64 idx, float v, u32 fmt) {
+    if (fmt == 0u) reinterpret_cast<float*>(p)[idx] = v;
+    else if (fmt == 1u) reinterpret_cast<u16*>(p)[idx] = to_bf16(v);
+    else reinterpret_cast<u16*>(p)[idx] = __builtin_bit_cast(u16, to_f16_clamped(v));
 }
 
 #if defined(__GFX12__)

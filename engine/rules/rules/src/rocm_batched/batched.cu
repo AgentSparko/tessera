@@ -16,34 +16,6 @@ using v8f = prim::wmma_f32;
 using f16_frag = prim::wmma_f16;
 using bf16_frag = prim::wmma_bf16;
 
-TESSERA_FN _Float16 bm_clamp_f16(float x) {
-    return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
-}
-
-TESSERA_FN u32 bm_pack2_f16(float a, float b) {
-    typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-    return __builtin_bit_cast(u32, f16x2{bm_clamp_f16(a), bm_clamp_f16(b)});
-}
-
-TESSERA_FN u32 bm_pack2_bf16(float a, float b) {
-    u32 ba = __float_as_uint(a), bb = __float_as_uint(b);
-    ba += 0x7FFFu + ((ba >> 16u) & 1u);
-    bb += 0x7FFFu + ((bb >> 16u) & 1u);
-    return __builtin_amdgcn_perm(bb, ba, 0x07060302u);
-}
-
-TESSERA_FN float bm_load_1(const u8* p, u64 idx, u32 fmt) {
-    if (fmt == 0u) return reinterpret_cast<const float*>(p)[idx];
-    if (fmt == 1u) return prim::from_bf16(reinterpret_cast<const u16*>(p)[idx]);
-    return static_cast<float>(__builtin_bit_cast(_Float16, reinterpret_cast<const u16*>(p)[idx]));
-}
-
-TESSERA_FN void bm_store_1(u8* p, u64 idx, float v, u32 fmt) {
-    if (fmt == 0u) reinterpret_cast<float*>(p)[idx] = v;
-    else if (fmt == 1u) reinterpret_cast<u16*>(p)[idx] = prim::to_bf16(v);
-    else reinterpret_cast<u16*>(p)[idx] = __builtin_bit_cast(u16, bm_clamp_f16(v));
-}
-
 template <bool F16>
 TESSERA_FN uint2 bm_load4_half(const u8* p, u64 row_off, u32 ck, u32 k, u32 fmt) {
     if (ck + 4u <= k && (k & 3u) == 0u) {
@@ -58,17 +30,17 @@ TESSERA_FN uint2 bm_load4_half(const u8* p, u64 row_off, u32 ck, u32 k, u32 fmt)
         }
         if (fmt == 0u) {
             float4 f = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(p) + row_off + ck);
-            return make_uint2(F16 ? bm_pack2_f16(f.x, f.y) : bm_pack2_bf16(f.x, f.y),
-                              F16 ? bm_pack2_f16(f.z, f.w) : bm_pack2_bf16(f.z, f.w));
+            return make_uint2(prim::pack_half2<F16>(f.x, f.y),
+                              prim::pack_half2<F16>(f.z, f.w));
         }
     }
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
-        if (ck + i < k) v[i] = bm_load_1(p, row_off + ck + i, fmt);
+        if (ck + i < k) v[i] = prim::load_fmt(p, row_off + ck + i, fmt);
     }
-    return make_uint2(F16 ? bm_pack2_f16(v[0], v[1]) : bm_pack2_bf16(v[0], v[1]),
-                      F16 ? bm_pack2_f16(v[2], v[3]) : bm_pack2_bf16(v[2], v[3]));
+    return make_uint2(prim::pack_half2<F16>(v[0], v[1]),
+                      prim::pack_half2<F16>(v[2], v[3]));
 }
 
 template <bool F16> struct BmFrag { using type = bf16_frag; };
@@ -179,7 +151,7 @@ TESSERA_FN void bm_wmma_run(const u8* __restrict__ x, const u8* __restrict__ w,
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
                 u32 row = rm + prim::wmma_row(half_r, e);
-                if (row < m) bm_store_1(out, obase + u64(row) * n + col, acc[mi][ni][e], y_fmt);
+                if (row < m) prim::store_fmt(out, obase + u64(row) * n + col, acc[mi][ni][e], y_fmt);
             }
         }
     }
