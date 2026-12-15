@@ -276,6 +276,69 @@ fn launch_contract_checks() {
             "tiles must be contiguous with row_count > 0"
         ))
     );
+
+    // Reject aliased output buffers in decode and GEMV specs.
+    let (mut ad1, mut ad2, mut ag) = (ok_decode, ok_decode, ok_gemv);
+    ad1.out_s_ptr = ad1.out_q_ptr + 64;
+    ad2.out_q_ptr = ad2.tiles_ptr;
+    ag.y_ptr = ag.x_ptr;
+    assert!(matches!(
+        packed.validate_decode_launch(&ad1),
+        Err(RansError::AliasedBuffers(_))
+    ));
+    assert!(matches!(
+        packed.validate_decode_launch(&ad2),
+        Err(RansError::AliasedBuffers(_))
+    ));
+    assert!(matches!(
+        packed.validate_gemv_launch(&ag),
+        Err(RansError::AliasedBuffers(_))
+    ));
+}
+
+#[test]
+fn rejects_malformed_metadata() {
+    // Astra R2 counterexample: s_init=u32::MAX, s_lut=0x00fff000.
+    let mx = MxInt8 {
+        rows: 1,
+        cols: 32,
+        q: vec![0i8; 32],
+        s: vec![127u8],
+    };
+    let base = EcMxInt8::encode(&mx, 1).pack_device().unwrap();
+    let x = vec![1.0f32; 32];
+
+    let mut bad_s = base.clone();
+    bad_s.tiles[0].s_init = u32::MAX;
+    bad_s.s_lut = vec![0x00ff_f000; S_PROB_SCALE as usize];
+    assert!(matches!(
+        bad_s.decode_checked(),
+        Err(RansError::InvalidLut(_))
+    ));
+    assert!(matches!(
+        bad_s.gemv_warp_checked(&x, 1),
+        Err(RansError::InvalidLut(_))
+    ));
+
+    // Malformed q_lut (bias >= freq, non-uniform freq) and s_init < L.
+    for entry in [1u32, 10u32 << 12] {
+        let mut bad_q = base.clone();
+        bad_q.q_lut[0] = entry;
+        assert!(matches!(
+            bad_q.decode_checked(),
+            Err(RansError::InvalidLut(_))
+        ));
+        assert!(matches!(
+            bad_q.gemv_warp_checked(&x, 1),
+            Err(RansError::InvalidLut(_))
+        ));
+    }
+    let mut bad_init = base;
+    bad_init.tiles[0].s_init = 123;
+    assert!(matches!(
+        bad_init.decode_checked(),
+        Err(RansError::InvalidInitialState(_))
+    ));
 }
 
 #[test]

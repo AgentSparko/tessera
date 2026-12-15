@@ -23,6 +23,9 @@ pub enum RansError {
     TrailingStreamWords(&'static str),
     CorruptFinalState(&'static str),
     InvalidLutSize(&'static str),
+    InvalidLut(&'static str),
+    InvalidState(&'static str),
+    AliasedBuffers(&'static str),
     InvalidBlockDim,
     InvalidGridDim,
     UnsupportedM(usize),
@@ -129,6 +132,72 @@ fn check_ptr(ptr: usize, align: usize, name: &'static str) -> Result<(), RansErr
     Ok(())
 }
 
+fn check_disjoint(
+    a_ptr: usize,
+    a_bytes: u64,
+    b_ptr: usize,
+    b_bytes: u64,
+    label: &'static str,
+) -> Result<(), RansError> {
+    if a_bytes == 0 || b_bytes == 0 {
+        return Ok(());
+    }
+    let a0 = a_ptr as u64;
+    let b0 = b_ptr as u64;
+    let a1 = a0
+        .checked_add(a_bytes)
+        .ok_or(RansError::OffsetOverflow("buffer address range overflow"))?;
+    let b1 = b0
+        .checked_add(b_bytes)
+        .ok_or(RansError::OffsetOverflow("buffer address range overflow"))?;
+    if a1 <= b0 || b1 <= a0 {
+        Ok(())
+    } else {
+        Err(RansError::AliasedBuffers(label))
+    }
+}
+
+fn validate_lut(lut: &[u32], prob_scale: u32) -> Result<(), RansError> {
+    let mut sym_freq = [0u16; 256];
+    let mut sym_seen = [0u16; 256];
+    for &entry in lut {
+        let sym = (entry >> 24) as usize;
+        let freq = ((entry >> 12) & 0xFFF) + 1;
+        let bias = entry & 0xFFF;
+        if freq > prob_scale || bias >= freq {
+            return Err(RansError::InvalidLut("LUT freq or bias out of range"));
+        }
+        if sym_freq[sym] == 0 {
+            sym_freq[sym] = freq as u16;
+        } else if sym_freq[sym] != freq as u16 {
+            return Err(RansError::InvalidLut("non-uniform symbol frequency"));
+        }
+        if bias != u32::from(sym_seen[sym]) {
+            return Err(RansError::InvalidLut("non-contiguous symbol bias"));
+        }
+        sym_seen[sym] += 1;
+    }
+    let mut total = 0u32;
+    for sym in 0..256 {
+        if sym_seen[sym] != sym_freq[sym] {
+            return Err(RansError::InvalidLut("incomplete symbol frequency"));
+        }
+        total += u32::from(sym_freq[sym]);
+    }
+    if total != prob_scale {
+        return Err(RansError::InvalidLut("LUT total frequency mismatch"));
+    }
+    Ok(())
+}
+
+#[inline]
+fn step_rans(state: u32, entry: u32, prob_bits: u32) -> Result<u32, RansError> {
+    let freq = u64::from(((entry >> 12) & 0xFFF) + 1);
+    let bias = u64::from(entry & 0xFFF);
+    let next = freq * u64::from(state >> prob_bits) + bias;
+    u32::try_from(next).map_err(|_| RansError::InvalidState("rANS state overflow"))
+}
+
 impl PackedDeviceEcMxInt8 {
     /// Exact GPU-resident byte footprint including LUTs and 160B descriptors.
     pub fn device_bytes(&self) -> usize {
@@ -159,8 +228,14 @@ impl PackedDeviceEcMxInt8 {
         if self.s_lut.len() != S_PROB_SCALE as usize {
             return Err(RansError::InvalidLutSize("s_lut must have 1024 entries"));
         }
+        validate_lut(&self.q_lut, Q_PROB_SCALE)?;
+        validate_lut(&self.s_lut, S_PROB_SCALE)?;
         if self.tiles.is_empty() {
             return Err(RansError::EmptyTiles);
+        }
+        let num_tiles = u32::try_from(self.tiles.len()).map_err(|_| RansError::InvalidGridDim)?;
+        if num_tiles.div_ceil(WARPS_PER_BLOCK) > 0x7FFF_FFFF {
+            return Err(RansError::InvalidGridDim);
         }
         let q_len = u32::try_from(self.q_words.len())
             .map_err(|_| RansError::OffsetOverflow("q_words len exceeds u32"))?;
@@ -282,6 +357,24 @@ impl PackedDeviceEcMxInt8 {
         if spec.out_s_bytes < need_out_s {
             return Err(RansError::BufferTooSmall("out_s"));
         }
+        check_disjoint(
+            spec.out_q_ptr,
+            need_out_q,
+            spec.out_s_ptr,
+            need_out_s,
+            "out_q overlaps out_s",
+        )?;
+        let ro = [
+            (spec.q_lut_ptr, need_q_lut, "q_lut"),
+            (spec.s_lut_ptr, need_s_lut, "s_lut"),
+            (spec.tiles_ptr, need_tiles, "tiles"),
+            (spec.q_words_ptr, need_qw, "q_words"),
+            (spec.s_words_ptr, need_sw, "s_words"),
+        ];
+        for (ptr, len, name) in ro {
+            check_disjoint(spec.out_q_ptr, need_out_q, ptr, len, name)?;
+            check_disjoint(spec.out_s_ptr, need_out_s, ptr, len, name)?;
+        }
         Ok(())
     }
 
@@ -331,6 +424,17 @@ impl PackedDeviceEcMxInt8 {
         if spec.y_bytes < need_y {
             return Err(RansError::BufferTooSmall("y"));
         }
+        check_disjoint(spec.y_ptr, need_y, spec.x_ptr, need_x, "y overlaps x")?;
+        let ro = [
+            (spec.q_lut_ptr, need_q_lut, "q_lut"),
+            (spec.s_lut_ptr, need_s_lut, "s_lut"),
+            (spec.tiles_ptr, need_tiles, "tiles"),
+            (spec.q_words_ptr, need_qw, "q_words"),
+            (spec.s_words_ptr, need_sw, "s_words"),
+        ];
+        for (ptr, len, name) in ro {
+            check_disjoint(spec.y_ptr, need_y, ptr, len, name)?;
+        }
         Ok(())
     }
 
@@ -360,7 +464,7 @@ impl PackedDeviceEcMxInt8 {
                 for g in 0..groups_per_row {
                     let se = self.s_lut[(st_s & s_mask) as usize];
                     let s_sym = (se >> 24) as u8;
-                    st_s = (((se >> 12) & 0xFFF) + 1) * (st_s >> S_PROB_BITS) + (se & 0xFFF);
+                    st_s = step_rans(st_s, se, S_PROB_BITS)?;
                     if st_s < RANS_L {
                         if ptr_s >= s_end {
                             return Err(RansError::StreamUnderflow("s_words underflow"));
@@ -375,8 +479,7 @@ impl PackedDeviceEcMxInt8 {
                     for lane in 0..WARP_LANES {
                         let qe = self.q_lut[(st_q[lane] & q_mask) as usize];
                         let sym = (qe >> 24) as u8 as i8;
-                        st_q[lane] =
-                            (((qe >> 12) & 0xFFF) + 1) * (st_q[lane] >> Q_PROB_BITS) + (qe & 0xFFF);
+                        st_q[lane] = step_rans(st_q[lane], qe, Q_PROB_BITS)?;
                         q[q_base + lane] = sym;
                         if st_q[lane] < RANS_L {
                             ballot |= 1u32 << lane;
@@ -439,7 +542,7 @@ impl PackedDeviceEcMxInt8 {
                 for g in 0..groups_per_row {
                     let se = self.s_lut[(st_s & s_mask) as usize];
                     let scale = e8m0_decode((se >> 24) as u8);
-                    st_s = (((se >> 12) & 0xFFF) + 1) * (st_s >> S_PROB_BITS) + (se & 0xFFF);
+                    st_s = step_rans(st_s, se, S_PROB_BITS)?;
                     if st_s < RANS_L {
                         if ptr_s >= s_end {
                             return Err(RansError::StreamUnderflow("s_words underflow"));
@@ -452,8 +555,7 @@ impl PackedDeviceEcMxInt8 {
                     for lane in 0..WARP_LANES {
                         let qe = self.q_lut[(st_q[lane] & q_mask) as usize];
                         let qv = (qe >> 24) as u8 as i8;
-                        st_q[lane] =
-                            (((qe >> 12) & 0xFFF) + 1) * (st_q[lane] >> Q_PROB_BITS) + (qe & 0xFFF);
+                        st_q[lane] = step_rans(st_q[lane], qe, Q_PROB_BITS)?;
                         if st_q[lane] < RANS_L {
                             ballot |= 1u32 << lane;
                         }
