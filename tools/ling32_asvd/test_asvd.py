@@ -113,6 +113,65 @@ class TestLing32Asvd(unittest.TestCase):
         red_mix = 1.0 - r192_256_fg / base_fg
         self.assertTrue(math.isclose(red_256, 0.8125, rel_tol=1e-6))
         self.assertTrue(math.isclose(red_mix, 0.8359375, rel_tol=1e-6))
+        # Reject tp=0 and non-divisible widths; handle partial MX blocks accurately.
+        with self.assertRaises(ValueError):
+            tp4_gate_bytes_mb(None, n_global=8192, k_in=4096, tp=0)
+        with self.assertRaises(ValueError):
+            tp4_gate_bytes_mb(None, n_global=8190, k_in=4096, tp=4)
+        # Non-32-multiple rank=17 requires ceil(17/32)=1 scale byte per row of A_r.
+        mb_17 = tp4_gate_bytes_mb(17, n_global=128, k_in=64, tp=4, layers=1)
+        expected_bytes = 17 * (64 + 2) + 32 * (17 + 1)
+        self.assertAlmostEqual(mb_17, expected_bytes / 1e6, places=9)
+
+    def test_full_rank_small_singular_value_and_post_narrow_error(self) -> None:
+        # Astra R1 MAJOR #4 counterexample: w=eye(257, float64), w[-1,-1]=1e-13,
+        # D=L=I, rank=257 must preserve the 1e-13 mode instead of discarding it.
+        w = torch.eye(257, dtype=torch.float64)
+        w[-1, -1] = 1e-13
+        eye = torch.eye(257, dtype=torch.float64)
+        ones = torch.ones(257, dtype=torch.float64)
+        fac = asvd_factorize(w, l_chol=eye, d_diag=ones, rank=257)
+        self.assertEqual(fac.theoretical_tail_err, 0.0)
+        self.assertLess(fac.weighted_fro_err, 1e-14)
+        self.assertLess(float(torch.max(torch.abs(fac.a @ fac.b - w))), 1e-14)
+
+        # Narrowed bf16 output must report post-narrowing error, not pre-narrowing float64.
+        gen = torch.Generator().manual_seed(19)
+        w_bf16 = torch.randn((64, 64), generator=gen, dtype=torch.bfloat16)
+        fac_bf16 = asvd_factorize(w_bf16, l_chol=None, d_diag=None, rank=64)
+        direct_err = float(
+            torch.linalg.norm(
+                w_bf16.to(torch.float64)
+                - fac_bf16.a.to(torch.float64) @ fac_bf16.b.to(torch.float64),
+                ord="fro",
+            )
+        )
+        self.assertAlmostEqual(fac_bf16.weighted_fro_err, direct_err, places=12)
+        self.assertGreater(fac_bf16.weighted_fro_err, 0.0)
+
+        # Non-positive or non-finite D must be rejected before division.
+        for bad_val in (0.0, -1.0, float("nan"), float("inf")):
+            bad_d = torch.ones(64, dtype=torch.float64)
+            bad_d[3] = bad_val
+            with self.assertRaises(ValueError):
+                asvd_factorize(w_bf16, l_chol=None, d_diag=bad_d, rank=16)
+
+    def test_waterfill_rejects_invalid_and_hanging_inputs(self) -> None:
+        # Astra R1 MAJOR #7 counterexample: step=0 must raise, never hang.
+        spec = [torch.linspace(10.0, 1.0, 128)]
+        with self.assertRaises(ValueError):
+            waterfill_ranks(spec, target_avg_rank=64, min_rank=64, max_rank=128, step=0)
+        with self.assertRaises(ValueError):
+            waterfill_ranks(spec, target_avg_rank=64, min_rank=64, max_rank=128, step=-32)
+        # Initial min_rank exceeding spectrum length must be rejected.
+        short_spec = [torch.linspace(10.0, 1.0, 32)]
+        with self.assertRaises(ValueError):
+            waterfill_ranks(
+                short_spec, target_avg_rank=64, min_rank=64, max_rank=128, step=32
+            )
+        # Misaligned bounds must be rejected.
+        with self.assertRaises(ValueError):
+            waterfill_ranks(spec, target_avg_rank=64, min_rank=30, max_rank=128, step=32)
 
 
 if __name__ == "__main__":
