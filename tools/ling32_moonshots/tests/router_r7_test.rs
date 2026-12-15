@@ -61,6 +61,31 @@ fn router_competing_pairs() {
         group_route(&[-1000.0, -1100.0, -1000.0, -1050.0], &z4, 2, 1, 2).ids,
         vec![2, 3]
     );
+    // Astra R7 same-leading-member witness in both group orders.
+    let mut r7 = vec![-1200.0f32; LING_EXPERTS];
+    for id in [0, 1, 64, 65, 128, 129] {
+        r7[id] = -998.0;
+    }
+    let z512 = vec![0.0f32; LING_EXPERTS];
+    r7[192] = -1000.0;
+    r7[193] = -1030.01;
+    r7[256] = -1000.0;
+    r7[257] = -1030.0;
+    assert_eq!(
+        ling_pick(&r7, &z512).ids,
+        vec![0, 1, 64, 65, 128, 129, 256, 257]
+    );
+    r7[193] = -1030.0;
+    r7[257] = -1030.01;
+    assert_eq!(
+        ling_pick(&r7, &z512).ids,
+        vec![0, 1, 64, 65, 128, 129, 192, 193]
+    );
+    // Near-ln(2) shifted pair comparison resolves strictly.
+    assert_eq!(
+        group_route(&[-1000.0, -1000.0, -999.3068, -2000.0], &z4, 2, 1, 2).ids,
+        vec![2, 3]
+    );
     let p_gap = group_route(&[0.0, -1000.0], &[0.0, 0.0], 1, 1, 2);
     assert_eq!(p_gap.ids, vec![0, 1]);
     assert_eq!(p_gap.probs, vec![1.0, 0.0]);
@@ -73,6 +98,14 @@ fn router_unequal_ties() {
     for x in [1.0f32, 10.0, 50.0, 1000.0, 1e-20] {
         assert_eq!(top1(&[0.0, 0.0, x, -x], &z4, 2), 0);
         assert_eq!(top1(&[x, -x, 0.0, 0.0], &z4, 2), 0);
+    }
+
+    // Astra R7 cancellation witness: tanh(x/2)/2 < x/4 for x > 0.
+    for x in [2.0f32.powi(-80), f32::from_bits(4)] {
+        assert_eq!(top1(&[x, 0.0], &[-x / 4.0, 0.0], 1), 1);
+        assert_eq!(top1(&[0.0, x], &[0.0, -x / 4.0], 1), 0);
+        assert_eq!(top1(&[-x, 0.0], &[x / 4.0, 0.0], 1), 0);
+        assert_eq!(top1(&[0.0, -x], &[0.0, x / 4.0], 1), 1);
     }
 
     // Expert unequal-component ties break by ascending expert ID.

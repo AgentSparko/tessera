@@ -4,7 +4,7 @@ use crate::math::{
     ETA32_HALF, Rng, U32_UNIT, add_up, dot_err_f32_up, dot_f32, gamma_up, l2_norm_up_f32, mul_up,
     sqrt_up, sub_down,
 };
-use crate::route_score::{expert_score, log_sigmoid, pair_score};
+use crate::route_score::{RouteScore, log_sigmoid};
 
 /// Ling-3.2-Flash default MoE dimensions.
 pub const LING_EXPERTS: usize = 512;
@@ -68,7 +68,7 @@ pub fn group_route(
     let mut scores = Vec::with_capacity(n);
     let mut log_s = Vec::with_capacity(n);
     for i in 0..n {
-        scores.push(expert_score(bias[i], logits[i]));
+        scores.push(RouteScore::single(bias[i], logits[i]));
         log_s.push(log_sigmoid(f64::from(logits[i])));
     }
 
@@ -77,25 +77,25 @@ pub fn group_route(
     for g in 0..groups {
         let base = g * g_size;
         let (mut i1, mut i2) = (base, base + 1);
-        if scores[i2].cmp_key(&scores[i1]).is_gt() {
+        if scores[i2].cmp_score(&scores[i1]).is_gt() {
             std::mem::swap(&mut i1, &mut i2);
         }
         for j in 2..g_size {
             let id = base + j;
             let k = scores[id];
-            if k.cmp_key(&scores[i1]).is_gt() {
+            if k.cmp_score(&scores[i1]).is_gt() {
                 i2 = i1;
                 i1 = id;
-            } else if k.cmp_key(&scores[i2]).is_gt() {
+            } else if k.cmp_score(&scores[i2]).is_gt() {
                 i2 = id;
             }
         }
-        let g_key = pair_score(bias[i1], logits[i1], bias[i2], logits[i2]);
+        let g_key = RouteScore::pair(bias[i1], logits[i1], bias[i2], logits[i2]);
         g_scores.push((g, g_key));
     }
 
     // Select `keep_groups` by descending exact sum then ascending group ID.
-    g_scores.sort_unstable_by(|a, b| b.1.cmp_key(&a.1).then_with(|| a.0.cmp(&b.0)));
+    g_scores.sort_unstable_by(|a, b| b.1.cmp_score(&a.1).then_with(|| a.0.cmp(&b.0)));
     g_scores.truncate(keep_groups.min(groups));
 
     let mut cands = Vec::with_capacity(g_scores.len() * g_size);
@@ -106,7 +106,7 @@ pub fn group_route(
         }
     }
     // Select `top_k` by descending exact score then ascending expert ID.
-    cands.sort_unstable_by(|a, b| b.1.cmp_key(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands.sort_unstable_by(|a, b| b.1.cmp_score(&a.1).then_with(|| a.0.cmp(&b.0)));
     cands.truncate(top_k.min(cands.len()));
 
     // Log-domain norm avoids zero denominator, f32 tails may underflow.
