@@ -531,6 +531,42 @@ pub fn forward<E: ErgoExperts>(
     p.logits_taps(&w.body, Some(&w.embed), tokens, None, &[]).0
 }
 
+/// Plain and EXLR8 entries over `program_of` and `stepper_of`.
+macro_rules! expert_entries {
+    () => {
+        /// Whole-sequence forward graph with plain BF16 experts.
+        pub fn program(c: &Config) -> Graph {
+            program_of::<PlainExperts>(c)
+        }
+
+        /// Whole-sequence forward graph with EXLR8 Hadamard-rotated experts.
+        pub fn program_rotated(c: &Config) -> Graph {
+            program_of::<CodedExperts>(c)
+        }
+
+        /// Ragged autoregressive step graph with plain BF16 experts.
+        pub fn stepper(c: &Config) -> Graph {
+            stepper_of::<PlainExperts>(c, false)
+        }
+
+        /// Ragged step graph reading token embeddings from host `Role::Ple`.
+        pub fn stepper_host_embed(c: &Config) -> Graph {
+            stepper_of::<PlainExperts>(c, true)
+        }
+
+        /// Ragged autoregressive step graph with EXLR8 Hadamard-rotated experts.
+        pub fn stepper_rotated(c: &Config) -> Graph {
+            stepper_of::<CodedExperts>(c, false)
+        }
+
+        /// EXLR8 rotated step graph reading embeddings from host `Role::Ple`.
+        pub fn stepper_rotated_host_embed(c: &Config) -> Graph {
+            stepper_of::<CodedExperts>(c, true)
+        }
+    };
+}
+pub(crate) use expert_entries;
+
 fn program_of<E: ErgoExperts>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let (w, head) = with_head::<ErgoOf<E>>(&m, c.tied);
@@ -539,15 +575,33 @@ fn program_of<E: ErgoExperts>(c: &Config) -> Graph {
     m.finish([(Role::Logits, &logits)])
 }
 
-/// One forward entry: tokens and positions in, logits out.
-pub fn program(c: &Config) -> Graph {
-    program_of::<PlainExperts>(c)
+/// Step logits, then the sparse entry unless `$plain`.
+macro_rules! step_logits {
+    (
+        $m:expr, $c:expr, $mk:ident [$($full:expr),*] [$($sparse:expr),*],
+        ($body:expr, $embed:expr, $head:expr, $kept:expr),
+        [$tokens:expr, $positions:expr, $slots:expr, $ple:expr, $allowed:expr],
+        $plain:expr, $sparse_ple:expr $(,)?
+    ) => {{
+        let (logits, taps) = $mk($positions, $ple, $($full,)* $slots).logits_taps(
+            $body,
+            $embed,
+            $tokens,
+            Some($kept),
+            &$c.stack.taps,
+        );
+        let full = pick($m, &logits, $allowed, taps.as_ref());
+        if $plain {
+            return full;
+        }
+        let ([tokens, pos, slots, ids], sple) = sparse_ports_with($m, $sparse_ple);
+        let h = $mk(&pos, sple.as_ref(), $($sparse,)* &slots)
+            .trunk($body, $embed, &tokens, Some($kept), |_, _| {})
+            .rms_norm(&$body.norm, $c.eps);
+        sparse_pick($m, &h, &ids, $head, 1.0)
+    }};
 }
-
-/// One forward entry with EXLR8 Hadamard-rotated experts.
-pub fn program_rotated(c: &Config) -> Graph {
-    program_of::<CodedExperts>(c)
-}
+pub(crate) use step_logits;
 
 fn stepper_of<E: ErgoExperts>(c: &Config, host_embed: bool) -> Graph {
     assert!(!host_embed || !c.tied, "host embed requires untied head");
@@ -586,43 +640,16 @@ fn stepper_of<E: ErgoExperts>(c: &Config, host_embed: bool) -> Graph {
         ple,
         slots: Some(slots),
     };
-    let (logits, taps) = mk(&positions, ple.as_ref(), &slots).logits_taps(
-        &body,
-        embed.as_ref(),
-        &tokens,
-        Some(&kept),
-        &c.stack.taps,
-    );
-    let full = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
-    if c.stack.steps == Steps::Plain {
-        return full;
-    }
-    let ([tokens, pos, slots, ids], sple) = sparse_ports_with(&m, host_embed.then(ple_port));
-    let h = mk(&pos, sple.as_ref(), &slots)
-        .trunk(&body, embed.as_ref(), &tokens, Some(&kept), |_, _| {})
-        .rms_norm(&body.norm, c.eps);
-    sparse_pick(&m, &h, &ids, head_ref, 1.0)
+    step_logits!(
+        &m, c, mk[][],
+        (&body, embed.as_ref(), head_ref, &kept),
+        [&tokens, &positions, &slots, ple.as_ref(), allowed.as_ref()],
+        c.stack.steps == Steps::Plain,
+        host_embed.then(ple_port),
+    )
 }
 
-/// One step entry: rows in, each row's likeliest token out.
-pub fn stepper(c: &Config) -> Graph {
-    stepper_of::<PlainExperts>(c, false)
-}
-
-/// Step entry reading untied token embeddings from host `Role::Ple`.
-pub fn stepper_host_embed(c: &Config) -> Graph {
-    stepper_of::<PlainExperts>(c, true)
-}
-
-/// One step entry with EXLR8 Hadamard-rotated experts.
-pub fn stepper_rotated(c: &Config) -> Graph {
-    stepper_of::<CodedExperts>(c, false)
-}
-
-/// EXLR8 rotated step entry reading untied embeddings from host `Role::Ple`.
-pub fn stepper_rotated_host_embed(c: &Config) -> Graph {
-    stepper_of::<CodedExperts>(c, true)
-}
+expert_entries!();
 
 tessera_models_core::model_preset!(
     "ergo",

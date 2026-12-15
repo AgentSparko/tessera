@@ -1,11 +1,12 @@
 //! FLUX.3's flow transformer: blocks per token mode, then joint blocks.
 
 use crate::flux2::{AXES, LATENT, Mods, TIME, glu, normed};
+use crate::joint::read_heads;
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{declare_parts, join, part, port};
 use tessera_trace::DimName::*;
-use tessera_trace::hf::{HEADS, ROPE_THETA};
+use tessera_trace::hf::ROPE_THETA;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, Linear, Mask, Model, Norm,
     Role, Tensor, Weights,
@@ -43,19 +44,7 @@ impl Config {
         k.fixed("cond_in_channels", json!(LATENT));
         k.fixed("timestep_channels", json!(TIME));
         k.fixed("flow_map", json!(true));
-        let heads = k.read(&At::top(), HEADS);
-        let head_dim: u64 = k.need(&["attention_head_dim"]);
-        let hidden = heads * head_dim;
-        let ratio: f32 = k.need(&["mlp_ratio"]);
-        let axes: Vec<u64> = k.need(&["axes_dims_rope"]);
-        let axes = match <[u64; AXES]>::try_from(axes) {
-            Ok(a) if a.iter().sum::<u64>() == head_dim => a,
-            _ => {
-                let why = format!("the graph takes {AXES} axes that fill attention_head_dim");
-                k.misfit("axes_dims_rope", why);
-                [0; AXES]
-            }
-        };
+        let (heads, hidden, ratio, axes) = read_heads::<f32, AXES>(k);
         Self {
             hidden,
             heads,

@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod nemotron_h_test;
 
-use crate::ergo::{CodedExperts, ErgoExperts, PlainExperts};
+use crate::ergo::{CodedExperts, ErgoExperts, PlainExperts, expert_entries, step_logits};
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{
@@ -635,7 +635,7 @@ impl Pass<'_> {
         x
     }
 
-    fn head_out<E: ErgoExperts>(
+    fn logits_taps<E: ErgoExperts>(
         &self,
         body: &Body<E>,
         embed: Option<&Embed>,
@@ -674,18 +674,8 @@ fn program_of<E: ErgoExperts>(c: &Config) -> Graph {
         visual: None,
         slots: None,
     };
-    let logits = p.head_out(&body, embed.as_ref(), &tokens, None, &[]).0;
+    let logits = p.logits_taps(&body, embed.as_ref(), &tokens, None, &[]).0;
     m.finish([(Role::Logits, &logits)])
-}
-
-/// Whole-sequence forward graph with plain BF16 experts.
-pub fn program(c: &Config) -> Graph {
-    program_of::<PlainExperts>(c)
-}
-
-/// Whole-sequence forward graph with EXLR8 Hadamard-rotated experts.
-pub fn program_rotated(c: &Config) -> Graph {
-    program_of::<CodedExperts>(c)
 }
 
 fn stepper_of<E: ErgoExperts>(c: &Config, host_embed: bool) -> Graph {
@@ -713,43 +703,18 @@ fn stepper_of<E: ErgoExperts>(c: &Config, host_embed: bool) -> Graph {
         visual: vis,
         slots: Some(slots),
     };
-    let (logits, taps) = mk(
-        &positions,
-        ple.as_ref(),
-        vis.as_ref().map(|(_, e, k)| (e, k)),
-        &slots,
+    step_logits!(
+        &m,
+        c,
+        mk[vis.as_ref().map(|(_, e, k)| (e, k))][None],
+        (&body, embed.as_ref(), head_ref, &kept),
+        [&tokens, &positions, &slots, ple.as_ref(), allowed.as_ref()],
+        c.stack.steps == Steps::Plain || c.multimodal,
+        host_embed.then(ple_port),
     )
-    .head_out(&body, embed.as_ref(), &tokens, Some(&kept), &c.stack.taps);
-    let full = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
-    if c.stack.steps == Steps::Plain || c.multimodal {
-        return full;
-    }
-    let ([tokens, pos, slots, ids], sple) = sparse_ports_with(&m, host_embed.then(ple_port));
-    let h = mk(&pos, sple.as_ref(), None, &slots)
-        .trunk(&body, embed.as_ref(), &tokens, Some(&kept), |_, _| {})
-        .rms_norm(&body.norm, c.eps);
-    sparse_pick(&m, &h, &ids, head_ref, 1.0)
 }
 
-/// Ragged autoregressive step graph with plain BF16 experts.
-pub fn stepper(c: &Config) -> Graph {
-    stepper_of::<PlainExperts>(c, false)
-}
-
-/// Ragged step graph reading token embeddings from host `Role::Ple`.
-pub fn stepper_host_embed(c: &Config) -> Graph {
-    stepper_of::<PlainExperts>(c, true)
-}
-
-/// Ragged autoregressive step graph with EXLR8 Hadamard-rotated experts.
-pub fn stepper_rotated(c: &Config) -> Graph {
-    stepper_of::<CodedExperts>(c, false)
-}
-
-/// EXLR8 rotated step graph reading embeddings from host `Role::Ple`.
-pub fn stepper_rotated_host_embed(c: &Config) -> Graph {
-    stepper_of::<CodedExperts>(c, true)
-}
+expert_entries!();
 
 tessera_models_core::model_preset!(
     "nemotron_h",

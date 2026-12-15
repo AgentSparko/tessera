@@ -1,13 +1,14 @@
 //! FLUX.2's flow transformer: double-stream blocks, then single-stream.
 
+use crate::joint::{Joint, joint_entry};
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{join, port, spread};
+use tessera_models_core::shared::{join, spread};
 use tessera_trace::DimName::*;
-use tessera_trace::hf::{HEADS, ROPE_THETA};
+use tessera_trace::hf::ROPE_THETA;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, Norm, Pairs,
-    PathSeg, Role, Tensor, Weights,
+    Act, Composite, Dim, DimExpr, Graph, Linear, Mask, Model, Norm, Pairs, PathSeg, Role, Tensor,
+    Weights,
 };
 
 /// Channels per latent token.
@@ -17,24 +18,15 @@ pub const TIME: u64 = 256;
 /// RoPE axes: time, height, width, layer.
 pub const AXES: usize = 4;
 
-pub struct Config {
-    pub hidden: u64,
-    pub heads: u64,
-    pub ffn: u64,
-    /// Width of the text encoder's rows.
-    pub text_dim: u64,
-    /// Text rows, first and fixed: image rows start after them.
-    pub text: u64,
+/// FLUX.2's own sizes.
+pub struct Stacks {
     pub double: u64,
     pub single: u64,
     pub theta: f32,
-    /// Channels each RoPE axis turns, in order.
-    pub axes: [u64; AXES],
-    pub eps: f32,
-    pub max_seqs: u64,
-    /// The most image rows in one launch.
-    pub max_rows: u64,
 }
+
+/// The text rows are fixed: image rows start after them.
+pub type Config = Joint<Stacks, AXES>;
 
 impl Config {
     /// The transformer `k` describes, `text` rows and up to `max_rows`.
@@ -43,33 +35,14 @@ impl Config {
         k.fixed("patch_size", json!(1));
         k.fixed("guidance_embeds", json!(false));
         k.fixed("timestep_guidance_channels", json!(TIME));
-        let heads = k.read(&At::top(), HEADS);
-        let head_dim: u64 = k.need(&["attention_head_dim"]);
-        let hidden = heads * head_dim;
-        let ratio: f32 = k.need(&["mlp_ratio"]);
-        let axes: Vec<u64> = k.need(&["axes_dims_rope"]);
-        let axes = match <[u64; AXES]>::try_from(axes) {
-            Ok(a) if a.iter().sum::<u64>() == head_dim => a,
-            _ => {
-                let why = format!("the graph takes {AXES} axes that fill attention_head_dim");
-                k.misfit("axes_dims_rope", why);
-                [0; AXES]
-            }
-        };
-        Self {
-            hidden,
-            heads,
-            ffn: (hidden as f32 * ratio) as u64,
-            text_dim: k.need(&["joint_attention_dim"]),
-            text,
+        let ffn = |hidden: u64, ratio: f32| (hidden as f32 * ratio) as u64;
+        let model = |k: &mut Keys| Stacks {
             double: k.need(&["num_layers"]),
             single: k.need(&["num_single_layers"]),
             theta: k.read(&At::top(), ROPE_THETA),
-            axes,
-            eps: k.need(&["eps"]),
-            max_seqs,
-            max_rows,
-        }
+        };
+        let bounds = [max_seqs, text, max_rows];
+        Self::read_with(k, bounds, "joint_attention_dim", ffn, model)
     }
 
     pub fn dims(&self) -> Vec<Dim> {
@@ -172,7 +145,11 @@ pub fn declare(m: &Model, c: &Config) -> (Flux2, Vec<Double>, Vec<Single>) {
         (0..n).map(one).collect()
     }
     let w: Flux2 = tessera_trace::declare(m);
-    (w, each(m, "double", c.double), each(m, "single", c.single))
+    (
+        w,
+        each(m, "double", c.model.double),
+        each(m, "single", c.model.single),
+    )
 }
 
 /// The graph's inputs, one row per canvas.
@@ -188,30 +165,12 @@ pub struct Inputs {
 }
 
 fn inputs(m: &Model) -> Inputs {
-    let joint = || vec![Seqs.into(), Context + Rows];
-    let ports = [
-        port(
-            Role::Tokens,
-            vec![Seqs.into(), Rows.into(), LATENT.into()],
-            DType::F32,
-        ),
-        port(
-            Role::Keys,
-            vec![Seqs.into(), Context.into(), Embedding.into()],
-            DType::F32,
-        ),
-        port(Role::Keys, vec![Seqs.into(), TIME.into()], DType::F32),
-        port(Role::Positions, joint(), DType::U32),
-        port(Role::Positions, joint(), DType::U32),
-        port(Role::Positions, joint(), DType::U32),
-        port(Role::Positions, joint(), DType::U32),
-    ];
-    let [image, text, time, t, h, w, l] = m.entry(EntryKind::Forward, ports);
+    let ([image, text], [time], ids) = joint_entry(m, LATENT, TIME);
     Inputs {
         image,
         text,
         time,
-        ids: [t, h, w, l],
+        ids,
     }
 }
 
@@ -258,7 +217,7 @@ fn attend(m: &Model, c: &Config, [q, k, v]: [&Tensor; 3], ids: &[Tensor; AXES]) 
         let axis = |a: usize| {
             let at: u64 = c.axes[..a].iter().sum();
             x.slice(3, at, c.axes[a])
-                .rope(&ids[a], c.theta, Pairs::Adjacent)
+                .rope(&ids[a], c.model.theta, Pairs::Adjacent)
         };
         (1..AXES).fold(axis(0), |all, a| all.concat(&axis(a)))
     };

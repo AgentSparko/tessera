@@ -1,7 +1,8 @@
 //! Depthwise 2D convolution site matching over gathered neighbours.
 
-use tessera_graph::{Act, DimExpr, Op, Select, Stage, View};
+use tessera_graph::{Act, Op, Stage};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Launch, Load, Shape, Step, T, Term, Tree};
 
 /// Gathered-neighbour depthwise conv with optional bias, SiLU, and residual.
@@ -46,45 +47,17 @@ impl DwConv {
     }
 }
 
-fn peel_view(tree: &Tree, t: T, want: &View) -> Option<T> {
-    let n = tree.node(t);
-    (n.term == Term::Op(Op::View(want.clone()))).then(|| n.args[0])
-}
-
 /// Peels `permute([2, 0, 1, 3])(gather(permute([1, 0, 2])(src), ids))`.
 fn peel_gather(tree: &Tree, at: T) -> Option<(T, T, [usize; 5])> {
-    let g_t = peel_view(tree, at, &View::Permute(vec![2, 0, 1, 3]))?;
-    if tree.root(g_t) {
-        return None;
-    }
-    let g = tree.node(g_t);
-    if g.term != Term::Op(Op::Select(Select::Gather)) || tree.root(g.args[0]) {
-        return None;
-    }
-    let src = peel_view(tree, g.args[0], &View::Permute(vec![1, 0, 2]))?;
-    let mut ids = g.args[1];
-    let [batch, in_pixels, channels] = tree.node(src).shape[..] else {
-        return None;
-    };
-    let [pixels, taps] = tree.node(ids).shape[..] else {
-        return None;
-    };
-    if !tree.root(ids)
-        && matches!(
-            &tree.node(ids).term,
-            Term::Op(Op::View(View::Slice { axis: 0, start, .. })) if *start == DimExpr::Const(0)
-        )
-        && let base = tree.node(ids).args[0]
-        && let [cap, bt] = tree.node(base).shape[..]
-        && bt == taps
-        && cap >= pixels
-    {
-        ids = base;
-    }
-    let dims = [batch, in_pixels, pixels, channels, taps];
-    let form = tree.node(src).form;
-    let ok = dims.iter().all(|&v| v > 0) && form.dtype().is_float() && form.block() == 1;
-    ok.then_some((src, ids, dims))
+    let n = Near::peel(tree, at, true)?;
+    let dims = [
+        tree.node(n.src).shape[0],
+        n.in_pixels,
+        n.pixels,
+        n.cin,
+        n.taps,
+    ];
+    dims.iter().all(|&v| v > 0).then_some((n.src, n.ids, dims))
 }
 
 fn peel_core(tree: &Tree, at: T) -> Option<(T, T, T, [usize; 5])> {

@@ -1,7 +1,8 @@
 //! Standalone Nemotron-3-Diarization Sortformer encoder and classifier graph.
 
 use crate::nemotron_transcribe::{
-    AsrConfig, CacheConfig, DiarConfig, DiarModel, FRAMES, diar_head, rotary_dims, rotate,
+    AsrConfig, BlockTail, CacheConfig, DiarConfig, DiarModel, FRAMES, diar_head, rotary_dims,
+    rotate,
 };
 use std::collections::BTreeMap;
 use tessera_models_core::keys::{At, Keys};
@@ -190,18 +191,8 @@ struct SepQkvBlock<D: Dense = Linear> {
     o_proj: D,
     #[shape(Hidden)]
     o_bias: Vector,
-    #[shape(Hidden)]
-    norm2: Norm,
-    #[shape(Hidden)]
-    norm2_bias: Vector,
-    #[shape(Hidden, Ffn)]
-    fc1: D,
-    #[shape(Ffn)]
-    fc1_bias: Vector,
-    #[shape(Ffn, Hidden)]
-    fc2: D,
-    #[shape(Hidden)]
-    fc2_bias: Vector,
+    #[flatten]
+    tail: BlockTail<D>,
 }
 
 /// Forward graph for standalone `Nemotron3DiarizationForAudioFrameClassification`.
@@ -237,12 +228,9 @@ pub fn program<D: Dense>(c: &StandaloneConfig) -> Graph {
                 v,
             ]
         };
-        let lns = [(&b.norm1, &b.norm1_bias), (&b.norm2, &b.norm2_bias)];
-        let ws = [
-            (&b.o_proj, &b.o_bias),
-            (&b.fc1, &b.fc1_bias),
-            (&b.fc2, &b.fc2_bias),
-        ];
+        let (lns, ws) = b
+            .tail
+            .parts((&b.norm1, &b.norm1_bias), (&b.o_proj, &b.o_bias));
         x = packed_block((&m, &bounds, &flat, scale, enc.eps), &x, qkv, lns, ws);
     }
     let logits = diar_head(

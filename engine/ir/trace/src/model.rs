@@ -127,7 +127,7 @@ impl Model {
         keys: Option<&Tensor>,
         [sinks, rel_bias]: [Option<&Tensor>; 2],
     ) -> Tensor {
-        self.attend_all(mask, scale, qkv, None, [keys, sinks, rel_bias])
+        self.attend_all(mask, scale, qkv, None, [keys, sinks, rel_bias, None, None])
     }
 
     fn attend_with(
@@ -138,7 +138,7 @@ impl Model {
         keys: Option<&Tensor>,
         sinks: Option<&Tensor>,
     ) -> Tensor {
-        self.attend_all(mask, scale, qkv, None, [keys, sinks, None])
+        self.attend_all(mask, scale, qkv, None, [keys, sinks, None, None, None])
     }
 
     fn attend_all(
@@ -147,7 +147,7 @@ impl Model {
         scale: f32,
         qkv: [&Tensor; 3],
         by: Option<[&Tensor; 2]>,
-        [keys, sinks, rel_bias]: [Option<&Tensor>; 3],
+        [keys, sinks, rel_bias, tree_meta, slot_bias]: [Option<&Tensor>; 5],
     ) -> Tensor {
         let op = Op::Attend(Attend {
             mask,
@@ -156,8 +156,8 @@ impl Model {
             ragged: by.is_some(),
             sinks: sinks.is_some(),
             rel_bias: rel_bias.is_some(),
-            tree: false,
-            slot_bias: false,
+            tree: tree_meta.is_some(),
+            slot_bias: slot_bias.is_some(),
         });
         let args: Vec<&Tensor> = qkv
             .into_iter()
@@ -165,6 +165,8 @@ impl Model {
             .chain(keys)
             .chain(sinks)
             .chain(rel_bias)
+            .chain(tree_meta)
+            .chain(slot_bias)
             .collect();
         push(&self.g, op, &args)
     }
@@ -204,7 +206,13 @@ impl Model {
         keys: Option<&Tensor>,
         [sinks, rel_bias]: [Option<&Tensor>; 2],
     ) -> Tensor {
-        self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, rel_bias])
+        self.attend_all(
+            mask,
+            scale,
+            qkv,
+            Some(by),
+            [keys, sinks, rel_bias, None, None],
+        )
     }
 
     fn attend_rows_with(
@@ -216,7 +224,7 @@ impl Model {
         keys: Option<&Tensor>,
         sinks: Option<&Tensor>,
     ) -> Tensor {
-        self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, None])
+        self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, None, None, None])
     }
 
     /// Attention with `[Seqs, Keys, KvHeads]` per-slot KV logit bias.
@@ -228,22 +236,8 @@ impl Model {
         by: Option<[&Tensor; 2]>,
         slot_bias: &Tensor,
     ) -> Tensor {
-        let op = Op::Attend(Attend {
-            mask,
-            scale,
-            picked: false,
-            ragged: by.is_some(),
-            sinks: false,
-            rel_bias: false,
-            tree: false,
-            slot_bias: true,
-        });
-        let args: Vec<&Tensor> = qkv
-            .into_iter()
-            .chain(by.into_iter().flatten())
-            .chain(Some(slot_bias))
-            .collect();
-        push(&self.g, op, &args)
+        let extra = [None, None, None, None, Some(slot_bias)];
+        self.attend_all(mask, scale, qkv, by, extra)
     }
 
     /// Ragged attention with exact `[Rows, 3]` tree ancestor masks.
@@ -256,24 +250,8 @@ impl Model {
         [keys, sinks]: [Option<&Tensor>; 2],
         tree_meta: &Tensor,
     ) -> Tensor {
-        let op = Op::Attend(Attend {
-            mask,
-            scale,
-            picked: keys.is_some(),
-            ragged: true,
-            sinks: sinks.is_some(),
-            rel_bias: false,
-            tree: true,
-            slot_bias: false,
-        });
-        let args: Vec<&Tensor> = qkv
-            .into_iter()
-            .chain(by)
-            .chain(keys)
-            .chain(sinks)
-            .chain(Some(tree_meta))
-            .collect();
-        push(&self.g, op, &args)
+        let extra = [keys, sinks, None, Some(tree_meta), None];
+        self.attend_all(mask, scale, qkv, Some(by), extra)
     }
 
     /// Compacts accepted rows in kept cache from `src` to `dst`.

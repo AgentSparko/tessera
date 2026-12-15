@@ -59,33 +59,18 @@ impl Near {
         }
         Some((pre, body, pp))
     }
-}
 
-/// `t`'s one argument, if `t` is the view `want`.
-fn view(tree: &Tree, t: T, want: &View) -> Option<T> {
-    let n = tree.node(t);
-    (n.term == Term::Op(Op::View(want.clone()))).then(|| n.args[0])
-}
-
-impl Pattern for Near {
-    /// `reshape(permute(gather(permute(src), ids)))`, the shape models trace.
-    fn find(tree: &Tree, at: T) -> Option<Self> {
-        let Term::Op(Op::View(View::Reshape(_))) = &tree.node(at).term else {
-            return None;
-        };
-        let near = view(
-            tree,
-            tree.node(at).args[0],
-            &View::Permute(vec![2, 0, 1, 3]),
-        )?;
+    /// Peels `permute(gather(permute(src), ids))`. `inner` rejects root nodes.
+    pub fn peel(tree: &Tree, at: T, inner: bool) -> Option<Self> {
+        let near = view(tree, at, &View::Permute(vec![2, 0, 1, 3]))?;
         let g = tree.node(near);
-        if g.term != Term::Op(Op::Select(Select::Gather)) {
+        if g.term != Term::Op(Op::Select(Select::Gather))
+            || (inner && (tree.root(near) || tree.root(g.args[0])))
+        {
             return None;
         }
-        let (src, mut ids) = (
-            view(tree, g.args[0], &View::Permute(vec![1, 0, 2]))?,
-            g.args[1],
-        );
+        let src = view(tree, g.args[0], &View::Permute(vec![1, 0, 2]))?;
+        let mut ids = g.args[1];
         let [_, in_pixels, cin] = tree.node(src).shape[..] else {
             return None;
         };
@@ -115,5 +100,19 @@ impl Pattern for Near {
             cin,
             taps,
         })
+    }
+}
+
+/// `t`'s one argument, if `t` is the view `want`.
+fn view(tree: &Tree, t: T, want: &View) -> Option<T> {
+    let n = tree.node(t);
+    (n.term == Term::Op(Op::View(want.clone()))).then(|| n.args[0])
+}
+
+impl Pattern for Near {
+    /// `reshape(permute(gather(permute(src), ids)))`, the shape models trace.
+    fn find(tree: &Tree, at: T) -> Option<Self> {
+        let reshape = matches!(&tree.node(at).term, Term::Op(Op::View(View::Reshape(_))));
+        reshape.then(|| Self::peel(tree, tree.node(at).args[0], false))?
     }
 }

@@ -6,7 +6,9 @@ pub mod dsp;
 
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{Dense, Ln, NOPE, ROPE, affine, layer_norm, packed_block, port};
+use tessera_models_core::shared::{
+    Affine, Dense, Ln, NOPE, ROPE, affine, layer_norm, packed_block, port,
+};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
@@ -489,18 +491,9 @@ pub fn subpixel_inputs(frames: usize) -> (Vec<u32>, Vec<f32>) {
     (ids, mask)
 }
 
+/// Second norm and MLP that close each encoder block.
 #[derive(Weights)]
-struct PlainBlock<D: Dense = Linear> {
-    #[shape(Hidden)]
-    norm1: Norm,
-    #[shape(Hidden)]
-    norm1_bias: Vector,
-    #[shape(Hidden, QKV_DIM)]
-    qkv: D,
-    #[shape(Hidden, Hidden)]
-    out_proj: D,
-    #[shape(Hidden)]
-    out_bias: Vector,
+pub(crate) struct BlockTail<D: Dense = Linear> {
     #[shape(Hidden)]
     norm2: Norm,
     #[shape(Hidden)]
@@ -513,6 +506,39 @@ struct PlainBlock<D: Dense = Linear> {
     fc2: D,
     #[shape(Hidden)]
     fc2_bias: Vector,
+}
+
+impl<D: Dense> BlockTail<D> {
+    /// Norms and affines for `packed_block`.
+    pub(crate) fn parts<'a>(
+        &'a self,
+        norm1: Ln<'a>,
+        out: Affine<'a, D>,
+    ) -> ([Ln<'a>; 2], [Affine<'a, D>; 3]) {
+        let lns = [norm1, (&self.norm2, &self.norm2_bias)];
+        let ws = [
+            out,
+            (&self.fc1, &self.fc1_bias),
+            (&self.fc2, &self.fc2_bias),
+        ];
+        (lns, ws)
+    }
+}
+
+#[derive(Weights)]
+struct PlainBlock<D: Dense = Linear> {
+    #[shape(Hidden)]
+    norm1: Norm,
+    #[shape(Hidden)]
+    norm1_bias: Vector,
+    #[shape(Hidden, QKV_DIM)]
+    qkv: D,
+    #[shape(Hidden, Hidden)]
+    out_proj: D,
+    #[shape(Hidden)]
+    out_bias: Vector,
+    #[flatten]
+    tail: BlockTail<D>,
 }
 
 #[derive(Weights)]
@@ -572,12 +598,9 @@ fn run_block<D: Dense>(
             v,
         ]
     };
-    let lns = [(&b.norm1, &b.norm1_bias), (&b.norm2, &b.norm2_bias)];
-    let ws = [
-        (&b.out_proj, &b.out_bias),
-        (&b.fc1, &b.fc1_bias),
-        (&b.fc2, &b.fc2_bias),
-    ];
+    let (lns, ws) = b
+        .tail
+        .parts((&b.norm1, &b.norm1_bias), (&b.out_proj, &b.out_bias));
     packed_block(
         (ctx.m, ctx.bounds, &flat, ctx.scale, ctx.eps),
         x,

@@ -3,11 +3,11 @@
 pub mod host;
 pub mod vae;
 
+use crate::joint::{Joint, joint_entry};
 use serde_json::json;
-use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::keys::Keys;
 use tessera_models_core::shared::{join, port, spread};
 use tessera_trace::DimName::*;
-use tessera_trace::hf::HEADS;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, Norm, Pairs, Role,
     Tensor, Vector, Weights,
@@ -22,22 +22,12 @@ pub const AXES: usize = 3;
 /// The base of every RoPE axis.
 const THETA: f32 = 10_000.0;
 
-pub struct Config {
-    pub hidden: u64,
-    pub heads: u64,
-    pub ffn: u64,
-    /// Width of the text encoder's rows.
-    pub text_dim: u64,
-    /// The most text rows in a launch. Image rows follow.
-    pub text: u64,
+/// Qwen-Image's own sizes.
+pub struct Depth {
     pub layers: u64,
-    /// Channels each RoPE axis turns, in order.
-    pub axes: [u64; AXES],
-    pub eps: f32,
-    pub max_seqs: u64,
-    /// The most image rows in one launch.
-    pub max_rows: u64,
 }
+
+pub type Config = Joint<Depth, AXES>;
 
 impl Config {
     /// The transformer `k` describes, with the launch bounds.
@@ -46,31 +36,12 @@ impl Config {
         k.fixed("out_channels", json!(LATENT));
         k.fixed("patch_size", json!(1));
         k.fixed("causal_condition", json!(true));
-        let heads = k.read(&At::top(), HEADS);
-        let head_dim: u64 = k.need(&["attention_head_dim"]);
-        let hidden = heads * head_dim;
-        let ratio: u64 = k.need(&["mlp_ratio"]);
-        let axes: Vec<u64> = k.need(&["axes_dims_rope"]);
-        let axes = match <[u64; AXES]>::try_from(axes) {
-            Ok(a) if a.iter().sum::<u64>() == head_dim => a,
-            _ => {
-                let why = format!("the graph takes {AXES} axes that fill attention_head_dim");
-                k.misfit("axes_dims_rope", why);
-                [0; AXES]
-            }
-        };
-        Self {
-            hidden,
-            heads,
-            ffn: hidden * ratio,
-            text_dim: k.need(&["context_in_dim"]),
-            text,
+        let ffn = |hidden: u64, ratio: u64| hidden * ratio;
+        let model = |k: &mut Keys| Depth {
             layers: k.need(&["num_layers"]),
-            axes,
-            eps: k.need(&["eps"]),
-            max_seqs,
-            max_rows,
-        }
+        };
+        let bounds = [max_seqs, text, max_rows];
+        Self::read_with(k, bounds, "context_in_dim", ffn, model)
     }
 
     pub fn dims(&self) -> Vec<Dim> {
@@ -78,7 +49,7 @@ impl Config {
             Dim::bounded(Seqs, self.max_seqs),
             Dim::bounded(Rows, self.max_rows),
             Dim::bounded(Context, self.text),
-            Dim::fixed(Layers, self.layers),
+            Dim::fixed(Layers, self.model.layers),
             Dim::fixed(Hidden, self.hidden),
             Dim::fixed(Heads, self.heads),
             Dim::fixed(HeadDim, self.hidden / self.heads),
@@ -153,31 +124,13 @@ pub struct Inputs {
 }
 
 fn inputs(m: &Model) -> Inputs {
-    let joint = || vec![Seqs.into(), Context + Rows];
-    let ports = [
-        port(
-            Role::Tokens,
-            vec![Seqs.into(), Rows.into(), LATENT.into()],
-            DType::F32,
-        ),
-        port(
-            Role::Keys,
-            vec![Seqs.into(), Context.into(), Embedding.into()],
-            DType::F32,
-        ),
-        port(Role::Keys, vec![Seqs.into(), TIME.into()], DType::F32),
-        port(Role::Keys, vec![Seqs.into(), TIME.into()], DType::F32),
-        port(Role::Positions, joint(), DType::U32),
-        port(Role::Positions, joint(), DType::U32),
-        port(Role::Positions, joint(), DType::U32),
-    ];
-    let [image, text, time, zero, f, h, w] = m.entry(EntryKind::Forward, ports);
+    let ([image, text], [time, zero], ids) = joint_entry(m, LATENT, TIME);
     Inputs {
         image,
         text,
         time,
         zero,
-        ids: [f, h, w],
+        ids,
     }
 }
 

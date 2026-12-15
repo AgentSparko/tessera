@@ -282,7 +282,27 @@ pub(crate) struct StateSnaps<D: Device> {
     pub(crate) stage: Option<DeviceBuffer<D>>,
 }
 
+/// A snapshot with the expected size.
+enum SnapHeld<'a, D: Device> {
+    Device(&'a DeviceBuffer<D>),
+    Host(&'a HostSnap<D>),
+}
+
 impl<D: Device> StateSnaps<D> {
+    /// Snapshot `snap` of slot `src`, if it holds `total` bytes.
+    fn held(&self, src: u32, snap: u32, total: usize) -> Option<SnapHeld<'_, D>> {
+        let s_idx = snap as usize;
+        if s_idx < tessera_run::run::STATE_SNAPS {
+            let buf = self
+                .device
+                .get(src as usize)
+                .and_then(|v| v[s_idx].as_ref());
+            return buf.filter(|b| b.size() == total).map(SnapHeld::Device);
+        }
+        let entry = self.host.get(&(src, snap));
+        entry.filter(|b| b.len() == total).map(SnapHeld::Host)
+    }
+
     pub(crate) fn has_device_bufs(&self) -> bool {
         self.stage.is_some()
             || self.device.iter().flatten().any(Option::is_some)
@@ -488,31 +508,22 @@ pub(crate) fn restore_dev_state<D: Device>(
     if total == 0 {
         return Ok(true);
     }
-    let s_idx = snap as usize;
-    if s_idx < tessera_run::run::STATE_SNAPS {
-        let Some(buf) = snaps
-            .device
-            .get(src as usize)
-            .and_then(|v| v[s_idx].as_ref())
-            .filter(|b| b.size() == total)
-        else {
-            return Ok(false);
-        };
-        copy_dev_snap(ctx, &slices, buf.device_ptr(), false, buf_of)?;
-        return Ok(true);
-    }
-    let Some(entry) = snaps.host.get(&(src, snap)).filter(|b| b.len() == total) else {
+    let Some(held) = snaps.held(src, snap, total) else {
         return Ok(false);
     };
-    match entry {
-        HostSnap::Unified(buf) => copy_dev_snap(ctx, &slices, buf.device_ptr(), false, buf_of)?,
-        HostSnap::Bytes(buf) => match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-            Some(stage) => {
-                stage.write_bytes(buf)?;
-                copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
+    match held {
+        SnapHeld::Device(buf) | SnapHeld::Host(HostSnap::Unified(buf)) => {
+            copy_dev_snap(ctx, &slices, buf.device_ptr(), false, buf_of)?
+        }
+        SnapHeld::Host(HostSnap::Bytes(buf)) => {
+            match snaps.stage.as_ref().filter(|b| b.size() >= total) {
+                Some(stage) => {
+                    stage.write_bytes(buf)?;
+                    copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
+                }
+                None => load_host_snap(ctx, &slices, buf, buf_of)?,
             }
-            None => load_host_snap(ctx, &slices, buf, buf_of)?,
-        },
+        }
     }
     Ok(true)
 }
@@ -547,17 +558,5 @@ pub(crate) fn has_dev_snap<D: Device>(
     if snap == u32::MAX || total == 0 {
         return snap != u32::MAX;
     }
-    let s_idx = snap as usize;
-    if s_idx < tessera_run::run::STATE_SNAPS {
-        snaps
-            .device
-            .get(src as usize)
-            .and_then(|v| v[s_idx].as_ref())
-            .is_some_and(|b| b.size() == total)
-    } else {
-        snaps
-            .host
-            .get(&(src, snap))
-            .is_some_and(|b| b.len() == total)
-    }
+    snaps.held(src, snap, total).is_some()
 }
