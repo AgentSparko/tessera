@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tessera_bundle::{OverlayConfig, Overrides};
 use tessera_engine::hf::LAYERS;
@@ -558,47 +558,101 @@ impl Drop for SessionGuard {
 
 /// Loads the models, then answers requests until SIGTERM or SIGINT.
 pub fn run(mut options: Options) -> Result<(), String> {
-    let (host, port) = (options.host.clone(), options.port);
-    let port_file = options.port_file.take();
-    let limits = tessera_http::Limits {
-        gate: Arc::new(tessera_http::Capped::new(options.max_connections)),
-        cors: options.cors_origin.clone(),
-        ..Default::default()
+    let mut probe = Options {
+        host: options.host.clone(),
+        port: options.port,
+        port_file: options.port_file.take(),
+        max_connections: options.max_connections,
+        cors_origin: options.cors_origin.clone(),
+        api_key: options.api_key.take(),
+        ranks: std::mem::take(&mut options.ranks),
+        progress: options.progress.clone(),
+        ..Options::default()
     };
+    probe.also = options
+        .also
+        .iter_mut()
+        .map(|o| Options {
+            ranks: std::mem::take(&mut o.ranks),
+            ..Options::default()
+        })
+        .collect();
+    run_preparing_inner(probe, move |ranks, also_ranks, _| {
+        options.ranks = ranks;
+        for (o, r) in options.also.iter_mut().zip(also_ranks) {
+            o.ranks = r;
+        }
+        Ok(options)
+    })
+}
+
+/// Binds `/health` before running `prepare` to report fetch progress.
+pub fn run_preparing<F>(probe: Options, prepare: F) -> Result<(), String>
+where
+    F: FnOnce(Option<Arc<Open>>) -> Result<Options, String> + Send + 'static,
+{
+    run_preparing_inner(probe, move |_, _, open| prepare(open))
+}
+
+fn run_preparing_inner<F>(mut probe: Options, prepare: F) -> Result<(), String>
+where
+    F: FnOnce(
+            crate::ranks::Ranks,
+            Vec<crate::ranks::Ranks>,
+            Option<Arc<Open>>,
+        ) -> Result<Options, String>
+        + Send
+        + 'static,
+{
     let mentat_env = tessera_frontend_settings::mentat();
-    options.ranks.apply_mentat(&mentat_env)?;
-    for more in &mut options.also {
+    probe.ranks.apply_mentat(&mentat_env)?;
+    for more in &mut probe.also {
         more.ranks.validate_mentat()?;
     }
-    let alone = options.ranks.alone() && options.also.iter().all(|o| o.ranks.alone());
-    if !options.also.is_empty() && !alone {
+    let alone = probe.ranks.alone() && probe.also.iter().all(|o| o.ranks.alone());
+    if !probe.also.is_empty() && !alone {
         return Err("--also cannot combine with ranks".into());
     }
-    let settings = tessera_frontend_settings::read();
-    let served = options.served();
-    let session = SessionGuard(options.ranks.start_mentat(
-        &served,
-        &settings,
-        &options.progress,
-    )?);
-    if options.ranks.follows() {
+    let probe_follows = probe.ranks.follows();
+    let probe_ranks = std::mem::take(&mut probe.ranks);
+    let probe_also_ranks: Vec<crate::ranks::Ranks> = probe
+        .also
+        .iter_mut()
+        .map(|o| std::mem::take(&mut o.ranks))
+        .collect();
+    if probe_follows {
+        let mut options = prepare(probe_ranks, probe_also_ranks, None)?;
+        options.ranks.apply_mentat(&mentat_env)?;
+        let settings = tessera_frontend_settings::read();
+        let served = options.served();
+        let session = SessionGuard(options.ranks.start_mentat(
+            &served,
+            &settings,
+            &options.progress,
+        )?);
         let turns = Turns::new(options.seating());
         let followed = load(options, Slot::default(), &turns);
         drop(session);
         return followed.and(tessera_engine::close_gpu(&settings));
     }
+
+    let (host, port) = (probe.host.clone(), probe.port);
+    let port_file = probe.port_file.take();
+    let limits = tessera_http::Limits {
+        gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
+        cors: probe.cors_origin.clone(),
+        ..Default::default()
+    };
+    let key = probe.api_key.take();
+    let progress = probe.progress.clone();
+    let max_connections = probe.max_connections;
+    let drain = limits.drain.clone();
+
     tessera_http::Drain::catch_stop();
     let open = Arc::new(Open::default());
-    options.progress = options.progress.also(open.clone());
-    for more in &mut options.also {
-        more.progress = more.progress.also(open.clone());
-    }
-    let key = options.api_key.take();
-    let progress = options.progress.clone();
-    let max_connections = options.max_connections;
-    let drain = limits.drain.clone();
-    let (models, failed) = spawn_all(options, SamplingSource::Auto)?;
-    let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
+    let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
+    let prep_fault: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
+
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     tessera_tasks::api::watch::bound(bound, max_connections);
@@ -606,19 +660,121 @@ pub fn run(mut options: Options) -> Result<(), String> {
         write_port(path, bound.port()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     note!(progress, "listening on {bound}");
-    let serving = std::thread::Builder::new()
-        .name("serve-http".into())
-        .spawn(move || {
-            tessera_http::run(listener, limits, move |request| {
-                if let Some(expected) = key.as_deref()
-                    && let Some(denied) = check_auth(expected, request)
-                {
-                    return denied;
-                }
-                models.route(Some(&open), request)
+    let serving = {
+        let open = open.clone();
+        let ready_models = ready_models.clone();
+        let prep_fault = prep_fault.clone();
+        std::thread::Builder::new()
+            .name("serve-http".into())
+            .spawn(move || {
+                tessera_http::run(listener, limits, move |request| {
+                    if let Some(expected) = key.as_deref()
+                        && let Some(denied) = check_auth(expected, request)
+                    {
+                        return denied;
+                    }
+                    match ready_models.get() {
+                        Some(models) => models.route(Some(&open), request),
+                        None => tessera_routes::loading_route(
+                            Some(&open),
+                            prep_fault.get().map(String::as_str),
+                            request,
+                        ),
+                    }
+                })
             })
-        })
-        .map_err(|e| format!("spawn serve-http: {e}"))?;
+            .map_err(|e| format!("spawn serve-http: {e}"))?
+    };
+
+    let (prep_tx, prep_rx) = channel();
+    {
+        let open = open.clone();
+        std::thread::Builder::new()
+            .name("serve-prepare".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let outcome = match catch_unwind(AssertUnwindSafe(move || {
+                    prepare(probe_ranks, probe_also_ranks, Some(open))
+                })) {
+                    Ok(res) => res,
+                    Err(p) => Err(format!(
+                        "worker serve-prepare panicked: {}",
+                        panic_message(p.as_ref())
+                    )),
+                };
+                let _ = prep_tx.send(outcome);
+            })
+            .map_err(|e| format!("spawn serve-prepare: {e}"))?;
+    }
+
+    let mut options = loop {
+        if tessera_http::Drain::stopped() {
+            drain.close();
+            return Ok(());
+        }
+        match prep_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Ok(opts)) => break opts,
+            Ok(Err(e)) => {
+                let _ = prep_fault.set(e.clone());
+                drain.close();
+                return Err(e);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if serving.is_finished() {
+                    return Err("serve-http exited during preparation".into());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                drain.close();
+                return Err("serve-prepare exited without a result".into());
+            }
+        }
+    };
+
+    options.ranks.apply_mentat(&mentat_env)?;
+    for more in &mut options.also {
+        more.ranks.validate_mentat()?;
+    }
+    let alone = options.ranks.alone() && options.also.iter().all(|o| o.ranks.alone());
+    if !options.also.is_empty() && !alone {
+        drain.close();
+        return Err("--also cannot combine with ranks".into());
+    }
+    options.progress = options.progress.also(open.clone());
+    for more in &mut options.also {
+        more.progress = more.progress.also(open.clone());
+    }
+    let settings = tessera_frontend_settings::read();
+    let served = options.served();
+    let session = match options
+        .ranks
+        .start_mentat(&served, &settings, &options.progress)
+    {
+        Ok(s) => SessionGuard(s),
+        Err(e) => {
+            let _ = prep_fault.set(e.clone());
+            drain.close();
+            return Err(e);
+        }
+    };
+    if options.ranks.follows() {
+        drain.close();
+        let turns = Turns::new(options.seating());
+        let followed = load(options, Slot::default(), &turns);
+        drop(session);
+        return followed.and(tessera_engine::close_gpu(&settings));
+    }
+    let (models, failed) = match spawn_all(options, SamplingSource::Auto) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = prep_fault.set(e.clone());
+            drain.close();
+            return Err(e);
+        }
+    };
+    let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
+    let _ = ready_models.set(models);
+
     if let Some(res) = drain.wait_stop(
         Duration::from_millis(20),
         &failed,

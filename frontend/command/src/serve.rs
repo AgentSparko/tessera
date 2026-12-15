@@ -16,15 +16,21 @@ pub(crate) struct Serve {
 }
 
 impl Run<Source> for Serve {
-    fn run(self, source: Source, _: &mut dyn Sink) -> Result<(), Error> {
-        let options = source.serve_options(&self.flags)?;
+    fn run(self, mut source: Source, _: &mut dyn Sink) -> Result<(), Error> {
+        let probe = source.serve_probe(&self.flags)?;
         // No-op when the Tern views already watch.
-        let progress = options.progress.clone();
+        let progress = probe.progress.clone();
         watch::set(Arc::new(Lines {
             runs: Mutex::default(),
             print: Box::new(move |line| progress.note(line)),
         }));
-        Ok(tessera_serve::start::run(options)?)
+        let flags = self.flags;
+        Ok(tessera_serve::start::run_preparing(probe, move |open| {
+            if let Some(open) = open {
+                source.attach_progress(open);
+            }
+            source.serve_options(&flags).map_err(|e| e.to_string())
+        })?)
     }
 }
 

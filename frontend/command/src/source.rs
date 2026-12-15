@@ -459,6 +459,35 @@ impl Source {
         Err(Stop::Failed(none))
     }
 
+    /// Attaches an additional progress sink before fetching.
+    pub(crate) fn attach_progress(&mut self, open: Arc<tessera_engine::progress::Open>) {
+        self.progress = self.progress.also(open);
+    }
+
+    /// Parses host, port, auth, and rank flags without fetching weights.
+    pub(crate) fn serve_probe(&self, flags: &[String]) -> Result<Options, Stop> {
+        let end = flags
+            .iter()
+            .position(|f| f == "--also")
+            .unwrap_or(flags.len());
+        let mut options = Options::default();
+        options.progress = self.progress.clone();
+        if let Some(r) = &self.recipe {
+            for (flag, value) in r.flags() {
+                apply(&mut options, &flag, value)?;
+            }
+        }
+        let mut given = flags[..end].iter().cloned();
+        while let Some(flag) = given.next() {
+            if options.switch(&flag) {
+                continue;
+            }
+            let value = given.next().ok_or(Stop::Usage)?;
+            apply(&mut options, &flag, Some(value))?;
+        }
+        Ok(options)
+    }
+
     /// Sizes recipes before their fetch, and live models together.
     pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
         let end = flags

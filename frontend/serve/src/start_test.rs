@@ -106,3 +106,64 @@ fn loading_flags() {
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
 }
+
+#[test]
+fn health_progress_during_prepare() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Barrier;
+
+    let dir = tessera_testkit::Scratch::new("early-health");
+    let port_file = dir.join("port");
+
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let probe = Options {
+        host: "127.0.0.1".into(),
+        port: 0,
+        port_file: Some(port_file.clone()),
+        ..Options::default()
+    };
+    let (s2, r2) = (started.clone(), release.clone());
+    let handle = std::thread::spawn(move || {
+        crate::start::run_preparing(probe, move |open| {
+            let open = open.expect("standalone run passes Open");
+            let step = Progress::new(open).step(
+                "model-loader demo: the recipe's weights",
+                Unit::Bytes,
+                Some(1000),
+            );
+            step.advance(420);
+            s2.wait();
+            r2.wait();
+            step.finish();
+            Err("stop after prepare test".into())
+        })
+    });
+
+    started.wait();
+    let port: u16 = std::fs::read_to_string(&port_file)
+        .expect("port file written before prepare finishes")
+        .trim()
+        .parse()
+        .unwrap();
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    conn.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    release.wait();
+
+    let err = handle.join().unwrap().unwrap_err();
+    assert_eq!(err, "stop after prepare test");
+
+    assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).expect("valid json");
+    let steps = body["progress"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["name"], "model-loader demo: the recipe's weights");
+    assert_eq!(steps[0]["unit"], "bytes");
+    assert_eq!(steps[0]["done"], 420);
+    assert_eq!(steps[0]["total"], 1000);
+}

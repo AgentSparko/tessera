@@ -644,6 +644,15 @@ impl Fed {
     }
 }
 
+/// Answers one request before `Models` exists.
+pub fn loading_route(open: Option<&Open>, fault: Option<&str>, request: &Request) -> Response {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", path) if HEALTH.contains(&path) => health(false, fault, open),
+        ("GET", "/v1/models") => Response::json(200, &json!({"object": "list", "data": []})),
+        _ => health(false, fault, None),
+    }
+}
+
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
