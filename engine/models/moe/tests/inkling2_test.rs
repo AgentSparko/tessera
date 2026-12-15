@@ -4,9 +4,9 @@ use serde_json::json;
 use std::collections::HashMap;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{Graph, PathSeg, Role};
-use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_lower::{Device, lower};
+use tessera_graph::{DType, Graph, Parts, PathSeg, Placement, Role, shard_mode};
+use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
+use tessera_lower::{Cluster, Device, Limits, lower};
 use tessera_models_core::keys::{Keys, Offered};
 use tessera_models_dense::dflash;
 use tessera_models_moe::inkling2::{Coded, Config, Plain, program, stepper};
@@ -793,5 +793,66 @@ fn inkling2_splice_runs() {
         let dev = Device::guess(&settings);
         lower(&pg, 0, &whole, &dev).unwrap();
         lower(&mg, 0, &ragged, &dev).unwrap();
+    }
+}
+
+#[test]
+fn tp2_shards_attention() {
+    let cfg = Config::small();
+    let (pg, sg, parts) = (
+        program::<Plain>(&cfg),
+        stepper::<Plain>(&cfg),
+        Parts::even(2),
+    );
+    let sh_pg = shard_mode(&pg, &parts, &|_, _, _, _| true, true).unwrap();
+    let sh_sg = shard_mode(&sg, &parts, &|_, _, _, _| true, true).unwrap();
+    for (label, sh) in [("program", &sh_pg), ("stepper", &sh_sg)] {
+        for w in &sh.graph.weights {
+            let dot = PathSeg::dotted(&w.path);
+            let Some((_, tail)) = dot.rsplit_once(".attn.") else {
+                continue;
+            };
+            let is_rep = w.ty.placement == Placement::Replicated;
+            assert_eq!(is_rep, tail == "rel_proj", "{label}: {dot} {:?}", sh.whole);
+        }
+    }
+    let kv_sharded = sh_sg
+        .graph
+        .kept
+        .iter()
+        .filter(|k| matches!(k.placement, Placement::Split { axis: 2, .. }))
+        .count();
+    assert!(kv_sharded >= cfg.n_virtual_layers() * 4, "kv {kv_sharded}");
+    let ws = filled(&pg);
+    let feeds = [
+        Tensor::u32(vec![1, 5], vec![1, 4, 7, 2, 9]),
+        Tensor::u32(vec![1, 5], vec![0, 1, 2, 3, 4]),
+    ];
+    let want_pg = run(&pg, &ws, 0, &feeds).unwrap();
+    let got_pg = run_ranks(&sh_pg.graph, &ws, 0, &feeds, 2).unwrap();
+    assert!(max_abs_diff(got_pg[0].floats().unwrap(), want_pg[0].floats().unwrap()) < 1e-4);
+    let ins = [
+        Tensor::u32(vec![5], vec![1, 4, 7, 2, 9]),
+        Tensor::u32(vec![5], vec![0, 1, 2, 3, 4]),
+        Tensor::u32(vec![5], vec![0; 5]),
+    ];
+    let want_sg = run_kept(&sg, &ws, &mut Store::default(), 0, &ins).unwrap();
+    let got_sg = run_ranks(&sh_sg.graph, &ws, 0, &ins, 2).unwrap();
+    assert!(max_abs_diff(got_sg[1].floats().unwrap(), want_sg[1].floats().unwrap()) < 1e-4);
+    let gpu = Platform {
+        backend: "cuda".into(),
+        name: "Test GPU".into(),
+        units: 48,
+        bandwidth: 2.73e11,
+        ..Platform::assumed(Limits::assumed())
+    };
+    let dev = Device::default()
+        .on(gpu)
+        .zoned(Cluster::two("gpu0", "gpu1"))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let wired = sh_sg.graph.wired(DType::F32);
+    for rows in [1u64, 16] {
+        lower(&wired, 0, &[(Seqs, 2), (Rows, rows), (Context, 32)], &dev).unwrap();
     }
 }

@@ -60,6 +60,25 @@ fn redirect(g: &mut Graph, from: NodeId, to: NodeId) {
     }
 }
 
+/// Queues `Attend` inputs, leaving shared `rel_proj` whole.
+pub(super) fn attend_args(g: &Graph, node: &Node, pending: &mut Vec<NodeId>) -> bool {
+    let Op::Attend(a) = &node.op else {
+        return false;
+    };
+    let Some(rel_i) = a.rel_bias_arg() else {
+        return false;
+    };
+    for (i, &arg) in node.args.iter().enumerate() {
+        let rel = g.node(arg);
+        if i == rel_i && rel.op == Op::Matmul && super::whole_weight(g, rel.args[1], 2) {
+            pending.push(rel.args[0]);
+        } else {
+            pending.push(arg);
+        }
+    }
+    true
+}
+
 /// Inserts `node` at `at` inside every region that contains `at`.
 fn insert_before(g: &mut Graph, at: NodeId, node: Node) {
     let shift = |n: &mut NodeId| {

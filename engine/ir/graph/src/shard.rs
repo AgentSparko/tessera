@@ -6,7 +6,9 @@ mod coalesce_test;
 mod ragged;
 mod summed_k;
 
-use coalesce::{canon_ids, coalesce_moe_sums as coalesce_pass, overlap_misfit, scale_fits};
+use coalesce::{
+    attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, overlap_misfit, scale_fits,
+};
 use ragged::{
     axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
     route_overlap, same_axis0, split_coupled_tx, split_ep_scales, sum_weight_tx, try_ragged,
@@ -792,6 +794,10 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             col_weights.extend(whole_weight(g, node.args[8], 1).then(|| weight_idx(node.args[8])));
             continue;
         }
+        // Keep shared relative bias projection whole while splitting heads.
+        if attend_args(g, node, &mut pending) {
+            continue;
+        }
         if node.op == Op::Select(Select::Gather) {
             // 2D gather splits axis 0 to Routed, incompatible with matmul.
             if !whole_weight(g, node.args[0], 2) {
@@ -882,13 +888,6 @@ pub(super) fn insert_sum(g: &mut Graph, at: NodeId, numerics: Option<Numerics>) 
         numerics,
     };
     insert(g, at, sum);
-}
-
-fn place(g: &mut Graph, weight: NodeId, axis: u32) {
-    let Op::Weight(w) = g.node(weight).op else {
-        unreachable!("checked by whole_weight")
-    };
-    g.weights[w as usize].ty.placement = Placement::split(axis);
 }
 
 /// Puts `node` at `new`. Later nodes move up by one.

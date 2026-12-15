@@ -2,7 +2,7 @@
 
 use super::ragged::{meets_min, try_ragged_tx};
 use super::{
-    Fit, Whole, adopt, insert, insert_sum, misfit, misfit_node, overlay_weight, place, retype_node,
+    Fit, Whole, adopt, insert, insert_sum, misfit, misfit_node, overlay_weight, retype_node,
     whole_weight,
 };
 use crate::infer::{TypeError, infer, poly};
@@ -904,6 +904,13 @@ pub(super) fn place_gather(g: &mut Graph, weight: NodeId, fit: &Fit) {
         }
     }
     place(g, weight, 0);
+}
+
+fn place(g: &mut Graph, weight: NodeId, axis: u32) {
+    let Op::Weight(w) = g.node(weight).op else {
+        unreachable!("checked by whole_weight")
+    };
+    g.weights[w as usize].ty.placement = Placement::split(axis);
 }
 
 /// Column-shards large remaining replicated matmuls with `AllGather`.
