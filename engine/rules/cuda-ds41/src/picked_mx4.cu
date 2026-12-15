@@ -13,6 +13,9 @@ constexpr u32 PMX4_SORT_THREADS = 256u;
 #ifndef PMX4_BLK
 #define PMX4_BLK 4
 #endif
+#ifndef PMX4_EVICT
+#define PMX4_EVICT 1
+#endif
 
 namespace {
 
@@ -21,7 +24,7 @@ static __device__ __forceinline__ float pmx4_e8m0(u32 eb) {
 }
 
 static __device__ __forceinline__ uint4 pmx4_ld4(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
     u32 d0, d1, d2, d3;
     asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
@@ -29,6 +32,23 @@ static __device__ __forceinline__ uint4 pmx4_ld4(const void* p) {
     return make_uint4(d0, d1, d2, d3);
 #else
     return __ldg(reinterpret_cast<const uint4*>(p));
+#endif
+}
+
+static __device__ __forceinline__ void pmx4_add2(mma::y_t* out, u64 off, float v0, float v1) {
+#if defined(Y_BF16)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u32 pk = mma::f32x2_to_bf16x2(v0, v1);
+    u16* p = reinterpret_cast<u16*>(out) + off;
+    asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(p), "r"(pk) : "memory");
+#else
+    mma::store_y(out, off, v0);
+    mma::store_y(out, off + 1ull, v1);
+#endif
+#else
+    float* p = reinterpret_cast<float*>(out) + off;
+    asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(v0) : "memory");
+    asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p + 1u), "f"(v1) : "memory");
 #endif
 }
 
@@ -203,6 +223,110 @@ static __device__ __forceinline__ void pmx4_gu_finish(
         float g = pmx4_warp_sum(acc_g[r]);
         float u = pmx4_warp_sum(acc_u[r]);
         if (lane == 0u) mma::store_y(out, u64(rids[r]) * u64(n) + u64(col), pmx4_swiglu(g, u, lim));
+    }
+}
+
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_dgrp_finish(
+    u32* sm, const mma::x_t* x, const u8* w, const void* gates, mma::y_t* out, const u32* order,
+    u32 start, u32 n, u32 k, u64 w_row, u32 count, u32 stride, u32 top_k, u32 g_bf16, u32 col,
+    u32 lane) {
+    u32 rids[NR];
+    u64 x_off[NR];
+    float acc0[NR], acc1[NR];
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        u32 p_idx = order[start + r];
+        rids[r] = p_idx;
+        x_off[r] = u64(p_idx) * u64(k);
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+    }
+    u32 k_blks = k >> 5u;
+    u64 row_bytes = u64(k_blks) * 17ull;
+    u64 w_total = u64(count) * u64(stride) * row_bytes;
+    u64 row0_off = w_row * row_bytes;
+    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
+    const u8* sm8 = reinterpret_cast<const u8*>(sm);
+    if (k_blks <= 18u) {
+        u32 rem = static_cast<u32>(row0_off & 15ull);
+        u64 base_a = row0_off - u64(rem);
+        u32 rb32 = static_cast<u32>(row_bytes);
+        u32 n_vec = (rem + (rb32 << 1u) + 15u) >> 4u;
+        if (lane < n_vec) pmx4_ld_safe(sm + (lane << 2u), w, base_a + (u64(lane) << 4u), w_total);
+        if (lane + 32u < n_vec) {
+            pmx4_ld_safe(sm + ((lane + 32u) << 2u), w, base_a + (u64(lane + 32u) << 4u), w_total);
+        }
+        __syncwarp();
+#pragma unroll
+        for (u32 step = 0u; step < 3u; step++) {
+            u32 bi = step * 8u + lb;
+            if (bi < k_blks) {
+                u32 bo0 = rem + bi * 17u, bo1 = bo0 + rb32;
+                float sc0 = pmx4_e8m0(sm8[bo0]), sc1 = pmx4_e8m0(sm8[bo1]);
+                u32 qo0 = bo0 + sub_off, qo1 = bo1 + sub_off;
+                u32 q0 = pmx4_sm_u32(sm, qo0 >> 2u, (qo0 & 3u) << 3u);
+                u32 q1 = pmx4_sm_u32(sm, qo1 >> 2u, (qo1 & 3u) << 3u);
+                float4 w0a, w0b, w1a, w1b;
+                pmx4_decode8_raw(q0, w0a, w0b);
+                pmx4_decode8_raw(q1, w1a, w1b);
+                u64 col_k = (u64(step * 8u) << 5u) + u64(lane << 3u);
+#pragma unroll
+                for (u32 r = 0u; r < NR; r++) {
+                    float4 xa, xb;
+                    pmx4_ld_x8(x + x_off[r] + col_k, xa, xb);
+                    acc0[r] = fmaf(sc0, pmx4_dot8(w0a, w0b, xa, xb), acc0[r]);
+                    acc1[r] = fmaf(sc1, pmx4_dot8(w1a, w1b, xa, xb), acc1[r]);
+                }
+            }
+        }
+        __syncwarp();
+    } else {
+        u64 row1_off = row0_off + row_bytes;
+#pragma unroll 1
+        for (u32 b0 = 0u; b0 < k_blks; b0 += 16u) {
+            u32 nb = min(16u, k_blks - b0);
+            u32 rem0, rem1;
+            pmx4_stage_blks(sm, w, row0_off + u64(b0) * 17ull, w_total, nb, lane, rem0);
+            pmx4_stage_blks(sm + 80u, w, row1_off + u64(b0) * 17ull, w_total, nb, lane, rem1);
+            __syncwarp();
+#pragma unroll
+            for (u32 step = 0u; step < 2u; step++) {
+                u32 bi = step * 8u + lb;
+                if (bi < nb) {
+                    u32 bo0 = rem0 + bi * 17u, bo1 = 320u + rem1 + bi * 17u;
+                    float sc0 = pmx4_e8m0(sm8[bo0]), sc1 = pmx4_e8m0(sm8[bo1]);
+                    u32 qo0 = bo0 + sub_off, qo1 = bo1 + sub_off;
+                    u32 q0 = pmx4_sm_u32(sm, qo0 >> 2u, (qo0 & 3u) << 3u);
+                    u32 q1 = pmx4_sm_u32(sm, qo1 >> 2u, (qo1 & 3u) << 3u);
+                    float4 w0a, w0b, w1a, w1b;
+                    pmx4_decode8_raw(q0, w0a, w0b);
+                    pmx4_decode8_raw(q1, w1a, w1b);
+                    u64 col_k = (u64(b0 + step * 8u) << 5u) + u64(lane << 3u);
+#pragma unroll
+                    for (u32 r = 0u; r < NR; r++) {
+                        float4 xa, xb;
+                        pmx4_ld_x8(x + x_off[r] + col_k, xa, xb);
+                        acc0[r] = fmaf(sc0, pmx4_dot8(w0a, w0b, xa, xb), acc0[r]);
+                        acc1[r] = fmaf(sc1, pmx4_dot8(w1a, w1b, xa, xb), acc1[r]);
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    }
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        float s0 = pmx4_warp_sum(acc0[r]);
+        float s1 = pmx4_warp_sum(acc1[r]);
+        if (lane == 0u) {
+            u32 p_idx = rids[r];
+            float gw = g_bf16
+                           ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
+                           : __ldg(static_cast<const float*>(gates) + p_idx);
+            u32 tok = p_idx / top_k;
+            pmx4_add2(out, u64(tok) * u64(n) + u64(col), s0 * gw, s1 * gw);
+        }
     }
 }
 
@@ -400,6 +524,48 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
         tot = fmaf(gw, pmx4_warp_sum(acc), tot);
     }
     if (lane == 0u) mma::store_y(out, u64(tok) * u64(n) + u64(col), tot);
+}
+#endif
+
+#if !defined(PMX4_KIND) || PMX4_KIND == 5
+// Expert-grouped BM=4 MXFP4 down_proj + weighted mix kernel.
+extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dgrp(
+    const mma::x_t* x, const u8* w, const void* gates, const u32* meta, mma::y_t* out, u32 n, u32 k,
+    u32 count, u32 stride, u32 offset, u32 top_k, u32 max_tiles, u32 g_bf16) {
+    if (top_k == 0u) {
+        u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
+#if defined(Y_BF16)
+        u64 total_v4 = (u64(k) * n) >> 3u;
+#else
+        u64 total_v4 = (u64(k) * n) >> 2u;
+#endif
+        if (idx < total_v4) reinterpret_cast<uint4*>(out)[idx] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    __shared__ __align__(16) u32 sm_w[PMX4_WARPS][164];
+    u32 tile_idx = blockIdx.y;
+    if (tile_idx >= meta[0]) return;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 col = (blockIdx.x << 3u) + (warp << 1u);
+    if (col >= n) return;
+    u32 e = meta[1u + 3u * tile_idx];
+    if (e == count) return;
+    u32 start = meta[2u + 3u * tile_idx], nr = meta[3u + 3u * tile_idx];
+    const u32* order = meta + 1u + 3u * max_tiles;
+    u64 w_row = u64(e) * u64(stride) + u64(offset) + u64(col);
+    if (nr == 1u) {
+        pmx4_dgrp_finish<1u>(sm_w[warp], x, w, gates, out, order, start, n, k, w_row, count, stride,
+                             top_k, g_bf16, col, lane);
+    } else if (nr == 2u) {
+        pmx4_dgrp_finish<2u>(sm_w[warp], x, w, gates, out, order, start, n, k, w_row, count, stride,
+                             top_k, g_bf16, col, lane);
+    } else if (nr == 3u) {
+        pmx4_dgrp_finish<3u>(sm_w[warp], x, w, gates, out, order, start, n, k, w_row, count, stride,
+                             top_k, g_bf16, col, lane);
+    } else {
+        pmx4_dgrp_finish<4u>(sm_w[warp], x, w, gates, out, order, start, n, k, w_row, count, stride,
+                             top_k, g_bf16, col, lane);
+    }
 }
 #endif
 

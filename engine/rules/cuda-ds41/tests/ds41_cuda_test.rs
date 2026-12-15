@@ -840,15 +840,18 @@ fn ds41_pmx4_parity() {
             .any(|s| s.kernel.name() == k)
     };
     assert!(has(1, "ds41_pmx4_gu") && has(1, "ds41_pmx4_dmix"));
-    assert!(has(5, "ds41_pmx4_grp") && has(5, "ds41_pmx4_dmix"));
+    assert!(has(5, "ds41_pmx4_grp") && has(5, "ds41_pmx4_dgrp"));
     assert!(has(64, "ds41_mx4_gu") && has(64, "ds41_mx4_dmix"));
-    let g_real = moe_down_graph(256, [384, 8, 5120, 576], 10.0);
-    let p_real = lower(&g_real, 0, &[(Rows, 1)], &dev).unwrap();
-    assert!(
-        p_real
+    let g_real = moe_down_graph(256, [384, 6, 5120, 576], 10.0);
+    let has_r = |r, k| {
+        lower(&g_real, 0, &[(Rows, r)], &dev)
+            .unwrap()
             .steps
             .iter()
-            .any(|s| s.kernel.name() == "ds41_pmx4_dmix")
+            .any(|s| s.kernel.name() == k)
+    };
+    assert!(
+        has_r(1, "ds41_pmx4_dmix") && has_r(5, "ds41_pmx4_dgrp") && has_r(80, "ds41_pmx4_dgrp")
     );
     if picked() != Some(Backend::Cuda) {
         return;
