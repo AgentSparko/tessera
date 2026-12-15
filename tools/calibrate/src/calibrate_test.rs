@@ -40,6 +40,7 @@ fn grid_reaches_rules() {
         "dflash_conv",
         "gated_resid",
         "group_index",
+        "group_norm",
         "kv_norm_scatter",
         "listed_split",
         "permute_join",
