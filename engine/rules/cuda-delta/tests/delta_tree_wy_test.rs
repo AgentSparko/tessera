@@ -120,19 +120,8 @@ fn twy_cuda_parity() {
     let pk_vd = lo(&gvd, &[(Rows, 16), (PEEK, 1)], &s1).unwrap();
     assert_eq!(step_entry(&pk_vd.steps[0]), TWY_VD);
     assert_eq!(step_entry(&pk_vd.steps[pk_vd.commit().start]), TWY_VD_CM);
-    assert!(!hit(&gvd, 16, &dev("sm_75", 48, Cbf, p_bf.clone()), TWY_VD));
-    assert!(!hit(
-        &gvd,
-        16,
-        &dev("sm_121", 48, Exact, p_bf.clone()),
-        TWY_VD
-    ));
-    assert!(!hit(
-        &gvd,
-        16,
-        &dev("sm_121", 47, Cbf, p_bf.clone()),
-        TWY_VD
-    ));
+    let no_v = |a, kb, c| !hit(&gvd, 16, &dev(a, kb, c, p_bf.clone()), TWY_VD);
+    assert!(no_v("sm_75", 48, Cbf) && no_v("sm_121", 48, Exact) && no_v("sm_121", 47, Cbf));
     let (q30, g20) = (dg(30, [32, 16, 128, 128], Bf, Bf), GUESS * 0.20);
     let g_of = |g, sz, d| lo(g, sz, d).unwrap().steps[0].kernel.guess();
     assert!(g_of(&q30, &[(Rows, 8)], &s1) > g20 && g_of(&q30, &[(Rows, 17)], &s1) < g20);
@@ -279,20 +268,43 @@ fn twy_cuda_parity() {
         rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
     }
     // Sparse vector-decay cancellation and residual regressions.
-    let (pkv, bpk) = (
-        lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
-        vdb(8, 40, 608, None),
-    );
+    let lv = |n| lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap();
+    let pkv = lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap();
     assert_eq!(step_entry(&pkv.steps[pkv.commit().start]), TWY_VD_CM);
-    rvd.replan(&pkv).unwrap();
-    rvd.feed(&bpk.0.each_ref().map(Tensor::view)).unwrap();
-    rvd.submit(rvd.plan().forward()).unwrap();
-    rvd.bind(COMMIT, 5u32);
-    rvd.submit(pkv.commit()).unwrap();
-    run_kept(&gvr, &[], &mut svd, 0, &take(&bpk.1, &[0, 1, 2, 3, 4])).unwrap();
-    rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
+    let cm_vd = |rvd: &mut dyn Run, svd: &mut Store, bx: &(T7, T7), k: usize| {
+        rvd.replan(&pkv).unwrap();
+        rvd.feed(&bx.0.each_ref().map(Tensor::view)).unwrap();
+        rvd.submit(rvd.plan().forward()).unwrap();
+        rvd.bind(COMMIT, k as u32);
+        rvd.submit(pkv.commit()).unwrap();
+        let rs: Vec<_> = (0..k).collect();
+        run_kept(&gvr, &[], svd, 0, &take(&bx.1, &rs)).unwrap();
+    };
+    cm_vd(rvd.as_mut(), &mut svd, &vdb(8, 40, 608, None), 5);
+    rvd.replan(&lv(4)).unwrap();
     rok(rvd.as_mut(), &gvr, &mut svd, &vdb(4, 45, 609, None), "vcm");
-    let qs_p: Vec<(usize, usize, f32)> = (0..4)
+    let mk_vd = |n: usize, off: u32, pts: &[(usize, usize, f32)]| {
+        let mut bx = vdb(n, off, 610, Some(0.0));
+        let shs: [&[usize]; 5] = [
+            &[n, 2, 128],
+            &[n, 2, 128],
+            &[n, 4, 128],
+            &[n, 4, 128],
+            &[n, 4],
+        ];
+        for (i, sh) in shs.into_iter().enumerate() {
+            let mut v = vec![0.0f32; sh.iter().product()];
+            pts.iter().filter(|p| p.0 == i).for_each(|p| v[p.1] = p.2);
+            (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
+        }
+        bx
+    };
+    let s2_pts = |d: usize, s: f32| {
+        let mut a = vec![(1, d, 1.0), (1, 256 + d, 0.5), (4, 0, 1.0), (4, 4, 2.0)];
+        a.extend([(2, 0, 1024.0 * s), (2, 512, 262_144.0 * s)]);
+        a
+    };
+    let qs_p: Vec<_> = (0..4)
         .flat_map(|r| [(0, r * 256, 1.0), (0, r * 256 + 1, 1.0), (4, r * 4, 1.0)])
         .collect();
     let mut ks_p: Vec<_> = (0..4).map(|r| (0, r * 256 + 2, 1.0)).collect();
@@ -301,51 +313,26 @@ fn twy_cuda_parity() {
     for r in [0, 1, 16] {
         u17_p.extend([(0, r * 256, 1.0), (1, r * 256, 1.0), (4, r * 4, 1.0)]);
     }
-    let cd_p = [
+    let mut cd_p = vec![
         (0, 0, 1.0),
         (0, 1, 2.0f32.powi(-25)),
         (0, 8, 1.0),
-        (1, 0, 1.0),
-        (1, 1, 1.0),
-        (1, 8, -1.0),
-        (2, 0, 67_108_864.0),
         (4, 0, 0.5),
     ];
-    let s3_p = [
-        (1, 0, 1.0),
-        (1, 256, 0.5),
-        (1, 512, 0.5),
+    cd_p.extend([(1, 0, 1.0), (1, 1, 1.0), (1, 8, -1.0), (2, 0, 67_108_864.0)]);
+    let mut s3_p = vec![(1, 0, 1.0), (1, 256, 0.5), (1, 512, 0.5), (4, 0, 1.0)];
+    s3_p.extend([
         (2, 0, 4.0),
         (2, 512, 1024.0),
         (2, 1024, 262_144.0),
-        (4, 0, 1.0),
         (4, 4, 2.0),
         (4, 8, 2.0),
-    ];
-    let s2_p = [
-        (1, 1, 1.0),
-        (1, 257, 0.5),
-        (2, 0, -1024.0),
-        (2, 512, -262_144.0),
-        (4, 0, 1.0),
-        (4, 4, 2.0),
-    ];
-    let sd_p = [
-        (0, 0, 1.0),
-        (1, 0, 1.0),
-        (1, 257, 1.0),
-        (2, 0, 16.0),
-        (2, 512, -5.875),
-        (4, 0, 1.0),
-        (4, 4, 1.0),
-    ];
-    let u4_p = [
-        (0, 0, 1.0),
-        (0, 1, 1.0),
-        (1, 0, 1.0),
-        (1, 1, 2.0f32.powi(-9)),
-        (4, 0, 1.0),
-    ];
+    ]);
+    let s2_p = s2_pts(1, -1.0);
+    let mut sd_p = vec![(0, 0, 1.0), (1, 0, 1.0), (1, 257, 1.0), (4, 0, 1.0)];
+    sd_p.extend([(2, 0, 16.0), (2, 512, -5.875), (4, 4, 1.0)]);
+    let mut u4_p = vec![(0, 0, 1.0), (0, 1, 1.0), (1, 0, 1.0), (4, 0, 1.0)];
+    u4_p.push((1, 1, 2.0f32.powi(-9)));
     let su_p = [(0, 0, 1.0), (1, 0, 1.0), (2, 0, -16.0), (4, 0, 1.0)];
     let c4_p = [(0, 0, 1.0), (0, 1, 1.0), (3, 0, -1.0)];
     for &(n, off, pts, tag) in &[
@@ -360,22 +347,39 @@ fn twy_cuda_parity() {
         (4, 9, &ks_p[..], "v4_ks_cancel"),
         (17, 0, &u17_p[..], "v17_u_cancel"),
     ] {
-        let mut bx = vdb(n, off, 610, Some(0.0));
-        let shs: [&[usize]; 5] = [
-            &[n, 2, 128],
-            &[n, 2, 128],
-            &[n, 4, 128],
-            &[n, 4, 128],
-            &[n, 4],
-        ];
-        for (i, sh) in shs.into_iter().enumerate() {
-            let mut v = vec![0.0f32; sh.iter().product()];
-            pts.iter().filter(|p| p.0 == i).for_each(|p| v[p.1] = p.2);
-            (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
+        rvd.replan(&lv(n)).unwrap();
+        rok(rvd.as_mut(), &gvr, &mut svd, &mk_vd(n, off, pts), tag);
+    }
+    // Outgoing-state cancellation: both signs, ordinary and commit, non-reset read.
+    let (p1, p2, p4, p33, rd) = (lv(1), lv(2), lv(4), lv(33), mk_vd(1, 6, &[(0, 0, 1.0)]));
+    for (si, sgn) in [1.0f32, -1.0].into_iter().enumerate() {
+        let sd = mk_vd(2, 0, &s2_pts(0, sgn));
+        for cm in [false, true] {
+            rvd.replan(&p2).unwrap();
+            rok(rvd.as_mut(), &gvr, &mut svd, &sd, "vos_sd");
+            let up = mk_vd(
+                if cm { 8 } else { 4 },
+                2,
+                &[(1, 0, 1.0), (2, 0, sgn), (4, 0, 1.0)],
+            );
+            if cm {
+                cm_vd(rvd.as_mut(), &mut svd, &up, 4);
+            } else {
+                rvd.replan(&p4).unwrap();
+                rok(rvd.as_mut(), &gvr, &mut svd, &up, "vos_up");
+            }
+            rvd.replan(&p1).unwrap();
+            rok(rvd.as_mut(), &gvr, &mut svd, &rd, &format!("vos_{si}_{cm}"));
         }
-        rvd.replan(&lo(&gvd, &[(Rows, n as u64)], &d_bf).unwrap())
-            .unwrap();
-        rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
+        rvd.replan(&p2).unwrap();
+        rok(rvd.as_mut(), &gvr, &mut svd, &sd, "vos_sd33");
+        let u33 = mk_vd(
+            33,
+            2,
+            &[(1, 0, 1.0), (2, 0, sgn), (4, 0, 1.0), (0, 8192, 1.0)],
+        );
+        rvd.replan(&p33).unwrap();
+        rok(rvd.as_mut(), &gvr, &mut svd, &u33, &format!("vos33_{si}"));
     }
 }
 

@@ -205,7 +205,10 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
                 (*dst, *l1) = (*dst + term, *l1 + term.abs());
             }
         }
-        cancel |= u_mat[t].iter().zip(&u_l1).any(|(&u, &l1)| can(u, l1));
+        cancel |= u_mat[t]
+            .iter()
+            .zip(&u_l1)
+            .any(|(&u, &l1)| !vd_op_ok(u, VD_OP_MAX) || can(u, l1));
     }
     let mut out = vec![0.0f32; m * dv];
     for t in 0..m {
@@ -228,23 +231,38 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
 
     // Reconstruct committed state at `leaf` via rank-|anc(leaf)| update.
     let mut leaf_state = vec![0.0f32; dk * dv];
+    let mut st_l1 = vec![0.0f32; dv];
     for d in 0..dk {
         let sc = root_g(leaf, d);
         let row = d * dv;
-        for (dst, &s0) in leaf_state[row..row + dv]
+        for ((dst, l1), &s0) in leaf_state[row..row + dv]
             .iter_mut()
+            .zip(&mut st_l1)
             .zip(&inp.state0[row..row + dv])
         {
             *dst = s0 * sc;
+            *l1 = dst.abs();
         }
         for (j, uj_row) in u_mat.iter().enumerate().take(leaf + 1) {
             if ((anc[leaf] >> j) & 1) == 0 {
                 continue;
             }
             let kw = pair_g(leaf, j, d) * inp.k[j * dk + d];
-            for (dst, &uv) in leaf_state[row..row + dv].iter_mut().zip(uj_row) {
+            for ((dst, l1), &uv) in leaf_state[row..row + dv]
+                .iter_mut()
+                .zip(&mut st_l1)
+                .zip(uj_row)
+            {
                 *dst = kw.mul_add(uv, *dst);
+                *l1 += (kw * uv).abs();
             }
+        }
+        if leaf_state[row..row + dv]
+            .iter()
+            .zip(&st_l1)
+            .any(|(&s, &l1)| can(s, l1))
+        {
+            return serial_tree_kda(inp, leaf);
         }
     }
     TreeWyResult { out, leaf_state }
@@ -604,6 +622,46 @@ pub fn verify_vd_special() {
             (wyk.out[0], wyk.leaf_state[2 * dv]),
             (-0.5 * sgn, -0.5 * sgn)
         );
+        // Outgoing-state cancellation: zero-query update plus non-reset read.
+        let (mut so, mut ko, mut vo) =
+            (vec![0.0f32; dk * dv], vec![0.0; 4 * dk], vec![0.0; 4 * dv]);
+        (so[0], ko[0], vo[0]) = (sgn * 262_656.0, 1.0, sgn);
+        let inp_os = TreeWyInput {
+            q: &z4d,
+            k: &ko,
+            v: &vo,
+            decay: &z4d,
+            rate: &[1.0, 0.0, 0.0, 0.0],
+            parents: &[TREE_ROOT, 0, 1, 2],
+            state0: &so,
+            scale: 1.0,
+            dk,
+            dv,
+        };
+        let (wyo, rfo) = (eval_vd_tree(&inp_os, 3), serial_tree_kda(&inp_os, 3));
+        assert_eq!((wyo.out, wyo.leaf_state[0]), (rfo.out, sgn));
+        let mut qr = vec![0.0f32; dk];
+        qr[0] = 1.0;
+        let inp_rd = TreeWyInput {
+            q: &qr,
+            k: &z4d[..dk],
+            v: &z4v[..dv],
+            decay: &z4d[..dk],
+            rate: &[0.0],
+            parents: &[TREE_ROOT],
+            state0: &wyo.leaf_state,
+            scale: 1.0,
+            dk,
+            dv,
+        };
+        assert_eq!(eval_vd_tree(&inp_rd, 0).out[0], sgn);
+        // CUDA BF16 hi+lo state model: unguarded 0, guarded replay.
+        let (rh, rl) = bf16_hilo(sgn - so[0]);
+        let (uh, ul) = bf16_hilo(rh + rl);
+        let (s_fast, s_l1) = (so[0] + uh + ul, so[0].abs() + uh.abs());
+        assert_eq!(s_fast, 0.0);
+        assert!(s_l1 > 0.0 && s_fast.abs() < 1e-2 * s_l1);
+        assert_eq!(so[0] + (sgn - so[0]), sgn);
     }
     for ts in [
         &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
