@@ -1,12 +1,14 @@
 //! How an exlr8 file's names become HF names.
 
 use super::experts;
-use super::format::{ROWS, coded, dense_stored, record};
+use super::format::{self, ROWS, coded, dense_stored, record};
 use super::overlay::View;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
+use crate::st_write::{StTensor, write_to};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use tessera_engine::trellis;
 
 /// `name` past `stem`, where `stem` is a whole first part.
@@ -753,4 +755,154 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
         }
     }
     out
+}
+
+/// Validates or composes `vocab` against manifest overlays on `shard`.
+pub(crate) fn compose_vocab(
+    shard: &str,
+    pairs: &[(&str, &str)],
+    (ov_file, base, vocab, vocab_path): (&File, &File, &File, &Path),
+    mut ensure_finite: impl FnMut(&str) -> Result<(), Error>,
+) -> Result<Option<Arc<File>>, Error> {
+    let vp = vocab_path.display();
+    let mut conflicts = Vec::new();
+    for &(stored, full) in pairs {
+        let err = |m| Error::Format(format!("overlay {full}: {m} target vocab override {vp}"));
+        let (v_dt, v_sh) = (vocab.dtype(stored), vocab.shape(stored));
+        if v_dt.is_none() || v_sh.is_none() {
+            return Err(err("absent from"));
+        }
+        if v_dt != base.dtype(stored) || v_sh != base.shape(stored) {
+            return Err(err("shape or dtype mismatch in"));
+        }
+        let data_diff = base.bytes(stored)? != vocab.bytes(stored)?;
+        let mut cksum_diff = false;
+        if let Some((stem, _)) = stored.rsplit_once('.') {
+            let ck = format!("{stem}.checksum");
+            cksum_diff = base.shape(&ck) != vocab.shape(&ck)
+                || base.dtype(&ck) != vocab.dtype(&ck)
+                || (base.shape(&ck).is_some() && base.bytes(&ck)? != vocab.bytes(&ck)?);
+        }
+        if data_diff || cksum_diff {
+            conflicts.push((stored, full, data_diff));
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(None);
+    }
+    let bad = || {
+        let (s, full, dd) = conflicts[0];
+        let stem = s.rsplit_once('.').map_or(s, |p| p.0);
+        let (k, n) = if dd { ("tensor", s) } else { ("matrix", stem) };
+        Error::Format(format!(
+            "conflict on {shard}.safetensors {k} '{n}': both manifest ({full}) and target vocab override ({vp}) modify it"
+        ))
+    };
+    let ok_c = |&(s, _, d): &(&str, &str, bool)| s == "norm.weight" || (s == "lm_head.scale" && !d);
+    let need_fp8 = conflicts.iter().any(|&(s, _, _)| s == "lm_head.scale");
+    if !conflicts.iter().all(ok_c) {
+        return Err(bad());
+    }
+    let Some(signs) = sign_mask(base, vocab, need_fp8)? else {
+        return Err(bad());
+    };
+    let Some(&(_, full, _)) = conflicts.iter().find(|&&(s, _, _)| s == "norm.weight") else {
+        return Ok(None);
+    };
+    ensure_finite(full)?;
+    let (Some(dt), Some(sh)) = (ov_file.dtype(full), ov_file.shape(full)) else {
+        return Err(Error::Missing(full.into()));
+    };
+    let (mut bytes, elem) = (ov_file.bytes(full)?, if dt == "F32" { 4 } else { 2 });
+    if base.dtype("norm.weight") != Some(dt) || signs.len().checked_mul(elem) != Some(bytes.len()) {
+        return Err(bad());
+    }
+    for (c, &f) in bytes.chunks_exact_mut(elem).zip(&signs) {
+        c[elem - 1] ^= u8::from(f) << 7;
+    }
+    let st = [StTensor::new("norm.weight", dt, sh.to_vec(), &bytes)];
+    let mut buf = Vec::new();
+    write_to(&mut buf, &BTreeMap::new(), &st)?;
+    Ok(Some(Arc::new(File::from_memory(buf)?)))
+}
+
+/// Sign mask if `vocab` only flips `norm.weight` and `lm_head`.
+fn sign_mask(base: &File, vocab: &File, need_fp8: bool) -> Result<Option<Vec<bool>>, Error> {
+    let same = |k: &str, dts: &[&str], w: &[usize]| {
+        let ok_dt = |x| vocab.dtype(k) == Some(x) && dts.contains(&x);
+        base.shape(k) == Some(w) && vocab.shape(k) == Some(w) && base.dtype(k).is_some_and(ok_dt)
+    };
+    let (Some(dt), Some(&[h])) = (base.dtype("norm.weight"), base.shape("norm.weight")) else {
+        return Ok(None);
+    };
+    let elem = match dt {
+        "BF16" | "F16" => 2,
+        "F32" => 4,
+        _ => return Ok(None),
+    };
+    if h == 0 || !same("norm.weight", &[dt], &[h]) {
+        return Ok(None);
+    }
+    let (bn, vn) = (base.bytes("norm.weight")?, vocab.bytes("norm.weight")?);
+    if bn.len() != h * elem || vn.len() != h * elem {
+        return Ok(None);
+    }
+    let mut signs = Vec::with_capacity(h);
+    for (a, b) in bn.chunks_exact(elem).zip(vn.chunks_exact(elem)) {
+        let diff = a[elem - 1] ^ b[elem - 1];
+        if a[..elem - 1] != b[..elem - 1] || (diff != 0x00 && diff != 0x80) {
+            return Ok(None);
+        }
+        signs.push(diff == 0x80);
+    }
+    let rec = |f: &File| match record(View::plain(f), "lm_head") {
+        Err(Error::Missing(_)) => Ok(None),
+        r => r.map(Some),
+    };
+    let (Some(br), Some(vr)) = (rec(base)?, rec(vocab)?) else {
+        return Ok(None);
+    };
+    let bad_h = br != vr || br.out == 0 || br.inp != h;
+    if bad_h || !signs.iter().any(|&s| s) || (need_fp8 && br.format != format::FP8_ROW) {
+        return Ok(None);
+    }
+    let out = br.out;
+    let fp8 = same("lm_head.scale", &["F32"], &[out])
+        && same("lm_head.fp8", &["U8", "F8_E4M3"], &[out, h]);
+    let (tensor, mel) = match br.format {
+        format::FP8_ROW
+            if fp8 && base.bytes("lm_head.scale")? == vocab.bytes("lm_head.scale")? =>
+        {
+            ("lm_head.fp8", 1usize)
+        }
+        format::BF16 if same("lm_head.bf16", &["BF16"], &[out, h]) => ("lm_head.bf16", 2),
+        format::FP32 if same("lm_head.fp32", &["F32"], &[out, h]) => ("lm_head.fp32", 4),
+        _ => return Ok(None),
+    };
+    let rb = h.checked_mul(mel);
+    let total = rb.and_then(|r| (out as u64).checked_mul(r as u64));
+    if total != Some(base.byte_len(tensor)?) || total != Some(vocab.byte_len(tensor)?) {
+        return Ok(None);
+    }
+    let (rb, mut mask) = (h * mel, vec![0u8; h * mel]);
+    for (j, &f) in signs.iter().enumerate() {
+        mask[j * mel + mel - 1] = u8::from(f) << 7;
+    }
+    let chunk = ((8usize << 20) / rb).clamp(1, out);
+    let (mut bb, mut vb) = (vec![0u8; chunk * rb], vec![0u8; chunk * rb]);
+    let ((mw, mt), u) = (mask.as_chunks::<8>(), u64::from_ne_bytes);
+    for row in (0..out).step_by(chunk) {
+        let (n, off) = (chunk.min(out - row) * rb, (row as u64) * (rb as u64));
+        base.read_into(tensor, off, &mut bb[..n])?;
+        vocab.read_into(tensor, off, &mut vb[..n])?;
+        for (br, vr) in bb[..n].chunks_exact(rb).zip(vb[..n].chunks_exact(rb)) {
+            let ((bw, bt), (vw, vt)) = (br.as_chunks::<8>(), vr.as_chunks::<8>());
+            let diff_w = |((&a, &b), &m)| (u(a) ^ u(b)) != u(m);
+            let diff_t = |((&a, &b), &m)| (a ^ b) != m;
+            if bw.iter().zip(vw).zip(mw).any(diff_w) || bt.iter().zip(vt).zip(mt).any(diff_t) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(signs))
 }

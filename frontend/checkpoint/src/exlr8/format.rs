@@ -26,6 +26,7 @@ pub(crate) const INT2: i64 = 10;
 pub(crate) const INT8: i64 = 11;
 
 /// A matrix's record: format, shape, quarter-bit trellis width, sharded side.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Record {
     pub(crate) format: i64,
     pub(crate) out: usize,

@@ -470,6 +470,7 @@ fn overlay_manifest() {
     check_int8(&dir.join("int8"));
     check_matrices_width(&dir.join("mat-width"));
     check_vocab_override(&dir.join("vocab-ov"));
+    check_vocab_compose(&dir.join("vocab-compose"));
     check_dense_overrides(&dir.join("dense-ov"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -520,6 +521,133 @@ fn check_vocab_override(dir: &Path) {
     assert!(exlr8::verify_sha256(&ov_path, &bad, Some(&sc)).is_err());
     assert!(exlr8::verify_sha256(&ov_path, &bad, None).is_err());
     assert!(exlr8::verify_sha256(&dir.join("missing.safetensors"), &got, None).is_err());
+}
+
+fn check_vocab_compose(dir: &Path) {
+    let (fd, out, inp) = (dir.join("fp8_row"), 16usize, 256usize);
+    let sg: Vec<_> = (0..inp).map(|j| (j * 7 + 3) % 3 == 0).collect();
+    let bn: Vec<_> = (0..inp).map(|j| ((j % 9) as f32 - 4.0) * 0.25).collect();
+    let on: Vec<_> = (0..inp).map(|j| ((j % 11) as f32 - 5.0) * 0.5).collect();
+    let fp = |i| (((i * 19 + 5) % 120) as u8) | if i % 5 == 0 { 0x80 } else { 0 };
+    let (bf, be): (Vec<_>, _) = ((0..out * inp).map(fp).collect(), ramp(out * inp, 13));
+    let bs: Vec<_> = (0..out).map(|r| 0.5 + (r as f32) * 0.125).collect();
+    let os: Vec<_> = (0..out).map(|r| 0.75 + (r as f32) * 0.25).collect();
+    let flip = |src: &[u8], s: &[bool], rows: usize, el: usize| {
+        let mut v = src.to_vec();
+        for (r, j) in (0..rows).flat_map(|r| (0..s.len()).map(move |j| (r, j))) {
+            v[(r * s.len() + j) * el + el - 1] ^= u8::from(s[j]) << 7;
+        }
+        v
+    };
+    let mk = |p: &Path, e: &[u8], h: &[u8], s: &[f32], ck: Option<&[u8]>, n: &[u8]| {
+        let (es, hs, r5) = (floats(&bs), floats(s), record(5, out, inp, 1));
+        let mut ts = vec![
+            ("embed_tokens.record", "I64", vec![8], r5.clone()),
+            ("embed_tokens.checksum", "U64", vec![1], sum_u64(&[e, &es])),
+            ("embed_tokens.fp8", "U8", vec![out, inp], e.to_vec()),
+            ("embed_tokens.scale", "F32", vec![out], es),
+            ("lm_head.record", "I64", vec![8], r5),
+            ("lm_head.fp8", "U8", vec![out, inp], h.to_vec()),
+            ("lm_head.scale", "F32", vec![out], hs),
+            ("norm.weight", "BF16", vec![inp], n.to_vec()),
+        ];
+        ts.extend(ck.map(|c| ("lm_head.checksum", "U64", vec![1], c.to_vec())));
+        write(p, &ts);
+    };
+    let (ff, br, bsb) = (flip(&bf, &sg, out, 1), bf16_bytes(&bn), floats(&bs));
+    let (fnm, d0) = (flip(&br, &sg, 1, 2), [bf16t("norm.weight", &[1.0; 4])]);
+    let dense = |root: &Path, s| root.join(format!("dense/exlr8-{s}.safetensors"));
+    write(&dense(&fd, "dense-000"), &d0);
+    let (vp, bck) = (dense(&fd, "vocab"), sum_u64(&[&bf, &bsb]));
+    mk(&vp, &be, &bf, &bs, Some(&bck), &br);
+    let vn = bf16t("vocab.norm.weight", &on);
+    let ls = f32t("vocab.lm_head.scale", &os);
+    write_overlay(&fd, "both", &EMPTY, &[vn.clone(), ls.clone()]);
+    write_overlay(&fd, "norm_only", &EMPTY, &[vn]);
+    write_overlay(&fd, "scale_only", &EMPTY, &[ls]);
+    let es = f32t("vocab.embed_tokens.scale", &os);
+    write_overlay(&fd, "emb_scale", &EMPTY, &[es]);
+    let (tv_ok, ok_ck) = (dir.join("tv-ok.st"), sum_u64(&[&ff, &bsb]));
+    mk(&tv_ok, &be, &ff, &bs, Some(&ok_ck), &fnm);
+    let (nm, lh) = ("model.norm.weight", "lm_head.weight");
+    let x: Vec<_> = (0..inp).map(|j| ((j % 7) as f32 - 3.0) * 0.125).collect();
+    let mv = |r: &Release, o: usize, k: usize, xv: &[f32]| -> Vec<f32> {
+        let (nw, w) = (r.floats(nm).unwrap(), r.floats(lh).unwrap());
+        let h: Vec<_> = xv.iter().zip(&nw).map(|(a, b)| a * b).collect();
+        let dot = |r: &[f32]| r.iter().zip(&h).map(|(u, v)| u * v).sum();
+        w.chunks_exact(k).take(o).map(dot).collect()
+    };
+    let wb = flip(&bf16_bytes(&on), &sg, 1, 2);
+    let neg = |(&v, &f): (&f32, &bool)| if f { -v } else { v };
+    let wf: Vec<_> = on.iter().zip(&sg).map(neg).collect();
+    let open = |m: &str, p: Option<&Path>| exlr8::open_manifest_vocab(&fd, Some(m), p);
+    for m in ["both", "norm_only", "scale_only"] {
+        let (plain, comp) = (open(m, None).unwrap(), open(m, Some(&tv_ok)).unwrap());
+        assert_eq!(mv(&comp, out, inp, &x), mv(&plain, out, inp, &x), "{m}");
+        let (pk, rb) = (Offer::packed(&comp, lh).unwrap(), (inp / 128) * 132);
+        let ax = Offer::packed_axis(&comp, lh, 0, (4, 8)).unwrap();
+        assert_eq!(ax, pk[4 * rb..12 * rb]);
+        if m != "scale_only" {
+            assert!(comp.raw_location(nm).unwrap().is_none());
+            assert_eq!(comp.floats(nm).unwrap(), wf);
+            assert_eq!(Offer::packed(&comp, nm).unwrap(), wb);
+            assert_eq!(Offer::packed_rows(&comp, nm, (8, 16)).unwrap(), wb[16..48]);
+            assert_eq!(Offer::float_rows(&comp, nm, (8, 16)).unwrap(), wf[8..24]);
+        }
+    }
+    let re = open("both", Some(&tv_ok)).unwrap();
+    assert_eq!(re.with_vocab_override(&vp).unwrap().floats(nm).unwrap(), on);
+    let em = open("emb_scale", Some(&tv_ok)).unwrap();
+    let ew = em.floats("model.embed_tokens.weight").unwrap();
+    assert_eq!(ew.len(), out * inp);
+    let (mut xn, mut xc, mut xs, mut xe) = (on, ff.clone(), bs.clone(), be.clone());
+    (xn[0], xc[inp + 5], xs[0], xe[0]) =
+        (bn[0] + 1.0, xc[inp + 5] ^ 0x80, xs[0] + 0.5, xe[0] ^ 0x80);
+    let xnb = bf16_bytes(&xn);
+    for (tag, ms, e, h, s, n) in [
+        ("mag", &["both"][..], &be[..], &ff[..], &bs[..], &xnb[..]),
+        ("col", &["both"], &be, &xc, &bs, &fnm),
+        ("sc", &["both", "scale_only"], &be, &ff, &xs, &fnm),
+        ("emb", &["emb_scale"], &xe, &ff, &bs, &fnm),
+    ] {
+        let p = dir.join(format!("tv-{tag}.st"));
+        mk(&p, e, h, s, Some(&sum_u64(&[h, &floats(s)])), n);
+        for &m in ms {
+            let msg = open(m, Some(&p)).err().expect(tag).to_string();
+            assert!(msg.contains("conflict"), "{tag}/{m}: {msg}");
+        }
+    }
+    let (mut bck2, tv_ck, tv_nc) = (ok_ck, dir.join("tv-ck.st"), dir.join("tv-nc.st"));
+    bck2[0] ^= 0xFF;
+    mk(&tv_ck, &be, &ff, &bs, Some(&bck2), &fnm);
+    mk(&tv_nc, &be, &ff, &bs, None, &fnm);
+    let pre = exlr8::open_manifest(&fd, Some("both")).unwrap();
+    assert_eq!(pre.floats(lh).unwrap().len(), out * inp);
+    assert!(pre.with_vocab_override(&tv_ck).unwrap().floats(lh).is_err());
+    let nc = open("scale_only", Some(&tv_nc)).unwrap();
+    let msg = nc.floats(lh).unwrap_err().to_string();
+    assert!(msg.contains("missing base checksum"));
+    // BF16 lm_head sign-flip composition parity.
+    let (bd, r6, bx) = (dir.join("bf16"), record(6, 4, 4, 0), [0.5, -1.0, 2.0, 0.25]);
+    let bw: Vec<_> = (0..16).map(|i| (i as f32 - 7.5) * 0.25).collect();
+    let (bn2, bon) = ([1.0, -2.0, 0.5, 3.0], [2.0, 1.5, -1.0, 0.25]);
+    let bsg = [true, false, true, false];
+    let (bw0, bn0) = (bf16_bytes(&bw), bf16_bytes(&bn2));
+    let mkb = |p: &Path, w, n| {
+        let r = ("lm_head.record", "I64", vec![8], r6.clone());
+        let h = ("lm_head.bf16", "BF16", vec![4, 4], w);
+        write(p, &[r, h, ("norm.weight", "BF16", vec![4], n)]);
+    };
+    write(&dense(&bd, "dense-000"), &d0);
+    mkb(&dense(&bd, "vocab"), bw0.clone(), bn0.clone());
+    write_overlay(&bd, "ov", &EMPTY, &[bf16t("vocab.norm.weight", &bon)]);
+    let tv_bf = dir.join("tv-bf16.st");
+    mkb(&tv_bf, flip(&bw0, &bsg, 4, 2), flip(&bn0, &bsg, 1, 2));
+    let bp = exlr8::open_manifest_vocab(&bd, Some("ov"), None).unwrap();
+    let bc = exlr8::open_manifest_vocab(&bd, Some("ov"), Some(&tv_bf)).unwrap();
+    assert!(bc.raw_location(nm).unwrap().is_none());
+    assert_eq!(bc.floats(nm).unwrap(), [-2.0, 1.5, 1.0, 0.25]);
+    assert_eq!(mv(&bc, 4, 4, &bx), mv(&bp, 4, 4, &bx));
 }
 
 /// Tests `matrices` metadata and `int8 gG` dense matrices.

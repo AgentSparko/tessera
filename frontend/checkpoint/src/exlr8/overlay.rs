@@ -2,7 +2,7 @@
 
 use super::experts::{self, Manifest};
 use super::format;
-use super::shard::Dense;
+use super::shard::{self, Dense};
 use crate::file::{Error, File};
 use crate::offer::Offer;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,8 @@ pub(crate) struct Overlay {
     file: Arc<File>,
     /// Per-shard map from stored tensor name to manifest key.
     shards: HashMap<String, HashMap<String, String>>,
+    /// Per-shard in-memory composed override tensors.
+    composed: HashMap<String, Arc<File>>,
     /// Dense, vocab and extra matrix stems touched by overrides.
     stems: HashSet<String>,
     /// Manifest keys already verified finite on remote reads.
@@ -51,6 +53,7 @@ pub(crate) struct View<'a> {
     overlay: Option<&'a Overlay>,
     shard: &'a str,
     map: Option<&'a HashMap<String, String>>,
+    composed: Option<&'a File>,
 }
 
 impl<'a> View<'a> {
@@ -60,20 +63,26 @@ impl<'a> View<'a> {
             overlay: None,
             shard: "",
             map: None,
+            composed: None,
         }
     }
 
     pub(crate) fn with(base: &'a File, overlay: Option<&'a Overlay>, shard: &'a str) -> Self {
         let map = overlay.and_then(|q| q.shards.get(shard));
+        let composed = overlay.and_then(|q| q.composed.get(shard)).map(Arc::as_ref);
         Self {
             base,
             overlay,
             shard,
             map,
+            composed,
         }
     }
 
     fn target<'b>(&'b self, name: &'b str) -> Result<(&'a File, &'b str), Error> {
+        if let Some(c) = self.composed.filter(|c| c.shape(name).is_some()) {
+            return Ok((c, name));
+        }
         if let (Some(q), Some(map)) = (self.overlay, self.map)
             && let Some(full) = map.get(name)
         {
@@ -460,6 +469,7 @@ impl Overlay {
         let overlay = Self {
             file: Arc::new(file),
             shards,
+            composed: HashMap::new(),
             stems,
             checked: Mutex::new(HashSet::new()),
             verified: Mutex::new(HashSet::new()),
@@ -482,46 +492,26 @@ impl Overlay {
         pairs
     }
 
-    /// Rejects overrides targeting the same vocab tensor changed by `vocab`.
-    pub(crate) fn check_vocab_conflict(
-        &self,
+    /// Validates or composes `vocab` against manifest overlays on `shard`.
+    pub(crate) fn compose_vocab(
+        &mut self,
         shard: &str,
         base: &File,
         vocab: &File,
         vocab_path: &Path,
     ) -> Result<(), Error> {
-        for (stored, full) in self.sorted_pairs(shard) {
-            let (Some(v_dt), Some(v_sh)) = (vocab.dtype(stored), vocab.shape(stored)) else {
-                return Err(Error::Format(format!(
-                    "overlay {full}: absent from target vocab override {}",
-                    vocab_path.display()
-                )));
-            };
-            if Some(v_dt) != base.dtype(stored) || Some(v_sh) != base.shape(stored) {
-                return Err(Error::Format(format!(
-                    "overlay {full}: shape or dtype mismatch in target vocab override {}",
-                    vocab_path.display()
-                )));
-            }
-            if base.bytes(stored)? != vocab.bytes(stored)? {
-                return Err(Error::Format(format!(
-                    "conflict on {shard}.safetensors tensor '{stored}': both manifest ({full}) and target vocab override ({}) modify it",
-                    vocab_path.display()
-                )));
-            }
-            if let Some((stem, _)) = stored.rsplit_once('.') {
-                let cksum = format!("{stem}.checksum");
-                if base.shape(&cksum).is_some()
-                    && vocab.shape(&cksum).is_some()
-                    && base.bytes(&cksum)? != vocab.bytes(&cksum)?
-                {
-                    return Err(Error::Format(format!(
-                        "conflict on {shard}.safetensors matrix '{stem}': both manifest ({full}) and target vocab override ({}) modify it",
-                        vocab_path.display()
-                    )));
-                }
-            }
+        let pairs = self.sorted_pairs(shard);
+        if pairs.is_empty() {
+            return Ok(());
         }
+        let files = (&*self.file, base, vocab, vocab_path);
+        match shard::compose_vocab(shard, &pairs, files, |k| self.ensure_finite(k))? {
+            Some(file) => self.composed.insert(shard.into(), file),
+            None => self.composed.remove(shard),
+        };
+        let prefix = format!("dense:{shard}:");
+        let mut verified = self.verified.lock().expect("verified lock");
+        verified.retain(|k| !k.starts_with(&prefix));
         Ok(())
     }
 

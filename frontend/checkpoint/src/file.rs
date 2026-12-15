@@ -45,6 +45,8 @@ enum Backing {
     Disk(Arc<Disk>),
     /// Read by range requests.
     Web(String),
+    /// Held in memory.
+    Memory(Arc<[u8]>),
 }
 
 /// The header pad in exlr8 files: one request reads it.
@@ -207,6 +209,21 @@ impl File {
         Self::parse(Backing::Disk(Arc::new(disk)), &header, size, reads)
     }
 
+    /// Parses an in-memory safetensors buffer.
+    pub(crate) fn from_memory(bytes: Vec<u8>) -> Result<Self, Error> {
+        let size = bytes.len() as u64;
+        if size < 8 {
+            return Err(format(format_args!("a {size}-byte header")));
+        }
+        let len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        if len > size - 8 {
+            return Err(format(format_args!("a {len}-byte header in {size} bytes")));
+        }
+        let mem: Arc<[u8]> = bytes.into();
+        let hdr = &mem[8..8 + len as usize];
+        Self::parse(Backing::Memory(Arc::clone(&mem)), hdr, size, Reads::Cached)
+    }
+
     /// The disk read mode used for this file.
     #[cfg(test)]
     pub(crate) fn reads(&self) -> Reads {
@@ -307,6 +324,9 @@ impl File {
                 Ok(bytes)
             }
             Backing::Web(url) => Ok(fetch(url, self.data + start, end - start, true)?.bytes),
+            Backing::Memory(m) => {
+                Ok(m[(self.data + start) as usize..(self.data + end) as usize].to_vec())
+            }
         }
     }
 
@@ -402,7 +422,7 @@ impl File {
     pub(crate) fn max_readers(&self) -> usize {
         match &self.backing {
             Backing::Disk(disk) => disk.max_readers(),
-            Backing::Web(_) => 1,
+            Backing::Web(_) | Backing::Memory(_) => 1,
         }
     }
 
@@ -421,13 +441,16 @@ impl File {
     }
 
     fn read_slice(&self, name: &str, from: u64, dst: &mut [u8], single: bool) -> Result<(), Error> {
-        let (at, _) = self.entry_span(name, from, Some(dst.len() as u64))?;
+        let (at, to) = self.entry_span(name, from, Some(dst.len() as u64))?;
         match &self.backing {
             Backing::Disk(disk) if single => disk.read_one(self.data + at, dst, self.reads)?,
             Backing::Disk(disk) => disk.read(self.data + at, dst, self.reads)?,
             Backing::Web(url) => {
                 let chunk = fetch(url, self.data + at, dst.len() as u64, true)?;
                 dst.copy_from_slice(&chunk.bytes);
+            }
+            Backing::Memory(m) => {
+                dst.copy_from_slice(&m[(self.data + at) as usize..(self.data + to) as usize]);
             }
         }
         Ok(())
@@ -558,7 +581,7 @@ impl Offer for File {
         };
         let file = match &self.backing {
             Backing::Disk(disk) => Some(Arc::new(disk.open_pinned()?)),
-            Backing::Web(_) => None,
+            Backing::Web(_) | Backing::Memory(_) => None,
         };
         Ok(Some(crate::RawSpan {
             path: p.to_path_buf(),
@@ -571,10 +594,11 @@ impl Offer for File {
     }
 
     fn origin(&self) -> Option<String> {
-        Some(match &self.backing {
-            Backing::Disk(disk) => disk.path().display().to_string(),
-            Backing::Web(url) => url.clone(),
-        })
+        match &self.backing {
+            Backing::Disk(disk) => Some(disk.path().display().to_string()),
+            Backing::Web(url) => Some(url.clone()),
+            Backing::Memory(_) => None,
+        }
     }
 
     fn max_readers(&self) -> usize {
@@ -691,6 +715,7 @@ impl Offer for Shards {
                 Some(format!("{} ({} shards)", dir.display(), self.0.len()))
             }
             Backing::Web(url) => Some(url.clone()),
+            Backing::Memory(_) => None,
         }
     }
 

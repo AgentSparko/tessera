@@ -362,19 +362,19 @@ impl Release {
         }
     }
 
-    /// Replaces the vocabulary shard with `path`, refusing manifest conflicts.
-    pub fn with_vocab_override(self, path: &Path) -> Result<Self, Error> {
+    /// Replaces the vocabulary shard, composing sign-flip overlays or refusing conflicts.
+    pub fn with_vocab_override(mut self, path: &Path) -> Result<Self, Error> {
         let stem = self.vocab_stem();
         let replacement = Arc::new(File::open_with(path, self.reads)?);
-        if let Some(overlay) = &self.overlay {
-            self.with(&stem, |base| {
-                overlay.check_vocab_conflict(&stem, base, &replacement, path)
-            })?;
+        if self.overlay.is_some() {
+            let base = self.open_shard(&stem)?;
+            if let Some(ov) = &mut self.overlay {
+                ov.compose_vocab(&stem, &base, &replacement, path)?;
+            }
         }
-        self.files
-            .lock()
-            .expect("exlr8 files")
-            .insert(stem, replacement);
+        let mut files = self.files.lock().expect("exlr8 files");
+        files.insert(stem, replacement);
+        drop(files);
         *self.slices.lock().expect("exlr8 slices") = None;
         Ok(self)
     }
@@ -575,6 +575,14 @@ impl Release {
         }
     }
 
+    fn open_shard(&self, file: &str) -> Result<File, Error> {
+        let name = format!("{file}.safetensors");
+        match &self.at {
+            Where::Dir(dir) => File::open_with(&dir.join(name), self.reads),
+            Where::Url(base) => File::remote(&format!("{base}{name}")),
+        }
+    }
+
     fn with<T>(
         &self,
         file: &str,
@@ -584,11 +592,7 @@ impl Release {
         let f = match found {
             Some(f) => f,
             None => {
-                let name = format!("{file}.safetensors");
-                let fresh = Arc::new(match &self.at {
-                    Where::Dir(dir) => File::open_with(&dir.join(name), self.reads)?,
-                    Where::Url(base) => File::remote(&format!("{base}{name}"))?,
-                });
+                let fresh = Arc::new(self.open_shard(file)?);
                 let mut files = self.files.lock().expect("exlr8 files");
                 files.entry(file.into()).or_insert(fresh).clone()
             }
