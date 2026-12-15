@@ -170,6 +170,14 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         taps: &TapsBuf,
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
+    /// Prepares optional overlapped side-lane work before verify.
+    fn prep_overlap(_r: &mut Round<'a, Self>, _rows: &[Row]) -> Res<bool> {
+        Ok(false)
+    }
+    /// Queues overlapped side-lane work once target taps complete.
+    fn on_taps(_draft: &mut Self, _addr: u64) -> Res<()> {
+        Ok(())
+    }
     /// Cuts suffix drafts. True on any cut.
     fn trim(_r: &mut Round<'a, Self>) -> bool {
         false
@@ -386,8 +394,17 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 Err(e) => return Err(e),
             }
         };
+        let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &rows)?;
         let started = Instant::now();
-        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
+        let (mut out, raw_taps) = if armed {
+            let draft = &mut self.draft;
+            let mut cb = |addr| D::on_taps(draft, addr);
+            self.core
+                .target
+                .verify_rows_on_taps(&rows, &picks, Some(&mut cb))?
+        } else {
+            self.core.target.step_verify_rows(&rows, &picks)?
+        };
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let (mut finished, mut keep) = (vec![false; s_count], vec![false; rows.len()]);
         let mut checked = Vec::with_capacity(s_count);

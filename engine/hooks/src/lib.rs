@@ -725,6 +725,15 @@ pub trait Hooks {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// Runs batched verify, calling `on_taps` once taps are ready.
+    fn verify_rows_on_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+        _on_taps: Option<TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.step_verify_rows(rows, picks)
+    }
     /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
         &mut self,

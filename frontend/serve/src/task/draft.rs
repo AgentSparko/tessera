@@ -595,9 +595,7 @@ pub(super) fn open_dflash(
     } else {
         0
     };
-    let dual_arx = o.slots == 1
-        && tree_budget <= 1
-        && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
+    let dual_arx = tree_budget <= 1 && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
     let b = begin(load, &settings, (false, dual_arx))?;
     let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
     let (target_links, draft_links) = split_links(b.links);

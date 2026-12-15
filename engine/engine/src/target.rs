@@ -228,7 +228,7 @@ impl Engine {
     }
 
     /// Local launch picking the last row with taps.
-    fn step_taps_last(&mut self, rows: &[Row]) -> Result<(u32, TapsBuf), Error> {
+    pub(crate) fn step_taps_last(&mut self, rows: &[Row]) -> Result<(u32, TapsBuf), Error> {
         self.check_rows(rows)?;
         let last = [rows.len() as u32 - 1];
         let (ids, taps) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
@@ -885,7 +885,16 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.verify_picks(rows, picks)
+        self.verify_picks(rows, picks, None)
+    }
+
+    fn verify_rows_on_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.verify_picks(rows, picks, on_taps)
     }
 
     fn has_tree_verify(&self) -> bool {
@@ -912,27 +921,7 @@ impl Hooks for Engine {
         rows: &[Row],
         sampler: &mut Sampler,
     ) -> Result<(u32, TapsBuf), Error> {
-        if sampler.greedy() {
-            return self.step_taps_last(rows);
-        }
-        let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let (out, taps) = self.tapped(
-            rows,
-            &[0],
-            (Head::Full(None), false),
-            &[Role::Logits],
-            true,
-            None,
-        )?;
-        let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
-            Some(ids) => ids[0],
-            None => {
-                let mut logits = self.read_floats(out[0], vocab)?;
-                sampler.weights(&mut logits, None, &[]).draw(param.unit)
-            }
-        };
-        self.report();
-        Ok((anchor, taps.expect("taps were asked for")))
+        self.prefill_pick_with(rows, sampler)
     }
 
     fn logits_local(

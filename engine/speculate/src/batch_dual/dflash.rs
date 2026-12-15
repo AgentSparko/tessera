@@ -130,6 +130,7 @@ pub struct DFlash<'a> {
     timing: StepTiming,
     draft_ctx: usize,
     block: usize,
+    overlap: bool,
     snaps: SlotSnaps,
 }
 
@@ -141,6 +142,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
         self.cfg.tune_spec_len(&knob);
+        self.draft.overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self.draft.timing = *self.cfg.spec_len.timing();
         self
     }
@@ -352,40 +354,48 @@ impl<'a> Round<'a, DFlash<'a>> {
         finished: Option<&[bool]>,
     ) -> Result<f64, Error> {
         if jobs.is_empty() {
+            self.draft.drafter.drain_overlap()?;
             self.warm_ple(finished);
             return Ok(0.0);
         }
         self.warm_ple(finished);
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
-        let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
-        let all_dev = jobs.iter().all(|j| {
-            if j.use_pending {
-                self.active[j.active_idx].d.skip.staged.is_device()
-            } else {
-                raw_dev
-            }
-        });
-        if !all_dev {
-            for job in &jobs {
-                let it = &mut self.active[job.active_idx];
-                if job.use_pending && it.d.skip.staged.is_device() {
-                    it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
-                    drafter.note_stage(it.d.skip.take_stats());
+        let raw = if jobs.len() == 1 && jobs[0].d_old == jobs[0].d_new {
+            let j = &jobs[0];
+            let wants = drafter.draft_wants_for(j.gumbel.is_some(), j.gumbel.is_none());
+            let outs = drafter.run_cached_query(j.slot, j.anchor, j.d_new, wants)?;
+            drafter.read_draft_coupled(&outs, &[j.gumbel])?
+        } else {
+            let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
+            let all_dev = jobs.iter().all(|j| {
+                if j.use_pending {
+                    self.active[j.active_idx].d.skip.staged.is_device()
+                } else {
+                    raw_dev
+                }
+            });
+            if !all_dev {
+                for job in &jobs {
+                    let it = &mut self.active[job.active_idx];
+                    if job.use_pending && it.d.skip.staged.is_device() {
+                        it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+                        drafter.note_stage(it.d.skip.take_stats());
+                    }
                 }
             }
-        }
-        let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
-        let target = self.core.target.runner();
-        let mut taps = DFlashTaps {
-            host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
-            active: &mut self.active,
-            raw: raw_taps,
-            tap_w,
-            target,
+            let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
+            let target = self.core.target.runner();
+            let mut taps = DFlashTaps {
+                host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
+                active: &mut self.active,
+                raw: raw_taps,
+                tap_w,
+                target,
+            };
+            let dims = (self.draft.draft_ctx, self.draft.block);
+            run_dflash_chunks(drafter, dims, &jobs, &mut taps)?
         };
-        let dims = (self.draft.draft_ctx, self.draft.block);
-        let raw = run_dflash_chunks(drafter, dims, &jobs, &mut taps)?;
         for job in &jobs {
             self.active[job.active_idx]
                 .d
@@ -530,6 +540,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn abort(r: &mut Round<'a, Self>) {
+        let _ = r.draft.drafter.drain_overlap();
         for item in &r.active {
             r.draft.drafter.drop_stage(item.seq.slot);
         }
@@ -583,6 +594,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             timing: StepTiming::default(),
             draft_ctx,
             block,
+            overlap: true,
             snaps: SlotSnaps::new(slots),
         };
         Ok((core, cfg, draft))
@@ -677,6 +689,31 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             (pos0 + len).saturating_sub(tap_start),
         );
         r.activate_prefill(act, pre.d_base, at, taps, host)
+    }
+
+    fn prep_overlap(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<bool> {
+        if !r.draft.overlap || r.core.draft_off || r.active.len() != 1 {
+            return Ok(false);
+        }
+        let item = &r.active[0];
+        let Some(d_start) = item.seq.start.checked_sub(item.d.d_base) else {
+            return Ok(false);
+        };
+        if item.d.skip.d_ctx_pos != d_start
+            || !item.d.skip.staged.is_empty()
+            || rows.is_empty()
+            || rows.len() > r.draft.block
+            || d_start + r.draft.block > r.draft.draft_ctx
+        {
+            return Ok(false);
+        }
+        r.draft
+            .drafter
+            .prepare_ctx_pre(item.seq.slot, d_start, rows.len())
+    }
+
+    fn on_taps(draft: &mut Self, addr: u64) -> Res<()> {
+        draft.drafter.queue_ctx_pre(addr)
     }
 
     fn trim(r: &mut Round<'a, Self>) -> bool {
@@ -790,7 +827,19 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         } else if ttt.active() {
             ttt.clear_cached([item.seq.slot]);
         }
-        let at = (v.old_start, v.off, 1 + v.accepted);
+        let overlapped = i == 0 && r.draft.drafter.take_overlap_launched();
+        let at = if overlapped {
+            let d_new = r.active[0].seq.start - r.active[0].d.d_base;
+            if d_new + r.draft.block <= r.draft.draft_ctx {
+                r.active[0].d.skip.d_ctx_pos = d_new;
+                (r.active[0].seq.start, v.off, 0)
+            } else {
+                r.draft.drafter.drain_overlap()?;
+                (v.old_start, v.off, 1 + v.accepted)
+            }
+        } else {
+            (v.old_start, v.off, 1 + v.accepted)
+        };
         r.queue_draft_job(i, at, (df_k, v.accepted.min(df_k)), taps, host)
     }
 
