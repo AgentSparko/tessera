@@ -4,8 +4,8 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Region,
-    Role, Row, Shape, Stage, TensorType, View, Weight, name_region,
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg,
+    Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight, name_region,
 };
 
 /// The part of the chain in the graph.
@@ -246,4 +246,28 @@ pub fn hc_mix(spec: &HcMix) -> Graph {
         outputs,
     });
     b.g
+}
+
+/// A `DownInject` graph with weights named `down` and `inject`.
+pub fn named_down_inject(
+    [hidden, rank, inject]: [u64; 3],
+    inject_first: bool,
+    bf16_hn: bool,
+    max_rows: u64,
+) -> Graph {
+    let mut g = hc_mix(&HcMix {
+        part: HcPart::DownInject,
+        hidden,
+        rank,
+        inject,
+        batch: 0,
+        bf16_down: false,
+        bf16_hn,
+        bf16_weights: false,
+        max_rows,
+        inject_first,
+    });
+    g.weights[0].path = vec![PathSeg::Field("down".into())];
+    g.weights[1].path = vec![PathSeg::Field("inject".into())];
+    g
 }

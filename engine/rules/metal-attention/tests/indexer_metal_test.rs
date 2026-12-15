@@ -9,10 +9,7 @@ use tessera_metal_attention as _;
 
 use std::collections::BTreeSet;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
-use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, GroupIndex, Node, NodeId, Op, Output, Port, Role,
-    TensorType,
-};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
@@ -20,6 +17,7 @@ use tessera_lower::{Device, Knobs, Pins, Shape, View, lower};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{GroupStep, group_step};
 use tessera_trace::{Act, Mask, Model};
 
 fn token_port<const N: usize>(dims: [tessera_graph::DimName; N]) -> Port {
@@ -320,86 +318,17 @@ fn knobs_tuned_parity() {
 }
 
 fn group_index_graph(heads: u64, dim: u64, seqs: u64, cap: u64, gtopk: u64, ctopk: u64) -> Graph {
-    let (ratio, rope) = (4u64, (dim / 2).min(64));
-    let mut g = Graph::new(vec![
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Rows, 256),
-        Dim::bounded(Context, cap),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(HeadDim, dim),
-    ]);
-    let row_d = TensorType::new(vec![Rows.into(), DimExpr::Const(dim)], DType::F32);
-    let ids = TensorType::new([Rows], DType::U32);
-    let tys = [
-        TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        TensorType::new(vec![Rows.into(), DimExpr::Const(heads)], DType::F32),
-        row_d.clone(),
-        row_d,
-        TensorType::new(vec![DimExpr::Const(ratio), DimExpr::Const(dim)], DType::F32),
-        TensorType::new([HeadDim], DType::F32),
-        ids.clone(),
-        ids,
-    ];
-    let inputs: Vec<Port> = tys
-        .iter()
-        .cloned()
-        .map(|ty| Port {
-            role: Role::Tokens,
-            ty,
-        })
-        .collect();
-    let args: Vec<NodeId> = tys
-        .into_iter()
-        .enumerate()
-        .map(|(port, ty)| {
-            let id = NodeId(g.nodes.len() as u32);
-            g.nodes.push(Node {
-                op: Op::Input {
-                    entry: 0,
-                    port: port as u32,
-                },
-                args: Vec::new(),
-                ty,
-                numerics: None,
-            });
-            id
-        })
-        .collect();
-    g.kept = vec![
-        TensorType::new(
-            vec![Seqs.into(), DimExpr::Const(ratio), DimExpr::Const(2 * dim)],
-            DType::F32,
-        ),
-        TensorType::new(
-            vec![Seqs.into(), Context.into(), DimExpr::Const(dim / ratio)],
-            DType::F32,
-        ),
-    ];
-    let out = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::GroupIndex(GroupIndex {
-            ratio: ratio as u32,
-            rope: rope as u32,
-            theta: 1e4,
-            eps: 1e-5,
-            group_topk: gtopk as u32,
-            candidate_topk: ctopk as u32,
-            raw_state: Some(0),
-            group_cache: Some(1),
-        }),
-        args,
-        ty: TensorType::new(vec![Rows.into(), DimExpr::Const(ctopk)], DType::U32),
-        numerics: None,
-    });
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs,
-        outputs: vec![Output {
-            role: Role::Candidates,
-            node: out,
-        }],
-    });
-    g
+    group_step(&GroupStep {
+        heads,
+        dim,
+        seqs,
+        max_rows: 256,
+        context: cap,
+        ratio: 4,
+        rope: (dim / 2).min(64),
+        group_topk: gtopk,
+        cand_topk: ctopk,
+    })
 }
 
 #[test]

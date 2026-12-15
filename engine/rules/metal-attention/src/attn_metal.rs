@@ -295,6 +295,26 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
     }
 }
 
+/// Leading reads, page table, output, scale, rows and keys.
+pub(crate) fn lead_args(
+    step: &Step,
+    reads: usize,
+    table: Arg,
+    scale: &f32,
+    rows: usize,
+    keys: Extent,
+) -> Vec<Arg> {
+    let mut args: Vec<Arg> = (0..reads).map(|i| step.read(i)).collect();
+    args.extend([
+        table,
+        step.out(),
+        Arg::value(scale),
+        Arg::count(rows),
+        Arg::size(keys),
+    ]);
+    args
+}
+
 fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let (kept_mode, kept_param, page_shift, page_mask) =
@@ -312,17 +332,8 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
     } else {
         s.rows * s.kv_heads * s.splits
     };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        page_table,
-        step.out(),
-        Arg::value(&s.scale),
-        Arg::count(s.rows),
-        Arg::size(s.keys),
+    let mut args = lead_args(step, 5, page_table, &s.scale, s.rows, s.keys);
+    args.extend([
         Arg::count(s.heads),
         Arg::count(s.kv_heads),
         Arg::count(s.splits),
@@ -333,7 +344,7 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         Arg::count(s.seqs),
         step.read(5),
         s.bias_stride.map_or(Arg::count(0), Arg::size),
-    ];
+    ]);
     vec![Launch {
         args,
         shape: Shape::Grid {

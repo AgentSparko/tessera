@@ -1,12 +1,11 @@
 //! Split-D tensor-core whole-sequence attention for D=512.
 
+use super::flash_mma::{bf16_qkv, whole_launch};
 use super::{LOCAL, io_match};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Tree, sites,
+    Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Source, Step, T, Tree, sites,
 };
 
 const ENTRY: &str = "tessera_flash_mma512";
@@ -31,8 +30,8 @@ tessera_registry::knob_table! {
     name = "flash_mma512",
     sizes = self.a.sizes(),
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * WIDTH,
-    accepts = fm512_accepts,
-    emits = fm512_emits,
+    accepts = input > 2 || form.name() == "bf16",
+    emits = io_match(self.y_bf16, form),
     needs = fm512_needs(self),
     order = Order::PerConfig,
     source = fm512_source(self),
@@ -48,14 +47,6 @@ struct FlashMma512 {
     scale: f32,
     min_blocks: Option<u32>,
     y_bf16: bool,
-}
-
-fn fm512_accepts(_: &FlashMma512, input: usize, form: &dyn Stored) -> bool {
-    input > 2 || form.name() == "bf16"
-}
-
-fn fm512_emits(k: &FlashMma512, form: &dyn Stored) -> bool {
-    io_match(k.y_bf16, form)
 }
 
 fn fm512_needs(_: &FlashMma512) -> Needs {
@@ -110,20 +101,7 @@ fn fm512_load(k: &FlashMma512, len: usize) -> Option<Load> {
 }
 
 fn fm512_launches(k: &FlashMma512, step: &Step) -> Vec<Launch> {
-    let a = &k.a;
-    let buffers = [step.read(0), step.read(1), step.read(2), step.out()];
-    let args = buffers
-        .into_iter()
-        .chain([Arg::value(&k.scale)])
-        .chain(a.args())
-        .chain(a.reach())
-        .collect();
-    let shape = Shape::Grid {
-        across: fm512_groups(k),
-        down: a.heads * a.seqs,
-        threads: THREADS,
-    };
-    vec![Launch { args, shape }]
+    whole_launch(&k.a, &k.scale, step, fm512_groups(k), THREADS)
 }
 
 /// Whole 16-bit D=512 sequences on tensor cores.
@@ -135,14 +113,8 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if a.width != WIDTH {
         return None;
     }
-    for (what, form) in [
-        ("query", site.q_form),
-        ("key", a.k_form),
-        ("value", a.v_form),
-    ] {
-        if form.name() != "bf16" {
-            return Some(Err(format!("{what} form {} (requires bf16)", form.name())));
-        }
+    if let Err(e) = bf16_qkv(&site) {
+        return Some(Err(e));
     }
     if a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
         return Some(Err(format!(

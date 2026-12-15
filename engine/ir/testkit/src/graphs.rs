@@ -6,7 +6,7 @@ pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
 pub use crate::gate_blend::{GateBlend, gate_blend};
 pub use crate::gate_down::{GateDown, gate_down};
-pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
+pub use crate::hc_mix::{HcMix, HcPart, hc_mix, named_down_inject};
 pub use crate::hc_post::{HcInject, HcPost, hc_post};
 pub use crate::hyper::{
     Hyper, hc_pre_cases, hc_pre_norm, hc_pre_padded, hyper, mhc_block, mhc_cases, mhc_pre,

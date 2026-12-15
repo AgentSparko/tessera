@@ -6,17 +6,15 @@ use tessera_cuda_attention as _;
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
-use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, GroupIndex, Node, NodeId, Op, Output, Port, Role,
-    TensorType,
-};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
 use tessera_lower::{Device, Limits, lower};
 use tessera_rule_cases::testing::cuda::find_step;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{GroupStep, group_step};
 use tessera_testkit::{Noise, x_pair_of};
 
 const HEADS: u64 = 16;
@@ -31,78 +29,17 @@ fn index_graph_heads(
     group_topk: u64,
     cand_topk: u64,
 ) -> Graph {
-    let mut g = Graph::new(vec![
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Rows, 4096),
-        Dim::bounded(Context, capacity),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(HeadDim, DIM),
-    ]);
-    let rows_dim = TensorType::new(vec![Rows.into(), DimExpr::Const(DIM)], DType::F32);
-    let ids = TensorType::new([Rows], DType::U32);
-    let spec_tys = [
-        TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        TensorType::new(vec![Rows.into(), DimExpr::Const(heads)], DType::F32),
-        rows_dim.clone(),
-        rows_dim,
-        TensorType::new(vec![DimExpr::Const(RATIO), DimExpr::Const(DIM)], DType::F32),
-        TensorType::new([HeadDim], DType::F32),
-        ids.clone(),
-        ids,
-    ];
-    let mut inputs = Vec::with_capacity(spec_tys.len());
-    let mut args = Vec::with_capacity(spec_tys.len());
-    for (port_idx, ty) in spec_tys.into_iter().enumerate() {
-        args.push(NodeId(g.nodes.len() as u32));
-        g.nodes.push(Node {
-            op: Op::Input {
-                entry: 0,
-                port: port_idx as u32,
-            },
-            args: Vec::new(),
-            ty: ty.clone(),
-            numerics: None,
-        });
-        inputs.push(Port {
-            role: Role::Tokens,
-            ty,
-        });
-    }
-    g.kept = vec![
-        TensorType::new(
-            vec![Seqs.into(), DimExpr::Const(RATIO), DimExpr::Const(2 * DIM)],
-            DType::F32,
-        ),
-        TensorType::new(
-            vec![Seqs.into(), Context.into(), DimExpr::Const(DIM / RATIO)],
-            DType::F32,
-        ),
-    ];
-    let out = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::GroupIndex(GroupIndex {
-            ratio: RATIO as u32,
-            rope: ROPE as u32,
-            theta: 1e4,
-            eps: 1e-5,
-            group_topk: group_topk as u32,
-            candidate_topk: cand_topk as u32,
-            raw_state: Some(0),
-            group_cache: Some(1),
-        }),
-        args,
-        ty: TensorType::new(vec![Rows.into(), DimExpr::Const(cand_topk)], DType::U32),
-        numerics: None,
-    });
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs,
-        outputs: vec![Output {
-            role: Role::Candidates,
-            node: out,
-        }],
-    });
-    g
+    group_step(&GroupStep {
+        heads,
+        dim: DIM,
+        seqs,
+        max_rows: 4096,
+        context: capacity,
+        ratio: RATIO,
+        rope: ROPE,
+        group_topk,
+        cand_topk,
+    })
 }
 
 fn cuda_sm120() -> Device {

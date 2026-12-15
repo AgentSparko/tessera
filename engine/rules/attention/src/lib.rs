@@ -9,6 +9,7 @@ mod dflash_conv;
 pub mod flash;
 mod flash_rows;
 mod group_index;
+pub mod group_plan;
 pub mod hand;
 #[cfg(test)]
 mod hand_test;

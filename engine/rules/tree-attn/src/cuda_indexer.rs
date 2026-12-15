@@ -3,7 +3,7 @@
 use crate::common::{LOCAL, form_bf16, io_match, kept_stride, page_shift};
 use tessera_codegen::kept::Layout;
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
+use tessera_graph::{DType, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -228,63 +228,24 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
     let Term::Stage(Stage::TreeCausal) = &node.term else {
         return None;
     };
-    let (mut cur, tree_meta) = (node.args[0], node.args[1]);
-    if matches!(tree.node(cur).term, Term::Op(Op::View(View::Reshape(_)))) {
-        cur = tree.node(cur).args[0];
-    }
-    let mm_node = tree.node(cur);
-    if mm_node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let (hits_perm, by_head) = (mm_node.args[0], mm_node.args[1]);
-    let perm_node = tree.node(hits_perm);
-    let Term::Op(Op::View(View::Permute(order))) = &perm_node.term else {
-        return None;
-    };
-    if perm_node.shape.len() != 3 || order.as_slice() != [0, 2, 1] {
-        return None;
-    }
-    let (rows, out_keys, heads) = (perm_node.shape[0], perm_node.shape[1], perm_node.shape[2]);
+    let (cur, tree_meta) = (node.args[0], node.args[1]);
+    let sites::Hits {
+        rows,
+        out_keys,
+        heads,
+        dim,
+        q,
+        by_head,
+        keys: k_append,
+        kept: ki,
+        slots,
+    } = tree.site(cur)?;
+    let (q_node, k_node) = (tree.node(q), tree.node(k_append));
     if node.shape != [rows, out_keys]
         || tree.node(tree_meta).shape != [rows, 3]
-        || tree.node(by_head).shape != [rows, 1, heads]
-        || rows == 0
         || heads == 0
         || heads > IDX_MAX_W
-    {
-        return None;
-    }
-    let hits_relu = perm_node.args[0];
-    if tree.node(hits_relu).term != Term::Stage(Stage::Act(Act::Relu)) {
-        return None;
-    }
-    let hits_node = tree.node(tree.node(hits_relu).args[0]);
-    if hits_node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let (q, k_src) = (hits_node.args[0], hits_node.args[1]);
-    let q_node = tree.node(q);
-    let &[q_rows, q_heads, dim] = &q_node.shape[..] else {
-        return None;
-    };
-    if q_rows != rows || q_heads != heads || !heads.checked_mul(dim).is_some_and(|n| n <= IDX_MAX_Q)
-    {
-        return None;
-    }
-    let gather = tree.node(k_src);
-    if gather.term != Term::Op(Op::Select(Select::Gather)) {
-        return None;
-    }
-    let (k_append, slots) = (gather.args[0], gather.args[1]);
-    let k_node = tree.node(k_append);
-    let Term::Op(Op::Append(ki)) = k_node.term else {
-        return None;
-    };
-    let &[_, k_keys, k_dim] = &k_node.shape[..] else {
-        return None;
-    };
-    if k_keys != out_keys
-        || k_dim != dim
+        || !heads.checked_mul(dim).is_some_and(|n| n <= IDX_MAX_Q)
         || tree.elements(slots) != rows
         || tree.node(slots).form.dtype() != DType::U32
         || tree.node(tree_meta).form.dtype() != DType::U32

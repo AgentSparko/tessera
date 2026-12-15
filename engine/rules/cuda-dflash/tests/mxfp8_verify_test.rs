@@ -289,7 +289,7 @@ fn swiglu_verify_parity() {
 
 #[test]
 fn hc_down_inject_parity() {
-    use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
+    use tessera_testkit::graphs::named_down_inject;
     assert_eq!(
         tessera_registry::module::bare_bounds(HC_DI_SRC, Backend::Cuda),
         0
@@ -304,23 +304,7 @@ fn hc_down_inject_parity() {
         (5, false, true, 128, 32, 4),
     ];
     for (m, inject_first, bf16_io, hidden, rank, inject) in cases {
-        let mk_g = |bf16| {
-            let mut g = hc_mix(&HcMix {
-                part: HcPart::DownInject,
-                hidden,
-                rank,
-                inject,
-                batch: 0,
-                bf16_down: false,
-                bf16_hn: bf16,
-                bf16_weights: false,
-                max_rows: 16,
-                inject_first,
-            });
-            g.weights[0].path = vec![PathSeg::Field("down".into())];
-            g.weights[1].path = vec![PathSeg::Field("inject".into())];
-            g
-        };
+        let mk_g = |bf16| named_down_inject([hidden, rank, inject], inject_first, bf16, 16);
         let (g, ref_g) = (mk_g(bf16_io), mk_g(false));
         let act = if bf16_io { BF16_FORM } else { F32_FORM };
         let mut pins = Pins::all(act);

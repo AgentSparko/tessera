@@ -3,7 +3,8 @@
 
 use tessera_interp::Tensor;
 use tessera_lower::{Backend, Device, Limits, Plan, Platform, Settings};
-use tessera_run::{Run, open};
+use tessera_rule_cases::testing::opened;
+use tessera_run::Run;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 
@@ -78,19 +79,11 @@ pub fn advance(
             r
         }
         None => {
-            let tables = [plan.table, plan.index_table];
-            let mut r = open(plan, settings).unwrap();
-            for tbl in tables.into_iter().flatten() {
-                let rev: Vec<u8> = (0..tbl.len as u32)
-                    .rev()
-                    .flat_map(u32::to_le_bytes)
-                    .collect();
-                r.held_mut().upload(tbl, &rev).unwrap();
-            }
-            if let Some(w) = weight {
-                r.load(0, w.view()).unwrap();
-            }
-            runner.insert(r)
+            let weights: &[Tensor] = match weight {
+                Some(w) => std::slice::from_ref(w),
+                None => &[],
+            };
+            runner.insert(opened(plan, settings, weights))
         }
     };
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();

@@ -1,6 +1,8 @@
 //! CUDA listed GQA-256 attention rules (BF16 MMA and exact FP32).
 
-use tessera_cuda_attention::{MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io};
+use tessera_cuda_attention::{
+    MLA_COMMON_CUH, io_forms, io_match, page_shift, parse_span, plain_io,
+};
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -472,15 +474,9 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         return Some(Err(format!("gqa={gqa} (requires at least 2)")));
     }
     let (q_form, y_form) = (tree.node(q).form, node.form);
-    if !plain_io(q_form) || !plain_io(y_form) {
-        return Some(Err("gqa256 query and output require f32 or bf16".into()));
-    }
-    let (kv_form, vf) = (tree.node(k).form, tree.node(v).form.name());
-    if vf != kv_form.name() {
-        return Some(Err(format!(
-            "key form {} and value form {vf} differ",
-            kv_form.name()
-        )));
+    let kv_form = tree.node(k).form;
+    if let Err(e) = io_forms("gqa256", [q_form, y_form, kv_form, tree.node(v).form]) {
+        return Some(Err(e));
     }
     let sinks = match a.sinks_arg() {
         Some(si) => {

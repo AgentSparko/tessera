@@ -3,7 +3,6 @@
 use super::{LOCAL, io_match};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
     Tree, sites,
@@ -47,8 +46,8 @@ fn smem(width: usize, keys: usize) -> usize {
     name = "fast_flash_attend",
     sizes = self.a.sizes(),
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
-    accepts = flash_accepts,
-    emits = flash_emits,
+    accepts = input > 2 || form.name() == "bf16",
+    emits = io_match(self.y_bf16, form),
     needs = flash_needs(self),
     order = Order::PerConfig,
     source = flash_source(self),
@@ -64,14 +63,6 @@ struct FlashMma {
     block_keys: usize,
     min_blocks: Option<u32>,
     y_bf16: bool,
-}
-
-fn flash_accepts(_: &FlashMma, input: usize, form: &dyn Stored) -> bool {
-    input > 2 || form.name() == "bf16"
-}
-
-fn flash_emits(k: &FlashMma, form: &dyn Stored) -> bool {
-    io_match(k.y_bf16, form)
 }
 
 fn flash_needs(k: &FlashMma) -> Needs {
@@ -130,20 +121,45 @@ fn flash_load(k: &FlashMma, len: usize) -> Option<Load> {
 }
 
 fn flash_launches(k: &FlashMma, step: &Step) -> Vec<Launch> {
-    let a = &k.a;
+    whole_launch(&k.a, &k.scale, step, flash_groups(k), 32 * k.warps)
+}
+
+/// One grid over query blocks, heads and sequences.
+pub(super) fn whole_launch(
+    a: &Attn,
+    scale: &f32,
+    step: &Step,
+    across: usize,
+    threads: usize,
+) -> Vec<Launch> {
     let buffers = [step.read(0), step.read(1), step.read(2), step.out()];
     let args = buffers
         .into_iter()
-        .chain([Arg::value(&k.scale)])
+        .chain([Arg::value(scale)])
         .chain(a.args())
         .chain(a.reach())
         .collect();
     let shape = Shape::Grid {
-        across: flash_groups(k),
+        across,
         down: a.heads * a.seqs,
-        threads: 32 * k.warps,
+        threads,
     };
     vec![Launch { args, shape }]
+}
+
+/// Checks that query, key and value are all bf16.
+pub(super) fn bf16_qkv(site: &sites::Attend) -> Result<(), String> {
+    let a = &site.sizes;
+    for (what, form) in [
+        ("query", site.q_form),
+        ("key", a.k_form),
+        ("value", a.v_form),
+    ] {
+        if form.name() != "bf16" {
+            return Err(format!("{what} form {} (requires bf16)", form.name()));
+        }
+    }
+    Ok(())
 }
 
 /// Whole 16-bit sequences as tensor-core tiles.
@@ -152,14 +168,8 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
     let a = site.sizes;
-    for (what, form) in [
-        ("query", site.q_form),
-        ("key", a.k_form),
-        ("value", a.v_form),
-    ] {
-        if form.name() != "bf16" {
-            return Some(Err(format!("{what} form {} (requires bf16)", form.name())));
-        }
+    if let Err(e) = bf16_qkv(&site) {
+        return Some(Err(e));
     }
     if !matches!(a.width, 64 | 128) {
         return Some(Err(format!("head width {} (requires 64 or 128)", a.width)));

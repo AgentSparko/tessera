@@ -5,7 +5,7 @@ use crate::form::{Load, kv_read, plain, writable};
 use crate::kernels::Map;
 use crate::rule::{Attn, Draft, Read};
 use crate::tree::{T, Term, Tree};
-use tessera_graph::{DimName, Op};
+use tessera_graph::{Act, DimName, Op, Select, Stage, View};
 
 /// Attention with `scale` on the scores.
 #[derive(Clone, Copy, Debug)]
@@ -465,6 +465,86 @@ impl Pattern for GroupIndex {
             context: ctx,
             heads,
             dim,
+        })
+    }
+}
+
+/// Indexer scores `permute(relu(q @ gather(keys)))` times head weights.
+#[derive(Clone, Copy, Debug)]
+pub struct Hits {
+    pub rows: usize,
+    pub out_keys: usize,
+    pub heads: usize,
+    pub dim: usize,
+    pub q: T,
+    pub by_head: T,
+    /// The appended key rows and their kept index.
+    pub keys: T,
+    pub kept: u32,
+    pub slots: T,
+}
+
+impl Pattern for Hits {
+    fn find(tree: &Tree, mut at: T) -> Option<Self> {
+        if matches!(tree.node(at).term, Term::Op(Op::View(View::Reshape(_)))) {
+            at = tree.node(at).args[0];
+        }
+        let mm_node = tree.node(at);
+        if mm_node.term != Term::Op(Op::Matmul) {
+            return None;
+        }
+        let (hits_perm, by_head) = (mm_node.args[0], mm_node.args[1]);
+        let perm_node = tree.node(hits_perm);
+        let Term::Op(Op::View(View::Permute(order))) = &perm_node.term else {
+            return None;
+        };
+        if perm_node.shape.len() != 3 || order.as_slice() != [0, 2, 1] {
+            return None;
+        }
+        let (rows, out_keys, heads) = (perm_node.shape[0], perm_node.shape[1], perm_node.shape[2]);
+        if tree.node(by_head).shape != [rows, 1, heads] || rows == 0 {
+            return None;
+        }
+        let relu = perm_node.args[0];
+        if tree.node(relu).term != Term::Stage(Stage::Act(Act::Relu)) {
+            return None;
+        }
+        let hits_node = tree.node(tree.node(relu).args[0]);
+        if hits_node.term != Term::Op(Op::Matmul) {
+            return None;
+        }
+        let (q, k_src) = (hits_node.args[0], hits_node.args[1]);
+        let &[q_rows, q_heads, dim] = &tree.node(q).shape[..] else {
+            return None;
+        };
+        if q_rows != rows || q_heads != heads {
+            return None;
+        }
+        let gather = tree.node(k_src);
+        if gather.term != Term::Op(Op::Select(Select::Gather)) {
+            return None;
+        }
+        let (keys, slots) = (gather.args[0], gather.args[1]);
+        let k_node = tree.node(keys);
+        let Term::Op(Op::Append(kept)) = k_node.term else {
+            return None;
+        };
+        let &[_, k_keys, k_dim] = &k_node.shape[..] else {
+            return None;
+        };
+        if k_keys != out_keys || k_dim != dim {
+            return None;
+        }
+        Some(Self {
+            rows,
+            out_keys,
+            heads,
+            dim,
+            q,
+            by_head,
+            keys,
+            kept,
+            slots,
         })
     }
 }

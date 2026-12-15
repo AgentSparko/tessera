@@ -1,5 +1,6 @@
 //! Native Metal grouped-Q split-K MLA attention kernels.
 
+use crate::attn_metal::lead_args;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
@@ -265,18 +266,8 @@ fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
         | (q_fmt << 4)
         | (out_fmt << 6)
         | (sinks_fmt << 8);
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        page_table,
-        step.out(),
-        Arg::value(&s.scale),
-        Arg::count(s.rows),
-        Arg::size(s.keys),
+    let mut args = lead_args(step, 6, page_table, &s.scale, s.rows, s.keys);
+    args.extend([
         Arg::count(s.heads),
         Arg::count(s.width),
         Arg::count(s.out_width),
@@ -288,7 +279,7 @@ fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
         Arg::count(page_shift),
         Arg::count(page_mask),
         Arg::count(flags),
-    ];
+    ]);
     let shape = Shape::Grid {
         across: s.splits,
         down: s.rows * s.hgroups(),

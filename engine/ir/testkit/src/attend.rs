@@ -821,6 +821,104 @@ mod scores {
     }
 }
 
+/// One ragged `GroupIndex` step over kept caches.
+mod group_step {
+    use crate::graphs::push_node;
+    use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
+    use tessera_graph::{
+        DType, Dim, DimExpr, Entry, EntryKind, Graph, GroupIndex, Op, Output, Port, Role,
+        TensorType,
+    };
+
+    /// Sizes and top-k widths of one group index step.
+    #[derive(Clone, Copy, Debug)]
+    pub struct GroupStep {
+        pub heads: u64,
+        pub dim: u64,
+        pub seqs: u64,
+        pub max_rows: u64,
+        pub context: u64,
+        pub ratio: u64,
+        pub rope: u64,
+        pub group_topk: u64,
+        pub cand_topk: u64,
+    }
+
+    /// The graph `spec` names.
+    pub fn group_step(spec: &GroupStep) -> Graph {
+        let &GroupStep {
+            heads, dim, ratio, ..
+        } = spec;
+        let mut g = Graph::new(vec![
+            Dim::bounded(Seqs, spec.seqs),
+            Dim::bounded(Rows, spec.max_rows),
+            Dim::bounded(Context, spec.context),
+            Dim::fixed(Heads, heads),
+            Dim::fixed(HeadDim, dim),
+        ]);
+        let row_d = TensorType::new(vec![Rows.into(), DimExpr::Const(dim)], DType::F32);
+        let ids = TensorType::new([Rows], DType::U32);
+        let tys = [
+            TensorType::new([Rows, Heads, HeadDim], DType::F32),
+            TensorType::new(vec![Rows.into(), DimExpr::Const(heads)], DType::F32),
+            row_d.clone(),
+            row_d,
+            TensorType::new(vec![DimExpr::Const(ratio), DimExpr::Const(dim)], DType::F32),
+            TensorType::new([HeadDim], DType::F32),
+            ids.clone(),
+            ids,
+        ];
+        let mut inputs = Vec::with_capacity(tys.len());
+        let mut args = Vec::with_capacity(tys.len());
+        for (port, ty) in tys.into_iter().enumerate() {
+            let op = Op::Input {
+                entry: 0,
+                port: port as u32,
+            };
+            args.push(push_node(&mut g, op, Vec::new(), ty.clone()));
+            inputs.push(Port {
+                role: Role::Tokens,
+                ty,
+            });
+        }
+        g.kept = vec![
+            TensorType::new(
+                vec![Seqs.into(), DimExpr::Const(ratio), DimExpr::Const(2 * dim)],
+                DType::F32,
+            ),
+            TensorType::new(
+                vec![Seqs.into(), Context.into(), DimExpr::Const(dim / ratio)],
+                DType::F32,
+            ),
+        ];
+        let index = GroupIndex {
+            ratio: ratio as u32,
+            rope: spec.rope as u32,
+            theta: 1e4,
+            eps: 1e-5,
+            group_topk: spec.group_topk as u32,
+            candidate_topk: spec.cand_topk as u32,
+            raw_state: Some(0),
+            group_cache: Some(1),
+        };
+        let ty = TensorType::new(
+            vec![Rows.into(), DimExpr::Const(spec.cand_topk)],
+            DType::U32,
+        );
+        let out = push_node(&mut g, Op::GroupIndex(index), args, ty);
+        g.entries.push(Entry {
+            kind: EntryKind::Step,
+            inputs,
+            outputs: vec![Output {
+                role: Role::Candidates,
+                node: out,
+            }],
+        });
+        g
+    }
+}
+
+pub use group_step::{GroupStep, group_step};
 pub use listed::{Listed, Queries, listed, slot_bias_step};
 pub use qsa::{QsaIndex, qsa_index};
 pub use scores::{

@@ -351,7 +351,7 @@ fn mxfp8_narrow_parity() {
 #[test]
 fn hc_down_inject_parity() {
     use tessera_interp::run;
-    use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
+    use tessera_testkit::graphs::named_down_inject;
     let mx8 = named("mxfp8").unwrap();
     let plat = narrow_plat("sm_120", Some("NVIDIA RTX PRO 6000"), 188, 1792e9);
     let mut rng = Noise(0x4843_4449);
@@ -360,23 +360,7 @@ fn hc_down_inject_parity() {
         (true, false, 576u64, 32u64, 4u64),
         (false, true, 512u64, 64u64, 4u64),
     ] {
-        let mk_g = |bf16| {
-            let mut g = hc_mix(&HcMix {
-                part: HcPart::DownInject,
-                hidden,
-                rank,
-                inject,
-                batch: 0,
-                bf16_down: false,
-                bf16_hn: bf16,
-                bf16_weights: false,
-                max_rows: 1,
-                inject_first,
-            });
-            g.weights[0].path = vec![PathSeg::Field("down".into())];
-            g.weights[1].path = vec![PathSeg::Field("inject".into())];
-            g
-        };
+        let mk_g = |bf16| named_down_inject([hidden, rank, inject], inject_first, bf16, 1);
         let g = mk_g(bf16_io);
         let act = if bf16_io { BF16_FORM } else { F32_FORM };
         let mut pins = Pins::all(act);

@@ -17,11 +17,33 @@ use tessera_trace::Model;
 /// Sequences, head layout, lengths, mask and bf16 output.
 type Case = (u64, [u64; 3], [u64; 2], Mask, bool);
 
-fn graph(&(seqs, [heads, kv_heads, width], _, mask, _): &Case) -> Graph {
+/// Step name, kernel entry, row bound and error bound.
+struct Rule {
+    step: &'static str,
+    entry: &'static str,
+    bound: u64,
+    tol: f32,
+}
+
+const FLASH_MMA: Rule = Rule {
+    step: "fast_flash_attend",
+    entry: "tessera_flash_mma",
+    bound: 4096,
+    tol: 6e-3,
+};
+
+const FLASH_MMA512: Rule = Rule {
+    step: "flash_mma512",
+    entry: "tessera_flash_mma512",
+    bound: 1024,
+    tol: 8e-3,
+};
+
+fn graph(&(seqs, [heads, kv_heads, width], _, mask, _): &Case, bound: u64) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(Seqs, seqs),
-        Dim::bounded(Rows, 4096),
-        Dim::bounded(Context, 4096),
+        Dim::bounded(Rows, bound),
+        Dim::bounded(Context, bound),
         Dim::fixed(Heads, heads),
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, width),
@@ -49,10 +71,10 @@ fn draw(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
     Tensor::f32(shape, BF16_FORM.unpack_all(&BF16_FORM.pack(&raw)))
 }
 
-fn check(c: &Case, rng: &mut Noise) {
+fn check(c: &Case, rule: &Rule, rng: &mut Noise) {
     let &(seqs, heads, lens, mask, bf16_out) = c;
     let settings = cuda_runs().into_iter().next().expect("a CUDA run");
-    let g = graph(c);
+    let g = graph(c, rule.bound);
     let [queries, keys] = lens;
     let sizes = [(Rows, queries), (Context, keys)];
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
@@ -69,10 +91,7 @@ fn check(c: &Case, rng: &mut Noise) {
         .with_compute(Compute::Bf16)
         .pinned(pins);
     let plan = lower(&g, 0, &sizes, &dev).unwrap();
-    assert_eq!(
-        step_entry(find_step(&plan, "fast_flash_attend")),
-        "tessera_flash_mma"
-    );
+    assert_eq!(step_entry(find_step(&plan, rule.step)), rule.entry);
     let mut runner = open(plan, &settings).unwrap();
     let [h, kvh, w] = heads.map(|v| v as usize);
     let [q, k] = lens.map(|v| v as usize);
@@ -87,9 +106,9 @@ fn check(c: &Case, rng: &mut Noise) {
     let got = runner.run(&views).unwrap().remove(0);
     let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
     let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
-    let label = format!("{:?} q={q} k={k} h={h}/{kvh}x{w}", mask);
+    let label = format!("{mask:?} q={q} k={k} h={h}/{kvh}x{w} bf16_y={bf16_out}");
     assert!(
-        cos > 0.9998 && diff < 6e-3,
+        cos > 0.9998 && diff < rule.tol,
         "{label}: cos={cos} diff={diff}"
     );
 }
@@ -110,6 +129,26 @@ fn flash_mma_parity() {
         (1, [2, 2, 128], [520, 520], Mask::Back(100), true),
         (1, [1, 1, 128], [1, 1], Mask::Bidirectional, false),
     ] {
-        check(&c, &mut rng);
+        check(&c, &FLASH_MMA, &mut rng);
+    }
+}
+
+#[test]
+fn flash_mma512_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let mut rng = Noise(512512);
+    for c in [
+        (1, [1, 1, 512], [192, 192], Mask::Bidirectional, false),
+        (1, [1, 1, 512], [137, 137], Mask::Bidirectional, true),
+        (2, [2, 2, 512], [65, 65], Mask::Within(24), false),
+        (1, [4, 2, 512], [77, 77], Mask::Causal, true),
+        (1, [2, 1, 512], [50, 90], Mask::Bidirectional, true),
+        (1, [2, 1, 512], [50, 90], Mask::Causal, false),
+        (1, [2, 2, 512], [110, 110], Mask::Back(40), true),
+        (1, [1, 1, 512], [1, 1], Mask::Bidirectional, false),
+    ] {
+        check(&c, &FLASH_MMA512, &mut rng);
     }
 }

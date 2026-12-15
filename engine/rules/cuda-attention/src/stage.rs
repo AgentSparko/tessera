@@ -86,6 +86,21 @@ pub fn page_shift(kept: &'static dyn Layout) -> usize {
     }
 }
 
+/// Requires plain query and output, and matching key and value.
+pub fn io_forms(rule: &str, [q, y, k, v]: [&dyn Stored; 4]) -> Result<(), String> {
+    if !super::plain_io(q) || !super::plain_io(y) {
+        return Err(format!("{rule} query and output require f32 or bf16"));
+    }
+    if k.name() != v.name() {
+        return Err(format!(
+            "key form {} and value form {} differ",
+            k.name(),
+            v.name()
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn kept_stride(
     kept: &'static dyn Layout,
     context: usize,

@@ -1,6 +1,6 @@
 //! CUDA split-K GQA decode and verify attention for D=512.
 
-use super::{KeptSpan, LOCAL, io_match, parse_span, plain_io, wave_splits};
+use super::{KeptSpan, LOCAL, io_forms, io_match, parse_span, wave_splits};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
 use tessera_graph::{Attend, DimName, Op, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
@@ -416,16 +416,9 @@ fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return Some(Err(format!("rows {} outside 1..{max_rows}", span.rows)));
     }
     let (q_form, y_form) = (tree.node(q).form, node.form);
-    if !plain_io(q_form) || !plain_io(y_form) {
-        return Some(Err("gqa512 query and output require f32 or bf16".into()));
-    }
     let (kv_form, v_form) = (kv_read(tree.node(k).form), kv_read(tree.node(v).form));
-    if kv_form.name() != v_form.name() {
-        return Some(Err(format!(
-            "key form {} and value form {} differ",
-            kv_form.name(),
-            v_form.name()
-        )));
+    if let Err(e) = io_forms("gqa512", [q_form, y_form, kv_form, v_form]) {
+        return Some(Err(e));
     }
     let (sinks, sink_mode) = match a.sinks_arg() {
         Some(si) => {
