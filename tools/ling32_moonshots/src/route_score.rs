@@ -481,15 +481,15 @@ fn big_shifted_cmp(terms: &[(i8, TailKind)], max_y: f32) -> Ordering {
                 unreachable!()
             };
             let d_scaled = f32_scaled(y, p).sub(&m_scaled);
+            let p_up = (p as f64).next_up();
             let (e_lo, e_hi) = if d_scaled.is_zero() {
                 (one_p.clone(), one_p.clone())
-            } else if sub_down(f64::from(max_y), f64::from(y)) > mul_up(add_up(p as f64, 4.0), 0.70)
-            {
+            } else if sub_down(f64::from(max_y), f64::from(y)) > mul_up(add_up(p_up, 4.0), 0.70) {
                 (BigUint::zero(), BigUint::from_u64(1))
             } else {
                 big_exp_neg(&d_scaled, p)
             };
-            let (t_lo, t_hi) = if mul_down(f64::from(-y), 1.442) > add_up(p as f64, 2.0) {
+            let (t_lo, t_hi) = if mul_down(f64::from(-y), 1.442) > add_up(p_up, 2.0) {
                 (e_lo.sub_sat_one(), e_hi)
             } else {
                 let (ey_lo, ey_hi) = big_exp_neg(&f32_scaled(y, p), p);
