@@ -1,6 +1,6 @@
 //! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
 
-use tessera_device::{f32_only, io_defs};
+use tessera_device::{f32_only, io_defs, sm_arch};
 use tessera_graph::{DimName, Order};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
@@ -63,26 +63,13 @@ pub fn pre_entry(nt: usize, k2: u32, split: bool) -> &'static str {
     NAMES[nt.ilog2() as usize - 2][ki][usize::from(split)]
 }
 
-/// A8 mode of a dense prefill site.
-pub fn dense_mode(tree: &Tree, mm: T, d: &Dense) -> u32 {
+/// A8 mode of a dense prefill site, 0 under MXFP8.
+pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
     let rows = tree.size(DimName::Rows).unwrap_or(d.m as u64);
     let target = Target {
         rows,
         chip: &tree.chip,
     };
-    let kernel = if d.turned() {
-        "trellis_turned"
-    } else {
-        "trellis_mma"
-    };
-    // A set `mx8_f16` keeps the MXFP8 path.
-    if tree
-        .knobs
-        .lookup_at(kernel, "mx8_f16", &target)
-        .is_some_and(|v| v != 0)
-    {
-        return 0;
-    }
     let on = if d.turned() {
         let t = TurnedA8::at(&tree.knobs, target);
         [t.a8(), t.a8_scale()]
@@ -90,7 +77,12 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense) -> u32 {
         let t = MmaA8::at(&tree.knobs, target);
         [t.a8(), t.a8_scale()]
     };
-    let ok = [d.turned(), tree.compute_at(mm) == Compute::Bf16];
+    // MXFP8 tiles need sm_120 or later.
+    let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let ok = [
+        d.turned() && !mx8_tile,
+        tree.compute_at(mm) == Compute::Bf16,
+    ];
     mode(on, &tree.chip, [d.k2, d.book], ok, d.k)
 }
 

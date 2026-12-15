@@ -165,20 +165,17 @@ fn dtr_source(t: &TrellisMma) -> Source {
     trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
 }
 
-fn trellis_name(form: &dyn Stored, rocm: bool, turned: bool, pre: Option<bool>) -> &'static str {
-    let base = match (rocm, turned, pre) {
-        (true, true, None) => "rocm_trellis_turned",
-        (true, false, None) => "rocm_trellis_mma",
-        (false, true, None) => "trellis_turned",
-        (false, false, None) => "trellis_mma",
-        (true, true, Some(_)) => "rocm_trellis_pf",
-        (true, false, Some(_)) => "rocm_trellis_plain_pf",
-        (false, true, Some(true)) => "trellis_turned_pf",
-        (false, false, Some(true)) => "trellis_mma_pf",
-        (false, true, Some(false)) => "trellis_turned_f16",
-        (false, false, Some(false)) => "trellis_mma_f16",
+/// Kernel name. `pre`: 0 fp16, 1 MXFP8, 2 int8.
+fn trellis_name(form: &dyn Stored, rocm: bool, turned: bool, pre: Option<u32>) -> &'static str {
+    let [plain, rotated] = match (rocm, pre) {
+        (true, None) => ["rocm_trellis_mma", "rocm_trellis_turned"],
+        (true, Some(_)) => ["rocm_trellis_plain_pf", "rocm_trellis_pf"],
+        (false, None) => ["trellis_mma", "trellis_turned"],
+        (false, Some(0)) => ["trellis_mma_f16", "trellis_turned_f16"],
+        (false, Some(1)) => ["trellis_mma_pf", "trellis_turned_pf"],
+        (false, Some(_)) => ["trellis_mma_a8", "trellis_turned_a8"],
     };
-    form.suffixed(base)
+    form.suffixed(if turned { rotated } else { plain })
 }
 
 macro_rules! dtr_mma_kernel {
@@ -562,7 +559,9 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
 dtr_mma_kernel! {
     /// Prefill dense trellis matmul from pre-rotated input blocks.
     struct TrellisPreMma {
-        name: |t: &TrellisPreMma| trellis_name(t.form, t.rocm.is_some(), t.turned, Some(t.mx8)),
+        name: |t: &TrellisPreMma| {
+            trellis_name(t.form, t.rocm.is_some(), t.turned, Some(u32::from(t.mx8) + 2 * t.a8.min(1)))
+        },
         accepts: pre_mma_accepts,
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),

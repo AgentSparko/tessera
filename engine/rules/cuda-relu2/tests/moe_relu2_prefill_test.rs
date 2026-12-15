@@ -370,8 +370,11 @@ fn r2_needs_and_smem() {
 /// A8 needs int8 `mma.sync` and `cp.async`, so sm_86 qualifies.
 #[test]
 fn a8_ampere_select() {
-    let f = "trellis_k2p5_pmul1x_f16";
-    let mut dev = r2_dev(&Platform::preset("cuda", "sm_86").unwrap(), f, f, false);
+    let (f, plat) = (
+        "trellis_k2p5_pmul1x_f16",
+        Platform::preset("cuda", "sm_86").unwrap(),
+    );
+    let mut dev = r2_dev(&plat, f, f, false);
     dev.knobs = pf_knobs(&[("a8", 1)]);
     let (g, at) = (
         ergo_moe_graph(R2Cfg::new(8, 2, 256, 256, false, false, false)),
@@ -388,6 +391,30 @@ fn a8_ampere_select() {
         knobs.iter().any(|k| k.kernel == R2_PF && k.name == "a8"),
         "{knobs:?}"
     );
+    // Dense keeps A8 where MXFP8 cannot serve it.
+    for f in [f, "trellis_k3_pmul1x_f16"] {
+        let mut dev = tessera_rule_cases::testing::trellis::pinned(&plat, Compute::Bf16, f);
+        for kv in ["a8=1", "a8_scale=1", "mx8_f16=1"] {
+            dev.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
+        }
+        let g = tessera_testkit::graphs::turned(&[tessera_graph::Dim::bounded(Rows, 256)]);
+        let plan = lower(&g, 0, &[(Rows, 130)], &dev).unwrap();
+        let a8 = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("trellis_turned_a8"));
+        let a8 = a8.unwrap_or_else(|| panic!("{f}: no A8 step"));
+        assert!(step_text(a8).contains("#define DTR_FORCE_FP16 1"), "{f}");
+        let knobs = tessera_lower::explain(&g, 0, &[(Rows, 130)], &dev)
+            .unwrap()
+            .knobs;
+        let read = |n: &str| {
+            knobs
+                .iter()
+                .any(|k| k.kernel == "trellis_turned" && k.name == n)
+        };
+        assert!(read("a8") && read("a8_scale"), "{knobs:?}");
+    }
 }
 
 #[test]
