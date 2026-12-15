@@ -7,7 +7,7 @@ use tessera_engine_hooks::{Hooks, TapsBuf};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::{Pins, Settings, form::F32_FORM, kept};
-use tessera_models::{dflash, mla};
+use tessera_models::{dflash, glm53f, mla};
 use tessera_run_device::testing::runs;
 use tessera_speculate::Speculate;
 use tessera_testkit::{Noise, weights};
@@ -211,6 +211,37 @@ pub fn run_tree_checks() {
             let (psl, pslp, _) = run_logits(&s, dg, dw, map, 0, true, sreq(8));
             let (pst, pstp, psd) = run_logits(&s, dg, dw, map, 12, true, sreq(8));
             assert!(psd > 0 && pst == psl && ok(&pstp, &pslp));
+        }
+    }
+    // Stateful GLM-5.3-Flash KDA + DSA tree-verify parity.
+    let mut gcfg = glm53f::Config::glm53f_small();
+    (gcfg.stack.max_seqs, gcfg.stack.max_context) = (1, ctx as u64);
+    (gcfg.stack.taps, gcfg.tree_verify) = (vec![1, 2], true);
+    let gspec = target_spec(gcfg.stack.vocab, gcfg.stack.hidden, 2, false);
+    let mut gdc = dflash::Config::toy(&gspec, 4, 0, 1, ctx as u64);
+    gdc.bridge = dc.bridge;
+    let (gg, gdg) = (
+        glm53f::stepper::<glm53f::Plain>(&gcfg),
+        dflash::stepper::<Norm>(&gdc),
+    );
+    let (gw, gdw) = (weights(&gg, &mut Noise(47)), weights(&gdg, &mut Noise(53)));
+    let gp = (&gg, gw.as_slice(), &gdg, gdw.as_slice());
+    let gpr = [3u32, 9, 4, 11, 2, 7, 1, 8, 5, 12];
+    for s in runs() {
+        for kept in [kept::DENSE as &dyn kept::Layout, &kept::PAGED16] {
+            let env = (ctx, kept, &s);
+            let (gl, _, _) = run_sp(gp, env, (0, false, 0), req(&gpr, 10));
+            let (gt, _, gd) = run_sp(gp, env, (12, false, 0), req(&gpr, 10));
+            assert!(gd > 0 && gt == gl);
+            let gsr = || {
+                let mut sr = req(&gpr, 8);
+                sr.sampling = sreq(8).sampling;
+                sr.logprobs = Some(2);
+                sr
+            };
+            let (cl, clp, _) = run_sp(gp, env, (0, true, 500), gsr());
+            let (ct, ctp, cd) = run_sp(gp, env, (12, true, 500), gsr());
+            assert!(cd > 0 && ct == cl && ok(&ctp, &clp));
         }
     }
 }

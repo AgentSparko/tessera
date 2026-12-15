@@ -3,8 +3,8 @@
 use crate::{match_conv, match_kda};
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Step, T, Tree, ZoneKind, small,
-    source,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Shape, Step, T, Tree, ZoneKind,
+    small, source,
 };
 
 /// CPU tree-topology KDA/GDN recurrence with 5-slot COW buffer.
@@ -44,23 +44,39 @@ fn cpu_tree_kda_body(
     let base = sh as u64 * key_width as u64 * width as u64 + j as u64;
     let mut col = [0.0f32; 128];
     let mut cow = [0.0f32; 640];
-    let mut rem = [0u32; 32];
-    let mut nslot = [255u32; 32];
-    for idx in 0u32..32u32 {
+    let mut rem = [0u32; 64];
+    let mut nslot = [255u32; 64];
+    for idx in 0u32..64u32 {
         rem[idx as usize] = 0u32;
         nslot[idx as usize] = 255u32;
     }
     let cap = if rows < max_rows { rows } else { max_rows };
-    let lim = if cap < 32u32 { cap } else { 32u32 };
-    let mut active = 0u32;
+    let lim = if cap < 64u32 { cap } else { 64u32 };
+    let mut act_lo = 0u32;
+    let mut act_hi = 0u32;
     for r in 0u32..lim {
         if slots[r as u64] == s {
             let p = parents[r as u64];
+            let mut ok = 0u32;
             if p == 0xffff_ffffu32 {
-                active = active | (1u32 << r);
-            } else if p < r && ((active >> p) & 1u32) != 0u32 {
-                active = active | (1u32 << r);
-                rem[p as usize] += 1u32;
+                ok = 1u32;
+            } else if p < r {
+                let pa = if p < 32u32 {
+                    (act_lo >> p) & 1u32
+                } else {
+                    (act_hi >> (p - 32u32)) & 1u32
+                };
+                if pa != 0u32 {
+                    ok = 1u32;
+                    rem[p as usize] += 1u32;
+                }
+            }
+            if ok != 0u32 {
+                if r < 32u32 {
+                    act_lo = act_lo | (1u32 << r);
+                } else {
+                    act_hi = act_hi | (1u32 << (r - 32u32));
+                }
             }
         }
     }
@@ -70,11 +86,16 @@ fn cpu_tree_kda_body(
     let mut loaded = 0u32;
     for r in 0u32..lim {
         let r_slot = slots[r as u64];
+        let r_act = if r < 32u32 {
+            (act_lo >> r) & 1u32
+        } else {
+            (act_hi >> (r - 32u32)) & 1u32
+        };
         if r_slot != s {
             if s == 0u32 && r_slot >= seqs {
                 out[(r as u64 * heads as u64 + h as u64) * width as u64 + j as u64] = 0.0f32;
             }
-        } else if ((active >> r) & 1u32) == 0u32 {
+        } else if r_act == 0u32 {
             out[(r as u64 * heads as u64 + h as u64) * width as u64 + j as u64] = 0.0f32;
         } else {
             let p = parents[r as u64];
@@ -154,13 +175,13 @@ fn cpu_tree_kda_body(
                         nslot[p as usize] = 255u32;
                     }
                 } else {
-                    let mut anc = [0u32; 32];
+                    let mut anc = [0u32; 64];
                     let mut n_anc = 0u32;
                     let mut cur = p;
                     let mut done = 0u32;
                     let mut bmode = 2u32;
                     let mut bsl = 255u32;
-                    for _walk in 0u32..32u32 {
+                    for _walk in 0u32..64u32 {
                         if done == 0u32 {
                             let cs = nslot[cur as usize];
                             if cs < 5u32 {
@@ -270,13 +291,31 @@ fn cpu_tree_conv_body(
     let w_base = c as u64 * taps as u64;
     let seqs = jobs / width;
     let cap = if rows < max_rows { rows } else { max_rows };
-    let lim = if cap < 32u32 { cap } else { 32u32 };
-    let mut active = 0u32;
+    let lim = if cap < 64u32 { cap } else { 64u32 };
+    let mut act_lo = 0u32;
+    let mut act_hi = 0u32;
     for r in 0u32..lim {
         if slots[r as u64] == s {
             let p = parents[r as u64];
-            if p == 0xffff_ffffu32 || (p < r && ((active >> p) & 1u32) != 0u32) {
-                active = active | (1u32 << r);
+            let mut ok = 0u32;
+            if p == 0xffff_ffffu32 {
+                ok = 1u32;
+            } else if p < r {
+                let pa = if p < 32u32 {
+                    (act_lo >> p) & 1u32
+                } else {
+                    (act_hi >> (p - 32u32)) & 1u32
+                };
+                if pa != 0u32 {
+                    ok = 1u32;
+                }
+            }
+            if ok != 0u32 {
+                if r < 32u32 {
+                    act_lo = act_lo | (1u32 << r);
+                } else {
+                    act_hi = act_hi | (1u32 << (r - 32u32));
+                }
             }
         }
     }
@@ -284,11 +323,16 @@ fn cpu_tree_conv_body(
     let mut last_r = 0xffff_ffffu32;
     for r in 0u32..lim {
         let r_slot = slots[r as u64];
+        let r_act = if r < 32u32 {
+            (act_lo >> r) & 1u32
+        } else {
+            (act_hi >> (r - 32u32)) & 1u32
+        };
         if r_slot != s {
             if s == 0u32 && r_slot >= seqs {
                 out[r as u64 * width as u64 + c as u64] = 0.0f32;
             }
-        } else if ((active >> r) & 1u32) == 0u32 {
+        } else if r_act == 0u32 {
             out[r as u64 * width as u64 + c as u64] = 0.0f32;
         } else {
             let mut cur = r;
@@ -358,17 +402,18 @@ fn cpu_tree_conv_body(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     crate = tessera_lower,
-    name = "cpu_tree_kda_rows",
+    name = self.name(),
     sizes = vec![self.seqs, self.rows.most(), self.heads, self.width],
     work = self.out() * self.key_width * 4,
     guess = GUESS,
-    runs_on = ZoneKind::Cpu,
-    source = source("cpu_tree_kda_rows", self.body()),
+    runs_on = self.zone,
+    source = source(self.name(), self.body()),
     launches = kda_launches,
     commit = kda_commit,
     no_spare,
 )]
 struct CpuTreeKda {
+    zone: ZoneKind,
     scale: f32,
     seqs: usize,
     rows: Extent,
@@ -381,6 +426,14 @@ struct CpuTreeKda {
 }
 
 impl CpuTreeKda {
+    fn name(&self) -> &'static str {
+        if self.zone == ZoneKind::Cpu {
+            "cpu_tree_kda_rows"
+        } else {
+            "tree_kda_rows"
+        }
+    }
+
     fn out(&self) -> usize {
         self.rows.most() * self.heads * self.width
     }
@@ -417,31 +470,44 @@ fn kda_launches(k: &CpuTreeKda, step: &Step) -> Vec<Launch> {
         Arg::count(jobs),
         Arg::value(&k.scale),
     ]);
-    vec![Launch {
-        args,
-        shape: small(jobs),
-    }]
+    let shape = if k.zone == ZoneKind::Cpu {
+        small(jobs)
+    } else {
+        Shape::Line(jobs)
+    };
+    vec![Launch { args, shape }]
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     crate = tessera_lower,
-    name = "cpu_tree_conv_rows",
+    name = self.name(),
     sizes = vec![self.seqs, self.rows.most(), self.width, self.taps],
     work = self.rows.most() * self.width * self.taps * 2,
     guess = GUESS,
-    runs_on = ZoneKind::Cpu,
-    source = source("cpu_tree_conv_rows", cpu_tree_conv_body_ir(self.width as u32, self.taps as u32)),
+    runs_on = self.zone,
+    source = source(self.name(), cpu_tree_conv_body_ir(self.width as u32, self.taps as u32)),
     launches = conv_launches,
     commit = conv_commit,
     no_spare,
 )]
 struct CpuTreeConv {
+    zone: ZoneKind,
     seqs: usize,
     rows: Extent,
     width: usize,
     taps: usize,
     keeping: Keeping,
+}
+
+impl CpuTreeConv {
+    fn name(&self) -> &'static str {
+        if self.zone == ZoneKind::Cpu {
+            "cpu_tree_conv_rows"
+        } else {
+            "tree_conv_rows"
+        }
+    }
 }
 
 fn conv_commit(k: &CpuTreeConv) -> Option<KernelRef> {
@@ -459,15 +525,18 @@ fn conv_launches(k: &CpuTreeConv, step: &Step) -> Vec<Launch> {
         Arg::size(k.rows),
         Arg::count(usize::from(k.keeping != Keeping::Peeks)),
     ]);
-    vec![Launch {
-        args,
-        shape: small(jobs),
-    }]
+    let shape = if k.zone == ZoneKind::Cpu {
+        small(jobs)
+    } else {
+        Shape::Line(jobs)
+    };
+    vec![Launch { args, shape }]
 }
 
-fn on_kda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_kda(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sp = match_kda(tree, at, true)?;
     let kernel = CpuTreeKda {
+        zone,
         scale: sp.scale,
         seqs: sp.seqs,
         rows: sp.rows,
@@ -481,9 +550,10 @@ fn on_kda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, sp.reads, kernel.out())])
 }
 
-fn on_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_conv(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sp = match_conv(tree, at, true)?;
     let kernel = CpuTreeConv {
+        zone,
         seqs: sp.seqs,
         rows: sp.rows,
         width: sp.width,
@@ -497,5 +567,30 @@ fn on_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-tessera_lower::rule!("cpu_tree_kda_rows", on_kda);
-tessera_lower::rule!("cpu_tree_conv_rows", on_conv);
+macro_rules! register_pair {
+    ($cpu:literal, $gpu:literal, $f:ident, $cpu_fn:ident, $gpu_fn:ident) => {
+        fn $cpu_fn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+            $f(ZoneKind::Cpu, tree, at)
+        }
+        fn $gpu_fn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+            $f(ZoneKind::Gpu, tree, at)
+        }
+        tessera_lower::rule!($cpu, $cpu_fn);
+        tessera_lower::rule!($gpu, $gpu_fn);
+    };
+}
+
+register_pair!(
+    "cpu_tree_kda_rows",
+    "tree_kda_rows",
+    propose_kda,
+    on_kda,
+    on_kda_gpu
+);
+register_pair!(
+    "cpu_tree_conv_rows",
+    "tree_conv_rows",
+    propose_conv,
+    on_conv,
+    on_conv_gpu
+);

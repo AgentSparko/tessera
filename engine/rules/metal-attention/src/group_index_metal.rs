@@ -200,6 +200,9 @@ fn batch_launches(k: &MetalGroupBatch, step: &Step) -> Vec<Launch> {
 /// Lowers ragged `Op::GroupIndex` to native Metal kernels.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::GroupIndex = tree.site(at)?;
+    if site.cfg.tree {
+        return None;
+    }
     let state = site.state?;
     let ([_, gk], _) = state;
     if site.rows.runtime() {

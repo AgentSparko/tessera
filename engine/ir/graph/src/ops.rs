@@ -111,7 +111,7 @@ ops! {
     }
     /// Compressed group DSA indexer returning candidate token indices.
     GroupIndex(gi: GroupIndex) => {
-        args: 7 + usize::from(gi.raw_state.is_some()),
+        args: 7 + usize::from(gi.raw_state.is_some()) + 2 * usize::from(gi.tree),
         reduces: true,
         appends: gi.group_cache.is_some(),
         state: gi.raw_state,

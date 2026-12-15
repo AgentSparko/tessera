@@ -395,10 +395,12 @@ pub struct GroupIndex {
     pub cfg: tessera_graph::GroupIndex,
     /// `[q, hw, kv, kg, ape, k_norm]`.
     pub reads: [T; 6],
-    /// Whole-sequence positions `[Seqs, Context]`.
+    /// Whole-sequence positions `[Seqs, Context]` or ragged logical positions `[Rows]`.
     pub positions: T,
     /// Ragged kept caches `[raw_state, group_cache]` and `slots`.
     pub state: Option<([u32; 2], T)>,
+    /// Tree-verify `[kv_positions, parents]` when `cfg.tree` is set.
+    pub tree: Option<[T; 2]>,
     pub seqs: usize,
     pub rows: Extent,
     pub context: usize,
@@ -424,10 +426,35 @@ impl Pattern for GroupIndex {
             return None;
         };
         if let (Some(rk), Some(gk)) = (cfg.raw_state, cfg.group_cache) {
-            let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = node.args[..] else {
-                return None;
+            let (reads, slots, positions, tree_ids) = if cfg.tree {
+                let [
+                    q_t,
+                    hw_t,
+                    kv_t,
+                    kg_t,
+                    ape_t,
+                    kn_t,
+                    slots,
+                    positions,
+                    kv_pos,
+                    parents,
+                ] = node.args[..]
+                else {
+                    return None;
+                };
+                (
+                    [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+                    slots,
+                    positions,
+                    Some([kv_pos, parents]),
+                )
+            } else {
+                let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = node.args[..] else {
+                    return None;
+                };
+                ([q_t, hw_t, kv_t, kg_t, ape_t, kn_t], slots, positions, None)
             };
-            let q = tree.node(q_t);
+            let q = tree.node(reads[0]);
             let &[_, heads, dim] = &q.shape[..] else {
                 return None;
             };
@@ -435,9 +462,10 @@ impl Pattern for GroupIndex {
             let (seqs, context) = (fixed[0], fixed[1]);
             return Some(Self {
                 cfg: *cfg,
-                reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+                reads,
                 positions,
                 state: Some(([rk, gk], slots)),
+                tree: tree_ids,
                 seqs,
                 rows: q.extents[0],
                 context,
@@ -460,6 +488,7 @@ impl Pattern for GroupIndex {
             reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
             positions,
             state: None,
+            tree: None,
             seqs,
             rows: q.extents[1],
             context: ctx,

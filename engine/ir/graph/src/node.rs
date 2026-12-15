@@ -277,6 +277,9 @@ pub struct GroupIndex {
     /// Kept compressed group key cache `[Seqs, Context, D / ratio]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_cache: Option<u32>,
+    /// Tree-verify mode: takes `kv_positions` (`[Rows]`) and `parents` (`[Rows]`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
 }
 
 /// Hierarchical compressed attention: block compressor, sliding window, sinks.
@@ -634,6 +637,8 @@ pub enum Role {
     RopePositions,
     /// Per-row `[base, mask_lo, mask_hi]` tree ancestor mask.
     TreeMeta,
+    /// Per-row parent index in a speculative tree (`u32::MAX` for root).
+    TreeParents,
     /// Source KV positions for snapshot compaction.
     CompactSrc,
     /// Destination KV positions for snapshot compaction.

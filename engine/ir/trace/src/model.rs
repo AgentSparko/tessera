@@ -364,6 +364,7 @@ impl Model {
         let op = Op::GroupIndex(GroupIndex {
             raw_state: None,
             group_cache: None,
+            tree: false,
             ..cfg
         });
         push(&self.g, op, &args)
@@ -380,6 +381,7 @@ impl Model {
         let op = Op::GroupIndex(GroupIndex {
             raw_state: Some(raw_state.0),
             group_cache: Some(group_cache.0),
+            tree: false,
             ..cfg
         });
         push(
@@ -387,6 +389,38 @@ impl Model {
             op,
             &[
                 inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], slots, positions,
+            ],
+        )
+    }
+
+    /// Tree-verify compressed group DSA indexer returning KV-indexed candidates.
+    pub fn group_index_tree(
+        &self,
+        cfg: GroupIndex,
+        inputs: [&Tensor; 6],
+        [slots, rope_positions, kv_positions, parents]: [&Tensor; 4],
+        [raw_state, group_cache]: [&Kept; 2],
+    ) -> Tensor {
+        let op = Op::GroupIndex(GroupIndex {
+            raw_state: Some(raw_state.0),
+            group_cache: Some(group_cache.0),
+            tree: true,
+            ..cfg
+        });
+        push(
+            &self.g,
+            op,
+            &[
+                inputs[0],
+                inputs[1],
+                inputs[2],
+                inputs[3],
+                inputs[4],
+                inputs[5],
+                slots,
+                rope_positions,
+                kv_positions,
+                parents,
             ],
         )
     }

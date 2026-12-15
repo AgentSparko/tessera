@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules"
 
 [dependencies]
+tessera-attention = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }

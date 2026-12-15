@@ -900,6 +900,7 @@ mod group_step {
             candidate_topk: spec.cand_topk as u32,
             raw_state: Some(0),
             group_cache: Some(1),
+            tree: false,
         };
         let ty = TensorType::new(
             vec![Rows.into(), DimExpr::Const(spec.cand_topk)],

@@ -3977,6 +3977,7 @@ dependencies = [
 name = "tessera-tree-attn"
 version = "0.1.0"
 dependencies = [
+ "tessera-attention",
  "tessera-codegen",
  "tessera-device",
  "tessera-graph",

@@ -1,6 +1,6 @@
 //! Zero-spill CUDA tree-topology KDA/GDN lowering rule.
 
-use crate::{io_match, match_kda};
+use crate::{MAX_NODES, io_match, match_kda};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -44,7 +44,7 @@ fn kda_smem(v_tile: usize, cow_slots: usize) -> usize {
     let cow = cow_slots * 32 * threads * 4;
     let qkg = 3 * 4 * 32 * 4;
     let red = 2 * 4 * v_tile * 4;
-    let meta = 2 * 4 + 7 * 32;
+    let meta = 8 + 4 + 7 * MAX_NODES;
     (cow + qkg + red + meta).next_multiple_of(16)
 }
 

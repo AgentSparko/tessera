@@ -8,6 +8,7 @@ mod flash_mma;
 mod flash_mma512;
 mod gqa512;
 mod group_index;
+mod group_tree;
 mod split_q;
 mod stage;
 #[cfg(test)]

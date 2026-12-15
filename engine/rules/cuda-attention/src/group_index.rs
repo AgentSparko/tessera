@@ -1,7 +1,7 @@
 //! CUDA Tensor-Core compressed group DSA indexer rule.
 
 use super::stage::{kept_stride, page_shift};
-use super::{LOCAL, io_match, plain_io};
+use super::{MLA_COMMON_CUH, io_match, plain_io};
 use tessera_attention::group_plan::{
     GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts,
 };
@@ -13,9 +13,14 @@ use tessera_lower::{
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
+const GI_COMMON_CUH: &str = include_str!("group_index_common.cuh");
+pub(crate) const GI_LOCAL: &[(&str, &str)] = &[
+    ("mla_common.cuh", MLA_COMMON_CUH),
+    ("group_index_common.cuh", GI_COMMON_CUH),
+];
 const THREADS: usize = 128;
-const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
-const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
+pub(crate) const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
+pub(crate) const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
 
 tessera_registry::knob_table! {
     kernel "fast_group_index";
@@ -28,9 +33,9 @@ tessera_registry::knob_table! {
     mx8 = 1, knob 0..=1;
 }
 
-tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, LOCAL));
+tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, GI_LOCAL));
 
-fn gi_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
+pub(crate) fn gi_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
     let text = tessera_device::cuda_prefixed(gi_text(), def);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
@@ -38,7 +43,7 @@ fn gi_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source 
     }
 }
 
-fn g_fmt_of(form: &dyn Stored) -> u8 {
+pub(crate) fn g_fmt_of(form: &dyn Stored) -> u8 {
     match form.name() {
         "fp8" => 2,
         "bf16" => 1,
@@ -46,7 +51,7 @@ fn g_fmt_of(form: &dyn Stored) -> u8 {
     }
 }
 
-fn g_match(fmt: u8, form: &dyn Stored) -> bool {
+pub(crate) fn g_match(fmt: u8, form: &dyn Stored) -> bool {
     match fmt {
         2 => form.name() == "fp8",
         1 => form.name() == "bf16",
@@ -54,7 +59,7 @@ fn g_match(fmt: u8, form: &dyn Stored) -> bool {
     }
 }
 
-fn g_bytes(fmt: u8) -> usize {
+pub(crate) fn g_bytes(fmt: u8) -> usize {
     match fmt {
         2 => 1,
         1 => 2,
@@ -89,7 +94,7 @@ struct FastGroupPool {
     min_blocks: Option<u32>,
 }
 
-fn gpool_needs() -> Needs {
+pub(crate) fn gpool_needs() -> Needs {
     needs(Backend::Cuda, 1024, 128)
 }
 
@@ -167,18 +172,22 @@ struct FastGroupBatch {
     min_blocks: Option<u32>,
 }
 
-fn gbatch_needs(k: &FastGroupBatch) -> Needs {
-    let smem = if k.mx8 {
+pub(crate) fn batch_needs(tc: bool, mx8: bool) -> Needs {
+    let smem = if mx8 {
         QT_MX8_SMEM
-    } else if k.tc {
+    } else if tc {
         QT_SMEM
     } else {
-        1088
+        1_280
     };
     Needs {
-        fp16_tile: k.tc,
+        fp16_tile: tc,
         ..needs(Backend::Cuda, smem, 256)
     }
+}
+
+fn gbatch_needs(k: &FastGroupBatch) -> Needs {
+    batch_needs(k.tc, k.mx8)
 }
 
 fn gbatch_emits(_: &FastGroupBatch, form: &dyn Stored) -> bool {
@@ -196,16 +205,15 @@ fn gbatch_accepts(k: &FastGroupBatch, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn gbatch_load(k: &FastGroupBatch, _: usize) -> Option<Load> {
-    let p = &k.p;
-    let bx = p.score_blocks(k.tc);
-    let by = if k.tc { p.rows.div_ceil(8) } else { p.rows };
-    let group = if k.tc { 256 } else { 128 };
-    let bytes = (by * p.max_groups * p.dim * g_bytes(k.g_fmt)) as f64;
+pub(crate) fn batch_load(p: &GroupPick, tc: bool, g_fmt: u8) -> Option<Load> {
+    let bx = p.score_blocks(tc);
+    let by = if tc { p.rows.div_ceil(8) } else { p.rows };
+    let group = if tc { 256 } else { 128 };
+    let bytes = (by * p.max_groups * p.dim * g_bytes(g_fmt)) as f64;
     Some(Load {
         threads: bx.max(1) * by.max(1) * group,
         group,
-        trips: if k.tc {
+        trips: if tc {
             p.tile_groups.div_ceil(32) as f64
         } else {
             8.0
@@ -215,6 +223,10 @@ fn gbatch_load(k: &FastGroupBatch, _: usize) -> Option<Load> {
         flight: 1024.0,
         ..Load::default()
     })
+}
+
+fn gbatch_load(k: &FastGroupBatch, _: usize) -> Option<Load> {
+    batch_load(&k.p, k.tc, k.g_fmt)
 }
 
 fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
@@ -237,6 +249,9 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
 /// Lowers ragged `Op::GroupIndex` to Tensor-Core CUDA kernels.
 fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let site: sites::GroupIndex = tree.site(at)?;
+    if site.cfg.tree {
+        return super::group_tree::check_tree(tree, &site);
+    }
     let state = site.state?;
     let ([_, gk], _) = state;
     if site.rows.runtime() {

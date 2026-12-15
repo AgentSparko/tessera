@@ -35,7 +35,7 @@ fn pt<const N: usize>(ds: [DimName; N], dt: DType) -> Port {
 }
 
 fn dims(xs: &[(DimName, u64)]) -> Vec<Dim> {
-    let mut ds = vec![Dim::bounded(R, 16)];
+    let mut ds = vec![Dim::bounded(R, 64)];
     ds.extend(xs.iter().map(|&(n, v)| Dim::fixed(n, v)));
     ds
 }
@@ -126,7 +126,7 @@ fn run_pair(
 
 #[test]
 fn tree_kda_and_conv() {
-    assert_eq!(RULES.len(), 4);
+    assert_eq!(RULES.len(), 6);
     let (gk, gc) = (kda_g(4, 16, 16), conv_g(1, 32, F32));
     let ki = kins(16, DP.to_vec(), PA.to_vec(), 100);
     let mut knx = kins(16, vec![5; 16], vec![ROOT; 16], 200);
@@ -177,8 +177,12 @@ fn tree_kda_and_conv() {
         "cpu_tree_conv_rows",
     )];
     bks[0].0.backend = Pick::Cpu;
-    for s in runs().into_iter().filter(|s| s.backend == Pick::Gpu(Cuda)) {
-        bks.push((s, "cuda_tree_kda_rows", "cuda_tree_conv_rows"));
+    for s in runs() {
+        match s.backend {
+            Pick::Gpu(Cuda) => bks.push((s, "cuda_tree_kda_rows", "cuda_tree_conv_rows")),
+            Pick::Gpu(_) => bks.push((s, "tree_kda_rows", "tree_conv_rows")),
+            _ => {}
+        }
     }
     let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
     let comb_in = kins(16, vec![1; 16], cpa, 500);
@@ -251,5 +255,34 @@ fn tree_kda_and_conv() {
                 assert!(fa.iter().zip(fb).all(|(x, y)| (x - y).abs() < tol));
             }
         }
+    }
+
+    // 40-node (>32) tree parity across CPU, portable GPU, and CUDA.
+    let (mut pa40, mut dp40) = (Vec::with_capacity(40), Vec::with_capacity(40));
+    for i in 0..40u32 {
+        if i == 0 {
+            pa40.push(ROOT);
+            dp40.push(0);
+        } else {
+            let p = if i % 4 == 0 { i - 4 } else { i - 1 };
+            pa40.push(p);
+            dp40.push(dp40[p as usize] + 1);
+        }
+    }
+    let ki40 = kins(40, dp40.clone(), pa40.clone(), 900);
+    let kr40 = run_kept(&gk, &[], &mut Store::default(), 0, &ki40).unwrap();
+    let ci40 = cins(det(40 * 32, 901), dp40, pa40);
+    let cr40 = run_kept(
+        &gc,
+        std::slice::from_ref(&w),
+        &mut Store::default(),
+        0,
+        &ci40,
+    )
+    .unwrap();
+    for (s, kn, cn) in &bks {
+        let (ko40, _) = run_pair(s, &gk, (kn, None, 5, 40), (&ki40, &ki40));
+        let (co40, _) = run_pair(s, &gc, (cn, Some(&w), 1, 40), (&ci40, &ci40));
+        assert!(ok(&ko40, &kr40[0], 40 * 64) && ok(&co40, &cr40[0], 40 * 32));
     }
 }

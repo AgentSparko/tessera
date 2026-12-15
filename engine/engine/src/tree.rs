@@ -6,7 +6,7 @@ use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
 use tessera_graph::{EntryKind, Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{Slot, Wants};
+use tessera_lower::{PEEK, Slot, Wants};
 
 /// Discovered step entries: full, sparse, tree-verify, and KV compact.
 pub(crate) struct StepEntries {
@@ -17,7 +17,11 @@ pub(crate) struct StepEntries {
 }
 
 fn tree_fillable(role: Role) -> bool {
-    visual::fillable(role) || matches!(role, Role::RopePositions | Role::TreeMeta)
+    visual::fillable(role)
+        || matches!(
+            role,
+            Role::RopePositions | Role::TreeMeta | Role::TreeParents
+        )
 }
 
 fn compact_fillable(role: Role) -> bool {
@@ -74,6 +78,25 @@ fn pad_meta(src: &[u32], rows: usize, filled: usize) -> Vec<u32> {
     out.extend_from_slice(src);
     for _ in rows..filled {
         out.extend_from_slice(tail);
+    }
+    out
+}
+
+/// Ancestor bitmask width in `TreeMeta` (`lo | (hi << 32)`).
+const TREE_MASK_BITS: usize = u64::BITS as usize;
+
+fn parents_from_meta(meta: &[u32], rows: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let lo = u64::from(meta[r * 3 + 1]);
+        let hi = u64::from(meta[r * 3 + 2]);
+        let anc = lo | (hi << 32);
+        let strict = if r == 0 { 0 } else { anc & ((1u64 << r) - 1) };
+        out.push(if strict == 0 {
+            u32::MAX
+        } else {
+            63 - strict.leading_zeros()
+        });
     }
     out
 }
@@ -177,9 +200,28 @@ impl Engine {
         self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
+        if rows.len() > TREE_MASK_BITS {
+            return Err(Error::Rows);
+        }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (sizes, [filled, wanted]) =
-            launch_of(rows, &all, self.slots, self.context, self.row_bucket_ctx());
+        let (align, cap) = self.row_bucket_ctx();
+        let (mut sizes, [filled, wanted]) = launch_of(
+            rows,
+            &all,
+            self.slots,
+            self.context,
+            (align, cap.min(TREE_MASK_BITS)),
+        );
+        let peek = self.stateful;
+        let ins = &self.graph.entries[entry].inputs;
+        let slots_port = ins.iter().position(|p| p.role == Role::Slots);
+        if let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
+        if peek {
+            sizes.push((PEEK, 1));
+        }
+        let parents = parents_from_meta(tree_meta, rows.len());
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();
@@ -196,6 +238,7 @@ impl Engine {
                 Role::TreeMeta => {
                     Tensor::u32(vec![filled, 3], pad_meta(tree_meta, rows.len(), filled))
                 }
+                Role::TreeParents => Tensor::u32(vec![filled], pad_u32(&parents, filled)),
                 Role::Picks => {
                     let tail = (rows.len() - 1) as u32;
                     let picked = all.iter().copied().chain(std::iter::repeat(tail));
@@ -241,6 +284,14 @@ impl Engine {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };
+        self.verified = peek.then(|| crate::target::Verified {
+            rows: rows.len(),
+            filled,
+            solo: rows.iter().all(|r| r.slot == 0),
+            stale: false,
+            slots_port,
+            slots: rows.iter().map(|r| r.slot).collect(),
+        });
         self.runner
             .note("engine: tree_verify", start.elapsed().as_secs_f64());
         Ok(out)
@@ -307,6 +358,9 @@ impl Engine {
             &[],
             &self.device,
         )?;
+        if let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
         let tables = (plan.table, plan.index_table);
         self.runner.replan_shared(plan)?;
         self.upload_tables(tables)?;
