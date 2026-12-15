@@ -5,18 +5,20 @@ use tessera_graph::Bf16;
 /// Sentinel parent value for a tree root reading `state0`.
 pub const TREE_ROOT: u32 = u32::MAX;
 
-/// Scale-aware relative tolerance for `Compute::Bf16` vector-decay projections.
-pub const VD_BF16_REL_TOL: f32 = 8e-3;
-/// Absolute floor near zero for `Compute::Bf16` vector-decay projections.
-const VD_BF16_ABS_FLOOR: f32 = 1e-4;
+/// Conditioning-aware tolerance for BF16 `hi+lo` vector-decay projections.
+pub const VD_BF16_COND_TOL: f32 = 1e-4;
+/// Absolute floor near zero for BF16 `hi+lo` vector-decay projections.
+const VD_BF16_ABS_FLOOR: f32 = 1e-5;
 /// Scale-invariant cosine floor matching `Compute::Bf16` scalar WY.
 pub const VD_BF16_COS_MIN: f32 = 0.999;
 
-/// Scale-aware BF16 closeness gate.
-pub fn vd_bf16_close(got: f32, want: f32) -> bool {
+/// Conditioning-aware BF16 closeness gate using L1 term norm.
+pub fn vd_bf16_close(got: f32, want: f32, cond_l1: f32) -> bool {
     got.is_finite()
         && want.is_finite()
-        && (got - want).abs() <= VD_BF16_REL_TOL * want.abs() + VD_BF16_ABS_FLOOR
+        && cond_l1.is_finite()
+        && cond_l1 >= 0.0
+        && (got - want).abs() <= VD_BF16_COND_TOL * cond_l1 + VD_BF16_ABS_FLOOR
 }
 
 /// Single-head inputs for arbitrary-tree vector-decay KDA evaluation.
@@ -91,6 +93,9 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
                 .zip(&inp.decay[d_off..d_off + dk])
             {
                 *dst = par + raw;
+                if !fast_decay(*dst) {
+                    return serial_tree_kda(inp, leaf);
+                }
             }
         } else {
             c_buf[t].copy_from_slice(&inp.decay[d_off..d_off + dk]);
@@ -356,21 +361,58 @@ pub fn verify_vd_special() {
     assert_eq!(wyp.out, rfp.out);
     assert_eq!(wyp.leaf_state, rfp.leaf_state);
     assert!(wyp.out[dv].is_finite() && wyp.out[dv] > 1e13);
+    // Finite -52,-52 chain where exp(-104) underflows to zero.
+    let (mut qu, mut su) = (vec![0.0f32; 2 * dk], vec![0.0f32; dk * dv]);
+    (qu[dk], su[0]) = (1e20, 1e38);
+    let du = vec![-52.0f32; 2 * dk];
+    let inp_u = TreeWyInput {
+        q: &qu,
+        k: &kz[..2 * dk],
+        v: &vz[..2 * dv],
+        decay: &du,
+        rate: &[0.0, 0.0],
+        parents: &p2,
+        state0: &su,
+        scale: 1.0,
+        dk,
+        dv,
+    };
+    let (wyu, rfu) = (eval_vd_tree(&inp_u, 1), serial_tree_kda(&inp_u, 1));
+    assert_eq!(wyu.out, rfu.out);
+    assert_eq!(wyu.leaf_state, rfu.leaf_state);
+    assert!(wyu.out[dv].is_finite() && (wyu.out[dv] - 6.813_557e12).abs() / 6.813_557e12 < 1e-4);
+    for ts in [
+        &[(1.0, -1.0, 1024.0), (1.0, 0.0, -376.7085)][..],
+        &[
+            (1.0, -1.0, 16.03125),
+            (1.0, 0.0, -5.8975),
+            (-0.75, -0.3, 3.17159),
+            (0.5, -2.0, -7.25),
+        ],
+    ] {
+        let (g, w, l1) = verify_vd_bf16(ts);
+        assert!(vd_bf16_close(g, w, l1));
+    }
 }
 
-/// CPU model of `delta_tree_wy.cu` BF16 query rounding.
-pub fn verify_vd_bf16(state_scale: f32) -> (f32, f32) {
+fn bf16_hilo(x: f32) -> (f32, f32) {
+    let hi = f32::from(Bf16::from(x));
+    (hi, f32::from(Bf16::from(x - hi)))
+}
+
+/// CPU model of `delta_tree_wy.cu` BF16 `hi+lo` query projection.
+pub fn verify_vd_bf16(terms: &[(f32, f32, f32)]) -> (f32, f32, f32) {
     let (m, dk, dv) = (4usize, 128usize, 16usize);
-    let mut q = vec![0.0f32; m * dk];
-    q[0] = 1.0;
-    let mut state0 = vec![0.0f32; dk * dv];
-    state0[0] = state_scale;
-    let (k, v, decay, rate) = (
+    assert!(terms.len() <= dk);
+    let (mut q, mut state0, mut decay) = (
         vec![0.0f32; m * dk],
-        vec![0.0f32; m * dv],
-        vec![-1.0f32; m * dk],
-        vec![0.5f32; m],
+        vec![0.0f32; dk * dv],
+        vec![0.0f32; m * dk],
     );
+    for (d, &(qd, gd, sd)) in terms.iter().enumerate() {
+        (q[d], decay[d], state0[d * dv]) = (qd, gd, sd);
+    }
+    let (k, v, rate) = (vec![0.0f32; m * dk], vec![0.0f32; m * dv], vec![0.0f32; m]);
     let parents = [TREE_ROOT, 0, 1, 2];
     let inp = TreeWyInput {
         q: &q,
@@ -385,8 +427,14 @@ pub fn verify_vd_bf16(state_scale: f32) -> (f32, f32) {
         dv,
     };
     let rf = serial_tree_kda(&inp, 3);
-    // Device rounds `bf16(q) * exp(c_cum)` to BF16 before `Q_tilde * S_0`.
-    let q_bf = f32::from(Bf16::from(f32::from(Bf16::from(q[0])) * (-1.0f32).exp()));
-    let dev_model_out = q_bf * state0[0];
-    (dev_model_out, rf.out[0])
+    // Device splits `q*exp(c_cum)` and `s0` into BF16 `hi+lo` pairs.
+    let (mut hi_acc, mut lo_acc, mut cond_l1) = (0.0f32, 0.0f32, 0.0f32);
+    for d in 0..dk {
+        let (qt, s0) = (q[d] * decay[d].exp(), state0[d * dv]);
+        let ((qh, ql), (sh, sl)) = (bf16_hilo(qt), bf16_hilo(s0));
+        hi_acc += qh * sh + qh * sl;
+        lo_acc += ql * sh;
+        cond_l1 += (qt * s0).abs();
+    }
+    (hi_acc + lo_acc, rf.out[0], cond_l1)
 }

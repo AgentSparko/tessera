@@ -1,7 +1,7 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
 
 use tessera_cuda_delta::tree_wy_vd::{
-    TREE_ROOT, VD_BF16_COS_MIN, VD_BF16_REL_TOL, vd_bf16_close, verify_vd_bf16, verify_vd_special,
+    TREE_ROOT, VD_BF16_COND_TOL, VD_BF16_COS_MIN, vd_bf16_close, verify_vd_bf16, verify_vd_special,
     verify_vd_tree,
 };
 use tessera_gpukit::platform::Platform;
@@ -278,6 +278,24 @@ fn twy_cuda_parity() {
         }
         rok(rvd.as_mut(), &gvr, &mut svd, &bx, tag);
     }
+    // Seed (16, -5.875) and test 4-row cancellation.
+    let sp = |bx: &mut (T7, T7), i, sh: &[usize], pts: &[(usize, f32)]| {
+        let mut v = vec![0.0f32; sh.iter().product()];
+        for &(k, x) in pts {
+            v[k] = x;
+        }
+        (bx.0[i], bx.1[i]) = pack(sh, Bf, &v);
+    };
+    let (mut sd, mut c4) = (vdb(2, 0, 610, Some(0.0)), vdb(4, 2, 611, Some(0.0)));
+    sp(&mut sd, 0, &[2, 2, 128], &[(0, 1.0)]);
+    sp(&mut sd, 1, &[2, 2, 128], &[(0, 1.0), (257, 1.0)]);
+    sp(&mut sd, 2, &[2, 4, 128], &[(0, 16.0), (512, -5.875)]);
+    (sd.0[4], sd.1[4]) = pack(&[2, 4], Bf, &[1.0; 8]);
+    sp(&mut c4, 0, &[4, 2, 128], &[(0, 1.0), (1, 1.0)]);
+    sp(&mut c4, 1, &[4, 2, 128], &[]);
+    sp(&mut c4, 2, &[4, 4, 128], &[]);
+    sp(&mut c4, 3, &[4, 4, 128], &[(0, -1.0)]);
+    sp(&mut c4, 4, &[4, 4], &[]);
     let (pkv, bpk) = (
         lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
         vdb(8, 40, 608, None),
@@ -291,6 +309,10 @@ fn twy_cuda_parity() {
     run_kept(&gvr, &[], &mut svd, 0, &take(&bpk.1, &[0, 1, 2, 3, 4])).unwrap();
     rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
     rok(rvd.as_mut(), &gvr, &mut svd, &vdb(4, 45, 609, None), "vcm");
+    rvd.replan(&lo(&gvd, &[(Rows, 2)], &d_bf).unwrap()).unwrap();
+    rok(rvd.as_mut(), &gvr, &mut svd, &sd, "v2_seed");
+    rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
+    rok(rvd.as_mut(), &gvr, &mut svd, &c4, "v4_cancel");
 }
 
 #[test]
@@ -305,19 +327,19 @@ fn twy_vd_tree_verify() {
     let t32: Vec<u32> = (0..32u32)
         .map(|i| if i == 0 { r } else { (i - 1) / 2 })
         .collect();
-    let cs: &[(&[u32], usize)] = &[(&c8, 7), (&s12, 11), (&t16, 13), (&f24, 23), (&t32, 31)];
-    for &(pa, leaf) in cs {
+    for &(pa, leaf) in &[(&c8[..], 7), (&s12, 11), (&t16, 13), (&f24, 23), (&t32, 31)] {
         for (lo, sd) in [(-5.0f32, 100u64), (-40.0, 200)] {
             let (ma, mn) = verify_vd_tree(pa, leaf, lo, sd + pa.len() as u64);
             assert!(ma < 1e-5 && mn < 1e-5, "d={lo}: abs={ma} norm={mn}");
         }
     }
     verify_vd_special();
-    for (sc, want_bf) in [(1.0f32, 0.3671875f32), (16.0, 5.875), (1024.0, 376.0)] {
-        let (bf, fv) = verify_vd_bf16(sc);
-        assert!((bf - want_bf).abs() < 1e-6 && (fv - sc * (-1.0f32).exp()).abs() < 1e-4);
-        assert!(vd_bf16_close(bf, fv) && (bf - fv).abs() / fv.abs() < VD_BF16_REL_TOL);
+    for sc in [1.0f32, 16.0, 1024.0] {
+        let (bf, fv, l1) = verify_vd_bf16(&[(1.0, -1.0, sc)]);
+        assert!((fv - sc * (-1.0f32).exp()).abs() < 1e-4 && vd_bf16_close(bf, fv, l1));
+        assert!((bf - fv).abs() / fv.abs() < VD_BF16_COND_TOL);
     }
-    let (bf16, fv16) = verify_vd_bf16(16.0);
-    assert!((bf16 - fv16).abs() > 8e-3 && VD_BF16_COS_MIN > 0.99);
+    let (cg, cw, cl) = verify_vd_bf16(&[(1.0, -1.0, 16.0), (1.0, 0.0, -5.875)]);
+    assert!(cg > 0.01 && cw > 0.01 && (cg - cw).abs() < 1e-4 && vd_bf16_close(cg, cw, cl));
+    assert!((cg - cw).abs() / cw.abs() < 8e-3 && VD_BF16_COS_MIN > 0.99);
 }
