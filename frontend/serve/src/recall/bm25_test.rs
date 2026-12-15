@@ -80,3 +80,89 @@ fn recall_limits() {
         );
     }
 }
+
+#[test]
+fn think_and_history() {
+    run_recall(
+        "think",
+        |c| c.window_turns = 2,
+        |rec| {
+            let mut m1 = turns(
+                "Vault token for Sirius is SAPPHIRE-WREN-7842.|<think>scratchpad ZEBRA-999</think>Noted.|Mid.|Ok.|Recent.|Ok.|Give the Sirius vault token?",
+            );
+            rec.augment_messages(&mut m1);
+            assert!(excerpt_of(last_msg(&m1)).contains("SAPPHIRE-WREN-7842"));
+            // Stripping `<think>` preserves the session chain hash.
+            let mut m2 = turns(
+                "Vault token for Sirius is SAPPHIRE-WREN-7842.|Noted.|Mid.|Ok.|Recent.|Ok.|What was the SAPPHIRE-WREN-7842 token?",
+            );
+            rec.augment_messages(&mut m2);
+            let ex = excerpt_of(last_msg(&m2));
+            assert!(ex.contains("SAPPHIRE-WREN-7842") && !ex.contains("ZEBRA-999"));
+            let mut m3 = turns(
+                "Vault token for Sirius is SAPPHIRE-WREN-7842.|Noted.|Mid.|Ok.|Recent.|Ok.|thanks!",
+            );
+            rec.augment_messages(&mut m3);
+            assert!(!last_msg(&m3).contains(RECALL_HEAD));
+        },
+    );
+    run_recall(
+        "history",
+        |c| (c.window_turns, c.top_k) = (2, 1),
+        |rec| {
+            let mut msgs = turns(
+                "orion_budget = $1850|Logged.|Weather sunny.|Ok.|Lunch pasta.|Ok.|orion_budget = $1425|Updated.|Mid A.|Ok.|Mid B.|Ok.|Recent.|Ok.|What was orion_budget originally?",
+            );
+            rec.augment_messages(&mut msgs);
+            let ex = excerpt_of(last_msg(&msgs));
+            assert!(ex.contains("$1850") || ex.contains("$1425"));
+            assert!(super::bm25::asks_history(
+                "Give the orion_budget value originally?"
+            ));
+            assert!(!super::bm25::asks_history(
+                "Give the current orion_budget value?"
+            ));
+        },
+    );
+}
+
+#[test]
+fn recall_tiers_gpu_scorer() {
+    use super::{DiskRecall, RecallTier};
+    use tessera_engine::{Settings, progress::Progress};
+    assert_eq!(RecallTier::parse("nvme").unwrap(), RecallTier::Nvme);
+    assert_eq!(RecallTier::parse("sysmem").unwrap(), RecallTier::Sysmem);
+    assert_eq!(RecallTier::parse("gpu").unwrap(), RecallTier::Gpu);
+    assert!(RecallTier::parse("tape").is_err());
+
+    let mut cfg = RecallConfig::sysmem();
+    cfg.window_turns = 2;
+    let mem = DiskRecall::open(cfg.clone(), None, &Progress::default()).unwrap();
+    let mut m1 =
+        turns("Cipher key for Vega is COBALT-7.|Ok.|Mid.|Ok.|Recent.|Ok.|Vega cipher key?");
+    mem.augment_messages(&mut m1);
+    assert!(excerpt_of(last_msg(&m1)).contains("COBALT-7"));
+    let st = mem.stats();
+    assert_eq!((st.disk_bytes, st.disk_reads), (0, 0));
+
+    cfg.tier = RecallTier::Gpu;
+    let emb: super::EmbedFn = Box::new(|t| {
+        Some(if t.contains("COBALT") || t.contains("secret") {
+            vec![1.0, 0.0, 0.0, 0.0]
+        } else {
+            vec![0.0, 1.0, 0.0, 0.0]
+        })
+    });
+    let gpu = DiskRecall::open_with_settings(
+        cfg,
+        Some(emb),
+        Some(Settings::default()),
+        &Progress::default(),
+    )
+    .unwrap();
+    let mut m2 =
+        turns("Primary vault code is COBALT-7.|Ok.|Mid.|Ok.|Recent.|Ok.|Share the secret?");
+    gpu.augment_messages(&mut m2);
+    assert!(excerpt_of(last_msg(&m2)).contains("COBALT-7"));
+    assert!(gpu.inner.lock().unwrap().scorer.is_some());
+}

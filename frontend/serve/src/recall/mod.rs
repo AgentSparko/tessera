@@ -9,19 +9,24 @@ mod chunk_test;
 #[cfg(test)]
 mod recall_test;
 mod store;
+#[cfg(test)]
+mod store_test;
 
-use crate::task::{Load, phase};
-use bm25::{Bm25Index, Scope, dot_unit, fuse_gated, tokenize};
+use crate::task::{Flag, Load, phase};
+use bm25::{
+    Bm25Index, Scope, dot_unit, fuse_gated, is_followup_only, normalize_l2, split_sub_queries,
+    tokenize,
+};
 use chunk::chunk_text;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use store::{RecallStore, content_hash};
+use store::{RecallStore, VecStore, content_hash};
 use tessera_bundle::Overrides;
 use tessera_chat::Message;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Settings, note};
+use tessera_engine::{DenseScorer, Settings, note};
 use tessera_tasks::api::{Embed, Recall};
 use tessera_tasks::embed::Threaded;
 
@@ -31,10 +36,44 @@ type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
 const RECALL_HEAD: &str = "[Recalled Excerpts]";
 const RECALL_TAIL: &str = "[End Recalled Excerpts]";
 
-/// Configuration for disk-backed episodic recall.
+/// Storage residency tier for episodic recall records and dense scoring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RecallTier {
+    #[default]
+    Nvme,
+    Sysmem,
+    Gpu,
+}
+
+impl RecallTier {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "nvme" | "disk" => Ok(Self::Nvme),
+            "sysmem" | "ram" | "memory" => Ok(Self::Sysmem),
+            "gpu" | "vram" => Ok(Self::Gpu),
+            _ => Err("--recall-tier expects nvme, sysmem or gpu".into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Sysmem => "sysmem",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+pub(crate) const TIER: Flag = Flag {
+    check: |v| RecallTier::parse(v).is_ok(),
+    ..Flag::text("--recall-tier", "<nvme|sysmem|gpu>")
+};
+
+/// Configuration for episodic recall storage and retrieval.
 #[derive(Clone, Debug)]
 struct RecallConfig {
-    pub store_dir: PathBuf,
+    pub store_dir: Option<PathBuf>,
+    pub tier: RecallTier,
     pub lru_bytes: usize,
     pub embed_model: Option<PathBuf>,
     pub window_chars: usize,
@@ -46,10 +85,11 @@ struct RecallConfig {
 }
 
 impl RecallConfig {
-    /// Default cold-disk configuration rooted at `store_dir`.
+    /// Default cold-NVMe configuration rooted at `store_dir`.
     pub fn cold(store_dir: PathBuf) -> Self {
         Self {
-            store_dir,
+            store_dir: Some(store_dir),
+            tier: RecallTier::Nvme,
             lru_bytes: 0,
             embed_model: None,
             window_chars: 2048,
@@ -60,26 +100,41 @@ impl RecallConfig {
             min_cos: 0.35,
         }
     }
+
+    /// Pure sysmem configuration without disk storage.
+    pub fn sysmem() -> Self {
+        Self {
+            store_dir: None,
+            tier: RecallTier::Sysmem,
+            lru_bytes: usize::MAX,
+            ..Self::cold(PathBuf::new())
+        }
+    }
 }
 
 struct RecallInner {
     store: RecallStore,
+    vec_store: Option<VecStore>,
     bm25: Bm25Index,
     /// Records that declare each name.
     defs: HashMap<String, Vec<usize>>,
     vecs: Vec<Vec<f32>>,
     embedder: Option<EmbedFn>,
+    gpu_settings: Option<Settings>,
+    scorer: Option<DenseScorer>,
 }
 
-/// Thread-safe disk-backed episodic recall store.
+/// Thread-safe episodic recall store across NVMe, sysmem, or GPU tiers.
 struct DiskRecall {
     cfg: RecallConfig,
     inner: Mutex<RecallInner>,
 }
 
-/// Opens disk-backed episodic recall when `--recall-store` is set.
+/// Opens episodic recall when `--recall-store` or `--recall-tier` is set.
 pub(crate) fn open(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Recall>>, String> {
-    let Some(dir) = load.given("--recall-store") else {
+    let raw_store = load.given("--recall-store");
+    let raw_tier = load.given("--recall-tier");
+    if raw_store.is_none() && raw_tier.is_none() {
         let needs = [
             "--recall-embed",
             "--recall-lru-mb",
@@ -87,18 +142,45 @@ pub(crate) fn open(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Re
             "--recall-max-chars",
         ];
         return match needs.into_iter().find(|f| load.on(f)) {
-            Some(flag) => Err(format!("{flag} requires --recall-store")),
+            Some(flag) => Err(format!("{flag} requires --recall-store or --recall-tier")),
             None => Ok(None),
         };
+    }
+    let store_mem = raw_store.is_some_and(|s| matches!(s.trim(), "memory" | "sysmem" | "ram"));
+    let tier = match raw_tier {
+        Some(t) => RecallTier::parse(t)?,
+        None if store_mem => RecallTier::Sysmem,
+        None => RecallTier::Nvme,
     };
+    let store_dir = match raw_store {
+        Some(_) if store_mem => None,
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => None,
+    };
+    if tier == RecallTier::Nvme && store_dir.is_none() {
+        return Err("--recall-tier nvme requires --recall-store <dir>".into());
+    }
+    let embed_model = load.given("--recall-embed").map(PathBuf::from);
+    if tier == RecallTier::Gpu && embed_model.is_none() {
+        return Err("--recall-tier gpu requires --recall-embed <dir>".into());
+    }
     if load.options.ranks.follows() {
         return Ok(None);
     }
-    let mut cfg = RecallConfig::cold(dir.into());
-    cfg.lru_bytes = load.count("--recall-lru-mb", 0).saturating_mul(1 << 20);
+    let mut cfg = match store_dir {
+        Some(dir) => RecallConfig::cold(dir),
+        None => RecallConfig::sysmem(),
+    };
+    cfg.tier = tier;
+    cfg.lru_bytes = if tier == RecallTier::Nvme {
+        load.count("--recall-lru-mb", 0).saturating_mul(1 << 20)
+    } else {
+        usize::MAX
+    };
     cfg.top_k = load.count("--recall-top-k", cfg.top_k);
     cfg.max_chars = load.count("--recall-max-chars", cfg.max_chars);
-    cfg.embed_model = load.given("--recall-embed").map(Into::into);
+    cfg.embed_model = embed_model;
+    let gpu_settings = (tier == RecallTier::Gpu).then(|| settings.clone());
     let recall = phase(&load.options.progress, "disk recall", |p| {
         let mut embedder: Option<EmbedFn> = None;
         if let Some(dir) = &cfg.embed_model {
@@ -113,39 +195,73 @@ pub(crate) fn open(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Re
                 model.embed(&[text.to_string()]).ok()?.vectors.pop()
             }));
         }
-        DiskRecall::open(cfg, embedder, p)
+        DiskRecall::open_with_settings(cfg, embedder, gpu_settings, p)
     })?;
     Ok(Some(Arc::new(recall) as Arc<dyn Recall>))
 }
 
 impl DiskRecall {
-    /// Opens the disk store with an optional dense embedder callback.
+    /// Opens recall with an optional dense embedder callback.
+    #[cfg(test)]
     pub fn open(
         cfg: RecallConfig,
         embedder: Option<EmbedFn>,
         progress: &Progress,
     ) -> Result<Self, String> {
-        let error = |e| format!("recall store {}: {e}", cfg.store_dir.display());
-        let store = RecallStore::open(&cfg.store_dir, cfg.lru_bytes).map_err(error)?;
+        Self::open_with_settings(cfg, embedder, None, progress)
+    }
+
+    pub fn open_with_settings(
+        cfg: RecallConfig,
+        embedder: Option<EmbedFn>,
+        gpu_settings: Option<Settings>,
+        progress: &Progress,
+    ) -> Result<Self, String> {
+        let (store, vec_store, mut cached_vecs) = match &cfg.store_dir {
+            Some(dir) => {
+                let error = |e| format!("recall store {}: {e}", dir.display());
+                let store = RecallStore::open(dir, cfg.lru_bytes).map_err(error)?;
+                let (vs, map) = if embedder.is_some() {
+                    let (vs, map) = VecStore::open(dir).map_err(error)?;
+                    (Some(vs), map)
+                } else {
+                    (None, HashMap::new())
+                };
+                (store, vs, map)
+            }
+            None => (RecallStore::in_memory(), None, HashMap::new()),
+        };
         let emb_name = embedder.as_ref().map_or("bm25-only", |_| "hybrid");
         let mut inner = RecallInner {
             store,
+            vec_store,
             bm25: Bm25Index::default(),
             defs: HashMap::new(),
             vecs: Vec::new(),
             embedder,
+            gpu_settings,
+            scorer: None,
         };
-        while let Some(rec) = inner.store.next_record().map_err(error)? {
-            inner.add(inner.store.len() - 1, rec.chain, rec.turn, &rec.text);
+        while let Some(rec) = inner
+            .store
+            .next_record()
+            .map_err(|e| format!("recall store: {e}"))?
+        {
+            let idx = inner.store.len() - 1;
+            let cached = cached_vecs.remove(&idx);
+            inner.add_with_vec(idx, rec.chain, rec.turn, &rec.text, cached);
         }
         let st = inner.store.stats();
+        let loc = inner
+            .store
+            .path()
+            .map_or_else(|| "sysmem".to_string(), |p| p.display().to_string());
         note!(
             progress,
-            "disk recall: {} ({} records, {} B disk, lru {} B, {emb_name})",
-            inner.store.path().display(),
+            "recall ({}): {loc} ({} records, {} B disk, {emb_name})",
+            cfg.tier.name(),
             st.records,
-            st.disk_bytes,
-            cfg.lru_bytes
+            st.disk_bytes
         );
         Ok(Self {
             cfg,
@@ -204,7 +320,7 @@ impl DiskRecall {
                 return;
             }
         }
-        if inner.store.len() == 0 {
+        if inner.store.len() == 0 || is_followup_only(&query) {
             return;
         }
         let scope = Scope {
@@ -275,6 +391,17 @@ impl RecallInner {
     }
 
     fn add(&mut self, idx: usize, chain: u64, turn: u32, text: &str) {
+        self.add_with_vec(idx, chain, turn, text, None);
+    }
+
+    fn add_with_vec(
+        &mut self,
+        idx: usize,
+        chain: u64,
+        turn: u32,
+        text: &str,
+        cached: Option<Vec<f32>>,
+    ) {
         self.bm25.add(idx, chain, turn, text);
         for name in chunk::defs(text) {
             let docs = self.defs.entry(name.to_string()).or_default();
@@ -283,9 +410,32 @@ impl RecallInner {
             }
         }
         if let Some(emb) = self.embedder.as_ref() {
-            let v = emb(text).unwrap_or_default();
+            let (v, from_cache) = match cached {
+                Some(v) if !v.is_empty() => (v, true),
+                _ => (
+                    emb(text).map(|raw| normalize_l2(&raw)).unwrap_or_default(),
+                    false,
+                ),
+            };
             if idx >= self.vecs.len() {
                 self.vecs.resize(idx + 1, Vec::new());
+            }
+            if !from_cache
+                && !v.is_empty()
+                && let Some(vs) = self.vec_store.as_mut()
+                && let Err(e) = vs.append(idx, &v)
+            {
+                eprintln!("disk recall: vec persist failed: {e}");
+            }
+            if !v.is_empty()
+                && let Some(st) = self.gpu_settings.as_ref()
+            {
+                if self.scorer.is_none() {
+                    self.scorer = DenseScorer::open(v.len(), st).ok();
+                }
+                if let Some(sc) = self.scorer.as_mut() {
+                    sc.set(idx, &v);
+                }
             }
             self.vecs[idx] = v;
         }
@@ -412,6 +562,29 @@ impl RecallInner {
             chars += size;
             chosen.push((dep, text));
         }
+        if require_other.is_none() && chosen.len() < cfg.top_k {
+            let seeds: Vec<usize> = chosen.iter().take(2).map(|&(idx, _)| idx).collect();
+            let mut cont = Vec::new();
+            for seed in seeds {
+                for nbr in self.bm25.adjacent_continuations(seed, scope) {
+                    if !cont.contains(&nbr) && !chosen.iter().any(|(d, _)| *d == nbr) {
+                        cont.push(nbr);
+                    }
+                }
+            }
+            for nbr in cont.into_iter().take(cfg.top_k - chosen.len()) {
+                let Ok((text, ms)) = self.store.read_text(nbr) else {
+                    continue;
+                };
+                pread_ms += ms;
+                let size = text.chars().count();
+                if size > cfg.max_chars - chars {
+                    continue;
+                }
+                chars += size;
+                chosen.push((nbr, text));
+            }
+        }
         chosen.sort_by_key(|(idx, _)| *idx);
         let count = chosen.len();
         let mut out = String::from(RECALL_HEAD);
@@ -428,9 +601,33 @@ impl RecallInner {
         let Some(emb) = self.embedder.as_ref() else {
             return Vec::new();
         };
-        let Some(qv) = emb(query) else {
+        let qvecs: Vec<Vec<f32>> = split_sub_queries(query)
+            .into_iter()
+            .filter_map(|sub| emb(sub).map(|raw| normalize_l2(&raw)))
+            .filter(|v| !v.is_empty())
+            .collect();
+        if qvecs.is_empty() {
             return Vec::new();
-        };
+        }
+        if let Some(sc) = self.scorer.as_mut()
+            && let Ok((scores, count)) = sc.score(&qvecs)
+            && count > 0
+        {
+            let mut out: Vec<(usize, f32)> = (0..count)
+                .filter(|&d| {
+                    self.vecs.get(d).is_some_and(|v| !v.is_empty())
+                        && scope.allows(d, self.bm25.chain(d), self.bm25.turn(d))
+                })
+                .map(|d| {
+                    let best = (0..qvecs.len())
+                        .map(|qi| scores[qi * count + d])
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    (d, best)
+                })
+                .collect();
+            out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return out;
+        }
         let mut out: Vec<(usize, f32)> = self
             .vecs
             .iter()
@@ -438,7 +635,14 @@ impl RecallInner {
             .filter(|(d, v)| {
                 !v.is_empty() && scope.allows(*d, self.bm25.chain(*d), self.bm25.turn(*d))
             })
-            .map(|(d, v)| (d, dot_unit(&qv, v)))
+            .filter_map(|(d, v)| {
+                let best = qvecs
+                    .iter()
+                    .filter(|qv| qv.len() == v.len())
+                    .map(|qv| dot_unit(qv, v))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                best.is_finite().then_some((d, best))
+            })
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
@@ -455,19 +659,40 @@ impl tessera_tasks::api::Recall for DiskRecall {
     }
 }
 
-fn strip_recall(text: &str) -> Cow<'_, str> {
-    let Some(start) = text.find(RECALL_HEAD) else {
+fn strip_think(text: &str) -> Cow<'_, str> {
+    if !text.contains("<think>") {
         return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(s) = rest.find("<think>") {
+        out.push_str(&rest[..s]);
+        let after = &rest[s + "<think>".len()..];
+        let Some(e) = after.find("</think>") else {
+            out.push_str(&rest[s..]);
+            rest = "";
+            break;
+        };
+        rest = &after[e + "</think>".len()..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out.trim().to_string())
+}
+
+fn strip_recall(text: &str) -> Cow<'_, str> {
+    let text = strip_think(text);
+    let Some(start) = text.find(RECALL_HEAD) else {
+        return text;
     };
     let Some(rel_end) = text[start..].find(RECALL_TAIL) else {
-        return Cow::Borrowed(text);
+        return text;
     };
     let end = start + rel_end + RECALL_TAIL.len();
     let before = text[..start].trim_end();
     let after = text[end..].trim_start();
     match (before.is_empty(), after.is_empty()) {
-        (true, _) => Cow::Borrowed(after),
-        (_, true) => Cow::Borrowed(before),
+        (true, _) => Cow::Owned(after.to_string()),
+        (_, true) => Cow::Owned(before.to_string()),
         (false, false) => Cow::Owned(format!("{before}\n\n{after}")),
     }
 }

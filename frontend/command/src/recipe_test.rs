@@ -18,8 +18,7 @@ const SAMPLE: &str = concat!(
 fn split_parses_profile_flag() {
     let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
     let (origin, rest) = split(&args("--recipe gemma-4-e4b --profile fast recipe --json")).unwrap();
-    assert!(matches!(origin, Some(Origin::Profiled(_, _))));
-    assert_eq!(rest, vec!["recipe", "--json"]);
+    assert!(matches!(origin, Some(Origin::Profiled(_, _))) && rest == ["recipe", "--json"]);
     assert!(split(&args("--profile fast serve")).is_err());
     let (_, profile) = open_recipe(&origin.unwrap()).unwrap();
     assert_eq!(profile.as_deref(), Some("fast"));
@@ -76,7 +75,8 @@ fn remote_flags_classified() {
     let loc: BTreeSet<&str> = "also api_key api_key_file asr bounded_kv_pool clip codec_path \
         cors_origin diarizer group head host join_timeout kernel_cache lora mentat mentat_shape \
         overlay peer_port peers port port_file rank ranks recall_embed recall_lru_mb \
-        recall_max_chars recall_store recall_top_k ring script trust_chat_template tts tune vad verbs"
+        recall_max_chars recall_store recall_tier recall_top_k ring script trust_chat_template \
+        tts tune vad verbs"
         .split_whitespace()
         .collect();
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();

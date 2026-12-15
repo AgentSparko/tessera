@@ -17,29 +17,29 @@ fn is_stop(tok: &str) -> bool {
     STOPWORDS.binary_search(&tok).is_ok()
 }
 
-/// Tokenizes text, preserving compound identifiers and snake_case parts.
+/// Tokenizes text, preserving hyphen/underscore compounds and their parts.
 pub(super) fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let flush = |buf: &mut String, dst: &mut Vec<String>| {
-        if buf.is_empty() {
-            return;
-        }
-        let whole = buf.to_ascii_lowercase();
-        if whole.len() >= 2 && !is_stop(&whole) {
-            dst.push(whole.clone());
-        }
-        if whole.contains('_') {
-            for part in whole.split('_') {
-                if part.len() >= 2 && !is_stop(part) {
-                    dst.push(part.to_string());
+        let trimmed = buf.trim_matches(|c| c == '_' || c == '-');
+        if !trimmed.is_empty() {
+            let whole = trimmed.to_ascii_lowercase();
+            if whole.len() >= 2 && !is_stop(&whole) {
+                dst.push(whole.clone());
+            }
+            if whole.contains(['_', '-']) {
+                for part in whole.split(['_', '-']) {
+                    if part.len() >= 2 && !is_stop(part) {
+                        dst.push(part.to_string());
+                    }
                 }
             }
         }
         buf.clear();
     };
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
             cur.push(ch);
         } else {
             flush(&mut cur, &mut out);
@@ -47,6 +47,76 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// Splits a multi-question prompt into distinct sub-queries.
+pub(super) fn split_sub_queries(query: &str) -> Vec<&str> {
+    let mut out = vec![query];
+    let whole = query.trim();
+    for seg in query.split(['?', '\n']) {
+        let s = seg.trim();
+        if s.len() >= 8 && s != whole && !out.contains(&s) {
+            out.push(s);
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// True for short conversational acknowledgements.
+pub(super) fn is_followup_only(query: &str) -> bool {
+    let clean = query
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "" | "ok"
+            | "okay"
+            | "yes"
+            | "no"
+            | "sure"
+            | "thanks"
+            | "thank you"
+            | "got it"
+            | "sounds good"
+            | "continue"
+            | "go on"
+            | "keep going"
+    )
+}
+
+/// True when `query` asks about an earlier or superseded value.
+pub(super) fn asks_history(query: &str) -> bool {
+    let low = query.to_ascii_lowercase();
+    [
+        "originally",
+        "previous",
+        "before",
+        "first ",
+        "old ",
+        "last year",
+        "used to",
+        "initial ",
+        "earlier ",
+    ]
+    .iter()
+    .any(|cue| low.contains(cue))
+}
+
+fn subject_key(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((lhs, _)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
+            let words = tokenize(lhs);
+            if !words.is_empty() && words.len() <= 5 {
+                return Some(words.join(" "));
+            }
+        }
+    }
+    None
 }
 
 fn looks_question(text: &str) -> bool {
@@ -92,6 +162,9 @@ pub(super) struct Bm25Index {
     doc_chain: Vec<u64>,
     doc_turn: Vec<u32>,
     is_question: Vec<bool>,
+    subject_latest: HashMap<(u64, String), usize>,
+    supersedes: Vec<Option<usize>>,
+    superseded_by: Vec<Option<usize>>,
 }
 
 impl Bm25Index {
@@ -103,6 +176,8 @@ impl Bm25Index {
             self.doc_chain.resize(doc_idx + 1, 0);
             self.doc_turn.resize(doc_idx + 1, 0);
             self.is_question.resize(doc_idx + 1, false);
+            self.supersedes.resize(doc_idx + 1, None);
+            self.superseded_by.resize(doc_idx + 1, None);
         }
         let toks = tokenize(text);
         let len = toks.len() as u32;
@@ -110,6 +185,13 @@ impl Bm25Index {
         self.doc_chain[doc_idx] = chain;
         self.doc_turn[doc_idx] = turn;
         self.is_question[doc_idx] = looks_question(text);
+        if let Some(key) = subject_key(text)
+            && let Some(prev) = self.subject_latest.insert((chain, key), doc_idx)
+            && prev != doc_idx
+        {
+            self.supersedes[doc_idx] = Some(prev);
+            self.superseded_by[prev] = Some(doc_idx);
+        }
         let mut counts: HashMap<String, u32> = HashMap::new();
         for tok in toks {
             *counts.entry(tok).or_insert(0) += 1;
@@ -158,14 +240,15 @@ impl Bm25Index {
         post + dt + self.doc_len.len() * 17
     }
 
-    /// Scores `scope` records with 1-hop rare-term query expansion.
+    /// Scores `scope` records with 1-hop rare-term, supersede-chain, and continuity expansion.
     pub fn score_expanded(&self, query: &str, scope: Scope, min_bm25: f32) -> Vec<(usize, f32)> {
+        let history = asks_history(query);
         let base = self.score(query, scope);
-        let seeds: Vec<usize> = base
+        let seeds: Vec<(usize, f32)> = base
             .iter()
-            .filter(|&&(_, s)| s >= min_bm25)
+            .copied()
+            .filter(|&(_, s)| s >= min_bm25)
             .take(2)
-            .map(|&(d, _)| d)
             .collect();
         if seeds.is_empty() {
             return base;
@@ -178,7 +261,7 @@ impl Bm25Index {
         let orig: HashSet<String> = tokenize(query).into_iter().collect();
         let mut seen_exp: HashSet<&str> = HashSet::new();
         let mut cands: Vec<(&str, f32)> = Vec::new();
-        for d in seeds {
+        for &(d, _) in &seeds {
             for term in &self.doc_terms[d] {
                 if orig.contains(term) || !seen_exp.insert(term.as_str()) {
                     continue;
@@ -197,37 +280,72 @@ impl Bm25Index {
                 }
             }
         }
-        if cands.is_empty() {
-            return base;
-        }
-        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let exp_terms: Vec<String> = cands.into_iter().take(8).map(|(t, _)| t.into()).collect();
-        let exp = self.apply_weights(self.score_terms(&exp_terms, scope), scope);
         let mut merged: HashMap<usize, f32> = base.into_iter().collect();
-        for (d, s) in exp {
-            let ws = s * 0.55;
-            merged
-                .entry(d)
-                .and_modify(|cur| *cur = cur.max(ws))
-                .or_insert(ws);
+        if !cands.is_empty() {
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let exp_terms: Vec<String> = cands.into_iter().take(8).map(|(t, _)| t.into()).collect();
+            let exp = self.apply_weights(self.score_terms(&exp_terms, scope), scope, history);
+            for (d, s) in exp {
+                let ws = s * 0.55;
+                merged
+                    .entry(d)
+                    .and_modify(|cur| *cur = cur.max(ws))
+                    .or_insert(ws);
+            }
+        }
+        // Follow bidirectional supersede links for top-2 primary seeds.
+        for &(seed, seed_score) in &seeds {
+            for linked in [self.supersedes[seed], self.superseded_by[seed]]
+                .into_iter()
+                .flatten()
+            {
+                if scope.allows(linked, self.doc_chain[linked], self.doc_turn[linked]) {
+                    let boost = seed_score * 0.65;
+                    merged
+                        .entry(linked)
+                        .and_modify(|cur| *cur = cur.max(boost))
+                        .or_insert(boost);
+                }
+            }
         }
         let mut out: Vec<(usize, f32)> = merged.into_iter().collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         out
     }
 
-    /// Scores eligible records by Okapi BM25 with recency tie-breaking.
+    /// Adjacent same-turn records sharing lexical continuity with `seed`.
+    pub fn adjacent_continuations(&self, seed: usize, scope: Scope) -> Vec<usize> {
+        let mut out = Vec::new();
+        let Some(seed_terms) = self.doc_terms.get(seed) else {
+            return out;
+        };
+        let seed_set: HashSet<&str> = seed_terms.iter().map(String::as_str).collect();
+        for nbr in [seed.wrapping_sub(1), seed + 1] {
+            if nbr >= self.doc_len.len()
+                || self.doc_chain[nbr] != self.doc_chain[seed]
+                || self.doc_turn[nbr] != self.doc_turn[seed]
+                || !scope.allows(nbr, self.doc_chain[nbr], self.doc_turn[nbr])
+            {
+                continue;
+            }
+            let shared = self.doc_terms[nbr]
+                .iter()
+                .filter(|t| seed_set.contains(t.as_str()))
+                .count();
+            if shared >= 2 {
+                out.push(nbr);
+            }
+        }
+        out
+    }
+
+    /// Scores eligible records by Okapi BM25 with history-aware recency tie-breaking.
     pub fn score(&self, query: &str, scope: Scope) -> Vec<(usize, f32)> {
         if self.doc_len.is_empty() {
             return Vec::new();
         }
-        let mut sub_queries: Vec<&str> = vec![query];
-        for seg in query.split(['?', '\n']) {
-            let s = seg.trim();
-            if s.len() >= 8 && s != query.trim() {
-                sub_queries.push(s);
-            }
-        }
+        let history = asks_history(query);
+        let sub_queries = split_sub_queries(query);
         let mut best: HashMap<usize, f32> = HashMap::new();
         for sub in sub_queries {
             let mut terms = tokenize(sub);
@@ -239,10 +357,15 @@ impl Bm25Index {
                     .or_insert(s);
             }
         }
-        self.apply_weights(best.into_iter().collect(), scope)
+        self.apply_weights(best.into_iter().collect(), scope, history)
     }
 
-    fn apply_weights(&self, raw: Vec<(usize, f32)>, scope: Scope) -> Vec<(usize, f32)> {
+    fn apply_weights(
+        &self,
+        raw: Vec<(usize, f32)>,
+        scope: Scope,
+        history: bool,
+    ) -> Vec<(usize, f32)> {
         let (mut max_t, mut min_d, mut max_d) = (0u32, usize::MAX, 0usize);
         for d in 0..self.doc_len.len() {
             if scope.allows(d, self.doc_chain[d], self.doc_turn[d]) {
@@ -258,14 +381,18 @@ impl Bm25Index {
                 if self.is_question[d] {
                     s *= 0.5;
                 }
-                let frac = if max_t > 0 {
-                    self.doc_turn[d] as f32 / max_t as f32
-                } else if span > 0 {
-                    d.saturating_sub(min_d) as f32 / span as f32
+                let rec = if history {
+                    1.0
                 } else {
-                    0.0
+                    let frac = if max_t > 0 {
+                        self.doc_turn[d] as f32 / max_t as f32
+                    } else if span > 0 {
+                        d.saturating_sub(min_d) as f32 / span as f32
+                    } else {
+                        0.0
+                    };
+                    1.0 + 0.20 * frac
                 };
-                let rec = 1.0 + 0.20 * frac;
                 (d, s * rec)
             })
             .collect();
@@ -325,9 +452,34 @@ impl Bm25Index {
     }
 }
 
+/// L2-normalizes a dense embedding, returning empty when degenerate.
+pub(super) fn normalize_l2(v: &[f32]) -> Vec<f32> {
+    let norm = dot_unit(v, v).sqrt();
+    if !norm.is_finite() || norm <= 1e-8 {
+        return Vec::new();
+    }
+    let inv = norm.recip();
+    v.iter().map(|&x| x * inv).collect()
+}
+
 /// Cosine similarity between two unit-length dense embeddings.
 pub(super) fn dot_unit(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let mut s = [0.0f32; 8];
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (xa, xb) in ca.iter().zip(cb.iter()) {
+        for t in 0..8 {
+            s[t] += xa[t] * xb[t];
+        }
+    }
+    let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for (&xa, &xb) in ra.iter().zip(rb.iter()) {
+        sum += xa * xb;
+    }
+    sum
 }
 
 /// Fuses threshold-gated BM25 and dense rankings via RRF.

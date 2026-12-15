@@ -178,6 +178,10 @@
           "takes": true
         },
         {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
           "flag": "--recall-lru-mb",
           "takes": true
         },
@@ -597,6 +601,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -1086,6 +1094,10 @@
           "takes": true
         },
         {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
           "flag": "--recall-lru-mb",
           "takes": true
         },
@@ -1527,6 +1539,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -2008,6 +2024,10 @@
           "takes": true
         },
         {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
           "flag": "--recall-lru-mb",
           "takes": true
         },
@@ -2311,6 +2331,10 @@
               "takes": true
             },
             {
+              "flag": "--recall-tier",
+              "takes": true
+            },
+            {
               "flag": "--recall-lru-mb",
               "takes": true
             },
@@ -2398,6 +2422,10 @@
             },
             {
               "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
               "takes": true
             },
             {

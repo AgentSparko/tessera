@@ -8,7 +8,89 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAGIC: &[u8; 4] = b"TRCL";
+const VEC_MAGIC: &[u8; 4] = b"TVEC";
 const HDR_LEN: u64 = 8;
+
+#[inline]
+fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+}
+
+#[inline]
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits(u32::from(b) << 16)
+}
+
+/// Append-only BF16 dense-vector sidecar (`vecs.bin`) avoiding reopen re-embedding.
+pub(super) struct VecStore {
+    file: File,
+    bytes: u64,
+}
+
+impl VecStore {
+    pub fn open(dir: &Path) -> io::Result<(Self, HashMap<usize, Vec<f32>>)> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("vecs.bin");
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.create(true).read(true).write(true).open(&path)?;
+        let mut loaded = HashMap::new();
+        let mut bytes = 0u64;
+        loop {
+            let mut hdr = [0u8; 10];
+            match file.read_exact(&mut hdr) {
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                res => res?,
+            }
+            if &hdr[..4] != VEC_MAGIC {
+                break;
+            }
+            let id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+            let dim = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
+            let payload_len = dim * 2;
+            let mut raw = vec![0u8; payload_len];
+            if file.read_exact(&mut raw).is_err() {
+                break;
+            }
+            let vec: Vec<f32> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_to_f32(u16::from_le_bytes(*c)))
+                .collect();
+            loaded.insert(id, vec);
+            bytes += 10 + payload_len as u64;
+        }
+        Ok((Self { file, bytes }, loaded))
+    }
+
+    pub fn append(&mut self, id: usize, vec: &[f32]) -> io::Result<()> {
+        let Ok(id_u32) = u32::try_from(id) else {
+            return Ok(());
+        };
+        let Ok(dim) = u16::try_from(vec.len()) else {
+            return Ok(());
+        };
+        if dim == 0 {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(10 + vec.len() * 2);
+        buf.extend_from_slice(VEC_MAGIC);
+        buf.extend_from_slice(&id_u32.to_le_bytes());
+        buf.extend_from_slice(&dim.to_le_bytes());
+        for &v in vec {
+            buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+        self.file.seek(SeekFrom::Start(self.bytes))?;
+        self.file.write_all(&buf)?;
+        self.file.flush()?;
+        self.bytes += buf.len() as u64;
+        Ok(())
+    }
+}
 
 /// Serialized record payload stored inside `records.bin`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,10 +130,11 @@ pub(super) fn content_hash(text: &str) -> u64 {
     h
 }
 
-/// Append-only paged record store using direct `pread` reads.
+/// Append-only paged or RAM-resident record store.
 pub(super) struct RecallStore {
-    path: PathBuf,
-    file: File,
+    path: Option<PathBuf>,
+    file: Option<File>,
+    mem: Vec<String>,
     metas: Vec<RecordMeta>,
     seen: HashSet<(u64, u64)>,
     max_lru: usize,
@@ -63,6 +146,23 @@ pub(super) struct RecallStore {
 }
 
 impl RecallStore {
+    /// Creates a pure sysmem store without touching disk.
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            file: None,
+            mem: Vec::new(),
+            metas: Vec::new(),
+            seen: HashSet::new(),
+            max_lru: 0,
+            lru_bytes: 0,
+            lru_order: VecDeque::new(),
+            lru_map: HashMap::new(),
+            disk_bytes: 0,
+            disk_reads: 0,
+        }
+    }
+
     pub fn open(dir: &Path, max_lru: usize) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("records.bin");
@@ -72,8 +172,9 @@ impl RecallStore {
         let file = options.create(true).read(true).write(true).open(&path)?;
         file.try_lock()?;
         Ok(Self {
-            path,
-            file,
+            path: Some(path),
+            file: Some(file),
+            mem: Vec::new(),
             metas: Vec::new(),
             seen: HashSet::new(),
             max_lru,
@@ -87,10 +188,13 @@ impl RecallStore {
 
     /// Rebuild the index one record at a time.
     pub fn next_record(&mut self) -> io::Result<Option<Record>> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(None);
+        };
         let mut hdr = [0u8; 8];
-        match self.file.read_exact(&mut hdr) {
+        match file.read_exact(&mut hdr) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                self.file.set_len(self.disk_bytes)?;
+                file.set_len(self.disk_bytes)?;
                 return Ok(None);
             }
             result => result?,
@@ -104,17 +208,18 @@ impl RecallStore {
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let offset = self.disk_bytes + HDR_LEN;
         let mut buf = Vec::new();
-        (&mut self.file)
-            .take(u64::from(len))
-            .read_to_end(&mut buf)?;
+        file.take(u64::from(len)).read_to_end(&mut buf)?;
         if buf.len() != len as usize {
-            self.file.set_len(self.disk_bytes)?;
+            file.set_len(self.disk_bytes)?;
             return Ok(None);
         }
         let rec: Record = serde_json::from_slice(&buf)?;
         self.metas.push(RecordMeta { offset, len });
         self.seen.insert((rec.chain, rec.hash));
         self.disk_bytes = offset + u64::from(len);
+        if self.max_lru == usize::MAX {
+            self.cache_put(self.metas.len() - 1, rec.text.clone());
+        }
         Ok(Some(rec))
     }
 
@@ -129,6 +234,15 @@ impl RecallStore {
             return Ok(None);
         }
         let idx = self.metas.len();
+        if self.file.is_none() {
+            self.mem.push(clean.to_string());
+            self.seen.insert((chain, hash));
+            self.metas.push(RecordMeta {
+                offset: 0,
+                len: clean.len() as u32,
+            });
+            return Ok(Some(idx));
+        }
         let rec = Record {
             id: idx as u32,
             chain,
@@ -141,14 +255,15 @@ impl RecallStore {
         let plen = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "record too large"))?;
         let offset = self.disk_bytes + HDR_LEN;
-        self.file.seek(SeekFrom::Start(self.disk_bytes))?;
-        self.file.write_all(MAGIC)?;
-        self.file.write_all(&plen.to_le_bytes())?;
-        self.file.write_all(&payload)?;
-        self.file.flush()?;
-        self.seen.insert((chain, hash));
+        let file = self.file.as_mut().expect("disk file");
+        file.seek(SeekFrom::Start(self.disk_bytes))?;
+        file.write_all(MAGIC)?;
+        file.write_all(&plen.to_le_bytes())?;
+        file.write_all(&payload)?;
+        file.flush()?;
         self.disk_bytes = offset + u64::from(plen);
-        self.file.set_len(self.disk_bytes)?;
+        file.set_len(self.disk_bytes)?;
+        self.seen.insert((chain, hash));
         self.metas.push(RecordMeta { offset, len: plen });
         if self.max_lru > 0 {
             self.cache_put(idx, rec.text);
@@ -156,8 +271,11 @@ impl RecallStore {
         Ok(Some(idx))
     }
 
-    /// Fetches one record text via LRU or cold `pread`.
+    /// Fetches one record text via sysmem, LRU, or cold `pread`.
     pub fn read_text(&mut self, idx: usize) -> io::Result<(String, f64)> {
+        if self.file.is_none() {
+            return Ok((self.mem[idx].clone(), 0.0));
+        }
         if let Some(hit) = self.lru_map.get(&idx) {
             self.lru_order.retain(|&i| i != idx);
             self.lru_order.push_back(idx);
@@ -165,8 +283,9 @@ impl RecallStore {
         }
         let meta = self.metas[idx];
         let mut buf = vec![0u8; meta.len as usize];
+        let file = self.file.as_ref().expect("disk file");
         let t0 = Instant::now();
-        read_exact_at(&self.file, meta.offset, &mut buf)?;
+        read_exact_at(file, meta.offset, &mut buf)?;
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         self.disk_reads += 1;
         let rec: Record = serde_json::from_slice(&buf)
@@ -199,15 +318,16 @@ impl RecallStore {
         self.metas.len()
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn stats(&self) -> RecallStats {
+        let mem_bytes: usize = self.mem.iter().map(String::len).sum();
         RecallStats {
             records: self.metas.len(),
             disk_bytes: self.disk_bytes,
-            ram_index_bytes: self.metas.len() * std::mem::size_of::<RecordMeta>(),
+            ram_index_bytes: self.metas.len() * std::mem::size_of::<RecordMeta>() + mem_bytes,
             lru_bytes: self.lru_bytes,
             disk_reads: self.disk_reads,
         }

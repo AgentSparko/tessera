@@ -35,6 +35,9 @@ mod retune;
 #[cfg(test)]
 mod retune_test;
 mod schedule;
+mod scorer;
+#[cfg(test)]
+mod scorer_test;
 mod target;
 #[cfg(test)]
 mod target_test;
@@ -52,6 +55,7 @@ pub use probe::{Launch, Probe};
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
+pub use scorer::DenseScorer;
 pub use tessera_engine_forward::{Lower, Model, StepInput, StepRunner, diffusers_offload};
 pub use tessera_engine_hooks::{
     BoundedKvConfig, BoundedKvMode, Error, Event, LiveMark, PhaseState, Place, Read, Reason,
