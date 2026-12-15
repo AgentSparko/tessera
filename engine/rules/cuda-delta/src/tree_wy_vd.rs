@@ -57,22 +57,32 @@ fn fast_decay(x: f32) -> bool {
     (-80.0..=0.0).contains(&x)
 }
 
-/// Exact in-place inversion of unit lower-triangular `(I + L)`.
-fn invert_unit_lower(mat_l: &[Vec<f32>]) -> Vec<Vec<f32>> {
+/// Inverts unit lower-triangular `(I + L)` with conditioning check.
+fn invert_unit_lower(mat_l: &[Vec<f32>]) -> (Vec<Vec<f32>>, bool) {
     let m = mat_l.len();
     let mut inv = vec![vec![0.0f32; m]; m];
+    let mut cancel = false;
     for i in 0..m {
         inv[i][i] = 1.0;
         let (prev, rest) = inv.split_at_mut(i);
         for (j, slot) in rest[0].iter_mut().enumerate().take(i) {
-            let mut acc = 0.0f32;
+            let (mut acc, mut l1) = (0.0f32, 0.0f32);
             for (k, prev_row) in prev.iter().enumerate().skip(j) {
-                acc = mat_l[i][k].mul_add(prev_row[j], acc);
+                let (a, b) = (mat_l[i][k], prev_row[j]);
+                let p = a * b;
+                acc = a.mul_add(b, acc);
+                l1 += p.abs();
+                cancel |= a != 0.0 && b != 0.0 && (!p.is_finite() || p.abs() < 1e-37);
             }
-            *slot = -acc;
+            let val = -acc;
+            cancel |= !val.is_finite()
+                || !l1.is_finite()
+                || val.abs() > VD_OP_MAX
+                || (l1 > 0.0 && val.abs() < 1e-2 * l1);
+            *slot = val;
         }
     }
-    inv
+    (inv, cancel)
 }
 
 /// Evaluates arbitrary-tree vector-decay KDA on CPU in FP32.
@@ -191,7 +201,10 @@ fn eval_vd_tree(inp: &TreeWyInput<'_>, leaf: usize) -> TreeWyResult {
     }
 
     // Solve U = (I + L)^(-1) rhs and emit O.
-    let inv = invert_unit_lower(&mat_l);
+    let (inv, inv_cancel) = invert_unit_lower(&mat_l);
+    if cancel || inv_cancel {
+        return serial_tree_kda(inp, leaf);
+    }
     let mut u_mat = vec![vec![0.0f32; dv]; m];
     for t in 0..m {
         let mut u_l1 = vec![0.0f32; dv];
@@ -710,6 +723,59 @@ pub fn verify_vd_special() {
     let (u1_fast, l1_live) = (-(r0h + r0l) + (r1h + r1l), vw[16] + vw[dv_w + 16]);
     assert_eq!((u1_fast, l1_live), (0.0, 525_313.0));
     assert!(u1_fast.abs() < 1e-2 * l1_live && (vw[dv_w + 16] - vw[16]) == 1.0);
+    // Inverse-formation cancellation: 4-row, 17-row padded, and cross-block 18-row.
+    let (mut q_e2, p26, m26) = (vec![0.0f32; dk], 2.0f32.powi(26), 2.0f32.powi(-26));
+    q_e2[2] = 1.0;
+    for (n, [r0, r1, r2, r3]) in [
+        (4usize, [0usize, 1, 2, 3]),
+        (17, [0, 1, 2, 3]),
+        (18, [0, 8, 16, 17]),
+    ] {
+        let (mut ki, mut vi, mut bi) = (vec![0.0; n * dk], vec![0.0; n * dv_w], vec![0.0; n]);
+        (ki[r0 * dk], ki[r0 * dk + 1], bi[r0], vi[r0 * dv_w]) = (1.0, m26, 1.0, p26);
+        (ki[r1 * dk], bi[r1]) = (1.0, 1.0);
+        (ki[r2 * dk], ki[r2 * dk + 1], ki[r2 * dk + 2], bi[r2]) = (1.0, 1.0, 1.0, 0.5);
+        (ki[r3 * dk], bi[r3], vi[r3 * dv_w]) = (1.0, 1.0, p26);
+        let pi: Vec<u32> = (0..n as u32)
+            .map(|i| if i == 0 { TREE_ROOT } else { i - 1 })
+            .collect();
+        let zi = vec![0.0f32; n * dk];
+        let inp_i = TreeWyInput {
+            q: &zi,
+            k: &ki,
+            v: &vi,
+            decay: &zi,
+            rate: &bi,
+            parents: &pi,
+            state0: &zws,
+            scale: 1.0,
+            dk,
+            dv: dv_w,
+        };
+        let (wyi, rfi) = (eval_vd_tree(&inp_i, n - 1), serial_tree_kda(&inp_i, n - 1));
+        assert_eq!((wyi.out, wyi.leaf_state[2 * dv_w]), (rfi.out, -0.5));
+        assert_eq!(wyi.leaf_state, rfi.leaf_state);
+        let inp_ird = TreeWyInput {
+            q: &q_e2,
+            k: &zi[..dk],
+            v: &zws[..dv_w],
+            decay: &zi[..dk],
+            rate: &[0.0],
+            parents: &[TREE_ROOT],
+            state0: &wyi.leaf_state,
+            scale: 1.0,
+            dk,
+            dv: dv_w,
+        };
+        let ird = eval_vd_tree(&inp_ird, 0);
+        assert_eq!(ird.out[0], -0.5);
+        assert!(ird.out[1..].iter().all(|&x| x == 0.0));
+        let mut ml = vec![vec![0.0f32; n]; n];
+        (ml[r1][r0], ml[r2][r0], ml[r2][r1]) = (1.0, 0.5, 0.5);
+        (ml[r3][r0], ml[r3][r1], ml[r3][r2]) = (1.0, 1.0, 1.0);
+        let (inv_m, inv_can) = invert_unit_lower(&ml);
+        assert_eq!((inv_m[r2][r0], inv_can), (0.0, true));
+    }
     for ts in [
         &[(2.0f32.powi(-22), -80.0, 2.0f32.powi(126))][..],
         &[(2.0f32.powi(-40), -80.0, 1e12)],

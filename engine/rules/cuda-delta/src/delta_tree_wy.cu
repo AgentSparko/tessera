@@ -376,7 +376,14 @@ TESSERA_FN void twy_seq_step(
     }
     __syncthreads();
 }
-TESSERA_FN void twy_invert_32x32(float (&L)[TWY_CHUNK][TWY_CHUNK], u32 cnt, u32 tid, u32 warp, u32 lane) {
+TESSERA_FN bool twy_vd_can(float v, float l1) { return !isfinite(v) || !isfinite(l1) || (l1 > 0.0f && fabsf(v) < 1e-2f * l1); }
+TESSERA_FN bool twy_vd_ok(float x, float hi) { return (x == 0.0f) || (fabsf(x) >= 1e-18f && fabsf(x) <= hi); }
+TESSERA_FN bool twy_vd_ucan(float u, float l1) { return !twy_vd_ok(u, 1e12f) || twy_vd_can(u, l1); }
+TESSERA_FN bool twy_vd_inv_can(float v, float l1) { return twy_vd_can(v, l1) || !(fabsf(v) <= 1e12f); }
+TESSERA_FN bool twy_vd_inv_acc(float a, float b, float& s, float& sa) { float p = a * b; s = fmaf(a, b, s); sa += fabsf(p); return (a != 0.0f && b != 0.0f && !(fabsf(p) >= 1e-37f)); }
+template <bool CHECK_CAN = false>
+TESSERA_FN bool twy_invert_32x32(float (&L)[TWY_CHUNK][TWY_CHUNK], u32 cnt, u32 tid, u32 warp, u32 lane) {
+    bool can = false;
     if (lane < 8u && (warp << 3u) < cnt) {
         u32 o = warp << 3u;
         if (lane == 0u) L[o][twy_sw32(o, o)] = 1.0f;
@@ -385,9 +392,10 @@ TESSERA_FN void twy_invert_32x32(float (&L)[TWY_CHUNK][TWY_CHUNK], u32 cnt, u32 
         for (u32 r = 1u; r < 8u; r++) {
             float val = 0.0f;
             if (lane < r) {
-                float sum = L[o + r][twy_sw32(o + r, o + lane)];
-                for (u32 kk = lane + 1u; kk < r; kk++) sum = fmaf(L[o + r][twy_sw32(o + r, o + kk)], L[o + kk][twy_sw32(o + kk, o + lane)], sum);
+                float sum = L[o + r][twy_sw32(o + r, o + lane)], asum = fabsf(sum);
+                for (u32 kk = lane + 1u; kk < r; kk++) { float a = L[o + r][twy_sw32(o + r, o + kk)], b = L[o + kk][twy_sw32(o + kk, o + lane)]; if constexpr (CHECK_CAN) can |= twy_vd_inv_acc(a, b, sum, asum); else sum = fmaf(a, b, sum); }
                 val = -sum;
+                if constexpr (CHECK_CAN) if (o + r < cnt) can |= twy_vd_inv_can(val, asum);
             }
             __syncwarp(0xFFu);
             if (lane < r) L[o + r][twy_sw32(o + r, o + lane)] = val; else if (lane == r) L[o + r][twy_sw32(o + r, o + r)] = 1.0f;
@@ -395,25 +403,24 @@ TESSERA_FN void twy_invert_32x32(float (&L)[TWY_CHUNK][TWY_CHUNK], u32 cnt, u32 
         }
     }
     __syncthreads();
-    if (cnt <= 8u) return;
-    {
-        u32 p = tid >> 6u, loc = tid & 63u, lr = loc >> 3u, lc = loc & 7u, rb = (p == 0u) ? 8u : 24u, cb = (p == 0u) ? 0u : 16u;
-        if (p == 0u || cnt > 16u) { float z = 0.0f; for (u32 kk = 0u; kk <= lr; kk++) z = fmaf(L[rb + lr][twy_sw32(rb + lr, rb + kk)], L[rb + kk][twy_sw32(rb + kk, cb + lc)], z); L[cb + lr][twy_sw32(cb + lr, rb + lc)] = -z; }
-        __syncthreads();
-        if (p == 0u || cnt > 16u) { float tv = 0.0f; for (u32 kk = lc; kk < 8u; kk++) tv = fmaf(L[cb + lr][twy_sw32(cb + lr, rb + kk)], L[cb + kk][twy_sw32(cb + kk, cb + lc)], tv); L[rb + lr][twy_sw32(rb + lr, cb + lc)] = tv; }
-    }
+    if (cnt <= 8u) return can;
+    u32 p = tid >> 6u, loc = tid & 63u, lr = loc >> 3u, lc = loc & 7u, rb = (p == 0u) ? 8u : 24u, cb = (p == 0u) ? 0u : 16u;
+    if (p == 0u || cnt > 16u) { float z = 0.0f, za = 0.0f; for (u32 kk = 0u; kk <= lr; kk++) { float a = L[rb + lr][twy_sw32(rb + lr, rb + kk)], b = L[rb + kk][twy_sw32(rb + kk, cb + lc)]; if constexpr (CHECK_CAN) can |= twy_vd_inv_acc(a, b, z, za); else z = fmaf(a, b, z); } if constexpr (CHECK_CAN) if (rb + lr < cnt) can |= twy_vd_inv_can(z, za); L[cb + lr][twy_sw32(cb + lr, rb + lc)] = -z; }
     __syncthreads();
-    if (cnt <= 16u) return;
-    {
-        u32 lr = tid >> 3u, lc0 = (tid & 7u) << 1u; float z0 = 0.0f, z1 = 0.0f;
-        for (u32 kk = 0u; kk <= lr; kk++) { float a = L[16u + lr][twy_sw32(16u + lr, 16u + kk)]; z0 = fmaf(a, L[16u + kk][twy_sw32(16u + kk, lc0)], z0); z1 = fmaf(a, L[16u + kk][twy_sw32(16u + kk, lc0 + 1u)], z1); }
-        L[lr][twy_sw32(lr, 16u + lc0)] = -z0; L[lr][twy_sw32(lr, 16u + lc0 + 1u)] = -z1;
-        __syncthreads();
-        u32 lc = tid & 15u, lr0 = (tid >> 4u) << 1u; float t0 = 0.0f, t1 = 0.0f;
-        for (u32 kk = lc; kk < 16u; kk++) { float b = L[kk][twy_sw32(kk, lc)]; t0 = fmaf(L[lr0][twy_sw32(lr0, 16u + kk)], b, t0); t1 = fmaf(L[lr0 + 1u][twy_sw32(lr0 + 1u, 16u + kk)], b, t1); }
-        L[16u + lr0][twy_sw32(16u + lr0, lc)] = t0; L[16u + lr0 + 1u][twy_sw32(16u + lr0 + 1u, lc)] = t1;
-    }
+    if (p == 0u || cnt > 16u) { float tv = 0.0f, tva = 0.0f; for (u32 kk = lc; kk < 8u; kk++) { float a = L[cb + lr][twy_sw32(cb + lr, rb + kk)], b = L[cb + kk][twy_sw32(cb + kk, cb + lc)]; if constexpr (CHECK_CAN) can |= twy_vd_inv_acc(a, b, tv, tva); else tv = fmaf(a, b, tv); } if constexpr (CHECK_CAN) if (rb + lr < cnt) can |= twy_vd_inv_can(tv, tva); L[rb + lr][twy_sw32(rb + lr, cb + lc)] = tv; }
     __syncthreads();
+    if (cnt <= 16u) return can;
+    u32 r3 = tid >> 3u, lc0 = (tid & 7u) << 1u; float z0 = 0.0f, z1 = 0.0f, za0 = 0.0f, za1 = 0.0f;
+    for (u32 kk = 0u; kk <= r3; kk++) { float a = L[16u + r3][twy_sw32(16u + r3, 16u + kk)], b0 = L[16u + kk][twy_sw32(16u + kk, lc0)], b1 = L[16u + kk][twy_sw32(16u + kk, lc0 + 1u)]; if constexpr (CHECK_CAN) can |= twy_vd_inv_acc(a, b0, z0, za0) | twy_vd_inv_acc(a, b1, z1, za1); else { z0 = fmaf(a, b0, z0); z1 = fmaf(a, b1, z1); } }
+    if constexpr (CHECK_CAN) if (16u + r3 < cnt) can |= twy_vd_inv_can(z0, za0) || twy_vd_inv_can(z1, za1);
+    L[r3][twy_sw32(r3, 16u + lc0)] = -z0; L[r3][twy_sw32(r3, 16u + lc0 + 1u)] = -z1;
+    __syncthreads();
+    u32 c3 = tid & 15u, lr0 = (tid >> 4u) << 1u; float t0 = 0.0f, t1 = 0.0f, ta0 = 0.0f, ta1 = 0.0f;
+    for (u32 kk = c3; kk < 16u; kk++) { float b = L[kk][twy_sw32(kk, c3)], a0 = L[lr0][twy_sw32(lr0, 16u + kk)], a1 = L[lr0 + 1u][twy_sw32(lr0 + 1u, 16u + kk)]; if constexpr (CHECK_CAN) can |= twy_vd_inv_acc(a0, b, t0, ta0) | twy_vd_inv_acc(a1, b, t1, ta1); else { t0 = fmaf(a0, b, t0); t1 = fmaf(a1, b, t1); } }
+    if constexpr (CHECK_CAN) { if (16u + lr0 < cnt) can |= twy_vd_inv_can(t0, ta0); if (16u + lr0 + 1u < cnt) can |= twy_vd_inv_can(t1, ta1); }
+    L[16u + lr0][twy_sw32(16u + lr0, c3)] = t0; L[16u + lr0 + 1u][twy_sw32(16u + lr0 + 1u, c3)] = t1;
+    __syncthreads();
+    return can;
 }
 
 // Chunked WY GDN kernel body.
@@ -466,10 +473,6 @@ template <bool SSD, typename Smem> TESSERA_FN bool twy_scan_decay_rate(Smem& sm,
     if constexpr (!SSD) if (!(fabsf(eg) <= 64.0f && fabsf(cd) <= 64.0f)) bad = true;
     return bad;
 }
-
-TESSERA_FN bool twy_vd_can(float v, float l1) { return !isfinite(v) || !isfinite(l1) || (l1 > 0.0f && fabsf(v) < 1e-2f * l1); }
-TESSERA_FN bool twy_vd_ok(float x, float hi) { return (x == 0.0f) || (fabsf(x) >= 1e-18f && fabsf(x) <= hi); }
-TESSERA_FN bool twy_vd_ucan(float u, float l1) { return !twy_vd_ok(u, 1e12f) || twy_vd_can(u, l1); }
 template <bool VEC_DECAY = false, typename Smem> TESSERA_FN bool twy_rhs_row(
     Smem& sm, const void* v, u32 rr, u32 dr, u32 heads, u32 h, u32 width, u32 vb, u32 c0, u32 c1, u32 cnt, u32 v_fmt,
     float pk0, float pk1, float pa0 = 0.0f, float pa1 = 0.0f) {
@@ -695,7 +698,7 @@ TESSERA_FN void twy_run(
             }
         }
         __syncthreads();
-        twy_invert_32x32(twy_mat_l(sm), cnt, tid, warp, lane);
+        if constexpr (VEC_DECAY) { if (__syncthreads_or(twy_invert_32x32<true>(twy_mat_l(sm), cnt, tid, warp, lane) ? 1 : 0) != 0) goto seq_replay; } else twy_invert_32x32<false>(twy_mat_l(sm), cnt, tid, warp, lane);
 #pragma unroll 1
         for (u32 it = 0u, nit = (COMMIT && short_c) ? 1u : 4u; it < nit; it++) {
             u32 lin = tid + (it << 7u), r = (COMMIT && short_c) ? (lin >> 3u) : (lin >> 4u), ap = (COMMIT && short_c) ? (lin & 7u) : (lin & 15u);

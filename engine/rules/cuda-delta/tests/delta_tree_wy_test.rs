@@ -296,11 +296,8 @@ fn twy_cuda_parity() {
     let mk_vd = |n: usize, off: u32, pts: &[(usize, usize, f32)]| {
         let mut bx = vdb(n, off, 610, Some(0.0));
         for i in 0..5 {
-            let sh = if i == 4 {
-                vec![n, 4]
-            } else {
-                vec![n, if i < 2 { 2 } else { 4 }, 128]
-            };
+            let h = if i < 2 { 2 } else { 4 };
+            let sh = if i < 4 { vec![n, h, 128] } else { vec![n, 4] };
             let mut v = vec![0.0f32; sh.iter().product()];
             pts.iter().filter(|p| p.0 == i).for_each(|p| v[p.1] = p.2);
             (bx.0[i], bx.1[i]) = pack(&sh, Bf, &v);
@@ -388,18 +385,38 @@ fn twy_cuda_parity() {
     let mut wp = vec![(1, 0, 1.0), (1, 128, 1.0), (1, 129, 1.0), (4, 0, 1.0)];
     wp.extend([(2, 16, 262_656.0), (2, 144, 262_657.0), (4, 1, 1.0)]);
     let (w17, wrd) = (mk_w(17, 1, &wp), mk_w(1, 18, &[(0, 1, 1.0)]));
-    for (w, kn) in wkn {
+    let chk_w = |dw: &Device, n: usize, xb: &T7, rd: &T7, col: usize, want: f32, cm: bool| {
+        let sz = [(Rows, n as u64), (PEEK, 1)];
+        let p = lo(&gvw, &sz[..1 + usize::from(cm)], dw).unwrap();
+        let (st, w_e) = [(0, TWY_VD), (p.commit().start, TWY_VD_CM)][usize::from(cm)];
+        assert_eq!(step_entry(&p.steps[st]), w_e);
+        let (mut sw, mut rw) = (Store::default(), open(p, &set).unwrap());
+        if cm {
+            do_cm(rw.as_mut(), xb, n as u32);
+        } else {
+            rw.run(&xb.each_ref().map(Tensor::view)).unwrap();
+        }
+        run_kept(&gvwr, &[], &mut sw, 0, xb).unwrap();
+        rw.replan(&lo(&gvw, &[(Rows, 1)], dw).unwrap()).unwrap();
+        let out = to_f32(&rw.run(&rd.each_ref().map(Tensor::view)).unwrap()[0]);
+        let rf = run_kept(&gvwr, &[], &mut sw, 0, rd).unwrap();
+        ok(&out, rf[0].floats().unwrap(), "vw");
+        assert_eq!(out[col], want);
+    };
+    let (p26, m26) = (2.0f32.powi(26), 2.0f32.powi(-26));
+    for (_, kn) in wkn {
         let dw = td(&d_fb, kn);
-        let p17 = lo(&gvw, &[(Rows, 17), (PEEK, 1)], &dw).unwrap();
-        assert_eq!(step_entry(&p17.steps[p17.commit().start]), TWY_VD_CM);
-        let (mut sw, mut rw) = (Store::default(), open(p17, &set).unwrap());
-        do_cm(rw.as_mut(), &w17, 17);
-        run_kept(&gvwr, &[], &mut sw, 0, &w17).unwrap();
-        rw.replan(&lo(&gvw, &[(Rows, 1)], &dw).unwrap()).unwrap();
-        let out = to_f32(&rw.run(&wrd.each_ref().map(Tensor::view)).unwrap()[0]);
-        let rf = run_kept(&gvwr, &[], &mut sw, 0, &wrd).unwrap();
-        ok(&out, rf[0].floats().unwrap(), ["vwc_0", "vwc_1"][w]);
-        assert_eq!(out[16], 1.0);
+        chk_w(&dw, 17, &w17, &wrd, 16, 1.0, true);
+        // Inverse-formation cancellation: 4-row, 17-row padded, 18-row cross-block + e2 read.
+        for (n, [r0, r1, r2, r3]) in [(4, [0, 1, 2, 3]), (17, [0, 1, 2, 3]), (18, [0, 8, 16, 17])] {
+            let [a, b, c, d] = [r0, r1, r2, r3].map(|r| r * 128);
+            let mut p = vec![(1, a, 1.0), (1, a + 1, m26), (2, a, p26), (2, d, p26)];
+            p.extend([(1, b, 1.0), (1, c, 1.0), (1, c + 1, 1.0)]);
+            p.extend([(1, c + 2, 1.0), (1, d, 1.0)]);
+            p.extend([(4, r0, 1.0), (4, r1, 1.0), (4, r2, 0.5), (4, r3, 1.0)]);
+            let (xb, rd) = (mk_w(n, 0, &p), mk_w(1, n as u32, &[(0, 2, 1.0)]));
+            let _ = [false, true].map(|cm| chk_w(&dw, n, &xb, &rd, 0, -0.5, cm));
+        }
     }
 }
 
