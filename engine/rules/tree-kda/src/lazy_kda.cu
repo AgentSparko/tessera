@@ -315,19 +315,19 @@ TESSERA_FN void lkda_run(
         }
     }
     if (tid == 0u) sm.red_k[0][0] = min_b;
+    if (!(max_q <= 64.0f)) bad_d = true;
+    if (col_ok) {
+#pragma unroll
+        for (u32 u = 0u; u < 16u; u++) {
+            float sv = s_reg[u];
+            if (sv != 0.0f && !(fabsf(sv) >= 1e-18f && fabsf(sv) <= 1e12f)) bad_d = true;
+        }
+    }
     bool any_k = (__syncthreads_or(has_k ? 1 : 0) != 0);
     if (any_k) {
-        if (!(max_q <= 64.0f)) bad_d = true;
         float emin = __expf(min_cum), mb = sm.red_k[0][0];
         if (has_k && !(min_k * emin >= 1e-30f && mb * (min_k * (min_k * emin)) >= 1e-30f)) bad_d = true;
         if (has_k && has_q && !(min_q * (min_k * emin) >= 1e-30f)) bad_d = true;
-        if (col_ok) {
-#pragma unroll
-            for (u32 u = 0u; u < 16u; u++) {
-                float sv = s_reg[u];
-                if (sv != 0.0f && !(fabsf(sv) >= 1e-18f && fabsf(sv) <= 1e12f)) bad_d = true;
-            }
-        }
     }
     bool slow_d = (__syncthreads_or(bad_d ? 1 : 0) != 0);
     if (!slow_d) {

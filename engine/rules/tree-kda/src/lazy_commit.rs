@@ -564,10 +564,10 @@ pub fn lazy_kda_step(
                     (c_buf[r][d], next_d[d_off + d], next_k[qk_off + d]) = (cum, dd, kd);
                 }
             }
+            slow_d |= !(0.0..=64.0).contains(&max_q)
+                || slot_s[s_off..s_off + dk * dv].iter().any(|&sv| !op_ok(sv));
             if any_k {
                 let ok30 = |x: f32| (1e-30..=f32::MAX).contains(&x);
-                slow_d |= !(0.0..=64.0).contains(&max_q)
-                    || slot_s[s_off..s_off + dk * dv].iter().any(|&sv| !op_ok(sv));
                 for d in 0..dk {
                     let (em, mk, mq) = (min_c[d].exp(), min_k[d], min_q[d]);
                     if mk.is_finite() {

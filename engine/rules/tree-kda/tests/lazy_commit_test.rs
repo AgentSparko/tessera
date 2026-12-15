@@ -284,6 +284,15 @@ fn lazy_commit_regressions() {
         (olz0, orz0, slz0 == srz0),
         (vec![0.0, 64.0], vec![0.0, 64.0], true)
     );
+    // All-zero-key subnormal state and huge query replay sequential decay.
+    let (mut ssub, mut qsub, mut dsub) = (z128.clone(), vec![0.0; 256], vec![0.0; 256]);
+    (ssub[0], dsub[0], dsub[128], qsub[128]) = (2.0f32.powi(-126), -16.5, -0.5, 2.0f32.powi(127));
+    let st_sub = KdaStep::new([&qsub, &ku, &vu, &dsub, &[1.0, 1.0]], t2, d_u, 16_777_216.0);
+    let (ol_s, or_s, sl_s, sr_s) = peek_flush(&ssub, &st_sub, &[0, 1], d_u);
+    assert_eq!(
+        (ol_s, or_s, sl_s == sr_s),
+        (vec![0.0, 4.0], vec![0.0, 4.0], true)
+    );
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &[f32::NAN; 16], &[0.5]],
         t1,
