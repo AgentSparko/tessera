@@ -158,4 +158,59 @@ pub fn run_tree_checks() {
         st.drafted > 0
             && collect_ids(&evs) == run_sp(p, (ctx, kept::DENSE, &s), (0, true, 500), sreq(8)).0
     );
+    // Plain and focused-d2t logits drafters build greedy and Gumbel trees.
+    let dc_plain = dflash::Config::toy(&spec, 4, 0, 1, ctx as u64);
+    let mut dc_d2t = dc_plain.clone();
+    dc_d2t.draft_vocab = Some(8);
+    let (dg_p, dg_d) = (
+        dflash::stepper::<Norm>(&dc_plain),
+        dflash::stepper::<Norm>(&dc_d2t),
+    );
+    let (dw_p, dw_d) = (
+        weights(&dg_p, &mut Noise(41)),
+        weights(&dg_d, &mut Noise(43)),
+    );
+    let d2t_map: Vec<u32> = (0..8).map(|i| (i * 2) as u32).collect();
+    let run_logits = |s: &Settings, dg: &Graph, dw: &[Tensor], map: Option<&[u32]>, b, g, r| {
+        let rec = Recipe {
+            pins: Pins::all(F32_FORM),
+            kept: kept::DENSE,
+            ..Recipe::default()
+        };
+        let (mut t, mut d) = (
+            open_engine(&tg, &tw, ctx, &rec, s),
+            open_drafter(dg, dw, ctx, 4, 0, s),
+        );
+        if let Some(m) = map {
+            d.set_d2t(m.to_vec()).unwrap();
+        }
+        assert!(t.has_tree_verify() && !d.has_lattice() && d.has_logits());
+        let mut sp = Speculate::new(&mut t, &mut d)
+            .unwrap()
+            .with_knobs(move |k, n| match (k, n) {
+                ("spec", "tree_budget") => Some(b),
+                ("spec", "tree_width") => Some(4),
+                ("spec", "tree_gumbel_mix") => Some(250),
+                ("spec", "tree_cost_prune") => Some(1),
+                ("spec", "gumbel_coupled") => Some(usize::from(g)),
+                ("spec", "suffix_max") => Some(0),
+                _ => None,
+            });
+        let (evs, st) = spec_events(|e| sp.generate(r, e));
+        (collect_ids(&evs), lps(&evs), st.drafted)
+    };
+    for s in runs() {
+        for (dg, dw, map) in [
+            (&dg_p, &dw_p, None),
+            (&dg_d, &dw_d, Some(d2t_map.as_slice())),
+        ] {
+            let (pl, _, _) = run_logits(&s, dg, dw, map, 0, false, req(&pr, 10));
+            let pwin = tessera_engine::SpecStats::metrics_window();
+            let (pt, _, pd) = run_logits(&s, dg, dw, map, 12, false, req(&pr, 10));
+            assert!(pd > 0 && pt == pl && pwin.finish()["tessera:spec_tree_nodes_total"] > 0);
+            let (psl, pslp, _) = run_logits(&s, dg, dw, map, 0, true, sreq(8));
+            let (pst, pstp, psd) = run_logits(&s, dg, dw, map, 12, true, sreq(8));
+            assert!(psd > 0 && pst == psl && ok(&pstp, &pslp));
+        }
+    }
 }

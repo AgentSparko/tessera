@@ -220,7 +220,7 @@ pub fn eval_gain(trials: usize, budget: usize, temp: f32, drift: f64, seed: u64)
         max_width: 4,
         max_depth: depth,
         temp: if temp > 0.0 { temp } else { 1.0 },
-        gumbel_tau: crate::DEFAULT_GUMBEL_TAU,
+        ..TreeConfig::default()
     };
     let mut lin_sum = 0.0;
     let mut tree_sum = 0.0;

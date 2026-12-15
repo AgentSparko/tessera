@@ -154,14 +154,68 @@ fn step_probs(
     vals
 }
 
+/// Inputs for building a tree from raw drafter logits.
+pub struct LogitsDraft<'a> {
+    pub logits: &'a [f32],
+    pub vocab: usize,
+    pub conf: Option<&'a [f32]>,
+    pub backbone: Option<&'a [u32]>,
+    pub d2t: Option<&'a [u32]>,
+    pub backbone_only: bool,
+}
+
+/// Truncates best-first prefix to maximize tokens per ms.
+fn prune_prefix(tree: &mut SpecTree, cost: &dyn Fn(usize) -> f64) {
+    let len = tree.tokens.len();
+    if len <= 2 {
+        return;
+    }
+    let mut cum = 1.0f64;
+    let (mut best_m, mut best_rate) = (len, 0.0f64);
+    for m in 2..=len {
+        cum += f64::from(tree.path_prob[m - 1].clamp(0.0, 1.0));
+        let ms = cost(m);
+        if ms.is_finite() && ms > 0.0 {
+            let rate = cum / ms;
+            if rate > best_rate {
+                best_rate = rate;
+                best_m = m;
+            }
+        }
+    }
+    if best_m < len {
+        tree.tokens.truncate(best_m);
+        tree.parents.truncate(best_m);
+        tree.depths.truncate(best_m);
+        tree.ancestor_mask.truncate(best_m);
+        tree.edge_prob.truncate(best_m);
+        tree.path_prob.truncate(best_m);
+        tree.children.truncate(best_m);
+        for kids in &mut tree.children {
+            kids.retain(|&c| c < best_m);
+        }
+    }
+}
+
 /// Builds a greedy best-first tree from `f64` per-step expansions.
-fn build_from_fn<F>(root: u32, max_steps: usize, cfg: &TreeConfig, mut expand: F) -> SpecTree
+fn build_from_fn<F>(
+    root: u32,
+    max_steps: usize,
+    cfg: &TreeConfig,
+    cost: Option<&dyn Fn(usize) -> f64>,
+    mut expand: F,
+) -> SpecTree
 where
     F: FnMut(usize, usize, bool) -> (Vec<(u32, f64, usize)>, Option<u32>),
 {
     let budget = cfg.budget.clamp(1, MAX_TREE_NODES);
     let max_depth = cfg.max_depth.min(max_steps);
     let max_width = cfg.max_width.max(1);
+    let min_prob = if cfg.min_prob.is_finite() && cfg.min_prob > 0.0 {
+        f64::from(cfg.min_prob)
+    } else {
+        0.0
+    };
     if budget <= 1 || max_depth == 0 {
         return SpecTree::root_only(root);
     }
@@ -213,6 +267,9 @@ where
         let Some(f) = heap.pop() else {
             break;
         };
+        if min_prob > 0.0 && tokens.len() >= 2 && f.path_prob < min_prob {
+            break;
+        }
         if children[f.parent].len() >= max_width {
             continue;
         }
@@ -232,7 +289,7 @@ where
         }
     }
     children.truncate(tokens.len());
-    SpecTree {
+    let mut tree = SpecTree {
         tokens,
         parents,
         depths,
@@ -240,18 +297,63 @@ where
         edge_prob,
         path_prob,
         children,
+    };
+    if cfg.cost_prune
+        && let Some(cost_fn) = cost
+    {
+        prune_prefix(&mut tree, cost_fn);
     }
-    .heavy_last_dfs()
+    tree.heavy_last_dfs()
 }
 
 /// Builds a greedy best-first tree from Markov step candidates.
 pub fn build_markov(root: u32, steps: &[MarkovStep], cfg: &TreeConfig) -> SpecTree {
-    build_from_fn(root, steps.len(), cfg, |depth, prev_idx, on_backbone| {
+    build_markov_at(root, steps, None, cfg, None)
+}
+
+/// Builds a Markov tree with optional Gumbel and cost pruning.
+pub fn build_markov_at(
+    root: u32,
+    steps: &[MarkovStep],
+    key: Option<GumbelKey>,
+    cfg: &TreeConfig,
+    cost: Option<&dyn Fn(usize) -> f64>,
+) -> SpecTree {
+    let Some(key) = key else {
+        return build_from_fn(
+            root,
+            steps.len(),
+            cfg,
+            cost,
+            |depth, prev_idx, on_backbone| {
+                let step = &steps[depth];
+                (
+                    step_probs(step, prev_idx, cfg.temp, on_backbone),
+                    step.backbone,
+                )
+            },
+        );
+    };
+    let temp = key.active_draft_temp();
+    if temp <= 0.0 || temp.is_nan() {
+        return build_markov_at(root, steps, None, cfg, cost);
+    }
+    let keep = cfg.max_width.max(1);
+    let mix = if cfg.budget > 2 && keep > 1 {
+        cfg.gumbel_mix
+    } else {
+        0.0
+    };
+    let unit_cfg = TreeConfig { temp: 1.0, ..*cfg };
+    build_from_fn(root, steps.len(), &unit_cfg, cost, |depth, prev_idx, _| {
         let step = &steps[depth];
-        (
-            step_probs(step, prev_idx, cfg.temp, on_backbone),
-            step.backbone,
-        )
+        let step_key = GumbelKey {
+            pos: key.pos.wrapping_add(depth as u64),
+            ..key
+        };
+        let probs =
+            markov_gumbel_probs(step, prev_idx, step_key, temp, keep, (cfg.gumbel_tau, mix));
+        (probs, step.backbone)
     })
 }
 
@@ -279,7 +381,7 @@ fn top_k_logits(row: &[f32], k: usize) -> Vec<(u32, f32)> {
 }
 
 /// Computes top-`k` probabilities normalized over the full vocabulary row.
-fn top_k_probs(row: &[f32], k: usize, temp: f32) -> Vec<(u32, f32)> {
+fn top_k_probs(row: &[f32], k: usize, temp: f32, d2t: Option<&[u32]>) -> Vec<(u32, f32)> {
     let max_v = row
         .iter()
         .copied()
@@ -304,7 +406,10 @@ fn top_k_probs(row: &[f32], k: usize, temp: f32) -> Vec<(u32, f32)> {
     }
     top_k_logits(row, k)
         .into_iter()
-        .map(|(id, v)| (id, (((f64::from(v) - max64) * inv_t).exp() / sum) as f32))
+        .map(|(id, v)| {
+            let tid = d2t.and_then(|m| m.get(id as usize).copied()).unwrap_or(id);
+            (tid, (((f64::from(v) - max64) * inv_t).exp() / sum) as f32)
+        })
         .collect()
 }
 
@@ -317,36 +422,91 @@ pub fn build_logits(
     backbone_only: bool,
     cfg: &TreeConfig,
 ) -> SpecTree {
-    if vocab == 0 || logits.len() < vocab {
+    let draft = LogitsDraft {
+        logits,
+        vocab,
+        conf,
+        backbone: None,
+        d2t: None,
+        backbone_only,
+    };
+    build_logits_at(root, &draft, None, cfg, None)
+}
+
+/// Builds a logits tree with optional Gumbel, `d2t`, and pruning.
+pub fn build_logits_at(
+    root: u32,
+    draft: &LogitsDraft<'_>,
+    key: Option<GumbelKey>,
+    cfg: &TreeConfig,
+    cost: Option<&dyn Fn(usize) -> f64>,
+) -> SpecTree {
+    if draft.vocab == 0 || draft.logits.len() < draft.vocab {
         return SpecTree::root_only(root);
     }
-    let n = (logits.len() / vocab).min(cfg.max_depth);
-    let keep = cfg.max_width.clamp(1, vocab);
+    let n = (draft.logits.len() / draft.vocab).min(cfg.max_depth);
+    let keep = cfg.max_width.clamp(1, draft.vocab);
+    if let Some(key) = key {
+        let temp = key.active_draft_temp();
+        if temp > 0.0 && !temp.is_nan() {
+            let mix = if cfg.budget > 2 && keep > 1 {
+                cfg.gumbel_mix
+            } else {
+                0.0
+            };
+            let unit_cfg = TreeConfig { temp: 1.0, ..*cfg };
+            let rows: Vec<_> = (0..n)
+                .map(|d| {
+                    let row = &draft.logits[d * draft.vocab..(d + 1) * draft.vocab];
+                    let backbone = draft.backbone.and_then(|g| g.get(d).copied());
+                    let step_key = GumbelKey {
+                        pos: key.pos.wrapping_add(d as u64),
+                        ..key
+                    };
+                    let probs = gumbel_probs(
+                        row,
+                        step_key,
+                        draft.d2t,
+                        keep,
+                        (cfg.gumbel_tau, mix),
+                        backbone,
+                    );
+                    (probs, backbone)
+                })
+                .collect();
+            return build_from_fn(root, rows.len(), &unit_cfg, cost, |depth, _, _| {
+                rows[depth].clone()
+            });
+        }
+    }
     let steps: Vec<MarkovStep> = (0..n)
         .map(|d| {
-            let row = &logits[d * vocab..(d + 1) * vocab];
-            let cands = top_k_probs(row, keep, cfg.temp);
-            let backbone = backbone_only
-                .then(|| cands.first().map(|&(t, _)| t))
-                .flatten();
+            let row = &draft.logits[d * draft.vocab..(d + 1) * draft.vocab];
+            let cands = top_k_probs(row, keep, cfg.temp, draft.d2t);
+            let backbone = draft.backbone.and_then(|g| g.get(d).copied()).or_else(|| {
+                draft
+                    .backbone_only
+                    .then(|| cands.first().map(|&(t, _)| t))
+                    .flatten()
+            });
             MarkovStep {
                 candidates: cands,
                 is_logits: false,
-                conf: conf.and_then(|c| c.get(d).copied()),
+                conf: draft.conf.and_then(|c| c.get(d).copied()),
                 transitions: None,
                 backbone,
             }
         })
         .collect();
-    build_markov(root, &steps, cfg)
+    build_markov_at(root, &steps, None, cfg, cost)
 }
 
-/// Ranks Gumbel-scored candidates, normalizes with `tau`, and keeps `backbone`.
+/// Ranks Gumbel-scored candidates, blends draft mass, and keeps `backbone`.
 fn rank_gumbel(
-    mut scored: Vec<(u32, f64, usize)>,
+    mut scored: Vec<(u32, f64, f64, usize)>,
     temp: f32,
     k: usize,
-    tau: f32,
+    (tau, mix): (f32, f32),
     backbone: Option<u32>,
     reindex: bool,
 ) -> Vec<(u32, f64, usize)> {
@@ -363,32 +523,57 @@ fn rank_gumbel(
     let max_s = scored[0].1;
     let sum: f64 = scored
         .iter()
-        .map(|&(_, s, _)| ((s - max_s) * inv_tau).exp())
+        .map(|&(_, s, _, _)| ((s - max_s) * inv_tau).exp())
         .sum();
     if sum <= 0.0 || !sum.is_finite() {
         return Vec::new();
     }
-    let extra = backbone.and_then(|bt| {
-        let head = k.min(scored.len());
-        if scored[..head].iter().any(|&(id, _, _)| id == bt) {
-            return None;
-        }
-        scored[head..].iter().copied().find(|&(id, _, _)| id == bt)
-    });
-    scored.truncate(k);
-    if let Some(item) = extra {
-        scored.push(item);
+    let mix = if k > 1 && mix.is_finite() {
+        f64::from(mix.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let top1 = scored[0].0;
+    let mut ranked: Vec<(u32, f64, usize)> = scored
+        .into_iter()
+        .map(|(id, s, q, idx)| {
+            let pg = ((s - max_s) * inv_tau).exp() / sum;
+            let p = if mix > 0.0 {
+                (1.0 - mix) * pg + mix * q
+            } else {
+                pg
+            };
+            (id, p, idx)
+        })
+        .collect();
+    if mix > 0.0 {
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     }
-    scored
+    let keep = k.min(ranked.len());
+    let mut pinned = [None; 2];
+    let mut n_pin = 0usize;
+    for req in [Some(top1), backbone].into_iter().flatten() {
+        if pinned[..n_pin].contains(&Some(req)) {
+            continue;
+        }
+        if ranked[..keep].iter().any(|&(id, _, _)| id == req) {
+            pinned[n_pin] = Some(req);
+            n_pin += 1;
+        } else if let Some(src) = ranked[keep..].iter().position(|&(id, _, _)| id == req)
+            && let Some(dst) = (0..keep)
+                .rev()
+                .find(|&i| !pinned[..n_pin].contains(&Some(ranked[i].0)))
+        {
+            ranked[dst] = ranked[keep + src];
+            pinned[n_pin] = Some(req);
+            n_pin += 1;
+        }
+    }
+    ranked.truncate(keep);
+    ranked
         .into_iter()
         .enumerate()
-        .map(|(pos, (id, s, idx))| {
-            (
-                id,
-                ((s - max_s) * inv_tau).exp() / sum,
-                if reindex { pos } else { idx },
-            )
-        })
+        .map(|(pos, (id, p, idx))| (id, p, if reindex { pos } else { idx }))
         .collect()
 }
 
@@ -396,19 +581,31 @@ fn rank_gumbel(
 fn gumbel_probs(
     row: &[f32],
     key: GumbelKey,
+    d2t: Option<&[u32]>,
     k: usize,
-    tau: f32,
+    params: (f32, f32),
     backbone: Option<u32>,
 ) -> Vec<(u32, f64, usize)> {
     let mut buf = row.to_vec();
     let temp = key.active_draft_temp();
     let w = Sampler::new(key.sampling).weights_with_temp(temp, &mut buf, None, &[]);
+    let w = match d2t {
+        Some(map) => w.remap(map),
+        None => w,
+    };
+    let total: f64 = w.fixed_weights().map(|(_, q)| q as f64).sum();
+    if total <= 0.0 || !total.is_finite() {
+        return Vec::new();
+    }
     let scored = w
         .fixed_weights()
         .filter(|&(_, q)| q > 0)
-        .map(|(id, q)| (id, (q as f64).ln() + noise(key.seed, key.pos, id), 0))
+        .map(|(id, q)| {
+            let qf = q as f64;
+            (id, qf.ln() + noise(key.seed, key.pos, id), qf / total, 0)
+        })
         .collect();
-    rank_gumbel(scored, temp, k, tau, backbone, true)
+    rank_gumbel(scored, temp, k, params, backbone, true)
 }
 
 /// Builds a Gumbel-margin-aware best-first tree synchronized with `key`.
@@ -420,27 +617,15 @@ pub fn build_gumbel(
     markov_greedy: Option<&[u32]>,
     cfg: &TreeConfig,
 ) -> SpecTree {
-    if vocab == 0 || logits.len() < vocab {
-        return SpecTree::root_only(root);
-    }
-    let n = (logits.len() / vocab).min(cfg.max_depth);
-    let keep = cfg.max_width.clamp(1, vocab);
-    let unit_cfg = TreeConfig { temp: 1.0, ..*cfg };
-    let rows: Vec<_> = (0..n)
-        .map(|d| {
-            let row = &logits[d * vocab..(d + 1) * vocab];
-            let backbone = markov_greedy.and_then(|g| g.get(d).copied());
-            let step_key = GumbelKey {
-                pos: key.pos.wrapping_add(d as u64),
-                ..key
-            };
-            let probs = gumbel_probs(row, step_key, keep, cfg.gumbel_tau, backbone);
-            (probs, backbone)
-        })
-        .collect();
-    build_from_fn(root, rows.len(), &unit_cfg, |depth, _, _| {
-        rows[depth].clone()
-    })
+    let draft = LogitsDraft {
+        logits,
+        vocab,
+        conf: None,
+        backbone: markov_greedy,
+        d2t: None,
+        backbone_only: false,
+    };
+    build_logits_at(root, &draft, Some(key), cfg, None)
 }
 
 /// Computes Gumbel-coupled candidate probabilities for one Markov step.
@@ -450,7 +635,7 @@ fn markov_gumbel_probs(
     key: GumbelKey,
     temp: f32,
     k: usize,
-    tau: f32,
+    params: (f32, f32),
 ) -> Vec<(u32, f64, usize)> {
     if step.candidates.is_empty() {
         return Vec::new();
@@ -482,19 +667,25 @@ fn markov_gumbel_probs(
     pairs.dedup_by_key(|p| p.0);
     let mut logits: Vec<f32> = pairs.iter().map(|p| p.1).collect();
     let w = Sampler::new(key.sampling).weights_with_temp(temp, &mut logits, None, &[]);
+    let total: f64 = w.fixed_weights().map(|(_, q)| q as f64).sum();
+    if total <= 0.0 || !total.is_finite() {
+        return Vec::new();
+    }
     let scored = w
         .fixed_weights()
         .filter(|&(_, q)| q > 0)
         .map(|(local, q)| {
             let (tok, _, orig_idx) = pairs[local as usize];
+            let qf = q as f64;
             (
                 tok,
-                (q as f64).ln() + noise(key.seed, key.pos, tok),
+                qf.ln() + noise(key.seed, key.pos, tok),
+                qf / total,
                 orig_idx,
             )
         })
         .collect();
-    rank_gumbel(scored, temp, k, tau, step.backbone, false)
+    rank_gumbel(scored, temp, k, params, step.backbone, false)
 }
 
 /// Builds a Gumbel-coupled best-first tree from Markov step candidates.
@@ -504,19 +695,5 @@ pub fn build_markov_gumbel(
     key: GumbelKey,
     cfg: &TreeConfig,
 ) -> SpecTree {
-    let temp = key.active_draft_temp();
-    if temp <= 0.0 || temp.is_nan() {
-        return build_markov(root, steps, cfg);
-    }
-    let keep = cfg.max_width.max(1);
-    let unit_cfg = TreeConfig { temp: 1.0, ..*cfg };
-    build_from_fn(root, steps.len(), &unit_cfg, |depth, prev_idx, _| {
-        let step = &steps[depth];
-        let step_key = GumbelKey {
-            pos: key.pos.wrapping_add(depth as u64),
-            ..key
-        };
-        let probs = markov_gumbel_probs(step, prev_idx, step_key, temp, keep, cfg.gumbel_tau);
-        (probs, step.backbone)
-    })
+    build_markov_at(root, steps, Some(key), cfg, None)
 }

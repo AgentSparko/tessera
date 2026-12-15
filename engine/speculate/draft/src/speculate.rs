@@ -318,8 +318,8 @@ pub struct Drafter {
     pub(crate) causal: bool,
     selector_k: Option<usize>,
     pub(crate) has_conf: bool,
-    has_markov: bool,
-    has_logits: bool,
+    pub(crate) has_markov: bool,
+    pub(crate) has_logits: bool,
     pub(crate) last_entry: usize,
     pub(crate) last_wants: Wants,
     pub(crate) ple: PleState,
@@ -765,7 +765,7 @@ impl Drafter {
         }
     }
 
-    fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
+    pub(crate) fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
         self.slot_in(self.last_entry, self.last_wants, outputs, |i, r| {
             r == role && !(self.last_entry == 0 && self.beam.is_beam_out(i))
         })

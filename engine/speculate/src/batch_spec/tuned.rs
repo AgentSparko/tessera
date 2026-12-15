@@ -37,6 +37,12 @@ tessera_registry::knob_table! {
     pack_prefill = 1, knob 0..=1;
     tree_budget = 0, knob 0..=64;
     tree_width = 4, knob 1..=16;
+    tree_depth = 7, knob 1..=63;
+    tree_temp = 1000, knob 50..=5000;
+    tree_gumbel_tau = 550, knob 50..=5000;
+    tree_gumbel_mix = 0, knob 0..=1000;
+    tree_min_prob = 0, knob 0..=1000;
+    tree_cost_prune = 0, knob 0..=1;
     // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
     draft_mode = 0, knob 0..=3;
     max_k = 0, knob 0..=15;

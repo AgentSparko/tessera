@@ -105,8 +105,9 @@ pub(crate) fn start_req(
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
         if let Some(tree) = spec_req.tree {
-            let flags =
-                u32::from(spec_req.gumbel) | (u32::from(spec_req.draft_temp_cap.is_some()) << 1);
+            let flags = u32::from(spec_req.gumbel)
+                | (u32::from(spec_req.draft_temp_cap.is_some()) << 1)
+                | (u32::from(tree.cost_prune) << 2);
             w.u32(SPEC_REQ_TREE_TAG)
                 .u32(spec_req.chunk.unwrap_or(0) as u32)
                 .u32(flags)
@@ -115,7 +116,9 @@ pub(crate) fn start_req(
                 .u32(tree.max_width as u32)
                 .u32(tree.max_depth as u32)
                 .u32(tree.temp.to_bits())
-                .u32(tree.gumbel_tau.to_bits());
+                .u32(tree.gumbel_tau.to_bits())
+                .u32(tree.gumbel_mix.to_bits())
+                .u32(tree.min_prob.to_bits());
         } else if let Some(cap) = spec_req.draft_temp_cap {
             w.u32(SPEC_REQ_CAP_TAG)
                 .u32(spec_req.chunk.unwrap_or(0) as u32)
@@ -175,7 +178,15 @@ fn decode_req<T>(
             let max_depth = r.u32()? as usize;
             let temp = f32::from_bits(r.u32()?);
             let gumbel_tau = f32::from_bits(r.u32()?);
-            if budget <= 1 || !temp.is_finite() || !gumbel_tau.is_finite() {
+            let gumbel_mix = f32::from_bits(r.u32()?);
+            let min_prob = f32::from_bits(r.u32()?);
+            let cost_prune = (flags & 4) != 0;
+            if budget <= 1
+                || !temp.is_finite()
+                || !gumbel_tau.is_finite()
+                || !gumbel_mix.is_finite()
+                || !min_prob.is_finite()
+            {
                 return None;
             }
             let cfg = TreeConfig {
@@ -184,6 +195,9 @@ fn decode_req<T>(
                 max_depth,
                 temp,
                 gumbel_tau,
+                gumbel_mix: gumbel_mix.clamp(0.0, 1.0),
+                min_prob: min_prob.clamp(0.0, 1.0),
+                cost_prune,
             };
             (chunk, gumbel, cap, Some(cfg))
         }

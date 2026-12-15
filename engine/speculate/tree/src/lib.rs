@@ -5,7 +5,10 @@ pub mod eval;
 pub mod topology;
 pub mod verify;
 
-pub use builder::{MarkovStep, build_gumbel, build_logits, build_markov, build_markov_gumbel};
+pub use builder::{
+    LogitsDraft, MarkovStep, build_gumbel, build_logits, build_logits_at, build_markov,
+    build_markov_at, build_markov_gumbel,
+};
 pub use topology::SpecTree;
 pub use verify::{
     ResidualTree, SampledVerify, TreeVerify, verify_direct, verify_greedy, verify_gumbel,
@@ -29,6 +32,12 @@ pub const DEFAULT_DEPTH: usize = 7;
 
 /// Default logit-drift scale for Gumbel-margin tree ranking.
 pub const DEFAULT_GUMBEL_TAU: f32 = 0.55;
+
+/// Default Pando mixture weight between Gumbel and draft mass.
+pub const DEFAULT_GUMBEL_MIX: f32 = 0.0;
+
+/// Default cumulative path-probability floor for frontier pruning.
+const DEFAULT_MIN_PROB: f32 = 0.0;
 
 /// Validation or shape error for speculative tree operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -68,6 +77,12 @@ pub struct TreeConfig {
     pub temp: f32,
     /// Log-odds noise scale for Gumbel margin ranking.
     pub gumbel_tau: f32,
+    /// Mixture weight on draft probability in Gumbel ranking.
+    pub gumbel_mix: f32,
+    /// Cumulative path-probability floor for stopping expansion.
+    pub min_prob: f32,
+    /// Truncate best-first prefix by verify cost model.
+    pub cost_prune: bool,
 }
 
 impl Default for TreeConfig {
@@ -78,6 +93,9 @@ impl Default for TreeConfig {
             max_depth: DEFAULT_DEPTH,
             temp: 1.0,
             gumbel_tau: DEFAULT_GUMBEL_TAU,
+            gumbel_mix: DEFAULT_GUMBEL_MIX,
+            min_prob: DEFAULT_MIN_PROB,
+            cost_prune: false,
         }
     }
 }
@@ -89,8 +107,7 @@ impl TreeConfig {
             budget: budget.clamp(1, MAX_TREE_NODES),
             max_width: 1,
             max_depth: budget.saturating_sub(1),
-            temp: 1.0,
-            gumbel_tau: DEFAULT_GUMBEL_TAU,
+            ..Self::default()
         }
     }
 
@@ -103,13 +120,32 @@ impl TreeConfig {
         }
     }
 
-    /// Parses optional `spec:tree_budget` and `spec:tree_width` knobs.
+    /// Parses optional `spec:tree_*` knobs into a tree config.
     pub fn from_knobs(knob: impl Fn(&str, &str) -> Option<usize>) -> Option<Self> {
         let budget = knob("spec", "tree_budget").unwrap_or(0);
         if budget == 0 {
             return None;
         }
         let width = knob("spec", "tree_width").unwrap_or(DEFAULT_WIDTH);
-        Some(Self::budgeted(budget, width))
+        let max_depth = knob("spec", "tree_depth")
+            .unwrap_or(DEFAULT_DEPTH)
+            .clamp(1, MAX_TREE_NODES - 1);
+        let temp = knob("spec", "tree_temp").map_or(1.0, |m| (m as f32 / 1000.0).max(0.05));
+        let gumbel_tau = knob("spec", "tree_gumbel_tau")
+            .map_or(DEFAULT_GUMBEL_TAU, |m| (m as f32 / 1000.0).max(0.05));
+        let gumbel_mix = knob("spec", "tree_gumbel_mix")
+            .map_or(DEFAULT_GUMBEL_MIX, |m| (m as f32 / 1000.0).clamp(0.0, 1.0));
+        let min_prob = knob("spec", "tree_min_prob")
+            .map_or(DEFAULT_MIN_PROB, |m| (m as f32 / 1000.0).clamp(0.0, 1.0));
+        let cost_prune = knob("spec", "tree_cost_prune").unwrap_or(0) != 0;
+        Some(Self {
+            max_depth,
+            temp,
+            gumbel_tau,
+            gumbel_mix,
+            min_prob,
+            cost_prune,
+            ..Self::budgeted(budget, width)
+        })
     }
 }

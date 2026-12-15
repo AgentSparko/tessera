@@ -5,10 +5,11 @@ use tessera_engine_hooks::sample::{Sampler, Sampling, ThinkLimit, Weights};
 use tessera_engine_hooks::{Allowed, Edit, Request};
 use tessera_speculate_tree::eval::{direct_chi2, eval_gain, gumbel_chi2, residual_chi2};
 use tessera_speculate_tree::{
-    DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH, MAX_TREE_NODES, MarkovStep,
-    ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig, TreeError, TreeVerify,
-    build_gumbel, build_logits, build_markov, build_markov_gumbel, verify_direct, verify_greedy,
-    verify_gumbel, verify_residual, verify_sampled,
+    DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_MIX, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH,
+    MAX_TREE_NODES, MarkovStep, ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig,
+    TreeError, TreeVerify, build_gumbel, build_logits, build_markov, build_markov_at,
+    build_markov_gumbel, verify_direct, verify_greedy, verify_gumbel, verify_residual,
+    verify_sampled,
 };
 
 fn step(candidates: Vec<(u32, f32)>) -> MarkovStep {
@@ -54,19 +55,44 @@ fn topology_cow_bound() {
     let kcfg = TreeConfig::from_knobs(|k, n| match (k, n) {
         ("spec", "tree_budget") => Some(DEFAULT_BUDGET),
         ("spec", "tree_width") => Some(DEFAULT_WIDTH),
+        ("spec", "tree_depth") => Some(12),
+        ("spec", "tree_temp") => Some(800),
+        ("spec", "tree_gumbel_tau") => Some(700),
+        ("spec", "tree_gumbel_mix") => Some(250),
+        ("spec", "tree_min_prob") => Some(50),
+        ("spec", "tree_cost_prune") => Some(1),
         _ => None,
     })
     .unwrap();
-    assert_eq!(kcfg.gumbel_tau, DEFAULT_GUMBEL_TAU);
+    let base = TreeConfig::budgeted(DEFAULT_BUDGET, DEFAULT_WIDTH);
+    assert_eq!(
+        (kcfg.max_depth, kcfg.temp, kcfg.gumbel_tau, kcfg.gumbel_mix),
+        (12, 0.8, 0.7, 0.25)
+    );
+    assert!(kcfg.min_prob == 0.05 && kcfg.cost_prune && base.gumbel_tau == DEFAULT_GUMBEL_TAU);
+    assert!(base.gumbel_mix == DEFAULT_GUMBEL_MIX);
+    let mp = build_markov(
+        0,
+        &steps,
+        &TreeConfig {
+            min_prob: 0.2,
+            ..base
+        },
+    );
+    let cp = TreeConfig {
+        cost_prune: true,
+        ..base
+    };
+    let pr = build_markov_at(0, &steps, None, &cp, Some(&|m| 1.0 + 0.5 * m as f64));
+    let fu = build_markov_at(0, &steps, None, &cp, Some(&|_| 1.0));
+    assert!(mp.validate().is_ok() && mp.len() >= 2 && mp.len() < DEFAULT_BUDGET);
+    assert!(pr.validate().is_ok() && pr.len() < fu.len() && fu.len() == DEFAULT_BUDGET);
     assert!(matches!(
         SpecTree::linear(0, &[1; MAX_TREE_NODES]),
         Err(TreeError::TooLarge { .. })
     ));
     let root0 = SpecTree::root_only(0);
-    assert_eq!(
-        root0.mask_rows(isize::MAX as usize),
-        Err(TreeError::Geometry)
-    );
+    assert!(root0.mask_rows(isize::MAX as usize) == Err(TreeError::Geometry));
     assert_eq!(root0.dsa_keys(0, &[], usize::MAX), Err(TreeError::Geometry));
 }
 
@@ -76,18 +102,13 @@ fn mla_mask_compact() {
         step(vec![(10, 0.5), (11, 0.4), (12, 0.1)]),
         step(vec![(20, 0.6), (21, 0.4)]),
     ];
-    let tr = build_markov(1, &steps, &TreeConfig::budgeted(8, 3));
-    let px = 5;
+    let (tr, px) = (build_markov(1, &steps, &TreeConfig::budgeted(8, 3)), 5);
     for (i, row) in tr.mask_rows(px).unwrap().iter().enumerate() {
         assert!(row[..px].iter().all(|&b| b));
         assert!((0..tr.len()).all(|j| row[px + j] == (((tr.ancestor_mask()[i] >> j) & 1) != 0)));
     }
-    for (i, row) in tr
-        .dsa_keys(px, &[0, 0, 2, 4, 99], 8)
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
+    let dk = tr.dsa_keys(px, &[0, 0, 2, 4, 99], 8).unwrap();
+    for (i, row) in dk.iter().enumerate() {
         assert!(row.len() == 8 && row[0] == (px + i) as u32 && !row.contains(&99));
     }
     let leaf = (0..tr.len()).max_by_key(|&i| tr.depths()[i]).unwrap();
@@ -124,14 +145,9 @@ fn markov_conf_comb() {
             assert!(comb.children()[c].is_empty());
         }
     }
-    let ext_cfg = TreeConfig {
-        temp: f32::MAX,
-        ..TreeConfig::budgeted(3, 2)
-    };
-    assert_eq!(
-        build_logits(0, &[f32::MAX, -f32::MAX], 2, None, false, &ext_cfg).len(),
-        3
-    );
+    let mut ext = TreeConfig::budgeted(3, 2);
+    ext.temp = f32::MAX;
+    assert!(build_logits(0, &[f32::MAX, -f32::MAX], 2, None, false, &ext).len() == 3);
 }
 
 #[test]
@@ -151,12 +167,12 @@ fn gumbel_exact_parity() {
     let lin = SpecTree::linear(0, &[tr.tokens()[c1]]).unwrap();
     let w = vec![Weights::one(tr.tokens()[c1]), Weights::one(5)];
     assert_eq!(verify_direct(&lin, &w, &[0.1, 0.2]).unwrap().bonus, 5);
-    assert_eq!(
+    assert!(
         ResidualTree::single(0, 1, vec![0.2, 0.8])
             .unwrap()
             .tree()
-            .len(),
-        2
+            .len()
+            == 2
     );
     let (sub_q, sub_t) = (vec![1.0, 1.0, f64::from_bits(1)], vec![0.0, 0.0, 1.0]);
     let prop = ResidualTree::sample_wor(0, &sub_q, 3, &[0.1, 0.5, 0.0]).unwrap();
@@ -171,17 +187,22 @@ fn gumbel_exact_parity() {
     };
     let k1 = gk(samp(1.0, 1.0, 1, 0.0, 0), 0, None);
     let c1 = TreeConfig::budgeted(2, 1);
-    assert_eq!(
-        build_gumbel(9, &[1.0, 0.99], 2, k1, Some(&[1]), &c1).tokens()[1],
-        0
+    assert!(build_gumbel(9, &[1.0, 0.99], 2, k1, Some(&[1]), &c1).tokens()[1] == 0);
+    let draw = |sd, r: &[f32]| {
+        Sampler::new(samp(1.0, 1.0, 0, 0.0, sd))
+            .with_gumbel(true)
+            .draw_row(&mut r.to_vec(), None, &[])
+    };
+    let (row2, cfg2) = ([0.0f32, -3.485_339], TreeConfig::budgeted(2, 2));
+    let t2 = build_gumbel(
+        9,
+        &row2,
+        2,
+        gk(samp(1.0, 1.0, 0, 0.0, 0), 0, None),
+        None,
+        &cfg2,
     );
-    let s2 = samp(1.0, 1.0, 0, 0.0, 0);
-    let (mut row2, cfg2) = ([0.0f32, -3.485_339], TreeConfig::budgeted(2, 2));
-    let t2 = build_gumbel(9, &row2, 2, gk(s2, 0, None), None, &cfg2);
-    let draw2 = Sampler::new(s2)
-        .with_gumbel(true)
-        .draw_row(&mut row2, None, &[]);
-    assert_eq!(t2.tokens()[1], draw2);
+    assert_eq!(t2.tokens()[1], draw(0, &row2));
     let sampling = samp(0.8, 0.95, 6, 0.02, 42);
     let trows = [
         [2.0f32, 2.1, 1.3, 0.5, -0.1, -0.6, -1.0, -1.5],
@@ -190,18 +211,19 @@ fn gumbel_exact_parity() {
         [1.0, 1.1, 1.2, 1.3, 0.0, -0.5, -0.9, -1.3],
     ];
     for cap in [None, Some(0.5)] {
-        let gtree = build_gumbel(0, &draft, vocab, gk(sampling, 42, cap), None, &cfg);
+        let mut mcfg = cfg;
+        mcfg.gumbel_mix = 0.35;
+        let gtree = build_gumbel(0, &draft, vocab, gk(sampling, 42, cap), None, &mcfg);
+        assert!(gtree.validate().is_ok());
         let mut tlog: Vec<f32> = gtree
             .depths()
             .iter()
             .flat_map(|&d| trows[usize::from(d).min(3)])
             .collect();
-        let (mut st, mut sa) = (
-            Sampler::new(sampling)
-                .with_gumbel(true)
-                .with_draft_temp_cap(cap),
-            Sampler::new(sampling).with_gumbel(true),
-        );
+        let mut st = Sampler::new(sampling)
+            .with_gumbel(true)
+            .with_draft_temp_cap(cap);
+        let mut sa = Sampler::new(sampling).with_gumbel(true);
         let res: SampledVerify =
             verify_gumbel(&gtree, &mut tlog, vocab, &mut st, &[], 0, Some(2)).unwrap();
         let mut emitted = res.verify.accepted_tokens;
@@ -210,10 +232,7 @@ fn gumbel_exact_parity() {
         for (d, &tok) in emitted.iter().enumerate() {
             assert_eq!(tok, sa.draw_row(&mut trows[d.min(3)].clone(), None, &[]));
         }
-        assert_eq!(
-            st.gumbel_key(0).map(|k| k.pos),
-            sa.gumbel_key(0).map(|k| k.pos)
-        );
+        assert!(st.gumbel_key(0).map(|k| k.pos) == sa.gumbel_key(0).map(|k| k.pos));
     }
     // Verify build_markov_gumbel matches decode_lattice and greedy fallback.
     let cands = [1u32, 2, 3, 4, 5, 6, 2, 3, 4];
@@ -250,10 +269,26 @@ fn gumbel_exact_parity() {
         gk(samp(0.0, 1.0, 0, 0.0, 1), 1, None),
         TreeConfig::budgeted(8, 3),
     );
-    assert_eq!(
-        build_markov_gumbel(0, &ms, z, &bc),
-        build_markov(0, &ms, &bc)
+    assert!(build_markov_gumbel(0, &ms, z, &bc) == build_markov(0, &ms, &bc));
+    // Pando mix retains tail Gumbel argmax within max_width.
+    let mr = [2.0f32, 1.9, 0.1, 0.0];
+    let (msd, top1) = (0u64..1000)
+        .find_map(|sd| {
+            let d = draw(sd, &mr);
+            (d >= 2).then_some((sd, d))
+        })
+        .unwrap();
+    let mut mc = TreeConfig::budgeted(3, 2);
+    (mc.gumbel_mix, mc.max_depth) = (1.0, 1);
+    let mtr = build_gumbel(
+        9,
+        &mr,
+        4,
+        gk(samp(1.0, 1.0, 0, 0.0, msd), msd, None),
+        None,
+        &mc,
     );
+    assert!(mtr.validate().is_ok() && mtr.tokens()[1..].contains(&top1));
 }
 
 #[test]
@@ -270,10 +305,8 @@ fn rules_fixed_prefix() {
         think,
         ..Request::default()
     };
-    let (mut st, mut sb) = (
-        Sampler::of(&req).with_gumbel(true),
-        Sampler::of(&req).with_gumbel(true),
-    );
+    let mut st = Sampler::of(&req).with_gumbel(true);
+    let mut sb = Sampler::of(&req).with_gumbel(true);
     st.saw(&[1]);
     sb.saw(&[1]);
     let base = [0.1f32, 2.0, 1.5, 1.8, 0.2, 0.3];
@@ -290,15 +323,13 @@ fn rules_fixed_prefix() {
     ];
     let mut out = verify_sampled(&tr, &mut lt, 6, &mut st, &rules, 1, Some(2)).unwrap();
     let (acc, bonus) = sb.verify(&[1, 2], &mut lb, 6, &rules, 1);
-    let (al, bl, ll) = (
-        out.verify.accepted_tokens.len(),
-        out.verify.bonus,
-        out.logprobs.len(),
+    let (v, nl) = (&out.verify, out.logprobs.len());
+    assert!((v.accepted_tokens.len(), v.bonus, nl) == (acc, bonus, 2));
+    let (r0, mut s0, bad) = (
+        SpecTree::root_only(0),
+        Sampler::new(req.sampling),
+        [(Allowed::One(99), vec![])],
     );
-    assert_eq!((al, bl, ll), (acc, bonus, 2));
-    let r0 = SpecTree::root_only(0);
-    let mut s0 = Sampler::new(req.sampling);
-    let bad = [(Allowed::One(99), vec![])];
     assert!(matches!(
         verify_sampled(&r0, &mut [0.0], 1, &mut s0, &bad, 0, None),
         Err(TreeError::Geometry)

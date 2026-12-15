@@ -10,7 +10,9 @@ use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Slot;
 use tessera_run::Error as RunError;
 use tessera_speculate_draft::Drafter;
-use tessera_speculate_tree::{MarkovStep, TreeConfig, build_markov, build_markov_gumbel};
+use tessera_speculate_tree::{
+    LogitsDraft, MarkovStep, TreeConfig, build_logits_at, build_markov_at,
+};
 
 macro_rules! spec_entry {
     (
@@ -141,7 +143,7 @@ impl<'a> DFlashCtx<'a> {
         let tree = req.tree.filter(|c| {
             c.budget > 1
                 && t.has_tree_verify()
-                && dr.has_lattice()
+                && (dr.has_lattice() || dr.has_logits())
                 && req.request.guide.is_none()
                 && req.request.min_tokens == 0
         });
@@ -397,7 +399,7 @@ impl SoloDraft for DFlashCtx<'_> {
         }
         let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
+        let (d_start, w) = (start - drop, dr.draft_wants_tree());
         let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
         let room = rem.saturating_sub(1).min(max_ctx.saturating_sub(start + 1));
         let slim = room
@@ -411,7 +413,7 @@ impl SoloDraft for DFlashCtx<'_> {
             self.last_anchor = None;
             return Ok(DraftProposal::Linear(v));
         }
-        let budget = tcfg.budget.min(max_ctx.saturating_sub(start));
+        let budget = tcfg.budget.min(max_ctx.saturating_sub(start)).min(max_rows);
         let Some(avail) =
             self.prepare_step(t, st, (fits, rem, room), (gkey.is_none(), budget >= 2))?
         else {
@@ -424,37 +426,59 @@ impl SoloDraft for DFlashCtx<'_> {
         } else {
             Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
         };
-        let Some((k, cands, scores)) = dr.read_draft_lattice(&out)? else {
-            dr.ttt.clear_cached([0]);
-            self.last_anchor = None;
-            return Ok(DraftProposal::None);
-        };
         let depth_n = avail.min(dr.draft_k()).min(tcfg.max_depth);
-        self.note_draft(t, st, t0, flushed);
-        let steps: Vec<MarkovStep> = (0..depth_n)
-            .map(|d| {
-                let c_row = &cands[d * k..(d + 1) * k];
-                let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
-                let transitions = (0..k)
-                    .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
-                    .collect();
-                MarkovStep {
-                    candidates,
-                    is_logits: true,
-                    conf: None,
-                    transitions: Some(transitions),
-                    backbone: None,
-                }
-            })
-            .collect();
         let cfg = TreeConfig {
             budget,
             max_depth: depth_n,
             ..tcfg
         };
-        let tree = match gkey {
-            Some(gk) => build_markov_gumbel(anchor, &steps, gk, &cfg),
-            None => build_markov(anchor, &steps, &cfg),
+        let tree = if dr.has_lattice() {
+            let Some((k, cands, scores)) = dr.read_draft_lattice(&out)? else {
+                dr.ttt.clear_cached([0]);
+                self.last_anchor = None;
+                return Ok(DraftProposal::None);
+            };
+            self.note_draft(t, st, t0, flushed);
+            let steps: Vec<MarkovStep> = (0..depth_n)
+                .map(|d| {
+                    let c_row = &cands[d * k..(d + 1) * k];
+                    let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
+                    let transitions = (0..k)
+                        .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
+                        .collect();
+                    MarkovStep {
+                        candidates,
+                        is_logits: true,
+                        conf: None,
+                        transitions: Some(transitions),
+                        backbone: None,
+                    }
+                })
+                .collect();
+            let draft_ms = st.state.spec.draft_ms(depth_n);
+            let cost = |m| st.state.spec.verify_ms(m) + draft_ms;
+            let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
+            build_markov_at(anchor, &steps, gkey, &cfg, cost_fn)
+        } else {
+            let Some((vocab, logits, conf, backbone)) = dr.read_draft_logits(&out)? else {
+                dr.ttt.clear_cached([0]);
+                self.last_anchor = None;
+                return Ok(DraftProposal::None);
+            };
+            let backbone_only = dr.has_markov();
+            self.note_draft(t, st, t0, flushed);
+            let draft = LogitsDraft {
+                logits: &logits,
+                vocab,
+                conf: conf.as_deref(),
+                backbone: backbone.as_deref(),
+                d2t: self.dr.d2t_table(),
+                backbone_only,
+            };
+            let draft_ms = st.state.spec.draft_ms(depth_n);
+            let cost = |m| st.state.spec.verify_ms(m) + draft_ms;
+            let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
+            build_logits_at(anchor, &draft, gkey, &cfg, cost_fn)
         };
         st.state.last_lp = None;
         st.suffix.reset_round();
