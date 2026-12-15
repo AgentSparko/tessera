@@ -615,10 +615,7 @@ fn decode_table(rocm: bool) -> Vec<Par> {
         false => par! { d(Case(6, 512, 24, 8, 128, Back(255), 2, 1024, true)), M0, 512, 48, 1, BLOCK, EXACT, None => LEAD; },
     });
     // Multi-step kept KV on ring and causal layouts.
-    let (pair, run) = (
-        Feed(0.4, 0.0, false, false, Pair),
-        Feed(0.4, 0.0, false, false, Run),
-    );
+    let [pair, run] = [Pair, Run].map(|at| Feed(0.4, 0.0, false, false, at));
     for mask in [Back(63), Causal] {
         let k = G::Kept(2, mask, 512, 16, 128, false);
         t.extend(par! {
@@ -678,10 +675,7 @@ fn sunk_table(cuda: bool) -> Vec<Par> {
     } else {
         (0, None)
     };
-    let (run, pair) = (
-        Feed(0.35, 2.0, true, false, Run),
-        Feed(0.35, 2.0, true, false, Pair),
-    );
+    let [run, pair] = [Run, Pair].map(|at| Feed(0.35, 2.0, true, false, at));
     let mut t = par! {
         s(128, 24, 8, 128, Causal, 1024, true), M0, 128, 80, 1, run, tol, tile => one;
         s(256, 24, 8, 128, Back(63), 1024, true), M0, 256, 130, 1, run, tol, tile => one;
@@ -697,11 +691,7 @@ fn sunk_table(cuda: bool) -> Vec<Par> {
         });
     }
     // Kept KV prefill on ring and causal layouts.
-    let dims: &[_] = if cuda {
-        &[(128, M0), (256, BF)]
-    } else {
-        &[(128, M0)]
-    };
+    let dims = &[(128, M0), (256, BF)][..1 + usize::from(cuda)];
     let (rows, ctx) = if cuda { (72, 160) } else { (40, 128) };
     let forms: &[(&'static dyn Load, (f32, f32))] = match cuda {
         true => &[
@@ -743,10 +733,7 @@ fn picked_decode_cuda_parity() {
         &["cuda_decode_sunk:splits=1"],
         &["cuda_decode_sunk:splits=4"],
     );
-    let (run, pair) = (
-        Feed(0.4, 0.0, false, true, Run),
-        Feed(0.4, 0.0, false, true, Pair),
-    );
+    let [run, pair] = [Run, Pair].map(|at| Feed(0.4, 0.0, false, true, at));
     let g = G::Pick(2, 256, 16, 2, 256, 32);
     let mut t = Vec::new();
     for (form, diff) in [(F32_FORM, 1e-4), (BF16_FORM, 2e-2), (FP8_FORM, 6e-2)] {

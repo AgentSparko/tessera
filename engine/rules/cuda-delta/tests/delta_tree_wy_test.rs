@@ -76,7 +76,8 @@ fn twy_cuda_parity() {
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
     let d1 = |p| dev("sm_121", 48, Cbf, p);
-    let (s1, s0) = (d1(p_bf.clone()), dev("sm_120", 48, Cbf, p_bf.clone()));
+    let (s1, mut s0) = (d1(p_bf.clone()), dev("sm_120", 48, Cbf, p_bf.clone()));
+    s0.knobs.parse("fast_delta_rows:scalar_wy=0").unwrap();
     let lo = |g: &Graph, sz: &[(_, u64)], d: &Device| lower(g, 0, sz, d);
     let hit = |g: &Graph, r, d: &Device, w| {
         lo(g, &[(Rows, r)], d).is_ok_and(|p| step_entry(&p.steps[0]) == w)

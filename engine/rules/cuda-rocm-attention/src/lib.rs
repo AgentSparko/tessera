@@ -41,7 +41,6 @@ macro_rules! xy_entry {
 
 mod conv;
 mod decode;
-mod fast_delta;
 mod packed;
 mod qsa_dense;
 mod sunk;

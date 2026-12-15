@@ -87,10 +87,8 @@ fn spread_parity(
     tol: (f32, f32),
 ) {
     let serial = common::with_knobs(dev, &["flash_sunk_cuda:spread=0"]);
-    let (p_spread, p_serial) = (
-        lower(g, 0, sizes, dev).unwrap(),
-        lower(g, 0, sizes, &serial).unwrap(),
-    );
+    let p_spread = lower(g, 0, sizes, dev).unwrap();
+    let p_serial = lower(g, 0, sizes, &serial).unwrap();
     let flash = |p: &Plan| {
         p.steps
             .iter()
@@ -225,10 +223,8 @@ fn check_dec_bound(
 ) {
     t.check_prefix(&[spec], pfx, true);
     let (p0, p1) = (t.plan(&[]), t.plan(&[spec]));
-    let (m0, m1) = (
-        common::rule_step(&p0, t.rule, Some(merge)),
-        common::rule_step(&p1, t.rule, Some(merge)),
-    );
+    let m0 = common::rule_step(&p0, t.rule, Some(merge));
+    let m1 = common::rule_step(&p1, t.rule, Some(merge));
     assert!(!common::fixed_src(m1.kernel.source(), t.be).starts_with(pfx));
     assert_eq!(m0.kernel.load_key(), m1.kernel.load_key());
     if let Some(o) = oth {
@@ -244,24 +240,15 @@ fn decode_bounds_knobs() {
     let dev = Device::guess(&Settings::default()).on(common::igpu());
     let (cu, tc) = ("cuda_decode_sunk", "cuda_decode_verify_tc");
     let rc = "rocm_decode_sunk";
-    let bad = [
-        "cuda_decode_sunk:min_blocks=0",
-        "cuda_decode_sunk:min_blocks=5",
-        "cuda_decode_sunk:tc_min_blocks=0",
-        "cuda_decode_sunk:tc_min_blocks=5",
-        "cuda_decode_sunk:long_verify_seen=63",
-        "cuda_decode_sunk:long_verify_seen=8193",
-        "rocm_decode_sunk:waves_per_eu=0",
-        "rocm_decode_sunk:waves_per_eu=4",
-        "rocm_decode_sunk:long_verify_seen=63",
-        "rocm_decode_sunk:long_verify_seen=8193",
-    ];
-    common::assert_bad_knobs(&dev, &bad);
+    let bad = "cuda_decode_sunk:min_blocks=0 cuda_decode_sunk:min_blocks=5 \
+        cuda_decode_sunk:tc_min_blocks=0 cuda_decode_sunk:tc_min_blocks=5 \
+        cuda_decode_sunk:long_verify_seen=63 cuda_decode_sunk:long_verify_seen=8193 \
+        rocm_decode_sunk:waves_per_eu=0 rocm_decode_sunk:waves_per_eu=4 \
+        rocm_decode_sunk:long_verify_seen=63 rocm_decode_sunk:long_verify_seen=8193";
+    common::assert_bad_knobs(&dev, &bad.split_whitespace().collect::<Vec<_>>());
     let g = common::kept_graph_seqs(64, Mask::Causal, 32_768, 64, 128, false);
-    let (sz_cu, sz_tc) = (
-        [(Context, 8192), (Rows, 8), (Segments, 1)],
-        [(Context, 8192), (Rows, 20), (Segments, 1)],
-    );
+    let sz_cu = [(Context, 8192), (Rows, 8), (Segments, 1)];
+    let sz_tc = [(Context, 8192), (Rows, 20), (Segments, 1)];
     let kt =
         |g, sizes, base, be, rule, nm| common::KnobTarget::new(g, sizes, base, be, rule, Some(nm));
     let mb2 = "cuda_decode_sunk:min_blocks=2";
@@ -302,17 +289,13 @@ fn decode_bounds_knobs() {
     let gr = common::kept_graph_seqs(2, Mask::Causal, 2048, 64, 128, false);
     let sz_rc = [(Context, 2048), (Rows, 4), (Segments, 1)];
     let t_rc = kt(&gr, &sz_rc, &rocm, Backend::Rocm, rc, "rocm_decode_split");
-    let (w3, p_rc) = (
-        "rocm_decode_sunk:waves_per_eu=3",
-        "#define DEC_ROCM_WAVES 3\n",
-    );
+    let w3 = "rocm_decode_sunk:waves_per_eu=3";
+    let p_rc = "#define DEC_ROCM_WAVES 3\n";
     check_dec_bound(&t_rc, "rocm_decode_merge", w3, p_rc, None);
     // gfx1201 caps waves_per_eu=3 to 2 to stay within occupancy.
     let t12 = kt(&gr, &sz_rc, &rocm12, Backend::Rocm, rc, "rocm_decode_split");
-    let (p2, p3) = (
-        t12.plan(&["rocm_decode_sunk:waves_per_eu=2"]),
-        t12.plan(&[w3]),
-    );
+    let p2 = t12.plan(&["rocm_decode_sunk:waves_per_eu=2"]);
+    let p3 = t12.plan(&[w3]);
     let s2 = common::rule_step(&p2, rc, t12.name);
     let s3 = common::rule_step(&p3, rc, t12.name);
     let s3_src = common::fixed_src(s3.kernel.source(), Backend::Rocm);

@@ -46,11 +46,9 @@ fn cuda_sunk_selection() {
     };
     let mut gb10 = cuda_gpu("sm_121");
     gb10.name = "NVIDIA GB10".into();
-    let (s_fp8, s_fb, s_ada) = (
-        pick_step(gb10.clone(), r_cu),
-        pick_step(cuda_gpu("sm_80"), r_fb),
-        pick_step(cuda_gpu("sm_89"), r_fb),
-    );
+    let s_fp8 = pick_step(gb10.clone(), r_cu);
+    let s_fb = pick_step(cuda_gpu("sm_80"), r_fb);
+    let s_ada = pick_step(cuda_gpu("sm_89"), r_fb);
     assert_eq!(&*s_fp8.kernel.entry(), "cuda_flash_sunk_v2_256_fp8");
     assert_eq!(&*s_fb.kernel.entry(), "cuda_flash_sunk_v2_256_fp8_bf16");
     assert_eq!(&*s_ada.kernel.entry(), "cuda_flash_sunk_v2_256_fp8_bf16");
@@ -196,10 +194,8 @@ fn cuda_sunk_fp8_knobs() {
     // D=256 FP8 and D=128 BF16 ignore fp8_min_blocks.
     for (g, kv) in [(&g256, FP8_FORM), (&g128, BF16_FORM)] {
         let base = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, kv);
-        let (s0, s1) = (
-            lower_flash(g, &sizes, &base),
-            lower_flash(g, &sizes, &fp8_mb(&base, 2)),
-        );
+        let s0 = lower_flash(g, &sizes, &base);
+        let s1 = lower_flash(g, &sizes, &fp8_mb(&base, 2));
         assert!(!csrc(&s1).starts_with(mb_def) && s0.kernel.load_key() == s1.kernel.load_key());
     }
 }

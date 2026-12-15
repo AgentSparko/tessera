@@ -117,10 +117,8 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     };
     let tok = |tail: &[DimName]| port(Role::Tokens, tail, DType::F32);
     let kv_p = tok(&[KvHeads, HeadDim]);
-    let (sl_p, po_p) = (
-        port(Role::Slots, &[], DType::U32),
-        port(Role::Positions, &[], DType::U32),
-    );
+    let sl_p = port(Role::Slots, &[], DType::U32);
+    let po_p = port(Role::Positions, &[], DType::U32);
     let (qi_p, kr_p) = (tok(&[INDEX_HEADS, INDEX_DIM]), tok(&[INDEX_DIM]));
     let q_p = tok(&[Heads, HeadDim]);
     let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
@@ -590,11 +588,7 @@ fn qsa_dense_incremental() {
     let g = ragged_qsa_graph(live_spec(1, 96, 32, 12, 1, 64));
     let mut rng = Noise(808);
     let kn = rng.scaled(&[16], false, 0.5);
-    let steps = [
-        qsa_step_inputs(32, 0, [0.35; 3], &mut rng),
-        qsa_step_inputs(32, 32, [0.35; 3], &mut rng),
-        qsa_step_inputs(32, 64, [0.35; 3], &mut rng),
-    ];
+    let steps = [0, 32, 64].map(|at| qsa_step_inputs(32, at, [0.35; 3], &mut rng));
     let mut st = Store::default();
     let wants: Vec<_> = steps
         .iter()

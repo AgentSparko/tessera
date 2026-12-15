@@ -4,6 +4,7 @@
 mod bounds_test;
 mod delta;
 mod delta_tree_wy;
+mod fast_delta;
 mod kit;
 
 use tessera_device::module_text as kernel_text;

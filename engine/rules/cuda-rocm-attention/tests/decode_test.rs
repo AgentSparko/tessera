@@ -12,7 +12,7 @@ use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::Mask;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
-use tessera_lower::{Arg, Compute, Device, Pins, Plan, Settings, kept, lower};
+use tessera_lower::{Arg::KeptHost, Compute, Device, Pins, Plan, Settings, Step, kept, lower};
 use tessera_run::{open, overrides};
 
 #[test]
@@ -52,8 +52,8 @@ fn fp8_dev(settings: &Settings, platform: Platform, c: Compute) -> Device {
     dev.pinned(Pins::default().kept(FP8_FORM))
 }
 
-fn has_entry(plan: &Plan, e: &str) -> bool {
-    plan.steps.iter().any(|s| &*s.kernel.entry() == e)
+fn find<'a>(plan: &'a Plan, e: &str) -> Option<&'a Step> {
+    plan.steps.iter().find(|s| &*s.kernel.entry() == e)
 }
 
 /// Zero Q, K and V: 24 heads, 8 KV heads.
@@ -101,10 +101,8 @@ fn cuda_decode_cancel_exact() {
     let inputs = kv_inputs([q, k, v], vec![0, 0], vec![0, 1]);
     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
     let got = run_step(runner.as_mut(), &inputs);
-    let (g1, w1) = (
-        got.floats().unwrap()[heads * dim],
-        want[0].floats().unwrap()[heads * dim],
-    );
+    let g1 = got.floats().unwrap()[heads * dim];
+    let w1 = want[0].floats().unwrap()[heads * dim];
     assert!(
         (w1 - 0.649_927).abs() < 1e-3 && (g1 - w1).abs() < 1e-4,
         "cancellation mismatch: got={g1} want={w1}"
@@ -119,7 +117,7 @@ fn cuda_decode_bf16_range() {
     };
     let dev = fp8_dev(&settings, platform, Compute::Bf16);
     let plan = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev).unwrap();
-    assert!(has_entry(&plan, "cuda_dec_verify_tc_v2_128_fp8"));
+    assert!(find(&plan, "cuda_dec_verify_tc_v2_128_fp8").is_some());
     let mut runner = open(plan, &settings).unwrap();
     let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
     let slots = vec![0u32, 0, 1, 1, 1, 1, 1, 1];
@@ -154,7 +152,8 @@ fn cuda_decode_bf16_tail() {
     dev.knobs.parse("cuda_decode_sunk:splits=1").unwrap();
     let plan = lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
     assert!(
-        has_entry(&plan, "cuda_dec_verify_tc_v2_128_fp8") && !has_entry(&plan, "rocm_dec_merge")
+        find(&plan, "cuda_dec_verify_tc_v2_128_fp8").is_some()
+            && find(&plan, "rocm_dec_merge").is_none()
     );
     let (k_slot, v_slot) = (plan.kept[0].1, plan.kept[1].1);
     let mut runner = open(plan, &settings).unwrap();
@@ -184,18 +183,13 @@ fn cuda_decode_bf16_tail() {
 #[test]
 fn paged_host_kv_bindings() {
     use overrides::{Overrides, Pending, text as ov_text};
-    let srcs = [
-        cuda_decode_source(),
-        rocm_decode_source(),
-        cuda_sunk_source(),
-        rocm_sunk_source(),
-    ];
-    for s in srcs {
-        assert!(
-            ["k_host", "v_host", ">> 30u", "0x3fffffffu"]
-                .iter()
-                .all(|t| s.contains(t))
-        );
+    let toks = ["k_host", "v_host", ">> 30u", "0x3fffffffu"];
+    let (dec, sunk) = (
+        [cuda_decode_source(), rocm_decode_source()],
+        [cuda_sunk_source(), rocm_sunk_source()],
+    );
+    for s in dec.iter().chain(&sunk) {
+        assert!(toks.iter().all(|t| s.contains(t)));
     }
     let mk = |be, arch, kib: usize, c, p| {
         let mut d = Device::guess(&Settings::default())
@@ -225,23 +219,15 @@ fn paged_host_kv_bindings() {
         (&gp, 256, 128, &rc, ro, "rocm_flash_sunk_v2_128_f32", 22),
     ] {
         let plan = lower(g, 0, &[(Context, ctx), (Rows, rows)], d).unwrap();
-        let st = plan.steps.iter().find(|s| &*s.kernel.entry() == e).unwrap();
+        let st = find(&plan, e).unwrap();
         let a = &st.launches()[0].args;
-        let h = [
-            st.out(),
-            Arg::KeptHost(st.reads[1]),
-            Arg::KeptHost(st.reads[2]),
-        ];
+        let h = [st.out(), KeptHost(st.reads[1]), KeptHost(st.reads[2])];
         assert_eq!((&a[9..12], a[mi].u32()), (&h[..], Some(2)), "{e}");
         let ov = Overrides::<()>::new(dir.clone(), be);
         std::fs::write(ov.path(&e.replace("_v2_", "_")), "// old\n").unwrap();
         assert!(ov.scan(e, false, || ov_text(st, be)).is_none(), "{e}");
         if rows == 1 && ctx == 1024 {
-            let m = plan
-                .steps
-                .iter()
-                .find(|s| &*s.kernel.entry() == "rocm_dec_merge")
-                .unwrap();
+            let m = find(&plan, "rocm_dec_merge").unwrap();
             std::fs::write(ov.path("rocm_dec_merge"), "// merge\n").unwrap();
             let hit = ov.scan("rocm_dec_merge", false, || ov_text(m, be));
             assert!(matches!(hit, Some(Pending::Compile { .. })));
