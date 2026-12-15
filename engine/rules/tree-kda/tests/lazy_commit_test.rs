@@ -260,6 +260,22 @@ fn lazy_commit_regressions() {
     let stb = KdaStep::new([&sqb, &skb, &[1e12, 0.0], &db, &rb], t2, d_u, 1.0);
     let (olb, orb, sl_b, sr_b) = peek_flush(&z128, &stb, &[0, 1], d_u);
     assert!(olb == orb && sl_b == sr_b && sl_b[1] < -1e-36 && sl_b[1].is_normal());
+    // Cancellation-sensitive erasure: peek matches serial and flushed projection.
+    let (mut sc0, mut sqc, mut skc) = (z128.clone(), z128.clone(), z128.clone());
+    (sc0[0], sc0[1], skc[0], sqc[0], sqc[1]) = (2.0f32.powi(38), 1.0, 1.0, 1.0, 1.0);
+    let stc = KdaStep::new(
+        [&sqc, &skc, &[0.0], &z128, &[1.0]],
+        [&[0], &[1], &[ROOT]],
+        d_u,
+        1.0,
+    );
+    let (olc, orc, slc, src) = peek_flush(&sc0, &stc, &[0], d_u);
+    let fproj: f32 = sqc.iter().zip(&slc).map(|(a, b)| a * b).sum();
+    assert_eq!(
+        (olc[0], orc[0], slc[0], slc[1], fproj),
+        (1.0, 1.0, 0.0, 1.0, 1.0)
+    );
+    assert_eq!(slc, src);
     let dn = vec![f32::NAN; 16];
     let sn = KdaStep::new(
         [&q2[..16], &k2[..16], &v2[..8], &dn, &[0.5]],

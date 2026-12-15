@@ -77,15 +77,14 @@ fn validate_prev_path(
         if s as usize >= seqs {
             return Err("prev_acc slot out of seqs bounds");
         }
-        if let Some((_, last_idx)) = touched.iter_mut().find(|(ts, _)| *ts == s) {
-            if par != *last_idx || par >= idx {
+        if let Some((_, last)) = touched.iter_mut().find(|(ts, _)| *ts == s) {
+            if par != *last || par >= idx {
                 return Err("prev_acc must follow parent-child chain per slot");
             }
-            *last_idx = idx;
+            *last = idx;
+        } else if par != ROOT {
+            return Err("first prev_acc entry per slot must be a tree root");
         } else {
-            if par != ROOT {
-                return Err("first prev_acc entry per slot must be a tree root");
-            }
             touched.push((s, idx));
         }
     }
@@ -147,6 +146,34 @@ impl<'a> LazyKdaLaunch<'a> {
     }
 }
 
+fn check_u32(xs: &[usize], msg: &'static str) -> Result<(), &'static str> {
+    if xs.iter().any(|&x| u32::try_from(x).is_err()) {
+        return Err(msg);
+    }
+    Ok(())
+}
+
+fn check_tree(
+    [lim, seqs, prev_rows]: [usize; 3],
+    parents: &[u32],
+    prev_meta: [&[u32]; 3],
+    prev_acc: &[u32],
+) -> Result<(), &'static str> {
+    if lim > MAX_NODES || prev_acc.len() > MAX_NODES {
+        return Err("rows_peek and prev_acc must be <= 32");
+    }
+    if !prev_acc.is_empty() {
+        validate_prev_path(seqs, prev_rows, prev_meta, prev_acc)?;
+    }
+    if lim > 0 {
+        if parents.len() != lim {
+            return Err("parents length must equal rows_peek");
+        }
+        check_parents(parents, "parent index must precede child row")?;
+    }
+    Ok(())
+}
+
 /// Validates ABI widths, grid limits, and paths for lazy KDA.
 pub fn check_kda_launch(p: &LazyKdaLaunch<'_>) -> Result<LazyKdaGrid, &'static str> {
     if p.block_dim != [LKDA_THREADS, 1, 1] {
@@ -158,32 +185,15 @@ pub fn check_kda_launch(p: &LazyKdaLaunch<'_>) -> Result<LazyKdaGrid, &'static s
     if p.dk != LKDA_DK || p.dv == 0 {
         return Err("dk must be 128 and dv > 0");
     }
-    if [p.seqs, p.heads, p.kv_heads, p.dv]
-        .iter()
-        .any(|&x| u32::try_from(x).is_err())
-    {
-        return Err("KDA dimension exceeds u32 kernel ABI");
-    }
+    check_u32(
+        &[p.seqs, p.heads, p.kv_heads, p.dv],
+        "KDA dimension exceeds u32 kernel ABI",
+    )?;
     let lim = if p.flush_only { 0 } else { p.rows_peek };
-    if lim > MAX_NODES || p.prev_acc.len() > MAX_NODES {
-        return Err("rows_peek and prev_acc must be <= 32");
-    }
-    if !p.prev_acc.is_empty() {
-        validate_prev_path(
-            p.seqs,
-            p.prev_rows,
-            [p.prev_slots, p.prev_pos, p.prev_parents],
-            p.prev_acc,
-        )?;
-    }
-    if lim > 0 {
-        if p.parents.len() != lim {
-            return Err("parents length must equal rows_peek");
-        }
-        check_parents(p.parents, "parent index must precede child row")?;
-        if LazyKdaBuf::bytes(lim, p.heads, p.kv_heads, p.dk, p.dv).is_none() {
-            return Err("saved buffer byte footprint overflow");
-        }
+    let pm = [p.prev_slots, p.prev_pos, p.prev_parents];
+    check_tree([lim, p.seqs, p.prev_rows], p.parents, pm, p.prev_acc)?;
+    if lim > 0 && LazyKdaBuf::bytes(lim, p.heads, p.kv_heads, p.dk, p.dv).is_none() {
+        return Err("saved buffer byte footprint overflow");
     }
     let _st = checked_prod(
         &[p.seqs, p.heads, p.dk, p.dv, 4],
@@ -268,16 +278,11 @@ pub fn check_conv_launch(p: &LazyConvLaunch<'_>) -> Result<LazyConvGrid, &'stati
     if p.seqs == 0 || p.width == 0 || !p.width.is_multiple_of(4) {
         return Err("seqs > 0 and width must be positive multiple of 4");
     }
-    if [p.seqs, p.width, p.rms_dim]
-        .iter()
-        .any(|&x| u32::try_from(x).is_err())
-    {
-        return Err("conv dimension exceeds u32 kernel ABI");
-    }
+    check_u32(
+        &[p.seqs, p.width, p.rms_dim],
+        "conv dimension exceeds u32 kernel ABI",
+    )?;
     let lim = if p.flush_only { 0 } else { p.rows_peek };
-    if lim > MAX_NODES || p.prev_acc.len() > MAX_NODES {
-        return Err("rows_peek and prev_acc must be <= 32");
-    }
     if lim > 0
         && p.rms_dim != 0
         && !(p.rms_dim.is_power_of_two()
@@ -286,20 +291,8 @@ pub fn check_conv_launch(p: &LazyConvLaunch<'_>) -> Result<LazyConvGrid, &'stati
     {
         return Err("rms_dim must be power-of-2 in 4..=128 dividing width");
     }
-    if !p.prev_acc.is_empty() {
-        validate_prev_path(
-            p.seqs,
-            p.prev_rows,
-            [p.prev_slots, p.prev_pos, p.prev_parents],
-            p.prev_acc,
-        )?;
-    }
-    if lim > 0 {
-        if p.parents.len() != lim {
-            return Err("parents length must equal rows_peek");
-        }
-        check_parents(p.parents, "parent index must precede child row")?;
-    }
+    let pm = [p.prev_slots, p.prev_pos, p.prev_parents];
+    check_tree([lim, p.seqs, p.prev_rows], p.parents, pm, p.prev_acc)?;
     let _ = p.io_bf16;
     let _st = checked_prod(
         &[p.seqs, 3, p.width, 4],
@@ -340,12 +333,11 @@ impl LazyKdaBuf {
         dk: usize,
         dv: usize,
     ) -> Option<usize> {
-        let row_floats = heads
+        let rf = heads
             .checked_mul(dv)?
             .checked_add(kv_heads.checked_mul(dk)?)?
             .checked_add(heads.checked_mul(dk)?)?;
-        rows.checked_mul(row_floats)?
-            .checked_mul(std::mem::size_of::<f32>())
+        rows.checked_mul(rf)?.checked_mul(4)
     }
 }
 
@@ -469,10 +461,12 @@ pub fn lazy_kda_step(
     };
     let m = st.pos.len();
     assert!(m <= MAX_NODES && st.seqs == seqs);
-    let mut out = vec![0.0f32; m * heads * dv];
-    let mut next_c = vec![0.0f32; m * heads * dv];
-    let mut next_k = vec![0.0f32; m * kv_heads * dk];
-    let mut next_d = vec![0.0f32; m * heads * dk];
+    let (mut out, mut next_c, mut next_k, mut next_d) = (
+        vec![0.0f32; m * heads * dv],
+        vec![0.0f32; m * heads * dv],
+        vec![0.0f32; m * kv_heads * dk],
+        vec![0.0f32; m * heads * dk],
+    );
 
     for s in 0..seqs {
         let mut active = 0u32;
@@ -491,20 +485,18 @@ pub fn lazy_kda_step(
                 continue;
             }
             active |= 1u32 << r;
-            let pu = p as usize;
-            let can_p = || {
-                if dup_src[pu] != usize::MAX {
-                    dup_src[pu]
-                } else {
-                    pu
-                }
+            let (pu, cp) = (p as usize, p != ROOT && (p as usize) < r);
+            let can_p = if cp && dup_src[pu] != usize::MAX {
+                dup_src[pu]
+            } else {
+                pu
             };
-            if p != ROOT && pu < r && st.pos[r] == st.pos[pu] {
-                dup_src[r] = can_p();
+            if cp && st.pos[r] == st.pos[pu] {
+                dup_src[r] = can_p;
                 continue;
             }
-            let ep = if st.pos[r] != 0 && p != ROOT && pu < r {
-                can_p()
+            let ep = if st.pos[r] != 0 && cp {
+                can_p
             } else {
                 usize::MAX
             };
@@ -528,7 +520,6 @@ pub fn lazy_kda_step(
                 vec![vec![0.0f32; dv]; m],
                 vec![vec![0.0f32; dv]; m],
             );
-            let (mut mat_l, mut mat_a) = (vec![vec![0.0f32; m]; m], vec![vec![0.0f32; m]; m]);
             let (mut slow_d, mut any_k, mut max_q, mut min_b) = (false, false, 0.0f32, 1.0f32);
             let (mut min_c, mut min_k, mut min_q) = (
                 vec![0.0f32; dk],
@@ -586,7 +577,75 @@ pub fn lazy_kda_step(
                     }
                 }
             }
+            if !slow_d {
+                let (mut cancel, can) = (false, |v: f32, l1: f32| {
+                    any_k && l1 > 0.0 && v.abs() < 1e-2 * l1
+                });
+                let (mut l_row, mut a_row) = (vec![0.0f32; m], vec![0.0f32; m]);
+                for r in 0..m {
+                    if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
+                        continue;
+                    }
+                    let (qk_off, v_off, beta) = (
+                        (r * kv_heads + kh) * dk,
+                        (r * heads + h) * dv,
+                        st.rate[r * heads + h],
+                    );
+                    for j in 0..dv {
+                        let (mut hk, mut hqv, mut hka, mut hqa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        if !zero_rt[r] {
+                            for d in 0..dk {
+                                let esv = c_buf[r][d].exp() * slot_s[s_off + d * dv + j];
+                                let (tk, tq) = (st.k[qk_off + d] * esv, st.q[qk_off + d] * esv);
+                                (hk, hqv, hka, hqa) =
+                                    (hk + tk, hqv + tq, hka + tk.abs(), hqa + tq.abs());
+                            }
+                        }
+                        let vv = st.v[v_off + j];
+                        cancel |= can(vv - hk, vv.abs() + hka) || can(hqv, hqa);
+                        (c_sol[r][j], h_q[r][j]) = (beta * (vv - hk), hqv);
+                    }
+                    for j in 0..=r {
+                        if ((anc_mask[r] >> j) & 1) == 0 {
+                            continue;
+                        }
+                        let (kj_off, mut sk, mut sq) = ((j * kv_heads + kh) * dk, 0.0f32, 0.0f32);
+                        for (d, (&cr, &cj)) in c_buf[r].iter().zip(&c_buf[j]).enumerate() {
+                            let w = (cr - cj).exp() * st.k[kj_off + d];
+                            sk = st.k[qk_off + d].mul_add(w, sk);
+                            sq = st.q[qk_off + d].mul_add(w, sq);
+                        }
+                        (l_row[j], a_row[j]) = (beta * sk, sq);
+                    }
+                    let mut c_l1: Vec<f32> = c_sol[r].iter().map(|x| x.abs()).collect();
+                    for j in 0..r {
+                        if ((anc_mask[r] >> j) & 1) == 0 {
+                            continue;
+                        }
+                        let (lij, (lo, hi)) = (l_row[j], c_sol.split_at_mut(r));
+                        for ((dst, &src), l1) in hi[0].iter_mut().zip(&lo[j]).zip(&mut c_l1) {
+                            let t = lij * src;
+                            (*dst, *l1) = (*dst - t, *l1 + t.abs());
+                        }
+                    }
+                    cancel |= c_sol[r].iter().zip(&c_l1).any(|(&v, &l1)| can(v, l1));
+                    next_c[v_off..v_off + dv].copy_from_slice(&c_sol[r]);
+                    for v_i in 0..dv {
+                        let (mut acc, mut l1) = (h_q[r][v_i], h_q[r][v_i].abs());
+                        for j in 0..=r {
+                            if ((anc_mask[r] >> j) & 1) != 0 {
+                                let t = a_row[j] * c_sol[j][v_i];
+                                (acc, l1) = (acc + t, l1 + t.abs());
+                            }
+                        }
+                        cancel |= can(acc, l1);
+                        h_q[r][v_i] = acc;
+                    }
+                }
+                slow_d = cancel;
+            }
             if slow_d {
+                // Sequential tree fallback matches serial commit step-by-step.
                 for r in 0..m {
                     if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
                         continue;
@@ -595,14 +654,11 @@ pub fn lazy_kda_step(
                     for (dst, &dd) in c_buf[r].iter_mut().zip(&st.decay[d_off..d_off + dk]) {
                         *dst = dd.exp();
                     }
-                }
-                // Sequential tree fallback matches serial commit step-by-step.
-                for r in 0..m {
-                    if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
-                        continue;
-                    }
-                    let (qk_off, v_off) = ((r * kv_heads + kh) * dk, (r * heads + h) * dv);
-                    let beta = st.rate[r * heads + h];
+                    let (qk_off, v_off, beta) = (
+                        (r * kv_heads + kh) * dk,
+                        (r * heads + h) * dv,
+                        st.rate[r * heads + h],
+                    );
                     let mut cur_s = if zero_rt[r] {
                         vec![0.0f32; dk * dv]
                     } else {
@@ -632,6 +688,7 @@ pub fn lazy_kda_step(
                         c_sol[r][j] = beta * (st.v[v_off + j] - pred[j]);
                     }
                     next_c[v_off..v_off + dv].copy_from_slice(&c_sol[r]);
+                    h_q[r].fill(0.0);
                     for d in 0..dk {
                         let (kv, qv, row) = (st.k[qk_off + d], st.q[qk_off + d], d * dv);
                         for j in 0..dv {
@@ -640,73 +697,14 @@ pub fn lazy_kda_step(
                         }
                     }
                 }
-            } else {
-                for r in 0..m {
-                    if ((active >> r) & 1) == 0 || dup_src[r] != usize::MAX {
-                        continue;
-                    }
-                    let qk_off = (r * kv_heads + kh) * dk;
-                    let v_off = (r * heads + h) * dv;
-                    let beta = st.rate[r * heads + h];
-                    for j in 0..dv {
-                        let (mut hk, mut hqv) = (0.0f32, 0.0f32);
-                        if !zero_rt[r] {
-                            for d in 0..dk {
-                                let esv = c_buf[r][d].exp() * slot_s[s_off + d * dv + j];
-                                hk = st.k[qk_off + d].mul_add(esv, hk);
-                                hqv = st.q[qk_off + d].mul_add(esv, hqv);
-                            }
-                        }
-                        c_sol[r][j] = beta * (st.v[v_off + j] - hk);
-                        h_q[r][j] = hqv;
-                    }
-                    for j in 0..=r {
-                        if ((anc_mask[r] >> j) & 1) == 0 {
-                            continue;
-                        }
-                        let kj_off = (j * kv_heads + kh) * dk;
-                        let (mut sk, mut sq) = (0.0f32, 0.0f32);
-                        for (d, (&cr, &cj)) in c_buf[r].iter().zip(&c_buf[j]).enumerate() {
-                            let w = (cr - cj).exp() * st.k[kj_off + d];
-                            if j < r {
-                                sk = st.k[qk_off + d].mul_add(w, sk);
-                            }
-                            sq = st.q[qk_off + d].mul_add(w, sq);
-                        }
-                        if j < r {
-                            mat_l[r][j] = beta * sk;
-                        }
-                        mat_a[r][j] = sq;
-                    }
-                    for j in 0..r {
-                        if ((anc_mask[r] >> j) & 1) == 0 {
-                            continue;
-                        }
-                        let lij = mat_l[r][j];
-                        let (lo, hi) = c_sol.split_at_mut(r);
-                        for (dst, &src) in hi[0].iter_mut().zip(&lo[j]) {
-                            *dst = (-lij).mul_add(src, *dst);
-                        }
-                    }
-                    next_c[v_off..v_off + dv].copy_from_slice(&c_sol[r]);
-                }
             }
             for (r, &ds) in dup_src.iter().enumerate() {
                 if ((active >> r) & 1) == 0 {
                     continue;
                 }
-                let src = if ds != usize::MAX { ds } else { r };
-                let o_off = (r * heads + h) * dv;
+                let (src, o_off) = (if ds != usize::MAX { ds } else { r }, (r * heads + h) * dv);
                 for v_i in 0..dv {
-                    let mut acc = h_q[src][v_i];
-                    if !slow_d {
-                        for j in 0..=src {
-                            if ((anc_mask[src] >> j) & 1) != 0 {
-                                acc = mat_a[src][j].mul_add(c_sol[j][v_i], acc);
-                            }
-                        }
-                    }
-                    out[o_off + v_i] = acc * st.scale;
+                    out[o_off + v_i] = h_q[src][v_i] * st.scale;
                 }
             }
         }
@@ -763,35 +761,33 @@ pub fn serial_kda_peek_commit(state: &mut [f32], st: &KdaStep<'_>, acc: &[usize]
                 slot_s.to_vec()
             };
             for h in 0..heads {
-                let kh = h / g_ratio;
-                let s_off = h * dk * dv;
-                let qk_off = (r * kv_heads + kh) * dk;
-                let d_off = (r * heads + h) * dk;
-                let v_off = (r * heads + h) * dv;
-                let beta = st.rate[r * heads + h];
-                let mut pred = vec![0.0f32; dv];
+                let (kh, s_off, d_off, v_off, beta) = (
+                    h / g_ratio,
+                    h * dk * dv,
+                    (r * heads + h) * dk,
+                    (r * heads + h) * dv,
+                    st.rate[r * heads + h],
+                );
+                let (qk_off, mut pred) = ((r * kv_heads + kh) * dk, vec![0.0f32; dv]);
                 for d in 0..dk {
-                    let g = st.decay[d_off + d].exp();
-                    let kv = st.k[qk_off + d];
-                    let row = s_off + d * dv;
+                    let (g, kv, row) =
+                        (st.decay[d_off + d].exp(), st.k[qk_off + d], s_off + d * dv);
                     for j in 0..dv {
                         cur[row + j] *= g;
                         pred[j] += cur[row + j] * kv;
                     }
                 }
                 for d in 0..dk {
-                    let kv = st.k[qk_off + d];
-                    let qv = st.q[qk_off + d];
-                    let row = s_off + d * dv;
+                    let (kv, qv, row) = (st.k[qk_off + d], st.q[qk_off + d], s_off + d * dv);
                     for j in 0..dv {
                         let delta = beta * (st.v[v_off + j] - pred[j]);
                         cur[row + j] += kv * delta;
                         out[v_off + j] += cur[row + j] * qv;
                     }
                 }
-                for j in 0..dv {
-                    out[v_off + j] *= st.scale;
-                }
+                out[v_off..v_off + dv]
+                    .iter_mut()
+                    .for_each(|x| *x *= st.scale);
             }
             node_s[r] = cur;
         }
