@@ -15,6 +15,8 @@ const TWY_VTILE: usize = 16;
 const SSD_VTILE: usize = 32;
 const TWY_SMEM_BYTES: usize = 32_768;
 const TWY_COMMIT_SMEM_BYTES: usize = 21_168;
+const TWY_VD_SMEM_BYTES: usize = 49_152;
+const TWY_VD_COMMIT_SMEM_BYTES: usize = 37_552;
 const SSD_SMEM_BYTES: usize = 29_360;
 const DEC_FAST_MAX_ROWS: usize = 16;
 const MIN_ROWS_DEF: usize = 4;
@@ -124,24 +126,36 @@ struct CudaDeltaTreeWy {
 }
 
 fn twy_smem(k: &CudaDeltaTreeWy) -> usize {
-    match (k.erase, k.keeping == Keeping::Commits) {
-        (false, _) => SSD_SMEM_BYTES,
-        (true, true) => TWY_COMMIT_SMEM_BYTES,
-        (true, false) => TWY_SMEM_BYTES,
+    match (k.erase, k.site.vector_decay, k.keeping == Keeping::Commits) {
+        (false, _, _) => SSD_SMEM_BYTES,
+        (true, false, true) => TWY_COMMIT_SMEM_BYTES,
+        (true, false, false) => TWY_SMEM_BYTES,
+        (true, true, true) => TWY_VD_COMMIT_SMEM_BYTES,
+        (true, true, false) => TWY_VD_SMEM_BYTES,
     }
 }
 fn twy_entry(k: &CudaDeltaTreeWy) -> &'static str {
-    match (k.erase, k.keeping == Keeping::Commits) {
-        (false, _) => "cuda_ssm_ssd_128",
-        (true, true) => "cuda_delta_tree_wy_128_commit",
-        (true, false) => "cuda_delta_tree_wy_128",
+    match (k.erase, k.site.vector_decay, k.keeping == Keeping::Commits) {
+        (false, _, _) => "cuda_ssm_ssd_128",
+        (true, false, true) => "cuda_delta_tree_wy_128_commit",
+        (true, false, false) => "cuda_delta_tree_wy_128",
+        (true, true, true) => "cuda_delta_tree_wy_128_vd_commit",
+        (true, true, false) => "cuda_delta_tree_wy_128_vd",
     }
 }
 
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
     let d = &k.site;
     load_key((
-        (k.erase, d.seqs, d.rows, d.heads, d.kv_heads, d.width),
+        (
+            k.erase,
+            d.vector_decay,
+            d.seqs,
+            d.rows,
+            d.heads,
+            d.kv_heads,
+            d.width,
+        ),
         (k.keeping as u8, k.io_mask, k.tune),
     ))
 }
@@ -209,7 +223,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     } else {
         ssm_to_delta(tree.site(at)?)
     };
-    if site.vector_decay {
+    if !erase && site.vector_decay {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;
