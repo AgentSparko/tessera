@@ -310,6 +310,25 @@ fn twy_cuda_parity() {
     sp(&mut u4, 1, &[4, 2, 128], &[(0, 1.0), (1, 2.0f32.powi(-9))]);
     sp(&mut u4, 2, &[4, 4, 128], &[]);
     sp(&mut u4, 4, &[4, 4], &[(0, 1.0)]);
+    // Four-row CQ dot cancellation + 17-row cross-warp U-solve cancellation.
+    let (mut cd, mut u17) = (vdb(4, 0, 614, Some(0.0)), vdb(17, 0, 615, Some(0.0)));
+    let (c4q, c4k) = (
+        [(0, 1.0), (1, 2.0f32.powi(-25)), (8, 1.0)],
+        [(0, 1.0), (1, 1.0), (8, -1.0)],
+    );
+    sp(&mut cd, 0, &[4, 2, 128], &c4q);
+    sp(&mut cd, 1, &[4, 2, 128], &c4k);
+    sp(&mut cd, 2, &[4, 4, 128], &[(0, 67_108_864.0)]);
+    sp(&mut cd, 4, &[4, 4], &[(0, 0.5)]);
+    let uq = [(0, 1.0), (256, 1.0), (4096, 1.0)];
+    let (uv, ur) = (
+        [(0, 1.0), (512, 2.0), (8192, 2.03125)],
+        [(0, 1.0), (4, 1.0), (64, 1.0)],
+    );
+    sp(&mut u17, 0, &[17, 2, 128], &uq);
+    sp(&mut u17, 1, &[17, 2, 128], &uq);
+    sp(&mut u17, 2, &[17, 4, 128], &uv);
+    sp(&mut u17, 4, &[17, 4], &ur);
     let (pkv, bpk) = (
         lo(&gvd, &[(Rows, 8), (PEEK, 1)], &d_bf).unwrap(),
         vdb(8, 40, 608, None),
@@ -331,6 +350,10 @@ fn twy_cuda_parity() {
     rok(rvd.as_mut(), &gvr, &mut svd, &su, "v1_cq_seed");
     rvd.replan(&lo(&gvd, &[(Rows, 4)], &d_bf).unwrap()).unwrap();
     rok(rvd.as_mut(), &gvr, &mut svd, &u4, "v4_cq_update");
+    rok(rvd.as_mut(), &gvr, &mut svd, &cd, "v4_cq_cancel");
+    rvd.replan(&lo(&gvd, &[(Rows, 17)], &d_bf).unwrap())
+        .unwrap();
+    rok(rvd.as_mut(), &gvr, &mut svd, &u17, "v17_u_cancel");
 }
 
 #[test]
