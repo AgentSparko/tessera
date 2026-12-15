@@ -587,12 +587,17 @@ fn ds41_mx4_lowering() {
     let clamped = clamped_ffn(256, [8, 4, 576, 576], 10.0);
     let g1 = mx_dev("sm_121", mx4, Compute::Bf16);
     for (g, rows, want) in [
-        (&plain, 16u64, "ds41_mx4_gemm_bm64_bf16_bf16"),
-        (&plain, 128, "ds41_mx4_gemm_bf16_bf16"),
-        (&clamped, 16, "ds41_mx4_gu_bm64_bf16_bf16"),
-        (&clamped, 128, "ds41_mx4_gu_bf16_bf16"),
+        (&plain, 16u64, "ds41_mx4_gemm_bm64_bf16"),
+        (&plain, 128, "ds41_mx4_gemm_bf16"),
+        (&clamped, 16, "ds41_mx4_gu_bm64_bf16"),
+        (&clamped, 128, "ds41_mx4_gu_bf16"),
     ] {
         let plan = lower(g, 0, &[(Rows, rows)], &g1).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == "ds41_mx4_quant")
+        );
         let last = plan.steps.last().unwrap();
         assert_eq!(last.rule, "cuda_grouped_mx4", "rows={rows}");
         assert_eq!(last.kernel.source().entry(), want, "rows={rows}");

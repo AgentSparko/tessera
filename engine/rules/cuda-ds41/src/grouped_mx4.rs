@@ -69,6 +69,7 @@ fn sort_needs(bytes: usize, threads: usize) -> Needs {
     launches = hist_launches,
     load = hist_load,
     load_key = load_key((self.rows, self.count, self.first, self.sort_blocks)),
+    shared,
     unproven,
 )]
 struct SortHist {
@@ -117,6 +118,7 @@ fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
     launches = prefix_launches,
     load = prefix_load,
     load_key = load_key((self.count, self.max_tiles, self.sort_blocks, self.tile_m)),
+    shared,
     unproven,
 )]
 struct SortPrefix {
@@ -168,6 +170,7 @@ fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     launches = scatter_launches,
     load = scatter_load,
     load_key = load_key((self.rows, self.count, self.first, self.sort_blocks)),
+    shared,
     unproven,
 )]
 struct SortScatter {
@@ -205,16 +208,76 @@ fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
     )
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "ds41_mx4_quant",
+    sizes = [self.x_rows, self.k],
+    work = self.x_rows * self.k,
+    accepts = quant_accepts,
+    emits = u32_only,
+    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, 0, THREADS) },
+    order = Order::PerConfig,
+    source = quant_source(self),
+    launches = quant_launches,
+    load = quant_load,
+    load_key = load_key((self.x_rows, self.k, self.x_f32)),
+    shared,
+    unproven,
+)]
+struct QuantX {
+    x_rows: usize,
+    k: usize,
+    x_f32: bool,
+}
+
+fn quant_accepts(k: &QuantX, input: usize, form: &dyn Stored) -> bool {
+    input == 0 && form.name() == if k.x_f32 { "f32" } else { "bf16" }
+}
+
+fn quant_source(k: &QuantX) -> Source {
+    let entry = if k.x_f32 {
+        "ds41_mx4_quant_f32"
+    } else {
+        "ds41_mx4_quant_bf16"
+    };
+    tessera_device::cuda_source_with(mx4_source(), entry, [])
+}
+
+fn quant_launches(k: &QuantX, step: &Step) -> Vec<Launch> {
+    let half_blks = k.x_rows * (k.k / BK) * 2;
+    one_launch(
+        vec![
+            step.read(0),
+            step.out(),
+            Arg::count(k.x_rows),
+            Arg::count(k.k),
+        ],
+        Shape::grid((half_blks.div_ceil(THREADS), 1), THREADS),
+    )
+}
+
+fn quant_load(k: &QuantX, _: usize) -> Option<Load> {
+    let in_bytes = if k.x_f32 { 4 } else { 2 } * k.x_rows * k.k;
+    let out_bytes = k.x_rows * (k.k + k.k / BK);
+    Some(Load {
+        threads: k.x_rows * (k.k / BK) * 2,
+        group: THREADS,
+        trips: 1.0,
+        reads: vec![in_bytes as f64],
+        written: out_bytes as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
 macro_rules! mx4_entries {
     ($($base:literal),+) => {[$(
-        concat!($base, "_bf16_bf16"),
-        concat!($base, "_bf16_f32"),
-        concat!($base, "_f32_bf16"),
-        concat!($base, "_f32_f32"),
+        concat!($base, "_bf16"),
+        concat!($base, "_f32"),
     )+]};
 }
 
-const GEMM_ENTRIES: [&str; 24] = mx4_entries!(
+const GEMM_ENTRIES: [&str; 12] = mx4_entries!(
     "ds41_mx4_gemm",
     "ds41_mx4_gemm_bm64",
     "ds41_mx4_gu",
@@ -223,11 +286,8 @@ const GEMM_ENTRIES: [&str; 24] = mx4_entries!(
     "ds41_mx4_dmix_bm64"
 );
 
-fn gemm_entry(x_f32: bool, out_f32: bool, mode: usize, tile_m: usize) -> &'static str {
-    let idx = (mode << 3)
-        | (usize::from(tile_m == BM_SMALL) << 2)
-        | (usize::from(x_f32) << 1)
-        | usize::from(out_f32);
+fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static str {
+    let idx = (mode << 2) | (usize::from(tile_m == BM_SMALL) << 1) | usize::from(out_f32);
     GEMM_ENTRIES[idx]
 }
 
@@ -239,7 +299,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     } else {
         0
     };
-    let entry = gemm_entry(k.x_f32, k.out_form.name() == "f32", mode, k.tile_m);
+    let entry = gemm_entry(k.out_form.name() == "f32", mode, k.tile_m);
     let defs = [
         k.min_blocks.map(|mb| ("DS41_MX4_MIN_BLOCKS", mb as usize)),
         k.group_m.map(|gm| ("DS41_MX4_GM", gm as usize)),
@@ -264,14 +324,13 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     load_key = load_key((
         (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
         (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m),
-        (self.fused, self.x_f32, self.shared, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.out_form.name()),
+        (self.fused, self.shared, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.out_form.name()),
     )),
     unproven,
 )]
 struct GroupedMx4 {
     out_form: &'static dyn Stored,
     fused: bool,
-    x_f32: bool,
     shared: bool,
     g_bf16: bool,
     swiglu_lim: u32,
@@ -293,7 +352,7 @@ struct GroupedMx4 {
 fn gemm_accepts(k: &GroupedMx4, input: usize, form: &dyn Stored) -> bool {
     let sort_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     if input == 0 {
-        form.name() == if k.x_f32 { "f32" } else { "bf16" }
+        form.name() == "u32"
     } else if input == 2 && k.dmix_topk > 0 {
         form.name() == if k.g_bf16 { "bf16" } else { "f32" }
     } else if input < sort_idx {
@@ -314,12 +373,12 @@ fn gemm_load(k: &GroupedMx4, _: usize) -> Option<Load> {
     let groups = k.n.div_ceil(n_tile) * est_tiles;
     let w_factor = if k.fused { 2 } else { 1 };
     let w_row = (k.k / 32) * 17;
-    let x_bytes = if k.x_f32 { 4 } else { 2 };
+    let in_rows = k.rows / k.repeat;
     let reads = vec![
         (w_factor * active * k.n * w_row) as f64,
-        (x_bytes * (k.rows / k.repeat) * k.k) as f64,
+        (in_rows * (k.k + k.k / BK)) as f64,
     ];
-    let x_loads = (k.tile_m / BM_SMALL) as f64 * if k.x_f32 { 2.0 } else { 1.0 };
+    let x_loads = (k.tile_m / BM_SMALL) as f64 * 0.5;
     let out_rows = k.rows.checked_div(k.dmix_topk).unwrap_or(k.rows);
     let mut load = Load {
         threads: groups * THREADS,
@@ -340,9 +399,11 @@ fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
     let n_tile = if k.fused { 64 } else { TILE };
     let pre_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     let off_start = k.sort_blocks * k.count;
+    let in_rows = k.rows / k.repeat;
+    let xs_off = in_rows * (k.k / 4);
     let lim = f32::from_bits(k.swiglu_lim);
     let make_args = |k_arg: usize, repeat_arg: usize| {
-        let mut args = vec![step.read(0), step.read(1)];
+        let mut args = vec![step.read(0), Arg::at(step.reads[0], xs_off), step.read(1)];
         if k.fused || k.dmix_topk > 0 {
             args.push(step.read(2));
         }
@@ -482,6 +543,13 @@ fn build_drafts(
         (None, _) => TILE,
     };
     let max_tiles = site.count + site.rows.div_ceil(tile_m);
+    let in_rows = site.rows / site.repeat;
+    let quant = QuantX {
+        x_rows: in_rows,
+        k: site.k,
+        x_f32: site.x_f32,
+    };
+    let q_words = in_rows * (site.k / 4) + (in_rows * (site.k / BK)).div_ceil(4);
     let hist = SortHist {
         rows: site.rows,
         count: site.count,
@@ -515,7 +583,6 @@ fn build_drafts(
         min_blocks: u(tune.min_blocks()),
         group_m: u(tune.group_m()),
         fused: w_up.is_some(),
-        x_f32: site.x_f32,
         shared: site.shared,
         g_bf16,
         swiglu_lim: swiglu_lim.to_bits(),
@@ -523,22 +590,23 @@ fn build_drafts(
         out_form,
     };
     let prefix_len = sort_blocks * site.count + site.count + 1 + 1 + 2 * max_tiles;
-    let mut gemm_reads = vec![Read::Node(site.x), Read::Node(site.w)];
+    let mut gemm_reads = vec![Read::Draft(0), Read::Node(site.w)];
     if let Some(wu) = w_up {
         gemm_reads.push(Read::Node(wu));
     } else if let Some((g, _, _)) = dmix {
         gemm_reads.push(Read::Node(g));
     }
-    gemm_reads.extend([Read::Draft(1), Read::Draft(2)]);
+    gemm_reads.extend([Read::Draft(2), Read::Draft(3)]);
     let out_elems = if dmix_topk > 0 {
         x_rows * site.n
     } else {
         site.rows * site.n
     };
     vec![
+        Draft::new(quant, [Read::Node(site.x)], q_words),
         Draft::new(hist, [Read::Node(site.ids)], sort_blocks * site.count),
-        Draft::new(prefix, [Read::Draft(0)], prefix_len),
-        Draft::new(scatter, [Read::Node(site.ids), Read::Draft(1)], site.rows),
+        Draft::new(prefix, [Read::Draft(1)], prefix_len),
+        Draft::new(scatter, [Read::Node(site.ids), Read::Draft(2)], site.rows),
         Draft::new(gemm, gemm_reads, out_elems),
     ]
 }
