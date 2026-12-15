@@ -1,0 +1,13 @@
+[package]
+name = "tessera-ling32-moonshots"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Exact Ling-3.2-Flash moonshot prototypes and randomized verification harnesses"
+
+[dependencies]
+tessera-engine-hooks = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-models-moe = { workspace = true }
+tessera-trace = { workspace = true }

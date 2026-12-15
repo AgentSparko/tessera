@@ -29,6 +29,7 @@ members = [
     "tools/calibrate",
     "tools/hessians",
     "tools/inspect",
+    "tools/ling32_moonshots",
     "tools/load",
     "tools/parity",
     "tools/publish",
