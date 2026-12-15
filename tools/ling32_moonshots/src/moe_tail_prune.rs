@@ -4,6 +4,7 @@ use crate::math::{
     ETA32_HALF, Rng, U32_UNIT, add_up, dot_err_f32_up, dot_f32, gamma_up, l2_norm_up_f32, mul_up,
     sqrt_up, sub_down,
 };
+use crate::route_score::{expert_score, log_sigmoid, pair_score};
 
 /// Ling-3.2-Flash default MoE dimensions.
 pub const LING_EXPERTS: usize = 512;
@@ -46,31 +47,6 @@ pub enum VerifyAction {
     FallbackExact,
 }
 
-/// Numerically stable sigmoid in `f64` avoiding overflowing reciprocals.
-#[inline]
-fn stable_sigmoid(x: f64) -> f64 {
-    if x.is_nan() {
-        0.0
-    } else if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let ex = x.exp();
-        ex / (1.0 + ex)
-    }
-}
-
-/// Numerically stable `ln(sigmoid(x))` without overflow or underflow.
-#[inline]
-fn log_sigmoid(x: f64) -> f64 {
-    if x.is_nan() || x == f64::NEG_INFINITY {
-        f64::NEG_INFINITY
-    } else if x >= 0.0 {
-        -((-x).exp().ln_1p())
-    } else {
-        x - x.exp().ln_1p()
-    }
-}
-
 /// Exact Ling group-limited NoAux sigmoid router for one token.
 pub fn group_route(
     logits: &[f32],
@@ -81,69 +57,59 @@ pub fn group_route(
 ) -> RoutePick {
     let n = logits.len();
     assert_eq!(n, bias.len());
+    assert!(
+        n <= usize::from(u16::MAX) + 1,
+        "expert count {n} exceeds u16 range"
+    );
     assert!(groups > 0 && n.is_multiple_of(groups));
     let g_size = n / groups;
     assert!(g_size >= 2, "group size must be >= 2 for top-2 group score");
 
-    let mut biased = vec![0.0f64; n];
-    let mut log_s = vec![0.0f64; n];
+    let mut scores = Vec::with_capacity(n);
+    let mut log_s = Vec::with_capacity(n);
     for i in 0..n {
-        let z = f64::from(logits[i]);
-        let s = stable_sigmoid(z);
-        biased[i] = s + f64::from(bias[i]);
-        log_s[i] = log_sigmoid(z);
+        scores.push(expert_score(bias[i], logits[i]));
+        log_s.push(log_sigmoid(f64::from(logits[i])));
     }
 
-    // Group score = sum of top-2 biased scores in each group.
+    // Group score = exact sum of top-2 biased scores per group.
     let mut g_scores = Vec::with_capacity(groups);
     for g in 0..groups {
-        let mut m1 = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut m2 = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for j in 0..g_size {
-            let id = g * g_size + j;
-            let k = (biased[id], log_s[id]);
-            if k.0
-                .total_cmp(&m1.0)
-                .then_with(|| k.1.total_cmp(&m1.1))
-                .is_gt()
-            {
-                m2 = m1;
-                m1 = k;
-            } else if k
-                .0
-                .total_cmp(&m2.0)
-                .then_with(|| k.1.total_cmp(&m2.1))
-                .is_gt()
-            {
-                m2 = k;
+        let base = g * g_size;
+        let (mut i1, mut i2) = (base, base + 1);
+        if scores[i2].cmp_key(&scores[i1]).is_gt() {
+            std::mem::swap(&mut i1, &mut i2);
+        }
+        for j in 2..g_size {
+            let id = base + j;
+            let k = scores[id];
+            if k.cmp_key(&scores[i1]).is_gt() {
+                i2 = i1;
+                i1 = id;
+            } else if k.cmp_key(&scores[i2]).is_gt() {
+                i2 = id;
             }
         }
-        g_scores.push((g, m1.0 + m2.0, m1.1, m2.1));
+        let g_key = pair_score(bias[i1], logits[i1], bias[i2], logits[i2]);
+        g_scores.push((g, g_key));
     }
 
-    // Select at most `keep_groups` groups with deterministic tiebreak.
-    g_scores.sort_unstable_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| b.2.total_cmp(&a.2))
-            .then_with(|| b.3.total_cmp(&a.3))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    // Select `keep_groups` by descending exact sum then ascending group ID.
+    g_scores.sort_unstable_by(|a, b| b.1.cmp_key(&a.1).then_with(|| a.0.cmp(&b.0)));
     g_scores.truncate(keep_groups.min(groups));
 
     let mut cands = Vec::with_capacity(g_scores.len() * g_size);
-    for &(g, _, _, _) in &g_scores {
+    for &(g, _) in &g_scores {
         for j in 0..g_size {
             let id = g * g_size + j;
-            cands.push((id as u16, biased[id], log_s[id]));
+            cands.push((id as u16, scores[id], log_s[id]));
         }
     }
-    cands.sort_unstable_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| b.2.total_cmp(&a.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    // Select `top_k` by descending exact score then ascending expert ID.
+    cands.sort_unstable_by(|a, b| b.1.cmp_key(&a.1).then_with(|| a.0.cmp(&b.0)));
     cands.truncate(top_k.min(cands.len()));
 
+    // Log-domain norm avoids zero denominator, f32 tails may underflow.
     let ids: Vec<u16> = cands.iter().map(|c| c.0).collect();
     let max_ls = cands.iter().map(|c| c.2).fold(f64::NEG_INFINITY, f64::max);
     let probs = if cands.is_empty() {

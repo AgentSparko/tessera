@@ -6,6 +6,7 @@ pub mod math;
 pub mod moe_tail_prune;
 pub mod pca_audit;
 pub mod pca_head;
+mod route_score;
 pub mod split_trunk;
 pub mod supergraph;
 mod trunk_state;
