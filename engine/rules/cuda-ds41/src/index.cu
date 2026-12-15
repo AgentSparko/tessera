@@ -2,35 +2,16 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "mla_common.cuh"
+#include "index_mx8.cuh"
 
 #if defined(TESSERA_CUDA)
 
 namespace {
 
-constexpr u32 DS_IDX_SCORE_THREADS = 128u;
-constexpr u32 DS_IDX_MX8_THREADS = 256u;
-constexpr u32 DS_IDX_SEL_THREADS = 256u;
-constexpr u32 DS_IDX_MAX_PICK = 2048u;
-
-TESSERA_FN float dsi_ld_f(const void* p, u64 idx, u32 fmt) {
-    if (fmt == 1u) return __int_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u);
-    if (fmt == 2u) return mma::e4m3_to_f32(static_cast<const u8*>(p)[idx]);
-    return static_cast<const float*>(p)[idx];
-}
-
 TESSERA_FN u32 dsi_ld_bf16x2(const void* p, u64 idx, u32 fmt) {
     if (fmt == 1u) return *reinterpret_cast<const u32*>(static_cast<const u16*>(p) + idx);
     float2 v = *reinterpret_cast<const float2*>(static_cast<const float*>(p) + idx);
     return attn_pack2<true>(v.x, v.y);
-}
-
-TESSERA_FN float4 dsi_ld_f4(const void* p, u64 idx, u32 fmt) {
-    if (fmt == 1u) {
-        uint2 u = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + idx);
-        return make_float4(__int_as_float(u.x << 16u), __int_as_float(u.x & 0xFFFF0000u),
-                           __int_as_float(u.y << 16u), __int_as_float(u.y & 0xFFFF0000u));
-    }
-    return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + idx);
 }
 
 TESSERA_FN u32 dsi_e4m3x2_bf16x2(u16 q) {
@@ -42,11 +23,6 @@ TESSERA_FN u32 dsi_f32_order(float v) {
     u32 b = __float_as_uint(isnan(v) ? attn_neg_inf() : v);
     u32 mask = ((b >> 31u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
     return b ^ mask;
-}
-
-TESSERA_FN void dsi_relu_pair(float out[2], const float s[4], float w0, float w8) {
-    out[0] = fmaxf(s[0], 0.0f) * w0 + fmaxf(s[2], 0.0f) * w8;
-    out[1] = fmaxf(s[1], 0.0f) * w0 + fmaxf(s[3], 0.0f) * w8;
 }
 
 TESSERA_FN void dsi_load_k16_bf16(
@@ -92,33 +68,11 @@ TESSERA_FN void dsi_load_k16_bf16(
     }
 }
 
-TESSERA_FN bool dsi_resolve_col(
-    u32 col, u32 klen, u32 has_cand, const u32* cand, u64 c_row, u32 cand_len, u32 bs, u32& tok) {
-    if (has_cand == 0u) {
-        tok = col;
-        return col < klen;
-    }
-    u32 cb = col / bs;
-    if (cb >= cand_len) return false;
-    u32 b = cand[c_row + cb];
-    if (b == 0xFFFFFFFFu) return false;
-    tok = b * bs + (col % bs);
-    return tok < klen;
-}
-
-TESSERA_FN u64 dsi_krow(
-    u32 ragged, const u32* pt, u32 slot, u32 tok, u32 ratio, u32 ctx_param, u32 pshift) {
-    if (ragged != 0u) return kv_row_at(pt, slot, tok * ratio, ctx_param, pshift);
-    return u64(slot) * u64(ctx_param) + u64(tok * ratio + ratio - 1u);
-}
-
 struct alignas(16) DsIdxTcSmem {
     u16 k[2][32][136];
     u8 valid[2][32];
     float red[4][16];
 };
-
-#include "index_mx8.cuh"
 
 // Tensor-Core scorer for id==128, ih%16==0 (4 warps per CTA).
 TESSERA_FN void dsi_score_tc(
