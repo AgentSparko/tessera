@@ -22,10 +22,6 @@ fn paged_recipe(paged: bool) -> Recipe {
 /// Prompts with their max token counts.
 type Asks = Vec<(Vec<u32>, usize)>;
 
-fn kept(ev: &[Event]) -> usize {
-    kept_k(ev).unwrap_or(0)
-}
-
 fn cat(a: &[u32], b: &[u32]) -> Vec<u32> {
     [a, b].concat()
 }
@@ -77,7 +73,7 @@ fn run(b: &mut BatchMtp<'_>, asks: &[(Vec<u32>, usize)], want: &[Vec<u32>]) -> V
         while b.step().unwrap() {}
         let evs: Vec<_> = rx.try_iter().collect();
         assert_eq!(&collect_ids(&evs), w, "{p:?}");
-        out.push(kept(&evs));
+        out.push(kept_k(&evs).unwrap_or(0));
     }
     out
 }
@@ -225,16 +221,11 @@ fn paged_mismatch_err() {
         d.load(&mw).unwrap();
         (t, d)
     };
-    let (mut tp, mut dd) = open(&paged, &dense);
-    assert!(matches!(
-        BatchMtp::new(&mut tp, &mut dd, 2),
-        Err(tessera_engine::Error::Rows)
-    ));
-    let (mut td, mut dp) = open(&dense, &paged);
-    assert!(matches!(
-        BatchMtp::new(&mut td, &mut dp, 2),
-        Err(tessera_engine::Error::Rows)
-    ));
+    for (tr, mr) in [(&paged, &dense), (&dense, &paged)] {
+        let (mut t, mut d) = open(tr, mr);
+        let refused = BatchMtp::new(&mut t, &mut d, 2);
+        assert!(matches!(refused, Err(tessera_engine::Error::Rows)));
+    }
     let (mut t_ok, mut d_ok) = open(&paged, &paged);
     assert!(BatchMtp::new(&mut t_ok, &mut d_ok, 2).is_ok());
 }

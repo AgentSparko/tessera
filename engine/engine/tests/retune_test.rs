@@ -66,30 +66,23 @@ fn check_ranked_retune() {
     let fast = knob("tiled:band=4");
     let mut bad_sum = base.clone();
     bad_sum.dtype.push(Dtype::parse("@sum=bf16").unwrap());
-    let cases: Vec<(Recipe, Recipe, bool)> = std::iter::once((fast.clone(), fast.clone(), true))
-        .chain(
-            [
-                knob("arx_sum:max_grid=12"),
-                knob("arx_sum:multi_lane_bytes=98304"),
-                knob("arx_sum:two_rank_bytes=16384"),
-                knob("grid_sum:threads=256"),
-                knob("p2p_sum:threads=128"),
-                knob("shard:min_gather_elems=4000000"),
-                knob("ranks:own_rows=0"),
-                knob("ranks:own_rows=2"),
-                knob("ranks:split_rows=0"),
-                knob("batch:rows=8"),
-                bad_sum,
-            ]
-            .into_iter()
-            .map(|r| (r.clone(), r, false)),
-        )
-        .chain(std::iter::once((
-            fast.clone(),
-            knob("arx_sum:max_grid=12"),
-            false,
-        )))
-        .collect();
+    let mut cases = vec![(fast.clone(), fast.clone(), true)];
+    for r in [
+        knob("arx_sum:max_grid=12"),
+        knob("arx_sum:multi_lane_bytes=98304"),
+        knob("arx_sum:two_rank_bytes=16384"),
+        knob("grid_sum:threads=256"),
+        knob("p2p_sum:threads=128"),
+        knob("shard:min_gather_elems=4000000"),
+        knob("ranks:own_rows=0"),
+        knob("ranks:own_rows=2"),
+        knob("ranks:split_rows=0"),
+        knob("batch:rows=8"),
+        bad_sum,
+    ] {
+        cases.push((r.clone(), r, false));
+    }
+    cases.push((fast.clone(), knob("arx_sum:max_grid=12"), false));
     let [[s0, s1], [c0, c1]] = loopback_links();
     let prefill = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
     let decode = [row(0, 4, 4)];
@@ -111,25 +104,23 @@ fn check_ranked_retune() {
             }
             assert_eq!(idx, cases.len());
         });
-        let fresh = || {
-            let mut e = Engine::open(graph.clone(), 16, &fast, &settings).unwrap();
-            e.load(&float_weights(&graph, 3)).unwrap();
-            e
+        let match_fresh = |lead: &mut Engine| {
+            let mut alone = Engine::open(graph.clone(), 16, &fast, &settings).unwrap();
+            alone.load(&float_weights(&graph, 3)).unwrap();
+            for rows in [&prefill[..], &decode] {
+                assert_eq!(lead.step(rows).unwrap(), alone.step(rows).unwrap());
+            }
         };
         let mut lead = open(s0, c0);
         for (idx, (r, _, want)) in cases.iter().enumerate() {
             lead.tune_ranks(&[idx as u8]).unwrap();
             assert_eq!(lead.retune(r).unwrap(), *want);
             if idx == 0 {
-                let mut alone = fresh();
-                assert_eq!(lead.step(&prefill).unwrap(), alone.step(&prefill).unwrap());
-                assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
+                match_fresh(&mut lead);
             }
         }
         // Ranks remain usable after fallback and mismatch rounds.
-        let mut alone = fresh();
-        assert_eq!(lead.step(&prefill).unwrap(), alone.step(&prefill).unwrap());
-        assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
+        match_fresh(&mut lead);
         lead.dismiss().unwrap();
         follower.join().unwrap();
     });

@@ -7,7 +7,9 @@ use tessera_engine::testing::{
     argmax_rows, batch_events, collect_ids, float_weights, host_settings, kept_k, open_target,
     ple_table, req, row,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Tensor};
+use tessera_engine::{
+    Batch, Engine, Event, Fair, PleConfig, PleStore, Request, Row, Tensor, VisualPrompt, VisualSpan,
+};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
@@ -102,9 +104,29 @@ fn step_matches_forward() {
     let _ = std::fs::remove_file(ple_path2);
 }
 
-/// The events of one answer.
-fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
-    batch_events(batch, &tokens, 3)
+/// The events of one answer to `request`.
+fn answer(batch: &mut Batch, request: Request) -> Vec<Event> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    batch.submit(request, Box::new(move |e| tx.send(e).is_ok()));
+    while batch.step().unwrap() {}
+    rx.try_iter().collect()
+}
+
+/// A one-span image at `pos` over a `[h, w]` grid.
+fn image(pos: u32, [grid_h, grid_w]: [u32; 2], embeddings: Vec<f32>) -> VisualPrompt {
+    let len = grid_h * grid_w;
+    VisualPrompt {
+        hidden: embeddings.len() / len as usize,
+        embeddings,
+        spans: vec![VisualSpan {
+            pos,
+            len,
+            embed_off: 0,
+            grid_h,
+            grid_w,
+            row_stride: grid_w,
+        }],
+    }
 }
 
 /// Stateful sconv+SWA models reuse exact tails and prompt snapshots.
@@ -222,7 +244,6 @@ fn commit_rows_multi() {
 /// Dense Qwen4 with QSA (text and multimodal) matches forward.
 #[test]
 fn dense_qsa_matches_forward() {
-    use tessera_engine::{VisualPrompt, VisualSpan};
     let plain_cfg = Config::dense_tiny();
     let mut mm_cfg = plain_cfg.clone();
     mm_cfg.multimodal = true;
@@ -296,20 +317,8 @@ fn dense_qsa_matches_forward() {
     let max_diag = max_abs_diff(plain_logits, &diag);
     assert!(max_diag < 1e-5, "diagonal mrope parity diff {max_diag}");
     // Visual span in slot 0 tests 3D M-RoPE and QSA.
-    let vis = VisualPrompt {
-        spans: vec![VisualSpan {
-            pos: 2,
-            len: 4,
-            embed_off: 0,
-            grid_h: 2,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-        embeddings: (0..4 * hidden)
-            .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
-            .collect(),
-        hidden,
-    };
+    let embeddings = (0..4 * hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.08);
+    let vis = image(2, [2, 2], embeddings.collect());
     let mut mrope = Vec::with_capacity(2 * ctx * 3);
     let mut embeds = vec![0.0f32; 2 * ctx * hidden];
     let mut mask = vec![1.0f32; 2 * ctx];
@@ -344,26 +353,14 @@ fn dense_qsa_matches_forward() {
 /// Rejects visual state under a text continuation.
 #[test]
 fn visual_cut_clears() {
-    use tessera_engine::{Recipe, VisualPrompt, VisualSpan};
+    use tessera_engine::Recipe;
     use tessera_models::inkling2::{self, Plain};
     let mut c = inkling2::Config::small();
     c.stack.max_context = 48;
     let g = inkling2::stepper::<Plain>(&c);
     let w = float_weights(&g, 53);
     let settings = host_settings();
-    let hidden = c.stack.hidden as usize;
-    let vis_prompt = || VisualPrompt {
-        spans: vec![VisualSpan {
-            pos: 4,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-        embeddings: vec![0.1; 2 * hidden],
-        hidden,
-    };
+    let vis_prompt = || image(4, [1, 2], vec![0.1; 2 * c.stack.hidden as usize]);
     // Out-of-range snapshot IDs are rejected without allocation.
     let mut probe = Engine::open(g.clone(), 48, &Recipe::default(), &settings).unwrap();
     probe.load(&w).unwrap();
@@ -385,18 +382,17 @@ fn visual_cut_clears() {
     b1.reuse();
     b1.budget(2);
     let vis_toks: Vec<u32> = (1..=10).collect();
-    let mut vr = req(&vis_toks, 3);
-    vr.visual = Some(vis_prompt());
-    let (tx0, rx0) = std::sync::mpsc::channel();
-    b1.submit(vr, Box::new(move |ev| tx0.send(ev).is_ok()));
-    while b1.step().unwrap() {}
-    assert!(!collect_ids(&rx0.try_iter().collect::<Vec<_>>()).is_empty());
-    let text_q = vec![1u32, 2, 3, 4, 20, 21];
-    let ev = answer(&mut b1, text_q.clone());
+    let vr = Request {
+        visual: Some(vis_prompt()),
+        ..req(&vis_toks, 3)
+    };
+    assert!(!collect_ids(&answer(&mut b1, vr)).is_empty());
+    let text_q = || req(&[1, 2, 3, 4, 20, 21], 3);
+    let ev = answer(&mut b1, text_q());
     assert!(kept_k(&ev).unwrap_or(0) <= 4);
     let exp = collect_ids(&answer(
         &mut Batch::new(&mut open(), Box::new(Fair)),
-        text_q.clone(),
+        text_q(),
     ));
     assert_eq!(collect_ids(&ev), exp);
     // Pause and resume isolate visual state from text keys.
@@ -415,7 +411,7 @@ fn visual_cut_clears() {
     while b2.step().unwrap() {}
     assert!(!collect_ids(&rxa.try_iter().collect::<Vec<_>>()).is_empty());
     assert!(!collect_ids(&rxb.try_iter().collect::<Vec<_>>()).is_empty());
-    let ev2 = answer(&mut b2, text_q);
+    let ev2 = answer(&mut b2, text_q());
     assert!(kept_k(&ev2).unwrap_or(0) <= 4);
     assert_eq!(collect_ids(&ev2), exp);
 }
@@ -566,7 +562,6 @@ fn qsa_fill_blocks() {
 
 #[test]
 fn image_chat_parity() {
-    use tessera_engine::{Request, VisualPrompt, VisualSpan};
     let mut c = Config::tiny();
     c.multimodal = true;
     c.stack.max_context = 48;
@@ -577,26 +572,9 @@ fn image_chat_parity() {
         e.set_ple(PleStore::open(ple_table().1).unwrap());
         e
     };
-    let width = c.stack.hidden as usize;
     let mut prompt = vec![1, 3, 2, 2, 2, 2, 7, 4, 5, 6];
-    let image = VisualPrompt {
-        embeddings: (0..4 * width).map(|i| i as f32 * 0.0001).collect(),
-        hidden: width,
-        spans: vec![VisualSpan {
-            pos: 2,
-            len: 4,
-            embed_off: 0,
-            grid_h: 2,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
-    let answer = |batch: &mut Batch<'_>, request: Request| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(request, Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        rx.try_iter().collect::<Vec<_>>()
-    };
+    let pixels = (0..4 * c.stack.hidden as usize).map(|i| i as f32 * 0.0001);
+    let pic = image(2, [2, 2], pixels.collect());
     let (mut warm, mut cold) = (open(), open());
     let (mut warm, mut cold) = (
         Batch::new(&mut warm, Box::new(Fair)),
@@ -607,7 +585,7 @@ fn image_chat_parity() {
     cold.budget(2);
     for turn in 0..3 {
         let request = || Request {
-            visual: Some(image.clone()),
+            visual: Some(pic.clone()),
             ..req(&prompt, 3)
         };
         let reused = answer(&mut warm, request());

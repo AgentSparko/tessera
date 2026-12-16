@@ -341,7 +341,6 @@ fn stateful_tree_verify() {
     let rp: Vec<u32> = depths.iter().map(|&d| base + d).collect();
     let meta = make_meta(base, &parents);
     let hp = vec![Pick::Host; tokens.len()];
-
     let mut eng = open_engine(&g, &w, ctx, &recipe, &settings);
     assert!(eng.stateful() && eng.has_tree_verify());
     eng.fill(&rows_at(&prompt, 0)).unwrap();
@@ -355,7 +354,6 @@ fn stateful_tree_verify() {
         false,
     );
     assert!(matches!(err, Err(Error::Rows)));
-
     let (VerifyOut::Logits(tl, vocab), _) =
         eng.step_tree_verify(&tr, &rp, &meta, &hp, false).unwrap()
     else {

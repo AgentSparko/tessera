@@ -1,7 +1,8 @@
 //! Dynamic paged KV pool sizing and live resizing.
 
 use crate::kept::Kept;
-use crate::{Engine, Error, launch_of};
+use crate::{Engine, Error};
+use std::ops::ControlFlow::{self, Break, Continue};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::Row;
 use tessera_graph::DimName::{Context, Segments};
@@ -10,21 +11,18 @@ use tessera_kv::Move;
 use tessera_lower::Wants;
 
 impl Engine {
-    pub(crate) fn min_pool_pages(&self) -> usize {
-        self.min_pool_pages
-    }
-
-    pub(crate) fn max_pool_pages(&self) -> usize {
-        self.max_pool_pages
+    /// The plan holding kept buffers, past any headless unembed.
+    pub(crate) fn kept_source(&self) -> &tessera_lower::Plan {
+        let plan = self.runner.plan();
+        self.kept_plan
+            .as_ref()
+            .filter(|_| plan.kept.is_empty())
+            .unwrap_or(plan)
     }
 
     /// True if every host-tiered kept tensor is replicated across ranks.
     pub(crate) fn host_pool_replicated(&self, page: usize) -> bool {
-        let plan = self
-            .kept_plan
-            .as_ref()
-            .filter(|_| self.runner.plan().kept.is_empty())
-            .unwrap_or_else(|| self.runner.plan());
+        let plan = self.kept_source();
         let paged = |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page;
         let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
         let mut any = false;
@@ -68,13 +66,7 @@ impl Engine {
         self.device = old.clone().with_kept_alloc(Some(new_pages * page));
         self.plans.clear();
         self.kept_plan = None;
-        let r = [Row {
-            slot: 0,
-            token: 0,
-            position: 0,
-        }];
-        let (mut sizes, _) = launch_of(&r, &[0], self.slots, self.context, self.row_bucket_ctx());
-        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
+        let (sizes, _) = self.sized(&crate::retune::FIRST, &[0]);
         let want = Wants::role(&self.graph, self.full, Role::Tokens);
         let dyn_d = &[Context, Segments];
         let res = self
@@ -96,17 +88,27 @@ impl Engine {
         Ok(new_pages)
     }
 
-    /// Resizes physical paged KV pool locally, preserving live KV pages.
-    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+    /// Pool sizes `[cur, page, new]`, else the pages to report.
+    fn pool_target(&self, target: usize) -> Result<ControlFlow<usize, [usize; 3]>, Error> {
         self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
         self.verified.is_none().then_some(()).ok_or(Error::Wire)?;
         let Some((cur, page)) = self.resizable_pool() else {
-            return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
+            return Ok(Break(self.lanes.as_ref().map_or(0, |l| l.pages())));
         };
-        let new = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
-        if new == cur {
-            return Ok(cur);
-        }
+        let new = target.clamp(self.min_pool_pages, self.max_pool_pages);
+        Ok(if new == cur {
+            Break(cur)
+        } else {
+            Continue([cur, page, new])
+        })
+    }
+
+    /// Resizes physical paged KV pool locally, preserving live KV pages.
+    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        let [cur, page, new] = match self.pool_target(target_pages)? {
+            Continue(at) => at,
+            Break(pages) => return Ok(pages),
+        };
         let got = self.replan_kv(new)?;
         if self.control.is_none() {
             self.log_kv_resize(cur, got, page);
@@ -138,24 +140,18 @@ impl Engine {
 
     /// Broadcasts and commits a paged KV resize across ranks.
     pub(crate) fn sync_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        self.verified.is_none().then_some(()).ok_or(Error::Wire)?;
-        let Some((cur, page)) = self.resizable_pool() else {
-            return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
+        let [cur, page, new] = match self.pool_target(target_pages)? {
+            Continue(at) => at,
+            Break(pages) => return Ok(pages),
         };
-        let new = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
-        if new == cur {
-            return Ok(cur);
-        }
         if self
             .control
             .as_ref()
             .is_some_and(|c| c.rank() == 0 && c.ranks() > 1)
         {
-            let mut msg = [0u8; 8];
-            msg[..4].copy_from_slice(&crate::ranks::RESIZE_KV.to_le_bytes());
-            msg[4..].copy_from_slice(&(new as u32).to_le_bytes());
-            self.round(&msg)?;
+            let mut msg = Writer(Vec::with_capacity(8));
+            msg.u32(crate::ranks::RESIZE_KV).u32(new as u32);
+            self.round(&msg.0)?;
             return self.agree_kv_pool(cur, page, new);
         }
         self.resize_kv_pool(new)
@@ -276,13 +272,7 @@ impl Engine {
         }
         let msg = encode_kv_moves(kind, pairs);
         self.round(&msg)?;
-        let parts = self
-            .control
-            .as_mut()
-            .expect("ranked")
-            .exchange(&[1])
-            .map_err(tessera_run::Error::from)?;
-        if parts.iter().all(|p| p.first().copied() == Some(1)) {
+        if self.all_ok(true)? {
             Ok(true)
         } else {
             Err(Error::Kept(tessera_kv::Error::TierFull))
@@ -295,45 +285,23 @@ impl Engine {
         let res = self
             .ensure_kept_plan()
             .and_then(|()| self.runner.move_kv_pages(kind, &pairs).map_err(Error::from));
-        let ok = u8::from(matches!(res, Ok(true)));
-        let parts = self
-            .control
-            .as_mut()
-            .ok_or(Error::Wire)?
-            .exchange(&[ok])
-            .map_err(tessera_run::Error::from)?;
-        let local_ok = res?;
-        if !local_ok || parts.iter().any(|p| p.first().copied() != Some(1)) {
+        self.control.as_ref().ok_or(Error::Wire)?;
+        let all = self.all_ok(matches!(res, Ok(true)))?;
+        if !res? || !all {
             return Err(Error::Kept(tessera_kv::Error::TierFull));
         }
         Ok(())
     }
 }
 
-fn move_tag(kind: Move) -> u32 {
-    match kind {
-        Move::Promote => 0,
-        Move::Demote => 1,
-        Move::Depart => 2,
-        Move::Settle => 3,
-    }
-}
-
-fn tag_move(tag: u32) -> Option<Move> {
-    match tag {
-        0 => Some(Move::Promote),
-        1 => Some(Move::Demote),
-        2 => Some(Move::Depart),
-        3 => Some(Move::Settle),
-        _ => None,
-    }
-}
+/// Wire order of `KV_MOVES` kinds.
+const MOVES: [Move; 4] = [Move::Promote, Move::Demote, Move::Depart, Move::Settle];
 
 /// Encodes a `KV_MOVES` control message.
-pub(crate) fn encode_kv_moves(kind: Move, pairs: &[(u32, u32)]) -> Vec<u8> {
+pub fn encode_kv_moves(kind: Move, pairs: &[(u32, u32)]) -> Vec<u8> {
     let mut w = Writer(Vec::with_capacity(12 + pairs.len() * 8));
     w.u32(crate::ranks::KV_MOVES)
-        .u32(move_tag(kind))
+        .u32(MOVES.iter().position(|&m| m == kind).expect("a move kind") as u32)
         .u32(pairs.len() as u32);
     for &(vram, host) in pairs {
         w.u32(vram).u32(host);
@@ -342,22 +310,13 @@ pub(crate) fn encode_kv_moves(kind: Move, pairs: &[(u32, u32)]) -> Vec<u8> {
 }
 
 /// Decodes a `KV_MOVES` payload past its tag.
-pub(crate) fn decode_kv_moves(bytes: &[u8]) -> Option<(Move, Vec<(u32, u32)>)> {
+pub fn decode_kv_moves(bytes: &[u8]) -> Option<(Move, Vec<(u32, u32)>)> {
     let mut r = Reader(bytes);
-    let kind = tag_move(r.u32()?)?;
+    let kind = *MOVES.get(r.u32()? as usize)?;
     let count = r.u32()? as usize;
-    let raw = r.take(count.checked_mul(8)?)?;
-    if !r.is_empty() || (kind == Move::Settle) != (count == 0) {
-        return None;
+    let mut pairs = Vec::new();
+    for _ in 0..count {
+        pairs.push((r.u32()?, r.u32()?));
     }
-    let (chunks, _) = raw.as_chunks::<8>();
-    let pairs = chunks
-        .iter()
-        .map(|c| {
-            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            let h = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-            (v, h)
-        })
-        .collect();
-    Some((kind, pairs))
+    (r.is_empty() && (kind == Move::Settle) == (count == 0)).then_some((kind, pairs))
 }

@@ -1,7 +1,7 @@
 //! An engine as one rank of several.
 
 use crate::kept::Kept;
-use crate::{Asks, Engine, Error, Head, Place, Row, VisualPrompt, VisualSpan};
+use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt, VisualSpan};
 use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
 use tessera_engine_hooks as hooks;
 use tessera_graph::{Bf16, Graph};
@@ -184,6 +184,12 @@ impl Engine {
         Ok(control.exchange(mine).map_err(tessera_run::Error::from)?)
     }
 
+    /// Whether every rank reports ok.
+    pub(crate) fn all_ok(&mut self, ok: bool) -> Result<bool, Error> {
+        let parts = self.exchange(&[u8::from(ok)])?;
+        Ok(parts.iter().all(|p| p.first().copied() == Some(1)))
+    }
+
     /// Sets the minimum row count for split-batch overlap.
     pub fn set_split_rows(&mut self, rows: usize) {
         if let Some((_, min)) = &mut self.split {
@@ -203,15 +209,10 @@ impl Engine {
 
     /// Sets or clears visual embeddings for `slot` across ranks.
     pub fn set_slot_visual(&mut self, slot: u32, mut visual: Option<VisualPrompt>) {
-        let had = self
-            .slot_visual
-            .get(slot as usize)
-            .is_some_and(Option::is_some);
-        if visual.is_none() && !had {
+        if visual.is_none() && !self.has_slot_visual(slot) {
             return;
         }
-        let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
-        if lead {
+        if self.is_lead() {
             if let Some(vis) = &mut visual {
                 for x in &mut vis.embeddings {
                     *x = f32::from(Bf16::from(*x));
@@ -220,51 +221,7 @@ impl Engine {
             let msg = encode_visual(slot, visual.as_ref());
             let _ = self.round(&msg);
         }
-        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
-            *cell = visual;
-        }
-    }
-
-    /// Sets or clears visual embeddings for `slot` locally without broadcast.
-    pub(crate) fn set_slot_visual_local(&mut self, slot: u32, visual: Option<VisualPrompt>) {
-        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
-            *cell = visual;
-        }
-    }
-
-    /// Removes and returns visual embeddings for `slot` locally without broadcast.
-    pub(crate) fn take_slot_visual_local(&mut self, slot: u32) -> Option<VisualPrompt> {
-        self.slot_visual
-            .get_mut(slot as usize)
-            .and_then(Option::take)
-    }
-
-    /// Clears visual embeddings for `slot` locally without broadcast.
-    pub(crate) fn clear_slot_visual_local(&mut self, slot: u32) {
-        self.set_slot_visual_local(slot, None);
-    }
-
-    /// Whether `slot` currently holds a visual prompt.
-    pub(crate) fn has_slot_visual(&self, slot: u32) -> bool {
-        self.slot_visual
-            .get(slot as usize)
-            .is_some_and(Option::is_some)
-    }
-
-    /// Prefix length before `slot`'s first visual span, bounded by `len`.
-    pub(crate) fn slot_visual_cut(&self, slot: u32, len: usize) -> usize {
-        match self.slot_visual.get(slot as usize).and_then(Option::as_ref) {
-            None => len,
-            Some(v) => v.first_span_pos().min(len),
-        }
-    }
-
-    fn apply_visual(&mut self, bytes: &[u8]) {
-        if let Some((slot, vis)) = decode_visual(bytes)
-            && let Some(cell) = self.slot_visual.get_mut(slot as usize)
-        {
-            *cell = vis;
-        }
+        self.set_slot_visual_local(slot, visual);
     }
 
     /// Rank 0's launch bytes of one round. None without ranks.
@@ -300,7 +257,11 @@ impl Engine {
             match u32::from_le_bytes(*tag) {
                 LAUNCH if !rest.is_empty() => return Ok(Heard::Launch(rest.to_vec())),
                 TUNE => return Ok(Heard::Tune(rest.to_vec())),
-                SET_VISUAL => self.apply_visual(rest),
+                SET_VISUAL => {
+                    if let Some((slot, vis)) = decode_visual(rest) {
+                        self.set_slot_visual_local(slot, vis);
+                    }
+                }
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 KV_MOVES => self.apply_kv_moves(rest)?,
@@ -709,10 +670,9 @@ impl Engine {
             opened = open(&mut self.runner, by);
         }
         // Wait for follower ranks to finish pinning and verify agreement.
-        let ok = u8::from(opened.as_ref().is_ok_and(|p| *p != HostPool::None));
-        let ready = control.exchange(&[ok]).map_err(tessera_run::Error::from)?;
+        let ready = self.all_ok(opened.as_ref().is_ok_and(|p| *p != HostPool::None))?;
         opened?;
-        Ok(ready.iter().all(|p| p.first().copied() == Some(1)))
+        Ok(ready)
     }
 
     /// Host pages of any pool `cfg` shares across ranks.
@@ -728,11 +688,7 @@ impl Engine {
             return None;
         };
         let (split, page) = (lanes.split(), lanes.page);
-        let plan = self
-            .kept_plan
-            .as_ref()
-            .filter(|_| self.runner.plan().kept.is_empty())
-            .unwrap_or_else(|| self.runner.plan());
+        let plan = self.kept_source();
         let page_bytes: usize = plan
             .kept
             .iter()
@@ -740,10 +696,7 @@ impl Engine {
             .filter(|(_, i)| (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page)
             .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
             .sum();
-        let max_host = match page_bytes {
-            0 => 0,
-            _ => (bytes / page_bytes as u64) as usize,
-        };
+        let max_host = bytes.checked_div(page_bytes as u64).unwrap_or(0) as usize;
         let host_pages = lanes.tier_limit().min(max_host);
         let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
         grows.then_some(host_pages)
@@ -796,7 +749,7 @@ impl Engine {
         if matches!(msg, DiskMsg::Save(_) | DiskMsg::Load(_)) {
             self.ensure_kept_plan()?;
         }
-        if lead && self.control.as_ref().is_some_and(|c| c.rank() == 0) {
+        if lead && self.is_lead() {
             let _ = self.told(&msg.encode())?;
         }
         let (disk, run) = (self.disk.as_mut().expect("disk"), &mut self.runner);
@@ -808,14 +761,10 @@ impl Engine {
             };
             ok.then_some(()).ok_or(Error::RowPlace)
         })?;
-        let Some(c) = self.control.as_mut().filter(|_| sync) else {
-            return Ok(if sync { mine as usize } else { 0 });
-        };
-        let parts = c
-            .exchange(&mine.to_le_bytes())
-            .map_err(tessera_run::Error::from)?;
-        let f = |p: Vec<u8>| p.try_into().ok().map(u32::from_le_bytes);
-        Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
+        if !sync {
+            return Ok(0);
+        }
+        self.sync_min(mine as usize)
     }
 
     /// Restores extra prefix pages from the KV store past `skip`.
@@ -849,38 +798,15 @@ impl Engine {
         Ok((vram + loaded) * page)
     }
 
-    /// Spills full pages of `slot` to the KV store.
-    pub(crate) fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool) {
-        if history.is_empty() {
-            return;
-        }
-        let (Some(d), Some(kept)) = (&self.disk, kept) else {
-            return;
-        };
-        if let Some(pages) = kept.pages(slot) {
-            let pairs = d.spill_pairs(pages, history);
-            let _ = self.disk_exec(DiskMsg::Save(pairs), lead);
-        }
-    }
-
     /// Exchanges the minimum of `value` across all ranks.
     pub(crate) fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
         let mine = value as u32;
-        let Some(c) = self.control.as_mut() else {
+        if self.control.is_none() {
             return Ok(value);
-        };
-        let parts = c
-            .exchange(&mine.to_le_bytes())
-            .map_err(tessera_run::Error::from)?;
+        }
+        let parts = self.exchange(&mine.to_le_bytes())?;
         let f = |p: Vec<u8>| p.try_into().ok().map(u32::from_le_bytes);
         Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
-    }
-
-    /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
-    pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
-        self.disk
-            .as_ref()
-            .map(|d| d.prefix_local(tokens, skip, false))
     }
 
     /// Loads `count` KV pages past `vram` into `pages`.
@@ -895,10 +821,7 @@ impl Engine {
             return Ok(0);
         }
         self.ensure_kept_plan()?;
-        let Some(disk) = self.disk.as_mut() else {
-            return Ok(0);
-        };
-        let run = &mut self.runner;
+        let (disk, run) = (self.disk.as_mut().expect("disk"), &mut self.runner);
         disk.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
             run.upload_kept_pages(p, g, b)?
                 .then_some(())

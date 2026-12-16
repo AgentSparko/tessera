@@ -124,11 +124,10 @@ impl Engine {
         {
             return Err(Error::Rows);
         }
-        let tap_width = if taps {
-            self.taps.ok_or(Error::Taps)?
-        } else {
-            0
-        };
+        let tap_width = taps
+            .then(|| self.taps.ok_or(Error::Taps))
+            .transpose()?
+            .unwrap_or(0);
         let all_top = picks.iter().all(|p| *p == Pick::Top);
         let all_host = picks.iter().all(|p| *p == Pick::Host);
         let any_top = picks.contains(&Pick::Top);
@@ -325,24 +324,20 @@ impl Engine {
         }
         let (align, cap) = self.row_bucket_ctx();
         let filled = ranks::row_bucket_capped(slots.len(), align, cap).max(slots.len());
-        let mut s_pad = Vec::with_capacity(filled);
-        s_pad.extend_from_slice(slots);
-        s_pad.resize(filled, u32::MAX);
-        let mut src_pad = Vec::with_capacity(filled);
-        src_pad.extend_from_slice(src_pos);
-        src_pad.resize(filled, 0);
-        let mut dst_pad = Vec::with_capacity(filled);
-        dst_pad.extend_from_slice(dst_pos);
-        dst_pad.resize(filled, 0);
+        let pad = |src: &[u32], fill| {
+            let mut out = Vec::with_capacity(filled);
+            out.extend_from_slice(src);
+            out.resize(filled, fill);
+            Tensor::u32(vec![filled], out)
+        };
         let mut feeds = Vec::with_capacity(3);
         for port in &self.graph.entries[entry].inputs {
-            let feed = match port.role {
-                Role::Slots => Tensor::u32(vec![filled], s_pad.clone()),
-                Role::CompactSrc => Tensor::u32(vec![filled], src_pad.clone()),
-                Role::CompactDst => Tensor::u32(vec![filled], dst_pad.clone()),
+            feeds.push(match port.role {
+                Role::Slots => pad(slots, u32::MAX),
+                Role::CompactSrc => pad(src_pos, 0),
+                Role::CompactDst => pad(dst_pos, 0),
                 role => return Err(Error::Port { entry, role }),
-            };
-            feeds.push(feed);
+            });
         }
         let sizes = [
             (Seqs, self.slots as u64),

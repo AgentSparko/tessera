@@ -1,6 +1,6 @@
 //! In-place recipe switching without weight reloads.
 
-use crate::{Engine, Error, Row, launch_of};
+use crate::{Engine, Error, Row};
 use std::collections::{BTreeMap, HashMap};
 use tessera_lower::{Cache, Device, KeptInfo, Knobs, Plan, Recipe, Share, Slot};
 
@@ -149,11 +149,7 @@ impl KeptLayout {
             let mut slots = Vec::with_capacity(items.len());
             for i in 0..items.len() {
                 let (index, offset, form) = items[i];
-                let end = if i + 1 < items.len() {
-                    items[i + 1].1
-                } else {
-                    total
-                };
+                let end = items.get(i + 1).map_or(total, |next| next.1);
                 slots.push(KeptSlot {
                     index,
                     offset,
@@ -190,23 +186,14 @@ fn has_resident(plan: &Plan) -> bool {
     plan.steps.iter().any(|s| s.kernel.resident().is_some())
 }
 
-fn kernel_knob_entries(knobs: &Knobs, keep: impl Fn(&str) -> bool) -> Vec<(String, u64)> {
-    Vec::<(String, u64)>::from(knobs.clone())
-        .into_iter()
-        .filter(|(spot, _)| spot.split_once(':').is_some_and(|(k, _)| keep(k)))
-        .collect()
-}
-
-fn sum_knob_entries(knobs: &Knobs) -> Vec<(String, u64)> {
-    kernel_knob_entries(knobs, |k| matches!(k, "arx_sum" | "grid_sum" | "p2p_sum"))
-}
-
-fn shard_knob_entries(knobs: &Knobs) -> Vec<(String, u64)> {
-    kernel_knob_entries(knobs, |k| k == "shard")
-}
-
-fn batch_knob_entries(knobs: &Knobs) -> Vec<(String, u64)> {
-    kernel_knob_entries(knobs, |k| k == "batch")
+/// Whether `a` and `b` differ on the kernels `keep` names.
+fn knobs_differ(a: &Knobs, b: &Knobs, keep: fn(&str) -> bool) -> bool {
+    let of = |knobs: &Knobs| -> Vec<(String, u64)> {
+        let all = Vec::<(String, u64)>::from(knobs.clone()).into_iter();
+        all.filter(|(spot, _)| spot.split_once(':').is_some_and(|(k, _)| keep(k)))
+            .collect()
+    };
+    of(a) != of(b)
 }
 
 type Planned = (Device, Cache, Plan, usize, usize);
@@ -219,26 +206,20 @@ impl Engine {
         active: &Plan,
         (old_own, old_split): (usize, usize),
     ) -> Result<Option<Planned>, Error> {
-        let (mut sizes, _) = launch_of(
-            &FIRST,
-            &[0],
-            self.slots,
-            self.context,
-            self.row_bucket_ctx(),
-        );
-        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
+        let (sizes, _) = self.sized(&FIRST, &[0]);
         let next_device = self.device.clone().with(settled);
         let (new_own, new_split) = next_device.knobs.rank_thresholds();
         let owned_attn = self.used_attn || !self.runner.base().extra_weights.is_empty();
+        let (old, new) = (&self.device.knobs, &next_device.knobs);
         let owned_bucket_changed = owned_attn
             && ((new_own, new_split) != (old_own, old_split)
-                || batch_knob_entries(&self.device.knobs)
-                    != batch_knob_entries(&next_device.knobs));
+                || knobs_differ(old, new, |k| k == "batch"));
         let sums_changed = ranked
             && (self.sums != settled.sums
-                || sum_knob_entries(&self.device.knobs) != sum_knob_entries(&next_device.knobs)
-                || shard_knob_entries(&self.device.knobs)
-                    != shard_knob_entries(&next_device.knobs)
+                || knobs_differ(old, new, |k| {
+                    matches!(k, "arx_sum" | "grid_sum" | "p2p_sum")
+                })
+                || knobs_differ(old, new, |k| k == "shard")
                 || (old_own == 0) != (new_own == 0)
                 || (old_split == 0) != (new_split == 0)
                 || owned_bucket_changed);
@@ -317,11 +298,9 @@ impl Engine {
                 Ok(None) => Err("reload".into()),
                 Err(e) => Err(e.to_string()),
             };
-            if self.agree(verdict)?.is_ok() {
-                tried.ok().flatten()
-            } else {
-                None
-            }
+            self.agree(verdict)?
+                .ok()
+                .and_then(|()| tried.ok().flatten())
         } else {
             tried?
         };

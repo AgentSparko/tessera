@@ -1,10 +1,7 @@
 //! Tests for prefix mark saving and restoration.
 
 use crate::testing::{batch_events, collect_ids, float_weights, host_settings, kept_k, req};
-use crate::{
-    Batch, BoundedKvConfig, BoundedKvMode, Engine, Event, Fair, Graph, Recipe, VisualPrompt,
-    VisualSpan,
-};
+use crate::{Batch, BoundedKvConfig, BoundedKvMode, Engine, Event, Fair, Graph, Recipe};
 
 fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     batch_events(batch, &tokens, 3)
@@ -79,18 +76,7 @@ fn marks_save_last() {
 fn marks_skip_images() {
     let open = small_inkling(1, 32, 59, "marks:grain=4");
     let hidden = tessera_models::inkling2::Config::small().stack.hidden as usize;
-    let image = || VisualPrompt {
-        spans: vec![VisualSpan {
-            pos: 4,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-        embeddings: vec![0.1; 2 * hidden],
-        hidden,
-    };
+    let image = || crate::schedule_test::image(4, [1, 2], vec![0.1; 2 * hidden]);
     let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
     let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
     let mut engine = open();
@@ -232,13 +218,7 @@ fn band_case(open: &impl Fn(Option<BoundedKvConfig>) -> Engine, marks: bool, hit
         ..BoundedKvConfig::default()
     };
     let ask = |salt: u32| -> Vec<u32> {
-        let at = |i: u32| {
-            if i < 100 {
-                i * 7 + 3
-            } else {
-                i * salt + salt * 5
-            }
-        };
+        let at = |i: u32| if i < 100 { i * 7 + 3 } else { (i + 5) * salt };
         (0..320).map(|i| at(i) % 14 + 1).collect()
     };
     let mut engine = open(Some(cfg));
@@ -257,12 +237,7 @@ fn band_case(open: &impl Fn(Option<BoundedKvConfig>) -> Engine, marks: bool, hit
     if let Some(hit) = hit {
         assert_eq!(kept_k(&events), hit.then_some(cfg.fixed()));
     }
-    let mut cold = open(Some(cfg));
-    let mut batch = Batch::new(&mut cold, Box::new(Fair));
-    assert_eq!(
-        collect_ids(&events),
-        collect_ids(&answer(&mut batch, ask(7)))
-    );
+    assert_eq!(collect_ids(&events), fresh(&|| open(Some(cfg)), ask(7)));
 }
 
 /// Sliding-window hybrids reuse the band by mark, else cold.

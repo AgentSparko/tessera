@@ -91,20 +91,8 @@ fn ranks_sync_visual() {
     let follower = std::thread::spawn(move || open_vis(g1, Some([s1, c1]), None).follow().unwrap());
     let mut lead = open_vis(g.clone(), Some([s0, c0]), None);
     let mut alone = open_vis(g, None, None);
-    let vis = VisualPrompt {
-        embeddings: (0..2 * hidden)
-            .map(|i| if i % 2 == 0 { 2.5 } else { -1.5 })
-            .collect(),
-        hidden,
-        spans: vec![VisualSpan {
-            pos: 1,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
+    let pixels = (0..2 * hidden).map(|i| if i % 2 == 0 { 2.5 } else { -1.5 });
+    let vis = crate::schedule_test::image(1, [1, 2], pixels.collect());
     let rows = vec![row(0, 2, 0), row(0, 9, 1), row(0, 9, 2), row(0, 4, 3)];
     lead.set_slot_visual(0, Some(vis.clone()));
     alone.set_slot_visual(0, Some(vis));
@@ -218,12 +206,8 @@ fn split_batch_overlaps_glm53() {
         (DimName::Picks, 1),
     ];
     let plan = lower(&split, 0, &sizes, &device).unwrap();
-    let comm_steps: Vec<usize> = plan
-        .steps
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.lane == 1)
-        .map(|(i, _)| i)
+    let comm_steps: Vec<usize> = (0..plan.steps.len())
+        .filter(|&i| plan.steps[i].lane == 1)
         .collect();
     assert!(
         comm_steps.len() >= 4,
@@ -233,24 +217,16 @@ fn split_batch_overlaps_glm53() {
     // Count lane-1 comms overlapped with independent lane-0 compute.
     let mut overlapped = 0usize;
     for &ci in &comm_steps {
-        let out = plan.steps[ci].write;
-        let reader = plan.steps[ci + 1..]
-            .iter()
-            .position(|s| {
-                s.reads
-                    .iter()
-                    .any(|r| r.buffer == out.buffer && r.offset == out.offset)
-            })
-            .map(|d| ci + 1 + d);
-        let hidden = reader
-            .map(|ri| {
-                plan.steps[ci + 1..ri]
-                    .iter()
-                    .filter(|s| s.lane == 0)
-                    .count()
-            })
-            .unwrap_or(0);
-        if hidden >= 4 {
+        let (out, rest) = (plan.steps[ci].write, &plan.steps[ci + 1..]);
+        let reads = |s: &tessera_lower::Step| {
+            s.reads
+                .iter()
+                .any(|r| r.buffer == out.buffer && r.offset == out.offset)
+        };
+        let Some(d) = rest.iter().position(reads) else {
+            continue;
+        };
+        if rest[..d].iter().filter(|s| s.lane == 0).count() >= 4 {
             overlapped += 1;
         }
     }

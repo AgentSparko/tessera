@@ -215,7 +215,7 @@ fn commit_queue_mapped_tables() {
 }
 
 #[test]
-fn budget_refuses_plan() {
+fn open_refuses_plans() {
     let g = || crate::testing::toy_decoder(1, 16, 0).0;
     let open = |memory| {
         let settings = Settings {
@@ -230,13 +230,9 @@ fn budget_refuses_plan() {
         Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
     ));
     assert!(open(crate::Memory::Off).is_ok());
-}
-
-#[test]
-fn unfilled_port_refuses() {
-    let mut g = crate::testing::toy_decoder(1, 16, 0).0;
-    g.entries[0].inputs[2].role = Role::Keys;
-    let refused = Engine::open(g, 16, &Recipe::default(), &tessera_run::testing::host());
+    let mut keyed = g();
+    keyed.entries[0].inputs[2].role = Role::Keys;
+    let refused = Engine::open(keyed, 16, &Recipe::default(), &tessera_run::testing::host());
     assert!(matches!(
         refused,
         Err(crate::Error::Port {
@@ -278,19 +274,14 @@ fn warm_suffix_verify() {
 fn warm_deep_contexts() {
     let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
     let e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
-    // Large prefill chunks expand to deep contexts.
-    assert_eq!(
-        e.warm_contexts(8192, true, 8192),
-        vec![8192, 16384, 32768, 65536]
-    );
-    assert_eq!(
-        e.warm_contexts(1024, true, 1024),
-        vec![1024, 8192, 32768, 65536]
-    );
-    // Small prefill tail buckets keep their shallow context only.
-    assert_eq!(e.warm_contexts(512, true, 512), vec![512]);
-    // Decode buckets expand from shallow context up through 65536.
-    assert_eq!(e.warm_contexts(1, false, 1), vec![1, 8192, 32768, 65536]);
-    // Already-deep contexts do not re-expand.
-    assert_eq!(e.warm_contexts(1, false, 8192), vec![8192]);
+    // Prefills and decodes expand. Small tails and deep contexts stay.
+    for (rows, prefill, ctx, want) in [
+        (8192, true, 8192, vec![8192, 16384, 32768, 65536]),
+        (1024, true, 1024, vec![1024, 8192, 32768, 65536]),
+        (512, true, 512, vec![512]),
+        (1, false, 1, vec![1, 8192, 32768, 65536]),
+        (1, false, 8192, vec![8192]),
+    ] {
+        assert_eq!(e.warm_contexts(rows, prefill, ctx), want);
+    }
 }

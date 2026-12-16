@@ -216,7 +216,7 @@ impl Policy for Fair {
 }
 
 /// Prefix length before the first visual span.
-fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
+pub(crate) fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
     match visual {
         None => len,
         Some(v) => v.first_span_pos().min(len),
@@ -399,7 +399,10 @@ impl<'a> Batch<'a> {
             lanes.reset();
         }
         let cuts = CoalesceCuts::new(engine.slots, engine.knob_reader());
-        let policy = Box::new(Hold::new(engine.ordered(policy), engine.decode_steps()));
+        let policy = Box::new(Hold::new(
+            engine.ordered(policy),
+            engine.batch_by(|k| k.decode_steps()),
+        ));
         let mut batch = Self {
             engine,
             policy,

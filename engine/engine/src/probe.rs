@@ -1,6 +1,6 @@
 //! Lowers an engine's graph under another recipe, without its runner.
 
-use crate::ranks::{Variant, Variants, pick_graph};
+use crate::ranks::{Variant, Variants, bucket_ranks, graph_row_cap, pick_graph};
 use crate::{Engine, Error, Row, launch_of};
 use serde::Deserialize;
 use tessera_engine_hooks::{context_bucket, resolve_engine};
@@ -89,15 +89,13 @@ impl Lowering<'_> {
         };
         let (sample, picks) = sample(rows, prefill, self.slots, self.context);
         let (base, ..) = self.graphs;
-        let bctx = (
-            crate::ranks::bucket_ranks(self.device),
-            crate::ranks::graph_row_cap(
-                base,
-                self.slots,
-                self.context,
-                crate::schedule::ring_chunk(base),
-            ),
+        let cap = graph_row_cap(
+            base,
+            self.slots,
+            self.context,
+            crate::schedule::ring_chunk(base),
         );
+        let bctx = (bucket_ranks(self.device), cap);
         let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);
         crate::bounded::add_frame_dim(base, &mut sizes);
         let wants = match self.taps {
@@ -109,10 +107,7 @@ impl Lowering<'_> {
         let graph = pick_graph(self.graphs, device, true, filled, &mut sizes);
         let mut report = plans.explain(graph, self.full, wants, &sizes, upto, device)?;
         let plan = plans.wanting(graph, self.full, wants, &sizes, upto, device)?;
-        report.label = match prefill {
-            true => format!("prefill rows={filled}"),
-            false => format!("rows={filled}"),
-        };
+        report.label = format!("{}rows={filled}", if prefill { "prefill " } else { "" });
         let (_, owned, split, split_owned) = self.graphs;
         let is = |v: &Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(g, graph));
         let picked = match (is(owned), is(split), is(split_owned)) {
@@ -242,10 +237,7 @@ impl Probe {
         let mut plans = Cache::default();
         let mut report = plans.explain(&self.graph, 0, wants, &sizes, upto, &device)?;
         let plan = plans.wanting(&self.graph, 0, wants, &sizes, upto, &device)?;
-        report.label = match prefill {
-            true => format!("prefill rows={filled}"),
-            false => format!("rows={filled}"),
-        };
+        report.label = format!("{}rows={filled}", if prefill { "prefill " } else { "" });
         Ok(Lowered {
             report,
             plan: plan.0.clone(),

@@ -50,21 +50,10 @@ fn reference(g: &Graph, weights: &[Tensor], prompt: &[u32], n: usize) -> Vec<u32
 
 /// A toy engine with `slots` lanes, its graph and weights.
 fn open(seed: u64, slots: u64, settings: &Settings) -> (Graph, Vec<Tensor>, Engine) {
-    open_on(seed, slots, Steps::Plain, Recipe::default(), settings)
+    open_sized(seed, [slots, 16], Steps::Plain, Recipe::default(), settings)
 }
 
 /// The graph stays plain. The engine's takes `steps`.
-fn open_on(
-    seed: u64,
-    slots: u64,
-    steps: Steps,
-    recipe: Recipe,
-    settings: &Settings,
-) -> (Graph, Vec<Tensor>, Engine) {
-    open_sized(seed, [slots, 16], steps, recipe, settings)
-}
-
-/// As `open_on`, with `[slots, context]`.
 fn open_sized(
     seed: u64,
     [slots, context]: [u64; 2],
@@ -81,38 +70,34 @@ fn open_sized(
     (g, weights, engine)
 }
 
+/// One answer, then a stopped and an overlong one.
 #[test]
 fn engine_matches_interpreter() {
     for settings in runs() {
-        answers_match(&settings);
+        let (g, weights, mut engine) = open(11, 1, &settings);
+        let prompt = [3u32, 9, 4];
+        let want = reference(&g, &weights, &prompt, 6);
+        let request = |max_tokens, stop| Request {
+            stop,
+            ..req(&prompt, max_tokens)
+        };
+        let got = events(&mut engine, request(6, Vec::new()));
+        assert_eq!(
+            (ids(&got), got.last()),
+            (want.clone(), Some(&Event::Done(Reason::Length)))
+        );
+        // A stop id ends the answer, left out.
+        let got = events(&mut engine, request(6, vec![want[2]]));
+        assert_eq!(
+            (ids(&got).len(), got.last()),
+            (2, Some(&Event::Done(Reason::Stop)))
+        );
+        // The context fills before a long answer ends.
+        assert_eq!(
+            events(&mut engine, request(100, Vec::new())).last(),
+            Some(&Event::Done(Reason::Context))
+        );
     }
-}
-
-/// One answer, then a stopped and an overlong one.
-fn answers_match(settings: &Settings) {
-    let (g, weights, mut engine) = open(11, 1, settings);
-    let prompt = [3u32, 9, 4];
-    let want = reference(&g, &weights, &prompt, 6);
-    let request = |max_tokens, stop| Request {
-        stop,
-        ..req(&prompt, max_tokens)
-    };
-    let got = events(&mut engine, request(6, Vec::new()));
-    assert_eq!(
-        (ids(&got), got.last()),
-        (want.clone(), Some(&Event::Done(Reason::Length)))
-    );
-    // A stop id ends the answer, left out.
-    let got = events(&mut engine, request(6, vec![want[2]]));
-    assert_eq!(
-        (ids(&got).len(), got.last()),
-        (2, Some(&Event::Done(Reason::Stop)))
-    );
-    // The context fills before a long answer ends.
-    assert_eq!(
-        events(&mut engine, request(100, Vec::new())).last(),
-        Some(&Event::Done(Reason::Context))
-    );
 }
 
 /// Parking mid-request preserves and flushes profile samples across eviction.
@@ -216,7 +201,8 @@ fn rows_mix_slots() {
         .flat_map(|s| recipes.iter().map(move |r| (s, r)));
     let mut seen = std::collections::BTreeSet::new();
     for ((at, settings), recipe) in pairs {
-        let (g, weights, mut engine) = open_on(13, 4, Steps::Plain, recipe.clone(), settings);
+        let (g, weights, mut engine) =
+            open_sized(13, [4, 16], Steps::Plain, recipe.clone(), settings);
         // Favors that leave the plan unchanged add nothing.
         if !seen.insert((at, recipe.kept.name(), engine.kernels())) {
             continue;
@@ -272,18 +258,12 @@ fn batched(seed: u64, slots: u64, budget: usize, cancel_after: Option<usize>, s:
     while batch.step().unwrap() {}
     for (i, receiver) in taken.into_iter().enumerate() {
         let got: Vec<Event> = receiver.try_iter().collect();
-        match cancel_after {
-            None => assert_eq!(
-                (ids(&got), got.last()),
-                (wants[i].clone(), Some(&Event::Done(Reason::Length))),
-                "answer {i}"
-            ),
-            Some(n) => assert_eq!(
-                (ids(&got), got.last()),
-                (wants[i][..n].to_vec(), Some(&Event::Done(Reason::Stop))),
-                "answer {i}"
-            ),
-        }
+        let (want, end) = match cancel_after {
+            None => (wants[i].clone(), Reason::Length),
+            Some(n) => (wants[i][..n].to_vec(), Reason::Stop),
+        };
+        let done = Some(&Event::Done(end));
+        assert_eq!((ids(&got), got.last()), (want, done), "answer {i}");
     }
 }
 
@@ -463,7 +443,8 @@ fn heads_agree() {
     assert_eq!(trimmed.entries[0].inputs[3].ty.shape.0[0], Picks.into());
     let set = [2u32, 11, 17, 30];
     for s in runs() {
-        let (g, weights, mut engine) = open_on(29, 1, Steps::Masked, Recipe::default(), &s);
+        let (g, weights, mut engine) =
+            open_sized(29, [1, 16], Steps::Masked, Recipe::default(), &s);
         let rows = [row(0, 3, 0), row(0, 9, 1)];
         let got = run_kept(&g, &weights, &mut Store::default(), 0, &feeds(&rows)).unwrap();
         let logits = got[1].floats().unwrap();
@@ -556,7 +537,8 @@ fn pinned_decoder_matches() {
             ..Recipe::default()
         };
         for settings in runs() {
-            let (g, weights, mut engine) = open_on(41, 1, Steps::Scored, recipe.clone(), &settings);
+            let (g, weights, mut engine) =
+                open_sized(41, [1, 16], Steps::Scored, recipe.clone(), &settings);
             let prefill: Vec<Row> = prompt
                 .iter()
                 .enumerate()
@@ -752,10 +734,6 @@ fn codecs_registered() {
     for codec in tessera_engine::codec::CODECS.iter() {
         assert_eq!(codec.keys[0], codec.kind());
     }
-}
-
-#[test]
-fn audio_codecs_registered() {
     for kind in ["nemotron_transcribe", "qwen3_asr"] {
         assert!(tessera_engine::codec::audio::find(kind).is_some(), "{kind}");
     }

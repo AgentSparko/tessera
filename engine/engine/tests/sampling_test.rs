@@ -56,15 +56,8 @@ fn edits_steer_greedy() {
     let plain = gen_ids(&mut engine, request(greedy, None));
     let none = Some(Box::new(Edits(Vec::new())) as Box<dyn Guide>);
     assert_eq!(gen_ids(&mut engine, request(greedy, none)), plain);
-    let ban = Edit {
-        id: plain[0],
-        add: -1e9,
-        rep: 1.0,
-    };
-    let banned = gen_ids(
-        &mut engine,
-        request(greedy, Some(Box::new(Edits(vec![ban])))),
-    );
+    let ban = Some(Box::new(Edits(vec![add(plain[0], -1e9, 1.0)])) as Box<dyn Guide>);
+    let banned = gen_ids(&mut engine, request(greedy, ban));
     assert!(!banned.contains(&plain[0]), "{banned:?}");
     let once = Penalties {
         presence: 1e9,
@@ -76,7 +69,7 @@ fn edits_steer_greedy() {
     assert_eq!(fresh.len(), 6);
 }
 
-/// Allows a fixed set and edits fixed ids.
+/// One logit edit.
 fn add(id: u32, add: f32, rep: f32) -> Edit {
     Edit { id, add, rep }
 }

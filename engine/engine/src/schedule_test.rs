@@ -29,6 +29,23 @@ fn submit_tokens(batch: &mut Batch<'_>, tokens: Vec<u32>, max: usize) -> Arc<Mut
     buf
 }
 
+/// A one-span image at `pos` over a `[h, w]` grid.
+pub(crate) fn image(pos: u32, [grid_h, grid_w]: [u32; 2], embeddings: Vec<f32>) -> VisualPrompt {
+    let len = grid_h * grid_w;
+    VisualPrompt {
+        hidden: embeddings.len() / len as usize,
+        embeddings,
+        spans: vec![VisualSpan {
+            pos,
+            len,
+            embed_off: 0,
+            grid_h,
+            grid_w,
+            row_stride: grid_w,
+        }],
+    }
+}
+
 fn drain(batch: &mut Batch<'_>) -> usize {
     std::iter::from_fn(|| batch.step().unwrap().then_some(())).count()
 }
@@ -176,18 +193,7 @@ fn visual_kv_isolated() {
     let step = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&cfg);
     let w = weights(&step, &mut Noise(97));
     let prompt = vec![1u32, 2, 9, 9, 3, 4];
-    let vis = |val: f32| VisualPrompt {
-        embeddings: vec![val; 2 * hidden],
-        hidden,
-        spans: vec![VisualSpan {
-            pos: 2,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
+    let vis = |val: f32| image(2, [1, 2], vec![val; 2 * hidden]);
     let ask = |visual: Option<VisualPrompt>| Request {
         visual,
         ..req(&prompt, 2)

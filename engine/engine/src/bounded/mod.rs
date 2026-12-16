@@ -48,18 +48,23 @@ pub(crate) fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&P
     }
 }
 
+/// A placement error with `message`.
+fn placement(message: String) -> Error {
+    let error = TypeError {
+        kind: ErrorKind::Placement,
+        message,
+    };
+    Error::Graph(VerifyError { node: None, error })
+}
+
 /// Fails when `form` is not a float dtype.
 fn check_float_kept(form: &str) -> Result<(), Error> {
     if tessera_graph::DType::float_named(form).is_some() {
         return Ok(());
     }
-    Err(Error::Graph(VerifyError {
-        node: None,
-        error: TypeError {
-            kind: ErrorKind::Placement,
-            message: format!("bounded kv requires float kept cache (f32, bf16, fp8), not {form}"),
-        },
-    }))
+    Err(placement(format!(
+        "bounded kv requires float kept cache (f32, bf16, fp8), not {form}"
+    )))
 }
 
 /// Fails when `recipe` pins a non-float kept cache form.
@@ -102,16 +107,10 @@ impl Engine {
                 check_float_kept(plan.kept[at].1.form.name())?;
                 let width = plan.kept_info[at].width as usize;
                 if width != l.kv_heads * dim {
-                    return Err(Error::Graph(VerifyError {
-                        node: None,
-                        error: TypeError {
-                            kind: ErrorKind::Placement,
-                            message: format!(
-                                "bounded kv: kept {id} is {width} wide, planned {} heads of {dim}",
-                                l.kv_heads
-                            ),
-                        },
-                    }));
+                    let heads = l.kv_heads;
+                    return Err(placement(format!(
+                        "bounded kv: kept {id} is {width} wide, planned {heads} heads of {dim}"
+                    )));
                 }
             }
         }
@@ -235,10 +234,9 @@ impl Engine {
     /// Max rows `slot` accepts before compaction.
     pub fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
         let cap = self.bounded.as_ref()?.chunk_cap(slot as usize)?;
-        Some(if self.ring_chunk > 0 {
-            cap.min(self.ring_chunk)
-        } else {
-            cap
+        Some(match self.ring_chunk {
+            0 => cap,
+            ring => cap.min(ring),
         })
     }
 
@@ -250,8 +248,7 @@ impl Engine {
 
     /// One launch: the likeliest token after each slot's last row.
     pub fn last(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
-        let picks = ends(rows);
-        self.bounded_picks(rows, &picks, 0, |e, c, l, _| {
+        self.bounded_picks(rows, &ends(rows), 0, |e, c, l, _| {
             e.launch(c, l, Head::Full(None))
         })
     }
@@ -343,11 +340,8 @@ impl Engine {
             if local.is_empty() {
                 self.fill_chunk(&rows[cur..end])?;
             } else {
-                for (k, val) in
-                    idx.iter()
-                        .copied()
-                        .zip(pick(self, &rows[cur..end], &local, Some(&idx))?)
-                {
+                let vals = pick(self, &rows[cur..end], &local, Some(&idx))?;
+                for (&k, val) in idx.iter().zip(vals) {
                     out[k] = val;
                 }
             }

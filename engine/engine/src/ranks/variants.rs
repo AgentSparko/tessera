@@ -1,6 +1,7 @@
 //! Graph-sharding variants and causal zigzag ordering across ranks.
 
 use crate::Asks;
+use tessera_engine_comm::{Reader, Writer};
 use tessera_graph::Graph;
 use tessera_lower::{Device, Wants};
 use tessera_run::Ranks;
@@ -289,22 +290,21 @@ pub(crate) struct ProfileCarry {
 }
 
 pub(super) fn decode_profile_mode(payload: &[u8]) -> ProfileMode {
-    match payload.split_first_chunk::<16>() {
-        Some((b, _)) => ProfileMode::Periodic {
-            every: u64::from_le_bytes(b[..8].try_into().expect("8")),
-            done: u64::from_le_bytes(b[8..].try_into().expect("8")),
+    let mut r = Reader(payload);
+    match (r.u64(), r.u64()) {
+        (Some(every), Some(done)) => ProfileMode::Periodic {
+            every,
+            done,
             since: 0,
         },
-        None => ProfileMode::Dynamic(0),
+        _ => ProfileMode::Dynamic(0),
     }
 }
 
-pub(super) fn encode_periodic_on(tag: u32, every: u64, done: u64) -> [u8; 20] {
-    let mut buf = [0u8; 20];
-    buf[..4].copy_from_slice(&tag.to_le_bytes());
-    buf[4..12].copy_from_slice(&every.to_le_bytes());
-    buf[12..20].copy_from_slice(&done.to_le_bytes());
-    buf
+pub(super) fn encode_periodic_on(tag: u32, every: u64, done: u64) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(20));
+    w.u32(tag).u64(every).u64(done);
+    w.0
 }
 
 pub(super) fn emit_ranks(

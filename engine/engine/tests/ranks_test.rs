@@ -336,24 +336,11 @@ fn stage_owned_budget() {
             memory,
             ..host_settings()
         };
-        let _e0 = Engine::open_ranked(
-            g.clone(),
-            context,
-            (&r, &s_cfg),
-            two_place(false),
-            s0,
-            Box::new(c0),
-        )
-        .unwrap();
-        let _e1 = Engine::open_ranked(
-            g.clone(),
-            context,
-            (&r, &s_cfg),
-            two_place(false),
-            s1,
-            Box::new(c1),
-        )
-        .unwrap();
+        let cfg = (&r, &s_cfg);
+        let open = |(s, c): (Sockets, Sockets)| {
+            Engine::open_ranked(g.clone(), context, cfg, two_place(false), s, Box::new(c))
+        };
+        let _e = [(s0, c0), (s1, c1)].map(|l| open(l).unwrap());
         let s = guard.sized();
         (
             s.weights / 2,

@@ -7,36 +7,16 @@ use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Pins, Recipe, Settings, kept};
 use tessera_testkit::Scratch;
 
-fn cpu_settings() -> Settings {
-    Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    }
-}
-
-fn paged_base() -> Recipe {
-    Recipe {
-        kept: &kept::PAGED16,
-        ..Recipe::default()
-    }
-}
-
-fn ssd_store(tag: &str) -> (Scratch, KvConfig) {
-    let dir = Scratch::new(tag);
-    let spec = format!("ssd:{},size=16M,persist=on,keep=all", dir.display());
-    (dir, KvConfig::parse(&spec).unwrap())
-}
-
-fn long_prompt() -> Vec<u32> {
-    (0..35).map(|i| 1 + i % 7).collect()
-}
-
 fn ssd_run(
     (g, w, prompt): (&Graph, &[Tensor], &[u32]),
     recipe: &Recipe,
     store: &KvConfig,
 ) -> (Vec<u32>, StoreStats) {
-    let mut e = open_engine(g, w, 64, recipe, &cpu_settings());
+    let cpu = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut e = open_engine(g, w, 64, recipe, &cpu);
     e.set_kv_store(store).unwrap();
     let (toks, _) = run_reuse(&mut e, prompt, 3);
     let st = e.kv_store_stats().unwrap();
@@ -46,7 +26,11 @@ fn ssd_run(
 #[test]
 fn disk_recipe_isolation() {
     let (g, w) = toy_decoder(2, 64, 71);
-    let (base, prompt) = (paged_base(), long_prompt());
+    let base = Recipe {
+        kept: &kept::PAGED16,
+        ..Recipe::default()
+    };
+    let prompt: Vec<u32> = (0..35).map(|i| 1 + i % 7).collect();
     let bf16 = Recipe {
         compute: Compute::Bf16,
         ..base.clone()
@@ -62,7 +46,9 @@ fn disk_recipe_isolation() {
     mixed_a.pins.mixed.insert("w0".into(), vec![2, 4]);
     let mut mixed_b = base.clone();
     mixed_b.pins.mixed.insert("w0".into(), vec![4, 2]);
-    let (_dir, store) = ssd_store("disk-recipe");
+    let dir = Scratch::new("disk-recipe");
+    let spec = format!("ssd:{},size=16M,persist=on,keep=all", dir.display());
+    let store = KvConfig::parse(&spec).unwrap();
     let case = (&g, w.as_slice(), prompt.as_slice());
     let (bf16_toks, s1) = ssd_run(case, &bf16, &store);
     assert!(s1.saves > 0 && s1.hits == 0);
