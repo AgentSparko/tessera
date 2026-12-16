@@ -12,6 +12,7 @@ use crate::Error;
 use crate::api::Step;
 use std::f64::consts::PI;
 use std::io::Cursor;
+use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymError;
@@ -19,6 +20,7 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use tessera_engine::metrics::enter_request;
 
 pub use diarize::{
     AudioBody, AudioForm, AudioOutcome, DiarizeMode, format_diarize, format_plain, handle_diarize,
@@ -28,6 +30,32 @@ use diarize::{parse_form, run_diarize};
 pub use tower::AudioTower;
 
 const SAMPLE_RATE: u32 = 16_000;
+
+tessera_engine::metric_registry!(AUDIO = "audio");
+tessera_engine::metric!(AUDIO_INPUT_US in AUDIO = Counter "tessera:audio_input_us_total", "Microseconds of input audio transcribed.");
+tessera_engine::metric!(pub(super) DIARIZE_INPUT_US in AUDIO = Counter "tessera:diarize_input_us_total", "Microseconds of input audio diarized.");
+tessera_engine::metric!(
+    AUDIO_SECONDS = "tessera:audio_request_seconds",
+    "Offline audio transcription duration in seconds.",
+    1_000_000,
+    [
+        50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 15_000_000, 60_000_000
+    ]
+);
+tessera_engine::metric!(
+    pub(super) DIARIZE_SECONDS = "tessera:diarize_request_seconds",
+    "Speaker diarization duration in seconds.",
+    1_000_000,
+    [100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000, 120_000_000]
+);
+
+pub(super) fn secs_to_us(secs: f64) -> u64 {
+    if secs.is_finite() && secs > 0.0 {
+        (secs * 1e6).round() as u64
+    } else {
+        0
+    }
+}
 
 #[derive(Clone, Debug)]
 struct AudioClip {
@@ -404,14 +432,19 @@ pub(crate) fn transcribe_audio(
             .and_then(|g| g.audio_model())
             .is_none()
     {
+        let started = Instant::now();
         let (pcm, duration) = form.pcm()?;
         let cfg = crate::api::StreamAsrConfig {
             language: form.language.clone(),
             prompt: form.prompt.clone(),
             lookahead: None,
         };
+        let _running = enter_request(0, true);
         let words = asr.transcribe_words(&pcm, &cfg);
+        drop(_running);
         let (text, words) = words.map_err(TranscribeError::model)?;
+        AUDIO_INPUT_US.add(secs_to_us(duration));
+        AUDIO_SECONDS.observe(started.elapsed().as_micros() as u64);
         return Ok(Transcription {
             text,
             language: form.language.clone(),
@@ -432,6 +465,7 @@ pub(crate) fn transcribe_audio(
         })?),
         None => None,
     };
+    let started = Instant::now();
     let (pcm, duration) = form.pcm()?;
     let prompt_str = codec.prompt(form.prompt.as_deref(), forced_lang);
     let prompt_ids = model
@@ -446,9 +480,11 @@ pub(crate) fn transcribe_audio(
     let mut parts = Vec::with_capacity(chunks.len());
     let mut detected_lang = forced_lang.map(str::to_string);
     for chunk in chunks {
+        let prep_guard = enter_request(0, true);
         let (expanded, visual) = generator
             .prepare_audio(prompt_ids.clone(), chunk)
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
+        drop(prep_guard);
         let rem = model.info.context.saturating_sub(expanded.len());
         let max_tokens = match profile.max_tokens {
             Some(most) => rem.min(most),
@@ -490,6 +526,8 @@ pub(crate) fn transcribe_audio(
             parts.push(text);
         }
     }
+    AUDIO_INPUT_US.add(secs_to_us(duration));
+    AUDIO_SECONDS.observe(started.elapsed().as_micros() as u64);
     Ok(Transcription {
         text: parts.join(" "),
         language: detected_lang,

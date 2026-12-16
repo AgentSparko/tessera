@@ -3,6 +3,7 @@
 use crate::Error;
 use crate::api::Tokens;
 use std::sync::{Mutex, mpsc};
+use tessera_engine::metrics::{QueuedGuard, enter_request};
 use tessera_tokenize::hf::Hf;
 
 type Work<T> = Box<dyn FnOnce(&mut T) + Send>;
@@ -45,11 +46,15 @@ impl<T: 'static> Worker<T> {
         let (answer, answered) = mpsc::channel();
         let scope = tessera_engine::check::current_scope();
         let work = self.work.lock().map_err(|_| "the model stopped")?;
+        let queued = QueuedGuard::enter();
         work.send(Box::new(move |m| {
+            drop(queued);
+            let _running = enter_request(0, true);
             let out = match scope {
                 Some(scope) => scope.run(|| f(m)),
                 None => f(m),
             };
+            drop(_running);
             drop(answer.send(out));
         }))
         .map_err(|_| "the model stopped")?;

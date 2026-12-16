@@ -1,11 +1,13 @@
 //! Multipart parsing, dispatch, and formatting for speaker diarization.
 
 use super::{
-    TranscribeError, Transcription, decode_pcm, file_ext, multipart_parts, transcribe_audio,
-    trim_field,
+    DIARIZE_INPUT_US, DIARIZE_SECONDS, TranscribeError, Transcription, decode_pcm, file_ext,
+    multipart_parts, secs_to_us, transcribe_audio, trim_field,
 };
 use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
+use std::time::Instant;
+use tessera_engine::metrics::enter_request;
 
 /// Parsed audio transcription or diarization request fields.
 #[derive(Default)]
@@ -199,6 +201,7 @@ pub(crate) fn diarize_audio(
         .ok_or_else(|| TranscribeError::err(404, "the model does not diarize audio"))?;
     check_format(format)?;
     validate_form(form)?;
+    let started = Instant::now();
     let (pcm_16k, duration) = form.pcm()?;
     let req = DiarizeRequest {
         pcm_16k,
@@ -211,7 +214,12 @@ pub(crate) fn diarize_audio(
         temperature: form.temperature,
         timestamps: form.timestamps,
     };
-    diarizer.diarize(&req).map_err(TranscribeError::model)
+    let _running = enter_request(0, model.generator.is_none());
+    let out = diarizer.diarize(&req).map_err(TranscribeError::model)?;
+    drop(_running);
+    DIARIZE_INPUT_US.add(secs_to_us(duration));
+    DIARIZE_SECONDS.observe(started.elapsed().as_micros() as u64);
+    Ok(out)
 }
 
 /// Decodes, diarizes, and formats an audio request.

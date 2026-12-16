@@ -8,8 +8,10 @@ use crate::vision::decode_image;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Instant;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::encoder::{self, Shape};
+use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
@@ -17,6 +19,26 @@ use tessera_engine::{DType, Model, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 const DEFAULT_SYSTEM: &str = "Represent the user's input.";
+
+tessera_engine::metric_registry!(EMBED = "embed");
+tessera_engine::metric!(BATCHES in EMBED = Counter "tessera:embed_batches_total", "Coalesced embedding batches executed.");
+tessera_engine::metric!(
+    REQUEST_SECONDS = "tessera:embed_request_seconds",
+    "Embedding request duration in seconds.",
+    1_000_000,
+    [
+        1_000, 5_000, 10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000
+    ]
+);
+
+/// Keeps `n` batched jobs counted in `RUNNING` until dropped.
+struct BatchRunning(u64);
+
+impl Drop for BatchRunning {
+    fn drop(&mut self) {
+        RUNNING.sub(self.0);
+    }
+}
 
 /// Formats multimodal messages with the Qwen3-VL-Embedding chat template.
 pub(crate) fn format_chat(
@@ -499,6 +521,7 @@ struct Job<P, R> {
     payload: P,
     scope: Option<tessera_engine::check::Scope>,
     reply: mpsc::SyncSender<Result<R, Error>>,
+    _queued: QueuedGuard,
 }
 
 struct QueueState<P, R> {
@@ -585,12 +608,16 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
                     drain_batch(&mut guard.pending, limits)
                 };
                 let scope = batch[0].scope.clone();
+                let count = batch.len() as u64;
                 let (payloads, replies): (Vec<P>, Vec<_>) =
                     batch.into_iter().map(|j| (j.payload, j.reply)).unzip();
+                RUNNING.add(count);
+                let _running = BatchRunning(count);
                 let res = match scope {
                     Some(scope) => scope.run(|| run(&mut target, &payloads)),
                     None => run(&mut target, &payloads),
                 };
+                drop(_running);
                 match res {
                     Ok(results) => {
                         for (reply, item) in replies.into_iter().zip(results) {
@@ -619,21 +646,21 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
         payload: P,
     ) -> Result<R, Error> {
         let (reply, answered) = mpsc::sync_channel(1);
-        let job = Job {
-            seqs,
-            rows,
-            merged,
-            payload,
-            scope: tessera_engine::check::current_scope(),
-            reply,
-        };
         let (lock, cvar) = &*self.state;
         {
             let mut guard = lock.lock().map_err(|_| "the model stopped")?;
             if guard.closed {
                 return Err("the model stopped".into());
             }
-            guard.pending.push_back(job);
+            guard.pending.push_back(Job {
+                seqs,
+                rows,
+                merged,
+                payload,
+                scope: tessera_engine::check::current_scope(),
+                reply,
+                _queued: QueuedGuard::enter(),
+            });
             cvar.notify_one();
         }
         answered.recv().map_err(|_| "the model stopped")?
@@ -678,6 +705,7 @@ impl Threaded {
                 Ok((embedder, prep, limits))
             },
             |embedder, batch| {
+                BATCHES.add(1);
                 let refs: Vec<(&Prepared, EmbedOptions)> =
                     batch.iter().map(|(p, opt)| (p, *opt)).collect();
                 embedder.run_coalesced(&refs)
@@ -698,9 +726,13 @@ impl Embed for Threaded {
         inputs: &[EmbedInput],
         options: EmbedOptions,
     ) -> Result<Embedded, Error> {
+        let started = Instant::now();
         let prep = self.prep.prepare(inputs, options)?;
         let (seqs, rows, merged) = (prep.ids.len(), prep.tokens, prep.merged);
-        self.worker.submit(seqs, rows, merged, (prep, options))
+        PROMPT.add(prep.tokens as u64);
+        let out = self.worker.submit(seqs, rows, merged, (prep, options))?;
+        REQUEST_SECONDS.observe(started.elapsed().as_micros() as u64);
+        Ok(out)
     }
 }
 

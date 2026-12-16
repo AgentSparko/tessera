@@ -3,9 +3,26 @@
 use crate::archive::{tar, wav};
 use serde::Deserialize;
 use serde_json::json;
+use std::time::Instant;
 use tessera_http::{Body, Request, Response};
 use tessera_tasks::api::{GenerateVideo, Model, Refused, VideoRequest, fresh};
 use tessera_tasks::png;
+
+tessera_engine::metric!(
+    VIDEO_SECONDS = "tessera:video_request_seconds",
+    "Video generation request duration in seconds.",
+    1_000_000,
+    [
+        1_000_000,
+        2_500_000,
+        5_000_000,
+        10_000_000,
+        30_000_000,
+        60_000_000,
+        120_000_000,
+        300_000_000
+    ]
+);
 
 /// The most seconds and steps a request may ask for.
 const MOST_SECONDS: f64 = 60.0;
@@ -93,6 +110,8 @@ pub(crate) fn answer(name: &str, make: Option<&dyn GenerateVideo>, req: &Request
         aspect,
         steps: asked.steps,
     };
+    let started = Instant::now();
+    // Clips uses Worker. Worker tracks WAITING and RUNNING.
     let video = match make.generate(&request) {
         Ok(video) => video,
         Err(e) => match e.downcast_ref::<Refused>() {
@@ -106,11 +125,13 @@ pub(crate) fn answer(name: &str, make: Option<&dyn GenerateVideo>, req: &Request
         files.push((format!("frame_{i:05}.png"), png::encode(frame)));
     }
     files.push(("audio.wav".into(), wav(&video.audio, video.rate)));
+    let bytes = tar(&files);
+    VIDEO_SECONDS.observe(started.elapsed().as_micros() as u64);
     Response {
         status: 200,
         body: Body::Full {
             content_type: "application/x-tar",
-            bytes: tar(&files),
+            bytes,
         },
     }
 }

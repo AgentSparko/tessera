@@ -4,7 +4,18 @@ use crate::api::{DetectRequest, Model};
 use crate::audio::multipart_parts;
 use crate::vision::decode_uri;
 use serde_json::{Value, json};
+use std::time::Instant;
+use tessera_engine::metrics::enter_request;
 use tessera_http::pct_bytes;
+
+tessera_engine::metric!(
+    DETECT_SECONDS = "tessera:detect_request_seconds",
+    "Object detection request duration in seconds.",
+    1_000_000,
+    [
+        5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000
+    ]
+);
 
 /// HTTP error returned by `handle_detect`.
 #[derive(Debug)]
@@ -256,6 +267,8 @@ pub fn handle_detect(
         .as_ref()
         .ok_or_else(|| refuse(404, "the model does not run object detection"))?;
     let req = parse_request(content_type, query, body)?;
+    let started = Instant::now();
+    let _running = enter_request(0, true);
     let res = detect.detect(&req).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("unknown class")
@@ -271,6 +284,8 @@ pub fn handle_detect(
             refuse(500, msg)
         }
     })?;
+    drop(_running);
+    DETECT_SECONDS.observe(started.elapsed().as_micros() as u64);
     let payload = json!({
         "model": model.info.name,
         "image": {

@@ -10,6 +10,8 @@ use crate::wav;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
+use tessera_engine::metrics::{RunningGuard, enter_request};
 use tessera_http::{Body, Request, Response, decode_pct};
 use tessera_tasks::api::{
     Model, Speech, SpeechInfo, SpeechParams, SpeechStep, TextSpeechReq, Tokens,
@@ -20,6 +22,66 @@ const DEFAULT_TEMPERATURE: f32 = 0.7;
 const DEFAULT_TOP_P: f32 = 0.7;
 const DEFAULT_TOP_K: usize = 30;
 const DEFAULT_REP_PENALTY: f32 = 1.0;
+
+tessera_engine::metric_registry!(SPEECH = "speech");
+tessera_engine::metric!(AUDIO_US in SPEECH = Counter "tessera:speech_audio_us_total", "Microseconds of synthesized PCM audio emitted.");
+tessera_engine::metric!(
+    REQUEST_SECONDS = "tessera:speech_request_seconds",
+    "Speech synthesis request duration in seconds.",
+    1_000_000,
+    [
+        100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000,
+        60_000_000
+    ]
+);
+tessera_engine::metric!(
+    TTFA_SECONDS = "tessera:speech_ttfa_seconds",
+    "Seconds from speech synthesis start to first PCM chunk.",
+    1_000_000,
+    [
+        50_000, 100_000, 200_000, 300_000, 500_000, 750_000, 1_000_000, 2_000_000, 5_000_000
+    ]
+);
+
+struct SpeechSpan {
+    started: Instant,
+    first: bool,
+    rate: u32,
+    pcm_bytes: usize,
+    _running: RunningGuard,
+}
+
+impl SpeechSpan {
+    fn start(rate: u32) -> Self {
+        Self {
+            started: Instant::now(),
+            first: false,
+            rate,
+            pcm_bytes: 0,
+            _running: enter_request(0, true),
+        }
+    }
+
+    fn chunk(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if !self.first {
+            self.first = true;
+            TTFA_SECONDS.observe(self.started.elapsed().as_micros() as u64);
+        }
+        self.pcm_bytes += bytes;
+    }
+}
+
+impl Drop for SpeechSpan {
+    fn drop(&mut self) {
+        if self.rate > 0 && self.pcm_bytes > 0 {
+            AUDIO_US.add(((self.pcm_bytes / 2) as u128 * 1_000_000 / u128::from(self.rate)) as u64);
+        }
+        REQUEST_SECONDS.observe(self.started.elapsed().as_micros() as u64);
+    }
+}
 
 fn is_qwen3_tts(info: SpeechInfo) -> bool {
     info.model == "qwen3-tts"
@@ -618,22 +680,28 @@ fn finish_audio(all_pcm: Vec<u8>, as_wav: bool, sample_rate: u32) -> Response {
     }
 }
 
-fn run_buffered(p: Prepared) -> Response {
-    let mut all_pcm = Vec::new();
+fn run_speech(p: Prepared, mut on_pcm: impl FnMut(Vec<u8>) -> bool) -> Result<(), Response> {
+    let mut span = SpeechSpan::start(p.info.sample_rate);
     match p.mode {
         PreparedMode::Text(req) => {
             let (tx, rx) = mpsc::channel();
-            if let Err(e) = p
-                .speech
+            p.speech
                 .synthesize_text(req, Box::new(move |s| tx.send(s).is_ok()))
-            {
-                return fail(500, e.to_string(), None);
-            }
+                .map_err(|e| fail(500, e.to_string(), None))?;
             for step in rx {
                 match step {
-                    SpeechStep::Chunk(c) => all_pcm.extend_from_slice(&c.pcm),
+                    SpeechStep::Chunk(c) if !c.pcm.is_empty() => {
+                        let n = c.pcm.len();
+                        if !on_pcm(c.pcm) {
+                            return Ok(());
+                        }
+                        span.chunk(n);
+                    }
+                    SpeechStep::Chunk(_) => {}
                     SpeechStep::Done { .. } => break,
-                    SpeechStep::Error { status, message } => return fail(status, message, None),
+                    SpeechStep::Error { status, message } => {
+                        return Err(fail(status, message, None));
+                    }
                 }
             }
         }
@@ -647,12 +715,11 @@ fn run_buffered(p: Prepared) -> Response {
             first_rows,
         } => {
             let mut next_rows = Some(first_rows);
-            let codebooks = p.info.codebooks;
-            let need_codes = params.emit_codes;
+            let (codebooks, need_codes) = (p.info.codebooks, params.emit_codes);
             for (idx, chunk_text) in chunks.iter().enumerate() {
                 let (rows, num_rows) = match next_rows.take() {
                     Some(r) => r,
-                    None => match chunk_rows(
+                    None => chunk_rows(
                         tokens.as_ref(),
                         context,
                         p.info,
@@ -660,36 +727,42 @@ fn run_buffered(p: Prepared) -> Response {
                         &refs,
                         &history,
                         params.max_frames,
-                    ) {
-                        Ok(r) => r,
-                        Err(resp) => return resp,
-                    },
+                    )?,
                 };
                 let (tx, rx) = mpsc::channel();
-                let res = p.speech.synthesize(
-                    rows,
-                    num_rows,
-                    params,
-                    Box::new(move |s| tx.send(s).is_ok()),
-                );
-                if let Err(e) = res {
-                    return fail(500, e.to_string(), None);
-                }
+                p.speech
+                    .synthesize(
+                        rows,
+                        num_rows,
+                        params,
+                        Box::new(move |s| tx.send(s).is_ok()),
+                    )
+                    .map_err(|e| fail(500, e.to_string(), None))?;
                 let mut codes = Vec::new();
                 for step in rx {
                     match step {
                         SpeechStep::Chunk(c) => {
-                            all_pcm.extend_from_slice(&c.pcm);
                             if need_codes {
                                 if c.frames > 0 && c.codes.len() != c.frames * codebooks {
-                                    return fail(500, "audio chunk codes length mismatch", None);
+                                    return Err(fail(
+                                        500,
+                                        "audio chunk codes length mismatch",
+                                        None,
+                                    ));
                                 }
                                 codes.extend_from_slice(&c.codes);
+                            }
+                            if !c.pcm.is_empty() {
+                                let n = c.pcm.len();
+                                if !on_pcm(c.pcm) {
+                                    return Ok(());
+                                }
+                                span.chunk(n);
                             }
                         }
                         SpeechStep::Done { .. } => break,
                         SpeechStep::Error { status, message } => {
-                            return fail(status, message, None);
+                            return Err(fail(status, message, None));
                         }
                     }
                 }
@@ -699,7 +772,19 @@ fn run_buffered(p: Prepared) -> Response {
             }
         }
     }
-    finish_audio(all_pcm, p.as_wav, p.info.sample_rate)
+    Ok(())
+}
+
+fn run_buffered(p: Prepared) -> Response {
+    let (as_wav, rate) = (p.as_wav, p.info.sample_rate);
+    let mut all_pcm = Vec::new();
+    match run_speech(p, |pcm| {
+        all_pcm.extend_from_slice(&pcm);
+        true
+    }) {
+        Ok(()) => finish_audio(all_pcm, as_wav, rate),
+        Err(resp) => resp,
+    }
 }
 
 fn run_streamed(p: Prepared) -> Response {
@@ -709,128 +794,17 @@ fn run_streamed(p: Prepared) -> Response {
         .name("speech-stream".into())
         .spawn(move || {
             let mut init = Some(init_tx);
-            match p.mode {
-                PreparedMode::Text(req) => {
-                    let (tx, rx) = mpsc::channel();
-                    if let Err(e) = p
-                        .speech
-                        .synthesize_text(req, Box::new(move |s| tx.send(s).is_ok()))
-                    {
-                        if let Some(itx) = init.take() {
-                            let _ = itx.send(Err(fail(500, e.to_string(), None)));
-                        }
-                        return;
-                    }
-                    for step in rx {
-                        match step {
-                            SpeechStep::Chunk(c) if !c.pcm.is_empty() => {
-                                if pcm_tx.send(c.pcm).is_err() {
-                                    return;
-                                }
-                                if let Some(itx) = init.take() {
-                                    let _ = itx.send(Ok(()));
-                                }
-                            }
-                            SpeechStep::Chunk(_) => {}
-                            SpeechStep::Done { .. } => break,
-                            SpeechStep::Error { status, message } => {
-                                if let Some(itx) = init.take() {
-                                    let _ = itx.send(Err(fail(status, message, None)));
-                                }
-                                return;
-                            }
-                        }
-                    }
+            let res = run_speech(p, |pcm| {
+                if pcm_tx.send(pcm).is_err() {
+                    return false;
                 }
-                PreparedMode::Drama3 {
-                    tokens,
-                    context,
-                    chunks,
-                    refs,
-                    mut history,
-                    params,
-                    first_rows,
-                } => {
-                    let mut next_rows = Some(first_rows);
-                    let codebooks = p.info.codebooks;
-                    let need_codes = params.emit_codes;
-                    for (idx, chunk_text) in chunks.iter().enumerate() {
-                        let (rows, num_rows) = match next_rows.take() {
-                            Some(r) => r,
-                            None => match chunk_rows(
-                                tokens.as_ref(),
-                                context,
-                                p.info,
-                                chunk_text,
-                                &refs,
-                                &history,
-                                params.max_frames,
-                            ) {
-                                Ok(r) => r,
-                                Err(resp) => {
-                                    if let Some(tx) = init.take() {
-                                        let _ = tx.send(Err(resp));
-                                    }
-                                    return;
-                                }
-                            },
-                        };
-                        let (tx, rx) = mpsc::channel();
-                        let res = p.speech.synthesize(
-                            rows,
-                            num_rows,
-                            params,
-                            Box::new(move |s| tx.send(s).is_ok()),
-                        );
-                        if let Err(e) = res {
-                            if let Some(itx) = init.take() {
-                                let _ = itx.send(Err(fail(500, e.to_string(), None)));
-                            }
-                            return;
-                        }
-                        let mut codes = Vec::new();
-                        for step in rx {
-                            match step {
-                                SpeechStep::Chunk(c) => {
-                                    if need_codes {
-                                        if c.frames > 0 && c.codes.len() != c.frames * codebooks {
-                                            if let Some(itx) = init.take() {
-                                                let _ = itx.send(Err(fail(
-                                                    500,
-                                                    "audio chunk codes length mismatch",
-                                                    None,
-                                                )));
-                                            }
-                                            return;
-                                        }
-                                        codes.extend_from_slice(&c.codes);
-                                    }
-                                    if !c.pcm.is_empty() {
-                                        if pcm_tx.send(c.pcm).is_err() {
-                                            return;
-                                        }
-                                        if let Some(itx) = init.take() {
-                                            let _ = itx.send(Ok(()));
-                                        }
-                                    }
-                                }
-                                SpeechStep::Done { .. } => break,
-                                SpeechStep::Error { status, message } => {
-                                    if let Some(itx) = init.take() {
-                                        let _ = itx.send(Err(fail(status, message, None)));
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                        if need_codes && !codes.is_empty() && idx + 1 < chunks.len() {
-                            history.push(chunk_text.clone(), codes);
-                        }
-                    }
+                if let Some(itx) = init.take() {
+                    let _ = itx.send(Ok(()));
                 }
-            }
+                true
+            });
             if let Some(itx) = init.take() {
-                let _ = itx.send(Ok(()));
+                let _ = itx.send(res);
             }
         });
     if let Err(e) = spawned {
