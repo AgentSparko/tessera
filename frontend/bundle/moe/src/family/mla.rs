@@ -56,7 +56,7 @@ fn probe(json: &str) -> bool {
     {
         return false;
     }
-    config(json, 1, 1).is_ok()
+    serde_json::from_str::<Hf>(json).is_ok_and(|h| h.theta().is_some())
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built, Box<dyn Error + Send + Sync>> {
@@ -155,6 +155,7 @@ struct Hf {
     /// DeepSeek sets it here, GLM under `rope_parameters`.
     rope_theta: Option<f32>,
     rope_parameters: Option<Rope>,
+    rope_scaling: Option<Scaling>,
     rms_norm_eps: f32,
     /// DeepSeek-V3.2 and GLM keys. GLM indexes every `freq`-th layer.
     index_n_heads: Option<u64>,
@@ -167,11 +168,46 @@ struct Hf {
 #[derive(Deserialize)]
 struct Rope {
     rope_theta: f32,
+    rope_type: Option<String>,
+}
+
+/// Older releases name the kind `type`.
+#[derive(Deserialize)]
+struct Scaling {
+    rope_type: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl Hf {
+    fn theta(&self) -> Option<f32> {
+        let nested = self.rope_parameters.as_ref().map(|r| r.rope_theta);
+        self.rope_theta.or(nested)
+    }
+
+    /// Refuses rope scaling the graph cannot apply.
+    fn check_rope(&self) -> Result<(), serde_json::Error> {
+        let nested = self.rope_parameters.as_ref();
+        let mut kinds = vec![nested.and_then(|r| r.rope_type.as_deref())];
+        if let Some(s) = &self.rope_scaling {
+            let kind = s.rope_type.as_deref().or(s.kind.as_deref());
+            kinds.push(Some(kind.unwrap_or("unnamed")));
+        }
+        for kind in kinds.into_iter().flatten() {
+            if kind != "default" {
+                return Err(serde::de::Error::custom(format_args!(
+                    "config.json: the graph does not apply {kind} rope scaling"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The model `json` describes: `seqs` sequences of `context` rows.
 pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json::Error> {
     let h: Hf = serde_json::from_str(json)?;
+    h.check_rope()?;
     let sizes = [
         h.vocab_size,
         h.hidden_size,
@@ -190,8 +226,9 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         }),
         _ => None,
     };
-    let theta = h.rope_theta.or(h.rope_parameters.map(|r| r.rope_theta));
-    let theta = theta.ok_or_else(|| serde::de::Error::missing_field(ROPE_THETA.name))?;
+    let theta = h
+        .theta()
+        .ok_or_else(|| serde::de::Error::missing_field(ROPE_THETA.name))?;
     Ok(Config {
         stack: Stack::sized(sizes, seqs, context),
         dense_layers: h.first_k_dense_replace,

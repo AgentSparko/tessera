@@ -1,6 +1,7 @@
 use super::mla::{
     config, host_embed, rules, validate_vision_slices_for, vision_image_token, vision_rules,
 };
+use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::testing::{St, shape_of, slice};
 use tessera_checkpoint::{Slice, Stored};
@@ -183,6 +184,31 @@ fn rotated_names_resolve() {
             .iter()
             .any(|s| s.name == format!("{at}shared_experts.up_proj.weight"))
     );
+}
+
+/// A scaled config still detects as `mla`.
+#[test]
+fn scaled_rope_refused() {
+    let with = |extra: &str| CONFIG.replacen('{', &format!("{{{extra},"), 1);
+    for extra in [
+        r#""rope_scaling": {"type": "yarn", "factor": 40}"#,
+        r#""rope_scaling": {"rope_type": "llama3", "factor": 8.0}"#,
+        r#""rope_scaling": {"factor": 2.0}"#,
+    ] {
+        let json = with(extra);
+        assert_eq!(spot(&json).unwrap().name, "mla");
+        let err = config(&json, 1, 8).err().unwrap().to_string();
+        assert!(err.contains("rope scaling"), "{err}");
+    }
+    let nested = r#""rope_theta": 8000000"#;
+    let json = CONFIG.replace(nested, &format!(r#"{nested}, "rope_type": "yarn""#));
+    assert!(config(&json, 1, 8).is_err());
+    for extra in [
+        r#""rope_scaling": null"#,
+        r#""rope_scaling": {"rope_type": "default"}"#,
+    ] {
+        config(&with(extra), 1, 8).unwrap();
+    }
 }
 
 #[test]
