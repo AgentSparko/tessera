@@ -83,12 +83,16 @@ TESSERA_FN void rocm_glu_up(rocm_glu_pair& g, const u8* wu, const float* suu, co
     g.up.sv = svu;
 }
 
-template <u32 R, u32 BOOK>
+template <u32 R, u32 BOOK, u32 W = 2048u>
 TESSERA_FN void rocm_glu_acc(
-    rocm_ptr_smem<R>& sm, const u32* row_ids, const float* x, const float* signs, const u8* w,
+    rocm_ptr_smem<R, W>& sm, const u32* row_ids, const float* x, const float* signs, const u8* w,
     const u8* mat, const float* sur, u32 n, u32 k, u32 repeat, u32 ob, u32 nr, u32 ks, u32 split,
     u32 ek, float (&acc0)[R], float (&acc1)[R]) {
-    ROCM_BY_WIDTH(ek, rocm_ptr_acc, BOOK, true, sm, row_ids, x, w, mat, sur, n, k, repeat, ob, nr, ks, split, acc0, acc1, signs)
+    if constexpr (W == 2304u) {
+        rocm_ptr_acc<9u, BOOK, true>(sm, row_ids, x, w, mat, sur, n, k, repeat, ob, nr, ks, split, acc0, acc1, signs);
+    } else {
+        ROCM_BY_WIDTH(ek, rocm_ptr_acc, BOOK, true, sm, row_ids, x, w, mat, sur, n, k, repeat, ob, nr, ks, split, acc0, acc1, signs)
+    }
 }
 
 // Sums split-K gate and up partials with SwiGLU.
@@ -116,8 +120,8 @@ TESSERA_FN void rocm_glu_reduce_strip(const float* part, const float* svg, const
 }
 
 // Up to R decode rows with optional fused split-K.
-template <u32 R, u32 BOOK>
-TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R>& sm, const u32* row_ids, const float* x,
+template <u32 R, u32 BOOK, u32 W = 2048u>
+TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R, W>& sm, const u32* row_ids, const float* x,
                              const float* signs, const rocm_glu_pair& g, float* out,
                              float* part_buf, u32* cnt, u32 rows, u32 n, u32 k, u32 repeat,
                              u32 gpost, float gcap, u32 upost, float ucap, u32 e, u32 ob, u32 nr,
@@ -165,23 +169,29 @@ TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
     }
 }
 
-template <u32 NT, u32 BOOK>
+template <u32 NT, u32 BOOK, u32 W = 2048u>
 TESSERA_FN void rocm_glu_pf_acc(
-    rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, const u8* mat, u32 n, u32 k, u32 ob,
+    rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w, const u8* mat, u32 n, u32 k, u32 ob,
     u32 st, u32 total_sub, u32 nr, u32 ek, trellis::v8f (&acc)[NT]) {
-    if (ek == 2u) rocm_pf_acc<2u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
-    else if (ek == 3u) rocm_pf_acc<3u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
-    else rocm_pf_acc<4u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    if constexpr (W == 2304u) {
+        rocm_pf_acc<9u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    } else if (ek == 4u) {
+        rocm_pf_acc<4u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    } else if (ek == 6u) {
+        rocm_pf_acc<6u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    } else {
+        rocm_pf_acc<8u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    }
 }
 
 // Grouped WMMA prefill: gate pass, then up pass.
-template <u32 NT, u32 BOOK>
+template <u32 NT, u32 BOOK, u32 W = 2048u>
 TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, const u8* wu,
                             const u32* meta, const float* svg, const float* svu, float* out,
                             u32 rows, u32 n, u32 k, u32 count, u32 gbits, u32 ubits, u32 gpost,
                             float gcap, u32 upost, float ucap) {
     constexpr u32 RP = 2u * NT;
-    __shared__ rocm_pf_smem<NT> sm;
+    __shared__ rocm_pf_smem<NT, W> sm;
     __shared__ u32 row_ids[16u * NT];
     rocm_glu_pair g;
     u32 ob, split, e, nr, st;
@@ -231,14 +241,14 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
 #define ROCM_GLU_RED_BOUNDS __launch_bounds__(ROCM_GLU_RED_THREADS)
 #endif
 
-#define ROCM_GLU_DEC_DEF(NAME, BOOK)                                                            \
+#define ROCM_GLU_DEC_DEF(NAME, BOOK, W)                                                         \
     extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                            \
         const float* x, const u8* wg, const u8* wu, const u32* ids, const float* sug,           \
         const float* svg, const float* suu, const float* svu, float* out, u32 rows, u32 n,      \
         u32 k, u32 count, u32 repeat, u32 first, u32 gbits, u32 ubits, u32 gpost, float gcap,   \
         u32 upost, float ucap, u32 ks, float* part, u32* cnt, const float* signs,               \
         u32 has_signs) {                                                                        \
-        __shared__ rocm_ptr_smem<1u> sm;                                                        \
+        __shared__ rocm_ptr_smem<1u, W> sm;                                                     \
         rocm_glu_pair g;                                                                        \
         u32 ob, split, r, e;                                                                    \
         if (!rocm_pick_start(wg, ids, out, rows, n, k, count, first, gbits, ks, ob, split, r,   \
@@ -257,13 +267,13 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
                                split);                                                          \
     }
 
-#define ROCM_GLU_GRP_DEF(NAME, BOOK)                                                            \
+#define ROCM_GLU_GRP_DEF(NAME, BOOK, W)                                                         \
     extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                            \
         const float* x, const u8* wg, const u8* wu, const u32* meta, const float* sug,          \
         const float* svg, const float* suu, const float* svu, float* out, u32 rows, u32 n,      \
         u32 k, u32 count, u32 repeat, u32, u32 gbits, u32 ubits, u32 gpost, float gcap,         \
         u32 upost, float ucap, u32 ks, const float* signs, u32 has_signs) {                     \
-        __shared__ rocm_ptr_smem<8u> sm;                                                        \
+        __shared__ rocm_ptr_smem<8u, W> sm;                                                     \
         __shared__ u32 row_ids[8];                                                              \
         rocm_glu_pair g;                                                                        \
         u32 ob, split, e, nr, st;                                                               \
@@ -280,12 +290,14 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
                                nr, ks, split);                                                  \
     }
 
-ROCM_GLU_DEC_DEF(rocm_pick_glu_pmcgxt, trellis::BOOK_PMCGX)
-ROCM_GLU_DEC_DEF(rocm_pick_glu_mul1t, trellis::BOOK_MUL1)
-ROCM_GLU_DEC_DEF(rocm_pick_glu_p16t, trellis::BOOK_PMUL1X_F16)
-ROCM_GLU_GRP_DEF(rocm_pick_glu_grpt, trellis::BOOK_PMCGX)
-ROCM_GLU_GRP_DEF(rocm_pick_glu_grpm1, trellis::BOOK_MUL1)
-ROCM_GLU_GRP_DEF(rocm_pick_glu_grpp16, trellis::BOOK_PMUL1X_F16)
+ROCM_GLU_DEC_DEF(rocm_pick_glu_pmcgxt, trellis::BOOK_PMCGX, 2048u)
+ROCM_GLU_DEC_DEF(rocm_pick_glu_mul1t, trellis::BOOK_MUL1, 2048u)
+ROCM_GLU_DEC_DEF(rocm_pick_glu_p16t, trellis::BOOK_PMUL1X_F16, 2048u)
+ROCM_GLU_DEC_DEF(rocm_pick_glu_p16k9, trellis::BOOK_PMUL1X_F16, 2304u)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_grpt, trellis::BOOK_PMCGX, 2048u)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_grpm1, trellis::BOOK_MUL1, 2048u)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_grpp16, trellis::BOOK_PMUL1X_F16, 2048u)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_gk9, trellis::BOOK_PMUL1X_F16, 2304u)
 #undef ROCM_GLU_DEC_DEF
 #undef ROCM_GLU_GRP_DEF
 
@@ -305,21 +317,23 @@ extern "C" __global__ ROCM_GLU_RED_BOUNDS void rocm_pick_glu_reduce(
                           ucap, lane);
 }
 
-#define ROCM_GLU_PF_DEF(NAME, NT, BOOK)                                                        \
+#define ROCM_GLU_PF_DEF(NAME, NT, BOOK, W)                                                     \
     extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                           \
         const u16* pre_g, const u16* pre_u, const u8* wg, const u8* wu, const u32* meta,       \
         const float* svg, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count,     \
         u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap) {                  \
-        rocm_glu_pf<NT, BOOK>(pre_g, pre_u, wg, wu, meta, svg, svu, out, rows, n, k, count,    \
-                              gbits, ubits, gpost, gcap, upost, ucap);                         \
+        rocm_glu_pf<NT, BOOK, W>(pre_g, pre_u, wg, wu, meta, svg, svu, out, rows, n, k, count, \
+                                 gbits, ubits, gpost, gcap, upost, ucap);                      \
     }
 
-ROCM_GLU_PF_DEF(rocm_pick_glu_pf16_pmcgx, 1u, trellis::BOOK_PMCGX)
-ROCM_GLU_PF_DEF(rocm_pick_glu_pf32_pmcgx, 2u, trellis::BOOK_PMCGX)
-ROCM_GLU_PF_DEF(rocm_glu_pf16_mul1, 1u, trellis::BOOK_MUL1)
-ROCM_GLU_PF_DEF(rocm_glu_pf32_mul1, 2u, trellis::BOOK_MUL1)
-ROCM_GLU_PF_DEF(rocm_glu_pf16_p16, 1u, trellis::BOOK_PMUL1X_F16)
-ROCM_GLU_PF_DEF(rocm_glu_pf32_p16, 2u, trellis::BOOK_PMUL1X_F16)
+ROCM_GLU_PF_DEF(rocm_pick_glu_pf16_pmcgx, 1u, trellis::BOOK_PMCGX, 2048u)
+ROCM_GLU_PF_DEF(rocm_pick_glu_pf32_pmcgx, 2u, trellis::BOOK_PMCGX, 2048u)
+ROCM_GLU_PF_DEF(rocm_glu_pf16_mul1, 1u, trellis::BOOK_MUL1, 2048u)
+ROCM_GLU_PF_DEF(rocm_glu_pf32_mul1, 2u, trellis::BOOK_MUL1, 2048u)
+ROCM_GLU_PF_DEF(rocm_glu_pf16_p16, 1u, trellis::BOOK_PMUL1X_F16, 2048u)
+ROCM_GLU_PF_DEF(rocm_glu_pf32_p16, 2u, trellis::BOOK_PMUL1X_F16, 2048u)
+ROCM_GLU_PF_DEF(rocm_glu_pf16_p16k9, 1u, trellis::BOOK_PMUL1X_F16, 2304u)
+ROCM_GLU_PF_DEF(rocm_glu_pf32_p16k9, 2u, trellis::BOOK_PMUL1X_F16, 2304u)
 #undef ROCM_GLU_PF_DEF
 #undef ROCM_GLU_BOUNDS
 #undef ROCM_GLU_RED_BOUNDS

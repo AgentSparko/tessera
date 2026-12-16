@@ -91,7 +91,7 @@ impl Default for E4m3Cache {
 }
 
 fn trellis_max_bytes(key: CacheKey) -> u64 {
-    let bits = if key.bits == 0 { 4u64 } else { key.bits as u64 };
+    let k2 = if key.bits == 0 { 8u64 } else { key.bits as u64 };
     let head = if key.bits == 0 {
         24u64.saturating_add((key.count as u64).saturating_mul(16))
     } else {
@@ -100,7 +100,7 @@ fn trellis_max_bytes(key: CacheKey) -> u64 {
     let weights = (key.count as u64)
         .saturating_mul(key.n as u64)
         .saturating_mul(key.k as u64);
-    head.saturating_add(weights.saturating_mul(bits) / 8).max(1)
+    head.saturating_add(weights.saturating_mul(k2) / 16).max(1)
 }
 
 impl State {

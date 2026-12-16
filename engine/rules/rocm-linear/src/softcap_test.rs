@@ -155,6 +155,27 @@ fn rocm_softcap_selection() {
         assert_eq!(names.len(), want_n, "signed m={m}: got {names:?}");
         assert!(!names.iter().any(|nm| nm.starts_with("map")));
     }
+    let k4p5 = named("trellis_k4p5_pmul1x_f16").unwrap();
+    let p_k9 = Pins::default()
+        .pin("gate_w", k4p5)
+        .pin("up_w", k4p5)
+        .pin("down_w", k4p5);
+    let dev_k9 = Device::guess(&Settings::default())
+        .on(rdna3_platform())
+        .pinned(p_k9);
+    for (m, want) in [
+        (1u64, "rocm_pick_glu_p16k9"),
+        (4, "rocm_pick_glu_gk9"),
+        (256, "rocm_glu_pf32_p16k9"),
+        (900, "rocm_pick_pf128_p16k9"),
+    ] {
+        let plan = lower(&g, 0, &[(Rows, m)], &dev_k9).unwrap();
+        let entries: Vec<_> = plan.steps.iter().map(|s| s.kernel.entry()).collect();
+        assert!(
+            entries.iter().any(|e| &**e == want),
+            "k4p5 m={m}: {entries:?}"
+        );
+    }
 }
 
 fn signs(n: usize, rng: &mut Noise) -> Vec<f32> {
@@ -169,7 +190,11 @@ fn rocm_softcap_parity() {
         return;
     };
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
-    for fname in ["trellis_mix_pmcgx", "trellis_mix_pmul1x_f16"] {
+    for fname in [
+        "trellis_mix_pmcgx",
+        "trellis_mix_pmul1x_f16",
+        "trellis_k4p5_pmul1x_f16",
+    ] {
         let mix_form = named(fname).unwrap();
         let pins = Pins::default()
             .pin("gate_w", mix_form)
@@ -190,10 +215,10 @@ fn rocm_softcap_parity() {
             (1, 4.0, 25.0, true),
             (100, 4.5, 22.0, false),
         ];
-        let cases = if fname == "trellis_mix_pmcgx" {
-            ALL
-        } else {
-            &ALL[..5]
+        let cases = match fname {
+            "trellis_mix_pmcgx" => ALL,
+            "trellis_mix_pmul1x_f16" => &ALL[..5],
+            _ => &ALL[..4],
         };
         for &(m, gcap, ucap, signs_in) in cases {
             let [ex, tk, h, f] = [8usize, 4, 256, 256];
@@ -223,7 +248,11 @@ fn rocm_softcap_parity() {
                     } else {
                         (h, f)
                     };
-                    let bytes = mixed_bytes([k_d, n_d], 2, &widths, rng);
+                    let bytes = if fname.contains("_mix_") {
+                        mixed_bytes([k_d, n_d], 2, &widths, rng)
+                    } else {
+                        crate::rocm_test::trellis_bytes(9, ex, [k_d, n_d], 2, false, rng)
+                    };
                     ws.push(Tensor::f32(vec![ex, n_d, k_d], mix_form.unpack_all(&bytes)));
                     packed.push(Some(Weight::Packed(mix_form, bytes)));
                 } else {
@@ -288,11 +317,11 @@ fn rocm_e4m3_pf_parity() {
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let make_uni = |bits: usize, r: &mut Noise| trellis_bytes(2 * bits, ex, [k, n], 2, false, r);
+    let make_uni = |k2: usize, r: &mut Noise| trellis_bytes(k2, ex, [k, n], 2, false, r);
 
     for (bits, bytes) in cases![
-        (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)); (2, make_uni(2, &mut rng));
-        (3, make_uni(3, &mut rng)); (4, make_uni(4, &mut rng))
+        (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)); (4, make_uni(4, &mut rng));
+        (6, make_uni(6, &mut rng)); (8, make_uni(8, &mut rng))
     ] {
         let dw = ctx.alloc(bytes.len()).unwrap();
         let adj = ctx.alloc(4096).unwrap();

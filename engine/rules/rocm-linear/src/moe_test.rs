@@ -48,6 +48,29 @@ fn rocm_picked_parity() {
     }
 }
 
+#[test]
+fn rocm_k4p5_parity() {
+    let Some(mut env) = gpu_env(43) else {
+        return;
+    };
+    for (opts, m) in [
+        ((true, true, 0u32, 1u32), 1u64),
+        ((true, false, 1, 2), 4),
+        ((true, true, 0, 1), 16),
+        ((true, false, 1, 2), 32),
+        ((true, true, 2, 1), 65),
+    ] {
+        check_picked_trellis(
+            "trellis_k4p5_pmul1x_f16",
+            None,
+            [8, 4, 256, 256],
+            opts,
+            m,
+            &mut env,
+        );
+    }
+}
+
 fn check_picked_trellis(
     fname: &str,
     widths: Option<&[u32]>,

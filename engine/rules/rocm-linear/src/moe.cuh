@@ -11,10 +11,10 @@ using namespace tessera;
 namespace {
 
 // Decode LDS: ping-pong weights and inputs, or output rows.
-template <u32 R>
+template <u32 R, u32 W = 2048u>
 union alignas(16) rocm_ptr_smem {
     struct {
-        u32 wtiles[2][2048];
+        u32 wtiles[2][W];
         _Float16 xs[2][R][128];
     } k;
     float out[R][128];
@@ -27,10 +27,10 @@ TESSERA_FN u32 rocm_max_tiles(u32 rows, u32 count, u32 bm) {
 }
 
 // Grouped prefill LDS: ping-pong weights, scratch, or output block.
-template <u32 NT>
+template <u32 NT, u32 W = 2048u>
 union alignas(16) rocm_pf_smem {
     struct {
-        u32 wtiles[2][2048];
+        u32 wtiles[2][W];
         u32 w_lds[8][128];
     } k;
     float out[(NT > 1u ? 32u : 16u)][128];
@@ -43,27 +43,34 @@ struct rocm_walk {
     bool aligned;
 };
 
-template <u32 K>
+template <u32 K2>
 TESSERA_FN rocm_walk rocm_walk_init(const u8* w, const u8* mat, u32 n, u32 k, u32 ob) {
     bool in_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 local = in_side ? (u64(ob) * 64u) : (u64(ob) * (k >> 1u));
-    const u8* gb = mat + local * (32u * K);
-    u64 sG = (in_side ? u64(n >> 1u) : 64ull) * u64(32u * K);
+    const u8* gb = mat + local * (16u * K2);
+    u64 sG = (in_side ? u64(n >> 1u) : 64ull) * u64(16u * K2);
     return {gb, sG, k >> 7u, (reinterpret_cast<u64>(gb) & 15ull) == 0ull};
 }
 
-// Matrix `e` base pointer and code width.
-TESSERA_FN const u8* rocm_picked_mat(const u8* w, u32 n, u32 k, u32 bits, u32 e, u32& ek) {
-    if (bits == 0u) {
+// Matrix `e` base pointer and half-bit width.
+TESSERA_FN const u8* rocm_picked_mat(const u8* w, u32 n, u32 k, u32 k2, u32 e, u32& ek2) {
+    if (k2 == 0u) {
         const u8* meta = w + trellis::MIX_TABLE + u64(e) * trellis::MIX_ROW;
-        ek = *reinterpret_cast<const u32*>(meta + 8u);
+        ek2 = 2u * (*reinterpret_cast<const u32*>(meta + 8u));
         return w + *reinterpret_cast<const u64*>(meta);
     }
-    ek = bits;
+    ek2 = k2;
     if (trellis::word(w, 8u) & trellis::PAGED) {
         return w + *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u);
     }
-    return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(32u * bits);
+    return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * k2);
+}
+
+// Word map for half-bit width `K2`.
+template <u32 K2>
+TESSERA_FN trellis::word_map rocm_map_k2(u32 lane) {
+    if constexpr (K2 % 2u == 0u) return trellis::map_word<K2 / 2u>(lane);
+    else return trellis::map_word_pair<K2>(lane);
 }
 
 // Rotates four input lanes if turned and stages f16.
@@ -86,21 +93,25 @@ TESSERA_FN void rocm_stage_x(float v[4], const float sc[4], const float sg[4], b
 }
 
 // Decodes one K-block for the first `NR` of `R` rows.
-template <u32 K, u32 BOOK, u32 R, u32 NR>
+template <u32 K2, u32 BOOK, u32 R, u32 NR>
 TESSERA_FN void rocm_ptr_u_loop(const u32* wtile, const _Float16 (&xs)[R][128],
                                 const trellis::word_map& wm, u32 j, u32 lane, u32 p, u32 nr,
                                 float (&acc0)[R], float (&acc1)[R]) {
-    constexpr u32 TW = 8u * K;
+    constexpr u32 TW = 4u * K2;
 #pragma clang loop unroll(disable)
     for (u32 u = 0u; u < 8u; u++) {
         u32 fa[4];
-#if defined(__GFX12__)
         const u32* tw = &wtile[(u * 8u + j) * TW];
-        trellis::decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, fa);
+        if constexpr (K2 % 2u != 0u) {
+            trellis::decode_tile_k2<K2, BOOK>(tw, wm, fa);
+        } else {
+#if defined(__GFX12__)
+            trellis::decode_words<K2 / 2u, BOOK>(tw[wm.i0], tw[wm.i1], wm, fa);
 #else
-        u32 raw = (K == 4u || lane < TW) ? wtile[(u * 8u + j) * TW + lane] : 0u;
-        trellis::decode_word<K, BOOK>(raw, wm, fa);
+            u32 raw = (K2 == 8u || lane < TW) ? tw[lane] : 0u;
+            trellis::decode_word<K2 / 2u, BOOK>(raw, wm, fa);
 #endif
+        }
         u32 xoff = u * 16u + (p << 2u);
 #pragma unroll
         for (u32 ri = 0u; ri < NR; ri++) {
@@ -119,24 +130,24 @@ TESSERA_FN u32 rocm_ptr_row(const u32* row_ids, u32 i) {
 }
 
 // Sums up to R decode rows over K split `split`.
-template <u32 K, u32 BOOK, bool TURNED, u32 R>
-TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const float* x, const u8* w,
-                             const u8* mat, const float* sur, u32 n, u32 k, u32 repeat, u32 ob,
-                             u32 nr, u32 ks, u32 split, float (&acc0)[R], float (&acc1)[R],
-                             const float* signs = nullptr) {
+template <u32 K2, u32 BOOK, bool TURNED, u32 R, u32 W = 2048u>
+TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R, W>& sm, const u32* row_ids, const float* x,
+                             const u8* w, const u8* mat, const float* sur, u32 n, u32 k,
+                             u32 repeat, u32 ob, u32 nr, u32 ks, u32 split, float (&acc0)[R],
+                             float (&acc1)[R], const float* signs = nullptr) {
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, p = lane & 3u;
-    rocm_walk wk = rocm_walk_init<K>(w, mat, n, k, ob);
+    rocm_walk wk = rocm_walk_init<K2>(w, mat, n, k, ob);
     u32 b0 = (split * wk.blk_per) / ks, b1 = ((split + 1u) * wk.blk_per) / ks;
     wk.gb += u64(b0) * wk.sG;
-    trellis::word_map wm = trellis::map_word<K>(lane);
+    trellis::word_map wm = rocm_map_k2<K2>(lane);
     const float* xr = (j < nr) ? (x + u64(rocm_ptr_row<R>(row_ids, j) / repeat) * k) : nullptr;
     u32 put = ((lane >> 2u) << 4u) + ((lane & 1u) << 3u) + (lane & 2u);
     bool has_sg = (signs != nullptr);
-    u32 nw[8];
+    u32 nw[trellis::blk_regs<K2>];
     float xv[4], sc[4], sg[4];
     if (b0 < b1) {
-        trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
-        trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
+        trellis::blk_load_k2<K2>(wk.gb, tid, wk.aligned, nw);
+        trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[0]);
         if (j < nr) {
             u32 col = (b0 << 7u) + (lane << 2u);
             trellis::load4(xr + col, xv);
@@ -155,7 +166,7 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
         u32 cur = (ib - b0) & 1u, nxt = cur ^ 1u;
         if (ib + 1u < b1) {
             wk.gb += wk.sG;
-            trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
+            trellis::blk_load_k2<K2>(wk.gb, tid, wk.aligned, nw);
             if (j < nr) {
                 u32 col = ((ib + 1u) << 7u) + (lane << 2u);
                 trellis::load4(xr + col, xv);
@@ -165,19 +176,19 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
         }
         const u32* wt = sm.k.wtiles[cur];
         if constexpr (R == 1u) {
-            rocm_ptr_u_loop<K, BOOK, R, 1u>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
+            rocm_ptr_u_loop<K2, BOOK, R, 1u>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
         } else {
             if (nr == 1u) {
-                rocm_ptr_u_loop<K, BOOK, R, 1u>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
+                rocm_ptr_u_loop<K2, BOOK, R, 1u>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
             } else if (nr <= R / 2u) {
-                rocm_ptr_u_loop<K, BOOK, R, R / 2u>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0,
-                                                    acc1);
+                rocm_ptr_u_loop<K2, BOOK, R, R / 2u>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0,
+                                                     acc1);
             } else {
-                rocm_ptr_u_loop<K, BOOK, R, R>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
+                rocm_ptr_u_loop<K2, BOOK, R, R>(wt, sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
             }
         }
         if (ib + 1u < b1) {
-            trellis::blk_store<K>(nw, tid, sm.k.wtiles[nxt]);
+            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[nxt]);
             if (j < nr) rocm_stage_x<TURNED>(xv, sc, sg, has_sg, &sm.k.xs[nxt][j][put]);
             prim::lds_barrier();
         }
@@ -215,8 +226,8 @@ TESSERA_FN void rocm_ptr_part(float* out, const u32* row_ids, u32 rows, u32 n, u
 }
 
 // Stages the sums of up to R rows in `sm.out`.
-template <u32 R>
-TESSERA_FN void rocm_ptr_stage(rocm_ptr_smem<R>& sm, u32 nr, const float (&acc0)[R],
+template <u32 R, u32 W = 2048u>
+TESSERA_FN void rocm_ptr_stage(rocm_ptr_smem<R, W>& sm, u32 nr, const float (&acc0)[R],
                                const float (&acc1)[R]) {
     u32 lane = threadIdx.x & 31u, lcol = ((threadIdx.x >> 5u) << 4u) + (lane >> 2u);
     prim::lds_barrier();
@@ -272,17 +283,24 @@ TESSERA_FN u16 rocm_pack_e4m3x2_fast(u32 h2) {
         prim::from_fp16(static_cast<u16>(h2 >> 16u)) * bs, 0u, false));
 }
 
-// Decodes 16x16 E4M3 tile into XOR-swizzled LDS slot.
-template <u32 K, u32 BOOK>
-TESSERA_FN void rocm_decode_wmma_fp8_store(u32 a, u32 b, const trellis::word_map& wm, u32 lane,
-                                           u32* w_lds) {
-    u32 fa[4], g = lane >> 2u, p = lane & 3u;
-    trellis::decode_words<K, BOOK, false>(a, b, wm, fa);
+// Stores decoded 16x16 E4M3 tile into XOR-swizzled LDS slot.
+template <u32 BOOK>
+TESSERA_FN void rocm_store_fp8_frag(const u32 fa[4], u32 lane, u32* w_lds) {
+    u32 g = lane >> 2u, p = lane & 3u;
     u16* w16 = reinterpret_cast<u16*>(w_lds);
     w16[g * 8u + p] = rocm_pack_e4m3x2_fast<BOOK>(fa[0]);
     w16[(g + 8u) * 8u + p + 4u] = rocm_pack_e4m3x2_fast<BOOK>(fa[1]);
     w16[g * 8u + p + 4u] = rocm_pack_e4m3x2_fast<BOOK>(fa[2]);
     w16[(g + 8u) * 8u + p] = rocm_pack_e4m3x2_fast<BOOK>(fa[3]);
+}
+
+// Decodes 16x16 E4M3 tile into XOR-swizzled LDS slot.
+template <u32 K2, u32 BOOK>
+TESSERA_FN void rocm_decode_wmma_fp8_store(u32 a, u32 b, const trellis::word_map& wm, u32 lane,
+                                           u32* w_lds) {
+    u32 fa[4];
+    trellis::decode_words<K2 / 2u, BOOK, false>(a, b, wm, fa);
+    rocm_store_fp8_frag<BOOK>(fa, lane, w_lds);
 }
 
 TESSERA_FN prim::wmma_fp8 rocm_decode_wmma_fp8_load(u32 lane, const u32* w_lds) {
@@ -305,10 +323,17 @@ TESSERA_FN void rocm_scale_acc8(trellis::v8f& acc, trellis::v8f tmp, const float
 }
 #else
 // Decodes one 16x16 tile into an RDNA WMMA fragment.
-template <u32 K, u32 BOOK>
-TESSERA_FN trellis::wmma_frag rocm_decode_wmma(u32 raw, const trellis::word_map& wm, u32 lane, u32* w_lds) {
+template <u32 K2, u32 BOOK>
+TESSERA_FN trellis::wmma_frag rocm_decode_wmma(const u32* tw, const trellis::word_map& wm, u32 lane,
+                                               u32* w_lds) {
     u32 fa[4], g = lane >> 2u, p = lane & 3u, sw = g & 4u, r = lane & 15u;
-    trellis::decode_word<K, BOOK>(raw, wm, fa);
+    if constexpr (K2 % 2u != 0u) {
+        trellis::decode_tile_k2<K2, BOOK>(tw, wm, fa);
+    } else {
+        constexpr u32 TW = 4u * K2;
+        u32 raw = (K2 == 8u || lane < TW) ? tw[lane] : 0u;
+        trellis::decode_word<K2 / 2u, BOOK>(raw, wm, fa);
+    }
     w_lds[g * 8u + (p ^ sw)] = fa[0]; w_lds[(g + 8u) * 8u + (p ^ sw)] = fa[1];
     w_lds[g * 8u + ((p + 4u) ^ sw)] = fa[2]; w_lds[(g + 8u) * 8u + ((p + 4u) ^ sw)] = fa[3];
     asm volatile("" ::: "memory");
@@ -317,20 +342,21 @@ TESSERA_FN trellis::wmma_frag rocm_decode_wmma(u32 raw, const trellis::word_map&
 #endif
 
 // Sums grouped-expert WMMA tiles over packed subtiles.
-template <u32 K, u32 BOOK, u32 NT>
-TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, const u8* mat, u32 n,
-                            u32 k, u32 ob, u32 st, u32 total_sub, u32 nr, trellis::v8f (&acc)[NT]) {
-    constexpr u32 TW = 8u * K, PRE_T = (NT > 4u) ? 4u : NT;
+template <u32 K2, u32 BOOK, u32 NT, u32 W = 2048u>
+TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w, const u8* mat,
+                            u32 n, u32 k, u32 ob, u32 st, u32 total_sub, u32 nr,
+                            trellis::v8f (&acc)[NT]) {
+    constexpr u32 TW = 4u * K2, PRE_T = (NT > 4u) ? 4u : NT;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, rem_t = (nr + 15u) >> 4u;
     bool full_m = rem_t >= NT;
-    rocm_walk wk = rocm_walk_init<K>(w, mat, n, k, ob);
-    u32 nw[8], *w_buf = sm.k.w_lds[j];
+    rocm_walk wk = rocm_walk_init<K2>(w, mat, n, k, ob);
+    u32 nw[trellis::blk_regs<K2>], *w_buf = sm.k.w_lds[j];
     if (wk.blk_per > 0u) {
-        trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
-        trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
+        trellis::blk_load_k2<K2>(wk.gb, tid, wk.aligned, nw);
+        trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[0]);
         prim::lds_barrier();
     }
-    trellis::word_map wm = trellis::map_word<K>(lane);
+    trellis::word_map wm = rocm_map_k2<K2>(lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti] = (trellis::v8f){0, 0, 0, 0, 0, 0, 0, 0};
 #if defined(__GFX12__)
@@ -346,17 +372,25 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
     u64 ib_stride = u64(total_sub) * SUB_ELEMS;
     for (u32 ib = 0u; ib < wk.blk_per; ib++) {
         u32 cur = ib & 1u;
-        if (ib + 1u < wk.blk_per) { wk.gb += wk.sG; trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw); }
+        if (ib + 1u < wk.blk_per) { wk.gb += wk.sG; trellis::blk_load_k2<K2>(wk.gb, tid, wk.aligned, nw); }
 #if defined(__GFX12__)
         prim::wmma_fp8 wf[8];
 #pragma unroll
         for (u32 u = 0u; u < 8u; u += 2u) {
             const u32* tw0 = &sm.k.wtiles[cur][(u * 8u + j) * TW];
             const u32* tw1 = &sm.k.wtiles[cur][((u + 1u) * 8u + j) * TW];
-            u32 a0 = tw0[wm.i0], b0 = tw0[wm.i1];
-            u32 a1 = tw1[wm.i0], b1 = tw1[wm.i1];
-            rocm_decode_wmma_fp8_store<K, BOOK>(a0, b0, wm, lane, w_buf);
-            rocm_decode_wmma_fp8_store<K, BOOK>(a1, b1, wm, lane, w_buf + 64u);
+            if constexpr (K2 % 2u != 0u) {
+                u32 fa0[4], fa1[4];
+                trellis::decode_tile_k2<K2, BOOK>(tw0, wm, fa0);
+                trellis::decode_tile_k2<K2, BOOK>(tw1, wm, fa1);
+                rocm_store_fp8_frag<BOOK>(fa0, lane, w_buf);
+                rocm_store_fp8_frag<BOOK>(fa1, lane, w_buf + 64u);
+            } else {
+                u32 a0 = tw0[wm.i0], b0 = tw0[wm.i1];
+                u32 a1 = tw1[wm.i0], b1 = tw1[wm.i1];
+                rocm_decode_wmma_fp8_store<K2, BOOK>(a0, b0, wm, lane, w_buf);
+                rocm_decode_wmma_fp8_store<K2, BOOK>(a1, b1, wm, lane, w_buf + 64u);
+            }
             asm volatile("" ::: "memory");
             wf[u] = rocm_decode_wmma_fp8_load(lane, w_buf);
             wf[u + 1u] = rocm_decode_wmma_fp8_load(lane, w_buf + 64u);
@@ -396,8 +430,8 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
             for (u32 s = 0u; s < PRE_T; s++) {
                 if (full_m || s < rem_t) xh[s] = *reinterpret_cast<const pf_frag*>(xp + u64(s) * SUB_ELEMS);
             }
-            u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
-            pf_frag wf = rocm_decode_wmma<K, BOOK>(raw, wm, lane, w_buf);
+            const u32* tw = &sm.k.wtiles[cur][(u * 8u + j) * TW];
+            pf_frag wf = rocm_decode_wmma<K2, BOOK>(tw, wm, lane, w_buf);
             constexpr u32 NG = (NT + PRE_T - 1u) / PRE_T;
 #pragma unroll
             for (u32 h = 0u; h < NG; h++) {
@@ -424,7 +458,7 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
         }
 #endif
         pre_p += ib_stride;
-        if (ib + 1u < wk.blk_per) { trellis::blk_store<K>(nw, tid, sm.k.wtiles[cur ^ 1u]); prim::lds_barrier(); }
+        if (ib + 1u < wk.blk_per) { trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[cur ^ 1u]); prim::lds_barrier(); }
     }
 #if !defined(__GFX12__)
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
@@ -436,8 +470,8 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
 }
 
 // Stages the WMMA tiles of output pass `q` in `sm.out`.
-template <u32 NT>
-TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT>& sm, const trellis::v8f (&acc)[NT], u32 q) {
+template <u32 NT, u32 W = 2048u>
+TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT, W>& sm, const trellis::v8f (&acc)[NT], u32 q) {
     constexpr u32 PT = (NT > 1u) ? 2u : 1u;
     u32 j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     prim::lds_barrier();
@@ -452,11 +486,11 @@ TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT>& sm, const trellis::v8f (&acc)[NT
     prim::lds_barrier();
 }
 
-// Calls FN for trellis width EK.
+// Calls FN for whole-bit trellis half-width EK.
 #define ROCM_BY_WIDTH(EK, FN, BOOK, TURNED, ...)            \
-    if (EK == 2u) FN<2u, BOOK, TURNED>(__VA_ARGS__);        \
-    else if (EK == 3u) FN<3u, BOOK, TURNED>(__VA_ARGS__);   \
-    else FN<4u, BOOK, TURNED>(__VA_ARGS__);
+    if (EK == 4u) FN<4u, BOOK, TURNED>(__VA_ARGS__);        \
+    else if (EK == 6u) FN<6u, BOOK, TURNED>(__VA_ARGS__);   \
+    else FN<8u, BOOK, TURNED>(__VA_ARGS__);
 
 // Resolves expert matrix and zeros off-rank output rows.
 TESSERA_FN bool rocm_pick_start(const u8* w, const u32* ids, float* out, u32 rows, u32 n, u32 k,

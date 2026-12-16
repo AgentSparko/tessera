@@ -11,13 +11,14 @@ use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_form_half, parse_mix_half};
 
-/// Parses ROCm-supported whole-bit and mixed picked trellis forms.
+/// Parses ROCm-supported picked trellis forms as `(2*k, book)`.
 pub(crate) fn parse_rocm_moe(name: &str) -> Option<(u32, u32)> {
     parse_form(name)
+        .map(|(k, b)| (2 * k, b))
         .or_else(|| parse_mix_half(name).map(|b| (0, b)))
         .or_else(|| {
             let (k2, book) = parse_form_half(name)?;
-            (book == 3 && k2.is_multiple_of(2) && matches!(k2 / 2, 2..=4)).then_some((k2 / 2, book))
+            (book == 3 && matches!(k2, 4 | 6 | 8 | 9)).then_some((k2, book))
         })
 }
 
@@ -78,16 +79,26 @@ pub(crate) fn pick_ks(knobs: &Knobs, target: Target<'_>, s: &Coded) -> usize {
     best
 }
 
-fn decode_entry(s: &Coded, book: u32, grouped: bool) -> &'static str {
-    match (grouped, s.turned, book) {
-        (false, true, 2) => "rocm_pick_pmcgx_t",
-        (false, true, 1) => "rocm_pick_mul1_t",
-        (false, true, 3) => "rocm_pick_p16_t",
-        (false, _, _) => "rocm_pick_gen",
-        (true, true, 2) => "rocm_pick_grp_pmcgxt",
-        (true, true, 1) => "rocm_pick_grp_mul1t",
-        (true, true, 3) => "rocm_pick_grp_p16t",
-        (true, _, _) => "rocm_pick_grp_gen",
+pub(crate) fn decode_smem(k2: u32) -> usize {
+    if k2 == 9 {
+        18 * 1024 + 512
+    } else {
+        DECODE_SMEM
+    }
+}
+
+fn decode_entry(s: &Coded, k2: u32, book: u32, grouped: bool) -> &'static str {
+    match (grouped, s.turned, book, k2) {
+        (false, true, 2, _) => "rocm_pick_pmcgx_t",
+        (false, true, 1, _) => "rocm_pick_mul1_t",
+        (false, true, 3, 9) => "rocm_pick_p16k9_t",
+        (false, true, 3, _) => "rocm_pick_p16_t",
+        (false, _, _, _) => "rocm_pick_gen",
+        (true, true, 2, _) => "rocm_pick_grp_pmcgxt",
+        (true, true, 1, _) => "rocm_pick_grp_mul1t",
+        (true, true, 3, 9) => "rocm_pick_grp_p16k9",
+        (true, true, 3, _) => "rocm_pick_grp_p16t",
+        (true, _, _, _) => "rocm_pick_grp_gen",
     }
 }
 
@@ -105,28 +116,32 @@ fn decode_name(s: &Coded, grouped: bool, ks: usize) -> &'static str {
 }
 
 fn prefill_entry(k: &RocmPickedPrefill) -> &'static str {
-    match (k.site.turned, k.book, k.bm) {
-        (true, 2, 16) => "rocm_pick_pf16_pmcgx",
-        (true, 2, 32) => "rocm_pick_pf32_pmcgx",
-        (true, 2, 64) => "rocm_pick_pf64_pmcgx",
-        (true, 2, _) => "rocm_pick_pf128_pmcgx",
-        (true, 1, 16) => "rocm_pick_pf16_mul1",
-        (true, 1, 32) => "rocm_pick_pf32_mul1",
-        (true, 1, 64) => "rocm_pick_pf64_mul1",
-        (true, 1, _) => "rocm_pick_pf128_mul1",
-        (true, 3, 16) => "rocm_pick_pf16_p16",
-        (true, 3, 32) => "rocm_pick_pf32_p16",
-        (true, 3, 64) => "rocm_pick_pf64_p16",
-        (true, 3, _) => "rocm_pick_pf128_p16",
-        (_, _, 16) => "rocm_pick_pf16_gen",
-        (_, _, 32) => "rocm_pick_pf32_gen",
-        (_, _, 64) => "rocm_pick_pf64_gen",
+    match (k.site.turned, k.book, k.bits, k.bm) {
+        (true, 2, _, 16) => "rocm_pick_pf16_pmcgx",
+        (true, 2, _, 32) => "rocm_pick_pf32_pmcgx",
+        (true, 2, _, 64) => "rocm_pick_pf64_pmcgx",
+        (true, 2, _, _) => "rocm_pick_pf128_pmcgx",
+        (true, 1, _, 16) => "rocm_pick_pf16_mul1",
+        (true, 1, _, 32) => "rocm_pick_pf32_mul1",
+        (true, 1, _, 64) => "rocm_pick_pf64_mul1",
+        (true, 1, _, _) => "rocm_pick_pf128_mul1",
+        (true, 3, 9, 16) => "rocm_pick_pf16_p16k9",
+        (true, 3, 9, 32) => "rocm_pick_pf32_p16k9",
+        (true, 3, 9, 64) => "rocm_pick_pf64_p16k9",
+        (true, 3, 9, _) => "rocm_pick_pf128_p16k9",
+        (true, 3, _, 16) => "rocm_pick_pf16_p16",
+        (true, 3, _, 32) => "rocm_pick_pf32_p16",
+        (true, 3, _, 64) => "rocm_pick_pf64_p16",
+        (true, 3, _, _) => "rocm_pick_pf128_p16",
+        (_, _, _, 16) => "rocm_pick_pf16_gen",
+        (_, _, _, 32) => "rocm_pick_pf32_gen",
+        (_, _, _, 64) => "rocm_pick_pf64_gen",
         _ => "rocm_pick_pf128_gen",
     }
 }
 
-pub(crate) fn tile_smem(bm: usize) -> usize {
-    20 * 1024 + 4 * bm
+pub(crate) fn tile_smem(bm: usize, k2: u32) -> usize {
+    (if k2 == 9 { 22 } else { 20 }) * 1024 + 4 * bm
 }
 
 pub(crate) fn tile_key(s: &Coded, bm: usize, ks: usize) -> u64 {
@@ -162,7 +177,7 @@ pub(crate) fn split_load(mut load: Load, s: &Coded, ks: usize) -> Load {
 }
 
 /// Load of one grouped tile. Split tiles skip post-ops.
-fn tile_load(s: &Coded, bm: usize, ks: usize, mut reads: Vec<f64>) -> Load {
+fn tile_load(s: &Coded, bm: usize, k2: u32, ks: usize, mut reads: Vec<f64>) -> Load {
     if ks == 1 {
         post_reads(s, &mut reads);
     }
@@ -172,7 +187,7 @@ fn tile_load(s: &Coded, bm: usize, ks: usize, mut reads: Vec<f64>) -> Load {
         reads,
         written: (4 * s.rows * s.n) as f64,
         flight: 1024.0,
-        group_bytes: tile_smem(bm) as f64,
+        group_bytes: tile_smem(bm, k2) as f64,
         ..Load::default()
     };
     split_load(load, s, ks)
@@ -211,13 +226,13 @@ fn decode_launches(
     work = self.site.rows * self.site.n * self.site.k,
     accepts = self.site.accepts(input, form),
     emits = self.site.emits(form),
-    needs = rocm_needs(DECODE_SMEM, THREADS, false),
+    needs = rocm_needs(decode_smem(self.bits), THREADS, false),
     order = Order::PerConfig,
     source = rocm_source(
         rocm_moe_source(),
         "ROCM_MOE_WAVES",
         self.min_blocks,
-        decode_entry(&self.site, self.book, false),
+        decode_entry(&self.site, self.bits, self.book, false),
     ),
     launches = decode_launches(&self.site, step, self.bits, self.book, self.ks, self.site.rows),
     load = decode_load,
@@ -234,7 +249,7 @@ struct RocmPickedDecode {
 
 fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     let mut load = k.site.load(BLOCK, THREADS);
-    load.group_bytes = DECODE_SMEM as f64;
+    load.group_bytes = decode_smem(k.bits) as f64;
     Some(split_load(load, &k.site, k.ks))
 }
 
@@ -327,13 +342,13 @@ fn mix_launches(k: &RocmPickedMix, step: &Step) -> Vec<Launch> {
     work = self.site.rows * self.site.n * self.site.k,
     accepts = grouped_accepts,
     emits = self.site.emits(form),
-    needs = rocm_needs(tile_smem(GROUPED_BM), THREADS, false),
+    needs = rocm_needs(tile_smem(GROUPED_BM, self.bits), THREADS, false),
     order = Order::PerConfig,
     source = rocm_source(
         rocm_moe_source(),
         "ROCM_MOE_WAVES",
         self.min_blocks,
-        decode_entry(&self.site, self.book, true),
+        decode_entry(&self.site, self.bits, self.book, true),
     ),
     launches = decode_launches(&self.site, step, self.bits, self.book, self.ks, max_pick_tiles(self.site.rows, self.site.count, GROUPED_BM)),
     load = grouped_load,
@@ -370,7 +385,7 @@ fn grouped_load(k: &RocmPickedGrouped, _: usize) -> Option<Load> {
             reads.push((4 * active * s.n) as f64);
         }
     }
-    Some(tile_load(&s, GROUPED_BM, k.ks, reads))
+    Some(tile_load(&s, GROUPED_BM, k.bits, k.ks, reads))
 }
 
 const PREP_SMEM: usize = 4 * 1024;
@@ -383,7 +398,7 @@ const PREP_SMEM: usize = 4 * 1024;
     work = self.site.rows * self.site.n * self.site.k,
     accepts = prefill_accepts,
     emits = self.site.emits(form),
-    needs = rocm_needs(tile_smem(self.bm), THREADS, true),
+    needs = rocm_needs(tile_smem(self.bm, self.bits), THREADS, true),
     order = Order::PerConfig,
     source = rocm_source(
         rocm_moe_source(),
@@ -423,7 +438,7 @@ fn prefill_load(k: &RocmPickedPrefill, _: usize) -> Option<Load> {
     if s.turned {
         reads.push((4 * s.count * s.n) as f64);
     }
-    Some(tile_load(&s, k.bm, 1, reads))
+    Some(tile_load(&s, k.bm, k.bits, 1, reads))
 }
 
 fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
@@ -761,7 +776,7 @@ pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
         return None;
     }
     let (bits, book) = parse_rocm_moe(site.form.name())?;
-    if !matches!(book, 1..=3) {
+    if !matches!(book, 1..=3) || bits == 9 {
         return None;
     }
     let target = plan_target(tree, site.rows);
@@ -823,6 +838,9 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (bits, book) = parse_rocm_moe(site.form.name())?;
+    if bits == 9 && !site.turned {
+        return None;
+    }
     if let Some(glu) = crate::moe_glu::propose_glu(tree, &site, &reads, bits, book) {
         return Some(glu);
     }

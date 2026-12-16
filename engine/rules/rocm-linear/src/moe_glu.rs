@@ -1,7 +1,7 @@
 //! Rotated PMCGX picked trellis gate, up and SwiGLU fusion.
 
 use crate::moe::{
-    DECODE_SMEM, GROUPED_BM, MAX_GROUP_EXPERTS, MOE_LOCAL, RocmPickPrep, RocmPickedPrefill,
+    GROUPED_BM, MAX_GROUP_EXPERTS, MOE_LOCAL, RocmPickPrep, RocmPickedPrefill, decode_smem,
     group_draft, max_pick_subtiles, max_pick_tiles, meta_len, parse_rocm_moe, pick_ks, prefill_bm,
     split_load, tile_shape, tile_smem,
 };
@@ -33,25 +33,33 @@ fn glu_name(bm: usize, ks: usize) -> &'static str {
     }
 }
 
-fn glu_entry(bm: usize, book: u32) -> &'static str {
-    match (book, bm) {
-        (1, 0) => "rocm_pick_glu_mul1t",
-        (1, GROUPED_BM) => "rocm_pick_glu_grpm1",
-        (1, 16) => "rocm_glu_pf16_mul1",
-        (1, _) => "rocm_glu_pf32_mul1",
-        (3, 0) => "rocm_pick_glu_p16t",
-        (3, GROUPED_BM) => "rocm_pick_glu_grpp16",
-        (3, 16) => "rocm_glu_pf16_p16",
-        (3, _) => "rocm_glu_pf32_p16",
-        (_, 0) => "rocm_pick_glu_pmcgxt",
-        (_, GROUPED_BM) => "rocm_pick_glu_grpt",
-        (_, 16) => "rocm_pick_glu_pf16_pmcgx",
+fn glu_entry(bm: usize, book: u32, k2: u32) -> &'static str {
+    match (book, k2, bm) {
+        (1, _, 0) => "rocm_pick_glu_mul1t",
+        (1, _, GROUPED_BM) => "rocm_pick_glu_grpm1",
+        (1, _, 16) => "rocm_glu_pf16_mul1",
+        (1, _, _) => "rocm_glu_pf32_mul1",
+        (3, 9, 0) => "rocm_pick_glu_p16k9",
+        (3, 9, GROUPED_BM) => "rocm_pick_glu_gk9",
+        (3, 9, 16) => "rocm_glu_pf16_p16k9",
+        (3, 9, _) => "rocm_glu_pf32_p16k9",
+        (3, _, 0) => "rocm_pick_glu_p16t",
+        (3, _, GROUPED_BM) => "rocm_pick_glu_grpp16",
+        (3, _, 16) => "rocm_glu_pf16_p16",
+        (3, _, _) => "rocm_glu_pf32_p16",
+        (_, _, 0) => "rocm_pick_glu_pmcgxt",
+        (_, _, GROUPED_BM) => "rocm_pick_glu_grpt",
+        (_, _, 16) => "rocm_pick_glu_pf16_pmcgx",
         _ => "rocm_pick_glu_pf32_pmcgx",
     }
 }
 
-fn glu_smem(bm: usize) -> usize {
-    if bm == 0 { DECODE_SMEM } else { tile_smem(bm) }
+fn glu_smem(bm: usize, k2: u32) -> usize {
+    if bm == 0 {
+        decode_smem(k2)
+    } else {
+        tile_smem(bm, k2)
+    }
 }
 
 /// Gate with SiLU, up, and their product per expert.
@@ -62,13 +70,13 @@ fn glu_smem(bm: usize) -> usize {
     work = 2 * self.gate.rows * self.gate.n * self.gate.k,
     accepts = glu_accepts,
     emits = self.gate.emits(form),
-    needs = rocm_needs(glu_smem(self.bm), THREADS, self.bm > GROUPED_BM),
+    needs = rocm_needs(glu_smem(self.bm, self.gbits), THREADS, self.bm > GROUPED_BM),
     order = Order::PerConfig,
     source = rocm_source(
         rocm_glu_source(),
         "ROCM_GLU_WAVES",
         self.min_blocks,
-        glu_entry(self.bm, self.book),
+        glu_entry(self.bm, self.book, self.gbits),
     ),
     launches = glu_launches,
     load = glu_load,
@@ -131,7 +139,7 @@ fn glu_load(k: &RocmPickGlu, _: usize) -> Option<Load> {
         reads: vec![w_bytes as f64, x_bytes as f64, (4 * meta) as f64],
         written: (8 * s.rows * s.n) as f64,
         flight: 1024.0,
-        group_bytes: glu_smem(k.bm) as f64,
+        group_bytes: glu_smem(k.bm, k.gbits) as f64,
         ..Load::default()
     };
     let mut load = split_load(load, &s, k.ks);
@@ -268,7 +276,13 @@ fn glu_red_launches(r: &RocmPickGluReduce, step: &Step) -> Vec<Launch> {
 }
 
 /// The up site of `gate` with shared inputs and routing.
-fn up_site(tree: &Tree, gate: &Coded, greads: &[T], gbook: u32) -> Option<(Coded, Vec<T>, u32)> {
+fn up_site(
+    tree: &Tree,
+    gate: &Coded,
+    greads: &[T],
+    gbits: u32,
+    gbook: u32,
+) -> Option<(Coded, Vec<T>, u32)> {
     let other = *greads.get(5)?;
     if tree.root(other) {
         return None;
@@ -279,6 +293,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T], gbook: u32) -> Option<(Coded
     }
     let (ubits, ubook) = parse_rocm_moe(up.form.name())?;
     let same = ubook == gbook
+        && (gbits == 9) == (ubits == 9)
         && greads[0] == ureads[0]
         && greads[2] == ureads[2]
         && (gate.rows, gate.n, gate.k) == (up.rows, up.n, up.k)
@@ -324,7 +339,7 @@ pub(crate) fn propose_glu(
     if !gate.turned || !matches!(gbook, 1..=3) || !matches!(gate.post, 2 | 4 | 7) {
         return None;
     }
-    let (up, ureads, ubits) = up_site(tree, gate, greads, gbook)?;
+    let (up, ureads, ubits) = up_site(tree, gate, greads, gbits, gbook)?;
     let target = plan_target(tree, gate.rows);
     let tune = Tune::at(&tree.knobs, target);
     let min_blocks = tune.waves_per_eu();
