@@ -95,6 +95,9 @@ fn attach_rewrites_inplace() {
     let attached = kept::attach(body, &PAGED16);
     assert!(attached.params.iter().any(|p| p.name() == kept::TABLE));
     assert!(attached.params.iter().any(|p| p.name() == "kept_pages"));
+    for layout in kept::LAYOUTS.iter() {
+        assert_eq!(layout.keys[0], layout.name());
+    }
     let Stmt::Let { init, .. } = &attached.stmts[0] else {
         panic!("expected let");
     };

@@ -95,6 +95,16 @@ pub fn by_name<T>(entries: &'static [Entry<ByName, T>], key: &str) -> Result<&'s
     }
 }
 
+/// The value registered as `key`, if any. Other faults panic.
+#[track_caller]
+pub fn find<T>(entries: &'static [Entry<ByName, T>], key: &str) -> Option<&'static T> {
+    match by_name(entries, key) {
+        Ok(value) => Some(value),
+        Err(Fault::Unknown { .. }) => None,
+        Err(fault) => panic!("{fault}"),
+    }
+}
+
 /// The one value that passes `test`.
 pub fn detect<T, E: From<Fault>>(
     entries: &'static [Entry<Detect, T>],

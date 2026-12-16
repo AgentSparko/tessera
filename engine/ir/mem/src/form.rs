@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use tessera_graph::{DType, E4M3};
 
-pub use tessera_registry::{Fault, by_name};
+#[doc(hidden)]
+pub use tessera_registry::find;
 
 /// How host code reads one element of a form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,11 +195,7 @@ macro_rules! forms {
 
         /// The registered form called `name`.
         pub fn named(name: &str) -> Option<&'static dyn $form> {
-            match $crate::form::by_name(&$all, name) {
-                Ok(form) => Some(*form),
-                Err($crate::form::Fault::Unknown { .. }) => None,
-                Err(fault) => panic!("{}: {fault}", stringify!($all)),
-            }
+            $crate::form::find(&$all, name).copied()
         }
     };
 }

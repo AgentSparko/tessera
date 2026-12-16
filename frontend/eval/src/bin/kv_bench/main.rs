@@ -792,10 +792,8 @@ fn run_bench(args: &Args) -> Result<(), Failure> {
         recipe.pins = recipe.pins.kept(kv_form);
     }
     if args.paged {
-        recipe.kept = tessera_engine::LAYOUTS
-            .iter()
+        recipe.kept = tessera_frontend_registry::find(&tessera_engine::LAYOUTS, "paged")
             .copied()
-            .find(|l| l.name() == "paged")
             .ok_or("paged layout not available")?;
     }
 
