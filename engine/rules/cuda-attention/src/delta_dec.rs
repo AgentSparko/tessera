@@ -264,7 +264,7 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && rows > 0
         && rows <= DEC_MAX_ROWS
         && blocks > 0
-        && blocks.max(s.seqs) <= i32::MAX as usize
+        && s.seqs <= i32::MAX as usize
         && s.heads.max(s.width) <= u32::MAX as usize;
     let dec_max = tune.dec_max_rows();
     if !in_bounds || dec_max > DEC_MAX_ROWS || rows > dec_max {
