@@ -69,8 +69,34 @@ tessera_kernel_registry::knob_table! {
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
     a8 = 0, knob 0..=1;
+    mx8_f16 = 0, knob 0..=1;
     bm128_rows_per_expert = 64, chip "sm_121";
     mx8_dual_ob = 0, chip "sm_121";
+}
+
+fn relu2_mx8_ok(k2: u32, book: u32, mx8_f16: bool) -> bool {
+    !is_k2_form(k2, book)
+        || (mx8_f16
+            && ((book == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8))
+                || (book == 5 && matches!(k2, 4 | 6 | 8))))
+}
+
+fn pf_mx8_k2_smem(k2: u32, bm128: bool, is_up: bool, dual_ob: bool) -> usize {
+    let k = if k2 <= 8 && !dual_ob { 0 } else { k2 as usize };
+    let k_bytes = if bm128 {
+        (2 * 16 * MX8_TILE_WORDS + 256 * k) * 4
+    } else if k == 0 {
+        (2 * 8 * MX8_TILE_WORDS) * 4
+    } else {
+        (3 * 8 * MX8_TILE_WORDS + 2 * 256 * k) * 4
+    };
+    let ep = match (bm128, is_up) {
+        (true, true) => PF16_UP_SMEM[0],
+        (true, false) => PF16_DN_SMEM[0],
+        (false, true) => PF_UP_SMEM[0],
+        (false, false) => PF_DN_SMEM[0],
+    };
+    k_bytes.max(ep)
 }
 
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
@@ -212,14 +238,17 @@ fn a8_def(a8: bool) -> Option<(&'static str, usize)> {
 fn pf_source(
     entry: &'static str,
     kind: usize,
-    f16: Option<(u32, u32)>,
+    force_fp16: bool,
+    k2_spec: Option<(u32, u32)>,
     down_swizzle: u32,
     pre_cs: bool,
     extra: impl IntoIterator<Item = (&'static str, usize)>,
 ) -> Source {
     let mut defs = vec![("R2_PF_KIND", kind)];
-    if let Some((book, k2)) = f16 {
+    if force_fp16 {
         defs.push(("R2_PF_FORCE_FP16", 1));
+    }
+    if let Some((book, k2)) = k2_spec {
         defs.extend((book != 0).then_some(("R2_PF_K2_BOOK", book as usize)));
         defs.extend((k2 != 0).then_some(("R2_PF_K2_BITS", k2 as usize)));
     }
@@ -333,7 +362,8 @@ fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
             _ => "r2_pf_prep_f16",
         },
         1,
-        (!self.mx8).then_some((0, 0)),
+        !self.mx8,
+        None,
         0,
         self.pre_cs,
         self.min_blocks.map(|v| ("R2_PF_PREP_BLK", v as usize)).into_iter().chain(a8_def(self.a8)),
@@ -457,6 +487,14 @@ fn pf_up_entry(k: &Relu2PfUp) -> (&'static str, usize) {
         return (name, pf_f16_smem(k.ubook, k.uk2, extra, k.a8));
     }
     let bm128 = k.d.bm == 128;
+    if is_k2_form(k.uk2, k.ubook) {
+        let name = if bm128 {
+            "r2_pf16_up_k2_mx8"
+        } else {
+            "r2_pf_up_k2_mx8"
+        };
+        return (name, pf_mx8_k2_smem(k.uk2, bm128, true, false));
+    }
     let (names, smems) = if bm128 {
         (UP16_NAMES, PF16_UP_SMEM)
     } else {
@@ -472,10 +510,12 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
         .into_iter()
         .chain(k.k2_min_blocks.map(|v| ("R2_PF_UP8_K2_BLK", v as usize)))
         .chain(a8_def(k.a8));
+    let k2_spec = (!k.mx8 || is_k2_form(k.uk2, k.ubook)).then_some((k.ubook, k.uk2));
     pf_source(
         pf_up_entry(k).0,
         if k.mx8 && k.d.bm == 128 { 5 } else { 2 },
-        (!k.mx8).then_some((k.ubook, k.uk2)),
+        !k.mx8,
+        k2_spec,
         0,
         k.pre_cs,
         extra,
@@ -582,6 +622,14 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
         return (name, pf_f16_smem(k.dbook, k.dk2, extra, k.a8));
     }
     let full = k.d.bm == 128 && (k.flags & R2_DN_SPLIT_HALF) == 0;
+    if is_k2_form(k.dk2, k.dbook) {
+        let name = match (full, k.dual_ob) {
+            (true, false) => "r2_pf16_dn1_k2_mx8",
+            (_, true) => "r2_pf_dn2_k2_mx8",
+            _ => "r2_pf_dn1_k2_mx8",
+        };
+        return (name, pf_mx8_k2_smem(k.dk2, full, false, k.dual_ob));
+    }
     let (names, smems) = match (full, k.dual_ob) {
         (true, false) => (DN16_NAMES, PF16_DN_SMEM),
         (_, true) => (DN2_NAMES, PF_DN_SMEM),
@@ -602,8 +650,16 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
         .map(|v| ("R2_PF_DN_BLK", v as usize))
         .into_iter()
         .chain(a8_def(k.a8));
-    let f16 = (!k.mx8).then_some((k.dbook, k.dk2));
-    pf_source(pf_dn_entry(k).0, kind, f16, k.down_swizzle, false, extra)
+    let k2_spec = (!k.mx8 || is_k2_form(k.dk2, k.dbook)).then_some((k.dbook, k.dk2));
+    pf_source(
+        pf_dn_entry(k).0,
+        kind,
+        !k.mx8,
+        k2_spec,
+        k.down_swizzle,
+        false,
+        extra,
+    )
 }
 
 /// Fused prefill down projection with direct output store.
@@ -812,10 +868,11 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tessera_cuda_trellis_a8::mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
     };
     let a8 = tune.a8() != 0 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
+    let mx8_f16 = tune.mx8_f16() != 0;
     let mx8 = !a8
         && sm_arch(&tree.chip).is_some_and(|v| v >= 120)
-        && !is_k2_form(m.uk2, m.ubook)
-        && !is_k2_form(m.dk2, m.dbook);
+        && relu2_mx8_ok(m.uk2, m.ubook, mx8_f16)
+        && relu2_mx8_ok(m.dk2, m.dbook, mx8_f16);
     let bm = match (mx8, tune.bm()) {
         (true, Some(v)) if v >= 128 => 128,
         (true, None) if m.total_rows >= whole.saturating_mul(tune.bm128_rows_per_expert()) => 128,

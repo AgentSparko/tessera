@@ -799,3 +799,76 @@ fn cuda_pf_k3_parity() {
         "k3_mul1/bm=128",
     );
 }
+
+#[test]
+fn mx8_f16_selection() {
+    let base = ergo_moe_graph(R2Cfg::ergo());
+    let g = with_bf16_x(base);
+    let (up, dn) = ("picked_trellis_r2_pf_up", "picked_trellis_r2_pf_down");
+    let (up_f, dn_f) = ("trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16");
+    for (plat, expect_mx8) in [
+        (gb10_plat(), true),
+        (sm120_plat(), true),
+        (sm89_plat(), false),
+    ] {
+        let mut dev = r2_dev(&plat, up_f, dn_f, true);
+        let p0 = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
+        assert_pf_selected(&p0, "mx8_f16=0");
+        assert_eq!(entry_of(&p0, up), "r2_pf_up_k2_f16");
+        dev.knobs = pf_knobs(&[("mx8_f16", 1), ("bm", 64), ("dual_ob", 0)]);
+        let p1 = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
+        assert_pf_selected(&p1, "mx8_f16=1/bm64");
+        if expect_mx8 {
+            assert_eq!(entry_of(&p1, up), "r2_pf_up_k2_mx8");
+            assert_eq!(entry_of(&p1, dn), "r2_pf_dn1_k2_mx8");
+            assert!(!has_def(&p1, up, "#define R2_PF_FORCE_FP16 1"));
+            assert!(has_def(&p1, up, "#define R2_PF_K2_BITS 5"));
+            assert!(has_def(&p1, dn, "#define R2_PF_K2_BITS 6"));
+            dev.knobs = pf_knobs(&[("mx8_f16", 1), ("bm", 128), ("dual_ob", 0)]);
+            let p2 = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
+            assert_eq!(entry_of(&p2, up), "r2_pf16_up_k2_mx8");
+            assert_eq!(entry_of(&p2, dn), "r2_pf16_dn1_k2_mx8");
+            dev.knobs = pf_knobs(&[("mx8_f16", 1), ("bm", 64), ("dual_ob", 1)]);
+            let p3 = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
+            assert_eq!(entry_of(&p3, dn), "r2_pf_dn2_k2_mx8");
+        } else {
+            assert_eq!(entry_of(&p1, up), "r2_pf_up_k2_f16");
+        }
+    }
+}
+
+#[test]
+fn cuda_pf_mx8f16_parity() {
+    let Some((set, gpu)) = cuda_mx8_runner() else {
+        return;
+    };
+    let mut rng = Noise(0x2A1E_5095);
+    let cfg = R2Cfg::new(8, 2, 256, 256, true, true, true);
+    let base = ergo_moe_graph(cfg);
+    let g = with_bf16_x(base.clone());
+    for (up_f, dn_f) in [
+        ("trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16"),
+        ("trellis_k2_pmul1x_f16", "trellis_k4_pmul1x_f16"),
+    ] {
+        let w = R2Weights::make(cfg, up_f, dn_f, &mut rng);
+        let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
+        let ref_y = eval_ref(&base, &w, cfg, &r_ins);
+        let mut dev = r2_dev(&gpu, up_f, dn_f, true);
+        for (lbl, bm, dual) in [
+            ("bm64-dn1", 64u64, 0u64),
+            ("bm64-dn2", 64, 1),
+            ("bm128-dn1", 128, 0),
+        ] {
+            dev.knobs = pf_knobs(&[("mx8_f16", 1), ("bm", bm), ("dual_ob", dual)]);
+            let fused = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
+            assert_pf_selected(&fused, lbl);
+            let got = eval_plan(fused, &set, &w, &g_ins);
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "{up_f}/{lbl}: non-finite"
+            );
+            let cr = cosine_f32(&got, &ref_y);
+            assert!(cr >= 0.995, "{up_f}/{lbl}: cr={cr}");
+        }
+    }
+}
