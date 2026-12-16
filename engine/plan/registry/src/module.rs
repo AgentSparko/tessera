@@ -134,8 +134,9 @@ impl Header {
     }
 }
 
-tessera_registry::adopt! {
-    pub static HEADERS: ByName<Header>, key |h| format!("{}/{}", h.krate, h.file);
+tessera_registry::registry! {
+    /// Every kernel header, by `krate/file`.
+    pub static HEADERS: ByName<Header>;
 }
 
 tessera_registry::adopt! {
@@ -198,6 +199,23 @@ pub const fn lacks(krate: &str) -> &'static [Backend] {
 /// Whether `b` is a path separator on any OS.
 const fn sep(b: u8) -> bool {
     b == b'/' || b == b'\\'
+}
+
+/// Whether two crate names agree, with `-` equal to `_`.
+pub const fn same_crate(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let dash = matches!(a[i], b'-' | b'_') && matches!(b[i], b'-' | b'_');
+        if a[i] != b[i] && !dash {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The crate directory of `file`, which is in its `src`.
@@ -852,17 +870,19 @@ macro_rules! kernel_base {
 /// Registers a text that the crate's kernel files include.
 #[macro_export]
 macro_rules! kernel_header {
-    ($file:literal) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::module::HEADERS)]
-                static HEADER: $crate::module::Header = $crate::module::Header {
-                    krate: $crate::module::home(file!()),
-                    file: $file,
-                    raw: include_str!($file),
-                };
+    ($krate:literal, $file:literal) => {
+        const _: () = assert!(
+            $crate::module::same_crate($krate, $crate::module::home(file!())),
+            concat!("crate \"", $krate, "\" is not the crate directory"),
+        );
+        $crate::register! {
+            [$crate::module::HEADERS]: ByName<$crate::module::Header>,
+            concat!($krate, "/", $file) => $crate::module::Header {
+                krate: $crate::module::home(file!()),
+                file: $file,
+                raw: include_str!($file),
             }
-        };
+        }
     };
 }
 

@@ -15,4 +15,4 @@ mod ssm_ssd;
 
 use tessera_device::module_text as kernel_text;
 
-tessera_kernel_registry::kernel_header!("peaks.cuh");
+tessera_kernel_registry::kernel_header!("rocm-kernels", "peaks.cuh");

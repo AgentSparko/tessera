@@ -18,8 +18,8 @@ use tessera_graph::Op;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::{T, Term, Tree};
 
-tessera_kernel_registry::kernel_header!("mxfp8_k32_tc.cuh");
-tessera_kernel_registry::kernel_header!("linear_util.cuh");
+tessera_kernel_registry::kernel_header!("cuda-linear", "mxfp8_k32_tc.cuh");
+tessera_kernel_registry::kernel_header!("cuda-linear", "linear_util.cuh");
 
 /// Included texts for `device_module!` files that use the shared helpers.
 pub(crate) const LINEAR_UTIL: &[(&str, &str)] =
