@@ -275,6 +275,34 @@ struct ListedGrpSmem {
     u32 scan[SUNK_WARPS];
 };
 
+#if defined(__GFX12__)
+// Unpacks one preloaded int4_g32 K+V block into s_k/s_vt.
+template <u32 D>
+TESSERA_FN void listed_grp_unpack_int4(
+    _Float16 (&s_k)[GRP_BK][D],
+    _Float16 (&s_vt)[D][GRP_BK],
+    u32 kr,
+    u32 kc0,
+    bool live,
+    float sc_k,
+    const u32 nk[4],
+    float sc_v,
+    const u32 nv[4]) {
+    #pragma nounroll
+    for (u32 q = 0u; q < 4u; q++) {
+        u32 c0 = kc0 + (q << 3u);
+        uint2 kp0 = live ? flash_unpack4_int4_f16(u16(nk[q]), sc_k) : make_uint2(0u, 0u);
+        uint2 kp1 = live ? flash_unpack4_int4_f16(u16(nk[q] >> 16u), sc_k) : make_uint2(0u, 0u);
+        *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, c0)]) = kp0;
+        *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, c0 + 4u)]) = kp1;
+        uint2 vp0 = live ? flash_unpack4_int4_f16(u16(nv[q]), sc_v) : make_uint2(0u, 0u);
+        uint2 vp1 = live ? flash_unpack4_int4_f16(u16(nv[q] >> 16u), sc_v) : make_uint2(0u, 0u);
+        flash_store_vt<D, GRP_BK>(s_vt, kr, c0, vp0.x, vp0.y);
+        flash_store_vt<D, GRP_BK>(s_vt, kr, c0 + 4u, vp1.x, vp1.y);
+    }
+}
+#endif
+
 // Stages gathered K and V^T rows for one 16-key tile.
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void listed_grp_stage(
@@ -292,6 +320,23 @@ TESSERA_FN void listed_grp_stage(
     u32 tid) {
     u32 stid = tid;
     asm volatile("" : "+v"(stid));
+#if defined(__GFX12__)
+    if constexpr (D == 256u && KV_FMT == 3u && GRP_BK == 16u) {
+        u32 kr = stid >> 3u;
+        u32 blk = stid & 7u;
+        u32 kc0 = blk << 5u;
+        bool live = kr < n_tile;
+        float sc_k = 0.0f, sc_v = 0.0f;
+        u32 nk[4] = {}, nv[4] = {};
+        if (live) {
+            u64 bidx = (u64(act_rows[kr]) * kv_heads + hkv) * 8ull + blk;
+            flash_load_int4_blk(k_buf, bidx, sc_k, nk);
+            flash_load_int4_blk(v_buf, bidx, sc_v, nv);
+        }
+        listed_grp_unpack_int4<D>(s_k, s_vt, kr, kc0, live, sc_k, nk, sc_v, nv);
+        return;
+    }
+#endif
     constexpr u32 VECS = D / 4u;
     constexpr u32 TOT = GRP_BK * VECS;
     #pragma nounroll
@@ -312,6 +357,43 @@ TESSERA_FN void listed_grp_stage(
 }
 
 // Runs one 16-key tile across all active warps.
+template <u32 D, u32 DT, bool CHECK_N>
+TESSERA_FN void listed_grp_compute_tile(
+    ListedGrpSmem<D>& sm,
+    f32x8 (&o_acc)[DT],
+    float& m_max,
+    float& l_sum,
+    u32 t0,
+    u32 n_tile,
+    u32 my_q,
+    u32 my_bit,
+    bool my_active,
+    u32 warp_bits,
+    u32 lane,
+    u32 half,
+    u32 sel0,
+    u32 sel1) {
+    u32 any_mask = 0u;
+    #pragma unroll
+    for (u32 i = 0u; i < GRP_BK; i++) {
+        if (!CHECK_N || i < n_tile) any_mask |= u32(sm.act_mask[t0 + i]);
+    }
+    if ((any_mask & warp_bits) != 0u) {
+        f32x8 sc[1];
+        sunk_qk<D, 1u, SUNK_BQ, GRP_BK>(sm.s_q, sm.s_k, my_q, lane, true, sc);
+        #pragma unroll
+        for (u32 e = 0u; e < 8u; e++) {
+            u32 kr = prim::wmma_row(half, e);
+            if (!my_active || (CHECK_N && kr >= n_tile)
+                || ((u32(sm.act_mask[t0 + kr]) & my_bit) == 0u)) {
+                sc[0][e] = FLASH_FLOOR;
+            }
+        }
+        rocm_flash_pv<1u, DT, FlashSoft>(sc, o_acc, m_max, l_sum, sel0, sel1, sm.s_vt, lane);
+    }
+    flash_sync();
+}
+
 template <u32 D, u32 KV_FMT, u32 DT>
 TESSERA_FN void listed_grp_tile(
     ListedGrpSmem<D>& sm,
@@ -336,24 +418,7 @@ TESSERA_FN void listed_grp_tile(
         a.k_buf, a.v_buf, a.k_host, a.v_host, hkv, a.kv_heads, tid);
     flash_sync();
 
-    u32 any_mask = 0u;
-    #pragma unroll
-    for (u32 i = 0u; i < GRP_BK; i++) {
-        if (i < n_tile) any_mask |= u32(sm.act_mask[t0 + i]);
-    }
-    if ((any_mask & warp_bits) != 0u) {
-        f32x8 sc[1];
-        sunk_qk<D, 1u, SUNK_BQ, GRP_BK>(sm.s_q, sm.s_k, my_q, lane, true, sc);
-        #pragma unroll
-        for (u32 e = 0u; e < 8u; e++) {
-            u32 kr = prim::wmma_row(half, e);
-            if (!my_active || kr >= n_tile || ((u32(sm.act_mask[t0 + kr]) & my_bit) == 0u)) {
-                sc[0][e] = FLASH_FLOOR;
-            }
-        }
-        rocm_flash_pv<1u, DT, FlashSoft>(sc, o_acc, m_max, l_sum, sel0, sel1, sm.s_vt, lane);
-    }
-    flash_sync();
+    listed_grp_compute_tile<D, DT, true>(sm, o_acc, m_max, l_sum, t0, n_tile, my_q, my_bit, my_active, warp_bits, lane, half, sel0, sel1);
 }
 
 // Grouped-row QSA listed attention sharing KV across 64 queries.
@@ -517,10 +582,45 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
                 flash_sync();
 
                 u32 t0 = 0u;
-                for (; t0 + GRP_BK <= buf_cnt; t0 += GRP_BK) {
-                    listed_grp_tile<D, KV_FMT, DT>(
-                        sm, a, o_acc, m_max, l_sum, t0, GRP_BK, hkv, my_q, my_bit, my_active,
-                        warp_bits, lane, half, sel0, sel1, tid);
+#if defined(__GFX12__)
+                if constexpr (D == 256u && KV_FMT == 3u && GRP_BK == 16u) {
+                    if (buf_cnt >= GRP_BK) {
+                        u32 stid = tid;
+                        asm volatile("" : "+v"(stid));
+                        u32 kr = stid >> 3u;
+                        u32 blk = stid & 7u;
+                        u32 kc0 = blk << 5u;
+                        listed_grp_stage<D, KV_FMT>(
+                            sm.s_k, sm.s_vt, sm.act_row, GRP_BK, a.k_buf, a.v_buf, hkv,
+                            a.kv_heads, tid);
+                        flash_sync();
+                        for (; t0 + GRP_BK <= buf_cnt; t0 += GRP_BK) {
+                            bool has_next = (t0 + 2u * GRP_BK <= buf_cnt);
+                            float sc_k_n = 0.0f, sc_v_n = 0.0f;
+                            u32 nk_n[4] = {}, nv_n[4] = {};
+                            if (has_next) {
+                                u64 bidx =
+                                    (u64(sm.act_row[t0 + GRP_BK + kr]) * a.kv_heads + hkv) * 8ull +
+                                    blk;
+                                flash_load_int4_blk(a.k_buf, bidx, sc_k_n, nk_n);
+                                flash_load_int4_blk(a.v_buf, bidx, sc_v_n, nv_n);
+                            }
+                            listed_grp_compute_tile<D, DT, false>(sm, o_acc, m_max, l_sum, t0, GRP_BK, my_q, my_bit, my_active, warp_bits, lane, half, sel0, sel1);
+                            if (has_next) {
+                                listed_grp_unpack_int4<D>(
+                                    sm.s_k, sm.s_vt, kr, kc0, true, sc_k_n, nk_n, sc_v_n, nv_n);
+                                flash_sync();
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (; t0 + GRP_BK <= buf_cnt; t0 += GRP_BK) {
+                        listed_grp_tile<D, KV_FMT, DT>(
+                            sm, a, o_acc, m_max, l_sum, t0, GRP_BK, hkv, my_q, my_bit, my_active,
+                            warp_bits, lane, half, sel0, sel1, tid);
+                    }
                 }
                 u32 rem = buf_cnt - t0;
                 if (t0 > 0u && rem > 0u) {

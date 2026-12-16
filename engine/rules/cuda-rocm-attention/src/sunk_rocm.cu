@@ -88,6 +88,47 @@ TESSERA_FN void sunk_stage(
         }
         return;
     }
+    if constexpr (D == 256u && KV_FMT == 3u) {
+        u32 stid = tid;
+        asm volatile("" : "+v"(stid));
+        u32 r_lane = stid >> 3u;
+        u32 blk = stid & 7u;
+        u32 kc0 = blk << 5u;
+        #pragma nounroll
+        for (u32 r0 = 0u; r0 < BK; r0 += 16u) {
+            u32 kr = r0 + r_lane;
+            bool live = kr < kt;
+            bool is_host = false;
+            u64 bidx = live ? ((u64(kept.row(slot, k0 + kr, is_host)) * kv_heads + hkv) * 8ull + blk) : 0ull;
+            if constexpr (DO_K) {
+                float sc = 0.0f;
+                u32 nibs[4] = {};
+                if (live) flash_load_int4_blk(is_host ? k_host : k_buf, bidx, sc, nibs);
+                #pragma nounroll
+                for (u32 q = 0u; q < 4u; q++) {
+                    u32 c0 = kc0 + (q << 3u);
+                    uint2 p0 = live ? flash_unpack4_int4_f16(u16(nibs[q]), sc) : make_uint2(0u, 0u);
+                    uint2 p1 = live ? flash_unpack4_int4_f16(u16(nibs[q] >> 16u), sc) : make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, c0)]) = p0;
+                    *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, c0 + 4u)]) = p1;
+                }
+            }
+            if constexpr (DO_V) {
+                float sc = 0.0f;
+                u32 nibs[4] = {};
+                if (live) flash_load_int4_blk(is_host ? v_host : v_buf, bidx, sc, nibs);
+                #pragma nounroll
+                for (u32 q = 0u; q < 4u; q++) {
+                    u32 c0 = kc0 + (q << 3u);
+                    uint2 p0 = live ? flash_unpack4_int4_f16(u16(nibs[q]), sc) : make_uint2(0u, 0u);
+                    uint2 p1 = live ? flash_unpack4_int4_f16(u16(nibs[q] >> 16u), sc) : make_uint2(0u, 0u);
+                    flash_store_vt<D, BK>(s_vt, kr, c0, p0.x, p0.y);
+                    flash_store_vt<D, BK>(s_vt, kr, c0 + 4u, p1.x, p1.y);
+                }
+            }
+        }
+        return;
+    }
 #endif
     u32 stid = tid;
     asm volatile("" : "+v"(stid));

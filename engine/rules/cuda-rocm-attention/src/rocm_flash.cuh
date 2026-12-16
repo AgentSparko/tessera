@@ -150,6 +150,27 @@ TESSERA_FN void flash_store_vt(_Float16 (&s_vt)[D][BK], u32 kr, u32 kc, u32 p01,
     s_vt[kc + 3u][kr ^ flash_swiz<BK>(kc + 3u)] = v23[1];
 }
 
+// Unpacks 4 signed int4 nibbles using exact flash_load4_f16<3> math.
+TESSERA_FN uint2 flash_unpack4_int4_f16(u16 w, float sc) {
+    float f0 = float(int(w & 0xfu) - 8) * sc;
+    float f1 = float(int((w >> 4u) & 0xfu) - 8) * sc;
+    float f2 = float(int((w >> 8u) & 0xfu) - 8) * sc;
+    float f3 = float(int(w >> 12u) - 8) * sc;
+    return make_uint2(flash_pack_f16(f0, f1), flash_pack_f16(f2, f3));
+}
+
+// Loads one 32-element int4_g32 block (scale + 4 nibble words).
+TESSERA_FN void flash_load_int4_blk(const u8* buf, u64 blk_idx, float& sc, u32 nibs[4]) {
+    const u8* bp = buf + blk_idx * 18ull;
+    sc = prim::from_fp16(*reinterpret_cast<const u16*>(bp));
+    uint4 q;
+    __builtin_memcpy(&q, bp + 2u, 16u);
+    nibs[0] = q.x;
+    nibs[1] = q.y;
+    nibs[2] = q.z;
+    nibs[3] = q.w;
+}
+
 template <u32 KV_FMT>
 TESSERA_FN uint2 flash_load4_f16(const u8* buf, u64 off) {
     if constexpr (KV_FMT == 2u) {
