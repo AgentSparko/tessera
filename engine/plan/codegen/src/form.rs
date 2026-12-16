@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 pub use tessera_mem::form::{Bf16, F16, F32, Form, Fp8, Read, U8, U32};
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
-pub(crate) use tessera_mem::form::{gather, scatter};
 
 /// Decodes its elements in kernel text.
 pub trait Load: Form {
@@ -132,12 +131,18 @@ fn interned(name: String) -> &'static str {
     }
 }
 
-tessera_mem::registry!(Load, LOADS);
+tessera_registry_core::registry! {
+    pub static LOADS: ByName<&'static dyn Load>;
+}
 
-/// Registers a form's loads for pins and recipes to name.
+tessera_mem::forms!(Load, LOADS);
+
+/// Registers a form's loads under its name and aliases.
 macro_rules! form {
-    ($form:expr) => {
-        tessera_mem::register!([$crate::form::LOADS] [$crate::form::Load] $form);
+    ($($key:expr),+ => $form:expr) => {
+        tessera_registry_core::register! {
+            [$crate::form::LOADS]: ByName<&'static dyn $crate::form::Load>, $($key),+ => &$form
+        }
     };
 }
 
@@ -358,11 +363,11 @@ fn wgsl_plain(ty: &str, name: &str, index: &str) -> String {
     }
 }
 
-form!(F32);
-form!(Bf16);
-form!(F16);
-form!(Fp8);
-form!(U32);
+form!("f32" => F32);
+form!("bf16" => Bf16);
+form!("f16" => F16);
+form!("fp8", "e4m3" => Fp8);
+form!("u32" => U32);
 
 /// The builtin forms, by name.
 pub const F32_FORM: &dyn Load = &F32;

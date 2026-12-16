@@ -9,6 +9,7 @@ members = [
     "engine/ir/*",
     "engine/models/*",
     "engine/plan/*",
+    "engine/registry",
     "engine/rules/*",
     "engine/settings",
     "engine/speculate",
@@ -122,6 +123,7 @@ tessera-tree-attn = { path = "engine/rules/tree-attn" }
 tessera-rules = { path = "engine/rules/rules" }
 tessera-rule-cases = { path = "engine/rules/cases" }
 tessera-registry = { path = "engine/plan/registry" }
+tessera-registry-core = { path = "engine/registry" }
 tessera-lower = { path = "engine/plan/lower" }
 tessera-mem = { path = "engine/ir/mem" }
 tessera-models = { path = "engine/models/models" }

@@ -90,7 +90,7 @@ fn need(form: &dyn Load, len: usize, n: usize) -> usize {
 
 /// Element `at` of a buffer in the registered form `form`.
 pub unsafe extern "C" fn rd_form(form: usize, p: *const u8, len: usize, at: usize) -> f32 {
-    let form = LOADS[form];
+    let form = LOADS[form].value;
     match unsafe { within(p, len, need(form, len, at + 1)) } {
         Some(b) => form.unpack(b, at),
         None => 0.0,
@@ -152,7 +152,7 @@ pub unsafe extern "C" fn dot_form(
     b_at: usize,
     n: usize,
 ) -> f32 {
-    unsafe { dot_in(LOADS[form], a, a_len, a_at, b, b_len, b_at, n) }
+    unsafe { dot_in(LOADS[form].value, a, a_len, a_at, b, b_len, b_at, n) }
 }
 
 macro_rules! writers {

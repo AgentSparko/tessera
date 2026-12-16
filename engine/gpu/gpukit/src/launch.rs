@@ -3,8 +3,8 @@
 use crate::Error;
 use crate::backend::Backend;
 use std::ffi::{CStr, c_void};
-use tessera_mem::form::{ScatteredSlice, gather};
 use tessera_platform::limits::GRID_DOWN;
+use tessera_registry_core::{ScatteredSlice, gather};
 
 /// A raw driver handle.
 pub type Handle = *mut c_void;

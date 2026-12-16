@@ -8,7 +8,7 @@ use tessera_gpukit::backend::Backend;
 use tessera_gpukit::launch::{
     Handle, INTERPOSERS, Interposed, Interposer, KernelArgs, LaunchSpec, Raw,
 };
-use tessera_mem::form::scatter;
+use tessera_registry_core::scatter;
 
 const TRELLIS_PAGED: u32 = 0x8000_0000;
 const RESERVE_DIV: u64 = 8;

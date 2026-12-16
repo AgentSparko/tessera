@@ -2403,11 +2403,11 @@ dependencies = [
 name = "tessera-codegen"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-mem",
+ "tessera-registry-core",
  "tessera-work",
 ]
 
@@ -2973,6 +2973,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-mem",
  "tessera-platform",
+ "tessera-registry-core",
  "tessera-testkit",
  "thiserror",
 ]
@@ -3233,9 +3234,9 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "sha2",
  "tessera-graph",
+ "tessera-registry-core",
  "thiserror",
 ]
 
@@ -3351,6 +3352,7 @@ dependencies = [
  "tessera-models-core",
  "tessera-models-encoders",
  "tessera-models-moe",
+ "tessera-registry-core",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -3585,6 +3587,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-registry-core"
+version = "0.1.0"
+dependencies = [
+ "scattered-collect",
+ "thiserror",
+]
+
+[[package]]
 name = "tessera-resident-decoder-module"
 version = "0.1.0"
 dependencies = [
@@ -3627,6 +3637,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-registry",
+ "tessera-registry-core",
  "tessera-rocm-kernels",
  "tessera-run",
  "tessera-run-device",

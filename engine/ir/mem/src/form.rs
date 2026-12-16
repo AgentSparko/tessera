@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use tessera_graph::{DType, E4M3};
 
-pub use scattered_collect::ScatteredSlice;
-pub use scattered_collect::declarative::{gather, scatter};
+pub use tessera_registry_core::{Fault, by_name};
 
 /// How host code reads one element of a form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,9 +174,9 @@ pub trait Form: Sync {
     }
 }
 
-/// Debug, equality, the registry `$all` and `named`, for `$form`.
+/// Debug, equality and `named` for `$form`, registered in `$all`.
 #[macro_export]
-macro_rules! registry {
+macro_rules! forms {
     ($form:ident, $all:ident) => {
         impl std::fmt::Debug for dyn $form {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -193,38 +192,29 @@ macro_rules! registry {
 
         impl Eq for dyn $form {}
 
-        $crate::form::gather! {
-            #[gather]
-            pub static $all: $crate::form::ScatteredSlice<&'static dyn $form>;
-        }
-
         /// The registered form called `name`.
         pub fn named(name: &str) -> Option<&'static dyn $form> {
-            let key = if name == "e4m3" { "fp8" } else { name };
-            $all.iter().copied().find(|f| f.name() == key)
+            match $crate::form::by_name(&$all, name) {
+                Ok(form) => Some(*form),
+                Err($crate::form::Fault::Unknown { .. }) => None,
+                Err(fault) => panic!("{}: {fault}", stringify!($all)),
+            }
         }
     };
 }
 
-/// Adds `$form` to the registry `$all` of `$kind` forms.
-#[macro_export]
-macro_rules! register {
-    ([$($all:tt)*] [$($kind:tt)*] $form:expr) => {
-        const _: () = {
-            $crate::form::scatter! {
-                #[scatter($($all)*)]
-                static FORM: &'static dyn $($kind)* = &$form;
-            }
-        };
-    };
+tessera_registry_core::registry! {
+    pub static FORMS: ByName<&'static dyn Form>;
 }
 
-crate::registry!(Form, FORMS);
+crate::forms!(Form, FORMS);
 
-/// Registers a form, so files name it.
+/// Registers a form under its name and aliases.
 macro_rules! form {
-    ($form:expr) => {
-        $crate::register!([$crate::form::FORMS] [$crate::form::Form] $form);
+    ($($key:expr),+ => $form:expr) => {
+        tessera_registry_core::register! {
+            [$crate::form::FORMS]: ByName<&'static dyn $crate::form::Form>, $($key),+ => &$form
+        }
     };
 }
 
@@ -479,12 +469,12 @@ impl Form for MlaInt4 {
     }
 }
 
-form!(F32);
-form!(Bf16);
-form!(F16);
-form!(Fp8);
-form!(U32);
-form!(MlaInt4);
+form!("f32" => F32);
+form!("bf16" => Bf16);
+form!("f16" => F16);
+form!("fp8", "e4m3" => Fp8);
+form!("u32" => U32);
+form!("int4" => MlaInt4);
 
 /// Packs a 512-element NoPE MLA row into 288 bytes.
 fn pack_mla_nope_row(row: &[f32], dst: &mut [u8]) {
@@ -552,4 +542,4 @@ impl Form for MlaInt4NoPe {
     }
 }
 
-form!(MlaInt4NoPe);
+form!("int4_512" => MlaInt4NoPe);

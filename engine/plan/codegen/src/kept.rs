@@ -1,5 +1,8 @@
 //! Kept-row layouts: where a slot's row at a position lives.
 
+#[doc(hidden)]
+pub use tessera_registry_core::scatter;
+
 use crate::inline;
 use crate::ir::{BinOp, Body, Expr, Intrinsic, Param, Ty};
 use std::fmt;
@@ -41,9 +44,9 @@ impl PartialEq for dyn Layout {
 
 impl Eq for dyn Layout {}
 
-crate::form::gather! {
+tessera_registry_core::gather! {
     #[gather]
-    pub static LAYOUTS: scattered_collect::ScatteredSlice<&'static dyn Layout>;
+    pub static LAYOUTS: tessera_registry_core::ScatteredSlice<&'static dyn Layout>;
 }
 
 /// Registers a layout for recipes to name.
@@ -51,7 +54,7 @@ crate::form::gather! {
 macro_rules! layout {
     ($layout:expr) => {
         const _: () = {
-            $crate::form::scatter! {
+            $crate::kept::scatter! {
                 #[scatter($crate::kept::LAYOUTS)]
                 static LAYOUT: &'static dyn $crate::kept::Layout = &$layout;
             }

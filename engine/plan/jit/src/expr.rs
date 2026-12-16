@@ -262,7 +262,7 @@ impl Lowerer<'_, '_> {
 
     /// The registry index of `form`, for its decode helpers.
     fn registered(&mut self, form: &'static dyn Load) -> Res<Value> {
-        let Some(i) = LOADS.iter().position(|f| **f == *form) else {
+        let Some(i) = LOADS.iter().position(|f| *f.value == *form) else {
             return Err(format!("the {} form is not registered", form.name()));
         };
         Ok(self.iconst(self.ptr, i as i64))

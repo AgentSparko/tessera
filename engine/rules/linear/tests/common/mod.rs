@@ -23,11 +23,11 @@ pub fn noise(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
 
 /// Every weight form whose blocks fit rows of `k`.
 pub fn forms(k: usize) -> Vec<&'static dyn tessera_lower::form::Load> {
-    let fits = |f: &&&dyn tessera_lower::form::Load| k.is_multiple_of(f.align());
+    let fits = |f: &&dyn tessera_lower::form::Load| k.is_multiple_of(f.align());
     tessera_lower::form::LOADS
         .iter()
+        .map(|e| e.value)
         .filter(fits)
-        .copied()
         .filter(|f| f.dtype().is_float() && f.packs())
         // Screened weights load as their parts.
         .filter(|f| f.screen().is_none())

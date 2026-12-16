@@ -858,8 +858,8 @@ macro_rules! define_trellis {
         #[doc = concat!("exlr8 at k", $kname, " bits, ", stringify!($book), ", between rotations.")]
         pub const $turned: Trellis<$k4> =
             Trellis::turned(concat!("trellis_k", $kname, $suffix, "_rot"), Codebook::$book);
-        form!($plain);
-        form!($turned);
+        form!(concat!("trellis_k", $kname, $suffix) => $plain);
+        form!(concat!("trellis_k", $kname, $suffix, "_rot") => $turned);
     )*};
 }
 

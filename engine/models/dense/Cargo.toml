@@ -20,6 +20,7 @@ tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-metal-kernels = { workspace = true }
+tessera-registry-core = { workspace = true }
 tessera-models-encoders = { workspace = true }
 tessera-models-moe = { workspace = true }
 tessera-rules = { workspace = true }

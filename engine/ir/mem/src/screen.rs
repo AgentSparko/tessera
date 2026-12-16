@@ -216,5 +216,5 @@ impl Form for Screen {
     }
 }
 
-form!(Int4Bf16);
-form!(Screen);
+form!("int4_g32_bf16" => Int4Bf16);
+form!("int4_g32_screen" => Screen);

@@ -730,4 +730,4 @@ fn share_cols(
     Some(pack_mxfp8(&raw, rows, count))
 }
 
-form!(EcMxfp8);
+form!("ec_mxfp8" => EcMxfp8);

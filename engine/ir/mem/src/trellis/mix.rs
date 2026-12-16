@@ -227,7 +227,7 @@ macro_rules! define_mixes {
                 name: concat!("trellis_mix", $suffix),
                 codebook: Codebook::$book,
             };
-            form!($mix);
+            form!(concat!("trellis_mix", $suffix) => $mix);
         )*
 
         /// The mixed-width form in `codebook`.

@@ -538,7 +538,7 @@ macro_rules! define_blocks {
     ($(($name:ident, $text:literal, $kind:literal, $scale:ty, $code:ty, $b:literal, $halves:literal, $head:literal, $doc:literal),)*) => {$(
         #[doc = $doc]
         pub const $name: Block<$scale, $code, $b, $halves, $head> = Block::named($text);
-        form!($name);
+        form!($text => $name);
     )*};
 }
 

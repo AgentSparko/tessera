@@ -239,7 +239,7 @@ fn helpers_read_exact_bytes() {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         bits(got) == bits(want) || got.iter().zip(want).all(|(a, b)| a.is_nan() && b.is_nan())
     };
-    for &form in LOADS.iter() {
+    for form in LOADS.iter().map(|e| e.value) {
         let header = form.header();
         if header.is_empty() || form.codes().is_some() {
             continue;

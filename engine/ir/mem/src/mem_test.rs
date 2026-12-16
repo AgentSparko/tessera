@@ -120,3 +120,12 @@ fn forms_unpack() {
         }
     }
 }
+
+#[test]
+fn e4m3_names_fp8() {
+    use crate::form::{FORMS, named};
+    assert_eq!(named("e4m3").unwrap().name(), "fp8");
+    for form in FORMS.iter() {
+        assert_eq!(form.keys[0], form.name());
+    }
+}

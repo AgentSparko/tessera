@@ -310,8 +310,8 @@ pub fn form_for(k: u32, codebook: Codebook) -> Option<&'static dyn Load> {
 macro_rules! register_trellis {
     ($(($book:ident, $suffix:literal, $k4:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
         $(
-            form!(tessera_mem::trellis::$plain);
-            form!(tessera_mem::trellis::$turned);
+            form!(concat!("trellis_k", $kname, $suffix) => tessera_mem::trellis::$plain);
+            form!(concat!("trellis_k", $kname, $suffix, "_rot") => tessera_mem::trellis::$turned);
         )*
     };
 }
@@ -320,7 +320,7 @@ tessera_mem::trellis_forms!(register_trellis);
 
 macro_rules! register_mixes {
     ($(($book:ident, $suffix:literal, $mix:ident, $kind:literal),)*) => {
-        $(form!(tessera_mem::trellis::$mix);)*
+        $(form!(concat!("trellis_mix", $suffix) => tessera_mem::trellis::$mix);)*
     };
 }
 
