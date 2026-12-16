@@ -182,40 +182,30 @@ pub struct LoadedVision {
     pub pos_embed: Option<Vec<f32>>,
 }
 
-/// One registered multimodal vision tower weight loader.
-pub struct VisionLoader {
-    pub kind: &'static str,
-    pub load: fn(&DecoderVision) -> Result<LoadedVision, Failure>,
-}
+/// A multimodal vision tower weight loader.
+pub type VisionLoader = fn(&DecoderVision) -> Result<LoadedVision, Failure>;
 
-tessera_frontend_registry::adopt! {
-    /// Every vision tower loader linked into this binary.
-    pub static VISION_LOADERS: ByName<VisionLoader>, key |l| l.kind;
+tessera_frontend_registry::registry! {
+    /// Every vision tower loader linked into this binary, by kind.
+    pub static VISION_LOADERS: ByName<VisionLoader>;
 }
 
 /// Registers a vision tower weight loader by kind name.
 #[macro_export]
 macro_rules! vision {
     ($kind:literal, $load:expr $(,)?) => {
-        const _: () = {
-            $crate::arch::scatter! {
-                #[scatter($crate::VISION_LOADERS)]
-                static LOADER: $crate::VisionLoader = $crate::VisionLoader {
-                    kind: $kind,
-                    load: $load,
-                };
-            }
-        };
+        $crate::arch::register! {
+            [$crate::VISION_LOADERS]: ByName<$crate::VisionLoader>,
+            $kind => $load
+        }
     };
 }
 
 /// Loads vision tower weights from a `DecoderVision` descriptor.
 pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Failure> {
-    let loader = VISION_LOADERS
-        .iter()
-        .find(|l| l.kind == vis.kind)
+    let load = tessera_frontend_registry::find(&VISION_LOADERS, vis.kind)
         .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
-    (loader.load)(vis)
+    load(vis)
 }
 
 /// Audio encoder descriptor paired with a speech-to-text decoder bundle.

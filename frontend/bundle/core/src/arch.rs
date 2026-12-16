@@ -15,6 +15,9 @@ use tessera_tokenize::hf::Hf;
 use tessera_frontend_registry::adopt;
 pub use tessera_frontend_registry::scatter;
 
+#[doc(hidden)]
+pub use tessera_frontend_registry::register;
+
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// How a `config.json` names an architecture.
