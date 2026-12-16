@@ -892,6 +892,15 @@ impl Sizer {
     }
 }
 
+/// Trait methods that ignore their arguments and give `$v`.
+macro_rules! stubs {
+    ($($f:ident($($p:tt)+) -> $r:ty = $v:expr;)*) => {$(
+        fn $f($($p)+) -> $r {
+            $v
+        }
+    )*};
+}
+
 impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
     fn base(&self) -> &Base {
         &self.base
@@ -914,12 +923,19 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
         Ok(())
     }
 
-    fn submit(&mut self, _: Range<usize>) -> Result<(), Error> {
-        Err(Error::Sizing)
-    }
-
-    fn repeat(&mut self, _: usize, _: usize) -> Result<f64, Error> {
-        Err(Error::Sizing)
+    stubs! {
+        submit(&mut self, _: Range<usize>) -> Result<(), Error> = Err(Error::Sizing);
+        repeat(&mut self, _: usize, _: usize) -> Result<f64, Error> = Err(Error::Sizing);
+        precision(&self) -> Precision = Precision::EXACT;
+        upload_weight(&mut self, _: u32, _: Slot, _: &[u8]) -> Result<(), Error> = Ok(());
+        upload_held_weight(&mut self, _: u32, _: Option<u8>, _: Slot, _: usize, _: &[u8])
+            -> Result<(), Error> = Ok(());
+        load_weight(&mut self, _: u32, _: &Weight) -> Result<(), Error> = Ok(());
+        load_packed(&mut self, _: u32, _: &[u8]) -> Result<(), Error> = Ok(());
+        write(&mut self, _: Slot, _: View) -> Result<(), Error> = Err(Error::Sizing);
+        read(&self, _: Slot) -> Result<Tensor, Error> = Err(Error::Sizing);
+        ids(&self, _: Slot) -> Result<Vec<u32>, Error> = Err(Error::Sizing);
+        load(&mut self, _: u32, _: View) -> Result<(), Error> = Ok(());
     }
 
     fn device(&self) -> String {
@@ -931,48 +947,5 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
 
     fn platform(&self) -> Platform {
         self.platform.clone()
-    }
-
-    fn precision(&self) -> Precision {
-        Precision::EXACT
-    }
-
-    fn upload_weight(&mut self, _: u32, _: Slot, _: &[u8]) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn upload_held_weight(
-        &mut self,
-        _: u32,
-        _: Option<u8>,
-        _: Slot,
-        _: usize,
-        _: &[u8],
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn load_weight(&mut self, _: u32, _: &Weight) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn load_packed(&mut self, _: u32, _: &[u8]) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn write(&mut self, _: Slot, _: View) -> Result<(), Error> {
-        Err(Error::Sizing)
-    }
-
-    fn read(&self, _: Slot) -> Result<Tensor, Error> {
-        Err(Error::Sizing)
-    }
-
-    fn ids(&self, _: Slot) -> Result<Vec<u32>, Error> {
-        Err(Error::Sizing)
-    }
-
-    fn load(&mut self, _: u32, _: View) -> Result<(), Error> {
-        Ok(())
     }
 }

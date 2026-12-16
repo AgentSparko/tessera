@@ -177,19 +177,7 @@ fn cache_key_hash() {
     let mut cache = crate::kernels::Kernels::<usize>::default();
     let mut count = 0usize;
     let slot = Slot::floats(0, 16);
-    let step = |body| Step {
-        zone: 0,
-        reads: vec![slot],
-        write: slot,
-        also: Vec::new(),
-        covers: Vec::new(),
-        kernel: KernelRef::new(BodyKernel(body)),
-        rule: "test",
-        site: None,
-        lane: 0,
-        table: None,
-        index_table: None,
-    };
+    let step = |body| crate::testing::step(KernelRef::new(BodyKernel(body)), vec![slot], slot);
     let mut compile = |body| {
         cache
             .get(

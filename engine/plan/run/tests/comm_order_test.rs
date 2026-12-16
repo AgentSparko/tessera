@@ -3,27 +3,13 @@
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
-use tessera_lower::form::{F32_FORM, Load};
-use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, Map, ReduceScatter};
+use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
 use tessera_lower::{
     Home, KernelRef, Op, Plan, Selected, Val, Value, assign, assign_waves, schedule, schedule_waves,
 };
 use tessera_mem::DType;
-use tessera_run::testing::host;
+use tessera_run::testing::{all_reduce, host, op as base_op, value};
 use tessera_run::{Error as RunError, Loopback, Rank, Run};
-
-fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value {
-    Value {
-        len,
-        home,
-        zone,
-        form,
-        share: None,
-        dims: 1,
-        shape: [len as u32, 0, 0, 0],
-        bytes: None,
-    }
-}
 
 fn single_cross(
     rank: u32,
@@ -37,23 +23,17 @@ fn single_cross(
     let mut values: Vec<Value> = in_lens
         .iter()
         .enumerate()
-        .map(|(i, &n)| test_val(n, Home::Input(i as u32), 0, F32_FORM))
+        .map(|(i, &n)| value(n, Home::Input(i as u32)))
         .collect();
     let out = Val(values.len() as u32);
-    values.push(test_val(out_len, Home::Temp, 0, F32_FORM));
+    values.push(value(out_len, Home::Temp));
     let inputs: Vec<Val> = (0..in_lens.len()).map(|i| Val(i as u32)).collect();
     let s = Selected {
         values,
         ops: vec![Op {
-            kernel,
             rule: "cross",
-            site: None,
-            reads: vec![Val(read_in as u32)],
-            write: out,
-            also: Vec::new(),
-            counters: 0,
             covers: vec![cover],
-            zone: 0,
+            ..base_op(kernel, vec![Val(read_in as u32)], out)
         }],
         inputs,
         outputs: vec![(out, vec![out_len])],
@@ -84,34 +64,21 @@ impl Transport for ScriptedPeer {
 
 fn parallel_branches(a_len: usize, b_len: usize) -> Selected {
     let map = || KernelRef::new(Map::plain(Vec::new()));
-    let ar = || {
-        KernelRef::new(AllReduce {
-            len: 64,
-            wire: DType::F32,
-            bf16: false,
-        })
-    };
+    let ar = || all_reduce(64);
     let op = |kernel, reads, write, covers| Op {
-        kernel,
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        counters: 0,
         covers,
-        zone: 0,
+        ..base_op(kernel, reads, write)
     };
     // Two independent branches ending in crossing ops.
     let values = vec![
-        test_val(64, Home::Input(0), 0, F32_FORM),
-        test_val(a_len, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(b_len, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
+        value(64, Home::Input(0)),
+        value(a_len, Home::Temp),
+        value(64, Home::Temp),
+        value(64, Home::Temp),
+        value(b_len, Home::Temp),
+        value(64, Home::Temp),
+        value(64, Home::Temp),
+        value(64, Home::Temp),
     ];
     let ops = vec![
         op(map(), vec![Val(0)], Val(1), vec![NodeId(18)]),
@@ -156,29 +123,16 @@ fn schedule_ignores_ragged() {
 #[test]
 fn loopback_checks_covers() {
     let make_plan = |rank: u32, first: NodeId, second: NodeId| {
-        let ar = || {
-            KernelRef::new(AllReduce {
-                len: 8,
-                wire: DType::F32,
-                bf16: false,
-            })
-        };
         let op = |reads, write, cover| Op {
-            kernel: ar(),
             rule: "all_reduce",
-            site: None,
-            reads,
-            write,
-            also: Vec::new(),
-            counters: 0,
             covers: vec![cover],
-            zone: 0,
+            ..base_op(all_reduce(8), reads, write)
         };
         let s = Selected {
             values: vec![
-                test_val(8, Home::Input(0), 0, F32_FORM),
-                test_val(8, Home::Temp, 0, F32_FORM),
-                test_val(8, Home::Temp, 0, F32_FORM),
+                value(8, Home::Input(0)),
+                value(8, Home::Temp),
+                value(8, Home::Temp),
             ],
             ops: vec![
                 op(vec![Val(0)], Val(1), first),
@@ -202,12 +156,7 @@ fn loopback_checks_covers() {
 
 #[test]
 fn rank_checks_len() {
-    let ar = KernelRef::new(AllReduce {
-        len: 8,
-        wire: DType::F32,
-        bf16: false,
-    });
-    let plan = single_cross(0, 2, &[8], 0, 8, ar, NodeId(1));
+    let plan = single_cross(0, 2, &[8], 0, 8, all_reduce(8), NodeId(1));
     let peer = ScriptedPeer {
         packets: vec![Vec::new(), vec![0u8; 64]],
     };
@@ -334,40 +283,32 @@ fn scatter_checks_bounds() {
     assert!(matches!(err, RunError::RankOrder), "got {err:?}");
 
     // Allow unequal valid ReduceScatter slices across ranks.
+    let gather_rows = |start| {
+        let wire = DType::F32;
+        KernelRef::new(GatherRows {
+            start,
+            len: 4,
+            wire,
+            bf16: false,
+        })
+    };
     let scatter_gather = |rank: u32, start: usize, len: usize| {
         let s = Selected {
             values: vec![
-                test_val(4, Home::Input(0), 0, F32_FORM),
-                test_val(len, Home::Temp, 0, F32_FORM),
-                test_val(4, Home::Temp, 0, F32_FORM),
+                value(4, Home::Input(0)),
+                value(len, Home::Temp),
+                value(4, Home::Temp),
             ],
             ops: vec![
                 Op {
-                    kernel: rs(start),
                     rule: "cross",
-                    site: None,
-                    reads: vec![Val(0)],
-                    write: Val(1),
-                    also: Vec::new(),
-                    counters: 0,
                     covers: vec![NodeId(9)],
-                    zone: 0,
+                    ..base_op(rs(start), vec![Val(0)], Val(1))
                 },
                 Op {
-                    kernel: KernelRef::new(GatherRows {
-                        start,
-                        len: 4,
-                        wire: DType::F32,
-                        bf16: false,
-                    }),
                     rule: "cross",
-                    site: None,
-                    reads: vec![Val(1)],
-                    write: Val(2),
-                    also: Vec::new(),
-                    counters: 0,
                     covers: vec![NodeId(10)],
-                    zone: 0,
+                    ..base_op(gather_rows(start), vec![Val(1)], Val(2))
                 },
             ],
             inputs: vec![Val(0)],
@@ -388,33 +329,20 @@ fn scatter_checks_bounds() {
 #[test]
 fn comm_producer_overlap() {
     let map = || KernelRef::new(Map::plain(Vec::new()));
-    let ar = || {
-        KernelRef::new(AllReduce {
-            len: 64,
-            wire: DType::F32,
-            bf16: false,
-        })
-    };
+    let ar = || all_reduce(64);
     let op = |kernel, reads, write, cover| Op {
-        kernel,
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        counters: 0,
         covers: vec![NodeId(cover)],
-        zone: 0,
+        ..base_op(kernel, reads, write)
     };
     // Shared branch allocates less yet waits for AR.
     let values = vec![
-        test_val(64, Home::Input(0), 0, F32_FORM),
-        test_val(16, Home::Temp, 0, F32_FORM),
-        test_val(256, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
-        test_val(64, Home::Temp, 0, F32_FORM),
+        value(64, Home::Input(0)),
+        value(16, Home::Temp),
+        value(256, Home::Temp),
+        value(64, Home::Temp),
+        value(64, Home::Temp),
+        value(64, Home::Temp),
+        value(64, Home::Temp),
     ];
     let ops = vec![
         op(map(), vec![Val(0)], Val(1), 1),
@@ -449,14 +377,14 @@ fn comm_producer_overlap() {
     let scratch = |p: &Plan| -> usize { p.buffers.iter().sum() };
     // Unjoined output collectives keep baseline scratch in both modes.
     let n = 1024usize;
-    let mut u_vals = vec![test_val(n, Home::Input(0), 0, F32_FORM)];
+    let mut u_vals = vec![value(n, Home::Input(0))];
     let (mut u_ops, mut u_outs) = (Vec::new(), Vec::new());
     for b in 0..8u32 {
         let mid_n = if b == 0 { 2 * n } else { n };
         let mid = Val(u_vals.len() as u32);
-        u_vals.push(test_val(mid_n, Home::Temp, 0, F32_FORM));
+        u_vals.push(value(mid_n, Home::Temp));
         let out = Val(u_vals.len() as u32);
-        u_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+        u_vals.push(value(n, Home::Temp));
         u_ops.push(op(map(), vec![Val(0)], mid, 100 + b * 2));
         u_ops.push(op(ar(), vec![mid], out, 101 + b * 2));
         u_outs.push((out, vec![n]));
@@ -481,12 +409,12 @@ fn comm_producer_overlap() {
         assert_eq!(scratch(&plan), 11 * n * 4);
     }
     // Shared join with parallel collectives and sibling keeps scratch bounded.
-    let mut s_vals = vec![test_val(n, Home::Input(0), 0, F32_FORM)];
+    let mut s_vals = vec![value(n, Home::Input(0))];
     let (mut s_ops, mut s_reads) = (Vec::new(), Vec::new());
     let side_mid = Val(s_vals.len() as u32);
-    s_vals.push(test_val(7 * n, Home::Temp, 0, F32_FORM));
+    s_vals.push(value(7 * n, Home::Temp));
     let side = Val(s_vals.len() as u32);
-    s_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+    s_vals.push(value(n, Home::Temp));
     s_ops.push(op(map(), vec![Val(0)], side_mid, 220));
     s_ops.push(op(map(), vec![side_mid], side, 221));
     s_reads.push(side);
@@ -494,9 +422,9 @@ fn comm_producer_overlap() {
         let is_rs = b == 7;
         let in_n = if is_rs { 7 * n } else { n };
         let mid = Val(s_vals.len() as u32);
-        s_vals.push(test_val(in_n, Home::Temp, 0, F32_FORM));
+        s_vals.push(value(in_n, Home::Temp));
         let out = Val(s_vals.len() as u32);
-        s_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+        s_vals.push(value(n, Home::Temp));
         let comm = if is_rs {
             KernelRef::new(ReduceScatter {
                 start: 0,
@@ -512,7 +440,7 @@ fn comm_producer_overlap() {
         s_reads.push(out);
     }
     let joined = Val(s_vals.len() as u32);
-    s_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+    s_vals.push(value(n, Home::Temp));
     s_ops.push(op(map(), s_reads, joined, 222));
     let shared = Selected {
         values: s_vals,
@@ -543,27 +471,18 @@ fn comm_producer_overlap() {
     // Single-collective join skips overlap when sibling peak exceeds baseline.
     let single = Selected {
         values: vec![
-            test_val(n, Home::Input(0), 0, F32_FORM),
-            test_val(2 * n, Home::Temp, 0, F32_FORM),
-            test_val(2 * n, Home::Temp, 0, F32_FORM),
-            test_val(n, Home::Temp, 0, F32_FORM),
-            test_val(2 * n, Home::Temp, 0, F32_FORM),
-            test_val(3 * n, Home::Temp, 0, F32_FORM),
-            test_val(n, Home::Temp, 0, F32_FORM),
-            test_val(n, Home::Temp, 0, F32_FORM),
+            value(n, Home::Input(0)),
+            value(2 * n, Home::Temp),
+            value(2 * n, Home::Temp),
+            value(n, Home::Temp),
+            value(2 * n, Home::Temp),
+            value(3 * n, Home::Temp),
+            value(n, Home::Temp),
+            value(n, Home::Temp),
         ],
         ops: vec![
             op(map(), vec![Val(0)], Val(1), 300),
-            op(
-                KernelRef::new(AllReduce {
-                    len: 2 * n,
-                    wire: DType::F32,
-                    bf16: false,
-                }),
-                vec![Val(1)],
-                Val(2),
-                301,
-            ),
+            op(all_reduce(2 * n), vec![Val(1)], Val(2), 301),
             op(map(), vec![Val(0)], Val(3), 302),
             op(map(), vec![Val(3)], Val(4), 303),
             op(map(), vec![Val(4)], Val(5), 304),
@@ -587,39 +506,26 @@ fn comm_producer_overlap() {
 #[test]
 fn unpack_scratch_bounded() {
     let map = || KernelRef::new(Map::plain(Vec::new()));
-    let ar = |len| {
-        KernelRef::new(AllReduce {
-            len,
-            wire: DType::F32,
-            bf16: false,
-        })
-    };
+    let ar = all_reduce;
     let op = |kernel, reads, write, cover| Op {
-        kernel,
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        counters: 0,
         covers: vec![NodeId(cover)],
-        zone: 0,
+        ..base_op(kernel, reads, write)
     };
     let (layers, act_n, w_n) = (16u32, 64usize, 4096usize);
-    let mut vals = vec![test_val(act_n, Home::Input(0), 0, F32_FORM)];
+    let mut vals = vec![value(act_n, Home::Input(0))];
     let mut ops = Vec::new();
     let mut act = Val(0);
     for l in 0..layers {
         let w = Val(vals.len() as u32);
-        vals.push(test_val(w_n, Home::Weight(l), 0, F32_FORM));
+        vals.push(value(w_n, Home::Weight(l)));
         let unpacked = Val(vals.len() as u32);
-        vals.push(test_val(w_n, Home::Temp, 0, F32_FORM));
+        vals.push(value(w_n, Home::Temp));
         let prep = Val(vals.len() as u32);
-        vals.push(test_val(act_n, Home::Temp, 0, F32_FORM));
+        vals.push(value(act_n, Home::Temp));
         let mm = Val(vals.len() as u32);
-        vals.push(test_val(act_n, Home::Temp, 0, F32_FORM));
+        vals.push(value(act_n, Home::Temp));
         let next = Val(vals.len() as u32);
-        vals.push(test_val(act_n, Home::Temp, 0, F32_FORM));
+        vals.push(value(act_n, Home::Temp));
         ops.push(op(map(), vec![w], unpacked, l * 4));
         ops.push(op(map(), vec![act], prep, l * 4 + 1));
         ops.push(op(map(), vec![prep, unpacked], mm, l * 4 + 2));
@@ -648,21 +554,21 @@ fn unpack_scratch_bounded() {
     }
     // Two-weight fan-in branches keep scratch bounded in both modes.
     let (branches, big_n, sm_n) = (32u32, 65_536usize, 256usize);
-    let mut f_vals = vec![test_val(big_n, Home::Input(0), 0, F32_FORM)];
+    let mut f_vals = vec![value(big_n, Home::Input(0))];
     let (mut f_ops, mut f_outs) = (Vec::new(), Vec::new());
     for b in 0..branches {
         let w1 = Val(f_vals.len() as u32);
-        f_vals.push(test_val(sm_n, Home::Weight(2 * b), 0, F32_FORM));
+        f_vals.push(value(sm_n, Home::Weight(2 * b)));
         let w2 = Val(f_vals.len() as u32);
-        f_vals.push(test_val(sm_n, Home::Weight(2 * b + 1), 0, F32_FORM));
+        f_vals.push(value(sm_n, Home::Weight(2 * b + 1)));
         let act = Val(f_vals.len() as u32);
-        f_vals.push(test_val(big_n, Home::Temp, 0, F32_FORM));
+        f_vals.push(value(big_n, Home::Temp));
         let u = Val(f_vals.len() as u32);
-        f_vals.push(test_val(sm_n, Home::Temp, 0, F32_FORM));
+        f_vals.push(value(sm_n, Home::Temp));
         let v = Val(f_vals.len() as u32);
-        f_vals.push(test_val(sm_n, Home::Temp, 0, F32_FORM));
+        f_vals.push(value(sm_n, Home::Temp));
         let out = Val(f_vals.len() as u32);
-        f_vals.push(test_val(1, Home::Temp, 0, F32_FORM));
+        f_vals.push(value(1, Home::Temp));
         f_ops.push(op(map(), vec![Val(0)], act, 500 + b * 4));
         f_ops.push(op(map(), vec![w1], u, 501 + b * 4));
         f_ops.push(op(map(), vec![w2], v, 502 + b * 4));

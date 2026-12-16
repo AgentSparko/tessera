@@ -11,7 +11,7 @@ use tessera_lower::{
     Recipe, Site, Slot, Source, Step, T, Term, Tree, Wants,
 };
 use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
-use tessera_run::testing::host;
+use tessera_run::testing::{all_reduce, host, op as base_op, step as base_step, value};
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
 use tessera_testkit::{Noise, fill, max_abs_diff, scratch};
@@ -257,18 +257,10 @@ fn replans_hold_buffers() {
 
 /// One map launch writing `len` elements.
 fn mapped(len: usize) -> Step {
+    let write = Slot::floats(0, len);
     Step {
-        kernel: KernelRef::new(gate()),
         rule: "map",
-        site: None,
-        reads: Vec::new(),
-        write: Slot::floats(0, len),
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
+        ..base_step(KernelRef::new(gate()), Vec::new(), write)
     }
 }
 
@@ -776,15 +768,9 @@ fn arenas_pack_zones() {
         sparse: false,
     };
     let op = |reads, write, zone| Op {
-        kernel: KernelRef::new(Map::plain(Vec::new())),
         rule: "map",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        counters: 0,
-        covers: Vec::new(),
         zone,
+        ..base_op(KernelRef::new(Map::plain(Vec::new())), reads, write)
     };
     let q4 = tessera_lower::form::named("q4_0").unwrap();
     let values = vec![
@@ -895,30 +881,12 @@ fn router_pinned_adds() {
 
 #[test]
 fn comm_overlaps_compute() {
-    use tessera_lower::kernels::AllReduce;
-    use tessera_lower::{KeptInfo, Op, Selected, Val};
-    use tessera_mem::DType;
+    use tessera_lower::{KeptInfo, Selected, Val};
 
-    let val = |home| test_val(16, home, 0, F32_FORM);
-    let op = |kernel, reads, write| Op {
-        kernel,
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        counters: 0,
-        covers: Vec::new(),
-        zone: 0,
-    };
+    let val = |home| value(16, home);
+    let op = base_op;
     let map = || KernelRef::new(Map::plain(Vec::new()));
-    let ar = || {
-        KernelRef::new(AllReduce {
-            len: 16,
-            wire: DType::F32,
-            bf16: false,
-        })
-    };
+    let ar = || all_reduce(16);
     use Home::{Input, Temp};
     let kv = Home::Kept {
         index: 0,
@@ -988,13 +956,8 @@ fn comm_overlaps_compute() {
 
 fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value {
     Value {
-        len,
-        home,
         zone,
         form,
-        share: None,
-        dims: 1,
-        shape: [len as u32, 0, 0, 0],
-        bytes: None,
+        ..value(len, home)
     }
 }

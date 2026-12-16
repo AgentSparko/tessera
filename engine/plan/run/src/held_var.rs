@@ -4,7 +4,7 @@ use crate::Error;
 use crate::held::Held;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use tessera_lower::{Plan, Slot};
+use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::Buffer;
 
 const LEAST: usize = 4;
@@ -12,6 +12,11 @@ const LEAST: usize = 4;
 /// Whether `form` uses variable compressed weight buffers.
 pub fn is_var_weight(form: &str) -> bool {
     form == "ec_mxfp8"
+}
+
+/// Whether `l` is a whole variable-size compressed weight.
+pub(crate) fn is_var_loaded(l: &Loaded) -> bool {
+    l.part.is_none() && is_var_weight(l.slot.form.name())
 }
 
 /// Expected allocated bytes for a variable-size compressed weight slot.
@@ -23,11 +28,7 @@ pub(crate) fn est_var_bytes(slot: Slot) -> usize {
 impl Held {
     /// Splits variable-size weights into dedicated per-weight buffers.
     pub fn split_var_weights<'a>(&self, plan: &'a Plan, estimate: bool) -> Cow<'a, Plan> {
-        if !plan
-            .weights
-            .iter()
-            .any(|l| l.part.is_none() && is_var_weight(l.slot.form.name()))
-        {
+        if !plan.weights.iter().any(is_var_loaded) {
             return Cow::Borrowed(plan);
         }
         let mut out = plan.clone();
@@ -40,15 +41,11 @@ impl Held {
         bufs.sort_unstable();
         for b in bufs {
             let idxs = &by_buf[&b];
-            if !idxs.iter().any(|&i| {
-                out.weights[i].part.is_none() && is_var_weight(out.weights[i].slot.form.name())
-            }) {
+            if !idxs.iter().any(|&i| is_var_loaded(&out.weights[i])) {
                 continue;
             }
             let zone = out.zone(b);
-            let has_keep = idxs.iter().any(|&i| {
-                !(out.weights[i].part.is_none() && is_var_weight(out.weights[i].slot.form.name()))
-            });
+            let has_keep = idxs.iter().any(|&i| !is_var_loaded(&out.weights[i]));
             let mut reuse_b = (!has_keep).then_some(b);
             let mut cursor = 0usize;
             let mut seen_keep: HashMap<usize, usize> = HashMap::new();
@@ -56,7 +53,7 @@ impl Held {
             for &i in idxs {
                 let l = &mut out.weights[i];
                 let old_off = l.slot.offset;
-                if l.part.is_none() && is_var_weight(l.slot.form.name()) {
+                if is_var_loaded(l) {
                     let new_b = if let Some(&nb) = seen_var.get(&old_off) {
                         nb
                     } else {
@@ -109,20 +106,7 @@ impl Held {
                 out.buffers[b as usize] = cursor;
             }
         }
-        for step in &mut out.steps {
-            for r in &mut step.reads {
-                if let Some(&(nb, noff)) = remap.get(&(r.buffer, r.offset)) {
-                    r.buffer = nb;
-                    r.offset = noff;
-                }
-            }
-        }
-        for o in &mut out.outputs {
-            if let Some(&(nb, noff)) = remap.get(&(o.slot.buffer, o.slot.offset)) {
-                o.slot.buffer = nb;
-                o.slot.offset = noff;
-            }
-        }
+        crate::held::remap_reads(&mut out, &remap);
         Cow::Owned(out)
     }
 
@@ -134,7 +118,7 @@ impl Held {
     /// Resolved byte span for `l` inside `plan`.
     fn plan_slot_bytes(
         &self,
-        l: &tessera_lower::Loaded,
+        l: &Loaded,
         sized: &impl Fn(u32, Option<u8>) -> Option<usize>,
     ) -> usize {
         sized(l.weight, l.part)
@@ -145,20 +129,9 @@ impl Held {
     /// Total physical buffer bytes live after binding `plan`.
     pub fn plan_bytes(&self, plan: &Plan, sized: impl Fn(u32, Option<u8>) -> Option<usize>) -> u64 {
         let count = plan.buffers.len();
-        let mut weights = vec![Vec::new(); count];
-        let mut var_only = vec![false; count];
+        let (weights, var_only) =
+            crate::held::weight_entries(plan, |l| self.plan_slot_bytes(l, &sized));
         let mut kept: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count];
-        for l in &plan.weights {
-            let b = l.slot.buffer as usize;
-            let is_var = l.part.is_none() && is_var_weight(l.slot.form.name());
-            let bytes = self.plan_slot_bytes(l, &sized);
-            if weights[b].is_empty() && is_var {
-                var_only[b] = true;
-            } else if !is_var {
-                var_only[b] = false;
-            }
-            weights[b].push(((l.weight, l.part), l.slot.start(), bytes));
-        }
         for &(index, slot) in &plan.kept {
             kept[slot.buffer as usize].push((index, slot.start()));
         }
@@ -193,22 +166,9 @@ impl Held {
             } else if !kept[b].is_empty() {
                 let entries = crate::held::kept_spans(&mut kept[b], bytes);
                 let need = bytes.max(LEAST);
-                let hit = self.kept.get(&entries[0].0).copied().filter(|first| {
-                    let buf = &self.all[first.buffer];
-                    buf.zone == zone
-                        && buf.bytes() >= need
-                        && entries.iter().all(|&(index, offset, len)| {
-                            self.kept.get(&index)
-                                == Some(&crate::held::Place {
-                                    buffer: first.buffer,
-                                    offset,
-                                    bytes: len,
-                                })
-                        })
-                });
-                if let Some(first) = hit {
-                    if reused_k.insert(first.buffer) {
-                        total = total.saturating_add(self.all[first.buffer].bytes() as u64);
+                if let Some(at) = self.match_kept_buf(zone, need, &entries) {
+                    if reused_k.insert(at) {
+                        total = total.saturating_add(self.all[at].bytes() as u64);
                     }
                 } else {
                     for &(index, _, _) in &entries {
@@ -226,15 +186,8 @@ impl Held {
                     .map_or_else(|| need.next_power_of_two(), |at| self.all[at].bytes());
                 total = total.saturating_add(live as u64);
             } else {
-                let key = (zone, crate::held::is_control(plan, b));
-                let slot = seen_scratch.entry(key).or_insert(0);
-                let idx = *slot;
-                *slot += 1;
-                let held = self
-                    .scratch
-                    .get(&key)
-                    .and_then(|s| s.get(idx))
-                    .map_or(0, |&at| self.all[at].bytes());
+                let at = self.next_scratch(&mut seen_scratch, plan, b);
+                let held = at.map_or(0, |at| self.all[at].bytes());
                 let live = if held > 0 && held >= bytes {
                     held
                 } else {
@@ -290,8 +243,28 @@ impl Held {
         {
             total = total.saturating_add(self.all[at].bytes() as u64);
         }
+        total.saturating_add(self.unseen_scratch(seen_scratch))
+    }
+
+    /// The held scratch for plan buffer `b`. Counts it seen.
+    pub(crate) fn next_scratch(
+        &self,
+        seen: &mut HashMap<(u32, bool), usize>,
+        plan: &Plan,
+        b: usize,
+    ) -> Option<usize> {
+        let key = (plan.zone(b as u32), crate::held::is_control(plan, b));
+        let slot = seen.entry(key).or_insert(0);
+        let idx = *slot;
+        *slot += 1;
+        self.scratch.get(&key).and_then(|s| s.get(idx)).copied()
+    }
+
+    /// Bytes of held scratch buffers past those `seen` counts.
+    fn unseen_scratch(&self, seen: &HashMap<(u32, bool), usize>) -> u64 {
+        let mut total = 0u64;
         for (key, slots) in &self.scratch {
-            let used = seen_scratch.get(key).copied().unwrap_or(0);
+            let used = seen.get(key).copied().unwrap_or(0);
             for &at in slots.iter().skip(used) {
                 total = total.saturating_add(self.all[at].bytes() as u64);
             }
@@ -313,46 +286,21 @@ impl Held {
         if self.scratch.is_empty() {
             return 0;
         }
-        let mut special = vec![false; plan.buffers.len()];
-        for l in &plan.weights {
-            special[l.slot.buffer as usize] = true;
-        }
-        for &(_, s) in &plan.kept {
-            special[s.buffer as usize] = true;
-        }
-        if let Some(s) = plan.table {
-            special[s.buffer as usize] = true;
-        }
-        if let Some(s) = plan.counters {
-            special[s.buffer as usize] = true;
-        }
+        let special = crate::held::special_buffers(plan);
         let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
         let mut saved = 0u64;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             if special[b] {
                 continue;
             }
-            let key = (plan.zone(b as u32), crate::held::is_control(plan, b));
-            let slot = seen.entry(key).or_insert(0);
-            let idx = *slot;
-            *slot += 1;
-            let held = self
-                .scratch
-                .get(&key)
-                .and_then(|s| s.get(idx))
-                .map_or(0, |&at| self.all[at].bytes());
+            let at = self.next_scratch(&mut seen, plan, b);
+            let held = at.map_or(0, |at| self.all[at].bytes());
             if held > 0 && held >= bytes {
                 saved = saved
                     .saturating_add(held.saturating_sub(crate::held::scratch_size(bytes)) as u64);
             }
         }
-        for (key, slots) in &self.scratch {
-            let used = seen.get(key).copied().unwrap_or(0);
-            for &at in slots.iter().skip(used) {
-                saved = saved.saturating_add(self.all[at].bytes() as u64);
-            }
-        }
-        saved
+        saved.saturating_add(self.unseen_scratch(&seen))
     }
 
     /// Estimated pending growth of all held unloaded variable-size weights.
@@ -374,21 +322,41 @@ impl Held {
         total
     }
 
-    /// Peak bytes needed to replace matching variable-size places.
-    pub fn var_delta(&self, weight: u32, slot_bytes: usize, need: usize) -> u64 {
-        let mut bufs: Vec<usize> = self
-            .weights
-            .get(&(weight, None))
-            .map(|ps| {
-                ps.iter()
-                    .filter(|p| p.offset == 0 && p.bytes == slot_bytes)
-                    .map(|p| p.buffer)
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// Sorted unique buffers of `weight`'s whole places of `slot_bytes`.
+    fn var_bufs(&self, weight: u32, slot_bytes: usize) -> Vec<usize> {
+        let mut bufs = Vec::new();
+        for p in self.weights.get(&(weight, None)).into_iter().flatten() {
+            if p.offset == 0 && p.bytes == slot_bytes {
+                bufs.push(p.buffer);
+            }
+        }
         bufs.sort_unstable();
         bufs.dedup();
-        bufs.into_iter()
+        bufs
+    }
+
+    /// Checks that only `weight` binds variable-size buffer `at`.
+    fn debug_unshared(&self, weight: u32, at: usize) {
+        debug_assert!(
+            self.weights
+                .iter()
+                .all(|(&k, ps)| k == (weight, None) || !ps.iter().any(|p| p.buffer == at)),
+            "variable-size weight buffer {at} must not be shared"
+        );
+    }
+
+    /// Bytes of `weight`'s whole place at buffer `at`, else `slot`'s.
+    fn var_slot_bytes(&self, weight: u32, at: usize, slot: Slot) -> usize {
+        self.weights
+            .get(&(weight, None))
+            .and_then(|ps| ps.iter().find(|p| p.buffer == at && p.offset == 0))
+            .map_or_else(|| slot.bytes(), |p| p.bytes)
+    }
+
+    /// Peak bytes needed to replace matching variable-size places.
+    pub fn var_delta(&self, weight: u32, slot_bytes: usize, need: usize) -> u64 {
+        self.var_bufs(weight, slot_bytes)
+            .into_iter()
             .map(|at| {
                 let cur = self.all[at].bytes();
                 if cur == need {
@@ -414,21 +382,19 @@ impl Held {
         if self.all[at].bytes() != need {
             return Ok(false);
         }
-        debug_assert!(
-            self.weights
-                .iter()
-                .all(|(&k, ps)| k == (weight, None) || !ps.iter().any(|p| p.buffer == at)),
-            "variable-size weight buffer {at} must not be shared"
-        );
         self.all[at].backing_mut().upload(0, bytes)?;
-        let slot_bytes = self
-            .weights
-            .get(&(weight, None))
-            .and_then(|ps| ps.iter().find(|p| p.buffer == at && p.offset == 0))
-            .map_or_else(|| slot.bytes(), |p| p.bytes);
-        self.kept_spans.insert((at, 0), need);
-        self.var_weights.insert((weight, None, slot_bytes), need);
+        self.note_var(weight, slot, need);
         Ok(true)
+    }
+
+    /// Records `weight`'s dedicated buffer for `slot` at `alloc` bytes.
+    fn note_var(&mut self, weight: u32, slot: Slot, alloc: usize) -> usize {
+        let at = self.bound[slot.buffer as usize];
+        self.debug_unshared(weight, at);
+        let slot_bytes = self.var_slot_bytes(weight, at, slot);
+        self.kept_spans.insert((at, 0), alloc);
+        self.var_weights.insert((weight, None, slot_bytes), alloc);
+        at
     }
 
     /// Replaces a dedicated variable-size weight buffer with exact `bytes`.
@@ -440,22 +406,8 @@ impl Held {
         bytes: &[u8],
     ) -> Result<Buffer, Error> {
         buf.backing_mut().upload(0, bytes)?;
-        let at = self.bound[slot.buffer as usize];
-        debug_assert!(
-            self.weights
-                .iter()
-                .all(|(&k, ps)| k == (weight, None) || !ps.iter().any(|p| p.buffer == at)),
-            "variable-size weight buffer {at} must not be shared"
-        );
-        let slot_bytes = self
-            .weights
-            .get(&(weight, None))
-            .and_then(|ps| ps.iter().find(|p| p.buffer == at && p.offset == 0))
-            .map_or_else(|| slot.bytes(), |p| p.bytes);
-        let alloc = buf.bytes();
+        let at = self.note_var(weight, slot, buf.bytes());
         let old = std::mem::replace(&mut self.all[at], buf);
-        self.kept_spans.insert((at, 0), alloc);
-        self.var_weights.insert((weight, None, slot_bytes), alloc);
         self.generation = self.generation.wrapping_add(1);
         Ok(old)
     }
@@ -468,28 +420,12 @@ impl Held {
         bytes: &[u8],
         mut alloc: impl FnMut(u32, usize) -> Result<Buffer, Error>,
     ) -> Result<Vec<Buffer>, Error> {
-        let mut bufs: Vec<usize> = self
-            .weights
-            .get(&(weight, None))
-            .map(|ps| {
-                ps.iter()
-                    .filter(|p| p.offset == 0 && p.bytes == slot_bytes)
-                    .map(|p| p.buffer)
-                    .collect()
-            })
-            .unwrap_or_default();
-        bufs.sort_unstable();
-        bufs.dedup();
+        let bufs = self.var_bufs(weight, slot_bytes);
         let mut ready = Vec::new();
         let mut inplace = Vec::new();
         let need = bytes.len().max(LEAST);
         for at in bufs {
-            debug_assert!(
-                self.weights
-                    .iter()
-                    .all(|(&k, ps)| k == (weight, None) || !ps.iter().any(|p| p.buffer == at)),
-                "variable-size weight buffer {at} must not be shared"
-            );
+            self.debug_unshared(weight, at);
             if self.all[at].bytes() == need {
                 inplace.push(at);
             } else {

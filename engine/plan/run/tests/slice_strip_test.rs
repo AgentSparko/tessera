@@ -1,39 +1,19 @@
 //! Sliced-plan liveness and parity tests for L2-stripped `Home::Slice` outputs.
 
-use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::{
-    Home, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, assign_waves, schedule,
-    schedule_waves,
+    Home, KernelRef, Op, Plan, Selected, Slot, Val, assign, assign_waves, schedule, schedule_waves,
 };
 use tessera_mem::Tensor;
-use tessera_run::slice::{SliceOut, next_slice, start_slice};
-use tessera_run::testing::{host, lockstep};
-
-fn fval(len: usize, home: Home) -> Value {
-    Value {
-        len,
-        home,
-        zone: 0,
-        form: F32_FORM,
-        share: None,
-        dims: 1,
-        shape: [len as u32, 0, 0, 0],
-        bytes: None,
-    }
-}
+use tessera_run::testing::{op, slice_parity, value as fval};
 
 fn mop(k: KernelRef, site: &str, reads: Vec<Val>, write: Val, also: Vec<Val>) -> Op {
+    let (rule, site) = ("test_map", Some(site.into()));
     Op {
-        kernel: k,
-        rule: "test_map",
-        site: Some(site.into()),
-        reads,
-        write,
+        rule,
+        site,
         also,
-        counters: 0,
-        covers: Vec::new(),
-        zone: 0,
+        ..op(k, reads, write)
     }
 }
 
@@ -64,33 +44,9 @@ fn clobber_plan() -> Plan {
 }
 
 fn check_slice_parity(plan: &Plan, slices: usize) {
-    let other = clobber_plan();
-    let settings = host();
     let inp = Tensor::f32(vec![16], (0..16).map(|i| i as f32 * 0.5 + 1.0).collect());
     let alt = Tensor::f32(vec![16], (0..16).map(|i| -100.0 - i as f32).collect());
-
-    let mut base = lockstep(plan.clone(), &settings).unwrap();
-    base.feed(&[inp.view()]).unwrap();
-    base.submit(plan.forward()).unwrap();
-    let want = base.read(plan.outputs[0].slot).unwrap();
-
-    let mut runner = lockstep(plan.clone(), &settings).unwrap();
-    runner.feed(&[inp.view()]).unwrap();
-    let outs: Vec<Slot> = plan.outputs.iter().map(|o| o.slot).collect();
-    let SliceOut::Pending(mut st) = start_slice(&mut *runner, Vec::new(), outs, slices).unwrap()
-    else {
-        panic!("expected pending slice");
-    };
-    let mut done = None;
-    while done.is_none() {
-        runner.replan(&other).unwrap();
-        runner.feed(&[alt.view()]).unwrap();
-        runner.submit(other.forward()).unwrap();
-        runner.replan(st.plan()).unwrap();
-        done = next_slice(&mut *runner, &mut st, false).unwrap();
-    }
-    let got = runner.read(done.unwrap()[0]).unwrap();
-    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
+    slice_parity(plan, &clobber_plan(), (&inp, &alt), slices);
 }
 
 #[test]

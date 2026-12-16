@@ -189,25 +189,26 @@ pub struct Ready<K> {
 }
 
 impl<K> Ready<K> {
-    pub fn unchanged(entry: String, seen: Observed) -> Self {
+    fn new(
+        (entry, seen): (String, Observed),
+        active: Option<Option<Active<K>>>,
+        reload: Option<(PathBuf, Outcome)>,
+    ) -> Self {
+        let reload = reload.map(|(path, outcome)| Reload { path, outcome });
         Self {
             entry,
             seen,
-            active: None,
-            reload: None,
+            active,
+            reload,
         }
     }
 
+    pub fn unchanged(entry: String, seen: Observed) -> Self {
+        Self::new((entry, seen), None, None)
+    }
+
     pub fn reverted(entry: String, path: PathBuf, seen: Observed) -> Self {
-        Self {
-            entry,
-            seen,
-            active: Some(None),
-            reload: Some(Reload {
-                path,
-                outcome: Outcome::Planned,
-            }),
-        }
+        Self::new((entry, seen), Some(None), Some((path, Outcome::Planned)))
     }
 
     pub fn loaded(
@@ -218,31 +219,20 @@ impl<K> Ready<K> {
         text: String,
         launch: Option<LaunchOverride>,
     ) -> Self {
-        Self {
-            entry,
-            seen,
-            active: Some(Some(Active {
-                kernel,
-                text,
-                launch,
-            })),
-            reload: Some(Reload {
-                path,
-                outcome: Outcome::Loaded,
-            }),
-        }
+        let active = Active {
+            kernel,
+            text,
+            launch,
+        };
+        Self::new(
+            (entry, seen),
+            Some(Some(active)),
+            Some((path, Outcome::Loaded)),
+        )
     }
 
     pub fn failed(entry: String, path: PathBuf, seen: Observed, why: String) -> Self {
-        Self {
-            entry,
-            seen,
-            active: None,
-            reload: Some(Reload {
-                path,
-                outcome: Outcome::Failed(why),
-            }),
-        }
+        Self::new((entry, seen), None, Some((path, Outcome::Failed(why))))
     }
 }
 
@@ -252,6 +242,15 @@ struct File<K> {
     launch: Option<Version>,
     deps: Deps,
     active: Option<Active<K>>,
+}
+
+impl<K> File<K> {
+    const ABSENT: Self = Self {
+        source: None,
+        launch: None,
+        deps: Vec::new(),
+        active: None,
+    };
 }
 
 /// Kernel files in one directory.
@@ -432,13 +431,7 @@ impl<K> Overrides<K> {
     pub fn settle<'a>(&mut self, scanned: impl IntoIterator<Item = &'a str>) {
         for entry in scanned {
             if !self.files.contains_key(entry) {
-                let absent = File {
-                    source: None,
-                    launch: None,
-                    deps: Vec::new(),
-                    active: None,
-                };
-                self.files.insert(entry.into(), absent);
+                self.files.insert(entry.into(), File::ABSENT);
             }
         }
         self.unread = false;
@@ -520,12 +513,7 @@ impl<K> Overrides<K> {
 
     /// Commits one prepared change into recorded state.
     pub fn commit(&mut self, ready: Ready<K>) -> Option<Reload> {
-        let file = self.files.entry(ready.entry).or_insert(File {
-            source: None,
-            launch: None,
-            deps: Vec::new(),
-            active: None,
-        });
+        let file = self.files.entry(ready.entry).or_insert(File::ABSENT);
         file.source = ready.seen.source;
         file.launch = ready.seen.launch;
         file.deps = ready.seen.deps;

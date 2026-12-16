@@ -95,9 +95,10 @@ impl Loopback {
                 parts.push(rank.read(step(r).reads[0])?);
             }
             let first = step(0);
-            match first.kernel.name() {
-                AllGather::NAME => {
-                    let rows = first.kernel.sizes()[0];
+            let whole = match first.kernel.name() {
+                AllGather::NAME | GatherRows::NAME => {
+                    let all = first.kernel.name() == AllGather::NAME;
+                    let rows = if all { first.kernel.sizes()[0] } else { 1 };
                     let dtype = parts[0].dtype();
                     let elem = dtype.bytes();
                     let unit = rows.checked_mul(elem).filter(|&u| u > 0);
@@ -106,7 +107,7 @@ impl Loopback {
                     let total: usize = bytes.iter().map(|b| b.len()).sum();
                     let same_shape = (0..self.ranks.len()).all(|r| {
                         let s = step(r);
-                        s.kernel.sizes()[0] == rows
+                        (!all || s.kernel.sizes()[0] == rows)
                             && s.write.len == first.write.len
                             && parts[r].dtype() == dtype
                     });
@@ -116,45 +117,14 @@ impl Loopback {
                     {
                         return Err(Error::RankOrder);
                     }
-                    let joined = gathered(&bytes, rows);
-                    let whole = Tensor::from_bytes(vec![first.write.len], dtype, &joined);
-                    for (r, rank) in self.ranks.iter_mut().enumerate() {
-                        let write = rank.plan().steps[sums[r][at]].write;
-                        rank.write(write, whole.view())?;
-                    }
-                }
-                GatherRows::NAME => {
-                    let dtype = parts[0].dtype();
-                    let elem = dtype.bytes();
-                    let want = first.write.len.checked_mul(elem);
-                    let bytes: Vec<&[u8]> = parts.iter().map(Tensor::bytes).collect();
-                    let total: usize = bytes.iter().map(|b| b.len()).sum();
-                    let same_out = (0..self.ranks.len())
-                        .all(|r| step(r).write.len == first.write.len && parts[r].dtype() == dtype);
-                    if !same_out
-                        || elem == 0
-                        || want != Some(total)
-                        || bytes.iter().any(|b| !b.len().is_multiple_of(elem))
-                    {
-                        return Err(Error::RankOrder);
-                    }
-                    let joined = gathered_rows(&bytes);
-                    let whole = Tensor::from_bytes(vec![first.write.len], dtype, &joined);
-                    for (r, rank) in self.ranks.iter_mut().enumerate() {
-                        let write = rank.plan().steps[sums[r][at]].write;
-                        rank.write(write, whole.view())?;
-                    }
+                    let joined = match all {
+                        true => gathered(&bytes, rows),
+                        false => gathered_rows(&bytes),
+                    };
+                    Tensor::from_bytes(vec![first.write.len], dtype, &joined)
                 }
                 ReduceScatter::NAME => {
-                    let expected = parts[0].bytes().len();
-                    if !expected.is_multiple_of(4)
-                        || parts
-                            .iter()
-                            .any(|p| p.dtype() != DType::F32 || p.bytes().len() != expected)
-                    {
-                        return Err(Error::RankOrder);
-                    }
-                    let input_len = expected / 4;
+                    let input_len = f32_len(&parts)?;
                     let mut spans = Vec::with_capacity(self.ranks.len());
                     for r in 0..self.ranks.len() {
                         let s = step(r);
@@ -173,26 +143,21 @@ impl Loopback {
                         let part = Tensor::f32(vec![write.len], sum[spans[r].clone()].to_vec());
                         rank.write(write, part.view())?;
                     }
+                    continue;
                 }
                 _ => {
-                    let expected = parts[0].bytes().len();
-                    if !expected.is_multiple_of(4)
-                        || parts
-                            .iter()
-                            .any(|p| p.dtype() != DType::F32 || p.bytes().len() != expected)
-                        || (0..self.ranks.len()).any(|r| step(r).write.len != expected / 4)
-                    {
+                    let len = f32_len(&parts)?;
+                    if (0..self.ranks.len()).any(|r| step(r).write.len != len) {
                         return Err(Error::RankOrder);
                     }
                     let wire = crate::rank::wire(first);
                     let floats = parts.iter().map(|p| p.floats().expect("floats"));
-                    let sum = summed(floats, |x| wire.round(x));
-                    let whole = Tensor::f32(vec![first.write.len], sum);
-                    for (r, rank) in self.ranks.iter_mut().enumerate() {
-                        let write = rank.plan().steps[sums[r][at]].write;
-                        rank.write(write, whole.view())?;
-                    }
+                    Tensor::f32(vec![first.write.len], summed(floats, |x| wire.round(x)))
                 }
+            };
+            for (r, rank) in self.ranks.iter_mut().enumerate() {
+                let write = rank.plan().steps[sums[r][at]].write;
+                rank.write(write, whole.view())?;
             }
         }
         let outputs = self.ranks[0].plan().outputs.clone();
@@ -207,6 +172,16 @@ impl Loopback {
             out.push(first.reshaped(o.shape.clone()));
         }
         Ok(out)
+    }
+}
+
+/// Floats per part, when all are F32 of one length.
+fn f32_len(parts: &[Tensor]) -> Result<usize, Error> {
+    let expected = parts[0].bytes().len();
+    let same = |p: &Tensor| p.dtype() == DType::F32 && p.bytes().len() == expected;
+    match expected.is_multiple_of(4) && parts.iter().all(same) {
+        true => Ok(expected / 4),
+        false => Err(Error::RankOrder),
     }
 }
 

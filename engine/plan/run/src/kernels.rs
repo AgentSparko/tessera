@@ -29,14 +29,16 @@ pub fn group(step: &Step) -> usize {
         Shape::Grid { threads, .. } => threads,
         Shape::Line(_) | Shape::Runtime(_) => THREADS_PER_BLOCK as usize,
     };
-    if let Some(shape) = step.kernel.shape() {
-        return threads(shape);
+    match step.kernel.shape() {
+        Some(shape) => threads(shape),
+        None => widest(step, threads),
     }
-    step.launches()
-        .into_iter()
-        .map(|l| threads(l.shape))
-        .max()
-        .unwrap_or(1)
+}
+
+/// The most `threads` gives over `step` launches, else 1.
+fn widest<T: Ord + From<u8>>(step: &Step, threads: impl Fn(Shape) -> T) -> T {
+    let each = step.launches().into_iter().map(|l| threads(l.shape));
+    each.max().unwrap_or(T::from(1))
 }
 
 /// Block width used when launching `step`.
@@ -46,11 +48,7 @@ fn launch_threads(step: &Step) -> u32 {
         Shape::Line(n) => THREADS_PER_BLOCK.min(n.max(1) as u32),
         Shape::Runtime(_) => THREADS_PER_BLOCK,
     };
-    step.launches()
-        .into_iter()
-        .map(|l| threads(l.shape))
-        .max()
-        .unwrap_or(1)
+    widest(step, threads)
 }
 
 /// Resource counts and active CTAs/SM for each step.
@@ -224,9 +222,7 @@ impl<T> Kernels<T> {
     pub fn is_empty(&self) -> bool {
         self.made.is_empty() && self.known_fixed.is_empty() && self.known_made.is_empty()
     }
-}
 
-impl<T> Kernels<T> {
     /// Distinct kernels of `steps` that need a build.
     pub fn pending(
         &mut self,

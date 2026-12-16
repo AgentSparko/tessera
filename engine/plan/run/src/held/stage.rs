@@ -157,34 +157,20 @@ impl Held {
     ) -> Result<(), Error> {
         let split = self.split_var_weights(plan, false);
         let plan = split.as_ref();
-        let weights = plan_weight_entries(plan);
-        let mut var_only = vec![false; plan.buffers.len()];
-        let mut seen = vec![false; plan.buffers.len()];
-        for l in &plan.weights {
-            let b = l.slot.buffer as usize;
-            let is_var = l.part.is_none() && super::is_var_weight(l.slot.form.name());
-            if is_var {
+        let (weights, var_only) = super::weight_entries(plan, |l| {
+            if super::is_var_loaded(l) {
                 self.var_est
                     .insert((l.weight, l.part, l.bytes()), super::est_var_bytes(l.slot));
             }
-            if !seen[b] {
-                var_only[b] = is_var;
-                seen[b] = true;
-            } else if !is_var {
-                var_only[b] = false;
-            }
-        }
+            l.bytes()
+        });
         let mut staged = Vec::new();
         for (b, entries) in weights.iter().enumerate() {
             let zone = plan.zone(b as u32);
             if entries.is_empty() || self.covered_weight_buffer(zone, entries).is_some() {
                 continue;
             }
-            let lazy = var_only[b]
-                && entries.len() == 1
-                && !self
-                    .var_weights
-                    .contains_key(&(entries[0].0.0, entries[0].0.1, entries[0].2));
+            let lazy = self.lazy_var(var_only[b], entries);
             match self.bind_weights(zone, plan.buffers[b], entries, lazy, &mut alloc) {
                 Ok(fresh) => staged.push((b, zone, fresh)),
                 Err(err) => {

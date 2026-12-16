@@ -216,66 +216,33 @@ pub fn pressure(settings: &Settings) -> tessera_gpukit::pressure::Snapshot {
 /// Pinned memory on the GPU `settings` picks, if any.
 pub fn pinning(settings: &Settings) -> Option<Arc<dyn Pinning>> {
     configure(settings);
-    if let Ok(pins) = tessera_gpukit::backend::dispatch(settings.gpu().filter(|b| b.pins()), Pins) {
-        return pins;
-    }
-    None
+    let gpu = settings.gpu().filter(|b| b.pins());
+    tessera_gpukit::backend::dispatch(gpu, Pins).ok().flatten()
 }
 
-struct Pins;
-impl tessera_gpukit::backend::OnGpu for Pins {
-    type Out = Option<Arc<dyn Pinning>>;
-    fn on<D>(self) -> Self::Out
-    where
-        D: tessera_gpukit::device::Device
-            + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
-    {
-        Some(Arc::new(Pin(
-            tessera_gpukit::device::cached_context::<D>().ok()?
-        )))
-    }
+/// Unit structs whose `OnGpu` work is one expression over `D`.
+macro_rules! on_gpu {
+    ($($name:ident -> $out:ty = $d:ident => $body:expr;)*) => {$(
+        struct $name;
+        impl tessera_gpukit::backend::OnGpu for $name {
+            type Out = $out;
+            fn on<$d>(self) -> Self::Out
+            where
+                $d: GpuDevice
+                    + tessera_gpukit::launch::Launch<Kernel = <$d as GpuDevice>::Kernel>,
+            {
+                $body
+            }
+        }
+    )*};
 }
 
-struct Asked;
-impl tessera_gpukit::backend::OnGpu for Asked {
-    type Out = Option<tessera_gpukit::Platform>;
-    fn on<D>(self) -> Self::Out
-    where
-        D: tessera_gpukit::device::Device
-            + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
-    {
-        Some(
-            tessera_gpukit::device::cached_context::<D>()
-                .ok()?
-                .platform(),
-        )
-    }
-}
-
-struct Free;
-impl tessera_gpukit::backend::OnGpu for Free {
-    type Out = Option<u64>;
-    fn on<D>(self) -> Self::Out
-    where
-        D: tessera_gpukit::device::Device
-            + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
-    {
-        tessera_gpukit::device::cached_context::<D>()
-            .ok()?
-            .free_memory()
-    }
-}
-
-struct Close;
-impl tessera_gpukit::backend::OnGpu for Close {
-    type Out = Result<(), tessera_gpukit::Error>;
-    fn on<D>(self) -> Self::Out
-    where
-        D: tessera_gpukit::device::Device
-            + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
-    {
-        tessera_gpukit::device::close_cached::<D>()
-    }
+use tessera_gpukit::device::{Device as GpuDevice, cached_context, close_cached};
+on_gpu! {
+    Pins -> Option<Arc<dyn Pinning>> = D => Some(Arc::new(Pin(cached_context::<D>().ok()?)));
+    Asked -> Option<tessera_gpukit::Platform> = D => Some(cached_context::<D>().ok()?.platform());
+    Free -> Option<u64> = D => cached_context::<D>().ok()?.free_memory();
+    Close -> Result<(), tessera_gpukit::Error> = D => close_cached::<D>();
 }
 
 /// Drains and closes the queues of the GPU `settings` picks.
@@ -311,31 +278,26 @@ tessera_lower::rule::scatter! {
     static ASK: tessera_lower::Ask = asked_lower;
 }
 
-struct Pin<D: tessera_gpukit::device::Device>(&'static D);
-impl<D: tessera_gpukit::device::Device> Pinning for Pin<D> {
+struct Pin<D: GpuDevice>(&'static D);
+
+/// Converts a pinned `(host, device)` address pair for comm.
+fn pinned(
+    got: Result<(u64, u64), tessera_gpukit::Error>,
+) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
+    let (host, device) = got.map_err(|e| tessera_engine_comm::Error::Link(e.to_string()))?;
+    let host = host as *mut u8;
+    Ok(tessera_engine_comm::Pinned { host, device })
+}
+impl<D: GpuDevice> Pinning for Pin<D> {
     fn pin(&self, len: usize) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
-        let (host, device) = self
-            .0
-            .pin(len)
-            .map_err(|e| tessera_engine_comm::Error::Link(e.to_string()))?;
-        Ok(tessera_engine_comm::Pinned {
-            host: host as *mut u8,
-            device,
-        })
+        pinned(self.0.pin(len))
     }
 
     fn pin_fallback(
         &self,
         len: usize,
     ) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
-        let (host, device) = self
-            .0
-            .pin_fallback(len)
-            .map_err(|e| tessera_engine_comm::Error::Link(e.to_string()))?;
-        Ok(tessera_engine_comm::Pinned {
-            host: host as *mut u8,
-            device,
-        })
+        pinned(self.0.pin_fallback(len))
     }
 
     fn unpin(&self, pinned: tessera_engine_comm::Pinned) {

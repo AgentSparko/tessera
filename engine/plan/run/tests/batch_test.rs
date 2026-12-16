@@ -82,19 +82,7 @@ fn source_key_cache() {
     assert!(k1.identity() == kernel_identity(&*k1) && kb.identity() == kernel_identity(&*kb));
 
     let slot = Slot::floats(0, 16);
-    let step = Step {
-        zone: 0,
-        reads: vec![slot],
-        write: slot,
-        also: Vec::new(),
-        covers: Vec::new(),
-        kernel: k1,
-        rule: "test",
-        site: None,
-        lane: 0,
-        table: None,
-        index_table: None,
-    };
+    let step = tessera_run::testing::step(k1, vec![slot], slot);
     let body = || {
         let Source::Made(b) = Map::plain(Vec::new()).source() else {
             unreachable!()

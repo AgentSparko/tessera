@@ -287,10 +287,7 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
     let (src, dst) = (step.reads[0], step.write);
     match step.kernel.name() {
         AllReduce::NAME => match (src.form.name(), dst.form.name()) {
-            ("f32", "f32") => {
-                grid.sum(from, to, dst.len, wire(step))?;
-                Ok(true)
-            }
+            ("f32", "f32") => grid.sum(from, to, dst.len, wire(step)).map(|()| true),
             ("bf16", "bf16") => grid.sum_bf16(from, to, dst.len, wire(step)),
             _ => Ok(false),
         },
@@ -458,23 +455,17 @@ impl<T: Transport> Rank<T> {
             }
         }
         let runner = runner.expect("the host opener takes every plan");
-        Ok(Self {
-            runner,
-            transport,
-            grid: None,
-            host_gathers: (0, Vec::new()),
-            queued_sums: false,
-            ever_staged: false,
-            pdl: Launching::default().pdl,
-            any_integrated: None,
-        })
+        Ok(Self::new(runner, transport))
     }
 
     /// A ranked runner that sums on the device of `runner`.
     pub fn with_runner(runner: Box<dyn RankRun>, transport: T) -> Result<Self, Error> {
         check_rank(runner.plan(), &transport)?;
-        let runner = Inner::Device(runner);
-        Ok(Self {
+        Ok(Self::new(Inner::Device(runner), transport))
+    }
+
+    fn new(runner: Inner, transport: T) -> Self {
+        Self {
             runner,
             transport,
             grid: None,
@@ -483,7 +474,7 @@ impl<T: Transport> Rank<T> {
             ever_staged: false,
             pdl: Launching::default().pdl,
             any_integrated: None,
-        })
+        }
     }
 
     /// Runs the sums through `grid` from now on.
@@ -594,8 +585,7 @@ impl<T: Transport> Rank<T> {
     /// Runs one crossing step over host transport.
     fn host_cross(&mut self, step: &Step) -> Result<(), Error> {
         match step.kernel.name() {
-            AllGather::NAME => self.gather(step),
-            GatherRows::NAME => self.gather_rows(step),
+            AllGather::NAME | GatherRows::NAME => self.gather(step),
             ReduceScatter::NAME => {
                 let start = step.kernel.sizes()[0];
                 let end = start.checked_add(step.write.len).ok_or(Error::RankOrder)?;
@@ -670,45 +660,28 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
 
-    /// A host gather of each rank's rows.
+    /// Host gather of rank rows, or of contiguous owned rows.
     fn gather(&mut self, step: &Step) -> Result<(), Error> {
         let start = Instant::now();
         let part = self.runner.run().read(step.reads[0])?;
         let parts = self.transport.exchange(part.bytes())?;
-        let rows = step.kernel.sizes()[0];
+        let all = step.kernel.name() == AllGather::NAME;
+        let rows = if all { step.kernel.sizes()[0] } else { 1 };
         let elem = part.dtype().bytes();
         let unit = rows.checked_mul(elem).filter(|&u| u > 0);
-        let want = step.write.len.checked_mul(elem);
+        let fits = unit.is_some_and(|u| parts.iter().all(|p| p.len().is_multiple_of(u)));
         let total: usize = parts.iter().map(Vec::len).sum();
-        if let (Some(unit), Some(want)) = (unit, want)
-            && total == want
-            && parts.iter().all(|p| p.len().is_multiple_of(unit))
-        {
-            let whole =
-                Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered(&parts, rows));
-            self.runner.run_mut().write(step.write, whole.view())?;
-            self.lap("all_gather", start);
-            return Ok(());
+        if !fits || step.write.len.checked_mul(elem) != Some(total) {
+            return Err(Error::RankOrder);
         }
-        Err(Error::RankOrder)
-    }
-
-    /// A host gather joining contiguous owned rows.
-    fn gather_rows(&mut self, step: &Step) -> Result<(), Error> {
-        let start = Instant::now();
-        let part = self.runner.run().read(step.reads[0])?;
-        let parts = self.transport.exchange(part.bytes())?;
-        let elem = part.dtype().bytes();
-        let want = step.write.len.checked_mul(elem);
-        let total: usize = parts.iter().map(Vec::len).sum();
-        if elem > 0 && want == Some(total) && parts.iter().all(|p| p.len().is_multiple_of(elem)) {
-            let whole =
-                Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered_rows(&parts));
-            self.runner.run_mut().write(step.write, whole.view())?;
-            self.lap("gather_rows", start);
-            return Ok(());
-        }
-        Err(Error::RankOrder)
+        let (joined, name) = match all {
+            true => (gathered(&parts, rows), "all_gather"),
+            false => (gathered_rows(&parts), "gather_rows"),
+        };
+        let whole = Tensor::from_bytes(vec![step.write.len], part.dtype(), &joined);
+        self.runner.run_mut().write(step.write, whole.view())?;
+        self.lap(name, start);
+        Ok(())
     }
 
     /// Notes the seconds since `from` as `name`. Returns now.
@@ -822,29 +795,23 @@ impl<T: Transport> Rank<T> {
 }
 
 macro_rules! fwd_sum {
-    (pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.inner.borrow_mut(); g.set_pdl(self.pdl); g.$f($($a),*) }
+    ($($in:tt).+; pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.$($in).+.borrow_mut(); g.set_pdl(self.pdl); g.$f($($a),*) }
     };
-    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { self.inner.borrow_mut().$f($($a),*) }
+    ($($in:tt).+; mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.$($in).+.borrow_mut().$f($($a),*) }
     };
-    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&self, $($a: $t),*) -> $r { self.inner.borrow().$f($($a),*) }
+    ($($in:tt).+; ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&self, $($a: $t),*) -> $r { self.$($in).+.borrow().$f($($a),*) }
     };
 }
 
 /// One transport shared by target and drafter in alternation.
 pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
 impl Transport for SharedTransport {
-    fn rank(&self) -> u32 {
-        self.0.borrow().rank()
-    }
-    fn ranks(&self) -> u32 {
-        self.0.borrow().ranks()
-    }
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error> {
-        self.0.borrow_mut().exchange(mine)
-    }
+    fwd_sum!(0; ref rank() -> u32);
+    fwd_sum!(0; ref ranks() -> u32);
+    fwd_sum!(0; mut exchange(mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error>);
 }
 
 /// One persistent sum grid shared by target and drafter.
@@ -869,14 +836,19 @@ impl SharedSum {
             }) as Box<dyn Sum>
         })
     }
-}
 
-impl Drop for SharedSum {
-    fn drop(&mut self) {
+    /// Stops counting this share's scratch as in use.
+    fn clean(&self) {
         if self.dirty.replace(false) {
             self.dirty_count
                 .set(self.dirty_count.get().saturating_sub(1));
         }
+    }
+}
+
+impl Drop for SharedSum {
+    fn drop(&mut self) {
+        self.clean();
     }
 }
 
@@ -893,36 +865,33 @@ impl Sum for SharedSum {
         ptr
     }
     fn reclaim_scratch(&mut self) -> Result<(), Error> {
-        if self.dirty.replace(false) {
-            self.dirty_count
-                .set(self.dirty_count.get().saturating_sub(1));
-        }
+        self.clean();
         if self.dirty_count.get() == 0 {
             self.inner.borrow_mut().reclaim_scratch()?;
         }
         Ok(())
     }
-    fwd_sum!(pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
-    fwd_sum!(pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
-    fwd_sum!(pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
-    fwd_sum!(pdl reduce_scatter_add_norm(args: AddNorm) -> Result<bool, Error>);
-    fwd_sum!(mut prep_rs_scratch(bytes: usize) -> Result<(), Error>);
-    fwd_sum!(ref supports_split_sum(len: usize, wire: DType, bf16: bool) -> bool);
-    fwd_sum!(pdl sum_send(op: SplitSum) -> Result<bool, Error>);
-    fwd_sum!(pdl sum_wait(op: SplitSum) -> Result<bool, Error>);
-    fwd_sum!(pdl sum_wait_add_norm(args: AddNorm) -> Result<bool, Error>);
-    fwd_sum!(ref direct_stage(b: usize, w: DType, bf16: bool) -> Option<DirectStage>);
-    fwd_sum!(ref wire() -> DType);
-    fwd_sum!(ref carries(wire: DType) -> bool);
-    fwd_sum!(ref shares_bus() -> bool);
-    fwd_sum!(pdl gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
-    fwd_sum!(pdl gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
-    fwd_sum!(pdl gather_parts(op: GatherOp<'_>) -> Result<bool, Error>);
-    fwd_sum!(pdl reduce_scatter(op: SliceOp) -> Result<bool, Error>);
-    fwd_sum!(pdl gather_rows(op: SliceOp) -> Result<bool, Error>);
-    fwd_sum!(ref capturable() -> bool);
-    fwd_sum!(mut pause() -> Result<(), Error>);
-    fwd_sum!(mut check() -> Result<(), Error>);
-    fwd_sum!(mut timing(on: bool) -> ());
-    fwd_sum!(mut spent() -> Result<Option<[f64; 2]>, Error>);
+    fwd_sum!(inner; pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
+    fwd_sum!(inner; pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl reduce_scatter_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(inner; mut prep_rs_scratch(bytes: usize) -> Result<(), Error>);
+    fwd_sum!(inner; ref supports_split_sum(len: usize, wire: DType, bf16: bool) -> bool);
+    fwd_sum!(inner; pdl sum_send(op: SplitSum) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl sum_wait(op: SplitSum) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl sum_wait_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(inner; ref direct_stage(b: usize, w: DType, bf16: bool) -> Option<DirectStage>);
+    fwd_sum!(inner; ref wire() -> DType);
+    fwd_sum!(inner; ref carries(wire: DType) -> bool);
+    fwd_sum!(inner; ref shares_bus() -> bool);
+    fwd_sum!(inner; pdl gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl gather_parts(op: GatherOp<'_>) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl reduce_scatter(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl gather_rows(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(inner; ref capturable() -> bool);
+    fwd_sum!(inner; mut pause() -> Result<(), Error>);
+    fwd_sum!(inner; mut check() -> Result<(), Error>);
+    fwd_sum!(inner; mut timing(on: bool) -> ());
+    fwd_sum!(inner; mut spent() -> Result<Option<[f64; 2]>, Error>);
 }

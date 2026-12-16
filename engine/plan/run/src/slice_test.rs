@@ -1,13 +1,15 @@
 use crate::Error;
 use crate::slice::{SliceOut, layer_tag, next_slice, plan_slices, start_slice, validate_spans};
-use crate::testing::{host, layered_plan, lockstep};
+use crate::testing::{host, layered_plan, lockstep, slice_parity, step};
 use tessera_lower::{KernelRef, Output, Plan, Slot, Step};
 use tessera_mem::Tensor;
 
 fn mk_step(k: KernelRef, site: &str, reads: Vec<Slot>, write: Slot) -> Step {
-    let mut s = layered_plan(1, 4, 0.0).steps.pop().unwrap();
-    (s.kernel, s.site, s.reads, s.write) = (k, Some(site.into()), reads, write);
-    s
+    let site = Some(site.into());
+    Step {
+        site,
+        ..step(k, reads, write)
+    }
 }
 
 #[test]
@@ -42,32 +44,11 @@ fn cuts_hit_layers() {
 
 #[test]
 fn cpu_slice_parity() {
-    let (settings, plan, other) = (host(), layered_plan(6, 16, 0.75), layered_plan(2, 16, -2.5));
+    let (plan, other) = (layered_plan(6, 16, 0.75), layered_plan(2, 16, -2.5));
     let inp = Tensor::f32(vec![16], (0..16).map(|i| (i as f32) * 0.25 + 1.0).collect());
     let alt = Tensor::f32(vec![16], (0..16).map(|i| -10.0 - i as f32).collect());
-    let mut base = lockstep(plan.clone(), &settings).unwrap();
-    base.feed(&[inp.view()]).unwrap();
-    base.submit(plan.forward()).unwrap();
-    let want = base.read(plan.outputs[0].slot).unwrap();
-
-    let mut runner = lockstep(plan.clone(), &settings).unwrap();
-    runner.feed(&[inp.view()]).unwrap();
-    let outs: Vec<Slot> = plan.outputs.iter().map(|o| o.slot).collect();
-    let SliceOut::Pending(mut st) = start_slice(&mut *runner, Vec::new(), outs, 3).unwrap() else {
-        panic!("expected pending");
-    };
-    let (mut done, mut inter) = (None, 0usize);
-    while done.is_none() {
-        runner.replan(&other).unwrap();
-        runner.feed(&[alt.view()]).unwrap();
-        runner.submit(other.forward()).unwrap();
-        inter += 1;
-        runner.replan(st.plan()).unwrap();
-        done = next_slice(&mut *runner, &mut st, false).unwrap();
-    }
+    let (mut runner, mut st, inter) = slice_parity(&plan, &other, (&inp, &alt), 3);
     assert_eq!(inter, 2);
-    let got = runner.read(done.unwrap()[0]).unwrap();
-    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
     assert!(next_slice(&mut *runner, &mut st, false).is_err());
 }
 

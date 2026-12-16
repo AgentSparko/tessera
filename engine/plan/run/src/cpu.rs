@@ -1,6 +1,7 @@
 //! Replays a plan on the host, each tree in lockstep.
 
 use crate::Error;
+use crate::held::Holds;
 use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -134,10 +135,48 @@ impl Runner {
         exec::run(body, &args, &mut mapped, grid, lanes, self.precision);
         Ok(())
     }
+
+    /// Fails when held, stashed and `delta` bytes pass the budget.
+    fn check_growth(&self, delta: u64) -> Result<(), Error> {
+        let held = self
+            .base
+            .held
+            .total()
+            .saturating_add(self.stash.len() as u64);
+        let planned = held.saturating_add(delta);
+        match self.base.budget {
+            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks spans against plan and held sizes. Returns their bytes.
+    fn check_spans(&self, spans: &[(u32, usize, usize)]) -> Result<usize, Error> {
+        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
+        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
+        crate::slice::validate_spans(&caps, spans)?;
+        Ok(total)
+    }
 }
 
-fn host_buf(zone: u32, bytes: usize, _: crate::held::Holds) -> Result<Buffer, Error> {
+fn host_buf(zone: u32, bytes: usize, _: Holds) -> Result<Buffer, Error> {
     Ok(Buffer::new(zone, Host::new(bytes)))
+}
+
+/// Host buffers inside the budget left after `base`'s held bytes.
+fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Error> + use<> {
+    let budget = base.budget();
+    let mut used = base
+        .held
+        .total()
+        .saturating_add(base.beside)
+        .saturating_add(base.stage);
+    move |zone, bytes, h| {
+        let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
+        let buf = host_buf(zone, bytes, h)?;
+        used = next;
+        Ok(buf)
+    }
 }
 
 impl Run for Runner {
@@ -242,17 +281,7 @@ impl Run for Runner {
             } else {
                 need
             } as u64;
-            let planned = self
-                .base
-                .held
-                .total()
-                .saturating_add(self.stash.len() as u64)
-                .saturating_add(delta);
-            if let Some(budget) = self.base.budget
-                && planned > budget
-            {
-                return Err(Error::OverBudget { planned, budget });
-            }
+            self.check_growth(delta)?;
             let zone = self.base.plan.zone(slot.buffer);
             let buf = Buffer::new(zone, Host::new(need));
             self.base
@@ -276,17 +305,7 @@ impl Run for Runner {
         if part.is_none() && crate::held::is_var_weight(slot.form.name()) {
             let need = bytes.len().max(4);
             let delta = self.base.held.var_delta(weight, slot_bytes, need);
-            let planned = self
-                .base
-                .held
-                .total()
-                .saturating_add(self.stash.len() as u64)
-                .saturating_add(delta);
-            if let Some(budget) = self.base.budget
-                && planned > budget
-            {
-                return Err(Error::OverBudget { planned, budget });
-            }
+            self.check_growth(delta)?;
             self.base
                 .held
                 .replace_var_places(weight, slot_bytes, bytes, |zone, len| {
@@ -305,20 +324,8 @@ impl Run for Runner {
             self.base.held.release_subset_weights(plan, &mut dropped);
             drop(dropped);
         }
-        let (budget, mut used) = (
-            self.base.budget(),
-            self.base
-                .held
-                .total()
-                .saturating_add(self.base.beside)
-                .saturating_add(self.base.stage),
-        );
-        let staged = self.base.held.stage_weights(plan, |zone, bytes, h| {
-            let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
-            let buf = host_buf(zone, bytes, h)?;
-            used = next;
-            Ok(buf)
-        });
+        let alloc = budgeted(&self.base);
+        let staged = self.base.held.stage_weights(plan, alloc);
         let mut base = (*self.base.plan).clone();
         base.id = Plan::fresh();
         if let Err(err) = staged {
@@ -343,22 +350,8 @@ impl Run for Runner {
         let mut base = base.clone();
         base.id = Plan::fresh();
         let mut dropped = Vec::new();
-        let (budget, mut used) = (
-            self.base.budget(),
-            self.base
-                .held
-                .total()
-                .saturating_add(self.base.beside)
-                .saturating_add(self.base.stage),
-        );
-        self.base
-            .held
-            .drop_extra_weights(&base, &extra, &mut dropped, |zone, bytes, h| {
-                let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
-                let buf = host_buf(zone, bytes, h)?;
-                used = next;
-                Ok(buf)
-            })?;
+        let alloc = budgeted(&self.base);
+        (self.base.held).drop_extra_weights(&base, &extra, &mut dropped, alloc)?;
         drop(dropped);
         self.replan(&base)
             .map_err(|e| Error::fatal("drop extra weights", e))?;
@@ -413,9 +406,7 @@ impl Run for Runner {
     }
 
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
-        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
-        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
-        crate::slice::validate_spans(&caps, spans)?;
+        let total = self.check_spans(spans)?;
         let plan_bytes: u64 = self.base.plan.buffers.iter().map(|&b| b as u64).sum();
         let used = plan_bytes.max(self.base.held.total());
         if self
@@ -440,9 +431,7 @@ impl Run for Runner {
     }
 
     fn restore_spans(&mut self, token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> {
-        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
-        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
-        crate::slice::validate_spans(&caps, spans)?;
+        let total = self.check_spans(spans)?;
         if self.stash_token != Some(token) || self.stash.len() != total {
             return Err(Error::Sizing);
         }
@@ -456,8 +445,7 @@ impl Run for Runner {
                 .copy_from_slice(&self.stash[cursor..end]);
             cursor = end;
         }
-        self.stash_token = None;
-        self.stash = Vec::new();
+        self.clear_stash();
         Ok(())
     }
 

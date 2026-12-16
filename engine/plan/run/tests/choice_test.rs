@@ -9,7 +9,7 @@ use tessera_lower::{
     Tree, explain, lower, select,
 };
 use tessera_lower::{Pins, Term, sites};
-use tessera_run::testing::host;
+use tessera_run::testing::{host, step};
 use tessera_trace::{EntryKind, Model, Port, Role, Vector, Weights, declare};
 
 /// A map stand-in with its own cost.
@@ -314,17 +314,13 @@ fn key_and_ranks_attrs() {
     use tessera_lower::{KernelRef, Slot};
     use tessera_run::{Profile, Ranks, Spent};
     let mk = |entry, rule, site: Option<&str>| Step {
-        kernel: KernelRef::new(TagKernel(entry)),
         rule,
         site: site.map(str::to_string),
-        reads: Vec::new(),
-        write: Slot::floats(0, 8),
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
+        ..step(
+            KernelRef::new(TagKernel(entry)),
+            Vec::new(),
+            Slot::floats(0, 8),
+        )
     };
     let k0 = Profile::key(&mk("mm_r8", "fast", Some("matmul [8]")));
     let k1 = Profile::key(&mk("mm_r16", "fast", Some("matmul [8]")));
@@ -489,17 +485,13 @@ fn sites_separate_layers() {
 
     // Identical-Debug Source::Made kernels still separate by entry.
     let mk = |entry| Step {
-        kernel: KernelRef::new(SameMadeTag(entry)),
         rule: "r",
         site: Some("layer.0@n1".into()),
-        reads: Vec::new(),
-        write: Slot::floats(0, 8),
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
+        ..step(
+            KernelRef::new(SameMadeTag(entry)),
+            Vec::new(),
+            Slot::floats(0, 8),
+        )
     };
     let ka = Profile::key(&mk("made_a"));
     let kb = Profile::key(&mk("made_b"));
