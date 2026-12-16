@@ -9,9 +9,12 @@ use crate::batch_spec::{
 use crate::spec_len::{SpecLen, SpecStats};
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::sample::Sampler;
+use tessera_engine_hooks::sample::{
+    DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, emit_prompt_lps, prompt_lp_chunk, send_done,
+};
 use tessera_engine_hooks::{
-    Error, Hooks, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
+    Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
+    split_len,
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
@@ -24,6 +27,8 @@ pub struct Prefill<P> {
     pub sink: Option<Sink>,
     pub pos: usize,
     pub start_pos: usize,
+    /// Prompt logprob positions already emitted before any pause.
+    pub prompt_lp_sent: usize,
     /// Drafter state.
     pub d: P,
 }
@@ -343,6 +348,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         Ok(rows.len())
     }
 
+    /// Runs one bounded prompt-logprobs chunk for a prefilling prompt.
+    pub fn prefill_prompt_lp(&mut self) -> Result<usize, Error> {
+        run_prompt_lp::<D, RoundHost>(self)
+    }
+
     /// Starts prefill for each admitted answer.
     pub fn admit_each(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
         // Early answers retire after every restore reads its source.
@@ -451,6 +461,182 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         D::finish(self, end)?;
         for item in retire_finished(&mut self.active, finished) {
             D::retire(self, item);
+        }
+        Ok(())
+    }
+}
+
+/// Hooks customizing `run_prompt_lp` for `RoundDraft` and `BatchMtp`.
+pub(crate) trait PromptLpHost<'a, D: SlotDraft<'a>> {
+    fn tail_split(r: &Round<'a, D>) -> usize;
+    fn need_taps(req: &Request) -> bool;
+    /// Grows KV pages or pauses `seq` on `NoRoom` (returns `None`).
+    fn grow(
+        r: &mut Round<'a, D>,
+        seq: Prefill<D::Pre>,
+        rows: &[Row],
+        end: usize,
+    ) -> Res<Option<Prefill<D::Pre>>>;
+    fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize);
+    fn feed(
+        r: &mut Round<'a, D>,
+        seq: Prefill<D::Pre>,
+        at: (usize, usize),
+        taps: Option<TapsBuf>,
+    ) -> Res<Prefill<D::Pre>>;
+    fn finish(
+        r: &mut Round<'a, D>,
+        seq: Prefill<D::Pre>,
+        at: (usize, usize),
+        logits: &mut [f32],
+        taps: Option<TapsBuf>,
+    ) -> Res<()>;
+}
+
+/// Runs one bounded prompt-logprobs chunk for any speculative batch.
+pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
+    r: &mut Round<'a, D>,
+) -> Res<usize> {
+    let idx = r
+        .prefilling
+        .iter()
+        .position(|s| s.request.prompt_logprobs.is_some())
+        .expect("prompt logprobs seq");
+    let seq = r.prefilling.remove(idx).expect("prompt logprobs seq");
+    let top_n = seq.request.prompt_logprobs.unwrap_or(0);
+    let (n, pos0) = (seq.request.tokens.len(), seq.pos);
+    let vocab = r.core.target.vocab().ok_or(Error::Scores)?;
+    let mib = r
+        .core
+        .target
+        .knob("batch", "prompt_lp_mib")
+        .unwrap_or(DEFAULT_PROMPT_LP_MIB);
+    let cap = prompt_lp_chunk(vocab, r.core.prefill_chunk, mib);
+    let tail = prompt_tail_split(n, seq.start_pos, H::tail_split(r));
+    let len = split_len(n, pos0, (n - pos0).min(cap), tail);
+    let mut rows = Vec::with_capacity(len);
+    crate::spec_loop::span(
+        &mut rows,
+        seq.slot,
+        pos0,
+        seq.request.tokens[pos0..pos0 + len].iter().copied(),
+    );
+    let Some(mut seq) = H::grow(r, seq, &rows, pos0 + len)? else {
+        return Ok(0);
+    };
+    let plan = PromptLpPlan::of(pos0, len, n, seq.request.max_tokens, seq.prompt_lp_sent);
+    if plan.pick_n == 0 {
+        send_done(Some(Reason::Length), false, &mut seq.sink);
+        H::retire(r, seq, n);
+        return Ok(0);
+    }
+    let need_taps = H::need_taps(&seq.request);
+    let picks = plan.picks();
+    let (mut logits, taps) = if picks.is_empty() {
+        let taps = match need_taps {
+            true => Some(r.core.target.step_taps_only(&rows)?),
+            false => {
+                r.core.target.fill_local(&rows)?;
+                None
+            }
+        };
+        (Vec::new(), taps)
+    } else {
+        let (l, _, t) = r
+            .core
+            .target
+            .logits_local(&rows, &picks, need_taps, false)?;
+        (l, t)
+    };
+    let scored_n = plan.scored();
+    let ok = if scored_n > 0 {
+        let targets = &seq.request.tokens[pos0 + 1 + plan.skip..pos0 + 1 + plan.score_n];
+        let emitted = emit_prompt_lps(
+            targets,
+            &logits[..scored_n * vocab],
+            vocab,
+            top_n,
+            &mut seq.sink,
+        );
+        seq.prompt_lp_sent = seq.prompt_lp_sent.max(pos0 + plan.score_n);
+        emitted
+    } else {
+        true
+    };
+    if !ok {
+        seq.sink = None;
+    }
+    if (!ok && r.core.target.rank().is_none()) || (plan.is_last && !plan.need_gen) {
+        send_done(
+            Some(if ok { Reason::Length } else { Reason::Stop }),
+            !ok,
+            &mut seq.sink,
+        );
+        H::retire(r, seq, pos0 + len);
+        return Ok(len);
+    }
+    if !plan.is_last {
+        let seq = H::feed(r, seq, (pos0, len), taps)?;
+        r.prefilling.push_front(seq);
+        return Ok(len);
+    }
+    let last = &mut logits[scored_n * vocab..(scored_n + 1) * vocab];
+    H::finish(r, seq, (pos0, len), last, taps)?;
+    Ok(len)
+}
+
+struct RoundHost;
+
+impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
+    fn tail_split(r: &Round<'a, D>) -> usize {
+        D::tail_split(r)
+    }
+    fn need_taps(req: &Request) -> bool {
+        req.max_tokens > 1
+    }
+    fn grow(
+        r: &mut Round<'a, D>,
+        seq: Prefill<D::Pre>,
+        rows: &[Row],
+        end: usize,
+    ) -> Res<Option<Prefill<D::Pre>>> {
+        D::grow(r, rows, &[(seq.slot, end)])?;
+        Ok(Some(seq))
+    }
+    fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize) {
+        D::free(r, seq.slot, seq.request.tokens, end);
+    }
+    fn feed(
+        r: &mut Round<'a, D>,
+        seq: Prefill<D::Pre>,
+        (pos0, len): (usize, usize),
+        taps: Option<TapsBuf>,
+    ) -> Res<Prefill<D::Pre>> {
+        let mut slice = PackedSlice {
+            seq,
+            pos0,
+            off: 0,
+            len,
+        };
+        D::feed(r, &slice, taps.as_ref())?;
+        slice.seq.pos = pos0 + len;
+        Ok(slice.seq)
+    }
+    fn finish(
+        r: &mut Round<'a, D>,
+        seq: Prefill<D::Pre>,
+        (pos0, len): (usize, usize),
+        logits: &mut [f32],
+        taps: Option<TapsBuf>,
+    ) -> Res<()> {
+        let mut sampler = D::sampler(r, &seq.request);
+        let (anchor, lp) = sampler.draw_lp(logits, None, &[], seq.request.logprobs);
+        let mut host = None;
+        if let Some((act, pre)) = r.accept(seq, sampler, (anchor, lp)) {
+            let taps = taps.expect("taps requested");
+            if let Some(job) = D::activate(r, act, pre, (pos0, 0, len), &taps, &mut host)? {
+                D::draft(r, vec![job], &taps, host)?;
+            }
         }
         Ok(())
     }

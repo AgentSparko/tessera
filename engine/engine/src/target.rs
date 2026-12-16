@@ -2,12 +2,12 @@
 
 use crate::kept::Kept;
 use crate::lanes::Lanes;
-use crate::sample::{Sampler, Sampling};
+use crate::sample::Sampler;
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row, launch_of};
 use tessera_engine_comm::Transport;
 pub(crate) use tessera_engine_hooks::unembed_meta;
 use tessera_engine_hooks::{
-    Pick, Rules, TapsBuf, TapsSlice, VerifyOut, VisualPrompt, copy_pad_rows, row_bucket, top1_lp,
+    Pick, TapsBuf, TapsSlice, VerifyOut, VisualPrompt, copy_pad_rows, row_bucket, top1_lp,
 };
 use tessera_graph::{DimName, Role};
 use tessera_interp::Tensor;
@@ -877,6 +877,10 @@ impl Hooks for Engine {
         self.verify_picks(rows, picks)
     }
 
+    fn vocab(&self) -> Option<usize> {
+        self.vocab
+    }
+
     fn has_tree_verify(&self) -> bool {
         Engine::has_tree_verify(self)
     }
@@ -964,23 +968,5 @@ impl Hooks for Engine {
         cb: Option<tessera_engine_hooks::TapCb<'_>>,
     ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
         self.launch_with(rows, picks, head, taps, peek, cb)
-    }
-
-    fn pick_last(
-        &mut self,
-        rows: &[Row],
-        rules: &Rules,
-        taps: bool,
-    ) -> Result<(u32, Option<TapsBuf>), Error> {
-        let last = [rows.len() as u32 - 1];
-        if self.on_device(rules) {
-            let head = self.head_of(std::slice::from_ref(rules))?;
-            let (ids, taps) = self.launch_local(rows, &last, head, taps, false)?;
-            return Ok((ids[0], taps));
-        }
-        // Rules the device head cannot apply run on the host.
-        let (mut row, _, taps) = self.logits_local(rows, &last, taps, false)?;
-        let mut sampler = Sampler::new(Sampling::default());
-        Ok((sampler.draw_row(&mut row, Some(&rules.0), &rules.1), taps))
     }
 }

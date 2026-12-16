@@ -1,10 +1,11 @@
 //! Several prompts prefilled in one launch of the target.
 
-use super::{BatchMtp, DraftJob, PrefillPhase, PrefillSeq};
+use super::{BatchMtp, DraftJob, Mtp, PrefillPhase, PrefillSeq};
+use crate::batch_dual::round::{PromptLpHost, run_prompt_lp};
 use crate::batch_dual::{PackedSlice, pack_prefill, run_prefill_taps, taps_slice};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, TapsBuf, prompt_tail_split};
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, Request, Row, TapsBuf, prompt_tail_split};
 use tessera_lower::Wants;
 use tessera_speculate_core::spec_len::ProbeHold;
 use tessera_speculate_draft::MtpJob;
@@ -217,6 +218,70 @@ impl BatchMtp<'_> {
             (j.active_idx, j.job())
         })
         .map(|_| ())
+    }
+
+    /// Runs one bounded prompt-logprobs chunk for an MTP prefill.
+    pub(super) fn prefill_prompt_lp(&mut self) -> Result<usize, Error> {
+        run_prompt_lp::<Mtp<'_>, MtpHost>(self)
+    }
+}
+
+struct MtpHost;
+
+impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
+    fn tail_split(r: &BatchMtp<'a>) -> usize {
+        usize::from(r.exact()) * EXACT_TAIL_SPLIT
+    }
+    fn need_taps(_req: &Request) -> bool {
+        true
+    }
+    fn grow(
+        r: &mut BatchMtp<'a>,
+        seq: PrefillSeq,
+        rows: &[Row],
+        _end: usize,
+    ) -> Result<Option<PrefillSeq>, Error> {
+        loop {
+            match r.ensure_pages(rows) {
+                Ok(()) => return Ok(Some(seq)),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if r.preempt_other(false) => {}
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if !r.active.is_empty() => {
+                    r.pause_prefill_seq(seq);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn retire(r: &mut BatchMtp<'a>, seq: PrefillSeq, _end: usize) {
+        r.retire_slot(seq.slot, seq.request.tokens, seq.d.mtp_valid);
+    }
+    fn feed(
+        r: &mut BatchMtp<'a>,
+        mut seq: PrefillSeq,
+        (pos0, len): (usize, usize),
+        taps: Option<TapsBuf>,
+    ) -> Result<PrefillSeq, Error> {
+        r.finish_chunk(&mut seq, pos0, len, taps.expect("taps requested"))?;
+        Ok(seq)
+    }
+    fn finish(
+        r: &mut BatchMtp<'a>,
+        seq: PrefillSeq,
+        (_pos0, len): (usize, usize),
+        last_logits: &mut [f32],
+        taps: Option<TapsBuf>,
+    ) -> Result<(), Error> {
+        let mut ended = Vec::new();
+        let taps = taps.expect("taps requested");
+        let vocab = last_logits.len();
+        r.accept_packed(
+            vec![(seq, len - 1, 0)],
+            &[],
+            Some((last_logits.to_vec(), vocab)),
+            &taps,
+            &mut ended,
+        )
     }
 }
 

@@ -34,6 +34,7 @@ pub(crate) struct PausedPrefill {
     pub(crate) guided: Option<GuidedSeq>,
     pub(crate) sampler: Option<Sampler>,
     pub(crate) emitted: usize,
+    pub(crate) prompt_lp_sent: usize,
     pub(crate) cancelled: bool,
 }
 
@@ -94,6 +95,7 @@ impl PrefillSeq {
             sink,
             pos: skip,
             start_pos: skip,
+            prompt_lp_sent: 0,
             d,
         }
     }
@@ -495,6 +497,7 @@ impl BatchMtp<'_> {
                 guided: pre.guided,
                 sampler: pre.sampler,
                 emitted: pre.emitted,
+                prompt_lp_sent: seq.prompt_lp_sent,
                 cancelled: pre.cancelled,
             });
         }
@@ -673,7 +676,7 @@ impl BatchMtp<'_> {
         while let Some(front) = self.draft.paused_prefill.front() {
             let (tokens, reuse_req) = (
                 front.request.tokens.clone(),
-                can_reuse && front.visual.is_none(),
+                can_reuse && front.visual.is_none() && front.request.prompt_logprobs.is_none(),
             );
             let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
                 return Ok(());
@@ -694,6 +697,7 @@ impl BatchMtp<'_> {
                 (skip, drop_before),
                 PrefillPhase::Fresh,
             );
+            s.prompt_lp_sent = p.prompt_lp_sent;
             (s.d.guided, s.d.sampler, s.d.emitted, s.d.cancelled) =
                 (p.guided, p.sampler, p.emitted, p.cancelled);
             self.prefilling.push_back(s);

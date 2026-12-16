@@ -537,7 +537,6 @@ impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
         fn prefill_pick(&mut self, rows: &[tessera_engine_hooks::Row], sm: &mut tessera_engine_hooks::sample::Sampler) -> Result<(u32, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
         fn logits_local(&mut self, rows: &[tessera_engine_hooks::Row], p: &[u32], t: bool, pk: bool) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
         fn launch_local(&mut self, rows: &[tessera_engine_hooks::Row], p: &[u32], hd: tessera_engine_hooks::Head, t: bool, pk: bool) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
-        fn pick_last(&mut self, rows: &[tessera_engine_hooks::Row], r: &tessera_engine_hooks::Rules, t: bool) -> Result<(u32, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
     }
     fn lanes(&self) -> Option<&tessera_engine_hooks::Lanes> {
         Some(&self.view)

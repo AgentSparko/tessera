@@ -58,17 +58,18 @@ fn think_crosses_ranks() {
         close: multi_close,
         inside: true,
     });
-    for (think, think_phase, think_temperature, logprobs) in [
-        (Some(LIMIT), phase, Some(0.9), Some(0)),
-        (multi_limit, multi_phase, Some(0.6), Some(2)),
-        (None, None, None, None),
-        (None, phase, Some(0.0), Some(5)),
+    for (think, think_phase, think_temperature, logprobs, prompt_logprobs) in [
+        (Some(LIMIT), phase, Some(0.9), Some(0), Some(0)),
+        (multi_limit, multi_phase, Some(0.6), Some(2), Some(3)),
+        (None, None, None, None, None),
+        (None, phase, Some(0.0), Some(5), Some(1)),
     ] {
         let mut w = Writer(Vec::new());
         let request = Request {
             think,
             think_phase,
             logprobs,
+            prompt_logprobs,
             sampling: Sampling {
                 think_temperature,
                 ..Sampling::default()
@@ -82,10 +83,34 @@ fn think_crosses_ranks() {
                 r.think_phase,
                 r.sampling.think_temperature,
                 r.logprobs,
+                r.prompt_logprobs,
             )
         });
-        assert_eq!(got, Some((think, think_phase, think_temperature, logprobs)));
+        assert_eq!(
+            got,
+            Some((
+                think,
+                think_phase,
+                think_temperature,
+                logprobs,
+                prompt_logprobs
+            ))
+        );
     }
+    assert_eq!(crate::sample::prompt_lp_chunk(154_880, 8192, 192), 324);
+    assert_eq!(crate::sample::prompt_lp_chunk(248_320, 8192, 192), 202);
+    assert_eq!(crate::sample::prompt_lp_chunk(154_880, 8192, 64), 108);
+    assert_eq!(crate::sample::prompt_lp_chunk(64, 16, 192), 16);
+    let p = crate::sample::PromptLpPlan::of(0, 4, 8, 2, 2);
+    assert!(!p.is_last && !p.need_gen && p.scored() == 2 && p.picks() == vec![2, 3]);
+    let p2 = crate::sample::PromptLpPlan::of(0, 4, 4, 2, 3);
+    assert!(p2.is_last && p2.need_gen && p2.scored() == 0 && p2.picks() == vec![3]);
+    let p3 = crate::sample::PromptLpPlan::of(0, 1, 1, 0, 0);
+    assert!(p3.is_last && !p3.need_gen && p3.pick_n == 0 && p3.picks().is_empty());
+    let p4 = crate::sample::PromptLpPlan::of(0, 9, 9, 0, 8);
+    assert!(
+        p4.is_last && !p4.need_gen && p4.pick_n > 0 && p4.scored() == 0 && p4.picks().is_empty()
+    );
 }
 
 /// Device picks off a normal logit take the host argmax.

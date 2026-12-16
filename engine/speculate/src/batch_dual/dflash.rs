@@ -480,6 +480,12 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn prefill(r: &mut Round<'a, Self>) -> Res<usize> {
+        if r.prefilling
+            .iter()
+            .any(|s| s.request.prompt_logprobs.is_some())
+        {
+            return r.prefill_prompt_lp();
+        }
         if r.prefilling.iter().any(is_sampled_final) {
             return r.prefill_sampled_finals();
         }
@@ -658,7 +664,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             mut sink,
             guided: has_guide,
         } = item;
-        let limit = if r.core.target.has_slot_visual(slot) {
+        let limit = if r.core.target.has_slot_visual(slot) || request.prompt_logprobs.is_some() {
             0
         } else {
             usize::from(r.reuse) * request.tokens.len().saturating_sub(1)
@@ -717,6 +723,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             sink,
             pos: skip,
             start_pos: skip,
+            prompt_lp_sent: 0,
             d,
         }))
     }

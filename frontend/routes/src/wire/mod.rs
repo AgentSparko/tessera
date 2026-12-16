@@ -364,6 +364,8 @@ pub(crate) enum Prompt {
 #[derive(Deserialize)]
 pub(crate) struct Completion {
     pub(crate) prompt: Prompt,
+    pub(crate) echo: Option<bool>,
+    pub(crate) prompt_logprobs: Option<Value>,
     #[serde(flatten)]
     pub(crate) common: Common,
     #[serde(flatten)]

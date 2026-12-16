@@ -57,11 +57,12 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use scorer::DenseScorer;
 pub use tessera_engine_forward::{Lower, Model, StepInput, StepRunner, diffusers_offload};
+pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
     BoundedKvConfig, BoundedKvMode, Error, Event, LiveMark, PhaseState, Place, Read, Reason,
-    Request, Row, Sink, ThinkLimit, ThinkPhase, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
+    Request, Row, Sink, ThinkLimit, ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan,
+    row_bucket,
 };
-pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
 };

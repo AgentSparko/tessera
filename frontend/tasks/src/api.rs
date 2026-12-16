@@ -21,6 +21,11 @@ pub trait Tokens: Send + Sync {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error>;
     fn decode(&self, ids: &[u32]) -> String;
 
+    /// Decodes token ids without stripping special tokens.
+    fn decode_raw(&self, ids: &[u32]) -> String {
+        self.decode(ids)
+    }
+
     /// Ids of a prompt the chat template rendered.
     fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
         self.encode(prompt)
@@ -117,6 +122,8 @@ pub struct Params {
     pub starts_content: bool,
     /// Top alternative logprobs per generated token. `None` disables logprobs.
     pub logprobs: Option<usize>,
+    /// Top alternative logprobs per prompt token. `None` disables prompt logprobs.
+    pub prompt_logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
     /// Most tokens inside think blocks, if limited.
@@ -163,6 +170,7 @@ pub enum Finish {
 /// One alternative token log-probability entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TopLogprob {
+    pub id: u32,
     pub token: String,
     pub bytes: Vec<u8>,
     pub logprob: f32,
@@ -171,40 +179,11 @@ pub struct TopLogprob {
 /// Log-probabilities for one generated token.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepLogprob {
+    pub id: u32,
     pub token: String,
     pub bytes: Vec<u8>,
     pub logprob: f32,
     pub top_logprobs: Vec<TopLogprob>,
-}
-
-impl StepLogprob {
-    /// The OpenAI chat `logprobs.content` entry.
-    pub fn chat(&self) -> serde_json::Value {
-        let top: Vec<serde_json::Value> = (self.top_logprobs.iter())
-            .map(|t| serde_json::json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes}))
-            .collect();
-        serde_json::json!({
-            "token": self.token,
-            "logprob": self.logprob,
-            "bytes": self.bytes,
-            "top_logprobs": top,
-        })
-    }
-}
-
-/// OpenAI text-completion `logprobs` for `entries`.
-pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
-    let tokens: Vec<&str> = entries.iter().map(|e| e.token.as_str()).collect();
-    let token_lps: Vec<f32> = entries.iter().map(|e| e.logprob).collect();
-    let top: Vec<serde_json::Map<String, serde_json::Value>> = entries
-        .iter()
-        .map(|e| {
-            (e.top_logprobs.iter())
-                .map(|t| (t.token.clone(), serde_json::json!(t.logprob)))
-                .collect()
-        })
-        .collect();
-    serde_json::json!({"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top})
 }
 
 /// One step of an answer.
@@ -212,6 +191,8 @@ pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
 pub enum Step {
     /// Log-probability entry for the next token step.
     Logprob(StepLogprob),
+    /// Prompt token log-probabilities in order from position 1.
+    PromptLogprobs(Vec<StepLogprob>),
     /// Speculative decoding totals for this answer.
     Spec(tessera_engine::SpecStats),
     /// A token, and the text it lets out, maybe none.

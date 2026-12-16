@@ -535,7 +535,7 @@ impl Started {
         let mut spec = None;
         while let Ok(step) = self.steps.recv() {
             match step {
-                Step::Logprob(_) => continue,
+                Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
                 Step::Spec(s) => spec = Some(s),
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
@@ -655,7 +655,7 @@ impl Started {
         let mut spec = None;
         while let Ok(step) = self.steps.recv() {
             let (piece, end) = match step {
-                Step::Logprob(_) => continue,
+                Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
                 Step::Spec(s) => {
                     spec = Some(s);
                     continue;

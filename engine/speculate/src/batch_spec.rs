@@ -505,6 +505,12 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         r.resume_paused()
     }
     fn prefill(r: &mut BatchMtp<'a>) -> Res<usize> {
+        if r.prefilling
+            .iter()
+            .any(|s| s.request.prompt_logprobs.is_some())
+        {
+            return r.prefill_prompt_lp();
+        }
         let phase = &r.prefilling[0].d.phase;
         if !matches!(phase, PrefillPhase::SoloDual | PrefillPhase::Resumed(_))
             && r.can_batch_dflash()
@@ -607,7 +613,9 @@ impl BatchMtp<'_> {
         // Early answers retire after every restore reads its source.
         let mut done = Vec::new();
         while let Some(mut item) = pending.next() {
-            let reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
+            let reuse = can_reuse
+                && !self.core.target.has_slot_visual(item.slot)
+                && item.request.prompt_logprobs.is_none();
             let mut owned = !follower;
             let res = if (item.request.guide.is_some() || item.request.min_tokens > 0)
                 && self.draft.dual.is_some()

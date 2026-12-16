@@ -430,11 +430,13 @@ fn chat_logprobs_content() {
     let cfg = json!({"response_template": {"fields": {}}}).to_string();
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let top = |tok: &str, logprob: f32| TopLogprob {
+        id: 1,
         token: tok.into(),
         bytes: tok.as_bytes().to_vec(),
         logprob,
     };
     let entry = |tok: &str, lp: f32| StepLogprob {
+        id: 1,
         token: tok.into(),
         bytes: tok.as_bytes().to_vec(),
         logprob: lp,

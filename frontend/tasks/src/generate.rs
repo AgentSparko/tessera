@@ -128,6 +128,10 @@ impl Tokens for Generate {
         self.tokenizer.decode(ids)
     }
 
+    fn decode_raw(&self, ids: &[u32]) -> String {
+        self.tokenizer.decode_raw(ids)
+    }
+
     fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
         self.tokenizer.encode_marked(prompt)
     }
@@ -266,21 +270,21 @@ impl Generator for Queued {
     fn prepare_audio(
         &self,
         prompt: Vec<u32>,
-        pcm_16k: &[f32],
+        pcm: &[f32],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         let aud = self.generate.audio.as_ref();
         aud.ok_or("this model has no audio encoder")?
-            .encode(prompt, pcm_16k)
+            .encode(prompt, pcm)
     }
 
     fn prepare_visual(
         &self,
         prompt: Vec<u32>,
-        images: &[Vec<u8>],
+        imgs: &[Vec<u8>],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         let vis = self.generate.vision.as_ref();
         vis.ok_or("this model has no vision tower")?
-            .encode(prompt, images)
+            .encode(prompt, imgs)
     }
 
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error> {
@@ -295,10 +299,9 @@ impl Generator for Queued {
         sink: Sink,
     ) -> Result<(), Error> {
         let watch = self.watch(&prompt, &visual, &params)?;
-        let request = self.generate.request(prompt, &[], visual, &params, 0)?;
-        let answer = Answer::new(self.generate.clone(), params, sink, watch);
-        let job = Job::new(request, answer.into_sink());
-        self.line()?.send(job)
+        let req = self.generate.request(prompt, &[], visual, &params, 0)?;
+        let ans = Answer::new(self.generate.clone(), params, sink, watch);
+        self.line()?.send(Job::new(req, ans.into_sink()))
     }
 
     fn speech_priority(&self) -> Option<Box<dyn Send>> {
@@ -328,50 +331,49 @@ impl Generate {
         params: &Params,
         made: usize,
     ) -> Result<Request, Error> {
+        let refuse = |why: String, field| Err(Box::new(Refused(why, field)) as Error);
         let mut guides = Vec::new();
-        let key = match params.penalties.neutral() {
-            true => params.thinking.key().or(params.sequence.key()),
-            false => Some("presence_penalty"),
+        let key = if params.penalties.neutral() {
+            params.thinking.key().or(params.sequence.key())
+        } else {
+            Some("presence_penalty")
         };
         let made_guides = match &self.steer {
             Steer::Guided(made) => made.as_ref(),
             Steer::Unguided(mode) => {
-                match params
-                    .format
-                    .as_ref()
-                    .map(|_| "response_format")
+                let bad = (params.format.as_ref().map(|_| "response_format"))
                     .or(key)
                     .or((params.min_tokens > 0).then_some("min_tokens"))
-                    .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"))
-                {
-                    Some(field) => {
-                        let why = format!("{mode} does not support formats or penalties");
-                        return Err(Box::new(Refused(why, field)));
-                    }
-                    None => None,
+                    .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"));
+                if let Some(field) = bad {
+                    return refuse(
+                        format!("{mode} does not support formats or penalties"),
+                        field,
+                    );
                 }
+                None
             }
         };
-        match (&params.format, made_guides) {
-            (None, _) => {}
-            (Some(format), Some(made)) => guides.push(made.guide(format)?),
-            (Some(_), None) => {
-                let why = "this model was loaded without guided decoding";
-                return Err(Box::new(Refused(why.into(), "response_format")));
-            }
+        if let Some(format) = &params.format {
+            let Some(made) = made_guides else {
+                let why = "this model was loaded without guided decoding".into();
+                return refuse(why, "response_format");
+            };
+            guides.push(made.guide(format)?);
         }
         if !params.sampling.greedy() && !self.sampling {
-            let field = if params.sampling.temperature > 0.0 {
-                "temperature"
-            } else {
-                "think_temperature"
+            let field = match params.sampling.temperature > 0.0 {
+                true => "temperature",
+                false => "think_temperature",
             };
-            let why = "this model was loaded for greedy decoding only";
-            return Err(Box::new(Refused(why.into(), field)));
+            return refuse(
+                "this model was loaded for greedy decoding only".into(),
+                field,
+            );
         }
+        let response = self.response.as_ref();
         if key.is_some() {
-            let parser = self.response.as_ref();
-            guides.push(scopes::guide(parser, &self.tokenizer, params, &prompt)?);
+            guides.push(scopes::guide(response, &self.tokenizer, params, &prompt)?);
         }
         let marked;
         let forced = match &params.tool_choice {
@@ -385,36 +387,33 @@ impl Generate {
             }
             _ => params,
         };
-        if let Some(guide) = scopes::tool_guide(self.response.as_ref(), &self.tokenizer, forced)? {
+        if let Some(guide) = scopes::tool_guide(response, &self.tokenizer, forced)? {
             guides.push(guide);
         }
-        let response = self.response.as_ref();
         let mut think = scopes::think_limit(response, &self.tokenizer, params)?;
         let mut think_phase = scopes::think_phase(response, &self.tokenizer, params)?;
         let mut guide = Stacked::of(guides);
-        let tokens = match reply {
-            [] => prompt,
-            _ => {
-                if let Some(g) = guide.as_mut() {
-                    for &id in reply {
-                        g.accept(id)?;
-                    }
+        let tokens = if reply.is_empty() {
+            prompt
+        } else {
+            if let Some(g) = guide.as_mut() {
+                for &id in reply {
+                    g.accept(id)?;
                 }
-                think = think.map(|l| {
-                    let t = l.of(reply);
-                    let budget = l.budget.saturating_sub(t.spent);
-                    let inside = t.inside;
-                    ThinkLimit {
-                        budget,
-                        inside,
-                        ..l
-                    }
-                });
-                if let Some(p) = think_phase.as_mut() {
-                    p.inside = reply.iter().fold(p.start(), |s, &id| p.after(s, id)).inside;
-                }
-                [prompt, reply.to_vec()].concat()
             }
+            think = think.map(|l| {
+                let t = l.of(reply);
+                let budget = l.budget.saturating_sub(t.spent);
+                ThinkLimit {
+                    budget,
+                    inside: t.inside,
+                    ..l
+                }
+            });
+            if let Some(p) = think_phase.as_mut() {
+                p.inside = reply.iter().fold(p.start(), |s, &id| p.after(s, id)).inside;
+            }
+            [prompt, reply.to_vec()].concat()
         };
         Ok(Request {
             tokens,
@@ -424,6 +423,7 @@ impl Generate {
             guide,
             sampling: params.sampling,
             logprobs: params.logprobs,
+            prompt_logprobs: params.prompt_logprobs,
             think,
             think_phase,
             visual,
@@ -443,6 +443,7 @@ impl Queued {
         let aside = params
             .logprobs
             .map(|_| "logprobs")
+            .or(params.prompt_logprobs.map(|_| "prompt_logprobs"))
             .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"))
             .or(params.format.as_ref().map(|_| "response_format"));
         let server = self.generate.loop_guard.as_ref();
@@ -460,13 +461,15 @@ impl Queued {
         };
         let phrase = generate.tokenizer.encode(&spec.text)?;
         let limit = scopes::think_limit(response, &generate.tokenizer, params)?;
-        let phase = ThinkPhase {
-            open,
-            close,
-            inside: params.starts_thinking,
-        };
+        let (phase, line) = (
+            ThinkPhase {
+                open,
+                close,
+                inside: params.starts_thinking,
+            },
+            self.line()?,
+        );
         let phase_state = phase.start();
-        let line = self.line()?;
         Ok(Some(Box::new(Watch {
             guard: LoopGuard::new(spec, phrase, ids),
             prompt: prompt.to_vec(),
@@ -522,18 +525,18 @@ struct Watch {
 }
 
 impl Watch {
-    /// Tracks the think block. Returns the guard's action.
-    fn saw(&mut self, id: u32, made: usize) -> Option<Action> {
+    /// Tracks one reply token inside think blocks.
+    fn push_reply(&mut self, id: u32) -> bool {
         self.reply.push(id);
         let was = self.phase_state.inside;
         self.phase_state = self.phase.after(self.phase_state, id);
-        if !was {
-            return None;
-        }
-        if !self.phase_state.inside {
-            self.closed = true;
-        }
-        if self.closed {
+        self.closed |= was && !self.phase_state.inside;
+        was && !self.closed
+    }
+
+    /// Tracks the think block. Returns the guard's action.
+    fn saw(&mut self, id: u32, made: usize) -> Option<Action> {
+        if !self.push_reply(id) {
             return None;
         }
         let (hit, action) = self.guard.push(id, &self.prompt)?;
@@ -573,12 +576,7 @@ impl Watch {
     /// The guard's tokens went into the answer.
     fn inserted(&mut self, tokens: &[u32]) {
         self.guard.inserted(tokens, &self.prompt);
-        for &id in tokens {
-            self.reply.push(id);
-            let was = self.phase_state.inside;
-            self.phase_state = self.phase.after(self.phase_state, id);
-            self.closed |= was && !self.phase_state.inside;
-        }
+        tokens.iter().for_each(|&id| _ = self.push_reply(id));
     }
 }
 
@@ -648,22 +646,26 @@ impl Answer {
         };
         w.cut = false;
         self.resumed = true;
-        let (prompt, visual) = (w.prompt.clone(), w.visual.clone());
-        let request = self
-            .generate
-            .request(prompt, &w.reply, visual, &w.params, self.tokens);
-        let line = w.line.clone();
+        let (request, line) = (
+            self.generate.request(
+                w.prompt.clone(),
+                &w.reply,
+                w.visual.clone(),
+                &w.params,
+                self.tokens,
+            ),
+            w.line.clone(),
+        );
         self.watch = (!w.guard.spent()).then_some(w);
-        let request = match request {
-            Ok(request) => request,
+        match request {
+            Ok(req) => {
+                let _ = line.send(Job::new(req, self.into_sink()));
+            }
             Err(e) => {
                 eprintln!("loop guard: cannot go on: {e}");
                 self.done(Finish::Stop);
-                return;
             }
-        };
-        // The engine already stopped when the send fails.
-        let _ = line.send(Job::new(request, self.into_sink()));
+        }
     }
 
     fn event(&mut self, event: Event) -> bool {
@@ -683,27 +685,12 @@ impl Answer {
                 true
             }
             Event::Logprob(lp) => {
-                let entry_for = |id: u32, logprob: f32| {
-                    let token = self.generate.tokenizer.decode_raw(&[id]);
-                    TopLogprob {
-                        bytes: token.as_bytes().to_vec(),
-                        token,
-                        logprob,
-                    }
-                };
-                let chosen = entry_for(lp.token, lp.logprob);
-                let top_logprobs = lp
-                    .top
-                    .into_iter()
-                    .map(|(tid, score)| entry_for(tid, score))
-                    .collect();
-                self.pending_lp = Some(StepLogprob {
-                    token: chosen.token,
-                    bytes: chosen.bytes,
-                    logprob: chosen.logprob,
-                    top_logprobs,
-                });
+                self.pending_lp = Some(self.decode_lp(lp));
                 true
+            }
+            Event::PromptLogprobs(lps) => {
+                let entries = lps.into_iter().map(|lp| self.decode_lp(lp)).collect();
+                (self.sink)(Step::PromptLogprobs(entries))
             }
             Event::Token(id) => {
                 if !self.token(id) {
@@ -726,50 +713,65 @@ impl Answer {
         }
     }
 
+    fn decode_lp(&self, lp: tessera_engine::TokenLogprob) -> StepLogprob {
+        let dec = |id, logprob| {
+            let token = self.generate.tokenizer.decode_raw(&[id]);
+            TopLogprob {
+                id,
+                bytes: token.as_bytes().to_vec(),
+                token,
+                logprob,
+            }
+        };
+        let c = dec(lp.token, lp.logprob);
+        let top_logprobs = lp.top.into_iter().map(|(i, p)| dec(i, p)).collect();
+        StepLogprob {
+            id: c.id,
+            token: c.token,
+            bytes: c.bytes,
+            logprob: c.logprob,
+            top_logprobs,
+        }
+    }
+
     /// One answer token to the sink. False ends the run.
     fn token(&mut self, id: u32) -> bool {
         self.tokens += 1;
-        let tokens = self.tokens;
-        let lp = self.pending_lp.take();
-        let generate = &self.generate;
-        let raw = self.raw;
-        let piece = self.spool.push(id, |ids| match raw {
-            true => generate.tokenizer.decode_raw(ids),
-            false => generate.tokenizer.decode(ids),
-        });
-        if self.stops.is_buffering() {
-            if let Some(entry) = lp {
+        let (tokens, mut lp) = (self.tokens, self.pending_lp.take());
+        let (tok, dec) = (
+            &self.generate.tokenizer,
+            if self.raw { Hf::decode_raw } else { Hf::decode },
+        );
+        let piece = self.spool.push(id, |s| dec(tok, s));
+        let (text, cut) = if self.stops.is_buffering() {
+            if let Some(entry) = lp.take() {
                 self.buffered_lps.push_back((tokens, entry));
             }
             let (parts, cut) = self.stops.push_tagged(tokens, &piece);
-            for (token, text) in parts {
-                if !self.send_text(token, text) {
-                    self.ended = true;
-                    return false;
-                }
+            if !parts.into_iter().all(|(t, s)| self.send_text(t, s)) {
+                return self.end();
             }
-            if cut {
-                self.ended = true;
-                self.finish(String::new(), Finish::Stop);
-                return false;
+            if !cut {
+                return true;
             }
-            true
+            (String::new(), true)
         } else {
-            let (text, cut) = self.stops.push(&piece);
-            if !cut
-                && let Some(entry) = lp
-                && !(self.sink)(Step::Logprob(entry))
-            {
-                self.ended = true;
-                return false;
-            }
-            if cut {
-                self.ended = true;
-                self.finish(text, Finish::Stop);
-                return false;
-            }
-            (self.sink)(Step::Token { id, text })
+            self.stops.push(&piece)
+        };
+        if cut {
+            self.ended = true;
+            self.finish(text, Finish::Stop);
+            return false;
         }
+        if lp.is_some_and(|e| !(self.sink)(Step::Logprob(e))) {
+            return self.end();
+        }
+        (self.sink)(Step::Token { id, text })
+    }
+
+    fn end(&mut self) -> bool {
+        self.ended = true;
+        false
     }
 
     /// Buffered text for `token`, after its logprob entry if any.
@@ -788,24 +790,19 @@ impl Answer {
         let fits = self.watch.as_ref().map_or(0, |w| w.fits(&action.tokens));
         let room = self.max_tokens.saturating_sub(self.tokens);
         if fits == 0 && room > 0 {
-            // The budget's own close comes next.
             return true;
         }
         let tokens = &action.tokens[..fits.min(room)];
-        for &id in tokens {
-            if !self.token(id) {
-                return false;
-            }
-        }
-        let Some(w) = self.watch.as_mut() else {
+        if !tokens.iter().all(|&id| self.token(id)) {
             return false;
-        };
-        w.inserted(tokens);
-        match self.tokens >= self.max_tokens {
-            true => {
+        }
+        if let Some(w) = self.watch.as_mut() {
+            w.inserted(tokens);
+            if self.tokens >= self.max_tokens {
                 self.done(Finish::Length);
+            } else {
+                w.cut = true;
             }
-            false => w.cut = true,
         }
         false
     }
@@ -813,45 +810,47 @@ impl Answer {
     /// Flushes held text, then sends `Done`.
     fn done(&mut self, finish: Finish) -> bool {
         self.ended = true;
-        if self.stops.is_buffering() {
-            for (token, text) in self.stops.rest_tagged() {
-                if !self.send_text(token, text) {
-                    return false;
-                }
+        let rest = if self.stops.is_buffering() {
+            if !self
+                .stops
+                .rest_tagged()
+                .into_iter()
+                .all(|(t, s)| self.send_text(t, s))
+            {
+                return false;
             }
-            self.finish(String::new(), finish);
+            String::new()
         } else {
-            let rest = self.stops.rest();
-            self.finish(rest, finish);
-        }
+            self.stops.rest()
+        };
+        self.finish(rest, finish);
         false
     }
 
     /// Sends speculative totals, then the terminal `Done` step.
     fn finish(&mut self, text: String, finish: Finish) {
-        let (tokens, cached) = (self.tokens, self.cached);
         if self.spec.steps > 0 {
             let _ = (self.sink)(Step::Spec(std::mem::take(&mut self.spec)));
         }
         let _ = (self.sink)(Step::Done {
             text,
             finish,
-            tokens,
-            cached,
+            tokens: self.tokens,
+            cached: self.cached,
         });
     }
 }
 
 impl Score for Queued {
-    fn score(&self, prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
-        let request = Request {
-            tokens: prompt,
+    fn score(&self, tokens: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
+        let (sink, taken) = mpsc::channel();
+        let req = Request {
+            tokens,
             reads,
             ..Request::default()
         };
-        let (sink, taken) = mpsc::channel();
-        let job = Job::new(request, Box::new(move |e| sink.send(e).is_ok()));
-        self.line()?.send(job)?;
+        self.line()?
+            .send(Job::new(req, Box::new(move |e| sink.send(e).is_ok())))?;
         for event in taken {
             match event {
                 Event::Scores(scores) => return Ok(scores),

@@ -58,6 +58,8 @@ pub struct Seq {
     sampler: Sampler,
     /// Prompt boundaries to save, last first.
     marks: Vec<usize>,
+    /// Prompt logprob positions already emitted.
+    prompt_lp_sent: usize,
     /// The live sequence this answer extends.
     live: Option<LiveId>,
 }
@@ -80,6 +82,11 @@ impl Seq {
     /// Whether more than one token waits, as with a prompt.
     pub fn prefilling(&self) -> bool {
         self.pending.len() > 1
+    }
+
+    /// Whether this sequence still needs prompt logprob scoring.
+    pub(super) fn scoring_prompt(&self) -> bool {
+        self.request.prompt_logprobs.is_some() && self.fed < self.prompt_len && self.made == 0
     }
 
     /// Counts `n` tokens fed. `target` gives the token after them.
@@ -499,7 +506,8 @@ impl<'a> Batch<'a> {
             sink(Event::Done(Reason::Context));
             return;
         }
-        if request.max_tokens == 0 && request.reads.is_empty() {
+        if request.max_tokens == 0 && request.reads.is_empty() && request.prompt_logprobs.is_none()
+        {
             sink(Event::Done(Reason::Length));
             return;
         }
@@ -592,6 +600,7 @@ impl<'a> Batch<'a> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
             let has_vis = front.request.visual.is_some();
+            let prompt_lp = front.request.prompt_logprobs.is_some();
             if let Some(need) = self
                 .kept
                 .as_ref()
@@ -600,7 +609,7 @@ impl<'a> Batch<'a> {
                 let _ = self.grow_kv_pool(need);
             }
             let exact = self.exact_reuse();
-            let limit = match (self.engine.stateful() && !exact) || has_vis {
+            let limit = match (self.engine.stateful() && !exact) || has_vis || prompt_lp {
                 true => 0,
                 false => tokens.len().saturating_sub(1),
             };
@@ -656,6 +665,7 @@ impl<'a> Batch<'a> {
                 edits: Vec::new(),
                 sampler,
                 marks,
+                prompt_lp_sent: 0,
                 live: None,
             };
             self.engine
@@ -696,7 +706,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Each pick's allowed set, if any kept pick is limited.
-    fn allowed(&self, owners: &[(usize, bool)]) -> Option<Vec<Allowed>> {
+    pub(super) fn allowed(&self, owners: &[(usize, bool)]) -> Option<Vec<Allowed>> {
         let mut out = vec![Allowed::Any; owners.len()];
         let mut limited = false;
         let words = self.engine.words();
@@ -816,41 +826,6 @@ impl<'a> Batch<'a> {
         ran
     }
 
-    /// Feeds each admitted read's rows, then sends its scores.
-    fn read(&mut self) -> Result<bool, Error> {
-        let ran = !self.reading.is_empty();
-        let (budget, _) = self.rows();
-        while let Some(mut seq) = self.reading.pop() {
-            let mut scores = Vec::with_capacity(seq.request.reads.len());
-            while seq.pending() > 0 {
-                let need = seq.pending();
-                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
-                let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
-                self.page(&rows)?;
-                let (mut picks, mut ids) = (Vec::new(), Vec::new());
-                for r in &seq.request.reads[scores.len()..] {
-                    let at = r.row as usize - seq.fed;
-                    if at >= n {
-                        break;
-                    }
-                    picks.push(at as u32);
-                    ids.push(r.ids.clone());
-                }
-                match picks.is_empty() {
-                    true => self.engine.fill(&rows)?,
-                    false => scores.extend(self.engine.scores(&rows, &picks, &ids)?),
-                }
-                seq.history.extend(seq.pending.drain(..n));
-                seq.fed += n;
-                self.age(n);
-            }
-            (seq.sink)(Event::Scores(scores));
-            (seq.sink)(Event::Done(Reason::Stop));
-            self.retire(seq);
-        }
-        Ok(ran)
-    }
-
     fn turn(&mut self) -> Result<bool, Error> {
         self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
@@ -859,13 +834,14 @@ impl<'a> Batch<'a> {
             self.admit()?;
             read |= self.read()?;
         }
+        let scored = self.score_prompt()?;
         let (budget, mixed) = self.rows();
         let rows = loop {
-            let seqs: Vec<&Seq> = self.active.iter().collect();
+            let seqs: Vec<&Seq> = self.active.iter().filter(|s| !s.scoring_prompt()).collect();
             let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
             self.trim_rows(&mut rows);
             if rows.is_empty() {
-                return Ok(read);
+                return Ok(read || scored);
             }
             match self.page(&rows) {
                 Ok(()) => break rows,

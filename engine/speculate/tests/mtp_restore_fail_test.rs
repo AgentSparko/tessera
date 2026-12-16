@@ -14,7 +14,7 @@ use tessera_engine::kv::KvConfig;
 use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, Rules, TapsBuf, VerifyOut, VisualPrompt,
+    Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, TapsBuf, VerifyOut, VisualPrompt,
 };
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
@@ -99,7 +99,6 @@ impl Hooks for FaultHooks<'_> {
         fn prefill_pick(&mut self, rows: &[Row], sampler: &mut Sampler) -> Result<(u32, TapsBuf), Error>;
         fn logits_local(&mut self, rows: &[Row], picks: &[u32], taps: bool, peek: bool) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
         fn launch_local(&mut self, rows: &[Row], picks: &[u32], head: Head, taps: bool, peek: bool) -> Result<(Vec<u32>, Option<TapsBuf>), Error>;
-        fn pick_last(&mut self, rows: &[Row], rules: &Rules, taps: bool) -> Result<(u32, Option<TapsBuf>), Error>;
     }
     fn copy_kept_pages(
         &mut self,

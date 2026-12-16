@@ -172,6 +172,12 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     }
 
     fn prefill(r: &mut BatchDfly<'a>) -> Res<usize> {
+        if r.prefilling
+            .iter()
+            .any(|s| s.request.prompt_logprobs.is_some())
+        {
+            return r.prefill_prompt_lp();
+        }
         r.prefill_round()
     }
 
@@ -361,8 +367,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let mut adopt = std::mem::take(&mut item.adopt);
         let exact = Self::exact(r);
         if follower && let Some(kept) = &mut r.core.kept {
-            let limit = usize::from(r.reuse && item.request.visual.is_none())
-                * tokens.len().saturating_sub(1);
+            let ok =
+                r.reuse && item.request.visual.is_none() && item.request.prompt_logprobs.is_none();
+            let limit = usize::from(ok) * tokens.len().saturating_sub(1);
             let mine = kept
                 .admit_any(tokens, limit, (exact, 0))
                 .ok_or(Error::RowPlace)?;
@@ -384,6 +391,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             sink: item.sink,
             pos: skip,
             start_pos: skip,
+            prompt_lp_sent: 0,
             d,
         }))
     }

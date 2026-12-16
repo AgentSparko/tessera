@@ -165,6 +165,7 @@ impl Batch<'_> {
                 edits: Vec::new(),
                 sampler,
                 marks: Vec::new(),
+                prompt_lp_sent: 0,
                 live: Some(id),
                 request,
             };

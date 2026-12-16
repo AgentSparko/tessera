@@ -6,12 +6,16 @@ use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
 use std::time::Instant;
-use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
+use tessera_engine_hooks::sample::Sampler;
+use tessera_engine_hooks::{
+    Error, Event, GumbelKey, Hooks, Pick, Request, TapsBuf, TokenLogprob, VerifyOut,
+};
 use tessera_lower::Slot;
 use tessera_run::Error as RunError;
 use tessera_speculate_draft::Drafter;
 use tessera_speculate_tree::{
-    LogitsDraft, MarkovStep, TreeConfig, build_logits_at, build_markov_at,
+    LogitsDraft, MarkovStep, SpecTree, TreeConfig, build_logits_at, build_markov_at, verify_greedy,
+    verify_sampled,
 };
 
 macro_rules! spec_entry {
@@ -594,4 +598,86 @@ pub(crate) fn ttt_observe_solo(
         }
     }
     Ok(())
+}
+
+/// Output of one tree-mask verification and KV compaction round.
+pub(crate) struct TreeRound {
+    pub(crate) posterior: Vec<u32>,
+    pub(crate) spec_n: usize,
+    pub(crate) spec_acc: usize,
+    pub(crate) bonus: u32,
+    pub(crate) step_lps: Vec<Option<TokenLogprob>>,
+    pub(crate) taps: Option<TapsBuf>,
+    pub(crate) verify_ms: f64,
+}
+
+/// Runs tree-mask verification, exact selection, and snapshot KV compaction.
+pub(crate) fn verify_tree_round(
+    target: &mut dyn Hooks,
+    tree: &SpecTree,
+    start: usize,
+    sampling: bool,
+    request: &Request,
+    sampler: &mut Sampler,
+    need_taps: bool,
+) -> Result<TreeRound, Error> {
+    let n = tree.len();
+    let mut rows = Vec::with_capacity(n);
+    span(&mut rows, 0, start, tree.tokens().iter().copied());
+    let rope: Vec<u32> = tree
+        .depths()
+        .iter()
+        .map(|&d| (start + usize::from(d)) as u32)
+        .collect();
+    let picks = vec![if sampling { Pick::Host } else { Pick::Top }; n];
+    let t0 = Instant::now();
+    let (vout, raw_taps) =
+        target.step_tree_verify(&rows, &rope, &tree.meta_u32(start as u32), &picks)?;
+    let (tv, step_lps) = if sampling {
+        let VerifyOut::Logits(mut logits, vocab) = vout else {
+            return Err(Error::Scores);
+        };
+        let sv = verify_sampled(tree, &mut logits, vocab, sampler, &[], 0, request.logprobs)
+            .map_err(|_| Error::Rows)?;
+        (sv.verify, sv.logprobs)
+    } else {
+        let VerifyOut::Ids(ids) = vout else {
+            return Err(Error::Scores);
+        };
+        (
+            verify_greedy(tree, &ids, 0).map_err(|_| Error::Rows)?,
+            Vec::new(),
+        )
+    };
+    let moves = tree
+        .compact_moves(&tv.accepted_indices, start)
+        .map_err(|_| Error::Rows)?;
+    // Gather accepted taps before commit or compact_kv replans device slots.
+    let taps = if need_taps {
+        let tap_w = target.tap_width().ok_or(Error::Taps)?;
+        Some(raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w)?)
+    } else {
+        None
+    };
+    let mut keep = vec![false; n];
+    for &idx in &tv.accepted_indices {
+        keep[idx] = true;
+    }
+    target.commit_rows(&keep)?;
+    if !moves.is_empty() {
+        let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();
+        let dst: Vec<u32> = moves.iter().map(|&(_, d)| d as u32).collect();
+        target.compact_kv(&vec![0u32; moves.len()], &src, &dst)?;
+    }
+    let (spec_n, spec_acc, bonus) = (tree.max_depth(), tv.accepted_tokens.len(), tv.bonus);
+    let posterior = tv.accepted_tokens.into_iter().chain([bonus]).collect();
+    Ok(TreeRound {
+        posterior,
+        spec_n,
+        spec_acc,
+        bonus,
+        step_lps,
+        taps,
+        verify_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
 }

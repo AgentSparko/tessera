@@ -1,5 +1,6 @@
 //! Completions and chat completions, whole or streamed.
 
+use crate::echo::{EchoPrompt, format_logprobs, parse_logprobs, parse_prompt_lp};
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
 use crate::{Fed, Model, Slot, Usage, take_meta, with_model};
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::Ask;
 use tessera_tasks::api::watch::watched;
-use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
+use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice};
 
 /// Validates a body's raw sampling knobs. `model` fills unset ones.
 macro_rules! sampling {
@@ -31,7 +32,7 @@ pub(crate) use sampling;
 
 /// An answer's OpenAI shape.
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     Chat,
 }
@@ -60,6 +61,7 @@ struct Started {
     stream: bool,
     usage: bool,
     logprobs: bool,
+    echo: Option<EchoPrompt>,
     parsing: Parsing,
     steps: mpsc::Receiver<Step>,
     ask: AskHold,
@@ -185,6 +187,7 @@ fn start(
     kind: Kind,
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
     common: Common,
+    echo: Option<EchoPrompt>,
     parsing: Parsing,
     ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
@@ -207,12 +210,23 @@ fn start(
             .map_err(|e| bad(e.to_string(), "messages"))?;
         (expanded, Some(vis))
     };
-    let max_tokens = budget(model, prompt.len(), common.max_tokens, "max_tokens")?;
+    let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
+    let echo = echo.map(|mut e| {
+        if e.text.is_some() {
+            e.echo_top = logprobs;
+        }
+        e.first_token = model.tokens.decode_raw(&prompt[..1]);
+        e
+    });
+    let prompt_logprobs = echo.as_ref().and_then(EchoPrompt::need_top);
+    let max_tokens = match (common.max_tokens, prompt_logprobs.is_some()) {
+        (Some(0), true) if prompt.len() <= model.info.context => 0,
+        _ => budget(model, prompt.len(), common.max_tokens, "max_tokens")?,
+    };
     let min_tokens = common.min_tokens.unwrap_or(0);
     if min_tokens > max_tokens {
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
-    let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
     let params = Params {
         max_tokens,
         min_tokens,
@@ -227,6 +241,7 @@ fn start(
         starts_thinking: parsing.thinking,
         starts_content: parsing.content,
         logprobs,
+        prompt_logprobs,
         tool_choice: parsing.guide_choice.clone(),
         thinking_budget: parsing.thinking_budget,
     };
@@ -249,6 +264,7 @@ fn start(
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
         logprobs: logprobs.is_some(),
+        echo,
         parsing,
         steps,
         ask,
@@ -257,9 +273,14 @@ fn start(
 
 fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
     let c: Completion = wire::parse(model, body)?;
+    let echo_on = c.echo.unwrap_or(false);
+    let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
     let mut parsing = Parsing::default();
-    let prompt = match c.prompt {
-        Prompt::Ids(ids) => ids,
+    let (prompt, prompt_text) = match c.prompt {
+        Prompt::Ids(ids) => {
+            let text = echo_on.then(|| model.tokens.decode(&ids));
+            (ids, text)
+        }
         Prompt::Text(texts) => match texts.list().as_slice() {
             [text] => {
                 let aug = match &model.recall {
@@ -269,15 +290,30 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
                 let text = aug.as_ref();
                 let parser = model.chat.as_ref().and_then(|ch| ch.response());
                 parsing.thinking = parser.is_some_and(|p| p.starts_thinking(text));
-                model
+                let ids = model
                     .tokens
                     .encode(text)
-                    .map_err(|e| bad(e.to_string(), "prompt"))?
+                    .map_err(|e| bad(e.to_string(), "prompt"))?;
+                (ids, echo_on.then(|| text.to_string()))
             }
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
-    start(model, Kind::Text, (prompt, vec![]), c.common, parsing, ask)
+    let echo = (echo_on || prompt_top.is_some()).then(|| EchoPrompt {
+        text: prompt_text,
+        first_token: String::new(),
+        echo_top: None,
+        prompt_top,
+    });
+    start(
+        model,
+        Kind::Text,
+        (prompt, vec![]),
+        c.common,
+        echo,
+        parsing,
+        ask,
+    )
 }
 
 fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
@@ -330,7 +366,15 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         forced_prefix,
         thinking_budget,
     };
-    start(model, Kind::Chat, (prompt, images), c.common, parsing, ask)
+    start(
+        model,
+        Kind::Chat,
+        (prompt, images),
+        c.common,
+        None,
+        parsing,
+        ask,
+    )
 }
 
 impl Started {
@@ -448,6 +492,13 @@ impl Started {
 
     /// Waits for the end and answers in one body.
     fn whole(self) -> Response {
+        if let Some(echo) = &self.echo {
+            let Some((choice, usage)) = echo.collect_whole(&self.steps, self.logprobs, finish)
+            else {
+                return refuse(500, STOPPED, None).into();
+            };
+            return Response::json(200, &self.body(json!([choice]), Some(&usage)));
+        }
         let p = &self.parsing;
         let flags = (p.tools, p.thinking, p.content);
         let Some((text, finish, usage, logprobs)) =
@@ -479,8 +530,15 @@ impl Started {
             }
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
+        let mut prompt_lp: Vec<StepLogprob> = Vec::new();
+        let mut echo_sent = false;
+        let mut text_off = 0usize;
         let mut spec = None;
         while let Ok(step) = self.steps.recv() {
+            if let Step::PromptLogprobs(chunk) = step {
+                prompt_lp.extend(chunk);
+                continue;
+            }
             let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
                 continue;
             };
@@ -495,15 +553,25 @@ impl Started {
                 } => (text, Some((finish, (tokens, 0, cached, spec.take())))),
                 _ => continue,
             };
+            if !echo_sent && let Some(echo) = &self.echo {
+                echo_sent = true;
+                let (chunk, off) = echo.stream_chunk(&prompt_lp);
+                text_off = off;
+                if !send(self.body(json!([chunk]), None)) {
+                    return;
+                }
+            }
             let chunk_lps = if text.is_empty() {
                 Vec::new()
             } else {
                 std::mem::take(&mut step_lp)
             };
-            let choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
+            let mut choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
                 Ok(choice) => choice,
                 Err(refused) => return self.done(out, Some(refused.body())),
             };
+            crate::echo::shift_offsets(&mut choice, text_off);
+            text_off += text.chars().count();
             if !send(self.body(json!([choice]), None)) {
                 return;
             }
@@ -814,55 +882,6 @@ pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     }
 }
 
-/// Validates OpenAI `logprobs` and `top_logprobs`, returning `Some(top_n)` if enabled.
-fn parse_logprobs(
-    kind: Kind,
-    logprobs: Option<&Value>,
-    top_logprobs: Option<i64>,
-) -> Result<Option<usize>, Refusal> {
-    let enabled = match (kind, logprobs) {
-        (_, None | Some(Value::Null) | Some(Value::Bool(false))) => None,
-        (_, Some(Value::Bool(true))) => Some(0usize),
-        (Kind::Text, Some(Value::Number(n))) if n.as_u64().is_some_and(|k| k <= 20) => {
-            n.as_u64().map(|k| k as usize)
-        }
-        (Kind::Chat, Some(_)) => return Err(bad("`logprobs` must be a boolean", "logprobs")),
-        (Kind::Text, Some(_)) => {
-            return Err(bad(
-                "`logprobs` must be null, boolean, or in [0, 20]",
-                "logprobs",
-            ));
-        }
-    };
-    let Some(n) = top_logprobs else {
-        return Ok(enabled);
-    };
-    if kind != Kind::Chat {
-        return Err(bad(
-            "`top_logprobs` is only supported on chat completions",
-            "top_logprobs",
-        ));
-    }
-    if enabled.is_none() {
-        return Err(bad(
-            "`top_logprobs` requires `logprobs: true`",
-            "top_logprobs",
-        ));
-    }
-    if !(0..=20).contains(&n) {
-        return Err(bad("`top_logprobs` must be in [0, 20]", "top_logprobs"));
-    }
-    Ok(Some(n as usize))
-}
-
-fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]) -> Value {
-    match kind {
-        _ if !enabled || entries.is_empty() => Value::Null,
-        Kind::Chat => json!({"content": entries.iter().map(StepLogprob::chat).collect::<Vec<_>>()}),
-        Kind::Text => text_logprobs(entries),
-    }
-}
-
 /// Drains `steps` into text, finish, usage and logprobs.
 pub(crate) fn collect_steps(
     steps: &mpsc::Receiver<Step>,
@@ -913,7 +932,7 @@ pub(crate) fn next_step(
     seen: &mut usize,
 ) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
     match step {
-        Step::Logprob(_) | Step::Spec(_) => (None, String::new(), None),
+        Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => (None, String::new(), None),
         Step::Token { text, .. } => {
             *seen += 1;
             (Some(*seen), text, None)

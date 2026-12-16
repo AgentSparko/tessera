@@ -634,3 +634,44 @@ fn tuned_spec_len() {
     w.0[n - 16..n - 12].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(SpecLen::decode(&mut Reader(&w.0)), None);
 }
+
+#[test]
+fn dflash_prompt_lp_matches() {
+    use tessera_engine::{Batch, Event, Fair, Request};
+    let toy = Toy::new(stateful_pair(2, 32), 32, (181, 191));
+    let mk = |max_tokens| Request {
+        tokens: vec![1, 3, 5, 2, 7, 4],
+        max_tokens,
+        logprobs: Some(1),
+        prompt_logprobs: Some(1),
+        ..Request::default()
+    };
+    let plps = |ev: &[Event]| -> Vec<f32> {
+        ev.iter()
+            .filter_map(|e| match e {
+                Event::PromptLogprobs(v) => Some(v.iter().map(|x| x.logprob)),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let (mut ref_eng, (tx, rx)) = (toy.target(), sink());
+    let mut ref_batch = Batch::new(&mut ref_eng, Box::new(Fair));
+    ref_batch.submit(mk(2), tx);
+    while ref_batch.step().unwrap() {}
+    let ref_ev: Vec<Event> = rx.try_iter().collect();
+    let ((got_plp, got_ids), _) = toy.with_batch(toy.target(), Some(3), |batch| {
+        batch.reuse();
+        let (tx, rx) = sink();
+        batch.submit(mk(2), tx);
+        while batch.step().unwrap() {}
+        let ev: Vec<Event> = rx.try_iter().collect();
+        (plps(&ev), collect_ids(&ev))
+    });
+    assert_eq!(got_ids, collect_ids(&ref_ev));
+    let ref_plp = plps(&ref_ev);
+    assert_eq!(got_plp.len(), ref_plp.len());
+    for (g, w) in got_plp.iter().zip(&ref_plp) {
+        assert!((g - w).abs() < 1e-4, "got {g} want {w}");
+    }
+}

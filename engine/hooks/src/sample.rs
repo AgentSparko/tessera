@@ -112,7 +112,10 @@ impl Sampling {
 pub use crate::taps::{PhaseState, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 mod emit;
 pub mod plan;
-pub use emit::{commit_tokens, emit_token, send_done};
+pub use emit::{
+    DEFAULT_PROMPT_LP_MIB, PromptLpPlan, commit_tokens, emit_prompt_lps, emit_token,
+    prompt_lp_chunk, send_done, top_logprobs,
+};
 
 /// Per-sequence deterministic PRNG and token sampler.
 pub struct Sampler {
@@ -944,47 +947,6 @@ impl TokenLogprob {
             top,
         }
     }
-}
-
-/// Returns `(chosen_logprob, top_n_desc)` via stable log-softmax.
-pub fn top_logprobs(logits: &[f32], id: u32, top_n: usize) -> (f32, Vec<(u32, f32)>) {
-    let mut max = f32::NEG_INFINITY;
-    let mut best: Vec<(u32, f32)> = Vec::with_capacity(top_n);
-    for (idx, &v) in logits.iter().enumerate() {
-        if !v.is_finite() {
-            continue;
-        }
-        if v > max {
-            max = v;
-        }
-        if top_n > 0 && (best.len() < top_n || v > best.last().unwrap().1) {
-            let pos = best.partition_point(|&(_, bv)| bv >= v);
-            if pos < top_n {
-                best.insert(pos, (idx as u32, v));
-                if best.len() > top_n {
-                    best.pop();
-                }
-            }
-        }
-    }
-    if !max.is_finite() {
-        return (0.0, Vec::new());
-    }
-    let sum_exp: f64 = logits
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .map(|v| (f64::from(v) - f64::from(max)).exp())
-        .sum();
-    let log_sum = sum_exp.ln();
-    let lp = |v: f32| ((f64::from(v) - f64::from(max)) - log_sum) as f32;
-    let chosen = logits
-        .get(id as usize)
-        .copied()
-        .filter(|v| v.is_finite())
-        .map_or(f32::NEG_INFINITY, lp);
-    let top = best.into_iter().map(|(tid, v)| (tid, lp(v))).collect();
-    (chosen, top)
 }
 
 /// Fresh entropy seed from time and a monotonic counter.

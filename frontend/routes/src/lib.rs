@@ -7,6 +7,9 @@ mod audio;
 mod decide;
 #[cfg(test)]
 mod decide_test;
+mod echo;
+#[cfg(test)]
+mod echo_test;
 use tessera_http as http;
 #[cfg(test)]
 mod fixtures;
@@ -616,6 +619,7 @@ pub(crate) fn take_meta(
             lps.push(lp);
             None
         }
+        tessera_tasks::api::Step::PromptLogprobs(_) => None,
         tessera_tasks::api::Step::Spec(s) => {
             *spec = Some(s);
             None

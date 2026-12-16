@@ -479,7 +479,7 @@ pub(crate) fn transcribe_audio(
                     raw.push_str(&text);
                     break;
                 }
-                Step::Logprob(_) | Step::Spec(_) => {}
+                Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => {}
             }
         }
         let (lang, text) = codec.parse(&raw, forced_lang);

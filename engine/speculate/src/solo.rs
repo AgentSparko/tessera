@@ -5,16 +5,19 @@ use crate::guided_wire::{
     PrefillOut, VerifyOutRow, solo_plan, sync_admit_raw, sync_one, sync_outcomes, sync_prefill,
 };
 use crate::spec_len::SpecStats;
+use crate::spec_loop::verify_tree_round;
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
-use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, take_lp};
+use tessera_engine_hooks::sample::{
+    DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, Sampling, Target, accept, prompt_lp_chunk,
+    take_lp,
+};
 use tessera_engine_hooks::{
-    Error, Event, GumbelKey, Head, Hooks, Pick, Reason, Request, Row, TapsBuf, TokenLogprob,
-    VerifyOut,
+    Error, Event, GumbelKey, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
-use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig, verify_greedy, verify_sampled};
+use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
 
 /// Wire tag identifying an SPMD speculative request header.
 const SPEC_REQ_TAG: u32 = 1;
@@ -100,7 +103,7 @@ pub(crate) fn start_req(
         let _ = emit(Event::Done(Reason::Context));
         return Ok(false);
     }
-    if request.max_tokens == 0 {
+    if request.max_tokens == 0 && request.prompt_logprobs.is_none() {
         let _ = emit(Event::Done(Reason::Length));
         return Ok(false);
     }
@@ -463,34 +466,124 @@ pub(crate) fn run_solo<D: SoloDraft>(
             break 'run Some(Reason::Context);
         }
         let n = prompt.len();
-        let step = spec_req
+        let raw_step = spec_req
             .chunk
-            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
-            .min(n)
-            .max(1);
-        let need_taps = request.max_tokens - st.sim_emitted > 1;
-        let end = match guided.is_some() || sampling {
-            true => n - 1,
-            false => (n - 1) / step * step,
-        };
-        let mut pos = 0usize;
-        while pos < end {
-            let len = step.min(end - pos);
-            let mut rows = Vec::with_capacity(len);
-            span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
-            if need_taps {
-                let taps = target.step_taps_only(&rows)?;
-                drafter.on_chunk(target, pos, &prompt, len, taps)?;
-            } else {
-                target.fill_local(&rows)?;
+            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS);
+        let step = match request.prompt_logprobs {
+            Some(_) => {
+                let vocab = target.vocab().ok_or(Error::Scores)?;
+                let mib = target
+                    .knob("batch", "prompt_lp_mib")
+                    .unwrap_or(DEFAULT_PROMPT_LP_MIB);
+                prompt_lp_chunk(vocab, raw_step, mib).min(n).max(1)
             }
-            pos += len;
-        }
-        let mut last_rows = Vec::with_capacity(n - pos);
-        span(&mut last_rows, 0, pos, prompt[pos..].iter().copied());
-        let (mut anchor, taps) = if let Some(g) = &mut guided {
-            let (id, lp, taps) =
-                pick_guided_anchor(target, &last_rows, &request, g, &mut st.sampler, need_taps)?;
+            None => raw_step.min(n).max(1),
+        };
+        let need_taps = request.max_tokens.saturating_sub(st.sim_emitted) > 1;
+        let mut pos = 0usize;
+        let (id, lp, taps) = if let Some(top_n) = request.prompt_logprobs {
+            loop {
+                let len = step.min(n - pos);
+                let mut rows = Vec::with_capacity(len);
+                span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
+                let rem = request.max_tokens.saturating_sub(st.sim_emitted);
+                let plan = PromptLpPlan::of(pos, len, n, rem, 0);
+                if plan.pick_n == 0 {
+                    break 'run Some(Reason::Length);
+                }
+                let picks = plan.picks();
+                let (mut logits, vocab, taps) =
+                    target.logits_local(&rows, &picks, need_taps, false)?;
+                if lead && plan.scored() > 0 && !st.stopped {
+                    let targets = &prompt[pos + 1..pos + 1 + plan.score_n];
+                    let slice = &logits[..plan.scored() * vocab];
+                    let scored: Vec<TokenLogprob> =
+                        TokenLogprob::score_rows(targets, slice, vocab, top_n)
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    if !emit(Event::PromptLogprobs(scored)) {
+                        st.stopped = true;
+                        if !ranked {
+                            return Ok(st.stats);
+                        }
+                    }
+                }
+                if !plan.is_last {
+                    if need_taps {
+                        drafter.on_chunk(target, pos, &prompt, len, taps.expect("taps"))?;
+                    }
+                    pos += len;
+                    continue;
+                }
+                if !plan.need_gen {
+                    break 'run Some(Reason::Length);
+                }
+                let row = &mut logits[plan.scored() * vocab..(plan.scored() + 1) * vocab];
+                let (id, lp) = match &guided {
+                    Some(_) if !lead => (0, None),
+                    Some(g) if request.fast_greedy() => {
+                        let next = g.greedy_next(target.words());
+                        let mut s = Sampler::new(Sampling::default());
+                        (s.draw_row(row, Some(&next.0), &next.1), None)
+                    }
+                    Some(g) => {
+                        let n = g.next();
+                        let h = (&request.stop[..], g.min_left());
+                        st.sampler
+                            .draw_lp_held(row, Some(&n.0), &n.1, h, request.logprobs)
+                    }
+                    None => {
+                        let h = (
+                            &request.stop[..],
+                            request.min_tokens.saturating_sub(st.sim_emitted),
+                        );
+                        st.sampler.draw_lp_held(row, None, &[], h, request.logprobs)
+                    }
+                };
+                break (id, lp, taps);
+            }
+        } else {
+            let end = match guided.is_some() || sampling {
+                true => n - 1,
+                false => (n - 1) / step * step,
+            };
+            while pos < end {
+                let len = step.min(end - pos);
+                let mut rows = Vec::with_capacity(len);
+                span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
+                if need_taps {
+                    let taps = target.step_taps_only(&rows)?;
+                    drafter.on_chunk(target, pos, &prompt, len, taps)?;
+                } else {
+                    target.fill_local(&rows)?;
+                }
+                pos += len;
+            }
+            let mut last_rows = Vec::with_capacity(n - pos);
+            span(&mut last_rows, 0, pos, prompt[pos..].iter().copied());
+            if let Some(g) = &guided {
+                pick_guided_anchor(target, &last_rows, &request, g, &mut st.sampler, need_taps)?
+            } else if sampling {
+                let (mut logits, _, taps) =
+                    target.logits_local(&last_rows, &[0], need_taps, false)?;
+                let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
+                let (id, lp) = st.sampler.draw_lp_held(
+                    &mut logits,
+                    None,
+                    &[],
+                    (&request.stop, min_left),
+                    request.logprobs,
+                );
+                (id, lp, taps)
+            } else {
+                let last = [last_rows.len() as u32 - 1];
+                let (ids, taps) =
+                    target.launch_local(&last_rows, &last, Head::Full(None), need_taps, false)?;
+                (ids[0], None, taps)
+            }
+        };
+        let mut anchor = if let Some(g) = &mut guided {
             if lead {
                 fnv_u32(&mut st.hash, id);
                 let reason = take_one(&mut guided, &request, &mut st, (id, lp), lead, emit);
@@ -509,7 +602,7 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 if let Some(reason) = reason {
                     break 'run Some(reason);
                 }
-                (id, taps)
+                id
             } else {
                 let o = sync_one(target, None, sync_prefill)?.ok_or(Error::Wire)?;
                 fnv_u32(&mut st.hash, o.anchor);
@@ -521,32 +614,14 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 if o.done {
                     break 'run Some(Reason::Stop);
                 }
-                (o.anchor, taps)
+                o.anchor
             }
         } else {
-            let (id, lp, taps) = if sampling {
-                let (mut logits, _, taps) =
-                    target.logits_local(&last_rows, &[0], need_taps, false)?;
-                let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
-                let (id, lp) = st.sampler.draw_lp_held(
-                    &mut logits,
-                    None,
-                    &[],
-                    (&request.stop, min_left),
-                    request.logprobs,
-                );
-                (id, lp, taps)
-            } else {
-                let last = [last_rows.len() as u32 - 1];
-                let (ids, taps) =
-                    target.launch_local(&last_rows, &last, Head::Full(None), need_taps, false)?;
-                (ids[0], None, taps)
-            };
             fnv_u32(&mut st.hash, id);
             if let Some(reason) = take_one(&mut guided, &request, &mut st, (id, lp), lead, emit) {
                 break 'run Some(reason);
             }
-            (id, taps)
+            id
         };
         if !ranked && st.stopped {
             return Ok(st.stats);
@@ -624,8 +699,15 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 && request.min_tokens == 0
             {
                 let need_taps = remaining > 1;
-                let tr =
-                    verify_tree_round(target, tree, start, sampling, &request, &mut st, need_taps)?;
+                let tr = verify_tree_round(
+                    target,
+                    tree,
+                    start,
+                    sampling,
+                    &request,
+                    &mut st.sampler,
+                    need_taps,
+                )?;
                 if lead && !st.stopped && tr.spec_n > 0 {
                     SpecStats::record_verify_ms(tr.verify_ms);
                     SpecStats::record_tree_nodes(tree.len().saturating_sub(1));
@@ -880,99 +962,6 @@ pub(crate) fn run_solo<D: SoloDraft>(
     }
     target.sync(st.stopped, st.hash)?;
     Ok(st.stats)
-}
-
-/// Output of one tree-mask verification and KV compaction round.
-struct TreeRound {
-    posterior: Vec<u32>,
-    spec_n: usize,
-    spec_acc: usize,
-    bonus: u32,
-    step_lps: Vec<Option<TokenLogprob>>,
-    taps: Option<TapsBuf>,
-    verify_ms: f64,
-}
-
-/// Runs tree-mask verification, exact selection, and snapshot KV compaction.
-fn verify_tree_round(
-    target: &mut dyn Hooks,
-    tree: &SpecTree,
-    start: usize,
-    sampling: bool,
-    request: &Request,
-    st: &mut LoopState,
-    need_taps: bool,
-) -> Result<TreeRound, Error> {
-    let n_nodes = tree.len();
-    let mut tree_rows = Vec::with_capacity(n_nodes);
-    span(&mut tree_rows, 0, start, tree.tokens().iter().copied());
-    let rope_pos: Vec<u32> = tree
-        .depths()
-        .iter()
-        .map(|&d| (start + usize::from(d)) as u32)
-        .collect();
-    let meta = tree.meta_u32(start as u32);
-    let pick = if sampling { Pick::Host } else { Pick::Top };
-    let picks = vec![pick; n_nodes];
-    let t0 = Instant::now();
-    let (vout, raw_taps) = target.step_tree_verify(&tree_rows, &rope_pos, &meta, &picks)?;
-    let (tv, step_lps) = if sampling {
-        let VerifyOut::Logits(mut logits, vocab) = vout else {
-            return Err(Error::Scores);
-        };
-        let sv = verify_sampled(
-            tree,
-            &mut logits,
-            vocab,
-            &mut st.sampler,
-            &[],
-            0,
-            request.logprobs,
-        )
-        .map_err(|_| Error::Rows)?;
-        (sv.verify, sv.logprobs)
-    } else {
-        let VerifyOut::Ids(ids) = vout else {
-            return Err(Error::Scores);
-        };
-        let tv = verify_greedy(tree, &ids, 0).map_err(|_| Error::Rows)?;
-        (tv, Vec::new())
-    };
-    let moves = tree
-        .compact_moves(&tv.accepted_indices, start)
-        .map_err(|_| Error::Rows)?;
-    // Gather accepted taps before commit or compact_kv replans device slots.
-    let taps = if need_taps {
-        let tap_w = target.tap_width().ok_or(Error::Taps)?;
-        Some(raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w)?)
-    } else {
-        None
-    };
-    let mut keep = vec![false; n_nodes];
-    for &idx in &tv.accepted_indices {
-        keep[idx] = true;
-    }
-    target.commit_rows(&keep)?;
-    if !moves.is_empty() {
-        let slots = vec![0u32; moves.len()];
-        let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();
-        let dst: Vec<u32> = moves.iter().map(|&(_, d)| d as u32).collect();
-        target.compact_kv(&slots, &src, &dst)?;
-    }
-    let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let spec_n = tree.max_depth();
-    let spec_acc = tv.accepted_tokens.len();
-    let bonus = tv.bonus;
-    let posterior = tv.accepted_tokens.into_iter().chain([bonus]).collect();
-    Ok(TreeRound {
-        posterior,
-        spec_n,
-        spec_acc,
-        bonus,
-        step_lps,
-        taps,
-        verify_ms,
-    })
 }
 
 /// Takes answer token `id`, and moves the guide past it.

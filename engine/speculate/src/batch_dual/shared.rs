@@ -251,7 +251,8 @@ pub(crate) fn admit_dual_queue<T: Default>(
             core.target.lanes().is_some(),
         );
         let limit_of = |r: &tessera_engine_hooks::Request| {
-            usize::from(reuse && r.visual.is_none()) * r.tokens.len().saturating_sub(1)
+            let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
+            usize::from(ok) * r.tokens.len().saturating_sub(1)
         };
         let extra = match (&mut core.kept, core.waiting.front()) {
             (Some(k), Some((req, _))) => k.admit_need(&req.tokens, limit_of(req), 0),
