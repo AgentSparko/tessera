@@ -464,12 +464,16 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     tessera_cuda_trellis_a8::prep_or(d, cfg.a8, cfg.prep_blk, reads, plain)
 }
 
-fn rocm_pre_tile(m: usize, n: usize, k: usize) -> usize {
+/// ROCm prefill blocks that fill the grid without split-K.
+const ROCM_FULL_GRID: usize = 64;
+
+/// Rows per ROCm prefill block: 128 only without padding.
+fn rocm_pre_tile(m: usize, n: usize) -> usize {
     let tail_ok = m >= 512 || m.is_multiple_of(256) || (m % 256) >= 192;
     let nblk = n / BLOCK;
     if m >= 256 && tail_ok && m.div_ceil(256) * nblk >= 40 {
         256
-    } else if m > 64 && (k / BLOCK >= 8 || m.div_ceil(128) * nblk >= 32) {
+    } else if m > 64 && m.is_multiple_of(128) && (m / 128) * nblk >= ROCM_FULL_GRID {
         128
     } else {
         64
@@ -478,13 +482,13 @@ fn rocm_pre_tile(m: usize, n: usize, k: usize) -> usize {
 
 fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
-    let tile = rocm_pre_tile(m, n, k);
+    let tile = rocm_pre_tile(m, n);
     let base = (n / BLOCK) * m.div_ceil(tile);
-    if tile == 256 || ibs < 4 || base >= 64 || (ibs < 8 && base > 32) {
+    if tile == 256 || ibs < 4 || base >= ROCM_FULL_GRID || (ibs < 8 && base > 32) {
         return 1;
     }
     let cap = if base <= 8 { 8 } else { 4 }.min(ibs / 2);
-    let want = 64usize.div_ceil(base).clamp(1, cap);
+    let want = ROCM_FULL_GRID.div_ceil(base).clamp(1, cap);
     pick_divisor(ibs, want, cap)
 }
 
@@ -537,7 +541,7 @@ fn append_trellis_drafts(
     };
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let mut tile = if cfg.rocm.is_some() {
-        rocm_pre_tile(m, n, k)
+        rocm_pre_tile(m, n)
     } else {
         resolve_tile(tree, rule, m, n)?
     };

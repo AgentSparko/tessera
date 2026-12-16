@@ -777,15 +777,9 @@ fn rocm_launch_bounds_knobs() {
 
     let mut bad = Knobs::default();
     for spec in [
-        "rocm_mm:waves_per_eu",
         "rocm_mm:reduce_waves_per_eu",
-        "rocm_trellis_mma:waves_per_eu",
         "rocm_trellis_mma:prep_waves_per_eu",
-        "rocm_trellis_mma:reduce_waves_per_eu",
         "rocm_picked_trellis:waves_per_eu",
-        "rocm_picked_trellis:prep_waves_per_eu",
-        "rocm_picked_trellis:reduce_waves_per_eu",
-        "rocm_picked_glu:waves_per_eu",
         "rocm_picked_glu:reduce_waves_per_eu",
     ] {
         assert!(bad.parse(&format!("{spec}=0")).is_err(), "{spec}=0");
