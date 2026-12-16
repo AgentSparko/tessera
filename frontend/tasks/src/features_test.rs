@@ -1,6 +1,6 @@
 use crate::features::{Features, layout, window};
+use crate::flow_test::cpu;
 use tessera_checkpoint::File;
-use tessera_engine::{Pick, Settings};
 
 #[test]
 fn matches_torch() {
@@ -8,10 +8,7 @@ fn matches_torch() {
         return eprintln!("no qwen3-taps reference here; skipped");
     };
     let r = File::open(&dir.join("ref.safetensors")).unwrap();
-    let s = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
+    let s = cpu();
     // The layers FLUX.2 klein reads.
     let m = dir.join("model");
     let (c, l, p) = (Default::default(), Default::default(), Default::default());

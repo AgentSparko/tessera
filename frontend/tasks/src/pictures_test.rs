@@ -1,8 +1,8 @@
 use crate::flow::Lower;
+use crate::flow_test::cpu;
 use crate::pictures::Pictures;
 use tessera_bundle::Overrides;
 use tessera_checkpoint::File;
-use tessera_engine::{Pick, Settings};
 
 #[test]
 fn matches_torch() {
@@ -10,10 +10,7 @@ fn matches_torch() {
         return eprintln!("no flux2-klein reference here; skipped");
     };
     let r = File::open(&dir.join("decode.safetensors")).unwrap();
-    let s = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
+    let s = cpu();
     let pair = (&Overrides::default(), &Lower::default());
     let mut p =
         Pictures::open(&dir.join("model"), &s, [8, 8], 1, pair, &Default::default()).unwrap();

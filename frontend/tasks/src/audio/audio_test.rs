@@ -30,7 +30,7 @@ fn decode_resample_split() {
     assert_eq!(split_chunks(&silence, 16_000 * 30).len(), 3);
 }
 
-pub(super) fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
+pub(crate) fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
     let mut body = Vec::new();
     for &(name, fname, data) in fields {
         body.extend_from_slice(b"--B\r\nContent-Disposition: form-data; ");

@@ -10,10 +10,7 @@ fn matches_torch() {
         return eprintln!("no flux2-klein reference here; skipped");
     };
     let r = File::open(&dir.join("ref.safetensors")).unwrap();
-    let s = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
+    let s = cpu();
     let q = &Default::default();
     let mut flow = Flow::open(
         &dir.join("model"),
@@ -80,4 +77,12 @@ fn flux_positions() {
     assert_eq!(ids[5], [0.0, 0.5, 0.0, 0.0]);
     assert_eq!(ids[7], [0.0, 0.5, 1.0, 0.0]);
     assert_eq!(ids.len(), 8);
+}
+
+/// CPU settings for the reference tests of the image family.
+pub(crate) fn cpu() -> Settings {
+    Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    }
 }

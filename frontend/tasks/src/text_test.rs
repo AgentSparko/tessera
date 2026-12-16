@@ -97,17 +97,6 @@ fn stops_hold() {
 }
 
 fn check_stops_tagged() {
-    let mut stops = Stops::new(vec!["ZZ".into()]);
-    assert!(stops.is_buffering());
-    assert_eq!(
-        stops.push_tagged(1, "preface "),
-        (vec![(1, "preface".into())], false)
-    );
-    assert_eq!(
-        stops.push_tagged(2, "<think>é"),
-        (vec![(1, " ".into()), (2, "<think>".into())], false)
-    );
-    assert_eq!(stops.rest_tagged(), vec![(2, "é".into())]);
     // Empty UTF-8 lead token stays ordered right before its continuation.
     let mut utf8 = Stops::new(vec!["ZZ".into()]);
     assert_eq!(

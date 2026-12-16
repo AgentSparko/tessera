@@ -2,6 +2,7 @@ use crate::api::{
     BoundingBox, Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection, Image,
     Info, Model,
 };
+use crate::audio::audio_test::multipart;
 use crate::detect::codec::{
     EmbedCache, ExtraKpts, LetterboxScratch, decode_full, decode_keypoints, default_labels,
     letterbox_rgb, letterbox_rgb_into, resolve_classes, scale_box,
@@ -12,6 +13,7 @@ use crate::detect::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tessera_http::base64;
 
 struct MockDetect;
 
@@ -58,18 +60,6 @@ fn mock_model(with_detect: bool) -> Model {
         detect,
         ..crate::audio::audio_test::stub_model(None)
     }
-}
-
-pub(crate) fn encode_b64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let g = |i| u32::from(*c.get(i).unwrap_or(&0));
-        let n = (g(0) << 16) | (g(1) << 8) | g(2);
-        let ch = |i, s: u32| if c.len() > i { T[((n >> s) & 63) as usize] } else { b'=' } as char;
-        out.extend([ch(0, 18), ch(0, 12), ch(1, 6), ch(2, 0)]);
-    }
-    out
 }
 
 #[test]
@@ -233,7 +223,7 @@ fn detect_http() {
 
     // JSON data URI payload with classes and null optionals.
     let jbody = serde_json::to_vec(&json!({
-        "image": format!("data:image/png;base64,{}", encode_b64(&png)),
+        "image": format!("data:image/png;base64,{}", base64(&png)),
         "conf": null, "iou": null, "max_det": null, "imgsz": null,
         "image_size": 640, "classes": ["person", 5],
     }))
@@ -243,20 +233,14 @@ fn detect_http() {
     assert_eq!(got["model"].as_str(), Some("yolo26n"));
 
     // Multipart form payload.
-    let mut mp =
-        b"--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n"
-            .to_vec();
-    mp.extend_from_slice(&png);
-    mp.extend_from_slice(
-        b"\r\n--bnd\r\nContent-Disposition: form-data; name=\"conf\"\r\n\r\n0.5\r\n--bnd--\r\n",
-    );
-    let raw = handle_detect(&m, Some("multipart/form-data; boundary=bnd"), "", &mp).unwrap();
+    let (kind, mp) = multipart(&[("file", Some("a.png"), &png), ("conf", None, b"0.5")]);
+    let raw = handle_detect(&m, Some(&kind), "", &mp).unwrap();
     let got: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(got["detections"].as_array().unwrap().len(), 1);
 
     let nbody = format!(
         r#"{{"image":"{}","conf":null,"iou":null,"max_det":null,"imgsz":null,"image_size":640,"classes":null}}"#,
-        encode_b64(&png)
+        base64(&png)
     );
     assert!(handle_detect(&m, Some("application/json"), "", nbody.as_bytes()).is_ok());
     let st = |md, q| {

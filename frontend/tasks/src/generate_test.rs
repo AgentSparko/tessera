@@ -8,6 +8,9 @@ use tessera_chat::ResponseParser;
 use tessera_engine::{Event, Guide, Prefix, Reason, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_tokenize::hf::Hf;
 
+/// A tokenizer with the one word `a`.
+const TINY: &[u8] = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
+
 struct Open;
 
 impl Guides for Open {
@@ -70,10 +73,9 @@ fn done(tokens: usize, cached: usize) -> Step {
 
 #[test]
 fn speculative_engine_gate() {
-    let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
     let (jobs, queue) = mpsc::channel();
-    let solo = make_queued(file, Steer::Guided(Some(Arc::new(Open))), jobs.clone());
-    let batched = make_queued(file, Steer::Unguided("batched speculative decoding"), jobs);
+    let solo = make_queued(TINY, Steer::Guided(Some(Arc::new(Open))), jobs.clone());
+    let batched = make_queued(TINY, Steer::Unguided("batched speculative decoding"), jobs);
     let with = |f: Change| {
         let mut p = Params::default();
         f(&mut p);
@@ -361,8 +363,7 @@ fn guard_steps_aside() {
         ..logprobs
     };
     assert_eq!(refused(&queued, asked.clone()), "loop_guard");
-    let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
-    let plain = make_queued(file, Steer::Guided(None), mpsc::channel().0);
+    let plain = make_queued(TINY, Steer::Guided(None), mpsc::channel().0);
     let asked = Params {
         logprobs: None,
         ..asked
