@@ -536,9 +536,23 @@ fn row_scores(g: &Graph, readers: &[NodeId]) -> Option<Vec<NodeId>> {
     Some(out)
 }
 
+/// Small bridge projections replicated to avoid costly `AllReduce`s.
+fn is_small_bridge_weight(path: &[PathSeg]) -> bool {
+    match path {
+        [PathSeg::Field(a), PathSeg::Field(b)] => {
+            a == "bridge" && matches!(b.as_str(), "gate" | "gate_bias" | "pred_gate" | "prev")
+        }
+        [.., PathSeg::Field(leaf)] => leaf == "bridge_write",
+        _ => false,
+    }
+}
+
 /// Shards a DFlash/DFlash2/KFly graph across ranks in `parts`.
 pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, VerifyError> {
-    let mut sharded = shard_mode(g, parts, shares, false)?;
+    let filtered = |w: u32, shape: &[usize], axis: usize, count: usize| {
+        !is_small_bridge_weight(&g.weights[w as usize].path) && shares(w, shape, axis, count)
+    };
+    let mut sharded = shard_mode(g, parts, &filtered, false)?;
     let out = &mut sharded.graph;
     // Shard `fc` (AllGather) and conv-wrapped `o`/`down` (AllReduce).
     let mut i = 0;
@@ -677,8 +691,9 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
     }
     shard_topk(out, parts, shares);
     verify(out)?;
-    sharded
-        .whole
-        .retain(|w| sharded.graph.weights[w.weight as usize].ty.placement == Placement::Replicated);
+    sharded.whole.retain(|w| {
+        let wt = &sharded.graph.weights[w.weight as usize];
+        wt.ty.placement == Placement::Replicated && !is_small_bridge_weight(&wt.path)
+    });
     Ok(sharded)
 }

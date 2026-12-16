@@ -875,6 +875,43 @@ fn dflash_tp3_ragged() {
     }
 }
 
+#[test]
+fn kfly_bridge_weights_replicated() {
+    let spec = target_spec(64, 32, 2, false);
+    let mut cfg = kfly_cfg(&spec);
+    cfg.stack.heads = 8;
+    cfg.kv_heads = 4;
+    cfg.stack.head_dim = 4;
+    cfg.stack.ffn = 64;
+    let g = dflash::stepper::<Norm>(&cfg);
+    let sh = dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
+    // 2*(o + down) + refine head-dot = 5 AllReduces.
+    assert_clean_shard(&sh, 5, "kfly_tp2_bridge_replicated");
+    for name in [
+        "bridge.gate",
+        "bridge.gate_bias",
+        "bridge.pred_gate",
+        "bridge.prev",
+        "layers.0.bridge_write",
+        "layers.1.bridge_write",
+    ] {
+        let w = sh
+            .graph
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(w.ty.placement, Placement::Replicated, "{name}");
+    }
+    let sharded = sh.graph.wired(DType::F32);
+    let feeds = toy_feeds(dim_max(&g, Embedding));
+    let w = weights(&g, &mut Noise(97));
+    let want = run(&g, &w, 0, &feeds).unwrap();
+    let got = run_ranks(&sharded, &w, 0, &feeds, 2).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    assert_close(&got[1], &want[1], 1e-4);
+}
+
 fn verify_local_argmax(g: &Graph, seed: u64, moe_tp: bool) {
     let parts = Parts::even(2);
     let sharded = mtp::shard(g, &parts, &|_, _, _, _| true, moe_tp)
