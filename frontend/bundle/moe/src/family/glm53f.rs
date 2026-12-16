@@ -82,6 +82,9 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     if is_step && has_vision(ask.dir, ask.manifest, ask.overrides)? {
         cfg.multimodal = true;
     }
+    if is_step && ask.overrides.uses_tree_verify() {
+        cfg.tree_verify = true;
+    }
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let (layer_pfx, vocab_pfx) = detect_prefixes(&offer.slices());
     streamed(
@@ -106,6 +109,9 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
     if has_vision(&cut.dir, cut.manifest, cut.overrides)? {
         cfg.multimodal = true;
+    }
+    if cut.overrides.uses_tree_verify() {
+        cfg.tree_verify = true;
     }
     from_streamed(
         cut,

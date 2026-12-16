@@ -74,6 +74,17 @@ impl Tensor {
     }
 
     /// Tree-topology causal conv reading ancestor row inputs.
+    pub fn conv_tree_rows(
+        &self,
+        w: &Taps,
+        dilation: u32,
+        state: &Kept,
+        ids: [&Tensor; 3],
+    ) -> Tensor {
+        self.conv_tree_rows_raw(&w.0, dilation, state, ids)
+    }
+
+    /// Tree-topology causal conv reading ancestor row inputs.
     pub fn conv_tree_rows_raw(
         &self,
         w: &Tensor,

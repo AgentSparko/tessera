@@ -1,13 +1,15 @@
 //! End-to-end MLA+DSA and KFly lattice tree-verify speculative parity tests.
 
 use crate::testing::{open_drafter, open_tp_dflash, spec_events, target_spec};
-use tessera_engine::testing::{collect_ids, host_settings, loopback_links, open_engine, req};
-use tessera_engine::{Event, Recipe, Request, Sampling};
-use tessera_engine_hooks::{Hooks, TapsBuf};
+use tessera_engine::testing::{
+    argmax_rows, collect_ids, host_settings, loopback_links, open_engine, req, row,
+};
+use tessera_engine::{Engine, Event, Recipe, Request, Row, Sampling};
+use tessera_engine_hooks::{Hooks, Pick, TapsBuf, VerifyOut};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::{Pins, Settings, form::F32_FORM, kept};
-use tessera_models::{dflash, mla};
+use tessera_models::{dflash, glm53f, mla};
 use tessera_run_device::testing::runs;
 use tessera_speculate::Speculate;
 use tessera_testkit::{Noise, weights};
@@ -212,5 +214,253 @@ pub fn run_tree_checks() {
             let (pst, pstp, psd) = run_logits(&s, dg, dw, map, 12, true, sreq(8));
             assert!(psd > 0 && pst == psl && ok(&pstp, &pslp));
         }
+    }
+    // Stateful GLM-5.3-Flash KDA + DSA tree-verify parity.
+    let mut gcfg = glm53f::Config::glm53f_small();
+    (gcfg.stack.max_seqs, gcfg.stack.max_context) = (1, ctx as u64);
+    (gcfg.stack.taps, gcfg.tree_verify) = (vec![1, 2], true);
+    let gspec = target_spec(gcfg.stack.vocab, gcfg.stack.hidden, 2, false);
+    let mut gdc = dflash::Config::toy(&gspec, 4, 0, 1, ctx as u64);
+    gdc.bridge = dc.bridge;
+    let (gg, gdg) = (
+        glm53f::stepper::<glm53f::Plain>(&gcfg),
+        dflash::stepper::<Norm>(&gdc),
+    );
+    let (gw, gdw) = (weights(&gg, &mut Noise(47)), weights(&gdg, &mut Noise(53)));
+    let gp = (&gg, gw.as_slice(), &gdg, gdw.as_slice());
+    let gpr = [3u32, 9, 4, 11, 2, 7, 1, 8, 5, 12];
+    for s in runs() {
+        for kept in [kept::DENSE as &dyn kept::Layout, &kept::PAGED16] {
+            let env = (ctx, kept, &s);
+            let (gl, _, _) = run_sp(gp, env, (0, false, 0), req(&gpr, 10));
+            let (gt, _, gd) = run_sp(gp, env, (12, false, 0), req(&gpr, 10));
+            assert!(gd > 0 && gt == gl);
+            let gsr = || {
+                let mut sr = req(&gpr, 8);
+                sr.sampling = sreq(8).sampling;
+                sr.logprobs = Some(2);
+                sr
+            };
+            let (cl, clp, _) = run_sp(gp, env, (0, true, 500), gsr());
+            let (ct, ctp, cd) = run_sp(gp, env, (12, true, 500), gsr());
+            assert!(cd > 0 && ct == cl && ok(&ctp, &clp));
+        }
+    }
+}
+
+fn tree_meta(base: u32, parents: &[i32]) -> Vec<u32> {
+    let mut masks = Vec::with_capacity(parents.len());
+    parents
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &p)| {
+            let mask = (1u64 << i) | usize::try_from(p).ok().map_or(0, |j| masks[j]);
+            masks.push(mask);
+            [base, mask as u32, (mask >> 32) as u32]
+        })
+        .collect()
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| {
+        assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+        acc.max((x - y).abs())
+    })
+}
+
+fn rows_at(toks: &[u32], base: u32) -> Vec<Row> {
+    toks.iter()
+        .enumerate()
+        .map(|(i, &t)| row(0, t, base + i as u32))
+        .collect()
+}
+
+fn linear_ref(
+    (g, w, ctx): (&Graph, &[Tensor], usize),
+    (recipe, settings): (&Recipe, &Settings),
+    (prompt, branch): (&[u32], &[u32]),
+    tap_w: usize,
+) -> (Engine, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let mut eng = open_engine(g, w, ctx, recipe, settings);
+    eng.fill(&rows_at(prompt, 0)).unwrap();
+    let base = prompt.len() as u32;
+    let (mut ls, mut ts) = (Vec::new(), Vec::new());
+    for (d, &tok) in branch.iter().enumerate() {
+        let r = [row(0, tok, base + d as u32)];
+        let (out, tb) = Hooks::step_verify_rows(&mut eng, &r, &[Pick::Host]).unwrap();
+        let VerifyOut::Logits(l, _) = out else {
+            panic!("expected linear host logits");
+        };
+        ls.push(l);
+        ts.push(tb.into_host(eng.runner(), tap_w).unwrap());
+        eng.commit(1).unwrap();
+    }
+    (eng, ls, ts)
+}
+
+struct SpecTree<'a> {
+    tokens: &'a [u32],
+    parents: &'a [i32],
+    depths: &'a [u32],
+    accept: &'a [usize],
+}
+
+impl SpecTree<'_> {
+    fn step(
+        &self,
+        eng: &mut Engine,
+        base: u32,
+        pick: Pick,
+        taps: bool,
+    ) -> (VerifyOut, Option<TapsBuf>) {
+        let rows = rows_at(self.tokens, base);
+        let rope: Vec<u32> = self.depths.iter().map(|&d| base + d).collect();
+        let meta = tree_meta(base, self.parents);
+        let picks = vec![pick; self.tokens.len()];
+        eng.step_tree_verify(&rows, &rope, &meta, &picks, taps)
+            .unwrap()
+    }
+
+    fn commit(&self, eng: &mut Engine, base: u32) {
+        let mut keep = vec![false; self.tokens.len()];
+        for &node in self.accept {
+            keep[node] = true;
+        }
+        eng.commit_rows(&keep).unwrap();
+        let slots = vec![0u32; self.accept.len()];
+        let src: Vec<u32> = self.accept.iter().map(|&n| base + n as u32).collect();
+        let dst: Vec<u32> = (0..self.accept.len()).map(|i| base + i as u32).collect();
+        Hooks::compact_kv(eng, &slots, &src, &dst).unwrap();
+    }
+}
+
+fn assert_decode_parity(eng: &mut Engine, reference: &mut Engine, start: u32, toks: &[u32]) {
+    for (k, &tok) in toks.iter().enumerate() {
+        let r = [row(0, tok, start + k as u32)];
+        let (got, _) = eng.last_logits(&r).unwrap();
+        let (want, _) = reference.last_logits(&r).unwrap();
+        assert!(max_diff(&got, &want) <= 5e-4);
+        assert_eq!(argmax_rows(&got, got.len()), argmax_rows(&want, want.len()));
+    }
+}
+
+fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt: &[u32]) {
+    let mut cfg = glm53f::Config::glm53f_small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 32);
+    (cfg.stack.taps, cfg.tree_verify) = (vec![1, 2], true);
+    let g = glm53f::stepper::<glm53f::Plain>(&cfg);
+    let (w, ctx) = (weights(&g, &mut Noise(37)), 32usize);
+    let recipe = Recipe {
+        kept: layout,
+        pins: Pins::all(F32_FORM),
+        ..Recipe::default()
+    };
+    let round1 = SpecTree {
+        tokens: &[5, 12, 14, 1, 8, 6, 13],
+        parents: &[-1, 0, 0, 1, 1, 2, 4],
+        depths: &[0, 1, 1, 2, 2, 2, 3],
+        accept: &[0, 1, 4, 6],
+    };
+    let base = prompt.len() as u32;
+    let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
+    assert!(Hooks::has_tree_verify(&eng));
+    eng.fill(&rows_at(prompt, 0)).unwrap();
+    let (out, taps) = round1.step(&mut eng, base, Pick::Host, true);
+    let VerifyOut::Logits(tl, vocab) = out else {
+        panic!("expected host logits");
+    };
+    let tw = cfg.stack.hidden as usize * cfg.stack.taps.len();
+    let tt = taps.unwrap().into_host(eng.runner(), tw).unwrap();
+    let branches: [&[usize]; 3] = [round1.accept, &[0, 1, 3], &[0, 2, 5]];
+    let mut ref_a = None;
+    for (bi, &path) in branches.iter().enumerate() {
+        let bt: Vec<u32> = path.iter().map(|&i| round1.tokens[i]).collect();
+        let (re, rl, rt) = linear_ref((&g, &w, ctx), (&recipe, settings), (prompt, &bt), tw);
+        for (d, &node) in path.iter().enumerate() {
+            let le = max_diff(&tl[node * vocab..(node + 1) * vocab], &rl[d]);
+            let te = max_diff(&tt[node * tw..(node + 1) * tw], &rt[d]);
+            assert!(le <= 5e-4 && te <= 5e-4, "b={base} n={node}: l={le} t={te}");
+        }
+        if bi == 0 {
+            ref_a = Some(re);
+        }
+    }
+    let mut top = open_engine(&g, &w, ctx, &recipe, settings);
+    top.fill(&rows_at(prompt, 0)).unwrap();
+    let VerifyOut::Ids(tids) = round1.step(&mut top, base, Pick::Top, false).0 else {
+        panic!("expected greedy ids");
+    };
+    assert_eq!(tids, argmax_rows(&tl, vocab));
+    // Commit accepted branch A before compacting DSA KV cache.
+    round1.commit(&mut eng, base);
+    let mut ref_a = ref_a.unwrap();
+    assert_decode_parity(&mut eng, &mut ref_a, base + 4, &[10, 15, 4, 7]);
+    // Run a second tree round across group boundaries.
+    let b2 = base + 8;
+    let round2 = SpecTree {
+        tokens: &[2, 9, 3, 14, 1],
+        parents: &[-1, 0, 0, 1, 2],
+        depths: &[0, 1, 1, 2, 2],
+        accept: &[0, 1, 3],
+    };
+    let VerifyOut::Logits(tl2, _) = round2.step(&mut eng, b2, Pick::Host, true).0 else {
+        panic!("expected round 2 logits");
+    };
+    for (d, &nd) in round2.accept.iter().enumerate() {
+        let (rl, _) = ref_a
+            .last_logits(&[row(0, round2.tokens[nd], b2 + d as u32)])
+            .unwrap();
+        let le = max_diff(&tl2[nd * vocab..(nd + 1) * vocab], &rl);
+        assert!(le <= 5e-4, "r2 b={b2} n={nd}: l={le}");
+    }
+    round2.commit(&mut eng, b2);
+    assert_decode_parity(&mut eng, &mut ref_a, b2 + 3, &[6, 11]);
+}
+
+fn glm53f_shards() {
+    use tessera_graph::{
+        EntryKind, MoeShard, Parts, Role, own_rows, own_rows_attn, shard_mode, split_batch, trim,
+        verify,
+    };
+    let (parts, all) = (Parts::even(2), |_: u32, _: &[usize], _: usize, _: usize| {
+        true
+    });
+    for taps in [vec![], vec![2]] {
+        let mut cfg = glm53f::Config::glm53f_small();
+        (cfg.stack.taps, cfg.tree_verify) = (taps, true);
+        let g = glm53f::stepper::<glm53f::Plain>(&cfg);
+        verify(&g).unwrap();
+        let at = |role| {
+            g.entries
+                .iter()
+                .position(|e| e.kind == EntryKind::Step && e.inputs.iter().any(|p| p.role == role))
+                .unwrap()
+        };
+        let (tree_at, comp_at) = (at(Role::TreeMeta), at(Role::CompactSrc));
+        assert_eq!(at(Role::TreeParents), tree_at);
+        assert!(tree_at > 0 && comp_at > tree_at);
+        let tr = trim(&trim(&g, 0).unwrap(), tree_at).unwrap();
+        for mode in [MoeShard::Tp, MoeShard::Ep] {
+            let sh = shard_mode(&tr, &parts, &all, mode).unwrap();
+            verify(&sh.graph).unwrap();
+            if mode == MoeShard::Ep {
+                verify(&own_rows(&sh.graph).unwrap()).unwrap();
+                verify(&own_rows_attn(&sh.graph).unwrap()).unwrap();
+                assert!(split_batch(&sh.graph, 0).is_err());
+            }
+        }
+    }
+}
+
+/// Verifies GLM-5.3-Flash tree-verify parity, compaction, and sharding.
+pub fn run_glm53f_tree() {
+    glm53f_shards();
+    let dense = [3u32, 9, 4, 11, 2, 7];
+    let sparse = [3u32, 9, 4, 11, 2, 7, 1, 8, 5, 12];
+    for settings in runs() {
+        glm53f_layout(&settings, kept::DENSE, &dense);
+        glm53f_layout(&settings, &kept::PAGED16, &dense);
+        glm53f_layout(&settings, kept::DENSE, &sparse);
+        glm53f_layout(&settings, &kept::PAGED16, &sparse);
     }
 }

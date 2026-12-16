@@ -452,6 +452,11 @@ fn mla_kfly_tree_parity() {
     tessera_speculate_cases::testing::run_tree_checks();
 }
 
+#[test]
+fn glm53f_tree_verify() {
+    tessera_speculate_cases::testing::run_glm53f_tree();
+}
+
 /// Target hooks shim starting a paged pool below `max_pages`.
 struct DynamicKvHooks<'a> {
     inner: &'a mut tessera_engine::Engine,

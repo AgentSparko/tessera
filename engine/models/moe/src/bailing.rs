@@ -397,7 +397,12 @@ impl Pass<'_> {
         let (m, c) = (self.m, self.c);
         let step = self.step.as_ref().map(|(slots, caches)| {
             let at = &caches[slot];
-            (at.conv.each_ref(), &at.state, [*slots, self.positions])
+            (
+                at.conv.each_ref(),
+                &at.state,
+                [*slots, self.positions],
+                None,
+            )
         });
         let lead = self.lead();
         let heads = (&lead[..], [Heads, HeadDim]);

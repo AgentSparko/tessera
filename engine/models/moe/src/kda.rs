@@ -7,8 +7,8 @@ use tessera_trace::{Act, DimExpr, DimName, Kept, Linear, Model, Taps, Tensor, Ve
 pub(crate) const KDA_DECAY: &str = "kda_decay";
 const L2_EPS: f32 = 1e-6;
 
-/// Short-conv caches, delta state, and row slots and positions.
-pub(crate) type Step<'a> = Option<([&'a Kept; 3], &'a Kept, [&'a Tensor; 2])>;
+/// Short-conv caches, delta state, row ids, and optional tree parents.
+pub(crate) type Step<'a> = Option<([&'a Kept; 3], &'a Kept, [&'a Tensor; 2], Option<&'a Tensor>)>;
 
 /// Head count and head width names.
 pub(crate) type HeadDims = [DimName; 2];
@@ -26,7 +26,10 @@ pub(crate) fn qkv(
     let mut idx = 0;
     let [q, k, v] = raw.map(|raw| {
         let filtered = match step {
-            Some((conv, _, ids)) => raw.conv_rows(taps[idx], 1, conv[idx], ids),
+            Some((conv, _, [sl, pos], Some(pa))) => {
+                raw.conv_tree_rows(taps[idx], 1, conv[idx], [sl, pos, pa])
+            }
+            Some((conv, _, ids, None)) => raw.conv_rows(taps[idx], 1, conv[idx], ids),
             None => raw.conv(taps[idx]),
         };
         idx += 1;
@@ -86,7 +89,10 @@ pub(crate) fn mix(
     step: Step,
 ) -> Tensor {
     let out = match step {
-        Some((_, state, ids)) => m.delta_rows(width.recip(), state, qkv, gates, ids),
+        Some((_, state, [sl, pos], Some(pa))) => {
+            m.delta_tree_rows(width.recip(), state, qkv, gates, [sl, pos, pa])
+        }
+        Some((_, state, ids, None)) => m.delta_rows(width.recip(), state, qkv, gates, ids),
         None => m.delta(width.recip(), qkv, gates),
     };
     norm_gate(m, by, &out, z, cat(lead, [heads.into(), dim.into()]))

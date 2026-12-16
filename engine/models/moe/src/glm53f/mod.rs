@@ -13,7 +13,7 @@ use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TIED, TOP_K, VOCAB};
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, GroupIndex, Kept,
     Linear, Mask, Model, Norm, PathSeg, Port, Role, Taps, Tensor, TensorType, Vector, Weights,
-    pick,
+    mask_port, pick,
 };
 
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -80,6 +80,7 @@ pub struct Config {
     pub index: GroupIndexerConfig,
     pub tied: bool,
     pub multimodal: bool,
+    pub tree_verify: bool,
 }
 
 impl Config {
@@ -172,6 +173,7 @@ impl Config {
             },
             tied,
             multimodal: false,
+            tree_verify: false,
         }
     }
 
@@ -209,6 +211,7 @@ impl Config {
             },
             tied: false,
             multimodal: false,
+            tree_verify: false,
         }
     }
 
@@ -422,6 +425,21 @@ struct GlmIndexer {
     ape: Tensor,
 }
 
+struct IdxStep<'a> {
+    slots: &'a Tensor,
+    raw: &'a Kept,
+    grp: &'a Kept,
+    tree: Option<(&'a Tensor, &'a Tensor)>,
+}
+
+struct DsaStep<'a> {
+    slots: &'a Tensor,
+    kv: &'a Kept,
+    raw: &'a Kept,
+    grp: &'a Kept,
+    tree: Option<(&'a Tensor, &'a Tensor, &'a Tensor)>,
+}
+
 impl GlmIndexer {
     fn declare(m: &Model, path: &mut Vec<PathSeg>) -> Self {
         let hid: DimExpr = Hidden.into();
@@ -447,7 +465,7 @@ impl GlmIndexer {
         c: &Config,
         [h, qr, positions]: [&Tensor; 3],
         lead: &[DimExpr],
-        step: Option<(&Tensor, &Kept, &Kept)>,
+        step: Option<IdxStep<'_>>,
     ) -> Tensor {
         let ix = c.index;
         let q = qr
@@ -475,10 +493,26 @@ impl GlmIndexer {
         };
         let kn = self.k_bias.stored();
         match step {
-            Some((sl, raw, grp)) => m.group_index_rows(
+            Some(IdxStep {
+                slots,
+                raw,
+                grp,
+                tree: Some((rope_pos, parents)),
+            }) => m.group_index_tree(
                 cfg,
                 [&q, &hw, &kv, &kg, &self.ape, kn],
-                [sl, positions],
+                [slots, rope_pos, positions, parents],
+                [raw, grp],
+            ),
+            Some(IdxStep {
+                slots,
+                raw,
+                grp,
+                tree: None,
+            }) => m.group_index_rows(
+                cfg,
+                [&q, &hw, &kv, &kg, &self.ape, kn],
+                [slots, positions],
                 [raw, grp],
             ),
             None => m.group_index(cfg, [&q, &hw, &kv, &kg, &self.ape, kn, positions]),
@@ -527,11 +561,16 @@ impl DsaAttn {
         h: &Tensor,
         positions: &Tensor,
         lead: &[DimExpr],
-        step: Option<(&Tensor, &Kept, &Kept, &Kept)>,
+        step: Option<DsaStep<'_>>,
     ) -> Tensor {
         let qr = h.matmul(&self.q_a).rms_norm(&self.q_norm, c.eps);
         let latent = h.matmul(&self.kv_a).rms_norm(&self.kv_norm, c.eps);
-        let idx_step = step.map(|(sl, _, raw, grp)| (sl, raw, grp));
+        let idx_step = step.as_ref().map(|st| IdxStep {
+            slots: st.slots,
+            raw: st.raw,
+            grp: st.grp,
+            tree: st.tree.map(|(rp, _, pa)| (rp, pa)),
+        });
         let picked = self.indexer.pick(m, c, [h, &qr, positions], lead, idx_step);
         let q_nope = qr
             .matmul(&self.q_b)
@@ -547,10 +586,10 @@ impl DsaAttn {
                 let v = per_head.slice(axis, NOPE, HeadDim);
                 m.attend(Mask::Causal, scale, [&q_nope, &k, &v], Some(&picked))
             }
-            Some((sl, kv_cache, _, _)) => {
-                let by = [sl, positions];
+            Some(st) => {
+                let by = [st.slots, positions];
                 let kv_row = latent.reshape(cat(lead, [DimExpr::Const(1), LATENT.into()]));
-                let k = kv_row.append(kv_cache, by);
+                let k = kv_row.append(st.kv, by);
                 let set = || {
                     self.kv_b
                         .stored()
@@ -559,7 +598,17 @@ impl DsaAttn {
                 let swap = [1, 0, 2];
                 let to_latent = set().slice(1, 0u64, NOPE).permute(&[0, 2, 1]);
                 let q_lat = q_nope.permute(&swap).matmul_rows(&to_latent).permute(&swap);
-                let attn = m.attend_rows(Mask::Causal, scale, [&q_lat, &k, &k], by, Some(&picked));
+                let attn = match st.tree {
+                    Some((_, meta, _)) => m.attend_tree_rows(
+                        Mask::Causal,
+                        scale,
+                        [&q_lat, &k, &k],
+                        by,
+                        [Some(&picked), None],
+                        meta,
+                    ),
+                    None => m.attend_rows(Mask::Causal, scale, [&q_lat, &k, &k], by, Some(&picked)),
+                };
                 attn.permute(&swap)
                     .matmul_rows(&set().slice(1, NOPE, HeadDim))
                     .permute(&swap)
@@ -640,14 +689,19 @@ impl<E: ExpertSet> Glm53f<E> {
     }
 }
 
-struct StepState<'a> {
-    slots: &'a Tensor,
-    taps: &'a [u64],
+struct StepCaches {
     kda_conv: Vec<[Kept; 3]>,
     kda_state: Vec<Kept>,
     dsa_kv: Vec<Kept>,
     idx_raw: Vec<Kept>,
     idx_grp: Vec<Kept>,
+}
+
+struct StepState<'a> {
+    slots: &'a Tensor,
+    taps: &'a [u64],
+    tree: Option<(&'a Tensor, &'a Tensor, &'a Tensor)>,
+    caches: &'a StepCaches,
 }
 
 fn run<E: ExpertSet>(
@@ -682,18 +736,27 @@ fn run<E: ExpertSet>(
                     if c.is_kda[l] {
                         let kda_step = step.map(|st| {
                             let conv = [
-                                &st.kda_conv[ki][0],
-                                &st.kda_conv[ki][1],
-                                &st.kda_conv[ki][2],
+                                &st.caches.kda_conv[ki][0],
+                                &st.caches.kda_conv[ki][1],
+                                &st.caches.kda_conv[ki][2],
                             ];
-                            (conv, &st.kda_state[ki], [st.slots, positions])
+                            let (pos, pa) = match st.tree {
+                                Some((rp, _, pa)) => (rp, Some(pa)),
+                                None => (positions, None),
+                            };
+                            (conv, &st.caches.kda_state[ki], [st.slots, pos], pa)
                         });
                         let out = w.kda[ki].apply(m, c, &a_normed, &lead, kda_step);
                         ki += 1;
                         [out]
                     } else {
-                        let dsa_step = step
-                            .map(|st| (st.slots, &st.dsa_kv[di], &st.idx_raw[di], &st.idx_grp[di]));
+                        let dsa_step = step.map(|st| DsaStep {
+                            slots: st.slots,
+                            kv: &st.caches.dsa_kv[di],
+                            raw: &st.caches.idx_raw[di],
+                            grp: &st.caches.idx_grp[di],
+                            tree: st.tree,
+                        });
                         let out = w.dsa[di].apply(m, c, &a_normed, positions, &lead, dsa_step);
                         di += 1;
                         [out]
@@ -792,26 +855,6 @@ pub fn program<E: ExpertSet>(c: &Config) -> Graph {
 }
 
 /// Ragged stepping graph with KDA and NoPE MLA caches.
-fn build_step_state<'a>(
-    slots: &'a Tensor,
-    taps: &'a [u64],
-    kda_conv: Vec<[Kept; 3]>,
-    kda_state: Vec<Kept>,
-    dsa_kv: Vec<Kept>,
-    idx_raw: Vec<Kept>,
-    idx_grp: Vec<Kept>,
-) -> StepState<'a> {
-    StepState {
-        taps,
-        slots,
-        idx_grp,
-        idx_raw,
-        dsa_kv,
-        kda_state,
-        kda_conv,
-    }
-}
-
 pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
     let masked = c.stack.steps == Steps::Masked;
     let mut dims = c.dims();
@@ -850,15 +893,19 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
     let idx_raw = (0..dsa_n).map(|_| m.kept(raw_ty.clone())).collect();
     let idx_grp = (0..dsa_n).map(|_| m.kept(grp_ty.clone())).collect();
 
-    let state = build_step_state(
-        &slots,
-        &c.stack.taps,
+    let caches = StepCaches {
         kda_conv,
         kda_state,
         dsa_kv,
         idx_raw,
         idx_grp,
-    );
+    };
+    let state = StepState {
+        slots: &slots,
+        taps: &c.stack.taps,
+        tree: None,
+        caches: &caches,
+    };
     let (logits, taps) = run(
         &m,
         c,
@@ -867,7 +914,60 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         Some(&state),
         &CalibTaps::default(),
     );
-    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
+    let g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if !c.tree_verify {
+        return g;
+    }
+    let mut tports = vec![
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::RopePositions, [Rows], DType::U32),
+        port(Role::TreeMeta, vec![Rows.into(), 3u64.into()], DType::U32),
+        port(Role::TreeParents, [Rows], DType::U32),
+    ];
+    if c.multimodal {
+        push_visual(&mut tports, &[Rows.into()], false);
+    }
+    if masked {
+        tports.push(mask_port());
+    }
+    let mut tins = m.entry_many(EntryKind::Step, &tports).into_iter();
+    let mut next = || tins.next().unwrap();
+    let [ttok, tkv, tslot, trope, tmeta, tpar] = [next(), next(), next(), next(), next(), next()];
+    let tvis_owned = c.multimodal.then(|| (next(), next()));
+    let tvis = tvis_owned.as_ref().map(|(e, mk)| (e, mk));
+    let tallowed = tins.next();
+    let tstate = StepState {
+        slots: &tslot,
+        taps: &c.stack.taps,
+        tree: Some((&trope, &tmeta, &tpar)),
+        caches: &caches,
+    };
+    let (tlogits, ttaps) = run(
+        &m,
+        c,
+        &w,
+        ([&ttok, &tkv], tvis),
+        Some(&tstate),
+        &CalibTaps::default(),
+    );
+    let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
+    let [cs, csrc, cdst] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::CompactSrc, [Rows], DType::U32),
+            port(Role::CompactDst, [Rows], DType::U32),
+        ],
+    );
+    let compacts: Vec<Tensor> = caches
+        .dsa_kv
+        .iter()
+        .map(|kv| m.compact_kept(kv, &cs, &csrc, &cdst))
+        .collect();
+    let outs: Vec<(Role, &Tensor)> = compacts.iter().map(|t| (Role::CompactDst, t)).collect();
+    m.finish_many(&outs)
 }
 
 pub type Plain = PlainExperts;
