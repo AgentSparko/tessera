@@ -242,6 +242,9 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
 /// Lowers ragged `Op::GroupIndex` to Tensor-Core CUDA kernels.
 fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let site: sites::GroupIndex = tree.site(at)?;
+    if site.cfg.tree {
+        return None;
+    }
     let state = site.state?;
     let ([_, gk], _) = state;
     if site.rows.runtime() {

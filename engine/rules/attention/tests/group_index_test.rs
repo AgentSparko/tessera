@@ -85,6 +85,7 @@ fn index_graph(seqs: u64, capacity: u64) -> Graph {
             candidate_topk: CAND_TOPK as u32,
             raw_state: Some(0),
             group_cache: Some(1),
+            tree: false,
         }),
         vec![q, h, kv, kg, ape, kn, slots, pos],
         cand,

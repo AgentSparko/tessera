@@ -382,6 +382,7 @@ fn cached_ops_keep() {
             candidate_topk: 16,
             raw_state,
             group_cache,
+            tree: false,
         })
     };
     assert!(!gi(None, None).keeps() && !gi(None, None).stateful());

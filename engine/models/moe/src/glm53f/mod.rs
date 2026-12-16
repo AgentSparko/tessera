@@ -471,6 +471,7 @@ impl GlmIndexer {
             candidate_topk: ix.candidate_topk as u32,
             raw_state: None,
             group_cache: None,
+            tree: false,
         };
         let kn = self.k_bias.stored();
         match step {

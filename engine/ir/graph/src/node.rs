@@ -277,6 +277,9 @@ pub struct GroupIndex {
     /// Kept compressed group key cache `[Seqs, Context, D / ratio]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_cache: Option<u32>,
+    /// Tree-verify mode: takes `kv_positions` (`[Rows]`) and `parents` (`[Rows]`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
 }
 
 /// Hierarchical compressed attention: block compressor, sliding window, sinks.

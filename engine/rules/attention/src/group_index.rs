@@ -574,6 +574,9 @@ fn pick_load(k: &PickStep, _: usize) -> Option<Load> {
 
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::GroupIndex = tree.site(at)?;
+    if site.cfg.tree {
+        return None;
+    }
     let ratio = site.cfg.ratio as usize;
     let total_rows = match site.state {
         Some(_) => site.rows,

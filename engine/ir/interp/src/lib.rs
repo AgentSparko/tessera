@@ -14,6 +14,8 @@ mod fold;
 #[cfg(test)]
 mod fold_test;
 mod group_index;
+#[cfg(test)]
+mod group_index_test;
 mod hca;
 #[cfg(test)]
 mod interp_test;

@@ -638,11 +638,20 @@ fn run_on(
                             sizes.shape(&g.kept[gi_idx].shape)?,
                         );
                         let (seqs, ctx) = (gs[0], gs[1]);
-                        let a = [
-                            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-                        ];
                         store.rank(r).state_pair(ri, rs, gi_idx, gs, |r_s, g_c| {
-                            crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
+                            if gi.tree {
+                                let a = [
+                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+                                    args[7], args[8], args[9],
+                                ];
+                                crate::group_index::group_index_tree(*gi, a, seqs, ctx, r_s, g_c)
+                            } else {
+                                let a = [
+                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+                                    args[7],
+                                ];
+                                crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
+                            }
                         })?
                     }
                 }

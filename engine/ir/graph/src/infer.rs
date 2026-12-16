@@ -900,7 +900,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && gi.group_topk > 0
         && gi.candidate_topk > 0
         && gi.rope.is_multiple_of(2)
-        && gi.raw_state.is_some() == gi.group_cache.is_some();
+        && gi.raw_state.is_some() == gi.group_cache.is_some()
+        && (!gi.tree || gi.raw_state.is_some());
     need(valid, ErrorKind::Shape, || {
         "group index requires positive ratio, topk, even rope, and paired kept caches".into()
     })?;
@@ -958,6 +959,16 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
             )
         })?;
         row_ids(&g.dims, &kv.shape, a[6], a[7])?;
+        if gi.tree {
+            row_id(&g.dims, &kv.shape, "kv_positions", a[8])?;
+            side(
+                "group index kv_positions",
+                a[8],
+                DType::U32,
+                Placement::Replicated,
+            )?;
+            tree_ids(&g.dims, &kv.shape, "group index", [a[6], a[7], a[9]])?;
+        }
     } else {
         let pos = a[6];
         let ok = pos.dtype == DType::U32
