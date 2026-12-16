@@ -313,7 +313,6 @@ fn rocm_rdna4_selection() {
             assert!(fname != "mxfp8" || t.e4m3 > 0.0);
         }
     }
-    let mxfp8 = named("mxfp8").unwrap();
     let dev_mx = dev_of(&rdna4, "mxfp8");
     for (k, n) in [(2048, 128), (4096, 4096)] {
         check_select(&dev_mx, (k, n, 1, Act::Sigmoid, true, "rocm_gemv_mxfp8"));
@@ -349,11 +348,7 @@ fn rocm_rdna4_selection() {
         ((3.0, 16_384.0), (5.0, 16_384.0))
     );
 
-    let mxfp8_pins = Pins::all(mxfp8);
-    let devs = [
-        Device::default().on(rdna4).pinned(mxfp8_pins.clone()),
-        Device::default().on(rdna3_platform()).pinned(mxfp8_pins),
-    ];
+    let devs = [dev_mx, dev_of(&rdna3_platform(), "mxfp8")];
     for (m, n, wants) in [
         (16u64, 4096u64, [(11_520usize, 4.0), (10_240, 4.0)]),
         (16, 8192, [(11_520, 16.0), (10_240, 16.0)]),

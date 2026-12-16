@@ -4,11 +4,8 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::Mutex;
 use tessera_gpukit::Error;
-use tessera_gpukit::backend::Backend;
-use tessera_gpukit::launch::{
-    Handle, INTERPOSERS, Interposed, Interposer, KernelArgs, LaunchSpec, Raw,
-};
-use tessera_registry::scatter;
+use tessera_gpukit::launch::{Handle, INTERPOSERS, Interposer, KernelArgs, LaunchSpec, Raw};
+use tessera_registry::register;
 
 const TRELLIS_PAGED: u32 = 0x8000_0000;
 const RESERVE_DIV: u64 = 8;
@@ -17,10 +14,7 @@ const TILE: u32 = 128;
 /// Threads in one decode block.
 const BLOCK: u32 = 256;
 
-scatter! {
-    #[scatter(INTERPOSERS)]
-    static E4M3: Interposed = Interposed { backend: Backend::Rocm, make: made };
-}
+register!([INTERPOSERS]: ByName<fn() -> Box<dyn Interposer>>, "rocm" => made);
 
 fn made() -> Box<dyn Interposer> {
     Box::new(E4m3Cache::default())

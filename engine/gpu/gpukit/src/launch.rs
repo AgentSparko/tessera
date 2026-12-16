@@ -54,26 +54,14 @@ pub trait Interposer: Send + Sync {
     ) -> Result<bool, Error>;
 }
 
-/// An interposer one crate links in for one backend.
-pub struct Interposed {
-    pub backend: Backend,
-    pub make: fn() -> Box<dyn Interposer>,
-}
-
-tessera_registry::adopt! {
-    /// Every interposer linked into this binary.
-    pub static INTERPOSERS: ByName<Interposed>, key |i| i.backend.name();
+tessera_registry::registry! {
+    /// Interposer makers linked into this binary, by backend name.
+    pub static INTERPOSERS: ByName<fn() -> Box<dyn Interposer>>;
 }
 
 /// The interposer linked for `backend`. Panics when two are linked.
 pub fn interposer(backend: Backend) -> Option<Box<dyn Interposer>> {
-    let mut found = INTERPOSERS.iter().filter(|i| i.backend == backend);
-    let first = found.next()?;
-    assert!(
-        found.next().is_none(),
-        "two interposers linked for {backend:?}"
-    );
-    Some((first.make)())
+    tessera_registry::find(&INTERPOSERS, backend.name()).map(|make| make())
 }
 
 fn div_up(value: usize, group: usize) -> usize {
