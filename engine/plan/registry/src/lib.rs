@@ -9,7 +9,7 @@ mod table_test;
 
 pub use table::{Entry, Target};
 #[doc(hidden)]
-pub use tessera_registry::{register, scatter};
+pub use tessera_registry::register;
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,8 +40,9 @@ pub struct KnobTable {
     pub entries: &'static [Entry<'static>],
 }
 
-tessera_registry::adopt! {
-    pub static KNOB_TABLES: All<KnobTable>, key |t| format!("{} {}", t.file, t.kernel);
+tessera_registry::registry! {
+    /// Every knob table, by file and kernel.
+    pub static KNOB_TABLES: All<KnobTable>;
 }
 
 static GUEST_KNOBS: OnceLock<Mutex<Vec<Knob>>> = OnceLock::new();
@@ -268,15 +269,15 @@ macro_rules! knob_table {
             if let Some(fault) = $crate::idle_knobs(DECLS, $ty::ENTRIES) {
                 panic!("{}", fault);
             }
-            $crate::scatter! {
-                #[scatter($crate::KNOB_TABLES)]
-                static TABLE: $crate::KnobTable = $crate::KnobTable {
-                    kernel: $kernel,
-                    file: file!(),
-                    entries: $ty::ENTRIES,
-                };
-            }
         };
+        $crate::register! {
+            [$crate::KNOB_TABLES]: All<$crate::KnobTable>,
+            concat!(file!(), " ", $kernel) => $crate::KnobTable {
+                kernel: $kernel,
+                file: file!(),
+                entries: $ty::ENTRIES,
+            }
+        }
         $(
             $crate::register! {
                 [$crate::KNOBS]: ByName<$crate::Knob>,

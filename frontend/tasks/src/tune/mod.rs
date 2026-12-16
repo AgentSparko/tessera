@@ -189,9 +189,13 @@ fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
 }
 
 /// Plain knob override entries from `tables` as JSON.
-fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> Vec<Value> {
+fn plain_entries<'a>(
+    tables: impl IntoIterator<Item = &'a KnobTable>,
+    kernel: &str,
+    name: &str,
+) -> Vec<Value> {
     tables
-        .iter()
+        .into_iter()
         .filter(|t| t.kernel == kernel)
         .flat_map(|t| entries_of(t.entries, name))
         .collect()
@@ -219,7 +223,7 @@ fn knob_row(
     let Some((base, d)) = held else {
         row["kind"] = json!("plain");
         row["default"] = json!(default);
-        let entries = plain_entries(&KNOB_TABLES, kernel, name);
+        let entries = plain_entries(KNOB_TABLES.iter().map(|t| &t.value), kernel, name);
         if !entries.is_empty() {
             row["entries"] = json!(entries);
         }
