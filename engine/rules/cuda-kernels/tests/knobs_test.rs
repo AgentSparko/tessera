@@ -207,6 +207,23 @@ fn mlp_norm_gate_knobs() {
     assert_eq!(got, ["ng_w4_f32", "ng_w1_f32", "ng_w4_f32"]);
     let w = |p: &Plan| step_text_for(&p.steps[0], Backend::Rocm).contains("#define NG_WAVES 4\n");
     assert_eq!(ps.each_ref().map(w), [true, false, true]);
+    let g256 = sig_gate(4, 256, 1e-6, 64);
+    let rtxt = |d: &Device| {
+        step_text_for(
+            &lower(&g256, 0, &[(Rows, 4)], d).unwrap().steps[0],
+            Backend::Rocm,
+        )
+    };
+    assert!(rtxt(&rdev).contains("#define NG_SLOTS 2\n"));
+    let r_off = tuned(
+        &rdev,
+        &["norm_gate_rocm:fast_path=0", "norm_gate_rocm:nt_stores=1"],
+    );
+    let off_t = rtxt(&r_off);
+    assert!(
+        off_t.contains("#define NG_FAST_PATH 0\n") && off_t.contains("#define NG_NT_STORES 1\n")
+    );
+    assert!(!off_t.contains("#define NG_SLOTS 2\n"));
 }
 fn port(shape: Vec<DimExpr>, dt: DType) -> Port {
     let (role, ty) = (Role::Logits, TensorType::new(shape, dt));

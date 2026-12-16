@@ -16,6 +16,9 @@ using namespace tessera;
 #endif
 #define ng_ldg(p) (*(p))
 #define ng_ldcs(p) (*(p))
+typedef u32 ng_u32x2 __attribute__((ext_vector_type(2)));
+typedef u32 ng_u32x4 __attribute__((ext_vector_type(4)));
+typedef float ng_f32x4 __attribute__((ext_vector_type(4)));
 #else
 #define NG_BOUNDS(TH, MG) __launch_bounds__(TH, MG)
 #define ng_ldg(p) __ldg(p)
@@ -24,6 +27,9 @@ using namespace tessera;
 
 #ifndef NG_FAST_PATH
 #define NG_FAST_PATH 1
+#endif
+#ifndef NG_NT_STORES
+#define NG_NT_STORES 0
 #endif
 #ifndef NG_SLOTS
 #define NG_SLOTS 0
@@ -61,6 +67,10 @@ TESSERA_FN float ng_absmax4(float4 v) { return ng_maxf(ng_maxf(fabsf(v.x), fabsf
 TESSERA_FN float ng_gate_val(float z, u32 silu) {
 #if defined(TESSERA_CUDA) && NG_FAST_PATH
     float s = __frcp_rn(1.0f + __expf(-z));
+#elif defined(TESSERA_HIP) && NG_FAST_PATH
+    float e;
+    asm("v_exp_f32 %0, %1" : "=v"(e) : "v"(-z * 1.4426950408889634f));
+    float s = __builtin_amdgcn_rcpf(1.0f + e);
 #else
     float s = 1.0f / (1.0f + expf(-z));
 #endif
@@ -77,6 +87,9 @@ TESSERA_FN void ng_st8_raw(void* p, u64 off, u32 v0, u32 v1, u32 v2, u32 v3) {
     auto* q = reinterpret_cast<uint4*>(static_cast<u16*>(p) + off);
 #if defined(TESSERA_CUDA) && NG_FAST_PATH
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(q), "r"(v0), "r"(v1), "r"(v2), "r"(v3));
+#elif defined(TESSERA_HIP) && NG_NT_STORES
+    ng_u32x4 x = {v0, v1, v2, v3};
+    __builtin_nontemporal_store(x, reinterpret_cast<ng_u32x4*>(q));
 #else
     *q = make_uint4(v0, v1, v2, v3);
 #endif
@@ -97,6 +110,9 @@ TESSERA_FN void ng_store4(void* p, u64 off, float4 v, bool bf16) {
         auto* q = reinterpret_cast<uint2*>(static_cast<u16*>(p) + off);
 #if defined(TESSERA_CUDA) && NG_FAST_PATH
         asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(q), "r"(lo), "r"(hi));
+#elif defined(TESSERA_HIP) && NG_NT_STORES
+        ng_u32x2 x = {lo, hi};
+        __builtin_nontemporal_store(x, reinterpret_cast<ng_u32x2*>(q));
 #else
         *q = make_uint2(lo, hi);
 #endif
@@ -104,6 +120,9 @@ TESSERA_FN void ng_store4(void* p, u64 off, float4 v, bool bf16) {
         auto* q = reinterpret_cast<float4*>(static_cast<float*>(p) + off);
 #if defined(TESSERA_CUDA) && NG_FAST_PATH
         asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(q), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#elif defined(TESSERA_HIP) && NG_NT_STORES
+        ng_f32x4 x = {v.x, v.y, v.z, v.w};
+        __builtin_nontemporal_store(x, reinterpret_cast<ng_f32x4*>(q));
 #else
         *q = v;
 #endif
@@ -219,7 +238,7 @@ TESSERA_FN void ng_run_row(
         return;
     }
 
-#if defined(TESSERA_CUDA) && NG_FAST_PATH
+#if NG_FAST_PATH
     bool bf16_v8 = x_bf16 && w_bf16 && z_bf16 && o_bf16 && (width & 7u) == 0u &&
         ((reinterpret_cast<u64>(x) | reinterpret_cast<u64>(w) |
           reinterpret_cast<u64>(z) | reinterpret_cast<u64>(out)) & 15ull) == 0ull;

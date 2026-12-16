@@ -15,6 +15,8 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "norm_gate_rocm" as RocmTune;
     small_row_limit = SMALL_ROW_LIMIT, knob 0..=4096;
+    fast_path = 1, knob 0..=1;
+    nt_stores = 0, knob 0..=1;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -72,7 +74,7 @@ fn kernel_name(rocm: bool, flags: u8) -> &'static str {
     launches = ng_launches,
     shape = Shape::grid((self.rows.div_ceil(self.warps), 1), self.warps * WARP_LANES),
     load = ng_load,
-    load_key = load_key((self.rows, self.width, self.warps, self.silu, self.flags, self.tune, self.rocm, self.rocm_waves)),
+    load_key = load_key((self.rows, self.width, self.warps, self.silu, self.flags, self.tune, self.rocm, self.rocm_waves, self.rocm_fast, self.rocm_nt)),
     row_slice = (rows, 1, 1, 5, 0, 0), stream_io = (if self.width == 128 { 5 } else { 4 }, 0),
 )]
 struct NormGateCuda {
@@ -86,6 +88,8 @@ struct NormGateCuda {
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
+    rocm_fast: bool,
+    rocm_nt: bool,
 }
 
 fn slot_tier(width: usize, step: usize) -> usize {
@@ -110,10 +114,23 @@ fn ng_source(k: &NormGateCuda) -> Source {
             "NG_SLOTS",
             ng_slots(k.width, k.flags),
         ),
-        None => Source::rocm(
-            cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("NG_WAVES", v))),
-            entry,
-        ),
+        None => {
+            let slots = if k.rocm_fast {
+                ng_slots(k.width, k.flags)
+            } else {
+                0
+            };
+            let defs = [
+                k.rocm_waves.map(|v| ("NG_WAVES", v)),
+                (!k.rocm_fast).then_some(("NG_FAST_PATH", 0)),
+                (slots > 0).then_some(("NG_SLOTS", slots)),
+                k.rocm_nt.then_some(("NG_NT_STORES", 1)),
+            ];
+            Source::rocm(
+                cuda_prefixed(rocm_text(), defs.into_iter().flatten()),
+                entry,
+            )
+        }
     }
 }
 
@@ -125,7 +142,10 @@ fn ng_load(k: &NormGateCuda, _: usize) -> Option<Load> {
         flag_bytes(k.flags, 2, elems),
         flag_bytes(k.flags, 3, elems),
     ];
-    let reads = if k.width == 128 {
+    let cached = k.width == 128
+        || (k.rocm_fast || k.tune.is_some_and(|t| t.fast_path() != 0))
+            && ng_slots(k.width, k.flags) > 0;
+    let reads = if cached {
         vec![x, w, z]
     } else {
         vec![x, x, w, z]
@@ -264,6 +284,8 @@ fn match_site(tree: &Tree, at: T, rocm: bool) -> Option<(NormGateCuda, [T; 3])> 
         tune: None,
         rocm,
         rocm_waves: None,
+        rocm_fast: false,
+        rocm_nt: false,
     };
     Some((k, reads))
 }
@@ -277,7 +299,10 @@ fn propose_with(
     let (mut k, reads) = match_site(tree, at, rocm)?;
     let tgt = plan_target(tree, k.rows);
     if rocm {
-        k.rocm_waves = RocmTune::at(&tree.knobs, tgt).waves_per_eu();
+        let rt = RocmTune::at(&tree.knobs, tgt);
+        k.rocm_waves = rt.waves_per_eu();
+        k.rocm_fast = rt.fast_path() != 0;
+        k.rocm_nt = rt.nt_stores() != 0;
     } else {
         k.tune = Some(port.tune(&tree.knobs, &tgt));
     }
