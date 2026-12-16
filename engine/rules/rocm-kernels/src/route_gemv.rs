@@ -109,7 +109,12 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 }
 
 fn rg_smem(k: &RocmRouteGemv) -> usize {
-    let slots = if k.rows == 1 { 1 } else { MAX_ROWS };
+    let slots = match (k.rows, k.width <= 256) {
+        (1, _) => 1,
+        (2, true) => 2,
+        (4, true) => 4,
+        _ => MAX_ROWS,
+    };
     2 * k.tune.warps() * slots * 4 + 4
 }
 
@@ -155,13 +160,17 @@ fn rg_emits_at(k: &RocmRouteGemv, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn rg_source(k: &RocmRouteGemv) -> Source {
-    let entry = match (k.rows == 1, k.width <= 256, k.x_bf16) {
-        (true, true, false) => "rocm_route_gemv_f32",
-        (true, true, true) => "rocm_route_gemv_bf16",
-        (true, false, false) => "rocm_route_wide_f32",
-        (true, false, true) => "rocm_route_wide_bf16",
-        (false, _, false) => "rocm_route_many_f32",
-        (false, _, true) => "rocm_route_many_bf16",
+    let entry = match (k.rows, k.width <= 256, k.x_bf16) {
+        (1, true, false) => "rocm_route_gemv_f32",
+        (1, true, true) => "rocm_route_gemv_bf16",
+        (1, false, false) => "rocm_route_wide_f32",
+        (1, false, true) => "rocm_route_wide_bf16",
+        (2, true, false) => "rocm_route_m2_f32",
+        (2, true, true) => "rocm_route_m2_bf16",
+        (4, true, false) => "rocm_route_m4_f32",
+        (4, true, true) => "rocm_route_m4_bf16",
+        (_, _, false) => "rocm_route_many_f32",
+        (_, _, true) => "rocm_route_many_bf16",
     };
     PORT.source(k.tune, entry)
 }
@@ -169,13 +178,8 @@ fn rg_source(k: &RocmRouteGemv) -> Source {
 fn rg_shape(k: &RocmRouteGemv) -> Shape {
     let swi_base = k.width + usize::from(k.has_scale);
     let swi_g = k.swi_n.min(k.max_groups);
-    let across = if k.rows > 1 {
-        swi_base.div_ceil(2).max(swi_g)
-    } else {
-        swi_base + swi_g
-    };
     Shape::Grid {
-        across,
+        across: swi_base + swi_g,
         down: 1,
         threads: k.tune.warps() * 32,
     }

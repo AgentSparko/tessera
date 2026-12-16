@@ -36,12 +36,6 @@ TESSERA_FN float rg_dot4(float acc, u32 p0, u32 p1, float4 x) {
     return fmaf(__uint_as_float(p1 & 0xFFFF0000u), x.w, acc);
 }
 
-TESSERA_FN float rg_dot8(float acc, const void* xp, const u16* wr, u32 i, bool x_bf16) {
-    uint4 h = *reinterpret_cast<const uint4*>(wr + i);
-    acc = rg_dot4(acc, h.x, h.y, rg_load_x4(xp, i, x_bf16));
-    return rg_dot4(acc, h.z, h.w, rg_load_x4(xp, i + 4u, x_bf16));
-}
-
 TESSERA_FN void rg_store_f(void* dst, u64 idx, float v, bool bf16) {
     if (bf16) static_cast<u16*>(dst)[idx] = prim::to_bf16(v);
     else static_cast<float*>(dst)[idx] = v;
@@ -207,70 +201,154 @@ TESSERA_FN void rg_route_dispatch(
     }
 }
 
-template <bool X_BF16, u32 SLOTS>
-TESSERA_FN void rg_body_1(
+TESSERA_FN const void* rg_x_row(const void* xp, u32 r, u32 k_dim, bool x_bf16) {
+    if (x_bf16) return static_cast<const u16*>(xp) + u64(r) * u64(k_dim);
+    return static_cast<const float*>(xp) + u64(r) * u64(k_dim);
+}
+
+TESSERA_FN float rg_dot8_one(float acc, uint4 h, const void* xr, u32 idx, bool x_bf16) {
+    acc = rg_dot4(acc, h.x, h.y, rg_load_x4(xr, idx, x_bf16));
+    return rg_dot4(acc, h.z, h.w, rg_load_x4(xr, idx + 4u, x_bf16));
+}
+
+TESSERA_FN void rg_dot8_pair(
+    float& ag, float& au, uint4 hg, uint4 hu, const void* xr, u32 idx, bool x_bf16) {
+    float4 x0 = rg_load_x4(xr, idx, x_bf16);
+    float4 x1 = rg_load_x4(xr, idx + 4u, x_bf16);
+    ag = rg_dot4(ag, hg.x, hg.y, x0);
+    ag = rg_dot4(ag, hg.z, hg.w, x1);
+    au = rg_dot4(au, hu.x, hu.y, x0);
+    au = rg_dot4(au, hu.z, hu.w, x1);
+}
+
+template <bool X_BF16, u32 MAX_M, bool EXACT_M>
+TESSERA_FN void rg_dot1(
+    const void* __restrict__ xp, const u16* __restrict__ wr, u32 rows, u32 k_dim, u32 tid,
+    float (&acc)[MAX_M]) {
+    float a0[MAX_M] = {};
+    float a1 = 0.0f;
+    u32 i = tid << 3u;
+    for (; i + RG_STEP < k_dim; i += RG_STEP << 1u) {
+        uint4 h0 = *reinterpret_cast<const uint4*>(wr + i);
+        uint4 h1 = *reinterpret_cast<const uint4*>(wr + i + RG_STEP);
+        if constexpr (MAX_M == 1u) {
+            a0[0] = rg_dot8_one(a0[0], h0, xp, i, X_BF16);
+            a1 = rg_dot8_one(a1, h1, xp, i + RG_STEP, X_BF16);
+        } else {
+#pragma unroll
+            for (u32 r = 0u; r < MAX_M; r++) {
+                if (!EXACT_M && r >= rows) break;
+                const void* xr = rg_x_row(xp, r, k_dim, X_BF16);
+                a0[r] = rg_dot8_one(a0[r], h0, xr, i, X_BF16);
+                a0[r] = rg_dot8_one(a0[r], h1, xr, i + RG_STEP, X_BF16);
+            }
+        }
+    }
+    if (i < k_dim) {
+        uint4 h0 = *reinterpret_cast<const uint4*>(wr + i);
+#pragma unroll
+        for (u32 r = 0u; r < MAX_M; r++) {
+            if (!EXACT_M && r >= rows) break;
+            a0[r] = rg_dot8_one(a0[r], h0, rg_x_row(xp, r, k_dim, X_BF16), i, X_BF16);
+        }
+    }
+    if constexpr (MAX_M == 1u) {
+        acc[0] = a0[0] + a1;
+    } else {
+#pragma unroll
+        for (u32 r = 0u; r < MAX_M; r++) acc[r] = a0[r];
+    }
+}
+
+template <bool X_BF16, u32 MAX_M, bool EXACT_M>
+TESSERA_FN void rg_dot2(
+    const void* __restrict__ xp, const u16* __restrict__ wrg, const u16* __restrict__ wru,
+    u32 rows, u32 k_dim, u32 tid, float (&ag)[MAX_M], float (&au)[MAX_M]) {
+    float g0[MAX_M] = {}, u0[MAX_M] = {};
+    float g1 = 0.0f, u1 = 0.0f;
+    u32 i = tid << 3u;
+    for (; i + RG_STEP < k_dim; i += RG_STEP << 1u) {
+        uint4 hg0 = *reinterpret_cast<const uint4*>(wrg + i);
+        uint4 hu0 = *reinterpret_cast<const uint4*>(wru + i);
+        uint4 hg1 = *reinterpret_cast<const uint4*>(wrg + i + RG_STEP);
+        uint4 hu1 = *reinterpret_cast<const uint4*>(wru + i + RG_STEP);
+        if constexpr (MAX_M == 1u) {
+            rg_dot8_pair(g0[0], u0[0], hg0, hu0, xp, i, X_BF16);
+            rg_dot8_pair(g1, u1, hg1, hu1, xp, i + RG_STEP, X_BF16);
+        } else {
+#pragma unroll
+            for (u32 r = 0u; r < MAX_M; r++) {
+                if (!EXACT_M && r >= rows) break;
+                const void* xr = rg_x_row(xp, r, k_dim, X_BF16);
+                rg_dot8_pair(g0[r], u0[r], hg0, hu0, xr, i, X_BF16);
+                rg_dot8_pair(g0[r], u0[r], hg1, hu1, xr, i + RG_STEP, X_BF16);
+            }
+        }
+    }
+    if (i < k_dim) {
+        uint4 hg = *reinterpret_cast<const uint4*>(wrg + i);
+        uint4 hu = *reinterpret_cast<const uint4*>(wru + i);
+#pragma unroll
+        for (u32 r = 0u; r < MAX_M; r++) {
+            if (!EXACT_M && r >= rows) break;
+            rg_dot8_pair(g0[r], u0[r], hg, hu, rg_x_row(xp, r, k_dim, X_BF16), i, X_BF16);
+        }
+    }
+    if constexpr (MAX_M == 1u) {
+        ag[0] = g0[0] + g1;
+        au[0] = u0[0] + u1;
+    } else {
+#pragma unroll
+        for (u32 r = 0u; r < MAX_M; r++) {
+            ag[r] = g0[r];
+            au[r] = u0[r];
+        }
+    }
+}
+
+template <bool X_BF16, u32 MAX_M, bool EXACT_M, u32 SLOTS>
+TESSERA_FN void rg_body(
     const void* __restrict__ xp, const u16* __restrict__ w_router, const u8* __restrict__ bias,
     const u16* __restrict__ w_scale, const u16* __restrict__ w_gate, const u16* __restrict__ w_up,
     void* __restrict__ out_gates, u32* __restrict__ out_ids, void* __restrict__ out_scale,
     void* __restrict__ out_swi, float* __restrict__ scratch, u32* __restrict__ cnt,
-    float route_scale, u32 width, u32 swi_n, u32 k_dim, u32 top_k, u32 flags) {
-    __shared__ float part[2u * RG_WARPS];
+    float route_scale, u32 rows, u32 width, u32 swi_n, u32 k_dim, u32 top_k, u32 flags) {
+    __shared__ float part[2u * RG_WARPS * MAX_M];
     __shared__ u32 sm_last;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 row = blockIdx.x;
     u32 swi_base = width + ((flags & 512u) != 0u ? 1u : 0u);
     bool swi_bf16 = (flags & 4096u) != 0u;
+    u32 n_rows = EXACT_M ? MAX_M : rows;
 
     if (row >= swi_base) {
         u32 swi_grid = gridDim.x - swi_base;
         for (u32 col = row - swi_base; col < swi_n; col += swi_grid) {
             const u16* wrg = w_gate + u64(col) * u64(k_dim);
             const u16* wru = w_up + u64(col) * u64(k_dim);
-            float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-            u32 i = tid << 3u;
-            for (; i + RG_STEP < k_dim; i += RG_STEP << 1u) {
-                uint4 hg0 = *reinterpret_cast<const uint4*>(wrg + i);
-                uint4 hu0 = *reinterpret_cast<const uint4*>(wru + i);
-                uint4 hg1 = *reinterpret_cast<const uint4*>(wrg + i + RG_STEP);
-                uint4 hu1 = *reinterpret_cast<const uint4*>(wru + i + RG_STEP);
-                float4 x0 = rg_load_x4(xp, i, X_BF16);
-                float4 x1 = rg_load_x4(xp, i + 4u, X_BF16);
-                float4 x2 = rg_load_x4(xp, i + RG_STEP, X_BF16);
-                float4 x3 = rg_load_x4(xp, i + RG_STEP + 4u, X_BF16);
-                ag0 = rg_dot4(ag0, hg0.x, hg0.y, x0);
-                ag0 = rg_dot4(ag0, hg0.z, hg0.w, x1);
-                au0 = rg_dot4(au0, hu0.x, hu0.y, x0);
-                au0 = rg_dot4(au0, hu0.z, hu0.w, x1);
-                ag1 = rg_dot4(ag1, hg1.x, hg1.y, x2);
-                ag1 = rg_dot4(ag1, hg1.z, hg1.w, x3);
-                au1 = rg_dot4(au1, hu1.x, hu1.y, x2);
-                au1 = rg_dot4(au1, hu1.z, hu1.w, x3);
-            }
-            if (i < k_dim) {
-                uint4 hg = *reinterpret_cast<const uint4*>(wrg + i);
-                uint4 hu = *reinterpret_cast<const uint4*>(wru + i);
-                float4 x0 = rg_load_x4(xp, i, X_BF16);
-                float4 x1 = rg_load_x4(xp, i + 4u, X_BF16);
-                ag0 = rg_dot4(ag0, hg.x, hg.y, x0);
-                ag0 = rg_dot4(ag0, hg.z, hg.w, x1);
-                au0 = rg_dot4(au0, hu.x, hu.y, x0);
-                au0 = rg_dot4(au0, hu.z, hu.w, x1);
-            }
-            float wg = prim::wave_sum_f32(ag0 + ag1);
-            float wu = prim::wave_sum_f32(au0 + au1);
-            if (lane == 0u) {
-                part[warp] = wg;
-                part[RG_WARPS + warp] = wu;
+            float ag[MAX_M], au[MAX_M];
+            rg_dot2<X_BF16, MAX_M, EXACT_M>(xp, wrg, wru, rows, k_dim, tid, ag, au);
+#pragma unroll
+            for (u32 r = 0u; r < MAX_M; r++) {
+                if (!EXACT_M && r >= rows) break;
+                float wg = prim::wave_sum_f32(ag[r]);
+                float wu = prim::wave_sum_f32(au[r]);
+                if (lane == 0u) {
+                    part[warp * MAX_M + r] = wg;
+                    part[(RG_WARPS + warp) * MAX_M + r] = wu;
+                }
             }
             prim::block_sync();
-            if (tid == 0u) {
+            if (tid < n_rows) {
                 float vg = 0.0f, vu = 0.0f;
 #pragma unroll
                 for (u32 wi = 0u; wi < RG_WARPS; wi++) {
-                    vg += part[wi];
-                    vu += part[RG_WARPS + wi];
+                    vg += part[wi * MAX_M + tid];
+                    vu += part[(RG_WARPS + wi) * MAX_M + tid];
                 }
-                rg_store_f(out_swi, col, (vg / (1.0f + expf(-vg))) * vu, swi_bf16);
+                rg_store_f(
+                    out_swi, u64(tid) * u64(swi_n) + col, (vg / (1.0f + expf(-vg))) * vu,
+                    swi_bf16);
             }
             if (col + swi_grid < swi_n) prim::block_sync();
         }
@@ -281,30 +359,31 @@ TESSERA_FN void rg_body_1(
     const u16* wr = is_scale ? w_scale : (w_router + u64(row) * u64(k_dim));
     bool scale_bf16 = (flags & 1024u) != 0u;
     bool scale_sig = (flags & 2048u) != 0u;
-    float s0 = 0.0f, s1 = 0.0f;
-    u32 i = tid << 3u;
-    for (; i + RG_STEP < k_dim; i += RG_STEP << 1u) {
-        uint4 h0 = *reinterpret_cast<const uint4*>(wr + i);
-        uint4 h1 = *reinterpret_cast<const uint4*>(wr + i + RG_STEP);
-        s0 = rg_dot4(s0, h0.x, h0.y, rg_load_x4(xp, i, X_BF16));
-        s0 = rg_dot4(s0, h0.z, h0.w, rg_load_x4(xp, i + 4u, X_BF16));
-        s1 = rg_dot4(s1, h1.x, h1.y, rg_load_x4(xp, i + RG_STEP, X_BF16));
-        s1 = rg_dot4(s1, h1.z, h1.w, rg_load_x4(xp, i + RG_STEP + 4u, X_BF16));
+    float acc[MAX_M];
+    rg_dot1<X_BF16, MAX_M, EXACT_M>(xp, wr, rows, k_dim, tid, acc);
+#pragma unroll
+    for (u32 r = 0u; r < MAX_M; r++) {
+        if (!EXACT_M && r >= rows) break;
+        float ws = prim::wave_sum_f32(acc[r]);
+        if (lane == 0u) part[warp * MAX_M + r] = ws;
     }
-    if (i < k_dim) s0 = rg_dot8(s0, xp, wr, i, X_BF16);
-    float ws = prim::wave_sum_f32(s0 + s1);
-    if (lane == 0u) part[warp] = ws;
     prim::block_sync();
-    if (tid == 0u) {
+    if (tid < n_rows) {
         float v = 0.0f;
 #pragma unroll
-        for (u32 wi = 0u; wi < RG_WARPS; wi++) v += part[wi];
+        for (u32 wi = 0u; wi < RG_WARPS; wi++) v += part[wi * MAX_M + tid];
         if (is_scale) {
             float sv = scale_sig ? (1.0f / (1.0f + expf(-v))) : v;
-            rg_store_f(out_scale, 0u, sv, scale_bf16);
+            rg_store_f(out_scale, tid, sv, scale_bf16);
+        } else {
+            scratch[u64(tid) * u64(width) + row] = v;
+        }
+    }
+    if constexpr (MAX_M > 1u) prim::block_sync();
+    if (tid == 0u) {
+        if (is_scale) {
             sm_last = 0u;
         } else {
-            scratch[row] = v;
             __atomic_thread_fence(__ATOMIC_RELEASE);
             u32 last = (prim::fetch_add_gpu(cnt, 1u) + 1u == width) ? 1u : 0u;
             if (last != 0u) prim::store_relaxed_gpu(cnt, 0u);
@@ -314,163 +393,14 @@ TESSERA_FN void rg_body_1(
     prim::block_sync();
     if (sm_last == 0u) return;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (warp == 0u) {
-        rg_route_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, 0u, width, top_k, flags,
-                            lane);
-    }
-}
-
-template <bool X_BF16, bool FULL_R>
-TESSERA_FN void rg_accum_pair(
-    const void* __restrict__ xp, const u16* __restrict__ wr0, const u16* __restrict__ wr1,
-    bool has1, u32 rows, u32 k_dim, u32 tid, float (&acc0)[RG_MAX_ROWS],
-    float (&acc1)[RG_MAX_ROWS]) {
-#pragma unroll
-    for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-        acc0[r] = 0.0f;
-        acc1[r] = 0.0f;
-    }
-    for (u32 i = tid << 3u; i < k_dim; i += RG_STEP) {
-        uint4 h0 = *reinterpret_cast<const uint4*>(wr0 + i);
-        uint4 h1 = has1 ? *reinterpret_cast<const uint4*>(wr1 + i) : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-        for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-            if (!FULL_R && r >= rows) break;
-            const void* xr = X_BF16
-                ? static_cast<const void*>(static_cast<const u16*>(xp) + u64(r) * u64(k_dim))
-                : static_cast<const void*>(static_cast<const float*>(xp) + u64(r) * u64(k_dim));
-            float4 x0 = rg_load_x4(xr, i, X_BF16);
-            float4 x1 = rg_load_x4(xr, i + 4u, X_BF16);
-            acc0[r] = rg_dot4(acc0[r], h0.x, h0.y, x0);
-            acc0[r] = rg_dot4(acc0[r], h0.z, h0.w, x1);
-            acc1[r] = rg_dot4(acc1[r], h1.x, h1.y, x0);
-            acc1[r] = rg_dot4(acc1[r], h1.z, h1.w, x1);
-        }
-    }
-}
-
-template <bool X_BF16>
-TESSERA_FN void rg_body_m(
-    const void* __restrict__ xp, const u16* __restrict__ w_router, const u8* __restrict__ bias,
-    const u16* __restrict__ w_scale, const u16* __restrict__ w_gate, const u16* __restrict__ w_up,
-    void* __restrict__ out_gates, u32* __restrict__ out_ids, void* __restrict__ out_scale,
-    void* __restrict__ out_swi, float* __restrict__ scratch, u32* __restrict__ cnt,
-    float route_scale, u32 rows, u32 width, u32 swi_n, u32 k_dim, u32 top_k, u32 flags) {
-    __shared__ float part[2u * RG_WARPS * RG_MAX_ROWS];
-    __shared__ u32 sm_last;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 bid = blockIdx.x, gdim = gridDim.x;
-    u32 swi_base = width + ((flags & 512u) != 0u ? 1u : 0u);
-    u32 router_g = (swi_base + 1u) >> 1u;
-    bool scale_bf16 = (flags & 1024u) != 0u;
-    bool scale_sig = (flags & 2048u) != 0u;
-    bool swi_bf16 = (flags & 4096u) != 0u;
-
-    u32 done_r = 0u;
-    for (u32 pair = bid; pair < router_g; pair += gdim) {
-        u32 r0 = pair << 1u;
-        u32 r1 = r0 + 1u;
-        bool has1 = (r1 < swi_base);
-        bool is_scale0 = (r0 == width);
-        bool is_scale1 = has1 && (r1 == width);
-        const u16* wr0 = is_scale0 ? w_scale : (w_router + u64(r0) * u64(k_dim));
-        const u16* wr1 = is_scale1 ? w_scale : (has1 ? (w_router + u64(r1) * u64(k_dim)) : wr0);
-        float acc0[RG_MAX_ROWS], acc1[RG_MAX_ROWS];
-        if (rows == RG_MAX_ROWS) {
-            rg_accum_pair<X_BF16, true>(xp, wr0, wr1, has1, RG_MAX_ROWS, k_dim, tid, acc0, acc1);
+    for (u32 r = warp; r < n_rows; r += RG_WARPS) {
+        if constexpr (SLOTS > 0u) {
+            rg_route_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, r, width, top_k,
+                                flags, lane);
         } else {
-            rg_accum_pair<X_BF16, false>(xp, wr0, wr1, has1, rows, k_dim, tid, acc0, acc1);
-        }
-#pragma unroll
-        for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-            if (r >= rows) break;
-            float w0 = prim::wave_sum_f32(acc0[r]);
-            if (lane == 0u) part[warp * RG_MAX_ROWS + r] = w0;
-            if (has1) {
-                float w1 = prim::wave_sum_f32(acc1[r]);
-                if (lane == 0u) part[(RG_WARPS + warp) * RG_MAX_ROWS + r] = w1;
-            }
-        }
-        prim::block_sync();
-        if (tid < rows) {
-            float v0 = 0.0f;
-#pragma unroll
-            for (u32 wi = 0u; wi < RG_WARPS; wi++) v0 += part[wi * RG_MAX_ROWS + tid];
-            if (is_scale0) {
-                float sv = scale_sig ? (1.0f / (1.0f + expf(-v0))) : v0;
-                rg_store_f(out_scale, tid, sv, scale_bf16);
-            } else {
-                scratch[u64(tid) * u64(width) + r0] = v0;
-            }
-            if (has1) {
-                float v1 = 0.0f;
-#pragma unroll
-                for (u32 wi = 0u; wi < RG_WARPS; wi++) {
-                    v1 += part[(RG_WARPS + wi) * RG_MAX_ROWS + tid];
-                }
-                if (is_scale1) {
-                    float sv = scale_sig ? (1.0f / (1.0f + expf(-v1))) : v1;
-                    rg_store_f(out_scale, tid, sv, scale_bf16);
-                } else {
-                    scratch[u64(tid) * u64(width) + r1] = v1;
-                }
-            }
-        }
-        if (tid == 0u) {
-            if (!is_scale0) done_r++;
-            if (has1 && !is_scale1) done_r++;
-        }
-        prim::block_sync();
-    }
-    if (tid == 0u) {
-        u32 last = 0u;
-        if (done_r > 0u) {
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            last = (prim::fetch_add_gpu(cnt, done_r) + done_r == width) ? 1u : 0u;
-            if (last != 0u) prim::store_relaxed_gpu(cnt, 0u);
-        }
-        sm_last = last;
-    }
-    prim::block_sync();
-    if (sm_last != 0u) {
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        for (u32 r = warp; r < rows; r += RG_WARPS) {
             rg_route_dispatch(scratch, bias, out_gates, out_ids, route_scale, r, width, top_k,
                               flags, lane);
         }
-        if (swi_n > 0u) prim::block_sync();
-    }
-    for (u32 col = bid; col < swi_n; col += gdim) {
-        const u16* wrg = w_gate + u64(col) * u64(k_dim);
-        const u16* wru = w_up + u64(col) * u64(k_dim);
-        float ag[RG_MAX_ROWS], au[RG_MAX_ROWS];
-        if (rows == RG_MAX_ROWS) {
-            rg_accum_pair<X_BF16, true>(xp, wrg, wru, true, RG_MAX_ROWS, k_dim, tid, ag, au);
-        } else {
-            rg_accum_pair<X_BF16, false>(xp, wrg, wru, true, rows, k_dim, tid, ag, au);
-        }
-#pragma unroll
-        for (u32 r = 0u; r < RG_MAX_ROWS; r++) {
-            if (r >= rows) break;
-            float wg = prim::wave_sum_f32(ag[r]);
-            float wu = prim::wave_sum_f32(au[r]);
-            if (lane == 0u) {
-                part[warp * RG_MAX_ROWS + r] = wg;
-                part[(RG_WARPS + warp) * RG_MAX_ROWS + r] = wu;
-            }
-        }
-        prim::block_sync();
-        if (tid < rows) {
-            float vg = 0.0f, vu = 0.0f;
-#pragma unroll
-            for (u32 wi = 0u; wi < RG_WARPS; wi++) {
-                vg += part[wi * RG_MAX_ROWS + tid];
-                vu += part[(RG_WARPS + wi) * RG_MAX_ROWS + tid];
-            }
-            rg_store_f(
-                out_swi, u64(tid) * u64(swi_n) + col, (vg / (1.0f + expf(-vg))) * vu, swi_bf16);
-        }
-        if (col + gdim < swi_n) prim::block_sync();
     }
 }
 
@@ -484,35 +414,26 @@ TESSERA_FN void rg_body_m(
         void* __restrict__ out_gates, u32* __restrict__ out_ids, void* __restrict__ out_scale,    \
         void* __restrict__ out_swi, float* __restrict__ scratch, u32* __restrict__ cnt,           \
         float route_scale, u32 rows, u32 width, u32 swi_n, u32 k_dim, u32 top_k, u32 flags) {     \
-        (void)rows;                                                                               \
         CALL;                                                                                     \
     }
 
-RG_ENTRY(rocm_route_gemv_f32,
-         (rg_body_1<false, 8u>(xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids,
-                               out_scale, out_swi, scratch, cnt, route_scale, width, swi_n, k_dim,
-                               top_k, flags)))
-RG_ENTRY(rocm_route_gemv_bf16,
-         (rg_body_1<true, 8u>(xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids,
-                              out_scale, out_swi, scratch, cnt, route_scale, width, swi_n, k_dim,
-                              top_k, flags)))
-RG_ENTRY(rocm_route_wide_f32,
-         (rg_body_1<false, 16u>(xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids,
-                                out_scale, out_swi, scratch, cnt, route_scale, width, swi_n, k_dim,
-                                top_k, flags)))
-RG_ENTRY(rocm_route_wide_bf16,
-         (rg_body_1<true, 16u>(xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids,
-                               out_scale, out_swi, scratch, cnt, route_scale, width, swi_n, k_dim,
-                               top_k, flags)))
-RG_ENTRY(rocm_route_many_f32,
-         (rg_body_m<false>(xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids,
-                           out_scale, out_swi, scratch, cnt, route_scale, rows, width, swi_n, k_dim,
-                           top_k, flags)))
-RG_ENTRY(rocm_route_many_bf16,
-         (rg_body_m<true>(xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids, out_scale,
-                          out_swi, scratch, cnt, route_scale, rows, width, swi_n, k_dim, top_k,
-                          flags)))
+#define RG_PAIR(BASE, MAX_M, EXACT_M, SLOTS)                                                      \
+    RG_ENTRY(BASE##_f32,                                                                          \
+             (rg_body<false, MAX_M, EXACT_M, SLOTS>(                                              \
+                 xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids, out_scale,        \
+                 out_swi, scratch, cnt, route_scale, rows, width, swi_n, k_dim, top_k, flags)))   \
+    RG_ENTRY(BASE##_bf16,                                                                         \
+             (rg_body<true, MAX_M, EXACT_M, SLOTS>(                                               \
+                 xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids, out_scale,        \
+                 out_swi, scratch, cnt, route_scale, rows, width, swi_n, k_dim, top_k, flags)))
 
+RG_PAIR(rocm_route_gemv, 1u, true, 8u)
+RG_PAIR(rocm_route_wide, 1u, true, 16u)
+RG_PAIR(rocm_route_m2, 2u, true, 8u)
+RG_PAIR(rocm_route_m4, 4u, true, 8u)
+RG_PAIR(rocm_route_many, RG_MAX_ROWS, false, 0u)
+
+#undef RG_PAIR
 #undef RG_ENTRY
 
 #undef RG_BOUNDS
