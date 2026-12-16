@@ -624,7 +624,7 @@ fn pf_fuse_and_swizzle() {
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);
     assert!(!entries(&p_auto, |_| true).contains(&"pf_prep2_f16"));
     let p120 = sm120("NVIDIA RTX PRO 6000", 188, 1792e9);
-    let f0 = "fuse_f16_max_rpe=0";
+    let f0 = &format!("fuse_f16_max_rpe={}", u32::MAX);
     for (tag, rows, k, want, bm32) in [
         ("sm120_f16_fuse_lo", 48, "", "pf_fc1f2_k2", true),
         ("sm120_f16_fuse_hi", 64, "", "pf_prep2_f16 pf_fc1_k2", false),
@@ -705,14 +705,15 @@ fn pf_fuse_and_swizzle() {
         assert_entries(tag, &p, &[ent]);
         assert!(has_def(&p, ent, def));
     }
-    // q7x never lowers the spilling two-way fc1, even when forced.
+    // q7x never lowers the spilling two-way fc1. Forcing it declines.
     for p in [&gb10, &p86] {
-        for ks in [&["bm=32"][..], &f2[..]] {
-            let got = entries(&pk(p, &g, "trellis_k1_q7x", 64, ks), |_| true);
-            let fc1 = got.iter().find(|e| e.starts_with("pf_fc1"));
-            let ok = fc1.is_some_and(|e| e.contains("q7x") && !e.starts_with("pf_fc1f2_"));
-            assert!(ok, "{got:?}");
-        }
+        let got = entries(&pk(p, &g, "trellis_k1_q7x", 64, &["bm=32"]), |_| true);
+        let fc1 = got.iter().find(|e| e.starts_with("pf_fc1"));
+        let ok = fc1.is_some_and(|e| e.contains("q7x") && !e.starts_with("pf_fc1f2_"));
+        assert!(
+            ok && !has_rule(&pk(p, &g, "trellis_k1_q7x", 64, &f2), MOE_PF),
+            "{got:?}"
+        );
     }
 }
 /// A user `pre_min_rows` or `pre_min_rows_per_expert` always wins.

@@ -1,4 +1,6 @@
-use super::moe_decode::{DecodeMoeTune, dec_pick, eff_split_k, pick_split_k, push_dec_prune};
+use super::moe_decode::{
+    DecodeMoeTune, dec_pick, decode_slots, eff_split_k, pick_split_k, push_dec_prune,
+};
 use super::moe_prefill::{PrefillMoeTune, pf_pick, push_pf_prune};
 use super::{Pick, plan_target};
 use tessera_graph::{Dim, DimName::Rows, Graph};
@@ -7,10 +9,10 @@ use tessera_lower::{Pins, Tree};
 use tessera_testkit::graphs::linear;
 
 /// A tree for `chip` with knobs from `specs`.
-fn chip_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
+fn chip_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[impl AsRef<str>]) -> Tree<'a> {
     let mut tree = Tree::new(g, 0, &[(Rows, rows)], &Pins::default(), &Dense).unwrap();
     for spec in specs {
-        tree.knobs.parse(spec).unwrap();
+        tree.knobs.parse(spec.as_ref()).unwrap();
     }
     tree.chip = chip.into();
     tree
@@ -24,11 +26,11 @@ fn scoped_moe_knobs() {
         ("sm_121", 2, 1, 8, 6, (32, 2, 2)),
         ("sm_90", 0, 0, 0, 0, (8, 0, 4)),
     ] {
-        let t = chip_tree(&g, 512, chip, &[]);
+        let t = chip_tree(&g, 512, chip, &[] as &[&str]);
         let tgt = plan_target(&t, 512);
         let pf = PrefillMoeTune::at(&t.knobs, tgt);
         let dm = DecodeMoeTune::at(&t.knobs, tgt);
-        assert_eq!(pf.fuse_f16_max_rpe(), if chip == "sm_120" { 24 } else { 0 });
+        assert_eq!(pf.fuse_f16_max_rpe(), (chip == "sm_120").then_some(24));
         let pfv = [pf.min_rows_per_expert(), pf.down_swizzle()];
         let dmv = [dm.fc1_split_k(), dm.fc1_split_k_wide()];
         assert_eq!((pfv, dmv), ([rpe, sw], [fsk, fsk_wide]), "{chip}");
@@ -41,17 +43,30 @@ fn scoped_moe_knobs() {
     }
     for (ovr, want) in [
         (&[] as &[&str], [8, 7, 6]),
-        (&["picked_trellis_decode:fc1_split_k=4"], [4, 4, 4]),
+        (&["fc1_split_k=4"], [4, 4, 4]),
+        (
+            &["fc1_split_k=0", "sk4_max_ctas=0", "sk5_max_ctas=0"],
+            [2, 2, 2],
+        ),
     ] {
-        let t = chip_tree(&g, 4, "sm_121", ovr);
+        let ovr: Vec<_> = ovr
+            .iter()
+            .map(|k| format!("picked_trellis_decode:{k}"))
+            .collect();
+        let t = chip_tree(&g, 4, "sm_121", &ovr);
         let tgt = plan_target(&t, 4);
         let dm = DecodeMoeTune::at(&t.knobs, tgt);
         let got = [(6144, 512, 64), (3584, 512, 16), (3584, 512, 128)].map(|(h, f, s)| {
             let sk = eff_split_k(&t, tgt, &dm, (f / 128) * 2 * s);
-            pick_split_k(h, f, s, sk)
+            pick_split_k(&dm, [h, f, s], sk)
         });
         assert_eq!(got, want);
     }
+    let grouped = |ovr: &[&str]| {
+        let t = chip_tree(&g, 4, "sm_121", ovr);
+        decode_slots(&DecodeMoeTune::at(&t.knobs, plan_target(&t, 4)), 4, 32, 8).0
+    };
+    assert!(grouped(&[]) && !grouped(&["picked_trellis_decode:grouped=0"]));
 }
 
 const PF_SLOTS: [&str; 5] = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];

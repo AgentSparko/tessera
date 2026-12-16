@@ -5,7 +5,7 @@ use super::{
     CodedChain, MixSite, Pick, any_knob_set, down_two_phase, dtr_needs, elem, is_k2_form,
     match_mix, max_tiles, meta_len, prefill_min_rows, walk_chain, wide_k2_def,
 };
-use crate::{cuda_rule, f32_only};
+use crate::{U32_MOST, cuda_rule, f32_only};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{batched_sk_cap, global_experts, is_batched};
@@ -47,11 +47,20 @@ tessera_device::device_module!(
 );
 tessera_kernel_registry::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
-    max_rows = 8, knob 1..=32;
-    max_rows_per_expert = 0, knob 0..=32;
-    relu2_max_rows = 8, knob 0..=32;
-    group_min_rows = 4, knob 2..=33;
-    dual_ob_min_rows = 33, knob 1..=33;
+    max_rows = 8, knob 1..=U32_MOST;
+    max_rows_per_expert = 0, knob 0..=U32_MOST;
+    relu2_max_rows = 8, knob 0..=U32_MOST;
+    rpe_cap_rows = 8, knob 0..=U32_MOST;
+    grouped = 1, knob 0..=1;
+    group_min_rows = 4, knob 2..=U32_MOST;
+    dual_ob_min_rows, knob 1..=U32_MOST, unset;
+    wide_split_ctas = 800, knob 0..=U32_MOST;
+    sk5_max_ctas = 160, knob 0..=U32_MOST;
+    sk5_min_blocks = 16, knob 0..=U32_MOST;
+    sk4_max_ctas = 800, knob 0..=U32_MOST;
+    sk2_max_ctas = 1600, knob 0..=U32_MOST;
+    plain_sk8_max_ctas = 640, knob 0..=U32_MOST;
+    plain_sk4_max_ctas = 1280, knob 0..=U32_MOST;
     fc1_split_k = 0, knob 0..=8;
     fc1_split_k_wide = 0, knob 0..=8;
     atomic_mix = 0, knob 0..=1;
@@ -138,7 +147,7 @@ pub(crate) fn eff_split_k(
     tune: &DecodeMoeTune<'_>,
     base_ctas: usize,
 ) -> usize {
-    if base_ctas > 800
+    if base_ctas > tune.wide_split_ctas()
         && tune.fc1_split_k_wide() > 0
         && tree
             .knobs
@@ -149,20 +158,22 @@ pub(crate) fn eff_split_k(
     }
     tune.fc1_split_k()
 }
-pub(crate) fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
+pub(crate) fn pick_split_k(
+    tune: &DecodeMoeTune<'_>,
+    [hidden, ffn, max_slots]: [usize; 3],
+    knob_sk: usize,
+) -> usize {
     let blk_per = hidden / BLOCK;
     if blk_per <= 1 {
         return 1;
     }
-    let target = if knob_sk > 0 {
-        knob_sk
-    } else {
-        match (ffn / BLOCK) * 2 * max_slots {
-            ..=160 if blk_per >= 16 => 5,
-            ..=800 => 4,
-            801..=1600 => 2,
-            _ => 1,
-        }
+    let ctas = (ffn / BLOCK) * 2 * max_slots;
+    let target = match knob_sk {
+        0 if ctas <= tune.sk5_max_ctas() && blk_per >= tune.sk5_min_blocks() => 5,
+        0 if ctas <= tune.sk4_max_ctas() => 4,
+        0 if ctas <= tune.sk2_max_ctas() => 2,
+        0 => 1,
+        k => k,
     };
     let k_per = blk_per.div_ceil(target.min(blk_per));
     blk_per.div_ceil(k_per)
@@ -177,7 +188,7 @@ pub(crate) fn decode_slots(
     total_rows: usize,
     count: usize,
 ) -> (bool, usize) {
-    if rows >= tune.group_min_rows() {
+    if tune.grouped() != 0 && rows >= tune.group_min_rows() {
         (true, max_tiles(total_rows, count, DEC_BM))
     } else {
         (false, total_rows)
@@ -662,7 +673,8 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
 pub(crate) fn decode_takes(tree: &Tree, rows: usize, total_rows: usize, experts: usize) -> bool {
     let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
     let max_rpe = tune.max_rows_per_expert();
-    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
+    let rpe_cap =
+        (rows > tune.rpe_cap_rows() && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
     rows > 0
         && rows <= tune.max_rows()
         && total_rows < prefill_min_rows(tree, rows, experts)
@@ -698,7 +710,9 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         knob_sk,
         [tune.batch_sk_lo(), tune.batch_sk_hi()],
     );
-    let split_k = sk.map_or(1, |(slots, k)| pick_split_k(m.gate.k, m.gate.n, slots, k));
+    let split_k = sk.map_or(1, |(slots, k)| {
+        pick_split_k(&tune, [m.gate.k, m.gate.n, slots], k)
+    });
     let sk_ways: Vec<usize> = if knob_sk > 0 || split_k == 1 {
         vec![split_k]
     } else {

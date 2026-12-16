@@ -109,7 +109,7 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         max_slots: dc.max_slots,
         dk2: c.dk2,
         dbook: c.dbook,
-        dual_ob: c.rows >= tune.dual_ob_min_rows(),
+        dual_ob: tune.dual_ob_min_rows().is_some_and(|v| c.rows >= v),
         flags: down_flags,
         down_form: c.down.form,
         knobs,
@@ -184,7 +184,11 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     drafts
 }
 
-fn pick_plain_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
+fn pick_plain_split_k(
+    tune: &DecodeMoeTune<'_>,
+    [hidden, ffn, max_slots]: [usize; 3],
+    knob_sk: usize,
+) -> usize {
     let blk_per = hidden / BLOCK;
     if blk_per <= 1 {
         return 1;
@@ -194,10 +198,12 @@ fn pick_plain_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usiz
         return blk_per.div_ceil(k_per);
     }
     let base_ctas = (ffn / BLOCK) * max_slots;
-    let target = match base_ctas {
-        ..=640 => 8,
-        641..=1280 => 4,
-        _ => 2,
+    let target = if base_ctas <= tune.plain_sk8_max_ctas() {
+        8
+    } else if base_ctas <= tune.plain_sk4_max_ctas() {
+        4
+    } else {
+        2
     };
     [2, 4, 8]
         .into_iter()
@@ -244,7 +250,7 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
     let knob_sk = super::moe_decode::eff_split_k(tree, tgt, &tune, (up.n / BLOCK) * max_slots);
-    let split_k = pick_plain_split_k(up.k, up.n, max_slots, knob_sk);
+    let split_k = pick_plain_split_k(&tune, [up.k, up.n, max_slots], knob_sk);
     let w_t = down_reads[4];
     let coded = CodedChain {
         down,
