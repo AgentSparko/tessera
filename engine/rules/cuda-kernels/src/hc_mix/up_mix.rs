@@ -19,6 +19,8 @@ tessera_device::device_module!(
 
 tessera_lower::knob_table! {
     kernel "rocm_hc_up_mix" as RocmTune;
+    wmma_min_m = 3, knob 1..=64;
+    wmma_max_m = 16, knob 0..=64;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -27,6 +29,7 @@ const DEC_COL_TILE: usize = 8;
 const ROCM_UP_MIX_SMEM: usize = (64 + 128) * 64 * 2;
 const ROCM_Q8_DEC_THREADS: usize = 64;
 const ROCM_Q8_DEC_SMEM: usize = 2 * HC_STREAMS * 72 * 4;
+const ROCM_Q8_R16_SMEM: usize = (16 + 64) * 64 * 2;
 
 fn dec_col_tile(mr: usize, w_q8: bool) -> usize {
     if w_q8 {
@@ -43,7 +46,7 @@ fn dec_col_tile(mr: usize, w_q8: bool) -> usize {
 }
 
 fn up_mix_threads(k: &HcUpMix) -> usize {
-    if k.w_q8 && dec_mr(k.rows, flag_bf16(k.flags, 0), true).is_some() {
+    if k.w_q8 && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true).is_some()) {
         ROCM_Q8_DEC_THREADS
     } else {
         THREADS
@@ -82,7 +85,7 @@ fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_q8, self.tune, self.rocm, self.rocm_waves)),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_q8, self.rocm_r16, self.tune, self.rocm, self.rocm_waves)),
     pdl,
 )]
 struct HcUpMix {
@@ -92,6 +95,7 @@ struct HcUpMix {
     /// Bitmask: bit0=down_bf16, bit1=hn_bf16, bit2=out_bf16.
     flags: u8,
     w_q8: bool,
+    rocm_r16: bool,
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
@@ -99,16 +103,16 @@ struct HcUpMix {
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
     let dec = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8);
-    let smem = match (dec, k.rocm, k.w_q8) {
-        (Some(_), true, true) => ROCM_Q8_DEC_SMEM,
-        (Some(mr), _, false) => mr * HC_STREAMS * dec_col_tile(mr, false) * 4,
-        (None, true, _) => ROCM_UP_MIX_SMEM,
-        (None, false, _) => UP_MIX_SMEM,
+    let smem = match (k.rocm_r16, dec, k.rocm, k.w_q8) {
+        (true, _, true, true) => ROCM_Q8_R16_SMEM,
+        (false, Some(_), true, true) => ROCM_Q8_DEC_SMEM,
+        (false, Some(mr), _, false) => mr * HC_STREAMS * dec_col_tile(mr, false) * 4,
+        (false, None, true, _) => ROCM_UP_MIX_SMEM,
         _ => UP_MIX_SMEM,
     };
     let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
     Needs {
-        tile: k.rocm && dec.is_none(),
+        tile: k.rocm && (k.rocm_r16 || dec.is_none()),
         fp16_tile: !k.rocm,
         ..needs(backend, smem, up_mix_threads(k))
     }
@@ -117,17 +121,25 @@ fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
 fn hc_up_mix_source(k: &HcUpMix) -> Source {
     let down_bf16 = flag_bf16(k.flags, 0);
     if k.w_q8 {
-        let sym = match (dec_mr(k.rows, down_bf16, true), down_bf16) {
-            (Some(1), true) => "rocm_hc_up_mix_q8_dec_bf16_m1",
-            (Some(2), true) => "rocm_hc_up_mix_q8_dec_bf16_m2",
-            (Some(4), true) => "rocm_hc_up_mix_q8_dec_bf16_m4",
-            (Some(_), true) => "rocm_hc_up_mix_q8_dec_bf16_m8",
-            (Some(1), false) => "rocm_hc_up_mix_q8_dec_f32_m1",
-            (Some(2), false) => "rocm_hc_up_mix_q8_dec_f32_m2",
-            (Some(4), false) => "rocm_hc_up_mix_q8_dec_f32_m4",
-            (Some(_), false) => "rocm_hc_up_mix_q8_dec_f32_m8",
-            (None, true) => "rocm_hc_up_mix_q8_bf16",
-            (None, false) => "rocm_hc_up_mix_q8_f32",
+        let sym = if k.rocm_r16 {
+            if down_bf16 {
+                "rocm_hc_up_mix_q8_r16x16_bf16"
+            } else {
+                "rocm_hc_up_mix_q8_r16x16_f32"
+            }
+        } else {
+            match (dec_mr(k.rows, down_bf16, true), down_bf16) {
+                (Some(1), true) => "rocm_hc_up_mix_q8_dec_bf16_m1",
+                (Some(2), true) => "rocm_hc_up_mix_q8_dec_bf16_m2",
+                (Some(4), true) => "rocm_hc_up_mix_q8_dec_bf16_m4",
+                (Some(_), true) => "rocm_hc_up_mix_q8_dec_bf16_m8",
+                (Some(1), false) => "rocm_hc_up_mix_q8_dec_f32_m1",
+                (Some(2), false) => "rocm_hc_up_mix_q8_dec_f32_m2",
+                (Some(4), false) => "rocm_hc_up_mix_q8_dec_f32_m4",
+                (Some(_), false) => "rocm_hc_up_mix_q8_dec_f32_m8",
+                (None, true) => "rocm_hc_up_mix_q8_bf16",
+                (None, false) => "rocm_hc_up_mix_q8_f32",
+            }
         };
         return Source::rocm(
             cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("HCM_DEC_WAVES", v))),
@@ -166,7 +178,9 @@ fn hc_up_mix_emits(k: &HcUpMix, f: &dyn Stored) -> bool {
 }
 
 fn hc_up_mix_launches(k: &HcUpMix, step: &Step) -> Vec<Launch> {
-    let (across, down) = if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8) {
+    let (across, down) = if k.rocm_r16 {
+        (k.hidden / 16, k.rows.div_ceil(16))
+    } else if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8) {
         (k.hidden / dec_col_tile(mr, k.w_q8), 1)
     } else {
         (k.hidden / 32, k.rows.div_ceil(64))
@@ -203,6 +217,22 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
     ];
     let written = flag_bytes(k.flags, 2, k.rows * k.hidden);
     let trips = k.k.div_ceil(64) as f64;
+    if k.rocm_r16 {
+        let groups = (k.hidden / 16) * k.rows.div_ceil(16);
+        return Some(Load {
+            threads: groups * ROCM_Q8_DEC_THREADS,
+            group: ROCM_Q8_DEC_THREADS,
+            trips,
+            reads,
+            written,
+            flight: 512.0,
+            group_bytes: ROCM_Q8_R16_SMEM as f64,
+            trip: Ops {
+                bf16_flops: (2 * 16 * 64 * 64 / ROCM_Q8_DEC_THREADS) as f64,
+                ..Ops::default()
+            },
+        });
+    }
     if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8) {
         let tile = dec_col_tile(mr, k.w_q8);
         let groups = k.hidden / tile;
@@ -276,10 +306,12 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
     }
     let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
     let target = plan_target(tree, rows);
-    let (tune, rocm_waves) = if rocm {
-        (None, RocmTune::at(&tree.knobs, target).waves_per_eu())
+    let (tune, rocm_waves, rocm_r16) = if rocm {
+        let rt = RocmTune::at(&tree.knobs, target);
+        let r16 = site.w_q8 && rows >= rt.wmma_min_m() && rows <= rt.wmma_max_m();
+        (None, rt.waves_per_eu(), r16)
     } else {
-        (Some(PORT.tune(&tree.knobs, &target)), None)
+        (Some(PORT.tune(&tree.knobs, &target)), None, false)
     };
     let kernel = HcUpMix {
         rows,
@@ -287,6 +319,7 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
         k,
         flags,
         w_q8: site.w_q8,
+        rocm_r16,
         tune,
         rocm,
         rocm_waves,

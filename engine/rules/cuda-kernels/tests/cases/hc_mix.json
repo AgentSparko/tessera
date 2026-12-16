@@ -371,8 +371,8 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "rocm_hc_up_mix", "entry": "rocm_hc_up_mix_q8_dec_f32_m4"}},
-    "tol": {"abs": 0.002, "peak": 0.0}
+    "want": {"pick": {"kernel": "rocm_hc_up_mix", "entry": "rocm_hc_up_mix_q8_r16x16_f32"}},
+    "tol": {"abs": 0.005, "peak": 0.0}
   },
   {
     "name": "rocm_up_q8_pf_r33_k96",

@@ -15,8 +15,14 @@ typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
 
 TESSERA_FN float q8_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+TESSERA_FN u32 q8_pack2(float a, float b) {
+    float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
+    float cb = __builtin_amdgcn_fmed3f(b, -65504.0f, 65504.0f);
+    return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(ca, cb));
+}
+
 TESSERA_FN _Float16 q8_f16_safe(float v) {
-    return static_cast<_Float16>(fminf(fmaxf(v, -65504.0f), 65504.0f));
+    return static_cast<_Float16>(__builtin_amdgcn_fmed3f(v, -65504.0f, 65504.0f));
 }
 
 TESSERA_FN float q8_f16_f32(u16 bits) {
@@ -29,12 +35,25 @@ TESSERA_FN void q8_store1(void* dst, u64 idx, float v, bool bf16) {
 }
 
 TESSERA_FN uint2 q8_unpack4_f16(u32 w4, _Float16 sc) {
-    f16x2 sc2 = {sc, sc};
-    f16x2 lo = {static_cast<_Float16>(static_cast<signed char>(w4)),
-                static_cast<_Float16>(static_cast<signed char>(w4 >> 8u))};
-    f16x2 hi = {static_cast<_Float16>(static_cast<signed char>(w4 >> 16u)),
-                static_cast<_Float16>(static_cast<signed char>(w4 >> 24u))};
-    return make_uint2(__builtin_bit_cast(u32, lo * sc2), __builtin_bit_cast(u32, hi * sc2));
+    f16x2 vsc = {sc, sc};
+    f16x2 vbias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
+    u32 u = w4 ^ 0x80808080u;
+    u32 lo = __builtin_amdgcn_perm(0x00640064u, u, 0x04010400u);
+    u32 hi = __builtin_amdgcn_perm(0x00640064u, u, 0x04030402u);
+    return make_uint2(
+        __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, lo) + vbias) * vsc),
+        __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, hi) + vbias) * vsc));
+}
+
+TESSERA_FN void q8_unpack_blk_f16(u16 rw_sc, uint4 rw0, uint4 rw1, _Float16* row_dst, u32 k0, u32 rsw) {
+    _Float16 hsc = __builtin_bit_cast(_Float16, rw_sc);
+    u32 ws[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
+#pragma unroll
+    for (u32 q = 0u; q < 4u; q++) {
+        uint2 u0 = q8_unpack4_f16(ws[q * 2u], hsc);
+        uint2 u1 = q8_unpack4_f16(ws[q * 2u + 1u], hsc);
+        *reinterpret_cast<uint4*>(&row_dst[(k0 + q * 8u) ^ rsw]) = make_uint4(u0.x, u0.y, u1.x, u1.y);
+    }
 }
 
 TESSERA_FN float4 q8_unpack4_f32(u32 w4) {
@@ -80,6 +99,58 @@ TESSERA_FN float4 q8_load_x4(const void* down_p, u64 off) {
     return *reinterpret_cast<const float4*>(static_cast<const float*>(down_p) + off);
 }
 
+template <bool DOWN_BF16, u32 BM, u32 THREADS>
+TESSERA_FN void q8_fetch_x(
+    const void* down_p, u32 r0, u32 m, u32 k, u32 kb, u32 tid, bool full_m, float4 (&rx)[4],
+    uint4 (&rxb)[2]) {
+    if constexpr (DOWN_BF16) {
+        constexpr u32 STEP = THREADS / 8u;
+        u32 tr = tid >> 3u, tc = (tid & 7u) << 3u;
+        const u16* xb = static_cast<const u16*>(down_p);
+#pragma unroll
+        for (u32 s = 0u; s < BM / STEP; s++) {
+            u32 row = r0 + s * STEP + tr;
+            rxb[s] = ((full_m || row < m) && kb + tc < k)
+                         ? *reinterpret_cast<const uint4*>(xb + u64(row) * k + kb + tc)
+                         : make_uint4(0u, 0u, 0u, 0u);
+        }
+    } else {
+        constexpr u32 STEP = THREADS / 16u;
+        u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
+        const float* xp = static_cast<const float*>(down_p);
+#pragma unroll
+        for (u32 s = 0u; s < BM / STEP; s++) {
+            u32 row = r0 + s * STEP + tr;
+            rx[s] = ((full_m || row < m) && kb + tc < k)
+                        ? *reinterpret_cast<const float4*>(xp + u64(row) * k + kb + tc)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+}
+
+template <bool DOWN_BF16, u32 BM, u32 THREADS>
+TESSERA_FN void q8_store_x(
+    const float4 (&rx)[4], const uint4 (&rxb)[2], _Float16 s_x[BM][64], u32 tid) {
+    if constexpr (DOWN_BF16) {
+        constexpr u32 STEP = THREADS / 8u;
+        u32 tr = tid >> 3u, tc = (tid & 7u) << 3u;
+#pragma unroll
+        for (u32 s = 0u; s < BM / STEP; s++) {
+            u32 rl = s * STEP + tr;
+            *reinterpret_cast<uint4*>(&s_x[rl][tc ^ ((rl & 7u) << 3u)]) = q8_bf16_to_f16x8(rxb[s]);
+        }
+    } else {
+        constexpr u32 STEP = THREADS / 16u;
+        u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
+#pragma unroll
+        for (u32 s = 0u; s < BM / STEP; s++) {
+            u32 rl = s * STEP + tr;
+            *reinterpret_cast<uint2*>(&s_x[rl][tc ^ ((rl & 7u) << 3u)]) =
+                make_uint2(q8_pack2(rx[s].x, rx[s].y), q8_pack2(rx[s].z, rx[s].w));
+        }
+    }
+}
+
 template <bool DOWN_BF16>
 TESSERA_FN void rocm_up_mix_q8_pf(
     const void* __restrict__ down_p, const u8* __restrict__ w_up, const void* __restrict__ hn_p,
@@ -93,8 +164,6 @@ TESSERA_FN void rocm_up_mix_q8_pf(
     u32 c0 = blockIdx.x << 5u, r0 = blockIdx.y << 6u, ng = k >> 5u;
     if (r0 >= m) return;
 
-    u32 x_tr = DOWN_BF16 ? (tid >> 3u) : (tid >> 4u);
-    u32 x_tc = DOWN_BF16 ? ((tid & 7u) << 3u) : ((tid & 15u) << 2u);
     u32 q4 = tid & 3u, cl0 = tid >> 2u, hh0 = cl0 >> 4u, col_in = cl0 & 15u;
     u32 lsw = (lane16 & 7u) << 3u, xr = wm_id * 16u + lane16, w_base = (wn_id << 6u) | lane16;
     bool full_m = (r0 + 64u <= m);
@@ -106,44 +175,11 @@ TESSERA_FN void rocm_up_mix_q8_pf(
     u32 rtail[2] = {0u, 0u};
 
     auto fetch_x = [&](u32 kb) {
-        if constexpr (DOWN_BF16) {
-            const u16* xb = static_cast<const u16*>(down_p);
-#pragma unroll
-            for (u32 s = 0u; s < 2u; s++) {
-                u32 row = r0 + s * 32u + x_tr;
-                rxb[s] = ((full_m || row < m) && kb + x_tc < k)
-                             ? *reinterpret_cast<const uint4*>(xb + u64(row) * k + kb + x_tc)
-                             : make_uint4(0u, 0u, 0u, 0u);
-            }
-        } else {
-            const float* xp = static_cast<const float*>(down_p);
-#pragma unroll
-            for (u32 s = 0u; s < 4u; s++) {
-                u32 row = r0 + s * 16u + x_tr;
-                rx[s] = ((full_m || row < m) && kb + x_tc < k)
-                            ? *reinterpret_cast<const float4*>(xp + u64(row) * k + kb + x_tc)
-                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-        }
+        q8_fetch_x<DOWN_BF16, 64u, 256u>(down_p, r0, m, k, kb, tid, full_m, rx, rxb);
     };
 
     auto store_tiles = [&]() {
-        if constexpr (DOWN_BF16) {
-#pragma unroll
-            for (u32 s = 0u; s < 2u; s++) {
-                u32 rl = s * 32u + x_tr;
-                *reinterpret_cast<uint4*>(&s_x[rl][x_tc ^ ((rl & 7u) << 3u)]) =
-                    q8_bf16_to_f16x8(rxb[s]);
-            }
-        } else {
-#pragma unroll
-            for (u32 s = 0u; s < 4u; s++) {
-                u32 rl = s * 16u + x_tr;
-                *reinterpret_cast<f16x4*>(&s_x[rl][x_tc ^ ((rl & 7u) << 3u)]) =
-                    (f16x4){q8_f16_safe(rx[s].x), q8_f16_safe(rx[s].y), q8_f16_safe(rx[s].z),
-                            q8_f16_safe(rx[s].w)};
-            }
-        }
+        q8_store_x<DOWN_BF16, 64u, 256u>(rx, rxb, s_x, tid);
 #pragma unroll
         for (u32 s = 0u; s < 2u; s++) {
             uint4 v = rw[s];
@@ -407,6 +443,111 @@ TESSERA_FN void rocm_up_mix_q8_dec(
     }
 }
 
+template <bool DOWN_BF16>
+TESSERA_FN void rocm_up_mix_q8_r16x16(
+    const void* __restrict__ down_p, const u8* __restrict__ w_up, const void* __restrict__ hn_p,
+    void* __restrict__ out_p, u32 m, u32 hidden, u32 k, bool hn_bf16, bool out_bf16) {
+    alignas(16) __shared__ _Float16 s_x[16][64];
+    alignas(16) __shared__ _Float16 s_w[64][64];
+
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 lane16 = lane & 15u, half_r = lane >> 4u, lsw = (lane16 & 7u) << 3u;
+    u32 c0 = blockIdx.x << 4u, r0 = blockIdx.y << 4u, ng = k >> 5u;
+    if (r0 >= m) return;
+
+    u32 cl = tid >> 1u, part = tid & 1u, k0 = part << 5u, rsw = (cl & 7u) << 3u;
+    u32 col_in = cl & 15u, hh_lo = cl >> 4u;
+    bool full_m = (r0 + 16u <= m);
+
+    prim::wmma_f32 acc[2] = {};
+    float4 rx[4];
+    uint4 rxb[2], rw0[2], rw1[2];
+    u16 rw_sc[2] = {0u, 0u};
+
+    auto fetch = [&](u32 gb) {
+        q8_fetch_x<DOWN_BF16, 16u, 64u>(down_p, r0, m, k, gb << 5u, tid, full_m, rx, rxb);
+        u32 g = gb + part;
+#pragma unroll
+        for (u32 s = 0u; s < 2u; s++) {
+            if (g < ng) {
+                u64 wr = u64((s << 1u) | hh_lo) * hidden + u64(c0 + col_in);
+                const u8* bp = w_up + (wr * ng + g) * 34u;
+                __builtin_memcpy(&rw_sc[s], bp, 2u);
+                __builtin_memcpy(&rw0[s], bp + 2u, 16u);
+                __builtin_memcpy(&rw1[s], bp + 18u, 16u);
+            } else {
+                rw_sc[s] = 0u;
+                rw0[s] = rw1[s] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    auto store = [&]() {
+        q8_store_x<DOWN_BF16, 16u, 64u>(rx, rxb, s_x, tid);
+#pragma unroll
+        for (u32 s = 0u; s < 2u; s++) {
+            q8_unpack_blk_f16(rw_sc[s], rw0[s], rw1[s], s_w[(s << 5u) | cl], k0, rsw);
+        }
+    };
+
+    if (ng > 0u) {
+        fetch(0u);
+        store();
+        prim::lds_barrier();
+        for (u32 gb = 0u; gb < ng; gb += 2u) {
+            bool has_nxt = gb + 2u < ng;
+            if (has_nxt) fetch(gb + 2u);
+#pragma clang loop unroll(disable)
+            for (u32 kk = 0u; kk < 64u; kk += 16u) {
+                prim::wmma_f16 xh = q8_f16_frag(s_x[lane16], lsw, kk, lane);
+                prim::wmma_f16 w0 = q8_f16_frag(s_w[(warp << 5u) | lane16], lsw, kk, lane);
+                acc[0] = prim::mma_f16(acc[0], xh, w0);
+                prim::wmma_f16 w1 = q8_f16_frag(s_w[(warp << 5u) | 16u | lane16], lsw, kk, lane);
+                acc[1] = prim::mma_f16(acc[1], xh, w1);
+            }
+            if (has_nxt) {
+                prim::lds_barrier();
+                store();
+                prim::lds_barrier();
+            }
+        }
+    }
+
+    prim::lds_barrier();
+    float* s_ep = reinterpret_cast<float*>(&s_w[0][0]);
+    u32 col = c0 + lane16;
+    auto load_hn = [&](u64 hi) {
+        return hn_bf16 ? prim::from_bf16(static_cast<const u16*>(hn_p)[hi])
+                       : static_cast<const float*>(hn_p)[hi];
+    };
+    if (warp == 1u) {
+#pragma unroll
+        for (u32 e = 0u; e < 8u; e++) {
+            u32 rl = prim::wmma_row(half_r, e), row = r0 + rl;
+            if (full_m || row < m) {
+                u64 hb = u64(row) * 4ull * hidden + col;
+                float p = fmaf(load_hn(hb + 2ull * hidden), q8_sig(acc[0][e]),
+                               load_hn(hb + 3ull * hidden) * q8_sig(acc[1][e]));
+                s_ep[rl * 16u + lane16] = p;
+            }
+        }
+    }
+    prim::lds_barrier();
+    if (warp == 0u) {
+#pragma unroll
+        for (u32 e = 0u; e < 8u; e++) {
+            u32 rl = prim::wmma_row(half_r, e), row = r0 + rl;
+            if (full_m || row < m) {
+                u64 hb = u64(row) * 4ull * hidden + col;
+                float p = fmaf(load_hn(hb), q8_sig(acc[0][e]),
+                               fmaf(load_hn(hb + hidden), q8_sig(acc[1][e]),
+                                    s_ep[rl * 16u + lane16]));
+                q8_store1(out_p, u64(row) * hidden + col, p * 0.25f, out_bf16);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 #define HC_Q8_DEC_THREADS 64
@@ -425,6 +566,15 @@ TESSERA_FN void rocm_up_mix_q8_dec(
             down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);     \
     }
 
+#define HC_Q8_R16_DEF(NAME, DB)                                                                   \
+    extern "C" __global__ HC_Q8_BOUNDS(HC_Q8_DEC_THREADS) void NAME(                              \
+        const void* __restrict__ down_p, const u8* __restrict__ w_up,                             \
+        const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
+        u32 flags) {                                                                              \
+        rocm_up_mix_q8_r16x16<DB>(                                                                \
+            down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);     \
+    }
+
 #define HC_Q8_DEC_DEF(NAME, DB, MR, RN)                                                           \
     extern "C" __global__ HC_Q8_BOUNDS(HC_Q8_DEC_THREADS) void NAME(                              \
         const void* __restrict__ down_p, const u8* __restrict__ w_up,                             \
@@ -436,6 +586,8 @@ TESSERA_FN void rocm_up_mix_q8_dec(
 
 HC_Q8_PF_DEF(rocm_hc_up_mix_q8_f32, false)
 HC_Q8_PF_DEF(rocm_hc_up_mix_q8_bf16, true)
+HC_Q8_R16_DEF(rocm_hc_up_mix_q8_r16x16_f32, false)
+HC_Q8_R16_DEF(rocm_hc_up_mix_q8_r16x16_bf16, true)
 HC_Q8_DEC_DEF(rocm_hc_up_mix_q8_dec_f32_m1, false, 1u, 4u)
 HC_Q8_DEC_DEF(rocm_hc_up_mix_q8_dec_f32_m2, false, 2u, 1u)
 HC_Q8_DEC_DEF(rocm_hc_up_mix_q8_dec_f32_m4, false, 4u, 1u)
@@ -448,6 +600,7 @@ HC_Q8_DEC_DEF(rocm_hc_up_mix_q8_dec_bf16_m8, true, 8u, 1u)
 #undef HC_Q8_DEC_THREADS
 #undef HC_Q8_BOUNDS
 #undef HC_Q8_PF_DEF
+#undef HC_Q8_R16_DEF
 #undef HC_Q8_DEC_DEF
 
 #endif  // defined(TESSERA_HIP)
