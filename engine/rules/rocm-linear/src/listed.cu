@@ -398,7 +398,7 @@ template <u32 D, u32 KV_FMT, u32 DT>
 TESSERA_FN void listed_grp_tile(
     ListedGrpSmem<D>& sm,
     const ListedArgs& a,
-    f32x8 o_acc[DT],
+    f32x8 (&o_acc)[DT],
     float& m_max,
     float& l_sum,
     u32 t0,
