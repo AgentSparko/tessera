@@ -1,5 +1,5 @@
 use super::api::{EmbedOptions, finish_vec};
-use super::embed::{BatchWorker, Embedder, Limits};
+use super::embed::{BatchWorker, Embedder, Limits, pool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use tessera_bundle::Overrides;
@@ -134,4 +134,10 @@ fn run_panic_fails_jobs() {
     let (worker, ()) = BatchWorker::<u8, u8>::spawn(open, |_, _| panic!("run failed")).unwrap();
     assert!(worker.submit(1, 1, 0, 0).is_err());
     assert!(worker.submit(1, 1, 0, 0).is_err());
+}
+
+#[test]
+fn pool_keeps_scale() {
+    let rows = [3.0, 4.0, 9.0, 9.0, 1.0, 2.0, 3.0, 6.0];
+    assert_eq!(pool(&rows, &[1, 2], 2, true), [[3.0, 4.0], [2.0, 4.0]]);
 }

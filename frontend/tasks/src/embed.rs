@@ -1,4 +1,4 @@
-//! Texts and multimodal inputs to unit-length vectors.
+//! Texts and multimodal inputs to vectors.
 
 use crate::Error;
 use crate::api::{
@@ -238,13 +238,6 @@ fn groups(ids: &[Vec<u32>], padded: bool, shape: Shape) -> Vec<Vec<usize>> {
     out
 }
 
-/// Each row scaled to unit length.
-fn unit(mut v: Vec<f32>) -> Vec<f32> {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-    v.iter_mut().for_each(|x| *x /= norm);
-    v
-}
-
 impl Embedder {
     /// Loads the model in `dir` where `settings` say.
     pub fn open(
@@ -467,10 +460,8 @@ impl Embedder {
 
     /// One launch of `group`, padded to its longest text.
     fn launch(&mut self, ids: &[Vec<u32>], group: &[usize]) -> Result<Vec<Vec<f32>>, Error> {
-        let (n, len) = (
-            group.len(),
-            group.iter().map(|&i| ids[i].len()).max().unwrap_or(1),
-        );
+        let lens: Vec<usize> = group.iter().map(|&i| ids[i].len()).collect();
+        let (n, len) = (lens.len(), lens.iter().copied().max().unwrap_or(1));
         let mut tokens = vec![0; n * len];
         for (row, &i) in tokens.chunks_mut(len).zip(group) {
             row[..ids[i].len()].copy_from_slice(&ids[i]);
@@ -484,8 +475,8 @@ impl Embedder {
         if self.padded {
             // Each row lists its own text's keys. `len` lists none.
             let mut lists = Vec::with_capacity(n * len * len);
-            for &i in group {
-                let own = ids[i].len() as u32;
+            for &own in &lens {
+                let own = own as u32;
                 let list = (0..len as u32).map(|j| if j < own { j } else { len as u32 });
                 let list: Vec<u32> = list.collect();
                 (0..len).for_each(|_| lists.extend_from_slice(&list));
@@ -493,24 +484,26 @@ impl Embedder {
             inputs.push(Tensor::u32(vec![n, len, len], lists));
         }
         let got = self.model.run(&inputs)?;
-        let floats = got[0].floats()?;
-        let per = floats.len() / n;
-        let mut out = Vec::with_capacity(n);
-        for (&i, block) in group.iter().zip(floats.chunks(per)) {
-            if !self.padded {
-                out.push(unit(block.to_vec()));
-                continue;
-            }
-            // The text's own rows. The unit scale divides.
-            let width = per / len;
-            let mut sum = vec![0.0f32; width];
-            for row in block.chunks(width).take(ids[i].len()) {
-                sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
-            }
-            out.push(unit(sum));
-        }
-        Ok(out)
+        Ok(pool(got[0].floats()?, &lens, len, self.padded))
     }
+}
+
+/// Each text's vector from a launch's output.
+pub(crate) fn pool(floats: &[f32], lens: &[usize], len: usize, padded: bool) -> Vec<Vec<f32>> {
+    let per = floats.len() / lens.len();
+    if !padded {
+        return floats.chunks(per).map(<[f32]>::to_vec).collect();
+    }
+    let mut out = Vec::with_capacity(lens.len());
+    for (&own, block) in lens.iter().zip(floats.chunks(per)) {
+        // The mean of its own rows, as the plain graph.
+        let mut sum = vec![0.0f32; per / len];
+        for row in block.chunks(per / len).take(own) {
+            sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+        }
+        out.push(sum.iter().map(|s| s / own as f32).collect());
+    }
+    out
 }
 
 /// One queued request waiting for coalesced worker execution.
