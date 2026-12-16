@@ -558,9 +558,23 @@ fn drain_batch<P, R>(pending: &mut VecDeque<Job<P, R>>, limits: Limits) -> Vec<J
     batch
 }
 
+/// Closes the queue and fails its jobs when dropped.
+struct Closer<P, R>(Arc<(Mutex<QueueState<P, R>>, Condvar)>);
+
+impl<P, R> Drop for Closer<P, R> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            guard.pending.clear();
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Worker thread that dynamically coalesces concurrent requests into batches.
 pub(crate) struct BatchWorker<P: Send + 'static, R: Send + 'static> {
-    state: Arc<(Mutex<QueueState<P, R>>, Condvar)>,
+    state: Closer<P, R>,
 }
 
 impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
@@ -576,7 +590,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
             }),
             Condvar::new(),
         ));
-        let worker_state = state.clone();
+        let worker_state = Closer(state.clone());
         let (ready, opened) = mpsc::channel();
         let open = crate::worker::scoped(open);
         std::thread::spawn(move || {
@@ -589,7 +603,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
                 }
             };
             let _ = ready.send(Ok(meta));
-            let (lock, cvar) = &*worker_state;
+            let (lock, cvar) = &*worker_state.0;
             loop {
                 let batch = {
                     let mut guard = match lock.lock() {
@@ -634,6 +648,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
             }
         });
         let meta = opened.recv().map_err(|_| "the model thread stopped")??;
+        let state = Closer(state);
         Ok((Self { state }, meta))
     }
 
@@ -646,7 +661,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
         payload: P,
     ) -> Result<R, Error> {
         let (reply, answered) = mpsc::sync_channel(1);
-        let (lock, cvar) = &*self.state;
+        let (lock, cvar) = &*self.state.0;
         {
             let mut guard = lock.lock().map_err(|_| "the model stopped")?;
             if guard.closed {
@@ -668,17 +683,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
 
     #[cfg(test)]
     pub(crate) fn pending(&self) -> usize {
-        self.state.0.lock().map(|g| g.pending.len()).unwrap_or(0)
-    }
-}
-
-impl<P: Send + 'static, R: Send + 'static> Drop for BatchWorker<P, R> {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut guard) = lock.lock() {
-            guard.closed = true;
-            cvar.notify_all();
-        }
+        self.state.0.0.lock().map(|g| g.pending.len()).unwrap_or(0)
     }
 }
 

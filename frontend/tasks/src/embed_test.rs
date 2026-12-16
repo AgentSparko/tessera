@@ -122,3 +122,16 @@ fn coalesces_concurrent_requests() {
     }
     assert!(batches.load(Ordering::SeqCst) <= 4 && max_batch.load(Ordering::SeqCst) == 3);
 }
+
+#[test]
+fn run_panic_fails_jobs() {
+    let limits = Limits {
+        seqs: 1,
+        rows: 1,
+        merged: 0,
+    };
+    let open = move || Ok(((), (), limits));
+    let (worker, ()) = BatchWorker::<u8, u8>::spawn(open, |_, _| panic!("run failed")).unwrap();
+    assert!(worker.submit(1, 1, 0, 0).is_err());
+    assert!(worker.submit(1, 1, 0, 0).is_err());
+}
