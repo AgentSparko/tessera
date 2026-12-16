@@ -1,168 +1,26 @@
-//! Shared Metal test platforms, graphs, runs and plan lookups.
+//! Shared dense Metal test graphs and plan lookups.
 #![allow(dead_code)]
 
-use tessera_gpukit::platform::Asked;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
-use tessera_interp::Tensor;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::form::Load as Stored;
-use tessera_lower::{
-    Backend, Compute, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Source, Weight,
+use tessera_lower::{Compute, Pins, Plan, Recipe, Scoped};
+#[allow(unused_imports)]
+pub use tessera_rule_cases::testing::{
+    any_gpu, asked, assert_cos, gpu_runs, grid, logits, m4_pro, m5_max, mock_platform, names,
+    rounded, run_floats, run_on, tuned,
 };
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32};
-use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Port, Role, TensorType, Weights};
-
-/// The first GPU run, if any.
-pub fn gpu() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu().is_some())
-}
-
-/// The first Metal GPU run, if any.
-pub fn metal() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
-}
-
-/// A mock platform with 20 units and 273 GB/s.
-pub fn platform(backend: &str, arch: &str, name: &str) -> Platform {
-    Platform {
-        backend: backend.into(),
-        arch: arch.into(),
-        name: name.into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    }
-}
-
-/// An Apple M4 Pro, maybe with MSL bfloat tiles.
-pub fn m4_pro(msl_bfloat: bool) -> Platform {
-    let mut p = platform("metal", "apple9", "Apple M4 Pro");
-    p.limits.msl_bfloat = msl_bfloat;
-    p
-}
-
-/// An Apple M5 Max with Metal 4 tensor ops.
-pub fn m5_max() -> Platform {
-    Platform::new(Asked {
-        backend: "metal",
-        arch: "applegpu_g17s".into(),
-        name: "Apple M5 Max".into(),
-        driver: String::new(),
-        limits: Limits {
-            tensor_ops: true,
-            ..Limits::assumed()
-        },
-        units: 40,
-        bandwidth: 614e9,
-        integrated: true,
-        memory: 0,
-    })
-}
-
-/// A platform named for `arch`, without units or bandwidth.
-pub fn asked(backend: &'static str, arch: &str) -> Platform {
-    Platform::new(Asked {
-        backend,
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits: Limits::assumed(),
-        units: 0,
-        bandwidth: 0.0,
-        integrated: true,
-        memory: 0,
-    })
-}
-
-/// Noise of `shape`.
-pub fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
-    Tensor::f32(shape, data)
-}
-
-/// Random code bytes for `len` bytes.
-pub fn codes(len: usize, draws: &mut Noise) -> Vec<u8> {
-    (0..len).map(|_| (draws.draw() * 256.0) as u8).collect()
-}
-
-/// `t` rounded through `form`.
-pub fn rounded(form: &dyn Stored, t: &Tensor) -> Tensor {
-    Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
-}
+use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
 
 /// The rule of each step.
 pub fn rules(plan: &Plan) -> Vec<&'static str> {
     plan.steps.iter().map(|s| s.rule).collect()
 }
 
-/// The kernel name of each step.
-pub fn names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
 /// The entry of each fixed kernel.
 pub fn entries(plan: &Plan) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for s in &plan.steps {
-        if let Source::Fixed { entry, .. } = s.kernel.source() {
-            out.push(entry);
-        }
-    }
-    out
-}
-
-/// The entry of each fixed kernel that `rule` took.
-pub fn rule_entries(plan: &Plan, rule: &str) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for s in &plan.steps {
-        if let Source::Fixed { entry, .. } = s.kernel.source()
-            && s.rule == rule
-        {
-            out.push(entry);
-        }
-    }
-    out
-}
-
-/// The first output of `plan` with `weights` loaded.
-pub fn run_on(plan: Plan, settings: &Settings, weights: &[Weight], inputs: &[Tensor]) -> Tensor {
-    let mut runner = open(plan, settings).unwrap();
-    for (at, w) in weights.iter().enumerate() {
-        runner.load_weight(at as u32, w).unwrap();
-    }
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    runner.run(&views).unwrap().remove(0)
-}
-
-/// `run_on` with float weights.
-pub fn run_floats(
-    plan: Plan,
-    settings: &Settings,
-    weights: &[Tensor],
-    inputs: &[Tensor],
-) -> Tensor {
-    let floats: Vec<Weight> = weights.iter().cloned().map(Weight::Floats).collect();
-    run_on(plan, settings, &floats, inputs)
-}
-
-/// `got` is finite, with cosine to `want` above `min`.
-pub fn assert_cos(got: &[f32], want: &[f32], min: f32, case: &str) {
-    assert_eq!(got.len(), want.len(), "{case}: length");
-    assert!(got.iter().all(|v| v.is_finite()), "{case}: non-finite");
-    let cos = cosine_f32(got, want);
-    assert!(cos > min, "{case}: cos {cos}");
-}
-
-/// A rows port of `ty`.
-pub fn logits(ty: TensorType) -> Port {
-    Port {
-        role: Role::Logits,
-        ty,
-    }
+    tessera_rule_cases::testing::trellis::entries(plan, |_| true)
 }
 
 #[derive(Weights)]

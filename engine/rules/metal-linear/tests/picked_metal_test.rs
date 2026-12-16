@@ -1,8 +1,5 @@
 //! Which launch takes picked trellis matmuls on each backend.
 
-mod common;
-
-use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, alloc_mixed, packed};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::Act;
@@ -10,8 +7,11 @@ use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
-use tessera_lower::{Device, Pins, Plan, Settings, Shape, Weight, lower};
+use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Weight, lower};
 use tessera_metal_linear as _;
+use tessera_rule_cases::testing::{
+    any_gpu, asked, assert_cos, codes, gpu_runs, logits, m5_max, run_on,
+};
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_trace::{
@@ -136,7 +136,7 @@ fn plan(g: &Graph, form: &str, on: Platform) -> Plan {
 
 /// The entry of each launch the Metal rule took.
 fn entries(plan: &Plan) -> Vec<&'static str> {
-    rule_entries(plan, RULE)
+    tessera_rule_cases::testing::trellis::entries(plan, |r| r == RULE)
 }
 
 fn apple() -> Platform {
@@ -292,7 +292,7 @@ fn picked_inputs(
     }
     let ids = Tensor::u32(lead.clone(), ids);
     lead.push(n);
-    let gate = noise(lead, draws);
+    let gate = draws.tensor(lead);
     let mut ins = vec![x, ids];
     if matches!(post, 2 | 4 | 7) {
         ins.push(gate);
@@ -347,7 +347,7 @@ const PF32_P1X: &[&str] = &[
 
 #[test]
 fn metal_picked_matches_cpu() {
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     const GRP_COUNT: usize = 24;
@@ -357,8 +357,8 @@ fn metal_picked_matches_cpu() {
         5, 6,
     ];
     let mut draws = Noise(53);
-    let su_all = noise(vec![GRP_COUNT, INP], &mut draws);
-    let sv_all = noise(vec![GRP_COUNT, OUT], &mut draws);
+    let su_all = draws.tensor(vec![GRP_COUNT, INP]);
+    let sv_all = draws.tensor(vec![GRP_COUNT, OUT]);
     let su_few = Tensor::f32(
         vec![COUNT, INP],
         su_all.floats().unwrap()[..COUNT * INP].to_vec(),
@@ -367,7 +367,7 @@ fn metal_picked_matches_cpu() {
         vec![COUNT, OUT],
         sv_all.floats().unwrap()[..COUNT * OUT].to_vec(),
     );
-    let signs = noise(vec![OUT], &mut draws);
+    let signs = draws.tensor(vec![OUT]);
     for side in [1u32, INPUT_SIDE] {
         for (count, mixed, rotated, post, repeat, rows, skew, want_entries) in [
             (COUNT, true, true, 0, 1, 5usize, 0u8, ONE_MIX),
@@ -404,7 +404,7 @@ fn metal_picked_matches_cpu() {
             let (form_name, bytes) = pack_experts_book(count, side, mixed, pmul1x, &mut draws);
             let form = named(form_name).unwrap();
             let g = picked_graph_experts(count, rotated, post, repeat);
-            let x = noise(vec![rows, INP], &mut draws);
+            let x = draws.tensor(vec![rows, INP]);
             let id_vals: Vec<u32> = if skew == 2 {
                 GRP_IDS.to_vec()
             } else {
@@ -473,10 +473,10 @@ fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
     let k2 = tessera_mem::trellis::parse_form_half(form_name).unwrap().0 as usize;
     let g = picked_graph_sized([k, n], count, true, post, repeat);
     let bytes = packed(k, n, INPUT_SIDE, &codes(count * n * k * k2 / 16, draws));
-    let su = noise(vec![count, k], draws);
-    let sv = noise(vec![count, n], draws);
-    let signs = noise(vec![n], draws);
-    let x = noise(vec![rows, k], draws);
+    let su = draws.tensor(vec![count, k]);
+    let sv = draws.tensor(vec![count, n]);
+    let signs = draws.tensor(vec![n]);
+    let x = draws.tensor(vec![rows, k]);
     let ids = (0..rows * repeat).map(|i| ((i * 3 + 1) % count) as u32);
     let ins = picked_inputs(x, ids.collect(), [repeat, n], post, draws);
     let pins = Pins::default().pin("codes", form);
@@ -492,7 +492,7 @@ fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
 
 /// Every picked way for `form`: decode, split-K, grouped and prefill.
 fn check_ways(form: &str, book: &str, seed: u64) {
-    let Some(settings) = metal() else {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
         return;
     };
     let tensor_ops = Device::guess(&settings).platform.limits.tensor_ops;

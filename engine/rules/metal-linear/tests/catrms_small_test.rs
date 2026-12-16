@@ -30,7 +30,7 @@ fn small_plan(g: &Graph, rows: u64, dev: &Device) -> Plan {
 
 /// A bf16 GPU device with bfloat Metal, if any.
 fn bf16_metal() -> Option<(tessera_lower::Settings, Device)> {
-    let settings = gpu()?;
+    let settings = any_gpu()?;
     let dev = Device::guess(&settings)
         .pinned(Pins::all(BF16_FORM))
         .with_compute(Compute::Bf16);
@@ -57,7 +57,7 @@ fn small_catrms_parity() {
         let g = cat_rms_graph(ka, kb, n_cols, slots_n, 1e-6, post);
         let plan = small_plan(&g, m_rows, &dev);
         assert_eq!(plan.steps[0].kernel.source().entry(), expect_entry);
-        let w = noise(vec![n_cols as usize, (ka + kb) as usize], &mut draws);
+        let w = draws.tensor(vec![n_cols as usize, (ka + kb) as usize]);
         let wt = [rounded(BF16_FORM, &w)];
         let mut inps = Vec::new();
         for k in [ka as usize, kb as usize] {
@@ -65,7 +65,7 @@ fn small_catrms_parity() {
             if slots_n > 1 {
                 shape.insert(1, slots_n as usize);
             }
-            inps.push(noise(shape, &mut draws));
+            inps.push(draws.tensor(shape));
         }
         let want = run(&g, &wt, 0, &inps).unwrap();
         let got = run_floats(plan, &settings, &wt, &inps);
@@ -83,11 +83,8 @@ fn small_catrms_extreme() {
     // Scale-invariance across f32 sq overflow (1e25) and underflow (1e-25).
     let g = cat_rms_graph(128, 128, 64, 1, 0.0, 0);
     let plan = small_plan(&g, 4, &dev);
-    let wt = [rounded(BF16_FORM, &noise(vec![64, 256], &mut draws))];
-    let raw = [
-        noise(vec![4, 128], &mut draws),
-        noise(vec![4, 128], &mut draws),
-    ];
+    let wt = [rounded(BF16_FORM, &draws.tensor(vec![64, 256]))];
+    let raw = [draws.tensor(vec![4, 128]), draws.tensor(vec![4, 128])];
     let want = run(&g, &wt, 0, &raw).unwrap();
     for scale in [1e25f32, 1e-25f32] {
         let inps = raw.clone().map(|t| {

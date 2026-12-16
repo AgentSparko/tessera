@@ -13,8 +13,9 @@ pub mod trellis_graphs;
 
 pub use check::{opened, qsa_spec, reverse_pages};
 pub use kit::{
-    KnobTarget, as_f32, assert_bad_knobs, bits, close, diff_cos, fixed_src, gpu_runs, grid,
-    has_step, head_rows, retyped, rows_times, rule_step, run_step, test_platform, to_f32, tuned,
+    KnobTarget, any_gpu, as_f32, asked, assert_bad_knobs, assert_cos, bits, close, codes, diff_cos,
+    fixed_src, gpu_runs, grid, has_step, head_rows, logits, m4_pro, m5_max, mock_platform, retyped,
+    rounded, rows_times, rule_step, run_floats, run_on, run_step, test_platform, to_f32, tuned,
 };
 pub use parity::{cuda_gpu, gap, names};
 

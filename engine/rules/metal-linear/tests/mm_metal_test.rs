@@ -7,7 +7,7 @@ use tessera_graph::DimName::{Hidden, Rows, Vocab};
 use tessera_graph::{Act, DType, Dim, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Limits, Pins, Platform, Shape, lower};
+use tessera_lower::{Backend, Device, Limits, Pins, Platform, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -66,7 +66,9 @@ fn pins(name: &str) -> Pins {
 
 #[test]
 fn mm_metal_matches() {
-    let Some(settings) = metal() else { return };
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
     let mut draws = Noise(97);
     let forms = [
         ("f16", false, 64usize, 5e-2f32),
@@ -295,11 +297,7 @@ fn small_tile_select() {
         assert_eq!(step.rule, "mm_metal", "{fname} m={m}");
         assert_eq!(step.kernel.source().entry(), want_entry, "{fname} m={m}");
         assert_eq!(step.kernel.needs().group_bytes, want_smem, "{fname} m={m}");
-        let launch = step.kernel.launches(step).remove(0);
-        let Shape::Grid { across, .. } = launch.shape else {
-            panic!("grid launch");
-        };
-        assert_eq!(across, want_across, "{fname} m={m}");
+        assert_eq!(grid(step).0, want_across, "{fname} m={m}");
     }
     // BF16 wins exact mode and yields under Bf16 compute.
     let dev_f32 = Device::guess(&host()).on(m4.clone()).pinned(pins("bf16"));
@@ -328,7 +326,7 @@ fn small_tile_select() {
     let s_m2 = &lower(&g, 0, &[(Rows, 64)], &dev_bf(bf_plat)).unwrap().steps[0];
     assert_eq!(s_m2.kernel.source().entry(), "mm64_bf16_h16");
     // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
-    let mut tx_p = common::m5_max();
+    let mut tx_p = m5_max();
     tx_p.limits.msl_bfloat = true;
     let g2 = vocab(2048, 2048, 2048, 0);
     for (m, want) in [

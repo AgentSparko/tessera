@@ -8,7 +8,7 @@ use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Compute, Device, Pins, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{Finish, linear_then};
@@ -57,8 +57,7 @@ fn fewrow_plans() {
         assert!(!kernels(g, rows, &favored).contains(&"fewrow_metal_bf16"));
     }
     // Higher `min_rows` still gates rows below it.
-    let mut ten = favored.clone();
-    ten.knobs.parse("fewrow_metal:min_rows=10").unwrap();
+    let ten = tuned(&favored, &["fewrow_metal:min_rows=10"]);
     assert!(!kernels(&g0, 9, &ten).contains(&"fewrow_metal_bf16"));
     let mut bf16 = a;
     bf16.compute = Compute::Bf16;
@@ -69,8 +68,7 @@ fn fewrow_plans() {
         ("fewrow_metal:min_rows=16,rows=24,chip=apple9", false),
         ("fewrow_metal:min_rows=16,rows=12,chip=apple9", true),
     ] {
-        let mut d = favored.clone();
-        d.knobs.parse(spec).unwrap();
+        let d = tuned(&favored, &[spec]);
         assert_eq!(
             kernels(&g, 24, &d).contains(&"fewrow_metal_bf16"),
             want,
@@ -81,7 +79,7 @@ fn fewrow_plans() {
 
 #[test]
 fn fewrow_matches_interp() {
-    let Some(settings) = metal() else {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
         return;
     };
     // AMD GPUs under Metal have no matrix unit.
@@ -109,10 +107,10 @@ fn fewrow_matches_interp() {
         let g = linear(k, n, |_x, p| p);
         let ws = [rounded(
             BF16_FORM,
-            &noise(vec![n as usize, k as usize], &mut draws),
+            &draws.tensor(vec![n as usize, k as usize]),
         )];
         for rows in [8usize, 9, 12, 16, 17, 24, 32] {
-            let x = noise(vec![rows, k as usize], &mut draws);
+            let x = draws.tensor(vec![rows, k as usize]);
             let tile = rows.next_multiple_of(8);
             for (spec, cols, splits) in [
                 (&[][..], 16, 8),
@@ -120,17 +118,15 @@ fn fewrow_matches_interp() {
                 (&["splits=4"], 16, 4),
                 (&["cols=32", "splits=4"], 32, 4),
             ] {
-                let mut dev = base.clone();
-                for knob in spec {
-                    dev.knobs.parse(&format!("fewrow_metal:{knob}")).unwrap();
-                }
+                let knobs: Vec<_> = spec.iter().map(|k| format!("fewrow_metal:{k}")).collect();
+                let dev = tuned(&base, &knobs);
                 let e = format!("fewrow_metal_{tile}_{cols}_{splits}");
                 check(&g, &ws, x.clone(), &dev, &e, 1e-5);
             }
         }
     }
     // Fused post-ops match CPU on Metal.
-    let ws = [rounded(BF16_FORM, &noise(vec![256, 256], &mut draws))];
+    let ws = [rounded(BF16_FORM, &draws.tensor(vec![256, 256]))];
     let fins: [Finish; 4] = [
         |_x, p| p.act(Act::Tanh),
         |_x, p| p.act(Act::Silu),
@@ -140,7 +136,7 @@ fn fewrow_matches_interp() {
     for fin in fins {
         let g = linear(256, 256, fin);
         for rows in [8usize, 16] {
-            let x = noise(vec![rows, 256], &mut draws);
+            let x = draws.tensor(vec![rows, 256]);
             let e = format!("fewrow_metal_{rows}_16_8_p");
             check(&g, &ws, x, &base, &e, 1e-4);
         }

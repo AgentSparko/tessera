@@ -2,12 +2,13 @@
 
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::{DType, DimExpr, DimName, Graph, Op};
+use tessera_graph::{DType, DimExpr, DimName, Graph, Op, Port, Role, TensorType};
 use tessera_interp::Tensor;
-use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Plan, Settings, Shape, Source, Step, lower};
+use tessera_lower::form::{BF16_FORM, Load};
+use tessera_lower::{Device, Limits, Plan, Settings, Shape, Source, Step, Weight, lower};
+use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// `dev` with each `kernel:knob=value` of `knobs`.
 pub fn tuned(dev: &Device, knobs: &[impl AsRef<str>]) -> Device {
@@ -21,6 +22,52 @@ pub fn tuned(dev: &Device, knobs: &[impl AsRef<str>]) -> Device {
 /// The run settings of `backend`, when this build has them.
 pub fn gpu_runs(backend: Backend) -> Option<Settings> {
     runs().into_iter().find(|s| s.gpu() == Some(backend))
+}
+
+/// The first GPU run of any backend, if any.
+pub fn any_gpu() -> Option<Settings> {
+    runs().into_iter().find(|s| s.gpu().is_some())
+}
+
+/// The first output of `plan` with `weights` loaded.
+pub fn run_on(plan: Plan, settings: &Settings, weights: &[Weight], inputs: &[Tensor]) -> Tensor {
+    let mut runner = open(plan, settings).unwrap();
+    for (at, w) in weights.iter().enumerate() {
+        runner.load_weight(at as u32, w).unwrap();
+    }
+    run_step(runner.as_mut(), inputs)
+}
+
+/// `run_on` with float weights.
+pub fn run_floats(plan: Plan, settings: &Settings, weights: &[Tensor], ins: &[Tensor]) -> Tensor {
+    let floats: Vec<Weight> = weights.iter().cloned().map(Weight::Floats).collect();
+    run_on(plan, settings, &floats, ins)
+}
+
+/// `t` rounded through `form`.
+pub fn rounded(form: &dyn Load, t: &Tensor) -> Tensor {
+    Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
+}
+
+/// Random code bytes for `len` bytes.
+pub fn codes(len: usize, draws: &mut Noise) -> Vec<u8> {
+    (0..len).map(|_| (draws.draw() * 256.0) as u8).collect()
+}
+
+/// `got` is finite, with cosine to `want` above `min`.
+pub fn assert_cos(got: &[f32], want: &[f32], min: f32, case: &str) {
+    assert_eq!(got.len(), want.len(), "{case}: length");
+    assert!(got.iter().all(|v| v.is_finite()), "{case}: non-finite");
+    let cos = cosine_f32(got, want);
+    assert!(cos > min, "{case}: cos {cos}");
+}
+
+/// A logits port of `ty`.
+pub fn logits(ty: TensorType) -> Port {
+    Port {
+        role: Role::Logits,
+        ty,
+    }
 }
 
 /// The floats of an F32 or BF16 tensor.
@@ -139,6 +186,58 @@ pub fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> P
         bandwidth: if backend == "cuda" { 1792e9 } else { 256e9 },
         integrated: backend != "cuda",
         memory: 64 << 30,
+    })
+}
+
+/// A mock platform with 20 units and 273 GB/s.
+pub fn mock_platform(backend: &str, arch: &str, name: &str) -> Platform {
+    Platform {
+        backend: backend.into(),
+        arch: arch.into(),
+        name: name.into(),
+        units: 20,
+        bandwidth: 273e9,
+        ..Platform::assumed(Limits::assumed())
+    }
+}
+
+/// An Apple M4 Pro, maybe with MSL bfloat tiles.
+pub fn m4_pro(msl_bfloat: bool) -> Platform {
+    let mut p = mock_platform("metal", "apple9", "Apple M4 Pro");
+    p.limits.msl_bfloat = msl_bfloat;
+    p
+}
+
+/// An Apple M5 Max with Metal 4 tensor ops.
+pub fn m5_max() -> Platform {
+    Platform::new(Asked {
+        backend: "metal",
+        arch: "applegpu_g17s".into(),
+        name: "Apple M5 Max".into(),
+        driver: String::new(),
+        limits: Limits {
+            tensor_ops: true,
+            ..Limits::assumed()
+        },
+        units: 40,
+        bandwidth: 614e9,
+        integrated: true,
+        memory: 0,
+    })
+}
+
+/// A platform named for `arch`, without units or bandwidth.
+pub fn asked(backend: &'static str, arch: &str) -> Platform {
+    Platform::new(Asked {
+        backend,
+        arch: arch.into(),
+        name: arch.into(),
+        driver: String::new(),
+        limits: Limits::assumed(),
+        units: 0,
+        bandwidth: 0.0,
+        integrated: true,
+        memory: 0,
     })
 }
 

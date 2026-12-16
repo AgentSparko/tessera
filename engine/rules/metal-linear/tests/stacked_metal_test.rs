@@ -8,8 +8,9 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::run;
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM as B, F32_FORM as F, FP8_FORM as P, Load as Stored};
-use tessera_lower::{Compute, Device, Pins, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, lower};
 use tessera_metal_linear as _;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -97,7 +98,7 @@ fn stacked_graph(d: [u64; 6], mode: u8) -> Graph {
 }
 
 fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool) {
-    let Some(settings) = metal() else {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
         return;
     };
     let mut draws = Noise(seed);
@@ -107,13 +108,13 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool
         let g = stacked_graph(d, mode);
         let k = if swapped { len } else { width };
         let w_shape = vec![(batches * block_rows) as usize, width as usize];
-        let w_ref = [rounded(w_form, &noise(w_shape, &mut draws))];
+        let w_ref = [rounded(w_form, &draws.tensor(w_shape))];
         let x_shape = if in_swap {
             vec![rows, batches as usize, (k + extra_k) as usize]
         } else {
             vec![batches as usize, rows, (k + extra_k) as usize]
         };
-        let x_ref = [rounded(act_form, &noise(x_shape, &mut draws))];
+        let x_ref = [rounded(act_form, &draws.tensor(x_shape))];
         let want = run(&g, &w_ref, 0, &x_ref).unwrap();
         let mut pins = Pins::all(w_form);
         if act_form.name() != "f32" {
@@ -190,15 +191,27 @@ fn stacked_metal_fuses_views() {
     ];
     check_cases(cases, 97, true, false);
     // Metal 4 matmul2d prefill parity (non-transposed + transposed + view fusion).
-    check_cases(
-        &[
-            ([4, 128, 128, 0, 128, 0], IO, 64, F, B, 2e-2),
-            ([4, 128, 128, 0, 128, 0], IO, 73, F, B, 2e-2),
-            ([8, 192, 128, 0, 128, 64], SW | IO, 64, F, B, 2e-2),
-            ([4, 192, 128, 16, 128, 0], SW | IO, 73, F, B, 2e-2),
-        ],
-        131,
-        true,
-        true,
-    );
+    let tx_cases: &[Case] = &[
+        ([4, 128, 128, 0, 128, 0], IO, 256, F, B, 2e-2),
+        ([4, 128, 128, 0, 128, 0], IO, 265, F, B, 2e-2),
+        ([8, 192, 128, 0, 128, 64], SW | IO, 256, F, B, 2e-2),
+        ([4, 192, 128, 16, 128, 0], SW | IO, 265, F, B, 2e-2),
+    ];
+    let mut m5 = m5_max();
+    m5.limits.msl_bfloat = true;
+    let dev = Device::guess(&host()).on(m5).pinned(Pins::all(B));
+    for &(d, mode, rows, ..) in tx_cases {
+        let at = [(Rows, rows as u64)];
+        let plan = lower(
+            &stacked_graph(d, mode),
+            0,
+            &at,
+            &dev.clone().with_compute(Compute::Bf16),
+        );
+        assert!(
+            plan.unwrap().steps[0].kernel.needs().tensor_ops,
+            "{d:?} {rows}"
+        );
+    }
+    check_cases(tx_cases, 131, true, true);
 }

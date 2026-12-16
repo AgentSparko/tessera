@@ -10,7 +10,7 @@ use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Backend, Compute, Device, Pins, Plan, Platform, Shape, Step, lower};
 use tessera_metal_linear as _;
-use tessera_rule_cases::testing::{head_rows, tuned};
+use tessera_rule_cases::testing::head_rows;
 use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -106,10 +106,10 @@ fn lanes_metal_matches_cpu() {
     ];
     for (k, n) in shapes {
         let g = linear(k, n);
-        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let w = draws.tensor(vec![n as usize, k as usize]);
         for form in [BF16_FORM, F32_FORM] {
             let weights = [rounded(form, &w)];
-            let x_full = [noise(vec![8, k as usize], &mut draws)];
+            let x_full = [draws.tensor(vec![8, k as usize])];
             for rows in [1usize, 4, 8] {
                 parity(&g, form, &weights, &head_rows(&x_full, rows), &[], None);
             }
@@ -129,9 +129,9 @@ fn lanes_metal_fuses_after() {
     ];
     for (k, n, fin) in cases {
         let g = finished(k, n, fin);
-        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let w = draws.tensor(vec![n as usize, k as usize]);
         let weights = [rounded(BF16_FORM, &w)];
-        let x_full = [noise(vec![9, k as usize], &mut draws)];
+        let x_full = [draws.tensor(vec![9, k as usize])];
         let settings = host();
         let device = Device::guess(&settings)
             .favoring("lanes_metal")
@@ -186,7 +186,7 @@ fn metal_picks_lanes_metal() {
     }
     assert!(missed.is_empty(), "missed: {missed:?}");
     for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        let other = favoring_on(platform(backend, arch, arch));
+        let other = favoring_on(mock_platform(backend, arch, arch));
         for (k, n) in [(64, 2304), (2304, 1024)] {
             let plan = lower(&linear(k, n), 0, &[(Rows, 1)], &other).unwrap();
             assert_eq!(lanes_threads(&plan), None, "{backend} 1x{k}->{n}");
@@ -203,9 +203,9 @@ fn multi_row_exact() {
         .pinned(Pins::all(BF16_FORM));
     for (k, n) in [(64, 32), (256, 128), (256, 520), (260, 515)] {
         let g = linear(k, n);
-        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let w = draws.tensor(vec![n as usize, k as usize]);
         let weights = [rounded(BF16_FORM, &w)];
-        let x16 = [noise(vec![16, k as usize], &mut draws)];
+        let x16 = [draws.tensor(vec![16, k as usize])];
         let row0 = |rows: usize| {
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), "lanes_metal_bf16");
@@ -274,7 +274,7 @@ fn knobs_scoped_rows_chip() {
     ];
     let g = linear(2304, 3072);
     let step_threads = |arch: &str, rows: u64| {
-        let dev = tuned(&favoring_on(platform("metal", arch, arch)), &knobs);
+        let dev = tuned(&favoring_on(mock_platform("metal", arch, arch)), &knobs);
         lanes_threads(&lower(&g, 0, &[(Rows, rows)], &dev).unwrap())
     };
     // Matching (rows, chip) applies the scoped knob.
@@ -311,8 +311,8 @@ fn knobs_tuned_parity() {
     ];
     for &(rows, k, n, specs, threads, native) in cases {
         let g = linear(k, n);
-        let w = noise(vec![n as usize, k as usize], &mut draws);
-        let x = [noise(vec![rows, k as usize], &mut draws)];
+        let w = draws.tensor(vec![n as usize, k as usize]);
+        let x = [draws.tensor(vec![rows, k as usize])];
         for form in [BF16_FORM, F32_FORM] {
             let weights = [rounded(form, &w)];
             parity(&g, form, &weights, &x, specs, Some((threads, native)));
@@ -337,7 +337,10 @@ fn cap_follows_matmul() {
         ("lanes_metal:max_rows=1,rows=16,chip=apple9", false),
         ("lanes_metal:max_rows=1,rows=2,chip=apple9", true),
     ] {
-        let d = tuned(&favoring_on(platform("metal", "apple9", "apple9")), &[spec]);
+        let d = tuned(
+            &favoring_on(mock_platform("metal", "apple9", "apple9")),
+            &[spec],
+        );
         let steps = lower(&g, 0, &[(Rows, 16)], &d).unwrap().steps;
         assert_eq!(
             steps.iter().any(|s| s.rule == "lanes_metal"),

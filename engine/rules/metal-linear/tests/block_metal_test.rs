@@ -8,7 +8,7 @@ use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Source, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
@@ -47,25 +47,24 @@ type Run<'a> = (
 );
 
 fn check_runs(split: bool, runs: &[Run]) {
-    let Some(settings) = metal() else {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
         return;
     };
     for &(seed, forms, cases, rows, knobs) in runs {
         let mut draws = Noise(seed);
         for &(k, n) in cases {
             let g = linear(16, k, n);
-            let w = noise(vec![n as usize, k as usize], &mut draws);
+            let w = draws.tensor(vec![n as usize, k as usize]);
             for &name in forms {
                 let form = named(name).unwrap();
                 let weights = [rounded(form, &w)];
                 for &m in rows {
-                    let x = noise(vec![m, k as usize], &mut draws);
-                    let mut device = Device::guess(&settings)
+                    let x = draws.tensor(vec![m, k as usize]);
+                    let device = Device::guess(&settings)
                         .favoring("block_metal")
                         .pinned(Pins::all(form));
-                    for spec in knobs {
-                        device.knobs.parse(&format!("block_metal:{spec}")).unwrap();
-                    }
+                    let specs: Vec<_> = knobs.iter().map(|k| format!("block_metal:{k}")).collect();
+                    let device = tuned(&device, &specs);
                     let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
                     let mut expected = vec![form.suffixed("block_metal")];
                     if split {
@@ -157,14 +156,12 @@ fn split_k_select() {
 }
 
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {
-    let mut dev = Device::guess(&host())
-        .on(asked("metal", arch))
-        .favoring("block_metal")
-        .pinned(Pins::all(named("int4_g32").unwrap()));
-    for spec in specs {
-        dev.knobs.parse(spec).unwrap();
-    }
-    dev
+    let dev = Device::guess(&host()).on(asked("metal", arch));
+    tuned(
+        &dev.favoring("block_metal")
+            .pinned(Pins::all(named("int4_g32").unwrap())),
+        specs,
+    )
 }
 
 fn first_launch(
@@ -180,10 +177,7 @@ fn first_launch(
         Source::Fixed { entry, .. } => entry,
         _ => panic!("expected fixed metal source"),
     };
-    let launch = step.kernel.launches(step).remove(0);
-    let Shape::Grid { across, down, .. } = launch.shape else {
-        panic!("expected grid launch");
-    };
+    let (across, down, _) = grid(step);
     (entry, across, down)
 }
 
@@ -231,11 +225,7 @@ fn knobs_scoped_rows_chip() {
         ("block_metal:splits=3,rows=8,chip=apple9", 8),
     ] {
         let plan = lower(&g, 0, &[(Rows, 16)], &metal_dev("apple9", &[spec])).unwrap();
-        let Shape::Grid { down, .. } = plan.steps[0].kernel.launches(&plan.steps[0])[0].shape
-        else {
-            panic!("expected grid");
-        };
-        assert_eq!(down, want, "{spec}");
+        assert_eq!(grid(&plan.steps[0]).1, want, "{spec}");
     }
 }
 
