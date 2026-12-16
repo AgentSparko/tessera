@@ -206,10 +206,10 @@ TESSERA_FN void rocm_dec_e4m3_body(rocm_dec_smem& sm, const u8* w, const u8* mat
             u32 raw = (K == 4u || lane < TW) ? sm.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
             u32 fa[4];
             trellis::decode_word<K, BOOK>(raw, wm, fa);
-            sm.tile[j][g][p] = rocm_pack_e4m3x2(fa[0]);
-            sm.tile[j][g + 8u][p] = rocm_pack_e4m3x2(fa[1]);
-            sm.tile[j][g][p + 4u] = rocm_pack_e4m3x2(fa[2]);
-            sm.tile[j][g + 8u][p + 4u] = rocm_pack_e4m3x2(fa[3]);
+            sm.tile[j][g][p] = rocm_pack_e4m3x2<BOOK>(fa[0]);
+            sm.tile[j][g + 8u][p] = rocm_pack_e4m3x2<BOOK>(fa[1]);
+            sm.tile[j][g][p + 4u] = rocm_pack_e4m3x2<BOOK>(fa[2]);
+            sm.tile[j][g + 8u][p + 4u] = rocm_pack_e4m3x2<BOOK>(fa[3]);
             asm volatile("" ::: "memory");
             if (lane < 16u) {
                 uint4 q = *reinterpret_cast<const uint4*>(sm.tile[j][lane]);
@@ -812,6 +812,10 @@ extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3(
 extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3_mul1(
     const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
     rocm_dec_e4m3_run<trellis::BOOK_MUL1>(w, dst, n, k, count, bits);
+}
+extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3_p16(
+    const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
+    rocm_dec_e4m3_run<trellis::BOOK_PMUL1X_F16>(w, dst, n, k, count, bits);
 }
 
 #define ROCM_PF_E4M3_DEF(NAME, NT)                                                             \

@@ -175,22 +175,16 @@ fn rocm_softcap_parity() {
         let dev = Device::default().on(env.platform.clone()).pinned(pins);
         let rng = &mut env.draws;
 
-        const ALL: &[(u64, f32, f32, bool)] = &[
-            (1, 4.0, 25.0, false),
-            (4, 6.5, 15.0, true),
-            (16, 4.0, 25.0, false),
-            (32, 4.0, 25.0, false),
-            (65, 5.0, 20.0, false),
-            (4, 6.5, 15.0, false),
-            (8, 4.0, 25.0, false),
-            (9, 3.5, 18.0, false),
-            (1, 4.0, 25.0, true),
-            (100, 4.5, 22.0, false),
+        let all = cases![
+            (1u64, 4.0f32, 25.0f32, false); (4, 6.5, 15.0, true); (16, 4.0, 25.0, false);
+            (32, 4.0, 25.0, false); (65, 5.0, 20.0, false); (4, 6.5, 15.0, false);
+            (8, 4.0, 25.0, false); (9, 3.5, 18.0, false); (1, 4.0, 25.0, true);
+            (100, 4.5, 22.0, false)
         ];
         let cases = if fname == "trellis_mix_pmcgx" {
-            ALL
+            &all[..]
         } else {
-            &ALL[..5]
+            &all[..5]
         };
         for &(m, gcap, ucap, signs_in) in cases {
             let [ex, tk, h, f] = [8usize, 4, 256, 256];
@@ -240,7 +234,8 @@ fn rocm_softcap_parity() {
             let mut runner = open(plan, &env.settings).unwrap();
             load_all(&mut *runner, &ws, &packed);
             let tag = format!("{fname} m={m} gcap={gcap} ucap={ucap}");
-            let tol = [0.9999, f32::INFINITY];
+            let e4m3 = fname.ends_with("f16") && ms * tk > ex * 24;
+            let tol = [if e4m3 { 0.998 } else { 0.9999 }, f32::INFINITY];
             run_close(&mut *runner, &inputs, &want[0], tol, &tag);
         }
     }
@@ -286,109 +281,115 @@ fn rocm_e4m3_pf_parity() {
     let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let make_uni = |bits: usize, r: &mut Noise| trellis_bytes(2 * bits, ex, [k, n], 2, false, r);
+    let put = |b: &[u8]| {
+        let d = ctx.alloc(b.len()).unwrap();
+        ctx.upload(d, b).unwrap();
+        d
+    };
 
     for (bits, bytes) in cases![
         (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)); (2, make_uni(2, &mut rng));
         (3, make_uni(3, &mut rng)); (4, make_uni(4, &mut rng))
     ] {
-        let dw = ctx.alloc(bytes.len()).unwrap();
-        let adj = ctx.alloc(4096).unwrap();
-        ctx.upload(dw, &bytes).unwrap();
+        let (dw, adj) = (put(&bytes), ctx.alloc(4096).unwrap());
         let (su, sv) = (signs(ex * k, &mut rng), signs(ex * n, &mut rng));
-        let dsu = ctx.alloc(su.len() * 4).unwrap();
-        let dsv = ctx.alloc(sv.len() * 4).unwrap();
-        ctx.upload(dsu, &f32_bytes(&su)).unwrap();
-        ctx.upload(dsv, &f32_bytes(&sv)).unwrap();
+        let (dsu, dsv) = (put(&f32_bytes(&su)), put(&f32_bytes(&sv)));
 
-        for (book, bm, pm_entry, gen_entry) in [
-            (2u32, 64usize, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
-            (2, 128, "rocm_pick_pf128_pmcgx", "rocm_pick_pf128_gen"),
-            (1, 64, "rocm_pick_pf64_mul1", "rocm_pick_pf64_gen"),
-            (1, 128, "rocm_pick_pf128_mul1", "rocm_pick_pf128_gen"),
-        ] {
-            let rows = bm * ex - 7;
-            let mt = rows.min(rows / bm + ex + 1);
-            let mlen = 2 + 4 * mt + rows;
-            let pre_len = rows.min(rows / 16 + ex) * 16 * k;
-            let xv: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
-            let ids: Vec<u32> = (0..rows)
-                .map(|r| (rng.word() as usize + r) as u32 % ex as u32)
-                .collect();
-            let dx = ctx.alloc(xv.len() * 4).unwrap();
-            let dids = ctx.alloc(rows * 4).unwrap();
-            let dmeta = ctx.alloc(mlen * 4).unwrap();
-            let dpre = ctx.alloc(pre_len * 2).unwrap();
-            let do_cache = ctx.alloc(rows * n * 4).unwrap();
-            let do_ref = ctx.alloc(rows * n * 4).unwrap();
-            ctx.upload(dx, &f32_bytes(&xv)).unwrap();
-            ctx.upload(dids, &u32_bytes(&ids)).unwrap();
+        for (book, tag) in [(2u32, "pmcgx"), (1, "mul1"), (3, "p16")] {
+            for bm in [64usize, 128] {
+                let rows = bm * ex - 7;
+                let mt = rows.min(rows / bm + ex + 1);
+                let pre_len = rows.min(rows / 16 + ex) * 16 * k;
+                let xv: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+                let ids: Vec<u32> = (0..rows)
+                    .map(|r| (rng.word() as usize + r) as u32 % ex as u32)
+                    .collect();
+                let (dx, dids) = (put(&f32_bytes(&xv)), put(&u32_bytes(&ids)));
+                let [dmeta, dpre, do_cache, do_ref] = [
+                    (2 + 4 * mt + rows) * 4,
+                    pre_len * 2,
+                    rows * n * 4,
+                    rows * n * 4,
+                ]
+                .map(|n| ctx.alloc(n).unwrap());
 
-            let mut ga = KernelArgs::new();
-            ga.device_ptr(dids)
-                .device_ptr(dmeta)
-                .u32(rows as u32)
-                .u32(ex as u32)
-                .u32(0)
-                .u32(bm as u32);
-            launch_grid(ctx, &k_grp, 1, 1, 256, 0, &mut ga).unwrap();
-
-            let mut pa = KernelArgs::new();
-            pa.device_ptr(dx)
-                .device_ptr(dmeta)
-                .device_ptr(dsu)
-                .device_ptr(dpre)
-                .u32(rows as u32)
-                .u32(k as u32)
-                .u32(ex as u32)
-                .u32(1)
-                .u32(bm as u32)
-                .u32(1);
-            launch_grid(ctx, &k_prep, k / 128, mt, 256, 0, &mut pa).unwrap();
-
-            let k_pm = ctx.compile(text, pm_entry).unwrap();
-            let k_gen = ctx.compile(text, gen_entry).unwrap();
-            let run_pf = |kern, out| {
-                let mut a = KernelArgs::new();
-                a.device_ptr(dpre)
-                    .device_ptr(dw)
+                let mut ga = KernelArgs::new();
+                ga.device_ptr(dids)
                     .device_ptr(dmeta)
-                    .device_ptr(dsv)
-                    .device_ptr(dsv)
-                    .device_ptr(out)
                     .u32(rows as u32)
-                    .u32(n as u32)
+                    .u32(ex as u32)
+                    .u32(0)
+                    .u32(bm as u32);
+                launch_grid(ctx, &k_grp, 1, 1, 256, 0, &mut ga).unwrap();
+
+                let mut pa = KernelArgs::new();
+                pa.device_ptr(dx)
+                    .device_ptr(dmeta)
+                    .device_ptr(dsu)
+                    .device_ptr(dpre)
+                    .u32(rows as u32)
                     .u32(k as u32)
                     .u32(ex as u32)
-                    .u32(bits)
-                    .u32(book)
                     .u32(1)
-                    .u32(0)
-                    .f32(0.0);
-                launch_grid(ctx, kern, n / 128, mt, 256, 0, &mut a).unwrap();
-            };
-            run_pf(&k_pm, do_cache);
-            let graph = ctx
-                .capture(|| -> Result<(), tessera_gpukit::Error> {
-                    run_pf(&k_pm, do_cache);
-                    Ok(())
-                })
-                .unwrap();
-            ctx.zero(adj, 4096).unwrap();
-            ctx.replay(&graph).unwrap();
-            run_pf(&k_gen, do_ref);
-            ctx.synchronize().unwrap();
+                    .u32(bm as u32)
+                    .u32(1);
+                launch_grid(ctx, &k_prep, k / 128, mt, 256, 0, &mut pa).unwrap();
 
-            let mut got = vec![0u8; rows * n * 4];
-            let mut want = vec![0u8; rows * n * 4];
-            ctx.download(do_cache, &mut got).unwrap();
-            ctx.download(do_ref, &mut want).unwrap();
-            assert_eq!(
-                got, want,
-                "book={book} bits={bits} bm={bm}: E4M3 cache mismatch"
-            );
+                let k_pm = ctx
+                    .compile(text, &format!("rocm_pick_pf{bm}_{tag}"))
+                    .unwrap();
+                let k_gen = ctx.compile(text, &format!("rocm_pick_pf{bm}_gen")).unwrap();
+                let run_pf = |kern, out| {
+                    let mut a = KernelArgs::new();
+                    a.device_ptr(dpre)
+                        .device_ptr(dw)
+                        .device_ptr(dmeta)
+                        .device_ptr(dsv)
+                        .device_ptr(dsv)
+                        .device_ptr(out)
+                        .u32(rows as u32)
+                        .u32(n as u32)
+                        .u32(k as u32)
+                        .u32(ex as u32)
+                        .u32(bits)
+                        .u32(book)
+                        .u32(1)
+                        .u32(0)
+                        .f32(0.0);
+                    launch_grid(ctx, kern, n / 128, mt, 256, 0, &mut a).unwrap();
+                };
+                run_pf(&k_pm, do_cache);
+                let graph = ctx
+                    .capture(|| -> Result<(), tessera_gpukit::Error> {
+                        run_pf(&k_pm, do_cache);
+                        Ok(())
+                    })
+                    .unwrap();
+                ctx.zero(adj, 4096).unwrap();
+                ctx.replay(&graph).unwrap();
+                run_pf(&k_gen, do_ref);
+                ctx.synchronize().unwrap();
 
-            for p in [dx, dids, dmeta, dpre, do_cache, do_ref] {
-                ctx.free(p);
+                let (mut got, mut want) = (vec![0u8; rows * n * 4], vec![0u8; rows * n * 4]);
+                ctx.download(do_cache, &mut got).unwrap();
+                ctx.download(do_ref, &mut want).unwrap();
+                if book == 3 {
+                    let f = |b: &[u8]| -> Vec<f32> {
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f32::from_le_bytes(c))
+                            .collect()
+                    };
+                    let cos = tessera_testkit::cosine_f32(&f(&got), &f(&want));
+                    assert!(cos > 0.999, "book={book} bits={bits} bm={bm}: cos={cos}");
+                } else {
+                    assert_eq!(got, want, "book={book} bits={bits} bm={bm}: E4M3 mismatch");
+                }
+
+                for p in [dx, dids, dmeta, dpre, do_cache, do_ref] {
+                    ctx.free(p);
+                }
             }
         }
         for p in [adj, dw, dsu, dsv] {

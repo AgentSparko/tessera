@@ -250,16 +250,17 @@ TESSERA_FN u32 rocm_f16_to_e4m3(u32 h) {
 }
 #endif
 
-// Packs two E4M3-rounded f16 values into two E4M3 bytes.
+// Packs two codebook f16 values into two E4M3 bytes.
 template <u32 BOOK = trellis::BOOK_PMCGX>
 TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
-#if defined(__GFX12__)
+#if !defined(__GFX12__)
+    if constexpr (trellis::book_scale<BOOK>() == 1.0f) {
+        return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
+    }
+#endif
     constexpr float bs = trellis::book_scale<BOOK>();
     return prim::to_e4m3x2(prim::from_fp16(static_cast<u16>(h2)) * bs,
                            prim::from_fp16(static_cast<u16>(h2 >> 16u)) * bs);
-#else
-    return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
-#endif
 }
 
 #if defined(__GFX12__)

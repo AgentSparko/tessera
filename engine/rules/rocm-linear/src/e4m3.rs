@@ -1,4 +1,4 @@
-//! E4M3 copies of PMCGX/MUL1 prefill experts, made on first use.
+//! E4M3 copies of PMCGX/MUL1/PMUL1X-F16 prefill experts, made on first use.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -27,6 +27,8 @@ fn pf_slot(name: &str) -> Option<(usize, usize)> {
         "rocm_pick_pf128_pmcgx" => Some((1, 0)),
         "rocm_pick_pf64_mul1" => Some((0, 1)),
         "rocm_pick_pf128_mul1" => Some((1, 1)),
+        "rocm_pick_pf64_p16" => Some((0, 2)),
+        "rocm_pick_pf128_p16" => Some((1, 2)),
         _ => None,
     }
 }
@@ -52,7 +54,7 @@ struct CachedBuf {
 
 #[derive(Clone, Copy)]
 struct ModuleFns {
-    decode: [Handle; 2],
+    decode: [Handle; 3],
     pf: [Handle; 2],
 }
 
@@ -172,13 +174,14 @@ impl State {
         if let Some(&cached) = self.modules.get(&key) {
             return cached;
         }
-        const NAMES: [&CStr; 4] = [
+        const NAMES: [&CStr; 5] = [
             c"rocm_decode_e4m3",
             c"rocm_decode_e4m3_mul1",
+            c"rocm_decode_e4m3_p16",
             c"rocm_pick_pf64_e4m3",
             c"rocm_pick_pf128_e4m3",
         ];
-        let mut handles = [std::ptr::null_mut(); 4];
+        let mut handles = [std::ptr::null_mut(); 5];
         for (i, name) in NAMES.iter().enumerate() {
             let Ok(h) = raw.function(module, name) else {
                 self.modules.insert(key, None);
@@ -187,8 +190,8 @@ impl State {
             handles[i] = h;
         }
         let fns = ModuleFns {
-            decode: [handles[0], handles[1]],
-            pf: [handles[2], handles[3]],
+            decode: [handles[0], handles[1], handles[2]],
+            pf: [handles[3], handles[4]],
         };
         self.modules.insert(key, Some(fns));
         Some(fns)

@@ -116,8 +116,10 @@ fn check_picked_trellis(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes))]);
     let tag = format!("{fname} p={post} s={side} m={m} {names:?}");
-    let gfx12_pf = env.platform.arch.starts_with("gfx12") && want_prefix == "rocm_picked_pf";
-    let tol = [if gfx12_pf { 0.999 } else { 0.9999 }, f32::INFINITY];
+    let fp8 = want_prefix == "rocm_picked_pf"
+        && (env.platform.arch.starts_with("gfx12")
+            || (fname.ends_with("f16") && ms * top_k > experts * 24));
+    let tol = [if fp8 { 0.999 } else { 0.9999 }, f32::INFINITY];
     run_close(&mut *runner, &inputs, &want[0], tol, &tag);
 }
 
