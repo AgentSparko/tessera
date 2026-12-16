@@ -94,6 +94,7 @@ enum RocmMmForm {
     Int4,
     Q4_0,
     Mxfp8,
+    Q8_0,
 }
 
 impl RocmMmForm {
@@ -130,6 +131,7 @@ impl RocmMmForm {
             RocmMmForm::Int4 => mm_tile_entry!("rocm_mm_int4", bm, bn, split),
             RocmMmForm::Q4_0 => mm_tile_entry!("rocm_mm_q4_0", bm, bn, split),
             RocmMmForm::Mxfp8 => mm_tile_entry!("rocm_mm_mxfp8", bm, bn, split),
+            RocmMmForm::Q8_0 => mm_tile_entry!("rocm_mm_q8_0", bm, bn, split),
         }
     }
 
@@ -146,6 +148,8 @@ impl RocmMmForm {
             (RocmMmForm::Q4_0, true) => "rocm_mm_q4_0_sk",
             (RocmMmForm::Mxfp8, false) => "rocm_mm_mxfp8",
             (RocmMmForm::Mxfp8, true) => "rocm_mm_mxfp8_sk",
+            (RocmMmForm::Q8_0, false) => "rocm_mm_q8_0",
+            (RocmMmForm::Q8_0, true) => "rocm_mm_q8_0_sk",
         }
     }
 
@@ -160,7 +164,7 @@ impl RocmMmForm {
             return if bm == 64 { 48 * 1024 } else { 64 * 1024 };
         }
         match (self, bm, bn) {
-            (RocmMmForm::Mxfp8, 16, _) => 10 * 1024,
+            (RocmMmForm::Mxfp8 | RocmMmForm::Q8_0, 16, _) => 10 * 1024,
             (RocmMmForm::Bf16 | RocmMmForm::F16 | RocmMmForm::Int4 | RocmMmForm::Q4_0, 16, _) => {
                 20 * 1024
             }
@@ -457,7 +461,7 @@ fn mm_tile(kind: RocmMmForm, m: usize, n: usize, k: usize, wide_n_min: usize) ->
         } else {
             (64, 64)
         }
-    } else if matches!(kind, RocmMmForm::Mxfp8) {
+    } else if matches!(kind, RocmMmForm::Mxfp8 | RocmMmForm::Q8_0) {
         if m >= 64 && n >= 128 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
             (64, 128)
         } else {
@@ -482,7 +486,7 @@ fn mm_bk(kind: RocmMmForm, bm: usize, iu8: bool, rdna4: bool) -> usize {
     {
         128
     } else if kind.is_half()
-        || matches!(kind, RocmMmForm::Mxfp8)
+        || matches!(kind, RocmMmForm::Mxfp8 | RocmMmForm::Q8_0)
         || (rdna4 && matches!(kind, RocmMmForm::Int4 | RocmMmForm::Q4_0))
     {
         64
@@ -698,7 +702,7 @@ fn rocm_mm_ks(
     }
     let min_chunks = if bk == 64 { 16 } else { 32 };
     let div = if bk == 64 { 2 } else { 4 };
-    if matches!(kind, RocmMmForm::Mxfp8) && bm == 16 {
+    if matches!(kind, RocmMmForm::Mxfp8 | RocmMmForm::Q8_0) && bm == 16 {
         if chunks < min_chunks || base >= 128 {
             return 1;
         }
@@ -742,9 +746,10 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
         "int4_g32" => (RocmMmForm::Int4, 32),
         "q4_0" => (RocmMmForm::Q4_0, 32),
         "mxfp8" => (RocmMmForm::Mxfp8, 32),
+        "q8_0" => (RocmMmForm::Q8_0, 32),
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports f32, f16, bf16, int4_g32, q4_0, mxfp8)"
+                "weight form {other} (supports f32, f16, bf16, int4_g32, q4_0, mxfp8, q8_0)"
             )));
         }
     };

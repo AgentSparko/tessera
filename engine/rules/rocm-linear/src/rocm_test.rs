@@ -100,8 +100,8 @@ fn rocm_sources_list_entries() {
     for form in ["rocm_mm_int4, false", "rocm_mm_q4_0, true"] {
         assert!(lin.contains(&format!("ROCM_MM_INT4_FORM({form})")));
     }
-    for r in [16, 64, 128] {
-        assert!(lin.contains(&format!("rocm_mm_mxfp8_r{r}")));
+    for form in ["rocm_mm_mxfp8, 1u", "rocm_mm_q8_0, 2u"] {
+        assert!(lin.contains(&format!("ROCM_MM_BYTE8_FORM({form})")));
     }
     let moe = rocm_moe_source();
     for k in "pmcgx_t gen grp_pmcgxt grp_gen group prep reduce".split(' ') {
@@ -291,6 +291,7 @@ fn rocm_rdna3_selection() {
         ("int4_g32", 4096, 12288),
         ("q4_0", 2560, 2560),
         ("mxfp8", 2048, 2048),
+        ("q8_0", 2048, 2048),
     ] {
         let dev = Device::default()
             .on(rdna.clone())
@@ -688,6 +689,7 @@ fn rocm_gpu_parity() {
         ("int4_g32", 512, 2048),
         ("q4_0", 512, 256),
         ("mxfp8", 1024, 512),
+        ("q8_0", 1024, 512),
     ] {
         for m in [1u64, 16, 64, 256] {
             check_gpu_case(fname, [m, k, n], 0.9995, &mut env);

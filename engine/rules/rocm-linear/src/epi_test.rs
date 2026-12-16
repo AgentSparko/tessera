@@ -281,6 +281,7 @@ fn rocm_rdna4_selection() {
         ("int4_g32", 512, 2048),
         ("q4_0", 512, 256),
         ("mxfp8", 1024, 512),
+        ("q8_0", 1024, 512),
     ] {
         let (dev, g) = (dev_of(&rdna4, fname), linear(&rows, k, n));
         for m in [1u64, 16, 64, 256] {
@@ -299,6 +300,10 @@ fn rocm_rdna4_selection() {
             ("mxfp8", 5120, 2048, "rocm_g12_mxfp8_r2"),
             ("mxfp8", 4096, 4096, "rocm_g12_mxfp8_r4"),
             ("mxfp8", 17408, 5120, "rocm_g12_mxfp8"),
+            ("q8_0", 4096, 128, "rocm_g12_q80_narrow"),
+            ("q8_0", 5120, 2048, "rocm_g12_q80_r2"),
+            ("q8_0", 4096, 4096, "rocm_g12_q80_r4"),
+            ("q8_0", 17408, 5120, "rocm_g12_q80"),
         ] {
             let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev_of(&plat, fname)).unwrap();
             let k0 = &plan.steps[0].kernel;

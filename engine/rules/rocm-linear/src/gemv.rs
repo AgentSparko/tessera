@@ -1,4 +1,4 @@
-//! RDNA 3/3.5/4 vectorized INT4, Q4_0, and MXFP8 decode GEMV.
+//! RDNA 3/3.5/4 vectorized INT4, Q4_0, MXFP8, and Q8_0 GEMV.
 
 use crate::{plan_target, rocm_source};
 use tessera_device::{f32_only, rocm_rule};
@@ -22,6 +22,7 @@ enum G12Form {
     Int4,
     Q40,
     Mxfp8,
+    Q80,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,6 +47,7 @@ macro_rules! g12_entries {
 const INT4_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_int4");
 const Q40_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_q40");
 const MXFP8_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_mxfp8");
+const Q80_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_q80");
 
 struct G12Spec {
     entry: &'static str,
@@ -67,13 +69,14 @@ fn spec(form: G12Form, shape: G12Shape, n: usize) -> G12Spec {
         G12Form::Int4 => (&INT4_ENTRIES, "rocm_gemv_int4_g32", 148),
         G12Form::Q40 => (&Q40_ENTRIES, "rocm_gemv_q4_0", 148),
         G12Form::Mxfp8 => (&MXFP8_ENTRIES, "rocm_gemv_mxfp8", 268),
+        G12Form::Q80 => (&Q80_ENTRIES, "rocm_gemv_q8_0", 276),
     };
     let pad = if shape == G12Shape::Narrow { 4 } else { 0 };
     let scale = (rows.max(2) / 2) as f64;
-    let (shared, e4m3) = if form == G12Form::Mxfp8 {
-        (scale, 2.0 * scale)
-    } else {
-        (0.5625 * scale, 0.0)
+    let (shared, e4m3) = match form {
+        G12Form::Mxfp8 => (scale, 2.0 * scale),
+        G12Form::Q80 => (scale, 0.0),
+        _ => (0.5625 * scale, 0.0),
     };
     G12Spec {
         entry: entries[idx],
@@ -207,6 +210,7 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         "int4_g32" => G12Form::Int4,
         "q4_0" => G12Form::Q40,
         "mxfp8" => G12Form::Mxfp8,
+        "q8_0" => G12Form::Q80,
         _ => return None,
     };
     if tree.node(at).form.name() != "f32"
