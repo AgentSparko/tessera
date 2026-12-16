@@ -118,12 +118,13 @@ fn open_ranked_dflash(
     g: &Graph,
     seed: u64,
     ctx: usize,
+    block: usize,
     causal: bool,
     at: (&Recipe, &Settings),
     sums: Box<dyn Transport>,
 ) -> Drafter {
     let place = two_place(false);
-    let mut dr = Drafter::open_ranked(g.clone(), ctx, 4, 0, at, place, sums, None).unwrap();
+    let mut dr = Drafter::open_ranked(g.clone(), ctx, block, 0, at, place, sums, None).unwrap();
     dr.set_causal(causal);
     dr.load(&float_weights(g, seed)).unwrap();
     dr
@@ -182,6 +183,22 @@ pub fn open_tp_dflash<C: Transport + 'static>(
     open_tp_dflash_on(target, d, ctx, causal, at, links)
 }
 
+/// Opens a 2-rank TP target and block DFlash drafter pair.
+pub(crate) fn open_tp_dflash_block<C: Transport + 'static>(
+    target: (&Graph, u64),
+    d: (&Graph, u64),
+    ctx: usize,
+    block: usize,
+    causal: bool,
+    settings: &Settings,
+    links: (Box<dyn Transport>, C),
+) -> (Engine, Drafter) {
+    let at = (&Recipe::default(), settings);
+    open_tp_with(target, ctx, false, settings, links, |ds| {
+        open_ranked_dflash(d.0, d.1, ctx, block, causal, at, ds)
+    })
+}
+
 /// Opens a 2-rank TP DFlash pair on a 48-row context.
 pub fn open_tp_pair<C: Transport + 'static>(
     target: (&Graph, u64),
@@ -202,7 +219,7 @@ pub(super) fn open_tp_dflash_on<C: Transport + 'static>(
     links: (Box<dyn Transport>, C),
 ) -> (Engine, Drafter) {
     open_tp_with(target, ctx, false, s, links, |ds| {
-        open_ranked_dflash(d_graph, d_seed, ctx, causal, (r, s), ds)
+        open_ranked_dflash(d_graph, d_seed, ctx, 4, causal, (r, s), ds)
     })
 }
 
@@ -243,6 +260,7 @@ pub(super) fn open_tp_dual<C: Transport + 'static>(
             d_graph,
             d_seed,
             ctx,
+            4,
             false,
             (&Recipe::default(), settings),
             ds,

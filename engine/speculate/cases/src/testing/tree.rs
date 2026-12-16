@@ -1,5 +1,6 @@
 //! End-to-end MLA+DSA and KFly lattice tree-verify speculative parity tests.
 
+use super::helpers::open_tp_dflash_block;
 use crate::testing::{open_drafter, open_tp_dflash, spec_events, target_spec};
 use tessera_engine::testing::{
     argmax_rows, collect_ids, host_settings, loopback_links, open_engine, req, row,
@@ -526,7 +527,10 @@ fn bailing_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt
     layout_rounds((&g, &w, ctx), (&recipe, settings), prompt, tw);
 }
 
-fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
+fn bailing_dflash2_parts(
+    block: u64,
+    causal: bool,
+) -> (Graph, Graph, Vec<Tensor>, Vec<Tensor>, usize) {
     let ctx = 48usize;
     let mut cfg = bailing::Config::small();
     (cfg.base.stack.max_seqs, cfg.base.stack.max_context) = (1, ctx as u64);
@@ -537,8 +541,8 @@ fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
         cfg.base.stack.layers,
         false,
     );
-    let mut dc = dflash::Config::toy(&spec, 4, 0, 1, ctx as u64);
-    dc.causal = true;
+    let mut dc = dflash::Config::toy(&spec, block, 0, 1, ctx as u64);
+    dc.causal = causal;
     dc.conv = Some(dflash::ConvConfig {
         taps: 2,
         group_size: 4,
@@ -553,6 +557,11 @@ fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
         dflash::stepper::<Norm>(&dc),
     );
     let (tw, dw) = (weights(&tg, &mut Noise(61)), weights(&dg, &mut Noise(67)));
+    (tg, dg, tw, dw, ctx)
+}
+
+fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
+    let (tg, dg, tw, dw, ctx) = bailing_dflash2_parts(4, true);
     let pr = [3u32, 9, 4, 11, 2, 7];
     let recipe = Recipe {
         pins: Pins::all(F32_FORM),
@@ -573,8 +582,16 @@ fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
         (collect_ids(&evs), lps(&evs), st.drafted)
     };
     let (gl, _, _) = run(0, false, 0, req(&pr, 10));
+    let win = tessera_engine::SpecStats::metrics_window();
     let (gt, _, gd) = run(12, false, 0, req(&pr, 10));
+    let m = win.finish();
     assert!(gd > 0 && gt == gl);
+    assert!(
+        m["tessera:spec_tree_nodes_total"] > 0
+            && m["tessera:spec_draft_us_total"] > 0
+            && m["tessera:spec_verify_us_total"] > 0,
+        "{m:?}"
+    );
     let sreq = || {
         let mut r = req(&pr, 8);
         r.sampling = Sampling {
@@ -594,6 +611,45 @@ fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
     assert!(clp.len() == ctp.len() && clp.iter().zip(&ctp).all(|(a, b)| (a - b).abs() <= 5e-4));
 }
 
+fn bailing_dflash2_tp(settings: &Settings, layout: &'static dyn kept::Layout) {
+    let (tg, dg, tw, dw, ctx) = bailing_dflash2_parts(8, false);
+    let pr = [3u32, 9, 4, 11, 2, 7];
+    let recipe = Recipe {
+        pins: Pins::all(F32_FORM),
+        kept: layout,
+        ..Recipe::default()
+    };
+    let mut t = open_engine(&tg, &tw, ctx, &recipe, settings);
+    let mut d = open_drafter(&dg, &dw, ctx, 8, 0, settings);
+    assert!(t.has_tree_verify() && d.has_lattice());
+    let mut sp = Speculate::new(&mut t, &mut d)
+        .unwrap()
+        .with_knobs(knob(0, false, 0));
+    let (bevs, _) = spec_events(|e| sp.generate(req(&pr, 8), e));
+    let base = collect_ids(&bevs);
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let (tg1, dg1, sc) = (tg.clone(), dg.clone(), settings.clone());
+    let fol = std::thread::spawn(move || {
+        let lk = (Box::new(s1) as _, c1);
+        let (mut te, mut dr) = open_tp_dflash_block((&tg1, 61), (&dg1, 67), ctx, 8, false, &sc, lk);
+        Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
+    });
+    let lk = (Box::new(s0) as _, c0);
+    let (mut te0, mut dr0) =
+        open_tp_dflash_block((&tg, 61), (&dg, 67), ctx, 8, false, settings, lk);
+    let win = tessera_engine::SpecStats::metrics_window();
+    let mut sp = Speculate::new(&mut te0, &mut dr0)
+        .unwrap()
+        .with_knobs(knob(12, false, 0));
+    let (evs, st) = spec_events(|e| sp.generate(req(&pr, 8), e));
+    let m = win.finish();
+    drop(sp);
+    te0.dismiss().unwrap();
+    fol.join().unwrap();
+    assert!(st.drafted > 0 && collect_ids(&evs) == base);
+    assert!(m["tessera:spec_tree_nodes_total"] > 0, "{m:?}");
+}
+
 /// Verifies Ling-3.2-Flash KDA+MLA tree-verify parity, compaction, and DFlash2 drafting.
 pub fn run_bailing_tree() {
     let dense = [3u32, 9, 4, 11, 2, 7];
@@ -603,4 +659,5 @@ pub fn run_bailing_tree() {
         bailing_dflash2(&settings, kept::DENSE);
         bailing_dflash2(&settings, &kept::PAGED16);
     }
+    bailing_dflash2_tp(&host_settings(), kept::DENSE);
 }

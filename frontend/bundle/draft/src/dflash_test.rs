@@ -15,7 +15,6 @@ use tessera_engine::trellis::{Codebook, form_for};
 use tessera_engine::{Norm, PathSeg};
 
 struct Mock(Vec<Slice>);
-
 impl Offer for Mock {
     fn slices(&self) -> Vec<Slice> {
         self.0.clone()
@@ -30,11 +29,9 @@ impl Offer for Mock {
         Ok(format!("{name}:{axis}:{}:{}", range.0, range.1).into_bytes())
     }
 }
-
 fn sl(name: impl Into<String>, shape: &[usize]) -> Slice {
     slf(name, shape, Stored::BF16)
 }
-
 fn target(vocab: u64, hidden: u64) -> TargetSpec {
     TargetSpec {
         vocab,
@@ -43,7 +40,6 @@ fn target(vocab: u64, hidden: u64) -> TargetSpec {
         tied: false,
     }
 }
-
 fn draft_slices(layers: usize) -> Vec<Slice> {
     let mut out = vec![
         sl("fc.weight", &[64, 128]),
@@ -69,7 +65,6 @@ fn draft_slices(layers: usize) -> Vec<Slice> {
     }
     out
 }
-
 fn read_cfg(json: &str, target: &TargetSpec) -> Config {
     let offer = Offered::parse("config.json", json).unwrap();
     let mut keys = Keys::new(std::slice::from_ref(&offer));
@@ -77,7 +72,6 @@ fn read_cfg(json: &str, target: &TargetSpec) -> Config {
     keys.finish().unwrap();
     cfg
 }
-
 fn bridge_slices() -> Vec<Slice> {
     let mut d = draft_slices(2);
     let extra: &[(&str, &[usize])] = &[
@@ -95,7 +89,6 @@ fn bridge_slices() -> Vec<Slice> {
     }
     d
 }
-
 #[test]
 fn config_and_names() {
     assert_eq!(default_layers(36, 5), vec![1, 9, 17, 25, 33]);
@@ -117,7 +110,6 @@ fn config_and_names() {
     assert_eq!(claims.len(), graph.weights.len());
     assert_eq!(claims[0].name, "model.embed_tokens.weight");
     assert_eq!(claims.last().unwrap().name, "lm_head.weight");
-
     let json2 = r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-5,"rope_parameters":{"rope_theta":1e6},"is_causal":false,"use_sliding_window":true,"sliding_window":2048,"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"mask_token_id":99,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
     let cfg2 = read_cfg(json2, &target);
     assert!(!cfg2.causal && cfg2.sliding_window == Some(2048));
@@ -139,7 +131,6 @@ fn config_and_names() {
     let (a2, b2) = (Mock(d2), Mock(tgt.clone()));
     let claims2 = names::resolve(&g2, &Overlay::new(&a2, &b2).slices(), &[&extra]).unwrap();
     assert_eq!(claims2.len(), g2.weights.len());
-
     let json3 = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":99,"target_layer_ids":[1,5],"selected_prefix_code_bridge":{"code_size":32,"rank":16,"eps":1e-6},"selected_prefix_last_write_refine":{"head_topk":4}}}"#;
     let cfg3 = read_cfg(json3, &target);
     assert!(cfg3.causal && cfg3.bridge.is_some());
@@ -158,7 +149,6 @@ fn config_and_names() {
         ov3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
         b"lm_head.weight:0:64:64"
     );
-
     let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"layer_types":["sliding_attention","sliding_attention"],"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
     let cfg4 = read_cfg(json4, &target);
     assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8 && cfg4.causal);
@@ -429,7 +419,6 @@ fn melded_offer_and_rules() {
         st.f32(name, shape, &vals);
     }
     st.write(&path);
-
     let f_direct = open_melded(&path).unwrap().expect("direct");
     let f_dir = open_melded(&dir).unwrap().expect("dir");
     let target = target(256, 64);
@@ -443,7 +432,6 @@ fn melded_offer_and_rules() {
     assert_eq!(&f2[0..36], &fc_full[18..54]);
     assert!(melded.raw_span("fc.weight").unwrap().is_none());
     assert_eq!(melded.raw_span("norm.weight").unwrap().unwrap().shape, [64]);
-
     let tgt = Mock(vec![
         sl("model.llm.embed.weight", &[256, 64]),
         sl("model.llm.embed_norm.weight", &[64]),
@@ -457,7 +445,6 @@ fn melded_offer_and_rules() {
         !ovs.iter()
             .any(|s| s.name == "model.llm.norm.weight" || s.name.contains("visual"))
     );
-
     let offered = Offered::value("melded", json);
     let mut keys = Keys::new(std::slice::from_ref(&offered));
     let cfg = Config::read(&mut keys, &target, 1, 64);
@@ -604,6 +591,18 @@ fn check_host_embed() {
     std::fs::rename(&tmp, &mp).unwrap();
     let got1 = own_s.fill_tokens(&[1], 1).unwrap();
     assert_eq!(got1.floats().unwrap(), &own_v[8..16]);
+    let mut bv = St::default();
+    bv.meta(serde_json::json!({"format": "exlr8-v4"}));
+    bv.raw("model.word_embeddings.weight", "BF16", &[4, 8], &bf);
+    bv.zeros("lm_head.weight", "F32", &[4, 8]);
+    bv.write(&dir.join("dense/exlr8-vocab.safetensors"));
+    let b_off = offer(&dir, None).unwrap();
+    let bo = Overlay::new(&d_off, b_off.as_ref());
+    let br = shared_rules(&bo.slices());
+    let ple = he(&cfg, &ov, &[], &bo, &br).unwrap().unwrap();
+    let mut sb = PleStore::open(ple).unwrap();
+    let got = sb.fill_tokens(&[2], 1).unwrap();
+    assert_eq!(got.floats().unwrap(), &vals[16..24]);
 }
 
 #[test]
@@ -621,6 +620,7 @@ fn check_word_embed() {
     assert_eq!(c.len(), g.weights.len());
     assert_eq!(c[0].name, "model.word_embeddings.weight");
 }
+
 #[test]
 fn bailing_word_embed() {
     check_word_embed();
