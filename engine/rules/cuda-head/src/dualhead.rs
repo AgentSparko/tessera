@@ -18,6 +18,7 @@ mod base {
     use tessera_lower::{Draft, T, Tree};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "dualhead";
         abstract {}
         concrete {
             warps: DH_WARPS = 8, knob 1..=32;

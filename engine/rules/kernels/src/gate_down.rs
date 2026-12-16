@@ -27,6 +27,7 @@ tessera_lower::knob_table! {
 }
 
 tessera_lower::kernel_base! {
+    kernel "gate_down";
     abstract {
         name: &'static str,
         // Small F32, mid MX8, and large MX8 entries.

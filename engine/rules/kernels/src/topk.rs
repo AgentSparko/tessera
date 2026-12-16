@@ -49,6 +49,7 @@ tessera_lower::knob_table! {
 }
 
 tessera_lower::kernel_base! {
+    kernel "topk";
     abstract {
         // Names for hist, filter, finish, row, wide and full.
         names: [&'static str; 6],

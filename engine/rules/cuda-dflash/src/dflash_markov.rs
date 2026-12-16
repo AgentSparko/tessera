@@ -51,6 +51,7 @@ pub(crate) mod base {
     use tessera_lower::{Draft, T, Tree};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "dflash_markov";
         abstract {}
         concrete { dm_threads: DM_THREADS = 128; }
     }

@@ -19,6 +19,7 @@ const MAX_ROWS: usize = 1 << 24;
 const MAX_DIM: usize = 1 << 20;
 
 kernel_file! {
+    kernel = "hc_mix",
     file = "hc_mix.cu",
     rule = "cuda_hc_down_inject",
     check = check_hc_down_inject,

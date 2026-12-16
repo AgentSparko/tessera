@@ -15,7 +15,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use tessera_codegen::guards;
 use tessera_engine_settings::Backend;
-use tessera_graph::same_text;
+#[doc(hidden)]
+pub use tessera_graph::same_text;
 use tessera_steps::{Needs, define_prefix, prefixed};
 
 /// Lanes in one group of a kernel file's threads.
@@ -630,11 +631,14 @@ macro_rules! kernel_base {
             self.0.0[SLOT].expect(concat!("the text reads `", stringify!($define), "`"))
         }
     };
-    (abstract $abstract:tt concrete { $($lines:tt)* }) => {
-        $crate::kernel_base!(@split [$abstract {}] [] [] $($lines)*);
+    (kernel $kernel:literal; abstract $abstract:tt concrete { $($lines:tt)* }) => {
+        $crate::kernel_base!(@split [$kernel $abstract {}] [] [] $($lines)*);
     };
-    (abstract $abstract:tt default $default:tt concrete { $($lines:tt)* }) => {
-        $crate::kernel_base!(@split [$abstract $default] [] [] $($lines)*);
+    (
+        kernel $kernel:literal;
+        abstract $abstract:tt default $default:tt concrete { $($lines:tt)* }
+    ) => {
+        $crate::kernel_base!(@split [$kernel $abstract $default] [] [] $($lines)*);
     };
     // A line with `:` declares a value.
     (
@@ -658,9 +662,10 @@ macro_rules! kernel_base {
             [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*
         );
     };
-    (@split [$abstract:tt $default:tt] [$($decl:tt)*] [$($entry:tt)*]) => {
+    (@split [$kernel:literal $abstract:tt $default:tt] [$($decl:tt)*] [$($entry:tt)*]) => {
         $crate::kernel_base! {
             @emit
+            kernel $kernel
             abstract $abstract
             default $default
             concrete { $($decl)* }
@@ -669,6 +674,7 @@ macro_rules! kernel_base {
     };
     (
         @emit
+        kernel $kernel:literal
         abstract { $($aname:ident : $aty:ty),* $(,)? }
         default { $($dname:ident : $dty:ty = $dbase:expr ;)* }
         concrete {
@@ -690,23 +696,25 @@ macro_rules! kernel_base {
                 };
             }
         };
+        const _: () = assert!(
+            $crate::module::same_text($kernel, $crate::module::stem(file!())),
+            concat!("kernel \"", $kernel, "\" is not the file stem"),
+        );
         $($(
-            const _: () = {
-                $crate::scatter! {
-                    #[scatter($crate::KNOBS)]
-                    static KNOB: $crate::Knob = $crate::Knob {
-                        kernel: $crate::module::stem(file!()),
-                        name: stringify!($cname),
-                        least: *$range.start(),
-                        most: *$range.end(),
-                        default: match $crate::kernel_base!(@unset $($unset)?) {
-                            true => None,
-                            false => Some($default as u64),
-                        },
-                        legacy_env: None,
-                    };
+            $crate::register! {
+                [$crate::KNOBS]: ByName<$crate::Knob>,
+                concat!($kernel, ":", stringify!($cname)) => $crate::Knob {
+                    kernel: $kernel,
+                    name: stringify!($cname),
+                    least: *$range.start(),
+                    most: *$range.end(),
+                    default: match $crate::kernel_base!(@unset $($unset)?) {
+                        true => None,
+                        false => Some($default as u64),
+                    },
+                    legacy_env: None,
                 }
-            };
+            }
         )?)*
 
         /// The number of concrete values.

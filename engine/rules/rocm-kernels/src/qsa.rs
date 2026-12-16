@@ -29,6 +29,7 @@ mod base {
     use tessera_lower::{Draft, T, Tree};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "qsa";
         abstract {}
         concrete {
             key_threads: RQ_KEY_THREADS = 128;

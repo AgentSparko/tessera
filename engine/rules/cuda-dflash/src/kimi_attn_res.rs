@@ -99,6 +99,7 @@ mod base {
     const REQ: &[&str] = &["warps", "trips"];
 
     tessera_kernel_registry::kernel_base! {
+        kernel "kimi_attn_res";
         abstract {}
         concrete {
             warps: KAR_WARPS = 16, knob 1..=32;

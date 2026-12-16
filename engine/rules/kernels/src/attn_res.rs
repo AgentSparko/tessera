@@ -19,6 +19,7 @@ tessera_lower::knob_table! {
 }
 
 tessera_lower::kernel_base! {
+    kernel "attn_res";
     abstract {
         // Kernel names for one and three queries.
         names: [&'static str; 2],

@@ -214,6 +214,7 @@ macro_rules! device_module {
 #[macro_export]
 macro_rules! kernel_file {
     (
+        kernel = $kernel:literal,
         file = $file:literal,
         rule = $rule:literal,
         check = $check:ident,
@@ -231,6 +232,7 @@ macro_rules! kernel_file {
             use $crate::__lower::{Draft, T, Tree};
 
             $crate::__lower::kernel_base! {
+                kernel $kernel;
                 abstract {}
                 concrete {
                     $($name: $define = $value $(, knob $lo..=$hi)?;)*

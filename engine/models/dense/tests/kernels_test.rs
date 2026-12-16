@@ -418,6 +418,9 @@ fn kernel_files_agree() {
     assert!(forms.mode == "ByName" && (forms.keys)().iter().any(|k| k == "e4m3"));
     assert_eq!(tessera_lower::module::faults(), none);
     assert_eq!(tessera_lower::knob_faults(), none);
+    for k in tessera_lower::KNOBS.iter() {
+        assert_eq!(k.keys[0], format!("{}:{}", k.kernel, k.name));
+    }
     assert_eq!(tessera_codegen::guards::bare_bounds_in(&rules), none);
     let split = ["cuda-kernels", "rocm-kernels", "metal-kernels"];
     assert_eq!(tessera_lower::module::orphans(&rules, &split), none);

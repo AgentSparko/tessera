@@ -24,6 +24,7 @@ mod base {
     use tessera_lower::{Draft, T, Tree};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "ssm_ssd";
         abstract {}
         concrete {
             waves: RSM_SSD_WAVES = 0, knob 1..=16, unset;

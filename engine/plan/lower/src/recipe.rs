@@ -10,7 +10,8 @@ use std::path::Path;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{Composite, DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
 pub use tessera_kernel_registry::{
-    KNOB_TABLES, Knob, KnobRead, KnobTable, Knobs, find_knob, knob_faults, knobs, register_knob,
+    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, knob_faults, knobs,
+    register_knob,
 };
 
 /// Operand precision a matrix unit may round to.

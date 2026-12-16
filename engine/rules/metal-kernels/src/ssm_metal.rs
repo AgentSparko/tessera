@@ -11,6 +11,7 @@ use tessera_lower::{
 };
 
 crate::metal_module! {
+    kernel = "ssm_metal",
     file = "ssm_metal.metal",
     rule = "metal_ssm",
     check = propose,

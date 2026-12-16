@@ -8,7 +8,8 @@ pub mod table;
 mod table_test;
 
 pub use table::{Entry, Target};
-pub use tessera_registry::scatter;
+#[doc(hidden)]
+pub use tessera_registry::{register, scatter};
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,8 +27,9 @@ pub struct Knob {
     pub legacy_env: Option<&'static str>,
 }
 
-tessera_registry::adopt! {
-    pub static KNOBS: ByName<Knob>, key |k| format!("{}:{}", k.kernel, k.name);
+tessera_registry::registry! {
+    /// Every static knob, by `kernel:name`.
+    pub static KNOBS: ByName<Knob>;
 }
 
 /// Built-in plan override entries declared by one `knob_table!` block.
@@ -51,7 +53,7 @@ pub fn register_knob(knob: Knob) {
         .lock()
         .expect("knobs");
     let same = |k: &Knob| k.kernel == knob.kernel && k.name == knob.name;
-    if KNOBS.iter().any(same) {
+    if KNOBS.iter().any(|k| same(&k.value)) {
         return;
     }
     if let Some(slot) = guard
@@ -66,7 +68,7 @@ pub fn register_knob(knob: Knob) {
 
 /// Every registered knob, static and guest, by kernel and name.
 pub fn knobs() -> Vec<Knob> {
-    let mut all: Vec<Knob> = KNOBS.iter().copied().collect();
+    let mut all: Vec<Knob> = KNOBS.iter().map(|k| k.value).collect();
     let guard = GUEST_KNOBS
         .get_or_init(Mutex::default)
         .lock()
@@ -79,7 +81,7 @@ pub fn knobs() -> Vec<Knob> {
 /// Finds a registered static or guest knob.
 pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
     if let Some(k) = KNOBS.iter().find(|k| k.kernel == kernel && k.name == name) {
-        return Some(*k);
+        return Some(k.value);
     }
     let guard = GUEST_KNOBS
         .get_or_init(Mutex::default)
@@ -93,10 +95,8 @@ pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
 
 /// Each empty range, bad default or entry, and duplicate name.
 pub fn knob_faults() -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = Vec::new();
+    let mut out = tessera_registry::entry_faults(&KNOBS);
     for k in KNOBS.iter() {
-        let spot = (k.kernel, k.name);
         if k.least > k.most {
             out.push(format!("{}:{} has an empty range", k.kernel, k.name));
         }
@@ -108,10 +108,6 @@ pub fn knob_faults() -> Vec<String> {
                 k.kernel, k.name, k.least, k.most
             ));
         }
-        if seen.contains(&spot) {
-            out.push(format!("{}:{} is declared twice", k.kernel, k.name));
-        }
-        seen.push(spot);
     }
     for table in KNOB_TABLES.iter() {
         for e in table.entries {
@@ -175,13 +171,13 @@ macro_rules! knob_table {
         $crate::knob_table!(@split [$kernel, $ty] [] [] $($lines)*);
     };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident = $default:expr, knob $range:expr $(, env $env:literal)?; $($rest:tt)*) => {
-        $crate::knob_table!(@split $head [$($decl)* { fixed $name = $default, $range, [$($env)?] }] $entries $($rest)*);
+        $crate::knob_table!(@split $head [$($decl)* $name { fixed $name = $default, $range, [$($env)?] }] $entries $($rest)*);
     };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, unset $(, env $env:literal)?; $($rest:tt)*) => {
-        $crate::knob_table!(@split $head [$($decl)* { unset $name, $range, [$($env)?] }] $entries $($rest)*);
+        $crate::knob_table!(@split $head [$($decl)* $name { unset $name, $range, [$($env)?] }] $entries $($rest)*);
     };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, dynamic $(, env $env:literal)?; $($rest:tt)*) => {
-        $crate::knob_table!(@split $head [$($decl)* { dynamic $name, $range, [$($env)?] }] $entries $($rest)*);
+        $crate::knob_table!(@split $head [$($decl)* $name { dynamic $name, $range, [$($env)?] }] $entries $($rest)*);
     };
     (@split $head:tt $decl:tt [$($entry:tt)*] $name:ident = $value:expr $(, rows $rows:expr)? $(, chip $chip:expr)?; $($rest:tt)*) => {
         $crate::knob_table!(@split $head $decl [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*);
@@ -241,7 +237,7 @@ macro_rules! knob_table {
             self.knobs.read_or(Self::KERNEL, stringify!($name), self.target.as_ref(), Self::ENTRIES, fallback)
         }
     };
-    (@emit $kernel:literal, $ty:ident, [$($decl:tt)*], [$({ $($entry:tt)* })*]) => {
+    (@emit $kernel:literal, $ty:ident, [$($dname:ident $decl:tt)*], [$({ $($entry:tt)* })*]) => {
         /// Typed knob reader for this kernel.
         #[allow(dead_code)]
         #[derive(Clone, Copy)]
@@ -282,12 +278,11 @@ macro_rules! knob_table {
             }
         };
         $(
-            const _: () = {
-                $crate::scatter! {
-                    #[scatter($crate::KNOBS)]
-                    static KNOB: $crate::Knob = $crate::knob_table!(@knob_val $kernel, $decl);
-                }
-            };
+            $crate::register! {
+                [$crate::KNOBS]: ByName<$crate::Knob>,
+                concat!($kernel, ":", stringify!($dname)) =>
+                    $crate::knob_table!(@knob_val $kernel, $decl)
+            }
         )*
     };
 }

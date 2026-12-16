@@ -18,6 +18,7 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const GUESS: f64 = 1.0e-12;
 
 crate::metal_module! {
+    kernel = "flash_metal",
     file = "flash_metal.metal",
     rule = "flash_metal",
     check = propose,

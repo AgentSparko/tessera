@@ -11,6 +11,7 @@ const NORM: usize = 1;
 const BLEND: usize = 2;
 
 tessera_lower::kernel_base! {
+    kernel "gate";
     abstract {
         // Kernel names: RMS concat, gate with norm, gate.
         names: [&'static str; 3],

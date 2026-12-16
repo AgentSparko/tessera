@@ -10,6 +10,7 @@ pub(super) mod base {
     use tessera_lower::{Draft, T, Tree, plan_target};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "dflash_bridge_metal";
         abstract {}
         concrete {
             warps: MDB_WARPS = 4, knob 1..=8;

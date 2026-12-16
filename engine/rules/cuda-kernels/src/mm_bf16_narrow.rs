@@ -231,6 +231,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
 }
 
 kernel_file! {
+    kernel = "mm_bf16_narrow",
     file = "mm_bf16_narrow.cu",
     rule = "cuda_mm_bf16_narrow",
     check = propose,

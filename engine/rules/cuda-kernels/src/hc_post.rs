@@ -57,6 +57,7 @@ pub(super) fn pick_norm_slots(hidden: usize, rocm: bool, t: HcSlotsTune) -> usiz
 }
 
 kernel_file! {
+    kernel = "hc_post",
     file = "hc_post.cu",
     rule = "cuda_hc_post",
     check = check_hc_post,

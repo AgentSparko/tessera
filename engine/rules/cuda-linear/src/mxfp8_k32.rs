@@ -37,6 +37,7 @@ mod base {
     use super::*;
 
     tessera_kernel_registry::kernel_base! {
+        kernel "mxfp8_k32";
         abstract {}
         concrete {
             str_min: MK_STR_MIN = 8, knob 1..=9;

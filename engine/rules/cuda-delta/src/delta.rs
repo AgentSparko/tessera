@@ -34,6 +34,7 @@ tessera_kernel_registry::knob_table! {
 }
 
 kernel_file! {
+    kernel = "delta",
     file = "delta.cu",
     rule = "cuda_delta",
     check = propose_f32,

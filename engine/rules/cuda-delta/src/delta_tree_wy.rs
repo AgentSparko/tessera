@@ -40,6 +40,7 @@ tessera_kernel_registry::knob_table! {
 }
 
 kernel_file! {
+    kernel = "delta_tree_wy",
     file = "delta_tree_wy.cu",
     rule = "cuda_delta_tree_wy",
     check = propose_tree_wy,

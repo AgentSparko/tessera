@@ -15,6 +15,7 @@ const MAX_WIDTH: usize = (u32::MAX as usize) - THREADS;
 const MAX_GRID_X: usize = i32::MAX as usize;
 
 kernel_file! {
+    kernel = "kfly_meld",
     file = "kfly_meld.cu",
     rule = "cuda_kfly_meld",
     check = check_kfly_meld,

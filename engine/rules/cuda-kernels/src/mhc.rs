@@ -835,6 +835,7 @@ fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Dra
 }
 
 kernel_file! {
+    kernel = "mhc",
     file = "mhc.cu",
     rule = "cuda_mhc",
     check = check,

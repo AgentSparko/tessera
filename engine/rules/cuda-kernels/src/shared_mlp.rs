@@ -26,6 +26,7 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
 const STEP_K: f64 = 256.0;
 
 kernel_file! {
+    kernel = "shared_mlp",
     file = "shared_mlp.cu",
     rule = "shared_swiglu_cuda",
     check = propose_swiglu,

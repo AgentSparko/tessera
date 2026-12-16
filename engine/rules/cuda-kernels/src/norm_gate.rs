@@ -293,6 +293,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 kernel_file! {
+    kernel = "norm_gate",
     file = "norm_gate.cu",
     rule = "norm_gate_cuda",
     check = propose,

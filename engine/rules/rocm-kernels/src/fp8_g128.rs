@@ -23,6 +23,7 @@ mod base {
     use tessera_lower::{Draft, T, Tree};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "fp8_g128";
         abstract {}
         concrete {
             warps: ROCM_FG128_WARPS = 4, knob 1..=8;

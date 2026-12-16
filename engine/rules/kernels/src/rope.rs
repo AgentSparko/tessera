@@ -802,6 +802,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 tessera_lower::rule!("rope", propose);
 
 tessera_lower::kernel_base! {
+    kernel "rope";
     abstract {
         // Kernel names: halves, then adjacent pairs.
         names: [&'static str; 2],

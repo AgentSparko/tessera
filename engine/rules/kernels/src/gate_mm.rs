@@ -20,6 +20,7 @@ tessera_lower::knob_table! {
 }
 
 tessera_lower::kernel_base! {
+    kernel "gate_mm";
     abstract {
         name: &'static str,
         // One entry for each of `RANKS`.

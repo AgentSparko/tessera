@@ -14,6 +14,7 @@ const MAX_HC: usize = 16;
 const LACKS: &[Backend] = Backend::Metal.others();
 
 crate::metal_module! {
+    kernel = "hc_post_metal",
     file = "hc_post_metal.metal",
     rule = "metal_hc_post_gated",
     check = propose_gated,

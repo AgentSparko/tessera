@@ -16,6 +16,7 @@ const MAX_ROWS: usize = 8;
 const LACKS: &[Backend] = Backend::Metal.others();
 
 crate::metal_module! {
+    kernel = "hc_mix_metal",
     file = "hc_mix_metal.metal",
     rule = "metal_hc_up_mix",
     check = propose_up_mix,

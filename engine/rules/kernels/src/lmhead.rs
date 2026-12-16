@@ -14,6 +14,7 @@ const PART: usize = 0;
 const FIN: usize = 1;
 
 tessera_lower::kernel_base! {
+    kernel "lmhead";
     abstract {
         // Kernel names: chunk peaks, then their reduction.
         names: [&'static str; 2],

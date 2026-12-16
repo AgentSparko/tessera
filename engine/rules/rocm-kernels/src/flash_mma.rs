@@ -14,6 +14,7 @@ mod base {
     use tessera_lower::{Draft, T, Tree};
 
     tessera_kernel_registry::kernel_base! {
+        kernel "flash_mma";
         abstract {}
         concrete {
             t128: RFLASH_T128 = 128;

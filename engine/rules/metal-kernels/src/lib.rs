@@ -32,6 +32,7 @@ pub(crate) fn form_bf16(f: &dyn Stored) -> Option<bool> {
 
 macro_rules! metal_module {
     (
+        kernel = $kernel:literal,
         file = $file:literal,
         rule = $rule:literal,
         check = $check:ident,
@@ -41,6 +42,7 @@ macro_rules! metal_module {
             use tessera_lower::{Draft, T, Tree};
 
             tessera_kernel_registry::kernel_base! {
+                kernel $kernel;
                 abstract {}
                 concrete {
                     $name: $define = $value;

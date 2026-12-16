@@ -710,6 +710,7 @@ const fn required(port: &Port) -> &'static [&'static str] {
 }
 
 tessera_lower::kernel_base! {
+    kernel "argmax";
     abstract {
         row: Entry,
         part: Entry,

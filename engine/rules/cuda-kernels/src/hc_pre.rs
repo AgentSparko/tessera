@@ -24,6 +24,7 @@ tessera_lower::knob_table! {
 }
 
 kernel_file! {
+    kernel = "hc_pre",
     file = "hc_pre.cu",
     rule = "cuda_hc_pre_norm",
     check = check_pre_norm,

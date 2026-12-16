@@ -11,6 +11,7 @@ const LANES: usize = 32;
 const SMALL_ROWS: usize = 256;
 
 crate::metal_module! {
+    kernel = "norm_gate_metal",
     file = "norm_gate_metal.metal",
     rule = "metal_norm_gate",
     check = propose,

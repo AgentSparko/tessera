@@ -11,6 +11,7 @@ use tessera_lower::{
 const TOPK_MAX_WIDTH: usize = 2048;
 
 tessera_lower::kernel_base! {
+    kernel "route";
     abstract {
         // Kernel names for the router and the top-k.
         names: [&'static str; 2],
