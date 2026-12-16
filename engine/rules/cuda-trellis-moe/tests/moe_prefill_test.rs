@@ -714,6 +714,16 @@ fn pf_fuse_and_swizzle() {
         }
     }
 }
+/// A user `pre_min_rows` or `pre_min_rows_per_expert` always wins.
+#[test]
+fn pf_user_pre_min() {
+    let g = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
+    for k in ["pre_min_rows=3072", "pre_min_rows_per_expert=24"] {
+        let mut d = moe_dev(&gb10(), Compute::Bf16, "trellis_k4_pmul1x", true);
+        set_knobs(&mut d, [format!("{MOE_GRP}:{k}").as_str()]);
+        assert!(!has_rule(&low(&g, 32, &d), MOE_PF), "{k}");
+    }
+}
 #[test]
 fn pf_cuda_fcast_sync() {
     let Some(ctx) = live_fp16_cuda() else { return };

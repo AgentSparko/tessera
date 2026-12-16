@@ -68,6 +68,7 @@ tessera_registry::knob_table! {
     bm, knob 16..=128, unset;
     bm128_min_rpe = 0, knob 0..=4096;
     min_rows_per_expert = 0, knob 0..=1024;
+    min_rows_per_expert_f16, knob 0..=1024, dynamic;
     down_swizzle = 0, knob 0..=16;
     swizzle_wide_mb = 20, knob 0..=64;
     mx8_f16 = 0, knob 0..=1;
@@ -89,6 +90,7 @@ tessera_registry::knob_table! {
     down_acc = 0, knob 0..=2;
     fast_math = 1, knob 0..=1;
     min_rows_per_expert = 8, chip "sm_120";
+    min_rows_per_expert_f16 = 2, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
@@ -610,18 +612,17 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
-    let is_set = |k| {
-        tree.knobs
-            .lookup_at("picked_trellis_moe_prefill", k, &tgt)
-            .is_some()
+    let set_in = |kernel, k| tree.knobs.lookup_at(kernel, k, &tgt).is_some();
+    let is_set = |k| set_in("picked_trellis_moe_prefill", k);
+    let rpe = if mx8 {
+        tune.min_rows_per_expert()
+    } else {
+        tune.min_rows_per_expert_f16(|| tune.min_rows_per_expert())
     };
-    let mut rpe = tune.min_rows_per_expert();
-    if !is_set("min_rows_per_expert") && !mx8 && rpe == 8 {
-        rpe = 2;
-    }
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let mut pre_min = m.pre_min;
-    if rpe > 0 && pre_min == ex * 24 {
+    let user_min = ["pre_min_rows", "pre_min_rows_per_expert"].map(|k| set_in("picked_trellis", k));
+    if rpe > 0 && user_min == [false; 2] {
         pre_min = ex * rpe;
     }
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {

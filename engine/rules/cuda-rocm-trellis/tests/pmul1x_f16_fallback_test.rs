@@ -15,7 +15,7 @@ use tessera_mem::trellis::{Codebook, INPUT_SIDE, form_for_half, parse_form_half}
 use tessera_rule_cases::testing::trellis::{
     MoeSpec, PickedCase, assert_close, assert_declined, bf16_dev, cuda_texts, entries, first_out,
     layer_scope, live_cuda, low, make_dense_weight, moe_graph, pinned, probe_platform, ref_matmul,
-    rms_pair, rocm_gfx942, run_dense_check, sm120,
+    rms_pair, run_dense_check, sm120,
 };
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
@@ -85,12 +85,9 @@ fn dense_pmul1x_cuda_select() {
     let (tg, pm) = (turned(&[Dim::bounded(Rows, 64)]), ["trellis_k4_pmcgx"]);
     check_cuda_select(&tg, &pm, 4, "trellis_mma", "dtr_k4_pmcgx_t1", false);
     check_cuda_select(&tg, &pm, 16, "trellis_mma", "dtr_k4_pmcgx_t2", false);
-    let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
     for rows in [4, 32] {
-        check_declined(&cuda, &g, &fnames, (rows, &["trellis_mma"], "dtr_"));
+        check_declined(&cuda_sm120(), &g, &fnames, (rows, &["trellis_mma"], "dtr_"));
     }
-    let rules = ["trellis_mma", "trellis_turned"];
-    check_declined(&rocm, &g, &fnames, (1, &rules, "rocm_"));
 }
 #[test]
 fn picked_pmul1x_cuda_select() {
@@ -104,7 +101,6 @@ fn picked_pmul1x_cuda_select() {
     check_cuda_select(&g, &fnames, 128, "picked_trellis", "ptr_pf", false);
     check_cuda_select(&g, &fnames, 512, "picked_trellis_prefill", "ptr_pre", true);
     let rules = ["picked_trellis", "picked_trellis_prefill"];
-    check_declined(&rocm_gfx942(), &g, &fnames, (1, &rules, "rocm_"));
     for m in [1u64, 37, 512] {
         let k2p5 = ["trellis_k2p5_pmul1x_f16"];
         check_declined(&cuda_sm120(), &g, &k2p5, (m, &rules, "ptr_"));

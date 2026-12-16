@@ -51,12 +51,6 @@ pub fn gb10() -> Platform {
     gpu_platform(["cuda", "sm_121", "NVIDIA GB10"], 48, 273e9, sm, true)
 }
 
-/// A mock ROCm `gfx942` GPU.
-pub fn rocm_gfx942() -> Platform {
-    let ids = ["rocm", "gfx942", "rocm gfx942"];
-    gpu_platform(ids, 304, 5300e9, [64 * 1024, 64 * 1024], false)
-}
-
 /// A copy of `base` downgraded to `sm_86` without mxfp8 tiles.
 pub fn sm86(base: &Platform) -> Platform {
     let mut p = base.clone();
