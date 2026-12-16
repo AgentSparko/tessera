@@ -8,6 +8,7 @@ using namespace tessera;
 
 constexpr u32 TCONV_THREADS = 128u;
 constexpr u32 TCONV_MIN_BLOCKS = 4u;
+constexpr u32 TCONV_MAX_NODES = 64u;
 constexpr u32 TCONV_MAX_HIST = 8u;
 
 namespace {
@@ -42,7 +43,7 @@ extern "C" __global__ __launch_bounds__(TCONV_THREADS, TCONV_MIN_BLOCKS) void te
     u32 hist = taps - 1u;
     if (hist == 0u || hist > TCONV_MAX_HIST) return;
     u32 lim = (rows < max_rows) ? rows : max_rows;
-    if (lim > 32u) lim = 32u;
+    if (lim > TCONV_MAX_NODES) lim = TCONV_MAX_NODES;
     u32 store = store_flags & 1u, fast_math = (store_flags >> 1u) & 1u, mask = store_flags >> 8u;
     u32 x_bf = (mask >> 0u) & 1u, w_bf = (mask >> 1u) & 1u, o_bf = (mask >> 2u) & 1u;
     u64 w_base = u64(c) * u64(taps);
@@ -53,12 +54,12 @@ extern "C" __global__ __launch_bounds__(TCONV_THREADS, TCONV_MIN_BLOCKS) void te
     for (u64 s64 = u64(blockIdx.y); s64 < u64(seqs); s64 += u64(gridDim.y)) {
         u32 s = u32(s64);
         u64 st_base = s64 * u64(hist) * u64(width) + u64(c);
-        u32 active = 0u;
+        u64 active = 0ull;
         for (u32 r = 0u; r < lim; r++) {
             if (slots[r] != s) continue;
             u32 p = parents[r];
-            if (p == 0xFFFFFFFFu || (p < r && ((active >> p) & 1u) != 0u)) {
-                active |= (1u << r);
+            if (p == 0xFFFFFFFFu || (p < r && ((active >> p) & 1ull) != 0ull)) {
+                active |= (1ull << r);
             }
         }
         u32 last_r = 0xFFFFFFFFu;
@@ -70,7 +71,7 @@ extern "C" __global__ __launch_bounds__(TCONV_THREADS, TCONV_MIN_BLOCKS) void te
                 }
                 continue;
             }
-            if (((active >> r) & 1u) == 0u) {
+            if (((active >> r) & 1ull) == 0ull) {
                 tc_st(out, u64(r) * u64(width) + u64(c), 0.0f, o_bf);
                 continue;
             }

@@ -8,8 +8,8 @@ use tessera_graph::{DType, Math, Op, Order};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{Extent, Keeping, Read, T, Term, Tree};
 
-/// Maximum tree nodes supported by COW tree kernels.
-pub(crate) const MAX_NODES: usize = 32;
+/// Max tree nodes (`u64` ancestor mask width).
+pub(crate) const MAX_NODES: usize = u64::BITS as usize;
 /// Maximum key width per KDA head.
 pub(crate) const MAX_KEY: usize = 128;
 /// Maximum causal conv history depth (`taps - 1`).
@@ -18,7 +18,9 @@ pub(crate) const MAX_HIST: usize = 8;
 /// Names of all tree-topology KDA and conv lowering rules.
 pub const RULES: &[&str] = &[
     "cpu_tree_kda_rows",
+    "tree_kda_rows",
     "cpu_tree_conv_rows",
+    "tree_conv_rows",
     "cuda_tree_kda_rows",
     "cuda_tree_conv_rows",
 ];

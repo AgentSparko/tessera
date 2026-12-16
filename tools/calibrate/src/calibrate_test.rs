@@ -54,6 +54,8 @@ fn grid_reaches_rules() {
         "stacked_fused",
         "table_rope",
         "tree_causal",
+        "tree_conv_rows",
+        "tree_kda_rows",
     ];
     // CPU and backend-only rules need matching hardware.
     let missed: Vec<_> = rules()

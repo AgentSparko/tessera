@@ -453,11 +453,6 @@ fn conv_rows(
         need(want.is_some_and(|n| n <= 8), ErrorKind::Value, || {
             format!("tree conv history exceeds 8, got {want:?}")
         })?;
-        need(
-            dim_max(dims, &x.shape.0[0]).is_some_and(|n| n <= 32),
-            ErrorKind::Value,
-            || format!("tree conv rows {} exceed 32", x.shape.0[0]),
-        )?;
         tree_ids(dims, &x.shape, "conv", [slots, positions, a[4]])?;
     }
     Ok(x.clone())
@@ -574,11 +569,6 @@ fn delta_rows(
             || format!("tree delta requires f32 or bf16, got {:?}", q.dtype),
         )?;
         tree_ids(dims, &v.shape, "delta", [a[5], a[6], a[7]])?;
-        need(
-            dim_max(dims, &q.shape.0[0]).is_some_and(|n| n <= 32),
-            ErrorKind::Value,
-            || format!("tree delta rows {} exceed 32", q.shape.0[0]),
-        )?;
         need(
             dim_max(dims, &q.shape.0[2]).is_some_and(|n| n <= 128),
             ErrorKind::Value,

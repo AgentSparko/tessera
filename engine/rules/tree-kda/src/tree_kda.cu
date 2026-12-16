@@ -6,7 +6,7 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
-constexpr u32 TKDA_MAX_NODES = 32u;
+constexpr u32 TKDA_MAX_NODES = 64u;
 constexpr u32 TKDA_NONE = 255u;
 
 #ifndef TKDA_V_TILE
@@ -30,7 +30,7 @@ struct alignas(16) TkdaSmem {
     float g[4][32];
     float red0[4][TKDA_V_TILE];
     float red1[4][TKDA_V_TILE];
-    u32 active;
+    u64 active;
     u32 n_anc;
     u8 save_sl[TKDA_MAX_NODES];
     u8 load_mode[TKDA_MAX_NODES];
@@ -193,20 +193,20 @@ extern "C" __global__ __launch_bounds__(TKDA_THREADS, TKDA_MIN_BLOCKS) void tess
     extern __shared__ u8 raw_smem[];
     TkdaSmem& sm = *reinterpret_cast<TkdaSmem*>(raw_smem);
 
-    if (tid < TKDA_MAX_NODES) {
-        sm.rem[tid] = 0u;
-        sm.slot[tid] = TKDA_NONE;
+    for (u32 i = tid; i < TKDA_MAX_NODES; i += TKDA_THREADS) {
+        sm.rem[i] = 0u;
+        sm.slot[i] = TKDA_NONE;
     }
     prim::block_sync();
     if (tid == 0u) {
-        u32 active = 0u;
+        u64 active = 0ull;
         for (u32 r = 0u; r < lim; r++) {
             if (slots[r] != s) continue;
             u32 p = parents[r];
             if (p == 0xFFFFFFFFu) {
-                active |= (1u << r);
-            } else if (p < r && ((active >> p) & 1u) != 0u) {
-                active |= (1u << r);
+                active |= (1ull << r);
+            } else if (p < r && ((active >> p) & 1ull) != 0ull) {
+                active |= (1ull << r);
                 sm.rem[p]++;
             }
         }
@@ -220,7 +220,7 @@ extern "C" __global__ __launch_bounds__(TKDA_THREADS, TKDA_MIN_BLOCKS) void tess
             return sl;
         };
         for (u32 r = 0u; r < lim; r++) {
-            if (((active >> r) & 1u) == 0u) continue;
+            if (((active >> r) & 1ull) == 0ull) continue;
             u32 p = parents[r], save_sl = TKDA_NONE, load_mode = 0u, load_sl = TKDA_NONE;
             u32 stop = TKDA_NONE;
             if (p >= r) {
@@ -275,7 +275,7 @@ extern "C" __global__ __launch_bounds__(TKDA_THREADS, TKDA_MIN_BLOCKS) void tess
         }
     }
     prim::block_sync();
-    u32 active = sm.active;
+    u64 active = sm.active;
 
     for (u64 v_begin = u64(blockIdx.y) * u64(TKDA_V_TILE); v_begin < u64(width);
          v_begin += u64(gridDim.y) * u64(TKDA_V_TILE)) {
@@ -312,7 +312,7 @@ extern "C" __global__ __launch_bounds__(TKDA_THREADS, TKDA_MIN_BLOCKS) void tess
                 }
                 continue;
             }
-            if (((active >> r) & 1u) == 0u) {
+            if (((active >> r) & 1ull) == 0ull) {
                 if (kh_q == 0u && j0 < v_end) {
                     tkda_st(out, (u64(r) * u64(heads) + h) * u64(width) + j0, 0.0f, o_bf);
                 }
