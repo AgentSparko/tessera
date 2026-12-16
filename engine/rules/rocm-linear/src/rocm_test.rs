@@ -1,7 +1,8 @@
 use crate::{
     conv::rocm_conv_source, delta::rocm_delta_source, mm::rocm_mm_source, moe::rocm_moe_source,
-    moe_glu::rocm_glu_source, softcap_test::inkling_moe_graph, trellis::rocm_trellis_source,
+    moe_glu::rocm_glu_source, softcap_test::inkling_moe_graph,
 };
+use tessera_cuda_rocm_trellis::rocm_trellis_source;
 use tessera_device_linear::rocm_gemv_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -172,11 +173,9 @@ fn rocm_rdna3_selection() {
         .on(rdna.clone())
         .pinned(Pins::default().pin("w", tr_form));
     let g_tr = turned(&rows);
-    for (m, want) in [
-        (1u64, "rocm_trellis_turned"),
-        (16, "rocm_trellis_turned"),
-        (64, "rocm_trellis_prep"),
-        (256, "rocm_trellis_prep"),
+    for (m, want) in cases![
+        (1u64, "rocm_trellis_turned"); (16, "rocm_trellis_turned"); (64, "rocm_trellis_prep");
+        (256, "rocm_trellis_prep")
     ] {
         let plan = lower(&g_tr, 0, &[(Rows, m)], &dev_tr).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -286,12 +285,9 @@ fn rocm_rdna3_selection() {
     }
 
     // INT4_G32, Q4_0 and MXFP8 selection for GEMV and GEMM.
-    for (fname, k, n) in [
-        ("int4_g32", 6144u64, 2048u64),
-        ("int4_g32", 4096, 12288),
-        ("q4_0", 2560, 2560),
-        ("mxfp8", 2048, 2048),
-        ("q8_0", 2048, 2048),
+    for (fname, k, n) in cases![
+        ("int4_g32", 6144u64, 2048u64); ("int4_g32", 4096, 12288); ("q4_0", 2560, 2560);
+        ("mxfp8", 2048, 2048); ("q8_0", 2048, 2048)
     ] {
         let dev = Device::default()
             .on(rdna.clone())
@@ -309,36 +305,27 @@ fn rocm_rdna3_selection() {
     }
 
     // Picked trellis MoE decode and grouped WMMA prefill selection.
-    for (fname, dims, turned, repeat, post) in [
-        ("trellis_mix_pmcgx", [128, 8, 2304, 1152], true, true, 0),
-        ("trellis_mix_pmcgx", [128, 8, 1152, 2304], true, false, 1),
-        ("trellis_mix_pmul1x", [128, 8, 2304, 1152], true, true, 0),
-        (
-            "trellis_mix_pmul1x_f16",
-            [128, 8, 2304, 1152],
-            true,
-            true,
-            0,
-        ),
-        ("trellis_k2_pmul1x_f16", [16, 4, 256, 256], true, true, 0),
-        ("trellis_k3_pmul1x_f16", [16, 4, 256, 256], true, false, 1),
-        ("trellis_k4_pmul1x_f16", [16, 4, 256, 256], true, false, 2),
-        ("trellis_k4_pmul1x_f16", [16, 4, 256, 256], false, true, 0),
-        ("trellis_k3_pmul1x", [16, 4, 256, 256], true, true, 0),
-        ("trellis_k3_pmcgx", [16, 4, 256, 256], true, true, 0),
-        ("trellis_k4_pmcgx", [16, 4, 256, 256], true, false, 2),
-        ("trellis_k3_pmcgx", [16, 4, 256, 256], false, true, 0),
+    for (fname, dims, turned, repeat, post) in cases![
+        ("trellis_mix_pmcgx", [128, 8, 2304, 1152], true, true, 0);
+        ("trellis_mix_pmcgx", [128, 8, 1152, 2304], true, false, 1);
+        ("trellis_mix_pmul1x", [128, 8, 2304, 1152], true, true, 0);
+        ("trellis_mix_pmul1x_f16", [128, 8, 2304, 1152], true, true, 0);
+        ("trellis_k2_pmul1x_f16", [16, 4, 256, 256], true, true, 0);
+        ("trellis_k3_pmul1x_f16", [16, 4, 256, 256], true, false, 1);
+        ("trellis_k4_pmul1x_f16", [16, 4, 256, 256], true, false, 2);
+        ("trellis_k4_pmul1x_f16", [16, 4, 256, 256], false, true, 0);
+        ("trellis_k3_pmul1x", [16, 4, 256, 256], true, true, 0);
+        ("trellis_k3_pmcgx", [16, 4, 256, 256], true, true, 0);
+        ("trellis_k4_pmcgx", [16, 4, 256, 256], true, false, 2);
+        ("trellis_k3_pmcgx", [16, 4, 256, 256], false, true, 0)
     ] {
         let g = picked_trellis_graph(dims, turned, repeat, post);
         let dev = Device::default()
             .on(rdna.clone())
             .pinned(Pins::default().pin("w", named(fname).unwrap()));
-        for (m, want) in [
-            (1u64, "rocm_picked_trellis"),
-            (4, "rocm_picked_trellis"),
-            (128, "rocm_picked_pf"),
-            (256, "rocm_picked_pf"),
-            (600, "rocm_picked_pf"),
+        for (m, want) in cases![
+            (1u64, "rocm_picked_trellis"); (4, "rocm_picked_trellis"); (128, "rocm_picked_pf");
+            (256, "rocm_picked_pf"); (600, "rocm_picked_pf")
         ] {
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -484,7 +471,7 @@ pub(crate) fn run_close(
 fn check_gpu_case(form_name: &str, [m, k, n]: [u64; 3], min_cos: f32, env: &mut GpuEnv) {
     let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
     let pins = Pins::all(named(form_name).unwrap());
-    check_epi_scaled(&g, pins, [m, k, n], false, 2.0, min_cos, env);
+    check_epi_gpu(&g, pins, [m, k, n], false, 2.0, min_cos, env);
 }
 
 pub(crate) fn check_trellis_case(
@@ -519,20 +506,8 @@ pub(crate) fn check_trellis_case(
     run_close(&mut *runner, &[x], &want[0], [0.9999, f32::INFINITY], &tag);
 }
 
-/// Checks `g` on `[m, k]`, plus `[m, n]` when `gated`.
+/// Checks `g` with input 0 scaled, input 1 if `gated`.
 pub(crate) fn check_epi_gpu(
-    g: &Graph,
-    pins: Pins,
-    mkn: [u64; 3],
-    gated: bool,
-    min_cos: f32,
-    env: &mut GpuEnv,
-) {
-    check_epi_scaled(g, pins, mkn, gated, 1.0, min_cos, env);
-}
-
-/// Like `check_epi_gpu`, with the first input scaled by `x_scale`.
-pub(crate) fn check_epi_scaled(
     g: &Graph,
     pins: Pins,
     [m, k, n]: [u64; 3],
@@ -637,33 +612,18 @@ fn rocm_mv_parity() {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
-    for (k, n, m) in [
-        (1152u64, 4304u64, 2u64),
-        (1152, 4304, 4),
-        (1152, 4304, 8),
-        (4304, 1152, 2),
-        (4304, 1152, 4),
-        (4304, 1152, 8),
-        (3072, 2304, 1),
-        (4608, 64, 1),
-        (2304, 128, 1),
-        (2304, 384, 1),
-        (2304, 37, 1),
-        (4608, 64, 4),
-        (2304, 128, 4),
-        (2304, 384, 4),
-        (2304, 128, 8),
-        (2304, 1024, 3),
-        (2304, 1024, 5),
-        (64, 2304, 4),
-        (40, 19, 3),
+    for (k, n, m) in cases![
+        (1152u64, 4304u64, 2u64); (1152, 4304, 4); (1152, 4304, 8); (4304, 1152, 2);
+        (4304, 1152, 4); (4304, 1152, 8); (3072, 2304, 1); (4608, 64, 1); (2304, 128, 1);
+        (2304, 384, 1); (2304, 37, 1); (4608, 64, 4); (2304, 128, 4); (2304, 384, 4);
+        (2304, 128, 8); (2304, 1024, 3); (2304, 1024, 5); (64, 2304, 4); (40, 19, 3)
     ] {
         check_gpu_case("bf16", [m, k, n], 0.99995, &mut env);
     }
     let bf_base = linear(&rows, 1024, 512);
     for (g, has_res) in epi_graphs(&bf_base, true, false) {
         let bf = Pins::all(BF16_FORM);
-        check_epi_gpu(&g, bf, [4, 1024, 512], has_res, 0.9999, &mut env);
+        check_epi_gpu(&g, bf, [4, 1024, 512], has_res, 1.0, 0.9999, &mut env);
     }
 }
 
@@ -682,14 +642,9 @@ fn rocm_gpu_parity() {
     }
 
     // F32, INT4_G32, Q4_0 and MXFP8: GEMV, tiles and split-K.
-    for (fname, k, n) in [
-        ("f32", 2304u64, 32u64),
-        ("f32", 128, 160),
-        ("int4_g32", 1024, 512),
-        ("int4_g32", 512, 2048),
-        ("q4_0", 512, 256),
-        ("mxfp8", 1024, 512),
-        ("q8_0", 1024, 512),
+    for (fname, k, n) in cases![
+        ("f32", 2304u64, 32u64); ("f32", 128, 160); ("int4_g32", 1024, 512);
+        ("int4_g32", 512, 2048); ("q4_0", 512, 256); ("mxfp8", 1024, 512); ("q8_0", 1024, 512)
     ] {
         for m in [1u64, 16, 64, 256] {
             check_gpu_case(fname, [m, k, n], 0.9995, &mut env);
@@ -725,7 +680,7 @@ fn rocm_gpu_parity() {
     for (g, has_res) in epi_graphs(&bf_base, true, false) {
         for m in [16u64, 64] {
             let bf = Pins::all(BF16_FORM);
-            check_epi_gpu(&g, bf, [m, 1024, 512], has_res, 0.9999, &mut env);
+            check_epi_gpu(&g, bf, [m, 1024, 512], has_res, 1.0, 0.9999, &mut env);
         }
     }
 
@@ -735,7 +690,7 @@ fn rocm_gpu_parity() {
     for (k, n, m) in [(1024u64, 512u64, 65u64), (256, 2560, 256)] {
         let base = linear(&rows, k, n);
         for (g, has_res) in epi_graphs(&base, false, true) {
-            check_epi_gpu(&g, tr_pins(), [m, k, n], has_res, 0.9999, &mut env);
+            check_epi_gpu(&g, tr_pins(), [m, k, n], has_res, 1.0, 0.9999, &mut env);
         }
     }
 }

@@ -193,7 +193,7 @@ fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
 
 /// Prefill trellis plan settings.
 #[derive(Clone, Copy)]
-pub struct PrepCfg {
+pub(crate) struct PrepCfg {
     pub mx8: bool,
     pub a8: u32,
     pub rocm: RocmSource,
@@ -493,7 +493,7 @@ fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
 }
 
 /// ROCm sites: whole widths, or book 3 to `k2` 8.
-pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
+pub(crate) fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     dense_pick(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
 }
 
@@ -803,7 +803,7 @@ fn match_split_silu(tree: &Tree, h: T, [m, k]: [usize; 2]) -> Option<T> {
 }
 
 /// Plans prefill trellis drafts with fused prep and chains.
-pub fn plan_trellis_pre(
+pub(crate) fn plan_trellis_pre(
     tree: &Tree,
     at: T,
     d: &Dense,

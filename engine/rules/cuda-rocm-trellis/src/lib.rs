@@ -12,6 +12,7 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
+mod rocm_mma;
 mod tune;
 
 use tune::PreSkTune;
@@ -20,9 +21,11 @@ pub use chain::{CodedChain, MixSite, match_mix, walk_chain};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use moe::{coded_compute, down_two_phase, group_draft, parse_trellis, prefill_min_rows};
 pub use moe_split::wide_k2_def;
-pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
+pub use prep_fuse::resolve_tile;
+pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
+pub use rocm_mma::{DOT_CUH, rocm_trellis_source};
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
@@ -263,7 +266,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
 }
 
 /// Builds a fused split-K draft for `TrellisMma`.
-pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
+pub(crate) fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
     let (m, n, ks, tile) = (mma.m, mma.n, mma.ks, mma.tile);
     let reads = [d.x, d.w]
         .into_iter()

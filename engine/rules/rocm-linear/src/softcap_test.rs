@@ -1,7 +1,7 @@
 //! Selection and parity tests for ROCm softcapped SwiGLU MoE fusion.
 
 use crate::rocm_test::{
-    add_weight, gpu_env, load_all, mixed_bytes, rdna3_platform, rotated_matmul, row_stage,
+    add_weight, cases, gpu_env, load_all, mixed_bytes, rdna3_platform, rotated_matmul, row_stage,
     run_close,
 };
 use tessera_graph::DimName::Rows;
@@ -107,17 +107,13 @@ fn rocm_softcap_selection() {
         .on(rdna3_platform())
         .pinned(mix_pins());
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
-    for (m, want_n, want_prep, want_red, want_glu, want_down) in [
-        (1u64, 2usize, 0usize, 0usize, "glu_sk_t", "trellis_t"),
-        (2, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
-        (4, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
-        (8, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
-        (32, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
-        (64, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
-        (96, 6, 3, 0, "glu_pf_t", "pf_t"),
-        (256, 6, 3, 0, "glu_pf_t", "pf_t"),
-        (600, 7, 3, 0, "pf_t", "pf_t"),
-        (900, 7, 3, 0, "pf_t", "pf_t"),
+    for (m, want_n, want_prep, want_red, want_glu, want_down) in cases![
+        (1u64, 2usize, 0usize, 0usize, "glu_sk_t", "trellis_t");
+        (2, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (4, 3, 0, 0, "glu_grp_t", "trellis_grp_t");
+        (8, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (32, 3, 0, 0, "glu_grp_t", "trellis_grp_t");
+        (64, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (96, 6, 3, 0, "glu_pf_t", "pf_t");
+        (256, 6, 3, 0, "glu_pf_t", "pf_t"); (600, 7, 3, 0, "pf_t", "pf_t");
+        (900, 7, 3, 0, "pf_t", "pf_t")
     ] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -291,11 +287,9 @@ fn rocm_e4m3_pf_parity() {
     let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let make_uni = |bits: usize, r: &mut Noise| trellis_bytes(2 * bits, ex, [k, n], 2, false, r);
 
-    for (bits, bytes) in [
-        (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)),
-        (2, make_uni(2, &mut rng)),
-        (3, make_uni(3, &mut rng)),
-        (4, make_uni(4, &mut rng)),
+    for (bits, bytes) in cases![
+        (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)); (2, make_uni(2, &mut rng));
+        (3, make_uni(3, &mut rng)); (4, make_uni(4, &mut rng))
     ] {
         let dw = ctx.alloc(bytes.len()).unwrap();
         let adj = ctx.alloc(4096).unwrap();

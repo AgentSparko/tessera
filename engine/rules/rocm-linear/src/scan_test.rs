@@ -2,7 +2,7 @@
 
 use crate::epi_test::rdna4_platform;
 use crate::rocm_test::{
-    fixed_rocm, knobbed, load_all, packed_ref, rdna3_platform, rocm_gpu_setup, run_close,
+    cases, fixed_rocm, knobbed, load_all, packed_ref, rdna3_platform, rocm_gpu_setup, run_close,
 };
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Role};
@@ -32,11 +32,9 @@ fn delta_inputs(rows: usize, [heads, kv, dk, dv]: [usize; 4], rng: &mut Noise) -
 #[test]
 fn rocm_delta_selection() {
     let dev = Device::guess(&Settings::default()).on(rdna3_platform());
-    for (dk, rows, want) in [
-        (128u64, 8u64, "rocm_delta_dec_128"),
-        (128, 24, "rocm_delta_128"),
-        (128, 64, "rocm_delta_wy128"),
-        (64, 1, "rocm_delta_64"),
+    for (dk, rows, want) in cases![
+        (128u64, 8u64, "rocm_delta_dec_128"); (128, 24, "rocm_delta_128");
+        (128, 64, "rocm_delta_wy128"); (64, 1, "rocm_delta_64")
     ] {
         let g = ragged_delta(8, [48, 16, dk, 128], 2048);
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
@@ -53,7 +51,7 @@ fn rocm_delta_selection() {
             "dk={dk} rows={rows}"
         );
         // Scalar hand rule declines KDA vector decay.
-        let kda = delta_graph(dk, true, None, false, false);
+        let kda = build_delta([8, 2048, 48, 16, dk], true, None, false, false, None);
         let kp = lower(&kda, 0, &[(Rows, rows)], &dev).unwrap();
         assert_eq!(kp.steps[0].kernel.name(), "delta_rows");
     }
@@ -62,11 +60,9 @@ fn rocm_delta_selection() {
     let g128 = ragged_delta(8, [48, 16, 128, 128], 2048);
     for plat in [rdna3_platform(), rdna4_platform()] {
         let dev_wy = Device::guess(&Settings::default()).on(plat);
-        for (rows, want) in [
-            (16u64, "rocm_delta_dec_128"),
-            (24, "rocm_delta_128"),
-            (64, "rocm_delta_wy128"),
-            (2048, "rocm_delta_wy128"),
+        for (rows, want) in cases![
+            (16u64, "rocm_delta_dec_128"); (24, "rocm_delta_128"); (64, "rocm_delta_wy128");
+            (2048, "rocm_delta_wy128")
         ] {
             let got = first_fixed(&g128, &[(Rows, rows)], &dev_wy).0;
             assert_eq!(got, want, "rows={rows}");
@@ -87,16 +83,8 @@ fn delta_ab(
     if !fuse {
         return (g.clone(), b.clone());
     }
-    let bias = Vector::declare(
-        m,
-        &mut vec![PathSeg::Field("dt_bias".into())],
-        &[heads.into()],
-    );
-    let alog = Vector::declare(
-        m,
-        &mut vec![PathSeg::Field("a_log".into())],
-        &[heads.into()],
-    );
+    let decl = |n: &str| Vector::declare(m, &mut vec![PathSeg::Field(n.into())], &[heads.into()]);
+    let (bias, alog) = (decl("dt_bias"), decl("a_log"));
     let d = g
         .add_vector(&bias)
         .act(Act::Softplus)
@@ -182,23 +170,6 @@ fn slot_ports(r: &DimExpr) -> [Port; 2] {
     [port(Role::Slots, ids.clone()), port(Role::Positions, ids)]
 }
 
-fn delta_graph(
-    dk: u64,
-    vec_decay: bool,
-    static_rows: Option<u64>,
-    extra_rows: bool,
-    tail_silu: bool,
-) -> Graph {
-    build_delta(
-        [8, 2048, 48, 16, dk],
-        vec_decay,
-        static_rows,
-        extra_rows,
-        tail_silu,
-        None,
-    )
-}
-
 fn check_delta_steps(
     g: &Graph,
     plan: tessera_lower::Plan,
@@ -241,16 +212,10 @@ fn rocm_delta_parity() {
     let mut rng = Noise(0xDE17_A128);
 
     // Decode, filler-row verify, chunked F32, then FP16 WMMA WY.
-    for (seqs, dk, rows, wy) in [
-        (2usize, 64usize, 1usize, false),
-        (2, 64, 8, false),
-        (2, 64, 64, false),
-        (2, 128, 1, false),
-        (2, 128, 8, false),
-        (2, 128, 24, false),
-        (1, 128, 128, true),
-        (1, 128, 45, true),
-        (2, 128, 256, true),
+    for (seqs, dk, rows, wy) in cases![
+        (2usize, 64usize, 1usize, false); (2, 64, 8, false); (2, 64, 64, false); (2, 128, 1, false);
+        (2, 128, 8, false); (2, 128, 24, false); (1, 128, 128, true); (1, 128, 45, true);
+        (2, 128, 256, true)
     ] {
         let dims = [8usize, 4, dk, 128];
         let g = ragged_delta(seqs as u64, dims.map(|d| d as u64), 512);
@@ -362,13 +327,10 @@ fn rocm_conv_parity() {
     let dev = Device::guess(&settings).without("conv_silu_rocm");
     let mut rng = Noise(0xC047_1D35);
     let (seqs, width) = (2usize, 64usize);
-    for (dil, rows, post, b_form) in [
-        (1u32, 8usize, "silu", None),
-        (3, 64, "plain", None),
-        (1, 8, "sconv_res", None),
-        (1, 64, "bias_silu", Some(F32_FORM)),
-        (1, 64, "bias_silu", Some(BF16_FORM)),
-        (1, 8, "bias_silu", Some(BF16_FORM)),
+    for (dil, rows, post, b_form) in cases![
+        (1u32, 8usize, "silu", None); (3, 64, "plain", None); (1, 8, "sconv_res", None);
+        (1, 64, "bias_silu", Some(F32_FORM)); (1, 64, "bias_silu", Some(BF16_FORM));
+        (1, 8, "bias_silu", Some(BF16_FORM))
     ] {
         let g = conv_graph(seqs as u64, width as u64, dil, post);
         let d = b_form.map_or_else(
@@ -488,15 +450,15 @@ fn rocm_delta_knobs() {
         rdna3_platform(),
         &["rocm_delta_rows:waves_per_eu=6,rows=9..9,chip=gfx1151"],
     );
-    let g_abs = delta_graph(128, false, Some(4), false, false);
+    let g_abs = build_delta([8, 2048, 48, 16, 128], false, Some(4), false, false, None);
     assert_eq!(waves(first_fixed(&g_abs, &[], &dev_r4_scope).1), Some("6"));
-    let g_div = delta_graph(128, false, Some(4), true, false);
+    let g_div = build_delta([8, 2048, 48, 16, 128], false, Some(4), true, false, None);
     let r9 = &[(Rows, 9)][..];
     assert_eq!(waves(first_fixed(&g_div, r9, &dev_r9_scope).1), Some("6"));
     assert_eq!(waves(first_fixed(&g_div, r9, &dev_r4_scope).1), None);
 
     // Unrelated trailing nodes must not pollute explain knob traces.
-    let g_tail = delta_graph(128, false, Some(4), false, true);
+    let g_tail = build_delta([8, 2048, 48, 16, 128], false, Some(4), false, true, None);
     let dev_tail = dev_knobs(
         rdna3_platform(),
         &["rocm_delta_rows:waves_per_eu=7,rows=24576..24576,chip=gfx1151"],
@@ -610,11 +572,9 @@ fn rocm_delta_ng_parity() {
     let rdna = rdna3_platform();
     let gpu = rocm_gpu_setup();
     let mut rng = Noise(77);
-    for (act, w_form, fuse_ab) in [
-        (Act::Silu, BF16_FORM, false),
-        (Act::Sigmoid, F32_FORM, false),
-        (Act::Silu, BF16_FORM, true),
-        (Act::Sigmoid, F32_FORM, true),
+    for (act, w_form, fuse_ab) in cases![
+        (Act::Silu, BF16_FORM, false); (Act::Sigmoid, F32_FORM, false);
+        (Act::Silu, BF16_FORM, true); (Act::Sigmoid, F32_FORM, true)
     ] {
         let g = build_delta(
             [4, 64, 8, 4, 128],

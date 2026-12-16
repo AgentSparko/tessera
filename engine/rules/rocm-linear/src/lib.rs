@@ -1,4 +1,4 @@
-//! RDNA 3/3.5 ROCm linear matmul, trellis MMA, and MoE rules.
+//! RDNA 3/3.5 ROCm linear matmul and MoE rules.
 
 mod conv;
 mod delta;
@@ -19,20 +19,11 @@ mod rocm_test;
 mod scan_test;
 #[cfg(test)]
 mod softcap_test;
-mod trellis;
 
 use tessera_device::cuda_prefixed;
-use tessera_graph::DimName;
+use tessera_lower::Source;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
-use tessera_lower::{Source, Tree};
-
-pub(crate) fn plan_target<'a>(tree: &'a Tree<'_>, fallback_rows: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback_rows as u64),
-        chip: &tree.chip,
-    }
-}
+pub(crate) use tessera_lower::plan_target;
 
 pub(crate) fn rocm_source(
     base: &'static str,

@@ -1,25 +1,22 @@
 //! RDNA 3/3.5 ROCm trellis WMMA rule dispatch.
 
-use crate::plan_target;
-use tessera_cuda_rocm_trellis::{
-    PrepCfg, TrellisMma, plan_trellis_pre, rocm_dense_pick, trellis_mma_epi_draft,
+use crate::{
+    BLOCK, Dense, PrepCfg, RocmSource, TrellisMma, match_trellis_site, plan_target,
+    plan_trellis_pre, rocm_dense_pick, trellis_mma_epi_draft,
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
-use tessera_linear::Dense;
-use tessera_linear::io::{BLOCK, RocmSource};
-use tessera_linear::match_trellis_site;
 use tessera_lower::{Draft, T, Tree};
 
-const ROCM_TRELLIS: &str = include_str!("trellis.cu");
+const ROCM_TRELLIS: &str = include_str!("rocm_mma.cu");
 
 /// The pmul1x-f16 book, which ROCm also decodes at odd widths.
 const ROCM_PAIR_BOOK: u32 = 3;
 
 /// Packed f16 dot helpers that trellis and MoE kernels share.
-pub(crate) const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
+pub const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
 const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
 
-tessera_device::device_module!(pub(crate) rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
+tessera_device::device_module!(pub rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
 
 tessera_kernel_registry::knob_table! {
     kernel "rocm_trellis_mma";
