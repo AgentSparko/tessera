@@ -142,6 +142,7 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
         if m.backend().map(|b| b.name()) != Some(backend.name()) {
             continue;
         }
+        assert_eq!(m.keys, [m.rule]);
         // Each knob end must compile for each target.
         for (_, text) in m.ends() {
             let targets = texts.entry(text.into()).or_default();

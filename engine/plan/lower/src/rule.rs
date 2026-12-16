@@ -12,6 +12,8 @@ use tessera_codegen::kept::Layout;
 use tessera_engine_settings::Backend;
 use tessera_graph::Mask;
 
+#[doc(hidden)]
+pub use tessera_registry::register;
 pub use tessera_registry::{adopt, scatter};
 
 /// The sizes one attention works over.
@@ -519,9 +521,9 @@ macro_rules! kernel_module {
         const _: () = {
             use $crate::{Draft, T, Tree};
 
-            $crate::rule::scatter! {
-                #[scatter($crate::module::MODULES)]
-                static LINKED: $crate::module::Module = MODULE;
+            $crate::rule::register! {
+                [$crate::module::MODULES]: ByName<$crate::module::Module>,
+                $rule => MODULE
             }
 
             fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

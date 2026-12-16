@@ -143,8 +143,9 @@ tessera_registry::adopt! {
     pub static BASES: ByName<Base>, key |b| b.key();
 }
 
-tessera_registry::adopt! {
-    pub static MODULES: ByName<Module>, key |m| format!("{}/{}", m.krate, m.file);
+tessera_registry::registry! {
+    /// Every backend kernel file, by rule name.
+    pub static MODULES: ByName<Module>;
 }
 
 /// The end of `lead` then `-` or `_` in `bytes` from `at`.
@@ -489,6 +490,7 @@ pub fn module(key: &str, backend: Backend) -> Option<&'static Module> {
     MODULES
         .iter()
         .find(|m| m.backend() == Some(backend) && m.key() == key)
+        .map(|m| &m.value)
 }
 
 /// Each way the linked bases and modules disagree.
@@ -514,8 +516,7 @@ pub fn faults() -> Vec<String> {
             out.push(format!("{key} has two bases"));
         }
         for d in b.defines {
-            let read = |m: &'static Module| m.key() == key && m.uses(d.define);
-            if !MODULES.iter().any(read) {
+            if !MODULES.iter().any(|m| m.key() == key && m.uses(d.define)) {
                 out.push(format!("{key}: every text omits {}", d.define));
             }
             let Some((least, most)) = d.knob else {
