@@ -112,28 +112,31 @@ pub(super) fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
     })
 }
 
-/// Hand entries by code: MX8, f16 names, weight words.
+/// Hand entries by code. `two` rows add f16 names.
 macro_rules! pf_fast {
-    ($(($book:literal, $k2:literal, $tag:literal, $ww:literal)),*) => {
-        [$((($book, $k2), pf_fast!(@row $tag), $ww)),*]
+    ($m:ident; $(($book:literal, $k2:literal, $tag:literal, $ww:literal)),*) => {
+        [$((($book, $k2), pf_fast!(@row $m $tag), $ww)),*]
     };
-    (@row $tag:literal) => {
+    (@row $m:ident $tag:literal) => {
         [
-            pf_fast!(@two "pf_fc1_", $tag),
-            pf_fast!(@two "pf_fc1f1_", $tag),
-            pf_fast!(@two "pf_fc1f2_", $tag),
-            pf_fast!(@two "pf_dn1_", $tag),
-            pf_fast!(@two "pf_dn2_", $tag),
+            pf_fast!(@$m "pf_fc1_", $tag),
+            pf_fast!(@$m "pf_fc1f1_", $tag),
+            pf_fast!(@$m "pf_fc1f2_", $tag),
+            pf_fast!(@$m "pf_dn1_", $tag),
+            pf_fast!(@$m "pf_dn2_", $tag),
         ]
     };
     (@two $pre:literal, $tag:literal) => {
         [concat!($pre, $tag), concat!($pre, $tag, "_f16")]
     };
+    (@one $pre:literal, $tag:literal) => {
+        concat!($pre, $tag)
+    };
 }
 
-type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
+type PfFast<T> = ((u32, u32), [T; 5], usize);
 
-pub(super) const PF_FAST: [PfFast; 25] = pf_fast![
+pub(super) const PF_FAST: [PfFast<[&str; 2]>; 14] = pf_fast![two;
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -142,37 +145,41 @@ pub(super) const PF_FAST: [PfFast; 25] = pf_fast![
     (1, 8, "k4_mul1", 2048),
     (2, 6, "k3", 1536),
     (2, 8, "k4", 2048),
+    (4, 4, "k2_pmul1x", 1024),
+    (4, 6, "k3_pmul1x", 1536),
+    (4, 8, "k4_pmul1x", 2048),
+    (6, 3, "k0p75_q7x", 384),
+    (6, 4, "k1_q7x", 512),
+    (6, 5, "k1p25_q7x", 640)
+];
+
+/// MX8-only hand entries for half-bit forms.
+const PF_MX8: [PfFast<&str>; 11] = pf_fast![one;
     (3, 3, "k1p5_pmul1xf", 768),
     (3, 4, "k2_pmul1xf", 1024),
     (3, 5, "k2p5_pmul1xf", 1280),
     (3, 6, "k3_pmul1xf", 1536),
     (3, 8, "k4_pmul1xf", 2048),
     (3, 9, "k4p5_pmul1xf", 2304),
-    (4, 4, "k2_pmul1x", 1024),
-    (4, 6, "k3_pmul1x", 1536),
-    (4, 8, "k4_pmul1x", 2048),
     (5, 4, "k2_mul1f", 1024),
     (5, 6, "k3_mul1f", 1536),
     (5, 8, "k4_mul1f", 2048),
     (5, 10, "k5_mul1f", 2560),
-    (5, 12, "k6_mul1f", 3072),
-    (6, 3, "k0p75_q7x", 384),
-    (6, 4, "k1_q7x", 512),
-    (6, 5, "k1p25_q7x", 640)
+    (5, 12, "k6_mul1f", 3072)
 ];
 
 /// Fallback entries with the one book each runs.
 const PF_FALLBACK: [(u32, [[&str; 2]; 5]); 4] = [
-    (0, pf_fast!(@row "gen")),
-    (2, pf_fast!(@row "pmcgx")),
-    (1, pf_fast!(@row "mul1")),
-    (6, pf_fast!(@row "q7x")),
+    (0, pf_fast!(@row two "gen")),
+    (2, pf_fast!(@row two "pmcgx")),
+    (1, pf_fast!(@row two "mul1")),
+    (6, pf_fast!(@row two "q7x")),
 ];
-const PF_K2: [[[&str; 2]; 5]; 4] = [
-    pf_fast!(@row "k2"),
-    pf_fast!(@row "k4p5"),
-    pf_fast!(@row "k5"),
-    pf_fast!(@row "k6"),
+const PF_K2: [[&str; 5]; 4] = [
+    pf_fast!(@row one "k2"),
+    pf_fast!(@row one "k4p5"),
+    pf_fast!(@row one "k5"),
+    pf_fast!(@row one "k6"),
 ];
 
 /// Entry `slot` (fc1, fc1f1, fc1f2, dn1, dn2) for `codes`.
@@ -187,16 +194,16 @@ pub(crate) fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -
         } else {
             wide.map_or(2048, |w| w.2)
         };
-        let entry = PF_K2[wide.map_or(0, |w| w.1 + 1)][slot][0];
+        let entry = PF_K2[wide.map_or(0, |w| w.1 + 1)][slot];
         return Pick::k2_gen(entry, pf_smem(slot, false, bm, ww));
     }
-    if uniform && let Some((_, names, ww)) = PF_FAST.iter().find(|f| f.0 == (book, k2)) {
-        return Pick::new(
-            pick(names[slot]),
-            pf_smem(slot, mx8, bm, *ww),
-            book,
-            Some(k2),
-        );
+    let (two, one) = (PF_FAST.iter(), PF_MX8.iter());
+    let two = two.map(|f| (f.0, pick(f.1[slot]), f.2));
+    let fast = two
+        .chain(one.map(|f| (f.0, f.1[slot], f.2)))
+        .find(|f| f.0 == (book, k2));
+    if uniform && let Some((_, entry, ww)) = fast {
+        return Pick::new(entry, pf_smem(slot, mx8, bm, ww), book, Some(k2));
     }
     let one_book = |f: &(u32, _)| codes.iter().all(|&(_, b)| b == f.0);
     let pm = PF_FALLBACK[1..].iter().position(one_book);
