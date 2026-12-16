@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::Ask;
-use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice};
 
 /// Validates a body's raw sampling knobs. `model` fills unset ones.
@@ -249,13 +248,14 @@ fn start(
     let prompt_tokens = prompt.len();
     let (id, route) = fresh_id(kind);
     let (each, ask) = sender(sink, ask);
-    let each = watched(&id, route, &model.info.name, prompt_tokens, each);
+    let (each, meter) = crate::watch_steps(&id, route, &model.info.name, prompt_tokens, each);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => bad(why.0.clone(), why.1),
             None => refuse(500, e.to_string(), None),
         })?;
+    meter.admit();
     Ok(Started {
         kind,
         id,

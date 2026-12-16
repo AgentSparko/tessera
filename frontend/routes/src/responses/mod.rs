@@ -16,7 +16,6 @@ use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
 use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::Ask;
-use tessera_tasks::api::watch;
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
 
 /// Error returned by a response store backend.
@@ -748,13 +747,15 @@ fn start(
     let (sink, steps) = mpsc::channel();
     let id = next_id("resp");
     let (each, ask) = sender(sink, ask);
-    let each = watch::watched(&id, "/v1/responses", &model.info.name, input_tokens, each);
+    let (each, meter) =
+        crate::watch_steps(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
         .generate(prompt, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => bad(why.0.clone(), why.1),
             None => refuse(503, e.to_string(), None),
         })?;
+    meter.admit();
     let meta = Meta {
         id,
         created_at: wire::now(),

@@ -35,13 +35,15 @@ pub use images::base64;
 use responses::{MemoryStore, ResponseStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tessera_chat::{RenderOptions, ResponseParser};
 use tessera_engine::progress::{Event, Open, Unit};
 use tessera_engine::turns::Turns;
 pub use tessera_frontend_registry::scatter;
 pub use tessera_tasks::api::Model;
-use tessera_tasks::api::ToolChoice;
+use tessera_tasks::api::{Finish, Step, ToolChoice};
 use wire::{Detokenize, Messages, Tokenize};
 pub use wire::{Refusal, bad, refuse};
 
@@ -515,6 +517,185 @@ fn embeddings(slot: &Slot, body: &[u8]) -> Response {
 }
 
 tessera_engine::metric_registry!(pub(crate) API = "api");
+tessera_engine::metric!(
+    pub(crate) API_ERRORS in API = Counter "tessera:api_errors_total",
+    "Counted API route responses with status 400 or higher."
+);
+tessera_engine::metric!(
+    pub(crate) FINISHED_STOP in API = Counter "tessera:requests_finished_stop_total",
+    "Generations that finished normally."
+);
+tessera_engine::metric!(
+    pub(crate) FINISHED_LENGTH in API = Counter "tessera:requests_finished_length_total",
+    "Generations that reached the token limit."
+);
+tessera_engine::metric!(
+    pub(crate) FINISHED_ABORTED in API = Counter "tessera:requests_finished_aborted_total",
+    "Generations aborted before finishing."
+);
+tessera_engine::metric!(
+    pub(crate) TTFT = "tessera:time_to_first_token_seconds",
+    "Seconds from generation start to first token.",
+    1_000_000,
+    [5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000]
+);
+tessera_engine::metric!(
+    pub(crate) TPOT = "tessera:time_per_output_token_seconds",
+    "Average seconds per output token after the first token.",
+    1_000_000,
+    [1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000]
+);
+
+const STEP_PENDING: u8 = 0;
+const STEP_ADMITTED: u8 = 1;
+const STEP_ABORTED: u8 = 2;
+const STEP_DONE: u8 = 3;
+
+fn observe_us(hist: &tessera_engine::metrics::Histogram, elapsed: Duration) {
+    hist.observe(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+}
+
+/// Arms abort counting once the generator accepts the request.
+pub(crate) struct StepGuard(Option<Arc<AtomicU8>>);
+
+impl StepGuard {
+    /// Marks the generation admitted so aborts are counted.
+    pub(crate) fn admit(mut self) {
+        let Some(state) = self.0.take() else {
+            return;
+        };
+        let res = state.compare_exchange(
+            STEP_PENDING,
+            STEP_ADMITTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if res == Err(STEP_ABORTED)
+            && state
+                .compare_exchange(STEP_ABORTED, STEP_DONE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            FINISHED_ABORTED.add(1);
+        }
+    }
+}
+
+impl Drop for StepGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.store(STEP_DONE, Ordering::Release);
+        }
+    }
+}
+
+/// Records TTFT, TPOT, and finish counts for one generation.
+struct StepMeter {
+    started: Instant,
+    first: Option<Instant>,
+    state: Arc<AtomicU8>,
+}
+
+impl StepMeter {
+    fn step(&mut self, step: &Step) {
+        match step {
+            Step::Token { .. } | Step::Text { .. } => {
+                if self.first.is_none() {
+                    let now = Instant::now();
+                    self.first = Some(now);
+                    observe_us(&TTFT, now.saturating_duration_since(self.started));
+                }
+            }
+            Step::Done { finish, tokens, .. } => {
+                let prev = self.state.swap(STEP_DONE, Ordering::AcqRel);
+                if !matches!(prev, STEP_DONE | STEP_ABORTED) {
+                    if let Some(first) = self.first
+                        && *tokens > 1
+                    {
+                        let decode = Instant::now().saturating_duration_since(first);
+                        let per_tok = decode.as_micros() / ((*tokens - 1) as u128);
+                        TPOT.observe(u64::try_from(per_tok).unwrap_or(u64::MAX));
+                    }
+                    match finish {
+                        Finish::Stop => FINISHED_STOP.add(1),
+                        Finish::Length => FINISHED_LENGTH.add(1),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn abort(&mut self) {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                STEP_DONE | STEP_ABORTED => return,
+                STEP_ADMITTED => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            STEP_ADMITTED,
+                            STEP_DONE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        FINISHED_ABORTED.add(1);
+                        return;
+                    }
+                }
+                STEP_PENDING => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            STEP_PENDING,
+                            STEP_ABORTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+impl Drop for StepMeter {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Wraps a step sink with watcher hooks and metrics.
+pub(crate) fn watch_steps<F: FnMut(Step) -> bool>(
+    id: &str,
+    route: &'static str,
+    model: &str,
+    prompt: usize,
+    each: F,
+) -> (impl FnMut(Step) -> bool + use<F>, StepGuard) {
+    let mut inner = tessera_tasks::api::watch::watched(id, route, model, prompt, each);
+    let state = Arc::new(AtomicU8::new(STEP_PENDING));
+    let guard = StepGuard(Some(state.clone()));
+    let mut meter = StepMeter {
+        started: Instant::now(),
+        first: None,
+        state,
+    };
+    let sink = move |step: Step| {
+        meter.step(&step);
+        let keep = inner(step);
+        if !keep {
+            meter.abort();
+        }
+        keep
+    };
+    (sink, guard)
+}
 
 /// Inputs passed to a registered HTTP route handler.
 pub struct RouteCtx<'a> {
@@ -549,7 +730,14 @@ macro_rules! endpoint {
             fn call(ctx: &$crate::RouteCtx) -> Option<$crate::http::Response> {
                 let f: fn(&$crate::RouteCtx) -> $crate::http::Response = $handle;
                 $(let _ = $metric; COUNT.add(1);)?
-                Some(f(ctx))
+                let resp = f(ctx);
+                $(
+                    let _ = $metric;
+                    if resp.status >= 400 {
+                        $crate::API_ERRORS.add(1);
+                    }
+                )?
+                Some(resp)
             }
             $crate::endpoint!(@add Some($method), $path, call);
         };
@@ -660,6 +848,7 @@ impl Fed {
 pub fn loading_route(open: Option<&Open>, fault: Option<&str>, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", path) if HEALTH.contains(&path) => health(false, fault, open),
+        ("GET", "/metrics") => metrics::metrics(),
         ("GET", "/v1/models") => Response::json(200, &json!({"object": "list", "data": []})),
         _ => health(false, fault, None),
     }

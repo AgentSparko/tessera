@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
-use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, watch};
+use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -506,13 +506,15 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     let input_tokens = prompt.len();
     let id = next_id("msg");
     let send = move |step: Step| sink.send(step).is_ok();
-    let each = watch::watched(&id, "/v1/messages", &model.info.name, input_tokens, send);
+    let (each, meter) =
+        crate::watch_steps(&id, "/v1/messages", &model.info.name, input_tokens, send);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => Fail::bad(why.0.clone()),
             None => Fail::internal(e.to_string()),
         })?;
+    meter.admit();
     Ok(Started {
         id,
         model: model.info.name.clone(),

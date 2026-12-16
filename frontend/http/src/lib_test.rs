@@ -236,12 +236,10 @@ Connection: close
     assert!(ask("/health").starts_with("HTTP/1.1 200") && drain.idle());
     let slow = std::thread::spawn(move || ask("/slow"));
     rx.recv_timeout(TCP_TIMEOUT).unwrap();
-    assert!(
-        !drain.idle()
-            && drain.close()
-            && !drain.close()
-            && ask("/health").starts_with("HTTP/1.1 503")
-    );
+    assert!(!drain.idle() && drain.close() && !drain.close());
+    let (req0, srv0) = (crate::REQUESTS.get(), crate::SERVER.get());
+    assert!(ask("/health").starts_with("HTTP/1.1 503"));
+    assert!(crate::REQUESTS.get() > req0 && crate::SERVER.get() > srv0);
     let _ = go.send(());
     assert!(slow.join().unwrap().starts_with("HTTP/1.1 200") && drain.idle());
     #[cfg(unix)]
@@ -266,4 +264,70 @@ fn events_drop_guard() {
     assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
     drop(ev);
     assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn http_metrics() {
+    let mk = |m: &str, p: &str| Request {
+        method: m.into(),
+        path: p.into(),
+        query: String::new(),
+        headers: vec![],
+        body: vec![],
+    };
+    for p in [
+        "/health",
+        "/v1/health",
+        "/v1/health/ready",
+        "/ping",
+        "/metrics",
+        "/version",
+    ] {
+        assert!(crate::is_probe(&mk("GET", p)));
+    }
+    assert!(crate::is_probe(&mk("OPTIONS", "/echo")) && !crate::is_probe(&mk("POST", "/echo")));
+    let (ttfb0, dur0) = (crate::TTFB.count(), crate::DURATION.count());
+    let _ = exchange("POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi");
+    let _ = exchange("POST /stream HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let _ = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    assert!(crate::TTFB.count() >= ttfb0 + 3 && crate::DURATION.count() >= dur0 + 3);
+    let (l, drain, ab0) = (
+        tcp_bind().unwrap(),
+        Arc::new(Drain::default()),
+        crate::ABORTED.get(),
+    );
+    let (addr, (hit_tx, hit_rx)) = (l.local_addr().unwrap(), mpsc::channel());
+    let lim = Limits {
+        drain: drain.clone(),
+        head_timeout: TCP_TIMEOUT,
+        ..Limits::default()
+    };
+    let hit = std::sync::Mutex::new(hit_tx);
+    std::thread::spawn(move || {
+        run(l, lim, move |_| {
+            let (tx, rx) = mpsc::channel();
+            let _ = hit.lock().unwrap().send(());
+            std::thread::spawn(move || {
+                let big = "x".repeat(65_536);
+                for _ in 0..64 {
+                    if tx.send(big.clone()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Response {
+                status: 200,
+                body: Body::Events(rx.into()),
+            }
+        })
+    });
+    let mut s = tcp_connect(addr).unwrap();
+    s.write_all(b"GET /drop HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    hit_rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    drop(s);
+    while !drain.idle() {
+        std::thread::yield_now();
+    }
+    assert!(crate::ABORTED.get() > ab0);
 }

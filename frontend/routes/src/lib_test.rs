@@ -70,13 +70,73 @@ fn metrics_text() {
     for name in gauges.split(' ') {
         has(format!("# TYPE {name} gauge"));
     }
-    let counters = "completion_requests diarize_requests spec_verify_steps spec_draft_tokens
+    let counters = "completion_requests diarize_requests api_errors http_aborted
+        requests_finished_stop requests_finished_length requests_finished_aborted
+        spec_verify_steps spec_draft_tokens
         spec_accepted_tokens spec_drafter_steps spec_drafter_draft_tokens
         spec_drafter_accepted_tokens spec_suffix_steps spec_suffix_bypass_steps
         spec_suffix_draft_tokens spec_suffix_accepted_tokens";
     for name in counters.split_whitespace() {
         has(format!("# TYPE tessera:{name}_total counter"));
     }
+    let hists = "http_ttfb_seconds http_request_duration_seconds
+        time_to_first_token_seconds time_per_output_token_seconds";
+    for name in hists.split_whitespace() {
+        has(format!("# TYPE tessera:{name} histogram"));
+    }
+    let req = crate::http::Request {
+        method: "GET".into(),
+        path: "/metrics".into(),
+        query: String::new(),
+        headers: vec![],
+        body: vec![],
+    };
+    assert_eq!(crate::loading_route(None, None, &req).status, 200);
+    let (err0, ttft0, tpot0) = (
+        crate::API_ERRORS.get(),
+        crate::TTFT.count(),
+        crate::TPOT.count(),
+    );
+    let (stop0, len0, ab0) = (
+        crate::FINISHED_STOP.get(),
+        crate::FINISHED_LENGTH.get(),
+        crate::FINISHED_ABORTED.get(),
+    );
+    let empty: Slot = Arc::new(OnceLock::new());
+    assert_eq!(
+        call(&empty, "/v1/completions", Some(json!({"prompt": "a"}))).0,
+        503
+    );
+    assert!(crate::API_ERRORS.get() > err0);
+    assert_eq!(
+        json(&slot, "/v1/completions", Some(json!({"prompt": "a"}))).0,
+        200
+    );
+    let capped = MockGenerator {
+        pieces: vec!["a".into(), "b".into()],
+        finish: Some(tessera_tasks::api::Finish::Length),
+        ..MockGenerator::default()
+    };
+    let len_slot = loaded(&Arc::new(capped), false);
+    assert_eq!(
+        json(&len_slot, "/v1/completions", Some(json!({"prompt": "a"}))).0,
+        200
+    );
+    assert_eq!(
+        json(
+            &dead_slot(false),
+            "/v1/completions",
+            Some(json!({"prompt": "a"}))
+        )
+        .0,
+        500
+    );
+    assert!(crate::TTFT.count() >= ttft0 + 2 && crate::TPOT.count() >= tpot0 + 2);
+    assert!(
+        crate::FINISHED_STOP.get() > stop0
+            && crate::FINISHED_LENGTH.get() > len0
+            && crate::FINISHED_ABORTED.get() > ab0
+    );
 }
 /// Speculative stats appear under `usage.speculative` on all endpoints.
 #[test]

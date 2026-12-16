@@ -53,6 +53,48 @@ tessera_engine::metric!(REQUESTS in HTTP = Counter "tessera:http_requests_total"
 tessera_engine::metric!(MALFORMED in HTTP = Counter "tessera:http_malformed_total", "Requests refused before routing.");
 tessera_engine::metric!(CLIENT in HTTP = Counter "tessera:http_client_errors_total", "Responses with a 4xx status.");
 tessera_engine::metric!(SERVER in HTTP = Counter "tessera:http_server_errors_total", "Responses with a 5xx status.");
+tessera_engine::metric!(ABORTED in HTTP = Counter "tessera:http_aborted_total", "Responses aborted during write or stream.");
+tessera_engine::metric!(
+    TTFB = "tessera:http_ttfb_seconds",
+    "Seconds from request read to first response payload written.",
+    1_000_000,
+    [
+        5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+        10_000_000, 30_000_000
+    ]
+);
+tessera_engine::metric!(
+    DURATION = "tessera:http_request_duration_seconds",
+    "Seconds from request read to response completion.",
+    1_000_000,
+    [
+        10_000,
+        50_000,
+        100_000,
+        250_000,
+        500_000,
+        1_000_000,
+        2_500_000,
+        5_000_000,
+        10_000_000,
+        30_000_000,
+        60_000_000,
+        120_000_000,
+        300_000_000
+    ]
+);
+
+fn observe_us(hist: &tessera_engine::metrics::Histogram, elapsed: Duration) {
+    hist.observe(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+}
+
+fn is_probe(request: &Request) -> bool {
+    request.method == "OPTIONS"
+        || matches!(
+            request.path.as_str(),
+            "/health" | "/v1/health" | "/v1/health/ready" | "/ping" | "/metrics" | "/version"
+        )
+}
 
 /// A request, in the routes' form.
 pub struct Request {
@@ -450,6 +492,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             continue;
         }
         let Some(_busy) = limits.drain.enter() else {
+            REQUESTS.add(1);
             SERVER.add(1);
             let _ = head(
                 &mut stream,
@@ -461,6 +504,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             );
             return;
         };
+        let started = (!is_probe(&request)).then(Instant::now);
         let response = route(&request);
         REQUESTS.add(1);
         match response.status {
@@ -475,7 +519,14 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             }
             return;
         }
-        if answer(&mut stream, response, close, limits).is_err() || close {
+        if answer(&mut stream, response, close, limits, started).is_err() {
+            ABORTED.add(1);
+            return;
+        }
+        if let Some(t) = started {
+            observe_us(&DURATION, t.elapsed());
+        }
+        if close {
             return;
         }
     }
@@ -770,6 +821,7 @@ fn answer(
     response: Response,
     close: bool,
     limits: &Limits,
+    started: Option<Instant>,
 ) -> io::Result<()> {
     let events = match response.body {
         Body::Full {
@@ -784,7 +836,11 @@ fn answer(
                 close,
                 limits.cors.as_deref(),
             )?;
-            return stream.write_all(&bytes);
+            stream.write_all(&bytes)?;
+            if let Some(t) = started {
+                observe_us(&TTFB, t.elapsed());
+            }
+            return Ok(());
         }
         Body::Events(events) => events,
         Body::Stream {
@@ -799,9 +855,13 @@ fn answer(
                 close,
                 limits.cors.as_deref(),
             )?;
+            let mut ttfb = started;
             while let Ok(bytes) = chunks.recv() {
                 if !bytes.is_empty() {
                     chunk(stream, &bytes)?;
+                    if let Some(t) = ttfb.take() {
+                        observe_us(&TTFB, t.elapsed());
+                    }
                 }
             }
             return stream.write_all(b"0\r\n\r\n");
@@ -816,6 +876,7 @@ fn answer(
         close,
         limits.cors.as_deref(),
     )?;
+    let mut ttfb = started;
     loop {
         match events.recv_timeout(limits.keep_alive) {
             Ok(data) => {
@@ -824,6 +885,9 @@ fn answer(
                     false => format!("data: {data}\n\n"),
                 };
                 chunk(stream, frame.as_bytes())?;
+                if let Some(t) = ttfb.take() {
+                    observe_us(&TTFB, t.elapsed());
+                }
             }
             Err(RecvTimeoutError::Timeout) => chunk(stream, b": keep-alive\n\n")?,
             Err(RecvTimeoutError::Disconnected) => return stream.write_all(b"0\r\n\r\n"),
