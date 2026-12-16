@@ -19,6 +19,7 @@ const CONV_V_WARPS: usize = NG_THREADS / 32 - 2;
 const CONV_SMEM: usize = (2 + CONV_V_WARPS) * 128 * 4 + 164;
 const WY_THREADS: usize = 256;
 const WY_MIN_ROWS: usize = 32;
+const WY_V64_CTAS: usize = 64;
 const WY128_SMEM: usize = 60_096;
 const WY64_SMEM: usize = 43_712;
 
@@ -30,6 +31,7 @@ tessera_kernel_registry::knob_table! {
     kernel "rocm_delta_rows";
     dec_max_rows = 16, knob 0..=16;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
+    wy_v64_ctas = WY_V64_CTAS, knob 0..=65536;
     conv_fuse = 1, knob 0..=1;
     conv_max_rows = 16, knob 0..=16;
     waves_per_eu, knob 1..=7, unset;
@@ -146,9 +148,8 @@ fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !site.width.is_multiple_of(128) {
         return None;
     }
-    let plan = plan_target(tree, site.rows.most());
-    let wy_min = Tune::at(&tree.knobs, plan).wy_min_rows();
-    if site.rows.most() < wy_min {
+    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
+    if site.rows.most() < tune.wy_min_rows() {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;
@@ -163,7 +164,7 @@ fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     let base_ctas = site.seqs * site.heads * (site.width / 128);
-    let v_tile = if tree.chip.starts_with("gfx12") && base_ctas < 64 {
+    let v_tile = if base_ctas < tune.wy_v64_ctas() {
         64
     } else {
         128

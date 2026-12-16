@@ -40,36 +40,37 @@ fn rocm_delta_selection() {
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let step = &plan.steps[0];
         assert_eq!(step.kernel.name(), "rocm_delta_rows");
-        assert_eq!(
-            fixed_rocm(step.kernel.source()).0,
-            want,
-            "dk={dk} rows={rows}"
-        );
+        assert_eq!(fixed_rocm(step.kernel.source()).0, want);
         let peek = lower(&g, 0, &[(Rows, rows), (PEEK, 1)], &dev).unwrap();
-        assert!(
-            peek.steps[0].kernel.commit().is_some(),
-            "dk={dk} rows={rows}"
-        );
+        assert!(peek.steps[0].kernel.commit().is_some());
         // Scalar hand rule declines KDA vector decay.
         let kda = build_delta([8, 2048, 48, 16, dk], true, None, false, false, None);
         let kp = lower(&kda, 0, &[(Rows, rows)], &dev).unwrap();
         assert_eq!(kp.steps[0].kernel.name(), "delta_rows");
     }
 
-    // Chunkwise WY honors wy_min_rows on RDNA 3/3.5 and RDNA 4.
-    let g128 = ragged_delta(8, [48, 16, 128, 128], 2048);
+    // Chunkwise WY honors wy_min_rows and wy_v64_ctas on RDNA.
+    let (g128, g32) = (
+        ragged_delta(8, [48, 16, 128, 128], 2048),
+        ragged_delta(1, [32, 16, 128, 128], 2048),
+    );
     for plat in [rdna3_platform(), rdna4_platform()] {
         let dev_wy = Device::guess(&Settings::default()).on(plat);
         for (rows, want) in cases![
             (16u64, "rocm_delta_dec_128"); (24, "rocm_delta_128"); (64, "rocm_delta_wy128");
             (2048, "rocm_delta_wy128")
         ] {
-            let got = first_fixed(&g128, &[(Rows, rows)], &dev_wy).0;
-            assert_eq!(got, want, "rows={rows}");
+            assert_eq!(first_fixed(&g128, &[(Rows, rows)], &dev_wy).0, want);
         }
-        let dev_tuned = knobbed(dev_wy, &["rocm_delta_rows:wy_min_rows=128"]);
-        let got = first_fixed(&g128, &[(Rows, 64)], &dev_tuned).0;
-        assert_eq!(got, "rocm_delta_128");
+        for (g, spec, want) in cases![
+            (&g32, None, "rocm_delta_wy64");
+            (&g128, Some("rocm_delta_rows:wy_min_rows=128"), "rocm_delta_128");
+            (&g32, Some("rocm_delta_rows:wy_v64_ctas=0"), "rocm_delta_wy128");
+            (&g128, Some("rocm_delta_rows:wy_v64_ctas=512"), "rocm_delta_wy64")
+        ] {
+            let d = knobbed(dev_wy.clone(), spec.as_slice());
+            assert_eq!(first_fixed(g, &[(Rows, 64)], &d).0, want);
+        }
     }
 }
 
@@ -396,6 +397,7 @@ fn rocm_delta_knobs() {
     let mut bad = Knobs::default();
     for spec in [
         "rocm_delta_rows:dec_max_rows=17",
+        "rocm_delta_rows:wy_v64_ctas=65537",
         "rocm_delta_rows:waves_per_eu=0",
         "rocm_delta_rows:waves_per_eu=8",
     ] {
@@ -411,10 +413,8 @@ fn rocm_delta_knobs() {
     // dec_max_rows switches rows=8 to chunk kernel while rows=4 stays decode.
     let dev_dec = dev_knobs(rdna3_platform(), &["rocm_delta_rows:dec_max_rows=4"]);
     assert_eq!(first_fixed(&g, r8, &dev_dec).0, "rocm_delta_128");
-    assert_eq!(
-        first_fixed(&g, &[(Rows, 4)], &dev_dec).0,
-        "rocm_delta_dec_128"
-    );
+    let r4 = &[(Rows, 4)][..];
+    assert_eq!(first_fixed(&g, r4, &dev_dec).0, "rocm_delta_dec_128");
 
     // waves_per_eu=7 emits 7 on gfx1151, clamps to 5 on gfx1201.
     let dev_r3 = dev_knobs(
