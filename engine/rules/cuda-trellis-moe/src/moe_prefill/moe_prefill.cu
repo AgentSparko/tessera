@@ -724,6 +724,16 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
 #define PF_DN_BITS_CALL(BOOK, DUAL) pf_down_bits<BOOK, DUAL>(PF_DN_A)
 #endif
 #define PF_DOWN_FAST(NAME, K2, BOOK, DUAL, WW) extern "C" __global__ __launch_bounds__(PF_THREADS, (DUAL) ? PF_DOWN_BLK : PF_DN1_BLK) void NAME(PF_DOWN_ARGS) { (void)dk2; (void)dbook; PF_DOWN_PROLOGUE(DUAL, K2, BOOK) { PF_DN_SMEM(WW, DUAL) PF_DN_FAST_CALL(K2, BOOK, DUAL, WW); } PF_DOWN_FINISH(DUAL, false) }
+#if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 3
+#define PF_DN_1(...) __VA_ARGS__
+#else
+#define PF_DN_1(...)
+#endif
+#if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 4
+#define PF_DN_2(...) __VA_ARGS__
+#else
+#define PF_DN_2(...)
+#endif
 #if !defined(PF_ONLY_K2_GEN)
 #define PF_DOWN_BOOK(NAME, BOOK, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { (void)dbook; PF_DOWN_PROLOGUE(DUAL, dk2, BOOK) { PF_DN_SMEM(2048u, DUAL) PF_DN_BITS_CALL(BOOK, DUAL); } PF_DOWN_FINISH(DUAL, false) }
 #define PF_DOWN_GEN(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2, dbook) { PF_DN_SMEM(2048u, DUAL) PF_W4_BOOKS(dbook, PF_DB_##DUAL); } PF_DOWN_FINISH(DUAL, false) }
@@ -731,25 +741,8 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
 #define PF_DB_true(B) PF_DN_BITS_CALL(B, true)
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 3 || PF_ONLY_KIND == 4
-#if defined(PF_ONLY_KIND) && PF_ONLY_KIND == 3
-#define PF_DN_EMIT(S, K2, B, W) PF_DOWN_FAST(PF_FN(pf_dn1_##S), K2, B, false, W)
-#define PF_DN_EMIT_M PF_DOWN_BOOK(PF_FN(pf_dn1_mul1), trellis::BOOK_MUL1, false)
-#define PF_DN_EMIT_P PF_DOWN_BOOK(PF_FN(pf_dn1_pmcgx), trellis::BOOK_PMCGX, false)
-#define PF_DN_EMIT_Q PF_DOWN_BOOK(PF_FN(pf_dn1_q7x), trellis::BOOK_Q7X, false)
-#define PF_DN_EMIT_G PF_DOWN_GEN(PF_FN(pf_dn1_gen), false)
-#elif defined(PF_ONLY_KIND) && PF_ONLY_KIND == 4
-#define PF_DN_EMIT(S, K2, B, W) PF_DOWN_FAST(PF_FN(pf_dn2_##S), K2, B, true, W)
-#define PF_DN_EMIT_M PF_DOWN_BOOK(PF_FN(pf_dn2_mul1), trellis::BOOK_MUL1, true)
-#define PF_DN_EMIT_P PF_DOWN_BOOK(PF_FN(pf_dn2_pmcgx), trellis::BOOK_PMCGX, true)
-#define PF_DN_EMIT_Q PF_DOWN_BOOK(PF_FN(pf_dn2_q7x), trellis::BOOK_Q7X, true)
-#define PF_DN_EMIT_G PF_DOWN_GEN(PF_FN(pf_dn2_gen), true)
-#else
-#define PF_DN_EMIT(S, K2, B, W) PF_DOWN_FAST(PF_FN(pf_dn1_##S), K2, B, false, W) PF_DOWN_FAST(PF_FN(pf_dn2_##S), K2, B, true, W)
-#define PF_DN_EMIT_M PF_DOWN_BOOK(PF_FN(pf_dn1_mul1), trellis::BOOK_MUL1, false) PF_DOWN_BOOK(PF_FN(pf_dn2_mul1), trellis::BOOK_MUL1, true)
-#define PF_DN_EMIT_P PF_DOWN_BOOK(PF_FN(pf_dn1_pmcgx), trellis::BOOK_PMCGX, false) PF_DOWN_BOOK(PF_FN(pf_dn2_pmcgx), trellis::BOOK_PMCGX, true)
-#define PF_DN_EMIT_Q PF_DOWN_BOOK(PF_FN(pf_dn1_q7x), trellis::BOOK_Q7X, false) PF_DOWN_BOOK(PF_FN(pf_dn2_q7x), trellis::BOOK_Q7X, true)
-#define PF_DN_EMIT_G PF_DOWN_GEN(PF_FN(pf_dn1_gen), false) PF_DOWN_GEN(PF_FN(pf_dn2_gen), true)
-#endif
+#define PF_DN_EMIT(S, K2, B, W) PF_DN_1(PF_DOWN_FAST(PF_FN(pf_dn1_##S), K2, B, false, W)) PF_DN_2(PF_DOWN_FAST(PF_FN(pf_dn2_##S), K2, B, true, W))
+#define PF_DN_EMIT_B(T, B) PF_DN_1(PF_DOWN_BOOK(PF_FN(pf_dn1_##T), B, false)) PF_DN_2(PF_DOWN_BOOK(PF_FN(pf_dn2_##T), B, true))
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 0 && defined(PF_ONLY_K2)
 PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _mcg), PF_ONLY_K2, trellis::BOOK_MCG, 256u * PF_ONLY_K2)
 #endif
@@ -757,25 +750,25 @@ PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _mcg), PF_ONLY_K2, trellis::BOOK_MCG, 256u * 
 PF_DN_EMITX(PF_NAME2(k, PF_ONLY_K), PF_ONLY_K2, trellis::BOOK_PMCGX, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 2 && !defined(PF_ONLY_K2))
-PF_DN_EMIT_P
+PF_DN_EMIT_B(pmcgx, trellis::BOOK_PMCGX)
 #endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 1 && defined(PF_ONLY_K2)
 PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _mul1), PF_ONLY_K2, trellis::BOOK_MUL1, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 1 && !defined(PF_ONLY_K2))
-PF_DN_EMIT_M
+PF_DN_EMIT_B(mul1, trellis::BOOK_MUL1)
 #endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 6 && defined(PF_ONLY_K2)
 PF_DN_EMITX(PF_NAME2(PF_Q7X_TAG, _q7x), PF_ONLY_K2, trellis::BOOK_Q7X, 128u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 6 && !defined(PF_ONLY_K2))
-PF_DN_EMIT_Q
+PF_DN_EMIT_B(q7x, trellis::BOOK_Q7X)
 #endif
 #ifdef PF_PMUL_BK
 PF_DN_EMITX(PF_NAME2(PF_K_TAG, PF_PMUL_SFX), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 0 && !defined(PF_ONLY_K2))
-PF_DN_EMIT_G
+PF_DN_1(PF_DOWN_GEN(PF_FN(pf_dn1_gen), false)) PF_DN_2(PF_DOWN_GEN(PF_FN(pf_dn2_gen), true))
 #endif
 #endif
 
@@ -802,12 +795,7 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_k2
 #endif
 #endif
 
-#if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 3
-PF_DOWN_K2(pf_dn1_k2, false)
-#endif
-#if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 4
-PF_DOWN_K2(pf_dn2_k2, true)
-#endif
+PF_DN_1(PF_DOWN_K2(pf_dn1_k2, false)) PF_DN_2(PF_DOWN_K2(pf_dn2_k2, true))
 
 #endif
 #endif

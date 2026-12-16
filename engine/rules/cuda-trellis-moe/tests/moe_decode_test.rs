@@ -55,11 +55,8 @@ fn decode_moe_selection() {
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
     // sm_120 groups at rows>=2 up to max_rows=32.
     let is = |p: &Plan, w: &[&str]| (plan_entries(p), p.steps.len()) == (w.to_vec(), w.len());
-    for m in [2u64, 3, 4, 5, 8] {
+    for m in [2u64, 3, 4, 5, 8, 9, 32] {
         assert!(is(&low(&g, m, &dev), &k3_g), "m={m}");
-    }
-    for m in [9u64, 32] {
-        assert_eq!(plan_entries(&low(&g, m, &dev)), k3_g, "m={m}");
     }
     assert!(plan_entries(&low(&g, 33, &dev)).is_empty());
     // sm_90 stays ungrouped for rows=2..3, max_rows=8.
@@ -237,14 +234,11 @@ fn decode_moe_knobs() {
     d15.pins = moe_pins("trellis_k1p5_pmul1x_f16", false);
     set_dec(&mut d15, &[("dual_ob_min_rows", 1)]);
     let p15 = low(&g, 1, &d15);
-    let e15 = [
-        "dec_fc1_k1p5_pmul1x_f16_v3",
-        "dec_down_d_k1p5_pmul1x_f16_v3",
-    ];
+    let e15 = ["fc1", "down_d"].map(|k| format!("dec_{k}_k1p5_pmul1x_f16_v3"));
     assert_eq!(plan_entries(&p15), e15);
     for (entry, blk_def) in [
-        (e15[0], "#define DEC_FC1_K3_BLK 2"),
-        (e15[1], "#define DEC_K3_BLK 3"),
+        (&e15[0], "#define DEC_FC1_K3_BLK 2"),
+        (&e15[1], "#define DEC_K3_BLK 3"),
     ] {
         let src = |needle| has_def(&p15, entry, needle);
         assert!(src("#define DEC_ONLY_BOOK 3") && src("#define DEC_ONLY_K2 3") && src(blk_def));
@@ -563,26 +557,20 @@ fn decode_splitk_sm_units() {
         grid(&low(g, r, &d), "picked_trellis_dec_fc1").1
     };
     let (b, k3, mx) = (10, "trellis_k3_pmcgx", "trellis_mix_pmul1x");
+    let (hi, lo, k4) = ("NVIDIA sm_120", "NVIDIA GB10", "trellis_k4_pmul1x_f16");
     assert_eq!(
-        [1, 3, 4, 6, 8].map(|r| fc1(&g, "NVIDIA GB10", 48, 273e9, k3, r, 0)),
+        [1, 3, 4, 6, 8].map(|r| fc1(&g, lo, 48, 273e9, k3, r, 0)),
         [b; 5]
     );
-    assert_eq!(fc1(&g, "NVIDIA sm_120", 48, 273e9, k3, 1, 0), b);
-    assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 1, 0), b * 5);
-    assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 3, 0), b * 4);
-    assert_eq!(fc1(&g, "NVIDIA GB10", 48, 273e9, k3, 1, 4), b * 4);
-    assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 1, 1), b);
-    let (hi, lo, k4) = ("NVIDIA sm_120", "NVIDIA GB10", "trellis_k4_pmul1x_f16");
+    assert_eq!(fc1(&g, hi, 48, 273e9, k3, 1, 0), b);
+    assert_eq!(fc1(&g, hi, 170, 1792e9, k3, 1, 0), b * 5);
+    assert_eq!(fc1(&g, hi, 170, 1792e9, k3, 3, 0), b * 4);
+    assert_eq!(fc1(&g, lo, 48, 273e9, k3, 1, 4), b * 4);
+    assert_eq!(fc1(&g, hi, 170, 1792e9, k3, 1, 1), b);
     let g4 = moe_graph(moe_spec([256, 8, 6144, 512], [false; 2], None, true), None);
     let g2 = moe_graph(moe_spec([256, 8, 2048, 512], [false; 2], None, true), None);
-    assert_eq!(
-        [1, 2, 4, 8].map(|r| fc1(&g4, hi, 188, 1792e9, mx, r, 0)),
-        [40, 40, 32, 32]
-    );
-    assert_eq!(
-        [1, 2, 4, 8].map(|r| fc1(&g2, hi, 188, 1792e9, k4, r, 0)),
-        [32; 4]
-    );
+    let rows = |g: &Graph, f: &str| [1, 2, 4, 8].map(|r| fc1(g, hi, 188, 1792e9, f, r, 0));
+    assert_eq!((rows(&g4, mx), rows(&g2, k4)), ([40, 40, 32, 32], [32; 4]));
     assert_eq!([4, 8].map(|r| fc1(&g2, lo, 48, 273e9, k4, r, 0)), [8; 2]);
 }
 #[test]
@@ -628,13 +616,8 @@ fn decode_abi_override_isolation() {
     let pins = moe_pins("trellis_k2p5_pmul1x_f16", false)
         .pin("w", named("trellis_k4p5_pmul1x_f16").unwrap());
     let wide = low(&g, 1, &base.pinned(pins));
-    let [actual, down] = plan_entries(&wide)[..] else {
-        panic!("mixed decode")
-    };
-    assert_eq!(
-        [actual, down],
-        ["dec_fc1_k4p5_gen_v3", "dec_down_s_k2_gen_v3"]
-    );
+    let (actual, down) = ("dec_fc1_k4p5_gen_v3", "dec_down_s_k2_gen_v3");
+    assert_eq!(plan_entries(&wide), [actual, down]);
     let narrow = "dec_fc1_k2_gen_v3";
     for (ext, data) in [("cu", "INVALID;"), ("launch.toml", "threads = 128")] {
         for key in [down, narrow] {
