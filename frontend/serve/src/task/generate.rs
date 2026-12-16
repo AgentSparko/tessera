@@ -116,7 +116,7 @@ pub(super) fn apply_host_tier(
 pub(super) fn resolve_kv(
     o: &Options,
     s: &Settings,
-    eng: &Engine,
+    e: &Engine,
 ) -> Result<Option<KvConfig>, String> {
     let mut cfg = if !o.kv_stores.is_empty() {
         let cfg = KvConfig::parse_all(&o.kv_stores, o.kv_keep)?;
@@ -125,12 +125,12 @@ pub(super) fn resolve_kv(
         }
         cfg
     } else {
-        if s.gpu().is_none() || eng.integrated() {
+        if s.gpu().is_none() || e.integrated() {
             return Ok(None);
         }
         let [total, avail] = tessera_engine::sizer::host();
         let floor = (8u64 << 30).min(total / 4);
-        let ranks = eng.rank_count().max(1) as u64;
+        let ranks = e.rank_count().max(1) as u64;
         let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(DEFAULT_RAM_CAP);
         if bytes < (256u64 << 20) {
             return Ok(None);
@@ -147,23 +147,13 @@ pub(super) fn resolve_kv(
     Ok(Some(cfg))
 }
 
-/// Attaches the resolved KV store to `eng`. Returns whether active.
-pub(super) fn attach_kv(
-    o: &Options,
-    settings: &Settings,
-    eng: &mut Engine,
-) -> Result<bool, String> {
-    let cfg = resolve_kv(o, settings, eng)?;
-    attach(o, cfg, eng)
-}
-
 /// Attaches `cfg` to `eng`. Returns whether active.
-fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, String> {
+fn attach(o: &Options, cfg: Option<&KvConfig>, eng: &mut Engine) -> Result<bool, String> {
     let explicit = !o.kv_stores.is_empty();
     let Some(cfg) = cfg else {
         return Ok(false);
     };
-    match eng.set_kv_store(&cfg) {
+    match eng.set_kv_store(cfg) {
         Ok(()) => {
             if !o.ranks.follows() {
                 if let Some((vram, host, cap)) = eng.host_tier_info() {
@@ -294,48 +284,60 @@ pub(super) fn ready_ranks(o: &Options, engine: &mut Engine, p: &Progress) -> Res
 /// An engine, and whether its KV store attached.
 pub(super) type Opened = (Engine, bool);
 
+/// Exchanges each rank's verdict, returning the first error.
+pub(super) fn agree_verdict<T>(e: &mut Engine, r: &Result<T, String>) -> Result<(), String> {
+    let mine = r.as_ref().map(drop).map_err(String::clone);
+    e.agree(mine).map_err(|err| err.to_string())?
+}
+
 /// Attaches any KV store, then syncs ranks. Gives whether attached.
 pub(super) fn kv_ready(
     o: &Options,
-    settings: &Settings,
-    engine: &mut Engine,
+    s: &Settings,
+    e: &mut Engine,
     p: &Progress,
 ) -> Result<bool, String> {
-    let cfg = resolve_kv(o, settings, engine)?;
-    let cfg = kv_agreed(o, cfg, engine)?;
-    let attached = attach(o, cfg, engine);
-    // Each rank hears every verdict before the sync.
-    let mine = attached.as_ref().map(drop).map_err(String::clone);
-    engine.agree(mine).map_err(|e| e.to_string())??;
-    ready_ranks(o, engine, p)?;
-    attached
+    kv_ready_with((o, p), resolve_kv(o, s, e), e).map(|cfg| cfg.is_some())
 }
 
-/// `cfg` if ranks attach alike. Else none, or an error.
-fn kv_agreed(
-    o: &Options,
-    cfg: Option<KvConfig>,
-    engine: &mut Engine,
+/// Agrees on `resolved`, attaches any KV store, and syncs ranks.
+pub(super) fn kv_ready_with(
+    (o, p): (&Options, &Progress),
+    resolved: Result<Option<KvConfig>, String>,
+    e: &mut Engine,
 ) -> Result<Option<KvConfig>, String> {
+    agree_verdict(e, &resolved)?;
+    let cfg = kv_agreed(o, resolved?, e)?;
+    let attached = attach(o, cfg.as_ref(), e);
+    // Each rank hears every verdict before the sync.
+    agree_verdict(e, &attached)?;
+    ready_ranks(o, e, p)?;
+    Ok(attached?.then_some(cfg).flatten())
+}
+
+/// `c` if ranks attach alike. Else none, or an error.
+fn kv_agreed(o: &Options, c: Option<KvConfig>, e: &mut Engine) -> Result<Option<KvConfig>, String> {
     // Kinds: 0 none, 1 store, 2 host pool.
-    let kind = cfg
+    let kind = c
         .as_ref()
-        .map_or(0, |c| 1 + u8::from(engine.pool_pages(c).is_some()));
-    let said = engine.exchange(&[kind, u8::from(!o.kv_stores.is_empty())]);
-    let said = said.map_err(|e| e.to_string())?;
+        .map_or(0, |c| 1 + u8::from(e.pool_pages(c).is_some()));
+    let said = e.exchange(&[kind, u8::from(!o.kv_stores.is_empty())]);
+    let said = said.map_err(|err| err.to_string())?;
     let kinds: Vec<u8> = said
         .iter()
         .map(|m| m.first().copied().unwrap_or(0))
         .collect();
     if kinds.iter().all(|&k| k == kind) {
-        return Ok(cfg);
+        return Ok(c);
     }
     if said.iter().any(|m| m.get(1) == Some(&1)) {
         return Err(format!("kv store: ranks differ, kinds {kinds:?}"));
     }
     if !o.ranks.follows() {
-        let p = &o.progress;
-        note!(p, "kv store: ranks differ, kinds {kinds:?}: attaching none");
+        note!(
+            o.progress,
+            "kv store: ranks differ, kinds {kinds:?}: attaching none"
+        );
     }
     Ok(None)
 }

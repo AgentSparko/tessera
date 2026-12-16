@@ -1,7 +1,7 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    VISION_PATH, apply_host_tier, attach_kv, check_lowering, config_with_vision, guides, lowering,
+    VISION_PATH, apply_host_tier, check_lowering, config_with_vision, guides, kv_ready, lowering,
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
@@ -630,7 +630,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress,
         "{dev}: loaded target + dflash (block {block}, slots {slt}) in {sec:.1} s"
     );
-    let kv_on = attach_kv(o, &settings, &mut engine)?;
+    let kv_on = kv_ready(o, &settings, &mut engine, &o.progress)?;
     let own = own_rows(&recipe, &settings);
     let max_rows = warm_spec_cap(o, &engine, draft_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
