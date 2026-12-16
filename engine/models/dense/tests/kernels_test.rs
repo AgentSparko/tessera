@@ -412,8 +412,8 @@ fn metal_kernels_compile() {
 fn kernel_files_agree() {
     let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     let none = Vec::<String>::new();
-    assert_eq!(tessera_registry_core::faults(), none);
-    let mut registries = tessera_registry_core::REGISTRIES.iter();
+    assert_eq!(tessera_registry::faults(), none);
+    let mut registries = tessera_registry::REGISTRIES.iter();
     let forms = registries.find(|r| r.name == "FORMS").unwrap();
     assert!(forms.mode == "ByName" && (forms.keys)().contains(&"e4m3"));
     assert_eq!(tessera_lower::module::faults(), none);

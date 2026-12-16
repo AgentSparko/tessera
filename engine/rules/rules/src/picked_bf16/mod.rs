@@ -17,7 +17,7 @@ tessera_device::device_module!(
     picked_bf16_source_with = Cuda("picked_bf16_dec.kernel", SRC, &[])
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_picked_bf16" as PickedBf16Tune;
     max_rows = 48, knob 0..=1024;
     warps, knob 1..=8, unset;

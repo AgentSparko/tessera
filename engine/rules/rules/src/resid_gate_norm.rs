@@ -23,7 +23,7 @@ tessera_device::device_module!(
     rgn_pf_source_with = Cuda("resid_gate_norm.kernel", RGN_PF_SRC, RGN_LOCAL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_resid_gate_norm" as ResidGateNormTune;
     min_rows = MIN_ROWS, knob 1..=64;
     max_rows = 0, knob 0..=65536;

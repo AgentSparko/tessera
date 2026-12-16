@@ -18,7 +18,7 @@ const CHUNK128_SMEM: usize = 8_352;
 const CHUNK64_SMEM: usize = 4_256;
 const WY128_SMEM: usize = 99_872;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_delta_rows";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;
@@ -27,7 +27,7 @@ tessera_registry::knob_table! {
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_ssm_rows" as SsmTune;
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;

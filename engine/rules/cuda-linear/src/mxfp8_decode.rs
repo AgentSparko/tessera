@@ -30,7 +30,7 @@ tessera_device::device_module!(
     mxfp8_decode_source_with = Cuda("mxfp8_decode.kernel", SRC, crate::LINEAR_UTIL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
     max_rows = MAX_M, knob 0..=4;
     max_rows = 2, chip "sm_120";

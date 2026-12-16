@@ -136,7 +136,8 @@ fn qsa_tc_parity() {
 #[test]
 fn qsa_tc_knob() {
     assert!(tessera_lower::knob_faults().is_empty());
-    let bare = tessera_registry::module::bare_bounds(include_str!("../src/qsa.cu"), Backend::Cuda);
+    let bare =
+        tessera_kernel_registry::module::bare_bounds(include_str!("../src/qsa.cu"), Backend::Cuda);
     assert_eq!(bare, 0);
     let dev = cuda_dev("sm_121", Compute::Bf16);
     for bad in [

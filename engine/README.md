@@ -48,12 +48,12 @@ and tokens.
 <tr><td>&emsp;<a href="plan/kernel-macro">kernel-macro/</a></td><td>tessera-kernel-macro</td><td>#[kernel]: a Rust function body as a kernel tree</td></tr>
 <tr><td>&emsp;<a href="plan/lower">lower/</a></td><td>tessera-lower</td><td>Lowers a graph to a plan of kernel launches</td></tr>
 <tr><td>&emsp;<a href="plan/profile">profile/</a></td><td>tessera-profile</td><td>Seconds spent per kernel or phase, summed over launches</td></tr>
-<tr><td>&emsp;<a href="plan/registry">registry/</a></td><td>tessera-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
+<tr><td>&emsp;<a href="plan/registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td>&emsp;<a href="plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
 <tr><td>&emsp;<a href="plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
 <tr><td>&emsp;<a href="plan/sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
 <tr><td>&emsp;<a href="plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
-<tr><td><a href="registry">registry/</a></td><td>tessera-registry-core</td><td>Link-time registries: declaration, selection and faults</td></tr>
+<tr><td><a href="registry">registry/</a></td><td>tessera-registry</td><td>Link-time registries: declaration, selection and faults</td></tr>
 <tr><td colspan="3"><a href="rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;<a href="rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>

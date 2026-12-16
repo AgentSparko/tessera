@@ -17,7 +17,7 @@ const TILE_COLS_64: usize = 64;
 const WIDE_TILE_ROWS: usize = 32;
 const MAX_GRID_X: usize = 2_147_483_647;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_fp8_g128_mma" as Tune;
     min_rows = 5, knob 1..=16;
     min_rows = 3, chip "sm_121";

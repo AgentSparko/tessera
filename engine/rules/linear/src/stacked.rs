@@ -20,7 +20,7 @@ const WIDE: u32 = 4;
 /// Trips unrolled so each lane keeps loads in flight.
 const AHEAD: u32 = 4;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "stacked";
     ahead = AHEAD as usize, knob 1..=16;
 }

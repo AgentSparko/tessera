@@ -13,7 +13,7 @@ mod base {
     use super::check_site;
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             t128: RFLASH_T128 = 128;

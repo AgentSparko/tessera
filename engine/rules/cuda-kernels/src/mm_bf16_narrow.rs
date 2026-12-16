@@ -16,7 +16,7 @@ const MIN_K: usize = 64;
 const MAX_ROWS: usize = 1 << 24;
 const MAX_K: usize = 1 << 24;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "mm_bf16_narrow" as DispatchTune;
     small_m_max = SMALL_M_MAX, knob 0..=256;
     small_m_max = 72, chip "sm_121";

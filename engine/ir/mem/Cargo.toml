@@ -9,7 +9,7 @@ description = "Buffers in zones, typed views onto them, and storage forms"
 [dependencies]
 thiserror = "2"
 tessera-graph = { workspace = true }
-tessera-registry-core = { workspace = true }
+tessera-registry = { workspace = true }
 
 [dev-dependencies]
 sha2 = "0.11"

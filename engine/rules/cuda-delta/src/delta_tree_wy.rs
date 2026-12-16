@@ -25,14 +25,14 @@ const MIN_SLOT_ROWS_DEF: usize = 4;
 pub(crate) const MAX_ROWS: usize = 1 << 20;
 pub(crate) const MAX_WIDTH: usize = 1 << 20;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_delta_tree_wy";
     min_rows = MIN_ROWS_DEF, knob 2..=64;
     min_slot_rows = MIN_SLOT_ROWS_DEF, knob 0..=64;
     max_rows = 0, knob 0..=65536;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_ssm_tree_wy" as SsmWyTune;
     min_rows = SSM_MIN_ROWS_DEF, knob 2..=64;
     min_slot_rows = MIN_SLOT_ROWS_DEF, knob 0..=64;

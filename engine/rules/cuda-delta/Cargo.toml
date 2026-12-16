@@ -10,7 +10,7 @@ description = "CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as loweri
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-registry = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-attention = { workspace = true }

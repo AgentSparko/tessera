@@ -44,7 +44,7 @@ pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most bytes in one relayed put.
 pub const RELAY: usize = ROOM as usize * 4;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "grid_sum";
     threads = THREADS as usize, knob 32..=1024;
     share = SHARE as usize, knob 1..=256;

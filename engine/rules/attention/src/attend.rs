@@ -14,7 +14,7 @@ const THREADS: u32 = 256;
 /// The most threads a group takes, as the knob's top.
 const MOST: u32 = 1024;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "attend";
     threads = THREADS as usize, knob 32..=1024;
 }

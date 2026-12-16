@@ -23,7 +23,7 @@ const SPLIT_ROWS: usize = 16;
 /// Columns one SIMD group sums when the rows split.
 const COLS: usize = 4;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "lanes";
     max_rows = ROWS, knob 1..=64;
     split, knob 0..=1, unset;

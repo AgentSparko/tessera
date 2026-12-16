@@ -22,7 +22,7 @@ const THREADS: usize = 128;
 pub(crate) const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
 pub(crate) const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_group_index";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;

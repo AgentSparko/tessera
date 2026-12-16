@@ -15,7 +15,7 @@ const SSD_VTILE: usize = 64;
 const SSD_SMEM: usize = 31_424;
 const SSD_MIN_ROWS: usize = 32;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_ssm_ssd" as SsmSsdTune;
     min_rows = SSD_MIN_ROWS, knob 4..=65536;
 }
@@ -23,7 +23,7 @@ tessera_registry::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             waves: RSM_SSD_WAVES = 0, knob 1..=16, unset;

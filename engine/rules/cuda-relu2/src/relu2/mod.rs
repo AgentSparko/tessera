@@ -53,7 +53,7 @@ tessera_device::device_module!(
     )
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "picked_trellis_relu2_prefill" as PrefillRelu2Tune;
     dual_ob, knob 0..=1, unset;
     mx8_dual_ob = 1, knob 0..=1;

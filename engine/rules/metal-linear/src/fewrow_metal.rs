@@ -8,7 +8,7 @@ use tessera_lower::{
     Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, plan_target,
 };
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fewrow_metal";
     min_rows = MIN_ROWS, knob 8..=32;
     cols = COLS, knob 16..=32;

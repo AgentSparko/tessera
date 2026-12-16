@@ -12,7 +12,7 @@ crate::metric!(MARK_HITS in REQUESTS = Counter "tessera:prefix_mark_hits_total",
 crate::metric!(MARK_SAVES in REQUESTS = Counter "tessera:prefix_mark_saves_total", "Prompt prefixes saved.");
 crate::metric!(MARK_BYTES in REQUESTS = Gauge "tessera:prefix_mark_bytes", "Host bytes the saved prefixes hold.");
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "marks" as MarkKnobs;
     // Prompt tokens between boundaries where prefixes are saved.
     grain = 1024, knob 1..=u32::MAX as u64;

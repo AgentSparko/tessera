@@ -7,6 +7,7 @@ use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
+use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{COMMIT, Device, PEEK, Pins, Plan, Platform, Source, Step, lower};
 use tessera_run::{Run, open};
@@ -560,7 +561,7 @@ fn tri_parity() {
 #[test]
 fn row1_knobs() {
     let cu = include_str!("../src/conv/conv_fused.cu");
-    assert_eq!(tessera_registry::module::bare_bounds(cu, Backend::Cuda), 0);
+    assert_eq!(bare_bounds(cu, Backend::Cuda), 0);
     assert!(tessera_lower::knob_faults().is_empty());
     let (dev, rule) = (synthetic_cuda_device(), "conv_silu_rms_cuda");
     let bad = [

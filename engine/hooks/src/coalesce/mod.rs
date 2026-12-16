@@ -11,7 +11,7 @@ use std::ops::{Index, IndexMut};
 const MIN_PREFIX: usize = 1024;
 const MOST_CUTS: usize = 2;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "coalesce" as CoalesceKnobs;
     // Shared prompt tokens a follower needs to join a leader.
     min_prefix = MIN_PREFIX, knob 1..=usize::MAX as u64;

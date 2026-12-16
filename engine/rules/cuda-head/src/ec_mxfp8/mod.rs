@@ -34,7 +34,7 @@ tessera_device::device_module!(
 const EC_M8_BASE_BLK: usize = 3;
 const EC_MN_BASE_BLK: usize = 4;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_ec_mxfp8" as EcTune;
     evict, knob 0..=1, unset;
     m1_min_blocks, knob 1..=12, unset;

@@ -12,7 +12,7 @@ const SOURCE: &str = include_str!("kda_metal.metal");
 /// Low default guess so Metal prefers native KDA recurrence.
 const GUESS: f64 = 1.0e-13;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "kda_metal";
     v_split, knob 1..=8, dynamic;
 }

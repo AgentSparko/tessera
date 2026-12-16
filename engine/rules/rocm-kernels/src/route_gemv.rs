@@ -15,7 +15,7 @@ const MAX_WIDTH: usize = 512;
 const MAX_K: usize = 32;
 const MIN_K_DIM: usize = 256;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_route_gemv" as RouteTune;
     swiglu_groups = 64, knob 1..=65535;
 }
@@ -23,7 +23,7 @@ tessera_registry::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             warps: RG_WARPS = 4, knob 1..=16;

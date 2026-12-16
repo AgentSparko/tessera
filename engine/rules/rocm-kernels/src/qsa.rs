@@ -20,7 +20,7 @@ const KEY_SMEM: usize = MAX_KEY_DIM * 4 + 32;
 const SCORE_TILE_SMEM: usize = (32 + 64) * 17 * 4 + 64 * 8 + 64 * 4;
 const TOP_SMEM: usize = 4096 * 4 + 64;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_qsa_score" as QsaTune;
     tile_min_rows = 8, knob 1..=64;
 }
@@ -28,7 +28,7 @@ tessera_registry::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             key_threads: RQ_KEY_THREADS = 128;

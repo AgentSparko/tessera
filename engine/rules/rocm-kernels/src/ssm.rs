@@ -14,7 +14,7 @@ const SSM128_SMEM: usize = 16_672;
 const SSM64_SMEM: usize = 8_480;
 const GN_SMALL_GROUPS: usize = 256;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_ssm_rows" as SsmTune;
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;
@@ -23,7 +23,7 @@ tessera_registry::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             threads: RSM_THREADS = 128;

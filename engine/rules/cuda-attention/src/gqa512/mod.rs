@@ -24,7 +24,7 @@ const DEC_SOURCE: &str = include_str!("decode.cu");
 
 tessera_device::device_module!(gqa512_source = Cuda("gqa512_dec.cu", DEC_SOURCE, LOCAL));
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gqa512_decode" as Gqa512Tune;
     splits, knob 1..=64, unset;
     split_cap = 32, knob 1..=64;

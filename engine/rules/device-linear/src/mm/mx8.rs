@@ -3,7 +3,7 @@
 use super::tune::{Mxfp8SkTune, Mxfp8Tune, fit_splits, sk_knobs};
 use super::*;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_mm_mxfp8_mx8" as Mx8Tune;
     min_rows = 64, knob 16..=512;
     min_groups = 40, knob 1..=2048;

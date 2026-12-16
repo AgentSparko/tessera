@@ -19,7 +19,7 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("block_metal.metal");
 const GUESS: f64 = 1.0e-13;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "block_metal" as BlockKnobs;
     small_n = SMALL_N, knob 128..=8192;
     splits, knob 1..=32, unset;

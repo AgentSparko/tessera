@@ -14,7 +14,7 @@ const FLAG_Y_BF16: u32 = 1 << 1;
 const WMMA_SMEM: usize = 4 * 16 * 128 * 2 + 16 * 132 * 4;
 const WMMA_THREADS: usize = 128;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_fp8_g128" as Fp8Tune;
     wmma_min_m = 5, knob 1..=17;
 }
@@ -22,7 +22,7 @@ tessera_registry::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             warps: ROCM_FG128_WARPS = 4, knob 1..=8;

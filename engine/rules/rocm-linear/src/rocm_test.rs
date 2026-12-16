@@ -10,12 +10,12 @@ use tessera_graph::{
     DType, Dim, DimExpr, F16, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
+use tessera_kernel_registry::module::bare_bounds;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Settings, Source, Weight, explain, lower};
 use tessera_mem::trellis;
-use tessera_registry::module::bare_bounds;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, turned, with_epi};

@@ -21,7 +21,7 @@ tessera_device::device_module!(
     cuda_source_with = Cuda("mxfp8_narrow.kernel", SRC, crate::LINEAR_UTIL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "mxfp8_narrow" as NarrowTune;
     warps = 8, knob 1..=8;
     min_blocks = 2, knob 1..=8;
@@ -35,7 +35,7 @@ tessera_registry::knob_table! {
     wide_narrow_min_k = 4096, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "mxfp8_multi" as MultiTune;
     warps = 8, knob 1..=8;
     min_blocks = 2, knob 1..=8;

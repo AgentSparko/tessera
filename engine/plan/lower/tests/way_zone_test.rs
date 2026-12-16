@@ -242,7 +242,7 @@ fn turned_weight_rank() {
     }
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "trace_k" as TraceTune;
     def_k = 16, knob 1..=64;
     dyn_k, knob 1..=64, dynamic;

@@ -16,7 +16,7 @@ tessera_device::device_module!(
     flash_text = Cuda("flash_mma.cu", include_str!("flash_mma.cu"), LOCAL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_flash_attend" as FlashTune;
     warps = 8, knob 2..=16;
     block_keys = 64, knob 16..=128;

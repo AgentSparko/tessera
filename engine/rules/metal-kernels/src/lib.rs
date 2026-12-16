@@ -40,7 +40,7 @@ macro_rules! metal_module {
         mod base {
             use tessera_lower::{Draft, T, Tree};
 
-            tessera_registry::kernel_base! {
+            tessera_kernel_registry::kernel_base! {
                 abstract {}
                 concrete {
                     $name: $define = $value;

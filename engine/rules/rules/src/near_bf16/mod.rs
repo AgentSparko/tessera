@@ -9,7 +9,7 @@ use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_mm_bf16_near" as NearTune;
     min_blocks = 2, knob 1..=8;
     min_blocks = 1, chip "sm_75";

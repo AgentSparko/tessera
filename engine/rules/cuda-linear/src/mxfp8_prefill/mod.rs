@@ -243,7 +243,7 @@ tessera_device::device_module!(
     )
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_mm_mxfp8_prefill" as PrefillTune;
     evict, knob 0..=1, unset;
     min_rows_256 = MIN_ROWS_256, knob 64..=4096;

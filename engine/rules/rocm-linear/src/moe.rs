@@ -33,7 +33,7 @@ pub(crate) const MOE_LOCAL: &[(&str, &str)] = &[("moe.cuh", include_str!("moe.cu
 
 tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE, MOE_LOCAL));
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_picked_trellis";
     split_goal = 400, knob 1..=4096;
     split_goal = 128, chip "gfx1151";

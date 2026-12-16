@@ -9,7 +9,7 @@ const KERNEL: &str = include_str!("conv.cu");
 
 tessera_device::device_module!(pub(crate) rocm_conv_source = Rocm("rocm_conv.kernel", KERNEL));
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_conv_rows";
     decode_max_rows = 16, knob 0..=64;
     warps, knob 1..=8, unset;

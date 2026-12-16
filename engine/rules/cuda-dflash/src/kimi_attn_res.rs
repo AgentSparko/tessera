@@ -98,7 +98,7 @@ mod base {
 
     const REQ: &[&str] = &["warps", "trips"];
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
         abstract {}
         concrete {
             warps: KAR_WARPS = 16, knob 1..=32;

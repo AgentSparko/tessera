@@ -16,7 +16,7 @@ const ROCM_GLU: &str = include_str!("moe_glu.cu");
 
 tessera_device::device_module!(pub(crate) rocm_glu_source = Rocm("rocm_glu.kernel", ROCM_GLU, MOE_LOCAL));
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_picked_glu";
     group_min_rows = 16, knob 1..=256;
     waves_per_eu, knob 1..=16, unset;

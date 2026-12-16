@@ -19,7 +19,7 @@ thiserror = "2"
 tessera-dl = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-mem = { workspace = true }
-tessera-registry-core = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-platform = { workspace = true }
 
 [dev-dependencies]

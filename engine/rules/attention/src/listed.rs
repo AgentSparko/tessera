@@ -19,7 +19,7 @@ const WIDE: u32 = 4;
 /// SIMD groups sharing one query row and head.
 const WARPS: u32 = 8;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "listed_fused";
     warps = WARPS as usize, knob 1..=32;
     reg_slots = MAX_SLOTS, knob 4..=MAX_SLOTS as u64;

@@ -19,7 +19,7 @@ tessera_device::device_module!(
     cuda_source_with = Cuda("fp8_g128.kernel", SRC, &[])
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fp8_g128_mv" as Tune;
     warps = 4, knob 1..=8;
     warps = 6, rows 3..=16, chip "sm_121";

@@ -17,7 +17,7 @@ crate::metal_module! {
     define = threads: MSM_SCAN_THREADS = 128,
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "metal_ssm_rows" as MetalSsmTune;
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;

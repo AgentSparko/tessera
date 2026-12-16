@@ -11,13 +11,13 @@ use tessera_lower::{GUESS, small, source};
 /// Keys or state wider than this exceed a thread column.
 const WIDEST: usize = 128;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "delta";
     // Threads in a GPU group.
     threads = 128, knob 32..=1024;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "ssm" as SsmTune;
     // Threads in a GPU group.
     threads = 128, knob 32..=1024;

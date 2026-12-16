@@ -3,7 +3,7 @@
 #[test]
 fn knobs_and_bounds() {
     use tessera_device::Backend;
-    use tessera_registry::module::bare_bounds;
+    use tessera_kernel_registry::module::bare_bounds;
     assert_eq!(bare_bounds(crate::relu2::MOE_RELU2_PF, Backend::Cuda), 0);
     let mut kn = tessera_lower::Knobs::default();
     assert!(

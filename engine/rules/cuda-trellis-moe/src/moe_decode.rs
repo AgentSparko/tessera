@@ -45,7 +45,7 @@ tessera_device::device_module!(
     moe_decode_source,
     moe_decode_source_with = Cuda("moe_decode.kernel", MOE_DECODE)
 );
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=32;
     max_rows_per_expert = 0, knob 0..=32;
@@ -149,7 +149,7 @@ impl DecKnobs {
 }
 pub(crate) fn eff_split_k(
     tree: &Tree,
-    tgt: tessera_registry::Target<'_>,
+    tgt: tessera_kernel_registry::Target<'_>,
     tune: &DecodeMoeTune<'_>,
     base_ctas: usize,
 ) -> usize {

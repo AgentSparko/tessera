@@ -8,7 +8,7 @@ use tessera_linear::io::{THREADS, mx8_code, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
     narrow_max_n = 64, knob 1..=u32::MAX as u64;
     narrow_min_k = 1024, knob 256..=131072;
@@ -19,7 +19,7 @@ tessera_registry::knob_table! {
     narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gemv_mxfp8" as Mxfp8Tune;
     min_blocks, knob 1..=16, unset;
     warps = WARPS, knob 1..=16;
@@ -31,19 +31,19 @@ tessera_registry::knob_table! {
     unroll, knob 1..=8, unset;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gemv_int4_g32" as Int4Tune;
     min_blocks, knob 1..=16, unset;
     warps = WARPS, knob 1..=16;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gemv_f32" as F32Tune;
     warps, knob 1..=32, dynamic;
     min_blocks, knob 1..=16, unset;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rocm_gemv_bf16" as RocmBf16Tune;
     narrow_max_n = 128, knob 1..=1024;
     narrow4_max_n = 512, knob 1..=2048;

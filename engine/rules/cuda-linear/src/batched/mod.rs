@@ -20,7 +20,7 @@ tessera_device::device_module!(
     batched_source_with = Cuda("batched.kernel", SRC, &[])
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_batched" as BatchedTune;
     warps = 4, knob 1..=16;
     cols = 4, knob 1..=8;

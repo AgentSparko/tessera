@@ -19,7 +19,7 @@ tessera_device::device_module!(
     shared_relu2_source_with = Cuda("shared_relu2.kernel", SHARED_RELU2)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "trellis_shared_relu2" as SharedRelu2Tune;
     evict, knob 0..=1, unset;
 }

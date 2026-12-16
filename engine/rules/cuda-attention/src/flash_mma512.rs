@@ -20,7 +20,7 @@ tessera_device::device_module!(
     flash512_text = Cuda("flash_mma512.cu", include_str!("flash_mma512.cu"), LOCAL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "flash_mma512" as Flash512MmaTune;
     min_blocks, knob 1..=2, unset;
 }

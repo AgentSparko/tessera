@@ -14,7 +14,7 @@ use tessera_lower::{
 pub mod sunk;
 use sunk::{fold_tiles, fold_tiles_inline, restore, restore_inline};
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "flash";
     bk, knob 16..=32, unset;
     held, knob 0..=1, unset;

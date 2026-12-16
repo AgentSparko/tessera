@@ -29,7 +29,7 @@ tessera_device::device_module!(
     picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::LINEAR_UTIL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_picked_mxfp4" as PickedMx4Tune;
     group_min_rows = 16, knob 1..=4096;
     narrow_max_n = 256, knob 0..=1024;

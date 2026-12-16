@@ -1,7 +1,7 @@
 //! Kept-row layouts: where a slot's row at a position lives.
 
 #[doc(hidden)]
-pub use tessera_registry_core::scatter;
+pub use tessera_registry::scatter;
 
 use crate::inline;
 use crate::ir::{BinOp, Body, Expr, Intrinsic, Param, Ty};
@@ -44,9 +44,9 @@ impl PartialEq for dyn Layout {
 
 impl Eq for dyn Layout {}
 
-tessera_registry_core::gather! {
+tessera_registry::gather! {
     #[gather]
-    pub static LAYOUTS: tessera_registry_core::ScatteredSlice<&'static dyn Layout>;
+    pub static LAYOUTS: tessera_registry::ScatteredSlice<&'static dyn Layout>;
 }
 
 /// Registers a layout for recipes to name.

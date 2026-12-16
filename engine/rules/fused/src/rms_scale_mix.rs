@@ -9,7 +9,7 @@ use tessera_lower::{
 
 const WIDE: u32 = 4;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "rms_scale_mix";
     scale_warps, knob 1..=32, dynamic;
     mix_warps = 2, knob 1..=16;

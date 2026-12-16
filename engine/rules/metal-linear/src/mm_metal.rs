@@ -288,7 +288,7 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     }]
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "mm_metal" as MmKnobs;
     tx_splits, knob 1..=32, unset;
     tx_split_max_rows = 64, knob 1..=256;

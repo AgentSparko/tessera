@@ -12,4 +12,4 @@ tessera-graph = { workspace = true }
 tessera-kernel-macro = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-work = { workspace = true }
-tessera-registry-core = { workspace = true }
+tessera-registry = { workspace = true }

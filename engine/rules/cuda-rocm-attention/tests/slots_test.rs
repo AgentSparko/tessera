@@ -6,6 +6,7 @@ use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Segments};
 use tessera_graph::{DType, Graph, Mask};
 use tessera_interp::{Store, Tensor, run_kept};
+use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Pins, Site};
 use tessera_lower::{Arg, Compute, Device, Plan, Settings, Shape, Step, lower};
 use tessera_run::open;
@@ -235,8 +236,8 @@ fn check_dec_bound(
 #[test]
 fn decode_bounds_knobs() {
     let src = include_str!("../src/decode.cu");
-    assert_eq!(tessera_registry::module::bare_bounds(src, Backend::Cuda), 0);
-    assert_eq!(tessera_registry::module::bare_bounds(src, Backend::Rocm), 0);
+    assert_eq!(bare_bounds(src, Backend::Cuda), 0);
+    assert_eq!(bare_bounds(src, Backend::Rocm), 0);
     let dev = Device::guess(&Settings::default()).on(common::igpu());
     let (cu, tc) = ("cuda_decode_sunk", "cuda_decode_verify_tc");
     let rc = "rocm_decode_sunk";

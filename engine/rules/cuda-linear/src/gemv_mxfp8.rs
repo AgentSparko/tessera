@@ -38,7 +38,7 @@ tessera_device::device_module!(
     mxfp8_gemv_source_with = Cuda("mxfp8_gemv.kernel", MXFP8_GEMV, crate::LINEAR_UTIL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gemv_mxfp8_relu2" as Relu2Tune;
     min_blocks, knob 1..=16, unset;
     load_hint, knob 0..=2, unset;

@@ -2,7 +2,7 @@
 [task.profile-collectives]
 steps = [
   { do = "define", with = "tessera_device_grid::arx::Arx", like = "engine/rules/device-grid/src/arx/mod.rs" },
-  { do = "register", with = "tessera_registry::knob_table!", like = "engine/rules/device-grid/src/arx/mod.rs" },
+  { do = "register", with = "tessera_kernel_registry::knob_table!", like = "engine/rules/device-grid/src/arx/mod.rs" },
   { do = "place", at = "engine/rules/device-grid/src/arx/*.cu", like = "engine/rules/device-grid/src/arx/mod.rs" },
   { do = "define", with = "tessera_engine_comm::arx::ArxLink", like = "engine/plan/comm/src/arx.rs" },
   { do = "implement", with = "tessera_engine_comm::Transport", like = "engine/plan/comm/src/verbs.rs" },

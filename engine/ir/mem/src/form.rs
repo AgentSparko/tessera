@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use tessera_graph::{DType, E4M3};
 
-pub use tessera_registry_core::{Fault, by_name};
+pub use tessera_registry::{Fault, by_name};
 
 /// How host code reads one element of a form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +203,7 @@ macro_rules! forms {
     };
 }
 
-tessera_registry_core::registry! {
+tessera_registry::registry! {
     pub static FORMS: ByName<&'static dyn Form>;
 }
 
@@ -212,7 +212,7 @@ crate::forms!(Form, FORMS);
 /// Registers a form under its name and aliases.
 macro_rules! form {
     ($($key:expr),+ => $form:expr) => {
-        tessera_registry_core::register! {
+        tessera_registry::register! {
             [$crate::form::FORMS]: ByName<&'static dyn $crate::form::Form>, $($key),+ => &$form
         }
     };

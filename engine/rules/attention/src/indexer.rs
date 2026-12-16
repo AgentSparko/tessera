@@ -14,7 +14,7 @@ const WIDE: u32 = 4;
 /// SIMD groups in one warp-parallel block.
 const WARPS: u32 = 8;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "indexer";
     warps = WARPS as usize, knob 1..=32;
     max_grid_warps = MAX_WARPS, knob 4096..=2_097_152;

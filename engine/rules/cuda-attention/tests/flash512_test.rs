@@ -98,7 +98,10 @@ fn draw(rng: &mut Noise, s: Vec<usize>) -> Tensor {
 fn flash512_selection_and_bounds() {
     assert!(tessera_lower::knob_faults().is_empty());
     let src = include_str!("../src/flash512/prefill.cu");
-    assert_eq!(tessera_registry::module::bare_bounds(src, Backend::Cuda), 0);
+    assert_eq!(
+        tessera_kernel_registry::module::bare_bounds(src, Backend::Cuda),
+        0
+    );
     let (m, fb) = ("fast_flash512_cuda", "fast_flash512_cuda_fallback");
     let (bf, fp, f3, n4) = (BF16_FORM, FP8_FORM, F32_FORM, NVFP4_FORM);
     let chk = |ch, kv: &'static dyn Load, pg, io, rule, want| {
@@ -226,7 +229,7 @@ fn flash512_cuda_parity() {
 fn gqa512_selection_and_bounds() {
     assert!(tessera_lower::knob_faults().is_empty());
     assert_eq!(
-        tessera_registry::module::bare_bounds(
+        tessera_kernel_registry::module::bare_bounds(
             include_str!("../src/gqa512/decode.cu"),
             Backend::Cuda
         ),

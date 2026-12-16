@@ -55,7 +55,7 @@ fn fast_book(book: u32) -> bool {
     book <= 4
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
@@ -69,7 +69,7 @@ tessera_registry::knob_table! {
     a8_scale = 0, knob 0..=1;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "picked_trellis_metal" as PickedTune;
     group_min_rows = 16, knob 1..=512;
     pf_min_rows = 64, knob 1..=2048;

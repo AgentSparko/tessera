@@ -11,7 +11,7 @@ tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-registry = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }

@@ -131,7 +131,7 @@ fn interned(name: String) -> &'static str {
     }
 }
 
-tessera_registry_core::registry! {
+tessera_registry::registry! {
     pub static LOADS: ByName<&'static dyn Load>;
 }
 
@@ -140,7 +140,7 @@ tessera_mem::forms!(Load, LOADS);
 /// Registers a form's loads under its name and aliases.
 macro_rules! form {
     ($($key:expr),+ => $form:expr) => {
-        tessera_registry_core::register! {
+        tessera_registry::register! {
             [$crate::form::LOADS]: ByName<&'static dyn $crate::form::Load>, $($key),+ => &$form
         }
     };

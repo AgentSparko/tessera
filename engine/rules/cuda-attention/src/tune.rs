@@ -3,7 +3,7 @@ use tessera_lower::plan_target;
 
 macro_rules! mla_knob_table {
     ($kernel:literal as $ty:ident; $($rest:tt)*) => {
-        tessera_registry::knob_table! {
+        tessera_kernel_registry::knob_table! {
             kernel $kernel as $ty;
             splits, knob 1..=32, unset;
             split_goal, knob 1..=2048, unset;
@@ -50,7 +50,7 @@ mla_knob_table! {
     reduce_min_blocks = 8, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gqa_attend" as GqaTune;
     splits, knob 1..=128, unset;
     split_goal, knob 1..=2048, unset;
@@ -67,7 +67,7 @@ tessera_registry::knob_table! {
     kv_l1 = 1, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_indexer" as IndexerTune;
     qt_small_rows = 8, knob 1..=4096;
     qt_long_keys = 32_768, knob 1024..=1_048_576;

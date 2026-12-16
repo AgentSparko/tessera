@@ -20,7 +20,7 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(rocm_text = Rocm("bf16_multi.kernel", SRC, &[]));
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;
     warps = 8, knob 1..=16;
     narrow_warps = 4, knob 1..=16;

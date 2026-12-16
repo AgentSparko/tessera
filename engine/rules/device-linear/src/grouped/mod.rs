@@ -136,7 +136,7 @@ const fn gemm_smem(tile_m: usize, w_mxfp8: bool, mx8_tc: bool) -> usize {
     }
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "picked_bf16";
     min_rows = MIN_ROWS, knob 1..=1024;
     min_rows_per_expert = 0, knob 0..=1024;

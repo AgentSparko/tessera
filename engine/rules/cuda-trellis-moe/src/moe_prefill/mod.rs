@@ -54,7 +54,7 @@ tessera_device::device_module!(
         ]
     )
 );
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "picked_trellis_moe_prefill" as PrefillMoeTune;
     dual_ob, knob 0..=1, unset;
     prep_min_blocks, knob 1..=16, unset;
