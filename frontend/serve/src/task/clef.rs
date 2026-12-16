@@ -2,7 +2,7 @@
 
 use super::{Entry, Flag, Load, Pick};
 use std::sync::Arc;
-use tessera_engine::{Compute, Settings, lower_recipe};
+use tessera_engine::{Compute, Recipe, Settings, lower_recipe};
 use tessera_tasks::api::Decide;
 use tessera_tasks::{ClefLoad, ClefWorker};
 
@@ -28,8 +28,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         slots: Some(o.slots),
         batch_rows: o.max_batch_rows,
         recipe: Box::new(move |pins| {
-            let mut r = lower_recipe(
-                lower.as_ref(),
+            let base = lower.or_else(|| {
+                gpu.then(|| Recipe {
+                    compute: Compute::Bf16,
+                    ..Recipe::default()
+                })
+            });
+            lower_recipe(
+                base.as_ref(),
                 Some(pins),
                 kept,
                 kv.as_deref(),
@@ -37,11 +43,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 favored,
                 &dtypes,
                 knobs.clone(),
-            );
-            if !gpu && lower.is_none() && dtypes.is_empty() {
-                r.compute = Compute::Exact;
-            }
-            r
+            )
         }),
     };
     let clef = ClefWorker::open(dir, settings, o.config.clone(), cfg, o.progress.clone());
