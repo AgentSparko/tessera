@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
-use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseParser, ToolCall};
+use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::Ask;
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
 
@@ -186,35 +186,43 @@ impl Bagged for Create {
     }
 }
 
-/// Validates and extracts plain text from content parts.
-fn part_text(parts: &[Value], param: &'static str) -> Result<String, Refusal> {
-    let mut out = String::new();
+/// Validates and extracts text parts from a content array.
+fn extract_parts(parts: &[Value], param: &'static str) -> Result<Vec<MessagePart>, Refusal> {
+    let mut out = Vec::with_capacity(parts.len());
     for part in parts {
         let Some(obj) = part.as_object() else {
             return Err(bad("content part must be an object", param));
         };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "input_text" | "output_text" | "text" | "reasoning_text" | "summary_text" => {
-                let s = obj
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad("content part missing `text`", param))?;
-                out.push_str(s);
-            }
-            "refusal" => {
-                let s = obj
-                    .get("refusal")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad("refusal part missing `refusal`", param))?;
-                out.push_str(s);
-            }
+        let text = match kind {
+            "input_text" | "output_text" | "text" | "reasoning_text" | "summary_text" => obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("content part missing `text`", param))?,
+            "refusal" => obj
+                .get("refusal")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("refusal part missing `refusal`", param))?,
             _ => {
                 return Err(bad(
                     format!("unsupported content part type `{kind}`"),
                     param,
                 ));
             }
+        };
+        out.push(MessagePart::Text {
+            text: text.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Validates and joins plain text from content parts.
+fn part_text(parts: &[Value], param: &'static str) -> Result<String, Refusal> {
+    let mut out = String::new();
+    for part in extract_parts(parts, param)? {
+        if let MessagePart::Text { text } = part {
+            out.push_str(&text);
         }
     }
     Ok(out)
@@ -341,29 +349,62 @@ fn reasoning_text(obj: &Map<String, Value>) -> Result<String, Refusal> {
     Ok(String::new())
 }
 
+enum PartContent {
+    Text(String),
+    Parts(Vec<MessagePart>),
+}
+
 /// Accumulates adjacent assistant items into one template message.
 #[derive(Default)]
 struct Pending {
     text: String,
+    parts: Option<Vec<MessagePart>>,
     reasoning: String,
     calls: Vec<ToolCall>,
     active: bool,
 }
 
 impl Pending {
+    fn push_content(&mut self, item: PartContent) {
+        match item {
+            PartContent::Text(s) => match &mut self.parts {
+                Some(parts) => parts.push(MessagePart::Text { text: s }),
+                None => self.text.push_str(&s),
+            },
+            PartContent::Parts(mut incoming) => {
+                let parts = self.parts.get_or_insert_with(|| {
+                    if self.text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![MessagePart::Text {
+                            text: std::mem::take(&mut self.text),
+                        }]
+                    }
+                });
+                parts.append(&mut incoming);
+            }
+        }
+        self.active = true;
+    }
+
     fn flush(&mut self, out: &mut Vec<Message>) {
         if !self.active {
             return;
         }
         let text = std::mem::take(&mut self.text);
+        let parts = self.parts.take();
         let reasoning = std::mem::take(&mut self.reasoning);
         let calls = std::mem::take(&mut self.calls);
-        let content = (!text.is_empty() || calls.is_empty()).then_some(text);
+        let (content, parts) = match parts {
+            Some(p) => (None, Some(p)),
+            None => ((!text.is_empty() || calls.is_empty()).then_some(text), None),
+        };
         let reasoning = (!reasoning.is_empty()).then_some(reasoning);
         let tool_calls = (!calls.is_empty()).then_some(calls);
         out.push(Message {
             role: "assistant".into(),
             content,
+            parts,
             reasoning,
             tool_calls,
             ..Message::default()
@@ -372,12 +413,12 @@ impl Pending {
     }
 }
 
-/// Extracts string or content-part text from `val`.
-fn value_text(val: Option<&Value>) -> Result<String, Refusal> {
+/// Extracts string or content-part items from `val`.
+fn value_content(val: Option<&Value>) -> Result<PartContent, Refusal> {
     match val {
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(Value::Array(parts)) => part_text(parts, "input"),
-        _ => Ok(String::new()),
+        Some(Value::String(s)) => Ok(PartContent::Text(s.clone())),
+        Some(Value::Array(parts)) => Ok(PartContent::Parts(extract_parts(parts, "input")?)),
+        _ => Ok(PartContent::Text(String::new())),
     }
 }
 
@@ -401,7 +442,10 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             "reasoning" => {
                 let text = reasoning_text(obj)?;
                 if !text.is_empty() {
-                    if !pending.calls.is_empty() || !pending.text.is_empty() {
+                    if !pending.calls.is_empty()
+                        || !pending.text.is_empty()
+                        || pending.parts.is_some()
+                    {
                         pending.flush(&mut out);
                     }
                     pending.reasoning.push_str(&text);
@@ -410,19 +454,20 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "message" => {
                 let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                let text = value_text(obj.get("content"))?;
+                let body = value_content(obj.get("content"))?;
                 if role == "assistant" {
                     if !pending.calls.is_empty() {
                         pending.flush(&mut out);
                     }
-                    pending.text.push_str(&text);
-                    pending.active = true;
+                    pending.push_content(body);
                 } else {
                     pending.flush(&mut out);
-                    out.push(Message::text(
-                        if role == "developer" { "system" } else { role },
-                        text,
-                    ));
+                    let role = if role == "developer" { "system" } else { role };
+                    let msg = match body {
+                        PartContent::Text(s) => Message::text(role, s),
+                        PartContent::Parts(p) => Message::parts(role, p),
+                    };
+                    out.push(msg);
                 }
             }
             "function_call" => {
@@ -438,10 +483,14 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "function_call_output" => {
                 pending.flush(&mut out);
-                let (call_id, body) = (str_field(obj, "call_id"), value_text(obj.get("output"))?);
+                let call_id = str_field(obj, "call_id");
+                let base = match value_content(obj.get("output"))? {
+                    PartContent::Text(s) => Message::text("tool", s),
+                    PartContent::Parts(p) => Message::parts("tool", p),
+                };
                 out.push(Message {
                     tool_call_id: Some(call_id),
-                    ..Message::text("tool", body)
+                    ..base
                 });
             }
             _ => {}

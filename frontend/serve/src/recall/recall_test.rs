@@ -189,6 +189,35 @@ fn chat_isolation() {
             rec.augment_messages(&mut b);
             assert!(excerpt_of(last_msg(&a)).contains("OMEGA-7"));
             assert!(!last_msg(&b).contains(RECALL_HEAD));
+            // Multi-part user turns preserve parts while indexing and recalling.
+            let mut mp = chat("placeholder");
+            mp[2] = Message::parts(
+                "user",
+                vec![
+                    MessagePart::Text {
+                        text: "Vault code for Vega ".into(),
+                    },
+                    MessagePart::Text {
+                        text: "is OMEGA-7.".into(),
+                    },
+                ],
+            );
+            *mp.last_mut().unwrap() = Message::parts(
+                "user",
+                vec![
+                    MessagePart::Text {
+                        text: "<reminder>be exact</reminder>".into(),
+                    },
+                    MessagePart::Text {
+                        text: "Give the Vega vault code?".into(),
+                    },
+                ],
+            );
+            rec.augment_messages(&mut mp);
+            let parts = mp.last().unwrap().parts.as_ref().unwrap();
+            assert_eq!(parts.len(), 2);
+            let joined = mp.last().unwrap().joined_text().unwrap();
+            assert!(excerpt_of(&joined).contains("OMEGA-7"));
         },
     );
 }

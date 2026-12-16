@@ -111,19 +111,8 @@ pub(crate) type DecodedParts = (
     Vec<Vec<u8>>,
 );
 
-/// Decodes OpenAI chat `content` parts into text or multimodal parts.
+/// Decodes OpenAI chat `content` parts into template message parts.
 pub(crate) fn decode_chat_parts(parts: Vec<ChatPart>) -> Result<DecodedParts, crate::Refusal> {
-    let has_img = parts.iter().any(|p| matches!(p, ChatPart::ImageUrl { .. }));
-    if !has_img {
-        let text: String = parts
-            .into_iter()
-            .map(|p| match p {
-                ChatPart::Text { text, .. } => text,
-                ChatPart::ImageUrl { .. } => String::new(),
-            })
-            .collect();
-        return Ok((Some(text), None, Vec::new()));
-    }
     let mut out_parts = Vec::with_capacity(parts.len());
     let mut images = Vec::new();
     for part in parts {

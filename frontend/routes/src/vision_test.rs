@@ -1,7 +1,8 @@
-use crate::fixtures::glm53v;
-use crate::mocks::{json, stream};
+use crate::fixtures::{TemplateChat, glm53v};
+use crate::mocks::{MockGenerator, MockTokens, json, on_chat, stream};
 use serde_json::json;
-use tessera_tasks::api::Finish;
+use std::sync::{Arc, OnceLock};
+use tessera_tasks::api::{Finish, Tokens};
 #[test]
 fn glm53_vision_chat() {
     let slot = glm53v(&["Red square, ", "blue circle."], None);
@@ -41,4 +42,47 @@ fn glm53_vision_chat() {
     let (t_st, t_got) = json(&tslot, "/v1/chat/completions", Some(treq));
     let tm = &t_got["choices"][0]["message"];
     assert!(t_st == 200 && tm["reasoning_content"] == "2+2=4" && tm["content"] == "4");
+}
+#[test]
+fn multipart_text_routes() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hf/inkling2");
+    let src = std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap();
+    let cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).unwrap();
+    let mock = Arc::new(MockGenerator::saying(&["ok<|end_message|>"]));
+    let chat = TemplateChat::new(
+        &src,
+        tessera_chat::ResponseParser::from_config(&cfg).unwrap(),
+    );
+    let mut m = on_chat(Arc::new(chat), mock.clone());
+    m.info.context = 512;
+    let slot = Arc::new(OnceLock::from(m));
+    let (a, b) = ("<reminder>be careful</reminder>", "Fix the bug.");
+    let u = |s: &str| format!("<|message_user|><|content_text|>{s}<|end_message|>");
+    let want = format!(
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>{}{}",
+        u(a),
+        u(b)
+    );
+    let ps = json!([{"type": "text", "text": a}, {"type": "text", "text": b}]);
+    let (ts, tok) = json(
+        &slot,
+        "/tokenize",
+        Some(json!({"messages": [{"role": "user", "content": ps}]})),
+    );
+    let ids: Vec<u32> = serde_json::from_value(tok["tokens"].clone()).unwrap();
+    assert_eq!((ts, MockTokens.decode(&ids)), (200, want.clone()));
+    let sys = format!(
+        "<|message_system|><|content_text|>s1<|end_message|><|message_system|><|content_text|>s2<|end_message|>{want}"
+    );
+    let c = json!({"model": "m", "messages": [{"role": "user", "content": ps}]});
+    let ms = json!({"model": "m", "max_tokens": 8, "system": [{"type": "text", "text": "s1"}, {"type": "text", "text": "s2"}], "messages": [{"role": "user", "content": ps}]});
+    let r = json!({"model": "m", "input": [{"role": "user", "content": [{"type": "input_text", "text": a}, {"type": "input_text", "text": b}]}]});
+    for (p, body, exp) in [
+        ("/v1/chat/completions", c, &want),
+        ("/v1/messages", ms, &sys),
+        ("/v1/responses", r, &want),
+    ] {
+        assert_eq!(json(&slot, p, Some(body)).0, 200, "{p}");
+        assert_eq!(MockTokens.decode(&mock.prompt.lock().unwrap()), *exp, "{p}");
+    }
 }

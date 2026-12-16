@@ -177,14 +177,19 @@ struct Input {
     thinking_budget: Option<u32>,
 }
 
-/// Joins text blocks into one string.
-fn join_blocks(blocks: Vec<TextBlock>) -> Result<String, Fail> {
-    let mut out = String::new();
+enum ResultBody {
+    Text(String),
+    Parts(Vec<MessagePart>),
+}
+
+/// Validates text blocks into template message parts.
+fn text_parts(blocks: Vec<TextBlock>) -> Result<Vec<MessagePart>, Fail> {
+    let mut out = Vec::with_capacity(blocks.len());
     for b in blocks {
         if b.kind != "text" {
             return Err(Fail::bad("block type must be \"text\""));
         }
-        out.push_str(&b.text);
+        out.push(MessagePart::Text { text: b.text });
     }
     Ok(out)
 }
@@ -209,12 +214,18 @@ fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<(Vec<Message>, Ve
     let mut out = Vec::new();
     let mut images = Vec::new();
     if let Some(sys) = system {
-        let text = match sys {
-            System::Text(s) => s,
-            System::Blocks(bs) => join_blocks(bs)?,
-        };
-        if !text.is_empty() {
-            out.push(Message::text("system", text));
+        match sys {
+            System::Text(s) if !s.is_empty() => out.push(Message::text("system", s)),
+            System::Text(_) => {}
+            System::Blocks(bs) => {
+                let parts = text_parts(bs)?;
+                let has_text = parts
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::Text { text } if !text.is_empty()));
+                if has_text {
+                    out.push(Message::parts("system", parts));
+                }
+            }
         }
     }
     for turn in turns {
@@ -226,27 +237,23 @@ fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<(Vec<Message>, Ve
     Ok((out, images))
 }
 
-/// Flattens one multi-block turn into template messages and images.
+/// Converts one multi-block turn into template messages and images.
 fn push_blocks(
     out: &mut Vec<Message>,
     images: &mut Vec<Vec<u8>>,
     role: String,
     blocks: Vec<Block>,
 ) -> Result<(), Fail> {
-    let (mut text, mut thinking) = (String::new(), String::new());
+    let empty_input = blocks.is_empty();
+    let mut thinking = String::new();
     let (mut calls, mut results) = (Vec::new(), Vec::new());
     let mut parts = Vec::new();
-    let mut has_img = false;
     for block in blocks {
         match block {
-            Block::Text { text: s } => {
-                text.push_str(&s);
-                parts.push(MessagePart::Text { text: s });
-            }
+            Block::Text { text } => parts.push(MessagePart::Text { text }),
             Block::Image { source } => {
                 images.push(decode_image(source)?);
                 parts.push(MessagePart::ImageUrl {});
-                has_img = true;
             }
             Block::Thinking { thinking: s } => thinking.push_str(&s),
             Block::RedactedThinking {} => {}
@@ -267,25 +274,30 @@ fn push_blocks(
                 content,
             } => {
                 let body = match content {
-                    None => String::new(),
-                    Some(ResultText::Text(s)) => s,
-                    Some(ResultText::Blocks(bs)) => join_blocks(bs)?,
+                    None => ResultBody::Text(String::new()),
+                    Some(ResultText::Text(s)) => ResultBody::Text(s),
+                    Some(ResultText::Blocks(bs)) => ResultBody::Parts(text_parts(bs)?),
                 };
                 results.push((tool_use_id, body));
             }
         }
     }
     for (id, body) in results {
+        let base = match body {
+            ResultBody::Text(s) => Message::text("tool", s),
+            ResultBody::Parts(p) => Message::parts("tool", p),
+        };
         out.push(Message {
             tool_call_id: Some(id),
-            ..Message::text("tool", body)
+            ..base
         });
     }
-    if has_img || !text.is_empty() || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
-        let (content, msg_parts) = if has_img {
+    let has_blocks = !parts.is_empty();
+    if has_blocks || empty_input || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
+        let (content, msg_parts) = if has_blocks || empty_input {
             (None, Some(parts))
         } else {
-            ((!text.is_empty() || calls.is_empty()).then_some(text), None)
+            (calls.is_empty().then_some(String::new()), None)
         };
         let reasoning = (!thinking.is_empty()).then_some(thinking);
         let tool_calls = (!calls.is_empty()).then_some(calls);

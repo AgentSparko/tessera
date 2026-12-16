@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use store::{RecallStore, VecStore, content_hash};
 use tessera_bundle::Overrides;
-use tessera_chat::Message;
+use tessera_chat::{Message, MessagePart};
 use tessera_engine::progress::Progress;
 use tessera_engine::{DenseScorer, Settings, note};
 use tessera_tasks::api::{Embed, Recall};
@@ -274,14 +274,14 @@ impl DiskRecall {
         let Some(last_u) = messages.iter().rposition(|m| m.role == "user") else {
             return;
         };
-        let query = match messages[last_u].content.as_deref() {
-            Some(s) if !s.trim().is_empty() => strip_recall(s).into_owned(),
+        let query = match messages[last_u].joined_text() {
+            Some(s) if !s.trim().is_empty() => strip_recall(&s).into_owned(),
             _ => return,
         };
         let cutoff = last_u.saturating_sub(self.cfg.window_turns);
         if cutoff == 0 {
-            if let Cow::Owned(aug) = self.augment_prompt(&query) {
-                messages[last_u].content = Some(aug);
+            if let Some((split_at, block)) = self.overflow_recall(&query) {
+                inject_recall(&mut messages[last_u], &query, &block, Some(split_at));
             }
             return;
         }
@@ -291,10 +291,10 @@ impl DiskRecall {
             if msg.role == "system" {
                 continue;
             }
-            let Some(text) = msg.content.as_deref() else {
+            let Some(text) = msg.joined_text() else {
                 continue;
             };
-            let clean = strip_recall(text);
+            let clean = strip_recall(&text);
             inner.index_text(chains[turn], turn as u32, clean.as_ref());
         }
         if query.len() > self.cfg.window_chars {
@@ -311,11 +311,7 @@ impl DiskRecall {
                 let hits = inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc);
                 if let Some((block, n, pread_ms)) = hits {
                     inner.log_recall(n, pread_ms);
-                    messages[last_u].content = Some(format!(
-                        "{}\n\n{block}\n\n{}",
-                        prefix.trim_end(),
-                        tail.trim_start()
-                    ));
+                    inject_recall(&mut messages[last_u], &query, &block, Some(split_at));
                 }
                 return;
             }
@@ -331,19 +327,18 @@ impl DiskRecall {
         let hits = inner.recall(&self.cfg, &query, scope);
         if let Some((block, n, pread_ms)) = hits {
             inner.log_recall(n, pread_ms);
-            messages[last_u].content = Some(format!("{block}\n\n{query}"));
+            inject_recall(&mut messages[last_u], &query, &block, None);
         }
     }
 
-    /// Indexes overflow prefix of a long prompt and injects excerpts.
-    pub fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
+    fn overflow_recall(&self, prompt: &str) -> Option<(usize, String)> {
         if prompt.len() <= self.cfg.window_chars {
-            return Cow::Borrowed(prompt);
+            return None;
         }
         let split_at = find_split(prompt, self.cfg.window_chars);
         let (prefix, tail) = prompt.split_at(split_at);
         if prefix.trim().is_empty() {
-            return Cow::Borrowed(prompt);
+            return None;
         }
         let chains = [content_hash(prefix)];
         let mut inner = self.inner.lock().expect("recall lock");
@@ -354,16 +349,23 @@ impl DiskRecall {
             exclude_turns: None,
             max_doc: Some(inner.store.len()),
         };
-        let hits = inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc);
-        if let Some((block, n, pread_ms)) = hits {
-            inner.log_recall(n, pread_ms);
-            return Cow::Owned(format!(
-                "{}\n\n{block}\n\n{}",
-                prefix.trim_end(),
-                tail.trim_start()
-            ));
-        }
-        Cow::Borrowed(prompt)
+        let (block, n, pread_ms) =
+            inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc)?;
+        inner.log_recall(n, pread_ms);
+        Some((split_at, block))
+    }
+
+    /// Indexes overflow prefix of a long prompt and injects excerpts.
+    pub fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
+        let Some((split_at, block)) = self.overflow_recall(prompt) else {
+            return Cow::Borrowed(prompt);
+        };
+        let (prefix, tail) = prompt.split_at(split_at);
+        Cow::Owned(format!(
+            "{}\n\n{block}\n\n{}",
+            prefix.trim_end(),
+            tail.trim_start()
+        ))
     }
 
     /// Snapshot of disk and RAM index telemetry.
@@ -702,11 +704,61 @@ fn message_chains(messages: &[Message]) -> Vec<u64> {
     let mut at = 0u64;
     let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
-        let text = msg.content.as_deref().map(strip_recall).unwrap_or_default();
+        let joined = msg.joined_text();
+        let text = joined.as_deref().map(strip_recall).unwrap_or_default();
         at = content_hash(&format!("{at:x}\0{}\0{text}", msg.role));
         out.push(at);
     }
     out
+}
+
+/// Inserts a recalled `block` into `msg`, preserving content parts.
+fn inject_recall(msg: &mut Message, query: &str, block: &str, split_at: Option<usize>) {
+    let Some(parts) = &mut msg.parts else {
+        msg.content = Some(match split_at {
+            Some(at) => {
+                let (prefix, tail) = query.split_at(at);
+                format!("{}\n\n{block}\n\n{}", prefix.trim_end(), tail.trim_start())
+            }
+            None => format!("{block}\n\n{query}"),
+        });
+        return;
+    };
+    for p in parts.iter_mut() {
+        if let MessagePart::Text { text } = p
+            && let Cow::Owned(clean) = strip_recall(text)
+        {
+            *text = clean;
+        }
+    }
+    if let Some(at) = split_at {
+        let mut seen = 0;
+        for p in parts.iter_mut() {
+            let MessagePart::Text { text } = p else {
+                continue;
+            };
+            let end = seen + text.len();
+            if at <= end {
+                let local = at - seen;
+                let (prefix, tail) = text.split_at(local);
+                *text = format!("{}\n\n{block}\n\n{}", prefix.trim_end(), tail.trim_start());
+                return;
+            }
+            seen = end;
+        }
+    }
+    for p in parts.iter_mut() {
+        if let MessagePart::Text { text } = p {
+            *text = format!("{block}\n\n{text}");
+            return;
+        }
+    }
+    parts.insert(
+        0,
+        MessagePart::Text {
+            text: format!("{block}\n\n"),
+        },
+    );
 }
 
 fn find_split(prompt: &str, window_chars: usize) -> usize {

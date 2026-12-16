@@ -128,22 +128,22 @@ impl ResponseParser {
             let Some(calls) = m.tool_calls.take() else {
                 continue;
             };
-            let mut text = m.content.take().unwrap_or_default();
             let mut plain = Vec::with_capacity(calls.len());
             for call in &calls {
                 plain.push(
                     json!({"name": call.function.name, "arguments": call.function.arguments}),
                 );
             }
+            let mut suffix = String::new();
             match close.consuming().into_iter().next() {
                 Some(close) => {
                     for call in plain {
-                        text += &format!("{open}{}{close}", spaced(&call));
+                        suffix += &format!("{open}{}{close}", spaced(&call));
                     }
                 }
-                None => text += &format!("{open}{}", spaced(&Value::Array(plain))),
+                None => suffix += &format!("{open}{}", spaced(&Value::Array(plain))),
             }
-            m.content = Some(text);
+            m.push_text(&suffix);
         }
         out
     }

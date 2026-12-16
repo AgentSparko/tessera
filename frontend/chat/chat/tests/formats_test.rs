@@ -10,22 +10,25 @@ use tessera_chat_kimi as _;
 fn picks_builtin_format() {
     let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let hf_cases = [
-        ("deepseek", Some("deepseek")),
-        ("gemma4", Some("gemma4")),
-        ("glm53", Some("glm53")),
-        ("granite", Some("granite")),
-        ("hy4", Some("hy4")),
-        ("inkling2", Some("inkling2")),
-        ("qwen3", Some("qwen3")),
-        ("qwen35", Some("qwen35")),
-        ("smollm2", None),
+        ("deepseek", Some("deepseek"), false),
+        ("gemma4", Some("gemma4"), true),
+        ("glm53", Some("glm53"), true),
+        ("granite", Some("granite"), false),
+        ("hy4", Some("hy4"), true),
+        ("inkling2", Some("inkling2"), true),
+        ("qwen3", Some("qwen3"), false),
+        ("qwen35", Some("qwen35"), true),
+        ("smollm2", None, false),
     ];
     let mut tested = BTreeSet::new();
-    for (fixture, want) in hf_cases {
+    for (fixture, want, parts) in hf_cases {
         let dir = ws.join("fixtures/hf").join(fixture);
         let chat = Template::load(&dir).unwrap().unwrap();
         let got = pick(&chat).unwrap().map(|(name, _)| name);
         assert_eq!(got, want, "fixture {fixture}");
+        for role in ["system", "user", "assistant", "tool"] {
+            assert_eq!(chat.accepts_parts(role), parts, "{fixture}/{role}");
+        }
         if let Some(name) = want {
             tested.insert(name);
         }

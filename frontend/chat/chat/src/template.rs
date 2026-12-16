@@ -527,10 +527,12 @@ fn audit_source(source: &str) -> Result<(), minijinja::Error> {
 #[derive(Default)]
 pub(crate) struct Flags {
     tool_prompt: bool,
-    has_developer: bool,
+    pub(crate) has_developer: bool,
     closes_open_think: bool,
     effort_header: Option<&'static crate::Dialect>,
     pub(crate) effort: crate::EffortStyle,
+    pub(crate) content_format: crate::parts::ContentFormat,
+    pub(crate) parts_roles: crate::parts::RoleMask,
 }
 
 pub(crate) enum Kind {
@@ -587,9 +589,11 @@ impl Template {
                 && (stripped.contains("<think>") || crate::dialect::has_think_slot(&stripped)),
             effort_header: crate::dialect::effort_header(&stripped)?,
             effort: crate::EffortStyle::of(&stripped),
+            content_format: crate::parts::ContentFormat::Auto,
+            parts_roles: crate::parts::RoleMask::default(),
         };
         env.add_template_owned("chat", stripped)?;
-        let tmpl = Self {
+        let mut tmpl = Self {
             kind: Kind::Jinja(Box::new(env)),
             bos_token: None,
             eos_token: None,
@@ -597,6 +601,7 @@ impl Template {
             keeps_data: false,
             marks: None,
         };
+        tmpl.flags.parts_roles = crate::parts::detect(&tmpl, tmpl.flags.has_developer);
         let probe = [Message::text("user", "hello")];
         if let Ok(rendered) = tmpl.render(&probe, true) {
             audit_text(&rendered)?;
@@ -617,8 +622,12 @@ impl Template {
 
     /// Sets `bos_token` and `eos_token` for template rendering.
     pub fn with_tokens(mut self, bos: Option<String>, eos: Option<String>) -> Self {
+        let changed = bos.is_some() || eos.is_some();
         self.bos_token = bos;
         self.eos_token = eos;
+        if changed && matches!(self.kind, Kind::Jinja(_)) {
+            self.flags.parts_roles = crate::parts::detect(&self, self.flags.has_developer);
+        }
         self
     }
 
@@ -683,6 +692,8 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
+        let normalized = crate::parts::normalize(self, messages);
+        let messages = normalized.as_ref();
         if let Kind::Native(r) = self.kind {
             let messages = self.prepared(messages, options.tools)?;
             return r.render(&messages, options, self.marks.as_ref());
@@ -695,10 +706,18 @@ impl Template {
             ..options.clone()
         };
         let messages = self.prepared(messages, options.tools)?;
-        match self.render_raw(&messages, options) {
+        self.render_raw_retry(&messages, options)
+    }
+
+    pub(crate) fn render_raw_retry(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions<'_>,
+    ) -> Result<String, minijinja::Error> {
+        match self.render_raw(messages, options) {
             Err(e) if e.kind() == minijinja::ErrorKind::InvalidOperation => {
                 // Some templates join arguments to text: retry with JSON text.
-                let Some(texts) = text_arguments(&messages) else {
+                let Some(texts) = text_arguments(messages) else {
                     return Err(e);
                 };
                 self.render_raw(&texts, options).or(Err(e))
@@ -832,9 +851,7 @@ impl Template {
                 .render(minijinja::context! { tools })?;
             match out.first_mut() {
                 Some(first) if first.role == "system" => {
-                    let content = first.content.get_or_insert_default();
-                    content.push_str("\n\n");
-                    content.push_str(&text);
+                    first.push_text(&format!("\n\n{text}"));
                 }
                 _ => out.insert(0, Message::text("system", text)),
             }
@@ -901,22 +918,17 @@ fn with_sentinels(messages: &[Message], prefix: &str) -> Vec<Message> {
     let mut out = messages.to_vec();
     let mut idx = 0usize;
     for m in &mut out {
-        let Some(parts) = m.parts.take() else {
+        let Some(parts) = m.parts.as_mut() else {
             continue;
         };
-        let mut joined = String::new();
         for p in parts {
-            match p {
-                MessagePart::Text { text } => joined.push_str(&text),
-                MessagePart::ImageUrl {} => {
-                    joined.push_str(prefix);
-                    joined.push_str(&idx.to_string());
-                    joined.push_str("]]");
-                    idx += 1;
-                }
+            if matches!(p, MessagePart::ImageUrl {}) {
+                *p = MessagePart::Text {
+                    text: format!("{prefix}{idx}]]"),
+                };
+                idx += 1;
             }
         }
-        m.content = Some(joined);
     }
     out
 }

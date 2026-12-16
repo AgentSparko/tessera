@@ -76,11 +76,13 @@ pub(crate) fn detect(
 impl Template {
     /// A template that `renderer` writes.
     pub(crate) fn native(renderer: &'static dyn Renderer) -> Self {
+        let mut flags = Flags::default();
+        flags.parts_roles = crate::parts::RoleMask::ALL;
         Self {
             kind: Kind::Native(renderer),
             bos_token: None,
             eos_token: None,
-            flags: Flags::default(),
+            flags,
             keeps_data: true,
             marks: None,
         }

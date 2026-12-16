@@ -1098,6 +1098,294 @@
     },
     {
       "kind": "render",
+      "name": "parts_deepseek_flattens_text",
+      "hf_fixture": "deepseek",
+      "messages": [
+        {
+          "role": "system",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Rule 1. "
+            },
+            {
+              "type": "text",
+              "text": "Rule 2."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Hello "
+            },
+            {
+              "type": "text",
+              "text": "world"
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "<｜begin▁of▁sentence｜>Rule 1. Rule 2.<｜User｜>Hello world<｜Assistant｜>"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_gemma4_system_and_user",
+      "hf_fixture": "gemma4",
+      "messages": [
+        {
+          "role": "system",
+          "parts": [
+            {
+              "type": "text",
+              "text": "Be brief."
+            },
+            {
+              "type": "text",
+              "text": "Be exact."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "text": " part1 "
+            },
+            {
+              "type": "text",
+              "text": " part2 "
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "<bos><|turn>system\nBe brief. Be exact. <turn|>\n<|turn>user\npart1part2<turn|>\n<|turn>model\n"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_inkling2_empty_and_single",
+      "hf_fixture": "inkling2",
+      "messages": [
+        {
+          "role": "user",
+          "parts": []
+        },
+        {
+          "role": "assistant",
+          "parts": [
+            {
+              "type": "text",
+              "text": ""
+            }
+          ],
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "ping",
+                "arguments": {}
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "parts": [
+            {
+              "type": "text",
+              "text": "ok"
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_text|><|end_message|><|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>ping<|content_text|>ok<|end_message|>"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_inkling2_multi_role",
+      "hf_fixture": "inkling2",
+      "messages": [
+        {
+          "role": "system",
+          "parts": [
+            {
+              "type": "text",
+              "text": "sys1"
+            },
+            {
+              "type": "text",
+              "text": "sys2"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "text": "<reminder>be careful</reminder>"
+            },
+            {
+              "type": "text",
+              "text": "Fix the bug."
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "<|message_system|><|content_text|>sys1<|end_message|><|message_system|><|content_text|>sys2<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><reminder>be careful</reminder><|end_message|><|message_user|><|content_text|>Fix the bug.<|end_message|>"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_mixed_role_flattens_tool",
+      "template": "{% for m in messages %}{% if m.role == 'user' %}{% if m.content is string %}[u:{{ m.content }}]{% else %}{% for p in m.content %}[u:{{ p.text }}]{% endfor %}{% endif %}{% elif m.role == 'tool' %}{{ '[t:' + m.content + ']' }}{% endif %}{% endfor %}",
+      "messages": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "text": "a"
+            },
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "parts": [
+            {
+              "type": "text",
+              "text": "x"
+            },
+            {
+              "type": "text",
+              "text": "y"
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "[u:a][u:b][t:xy]"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_plain_template_flattens",
+      "template_ref": "plain_content",
+      "messages": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "text": "a"
+            },
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "ab"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_qwen3_flattens_text",
+      "hf_fixture": "qwen3",
+      "messages": [
+        {
+          "role": "system",
+          "parts": [
+            {
+              "type": "text",
+              "text": "s1"
+            },
+            {
+              "type": "text",
+              "text": "s2"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "text": "u1"
+            },
+            {
+              "type": "text",
+              "text": "u2"
+            }
+          ]
+        }
+      ],
+      "want": {
+        "text": "<|im_start|>system\ns1s2<|im_end|>\n<|im_start|>user\nu1u2<|im_end|>\n<|im_start|>assistant\n"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "parts_sentinel_keeps_text_parts",
+      "template": "{% for m in messages %}{% if m.content is string %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% else %}{% for p in m.content %}{% if p.type == 'text' %}<{{ m.role }}>{{ p.text }}</{{ m.role }}>{% endif %}{% endfor %}{% endif %}{% endfor %}",
+      "messages": [
+        {
+          "role": "system",
+          "parts": [
+            {
+              "type": "text",
+              "text": "s1"
+            },
+            {
+              "type": "text",
+              "text": "s2"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "image_url"
+            },
+            {
+              "type": "text",
+              "text": "look"
+            }
+          ]
+        }
+      ],
+      "multimodal": {
+        "mark": "<|image|>",
+        "wrap": "<|img|>"
+      },
+      "want": {
+        "text": "<system>s1</system><system>s2</system><user><|img|></user><user>look</user>",
+        "order": [
+          0
+        ]
+      }
+    },
+    {
+      "kind": "render",
       "name": "plain_think_off",
       "template_ref": "plain_content",
       "messages": [

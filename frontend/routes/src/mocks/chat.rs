@@ -12,8 +12,8 @@ impl Chat for MockChat {
         for m in messages {
             out.push_str(&m.role);
             out.push(':');
-            if let Some(content) = &m.content {
-                out.push_str(content);
+            if let Some(content) = m.joined_text() {
+                out.push_str(&content);
             }
         }
         Ok(out)
