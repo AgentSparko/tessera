@@ -15,6 +15,18 @@ const ROW_EXPONENTS: f64 = 2.0;
 /// Lanes of one untiled score block.
 const SCORE_LANES: usize = 128;
 
+/// One pool thread's work for each row.
+pub(crate) fn pool_trip() -> Ops {
+    Ops {
+        loads: ROW_VECTORS,
+        stores: ROW_VECTORS,
+        special: ROW_EXPONENTS,
+        fresh: 1.0,
+        width: 16.0,
+        ..Ops::default()
+    }
+}
+
 /// Pooling geometry: per-slot raw state into the group cache.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPool {
@@ -67,14 +79,7 @@ impl GroupPool {
             threads: lanes * threads,
             group: threads,
             trips,
-            trip: Ops {
-                loads: ROW_VECTORS,
-                stores: ROW_VECTORS,
-                special: ROW_EXPONENTS,
-                fresh: 1.0,
-                width: 16.0,
-                ..Ops::default()
-            },
+            trip: pool_trip(),
             reads: vec![raw, raw],
             written: group_rows,
             flight: 16.0,

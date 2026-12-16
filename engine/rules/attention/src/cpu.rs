@@ -62,7 +62,7 @@ fn cpu_attend<const LISTED: bool>(
     guess = GUESS,
     runs_on = ZoneKind::Cpu,
     source = source("cpu_attend", self.body()),
-    launches = attend_launches,
+    launches = scaled_launch(step, self.jobs(), self.scale),
 )]
 pub(crate) struct Attend {
     pub scale: f32,
@@ -101,10 +101,6 @@ fn scaled_launch(step: &Step, jobs: usize, scale: f32) -> Vec<Launch> {
     let at = launches[0].args.len() - 1;
     launches[0].args.insert(at, Arg::value(&scale));
     launches
-}
-
-fn attend_launches(k: &Attend, step: &Step) -> Vec<Launch> {
-    scaled_launch(step, k.jobs(), k.scale)
 }
 
 /// One launch over every row, then the kept layout sizes.
@@ -276,7 +272,7 @@ fn cpu_attend_packed<const CAUSAL: bool>(
     guess = GUESS,
     runs_on = ZoneKind::Cpu,
     source = source("cpu_attend_packed", self.body()),
-    launches = packed_launches,
+    launches = scaled_launch(step, self.jobs(), self.scale),
 )]
 pub(crate) struct AttendPacked {
     pub scale: f32,
@@ -302,10 +298,6 @@ impl AttendPacked {
             cpu_attend_packed_ir::<false>(rows, heads, kv, width)
         }
     }
-}
-
-fn packed_launches(k: &AttendPacked, step: &Step) -> Vec<Launch> {
-    scaled_launch(step, k.jobs(), k.scale)
 }
 
 /// Whole sequences: all keys, or the `ids` each query lists.

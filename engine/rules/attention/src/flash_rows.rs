@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use tessera_codegen::ir::Body;
 use tessera_codegen::kept;
 use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
 use tessera_lower::module::LANES;
 use tessera_lower::{Attn, Kernel, Launch, Load, Needs, Shape, Source, Step};
 
@@ -24,22 +23,14 @@ thread_local! {
     sizes = self.0.sizes(),
     work = self.0.heads * self.0.queries * self.0.keys.most() * self.0.width * self.passes(),
     needs = rows_needs(&self.0),
-    accepts = rows_accepts,
-    emits = rows_emits,
+    accepts = kv_accepts(&self.0, input, form),
+    emits = form.name() == self.0.out_form.name(),
     source = rows_source,
     launches = rows_launches,
     load = rows_load,
     load_key = self.0.load_key(),
 )]
 pub(crate) struct FlashRows(pub Attn);
-
-fn rows_accepts(k: &FlashRows, input: usize, form: &dyn Stored) -> bool {
-    kv_accepts(&k.0, input, form)
-}
-
-fn rows_emits(k: &FlashRows, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
 
 impl FlashRows {
     fn tree(&self) -> Body {

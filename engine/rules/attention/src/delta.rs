@@ -3,8 +3,8 @@
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Step, T, Tree,
-    ZoneKind, load_key, sites,
+    Arg, Draft, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Tree, ZoneKind, load_key,
+    sites,
 };
 use tessera_lower::{GUESS, small, source};
 
@@ -197,7 +197,7 @@ slot_scan!(
         self.erase,
         self.cuda,
     )),
-    commit = commit,
+    commit = self.keeping.twin(|keeping| Delta { keeping, ..*self }),
 )]
 pub(crate) struct Delta {
     site: sites::Delta,
@@ -326,10 +326,6 @@ fn delta_load(k: &Delta, _: usize) -> Option<Load> {
         flight: 4.0,
         ..Load::default()
     })
-}
-
-fn commit(k: &Delta) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| Delta { keeping, ..*k })
 }
 
 fn propose_site(

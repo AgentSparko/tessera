@@ -777,8 +777,8 @@ pub(crate) fn flash_rows(
     sizes = self.0.sizes(),
     work = self.0.seqs * self.0.heads * self.0.queries * self.0.seen() * self.0.width,
     needs = flash_needs(&self.0, self.1, self.2),
-    accepts = flash_accepts,
-    emits = flash_emits,
+    accepts = kv_accepts(&self.0, input, form),
+    emits = form.name() == self.0.out_form.name(),
     source = flash_source,
     launches = flash_launches,
     load = flash_load,
@@ -795,22 +795,18 @@ pub(crate) fn kv_accepts(a: &Attn, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn flash_accepts(k: &Flash, input: usize, form: &dyn Stored) -> bool {
-    kv_accepts(&k.0, input, form)
-}
-
-fn flash_emits(k: &Flash, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
-
 /// The kernel name of a way.
 pub(crate) fn way_name(bk: u32, held: bool) -> &'static str {
-    match (bk, held) {
-        (16, false) => "flash",
-        (16, true) => "flash_held",
-        (_, false) => "flash_k32",
-        (_, true) => "flash_k32_held",
-    }
+    way_pick(
+        bk,
+        held,
+        ["flash", "flash_held", "flash_k32", "flash_k32_held"],
+    )
+}
+
+/// Names are ordered k16, k16 held, k32, k32 held.
+pub(crate) fn way_pick(bk: u32, held: bool, names: [&'static str; 4]) -> &'static str {
+    names[2 * usize::from(bk != 16) + usize::from(held)]
 }
 
 impl Flash {

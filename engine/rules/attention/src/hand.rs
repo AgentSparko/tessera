@@ -4,8 +4,8 @@ use tessera_device::f32_only;
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape,
-    Source, Step, T, Term, Tree, load_key, sites,
+    Arg, Backend, Draft, Extent, Keeping, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
+    T, Term, Tree, load_key, sites,
 };
 
 /// Conv threads per group for prefill, then for decode.
@@ -38,7 +38,7 @@ pub struct DeltaKernels {
     order = Order::PerConfig,
     source = delta_source(self),
     launches = delta_launches,
-    commit = delta_commit,
+    commit = self.keeping.twin(|keeping| HandDelta { keeping, ..*self }),
     no_spare,
 )]
 struct HandDelta {
@@ -103,10 +103,6 @@ fn delta_launches(k: &HandDelta, step: &Step) -> Vec<Launch> {
             threads,
         },
     }]
-}
-
-fn delta_commit(k: &HandDelta) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| HandDelta { keeping, ..*k })
 }
 
 /// The delta rule at `at` on f32 rows, with `kernels`.
@@ -192,7 +188,7 @@ pub struct ConvKernels {
         (self.w_bf16, self.keeping as u8, self.post_mode),
         (self.decode_max_rows, self.threads_override, self.kernels.name),
     )),
-    commit = conv_commit,
+    commit = self.keeping.twin(|keeping| HandConv { keeping, ..*self }),
     no_spare,
 )]
 pub(crate) struct HandConv {
@@ -332,10 +328,6 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
     load.reads = reads;
     load.trip.width = 16.0;
     Some(load)
-}
-
-fn conv_commit(k: &HandConv) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| HandConv { keeping, ..*k })
 }
 
 /// Matches `Scale(scale, Add(x, Conv(x, ...)))` where the add is unshared.

@@ -175,8 +175,8 @@ fn join_rope(
     name = "join_rope",
     sizes = [self.positions, self.heads, self.plain_w, self.rope_w],
     work = self.positions * self.heads * (self.plain_w + self.rope_w),
-    accepts = jr_accepts,
-    emits = jr_emits,
+    accepts = crate::pair_accepts([self.plain_form, self.rot_form], input, form),
+    emits = form.name() == self.out_form.name(),
     source = jr_source,
     launches = jr_launches,
     shape = Shape::Line(jr_threads(self)),
@@ -200,14 +200,6 @@ pub(crate) struct JoinRope {
     pub plain_form: &'static dyn Stored,
     pub rot_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn jr_accepts(k: &JoinRope, input: usize, form: &dyn Stored) -> bool {
-    crate::pair_accepts([k.plain_form, k.rot_form], input, form)
-}
-
-fn jr_emits(k: &JoinRope, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn jr_source(k: &JoinRope) -> Source {

@@ -3,111 +3,25 @@
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
-use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, GroupIndex, Node, NodeId, Op, Output, Port, Role,
-    TensorType,
-};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::Graph;
 use tessera_lower::sites::GroupIndex as Site;
 use tessera_lower::{Device, Plan, Tree, Wants, lower};
+use tessera_testkit::graphs::{GroupStep, group_step};
 
-/// Hy4-flash indexer geometry.
-const HEADS: u64 = 16;
-const DIM: u64 = 128;
-const RATIO: u64 = 4;
-const ROPE: u64 = 64;
-const GROUP_TOPK: u64 = 512;
-const CAND_TOPK: u64 = 2048;
-
-/// One ragged `GroupIndex` step over kept caches.
+/// One ragged Hy4-flash `GroupIndex` step over kept caches.
 fn index_graph(seqs: u64, capacity: u64) -> Graph {
-    let mut g = Graph::new(vec![
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Rows, 4096),
-        Dim::bounded(Context, capacity),
-        Dim::fixed(Heads, HEADS),
-        Dim::fixed(HeadDim, DIM),
-        Dim::fixed(Hidden, 8),
-    ]);
-    let push = |g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty,
-            numerics: None,
-        });
-        id
-    };
-    let rows_heads = TensorType::new([Rows, Heads, HeadDim], DType::F32);
-    let rows_dim = TensorType::new(vec![Rows.into(), DimExpr::Const(DIM)], DType::F32);
-    let rows_hidden = TensorType::new(vec![Rows.into(), DimExpr::Const(8)], DType::F32);
-    let ids = TensorType::new([Rows], DType::U32);
-    let ape_ty = TensorType::new(
-        vec![DimExpr::Const(RATIO), DimExpr::Const(2 * DIM)],
-        DType::F32,
-    );
-    let cand = TensorType::new(vec![Rows.into(), DimExpr::Const(CAND_TOPK)], DType::U32);
-    let inp = |port| Op::Input { entry: 0, port };
-    let port = |ty| Port {
-        role: Role::Tokens,
-        ty,
-    };
-    let q = push(&mut g, inp(0), vec![], rows_heads.clone());
-    let h = push(&mut g, inp(1), vec![], rows_hidden.clone());
-    let kv = push(&mut g, inp(2), vec![], rows_dim.clone());
-    let kg = push(&mut g, inp(3), vec![], rows_dim.clone());
-    let ape = push(&mut g, inp(4), vec![], ape_ty.clone());
-    let kn = push(
-        &mut g,
-        inp(5),
-        vec![],
-        TensorType::new([HeadDim], DType::F32),
-    );
-    let slots = push(&mut g, inp(6), vec![], ids.clone());
-    let pos = push(&mut g, inp(7), vec![], ids.clone());
-    g.kept.push(TensorType::new(
-        vec![Seqs.into(), DimExpr::Const(RATIO), DimExpr::Const(2 * DIM)],
-        DType::F32,
-    ));
-    g.kept.push(TensorType::new(
-        vec![Seqs.into(), Context.into(), DimExpr::Const(DIM / RATIO)],
-        DType::F32,
-    ));
-    let index = push(
-        &mut g,
-        Op::GroupIndex(GroupIndex {
-            ratio: RATIO as u32,
-            rope: ROPE as u32,
-            theta: 1e7,
-            eps: 1e-5,
-            group_topk: GROUP_TOPK as u32,
-            candidate_topk: CAND_TOPK as u32,
-            raw_state: Some(0),
-            group_cache: Some(1),
-            tree: false,
-        }),
-        vec![q, h, kv, kg, ape, kn, slots, pos],
-        cand,
-    );
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![
-            port(rows_heads),
-            port(rows_hidden),
-            port(rows_dim.clone()),
-            port(rows_dim),
-            port(ape_ty),
-            port(TensorType::new([HeadDim], DType::F32)),
-            port(ids.clone()),
-            port(ids),
-        ],
-        outputs: vec![Output {
-            role: Role::Candidates,
-            node: index,
-        }],
-    });
-    g
+    group_step(&GroupStep {
+        heads: 16,
+        dim: 128,
+        seqs,
+        max_rows: 4096,
+        context: capacity,
+        ratio: 4,
+        rope: 64,
+        group_topk: 512,
+        cand_topk: 2048,
+    })
 }
 
 /// One GB10.

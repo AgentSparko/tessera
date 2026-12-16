@@ -391,11 +391,7 @@ impl Sizes {
         args.push(out);
         args.extend(step.kept_for(lay, true));
         args.extend_from_slice(extra);
-        args.extend(
-            lay.values(self.seqs, self.context)
-                .into_iter()
-                .map(|v| Arg::count(v as usize)),
-        );
+        args.extend(crate::kept_args(lay, self.seqs, self.context));
         vec![Launch {
             args,
             shape: Shape::Line(n),

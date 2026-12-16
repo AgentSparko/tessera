@@ -369,14 +369,6 @@ impl Sizes {
         args
     }
 
-    /// Trailing scalar arguments for `kept`.
-    fn kept_scalars(&self) -> impl Iterator<Item = Arg> {
-        self.kept
-            .values(self.seqs, self.context)
-            .into_iter()
-            .map(|v| Arg::count(v as usize))
-    }
-
     /// The launch of `step` over `len` threads, `scale` if given.
     pub(super) fn launch(
         &self,
@@ -409,7 +401,7 @@ impl Sizes {
                 );
             }
         }
-        args.extend(self.kept_scalars());
+        args.extend(crate::kept_args(self.kept, self.seqs, self.context));
         vec![Launch {
             args,
             shape: Shape::Line(len),
@@ -452,7 +444,7 @@ impl Sizes {
     needs = attend_needs(self),
     order = Order::PerConfig,
     accepts = attend_accepts,
-    emits = attend_emits,
+    emits = form.name() == self.0.out_form.name(),
     source = attend_source,
     launches = attend_launches,
     load = split::load,
@@ -473,10 +465,6 @@ fn attend_accepts(k: &ListedAttend, input: usize, form: &dyn Stored) -> bool {
         8 if k.0.bias_stride.is_none() => true,
         _ => !form.narrow(),
     }
-}
-
-fn attend_emits(k: &ListedAttend, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
 }
 
 fn attend_source(k: &ListedAttend) -> Source {
@@ -548,7 +536,7 @@ fn attend_launches(k: &ListedAttend, step: &Step) -> Vec<Launch> {
     ];
     args.extend(counts.into_iter().map(Arg::count));
     args.push(s.bias_stride.map_or(Arg::count(0), Arg::size));
-    args.extend(s.kept_scalars());
+    args.extend(crate::kept_args(s.kept, s.seqs, s.context));
     vec![Launch { args, shape }]
 }
 

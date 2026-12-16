@@ -305,13 +305,6 @@ impl Sizes {
         args
     }
 
-    fn kept_scalars(&self) -> impl Iterator<Item = Arg> {
-        self.kept
-            .values(self.seqs, self.context)
-            .into_iter()
-            .map(|v| Arg::count(v as usize))
-    }
-
     fn whole_tail(&self) -> [Arg; 4] {
         let past = self.out_keys().saturating_sub(self.queries);
         [self.queries, past, self.window.0, self.window.1].map(Arg::count)
@@ -320,7 +313,7 @@ impl Sizes {
     fn push_tail(&self, args: &mut Vec<Arg>) {
         if self.ragged {
             args.push(Arg::size(self.keys));
-            args.extend(self.kept_scalars());
+            args.extend(crate::kept_args(self.kept, self.seqs, self.context));
         } else {
             args.extend(self.whole_tail());
         }
@@ -335,8 +328,8 @@ impl Sizes {
     sizes = [self.0.rows, self.0.out_keys(), self.0.heads, self.0.dim],
     work = self.0.out_len() * self.0.heads * self.0.dim,
     needs = warp_needs(self.1, self.2),
-    accepts = warp_accepts,
-    emits = warp_emits,
+    accepts = self.0.accepts(input, form),
+    emits = self.0.emits(form),
     source = warp_source,
     launches = warp_launches,
     shape = Shape::grid(
@@ -353,14 +346,6 @@ fn warp_needs(warps: u32, lanes: usize) -> Needs {
         group_threads: warps as usize * lanes,
         ..Needs::default()
     }
-}
-
-fn warp_accepts(k: &IndexerWarp, input: usize, form: &dyn Stored) -> bool {
-    k.0.accepts(input, form)
-}
-
-fn warp_emits(k: &IndexerWarp, form: &dyn Stored) -> bool {
-    k.0.emits(form)
 }
 
 fn warp_source(k: &IndexerWarp) -> Source {
@@ -412,20 +397,12 @@ fn warp_launches(k: &IndexerWarp, step: &Step) -> Vec<Launch> {
     name = "indexer",
     sizes = [self.0.rows, self.0.out_keys(), self.0.heads, self.0.dim],
     work = self.0.out_len() * self.0.heads * (self.0.dim + 1),
-    accepts = plain_accepts,
-    emits = plain_emits,
+    accepts = self.0.accepts(input, form),
+    emits = self.0.emits(form),
     source = plain_source,
     launches = plain_launches,
 )]
 pub(crate) struct IndexerPlain(pub Sizes);
-
-fn plain_accepts(k: &IndexerPlain, input: usize, form: &dyn Stored) -> bool {
-    k.0.accepts(input, form)
-}
-
-fn plain_emits(k: &IndexerPlain, form: &dyn Stored) -> bool {
-    k.0.emits(form)
-}
 
 fn plain_source(k: &IndexerPlain) -> Source {
     let s = &k.0;

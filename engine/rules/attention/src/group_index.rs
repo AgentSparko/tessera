@@ -4,8 +4,8 @@ use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source, Step,
-    T, Tree, ZoneKind, sites,
+    Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree,
+    ZoneKind, sites,
 };
 
 /// Compressed group pooling for whole-sequence and ragged modes.
@@ -253,10 +253,10 @@ fn pick_rows<const RAGGED: bool>(
     work = self.rows.most() * self.dim,
     runs_on = self.zone,
     accepts = pool_accepts,
-    emits = pool_emits,
-    source = pool_source(self),
+    emits = form.name() == "f32",
+    source = pool_source_of(self.ragged, (self.ratio, self.dim, self.rope), self.kept, self.g_form),
     launches = pool_launches,
-    commit = pool_commit,
+    commit = self.keeping.twin(|keeping| PoolStep { keeping, ..*self }),
     shape = Shape::Line(1),
     load = step_pool_load,
     load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.g_form.name()))),
@@ -294,14 +294,6 @@ fn form_bytes(form: &dyn Stored) -> f64 {
     form.bytes(2) as f64 / 2.0
 }
 
-fn pool_emits(_: &PoolStep, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
-fn pool_commit(k: &PoolStep) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| PoolStep { keeping, ..*k })
-}
-
 fn pool_accepts(k: &PoolStep, input: usize, form: &dyn Stored) -> bool {
     match input {
         4 | 5 => form.name() == "u32",
@@ -332,10 +324,6 @@ pub fn pool_source_of(
             g_form.name()
         ),
     )
-}
-
-fn pool_source(k: &PoolStep) -> Source {
-    pool_source_of(k.ragged, (k.ratio, k.dim, k.rope), k.kept, k.g_form)
 }
 
 fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
@@ -377,19 +365,9 @@ fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
         Arg::value(&k.eps),
         Arg::value(&k.theta),
     ]);
-    args.extend(
-        k.kept
-            .values(k.seqs, k.context)
-            .into_iter()
-            .map(|v| Arg::count(v as usize)),
-    );
+    args.extend(crate::kept_args(k.kept, k.seqs, k.context));
     vec![Launch { args, shape }]
 }
-
-/// Wide loads one pool thread moves each row.
-const ROW_VECTORS: f64 = 4.0;
-/// Exponentials each pool row owes across its group.
-const ROW_EXPONENTS: f64 = 2.0;
 
 /// Pool traffic for one launch: one thread per group.
 pub fn pool_load(
@@ -418,14 +396,7 @@ pub fn pool_load(
         threads,
         group: 256.min(threads),
         trips: trips as f64,
-        trip: Ops {
-            loads: ROW_VECTORS,
-            stores: ROW_VECTORS,
-            special: ROW_EXPONENTS,
-            fresh: 1.0,
-            width: 16.0,
-            ..Ops::default()
-        },
+        trip: crate::group_plan::pool_trip(),
         reads: vec![kv, kv, raw],
         written: 2.0 * raw + threads as f64 * (fires * dim) as f64 * form_bytes(g_form),
         flight: 16.0,
@@ -454,7 +425,7 @@ fn step_pool_load(k: &PoolStep, _: usize) -> Option<Load> {
     work = self.total_rows.most() * self.heads * self.dim,
     runs_on = self.zone,
     accepts = pick_accepts,
-    emits = pick_emits,
+    emits = form.name() == "u32",
     source = pick_source(self),
     launches = pick_launches,
     shape = Shape::Line(1),
@@ -486,10 +457,6 @@ impl PickStep {
             (_, false) => "group_pick",
         }
     }
-}
-
-fn pick_emits(_: &PickStep, form: &dyn Stored) -> bool {
-    form.name() == "u32"
 }
 
 fn pick_accepts(k: &PickStep, input: usize, form: &dyn Stored) -> bool {
@@ -553,12 +520,7 @@ fn pick_launches(k: &PickStep, step: &Step) -> Vec<Launch> {
         Arg::count(max_groups),
     ]);
     if k.ragged {
-        args.extend(
-            k.kept
-                .values(k.seqs, k.context)
-                .into_iter()
-                .map(|v| Arg::count(v as usize)),
-        );
+        args.extend(crate::kept_args(k.kept, k.seqs, k.context));
     }
     vec![Launch { args, shape }]
 }

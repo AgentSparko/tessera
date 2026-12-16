@@ -379,8 +379,8 @@ fn kv_scatter_int4(
     sizes = [self.rows, self.latent, self.rope],
     work = self.rows * (self.latent + self.rope + usize::from(self.lanes == 0)),
     needs = if self.lanes != 0 { Needs::lanes(self.group) } else { Needs::default() },
-    accepts = kv_accepts,
-    emits = kv_emits,
+    accepts = crate::pair_accepts([self.x_form, self.w_form], input, form),
+    emits = form.name() == self.out_form.name(),
     source = kv_source,
     launches = kv_launches,
     shape = Shape::Line(self.rows * self.lanes.max(1)),
@@ -409,14 +409,6 @@ pub(crate) struct KvScatter {
     pub x_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn kv_accepts(k: &KvScatter, input: usize, form: &dyn Stored) -> bool {
-    crate::pair_accepts([k.x_form, k.w_form], input, form)
-}
-
-fn kv_emits(k: &KvScatter, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn kv_source(k: &KvScatter) -> Source {
@@ -500,8 +492,7 @@ fn kv_launches(k: &KvScatter, step: &Step) -> Vec<Launch> {
     }
     args.push(Arg::value(&k.eps));
     args.push(Arg::value(&k.theta));
-    let kept = k.kept.values(k.slots, k.context);
-    args.extend(kept.into_iter().map(|v| Arg::count(v as usize)));
+    args.extend(crate::kept_args(k.kept, k.slots, k.context));
     let shape = k.shape().expect("a line");
     vec![Launch { args, shape }]
 }

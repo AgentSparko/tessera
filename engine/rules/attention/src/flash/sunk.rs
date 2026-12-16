@@ -658,8 +658,7 @@ pub fn sunk_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     let (back, ahead) = s.window;
     let counts = [s.heads, s.kv_heads, back, ahead, s.sink_mode, s.rel_win];
     args.extend(counts.into_iter().map(Arg::count));
-    let kept = s.kept.values(s.seqs, s.context);
-    args.extend(kept.into_iter().map(|v| Arg::count(v as usize)));
+    args.extend(crate::kept_args(s.kept, s.seqs, s.context));
     vec![Launch {
         args,
         shape: Shape::Grid {

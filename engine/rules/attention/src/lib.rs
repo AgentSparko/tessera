@@ -23,9 +23,20 @@ mod slots;
 
 use tessera_graph::DimName;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kept::Layout;
 use tessera_lower::kernels::Map;
 use tessera_lower::module::Target;
-use tessera_lower::{Draft, T, Tree, sites};
+use tessera_lower::{Arg, Draft, T, Tree, sites};
+
+/// The scalars of `kept` over `seqs` and `context`, as counts.
+pub(crate) fn kept_args(
+    kept: &dyn Layout,
+    seqs: usize,
+    context: usize,
+) -> impl Iterator<Item = Arg> {
+    let values = kept.values(seqs, context);
+    values.into_iter().map(|v| Arg::count(v as usize))
+}
 
 /// Knob target resolved against plan `Rows`, falling back to `fallback`.
 pub(crate) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {

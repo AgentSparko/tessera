@@ -12,7 +12,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, Pick, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff, unit_keys};
 
 fn check_parity(got: &[f32], want: &[f32], label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
@@ -34,17 +34,6 @@ fn check_parity(got: &[f32], want: &[f32], label: &str) {
     assert!(cos > 0.999999, "{label}: cos {cos}");
 }
 
-fn unit(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let dk = *shape.last().unwrap();
-    let t = noise(shape, draws);
-    let mut x = t.floats().unwrap().to_vec();
-    for row in x.chunks_mut(dk) {
-        let norm = row.iter().map(|a| a * a).sum::<f32>().sqrt();
-        row.iter_mut().for_each(|a| *a /= norm);
-    }
-    Tensor::f32(t.shape.clone(), x)
-}
-
 /// Whole and ragged KDA vector decay match the interpreter.
 #[test]
 fn delta_kda_matches_interp() {
@@ -61,8 +50,8 @@ fn delta_kda_matches_interp() {
     });
     let mut draws = Noise(17);
     let inputs = [
-        unit(vec![2, 24, 2, 16], &mut draws),
-        unit(vec![2, 24, 2, 16], &mut draws),
+        unit_keys(vec![2, 24, 2, 16], 16, &mut draws),
+        unit_keys(vec![2, 24, 2, 16], 16, &mut draws),
         noise(vec![2, 24, 4, 8], &mut draws),
         Tensor::f32(
             vec![2, 24, 4, 16],
@@ -114,8 +103,8 @@ fn delta_kda_matches_interp() {
             let (slots, positions) = rows(batch);
             let n = slots.len();
             let step_inputs = [
-                unit(vec![n, 2, 16], &mut draws),
-                unit(vec![n, 2, 16], &mut draws),
+                unit_keys(vec![n, 2, 16], 16, &mut draws),
+                unit_keys(vec![n, 2, 16], 16, &mut draws),
                 noise(vec![n, 4, 8], &mut draws),
                 Tensor::f32(
                     vec![n, 4, 16],

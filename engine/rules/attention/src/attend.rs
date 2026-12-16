@@ -1,5 +1,6 @@
 //! Causal attention that walks the keys one at a time.
 
+use crate::flash::kv_accepts;
 use tessera_codegen::kept;
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
@@ -251,25 +252,13 @@ fn attend_indexed<const KEPT: bool, const CAUSAL: bool, const TIERED: bool>(
     sizes = self.0.sizes(),
     work = self.0.heads * self.0.queries * self.0.queries * self.0.width,
     needs = group_needs(self.1),
-    accepts = packed_accepts,
-    emits = packed_emits,
+    accepts = kv_accepts(&self.0, input, form),
+    emits = form.name() == self.0.out_form.name(),
     source = packed_source,
     launches = packed_launches,
     shape = Shape::grid((self.0.queries * self.0.heads, 1), self.1 as usize),
 )]
 pub(crate) struct AttendPacked(pub Attn, pub u32);
-
-fn packed_accepts(k: &AttendPacked, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 => form.name() == k.0.k_form.name(),
-        2 => form.name() == k.0.v_form.name(),
-        _ => !form.narrow(),
-    }
-}
-
-fn packed_emits(k: &AttendPacked, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
 
 fn thread_tag(threads: u32) -> String {
     if threads == THREADS {
@@ -332,46 +321,23 @@ fn packed_launches(k: &AttendPacked, step: &Step) -> Vec<Launch> {
     sizes = self.0.sizes(),
     work = self.0.heads * self.0.queries * self.0.keys.most() * self.0.width,
     needs = group_needs(self.1),
-    accepts = rows_accepts,
-    emits = rows_emits,
+    accepts = kv_accepts(&self.0, input, form),
+    emits = form.name() == self.0.out_form.name(),
     source = rows_source,
     launches = rows_launches,
     shape = Shape::grid((self.0.queries * self.0.heads, 1), self.1 as usize),
 )]
 pub(crate) struct AttendRows(pub Attn, pub u32);
 
-fn rows_accepts(k: &AttendRows, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 => form.name() == k.0.k_form.name(),
-        2 => form.name() == k.0.v_form.name(),
-        _ => !form.narrow(),
-    }
-}
-
-fn rows_emits(k: &AttendRows, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
-
 fn rows_source(k: &AttendRows) -> Source {
     let (a, threads) = (&k.0, k.1);
     let tiered = a.kept.page().is_some();
+    let (steps, half) = (threads.trailing_zeros(), threads / 2);
     let mut raw = if tiered {
-        attend_indexed_ir::<true, false, true>(
-            a.k_form,
-            a.v_form,
-            a.out_form,
-            threads,
-            threads.trailing_zeros(),
-            threads / 2,
-        )
+        attend_indexed_ir::<true, false, true>(a.k_form, a.v_form, a.out_form, threads, steps, half)
     } else {
         attend_indexed_ir::<true, false, false>(
-            a.k_form,
-            a.v_form,
-            a.out_form,
-            threads,
-            threads.trailing_zeros(),
-            threads / 2,
+            a.k_form, a.v_form, a.out_form, threads, steps, half,
         )
     };
     raw.params
@@ -404,15 +370,11 @@ fn rows_launches(k: &AttendRows, step: &Step) -> Vec<Launch> {
     sizes = self.0.sizes(),
     work = self.0.seqs * self.0.heads * self.0.queries * self.0.seen() * self.0.width,
     needs = group_needs(self.1),
-    emits = attend_emits,
+    emits = form.name() == self.0.out_form.name(),
     source = attend_source,
     launches = attend_launches,
 )]
 pub(crate) struct Attend(pub Attn, pub u32);
-
-fn attend_emits(k: &Attend, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
 
 fn attend_source(k: &Attend) -> Source {
     let t = k.1;

@@ -15,7 +15,7 @@ use tessera_lower::kept;
 use tessera_lower::{Cache, Device, Pick, Settings, View, lower, rules};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
+use tessera_testkit::{Noise, fill, graphs, max_abs_diff, unit_keys};
 use tessera_trace::Mask;
 
 /// Attention under `mask` over `heads` query heads of `width`.
@@ -241,15 +241,7 @@ fn flat(t: &Tensor, len: usize) -> Tensor {
 fn delta_inputs(len: usize, draws: &mut Noise) -> [Tensor; 5] {
     let seqs = 2;
     // Unit keys and rates below one keep the state bounded.
-    let unit = |draws: &mut Noise| {
-        let t = noise(vec![seqs, len, 2, 16], draws);
-        let mut x = t.floats().unwrap().to_vec();
-        for row in x.chunks_mut(16) {
-            let norm = row.iter().map(|a| a * a).sum::<f32>().sqrt();
-            row.iter_mut().for_each(|a| *a /= norm);
-        }
-        Tensor::f32(t.shape.clone(), x)
-    };
+    let unit = |draws: &mut Noise| unit_keys(vec![seqs, len, 2, 16], 16, draws);
     let gate = |draws: &mut Noise, f: fn(f32) -> f32| {
         let x = (0..seqs * len * 6).map(|_| f(draws.draw())).collect();
         Tensor::f32(vec![seqs, len, 6], x)

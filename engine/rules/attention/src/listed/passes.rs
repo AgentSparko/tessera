@@ -245,7 +245,7 @@ impl Sizes {
     work = self.0.scores() * self.0.width,
     accepts = scores_accepts,
     source = scores_source,
-    launches = scores_launches,
+    launches = self.0.launch(step, self.0.scores(), Some(self.0.scale), &[1]),
 )]
 pub(crate) struct ListedScores(pub Sizes);
 
@@ -273,10 +273,6 @@ fn scores_source(k: &ListedScores) -> Source {
         body,
         format!("plan_listed_scores_{}{suffix}", s.kept.name()),
     )
-}
-
-fn scores_launches(k: &ListedScores, step: &Step) -> Vec<Launch> {
-    k.0.launch(step, k.0.scores(), Some(k.0.scale), &[1])
 }
 
 /// Each row and head's peak score, total, and kept picks.
@@ -314,9 +310,9 @@ fn stats_launches(k: &ListedStats, step: &Step) -> Vec<Launch> {
     sizes = [self.0.len, self.0.keys.most(), self.0.picks],
     work = self.0.len * self.0.picks,
     accepts = mix_accepts,
-    emits = mix_emits,
+    emits = form.name() == self.0.out_form.name(),
     source = mix_source,
-    launches = mix_launches,
+    launches = self.0.launch(step, self.0.len, None, &[2]),
 )]
 pub(crate) struct ListedMix(pub Sizes);
 
@@ -329,10 +325,6 @@ fn mix_accepts(k: &ListedMix, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mix_emits(k: &ListedMix, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
-
 fn mix_source(k: &ListedMix) -> Source {
     let (s, tiered) = (&k.0, k.0.kept.page().is_some());
     let mut raw = listed_mix_ir(tiered, s.v_form, s.out_form);
@@ -342,8 +334,4 @@ fn mix_source(k: &ListedMix) -> Source {
     let body = kept::attach(raw, s.kept);
     let suffix = Sizes::form_suffix(&[s.v_form, s.out_form]);
     Source::named(body, format!("plan_listed_mix_{}{suffix}", s.kept.name()))
-}
-
-fn mix_launches(k: &ListedMix, step: &Step) -> Vec<Launch> {
-    k.0.launch(step, k.0.len, None, &[2])
 }

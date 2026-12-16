@@ -5,8 +5,8 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape, Step,
-    T, Term, Tree, load_key, source,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term,
+    Tree, load_key, source,
 };
 
 /// Fewer rows scan as fast per slot.
@@ -295,7 +295,7 @@ fn causal_conv_span(
         false => "conv",
     }),
     threads = self.len,
-    accepts = conv_accepts,
+    accepts = self.w_form.taken(input, 1, form),
 )]
 pub(crate) struct Conv {
     len: Extent,
@@ -306,10 +306,6 @@ pub(crate) struct Conv {
     /// Whether every row has its own taps.
     dynamic: bool,
     w_form: &'static dyn Stored,
-}
-
-fn conv_accepts(k: &Conv, input: usize, form: &dyn Stored) -> bool {
-    k.w_form.taken(input, 1, form)
 }
 
 /// Ragged rows updating fixed per-slot history.
@@ -328,8 +324,8 @@ fn conv_accepts(k: &Conv, input: usize, form: &dyn Stored) -> bool {
     ],
     work = self.rows.most() * self.width * self.taps * self.passes(),
     guess = GUESS,
-    needs = rows_needs(self),
-    accepts = rows_accepts,
+    needs = Needs::default(),
+    accepts = self.w_form.taken(input, 1, form),
     source = source(self.w_form.suffixed(self.entry()), self.body()),
     launches = rows_launches,
     load = rows_load,
@@ -345,7 +341,7 @@ fn conv_accepts(k: &Conv, input: usize, form: &dyn Stored) -> bool {
         self.keeping == Keeping::Commits,
         self.w_form.name(),
     )),
-    commit = rows_commit,
+    commit = self.keeping.twin(|keeping| ConvRows { keeping, ..*self }),
 )]
 pub(crate) struct ConvRows {
     seqs: usize,
@@ -385,14 +381,6 @@ impl ConvRows {
             false => causal_conv_rows_ir(width, taps, dilation, dynamic, post, self.w_form),
         }
     }
-}
-
-fn rows_needs(_: &ConvRows) -> Needs {
-    Needs::default()
-}
-
-fn rows_accepts(k: &ConvRows, input: usize, form: &dyn Stored) -> bool {
-    k.w_form.taken(input, 1, form)
 }
 
 fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
@@ -491,10 +479,6 @@ fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     outputs.shape = Shape::line(all);
     *outputs.args.last_mut().expect("phase arg") = Arg::count(0);
     vec![outputs, launch]
-}
-
-fn rows_commit(k: &ConvRows) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| ConvRows { keeping, ..*k })
 }
 
 /// A fused conv site: node, post mode, scale, residual.
