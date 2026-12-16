@@ -192,20 +192,15 @@ fn kda_ab_parity() {
         if d.platform.backend != "cuda" {
             continue;
         }
-        let run1 = |dev: &Device, want_dec: bool| {
-            let p = lower(&g_c, 0, &[(Rows, 1)], dev).unwrap();
-            assert_eq!(
-                p.steps.iter().any(|s| s.kernel.name() == "cuda_kda_decay"),
-                want_dec
-            );
-            let mut r = open(p, &settings).unwrap();
-            for (i, w) in ws.iter().enumerate() {
-                r.load(i as u32, w.view()).unwrap();
-            }
-            r.run(&[x.view()]).unwrap()[0].floats().unwrap()[0]
-        };
-        let base_d = d.clone().without("cuda_kda_ab").without("cuda_kda_decay");
-        let (got, base) = (run1(&d, true), run1(&base_d, false));
-        assert!((got - base).abs() < 0.05 && got < -3.5, "{got} vs {base}");
+        let p = lower(&g_c, 0, &[(Rows, 1)], &d).unwrap();
+        assert!(p.steps.iter().any(|s| s.kernel.name() == "cuda_kda_decay"));
+        let mut r = open(p, &settings).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            r.load(i as u32, w.view()).unwrap();
+        }
+        let got = r.run(&[x.view()]).unwrap()[0].floats().unwrap()[0];
+        // F32 f_b keeps 1/512 after dt_bias. BF16 gives -2.
+        let want = 0.5 - 5.0 / (1.0 + (-1096.0f32 / 512.0).exp());
+        assert!((got - want).abs() < 0.05, "{got} vs {want}");
     }
 }

@@ -92,6 +92,10 @@ fn plan_mla(
     dev = dev.pinned(pins.kept(kv));
     if fl.contains('w') {
         dev = dev.favoring(rule);
+        // Keep multi-row MXFP8 at short context on all chips.
+        dev.knobs
+            .parse(&format!("{rule}:multirow_fp8_row_keys=0"))
+            .unwrap();
     }
     if fp8 {
         dev.knobs.parse(&format!("{rule}:fp8_q=1")).unwrap();
