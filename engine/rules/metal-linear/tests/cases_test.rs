@@ -11,6 +11,7 @@ fn metal_linear_cases_match() {
         &dir,
         &[
             "block_metal",
+            "fewrow_metal",
             "lanes_metal",
             "mm_metal",
             "moe_metal",

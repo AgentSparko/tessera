@@ -33,35 +33,8 @@ fn fewrow_plans() {
     let kernels = |g: &tessera_graph::Graph, rows: u64, dev: &Device| -> Vec<&'static str> {
         names(&lower(g, 0, &[(Rows, rows)], dev).unwrap())
     };
-    let (a, favored) = (apple(), apple().favoring("fewrow_metal"));
+    let favored = apple().favoring("fewrow_metal");
     let g0 = linear(2048, 4096, plain);
-    for rows in [8u64, 9, 10, 12, 16, 24, 32] {
-        assert_eq!(kernels(&g0, rows, &favored), ["fewrow_metal_bf16"]);
-    }
-    // Without favor the cost model picks plain and fused ops.
-    let gt = linear(2048, 4096, |_x, p| p.act(Act::Tanh));
-    let ga = linear(2048, 2048, |x, p| x.add(&p));
-    for (g, rows) in [
-        (&g0, 8),
-        (&g0, 12),
-        (&g0, 16),
-        (&g0, 32),
-        (&gt, 8),
-        (&gt, 24),
-        (&ga, 8),
-    ] {
-        assert_eq!(kernels(g, rows, &a), ["fewrow_metal_bf16"]);
-    }
-    // Seven rows and an unaligned depth stay elsewhere.
-    for (g, rows) in [(&g0, 7), (&linear(2056, 4096, plain), 16)] {
-        assert!(!kernels(g, rows, &favored).contains(&"fewrow_metal_bf16"));
-    }
-    // Higher `min_rows` still gates rows below it.
-    let ten = tuned(&favored, &["fewrow_metal:min_rows=10"]);
-    assert!(!kernels(&g0, 9, &ten).contains(&"fewrow_metal_bf16"));
-    let mut bf16 = a;
-    bf16.compute = Compute::Bf16;
-    assert_eq!(kernels(&g0, 24, &bf16), ["fewrow_metal_bf16"]);
     // Plan Rows (24) wins over local rows (12).
     let g = tessera_testkit::freeze_local_rows(g0, 12);
     for (spec, want) in [

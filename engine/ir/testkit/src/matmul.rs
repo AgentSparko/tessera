@@ -13,6 +13,7 @@ pub enum Then {
     Plain,
     /// The input plus the product.
     Residual,
+    Tanh,
     /// Softplus, SiLU, sigmoid and exp, times the input.
     Bounded,
 }
@@ -35,6 +36,7 @@ pub fn matmul(spec: &Matmul) -> Graph {
     let finish: Finish = match spec.then {
         Then::Plain => |_, product| product,
         Then::Residual => |x, product| x.add(&product),
+        Then::Tanh => |_, product| product.act(Act::Tanh),
         Then::Bounded => |x, product| {
             let bounded = product.act(Act::Softplus).act(Act::Silu).act(Act::Sigmoid);
             bounded.act(Act::Exp).mul(x)

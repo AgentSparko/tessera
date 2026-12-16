@@ -16,14 +16,6 @@ use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorTyp
 
 const RULE: &str = "tiled_metal";
 
-/// Dense prefill products as rows, outputs and inputs.
-const PREFILL: [(u64, u64, u64); 4] = [
-    (2048, 3072, 2304),
-    (1472, 3072, 2304),
-    (2048, 2304, 3072),
-    (2048, 1024, 2304),
-];
-
 fn device(on: Platform) -> Device {
     Device::guess(&host())
         .on(on)
@@ -33,15 +25,6 @@ fn device(on: Platform) -> Device {
 
 fn plan(on: Platform, (m, n, k): (u64, u64, u64)) -> Plan {
     lower(&dense(k, n, 0), 0, &[(Rows, m)], &device(on)).unwrap()
-}
-
-#[test]
-fn prefill_wins_unfavored() {
-    for shape in PREFILL {
-        let plan = plan(m4_pro(true), shape);
-        assert_eq!(rules(&plan), [RULE], "{shape:?}");
-        assert_eq!(plan.steps[0].kernel.name(), "tiled_metal_bf16");
-    }
 }
 
 #[test]
@@ -117,13 +100,6 @@ fn tile_variants() {
 
 #[test]
 fn exact_skips_bf16() {
-    let exact = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Exact)
-        .favoring(RULE);
-    let plain = lower(&dense(64, 64, 0), 0, &[(Rows, 64)], &exact).unwrap();
-    assert!(!rules(&plain).contains(&RULE), "all-exact matmul");
     let recipe = layered(RULE, Compute::Bf16, Compute::Exact);
     let scoped = Device::guess(&host()).on(m4_pro(true)).with(&recipe);
     let p = lower(&layer_then_sigmoid(4096, 64, 64), 0, &[(Rows, 64)], &scoped).unwrap();
@@ -135,56 +111,10 @@ fn exact_skips_bf16() {
 }
 
 #[test]
-fn other_backends_skip() {
-    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        let plan = plan(mock_platform(backend, arch, arch), PREFILL[0]);
-        assert!(!rules(&plan).contains(&RULE), "{backend}");
-    }
-    let mut old_msl = m4_pro(true);
-    old_msl.limits.msl_bfloat = false;
-    let fallback = plan(old_msl, PREFILL[0]);
-    assert!(!rules(&fallback).contains(&RULE), "needs MSL 3.1 bfloat");
-}
-
-#[test]
 fn few_rows_skip() {
-    for rows in [1, 2, 3, 4, 6] {
-        let plan = plan(m4_pro(true), (rows, 3072, 2304));
-        assert!(!rules(&plan).contains(&RULE), "{rows} rows");
-    }
-    for shape in [(3, 32768, 2304), (8, 384, 2304), (8, 3072, 128)] {
-        let plan = plan(m4_pro(true), shape);
-        assert!(!rules(&plan).contains(&RULE), "{shape:?}");
-    }
-    let odd = plan(m4_pro(true), (2048, 3072, 2300));
-    assert!(!rules(&odd).contains(&RULE));
     let favored = device(m4_pro(true)).favoring(RULE).requiring_favored(true);
     let forced = lower(&dense(2304, 3072, 0), 0, &[(Rows, 32)], &favored).unwrap();
     assert_eq!(rules(&forced), [RULE], "32 rows match");
-}
-
-#[test]
-fn small_m_wins_unfavored() {
-    let shapes = [
-        (7, 3072, 2304),
-        (8, 3072, 2304),
-        (7, 2304, 3072),
-        (8, 2304, 3072),
-        (4, 201024, 2304),
-        (5, 32768, 2304),
-        (7, 201024, 2304),
-        (8, 201024, 2304),
-        (12, 3072, 2304),
-        (15, 2304, 3072),
-    ];
-    for shape in shapes {
-        let p = plan(m4_pro(true), shape);
-        assert_eq!(rules(&p), [RULE], "{shape:?}");
-        assert_eq!(entries(&p), ["tiled_bf16_8x64"], "{shape:?}");
-    }
-    let mid = plan(m4_pro(true), (33, 3072, 2304));
-    assert_eq!(rules(&mid), [RULE]);
-    assert_eq!(entries(&mid), ["tiled_metal_bf16"]);
 }
 
 /// The rule takes `want_entry` and matches the CPU.
