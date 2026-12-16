@@ -257,6 +257,17 @@ fn mm_metal_matches() {
         let got = run_floats(plan, &settings, &ws, &xs);
         assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 6e-2);
     }
+    // A NaN with a full payload stays NaN in bf16.
+    let g = vocab(64, 64, 64, 4);
+    let dev = Device::guess(&settings).with_compute(tessera_lower::Compute::Bf16);
+    let plan = lower(&g, 0, &[(Rows, 64)], &dev.pinned(p_by)).unwrap();
+    if plan.steps[0].kernel.source().entry() == "mm64_bf16_h16_ybf" {
+        let mut r = vec![0.5f32; 64 * 64];
+        r[0] = f32::from_bits(0x7FFF_FFFF);
+        let xs = [fill(vec![64, 64], &mut draws), Tensor::f32(vec![64, 64], r)];
+        let got = run_floats(plan, &settings, &[fill(vec![64, 64], &mut draws)], &xs);
+        assert!(got.floats().unwrap()[0].is_nan());
+    }
 }
 
 #[test]

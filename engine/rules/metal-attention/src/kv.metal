@@ -164,6 +164,7 @@ static inline float4 kv_load4_plain(device const uchar *base, ulong elem_off, ui
 
 static inline ushort kv_f32_to_bf16(float x) {
     uint u = as_type<uint>(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16u) | 0x0040u);
     uint rnd = 0x7FFFu + ((u >> 16u) & 1u);
     return ushort((u + rnd) >> 16u);
 }

@@ -135,6 +135,7 @@ static inline float mm_epi_act(float v, uint epi) {
 // Round-to-nearest-even float to bf16 bits.
 static inline ushort mm_to_bf16(float v) {
     uint b = as_type<uint>(v);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return ushort((b >> 16u) | 0x0040u);
     return ushort((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
 }
 
