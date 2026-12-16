@@ -325,11 +325,13 @@ impl Generate {
     ) -> Result<Request, Error> {
         let refuse = |why: String, field| Err(Box::new(Refused(why, field)) as Error);
         let mut guides = Vec::new();
-        let key = if params.penalties.neutral() {
-            params.thinking.key().or(params.sequence.key())
-        } else {
-            Some("presence_penalty")
-        };
+        let (p, n) = (params.penalties, tessera_engine::Penalties::default());
+        let key = (p.presence != n.presence)
+            .then_some("presence_penalty")
+            .or((p.frequency != n.frequency).then_some("frequency_penalty"))
+            .or((p.repetition != n.repetition).then_some("repetition_penalty"))
+            .or(params.thinking.key())
+            .or(params.sequence.key());
         let made_guides = match &self.steer {
             Steer::Guided(made) => made.as_ref(),
             Steer::Unguided(mode) => {
@@ -454,23 +456,20 @@ impl Queued {
         };
         let phrase = generate.tokenizer.encode(&spec.text)?;
         let limit = scopes::think_limit(response, &generate.tokenizer, params)?;
-        let (phase, line) = (
-            ThinkPhase {
-                open,
-                close,
-                inside: params.starts_thinking,
-            },
-            self.line()?,
-        );
-        let phase_state = phase.start();
+        let phase = ThinkPhase {
+            open,
+            close,
+            inside: params.starts_thinking,
+        };
+        let line = self.line()?;
         Ok(Some(Box::new(Watch {
             guard: LoopGuard::new(spec, phrase, ids),
             prompt: prompt.to_vec(),
             visual: visual.clone(),
             params: params.clone(),
             reply: Vec::new(),
+            phase_state: phase.start(),
             phase,
-            phase_state,
             closed: false,
             limit,
             line,
