@@ -56,15 +56,24 @@ tessera_device::device_module!(
 /// Split groups a matmul of 16 rows or fewer targets.
 pub(crate) const TARGET_GROUPS: usize = 288;
 
-pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
+/// A user split count must divide `ibs` and fit `cap`.
+fn user_splits(want: usize, ibs: usize, cap: usize) -> Result<usize, String> {
+    if want <= cap && ibs.is_multiple_of(want) {
+        return Ok(want);
+    }
+    Err(format!(
+        "splits={want} (requires a divisor of {ibs} K blocks, at most {cap})"
+    ))
+}
+
+pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> Result<usize, String> {
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let ibs = k / BLOCK;
     if let Some(want) = tune.splits() {
-        let cap = ibs.clamp(1, 16);
-        return pick_divisor(ibs, want.clamp(1, cap), cap);
+        return user_splits(want, ibs, ibs.clamp(1, 16));
     }
     if m > tune.split_max_rows() || ibs <= 1 {
-        return 1;
+        return Ok(1);
     }
     let ob = n / BLOCK;
     let no_split_ob = tune.no_split_min_ob();
@@ -73,7 +82,7 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         && ob >= no_split_ob
         && (m <= tune.no_split_max_rows() || (m <= mid_rows && ibs <= tune.no_split_mid_max_ibs()))
     {
-        return 1;
+        return Ok(1);
     }
     let small_rows = tune.small_rows();
     let target = if m <= small_rows {
@@ -95,7 +104,7 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     };
     let cap = cap_limit.min((ibs / min_blk).max(1));
     let want = target.div_ceil(ob).clamp(1, cap);
-    pick_divisor(ibs, want, cap)
+    Ok(pick_divisor(ibs, want, cap))
 }
 
 pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize {
@@ -125,21 +134,20 @@ pub(crate) fn cuda_pre_ks(
     n: usize,
     k: usize,
     tile: usize,
-) -> usize {
+) -> Result<usize, String> {
     let target = plan_target(tree, m);
     let pre = PreSkTune::at(&tree.knobs, target);
     let dtr = DtrTune::at(&tree.knobs, target, rule);
     let ibs = k / BLOCK;
     if let Some(want) = pre.splits().or_else(|| dtr.splits()) {
-        let cap = want.min((ibs / 2).max(1));
-        return pick_divisor(ibs, want.min(cap), cap);
+        return user_splits(want, ibs, (ibs / 2).max(1));
     }
     if ibs < pre.min_ibs() {
-        return 1;
+        return Ok(1);
     }
     let base = (n / BLOCK) * m.div_ceil(tile);
     if base >= pre.max_base() {
-        return 1;
+        return Ok(1);
     }
     let max_k = if base <= pre.mid_base() {
         pre.cap_small()
@@ -149,7 +157,11 @@ pub(crate) fn cuda_pre_ks(
         pre.cap()
     };
     let cap = max_k.min((ibs / 2).max(1));
-    pick_divisor(ibs, pre.target().div_ceil(base).clamp(1, cap), cap)
+    Ok(pick_divisor(
+        ibs,
+        pre.target().div_ceil(base).clamp(1, cap),
+        cap,
+    ))
 }
 
 pub fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
@@ -218,7 +230,9 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     };
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m >= tune.prefill_min_rows() {
-        let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
+        let Some(mm) = find_matmul(tree, at, None, 12) else {
+            return Some(Err("trellis site has no matmul within 12 nodes".into()));
+        };
         let mx8 =
             tree.compute_at(mm) == Compute::Bf16 && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0);
         let a8 = tessera_cuda_trellis_a8::dense_mode(tree, mm, d, mx8);
@@ -237,7 +251,10 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     {
         return None;
     }
-    let ks = dtr_ks(m, n, k, tree, rule);
+    let ks = match dtr_ks(m, n, k, tree, rule) {
+        Ok(ks) => ks,
+        Err(e) => return Some(Err(e)),
+    };
     let tile = match tune.tile_rows() {
         Some(8) => 8,
         Some(16) => 16,

@@ -41,8 +41,7 @@ impl DecodeKnobs {
         let mut out = Vec::new();
         if let Some(bm) = bm {
             if let Some(mb) = self.pf_min_blocks {
-                let (def, cap) = pf_blk(p.generic, bm, spec_k2);
-                out.push((def, mb.min(cap) as usize));
+                out.push((pf_blk(p.generic, bm, spec_k2).0, mb as usize));
             }
             return out;
         }
@@ -67,8 +66,6 @@ impl DecodeKnobs {
     /// The knobs of a split-K producer.
     fn for_split(self) -> Self {
         Self {
-            min_blocks: self.min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
-            gen_min_blocks: self.gen_min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
             pf_min_blocks: None,
             ..self
         }
@@ -486,30 +483,54 @@ pub(crate) fn propose_split(
     dk: DecodeKnobs,
     reads: &[T],
     base: Draft,
-) -> Option<Vec<Draft>> {
+) -> Result<Option<Vec<Draft>>, String> {
     if is_k2_form(bits, book) {
-        return None;
+        return Ok(None);
     }
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let ex = global_experts(tree, reads[1], site.count);
     if !allow_split_k(site.rows, ex, is_batched(tree), tune.split_k().is_some()) {
-        return None;
+        return Ok(None);
     }
     let max_blks = tune.split_k_max_blocks();
     let base_blks = (site.n / BLOCK) * site.rows;
     if max_blks > 0 && base_blks > max_blks {
-        return None;
+        return Ok(None);
     }
     let ibs = site.k / BLOCK;
+    let probe = PickedTrellisSplit {
+        site,
+        bits,
+        book,
+        ks: 1,
+        dk,
+    };
+    let (name, blocks) = if split_entry_name(&probe).generic {
+        ("gen_min_blocks", dk.gen_min_blocks)
+    } else {
+        ("min_blocks", dk.min_blocks)
+    };
+    let big = blocks.filter(|&mb| mb > MAX_SPLIT_MIN_BLOCKS);
     if let Some(want_ks) = tune.split_k() {
-        let ks = want_ks.min(ibs);
-        if ks <= 1 {
-            return None;
+        if want_ks > ibs {
+            return Err(format!(
+                "split_k={want_ks} (requires at most {ibs} K blocks)"
+            ));
         }
-        return Some(make_split(&tune, site, bits, book, dk, reads, ks).to_vec());
+        if want_ks <= 1 {
+            return Ok(None);
+        }
+        if let Some(mb) = big {
+            let most = MAX_SPLIT_MIN_BLOCKS;
+            return Err(format!("{name}={mb} (split-K requires at most {most})"));
+        }
+        return Ok(Some(
+            make_split(&tune, site, bits, book, dk, reads, want_ks).to_vec(),
+        ));
     }
-    if ibs < 2 {
-        return None;
+    // Split-K kernels cannot take a larger user block count.
+    if ibs < 2 || big.is_some() {
+        return Ok(None);
     }
     let mut choices = Vec::new();
     for ks in [2usize, 4, 8] {
@@ -518,7 +539,7 @@ pub(crate) fn propose_split(
         }
     }
     if choices.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut drafts = Vec::with_capacity(1 + 2 * choices.len());
     drafts.push(base.choice(0));
@@ -528,5 +549,5 @@ pub(crate) fn propose_split(
         drafts.push(s.choice(way));
         drafts.push(r.choice(way));
     }
-    Some(drafts)
+    Ok(Some(drafts))
 }

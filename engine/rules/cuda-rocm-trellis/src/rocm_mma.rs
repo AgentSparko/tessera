@@ -23,6 +23,11 @@ tessera_kernel_registry::knob_table! {
     target_small = 80, knob 1..=1024;
     target_large = 96, knob 1..=1024;
     narrow_rows = 4, knob 1..=16;
+    split_cap = 8, knob 1..=64;
+    pre_t256_min_groups = 40, knob 1..=1024;
+    pre_t256_tail_min = 192, knob 1..=256;
+    pre_full_grid = 64, knob 1..=1024;
+    pre_sk_mid_base = 32, knob 1..=1024;
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
@@ -59,12 +64,16 @@ fn trellis_slice(m: usize, k2: u32, book: u32, turned: bool, split: bool) -> Def
     ]
 }
 
-fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]) -> usize {
+fn dtr_ks_for(tune: Tune<'_>, m: usize, n: usize, k: usize) -> usize {
+    let (narrow_m, targets) = (
+        tune.narrow_rows(),
+        [tune.target_small(), tune.target_large()],
+    );
     let ibs = k / BLOCK;
     if m > 16 || ibs <= 1 {
         return 1;
     }
-    let cap = ibs.min(8);
+    let cap = ibs.min(tune.split_cap());
     let raw = targets[usize::from(m > narrow_m)]
         .div_ceil(n / BLOCK)
         .clamp(1, cap);
@@ -85,8 +94,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return None;
     }
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
-    let targets = [tune.target_small(), tune.target_large()];
-    let ks = dtr_ks_for(m, n, k, tune.narrow_rows(), targets);
+    let ks = dtr_ks_for(tune, m, n, k);
     let tail = [
         (m < 33 && epi.mode != 0).then_some(("DTR_EPI", (epi.mode & 15) as usize)),
         tune.waves_per_eu().map(|v| ("ROCM_DTR_WAVES", v)),

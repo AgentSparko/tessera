@@ -1,5 +1,6 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
+use super::rocm_mma::Tune as RocmTune;
 use super::{
     DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
     dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
@@ -434,7 +435,7 @@ fn shared_prep_plan(
     }
     let all_trellis = all_mul && found == direct;
     // Fuse norm only when all readers are rotated trellis.
-    let norm_fits_sm = m >= 384 && m * k >= 1_500_000;
+    let norm_fits_sm = m >= tune.prep_norm_min_rows() && m * k >= tune.prep_norm_min_elems();
     let can_absorb = absorb_norm && all_trellis && norm_fits_sm && direct <= 2;
     let norm = if can_absorb {
         match_norm_input(tree, h, m, k, true)
@@ -464,31 +465,29 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     tessera_cuda_trellis_a8::prep_or(d, cfg.a8, cfg.prep_blk, reads, plain)
 }
 
-/// ROCm prefill blocks that fill the grid without split-K.
-const ROCM_FULL_GRID: usize = 64;
-
 /// Rows per ROCm prefill block: 128 only without padding.
-fn rocm_pre_tile(m: usize, n: usize) -> usize {
-    let tail_ok = m >= 512 || m.is_multiple_of(256) || (m % 256) >= 192;
+pub(crate) fn rocm_pre_tile(tune: RocmTune<'_>, m: usize, n: usize) -> usize {
+    let tail_ok = m >= 512 || m.is_multiple_of(256) || (m % 256) >= tune.pre_t256_tail_min();
     let nblk = n / BLOCK;
-    if m >= 256 && tail_ok && m.div_ceil(256) * nblk >= 40 {
+    if m >= 256 && tail_ok && m.div_ceil(256) * nblk >= tune.pre_t256_min_groups() {
         256
-    } else if m > 64 && m.is_multiple_of(128) && (m / 128) * nblk >= ROCM_FULL_GRID {
+    } else if m > 64 && m.is_multiple_of(128) && (m / 128) * nblk >= tune.pre_full_grid() {
         128
     } else {
         64
     }
 }
 
-fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn rocm_pre_ks(tune: RocmTune<'_>, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
-    let tile = rocm_pre_tile(m, n);
+    let tile = rocm_pre_tile(tune, m, n);
+    let (full, mid) = (tune.pre_full_grid(), tune.pre_sk_mid_base());
     let base = (n / BLOCK) * m.div_ceil(tile);
-    if tile == 256 || ibs < 4 || base >= ROCM_FULL_GRID || (ibs < 8 && base > 32) {
+    if tile == 256 || ibs < 4 || base >= full || (ibs < 8 && base > mid) {
         return 1;
     }
     let cap = if base <= 8 { 8 } else { 4 }.min(ibs / 2);
-    let want = ROCM_FULL_GRID.div_ceil(base).clamp(1, cap);
+    let want = full.div_ceil(base).clamp(1, cap);
     pick_divisor(ibs, want, cap)
 }
 
@@ -540,27 +539,28 @@ fn append_trellis_drafts(
         "trellis_mma"
     };
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
+    let rocm_tune = RocmTune::at(&tree.knobs, plan_target(tree, m));
     let mut tile = if cfg.rocm.is_some() {
-        rocm_pre_tile(m, n)
+        rocm_pre_tile(rocm_tune, m, n)
     } else {
         resolve_tile(tree, rule, m, n)?
     };
     // Downshift tile on small-K narrow-N CUDA sites.
-    if !cfg.rocm.is_some() && k / BLOCK < 8 {
+    if !cfg.rocm.is_some() && k / BLOCK < tune.prefill_down_max_ibs() {
         let nblk = n / BLOCK;
         if tune.prefill_tile().is_none() {
-            if tile == 128 && m.div_ceil(128) * nblk <= 64 {
+            if tile == 128 && m.div_ceil(128) * nblk <= tune.prefill_t128_down_groups() {
                 tile = 64;
             }
-            if tile == 64 && m.div_ceil(64) * nblk < 32 {
+            if tile == 64 && m.div_ceil(64) * nblk < tune.prefill_t64_down_groups() {
                 tile = 32;
             }
         }
     }
     let ks = if !cfg.rocm.is_some() {
-        cuda_pre_ks(tree, rule, m, n, k, tile)
+        cuda_pre_ks(tree, rule, m, n, k, tile)?
     } else if turned && matches!((d.book, d.bits), (1 | 2, 2..=4) | (0, 4) | (3, _)) {
-        rocm_pre_ks(m, n, k)
+        rocm_pre_ks(rocm_tune, m, n, k)
     } else {
         1
     };

@@ -62,11 +62,11 @@ fn picked_knobs_lower() {
     let g_gen = picked_trellis([128, 8, 2304, 1152], false, true, 0);
     let check = |gr, f, rows, specs| ptr_steps(&plat, gr, f, rows, Compute::Exact, specs);
     let (k3, mx) = ("trellis_k3_pmcgx", "trellis_mix_pmcgx");
-    // Default, split+clamp, generic split+clamp, and max_blocks cap.
+    // Default, split, generic split, and max_blocks cap.
     let ptr0 = check(&g, k3, 1, "");
     assert_eq!((ptr0.len(), entry_of(&ptr0[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(!preamble(&ptr0[0]).contains("PTR_EVICT"));
-    let sk_spec = "split_k=2,split_k_max_blocks=72,evict=0,min_blocks=8,reduce_min_blocks=4";
+    let sk_spec = "split_k=2,split_k_max_blocks=72,evict=0,min_blocks=4,reduce_min_blocks=4";
     let sk = check(&g, k3, 1, sk_spec);
     assert_eq!(
         (sk.len(), entry_of(&sk[0]), entry_of(&sk[1])),
@@ -77,13 +77,13 @@ fn picked_knobs_lower() {
             && preamble(&sk[0]).contains("#define PTR_K3_MIN_BLOCKS 4")
     );
     assert!(preamble(&sk[1]).contains("#define PTR_RED_MIN_BLOCKS 4"));
-    let gen_sk = check(&g_gen, k3, 1, "split_k=2,gen_min_blocks=13");
+    let gen_sk = check(&g_gen, k3, 1, "split_k=2,gen_min_blocks=4");
     assert_eq!((gen_sk.len(), entry_of(&gen_sk[0])), (2, "ptr_gen_sk"));
     assert!(preamble(&gen_sk[0]).contains("#define PTR_GEN_MIN_BLOCKS 4"));
     let cap = check(&g, k3, 1, "split_k=2,split_k_max_blocks=64,evict=0");
     assert_eq!((cap.len(), entry_of(&cap[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(preamble(&cap[0]).contains("#define PTR_EVICT 0"));
-    // Grouped path applies 7-arch 0-spill pf_min_blocks caps.
+    // Grouped path takes pf_min_blocks up to the 0-spill cap.
     assert!(
         Knobs::default()
             .parse("picked_trellis:pf_min_blocks=5")
@@ -97,7 +97,9 @@ fn picked_knobs_lower() {
         (&g_gen, "trellis_k4", 8, "ptr_pf1_gen", "DTR_GEN_BLK 2"),
         (&g_gen, k3, 8, "ptr_pf1_gen", "DTR_GEN_BLK 2"),
     ] {
-        let steps = check(gr, f, rows, "pf_min_blocks=4,split_k=2");
+        let cap = def.split(' ').next_back().unwrap();
+        let spec = format!("pf_min_blocks={cap},split_k=2");
+        let steps = ptr_steps(&plat, gr, f, rows, Compute::Exact, &spec);
         let pf = steps
             .iter()
             .find(|s| s.kernel.name() != "picked_trellis_group")
@@ -183,8 +185,8 @@ fn picked_splitk_parity() {
     let (e2p, emx, eg) = ("ptr_k2_pmul1x_sk", "ptr_pmcgx_sk_t", "ptr_gen_sk");
     let (k4m, e4m) = ("trellis_k4", "ptr_k4_mcg_sk");
     let (t, f) = (true, false);
-    let sk5 = "split_k=5,evict=0,min_blocks=8,reduce_min_blocks=4";
-    let (sk3, sk2) = ("split_k=3,evict=0", "split_k=2,gen_min_blocks=8");
+    let sk5 = "split_k=5,evict=0,min_blocks=4,reduce_min_blocks=4";
+    let (sk3, sk2) = ("split_k=3,evict=0", "split_k=2,gen_min_blocks=4");
     let cases: [Spec; 9] = [
         (k3, None, [t, t, f], [0, 1, 1], e3, "split_k=2"),
         (k3, None, [t, f, f], [1, 2, 2], e3, "split_k=3"),
@@ -418,9 +420,15 @@ fn picked_k2_pf_spec() {
         (k15, 192, "ptr_pf4_k2_gen", "DTR_T4_BLK 2", 16_512),
         (mx, 8, "ptr_pf1_k2_gen", "DTR_GEN_BLK 2", 16_512),
     ] {
-        let dev = dev_with(cuda_platform(), form, false, "pf_min_blocks=4")
-            .with_compute(Compute::Bf16)
-            .without("picked_trellis_prefill");
+        let cap = blk.split(' ').next_back().unwrap();
+        let dev = dev_with(
+            cuda_platform(),
+            form,
+            false,
+            &format!("pf_min_blocks={cap}"),
+        )
+        .with_compute(Compute::Bf16)
+        .without("picked_trellis_prefill");
         let plan = low(&g, rows, &dev);
         let pf = plan
             .steps

@@ -36,7 +36,7 @@ fn make_tr_weight(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, T
 }
 
 /// Builds a norm + multi-projection graph for trellis prep-fusion tests.
-fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
+pub fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
     let rows = [Dim::bounded(Rows, 2048)];
     let mut g = linear(&rows, k, h);
     let x = g.nodes[g.entries[0].outputs[0].node.0 as usize].args[0];

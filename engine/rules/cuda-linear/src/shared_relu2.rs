@@ -270,12 +270,12 @@ fn pre_blk(tune: DtrTune<'_>, tile: usize) -> Option<u32> {
     .map(|v| v as u32)
 }
 
-fn sr2_ks(m: usize, n: usize, k: usize, tree: &Tree, wave_ctas: usize) -> usize {
+fn sr2_ks(m: usize, n: usize, k: usize, tree: &Tree, wave_ctas: usize) -> Result<usize, String> {
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), RULE);
     let ibs = k / BLOCK;
     let gb10 = tree.chip.starts_with("sm_121") && tune.splits().is_none();
     if gb10 && m <= tune.tile8_max_rows() && ibs > 1 {
-        return (wave_ctas / (n / BLOCK)).clamp(1, tune.split_cap_mid().min(ibs));
+        return Ok((wave_ctas / (n / BLOCK)).clamp(1, tune.split_cap_mid().min(ibs)));
     }
     dtr_ks(m, n, k, tree, RULE)
 }
@@ -293,7 +293,7 @@ fn plan_decode(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Ve
     let evict = SharedRelu2Tune::at(&tree.knobs, tgt)
         .evict()
         .map(|v| v as u32);
-    let cfg = (sr2_ks(up.m, up.n, up.k, tree, 240), tile, blk);
+    let cfg = (sr2_ks(up.m, up.n, up.k, tree, 240)?, tile, blk);
     let uf = rf | if up.x_bf16 { F_X } else { 0 };
     let Some(dn) = dn else {
         let r = [up.x, up.w, su_u, sv_u].map(Read::Node);
@@ -311,7 +311,7 @@ fn plan_decode(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Ve
     let ur = [up.x, up.w, su_u, sv_u, su_d].map(Read::Node);
     let up_len = up.m * (up.n / 2) + up.m * (up.n / BLOCK);
     let up_d = sr2_draft(up, DEC_UP_ROT, cfg, uf, evict, ur, up_len);
-    let dcfg = (sr2_ks(dn.m, dn.n, dn.k, tree, 288), tile, blk);
+    let dcfg = (sr2_ks(dn.m, dn.n, dn.k, tree, 288)?, tile, blk);
     let dr = [Read::Draft(0), Read::Node(dn.w), Read::Node(sv_d)];
     let df = if dn.y_bf16 { F_Y } else { 0 };
     let dn_d = sr2_draft(dn, DEC_DN_PREROT, dcfg, df, evict, dr, dn.m * dn.n);

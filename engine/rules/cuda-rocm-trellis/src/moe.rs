@@ -3,7 +3,7 @@
 use super::chain::{MixSite, match_mix, walk_chain};
 use super::mma::is_k2_spec;
 use super::moe_split::{
-    DecodeKnobs, PtrPick, apply_decode_trip, book_k_entry, pre_entry_row, propose_split,
+    DecodeKnobs, PtrPick, apply_decode_trip, book_k_entry, pf_blk, pre_entry_row, propose_split,
     single_book_only, wide_k2_def,
 };
 pub use super::tune::prefill_min_rows;
@@ -679,7 +679,11 @@ fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize, mx8_tile: bool) -> 
 }
 
 /// Fuses picked MoE prefill: PickGroup + ptr_prep2 + up + gate(ROT_OUT) + down(+Mix).
-fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Option<Vec<Draft>> {
+fn try_fuse_moe_prefill(
+    tree: &Tree,
+    down_at: T,
+    mix: Option<&MixSite>,
+) -> Option<Result<Vec<Draft>, String>> {
     let mut c = walk_chain(tree, down_at)?;
     let fallback_rows = mix.map_or(c.down.rows, |mx| mx.rows);
     let (ex, tune) = (
@@ -698,7 +702,10 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         return None;
     }
     let mx8 = c.compute == Compute::Bf16 && !k2;
-    let bm = prefill_bm_with(tune, c.down.rows, ex, mx8);
+    let bm = match prefill_bm_with(tune, c.down.rows, ex, mx8) {
+        Ok(bm) => bm,
+        Err(e) => return Some(Err(e)),
+    };
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
 
@@ -807,11 +814,11 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
             out_len,
         ));
     }
-    Some(drafts)
+    Some(Ok(drafts))
 }
 
 /// Matches MXFP8 large-tile picked trellis prefill and fused MoE + Mix.
-fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn eval_picked_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(mx) = match_mix(tree, at)
         && let Some(fused) = try_fuse_moe_prefill(tree, mx.down_at, Some(&mx))
     {
@@ -831,7 +838,10 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let mx8 = !is_k2_form(bits, book);
-    let bm = prefill_bm(tree, site.rows, ex, mx8);
+    let bm = match prefill_bm(tree, site.rows, ex, mx8) {
+        Ok(bm) => bm,
+        Err(e) => return Some(Err(e)),
+    };
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let prep = PickedPrep::from_site(&site, [site.su_first, 0], bm, false, mx8, prep_blk);
@@ -849,7 +859,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
     let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
-    Some(vec![
+    Some(Ok(vec![
         group_draft(tree, &site, reads[2], bm),
         Draft::new(
             prep,
@@ -857,11 +867,11 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             pre_len(site.rows, site.count, site.k, bm, mx8_tile),
         ),
         Draft::new(pre, pre_reads, site.rows * site.n),
-    ])
+    ]))
 }
 
 /// Matches picked trellis MoE matmuls (decode and non-MXFP8 fallback).
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn eval_picked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
     if (is_k2_form(bits, book) || is_q7x(book))
@@ -886,12 +896,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bm: Some(bm),
             dk,
         };
+        let (_, cap) = pf_blk(entry_name(&kernel).generic, bm, is_k2_spec(bits, book));
+        if let Some(mb) = dk.pf_min_blocks.filter(|&mb| mb > cap) {
+            return Some(Err(format!(
+                "pf_min_blocks={mb} (requires at most {cap} at this tile)"
+            )));
+        }
         let mut pf_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         pf_reads[2] = Read::Draft(0);
-        return Some(vec![
+        return Some(Ok(vec![
             group_draft(tree, &site, reads[2], bm),
             Draft::new(kernel, pf_reads, site.rows * site.n),
-        ]);
+        ]));
     }
     let unsplit = PickedTrellis {
         site,
@@ -901,14 +917,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dk,
     };
     let base = Draft::new(unsplit, reads.clone(), site.rows * site.n);
-    if let Some(split_drafts) = propose_split(tree, site, bits, book, dk, &reads, base) {
-        return Some(split_drafts);
+    match propose_split(tree, site, bits, book, dk, &reads, base) {
+        Ok(Some(split_drafts)) => Some(Ok(split_drafts)),
+        Ok(None) => Some(Ok(vec![Draft::new(unsplit, reads, site.rows * site.n)])),
+        Err(e) => Some(Err(e)),
     }
-    Some(vec![Draft::new(unsplit, reads, site.rows * site.n)])
 }
 
-cuda_rule!("picked_trellis_prefill", propose_prefill);
-cuda_rule!("picked_trellis", propose);
+cuda_rule!("picked_trellis_prefill", check = eval_picked_prefill);
+cuda_rule!("picked_trellis", check = eval_picked);
 
 pub fn down_two_phase(
     out_rows: usize,
