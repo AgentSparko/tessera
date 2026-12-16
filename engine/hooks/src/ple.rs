@@ -16,7 +16,8 @@ mod pool;
 mod pool_test;
 pub use format::{PleRowFormat, PleShard, TrellisScales};
 use pool::{
-    BgWorker, MultiSpan, ReadPool, Span, StoreState, check_extent, open_shard_files, read_multi,
+    BatchSlot, BgWorker, MultiSpan, ReadPool, Span, StoreState, check_extent, open_shard_files,
+    read_multi,
 };
 pub use pool::{engram_tables, ple_table_in};
 use tessera_mem::trellis::{self, Codebook};
@@ -626,6 +627,7 @@ impl TableReader {
 
 struct PleInner {
     tables: Vec<TableReader>,
+    uring: BatchSlot,
     pool: Option<ReadPool>,
     pad_token: i32,
     stop_at_eos: bool,
@@ -656,7 +658,7 @@ impl PleInner {
             }
         }
         if !self.multi.is_empty() {
-            read_multi(&mut self.pool, &self.multi, &mut self.cold)?;
+            read_multi(&mut self.uring, &mut self.pool, &self.multi, &mut self.cold)?;
             for table in &mut self.tables {
                 table.finish(out.as_deref_mut());
             }
@@ -861,6 +863,7 @@ impl PleStore {
             cache_len,
             state: StoreState::Idle(Box::new(PleInner {
                 tables,
+                uring: BatchSlot::new(),
                 pool: None,
                 pad_token: cfg.pad_token,
                 stop_at_eos: cfg.stop_at_eos,

@@ -1,4 +1,4 @@
-use super::pool::{MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
+use super::pool::{BatchSlot, MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -126,14 +126,42 @@ fn ple_read_multi_threshold() {
     let raw: Vec<u8> = (0..300 * 16).map(|i| (i * 37 % 251) as u8).collect();
     std::fs::write(&path, &raw).unwrap();
     let file = File::open(&path).unwrap();
+    let mut uring = BatchSlot::new();
+    let mut fallback = BatchSlot::unavailable();
     let mut pool = None;
     let mut cold = Vec::new();
-    for count in [1usize, 16, 256, 300] {
+    for count in [1usize, 16, 256, 257, 300] {
         let mut buf = vec![0u8; count * 16];
         let spans = multi_spans(&file, &mut buf, count, 16);
-        read_multi(&mut pool, &spans, &mut cold).unwrap();
+        read_multi(&mut uring, &mut pool, &spans, &mut cold).unwrap();
         assert_eq!(buf, raw[..count * 16]);
+        let mut fb = vec![0u8; count * 16];
+        let fb_spans = multi_spans(&file, &mut fb, count, 16);
+        read_multi(&mut fallback, &mut pool, &fb_spans, &mut cold).unwrap();
+        assert_eq!(fb, buf);
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux io_uring support"]
+fn ple_uring_required() {
+    let mut uring = BatchSlot::new();
+    assert!(uring.get_mut().is_some(), "Linux io_uring must initialize");
+    let dir = Scratch::new("ple-uring-req");
+    let path = dir.join("multi.bin");
+    let raw: Vec<u8> = (0..260 * 16).map(|i| (i * 29 % 251) as u8).collect();
+    std::fs::write(&path, &raw).unwrap();
+    let file = File::open(&path).unwrap();
+    let (mut pool, mut cold) = (None, Vec::new());
+    let mut buf = vec![0u8; 257 * 16];
+    let spans = multi_spans(&file, &mut buf, 257, 16);
+    read_multi(&mut uring, &mut pool, &spans, &mut cold).unwrap();
+    assert_eq!(buf, raw[..257 * 16]);
 }
 
 #[test]

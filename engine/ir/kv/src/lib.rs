@@ -11,6 +11,7 @@ mod spec;
 mod store;
 mod tier;
 mod tiering;
+pub mod uring;
 
 pub use evict::{Evict, Oldest};
 pub use flight::{Move, pair_runs};

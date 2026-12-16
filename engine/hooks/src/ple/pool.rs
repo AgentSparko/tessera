@@ -5,6 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use tessera_kv::file_at::FileExt;
+pub(crate) use tessera_kv::uring::{BatchSlot, ReadSpan as MultiSpan};
 
 /// Persistent reader workers (plus caller) saturating NVMe queue depth.
 const READ_WORKERS: usize = 31;
@@ -95,19 +96,6 @@ pub(crate) struct Span {
     pub(crate) start: usize,
     pub(crate) end: usize,
 }
-
-#[derive(Clone, Copy)]
-pub(crate) struct MultiSpan {
-    pub(crate) file: *const File,
-    pub(crate) at: u64,
-    pub(crate) bytes: usize,
-    pub(crate) dst: *mut u8,
-}
-
-// SAFETY: Shared across workers while buffers stay disjoint.
-unsafe impl Send for MultiSpan {}
-// SAFETY: Each span writes a disjoint slice of its buffer.
-unsafe impl Sync for MultiSpan {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReadTask {
@@ -334,6 +322,7 @@ fn read_single(m: &MultiSpan) -> io::Result<()> {
 }
 
 pub(super) fn read_multi(
+    uring: &mut BatchSlot,
     pool: &mut Option<ReadPool>,
     spans: &[MultiSpan],
     cold: &mut Vec<MultiSpan>,
@@ -343,6 +332,10 @@ pub(super) fn read_multi(
             read_single(m)?;
         }
         return Ok(());
+    }
+    if let Some(ring) = uring.get_mut() {
+        // SAFETY: Spans stay live and disjoint until `read_spans` returns.
+        return unsafe { ring.read_spans(spans) };
     }
     #[cfg(all(
         target_os = "linux",
