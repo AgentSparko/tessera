@@ -316,6 +316,9 @@ fn rocm_conv_selection() {
             assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
             assert_eq!(fixed_rocm(plan.steps[0].kernel.source()).0, want, "{post}");
         }
+        let bf = dev.clone().pinned(Pins::all(BF16_FORM));
+        let bp = lower(&conv_graph(8, 2048, 1, "silu"), 0, &[(Rows, 128)], &bf).unwrap();
+        assert!(bp.steps.len() == 1 && bp.steps[0].kernel.name() == "rocm_conv_rows");
     }
 }
 
@@ -327,16 +330,21 @@ fn rocm_conv_parity() {
     let dev = Device::guess(&settings).without("conv_silu_rocm");
     let mut rng = Noise(0xC047_1D35);
     let (seqs, width) = (2usize, 64usize);
-    for (dil, rows, post, b_form) in cases![
-        (1u32, 8usize, "silu", None); (3, 64, "plain", None); (1, 8, "sconv_res", None);
-        (1, 64, "bias_silu", Some(F32_FORM)); (1, 64, "bias_silu", Some(BF16_FORM));
-        (1, 8, "bias_silu", Some(BF16_FORM))
+    for (dil, rows, post, b_form, bf16) in cases![
+        (1u32, 8usize, "silu", None, false); (3, 64, "plain", None, false);
+        (1, 8, "sconv_res", None, false); (1, 128, "silu", None, false);
+        (1, 64, "bias_silu", Some(F32_FORM), false); (1, 64, "bias_silu", Some(BF16_FORM), false);
+        (1, 8, "bias_silu", Some(BF16_FORM), true); (1, 128, "silu", None, true)
     ] {
         let g = conv_graph(seqs as u64, width as u64, dil, post);
-        let d = b_form.map_or_else(
-            || dev.clone(),
-            |f| dev.clone().pinned(Pins::default().pin("b", f)),
-        );
+        let base = if bf16 {
+            Pins::all(BF16_FORM)
+        } else {
+            Pins::default()
+        };
+        let d = dev
+            .clone()
+            .pinned(b_form.map_or(base.clone(), |f| base.pin("b", f)));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
         let (mut store, mut runner) = (Store::default(), open(plan, &settings).unwrap());
@@ -348,6 +356,7 @@ fn rocm_conv_parity() {
             w_refs.push(r);
         }
         let w = draw_f32(vec![width, 4], 0.4, 0.0, &mut rng);
+        let tol = if bf16 { [0.999, 2e-2] } else { [0.99999, 2e-4] };
         for step in 0..3u32 {
             let per = (rows / seqs).max(1) as u32;
             let slots = (0..rows).map(|r| (r % seqs) as u32).collect();
@@ -370,8 +379,8 @@ fn rocm_conv_parity() {
                 inputs.push(draw_f32(vec![rows, width], 0.4, 0.0, &mut rng));
             }
             let want = run_kept(&g, &w_refs, &mut store, 0, &inputs).unwrap();
-            let tag = format!("d={dil} rows={rows} {post} step={step}");
-            run_close(&mut *runner, &inputs, &want[0], [0.99999, 2e-4], &tag);
+            let tag = format!("d={dil} rows={rows} {post} bf16={bf16} step={step}");
+            run_close(&mut *runner, &inputs, &want[0], tol, &tag);
         }
     }
 }
@@ -480,7 +489,9 @@ fn rocm_delta_knobs() {
 fn rocm_conv_knobs() {
     let mut bad = Knobs::default();
     for spec in [
-        "rocm_conv_rows:decode_max_rows=65",
+        "rocm_conv_rows:decode_max_rows=4097",
+        "rocm_conv_rows:block_rows=15",
+        "rocm_conv_rows:block_rows=257",
         "rocm_conv_rows:warps=0",
         "rocm_conv_rows:warps=9",
     ] {
@@ -524,13 +535,19 @@ fn rocm_conv_knobs() {
         rdna3_platform(),
         &["rocm_conv_rows:decode_max_rows=32,rows=24..24,chip=gfx1151"],
     );
-    let p_d32 = check(&g, r24, &dev_d32, 1, [4, 8, 64]);
-    assert_ne!(key(&p_d32), key(&base_24));
-
-    // decode_max_rows=0 routes rows=8 to prefill scan.
+    assert_ne!(key(&check(&g, r24, &dev_d32, 1, [4, 8, 64])), key(&base_24));
+    // decode_max_rows=0 uses inline commit and wide prefill uses block_rows=64.
     let dev_d0 =
         dev_knobs(rdna3_platform(), &["rocm_conv_rows:decode_max_rows=0"]).favoring("rocm_conv1d");
-    assert_ne!(key(&check(&g, r8, &dev_d0, 2, [1, 1, 256])), base_dec_key);
+    assert_ne!(key(&check(&g, r8, &dev_d0, 1, [1, 1, 256])), base_dec_key);
+    let p_512 = check(&g, &[(Rows, 512)], &base_dev, 2, [1, 8, 256]);
+    let dev_br = dev_knobs(rdna3_platform(), &["rocm_conv_rows:block_rows=128"]);
+    let p_br = check(&g, &[(Rows, 512)], &dev_br, 2, [1, 4, 256]);
+    let src = |p: &tessera_lower::Plan| fixed_rocm(p.steps[0].kernel.source()).1;
+    assert!(
+        !src(&p_512).starts_with("#define RCV_BR")
+            && src(&p_br).starts_with("#define RCV_BR 128\n")
+    );
 
     // Plan Rows=9 overrides static 4 rows.
     let dev_c4 = dev_knobs(

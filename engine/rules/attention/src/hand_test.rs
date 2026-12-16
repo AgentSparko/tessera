@@ -27,13 +27,16 @@ fn make_conv(rows: usize, keeping: Keeping) -> HandConv {
         width: 128,
         taps: 4,
         dilation: 3,
-        w_bf16: false,
+        io_flags: 0,
         keeping,
         entry: "conv",
         post_mode: 0,
         post_scale: 1.0,
         decode_max_rows: 16,
+        block_rows: 16,
+        inline_commit: false,
         threads_override: None,
+        source_with: None,
         kernels: &TEST_KERNELS,
     }
 }
