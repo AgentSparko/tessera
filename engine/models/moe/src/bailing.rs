@@ -139,9 +139,7 @@ impl Config {
         };
         let every: u64 = k.read(&at, "layer_group_size");
         let kda_gate_ranks: Option<[u64; 2]> = k.read_or(&at, "kda_gate_ranks", None);
-        if matches!(kda_gate_ranks, Some([0, _] | [_, 0])) {
-            k.misfit("kda_gate_ranks", "ranks must be non-zero");
-        }
+        kda::check_gate_ranks(k, kda_gate_ranks, base.stack.hidden, heads, head_dim);
         let routed: Vec<f32> = k.read(&at, "expert_swiglu_limit_list");
         let shared: Vec<f32> = k.read(&at, "share_expert_swiglu_limit_list");
         for (name, list) in [

@@ -1,5 +1,6 @@
 //! Kimi Delta Attention parts that several models share.
 
+use tessera_models_core::keys::Keys;
 use tessera_models_core::shared::{Dense, NormGate, cat, norm_gate};
 use tessera_trace::{Act, DimExpr, DimName, Kept, Linear, Model, Taps, Tensor, Vector};
 
@@ -12,6 +13,30 @@ pub(crate) type Step<'a> = Option<([&'a Kept; 3], &'a Kept, [&'a Tensor; 2])>;
 
 /// Head count and head width names.
 pub(crate) type HeadDims = [DimName; 2];
+
+/// Checks KDA gate ranks are in `1..=min(hidden, heads * head_dim)`.
+pub(crate) fn check_gate_ranks(
+    k: &mut Keys,
+    ranks: Option<[u64; 2]>,
+    hidden: u64,
+    heads: u64,
+    head_dim: u64,
+) {
+    let Some([r_f, r_g]) = ranks else {
+        return;
+    };
+    let max_rank = heads
+        .checked_mul(head_dim)
+        .map_or(0, |width| hidden.min(width));
+    for (gate, rank) in [("f", r_f), ("g", r_g)] {
+        if rank == 0 || rank > max_rank {
+            k.misfit(
+                &format!("kda_gate_ranks.{gate}"),
+                format!("rank {rank} must be in 1..={max_rank}"),
+            );
+        }
+    }
+}
 
 /// Queries, keys and values: short conv, SiLU, then L2 norm.
 pub(crate) fn qkv<D: Dense>(

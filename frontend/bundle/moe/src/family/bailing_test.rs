@@ -50,11 +50,13 @@ fn parses_gate_ranks() {
     let with = |x: &str| SAMPLE.replace(base, &format!("{x}{base}"));
     let c = parse_config(&with("\"kda_gate_ranks\":[256,512],"), [4, 64]).unwrap();
     assert_eq!(c.kda_gate_ranks, Some([256, 512]));
-    assert!(c.dims().iter().any(|d| d.name.as_str() == "KdaFRank"));
+    let c = parse_config(&with("\"kda_gate_ranks\":[4096,4096],"), [4, 64]).unwrap();
+    assert_eq!(c.kda_gate_ranks, Some([4096, 4096]));
     assert_eq!(parse_config(SAMPLE, [4, 64]).unwrap().kda_gate_ranks, None);
-    for bad in ["[0,512]", "[256,0]"] {
-        let json = with(&format!("\"kda_gate_ranks\":{bad},"));
-        assert!(parse_config(&json, [4, 64]).is_err(), "{bad}");
+    let bad = ["[0,512]", "[256,0]", "[4097,512]", "[256,4097]"];
+    for value in bad.into_iter().chain(["[18446744073709551615,512]"]) {
+        let json = with(&format!("\"kda_gate_ranks\":{value},"));
+        assert!(parse_config(&json, [4, 64]).is_err(), "{value}");
     }
 }
 
