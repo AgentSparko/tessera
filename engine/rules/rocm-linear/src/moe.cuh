@@ -93,9 +93,14 @@ TESSERA_FN void rocm_ptr_u_loop(const u32* wtile, const _Float16 (&xs)[R][128],
     constexpr u32 TW = 8u * K;
 #pragma clang loop unroll(disable)
     for (u32 u = 0u; u < 8u; u++) {
-        u32 raw = (K == 4u || lane < TW) ? wtile[(u * 8u + j) * TW + lane] : 0u;
         u32 fa[4];
+#if defined(__GFX12__)
+        const u32* tw = &wtile[(u * 8u + j) * TW];
+        trellis::decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, fa);
+#else
+        u32 raw = (K == 4u || lane < TW) ? wtile[(u * 8u + j) * TW + lane] : 0u;
         trellis::decode_word<K, BOOK>(raw, wm, fa);
+#endif
         u32 xoff = u * 16u + (p << 2u);
 #pragma unroll
         for (u32 ri = 0u; ri < NR; ri++) {
@@ -258,25 +263,45 @@ TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
 }
 
 #if defined(__GFX12__)
-// Decodes a 16x16 E4M3 tile into an FP8 fragment.
+// Packs two codebook f16 values to E4M3x2 without clamp.
+template <u32 BOOK = trellis::BOOK_PMCGX>
+TESSERA_FN u16 rocm_pack_e4m3x2_fast(u32 h2) {
+    constexpr float bs = trellis::book_scale<BOOK>();
+    return static_cast<u16>(__builtin_amdgcn_cvt_pk_fp8_f32(
+        prim::from_fp16(static_cast<u16>(h2)) * bs,
+        prim::from_fp16(static_cast<u16>(h2 >> 16u)) * bs, 0u, false));
+}
+
+// Decodes 16x16 E4M3 tile into XOR-swizzled LDS slot.
 template <u32 K, u32 BOOK>
-TESSERA_FN prim::wmma_fp8 rocm_decode_wmma_fp8(u32 raw, const trellis::word_map& wm, u32 lane, u32* w_lds) {
+TESSERA_FN void rocm_decode_wmma_fp8_store(u32 a, u32 b, const trellis::word_map& wm, u32 lane,
+                                           u32* w_lds) {
     u32 fa[4], g = lane >> 2u, p = lane & 3u;
-    trellis::decode_word<K, BOOK, false>(raw, wm, fa);
+    trellis::decode_words<K, BOOK, false>(a, b, wm, fa);
     u16* w16 = reinterpret_cast<u16*>(w_lds);
-    w16[g * 12u + p] = rocm_pack_e4m3x2<BOOK>(fa[0]); w16[(g + 8u) * 12u + p] = rocm_pack_e4m3x2<BOOK>(fa[1]);
-    w16[g * 12u + p + 4u] = rocm_pack_e4m3x2<BOOK>(fa[2]); w16[(g + 8u) * 12u + p + 4u] = rocm_pack_e4m3x2<BOOK>(fa[3]);
-    asm volatile("" ::: "memory");
-    return *reinterpret_cast<const prim::wmma_fp8*>(reinterpret_cast<const u8*>(w_lds) + (lane & 15u) * 24u + prim::wmma_koff(lane));
+    w16[g * 8u + p] = rocm_pack_e4m3x2_fast<BOOK>(fa[0]);
+    w16[(g + 8u) * 8u + p + 4u] = rocm_pack_e4m3x2_fast<BOOK>(fa[1]);
+    w16[g * 8u + p + 4u] = rocm_pack_e4m3x2_fast<BOOK>(fa[2]);
+    w16[(g + 8u) * 8u + p] = rocm_pack_e4m3x2_fast<BOOK>(fa[3]);
+}
+
+TESSERA_FN prim::wmma_fp8 rocm_decode_wmma_fp8_load(u32 lane, const u32* w_lds) {
+    u32 r = lane & 15u;
+    u32 off = r * 16u + (prim::wmma_koff(lane) ^ ((r >> 3u) << 3u));
+    return *reinterpret_cast<const prim::wmma_fp8*>(reinterpret_cast<const u8*>(w_lds) + off);
 }
 
 // Scales one FP8 accumulator tile into `acc`.
-TESSERA_FN void rocm_scale_acc8(trellis::v8f& acc, trellis::v8f tmp, const float* sp) {
-    float4 s0 = *reinterpret_cast<const float4*>(sp), s1 = *reinterpret_cast<const float4*>(sp + 4u);
+TESSERA_FN void rocm_scale_acc8_vals(trellis::v8f& acc, trellis::v8f tmp, float4 s0, float4 s1) {
     acc[0] = fmaf(tmp[0], s0.x, acc[0]); acc[1] = fmaf(tmp[1], s0.y, acc[1]);
     acc[2] = fmaf(tmp[2], s0.z, acc[2]); acc[3] = fmaf(tmp[3], s0.w, acc[3]);
     acc[4] = fmaf(tmp[4], s1.x, acc[4]); acc[5] = fmaf(tmp[5], s1.y, acc[5]);
     acc[6] = fmaf(tmp[6], s1.z, acc[6]); acc[7] = fmaf(tmp[7], s1.w, acc[7]);
+}
+
+TESSERA_FN void rocm_scale_acc8(trellis::v8f& acc, trellis::v8f tmp, const float* sp) {
+    rocm_scale_acc8_vals(acc, tmp, *reinterpret_cast<const float4*>(sp),
+                         *reinterpret_cast<const float4*>(sp + 4u));
 }
 #else
 // Decodes one 16x16 tile into an RDNA WMMA fragment.
@@ -324,21 +349,43 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
         if (ib + 1u < wk.blk_per) { wk.gb += wk.sG; trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw); }
 #if defined(__GFX12__)
         prim::wmma_fp8 wf[8];
-#pragma clang loop unroll_count(2)
-        for (u32 u = 0u; u < 8u; u++) {
-            u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
-            wf[u] = rocm_decode_wmma_fp8<K, BOOK>(raw, wm, lane, w_buf);
+#pragma unroll
+        for (u32 u = 0u; u < 8u; u += 2u) {
+            const u32* tw0 = &sm.k.wtiles[cur][(u * 8u + j) * TW];
+            const u32* tw1 = &sm.k.wtiles[cur][((u + 1u) * 8u + j) * TW];
+            u32 a0 = tw0[wm.i0], b0 = tw0[wm.i1];
+            u32 a1 = tw1[wm.i0], b1 = tw1[wm.i1];
+            rocm_decode_wmma_fp8_store<K, BOOK>(a0, b0, wm, lane, w_buf);
+            rocm_decode_wmma_fp8_store<K, BOOK>(a1, b1, wm, lane, w_buf + 64u);
+            asm volatile("" ::: "memory");
+            wf[u] = rocm_decode_wmma_fp8_load(lane, w_buf);
+            wf[u + 1u] = rocm_decode_wmma_fp8_load(lane, w_buf + 64u);
         }
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             if (!full_m && ti >= rem_t) continue;
             const u8* tp = pre_p + u64(ti) * SUB_ELEMS;
+            const float* sp = reinterpret_cast<const float*>(tp + sc_off);
+            float4 s0 = *reinterpret_cast<const float4*>(sp);
+            float4 s1 = *reinterpret_cast<const float4*>(sp + 4u);
+            prim::wmma_fp8 x0 = *reinterpret_cast<const prim::wmma_fp8*>(tp + x_off);
+            prim::wmma_fp8 x1 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 256u + x_off);
             trellis::v8f tmp = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma clang loop unroll_count(2)
-            for (u32 u = 0u; u < 8u; u++) {
-                tmp = prim::mma_fp8(tmp, *reinterpret_cast<const prim::wmma_fp8*>(tp + u * 256u + x_off), wf[u]);
-            }
-            rocm_scale_acc8(acc[ti], tmp, reinterpret_cast<const float*>(tp + sc_off));
+            prim::wmma_fp8 x2 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 512u + x_off);
+            prim::wmma_fp8 x3 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 768u + x_off);
+            tmp = prim::mma_fp8(tmp, x0, wf[0]);
+            tmp = prim::mma_fp8(tmp, x1, wf[1]);
+            prim::wmma_fp8 x4 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 1024u + x_off);
+            prim::wmma_fp8 x5 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 1280u + x_off);
+            tmp = prim::mma_fp8(tmp, x2, wf[2]);
+            tmp = prim::mma_fp8(tmp, x3, wf[3]);
+            prim::wmma_fp8 x6 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 1536u + x_off);
+            prim::wmma_fp8 x7 = *reinterpret_cast<const prim::wmma_fp8*>(tp + 1792u + x_off);
+            tmp = prim::mma_fp8(tmp, x4, wf[4]);
+            tmp = prim::mma_fp8(tmp, x5, wf[5]);
+            tmp = prim::mma_fp8(tmp, x6, wf[6]);
+            tmp = prim::mma_fp8(tmp, x7, wf[7]);
+            rocm_scale_acc8_vals(acc[ti], tmp, s0, s1);
         }
 #else
 #pragma clang loop unroll_count(2)
