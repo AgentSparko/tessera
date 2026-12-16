@@ -529,6 +529,48 @@ TESSERA_FN void bm_swiglu_coop(
         if (base + gridDim.x * 2u < n) prim::block_sync();
     }
 }
+template <bool X_BF16>
+TESSERA_FN void bm_run_narrow_sk(
+    const void* xp, BM_SLOTS_PARMS, float* scratch, u32* cnt, u32 ks) {
+    u32 col = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
+    BmSlot s;
+    if (!bm_pick_slot(col, s, BM_SLOTS_ARGS)) return;
+    __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
+    __shared__ u32 done;
+    const u16* wr = s.w + u64(s.local) * u64(k);
+    u32 units = k >> 3u;
+    u32 k0 = ((sp * units) / ks) << 3u;
+    u32 k1 = (((sp + 1u) * units) / ks) << 3u;
+    float acc[BM_ROWS];
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
+    for (u32 i = k0 + (tid << 3u); i < k1; i += BM_NARROW_STEP) {
+        bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
+    }
+    bm_stage_warps(part, tid >> 5u, tid & 31u, acc);
+    prim::block_sync();
+    if (tid < BM_ROWS) {
+        float v = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi * BM_ROWS + tid];
+        scratch[(u64(col) * ks + sp) * BM_ROWS + tid] = v;
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    prim::block_sync();
+    if (tid == 0u) {
+        u32 last = (prim::fetch_add_gpu(cnt + col, 1u) + 1u == ks) ? 1u : 0u;
+        if (last) prim::store_relaxed_gpu(cnt + col, 0u);
+        done = last;
+    }
+    prim::block_sync();
+    if (done == 0u) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    if (tid < BM_ROWS) {
+        float tot = 0.0f;
+        for (u32 si = 0u; si < ks; si++) tot += scratch[(u64(col) * ks + si) * BM_ROWS + tid];
+        bm_store(s.y, u64(tid) * u64(s.n) + s.local, bm_act(tot, s.mode, s.a, s.b), s.y_bf16);
+    }
+}
 #endif
 
 }  // namespace
@@ -588,6 +630,16 @@ extern "C" __global__ BM_BOUNDS(BM_COOP_THREADS) void bm_swiglu_c_bf16(
     void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
     bm_swiglu_coop<true>(xp, wg, wu, y, n, k, y_bf16);
 }
+#define BM_NARROW_SK_ENTRY(NAME, XB)                                                               \
+    extern "C" __global__ BM_BOUNDS(BM_NARROW_WARPS * 32) void NAME(                               \
+        const void* __restrict__ xp, BM_SLOTS_PARMS, float* __restrict__ scratch,                  \
+        u32* __restrict__ cnt, u32 ks) {                                                           \
+        bm_run_narrow_sk<XB>(xp, BM_SLOTS_ARGS, scratch, cnt, ks);                                 \
+    }
+
+BM_NARROW_SK_ENTRY(bm_narrow_sk_f32, false)
+BM_NARROW_SK_ENTRY(bm_narrow_sk_bf16, true)
+#undef BM_NARROW_SK_ENTRY
 #undef BM_COOP_ENTRY
 #endif
 

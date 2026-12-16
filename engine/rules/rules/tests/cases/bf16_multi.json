@@ -346,6 +346,21 @@
     "want": {"pick": {"kernel": "cuda_bf16_multi", "entry": "bm_wide_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
+    {
+    "name": "rocm_narrow_sk_r4_f32",
+    "graph": {"multi": {"k": 4096, "max_rows": 16, "outputs": [{"n": 4, "epi": {"sig": [0.25, 2.0]}}]}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "AMD Strix Halo", "units": 40, "bandwidth": 256000000000.0, "bf16_tile": [16, 16, 16]}},
+    "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "rocm_bf16_multi_narrow", "entry": "bm_narrow_sk_f32"}},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  },
   {
     "name": "swiglu_odd_bf16_bf16",
     "graph": {"swiglu": {"k": 520, "n": 257, "max_rows": 16, "flip": true}},
