@@ -597,7 +597,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     load.trip.fresh = 1.0;
     Some(load)
 }
-pub(crate) fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, bool, T, bool)> {
+fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, bool, T, bool)> {
     if tree.root(x_t) {
         return None;
     }
@@ -643,6 +643,30 @@ impl std::ops::Deref for MoeChain {
     }
 }
 
+impl MoeChain {
+    /// The chain for `coded` with Mix weights `w_t`.
+    pub(crate) fn new(tree: &Tree, coded: CodedChain, w_t: T, rows: usize, k_top: usize) -> Self {
+        let ex = global_experts(tree, coded.down_reads[1], coded.down.count);
+        let (gate_x, gate_k) = (coded.gate_reads[0], coded.gate.k);
+        let (x_in, x_bf16, signs_in) = match match_signs_in(tree, gate_x, gate_k) {
+            Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
+            None => (gate_x, coded.gate.x_bf16, None),
+        };
+        MoeChain {
+            w_t,
+            rows,
+            k_top,
+            out_dim: coded.down.n,
+            total_rows: rows * k_top,
+            x_in,
+            x_bf16,
+            signs_in,
+            pre_min: prefill_min_rows(tree, rows, ex),
+            coded,
+        }
+    }
+}
+
 pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     let MixSite {
         down_at,
@@ -652,29 +676,12 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         out_dim,
         ..
     } = match_mix(tree, at)?;
-    let total_rows = rows * k_top;
     let coded = walk_chain(tree, down_at)?;
+    let total_rows = rows * k_top;
     if coded.compute != Compute::Bf16 || (coded.down.n, coded.down.rows) != (out_dim, total_rows) {
         return None;
     }
-    let ex = global_experts(tree, coded.down_reads[1], coded.down.count);
-    let pre_min = prefill_min_rows(tree, rows, ex);
-    let (x_in, x_bf16, signs_in) = match match_signs_in(tree, coded.gate_reads[0], coded.gate.k) {
-        Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
-        None => (coded.gate_reads[0], coded.gate.x_bf16, None),
-    };
-    Some(MoeChain {
-        w_t,
-        rows,
-        k_top,
-        out_dim,
-        total_rows,
-        coded,
-        x_in,
-        x_bf16,
-        signs_in,
-        pre_min,
-    })
+    Some(MoeChain::new(tree, coded, w_t, rows, k_top))
 }
 /// True when `picked_trellis_decode` takes `rows` with `total_rows` routed.
 pub(crate) fn decode_takes(tree: &Tree, rows: usize, total_rows: usize, experts: usize) -> bool {

@@ -6,11 +6,8 @@ use super::moe_decode::{
     DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
     DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
-    match_signs_in,
 };
-use super::{
-    BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, prefill_min_rows,
-};
+use super::{BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis};
 use tessera_linear::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
@@ -234,7 +231,6 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let k_top = up.repeat;
     let rows = total_rows / k_top;
     let ex = global_experts(tree, down_reads[1], down.count);
-    let pre_min = prefill_min_rows(tree, rows, ex);
     let tgt = crate::plan_target(tree, rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     if !decode_takes(tree, rows, down.rows, ex) {
@@ -246,14 +242,10 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
 
-    let (x_in, x_bf16, signs_in) = match match_signs_in(tree, up_reads[0], up.k) {
-        Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
-        None => (up_reads[0], up.x_bf16, None),
-    };
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
     let knob_sk = super::moe_decode::eff_split_k(tree, tgt, &tune, (up.n / BLOCK) * max_slots);
     let split_k = pick_plain_split_k(up.k, up.n, max_slots, knob_sk);
-    let (w_t, out_dim) = (down_reads[4], down.n);
+    let w_t = down_reads[4];
     let coded = CodedChain {
         down,
         down_reads,
@@ -269,20 +261,8 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ubook,
         compute: Compute::Bf16,
     };
-    let chain = MoeChain {
-        w_t,
-        rows,
-        k_top,
-        out_dim,
-        total_rows,
-        coded,
-        x_in,
-        x_bf16,
-        signs_in,
-        pre_min,
-    };
     let chain = DecodeChain {
-        chain,
+        chain: MoeChain::new(tree, coded, w_t, rows, k_top),
         mix: None,
         grouped,
         max_slots,

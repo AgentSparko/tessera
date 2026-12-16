@@ -29,13 +29,9 @@ fn scoped_moe_knobs() {
         let pf = PrefillMoeTune::at(&t.knobs, tgt);
         let dm = DecodeMoeTune::at(&t.knobs, tgt);
         assert_eq!(pf.fuse_f16_max_rpe(), if chip == "sm_120" { 24 } else { 0 });
-        let got = (
-            pf.min_rows_per_expert(),
-            pf.down_swizzle(),
-            dm.fc1_split_k(),
-            dm.fc1_split_k_wide(),
-        );
-        assert_eq!(got, (rpe, sw, fsk, fsk_wide), "{chip}");
+        let pfv = [pf.min_rows_per_expert(), pf.down_swizzle()];
+        let dmv = [dm.fc1_split_k(), dm.fc1_split_k_wide()];
+        assert_eq!((pfv, dmv), ([rpe, sw], [fsk, fsk_wide]), "{chip}");
         let dec_rows = (dm.max_rows(), dm.max_rows_per_expert(), dm.group_min_rows());
         assert_eq!(dec_rows, dec, "{chip}");
         if chip == "sm_121" {
