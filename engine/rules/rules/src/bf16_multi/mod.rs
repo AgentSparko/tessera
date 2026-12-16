@@ -350,19 +350,19 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     })
 }
 
-struct Site {
-    out: T,
-    mat: T,
-    x: T,
-    w: T,
-    rows: usize,
-    n: usize,
-    k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    mode: u32,
-    a: f32,
-    b: f32,
+pub(crate) struct Site {
+    pub(crate) out: T,
+    pub(crate) mat: T,
+    pub(crate) x: T,
+    pub(crate) w: T,
+    pub(crate) rows: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) x_bf16: bool,
+    pub(crate) y_bf16: bool,
+    pub(crate) mode: u32,
+    pub(crate) a: f32,
+    pub(crate) b: f32,
 }
 
 fn sole_reader(tree: &Tree, t: T) -> Option<T> {
@@ -374,8 +374,19 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
         .find(|&u| tree.node(u).args.contains(&t))
 }
 
-fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
+fn match_site(
+    tree: &Tree,
+    at: T,
+    want_x: Option<T>,
+    w_form: &str,
+    k_align: usize,
+    max_rows: usize,
+    f32_io: bool,
+) -> Option<Site> {
     let y_bf16 = plain_bf16(tree.node(at).form)?;
+    if f32_io && y_bf16 {
+        return None;
+    }
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
     let mnode = tree.node(mat);
     if mnode.term != Term::Op(Op::Matmul) {
@@ -385,19 +396,22 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     if want_x.is_some_and(|wx| wx != x) {
         return None;
     }
-    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
+    if !tree.leaf(w) || tree.node(w).form.name() != w_form {
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(x).form)?;
+    if f32_io && x_bf16 {
+        return None;
+    }
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
     let rows = tree.elements(x).checked_div(k)?;
     if n == 0
         || k == 0
-        || !k.is_multiple_of(8)
+        || !k.is_multiple_of(k_align)
         || rows == 0
-        || rows > MAX_NARROW_ROWS
+        || rows > max_rows
         || tree.elements(x) != rows * k
         || tree.elements(at) != rows * n
     {
@@ -427,8 +441,15 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     })
 }
 
-fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
-    let first = match_site(tree, at, None)?;
+pub(crate) fn find_group_for(
+    tree: &Tree,
+    at: T,
+    w_form: &str,
+    k_align: usize,
+    max_rows: usize,
+    f32_io: bool,
+) -> Option<Vec<Site>> {
+    let first = match_site(tree, at, None, w_form, k_align, max_rows, f32_io)?;
     let want_c = tree.compute_at(first.mat);
     let mut group = Vec::with_capacity(MAX_OUTS);
     let x_id = first.x;
@@ -439,7 +460,7 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     let floor = (x_id.0 + 1).max(at.0.saturating_sub(256));
     for i in (floor..at.0).rev() {
         let t = T(i);
-        let Some(s) = match_site(tree, t, Some(x_id)) else {
+        let Some(s) = match_site(tree, t, Some(x_id), w_form, k_align, max_rows, f32_io) else {
             continue;
         };
         if s.rows != rows
@@ -461,6 +482,10 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     }
     let min_outs = if rows == 1 { 2 } else { 1 };
     (group.len() >= min_outs).then_some(group)
+}
+
+fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
+    find_group_for(tree, at, BF16_FORM.name(), 8, MAX_NARROW_ROWS, false)
 }
 
 fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
