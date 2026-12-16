@@ -80,6 +80,7 @@ mod tests {
         let g = scale_add_chain(2);
         let dev = scale_add_device();
         let mut cache = Cache::default();
+        cache.set_unified(true);
         let upto = [Context, Segments];
         let s1 = [(Rows, 4), (Context, 256), (Segments, 1)];
         let s2 = [(Rows, 4), (Context, 2048), (Segments, 4)];

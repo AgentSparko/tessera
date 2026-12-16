@@ -1,8 +1,6 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::cache::{
-    GraphKey, GraphSet, Lru, MAX_PREPARED_STEPS, Prepared, graph_budget, store_graph,
-};
+use crate::cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph};
 use crate::lanes::LaneSync;
 use crate::marks;
 use crate::paged::{KvMem, Pager};
@@ -176,7 +174,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if settings.memory == Memory::Device {
             base.extend_budget(tessera_gpukit::attic::available(settings));
         }
-        let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory);
+        let integrated = ctx.platform().integrated;
+        let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory, integrated);
         let mut runner = Self {
             ctx,
             base,
@@ -190,7 +189,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             stamps: None,
             missed: Vec::new(),
             compiled: Kernels::default(),
-            plans: Lru::bounded(usize::MAX, MAX_PREPARED_STEPS),
+            plans: Lru::bounded(usize::MAX, prepared_budget(integrated)),
             ptrs: Vec::new(),
             graphs: Lru::bounded(max_graphs, max_graph_steps),
             evicted: Vec::new(),
@@ -961,31 +960,34 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn clear_stash(&mut self) {
         self.stash.clear();
     }
-
+    fn trim_caches(&mut self) -> Result<(), Error> {
+        self.trim_caches_with(None)
+    }
+    fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
+        if !self.has_cache_pressure(has_plans) {
+            return Ok(false);
+        }
+        self.trim_caches_with(None)?;
+        Ok(true)
+    }
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run(steps, false, true, false, None).map(|_| ())
     }
-
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run(steps, false, false, false, None).map(|_| ())
     }
-
     fn supports_overlap(&self) -> bool {
         self.ctx.has_lanes()
     }
-
     fn set_lane(&mut self, lane: u8) {
         self.ctx.set_lane(lane);
     }
-
     fn record_lane(&mut self, lane: u8, slot: usize) -> Result<(), Error> {
         Ok(self.ctx.record_lane(lane, slot)?)
     }
-
     fn wait_lane(&mut self, lane: u8, slot: usize) -> Result<(), Error> {
         Ok(self.ctx.wait_lane(lane, slot)?)
     }
-
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
         self.run(steps, true, true, false, None).map(|(s, _)| s)
     }

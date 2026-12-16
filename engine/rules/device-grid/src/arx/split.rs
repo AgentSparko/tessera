@@ -338,6 +338,14 @@ where
             .map(|(b, _)| b.device_ptr())
     }
 
+    pub(super) fn reclaim_scratch_inner(&mut self) -> Result<(), Error> {
+        if !self.norm.retired.is_empty() {
+            self.ctx.finish()?;
+            self.norm.retired.clear();
+        }
+        Ok(())
+    }
+
     pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
         let ranks = self.mem.ranks as usize;
         let Some(len) = a.rows.checked_mul(a.width) else {

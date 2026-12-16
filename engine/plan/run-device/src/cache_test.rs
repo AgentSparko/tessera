@@ -1,20 +1,44 @@
 use crate::cache::{
     GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
-    MAX_GRAPHS, graph_budget, store_graph,
+    MAX_GRAPHS, MAX_PREPARED_STEPS, PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS,
+    UNIFIED_PREPARED_STEPS, graph_budget, prepared_budget, store_graph, unified_pressure,
 };
 use tessera_graph::DimName;
 
 #[test]
 fn graph_budget_memory() {
-    assert_eq!(graph_budget(0), (MAX_GRAPHS, MAX_GRAPH_STEPS));
+    assert_eq!(graph_budget(0, false), (MAX_GRAPHS, MAX_GRAPH_STEPS));
     assert_eq!(
-        graph_budget(LARGE_MEM_BYTES - 1),
+        graph_budget(LARGE_MEM_BYTES - 1, false),
         (MAX_GRAPHS, MAX_GRAPH_STEPS)
     );
     assert_eq!(
-        graph_budget(LARGE_MEM_BYTES),
+        graph_budget(LARGE_MEM_BYTES, false),
         (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
     );
+    assert_eq!(
+        graph_budget(LARGE_MEM_BYTES * 2, true),
+        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
+    );
+    assert_eq!(prepared_budget(false), MAX_PREPARED_STEPS);
+    assert_eq!(prepared_budget(true), UNIFIED_PREPARED_STEPS);
+    const { assert!(UNIFIED_PREPARED_STEPS < MAX_PREPARED_STEPS) };
+    // GB10 is integrated without pinned-memory support.
+    let gb10 = tessera_gpukit::Platform::preset("cuda", "sm_121").unwrap();
+    assert!(gb10.integrated && !gb10.row.as_ref().unwrap().pinned);
+    assert_eq!(
+        graph_budget(128 << 30, gb10.integrated),
+        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
+    );
+    assert_eq!(prepared_budget(gb10.integrated), UNIFIED_PREPARED_STEPS);
+    // Known zero headroom evicts, while unavailable telemetry does not.
+    assert!(!unified_pressure(0, Some(0)));
+    assert!(!unified_pressure(128 << 30, None));
+    assert!(unified_pressure(128 << 30, Some(0)));
+    assert!(unified_pressure(128 << 30, Some(PRESSURE_FLOOR_MAX - 1)));
+    assert!(!unified_pressure(128 << 30, Some(PRESSURE_FLOOR_MAX)));
+    assert!(unified_pressure(64 << 30, Some((2 << 30) - 1)));
+    assert!(!unified_pressure(64 << 30, Some(2 << 30)));
 }
 
 #[test]
@@ -45,4 +69,14 @@ fn graph_step_eviction() {
     assert_eq!(set.steps, 70);
     assert!(set.ranges.contains_key(&(50, 120, false, 0, 0)));
     assert!(!set.ranges.contains_key(&(0, 50, false, 0, 0)));
+
+    // Draining all entries returns every key and resets total weight.
+    let mut plans: Lru<u64, u64> = Lru::bounded(usize::MAX, 100);
+    assert!(plans.insert_weighted(1, 10, 60).is_empty());
+    assert!(plans.insert_weighted(2, 20, 40).is_empty());
+    let mut drained = plans.drain_if(|_| true);
+    drained.sort_unstable();
+    assert_eq!(drained, vec![10, 20]);
+    assert!(plans.is_empty());
+    assert!(plans.insert_weighted(3, 30, 90).is_empty());
 }

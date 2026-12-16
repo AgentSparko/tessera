@@ -1,6 +1,4 @@
 use crate::speculate::{Drafter, SharedSum};
-use std::cell::RefCell;
-use std::rc::Rc;
 use tessera_engine::testing::float_weights;
 use tessera_engine::{Recipe, Settings};
 use tessera_graph::{DType, Graph};
@@ -39,8 +37,7 @@ impl Sum for StubSum {
 
 #[test]
 fn sum_add_norm() {
-    let inner: Rc<RefCell<Box<dyn Sum>>> = Rc::new(RefCell::new(Box::new(StubSum)));
-    let mut shared = SharedSum(inner, false);
+    let [mut a, _] = SharedSum::share::<2>(Box::new(StubSum));
     let args = AddNorm {
         from: 0,
         resid: 0,
@@ -58,7 +55,7 @@ fn sum_add_norm() {
         save_bf16: false,
         ar_round_bf16: false,
     };
-    assert!(shared.sum_add_norm(args).unwrap());
+    assert!(a.sum_add_norm(args).unwrap());
 }
 
 #[test]

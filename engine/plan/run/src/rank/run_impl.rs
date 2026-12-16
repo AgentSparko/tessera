@@ -100,6 +100,51 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
     fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
 
+    fn trim_caches(&mut self) -> Result<(), Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.trim_caches_with(self.grid.as_deref_mut()),
+            Inner::Plain(r) => r.trim_caches(),
+        }
+    }
+
+    fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
+        if self.any_integrated == Some(false) {
+            return Ok(false);
+        }
+        let integrated = self.runner.run().platform().integrated;
+        let local = match &self.runner {
+            Inner::Device(dev) => dev.has_cache_pressure(has_plans),
+            Inner::Plain(_) => false,
+        };
+        let trim = if self.transport.ranks() <= 1 {
+            self.any_integrated = Some(integrated);
+            local
+        } else {
+            let vote = u8::from(integrated) | (u8::from(local) << 1);
+            let votes = self.transport.exchange(&[vote])?;
+            let any_int = votes.iter().any(|v| v.first().is_some_and(|b| b & 1 != 0));
+            self.any_integrated = Some(any_int);
+            votes.iter().any(|v| v.first().is_some_and(|b| b & 2 != 0))
+        };
+        if !trim {
+            return Ok(false);
+        }
+        let res = self.trim_caches();
+        if self.transport.ranks() <= 1 {
+            res?;
+            return Ok(true);
+        }
+        let err = u8::from(res.is_err());
+        let votes = self.transport.exchange(&[err])?;
+        if votes.iter().any(|v| v.first() == Some(&1)) {
+            return match res {
+                Err(e) => Err(e),
+                Ok(()) => Err(Error::RankOrder),
+            };
+        }
+        Ok(true)
+    }
+
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run_steps(steps, true)

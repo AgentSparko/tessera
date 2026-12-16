@@ -49,6 +49,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         self.finish_ctx()
     }
 
+    fn has_cache_pressure(&self, has_plans: bool) -> bool {
+        crate::device::Runner::has_cache_pressure(self, has_plans)
+    }
+
+    fn trim_caches_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
+        crate::device::Runner::trim_caches_with(self, sum)
+    }
+
     fn retain(&mut self) {
         crate::device::Runner::retain(self);
     }

@@ -46,10 +46,10 @@ impl Engine {
         let dyn_d = &[Context, Segments];
         let res = self
             .plans
-            .wanting(&self.graph, self.full, want, &sizes, dyn_d, &self.device)
-            .map(|(p, _)| p.clone())
+            .wanting_shared(&self.graph, self.full, want, &sizes, dyn_d, &self.device)
+            .map(|(p, _)| p)
             .map_err(Error::from)
-            .and_then(|plan| self.runner.replan(&plan).map_err(Error::from));
+            .and_then(|plan| self.runner.replan_shared(plan).map_err(Error::from));
         if let Err(e) = res {
             self.device = old;
             self.plans.clear();
@@ -59,6 +59,7 @@ impl Engine {
         self.lanes.as_mut().unwrap().set_pool(new_pages);
         self.pool_gen = self.pool_gen.wrapping_add(1);
         self.runner.clear_stash();
+        crate::trim_heap();
         Ok(new_pages)
     }
 

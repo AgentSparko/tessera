@@ -12,7 +12,7 @@ pub(crate) const M_ARENA_MAX: i32 = -8;
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) const HEAP_ARENAS: i32 = 4;
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
-pub(crate) const HEAP_MMAP_BYTES: i32 = 8 << 20;
+pub(crate) const HEAP_MMAP_BYTES: i32 = 1 << 20;
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) const HEAP_TRIM_BYTES: i32 = 128 << 10;
 

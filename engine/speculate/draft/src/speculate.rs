@@ -41,6 +41,7 @@ pub struct DraftCore {
     pub launches: u64,
     pub label: &'static str,
     pub disk: Option<tessera_kv::DiskKv>,
+    pub(crate) pressure_steps: u32,
 }
 
 pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
@@ -95,6 +96,7 @@ impl DraftCore {
             .zip(recipe.kept.page())
             .map(|(t, page)| Lanes::new(page, t.len, slots, if pool > 0 { pool } else { t.len }));
         let mut runner = run(plan.clone())?;
+        plans.set_unified(runner.platform().integrated);
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
         let device = resolve_engine(&device, &graph, 0, &probe)?;
@@ -114,6 +116,7 @@ impl DraftCore {
             launches: 0,
             label,
             disk: None,
+            pressure_steps: 0,
         })
     }
 
@@ -133,10 +136,10 @@ impl DraftCore {
         let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
         let res = self
             .plans
-            .wanting(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
-            .map(|(p, _)| p.clone())
+            .wanting_shared(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
+            .map(|(p, _)| p)
             .map_err(Error::from)
-            .and_then(|p| Ok(self.runner.replan(&p)?));
+            .and_then(|p| Ok(self.runner.replan_shared(p)?));
         if let Err(e) = res {
             (self.device, _) = (old, self.plans.clear());
             return Err(e);
@@ -144,6 +147,7 @@ impl DraftCore {
         if let Some(lanes) = &mut self.lanes {
             lanes.set_pool(new_pages);
         }
+        tessera_run::trim_heap();
         Ok(new_pages)
     }
 
@@ -183,15 +187,18 @@ impl DraftCore {
         if let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) {
             self.ensure_solo_pool(ctx as usize)?;
         }
+        if wait {
+            self.maybe_trim_pressure()?;
+        }
         let (plan, bound) =
             self.plans
-                .wanting(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
+                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
         let (outputs, inputs, table) = (
             plan.outputs.iter().map(|o| o.slot).collect(),
             plan.inputs.clone(),
             plan.table,
         );
-        self.runner.replan(plan)?;
+        self.runner.replan_shared(plan)?;
         if let (Some(table), Some(lanes)) = (table, self.lanes.as_mut()) {
             for (offset, bytes) in lanes.take_dirty() {
                 self.runner.held_mut().upload_at(table, offset, &bytes)?;
@@ -263,25 +270,20 @@ macro_rules! draft_methods {
                 }
                 self.core.runner.plan().share(at)
             }
-
             /// Number of weights in the drafter graph.
             pub fn weight_count(&self) -> u32 {
                 self.core.graph.weights.len() as u32
             }
-
             /// Uploads weight `at` of the drafter graph.
             pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
                 Ok(self.core.runner.load_weight(at, w)?)
             }
-
             pub fn context(&self) -> usize {
                 self.core.context
             }
-
             pub fn slots(&self) -> usize {
                 self.core.slots
             }
-
             pub fn held_bytes(&self) -> u64 {
                 self.core.runner.held().total()
             }
@@ -295,7 +297,6 @@ macro_rules! draft_methods {
                 let steps = &self.core.runner.plan().steps;
                 steps.iter().any(|s| s.kernel.name() == name)
             }
-
             /// Uploads the drafter's weights, in graph order.
             pub fn load(&mut self, weights: &[Weight]) -> Result<(), Error> {
                 for (at, w) in weights.iter().enumerate() {
@@ -385,10 +386,8 @@ impl Drafter {
 
     /// Splits one persistent sum grid into `N` alternating handles.
     pub fn share_sums<const N: usize>(grid: Box<dyn Sum>) -> [Box<dyn Sum>; N] {
-        let shared = Rc::new(RefCell::new(grid));
-        std::array::from_fn(|_| Box::new(SharedSum(shared.clone(), false)) as Box<dyn Sum>)
+        SharedSum::share(grid)
     }
-
     /// Splits one persistent sum grid into two alternating handles.
     pub fn share_sum(grid: Box<dyn Sum>) -> [Box<dyn Sum>; 2] {
         Self::share_sums(grid)

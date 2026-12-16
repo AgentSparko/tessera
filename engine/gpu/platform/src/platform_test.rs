@@ -152,3 +152,32 @@ fn presets_cover_targets() {
     );
     assert!(!LowerPlatform::host(Limits::host(8)).native_bf16());
 }
+
+#[test]
+fn host_headroom_zero() {
+    use crate::platform::{combine_headroom, macos_headroom};
+
+    assert_eq!(combine_headroom(None, None), None);
+    assert_eq!(combine_headroom(Some(0), None), Some(0));
+    // Full cgroup saturates to known zero, distinct from unavailable.
+    assert_eq!(
+        combine_headroom(Some(32 << 30), Some((8 << 30, 9 << 30, 0))),
+        Some(0)
+    );
+    assert_eq!(combine_headroom(None, Some((8 << 30, 8 << 30, 0))), Some(0));
+    assert_eq!(
+        combine_headroom(Some(32 << 30), Some((8 << 30, 9 << 30, 2 << 30))),
+        Some(1 << 30)
+    );
+    assert_eq!(macos_headroom(None, [Some(1); 4]), None);
+    assert_eq!(macos_headroom(Some(0), [Some(1); 4]), None);
+    assert_eq!(
+        macos_headroom(Some(4096), [Some(0), None, Some(0), Some(0)]),
+        None
+    );
+    assert_eq!(macos_headroom(Some(4096), [Some(0); 4]), Some(0));
+    assert_eq!(
+        macos_headroom(Some(4096), [Some(1), Some(2), Some(3), Some(4)]),
+        Some(40960)
+    );
+}

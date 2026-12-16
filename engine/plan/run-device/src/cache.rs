@@ -9,24 +9,54 @@ use tessera_lower::Plan;
 
 /// Most `(plan, bound)` graph sets kept alive at once.
 pub(crate) const MAX_GRAPHS: usize = 256;
-/// Expanded graph cap on devices with >= 64 GiB memory.
+/// Expanded graph cap on discrete devices with >= 64 GiB memory.
 pub(crate) const LARGE_MAX_GRAPHS: usize = 512;
+/// Graph cap on unified-memory devices sharing host RAM.
+pub(crate) const UNIFIED_MAX_GRAPHS: usize = 128;
 /// Step budget for live graphs (~512 MiB at ~2 KiB/step).
 pub(crate) const MAX_GRAPH_STEPS: usize = (512 * 1024 * 1024) / 2048;
 /// Expanded live graph step budget (~2 GiB at ~2 KiB/step).
 pub(crate) const LARGE_GRAPH_STEPS: usize = (2 * 1024 * 1024 * 1024) / 2048;
+/// Unified-memory live graph step budget (~256 MiB at ~2 KiB/step).
+pub(crate) const UNIFIED_GRAPH_STEPS: usize = (256 * 1024 * 1024) / 2048;
 /// Device memory floor for expanded graph budgets (64 GiB).
 pub(crate) const LARGE_MEM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-/// Step budget for prepared plans (~512 MiB at ~512 B/step).
-pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 512;
+/// Step budget for prepared plans (~512 MiB at ~2 KiB/step).
+pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 2048;
+/// Tighter prepared-plan budget on unified-memory devices (~256 MiB).
+pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
+/// Max host headroom floor triggering unified-memory cache eviction (4 GiB).
+pub(crate) const PRESSURE_FLOOR_MAX: u64 = 4 << 30;
 
 /// Graph cache `(cap, max_steps)` scaled for device memory.
-pub(crate) fn graph_budget(memory: u64) -> (usize, usize) {
-    if memory >= LARGE_MEM_BYTES {
+pub(crate) fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
+    if unified {
+        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
+    } else if memory >= LARGE_MEM_BYTES {
         (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
     } else {
         (MAX_GRAPHS, MAX_GRAPH_STEPS)
     }
+}
+
+/// Prepared-plan step budget scaled for discrete or unified memory.
+pub(crate) fn prepared_budget(unified: bool) -> usize {
+    if unified {
+        UNIFIED_PREPARED_STEPS
+    } else {
+        MAX_PREPARED_STEPS
+    }
+}
+
+/// True when unified host headroom is below the pressure floor.
+pub(crate) fn unified_pressure(total: u64, avail: Option<u64>) -> bool {
+    let Some(avail) = avail else {
+        return false;
+    };
+    if total == 0 {
+        return false;
+    }
+    avail < (total / 32).min(PRESSURE_FLOOR_MAX)
 }
 
 /// Plan id and bound dims sharing one graph set.
@@ -147,6 +177,10 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

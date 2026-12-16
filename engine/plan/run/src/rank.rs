@@ -3,7 +3,7 @@
 mod run_impl;
 
 use crate::{DirectStage, Error, Run, SplitSum};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -97,6 +97,10 @@ pub trait Sum {
     /// Device pointer to reserved reduce-scatter scratch, if at least `bytes`.
     fn rs_scratch(&self, _bytes: usize) -> Option<u64> {
         None
+    }
+    /// Drops retired reduce-scatter scratch once all graphs are cleared.
+    fn reclaim_scratch(&mut self) -> Result<(), Error> {
+        Ok(())
     }
     /// Queues a fused all-reduce and hyper-connection post-mix.
     fn sum_hc_post(&mut self, _args: HcPostSum) -> Result<bool, Error> {
@@ -241,6 +245,13 @@ pub trait RankRun: Run {
         sum: &mut (dyn Sum + 'static),
     ) -> Result<Option<usize>, Error>;
     fn finish_device(&self) -> Result<(), Error>;
+    fn has_cache_pressure(&self, _has_plans: bool) -> bool {
+        false
+    }
+    fn trim_caches_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
+        let _ = sum;
+        self.trim_caches()
+    }
     fn retain(&mut self);
 }
 
@@ -392,18 +403,25 @@ pub struct Rank<T: Transport> {
     ever_staged: bool,
     /// Whether crossing sums may request programmatic dependent launch.
     pdl: bool,
+    /// Cached cluster check for whether any rank is integrated.
+    any_integrated: Option<bool>,
 }
 
 impl<T: Transport> Drop for Rank<T> {
     fn drop(&mut self) {
         // Stop any live persistent grid before dropping device buffers.
-        if let Some(grid) = &mut self.grid
-            && grid.pause().is_err()
-        {
-            if let Inner::Device(dev) = &mut self.runner {
-                dev.retain();
+        if let Some(grid) = &mut self.grid {
+            let quiesced = grid.pause().is_ok()
+                && match &self.runner {
+                    Inner::Device(dev) => dev.finish_device().is_ok(),
+                    Inner::Plain(_) => true,
+                };
+            if !quiesced {
+                if let Inner::Device(dev) = &mut self.runner {
+                    dev.retain();
+                }
+                std::mem::forget(self.grid.take());
             }
-            std::mem::forget(self.grid.take());
         }
     }
 }
@@ -448,6 +466,7 @@ impl<T: Transport> Rank<T> {
             queued_sums: false,
             ever_staged: false,
             pdl: Launching::default().pdl,
+            any_integrated: None,
         })
     }
 
@@ -463,6 +482,7 @@ impl<T: Transport> Rank<T> {
             queued_sums: false,
             ever_staged: false,
             pdl: Launching::default().pdl,
+            any_integrated: None,
         })
     }
 
@@ -803,38 +823,90 @@ impl<T: Transport> Rank<T> {
 
 macro_rules! fwd_sum {
     (pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.0.borrow_mut(); g.set_pdl(self.1); g.$f($($a),*) }
+        fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.inner.borrow_mut(); g.set_pdl(self.pdl); g.$f($($a),*) }
     };
     (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { self.0.borrow_mut().$f($($a),*) }
+        fn $f(&mut self, $($a: $t),*) -> $r { self.inner.borrow_mut().$f($($a),*) }
     };
     (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&self, $($a: $t),*) -> $r { self.0.borrow().$f($($a),*) }
+        fn $f(&self, $($a: $t),*) -> $r { self.inner.borrow().$f($($a),*) }
     };
 }
 
 /// One transport shared by target and drafter in alternation.
 pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
 impl Transport for SharedTransport {
-    fwd_sum!(ref rank() -> u32);
-    fwd_sum!(ref ranks() -> u32);
-    fwd_sum!(mut exchange(mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error>);
+    fn rank(&self) -> u32 {
+        self.0.borrow().rank()
+    }
+    fn ranks(&self) -> u32 {
+        self.0.borrow().ranks()
+    }
+    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error> {
+        self.0.borrow_mut().exchange(mine)
+    }
 }
 
 /// One persistent sum grid shared by target and drafter.
-pub struct SharedSum(pub Rc<RefCell<Box<dyn Sum>>>, pub bool);
+pub struct SharedSum {
+    inner: Rc<RefCell<Box<dyn Sum>>>,
+    pdl: bool,
+    dirty: Cell<bool>,
+    dirty_count: Rc<Cell<usize>>,
+}
+
+impl SharedSum {
+    /// Shares `grid` across `N` callers, tracking scratch reclamation.
+    pub fn share<const N: usize>(grid: Box<dyn Sum>) -> [Box<dyn Sum>; N] {
+        let inner = Rc::new(RefCell::new(grid));
+        let dirty_count = Rc::new(Cell::new(0));
+        std::array::from_fn(|_| {
+            Box::new(Self {
+                inner: inner.clone(),
+                pdl: false,
+                dirty: Cell::new(false),
+                dirty_count: dirty_count.clone(),
+            }) as Box<dyn Sum>
+        })
+    }
+}
+
+impl Drop for SharedSum {
+    fn drop(&mut self) {
+        if self.dirty.replace(false) {
+            self.dirty_count
+                .set(self.dirty_count.get().saturating_sub(1));
+        }
+    }
+}
 
 impl Sum for SharedSum {
     fn set_pdl(&mut self, on: bool) {
-        self.1 = on;
-        self.0.borrow_mut().set_pdl(on);
+        self.pdl = on;
+        self.inner.borrow_mut().set_pdl(on);
+    }
+    fn rs_scratch(&self, bytes: usize) -> Option<u64> {
+        let ptr = self.inner.borrow().rs_scratch(bytes);
+        if ptr.is_some() && !self.dirty.replace(true) {
+            self.dirty_count.set(self.dirty_count.get() + 1);
+        }
+        ptr
+    }
+    fn reclaim_scratch(&mut self) -> Result<(), Error> {
+        if self.dirty.replace(false) {
+            self.dirty_count
+                .set(self.dirty_count.get().saturating_sub(1));
+        }
+        if self.dirty_count.get() == 0 {
+            self.inner.borrow_mut().reclaim_scratch()?;
+        }
+        Ok(())
     }
     fwd_sum!(pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
     fwd_sum!(pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
     fwd_sum!(pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
     fwd_sum!(pdl reduce_scatter_add_norm(args: AddNorm) -> Result<bool, Error>);
     fwd_sum!(mut prep_rs_scratch(bytes: usize) -> Result<(), Error>);
-    fwd_sum!(ref rs_scratch(bytes: usize) -> Option<u64>);
     fwd_sum!(ref supports_split_sum(len: usize, wire: DType, bf16: bool) -> bool);
     fwd_sum!(pdl sum_send(op: SplitSum) -> Result<bool, Error>);
     fwd_sum!(pdl sum_wait(op: SplitSum) -> Result<bool, Error>);

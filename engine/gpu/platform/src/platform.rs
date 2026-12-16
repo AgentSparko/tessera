@@ -356,9 +356,9 @@ pub(crate) fn fits(pattern: &str, id: &str) -> bool {
     }
 }
 
-/// One numeric sysctl, or zero when unknown.
+/// One numeric sysctl, or `None` when unknown.
 #[cfg(target_os = "macos")]
-pub(crate) fn sysctl(name: &std::ffi::CStr) -> u64 {
+fn sysctl_opt(name: &std::ffi::CStr) -> Option<u64> {
     unsafe extern "C" {
         fn sysctlbyname(
             name: *const std::ffi::c_char,
@@ -373,7 +373,13 @@ pub(crate) fn sysctl(name: &std::ffi::CStr) -> u64 {
     let out = (&raw mut value).cast();
     // SAFETY: writes at most `len` bytes, low bytes first.
     let failed = unsafe { sysctlbyname(name.as_ptr(), out, &mut len, std::ptr::null_mut(), 0) };
-    if failed != 0 { 0 } else { value }
+    (failed == 0).then_some(value)
+}
+
+/// One numeric sysctl, or zero when unknown.
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl(name: &std::ffi::CStr) -> u64 {
+    sysctl_opt(name).unwrap_or(0)
 }
 
 /// Physical memory on this machine, or zero when unknown.
@@ -385,22 +391,55 @@ pub fn host_memory() -> u64 {
 /// Host memory free without swapping, or zero when unknown.
 #[cfg(target_os = "macos")]
 pub fn host_available() -> u64 {
-    let pages = [
-        c"vm.page_free_count",
-        c"vm.page_speculative_count",
-        c"vm.page_purgeable_count",
-        c"vm.page_pageable_external_count",
-    ];
-    pages.iter().map(|n| sysctl(n)).sum::<u64>() * sysctl(c"hw.pagesize")
+    host_headroom_opt().unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pages() -> (Option<u64>, [Option<u64>; 4]) {
+    (
+        sysctl_opt(c"hw.pagesize"),
+        [
+            sysctl_opt(c"vm.page_free_count"),
+            sysctl_opt(c"vm.page_speculative_count"),
+            sysctl_opt(c"vm.page_purgeable_count"),
+            sysctl_opt(c"vm.page_pageable_external_count"),
+        ],
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_pages() -> (Option<u64>, [Option<u64>; 4]) {
+    (None, [None; 4])
+}
+
+/// Combines macOS page size and VM page counters.
+pub(crate) fn macos_headroom(page: Option<u64>, counts: [Option<u64>; 4]) -> Option<u64> {
+    let page = page.filter(|&p| p > 0)?;
+    let mut total = 0u64;
+    for count in counts {
+        total = total.saturating_add(count?);
+    }
+    Some(total.saturating_mul(page))
+}
+
+/// One `/proc/meminfo` field in bytes, or `None` when unknown.
+#[cfg(target_os = "linux")]
+fn meminfo_opt(field: &str) -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|l| l.strip_prefix(field))?;
+    let kib = line
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kib * 1024)
 }
 
 /// One `/proc/meminfo` field in bytes, or zero when unknown.
 #[cfg(target_os = "linux")]
 pub(crate) fn meminfo(field: &str) -> u64 {
-    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let line = info.lines().find_map(|l| l.strip_prefix(field));
-    let kib = line.and_then(|l| l.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
-    kib.unwrap_or(0) * 1024
+    meminfo_opt(field).unwrap_or(0)
 }
 
 /// Memory this process may use, or zero when unknown.
@@ -433,38 +472,74 @@ fn cgroup_num(name: &str) -> Option<u64> {
     cgroup_read(name)?.trim().parse().ok()
 }
 
+/// Combines host-available bytes with an optional cgroup limit.
+pub(crate) fn combine_headroom(free: Option<u64>, cgroup: Option<(u64, u64, u64)>) -> Option<u64> {
+    let left = cgroup.map(|(max, used, cache)| max.saturating_sub(used.saturating_sub(cache)));
+    match (free, left) {
+        (Some(f), Some(l)) => Some(f.min(l)),
+        (Some(f), None) => Some(f),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
+
 /// Host memory free without swapping, or zero when unknown.
 #[cfg(target_os = "linux")]
 pub fn host_available() -> u64 {
     meminfo("MemAvailable:")
 }
 
-/// Free host memory, under any cgroup v2 limit.
 #[cfg(target_os = "linux")]
-pub fn host_headroom() -> u64 {
-    let free = host_available();
-    let (Some(max), Some(used)) = (cgroup_num("memory.max"), cgroup_num("memory.current")) else {
-        return free;
-    };
-    // Inactive page cache is reclaimable, as in `MemAvailable`.
-    let stat = cgroup_read("memory.stat").unwrap_or_default();
-    let cache = stat.lines().find_map(|l| l.strip_prefix("inactive_file "));
-    let cache = cache
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let left = max.saturating_sub(used.saturating_sub(cache));
-    if free == 0 { left } else { free.min(left) }
+fn linux_cgroup() -> Option<(u64, u64, u64)> {
+    cgroup_num("memory.max")
+        .zip(cgroup_num("memory.current"))
+        .map(|(max, used)| {
+            // Inactive page cache is reclaimable, as in `MemAvailable`.
+            let stat = cgroup_read("memory.stat").unwrap_or_default();
+            let cache = stat
+                .lines()
+                .find_map(|l| l.strip_prefix("inactive_file "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            (max, used, cache)
+        })
 }
 
-/// Free host memory.
 #[cfg(not(target_os = "linux"))]
-pub fn host_headroom() -> u64 {
-    host_available()
+fn linux_cgroup() -> Option<(u64, u64, u64)> {
+    None
 }
 
-/// `(total, available)` physical bytes, or zeros when unknown.
+#[cfg(target_os = "linux")]
+fn host_free_opt() -> Option<u64> {
+    meminfo_opt("MemAvailable:")
+}
+
 #[cfg(windows)]
-fn memory_status() -> (u64, u64) {
+fn host_free_opt() -> Option<u64> {
+    memory_status_opt().map(|s| s.1)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn host_free_opt() -> Option<u64> {
+    None
+}
+
+/// Free host memory under any cgroup v2 limit, if known.
+pub fn host_headroom_opt() -> Option<u64> {
+    let (page, counts) = macos_pages();
+    let free = macos_headroom(page, counts).or_else(host_free_opt);
+    combine_headroom(free, linux_cgroup())
+}
+
+/// Free host memory, under any cgroup v2 limit.
+pub fn host_headroom() -> u64 {
+    host_headroom_opt().unwrap_or(0)
+}
+
+/// `(total, available)` physical bytes, or `None` when unknown.
+#[cfg(windows)]
+fn memory_status_opt() -> Option<(u64, u64)> {
     #[repr(C)]
     #[allow(non_snake_case, dead_code)]
     struct MemoryStatusEx {
@@ -494,20 +569,20 @@ fn memory_status() -> (u64, u64) {
     };
     // SAFETY: `status` is writable and its `dwLength` is set.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        (0, 0)
+        None
     } else {
-        (status.ullTotalPhys, status.ullAvailPhys)
+        Some((status.ullTotalPhys, status.ullAvailPhys))
     }
 }
 
 /// Physical memory on this machine, or zero when unknown.
 #[cfg(windows)]
 pub fn host_memory() -> u64 {
-    memory_status().0
+    memory_status_opt().map_or(0, |s| s.0)
 }
 
 /// Host memory free without swapping, or zero when unknown.
 #[cfg(windows)]
 pub fn host_available() -> u64 {
-    memory_status().1
+    host_headroom_opt().unwrap_or(0)
 }

@@ -934,20 +934,19 @@ where
     fn prep_rs_scratch(&mut self, bytes: usize) -> Result<(), tessera_run::Error> {
         arx_err(self.prep_rs_scratch_inner(bytes))
     }
-
     fn rs_scratch(&self, bytes: usize) -> Option<u64> {
         self.rs_scratch_ptr(bytes)
     }
-
+    fn reclaim_scratch(&mut self) -> Result<(), tessera_run::Error> {
+        arx_err(self.reclaim_scratch_inner())
+    }
     fn supports_split_sum(&self, len: usize, wire: DType, _bf16: bool) -> bool {
         self.supports_split(len, wire)
     }
-
     fn sum_send(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
         self.check_wire(op.wire)?;
         arx_err(self.launch_sum_send(op))
     }
-
     fn sum_wait(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
         self.check_wire(op.wire)?;
         arx_err(self.launch_sum_wait(op))

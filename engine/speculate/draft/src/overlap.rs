@@ -1,7 +1,7 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
 use crate::launch::pack_tap_jobs_at;
-use crate::speculate::{D2dCopy, Drafter, TapJob, VARY};
+use crate::speculate::{D2dCopy, DraftCore, Drafter, TapJob, VARY};
 use tessera_engine_hooks::{Error, TapsIn, context_bucket};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_interp::Tensor;
@@ -9,6 +9,25 @@ use tessera_lower::{Slot, Wants};
 use tessera_run::Error as RunError;
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_speculate_core::dfly::fill_d2d;
+
+/// Launches between unified-memory pressure checks.
+const PRESSURE_CHECK_STEPS: u32 = 32;
+
+impl DraftCore {
+    /// Checks unified host memory periodically and evicts caches across ranks.
+    pub(crate) fn maybe_trim_pressure(&mut self) -> Result<(), Error> {
+        self.pressure_steps = self.pressure_steps.wrapping_add(1);
+        if !self.pressure_steps.is_multiple_of(PRESSURE_CHECK_STEPS) {
+            return Ok(());
+        }
+        let has_plans = self.plans.len() > 1;
+        if self.runner.check_memory_pressure(has_plans)? {
+            self.plans.clear();
+            tessera_run::trim_heap();
+        }
+        Ok(())
+    }
+}
 
 /// Prepared Entry-2 (`ctx_pre`) launch awaiting target's tap-ready event.
 #[derive(Clone, Copy)]
@@ -214,7 +233,7 @@ impl Drafter {
         let end = d_start + self.block;
         self.core.ensure_solo_pool(end)?;
         let sizes = self.ctx_pre_sizes(end);
-        let (plan, bound) = self.core.plans.wanting(
+        let (plan, bound) = self.core.plans.wanting_shared(
             &self.core.graph,
             2,
             Wants::NONE,
@@ -223,7 +242,7 @@ impl Drafter {
             &self.core.device,
         )?;
         let (inputs, n_steps, table) = (plan.inputs.clone(), plan.steps.len(), plan.table);
-        match self.core.runner.replan(plan) {
+        match self.core.runner.replan_shared(plan) {
             Ok(()) => {}
             Err(RunError::OverBudget { .. }) => return Ok(false),
             Err(e) => return Err(e.into()),

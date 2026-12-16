@@ -557,10 +557,16 @@ pub trait Run {
     fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
         Err(Error::Sizing)
     }
-
     /// Invalidates any suspended slice frame held by this runner.
     fn clear_stash(&mut self) {}
-
+    /// Drops cached plans and graphs, trimming host heap.
+    fn trim_caches(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Trims caches across ranks when unified memory is tight.
+    fn check_memory_pressure(&mut self, _has_plans: bool) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
     /// Takes up a shared plan, avoiding deep clones when supported.

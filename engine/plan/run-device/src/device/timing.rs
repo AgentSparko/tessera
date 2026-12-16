@@ -471,13 +471,57 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
+        if self.ctx.platform().integrated {
+            tessera_gpukit::heap::trim_heap();
+        }
+        Ok(())
+    }
+
+    /// True when unified headroom is low with reclaimable caches.
+    pub(crate) fn has_cache_pressure(&self, has_plans: bool) -> bool {
+        if !self.ctx.platform().integrated {
+            return false;
+        }
+        let reclaimable = self.graphs.len() > 1 || !self.plans.is_empty() || has_plans;
+        reclaimable
+            && crate::cache::unified_pressure(
+                tessera_gpukit::platform::host_memory(),
+                tessera_gpukit::platform::host_headroom_opt(),
+            )
+    }
+
+    /// Drops inactive cached plans and forgets their pager metadata.
+    pub(super) fn clear_plans(&mut self) {
+        for old in self.plans.drain_if(|_| true) {
+            if let Some(pager) = &mut self.pager {
+                pager.forget(old.plan.id);
+            }
+        }
+        self.range_dims.clear();
+    }
+
+    /// Drops cached graphs and prepared plans, then trims host heap.
+    pub(crate) fn trim_caches_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        let mut sum = sum;
+        if let Some(grid) = sum.as_deref_mut() {
+            grid.pause()?;
+        }
+        self.clear_graphs()?;
+        if let Some(grid) = sum {
+            grid.reclaim_scratch()?;
+        }
+        self.clear_plans();
+        tessera_gpukit::heap::trim_heap();
         Ok(())
     }
 
     /// Pauses `sum`, evicts stale graphs, syncs, then drops retired state.
     pub(super) fn retire(
         &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
+        mut sum: Option<&mut (dyn Sum + 'static)>,
         clear_all: bool,
     ) -> Result<(), Error> {
         if self.retired.is_empty()
@@ -486,7 +530,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             return Ok(());
         }
-        if let Some(g) = sum {
+        if let Some(g) = sum.as_deref_mut() {
             g.pause()?;
         }
         if clear_all {
@@ -507,7 +551,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.evicted.extend(set.ranges.into_values());
             }
         }
-        self.finish_evicted()
+        self.finish_evicted()?;
+        if clear_all && let Some(g) = sum {
+            g.reclaim_scratch()?;
+        }
+        Ok(())
     }
 
     /// Records `steps` as a graph, retrying once after freeing graphs.
@@ -532,9 +580,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.launch_all(steps.clone(), cap, profiled)
             });
             match captured {
-                Err(Capture::Err(e)) if !freed && !self.graphs.is_empty() && is_alloc_oom(&e) => {
+                Err(Capture::Err(e))
+                    if !freed
+                        && (!self.graphs.is_empty() || !self.plans.is_empty())
+                        && is_alloc_oom(&e) =>
+                {
                     eprintln!("warning: graph capture out of memory, freeing cached graphs: {e}");
                     self.clear_graphs().map_err(Capture::Err)?;
+                    if let Some(grid) = sums.as_deref_mut() {
+                        grid.reclaim_scratch().map_err(Capture::Err)?;
+                    }
+                    self.clear_plans();
+                    tessera_gpukit::heap::trim_heap();
                     freed = true;
                 }
                 other => return other,

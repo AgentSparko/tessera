@@ -103,6 +103,7 @@ impl<J> Feed<J> {
         if busy || !jobs.is_empty() {
             return Some(jobs);
         }
+        tessera_engine::trim_heap();
         let Some(wake) = &self.wake else {
             let job = self.jobs.recv().ok()?;
             self.intake.arrived(job);

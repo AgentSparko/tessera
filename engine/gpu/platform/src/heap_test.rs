@@ -5,6 +5,7 @@ use crate::heap::{
 
 #[test]
 fn heap_opts_parse() {
+    assert_eq!(HEAP_MMAP_BYTES, 1 << 20);
     let all = vec![
         (M_ARENA_MAX, HEAP_ARENAS),
         (M_MMAP_THRESHOLD, HEAP_MMAP_BYTES),

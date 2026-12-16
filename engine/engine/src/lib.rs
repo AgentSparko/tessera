@@ -234,7 +234,12 @@ pub struct Engine {
     pub(crate) bounded: Option<bounded::BoundedState>,
     /// Bounded-KV `(slot, word)` resets and rewinds awaiting the next launch.
     pending_bounded: Vec<[u32; 2]>,
+    /// Unified-memory launch counter gating periodic pressure checks.
+    pressure_steps: u32,
 }
+
+/// Launches between unified-memory pressure checks.
+const PRESSURE_CHECK_STEPS: u32 = 32;
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
 fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
@@ -414,6 +419,7 @@ impl Engine {
             }
         });
         let mut runner = run(plan)?;
+        plans.set_unified(runner.platform().integrated);
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
@@ -503,6 +509,7 @@ impl Engine {
             pool_gen: 0,
             bounded: bounded_plan.map(|p| bounded::BoundedState::new(p, slots)),
             pending_bounded: Vec::new(),
+            pressure_steps: 0,
         };
         engine.check_bounded_layout()?;
         Ok(engine)
@@ -886,6 +893,7 @@ impl Engine {
         {
             ple.warm_rows(rows);
         }
+        Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
         let start = Instant::now();
         let (plan, bound) = self.plans.wanting_shared(
             graph,
@@ -932,6 +940,23 @@ impl Engine {
             self.runner.note(name, dt.as_secs_f64());
         }
         Ok(out)
+    }
+
+    /// Checks unified host memory periodically and evicts caches across ranks.
+    fn maybe_trim_pressure(
+        steps: &mut u32,
+        plans: &mut Cache,
+        runner: &mut dyn Run,
+    ) -> Result<(), Error> {
+        *steps = steps.wrapping_add(1);
+        if !steps.is_multiple_of(PRESSURE_CHECK_STEPS) {
+            return Ok(());
+        }
+        if runner.check_memory_pressure(plans.len() > 1)? {
+            plans.clear();
+            trim_heap();
+        }
+        Ok(())
     }
 
     /// Decodes greedily after `request.tokens`, one event per token.
