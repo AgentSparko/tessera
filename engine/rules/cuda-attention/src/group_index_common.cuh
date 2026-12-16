@@ -40,20 +40,34 @@ static __device__ __forceinline__ u32 gi_e4m3x2_bf16x2(u16 q) {
     return attn_pack2<true>(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
 }
 
+static __device__ __forceinline__ u8 gi_enc_e4m3(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    u16 q;
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %1, %1; mov.b16 %0, t;}" : "=h"(q) : "f"(v));
+    return u8(q & 0xFFu);
+#else
+    return prim::to_e4m3(v);
+#endif
+}
+
 static __device__ __forceinline__ void gi_store_f(void* p, u64 idx, float v, u32 fmt) {
     if (fmt == 2u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-        u16 q;
-        asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %1, %1; mov.b16 %0, t;}" : "=h"(q) : "f"(v));
-        static_cast<u8*>(p)[idx] = u8(q & 0xFFu);
-#else
-        static_cast<u8*>(p)[idx] = prim::to_e4m3(v);
-#endif
+        static_cast<u8*>(p)[idx] = gi_enc_e4m3(v);
     } else if (fmt == 1u) {
         static_cast<u16*>(p)[idx] = prim::to_bf16(v);
     } else {
         static_cast<float*>(p)[idx] = v;
     }
+}
+
+static __device__ __forceinline__ float gi_round_f(float v, u32 fmt) {
+    if (fmt == 2u) {
+        return mma::e4m3_to_f32(gi_enc_e4m3(v));
+    }
+    if (fmt == 1u) {
+        return __int_as_float(u32(prim::to_bf16(v)) << 16u);
+    }
+    return v;
 }
 
 static __device__ __forceinline__ u32 gi_f32_order(float v) {
@@ -72,10 +86,26 @@ struct alignas(16) gi_qt_mx8_smem {
     u32 my_comp[8], max_comp, same_slot, r0, nr, j_begin, j_end, cur_slot, lim, j_lim;
 };
 
-template <typename SM>
+constexpr u32 GI_TREE_MAX_NODES = 64u;
+
+static __device__ __forceinline__ u32 gi_tree_root(
+    const u32* slots, const u32* parents, u32 m, u32 seqs) {
+    u32 sl = slots[m];
+    if (sl >= seqs) return 0xFFFFFFFFu;
+    u32 root = m;
+    for (u32 st = 0u; st < GI_TREE_MAX_NODES; st++) {
+        u32 pa = parents[root];
+        if (pa == 0xFFFFFFFFu) return root;
+        if (pa >= root || slots[pa] != sl) return 0xFFFFFFFFu;
+        root = pa;
+    }
+    return 0xFFFFFFFFu;
+}
+
+template <typename SM, bool TREE>
 static __device__ __forceinline__ bool gi_qt_init(
-    SM& sm, const u32* slots, const u32* positions, u32 m0, u32 nm, u32 max_groups,
-    u32 ratio, u32 group_topk, u32 tile_groups, u32 tid, u32& r0) {
+    SM& sm, const u32* slots, const u32* positions, const u32* parents, u32 m0, u32 nm, u32 seqs,
+    u32 max_groups, u32 ratio, u32 group_topk, u32 tile_groups, u32 tid, u32& r0) {
     r0 = blockIdx.y << 3u;
     u32 j_begin = blockIdx.x * tile_groups;
     u32 j_end = min(j_begin + tile_groups, max_groups);
@@ -85,7 +115,17 @@ static __device__ __forceinline__ bool gi_qt_init(
         u32 ok = tid < nr;
         u32 m = m0 + r0 + tid;
         u32 cg = ok ? min(positions[m] / ratio, max_groups) : 0u;
-        u32 comp = (cg >= group_topk) ? cg : 0u;
+        u32 comp = 0u;
+        if (ok && cg >= group_topk) {
+            if constexpr (TREE) {
+                u32 root = gi_tree_root(slots, parents, m, seqs);
+                comp = (root != 0xFFFFFFFFu) ? min(positions[root] / ratio, max_groups) : 0u;
+            } else {
+                (void)parents;
+                (void)seqs;
+                comp = cg;
+            }
+        }
         sm.my_comp[tid] = comp;
         u32 same = ok ? (slots[m] == slots[m0 + r0] ? 1u : 0u) : 1u;
         for (u32 o = 1u; o < 8u; o <<= 1u) {
@@ -102,7 +142,11 @@ static __device__ __forceinline__ bool gi_qt_init(
         }
     }
     prim::block_sync();
-    return sm.max_comp >= group_topk && sm.j_begin < sm.max_comp;
+    if constexpr (TREE) {
+        return sm.j_begin < sm.max_comp;
+    } else {
+        return sm.max_comp >= group_topk && sm.j_begin < sm.max_comp;
+    }
 }
 
 template <typename SM>
@@ -116,11 +160,15 @@ static __device__ __forceinline__ void gi_qt_pass_begin(
     prim::block_sync();
 }
 
-template <typename SM>
+template <typename SM, bool TREE>
 static __device__ __forceinline__ bool gi_qt_active(
     const SM& sm, u32 warp, u32 pass, u32 my_comp, u32 group_topk, u32 j0) {
-    return sm.same_slot ? (my_comp >= group_topk && j0 < my_comp)
-                        : (warp == pass && my_comp >= group_topk && j0 < my_comp);
+    if constexpr (TREE) {
+        (void)group_topk;
+        return (sm.same_slot || warp == pass) && j0 < my_comp;
+    } else {
+        return (sm.same_slot || warp == pass) && my_comp >= group_topk && j0 < my_comp;
+    }
 }
 
 static __device__ __forceinline__ void gi_qt_load_k_fp8(
@@ -208,23 +256,25 @@ static __device__ __forceinline__ void gi_qt_reduce_store(
     }
 }
 
-template <typename SM, typename LoadQ, typename LoadK, typename ScoreTile>
+template <typename SM, bool TREE, typename LoadQ, typename LoadK, typename ScoreTile>
 static __device__ __forceinline__ void gi_qt_run(
-    SM& sm, const u32* slots, const u32* positions, float* scores, u32 m0, u32 nm, u32 max_groups,
-    u32 ratio, u32 group_topk, u32 tile_groups, LoadQ&& load_q, LoadK&& load_k,
-    ScoreTile&& score_tile) {
+    SM& sm, const u32* slots, const u32* positions, const u32* parents, float* scores, u32 m0,
+    u32 nm, u32 seqs, u32 max_groups, u32 ratio, u32 group_topk, u32 tile_groups, LoadQ&& load_q,
+    LoadK&& load_k, ScoreTile&& score_tile) {
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
     u32 r0 = 0u;
-    if (!gi_qt_init(
-            sm, slots, positions, m0, nm, max_groups, ratio, group_topk, tile_groups, tid, r0))
+    if (!gi_qt_init<SM, TREE>(
+            sm, slots, positions, parents, m0, nm, seqs, max_groups, ratio, group_topk,
+            tile_groups, tid, r0))
         return;
     u32 lm = r0 + warp;
     u32 rg = lane >> 2u;
     u32 t = lane & 3u;
     u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
-    if (my_comp >= group_topk && sm.j_begin < my_comp) {
+    bool q_active = TREE ? (sm.j_begin < my_comp) : (my_comp >= group_topk && sm.j_begin < my_comp);
+    if (q_active) {
         load_q(m0 + lm, rg, t, lane);
     }
     u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
@@ -239,7 +289,7 @@ static __device__ __forceinline__ void gi_qt_run(
             u32 nst = st ^ 1u;
             bool has_next = (j0 + 32u < sm.j_lim);
             if (has_next) load_k(nst, j0 + 32u, tid);
-            if (gi_qt_active(sm, warp, pass, my_comp, group_topk, j0)) {
+            if (gi_qt_active<SM, TREE>(sm, warp, pass, my_comp, group_topk, j0)) {
                 float acc[8];
                 score_tile(st, m0 + lm, rg, t, lane, krow0, acc);
                 gi_qt_reduce_store(
@@ -252,16 +302,18 @@ static __device__ __forceinline__ void gi_qt_run(
     }
 }
 
+template <bool TREE>
 static __device__ __forceinline__ void gi_score_tc_body(
     gi_qt_smem& sm, const void* q, const void* hw, const void* grp,
-    const u32* slots, const u32* positions, float* scores,
-    const u32* page_table, u32 m0, u32 nm, u32 max_groups,
+    const u32* slots, const u32* positions, const u32* parents, float* scores,
+    const u32* page_table, u32 m0, u32 nm, u32 seqs, u32 max_groups,
     u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
     u32 qr[8][4];
     float w0 = 0.0f, w8 = 0.0f;
-    gi_qt_run(
-        sm, slots, positions, scores, m0, nm, max_groups, ratio, group_topk, tile_groups,
+    gi_qt_run<gi_qt_smem, TREE>(
+        sm, slots, positions, parents, scores, m0, nm, seqs, max_groups, ratio, group_topk,
+        tile_groups,
         [&](u32 m, u32 rg, u32 t, u32) {
             u32 col = t << 1u;
             u64 qbase = u64(m) * u64(heads) * 128ull;
@@ -390,17 +442,19 @@ static __device__ __forceinline__ void gi_mma_mx8_16h(
     for (u32 u = 0u; u < 8u; u++) acc[u] = first ? part[u] : (acc[u] + part[u]);
 }
 
+template <bool TREE>
 static __device__ __forceinline__ void gi_score_mx8_body(
     gi_qt_mx8_smem& sm, const void* q, const void* hw, const void* grp,
-    const u32* slots, const u32* positions, float* scores,
-    const u32* page_table, u32 m0, u32 nm, u32 max_groups,
+    const u32* slots, const u32* positions, const u32* parents, float* scores,
+    const u32* page_table, u32 m0, u32 nm, u32 seqs, u32 max_groups,
     u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16) {
     u32 qr[2][4][4];
     u32 qsc[2][4];
     float w0[2] = {}, w8[2] = {};
-    gi_qt_run(
-        sm, slots, positions, scores, m0, nm, max_groups, ratio, group_topk, tile_groups,
+    gi_qt_run<gi_qt_mx8_smem, TREE>(
+        sm, slots, positions, parents, scores, m0, nm, seqs, max_groups, ratio, group_topk,
+        tile_groups,
         [&](u32 m, u32 rg, u32 t, u32 lane) {
             gi_load_q_mx8(
                 q, hw, m, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], qsc[0], w0[0], w8[0]);
@@ -438,10 +492,11 @@ static __device__ __forceinline__ void gi_score_mx8_body(
 }
 #endif
 
+template <bool TREE>
 static __device__ __forceinline__ void gi_score_gen_body(
     const void* q, const void* hw, const void* grp,
-    const u32* slots, const u32* positions, float* scores,
-    const u32* page_table, u32 m0, u32 nm, u32 max_groups,
+    const u32* slots, const u32* positions, const u32* parents, float* scores,
+    const u32* page_table, u32 m0, u32 nm, u32 seqs, u32 max_groups,
     u32 ratio, u32 heads, u32 dim, u32 group_topk, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
     u32 lm = blockIdx.y;
@@ -450,8 +505,18 @@ static __device__ __forceinline__ void gi_score_gen_body(
     u32 cur_g = positions[m] / ratio;
     u32 complete = (cur_g < max_groups) ? cur_g : max_groups;
     if (complete < group_topk) return;
+    u32 lim = complete;
+    if constexpr (TREE) {
+        u32 root = gi_tree_root(slots, parents, m, seqs);
+        if (root == 0xFFFFFFFFu) return;
+        u32 bg = positions[root] / ratio;
+        lim = (bg < max_groups) ? bg : max_groups;
+    } else {
+        (void)parents;
+        (void)seqs;
+    }
     u32 g = blockIdx.x * 128u + threadIdx.x;
-    if (g >= complete) return;
+    if (g >= lim) return;
     u32 slot = slots[m];
     u32 row_w = dim / ratio;
     u64 goff = kv_row_at(page_table, slot, g * ratio, ctx_param, page_shift) * u64(row_w);
@@ -534,6 +599,40 @@ static __device__ __forceinline__ void gi_radix_select(
         prim::block_sync();
     }
     thr = sm.s_prefix;
+}
+
+template <typename Emit>
+static __device__ __forceinline__ void gi_radix_emit(
+    gi_topk_smem& sm, const float* sc, u32 complete, u32 cur_g, u32 take, u32 tid, Emit emit) {
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 thr = 0u;
+    gi_radix_select(sm, sc, complete, take, tid, warp, lane, thr);
+    u32 cnt = 0u;
+    for (int pass = 0; pass < 2 && cnt < take; pass++) {
+        for (u32 g0 = 0u; g0 < complete && cnt < take; g0 += 256u) {
+            u32 g = g0 + tid;
+            u32 ord = (g < complete) ? gi_f32_order(sc[g]) : 0u;
+            u32 hit = (g < complete && (pass == 0 ? ord > thr : ord == thr)) ? 1u : 0u;
+            u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
+            u32 w_off = __popc(bmask & ((1u << lane) - 1u));
+            if (lane == 31u) sm.s_scan[warp] = __popc(bmask);
+            prim::block_sync();
+            u32 w_base = 0u;
+            for (u32 w = 0u; w < warp; w++) w_base += sm.s_scan[w];
+            u32 tile_tot = 0u;
+            for (u32 w = 0u; w < 8u; w++) tile_tot += sm.s_scan[w];
+            if (hit != 0u) {
+                u32 slot_i = cnt + w_base + w_off;
+                if (slot_i < take) emit(slot_i, g);
+            }
+            cnt += tile_tot;
+            prim::block_sync();
+        }
+    }
+    if (tid == 0u) {
+        emit((cnt < take) ? cnt : take, cur_g);
+    }
 }
 
 #endif

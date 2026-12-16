@@ -309,43 +309,12 @@ static __device__ __forceinline__ void gi_topk_body(
     }
     u32 take = (group_topk > 1u) ? (group_topk - 1u) : 0u;
     const float* sc = scores + u64(lm) * u64(max_groups);
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 thr = 0u;
-    gi_radix_select(sm, sc, complete, take, tid, warp, lane, thr);
-    u32 cnt = 0u;
-    for (int pass = 0; pass < 2 && cnt < take; pass++) {
-        for (u32 g0 = 0u; g0 < complete && cnt < take; g0 += 256u) {
-            u32 g = g0 + tid;
-            u32 ord = (g < complete) ? gi_f32_order(sc[g]) : 0u;
-            u32 hit = (g < complete && (pass == 0 ? ord > thr : ord == thr)) ? 1u : 0u;
-            u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
-            u32 w_off = __popc(bmask & ((1u << lane) - 1u));
-            if (lane == 31u) sm.s_scan[warp] = __popc(bmask);
-            prim::block_sync();
-            u32 w_base = 0u;
-            for (u32 w = 0u; w < warp; w++) w_base += sm.s_scan[w];
-            u32 tile_tot = 0u;
-            for (u32 w = 0u; w < 8u; w++) tile_tot += sm.s_scan[w];
-            if (hit != 0u) {
-                u32 slot_i = cnt + w_base + w_off;
-                if (slot_i < take) {
-                    u32 base = slot_i * ratio;
-                    for (u32 sub = 0u; sub < ratio; sub++) {
-                        if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
-                    }
-                }
-            }
-            cnt += tile_tot;
-            prim::block_sync();
-        }
-    }
-    if (tid == 0u) {
-        u32 base = (cnt < take ? cnt : take) * ratio;
+    gi_radix_emit(sm, sc, complete, cur_g, take, tid, [&](u32 slot_i, u32 g) {
+        u32 base = slot_i * ratio;
         for (u32 sub = 0u; sub < ratio; sub++) {
-            if (base + sub < cand_topk) dst[base + sub] = cur_g * ratio + sub;
+            if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
         }
-    }
+    });
 }
 
 #define GI_BATCH_THREADS 256
@@ -367,9 +336,9 @@ static __device__ __forceinline__ void gi_topk_body(
         if (mode == 0u) {                                                                          \
             SCORE_BODY;                                                                            \
         } else if (mode == 1u) {                                                                   \
-            gi_score_gen_body(q, hw, grp, slots, positions, scores, page_table, m0, nm,            \
-                              max_groups, ratio, heads, dim, group_topk, ctx_param, page_shift,    \
-                              q_bf16, hw_bf16, g_bf16);                                            \
+            gi_score_gen_body<false>(q, hw, grp, slots, positions, nullptr, scores, page_table,    \
+                                     m0, nm, 0u, max_groups, ratio, heads, dim, group_topk,        \
+                                     ctx_param, page_shift, q_bf16, hw_bf16, g_bf16);              \
         } else {                                                                                   \
             gi_topk_body(sm.topk, scores, positions, out, m0, nm, max_groups, ratio, group_topk,   \
                          cand_topk);                                                               \
@@ -379,22 +348,22 @@ static __device__ __forceinline__ void gi_topk_body(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define GI_MX8_SM_TY gi_qt_mx8_smem
 #define GI_MX8_SCORE_CALL                                                                          \
-    gi_score_mx8_body(sm.score, q, hw, grp, slots, positions, scores, page_table, m0, nm,          \
-                      max_groups, ratio, heads, group_topk, tile_groups, ctx_param, page_shift,    \
-                      q_bf16, hw_bf16)
+    gi_score_mx8_body<false>(sm.score, q, hw, grp, slots, positions, nullptr, scores, page_table,  \
+                             m0, nm, 0u, max_groups, ratio, heads, group_topk, tile_groups,        \
+                             ctx_param, page_shift, q_bf16, hw_bf16)
 #else
 #define GI_MX8_SM_TY gi_qt_smem
 #define GI_MX8_SCORE_CALL                                                                          \
-    gi_score_tc_body(sm.score, q, hw, grp, slots, positions, scores, page_table, m0, nm,           \
-                     max_groups, ratio, heads, group_topk, tile_groups, ctx_param, page_shift,     \
-                     q_bf16, hw_bf16, g_bf16)
+    gi_score_tc_body<false>(sm.score, q, hw, grp, slots, positions, nullptr, scores, page_table,   \
+                            m0, nm, 0u, max_groups, ratio, heads, group_topk, tile_groups,         \
+                            ctx_param, page_shift, q_bf16, hw_bf16, g_bf16)
 #endif
 
 GI_BATCH_ENTRY(
     tessera_group_batch, gi_qt_smem,
-    gi_score_tc_body(sm.score, q, hw, grp, slots, positions, scores, page_table, m0, nm,
-                     max_groups, ratio, heads, group_topk, tile_groups, ctx_param, page_shift,
-                     q_bf16, hw_bf16, g_bf16))
+    gi_score_tc_body<false>(sm.score, q, hw, grp, slots, positions, nullptr, scores, page_table,
+                            m0, nm, 0u, max_groups, ratio, heads, group_topk, tile_groups,
+                            ctx_param, page_shift, q_bf16, hw_bf16, g_bf16))
 GI_BATCH_ENTRY(tessera_group_batch_mx8, GI_MX8_SM_TY, GI_MX8_SCORE_CALL)
 
 #endif
