@@ -9,6 +9,7 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Plan, Shape, Source, lower};
 use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs};
+use tessera_rule_cases::testing::{rows_times, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
@@ -222,6 +223,13 @@ fn delta_dec_lowering() {
         .parse("cuda_delta_dec_fast:dec_max_rows=0")
         .unwrap();
     assert_ne!(kname(&g_prod, 6, &off), "cuda_delta_dec_fast");
+    // Plan Rows, not site rows, scopes the knob.
+    let g2x = rows_times(g_prod.clone(), 2);
+    for (sc, hit) in [(4, false), (8, true)] {
+        let k = format!("cuda_delta_dec_fast:dec_max_rows=0,rows={sc}..{sc}");
+        let fast = kname(&g2x, 4, &tuned(&dev, &[k])) == "cuda_delta_dec_fast";
+        assert_eq!(fast, hit, "rows={sc}");
+    }
 
     let (g_bf, d_mx) = (
         delta_graph_typed(30, [24, 8, 128, 128], 32, DType::Bf16, false),

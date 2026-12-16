@@ -3,10 +3,9 @@
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, ByBackend, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read,
-    Shape, Source, Step, T, Tree, load_key, sites,
+    Shape, Source, Step, T, Tree, load_key, plan_target, sites,
 };
 
 const DEC_MAX_ROWS: usize = 32;
@@ -254,11 +253,7 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && s.seqs > 0
         && (s.seqs >= 5 || s.heads >= 8);
     let rows = s.rows.most();
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, plan_target(tree, rows));
     let wide = rows >= tune.wide_min_rows() && s.width.is_multiple_of(32);
     let blocks = s
         .seqs

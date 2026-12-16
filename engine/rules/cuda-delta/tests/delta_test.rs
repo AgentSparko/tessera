@@ -5,13 +5,13 @@ use tessera_cuda_delta as _;
 use tessera_kernels as _;
 
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{DType::Bf16 as Bf, DimExpr, DimName::Rows, Graph, TensorType};
+use tessera_graph::{DType::Bf16 as Bf, DimName::Rows, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, knob_faults, lower};
 use tessera_registry::module::bare_bounds;
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
-use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, tuned};
+use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, rows_times, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
@@ -107,19 +107,7 @@ fn cuda_delta_launch_knobs() {
     chk(&g64, 64, "delta:cdl_c64_groups=7", "CDL_C64_GROUPS 7");
     let gs = ssm_nem(2, 64);
     chk(&gs, 4, "delta:cdl_dec_groups=2", "CDL_DEC_GROUPS 2");
-    let mut g2x = ragged_delta(2, [4, 2, 128, 128], 128);
-    let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
-    let dbl = |ty: &mut TensorType| {
-        for d in &mut ty.shape.0 {
-            if *d == DimExpr::from(Rows) {
-                *d = r2.clone();
-            }
-        }
-    };
-    for p in &mut g2x.entries[0].inputs {
-        dbl(&mut p.ty);
-    }
-    g2x.nodes.iter_mut().for_each(|n| dbl(&mut n.ty));
+    let g2x = rows_times(ragged_delta(2, [4, 2, 128, 128], 128), 2);
     for (sc, hit) in [(4, true), (8, false)] {
         let d = tuned(&sm121, &[format!("delta:cdl_dec_groups=2,rows={sc}..{sc}")]);
         assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 2\n"), hit);

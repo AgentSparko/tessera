@@ -2,7 +2,7 @@
 
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::{DType, DimName, Graph, Op};
+use tessera_graph::{DType, DimExpr, DimName, Graph, Op};
 use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Plan, Settings, Shape, Source, Step, lower};
@@ -61,6 +61,21 @@ pub fn retyped(mut g: Graph, dt: DType, out: DType) -> Graph {
         .for_each(|p| p.ty.dtype = dt);
     for n in g.nodes.iter_mut().filter(|n| n.ty.dtype == DType::F32) {
         n.ty.dtype = [out, dt][usize::from(matches!(n.op, Op::Input { .. }))];
+    }
+    g
+}
+
+/// `g` with each `Rows` dim scaled by `n`.
+pub fn rows_times(mut g: Graph, n: u64) -> Graph {
+    let rows = DimExpr::from(DimName::Rows);
+    let scaled = DimExpr::Mul(Box::new(rows.clone()), Box::new(n.into()));
+    let types = g.entries[0].inputs.iter_mut().map(|p| &mut p.ty);
+    for ty in types.chain(g.nodes.iter_mut().map(|n| &mut n.ty)) {
+        for d in &mut ty.shape.0 {
+            if *d == rows {
+                *d = scaled.clone();
+            }
+        }
     }
     g
 }
