@@ -11,10 +11,13 @@ use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
 use tessera_engine_hooks::sample::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, Sampling, Target, accept, prompt_lp_chunk,
-    take_lp,
 };
 use tessera_engine_hooks::{
-    Error, Event, GumbelKey, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob,
+    Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, prefill_len,
+    split_len,
+};
+pub(crate) use tessera_speculate_core::follow::{
+    FNV_SEED, LoopState, SoloKept, fnv_u32, solo_cap, solo_max_ctx, span, take_one,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
@@ -33,32 +36,6 @@ const SPEC_REQ_GUIDED_TAG: u32 = 5;
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
 
-/// Initial FNV-1a seed for cross-rank determinism digests.
-pub(crate) const FNV_SEED: u32 = 2166136261;
-
-/// Mixes `v` into an FNV-1a digest `h`.
-pub(crate) fn fnv_u32(h: &mut u32, v: u32) {
-    for b in v.to_le_bytes() {
-        *h = (*h ^ b as u32).wrapping_mul(16777619);
-    }
-}
-
-/// Appends rows for `tokens` at positions from `start`.
-pub(crate) fn span(
-    rows: &mut Vec<Row>,
-    slot: u32,
-    start: usize,
-    tokens: impl IntoIterator<Item = u32>,
-) {
-    for (i, token) in tokens.into_iter().enumerate() {
-        rows.push(Row {
-            slot,
-            token,
-            position: (start + i) as u32,
-        });
-    }
-}
-
 /// Speculative request with chunk limit, coupling, cap, and tree config.
 pub(crate) struct SpecReq {
     pub(crate) request: Request,
@@ -67,25 +44,6 @@ pub(crate) struct SpecReq {
     pub(crate) draft_temp_cap: Option<f32>,
     pub(crate) tree: Option<TreeConfig>,
     pub(crate) guided: bool,
-}
-
-/// Mapped context limit for slot zero on fixed-pool paged targets.
-pub(crate) fn solo_max_ctx(target: &dyn Hooks) -> usize {
-    let ctx = target.context();
-    target
-        .lanes()
-        .filter(|l| (target.slots() > 1 && l.shared()) || l.split() || l.tiered())
-        .map_or(ctx, |l| ctx.min(l.kv_pages() * l.page))
-}
-
-/// Maps slot zero for a shared paged pool.
-fn solo_cap(target: &mut dyn Hooks) -> usize {
-    let ctx = target.context();
-    match target.lanes_mut() {
-        Some(lanes) if lanes.shared() => ctx.min(lanes.map_solo()),
-        Some(lanes) => ctx.min(lanes.pages() * lanes.page),
-        None => ctx,
-    }
 }
 
 /// Validates a request and broadcasts its header once to followers.
@@ -280,29 +238,6 @@ pub(crate) fn follow_loop<T>(
     }
 }
 
-struct LoopState {
-    stats: SpecStats,
-    sim_emitted: usize,
-    stopped: bool,
-    hash: u32,
-    sampler: Sampler,
-}
-
-impl LoopState {
-    /// Takes `id`, and moves the thinking limit past it.
-    fn take(
-        &mut self,
-        request: &Request,
-        (id, lp): (u32, Option<TokenLogprob>),
-        lead: bool,
-        emit: &mut dyn FnMut(Event) -> bool,
-    ) -> Option<Reason> {
-        self.sampler.saw(&[id]);
-        let counts = (&mut self.stats.emitted, &mut self.stopped);
-        take_lp(request, &mut self.sim_emitted, counts, id, lp, lead, emit)
-    }
-}
-
 /// Draft start, anchor and remaining tokens.
 type DraftMeta = (usize, u32, usize);
 /// Verify start, spec counts, commit rows and verify ms.
@@ -400,6 +335,11 @@ pub(crate) trait SoloDraft {
     ) -> ((usize, usize), (usize, usize)) {
         ((spec_n, spec_acc), (0, 0))
     }
+
+    /// Slot zero's kept rows, when prefix reuse is on.
+    fn kept(&mut self) -> Option<&mut SoloKept> {
+        None
+    }
 }
 
 /// Shared SPMD speculative decode loop for one sequence.
@@ -480,10 +420,10 @@ pub(crate) fn run_solo<D: SoloDraft>(
             None => raw_step.min(n).max(1),
         };
         let need_taps = request.max_tokens.saturating_sub(st.sim_emitted) > 1;
-        let mut pos = 0usize;
+        let (mut pos, split) = drafter.kept().map_or((0, 0), |k| (k.skip, k.split(n)));
         let (id, lp, taps) = if let Some(top_n) = request.prompt_logprobs {
             loop {
-                let len = step.min(n - pos);
+                let len = split_len(n, pos, step.min(n - pos), split);
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 let rem = request.max_tokens.saturating_sub(st.sim_emitted);
@@ -514,6 +454,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                         drafter.on_chunk(target, pos, &prompt, len, taps.expect("taps"))?;
                     }
                     pos += len;
+                    if let Some(k) = drafter.kept() {
+                        k.save(target, pos, n)?;
+                    }
                     continue;
                 }
                 if !plan.need_gen {
@@ -544,12 +487,12 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 break (id, lp, taps);
             }
         } else {
-            let end = match guided.is_some() || sampling {
-                true => n - 1,
-                false => (n - 1) / step * step,
-            };
-            while pos < end {
-                let len = step.min(end - pos);
+            let greedy = guided.is_none() && !sampling;
+            loop {
+                let len = split_len(n, pos, prefill_len(n, pos, step, greedy), split);
+                if pos + len == n {
+                    break;
+                }
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 if need_taps {
@@ -559,6 +502,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                     target.fill_local(&rows)?;
                 }
                 pos += len;
+                if let Some(k) = drafter.kept() {
+                    k.save(target, pos, n)?;
+                }
             }
             let mut last_rows = Vec::with_capacity(n - pos);
             span(&mut last_rows, 0, pos, prompt[pos..].iter().copied());
@@ -583,6 +529,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 (ids[0], None, taps)
             }
         };
+        if let Some(k) = drafter.kept() {
+            k.feed(prompt.iter().copied(), n);
+        }
         let mut anchor = if let Some(g) = &mut guided {
             if lead {
                 fnv_u32(&mut st.hash, id);
@@ -626,6 +575,11 @@ pub(crate) fn run_solo<D: SoloDraft>(
         if !ranked && st.stopped {
             return Ok(st.stats);
         }
+        let max_ctx = solo_max_ctx(target);
+        let fixed = guided.as_ref().map_or(0, |g| g.queue().len());
+        if let Some(k) = drafter.kept().filter(|_| n + fixed < max_ctx) {
+            k.save(target, n, n)?;
+        }
         let taps = taps.expect("taps when more tokens follow");
         let at = Prefilled {
             pos,
@@ -636,7 +590,6 @@ pub(crate) fn run_solo<D: SoloDraft>(
         let mut state = drafter.init(target, at)?;
         let mut start = n;
         let mut round = 0usize;
-        let max_ctx = solo_max_ctx(target);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
@@ -675,6 +628,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                     drafter.advance(target, &mut state, meta, verified, &mut discard, None)?;
                 } else {
                     target.fill_local(&rows)?;
+                }
+                if let Some(k) = drafter.kept() {
+                    k.feed(rows.iter().map(|r| r.token), start + take_n);
                 }
                 start += take_n;
                 anchor = chunk[take_n - 1];
@@ -913,6 +869,10 @@ pub(crate) fn run_solo<D: SoloDraft>(
             if has_spec {
                 target.commit(accepted + 1)?;
             }
+            if let Some(k) = drafter.kept() {
+                let fed = verify[..=accepted].iter().map(|r| r.token);
+                k.feed(fed, start + verify.len());
+            }
             let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
             let (spec_n, spec_acc) = (plan.spec_count(), plan.spec_accepted(accepted));
             if lead && !st.stopped && spec_n > 0 {
@@ -962,21 +922,4 @@ pub(crate) fn run_solo<D: SoloDraft>(
     }
     target.sync(st.stopped, st.hash)?;
     Ok(st.stats)
-}
-
-/// Takes answer token `id`, and moves the guide past it.
-fn take_one(
-    guided: &mut Option<GuidedSeq>,
-    request: &Request,
-    st: &mut LoopState,
-    (id, lp): (u32, Option<TokenLogprob>),
-    lead: bool,
-    emit: &mut dyn FnMut(Event) -> bool,
-) -> Option<Reason> {
-    let Some(g) = guided else {
-        return st.take(request, (id, lp), lead, emit);
-    };
-    g.take_one(id, lp, request.logprobs, |tok, tlp| {
-        st.take(request, (tok, tlp), lead, emit)
-    })
 }

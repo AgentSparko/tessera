@@ -1,6 +1,7 @@
 //! DFlash speculative decoding over a target and drafter.
 
 use crate::batch_spec::tuned::draft_temp_cap_of;
+use crate::solo::SoloKept;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{run_dflash_req, spec_entry};
 use crate::suffix::{MtpPolicy, SuffixCfg};
@@ -19,6 +20,7 @@ pub struct Speculate<'a> {
     draft_temp_cap: Option<f32>,
     dflash_overlap: bool,
     tree: Option<TreeConfig>,
+    kept: Option<SoloKept>,
 }
 
 impl<'a> Speculate<'a> {
@@ -44,6 +46,7 @@ impl<'a> Speculate<'a> {
             draft_temp_cap: None,
             dflash_overlap: true,
             tree: None,
+            kept: None,
         })
     }
 
@@ -77,6 +80,17 @@ impl<'a> Speculate<'a> {
         let live = read_live(&self.boot_spec, &|k, n| self.target.knob(k, n));
         self.set_live(live);
     }
+
+    /// Keeps rows for follow-up prompts. Gives whether reuse is on.
+    pub fn reuse(&mut self) -> bool {
+        let t = &*self.target;
+        let paged = t.lanes().is_some();
+        if t.rank().is_some() || paged || (t.stateful() && !t.exact_tail_reusable()) {
+            return false;
+        }
+        self.kept = Some(SoloKept::new(t));
+        true
+    }
 }
 
 type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool);
@@ -99,7 +113,7 @@ spec_entry!(
     draft_temp_cap = draft_temp_cap,
     tree = tree,
     |s, t, req, pol, emit| {
-        let (sp, ov) = (&mut s.policy.spec, s.dflash_overlap);
-        run_dflash_req(t, s.drafter, sp, req, (pol, ov), emit)
+        let (sp, ov, kept) = (&mut s.policy.spec, s.dflash_overlap, s.kept.as_mut());
+        run_dflash_req(t, s.drafter, sp, req, (pol, ov), kept, emit)
     }
 );

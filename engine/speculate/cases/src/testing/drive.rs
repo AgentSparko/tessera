@@ -106,6 +106,10 @@ fn solo<'a>(
     d: &'a mut Drafters,
 ) -> Box<dyn Solo + 'a> {
     let chunk = side.chunk.map(|c| c.of(page));
+    assert!(
+        !case.reuse || case.drafter.kind == Kind::Dflash,
+        "reuse unsupported here"
+    );
     match case.drafter.kind {
         Kind::Mtp => {
             unsupported(side, true, true, false);
@@ -122,6 +126,7 @@ fn solo<'a>(
         Kind::Dflash => {
             unsupported(side, false, true, false);
             let mut s = Speculate::new(target, d.dflash.as_mut().unwrap()).unwrap();
+            assert!(!case.reuse || s.reuse(), "{}: no reuse", case.name);
             if let Some(len) = side.spec_len {
                 s = s.with_spec_len(spec_len(len, CostModel::dflash()));
             }

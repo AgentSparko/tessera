@@ -1,6 +1,6 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
-use crate::solo::{DraftProposal, Prefilled, SoloDraft, SpecReq, run_solo, solo_max_ctx};
+use crate::solo::{DraftProposal, Prefilled, SoloDraft, SoloKept, SpecReq, run_solo, solo_max_ctx};
 pub(crate) use crate::solo::{FNV_SEED, fnv_u32, span};
 use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
@@ -119,6 +119,7 @@ struct DFlashCtx<'a> {
     tree: Option<TreeConfig>,
     timing: DFlashTiming,
     last_anchor: Option<u32>,
+    kept: Option<&'a mut SoloKept>,
 }
 
 impl<'a> DFlashCtx<'a> {
@@ -128,10 +129,12 @@ impl<'a> DFlashCtx<'a> {
         policy: &SpecLen,
         req: &SpecReq,
         (pol, overlap): (MtpPolicy, bool),
+        kept: Option<&'a mut SoloKept>,
     ) -> Self {
-        let drop = dr
-            .sliding_window()
-            .map_or(0, |w| req.request.tokens.len().saturating_sub(w));
+        let skip = kept.as_ref().map_or(0, |k| k.skip);
+        let drop = dr.sliding_window().map_or(skip, |w| {
+            req.request.tokens.len().saturating_sub(w).max(skip)
+        });
         let mapped = solo_max_ctx(t);
         let max_rows = req
             .chunk
@@ -162,6 +165,7 @@ impl<'a> DFlashCtx<'a> {
             tree,
             timing: DFlashTiming::new(t.rank(), req.guided, policy),
             last_anchor: None,
+            kept,
         }
     }
 
@@ -272,6 +276,10 @@ impl SoloDraft for DFlashCtx<'_> {
         spec_acc: usize,
     ) -> ((usize, usize), (usize, usize)) {
         st.suffix.split_counts(spec_n, spec_acc)
+    }
+
+    fn kept(&mut self) -> Option<&mut SoloKept> {
+        self.kept.as_deref_mut()
     }
 
     fn on_chunk(
@@ -551,14 +559,23 @@ pub(crate) fn run_dflash_req(
     policy: &mut SpecLen,
     req: SpecReq,
     (mut pol, overlap): (MtpPolicy, bool),
+    mut kept: Option<&mut SoloKept>,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
     pol.suffix = pol.suffix.when(!req.guided && req.request.min_tokens == 0);
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);
-    let mut ctx = DFlashCtx::new(target, drafter, policy, &req, (pol, overlap));
+    if let Some(k) = kept.as_deref_mut()
+        && k.admit(target, &req.request)? > 0
+    {
+        let _ = emit(Event::Kept(k.skip));
+    }
+    let mut ctx = DFlashCtx::new(target, drafter, policy, &req, (pol, overlap), kept);
     let res = run_solo(target, &mut ctx, req, emit);
+    if let Some(k) = ctx.kept.take() {
+        k.retire(target, res.is_ok());
+    }
     let timing = ctx.timing;
     let _ = drafter.drain_overlap();
     drop_all_stages(drafter);

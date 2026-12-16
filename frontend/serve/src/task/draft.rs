@@ -716,6 +716,9 @@ fn serve_dflash(
             )?
         } else {
             let mut s = dflash_solo(o, (engine, &mut drafter), &sl)?;
+            if reuse && !s.reuse() && load.on("--reuse-prefix") {
+                eprintln!("warning: prefix reuse is off for one slot on this target");
+            }
             let next = |s: &mut Speculate<'_>| serve_tuned(settings, &mut jobs, tuner, "dflash", s);
             drain_live(&mut s, (tuner, &mut current), next, |s, r| {
                 s.apply_knobs(&r.shape)

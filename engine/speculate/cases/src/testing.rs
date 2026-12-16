@@ -161,9 +161,14 @@ fn check_shards(case: &Case, built: &Built, d: &build::Drafters) {
 
 /// Each request with its stop, and its greedy events.
 fn greedy(case: &Case, built: &Built, baseline: &mut Engine) -> (Vec<Request>, Vec<Vec<Event>>) {
-    let (mut asks, mut wants) = (Vec::new(), Vec::new());
+    let (mut asks, mut wants): (Vec<Request>, Vec<Vec<Event>>) = (Vec::new(), Vec::new());
     for ask in &case.asks {
-        let tokens = prompt(&ask.prompt, built.page);
+        let mut tokens = prompt(&ask.prompt, built.page);
+        if ask.extends {
+            let last = asks.last().expect("an ask");
+            let answer = collect_ids(wants.last().expect("a want"));
+            tokens = [&last.tokens[..], &answer[..], &tokens[..]].concat();
+        }
         let make = || Request {
             tokens: tokens.clone(),
             max_tokens: ask.max_tokens,

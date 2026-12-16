@@ -40,7 +40,7 @@ cases!(
     batch_mtp_paged: [apart, reused],
     batch_mtp_paged_ranked: [reused],
     batch_mtp_ranked: [follower_chunked, follower_knobs],
-    dflash_matches_greedy: [plain, chunked],
+    dflash_matches_greedy: [plain, chunked, reused],
     dflash_tp_pairs: [toy, dflash2, kfly, dspark],
     dflash_variants: [mla_zeroed, dflash2_mla, kfly, dspark, dspark_kimi],
     dual_tp_matches_baseline: [dual_tp],
@@ -57,6 +57,6 @@ cases!(
     mtp_tp_pairs: [dense_tp, moe_tp, ling],
     solo_mtp_paged: [paged],
     stateful_batch_dflash: [one, three, one_paged16, three_paged16],
-    stateful_qwen4: [dflash_guided, mtp_moe, mtp_moe_batch, mtp_dense, mtp_dense_batch],
+    stateful_qwen4: [dflash_reused, dflash_reused_full, dflash_guided, mtp_moe, mtp_moe_batch, mtp_dense, mtp_dense_batch],
     taps_before_final_layer: [four_layers],
 );

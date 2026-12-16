@@ -22,5 +22,20 @@
       {"prompt": [3, 9, 4, 11, 2, 7, 5, 1, 8, 6, 3, 10, 4], "max_tokens": 1},
       {"prompt": [3, 9, 4, 11, 2, 7, 5, 1, 8, 6, 3, 10, 4], "max_tokens": 8}
     ]
+  },
+  {
+    "name": "reused",
+    "model": {"family": "decoder", "context": {"rows": 48}, "taps": [1, 2]},
+    "drafter": {"kind": "dflash"},
+    "seeds": [103, 107],
+    "modes": ["single"],
+    "side": {"chunk": {"rows": 6}},
+    "reuse": true,
+    "asks": [
+      {"prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1}, "max_tokens": 6},
+      {"prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1}, "max_tokens": 6},
+      {"prompt": [6, 2, 5, 1], "max_tokens": 6, "extends": true}
+    ],
+    "want": {"kept_counts": [0, 19, 25]}
   }
 ]

@@ -1,5 +1,37 @@
 [
   {
+    "name": "dflash_reused",
+    "model": {"family": "qwen4", "ple": true, "context": {"rows": 32}},
+    "drafter": {"kind": "dflash", "unnormed": true},
+    "seeds": [13, 29],
+    "modes": ["single"],
+    "side": {"chunk": {"rows": 3}},
+    "reuse": true,
+    "asks": [
+      {"prompt": [1, 3, 5, 2, 4, 6], "max_tokens": 7},
+      {"prompt": [1, 3, 5, 2, 4, 6], "max_tokens": 7},
+      {"prompt": [7, 1], "max_tokens": 1, "extends": true},
+      {"prompt": [1, 3, 5, 2, 4, 6, 7], "max_tokens": 6},
+      {"prompt": [5], "max_tokens": 6, "extends": true}
+    ],
+    "want": {"kept_counts": [0, 5, 12, 6, 12]}
+  },
+  {
+    "name": "dflash_reused_full",
+    "model": {"family": "qwen4", "ple": true, "context": {"rows": 32}},
+    "drafter": {"kind": "dflash", "unnormed": true},
+    "seeds": [13, 29],
+    "modes": ["single"],
+    "side": {"chunk": {"rows": 3}},
+    "reuse": true,
+    "asks": [
+      {"prompt": [1, 3, 5, 2, 4, 6], "max_tokens": 7},
+      {"prompt": {"len": {"rows": 19}, "mul": 1, "add": 0, "modulo": 7, "base": 1}, "max_tokens": 4, "extends": true},
+      {"prompt": [1, 3, 5, 2, 4, 6, 7], "max_tokens": 6}
+    ],
+    "want": {"kept_counts": [0, 12, 6]}
+  },
+  {
     "name": "dflash_guided",
     "model": {"family": "qwen4", "masked": true, "ple": true, "context": {"rows": 16}},
     "drafter": {"kind": "dflash", "unnormed": true},

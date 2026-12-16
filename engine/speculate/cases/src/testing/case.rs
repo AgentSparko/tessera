@@ -219,6 +219,9 @@ pub struct Ask {
     /// Batch only: steps to run before this request joins.
     #[serde(default)]
     pub after_steps: Option<usize>,
+    /// The prompt follows the last ask's prompt and greedy answer.
+    #[serde(default)]
+    pub extends: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
