@@ -1,10 +1,10 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
-use crate::trellis_metal::{
-    BLOCK, GUESS, THREADS as TURN_THREADS, TrellisTune, fixed, group_draft, max_pick_tiles,
-};
+use crate::trellis_metal::{GUESS, TrellisTune, fixed, group_draft, grouped_accepts, grouped_load};
 use crate::trellis_picked_sk::MetalTurnIn;
 use tessera_graph::Order;
+use tessera_linear::io::{BLOCK, THREADS};
+use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
@@ -19,7 +19,6 @@ const SOURCE: &str = concat!(
 );
 /// Rows of one tile, as `TM_TX_ROWS` in the kernel.
 pub(crate) const ROWS: usize = 64;
-const THREADS: usize = 256;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 /// Group memory: shared weights/output union plus row ids.
@@ -82,7 +81,7 @@ fn source(entry: &'static str) -> Source {
     guess = GUESS,
     accepts = form.name() == "f32",
     emits = crate::f32_only,
-    needs = Needs::metal(TURN_THREADS, 0),
+    needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
     source = fixed("tm_pick_turn_x"),
     launches = turn_launches,
@@ -98,10 +97,10 @@ struct PickTurn {
 }
 
 fn turn_load(t: &PickTurn, _: usize) -> Option<Load> {
-    let tiles = max_pick_tiles(t.rows, t.count, t.bm);
+    let tiles = max_tiles(t.rows, t.count, t.bm);
     Some(Load {
-        threads: (t.k / BLOCK) * tiles * TURN_THREADS,
-        group: TURN_THREADS,
+        threads: (t.k / BLOCK) * tiles * THREADS,
+        group: THREADS,
         trips: 1.0,
         reads: vec![
             (4 * (t.rows / t.repeat) * t.k) as f64,
@@ -115,7 +114,7 @@ fn turn_load(t: &PickTurn, _: usize) -> Option<Load> {
 }
 
 fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
-    let tiles = max_pick_tiles(t.rows, t.count, t.bm);
+    let tiles = max_tiles(t.rows, t.count, t.bm);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -125,7 +124,7 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     for c in [t.rows, t.k, t.count, t.repeat, t.bm] {
         args.push(Arg::count(c));
     }
-    let shape = Shape::grid((t.k / BLOCK, tiles), TURN_THREADS);
+    let shape = Shape::grid((t.k / BLOCK, tiles), THREADS);
     vec![Launch { args, shape }]
 }
 
@@ -167,7 +166,7 @@ pub(crate) fn tx_rows(turn_in: MetalTurnIn, reads: Vec<Read>, a8: u32) -> Draft 
 
 /// Hoisted rotation draft for grouped prefill tiles of height `bm`.
 pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
-    let tiles = max_pick_tiles(site.rows, site.count, bm);
+    let tiles = max_tiles(site.rows, site.count, bm);
     let turn = PickTurn {
         rows: site.rows,
         k: site.k,
@@ -215,11 +214,7 @@ struct PickedTrellisTx {
 }
 
 fn tx_accepts(p: &PickedTrellisTx, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        2 => form.name() == "f32",
-        i if i == p.turned_at => form.name() == "f32",
-        _ => p.site.accepts(input, form),
-    }
+    grouped_accepts(&p.site, Some(p.turned_at), input, form)
 }
 
 fn tx_needs() -> Needs {
@@ -230,31 +225,8 @@ fn tx_needs() -> Needs {
 }
 
 fn tx_load(p: &PickedTrellisTx, _: usize) -> Option<Load> {
-    let s = p.site;
-    let tiles = max_pick_tiles(s.rows, s.count, ROWS);
-    let active = s.count * s.rows.div_ceil(s.count.max(1)).div_ceil(ROWS);
-    let out = s.rows * s.n;
-    let mut reads = vec![
-        s.form.bytes(active * s.n * s.k) as f64,
-        (2 * tiles * ROWS * s.k) as f64,
-        (4 * (1 + 3 * tiles + s.rows)) as f64,
-        (4 * active * s.n) as f64,
-    ];
-    match s.post {
-        1 => reads.push((4 * s.n) as f64),
-        2 | 4 | 7 => reads.push((4 * out) as f64),
-        _ => {}
-    }
-    let mut load = Load {
-        threads: (s.n / BLOCK) * tiles * THREADS,
-        group: THREADS,
-        trips: (s.k / BLOCK) as f64,
-        reads,
-        written: (4 * out) as f64,
-        flight: 1024.0,
-        ..Load::default()
-    };
-    load.trip.tensor_flops = mma_flops(&s, ROWS, ROWS, &load);
+    let mut load = grouped_load(&p.site, ROWS, true);
+    load.trip.tensor_flops = mma_flops(&p.site, ROWS, ROWS, &load);
     Some(load)
 }
 
@@ -269,7 +241,7 @@ pub(crate) fn mma_flops(s: &Coded, bm: usize, step: usize, load: &Load) -> f64 {
 }
 
 fn tx_launches(p: &PickedTrellisTx, step: &Step) -> Vec<Launch> {
-    let tiles = max_pick_tiles(p.site.rows, p.site.count, ROWS);
+    let tiles = max_tiles(p.site.rows, p.site.count, ROWS);
     let mut args = p.site.args(step, p.bits, p.book);
     args.push(Arg::value(&p.site.cap));
     args.push(step.read(p.turned_at));

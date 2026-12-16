@@ -1,13 +1,13 @@
 //! Decode and split-K reduction for picked trellis experts on Metal.
 
-use crate::trellis_metal::{
-    BLOCK, DEC_SMEM, EPI_BIAS, GUESS, MetalSite, THREADS, fixed, lut_smem, metal_form,
-};
+use crate::trellis_metal::{DEC_SMEM, EPI_BIAS, GUESS, MetalSite, PickedTune, fixed, lut_smem};
 use tessera_graph::Order;
+use tessera_linear::io::{BLOCK, THREADS};
+use tessera_linear::trellis_form::elem;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, Unscaled};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
-use tessera_mem::trellis::parse_mix_half;
+use tessera_mem::trellis::{parse_form_half, parse_mix_half};
 
 const REDUCE_THREADS: usize = 32;
 /// Split-K decode entries for books 0 to 4.
@@ -22,7 +22,7 @@ pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
         Some("bf16 picked input or output".into())
     } else if s.post > 7 {
         Some(format!("unsupported picked post {}", s.post))
-    } else if metal_form(name).is_none() && parse_mix_half(name).is_none() {
+    } else if parse_form_half(name).is_none() && parse_mix_half(name).is_none() {
         Some(format!("unsupported trellis form {name}"))
     } else if matches!(s.post, 3 | 4 | 6 | 7) {
         Some(format!(
@@ -34,33 +34,28 @@ pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
     }
 }
 
-/// Tuning parameters for split-K picked decode.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SplitConfig {
-    pub(crate) splits: Option<usize>,
-    pub(crate) goal: usize,
-    pub(crate) min_k: usize,
-    pub(crate) cap: usize,
-}
-
 /// Chooses the K-split factor for picked expert decode.
-pub(crate) fn split_k_picked(cfg: SplitConfig, rows: usize, n: usize, k: usize) -> usize {
+pub(crate) fn split_k_picked(tune: PickedTune<'_>, rows: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
         return 1;
     }
-    if let Some(s) = cfg.splits {
+    if let Some(s) = tune.dec_splits() {
         return s.min(ibs);
     }
-    if k < cfg.min_k {
+    if k < tune.dec_split_min_k() {
         return 1;
     }
-    let base = (n / BLOCK) * rows;
-    if base >= cfg.goal {
+    let (base, goal, cap) = (
+        (n / BLOCK) * rows,
+        tune.dec_split_goal(),
+        tune.dec_split_cap(),
+    );
+    if base >= goal {
         return 1;
     }
-    let want = cfg.goal.div_ceil(base.max(1)).clamp(1, cfg.cap).min(ibs);
-    (2..=ibs.min(cfg.cap))
+    let want = goal.div_ceil(base.max(1)).clamp(1, cap).min(ibs);
+    (2..=ibs.min(cap))
         .filter(|d| ibs.is_multiple_of(*d))
         .min_by_key(|d| (d.abs_diff(want), *d < want))
         .unwrap_or(want)
@@ -98,9 +93,10 @@ pub(crate) struct PickedTrellisMetal {
 }
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
-    match (p.site.turned, p.book) {
-        (true, 0..=4) => book_row!("pickmix")[p.book as usize],
-        _ => "tm_picked_gen",
+    if p.site.turned {
+        book_row!("pickmix")[p.book as usize]
+    } else {
+        "tm_picked_gen"
     }
 }
 
@@ -303,14 +299,14 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
         reads.push((4 * n) as f64);
     }
     if (r.epi & EPI_BIAS) != 0 {
-        reads.push((io_bytes(r.bias_bf16) * n) as f64);
+        reads.push((elem(r.bias_bf16) * n) as f64);
     }
     Some(Load {
         threads: (n / BLOCK) * m.div_ceil(64) * THREADS,
         group: THREADS,
         trips: r.splits as f64,
         reads,
-        written: (io_bytes(r.y_bf16) * m * n) as f64,
+        written: (elem(r.y_bf16) * m * n) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -376,7 +372,7 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
     let [m, k] = t.shape;
     let m_out = turn_in_rows(t);
     let th = turn_in_threads(m, t.swiz);
-    let mut reads = vec![(io_bytes(t.x_bf16) * m * k) as f64];
+    let mut reads = vec![(elem(t.x_bf16) * m * k) as f64];
     if t.turned {
         reads.push((4 * k) as f64);
     }
@@ -408,10 +404,6 @@ pub(crate) fn io(bf16: bool) -> &'static str {
     if bf16 { "bf16" } else { "f32" }
 }
 
-pub(crate) fn io_bytes(bf16: bool) -> usize {
-    if bf16 { 2 } else { 4 }
-}
-
 pub(crate) fn bf16_flag(name: &str) -> Option<bool> {
     [false, true].into_iter().find(|&b| io(b) == name)
 }
@@ -432,7 +424,7 @@ pub(crate) fn find_unscaled(
     let Some(mid_bf16) = bf16_flag(tree.node(at).form.name()) else {
         return Some(Err(format!("output form {}", tree.node(at).form.name())));
     };
-    let Some((bits, book)) = metal_form(form.name()) else {
+    let Some((bits, book)) = parse_form_half(form.name()) else {
         return Some(Err(format!("unsupported trellis form {}", form.name())));
     };
     let [n, k] = tree.node(w).shape[..] else {

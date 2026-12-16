@@ -1,7 +1,8 @@
 //! Grouped Metal 4 `matmul2d` prefill for BF16 MoE experts.
 
-use crate::trellis_metal::{group_draft, max_pick_tiles};
+use crate::trellis_metal::group_draft;
 use tessera_graph::Order;
+use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 
 const SOURCE: &str = include_str!("moe_tensor.metal");
@@ -65,7 +66,7 @@ fn tx_needs() -> Needs {
 
 fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
     let s = k.shape;
-    let tiles = max_pick_tiles(s.rows, s.count, BM);
+    let tiles = max_tiles(s.rows, s.count, BM);
     let active = s.count * s.rows.div_ceil(s.count.max(1)).div_ceil(BM);
     let groups = s.n.div_ceil(BN) * tiles;
     let mut load = Load {
@@ -89,7 +90,7 @@ fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
 
 fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
     let s = k.shape;
-    let tiles = max_pick_tiles(s.rows, s.count, BM);
+    let tiles = max_tiles(s.rows, s.count, BM);
     let shape = Shape::grid((s.n.div_ceil(BN), tiles), THREADS);
     let args = s.args(step);
     vec![Launch { args, shape }]
