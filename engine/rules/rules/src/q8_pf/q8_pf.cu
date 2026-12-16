@@ -26,12 +26,10 @@ TESSERA_FN u32 q8pf_swiz(u32 idx) {
     return ((idx >> 1u) & 3u) << 3u;
 }
 
-TESSERA_FN _Float16 q8pf_f16_safe(float x) {
-    return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
-}
-
 TESSERA_FN u32 q8pf_pack2(float a, float b) {
-    return __builtin_bit_cast(u32, f16x2{q8pf_f16_safe(a), q8pf_f16_safe(b)});
+    float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
+    float cb = __builtin_amdgcn_fmed3f(b, -65504.0f, 65504.0f);
+    return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(ca, cb));
 }
 
 TESSERA_FN f16_frag q8pf_load_frag(const short row_p[Q8PF_BK], u32 sw, u32 kk, u32 lane) {
@@ -47,22 +45,26 @@ TESSERA_FN f16_frag q8pf_load_frag(const short row_p[Q8PF_BK], u32 sw, u32 kk, u
 #endif
 }
 
-TESSERA_FN void q8pf_store_w(u16 rw_sc, uint4 rw0, uint4 rw1, short s_w[Q8PF_BN][Q8PF_BK], u32 tid) {
+TESSERA_FN void q8pf_unpack_blk(u16 rw_sc, uint4 rw0, uint4 rw1, short* row_dst, u32 k0, u32 rsw) {
     _Float16 hsc = __builtin_bit_cast(_Float16, rw_sc);
     f16x2 vsc = {hsc, hsc};
-    u32 rsw = q8pf_swiz(tid);
+    f16x2 vbias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
     u32 ws[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
-    auto p2 = [&](u32 w4, u32 sh) {
-        f16x2 v = {static_cast<_Float16>(static_cast<signed char>(w4 >> sh)),
-                   static_cast<_Float16>(static_cast<signed char>(w4 >> (sh + 8u)))};
-        return __builtin_bit_cast(u32, v * vsc);
+    auto p2 = [&](u32 u, u32 sel) {
+        u32 bits = __builtin_amdgcn_perm(0x00640064u, u, sel);
+        return __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, bits) + vbias) * vsc);
     };
 #pragma unroll
     for (u32 q = 0u; q < 4u; q++) {
-        u32 a = ws[q * 2u], b = ws[q * 2u + 1u];
-        *reinterpret_cast<uint4*>(&s_w[tid][(q * 8u) ^ rsw]) =
-            make_uint4(p2(a, 0u), p2(a, 16u), p2(b, 0u), p2(b, 16u));
+        u32 a = ws[q * 2u] ^ 0x80808080u, b = ws[q * 2u + 1u] ^ 0x80808080u;
+        *reinterpret_cast<uint4*>(&row_dst[(k0 + q * 8u) ^ rsw]) =
+            make_uint4(p2(a, 0x04010400u), p2(a, 0x04030402u), p2(b, 0x04010400u),
+                       p2(b, 0x04030402u));
     }
+}
+
+TESSERA_FN void q8pf_store_w(u16 rw_sc, uint4 rw0, uint4 rw1, short s_w[Q8PF_BN][Q8PF_BK], u32 tid) {
+    q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[tid], 0u, q8pf_swiz(tid));
 }
 
 TESSERA_FN float q8pf_act(float v, u32 mode, float a, float b) {
@@ -207,6 +209,164 @@ TESSERA_FN void q8pf_run(const float* __restrict__ x, const u8* __restrict__ w,
 Q8PF_ENTRY(16)
 Q8PF_ENTRY(32)
 Q8PF_ENTRY(64)
+
+namespace {
+
+constexpr u32 Q8MPF_BM = 64u;
+constexpr u32 Q8MPF_BN = 128u;
+constexpr u32 Q8MPF_BK = 64u;
+
+TESSERA_FN u32 q8mpf_swiz(u32 idx) {
+    return (idx & 7u) << 3u;
+}
+
+TESSERA_FN void q8mpf_swizzle(u32 group_m, u32& bm, u32& bn) {
+    if (group_m <= 1u) {
+        bn = blockIdx.x;
+        bm = blockIdx.y;
+        return;
+    }
+    u32 lin = blockIdx.y * gridDim.x + blockIdx.x;
+    u32 m_tiles = gridDim.y, n_tiles = gridDim.x;
+    u32 grp_sz = group_m * n_tiles;
+    u32 grp = lin / grp_sz, rem = lin - grp * grp_sz;
+    u32 m0 = grp * group_m;
+    u32 gm = (m_tiles - m0 < group_m) ? (m_tiles - m0) : group_m;
+    bn = rem / gm;
+    bm = m0 + (rem - bn * gm);
+}
+
+TESSERA_FN void q8mpf_stage_x(const float4 rx[4], short s_x[Q8MPF_BM][Q8MPF_BK], u32 tid) {
+    u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
+#pragma unroll
+    for (u32 s = 0u; s < 4u; s++) {
+        u32 rl = s * 16u + tr;
+        *reinterpret_cast<uint2*>(&s_x[rl][tc ^ q8mpf_swiz(rl)]) =
+            make_uint2(q8pf_pack2(rx[s].x, rx[s].y), q8pf_pack2(rx[s].z, rx[s].w));
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
+    const float* __restrict__ x, u32 count, u32 m, u32 k, u32 group_m, u32 use_nt,
+    const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2,
+    const u8* __restrict__ w3, const u8* __restrict__ w4, const u8* __restrict__ w5,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
+    float* __restrict__ y3, float* __restrict__ y4, float* __restrict__ y5,
+    u32 te0, u32 te1, u32 te2, u32 te3, u32 te4, u32 te5,
+    u32 n0, u32 n1, u32 n2, u32 n3, u32 n4, u32 n5,
+    u32 md0, u32 md1, u32 md2, u32 md3, u32 md4, u32 md5,
+    float a0, float a1, float a2, float a3, float a4, float a5,
+    float b0, float b1, float b2, float b3, float b4, float b5) {
+    u32 bm, bn;
+    q8mpf_swizzle(group_m, bm, bn);
+
+    const u8* ws[6] = {w0, w1, w2, w3, w4, w5};
+    float* ys[6] = {y0, y1, y2, y3, y4, y5};
+    u32 tes[6] = {te0, te1, te2, te3, te4, te5};
+    u32 ns[6] = {n0, n1, n2, n3, n4, n5};
+    u32 mds[6] = {md0, md1, md2, md3, md4, md5};
+    float as[6] = {a0, a1, a2, a3, a4, a5};
+    float bs[6] = {b0, b1, b2, b3, b4, b5};
+
+    u32 idx = 0u, prev_t = 0u;
+#pragma unroll
+    for (u32 i = 0u; i < 6u; i++) {
+        if (i < count && bn >= tes[i]) {
+            idx = i + 1u;
+            prev_t = tes[i];
+        }
+    }
+    if (idx >= count) return;
+
+    const u8* __restrict__ w = ws[idx];
+    float* __restrict__ y = ys[idx];
+    u32 n = ns[idx], mode = mds[idx];
+    float pa = as[idx], pb = bs[idx];
+
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 r0 = bm * Q8MPF_BM, c0 = (bn - prev_t) * Q8MPF_BN, ng = k >> 5u;
+    u32 wm_id = warp >> 2u, wn_id = warp & 3u, lane16 = lane & 15u;
+    u32 sw = q8mpf_swiz(lane16);
+    u32 cl = tid >> 1u, part = tid & 1u, col = c0 + cl, k0 = part << 5u;
+    u32 rsw = q8mpf_swiz(cl);
+
+    v8f acc[2][2] = {};
+    alignas(16) __shared__ short s_x[Q8MPF_BM][Q8MPF_BK];
+    alignas(16) __shared__ short s_w[Q8MPF_BN][Q8MPF_BK];
+
+    if (ng > 0u) {
+        bool full_m = (r0 + Q8MPF_BM <= m), full_n = (c0 + Q8MPF_BN <= n);
+        float4 rx[4];
+        uint4 rw0 = make_uint4(0u, 0u, 0u, 0u), rw1 = make_uint4(0u, 0u, 0u, 0u);
+        u16 rw_sc = 0u;
+        u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
+
+        auto fetch = [&](u32 gb) {
+            u32 kb = gb << 5u;
+#pragma unroll
+            for (u32 s = 0u; s < 4u; s++) {
+                u32 row = r0 + s * 16u + tr;
+                rx[s] = (full_m || row < m)
+                    ? *reinterpret_cast<const float4*>(x + u64(row) * k + kb + tc)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            u32 g = gb + part;
+            if ((full_n && gb + 2u <= ng) || (col < n && g < ng)) {
+                const u8* bp = w + (u64(col) * ng + g) * Q8PF_BLK;
+                __builtin_memcpy(&rw_sc, bp, 2u);
+                __builtin_memcpy(&rw0, bp + 2u, 16u);
+                __builtin_memcpy(&rw1, bp + 18u, 16u);
+            } else {
+                rw_sc = 0u;
+                rw0 = rw1 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+
+        fetch(0u);
+        q8mpf_stage_x(rx, s_x, tid);
+        q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
+        prim::lds_barrier();
+
+        for (u32 g = 0u; g < ng; g += 2u) {
+            if (g + 2u < ng) fetch(g + 2u);
+#pragma clang loop unroll(disable)
+            for (u32 kk = 0u; kk < Q8MPF_BK; kk += 16u) {
+                prim::wmma_kstep<2u, 2u, true>(s_x, s_w, wm_id, wn_id, lane, sw, kk, acc);
+            }
+            if (g + 2u < ng) {
+                prim::lds_barrier();
+                q8mpf_stage_x(rx, s_x, tid);
+                q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
+                prim::lds_barrier();
+            }
+        }
+    }
+
+    u32 half_r = lane >> 4u;
+#pragma unroll
+    for (u32 mi = 0u; mi < 2u; mi++) {
+        u32 rm = r0 + (wm_id * 2u + mi) * 16u;
+#pragma unroll
+        for (u32 ni = 0u; ni < 2u; ni++) {
+            u32 oc = c0 + (wn_id * 2u + ni) * 16u + lane16;
+            if (oc < n) {
+#pragma unroll
+                for (u32 e = 0u; e < 8u; e++) {
+                    u32 row = rm + prim::wmma_row(half_r, e);
+                    if (row < m) {
+                        float v = acc[mi][ni][e];
+                        if (mode != 0u) v = q8pf_act(v, mode, pa, pb);
+                        u64 off = u64(row) * n + oc;
+                        if (use_nt != 0u) __builtin_nontemporal_store(v, y + off);
+                        else y[off] = v;
+                    }
+                }
+            }
+        }
+    }
+}
 
 #undef Q8PF_ENTRY
 #undef Q8PF_BOUNDS

@@ -1,5 +1,7 @@
 //! Narrow-N ROCm Q8_0 prefill WMMA GEMM.
 
+mod multi;
+
 use crate::bf16_multi::match_site;
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
@@ -12,9 +14,9 @@ use tessera_lower::{
 const SRC: &str = include_str!("q8_pf.cu");
 const BN: usize = 256;
 const BK: usize = 32;
-const THREADS: usize = 256;
+pub(super) const THREADS: usize = 256;
 
-tessera_device::device_module!(rocm_text = Rocm("q8_pf.kernel", SRC, &[]));
+tessera_device::device_module!(pub(super) rocm_text = Rocm("q8_pf.kernel", SRC, &[]));
 
 tessera_lower::knob_table! {
     kernel "rocm_q8_pf" as Q8PfTune;
