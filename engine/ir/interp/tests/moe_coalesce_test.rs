@@ -558,3 +558,147 @@ fn moe_region_bounds() {
     assert_eq!(shared_out.regions[1].start, NodeId(2));
     assert!(shared_out.regions[1].end < shared_out.regions[0].end);
 }
+
+#[test]
+fn gather_coalesce_parity() {
+    use tessera_graph::shard_with;
+    use tessera_interp::run_parts;
+
+    let build = |w0_n: u64, w1_n: u64, act: bool, kind: Composite| {
+        let mut g = Graph {
+            version: tessera_graph::VERSION,
+            dims: vec![Dim::fixed(Rows, 2), Dim::fixed(Hidden, 1024)],
+            weights: vec![
+                Weight {
+                    path: vec![PathSeg::Field("a".into())],
+                    ty: TensorType::new(
+                        vec![DimExpr::Const(w0_n), DimExpr::Dim(Hidden)],
+                        DType::F32,
+                    ),
+                },
+                Weight {
+                    path: vec![PathSeg::Field("b".into())],
+                    ty: TensorType::new(
+                        vec![DimExpr::Const(w1_n), DimExpr::Dim(Hidden)],
+                        DType::F32,
+                    ),
+                },
+            ],
+            kept: vec![],
+            nodes: vec![
+                Node {
+                    op: Op::Input { entry: 0, port: 0 },
+                    args: vec![],
+                    ty: TensorType::new([Rows, Hidden], DType::F32),
+                    numerics: None,
+                },
+                Node {
+                    op: Op::Weight(0),
+                    args: vec![],
+                    ty: TensorType::new(
+                        vec![DimExpr::Const(w0_n), DimExpr::Dim(Hidden)],
+                        DType::F32,
+                    ),
+                    numerics: None,
+                },
+                Node {
+                    op: Op::Weight(1),
+                    args: vec![],
+                    ty: TensorType::new(
+                        vec![DimExpr::Const(w1_n), DimExpr::Dim(Hidden)],
+                        DType::F32,
+                    ),
+                    numerics: None,
+                },
+            ],
+            entries: vec![],
+            regions: vec![],
+        };
+        let start = NodeId(g.nodes.len() as u32);
+        let mut push = |op, args, cols, num| {
+            let id = NodeId(g.nodes.len() as u32);
+            g.nodes.push(Node {
+                op,
+                args,
+                ty: TensorType::new(vec![DimExpr::Dim(Rows), DimExpr::Const(cols)], DType::F32),
+                numerics: num,
+            });
+            id
+        };
+        let m0 = push(
+            Op::Matmul,
+            vec![NodeId(0), NodeId(1)],
+            w0_n,
+            Some(Numerics::default()),
+        );
+        let a0 = if act {
+            push(
+                Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+                vec![m0],
+                w0_n,
+                None,
+            )
+        } else {
+            m0
+        };
+        let m1 = push(
+            Op::Matmul,
+            vec![NodeId(0), NodeId(2)],
+            w1_n,
+            Some(Numerics::default()),
+        );
+        let out = push(Op::View(View::Concat), vec![a0, m1], w0_n + w1_n, None);
+        let end = NodeId(g.nodes.len() as u32);
+        let reads = g.reads(start, end);
+        g.regions
+            .push(Region::new(kind, [start, end], reads, vec![out]));
+        let in_port = Port {
+            role: Role::Logits,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        };
+        let out_port = Output {
+            role: Role::Logits,
+            node: out,
+        };
+        g.entries.push(Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![in_port],
+            outputs: vec![out_port],
+        });
+        g
+    };
+    let ags = |gr: &Graph| {
+        gr.nodes
+            .iter()
+            .filter(|n| n.op == Op::Row(Row(vec![Stage::AllGather])))
+            .count()
+    };
+    let shares = |_: u32, _: &[usize], _: usize, c: usize| c.is_multiple_of(32);
+    let x = sample_f32(&[2, 1024], 0.3);
+    for (w0, w1, act, kind) in [
+        (896u64, 3584u64, true, Composite::Moe),
+        (1536, 576, false, Composite::Attention),
+    ] {
+        let g = build(w0, w1, act, kind);
+        let ws = vec![
+            sample_f32(&[w0 as usize, 1024], 1.1),
+            sample_f32(&[w1 as usize, 1024], 2.3),
+        ];
+        let want = run(&g, &ws, 0, std::slice::from_ref(&x)).unwrap();
+        let want_f = want[0].floats().unwrap();
+        for ranks in [4usize, 6] {
+            let parts = Parts::even(ranks);
+            let sh = shard_with(&g, &parts, &shares, MoeShard::Ep, 500_000).unwrap();
+            assert_eq!(ags(&sh.graph), 1, "expected 1 coalesced AG at TP={ranks}");
+            let got = run_parts(&sh.graph, &ws, 0, std::slice::from_ref(&x), &parts).unwrap();
+            let got_f = got[0].floats().unwrap();
+            assert_eq!(got_f.len(), want_f.len());
+            let max_d = got_f
+                .iter()
+                .zip(want_f)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_d < 1e-4, "TP={ranks} ({w0},{w1}) max_d={max_d}");
+        }
+    }
+}

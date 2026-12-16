@@ -517,6 +517,24 @@ fn pick_gather_groups(
     None
 }
 
+fn is_exported_gather(g: &Graph, id: NodeId) -> bool {
+    g.entries.iter().any(|e| {
+        e.outputs.iter().any(|o| {
+            let mut cur = o.node;
+            loop {
+                if cur == id {
+                    return true;
+                }
+                if matches!(g.node(cur).op, Op::View(View::Reshape(_))) {
+                    cur = g.node(cur).args[0];
+                } else {
+                    return false;
+                }
+            }
+        })
+    })
+}
+
 /// Coalesces sibling `AllGather` pairs sharing leading dims and region membership.
 pub(super) fn coalesce_gathers(out: &mut Graph, fit: &Fit) {
     if fit.parts.ranks() <= 1 {
@@ -526,7 +544,7 @@ pub(super) fn coalesce_gathers(out: &mut Graph, fit: &Fit) {
     while i < out.nodes.len() {
         let ag_a = NodeId(i as u32);
         i += 1;
-        if !is_gather(out.node(ag_a)) || !is_live(out, ag_a) {
+        if !is_gather(out.node(ag_a)) || !is_live(out, ag_a) || is_exported_gather(out, ag_a) {
             continue;
         }
         let pa = out.node(ag_a).args[0];
@@ -555,7 +573,7 @@ pub(super) fn coalesce_gathers(out: &mut Graph, fit: &Fit) {
         let ag_numerics = out.node(ag_a).numerics;
         for j in (ag_a.0 as usize + 1)..out.nodes.len() {
             let ag_b = NodeId(j as u32);
-            if !is_gather(out.node(ag_b)) || !is_live(out, ag_b) {
+            if !is_gather(out.node(ag_b)) || !is_live(out, ag_b) || is_exported_gather(out, ag_b) {
                 continue;
             }
             if out

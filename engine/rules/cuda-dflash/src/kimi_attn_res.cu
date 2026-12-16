@@ -55,6 +55,7 @@ constexpr u32 KAR_F_PROJ_BF16 = 1u << 3u;
 constexpr u32 KAR_F_ONORM_BF16 = 1u << 4u;
 constexpr u32 KAR_F_OUT_BF16 = 1u << 5u;
 constexpr u32 KAR_F_HAS_ONORM = 1u << 6u;
+constexpr u32 KAR_F_STATIC_W = 1u << 7u;
 
 TESSERA_FN float kar_warp_sum(float v) {
 #pragma unroll
@@ -191,46 +192,25 @@ TESSERA_FN void kar_warp_softmax(u32 lane, float sc, bool active, float (&s_wt)[
 }
 
 template <u32 WARPS>
-TESSERA_FN void kar_finish_scores(
-    const void* joined,
-    const void* last,
-    u64 j_row,
-    u64 l_base,
-    const void* res_norm,
-    const void* res_proj,
-    u32 prev,
-    u32 width,
-    u32 tid,
-    u32 sg,
-    u32 lane,
-    float inv_w,
-    float eps,
-    u32 flags,
-    const float (&red_dot)[WARPS][32],
-    const float (&red_sq)[WARPS][32],
-    float (&rms_red)[WARPS],
-    float (&s_wt)[32],
-    u32& s_bad_mask,
-    u32 w_bad) {
+TESSERA_FN void kar_write_warp_red(
+    float dot, float sq, u32 sg, u32 lane, u32 d, float (&red_dot)[WARPS][32],
+    float (&red_sq)[WARPS][32]) {
+    dot = kar_warp_sum(dot);
+    sq = kar_warp_sum(sq);
+    if (lane == 0u) {
+        red_dot[sg][d] = dot;
+        red_sq[sg][d] = sq;
+    }
+}
+
+template <u32 WARPS>
+TESSERA_FN void kar_resolve_scores(
+    const void* joined, const void* last, u64 j_row, u64 l_base, const void* res_norm,
+    const void* res_proj, u32 prev, u32 width, u32 tid, u32 sg, u32 lane, float inv_w, float eps,
+    u32 flags, float (&rms_red)[WARPS], float (&s_wt)[32], u32& s_bad_mask, bool active, float sc,
+    bool need_fb) {
     u32 depth = prev + 1u;
     if (sg == 0u) {
-        bool active = (lane < depth);
-        float sc = -3.402823466e38f;
-        bool need_fb = false;
-        if (active) {
-            float dot = 0.0f;
-            float sq = 0.0f;
-#pragma unroll
-            for (u32 w = 0u; w < WARPS; w++) {
-                dot += red_dot[w][lane];
-                sq += red_sq[w][lane];
-            }
-            need_fb = kar_score_needs_fallback(w_bad != 0u, dot, sq, inv_w, eps);
-            if (!need_fb) {
-                sc = dot * rsqrtf(sq * inv_w + eps);
-                s_wt[lane] = sc;
-            }
-        }
         u32 mask = __ballot_sync(0xffffffffu, need_fb);
         if (lane == 0u) s_bad_mask = mask;
         if (mask == 0u) kar_warp_softmax(lane, sc, active, s_wt);
@@ -253,12 +233,60 @@ TESSERA_FN void kar_finish_scores(
             prim::block_sync();
         }
         if (sg == 0u) {
-            bool active = (lane < depth);
-            float sc = active ? s_wt[lane] : -3.402823466e38f;
-            kar_warp_softmax(lane, sc, active, s_wt);
+            float fsc = active ? s_wt[lane] : -3.402823466e38f;
+            kar_warp_softmax(lane, fsc, active, s_wt);
         }
         prim::block_sync();
     }
+}
+
+template <u32 WARPS>
+TESSERA_FN void kar_finish_scores(
+    const void* joined,
+    const void* last,
+    u64 j_row,
+    u64 l_base,
+    const void* res_norm,
+    const void* res_proj,
+    u32 prev,
+    u32 width,
+    u32 tid,
+    u32 sg,
+    u32 lane,
+    float inv_w,
+    float eps,
+    u32 flags,
+    const float (&red_dot)[WARPS][32],
+    const float (&red_sq)[WARPS][32],
+    float (&rms_red)[WARPS],
+    float (&s_wt)[32],
+    u32& s_bad_mask,
+    u32 w_bad) {
+    bool active = (lane < prev + 1u);
+    float sc = -3.402823466e38f;
+    bool need_fb = false;
+    if (sg == 0u && active) {
+        float dot = 0.0f, sq = 0.0f;
+#pragma unroll
+        for (u32 w = 0u; w < WARPS; w++) {
+            dot += red_dot[w][lane];
+            sq += red_sq[w][lane];
+        }
+        need_fb = kar_score_needs_fallback(w_bad != 0u, dot, sq, inv_w, eps);
+        if (!need_fb) {
+            sc = dot * rsqrtf(sq * inv_w + eps);
+            s_wt[lane] = sc;
+        }
+    }
+    kar_resolve_scores<WARPS>(
+        joined, last, j_row, l_base, res_norm, res_proj, prev, width, tid, sg, lane, inv_w, eps,
+        flags, rms_red, s_wt, s_bad_mask, active, sc, need_fb);
+}
+
+template <u32 WARPS>
+TESSERA_FN float kar_out_inv(
+    float osq, u32 sg, u32 lane, float (&rms_red)[WARPS], float inv_w, float out_eps) {
+    return rsqrtf(kar_block_sum(osq, sg, lane, rms_red) * inv_w + out_eps);
 }
 
 TESSERA_FN void kar_emit_trips(
@@ -283,8 +311,7 @@ TESSERA_FN void kar_emit_trips(
             u32 c = (tid + t * KAR_TH) * 4u;
             if (c < width) osq += kar_dot4(ov[t], ov[t]);
         }
-        float tot_sq = kar_block_sum(osq, sg, lane, rms_red);
-        float inv_o = rsqrtf(tot_sq * inv_w + out_eps);
+        float inv_o = kar_out_inv(osq, sg, lane, rms_red, inv_w, out_eps);
         TESSERA_PDL_GO();
 #pragma unroll
         for (u32 t = 0u; t < KAR_TRIPS; t++) {
@@ -345,6 +372,8 @@ TESSERA_FN void kar_mix_reg(
         float4 gp[KAR_TRIPS];
         bool rn_bf16 = (flags & KAR_F_RNORM_BF16) != 0u;
         bool rp_bf16 = (flags & KAR_F_PROJ_BF16) != 0u;
+        bool static_w = (flags & KAR_F_STATIC_W) != 0u;
+        if (!static_w) TESSERA_PDL_WAIT();
         bool lane_ok = true;
 #pragma unroll
         for (u32 t = 0u; t < KAR_TRIPS; t++) {
@@ -359,7 +388,7 @@ TESSERA_FN void kar_mix_reg(
             }
         }
         if (__any_sync(0xffffffffu, !lane_ok) && lane == 0u) atomicOr(&s_w_bad, 1u);
-        TESSERA_PDL_WAIT();
+        if (static_w) TESSERA_PDL_WAIT();
         for (u32 d = 0u; d < prev; d++) {
             u64 j_off = j_row + u64(d) * u64(width);
             float d_dot = 0.0f;
@@ -373,12 +402,7 @@ TESSERA_FN void kar_mix_reg(
                     d_sq += kar_dot4(jv, jv);
                 }
             }
-            d_dot = kar_warp_sum(d_dot);
-            d_sq = kar_warp_sum(d_sq);
-            if (lane == 0u) {
-                red_dot[sg][d] = d_dot;
-                red_sq[sg][d] = d_sq;
-            }
+            kar_write_warp_red(d_dot, d_sq, sg, lane, d, red_dot, red_sq);
         }
         float p_dot = 0.0f;
         float p_sq = 0.0f;
@@ -391,12 +415,7 @@ TESSERA_FN void kar_mix_reg(
                 p_sq += kar_dot4(pv, pv);
             }
         }
-        p_dot = kar_warp_sum(p_dot);
-        p_sq = kar_warp_sum(p_sq);
-        if (lane == 0u) {
-            red_dot[sg][prev] = p_dot;
-            red_sq[sg][prev] = p_sq;
-        }
+        kar_write_warp_red(p_dot, p_sq, sg, lane, prev, red_dot, red_sq);
     }
     prim::block_sync();
     kar_finish_scores(
@@ -503,39 +522,40 @@ TESSERA_FN void kar_v8_score_depth(
     }
 }
 
+TESSERA_FN float kar_v8_sq(
+    const float4 (&ov_lo)[KAR_SLOTS], const float4 (&ov_hi)[KAR_SLOTS], u32 tid, u32 width) {
+    float osq = 0.0f;
+#pragma unroll
+    for (u32 s = 0u; s < KAR_SLOTS; s++) {
+        u32 c = (tid + s * KAR_V8_TH) * 8u;
+        if (c < width) osq += kar_dot4(ov_lo[s], ov_lo[s]) + kar_dot4(ov_hi[s], ov_hi[s]);
+    }
+    return osq;
+}
+
 TESSERA_FN void kar_v8_emit(
     const void* out_norm, void* out, u64 l_base, u32 width, u32 tid, u32 sg, u32 lane, float inv_w,
     float out_eps, u32 flags, const float4 (&ov_lo)[KAR_SLOTS], const float4 (&ov_hi)[KAR_SLOTS],
     float (&rms_red)[KAR_V8_WARPS]) {
     bool o_bf16 = (flags & KAR_F_OUT_BF16) != 0u;
-    if ((flags & KAR_F_HAS_ONORM) != 0u) {
-        bool on_bf16 = (flags & KAR_F_ONORM_BF16) != 0u;
-        float osq = 0.0f;
+    bool has_onorm = (flags & KAR_F_HAS_ONORM) != 0u;
+    float inv_o = has_onorm
+        ? kar_out_inv(kar_v8_sq(ov_lo, ov_hi, tid, width), sg, lane, rms_red, inv_w, out_eps)
+        : 1.0f;
+    TESSERA_PDL_GO();
+    bool on_bf16 = (flags & KAR_F_ONORM_BF16) != 0u;
 #pragma unroll
-        for (u32 s = 0u; s < KAR_SLOTS; s++) {
-            u32 c = (tid + s * KAR_V8_TH) * 8u;
-            if (c < width) osq += kar_dot4(ov_lo[s], ov_lo[s]) + kar_dot4(ov_hi[s], ov_hi[s]);
+    for (u32 s = 0u; s < KAR_SLOTS; s++) {
+        u32 c = (tid + s * KAR_V8_TH) * 8u;
+        if (c >= width) continue;
+        float4 lo = ov_lo[s], hi = ov_hi[s];
+        if (has_onorm) {
+            float4 ow0, ow1;
+            kar_load_w8(out_norm, c, on_bf16, ow0, ow1);
+            lo = kar_mul4(kar_scale4(lo, inv_o), ow0);
+            hi = kar_mul4(kar_scale4(hi, inv_o), ow1);
         }
-        float inv_o = rsqrtf(kar_block_sum(osq, sg, lane, rms_red) * inv_w + out_eps);
-        TESSERA_PDL_GO();
-#pragma unroll
-        for (u32 s = 0u; s < KAR_SLOTS; s++) {
-            u32 c = (tid + s * KAR_V8_TH) * 8u;
-            if (c < width) {
-                float4 ow0, ow1;
-                kar_load_w8(out_norm, c, on_bf16, ow0, ow1);
-                kar_store8(
-                    out, l_base + c, kar_mul4(kar_scale4(ov_lo[s], inv_o), ow0),
-                    kar_mul4(kar_scale4(ov_hi[s], inv_o), ow1), o_bf16);
-            }
-        }
-    } else {
-        TESSERA_PDL_GO();
-#pragma unroll
-        for (u32 s = 0u; s < KAR_SLOTS; s++) {
-            u32 c = (tid + s * KAR_V8_TH) * 8u;
-            if (c < width) kar_store8(out, l_base + c, ov_lo[s], ov_hi[s], o_bf16);
-        }
+        kar_store8(out, l_base + c, lo, hi, o_bf16);
     }
 }
 
@@ -576,6 +596,8 @@ TESSERA_FN void kar_v8_body(
         float4 gp_lo[KAR_SLOTS], gp_hi[KAR_SLOTS];
         bool rn_bf16 = (flags & KAR_F_RNORM_BF16) != 0u;
         bool rp_bf16 = (flags & KAR_F_PROJ_BF16) != 0u;
+        bool static_w = (flags & KAR_F_STATIC_W) != 0u;
+        if (!static_w) TESSERA_PDL_WAIT();
         bool lane_ok = true;
 #pragma unroll
         for (u32 s = 0u; s < KAR_SLOTS; s++) {
@@ -593,7 +615,7 @@ TESSERA_FN void kar_v8_body(
             }
         }
         if (__any_sync(0xffffffffu, !lane_ok) && lane == 0u) atomicOr(&s_w_bad, 1u);
-        TESSERA_PDL_WAIT();
+        if (static_w) TESSERA_PDL_WAIT();
 #if KAR_CACHE > 1
 #pragma unroll
         for (u32 d = 0u; d < KAR_CACHE - 1u; d++) {
@@ -756,12 +778,7 @@ KAR_ENTRY(kar_mix, KAR_BOUNDS, KAR_WARPS)
             d_dot += kar_dot4(kar_mul4(jv, rn), rp);
             d_sq += kar_dot4(jv, jv);
         }
-        d_dot = kar_warp_sum(d_dot);
-        d_sq = kar_warp_sum(d_sq);
-        if (lane == 0u) {
-            red_dot[sg][d] = d_dot;
-            red_sq[sg][d] = d_sq;
-        }
+        kar_write_warp_red(d_dot, d_sq, sg, lane, d, red_dot, red_sq);
     }
     {
         float p_dot = 0.0f;
@@ -776,12 +793,7 @@ KAR_ENTRY(kar_mix, KAR_BOUNDS, KAR_WARPS)
             p_sq += kar_dot4(pv, pv);
         }
         if (__any_sync(0xffffffffu, !lane_ok) && lane == 0u) atomicOr(&s_w_bad, 1u);
-        p_dot = kar_warp_sum(p_dot);
-        p_sq = kar_warp_sum(p_sq);
-        if (lane == 0u) {
-            red_dot[sg][prev] = p_dot;
-            red_sq[sg][prev] = p_sq;
-        }
+        kar_write_warp_red(p_dot, p_sq, sg, lane, prev, red_dot, red_sq);
     }
     prim::block_sync();
     kar_finish_scores(
@@ -798,8 +810,7 @@ KAR_ENTRY(kar_mix, KAR_BOUNDS, KAR_WARPS)
             }
             osq += kar_dot4(acc, acc);
         }
-        float tot_sq = kar_block_sum(osq, sg, lane, rms_red);
-        float inv_o = rsqrtf(tot_sq * inv_w + out_eps);
+        float inv_o = kar_out_inv(osq, sg, lane, rms_red, inv_w, out_eps);
         TESSERA_PDL_GO();
         for (u32 c = tid * 4u; c < width; c += KAR_TH * 4u) {
             float4 acc = kar_scale4(kar_load4(last, l_base + c, l_bf16), s_wt[prev]);
@@ -842,6 +853,8 @@ extern "C" __global__ KAR_V8_BOUNDS void kar_split_score(
     prim::block_sync();
     float4 gp_lo[KAR_SLOTS], gp_hi[KAR_SLOTS];
     bool rn_bf16 = (flags & KAR_F_RNORM_BF16) != 0u, rp_bf16 = (flags & KAR_F_PROJ_BF16) != 0u;
+    bool static_w = (flags & KAR_F_STATIC_W) != 0u;
+    if (!static_w) TESSERA_PDL_WAIT();
     bool lane_ok = true;
 #pragma unroll
     for (u32 s = 0u; s < KAR_SLOTS; s++) {
@@ -857,7 +870,7 @@ extern "C" __global__ KAR_V8_BOUNDS void kar_split_score(
         }
     }
     if (__any_sync(0xffffffffu, !lane_ok) && lane == 0u) atomicOr(&s_w_bad, 1u);
-    TESSERA_PDL_WAIT();
+    if (static_w) TESSERA_PDL_WAIT();
     for (u32 d = 0u; d < prev; d++) {
         kar_v8_score_depth<KarV8Slot>(
             joined, j_row + u64(d) * u64(width), d, col_lo, col_hi, tid, sg, lane, gp_lo, gp_hi,
@@ -895,11 +908,10 @@ extern "C" __global__ KAR_V8_BOUNDS void kar_split_finish(
     __shared__ float rms_red[KAR_V8_WARPS], s_wt[32];
     __shared__ u32 s_bad_mask;
 
-    u32 depth = prev + 1u;
+    bool active = (lane < prev + 1u);
+    float sc = -3.402823466e38f;
+    bool need_fb = false;
     if (sg == 0u) {
-        bool active = (lane < depth);
-        float sc = -3.402823466e38f;
-        bool need_fb = false;
         const float* rpart = part + u64(row) * u64(splits) * 65ull;
         bool w_bad = false;
         for (u32 sp = 0u; sp < splits; sp++) {
@@ -918,34 +930,10 @@ extern "C" __global__ KAR_V8_BOUNDS void kar_split_finish(
                 s_wt[lane] = sc;
             }
         }
-        u32 mask = __ballot_sync(0xffffffffu, need_fb);
-        if (lane == 0u) s_bad_mask = mask;
-        if (mask == 0u) kar_warp_softmax(lane, sc, active, s_wt);
     }
-    prim::block_sync();
-    u32 mask = s_bad_mask;
-    if (mask != 0u) {
-        bool j_bf16 = (flags & KAR_F_JOINED_BF16) != 0u;
-        bool l_bf16 = (flags & KAR_F_LAST_BF16) != 0u;
-        bool rn_bf16 = (flags & KAR_F_RNORM_BF16) != 0u;
-        bool rp_bf16 = (flags & KAR_F_PROJ_BF16) != 0u;
-        for (u32 d = 0u; d < depth; d++) {
-            if ((mask & (1u << d)) == 0u) continue;
-            const void* src = (d == prev) ? last : joined;
-            u64 base = (d == prev) ? l_base : (j_row + u64(d) * u64(width));
-            bool s_bf16 = (d == prev) ? l_bf16 : j_bf16;
-            kar_recompute_norm_first<KAR_V8_WARPS>(
-                src, base, res_norm, res_proj, width, tid, sg, lane, inv_w, res_eps, s_bf16,
-                rn_bf16, rp_bf16, rms_red, s_wt[d]);
-            prim::block_sync();
-        }
-        if (sg == 0u) {
-            bool active = (lane < depth);
-            float sc = active ? s_wt[lane] : -3.402823466e38f;
-            kar_warp_softmax(lane, sc, active, s_wt);
-        }
-        prim::block_sync();
-    }
+    kar_resolve_scores<KAR_V8_WARPS>(
+        joined, last, j_row, l_base, res_norm, res_proj, prev, width, tid, sg, lane, inv_w, res_eps,
+        flags, rms_red, s_wt, s_bad_mask, active, sc, need_fb);
 
     float4 ov_lo[KAR_SLOTS], ov_hi[KAR_SLOTS];
     float wp = s_wt[prev];

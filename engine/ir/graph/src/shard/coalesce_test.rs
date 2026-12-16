@@ -238,5 +238,23 @@ fn gathers_coalesce_tp4_tp6() {
             1,
             "MLA TP={ranks} should coalesce to 1 AG"
         );
+        // Exported sibling gathers stay uncoalesced to keep output pins.
+        let mut exp = build(1536, 576, false, Composite::Attention);
+        let (m0, m1) = (NodeId(3), NodeId(4));
+        exp.nodes.pop();
+        exp.regions[0].end = NodeId(exp.nodes.len() as u32);
+        exp.regions[0].outputs = vec![m0, m1];
+        exp.entries[0].outputs = vec![
+            Output {
+                role: Role::Logits,
+                node: m0,
+            },
+            Output {
+                role: Role::Logits,
+                node: m1,
+            },
+        ];
+        let s_exp = shard_with(&exp, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
+        assert_eq!(count_ag(&s_exp.graph), 2, "exported AGs must not coalesce");
     }
 }

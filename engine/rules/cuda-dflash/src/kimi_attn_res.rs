@@ -4,8 +4,8 @@ use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term,
-    Tree, define_prefix, load_key, prefixed,
+    Arg, Backend, Draft, Extent, GUESS, Home, Kernel, Launch, Load, Read, Shape, Source, Step, T,
+    Term, Tree, define_prefix, load_key, prefixed,
 };
 
 const LANES: usize = 32;
@@ -271,13 +271,17 @@ fn kar_source(k: &KimiAttnRes) -> Source {
     )
 }
 
-fn kar_accepts(k: &KimiAttnRes, input: usize, form: &dyn Stored) -> bool {
+fn kar_input_ok(flags: u8, input: usize, form: &dyn Stored) -> bool {
     let bit = match input {
         0..=3 => input as u8,
-        4 if k.has_onorm() => 4,
+        4 if (flags & F_HAS_ONORM) != 0 => 4,
         _ => return false,
     };
-    form_bf16(form) == Some(flag_bf16(k.flags, bit))
+    form_bf16(form) == Some(flag_bf16(flags, bit))
+}
+
+fn kar_accepts(k: &KimiAttnRes, input: usize, form: &dyn Stored) -> bool {
+    kar_input_ok(k.flags, input, form)
 }
 
 fn kar_emits(k: &KimiAttnRes, form: &dyn Stored) -> bool {
@@ -314,28 +318,49 @@ fn kar_launches(k: &KimiAttnRes, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
-    let outer = k.outer.most();
-    let threads = k.warps() * LANES;
+fn kar_mix_load(
+    flags: u8,
+    outer: usize,
+    prev: usize,
+    width: usize,
+    threads: usize,
+    group_bytes: usize,
+    extra_read: Option<f64>,
+) -> Option<Load> {
     let mut reads = vec![
-        flag_bytes(k.flags, 0, outer * k.prev * k.width),
-        flag_bytes(k.flags, 1, outer * k.width),
-        flag_bytes(k.flags, 2, k.width),
-        flag_bytes(k.flags, 3, k.width),
+        flag_bytes(flags, 0, outer * prev * width),
+        flag_bytes(flags, 1, outer * width),
+        flag_bytes(flags, 2, width),
+        flag_bytes(flags, 3, width),
     ];
-    if k.has_onorm() {
-        reads.push(flag_bytes(k.flags, 4, k.width));
+    if (flags & F_HAS_ONORM) != 0 {
+        reads.push(flag_bytes(flags, 4, width));
+    }
+    if let Some(extra) = extra_read {
+        reads.push(extra);
     }
     Some(Load {
         threads: outer * threads,
         group: threads,
-        trips: (k.prev + 1) as f64,
+        trips: (prev + 1) as f64,
         reads,
-        written: flag_bytes(k.flags, 5, outer * k.width),
+        written: flag_bytes(flags, 5, outer * width),
         flight: 256.0,
-        group_bytes: k.group_bytes() as f64,
+        group_bytes: group_bytes as f64,
         ..Load::default()
     })
+}
+
+fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
+    kar_mix_load(
+        k.flags,
+        k.outer.most(),
+        k.prev,
+        k.width,
+        k.warps() * LANES,
+        k.group_bytes(),
+        None,
+    )
 }
 
 struct KarSite {
@@ -537,13 +562,22 @@ fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
     let rn_bf16 = form_bf16(plain(tree.node(rn0).form))?;
     let rp_bf16 = form_bf16(plain(tree.node(rp0).form))?;
 
+    let is_static_w = |id| {
+        matches!(
+            tree.node(id).term,
+            Term::Leaf(Home::Weight(_) | Home::Part(..))
+        )
+    };
+    let static_w = is_static_w(rn0) && is_static_w(rp0);
+
     let flags = u8::from(j_bf16)
         | (u8::from(l_bf16) << 1)
         | (u8::from(rn_bf16) << 2)
         | (u8::from(rp_bf16) << 3)
         | (u8::from(on_bf16) << 4)
         | (u8::from(out_bf16) << 5)
-        | (u8::from(out_norm.is_some()) << 6);
+        | (u8::from(out_norm.is_some()) << 6)
+        | (u8::from(static_w) << 7);
 
     Some(KarSite {
         outer,
@@ -731,12 +765,7 @@ fn kar_split_finish_accepts(k: &KimiAttnResSplitFinish, input: usize, form: &dyn
     if input == part_idx {
         return form.name() == "f32";
     }
-    let bit = match input {
-        0..=3 => input as u8,
-        4 if k.has_onorm() => 4,
-        _ => return false,
-    };
-    form_bf16(form) == Some(flag_bf16(k.flags, bit))
+    kar_input_ok(k.flags, input, form)
 }
 
 fn kar_split_finish_emits(k: &KimiAttnResSplitFinish, form: &dyn Stored) -> bool {
@@ -777,27 +806,15 @@ fn kar_split_finish_launches(k: &KimiAttnResSplitFinish, step: &Step) -> Vec<Lau
 
 fn kar_split_finish_load(k: &KimiAttnResSplitFinish, _: usize) -> Option<Load> {
     let outer = k.outer.most();
-    let threads = k.v8.warps * LANES;
-    let mut reads = vec![
-        flag_bytes(k.flags, 0, outer * k.prev * k.width),
-        flag_bytes(k.flags, 1, outer * k.width),
-        flag_bytes(k.flags, 2, k.width),
-        flag_bytes(k.flags, 3, k.width),
-    ];
-    if k.has_onorm() {
-        reads.push(flag_bytes(k.flags, 4, k.width));
-    }
-    reads.push((4 * outer * k.splits * SPLIT_PART_STRIDE) as f64);
-    Some(Load {
-        threads: outer * threads,
-        group: threads,
-        trips: (k.prev + 1) as f64,
-        reads,
-        written: flag_bytes(k.flags, 5, outer * k.width),
-        flight: 256.0,
-        group_bytes: k.group_bytes() as f64,
-        ..Load::default()
-    })
+    kar_mix_load(
+        k.flags,
+        outer,
+        k.prev,
+        k.width,
+        k.v8.warps * LANES,
+        k.group_bytes(),
+        Some((4 * outer * k.splits * SPLIT_PART_STRIDE) as f64),
+    )
 }
 
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {

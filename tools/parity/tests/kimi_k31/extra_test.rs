@@ -105,15 +105,20 @@ fn release_ep_rows(rows: u64) {
         let p = lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
         let n = |k| p.steps.iter().filter(|s| s.kernel.name() == k).count();
         let (a, b) = (usize::from(rows <= 8), usize::from(rows == 1));
+        let kar = if rows <= 8 {
+            "kimi_attn_res_split_norm_cuda"
+        } else {
+            "kimi_attn_res_norm_cuda"
+        };
         let ks = [
             "shared_situ_cuda_mxfp8",
             "shared_down_add_cuda_mxfp8",
             "cuda_kda_bfa",
             "cuda_kda_decay",
-            "kimi_attn_res_norm_cuda",
+            kar,
             "join",
         ];
-        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69, 186, 31]);
+        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69, 186, 147]);
     }
 }
 

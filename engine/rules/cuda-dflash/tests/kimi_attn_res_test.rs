@@ -14,20 +14,43 @@ use tessera_trace::{Linear, Model, Norm, Port, Role};
 
 const RULE: &str = "kimi_attn_res_cuda";
 
-fn kar_graph(prev: u64, width: u64, norm: bool, dt: DType) -> Graph {
+fn kar_graph(prev: u64, width: u64, norm: bool, dt: DType, dyn_w: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 4096)]);
     let c = DimExpr::Const;
     let w1 = TensorType::new(vec![c(width)], dt);
     let wp = TensorType::new(vec![c(1), c(width)], dt);
     let wt = |n: &str, ty| m.weight(&[PathSeg::Field(n.into())], ty);
-    let rn = Norm::of(wt("res_norm", w1.clone()));
-    let rp = Linear::of(wt("res_proj", wp));
-    let on = norm.then(|| Norm::of(wt("out_norm", w1)));
-    let pt = |k| Port {
+    let pt = |sh| Port {
         role: Role::Logits,
-        ty: TensorType::new(vec![Rows.into(), c(k)], dt),
+        ty: TensorType::new(sh, dt),
     };
-    let [j, l] = m.entry(EntryKind::Forward, [pt(prev * width), pt(width)]);
+    let (j, l, rn, rp) = if dyn_w {
+        let [j, l, ri, pi] = m.entry(
+            EntryKind::Forward,
+            [
+                pt(vec![Rows.into(), c(prev * width)]),
+                pt(vec![Rows.into(), c(width)]),
+                pt(vec![c(width)]),
+                pt(vec![c(1), c(width)]),
+            ],
+        );
+        (j, l, Norm::of(ri.add(&ri)), Linear::of(pi.add(&pi)))
+    } else {
+        let [j, l] = m.entry(
+            EntryKind::Forward,
+            [
+                pt(vec![Rows.into(), c(prev * width)]),
+                pt(vec![Rows.into(), c(width)]),
+            ],
+        );
+        (
+            j,
+            l,
+            Norm::of(wt("res_norm", w1.clone())),
+            Linear::of(wt("res_proj", wp)),
+        )
+    };
+    let on = norm.then(|| Norm::of(wt("out_norm", w1)));
     let sh = |d| vec![Rows.into(), c(d), c(width)];
     let sc = |x: &tessera_trace::Tensor, d| {
         x.rms_norm(&rn, 1e-5)
@@ -48,26 +71,43 @@ fn kar_lower_parity() {
     (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_121a".into(), "GB10".into());
     let pin = |f| Pins::all(f).activations(f).outputs(f);
     let mut dev = Device::default().on(plat).pinned(pin(BF16_FORM));
+    let flag_of = |s: &tessera_lower::Step| {
+        s.kernel.launches(s)[0]
+            .args
+            .iter()
+            .filter_map(|a| a.u32())
+            .next_back()
+            .unwrap()
+    };
     for (n, want) in [(true, "kimi_attn_res_norm_cuda"), (false, RULE)] {
-        let g = kar_graph(8, 7168, n, DType::Bf16);
+        let g = kar_graph(8, 7168, n, DType::Bf16, false);
         let p = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
         assert_eq!((p.steps.len(), p.steps[0].kernel.name()), (1, want));
+        assert_ne!(flag_of(&p.steps[0]) & 0x80, 0);
     }
     // Low-M wide rows use 2-step multi-CTA split-H by default.
     for (n, want) in [
         (true, "kimi_attn_res_split_norm_cuda"),
         (false, "kimi_attn_res_split_cuda"),
     ] {
-        let g = kar_graph(8, 7168, n, DType::Bf16);
+        let g = kar_graph(8, 7168, n, DType::Bf16, false);
         let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
         assert_eq!(p.steps.len(), 2);
         assert_eq!(p.steps[0].kernel.name(), "kimi_attn_res_split_score_cuda");
         assert_eq!(p.steps[1].kernel.name(), want);
+        assert_ne!(flag_of(&p.steps[0]) & 0x80, 0);
+    }
+    // Dynamic res_norm/res_proj clear static-weight preload flag bit 7.
+    let g_dyn = kar_graph(4, 7168, false, DType::Bf16, true);
+    for (rows, want) in [(1u64, "kimi_attn_res_split_score_cuda"), (16, RULE)] {
+        let p = lower(&g_dyn, 0, &[(Rows, rows)], &dev).unwrap();
+        let kar = p.steps.iter().find(|s| s.kernel.name() == want).unwrap();
+        assert_eq!(flag_of(kar) & 0x80, 0);
     }
     for k in ["warps=8", "trips=7", "min_groups=3"] {
         dev.knobs.parse(&format!("kimi_attn_res:{k}")).unwrap();
     }
-    let g = kar_graph(4, 7168, true, DType::Bf16);
+    let g = kar_graph(4, 7168, true, DType::Bf16, false);
     let mtl = Device::default()
         .on(Platform::preset("metal", "applegpu_g15s").unwrap())
         .pinned(pin(BF16_FORM));
@@ -118,7 +158,7 @@ fn kar_lower_parity() {
         } else {
             (DType::F32, F32_FORM)
         };
-        let g = kar_graph(prev, w, norm, dt);
+        let g = kar_graph(prev, w, norm, dt, false);
         let d = Device::guess(&set).pinned(pin(form));
         let p = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
         let want_steps = if rows <= 8 && w >= 4096 { 2 } else { 1 };
@@ -134,7 +174,7 @@ fn kar_lower_parity() {
             mk(&[r, pr * wu], bf, 0.5, &mut rng),
             mk(&[r, wu], bf, 0.5, &mut rng),
         ];
-        let rg = kar_graph(prev, w, norm, DType::F32);
+        let rg = kar_graph(prev, w, norm, DType::F32, false);
         let want = run(&rg, &f32s(&ws), 0, &f32s(&ins)).unwrap();
         let want = want[0].floats().unwrap();
         let mut rt = open(p, &set).unwrap();
