@@ -6,11 +6,11 @@ pub mod resid_gate;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
 use tessera_lower::form::Load;
-use tessera_lower::rule::{Declines, adopt};
+use tessera_lower::rule::{Declines, scatter};
 use tessera_lower::{Compute, T, Tree};
 
 #[doc(hidden)]
-pub use tessera_lower::rule::scatter;
+pub use tessera_registry::register;
 
 /// The composite, ports and values a rule reads.
 #[derive(Clone, Copy, Debug)]
@@ -56,15 +56,15 @@ impl Want {
     }
 }
 
-adopt! {
-    /// Linked wants and one placeholder. Only `want!` names this.
+tessera_registry::registry! {
+    /// Linked wants, by rule and name. Only `want!` names this.
     #[doc(hidden)]
-    pub static RAW_WANTS: All<Want>, key |w| format!("{} reads {}", w.rule, w.name);
+    pub static RAW_WANTS: All<Want>;
 }
 
 /// Every want a rule linked into this binary.
 pub fn wants() -> impl Iterator<Item = &'static Want> {
-    RAW_WANTS.iter().filter(|w| !w.rule.is_empty())
+    RAW_WANTS.iter().map(|w| &w.value)
 }
 
 /// Declares a `Want` constant and registers it.
@@ -94,23 +94,11 @@ macro_rules! want {
             bodies: &[$($body),*],
             source: [$(Some($source),)? None][0],
         };
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::RAW_WANTS)]
-                static WANT: $crate::Want = $id;
-            }
-        };
+        $crate::register! {
+            [$crate::RAW_WANTS]: All<$crate::Want>,
+            concat!($rule, " reads ", $name) => $id
+        }
     };
-}
-
-want! {
-    /// A link section must hold one entry.
-    const PLACEHOLDER = "" reads "" {
-        inputs: [],
-        outputs: [],
-        values: [],
-        bodies: [],
-    }
 }
 
 const FLOAT: (&str, fn(Number) -> Option<f32>) = ("float", Number::float);

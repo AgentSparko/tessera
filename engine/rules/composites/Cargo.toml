@@ -9,6 +9,7 @@ description = "Named composites: the ports and values a rule reads, checked agai
 [dependencies]
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-trace = { workspace = true }
