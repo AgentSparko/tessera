@@ -1,0 +1,622 @@
+{
+  "schema": "2.0.0",
+  "description": "Synthetic conformance vectors for resolve.js covering overlay walks, scoped patches, component ladders, KV slider, opt-in KV, multi-node non-extrapolation, version gates, plugged-in overlays, and non-KV models.",
+  "models": {
+    "demo-llm": {
+      "schema": "2.0.0",
+      "kind": "model",
+      "model": {"id":"demo-llm","title":"Demo LLM","owner":1,"workload":"llm","default_model_name":"demo-llm","native_max_model_len":1048576,"min_context":131072,"target_context":262144,"max_slots":16},
+      "base": {
+        "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true},
+        "config": {"generation_config.json":{"temperature":0.8}}
+      },
+      "kv": {"ladder":["bf16","fp8"],"opt_in":["int4"],"bytes_per_token":{"bf16":24000,"fp8":12000,"int4":8000}},
+      "components": [
+        {
+          "name": "table",
+          "for": {"variant":["k4","k3","k2"]},
+          "required": true,
+          "ladder": [
+            {
+              "name": "full",
+              "weights": {"hf":"acme/demo-llm-q@2222222222222222222222222222222222222222"},
+              "size": {"host_bytes":42949672960,"disk_bytes":42949672960}
+            },
+            {
+              "name": "small",
+              "note": "Compact table",
+              "weights": {"hf":"acme/demo-llm-q@3333333333333333333333333333333333333333"},
+              "size": {"host_bytes":10737418240,"disk_bytes":10737418240}
+            }
+          ]
+        },
+        {
+          "name": "spec",
+          "ladder": [
+            {
+              "name": "draft",
+              "weights": {"extra":{"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}},
+              "serve": {"spec_adaptive":true},
+              "size": {"device_bytes":1073741824}
+            },
+            {"name":"mtp","serve":{"mtp":3,"spec_adaptive":true},"size":{"device_bytes":2147483648}}
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "name": "bf16",
+          "label": "BF16",
+          "min_tesserax": ">=0.7.7",
+          "min_kv": "fp8",
+          "weights": {"hf":"acme/demo-llm@1111111111111111111111111111111111111111"},
+          "size": {"device_bytes":75161927680}
+        },
+        {
+          "name": "k4",
+          "label": "K4",
+          "default": true,
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {"manifest":"k4"},
+          "size": {"device_bytes":21474836480}
+        },
+        {
+          "name": "k3",
+          "label": "K3",
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {"manifest":"k3"},
+          "size": {"device_bytes":17179869184}
+        },
+        {
+          "name": "k2",
+          "label": "K2",
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {"manifest":"k2"},
+          "size": {"device_bytes":12884901888}
+        }
+      ]
+    },
+    "demo-det": {
+      "schema": "2.0.0",
+      "kind": "model",
+      "model": {"id":"demo-det","title":"Demo Detect","owner":1,"workload":"detect","default_model_name":"demo-det"},
+      "base": {"serve":{"task":"detect","served_model_name":"demo-det","slots":4}},
+      "variants": [
+        {
+          "name": "fp16",
+          "label": "FP16",
+          "default": true,
+          "weights": {"hf":"acme/demo-det@5555555555555555555555555555555555555555"},
+          "size": {"device_bytes":512000000}
+        }
+      ]
+    }
+  },
+  "overlays": {
+    "demo-llm": {
+      "schema": "2.0.0",
+      "kind": "overlays",
+      "model_id": "demo-llm",
+      "overlays": {
+        "cuda": {
+          "overlays": {
+            "sm_12*": {
+              "min_tesserax": ">=0.7.4",
+              "lower": {"compute":"bf16"},
+              "kv": {"opt_in":["int4","nvfp4"],"bytes_per_token":{"nvfp4":8000}},
+              "overlays": {
+                "sm_120": {
+                  "source": "hand",
+                  "scoped": [
+                    {"for":{"variant":"bf16"},"serve":{"weight_dtype":"mxfp8"},"size":{"device_bytes":38654705664}},
+                    {"for":{"variant":"k4"},"lower":{"shape":[["spec:suffix_max",128]]},"size":{"device_bytes":20401094656}}
+                  ]
+                },
+                "sm_121": {
+                  "source": "hand",
+                  "scoped": [
+                    {
+                      "for": {"nodes":2,"fabric":"ring"},
+                      "serve": {"moe":"tp"},
+                      "kv": {"ladder":["fp8"],"opt_in":[],"bytes_per_token":{"fp8":7000}}
+                    },
+                    {"for":{"variant":"k4","nodes":2},"size":{"device_bytes":11811160064}}
+                  ]
+                }
+              }
+            },
+            "sm_8*": {"lower":{"compute":"bf16"},"scoped":[{"for":{"variant":"k4"},"size":{"device_bytes":20401094656}}]}
+          }
+        },
+        "metal": {"serve":{"reuse_prefix":true},"overlays":{"applegpu_g16*":{"lower":{"compute":"bf16"}}}}
+      }
+    },
+    "demo-pack": {
+      "schema": "2.0.0",
+      "kind": "overlays",
+      "model_id": "demo-llm",
+      "overlays": {
+        "cuda": {
+          "overlays": {
+            "sm_120": {
+              "source": "pack:git+https://example.com/pack.git#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "scoped": [
+                {"for":{"variant":"k4"},"lower":{"shape":[["spec:suffix_max",64]]}},
+                {"for":{"variant":"k9_removed"},"serve":{"unused":true}}
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "vectors": [
+    {
+      "id": "unified-quality-and-fast",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_121","nodes":1,"shares_host_memory":true,"device_memory_bytes":137438953472,"host_memory_bytes":137438953472,"room_bytes":133143986176,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [
+          {"variant":"bf16","role":"quality","below_target":false,"label":"BF16"},
+          {"variant":"k4","role":"fast","below_target":false,"label":"K4"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 5637120,
+          "max_model_len": 1048576,
+          "need_bytes": 133143691264,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 294912,
+          "components": {"table":"full","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"kv_dtype":"fp8","slots":16,"kv_cache_tokens":5637120,"max_model_len":1048576},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@2222222222222222222222222222222222222222",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            },
+            "lower": {"compute":"bf16"}
+          }
+        }
+      }
+    },
+    {
+      "id": "discrete-host-ram-full-table",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_120","nodes":1,"shares_host_memory":false,"device_memory_bytes":34359738368,"host_memory_bytes":68719476736,"room_bytes":33285996544,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 984256,
+          "max_model_len": 984256,
+          "need_bytes": 33285908480,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 88064,
+          "components": {"table":"full","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"kv_dtype":"fp8","slots":2,"kv_cache_tokens":984256,"max_model_len":984256},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@2222222222222222222222222222222222222222",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            },
+            "lower": {"compute":"bf16","shape":[["spec:suffix_max",128]]}
+          }
+        }
+      }
+    },
+    {
+      "id": "discrete-host-ram-small-table",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_120","nodes":1,"shares_host_memory":false,"device_memory_bytes":34359738368,"host_memory_bytes":34359738368,"room_bytes":33285996544,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 984256,
+          "max_model_len": 984256,
+          "need_bytes": 33285908480,
+          "host_bytes": 10737418240,
+          "headroom_bytes": 88064,
+          "components": {"table":"small","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"kv_dtype":"fp8","slots":2,"kv_cache_tokens":984256,"max_model_len":984256},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@3333333333333333333333333333333333333333",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            },
+            "lower": {"compute":"bf16","shape":[["spec:suffix_max",128]]}
+          }
+        }
+      }
+    },
+    {
+      "id": "tight-vram-drops-optional-spec",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_86","nodes":1,"shares_host_memory":false,"device_memory_bytes":25769803776,"host_memory_bytes":68719476736,"room_bytes":24159191040,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 24,
+        "class": "cuda.sm_86.24g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 313152,
+          "max_model_len": 313152,
+          "need_bytes": 24158918656,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 272384,
+          "components": {"table":"full","spec":null},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","kv_dtype":"fp8","slots":1,"kv_cache_tokens":313152,"max_model_len":313152},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {"hf":"acme/demo-llm-q@2222222222222222222222222222222222222222"},
+            "lower": {"compute":"bf16"}
+          }
+        }
+      }
+    },
+    {
+      "id": "single-option-below-target-no-role",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_89","nodes":1,"shares_host_memory":false,"device_memory_bytes":17179869184,"host_memory_bytes":68719476736,"room_bytes":15032385536,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 16,
+        "class": "cuda.sm_89.16g.1x",
+        "options": [{"variant":"k2","role":null,"below_target":true,"label":"K2"}],
+        "chosen": {
+          "variant": "k2",
+          "role": null,
+          "below_target": true,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 178944,
+          "max_model_len": 178944,
+          "need_bytes": 15032229888,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 155648,
+          "components": {"table":"full","spec":null},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k2","kv_dtype":"fp8","slots":1,"kv_cache_tokens":178944,"max_model_len":178944},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {"hf":"acme/demo-llm-q@2222222222222222222222222222222222222222"},
+            "lower": {"compute":"bf16"}
+          }
+        }
+      }
+    },
+    {
+      "id": "below-floor-unfit",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_89","nodes":1,"shares_host_memory":false,"device_memory_bytes":12884901888,"host_memory_bytes":68719476736,"room_bytes":11811160064,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {"ram_step":12,"class":"cuda.sm_89.12g.1x","options":[],"chosen":null}
+    },
+    {
+      "id": "unknown-chip-stops-at-backend",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"metal","device_arch":"applegpu_g99","nodes":1,"shares_host_memory":true,"device_memory_bytes":68719476736,"host_memory_bytes":68719476736,"room_bytes":51539607552,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 64,
+        "class": "metal.applegpu_g99.64g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 4,
+          "kv_cache_tokens": 1521088,
+          "max_model_len": 1048576,
+          "need_bytes": 51539052544,
+          "host_bytes": 10737418240,
+          "headroom_bytes": 555008,
+          "components": {"table":"small","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"kv_dtype":"fp8","slots":4,"kv_cache_tokens":1521088,"max_model_len":1048576},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@3333333333333333333333333333333333333333",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "no-overlays-definition-only",
+      "model_ref": "demo-llm",
+      "overlay_refs": [],
+      "machine": {"backend":"intel","device_arch":"xe2","nodes":1,"shares_host_memory":false,"device_memory_bytes":34359738368,"host_memory_bytes":68719476736,"room_bytes":32212254720,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 32,
+        "class": "intel.xe2.32g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 805248,
+          "max_model_len": 805248,
+          "need_bytes": 32211554304,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 700416,
+          "components": {"table":"full","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"kv_dtype":"fp8","slots":2,"kv_cache_tokens":805248,"max_model_len":805248},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@2222222222222222222222222222222222222222",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "multinode-measured-scoped-kv",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_121","nodes":2,"fabric":"ring","shares_host_memory":true,"device_memory_bytes":137438953472,"host_memory_bytes":137438953472,"room_bytes":133143986176,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.2x.ring",
+        "options": [{"variant":"k4","role":null,"below_target":false,"label":"K4"}],
+        "chosen": {
+          "variant": "k4",
+          "role": null,
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 11044160,
+          "max_model_len": 1048576,
+          "need_bytes": 133143694848,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 291328,
+          "components": {"table":"full","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"moe":"tp","kv_dtype":"fp8","slots":16,"kv_cache_tokens":11044160,"max_model_len":1048576},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@2222222222222222222222222222222222222222",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            },
+            "lower": {"compute":"bf16"}
+          }
+        },
+        "note_kinds": ["missing_multinode_size"]
+      }
+    },
+    {
+      "id": "multinode-no-extrapolation",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_86","nodes":2,"fabric":"mesh","shares_host_memory":false,"device_memory_bytes":25769803776,"host_memory_bytes":68719476736,"room_bytes":24696061952,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {"ram_step":24,"class":"cuda.sm_86.24g.2x.mesh","options":[],"chosen":null,"note_kinds":["missing_multinode_size"]}
+    },
+    {
+      "id": "tesserax-version-gate-skip",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_121","nodes":1,"shares_host_memory":true,"device_memory_bytes":137438953472,"host_memory_bytes":137438953472,"room_bytes":133143986176,"tesserax":"0.7.3"},
+      "ask": {},
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [],
+        "chosen": null,
+        "note_kinds": ["overlay_skipped_tesserax","upgrade_tesserax"]
+      }
+    },
+    {
+      "id": "opt-in-nvfp4-kv-ask",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_120","nodes":1,"shares_host_memory":false,"device_memory_bytes":103079215104,"host_memory_bytes":137438953472,"room_bytes":100931731456,"tesserax":"0.8.2"},
+      "ask": {"variant":"bf16","kv_dtype":"nvfp4","slots":8},
+      "expect": {
+        "ram_step": 96,
+        "class": "cuda.sm_120.96g.1x",
+        "options": [
+          {"variant":"bf16","role":"quality","below_target":false,"label":"BF16"},
+          {"variant":"k4","role":"fast","below_target":false,"label":"K4"}
+        ],
+        "chosen": {
+          "variant": "bf16",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "nvfp4",
+          "slots": 8,
+          "kv_cache_tokens": 7650368,
+          "max_model_len": 1048576,
+          "need_bytes": 100931391488,
+          "host_bytes": 0,
+          "headroom_bytes": 339968,
+          "components": {"spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"spec_adaptive":true,"weight_dtype":"mxfp8","kv_dtype":"nvfp4","slots":8,"kv_cache_tokens":7650368,"max_model_len":1048576},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm@1111111111111111111111111111111111111111",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            },
+            "lower": {"compute":"bf16"}
+          }
+        }
+      }
+    },
+    {
+      "id": "ask-components-override-and-required-guard",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm"],
+      "machine": {"backend":"cuda","device_arch":"sm_120","nodes":1,"shares_host_memory":false,"device_memory_bytes":34359738368,"host_memory_bytes":68719476736,"room_bytes":33285996544,"tesserax":"0.8.2"},
+      "ask": {"components":{"spec":"mtp","table":"none"}},
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 894784,
+          "max_model_len": 894784,
+          "need_bytes": 33285986304,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 10240,
+          "components": {"table":"full","spec":"mtp"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","mtp":3,"spec_adaptive":true,"kv_dtype":"fp8","slots":2,"kv_cache_tokens":894784,"max_model_len":894784},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {"hf":"acme/demo-llm-q@2222222222222222222222222222222222222222"},
+            "lower": {"compute":"bf16","shape":[["spec:suffix_max",128]]}
+          }
+        },
+        "note_kinds": ["required_component_cannot_be_none"]
+      }
+    },
+    {
+      "id": "plugged-in-overlay-and-unknown-variant",
+      "model_ref": "demo-llm",
+      "overlay_refs": ["demo-llm","demo-pack"],
+      "machine": {"backend":"cuda","device_arch":"sm_120","nodes":1,"shares_host_memory":false,"device_memory_bytes":34359738368,"host_memory_bytes":68719476736,"room_bytes":33285996544,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {"variant":"k4","role":"quality","below_target":false,"label":"K4"},
+          {"variant":"k3","role":"fast","below_target":false,"label":"K3"}
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 984256,
+          "max_model_len": 984256,
+          "need_bytes": 33285908480,
+          "host_bytes": 42949672960,
+          "headroom_bytes": 88064,
+          "components": {"table":"full","spec":"draft"},
+          "recipe": {
+            "name": "demo-llm",
+            "serve": {"task":"generate","served_model_name":"demo-llm","reuse_prefix":true,"manifest":"k4","spec_adaptive":true,"kv_dtype":"fp8","slots":2,"kv_cache_tokens":984256,"max_model_len":984256},
+            "config": {"generation_config.json":{"temperature":0.8}},
+            "weights": {
+              "hf": "acme/demo-llm-q@2222222222222222222222222222222222222222",
+              "extra": {"draft":"acme/demo-draft@4444444444444444444444444444444444444444"}
+            },
+            "lower": {"compute":"bf16","shape":[["spec:suffix_max",64]]}
+          }
+        },
+        "note_kinds": ["unknown_variant_in_overlay"]
+      }
+    },
+    {
+      "id": "non-kv-model-passthrough",
+      "model_ref": "demo-det",
+      "overlay_refs": [],
+      "machine": {"backend":"cuda","device_arch":"sm_89","nodes":1,"shares_host_memory":false,"device_memory_bytes":25769803776,"host_memory_bytes":68719476736,"room_bytes":24696061952,"tesserax":"0.8.2"},
+      "ask": {},
+      "expect": {
+        "ram_step": 24,
+        "class": "cuda.sm_89.24g.1x",
+        "options": [{"variant":"fp16","role":null,"below_target":false,"label":"FP16"}],
+        "chosen": {
+          "variant": "fp16",
+          "role": null,
+          "below_target": false,
+          "kv_dtype": null,
+          "slots": 4,
+          "kv_cache_tokens": null,
+          "max_model_len": null,
+          "need_bytes": 512000000,
+          "host_bytes": 0,
+          "headroom_bytes": 24184061952,
+          "components": {},
+          "recipe": {
+            "name": "demo-det",
+            "serve": {"task":"detect","served_model_name":"demo-det","slots":4},
+            "weights": {"hf":"acme/demo-det@5555555555555555555555555555555555555555"}
+          }
+        }
+      }
+    }
+  ]
+}

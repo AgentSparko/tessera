@@ -25,6 +25,8 @@ mod manifest;
 pub mod profile;
 #[cfg(test)]
 mod profile_test;
+#[cfg(test)]
+mod resolve_test;
 mod source;
 #[cfg(test)]
 mod source_test;
@@ -36,6 +38,10 @@ pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use loader::release_requests;
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
+
+/// Embedded schema v2 JavaScript resolver executed by `tessera-script` (QuickJS).
+#[cfg(test)]
+const RESOLVE_JS: &str = include_str!("resolve.js");
 pub use source::Source;
 pub use tessera_engine::progress;
 pub use tuned::tuned_toml;
