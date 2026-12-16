@@ -63,7 +63,7 @@ impl Q8Multi {
 
     fn cols_per_wg(self) -> usize {
         if self.narrow {
-            1
+            if self.rows == 1 { 1 } else { 4 }
         } else if self.rows == 1 {
             4
         } else {
@@ -72,9 +72,22 @@ impl Q8Multi {
     }
 }
 
+fn q8m_smem(k: &Q8Multi) -> usize {
+    if k.narrow {
+        let extra = if k.rows == 1 {
+            16
+        } else {
+            k.rows * 8 * 33 * 16
+        };
+        4 * SB_WORDS * 4 + extra
+    } else {
+        2 * SB_WORDS * 4
+    }
+}
+
 fn q8m_needs(k: &Q8Multi) -> Needs {
-    let (warps, pad) = if k.narrow { (4, 4 * k.rows) } else { (2, 0) };
-    needs(Backend::Rocm, (warps * SB_WORDS + pad) * 4, warps * 32)
+    let warps = if k.narrow { 4 } else { 2 };
+    needs(Backend::Rocm, q8m_smem(k), warps * 32)
 }
 
 fn q8m_shape(k: &Q8Multi) -> Shape {
@@ -154,18 +167,21 @@ fn q8m_launches(k: &Q8Multi, step: &Step) -> Vec<Launch> {
 
 fn q8m_load(k: &Q8Multi, _: usize) -> Option<Load> {
     let total_n = k.total_n();
-    let (warps, step_k) = if k.narrow { (4, 4096) } else { (2, 1024) };
-    let groups = total_n.div_ceil(k.cols_per_wg());
-    let w_bytes = (total_n * k.k / 32 * 34) as f64;
-    let x_bytes = (4 * k.rows * k.k) as f64;
+    let warps = if k.narrow { 4 } else { 2 };
+    let step_k = if k.narrow && k.rows == 1 { 4096 } else { 1024 };
+    let group = warps * 32;
+    let reads = vec![
+        (total_n * (k.k / 32) * 34) as f64,
+        (4 * k.rows * k.k) as f64,
+    ];
     Some(Load {
-        threads: groups * warps * 32,
-        group: warps * 32,
+        threads: total_n.div_ceil(k.cols_per_wg()) * group,
+        group,
         trips: (k.k as f64 / step_k as f64).max(1.0),
-        reads: vec![w_bytes, x_bytes],
+        reads,
         written: (4 * k.rows * total_n) as f64,
         flight: 1024.0,
-        group_bytes: (warps * SB_WORDS * 4) as f64,
+        group_bytes: q8m_smem(k) as f64,
         trip: Ops {
             fresh: 1.0,
             ..Ops::default()

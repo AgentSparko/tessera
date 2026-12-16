@@ -104,10 +104,10 @@ TESSERA_FN void q8m_fma4(u32 w4, const float* x, u32 kb, u32 k, float (&part)[M]
     }
 }
 
-template <u32 M>
+template <u32 M, bool USE_LDS = false>
 TESSERA_FN void q8m_dot_staged(
-    const u32* dst, u32 lane, const float* x, const float4 (&xv0)[8], u32 g, u32 k,
-    float (&sum)[M]) {
+    const u32* dst, u32 lane, const float* x, const float4 (&xv0)[8],
+    const float4 (&sx)[USE_LDS ? M : 1u][8][33], u32 g, u32 k, float (&sum)[M]) {
     asm volatile("" ::: "memory");
     u32 byte0 = lane * Q8M_BLK;
     u32 raw = dst[byte0 >> 2u] >> ((byte0 & 3u) << 3u);
@@ -121,7 +121,15 @@ TESSERA_FN void q8m_dot_staged(
         u32 nxt = dst[d0 + q + 1u];
         u32 w4 = __builtin_amdgcn_alignbyte(nxt, cur, drem);
         cur = nxt;
-        if constexpr (M == 1u) {
+        if constexpr (USE_LDS) {
+            float4 wv = q8m_unpack4(w4);
+#pragma unroll
+            for (u32 r = 0u; r < M; r++) {
+                float4 xv = sx[r][q][lane];
+                part[r] = fmaf(wv.x, xv.x,
+                               fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, part[r]))));
+            }
+        } else if constexpr (M == 1u) {
             float4 wv = q8m_unpack4(w4);
             part[0] = fmaf(wv.x, xv0[q].x,
                            fmaf(wv.y, xv0[q].y,
@@ -188,7 +196,9 @@ TESSERA_FN void q8m_wide_run(
             if (off < cnt) {
                 q8m_store_tile(dst, lane, cur);
                 if (off + 1u < cnt) cur = q8m_load_tile(wr[off + 1u] + u64(g) * Q8M_BLK, lane);
-                q8m_dot_staged<M>(dst, lane, x, xv0, g, k, sum[off]);
+                q8m_dot_staged<M, false>(
+                    dst, lane, x, xv0, *reinterpret_cast<const float4 (*)[1][8][33]>(dst), g, k,
+                    sum[off]);
             }
         }
     }
@@ -223,42 +233,83 @@ TESSERA_FN void q8m_narrow_run(
     float* y4, float* y5, u32 n0, u32 n1, u32 n2, u32 n3, u32 n4, u32 n5, u32 m0, u32 m1, u32 m2,
     u32 m3, u32 m4, u32 m5, float a0, float a1, float a2, float a3, float a4, float a5, float b0,
     float b1, float b2, float b3, float b4, float b5) {
-    if (blockIdx.x >= total_n) return;
-    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, ng = k >> 5u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, ng = k >> 5u;
     alignas(16) __shared__ u32 sb[4][Q8M_SB_WORDS];
-    __shared__ float sm[M][4];
     u32* dst = sb[warp];
     if (lane == 0u) dst[Q8M_SB_WORDS - 4u] = 0u;
-    Q8Slot sl = q8m_pick(blockIdx.x, count, w0, w1, w2, w3, w4, w5, y0, y1, y2, y3, y4, y5, n0, n1,
-                         n2, n3, n4, n5, m0, m1, m2, m3, m4, m5, a0, a1, a2, a3, a4, a5, b0, b1,
-                         b2, b3, b4, b5);
+    if constexpr (M == 1u) {
+        if (blockIdx.x >= total_n) return;
+        __shared__ float sm[4];
+        Q8Slot sl = q8m_pick(blockIdx.x, count, w0, w1, w2, w3, w4, w5, y0, y1, y2, y3, y4, y5,
+                             n0, n1, n2, n3, n4, n5, m0, m1, m2, m3, m4, m5, a0, a1, a2, a3, a4,
+                             a5, b0, b1, b2, b3, b4, b5);
+        const u8* wr = sl.w + u64(sl.local) * ng * Q8M_BLK;
+        float sum[1] = {};
+        u32 g0 = warp * 32u;
+        if (g0 + 32u <= ng) {
+            Q8Tile cur = q8m_load_tile(wr + u64(g0) * Q8M_BLK, lane);
+            for (u32 g = g0; g + 32u <= ng; g += 128u) {
+                float4 xv0[8];
+                const float* xp = x + ((g + lane) << 5u);
+#pragma unroll
+                for (u32 q = 0u; q < 8u; q++) xv0[q] = *reinterpret_cast<const float4*>(xp + q * 4u);
+                q8m_store_tile(dst, lane, cur);
+                if (g + 160u <= ng) cur = q8m_load_tile(wr + u64(g + 128u) * Q8M_BLK, lane);
+                q8m_dot_staged<1u, false>(
+                    dst, lane, x, xv0, *reinterpret_cast<const float4 (*)[1][8][33]>(dst), g, k,
+                    sum);
+            }
+        }
+        u32 g_tail = ng & ~31u;
+        if (warp == 0u && g_tail + lane < ng) {
+            q8m_dot_tail<1u>(wr + u64(g_tail + lane) * Q8M_BLK, x, (g_tail + lane) << 5u, k, sum);
+        }
+        float v = prim::wave_sum_f32(sum[0]);
+        if (lane == 0u) sm[warp] = v;
+        prim::block_sync();
+        if (warp == 0u && lane == 0u) {
+            float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+            sl.y[sl.local] = q8m_act(tot, sl.mode, sl.a, sl.b);
+        }
+        return;
+    }
+    alignas(16) __shared__ float4 sx[M][8][33];
+    u32 col = blockIdx.x * 4u + warp;
+    bool live = (col < total_n);
+    Q8Slot sl = q8m_pick(live ? col : 0u, count, w0, w1, w2, w3, w4, w5, y0, y1, y2, y3, y4, y5,
+                         n0, n1, n2, n3, n4, n5, m0, m1, m2, m3, m4, m5, a0, a1, a2, a3, a4, a5,
+                         b0, b1, b2, b3, b4, b5);
     const u8* wr = sl.w + u64(sl.local) * ng * Q8M_BLK;
     float sum[M] = {};
-    for (u32 g = warp * 32u; g + 32u <= ng; g += 128u) {
-        float4 xv0[8];
-        if constexpr (M == 1u) {
-            const float* xp = x + ((g + lane) << 5u);
-#pragma unroll
-            for (u32 q = 0u; q < 8u; q++) xv0[q] = *reinterpret_cast<const float4*>(xp + q * 4u);
-        }
-        q8m_store_tile(dst, lane, q8m_load_tile(wr + u64(g) * Q8M_BLK, lane));
-        q8m_dot_staged<M>(dst, lane, x, xv0, g, k, sum);
-    }
-    u32 g_tail = ng & ~31u;
-    if (warp == 0u && g_tail + lane < ng) {
-        q8m_dot_tail<M>(wr + u64(g_tail + lane) * Q8M_BLK, x, (g_tail + lane) << 5u, k, sum);
-    }
-#pragma unroll
-    for (u32 r = 0u; r < M; r++) {
-        float v = prim::wave_sum_f32(sum[r]);
-        if (lane == 0u) sm[r][warp] = v;
-    }
-    prim::block_sync();
-    if (warp == 0u && lane == 0u) {
+    u32 blk0 = tid >> 3u, q0 = tid & 7u;
+    Q8Tile cur;
+    if (live && 32u <= ng) cur = q8m_load_tile(wr, lane);
+    u32 g = 0u;
+    for (; g + 32u <= ng; g += 32u) {
+        u32 kbase = g << 5u;
 #pragma unroll
         for (u32 r = 0u; r < M; r++) {
-            float tot = (sm[r][0] + sm[r][1]) + (sm[r][2] + sm[r][3]);
-            sl.y[u64(r) * sl.n + sl.local] = q8m_act(tot, sl.mode, sl.a, sl.b);
+            const float* xp = x + u64(r) * k + kbase;
+            sx[r][q0][blk0] = *reinterpret_cast<const float4*>(xp + tid * 4u);
+            sx[r][q0][blk0 + 16u] = *reinterpret_cast<const float4*>(xp + (tid + 128u) * 4u);
+        }
+        if (live) q8m_store_tile(dst, lane, cur);
+        prim::lds_barrier();
+        if (live) {
+            if (g + 64u <= ng) cur = q8m_load_tile(wr + u64(g + 32u) * Q8M_BLK, lane);
+            float4 dummy[8];
+            q8m_dot_staged<M, true>(dst, lane, x, dummy, sx, g, k, sum);
+        }
+        if (g + 64u <= ng) prim::lds_barrier();
+    }
+    if (live && g + lane < ng) {
+        q8m_dot_tail<M>(wr + u64(g + lane) * Q8M_BLK, x, (g + lane) << 5u, k, sum);
+    }
+    if (live) {
+#pragma unroll
+        for (u32 r = 0u; r < M; r++) {
+            float v = prim::wave_sum_f32(sum[r]);
+            if (lane == 0u) sl.y[u64(r) * sl.n + sl.local] = q8m_act(v, sl.mode, sl.a, sl.b);
         }
     }
 }
