@@ -393,15 +393,16 @@ const PREP_SMEM: usize = 4 * 1024;
     ),
     launches = prefill_launches,
     load = prefill_load,
-    load_key = tile_key(&self.site, self.bm, 1),
+    load_key = tessera_lower::load_key((tile_key(&self.site, self.bm, 1), self.pre_off)),
     unproven,
 )]
-struct RocmPickedPrefill {
-    site: Coded,
-    bits: u32,
-    book: u32,
-    bm: usize,
-    min_blocks: Option<usize>,
+pub(crate) struct RocmPickedPrefill {
+    pub(crate) site: Coded,
+    pub(crate) bits: u32,
+    pub(crate) book: u32,
+    pub(crate) bm: usize,
+    pub(crate) min_blocks: Option<usize>,
+    pub(crate) pre_off: usize,
 }
 
 fn prefill_accepts(k: &RocmPickedPrefill, input: usize, form: &dyn Stored) -> bool {
@@ -429,7 +430,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
     let s = k.site;
     let read = |on: bool, i: usize| step.read(if on { i } else { 0 });
     let args = vec![
-        step.read(0),
+        Arg::at(step.reads[0], k.pre_off),
         step.read(1),
         step.read(2),
         s.read_sv(step, 3),
@@ -454,9 +455,9 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
 /// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "rocm_picked_prep",
+    name = if self.su2_first.is_some() { "rocm_picked_prep_pair" } else { "rocm_picked_prep" },
     sizes = [self.rows, self.k, self.count, self.bm],
-    work = self.rows * self.k,
+    work = self.rows * self.k * if self.su2_first.is_some() { 2 } else { 1 },
     accepts = prep_accepts,
     emits = f32_only,
     needs = rocm_needs(PREP_SMEM, THREADS, false),
@@ -465,7 +466,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         rocm_moe_source(),
         "ROCM_MOE_PREP_WAVES",
         self.min_blocks,
-        "rocm_pick_prep",
+        if self.su2_first.is_some() { "rocm_pick_prep_pair" } else { "rocm_pick_prep" },
     ),
     launches = prep_launches,
     load = prep_load,
@@ -476,6 +477,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         self.repeat,
         self.bm,
         self.turned,
+        self.su2_first.is_some(),
     )),
     shared,
     unproven,
@@ -486,6 +488,7 @@ pub(crate) struct RocmPickPrep {
     pub(crate) count: usize,
     pub(crate) repeat: usize,
     pub(crate) su_first: usize,
+    pub(crate) su2_first: Option<usize>,
     pub(crate) bm: usize,
     pub(crate) turned: bool,
     pub(crate) min_blocks: Option<usize>,
@@ -497,19 +500,20 @@ fn prep_accepts(_: &RocmPickPrep, _: usize, form: &dyn Stored) -> bool {
 
 fn prep_load(p: &RocmPickPrep, _: usize) -> Option<Load> {
     let tiles = max_pick_tiles(p.rows, p.count, p.bm);
+    let mult = if p.su2_first.is_some() { 2 } else { 1 };
     let mut reads = vec![
         (4 * (p.rows / p.repeat) * p.k) as f64,
         (4 * meta_len(p.rows, p.count, p.bm)) as f64,
     ];
     if p.turned {
-        reads.push((4 * p.count * p.k) as f64);
+        reads.push((4 * mult * p.count * p.k) as f64);
     }
     Some(Load {
         threads: (p.k / BLOCK) * tiles * THREADS,
         group: THREADS,
-        trips: (p.bm / 16) as f64,
+        trips: (mult * (p.bm / 16)) as f64,
         reads,
-        written: (2 * p.rows * p.k) as f64,
+        written: (2 * mult * p.rows * p.k) as f64,
         flight: 512.0,
         group_bytes: PREP_SMEM as f64,
         ..Load::default()
@@ -527,18 +531,23 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
     } else {
         step.read(0)
     };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        su,
+    let mut args = vec![step.read(0), step.read(1), su];
+    if let Some(su2) = p.su2_first {
+        args.push(Arg::at(step.reads[3], su2 * p.k));
+    }
+    args.extend([
         step.out(),
         Arg::count(p.rows),
         Arg::count(p.k),
         Arg::count(p.count),
         Arg::count(p.repeat),
         Arg::count(p.bm),
-        Arg::count(usize::from(p.turned)),
-    ];
+    ]);
+    if p.su2_first.is_some() {
+        args.push(Arg::count(max_pick_subtiles(p.rows, p.count)));
+    } else {
+        args.push(Arg::count(usize::from(p.turned)));
+    }
     vec![Launch { args, shape }]
 }
 
@@ -829,6 +838,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             book,
             bm,
             min_blocks,
+            pre_off: 0,
         };
         let prep = RocmPickPrep {
             rows: site.rows,
@@ -836,6 +846,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             count: site.count,
             repeat: site.repeat,
             su_first: site.su_first,
+            su2_first: None,
             bm,
             turned: site.turned,
             min_blocks: prep_blk,

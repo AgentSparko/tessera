@@ -1,9 +1,9 @@
 //! Rotated PMCGX picked trellis gate, up and SwiGLU fusion.
 
 use crate::moe::{
-    DECODE_SMEM, GROUPED_BM, MAX_GROUP_EXPERTS, MOE_LOCAL, RocmPickPrep, group_draft,
-    max_pick_subtiles, max_pick_tiles, meta_len, parse_rocm_moe, pick_ks, prefill_bm, split_load,
-    tile_shape, tile_smem,
+    DECODE_SMEM, GROUPED_BM, MAX_GROUP_EXPERTS, MOE_LOCAL, RocmPickPrep, RocmPickedPrefill,
+    group_draft, max_pick_subtiles, max_pick_tiles, meta_len, parse_rocm_moe, pick_ks, prefill_bm,
+    split_load, tile_shape, tile_smem,
 };
 use crate::{plan_target, reduce_accepts, rocm_source};
 use tessera_graph::{Order, Stage};
@@ -96,16 +96,10 @@ struct RocmPickGlu {
     min_blocks: Option<usize>,
 }
 
-/// Input slot of the gate weight, before the up weight.
-fn weight_at(bm: usize) -> usize {
-    if bm > GROUPED_BM { 2 } else { 1 }
-}
-
 fn glu_accepts(k: &RocmPickGlu, input: usize, form: &dyn Stored) -> bool {
-    let at = weight_at(k.bm);
     let want = match input {
-        i if i == at => k.gate.form.name(),
-        i if i == at + 1 => k.up.form.name(),
+        1 => k.gate.form.name(),
+        2 => k.up.form.name(),
         3 if k.bm == 0 => "u32",
         _ => "f32",
     };
@@ -149,14 +143,15 @@ fn glu_load(k: &RocmPickGlu, _: usize) -> Option<Load> {
 fn glu_launches(k: &RocmPickGlu, step: &Step) -> Vec<Launch> {
     let (g, u) = (k.gate, k.up);
     let mut args = if k.bm > GROUPED_BM {
+        let pre_len = max_pick_subtiles(g.rows, g.count) * 8 * g.k;
         vec![
             step.read(0),
+            Arg::at(step.reads[0], pre_len),
             step.read(1),
             step.read(2),
             step.read(3),
-            step.read(4),
-            g.sv_arg(step, 5),
-            u.sv_arg(step, 6),
+            g.sv_arg(step, 4),
+            u.sv_arg(step, 5),
         ]
     } else {
         vec![
@@ -349,31 +344,65 @@ pub(crate) fn propose_glu(
     };
     let len = gate.rows * gate.n;
     if let Some(bm) = prefill_bm(gate) {
-        // Taller tiles keep the cached E4M3 prefill.
-        if bm > 32 {
-            return None;
-        }
-        let prep = |su: Read, su_first: usize| {
-            let prep = RocmPickPrep {
-                rows: gate.rows,
-                k: gate.k,
-                count: gate.count,
-                repeat: gate.repeat,
-                su_first,
-                bm,
-                turned: true,
-                min_blocks: prep_blk,
-            };
-            let reads = [node(greads, 0), Read::Draft(0), su];
-            Draft::new(
-                prep,
-                reads,
-                max_pick_subtiles(gate.rows, gate.count) * 8 * gate.k,
-            )
+        let pre_len = max_pick_subtiles(gate.rows, gate.count) * 8 * gate.k;
+        let pair = RocmPickPrep {
+            rows: gate.rows,
+            k: gate.k,
+            count: gate.count,
+            repeat: gate.repeat,
+            su_first: gate.su_first,
+            su2_first: Some(up.su_first),
+            bm,
+            turned: true,
+            min_blocks: prep_blk,
         };
+        let prep_reads = [
+            node(greads, 0),
+            Read::Draft(0),
+            node(greads, 3),
+            node(&ureads, 3),
+        ];
+        let prep_draft = Draft::new(pair, prep_reads, 2 * pre_len);
+        if bm > 32 {
+            let moe_blk = crate::moe::Tune::at(&tree.knobs, target).waves_per_eu();
+            let up_pf = RocmPickedPrefill {
+                site: up,
+                bits: ubits,
+                book: gbook,
+                bm,
+                min_blocks: moe_blk,
+                pre_off: pre_len,
+            };
+            let gate_pf = RocmPickedPrefill {
+                site: *gate,
+                bits: gbits,
+                book: gbook,
+                bm,
+                min_blocks: moe_blk,
+                pre_off: 0,
+            };
+            let up_reads = [
+                Read::Draft(1),
+                node(&ureads, 1),
+                Read::Draft(0),
+                node(&ureads, 4),
+            ];
+            let gate_reads = [
+                Read::Draft(1),
+                node(greads, 1),
+                Read::Draft(0),
+                node(greads, 4),
+                Read::Draft(2),
+            ];
+            return Some(vec![
+                group_draft(gate, greads[2], bm),
+                prep_draft,
+                Draft::new(up_pf, up_reads, len),
+                Draft::new(gate_pf, gate_reads, len),
+            ]);
+        }
         let reads = [
             Read::Draft(1),
-            Read::Draft(2),
             node(greads, 1),
             node(&ureads, 1),
             Read::Draft(0),
@@ -382,8 +411,7 @@ pub(crate) fn propose_glu(
         ];
         return Some(vec![
             group_draft(gate, greads[2], bm),
-            prep(node(greads, 3), gate.su_first),
-            prep(node(&ureads, 3), up.su_first),
+            prep_draft,
             Draft::new(glu(bm, 1, false), reads, len),
         ]);
     }

@@ -679,29 +679,73 @@ extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_pick_group(
     }
 }
 
-// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
-extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
-    const float* x, const u32* meta, const float* su, u16* out, u32 rows, u32 k, u32 count,
-    u32 repeat, u32 bm, u32 turned) {
+#if defined(__GFX12__)
+struct rocm_prep_smem {
+    alignas(16) u8 fp8[8][16][16];
+    float sc[16];
+};
+#else
+struct rocm_prep_smem {
+    alignas(16) _Float16 f16[8][16][16];
+};
+#endif
+
+// Rotates one 16-row subtile into packed WMMA layout.
+TESSERA_FN void rocm_prep_emit(
+    rocm_prep_smem& sm, const float x0[4], const float x1[4], const float su_v[4], u16* out,
+    u32 ib, u32 total_sub, u32 st, u32 ti, u32 r0, u32 nr, u32 turned, u32 tid, u32 j, u32 lane) {
     typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
+    u32 u = lane >> 2u, kk = (lane & 3u) << 2u;
+#pragma unroll
+    for (u32 pass = 0u; pass < 2u; pass++) {
+        u32 r = j + (pass << 3u);
+        float v[4];
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] = (pass == 0u) ? x0[i] : x1[i];
+        if (r0 + r < nr && turned != 0u) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) v[i] *= su_v[i];
+            trellis::wht128(v, trellis::INV_SQRT128);
+        }
+#if defined(__GFX12__)
+        float amax = prim::wave_max_f32(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+        float inv = (amax > 1e-35f) ? (448.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
+        if (lane == 0u) sm.sc[r] = amax * (1.0f / 448.0f);
+        *reinterpret_cast<u32*>(&sm.fp8[u][r ^ u][kk]) = prim::to_e4m3x4(make_float4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv));
+#else
+        *reinterpret_cast<f16x4*>(&sm.f16[u][r ^ u][kk]) = (f16x4){static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]), static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3])};
+#endif
+    }
+    prim::lds_barrier();
+#if defined(__GFX12__)
+    u8* dst_b = reinterpret_cast<u8*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
+    if (tid < 128u) { u32 su_i = tid >> 4u, sr = tid & 15u; reinterpret_cast<uint4*>(dst_b)[tid] = *reinterpret_cast<const uint4*>(&sm.fp8[su_i][sr ^ su_i][0]); }
+    else if (tid < 144u) reinterpret_cast<float*>(dst_b + 2048u)[tid - 128u] = sm.sc[tid - 128u];
+#else
+    u32 su_i = tid >> 5u, rem = tid & 31u, sr = rem >> 1u, half = (rem & 1u) << 3u;
+    uint4* dst = reinterpret_cast<uint4*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
+    dst[tid] = *reinterpret_cast<const uint4*>(&sm.f16[su_i][sr ^ su_i][half]);
+#endif
+}
+
+template <bool PAIR>
+TESSERA_FN void rocm_prep_run(
+    const float* x, const u32* meta, const float* su0, const float* su1, u16* out, u32 rows, u32 k,
+    u32 count, u32 repeat, u32 bm, u32 turned, u32 pre_sub) {
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, ib = blockIdx.x, t = blockIdx.y;
     if (ib >= (k >> 7u) || t >= meta[0]) return;
     u32 total_sub = meta[1], e = meta[2u + 4u * t];
     if (e == count) return;
     u32 start = meta[3u + 4u * t], nr = meta[4u + 4u * t], st = meta[5u + 4u * t];
     const u32* order = meta + 2u + 4u * rocm_max_tiles(rows, count, bm);
-    u32 k_off = (ib << 7u) + (lane << 2u), rem_t = (nr + 15u) >> 4u, u = lane >> 2u, kk = (lane & 3u) << 2u;
+    u32 k_off = (ib << 7u) + (lane << 2u), rem_t = (nr + 15u) >> 4u;
     bool pow2_rep = (repeat & (repeat - 1u)) == 0u;
     u32 rep_shift = pow2_rep ? u32(__ffs(repeat) - 1) : 0u;
-    float su_v[4];
-    if (turned != 0u) trellis::load4(su + u64(e) * k + k_off, su_v);
-#if defined(__GFX12__)
-    __shared__ alignas(16) u8 sh_fp8[8][16][16];
-    __shared__ float sh_sc[16];
-#else
-    __shared__ alignas(16) _Float16 sh[8][16][16];
-    u32 su_i = tid >> 5u, rem = tid & 31u, sr = rem >> 1u, half = (rem & 1u) << 3u;
-#endif
+    float sg[4], su[4];
+    if (turned != 0u) trellis::load4(su0 + u64(e) * k + k_off, sg);
+    if constexpr (PAIR) trellis::load4(su1 + u64(e) * k + k_off, su);
+    __shared__ rocm_prep_smem sm;
+    u16* out1 = PAIR ? (out + u64(pre_sub) * u64(k) * 16ull) : out;
     for (u32 ti = 0u; ti < rem_t; ti++) {
         u32 r0 = ti << 4u;
         float v0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -716,35 +760,27 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
             u32 row1 = pow2_rep ? (oid1 >> rep_shift) : (oid1 / repeat);
             trellis::load4(x + u64(row1) * k + k_off, v1);
         }
-#pragma unroll
-        for (u32 pass = 0u; pass < 2u; pass++) {
-            u32 r = j + (pass << 3u);
-            float (&v)[4] = (pass == 0u) ? v0 : v1;
-            if (r0 + r < nr && turned != 0u) {
-#pragma unroll
-                for (u32 i = 0u; i < 4u; i++) v[i] *= su_v[i];
-                trellis::wht128(v, trellis::INV_SQRT128);
-            }
-#if defined(__GFX12__)
-            float amax = prim::wave_max_f32(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
-            float inv = (amax > 1e-35f) ? (448.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
-            if (lane == 0u) sh_sc[r] = amax * (1.0f / 448.0f);
-            *reinterpret_cast<u32*>(&sh_fp8[u][r ^ u][kk]) = prim::to_e4m3x4(make_float4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv));
-#else
-            *reinterpret_cast<f16x4*>(&sh[u][r ^ u][kk]) = (f16x4){static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]), static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3])};
-#endif
+        rocm_prep_emit(sm, v0, v1, sg, out, ib, total_sub, st, ti, r0, nr, turned, tid, j, lane);
+        if constexpr (PAIR) {
+            prim::lds_barrier();
+            rocm_prep_emit(sm, v0, v1, su, out1, ib, total_sub, st, ti, r0, nr, 1u, tid, j, lane);
         }
-        prim::lds_barrier();
-#if defined(__GFX12__)
-        u8* dst_b = reinterpret_cast<u8*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
-        if (tid < 128u) { u32 su_i = tid >> 4u, sr = tid & 15u; reinterpret_cast<uint4*>(dst_b)[tid] = *reinterpret_cast<const uint4*>(&sh_fp8[su_i][sr ^ su_i][0]); }
-        else if (tid < 144u) reinterpret_cast<float*>(dst_b + 2048u)[tid - 128u] = sh_sc[tid - 128u];
-#else
-        uint4* dst = reinterpret_cast<uint4*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
-        dst[tid] = *reinterpret_cast<const uint4*>(&sh[su_i][sr ^ su_i][half]);
-#endif
         if (ti + 1u < rem_t) prim::lds_barrier();
     }
+}
+
+// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
+extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
+    const float* x, const u32* meta, const float* su, u16* out, u32 rows, u32 k, u32 count,
+    u32 repeat, u32 bm, u32 turned) {
+    rocm_prep_run<false>(x, meta, su, su, out, rows, k, count, repeat, bm, turned, 0u);
+}
+
+// Pre-rotates gate and up subtiles from one activation read.
+extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep_pair(
+    const float* x, const u32* meta, const float* sug, const float* suu, u16* out, u32 rows, u32 k,
+    u32 count, u32 repeat, u32 bm, u32 pre_sub) {
+    rocm_prep_run<true>(x, meta, sug, suu, out, rows, k, count, repeat, bm, 1u, pre_sub);
 }
 
 #define ROCM_PF_BOOK_DEF(NAME, NT, BOOK)                                                       \

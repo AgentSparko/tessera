@@ -111,9 +111,9 @@ fn rocm_softcap_selection() {
         (1u64, 2usize, 0usize, 0usize, "glu_sk_t", "trellis_t");
         (2, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (4, 3, 0, 0, "glu_grp_t", "trellis_grp_t");
         (8, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (32, 3, 0, 0, "glu_grp_t", "trellis_grp_t");
-        (64, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (96, 6, 3, 0, "glu_pf_t", "pf_t");
-        (256, 6, 3, 0, "glu_pf_t", "pf_t"); (600, 7, 3, 0, "pf_t", "pf_t");
-        (900, 7, 3, 0, "pf_t", "pf_t")
+        (64, 3, 0, 0, "glu_grp_t", "trellis_grp_t"); (96, 5, 2, 0, "glu_pf_t", "pf_t");
+        (256, 5, 2, 0, "glu_pf_t", "pf_t"); (600, 6, 2, 0, "pf_t", "pf_t");
+        (900, 6, 2, 0, "pf_t", "pf_t")
     ] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -131,7 +131,10 @@ fn rocm_softcap_selection() {
             "m={m}: unfused map launch in {names:?}"
         );
         let count = |want: &str| names.iter().filter(|nm| nm.ends_with(want)).count();
-        let found = (count("_prep"), count("_reduce"));
+        let found = (
+            names.iter().filter(|nm| nm.contains("_prep")).count(),
+            count("_reduce"),
+        );
         assert_eq!(
             found,
             (want_prep, want_red),
