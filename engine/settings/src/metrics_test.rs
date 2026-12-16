@@ -1,4 +1,4 @@
-use crate::metrics::{CounterWindow, text};
+use crate::metrics::{CounterWindow, GaugeSlot, text};
 
 crate::declare_registry!(TESTED = "tested");
 crate::declare_metric!(SEEN in TESTED = Counter "tessera:test_seen_total", "Calls seen.");
@@ -17,6 +17,7 @@ fn histogram_buckets_text() {
         WAITED.observe(v);
     }
     assert_eq!((WAITED.count(), WAITED.sum()), (5, 626));
+    assert_eq!(WAITED.scale(), 1_000);
     let out = text();
     let want = "# HELP tessera:test_wait_seconds Test waits.\n\
                 # TYPE tessera:test_wait_seconds histogram\n\
@@ -43,4 +44,11 @@ fn text_lists_registries() {
     let deltas = win.finish();
     assert_eq!(deltas.get("tessera:test_seen_total"), Some(&3));
     assert!(!deltas.contains_key("tessera:test_open"));
+    let (a, b) = (GaugeSlot::new(&OPEN), GaugeSlot::new(&OPEN));
+    a.set(3);
+    b.set(5);
+    a.set(1);
+    assert_eq!(OPEN.get(), 10);
+    drop(a);
+    assert_eq!(OPEN.get(), 9);
 }

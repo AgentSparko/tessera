@@ -205,6 +205,7 @@ pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
     if skip > 0
         && let Some(cb) = sink
     {
+        tessera_engine_settings::metrics::PROMPT_CACHED.add(skip as u64);
         let _ = cb(Event::Kept(skip));
     }
 }

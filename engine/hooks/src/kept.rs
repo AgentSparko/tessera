@@ -1,6 +1,7 @@
 //! Finished answers' rows, kept for follow-up prompts to reuse.
 
 use crate::Error;
+use tessera_engine_settings::metrics::GaugeSlot;
 use tessera_kv::{
     EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
 };
@@ -271,6 +272,7 @@ pub struct Kept {
     pub(crate) pending_deferred: Vec<u32>,
     hits: u64,
     misses: u64,
+    gauges: [GaugeSlot; 5],
 }
 
 impl Kept {
@@ -293,6 +295,7 @@ impl Kept {
             pending_deferred: Vec::new(),
             hits: 0,
             misses: 0,
+            gauges: [&*SIZE, &*ACTIVE, &*WORST, &*LIVE, &*RETAINED].map(GaugeSlot::new),
         }
     }
 
@@ -471,13 +474,7 @@ impl Kept {
             self.evict(slot);
             self.runs[slot as usize] = Some(run);
             self.count(0);
-            return Some(ExactAdopt {
-                slot,
-                source_slot: slot,
-                skip: 0,
-                restored: None,
-                snaps: Vec::new(),
-            });
+            return Some(ExactAdopt::plain(slot, 0));
         }
         if self.free.is_empty() {
             return None;
@@ -563,13 +560,7 @@ impl Kept {
             laned[slot as usize] = 0;
         }
         self.count(0);
-        Some(ExactAdopt {
-            slot,
-            source_slot: slot,
-            skip: 0,
-            restored: None,
-            snaps: Vec::new(),
-        })
+        Some(ExactAdopt::plain(slot, 0))
     }
 
     pub(crate) fn best_exact_dense(
@@ -727,12 +718,11 @@ impl Kept {
 
     /// Sets the pool's gauges.
     pub fn publish(&self) {
-        let stats = self.pool.stats();
-        SIZE.set(stats.size as u64);
-        ACTIVE.set(stats.active as u64);
-        WORST.set(stats.worst as u64);
-        LIVE.set(stats.live_runs as u64);
-        RETAINED.set(stats.kept_runs as u64);
+        let s = self.pool.stats();
+        let vals = [s.size, s.active, s.worst, s.live_runs, s.kept_runs];
+        for (g, v) in self.gauges.iter().zip(vals) {
+            g.set(v);
+        }
     }
 
     pub fn totals(&self) -> Totals {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub use scattered_collect::declarative::{gather, scatter};
 pub use scattered_collect::{ScatteredSortedReferencedSlice, ScatteredSortedSlice};
@@ -134,6 +134,10 @@ impl Histogram {
 
     pub fn sum(&self) -> u64 {
         self.sum.load(Relaxed)
+    }
+
+    pub fn scale(&self) -> u64 {
+        self.scale
     }
 
     fn write(&self, out: &mut String) {
@@ -284,35 +288,86 @@ crate::declare_metric!(
     pub MADE in REQUESTS = Counter "tessera:generation_tokens_total",
     "Tokens the answers made."
 );
+crate::declare_metric!(
+    pub PROMPT_CACHED in REQUESTS = Counter "tessera:prompt_tokens_cached_total",
+    "Prompt tokens served from cached KV."
+);
+crate::declare_metric!(
+    pub PREEMPTIONS in REQUESTS = Counter "tessera:preemptions_total",
+    "Running answers paused to free KV pages."
+);
+crate::declare_metric!(
+    pub QUEUE_WAIT = "tessera:request_queue_wait_seconds",
+    "Seconds requests waited before slot admission.",
+    1_000_000,
+    [
+        1_000,
+        5_000,
+        10_000,
+        50_000,
+        100_000,
+        250_000,
+        500_000,
+        1_000_000,
+        2_500_000,
+        5_000_000,
+        10_000_000,
+        30_000_000,
+        60_000_000,
+    ]
+);
 
-/// Applies an atomic delta from `prev` to `next`.
-fn delta(metric: &Metric, prev: &mut usize, next: usize) {
-    if next > *prev {
-        metric.add((next - *prev) as u64);
-    } else if *prev > next {
-        metric.sub((*prev - next) as u64);
+/// Per-instance contribution to one gauge, zeroed on drop.
+pub struct GaugeSlot {
+    metric: &'static Metric,
+    prev: AtomicUsize,
+}
+
+impl GaugeSlot {
+    pub const fn new(metric: &'static Metric) -> Self {
+        Self {
+            metric,
+            prev: AtomicUsize::new(0),
+        }
     }
-    *prev = next;
+
+    /// Applies an atomic delta to `next`.
+    pub fn set(&self, next: usize) {
+        let prev = self.prev.swap(next, Relaxed);
+        if next > prev {
+            self.metric.add((next - prev) as u64);
+        } else if prev > next {
+            self.metric.sub((prev - next) as u64);
+        }
+    }
+}
+
+impl Drop for GaugeSlot {
+    fn drop(&mut self) {
+        self.set(0);
+    }
 }
 
 /// Per-scheduler contribution to `RUNNING` and `WAITING`.
-#[derive(Default)]
 pub struct LoadGauge {
-    running: usize,
-    waiting: usize,
+    running: GaugeSlot,
+    waiting: GaugeSlot,
+}
+
+impl Default for LoadGauge {
+    fn default() -> Self {
+        Self {
+            running: GaugeSlot::new(&RUNNING),
+            waiting: GaugeSlot::new(&WAITING),
+        }
+    }
 }
 
 impl LoadGauge {
     /// Updates this scheduler's `RUNNING` and `WAITING` contributions.
     pub fn set(&mut self, (running, waiting): (usize, usize), admitted: usize) {
-        delta(&RUNNING, &mut self.running, running + admitted);
-        delta(&WAITING, &mut self.waiting, waiting);
-    }
-}
-
-impl Drop for LoadGauge {
-    fn drop(&mut self) {
-        self.set((0, 0), 0);
+        self.running.set(running + admitted);
+        self.waiting.set(waiting);
     }
 }
 

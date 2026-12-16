@@ -10,6 +10,7 @@ use crate::{
     VisualPrompt, ends, launch_of,
 };
 use std::collections::VecDeque;
+use std::time::Instant;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
@@ -26,7 +27,9 @@ pub use live::LiveId;
 pub use runtime::Hold;
 pub(crate) use runtime::ring_chunk;
 
-use tessera_engine_settings::metrics::{LoadGauge, MADE, PROMPT, REQUESTS};
+use tessera_engine_settings::metrics::{
+    LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT, REQUESTS,
+};
 use warm::{HeadCheck, WarmEntry};
 
 /// An answer in flight, in its slot.
@@ -240,7 +243,7 @@ impl Engine {
 /// Answers a batch gave up when its engine closed.
 #[derive(Default)]
 pub struct Parked {
-    waiting: VecDeque<(Request, Sink)>,
+    waiting: VecDeque<(Request, (Sink, Instant))>,
     paused: VecDeque<Seq>,
     profile: Option<ParkedProfile>,
     load: LoadGauge,
@@ -250,7 +253,7 @@ pub struct Parked {
 pub struct Batch<'a> {
     engine: &'a mut Engine,
     policy: Box<dyn Policy>,
-    waiting: VecDeque<(Request, Sink)>,
+    waiting: VecDeque<(Request, (Sink, Instant))>,
     /// Active answers paused when the shared pool filled.
     paused: VecDeque<Seq>,
     active: Vec<Seq>,
@@ -511,7 +514,7 @@ impl<'a> Batch<'a> {
             sink(Event::Done(Reason::Length));
             return;
         }
-        self.waiting.push_back((request, sink));
+        self.waiting.push_back((request, (sink, Instant::now())));
         self.publish_load();
     }
 
@@ -642,11 +645,15 @@ impl<'a> Batch<'a> {
         }
         while let Some((idx, ad, limit)) = self.place_coalesced() {
             self.coalesce_cuts[ad.slot as usize].clear();
-            let (request, sink) = self.waiting.remove(idx).expect("a waiting answer");
+            let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
+            if skip > 0 {
+                PROMPT_CACHED.add(skip as u64);
+            }
+            QUEUE_WAIT.observe(enqueued.elapsed().as_micros() as u64);
             let sampler = Sampler::of(&request);
             let mut seq = Seq {
                 slot: ad.slot,
@@ -766,6 +773,7 @@ impl<'a> Batch<'a> {
         };
         let seq = self.active.remove(at);
         self.pause(seq);
+        PREEMPTIONS.add(1);
         true
     }
 
