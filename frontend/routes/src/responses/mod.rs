@@ -5,9 +5,9 @@ mod responses_test;
 mod stream;
 
 use crate::answer::{AskHold, ask, budget, force_prefix, sampling, sender};
-use crate::http::{Body, Request, Response};
+use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
-use crate::{Model, Slot, thinking_budget, with_model};
+use crate::{CancelGuard, Model, Slot, thinking_budget, with_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use std::error::Error;
 use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
 use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
-use tessera_engine::Ask;
+use tessera_engine::{Ask, Cancel};
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
 
 /// Error returned by a response store backend.
@@ -675,6 +675,7 @@ struct Started {
     steps: mpsc::Receiver<Step>,
     store: Arc<dyn ResponseStore>,
     ask: AskHold,
+    cancel: Cancel,
 }
 
 /// Starts one `/v1/responses` generation.
@@ -682,7 +683,7 @@ fn start(
     model: &Model,
     store: Arc<dyn ResponseStore>,
     body: &[u8],
-    ask: Option<Ask>,
+    (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
     let req: Create = wire::parse(model, body)?;
     if req.background == Some(true) {
@@ -790,12 +791,13 @@ fn start(
         starts_content: content,
         tool_choice: guide_choice,
         thinking_budget,
+        cancel: Some(cancel.clone()),
         ..Params::default()
     };
     let input_tokens = prompt.len();
     let (sink, steps) = mpsc::channel();
     let id = next_id("resp");
-    let (each, ask) = sender(sink, ask);
+    let (each, ask) = sender(sink, ask, cancel.clone());
     let (each, meter) =
         crate::watch_steps(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
@@ -839,16 +841,17 @@ fn start(
         steps,
         store,
         ask,
+        cancel,
     })
 }
 
 impl Started {
-    fn respond(self) -> Response {
+    fn respond(self, peer: &Peer) -> Response {
         if !self.stream {
-            return stream::whole(self);
+            return stream::whole(self, peer);
         }
         let (out, events) = mpsc::channel();
-        let guard = self.ask.clone();
+        let guard = (self.ask.clone(), CancelGuard(self.cancel.clone()));
         std::thread::spawn(move || stream::forward(self, &out));
         Response {
             status: 200,
@@ -880,9 +883,12 @@ fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<R
 
 /// Handles `POST /v1/responses`.
 pub(crate) fn create(slot: &Slot, store: Arc<dyn ResponseStore>, request: &Request) -> Response {
-    let started = with_model(slot, |m| start(m, store, &request.body, ask(m, request)?));
+    let cancel = request.peer.cancel();
+    let started = with_model(slot, |m| {
+        start(m, store, &request.body, (ask(m, request)?, cancel))
+    });
     match started {
-        Ok(s) => s.respond(),
+        Ok(s) => s.respond(&request.peer),
         Err(refused) => refused.into(),
     }
 }

@@ -503,6 +503,10 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         r.free_slot(s.seq.slot, s.seq.history, s.d.peak_rows);
     }
 
+    fn retire_prefill(r: &mut Round<'a, Self>, p: Prefill<DFlashPre>) {
+        r.retire_cancelled(p);
+    }
+
     fn abort(r: &mut Round<'a, Self>) {
         for item in &r.active {
             r.draft.drafter.drop_stage(item.seq.slot);

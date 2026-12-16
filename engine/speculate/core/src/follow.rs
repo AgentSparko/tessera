@@ -84,6 +84,17 @@ pub fn solo_cap(target: &mut dyn Hooks) -> usize {
     }
 }
 
+/// Decodes rank 0's bytes. Empty bytes dismiss and give None.
+pub fn decode_told<T>(
+    told: &[u8],
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<Option<T>, Error> {
+    if told.is_empty() {
+        return Ok(None);
+    }
+    decode(told).ok_or(Error::Wire).map(Some)
+}
+
 /// Slot zero's finished rows and checkpoints for the next prompt.
 pub struct SoloKept {
     kept: Kept,
@@ -181,6 +192,29 @@ impl LoopState {
         self.sampler.saw(&[id]);
         let counts = (&mut self.stats.emitted, &mut self.stopped);
         take_lp(request, &mut self.sim_emitted, counts, id, lp, lead, emit)
+    }
+
+    /// Checks caller cancellation, records kept prefix, and syncs across ranks.
+    pub fn cancelled_at(
+        &mut self,
+        target: &mut dyn Hooks,
+        request: &Request,
+        kept: Option<&mut SoloKept>,
+        fed: &[u32],
+        (lead, ranked): (bool, bool),
+    ) -> Result<bool, Error> {
+        if lead && request.is_cancelled() {
+            self.stopped = true;
+        }
+        let stop = if ranked {
+            target.sync(self.stopped, self.hash)?
+        } else {
+            self.stopped
+        };
+        if stop && let Some(k) = kept {
+            k.feed(fed.iter().copied(), fed.len());
+        }
+        Ok(stop)
     }
 }
 

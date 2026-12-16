@@ -271,9 +271,7 @@ fn http_metrics() {
     let mk = |m: &str, p: &str| Request {
         method: m.into(),
         path: p.into(),
-        query: String::new(),
-        headers: vec![],
-        body: vec![],
+        ..Request::default()
     };
     for p in [
         "/health",
@@ -296,38 +294,49 @@ fn http_metrics() {
         Arc::new(Drain::default()),
         crate::ABORTED.get(),
     );
-    let (addr, (hit_tx, hit_rx)) = (l.local_addr().unwrap(), mpsc::channel());
+    let (addr, (hit_tx, hit_rx), (w_tx, w_rx)) =
+        (l.local_addr().unwrap(), mpsc::channel(), mpsc::channel());
     let lim = Limits {
         drain: drain.clone(),
         head_timeout: TCP_TIMEOUT,
+        keep_alive: std::time::Duration::from_secs(60),
         ..Limits::default()
     };
-    let hit = std::sync::Mutex::new(hit_tx);
+    let (hit, w_tx) = (std::sync::Mutex::new(hit_tx), std::sync::Mutex::new(w_tx));
     std::thread::spawn(move || {
-        run(l, lim, move |_| {
-            let (tx, rx) = mpsc::channel();
-            let _ = hit.lock().unwrap().send(());
-            std::thread::spawn(move || {
-                let big = "x".repeat(65_536);
-                for _ in 0..64 {
-                    if tx.send(big.clone()).is_err() {
-                        break;
-                    }
+        run(l, lim, move |r| {
+            let cancel = r.peer.cancel();
+            let _ = hit.lock().unwrap().send(cancel.clone());
+            if r.path == "/whole" {
+                while !r.peer.disconnected() {
+                    std::thread::yield_now();
                 }
-            });
+                let _ = w_tx.lock().unwrap().send(cancel.is_set());
+                return Response::json(200, &json!({}));
+            }
+            let (_keep, rx) = mpsc::channel::<String>();
             Response {
                 status: 200,
-                body: Body::Events(rx.into()),
+                body: Body::Events(crate::Events::guarded(rx, _keep)),
             }
         })
     });
     let mut s = tcp_connect(addr).unwrap();
     s.write_all(b"GET /drop HTTP/1.1\r\nConnection: close\r\n\r\n")
         .unwrap();
-    hit_rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    let mut buf = [0u8; 64];
+    assert!(s.read(&mut buf).unwrap() > 0);
+    let c_sse = hit_rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    assert!(!c_sse.is_set());
     drop(s);
     while !drain.idle() {
         std::thread::yield_now();
     }
-    assert!(crate::ABORTED.get() > ab0);
+    assert!(crate::ABORTED.get() > ab0 && c_sse.is_set());
+    let mut w = tcp_connect(addr).unwrap();
+    w.write_all(b"POST /whole HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let c_whole = hit_rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    drop(w);
+    assert!(w_rx.recv_timeout(TCP_TIMEOUT).unwrap() && c_whole.is_set());
 }

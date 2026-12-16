@@ -168,8 +168,8 @@ fn forced_tool_choice() {
     assert!(!sse.contains("never mind") && !sse.contains("\"stop\"") && sse.contains("\"error\""));
     // Early SSE refusal and drop release active profiling.
     let asks = tessera_engine::Asks::default();
-    let mk = |txt| {
-        let h = Arc::new(HoldMock(token(1, txt), Mutex::new(None)));
+    let mk = |step| {
+        let h = Arc::new(HoldMock(step, Mutex::new(None)));
         let mc = Arc::new(MockChat {
             response: Some(tool_parser()),
         });
@@ -182,16 +182,16 @@ fn forced_tool_choice() {
         let r = crate::http::Request {
             method: "POST".into(),
             path: p.into(),
-            query: String::new(),
             headers,
             body: body.to_vec(),
+            ..crate::http::Request::default()
         };
         let crate::http::Body::Events(ev) = crate::route(s, &r).body else {
             panic!("sse")
         };
         ev
     };
-    let (slot, h) = mk("pong{}<tool_call|>");
+    let (slot, h) = mk(Some(token(1, "pong{}<tool_call|>")));
     let (chat, resp, mut b) = ("/v1/chat/completions", "/v1/responses", req);
     b["stream"] = json!(true);
     let rb = br#"{"input":"hi","tools":[{"type":"function","name":"ping"}],"tool_choice":{"type":"function","name":"ping"},"stream":true}"#;
@@ -200,8 +200,8 @@ fn forced_tool_choice() {
     assert!(h.1.lock().unwrap().is_some());
     let ev = open(&slot, resp, rb);
     assert!(ev.iter().any(|e| e.contains("response.failed")) && asks.state() == (false, 2));
-    // Non-terminal receiver drop releases while forwarder blocks.
-    let (slot2, h2) = mk("abc");
+    // Receiver drop releases profiling and sets cancel flag.
+    let (slot2, h2) = mk(Some(token(1, "abc")));
     let cb = &br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#[..];
     for (p, body, ep) in [
         (chat, cb, 2),
@@ -209,9 +209,25 @@ fn forced_tool_choice() {
     ] {
         let ev = open(&slot2, p, body);
         while !ev.recv().unwrap().contains("abc") {}
-        assert!(asks.state() == (true, ep) && h2.1.lock().unwrap().is_some());
+        let c = h2.1.lock().unwrap().as_ref().unwrap().0.clone();
+        assert!(asks.state() == (true, ep) && !c.is_set());
         drop(ev);
-        assert!(asks.state() == (false, ep + 1) && h2.1.lock().unwrap().is_some());
+        assert!(asks.state() == (false, ep + 1) && c.is_set());
+    }
+    let (slot3, h3) = mk(None);
+    for (p, body) in [
+        (chat, cb),
+        (resp, &br#"{"input":"hi","stream":true}"#[..]),
+        (
+            "/v1/messages",
+            &br#"{"max_tokens":4,"messages":[{"role":"user","content":"hi"}],"stream":true}"#[..],
+        ),
+    ] {
+        let ev = open(&slot3, p, body);
+        let (c, mut sink) = h3.1.lock().unwrap().take().unwrap();
+        assert!(!c.is_set());
+        drop(ev);
+        assert!(c.is_set() && !sink(token(1, "x")));
     }
 }
 fn check_think_with_content(

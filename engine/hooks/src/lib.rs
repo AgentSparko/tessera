@@ -1,6 +1,8 @@
 //! Engine calls that speculative decoders make, and shared types.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_graph::Role;
 use tessera_lower::Slot;
@@ -131,6 +133,28 @@ impl VisualPrompt {
     }
 }
 
+/// Shared flag set when the caller cancels an answer.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Marks this request cancelled.
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether this request was cancelled.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for Cancel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Tokens to continue, and when to stop.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Request {
@@ -165,6 +189,9 @@ pub struct Request {
     /// Think block phase markers for phase-aware sampling.
     #[serde(default)]
     pub think_phase: Option<ThinkPhase>,
+    /// Set when the caller no longer wants this answer.
+    #[serde(skip)]
+    pub cancel: Option<Cancel>,
 }
 
 /// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
@@ -217,6 +244,9 @@ pub fn queue_request(
     request: Request,
     mut sink: Sink,
 ) {
+    if request.is_cancelled() {
+        return;
+    }
     if request.tokens.is_empty() || request.tokens.len() > max_ctx {
         sink(Event::Done(Reason::Context));
         return;
@@ -259,6 +289,11 @@ fn decode_seq(s: &[u32]) -> Option<(TokenSeq, &[u32])> {
 }
 
 impl Request {
+    /// Whether the caller cancelled this request.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(Cancel::is_set)
+    }
+
     /// True when fast argmax without logits satisfies the request.
     pub fn fast_greedy(&self) -> bool {
         self.sampling.greedy()

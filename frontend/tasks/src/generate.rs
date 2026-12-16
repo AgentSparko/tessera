@@ -419,6 +419,7 @@ impl Generate {
             think,
             think_phase,
             visual,
+            cancel: params.cancel.clone(),
             ..Request::default()
         })
     }
@@ -636,6 +637,13 @@ impl Answer {
         let Some(mut w) = self.watch.take() else {
             return;
         };
+        if w.params
+            .cancel
+            .as_ref()
+            .is_some_and(tessera_engine::Cancel::is_set)
+        {
+            return;
+        }
         w.cut = false;
         self.resumed = true;
         let (request, line) = (

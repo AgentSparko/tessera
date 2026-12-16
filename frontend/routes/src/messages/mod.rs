@@ -4,15 +4,16 @@
 mod messages_test;
 
 use crate::answer::{STOPPED, check_calls, force_prefix, missing_call};
-use crate::http::{Body, Request, Response};
+use crate::http::{Body, Events, Peer, Request, Response};
 use crate::wire::{self, next_id};
-use crate::{Model, Slot, thinking_budget};
+use crate::{CancelGuard, Model, Slot, recv_step, thinking_budget};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
+use tessera_engine::Cancel;
 use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
 use tessera_tasks::vision::decode_uri;
 
@@ -397,10 +398,11 @@ struct Started {
     allowed_tools: Vec<String>,
     forced_prefix: String,
     steps: mpsc::Receiver<Step>,
+    cancel: Cancel,
 }
 
 /// Starts one Anthropic `/v1/messages` generation.
-fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
+fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
     let mut input: Input = serde_json::from_slice(body).map_err(|e| Fail::bad(e.to_string()))?;
     if let Some(name) = &input.model
         && *name != model.info.name
@@ -512,12 +514,14 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         starts_content: content,
         tool_choice: guide_choice,
         thinking_budget,
+        cancel: Some(cancel.clone()),
         ..Params::default()
     };
     let (sink, steps) = mpsc::channel();
     let input_tokens = prompt.len();
     let id = next_id("msg");
-    let send = move |step: Step| sink.send(step).is_ok();
+    let flag = cancel.clone();
+    let send = move |step: Step| !flag.is_set() && sink.send(step).is_ok();
     let (each, meter) =
         crate::watch_steps(&id, "/v1/messages", &model.info.name, input_tokens, send);
     generator
@@ -540,14 +544,15 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         allowed_tools,
         forced_prefix,
         steps,
+        cancel,
     })
 }
 
 impl Started {
-    fn whole(self) -> Response {
+    fn whole(self, peer: &Peer) -> Response {
         let mut text = self.forced_prefix.clone();
         let mut spec = None;
-        while let Ok(step) = self.steps.recv() {
+        while let Some(step) = recv_step(&self.steps, || peer.disconnected()) {
             match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
                 Step::Spec(s) => spec = Some(s),
@@ -667,7 +672,7 @@ impl Started {
         let mut blocks = Blocks::default();
         let mut raw = String::new();
         let mut spec = None;
-        while let Ok(step) = self.steps.recv() {
+        while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             let (piece, end) = match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
                 Step::Spec(s) => {
@@ -753,7 +758,9 @@ impl Started {
                 return;
             }
         }
-        let _ = send("error", Fail::internal(STOPPED).body());
+        if !self.cancel.is_set() {
+            let _ = send("error", Fail::internal(STOPPED).body());
+        }
     }
 }
 
@@ -862,17 +869,18 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     let Some(model) = slot.get() else {
         return Fail::busy("the model is loading").response();
     };
-    let started = match start(model, &request.body) {
+    let started = match start(model, &request.body, request.peer.cancel()) {
         Ok(s) => s,
         Err(fail) => return fail.response(),
     };
     if !started.stream {
-        return started.whole();
+        return started.whole(&request.peer);
     }
     let (out, events) = mpsc::channel();
+    let guard = CancelGuard(started.cancel.clone());
     std::thread::spawn(move || started.forward(&out));
     Response {
         status: 200,
-        body: Body::Events(events.into()),
+        body: Body::Events(Events::guarded(events, guard)),
     }
 }

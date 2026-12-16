@@ -62,12 +62,13 @@ impl EchoPrompt {
     pub(crate) fn collect_whole(
         &self,
         steps: &mpsc::Receiver<Step>,
+        peer: &crate::http::Peer,
         logprobs_on: bool,
         finish_str: fn(Finish, bool) -> &'static str,
     ) -> Option<(Value, Usage)> {
         let (mut text, mut gen_lps, mut prompt_lps) = (String::new(), Vec::new(), Vec::new());
         let (mut spec, mut end) = (None, None);
-        while let Ok(step) = steps.recv() {
+        while let Some(step) = crate::recv_step(steps, || peer.disconnected()) {
             if let Step::PromptLogprobs(chunk) = step {
                 prompt_lps.extend(chunk);
                 continue;

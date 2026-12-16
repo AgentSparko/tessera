@@ -108,10 +108,10 @@ fn policy_sends_depth_probe() {
     let mut wp = Writer(Vec::new());
     capped_pf.encode(&mut wp);
     assert_eq!(Policy::decode(&mut Reader(&wp.0)), Some(capped_pf));
-    let round = encode_round((9, 0), &[1], &[], None, sent, &[], None);
+    let round = encode_round((9, 0), (&[1], &[]), (None, sent, &[], None));
     assert!(decode_told(&round, decode_round).unwrap().is_some());
     let spec = crate::spec_len::SpecLen::fixed(3).tuned(&|_, n| (n == "lp_scale").then_some(1450));
-    let synced = encode_round((9, 4), &[], &[], None, off, &[], Some(&spec));
+    let synced = encode_round((9, 4), (&[], &[]), (None, off, &[], Some(&spec)));
     let decoded = decode_told(&synced, decode_round).unwrap().unwrap();
     assert_eq!((decoded.0, decoded.6), ((9, 4), Some(spec)));
     let cut = decode_told(&round[..round.len() - 1], decode_round);

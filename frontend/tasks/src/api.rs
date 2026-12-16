@@ -115,6 +115,8 @@ pub struct Params {
     pub tool_choice: ToolChoice,
     /// Most tokens inside think blocks, if limited.
     pub thinking_budget: Option<u32>,
+    /// Shared flag set when the caller cancels this answer.
+    pub cancel: Option<tessera_engine::Cancel>,
 }
 
 /// Tool-calling policy for one chat answer.

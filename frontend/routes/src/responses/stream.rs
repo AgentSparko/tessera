@@ -5,9 +5,9 @@ use crate::answer::{
     STOPPED, check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
     next_call_id, next_step,
 };
-use crate::http::Response;
+use crate::http::{Peer, Response};
 use crate::wire::{Refusal, refuse};
-use crate::{Fed, Usage};
+use crate::{Fed, Usage, recv_step};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
@@ -179,11 +179,11 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
 }
 
 /// Completes a non-streamed response and saves it when requested.
-pub(super) fn whole(started: Started) -> Response {
+pub(super) fn whole(started: Started, peer: &Peer) -> Response {
     let s = &started;
     let flags = (s.tools_on, s.thinking, s.content);
     let Some((text, finish, usage, _)) =
-        collect_steps(&s.steps, s.parser.as_ref(), flags, &s.forced_prefix)
+        collect_steps(&s.steps, peer, s.parser.as_ref(), flags, &s.forced_prefix)
     else {
         return refuse(500, STOPPED, None).into();
     };
@@ -534,7 +534,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         fed.feed(s, Some(0), &started.forced_prefix, false);
     }
     let mut spec = None;
-    while let Ok(step) = started.steps.recv() {
+    while let Some(step) = recv_step(&started.steps, || started.cancel.is_set()) {
         if let Step::Spec(s) = step {
             spec = Some(s);
             continue;
@@ -583,5 +583,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             return;
         }
     }
-    emit_fail(&started, &mut emit, out, None, STOPPED);
+    if !started.cancel.is_set() {
+        emit_fail(&started, &mut emit, out, None, STOPPED);
+    }
 }

@@ -76,9 +76,8 @@ pub fn exchange(
     let request = Request {
         method: method.into(),
         path: path.into(),
-        query: String::new(),
-        headers: Vec::new(),
         body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
+        ..Request::default()
     };
     let response = route(&request);
     let text = match response.body {

@@ -244,9 +244,7 @@ fn realtime_pipeline() {
     let req = Request {
         method: "GET".into(),
         path: "/v1/realtime".into(),
-        query: String::new(),
-        headers: vec![],
-        body: vec![],
+        ..Request::default()
     };
     assert_eq!(route(&m, &req).status, 404);
     m.stream_asr = Some(stub.clone());

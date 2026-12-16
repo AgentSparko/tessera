@@ -548,6 +548,16 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     fn retire(r: &mut BatchMtp<'a>, s: Slot<MtpSlot>) {
         r.retire_slot(s.seq.slot, s.seq.history, s.d.mtp_valid);
     }
+    fn retire_prefill(r: &mut BatchMtp<'a>, p: PrefillSeq) {
+        r.retire_prefill(p);
+    }
+    fn prefill_cancelled(p: &PrefillSeq) -> bool {
+        p.request.is_cancelled()
+            || matches!(&p.d.phase, PrefillPhase::Resumed(r) if r.request.is_cancelled())
+    }
+    fn drop_parked(r: &mut BatchMtp<'a>) {
+        r.drop_parked();
+    }
     fn take_timing(r: &mut BatchMtp<'a>) -> Option<(u32, f64)> {
         r.take_round_ms()
     }

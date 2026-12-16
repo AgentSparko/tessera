@@ -265,6 +265,15 @@ fn mtp_keeps_delivered_tail() {
         let (_, kept) = cut_turn(&mut b, req(&[&p[..], &got, &[5]].concat(), 2), 0);
         assert_eq!(kept, p.len() + got.len() - 1);
     }
+    let (mut t, mut d) = (open_target(&g, &tw, 48, &hs), open_mtp(&mg, &mw, 48, &hs));
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    let (c, mut r) = (tessera_engine::Cancel::default(), req(&p, 4));
+    (b, r.cancel) = (b.with_prefill_chunk(2), Some(c.clone()));
+    b.reuse();
+    b.submit(r, Box::new(|_| panic!("cancelled")));
+    assert!(b.step().unwrap() && b.busy());
+    c.set();
+    assert!(b.step().unwrap() && !b.busy() && !b.step().unwrap());
 }
 
 /// Mixed verify keeps host logits and the device top 1.

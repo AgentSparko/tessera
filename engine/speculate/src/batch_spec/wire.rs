@@ -53,6 +53,14 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         for s in retire_from(&mut self.active, cancelled, |s| s.seq.slot) {
             D::retire(self, s);
         }
+        while let Some(i) = self
+            .prefilling
+            .iter()
+            .position(|p| cancelled.contains(&p.slot))
+        {
+            let p = self.prefilling.remove(i).expect("prefill seq");
+            D::retire_prefill(self, p);
+        }
     }
 
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
@@ -68,6 +76,39 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         self.core.target.settle()
     }
 
+    /// Resizes target and peer pools, rolling back on failure.
+    fn try_resize_pool(&mut self, want: usize, cur: usize, run: bool) -> Result<bool, Error> {
+        let (tr, pr) = if run {
+            let tr = self.core.target.resize_kv_pool(want);
+            let pr = tr
+                .as_ref()
+                .ok()
+                .filter(|&&g| g == want)
+                .map(|_| self.draft.resize_peer(want));
+            (Some(tr), pr)
+        } else {
+            (None, None)
+        };
+        let ok = !run
+            || pr
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|&g| g >= want));
+        if self.core.target.sync_min(usize::from(ok))? > 0 {
+            return Ok(true);
+        }
+        if run && cur > 0 {
+            if tr.is_some_and(|r| r.is_ok_and(|g| g != cur)) {
+                let _ = self.core.target.resize_kv_pool(cur);
+            }
+            if let Some(Ok(g)) = pr
+                && g != cur
+            {
+                let _ = self.draft.resize_peer(cur);
+            }
+        }
+        Ok(false)
+    }
+
     fn sync_pool(
         &mut self,
         want: usize,
@@ -78,23 +119,8 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         if want == 0 || self.core.target.rank().is_none() {
             return Ok(());
         }
-        let (mut ok, mut cur, mut t_res, mut p_res) = (true, 0, None, None);
-        if follower {
-            cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
-            if want > cur {
-                let tr = self.core.target.resize_kv_pool(want);
-                let pr = tr
-                    .as_ref()
-                    .ok()
-                    .filter(|&&g| g == want)
-                    .map(|_| self.draft.resize_peer(want));
-                ok = pr
-                    .as_ref()
-                    .is_some_and(|r| r.as_ref().is_ok_and(|&g| g >= want));
-                (t_res, p_res) = (Some(tr), pr);
-            }
-        }
-        if self.core.target.sync_min(usize::from(ok))? > 0 {
+        let cur = usize::from(follower) * self.core.kept.as_ref().map_or(0, Kept::pool_pages);
+        if self.try_resize_pool(want, cur, follower && want > cur)? {
             if follower
                 && want > cur
                 && let Some(kept) = &mut self.core.kept
@@ -103,17 +129,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             }
             return Ok(());
         }
-        if follower {
-            if t_res.is_some_and(|r| r.is_ok_and(|g| g != cur)) && cur > 0 {
-                let _ = self.core.target.resize_kv_pool(cur);
-            }
-            if let Some(Ok(g)) = p_res
-                && g != cur
-                && cur > 0
-            {
-                let _ = self.draft.resize_peer(cur);
-            }
-        } else {
+        if !follower {
             for a in admitted {
                 self.core.retire(a.slot, Vec::new(), None);
             }
@@ -126,11 +142,8 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 
     fn shrink_idle(&mut self) -> Result<(), Error> {
-        if self.core.target.lanes().is_none()
-            || !self.active.is_empty()
-            || !self.prefilling.is_empty()
-            || self.draft.parked() > 0
-        {
+        let idle = self.active.is_empty() && self.prefilling.is_empty() && self.draft.parked() == 0;
+        if self.core.target.lanes().is_none() || !idle {
             return Ok(());
         }
         let (min, cap) = (self.core.target.min_pool_pages(), u32::MAX as usize);
@@ -146,29 +159,10 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             return Ok(());
         }
         let cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
-        let t_res = self.core.target.resize_kv_pool(floor);
-        let p_res = t_res
-            .as_ref()
-            .ok()
-            .filter(|&&g| g == floor)
-            .map(|_| self.draft.resize_peer(floor));
-        let ok = p_res
-            .as_ref()
-            .is_some_and(|r| r.as_ref().is_ok_and(|&g| g >= floor));
-        if self.core.target.sync_min(usize::from(ok))? > 0 {
-            if let Some(kept) = &mut self.core.kept {
-                kept.shrink(floor);
-            }
-            return Ok(());
-        }
-        if t_res.is_ok_and(|g| g != cur) && cur > 0 {
-            let _ = self.core.target.resize_kv_pool(cur);
-        }
-        if let Some(Ok(g)) = p_res
-            && g != cur
-            && cur > 0
+        if self.try_resize_pool(floor, cur, true)?
+            && let Some(kept) = &mut self.core.kept
         {
-            let _ = self.draft.resize_peer(cur);
+            kept.shrink(floor);
         }
         Ok(())
     }
@@ -176,17 +170,31 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     /// Runs one round: admit, prefill, verify, and draft.
     pub fn step(&mut self) -> Result<bool, Error> {
         self.core.target.settle()?;
+        self.core.waiting.retain(|(req, _)| !req.is_cancelled());
+        if self.core.target.rank().is_none() {
+            D::drop_parked(self);
+        }
         if self.counts() == (0, 0) {
             self.core.load.set((0, 0), 0);
             return Ok(false);
         }
-        let cancelled = self.active.iter().filter(|s| s.seq.cancelled);
-        let cancelled: Vec<u32> = cancelled.map(|s| s.seq.slot).collect();
+        let act = self
+            .active
+            .iter()
+            .filter(|s| s.seq.cancelled || s.seq.request.is_cancelled())
+            .map(|s| s.seq.slot);
+        let pre = self
+            .prefilling
+            .iter()
+            .filter(|p| D::prefill_cancelled(p))
+            .map(|p| p.slot);
+        let cancelled: Vec<u32> = act.chain(pre).collect();
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         let before = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
-        let admitted = match cancelled.is_empty() {
-            true => D::admit_local(self, busy),
-            false => Vec::new(),
+        let admitted = if cancelled.is_empty() {
+            D::admit_local(self, busy)
+        } else {
+            Vec::new()
         };
         let after = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
         let sync_pool = usize::from(after > before) * after;
@@ -195,28 +203,19 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         let spec = std::mem::take(&mut self.cfg.spec_sync).then(|| self.cfg.spec_len.clone());
         let (hash, policy) = (self.core.hash, Policy::of(self));
         let target = &mut self.core.target;
-        for a in &admitted {
-            target.set_slot_visual(a.slot, a.request.visual.clone());
-        }
+        admitted
+            .iter()
+            .for_each(|a| target.set_slot_visual(a.slot, a.request.visual.clone()));
         if target.rank().is_some() {
-            let msg = encode_round(
-                (hash, sync_pool),
-                &cancelled,
-                &admitted,
-                timing,
-                policy,
-                &ttt,
-                spec.as_ref(),
-            );
+            let meta = (timing, policy, &ttt[..], spec.as_ref());
+            let msg = encode_round((hash, sync_pool), (&cancelled, &admitted), meta);
             let _ = target.told(&msg)?;
         }
         self.sync_pool(sync_pool, before, false, &admitted)?;
         self.apply_round(timing, &ttt, &cancelled);
-        let counts = self.counts();
-        self.core.load.set(counts, admitted.len());
+        self.core.load.set(self.counts(), admitted.len());
         let res = self.run_round(admitted, false);
-        let counts = self.counts();
-        self.core.load.set(counts, 0);
+        self.core.load.set(self.counts(), 0);
         res?;
         self.shrink_idle()?;
         self.core.target.settle()?;
@@ -254,25 +253,19 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
 /// Wire tag identifying a batched speculative round header.
 const BATCH_STEP_TAG: u32 = 2;
 
+pub(crate) type RoundMeta<'a> = (Option<(u32, f64)>, Policy, &'a [u8], Option<&'a SpecLen>);
+
 pub(crate) fn encode_round(
     (hash, sync_pool): (u32, usize),
-    cancelled: &[u32],
-    admitted: &[Admitted],
-    timing: Option<(u32, f64)>,
-    policy: Policy,
-    ttt: &[u8],
-    spec: Option<&SpecLen>,
+    (cancelled, admitted): (&[u32], &[Admitted]),
+    (timing, policy, ttt, spec): RoundMeta<'_>,
 ) -> Vec<u8> {
     let mut w = Writer(Vec::new());
-    w.u32(BATCH_STEP_TAG)
-        .u32(hash)
-        .u32(sync_pool as u32)
-        .u32s(cancelled)
-        .u32(admitted.len() as u32);
+    w.u32(BATCH_STEP_TAG).u32(hash).u32(sync_pool as u32);
+    w.u32s(cancelled).u32(admitted.len() as u32);
     for a in admitted {
-        w.u32(a.slot)
-            .u32(a.adopt.skip as u32)
-            .u32(u32::from(a.guided));
+        let g = u32::from(a.guided);
+        w.u32(a.slot).u32(a.adopt.skip as u32).u32(g);
         a.request.encode(&mut w);
     }
     match timing {
@@ -308,15 +301,11 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
         (r.u32()?, r.u32()? as usize, r.u32s()?, r.u32()? as usize);
     let mut admitted = Vec::with_capacity(n);
     for _ in 0..n {
-        let (slot, skip, guided, request) = (
-            r.u32()?,
-            r.u32()? as usize,
-            r.u32()? != 0,
-            Request::decode(&mut r)?,
-        );
+        let (slot, skip, guided) = (r.u32()?, r.u32()? as usize, r.u32()? != 0);
+        let (adopt, request) = (ExactAdopt::plain(slot, skip), Request::decode(&mut r)?);
         admitted.push(Admitted {
             slot,
-            adopt: ExactAdopt::plain(slot, skip),
+            adopt,
             request,
             sink: None,
             guided,
@@ -328,15 +317,13 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
         _ => return None,
     };
     let policy = Policy::decode(&mut r)?;
-    let ttt = if r.0.is_empty() {
-        Vec::new()
-    } else {
-        r.bytes()?.to_vec()
+    let ttt = match r.0.is_empty() {
+        true => Vec::new(),
+        false => r.bytes()?.to_vec(),
     };
-    let spec = if r.0.is_empty() {
-        None
-    } else {
-        Some(SpecLen::decode(&mut r)?)
+    let spec = match r.0.is_empty() {
+        true => None,
+        false => Some(SpecLen::decode(&mut r)?),
     };
     r.0.is_empty().then_some((
         (hash, sync_pool),

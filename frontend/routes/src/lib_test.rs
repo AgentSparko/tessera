@@ -87,9 +87,7 @@ fn metrics_text() {
     let req = crate::http::Request {
         method: "GET".into(),
         path: "/metrics".into(),
-        query: String::new(),
-        headers: vec![],
-        body: vec![],
+        ..crate::http::Request::default()
     };
     assert_eq!(crate::loading_route(None, None, &req).status, 200);
     let (err0, ttft0, tpot0) = (
@@ -219,7 +217,7 @@ fn sender_holds_asks() {
     let saw = Arc::new(AtomicBool::new(false));
     let (r2, s2) = (rx.clone(), saw.clone());
     asks.on_empty(move || s2.store(r2.lock().unwrap().try_recv().is_err(), Ordering::SeqCst));
-    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()));
+    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()), Default::default());
     assert!(emit(crate::mocks::token(1, "a")) && asks.state() == (true, 0));
     assert!(rx.lock().unwrap().try_recv().is_ok() && emit(crate::mocks::done("a", 1)));
     assert!(saw.load(Ordering::SeqCst) && asks.state() == (false, 1));

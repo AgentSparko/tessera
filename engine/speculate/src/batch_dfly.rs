@@ -184,6 +184,10 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     fn retire(r: &mut BatchDfly<'a>, s: Slot<i32>) {
         Self::free_slot(r, s.seq.slot, s.seq.history);
     }
+
+    fn retire_prefill(r: &mut BatchDfly<'a>, p: Prefill<i32>) {
+        r.retire_cancelled(p);
+    }
 }
 
 impl<'a> RoundDraft<'a> for Dfly<'a> {

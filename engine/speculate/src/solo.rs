@@ -17,7 +17,7 @@ use tessera_engine_hooks::{
     split_len,
 };
 pub(crate) use tessera_speculate_core::follow::{
-    FNV_SEED, LoopState, SoloKept, fnv_u32, solo_cap, solo_max_ctx, span, take_one,
+    FNV_SEED, LoopState, SoloKept, decode_told, fnv_u32, solo_cap, solo_max_ctx, span, take_one,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
@@ -56,6 +56,9 @@ pub(crate) fn start_req(
     spec_req.request.sampling = spec_req.request.sampling.seeded();
     spec_req.guided = spec_req.request.is_guided();
     let request = &spec_req.request;
+    if target.rank().is_none_or(|r| r == 0) && request.is_cancelled() {
+        return Ok(false);
+    }
     let cap = solo_cap(target);
     if request.tokens.is_empty() || request.tokens.len() > cap {
         let _ = emit(Event::Done(Reason::Context));
@@ -68,41 +71,32 @@ pub(crate) fn start_req(
     target.set_slot_visual(0, request.visual.clone());
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
+        let (chunk, gumbel, cap) = (
+            spec_req.chunk.unwrap_or(0) as u32,
+            u32::from(spec_req.gumbel),
+            spec_req.draft_temp_cap,
+        );
+        let (flags, cb) = (
+            gumbel | (u32::from(cap.is_some()) << 1),
+            cap.unwrap_or(0.0).to_bits(),
+        );
         let mut w = Writer(Vec::new());
         if spec_req.guided {
-            let flags =
-                u32::from(spec_req.gumbel) | (u32::from(spec_req.draft_temp_cap.is_some()) << 1);
-            w.u32(SPEC_REQ_GUIDED_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
-                .u32(flags)
-                .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits());
-        } else if let Some(tree) = spec_req.tree {
-            let flags = u32::from(spec_req.gumbel)
-                | (u32::from(spec_req.draft_temp_cap.is_some()) << 1)
-                | (u32::from(tree.cost_prune) << 2);
-            w.u32(SPEC_REQ_TREE_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
-                .u32(flags)
-                .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits())
-                .u32(tree.budget as u32)
-                .u32(tree.max_width as u32)
-                .u32(tree.max_depth as u32)
-                .u32(tree.temp.to_bits())
-                .u32(tree.gumbel_tau.to_bits())
-                .u32(tree.gumbel_mix.to_bits())
-                .u32(tree.min_prob.to_bits());
-        } else if let Some(cap) = spec_req.draft_temp_cap {
-            w.u32(SPEC_REQ_CAP_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
-                .u32(u32::from(spec_req.gumbel))
-                .u32(cap.to_bits());
+            w.u32(SPEC_REQ_GUIDED_TAG).u32(chunk).u32(flags).u32(cb);
+        } else if let Some(t) = spec_req.tree {
+            let tf = flags | (u32::from(t.cost_prune) << 2);
+            w.u32(SPEC_REQ_TREE_TAG).u32(chunk).u32(tf).u32(cb);
+            for v in [t.budget as u32, t.max_width as u32, t.max_depth as u32] {
+                w.u32(v);
+            }
+            for f in [t.temp, t.gumbel_tau, t.gumbel_mix, t.min_prob] {
+                w.u32(f.to_bits());
+            }
+        } else if cap.is_some() {
+            w.u32(SPEC_REQ_CAP_TAG).u32(chunk).u32(gumbel).u32(cb);
         } else {
-            let tag = if spec_req.gumbel {
-                SPEC_REQ_GUMBEL_TAG
-            } else {
-                SPEC_REQ_TAG
-            };
-            w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
+            let tag = [SPEC_REQ_TAG, SPEC_REQ_GUMBEL_TAG][gumbel as usize];
+            w.u32(tag).u32(chunk);
         }
         request.encode(&mut w);
         encode_patches(&mut w, &patches);
@@ -114,6 +108,19 @@ pub(crate) fn start_req(
 
 type DecodedReq<T> = (SpecReq, Vec<(u32, Vec<u32>)>, T);
 
+fn decode_cap(raw: f32) -> Option<f32> {
+    (raw.is_finite() && raw >= 0.0).then_some(raw)
+}
+
+fn decode_head(r: &mut Reader) -> Option<(usize, u32, Option<f32>)> {
+    let (chunk, flags, raw) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
+    let cap = match (flags & 2) != 0 {
+        true => Some(decode_cap(raw)?),
+        false => None,
+    };
+    Some((chunk, flags, cap))
+}
+
 fn decode_req<T>(
     bytes: &[u8],
     extra: impl FnOnce(&mut Reader) -> Option<T>,
@@ -121,75 +128,51 @@ fn decode_req<T>(
     let mut r = Reader(bytes);
     let tag = r.u32()?;
     let (chunk, gumbel, draft_temp_cap, tree, guided) = match tag {
-        SPEC_REQ_TAG => (r.u32()? as usize, false, None, None, false),
-        SPEC_REQ_GUMBEL_TAG => (r.u32()? as usize, true, None, None, false),
+        SPEC_REQ_TAG | SPEC_REQ_GUMBEL_TAG => (
+            r.u32()? as usize,
+            tag == SPEC_REQ_GUMBEL_TAG,
+            None,
+            None,
+            false,
+        ),
         SPEC_REQ_CAP_TAG => {
-            let chunk = r.u32()? as usize;
-            let gumbel = r.u32()? != 0;
-            let cap = f32::from_bits(r.u32()?);
-            if !cap.is_finite() || cap < 0.0 {
-                return None;
-            }
+            let (chunk, gumbel, cap) = (
+                r.u32()? as usize,
+                r.u32()? != 0,
+                decode_cap(f32::from_bits(r.u32()?))?,
+            );
             (chunk, gumbel, Some(cap), None, false)
         }
         SPEC_REQ_TREE_TAG => {
-            let chunk = r.u32()? as usize;
-            let flags = r.u32()?;
-            let gumbel = (flags & 1) != 0;
-            let raw_cap = f32::from_bits(r.u32()?);
-            let cap = if (flags & 2) != 0 {
-                if !raw_cap.is_finite() || raw_cap < 0.0 {
-                    return None;
-                }
-                Some(raw_cap)
-            } else {
-                None
-            };
-            let budget = r.u32()? as usize;
-            let max_width = r.u32()? as usize;
-            let max_depth = r.u32()? as usize;
-            let temp = f32::from_bits(r.u32()?);
-            let gumbel_tau = f32::from_bits(r.u32()?);
-            let gumbel_mix = f32::from_bits(r.u32()?);
-            let min_prob = f32::from_bits(r.u32()?);
-            let cost_prune = (flags & 4) != 0;
-            if budget <= 1
-                || !temp.is_finite()
-                || !gumbel_tau.is_finite()
-                || !gumbel_mix.is_finite()
-                || !min_prob.is_finite()
-            {
+            let (chunk, flags, cap) = decode_head(&mut r)?;
+            let (b, w, d) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+            let f = [r.u32()?, r.u32()?, r.u32()?, r.u32()?].map(f32::from_bits);
+            if b <= 1 || !f.into_iter().all(f32::is_finite) {
                 return None;
             }
             let cfg = TreeConfig {
-                budget: budget.min(MAX_TREE_NODES),
-                max_width: max_width.max(1),
-                max_depth,
-                temp,
-                gumbel_tau,
-                gumbel_mix: gumbel_mix.clamp(0.0, 1.0),
-                min_prob: min_prob.clamp(0.0, 1.0),
-                cost_prune,
+                budget: b.min(MAX_TREE_NODES),
+                max_width: w.max(1),
+                max_depth: d,
+                temp: f[0],
+                gumbel_tau: f[1],
+                gumbel_mix: f[2].clamp(0.0, 1.0),
+                min_prob: f[3].clamp(0.0, 1.0),
+                cost_prune: (flags & 4) != 0,
             };
-            (chunk, gumbel, cap, Some(cfg), false)
+            (chunk, (flags & 1) != 0, cap, Some(cfg), false)
         }
         SPEC_REQ_GUIDED_TAG => {
-            let (chunk, flags, raw_cap) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
-            let cap = if (flags & 2) != 0 {
-                if !raw_cap.is_finite() || raw_cap < 0.0 {
-                    return None;
-                }
-                Some(raw_cap)
-            } else {
-                None
-            };
+            let (chunk, flags, cap) = decode_head(&mut r)?;
             (chunk, (flags & 1) != 0, cap, None, true)
         }
         _ => return None,
     };
-    let request = Request::decode(&mut r)?;
-    let patches = decode_patches(&mut r)?;
-    let policy = extra(&mut r)?;
+    let (request, patches, policy) = (
+        Request::decode(&mut r)?,
+        decode_patches(&mut r)?,
+        extra(&mut r)?,
+    );
     let req = SpecReq {
         request,
         chunk: (chunk > 0).then_some(chunk),
@@ -199,17 +182,6 @@ fn decode_req<T>(
         guided,
     };
     r.is_empty().then_some((req, patches, policy))
-}
-
-/// Decodes rank 0's bytes. Empty bytes dismiss and give None.
-pub(crate) fn decode_told<T>(
-    told: &[u8],
-    decode: impl FnOnce(&[u8]) -> Option<T>,
-) -> Result<Option<T>, Error> {
-    if told.is_empty() {
-        return Ok(None);
-    }
-    decode(told).ok_or(Error::Wire).map(Some)
 }
 
 /// Shared follower outer loop receiving SPMD speculative requests.
@@ -457,6 +429,15 @@ pub(crate) fn run_solo<D: SoloDraft>(
                     if let Some(k) = drafter.kept() {
                         k.save(target, pos, n)?;
                     }
+                    if st.cancelled_at(
+                        target,
+                        &request,
+                        drafter.kept(),
+                        &prompt[..pos],
+                        (lead, ranked),
+                    )? {
+                        return Ok(st.stats);
+                    }
                     continue;
                 }
                 if !plan.need_gen {
@@ -504,6 +485,15 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 pos += len;
                 if let Some(k) = drafter.kept() {
                     k.save(target, pos, n)?;
+                }
+                if st.cancelled_at(
+                    target,
+                    &request,
+                    drafter.kept(),
+                    &prompt[..pos],
+                    (lead, ranked),
+                )? {
+                    return Ok(st.stats);
                 }
             }
             let mut last_rows = Vec::with_capacity(n - pos);

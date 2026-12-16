@@ -670,6 +670,32 @@ impl Drop for StepMeter {
     }
 }
 
+/// Sets its cancel flag when an SSE stream drops.
+pub(crate) struct CancelGuard(pub(crate) tessera_engine::Cancel);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+/// Receives the next step while `stop` stays false.
+pub(crate) fn recv_step(
+    steps: &std::sync::mpsc::Receiver<Step>,
+    mut stop: impl FnMut() -> bool,
+) -> Option<Step> {
+    loop {
+        if stop() {
+            return None;
+        }
+        match steps.recv_timeout(Duration::from_millis(50)) {
+            Ok(step) => return Some(step),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 /// Wraps a step sink with watcher hooks and metrics.
 pub(crate) fn watch_steps<F: FnMut(Step) -> bool>(
     id: &str,

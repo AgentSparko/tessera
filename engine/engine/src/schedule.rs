@@ -501,6 +501,9 @@ impl<'a> Batch<'a> {
 
     /// Queues an answer. An unfit prompt ends at once.
     pub fn submit(&mut self, request: Request, mut sink: Sink) {
+        if request.is_cancelled() {
+            return;
+        }
         let long = request.tokens.len() > self.engine.context;
         let rows = request.reads.iter().map(|r| r.row);
         let past = rows.clone().any(|r| r as usize >= request.tokens.len());
@@ -835,6 +838,7 @@ impl<'a> Batch<'a> {
     }
 
     fn turn(&mut self) -> Result<bool, Error> {
+        self.drop_cancelled();
         self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
         let mut read = self.read()?;

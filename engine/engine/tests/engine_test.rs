@@ -866,3 +866,37 @@ fn draft_knob_helpers() {
         ("rows=4", "prefill rows=8")
     );
 }
+
+#[test]
+fn cancel_prefill() {
+    let r = Recipe {
+        kept: &kept::PAGED16,
+        kept_rows: Some(64),
+        ..Recipe::default()
+    };
+    let (_, _, mut eng) = open_sized(19, [1, 64], Steps::Plain, r, &Settings::default());
+    let mut batch = Batch::new(&mut eng, Box::new(Fair));
+    batch.reuse();
+    batch.budget(4);
+    let prompt: Vec<u32> = (1..=20).map(|i| i % 15 + 1).collect();
+    let cs: [tessera_engine::Cancel; 2] = Default::default();
+    for (c, tok) in [(&cs[0], &prompt[..]), (&cs[1], &[1, 2, 3, 4][..])] {
+        let mut r = req(tok, 4);
+        r.cancel = Some(c.clone());
+        batch.submit(r, Box::new(|_| panic!("cancelled")));
+    }
+    assert!(batch.step().unwrap() && batch.busy());
+    cs.iter().for_each(tessera_engine::Cancel::set);
+    assert!(!batch.step().unwrap() && !batch.busy());
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let got = out.clone();
+    batch.submit(
+        req(&prompt[..8], 2),
+        Box::new(move |e| {
+            got.lock().unwrap().push(e);
+            true
+        }),
+    );
+    while batch.step().unwrap() {}
+    assert_eq!(ids(&out.lock().unwrap()).len(), 2);
+}

@@ -6,8 +6,11 @@ pub mod client;
 mod client_test;
 #[cfg(test)]
 mod lib_test;
+mod peer;
 
 pub use base64::{decode as base64_decode, encode as base64};
+pub use peer::Peer;
+use peer::{DISCONNECT_POLL, peer_closed};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
@@ -97,6 +100,7 @@ fn is_probe(request: &Request) -> bool {
 }
 
 /// A request, in the routes' form.
+#[derive(Default)]
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -104,6 +108,8 @@ pub struct Request {
     /// Header names in lower case, and values.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Client disconnect tracker for this request.
+    pub peer: Peer,
 }
 
 impl Request {
@@ -466,7 +472,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
     let _ = stream.set_nodelay(true);
     let mut buffer = Vec::new();
     loop {
-        let (request, close) = match read(&mut stream, &mut buffer, limits) {
+        let (mut request, close) = match read(&mut stream, &mut buffer, limits) {
             Ok(Some(read)) => read,
             Ok(None) | Err(Fail::Gone) => return,
             Err(Fail::Status(status)) => {
@@ -505,7 +511,14 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             return;
         };
         let started = (!is_probe(&request)).then(Instant::now);
+        request.peer.stream = stream.try_clone().ok();
+        let cancel = request.peer.cancel();
         let response = route(&request);
+        drop(request);
+        if cancel.is_set() {
+            ABORTED.add(1);
+            return;
+        }
         REQUESTS.add(1);
         match response.status {
             400..=499 => CLIENT.add(1),
@@ -520,6 +533,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             return;
         }
         if answer(&mut stream, response, close, limits, started).is_err() {
+            cancel.set();
             ABORTED.add(1);
             return;
         }
@@ -660,6 +674,7 @@ fn read(
             query: query.to_string(),
             headers,
             body: Vec::new(),
+            peer: Peer::default(),
         };
         buffer.drain(..used);
         if expect && (chunked || length > buffer.len()) {
@@ -856,15 +871,23 @@ fn answer(
                 limits.cors.as_deref(),
             )?;
             let mut ttfb = started;
-            while let Ok(bytes) = chunks.recv() {
-                if !bytes.is_empty() {
-                    chunk(stream, &bytes)?;
-                    if let Some(t) = ttfb.take() {
-                        observe_us(&TTFB, t.elapsed());
+            loop {
+                match chunks.recv_timeout(DISCONNECT_POLL) {
+                    Ok(bytes) => {
+                        if !bytes.is_empty() {
+                            chunk(stream, &bytes)?;
+                            if let Some(t) = ttfb.take() {
+                                observe_us(&TTFB, t.elapsed());
+                            }
+                        }
                     }
+                    Err(RecvTimeoutError::Timeout) if peer_closed(stream) => {
+                        return Err(ErrorKind::BrokenPipe.into());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return stream.write_all(b"0\r\n\r\n"),
                 }
             }
-            return stream.write_all(b"0\r\n\r\n");
         }
         Body::Upgrade { .. } => return Ok(()),
     };
@@ -877,8 +900,12 @@ fn answer(
         limits.cors.as_deref(),
     )?;
     let mut ttfb = started;
+    let mut next_keep = Instant::now() + limits.keep_alive;
     loop {
-        match events.recv_timeout(limits.keep_alive) {
+        let wait = next_keep
+            .saturating_duration_since(Instant::now())
+            .min(DISCONNECT_POLL);
+        match events.recv_timeout(wait) {
             Ok(data) => {
                 let frame = match data.starts_with("event: ") {
                     true => format!("{data}\n\n"),
@@ -888,8 +915,17 @@ fn answer(
                 if let Some(t) = ttfb.take() {
                     observe_us(&TTFB, t.elapsed());
                 }
+                next_keep = Instant::now() + limits.keep_alive;
             }
-            Err(RecvTimeoutError::Timeout) => chunk(stream, b": keep-alive\n\n")?,
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_closed(stream) {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                if Instant::now() >= next_keep {
+                    chunk(stream, b": keep-alive\n\n")?;
+                    next_keep = Instant::now() + limits.keep_alive;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return stream.write_all(b"0\r\n\r\n"),
         }
     }

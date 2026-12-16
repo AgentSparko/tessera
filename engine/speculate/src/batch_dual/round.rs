@@ -121,6 +121,12 @@ pub trait SlotDraft<'a>: Sized {
     }
     fn verify(r: &mut Round<'a, Self>) -> Res<()>;
     fn retire(r: &mut Round<'a, Self>, s: Slot<Self::Slot>);
+    /// Retires a cancelled prompt before prefill finishes.
+    fn retire_prefill(r: &mut Round<'a, Self>, p: Prefill<Self::Pre>);
+    fn prefill_cancelled(p: &Prefill<Self::Pre>) -> bool {
+        p.request.is_cancelled()
+    }
+    fn drop_parked(_r: &mut Round<'a, Self>) {}
     /// Cleans up after a failed round.
     fn abort(_r: &mut Round<'a, Self>) {}
     /// Applies a live `SpecLen` update broadcast by rank 0.
@@ -262,6 +268,12 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Pairs a multi-slot tapped target with `drafter`.
     pub fn new(target: &'a mut dyn Hooks, drafter: D::Drafter) -> Result<Self, Error> {
         D::open(target, drafter).map(Self::of)
+    }
+
+    /// Retires a cancelled prompt up to its fed position.
+    pub(crate) fn retire_cancelled(&mut self, p: Prefill<D::Pre>) {
+        let end = p.pos.min(p.request.tokens.len());
+        D::free(self, p.slot, p.request.tokens[..end].to_vec(), end);
     }
 
     /// Builds a prefilled answer. `None` when it ends early.

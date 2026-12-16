@@ -165,6 +165,17 @@ fn decoding(seqs: &[Seq]) -> usize {
 }
 
 impl Batch<'_> {
+    /// Retires queued, paused, or active answers whose caller disconnected.
+    pub(super) fn drop_cancelled(&mut self) {
+        self.waiting.retain(|(req, _)| !req.is_cancelled());
+        self.paused.retain(|seq| !seq.request.is_cancelled());
+        for i in (0..self.active.len()).rev() {
+            if self.active[i].live.is_none() && self.active[i].request.is_cancelled() {
+                self.finish(i);
+            }
+        }
+    }
+
     /// Ends each answer whose next row lies past the context.
     pub(super) fn fit(&mut self) -> bool {
         let (context, before, mut i) = (self.engine.context, self.active.len(), 0);
@@ -718,9 +729,13 @@ impl Batch<'_> {
     pub(super) fn read(&mut self) -> Result<bool, Error> {
         let ran = !self.reading.is_empty();
         let (budget, _) = self.rows();
-        while let Some(mut seq) = self.reading.pop() {
+        'reads: while let Some(mut seq) = self.reading.pop() {
             let mut scores = Vec::with_capacity(seq.request.reads.len());
             while seq.pending() > 0 {
+                if seq.request.is_cancelled() {
+                    self.retire(seq);
+                    continue 'reads;
+                }
                 let need = seq.pending();
                 let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();

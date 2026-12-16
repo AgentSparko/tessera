@@ -35,9 +35,8 @@ fn post(clip: Option<&Clip>, body: &str) -> (u16, Vec<u8>) {
     let req = Request {
         method,
         path,
-        query: String::new(),
-        headers: vec![],
         body: body.into(),
+        ..Request::default()
     };
     let response = answer("h3", clip.map(|c| c as &dyn GenerateVideo), &req);
     let Body::Full { bytes, .. } = response.body else {

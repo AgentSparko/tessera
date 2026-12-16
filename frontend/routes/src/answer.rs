@@ -1,14 +1,14 @@
 //! Completions and chat completions, whole or streamed.
 
 use crate::echo::{EchoPrompt, format_logprobs, parse_logprobs, parse_prompt_lp};
-use crate::http::{Body, Request, Response};
+use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
-use crate::{Fed, Model, Slot, Usage, take_meta, with_model};
+use crate::{CancelGuard, Fed, Model, Slot, Usage, recv_step, take_meta, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
-use tessera_engine::Ask;
+use tessera_engine::{Ask, Cancel};
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice};
 
 /// Validates a body's raw sampling knobs. `model` fills unset ones.
@@ -64,6 +64,7 @@ struct Started {
     parsing: Parsing,
     steps: mpsc::Receiver<Step>,
     ask: AskHold,
+    cancel: Cancel,
 }
 
 fn finish(f: Finish, called: bool) -> &'static str {
@@ -164,10 +165,15 @@ impl Drop for AskHold {
 pub(crate) fn sender(
     sink: mpsc::Sender<Step>,
     ask: Option<Ask>,
+    cancel: Cancel,
 ) -> (impl FnMut(Step) -> bool, AskHold) {
     let shared = ask.map(|a| Arc::new(Mutex::new(Some(a))));
     let hold = AskHold(shared.clone());
     let emit = move |step: Step| {
+        if cancel.is_set() {
+            hold.release();
+            return false;
+        }
         if matches!(step, Step::Done { .. }) {
             hold.release();
         }
@@ -188,7 +194,7 @@ fn start(
     common: Common,
     echo: Option<EchoPrompt>,
     parsing: Parsing,
-    ask: Option<Ask>,
+    (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
     let generator = model
         .generator
@@ -243,11 +249,12 @@ fn start(
         prompt_logprobs,
         tool_choice: parsing.guide_choice.clone(),
         thinking_budget: parsing.thinking_budget,
+        cancel: Some(cancel.clone()),
     };
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
     let (id, route) = fresh_id(kind);
-    let (each, ask) = sender(sink, ask);
+    let (each, ask) = sender(sink, ask, cancel.clone());
     let (each, meter) = crate::watch_steps(&id, route, &model.info.name, prompt_tokens, each);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
@@ -268,10 +275,11 @@ fn start(
         parsing,
         steps,
         ask,
+        cancel,
     })
 }
 
-fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
+fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
     let c: Completion = wire::parse(model, body)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
@@ -312,11 +320,11 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
         c.common,
         echo,
         parsing,
-        ask,
+        ctx,
     )
 }
 
-fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
+fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
     let mut c: Chat = wire::parse(model, body)?;
     let given_tools = c.messages.tools.as_deref().unwrap_or(&[]);
     let allowed_tools: Vec<String> = given_tools
@@ -373,7 +381,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         c.common,
         None,
         parsing,
-        ask,
+        ctx,
     )
 }
 
@@ -491,9 +499,10 @@ impl Started {
     }
 
     /// Waits for the end and answers in one body.
-    fn whole(self) -> Response {
+    fn whole(self, peer: &Peer) -> Response {
         if let Some(echo) = &self.echo {
-            let Some((choice, usage)) = echo.collect_whole(&self.steps, self.logprobs, finish)
+            let Some((choice, usage)) =
+                echo.collect_whole(&self.steps, peer, self.logprobs, finish)
             else {
                 return refuse(500, STOPPED, None).into();
             };
@@ -501,9 +510,13 @@ impl Started {
         }
         let p = &self.parsing;
         let flags = (p.tools, p.thinking, p.content);
-        let Some((text, finish, usage, logprobs)) =
-            collect_steps(&self.steps, p.parser.as_ref(), flags, &p.forced_prefix)
-        else {
+        let Some((text, finish, usage, logprobs)) = collect_steps(
+            &self.steps,
+            peer,
+            p.parser.as_ref(),
+            flags,
+            &p.forced_prefix,
+        ) else {
             return refuse(500, STOPPED, None).into();
         };
         let choice = match self.choice(&text, Some(finish), &logprobs) {
@@ -534,7 +547,7 @@ impl Started {
         let mut echo_sent = false;
         let mut text_off = 0usize;
         let mut spec = None;
-        while let Ok(step) = self.steps.recv() {
+        while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             if let Step::PromptLogprobs(chunk) = step {
                 prompt_lp.extend(chunk);
                 continue;
@@ -583,7 +596,9 @@ impl Started {
             }
         }
         // The steps stopped before `Done`.
-        self.done(out, Some(refuse(500, STOPPED, None).body()));
+        if !self.cancel.is_set() {
+            self.done(out, Some(refuse(500, STOPPED, None).body()));
+        }
     }
 
     /// Streams parsed content, reasoning and tool calls.
@@ -624,7 +639,7 @@ impl Started {
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut spec = None;
-        while let Ok(step) = self.steps.recv() {
+        while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
                 continue;
             };
@@ -719,7 +734,9 @@ impl Started {
                 return self.done(out, None);
             }
         }
-        self.done(out, Some(refuse(500, STOPPED, None).body()));
+        if !self.cancel.is_set() {
+            self.done(out, Some(refuse(500, STOPPED, None).body()));
+        }
     }
 
     /// Releases any profile hold, then sends `last` and `[DONE]`.
@@ -731,12 +748,12 @@ impl Started {
         let _ = out.send("[DONE]".into());
     }
 
-    fn respond(self) -> Response {
+    fn respond(self, peer: &Peer) -> Response {
         if !self.stream {
-            return self.whole();
+            return self.whole(peer);
         }
         let (out, events) = mpsc::channel();
-        let guard = self.ask.clone();
+        let guard = (self.ask.clone(), CancelGuard(self.cancel.clone()));
         std::thread::spawn(move || self.forward(&out));
         Response {
             status: 200,
@@ -869,15 +886,19 @@ pub(crate) fn ask(model: &Model, request: &Request) -> Result<Option<Ask>, Refus
 }
 
 pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
-    match with_model(slot, |m| complete(m, &request.body, ask(m, request)?)) {
-        Ok(started) => started.respond(),
+    let cancel = request.peer.cancel();
+    match with_model(slot, |m| {
+        complete(m, &request.body, (ask(m, request)?, cancel))
+    }) {
+        Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }
 }
 
 pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
-    match with_model(slot, |m| chat(m, &request.body, ask(m, request)?)) {
-        Ok(started) => started.respond(),
+    let cancel = request.peer.cancel();
+    match with_model(slot, |m| chat(m, &request.body, (ask(m, request)?, cancel))) {
+        Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }
 }
@@ -885,6 +906,7 @@ pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
 /// Drains `steps` into text, finish, usage and logprobs.
 pub(crate) fn collect_steps(
     steps: &mpsc::Receiver<Step>,
+    peer: &Peer,
     parser: Option<&ResponseParser>,
     (tools, thinking, content): (bool, bool, bool),
     forced_prefix: &str,
@@ -901,7 +923,7 @@ pub(crate) fn collect_steps(
         fed.feed(s, Some(0), forced_prefix, false);
         fed.events.clear();
     }
-    while let Ok(step) = steps.recv() {
+    while let Some(step) = recv_step(steps, || peer.disconnected()) {
         let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
             continue;
         };

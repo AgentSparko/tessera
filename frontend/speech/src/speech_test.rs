@@ -90,9 +90,8 @@ fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8
     let req = Request {
         method: m.into(),
         path: p.into(),
-        query: String::new(),
-        headers: Vec::new(),
         body: body.as_bytes().to_vec(),
+        ..Request::default()
     };
     let resp = route_with(model, &req, dir);
     let bytes = match resp.body {

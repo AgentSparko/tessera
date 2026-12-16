@@ -143,6 +143,29 @@ impl BatchCore<'_> {
 }
 
 impl BatchMtp<'_> {
+    pub(super) fn drop_parked(&mut self) {
+        self.draft
+            .paused_active
+            .retain(|p| !p.resume.request.is_cancelled());
+        self.draft
+            .paused_prefill
+            .retain(|p| !p.request.is_cancelled());
+    }
+
+    pub(super) fn retire_prefill(&mut self, p: PrefillSeq) {
+        let (slot, pos, valid) = (p.slot, p.pos, p.d.mtp_valid);
+        let src: &[u32] = match &p.d.phase {
+            PrefillPhase::Sliced(_) => {
+                self.core.target.clear_slice();
+                &[]
+            }
+            PrefillPhase::Resumed(r) => &r.history,
+            PrefillPhase::Fresh | PrefillPhase::SoloDual => &p.request.tokens,
+        };
+        let end = pos.min(src.len());
+        self.retire_slot(slot, src[..end].to_vec(), valid.min(end));
+    }
+
     pub(crate) fn has_paused(&self) -> bool {
         !self.draft.paused_active.is_empty() || !self.draft.paused_prefill.is_empty()
     }

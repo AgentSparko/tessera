@@ -24,9 +24,8 @@ fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u1
     let req = tessera_http::Request {
         method: method.into(),
         path: path.into(),
-        query: String::new(),
         headers,
-        body: Vec::new(),
+        ..tessera_http::Request::default()
     };
     crate::start::check_auth("k", &req).map(|r| r.status)
 }
