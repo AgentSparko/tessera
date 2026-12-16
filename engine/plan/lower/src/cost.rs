@@ -557,32 +557,18 @@ impl Device {
 
     /// Seconds for one launch in `zone`. Cold ones stream weights.
     pub fn seconds_in(&self, zone: u32, k: &dyn Kernel, len: usize, cold: bool) -> f64 {
-        let kind = self.cluster.kind(zone as usize);
-        if kind == self.cluster.kind(0) || kind == ZoneKind::Cpu {
-            self.estimate_with(kind, k, || kernel_identity(k), len, (cold, &[]))
-        } else {
-            FIXED + k.guess() * k.work(len)
-        }
+        self.estimate_with(zone, k, || kernel_identity(k), len, (cold, &[]))
     }
 
     /// Seconds for one launch using a kernel's cached identity.
     pub(crate) fn seconds_ref(&self, zone: u32, k: &KernelRef, len: usize, cold: bool) -> f64 {
-        self.seconds_read(zone, k, len, (cold, &[]))
+        self.estimate_with(zone, &**k, || k.identity(), len, (cold, &[]))
     }
 
     /// Seconds for one cold launch that reads `weights` from memory.
     pub(crate) fn seconds_streaming(&self, z: u32, k: &KernelRef, len: usize, w: &[usize]) -> f64 {
         let w: Vec<f64> = w.iter().map(|&b| b as f64).collect();
-        self.seconds_read(z, k, len, (true, &w))
-    }
-
-    fn seconds_read(&self, zone: u32, k: &KernelRef, len: usize, read: (bool, &[f64])) -> f64 {
-        let kind = self.cluster.kind(zone as usize);
-        if kind == self.cluster.kind(0) || kind == ZoneKind::Cpu {
-            self.estimate_with(kind, &**k, || k.identity(), len, read)
-        } else {
-            FIXED + k.guess() * k.work(len)
-        }
+        self.estimate_with(z, &**k, || k.identity(), len, (true, &w))
     }
 
     /// Estimated seconds for one warm launch writing `len` elements.
@@ -601,20 +587,24 @@ impl Device {
         self.cache().is_some_and(|cache| weights as f64 > cache)
     }
 
-    /// Seconds from the samples of zones of `kind`.
+    /// Seconds from the samples of zones of `zone`'s kind.
     fn estimate_with(
         &self,
-        kind: ZoneKind,
+        zone: u32,
         k: &dyn Kernel,
         identity: impl FnOnce() -> (Arc<str>, u64),
         len: usize,
         (cold, streamed): (bool, &[f64]),
     ) -> f64 {
+        let kind = self.cluster.kind(zone as usize);
+        // A host zone beside a GPU has its own samples.
+        let own = kind == self.cluster.kind(0);
+        if !own && kind != ZoneKind::Cpu {
+            return FIXED + k.guess() * k.work(len);
+        }
         if !self.barred.is_empty() && self.barred.iter().any(|b| b == k.name()) {
             return f64::INFINITY;
         }
-        // A host zone beside a GPU has its own samples.
-        let own = kind == self.cluster.kind(0);
         let timed = if own { &self.timed } else { &self.host };
         let chip = self.model.as_ref().filter(|_| own);
         // Only a matching sample prices under the timed key.

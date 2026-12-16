@@ -2,9 +2,14 @@
 
 use crate::assign::{assign_waves, scratch_bytes};
 use crate::pack_shape;
-use crate::select::{Home, Op, Selected, Val};
+use crate::select::{Home, Op, Selected, Val, Value};
 use std::collections::VecDeque;
 use tessera_steps::{OpMeta, StripOp, StripVal, build_strip_plan};
+
+/// A value's length when it lives in temporaries, else 0.
+fn temp_len(v: &Value) -> usize {
+    if v.home == Home::Temp { v.len } else { 0 }
+}
 
 fn distinct_base<'a>(s: &'a Selected, reads: &'a [Val]) -> impl Iterator<Item = Val> + 'a {
     reads.iter().enumerate().filter_map(move |(k, &r)| {
@@ -60,18 +65,15 @@ fn direct_joins(
             }
         }
     }
-    let temp_len = |v: Val| {
-        let val = &s.values[v.0 as usize];
-        if val.home == Home::Temp { val.len } else { 0 }
-    };
+    let temp = |v: Val| temp_len(&s.values[v.0 as usize]);
     let shrinks_temp = |c: usize| {
         let op = &s.ops[c];
-        let reads: usize = distinct_base(s, &op.reads).map(temp_len).sum();
+        let reads: usize = distinct_base(s, &op.reads).map(temp).sum();
         let b0 = s.base_val(op.write);
-        let writes = temp_len(b0)
+        let writes = temp(b0)
             + distinct_base(s, &op.also)
                 .filter(|&b| b != b0)
-                .map(temp_len)
+                .map(temp)
                 .sum::<usize>();
         reads > writes
     };
@@ -194,17 +196,7 @@ fn early_ops(s: &Selected, before: &[Vec<usize>], is_comm: &[bool]) -> Vec<bool>
 }
 
 fn op_meta(s: &Selected) -> OpMeta {
-    let val_len = s
-        .values
-        .iter()
-        .map(|v| {
-            if v.home == Home::Temp {
-                v.len as isize
-            } else {
-                0
-            }
-        })
-        .collect();
+    let val_len = s.values.iter().map(|v| temp_len(v) as isize).collect();
     OpMeta::build(
         val_len,
         s.ops.len(),

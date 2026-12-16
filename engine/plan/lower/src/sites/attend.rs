@@ -61,15 +61,10 @@ impl Pattern for Attend {
                 v_form: kv_read(tree.node(v).form),
                 out_form: writable(node.form),
             };
+            let site = Self::new(tree, a.scale, [q, k, v], sizes);
             return Some(Self {
-                scale: a.scale,
-                q,
-                k,
-                v,
-                q_form: plain(tree.node(q).form),
-                sizes,
-                rows: None,
                 packed: Some(node.args[3]),
+                ..site
             });
         }
         // Ragged kernels read every key, not a list.
@@ -110,15 +105,10 @@ impl Pattern for Attend {
                 v_form: kv_read(tree.node(v).form),
                 out_form: writable(node.form),
             };
+            let site = Self::new(tree, a.scale, [q, k, v], sizes);
             return Some(Self {
-                scale: a.scale,
-                q,
-                k,
-                v,
-                q_form: plain(tree.node(q).form),
-                sizes,
                 rows: Some([node.args[3], node.args[4]]),
-                packed: None,
+                ..site
             });
         }
         if a.picked {
@@ -135,9 +125,6 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree || a.slot_bias {
-            return None;
-        }
         let site = Self::whole(tree, at).filter(|_| a.picked && !a.ragged)?;
         Some((site, node.args[3]))
     }
@@ -148,10 +135,7 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree || a.slot_bias {
-            return None;
-        }
-        if a.sinks || a.rel_bias || a.slot_bias {
+        if a.tree || a.slot_bias || a.sinks || a.rel_bias {
             return None;
         }
         let wide = |t: T| &tree.node(t).shape;
@@ -183,8 +167,13 @@ impl Attend {
             v_form: plain(tree.node(v).form),
             out_form: writable(node.form),
         };
-        Some(Self {
-            scale: a.scale,
+        Some(Self::new(tree, a.scale, [q, k, v], sizes))
+    }
+
+    /// A site over `[q, k, v]`, neither ragged nor packed.
+    fn new(tree: &Tree, scale: f32, [q, k, v]: [T; 3], sizes: Attn) -> Self {
+        Self {
+            scale,
             q,
             k,
             v,
@@ -192,7 +181,7 @@ impl Attend {
             sizes,
             rows: None,
             packed: None,
-        })
+        }
     }
 
     /// The output's element count.
@@ -202,37 +191,24 @@ impl Attend {
 
     /// Scales `q`, then runs `kernel` over packed bounds.
     pub fn packed_draft(&self, kernel: impl Kernel + 'static) -> Option<Vec<Draft>> {
-        let bounds = self.packed?;
-        let out = self.out();
-        let scale = Map::scaled(self.scale, self.q_form);
-        let reads = [
-            Read::Draft(0),
-            Read::Node(self.k),
-            Read::Node(self.v),
-            bounds.into(),
-        ];
-        Some(vec![
-            Draft::new(scale, [self.q], out),
-            Draft::new(kernel, reads, out),
-        ])
+        Some(self.scaled(kernel, &[self.packed?]))
     }
 
     /// For ragged rows: scale `q`, run `kernel` over kept keys.
     pub fn ragged(&self, kernel: impl Kernel + 'static) -> Option<Vec<Draft>> {
-        let [slots, positions] = self.rows?;
+        Some(self.scaled(kernel, &self.rows?))
+    }
+
+    /// Scales `q`, then runs `kernel` on `q`, `k`, `v`, `extra`.
+    fn scaled(&self, kernel: impl Kernel + 'static, extra: &[T]) -> Vec<Draft> {
         let out = self.out();
         let scale = Map::scaled(self.scale, self.q_form);
-        let reads = [
-            Read::Draft(0),
-            Read::Node(self.k),
-            Read::Node(self.v),
-            slots.into(),
-            positions.into(),
-        ];
-        Some(vec![
+        let kv = [Read::Draft(0), Read::Node(self.k), Read::Node(self.v)];
+        let reads = kv.into_iter().chain(extra.iter().copied().map(Read::Node));
+        vec![
             Draft::new(scale, [self.q], out),
             Draft::new(kernel, reads, out),
-        ])
+        ]
     }
 }
 
@@ -426,34 +402,16 @@ impl Pattern for GroupIndex {
             return None;
         };
         if let (Some(rk), Some(gk)) = (cfg.raw_state, cfg.group_cache) {
-            let (reads, slots, positions, tree_ids) = if cfg.tree {
-                let [
-                    q_t,
-                    hw_t,
-                    kv_t,
-                    kg_t,
-                    ape_t,
-                    kn_t,
-                    slots,
-                    positions,
-                    kv_pos,
-                    parents,
-                ] = node.args[..]
-                else {
-                    return None;
-                };
-                (
-                    [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
-                    slots,
-                    positions,
-                    Some([kv_pos, parents]),
-                )
-            } else {
-                let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = node.args[..] else {
-                    return None;
-                };
-                ([q_t, hw_t, kv_t, kg_t, ape_t, kn_t], slots, positions, None)
+            // Tree verify adds `[kv_positions, parents]`.
+            let (args, tree_ids) = match (cfg.tree, &node.args[..]) {
+                (true, [args @ .., kv_pos, parents]) => (args, Some([*kv_pos, *parents])),
+                (false, args) => (args, None),
+                _ => return None,
             };
+            let &[q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = args else {
+                return None;
+            };
+            let reads = [q_t, hw_t, kv_t, kg_t, ape_t, kn_t];
             let q = tree.node(reads[0]);
             let &[_, heads, dim] = &q.shape[..] else {
                 return None;

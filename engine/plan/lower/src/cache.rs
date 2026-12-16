@@ -105,16 +105,6 @@ impl Cache {
         self.order.push_back(key.clone());
     }
 
-    fn touch_or_reinsert(&mut self, key: Key, plan: Arc<Plan>) -> Arc<Plan> {
-        if self.plans.contains_key(&key) {
-            self.hits += 1;
-            self.touch(&key);
-            plan
-        } else {
-            self.insert_arc(key, plan)
-        }
-    }
-
     fn insert(&mut self, key: Key, plan: Plan) -> Arc<Plan> {
         self.insert_arc(key, Arc::new(plan))
     }
@@ -293,7 +283,13 @@ impl Cache {
         self.insert(key, plan)
     }
     pub fn touch_cached(&mut self, key: CacheKey, plan: Arc<Plan>) -> Arc<Plan> {
-        self.touch_or_reinsert(key, plan)
+        if self.plans.contains_key(&key) {
+            self.hits += 1;
+            self.touch(&key);
+            plan
+        } else {
+            self.insert_arc(key, plan)
+        }
     }
 
     /// Lowers and caches the plan while returning a fast-path report.

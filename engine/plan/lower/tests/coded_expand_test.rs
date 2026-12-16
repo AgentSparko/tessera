@@ -70,20 +70,15 @@ fn f32t(shape: Vec<tessera_graph::DimExpr>) -> TensorType {
 }
 
 fn push_entry(g: &mut Graph, inputs: &[(Role, TensorType)], outs: &[NodeId]) {
+    let port = |(role, ty): (Role, TensorType)| Port { role, ty };
+    let output = |&node: &NodeId| Output {
+        role: Role::Logits,
+        node,
+    };
     g.entries.push(Entry {
         kind: EntryKind::Forward,
-        inputs: inputs
-            .iter()
-            .cloned()
-            .map(|(role, ty)| Port { role, ty })
-            .collect(),
-        outputs: outs
-            .iter()
-            .map(|&node| Output {
-                role: Role::Logits,
-                node,
-            })
-            .collect(),
+        inputs: inputs.iter().cloned().map(port).collect(),
+        outputs: outs.iter().map(output).collect(),
     });
 }
 
@@ -95,15 +90,12 @@ fn add_w(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     });
     push_node(g, Op::Weight(idx), vec![], ty)
 }
-
 fn inp(g: &mut Graph, port: u32, ty: TensorType) -> NodeId {
     push_node(g, Op::Input { entry: 0, port }, vec![], ty)
 }
-
 fn stage(g: &mut Graph, st: Stage, args: &[NodeId], ty: TensorType) -> NodeId {
     push_node(g, Op::Row(Row(vec![st])), args.to_vec(), ty)
 }
-
 fn expand(g: &mut Graph, x: NodeId, to: u64, ty: TensorType) -> NodeId {
     let op = Op::View(View::Expand {
         axis: 1,
@@ -111,13 +103,11 @@ fn expand(g: &mut Graph, x: NodeId, to: u64, ty: TensorType) -> NodeId {
     });
     push_node(g, op, vec![x], ty)
 }
-
 fn reshape_one(g: &mut Graph, x: NodeId, k: u64) -> NodeId {
     let sh = vec![Rows.into(), 1u64.into(), k.into()];
     let op = Op::View(View::Reshape(Shape(sh.clone())));
     push_node(g, op, vec![x], f32t(sh))
 }
-
 fn expand_pair(g: &mut Graph, x: NodeId, k: u64, top_k: u64) -> NodeId {
     let (rsh, ty) = (
         reshape_one(g, x, k),
@@ -125,7 +115,6 @@ fn expand_pair(g: &mut Graph, x: NodeId, k: u64, top_k: u64) -> NodeId {
     );
     expand(g, rsh, top_k, ty)
 }
-
 fn gather(g: &mut Graph, w: NodeId, ids: NodeId, ty: TensorType) -> NodeId {
     push_node(g, Op::Select(Select::Gather), vec![w, ids], ty)
 }
@@ -133,22 +122,22 @@ fn mm(g: &mut Graph, a: NodeId, b: NodeId, ty: TensorType) -> NodeId {
     push_node(g, Op::Matmul, vec![a, b], ty)
 }
 
+/// One `MockOp` draft at `at` reading `args`.
+fn mock(tree: &Tree, at: T, op: MockOp, args: Vec<T>) -> Option<Vec<Draft>> {
+    Some(vec![Draft::new(op, args, tree.elements(at))])
+}
+
 fn propose_mock_view(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
-    matches!(node.term, Term::Op(Op::View(View::Expand { .. }))).then(|| {
-        vec![Draft::new(
-            MockOp("mock_strided", 0.0),
-            node.args.clone(),
-            tree.elements(at),
-        )]
-    })
+    let expand = matches!(node.term, Term::Op(Op::View(View::Expand { .. })));
+    let op = MockOp("mock_strided", 0.0);
+    mock(tree, at, op, node.args.clone()).filter(|_| expand)
 }
 
 fn propose_mock_coded(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find(tree, at, 128)?;
     Some(vec![Draft::new(MockCoded(site), reads, site.rows * site.n)])
 }
-
 fn propose_mock_capped(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, 128)?;
     Some(vec![Draft::new(MockCoded(site), reads, site.rows * site.n)])
@@ -163,11 +152,7 @@ fn propose_mock_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Term::Op(Op::View(View::Reshape(_))) => "mock_reshape",
         _ => return None,
     };
-    Some(vec![Draft::new(
-        MockOp(name, 1.0),
-        node.args.clone(),
-        tree.elements(at),
-    )])
+    mock(tree, at, MockOp(name, 1.0), node.args.clone())
 }
 
 fn propose_mock_fuse_root(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -178,11 +163,7 @@ fn propose_mock_fuse_root(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     while !tree.leaf(cur) {
         cur = tree.node(cur).args[0];
     }
-    Some(vec![Draft::new(
-        MockOp("mock_fuse", 1e-12),
-        vec![cur],
-        tree.elements(at),
-    )])
+    mock(tree, at, MockOp("mock_fuse", 1e-12), vec![cur])
 }
 
 /// `Coded` must reject one id per row (`narrow_ids`).

@@ -50,7 +50,7 @@ fn cast_x4(
     sizes = [],
     work = self.len,
     launches = widen_launches,
-    shape = widen_shape(self),
+    shape = Shape::Line(widen_count(self)),
     source = widen_source,
     load = widen_load,
     load_key = crate::load_key((self.len, self.form.name())),
@@ -77,14 +77,10 @@ fn widen_count(k: &Widen) -> usize {
     }
 }
 
-fn widen_shape(k: &Widen) -> Shape {
-    Shape::Line(widen_count(k))
-}
-
 fn widen_launches(k: &Widen, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args: vec![step.read(0), step.out(), Arg::count(widen_count(k))],
-        shape: widen_shape(k),
+        shape: Shape::Line(widen_count(k)),
     }]
 }
 
@@ -175,7 +171,7 @@ fn narrow_mxfp8(x: Buf<F32>, mut out: BufMut<U8>, blocks: u32) {
     sizes = [],
     work = self.len,
     launches = narrow_launches,
-    shape = narrow_shape(self),
+    shape = Shape::Line(narrow_count(self)),
     source = narrow_source,
     load = narrow_load,
     load_key = crate::load_key((self.len, self.form.name())),
@@ -202,14 +198,10 @@ fn narrow_count(k: &Narrow) -> usize {
     }
 }
 
-fn narrow_shape(k: &Narrow) -> Shape {
-    Shape::Line(narrow_count(k))
-}
-
 fn narrow_launches(k: &Narrow, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args: vec![step.read(0), step.out(), Arg::count(narrow_count(k))],
-        shape: narrow_shape(k),
+        shape: Shape::Line(narrow_count(k)),
     }]
 }
 

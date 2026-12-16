@@ -246,23 +246,17 @@ impl<'a> Emit<'a> {
         let (len, room, info, form, packed) = match tree.kept_layout(index) {
             Some((t, layout, context)) => {
                 let node = tree.node(t);
-                let (all_buf, kept_form) = match &node.term {
-                    crate::Term::Op(tessera_graph::Op::GroupIndex(_)) => {
-                        let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
-                        (sh, tree.group_cache_form(node.args[0]))
-                    }
-                    crate::Term::Op(tessera_graph::Op::Qsa(_)) => {
-                        let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
-                        let f = tree.node(node.args[1]).form.name() != "f32";
-                        (sh, [form::F32_FORM, form::BF16_FORM][usize::from(f)])
-                    }
-                    crate::Term::Op(tessera_graph::Op::Compact(_)) => {
+                let (all, kept_form) = match &node.term {
+                    crate::Term::Op(
+                        tessera_graph::Op::GroupIndex(_)
+                        | tessera_graph::Op::Qsa(_)
+                        | tessera_graph::Op::Compact(_),
+                    ) => {
                         let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
                         (sh, tree.kept_row_form(index))
                     }
                     _ => (node.shape.clone(), node.form),
                 };
-                let all = &all_buf;
                 let width: usize = all[2..].iter().product();
                 let sparse = tree.is_sparse_kept(index);
                 let split = tree.index_rows.filter(|_| tree.has_sparse_kept());
@@ -314,7 +308,7 @@ impl<'a> Emit<'a> {
                     interleaved,
                     sparse,
                 };
-                (len, room, info, kept_form, pack_shape(all, len))
+                (len, room, info, kept_form, pack_shape(&all, len))
             }
             None => {
                 let all = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;

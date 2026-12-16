@@ -348,14 +348,12 @@ fn operand(value: &str) -> Result<Compute, String> {
 impl Dtype {
     /// Parses a spot and its dtype.
     pub fn new(spot: &str, value: &str) -> Result<Self, String> {
-        let (rest, property) = match spot.rsplit_once(':') {
-            Some((rest, property)) => (rest, Some(property)),
-            None => (spot, None),
-        };
-        let (path, kind) = match rest.rsplit_once('@') {
-            Some((path, kind)) => (path, Some(kind)),
-            None => (rest, None),
-        };
+        let (rest, property) = spot
+            .rsplit_once(':')
+            .map_or((spot, None), |(r, p)| (r, Some(p)));
+        let (path, kind) = rest
+            .rsplit_once('@')
+            .map_or((rest, None), |(p, k)| (p, Some(k)));
         let site = |kind: &str| SITES.iter().find(|(name, _)| *name == kind).map(|s| s.1);
         let set = match (kind, property) {
             (Some("sum") | None, Some("wire")) | (Some("sum"), None) => Set::Wire(wire(value)?),

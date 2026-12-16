@@ -230,15 +230,8 @@ pub(crate) fn select_with(
     } else {
         1
     };
-    let gpu_backend = tessera_engine_settings::Backend::named(&device.platform.backend);
-    let gpu_rules: Vec<&'static Rule> = match gpu_backend {
-        Some(b) => rules
-            .iter()
-            .copied()
-            .filter(|r| !r.propose.lacks().contains(&b))
-            .collect(),
-        None => rules.clone(),
-    };
+    let has = |r: &&'static Rule| backend.is_none_or(|b| !r.propose.lacks().contains(&b));
+    let gpu_rules: Vec<&'static Rule> = rules.iter().copied().filter(has).collect();
     let mut cover = Cover {
         tree: &tree,
         device,

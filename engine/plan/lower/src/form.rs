@@ -321,11 +321,7 @@ pub fn kept_writable(form: &'static dyn Load) -> bool {
 
 /// `form` if an element-writable float form, else `F32_FORM`.
 pub fn writable(form: &'static dyn Load) -> &'static dyn Load {
-    if form.stores() && form.dtype().is_float() && form.block() == 1 {
-        form
-    } else {
-        F32_FORM
-    }
+    if form.stores() { plain(form) } else { F32_FORM }
 }
 
 /// `plan_{stem}`, with the form names added unless all are f32.

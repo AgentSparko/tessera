@@ -587,43 +587,30 @@ impl Buffers<'_> {
             return true;
         }
         let active = &self.plan.steps[self.wave_start..];
-        let raw = reads.iter().any(|&r| {
+        let written = |r: Slot| {
+            let hit = |s: &Step| overlaps(s.write, r) || s.also.iter().any(|&w| overlaps(w, r));
+            active.iter().any(hit)
+        };
+        let read = |r: Slot| {
             active
                 .iter()
-                .any(|s| overlaps(s.write, r) || s.also.iter().any(|&w| overlaps(w, r)))
-        });
-        if raw {
-            return true;
-        }
-        let kept_read = reads.iter().any(|&r| {
-            self.is_kept_slot(r)
-                && active
-                    .iter()
-                    .any(|s| s.reads.iter().any(|&prev| overlaps(prev, r)))
-        });
-        if kept_read {
+                .any(|s| s.reads.iter().any(|&p| overlaps(p, r)))
+        };
+        if reads
+            .iter()
+            .any(|&r| written(r) || (self.is_kept_slot(r) && read(r)))
+        {
             return true;
         }
         // Overwriting a slot read in this wave creates WAR.
-        if op.kernel.overwrites()
-            && dying[0]
-            && active
-                .iter()
-                .any(|s| s.reads.iter().any(|&prev| overlaps(prev, reads[0])))
-        {
+        if op.kernel.overwrites() && dying[0] && read(reads[0]) {
             return true;
         }
         // Pre-assigned kept writes must serialize against overlapping wave steps.
         let held_writes = std::iter::once(op.write)
             .chain(op.also.iter().copied())
             .filter_map(|v| self.slots[self.s.base_val(v).0 as usize].map(|_| self.slot(v)));
-        held_writes.into_iter().any(|w| {
-            active.iter().any(|s| {
-                overlaps(s.write, w)
-                    || s.also.iter().any(|&prev| overlaps(prev, w))
-                    || s.reads.iter().any(|&prev| overlaps(prev, w))
-            })
-        })
+        held_writes.into_iter().any(|w| written(w) || read(w))
     }
 
     fn step(&mut self, at: usize, i: usize) {

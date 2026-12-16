@@ -78,20 +78,24 @@ pub(super) fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
     Some((*tree.node(inner_n).args.first()?, hi))
 }
 
+/// `x` and `inv` of an unshared `tanh(x * inv)` at `t`.
+fn tanh_scale(tree: &Tree, t: T) -> Option<(T, f32)> {
+    let &[s] = tree.inner(t, &Term::Stage(Stage::Act(Act::Tanh)))? else {
+        return None;
+    };
+    let Term::Stage(Stage::Scale(inv)) = tree.node(s).term else {
+        return None;
+    };
+    (!tree.root(s)).then(|| (tree.node(s).args[0], inv))
+}
+
 fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
     let Term::Stage(Stage::Scale(cap)) = tree.node(at).term else {
         return None;
     };
-    let &[in_scale] = tree.inner(tree.node(at).args[0], &Term::Stage(Stage::Act(Act::Tanh)))?
-    else {
-        return None;
-    };
-    let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
-        return None;
-    };
-    let ok =
-        cap > 0.0 && cap.is_finite() && !tree.root(in_scale) && (inv * cap - 1.0).abs() <= 1e-5;
-    ok.then(|| (tree.node(in_scale).args[0], cap))
+    let (x, inv) = tanh_scale(tree, tree.node(at).args[0])?;
+    let ok = cap > 0.0 && cap.is_finite() && (inv * cap - 1.0).abs() <= 1e-5;
+    ok.then_some((x, cap))
 }
 
 fn match_half_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
@@ -105,19 +109,11 @@ fn match_half_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
     if !(s > 0.0 && s.is_finite()) {
         return None;
     }
-    let &[in_scale] = tree.inner(prev, &Term::Stage(Stage::Act(Act::Tanh)))? else {
-        return None;
-    };
-    if tree.root(in_scale) {
-        return None;
-    }
-    let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
-        return None;
-    };
+    let (x, inv) = tanh_scale(tree, prev)?;
     if (s * inv - 0.5).abs() > 1e-5 {
         return None;
     }
-    Some((tree.node(in_scale).args[0], s * 2.0))
+    Some((x, s * 2.0))
 }
 
 fn match_softcap_swiglu(tree: &Tree, at: T) -> Option<(T, f32)> {
@@ -127,7 +123,6 @@ fn match_softcap_swiglu(tree: &Tree, at: T) -> Option<(T, f32)> {
     }
     let (a, b) = (node.args[0], *node.args.get(1)?);
     let mul = Term::Stage(Stage::Mul);
-    let tanh = Term::Stage(Stage::Act(Act::Tanh));
     for (half, swung) in [(a, b), (b, a)] {
         let Some(&[m0, m1]) = tree.inner(swung, &mul) else {
             continue;
@@ -136,19 +131,12 @@ fn match_softcap_swiglu(tree: &Tree, at: T) -> Option<(T, f32)> {
             if h_arg != half {
                 continue;
             }
-            let Some(&[half_in]) = tree.inner(t_arg, &tanh) else {
-                continue;
-            };
-            if tree.root(half_in) {
-                continue;
-            }
-            let Term::Stage(Stage::Scale(s)) = tree.node(half_in).term else {
+            let Some((gate, s)) = tanh_scale(tree, t_arg) else {
                 continue;
             };
             if (s - 0.5).abs() > 1e-6 {
                 continue;
             }
-            let gate = tree.node(half_in).args[0];
             if let Some((g2, cap)) = match_half_softcap(tree, half)
                 && g2 == gate
             {

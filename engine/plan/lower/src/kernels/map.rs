@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Param, Stmt, Ty};
 use tessera_codegen::prelude::*;
 use tessera_codegen::stage::Row;
-use tessera_graph::{Act, DType, Op, View};
+use tessera_graph::{Act, Op, View};
 use tessera_work::Load;
 
 /// Adds `count` f32 operands `a0..` to `body`, at `at`.
@@ -244,49 +244,45 @@ fn max_expr(e: Expr, lo: f32) -> Expr {
     Expr::Call(Intrinsic::Max, vec![e, Expr::Float(f64::from(lo))])
 }
 
-/// Statements running `stages` on `v`. `operand` gives each read.
-fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt> {
-    let mut taken = 0;
-    let assign = |value| Stmt::Assign {
-        target: Expr::var("v"),
+/// `target = value`.
+fn set(target: Expr, value: Expr) -> Stmt {
+    Stmt::Assign {
+        target,
         op: None,
         value,
+    }
+}
+
+/// Statements running `stages` on `v`. `operand` gives each read.
+fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt> {
+    let v = || Expr::var("v");
+    let lit = |x: f32| Expr::Float(f64::from(x));
+    let mut taken = 0;
+    let mut next = || {
+        taken += 1;
+        operand(taken - 1)
     };
-    stages
-        .iter()
-        .map(|s| match s {
-            MapStage::Add | MapStage::Mul => {
-                let op = if *s == MapStage::Add {
-                    BinOp::Add
-                } else {
-                    BinOp::Mul
-                };
-                taken += 1;
-                assign(Expr::bin(op, Expr::var("v"), operand(taken - 1)))
-            }
-            MapStage::Square => assign(Expr::bin(BinOp::Mul, Expr::var("v"), Expr::var("v"))),
-            MapStage::Scale(by) => assign(Expr::bin(
-                BinOp::Mul,
-                Expr::var("v"),
-                Expr::Float(f64::from(*by)),
-            )),
-            MapStage::Shift(by) => assign(Expr::bin(
-                BinOp::Add,
-                Expr::var("v"),
-                Expr::Float(f64::from(*by)),
-            )),
-            MapStage::Min(hi) => assign(min_expr(Expr::var("v"), *hi)),
-            MapStage::Max(lo) => assign(max_expr(Expr::var("v"), *lo)),
-            MapStage::Act(a) => assign(act_expr(*a)),
-            MapStage::Sin => assign(Expr::Call(Intrinsic::Sin, vec![Expr::var("v")])),
-            MapStage::Cos => assign(Expr::Call(Intrinsic::Cos, vec![Expr::var("v")])),
+    let mut stmts = Vec::with_capacity(stages.len());
+    for s in stages {
+        let value = match s {
+            MapStage::Add => Expr::bin(BinOp::Add, v(), next()),
+            MapStage::Mul => Expr::bin(BinOp::Mul, v(), next()),
+            MapStage::Square => Expr::bin(BinOp::Mul, v(), v()),
+            MapStage::Scale(by) => Expr::bin(BinOp::Mul, v(), lit(*by)),
+            MapStage::Shift(by) => Expr::bin(BinOp::Add, v(), lit(*by)),
+            MapStage::Min(hi) => min_expr(v(), *hi),
+            MapStage::Max(lo) => max_expr(v(), *lo),
+            MapStage::Act(a) => act_expr(*a),
+            MapStage::Sin => Expr::Call(Intrinsic::Sin, vec![v()]),
+            MapStage::Cos => Expr::Call(Intrinsic::Cos, vec![v()]),
             MapStage::MulClamp(c) => {
-                taken += 1;
-                let held = max_expr(min_expr(operand(taken - 1), *c), -*c);
-                assign(Expr::bin(BinOp::Mul, Expr::var("v"), held))
+                let held = max_expr(min_expr(next(), *c), -*c);
+                Expr::bin(BinOp::Mul, v(), held)
             }
-        })
-        .collect()
+        };
+        stmts.push(set(v(), value));
+    }
+    stmts
 }
 
 /// A sum through `after`'s stages, into `out[at]`.
@@ -308,11 +304,7 @@ pub fn finish(after: &After, sum: Expr, at: Expr) -> Vec<Stmt> {
         },
     ];
     stmts.extend(stage_stmts(&after.stages, &|j| read(j + 1)));
-    stmts.push(Stmt::Assign {
-        target: Expr::index(Expr::var("out"), at),
-        op: None,
-        value: Expr::var("v"),
-    });
+    stmts.push(set(Expr::index(Expr::var("out"), at), Expr::var("v")));
     stmts
 }
 
@@ -442,11 +434,8 @@ impl Map {
             Expr::index(Expr::var(&format!("a{k}")), at)
         };
         body.stmts.extend(stage_stmts(&self.0, &read));
-        body.stmts.push(Stmt::Assign {
-            target: Expr::index(Expr::var("out"), at()),
-            op: None,
-            value: Expr::var("v"),
-        });
+        body.stmts
+            .push(set(Expr::index(Expr::var("out"), at()), Expr::var("v")));
         body
     }
 
@@ -483,21 +472,15 @@ impl Map {
             });
         }
         for ch in ['x', 'y', 'z', 'w'] {
-            body.stmts.push(Stmt::Assign {
-                target: Expr::var("v"),
-                op: None,
-                value: Expr::field(Expr::var("vx"), ch),
-            });
+            body.stmts
+                .push(set(Expr::var("v"), Expr::field(Expr::var("vx"), ch)));
             let read = |k: usize| match self.1[k] {
                 Some(1) => Expr::var(&format!("op{k}")),
                 _ => Expr::field(Expr::var(&format!("op{k}")), ch),
             };
             body.stmts.extend(stage_stmts(&self.0, &read));
-            body.stmts.push(Stmt::Assign {
-                target: Expr::field(Expr::var("o"), ch),
-                op: None,
-                value: Expr::var("v"),
-            });
+            body.stmts
+                .push(set(Expr::field(Expr::var("o"), ch), Expr::var("v")));
         }
         body.stmts.push(Stmt::Expr(Expr::Call(
             Intrinsic::Store4,
@@ -505,13 +488,6 @@ impl Map {
         )));
         body
     }
-}
-
-fn float_form(f: &dyn Stored) -> bool {
-    matches!(
-        f.dtype(),
-        DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8
-    )
 }
 
 /// Peels leading-axis expands into a repeating operand span.
@@ -557,8 +533,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let out = writable(tree.node(at).form);
     let wide = len > 0
         && len.is_multiple_of(4)
-        && forms.iter().all(|f| float_form(*f))
-        && float_form(out)
+        && forms.iter().all(|f| f.dtype().is_float())
+        && out.dtype().is_float()
         && spans
             .iter()
             .all(|s| matches!(s, None | Some(1)) || s.is_some_and(|n| n.is_multiple_of(4)));

@@ -2,7 +2,7 @@
 
 use crate::Kernel;
 use crate::Step;
-use crate::form::{Load as Stored, plain, writable};
+use crate::form::{Load as Stored, plain, plan_entry, writable};
 use crate::tree::{T, Tree};
 use crate::{Arg, Launch, Shape, Source};
 use tessera_codegen::kept::{self, Layout};
@@ -303,11 +303,7 @@ fn scatter_source(k: &Scatter) -> Source {
         (true, _) => "_x4".into(),
         (false, _) => String::new(),
     };
-    let entry = match (i, o) {
-        ("f32", "f32") => format!("plan_scatter{suffix}_{kn}"),
-        (a, b) => format!("plan_scatter{suffix}_{kn}_{a}_{b}"),
-    };
-    Source::named(body, entry)
+    Source::named(body, plan_entry(&format!("scatter{suffix}_{kn}"), &[i, o]))
 }
 
 fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {

@@ -248,22 +248,18 @@ fn check_rule(
 ) -> Option<Rejection> {
     let kind = cover.device.cluster.kind(zone as usize);
     let platform = &cover.device.platform;
-    let Some(drafts) = rule.propose.at(cover.tree, t) else {
-        let reason = rule.propose.why_not(cover.tree, t)?;
-        return Some(Rejection {
+    let reject = |reason: String| {
+        Some(Rejection {
             rule: rule.name,
             reason,
-        });
+        })
     };
-    if !drafts.iter().all(|d| fits(d, kind)) {
-        let want = drafts
-            .iter()
-            .find(|d| !fits(d, kind))
-            .map_or(ZoneKind::Gpu, |d| d.kernel.runs_on());
-        return Some(Rejection {
-            rule: rule.name,
-            reason: format!("runs on {want:?}, plan zone is {kind:?}"),
-        });
+    let Some(drafts) = rule.propose.at(cover.tree, t) else {
+        return reject(rule.propose.why_not(cover.tree, t)?);
+    };
+    if let Some(d) = drafts.iter().find(|d| !fits(d, kind)) {
+        let want = d.kernel.runs_on();
+        return reject(format!("runs on {want:?}, plan zone is {kind:?}"));
     }
     let mut needs_err: Option<String> = None;
     let mut swallowed = false;
@@ -275,9 +271,7 @@ fn check_rule(
             needs.or_else(|| grid_mismatch(d, kind))
         };
         if let Some(err) = way.iter().find_map(mismatch) {
-            if needs_err.is_none() {
-                needs_err = Some(err);
-            }
+            needs_err.get_or_insert(err);
             continue;
         }
         if cover.swallows(rule, t, &way, kind) {
@@ -319,10 +313,7 @@ fn check_rule(
     } else {
         "no runnable way on device".into()
     };
-    Some(Rejection {
-        rule: rule.name,
-        reason,
-    })
+    reject(reason)
 }
 
 /// Formats a `Value`'s packed shape as `[d0, d1, ...]`.

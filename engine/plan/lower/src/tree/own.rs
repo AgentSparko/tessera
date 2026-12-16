@@ -25,65 +25,21 @@ fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
     }
 }
 
-fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
-    let k = g.kept.get(index as usize)?;
-    let DimExpr::Dim(axis) = k.shape.0.get(1)? else {
-        return None;
-    };
-    let context = g.dims.iter().find(|d| d.name == *axis)?.size.max() as usize;
-    let appends: Vec<NodeId> = g
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.op == Op::Append(index))
-        .map(|(i, _)| NodeId(i as u32))
-        .collect();
-    if appends.is_empty() {
-        return None;
-    }
-    let mut max_back: Option<usize> = None;
-    for n in &g.nodes {
-        let reads = n
-            .args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| appends.contains(a));
-        for (pos, _) in reads {
-            let b = ring_read_back(&n.op, pos)?;
-            max_back = Some(max_back.map_or(b, |m| m.max(b)));
-        }
-    }
-    let back = max_back?;
-    let window = back + 1;
-    let rows_max = g
-        .dims
-        .iter()
-        .find(|d| d.name == DimName::Rows)
-        .map_or(RING_CHUNK, |d| d.size.max() as usize);
-    let chunk = rows_max.min(RING_CHUNK);
-    let raw = window + chunk;
-    let ring = if rows_max < 64 {
-        raw
-    } else {
-        raw.next_multiple_of(64)
-    };
-    (ring < context).then_some((ring, window))
-}
-
 /// Ring capacity for sliding-window kept `index`, if smaller than context.
 pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
-    sliding_ring_window(g, index).map(|(ring, _)| ring)
+    let rings = kept_flags(g).1;
+    rings
+        .get(index as usize)
+        .copied()
+        .flatten()
+        .map(|(ring, _)| ring)
 }
 
 /// Max tokens written past a boundary before sliding rings wrap.
 pub fn sliding_ring_slack(g: &Graph) -> usize {
-    let mut slack = usize::MAX;
-    for i in 0..g.kept.len() as u32 {
-        if let Some((ring, window)) = sliding_ring_window(g, i) {
-            slack = slack.min(ring.saturating_sub(window));
-        }
-    }
-    slack
+    let rings = kept_flags(g).1.into_iter().flatten();
+    let slack = rings.map(|(ring, window)| ring.saturating_sub(window));
+    slack.min().unwrap_or(usize::MAX)
 }
 
 /// Restricts split or group axes of `extents` to this rank.
@@ -203,40 +159,50 @@ pub(crate) fn own_extents(
     Ok(())
 }
 
-/// Slices `slot` on axis 0, pushing through rank-1 row gathers.
+/// Slices `slot` to this rank's rows, through rank-1 row gathers.
 pub(crate) fn slice_axis0(
     tree: &mut Tree<'_>,
     slot: T,
-    first: usize,
-    count: usize,
     sliced: &mut HashMap<(T, usize, usize), T>,
 ) -> T {
+    let src = tree.node(slot).clone();
+    let whole = src.shape[0];
+    let (first, count) = tree.parts.rows(whole, tree.rank as usize);
+    if count == whole && first == 0 {
+        return slot;
+    }
     let key = (slot, first, count);
     if let Some(&t) = sliced.get(&key) {
         return t;
     }
-    let src = tree.node(slot).clone();
-    let whole = src.shape[0];
-    let mut extents = src.extents;
-    extents[0] = Extent::Fixed(count);
-    let shape = extents.iter().map(Extent::most).collect();
     let (term, args) = if src.term == Term::Op(Op::Select(Select::Gather))
         && tree.node(src.args[1]).shape.first() == Some(&whole)
     {
-        let cut_ids = slice_axis0(tree, src.args[1], first, count, sliced);
-        (src.term, vec![src.args[0], cut_ids])
+        let cut_ids = slice_axis0(tree, src.args[1], sliced);
+        (src.term.clone(), vec![src.args[0], cut_ids])
     } else {
-        let view = View::Slice {
-            axis: 0,
-            start: DimExpr::Const(first as u64),
-            len: DimExpr::Const(count as u64),
-        };
-        (Term::Op(Op::View(view)), vec![slot])
+        (slice_view(0, first, count), vec![slot])
     };
-    let node = Node::new(term, args, (shape, extents), src.form, src.from);
-    let t = tree.add(node, None);
+    let t = tree.add(cut(src, 0, count, term, args), None);
     sliced.insert(key, t);
     t
+}
+
+/// A view slicing `axis` to `count` entries from `first`.
+fn slice_view(axis: usize, first: usize, count: usize) -> Term {
+    Term::Op(Op::View(View::Slice {
+        axis: axis as u32,
+        start: DimExpr::Const(first as u64),
+        len: DimExpr::Const(count as u64),
+    }))
+}
+
+/// `x` with `axis` cut to `count`, as `term` over `args`.
+fn cut(x: Node, axis: usize, count: usize, term: Term, args: Vec<T>) -> Node {
+    let mut extents = x.extents;
+    extents[axis] = Extent::Fixed(count);
+    let shape = extents.iter().map(Extent::most).collect();
+    Node::new(term, args, (shape, extents), x.form, x.from)
 }
 
 /// Slices replicated args matching an owned arg's leading axis.
@@ -260,15 +226,9 @@ pub(crate) fn slice_owned_args(
     let lead = &g.node(*owned).ty.shape.0[0];
     for (a, slot) in n.args.iter().zip(args.iter_mut()) {
         let ty = &g.node(*a).ty;
-        if ty.placement != Placement::Replicated || ty.shape.0.first() != Some(lead) {
-            continue;
+        if ty.placement == Placement::Replicated && ty.shape.0.first() == Some(lead) {
+            *slot = slice_axis0(tree, *slot, sliced);
         }
-        let whole = tree.node(*slot).shape[0];
-        let (first, count) = tree.parts.rows(whole, tree.rank as usize);
-        if count == whole && first == 0 {
-            continue;
-        }
-        *slot = slice_axis0(tree, *slot, first, count, sliced);
     }
 }
 
@@ -283,18 +243,11 @@ pub(crate) fn slice_matmul_k(
         return;
     }
     let (x_ty, w_ty) = (&g.node(n.args[0]).ty, &g.node(n.args[1]).ty);
-    let Placement::Split { axis: 1, groups } = w_ty.placement else {
-        return;
-    };
-    if x_ty.placement != Placement::Replicated || w_ty.rank() != 2 {
-        return;
-    }
-    let whole = tree.node(args[0]).shape.last().copied().unwrap_or(0);
-    let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
-        return;
-    };
-    if count != whole {
-        args[0] = slice_last(tree, args[0], first, count);
+    if let Placement::Split { axis: 1, groups } = w_ty.placement
+        && x_ty.placement == Placement::Replicated
+        && w_ty.rank() == 2
+    {
+        args[0] = split_last(tree, args[0], groups);
     }
 }
 
@@ -308,44 +261,28 @@ pub(crate) fn slice_bias_heads(
     let Op::Attend(a) = &n.op else {
         return;
     };
-    let Some(at) = a.slot_bias_arg().filter(|_| tree.parts.ranks() > 1) else {
-        return;
-    };
-    let Placement::Split { groups, .. } = g.node(n.args[1]).ty.placement else {
-        return;
-    };
-    if g.node(n.args[at]).ty.placement != Placement::Replicated {
-        return;
-    }
-    let whole = tree.node(args[at]).shape.last().copied().unwrap_or(0);
-    let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
-        return;
-    };
-    if count != whole {
-        args[at] = slice_last(tree, args[at], first, count);
+    if let Some(at) = a.slot_bias_arg().filter(|_| tree.parts.ranks() > 1)
+        && let Placement::Split { groups, .. } = g.node(n.args[1]).ty.placement
+        && g.node(n.args[at]).ty.placement == Placement::Replicated
+    {
+        args[at] = split_last(tree, args[at], groups);
     }
 }
 
-/// Slices `t`'s last axis to `count` entries from `first`.
-fn slice_last(tree: &mut Tree<'_>, t: T, first: usize, count: usize) -> T {
+/// Slices `t`'s last axis to this rank's part of `groups`.
+fn split_last(tree: &mut Tree<'_>, t: T, groups: u32) -> T {
     let x = tree.node(t).clone();
-    let last = x.shape.len() - 1;
-    let mut extents = x.extents;
-    extents[last] = Extent::Fixed(count);
-    let shape = extents.iter().map(Extent::most).collect();
-    let view = View::Slice {
-        axis: last as u32,
-        start: DimExpr::Const(first as u64),
-        len: DimExpr::Const(count as u64),
-    };
-    let node = Node::new(
-        Term::Op(Op::View(view)),
-        vec![t],
-        (shape, extents),
-        x.form,
-        x.from,
-    );
-    tree.add(node, None)
+    let whole = x.shape.last().copied().unwrap_or(0);
+    match tree.parts.split_part(whole, groups, tree.rank as usize) {
+        Some((first, count)) if count != whole => {
+            let last = x.shape.len() - 1;
+            tree.add(
+                cut(x, last, count, slice_view(last, first, count), vec![t]),
+                None,
+            )
+        }
+        _ => t,
+    }
 }
 
 /// Sparse KV and dense index kept row widths.
@@ -372,8 +309,8 @@ pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
     (kv_w, idx_w)
 }
 
-/// Precomputes sparse-kept flags and sliding-ring capacities in one graph pass.
-pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<usize>>) {
+/// Sparse-kept flags and each sliding ring's capacity and window.
+pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<(usize, usize)>>) {
     let n_kept = g.kept.len();
     if n_kept == 0 {
         return (Vec::new(), Vec::new());
@@ -437,7 +374,7 @@ pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<usize>>) {
             } else {
                 raw.next_multiple_of(64)
             };
-            (ring < context).then_some(ring)
+            (ring < context).then_some((ring, back + 1))
         })
         .collect();
     (sparse_kept, kept_rings)
@@ -470,7 +407,9 @@ impl<'a> Tree<'a> {
             }
         }
         self.kept_appends = kept_appends;
-        (self.sparse_kept, self.kept_rings) = kept_flags(self.g);
+        let (sparse, rings) = kept_flags(self.g);
+        self.sparse_kept = sparse;
+        self.kept_rings = rings.into_iter().map(|r| r.map(|(ring, _)| ring)).collect();
     }
 
     /// A screened weight's leaves: BF16 rows, then INT4 records.
@@ -692,39 +631,18 @@ impl<'a> Tree<'a> {
         let last = src.shape.len() - 1;
         let form = writable(src.form);
         let mut slice = |start: usize, len: usize| {
-            let mut shape = src.shape.clone();
-            let mut extents = src.extents.clone();
+            let (mut shape, mut extents) = (src.shape.clone(), src.extents.clone());
             shape[last] = len;
             extents[last] = Extent::Fixed(len);
-            let view = View::Slice {
-                axis: last as u32,
-                start: DimExpr::Const(start as u64),
-                len: DimExpr::Const(len as u64),
-            };
-            self.add(
-                Node::new(
-                    Term::Op(Op::View(view)),
-                    vec![t],
-                    (shape, extents),
-                    form,
-                    from,
-                ),
-                None,
-            )
+            let term = slice_view(last, start, len);
+            self.add(Node::new(term, vec![t], (shape, extents), form, from), None)
         };
         let lat = slice(0, MLA_LATENT);
         let rope = slice(MLA_LATENT, MLA_ROPE);
         let rot = self.add_hadamard(lat, from);
-        self.add(
-            Node::new(
-                Term::Op(Op::View(View::Concat)),
-                vec![rot, rope],
-                (src.shape, src.extents),
-                form,
-                from,
-            ),
-            None,
-        )
+        let term = Term::Op(Op::View(View::Concat));
+        let dims = (src.shape, src.extents);
+        self.add(Node::new(term, vec![rot, rope], dims, form, from), None)
     }
 }
 

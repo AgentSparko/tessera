@@ -347,21 +347,17 @@ pub(super) fn kept_quant(
 /// Whether `op` carries float elements unchanged without arithmetic.
 fn exact_carry(op: &Op) -> bool {
     match op {
-        Op::View(_) | Op::Select(tessera_graph::Select::Take | tessera_graph::Select::Gather) => {
-            true
-        }
-        Op::Row(r) => {
-            !r.0.is_empty()
-                && r.0.iter().all(|s| {
-                    matches!(
-                        s,
-                        tessera_graph::Stage::AllGather
-                            | tessera_graph::Stage::GatherRows
-                            | tessera_graph::Stage::OwnRows
-                    )
-                })
-        }
+        Op::View(_) | Op::Select(Select::Take | Select::Gather) => true,
+        Op::Row(r) => !r.0.is_empty() && r.0.iter().all(copy_stage),
         _ => false,
+    }
+}
+
+/// Args whose exact values `n` carries: views carry all.
+fn carried(n: &Node) -> &[NodeId] {
+    match n.op {
+        Op::View(_) => &n.args,
+        _ => &n.args[..n.args.len().min(1)],
     }
 }
 
@@ -381,10 +377,7 @@ pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
         if !n.ty.dtype.is_float() || !exact_carry(&n.op) {
             continue;
         }
-        fwd[i] = match &n.op {
-            Op::View(_) => n.args.iter().any(|a| fwd[a.0 as usize]),
-            _ => n.args.first().is_some_and(|a| fwd[a.0 as usize]),
-        };
+        fwd[i] = carried(n).iter().any(|a| fwd[a.0 as usize]);
     }
     let mut bwd = vec![false; len];
     for (i, n) in g.nodes.iter().enumerate().rev() {
@@ -398,17 +391,8 @@ pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
         if !bwd[i] || !n.ty.dtype.is_float() || !exact_carry(&n.op) {
             continue;
         }
-        match &n.op {
-            Op::View(_) => {
-                for a in &n.args {
-                    bwd[a.0 as usize] = true;
-                }
-            }
-            _ => {
-                if let Some(a) = n.args.first() {
-                    bwd[a.0 as usize] = true;
-                }
-            }
+        for a in carried(n) {
+            bwd[a.0 as usize] = true;
         }
     }
     (0..len).map(|i| fwd[i] && bwd[i]).collect()
@@ -528,11 +512,7 @@ pub(super) fn lower_row(
         .rposition(|(_, s)| !matches!(s, Stage::OwnRows));
     for (idx, (orig_idx, stage)) in stages.into_iter().enumerate() {
         if matches!(stage, Stage::OwnRows) {
-            let whole = tree.node(cur).shape[0];
-            let (first, count) = tree.parts.rows(whole, tree.rank as usize);
-            if count != whole || first != 0 {
-                cur = own::slice_axis0(tree, cur, first, count, sliced);
-            }
+            cur = own::slice_axis0(tree, cur, sliced);
             cur_sh = tree.node(cur).shape.clone();
             cur_ex = tree.node(cur).extents.clone();
             cur_owned = ranks > 1;
@@ -624,26 +604,17 @@ fn align_owned_op(
         return Some(ta);
     }
     let op_ty = &g.node(ga).ty;
-    let slice_t = |tree: &mut Tree<'_>, slot: T, sliced: &mut HashMap<(T, usize, usize), T>| {
-        let whole = tree.node(slot).shape[0];
-        let (first, count) = tree.parts.rows(whole, tree.rank as usize);
-        if count == whole && first == 0 {
-            slot
-        } else {
-            own::slice_axis0(tree, slot, first, count, sliced)
-        }
-    };
     let has_row = matches!(stage.facts().operand, Takes::Positions | Takes::Axes)
         || op_ty.shape.0.len() == cur_sh.len();
     let same_lead = tree.node(ta).extents.first() == full_row.as_ref();
     if *cur_owned {
         if op_ty.placement == Placement::Replicated && has_row && same_lead {
-            ta = slice_t(tree, ta, sliced);
+            ta = own::slice_axis0(tree, ta, sliced);
         }
     } else if op_ty.placement == (Placement::Owned { axis: 0 })
         && cur_sh.len() == n.ty.shape.0.len()
     {
-        *cur = slice_t(tree, *cur, sliced);
+        *cur = own::slice_axis0(tree, *cur, sliced);
         *cur_sh = tree.node(*cur).shape.clone();
         *cur_ex = tree.node(*cur).extents.clone();
         *cur_owned = true;

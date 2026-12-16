@@ -86,18 +86,8 @@ pub struct Join {
 
 impl Join {
     fn wide(&self) -> bool {
-        let float_form = |f: &dyn Stored| {
-            matches!(
-                f.dtype(),
-                tessera_graph::DType::F32
-                    | tessera_graph::DType::Bf16
-                    | tessera_graph::DType::F16
-                    | tessera_graph::DType::Fp8
-            )
-        };
-        float_form(self.a_form)
-            && float_form(self.b_form)
-            && float_form(self.out_form)
+        let forms = [self.a_form, self.b_form, self.out_form];
+        forms.iter().all(|f| f.dtype().is_float())
             && self.left.is_multiple_of(4)
             && self.right.is_multiple_of(4)
     }
@@ -141,9 +131,7 @@ fn join_emits(k: &Join, form: &dyn Stored) -> bool {
 fn join_source(k: &Join) -> Source {
     let wide = k.wide();
     let suffix = if wide { "_x4" } else { "" };
-    let entry = match (k.a_form.name(), k.b_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_join{suffix}"),
-        (a, b, o) => format!("plan_join{suffix}_{a}_{b}_{o}"),
-    };
+    let forms = [k.a_form.name(), k.b_form.name(), k.out_form.name()];
+    let entry = crate::form::plan_entry(&format!("join{suffix}"), &forms);
     Source::named(join_ir(k.a_form, k.b_form, k.out_form, wide), entry)
 }
