@@ -121,3 +121,122 @@ fn moe_coalesces_sums() {
     assert_eq!(count(&coalesce_moe_sums(&wired, 2)), 1);
     assert_eq!(count(&coalesce_moe_sums(&wired, 4)), 2);
 }
+
+#[test]
+fn gathers_coalesce_tp4_tp6() {
+    use crate::dims::DimExpr;
+    use crate::shard::{MoeShard, shard_with};
+    // Graph matching Kimi MoE and MLA sibling projections.
+    let build = |w0_n: u64, w1_n: u64, act_first: bool, kind: Composite| {
+        let mut g = Graph {
+            version: crate::VERSION,
+            dims: vec![Dim::fixed(Rows, 2), Dim::fixed(Hidden, 7168)],
+            weights: vec![],
+            kept: vec![],
+            nodes: vec![Node {
+                op: Op::Input { entry: 0, port: 0 },
+                args: vec![],
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+                numerics: None,
+            }],
+            entries: vec![],
+            regions: vec![],
+        };
+        let add_w = |g: &mut Graph, i: u32, n: u64, k: u64| {
+            let ty = TensorType::new(vec![DimExpr::Const(n), DimExpr::Const(k)], DType::F32);
+            g.weights.push(Weight {
+                path: vec![PathSeg::Index(i)],
+                ty: ty.clone(),
+            });
+            let id = NodeId(g.nodes.len() as u32);
+            g.nodes.push(Node {
+                op: Op::Weight(i),
+                args: vec![],
+                ty,
+                numerics: None,
+            });
+            id
+        };
+        let w0 = add_w(&mut g, 0, w0_n, 7168);
+        let w1 = add_w(&mut g, 1, w1_n, 7168);
+        let x = NodeId(0);
+        let start = NodeId(g.nodes.len() as u32);
+        let push = |g: &mut Graph, op: Op, args: Vec<NodeId>, cols: u64| {
+            let id = NodeId(g.nodes.len() as u32);
+            let numerics = op.reduces().then(Numerics::default);
+            g.nodes.push(Node {
+                op,
+                args,
+                ty: TensorType::new(vec![DimExpr::Dim(Rows), DimExpr::Const(cols)], DType::F32),
+                numerics,
+            });
+            id
+        };
+        let m0 = push(&mut g, Op::Matmul, vec![x, w0], w0_n);
+        let a0 = if act_first {
+            push(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+                vec![m0],
+                w0_n,
+            )
+        } else {
+            m0
+        };
+        let m1 = push(&mut g, Op::Matmul, vec![x, w1], w1_n);
+        // Consumer uses both after gathering (concat -> replicated output).
+        let out = push(
+            &mut g,
+            Op::View(crate::node::View::Concat),
+            vec![a0, m1],
+            w0_n + w1_n,
+        );
+        let end = NodeId(g.nodes.len() as u32);
+        g.regions.push(Region {
+            kind,
+            start,
+            end,
+            inputs: g.reads(start, end),
+            outputs: vec![out],
+            named: None,
+        });
+        g.entries.push(Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![Port {
+                role: Role::Logits,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            }],
+            outputs: vec![Output {
+                role: Role::Logits,
+                node: out,
+            }],
+        });
+        g
+    };
+    let count_ag = |gr: &Graph| {
+        gr.nodes
+            .iter()
+            .filter(|n| n.op == Op::Row(Row(vec![Stage::AllGather])))
+            .count()
+    };
+    let shares_32 = |_: u32, _: &[usize], _: usize, c: usize| c.is_multiple_of(32);
+    for ranks in [4usize, 6] {
+        let parts = Parts::even(ranks);
+        // MoE: router (896) + down_proj (3584)
+        let moe = build(896, 3584, true, Composite::Moe);
+        let s_moe = shard_with(&moe, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
+        assert_eq!(
+            count_ag(&s_moe.graph),
+            1,
+            "MoE TP={ranks} should coalesce to 1 AG"
+        );
+        // MLA: q_a (1536) + kv_a (576)
+        let mla = build(1536, 576, false, Composite::Attention);
+        let s_mla = shard_with(&mla, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
+        assert_eq!(
+            count_ag(&s_mla.graph),
+            1,
+            "MLA TP={ranks} should coalesce to 1 AG"
+        );
+    }
+}

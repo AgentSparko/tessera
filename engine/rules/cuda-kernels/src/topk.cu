@@ -252,7 +252,7 @@ static __device__ __forceinline__ u32 topk_block_scan_packed(u32 val, u32 tid, u
 // Stage 1: per-split 11-bit top histogram via vectorized loads.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_HIST_GROUPS) void tessera_topk_hist(
     const float* x, u32* hist_out, u32 rows, u32 width, u32 splits) {
-    u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    TESSERA_PDL(); u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ u32 sm_hist[TOPK_BINS];
 #pragma unroll
@@ -281,7 +281,7 @@ struct TopkFilterSmem {
 // Stage 2: reduce histograms and filter candidates per split.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void tessera_topk_filter(
     const float* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits) {
-    u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    TESSERA_PDL(); u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ TopkFilterSmem sm;
 
@@ -698,7 +698,7 @@ static __device__ __forceinline__ void topk_emit_ordered4(
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void tessera_topk_finish(
     const float* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole) {
-    u32 row = blockIdx.x, tid = threadIdx.x;
+    TESSERA_PDL(); u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     __shared__ TopkFinishSmem sm;
 
@@ -982,17 +982,17 @@ static __device__ __forceinline__ void topk_row_body(
 
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tessera_topk_row(
     const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
-    topk_row_body<TOPK_THREADS>(x, out, rows, width, k, first, whole);
+    TESSERA_PDL(); topk_row_body<TOPK_THREADS>(x, out, rows, width, k, first, whole);
 }
 
 extern "C" __global__ __launch_bounds__(TOPK_WIDE_THREADS, TOPK_WIDE_GROUPS) void tessera_topk_row_wide(
     const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
-    topk_row_body<TOPK_WIDE_THREADS>(x, out, rows, width, k, first, whole);
+    TESSERA_PDL(); topk_row_body<TOPK_WIDE_THREADS>(x, out, rows, width, k, first, whole);
 }
 
 extern "C" __global__ __launch_bounds__(TOPK_FULL_THREADS, TOPK_FULL_GROUPS) void tessera_topk_row_full(
     const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
-    topk_row_body<TOPK_FULL_THREADS>(x, out, rows, width, k, first, whole);
+    TESSERA_PDL(); topk_row_body<TOPK_FULL_THREADS>(x, out, rows, width, k, first, whole);
 }
 
 #endif

@@ -92,6 +92,7 @@ impl RouteSpec {
     launches = route_launches,
     load = route_load,
     load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
+    pdl,
 )]
 struct Route {
     spec: RouteSpec,

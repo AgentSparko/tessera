@@ -182,6 +182,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     launches = attend_launches,
     load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db, self.kv_l1))),
     unproven,
+    pdl,
 )]
 struct SplitAttend {
     kind: AttendKind,
@@ -381,6 +382,7 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     launches = red_launches,
     load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.min_blocks, self.y_bf16, self.rot_out)),
     unproven,
+    pdl,
 )]
 struct SplitReduce {
     kind: AttendKind,
@@ -762,6 +764,7 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
     launches = idx_launches,
     load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16, self.store_cs))),
     unproven,
+    pdl,
 )]
 struct FastIndexer {
     rows: usize,

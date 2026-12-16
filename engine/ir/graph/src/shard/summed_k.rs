@@ -532,7 +532,7 @@ pub const DEFAULT_MIN_GATHER_ELEMS: usize = 3_500_000;
 /// Minimum input width (`K`) for column-sharding a replicated matmul.
 const MIN_GATHER_K: usize = 1024;
 /// Minimum per-rank output width (`N_r`) for column-sharding a replicated matmul.
-const MIN_GATHER_PART: usize = 64;
+pub(super) const MIN_GATHER_PART: usize = 64;
 
 /// Whether `id` is an entry or region output.
 pub(super) fn is_boundary(g: &Graph, id: NodeId) -> bool {

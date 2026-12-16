@@ -731,29 +731,29 @@ static __device__ __forceinline__ void idx_fp8_d128_body(
 #define IDX_QT_ARGS idx_qt_args{q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, masked, tile_keys, page_table, page_shift}
 #define IDX_DEF(NAME, QT_NAME, FMT, BOUNDS) \
     extern "C" __global__ BOUNDS void NAME(IDX_PARAMS) { \
-        __shared__ idx_smem sm; idx_body<FMT>(IDX_ARGS, sm); \
+        TESSERA_PDL(); __shared__ idx_smem sm; idx_body<FMT>(IDX_ARGS, sm); \
     } \
     extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void QT_NAME(IDX_PARAMS) { \
-        (void)heads; (void)dim; __shared__ idx_qt_smem sm; idx_qtile_body<FMT>(IDX_QT_ARGS, sm); \
+        TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_smem sm; idx_qtile_body<FMT>(IDX_QT_ARGS, sm); \
     }
 
 IDX_DEF(tessera_indexer_fp8, tessera_indexer_qt_fp8, 0u, IDX_BOUNDS)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 extern "C" __global__ IDX_D128_BOUNDS void tessera_indexer_mx8(IDX_PARAMS) {
-    (void)dim; __shared__ idx_fp8_smem sm;
+    TESSERA_PDL(); (void)dim; __shared__ idx_fp8_smem sm;
     idx_fp8_d128_body(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, heads, masked, tile_keys, page_table, page_shift, sm);
 }
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_mx8(IDX_PARAMS) {
-    (void)heads; (void)dim; __shared__ idx_qt_fp8_smem sm; idx_qtile_fp8_body(IDX_QT_ARGS, sm);
+    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_fp8_smem sm; idx_qtile_fp8_body(IDX_QT_ARGS, sm);
 }
 #else
 IDX_DEF(tessera_indexer_mx8, tessera_indexer_qt_mx8, 0u, IDX_D128_BOUNDS)
 #endif
 extern "C" __global__ IDX_BOUNDS void tessera_indexer_bf16(IDX_PARAMS) {
-    __shared__ idx_smem sm; idx_body<1u>(IDX_ARGS, sm);
+    TESSERA_PDL(); __shared__ idx_smem sm; idx_body<1u>(IDX_ARGS, sm);
 }
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_bf16(IDX_PARAMS) {
-    (void)heads; (void)dim; __shared__ idx_qt_bf16_smem sm; idx_qtile_bf16_body(IDX_QT_ARGS, sm);
+    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_bf16_smem sm; idx_qtile_bf16_body(IDX_QT_ARGS, sm);
 }
 IDX_DEF(tessera_indexer_f32, tessera_indexer_qt_f32, 2u, IDX_BOUNDS)
 

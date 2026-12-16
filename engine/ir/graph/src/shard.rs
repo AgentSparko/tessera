@@ -175,6 +175,7 @@ pub fn shard_with(
         out = merged;
     }
     summed_k::gather_heavy(&mut out, fit, &mut whole);
+    coalesce::coalesce_gathers(&mut out, fit);
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
 }

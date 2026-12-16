@@ -314,9 +314,9 @@ pub trait Routed: Weights {
 impl<E: ExpertSet> Routed for MoeOf<E> {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
+        let latent = h.matmul(&self.down_proj);
         let ids = scores.add_vector(&self.router_bias).top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let latent = h.matmul(&self.down_proj);
         let join = |g, u| situ_join(g, u, c.situ_beta, c.situ_linear_beta);
         let routed = self
             .experts
@@ -570,8 +570,8 @@ impl Pass<'_> {
         let heads = Attend::new(&w.o, self.lead([]), shape);
         let raw_g = h.matmul(&w.g);
         let qa = h.matmul(&w.q_a);
-        let idx_k = ix.map(|ix| h.matmul(&ix.wk));
         let kv = h.matmul(&w.kv_a);
+        let idx_k = ix.map(|ix| h.matmul(&ix.wk));
         let idx_w = ix.map(|ix| h.matmul(&ix.weights));
         let qr = qa.rms_norm(&w.q_norm, c.eps);
         let keys = ix.map(|ix| {

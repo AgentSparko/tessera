@@ -295,6 +295,7 @@ where
 {
     if !p.fused_norm
         || p.broken
+        || a.weight == 0
         || a.ar_round_bf16
         || a.resid_bf16 != a.io_bf16
         || a.out_bf16 != a.io_bf16

@@ -343,7 +343,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
 
 #define MLA_ENTRY(NAME, T, FMT, ...) \
     extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        __shared__ mla_smem sm; mla_attend_body<FMT, __VA_ARGS__>(MLA_PACK_ARGS, sm); }
+        TESSERA_PDL(); __shared__ mla_smem sm; mla_attend_body<FMT, __VA_ARGS__>(MLA_PACK_ARGS, sm); }
 #if defined(MLA_ROT_OUT)
 #define MLA_DEF576(NAME, T, FMT)
 #else
@@ -719,9 +719,9 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
 #define MLA_I4_MX8_BODY(HG, KD) if constexpr (HG == 1u) { __shared__ mla_smem sm; mla_attend_body<3u, 512u, KD>(MLA_PACK_ARGS, sm); }
 #endif
 #define MLA_FP8_MX8_DEF(NAME, KD) \
-    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_FP8_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { MLA_FP8_MX8_BODY(KD) }
+    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_FP8_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { TESSERA_PDL(); MLA_FP8_MX8_BODY(KD) }
 #define MLA_I4_MX8_DEF(NAME, NTH, MB, HG, KD) \
-    extern "C" __global__ __launch_bounds__(NTH, MB) void NAME(MLA_PARAMS(u8)) { MLA_I4_MX8_BODY(HG, KD) }
+    extern "C" __global__ __launch_bounds__(NTH, MB) void NAME(MLA_PARAMS(u8)) { TESSERA_PDL(); MLA_I4_MX8_BODY(HG, KD) }
 
 MLA_FP8_MX8_DEF(tessera_mla_attend_fp8_v512, 576u)
 MLA_FP8_MX8_DEF(tessera_mla_attend_nope_fp8_v512, 512u)
@@ -738,6 +738,7 @@ MLA_I4_MX8_DEF(tessera_mla_attend_nope_int4_32_v512, 512, 1, 2u, 512u)
 #endif
 extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(MLA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits, u32 out_w) {
+    TESSERA_PDL();
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
     __shared__ float s_w[32], s_inv;
@@ -943,7 +944,7 @@ static __device__ __forceinline__ void gqa_attend_body(
 
 #define GQA_DEF(NAME, T, FMT) \
     extern "C" __global__ __launch_bounds__(GQA_THREADS, GQA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
-        __shared__ gqa_smem sm; \
+        TESSERA_PDL(); __shared__ gqa_smem sm; \
         gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, k_host, v_host, sm); \
     }
 
@@ -961,6 +962,7 @@ GQA_DEF(tessera_gqa_attend_f32, float, 2u)
 #endif
 extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(GQA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
+    TESSERA_PDL();
     u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;

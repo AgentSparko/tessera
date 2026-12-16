@@ -53,6 +53,17 @@ fn kar_lower_parity() {
         let p = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
         assert_eq!((p.steps.len(), p.steps[0].kernel.name()), (1, want));
     }
+    // Low-M wide rows use 2-step multi-CTA split-H by default.
+    for (n, want) in [
+        (true, "kimi_attn_res_split_norm_cuda"),
+        (false, "kimi_attn_res_split_cuda"),
+    ] {
+        let g = kar_graph(8, 7168, n, DType::Bf16);
+        let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(p.steps.len(), 2);
+        assert_eq!(p.steps[0].kernel.name(), "kimi_attn_res_split_score_cuda");
+        assert_eq!(p.steps[1].kernel.name(), want);
+    }
     for k in ["warps=8", "trips=7", "min_groups=3"] {
         dev.knobs.parse(&format!("kimi_attn_res:{k}")).unwrap();
     }
@@ -110,7 +121,9 @@ fn kar_lower_parity() {
         let g = kar_graph(prev, w, norm, dt);
         let d = Device::guess(&set).pinned(pin(form));
         let p = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
-        assert_eq!((p.steps.len(), p.steps[0].rule), (1, RULE));
+        let want_steps = if rows <= 8 && w >= 4096 { 2 } else { 1 };
+        assert_eq!(p.steps.len(), want_steps);
+        assert!(p.steps.iter().all(|s| s.rule == RULE));
         let (r, pr, wu) = (rows as usize, prev as usize, w as usize);
         let sc = (wu as f32).sqrt().recip();
         let mut ws = vec![mk(&[wu], bf, 1.0, &mut rng), mk(&[1, wu], bf, sc, &mut rng)];

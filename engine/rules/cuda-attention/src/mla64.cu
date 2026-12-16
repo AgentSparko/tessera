@@ -547,9 +547,9 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
 
 #define MLA64_DEF(NAME, NAME512, T, FMT) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 576u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); } \
+        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 576u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); } \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME512(MLA_PARAMS(T)) { \
-        extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
+        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
 
 MLA64_DEF(tessera_mla_attend_64_fp8, tessera_mla_attend_64_512_fp8, u8, 0u)
 MLA64_DEF(tessera_mla_attend_64_bf16, tessera_mla_attend_64_512_bf16, u16, 1u)
@@ -558,7 +558,7 @@ MLA64_DEF(tessera_mla_attend_64_int4, tessera_mla_attend_64_512_int4, u8, 3u)
 
 #define MLA64_NOPE_DEF(NAME, T, FMT) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 512u, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
+        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 512u, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
 
 MLA64_NOPE_DEF(tessera_mla_attend_64_nope_fp8, u8, 0u)
 MLA64_NOPE_DEF(tessera_mla_attend_64_nope_bf16, u16, 1u)
@@ -795,7 +795,7 @@ static __device__ __forceinline__ void mla64_mx8_body(const mla_args& a, mla64_m
 
 #define MLA64_FP8_MX8_DEF(NAME, KD) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { \
-        extern __shared__ u8 raw_smem[]; MLA64_FP8_MX8_BODY(KD); }
+        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; MLA64_FP8_MX8_BODY(KD); }
 
 MLA64_FP8_MX8_DEF(tessera_mla_attend_64_fp8_v512, 576u)
 MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512, 512u)

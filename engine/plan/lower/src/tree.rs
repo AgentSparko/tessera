@@ -461,15 +461,11 @@ impl<'a> Tree<'a> {
                 {
                     F32_FORM
                 }
-                Op::View(View::Concat) if n.ty.placement == Placement::Partial => {
-                    let f = tree.node(args[0]).form;
-                    let same = |&a| tree.node(a).form.name() == f.name();
-                    if args.iter().all(same) { f } else { F32_FORM }
+                op if let Some(f) =
+                    pin::gather_view_form(&tree, op, n.ty.placement, &args, roles[i]) =>
+                {
+                    f
                 }
-                Op::View(View::Slice { .. }) if roles[i].is_none() => match tree.node(args[0]) {
-                    s if s.term == Term::Stage(Stage::AllReduce) => s.form,
-                    _ => pin::pinned_form(pins, &n.op, None, None, in_moe[i]),
-                },
                 op => pin::pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
