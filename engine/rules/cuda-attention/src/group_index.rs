@@ -1,7 +1,7 @@
 //! CUDA Tensor-Core compressed group DSA indexer rule.
 
 use super::stage::{kept_stride, page_shift};
-use super::{LOCAL, io_match, plain_io};
+use super::{MLA_COMMON_CUH, io_match, plain_io};
 use tessera_attention::group_plan::{
     GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts,
 };
@@ -13,6 +13,11 @@ use tessera_lower::{
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
+const GI_COMMON_CUH: &str = include_str!("group_index_common.cuh");
+const GI_LOCAL: &[(&str, &str)] = &[
+    ("mla_common.cuh", MLA_COMMON_CUH),
+    ("group_index_common.cuh", GI_COMMON_CUH),
+];
 const THREADS: usize = 128;
 const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
 const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
@@ -28,7 +33,7 @@ tessera_registry::knob_table! {
     mx8 = 1, knob 0..=1;
 }
 
-tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, LOCAL));
+tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, GI_LOCAL));
 
 fn gi_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
     let text = tessera_device::cuda_prefixed(gi_text(), def);
