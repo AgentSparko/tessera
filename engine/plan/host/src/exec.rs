@@ -901,16 +901,19 @@ pub fn run(
     }
 }
 
-/// Helper `h` on one thread, `args` for its parameters.
-pub fn call(h: &Helper, args: &[ArgVal], buffers: &mut [&mut [u8]]) -> Vec<f32> {
+/// Helper `h` on one thread, with its callees from `gather`.
+pub fn call(
+    h: &Helper,
+    helpers: &[Helper],
+    args: &[ArgVal],
+    buffers: &mut [&mut [u8]],
+) -> Vec<f32> {
     assert_eq!(
         args.len(),
         h.body.params.len(),
         "one argument per parameter"
     );
-    let mut helpers = Vec::new();
-    gather(std::slice::from_ref(h), &mut helpers);
-    let mut group = Group::new(1, 1, Precision::EXACT, &[], buffers, &helpers);
+    let mut group = Group::new(1, 1, Precision::EXACT, &[], buffers, helpers);
     let vals = args.iter().map(|a| vec![a.val()]).collect();
     match group.enter(h, vals, &[true])[0] {
         Val::V(four) => four.to_vec(),

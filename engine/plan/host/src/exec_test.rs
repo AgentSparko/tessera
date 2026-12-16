@@ -244,6 +244,8 @@ fn helpers_read_exact_bytes() {
         if header.is_empty() || form.codes().is_some() {
             continue;
         }
+        let mut helpers = Vec::new();
+        tessera_codegen::ir::gather(&header, &mut helpers);
         let ec = form.name() == "ec_mxfp8";
         // An entry spans 128 channels of its side.
         let shapes: &[(usize, usize, u32)] = match (form.packs(), ec) {
@@ -286,10 +288,10 @@ fn helpers_read_exact_bytes() {
                     },
                     ArgVal::U32(i as u32),
                 ];
-                let one = exec::call(&header[0], &args, &mut [bytes.as_mut_slice()]);
+                let one = exec::call(&header[0], &helpers, &args, &mut [bytes.as_mut_slice()]);
                 assert!(same(&one, &want[i..i + 1]), "{form:?} {i}: {one:?}");
                 if i % 4 == 0 {
-                    let four = exec::call(&header[1], &args, &mut [bytes.as_mut_slice()]);
+                    let four = exec::call(&header[1], &helpers, &args, &mut [bytes.as_mut_slice()]);
                     assert!(same(&four, &want[i..i + 4]), "{form:?} x4 {i}: {four:?}");
                 }
             }
