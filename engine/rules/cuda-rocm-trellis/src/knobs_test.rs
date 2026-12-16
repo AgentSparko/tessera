@@ -244,10 +244,10 @@ fn trellis_entries() {
         let e = entry.replace('|', " ");
         assert!(prefill_source().contains(&e), "missing {e}");
     }
-    let tr = "DTR_K4_PAIR(dtr_k4_pmcgx_t1, DTR_K4_PAIR(dtr_k4_t4, DTR_K4_PAIR(dtr_k4_mul1_t1, \
-        DTR_K4_PAIR(dtr_k4_mul1_t4, DTR_GEN_DEF(dtr_gen4, PTR_PMCGX_DEF(ptr_k3_pmcgx_t, \
-        PTR_PMCGX_DEF(ptr_k4_pmcgx_t, PTR_BOOK_DEF(ptr_k2_mul1_t, PTR_BOOK_DEF(ptr_k4_mul1_t, \
-        ptr_pmcgx_t( ptr_gen(";
+    let tr = "DTR_K4_SET(dtr_k4_pmcgx, DTR_K4_PAIR(dtr_k4_t4, DTR_K4_SET(dtr_k4_mul1, \
+        DTR_GEN_DEF(dtr_gen4, PTR_PMCGX_DEF(ptr_k3_pmcgx_t, PTR_PMCGX_DEF(ptr_k4_pmcgx_t, \
+        PTR_BOOK_DEF(ptr_k2_mul1_t, PTR_BOOK_DEF(ptr_k4_mul1_t, PTR_KERNEL(ptr_pmcgx_t, \
+        PTR_KERNEL(ptr_gen,";
     for entry in tr.split_whitespace() {
         assert!(trellis_source().contains(entry), "missing {entry}");
     }
