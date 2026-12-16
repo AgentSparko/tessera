@@ -189,10 +189,8 @@ fn pf_select_rules() {
         let [fc1, dn] = ["fc1", "dn2"].map(|s| format!("pf_{s}_k{k}_pmul1x"));
         assert_entries(&fname, &p, &["pf_prep2", &fc1, &dn]);
         let got = entries(&p, |_| true);
-        assert!(
-            !got.iter().any(|e| e.ends_with("_f16") || *e == "pf_fc1_k2"),
-            "{got:?}"
-        );
+        let f16 = got.iter().any(|e| e.ends_with("_f16") || *e == "pf_fc1_k2");
+        assert!(!f16, "{got:?}");
     }
     let p86_plat = sm86(&plat);
     for item in "k2:k2_mcg k3:k3_mcg k4:k4_mcg k2_mul1 k3_mul1 k4_mul1 mix_mul1:mul1 \
@@ -204,21 +202,24 @@ fn pf_select_rules() {
         let [fc1, dn] = ["fc1", "dn2"].map(|s| format!("pf_{s}_{tag}_f16"));
         let p86 = pbf(&p86_plat, &fname, 128);
         assert_entries(&fname, &p86, &["pf_prep2_f16", &fc1, &dn, "ptr_cast_bf16"]);
-        assert_ne!(
-            entries(&p86, |_| true),
-            entries(&pbf(&plat, &fname, 128), |_| true)
-        );
+        let sm120_entries = entries(&pbf(&plat, &fname, 128), |_| true);
+        assert_ne!(entries(&p86, |_| true), sm120_entries);
     }
     // Measured on GB10: down + mean beats down with atomic Mix.
-    let gb10 = gb10();
     let glm = moe_graph(spec_dims(256, 8, 6144, 2048, 6144), None);
     for fname in ["trellis_k4_mul1", "trellis_k2_mul1"] {
-        let plan = pfor(&gb10, &glm, fname, 8192, true, Compute::Bf16);
+        let plan = pfor(&gb10(), &glm, fname, 8192, true, Compute::Bf16);
         let got = entries(&plan, |_| true);
-        assert!(
-            has_rule(&plan, "mean") && !got.iter().any(|e| e.ends_with("_mwb")),
-            "{got:?}"
-        );
+        let mwb = got.iter().any(|e| e.ends_with("_mwb"));
+        assert!(has_rule(&plan, "mean") && !mwb, "{got:?}");
+    }
+    // 64 experts on sm_120: bit 0 decode, bit 1 prefill.
+    let g64 = moe_graph(spec_dims(64, 8, 512, 512, 512), None);
+    let (k15, k4) = ("trellis_k1p5_pmul1x_f16", "trellis_k4_pmul1x");
+    for (f, rows, want) in [(k15, 15, 1), (k15, 16, 2), (k4, 16, 0), (k4, 64, 2)] {
+        let p = pfor(&plat, &g64, f, rows, true, Compute::Bf16);
+        let hit = ["picked_trellis_decode", MOE_PF].map(|r| has_rule(&p, r));
+        assert_eq!(hit, [want & 1 != 0, want & 2 != 0], "{f} rows={rows}");
     }
 }
 #[test]

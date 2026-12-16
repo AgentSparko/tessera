@@ -2,10 +2,11 @@
 
 use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
 use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
+use tessera_cuda_trellis_moe::relu2_defers;
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
+use tessera_linear::trellis_form::{global_experts, is_k2_form, max_tiles, meta_len};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
@@ -608,11 +609,11 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = match_relu2_chain(tree, at, false)?;
     let target = crate::plan_target(tree, m.x_rows);
     let tune = DecodeRelu2Tune::at(&tree.knobs, target);
-    let dec_max =
-        tree.knobs
-            .read_default("picked_trellis_decode", "max_rows", Some(&target), &[], 8);
     let k2_plain = (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook)) && m.up.repeat > 1;
-    if !decode_allows(tree, &m, target) || (k2_plain && m.x_rows <= dec_max) {
+    let ex = global_experts(tree, m.down_reads[1], m.down.count);
+    if !decode_allows(tree, &m, target)
+        || (k2_plain && relu2_defers(tree, m.x_rows, m.total_rows, ex))
+    {
         return None;
     }
     let grouped = m.x_rows >= tune.group_min_rows() && m.total_rows >= 4;

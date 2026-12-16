@@ -6,6 +6,8 @@ mod moe_decode;
 mod moe_decode_plain;
 mod moe_prefill;
 
+pub use moe_decode::relu2_defers;
+
 use tessera_cuda_rocm_trellis::{
     CodedChain, MixSite, any_knob_set, cast_kernel, coded_compute, down_two_phase, dtr_needs,
     group_draft, match_mix, one_launch, parse_trellis, pre_len, pre_needs, prefill_min_rows,

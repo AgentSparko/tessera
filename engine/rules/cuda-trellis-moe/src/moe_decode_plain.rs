@@ -5,7 +5,8 @@ use super::moe_decode::{
     DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
     DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
     DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
-    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
+    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
+    match_signs_in,
 };
 use super::{
     BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, prefill_min_rows,
@@ -236,13 +237,7 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let pre_min = prefill_min_rows(tree, rows, ex);
     let tgt = crate::plan_target(tree, rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
-    let max_rpe = tune.max_rows_per_expert();
-    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| ex.saturating_mul(max_rpe));
-    if rows == 0
-        || rows > tune.max_rows()
-        || down.rows >= pre_min
-        || rpe_cap.is_some_and(|cap| down.rows >= cap)
-    {
+    if !decode_takes(tree, rows, down.rows, ex) {
         return None;
     }
     if coded_compute(tree, at, down_reads.get(5).copied()) != Some(Compute::Bf16)

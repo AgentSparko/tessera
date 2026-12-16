@@ -58,7 +58,9 @@ fn decode_moe_selection() {
     for m in [2u64, 3, 4, 5, 8] {
         assert!(is(&low(&g, m, &dev), &k3_g), "m={m}");
     }
-    assert_eq!(plan_entries(&low(&g, 9, &dev)), k3_g);
+    for m in [9u64, 32] {
+        assert_eq!(plan_entries(&low(&g, m, &dev)), k3_g, "m={m}");
+    }
     assert!(plan_entries(&low(&g, 33, &dev)).is_empty());
     // sm_90 stays ungrouped for rows=2..3, max_rows=8.
     let mut d90 = dev.clone();
@@ -295,13 +297,14 @@ fn decode_moe_cuda_parity() {
         return;
     };
     let mut rng = Noise(0xDEC0_DE42);
-    let spec = |ffn, signs, softcap, clamp, bf| MoeSpec {
+    let spec = |ex, ffn, signs, softcap, clamp, bf| MoeSpec {
         clamp,
-        ..moe_spec([16, 4, 256, ffn], signs, softcap, bf)
+        ..moe_spec([ex, 4, 256, ffn], signs, softcap, bf)
     };
-    // Flags: 1=sin, 2=sout, 4=softcap, 8=clamp, 16=bf16, 32=side2.
+    // Flags: 1=sin, 2=sout, 4=softcap, 8=clamp, 16=bf16, 32=side2, 64=128 experts.
     let cases: &[(&str, usize, u8, &[usize])] = &[
         ("k3_pmcgx", 512, 3, &[1, 2, 4, 8]),
+        ("k3_pmcgx", 512, 67, &[9, 32]),
         ("k3_pmcgx", 512, 19, &[1, 4, 8]),
         ("k4_pmcgx", 256, 4, &[1, 5]),
         ("k4_pmcgx", 256, 25, &[1, 4]),
@@ -330,14 +333,23 @@ fn decode_moe_cuda_parity() {
         let side = if (bits & 32) != 0 { 2 } else { 1 };
         let soft = ((bits & 4) != 0).then_some(if tag == "k1p5_pmul1x_f16" { 4.0 } else { 7.0 });
         let clamp = ((bits & 8) != 0).then_some(7.0);
-        let cfg = spec(ffn, [(bits & 1) != 0, (bits & 2) != 0], soft, clamp, bf16);
+        let ex = if (bits & 64) != 0 { 128 } else { 16 };
+        let cfg = spec(
+            ex,
+            ffn,
+            [(bits & 1) != 0, (bits & 2) != 0],
+            soft,
+            clamp,
+            bf16,
+        );
         let label = format!("{tag}_{bits}");
         let fname = fname.as_str();
         let g = moe_graph(cfg, None);
         let (e, tk, h) = (cfg.experts, cfg.top_k, cfg.hidden);
         let weights = MoeFix::make(cfg, fname, side, false, [0.5; 3], &mut rng);
         let ref_w = &weights.ref_w;
-        let dev = moe_dev(&platform, Compute::Bf16, fname, bf16);
+        let mut dev = moe_dev(&platform, Compute::Bf16, fname, bf16);
+        set_dec(&mut dev, &[("max_rows", 32)]);
         for &m in row_list {
             let x = fill_f32(vec![m, h], 0.5, &mut rng);
             let ids: Vec<u32> = (0..m * tk)
