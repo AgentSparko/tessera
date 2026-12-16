@@ -83,9 +83,11 @@ fn decode_entry(s: &Coded, book: u32, grouped: bool) -> &'static str {
     match (grouped, s.turned, book) {
         (false, true, 2) => "rocm_pick_pmcgx_t",
         (false, true, 1) => "rocm_pick_mul1_t",
+        (false, true, 3) => "rocm_pick_p16_t",
         (false, _, _) => "rocm_pick_gen",
         (true, true, 2) => "rocm_pick_grp_pmcgxt",
         (true, true, 1) => "rocm_pick_grp_mul1t",
+        (true, true, 3) => "rocm_pick_grp_p16t",
         (true, _, _) => "rocm_pick_grp_gen",
     }
 }
@@ -113,6 +115,10 @@ fn prefill_entry(k: &RocmPickedPrefill) -> &'static str {
         (true, 1, 32) => "rocm_pick_pf32_mul1",
         (true, 1, 64) => "rocm_pick_pf64_mul1",
         (true, 1, _) => "rocm_pick_pf128_mul1",
+        (true, 3, 16) => "rocm_pick_pf16_p16",
+        (true, 3, 32) => "rocm_pick_pf32_p16",
+        (true, 3, 64) => "rocm_pick_pf64_p16",
+        (true, 3, _) => "rocm_pick_pf128_p16",
         (_, _, 16) => "rocm_pick_pf16_gen",
         (_, _, 32) => "rocm_pick_pf32_gen",
         (_, _, 64) => "rocm_pick_pf64_gen",

@@ -262,13 +262,20 @@ TESSERA_FN void rocm_e4m3_kloop(const u8* wp, const u16* pre, u32 st_base, u32 i
 #pragma clang loop unroll(disable)
         for (u32 u = 0u; u < 8u; u++) {
             const u8* wu = wp + u64(u) * 2048u;
-            trellis::wmma_frag wf0 = rocm_load_e4m3(wu), wf1 = rocm_load_e4m3(wu + 256u);
             const _Float16* xp = pre_p + u * 256u;
+            trellis::wmma_frag xh[NH];
 #pragma unroll
             for (u32 ti = 0u; ti < NH; ti++) {
                 if (FULL || ti < my_rem) {
-                    trellis::wmma_frag xh = *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
-                    acc0[ti] = trellis::wmma_f16(acc0[ti], xh, wf0); acc1[ti] = trellis::wmma_f16(acc1[ti], xh, wf1);
+                    xh[ti] = *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
+                }
+            }
+            trellis::wmma_frag wf0 = rocm_load_e4m3(wu), wf1 = rocm_load_e4m3(wu + 256u);
+#pragma unroll
+            for (u32 ti = 0u; ti < NH; ti++) {
+                if (FULL || ti < my_rem) {
+                    acc0[ti] = trellis::wmma_f16(acc0[ti], xh[ti], wf0);
+                    acc1[ti] = trellis::wmma_f16(acc1[ti], xh[ti], wf1);
                 }
             }
         }
@@ -376,6 +383,7 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
     }
 ROCM_PTR_DEF(rocm_pick_pmcgx_t, trellis::BOOK_PMCGX)
 ROCM_PTR_DEF(rocm_pick_mul1_t, trellis::BOOK_MUL1)
+ROCM_PTR_DEF(rocm_pick_p16_t, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_PTR_DEF
 
 // Computes one shared-expert BF16 slice into the shared partial slot.
@@ -568,6 +576,7 @@ extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_gen(
     }
 ROCM_GRP_DEF(rocm_pick_grp_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_GRP_DEF(rocm_pick_grp_mul1t, trellis::BOOK_MUL1)
+ROCM_GRP_DEF(rocm_pick_grp_p16t, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_GRP_DEF
 
 // Generic grouped decode sharing weights across up to eight rows.
@@ -776,6 +785,10 @@ ROCM_PF_BOOK_DEF(rocm_pick_pf16_mul1, 1u, trellis::BOOK_MUL1)
 ROCM_PF_BOOK_DEF(rocm_pick_pf32_mul1, 2u, trellis::BOOK_MUL1)
 ROCM_PF_BOOK_DEF(rocm_pick_pf64_mul1, 4u, trellis::BOOK_MUL1)
 ROCM_PF_BOOK_DEF(rocm_pick_pf128_mul1, 8u, trellis::BOOK_MUL1)
+ROCM_PF_BOOK_DEF(rocm_pick_pf16_p16, 1u, trellis::BOOK_PMUL1X_F16)
+ROCM_PF_BOOK_DEF(rocm_pick_pf32_p16, 2u, trellis::BOOK_PMUL1X_F16)
+ROCM_PF_BOOK_DEF(rocm_pick_pf64_p16, 4u, trellis::BOOK_PMUL1X_F16)
+ROCM_PF_BOOK_DEF(rocm_pick_pf128_p16, 8u, trellis::BOOK_PMUL1X_F16)
 ROCM_PF_GEN_DEF(rocm_pick_pf16_gen, 1u)
 ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)

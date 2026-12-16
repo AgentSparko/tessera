@@ -388,19 +388,38 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
             rocm_scale_acc8_vals(acc[ti], tmp, s0, s1);
         }
 #else
-#pragma clang loop unroll_count(2)
+#pragma clang loop unroll(disable)
         for (u32 u = 0u; u < 8u; u++) {
             const _Float16* xp = pre_p + u * 256u;
-            pf_frag xh[PRE_T];
+            pf_frag xh[PRE_T], nxh[PRE_T];
 #pragma unroll
-            for (u32 ti = 0u; ti < PRE_T; ti++) { if (full_m || ti < rem_t) xh[ti] = *reinterpret_cast<const pf_frag*>(xp + u64(ti) * SUB_ELEMS); }
+            for (u32 s = 0u; s < PRE_T; s++) {
+                if (full_m || s < rem_t) xh[s] = *reinterpret_cast<const pf_frag*>(xp + u64(s) * SUB_ELEMS);
+            }
             u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
             pf_frag wf = rocm_decode_wmma<K, BOOK>(raw, wm, lane, w_buf);
+            constexpr u32 NG = (NT + PRE_T - 1u) / PRE_T;
 #pragma unroll
-            for (u32 ti = 0u; ti < PRE_T; ti++) { if (full_m || ti < rem_t) acc[ti] = trellis::wmma_f16(acc[ti], xh[ti], wf); }
-            if constexpr (NT > PRE_T) {
+            for (u32 h = 0u; h < NG; h++) {
+                if constexpr (NG > 1u) {
+                    if (h + 1u < NG) {
 #pragma unroll
-                for (u32 ti = PRE_T; ti < NT; ti++) { if (full_m || ti < rem_t) acc[ti] = trellis::wmma_f16(acc[ti], *reinterpret_cast<const pf_frag*>(xp + u64(ti) * SUB_ELEMS), wf); }
+                        for (u32 s = 0u; s < PRE_T; s++) {
+                            u32 ti = (h + 1u) * PRE_T + s;
+                            if (full_m || ti < rem_t) {
+                                nxh[s] = *reinterpret_cast<const pf_frag*>(xp + u64(ti) * SUB_ELEMS);
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (u32 s = 0u; s < PRE_T; s++) {
+                    u32 ti = h * PRE_T + s;
+                    if (full_m || ti < rem_t) acc[ti] = trellis::wmma_f16(acc[ti], xh[s], wf);
+                    if constexpr (NG > 1u) {
+                        if (h + 1u < NG) xh[s] = nxh[s];
+                    }
+                }
             }
         }
 #endif
