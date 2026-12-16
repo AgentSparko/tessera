@@ -124,7 +124,7 @@ tessera_kernel_registry::knob_table! {
     long_verify_seen = LONG_VERIFY_SEEN, knob 64..=8192;
     waves_per_eu, knob 1..=3, unset;
     sunk_gc, knob 2..=8, unset;
-    sunk_gc = 4, chip "gfx1151";
+    sunk_gc = 8, chip "gfx1151";
 }
 
 tessera_device::device_module!(
@@ -180,7 +180,7 @@ fn pick_splits(
         (true, _, _, true) => (192usize, 32usize),
         (true, _, _, false) => (128, 32),
         (false, true, true, _) if seen >= 8192 => (256, 64),
-        (false, _, true, true) if compact => (64, 16),
+        (false, _, true, true) if compact => (64, 32),
         (false, _, true, true) => (128, 32),
         (false, _, _, true) => (128, 16),
         (false, _, _, false) => (80, 16),

@@ -305,7 +305,7 @@ fn decode_bounds_knobs() {
     let (p11, p12) = (plan(&gr, 2048, 1, 1, &rocm), plan(&gr, 2048, 1, 1, &rocm12));
     assert_eq!((splits(&p11, rc), splits(&p12, rc)), (8, 16));
     let k11 = step(&p11, rc).unwrap().kernel.source();
-    assert!(common::fixed_src(k11, Backend::Rocm).contains("DEC_SUNK_GC 4\n"));
+    assert!(common::fixed_src(k11, Backend::Rocm).contains("DEC_SUNK_GC 8\n"));
     // Plan Rows=4 drives rows= and chip= scoping on 2*Rows graph.
     let g2 = common::doubled_kept_graph(2, 8192, 64, 128);
     let sz2 = [(Context, 8192), (Rows, 4), (Segments, 1)];

@@ -192,6 +192,34 @@ TESSERA_FN float dec_rel_kb(const u8* rel_b, u32 dist, u32 rel_mode, u32 lane) {
 #endif
 }
 
+// Updates online softmax for one query head.
+template <u32 NC, u32 CW>
+TESSERA_FN void dec_score_head(
+    const float qv[NC][CW], float rv, const float kv[NC][CW], const float* rel_a,
+    u32 row, u32 kvh, u32 g0, u32 g, u32 gqa, u32 heads, u32 rel_win, u32 rel_mode,
+    bool has_rel, u32 dist, float kb, float sb, float& m_g, float& l_g, float& corr, float& wt) {
+    float dot = (has_rel && rel_mode > 0u) ? (rv * kb) : 0.0f;
+    #pragma unroll
+    for (u32 c = 0u; c < NC; c++) {
+        #pragma unroll
+        for (u32 i = 0u; i < CW; i++) {
+            dot = fmaf(qv[c][i], kv[c][i], dot);
+        }
+    }
+    float score = dec_warp_sum(dot) + sb;
+    if (has_rel && rel_mode == 0u) {
+        u64 list = u64(row) * heads + u64(kvh * gqa + g0 + g);
+        score += rel_a[list * rel_win + dist] * DEC_LOG2E;
+    }
+    bool dropped = dec_neg_inf_bits(score);
+    bool seen = dec_live(l_g);
+    float next = seen ? fmaxf(m_g, score) : score;
+    corr = seen ? dec_exp2(m_g - next) : 0.0f;
+    wt = dropped ? 0.0f : dec_exp2(score - next);
+    m_g = next;
+    l_g = fmaf(l_g, corr, wt);
+}
+
 // Updates online softmax for one key vector.
 template <u32 GC, u32 NC, u32 CW>
 TESSERA_FN void dec_score_k(
@@ -208,28 +236,9 @@ TESSERA_FN void dec_score_k(
         corr_g[g] = 1.0f;
         wt_g[g] = 0.0f;
         if (g < gn) {
-            float dot = (has_rel && rel_mode > 0u) ? (rv[g] * kb) : 0.0f;
-            #pragma unroll
-            for (u32 c = 0u; c < NC; c++) {
-                #pragma unroll
-                for (u32 i = 0u; i < CW; i++) {
-                    dot = fmaf(qv[g][c][i], kv[c][i], dot);
-                }
-            }
-            float score = dec_warp_sum(dot) + sb;
-            if (has_rel && rel_mode == 0u) {
-                u64 list = u64(row) * heads + u64(kvh * gqa + g0 + g);
-                score += rel_a[list * rel_win + dist] * DEC_LOG2E;
-            }
-            bool dropped = dec_neg_inf_bits(score);
-            bool seen = dec_live(l_g[g]);
-            float next = seen ? fmaxf(m_g[g], score) : score;
-            float corr = seen ? dec_exp2(m_g[g] - next) : 0.0f;
-            float wt = dropped ? 0.0f : dec_exp2(score - next);
-            m_g[g] = next;
-            l_g[g] = fmaf(l_g[g], corr, wt);
-            corr_g[g] = corr;
-            wt_g[g] = wt;
+            dec_score_head<NC, CW>(
+                qv[g], rv[g], kv, rel_a, row, kvh, g0, g, gqa, heads, rel_win, rel_mode,
+                has_rel, dist, kb, sb, m_g[g], l_g[g], corr_g[g], wt_g[g]);
         }
     }
 }
@@ -299,13 +308,27 @@ TESSERA_FN void dec_step_global(
     for (u32 c = 0u; c < NC; c++) dec_load<CW, KV_FMT>(k_src, kv_base + u64(c * 128u + lane * CW), kv[c]);
     #pragma unroll
     for (u32 c = 0u; c < NC; c++) dec_load<CW, KV_FMT>(v_src, kv_base + u64(c * 128u + lane * CW), vv[c]);
-    float corr_g[GC];
-    float wt_g[GC];
     float sb = dec_slot_bias(a, slot, t, kvh);
-    dec_score_k<GC, NC, CW>(
-        qv, rv, kv, a.rel_a, a.rel_b, row, pos, t, kvh, g0, gn, gqa, a.heads,
-        a.rel_win, a.rel_mode, sb, lane, m_g, l_g, corr_g, wt_g);
-    dec_accum_v<GC, NC, CW>(vv, gn, corr_g, wt_g, acc);
+    bool has_rel = (a.rel_win > 0u) && (t <= pos) && ((pos - t) < a.rel_win);
+    u32 dist = pos - t;
+    float kb = (has_rel && a.rel_mode > 0u && lane < DEC_REL_DIM)
+        ? dec_rel_kb(a.rel_b, dist, a.rel_mode, lane) : 0.0f;
+    #pragma unroll
+    for (u32 g = 0u; g < GC; g++) {
+        if (g < gn) {
+            float corr, wt;
+            dec_score_head<NC, CW>(
+                qv[g], rv[g], kv, a.rel_a, row, kvh, g0, g, gqa, a.heads, a.rel_win, a.rel_mode,
+                has_rel, dist, kb, sb, m_g[g], l_g[g], corr, wt);
+            #pragma unroll
+            for (u32 c = 0u; c < NC; c++) {
+                #pragma unroll
+                for (u32 i = 0u; i < CW; i++) {
+                    acc[g][c][i] = fmaf(vv[c][i], wt, acc[g][c][i] * corr);
+                }
+            }
+        }
+    }
 }
 
 template <u32 D>
