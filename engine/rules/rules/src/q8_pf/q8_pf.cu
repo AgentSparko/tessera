@@ -212,8 +212,6 @@ Q8PF_ENTRY(64)
 
 namespace {
 
-constexpr u32 Q8MPF_BM = 64u;
-constexpr u32 Q8MPF_BN = 128u;
 constexpr u32 Q8MPF_BK = 64u;
 
 TESSERA_FN u32 q8mpf_swiz(u32 idx) {
@@ -236,19 +234,19 @@ TESSERA_FN void q8mpf_swizzle(u32 group_m, u32& bm, u32& bn) {
     bm = m0 + (rem - bn * gm);
 }
 
-TESSERA_FN void q8mpf_stage_x(const float4 rx[4], short s_x[Q8MPF_BM][Q8MPF_BK], u32 tid) {
+template <u32 BM, u32 X_ROWS, u32 X_S>
+TESSERA_FN void q8mpf_stage_x(const float4 rx[X_S], short s_x[BM][Q8MPF_BK], u32 tid) {
     u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
 #pragma unroll
-    for (u32 s = 0u; s < 4u; s++) {
-        u32 rl = s * 16u + tr;
+    for (u32 s = 0u; s < X_S; s++) {
+        u32 rl = s * X_ROWS + tr;
         *reinterpret_cast<uint2*>(&s_x[rl][tc ^ q8mpf_swiz(rl)]) =
             make_uint2(q8pf_pack2(rx[s].x, rx[s].y), q8pf_pack2(rx[s].z, rx[s].w));
     }
 }
 
-}  // namespace
-
-extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
+template <u32 BM, u32 BN, u32 THREADS, u32 WARPS_N, u32 WM, u32 WN>
+TESSERA_FN void q8mpf_run(
     const float* __restrict__ x, u32 count, u32 m, u32 k, u32 group_m, u32 use_nt,
     const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2,
     const u8* __restrict__ w3, const u8* __restrict__ w4, const u8* __restrict__ w5,
@@ -285,20 +283,22 @@ extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
     u32 n = ns[idx], mode = mds[idx];
     float pa = as[idx], pb = bs[idx];
 
+    constexpr u32 X_ROWS = THREADS / 16u;
+    constexpr u32 X_S = BM / X_ROWS;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 r0 = bm * Q8MPF_BM, c0 = (bn - prev_t) * Q8MPF_BN, ng = k >> 5u;
-    u32 wm_id = warp >> 2u, wn_id = warp & 3u, lane16 = lane & 15u;
+    u32 r0 = bm * BM, c0 = (bn - prev_t) * BN, ng = k >> 5u;
+    u32 wm_id = warp / WARPS_N, wn_id = warp % WARPS_N, lane16 = lane & 15u;
     u32 sw = q8mpf_swiz(lane16);
     u32 cl = tid >> 1u, part = tid & 1u, col = c0 + cl, k0 = part << 5u;
     u32 rsw = q8mpf_swiz(cl);
 
-    v8f acc[2][2] = {};
-    alignas(16) __shared__ short s_x[Q8MPF_BM][Q8MPF_BK];
-    alignas(16) __shared__ short s_w[Q8MPF_BN][Q8MPF_BK];
+    v8f acc[WM][WN] = {};
+    alignas(16) __shared__ short s_x[BM][Q8MPF_BK];
+    alignas(16) __shared__ short s_w[BN][Q8MPF_BK];
 
     if (ng > 0u) {
-        bool full_m = (r0 + Q8MPF_BM <= m), full_n = (c0 + Q8MPF_BN <= n);
-        float4 rx[4];
+        bool full_m = (r0 + BM <= m), full_n = (c0 + BN <= n);
+        float4 rx[X_S];
         uint4 rw0 = make_uint4(0u, 0u, 0u, 0u), rw1 = make_uint4(0u, 0u, 0u, 0u);
         u16 rw_sc = 0u;
         u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
@@ -306,8 +306,8 @@ extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
         auto fetch = [&](u32 gb) {
             u32 kb = gb << 5u;
 #pragma unroll
-            for (u32 s = 0u; s < 4u; s++) {
-                u32 row = r0 + s * 16u + tr;
+            for (u32 s = 0u; s < X_S; s++) {
+                u32 row = r0 + s * X_ROWS + tr;
                 rx[s] = (full_m || row < m)
                     ? *reinterpret_cast<const float4*>(x + u64(row) * k + kb + tc)
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -325,7 +325,7 @@ extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
         };
 
         fetch(0u);
-        q8mpf_stage_x(rx, s_x, tid);
+        q8mpf_stage_x<BM, X_ROWS, X_S>(rx, s_x, tid);
         q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
         prim::lds_barrier();
 
@@ -333,11 +333,11 @@ extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
             if (g + 2u < ng) fetch(g + 2u);
 #pragma clang loop unroll(disable)
             for (u32 kk = 0u; kk < Q8MPF_BK; kk += 16u) {
-                prim::wmma_kstep<2u, 2u, true>(s_x, s_w, wm_id, wn_id, lane, sw, kk, acc);
+                prim::wmma_kstep<WM, WN, true>(s_x, s_w, wm_id, wn_id, lane, sw, kk, acc);
             }
             if (g + 2u < ng) {
                 prim::lds_barrier();
-                q8mpf_stage_x(rx, s_x, tid);
+                q8mpf_stage_x<BM, X_ROWS, X_S>(rx, s_x, tid);
                 q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
                 prim::lds_barrier();
             }
@@ -346,11 +346,11 @@ extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
 
     u32 half_r = lane >> 4u;
 #pragma unroll
-    for (u32 mi = 0u; mi < 2u; mi++) {
-        u32 rm = r0 + (wm_id * 2u + mi) * 16u;
+    for (u32 mi = 0u; mi < WM; mi++) {
+        u32 rm = r0 + (wm_id * WM + mi) * 16u;
 #pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++) {
-            u32 oc = c0 + (wn_id * 2u + ni) * 16u + lane16;
+        for (u32 ni = 0u; ni < WN; ni++) {
+            u32 oc = c0 + (wn_id * WN + ni) * 16u + lane16;
             if (oc < n) {
 #pragma unroll
                 for (u32 e = 0u; e < 8u; e++) {
@@ -368,6 +368,31 @@ extern "C" __global__ Q8PF_BOUNDS(256) void rocm_q8mpf_r64x128(
     }
 }
 
+}  // namespace
+
+#define Q8MPF_ENTRY(NAME, BM, BN, THREADS, WARPS_N, WM, WN)                                        \
+    extern "C" __global__ Q8PF_BOUNDS(THREADS) void NAME(                                          \
+        const float* __restrict__ x, u32 count, u32 m, u32 k, u32 group_m, u32 use_nt,             \
+        const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2,           \
+        const u8* __restrict__ w3, const u8* __restrict__ w4, const u8* __restrict__ w5,           \
+        float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,                    \
+        float* __restrict__ y3, float* __restrict__ y4, float* __restrict__ y5,                    \
+        u32 te0, u32 te1, u32 te2, u32 te3, u32 te4, u32 te5,                                      \
+        u32 n0, u32 n1, u32 n2, u32 n3, u32 n4, u32 n5,                                            \
+        u32 md0, u32 md1, u32 md2, u32 md3, u32 md4, u32 md5,                                      \
+        float a0, float a1, float a2, float a3, float a4, float a5,                                \
+        float b0, float b1, float b2, float b3, float b4, float b5) {                              \
+        q8mpf_run<BM##u, BN##u, THREADS##u, WARPS_N##u, WM##u, WN##u>(                             \
+            x, count, m, k, group_m, use_nt, w0, w1, w2, w3, w4, w5, y0, y1, y2, y3, y4, y5,       \
+            te0, te1, te2, te3, te4, te5, n0, n1, n2, n3, n4, n5, md0, md1, md2, md3, md4, md5,    \
+            a0, a1, a2, a3, a4, a5, b0, b1, b2, b3, b4, b5);                                       \
+    }
+
+Q8MPF_ENTRY(rocm_q8mpf_r64x128, 64, 128, 256, 4, 2, 2)
+Q8MPF_ENTRY(rocm_q8mpf_r16x64, 16, 64, 128, 4, 1, 1)
+Q8MPF_ENTRY(rocm_q8mpf_r16x32, 16, 32, 64, 2, 1, 1)
+
+#undef Q8MPF_ENTRY
 #undef Q8PF_ENTRY
 #undef Q8PF_BOUNDS
 

@@ -28,5 +28,35 @@
     "spread": [],
     "want": {"pick": {"kernel": "rocm_q8_multi_pf", "entry": "rocm_q8mpf_r64x128"}},
     "tol": {"abs": 0.015, "peak": 0.0}
+  },
+  {
+    "name": "rocm_q8_multi_pf_m8_r16x32",
+    "graph": {"multi": {"k": 192, "max_rows": 16, "outputs": [{"n": 256, "epi": "plain"}, {"n": 256, "epi": {"silu": 0.5}}, {"n": 144, "epi": "plain"}]}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "AMD Radeon 8060S", "units": 40, "bandwidth": 256000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "q8_0", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "rocm_q8_multi_pf", "entry": "rocm_q8mpf_r16x32"}},
+    "tol": {"abs": 0.015, "peak": 0.0}
+  },
+  {
+    "name": "rocm_q8_multi_pf_m8_r16x64",
+    "graph": {"multi": {"k": 256, "max_rows": 16, "outputs": [{"n": 1024, "epi": "plain"}, {"n": 1024, "epi": {"silu": 1.0}}, {"n": 512, "epi": {"sig": [1.0, 2.0]}}]}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "AMD Radeon 8060S", "units": 40, "bandwidth": 256000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "q8_0", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "rocm_q8_multi_pf", "entry": "rocm_q8mpf_r16x64"}},
+    "tol": {"abs": 0.015, "peak": 0.0}
   }
 ]
