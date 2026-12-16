@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.8.2](https://github.com/kindlingai/tessera/compare/v0.8.1...v0.8.2) (2026-12-16)
+
+
+### Features
+
+* **metal-linear:** add knob-gated int8 activation prefill for pmul1x-f16 on Metal 4 tensor ops ([#3050](https://github.com/kindlingai/tessera/issues/3050)) ([575ddf7](https://github.com/kindlingai/tessera/commit/575ddf73e3a9cddb6d768845785bd87d49a00a92))
+* **speculate,serve:** support guided decoding over ranked speculative decoding ([#3348](https://github.com/kindlingai/tessera/issues/3348)) ([57ed181](https://github.com/kindlingai/tessera/commit/57ed181f380e399621175c487de734bb5d033e84))
+
+
+### Bug Fixes
+
+* **checkpoint:** compose sign-flip vocab overrides with manifest overlays ([#3344](https://github.com/kindlingai/tessera/issues/3344)) ([1aee761](https://github.com/kindlingai/tessera/commit/1aee76118144e95a6905034370dad89b8c112496))
+* **cuda-trellis-a8:** report A8 entry names, check dense A8 on sm_86, and keep A8 when MXFP8 can't serve the width ([#3054](https://github.com/kindlingai/tessera/issues/3054)) ([47ba65a](https://github.com/kindlingai/tessera/commit/47ba65a2d260b4c865474b39fd8e2a9ecc965774))
+* **host:** gather helpers once per form in helpers_read_exact_bytes ([#3350](https://github.com/kindlingai/tessera/issues/3350)) ([574af00](https://github.com/kindlingai/tessera/commit/574af00185584c0dabceb9e5090e5f3300bf9d32))
+* **recipe:** lease, renew, and release model-loader requests ([#3343](https://github.com/kindlingai/tessera/issues/3343)) ([d615350](https://github.com/kindlingai/tessera/commit/d615350e419e9cdae09914bf772b6bd2d22b945c))
+* **routes:** accept numeric strings for thinking_budget ([#3347](https://github.com/kindlingai/tessera/issues/3347)) ([8a336a1](https://github.com/kindlingai/tessera/commit/8a336a1d1379d8eb1ebc05d04a526d75d20d56a7))
+* **speech:** read the admitted slot from the trace in sched_flow ([#3349](https://github.com/kindlingai/tessera/issues/3349)) ([36eb6ea](https://github.com/kindlingai/tessera/commit/36eb6ea85ed6bc4019a7c059b53dd550a2ef3dc4))
+
+
+### Performance
+
+* **cuda-trellis-a8:** stream the int8 K loop and stage block-scale weights in registers ([#3058](https://github.com/kindlingai/tessera/issues/3058)) ([949a598](https://github.com/kindlingai/tessera/commit/949a598ac521868e0325d453343ee65d03660f27))
+
 ## [0.8.1](https://github.com/kindlingai/tessera/compare/v0.8.0...v0.8.1) (2026-12-15)
 
 
