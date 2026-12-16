@@ -1,15 +1,18 @@
 //! End-to-end MLA tree-mask verification and snapshot KV compaction parity.
 
 use tessera_engine::testing::{argmax_rows, open_engine, row};
-use tessera_engine::{Engine, Row};
+use tessera_engine::{Engine, Error, Row};
 use tessera_engine_hooks::{Hooks, Pick, VerifyOut};
-use tessera_graph::Graph;
+use tessera_graph::{
+    DType, Dim, DimExpr, DimName, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType,
+};
 use tessera_interp::Tensor;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{Pins, Recipe, Settings, kept};
 use tessera_models::mla::{self, Config, RotatedMoe};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
+use tessera_trace::{Act, Linear, Model};
 
 fn make_meta(base: u32, parents: &[i32]) -> Vec<u32> {
     let mut masks = vec![0u64; parents.len()];
@@ -201,4 +204,197 @@ fn mla_tree_parity() {
         check_tree_layout(&settings, kept::DENSE);
         check_tree_layout(&settings, &kept::PAGED16);
     }
+}
+
+fn stateful_tree_graph() -> Graph {
+    use DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs, Vocab};
+    let [taps, hist] = ["Taps", "Hist"].map(DimName::named);
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 1),
+        Dim::bounded(Rows, 32),
+        Dim::bounded(Context, 32),
+        Dim::fixed(Vocab, 16),
+        Dim::fixed(Hidden, 8),
+        Dim::fixed(Heads, 2),
+        Dim::fixed(HeadDim, 4),
+        Dim::fixed(taps, 4),
+        Dim::fixed(hist, 3),
+    ]);
+    let w = |name: &str, ds: [DimName; 2]| {
+        m.weight(
+            &[PathSeg::Field(name.into())],
+            TensorType::new(ds, DType::F32),
+        )
+    };
+    let (emb, cw) = (w("emb", [Vocab, Hidden]), w("cw", [Hidden, taps]));
+    let [wq, wk, wv, wd] = ["wq", "wk", "wv", "wd"].map(|n| Linear::of(w(n, [Hidden, Hidden])));
+    let (wr, lm) = (
+        Linear::of(w("wr", [Heads, Hidden])),
+        Linear::of(w("lm", [Vocab, Hidden])),
+    );
+    let conv_st = m.kept(TensorType::new([Seqs, hist, Hidden], DType::F32));
+    let delta_st = m.kept(TensorType::new([Seqs, Heads, HeadDim, HeadDim], DType::F32));
+    let kv_ty = TensorType::new([Seqs, Context, Heads, HeadDim], DType::F32);
+    let (kv_k, kv_v) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
+    let port = |role, ds: &[DimName]| Port {
+        role,
+        ty: TensorType::new(
+            ds.iter().copied().map(Into::into).collect::<Vec<_>>(),
+            DType::U32,
+        ),
+    };
+    let layer = |toks: &tessera_trace::Tensor,
+                 sl: &tessera_trace::Tensor,
+                 po: &tessera_trace::Tensor,
+                 tree: Option<(&tessera_trace::Tensor, &tessera_trace::Tensor)>| {
+        let x = emb.gather(toks);
+        let c = match tree {
+            Some((_, pa)) => x.conv_tree_rows_raw(&cw, 1, &conv_st, [sl, po, pa]),
+            None => x.conv_rows_dynamic(&cw, 1, &conv_st, [sl, po]),
+        };
+        let q = c.matmul(&wq).reshape([Rows, Heads, HeadDim]);
+        let k = c.matmul(&wk).reshape([Rows, Heads, HeadDim]);
+        let v = c.matmul(&wv).reshape([Rows, Heads, HeadDim]);
+        let dc = c
+            .matmul(&wd)
+            .reshape([Rows, Heads, HeadDim])
+            .act(Act::Sigmoid)
+            .scale(-0.5);
+        let rt = c.matmul(&wr).act(Act::Sigmoid);
+        let d = match tree {
+            Some((_, pa)) => {
+                m.delta_tree_rows(0.5, &delta_st, [&q, &k, &v], [&dc, &rt], [sl, po, pa])
+            }
+            None => m.delta_rows(0.5, &delta_st, [&q, &k, &v], [&dc, &rt], [sl, po]),
+        };
+        let (ka, va) = (k.append(&kv_k, [sl, po]), v.append(&kv_v, [sl, po]));
+        let a = match tree {
+            Some((meta, _)) => m.attend_tree_rows(
+                Mask::Causal,
+                0.5,
+                [&q, &ka, &va],
+                [sl, po],
+                [None, None],
+                meta,
+            ),
+            None => m.attend_rows(Mask::Causal, 0.5, [&q, &ka, &va], [sl, po], None),
+        };
+        d.add(&a).reshape([Rows, Hidden]).matmul(&lm)
+    };
+    let e0 = m.entry_many(
+        EntryKind::Step,
+        &[
+            port(Role::Tokens, &[Rows]),
+            port(Role::Positions, &[Rows]),
+            port(Role::Slots, &[Rows]),
+        ],
+    );
+    let o0 = layer(&e0[0], &e0[2], &e0[1], None);
+    let _ = m.finish([(Role::Logits, &o0)]);
+    let e1 = m.entry_many(
+        EntryKind::Step,
+        &[
+            port(Role::Tokens, &[Rows]),
+            port(Role::Positions, &[Rows]),
+            port(Role::Slots, &[Rows]),
+            port(Role::RopePositions, &[Rows]),
+            Port {
+                role: Role::TreeMeta,
+                ty: TensorType::new(vec![DimExpr::from(Rows), DimExpr::Const(3)], DType::U32),
+            },
+            port(Role::TreeParents, &[Rows]),
+        ],
+    );
+    let o1 = layer(&e1[0], &e1[2], &e1[1], Some((&e1[4], &e1[5])));
+    let _ = m.finish([(Role::Logits, &o1)]);
+    let [cs, csrc, cdst] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Slots, &[Rows]),
+            port(Role::CompactSrc, &[Rows]),
+            port(Role::CompactDst, &[Rows]),
+        ],
+    );
+    let c0 = m.compact_kept(&kv_k, &cs, &csrc, &cdst);
+    let c1 = m.compact_kept(&kv_v, &cs, &csrc, &cdst);
+    m.finish([(Role::CompactDst, &c0), (Role::CompactDst, &c1)])
+}
+
+#[test]
+fn stateful_tree_verify() {
+    let g = stateful_tree_graph();
+    let (w, ctx) = (weights(&g, &mut Noise(41)), 32usize);
+    let settings = Settings {
+        backend: tessera_lower::Pick::Cpu,
+        ..Default::default()
+    };
+    let recipe = Recipe {
+        pins: Pins::all(F32_FORM),
+        kept: kept::DENSE,
+        ..Recipe::default()
+    };
+    let (prompt, base) = ([3u32, 9, 4, 11, 2, 7], 6u32);
+    let parents = [-1i32, 0, 0, 1, 1, 2, 4];
+    let depths = [0u32, 1, 1, 2, 2, 2, 3];
+    let tokens = [5u32, 12, 14, 1, 8, 6, 13];
+    let tr = rows_at(&tokens, base);
+    let rp: Vec<u32> = depths.iter().map(|&d| base + d).collect();
+    let meta = make_meta(base, &parents);
+    let hp = vec![Pick::Host; tokens.len()];
+
+    let mut eng = open_engine(&g, &w, ctx, &recipe, &settings);
+    assert!(eng.stateful() && eng.has_tree_verify());
+    eng.fill(&rows_at(&prompt, 0)).unwrap();
+    // Reject trees wider than 64 nodes before lowering.
+    let too_many: Vec<Row> = (0..65).map(|i| row(0, i % 16, i % 32)).collect();
+    let err = eng.step_tree_verify(
+        &too_many,
+        &vec![0; 65],
+        &vec![0; 65 * 3],
+        &vec![Pick::Host; 65],
+        false,
+    );
+    assert!(matches!(err, Err(Error::Rows)));
+
+    let (VerifyOut::Logits(tl, vocab), _) =
+        eng.step_tree_verify(&tr, &rp, &meta, &hp, false).unwrap()
+    else {
+        panic!("expected host logits");
+    };
+    let branches: [&[usize]; 3] = [&[0, 1, 4, 6], &[0, 1, 3], &[0, 2, 5]];
+    let mut ref_a = None;
+    for (bi, &path) in branches.iter().enumerate() {
+        let mut re = open_engine(&g, &w, ctx, &recipe, &settings);
+        re.fill(&rows_at(&prompt, 0)).unwrap();
+        for (d, &node) in path.iter().enumerate() {
+            let (rl, _) = re
+                .last_logits(&[row(0, tokens[node], base + d as u32)])
+                .unwrap();
+            let le = max_diff(&tl[node * vocab..(node + 1) * vocab], &rl);
+            assert!(le <= 1e-4, "branch {bi} node {node}: diff={le}");
+        }
+        if bi == 0 {
+            ref_a = Some(re);
+        }
+    }
+    // Commit branch A, compact KV, then check follow-up tokens.
+    let keep_a = [true, true, false, false, true, false, true];
+    eng.commit_rows(&keep_a).unwrap();
+    let (s4, d4) = (
+        [base, base + 1, base + 4, base + 6],
+        [base, base + 1, base + 2, base + 3],
+    );
+    eng.compact_kv(&[0; 4], &s4, &d4).unwrap();
+    let mut ref_a = ref_a.unwrap();
+    for (k, &tok) in [10u32, 15, 4].iter().enumerate() {
+        let r = [row(0, tok, base + 4 + k as u32)];
+        let ((gl, _), (wl, _)) = (eng.last_logits(&r).unwrap(), ref_a.last_logits(&r).unwrap());
+        assert!(max_diff(&gl, &wl) <= 1e-4 && argmax_rows(&gl, vocab) == argmax_rows(&wl, vocab));
+    }
+    // Compacting KV before commit marks verified state stale.
+    let mut stale = open_engine(&g, &w, ctx, &recipe, &settings);
+    stale.fill(&rows_at(&prompt, 0)).unwrap();
+    stale.step_tree_verify(&tr, &rp, &meta, &hp, false).unwrap();
+    stale.compact_kv(&[0; 4], &s4, &d4).unwrap();
+    assert!(matches!(stale.commit_rows(&keep_a), Err(Error::Wire)));
 }
