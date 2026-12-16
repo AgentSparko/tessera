@@ -39,6 +39,7 @@ pub(crate) mod tuned;
 mod tuned_test;
 mod verified;
 mod wire;
+use guided::MtpRound;
 use preempt::{PausedActive, PausedPrefill};
 pub(crate) use tessera_engine_hooks::notify_kept;
 pub use verified::{KeepRule, Verified};
@@ -189,11 +190,13 @@ impl<'a> BatchCore<'a> {
         let (mut request, sink) = self.waiting.remove(idx).expect("waiting request");
         tessera_engine_settings::metrics::PROMPT.add(request.tokens.len() as u64);
         request.sampling = request.sampling.seeded();
+        let guided = request.is_guided();
         Admitted {
             slot,
             adopt,
             request,
             sink: Some(sink),
+            guided,
         }
     }
 
@@ -324,39 +327,13 @@ pub(crate) struct DraftJob {
     pub(crate) avail: usize,
 }
 
-/// MTP rows to write: index, row offset, start, tokens.
-pub(crate) type MtpEnd = (usize, usize, u32, Vec<u32>);
-
-/// Verified slots of one MTP round, sorted by next step.
-pub(crate) struct MtpRound {
-    pub(crate) jobs: Vec<DraftJob>,
-    pub(crate) finished: Vec<bool>,
-    pub(crate) keep: Vec<bool>,
-    pub(crate) ends: Vec<MtpEnd>,
-    pub(crate) flush: Vec<MtpEnd>,
-    /// Idle slots write MTP rows now, not only on reuse.
-    pub(crate) flush_idle: bool,
-}
-
-impl MtpRound {
-    pub(crate) fn new(slots: usize, rows: usize, flush_idle: bool) -> Self {
-        Self {
-            jobs: Vec::with_capacity(slots),
-            finished: vec![false; slots],
-            keep: vec![false; rows],
-            ends: Vec::new(),
-            flush: Vec::new(),
-            flush_idle,
-        }
-    }
-}
-
 /// Newly admitted session synchronized across ranks.
 pub struct Admitted {
     pub slot: u32,
     pub adopt: ExactAdopt,
     pub request: Request,
     pub sink: Option<Sink>,
+    pub guided: bool,
 }
 
 /// MTP state of one prefilling prompt.
@@ -510,7 +487,7 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         if r.has_paused() {
             return Vec::new();
         }
-        if r.core.target.rank().is_some() || r.draft.dual.is_some() {
+        if r.draft.dual.is_some() {
             r.core.waiting.retain_mut(|(req, sink)| {
                 if req.guide.is_some() || req.min_tokens > 0 {
                     let _ = sink(Event::Done(Reason::Guide));
@@ -633,7 +610,7 @@ impl BatchMtp<'_> {
             let reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
             let mut owned = !follower;
             let res = if (item.request.guide.is_some() || item.request.min_tokens > 0)
-                && (self.core.target.rank().is_some() || self.draft.dual.is_some())
+                && self.draft.dual.is_some()
             {
                 Err(Error::Guided)
             } else {
@@ -667,8 +644,13 @@ impl BatchMtp<'_> {
                 }
             };
             notify_kept(&mut item.sink, skip);
-            let (guided, sampler, emitted, cancelled, early) =
-                guided::settle_admitted(&mut item.request, &mut item.sink, self.core.max_ctx);
+            let (guided, sampler, emitted, cancelled, early) = crate::guided_wire::sync_admit(
+                self.core.target,
+                item.guided,
+                &mut item.request,
+                &mut item.sink,
+                self.core.max_ctx,
+            )?;
             if early.is_some() || (self.core.target.rank().is_none() && cancelled) {
                 done.push(item.slot);
                 continue;

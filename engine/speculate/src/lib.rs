@@ -5,6 +5,7 @@ mod batch_dual;
 mod batch_spec;
 mod dfly_draft;
 mod dual;
+mod guided_wire;
 mod mtp_draft;
 mod solo;
 mod spec_loop;

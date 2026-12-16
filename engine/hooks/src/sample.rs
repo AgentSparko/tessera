@@ -182,6 +182,19 @@ impl Sampler {
         })
     }
 
+    /// Current PRNG and Gumbel counters for cross-rank sync.
+    pub fn cursor(&self) -> (u64, u64) {
+        (self.state, self.gumbel.map_or(0, |(_, pos)| pos))
+    }
+
+    /// Sets PRNG and Gumbel counters from rank 0.
+    pub fn set_cursor(&mut self, (state, pos): (u64, u64)) {
+        self.state = state;
+        if let Some((seed, _)) = self.gumbel {
+            self.gumbel = Some((seed, pos));
+        }
+    }
+
     /// Draws one token from `w`, advancing the active PRNG stream.
     pub(crate) fn draw_next(&mut self, w: &Weights) -> u32 {
         if let Some((seed, pos)) = &mut self.gumbel {

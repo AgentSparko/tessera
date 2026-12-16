@@ -58,8 +58,8 @@ pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_de
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{
-    SlotSnaps, StateOp, check_launch_head, decode_launch, decode_state_frame, encode_launch,
-    encode_state_frame, release_snaps, snap_need, state_ops_fit,
+    SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
+    encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
 };
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 pub use visual::match_key;
@@ -260,6 +260,11 @@ impl Request {
         self.sampling.greedy() && self.logprobs.is_none() && self.think.is_none()
     }
 
+    /// True when the request carries a guide or stop hold.
+    pub fn is_guided(&self) -> bool {
+        self.guide.is_some() || (self.min_tokens > 0 && !self.stop.is_empty())
+    }
+
     /// Writes the fields follower ranks decode with.
     pub fn encode(&self, w: &mut Writer) {
         let mut think = Vec::new();
@@ -275,6 +280,7 @@ impl Request {
             think_phase.push(u32::from(p.inside));
         }
         w.u32(self.max_tokens as u32)
+            .u32(self.min_tokens as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think)
@@ -287,7 +293,8 @@ impl Request {
 
     /// A request that `encode` wrote.
     pub fn decode(r: &mut Reader) -> Option<Self> {
-        let (max_tokens, tokens, stop) = (r.u32()? as usize, r.u32s()?, r.u32s()?);
+        let (max_tokens, min_tokens) = (r.u32()? as usize, r.u32()? as usize);
+        let (tokens, stop) = (r.u32s()?, r.u32s()?);
         let raw_think = r.u32s()?;
         let think = if raw_think.is_empty() {
             None
@@ -326,6 +333,7 @@ impl Request {
         };
         Some(Self {
             max_tokens,
+            min_tokens,
             tokens,
             stop,
             think,

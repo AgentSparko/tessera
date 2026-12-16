@@ -656,6 +656,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             adopt: told,
             mut request,
             mut sink,
+            guided: has_guide,
         } = item;
         let limit = if r.core.target.has_slot_visual(slot) {
             0
@@ -686,8 +687,13 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let target = &mut *r.core.target;
         r.draft.snaps.adopt(target, slot, adopt, &tokens[..skip])?;
         notify_kept(&mut sink, skip);
-        let (guided, sampler, emitted, cancelled, early) =
-            guided::settle_admitted(&mut request, &mut sink, r.core.max_ctx);
+        let (guided, sampler, emitted, cancelled, early) = crate::guided_wire::sync_admit(
+            r.core.target,
+            has_guide,
+            &mut request,
+            &mut sink,
+            r.core.max_ctx,
+        )?;
         if early.is_some() || (r.core.target.rank().is_none() && cancelled) {
             return Ok(None);
         }

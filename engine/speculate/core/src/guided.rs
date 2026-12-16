@@ -127,6 +127,7 @@ pub struct GuidedSeq {
     stop: Vec<u32>,
     min_left: usize,
     forks: bool,
+    remote: bool,
     queue: Vec<u32>,
     next: Rules,
 }
@@ -150,9 +151,29 @@ impl GuidedSeq {
             stop,
             min_left: if hold { request.min_tokens } else { 0 },
             forks,
+            remote: false,
             queue: Vec::new(),
             next: (Allowed::Any, Vec::new()),
         })
+    }
+
+    /// Creates a follower mirror controlled by rank 0.
+    pub fn remote() -> Self {
+        Self {
+            guide: None,
+            stop: Vec::new(),
+            min_left: 0,
+            forks: false,
+            remote: true,
+            queue: Vec::new(),
+            next: (Allowed::Any, Vec::new()),
+        }
+    }
+
+    /// Updates a follower mirror's forced queue and speculate flag.
+    pub fn set_remote(&mut self, queue: Vec<u32>, can_spec: bool) {
+        self.queue = queue;
+        self.forks = can_spec;
     }
 
     /// Forced tokens queued for the next verify pass.
@@ -187,6 +208,9 @@ impl GuidedSeq {
 
     /// Whether the guide can speculate drafts on `target` now.
     pub fn can_speculate(&self, target: &dyn Hooks, host_logits: bool) -> bool {
+        if self.remote {
+            return self.forks && self.queue.is_empty();
+        }
         self.queue.is_empty()
             && self.forks
             && (host_logits || target.on_device(&self.greedy_next(target.words())))
@@ -447,14 +471,47 @@ pub struct GuidedSlot<'a> {
     pub guided: Option<&'a GuidedSeq>,
 }
 
-/// Packs guided and unguided active slots into one verify batch.
-pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> GuidedBatch {
-    let mut plans = Vec::with_capacity(slots.len());
+/// Builds a `GuidedBatch` from slot cursors and verify plans.
+pub fn batch_from_plans(slots: &[(u32, usize, u32)], plans: Vec<GuidedVerify>) -> GuidedBatch {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(slots.len());
     let mut pick_rows = Vec::new();
     let mut pick_rules = Vec::new();
     let mut pick_counts = Vec::with_capacity(slots.len());
+    for (&(slot, start, anchor), gv) in slots.iter().zip(&plans) {
+        let off = rows.len();
+        let k = gv.plan.tokens.len();
+        spans.push((off, k));
+        for (idx, token) in [anchor]
+            .into_iter()
+            .chain(gv.plan.tokens.iter().copied())
+            .enumerate()
+        {
+            rows.push(Row {
+                slot,
+                token,
+                position: (start + idx) as u32,
+            });
+        }
+        let (pr, prules) = gv.plan.pick_rows(off);
+        pick_counts.push(pr.len());
+        pick_rows.extend(pr);
+        pick_rules.extend(prules);
+    }
+    GuidedBatch {
+        plans,
+        rows,
+        spans,
+        pick_rows,
+        pick_rules,
+        pick_counts,
+    }
+}
+
+/// Packs guided and unguided active slots into one verify batch.
+pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> GuidedBatch {
+    let mut plans = Vec::with_capacity(slots.len());
+    let mut cursors = Vec::with_capacity(slots.len());
     for s in slots {
         let gv = match s.guided {
             Some(g) => {
@@ -480,34 +537,10 @@ pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> Guided
                 }
             }
         };
-        let off = rows.len();
-        let k = gv.plan.tokens.len();
-        spans.push((off, k));
-        for (idx, token) in [s.anchor]
-            .into_iter()
-            .chain(gv.plan.tokens.iter().copied())
-            .enumerate()
-        {
-            rows.push(Row {
-                slot: s.slot,
-                token,
-                position: (s.start + idx) as u32,
-            });
-        }
-        let (pr, prules) = gv.plan.pick_rows(off);
-        pick_counts.push(pr.len());
-        pick_rows.extend(pr);
-        pick_rules.extend(prules);
+        cursors.push((s.slot, s.start, s.anchor));
         plans.push(gv);
     }
-    GuidedBatch {
-        plans,
-        rows,
-        spans,
-        pick_rows,
-        pick_rules,
-        pick_counts,
-    }
+    batch_from_plans(&cursors, plans)
 }
 
 /// Splits lengths into contiguous ranges summing within `cap`.

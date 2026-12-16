@@ -195,6 +195,21 @@ pub(super) struct Begin<'a> {
     pub steps: Steps,
 }
 
+/// Resolves guided mode and graph steps for speculative serving.
+pub(super) fn guided_steps(
+    refuse_guided: bool,
+    guided: bool,
+) -> Result<(Option<&'static str>, Steps), String> {
+    let mode = refuse_guided.then_some("batched speculative decoding");
+    if let Some(mode) = mode
+        && guided
+    {
+        return Err(format!("{mode} cannot combine with --guided"));
+    }
+    let steps = if guided { Steps::Masked } else { Steps::Plain };
+    Ok((mode, steps))
+}
+
 /// Refuses flags speculation cannot honor, then joins the ranks.
 pub(super) fn begin<'a>(
     load: &'a Load,
@@ -207,17 +222,7 @@ pub(super) fn begin<'a>(
     if super::bounded::config(load.options)?.is_some() {
         return Err("--bounded-kv does not combine with --draft or --mtp".into());
     }
-    let mode = match (refuse_guided, load.options.ranks.alone()) {
-        (true, _) => Some("batched speculative decoding"),
-        (false, false) => Some("speculative decoding over ranks"),
-        (false, true) => None,
-    };
-    let guided = load.on("--guided");
-    if let Some(mode) = mode
-        && guided
-    {
-        return Err(format!("{mode} cannot combine with --guided"));
-    }
+    let (mode, steps) = guided_steps(refuse_guided, load.on("--guided"))?;
     let start = Instant::now();
     let o = load.options;
     let links = o
@@ -229,11 +234,11 @@ pub(super) fn begin<'a>(
         rules: user_rules(settings)?,
         manifest: load.given("--manifest"),
         mode,
-        steps: if guided { Steps::Masked } else { Steps::Plain },
+        steps,
     })
 }
 
-/// The front for `target`, with guides when serving solo.
+/// The front for `target`, with guides on rank 0.
 pub(super) fn front(
     load: &Load,
     mode: Option<&'static str>,
@@ -243,6 +248,7 @@ pub(super) fn front(
 ) -> Result<Generate, String> {
     let steer = match mode {
         Some(mode) => Steer::Unguided(mode),
+        None if load.options.ranks.follows() => Steer::Guided(None),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
     let o = load.options;

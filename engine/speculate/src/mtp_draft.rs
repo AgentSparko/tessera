@@ -82,7 +82,7 @@ fn run_mtp_req(
 ) -> Result<SpecStats, Error> {
     let scfg = policy
         .suffix
-        .when(req.request.guide.is_none() && req.request.min_tokens == 0);
+        .when(!req.guided && req.request.min_tokens == 0);
     let mut solo = MtpSolo {
         hidden: drafter.hidden(),
         max_ctx: target.context().min(drafter.context()),

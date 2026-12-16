@@ -270,7 +270,9 @@ pub(crate) fn encode_round(
         .u32s(cancelled)
         .u32(admitted.len() as u32);
     for a in admitted {
-        w.u32(a.slot).u32(a.adopt.skip as u32);
+        w.u32(a.slot)
+            .u32(a.adopt.skip as u32)
+            .u32(u32::from(a.guided));
         a.request.encode(&mut w);
     }
     match timing {
@@ -306,12 +308,18 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
         (r.u32()?, r.u32()? as usize, r.u32s()?, r.u32()? as usize);
     let mut admitted = Vec::with_capacity(n);
     for _ in 0..n {
-        let (slot, skip, request) = (r.u32()?, r.u32()? as usize, Request::decode(&mut r)?);
+        let (slot, skip, guided, request) = (
+            r.u32()?,
+            r.u32()? as usize,
+            r.u32()? != 0,
+            Request::decode(&mut r)?,
+        );
         admitted.push(Admitted {
             slot,
             adopt: ExactAdopt::plain(slot, skip),
             request,
             sink: None,
+            guided,
         });
     }
     let timing = match r.u32()? {

@@ -12,12 +12,15 @@ fn top_k_saturates() {
         ..Sampling::default()
     };
     let request = Request {
+        min_tokens: 5,
         sampling,
         ..Request::default()
     };
     let mut w = Writer(Vec::new());
     request.encode(&mut w);
-    let got = Request::decode(&mut Reader(&w.0)).unwrap().sampling;
+    let decoded = Request::decode(&mut Reader(&w.0)).unwrap();
+    assert_eq!(decoded.min_tokens, 5);
+    let got = decoded.sampling;
     assert_eq!(got.top_k, u32::MAX as usize);
     // Rank 0 and a follower draw the same ids.
     let draw = |s: Sampling| {
@@ -71,6 +74,12 @@ fn state_ops_roundtrip() {
         Head::Sparse(vec![2, 3], 2),
         Head::Edited(vec![1], vec![4, 5, 6], 1),
     ] {
+        let mut hw = Writer(Vec::new());
+        crate::encode_head(&mut hw, &head);
+        let got = crate::decode_head(&mut Reader(&hw.0)).unwrap();
+        let mut hw2 = Writer(Vec::new());
+        crate::encode_head(&mut hw2, &got);
+        assert_eq!(hw.0, hw2.0);
         let mut bytes = enc(&row, &[0], head, &ops);
         assert_eq!(decode_launch(&bytes).unwrap().state_ops, ops);
         bytes.push(0);

@@ -109,3 +109,15 @@ fn retune_target_paths() {
     assert_eq!(r["recipe"], serde_json::json!(cur));
     assert!(t.apply(ok).unwrap_err().contains("worker stopped"));
 }
+#[test]
+fn ranked_guided_steps() {
+    use super::draft::guided_steps;
+    use tessera_engine::Steps;
+    assert_eq!(guided_steps(false, true), Ok((None, Steps::Masked)));
+    assert_eq!(guided_steps(false, false), Ok((None, Steps::Plain)));
+    assert_eq!(
+        guided_steps(true, false),
+        Ok((Some("batched speculative decoding"), Steps::Plain))
+    );
+    assert!(guided_steps(true, true).is_err());
+}

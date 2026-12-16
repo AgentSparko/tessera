@@ -14,3 +14,13 @@ fn stateful_guided_dflash() {
 fn unguided_host_penalties() {
     tessera_speculate_cases::testing::guided::unguided_host_penalties();
 }
+
+#[test]
+fn ranked_guided_dflash() {
+    tessera_speculate_cases::testing::guided::ranked_guided_dflash();
+}
+
+#[test]
+fn ranked_guided_mtp() {
+    tessera_speculate_cases::testing::guided::ranked_guided_mtp();
+}

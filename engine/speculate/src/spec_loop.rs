@@ -78,6 +78,7 @@ macro_rules! spec_entry {
                     )?
                 )?
                 let mut $req = $crate::solo::SpecReq {
+                    guided: request.is_guided(),
                     request,
                     chunk: $this.prefill_chunk,
                     gumbel,
@@ -144,7 +145,7 @@ impl<'a> DFlashCtx<'a> {
             c.budget > 1
                 && t.has_tree_verify()
                 && (dr.has_lattice() || dr.has_logits())
-                && req.request.guide.is_none()
+                && !req.guided
                 && req.request.min_tokens == 0
         });
         let draft_off = pol.draft_off;
@@ -155,7 +156,7 @@ impl<'a> DFlashCtx<'a> {
             overlap,
             draft_off,
             tree,
-            timing: DFlashTiming::new(t.rank(), req.request.guide.is_some(), policy),
+            timing: DFlashTiming::new(t.rank(), req.guided, policy),
             last_anchor: None,
         }
     }
@@ -548,9 +549,7 @@ pub(crate) fn run_dflash_req(
     (mut pol, overlap): (MtpPolicy, bool),
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
-    pol.suffix = pol
-        .suffix
-        .when(req.request.guide.is_none() && req.request.min_tokens == 0);
+    pol.suffix = pol.suffix.when(!req.guided && req.request.min_tokens == 0);
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);

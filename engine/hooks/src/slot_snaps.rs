@@ -419,6 +419,44 @@ pub struct ToldLaunch {
     pub state_ops: Vec<StateOp>,
 }
 
+/// Encodes `head` into `w` for follower ranks.
+pub fn encode_head(w: &mut tessera_engine_comm::Writer, head: &crate::Head) {
+    match head {
+        crate::Head::Full(None) => {
+            w.u32(0);
+        }
+        crate::Head::Full(Some(masks)) => {
+            w.u32(1).u32s(masks);
+        }
+        crate::Head::Sparse(ids, k) => {
+            w.u32(2).u32(*k as u32).u32s(ids);
+        }
+        crate::Head::Edited(masks, edits, k) => {
+            w.u32(3).u32(*k as u32).u32s(masks).u32s(edits);
+        }
+    }
+}
+
+/// Decodes a `Head` written by `encode_head`.
+pub fn decode_head(r: &mut tessera_engine_comm::Reader) -> Option<crate::Head> {
+    match r.u32()? {
+        0 => Some(crate::Head::Full(None)),
+        1 => Some(crate::Head::Full(Some(r.u32s()?))),
+        2 => {
+            let k = r.u32()? as usize;
+            let ids = r.u32s()?;
+            (k > 0 && ids.len().is_multiple_of(k)).then_some(crate::Head::Sparse(ids, k))
+        }
+        3 => {
+            let k = r.u32()? as usize;
+            let (masks, edits) = (r.u32s()?, r.u32s()?);
+            (k > 0 && edits.len().is_multiple_of(3 * k))
+                .then_some(crate::Head::Edited(masks, edits, k))
+        }
+        _ => None,
+    }
+}
+
 /// Launch words: head, wants, patches, copies, state ops, rows, picks.
 pub fn encode_launch(
     rows: &[crate::Row],

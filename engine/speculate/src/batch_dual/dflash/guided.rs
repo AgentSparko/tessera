@@ -4,17 +4,15 @@ use super::{DFlash, DFlashJob, DFlashPre, is_sampled_final};
 use crate::batch_dual::observe_verified;
 use crate::batch_dual::round::{Prefill, Round, RoundEnd};
 use crate::batch_spec::guided::{
-    guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
+    long_queue_rows, run_guided_head, settle_batch, settle_guided_anchor, sync_batch_plan,
 };
 use crate::batch_spec::{ActiveSeq, KeepRule};
+use crate::guided_wire::{PrefillOut, sync_head, sync_prefill};
 use crate::spec_len::{SkipEvent, SpecStats};
-use crate::spec_loop::span;
+use crate::spec_loop::{fnv_u32, span};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Error, TapsBuf, TokenLogprob};
-use tessera_speculate_core::guided::pack_guided_batch;
-
-pub(super) use crate::batch_spec::guided::settle_admitted;
 
 impl<'a> Round<'a, DFlash<'a>> {
     /// Finishes final-row prefills for sampled or guided requests.
@@ -29,19 +27,40 @@ impl<'a> Round<'a, DFlash<'a>> {
             .for_each(|s| span(&mut rows, s.slot, s.pos, [s.request.tokens[s.pos]]));
         let picks: Vec<u32> = (0..rows.len() as u32).collect();
         self.ensure_pages(&rows)?;
-        let words = self.core.target.words();
-        let rules: Vec<_> = ready
-            .iter()
-            .map(|s| {
-                s.d.guided
-                    .as_ref()
-                    .map_or_else(|| (Allowed::Any, Vec::new()), |g| g.greedy_next(words))
-            })
-            .collect();
-        let dev_greedy = ready.iter().all(|s| s.request.fast_greedy())
-            && rules.iter().all(|r| self.core.target.on_device(r));
-        let (ids, mut logits, vocab, raw_taps) = if dev_greedy {
-            let head = self.core.target.head_of(&rules)?;
+        let any_guided = ready.iter().any(|s| s.d.guided.is_some());
+        let (lead, ranked) = (
+            crate::is_lead(&*self.core.target),
+            self.core.target.rank().is_some(),
+        );
+        let head = if any_guided {
+            let lead_head = if lead {
+                let words = self.core.target.words();
+                let rules: Vec<_> = ready
+                    .iter()
+                    .map(|s| {
+                        s.d.guided
+                            .as_ref()
+                            .map_or_else(|| (Allowed::Any, Vec::new()), |g| g.greedy_next(words))
+                    })
+                    .collect();
+                let dev_greedy = ready.iter().all(|s| s.request.fast_greedy())
+                    && rules.iter().all(|r| self.core.target.on_device(r));
+                dev_greedy
+                    .then(|| self.core.target.head_of(&rules))
+                    .transpose()?
+            } else {
+                None
+            };
+            if ranked {
+                sync_head(self.core.target, lead_head)?
+            } else {
+                lead_head
+            }
+        } else {
+            None
+        };
+        let dev_greedy = head.is_some();
+        let (ids, mut logits, vocab, raw_taps) = if let Some(head) = head {
             let (ids, t) = self
                 .core
                 .target
@@ -52,14 +71,78 @@ impl<'a> Round<'a, DFlash<'a>> {
             (Vec::new(), l, v, t.expect("taps"))
         };
         let (mut jobs, mut cached_host) = (Vec::with_capacity(ready.len()), None);
+        if !lead && any_guided {
+            let mut wire = sync_prefill(self.core.target, &[])?
+                .ok_or(Error::Wire)?
+                .into_iter();
+            for (i, mut seq) in ready.into_iter().enumerate() {
+                let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
+                let at = (tap_start, i, usize::from(tap_start == pos0));
+                let mut sampler = self.prefill_sampler(&mut seq);
+                if let Some(mut guided) = seq.d.guided.take() {
+                    let o = wire.next().ok_or(Error::Wire)?;
+                    fnv_u32(&mut self.core.hash, o.anchor);
+                    sampler.set_cursor(o.cursor);
+                    sampler.saw(&[o.anchor]);
+                    sampler.saw(&o.queue);
+                    guided.set_remote(o.queue, o.can_spec);
+                    let (n, d_base) = (seq.request.tokens.len(), seq.d.d_base);
+                    let history = seq.request.tokens.clone();
+                    let mut act = ActiveSeq::fresh(
+                        seq.slot,
+                        seq.request,
+                        seq.sink,
+                        history,
+                        (n, o.anchor),
+                        sampler,
+                    );
+                    (act.emitted, act.guided) = (o.emitted, Some(guided));
+                    if o.done {
+                        let len = act.history.len();
+                        self.free_slot(act.slot, act.history, len);
+                    } else {
+                        jobs.extend(self.activate_prefill(
+                            act,
+                            d_base,
+                            at,
+                            &raw_taps,
+                            &mut cached_host,
+                        )?);
+                    }
+                } else {
+                    let anchor = if dev_greedy {
+                        (ids[i], None)
+                    } else {
+                        sampler.draw_lp(
+                            &mut logits[i * vocab..(i + 1) * vocab],
+                            None,
+                            &[],
+                            seq.request.logprobs,
+                        )
+                    };
+                    if let Some((act, pre)) = self.accept(seq, sampler, anchor) {
+                        jobs.extend(self.activate_prefill(
+                            act,
+                            pre.d_base,
+                            at,
+                            &raw_taps,
+                            &mut cached_host,
+                        )?);
+                    }
+                }
+            }
+            if wire.next().is_some() {
+                return Err(Error::Wire);
+            }
+            self.run_draft_jobs(jobs, &raw_taps, cached_host, None)?;
+            return Ok(rows.len());
+        }
+        let mut ready_acts = Vec::with_capacity(ready.len());
+        let mut wire = Vec::new();
         for (i, mut seq) in ready.into_iter().enumerate() {
             let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
-            let commit = usize::from(tap_start == pos0);
-            let mut sampler = seq.d.sampler.take().unwrap_or_else(|| {
-                Sampler::of(&seq.request)
-                    .with_gumbel(self.core.gumbel_coupled)
-                    .with_draft_temp_cap(self.core.draft_temp_cap())
-            });
+            let at = (tap_start, i, usize::from(tap_start == pos0));
+            let mut sampler = self.prefill_sampler(&mut seq);
             let anchor = if dev_greedy {
                 (ids[i], None)
             } else if let Some(g) = &seq.d.guided {
@@ -79,29 +162,45 @@ impl<'a> Round<'a, DFlash<'a>> {
                     seq.request.logprobs,
                 )
             };
-            let at = (tap_start, i, commit);
-            let job = if seq.d.guided.is_some() {
-                let taps = (&raw_taps, &mut cached_host);
-                self.accept_guided_prefill(seq, at, sampler, anchor, taps)?
+            if seq.d.guided.is_some() {
+                let (act, d_base, ended, out) = self.settle_guided_prefill(seq, sampler, anchor);
+                if ranked {
+                    wire.push(out);
+                }
+                ready_acts.push((act, d_base, at, ended));
             } else if let Some((act, pre)) = self.accept(seq, sampler, anchor) {
-                self.activate_prefill(act, pre.d_base, at, &raw_taps, &mut cached_host)?
+                ready_acts.push((act, pre.d_base, at, false));
+            }
+        }
+        if any_guided && ranked {
+            let _ = sync_prefill(self.core.target, &wire)?;
+        }
+        for (act, d_base, at, ended) in ready_acts {
+            if ended {
+                let len = act.history.len();
+                self.free_slot(act.slot, act.history, len);
             } else {
-                None
-            };
-            jobs.extend(job);
+                jobs.extend(self.activate_prefill(act, d_base, at, &raw_taps, &mut cached_host)?);
+            }
         }
         self.run_draft_jobs(jobs, &raw_taps, cached_host, None)?;
         Ok(rows.len())
     }
 
-    fn accept_guided_prefill(
+    fn prefill_sampler(&self, seq: &mut Prefill<DFlashPre>) -> Sampler {
+        seq.d.sampler.take().unwrap_or_else(|| {
+            Sampler::of(&seq.request)
+                .with_gumbel(self.core.gumbel_coupled)
+                .with_draft_temp_cap(self.core.draft_temp_cap())
+        })
+    }
+
+    fn settle_guided_prefill(
         &mut self,
         mut seq: Prefill<DFlashPre>,
-        taps_at: (usize, usize, usize),
         mut sampler: Sampler,
         anchor_lp: (u32, Option<TokenLogprob>),
-        (raw_taps, cached_host): (&TapsBuf, &mut Option<Vec<f32>>),
-    ) -> Result<Option<DFlashJob>, Error> {
+    ) -> (ActiveSeq, usize, bool, PrefillOut) {
         let mut guided = seq.d.guided.take().expect("guided prefill");
         let (anchor, n) = (anchor_lp.0, seq.request.tokens.len());
         let (mut emitted, mut cancelled) = (seq.d.emitted, seq.d.cancelled);
@@ -113,6 +212,15 @@ impl<'a> Round<'a, DFlash<'a>> {
             (&mut emitted, &mut cancelled),
             (n, self.core.max_ctx, &mut self.core.hash),
         );
+        let can_spec = guided.can_speculate(self.core.target, !seq.request.fast_greedy());
+        let out = PrefillOut {
+            anchor,
+            emitted,
+            done: done.is_some(),
+            can_spec,
+            queue: guided.queue().to_vec(),
+            cursor: sampler.cursor(),
+        };
         let ended = done.is_some() || (self.core.target.rank().is_none() && cancelled);
         let history = seq.request.tokens.clone();
         let mut act = ActiveSeq::fresh(
@@ -124,12 +232,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             sampler,
         );
         (act.emitted, act.cancelled, act.guided) = (emitted, cancelled, Some(guided));
-        if ended {
-            let len = act.history.len();
-            self.free_slot(act.slot, act.history, len);
-            return Ok(None);
-        }
-        self.activate_prefill(act, seq.d.d_base, taps_at, raw_taps, cached_host)
+        (act, seq.d.d_base, ended, out)
     }
 
     fn sync_d_base(&mut self, idx: usize, old_start: usize) -> (usize, bool) {
@@ -267,27 +370,30 @@ impl<'a> Round<'a, DFlash<'a>> {
         if self.drain_long_queue(q_cap)? || self.active.is_empty() {
             return Ok(());
         }
-        let batch = pack_guided_batch(
-            self.core.target,
-            &guided_slots(&self.active, max_ctx, |s| &s.seq),
-        );
+        let (batch, head) = sync_batch_plan(self.core.target, &self.active, max_ctx, |s| &s.seq)?;
         self.ensure_pages(&batch.rows)?;
         let (s_count, any_spec) = (
             self.active.len(),
             batch.plans.iter().any(|p| p.plan.has_spec()),
         );
         let peek = self.exact_reuse() || (self.core.target.stateful() && any_spec);
-        let all_greedy = self.active.iter().all(|s| s.seq.request.fast_greedy());
         let t0 = Instant::now();
-        let mut run = run_guided_target(self.core.target, &batch, all_greedy, peek)?;
+        let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
+        let rule = KeepRule::taken(ranked);
+        let settled = settle_batch(
+            self.core.target,
+            &batch,
+            &mut run,
+            &mut self.active,
+            (max_ctx, true, &mut self.core.hash),
+            rule,
+            |s| &mut s.seq,
+        )?;
         let (mut jobs, mut finished) = (Vec::with_capacity(s_count), vec![false; s_count]);
         let (mut keep, mut cached_host) = (vec![false; batch.rows.len()], None);
-        let rule = KeepRule::taken(ranked);
-        for (i, gv) in batch.plans.iter().enumerate() {
+        for (i, (gv, (v, can_spec))) in batch.plans.iter().zip(settled).enumerate() {
             let item = &mut self.active[i];
-            let ctx = (max_ctx, true, &mut self.core.hash);
-            let v = run.verified((&batch, i), &mut item.seq, ctx, rule);
             let (off, k, old_start, old_anchor) = (v.off, v.k, v.old_start, v.old_anchor);
             let (fin, commit, committed) = (v.fin, 1 + v.accepted, &v.committed);
             v.mark(&mut keep);
@@ -318,11 +424,6 @@ impl<'a> Round<'a, DFlash<'a>> {
                     self.draft.drafter.ttt.clear_cached([slot]);
                 }
             }
-            let seq = &self.active[i].seq;
-            let can_spec = seq
-                .guided
-                .as_ref()
-                .is_none_or(|g| g.can_speculate(self.core.target, !seq.request.fast_greedy()));
             if !can_spec {
                 self.stage_skipped_taps(
                     i,
