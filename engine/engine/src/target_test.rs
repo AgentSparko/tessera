@@ -273,3 +273,24 @@ fn warm_suffix_verify() {
         assert_eq!(e.plans.len(), warmed, "suf_max={suf_max}");
     }
 }
+
+#[test]
+fn warm_deep_contexts() {
+    let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
+    let e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
+    // Large prefill chunks expand to deep contexts.
+    assert_eq!(
+        e.warm_contexts(8192, true, 8192),
+        vec![8192, 16384, 32768, 65536]
+    );
+    assert_eq!(
+        e.warm_contexts(1024, true, 1024),
+        vec![1024, 8192, 32768, 65536]
+    );
+    // Small prefill tail buckets keep their shallow context only.
+    assert_eq!(e.warm_contexts(512, true, 512), vec![512]);
+    // Decode buckets expand from shallow context up through 65536.
+    assert_eq!(e.warm_contexts(1, false, 1), vec![1, 8192, 32768, 65536]);
+    // Already-deep contexts do not re-expand.
+    assert_eq!(e.warm_contexts(1, false, 8192), vec![8192]);
+}

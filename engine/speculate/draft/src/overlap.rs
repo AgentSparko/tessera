@@ -68,16 +68,16 @@ impl Drafter {
         self.ctx_pre_sizes_rows(self.block, end)
     }
 
-    pub(crate) fn ctx_pre_sizes_rows(
+    pub(crate) fn ctx_pre_sizes_at(
         &self,
         rows: usize,
-        end: usize,
+        ctx_bucket: u64,
     ) -> Vec<(tessera_graph::DimName, u64)> {
         let c = &self.core;
         let mut s = vec![
             (Seqs, c.slots as u64),
             (Rows, rows as u64),
-            (Context, context_bucket(end, c.context)),
+            (Context, ctx_bucket),
             (Segments, 1),
         ];
         if c.graph.dims.iter().any(|d| d.name == Picks) {
@@ -86,20 +86,34 @@ impl Drafter {
         s
     }
 
-    /// Warms Entry-2 (`ctx_pre`) plans across intermediate prefill row buckets.
-    pub(crate) fn warm_ctx_pre_buckets(&mut self, buckets: &[usize]) -> Result<(), Error> {
+    pub(crate) fn ctx_pre_sizes_rows(
+        &self,
+        rows: usize,
+        end: usize,
+    ) -> Vec<(tessera_graph::DimName, u64)> {
+        self.ctx_pre_sizes_at(rows, context_bucket(end, self.core.context))
+    }
+
+    /// Collects Entry-2 (`ctx_pre`) warm items across prefill & deep-context buckets.
+    pub(crate) fn push_ctx_pre_items(
+        &self,
+        buckets: &[usize],
+        items: &mut Vec<crate::warm::WarmItem>,
+    ) {
         if !self.has_ctx_pre() || self.ttt.active() {
-            return Ok(());
+            return;
         }
+        let top = buckets.first().copied().unwrap_or(self.block);
         for &filled in buckets {
-            let sizes = self.ctx_pre_sizes_rows(filled, filled.saturating_add(self.block));
-            let c = &mut self.core;
-            let (p2, _) = c
-                .plans
-                .wanting(&c.graph, 2, Wants::NONE, &sizes, &VARY, &c.device)?;
-            c.runner.replan(p2)?;
+            let deep = filled == self.block || (filled == top && filled >= 1024);
+            for c in crate::warm::warm_contexts(
+                filled.saturating_add(self.block),
+                self.core.context,
+                deep,
+            ) {
+                items.push((2, Wants::NONE, self.ctx_pre_sizes_at(filled, c)));
+            }
         }
-        Ok(())
     }
 
     /// Ingests intermediate prefill taps via Entry-2 when available.
@@ -156,30 +170,29 @@ impl Drafter {
         Ok(())
     }
 
-    /// Warms Entry 1 and Entry 2 plans for overlap.
-    pub(crate) fn warm_overlap(&mut self) -> Result<(), Error> {
+    /// Collects overlap warm items across deep contexts and wants.
+    pub(crate) fn push_overlap_warm_items(
+        &self,
+        wants_list: &[Wants],
+        items: &mut Vec<crate::warm::WarmItem>,
+    ) {
         if !self.supports_overlap() {
-            return Ok(());
+            return;
         }
         let end = self.block.saturating_mul(2).min(self.core.context);
-        let pre_sizes = self.ctx_pre_sizes(end);
-        let c = &mut self.core;
-        let (p2, _) = c
-            .plans
-            .wanting(&c.graph, 2, Wants::NONE, &pre_sizes, &VARY, &c.device)?;
-        c.runner.replan(p2)?;
-        let wants = self.draft_wants();
-        let q_sizes = [
-            (Seqs, self.core.slots as u64),
-            (Context, context_bucket(end, self.core.context)),
-            (Segments, 1),
-            (Picks, 1),
-        ];
-        let c = &mut self.core;
-        let (p1, _) = c
-            .plans
-            .wanting(&c.graph, 1, wants, &q_sizes, &VARY, &c.device)?;
-        Ok(c.runner.replan(p1)?)
+        let contexts = crate::warm::warm_contexts(end, self.core.context, true);
+        for &ctx in &contexts {
+            items.push((2, Wants::NONE, self.ctx_pre_sizes_at(self.block, ctx)));
+            for &wants in wants_list {
+                let q_sizes = vec![
+                    (Seqs, self.core.slots as u64),
+                    (Context, ctx),
+                    (Segments, 1),
+                    (Picks, 1),
+                ];
+                items.push((1, wants, q_sizes));
+            }
+        }
     }
 
     /// Prepares Entry-2 (`ctx_pre`) inputs before target verify launches.

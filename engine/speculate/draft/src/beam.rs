@@ -1,6 +1,6 @@
 //! Thin `Drafter` runtime glue for two-pass cached-KV beam expansion.
 
-use crate::speculate::{DraftOut, Drafter, VARY};
+use crate::speculate::{DraftOut, Drafter};
 use tessera_engine_hooks::gumbel::conf_lps;
 use tessera_engine_hooks::{Error, context_bucket};
 use tessera_graph::Role;
@@ -51,20 +51,17 @@ impl Drafter {
         )
     }
 
-    pub(crate) fn warm_cached(&mut self) -> Result<(), Error> {
+    pub(crate) fn push_cached_warm_items(&self, items: &mut Vec<crate::warm::WarmItem>) {
         if !self.beam_enabled() {
-            return Ok(());
+            return;
         }
         let wants = self.cached_wants();
         let max_p = self.beam.cfg.width.min(self.core.slots).max(1);
-        let ctx = context_bucket(self.block * 2, self.core.context);
-        for picks in 1..=max_p {
-            let s = cached_sizes(self.core.slots, ctx, picks);
-            let c = &mut self.core;
-            let (p, _) = c.plans.wanting(&c.graph, 1, wants, &s, &VARY, &c.device)?;
-            c.runner.replan(p)?;
+        for ctx in crate::warm::warm_contexts(self.block * 2, self.core.context, true) {
+            for picks in 1..=max_p {
+                items.push((1, wants, cached_sizes(self.core.slots, ctx, picks).to_vec()));
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn slot_in(

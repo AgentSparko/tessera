@@ -13,6 +13,9 @@ mod overlap_test;
 mod speculate;
 #[cfg(test)]
 mod speculate_test;
+mod warm;
+#[cfg(test)]
+mod warm_test;
 
 pub use dfly_draft::DflyDrafter;
 pub use mtp_draft::{MtpDrafter, MtpJob, MtpSpan, draft_mtp, draft_mtp_batch};

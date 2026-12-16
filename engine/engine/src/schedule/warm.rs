@@ -37,6 +37,29 @@ impl Engine {
         suf_max.max(15).saturating_add(1).min(self.context.max(16))
     }
 
+    /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
+    pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
+        let mut out = vec![context];
+        let expand = if prefill {
+            rows >= 1024 && context <= rows
+        } else {
+            context <= 2048
+        };
+        if expand {
+            let first = if prefill {
+                rows.saturating_mul(2).max(8192)
+            } else {
+                8192
+            };
+            for deep in [first, 32768, 65536] {
+                if deep <= self.context && deep > context && !out.contains(&deep) {
+                    out.push(deep);
+                }
+            }
+        }
+        out
+    }
+
     /// Builds the kernels of every `(rows, prefill, context)` at once.
     pub fn prebuild(
         &mut self,
@@ -81,12 +104,14 @@ impl Engine {
             checks.clear();
         };
         for (rows, prefill, context) in warms {
-            if !entries.is_empty() && entries.len() >= PREBUILD_BATCH {
-                flush(self, &mut entries, &mut checks, &mut buckets);
+            for ctx in self.warm_contexts(rows, prefill, context) {
+                if !entries.is_empty() && entries.len() >= PREBUILD_BATCH {
+                    flush(self, &mut entries, &mut checks, &mut buckets);
+                }
+                let start = entries.len();
+                self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
+                buckets.push(start..entries.len());
             }
-            let start = entries.len();
-            self.warm_specs(rows, prefill, context, &mut entries, &mut checks);
-            buckets.push(start..entries.len());
         }
         flush(self, &mut entries, &mut checks, &mut buckets);
         let res = self.runner.build(jobs);
@@ -105,13 +130,8 @@ impl Engine {
         let _trim = tessera_run::TrimGuard;
         let res = (|| {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());
-            self.warm_specs(rows, prefill, context, &mut entries, &mut checks);
-            if context <= 2048 && (!prefill || rows >= 2048) {
-                for deep in [8192usize, 32768] {
-                    if deep <= self.context && deep > context {
-                        self.warm_specs(rows, prefill, deep, &mut entries, &mut checks);
-                    }
-                }
+            for ctx in self.warm_contexts(rows, prefill, context) {
+                self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
             }
             let results = self.lower_warm_entries(&entries);
             let mut by_headless = vec![None; entries.len()];
