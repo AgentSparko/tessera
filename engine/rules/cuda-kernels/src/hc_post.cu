@@ -67,8 +67,17 @@ TESSERA_FN float4 hc_ld4(const void* p, u64 o, bool bf16) {
 }
 
 #if defined(TESSERA_HIP)
+typedef u32 hc_u32x4 __attribute__((ext_vector_type(4)));
+typedef float hc_f32x4 __attribute__((ext_vector_type(4)));
 #define hc_ldcs(p) (*(p))
-#define hc_stcs(p, v) (*(p) = (v))
+TESSERA_FN void hc_stcs(uint4* p, uint4 v) {
+    hc_u32x4 x = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(x, reinterpret_cast<hc_u32x4*>(p));
+}
+TESSERA_FN void hc_stcs(float4* p, float4 v) {
+    hc_f32x4 x = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(x, reinterpret_cast<hc_f32x4*>(p));
+}
 #else
 #define hc_ldcs(p) __ldcs(p)
 #define hc_stcs(p, v) __stcs((p), (v))

@@ -127,10 +127,20 @@ pub(super) fn hc_source(
     flags: Option<u8>,
 ) -> Source {
     let Some(t) = tune else {
-        return Source::rocm(
-            cuda_prefixed(rocm_text(), rocm_waves.map(|v| (rocm_def, v))),
-            entry,
-        );
+        let mut defs: Vec<(&'static str, usize)> = Vec::new();
+        if let Some(v) = rocm_waves {
+            defs.push((rocm_def, v));
+        }
+        if slots > 1 {
+            defs.push(("HCP_SLOTS", slots));
+        }
+        if nt != NORM_THREADS {
+            defs.push(("HCP_NORM_THREADS", nt));
+        }
+        if let Some(f) = flags.filter(|_| entry.ends_with("_mixed")) {
+            defs.push(("HCP_FLAGS", usize::from(f)));
+        }
+        return Source::rocm(cuda_prefixed(rocm_text(), defs), entry);
     };
     let mut s = PORT.source(t, entry);
     if slots > 1 {
