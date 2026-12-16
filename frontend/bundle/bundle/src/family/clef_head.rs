@@ -11,6 +11,7 @@ use tessera_bundle_core::names::repo;
 use tessera_bundle_core::{Overrides, pull};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::clef_head::{Config, program};
+use tessera_engine::metrics::{Histogram, QueuedGuard, enter_request};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
     Compute, Filed, Graph, Model, Pins, PleStore, Recipe, Row, Settings, StepRunner, Tensor, Wants,
@@ -22,6 +23,93 @@ type Read<T> = std::result::Result<T, CpError>;
 
 const CONFIG: &str = "joint_head_config.json";
 const WEIGHTS: &str = "joint_head.safetensors";
+
+tessera_engine::metric_registry!(CLEF = "clef");
+
+macro_rules! clef_counter {
+    ($name:ident, $metric:literal, $help:literal) => {
+        tessera_engine::metric!($name in CLEF = Counter $metric, $help);
+    };
+}
+
+macro_rules! clef_hist {
+    ($vis:vis $name:ident, $metric:literal, $help:literal, $bounds:expr) => {
+        tessera_engine::metric!($vis $name = $metric, $help, 1_000_000, $bounds);
+    };
+}
+
+clef_counter!(
+    BATCHES,
+    "tessera:clef_batches_total",
+    "Clef-2 GPU batches launched."
+);
+clef_counter!(
+    SOLO_CHUNKED,
+    "tessera:clef_solo_chunked_total",
+    "Clef-2 prompts exceeding chunk_rows that bypassed multi-slot batching."
+);
+clef_counter!(
+    FIELDS,
+    "tessera:clef_fields_total",
+    "Clef-2 schema fields scored."
+);
+clef_counter!(
+    OPTIONS,
+    "tessera:clef_options_total",
+    "Clef-2 schema options scored."
+);
+clef_hist!(
+    pub REQUEST_SECONDS,
+    "tessera:clef_request_seconds",
+    "Seconds per full Clef-2 decide request.",
+    [
+        10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+        10_000_000, 20_000_000, 30_000_000, 60_000_000
+    ]
+);
+clef_hist!(
+    pub PREP_SECONDS,
+    "tessera:clef_prep_seconds",
+    "Seconds spent in Clef-2 caller-side prep.",
+    [
+        500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000,
+        5_000_000
+    ]
+);
+clef_hist!(
+    QUEUE_WAIT,
+    "tessera:clef_queue_wait_seconds",
+    "Seconds Clef-2 requests waited before GPU batch start.",
+    [
+        1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000,
+        5_000_000, 10_000_000, 30_000_000, 60_000_000
+    ]
+);
+clef_hist!(
+    BATCH_SECONDS,
+    "tessera:clef_batch_seconds",
+    "Seconds per Clef-2 GPU score_batch execution.",
+    [
+        5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+        10_000_000, 30_000_000, 60_000_000
+    ]
+);
+
+/// Observes elapsed microseconds into a histogram on drop.
+pub struct ClefTimer(&'static Histogram, Instant);
+
+impl ClefTimer {
+    /// Starts timing a histogram from `started`.
+    pub fn from(metric: &'static Histogram, started: Instant) -> Self {
+        Self(metric, started)
+    }
+}
+
+impl Drop for ClefTimer {
+    fn drop(&mut self) {
+        self.0.observe(self.1.elapsed().as_micros() as u64);
+    }
+}
 
 tessera_bundle_core::arch!(
     "clef_head",
@@ -345,6 +433,8 @@ struct Job {
     head: PreparedHead,
     scope: Option<tessera_engine::check::Scope>,
     reply: mpsc::Sender<Result<Vec<f32>>>,
+    enqueued: Instant,
+    _queued: QueuedGuard,
 }
 
 type Queued = (Job, ClefFlight);
@@ -410,6 +500,44 @@ fn collect(
     batch
 }
 
+/// Runs one collected batch and records its Clef-2 metrics.
+fn run_batch(runner: &mut ClefRunner, mut batch: Vec<Job>, chunk_rows: usize) {
+    let started = Instant::now();
+    let count = batch.len();
+    let solo_chunked = count == 1 && batch[0].ids.len() > chunk_rows;
+    let scope = (count == 1).then(|| batch[0].scope.take()).flatten();
+    let mut fields = 0u64;
+    let mut options = 0u64;
+    let mut inputs = Vec::with_capacity(count);
+    let mut replies = Vec::with_capacity(count);
+    let mut running = Vec::with_capacity(count);
+    for job in batch {
+        let wait_us = started.saturating_duration_since(job.enqueued).as_micros() as u64;
+        QUEUE_WAIT.observe(wait_us);
+        running.push(enter_request(job.ids.len(), true));
+        fields += job.head.fields as u64;
+        options += job.head.options as u64;
+        inputs.push((job.ids, job.head));
+        replies.push(job.reply);
+    }
+    BATCHES.add(1);
+    FIELDS.add(fields);
+    OPTIONS.add(options);
+    if solo_chunked {
+        SOLO_CHUNKED.add(1);
+    }
+    let _batch = ClefTimer::from(&BATCH_SECONDS, Instant::now());
+    let out = match scope {
+        Some(s) => s.run(|| runner.score_batch(inputs)),
+        None => runner.score_batch(inputs),
+    };
+    drop(_batch);
+    drop(running);
+    for (reply, res) in replies.into_iter().zip(out) {
+        let _ = reply.send(res);
+    }
+}
+
 /// Dedicated GPU worker thread with ragged multi-slot batching.
 pub struct ClefPool {
     work: Mutex<mpsc::Sender<Queued>>,
@@ -468,21 +596,8 @@ impl ClefPool {
                             Err(_) => break,
                         },
                     };
-                    let mut batch = collect(first, &queue, &mut pending, &w_flight, l);
-                    let scope = (batch.len() == 1).then(|| batch[0].scope.take()).flatten();
-                    let mut inputs = Vec::with_capacity(batch.len());
-                    let mut replies = Vec::with_capacity(batch.len());
-                    for job in batch {
-                        inputs.push((job.ids, job.head));
-                        replies.push(job.reply);
-                    }
-                    let out = match scope {
-                        Some(s) => s.run(|| runner.score_batch(inputs)),
-                        None => runner.score_batch(inputs),
-                    };
-                    for (reply, res) in replies.into_iter().zip(out) {
-                        let _ = reply.send(res);
-                    }
+                    let batch = collect(first, &queue, &mut pending, &w_flight, l);
+                    run_batch(&mut runner, batch, l.chunk_rows);
                 }
             });
         });
@@ -508,6 +623,8 @@ impl ClefPool {
             head,
             scope,
             reply,
+            enqueued: Instant::now(),
+            _queued: QueuedGuard::enter(),
         };
         let work = self.work.lock().map_err(|_| "the model stopped")?;
         work.send((job, flight)).map_err(|_| "the model stopped")?;

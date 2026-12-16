@@ -9,9 +9,11 @@ use crate::api::{Decide, Decided, Record, Scored, Tokens};
 use record::{Encoded, refused};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::clef_head::{
-    ClefLimits, ClefPool, Lexicon, PreparedHead, prepare_head,
+    ClefLimits, ClefPool, ClefTimer, Lexicon, PREP_SECONDS, PreparedHead, REQUEST_SECONDS,
+    prepare_head,
 };
 use tessera_engine::progress::Progress;
 use tessera_engine::{Pins, Recipe, Settings};
@@ -116,8 +118,13 @@ impl ClefWorker {
 
 impl Decide for ClefWorker {
     fn decide(&self, record: &Record) -> Result<Decided, Error> {
+        let started = Instant::now();
+        let _req = ClefTimer::from(&REQUEST_SECONDS, started);
         let flight = self.pool.enter();
-        let (ids, names, head) = self.prep.prepare(record)?;
+        let (ids, names, head) = {
+            let _prep = ClefTimer::from(&PREP_SECONDS, started);
+            self.prep.prepare(record)?
+        };
         let tokens = ids.len();
         let logits = self.pool.score(ids, head, flight)?;
         Ok(finish(logits, names, tokens))
