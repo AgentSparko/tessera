@@ -22,6 +22,9 @@ using namespace tessera;
 #ifndef BM_UNROLL2
 #define BM_UNROLL2 0
 #endif
+#ifndef BM_NARROW_COLS
+#define BM_NARROW_COLS 1
+#endif
 #if defined(TESSERA_HIP) && defined(BM_WAVES)
 #define BM_BOUNDS(TH) __launch_bounds__((TH)) __attribute__((amdgpu_waves_per_eu(BM_WAVES, 16)))
 #elif defined(TESSERA_HIP)
@@ -188,6 +191,21 @@ TESSERA_FN void bm_run_wide(const void* xp, BmSlot s, u32 k) {
     }
 }
 
+TESSERA_FN void bm_stage_warps(float* part, u32 warp, u32 lane, const float (&acc)[BM_ROWS]) {
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        float ws = bm_warp_sum(acc[r]);
+        if (lane == 0u) part[warp * BM_ROWS + r] = ws;
+    }
+}
+
+TESSERA_FN void bm_reduce_store(const float* part, u32 r, BmSlot s) {
+    float v = 0.0f;
+#pragma unroll
+    for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi * BM_ROWS + r];
+    bm_store(s.y, u64(r) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+}
+
 template <bool X_BF16>
 TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
     __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
@@ -232,22 +250,48 @@ TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
         for (; i < k; i += BM_NARROW_STEP) {
             bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
         }
-        u32 warp = tid >> 5u;
-        u32 lane = tid & 31u;
-#pragma unroll
-        for (u32 r = 0u; r < BM_ROWS; r++) {
-            float ws = bm_warp_sum(acc[r]);
-            if (lane == 0u) part[warp * BM_ROWS + r] = ws;
-        }
+        bm_stage_warps(part, tid >> 5u, tid & 31u, acc);
         prim::block_sync();
-        if (tid < BM_ROWS) {
-            float v = 0.0f;
-#pragma unroll
-            for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi * BM_ROWS + tid];
-            bm_store(s.y, u64(tid) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
-        }
+        if (tid < BM_ROWS) bm_reduce_store(part, tid, s);
     }
 }
+
+#if BM_NARROW_COLS == 2
+template <bool X_BF16>
+TESSERA_FN void bm_run_narrow2(const void* xp, BmSlot s0, BmSlot s1, bool has1, u32 k) {
+    __shared__ float part[2u * BM_NARROW_WARPS * BM_ROWS];
+    u32 tid = threadIdx.x;
+    const u16* wr0 = s0.w + u64(s0.local) * u64(k);
+    const u16* wr1 = has1 ? (s1.w + u64(s1.local) * u64(k)) : wr0;
+    float acc0[BM_ROWS], acc1[BM_ROWS];
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+    }
+    for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
+        uint4 h0 = bm_ld_nc4(wr0 + i);
+        uint4 h1 = has1 ? bm_ld_nc4(wr1 + i) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            u64 xoff = u64(r) * u64(k) + i;
+            float4 x0 = bm_load_x4<X_BF16>(xp, xoff);
+            float4 x1 = bm_load_x4<X_BF16>(xp, xoff + 4u);
+            acc0[r] = bm_dot4(acc0[r], h0.x, h0.y, x0);
+            acc0[r] = bm_dot4(acc0[r], h0.z, h0.w, x1);
+            acc1[r] = bm_dot4(acc1[r], h1.x, h1.y, x0);
+            acc1[r] = bm_dot4(acc1[r], h1.z, h1.w, x1);
+        }
+    }
+    u32 warp = tid >> 5u, lane = tid & 31u;
+    float* part1 = part + BM_NARROW_WARPS * BM_ROWS;
+    bm_stage_warps(part, warp, lane, acc0);
+    if (has1) bm_stage_warps(part1, warp, lane, acc1);
+    prim::block_sync();
+    if (tid < BM_ROWS) bm_reduce_store(part, tid, s0);
+    else if (has1 && tid < 2u * BM_ROWS) bm_reduce_store(part1, tid - BM_ROWS, s1);
+}
+#endif
 
 #define BM_SLOTS_PARMS                                                                             \
     const u16* w0, const u16* w1, const u16* w2, const u16* w3, const u16* w4, const u16* w5,     \
@@ -282,6 +326,16 @@ TESSERA_FN bool bm_pick_slot(u32 row, BmSlot& s, BM_SLOTS_PARMS) {
 
 template <bool NARROW, bool X_BF16>
 TESSERA_FN void bm_dispatch(const void* xp, BM_SLOTS_PARMS) {
+#if BM_NARROW_COLS == 2
+    if constexpr (NARROW) {
+        u32 row0 = blockIdx.x * 2u;
+        BmSlot s0, s1;
+        if (!bm_pick_slot(row0, s0, BM_SLOTS_ARGS)) return;
+        bool has1 = bm_pick_slot(row0 + 1u, s1, BM_SLOTS_ARGS);
+        bm_run_narrow2<X_BF16>(xp, s0, s1, has1, k);
+        return;
+    }
+#endif
     u32 row = NARROW ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));
     BmSlot s;
     if (!bm_pick_slot(row, s, BM_SLOTS_ARGS)) return;

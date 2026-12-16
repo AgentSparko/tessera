@@ -96,7 +96,7 @@ tessera_lower::knob_table! {
     load_key = load_key((
         (self.rows, self.count, self.ns, self.k, self.narrow, self.swiglu),
         (self.x_bf16, self.y_mask, self.warps, self.min_blocks, self.rocm),
-        (self.coop, self.max_groups, self.rocm_waves, self.unroll2),
+        (self.coop, self.max_groups, self.rocm_waves, self.unroll2, self.narrow_cols),
     )),
 )]
 struct Bf16Multi {
@@ -118,6 +118,7 @@ struct Bf16Multi {
     max_groups: usize,
     rocm_waves: Option<usize>,
     unroll2: bool,
+    narrow_cols: usize,
 }
 
 impl Bf16Multi {
@@ -150,7 +151,7 @@ fn multi_needs(k: &Bf16Multi) -> Needs {
     } else {
         (
             if k.narrow {
-                k.warps * k.rows * if k.swiglu { 8 } else { 4 }
+                k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }
             } else {
                 0
             },
@@ -215,6 +216,7 @@ fn multi_source(k: &Bf16Multi) -> Source {
     if k.rocm {
         let mut defs = vec![w_def];
         defs.extend((k.rows != 1).then_some(("BM_ROWS", k.rows)));
+        defs.extend((k.narrow && k.narrow_cols > 1).then_some(("BM_NARROW_COLS", k.narrow_cols)));
         defs.extend(k.rocm_waves.map(|w| ("BM_WAVES", w)));
         Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
     } else {
@@ -240,7 +242,7 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
         };
     }
     let across = if k.narrow {
-        k.total_n()
+        k.total_n().div_ceil(k.narrow_cols)
     } else {
         k.total_n().div_ceil(k.warps)
     };
@@ -297,7 +299,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     let total_n = k.total_n();
     let threads = k.warps * 32;
     let groups = if k.narrow {
-        total_n
+        total_n.div_ceil(k.narrow_cols)
     } else {
         total_n.div_ceil(k.warps)
     };
@@ -341,7 +343,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
         written,
         flight: 512.0 * dual,
         group_bytes: if k.narrow {
-            (k.warps * k.rows * if k.swiglu { 8 } else { 4 }) as f64
+            (k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }) as f64
         } else {
             0.0
         },
@@ -564,6 +566,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             max_groups,
             rocm_waves,
             unroll2: false,
+            narrow_cols: 1,
         };
         let reads = vec![Read::Node(gx), Read::Node(wg), Read::Node(wu)];
         return Some(Draft::new(kernel, reads, rows * gn));
@@ -627,6 +630,17 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         y_mask |= u32::from(s.y_bf16) << idx;
         reads.push(Read::Node(s.w));
     }
+    let narrow_cols = if rocm
+        && narrow
+        && !coop
+        && tree.chip.starts_with("gfx12")
+        && (2..=8).contains(&rows)
+        && total_n >= 128
+    {
+        2
+    } else {
+        1
+    };
     let kernel = Bf16Multi {
         rows,
         count: group.len() as u8,
@@ -646,6 +660,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         max_groups,
         rocm_waves,
         unroll2,
+        narrow_cols,
     };
     let mut draft = Draft::new(kernel, reads, rows * ns[0]);
     for s in &group[1..] {
