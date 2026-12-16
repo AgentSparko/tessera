@@ -488,7 +488,7 @@ extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_ng128(
         scale, seqs, heads, kv_heads, width, rows, store, eps, decay_scale, ng_flags);
 }
 
-// Fused single-row causal conv + 128-wide delta recurrence + RMSNorm + gate.
+// Fused decode causal conv + 128-wide delta recurrence + RMSNorm + gate.
 extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_conv128(
     const float* q_raw, const float* k_raw, const float* v_raw,
     const float* decay, const float* rate, const u32* slots, const u32* positions,
@@ -503,102 +503,138 @@ extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_conv128(
     alignas(16) __shared__ float sm_k[128];
     alignas(16) __shared__ float sm_v[V_WARPS][128];
     __shared__ float sm_ss[8];
+    __shared__ u32 sm_r[RDL_DEC_MAX];
+    __shared__ u32 sm_pos[RDL_DEC_MAX];
+    __shared__ u32 sm_cnt;
 
     u32 sk = blockIdx.x;
     u32 s = sk / kv_heads;
     u32 kh = sk % kv_heads;
-    if (s >= seqs || rows == 0u || slots[0] != s) return;
+    if (s >= seqs || rows == 0u) return;
 
-    u32 pos = positions[0];
-    u32 gqa = heads / kv_heads;
     u32 tid = threadIdx.x, sg = tid >> 5u, lane = tid & 31u;
-    bool conv_bf16 = (ng_flags & 32u) != 0u;
-    if (sg < 2u + gqa) {
-        const float* cx = (sg == 0u) ? q_raw : ((sg == 1u) ? k_raw : v_raw);
-        const u8* cw = (sg == 0u) ? wq : ((sg == 1u) ? wk : wv);
-        float* cst = (sg == 0u) ? q_st : ((sg == 1u) ? k_st : v_st);
-        float* cdst = (sg == 0u) ? sm_q : ((sg == 1u) ? sm_k : sm_v[sg - 2u]);
-        u32 cch = (sg < 2u) ? (kh * 128u) : ((kh * gqa + (sg - 2u)) * 128u);
-        u32 cw_tot = (sg < 2u) ? (kv_heads * 128u) : (heads * 128u);
-        float ceps = (sg == 0u) ? q_eps : k_eps;
-        float csc = (sg == 0u) ? q_scale : k_scale;
-        rdl_conv4_head(cx, cw, cst, cdst, s, cch, cw_tot, pos, conv_bf16, sg < 2u, ceps, csc, lane);
+    if (tid == 0u) {
+        u32 cnt = 0u;
+        for (u32 r = 0u; r < rows && cnt < RDL_DEC_MAX; r++) {
+            if (slots[r] == s) {
+                sm_r[cnt] = r;
+                sm_pos[cnt] = positions[r];
+                cnt++;
+            }
+        }
+        sm_cnt = cnt;
     }
+    prim::block_sync();
+    u32 cnt = sm_cnt;
+    if (cnt == 0u) return;
 
+    u32 gqa = heads / kv_heads;
     u32 j_sub = lane & 3u, i_part = lane >> 2u, i_base = i_part * 16u;
     u32 j_col = sg * 16u + j_sub * 4u;
     bool silu = (ng_flags & 1u) != 0u;
     bool w_bf16 = (ng_flags & 2u) != 0u;
-    prim::block_sync();
+    bool conv_bf16 = (ng_flags & 32u) != 0u;
+
+    float4 w4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i_part == 0u) {
+        if (w_bf16) {
+            uint2 wb = *reinterpret_cast<const uint2*>(static_cast<const u16*>(w_norm) + j_col);
+            w4 = make_float4(__uint_as_float(wb.x << 16u), __uint_as_float(wb.x & 0xFFFF0000u),
+                             __uint_as_float(wb.y << 16u), __uint_as_float(wb.y & 0xFFFF0000u));
+        } else {
+            w4 = *reinterpret_cast<const float4*>(static_cast<const float*>(w_norm) + j_col);
+        }
+    }
 
     using V4 = RdlVec<4>;
-    for (u32 g = 0u; g < gqa; g++) {
-        u32 h = kh * gqa + g;
-        float fade, beta;
-        if ((ng_flags & 4u) != 0u) {
-            float av = decay[h] + rdl_scalar(dt_bias, h, (ng_flags & 8u) != 0u);
-            float sp = (av > 20.0f) ? av : log1pf(expf(av));
-            float al = rdl_scalar(a_log, h, (ng_flags & 16u) != 0u);
-            fade = expf(decay_scale * expf(al) * sp);
-            beta = 1.0f / (1.0f + expf(-rate[h]));
-        } else {
-            fade = expf(decay[h]);
-            beta = rate[h];
-        }
-
-        u64 state_base = u64(s * heads + h) * 128ull * 128ull;
-        V4 S[16];
-        if (pos == 0u) {
-#pragma unroll
-            for (u32 u = 0u; u < 16u; u++) S[u] = V4{};
-        } else {
-#pragma unroll
-            for (u32 u = 0u; u < 16u; u++) {
-                S[u] = *reinterpret_cast<const V4*>(
-                    state + state_base + u64(i_base + u) * 128ull + u64(j_col));
+    u32 prev = 0xFFFFFFFFu;
+    for (u32 c = 0u; c < cnt; c++) {
+        u32 r = sm_r[c], pos = sm_pos[c];
+        bool dup = (c > 0u && pos == prev);
+        if (!dup) {
+            if (sg < 2u + gqa) {
+                const float* cx = (sg == 0u) ? q_raw : ((sg == 1u) ? k_raw : v_raw);
+                const u8* cw = (sg == 0u) ? wq : ((sg == 1u) ? wk : wv);
+                float* cst = (sg == 0u) ? q_st : ((sg == 1u) ? k_st : v_st);
+                float* cdst = (sg == 0u) ? sm_q : ((sg == 1u) ? sm_k : sm_v[sg - 2u]);
+                u32 cch = (sg < 2u) ? (kh * 128u) : ((kh * gqa + (sg - 2u)) * 128u);
+                u32 cw_tot = (sg < 2u) ? (kv_heads * 128u) : (heads * 128u);
+                float ceps = (sg == 0u) ? q_eps : k_eps;
+                float csc = (sg == 0u) ? q_scale : k_scale;
+                rdl_conv4_head(cx + u64(r) * u64(cw_tot), cw, cst, cdst, s, cch, cw_tot, pos,
+                               conv_bf16, sg < 2u, ceps, csc, lane);
             }
+            prim::block_sync();
+            prev = pos;
         }
-        V4 v4 = *reinterpret_cast<const V4*>(&sm_v[g][j_col]);
-        V4 last4 = rdl_step<16u, 4u>(S, &sm_k[i_base], &sm_q[i_base], v4, fade, beta, scale);
+        for (u32 g = 0u; g < gqa; g++) {
+            u32 h = kh * gqa + g;
+            V4 last4 = {};
+            if (!dup) {
+                u64 rh = u64(r) * u64(heads) + u64(h);
+                float fade, beta;
+                if ((ng_flags & 4u) != 0u) {
+                    float av = decay[rh] + rdl_scalar(dt_bias, h, (ng_flags & 8u) != 0u);
+                    float sp = (av > 20.0f) ? av : log1pf(expf(av));
+                    float al = rdl_scalar(a_log, h, (ng_flags & 16u) != 0u);
+                    fade = expf(decay_scale * expf(al) * sp);
+                    beta = 1.0f / (1.0f + expf(-rate[rh]));
+                } else {
+                    fade = expf(decay[rh]);
+                    beta = rate[rh];
+                }
+                u64 state_base = u64(s * heads + h) * 128ull * 128ull;
+                V4 S[16];
+                if (pos == 0u) {
 #pragma unroll
-        for (u32 u = 0u; u < 16u; u++) {
-            *reinterpret_cast<V4*>(
-                state + state_base + u64(i_base + u) * 128ull + u64(j_col)) = S[u];
-        }
-        if (i_part == 0u) {
-            float ss = last4.v[0] * last4.v[0] + last4.v[1] * last4.v[1] +
-                       last4.v[2] * last4.v[2] + last4.v[3] * last4.v[3];
-            ss += prim::wave_xor_f32(ss, 1u);
-            ss += prim::wave_xor_f32(ss, 2u);
-            if (lane == 0u) sm_ss[sg] = ss;
-        }
-        prim::block_sync();
-        if (i_part == 0u) {
-            float tot = (sm_ss[0] + sm_ss[1]) + (sm_ss[2] + sm_ss[3]) +
-                        (sm_ss[4] + sm_ss[5]) + (sm_ss[6] + sm_ss[7]);
-            float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
-            float4 w4;
-            if (w_bf16) {
-                uint2 wb = *reinterpret_cast<const uint2*>(static_cast<const u16*>(w_norm) + j_col);
-                w4 = make_float4(__uint_as_float(wb.x << 16u), __uint_as_float(wb.x & 0xFFFF0000u),
-                                 __uint_as_float(wb.y << 16u), __uint_as_float(wb.y & 0xFFFF0000u));
-            } else {
-                w4 = *reinterpret_cast<const float4*>(static_cast<const float*>(w_norm) + j_col);
+                    for (u32 u = 0u; u < 16u; u++) S[u] = V4{};
+                } else {
+#pragma unroll
+                    for (u32 u = 0u; u < 16u; u++) {
+                        S[u] = *reinterpret_cast<const V4*>(
+                            state + state_base + u64(i_base + u) * 128ull + u64(j_col));
+                    }
+                }
+                V4 v4 = *reinterpret_cast<const V4*>(&sm_v[g][j_col]);
+                last4 = rdl_step<16u, 4u>(S, &sm_k[i_base], &sm_q[i_base], v4, fade, beta, scale);
+#pragma unroll
+                for (u32 u = 0u; u < 16u; u++) {
+                    *reinterpret_cast<V4*>(
+                        state + state_base + u64(i_base + u) * 128ull + u64(j_col)) = S[u];
+                }
+                if (cnt > 1u && i_part == 0u) {
+                    *reinterpret_cast<V4*>(&sm_v[g][j_col]) = last4;
+                }
+            } else if (i_part == 0u) {
+                last4 = *reinterpret_cast<const V4*>(&sm_v[g][j_col]);
             }
-            u64 vo = u64(h) * 128ull + u64(j_col);
-            float4 z4 = *reinterpret_cast<const float4*>(z_gate + vo);
-            auto gate = [&](float zv) {
-                float sgv = 1.0f / (1.0f + expf(-zv));
-                return silu ? (zv * sgv) : sgv;
-            };
-            V4 o4;
-            o4.v[0] = last4.v[0] * inv * w4.x * gate(z4.x);
-            o4.v[1] = last4.v[1] * inv * w4.y * gate(z4.y);
-            o4.v[2] = last4.v[2] * inv * w4.z * gate(z4.z);
-            o4.v[3] = last4.v[3] * inv * w4.w * gate(z4.w);
-            *reinterpret_cast<V4*>(out + vo) = o4;
+            if (i_part == 0u) {
+                float ss = last4.v[0] * last4.v[0] + last4.v[1] * last4.v[1] +
+                           last4.v[2] * last4.v[2] + last4.v[3] * last4.v[3];
+                ss += prim::wave_xor_f32(ss, 1u);
+                ss += prim::wave_xor_f32(ss, 2u);
+                if (lane == 0u) sm_ss[sg] = ss;
+            }
+            prim::block_sync();
+            if (i_part == 0u) {
+                float tot = (sm_ss[0] + sm_ss[1]) + (sm_ss[2] + sm_ss[3]) +
+                            (sm_ss[4] + sm_ss[5]) + (sm_ss[6] + sm_ss[7]);
+                float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+                u64 vo = u64(r * heads + h) * 128ull + u64(j_col);
+                float4 z4 = *reinterpret_cast<const float4*>(z_gate + vo);
+                auto gate = [&](float zv) {
+                    float sgv = 1.0f / (1.0f + expf(-zv));
+                    return silu ? (zv * sgv) : sgv;
+                };
+                V4 o4;
+                o4.v[0] = last4.v[0] * inv * w4.x * gate(z4.x);
+                o4.v[1] = last4.v[1] * inv * w4.y * gate(z4.y);
+                o4.v[2] = last4.v[2] * inv * w4.z * gate(z4.z);
+                o4.v[3] = last4.v[3] * inv * w4.w * gate(z4.w);
+                *reinterpret_cast<V4*>(out + vo) = o4;
+            }
+            if (g + 1u < gqa || c + 1u < cnt) prim::block_sync();
         }
-        if (g + 1u < gqa) prim::block_sync();
     }
 }
 

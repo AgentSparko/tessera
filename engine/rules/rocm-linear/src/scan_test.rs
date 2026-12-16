@@ -716,19 +716,14 @@ fn rocm_delta_conv_parity() {
         );
         let off = dev_knobs(rdna.clone(), &["rocm_delta_rows:conv_fuse=0"]).pinned(pins.clone());
         assert!(!has_dc(&lower(&g, 0, &[(Rows, 1)], &off).unwrap()));
-        for extra in [vec![(Rows, 2)], vec![(Rows, 1), (PEEK, 1)]] {
+        assert!(has_dc(&lower(&g, 0, &[(Rows, 4)], &dev).unwrap()));
+        for extra in [vec![(Rows, 17)], vec![(Rows, 1), (PEEK, 1)]] {
             assert!(!has_dc(&lower(&g, 0, &extra, &dev).unwrap()));
         }
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
         let live_dev = Device::default().on(platform.clone()).pinned(pins);
-        let live_plan = lower(&g, 0, &[(Rows, 1)], &live_dev).unwrap();
-        assert_eq!(
-            (live_plan.steps.len(), live_plan.steps[0].kernel.name()),
-            (1, "rocm_delta_conv")
-        );
-        let mut runner = open(live_plan, settings).unwrap();
         let specs = [
             (vec![256, 4], 0.3, 0.0),
             (vec![256, 4], 0.3, 0.0),
@@ -746,22 +741,47 @@ fn rocm_delta_conv_parity() {
             w_refs.push(r);
             packed.push(p);
         }
-        load_all(&mut *runner, &w_refs, &packed);
-        let mut store = Store::default();
-        for &(slot, pos) in &[(0u32, 0u32), (0, 1), (1, 0), (0, 2), (1, 1), (0, 3)] {
-            let ins = vec![
-                draw_f32(vec![1, 256], 0.4, 0.0, &mut rng),
-                draw_f32(vec![1, 256], 0.4, 0.0, &mut rng),
-                draw_f32(vec![1, 512], 0.3, 0.0, &mut rng),
-                draw_f32(vec![1, 4], 0.2, -0.3, &mut rng),
-                draw_f32(vec![1, 4], 0.2, 0.3, &mut rng),
-                draw_f32(vec![1, 4, 128], 0.5, 0.0, &mut rng),
-                Tensor::u32(vec![1], vec![slot]),
-                Tensor::u32(vec![1], vec![pos]),
-            ];
-            let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
-            let tag = format!("fuse_ab={fuse_ab} slot={slot} pos={pos}");
-            run_close(&mut *runner, &ins, &want[0], [0.9999, 1e-3], &tag);
+        for (m, batches) in [
+            (
+                1u64,
+                &[(&[0u32][..], &[0u32][..]), (&[0], &[1]), (&[1], &[0])][..],
+            ),
+            (
+                4,
+                &[
+                    (&[0, 1, 0, 1], &[0, 0, 1, 1]),
+                    (&[1, 0, 0, 1], &[2, 2, 2, 3]),
+                ],
+            ),
+        ] {
+            let live_plan = lower(&g, 0, &[(Rows, m)], &live_dev).unwrap();
+            assert_eq!(
+                (live_plan.steps.len(), live_plan.steps[0].kernel.name()),
+                (1, "rocm_delta_conv")
+            );
+            let mut runner = open(live_plan, settings).unwrap();
+            load_all(&mut *runner, &w_refs, &packed);
+            let (mut store, ms) = (Store::default(), m as usize);
+            for &(slots, pos) in batches {
+                let ins = vec![
+                    draw_f32(vec![ms, 256], 0.4, 0.0, &mut rng),
+                    draw_f32(vec![ms, 256], 0.4, 0.0, &mut rng),
+                    draw_f32(vec![ms, 512], 0.3, 0.0, &mut rng),
+                    draw_f32(vec![ms, 4], 0.2, -0.3, &mut rng),
+                    draw_f32(vec![ms, 4], 0.2, 0.3, &mut rng),
+                    draw_f32(vec![ms, 4, 128], 0.5, 0.0, &mut rng),
+                    Tensor::u32(vec![ms], slots.to_vec()),
+                    Tensor::u32(vec![ms], pos.to_vec()),
+                ];
+                let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
+                run_close(
+                    &mut *runner,
+                    &ins,
+                    &want[0],
+                    [0.9999, 1e-3],
+                    &format!("ab={fuse_ab} m={m}"),
+                );
+            }
         }
     }
 }

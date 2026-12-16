@@ -16,7 +16,7 @@ const THREADS: usize = 128;
 const NG_THREADS: usize = 256;
 const NG_SMEM: usize = 25_348;
 const CONV_V_WARPS: usize = NG_THREADS / 32 - 2;
-const CONV_SMEM: usize = (2 + CONV_V_WARPS) * 128 * 4 + 32;
+const CONV_SMEM: usize = (2 + CONV_V_WARPS) * 128 * 4 + 164;
 const WY_THREADS: usize = 256;
 const WY_MIN_ROWS: usize = 32;
 const WY128_SMEM: usize = 60_096;
@@ -31,6 +31,7 @@ tessera_kernel_registry::knob_table! {
     dec_max_rows = 16, knob 0..=16;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
     conv_fuse = 1, knob 0..=1;
+    conv_max_rows = 16, knob 0..=16;
     waves_per_eu, knob 1..=7, unset;
 }
 
@@ -415,7 +416,7 @@ struct NgHead {
     silu: bool,
     w_bf16: bool,
     waves: Option<usize>,
-    conv_fuse: bool,
+    conv_max_rows: usize,
 }
 
 fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
@@ -495,7 +496,11 @@ fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
             silu: act == Act::Silu,
             w_bf16,
             waves,
-            conv_fuse: tune.conv_fuse() != 0,
+            conv_max_rows: if tune.conv_fuse() != 0 {
+                tune.conv_max_rows()
+            } else {
+                0
+            },
         });
     }
     None
@@ -723,8 +728,7 @@ fn propose_rocm_delta_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let h = match_ng_head(tree, at)?;
     let s = h.site;
-    if !h.conv_fuse
-        || s.rows.most() != 1
+    if s.rows.most() > h.conv_max_rows
         || !s.heads.is_multiple_of(s.kv_heads)
         || s.heads / s.kv_heads > CONV_V_WARPS
     {
