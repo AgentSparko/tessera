@@ -6,7 +6,7 @@ use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::testing::{St, shape_of, slice};
 use tessera_checkpoint::{Slice, Stored};
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
-use tessera_engine::mla::{Config as MlaConfig, RotatedMoe, program};
+use tessera_engine::mla::{Config as MlaConfig, Moe, RotatedMoe, program};
 use tessera_engine::{Linear, PathSeg, PleStore};
 
 fn released_slices(out_hidden: usize) -> Vec<Slice> {
@@ -186,28 +186,49 @@ fn rotated_names_resolve() {
     );
 }
 
-/// A scaled config still detects as `mla`.
+/// Known kinds load with tables. Others detect, then fail.
 #[test]
-fn scaled_rope_refused() {
-    let with = |extra: &str| CONFIG.replacen('{', &format!("{{{extra},"), 1);
+fn rope_scaling_kinds() {
+    let plain = CONFIG.replace(
+        r#", "index_n_heads": 2, "index_head_dim": 32,
+  "index_topk": 4, "index_topk_freq": 1"#,
+        "",
+    );
+    let with = |base: &str, extra: &str| base.replacen('{', &format!("{{{extra},"), 1);
+    let yarn = r#""rope_scaling": {"type": "yarn", "factor": 40, "mscale": 1.0,
+        "mscale_all_dim": 1.0, "original_max_position_embeddings": 4096}"#;
+    let c = config(&with(&plain, yarn), 1, 8).unwrap();
+    let r = c.rope_scale.as_ref().unwrap();
+    assert!((r.score - (0.1 * 40f32.ln() + 1.0).powi(2)).abs() < 1e-6);
+    let rules = rules(&c, false);
+    let tables = program::<Moe>(&c).weights.into_iter().filter(|w| {
+        let first = w.path.first();
+        matches!(first, Some(PathSeg::Field(f)) if f == "rope_tables")
+    });
+    assert_eq!(tables.count(), 2);
+    for path in ["rope_tables.0", "rope_tables.1"] {
+        assert!(rules.iter().any(|(p, _)| p == path), "{path}");
+    }
     for extra in [
-        r#""rope_scaling": {"type": "yarn", "factor": 40}"#,
-        r#""rope_scaling": {"rope_type": "llama3", "factor": 8.0}"#,
+        r#""rope_scaling": {"type": "longrope", "factor": 40}"#,
         r#""rope_scaling": {"factor": 2.0}"#,
     ] {
-        let json = with(extra);
+        let json = with(&plain, extra);
         assert_eq!(spot(&json).unwrap().name, "mla");
         let err = config(&json, 1, 8).err().unwrap().to_string();
-        assert!(err.contains("rope scaling"), "{err}");
+        assert!(err.contains("rope"), "{err}");
     }
-    let nested = r#""rope_theta": 8000000"#;
-    let json = CONFIG.replace(nested, &format!(r#"{nested}, "rope_type": "yarn""#));
-    assert!(config(&json, 1, 8).is_err());
+    assert!(config(&with(CONFIG, yarn), 1, 8).is_err());
     for extra in [
         r#""rope_scaling": null"#,
         r#""rope_scaling": {"rope_type": "default"}"#,
     ] {
-        config(&with(extra), 1, 8).unwrap();
+        assert!(
+            config(&with(CONFIG, extra), 1, 8)
+                .unwrap()
+                .rope_scale
+                .is_none()
+        );
     }
 }
 

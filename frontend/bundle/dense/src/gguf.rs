@@ -44,6 +44,7 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
         },
         kv_heads: integer("attention.head_count_kv")?,
         rope_theta: float("rope.freq_base")?,
+        rope_scale: None,
         eps: float("attention.layer_norm_rms_epsilon")?,
         experts: 0,
         top_k: 0,

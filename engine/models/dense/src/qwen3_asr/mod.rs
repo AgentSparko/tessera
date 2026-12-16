@@ -150,6 +150,7 @@ impl Config {
                 stack: Stack::sized([151_936, 2048, 28, 16, 128, 6144], max_seqs, max_context),
                 kv_heads: 8,
                 rope_theta: 1_000_000.0,
+                rope_scale: None,
                 eps: 1e-6,
                 experts: 0,
                 top_k: 0,

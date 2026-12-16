@@ -36,6 +36,7 @@ fn quarters() -> Config {
         stack: tessera_models::Stack::sized([32, 64, 2, 8, 8, 32], 2, 8),
         kv_heads: 4,
         rope_theta: 1e4,
+        rope_scale: None,
         eps: 1e-6,
         experts: 4,
         top_k: 2,

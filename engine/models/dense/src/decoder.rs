@@ -2,6 +2,9 @@
 
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::rope_scale::{
+    Base, Params, ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, scale, table_dims,
+};
 use tessera_models_core::shared::Swiglu;
 use tessera_models_core::shared::{
     Attend, Dense, ExpertSet, PlainExperts, Side, Stack, Steps, TapSink, sparse_pick,
@@ -139,6 +142,8 @@ pub struct Config {
     pub stack: Stack,
     pub kv_heads: u64,
     pub rope_theta: f32,
+    /// Host-computed rotation in place of `rope_theta`.
+    pub rope_scale: Option<Scaled>,
     pub eps: f32,
     /// Experts per layer and per row. Zero means dense.
     pub experts: u64,
@@ -146,6 +151,28 @@ pub struct Config {
     pub scales: Scales,
     /// The embedding table is also the output head.
     pub tied: bool,
+}
+
+/// The scaled rotation `rope_scaling` sets, if any. Unknown kinds misfit.
+fn rope_scale(k: &mut Keys, theta: f32, dim: u64) -> Option<Scaled> {
+    let p: Option<Params> = k.or(&[ROPE_SCALING.name], None);
+    let p = p?;
+    let base = Base {
+        theta: f64::from(theta),
+        dim,
+        max_positions: k.or(&["max_position_embeddings"], None),
+    };
+    let scaled = p.name().and_then(|name| match name {
+        "default" => Ok(None),
+        _ => scale(&p, &base).map(Some),
+    });
+    match scaled {
+        Ok(s) => s,
+        Err(e) => {
+            k.misfit(ROPE_SCALING.name, e);
+            None
+        }
+    }
 }
 
 /// `rope_theta` at the root, else under `rope_parameters`.
@@ -162,7 +189,6 @@ impl Config {
         k.fix(&top, HIDDEN_ACT.name, json!("silu"));
         k.fix(&top, ATTENTION_BIAS.name, json!(kind == "qwen2"));
         k.fix(&top, MLP_BIAS.name, json!(false));
-        k.fix(&top, ROPE_SCALING.name, json!(null));
         k.fix(&top, USE_SLIDING_WINDOW.name, json!(false));
         let types = k.read_or(&top, LAYER_TYPES, Vec::new());
         if types.iter().any(|t| t != "full_attention") {
@@ -191,10 +217,13 @@ impl Config {
         };
         let head_dim = k.read_or(&top, HEAD_DIM, hidden.checked_div(heads).unwrap_or(0));
         let sizes = [vocab, hidden, layers, heads, head_dim, ffn];
+        let theta = rope_theta(k);
+        let rope_scale = rope_scale(k, theta, head_dim);
         Self {
             stack: Stack::sized(sizes, max_seqs, max_context),
             kv_heads: k.read(&top, KV_HEADS),
-            rope_theta: rope_theta(k),
+            rope_theta: theta,
+            rope_scale,
             eps: k.read(&top, EPS),
             experts,
             top_k: k.read_or(&top, TOP_K, 0),
@@ -214,6 +243,7 @@ impl Config {
             stack: Stack::sized([152_064, 5120, 48, 40, 128, 13_824], max_seqs, max_context),
             kv_heads: 8,
             rope_theta: 1e6,
+            rope_scale: None,
             eps: 1e-6,
             experts: 0,
             top_k: 0,
@@ -228,6 +258,7 @@ impl Config {
             stack: Stack::sized([151_936, 1024, 28, 16, 128, 3072], max_seqs, max_context),
             kv_heads: 8,
             rope_theta: 1e6,
+            rope_scale: None,
             eps: 1e-6,
             experts: 0,
             top_k: 0,
@@ -242,6 +273,7 @@ impl Config {
             stack: Stack::sized([49_152, 960, 32, 15, 64, 2560], max_seqs, max_context),
             kv_heads: 5,
             rope_theta: 1e5,
+            rope_scale: None,
             eps: 1e-5,
             ..Self::qwen3(max_seqs, max_context)
         }
@@ -253,6 +285,7 @@ impl Config {
             stack: Stack::sized([49_155, 1024, 24, 16, 64, 512], max_seqs, max_context),
             kv_heads: 8,
             rope_theta: 1.5e6,
+            rope_scale: None,
             eps: 1e-6,
             experts: 32,
             top_k: 8,
@@ -287,6 +320,7 @@ impl Config {
             stack: Stack::small(64, 32, 128),
             kv_heads: 1,
             rope_theta: 1e4,
+            rope_scale: None,
             eps: 1e-6,
             experts: 0,
             top_k: 0,
@@ -339,7 +373,10 @@ impl Config {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
+        let scaled = self.rope_scale.is_some();
+        let (dim, positions) = (self.stack.head_dim, self.stack.max_context);
         let mut own = vec![(KvHeads, self.kv_heads)];
+        own.extend(table_dims(scaled, dim, positions));
         if self.experts > 0 {
             own.extend([(Experts, self.experts), (TopK, self.top_k)]);
         }
@@ -383,6 +420,9 @@ pub struct Decoder<N: HeadNorm, M: Mlp, B: QkvBias = ()> {
     pub layers: Vec<Layer<N, M, Linear, B>>,
     #[shape(Hidden)]
     pub norm: Norm,
+    /// Cos, then sin, by position.
+    #[shape(ROPE_TABLES, ROPE_POS, ROPE_HALF)]
+    pub rope_tables: Vec<Embed>,
 }
 
 /// One layer's kept keys and values.
@@ -495,10 +535,12 @@ impl Pass<'_> {
         if let Some((vis, mask)) = self.visual {
             x = x.mul(&mask.expand(1, Hidden)).add(vis);
         }
+        let tables = look_up(m, self.positions, &w.rope_tables);
+        assert_eq!(tables.is_some(), c.rope_scale.is_some(), "rotary tables");
         for (i, l) in w.layers.iter().enumerate() {
             let [out] = m.composite(Composite::Layer, || {
                 let h = x.rms_norm(&l.ln1, c.eps);
-                let attend = || [self.attention(l, &h, kept.map(|k| &k[i]))];
+                let attend = || [self.attention(l, &h, (kept.map(|k| &k[i]), tables.as_ref()))];
                 let [attn] = m.composite(Composite::Attention, attend);
                 let x = scaled(attn, s.residual).add(&x);
                 let h = x.rms_norm(&l.ln2, c.eps);
@@ -516,7 +558,7 @@ impl Pass<'_> {
         &self,
         l: &Layer<N, M, Linear, B>,
         h: &Tensor,
-        kept: Option<&Cache>,
+        (kept, tables): (Option<&Cache>, Option<&[Tensor; 2]>),
     ) -> Tensor {
         let (c, rows) = (self.c, self.rows);
         let lead: Vec<DimExpr> = match self.slots {
@@ -524,8 +566,9 @@ impl Pass<'_> {
             None => vec![Seqs.into(), rows.into()],
         };
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
-        let heads =
-            Attend::new(&l.o, lead, shape).rotary(self.positions, c.rope_theta, Pairs::Halves);
+        let heads = Attend::new(&l.o, lead, shape)
+            .rotary(self.positions, c.rope_theta, Pairs::Halves)
+            .by_tables(tables, ROPE_HALF.into());
         let turn = |t: Tensor, side: Side| match side.of([&l.q_norm, &l.k_norm]) {
             Some(norm) => norm.apply(t, c.eps),
             None => t,

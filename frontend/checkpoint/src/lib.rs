@@ -39,7 +39,7 @@ pub use disk::trim_read_buffers;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
-pub use offer::{Offer, OfferOverlay, RawSpan, Slice, Stored};
+pub use offer::{Floats, Offer, OfferOverlay, RawSpan, Slice, Stored};
 pub(crate) use tessera_frontend_registry::scatter;
 pub use torch::Torch;
 

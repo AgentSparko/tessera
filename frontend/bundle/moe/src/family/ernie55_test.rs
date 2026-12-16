@@ -79,7 +79,8 @@ fn transposes_mhc_projections() {
         floats: HashMap::from([(name.into(), data)]),
     };
     let offer = ErnieOffer::with_rope(Box::new(mock), &Config::ernie55_small());
-    assert_eq!(offer.slices()[0].shape, vec![2, 3]);
+    let listed = offer.slices().into_iter().find(|s| s.name == name);
+    assert_eq!(listed.unwrap().shape, vec![2, 3]);
     let to_f32 = |b: Vec<u8>| -> Vec<f32> {
         b.as_chunks::<4>()
             .0

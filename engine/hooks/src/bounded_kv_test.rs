@@ -75,6 +75,7 @@ fn rewrite_three_families() {
         stack,
         kv_heads: 2,
         rope_theta: 1e4,
+        rope_scale: None,
         eps: 1e-6,
         experts: 0,
         top_k: 0,

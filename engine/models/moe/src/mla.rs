@@ -1,5 +1,8 @@
 //! DeepSeek-style decoders: low-rank attention, MoE, indexed keys.
 
+use tessera_models_core::rope_scale::{
+    ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
+};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, Dense, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps,
@@ -39,6 +42,8 @@ pub struct Config {
     pub nope: u64,
     pub rope: u64,
     pub rope_theta: f32,
+    /// Host-computed rotation in place of `rope_theta`.
+    pub rope_scale: Option<RopeScale>,
     pub q_latent: u64,
     pub latent: u64,
     pub dense_ffn: u64,
@@ -52,6 +57,13 @@ pub struct Config {
     pub multimodal: bool,
     /// Emits tree-mask verification and snapshot KV compaction entries.
     pub tree_verify: bool,
+}
+
+/// A scaled rotation and its attention score factor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RopeScale {
+    pub scaled: Scaled,
+    pub score: f32,
 }
 
 /// The indexer's shape, and which layers run one.
@@ -83,6 +95,7 @@ impl Config {
             nope: 192,
             rope: 64,
             rope_theta: 8e6,
+            rope_scale: None,
             q_latent: 2048,
             latent: 512,
             dense_ffn: 12_288,
@@ -105,6 +118,7 @@ impl Config {
             nope: 128,
             rope: 64,
             rope_theta: 1e4,
+            rope_scale: None,
             q_latent: 1536,
             latent: 512,
             dense_ffn: 18_432,
@@ -126,6 +140,7 @@ impl Config {
             nope: 16,
             rope: 16,
             rope_theta: 1e4,
+            rope_scale: None,
             q_latent: 32,
             latent: 32,
             dense_ffn: 64,
@@ -185,6 +200,8 @@ impl Config {
             (MOE_LAYERS, layers - self.dense_layers),
             (INDEX_LAYERS, indexing as u64),
         ];
+        let scaled = self.rope_scale.is_some();
+        own.extend(table_dims(scaled, self.rope, self.stack.max_context));
         if let Some(i) = &self.index {
             own.extend([
                 (INDEX_HEADS, i.heads),
@@ -255,6 +272,9 @@ pub struct MlaBody<R: Routed> {
     pub norm: Norm,
     #[shape(Hidden, Vocab)]
     pub head: Linear,
+    /// Cos, then sin, by position.
+    #[shape(ROPE_TABLES, ROPE_POS, ROPE_HALF)]
+    pub rope_tables: Vec<Embed>,
 }
 
 /// Full MLA weights including device token embeddings.
@@ -421,7 +441,7 @@ impl Pass<'_> {
         let h = x.rms_norm(&a.norm, c.eps);
         self.note(CalibTap::AttnIn, &h);
         let picks = matches!(read, Keys::Pick(_));
-        let attend = || self.mla(l, a, &h, read, None);
+        let attend = || self.mla(l, a, &h, read, (None, &w.rope_tables));
         let (attn, keys) = self.region(Composite::Attention, picks, attend);
         let x = x.add(&attn);
         let h = x.rms_norm(&w.mlp_norm[l], c.eps);
@@ -473,13 +493,21 @@ impl Pass<'_> {
         w: &Attention,
         h: &Tensor,
         read: Keys,
-        gate: Option<&Linear>,
+        (gate, tables): (Option<&Linear>, &[Embed]),
     ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let feature = self.lead([]).len() as u32;
         let shape = [Heads.into(), Heads.into(), HeadDim.into()];
         let heads = Attend::new(&w.o, self.lead([]), shape);
-        let turn = |t: Tensor| t.rope(self.rope_positions, c.rope_theta, Pairs::Adjacent);
+        let lead = self.lead([]);
+        let looked = look_up(m, self.rope_positions, tables);
+        assert_eq!(looked.is_some(), c.rope_scale.is_some(), "rotary tables");
+        let turn = |t: Tensor| match &looked {
+            None => t.rope(self.rope_positions, c.rope_theta, Pairs::Adjacent),
+            Some([cos, sin]) => {
+                rope_by_table(&t, [cos, sin], &lead, (ROPE_HALF.into(), Pairs::Adjacent))
+            }
+        };
         let qa = h.matmul(&w.q_a);
         let kv = h.matmul(&w.kv_a);
         let idx_k = match read {
@@ -500,7 +528,8 @@ impl Pass<'_> {
         self.note(CalibTap::KvLatent, &latent);
         // Every head shares one rotary key part.
         let shared = turn(kv.slice(feature, LATENT, ROPE));
-        let scale = 1.0 / ((c.nope + c.rope) as f32).sqrt();
+        let score = c.rope_scale.as_ref().map_or(1.0, |r| r.score);
+        let scale = score / ((c.nope + c.rope) as f32).sqrt();
         let out = match &self.step {
             None => {
                 let q = nope.concat(&rope);
@@ -858,7 +887,7 @@ pub(crate) fn gated_attention(
         step: slots.zip(caches.as_deref()),
         calib: CalibTaps::default(),
     };
-    pass.mla(0, attn, h, Keys::All, Some(gate)).0
+    pass.mla(0, attn, h, Keys::All, (Some(gate), &[])).0
 }
 
 /// One cached MLA and MoE layer pass.
@@ -898,7 +927,7 @@ pub(crate) fn step_layer<R: Routed>(
     let [out] = m.composite(Composite::Layer, || {
         let h = x.rms_norm(&attn.norm, c.eps);
         let [a] = m.composite(Composite::Attention, || {
-            [pass.mla(0, attn, &h, read, None).0]
+            [pass.mla(0, attn, &h, read, (None, &[])).0]
         });
         let x = x.add(&a);
         let h = x.rms_norm(mlp_norm, c.eps);

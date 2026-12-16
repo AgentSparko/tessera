@@ -4,6 +4,7 @@ mod moe;
 pub use crate::kimi_k31::Index;
 pub use moe::{FfnBlock, Moe, RotatedMoe, Routed};
 
+use tessera_models_core::rope_scale::{Base, Params, Scaled, scale};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::{HyperWeights, ROPE, Stack, Steps, cat, hc_post, part, rows};
 use tessera_trace::DimName::*;
@@ -221,41 +222,30 @@ impl Config {
 
 /// Precomputed `[max_context, rope / 2]` cos/sin tables for HCA RoPE.
 pub fn hca_rope_tables(c: &Config) -> [Vec<f32>; 2] {
-    let (max_pos, dim) = (c.stack.max_context as usize, c.rope as usize);
-    let (half, base) = (dim / 2, c.hca_rope_theta as f64);
-    let corr = |r: f64, mp: f64| {
-        (dim as f64 * (mp / (r * std::f64::consts::TAU)).ln()) / (2.0 * base.ln())
+    let base = Base {
+        theta: f64::from(c.hca_rope_theta),
+        dim: c.rope,
+        max_positions: None,
     };
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|i| {
-            let extrap = base.powf(-((2 * i) as f64) / dim as f64);
-            match c.hca_yarn {
-                Some(y) if y.factor > 1.0 => {
-                    let mp = y.original_max_position as f64;
-                    let low = corr(y.beta_fast as f64, mp).floor().max(0.0);
-                    let mut high = corr(y.beta_slow as f64, mp).ceil().min((dim - 1) as f64);
-                    if (high - low).abs() < f64::EPSILON {
-                        high += 0.001;
-                    }
-                    let m = 1.0 - ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
-                    (extrap / y.factor as f64) * (1.0 - m) + extrap * m
-                }
-                _ => extrap,
-            }
-        })
-        .collect();
-    let (mut cos, mut sin) = (
-        Vec::with_capacity(max_pos * half),
-        Vec::with_capacity(max_pos * half),
-    );
-    for p in 0..max_pos {
-        for &f in &inv_freq {
-            let (s, c) = (p as f64 * f).sin_cos();
-            cos.push(c as f32);
-            sin.push(s as f32);
+    let scaled = match c.hca_yarn {
+        Some(y) if y.factor > 1.0 => {
+            let p = Params {
+                rope_type: Some("yarn".into()),
+                factor: Some(f64::from(y.factor)),
+                original_max_position_embeddings: Some(y.original_max_position),
+                attention_factor: Some(1.0),
+                beta_fast: Some(f64::from(y.beta_fast)),
+                beta_slow: Some(f64::from(y.beta_slow)),
+                ..Params::default()
+            };
+            scale(&p, &base).expect("yarn from known keys")
         }
-    }
-    [cos, sin]
+        _ => Scaled {
+            inv_freq: base.inv_freq(),
+            attention: 1.0,
+        },
+    };
+    scaled.tables(c.stack.max_context)
 }
 
 /// Sinkhorn mHC projection and scaling parameters.

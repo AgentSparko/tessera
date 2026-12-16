@@ -12,6 +12,7 @@ pub mod parts;
 pub mod repack;
 #[cfg(test)]
 mod repack_test;
+pub mod rope;
 pub mod stream;
 #[cfg(test)]
 mod stream_test;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tessera_bundle_core::arch::{Spot, push_routed, push_rules};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::Family;
-use tessera_checkpoint::{Offer, Slice, Stored};
+use tessera_checkpoint::{Floats, Offer, OfferOverlay, Slice, Stored};
 use tessera_engine::ernie55::{
     Config, Index, Mixing, Moe, RotatedMoe, Yarn, hca_rope_tables, program, stepper,
 };
@@ -36,10 +36,6 @@ fn elem_bytes(name: &str, stored: Stored) -> Read<usize> {
     }
 }
 
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
 fn transpose_bytes(src: &[u8], rows: usize, cols: usize, elem: usize) -> Vec<u8> {
     let mut dst = vec![0u8; rows * cols * elem];
     for r in 0..rows {
@@ -56,7 +52,6 @@ fn transpose_bytes(src: &[u8], rows: usize, cols: usize, elem: usize) -> Vec<u8>
 pub(crate) struct ErnieOffer {
     inner: Box<dyn Offer>,
     transposed: HashMap<String, (usize, usize, Stored)>,
-    synthetic: HashMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
 impl ErnieOffer {
@@ -69,19 +64,17 @@ impl ErnieOffer {
             .collect();
         let [cos, sin] = hca_rope_tables(cfg);
         let shape = vec![cfg.stack.max_context as usize, (cfg.rope / 2) as usize];
-        let synthetic = HashMap::from([
-            (HCA_COS.into(), (shape.clone(), cos)),
-            (HCA_SIN.into(), (shape, sin)),
-        ]);
+        let tables = Floats::default()
+            .with(HCA_COS, shape.clone(), cos)
+            .with(HCA_SIN, shape, sin);
         Self {
-            inner,
+            inner: Box::new(OfferOverlay::new(Box::new(tables), inner)),
             transposed,
-            synthetic,
         }
     }
 
     fn is_virtual(&self, name: &str) -> bool {
-        self.transposed.contains_key(name) || self.synthetic.contains_key(name)
+        self.transposed.contains_key(name)
     }
 
     /// Whole bytes for virtual slices. The runner cuts rank shares.
@@ -110,9 +103,6 @@ impl ErnieOffer {
 
 impl Offer for ErnieOffer {
     fn floats(&self, name: &str) -> Read<Vec<f32>> {
-        if let Some((_, v)) = self.synthetic.get(name) {
-            return Ok(v.clone());
-        }
         let v = self.inner.floats(name)?;
         let Some(&(rows, cols, _)) = self.transposed.get(name) else {
             return Ok(v);
@@ -139,8 +129,7 @@ impl Offer for ErnieOffer {
     }
 
     fn slices(&self) -> Vec<Slice> {
-        let mut out: Vec<Slice> = self
-            .inner
+        self.inner
             .slices()
             .into_iter()
             .map(|mut s| {
@@ -151,15 +140,7 @@ impl Offer for ErnieOffer {
                 }
                 s
             })
-            .collect();
-        for (name, (shape, _)) in &self.synthetic {
-            out.push(Slice {
-                name: name.clone(),
-                shape: shape.clone(),
-                stored: Stored::F32,
-            });
-        }
-        out
+            .collect()
     }
 
     fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
@@ -177,9 +158,6 @@ impl Offer for ErnieOffer {
     }
 
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
-        if let Some((_, v)) = self.synthetic.get(name) {
-            return Ok(f32_bytes(v));
-        }
         let bytes = self.inner.packed(name)?;
         let Some(&(rows, cols, stored)) = self.transposed.get(name) else {
             return Ok(bytes);
@@ -202,10 +180,6 @@ impl Offer for ErnieOffer {
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
-        if let Some((shape, v)) = self.synthetic.get(name) {
-            let (lo, hi) = Self::row_range(name, rows, shape[1], v.len())?;
-            return Ok(f32_bytes(&v[lo..hi]));
-        }
         if let Some(&(orig_rows, _, stored)) = self.transposed.get(name) {
             let full = self.packed(name)?;
             let stride = orig_rows * elem_bytes(name, stored)?;
@@ -216,7 +190,7 @@ impl Offer for ErnieOffer {
     }
 
     fn is_decoded_float(&self, name: &str) -> bool {
-        !self.synthetic.contains_key(name) && self.inner.is_decoded_float(name)
+        self.inner.is_decoded_float(name)
     }
 
     tessera_checkpoint::forward_offer!(

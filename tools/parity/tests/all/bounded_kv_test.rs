@@ -19,6 +19,7 @@ fn model(seqs: u64, head_dim: u64) -> Setup {
         stack,
         kv_heads: 2,
         rope_theta: 10_000.0,
+        rope_scale: None,
         eps: 1e-6,
         experts: 0,
         top_k: 0,

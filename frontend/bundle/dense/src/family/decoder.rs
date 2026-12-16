@@ -1,9 +1,10 @@
 //! Decoders over the shared decoder config, one line each.
 
 use std::error::Error;
+use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, find, known, unknown};
-use tessera_bundle_core::parts::{Cut, Part, from_offer};
-use tessera_bundle_core::{config, held};
+use tessera_bundle_core::parts::{Cut, Part, from_opened};
+use tessera_bundle_core::{config, offer_for, rope, streamed};
 use tessera_engine::decoder::{Config, Moe, SparseMoe, stepper_with, taps_with};
 use tessera_engine::shared::Swiglu;
 use tessera_engine::{Graph, Norm, Vector};
@@ -32,21 +33,27 @@ fn step(arch: &Arch, ask: &Ask) -> Result<Built> {
     c.stack.steps = ask.steps;
     c.stack.taps = ask.taps.to_vec();
     let graph = (family(arch.name)?.step)(&c);
-    held(ask, graph, c.stack.layers, &arch.rules())
+    let offer = offer_for(ask.dir, ask.manifest, ask.overrides)?;
+    let offer = rope::with_tables(offer, c.rope_scale.as_ref(), c.stack.max_context);
+    let mut rules = arch.rules();
+    rules.extend(rope::rules(c.rope_scale.is_some()));
+    rules.extend_from_slice(ask.user);
+    streamed(graph, offer, c.stack.layers, rules)
 }
 
 /// A part's step graph, its weights from the checkpoint offer.
 fn part(arch: &Arch, cut: &Cut) -> Result<Part> {
     let (_, c) = config(&cut.dir, cut.sized(256), cut.overrides)?;
-    from_offer(
-        (family(arch.name)?.step)(&c),
-        cut.dir.clone(),
-        cut.manifest,
-        c.stack.layers,
-        arch.rules(),
-        cut.user.to_vec(),
-        cut.json.to_string(),
-    )
+    let step = family(arch.name)?.step;
+    let mut rules = arch.rules();
+    rules.extend(rope::rules(c.rope_scale.is_some()));
+    let (scaled, positions) = (c.rope_scale.clone(), c.stack.max_context);
+    let open = move |dir: &Path, manifest: Option<&str>| {
+        let offer = tessera_bundle_core::offer(dir, manifest)?;
+        Ok(rope::with_tables(offer, scaled.as_ref(), positions))
+    };
+    let layers = c.stack.layers;
+    from_opened(cut, c, layers, |_, _| rules, [step, step], open)
 }
 
 /// Registers decoders by model type, head norm, MLP, bias.

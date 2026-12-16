@@ -176,6 +176,8 @@ pub struct Attend<'a, D: Dense> {
     head_dim: DimExpr,
     /// Positions, theta, pairing and pairs turned, if rotating.
     rope: Option<(&'a Tensor, f32, Pairs, Option<u32>)>,
+    /// Host cos and sin rows and width, replacing `theta`.
+    tables: Option<(&'a [Tensor; 2], DimExpr)>,
 }
 
 impl<'a, D: Dense> Attend<'a, D> {
@@ -189,7 +191,14 @@ impl<'a, D: Dense> Attend<'a, D> {
             kv_heads,
             head_dim,
             rope: None,
+            tables: None,
         }
+    }
+
+    /// Rotates by `lead ++ [half]` cos and sin rows, when given.
+    pub fn by_tables(mut self, tables: Option<&'a [Tensor; 2]>, half: DimExpr) -> Self {
+        self.tables = tables.map(|t| (t, half));
+        self
     }
 
     /// Queries and keys rotate after their `turn`.
@@ -211,6 +220,11 @@ impl<'a, D: Dense> Attend<'a, D> {
         let Some((positions, theta, pairs, turned)) = self.rope else {
             return t;
         };
+        if let Some(([cos, sin], half)) = &self.tables {
+            assert!(turned.is_none(), "host rotary tables turn every pair");
+            let half = half.clone();
+            return crate::rope_scale::rope_by_table(&t, [cos, sin], &self.lead, (half, pairs));
+        }
         match turned {
             Some(n) => t.rope_part(positions, theta, pairs, n),
             None => t.rope(positions, theta, pairs),

@@ -16,6 +16,7 @@ fn toy_mla() -> mla::Config {
         nope: 4,
         rope: 4,
         rope_theta: 1e4,
+        rope_scale: None,
         q_latent: 8,
         latent: 8,
         dense_ffn: 16,
