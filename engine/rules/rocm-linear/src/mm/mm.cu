@@ -53,21 +53,6 @@ TESSERA_FN void load_x_tile(const float* x, _Float16 s_xh[BM][40], u32 r0, u32 k
     }
 }
 
-// Prefetches FP32 activations for one K=BK BF16 WMMA tile.
-template <u32 BM, u32 BK, u32 NT>
-TESSERA_FN void fetch_x_bf16(const float* x, float4 rx[BM / (NT / (BK / 4u))], u32 r0, u32 kb,
-                             u32 m, u32 k, u32 tid) {
-    constexpr u32 XTP = BK / 4u;
-    constexpr u32 RSTEP = NT / XTP;
-    u32 tr = tid / XTP, tc = (tid & (XTP - 1u)) << 2u;
-#pragma unroll
-    for (u32 s = 0u; s < BM / RSTEP; s++) {
-        u32 row = r0 + s * RSTEP + tr, ck = kb + tc;
-        rx[s] = (row < m && ck < k) ? *reinterpret_cast<const float4*>(x + u64(row) * k + ck)
-                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-}
-
 // Converts prefetched activations to BF16 or F16 in swizzled LDS.
 template <u32 BM, u32 BK, u32 NT, bool F16 = false>
 TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / (BK / 4u))], short s_x[BM][BK], u32 tid) {
@@ -90,16 +75,24 @@ TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / (BK / 4u))], short s_x[B
 
 // Prefetches raw BF16 weights for one K=BK tile.
 template <u32 BN, u32 BK, u32 NT>
-TESSERA_FN void fetch_w_bf16(const u16* w, uint4 rw[BN / (NT / (BK / 8u))], u32 c0, u32 kb, u32 n,
-                             u32 k, u32 tid) {
+TESSERA_FN void fetch_w_bf16(const u16* __restrict__ w, uint4 rw[BN / (NT / (BK / 8u))], u32 c0,
+                             u32 kb, u32 n, u32 k, u32 tid, bool full_n) {
     constexpr u32 WTP = BK / 8u;
     constexpr u32 CSTEP = NT / WTP;
     u32 wr = tid / WTP, wc = (tid & (WTP - 1u)) << 3u;
+    if (full_n && kb + BK <= k) {
+        const u16* wp = w + u64(c0 + wr) * k + kb + wc;
 #pragma unroll
-    for (u32 s = 0u; s < BN / CSTEP; s++) {
-        u32 col = c0 + s * CSTEP + wr, ck = kb + wc;
-        rw[s] = (col < n && ck < k) ? *reinterpret_cast<const uint4*>(w + u64(col) * k + ck)
-                                    : make_uint4(0u, 0u, 0u, 0u);
+        for (u32 s = 0u; s < BN / CSTEP; s++) {
+            rw[s] = *reinterpret_cast<const uint4*>(wp + u64(s * CSTEP) * k);
+        }
+    } else {
+#pragma unroll
+        for (u32 s = 0u; s < BN / CSTEP; s++) {
+            u32 col = c0 + s * CSTEP + wr, ck = kb + wc;
+            rw[s] = (col < n && ck < k) ? *reinterpret_cast<const uint4*>(w + u64(col) * k + ck)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+        }
     }
 }
 
@@ -256,63 +249,82 @@ TESSERA_FN void rocm_mm_bf16_run(const X* __restrict__ x, const u16* __restrict_
 
     constexpr u32 WARPS = NT / 32u;
     constexpr u32 WN_W = (BN == 256u) ? 8u : ((BM <= 32u || BN == 128u) ? 4u : 2u);
-    constexpr u32 WM = BM / ((WARPS / WN_W) * 16u), WN = BN / (WN_W * 16u);
+    constexpr u32 WARPS_M = WARPS / WN_W;
+    constexpr u32 WM = BM / (WARPS_M * 16u), WN = BN / (WN_W * 16u);
     u32 wm_id = warp / WN_W, wn_id = warp % WN_W, sw = bf16_swizzle<BK>(lane & 15u);
     v8f acc[WM][WN] = {};
     constexpr u32 BUFS = DBUF ? 2u : 1u;
-    alignas(16) __shared__ short s_x[BUFS][BM][BK];
-    alignas(16) __shared__ short s_w[BUFS][BN][BK];
+    constexpr u32 OUT_STRIDE = BN + 16u;
+    alignas(16) __shared__ union {
+        struct {
+            short x[BUFS][BM][BK];
+            short w[BUFS][BN][BK];
+        } k;
+        float out[WARPS_M * 16u][OUT_STRIDE];
+    } smem;
+    static_assert(sizeof(smem.out) <= sizeof(smem.k));
 
     if (step0 < step1) {
+        bool full_m = (r0 + BM <= m), full_n = (c0 + BN <= n);
 #if ROCM_MM_HALF_X
         uint4 rx[BM / (NT / (BK / 8u))];
 #else
         float4 rx[BM / (NT / (BK / 4u))];
 #endif
         uint4 rw[BN / (NT / (BK / 8u))];
-        u32 kb0 = step0 * BK;
+        auto fetch = [&](u32 kb) {
 #if ROCM_MM_HALF_X
-        fetch_w_bf16<BM, BK, NT>(x, rx, r0, kb0, m, k, tid);
+            fetch_w_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid, full_m);
 #else
-        fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb0, m, k, tid);
+            fetch_x_fast<BM, BK, NT>(x, rx, r0, kb, m, k, tid, full_m);
 #endif
-        fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb0, n, k, tid);
+            fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb, n, k, tid, full_n);
+        };
+        auto store = [&](u32 buf) {
 #if ROCM_MM_HALF_X
-        store_w_bf16<BM, BK, NT>(rx, s_x[0], tid);
+            store_w_bf16<BM, BK, NT>(rx, smem.k.x[buf], tid);
 #else
-        store_x_bf16<BM, BK, NT, F16>(rx, s_x[0], tid);
+            store_x_bf16<BM, BK, NT, F16>(rx, smem.k.x[buf], tid);
 #endif
-        store_w_bf16<BN, BK, NT>(rw, s_w[0], tid);
+            store_w_bf16<BN, BK, NT>(rw, smem.k.w[buf], tid);
+        };
+        fetch(step0 * BK);
+        store(0u);
         lds_sync();
         u32 cur = 0u;
-        for (u32 st = step0; st < step1; st++) {
+        for (u32 st = step0; st + 1u < step1; st++) {
             u32 nxt = DBUF ? (cur ^ 1u) : 0u;
-            if (st + 1u < step1) {
-                u32 kb = (st + 1u) * BK;
-#if ROCM_MM_HALF_X
-                fetch_w_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid);
-#else
-                fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid);
-#endif
-                fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb, n, k, tid);
-            }
-            wmma_bf16_k<WM, WN, BM, BN, BK, F16>(s_x[cur], s_w[cur], wm_id, wn_id, lane, sw, acc);
-            if (st + 1u < step1) {
-                if constexpr (!DBUF) lds_sync();
-#if ROCM_MM_HALF_X
-                store_w_bf16<BM, BK, NT>(rx, s_x[nxt], tid);
-#else
-                store_x_bf16<BM, BK, NT, F16>(rx, s_x[nxt], tid);
-#endif
-                store_w_bf16<BN, BK, NT>(rw, s_w[nxt], tid);
-                lds_sync();
-            }
+            fetch((st + 1u) * BK);
+            wmma_bf16_k<WM, WN, BM, BN, BK, F16>(smem.k.x[cur], smem.k.w[cur], wm_id, wn_id, lane,
+                                                 sw, acc);
+            if constexpr (!DBUF) lds_sync();
+            store(nxt);
+            lds_sync();
             cur = nxt;
         }
+        wmma_bf16_k<WM, WN, BM, BN, BK, F16>(smem.k.x[cur], smem.k.w[cur], wm_id, wn_id, lane, sw,
+                                             acc);
     }
 
-    store_wmma_grid<WM, WN, SPLIT, (!SPLIT && BM >= 64u && BN >= 128u)>(
-        acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split, lane);
+    if constexpr (SPLIT) {
+        store_wmma_lds<WM, WN, BN, NT, true, false>(acc, smem.out, y, r0, c0, wm_id, wn_id, m, n,
+                                                    split, tid, lane);
+        return;
+    } else if (mode == 0u) {
+        if constexpr (BM >= 64u && BN >= 128u) {
+            if ((ROCM_MM_NT_MIN_ELEMS > 0u) && (u64(m) * n >= u64(ROCM_MM_NT_MIN_ELEMS))) {
+                store_wmma_lds<WM, WN, BN, NT, false, true>(acc, smem.out, y, r0, c0, wm_id, wn_id,
+                                                            m, n, split, tid, lane);
+                return;
+            }
+        }
+        store_wmma_lds<WM, WN, BN, NT, false, false>(acc, smem.out, y, r0, c0, wm_id, wn_id, m, n,
+                                                     split, tid, lane);
+        return;
+    } else {
+        store_wmma_grid<WM, WN, false, false>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n,
+                                              mode, split, lane);
+    }
 }
 
 #if !ROCM_MM_HALF_IO
