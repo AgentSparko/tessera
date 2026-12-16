@@ -33,7 +33,7 @@ pub(crate) struct Spinning {
 impl Default for Spinning {
     fn default() -> Self {
         Self {
-            every: 1024,
+            every: 4096,
             awake: Duration::from_millis(200),
             nap: Duration::from_micros(200),
             spins: 0,

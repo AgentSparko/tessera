@@ -160,7 +160,11 @@ fn arx_threshold_knobs() {
     assert_eq!(def.two_shot_bytes(|| default_two_shot(6)), 192 << 10);
     assert_eq!(def.two_shot_bytes(|| default_two_shot(8)), 128 << 10);
     let sl_def = (def.multi_lane_bytes(), def.two_rank_bytes());
+    assert_eq!((MULTI_LANE_BYTES, SINGLE_CTA_BYTES), (16 << 10, 32 << 10));
     assert_eq!(sl_def, (MULTI_LANE_BYTES, TWO_RANK_BYTES));
+    let g = resolve_knobs(&def_knobs, "sm_121a", 48, 4, 2);
+    assert_eq!(g.single_cta_bytes, 32 << 10);
+    assert_eq!(g.single_lane_bytes, 16 << 10);
     assert_eq!(
         def.single_lane_bytes(|| default_single_lane(4, 1, sl_def)),
         SINGLE_LANE_BYTES
@@ -205,17 +209,17 @@ fn arx_threshold_knobs() {
     // Overridden thresholds flip the dispatch decisions.
     let mut ov_knobs = Knobs::default();
     ov_knobs.parse("arx_sum:single_lane_bytes=65536").unwrap();
-    ov_knobs.parse("arx_sum:single_cta_bytes=32768").unwrap();
+    ov_knobs.parse("arx_sum:single_cta_bytes=65536").unwrap();
     ov_knobs.parse("arx_sum:pipe_gather_bytes=262144").unwrap();
     let ov = Tune::of(&ov_knobs);
     let ov_sl = ov.single_lane_bytes(|| default_single_lane(4, 1, sl_def));
     assert_eq!(ov_sl, 65536);
-    assert_eq!(ov.single_cta_bytes(), 32768);
+    assert_eq!(ov.single_cta_bytes(), 65536);
     assert_eq!(ov.pipe_gather_bytes(), 262144);
     assert!(!use_single_lane(true, SINGLE_LANE_BYTES, ov_sl));
     assert!(use_single_lane(true, 65536, ov_sl));
-    assert!(use_single_cta(32768, ov.single_cta_bytes()));
-    assert!(!use_single_cta(32769, ov.single_cta_bytes()));
+    assert!(use_single_cta(65536, ov.single_cta_bytes()));
+    assert!(!use_single_cta(65537, ov.single_cta_bytes()));
     assert!(use_pipe_gather(
         DType::Bf16,
         PIPE_GATHER_BYTES / 2,

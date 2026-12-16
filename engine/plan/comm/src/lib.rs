@@ -3,6 +3,7 @@
 mod arx;
 #[cfg(test)]
 mod arx_test;
+mod control;
 mod fabric;
 mod ibv;
 mod link;
@@ -23,6 +24,7 @@ mod verbs_link;
 mod words;
 
 pub use arx::{ArxLink, ArxMem, single_lane_for};
+pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};
 pub use fabric::{Fabric, Port};
 pub use link::{Blocking, Link, Put, Span, exchange_regions};
 pub use memory::Memory;
@@ -40,6 +42,10 @@ use std::io;
 pub trait Transport {
     fn rank(&self) -> u32;
     fn ranks(&self) -> u32;
+    /// Max bytes accepted by one `exchange` call, if bounded.
+    fn max_exchange(&self) -> Option<usize> {
+        None
+    }
     /// Every rank's bytes, in rank order, `mine` among them.
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error>;
 }
@@ -51,6 +57,10 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
 
     fn ranks(&self) -> u32 {
         (**self).ranks()
+    }
+
+    fn max_exchange(&self) -> Option<usize> {
+        (**self).max_exchange()
     }
 
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {

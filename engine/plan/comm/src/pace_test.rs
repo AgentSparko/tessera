@@ -4,6 +4,8 @@ use std::time::Duration;
 #[test]
 fn spinning_naps_quiet() {
     let mut pace = Spinning::default();
+    assert_eq!(pace.every, 4096);
+    assert!(pace.awake >= Duration::from_millis(200));
     (pace.every, pace.awake) = (2, Duration::ZERO);
     std::thread::sleep(Duration::from_millis(1));
     assert_eq!(pace.idle(false), Step::Spin);

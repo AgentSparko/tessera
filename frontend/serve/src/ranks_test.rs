@@ -170,3 +170,40 @@ fn mentat_flags() {
     };
     assert!(env_r.apply_mentat(&good).is_ok() && !env_r.alone() && env_r.count() == 2);
 }
+#[test]
+fn control_kept_with_arx() {
+    use crate::ranks::{ControlMode, SharedControl, control_mode};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+    use tessera_engine::comm::{
+        Blocking, CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Memory, Transport,
+        exchange_regions,
+    };
+    assert_eq!(control_mode(false, false), ControlMode::HostOnly);
+    assert_eq!(control_mode(false, true), ControlMode::FullFabric);
+    assert_eq!(control_mode(true, true), ControlMode::ControlFabric);
+    assert_eq!(control_mode(true, false), ControlMode::HostOnly);
+    let w = Duration::from_secs(10);
+    let f = Memory::ranks(2, &exchange_regions(2, CONTROL_CAPACITY));
+    let s = Memory::ranks(2, &exchange_regions(2, CONTROL_CAPACITY * 2));
+    std::thread::scope(|sc| {
+        for (r, (fl, sl)) in f.into_iter().zip(s).enumerate() {
+            sc.spawn(move || {
+                let ctl = ControlTransport::new(
+                    Blocking::new(fl, CONTROL_CAPACITY, w),
+                    Blocking::new(sl, CONTROL_CAPACITY * 2, w),
+                    CONTROL_MAX_INLINE,
+                )
+                .unwrap();
+                let sh: Rc<RefCell<Box<dyn Transport>>> = Rc::new(RefCell::new(Box::new(ctl)));
+                let [mut a, mut b] = [SharedControl(sh.clone()), SharedControl(sh)];
+                assert_eq!(a.exchange(&[r as u8]).unwrap(), vec![vec![0], vec![1]]);
+                let big = if r == 0 {
+                    vec![9u8; CONTROL_MAX_INLINE + 64]
+                } else {
+                    vec![]
+                };
+                assert_eq!(b.exchange(&big).unwrap()[0].len(), CONTROL_MAX_INLINE + 64);
+            });
+        }
+    });
+}

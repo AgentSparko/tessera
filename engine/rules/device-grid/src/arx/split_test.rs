@@ -1,5 +1,5 @@
-use super::split::{can_rs_norm, can_split_sum, can_two_norm, norm_flags};
-use crate::arx::{TWO_SHOT_BYTES, default_two_shot, resolve_knobs};
+use super::split::{can_rs_norm, can_split_sum, can_two_norm, norm_flags, one_norm_grid};
+use crate::arx::{SINGLE_CTA_BYTES, TWO_SHOT_BYTES, default_two_shot, resolve_knobs};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_run::AddNorm;
@@ -56,4 +56,8 @@ fn split_phase_eligibility() {
         }),
         0b110101
     );
+    // 3-row 4096 BF16 (24 KiB) collapses add_norm to 1 CTA.
+    assert_eq!(one_norm_grid(3 * 4096 * 2, SINGLE_CTA_BYTES, 3, 48), 1);
+    assert_eq!(one_norm_grid(4 * 4096 * 2, SINGLE_CTA_BYTES, 4, 48), 1);
+    assert_eq!(one_norm_grid(8 * 4096 * 2, SINGLE_CTA_BYTES, 8, 48), 8);
 }

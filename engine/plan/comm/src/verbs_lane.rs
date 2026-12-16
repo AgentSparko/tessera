@@ -61,11 +61,14 @@ pub(crate) fn post_lane_link(
 ) -> Result<(), (bool, Error)> {
     let (peer_id, mut data, to_recv, rkey_recv, peer, far) =
         prepare_write(ctx, link, channel, lane, from, total, slot);
-    let write_flags = if total > 0 && wr_id.is_some() {
+    let mut write_flags = if total > 0 && wr_id.is_some() {
         ibv::SEND_SIGNALED
     } else {
         0
     };
+    if wr_id.is_none() && total > 0 && total <= link.inline_max as usize {
+        write_flags |= ibv::SEND_INLINE;
+    }
     let mut write = SendWr::write(&mut data, to_recv, rkey_recv, write_flags);
     if total > 0
         && let Some(id) = wr_id

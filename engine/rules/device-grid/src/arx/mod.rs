@@ -37,11 +37,11 @@ pub(crate) const TWO_SHOT_BYTES: usize = 512 << 10;
 /// Single-lane inline-tail threshold for small one-shot mesh sums.
 pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Multi-rail single-lane threshold when peers do not divide lanes evenly.
-pub(crate) const MULTI_LANE_BYTES: usize = 64 << 10;
+pub(crate) const MULTI_LANE_BYTES: usize = 16 << 10;
 /// Two-rank multi-rail single-lane threshold.
 pub(crate) const TWO_RANK_BYTES: usize = 32 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
-pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
+pub(crate) const SINGLE_CTA_BYTES: usize = 32 << 10;
 /// Maximum ranks supported by arx kernels.
 const MAX_RANKS: usize = 8;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.

@@ -174,6 +174,10 @@ impl<L: Link> Transport for Blocking<L> {
         self.link.ranks()
     }
 
+    fn max_exchange(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         if self.broken {
             return Err(Error::Link("an earlier exchange failed".into()));

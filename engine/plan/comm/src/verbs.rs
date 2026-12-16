@@ -106,6 +106,7 @@ pub(crate) struct Link {
     pub(crate) qp: *mut ibv::Qp,
     pub(crate) port: usize,
     pub(crate) posted: u64,
+    pub(crate) inline_max: u32,
 }
 
 /// The exchange's regions: send, receive, then control and flags.
@@ -273,15 +274,20 @@ impl Engine {
                 max_recv_wr: 1,
                 max_send_sge: 1,
                 max_recv_sge: 1,
-                max_inline_data: 64,
+                max_inline_data: 256,
             },
             qp_type: ibv::QPT_RC,
             sq_sig_all: 0,
         };
-        let qp = unsafe { (self.lib.create_qp)(opened.pd, &mut init) };
+        let mut qp = unsafe { (self.lib.create_qp)(opened.pd, &mut init) };
+        if qp.is_null() {
+            init.cap.max_inline_data = 64;
+            qp = unsafe { (self.lib.create_qp)(opened.pd, &mut init) };
+        }
         if qp.is_null() {
             return Err(failed("create_qp"));
         }
+        let inline_max = init.cap.max_inline_data.min(256);
         let mut attr = QpAttr {
             qp_state: ibv::QPS_INIT,
             pkey_index: 0,
@@ -298,6 +304,7 @@ impl Engine {
             qp,
             port,
             posted: 0,
+            inline_max,
         })
     }
 
@@ -651,6 +658,8 @@ impl Engine {
                     return Err(self.late(seq));
                 }
                 thread::yield_now();
+            } else {
+                std::hint::spin_loop();
             }
         }
     }
@@ -848,6 +857,10 @@ impl Transport for Verbs {
 
     fn ranks(&self) -> u32 {
         self.ranks
+    }
+
+    fn max_exchange(&self) -> Option<usize> {
+        Some(self.engine.capacity.saturating_sub(HEADER))
     }
 
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
