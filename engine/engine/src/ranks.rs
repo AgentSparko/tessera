@@ -303,6 +303,7 @@ impl Engine {
                 SET_VISUAL => self.apply_visual(rest),
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
+                KV_MOVES => self.apply_kv_moves(rest)?,
                 STATE_OPS => {
                     self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
                 }
@@ -912,6 +913,7 @@ const TUNE: u32 = 4;
 pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
 pub(crate) const BOUNDED_OPS: u32 = 7;
+pub(crate) const KV_MOVES: u32 = 8;
 
 /// One word from rank 0 to another rank.
 enum Heard {

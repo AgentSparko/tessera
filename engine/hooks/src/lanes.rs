@@ -1,7 +1,9 @@
 //! Page-table wire patches, paged pool sizing and `Lanes`.
 
+use crate::{Error, Kept};
 use tessera_engine_comm::{Reader, Writer};
 pub use tessera_kv::Lanes;
+use tessera_kv::{PageCopy, RunId};
 use tessera_lower::{Device, Recipe};
 
 /// Writes dirty table patches to `w`.
@@ -55,4 +57,65 @@ pub fn dynamic_kv_bounds(
         return (Some(min_pages * page), min_pages, max_pages);
     }
     (None, max_pages, max_pages)
+}
+
+type TierPrep = (Vec<(u32, usize)>, Vec<(RunId, PageCopy)>, Vec<u32>);
+
+impl Kept {
+    /// Prunes stale pending copies, grows `rows`, and partitions freed pages.
+    pub(crate) fn prepare_tiered_copies(
+        &mut self,
+        rows: &[crate::Row],
+        lanes: &mut Lanes,
+    ) -> Result<TierPrep, Error> {
+        // Drop pending COW forks whose runs ended before growing again.
+        let mut copies = std::mem::take(&mut self.pending_copies);
+        copies.retain(|&(run, c)| {
+            self.runs.contains(&Some(run))
+                && self
+                    .pool
+                    .pages(run)
+                    .is_ok_and(|pages| pages.contains(&c.to))
+        });
+        let prev_def = std::mem::take(&mut self.pending_deferred);
+        let (mut deferred, stale_def): (Vec<u32>, Vec<u32>) = prev_def
+            .into_iter()
+            .partition(|p| copies.iter().any(|(_, c)| c.from == *p));
+        let stale_free: Vec<u32> = stale_def
+            .into_iter()
+            .filter(|&p| self.pool.live_holders(p) == 0)
+            .collect();
+        lanes.release_freed(&stale_free);
+
+        let (grown_slots, new_copies) = match self.grow_peaks(rows) {
+            Ok(res) => res,
+            Err(err) => {
+                self.pending_copies = copies;
+                self.pending_deferred = deferred;
+                return Err(err);
+            }
+        };
+        copies.extend(new_copies);
+        let freed = self.pool.take_freed();
+        let (new_def, now_free): (Vec<u32>, Vec<u32>) = freed
+            .into_iter()
+            .partition(|p| copies.iter().any(|(_, c)| c.from == *p));
+        deferred.extend(new_def);
+        lanes.release_freed(&now_free);
+        Ok((grown_slots, copies, deferred))
+    }
+
+    /// Restores `laned` and pending COW state after a failed `ensure_vram`.
+    pub(crate) fn unwind_tiered(
+        &mut self,
+        grown_slots: &[(u32, usize)],
+        copies: Vec<(RunId, PageCopy)>,
+        deferred: Vec<u32>,
+    ) {
+        if let Some(laned) = &mut self.laned {
+            grown_slots.iter().for_each(|&(s, p)| laned[s as usize] = p);
+        }
+        self.pending_copies = copies;
+        self.pending_deferred = deferred;
+    }
 }

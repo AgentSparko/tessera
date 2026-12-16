@@ -3854,9 +3854,11 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-codegen",
  "tessera-engine",
  "tessera-engine-hooks",
  "tessera-engine-settings",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",

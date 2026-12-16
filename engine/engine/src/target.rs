@@ -710,26 +710,8 @@ impl Hooks for Engine {
     }
 
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if self.lanes.is_none() {
-            return Ok(());
-        }
-        self.ensure_kept_plan()?;
-        let lanes = self.lanes.as_mut().expect("lanes");
-        let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
-        let runner = &mut self.runner;
-        let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
-            Ok(runner.move_kv_pages(kind, pairs)?)
-        })?;
-        for &(page, copy, sparse) in &copies {
-            if !runner.copy_kept_pages(page, &[copy], sparse)? {
-                return Err(Error::RowPlace);
-            }
-            if lead {
-                self.pending_copies.push((page, copy, sparse));
-            }
-        }
-        Ok(())
+        self.require_synced()?;
+        self.grow_kept_at(kept, rows, false)
     }
 
     fn copy_kept_pages(

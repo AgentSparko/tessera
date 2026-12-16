@@ -14,6 +14,7 @@ pub mod ranks_state;
 pub mod sampling;
 mod spec_len;
 mod suffix;
+pub mod tp_host_kv;
 mod tree;
 mod ttt;
 pub mod vision;

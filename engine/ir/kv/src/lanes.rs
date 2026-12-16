@@ -48,6 +48,7 @@ struct TierMap {
     policy: Box<dyn Tiering>,
     vram_cap: usize,
     host_cap: usize,
+    table_stale: bool,
 }
 
 impl TierMap {
@@ -65,6 +66,7 @@ impl TierMap {
             policy,
             vram_cap: vram_pages,
             host_cap: host_pages,
+            table_stale: false,
         }
     }
 
@@ -74,6 +76,7 @@ impl TierMap {
         self.host_free = (0..self.host_cap as u32).rev().collect();
         self.flights = Flights::default();
         self.policy.clear();
+        self.table_stale = false;
     }
 
     fn release(&mut self, freed: &[u32]) {
@@ -105,7 +108,9 @@ impl TierMap {
         if self.flights.is_empty() {
             return Ok(false);
         }
-        move_pages(Move::Settle, &[])?;
+        if !move_pages(Move::Settle, &[])? {
+            return Err(Error::TierFull.into());
+        }
         for leaving in self.flights.land() {
             self.vram_free.push(leaving.vram);
             match leaving.live {
@@ -113,6 +118,7 @@ impl TierMap {
                 false => self.host_free.push(leaving.host),
             }
         }
+        self.table_stale = true;
         Ok(true)
     }
 
@@ -130,19 +136,36 @@ impl TierMap {
     ) -> Result<(), E> {
         let mut left = Vec::with_capacity(picked.len());
         let mut pairs = Vec::with_capacity(picked.len());
+        let mut unused = Vec::new();
         for p in picked {
-            if let Some(Loc::Vram(v)) = self.at(p)
-                && let Some(h) = self.host_free.pop()
-            {
-                left.push(p);
-                pairs.push((v, h));
+            if let Some(Loc::Vram(v)) = self.at(p) {
+                if let Some(h) = self.host_free.pop() {
+                    left.push(p);
+                    pairs.push((v, h));
+                } else {
+                    unused.push(p);
+                }
             }
+        }
+        if !unused.is_empty() {
+            self.policy.restore(&unused);
         }
         if pairs.is_empty() {
             return Ok(());
         }
-        if !move_pages(Move::Depart, &pairs)? {
-            return Err(Error::TierFull.into());
+        match move_pages(Move::Depart, &pairs) {
+            Ok(true) => {}
+            res => {
+                for &(_, h) in pairs.iter().rev() {
+                    self.host_free.push(h);
+                }
+                self.policy.restore(&left);
+                return match res {
+                    Ok(false) => Err(Error::TierFull.into()),
+                    Err(err) => Err(err),
+                    Ok(true) => unreachable!(),
+                };
+            }
         }
         for (&p, &(v, h)) in left.iter().zip(&pairs) {
             self.loc[p as usize] = Some(Loc::Leaving(v));
@@ -158,7 +181,7 @@ impl TierMap {
         priority: &[u8],
         move_pages: &mut impl FnMut(Move, &[(u32, u32)]) -> Result<bool, E>,
     ) -> Result<bool, E> {
-        let mut moved = self.land(move_pages)?;
+        let _ = self.land(move_pages)?;
         let mut fresh = Vec::new();
         let mut to_promote = Vec::new();
         for &p in alloc_pages.iter().chain(write_pages) {
@@ -207,56 +230,85 @@ impl TierMap {
                     victims.push((p, v));
                 }
             }
-            if self.vram_free.len() + victims.len() < need {
+            let pages: Vec<u32> = victims.iter().map(|&(p, _)| p).collect();
+            if self.vram_free.len() + victims.len() < need || self.host_free.len() < victims.len() {
+                self.policy.restore(&pages);
                 return Err(Error::TierFull.into());
             }
             if !victims.is_empty() {
                 let mut pairs = Vec::with_capacity(victims.len());
                 for &(_, v) in &victims {
-                    let h = self.host_free.pop().ok_or(Error::TierFull)?;
+                    let h = self.host_free.pop().expect("checked host_free");
                     pairs.push((v, h));
                 }
-                if !move_pages(Move::Demote, &pairs)? {
-                    return Err(Error::TierFull.into());
+                match move_pages(Move::Demote, &pairs) {
+                    Ok(true) => {}
+                    res => {
+                        for &(_, h) in pairs.iter().rev() {
+                            self.host_free.push(h);
+                        }
+                        self.policy.restore(&pages);
+                        return match res {
+                            Ok(false) => Err(Error::TierFull.into()),
+                            Err(err) => Err(err),
+                            Ok(true) => unreachable!(),
+                        };
+                    }
                 }
                 for (&(p, v), &(_, h)) in victims.iter().zip(&pairs) {
                     self.loc[p as usize] = Some(Loc::Host(h));
                     self.vram_free.push(v);
                 }
-                moved = true;
+                self.table_stale = true;
             }
+        }
+        if !to_promote.is_empty() {
+            if self.vram_free.len() < to_promote.len() {
+                return Err(Error::TierFull.into());
+            }
+            let mut pairs = Vec::with_capacity(to_promote.len());
+            for &(_, h) in &to_promote {
+                let v = self.vram_free.pop().expect("checked vram_free");
+                pairs.push((v, h));
+            }
+            match move_pages(Move::Promote, &pairs) {
+                Ok(true) => {}
+                res => {
+                    for &(v, _) in pairs.iter().rev() {
+                        self.vram_free.push(v);
+                    }
+                    return match res {
+                        Ok(false) => Err(Error::TierFull.into()),
+                        Err(err) => Err(err),
+                        Ok(true) => unreachable!(),
+                    };
+                }
+            }
+            for (&(p, _), &(v, _)) in to_promote.iter().zip(&pairs) {
+                self.loc[p as usize] = Some(Loc::Vram(v));
+                self.policy.placed(p);
+            }
+            self.table_stale = true;
         }
         for p in fresh {
             let v = self.vram_free.pop().ok_or(Error::TierFull)?;
             self.loc[p as usize] = Some(Loc::Vram(v));
             self.policy.placed(p);
         }
-        if !to_promote.is_empty() {
-            let mut pairs = Vec::with_capacity(to_promote.len());
-            for &(_, h) in &to_promote {
-                let v = self.vram_free.pop().ok_or(Error::TierFull)?;
-                pairs.push((v, h));
-            }
-            if !move_pages(Move::Promote, &pairs)? {
-                return Err(Error::TierFull.into());
-            }
-            for (&(p, _), &(v, _)) in to_promote.iter().zip(&pairs) {
-                self.loc[p as usize] = Some(Loc::Vram(v));
-                self.policy.placed(p);
-            }
-            moved = true;
-        }
         let short = keep.saturating_sub(self.vram_free.len());
-        if short > 0 {
+        let depart = if short > 0 {
             // This step uses its new and promoted pages.
             let mut placed = alloc_pages.to_vec();
             placed.extend(to_promote.iter().map(|&(p, _)| p));
             let picked = self.victims(short, [write_pages, &placed], priority);
-            self.depart(picked, move_pages)?;
-        }
+            self.depart(picked, move_pages)
+        } else {
+            Ok(())
+        };
         // Slower ranks still read the promoted host pages.
         self.host_free.extend(to_promote.iter().map(|&(_, h)| h));
-        Ok(moved)
+        depart?;
+        Ok(std::mem::take(&mut self.table_stale))
     }
 }
 

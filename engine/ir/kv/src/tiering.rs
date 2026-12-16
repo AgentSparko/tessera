@@ -49,6 +49,12 @@ pub trait Tiering: Send {
     fn clear(&mut self);
     /// VRAM pages to demote when `short` pages lack room.
     fn victims(&mut self, short: usize, host_free: usize, level: Level) -> Vec<u32>;
+    /// Returns unused victims back to VRAM eligibility.
+    fn restore(&mut self, pages: &[u32]) {
+        for &p in pages {
+            self.placed(p);
+        }
+    }
     /// Host pages to promote, from `host` page and level pairs.
     fn promotes(&self, room: Room, level: Level, host: &[(u32, u8)]) -> Vec<u32>;
     /// Free VRAM pages to hold after a step placed `need`.
@@ -145,6 +151,14 @@ impl Tiering for Aged {
         }
         self.drop_pages(&out);
         out
+    }
+
+    fn restore(&mut self, pages: &[u32]) {
+        for &p in pages.iter().rev() {
+            if !self.order.contains(&p) {
+                self.order.push_front(p);
+            }
+        }
     }
 
     fn promotes(&self, room: Room, level: Level, host: &[(u32, u8)]) -> Vec<u32> {

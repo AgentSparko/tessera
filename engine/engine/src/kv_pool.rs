@@ -1,9 +1,12 @@
 //! Dynamic paged KV pool sizing and live resizing.
 
+use crate::kept::Kept;
 use crate::{Engine, Error, launch_of};
+use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::Row;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
+use tessera_kv::Move;
 use tessera_lower::Wants;
 
 impl Engine {
@@ -180,4 +183,151 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Grows paged slots for `rows`, replaying host moves to followers.
+    pub(crate) fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
+        self.grow_kept_at(kept, rows, true)
+    }
+
+    /// Grows paged slots for `rows`, syncing host moves when `queue`.
+    pub(crate) fn grow_kept_at(
+        &mut self,
+        kept: &mut Kept,
+        rows: &[Row],
+        queue: bool,
+    ) -> Result<(), Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        if self.lanes.is_none() {
+            return Ok(());
+        }
+        self.ensure_kept_plan()?;
+        let Some(mut lanes) = self.lanes.take() else {
+            return Ok(());
+        };
+        let res = self.grow_kept_with(kept, rows, &mut lanes, queue);
+        self.lanes = Some(lanes);
+        res
+    }
+
+    fn grow_kept_with(
+        &mut self,
+        kept: &mut Kept,
+        rows: &[Row],
+        lanes: &mut crate::lanes::Lanes,
+        queue: bool,
+    ) -> Result<(), Error> {
+        let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
+            self.sync_kv_move(kind, pairs, queue)
+        })?;
+        let lead = queue && self.is_lead();
+        for &(page, copy, sparse) in &copies {
+            if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
+                return Err(Error::RowPlace);
+            }
+            if lead {
+                self.pending_copies.push((page, copy, sparse));
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_kv_move(
+        &mut self,
+        kind: Move,
+        pairs: &[(u32, u32)],
+        queue: bool,
+    ) -> Result<bool, Error> {
+        if !self.runner.move_kv_pages(kind, pairs)? {
+            return Ok(false);
+        }
+        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
+        if !(queue && self.is_lead() && ranked) {
+            return Ok(true);
+        }
+        let msg = encode_kv_moves(kind, pairs);
+        self.round(&msg)?;
+        let parts = self
+            .control
+            .as_mut()
+            .expect("ranked")
+            .exchange(&[1])
+            .map_err(tessera_run::Error::from)?;
+        if parts.iter().all(|p| p.first().copied() == Some(1)) {
+            Ok(true)
+        } else {
+            Err(Error::Kept(tessera_kv::Error::TierFull))
+        }
+    }
+
+    /// Applies rank 0's `KV_MOVES` control message on a follower.
+    pub(crate) fn apply_kv_moves(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let (kind, pairs) = decode_kv_moves(bytes).ok_or(Error::Wire)?;
+        let res = self
+            .ensure_kept_plan()
+            .and_then(|()| self.runner.move_kv_pages(kind, &pairs).map_err(Error::from));
+        let ok = u8::from(matches!(res, Ok(true)));
+        let parts = self
+            .control
+            .as_mut()
+            .ok_or(Error::Wire)?
+            .exchange(&[ok])
+            .map_err(tessera_run::Error::from)?;
+        let local_ok = res?;
+        if !local_ok || parts.iter().any(|p| p.first().copied() != Some(1)) {
+            return Err(Error::Kept(tessera_kv::Error::TierFull));
+        }
+        Ok(())
+    }
+}
+
+fn move_tag(kind: Move) -> u32 {
+    match kind {
+        Move::Promote => 0,
+        Move::Demote => 1,
+        Move::Depart => 2,
+        Move::Settle => 3,
+    }
+}
+
+fn tag_move(tag: u32) -> Option<Move> {
+    match tag {
+        0 => Some(Move::Promote),
+        1 => Some(Move::Demote),
+        2 => Some(Move::Depart),
+        3 => Some(Move::Settle),
+        _ => None,
+    }
+}
+
+/// Encodes a `KV_MOVES` control message.
+pub(crate) fn encode_kv_moves(kind: Move, pairs: &[(u32, u32)]) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(12 + pairs.len() * 8));
+    w.u32(crate::ranks::KV_MOVES)
+        .u32(move_tag(kind))
+        .u32(pairs.len() as u32);
+    for &(vram, host) in pairs {
+        w.u32(vram).u32(host);
+    }
+    w.0
+}
+
+/// Decodes a `KV_MOVES` payload past its tag.
+pub(crate) fn decode_kv_moves(bytes: &[u8]) -> Option<(Move, Vec<(u32, u32)>)> {
+    let mut r = Reader(bytes);
+    let kind = tag_move(r.u32()?)?;
+    let count = r.u32()? as usize;
+    let raw = r.take(count.checked_mul(8)?)?;
+    if !r.is_empty() || (kind == Move::Settle) != (count == 0) {
+        return None;
+    }
+    let (chunks, _) = raw.as_chunks::<8>();
+    let pairs = chunks
+        .iter()
+        .map(|c| {
+            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let h = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            (v, h)
+        })
+        .collect();
+    Some((kind, pairs))
 }
