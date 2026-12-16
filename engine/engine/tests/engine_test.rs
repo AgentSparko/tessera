@@ -704,6 +704,9 @@ fn codecs_registered() {
     for kind in ["glm53", "hy4", "inkling2", "nemotron_parse", "qwen35"] {
         assert!(tessera_engine::codec::find(kind).is_some(), "{kind}");
     }
+    for codec in tessera_engine::codec::CODECS.iter() {
+        assert_eq!(codec.keys[0], codec.kind());
+    }
 }
 
 #[test]

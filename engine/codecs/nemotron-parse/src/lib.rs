@@ -394,4 +394,4 @@ impl VisionCodec for NemotronParse {
     }
 }
 
-tessera_codec::codec!(NemotronParse);
+tessera_codec::codec!("nemotron_parse" => NemotronParse);

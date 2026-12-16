@@ -254,4 +254,4 @@ impl VisionCodec for Inkling2 {
     }
 }
 
-tessera_codec::codec!(Inkling2);
+tessera_codec::codec!("inkling2" => Inkling2);

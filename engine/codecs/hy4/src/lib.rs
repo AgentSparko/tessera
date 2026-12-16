@@ -150,4 +150,4 @@ impl VisionCodec for Hy4 {
     }
 }
 
-tessera_codec::codec!(Hy4);
+tessera_codec::codec!("hy4" => Hy4);

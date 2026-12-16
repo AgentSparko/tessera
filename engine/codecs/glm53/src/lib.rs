@@ -272,4 +272,4 @@ impl VisionCodec for Glm53 {
     }
 }
 
-tessera_codec::codec!(Glm53);
+tessera_codec::codec!("glm53" => Glm53);
