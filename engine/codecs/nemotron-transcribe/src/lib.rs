@@ -647,4 +647,4 @@ impl AudioCodec for NemotronTranscribe {
     }
 }
 
-tessera_codec::audio_codec!(NemotronTranscribe, NemotronPrep);
+tessera_codec::audio_codec!("nemotron_transcribe" => NemotronTranscribe, NemotronPrep);

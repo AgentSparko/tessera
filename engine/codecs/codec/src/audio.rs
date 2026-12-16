@@ -210,28 +210,26 @@ pub const fn callers<C: AudioCodec, S: Session>(_: &C) {
     let _ = (S::encode, S::diarize);
 }
 
-tessera_registry::adopt! {
+tessera_registry::registry! {
     /// Every registered audio codec.
-    pub static AUDIO_CODECS: ByName<&'static dyn AudioCodec>, key |c| c.kind();
+    pub static AUDIO_CODECS: ByName<&'static dyn AudioCodec>;
 }
 
-/// Registers an audio codec value and names its session type.
+/// Registers an audio codec and names its session type.
 #[macro_export]
 macro_rules! audio_codec {
-    ($codec:expr, $session:ty) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::audio::AUDIO_CODECS)]
-                static CODEC: &'static dyn $crate::audio::AudioCodec = &$codec;
-            }
-            const _: () = $crate::audio::callers::<_, $session>(&$codec);
-        };
+    ($($key:expr),+ => $codec:expr, $session:ty) => {
+        $crate::register! {
+            [$crate::audio::AUDIO_CODECS]: ByName<&'static dyn $crate::audio::AudioCodec>,
+            $($key),+ => &$codec
+        }
+        const _: () = $crate::audio::callers::<_, $session>(&$codec);
     };
 }
 
 /// The registered codec for `kind`, if any.
 pub fn find(kind: &str) -> Option<&'static dyn AudioCodec> {
-    AUDIO_CODECS.iter().find(|c| c.kind() == kind).copied()
+    tessera_registry::find(&AUDIO_CODECS, kind).copied()
 }
 
 const LANGUAGES: &[(&str, &str)] = &[

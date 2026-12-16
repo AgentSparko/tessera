@@ -714,6 +714,9 @@ fn audio_codecs_registered() {
     for kind in ["nemotron_transcribe", "qwen3_asr"] {
         assert!(tessera_engine::codec::audio::find(kind).is_some(), "{kind}");
     }
+    for codec in tessera_engine::codec::audio::AUDIO_CODECS.iter() {
+        assert_eq!(codec.keys[0], codec.kind());
+    }
 }
 
 #[test]

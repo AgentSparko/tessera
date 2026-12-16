@@ -11,7 +11,7 @@ pub use raster::{
 };
 use tessera_mem::Tensor;
 #[doc(hidden)]
-pub use tessera_registry::{register, scatter};
+pub use tessera_registry::register;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 

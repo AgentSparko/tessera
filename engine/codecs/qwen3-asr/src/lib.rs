@@ -487,4 +487,4 @@ impl AudioCodec for Qwen3Asr {
     }
 }
 
-tessera_codec::audio_codec!(Qwen3Asr, Windows);
+tessera_codec::audio_codec!("qwen3_asr" => Qwen3Asr, Windows);
