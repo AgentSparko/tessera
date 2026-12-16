@@ -772,6 +772,43 @@ impl Held {
         fits.then_some(first.buffer)
     }
 
+    /// Dedicated kept buffer that `bind_kept` replaces rather than reuses.
+    fn dedicated_kept(&self, entries: &[(u32, usize, usize)]) -> Option<Place> {
+        let old = (entries.len() == 1)
+            .then(|| self.kept.get(&entries[0].0).copied())
+            .flatten()?;
+        let lone = self
+            .kept
+            .values()
+            .filter(|p| p.buffer == old.buffer)
+            .count()
+            == 1;
+        lone.then_some(old)
+    }
+
+    /// Dedicated kept buffers that `bind_sized` will replace.
+    pub fn replaced_kept(&self, plan: &Plan) -> Vec<&Buffer> {
+        let mut kept: Vec<Vec<(u32, usize)>> = vec![Vec::new(); plan.buffers.len()];
+        for &(index, slot) in &plan.kept {
+            kept[slot.buffer as usize].push((index, slot.start()));
+        }
+        let mut out = Vec::new();
+        for (b, &bytes) in plan.buffers.iter().enumerate() {
+            if kept[b].is_empty() {
+                continue;
+            }
+            let zone = plan.zone(b as u32);
+            let entries = kept_spans(&mut kept[b], bytes);
+            let need = bytes.max(LEAST);
+            if self.match_kept_buf(zone, need, &entries).is_none()
+                && let Some(old) = self.dedicated_kept(&entries)
+            {
+                out.push(&self.all[old.buffer]);
+            }
+        }
+        out
+    }
+
     /// Reuses a matching kept arena, else copies live bytes.
     fn bind_kept(
         &mut self,
@@ -793,18 +830,10 @@ impl Held {
             }
         }
         // Replace dedicated mapped buffers in place to avoid peak spikes.
-        let reuse = (entries.len() == 1)
-            .then(|| self.kept.get(&entries[0].0).copied())
-            .flatten();
-        let at = match reuse.filter(|old| {
-            self.all[old.buffer].backing().mapped().is_some()
-                && self
-                    .kept
-                    .values()
-                    .filter(|p| p.buffer == old.buffer)
-                    .count()
-                    == 1
-        }) {
+        let at = match self
+            .dedicated_kept(entries)
+            .filter(|old| self.all[old.buffer].backing().mapped().is_some())
+        {
             Some(old) => {
                 self.all[old.buffer] = buf;
                 *replaced = true;

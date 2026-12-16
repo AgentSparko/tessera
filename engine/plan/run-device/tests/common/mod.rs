@@ -52,6 +52,7 @@ pub struct MockState {
     pub downloads: usize,
     pub d2d_copies: usize,
     pub unified: bool,
+    pub mapped: bool,
     pub compiles: usize,
     pub captures: usize,
     pub replays: usize,
@@ -484,6 +485,16 @@ impl Device for TinyDevice {
     }
     fn unified(&self) -> bool {
         self.state().unified
+    }
+    fn mapped(&self, ptr: u64, size: usize) -> Option<std::ptr::NonNull<u8>> {
+        let mut s = self.state();
+        if !s.mapped {
+            return None;
+        }
+        let buf = s.mem.get_mut(&ptr)?;
+        (size <= buf.len())
+            .then(|| std::ptr::NonNull::new(buf.as_mut_ptr()))
+            .flatten()
     }
     fn zero(&self, ptr: u64, len: usize) -> Result<(), GpuError> {
         let mut s = self.state();

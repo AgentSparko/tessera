@@ -569,6 +569,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
             }
         }
+        let dead_kept: HashSet<u64> = self
+            .base
+            .held
+            .replaced_kept(plan)
+            .into_iter()
+            .map(|b| super::device_buf::<D>(b).device_ptr())
+            .collect();
+        if let Err(e) = self.retire_ptrs(sum.as_deref_mut(), &dead_kept) {
+            drop_new_pager(self);
+            return Err(e);
+        }
         let (ctx, unified) = (self.ctx, self.ctx.unified());
         let alloc_start = self.base.profile.is_some().then(Instant::now);
         let mut allocated = false;
@@ -637,8 +648,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         };
         let retired_count = self.retired.len().saturating_sub(before);
-        if replaced || !self.retired.is_empty() || !self.evicted.is_empty() {
+        if !self.retired.is_empty() || !self.evicted.is_empty() {
             self.retire(sum.as_deref_mut(), false)?;
+        }
+        if replaced && self.ctx.platform().integrated {
+            tessera_gpukit::heap::trim_heap();
         }
         if self.tap_stage.alloc_bytes() > 0
             && let Some(l) = self.base.budget

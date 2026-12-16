@@ -808,3 +808,96 @@ fn host_kv_share_policy() {
         );
     }
 }
+
+#[test]
+fn mapped_kept_evicts() {
+    let (_g, ctx) = lock_ctx();
+    ctx.state().mapped = true;
+    let plan_of = |id: u64, kept_bytes: usize| {
+        let mut plan = ranked_plan(vec![kept_bytes, 64], "mk_k");
+        plan.id = id;
+        plan.kept = vec![(0, Slot::floats(0, kept_bytes / 4))];
+        plan
+    };
+    let (big, small) = (plan_of(1, 4096), plan_of(2, 1024));
+    let (mut rank, _, fails) = open_rank(ctx, big, None);
+    let prefix: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    rank.held_mut()
+        .upload_at(Slot::floats(0, 1024), 0, &prefix)
+        .unwrap();
+    rank.submit(0..1).unwrap();
+    let old_ptr = rank.address(Slot::floats(0, 1024)).unwrap();
+    take_events(ctx);
+
+    // Pause error must keep both graph and kept buffer intact.
+    fails.lock().unwrap().push_back(true);
+    assert!(rank.replan(&small).is_err());
+    let ev = take_events(ctx);
+    assert!(ev.iter().any(|e| e == "pause_err"));
+    assert_retained(&ev);
+    assert!(ctx.state().mem.contains_key(&old_ptr));
+
+    // Shrink evicts the graph before dropping the old kept buffer.
+    rank.replan(&small).unwrap();
+    let ev = take_events(ctx);
+    assert!(pos(&ev, "pause_ok") < pos(&ev, "finish_ok"));
+    assert_retired_order(&ev, old_ptr);
+    assert!(!ctx.state().mem.contains_key(&old_ptr));
+    let mut got = vec![0u8; prefix.len()];
+    rank.held()
+        .download(Slot::floats(0, 256), 0, &mut got)
+        .unwrap();
+    assert_eq!(got, prefix);
+
+    // Growth after a captured graph also evicts before dropping.
+    rank.submit(0..1).unwrap();
+    let mid_ptr = rank.address(Slot::floats(0, 256)).unwrap();
+    take_events(ctx);
+    rank.replan(&plan_of(3, 8192)).unwrap();
+    let ev = take_events(ctx);
+    assert!(pos(&ev, "pause_ok") < pos(&ev, "finish_ok"));
+    assert_retired_order(&ev, mid_ptr);
+    assert!(!ctx.state().mem.contains_key(&mid_ptr));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_kept_shrink() {
+    use tessera_gpukit::metal::Context;
+
+    const BIG: usize = 32 << 20;
+    const SMALL: usize = 4 << 10;
+    let src = "kernel void noop(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) {}";
+    let kernel = || FixedKernel {
+        name: "noop",
+        entry: "noop",
+        source: src,
+        across: 1,
+        threads: 1,
+        dyn_shared: 0,
+        resident: None,
+        dim: None,
+        made: false,
+    };
+    let plan_of = |id: u64, kept_bytes: usize| {
+        let mut plan = make_plan(vec![kept_bytes, 64], vec![make_step(kernel(), 0, 16)]);
+        plan.id = id;
+        plan.kept = vec![(0, Slot::floats(0, kept_bytes / 4))];
+        plan
+    };
+    let Ok(ctx) = tessera_gpukit::device::cached_context::<Context>() else {
+        return;
+    };
+    let mut runner = device::<Context>(plan_of(101, BIG), &settings(None)).unwrap();
+    runner.submit(0..1).unwrap();
+    ctx.finish().unwrap();
+    let free_big = ctx.free_memory().unwrap();
+
+    runner.replan(&plan_of(102, SMALL)).unwrap();
+    ctx.finish().unwrap();
+    let free_small = ctx.free_memory().unwrap();
+    assert!(
+        free_small >= free_big + (BIG - SMALL - (2 << 20)) as u64,
+        "expected ~32 MiB freed on Metal kept shrink: before={free_big} after={free_small}"
+    );
+}

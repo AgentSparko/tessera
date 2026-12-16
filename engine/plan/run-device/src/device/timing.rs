@@ -462,12 +462,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.evicted.is_empty() && self.retired.is_empty() {
             return Ok(());
         }
-        self.fence.check_access(self.ctx)?;
-        self.ctx.finish()?;
-        if self.ctx.thread_local_queue() {
-            self.fence.sync(self.ctx)?;
-        }
-        self.fence.clear();
+        self.finish_ctx()?;
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
@@ -518,6 +513,35 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
+    /// Moves graphs referencing any address in `dead` into `evicted`.
+    fn evict_dead(&mut self, dead: &HashSet<u64>) {
+        for set in self
+            .graphs
+            .drain_if(|set| set.ptrs.iter().any(|p| dead.contains(p)))
+        {
+            self.evicted.extend(set.ranges.into_values());
+        }
+    }
+
+    /// Evicts graphs referencing `dead` and syncs before in-place replacement.
+    pub(super) fn retire_ptrs(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+        dead: &HashSet<u64>,
+    ) -> Result<(), Error> {
+        if dead.is_empty() {
+            return Ok(());
+        }
+        if let Some(g) = sum {
+            g.pause()?;
+        }
+        self.evict_dead(dead);
+        if !self.evicted.is_empty() || !self.retired.is_empty() {
+            return self.finish_evicted();
+        }
+        self.finish_ctx()
+    }
+
     /// Pauses `sum`, evicts stale graphs, syncs, then drops retired state.
     pub(super) fn retire(
         &mut self,
@@ -544,12 +568,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .map(|b| device_buf::<D>(b).device_ptr())
                 .collect();
             // Drop only graphs referencing retired device addresses.
-            for set in self
-                .graphs
-                .drain_if(|set| set.ptrs.iter().any(|p| dead.contains(p)))
-            {
-                self.evicted.extend(set.ranges.into_values());
-            }
+            self.evict_dead(&dead);
         }
         self.finish_evicted()?;
         if clear_all && let Some(g) = sum {
