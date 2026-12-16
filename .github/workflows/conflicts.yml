@@ -7,9 +7,8 @@ name: Conflict notice
 # It only fetches PR commits as git objects and never runs PR code.
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed]
-  push:
     branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed]
 
 # issues: write covers labels, pull-requests: write covers comments.
 permissions:
@@ -23,13 +22,13 @@ permissions:
 # release-please triggers never displace a waiting sweep.
 jobs:
   notice:
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.ref != 'release-please--branches--main--components--tessera'
+    if: github.event.pull_request.head.ref != 'release-please--branches--main--components--tessera'
     concurrency:
       group: conflict-notice
       cancel-in-progress: false
     # An orble runner for this org's branches. A fork's code runs on
     # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_SMALL)['conflicts-notice'] || fromJSON(vars.RUNNERS_SMALL).default) || fromJSON(vars.RUNNERS_SMALL || '{}').fork || 'ubuntu-slim' }}
+    runs-on: ${{ github.event.pull_request.head.repo.owner.login == 'kindlingai' && (fromJSON(vars.RUNNERS_SMALL)['conflicts-notice'] || fromJSON(vars.RUNNERS_SMALL).default) || fromJSON(vars.RUNNERS_SMALL || '{}').fork || 'ubuntu-slim' }}
     steps:
       # Full history without file contents, for merge bases. Test
       # merges fetch the contents they read.
