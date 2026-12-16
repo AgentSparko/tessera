@@ -6,8 +6,7 @@ use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
-    load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
 };
 
 const MAX_OUTS: usize = 6;
@@ -142,22 +141,15 @@ fn mpf_launches(k: &Q8MultiPf, step: &Step) -> Vec<Launch> {
 }
 
 fn mpf_load(k: &Q8MultiPf, _: usize) -> Option<Load> {
-    let total_n = k.total_n();
-    let w_bytes = (total_n * (k.k / 32) * 34) as f64;
-    let x_bytes = (4 * k.rows * k.k) as f64;
-    Some(Load {
-        threads: k.total_tiles() * k.rows.div_ceil(BM) * THREADS,
-        group: THREADS,
-        trips: (k.k / BK).max(1) as f64,
-        reads: vec![w_bytes, x_bytes],
-        written: (4 * k.rows * total_n) as f64,
-        flight: 1024.0,
-        group_bytes: SMEM as f64,
-        trip: Ops {
-            fresh: 1.0,
-            ..Ops::default()
-        },
-    })
+    crate::q8_multi::q8_multi_load(
+        k.rows,
+        k.total_n(),
+        k.k,
+        k.total_tiles() * k.rows.div_ceil(BM) * THREADS,
+        THREADS,
+        (k.k / BK).max(1) as f64,
+        SMEM,
+    )
 }
 
 fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {

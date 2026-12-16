@@ -20,6 +20,7 @@ tessera_lower::knob_table! {
     kernel "rocm_q8_multi" as Q8MultiTune;
     narrow_max_n = 512, knob 0..=1024;
     narrow_min_k = 2048, knob 256..=131072;
+    lds_max_rows = 2, knob 1..=4;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -165,28 +166,45 @@ fn q8m_launches(k: &Q8Multi, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn q8m_load(k: &Q8Multi, _: usize) -> Option<Load> {
-    let total_n = k.total_n();
-    let warps = if k.narrow { 4 } else { 2 };
-    let step_k = if k.narrow && k.rows == 1 { 4096 } else { 1024 };
-    let group = warps * 32;
-    let reads = vec![
-        (total_n * (k.k / 32) * 34) as f64,
-        (4 * k.rows * k.k) as f64,
-    ];
+pub(crate) fn q8_multi_load(
+    rows: usize,
+    total_n: usize,
+    k: usize,
+    threads: usize,
+    group: usize,
+    trips: f64,
+    group_bytes: usize,
+) -> Option<Load> {
+    let reads = vec![(total_n * (k / 32) * 34) as f64, (4 * rows * k) as f64];
     Some(Load {
-        threads: total_n.div_ceil(k.cols_per_wg()) * group,
+        threads,
         group,
-        trips: (k.k as f64 / step_k as f64).max(1.0),
+        trips,
         reads,
-        written: (4 * k.rows * total_n) as f64,
+        written: (4 * rows * total_n) as f64,
         flight: 1024.0,
-        group_bytes: q8m_smem(k) as f64,
+        group_bytes: group_bytes as f64,
         trip: Ops {
             fresh: 1.0,
             ..Ops::default()
         },
     })
+}
+
+fn q8m_load(k: &Q8Multi, _: usize) -> Option<Load> {
+    let total_n = k.total_n();
+    let warps = if k.narrow { 4 } else { 2 };
+    let step_k = if k.narrow && k.rows == 1 { 4096 } else { 1024 };
+    let group = warps * 32;
+    q8_multi_load(
+        k.rows,
+        total_n,
+        k.k,
+        total_n.div_ceil(k.cols_per_wg()) * group,
+        group,
+        (k.k as f64 / step_k as f64).max(1.0),
+        q8m_smem(k),
+    )
 }
 
 fn propose_q8_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -197,7 +215,8 @@ fn propose_q8_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let (rows, k) = (group[0].rows, group[0].k);
     let tune = Q8MultiTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    let narrow = total_n <= tune.narrow_max_n() && k >= tune.narrow_min_k();
+    let lds_wide = rows >= 2 && rows <= tune.lds_max_rows();
+    let narrow = (lds_wide || total_n <= tune.narrow_max_n()) && k >= tune.narrow_min_k();
     let (mut ns, mut modes, mut a, mut b) = (
         [0; MAX_OUTS],
         [0; MAX_OUTS],
