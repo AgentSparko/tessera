@@ -37,6 +37,9 @@ mod tune {
 pub mod testutil;
 
 use tessera_device::Backend;
+use tessera_linear::io::x_accepts;
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{Needs, Source};
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half};
 
 /// One tile block spans 128 channels.
@@ -79,15 +82,57 @@ pub(crate) const PICKED_SLM: usize = BLOCK * 4;
 /// Group memory of one split group: stripes stage nothing.
 pub(crate) const PICKED_SPLIT_SLM: usize = 0;
 
-type MixCache = std::sync::Mutex<std::collections::HashMap<u32, &'static str>>;
+/// A static cache of leaked values.
+pub(crate) type Leaked<K, V> =
+    std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<K, &'static V>>>;
+
+/// The cached value for `key`, built once and leaked.
+pub(crate) fn leak_cached<K: std::hash::Hash + Eq, V: ?Sized, W: Into<Box<V>>>(
+    cache: &'static Leaked<K, V>,
+    key: K,
+    make: impl FnOnce() -> W,
+) -> &'static V {
+    let map = cache.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(key).or_insert_with(|| Box::leak(make().into()))
+}
+
+/// Needs of one Intel group.
+pub(crate) fn group_needs(group_bytes: usize, group_threads: usize) -> Needs {
+    Needs {
+        group_bytes,
+        group_threads,
+        compiler: true,
+        lacks: INTEL_LACKS,
+        ..Needs::default()
+    }
+}
+
+/// The Intel source of a `(text, entry)` pair.
+pub(crate) fn intel((text, entry): (&'static str, &'static str)) -> Source {
+    Source::only(Backend::Intel, text, entry)
+}
+
+/// Input forms: `x`, the weight, then `f32` up to `last`.
+pub(crate) fn xw_accepts(
+    x_bf16: bool,
+    w: &dyn Stored,
+    last: usize,
+    input: usize,
+    form: &dyn Stored,
+) -> bool {
+    match input {
+        0 => x_accepts(x_bf16, form),
+        1 => form.name() == w.name(),
+        i => i <= last && form.name() == "f32",
+    }
+}
 
 /// Specialized fused mix source for one codebook.
 pub(crate) fn mix_meta(book: u32) -> &'static str {
-    static CACHE: std::sync::OnceLock<MixCache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard.entry(book).or_insert_with(|| {
-        Box::leak(format!("#define TRELLIS_BOOK {book}u\n{MIX}").into_boxed_str())
+    static CACHE: Leaked<u32, str> = std::sync::OnceLock::new();
+    leak_cached(&CACHE, book, || {
+        format!("#define TRELLIS_BOOK {book}u\n{MIX}")
     })
 }
 
@@ -110,49 +155,72 @@ pub(crate) fn rows_for(m: usize) -> usize {
 
 /// Specialized fc1 source for one gate and up book set.
 pub(crate) fn fc1_meta(gk2: u32, gbook: u32, uk2: u32, ubook: u32) -> &'static str {
-    static CACHE: std::sync::OnceLock<Fc1Cache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard.entry((gk2, gbook, uk2, ubook)).or_insert_with(|| {
-        let text = format!(
+    static CACHE: Leaked<(u32, u32, u32, u32), str> = std::sync::OnceLock::new();
+    leak_cached(&CACHE, (gk2, gbook, uk2, ubook), || {
+        format!(
             "#define TRELLIS_FC1 1
 #define TRELLIS_GK2 {gk2}u
 #define TRELLIS_GBOOK {gbook}u
              #define TRELLIS_UK2 {uk2}u
 #define TRELLIS_UBOOK {ubook}u
 {MOE}"
-        );
-        Box::leak(text.into_boxed_str())
+        )
     })
 }
 
 /// Specialized down source for one down book set.
 pub(crate) fn down_meta(dk2: u32, dbook: u32) -> &'static str {
-    static CACHE: std::sync::OnceLock<DownCache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard.entry((dk2, dbook)).or_insert_with(|| {
-        let text = format!(
+    static CACHE: Leaked<(u32, u32), str> = std::sync::OnceLock::new();
+    leak_cached(&CACHE, (dk2, dbook), || {
+        format!(
             "#define TRELLIS_DOWN 1
 #define TRELLIS_DK2 {dk2}u
 #define TRELLIS_DBOOK {dbook}u
 {MOE}"
-        );
-        Box::leak(text.into_boxed_str())
+        )
     })
 }
 
-type Cache = std::sync::Mutex<
-    std::collections::HashMap<(u32, u32, usize, usize, usize), (&'static str, &'static str)>,
->;
+type DenseCache = Leaked<(u32, u32, usize, usize, usize, bool), (String, String)>;
 
-type MultiCache = std::sync::Mutex<
-    std::collections::HashMap<(u32, u32, usize, usize, usize), (&'static str, &'static str)>,
->;
-
-type Fc1Cache = std::sync::Mutex<std::collections::HashMap<(u32, u32, u32, u32), &'static str>>;
-
-type DownCache = std::sync::Mutex<std::collections::HashMap<(u32, u32), &'static str>>;
+/// Dense source and entry, multi-row ones folded in pairs.
+pub(crate) fn dense_meta(
+    k2: u32,
+    book: u32,
+    rows: usize,
+    stripes: usize,
+    tile_read: usize,
+    multi: bool,
+) -> (&'static str, &'static str) {
+    static CACHE: DenseCache = std::sync::OnceLock::new();
+    let key = (k2, book, rows, stripes, tile_read, multi);
+    let (text, entry) = leak_cached(&CACHE, key, || {
+        let s = if stripes > 1 {
+            format!("_s{stripes}")
+        } else {
+            String::new()
+        };
+        let d = if tile_read != 0 { "_d2" } else { "" };
+        let (m, fold, body, split) = if multi {
+            let fold = "#define TRELLIS_FOLD 2u\n";
+            (format!("_m{rows}"), fold, DECODE_MULTI, stripes > 1)
+        } else {
+            (String::new(), "", DECODE, rows == 1 && stripes > 1)
+        };
+        let split = usize::from(split);
+        let entry = format!("intel_trellis_k{k2}_b{book}_r{rows}{s}{d}{m}");
+        let text = format!(
+            "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
+             #define TRELLIS_ROWS {rows}u\n{fold}#define TRELLIS_KSTRIPES {stripes}u\n\
+             #define TRELLIS_TILE_READ {tile_read}u\n\
+             #define TRELLIS_SPLIT {split}u\n\
+             #define INTEL_TRELLIS_ENTRY {entry}\n\
+             #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n{COMMON}{body}"
+        );
+        (text, entry)
+    });
+    (text, entry)
+}
 
 /// Reduce source and entry of a split dense kernel.
 pub(crate) fn dense_meta_red(
@@ -161,105 +229,11 @@ pub(crate) fn dense_meta_red(
     rows: usize,
     stripes: usize,
     tile_read: usize,
+    multi: bool,
 ) -> (&'static str, &'static str) {
-    let (text, entry) = dense_meta_stripes(k2, book, rows, stripes, tile_read);
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    *guard
-        .entry((k2, book, rows, stripes, tile_read))
-        .or_insert_with(|| {
-            let red: &'static str = Box::leak(format!("{entry}_red").into_boxed_str());
-            (text, red)
-        })
-}
-
-/// Specialized dense source for one codebook, stripes and tile load.
-pub(crate) fn dense_meta_stripes(
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    tile_read: usize,
-) -> (&'static str, &'static str) {
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    *guard
-        .entry((k2, book, rows, stripes, tile_read))
-        .or_insert_with(|| {
-            let mut tail = String::new();
-            if stripes > 1 {
-                tail.push_str(&format!("_s{stripes}"));
-            }
-            if tile_read != 0 {
-                tail.push_str("_d2");
-            }
-            let split = usize::from(rows == 1 && stripes > 1);
-            let entry = format!("intel_trellis_k{k2}_b{book}_r{rows}{tail}");
-            let text = format!(
-                "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
-                 #define TRELLIS_ROWS {rows}u\n#define TRELLIS_KSTRIPES {stripes}u\n\
-                 #define TRELLIS_TILE_READ {tile_read}u\n\
-                 #define TRELLIS_SPLIT {split}u\n\
-                 #define INTEL_TRELLIS_ENTRY {entry}\n\
-                 #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n{COMMON}{DECODE}"
-            );
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            let entry: &'static str = Box::leak(entry.into_boxed_str());
-            (text, entry)
-        })
-}
-
-/// Multi-row dense source and entry, folded in pairs.
-pub(crate) fn dense_meta_multi(
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    tile_read: usize,
-) -> (&'static str, &'static str) {
-    static CACHE: std::sync::OnceLock<MultiCache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    *guard
-        .entry((k2, book, rows, stripes, tile_read))
-        .or_insert_with(|| {
-            let mut tail = String::new();
-            if stripes > 1 {
-                tail.push_str(&format!("_s{stripes}"));
-            }
-            if tile_read != 0 {
-                tail.push_str("_d2");
-            }
-            let split = usize::from(stripes > 1);
-            let entry = format!("intel_trellis_k{k2}_b{book}_r{rows}{tail}_m{rows}");
-            let text = format!(
-                "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
-                 #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
-                 #define TRELLIS_KSTRIPES {stripes}u\n\
-                 #define TRELLIS_TILE_READ {tile_read}u\n\
-                 #define TRELLIS_SPLIT {split}u\n\
-                 #define INTEL_TRELLIS_ENTRY {entry}\n\
-                 #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n{COMMON}{DECODE_MULTI}"
-            );
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            let entry: &'static str = Box::leak(entry.into_boxed_str());
-            (text, entry)
-        })
-}
-
-/// Reduce source and entry of a multi-row split dense kernel.
-pub(crate) fn dense_meta_multi_red(
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    tile_read: usize,
-) -> (&'static str, &'static str) {
-    let (text, entry) = dense_meta_multi(k2, book, rows, stripes, tile_read);
-    let red: &'static str = Box::leak(format!("{entry}_red").into_boxed_str());
-    (text, red)
+    static CACHE: Leaked<&'static str, str> = std::sync::OnceLock::new();
+    let (text, entry) = dense_meta(k2, book, rows, stripes, tile_read, multi);
+    (text, leak_cached(&CACHE, entry, || format!("{entry}_red")))
 }
 
 /// Defines every picked module starts with.
@@ -277,18 +251,6 @@ fn picked_head(k2: u32, book: u32, stripes: usize, tile_read: usize, narrow: usi
     )
 }
 
-/// The cached value for `key`, built once and leaked.
-fn leak_cached<K: std::hash::Hash + Eq, V>(
-    cache: &std::sync::Mutex<std::collections::HashMap<K, &'static V>>,
-    key: K,
-    make: impl FnOnce() -> V,
-) -> &'static V {
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(key)
-        .or_insert_with(|| Box::leak(Box::new(make())))
-}
-
 /// Picked source for one codebook, stripe count and tile read.
 pub(crate) fn picked_meta(
     k2: u32,
@@ -297,9 +259,9 @@ pub(crate) fn picked_meta(
     tile_read: usize,
     narrow: usize,
 ) -> &'static Picked {
-    static CACHE: std::sync::OnceLock<PickedCache> = std::sync::OnceLock::new();
+    static CACHE: Leaked<(u32, u32, usize, usize, usize), Picked> = std::sync::OnceLock::new();
     let key = (k2, book, stripes, tile_read, narrow);
-    leak_cached(CACHE.get_or_init(Default::default), key, || {
+    leak_cached(&CACHE, key, || {
         let split = format!("{PICKED_ENTRY}_s{stripes}");
         let red = format!("{split}_red");
         let text = picked_head(k2, book, stripes, tile_read, narrow) + PICKED;
@@ -321,9 +283,6 @@ pub(crate) struct Picked {
     pub(crate) red: &'static str,
 }
 
-type PickedCache =
-    std::sync::Mutex<std::collections::HashMap<(u32, u32, usize, usize, usize), &'static Picked>>;
-
 /// Fold source for one codebook, stripes and narrow.
 pub(crate) fn picked_fold_meta(
     k2: u32,
@@ -333,9 +292,10 @@ pub(crate) fn picked_fold_meta(
     bm: usize,
     narrow: usize,
 ) -> &'static PickedFold {
-    static CACHE: std::sync::OnceLock<PickedFoldCache> = std::sync::OnceLock::new();
+    static CACHE: Leaked<(u32, u32, usize, usize, usize, usize), PickedFold> =
+        std::sync::OnceLock::new();
     let key = (k2, book, stripes, tile_read, bm, narrow);
-    leak_cached(CACHE.get_or_init(Default::default), key, || {
+    leak_cached(&CACHE, key, || {
         let entry = format!("{PICKED_ENTRY}_fold_self_b{bm}_s{stripes}");
         let text = format!(
             "{}#define TRELLIS_PICKED_BM {bm}u\n\
@@ -356,7 +316,3 @@ pub(crate) struct PickedFold {
     /// Entry grouping this launch's picks by expert.
     pub(crate) entry: &'static str,
 }
-
-type PickedFoldCache = std::sync::Mutex<
-    std::collections::HashMap<(u32, u32, usize, usize, usize, usize), &'static PickedFold>,
->;

@@ -4,13 +4,11 @@ use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree, load_key};
 
 use crate::{
-    BLOCK, INTEL_LACKS, MAX_ROWS, THREADS, dense_meta_multi, dense_meta_multi_red, dense_meta_red,
-    dense_meta_stripes, parse_book, rows_for,
+    BLOCK, INTEL_LACKS, MAX_ROWS, THREADS, dense_meta, dense_meta_red, group_needs, intel,
+    parse_book, rows_for, xw_accepts,
 };
 
 tessera_lower::knob_table! {
@@ -63,270 +61,167 @@ pub(crate) fn tile_read(tune: &DenseTune, k2: u32) -> usize {
     usize::from(tune.tile_read() != 0 && matches!(k2, 4 | 8))
 }
 
-/// Dense trellis matmul for few rows, one column per work-item.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    sizes = [self.m, self.n, self.k],
-    work = self.m * self.n * self.k,
-    guess = 1.0e-12,
-    // One column per work-item, K-split across stripes.
-    name = dense_entry(self),
-    order = Order::PerConfig,
-    needs = dense_needs(self),
-    accepts = dense_accepts,
-    emits = dense_emits,
-    source = dense_source(self),
-    launches = dense_launches,
-    shape = dense_shape(self),
-    load = dense_load,
-    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.stripes, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
-)]
-struct IntelDense {
-    x: T,
-    w: T,
-    turn: Option<[T; 2]>,
-    m: usize,
-    n: usize,
-    k: usize,
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    tile_read: usize,
-    turned: bool,
-    x_bf16: bool,
-    y_bf16: bool,
-    form: &'static dyn Stored,
+/// Bytes of one bf16 or f32 element.
+fn width(bf16: bool) -> usize {
+    if bf16 { 2 } else { 4 }
 }
 
-fn dense_entry(k: &IntelDense) -> &'static str {
-    dense_meta_stripes(k.k2, k.book, k.rows, k.stripes, k.tile_read).1
+/// Input `i` when turned, else the unread `x`.
+fn turn_read(turned: bool, step: &Step, i: usize) -> Arg {
+    step.read(if turned { i } else { 0 })
 }
 
-fn dense_source(k: &IntelDense) -> Source {
-    let (text, entry) = dense_meta_stripes(k.k2, k.book, k.rows, k.stripes, k.tile_read);
-    Source::only(Backend::Intel, text, entry)
-}
-
-fn dense_needs(k: &IntelDense) -> Needs {
-    let parts = k.rows + 1 + usize::from(k.stripes > 1);
-    Needs {
-        group_bytes: parts * k.stripes * BLOCK * 4,
-        group_threads: THREADS * k.stripes,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
-fn dense_shape(k: &IntelDense) -> Shape {
-    Shape::grid((k.n / BLOCK, 1), THREADS * k.stripes)
-}
-
-fn dense_accepts(k: &IntelDense, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => x_accepts(k.x_bf16, form),
-        1 => form.name() == k.form.name(),
-        2 | 3 => form.name() == "f32",
-        _ => false,
-    }
-}
-
-fn dense_emits(k: &IntelDense, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
-}
-
-/// Builds a launch from inputs, extras, output, sizes, flags.
-fn dense_launch(step: &Step, extra: &[Arg], sizes: &[usize], flags: u32, shape: Shape) -> Launch {
-    let mut args = vec![step.read(0), step.read(1)];
-    args.extend_from_slice(extra);
+/// One launch: `head`, the output, sizes, then flags.
+fn launch(k: &dyn Kernel, step: &Step, head: Vec<Arg>, sizes: &[usize], flags: u32) -> Vec<Launch> {
+    let mut args = head;
     args.push(step.out());
     args.extend(sizes.iter().map(|&s| Arg::count(s)));
     args.push(Arg::value(&flags));
-    Launch { args, shape }
+    let shape = k.shape().expect("a trellis decode kernel has one shape");
+    vec![Launch { args, shape }]
 }
 
-fn dense_launches(k: &IntelDense, step: &Step) -> Vec<Launch> {
-    let turn = |i: usize| if k.turned { step.read(i) } else { step.read(0) };
-    let f = dense_flags(k.x_bf16, k.y_bf16, k.turned);
-    vec![dense_launch(
-        step,
-        &[turn(2), turn(3)],
-        &[k.m, k.n, k.k],
-        f,
-        dense_shape(k),
-    )]
-}
-
-fn dense_load(k: &IntelDense, _: usize) -> Option<Load> {
-    let mut reads = vec![
-        k.form.bytes(k.m * k.n * k.k) as f64,
-        ((if k.x_bf16 { 2 } else { 4 }) * k.m * k.k) as f64,
-    ];
-    if k.turned {
-        reads.push((4 * k.k) as f64);
-        reads.push((4 * k.n) as f64);
-    }
-    let group = THREADS * k.stripes;
+/// Load of a dense walk: weight, `x` and turn reads.
+fn walk_load(
+    w: usize,
+    x: usize,
+    turn: &[usize],
+    [threads, group, trips]: [usize; 3],
+    written: usize,
+) -> Option<Load> {
+    let mut reads = vec![w as f64, x as f64];
+    reads.extend(turn.iter().map(|&t| (4 * t) as f64));
     Some(Load {
-        threads: (k.n / BLOCK) * group,
+        threads,
         group,
-        trips: ((k.k / BLOCK) / k.stripes) as f64,
+        trips: trips as f64,
         reads,
-        written: ((if k.y_bf16 { 2 } else { 4 }) * k.m * k.n) as f64,
+        written: written as f64,
         flight: 1024.0,
-        group_bytes: (k.rows + 1 + usize::from(k.stripes > 1)) as f64
-            * k.stripes as f64
-            * BLOCK as f64
-            * 4.0,
         ..Load::default()
     })
 }
 
-/// Dense trellis decode, K split across `grid.y` stripes.
+/// Turn read widths, if turned.
+fn turn_widths(turned: bool, widths: &[usize]) -> &[usize] {
+    if turned { widths } else { &[] }
+}
+
+/// Dense walk keys and fields, given the derive's names.
+macro_rules! walk_kernel {
+    ($s:tt, $input:tt, $form:tt, $step:tt; ($($key:tt)*) $(#[$m:meta])* struct $name:ident { $($f:ident: $t:ident),* }) => {
+        $(#[$m])*
+        #[launch(
+            $($key)*
+            sizes = [$s.m, $s.n, $s.k],
+            work = $s.m * $s.n * $s.k,
+            guess = 1.0e-12,
+            name = $s.walk_meta().1,
+            order = Order::PerConfig,
+            accepts = xw_accepts($s.x_bf16, $s.form, 3, $input, $form),
+            emits = x_accepts($s.y_bf16, $form),
+            source = intel($s.walk_meta()),
+            launches = $s.walk_launches($step),
+        )]
+        struct $name {
+            x: T,
+            w: T,
+            turn: Option<[T; 2]>,
+            m: usize,
+            n: usize,
+            k: usize,
+            k2: u32,
+            book: u32,
+            rows: usize,
+            $($f: $t,)*
+            tile_read: usize,
+            turned: bool,
+            x_bf16: bool,
+            y_bf16: bool,
+            form: &'static dyn Stored,
+        }
+    };
+}
+
+/// A split kernel: `stripes`, `tile_read` and `turned` between field sets.
+macro_rules! stripe_kernel {
+    ($(#[$m:meta])* struct $name:ident { $($h:ident: $ht:ty),* } { $($t:ident: $tt:ty),* }) => {
+        $(#[$m])*
+        struct $name {
+            $($h: $ht,)*
+            stripes: usize,
+            tile_read: usize,
+            turned: bool,
+            $($t: $tt,)*
+        }
+    };
+}
+
+/// Split walk keys, given the derive's `self`, `input`, `form`, `step`.
+macro_rules! split_kernel {
+    ($s:tt, $input:tt, $form:tt, $step:tt, $xm:tt; ($($key:tt)*) $(#[$m:meta])* struct $name:ident { $($h:ident: $ht:ty),* }) => {
+        stripe_kernel! {
+            $(#[$m])*
+            #[launch(
+                $($key)*
+                guess = 1.0e-12,
+                name = $s.walk_meta().1,
+                order = Order::PerConfig,
+                emits = tessera_device::f32_only,
+                accepts = xw_accepts($s.x_bf16, $s.form, 2, $input, $form),
+                launches = $s.walk_launches($step),
+                load = split_load($s.form, [$xm, $s.n, $s.k, $s.stripes], $s.x_bf16, $s.turned),
+                load_key = load_key(($($s.$h,)* $s.stripes, $s.tile_read, $s.turned, $s.x_bf16)),
+                source = intel($s.walk_meta()),
+                shape = Shape::grid(($s.n / BLOCK, $s.stripes), THREADS),
+            )]
+            struct $name { $($h: $ht),* } { x_bf16: bool, form: &'static dyn Stored }
+        }
+    };
+}
+
+walk_kernel! { self, input, form, step; (
+    needs = group_needs((self.rows + 1 + usize::from(self.stripes > 1)) * self.stripes * BLOCK * 4, THREADS * self.stripes),
+    shape = Shape::grid((self.n / BLOCK, 1), THREADS * self.stripes),
+    load = walk_load(self.form.bytes(self.m * self.n * self.k), width(self.x_bf16) * self.m * self.k, turn_widths(self.turned, &[self.k, self.n]), [(self.n / BLOCK) * THREADS * self.stripes, THREADS * self.stripes, (self.k / BLOCK) / self.stripes], width(self.y_bf16) * self.m * self.n),
+    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.stripes, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
+)
+/// Dense trellis matmul for few rows, one column per work-item.
 #[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
+struct IntelDense { stripes: usize }
+}
+
+split_kernel! { self, input, form, step, 1; (
     sizes = [self.n, self.k],
     work = self.n * self.k,
-    guess = 1.0e-12,
-    name = split_entry(self),
-    order = Order::PerConfig,
-    needs = split_needs(self),
-    accepts = split_accepts,
-    emits = split_emits,
-    source = split_source(self),
-    launches = split_launches,
-    shape = split_shape(self),
-    load = split_load,
-    load_key = load_key((self.n, self.k, self.k2, self.book, self.stripes, self.tile_read, self.turned, self.x_bf16)),
-)]
-struct IntelSplit {
-    m: usize,
-    n: usize,
-    k: usize,
-    k2: u32,
-    book: u32,
-    stripes: usize,
-    tile_read: usize,
-    turned: bool,
-    x_bf16: bool,
-    form: &'static dyn Stored,
+    // One 128-column block of sub-group partials, `red[8][128]`.
+    needs = group_needs(8 * BLOCK * 4, THREADS),
+)
+/// Dense trellis decode, K split across `grid.y` stripes.
+#[derive(Clone, Copy, Debug, Kernel)]
+struct IntelSplit { m: usize, n: usize, k: usize, k2: u32, book: u32 }
 }
 
-fn split_entry(k: &IntelSplit) -> &'static str {
-    dense_meta_stripes(k.k2, k.book, 1, k.stripes, k.tile_read).1
-}
-
-fn split_source(k: &IntelSplit) -> Source {
-    let (text, entry) = dense_meta_stripes(k.k2, k.book, 1, k.stripes, k.tile_read);
-    Source::only(Backend::Intel, text, entry)
-}
-
-fn split_needs(_: &IntelSplit) -> Needs {
-    Needs {
-        // One 128-column block of sub-group partials, `red[8][128]`.
-        group_bytes: 8 * BLOCK * 4,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
-fn split_shape(k: &IntelSplit) -> Shape {
-    Shape::grid((k.n / BLOCK, k.stripes), THREADS)
-}
-
-fn split_accepts(k: &IntelSplit, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => x_accepts(k.x_bf16, form),
-        1 => form.name() == k.form.name(),
-        2 => form.name() == "f32",
-        _ => false,
-    }
-}
-
-fn split_emits(_: &IntelSplit, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
-fn split_launches(k: &IntelSplit, step: &Step) -> Vec<Launch> {
-    let su = if k.turned { step.read(2) } else { step.read(0) };
-    let f = dense_flags(k.x_bf16, false, k.turned);
-    vec![dense_launch(
-        step,
-        &[su],
-        &[k.m, k.n, k.k],
-        f,
-        split_shape(k),
-    )]
-}
-
-fn split_load(k: &IntelSplit, _: usize) -> Option<Load> {
-    let mut reads = vec![
-        k.form.bytes(k.n * k.k) as f64,
-        ((if k.x_bf16 { 2 } else { 4 }) * k.k) as f64,
-    ];
-    if k.turned {
-        reads.push((4 * k.k) as f64);
-    }
-    Some(Load {
-        threads: (k.n / BLOCK) * k.stripes * THREADS,
-        group: THREADS,
-        trips: (k.k / BLOCK) as f64,
-        reads,
-        written: (4 * k.stripes * k.n) as f64,
-        flight: 1024.0,
-        group_bytes: (8 * BLOCK * 4) as f64,
-        ..Load::default()
-    })
-}
-
+stripe_kernel! {
 /// Sums split-K parts and applies the output rotation.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     sizes = [self.n],
     work = self.n,
     guess = 1.0e-13,
-    name = red_entry(self),
+    name = self.walk_meta().1,
     order = Order::PerConfig,
-    needs = red_needs(self),
-    accepts = red_accepts,
-    emits = red_emits,
-    source = red_source(self),
-    launches = red_launches,
-    shape = red_shape(self),
+    // Each sub-group owns a 128-column block, so no shared memory.
+    needs = group_needs(0, THREADS),
+    accepts = matches!(input, 0 | 1) && form.name() == "f32",
+    emits = x_accepts(self.y_bf16, form),
+    source = intel(self.walk_meta()),
+    launches = self.walk_launches(step),
+    shape = Shape::grid((red_blocks(self.n), 1), THREADS),
     load = red_load,
     load_key = load_key((self.n, self.k2, self.book, self.stripes, self.tile_read, self.turned, self.y_bf16)),
 )]
-struct IntelRed {
-    n: usize,
-    k2: u32,
-    book: u32,
-    stripes: usize,
-    tile_read: usize,
-    turned: bool,
-    y_bf16: bool,
-}
-
-fn red_entry(k: &IntelRed) -> &'static str {
-    dense_meta_red(k.k2, k.book, 1, k.stripes, k.tile_read).1
-}
-
-fn red_source(k: &IntelRed) -> Source {
-    let (text, entry) = dense_meta_red(k.k2, k.book, 1, k.stripes, k.tile_read);
-    Source::only(Backend::Intel, text, entry)
-}
-
-fn red_needs(_: &IntelRed) -> Needs {
-    Needs {
-        // Each sub-group owns a 128-column block, so no shared memory.
-        group_bytes: 0,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
+struct IntelRed { n: usize, k2: u32, book: u32 } { y_bf16: bool }
 }
 
 /// Column blocks one reduce group covers, one per sub-group.
@@ -334,37 +229,10 @@ fn red_blocks(n: usize) -> usize {
     (n / BLOCK).div_ceil(THREADS / 16)
 }
 
-fn red_shape(k: &IntelRed) -> Shape {
-    Shape::grid((red_blocks(k.n), 1), THREADS)
-}
-
-fn red_accepts(_: &IntelRed, input: usize, form: &dyn Stored) -> bool {
-    matches!(input, 0 | 1) && form.name() == "f32"
-}
-
-fn red_emits(k: &IntelRed, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
-}
-
-fn red_launches(k: &IntelRed, step: &Step) -> Vec<Launch> {
-    let sv = if k.turned { step.read(1) } else { step.read(0) };
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            sv,
-            step.out(),
-            Arg::count(k.n),
-            Arg::value(&dense_flags(false, k.y_bf16, k.turned)),
-        ],
-        shape: red_shape(k),
-    }]
-}
-
 fn red_load(k: &IntelRed, _: usize) -> Option<Load> {
     Some(Load {
         threads: red_blocks(k.n) * THREADS,
         flight: 1024.0,
-        group_bytes: 0.0,
         ..red_cost(k.stripes, k.n, k.turned, k.y_bf16)
     })
 }
@@ -379,210 +247,34 @@ pub(crate) fn red_cost(stripes: usize, outs: usize, turned: bool, y_bf16: bool) 
         group: THREADS,
         trips: stripes as f64,
         reads,
-        written: ((if y_bf16 { 2 } else { 4 }) * outs) as f64,
+        written: (width(y_bf16) * outs) as f64,
         ..Load::default()
     }
 }
 
+walk_kernel! { self, input, form, step; (
+    needs = group_needs(2 * BLOCK * 4, THREADS),
+    shape = Shape::grid((self.n / BLOCK, 1), THREADS),
+    load = walk_load(self.form.bytes(self.n * self.k), width(self.x_bf16) * self.m * self.k, turn_widths(self.turned, &[self.k, self.n]), [(self.n / BLOCK) * THREADS, THREADS, self.k / BLOCK], width(self.y_bf16) * self.m * self.n),
+    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
+)
 /// Dense trellis decode for 2..=16 rows, unstriped.
 #[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    work = self.m * self.n * self.k,
+struct IntelMultiDense {}
+}
+
+split_kernel! { self, input, form, step, (self.m); (
     sizes = [self.m, self.n, self.k],
-    guess = 1.0e-12,
-    name = multi_dense_entry(self),
-    order = Order::PerConfig,
-    accepts = multi_dense_accepts,
-    needs = multi_dense_needs(self),
-    emits = multi_dense_emits,
-    source = multi_dense_source(self),
-    launches = multi_dense_launches,
-    shape = multi_dense_shape(self),
-    load = multi_dense_load,
-    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
-)]
-struct IntelMultiDense {
-    x: T,
-    w: T,
-    turn: Option<[T; 2]>,
-    m: usize,
-    n: usize,
-    k: usize,
-    k2: u32,
-    book: u32,
-    rows: usize,
-    tile_read: usize,
-    turned: bool,
-    x_bf16: bool,
-    y_bf16: bool,
-    form: &'static dyn Stored,
-}
-
-fn multi_dense_entry(k: &IntelMultiDense) -> &'static str {
-    dense_meta_multi(k.k2, k.book, k.rows, 1, k.tile_read).1
-}
-
-fn multi_dense_source(k: &IntelMultiDense) -> Source {
-    let (text, entry) = dense_meta_multi(k.k2, k.book, k.rows, 1, k.tile_read);
-    Source::only(Backend::Intel, text, entry)
-}
-
-fn multi_dense_needs(_: &IntelMultiDense) -> Needs {
-    Needs {
-        group_bytes: 2 * BLOCK * 4,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
-fn multi_dense_shape(k: &IntelMultiDense) -> Shape {
-    Shape::grid((k.n / BLOCK, 1), THREADS)
-}
-
-fn multi_dense_accepts(k: &IntelMultiDense, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => x_accepts(k.x_bf16, form),
-        1 => form.name() == k.form.name(),
-        2 | 3 => form.name() == "f32",
-        _ => false,
-    }
-}
-
-fn multi_dense_emits(k: &IntelMultiDense, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
-}
-
-fn multi_dense_launches(k: &IntelMultiDense, step: &Step) -> Vec<Launch> {
-    let turn = |i: usize| if k.turned { step.read(i) } else { step.read(0) };
-    let f = dense_flags(k.x_bf16, k.y_bf16, k.turned);
-    let shape = multi_dense_shape(k);
-    vec![dense_launch(
-        step,
-        &[turn(2), turn(3)],
-        &[k.m, k.n, k.k],
-        f,
-        shape,
-    )]
-}
-
-fn multi_dense_load(k: &IntelMultiDense, _: usize) -> Option<Load> {
-    let mut reads = vec![
-        k.form.bytes(k.n * k.k) as f64,
-        ((if k.x_bf16 { 2 } else { 4 }) * k.m * k.k) as f64,
-    ];
-    if k.turned {
-        reads.push((4 * k.k) as f64);
-        reads.push((4 * k.n) as f64);
-    }
-    Some(Load {
-        threads: (k.n / BLOCK) * THREADS,
-        group: THREADS,
-        trips: (k.k / BLOCK) as f64,
-        reads,
-        written: ((if k.y_bf16 { 2 } else { 4 }) * k.m * k.n) as f64,
-        flight: 1024.0,
-        group_bytes: (2 * BLOCK * 4) as f64,
-        ..Load::default()
-    })
-}
-
+    work = self.m * self.n * self.k,
+    // Two fold rows and eight tile partials per row.
+    needs = group_needs((2 * 2 + 2 * 8) * BLOCK * 4, THREADS),
+)
 /// Multi-row trellis decode, K split across `grid.y` stripes.
 #[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    sizes = [self.m, self.n, self.k],
-    guess = 1.0e-12,
-    work = self.m * self.n * self.k,
-    name = multi_split_entry(self),
-    order = Order::PerConfig,
-    emits = multi_split_emits,
-    accepts = multi_split_accepts,
-    needs = multi_split_needs(self),
-    source = multi_split_source(self),
-    launches = multi_split_launches,
-    shape = multi_split_shape(self),
-    load = multi_split_load,
-    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.stripes, self.tile_read, self.turned, self.x_bf16)),
-)]
-struct IntelMultiSplit {
-    m: usize,
-    n: usize,
-    k: usize,
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    tile_read: usize,
-    turned: bool,
-    x_bf16: bool,
-    form: &'static dyn Stored,
+struct IntelMultiSplit { m: usize, n: usize, k: usize, k2: u32, book: u32, rows: usize }
 }
 
-fn multi_split_entry(k: &IntelMultiSplit) -> &'static str {
-    dense_meta_multi(k.k2, k.book, k.rows, k.stripes, k.tile_read).1
-}
-
-fn multi_split_source(k: &IntelMultiSplit) -> Source {
-    let (text, entry) = dense_meta_multi(k.k2, k.book, k.rows, k.stripes, k.tile_read);
-    Source::only(Backend::Intel, text, entry)
-}
-
-fn multi_split_needs(_: &IntelMultiSplit) -> Needs {
-    Needs {
-        // Two fold rows and eight tile partials per row.
-        group_bytes: (2 * 2 + 2 * 8) * BLOCK * 4,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
-fn multi_split_shape(k: &IntelMultiSplit) -> Shape {
-    Shape::grid((k.n / BLOCK, k.stripes), THREADS)
-}
-
-fn multi_split_accepts(k: &IntelMultiSplit, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => x_accepts(k.x_bf16, form),
-        1 => form.name() == k.form.name(),
-        2 => form.name() == "f32",
-        _ => false,
-    }
-}
-
-fn multi_split_emits(_: &IntelMultiSplit, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
-fn multi_split_launches(k: &IntelMultiSplit, step: &Step) -> Vec<Launch> {
-    let su = if k.turned { step.read(2) } else { step.read(0) };
-    let f = dense_flags(k.x_bf16, false, k.turned);
-    let shape = multi_split_shape(k);
-    vec![dense_launch(step, &[su], &[k.m, k.n, k.k], f, shape)]
-}
-
-fn multi_split_load(k: &IntelMultiSplit, _: usize) -> Option<Load> {
-    let mut reads = vec![
-        k.form.bytes(k.n * k.k) as f64,
-        ((if k.x_bf16 { 2 } else { 4 }) * k.m * k.k) as f64,
-    ];
-    if k.turned {
-        reads.push((4 * k.k) as f64);
-    }
-    Some(Load {
-        threads: (k.n / BLOCK) * k.stripes * THREADS,
-        group: THREADS,
-        trips: (k.k / BLOCK) as f64,
-        reads,
-        written: (4 * k.stripes * k.m * k.n) as f64,
-        flight: 1024.0,
-        group_bytes: ((2 * 2 + 2 * 8) * BLOCK * 4) as f64,
-        ..Load::default()
-    })
-}
-
+stripe_kernel! {
 /// Sums multi-row split-K parts and applies the output rotation.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -590,48 +282,76 @@ fn multi_split_load(k: &IntelMultiSplit, _: usize) -> Option<Load> {
     work = self.n,
     guess = 1.0e-13,
     order = Order::PerConfig,
-    name = multi_red_entry(self),
-    accepts = multi_red_accepts,
-    needs = multi_red_needs(self),
-    emits = multi_red_emits,
-    source = multi_red_source(self),
-    launches = multi_red_launches,
-    shape = multi_red_shape(self),
+    name = self.walk_meta().1,
+    accepts = matches!(input, 0 | 1) && form.name() == "f32",
+    needs = group_needs(0, THREADS),
+    emits = x_accepts(self.y_bf16, form),
+    source = intel(self.walk_meta()),
+    launches = self.walk_launches(step),
+    shape = Shape::grid((self.n / BLOCK, multi_red_row_groups(self.n, self.m)), THREADS),
     load = multi_red_load,
     load_key = load_key((self.m, self.n, self.k2, self.book, self.rows, self.stripes, self.tile_read, self.turned, self.y_bf16)),
 )]
-struct IntelMultiRed {
-    m: usize,
-    n: usize,
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    tile_read: usize,
-    turned: bool,
-    y_bf16: bool,
-}
-
-fn multi_red_entry(k: &IntelMultiRed) -> &'static str {
-    dense_meta_multi_red(k.k2, k.book, k.rows, k.stripes, k.tile_read).1
-}
-
-fn multi_red_source(k: &IntelMultiRed) -> Source {
-    let (text, entry) = dense_meta_multi_red(k.k2, k.book, k.rows, k.stripes, k.tile_read);
-    Source::only(Backend::Intel, text, entry)
-}
-
-fn multi_red_needs(_: &IntelMultiRed) -> Needs {
-    Needs {
-        group_bytes: 0,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
+struct IntelMultiRed { m: usize, n: usize, k2: u32, book: u32, rows: usize } { y_bf16: bool }
 }
 
 const RED_MIN_WGS: usize = 20;
+
+/// Load of a split walk over `m` rows of `x`.
+fn split_load(
+    form: &dyn Stored,
+    [m, n, k, stripes]: [usize; 4],
+    x_bf16: bool,
+    turned: bool,
+) -> Option<Load> {
+    let walk = [(n / BLOCK) * stripes * THREADS, THREADS, k / BLOCK];
+    let ks = [k];
+    walk_load(
+        form.bytes(n * k),
+        width(x_bf16) * m * k,
+        turn_widths(turned, &ks),
+        walk,
+        4 * stripes * m * n,
+    )
+}
+
+/// A walk field, or a literal in its place.
+macro_rules! walk_field {
+    ($s:ident . $l:literal) => {
+        $l
+    };
+    ($s:ident . $f:ident) => {
+        $s.$f
+    };
+}
+
+/// Entry and launch hooks of each walk kernel.
+macro_rules! walk_hooks {
+    ($($name:ident: $meta:ident($rows:tt, $stripes:tt, $multi:literal), [$($r:literal),*], [$($t:literal),*], [$($size:ident),*], $x:tt, $y:tt;)*) => {$(
+        impl $name {
+            fn walk_meta(&self) -> (&'static str, &'static str) {
+                let (rows, stripes) = (walk_field!(self.$rows), walk_field!(self.$stripes));
+                $meta(self.k2, self.book, rows, stripes, self.tile_read, $multi)
+            }
+
+            fn walk_launches(&self, step: &Step) -> Vec<Launch> {
+                let mut reads = vec![$(step.read($r)),*];
+                reads.extend([$($t),*].map(|i| turn_read(self.turned, step, i)));
+                let flags = dense_flags(walk_field!(self.$x), walk_field!(self.$y), self.turned);
+                launch(self, step, reads, &[$(self.$size),*], flags)
+            }
+        }
+    )*};
+}
+
+walk_hooks! {
+    IntelDense: dense_meta(rows, stripes, false), [0, 1], [2, 3], [m, n, k], x_bf16, y_bf16;
+    IntelSplit: dense_meta(1, stripes, false), [0, 1], [2], [m, n, k], x_bf16, false;
+    IntelRed: dense_meta_red(1, stripes, false), [0], [1], [n], false, y_bf16;
+    IntelMultiDense: dense_meta(rows, 1, true), [0, 1], [2, 3], [m, n, k], x_bf16, y_bf16;
+    IntelMultiSplit: dense_meta(rows, stripes, true), [0, 1], [2], [m, n, k], x_bf16, false;
+    IntelMultiRed: dense_meta_red(rows, stripes, true), [0], [1], [m, n], false, y_bf16;
+}
 
 /// Row groups for the multi-row reduce.
 fn multi_red_row_groups(n: usize, m: usize) -> usize {
@@ -640,48 +360,20 @@ fn multi_red_row_groups(n: usize, m: usize) -> usize {
     fill.min(need)
 }
 
-fn multi_red_shape(k: &IntelMultiRed) -> Shape {
-    Shape::grid((k.n / BLOCK, multi_red_row_groups(k.n, k.m)), THREADS)
-}
-
-fn multi_red_accepts(_: &IntelMultiRed, input: usize, form: &dyn Stored) -> bool {
-    matches!(input, 0 | 1) && form.name() == "f32"
-}
-
-fn multi_red_emits(k: &IntelMultiRed, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
-}
-
-fn multi_red_launches(k: &IntelMultiRed, step: &Step) -> Vec<Launch> {
-    let sv = if k.turned { step.read(1) } else { step.read(0) };
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            sv,
-            step.out(),
-            Arg::count(k.m),
-            Arg::count(k.n),
-            Arg::value(&dense_flags(false, k.y_bf16, k.turned)),
-        ],
-        shape: multi_red_shape(k),
-    }]
-}
-
 fn multi_red_load(k: &IntelMultiRed, _: usize) -> Option<Load> {
+    let row_groups = multi_red_row_groups(k.n, k.m);
+    let rows_each = k.m.div_ceil(row_groups * 8).max(1);
     let mut reads = vec![(4 * k.stripes * k.m * k.n) as f64];
     if k.turned {
         reads.push((4 * k.n) as f64);
     }
-    let row_groups = multi_red_row_groups(k.n, k.m);
-    let rows_each = k.m.div_ceil(row_groups * 8).max(1);
     Some(Load {
         threads: (k.n / BLOCK) * row_groups * THREADS,
         group: THREADS,
         trips: (k.stripes * rows_each) as f64,
         reads,
-        written: ((if k.y_bf16 { 2 } else { 4 }) * k.m * k.n) as f64,
+        written: (width(k.y_bf16) * k.m * k.n) as f64,
         flight: 1024.0,
-        group_bytes: 0.0,
         ..Load::default()
     })
 }
@@ -736,110 +428,103 @@ fn why_dense(tree: &Tree, at: T) -> Option<String> {
 
 fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = check_dense(tree, at)?.ok()?;
-    if site.rows > 1 {
-        let tune = DenseTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
-        if multi_stripes_on(&tune) {
-            // Same stripe count the one-row launch takes at this shape.
-            let stripe_tune = DenseTune::of(&tree.knobs);
-            let stripes = stripe_count(&stripe_tune, site.k, site.n, 1);
-            if stripes > 1 {
-                let [suh, svh] = site.turn.unwrap_or([site.x, site.x]);
-                let split = IntelMultiSplit {
-                    m: site.m,
-                    n: site.n,
-                    k: site.k,
-                    k2: site.k2,
-                    book: site.book,
-                    rows: site.rows,
-                    stripes,
-                    tile_read: site.tile_read,
-                    turned: site.turned,
-                    x_bf16: site.x_bf16,
-                    form: site.form,
-                };
-                let red = IntelMultiRed {
-                    m: site.m,
-                    n: site.n,
-                    k2: site.k2,
-                    book: site.book,
-                    rows: site.rows,
-                    stripes,
-                    tile_read: site.tile_read,
-                    turned: site.turned,
-                    y_bf16: site.y_bf16,
-                };
-                return Some(vec![
-                    Draft::new(
-                        split,
-                        vec![Read::Node(site.x), Read::Node(site.w), Read::Node(suh)],
-                        stripes * site.m * site.n,
-                    ),
-                    Draft::new(red, vec![Read::Draft(0), Read::Node(svh)], site.m * site.n),
-                ]);
-            }
-            let dense = IntelMultiDense {
-                x: site.x,
-                w: site.w,
-                turn: site.turn,
-                m: site.m,
-                n: site.n,
+    let (m, n) = (site.m, site.n);
+    let target = || tessera_lower::plan_target(tree, site.rows);
+    let multi = site.rows > 1 && multi_stripes_on(&DenseTune::at(&tree.knobs, target()));
+    // Multi-row launches take the stripe count of the one-row launch.
+    let stripes = match multi {
+        true => stripe_count(&DenseTune::of(&tree.knobs), site.k, n, 1),
+        false => site.stripes,
+    };
+    let [suh, svh] = site.turn.unwrap_or([site.x, site.x]);
+    if stripes > 1 {
+        let reads = vec![Read::Node(site.x), Read::Node(site.w), Read::Node(suh)];
+        let red_reads = vec![Read::Draft(0), Read::Node(svh)];
+        if multi {
+            let split = IntelMultiSplit {
+                m,
+                n,
                 k: site.k,
                 k2: site.k2,
                 book: site.book,
                 rows: site.rows,
+                stripes,
                 tile_read: site.tile_read,
                 turned: site.turned,
                 x_bf16: site.x_bf16,
-                y_bf16: site.y_bf16,
                 form: site.form,
             };
-            let mut reads = vec![Read::Node(dense.x), Read::Node(dense.w)];
-            if let Some([suh, svh]) = dense.turn {
-                reads.push(Read::Node(suh));
-                reads.push(Read::Node(svh));
-            }
-            return Some(vec![Draft::new(dense, reads, dense.m * dense.n)]);
+            let red = IntelMultiRed {
+                m,
+                n,
+                k2: site.k2,
+                book: site.book,
+                rows: site.rows,
+                stripes,
+                tile_read: site.tile_read,
+                turned: site.turned,
+                y_bf16: site.y_bf16,
+            };
+            return Some(vec![
+                Draft::new(split, reads, stripes * m * n),
+                Draft::new(red, red_reads, m * n),
+            ]);
         }
-    }
-    let mut reads = vec![Read::Node(site.x), Read::Node(site.w)];
-    if let Some([suh, svh]) = site.turn {
-        reads.push(Read::Node(suh));
-        reads.push(Read::Node(svh));
-    }
-    let len = site.m * site.n;
-    if site.stripes > 1 {
-        let [suh, svh] = site.turn.unwrap_or([site.x, site.x]);
         let split = IntelSplit {
-            m: site.m,
-            n: site.n,
+            m,
+            n,
             k: site.k,
             k2: site.k2,
             book: site.book,
-            stripes: site.stripes,
+            stripes,
             tile_read: site.tile_read,
             turned: site.turned,
             x_bf16: site.x_bf16,
             form: site.form,
         };
         let red = IntelRed {
-            n: site.n,
+            n,
             k2: site.k2,
             book: site.book,
-            stripes: site.stripes,
+            stripes,
             tile_read: site.tile_read,
             turned: site.turned,
             y_bf16: site.y_bf16,
         };
         return Some(vec![
-            Draft::new(
-                split,
-                vec![Read::Node(site.x), Read::Node(site.w), Read::Node(suh)],
-                site.stripes * site.n,
-            ),
-            Draft::new(red, vec![Read::Draft(0), Read::Node(svh)], len),
+            Draft::new(split, reads, stripes * n),
+            Draft::new(red, red_reads, m * n),
         ]);
     }
-    Some(vec![Draft::new(site, reads, len)])
+    if multi {
+        let dense = IntelMultiDense {
+            x: site.x,
+            w: site.w,
+            turn: site.turn,
+            m,
+            n,
+            k: site.k,
+            k2: site.k2,
+            book: site.book,
+            rows: site.rows,
+            tile_read: site.tile_read,
+            turned: site.turned,
+            x_bf16: site.x_bf16,
+            y_bf16: site.y_bf16,
+            form: site.form,
+        };
+        let reads = dense_reads(dense.x, dense.w, dense.turn);
+        return Some(vec![Draft::new(dense, reads, m * n)]);
+    }
+    let reads = dense_reads(site.x, site.w, site.turn);
+    Some(vec![Draft::new(site, reads, m * n)])
+}
+
+/// Reads of an unsplit launch: `x`, `w`, then any turn.
+fn dense_reads(x: T, w: T, turn: Option<[T; 2]>) -> Vec<Read> {
+    let mut reads = vec![Read::Node(x), Read::Node(w)];
+    reads.extend(turn.into_iter().flatten().map(Read::Node));
+    reads
 }
 
 tessera_device::device_rule!(

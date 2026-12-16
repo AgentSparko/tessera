@@ -9,9 +9,9 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Step, T, Tree, load_
 use tessera_mem::trellis::parse_mix_half;
 
 use crate::prefill::{
-    PRE_BM, PRE_BN, PTR_OP_MASK, PTR_OTHER_BF16, PTR_PREP1, PreGroup, PreMma, WT_MAX_K2, args_of,
-    frag_len, max_pairs, max_tiles, pair_slots, pre_needs, pre_source_pair, prep_bytes_pair,
-    prep_cost, prep_shape,
+    PRE_BM, PRE_BN, PRE_THREADS, PTR_OP_MASK, PTR_OTHER_BF16, PTR_PREP1, PreGroup, PreMma,
+    WT_MAX_K2, args_of, frag_len, max_pairs, max_tiles, pair_slots, pre_source_pair,
+    prep_bytes_pair, prep_cost, prep_shape,
 };
 use crate::tune::PickedPrefillTune;
 use crate::{BLOCK, INTEL_LACKS, parse_book, prefill_half_ok};
@@ -25,7 +25,7 @@ use crate::{BLOCK, INTEL_LACKS, parse_book, prefill_half_ok};
     guess = 1.0e-12,
     emits = f32_only,
     accepts = single_prep_accepts,
-    needs = pre_needs(prep_bytes_pair(self.pair)),
+    needs = crate::group_needs(prep_bytes_pair(self.pair), PRE_THREADS),
     order = Order::PerConfig,
     source = pre_source_pair(self.k2, self.book, false, self.pair, self.turned == 0, PTR_PREP1),
     launches = single_prep_launches,

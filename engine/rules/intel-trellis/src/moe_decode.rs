@@ -5,13 +5,16 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
-    Tree, load_key,
+    Arg, Backend, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 use crate::prefill::{PRE_BM, PickedPlan, WT_MAX_K2, picked_drafts};
 use crate::tune::PickedPrefillTune;
-use crate::{BLOCK, DOWN_ENTRY, FC1_ENTRY, INTEL_LACKS, THREADS, down_meta, fc1_meta, parse_book};
+use crate::{
+    BLOCK, DOWN_ENTRY, FC1_ENTRY, INTEL_LACKS, Leaked, MOE, THREADS, down_meta, fc1_meta,
+    group_needs, leak_cached, parse_book,
+};
 use tessera_mem::trellis::parse_mix_half;
 
 const MOE_V2_KILL: &str = "TESSERA_DISABLE_MOE_DEC_V2";
@@ -20,10 +23,6 @@ const FC1_SPLIT_ENTRY: &str = "intel_trellis_fc1_split";
 const FC1_RED_ENTRY: &str = "intel_trellis_fc1_red";
 const DOWN_SPLIT_ENTRY: &str = "intel_trellis_down_split";
 const DOWN_RED_ENTRY: &str = "intel_trellis_down_red";
-const MOE_SRC: &str = concat!(include_str!("trellis.kernel"), include_str!("moe.kernel"));
-
-type SplitKey = (u32, u32, u32, u32, usize);
-type SplitCache = std::sync::Mutex<std::collections::HashMap<SplitKey, &'static str>>;
 
 /// Whether pipelined 8-col/lane MoE decode v2 is enabled.
 #[allow(
@@ -39,35 +38,25 @@ fn moe_src(base: &'static str, v2: bool) -> &'static str {
     if v2 {
         return base;
     }
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(usize, usize), &'static str>>,
-    > = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry((base.as_ptr() as usize, base.len()))
-        .or_insert_with(|| Box::leak(format!("#define TRELLIS_MOE_V2 0u\n{base}").into_boxed_str()))
+    static CACHE: Leaked<(usize, usize), str> = std::sync::OnceLock::new();
+    let key = (base.as_ptr() as usize, base.len());
+    leak_cached(&CACHE, key, || format!("#define TRELLIS_MOE_V2 0u\n{base}"))
 }
 
 /// Specialized split-fc1 module source for one book pair.
 fn split_fc1_src(gk2: u32, gbook: u32, uk2: u32, ubook: u32, ksplit: usize) -> &'static str {
-    static CACHE: std::sync::OnceLock<SplitCache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry((gk2, gbook, uk2, ubook, ksplit))
-        .or_insert_with(|| {
-            let text = format!(
-                "#define TRELLIS_FC1_SPLIT 1\n\
-                 #define TRELLIS_FC1_KSPLIT {ksplit}u\n\
-                 #define TRELLIS_GK2 {gk2}u\n\
-                 #define TRELLIS_GBOOK {gbook}u\n\
-                 #define TRELLIS_UK2 {uk2}u\n\
-                 #define TRELLIS_UBOOK {ubook}u\n\
-                 {MOE_SRC}"
-            );
-            Box::leak(text.into_boxed_str())
-        })
+    static CACHE: Leaked<(u32, u32, u32, u32, usize), str> = std::sync::OnceLock::new();
+    leak_cached(&CACHE, (gk2, gbook, uk2, ubook, ksplit), || {
+        format!(
+            "#define TRELLIS_FC1_SPLIT 1\n\
+             #define TRELLIS_FC1_KSPLIT {ksplit}u\n\
+             #define TRELLIS_GK2 {gk2}u\n\
+             #define TRELLIS_GBOOK {gbook}u\n\
+             #define TRELLIS_UK2 {uk2}u\n\
+             #define TRELLIS_UBOOK {ubook}u\n\
+             {MOE}"
+        )
+    })
 }
 
 /// Largest divisor of `n` at most `cap`, at least 1.
@@ -324,16 +313,6 @@ fn tile_shape(cols: usize, rows: usize) -> Shape {
     Shape::grid((cols / BLOCK, rows), THREADS)
 }
 
-fn needs_of(group_bytes: usize) -> Needs {
-    Needs {
-        group_bytes,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
 /// Fused or K-split gate/up projection for MoE decode.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -343,7 +322,7 @@ fn needs_of(group_bytes: usize) -> Needs {
     name = if self.ksplit > 1 { FC1_SPLIT_ENTRY } else { FC1_ENTRY },
     emits = tessera_device::f32_only,
     accepts = fc1_accepts,
-    needs = needs_of(if self.v2 { MOE_V2_SLM } else { 3 * BLOCK * 4 }),
+    needs = group_needs(if self.v2 { MOE_V2_SLM } else { 3 * BLOCK * 4 }, THREADS),
     order = Order::PerConfig,
     source = fc1_source(self),
     launches = fc1_launches,
@@ -373,15 +352,11 @@ struct DecFc1 {
 }
 
 fn fc1_source(k: &DecFc1) -> Source {
-    let (base, entry) = if k.ksplit > 1 {
-        (
-            split_fc1_src(k.gk2, k.gbook, k.uk2, k.ubook, k.ksplit),
-            FC1_SPLIT_ENTRY,
-        )
-    } else {
-        (fc1_meta(k.gk2, k.gbook, k.uk2, k.ubook), FC1_ENTRY)
+    let base = match k.ksplit > 1 {
+        true => split_fc1_src(k.gk2, k.gbook, k.uk2, k.ubook, k.ksplit),
+        false => fc1_meta(k.gk2, k.gbook, k.uk2, k.ubook),
     };
-    Source::only(Backend::Intel, moe_src(base, k.v2), entry)
+    Source::only(Backend::Intel, moe_src(base, k.v2), k.name())
 }
 
 fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
@@ -446,7 +421,6 @@ fn fc1_launches(k: &DecFc1, step: &Step) -> Vec<Launch> {
 fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     let rows = k.total_rows / k.repeat;
     let xe = if (k.flags & X_BF16) != 0 { 2 } else { 4 };
-    let slm = if k.v2 { MOE_V2_SLM } else { 3 * BLOCK * 4 };
     let out_mul = if k.ksplit > 1 { 8 * k.ksplit } else { 4 };
     Some(Load {
         threads: (k.ffn / BLOCK) * k.total_rows * k.ksplit * THREADS,
@@ -466,7 +440,6 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         ],
         written: (out_mul * k.total_rows * k.ffn) as f64,
         flight: 8.0,
-        group_bytes: slm as f64,
         ..Load::default()
     })
 }
@@ -479,10 +452,14 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     guess = 1.0e-13,
     name = FC1_RED_ENTRY,
     emits = tessera_device::f32_only,
-    accepts = fc1_red_accepts,
-    needs = needs_of(BLOCK * 4),
+    accepts = match input {
+        0 | 2 | 3 | 4 => form.name() == "f32",
+        1 => form.name() == "u32",
+        _ => false,
+    },
+    needs = group_needs(BLOCK * 4, THREADS),
     order = Order::PerConfig,
-    source = fc1_red_source(self),
+    source = Source::only(Backend::Intel, moe_src(split_fc1_src(self.gk2, self.gbook, self.gk2, self.gbook, self.ksplit), self.v2), FC1_RED_ENTRY),
     launches = fc1_red_launches,
     shape = tile_shape(self.ffn, self.total_rows),
     load = fc1_red_load,
@@ -503,19 +480,6 @@ struct DecFc1Red {
     up_cap: f32,
     gate_cap: f32,
     ksplit: usize,
-}
-
-fn fc1_red_source(k: &DecFc1Red) -> Source {
-    let base = split_fc1_src(k.gk2, k.gbook, k.gk2, k.gbook, k.ksplit);
-    Source::only(Backend::Intel, moe_src(base, k.v2), FC1_RED_ENTRY)
-}
-
-fn fc1_red_accepts(_: &DecFc1Red, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 | 2 | 3 | 4 => form.name() == "f32",
-        1 => form.name() == "u32",
-        _ => false,
-    }
 }
 
 fn fc1_red_launches(k: &DecFc1Red, step: &Step) -> Vec<Launch> {
@@ -567,11 +531,11 @@ fn fc1_red_load(k: &DecFc1Red, _: usize) -> Option<Load> {
     work = self.total_rows * self.out_dim * self.ffn,
     sizes = [if self.split { self.total_rows } else { self.rows }, self.out_dim, self.ffn],
     name = if self.split { DOWN_SPLIT_ENTRY } else { DOWN_ENTRY },
-    needs = needs_of(if self.v2 { MOE_V2_SLM } else { 2 * BLOCK * 4 }),
+    needs = group_needs(if self.v2 { MOE_V2_SLM } else { 2 * BLOCK * 4 }, THREADS),
     accepts = down_accepts,
-    emits = down_emits,
+    emits = x_accepts(!self.split && self.flags & OUT_BF16 != 0, form),
     order = Order::PerConfig,
-    source = down_source(self),
+    source = Source::only(Backend::Intel, moe_src(down_meta(self.dk2, self.dbook), self.v2), self.name()),
     launches = down_launches,
     shape = tile_shape(self.out_dim, if self.split { self.total_rows } else { self.rows }),
     load = down_load,
@@ -594,19 +558,6 @@ struct DecDown {
     form: &'static dyn Stored,
 }
 
-fn down_source(k: &DecDown) -> Source {
-    let entry = if k.split {
-        DOWN_SPLIT_ENTRY
-    } else {
-        DOWN_ENTRY
-    };
-    Source::only(
-        Backend::Intel,
-        moe_src(down_meta(k.dk2, k.dbook), k.v2),
-        entry,
-    )
-}
-
 fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 | 3 => form.name() == "f32",
@@ -615,15 +566,6 @@ fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
         4 => x_accepts((k.flags & WEIGHT_BF16) != 0, form),
         _ => false,
     }
-}
-
-fn down_emits(k: &DecDown, form: &dyn Stored) -> bool {
-    let want = if k.split || (k.flags & OUT_BF16) == 0 {
-        "f32"
-    } else {
-        "bf16"
-    };
-    form.name() == want
 }
 
 fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
@@ -648,7 +590,6 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
 }
 
 fn down_load(k: &DecDown, _: usize) -> Option<Load> {
-    let slm = if k.v2 { MOE_V2_SLM } else { 2 * BLOCK * 4 };
     let grid_y = if k.split { k.total_rows } else { k.rows };
     let written = if k.split {
         4 * k.total_rows * k.out_dim
@@ -667,7 +608,6 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         ],
         written: written as f64,
         flight: 8.0,
-        group_bytes: slm as f64,
         ..Load::default()
     })
 }
@@ -679,11 +619,15 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     work = self.rows * self.out_dim,
     sizes = [self.rows, self.out_dim],
     name = DOWN_RED_ENTRY,
-    needs = needs_of(0),
-    accepts = down_red_accepts,
-    emits = down_red_emits,
+    needs = group_needs(0, THREADS),
+    accepts = match input {
+        0 => form.name() == "f32",
+        1 => form.name() == "u32",
+        _ => false,
+    },
+    emits = x_accepts(self.flags & OUT_BF16 != 0, form),
     order = Order::PerConfig,
-    source = down_red_source(self),
+    source = Source::only(Backend::Intel, moe_src(down_meta(self.dk2, self.dbook), self.v2), DOWN_RED_ENTRY),
     launches = down_red_launches,
     shape = tile_shape(self.out_dim, self.rows),
     load = down_red_load,
@@ -699,31 +643,6 @@ struct DecDownRed {
     dbook: u32,
     flags: u32,
     v2: bool,
-}
-
-fn down_red_source(k: &DecDownRed) -> Source {
-    Source::only(
-        Backend::Intel,
-        moe_src(down_meta(k.dk2, k.dbook), k.v2),
-        DOWN_RED_ENTRY,
-    )
-}
-
-fn down_red_accepts(_: &DecDownRed, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == "f32",
-        1 => form.name() == "u32",
-        _ => false,
-    }
-}
-
-fn down_red_emits(k: &DecDownRed, form: &dyn Stored) -> bool {
-    form.name()
-        == if (k.flags & OUT_BF16) != 0 {
-            "bf16"
-        } else {
-            "f32"
-        }
 }
 
 fn down_red_launches(k: &DecDownRed, step: &Step) -> Vec<Launch> {

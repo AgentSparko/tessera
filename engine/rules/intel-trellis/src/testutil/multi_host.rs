@@ -3,11 +3,35 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const COMMON: &str = include_str!("../trellis.kernel");
-const DECODE: &str = include_str!("../decode.kernel");
-const DECODE_MULTI: &str = include_str!("../decode_multi.kernel");
+use crate::{COMMON, DECODE, DECODE_MULTI};
 
-const HOST_SHIM: &str = r#"
+/// The dense trellis form of a half-width and book.
+pub fn dense_form(k2: u32, book: u32) -> String {
+    let kname = match k2 {
+        4 => "2",
+        6 => "3",
+        8 => "4",
+        _ => panic!("k2={k2}"),
+    };
+    let book_name = match book {
+        0 => "",
+        1 => "_mul1",
+        2 => "_pmcgx",
+        _ => panic!("book={book}"),
+    };
+    format!("trellis_k{kname}{book_name}")
+}
+
+/// Stripe count of a dense entry name.
+pub fn stripes_in(entry: &str) -> usize {
+    let Some(rest) = entry.split("_s").nth(1) else {
+        return 1;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().expect("stripe digits")
+}
+
+const HOST_HEAD: &str = r#"
 #define _XOPEN_SOURCE 700
 #include <math.h>
 #include <setjmp.h>
@@ -21,71 +45,15 @@ typedef unsigned uint; typedef unsigned long ulong; typedef unsigned short ushor
 // Fiber-based single-threaded OpenCL C walk.
 #define MAX_WG_N 128
 #define FIBER_STACK (64 * 1024)
-enum { F_RUN = 0, F_WG_BAR = 1, F_SG_BAR = 2, F_DONE = 3 }; static ucontext_t g_ctx[MAX_WG_N]; static unsigned char g_stack[MAX_WG_N][FIBER_STACK]; static int g_state[MAX_WG_N], g_fresh[MAX_WG_N], g_made[MAX_WG_N]; static jmp_buf g_sched_jb, g_jb[MAX_WG_N]; static uint g_cur_tid, g_gid0, g_gid1, g_ng0 = 1u, g_ng1 = 1u; static uint g_sg_u32[8][4][16], g_exch[MAX_WG_N]; static float g_sg_f32[8][4][16]; static void (*g_cur_fn)(void); static void fiber_trampoline(void) {
-    g_cur_fn(); g_state[g_cur_tid] = F_DONE; _longjmp(g_sched_jb, 1);
-}
-static void fiber_enter(uint i) {
-    g_cur_tid = i; if (_setjmp(g_sched_jb)) return; if (g_fresh[i]) { g_fresh[i] = 0; setcontext(&g_ctx[i]); }
-    _longjmp(g_jb[i], 1);
-}
-static void fiber_yield(void) {
-    if (!_setjmp(g_jb[g_cur_tid])) _longjmp(g_sched_jb, 1);
-}
-static void run_wg(void (*fn)(void), uint gx, uint gy) {
-    g_cur_fn = fn; g_gid0 = gx; g_gid1 = gy; for (uint i = 0u; i < 128u; i++) {
-        g_state[i] = F_RUN; g_exch[i] = 0u; if (!g_made[i]) {
-            getcontext(&g_ctx[i]); g_ctx[i].uc_stack.ss_sp = g_stack[i]; g_ctx[i].uc_stack.ss_size = FIBER_STACK; g_ctx[i].uc_link = NULL; g_ctx[i].uc_stack.ss_flags = 0; makecontext(&g_ctx[i], fiber_trampoline, 0); g_made[i] = 1;
-        }
-        g_fresh[i] = 1;
-    }
-    uint epoch = 0u; for (;;) {
-        int any_run = 0; uint done_cnt = 0u; for (uint k = 0u; k < 8u; k++) {
-            uint sg = (epoch & 1u) ? (7u - k) : k; int sg_prog; do {
-                sg_prog = 0; for (uint l = 0u; l < 16u; l++) {
-                    uint i = sg * 16u + l; if (g_state[i] == F_RUN) {
-                        any_run = 1; sg_prog = 1; fiber_enter(i);
-                    }
-                }
-            } while (sg_prog);
-        }
-        epoch++; for (uint i = 0u; i < 128u; i++) if (g_state[i] == F_DONE) done_cnt++; if (done_cnt == 128u) break; if (!any_run) {
-            fprintf(stderr, "barrier deadlock at wg=(%u,%u) done=%u\n", gx, gy, done_cnt); exit(4);
-        }
-    }
-}
-static inline void barrier(int flags) {
-    (void)flags; g_state[g_cur_tid] = F_WG_BAR; int all = 1; for (uint i = 0u; i < 128u; i++) if (g_state[i] != F_WG_BAR) { all = 0; break; }
-    if (all) for (uint i = 0u; i < 128u; i++) g_state[i] = F_RUN; fiber_yield();
-}
-static inline uint get_local_id(uint d) { return d == 0u ? g_cur_tid : 0u; }
-static inline uint get_group_id(uint d) {
-    return d == 0u ? g_gid0 : (d == 1u ? g_gid1 : 0u);
-}
+"#;
+
+/// Host entry points, after the fiber walk.
+const HOST_SHIM: &str = r#"
+static uint g_ng0 = 1u, g_ng1 = 1u;
+#define run_wg(FN, GX, GY) run_wg_ex((FN), 128u, 16u, (GX), (GY))
 static inline uint get_num_groups(uint d) {
     return d == 0u ? g_ng0 : (d == 1u ? g_ng1 : 1u);
 }
-static inline uint get_sub_group_id(void) { return g_cur_tid / 16u; }
-static inline uint get_sub_group_local_id(void) { return g_cur_tid % 16u; }
-static inline void sg_sync(void) {
-    uint base = get_sub_group_id() * 16u; g_state[g_cur_tid] = F_SG_BAR; int all = 1; for (uint i = 0u; i < 16u; i++) if (g_state[base + i] != F_SG_BAR) { all = 0; break; }
-    if (all) for (uint i = 0u; i < 16u; i++) g_state[base + i] = F_RUN; fiber_yield();
-}
-static inline uint intel_sub_group_block_read(const uint *p) {
-    return p[get_sub_group_local_id()];
-}
-static inline uint sg_shfl_u32(uint v, uint src) {
-    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(); uint sl = g_exch[g_cur_tid]++ % 4u; g_sg_u32[sg][sl][lane] = v; sg_sync(); return g_sg_u32[sg][sl][src & 15u];
-}
-static inline float sg_shfl_f32(float v, uint src) {
-    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(); uint sl = g_exch[g_cur_tid]++ % 4u; g_sg_f32[sg][sl][lane] = v; sg_sync(); return g_sg_f32[sg][sl][src & 15u];
-}
-static inline float intel_sub_group_shuffle_xor(float v, uint mask) {
-    uint sg = get_sub_group_id(), lane = get_sub_group_local_id(); uint sl = g_exch[g_cur_tid]++ % 4u; g_sg_f32[sg][sl][lane] = v; sg_sync(); return g_sg_f32[sg][sl][lane ^ mask];
-}
-static inline float sub_group_broadcast(float v, uint src) { return sg_shfl_f32(v, src); }
-#define sub_group_shuffle(V, SRC) _Generic((V), float: sg_shfl_f32, default: sg_shfl_u32)((V), (SRC))
-#define intel_sub_group_shuffle(V, SRC) sub_group_shuffle((V), (SRC))
-#define sub_group_shuffle_xor intel_sub_group_shuffle_xor
 static inline uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }
 static inline float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }
 static inline half as_half(ushort u) { half h; memcpy(&h, &u, 2); return h; }
@@ -345,7 +313,9 @@ int main(void) {
 
 /// Source for one host-parity binary: all three served shapes.
 fn build_source(k2: u32, book: u32, flag: u32, stripes: [usize; 3]) -> String {
-    let mut s = String::from(HOST_SHIM);
+    let mut s = String::from(HOST_HEAD);
+    s.push_str(super::FIBER_WALK);
+    s.push_str(HOST_SHIM);
     s.push_str(&host_c(COMMON));
     let mut uniq = Vec::new();
     for &n in &stripes {
@@ -505,7 +475,7 @@ fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
     out.push('\n');
     let mut names = Vec::new();
     for (rows, stripes, split) in GATE_CASES {
-        let (_, entry) = crate::dense_meta_multi(k2, 2, rows, stripes, 0);
+        let (_, entry) = crate::dense_meta(k2, 2, rows, stripes, 0, true);
         let tag = format!("r{rows}_s{stripes}");
         out.push_str(&format!(
             "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK 2u\n\
@@ -520,7 +490,7 @@ fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
         for name in ["mword", "mstage_pull", "mstage_push"] {
             out.push_str(&format!("#define {name} {name}_{tag}\n"));
         }
-        out.push_str(crate::DECODE_MULTI);
+        out.push_str(DECODE_MULTI);
         out.push('\n');
         for name in ["mword", "mstage_pull", "mstage_push"] {
             out.push_str(&format!("#undef {name}\n"));

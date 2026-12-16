@@ -5,15 +5,14 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
-    load_key,
+    Arg, Backend, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
 };
 
 use crate::decode::{dense_flags, red_cost};
 use crate::standalone::standalone_pre_eligible;
 use crate::{
-    BLOCK, INTEL_LACKS, PICKED_ENTRY, PICKED_SLM, PICKED_SPLIT_SLM, THREADS, parse_book,
-    picked_fold_meta, picked_meta, prefill_half_ok,
+    BLOCK, INTEL_LACKS, PICKED_ENTRY, PICKED_SLM, PICKED_SPLIT_SLM, THREADS, group_needs, intel,
+    parse_book, picked_fold_meta, picked_meta, prefill_half_ok,
 };
 
 tessera_lower::knob_table! {
@@ -172,17 +171,6 @@ pub(crate) fn picked_stripe_cap(picks: usize) -> usize {
     (65535 / picks.max(1)).max(1)
 }
 
-/// Group needs shared by the three picked entries.
-fn picked_wants(group_bytes: usize) -> Needs {
-    Needs {
-        group_bytes,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
 /// One picked decode site and its reads.
 struct Site {
     x: T,
@@ -273,10 +261,10 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
     guess = 1.0e-12,
     name = PICKED_ENTRY,
     accepts = picked_accepts,
-    emits = picked_emits,
-    needs = picked_needs(self),
+    emits = x_accepts(self.y_bf16, form),
+    needs = group_needs(PICKED_SLM, THREADS),
     order = Order::PerConfig,
-    source = picked_source(self),
+    source = Source::only(Backend::Intel, picked_meta(self.k2, self.book, 1, self.tile_read, self.narrow).text, PICKED_ENTRY),
     launches = picked_launches,
     shape = picked_shape(self),
     load = picked_load,
@@ -301,18 +289,6 @@ struct IntelPicked {
     form: &'static dyn Stored,
 }
 
-fn picked_source(k: &IntelPicked) -> Source {
-    Source::only(
-        Backend::Intel,
-        picked_meta(k.k2, k.book, 1, k.tile_read, k.narrow).text,
-        PICKED_ENTRY,
-    )
-}
-
-fn picked_needs(_: &IntelPicked) -> Needs {
-    picked_wants(PICKED_SLM)
-}
-
 fn picked_shape(k: &IntelPicked) -> Shape {
     Shape::grid((k.n / BLOCK, k.picks), THREADS)
 }
@@ -325,10 +301,6 @@ fn picked_accepts(k: &IntelPicked, input: usize, form: &dyn Stored) -> bool {
         3 | 4 => form.name() == "f32",
         _ => false,
     }
-}
-
-fn picked_emits(k: &IntelPicked, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
 }
 
 fn picked_launches(k: &IntelPicked, step: &Step) -> Vec<Launch> {
@@ -371,7 +343,6 @@ fn picked_load(k: &IntelPicked, _: usize) -> Option<Load> {
     let sizes = [k.picks, k.n, k.k, k.repeat, 1];
     Some(Load {
         written: ye * k.picks as f64 * k.n as f64,
-        group_bytes: PICKED_SLM as f64,
         ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
     })
 }
@@ -424,12 +395,12 @@ fn picked_trip() -> Ops {
     sizes = [self.picks, self.n, self.k],
     work = self.picks * self.n * self.k,
     guess = 1.0e-12,
-    name = split_entry(self),
+    name = split_meta(self).1,
     accepts = split_accepts,
-    emits = split_emits,
-    needs = split_needs(self),
+    emits = tessera_device::f32_only,
+    needs = group_needs(if self.fold3 == 0 { PICKED_SPLIT_SLM } else { picked_fold_slm(self.fold3) }, THREADS),
     order = Order::PerConfig,
-    source = split_source(self),
+    source = intel(split_meta(self)),
     launches = split_launches,
     shape = split_shape(self),
     load = split_load,
@@ -455,33 +426,14 @@ struct IntelPickedSplit {
     form: &'static dyn Stored,
 }
 
-fn split_entry(k: &IntelPickedSplit) -> &'static str {
-    if k.fold3 != 0 {
-        return picked_fold_meta(k.k2, k.book, k.stripes, k.tile_read, k.fold3, k.narrow).entry;
-    }
-    picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow).split
-}
-
-fn split_source(k: &IntelPickedSplit) -> Source {
+/// Source and entry of the split walk or its fold.
+fn split_meta(k: &IntelPickedSplit) -> (&'static str, &'static str) {
     if k.fold3 != 0 {
         let fold = picked_fold_meta(k.k2, k.book, k.stripes, k.tile_read, k.fold3, k.narrow);
-        return Source::only(Backend::Intel, fold.text, fold.entry);
+        return (fold.text, fold.entry);
     }
     let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow);
-    Source::only(Backend::Intel, spec.text, spec.split)
-}
-
-fn split_needs(k: &IntelPickedSplit) -> Needs {
-    picked_wants(split_slm(k))
-}
-
-/// Group memory one split group stages, if folded.
-fn split_slm(k: &IntelPickedSplit) -> usize {
-    if k.fold3 == 0 {
-        PICKED_SPLIT_SLM
-    } else {
-        picked_fold_slm(k.fold3)
-    }
+    (spec.text, spec.split)
 }
 
 fn split_shape(k: &IntelPickedSplit) -> Shape {
@@ -496,10 +448,6 @@ fn split_accepts(k: &IntelPickedSplit, input: usize, form: &dyn Stored) -> bool 
         3 => form.name() == "f32",
         _ => false,
     }
-}
-
-fn split_emits(_: &IntelPickedSplit, form: &dyn Stored) -> bool {
-    form.name() == "f32"
 }
 
 fn split_launches(k: &IntelPickedSplit, step: &Step) -> Vec<Launch> {
@@ -525,7 +473,6 @@ fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
     let sizes = [k.picks, k.n, k.k, k.repeat, k.stripes];
     Some(Load {
         written: (4 * k.stripes * k.picks * k.n) as f64,
-        group_bytes: split_slm(k) as f64,
         ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
     })
 }
@@ -536,12 +483,16 @@ fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
     sizes = [self.picks, self.n],
     work = self.picks * self.n,
     guess = 1.0e-13,
-    name = red_entry(self),
-    accepts = red_accepts,
-    emits = red_emits,
-    needs = red_needs(self),
+    name = picked_meta(self.k2, self.book, self.stripes, self.tile_read, self.narrow).red,
+    accepts = match input {
+        0 | 1 => form.name() == "f32",
+        2 => form.name() == "u32",
+        _ => false,
+    },
+    emits = x_accepts(self.y_bf16, form),
+    needs = group_needs(PICKED_SLM, THREADS),
     order = Order::PerConfig,
-    source = red_source(self),
+    source = Source::only(Backend::Intel, picked_meta(self.k2, self.book, self.stripes, self.tile_read, self.narrow).text, self.name()),
     launches = red_launches,
     shape = red_shape(self),
     load = red_load,
@@ -562,33 +513,8 @@ struct IntelPickedRed {
     y_bf16: bool,
 }
 
-fn red_entry(k: &IntelPickedRed) -> &'static str {
-    picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow).red
-}
-
-fn red_source(k: &IntelPickedRed) -> Source {
-    let spec = picked_meta(k.k2, k.book, k.stripes, k.tile_read, k.narrow);
-    Source::only(Backend::Intel, spec.text, spec.red)
-}
-
-fn red_needs(_: &IntelPickedRed) -> Needs {
-    picked_wants(PICKED_SLM)
-}
-
 fn red_shape(k: &IntelPickedRed) -> Shape {
     Shape::grid((k.n / BLOCK, k.picks), THREADS)
-}
-
-fn red_accepts(_: &IntelPickedRed, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 | 1 => form.name() == "f32",
-        2 => form.name() == "u32",
-        _ => false,
-    }
-}
-
-fn red_emits(k: &IntelPickedRed, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
 }
 
 fn red_launches(k: &IntelPickedRed, step: &Step) -> Vec<Launch> {
@@ -616,7 +542,6 @@ fn red_load(k: &IntelPickedRed, _: usize) -> Option<Load> {
     Some(Load {
         threads: (k.n / BLOCK) * k.picks * THREADS,
         flight: 64.0,
-        group_bytes: PICKED_SLM as f64,
         ..red_cost(k.stripes, k.picks * k.n, k.turn.is_some(), k.y_bf16)
     })
 }

@@ -262,19 +262,6 @@ fn wht_matrix(v: &[[f64; 8]; 16]) -> Vec<f64> {
     out
 }
 
-// Split and red source built for 8 stripes.
-fn gate_source() -> String {
-    format!(
-        "#define TRELLIS_K2 8u\n#define TRELLIS_BOOK 0u\n#define TRELLIS_ROWS 1u\n\
-         #define TRELLIS_KSTRIPES 8u\n#define TRELLIS_TILE_READ 0u\n\
-         #define TRELLIS_SPLIT 1u\n\
-         #define INTEL_TRELLIS_ENTRY intel_trellis_k8_b0_r1_s8\n\
-         #define INTEL_TRELLIS_ENTRY_RED intel_trellis_k8_b0_r1_s8_red\n{}{}",
-        include_str!("../trellis.kernel"),
-        include_str!("../decode.kernel")
-    )
-}
-
 // Kernel name to its `.ze_info` counters.
 fn parse_ze_info(text: &str) -> BTreeMap<String, BTreeMap<String, u64>> {
     let mut out: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
@@ -374,7 +361,7 @@ pub fn ocloc_ze_info_gates() {
     let src = Path::new("/tmp").join(format!("decode_r1_gate_{tag}.cl"));
     let out = Path::new("/tmp").join(format!("decode_r1_gate_{tag}"));
     let bin = Path::new("/tmp").join(format!("decode_r1_gate_{tag}_bmg.bin"));
-    std::fs::write(&src, gate_source()).expect("write source");
+    std::fs::write(&src, crate::dense_meta(8, 0, 1, 8, 0, false).0).expect("write source");
     let args = [
         "compile",
         "-file",

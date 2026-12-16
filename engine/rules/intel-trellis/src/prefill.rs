@@ -6,11 +6,14 @@ use tessera_linear::Dense;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+    Arg, Backend, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, load_key,
 };
 
 use crate::tune::PrefillTune;
-use crate::{BLOCK, COMMON, INTEL_LACKS, MAX_ROWS, PREFILL, ROUTE, parse_book, prefill_half_ok};
+use crate::{
+    BLOCK, COMMON, INTEL_LACKS, Leaked, MAX_ROWS, PREFILL, ROUTE, group_needs, leak_cached,
+    parse_book, prefill_half_ok,
+};
 
 /// Rows one prefill tile covers.
 pub(crate) const PRE_BM: usize = 64;
@@ -73,26 +76,20 @@ pub(crate) fn pre_source_pair(
     plain: bool,
     entry: &'static str,
 ) -> Source {
-    type Key = (u32, u32, bool, bool, bool);
-    type Cache = std::sync::Mutex<std::collections::HashMap<Key, &'static str>>;
-    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    let text = *guard
-        .entry((k2, book, dense, pair, plain))
-        .or_insert_with(|| {
-            let mut prefix = format!("#define TRELLIS_K2 {k2}\n#define TRELLIS_BOOK {book}\n");
-            if dense {
-                prefix.push_str("#define INTEL_TRELLIS_DENSE 1\n");
-            }
-            if pair {
-                prefix.push_str("#define PRE_PAIR 1\n");
-            }
-            if plain {
-                prefix.push_str("#define PRE_PLAIN 1\n");
-            }
-            Box::leak(format!("{prefix}{COMMON}{PREFILL}").into_boxed_str())
-        });
+    static CACHE: Leaked<(u32, u32, bool, bool, bool), str> = std::sync::OnceLock::new();
+    let text = leak_cached(&CACHE, (k2, book, dense, pair, plain), || {
+        let mut prefix = format!("#define TRELLIS_K2 {k2}\n#define TRELLIS_BOOK {book}\n");
+        if dense {
+            prefix.push_str("#define INTEL_TRELLIS_DENSE 1\n");
+        }
+        if pair {
+            prefix.push_str("#define PRE_PAIR 1\n");
+        }
+        if plain {
+            prefix.push_str("#define PRE_PLAIN 1\n");
+        }
+        format!("{prefix}{COMMON}{PREFILL}")
+    });
     Source::only(Backend::Intel, text, entry)
 }
 
@@ -114,16 +111,6 @@ pub(crate) fn pre_bytes(k2: u32, pair: bool) -> usize {
     let xrot = half * PRE_BN / 2;
     let ids = 2 * PRE_BM * if pair { 2 } else { 1 };
     (SA_WORDS + SB_WORDS + wt).max(out + xrot + ids) * 4
-}
-
-pub(crate) fn pre_needs(bytes: usize) -> Needs {
-    Needs {
-        group_bytes: bytes,
-        group_threads: PRE_THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
 }
 
 pub(crate) fn prep_bytes() -> usize {
@@ -178,8 +165,8 @@ pub(crate) fn group_source_pair(pair: bool) -> Source {
     work = self.total_rows + self.count,
     guess = 1.0e-12,
     emits = f32_only,
-    accepts = group_accepts,
-    needs = pre_needs(GROUP_SLM),
+    accepts = input == 0 && form.name() == "u32",
+    needs = group_needs(GROUP_SLM, PRE_THREADS),
     order = Order::Any,
     source = group_source_pair(self.pair),
     launches = group_launches,
@@ -207,10 +194,6 @@ fn group_shape(_: &PreGroup) -> Shape {
     Shape::grid((1, 1), GROUP_THREADS)
 }
 
-fn group_accepts(_: &PreGroup, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && form.name() == "u32"
-}
-
 fn group_launches(k: &PreGroup, step: &Step) -> Vec<Launch> {
     let tail = vec![
         step.out(),
@@ -235,7 +218,6 @@ fn group_load(k: &PreGroup, _: usize) -> Option<Load> {
         reads: vec![(4 * k.total_rows) as f64],
         written: (4 * (1 + stride * group_entries(k) + k.total_rows)) as f64,
         flight: 64.0,
-        group_bytes: GROUP_SLM as f64,
         ..Load::default()
     })
 }
@@ -249,7 +231,7 @@ fn group_load(k: &PreGroup, _: usize) -> Option<Load> {
     guess = 1.0e-12,
     emits = f32_only,
     accepts = dtr_accepts,
-    needs = pre_needs(prep_bytes()),
+    needs = group_needs(prep_bytes(), PRE_THREADS),
     order = Order::PerConfig,
     source = pre_source(self.k2, self.book, false, DTR_PREP),
     launches = dtr_launches,
@@ -307,7 +289,6 @@ fn dtr_load(k: &DensePrep, _: usize) -> Option<Load> {
         ],
         written: (4 * frag_len(tiles, k.hidden / BLOCK, 1)) as f64,
         flight: 1024.0,
-        group_bytes: prep_bytes() as f64,
         ..Load::default()
     })
 }
@@ -321,11 +302,11 @@ fn dtr_load(k: &DensePrep, _: usize) -> Option<Load> {
     guess = 1.0e-12,
     emits = f32_only,
     accepts = ptr_prep_accepts,
-    needs = pre_needs(prep_bytes_pair(self.pair)),
+    needs = group_needs(prep_bytes_pair(self.pair), PRE_THREADS),
     order = Order::PerConfig,
     source = pre_source_pair(self.k2, self.book, false, self.pair, false, PTR_PREP),
     launches = ptr_prep_launches,
-    shape = ptr_prep_shape(self),
+    shape = prep_shape(self.hidden, self.total_rows, self.count, self.pair),
     load = ptr_prep_load,
     load_key = load_key((self.total_rows, self.hidden, self.count, self.first, self.repeat, self.x_bf16, self.pair)),
 )]
@@ -353,10 +334,6 @@ pub(crate) fn prep_shape(hidden: usize, total_rows: usize, count: usize, pair: b
         max_tiles(total_rows, count)
     };
     Shape::grid((hidden / BLOCK, entries), PRE_THREADS)
-}
-
-fn ptr_prep_shape(k: &PickedPrep) -> Shape {
-    prep_shape(k.hidden, k.total_rows, k.count, k.pair)
 }
 
 fn ptr_prep_accepts(k: &PickedPrep, input: usize, form: &dyn Stored) -> bool {
@@ -389,7 +366,7 @@ fn ptr_prep_launches(k: &PickedPrep, step: &Step) -> Vec<Launch> {
     args.extend(tail);
     vec![Launch {
         args,
-        shape: ptr_prep_shape(k),
+        shape: prep_shape(k.hidden, k.total_rows, k.count, k.pair),
     }]
 }
 
@@ -428,7 +405,6 @@ pub(crate) fn prep_cost(
         ],
         written: (4 * frag_len(slots, hidden / BLOCK, per_slot)) as f64,
         flight: 1024.0,
-        group_bytes: prep_bytes_pair(pair) as f64,
         ..Load::default()
     }
 }
@@ -440,9 +416,9 @@ pub(crate) fn prep_cost(
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k,
     guess = 1.0e-12,
-    emits = pre_emits,
+    emits = x_accepts(self.out_bf16, form),
     accepts = pre_accepts,
-    needs = pre_needs(pre_bytes(self.k2, self.pair)),
+    needs = group_needs(pre_bytes(self.k2, self.pair), PRE_THREADS),
     order = Order::PerConfig,
     source = pre_source_pair(self.k2, self.book, self.dense, self.pair, self.turned == 0, PTR_PRE),
     launches = pre_launches,
@@ -492,10 +468,6 @@ fn pre_tiles(k: &PreMma) -> usize {
 
 fn pre_shape(k: &PreMma) -> Shape {
     Shape::grid((k.n / PRE_BN, pre_tiles(k)), PRE_THREADS)
-}
-
-fn pre_emits(k: &PreMma, form: &dyn Stored) -> bool {
-    form.name() == if k.out_bf16 { "bf16" } else { "f32" }
 }
 
 pub(crate) fn pre_accepts(k: &PreMma, input: usize, form: &dyn Stored) -> bool {
@@ -586,7 +558,6 @@ fn pre_load(k: &PreMma, _: usize) -> Option<Load> {
         reads,
         written: ((if k.out_bf16 { 2 } else { 4 }) * k.rows * k.n) as f64,
         flight: 1024.0,
-        group_bytes: pre_bytes(k.k2, k.pair) as f64,
         ..Load::default()
     })
 }
@@ -598,9 +569,13 @@ fn pre_load(k: &PreMma, _: usize) -> Option<Load> {
     sizes = [self.rows, self.out_dim, self.k_top],
     work = self.rows * self.out_dim * self.k_top,
     guess = 1.0e-12,
-    emits = mix_emits,
-    accepts = mix_accepts,
-    needs = pre_needs(128 * 4),
+    emits = form.name() == self.y_form.name(),
+    accepts = match input {
+        0 => form.name() == "f32",
+        1 => form.name() == self.w_form.name(),
+        _ => false,
+    },
+    needs = group_needs(128 * 4, PRE_THREADS),
     order = Order::Any,
     source = pre_source(self.k2, self.book, false, PTR_MIX),
     launches = mix_launches,
@@ -622,18 +597,6 @@ pub(crate) struct PreMix {
 
 fn mix_shape(k: &PreMix) -> Shape {
     Shape::grid((k.out_dim / PRE_BN, k.rows), 128)
-}
-
-fn mix_emits(k: &PreMix, form: &dyn Stored) -> bool {
-    form.name() == k.y_form.name()
-}
-
-fn mix_accepts(k: &PreMix, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == "f32",
-        1 => form.name() == k.w_form.name(),
-        _ => false,
-    }
 }
 
 fn mix_launches(k: &PreMix, step: &Step) -> Vec<Launch> {
@@ -662,7 +625,6 @@ fn mix_load(k: &PreMix, _: usize) -> Option<Load> {
         ],
         written: ((if k.flags & PRE_YBF16 != 0 { 2 } else { 4 }) * k.rows * k.out_dim) as f64,
         flight: 8.0,
-        group_bytes: (128 * 4) as f64,
         ..Load::default()
     })
 }
@@ -889,44 +851,28 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
     };
     let gate_post = PTR_ROT_OUT | PTR_TILE_EXTRA | (plan.gate_post & PTR_OP_MASK) | PTR_XSLOT1;
     let gate = PreMma {
-        rows: plan.total_rows,
-        n: plan.ffn,
-        k: plan.hidden,
-        count: plan.count,
-        first: plan.first,
         sv_first: plan.sv_firsts[1],
         aux_first: plan.su_firsts[2],
         bits: plan.gbits,
-        turned: 1,
         post: gate_post,
         cap: plan.gate_cap,
-        k_top: 0,
         k2: plan.gk2,
         book: plan.gbook,
-        dense: false,
-        pair,
-        out_bf16: false,
         form: plan.gate_form,
+        ..up
     };
     let down = PreMma {
-        rows: plan.total_rows,
         n: plan.out_dim,
         k: plan.ffn,
-        count: plan.count,
-        first: plan.first,
         sv_first: plan.sv_firsts[2],
-        aux_first: 0,
         bits: plan.dbits,
-        turned: 1,
         post: 0,
         cap: 0.0,
         k_top: plan.k_top,
         k2: plan.dk2,
         book: plan.dbook,
-        dense: false,
-        pair,
-        out_bf16: false,
         form: plan.down_form,
+        ..up
     };
     let flags = (u32::from(plan.out_bf16) * PRE_YBF16) | (u32::from(plan.w_bf16) * PRE_WBF16);
     let mix = PreMix {

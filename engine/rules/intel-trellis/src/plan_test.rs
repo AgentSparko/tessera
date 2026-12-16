@@ -4,7 +4,7 @@ use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{
-    Backend, Compute, Device, Kernel, Knobs, Limits, Pins, Platform, Shape, Source, Step, T, lower,
+    Backend, Compute, Device, Kernel, Knobs, Limits, Pins, Platform, Source, Step, T, lower,
 };
 use tessera_testkit::graphs::{linear, turned};
 
@@ -18,15 +18,13 @@ use crate::prefill::{
     pre_bytes, pre_source,
 };
 use crate::standalone::{SinglePrep, single_prep_accepts};
+use crate::testutil::multi_host::{dense_form, stripes_in};
 use crate::tune::{MixTune, PickedPrefillTune, PrefillTune};
 use crate::{
-    BLOCK, MAX_ROWS, PREFILL, THREADS, dense_meta_red, dense_meta_stripes, down_meta, fc1_meta,
-    parse_book, prefill_half_ok, rows_for,
+    MAX_ROWS, PREFILL, dense_meta, dense_meta_red, down_meta, fc1_meta, parse_book,
+    prefill_half_ok, rows_for,
 };
 
-fn dense_meta(k2: u32, book: u32, rows: usize) -> (&'static str, &'static str) {
-    dense_meta_stripes(k2, book, rows, 1, 0)
-}
 fn mma(out_bf16: bool, post: u32, dense: bool) -> PreMma {
     let (rows, n, k, count, first, bits, turned) = (64, 128, 512, 1, 0, 8, 1);
     let (k_top, k2, book, form) = (0, 8, 1, F32_FORM);
@@ -138,13 +136,13 @@ fn rows_round_up() {
 
 #[test]
 fn dense_sources_specialize() {
-    let (text, entry) = dense_meta(8, 1, 4);
+    let (text, entry) = dense_meta(8, 1, 4, 1, 0, false);
     assert_eq!(entry, "intel_trellis_k8_b1_r4");
     assert!(text.contains("#define TRELLIS_K2 8u") && text.contains("#define TRELLIS_BOOK 1u"));
     assert!(text.contains("#define TRELLIS_ROWS 4u") && text.contains(entry));
     assert!(text.contains("kernel void INTEL_TRELLIS_ENTRY("));
-    assert_eq!(dense_meta(8, 1, 4).1, entry);
-    assert_ne!(dense_meta(8, 1, 8).1, entry);
+    assert_eq!(dense_meta(8, 1, 4, 1, 0, false).1, entry);
+    assert_ne!(dense_meta(8, 1, 8, 1, 0, false).1, entry);
 }
 
 #[test]
@@ -153,12 +151,6 @@ fn flags_pack_bits() {
     assert_eq!(dense_flags(true, false, false), 1);
     assert_eq!(dense_flags(false, true, false), 2);
     assert_eq!(dense_flags(true, true, true), 7);
-}
-
-#[test]
-fn shapes_tile_blocks() {
-    let k = |n: usize| Shape::grid((n / BLOCK, 1), THREADS);
-    assert_eq!(k(256), Shape::grid((2, 1), THREADS));
 }
 
 #[test]
@@ -201,7 +193,11 @@ fn moe_sources_specialize() {
 
 #[test]
 fn kernels_stay_portable() {
-    for text in [fc1_meta(4, 0, 4, 0), down_meta(4, 0), dense_meta(4, 0, 1).0] {
+    for text in [
+        fc1_meta(4, 0, 4, 0),
+        down_meta(4, 0),
+        dense_meta(4, 0, 1, 1, 0, false).0,
+    ] {
         assert!(!text.contains("__global__") && !text.contains("hip") && !text.contains("__shfl"));
         assert!(text.contains("intel_reqd_sub_group_size(16)"));
     }
@@ -397,7 +393,7 @@ fn dense_cap_reaches_sixteen() {
     let mut k = Knobs::default();
     assert_eq!((DenseTune::of(&k).max_rows(), MAX_ROWS), (16, 16));
     assert_eq!((rows_for(9), rows_for(16)), (16, 16));
-    let (t, e) = dense_meta(8, 1, 16);
+    let (t, e) = dense_meta(8, 1, 16, 1, 0, false);
     assert!(e == "intel_trellis_k8_b1_r16" && t.contains("#define TRELLIS_ROWS 16u"));
     k.set("intel_trellis_mma:max_rows", 12).unwrap();
     assert_eq!(DenseTune::of(&k).max_rows(), 12);
@@ -422,25 +418,22 @@ fn dense_stripes_clamp() {
         ),
         (8, 4)
     );
-    let (txt, entry) = dense_meta_stripes(8, 0, 1, 4, 0);
+    let (txt, entry) = dense_meta(8, 0, 1, 4, 0, false);
     assert_eq!(entry, "intel_trellis_k8_b0_r1_s4");
     assert!(txt.contains("#define TRELLIS_KSTRIPES 4u"));
     assert!(txt.contains("#define TRELLIS_SPLIT 1u"));
     assert!(txt.contains("#define INTEL_TRELLIS_ENTRY_RED intel_trellis_k8_b0_r1_s4_red"));
     assert!(
-        !dense_meta_stripes(8, 0, 1, 1, 0)
+        !dense_meta(8, 0, 1, 1, 0, false)
             .0
             .contains("TRELLIS_SPLIT 1u")
     );
     assert_eq!(
-        dense_meta_red(8, 0, 1, 4, 0).1,
+        dense_meta_red(8, 0, 1, 4, 0, false).1,
         "intel_trellis_k8_b0_r1_s4_red"
     );
-    assert_eq!(
-        dense_meta_stripes(8, 0, 1, 1, 0).1,
-        "intel_trellis_k8_b0_r1"
-    );
-    let (dt, de) = dense_meta_stripes(8, 0, 1, 4, 1);
+    assert_eq!(dense_meta(8, 0, 1, 1, 0, false).1, "intel_trellis_k8_b0_r1");
+    let (dt, de) = dense_meta(8, 0, 1, 4, 1, false);
     assert!(de == "intel_trellis_k8_b0_r1_s4_d2" && dt.contains("#define TRELLIS_TILE_READ 1u"));
 }
 
@@ -475,7 +468,7 @@ fn dense_tile_read_gates() {
 
 #[test]
 fn dense_split_keeps_registers() {
-    let (text, entry) = dense_meta_stripes(8, 0, 1, 8, 1);
+    let (text, entry) = dense_meta(8, 0, 1, 8, 1, false);
     assert_eq!(entry, "intel_trellis_k8_b0_r1_s8_d2");
     assert!(text.contains("mix_wht128_reg("));
     assert!(text.contains("local float red[8][128];"));
@@ -575,22 +568,6 @@ fn prep_scale_forms() {
     assert!(!single_prep_accepts(&single, 2, BF16_FORM));
 }
 
-fn dense_form(k2: u32, book: u32) -> String {
-    let kname = match k2 {
-        4 => "2",
-        6 => "3",
-        8 => "4",
-        _ => panic!("k2={k2}"),
-    };
-    let book_name = match book {
-        0 => "",
-        1 => "_mul1",
-        2 => "_pmcgx",
-        _ => panic!("book={book}"),
-    };
-    format!("trellis_k{kname}{book_name}")
-}
-
 fn dense_plan_fav(
     m: usize,
     k: u64,
@@ -626,14 +603,6 @@ fn dense_plan_form(
 
 fn dense_plan(m: usize, k: u64, n: u64, knob: Option<&str>) -> tessera_lower::Plan {
     dense_plan_fav(m, k, n, knob, false)
-}
-
-fn stripes_in(entry: &str) -> usize {
-    entry
-        .split_once("_s")
-        .and_then(|(_, rest)| rest.split('_').next())
-        .and_then(|digits| digits.parse().ok())
-        .unwrap_or(1)
 }
 
 fn plan_entries(p: &tessera_lower::Plan) -> Vec<String> {
@@ -698,29 +667,10 @@ fn multi_stripes_knob_zero() {
             );
             if entries[0] == format!("intel_trellis_k8_b2_r{rows}") {
                 assert_eq!(entries, vec![format!("intel_trellis_k8_b2_r{rows}")]);
-                assert_eq!(plan_text(&p), dense_meta_stripes(8, 2, rows, 1, 0).0);
+                assert_eq!(plan_text(&p), dense_meta(8, 2, rows, 1, 0, false).0);
             } else {
                 assert!(entries[0].starts_with("linear_trellis"), "{entries:?}");
             }
-        }
-    }
-}
-
-#[test]
-fn multi_stripes_knob_one() {
-    for (k, n) in [(2560u64, 128u64), (2560, 2560), (128, 2560)] {
-        let stripes = SERVED
-            .iter()
-            .find(|(a, b, _)| *a == k && *b == n)
-            .unwrap()
-            .2;
-        for (m, rows) in [(4usize, 4usize), (16, 16)] {
-            let p = dense_plan(m, k, n, None);
-            assert_eq!(
-                plan_entries(&p),
-                want_entry(8, 2, rows, stripes, true),
-                "m={m}"
-            );
         }
     }
 }

@@ -5,13 +5,13 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+    Arg, Backend, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, load_key,
 };
 use tessera_mem::trellis::parse_mix_form;
 
 use crate::prefill::{PreGroup, max_tiles_bm};
 use crate::tune::MixTune;
-use crate::{BLOCK, INTEL_LACKS, MIX_ENTRY, THREADS, mix_meta};
+use crate::{BLOCK, INTEL_LACKS, MIX_ENTRY, THREADS, group_needs, mix_meta};
 
 /// `x` is stored as bf16.
 pub(crate) const MIX_X_BF16: u32 = 1;
@@ -90,10 +90,10 @@ fn site_at(tree: &Tree, at: T, bm: usize) -> Option<Site> {
     // One bucket tile per column block.
     name = MIX_ENTRY,
     accepts = mix_accepts,
-    emits = mix_emits,
-    needs = mix_needs(self),
+    emits = x_accepts(self.flags & MIX_OUT_BF16 != 0, form),
+    needs = group_needs(MIX_SLM, THREADS),
     order = Order::PerConfig,
-    source = mix_source,
+    source = Source::only(Backend::Intel, mix_meta(self.book), MIX_ENTRY),
     launches = mix_launches,
     shape = mix_shape(self),
     load = mix_load,
@@ -121,20 +121,6 @@ fn mix_shape(k: &IntelMix) -> Shape {
     Shape::grid((k.n / BLOCK, k.max_t), THREADS)
 }
 
-fn mix_source(k: &IntelMix) -> Source {
-    Source::only(Backend::Intel, mix_meta(k.book), MIX_ENTRY)
-}
-
-fn mix_needs(_: &IntelMix) -> Needs {
-    Needs {
-        group_bytes: MIX_SLM,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: INTEL_LACKS,
-        ..Needs::default()
-    }
-}
-
 fn mix_accepts(k: &IntelMix, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts((k.flags & MIX_X_BF16) != 0, form),
@@ -147,15 +133,6 @@ fn mix_accepts(k: &IntelMix, input: usize, form: &dyn Stored) -> bool {
         },
         _ => false,
     }
-}
-
-fn mix_emits(k: &IntelMix, form: &dyn Stored) -> bool {
-    form.name()
-        == if (k.flags & MIX_OUT_BF16) != 0 {
-            "bf16"
-        } else {
-            "f32"
-        }
 }
 
 fn mix_launches(k: &IntelMix, step: &Step) -> Vec<Launch> {
@@ -205,7 +182,6 @@ fn mix_load(k: &IntelMix, _: usize) -> Option<Load> {
         ],
         written: (ye * k.rows * k.n) as f64,
         flight: 8.0,
-        group_bytes: MIX_SLM as f64,
         ..Load::default()
     })
 }

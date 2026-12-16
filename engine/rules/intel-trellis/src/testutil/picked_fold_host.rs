@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::FIBER_WALK;
 use crate::{COMMON, PICKED, picked_fold_meta};
 
 /// Rows one fold tile carries, mirroring `PICKED_FOLD_BM`.
@@ -113,139 +114,10 @@ static inline fold_vt fold_x(float (*xsm)[128], uint at) {
 
 #define MAX_WG_N 256
 #define FIBER_STACK (64 * 1024)
-enum { F_RUN = 0, F_WG_BAR = 1, F_SG_BAR = 2, F_DONE = 3 };
+"##;
 
-static ucontext_t g_ctx[MAX_WG_N];
-static unsigned char g_stack[MAX_WG_N][FIBER_STACK];
-static int g_state[MAX_WG_N];
-// Switches use _setjmp, as swapcontext makes a syscall each.
-static jmp_buf g_sched_jb;
-static jmp_buf g_jb[MAX_WG_N];
-static int g_fresh[MAX_WG_N];
-static int g_made[MAX_WG_N];
-static uint g_wg_n = 128u;
-static uint g_sg_n = 16u;
-static uint g_cur_tid;
-static uint g_gid0, g_gid1;
-// One ring slot per sub-group exchange, own counter.
-#define SG_RING 4
-static uint g_sg_u32[16][SG_RING][32];
-static float g_sg_f32[16][SG_RING][32];
-static uint g_exch[MAX_WG_N];
-static void (*g_cur_fn)(void);
-
-static void fiber_trampoline(void) {
-    g_cur_fn();
-    g_state[g_cur_tid] = F_DONE;
-    _longjmp(g_sched_jb, 1);
-}
-
-// Runs fiber `i` until it yields or finishes.
-static void fiber_enter(uint i) {
-    g_cur_tid = i;
-    if (_setjmp(g_sched_jb)) return;
-    if (g_fresh[i]) {
-        g_fresh[i] = 0;
-        setcontext(&g_ctx[i]);
-    }
-    _longjmp(g_jb[i], 1);
-}
-
-static void fiber_yield(void) {
-    if (!_setjmp(g_jb[g_cur_tid])) _longjmp(g_sched_jb, 1);
-}
-
-static void run_wg_ex(void (*fn)(void), uint wg_n, uint sg_n, uint gx, uint gy) {
-    g_cur_fn = fn;
-    g_wg_n = wg_n;
-    g_sg_n = sg_n;
-    g_gid0 = gx;
-    g_gid1 = gy;
-    for (uint i = 0u; i < wg_n; i++) {
-        g_state[i] = F_RUN;
-        g_exch[i] = 0u;
-        if (!g_made[i]) {
-            getcontext(&g_ctx[i]);
-            g_made[i] = 1;
-        }
-        g_ctx[i].uc_stack.ss_sp = g_stack[i];
-        g_ctx[i].uc_stack.ss_size = FIBER_STACK;
-        g_ctx[i].uc_link = NULL;
-        g_ctx[i].uc_stack.ss_flags = 0;
-        makecontext(&g_ctx[i], fiber_trampoline, 0);
-        g_fresh[i] = 1;
-    }
-    uint epoch = 0u;
-    for (;;) {
-        int any_run = 0;
-        uint done_cnt = 0u;
-        uint n_sg = wg_n / sg_n;
-        // Drain one sub-group at a time, alternating the order.
-        for (uint k = 0u; k < n_sg; k++) {
-            uint sg = (epoch & 1u) ? (n_sg - 1u - k) : k;
-            int sg_prog;
-            do {
-                sg_prog = 0;
-                for (uint l = 0u; l < sg_n; l++) {
-                    uint i = sg * sg_n + l;
-                    if (g_state[i] == F_RUN) {
-                        any_run = 1;
-                        sg_prog = 1;
-                        fiber_enter(i);
-                    }
-                }
-            } while (sg_prog);
-        }
-        epoch++;
-        for (uint i = 0u; i < g_wg_n; i++) {
-            if (g_state[i] == F_DONE) done_cnt++;
-        }
-        if (done_cnt == g_wg_n) break;
-        if (!any_run) {
-            fprintf(stderr, "barrier deadlock at wg=(%u,%u) done=%u/%u\n",
-                    gx, gy, done_cnt, g_wg_n);
-            exit(4);
-        }
-    }
-}
-
-static inline void barrier(int flags) {
-    (void)flags;
-    g_state[g_cur_tid] = F_WG_BAR;
-    int all = 1;
-    for (uint i = 0u; i < g_wg_n; i++) {
-        if (g_state[i] != F_WG_BAR) { all = 0; break; }
-    }
-    if (all) {
-        for (uint i = 0u; i < g_wg_n; i++) g_state[i] = F_RUN;
-    }
-    fiber_yield();
-}
-
-static inline uint get_local_id(uint d) { return d == 0u ? g_cur_tid : 0u; }
-static inline uint get_group_id(uint d) {
-    return d == 0u ? g_gid0 : (d == 1u ? g_gid1 : 0u);
-}
-static inline uint get_sub_group_id(void) { return g_cur_tid / g_sg_n; }
-static inline uint get_sub_group_local_id(void) { return g_cur_tid % g_sg_n; }
-
-static inline void sg_sync(void) {
-    uint sg = get_sub_group_id();
-    uint base = sg * g_sg_n;
-    g_state[g_cur_tid] = F_SG_BAR;
-    int all = 1;
-    for (uint i = 0u; i < g_sg_n; i++) {
-        if (g_state[base + i] != F_SG_BAR) { all = 0; break; }
-    }
-    if (all) {
-        for (uint i = 0u; i < g_sg_n; i++) g_state[base + i] = F_RUN;
-    }
-    fiber_yield();
-}
-
-static inline uint intel_sub_group_block_read(const uint *p) {
-    return p[get_sub_group_local_id()];
-}
+/// Picked block reads and OpenCL keywords.
+const HOST_BLOCKS: &str = r##"
 static inline uint2 intel_sub_group_block_read2(const uint *p) {
     uint l = get_sub_group_local_id();
     return (uint2){p[2u * l], p[2u * l + 1u]};
@@ -260,31 +132,6 @@ static inline ushort8 intel_sub_group_block_read_us8(const ushort *p) {
     return (ushort8){p[l], p[g_sg_n + l], p[2u * g_sg_n + l], p[3u * g_sg_n + l],
                      p[4u * g_sg_n + l], p[5u * g_sg_n + l], p[6u * g_sg_n + l], p[7u * g_sg_n + l]};
 }
-static inline uint sg_shfl_u32(uint v, uint src) {
-    uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-    uint sl = g_exch[g_cur_tid]++ % SG_RING;
-    g_sg_u32[sg][sl][lane] = v;
-    sg_sync();
-    return g_sg_u32[sg][sl][src % g_sg_n];
-}
-static inline float sg_shfl_f32(float v, uint src) {
-    uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-    uint sl = g_exch[g_cur_tid]++ % SG_RING;
-    g_sg_f32[sg][sl][lane] = v;
-    sg_sync();
-    return g_sg_f32[sg][sl][src % g_sg_n];
-}
-static inline float intel_sub_group_shuffle_xor(float v, uint mask) {
-    uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-    uint sl = g_exch[g_cur_tid]++ % SG_RING;
-    g_sg_f32[sg][sl][lane] = v;
-    sg_sync();
-    return g_sg_f32[sg][sl][lane ^ mask];
-}
-static inline float sub_group_broadcast(float v, uint src) { return sg_shfl_f32(v, src); }
-#define sub_group_shuffle(V, SRC) _Generic((V), float: sg_shfl_f32, default: sg_shfl_u32)((V), (SRC))
-#define intel_sub_group_shuffle(V, SRC) sub_group_shuffle((V), (SRC))
-#define sub_group_shuffle_xor intel_sub_group_shuffle_xor
 #define CLK_LOCAL_MEM_FENCE 0
 #define global
 #define local
@@ -574,7 +421,7 @@ fn host_program(stripes: usize, narrow: u32) -> String {
          #define HOST_FIRST_DEF 0u\n#define HOST_SPLIT intel_trellis_picked_s{stripes}\n\
          #define HOST_RED intel_trellis_picked_s{stripes}_red\n\
          #define HOST_FOLD intel_trellis_picked_fold_self_b{FOLD_BM}_s{stripes}\n\
-         {HOST_SHIM}\n{common}\n{picked}\n{fold}\n{HOST_DRIVER}\n",
+         {HOST_SHIM}\n{FIBER_WALK}\n{HOST_BLOCKS}\n{common}\n{picked}\n{fold}\n{HOST_DRIVER}\n",
         fold_defines(stripes, narrow),
         common = prep(COMMON),
         picked = prep(PICKED),

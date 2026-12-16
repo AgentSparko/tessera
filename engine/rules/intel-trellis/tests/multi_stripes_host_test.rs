@@ -2,7 +2,8 @@
 
 use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
-use tessera_intel_trellis::testutil::{b70_preset, multi_host, ocloc_multi_gate};
+use tessera_intel_trellis::testutil::multi_host::{self, dense_form, stripes_in};
+use tessera_intel_trellis::testutil::{b70_preset, ocloc_multi_gate};
 use tessera_lower::form::{F32_FORM, Pins, named};
 use tessera_lower::{Device, lower};
 use tessera_testkit::graphs::linear;
@@ -26,24 +27,8 @@ const SHAPES: [(&str, u64, u64); 3] = [
     ("k2560_n2560", 2560, 2560),
 ];
 
-fn form_name(k2: u32, book: u32) -> String {
-    let kname = match k2 {
-        4 => "2",
-        6 => "3",
-        8 => "4",
-        _ => panic!("k2={k2}"),
-    };
-    let book_name = match book {
-        0 => "",
-        1 => "_mul1",
-        2 => "_pmcgx",
-        _ => panic!("book={book}"),
-    };
-    format!("trellis_k{kname}{book_name}")
-}
-
 fn planned_entries(k2: u32, book: u32, m: usize, k: u64, n: u64) -> Vec<String> {
-    let form = named(&form_name(k2, book)).expect("a trellis form");
+    let form = named(&dense_form(k2, book)).expect("a trellis form");
     let pins = Pins::all(form).activations(F32_FORM).outputs(F32_FORM);
     let dev = Device::default()
         .on(b70_preset())
@@ -55,14 +40,6 @@ fn planned_entries(k2: u32, book: u32, m: usize, k: u64, n: u64) -> Vec<String> 
         .iter()
         .map(|s| s.kernel.entry().to_string())
         .collect()
-}
-
-fn stripes_in(entry: &str) -> usize {
-    let Some(rest) = entry.split("_s").nth(1) else {
-        return 1;
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().expect("stripe digits")
 }
 
 fn plan_stripes(k2: u32, book: u32) -> [usize; 3] {

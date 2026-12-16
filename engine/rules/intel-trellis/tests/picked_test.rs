@@ -131,12 +131,21 @@ fn picked_kill_probe() {
     tu::check_kill_probe(&picked_ffn(1, [10, 10, 2560, 640], true, false));
 }
 
+/// Thin grids split K on occupancy, capped at blocks.
+#[test]
+fn picked_thin_stripes() {
+    for (n, k) in [(256u64, 512u64), (256, 2560), (512, 512), (512, 2560)] {
+        let g = picked_ffn(1, [64, 1, k, n], false, false);
+        tu::check_thin_stripes(&plan_form(&g, "trellis_k4_pmcgx"), n, k);
+    }
+}
+
 /// A batched three-bit site: four tokens, ten experts.
 fn fold_graph() -> Graph {
     picked_trellis([10, 4, 640, 2560], true, true, 0)
 }
 
-macro_rules! fold_test {
+macro_rules! harness_test {
     ($name:ident => $check:path) => {
         #[test]
         fn $name() {
@@ -145,9 +154,13 @@ macro_rules! fold_test {
     };
 }
 
-fold_test!(fold_k3_bits => tu::fold_k3_bits);
-fold_test!(fold_k3_narrow => tu::fold_k3_narrow);
-fold_test!(fold_k3_fits => tu::fold_k3_fits);
+harness_test!(picked_variant_fits => tu::picked_variant_fits);
+harness_test!(picked_pair_codebook_bits => tu::picked_pair_codebook_bits);
+harness_test!(picked_block_read_parity => tu::picked_block_read_parity);
+harness_test!(picked_dead_early_out => tu::picked_dead_early_out);
+harness_test!(fold_k3_bits => tu::fold_k3_bits);
+harness_test!(fold_k3_narrow => tu::fold_k3_narrow);
+harness_test!(fold_k3_fits => tu::fold_k3_fits);
 
 /// Knob `0` keeps the one-row entries, step for step.
 #[test]
