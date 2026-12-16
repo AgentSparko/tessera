@@ -198,17 +198,18 @@ TESSERA_FN void mm_blk8_k64_run(const float* __restrict__ x, const u8* __restric
             if constexpr (Q8_0) {
                 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
                 _Float16 hsc = __builtin_bit_cast(_Float16, rw_sc);
-                auto p2 = [&](u32 w4, u32 sh) {
-                    _Float16 a = static_cast<_Float16>(static_cast<signed char>(w4 >> sh)) * hsc;
-                    _Float16 b =
-                        static_cast<_Float16>(static_cast<signed char>(w4 >> (sh + 8u))) * hsc;
-                    return __builtin_bit_cast(u32, f16x2{a, b});
+                f16x2 hsc2 = {hsc, hsc};
+                f16x2 bias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
+                auto p2 = [&](u32 u, u32 sel) {
+                    u32 bits = __builtin_amdgcn_perm(0x00640064u, u, sel);
+                    return __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, bits) + bias) * hsc2);
                 };
 #pragma unroll
                 for (u32 q = 0u; q < 4u; q++) {
-                    u32 a = ws[q * 2u], b = ws[q * 2u + 1u];
-                    *reinterpret_cast<uint4*>(&s_w[cl][(k0 + q * 8u) ^ rsw]) =
-                        make_uint4(p2(a, 0u), p2(a, 16u), p2(b, 0u), p2(b, 16u));
+                    u32 a = ws[q * 2u] ^ 0x80808080u, b = ws[q * 2u + 1u] ^ 0x80808080u;
+                    *reinterpret_cast<uint4*>(&s_w[cl][(k0 + q * 8u) ^ rsw]) = make_uint4(
+                        p2(a, 0x04010400u), p2(a, 0x04030402u), p2(b, 0x04010400u),
+                        p2(b, 0x04030402u));
                 }
             } else {
                 float sc = __uint_as_float(u32(rw_sc) << 23u);
