@@ -18,6 +18,10 @@ the safetensors metadata.
 
 Original files are never modified. Tensor layout matches Tessera's `Factored`
 weights: `f.a` = B `[r, in]`, `f.b` = A `[out, r]`, so `W_hat = f.b @ f.a`.
+
+With a recipe that sets `weight_dtype = "mxint8"`, both the dense f/g gates
+(2,179,989,504 B/rank) and these overlay factors (408,748,032 B/rank) repack
+to MXINT8, for an estimated 1.771 GB/rank saving per full read.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -89,14 +94,25 @@ def decode_fp8_block(codes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return values * scale.to(torch.float32)[rows][:, cols]
 
 
+U32_MAX = (1 << 32) - 1
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+OVERRIDE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
 def width_k4(v: int) -> Optional[int]:
     """Legacy record width field decoded to quarter-bits (mirrors format.rs)."""
     if v >= 0:
+        if v > U32_MAX or v * 4 > U32_MAX:
+            return None
         return v * 4
     if -99 <= v <= -1:
         return (-v) * 2
     if v <= -103:
-        return -100 - v
+        q = -100 - v
+        if q < 0 or q > U32_MAX:
+            return None
+        return q
     return None
 
 
@@ -143,6 +159,8 @@ def _entry_desc(matrix: str, entry: object, rotations: str) -> List[int]:
     unit = entry.get("unit")
     if unit is not None and (isinstance(unit, bool) or not isinstance(unit, int)):
         raise ValueError(f"matrices: {matrix}: unit must be an integer")
+    if unit is not None and not (I64_MIN <= unit <= I64_MAX):
+        raise ValueError(f"matrices: {matrix}: unit {unit} out of i64 range")
     rotation = entry.get("rotation")
     if rotation is not None and not isinstance(rotation, str):
         raise ValueError(f"matrices: {matrix}: rotation must be a string")
@@ -411,10 +429,35 @@ def parse_dense_field(manifest: dict) -> List[str]:
     raise ValueError("dense must be an array or layer map")
 
 
+def validate_overrides(names: List[str]) -> List[str]:
+    """Validates unique ASCII override names like shard.rs parse_override_list."""
+    seen = set()
+    for name in names:
+        if not isinstance(name, str) or not OVERRIDE_NAME.fullmatch(name):
+            raise ValueError(f"invalid dense override {name!r}")
+        if name in seen:
+            raise ValueError(f"duplicate dense override {name!r}")
+        seen.add(name)
+    return list(names)
+
+
 def _override_list(raw: object) -> List[str]:
     if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
         raise ValueError("dense overrides must be a list of strings")
-    return list(raw)
+    return validate_overrides(raw)
+
+
+def check_local_dense_overrides(k2_dir: Path, overrides: List[str]) -> None:
+    """Requires each inherited dense/<opt>/ to exist and hold a safetensors shard."""
+    for opt in overrides:
+        opt_dir = k2_dir / "dense" / opt
+        if not opt_dir.is_dir():
+            raise FileNotFoundError(f"missing dense/{opt}")
+        if not any(
+            entry.is_file() and entry.name.endswith(".safetensors")
+            for entry in opt_dir.iterdir()
+        ):
+            raise ValueError(f"empty dense/{opt}")
 
 
 def resolve_dense_shard(
@@ -567,6 +610,7 @@ def factor_dense_shards(
         raise FileNotFoundError(f"missing base manifest {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     overrides = parse_dense_field(manifest)
+    check_local_dense_overrides(k2_dir, overrides)
 
     tensors: Dict[str, torch.Tensor] = {}
     kda_layers = sum(1 for flag in kda_flags if flag)
@@ -668,11 +712,15 @@ def build_overlay_dir(
             raise FileExistsError(
                 f"manifest name {manifest_name!r} collides with source {existing}"
             )
-    if (k2_dir / "dense" / opt_name).exists():
-        raise FileExistsError(f"{k2_dir / 'dense' / opt_name} already exists")
     base_path = src_manifests / f"exlr8-manifest-{base_manifest}.json"
     if not base_path.exists():
         raise FileNotFoundError(f"missing base manifest {base_path}")
+    manifest = json.loads(base_path.read_text(encoding="utf-8"))
+    inherited = parse_dense_field(manifest)
+    validate_overrides(inherited + [opt_name])
+    check_local_dense_overrides(k2_dir, inherited)
+    if (k2_dir / "dense" / opt_name).exists():
+        raise FileExistsError(f"{k2_dir / 'dense' / opt_name} already exists")
     r_f, r_g = ranks
 
     out_dir.mkdir(parents=True)
@@ -685,21 +733,15 @@ def build_overlay_dir(
     out_manifests.mkdir()
     for entry in sorted(src_manifests.iterdir()):
         _symlink(entry, out_manifests / entry.name)
-    manifest = json.loads(base_path.read_text(encoding="utf-8"))
     manifest["name"] = manifest_name
+    combined = inherited + [opt_name]
     dense = manifest.get("dense")
-    if isinstance(dense, list):
-        manifest["dense"] = list(dense) + [opt_name]
-    elif isinstance(dense, dict):
+    if isinstance(dense, dict):
         dense = dict(dense)
-        overrides = list(dense.get("overrides", []))
-        overrides.append(opt_name)
-        dense["overrides"] = overrides
+        dense["overrides"] = combined
         manifest["dense"] = dense
-    elif dense is None:
-        manifest["dense"] = [opt_name]
     else:
-        raise ValueError("manifest dense field must be array, object or absent")
+        manifest["dense"] = combined
     manifest["overlay"] = {
         "kind": KDA_FACTORS_PREFIX,
         "solver": solver,

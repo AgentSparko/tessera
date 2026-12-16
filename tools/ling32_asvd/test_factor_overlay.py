@@ -33,6 +33,7 @@ from factor_k2_overlay import (
     load_fp8_block,
     svd_factor,
     validate_factors,
+    width_k4,
 )
 
 
@@ -323,6 +324,97 @@ def make_k2_fixture(
 
 
 class TestR2Fixes(unittest.TestCase):
+    def test_override_names_and_missing_dense_dirs_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            k2, _, _ = make_k2_fixture(root)
+            tensors = {f"{KDA_FACTORS_PREFIX}.0.f.a": torch.zeros((2, 4))}
+            out = root / "overlay"
+            with self.assertRaises(ValueError):
+                build_overlay_dir(k2, out, tensors, "_bad", "k2-bad", (2, 4))
+            self.assertFalse(out.exists())
+            manifest_path = k2 / "manifests" / "exlr8-manifest-k2.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["dense"] = ["gone"]
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaises(FileNotFoundError):
+                build_overlay_dir(k2, out, tensors, "opt", "k2-opt", (2, 4))
+            self.assertFalse(out.exists())
+            (k2 / "dense" / "empty").mkdir()
+            manifest["dense"] = ["empty"]
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaises(ValueError):
+                build_overlay_dir(k2, out, tensors, "opt", "k2-opt", (2, 4))
+            self.assertFalse(out.exists())
+            manifest["dense"] = ["opt"]
+            manifest_path.write_text(json.dumps(manifest))
+            (k2 / "dense" / "opt").mkdir()
+            (k2 / "dense" / "opt" / "dummy.safetensors").write_bytes(b"")
+            with self.assertRaises(ValueError):
+                build_overlay_dir(k2, out, tensors, "opt", "k2-opt", (2, 4))
+            self.assertFalse(out.exists())
+            manifest["dense"] = ["gone"]
+            manifest_path.write_text(json.dumps(manifest))
+            cfg = json.loads((k2 / "config.json").read_text())
+            flags = config_schedule(cfg)
+            with self.assertRaises(FileNotFoundError):
+                factor_dense_shards(k2, flags, (8, 8), "exact", torch.float32)
+
+    def test_malformed_width_and_unit_bounds_rejected(self) -> None:
+        self.assertIsNone(width_k4(1 << 30))
+        self.assertEqual(width_k4((1 << 30) - 1), (1 << 32) - 4)
+        self.assertIsNone(width_k4(-(1 << 63)))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "bad-width.safetensors"
+            gen = torch.Generator().manual_seed(31)
+            w = torch.randn((32, 32), generator=gen) * 0.25
+            codes, scale = encode_fp8_block(w)
+            tensors = {
+                "attention.f_proj.record": torch.tensor(
+                    [FP8_BLOCK_FORMAT, 32, 32, 1 << 30, 0, 0, 0, 0],
+                    dtype=torch.int64,
+                ),
+                "attention.f_proj.fp8": codes,
+                "attention.f_proj.scale": scale,
+            }
+            save_file(tensors, str(path))
+            with self.assertRaises(ValueError):
+                load_fp8_block(path, "attention.f_proj")
+            tensors["attention.f_proj.record"] = torch.tensor(
+                [FP8_BLOCK_FORMAT, 32, 32, 0, 0, 0, 0, 0], dtype=torch.int64
+            )
+            tensors["attention.g_proj.record"] = torch.tensor(
+                [FP8_BLOCK_FORMAT, 32, 32, 0, 1, 1, 0, 0], dtype=torch.int64
+            )
+            tensors["attention.g_proj.fp8"] = codes.clone()
+            tensors["attention.g_proj.scale"] = scale.clone()
+            described = {
+                "attention.f_proj": {
+                    "format": "fp8 b128",
+                    "side": "replicated",
+                    "solve": "copy",
+                },
+                "attention.g_proj": {
+                    "format": "fp8 b128",
+                    "side": "out",
+                    "unit": 1 << 63,
+                    "solve": "copy",
+                },
+            }
+            for bad_unit in (1 << 63, -(1 << 63) - 1):
+                described["attention.g_proj"]["unit"] = bad_unit
+                save_file(
+                    tensors, str(path), metadata={"matrices": json.dumps(described)}
+                )
+                with self.assertRaises(ValueError):
+                    load_fp8_block(path, "attention.f_proj")
+            described["attention.g_proj"]["unit"] = (1 << 63) - 1
+            save_file(tensors, str(path), metadata={"matrices": json.dumps(described)})
+            self.assertEqual(
+                tuple(load_fp8_block(path, "attention.f_proj").shape), (32, 32)
+            )
+
     def test_manifest_name_collision_rejected_before_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
