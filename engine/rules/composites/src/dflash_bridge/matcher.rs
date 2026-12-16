@@ -123,12 +123,13 @@ fn match_gather(
     }
     let (tbl, ids) = (g.args[0], g.args[1]);
     let tbl_form = tree.node(tbl).form.name();
+    let widen_ok = tbl_form == "bf16" && g.form.name() == "f32";
     let quant_ok = form_bf16(g.form).is_some()
         && ((allow_int4 && tbl_form == "int4_g32") || (allow_fp8 && tbl_form == "fp8_g128"));
     if matches!(tree.node(tbl).term, Term::Op(Op::Append(_)))
         || tree.node(ids).form.name() != "u32"
         || tree.node(tbl).shape.len() != 2
-        || !(tbl_form == g.form.name() || quant_ok)
+        || !(tbl_form == g.form.name() || widen_ok || quant_ok)
     {
         return None;
     }
@@ -486,9 +487,11 @@ fn match_gpred(tree: &Tree, at: T) -> Option<Matched> {
     let rows = picks.checked_mul(n_steps)?.checked_mul(k)?;
     let out_len = picks.checked_mul(n_steps)?.checked_mul(kw)?;
     let (tbl_a, block_tokens, vocab, first) = match_gather(tree, a_r, false, false)?;
+    let tbl_f = tree.node(tbl_a).form.name();
+    let join_f = tree.node(join_t).form.name();
     if tree.node(tbl_a).shape[1] != width
         || tree.elements(block_tokens) != pb
-        || tree.node(join_t).form.name() != tree.node(tbl_a).form.name()
+        || !(join_f == tbl_f || (tbl_f == "bf16" && join_f == "f32"))
     {
         return None;
     }

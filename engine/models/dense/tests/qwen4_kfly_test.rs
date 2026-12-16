@@ -473,6 +473,32 @@ fn dflash_bridge_fusion_drop() {
             .all(|s| s.kernel.name() != "gather_int4_g32")
     );
     assert!(mf.steps.len() + 20 < mu.steps.len());
+    // Default f32 activations with bf16 codebook still fuse gathers.
+    let f32_acts = Pins::all(BF16_FORM).default_native().pin("head", i4);
+    for (dev, want) in [
+        (
+            Device::default()
+                .on(Platform::preset("cuda", "sm_120").unwrap())
+                .pinned(f32_acts.clone())
+                .with_compute(Compute::Bf16),
+            ["cuda_dflash_codes", "cuda_dflash_gather_pred"],
+        ),
+        (
+            Device::default()
+                .on(Platform::preset("metal", "applegpu_g15s").unwrap())
+                .pinned(f32_acts)
+                .with_compute(Compute::Bf16),
+            ["mdb_codes", "mdb_gpred"],
+        ),
+    ] {
+        let plan = lower(&g, 0, &feeds, &dev).unwrap();
+        for name in want {
+            assert!(
+                plan.steps.iter().any(|s| s.kernel.name() == name),
+                "missing {name} with bf16 codebook and f32 activations"
+            );
+        }
+    }
 }
 
 /// Full 6-layer bridge and 7 negatives on CUDA and Metal.
