@@ -450,7 +450,10 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
             head = true;
         } else if !embed
             && is_embed(&s.name)
-            && (stem.ends_with(".embed") || stem == "tok_embeddings")
+            && (stem.ends_with(".embed")
+                || stem == "tok_embeddings"
+                || stem == "word_embeddings"
+                || stem.ends_with(".word_embeddings"))
         {
             rules.push(("embed".into(), stem.into()));
             embed = true;

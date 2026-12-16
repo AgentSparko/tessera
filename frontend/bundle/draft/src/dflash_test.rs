@@ -610,3 +610,18 @@ fn check_host_embed() {
 fn host_embed_resolution() {
     check_host_embed();
 }
+fn check_word_embed() {
+    let json = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"mask_token_id":99,"target_layer_ids":[1,5]}}"#;
+    let g = stepper::<Norm>(&read_cfg(json, &target(256, 64)));
+    let w = sl("model.word_embeddings.weight", &[256, 64]);
+    let h = sl("lm_head.weight", &[256, 64]);
+    let (a, b) = (Mock(draft_slices(2)), Mock(vec![w, h]));
+    let o = Overlay::new(&a, &b);
+    let c = names::resolve(&g, &o.slices(), &[&shared_rules(&o.slices())]).unwrap();
+    assert_eq!(c.len(), g.weights.len());
+    assert_eq!(c[0].name, "model.word_embeddings.weight");
+}
+#[test]
+fn bailing_word_embed() {
+    check_word_embed();
+}
