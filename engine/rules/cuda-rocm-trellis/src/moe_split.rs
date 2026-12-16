@@ -34,19 +34,19 @@ impl DecodeKnobs {
     }
     pub(crate) fn defs(
         self,
-        entry: &str,
+        p: PtrPick,
         bm: Option<usize>,
         spec_k2: bool,
     ) -> Vec<(&'static str, usize)> {
         let mut out = Vec::new();
         if let Some(bm) = bm {
             if let Some(mb) = self.pf_min_blocks {
-                let (def, cap) = pf_blk(entry, bm, spec_k2);
+                let (def, cap) = pf_blk(p.generic, bm, spec_k2);
                 out.push((def, mb.min(cap) as usize));
             }
             return out;
         }
-        self.push_plain(&mut out, entry.ends_with("_gen"));
+        self.push_plain(&mut out, p.generic);
         out
     }
 
@@ -75,8 +75,8 @@ impl DecodeKnobs {
     }
 }
 
-pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u32) {
-    if entry.ends_with("_gen") && !spec_k2 {
+pub(crate) fn pf_blk(generic: bool, bm: usize, spec_k2: bool) -> (&'static str, u32) {
+    if generic && !spec_k2 {
         ("DTR_GEN_BLK", 2)
     } else {
         match bm {
@@ -100,23 +100,49 @@ pub fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)>
         .map(|(i, &(_, d, w))| (d, 2 - i, w))
 }
 
-/// Uniform mcg/mul1/pmul1x k2/k3/k4 entry dispatch for `mma.cu`.
+/// A picked entry, and whether it is a `_gen` entry.
+#[derive(Clone, Copy)]
+pub(crate) struct PtrPick {
+    pub(crate) entry: &'static str,
+    pub(crate) generic: bool,
+}
+
+impl PtrPick {
+    pub(crate) fn hand(entry: &'static str) -> Self {
+        PtrPick {
+            entry,
+            generic: false,
+        }
+    }
+    pub(crate) fn any(entry: &'static str) -> Self {
+        PtrPick {
+            entry,
+            generic: true,
+        }
+    }
+    /// The hand entry if there is one, else `any`.
+    pub(crate) fn or_any(hand: Option<&'static str>, any: &'static str) -> Self {
+        hand.map_or(Self::any(any), Self::hand)
+    }
+}
+
+/// Uniform mcg/mul1/pmul1x k2/k3/k4 entry for `mma.cu`, if any.
 macro_rules! book_k_entry {
-    ([$($pfx:tt),*], $sfx:literal, $book:expr, $bits:expr, $gen:expr) => {
+    ([$($pfx:tt),*], $sfx:literal, $book:expr, $bits:expr) => {
         match ($book, $bits) {
-            (0, 4) => concat!($($pfx,)* "k2_mcg", $sfx),
-            (0, 6) => concat!($($pfx,)* "k3_mcg", $sfx),
-            (0, 8) => concat!($($pfx,)* "k4_mcg", $sfx),
-            (1, 4) => concat!($($pfx,)* "k2_mul1", $sfx),
-            (1, 6) => concat!($($pfx,)* "k3_mul1", $sfx),
-            (1, 8) => concat!($($pfx,)* "k4_mul1", $sfx),
-            (4, 4) => concat!($($pfx,)* "k2_pmul1x", $sfx),
-            (4, 6) => concat!($($pfx,)* "k3_pmul1x", $sfx),
-            (4, 8) => concat!($($pfx,)* "k4_pmul1x", $sfx),
-            (6, 3) => concat!($($pfx,)* "k0p75_q7x", $sfx),
-            (6, 4) => concat!($($pfx,)* "k1_q7x", $sfx),
-            (6, 5) => concat!($($pfx,)* "k1p25_q7x", $sfx),
-            _ => $gen,
+            (0, 4) => Some(concat!($($pfx,)* "k2_mcg", $sfx)),
+            (0, 6) => Some(concat!($($pfx,)* "k3_mcg", $sfx)),
+            (0, 8) => Some(concat!($($pfx,)* "k4_mcg", $sfx)),
+            (1, 4) => Some(concat!($($pfx,)* "k2_mul1", $sfx)),
+            (1, 6) => Some(concat!($($pfx,)* "k3_mul1", $sfx)),
+            (1, 8) => Some(concat!($($pfx,)* "k4_mul1", $sfx)),
+            (4, 4) => Some(concat!($($pfx,)* "k2_pmul1x", $sfx)),
+            (4, 6) => Some(concat!($($pfx,)* "k3_pmul1x", $sfx)),
+            (4, 8) => Some(concat!($($pfx,)* "k4_pmul1x", $sfx)),
+            (6, 3) => Some(concat!($($pfx,)* "k0p75_q7x", $sfx)),
+            (6, 4) => Some(concat!($($pfx,)* "k1_q7x", $sfx)),
+            (6, 5) => Some(concat!($($pfx,)* "k1p25_q7x", $sfx)),
+            _ => None,
         }
     };
 }
@@ -207,22 +233,22 @@ pub(crate) fn single_book_only(
     }
 }
 
-fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
+fn split_entry_name(k: &PickedTrellisSplit) -> PtrPick {
     let book = if k.site.turned { k.book } else { u32::MAX };
     match (book, k.bits) {
-        (2, 6) => "ptr_k3_pmcgx_sk_t",
-        (2, 8) => "ptr_k4_pmcgx_sk_t",
-        (2, _) => "ptr_pmcgx_sk_t",
-        (b, bits) => book_k_entry!(["ptr_"], "_sk", b, bits, "ptr_gen_sk"),
+        (2, 6) => PtrPick::hand("ptr_k3_pmcgx_sk_t"),
+        (2, 8) => PtrPick::hand("ptr_k4_pmcgx_sk_t"),
+        (2, _) => PtrPick::hand("ptr_pmcgx_sk_t"),
+        (b, bits) => PtrPick::or_any(book_k_entry!(["ptr_"], "_sk", b, bits), "ptr_gen_sk"),
     }
 }
 
 fn split_source(k: &PickedTrellisSplit) -> Source {
-    let entry = split_entry_name(k);
+    let p = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
-    k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
+    k.dk.push_plain(&mut defs, p.generic);
     single_book_only(&mut defs, &k.site, k.bits, k.book);
-    trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
+    trellis_source_with(p.entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 
 fn split_accepts(k: &PickedTrellisSplit, input: usize, form: &dyn Stored) -> bool {

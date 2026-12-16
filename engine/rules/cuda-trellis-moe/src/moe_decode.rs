@@ -2,8 +2,8 @@
 
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
 use super::{
-    CodedChain, MixSite, any_knob_set, down_two_phase, dtr_needs, elem, is_k2_form, match_mix,
-    max_tiles, meta_len, prefill_min_rows, walk_chain, wide_k2_def,
+    CodedChain, MixSite, Pick, any_knob_set, down_two_phase, dtr_needs, elem, is_k2_form,
+    match_mix, max_tiles, meta_len, prefill_min_rows, walk_chain, wide_k2_def,
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::{Order, Stage};
@@ -103,44 +103,29 @@ impl DecKnobs {
             wide_blk: tune.wide_min_blocks(),
         }
     }
-    /// The define and knob of an entry's minimum blocks.
-    fn blk(self, entry: &str) -> (&'static str, Option<usize>) {
-        let kind = entry
-            .trim_start_matches("dec_fc1_")
-            .trim_start_matches("dec_down_s_")
-            .trim_start_matches("dec_down_d_");
-        let fc1 = entry.starts_with("dec_fc1_");
-        let wide = kind.starts_with("k3_")
-            || kind.starts_with("k4_")
-            || kind.starts_with("k5_")
-            || kind.starts_with("k6_");
+    /// The minimum-blocks define and knob of `p` as `kind`.
+    fn blk(self, kind: usize, p: Pick) -> (&'static str, Option<usize>) {
+        let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
-        match (fc1, kind) {
-            (true, "k4p5_pmul1x_f16_v3" | "k5_mul1_f16_v3" | "k6_mul1_f16_v3")
-            | (false, "k5_mul1_f16_v3" | "k6_mul1_f16_v3") => ("DEC_GEN_BLK", self.gen_blk),
-            (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
-            (
-                true,
-                "k1p5_pmul1x_f16_v3" | "k2_pmul1x_f16_v3" | "k3_pmul1x_f16_v3" | "k4_pmul1x_f16_v3"
-                | "k2_mul1_f16_v3" | "k3_mul1_f16_v3" | "k4_mul1_f16_v3" | "k2_mcg_v3"
-                | "k3_mcg_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3" | "k2_pmul1x_v3"
-                | "k3_pmul1x_v3" | "k0p75_q7x_v3" | "k1_q7x_v3" | "k1p25_q7x_v3",
-            ) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
-            (_, "mul1_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
-            (_, "pmul1x_v3" | "q7x_v3") if !entry.starts_with("dec_down_s_") => {
-                ("DEC_PMUL1X_BLK", self.pmcgx_blk)
+        match (kind == 1, p.book, p.k2) {
+            _ if p.k2_gen => ("DEC_GEN_BLK", self.gen_blk),
+            (_, 0, None) | (_, 5, Some(10 | 12)) | (true, 3, Some(9)) => {
+                ("DEC_GEN_BLK", self.gen_blk)
             }
-            (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
-            (false, _) => ("DEC_K3_BLK", wide_or(self.k3_blk)),
+            (true, 0 | 1 | 2 | 4, Some(8)) | (_, 2, None) => ("DEC_PMCGX_BLK", self.pmcgx_blk),
+            (true, _, Some(_)) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
+            (_, 4 | 6, None) if kind == 2 => ("DEC_K3_BLK", wide_or(self.k3_blk)),
+            (_, _, None) => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
+            (false, _, Some(_)) => ("DEC_K3_BLK", wide_or(self.k3_blk)),
         }
     }
-    /// Appends the defines `entry` reads.
-    fn push(self, entry: &str, defs: &mut Vec<(&'static str, usize)>) {
-        if let (def, Some(v)) = self.blk(entry) {
+    /// Appends the defines `p` reads as `kind`.
+    fn push(self, kind: usize, p: Pick, defs: &mut Vec<(&'static str, usize)>) {
+        if let (def, Some(v)) = self.blk(kind, p) {
             defs.push((def, v));
         }
         for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], self.chunks) {
-            defs.extend(c.and_then(|c| entry.starts_with("dec_fc1_").then_some((def, c))));
+            defs.extend(c.filter(|_| kind == 1).map(|c| (def, c)));
         }
         if let Some(ev) = self.evict {
             defs.push(("DEC_EVICT", ev));
@@ -245,76 +230,66 @@ const DEC_WIDE_GEN: [[&str; 3]; 3] = [
     dec_names!("k5_gen"),
     dec_names!("k6_gen"),
 ];
-const DEC_FALLBACK: [[&str; 3]; 6] = [
-    dec_names!("k2_gen"),
-    dec_names!("mul1"),
-    dec_names!("pmcgx"),
-    dec_names!("pmul1x"),
-    dec_names!("q7x"),
-    dec_names!("gen"),
+/// Fallback entries with the one book each runs.
+const DEC_FALLBACK: [(u32, [&str; 3]); 6] = [
+    (0, dec_names!("k2_gen")),
+    (1, dec_names!("mul1")),
+    (2, dec_names!("pmcgx")),
+    (4, dec_names!("pmul1x")),
+    (6, dec_names!("q7x")),
+    (0, dec_names!("gen")),
 ];
-/// Entry `slot` (fc1, down_s, down_d) for `codes`, and its smem.
-pub(crate) fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
+/// Entry `slot` (fc1, down_s, down_d) for `codes`.
+pub(crate) fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> Pick {
     let (k2, book) = codes[0];
     if codes.iter().all(|&c| c == (k2, book)) {
         for (code, names, smem) in DEC_FAST {
             if code == (book, k2) {
-                return (names[slot], false, smem[slot]);
+                return Pick::new(names[slot], smem[slot], book, Some(k2));
             }
         }
     }
     if let Some((_, idx, wt)) = wide_k2_def(codes) {
-        return (DEC_WIDE_GEN[idx][slot], true, dec_smem(wt)[slot]);
+        return Pick::k2_gen(DEC_WIDE_GEN[idx][slot], dec_smem(wt)[slot]);
     }
-    let k2_gen = codes.iter().any(|&(k2, book)| is_k2_form(k2, book));
-    let idx = if k2_gen {
-        0
-    } else {
-        [1, 2, 4, 6]
-            .iter()
-            .position(|&want| codes.iter().all(|&(_, b)| b == want))
-            .map_or(5, |i| i + 1)
-    };
-    (DEC_FALLBACK[idx][slot], k2_gen, dec_smem(2048)[slot])
+    let smem = dec_smem(2048)[slot];
+    if codes.iter().any(|&(k2, book)| is_k2_form(k2, book)) {
+        return Pick::k2_gen(DEC_FALLBACK[0].1[slot], smem);
+    }
+    let one_book = |f: &(u32, _)| codes.iter().all(|&(_, b)| b == f.0);
+    let idx = DEC_FALLBACK[1..5]
+        .iter()
+        .position(one_book)
+        .map_or(5, |i| i + 1);
+    let (book, names) = DEC_FALLBACK[idx];
+    Pick::new(names[slot], smem, book, None)
 }
-pub(crate) fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
-    let fast = DEC_FAST.iter().find(|f| f.1.contains(&entry));
-    let (book, k2) = match fast {
-        Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
-        None if entry.ends_with("_mul1_v3") => (1, None),
-        None if entry.ends_with("_pmcgx_v3") => (2, None),
-        None if entry.ends_with("_pmul1x_v3") => (4, None),
-        None if entry.ends_with("_q7x_v3") => (6, None),
-        None => (0, None),
-    };
-    defs.push(("DEC_ONLY_BOOK", book));
-    if let Some(k2) = k2 {
+pub(crate) fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, p: Pick) {
+    defs.push(("DEC_ONLY_BOOK", p.book));
+    if let Some(k2) = p.k2 {
         defs.push(("DEC_ONLY_K2", k2));
-        if book != 6 && k2.is_multiple_of(2) {
+        if p.book != 6 && k2.is_multiple_of(2) {
             defs.push(("DEC_ONLY_K", k2 / 2));
         }
     }
 }
-fn dec_source(
-    kind: usize,
-    (entry, k2_gen, _): (&'static str, bool, usize),
-    codes: &[(u32, u32)],
-    knobs: DecKnobs,
-) -> Source {
+fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecKnobs) -> Source {
     let mut defs = vec![("DEC_ONLY_KIND", kind)];
-    if k2_gen && let Some((def, _, _)) = wide_k2_def(codes) {
+    if p.k2_gen
+        && let Some((def, _, _)) = wide_k2_def(codes)
+    {
         defs.push((def, 1));
     }
-    if k2_gen {
+    if p.k2_gen {
         defs.push(("DEC_ONLY_K2_GEN", 1));
     } else {
-        push_dec_prune(&mut defs, entry);
+        push_dec_prune(&mut defs, p);
     }
-    knobs.push(entry, &mut defs);
-    moe_decode_source_with(entry, defs)
+    knobs.push(kind, p, &mut defs);
+    moe_decode_source_with(p.entry, defs)
 }
 
-fn fc1_pick(k: &DecFc1) -> (&'static str, bool, usize) {
+fn fc1_pick(k: &DecFc1) -> Pick {
     dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)])
 }
 
@@ -334,7 +309,7 @@ fn fc1_pick(k: &DecFc1) -> (&'static str, bool, usize) {
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
     accepts = fc1_accepts,
     emits = f32_only,
-    needs = dtr_needs(fc1_pick(self).2),
+    needs = dtr_needs(fc1_pick(self).smem),
     unproven,
     pdl,
 )]
@@ -460,7 +435,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         reads,
         written: btab_bytes + mid_dram,
         flight: if grouped { 5.0 } else { 6.5 },
-        group_bytes: fc1_pick(k).2 as f64,
+        group_bytes: fc1_pick(k).smem as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -469,7 +444,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     load.trip.held = 64.0;
     Some(load)
 }
-fn down_pick(k: &DecDown) -> (&'static str, bool, usize) {
+fn down_pick(k: &DecDown) -> Pick {
     dec_pick(1 + usize::from(k.dual_ob), &[(k.dk2, k.dbook)])
 }
 /// Fused decode trellis down projection, rows or atomic mix.
@@ -480,7 +455,7 @@ fn down_pick(k: &DecDown) -> (&'static str, bool, usize) {
     order = if (self.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 { Order::PerConfig } else { Order::Any },
     launches = down_launches,
     load = down_load,
-    needs = dtr_needs(down_pick(self).2),
+    needs = dtr_needs(down_pick(self).smem),
     accepts = down_accepts,
     emits = x_accepts((self.flags & DEC_OUT_BF16) != 0, form),
     sizes = [self.rows, self.out_dim, self.ffn],
@@ -591,7 +566,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         reads,
         written: (out_elem * out_rows * k.out_dim) as f64,
         flight: 1024.0,
-        group_bytes: down_pick(k).2 as f64,
+        group_bytes: down_pick(k).smem as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;

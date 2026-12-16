@@ -3,8 +3,8 @@
 use super::chain::{MixSite, match_mix, walk_chain};
 use super::mma::is_k2_spec;
 use super::moe_split::{
-    DecodeKnobs, apply_decode_trip, book_k_entry, pre_entry_row, propose_split, single_book_only,
-    wide_k2_def,
+    DecodeKnobs, PtrPick, apply_decode_trip, book_k_entry, pre_entry_row, propose_split,
+    single_book_only, wide_k2_def,
 };
 pub use super::tune::prefill_min_rows;
 pub(crate) use super::tune::{group_bm, prefill_bm, prefill_bm_with};
@@ -69,29 +69,26 @@ fn picked_name(turned: bool, grouped: bool) -> &'static str {
     }
 }
 
-/// Grouped decode entry names in `mma.cu` for tile `$tile`.
+/// Grouped decode entries in `mma.cu` for tile `$tile`.
 macro_rules! pf_entry {
     ($tile:literal, $k2:expr, $book:expr, $bits:expr) => {
         match ($k2, $book, $bits) {
-            (true, _, 9) => concat!("ptr_pf", $tile, "_k4p5_gen"),
-            (true, _, 10) => concat!("ptr_pf", $tile, "_k5_gen"),
-            (true, _, 12) => concat!("ptr_pf", $tile, "_k6_gen"),
-            (true, _, _) => concat!("ptr_pf", $tile, "_k2_gen"),
-            (false, 2, 6) => concat!("ptr_pf", $tile, "_t"),
-            (false, 2, 8) => concat!("ptr_pf", $tile, "_k4_t"),
-            (false, 2, _) => concat!("ptr_pf", $tile, "_pmcgx_t"),
-            (false, b, k) => book_k_entry!(
-                ["ptr_pf", $tile, "_"],
-                "",
-                b,
-                k,
-                concat!("ptr_pf", $tile, "_gen")
+            (true, _, 9) => PtrPick::any(concat!("ptr_pf", $tile, "_k4p5_gen")),
+            (true, _, 10) => PtrPick::any(concat!("ptr_pf", $tile, "_k5_gen")),
+            (true, _, 12) => PtrPick::any(concat!("ptr_pf", $tile, "_k6_gen")),
+            (true, _, _) => PtrPick::any(concat!("ptr_pf", $tile, "_k2_gen")),
+            (false, 2, 6) => PtrPick::hand(concat!("ptr_pf", $tile, "_t")),
+            (false, 2, 8) => PtrPick::hand(concat!("ptr_pf", $tile, "_k4_t")),
+            (false, 2, _) => PtrPick::hand(concat!("ptr_pf", $tile, "_pmcgx_t")),
+            (false, b, k) => PtrPick::or_any(
+                book_k_entry!(["ptr_pf", $tile, "_"], "", b, k),
+                concat!("ptr_pf", $tile, "_gen"),
             ),
         }
     };
 }
 
-fn entry_name(k: &PickedTrellis) -> &'static str {
+fn entry_name(k: &PickedTrellis) -> PtrPick {
     let k2 = is_k2_form(k.bits, k.book);
     let book = if k.site.turned { k.book } else { u32::MAX };
     match k.bm {
@@ -99,22 +96,22 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
         Some(16) => pf_entry!(2, k2, book, k.bits),
         Some(_) => pf_entry!(4, k2, book, k.bits),
         None => match (k2, book, k.bits) {
-            (true, _, 9) => "ptr_k4p5_gen",
-            (true, _, 10) => "ptr_k5_gen",
-            (true, _, 12) => "ptr_k6_gen",
-            (true, _, _) => "ptr_k2_gen",
-            (false, 2, 6) => "ptr_k3_pmcgx_t",
-            (false, 2, 8) => "ptr_k4_pmcgx_t",
-            (false, 2, _) => "ptr_pmcgx_t",
-            (false, b, bits) => book_k_entry!(["ptr_"], "_t", b, bits, "ptr_gen"),
+            (true, _, 9) => PtrPick::any("ptr_k4p5_gen"),
+            (true, _, 10) => PtrPick::any("ptr_k5_gen"),
+            (true, _, 12) => PtrPick::any("ptr_k6_gen"),
+            (true, _, _) => PtrPick::any("ptr_k2_gen"),
+            (false, 2, 6) => PtrPick::hand("ptr_k3_pmcgx_t"),
+            (false, 2, 8) => PtrPick::hand("ptr_k4_pmcgx_t"),
+            (false, 2, _) => PtrPick::hand("ptr_pmcgx_t"),
+            (false, b, bits) => PtrPick::or_any(book_k_entry!(["ptr_"], "_t", b, bits), "ptr_gen"),
         },
     }
 }
 
 fn picked_source(k: &PickedTrellis) -> Source {
-    let entry = entry_name(k);
+    let p = entry_name(k);
     let spec_k2 = k.bm.is_some() && is_k2_spec(k.bits, k.book);
-    let mut defs = k.dk.defs(entry, k.bm, spec_k2);
+    let mut defs = k.dk.defs(p, k.bm, spec_k2);
     if let Some((def, _, _)) = wide_k2_def(&[(k.bits, k.book)]) {
         defs.push((def, 1));
     }
@@ -140,7 +137,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
         defs.push(("MMA_ONLY_NT", nt));
     }
     let s = &k.site;
-    trellis_source_with(entry, io_defs(defs, s.x_bf16, s.y_bf16, s.o_bf16))
+    trellis_source_with(p.entry, io_defs(defs, s.x_bf16, s.y_bf16, s.o_bf16))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]

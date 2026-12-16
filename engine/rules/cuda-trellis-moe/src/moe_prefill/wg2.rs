@@ -1,6 +1,6 @@
 //! WG2 BM=128 Blackwell MXFP8 MoE prefill helpers.
 
-use crate::{is_k2_form, wide_k2_def};
+use crate::{Pick, is_k2_form, wide_k2_def};
 use tessera_device::{Backend, needs};
 use tessera_lower::{Load, Needs};
 
@@ -161,11 +161,12 @@ pub(super) const PF_FAST: [PfFast; 25] = pf_fast![
     (6, 5, "k1p25_q7x", 640)
 ];
 
-const PF_FALLBACK: [[[&str; 2]; 5]; 4] = [
-    pf_fast!(@row "gen"),
-    pf_fast!(@row "pmcgx"),
-    pf_fast!(@row "mul1"),
-    pf_fast!(@row "q7x"),
+/// Fallback entries with the one book each runs.
+const PF_FALLBACK: [(u32, [[&str; 2]; 5]); 4] = [
+    (0, pf_fast!(@row "gen")),
+    (2, pf_fast!(@row "pmcgx")),
+    (1, pf_fast!(@row "mul1")),
+    (6, pf_fast!(@row "q7x")),
 ];
 const PF_K2: [[[&str; 2]; 5]; 4] = [
     pf_fast!(@row "k2"),
@@ -175,12 +176,7 @@ const PF_K2: [[[&str; 2]; 5]; 4] = [
 ];
 
 /// Entry `slot` (fc1, fc1f1, fc1f2, dn1, dn2) for `codes`.
-pub(crate) fn pf_pick(
-    slot: usize,
-    codes: &[(u32, u32)],
-    mx8: bool,
-    bm: usize,
-) -> (&'static str, bool, usize) {
+pub(crate) fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> Pick {
     let pick = |pair: [&'static str; 2]| pair[usize::from(!mx8)];
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
@@ -191,38 +187,29 @@ pub(crate) fn pf_pick(
         } else {
             wide.map_or(2048, |w| w.2)
         };
-        let names = PF_K2[wide.map_or(0, |w| w.1 + 1)];
-        return (names[slot][0], true, pf_smem(slot, false, bm, ww));
+        let entry = PF_K2[wide.map_or(0, |w| w.1 + 1)][slot][0];
+        return Pick::k2_gen(entry, pf_smem(slot, false, bm, ww));
     }
     if uniform && let Some((_, names, ww)) = PF_FAST.iter().find(|f| f.0 == (book, k2)) {
-        return (pick(names[slot]), false, pf_smem(slot, mx8, bm, *ww));
+        return Pick::new(
+            pick(names[slot]),
+            pf_smem(slot, mx8, bm, *ww),
+            book,
+            Some(k2),
+        );
     }
-    let pm = if codes.iter().all(|&(_, b)| b == 2) {
-        1
-    } else if codes.iter().all(|&(_, b)| b == 6) {
-        3
-    } else {
-        2 * usize::from(codes.iter().all(|&(_, b)| b == 1))
-    };
-    let e = pick(PF_FALLBACK[pm][slot]);
-    (e, false, pf_smem(slot, mx8, bm, 2048))
+    let one_book = |f: &(u32, _)| codes.iter().all(|&(_, b)| b == f.0);
+    let pm = PF_FALLBACK[1..].iter().position(one_book);
+    let (book, names) = PF_FALLBACK[pm.map_or(0, |i| i + 1)];
+    Pick::new(pick(names[slot]), pf_smem(slot, mx8, bm, 2048), book, None)
 }
 
-/// Appends compile-time book/width pruning defines for `entry`.
-pub(crate) fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
-    let base = entry.strip_suffix("_f16").unwrap_or(entry);
-    let fast = PF_FAST.iter().find(|f| f.1.iter().any(|n| n[0] == base));
-    let (book, k2) = match fast {
-        Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
-        None if base.ends_with("_mul1") => (1, None),
-        None if base.ends_with("_pmcgx") => (2, None),
-        None if base.ends_with("_q7x") => (6, None),
-        None => (0, None),
-    };
-    defs.push(("PF_ONLY_BOOK", book));
-    if let Some(k2) = k2 {
+/// Appends compile-time book/width pruning defines for `p`.
+pub(crate) fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, p: Pick) {
+    defs.push(("PF_ONLY_BOOK", p.book));
+    if let Some(k2) = p.k2 {
         defs.push(("PF_ONLY_K2", k2));
-        if book != 6 {
+        if p.book != 6 {
             defs.push(("PF_ONLY_K", k2 / 2));
         }
     }

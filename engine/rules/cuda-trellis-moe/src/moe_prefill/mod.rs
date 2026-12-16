@@ -8,8 +8,8 @@ use self::wg2::{
 };
 pub(crate) use self::wg2::{pf_pick, push_pf_prune};
 use super::{
-    cast_kernel, dtr_needs, elem, group_draft, is_q7x, max_tiles, meta_len, mx8_codes, pre_len,
-    pre_needs, sm_arch, wide_k2_def,
+    Pick, cast_kernel, dtr_needs, elem, group_draft, is_q7x, max_tiles, meta_len, mx8_codes,
+    pre_len, pre_needs, sm_arch, wide_k2_def,
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
@@ -169,7 +169,7 @@ fn bit(cond: bool, mask: u32) -> u32 {
 #[launch(
     name = if self.b.mx8 { "picked_trellis_pf_prep2" } else { "picked_trellis_pf_prep2_f16" },
     order = Order::PerConfig,
-    source = pf_source(1, (if self.b.mx8 { "pf_prep2" } else { "pf_prep2_f16" }, false, 0), &[], self.b, 0, None),
+    source = pf_source(1, Pick::new(if self.b.mx8 { "pf_prep2" } else { "pf_prep2_f16" }, 0, 0, None), &[], self.b, 0, None),
     launches = prep2_launches,
     load = prep2_load,
     load_key = tessera_lower::load_key((self.b.key(), self.hidden, self.repeat)),
@@ -240,7 +240,7 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
 
 fn pf_source(
     kind: usize,
-    (entry, k2_gen, _): (&'static str, bool, usize),
+    p: Pick,
     codes: &[(u32, u32)],
     b: PfBase,
     extra: u32,
@@ -261,7 +261,7 @@ fn pf_source(
     let (o, m) = (b.down_opts, b.mx8);
     add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
-    if kind > 1 && k2_gen {
+    if kind > 1 && p.k2_gen {
         let (k2, book) = codes[0];
         let same_b = codes.iter().all(|&(_, b)| b == book);
         let same_k = k2 != 0 && codes.iter().all(|&(k, _)| k == k2);
@@ -272,7 +272,7 @@ fn pf_source(
         add(same_b, "PF_K2_BOOK", book as usize);
         add(same_k, "PF_K2_BITS", k2 as usize);
     } else if kind > 1 {
-        push_pf_prune(&mut defs, entry);
+        push_pf_prune(&mut defs, p);
     }
     if let Some(ev) = b.evict.filter(|_| kind > 1) {
         defs.push(("PF_W_EVICT", ev as usize));
@@ -288,9 +288,9 @@ fn pf_source(
     if let Some(blk) = dn1_blk.filter(|_| kind == 3 && defs.iter().any(is_fast)) {
         defs.push(("PF_DN1_BLK", blk as usize));
     }
-    moe_prefill_source_with(entry, defs)
+    moe_prefill_source_with(p.entry, defs)
 }
-fn fc1_entry(k: &PfFc1) -> (&'static str, bool, usize) {
+fn fc1_entry(k: &PfFc1) -> Pick {
     pf_pick(k.fuse_prep as usize, &k.codes, k.b.mx8, k.b.bm)
 }
 fn fc1_key(k: &PfFc1) -> u64 {
@@ -302,7 +302,7 @@ fn fc1_key(k: &PfFc1) -> u64 {
     ))
 }
 fn fc1_needs(k: &PfFc1) -> Needs {
-    let bytes = fc1_entry(k).2;
+    let bytes = fc1_entry(k).smem;
     if k.b.wg2() {
         pf_wg2_needs(PF_WG2_FC1_STATIC, bytes)
     } else {
@@ -418,7 +418,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let th = k.b.threads();
-    let smem = fc1_entry(k).2
+    let smem = fc1_entry(k).smem
         + if k.b.wg2() {
             PF_WG2_FC1_STATIC
         } else {
@@ -437,7 +437,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         k.fp8_cost,
     )
 }
-fn down_entry(k: &PfDown) -> (&'static str, bool, usize) {
+fn down_entry(k: &PfDown) -> Pick {
     pf_pick(3 + usize::from(k.dual_ob), &[k.code], k.b.mx8, k.b.bm)
 }
 fn down_key(k: &PfDown) -> u64 {
@@ -454,7 +454,7 @@ fn down_key(k: &PfDown) -> u64 {
     ))
 }
 fn down_needs(k: &PfDown) -> Needs {
-    let bytes = down_entry(k).2;
+    let bytes = down_entry(k).smem;
     if k.b.wg2() {
         pf_wg2_needs(PF_WG2_DOWN_STATIC, bytes)
     } else {
@@ -591,7 +591,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
             across * tiles * th,
             th,
             k.ffn / BLOCK,
-            down_entry(k).2 + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC,
+            down_entry(k).smem + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC,
             if k.dual_ob { 4 } else { 2 } * k.b.bm * BLOCK * BLOCK / th,
         ],
         k.fp8_cost,

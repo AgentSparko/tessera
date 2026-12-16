@@ -1,6 +1,6 @@
 use super::moe_decode::{DecodeMoeTune, dec_pick, eff_split_k, pick_split_k, push_dec_prune};
 use super::moe_prefill::{PrefillMoeTune, pf_pick, push_pf_prune};
-use super::plan_target;
+use super::{Pick, plan_target};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
 use tessera_lower::{Pins, Tree};
@@ -55,13 +55,17 @@ fn scoped_moe_knobs() {
 }
 
 const PF_SLOTS: [&str; 5] = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];
-fn chk_prune(defs: &[(&str, usize)], pfx: &str, book: usize, k2: u32, want_k: Option<usize>) {
+type Prune = fn(&mut Vec<(&'static str, usize)>, Pick);
+/// Checks `p` and the defines `prune` gives it.
+fn chk_prune(p: Pick, want: &str, (prune, pfx): (Prune, &str), code: [u32; 2], k: Option<usize>) {
+    assert_eq!((p.entry, p.k2_gen), (want, false));
+    let mut defs = Vec::new();
+    prune(&mut defs, p);
     let g = |s| {
-        defs.iter()
-            .find(|d| d.0 == format!("{pfx}_{s}"))
-            .map(|d| d.1)
+        let name = format!("{pfx}_{s}");
+        defs.iter().find_map(|d| (d.0 == name).then_some(d.1))
     };
-    let want = (Some(book), Some(k2 as usize), want_k);
+    let want = (Some(code[0] as usize), Some(code[1] as usize), k);
     assert_eq!((g("ONLY_BOOK"), g("ONLY_K2"), g("ONLY_K")), want);
 }
 /// Uniform q7x and mul1-f16 decode and prefill entries.
@@ -69,21 +73,16 @@ fn chk_prune(defs: &[(&str, usize)], pfx: &str, book: usize, k2: u32, want_k: Op
 fn book_entries() {
     let chk_dec = |book: u32, k2: u32, tag: &str, want_k: Option<usize>| {
         for (slot, kind) in ["fc1", "down_s", "down_d"].iter().enumerate() {
-            let (e, gen_k2, _) = dec_pick(slot, &[(k2, book); 3]);
+            let p = dec_pick(slot, &[(k2, book); 3]);
             let want = format!("dec_{kind}_{tag}_v3");
-            assert_eq!((e, gen_k2), (want.as_str(), false));
-            let mut d = Vec::new();
-            push_dec_prune(&mut d, e);
-            chk_prune(&d, "DEC", book as usize, k2, want_k);
+            chk_prune(p, &want, (push_dec_prune, "DEC"), [book, k2], want_k);
         }
     };
     let chk_pf = |book: u32, k2: u32, mx8: bool, tag: &str, want_k: Option<usize>| {
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
-            let (e, gen_k2, _) = pf_pick(slot, &[(k2, book); 3], mx8, 64);
-            assert_eq!((e, gen_k2), (format!("{pfx}_{tag}").as_str(), false));
-            let mut d = Vec::new();
-            push_pf_prune(&mut d, e);
-            chk_prune(&d, "PF", book as usize, k2, want_k);
+            let p = pf_pick(slot, &[(k2, book); 3], mx8, 64);
+            let want = format!("{pfx}_{tag}");
+            chk_prune(p, &want, (push_pf_prune, "PF"), [book, k2], want_k);
         }
     };
     for (k4, tag) in [(3, "k0p75"), (4, "k1"), (5, "k1p25")] {
@@ -92,7 +91,8 @@ fn book_entries() {
             chk_pf(6, k4, mx8, &format!("{tag}_q7x{sfx}"), None);
         }
     }
-    assert_eq!(dec_pick(0, &[(3, 6), (5, 6), (4, 6)]).0, "dec_fc1_q7x_v3");
+    let q7x = dec_pick(0, &[(3, 6), (5, 6), (4, 6)]);
+    assert_eq!(q7x.entry, "dec_fc1_q7x_v3");
     for (k2, tag, pk2) in [
         (4u32, "k2", "k2"),
         (6, "k3", "k2"),
@@ -105,7 +105,7 @@ fn book_entries() {
         chk_pf(5, k2, true, &format!("{tag}_mul1f"), wk);
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
             let want = format!("{pfx}_{pk2}");
-            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64).0, want);
+            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64).entry, want);
         }
     }
     for (codes, want) in [
@@ -113,6 +113,6 @@ fn book_entries() {
         (&[(10, 5), (8, 3)], "dec_fc1_k5_gen_v3"),
         (&[(8, 5), (6, 5)], "dec_fc1_k2_gen_v3"),
     ] {
-        assert_eq!(dec_pick(0, codes).0, want);
+        assert_eq!(dec_pick(0, codes).entry, want);
     }
 }
