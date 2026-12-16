@@ -8,8 +8,9 @@ use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
-use tessera_lower::{Backend, Compute, Device, Knobs, Pins, Plan, Platform, Shape, Step, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, Plan, Platform, Shape, Step, lower};
 use tessera_metal_linear as _;
+use tessera_rule_cases::testing::{head_rows, tuned};
 use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -21,12 +22,6 @@ fn finished(k: u64, n: u64, finish: Finish) -> Graph {
 
 fn linear(k: u64, n: u64) -> Graph {
     finished(k, n, |_, product| product)
-}
-
-/// The first `rows` rows of `x`.
-fn head(x: &Tensor, rows: usize) -> Tensor {
-    let k = x.shape[1];
-    Tensor::f32(vec![rows, k], x.floats().unwrap()[..rows * k].to_vec())
 }
 
 /// The first `lanes_metal` step.
@@ -60,24 +55,27 @@ fn parity(
     weights: &[Tensor],
     x: &[Tensor],
     specs: &[&str],
-    threads: Option<usize>,
+    expect: Option<(usize, bool)>,
 ) {
     let want = run(g, weights, 0, x).unwrap();
     let rows = x[0].shape[0];
     for settings in runs() {
-        let mut device = Device::guess(&settings)
+        let device = Device::guess(&settings)
             .favoring("lanes_metal")
             .pinned(Pins::all(form));
-        for spec in specs {
-            device.knobs.parse(&format!("lanes_metal:{spec}")).unwrap();
-        }
+        let knobs: Vec<_> = specs.iter().map(|s| format!("lanes_metal:{s}")).collect();
+        let device = tuned(&device, &knobs);
         let plan = lower(g, 0, &[(Rows, rows as u64)], &device).unwrap();
         let names = names(&plan);
         let case = format!("{specs:?} {rows} rows {} on {settings:?}", form.name());
         if settings.gpu().is_none() || settings.gpu() == Some(Backend::Metal) {
             assert_eq!(names, [form.suffixed("lanes_metal")], "{case}");
-            if threads.is_some() {
-                assert_eq!(lanes_threads(&plan), threads, "{case}");
+            if let Some((threads, native)) = expect {
+                assert_eq!(lanes_threads(&plan), Some(threads), "{case}");
+                let entry = plan.steps[0].kernel.source().entry().to_string();
+                let bf16 = form.name() == BF16_FORM.name() && device.platform.limits.msl_bfloat;
+                let native = native && bf16 && settings.gpu().is_some();
+                assert_eq!(entry.starts_with("lm_mrow"), native, "{case}: {entry}");
             }
         } else {
             assert!(
@@ -111,9 +109,9 @@ fn lanes_metal_matches_cpu() {
         let w = noise(vec![n as usize, k as usize], &mut draws);
         for form in [BF16_FORM, F32_FORM] {
             let weights = [rounded(form, &w)];
-            let x_full = noise(vec![8, k as usize], &mut draws);
+            let x_full = [noise(vec![8, k as usize], &mut draws)];
             for rows in [1usize, 4, 8] {
-                parity(&g, form, &weights, &[head(&x_full, rows)], &[], None);
+                parity(&g, form, &weights, &head_rows(&x_full, rows), &[], None);
             }
         }
     }
@@ -133,13 +131,13 @@ fn lanes_metal_fuses_after() {
         let g = finished(k, n, fin);
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let weights = [rounded(BF16_FORM, &w)];
-        let x_full = noise(vec![9, k as usize], &mut draws);
+        let x_full = [noise(vec![9, k as usize], &mut draws)];
         let settings = host();
         let device = Device::guess(&settings)
             .favoring("lanes_metal")
             .pinned(Pins::all(BF16_FORM));
         for rows in [1usize, 4, 7, 8, 9] {
-            let x = [head(&x_full, rows)];
+            let x = head_rows(&x_full, rows);
             let want = run(&g, &weights, 0, &x).unwrap();
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
             assert_eq!(names(&plan), ["lanes_metal_bf16"]);
@@ -207,11 +205,11 @@ fn multi_row_exact() {
         let g = linear(k, n);
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let weights = [rounded(BF16_FORM, &w)];
-        let x16 = noise(vec![16, k as usize], &mut draws);
+        let x16 = [noise(vec![16, k as usize], &mut draws)];
         let row0 = |rows: usize| {
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), "lanes_metal_bf16");
-            let out = run_floats(plan, &settings, &weights, &[head(&x16, rows)]);
+            let out = run_floats(plan, &settings, &weights, &head_rows(&x16, rows));
             let bits = out.floats().unwrap()[..n as usize].iter();
             bits.map(|v| v.to_bits()).collect::<Vec<u32>>()
         };
@@ -229,9 +227,8 @@ fn multi_row_exact() {
 #[test]
 fn rejects_overflowing_k() {
     for k in [1u64 << 32, (u32::MAX as u64) - 3] {
-        if let Ok(plan) = lower(&linear(k, 1), 0, &[(Rows, 2)], &apple()) {
-            assert_eq!(lanes_threads(&plan), None, "lanes_metal accepted k={k}");
-        }
+        let plan = lower(&linear(k, 1), 0, &[(Rows, 2)], &apple()).unwrap();
+        assert_eq!(lanes_threads(&plan), None, "lanes_metal accepted k={k}");
     }
 }
 
@@ -242,27 +239,24 @@ fn knobs_override_schedule() {
     let at = |g: &Graph, rows: u64, dev: &Device| lower(g, 0, &[(Rows, rows)], dev).unwrap();
     // wide_simds overrides m=1 WideN threadgroup size (default 2*32=64 -> 4*32=128).
     assert_eq!(lanes_threads(&at(&g_wide, 1, &base_dev)), Some(64));
-    let mut tuned = base_dev.clone();
-    tuned.knobs.parse("lanes_metal:wide_simds=4").unwrap();
-    tuned.knobs.parse("lanes_metal:mrow_simds=8").unwrap();
-    tuned.knobs.parse("lanes_metal:max_rows=12").unwrap();
-    let p_wide = at(&g_wide, 1, &tuned);
+    let knobs = ["wide_simds=4", "mrow_simds=8", "max_rows=12"].map(|s| format!("lanes_metal:{s}"));
+    let knobbed = tuned(&base_dev, &knobs);
+    let p_wide = at(&g_wide, 1, &knobbed);
     assert_eq!(lanes_threads(&p_wide), Some(128));
     let s_wide = lanes_step(&p_wide).unwrap();
     let across = 3072usize.div_ceil(16);
     let grid = |across| Shape::grid((across, 1), 128);
     assert_eq!(s_wide.kernel.launches(s_wide)[0].shape, grid(across));
     // mrow_simds overrides m>1 WideN threadgroup size (default 4*32=128 -> 8*32=256).
-    assert_eq!(lanes_threads(&at(&g_wide, 4, &tuned)), Some(256));
+    assert_eq!(lanes_threads(&at(&g_wide, 4, &knobbed)), Some(256));
     // Under Bf16, max_rows=12 admits m=10 above the default 8.
     let bf16 = |dev: &Device| dev.clone().with_compute(Compute::Bf16);
     let lanes_at = |dev: &Device| lanes_threads(&at(&g_wide, 10, &bf16(dev))).is_some();
     assert!(!lanes_at(&base_dev), "default Bf16 cap should reject m=10");
-    assert!(lanes_at(&tuned), "max_rows=12 should accept m=10");
+    assert!(lanes_at(&knobbed), "max_rows=12 should accept m=10");
     // small_k and small_n shift regime thresholds.
-    let mut regime_dev = base_dev;
-    regime_dev.knobs.parse("lanes_metal:small_k=256").unwrap();
-    regime_dev.knobs.parse("lanes_metal:small_n=1024").unwrap();
+    let regime = ["small_k=256", "small_n=1024"].map(|s| format!("lanes_metal:{s}"));
+    let regime_dev = tuned(&base_dev, &regime);
     let p_sk = at(&linear(256, 1024), 1, &regime_dev);
     assert_eq!(lanes_threads(&p_sk), Some(128), "small_k=256");
     let p_sn = at(&linear(512, 1024), 1, &regime_dev);
@@ -273,18 +267,14 @@ fn knobs_override_schedule() {
 
 #[test]
 fn knobs_scoped_rows_chip() {
-    let mut knobs = Knobs::default();
-    for spec in [
+    let knobs = [
         "lanes_metal:wide_simds=8,rows=1,chip=apple9",
         "lanes_metal:mrow_simds=8,rows=4,chip=apple9",
         "lanes_metal:max_rows=20,rows=18..20,chip=apple9",
-    ] {
-        knobs.parse(spec).unwrap();
-    }
+    ];
     let g = linear(2304, 3072);
     let step_threads = |arch: &str, rows: u64| {
-        let mut dev = favoring_on(platform("metal", arch, &format!("Apple {arch}")));
-        dev.knobs = knobs.clone();
+        let dev = tuned(&favoring_on(platform("metal", arch, arch)), &knobs);
         lanes_threads(&lower(&g, 0, &[(Rows, rows)], &dev).unwrap())
     };
     // Matching (rows, chip) applies the scoped knob.
@@ -303,28 +293,29 @@ fn knobs_scoped_rows_chip() {
 #[test]
 fn knobs_tuned_parity() {
     let mut draws = Noise(137);
-    let cases: &[(usize, u64, u64, &[&str], usize)] = &[
+    type Case = (usize, u64, u64, &'static [&'static str], usize, bool);
+    let cases: &[Case] = &[
         // Tuned single-row WideN with wide_simds=8 and non-multiple N tail.
-        (1, 256, 771, &["wide_simds=8"], 256),
+        (1, 256, 771, &["wide_simds=8"], 256, false),
         // wide_single=1 and native m=3 with odd N tail.
-        (1, 256, 771, &["wide_single=1", "wide_simds=4"], 128),
-        (3, 256, 771, &["mrow_simds=4"], 128),
-        (5, 256, 771, &["mrow_simds=4"], 128),
-        (6, 256, 771, &["mrow_simds=4"], 128),
+        (1, 256, 771, &["wide_single=1", "wide_simds=4"], 128, false),
+        (3, 256, 771, &["mrow_simds=4"], 128, true),
+        (5, 256, 771, &["mrow_simds=4"], 128, true),
+        (6, 256, 771, &["mrow_simds=4"], 128, true),
         // Newly eligible m=18 with mrow_simds=8 and odd N tail.
-        (18, 256, 771, &["max_rows=20", "mrow_simds=8"], 256),
+        (18, 256, 771, &["max_rows=20", "mrow_simds=8"], 256, false),
         // Tuned small_n shifts n=771 into SmallN mode.
-        (1, 256, 771, &["small_n=1024"], 128),
+        (1, 256, 771, &["small_n=1024"], 128, false),
         // Tuned small_k shifts k=256 into SmallK mode.
-        (2, 256, 131, &["small_k=256"], 128),
+        (2, 256, 131, &["small_k=256"], 128, false),
     ];
-    for &(rows, k, n, specs, expect_threads) in cases {
+    for &(rows, k, n, specs, threads, native) in cases {
         let g = linear(k, n);
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let x = [noise(vec![rows, k as usize], &mut draws)];
         for form in [BF16_FORM, F32_FORM] {
             let weights = [rounded(form, &w)];
-            parity(&g, form, &weights, &x, specs, Some(expect_threads));
+            parity(&g, form, &weights, &x, specs, Some((threads, native)));
         }
     }
 }
@@ -346,13 +337,21 @@ fn cap_follows_matmul() {
         ("lanes_metal:max_rows=1,rows=16,chip=apple9", false),
         ("lanes_metal:max_rows=1,rows=2,chip=apple9", true),
     ] {
-        let mut d = favoring_on(platform("metal", "apple9", "apple9"));
-        d.knobs.parse(spec).unwrap();
+        let d = tuned(&favoring_on(platform("metal", "apple9", "apple9")), &[spec]);
         let steps = lower(&g, 0, &[(Rows, 16)], &d).unwrap().steps;
         assert_eq!(
             steps.iter().any(|s| s.rule == "lanes_metal"),
             want,
             "{spec}"
         );
+    }
+}
+
+#[test]
+fn rules_lack_other_backends() {
+    for r in tessera_lower::rule::rules() {
+        if r.module.starts_with("tessera_metal_linear::") {
+            assert_eq!(r.propose.lacks(), Backend::Metal.others(), "{}", r.name);
+        }
     }
 }

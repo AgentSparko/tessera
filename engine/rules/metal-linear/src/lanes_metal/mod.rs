@@ -532,4 +532,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
-tessera_lower::rule!("lanes_metal", propose);
+tessera_lower::rule!("lanes_metal", propose, lacks = LACKS);
