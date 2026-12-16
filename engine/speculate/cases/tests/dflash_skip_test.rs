@@ -457,6 +457,11 @@ fn glm53f_tree_verify() {
     tessera_speculate_cases::testing::run_glm53f_tree();
 }
 
+#[test]
+fn bailing_tree_verify() {
+    tessera_speculate_cases::testing::run_bailing_tree();
+}
+
 /// Target hooks shim starting a paged pool below `max_pages`.
 struct DynamicKvHooks<'a> {
     inner: &'a mut tessera_engine::Engine,
@@ -857,4 +862,65 @@ fn tp_spec_kv_resize() {
         assert!(err_l.is_err() && err_f.is_err());
         assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
     }
+}
+
+#[test]
+fn bailing_tree_entries() {
+    use tessera_engine::bailing::{Config, Mixing, Moe, RotatedMoe, stepper};
+    use tessera_graph::{Entry, EntryKind, Role, verify};
+    let role = |e: &Entry, r: Role| e.inputs.iter().any(|p| p.role == r);
+    let out = |e: &Entry, r: Role| e.outputs.iter().any(|o| o.role == r);
+    let mut c = Config::small();
+    c.base.stack.taps = vec![1, 2];
+    let plain = stepper::<Moe>(&c);
+    verify(&plain).unwrap();
+    assert!(!plain.entries.iter().any(|e| role(e, Role::TreeMeta)));
+    assert!(!plain.entries.iter().any(|e| role(e, Role::CompactSrc)));
+    c.base.tree_verify = true;
+    for g in [stepper::<Moe>(&c), stepper::<RotatedMoe>(&c), {
+        let mut n = Config::small();
+        (n.base.stack.taps, n.base.tree_verify) = (vec![], true);
+        stepper::<Moe>(&n)
+    }] {
+        verify(&g).unwrap();
+        let tree = g
+            .entries
+            .iter()
+            .find(|e| role(e, Role::TreeMeta))
+            .expect("tree entry");
+        for r in [
+            Role::Tokens,
+            Role::Positions,
+            Role::Slots,
+            Role::RopePositions,
+            Role::TreeMeta,
+            Role::TreeParents,
+        ] {
+            assert!(role(tree, r), "{r:?}");
+        }
+        assert!(out(tree, Role::Tokens) && out(tree, Role::Logits));
+        let comp = g
+            .entries
+            .iter()
+            .find(|e| role(e, Role::CompactSrc))
+            .expect("compact entry");
+        assert!(role(comp, Role::Slots) && role(comp, Role::CompactDst));
+        let n_mla = c.layers.iter().filter(|&&k| k == Mixing::Mla).count();
+        let compact_outs = comp
+            .outputs
+            .iter()
+            .filter(|o| o.role == Role::CompactDst)
+            .count();
+        assert_eq!(compact_outs, n_mla);
+    }
+    let t = {
+        let mut n = Config::small();
+        (n.base.stack.taps, n.base.tree_verify) = (vec![1, 2], true);
+        stepper::<Moe>(&n)
+    };
+    assert!(t.entries.iter().any(|e| e.kind == EntryKind::Forward));
+    assert!(out(
+        t.entries.iter().find(|e| role(e, Role::TreeMeta)).unwrap(),
+        Role::Taps
+    ));
 }

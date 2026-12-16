@@ -28,7 +28,7 @@ pub use helpers::{
 };
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
-pub use tree::{run_glm53f_tree, run_tree_checks};
+pub use tree::{run_bailing_tree, run_glm53f_tree, run_tree_checks};
 pub use ttt::run_ttt_checks;
 
 use build::{Built, build, open_drafters, open_ranked, open_target};

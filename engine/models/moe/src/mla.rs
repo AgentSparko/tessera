@@ -267,9 +267,18 @@ pub struct Mla<R: Routed> {
 }
 
 /// One layer's kept KV cache and optional index keys.
-struct Cache {
-    kv: Kept,
+pub(crate) struct Cache {
+    pub(crate) kv: Kept,
     index: Option<Kept>,
+}
+
+/// Allocates one kept KV cache for a gated MLA layer.
+pub(crate) fn mla_cache(m: &Model) -> Cache {
+    let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
+    Cache {
+        kv: m.kept(kv_ty),
+        index: None,
+    }
 }
 
 /// The keys a layer reads.
@@ -831,6 +840,37 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     m.finish_many(&outs)
 }
 
+/// Gated low-rank attention with shared cache and tree mask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_attention_with(
+    m: &Model,
+    c: &Config,
+    (attn, gate): (&Attention, &Linear),
+    h: &Tensor,
+    positions: &Tensor,
+    rope_positions: &Tensor,
+    slots: Option<&Tensor>,
+    cache: Option<&Cache>,
+    tree_meta: Option<&Tensor>,
+) -> Tensor {
+    let owned = (slots.is_some() && cache.is_none()).then(|| mla_cache(m));
+    let slice = cache
+        .map(std::slice::from_ref)
+        .or_else(|| owned.as_ref().map(std::slice::from_ref));
+    let pass = Pass {
+        m,
+        c,
+        positions,
+        rope_positions,
+        tree_meta,
+        ple: None,
+        visual: None,
+        step: slots.zip(slice),
+        calib: CalibTaps::default(),
+    };
+    pass.mla(0, attn, h, Keys::All, Some(gate)).0
+}
+
 /// Low-rank attention with a sigmoid gate on each head.
 pub(crate) fn gated_attention(
     m: &Model,
@@ -840,25 +880,17 @@ pub(crate) fn gated_attention(
     positions: &Tensor,
     slots: Option<&Tensor>,
 ) -> Tensor {
-    let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
-    let caches = slots.map(|_| {
-        vec![Cache {
-            kv: m.kept(kv_ty.clone()),
-            index: None,
-        }]
-    });
-    let pass = Pass {
+    gated_attention_with(
         m,
         c,
+        (attn, gate),
+        h,
         positions,
-        rope_positions: positions,
-        tree_meta: None,
-        ple: None,
-        visual: None,
-        step: slots.zip(caches.as_deref()),
-        calib: CalibTaps::default(),
-    };
-    pass.mla(0, attn, h, Keys::All, Some(gate)).0
+        positions,
+        slots,
+        None,
+        None,
+    )
 }
 
 /// One cached MLA and MoE layer pass.

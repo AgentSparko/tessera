@@ -9,7 +9,7 @@ use tessera_engine_hooks::{Hooks, Pick, TapsBuf, VerifyOut};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::{Pins, Settings, form::F32_FORM, kept};
-use tessera_models::{dflash, glm53f, mla};
+use tessera_models::{bailing, dflash, glm53f, mla};
 use tessera_run_device::testing::runs;
 use tessera_speculate::Speculate;
 use tessera_testkit::{Noise, weights};
@@ -344,38 +344,32 @@ fn assert_decode_parity(eng: &mut Engine, reference: &mut Engine, start: u32, to
     }
 }
 
-fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt: &[u32]) {
-    let mut cfg = glm53f::Config::glm53f_small();
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 32);
-    (cfg.stack.taps, cfg.tree_verify) = (vec![1, 2], true);
-    let g = glm53f::stepper::<glm53f::Plain>(&cfg);
-    let (w, ctx) = (weights(&g, &mut Noise(37)), 32usize);
-    let recipe = Recipe {
-        kept: layout,
-        pins: Pins::all(F32_FORM),
-        ..Recipe::default()
-    };
+fn layout_rounds(
+    (g, w, ctx): (&Graph, &[Tensor], usize),
+    (recipe, settings): (&Recipe, &Settings),
+    prompt: &[u32],
+    tw: usize,
+) {
+    let base = prompt.len() as u32;
     let round1 = SpecTree {
         tokens: &[5, 12, 14, 1, 8, 6, 13],
         parents: &[-1, 0, 0, 1, 1, 2, 4],
         depths: &[0, 1, 1, 2, 2, 2, 3],
         accept: &[0, 1, 4, 6],
     };
-    let base = prompt.len() as u32;
-    let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
+    let mut eng = open_engine(g, w, ctx, recipe, settings);
     assert!(Hooks::has_tree_verify(&eng));
     eng.fill(&rows_at(prompt, 0)).unwrap();
     let (out, taps) = round1.step(&mut eng, base, Pick::Host, true);
     let VerifyOut::Logits(tl, vocab) = out else {
         panic!("expected host logits");
     };
-    let tw = cfg.stack.hidden as usize * cfg.stack.taps.len();
     let tt = taps.unwrap().into_host(eng.runner(), tw).unwrap();
     let branches: [&[usize]; 3] = [round1.accept, &[0, 1, 3], &[0, 2, 5]];
     let mut ref_a = None;
     for (bi, &path) in branches.iter().enumerate() {
         let bt: Vec<u32> = path.iter().map(|&i| round1.tokens[i]).collect();
-        let (re, rl, rt) = linear_ref((&g, &w, ctx), (&recipe, settings), (prompt, &bt), tw);
+        let (re, rl, rt) = linear_ref((g, w, ctx), (recipe, settings), (prompt, &bt), tw);
         for (d, &node) in path.iter().enumerate() {
             let le = max_diff(&tl[node * vocab..(node + 1) * vocab], &rl[d]);
             let te = max_diff(&tt[node * tw..(node + 1) * tw], &rt[d]);
@@ -385,17 +379,15 @@ fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt:
             ref_a = Some(re);
         }
     }
-    let mut top = open_engine(&g, &w, ctx, &recipe, settings);
+    let mut top = open_engine(g, w, ctx, recipe, settings);
     top.fill(&rows_at(prompt, 0)).unwrap();
     let VerifyOut::Ids(tids) = round1.step(&mut top, base, Pick::Top, false).0 else {
         panic!("expected greedy ids");
     };
     assert_eq!(tids, argmax_rows(&tl, vocab));
-    // Commit accepted branch A before compacting DSA KV cache.
     round1.commit(&mut eng, base);
     let mut ref_a = ref_a.unwrap();
     assert_decode_parity(&mut eng, &mut ref_a, base + 4, &[10, 15, 4, 7]);
-    // Run a second tree round across group boundaries.
     let b2 = base + 8;
     let round2 = SpecTree {
         tokens: &[2, 9, 3, 14, 1],
@@ -415,6 +407,21 @@ fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt:
     }
     round2.commit(&mut eng, b2);
     assert_decode_parity(&mut eng, &mut ref_a, b2 + 3, &[6, 11]);
+}
+
+fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt: &[u32]) {
+    let mut cfg = glm53f::Config::glm53f_small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 32);
+    (cfg.stack.taps, cfg.tree_verify) = (vec![1, 2], true);
+    let g = glm53f::stepper::<glm53f::Plain>(&cfg);
+    let (w, ctx) = (weights(&g, &mut Noise(37)), 32usize);
+    let recipe = Recipe {
+        kept: layout,
+        pins: Pins::all(F32_FORM),
+        ..Recipe::default()
+    };
+    let tw = cfg.stack.hidden as usize * cfg.stack.taps.len();
+    layout_rounds((&g, &w, ctx), (&recipe, settings), prompt, tw);
 }
 
 fn glm53f_shards() {
@@ -462,5 +469,138 @@ pub fn run_glm53f_tree() {
         glm53f_layout(&settings, &kept::PAGED16, &dense);
         glm53f_layout(&settings, kept::DENSE, &sparse);
         glm53f_layout(&settings, &kept::PAGED16, &sparse);
+    }
+}
+
+fn bailing_config() -> bailing::Config {
+    let mut cfg = bailing::Config::small();
+    (cfg.base.stack.max_seqs, cfg.base.stack.max_context) = (1, 32);
+    (cfg.base.stack.taps, cfg.base.tree_verify) = (vec![1, 2], true);
+    cfg
+}
+
+fn bailing_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt: &[u32]) {
+    let cfg = bailing_config();
+    let g = bailing::stepper::<bailing::Moe>(&cfg);
+    let (w, ctx) = (weights(&g, &mut Noise(59)), 32usize);
+    let recipe = Recipe {
+        kept: layout,
+        pins: Pins::all(F32_FORM),
+        ..Recipe::default()
+    };
+    let tw = cfg.base.stack.hidden as usize * cfg.base.stack.taps.len();
+    let base = prompt.len() as u32;
+    // Linear-chain tree verify matches sequential stepping row by row.
+    let chain = SpecTree {
+        tokens: &[5, 12, 14, 1, 8],
+        parents: &[-1, 0, 1, 2, 3],
+        depths: &[0, 1, 2, 3, 4],
+        accept: &[0, 1, 2, 3, 4],
+    };
+    let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
+    assert!(Hooks::has_tree_verify(&eng));
+    eng.fill(&rows_at(prompt, 0)).unwrap();
+    let (out, taps) = chain.step(&mut eng, base, Pick::Host, true);
+    let VerifyOut::Logits(tl, vocab) = out else {
+        panic!("expected host logits");
+    };
+    let tt = taps.unwrap().into_host(eng.runner(), tw).unwrap();
+    let (re, rl, rt) = linear_ref(
+        (&g, &w, ctx),
+        (&recipe, settings),
+        (prompt, chain.tokens),
+        tw,
+    );
+    for d in 0..chain.tokens.len() {
+        let le = max_diff(&tl[d * vocab..(d + 1) * vocab], &rl[d]);
+        let te = max_diff(&tt[d * tw..(d + 1) * tw], &rt[d]);
+        assert!(le <= 5e-4 && te <= 5e-4, "chain n={d}: l={le} t={te}");
+    }
+    let mut top = open_engine(&g, &w, ctx, &recipe, settings);
+    top.fill(&rows_at(prompt, 0)).unwrap();
+    let VerifyOut::Ids(tids) = chain.step(&mut top, base, Pick::Top, false).0 else {
+        panic!("expected greedy ids");
+    };
+    assert_eq!(tids, argmax_rows(&tl, vocab));
+    let _ = re;
+    layout_rounds((&g, &w, ctx), (&recipe, settings), prompt, tw);
+}
+
+fn bailing_dflash2(settings: &Settings, layout: &'static dyn kept::Layout) {
+    let ctx = 48usize;
+    let mut cfg = bailing::Config::small();
+    (cfg.base.stack.max_seqs, cfg.base.stack.max_context) = (1, ctx as u64);
+    (cfg.base.stack.taps, cfg.base.tree_verify) = (vec![1, 2, 3, 4], true);
+    let spec = target_spec(
+        cfg.base.stack.vocab,
+        cfg.base.stack.hidden,
+        cfg.base.stack.layers,
+        false,
+    );
+    let mut dc = dflash::Config::toy(&spec, 4, 0, 1, ctx as u64);
+    dc.causal = true;
+    dc.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    });
+    dc.selector = Some(dflash::SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let (tg, dg) = (
+        bailing::stepper::<bailing::Moe>(&cfg),
+        dflash::stepper::<Norm>(&dc),
+    );
+    let (tw, dw) = (weights(&tg, &mut Noise(61)), weights(&dg, &mut Noise(67)));
+    let pr = [3u32, 9, 4, 11, 2, 7];
+    let recipe = Recipe {
+        pins: Pins::all(F32_FORM),
+        kept: layout,
+        ..Recipe::default()
+    };
+    let run = |budget: usize, g: bool, cap: usize, r: Request| {
+        let (mut t, mut d) = (
+            open_engine(&tg, &tw, ctx, &recipe, settings),
+            open_drafter(&dg, &dw, ctx, 4, 0, settings),
+        );
+        d.set_causal(true);
+        assert!(t.has_tree_verify() && d.has_lattice());
+        let mut sp = Speculate::new(&mut t, &mut d)
+            .unwrap()
+            .with_knobs(knob(budget, g, cap));
+        let (evs, st) = spec_events(|e| sp.generate(r, e));
+        (collect_ids(&evs), lps(&evs), st.drafted)
+    };
+    let (gl, _, _) = run(0, false, 0, req(&pr, 10));
+    let (gt, _, gd) = run(12, false, 0, req(&pr, 10));
+    assert!(gd > 0 && gt == gl);
+    let sreq = || {
+        let mut r = req(&pr, 8);
+        r.sampling = Sampling {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 8,
+            min_p: 0.02,
+            seed: Some(42),
+            ..Sampling::default()
+        };
+        r.logprobs = Some(2);
+        r
+    };
+    let (cl, clp, _) = run(0, true, 500, sreq());
+    let (ct, ctp, cd) = run(12, true, 500, sreq());
+    assert!(cd > 0 && ct == cl);
+    assert!(clp.len() == ctp.len() && clp.iter().zip(&ctp).all(|(a, b)| (a - b).abs() <= 5e-4));
+}
+
+/// Verifies Ling-3.2-Flash KDA+MLA tree-verify parity, compaction, and DFlash2 drafting.
+pub fn run_bailing_tree() {
+    let dense = [3u32, 9, 4, 11, 2, 7];
+    for settings in runs() {
+        bailing_layout(&settings, kept::DENSE, &dense);
+        bailing_layout(&settings, &kept::PAGED16, &dense);
+        bailing_dflash2(&settings, kept::DENSE);
+        bailing_dflash2(&settings, &kept::PAGED16);
     }
 }

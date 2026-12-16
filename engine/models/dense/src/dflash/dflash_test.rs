@@ -209,3 +209,62 @@ fn d2t_stepper_runs() {
     assert_eq!(cands.len(), 12);
     assert!(cands.iter().all(|&id| id < 16));
 }
+
+/// Ling-3.2-Flash DFlash2 drafter config (`ling32-dflash2-cfgfix`).
+#[test]
+fn ling32_dflash2_reads_config() {
+    use super::{SelectorConfig, TargetSpec};
+    use tessera_models_core::keys::{Keys, Offered};
+    let json = r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","block_size":8,"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":157184,"num_target_layers":72,"tie_word_embeddings":false,"dtype":"bfloat16","rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":6000000,"rope_type":"default"},"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"cross_depth_mixer_layers":0,"mask_token_id":156894,"selector_rank":256,"selector_top_k":16,"target_layer_ids":[1,18,35,52,70]}}"#;
+    let target = TargetSpec {
+        vocab: 157_184,
+        hidden: 4096,
+        layers: 72,
+        tied: false,
+    };
+    let offer = Offered::parse("config.json", json).unwrap();
+    let mut keys = Keys::new(std::slice::from_ref(&offer));
+    let cfg = Config::read(&mut keys, &target, 1, 65_536);
+    keys.finish().unwrap();
+    assert_eq!(
+        (cfg.block_size, cfg.draft_len(), cfg.mask_token),
+        (8, 7, 156_894)
+    );
+    assert_eq!((cfg.target_hidden, cfg.tap_width()), (4096, 20_480));
+    assert_eq!(
+        (cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers),
+        (157_184, 4096, 5)
+    );
+    assert_eq!(
+        (
+            cfg.stack.heads,
+            cfg.kv_heads,
+            cfg.stack.head_dim,
+            cfg.stack.ffn
+        ),
+        (32, 8, 128, 12_288)
+    );
+    assert_eq!(
+        (cfg.rope_theta, cfg.eps, cfg.tied, cfg.causal),
+        (6_000_000.0, 1e-6, false, false)
+    );
+    assert_eq!(cfg.target_layers, vec![1, 18, 35, 52, 70]);
+    assert_eq!(cfg.tap_layers(), vec![2, 19, 36, 53, 71]);
+    assert_eq!(
+        cfg.conv,
+        Some(ConvConfig {
+            taps: 2,
+            group_size: 16
+        })
+    );
+    assert_eq!(
+        cfg.selector,
+        Some(SelectorConfig {
+            rank: 256,
+            top_k: 16,
+            svd_rank: None
+        })
+    );
+    assert!(cfg.sliding_window.is_none() && cfg.bridge.is_none() && cfg.markov.is_none());
+    tessera_graph::verify(&stepper::<Norm>(&cfg)).unwrap();
+}

@@ -55,7 +55,10 @@ const MLA: [(&str, &str); 7] = [
 ];
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if is_step && ask.overrides.uses_tree_verify() {
+        cfg.base.tree_verify = true;
+    }
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     streamed(
         offer,
@@ -74,7 +77,10 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    if cut.overrides.uses_tree_verify() {
+        cfg.base.tree_verify = true;
+    }
     let layers = cfg.base.stack.layers;
     from_streamed(
         cut,

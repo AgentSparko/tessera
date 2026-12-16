@@ -11,7 +11,8 @@ use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TOP_K, VOCAB};
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model,
-    Norm, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with, tokens,
+    Norm, Role, Size, Taps, Tensor, TensorType, Vector, Weights, mask_port, pick, step_ports_with,
+    tokens,
 };
 
 const WINDOW: DimName = DimName::named("Window");
@@ -381,8 +382,14 @@ struct Pass<'a> {
     m: &'a Model,
     c: &'a Config,
     positions: &'a Tensor,
-    /// When stepping: row slots, and each KDA layer's kept state.
-    step: Option<(&'a Tensor, Vec<KdaCache>)>,
+    /// RoPE logical positions. Equals `positions` outside tree verify.
+    rope_positions: &'a Tensor,
+    /// Optional `[Rows, 3]` tree ancestor mask for MLA tree verification.
+    tree_meta: Option<&'a Tensor>,
+    /// Optional `[Rows]` tree parent row indices for KDA/conv tree verification.
+    tree_parents: Option<&'a Tensor>,
+    /// When stepping: slots, KDA states, and MLA caches.
+    step: Option<(&'a Tensor, &'a [KdaCache], &'a [mla::Cache])>,
 }
 
 impl Pass<'_> {
@@ -395,14 +402,13 @@ impl Pass<'_> {
 
     fn kda(&self, slot: usize, w: &Kda, h: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
-        let step = self.step.as_ref().map(|(slots, caches)| {
+        let step = self.step.as_ref().map(|(slots, caches, _)| {
             let at = &caches[slot];
-            (
-                at.conv.each_ref(),
-                &at.state,
-                [*slots, self.positions],
-                None,
-            )
+            let (pos, parents) = match self.tree_parents {
+                Some(pa) => (self.rope_positions, Some(pa)),
+                None => (self.positions, None),
+            };
+            (at.conv.each_ref(), &at.state, [*slots, pos], parents)
         });
         let lead = self.lead();
         let heads = (&lead[..], [Heads, HeadDim]);
@@ -428,22 +434,26 @@ impl Pass<'_> {
     fn layer<E: ExpertSet>(&self, w: &Bailing<E>, l: usize, x: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
         let (slot, eps) = (c.slot(l), c.base.eps);
-        let slots = self.step.as_ref().map(|(s, _)| *s);
+        let slots = self.step.map(|(s, _, _)| s);
         let [attn] = m.composite(Composite::Attention, || match c.layers[l] {
             Mixing::Kda => {
                 let at = &w.kda[slot];
                 [self.kda(slot, at, &x.rms_norm(&at.norm, eps))]
             }
             Mixing::Mla => {
+                let mla_cache = self.step.map(|(_, _, mc)| &mc[slot]);
                 let at = (&w.mla[slot], &w.gate[slot]);
                 let h = x.rms_norm(&at.0.norm, eps);
-                [mla::gated_attention(
+                [mla::gated_attention_with(
                     m,
                     &c.base,
                     at,
                     &h,
                     self.positions,
+                    self.rope_positions,
                     slots,
+                    mla_cache,
+                    self.tree_meta,
                 )]
             }
         });
@@ -501,6 +511,9 @@ pub fn program<E: ExpertSet>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &positions,
+        rope_positions: &positions,
+        tree_meta: None,
+        tree_parents: None,
         step: None,
     };
     let (logits, _) = pass.logits(&w, &tokens, &[]);
@@ -523,32 +536,83 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         DType::F32,
     );
     let state_ty = TensorType::new([Seqs, Heads, HeadDim, HeadDim], DType::F32);
-    let mut caches = Vec::new();
+    let mut kda_caches = Vec::new();
     for _ in 0..c.count(Mixing::Kda) {
-        caches.push(KdaCache {
+        kda_caches.push(KdaCache {
             conv: std::array::from_fn(|_| m.kept(conv_ty.clone())),
             state: m.kept(state_ty.clone()),
         });
     }
+    let mla_caches: Vec<mla::Cache> = (0..c.count(Mixing::Mla))
+        .map(|_| mla::mla_cache(&m))
+        .collect();
     let pass = Pass {
         m: &m,
         c,
         positions: &pos,
-        step: Some((&slots, caches)),
+        rope_positions: &pos,
+        tree_meta: None,
+        tree_parents: None,
+        step: Some((&slots, &kda_caches, &mla_caches)),
     };
     let (logits, taps) = pass.logits(&w, &tok, &c.base.stack.taps);
-    let g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
-    if c.base.stack.taps.is_empty() {
+    let mut g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if !c.base.stack.taps.is_empty() {
+        // Shared unembed entry for the headless MTP drafter.
+        let [h_in] = m.entry(
+            EntryKind::Forward,
+            [port(Role::Taps, [Rows, Hidden], DType::F32)],
+        );
+        let head_logits = h_in.matmul(&w.head);
+        let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+        g = m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)]);
+    }
+    if !c.base.tree_verify {
         return g;
     }
-    // Shared unembed entry for the headless MTP drafter.
-    let [h_in] = m.entry(
-        EntryKind::Forward,
-        [port(Role::Taps, [Rows, Hidden], DType::F32)],
+    // Tree-mask verify entry sharing KDA states and MLA KV.
+    let mut tports = vec![
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::RopePositions, [Rows], DType::U32),
+        port(Role::TreeMeta, vec![Rows.into(), 3u64.into()], DType::U32),
+        port(Role::TreeParents, [Rows], DType::U32),
+    ];
+    if masked {
+        tports.push(mask_port());
+    }
+    let mut tins = m.entry_many(EntryKind::Step, &tports).into_iter();
+    let mut next = || tins.next().unwrap();
+    let [ttok, tkv, tslot, trope, tmeta, tparents] =
+        [next(), next(), next(), next(), next(), next()];
+    let tallowed = tins.next();
+    let tpass = Pass {
+        m: &m,
+        c,
+        positions: &tkv,
+        rope_positions: &trope,
+        tree_meta: Some(&tmeta),
+        tree_parents: Some(&tparents),
+        step: Some((&tslot, &kda_caches, &mla_caches)),
+    };
+    let (tlogits, ttaps) = tpass.logits(&w, &ttok, &c.base.stack.taps);
+    let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
+    // Snapshot KV compaction entry across all MLA KV caches.
+    let [cs, csrc, cdst] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::CompactSrc, [Rows], DType::U32),
+            port(Role::CompactDst, [Rows], DType::U32),
+        ],
     );
-    let head_logits = h_in.matmul(&w.head);
-    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
-    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
+    let compacts: Vec<Tensor> = mla_caches
+        .iter()
+        .map(|cache| m.compact_kept(&cache.kv, &cs, &csrc, &cdst))
+        .collect();
+    let outs: Vec<(Role, &Tensor)> = compacts.iter().map(|t| (Role::CompactDst, t)).collect();
+    m.finish_many(&outs)
 }
 
 tessera_models_core::traced!("bailing", Config::small, Config::ling32_flash, [RotatedMoe]);
