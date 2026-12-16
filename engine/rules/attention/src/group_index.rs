@@ -5,7 +5,7 @@ use tessera_codegen::prelude::*;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source, Step,
-    T, Tree, ZoneKind, sites, small,
+    T, Tree, ZoneKind, sites,
 };
 
 /// Compressed group pooling for whole-sequence and ragged modes.
@@ -258,7 +258,7 @@ fn pick_rows<const RAGGED: bool>(
     launches = pool_launches,
     commit = pool_commit,
     shape = Shape::Line(1),
-    load = pool_load,
+    load = step_pool_load,
     load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.g_form.name()))),
     unproven,
 )]
@@ -310,23 +310,32 @@ fn pool_accepts(k: &PoolStep, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn pool_source(k: &PoolStep) -> Source {
-    let [r, d, rp] = [k.ratio as u32, k.dim as u32, k.rope as u32];
-    let body = if k.ragged {
-        kept::attach(pool_groups_ir::<true>(r, d, rp, k.g_form), k.kept)
+/// Builds group-pooling kernel source for `kept` and `g_form`.
+pub fn pool_source_of(
+    ragged: bool,
+    (ratio, dim, rope): (usize, usize, usize),
+    kept: &'static dyn Layout,
+    g_form: &'static dyn Stored,
+) -> Source {
+    let [r, d, rp] = [ratio as u32, dim as u32, rope as u32];
+    let ir = if ragged {
+        pool_groups_ir::<true>(r, d, rp, g_form)
     } else {
-        kept::attach(pool_groups_ir::<false>(r, d, rp, k.g_form), k.kept)
+        pool_groups_ir::<false>(r, d, rp, g_form)
     };
-    let mode = if k.ragged { "rows" } else { "seq" };
-    let entry = format!(
-        "plan_group_pool_{mode}_{}_{}_{}_{}_{}",
-        k.kept.name(),
-        k.g_form.name(),
-        r,
-        d,
-        rp
-    );
-    Source::named(body, entry)
+    let mode = if ragged { "rows" } else { "seq" };
+    Source::named(
+        kept::attach(ir, kept),
+        format!(
+            "plan_group_pool_{mode}_{}_{}_{r}_{d}_{rp}",
+            kept.name(),
+            g_form.name()
+        ),
+    )
+}
+
+fn pool_source(k: &PoolStep) -> Source {
+    pool_source_of(k.ragged, (k.ratio, k.dim, k.rope), k.kept, k.g_form)
 }
 
 fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
@@ -339,10 +348,7 @@ fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
     if total == 0 {
         return Vec::new();
     }
-    let shape = match k.zone {
-        ZoneKind::Cpu => small(total),
-        _ => Shape::Line(total),
-    };
+    let shape = crate::group_plan::zone_shape(k.zone, total);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -386,23 +392,27 @@ const ROW_VECTORS: f64 = 4.0;
 const ROW_EXPONENTS: f64 = 2.0;
 
 /// Pool traffic for one launch: one thread per group.
-fn pool_load(k: &PoolStep, _: usize) -> Option<Load> {
-    let max_groups = (k.context / k.ratio).max(1);
-    let threads = if k.ragged {
-        k.seqs
-    } else {
-        k.seqs * max_groups
-    };
+pub fn pool_load(
+    ragged: bool,
+    seqs: usize,
+    rows: usize,
+    context: usize,
+    ratio: usize,
+    dim: usize,
+    g_form: &dyn Stored,
+) -> Option<Load> {
+    let max_groups = (context / ratio).max(1);
+    let threads = if ragged { seqs } else { seqs * max_groups };
     if threads == 0 {
         return None;
     }
-    let trips = if k.ragged { k.rows.most() } else { 1 };
-    let fires = if k.ragged { trips.div_ceil(k.ratio) } else { 1 };
-    let raw = (threads * trips * k.ratio * 2 * k.dim * 4) as f64;
-    let kv = if k.ragged {
-        trips as f64 * k.dim as f64 * 8.0
+    let trips = if ragged { rows } else { 1 };
+    let fires = if ragged { trips.div_ceil(ratio) } else { 1 };
+    let raw = (threads * trips * ratio * 2 * dim * 4) as f64;
+    let kv = if ragged {
+        trips as f64 * dim as f64 * 8.0
     } else {
-        k.seqs as f64 * k.rows.most() as f64 * k.dim as f64 * 8.0
+        seqs as f64 * rows as f64 * dim as f64 * 8.0
     };
     Some(Load {
         threads,
@@ -417,10 +427,22 @@ fn pool_load(k: &PoolStep, _: usize) -> Option<Load> {
             ..Ops::default()
         },
         reads: vec![kv, kv, raw],
-        written: 2.0 * raw + threads as f64 * (fires * k.dim) as f64 * form_bytes(k.g_form),
+        written: 2.0 * raw + threads as f64 * (fires * dim) as f64 * form_bytes(g_form),
         flight: 16.0,
         ..Load::default()
     })
+}
+
+fn step_pool_load(k: &PoolStep, _: usize) -> Option<Load> {
+    pool_load(
+        k.ragged,
+        k.seqs,
+        k.rows.most(),
+        k.context,
+        k.ratio,
+        k.dim,
+        k.g_form,
+    )
 }
 
 /// Scoring and top-k selection step for compressed group indexing.
@@ -512,10 +534,7 @@ fn pick_source(k: &PickStep) -> Source {
 fn pick_launches(k: &PickStep, step: &Step) -> Vec<Launch> {
     let total = k.total_rows.most();
     let max_groups = k.context / k.ratio;
-    let shape = match k.zone {
-        ZoneKind::Cpu => small(total),
-        _ => Shape::Line(total),
-    };
+    let shape = crate::group_plan::zone_shape(k.zone, total);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -544,32 +563,35 @@ fn pick_launches(k: &PickStep, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Wide loads one pick thread moves per group.
-const SCORE_VECTORS: f64 = 8.0;
-
 /// Pick traffic for one launch: one thread per row.
-fn pick_load(k: &PickStep, _: usize) -> Option<Load> {
-    let rows = k.total_rows.most().max(1);
-    let max_groups = (k.context / k.ratio).max(1);
-    let r = rows as f64;
-    let dim = k.dim as f64;
-    let groups = max_groups as f64;
-    let bytes = r * groups * dim * form_bytes(k.g_form);
+pub fn score_load(
+    rows: usize,
+    max_groups: usize,
+    [heads, dim, cand_topk]: [usize; 3],
+    g_form: &'static dyn Stored,
+) -> Option<Load> {
+    let (r, d, g) = (rows as f64, dim as f64, max_groups as f64);
+    let trip = Ops {
+        loads: 8.0,
+        stores: 1.0,
+        width: 16.0,
+        ..Ops::default()
+    };
     Some(Load {
         threads: rows,
         group: 256.min(rows),
-        trips: groups,
-        trip: Ops {
-            loads: SCORE_VECTORS,
-            stores: 1.0,
-            width: 16.0,
-            ..Ops::default()
-        },
-        reads: vec![bytes, r * k.heads as f64 * dim * 4.0],
-        written: r * groups * 4.0 + r * k.cand_topk as f64 * 4.0,
+        trips: g,
+        trip,
+        reads: vec![r * g * d * form_bytes(g_form), r * heads as f64 * d * 4.0],
+        written: r * g * 4.0 + r * cand_topk as f64 * 4.0,
         flight: 16.0,
         ..Load::default()
     })
+}
+
+fn pick_load(k: &PickStep, _: usize) -> Option<Load> {
+    let (r, g) = (k.total_rows.most().max(1), (k.context / k.ratio).max(1));
+    score_load(r, g, [k.heads, k.dim, k.cand_topk], k.g_form)
 }
 
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -626,40 +648,20 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kept,
         g_form,
     };
-    let base_reads = [
-        Read::Node(kv),
-        Read::Node(kg),
-        Read::Node(ape),
-        Read::Node(kn),
-    ];
     match site.state {
-        Some(([rk, gk], slots)) => {
-            let mut pool_reads = base_reads.to_vec();
-            pool_reads.extend([
-                Read::Node(slots),
-                Read::Node(site.positions),
-                Read::Kept(gk),
-                Read::Kept(rk),
-            ]);
-            let d0 = Draft::new(pool, pool_reads, scores_len);
-            let d1 = Draft::new(
-                pick,
-                vec![
-                    Read::Node(q),
-                    Read::Node(hw),
-                    Read::Kept(gk),
-                    Read::Node(slots),
-                    Read::Node(site.positions),
-                    Read::Draft(0),
-                ],
-                site.out(),
-            );
-            Some(vec![d0, d1])
-        }
+        Some(state) => Some(crate::group_plan::group_drafts(
+            &site, state, pool, pick, scores_len,
+        )),
         None => {
             let grp_len = site.seqs * max_groups * site.dim;
-            let mut whole_reads = base_reads.to_vec();
-            whole_reads.extend([Read::Node(site.positions), Read::Node(site.positions)]);
+            let whole_reads = vec![
+                Read::Node(kv),
+                Read::Node(kg),
+                Read::Node(ape),
+                Read::Node(kn),
+                Read::Node(site.positions),
+                Read::Node(site.positions),
+            ];
             let d0 = Draft::new(pool, whole_reads.clone(), grp_len);
             let d1 = Draft::new(PoolStep { seqs: 0, ..pool }, whole_reads, scores_len);
             let d2 = Draft::new(

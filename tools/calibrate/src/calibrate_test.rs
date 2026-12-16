@@ -42,6 +42,7 @@ fn grid_reaches_rules() {
         "gated_resid",
         "group_index",
         "group_norm",
+        "group_tree_index",
         "kv_norm_scatter",
         "listed_split",
         "permute_join",

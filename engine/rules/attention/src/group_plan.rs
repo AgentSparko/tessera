@@ -2,7 +2,8 @@
 
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, sites,
+    Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, ZoneKind, sites,
+    small,
 };
 
 /// Score scratch floats that one batch of rows may fill.
@@ -265,40 +266,68 @@ pub fn auto_tiles(max_groups: usize, batch: usize, per_down: usize, blocks: usiz
         .clamp(32, 2048)
 }
 
+/// Launch shape for one portable CPU or GPU rule.
+pub fn zone_shape(zone: ZoneKind, total: usize) -> Shape {
+    if zone == ZoneKind::Cpu {
+        small(total)
+    } else {
+        Shape::Line(total)
+    }
+}
+
+fn pool_reads(s: &sites::GroupIndex, ([rk, gk], sl): ([u32; 2], T)) -> Vec<Read> {
+    let [_, _, kv, kg, ape, kn] = s.reads;
+    [kv, kg, ape, kn, sl, s.positions]
+        .into_iter()
+        .map(Read::Node)
+        .chain([Read::Kept(gk), Read::Kept(rk)])
+        .collect()
+}
+
 /// The pool draft, then the pick draft reading its scratch.
 pub fn group_drafts(
-    site: &sites::GroupIndex,
-    ([rk, gk], slots): ([u32; 2], T),
+    s: &sites::GroupIndex,
+    st @ ([_, gk], sl): ([u32; 2], T),
     pool: impl Kernel + 'static,
     pick: impl Kernel + 'static,
-    scratch_len: usize,
+    scratch: usize,
 ) -> Vec<Draft> {
-    let [q, hw, kv, kg, ape, kn] = site.reads;
-    let d0 = Draft::new(
-        pool,
-        vec![
-            Read::Node(kv),
-            Read::Node(kg),
-            Read::Node(ape),
-            Read::Node(kn),
-            Read::Node(slots),
-            Read::Node(site.positions),
-            Read::Kept(gk),
-            Read::Kept(rk),
-        ],
-        scratch_len,
-    );
-    let d1 = Draft::new(
-        pick,
-        vec![
-            Read::Node(q),
-            Read::Node(hw),
-            Read::Kept(gk),
-            Read::Node(slots),
-            Read::Node(site.positions),
-            Read::Draft(0),
-        ],
-        site.out(),
-    );
-    vec![d0, d1]
+    let [q, hw, ..] = s.reads;
+    let r1 = vec![
+        Read::Node(q),
+        Read::Node(hw),
+        Read::Kept(gk),
+        Read::Node(sl),
+        Read::Node(s.positions),
+        Read::Draft(0),
+    ];
+    vec![
+        Draft::new(pool, pool_reads(s, st), scratch),
+        Draft::new(pick, r1, s.out()),
+    ]
+}
+
+/// Tree-verify pool and pick drafts reading scratch and tree inputs.
+pub fn tree_drafts(
+    s: &sites::GroupIndex,
+    st @ ([rk, gk], sl): ([u32; 2], T),
+    [kv_pos, pa]: [T; 2],
+    pool: impl Kernel + 'static,
+    pick: impl Kernel + 'static,
+    scratch: usize,
+) -> Vec<Draft> {
+    let mut r1: Vec<Read> = s.reads.into_iter().map(Read::Node).collect();
+    r1.extend([
+        Read::Kept(gk),
+        Read::Kept(rk),
+        Read::Node(sl),
+        Read::Node(s.positions),
+        Read::Node(kv_pos),
+        Read::Node(pa),
+        Read::Draft(0),
+    ]);
+    vec![
+        Draft::new(pool, pool_reads(s, st), scratch),
+        Draft::new(pick, r1, s.out()),
+    ]
 }

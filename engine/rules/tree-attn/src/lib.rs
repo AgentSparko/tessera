@@ -6,6 +6,7 @@ mod cuda_compact;
 mod cuda_gqa;
 mod cuda_indexer;
 mod cuda_mla;
+mod group_tree;
 
 /// Builds `[Rows, 3]` tree masks `[base, lo, hi]` from parents.
 pub fn tree_meta(base: u32, parents: &[i32]) -> Vec<u32> {
