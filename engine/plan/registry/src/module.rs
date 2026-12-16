@@ -139,8 +139,9 @@ tessera_registry::registry! {
     pub static HEADERS: ByName<Header>;
 }
 
-tessera_registry::adopt! {
-    pub static BASES: ByName<Base>, key |b| b.key();
+tessera_registry::registry! {
+    /// Every kernel base, by kernel name.
+    pub static BASES: ByName<Base>;
 }
 
 tessera_registry::registry! {
@@ -509,12 +510,10 @@ pub fn faults() -> Vec<String> {
     if !out.is_empty() {
         return out;
     }
+    out.extend(tessera_registry::entry_faults(&BASES));
     let mut bases = Vec::new();
     for b in BASES.iter() {
         let key = b.key();
-        if bases.contains(&key) {
-            out.push(format!("{key} has two bases"));
-        }
         for d in b.defines {
             if !MODULES.iter().any(|m| m.key() == key && m.uses(d.define)) {
                 out.push(format!("{key}: every text omits {}", d.define));
@@ -704,17 +703,15 @@ macro_rules! kernel_base {
         }
         entries { $({ $($entry:tt)* })* }
     ) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::module::BASES)]
-                static BASE: $crate::module::Base = $crate::module::Base {
-                    krate: $crate::module::home(file!()),
-                    file: file!(),
-                    defines: &DEFINES,
-                    entries: ENTRIES,
-                };
+        $crate::register! {
+            [$crate::module::BASES]: ByName<$crate::module::Base>,
+            $kernel => $crate::module::Base {
+                krate: $crate::module::home(file!()),
+                file: file!(),
+                defines: &DEFINES,
+                entries: ENTRIES,
             }
-        };
+        }
         const _: () = assert!(
             $crate::module::same_text($kernel, $crate::module::stem(file!())),
             concat!("kernel \"", $kernel, "\" is not the file stem"),
