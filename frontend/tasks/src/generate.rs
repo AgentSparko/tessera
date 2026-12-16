@@ -148,18 +148,8 @@ impl Tokens for Generate {
 
 impl Chat for Generate {
     fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
-        self.render_with(messages, think, None)
-    }
-
-    fn render_with(
-        &self,
-        messages: &[Message],
-        think: bool,
-        reasoning_effort: Option<&str>,
-    ) -> Result<String, Error> {
         let options = RenderOptions {
             think: (!think).then_some(false),
-            reasoning_effort,
             ..RenderOptions::default()
         };
         self.render_options(messages, &options)

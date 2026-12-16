@@ -68,7 +68,7 @@ enum Kind {
 
 /// The recipe's `[config.pipeline]` table.
 #[derive(Clone)]
-struct Pipeline {
+pub(crate) struct Pipeline {
     kind: Kind,
     /// The text model's layers the transformer reads.
     layers: Vec<u64>,
@@ -103,7 +103,7 @@ fn kind(dir: &Path, config: &Overrides) -> Result<Kind, Error> {
 }
 
 impl Pipeline {
-    fn read(dir: &Path, config: &Overrides) -> Result<Self, Error> {
+    pub(crate) fn read(dir: &Path, config: &Overrides) -> Result<Self, Error> {
         let kind = kind(dir, config)?;
         let distilled = kind == Kind::Three || is_distilled(dir, config);
         let default_steps = match (kind, distilled) {
@@ -117,14 +117,22 @@ impl Pipeline {
             Kind::Three => (1..=8).map(|i| 4 * i).collect(),
         };
         let rows = if kind == Kind::Two { 512 } else { 1024 };
-        let read = config.read("pipeline", None, |k| Pipeline {
-            kind,
-            layers: k.or(&["text_layers"], layers),
-            rows: k.or(&["text_rows"], rows),
-            steps: k.or(&["steps"], default_steps),
-            guidance: k.or(&["guidance"], default_guidance),
-            shift: k.or(&["shift"], 6.93),
-            multiple: k.or(&["text_multiple"], 80),
+        let read = config.read("pipeline", None, |k| {
+            let p = Pipeline {
+                kind,
+                layers: k.or(&["text_layers"], layers),
+                rows: k.or(&["text_rows"], rows),
+                steps: k.or(&["steps"], default_steps),
+                guidance: k.or(&["guidance"], default_guidance),
+                shift: k.or(&["shift"], 6.93),
+                multiple: k.or(&["text_multiple"], 80),
+            };
+            for (key, value) in [("text_rows", p.rows), ("steps", p.steps)] {
+                if value == 0 {
+                    k.misfit(key, "must be positive");
+                }
+            }
+            p
         });
         let pipeline = read.map_err(|e| format!("klein [config.pipeline]:\n{e}"))?;
         if kind == Kind::Three && pipeline.guidance != 1.0 {

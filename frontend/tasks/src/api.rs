@@ -41,25 +41,12 @@ pub trait Tokens: Send + Sync {
 pub trait Chat: Send + Sync {
     fn render(&self, messages: &[Message], think: bool) -> Result<String, Error>;
 
-    fn render_with(
-        &self,
-        messages: &[Message],
-        think: bool,
-        _reasoning_effort: Option<&str>,
-    ) -> Result<String, Error> {
-        self.render(messages, think)
-    }
-
     fn render_options(
         &self,
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, Error> {
-        self.render_with(
-            messages,
-            options.think.unwrap_or(true),
-            options.reasoning_effort,
-        )
+        self.render(messages, options.think.unwrap_or(true))
     }
 
     fn render_multimodal(
