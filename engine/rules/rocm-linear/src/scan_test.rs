@@ -257,9 +257,10 @@ fn rocm_delta_parity() {
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), "rocm_delta_rows");
         if wy {
-            assert_eq!(
-                fixed_rocm(plan.steps[0].kernel.source()).0,
-                "rocm_delta_wy128"
+            let entry = fixed_rocm(plan.steps[0].kernel.source()).0;
+            assert!(
+                matches!(entry, "rocm_delta_wy64" | "rocm_delta_wy128"),
+                "unexpected WY entry {entry}"
             );
         }
         check_delta_steps(&g, plan, &settings, [seqs, rows], dims, &mut rng);

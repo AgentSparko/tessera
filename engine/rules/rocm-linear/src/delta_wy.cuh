@@ -9,7 +9,8 @@ namespace {
 constexpr u32 RWY_THREADS = 256u;
 constexpr u32 RWY_MIN_GROUPS = 1u;
 
-// Shared layout for 32-row, 128-V-col, 8-warp FP16 WMMA WY prefill.
+// Shared layout for 32-row VN-col FP16 WMMA WY prefill.
+template <u32 VN>
 struct alignas(16) RwySmem {
     u32 row_idx[32];
     u32 meta[8];
@@ -34,28 +35,29 @@ struct alignas(16) RwySmem {
                 struct {
                     _Float16 tb[32][32];
                     union {
-                        _Float16 vt[128][32];
+                        _Float16 vt[VN][32];
                         _Float16 ks[128][32];
                     } rhs;
                 } tw;
-                _Float16 s0[128][128];
+                _Float16 s0[VN][128];
             } aux;
         } b;
         struct {
-            _Float16 u[128][32];
+            _Float16 u[VN][32];
             _Float16 ks[128][32];
         } cd;
         struct {
             float q[128];
             float k[128];
-            float v[128];
-            float pred[2][128];
-            float out[2][128];
+            float v[VN];
+            float pred[2][VN];
+            float out[2][VN];
         } seq;
     } main;
 };
 
-static_assert(sizeof(RwySmem) == 60096u, "RwySmem size");
+static_assert(sizeof(RwySmem<128u>) == 60096u, "RwySmem<128> size");
+static_assert(sizeof(RwySmem<64u>) == 43712u, "RwySmem<64> size");
 
 #if defined(__GFX11__) || defined(__GFX12__)
 
@@ -98,18 +100,31 @@ TESSERA_FN void rwy_gemm_16x16(
     u32 l16 = lane & 15u;
     u32 ar = m0 + l16, br = n0 + l16;
     u32 swa = rwy_swiz<KA>(ar), swb = rwy_swiz<KB>(br);
+    if constexpr (K_LEN == 32u) {
+        rwy_f16 af0 = rwy_ld_frag<KA>(a[ar], swa, 0u, lane);
+        rwy_f16 bf0 = rwy_ld_frag<KB>(b[br], swb, 0u, lane);
+        rwy_f16 af1 = rwy_ld_frag<KA>(a[ar], swa, 16u, lane);
+        rwy_f16 bf1 = rwy_ld_frag<KB>(b[br], swb, 16u, lane);
+        acc = prim::mma_f16(acc, af0, bf0);
+        acc = prim::mma_f16(acc, af1, bf1);
+    } else {
 #pragma nounroll
-    for (u32 kk = 0u; kk < K_LEN; kk += 16u) {
-        rwy_f16 af = rwy_ld_frag<KA>(a[ar], swa, kk, lane);
-        rwy_f16 bf = rwy_ld_frag<KB>(b[br], swb, kk, lane);
-        acc = prim::mma_f16(acc, af, bf);
+        for (u32 kk = 0u; kk < K_LEN; kk += 16u) {
+            rwy_f16 af = rwy_ld_frag<KA>(a[ar], swa, kk, lane);
+            rwy_f16 bf = rwy_ld_frag<KB>(b[br], swb, kk, lane);
+            acc = prim::mma_f16(acc, af, bf);
+        }
     }
 }
 
-template <u32 MA, u32 KA, u32 NB, u32 KB, u32 K_LEN>
-TESSERA_FN void rwy_gemm_16x32(
-    rwy_f32 acc[2], const _Float16 a[MA][KA], const _Float16 b[NB][KB],
+template <u32 NT, u32 MA, u32 KA, u32 NB, u32 KB, u32 K_LEN>
+TESSERA_FN void rwy_gemm_16xN(
+    rwy_f32 acc[NT], const _Float16 a[MA][KA], const _Float16 b[NB][KB],
     u32 m0, u32 n0, u32 lane) {
+    if constexpr (NT == 1u) {
+        rwy_gemm_16x16<MA, KA, NB, KB, K_LEN>(acc[0], a, b, m0, n0, lane);
+        return;
+    }
     u32 l16 = lane & 15u;
     u32 ar = m0 + l16, br0 = n0 + l16, br1 = br0 + 16u;
     u32 swa = rwy_swiz<KA>(ar), swb0 = rwy_swiz<KB>(br0), swb1 = rwy_swiz<KB>(br1);
@@ -137,24 +152,29 @@ TESSERA_FN void rwy_gemm_16x32(
 }
 
 // Fuses W @ S0 and Q @ S0 with one S0 load.
-template <u32 MA, u32 KA, u32 NB, u32 KB, u32 K_LEN>
-TESSERA_FN void rwy_gemm_dual_16x32(
-    rwy_f32 acc1[2], rwy_f32 acc2[2],
+template <u32 NT, u32 MA, u32 KA, u32 NB, u32 KB, u32 K_LEN>
+TESSERA_FN void rwy_gemm_dual_16xN(
+    rwy_f32 acc1[NT], rwy_f32 acc2[NT],
     const _Float16 a1[MA][KA], const _Float16 a2[MA][KA], const _Float16 b[NB][KB],
     u32 m0, u32 n0, u32 lane) {
     u32 l16 = lane & 15u;
-    u32 ar = m0 + l16, br0 = n0 + l16, br1 = br0 + 16u;
-    u32 swa = rwy_swiz<KA>(ar), swb0 = rwy_swiz<KB>(br0), swb1 = rwy_swiz<KB>(br1);
+    u32 ar = m0 + l16, swa = rwy_swiz<KA>(ar);
+    u32 br[NT], swb[NT];
+#pragma unroll
+    for (u32 t = 0u; t < NT; t++) {
+        br[t] = n0 + t * 16u + l16;
+        swb[t] = rwy_swiz<KB>(br[t]);
+    }
 #pragma nounroll
     for (u32 kk = 0u; kk < K_LEN; kk += 16u) {
         rwy_f16 af1 = rwy_ld_frag<KA>(a1[ar], swa, kk, lane);
         rwy_f16 af2 = rwy_ld_frag<KA>(a2[ar], swa, kk, lane);
-        rwy_f16 bf0 = rwy_ld_frag<KB>(b[br0], swb0, kk, lane);
-        rwy_f16 bf1 = rwy_ld_frag<KB>(b[br1], swb1, kk, lane);
-        acc1[0] = prim::mma_f16(acc1[0], af1, bf0);
-        acc2[0] = prim::mma_f16(acc2[0], af2, bf0);
-        acc1[1] = prim::mma_f16(acc1[1], af1, bf1);
-        acc2[1] = prim::mma_f16(acc2[1], af2, bf1);
+#pragma unroll
+        for (u32 t = 0u; t < NT; t++) {
+            rwy_f16 bf = rwy_ld_frag<KB>(b[br[t]], swb[t], kk, lane);
+            acc1[t] = prim::mma_f16(acc1[t], af1, bf);
+            acc2[t] = prim::mma_f16(acc2[t], af2, bf);
+        }
     }
 }
 
@@ -228,11 +248,14 @@ TESSERA_FN void rwy_pack_k_scaled(
 }
 
 // Exact F32 fallback when WY inversion is unstable.
+template <u32 VN>
 TESSERA_FN void rwy_seq_chunk(
-    RwySmem& sm, rwy_f32 s_reg[4][2], const float* q, const float* k, const float* v,
+    RwySmem<VN>& sm, rwy_f32 s_reg[4][VN / 64u], const float* q, const float* k, const float* v,
     const float* decay, const float* rate, float* out, float scale,
     u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base,
     u32 cnt, u32 tid, u32 wm, u32 wn, u32 half, u32 l16) {
+    constexpr u32 NT = VN / 64u;
+    constexpr u32 W_SHIFT = (VN == 128u) ? 5u : 4u;
 #pragma unroll 1
     for (u32 step = 0u; step < cnt; step++) {
         u32 row = sm.row_idx[step];
@@ -243,13 +266,15 @@ TESSERA_FN void rwy_seq_chunk(
             u64 kq = (u64(row) * kv_heads + kh) * 128ull + tid;
             sm.main.seq.q[tid] = q[kq];
             sm.main.seq.k[tid] = k[kq];
+        }
+        if (tid < VN) {
             sm.main.seq.v[tid] = v[(u64(row) * heads + h) * width + v_base + tid];
         }
         prim::lds_barrier();
 
 #pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++) {
-            u32 vl = (wn << 5u) + (ni << 4u) + l16;
+        for (u32 ni = 0u; ni < NT; ni++) {
+            u32 vl = (wn << W_SHIFT) + (ni << 4u) + l16;
             float p = 0.0f;
 #pragma unroll
             for (u32 mi = 0u; mi < 4u; mi++) {
@@ -267,8 +292,8 @@ TESSERA_FN void rwy_seq_chunk(
         prim::lds_barrier();
 
 #pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++) {
-            u32 vl = (wn << 5u) + (ni << 4u) + l16;
+        for (u32 ni = 0u; ni < NT; ni++) {
+            u32 vl = (wn << W_SHIFT) + (ni << 4u) + l16;
             float pr = sm.main.seq.pred[0][vl] + sm.main.seq.pred[1][vl];
             float dv = b_val * (sm.main.seq.v[vl] - pr);
             float o = 0.0f;
@@ -287,7 +312,7 @@ TESSERA_FN void rwy_seq_chunk(
         }
         prim::lds_barrier();
 
-        if (tid < 128u) {
+        if (tid < VN) {
             float ov = sm.main.seq.out[0][tid] + sm.main.seq.out[1][tid];
             out[(u64(row) * heads + h) * width + v_base + tid] = ov * scale;
         }
@@ -316,28 +341,28 @@ TESSERA_FN void rwy_inv_step(
     }
 }
 
-#endif  // defined(__GFX11__) || defined(__GFX12__)
-
-}  // namespace
-
-// Chunkwise 32-row 8-warp FP16 WMMA WY prefill with F32 state.
-extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_delta_wy128(
+// Chunkwise 32-row FP16 WMMA WY prefill with VN-col tile.
+template <u32 VN>
+TESSERA_FN void rocm_delta_wy_body(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-#if defined(__GFX11__) || defined(__GFX12__)
-    u32 v_tiles = width >> 7u;
+    constexpr u32 NT = VN / 64u;
+    constexpr u32 V_SHIFT = (VN == 128u) ? 7u : 6u;
+    constexpr u32 W_SHIFT = (VN == 128u) ? 5u : 4u;
+
+    u32 v_tiles = width >> V_SHIFT;
     u32 sh = blockIdx.x / v_tiles;
     u32 s = sh / heads;
     u32 h = sh % heads;
-    u32 v_base = (blockIdx.x % v_tiles) << 7u;
+    u32 v_base = (blockIdx.x % v_tiles) << V_SHIFT;
     if (s >= seqs || rows == 0u) return;
 
     u32 kh = h / (heads / kv_heads);
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u, lane = tid & 31u;
 
-    alignas(16) __shared__ RwySmem sm;
+    alignas(16) __shared__ RwySmem<VN> sm;
     bool hit = false;
     for (u32 r = tid; r < rows; r += RWY_THREADS) {
         if (slots[r] == s) { hit = true; break; }
@@ -352,11 +377,13 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
     }
     prim::lds_barrier();
 
-    rwy_f32 s_reg[4][2];
+    rwy_f32 s_reg[4][NT];
 #pragma unroll
     for (u32 mi = 0u; mi < 4u; mi++) {
-        s_reg[mi][0] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
-        s_reg[mi][1] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (u32 ni = 0u; ni < NT; ni++) {
+            s_reg[mi][ni] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
+        }
     }
 
     while (sm.meta[7] < rows) {
@@ -422,7 +449,7 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
             action = sm.meta[2];
             u32 dup_r = sm.meta[3];
             if (dup_r != 0xFFFFFFFFu) {
-                if (tid < 128u) {
+                if (tid < VN) {
                     u64 dst = (u64(dup_r) * heads + h) * width + v_base + tid;
                     u32 pr = sm.meta[6];
                     out[dst] = (pr != 0xFFFFFFFFu)
@@ -448,22 +475,26 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
         if (action == 2u) {
 #pragma unroll
             for (u32 mi = 0u; mi < 4u; mi++) {
-                s_reg[mi][0] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
-                s_reg[mi][1] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (u32 ni = 0u; ni < NT; ni++) {
+                    s_reg[mi][ni] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
+                }
             }
         } else if (action == 1u) {
             u32 stid = rwy_pin(tid);
             u32 sw = stid >> 5u, sl = stid & 31u, shf = sl >> 4u, sl16 = sl & 15u;
             u32 swm = sw >> 2u, swn = sw & 3u;
-            u64 sb = u64(sh) * 128ull * u64(width) + u64(v_base) + u64((swn << 5u) + sl16);
+            u64 sb = u64(sh) * 128ull * u64(width) + u64(v_base) + u64((swn << W_SHIFT) + sl16);
 #pragma unroll
             for (u32 mi = 0u; mi < 4u; mi++) {
                 u32 d_base = (swm << 6u) + (mi << 4u);
 #pragma unroll
                 for (u32 e = 0u; e < 8u; e++) {
                     u64 ro = sb + u64(d_base + prim::wmma_row(shf, e)) * u64(width);
-                    s_reg[mi][0][e] = state[ro];
-                    s_reg[mi][1][e] = state[ro + 16u];
+#pragma unroll
+                    for (u32 ni = 0u; ni < NT; ni++) {
+                        s_reg[mi][ni][e] = state[ro + (ni << 4u)];
+                    }
                 }
             }
         }
@@ -518,9 +549,12 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
             *reinterpret_cast<uint2*>(&sm.buf_q[r][col]) =
                 make_uint2(rwy_pk(fq.x, fq.y), rwy_pk(fq.z, fq.w));
         }
+        constexpr u32 V_ITS = VN / 64u;
+        constexpr u32 VC_SHIFT = (VN == 128u) ? 5u : 4u;
+        constexpr u32 VC_MASK = (1u << VC_SHIFT) - 1u;
 #pragma unroll 1
-        for (u32 it = 0u; it < 2u; it++) {
-            u32 lin = ptid + (it << 8u), rp = lin >> 5u, c4 = lin & 31u;
+        for (u32 it = 0u; it < V_ITS; it++) {
+            u32 lin = ptid + (it << 8u), rp = lin >> VC_SHIFT, c4 = lin & VC_MASK;
             u32 rA = rp << 1u, rB = rA + 1u, d0 = c4 << 2u;
             float4 vA = (rA < cnt)
                 ? *reinterpret_cast<const float4*>(
@@ -631,7 +665,7 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
         if (rwy_block_or(bad, pwarp, plane, sm.wg_flag)) {
             u32 ftid = rwy_pin(tid);
             u32 fw = ftid >> 5u, fl = ftid & 31u;
-            rwy_seq_chunk(
+            rwy_seq_chunk<VN>(
                 sm, s_reg, q, k, v, decay, rate, out, scale,
                 heads, kv_heads, width, h, kh, v_base, cnt, ftid, fw >> 2u, fw & 3u, fl >> 4u,
                 fl & 15u);
@@ -639,16 +673,18 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
         }
 
         // Compute U = T_beta @ V and W = T_beta @ (exp_g * K).
-        rwy_f32 u_acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
-        rwy_gemm_16x32<32u, 32u, 128u, 32u, 32u>(
-            u_acc, sm.main.b.aux.tw.tb, sm.main.b.aux.tw.rhs.vt, pwm << 4u, pwn << 5u, plane);
+        rwy_f32 u_acc[NT];
+#pragma unroll
+        for (u32 ni = 0u; ni < NT; ni++) u_acc[ni] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
+        rwy_gemm_16xN<NT, 32u, 32u, VN, 32u, 32u>(
+            u_acc, sm.main.b.aux.tw.tb, sm.main.b.aux.tw.rhs.vt, pwm << 4u, pwn << W_SHIFT, plane);
         prim::lds_barrier();
 
         rwy_pack_k_scaled(sm.buf_k, sm.exp_g, sm.main.b.aux.tw.rhs.ks, ptid);
         prim::lds_barrier();
         {
             rwy_f32 wt[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
-            rwy_gemm_16x32<32u, 32u, 128u, 32u, 32u>(
+            rwy_gemm_16xN<2u, 32u, 32u, 128u, 32u, 32u>(
                 wt, sm.main.b.aux.tw.tb, sm.main.b.aux.tw.rhs.ks, pwm << 4u, pwn << 5u, plane);
             rwy_st_row<32u, 128u>(sm.main.b.lo.w, wt[0], pwm << 4u, pwn << 5u, plane);
             rwy_st_row<32u, 128u>(sm.main.b.lo.w, wt[1], pwm << 4u, (pwn << 5u) + 16u, plane);
@@ -662,58 +698,70 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++) {
             u32 dc = (pwm << 6u) + (mi << 4u);
-            rwy_st_col<128u, 128u>(sm.main.b.aux.s0, s_reg[mi][0], pwn << 5u, plane, dc);
-            rwy_st_col<128u, 128u>(sm.main.b.aux.s0, s_reg[mi][1], (pwn << 5u) + 16u, plane, dc);
+#pragma unroll
+            for (u32 ni = 0u; ni < NT; ni++) {
+                rwy_st_col<VN, 128u>(
+                    sm.main.b.aux.s0, s_reg[mi][ni], (pwn << W_SHIFT) + (ni << 4u), plane, dc);
+            }
         }
         prim::lds_barrier();
 #pragma unroll
-        for (u32 e = 0u; e < 8u; e++) {
-            u_acc[0][e] = -u_acc[0][e];
-            u_acc[1][e] = -u_acc[1][e];
+        for (u32 ni = 0u; ni < NT; ni++) {
+#pragma unroll
+            for (u32 e = 0u; e < 8u; e++) u_acc[ni][e] = -u_acc[ni][e];
         }
-        rwy_f32 o_acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
-        rwy_gemm_dual_16x32<32u, 128u, 128u, 128u, 128u>(
-            u_acc, o_acc, sm.main.b.lo.w, sm.buf_q, sm.main.b.aux.s0, pwm << 4u, pwn << 5u, plane);
+        rwy_f32 o_acc[NT];
+#pragma unroll
+        for (u32 ni = 0u; ni < NT; ni++) o_acc[ni] = (rwy_f32){0, 0, 0, 0, 0, 0, 0, 0};
+        rwy_gemm_dual_16xN<NT, 32u, 128u, VN, 128u, 128u>(
+            u_acc, o_acc, sm.main.b.lo.w, sm.buf_q, sm.main.b.aux.s0, pwm << 4u, pwn << W_SHIFT,
+            plane);
         prim::lds_barrier();
 #pragma unroll
         for (u32 e = 0u; e < 8u; e++) {
             float eg = sm.exp_g[(pwm << 4u) + prim::wmma_row(phalf, e)];
-            u_acc[0][e] = -u_acc[0][e];
-            u_acc[1][e] = -u_acc[1][e];
-            o_acc[0][e] *= eg;
-            o_acc[1][e] *= eg;
+#pragma unroll
+            for (u32 ni = 0u; ni < NT; ni++) {
+                u_acc[ni][e] = -u_acc[ni][e];
+                o_acc[ni][e] *= eg;
+            }
         }
 
         // Store U_new^T and pack (exp_last * K)^T in parallel.
-        rwy_st_col<128u, 32u>(sm.main.cd.u, u_acc[0], pwn << 5u, plane, pwm << 4u);
-        rwy_st_col<128u, 32u>(sm.main.cd.u, u_acc[1], (pwn << 5u) + 16u, plane, pwm << 4u);
+#pragma unroll
+        for (u32 ni = 0u; ni < NT; ni++) {
+            rwy_st_col<VN, 32u>(
+                sm.main.cd.u, u_acc[ni], (pwn << W_SHIFT) + (ni << 4u), plane, pwm << 4u);
+        }
         rwy_pack_k_scaled(sm.buf_k, sm.exp_last, sm.main.cd.ks, ptid);
         prim::lds_barrier();
 
         // Add intra-chunk output C @ U_new, write out, and update S.
-        rwy_gemm_16x32<32u, 32u, 128u, 32u, 32u>(
-            o_acc, sm.buf_c, sm.main.cd.u, pwm << 4u, pwn << 5u, plane);
-        u32 o_col = v_base + (pwn << 5u) + pl16;
+        rwy_gemm_16xN<NT, 32u, 32u, VN, 32u, 32u>(
+            o_acc, sm.buf_c, sm.main.cd.u, pwm << 4u, pwn << W_SHIFT, plane);
+        u32 o_col = v_base + (pwn << W_SHIFT) + pl16;
 #pragma unroll
         for (u32 e = 0u; e < 8u; e++) {
             u32 r = (pwm << 4u) + prim::wmma_row(phalf, e);
             if (r < cnt) {
                 u64 off = (u64(sm.row_idx[r]) * heads + h) * width + o_col;
-                out[off] = o_acc[0][e] * scale;
-                out[off + 16u] = o_acc[1][e] * scale;
+#pragma unroll
+                for (u32 ni = 0u; ni < NT; ni++) {
+                    out[off + (ni << 4u)] = o_acc[ni][e] * scale;
+                }
             }
         }
         float decay_last = sm.exp_g[31];
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++) {
 #pragma unroll
-            for (u32 e = 0u; e < 8u; e++) {
-                s_reg[mi][0][e] *= decay_last;
-                s_reg[mi][1][e] *= decay_last;
+            for (u32 ni = 0u; ni < NT; ni++) {
+#pragma unroll
+                for (u32 e = 0u; e < 8u; e++) s_reg[mi][ni][e] *= decay_last;
             }
             u32 mr = (pwm << 6u) + (mi << 4u);
-            rwy_gemm_16x32<128u, 32u, 128u, 32u, 32u>(
-                s_reg[mi], sm.main.cd.ks, sm.main.cd.u, mr, pwn << 5u, plane);
+            rwy_gemm_16xN<NT, 128u, 32u, VN, 32u, 32u>(
+                s_reg[mi], sm.main.cd.ks, sm.main.cd.u, mr, pwn << W_SHIFT, plane);
         }
         prim::lds_barrier();
     }
@@ -722,18 +770,52 @@ extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_d
         u32 ktid = rwy_pin(tid);
         u32 kw = ktid >> 5u, kl = ktid & 31u, khf = kl >> 4u, kl16 = kl & 15u;
         u32 kwm = kw >> 2u, kwn = kw & 3u;
-        u64 sb = u64(sh) * 128ull * u64(width) + u64(v_base) + u64((kwn << 5u) + kl16);
+        u64 sb = u64(sh) * 128ull * u64(width) + u64(v_base) + u64((kwn << W_SHIFT) + kl16);
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++) {
             u32 d_base = (kwm << 6u) + (mi << 4u);
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
                 u64 ro = sb + u64(d_base + prim::wmma_row(khf, e)) * u64(width);
-                keep[ro] = s_reg[mi][0][e];
-                keep[ro + 16u] = s_reg[mi][1][e];
+#pragma unroll
+                for (u32 ni = 0u; ni < NT; ni++) {
+                    keep[ro + (ni << 4u)] = s_reg[mi][ni][e];
+                }
             }
         }
     }
+}
+
+#endif  // defined(__GFX11__) || defined(__GFX12__)
+
+}  // namespace
+
+// Chunkwise 32-row FP16 WMMA WY prefill (128 V-cols).
+extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_delta_wy128(
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    rocm_delta_wy_body<128u>(
+        q, k, v, decay, rate, slots, positions, state, out, keep,
+        scale, seqs, heads, kv_heads, width, rows, store);
+#else
+    (void)q; (void)k; (void)v; (void)decay; (void)rate;
+    (void)slots; (void)positions; (void)state; (void)out; (void)keep;
+    (void)scale; (void)seqs; (void)heads; (void)kv_heads;
+    (void)width; (void)rows; (void)store;
+#endif
+}
+
+// Chunkwise 32-row FP16 WMMA WY prefill (64 V-cols).
+extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_delta_wy64(
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    rocm_delta_wy_body<64u>(
+        q, k, v, decay, rate, slots, positions, state, out, keep,
+        scale, seqs, heads, kv_heads, width, rows, store);
 #else
     (void)q; (void)k; (void)v; (void)decay; (void)rate;
     (void)slots; (void)positions; (void)state; (void)out; (void)keep;

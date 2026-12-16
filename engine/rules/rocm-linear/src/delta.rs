@@ -20,6 +20,7 @@ const CONV_SMEM: usize = (2 + CONV_V_WARPS) * 128 * 4 + 32;
 const WY_THREADS: usize = 256;
 const WY_MIN_ROWS: usize = 32;
 const WY128_SMEM: usize = 60_096;
+const WY64_SMEM: usize = 43_712;
 
 tessera_device::device_module!(
     pub(crate) rocm_delta_source = Rocm("rocm_delta.kernel", KERNEL, DELTA_LOCAL)
@@ -62,9 +63,9 @@ static ROCM_DELTA: DeltaKernels = DeltaKernels {
     guess = GUESS * 0.125,
     accepts = wy_accepts,
     emits = f32_only,
-    needs = wy_needs(),
+    needs = wy_needs(self.v_tile),
     order = Order::PerConfig,
-    source = rocm_delta("rocm_delta_wy128"),
+    source = rocm_delta(if self.v_tile == 64 { "rocm_delta_wy64" } else { "rocm_delta_wy128" }),
     launches = wy_launches,
     commit = wy_commit,
     no_spare,
@@ -72,6 +73,7 @@ static ROCM_DELTA: DeltaKernels = DeltaKernels {
 struct RocmDeltaWy {
     site: sites::Delta,
     keeping: Keeping,
+    v_tile: usize,
 }
 
 fn wy_accepts(_: &RocmDeltaWy, input: usize, form: &dyn Stored) -> bool {
@@ -81,10 +83,10 @@ fn wy_accepts(_: &RocmDeltaWy, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn wy_needs() -> Needs {
+fn wy_needs(v_tile: usize) -> Needs {
     Needs {
         lanes: 32,
-        group_bytes: WY128_SMEM,
+        group_bytes: if v_tile == 64 { WY64_SMEM } else { WY128_SMEM },
         group_threads: WY_THREADS,
         tile: true,
         compiler: true,
@@ -108,7 +110,7 @@ fn wy_launches(k: &RocmDeltaWy, step: &Step) -> Vec<Launch> {
     args.push(Arg::size(k.keeping.rows(site.rows)));
     args.push(Arg::count(usize::from(k.keeping != Keeping::Peeks)));
     let shape = Shape::Grid {
-        across: site.seqs * site.heads * (site.width / 128),
+        across: site.seqs * site.heads * (site.width / k.v_tile),
         down: 1,
         threads: WY_THREADS,
     };
@@ -159,9 +161,16 @@ fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
+    let base_ctas = site.seqs * site.heads * (site.width / 128);
+    let v_tile = if tree.chip.starts_with("gfx12") && base_ctas < 64 {
+        64
+    } else {
+        128
+    };
     let kernel = RocmDeltaWy {
         site,
         keeping: tree.keeping(),
+        v_tile,
     };
     Some(vec![Draft::new(kernel, reads, site.out())])
 }
