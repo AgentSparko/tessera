@@ -364,13 +364,12 @@ const MV_ENTRIES: [[[[&str; 2]; 5]; 1]; 3] = [
 
 impl RocmMm {
     fn is_bf16_mv8(&self) -> bool {
-        self.rdna4
-            && self.kind == RocmMmForm::Bf16
+        self.kind == RocmMmForm::Bf16
             && self.ks == 1
             && self.m > 4
             && self.m <= 8
             && self.n > 4
-            && (self.k <= 1024 || self.n < 512)
+            && (self.k <= 1024 || (self.rdna4 && self.n < 512))
             && self.k.is_multiple_of(8)
     }
 
@@ -730,7 +729,7 @@ fn rocm_mm_ks(
         return pick_divisor(chunks, want, cap);
     }
     if bk == 128 {
-        if rdna4 && kind == RocmMmForm::Bf16 && m > 4 && m <= 8 {
+        if kind == RocmMmForm::Bf16 && m > 4 && m <= 8 && (rdna4 || k <= 1024) {
             // Keep ks=2 on 8x2048x2048 for bm_wide_f32 fusion.
             if n == 2048 && k == 2048 {
                 return 2;
