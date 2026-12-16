@@ -12,6 +12,7 @@ tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
+tessera-script = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 toml_edit = "0.22"
@@ -22,5 +23,4 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading"] }
 
 [dev-dependencies]
-tessera-script = { workspace = true }
 tessera-testkit = { workspace = true }

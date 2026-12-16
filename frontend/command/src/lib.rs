@@ -45,7 +45,7 @@ use tessera_serve::ranks::FLAGS as RANKS;
 use tessera_serve::start::flags;
 use tessera_tasks::task::Shown;
 
-const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--profile <name>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
+const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--profile <name>] [--recipe-overlay <path | git+<url>#<commit>>] [--variant <name>] [--component <name>=<rung>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
   [--yes] [--max-tokens <n>] <prompt>...
                  answer one prompt. With no model flag, the default model may
                  pick a command for it instead, and asks first on a terminal.

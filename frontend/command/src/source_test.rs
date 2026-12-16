@@ -129,3 +129,57 @@ fn parses_router_origin() {
     assert_eq!(kindling_bytes("m:host", &specs), 100 << 30);
     assert_eq!(kindling_bytes("m:cuda", &specs), 20 << 30);
 }
+
+#[test]
+fn v2_flags_override() {
+    let (origin, rest) = split(&words(&[
+        "--recipe",
+        "kindling:qwen4",
+        "--recipe-overlay",
+        "a.json",
+        "--variant",
+        "k4",
+        "--component",
+        "ple=nf4_row",
+        "--slots",
+        "4",
+        "serve",
+        "--max-model-len",
+        "131072",
+    ]))
+    .unwrap();
+    assert!(matches!(origin, Some(Origin::Selected(_, _))));
+    assert_eq!(rest, ["serve", "--max-model-len", "131072"]);
+    assert!(split(&words(&["--variant", "k4", "serve"])).is_err());
+    assert!(split(&words(&["--recipe", "m", "--component", "bad", "serve"])).is_err());
+
+    let tiny = tessera_testkit::scratch("src-v2-tiny");
+    std::fs::create_dir_all(&tiny).unwrap();
+    let doc = serde_json::json!({
+        "schema": "2.0.0", "kind": "model",
+        "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16},
+        "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}},
+        "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]
+    });
+    std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
+    let (orig, _) = split(&words(&[
+        "--recipe",
+        &tiny.display().to_string(),
+        "--model",
+        "local/w",
+    ]))
+    .unwrap();
+    let src = Source::open(orig, Progress::default()).unwrap();
+    let opts = src
+        .options(&words(&[
+            "--max-model-len",
+            "131072",
+            "--kv-cache-tokens",
+            "262144",
+        ]))
+        .unwrap();
+    assert_eq!(
+        (opts.max_model_len, opts.kv_cache_tokens),
+        (131072, Some(262144))
+    );
+}

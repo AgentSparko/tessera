@@ -1,8 +1,9 @@
 //! `recipe`: inspect a recipe's profiles and print its effective configuration.
 
-use crate::source::{Origin, Stop, open_recipe};
+use crate::source::{OpenedRecipe, Origin, Stop, open_any, synthetic_room, v2_machine};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use tessera_recipe::v2::{self, Ask, Bundle, Output};
 use tessera_recipe::{Host, Recipe, Resolved, Selection};
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Sink, Task};
@@ -38,6 +39,15 @@ pub(crate) struct RecipeCmd {
     /// Override whether device shares host memory.
     #[arg(value = "<bool>")]
     pub integrated: Option<bool>,
+    /// Override requested concurrent slots.
+    #[arg(value = "<n>")]
+    pub slots: Option<u32>,
+    /// Override requested KV cache dtype.
+    #[arg(value = "<dtype>")]
+    pub kv_dtype: Option<String>,
+    /// Override cluster fabric (`mesh` or `ring`).
+    #[arg(value = "<fabric>")]
+    pub fabric: Option<String>,
 }
 
 fn build_host(args: &RecipeCmd) -> Host {
@@ -68,13 +78,76 @@ fn build_host(args: &RecipeCmd) -> Host {
     host
 }
 
+fn build_v2_machine(args: &RecipeCmd, bundle: &Bundle) -> v2::Machine {
+    let settings = tessera_frontend_settings::read();
+    let specs = crate::size::specs(&settings);
+    let mut m = v2_machine(&specs, None, None, Some(bundle));
+    if let Some(b) = &args.backend
+        && *b != m.backend
+    {
+        m.backend = b.clone();
+        m.device_arch = String::new();
+        m.device = String::new();
+        m.shares_host_memory = matches!(b.as_str(), "metal" | "host");
+        if args.vram_gib.is_none() && args.host_gib.is_none() && m.shares_host_memory {
+            m.device_memory_bytes = m.host_memory_bytes;
+            m.room_bytes = synthetic_room(&m.backend, m.host_memory_bytes);
+        }
+    }
+    if let Some(a) = &args.arch {
+        m.device_arch = a.clone();
+    }
+    if let Some(d) = &args.device {
+        m.device = d.clone();
+    }
+    if let Some(g) = args.gpus {
+        m.nodes = g.max(1);
+    }
+    if let Some(f) = &args.fabric {
+        m.fabric = Some(f.clone());
+    }
+    if let Some(i) = args.integrated {
+        m.shares_host_memory = i;
+    }
+    if let Some(h) = args.host_gib {
+        let bytes = (h.max(0.0) * GIB).round() as u64;
+        m.host_memory_bytes = bytes;
+        m.host_room_bytes = bytes;
+        if m.shares_host_memory && args.vram_gib.is_none() {
+            m.device_memory_bytes = bytes;
+            m.room_bytes = synthetic_room(&m.backend, bytes);
+        }
+    }
+    if let Some(v) = args.vram_gib {
+        let bytes = (v.max(0.0) * GIB).round() as u64;
+        m.device_memory_bytes = bytes;
+        m.room_bytes = bytes;
+    }
+    m
+}
+
 impl Run<Option<Origin>> for RecipeCmd {
     fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
         let origin = origin.ok_or_else(|| Stop::Failed("recipe requires --recipe <src>".into()))?;
-        let (raw, explicit) = open_recipe(&origin)?;
-        let raw = raw.ok_or_else(|| Stop::Failed("recipe requires --recipe <src>".into()))?;
-        let host = build_host(&self);
-        let text = render(&raw, explicit.as_deref(), &host, self.list, self.json)?;
+        let text = match open_any(&origin)? {
+            Some(OpenedRecipe::V1 { recipe, profile }) => {
+                let host = build_host(&self);
+                render(&recipe, profile.as_deref(), &host, self.list, self.json)?
+            }
+            Some(OpenedRecipe::V2(state)) => {
+                let machine = build_v2_machine(&self, &state.bundle);
+                let mut ask = state.ask;
+                if let Some(s) = self.slots {
+                    ask.slots = Some(s);
+                }
+                if let Some(kv) = self.kv_dtype {
+                    ask.kv_dtype = Some(kv);
+                }
+                let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
+                render_v2(&state.bundle, &out, &ask, self.list, self.json)?
+            }
+            None => return Err(Stop::Failed("recipe requires --recipe <src>".into()).into()),
+        };
         sink.text(&text);
         Ok(())
     }
@@ -134,8 +207,7 @@ fn render_toml(resolved: &Resolved) -> Result<String, Stop> {
     Ok(out)
 }
 
-fn effective_json(raw: &Recipe, resolved: &Resolved, host: &Host) -> Result<Value, Stop> {
-    let r = &resolved.recipe;
+fn recipe_fields(r: &Recipe) -> Result<(Value, Value, Value, Value, Vec<String>), Stop> {
     let flags: Vec<String> = r
         .flags()
         .into_iter()
@@ -150,6 +222,18 @@ fn effective_json(raw: &Recipe, resolved: &Resolved, host: &Host) -> Result<Valu
     };
     let serve = serde_json::to_value(&r.serve).map_err(|e| Stop::Failed(e.to_string()))?;
     let config = serde_json::to_value(&r.config).map_err(|e| Stop::Failed(e.to_string()))?;
+    let weights = json!({
+        "path": r.weights.path,
+        "hf": r.weights.hf,
+        "extra": r.weights.extra,
+        "width": r.weights.width,
+    });
+    Ok((weights, lower, serve, config, flags))
+}
+
+fn effective_json(raw: &Recipe, resolved: &Resolved, host: &Host) -> Result<Value, Stop> {
+    let r = &resolved.recipe;
+    let (weights, lower, serve, config, flags) = recipe_fields(r)?;
     let profiles = profile_entries(raw, resolved.profile.as_deref(), host);
     Ok(json!({
         "name": r.name,
@@ -168,12 +252,7 @@ fn effective_json(raw: &Recipe, resolved: &Resolved, host: &Host) -> Result<Valu
             "host_gib": (host.host_gib() * 10.0).round() / 10.0,
             "integrated": host.integrated,
         },
-        "weights": {
-            "path": r.weights.path,
-            "hf": r.weights.hf,
-            "extra": r.weights.extra,
-            "width": r.weights.width,
-        },
+        "weights": weights,
         "names": r.names,
         "module": r.module,
         "script": r.script,
@@ -183,6 +262,145 @@ fn effective_json(raw: &Recipe, resolved: &Resolved, host: &Host) -> Result<Valu
         "config": config,
         "profiles": profiles,
     }))
+}
+
+pub(crate) fn render_v2(
+    bundle: &Bundle,
+    out: &Output,
+    ask: &Ask,
+    list: bool,
+    as_json: bool,
+) -> Result<String, Stop> {
+    let id = bundle.model_id().unwrap_or(&bundle.source);
+    let summary = bundle.model["model"]["summary"].clone();
+    let machine = &out.raw["machine"];
+    let options = &out.raw["options"];
+    let chosen = &out.raw["chosen"];
+    let notes = &out.raw["notes"];
+    if list {
+        if as_json {
+            let doc = json!({
+                "schema": bundle.model["schema"],
+                "name": id,
+                "class": machine["class"],
+                "ram_step": machine["ram_step"],
+                "options": options,
+                "chosen": chosen,
+                "notes": notes,
+            });
+            return Ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&doc).map_err(|e| Stop::Failed(e.to_string()))?
+            ));
+        }
+        return Ok(render_v2_list(id, &out.raw));
+    }
+    if as_json {
+        let envelope = chosen
+            .get("envelope")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let layers = chosen
+            .get("layers")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let (weights, lower, serve, config, flags) = match &out.recipe {
+            Some(r) => recipe_fields(r)?,
+            None => (
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Vec::new(),
+            ),
+        };
+        let draft = match out.recipe.as_ref().and_then(|r| r.draft.as_ref()) {
+            Some(d) => serde_json::to_value(&d.lower).map_err(|e| Stop::Failed(e.to_string()))?,
+            None => Value::Null,
+        };
+        let doc = json!({
+            "schema": bundle.model["schema"],
+            "name": id,
+            "about": summary,
+            "class": machine["class"],
+            "ram_step": machine["ram_step"],
+            "machine": machine,
+            "options": options,
+            "chosen": chosen,
+            "envelope": envelope,
+            "layers": layers,
+            "notes": notes,
+            "weights": weights,
+            "lower": lower,
+            "draft": draft,
+            "serve": serve,
+            "flags": flags,
+            "config": config,
+        });
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&doc).map_err(|e| Stop::Failed(e.to_string()))?
+        ));
+    }
+    let recipe = v2::require_recipe(out, id, ask)?;
+    let mut text = String::new();
+    let cls = machine["class"].as_str().unwrap_or("unknown");
+    let _ = writeln!(text, "# class: {cls}");
+    if let Some(var) = chosen["variant"].as_str() {
+        let role = chosen["role"].as_str().unwrap_or("only");
+        let _ = writeln!(text, "# variant: {var} ({role})");
+    }
+    if let Some(comps) = chosen["components"].as_object()
+        && !comps.is_empty()
+    {
+        let mut parts = Vec::new();
+        for (k, v) in comps {
+            let rung = v["rung"].as_str().unwrap_or("none");
+            parts.push(format!("{k}={rung}"));
+        }
+        let _ = writeln!(text, "# components: {}", parts.join(", "));
+    }
+    if let Some(layers) = chosen["layers"].as_array()
+        && !layers.is_empty()
+    {
+        let mut parts = Vec::new();
+        for layer in layers {
+            let doc = layer["doc"].as_str().unwrap_or("?");
+            let path = layer["path"].as_str().unwrap_or("?");
+            parts.push(format!("{doc}:{path}"));
+        }
+        let _ = writeln!(text, "# layers: {}", parts.join(", "));
+    }
+    text.push_str(&recipe.effective_toml()?);
+    Ok(text)
+}
+
+fn render_v2_list(id: &str, raw: &Value) -> String {
+    let mut out = String::new();
+    let cls = raw["machine"]["class"].as_str().unwrap_or("unknown");
+    let _ = writeln!(out, "recipe: {id}");
+    let _ = writeln!(out, "class: {cls}");
+    let chosen_var = raw["chosen"]["variant"].as_str();
+    let Some(options) = raw["options"].as_array() else {
+        return out;
+    };
+    if options.is_empty() {
+        let _ = writeln!(out, "options: (none)");
+        return out;
+    }
+    for opt in options {
+        let var = opt["variant"].as_str().unwrap_or("?");
+        let mark = if chosen_var == Some(var) { "*" } else { " " };
+        let role = opt["role"].as_str().unwrap_or("only");
+        let label = opt["label"].as_str().unwrap_or("");
+        let kv = opt["kv_dtype"].as_str().unwrap_or("-");
+        let slots = opt["slots"].as_u64().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "{mark} {var} [{role}] {label} (kv={kv}, slots={slots})"
+        );
+    }
+    out
 }
 
 fn profile_entries(raw: &Recipe, selected: Option<&str>, host: &Host) -> Vec<Value> {

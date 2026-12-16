@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
 use tessera_recipe::kindling::Machine;
+use tessera_recipe::v2::{self, Ask, Bundle, OverlayDoc};
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
 
@@ -38,6 +39,20 @@ impl From<tessera_recipe::Error> for Stop {
     }
 }
 
+/// Schema v2 overlay and ask selectors attached to `--recipe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct V2Select {
+    pub overlays: Vec<String>,
+    pub ask: Ask,
+}
+
+impl V2Select {
+    /// Whether no v2 selectors were given.
+    pub fn is_empty(&self) -> bool {
+        self.overlays.is_empty() && self.ask.is_empty()
+    }
+}
+
 /// Where the model comes from.
 pub enum Origin {
     Recipe(String),
@@ -52,6 +67,8 @@ pub enum Origin {
     Kindling(String),
     /// A recipe with an explicit `--profile <name>` selection.
     Profiled(Box<Origin>, String),
+    /// A recipe with v2 overlay or ask overrides.
+    Selected(Box<Origin>, V2Select),
     /// A recipe paired with overriding weights.
     Paired(Box<Origin>, Box<Origin>),
 }
@@ -127,8 +144,61 @@ pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
 const UNSTAMPED: &str = "0.1.0";
 
 /// This build's release number. Unstamped builds skip version gates.
-fn release() -> Option<&'static str> {
+pub(crate) fn release() -> Option<&'static str> {
     Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
+}
+
+/// Builds a v2 machine description from probed hardware specs.
+pub(crate) fn v2_machine(
+    specs: &crate::size::Specs,
+    nodes: Option<u32>,
+    fabric: Option<String>,
+    bundle: Option<&Bundle>,
+) -> v2::Machine {
+    let want_backend = bundle.and_then(|b| b.spec_backend.as_deref());
+    let switched = want_backend.is_some_and(|b| b != specs.backend);
+    let backend = want_backend.unwrap_or(&specs.backend).to_string();
+    let shares = match switched {
+        true => matches!(backend.as_str(), "metal" | "host"),
+        false => specs.integrated,
+    };
+    let device_arch = match switched {
+        true => String::new(),
+        false => kindling_arch(&backend, &specs.arch).to_string(),
+    };
+    let device = match switched {
+        true => String::new(),
+        false => specs.name.clone(),
+    };
+    let nodes = nodes
+        .or_else(|| bundle.and_then(|b| b.spec_count).map(|n| n as u32))
+        .unwrap_or(1)
+        .max(1);
+    let (dev_mem, room) = match (switched, shares) {
+        (true, true) => (specs.host[0], synthetic_room(&backend, specs.host[0])),
+        _ => (specs.memory, crate::size::room(specs)),
+    };
+    v2::Machine {
+        backend,
+        device_arch,
+        device,
+        nodes,
+        fabric,
+        shares_host_memory: shares,
+        device_memory_bytes: dev_mem,
+        host_memory_bytes: specs.host[0],
+        room_bytes: room,
+        host_room_bytes: specs.host[1],
+        tesserax: release().map(String::from),
+    }
+}
+
+/// Synthetic working-set room for an overridden unified-memory backend.
+pub(crate) fn synthetic_room(backend: &str, host_bytes: u64) -> u64 {
+    match backend {
+        "metal" => (host_bytes / 4) * 3,
+        _ => host_bytes,
+    }
 }
 
 /// Architecture matched against `kindlingai/recipes` entries.
@@ -152,8 +222,8 @@ pub(crate) fn kindling_bytes(spec: &str, specs: &crate::size::Specs) -> u64 {
     }
 }
 
-/// The kindlingai/recipes recipe `spec` names for this machine.
-fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
+/// The kindlingai/recipes v1 recipe `spec` names for this machine.
+fn kindling_v1(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let machine = Machine {
         backend: &specs.backend,
@@ -161,7 +231,7 @@ fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
         version: release(),
         bytes: kindling_bytes(spec, &specs),
     };
-    Ok(tessera_recipe::kindling::open(spec, &machine, cache)?)
+    Ok(tessera_recipe::kindling::open_v1(spec, &machine, cache)?)
 }
 
 /// Bytes in decimal GB.
@@ -249,6 +319,7 @@ pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
 /// Splits out the model flags, up to `--`.
 pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
     let (mut recipe, mut model, mut profile) = (None, None, None);
+    let mut select = V2Select::default();
     let mut rest = Vec::new();
     let mut args = given.iter();
     while let Some(arg) = args.next() {
@@ -257,7 +328,12 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             rest.extend(args.by_ref().cloned());
             break;
         }
-        if arg != "--recipe" && arg != "--model" && arg != "--profile" {
+        let pre_slots = arg == "--slots" && rest.is_empty();
+        let top = matches!(
+            arg.as_str(),
+            "--recipe" | "--model" | "--profile" | "--recipe-overlay" | "--variant" | "--component"
+        );
+        if !top && !pre_slots {
             rest.push(arg.clone());
             continue;
         }
@@ -274,6 +350,30 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
                     return Err(Stop::Usage);
                 }
             }
+            "--recipe-overlay" => {
+                if value.is_empty() {
+                    return Err(Stop::Usage);
+                }
+                select.overlays.push(value);
+            }
+            "--variant" => {
+                if value.is_empty() || select.ask.variant.replace(value).is_some() {
+                    return Err(Stop::Usage);
+                }
+            }
+            "--component" => {
+                let (name, rung) = parse_comp(&value)?;
+                select.ask.components.insert(name, rung);
+            }
+            "--slots" => {
+                let n = value.parse::<u32>().ok().filter(|&n| n >= 1);
+                let Some(n) = n else {
+                    return Err(Stop::Usage);
+                };
+                if select.ask.slots.replace(n).is_some() {
+                    return Err(Stop::Usage);
+                }
+            }
             _ => {
                 let found = match hub_spec(&value) {
                     Some(spec) => Origin::Hub(spec?),
@@ -285,6 +385,16 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             }
         }
     }
+    let recipe = match (recipe, select.is_empty()) {
+        (Some(r), false) => Some(Origin::Selected(Box::new(r), select)),
+        (Some(r), true) => Some(r),
+        (None, false) => {
+            return Err(Stop::Failed(
+                "--recipe-overlay, --variant, --component, and --slots require --recipe".into(),
+            ));
+        }
+        (None, true) => None,
+    };
     let recipe = match (recipe, profile) {
         (Some(r), Some(p)) => Some(Origin::Profiled(Box::new(r), p)),
         (Some(r), None) => Some(r),
@@ -301,12 +411,64 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
     Ok((origin, rest))
 }
 
+/// Parses one `--component <name>=<rung>` flag value.
+fn parse_comp(value: &str) -> Result<(String, String), Stop> {
+    let Some((name, rung)) = value.split_once('=') else {
+        return Err(Stop::Failed(format!(
+            "invalid --component `{value}`: use <name>=<rung|none>"
+        )));
+    };
+    if name.is_empty() || rung.is_empty() {
+        return Err(Stop::Failed(format!(
+            "invalid --component `{value}`: use <name>=<rung|none>"
+        )));
+    }
+    Ok((name.to_string(), rung.to_string()))
+}
+
+/// Unwraps explicit `--profile` and v2 selectors from a recipe origin.
+pub(crate) fn unwrap_origin(mut origin: &Origin) -> (&Origin, Option<&str>, V2Select) {
+    let mut profile = None;
+    let mut select = V2Select::default();
+    loop {
+        match origin {
+            Origin::Profiled(inner, name) => {
+                profile = Some(name.as_str());
+                origin = inner.as_ref();
+            }
+            Origin::Selected(inner, sel) => {
+                select = sel.clone();
+                origin = inner.as_ref();
+            }
+            other => return (other, profile, select),
+        }
+    }
+}
+
 /// Unwraps an explicit `--profile` selector from a recipe origin.
 pub(crate) fn unwrap_profile(origin: &Origin) -> (&Origin, Option<&str>) {
-    match origin {
-        Origin::Profiled(inner, name) => (inner.as_ref(), Some(name.as_str())),
-        other => (other, None),
+    let (inner, profile, _) = unwrap_origin(origin);
+    (inner, profile)
+}
+
+/// Reads a single `--flag <value>` pair from `flags`.
+fn flag_value(flags: &[String], name: &str) -> Option<String> {
+    let idx = flags.iter().position(|f| f == name)?;
+    flags.get(idx + 1).cloned()
+}
+
+/// Reads cluster interconnect fabric from serve flags, if given.
+pub(crate) fn fabric_flag(flags: &[String]) -> Option<String> {
+    if let Some(shape) = flag_value(flags, "--mentat-shape") {
+        return Some(shape);
     }
+    if flags.iter().any(|f| f == "--ring") {
+        return Some("ring".into());
+    }
+    if flags.iter().any(|f| f == "--verbs") {
+        return Some("mesh".into());
+    }
+    None
 }
 
 /// Counts ranks given by `--peers`, `--ranks`, or mentat env.
@@ -327,37 +489,121 @@ pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
     active.then(|| env.ranks.filter(|&n| n > 0)).flatten()
 }
 
-/// Opens the raw recipe and explicit `--profile` name.
-pub(crate) fn open_recipe(origin: &Origin) -> Result<(Option<Recipe>, Option<String>), Stop> {
+/// Opened v1 or v2 recipe state.
+pub(crate) enum OpenedRecipe {
+    V1 {
+        recipe: Box<Recipe>,
+        profile: Option<String>,
+    },
+    V2(Box<V2State>),
+}
+
+/// Loaded v2 bundle, extra overlays, and base ask.
+#[derive(Clone, Debug)]
+pub(crate) struct V2State {
+    pub bundle: Bundle,
+    pub extra: Vec<OverlayDoc>,
+    pub ask: Ask,
+}
+
+/// Opens a v1 or v2 recipe from `origin`.
+pub(crate) fn open_any(origin: &Origin) -> Result<Option<OpenedRecipe>, Stop> {
     let cache = tessera_frontend_settings::read().recipes;
-    let side = match origin {
+    let side = recipe_side(origin);
+    open_side(side, cache.as_deref())
+}
+
+fn recipe_side(origin: &Origin) -> Option<&Origin> {
+    match origin {
         Origin::Paired(r, _) => Some(r.as_ref()),
         Origin::Profiled(_, _)
+        | Origin::Selected(_, _)
         | Origin::Recipe(_)
         | Origin::Builtin(_)
         | Origin::Catalog(_)
         | Origin::Kindling(_) => Some(origin),
         Origin::Model(_) | Origin::Hub(_) => None,
-    };
-    open_recipe_side(side, cache.as_deref())
+    }
 }
 
-fn open_recipe_side(
-    side: Option<&Origin>,
+fn reject_v2_flags(select: &V2Select, label: &str) -> Result<(), Stop> {
+    if !select.overlays.is_empty()
+        || select.ask.variant.is_some()
+        || !select.ask.components.is_empty()
+    {
+        return Err(Stop::Failed(format!(
+            "{label} is a v1 recipe and does not support --recipe-overlay, --variant, or --component"
+        )));
+    }
+    Ok(())
+}
+
+fn finish_v2(
+    bundle: Bundle,
+    profile: Option<&str>,
+    select: V2Select,
     cache: Option<&Path>,
-) -> Result<(Option<Recipe>, Option<String>), Stop> {
+) -> Result<OpenedRecipe, Stop> {
+    if profile.is_some() {
+        return Err(Stop::Failed(
+            "--profile applies to v1 recipes: use --variant or --component".into(),
+        ));
+    }
+    let mut extra = Vec::with_capacity(select.overlays.len());
+    for spec in &select.overlays {
+        extra.push(v2::load_overlay(spec, bundle.model_id(), cache)?);
+    }
+    Ok(OpenedRecipe::V2(Box::new(V2State {
+        bundle,
+        extra,
+        ask: select.ask,
+    })))
+}
+
+fn open_side(side: Option<&Origin>, cache: Option<&Path>) -> Result<Option<OpenedRecipe>, Stop> {
     let Some(side) = side else {
-        return Ok((None, None));
+        return Ok(None);
     };
-    let (inner, profile) = unwrap_profile(side);
-    let recipe = match inner {
-        Origin::Recipe(src) => Some(Recipe::open(src, cache)?),
-        Origin::Builtin(name) => Some(builtin(name).ok_or(Stop::Usage)??),
-        Origin::Catalog(family) => Some(choose(family)?.1),
-        Origin::Kindling(spec) => Some(kindling(spec, cache)?),
-        _ => None,
-    };
-    Ok((recipe, profile.map(String::from)))
+    let (inner, profile, select) = unwrap_origin(side);
+    match inner {
+        Origin::Kindling(spec) => {
+            if let Some(bundle) = tessera_recipe::kindling::load_v2(spec, cache)? {
+                return Ok(Some(finish_v2(bundle, profile, select, cache)?));
+            }
+            reject_v2_flags(&select, &format!("kindling:{spec}"))?;
+            Ok(Some(OpenedRecipe::V1 {
+                recipe: Box::new(kindling_v1(spec, cache)?),
+                profile: profile.map(String::from),
+            }))
+        }
+        Origin::Recipe(src) => {
+            if !src.starts_with("git+")
+                && let Some(bundle) = v2::open_local(Path::new(src))?
+            {
+                return Ok(Some(finish_v2(bundle, profile, select, cache)?));
+            }
+            reject_v2_flags(&select, src)?;
+            Ok(Some(OpenedRecipe::V1 {
+                recipe: Box::new(Recipe::open(src, cache)?),
+                profile: profile.map(String::from),
+            }))
+        }
+        Origin::Builtin(name) => {
+            reject_v2_flags(&select, name)?;
+            Ok(Some(OpenedRecipe::V1 {
+                recipe: Box::new(builtin(name).ok_or(Stop::Usage)??),
+                profile: profile.map(String::from),
+            }))
+        }
+        Origin::Catalog(family) => {
+            reject_v2_flags(&select, family)?;
+            Ok(Some(OpenedRecipe::V1 {
+                recipe: Box::new(choose(family)?.1),
+                profile: profile.map(String::from),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// An opened origin.
@@ -365,6 +611,7 @@ pub struct Source {
     origin: Origin,
     pub recipe: Option<Recipe>,
     pub profile: Option<String>,
+    v2: Option<V2State>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
     /// The snapshot directory, for a Hugging Face origin.
@@ -391,19 +638,27 @@ impl Source {
         let origin = origin.ok_or(Stop::Usage)?;
         let settings = tessera_frontend_settings::read();
         let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
-        let (recipe_side, model_side) = match &origin {
-            Origin::Paired(r, m) => (Some(r.as_ref()), Some(m.as_ref())),
-            Origin::Profiled(_, _)
-            | Origin::Recipe(_)
-            | Origin::Builtin(_)
-            | Origin::Catalog(_)
-            | Origin::Kindling(_) => (Some(&origin), None),
-            Origin::Model(_) | Origin::Hub(_) => (None, Some(&origin)),
+        let side = recipe_side(&origin);
+        let model_side = match &origin {
+            Origin::Paired(_, m) => Some(m.as_ref()),
+            Origin::Model(_) | Origin::Hub(_) => Some(&origin),
+            _ => None,
         };
-        let (raw_recipe, profile) = open_recipe_side(recipe_side, cache.as_deref())?;
-        let recipe = match (raw_recipe, profile.as_deref()) {
-            (Some(r), Some(p)) => Some(r.apply_profile(p)?),
-            (r, _) => r,
+        let (recipe, profile, v2_state) = match open_side(side, cache.as_deref())? {
+            Some(OpenedRecipe::V1 { recipe, profile }) => {
+                let resolved = match profile.as_deref() {
+                    Some(p) => recipe.apply_profile(p)?,
+                    None => *recipe,
+                };
+                (Some(resolved), profile, None)
+            }
+            Some(OpenedRecipe::V2(state)) => {
+                let specs = crate::size::specs(&tessera_frontend_settings::read());
+                let m = v2_machine(&specs, None, None, Some(&state.bundle));
+                let out = v2::resolve(&state.bundle, &state.extra, &m, &state.ask)?;
+                (out.recipe, None, Some(*state))
+            }
+            None => (None, None, None),
         };
         let manifest = manifest.or_else(|| {
             recipe
@@ -428,6 +683,7 @@ impl Source {
             origin,
             recipe,
             profile,
+            v2: v2_state,
             cache,
             token,
             fetched,
@@ -435,6 +691,39 @@ impl Source {
             progress,
             files,
         })
+    }
+
+    /// Resolves a v2 recipe with serve rank and knob flags.
+    pub(crate) fn resolve_v2(&self, rest: &[String]) -> Result<Option<Recipe>, Stop> {
+        let Some(state) = &self.v2 else {
+            return Ok(None);
+        };
+        let specs = crate::size::specs(&tessera_frontend_settings::read());
+        let machine = v2_machine(
+            &specs,
+            peers_count(rest),
+            fabric_flag(rest),
+            Some(&state.bundle),
+        );
+        let rest_slots = flag_value(rest, "--slots").and_then(|s| s.parse::<u32>().ok());
+        let rest_kv = flag_value(rest, "--kv-dtype");
+        let manual_ctx = rest
+            .iter()
+            .any(|f| f == "--max-model-len" || f == "--kv-cache-tokens");
+        let mut ask = state.ask.clone();
+        if let Some(s) = rest_slots {
+            ask.slots = Some(s);
+        }
+        if let Some(k) = rest_kv.clone() {
+            ask.kv_dtype = Some(k);
+        }
+        let mut out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
+        if out.recipe.is_none() && manual_ctx && (rest_slots.is_some() || rest_kv.is_some()) {
+            out = v2::resolve(&state.bundle, &state.extra, &machine, &state.ask)?;
+            ask = state.ask.clone();
+        }
+        let id = state.bundle.model_id().unwrap_or(&state.bundle.source);
+        Ok(Some(v2::require_recipe(&out, id, &ask)?))
     }
 
     /// Opens `origin`, else the first catalog recipe of `of`.
@@ -470,14 +759,16 @@ impl Source {
             .iter()
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
+        let head = &flags[..end];
         let mut options = Options::default();
         options.progress = self.progress.clone();
-        if let Some(r) = &self.recipe {
+        let v2_recipe = self.resolve_v2(head)?;
+        if let Some(r) = v2_recipe.as_ref().or(self.recipe.as_ref()) {
             for (flag, value) in r.flags() {
                 apply(&mut options, &flag, value)?;
             }
         }
-        let mut given = flags[..end].iter().cloned();
+        let mut given = head.iter().cloned();
         while let Some(flag) = given.next() {
             if options.switch(&flag) {
                 continue;
@@ -547,17 +838,21 @@ impl Source {
         let mut options = Options::default();
         options.progress = self.progress.clone();
         let custom = self.override_weights();
-        let resolved = match &self.recipe {
-            Some(r) if !r.profile.is_empty() => {
-                let settings = tessera_frontend_settings::read();
-                let host = crate::size::host(&crate::size::specs(&settings), peers_count(rest));
-                Some(
-                    r.resolve_profile(self.profile.as_deref(), Some(&host))?
-                        .recipe,
-                )
+        let resolved = if let Some(r) = self.resolve_v2(rest)? {
+            Some(r)
+        } else {
+            match &self.recipe {
+                Some(r) if !r.profile.is_empty() => {
+                    let settings = tessera_frontend_settings::read();
+                    let host = crate::size::host(&crate::size::specs(&settings), peers_count(rest));
+                    Some(
+                        r.resolve_profile(self.profile.as_deref(), Some(&host))?
+                            .recipe,
+                    )
+                }
+                Some(r) => Some(r.clone()),
+                None => None,
             }
-            Some(r) => Some(r.clone()),
-            None => None,
         };
         // A given `--draft auto` needs the bundled drafter.
         let resolved = resolved.map(|mut r| {

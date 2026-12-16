@@ -1,5 +1,5 @@
-use crate::recipe::render;
-use crate::source::{Origin, open_recipe, split};
+use crate::recipe::{render, render_v2};
+use crate::source::{OpenedRecipe, Origin, open_any, split};
 use std::path::Path;
 use tessera_recipe::{Host, REMOTE_ALLOW, REMOTE_CHECKED, REMOTE_EXTRA, Recipe};
 
@@ -20,8 +20,67 @@ fn split_parses_profile_flag() {
     let (origin, rest) = split(&args("--recipe gemma-4-e4b --profile fast recipe --json")).unwrap();
     assert!(matches!(origin, Some(Origin::Profiled(_, _))) && rest == ["recipe", "--json"]);
     assert!(split(&args("--profile fast serve")).is_err());
-    let (_, profile) = open_recipe(&origin.unwrap()).unwrap();
+    let Some(OpenedRecipe::V1 { profile, .. }) = open_any(&origin.unwrap()).unwrap() else {
+        panic!("expected v1");
+    };
     assert_eq!(profile.as_deref(), Some("fast"));
+}
+
+#[test]
+fn v2_render() {
+    let dir = tessera_testkit::scratch("cmd-v2");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vecs: serde_json::Value =
+        serde_json::from_str(include_str!("../../recipe/src/resolve-vectors.json")).unwrap();
+    std::fs::write(
+        dir.join("model.json"),
+        vecs["models"]["demo-llm"].to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("overlays.json"),
+        vecs["overlays"]["demo-llm"].to_string(),
+    )
+    .unwrap();
+    let args = format!(
+        "--recipe {} --variant k4 --component speculate=none",
+        dir.display()
+    );
+    let (origin, _) = split(&args.split(' ').map(String::from).collect::<Vec<_>>()).unwrap();
+    let Some(OpenedRecipe::V2(state)) = open_any(origin.as_ref().unwrap()).unwrap() else {
+        panic!("expected v2");
+    };
+    let m = tessera_recipe::v2::Machine {
+        backend: "cuda".into(),
+        device_arch: "sm_120".into(),
+        device: "RTX 5090".into(),
+        nodes: 1,
+        fabric: None,
+        shares_host_memory: false,
+        device_memory_bytes: 32u64 << 30,
+        host_memory_bytes: 64u64 << 30,
+        room_bytes: 31u64 << 30,
+        host_room_bytes: 60u64 << 30,
+        tesserax: Some("0.8.2".into()),
+    };
+    let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
+    let js: serde_json::Value =
+        serde_json::from_str(&render_v2(&state.bundle, &out, &state.ask, false, true).unwrap())
+            .unwrap();
+    assert_eq!(
+        (js["class"].as_str(), js["ram_step"].as_u64()),
+        (Some("cuda.sm_120.32g.1x"), Some(32))
+    );
+    assert!(
+        !js["options"].as_array().unwrap().is_empty()
+            && !js["envelope"].as_array().unwrap().is_empty()
+    );
+    assert!(!js["layers"].as_array().unwrap().is_empty());
+    assert!(
+        render_v2(&state.bundle, &out, &state.ask, false, false)
+            .unwrap()
+            .contains("# class: cuda.sm_120.32g.1x")
+    );
 }
 
 #[test]

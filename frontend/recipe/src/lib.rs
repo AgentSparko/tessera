@@ -33,15 +33,15 @@ mod source_test;
 mod tuned;
 #[cfg(test)]
 mod tuned_test;
+pub mod v2;
 
 pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use loader::release_requests;
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 
-/// Embedded schema v2 JavaScript resolver executed by `tessera-script` (QuickJS).
-#[cfg(test)]
-const RESOLVE_JS: &str = include_str!("resolve.js");
+/// Embedded schema v2 JavaScript resolver executed by QuickJS.
+pub(crate) const RESOLVE_JS: &str = include_str!("resolve.js");
 pub use source::Source;
 pub use tessera_engine::progress;
 pub use tuned::tuned_toml;
@@ -74,6 +74,8 @@ pub enum Error {
     Tuned(String),
     #[error("recipe draft: {0}")]
     Draft(String),
+    #[error("recipe v2: {0}")]
+    V2(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
@@ -516,7 +518,7 @@ fn safe_kv_store(value: &toml::Value) -> bool {
 }
 
 /// Whether one `[serve]` entry is safe for remote recipes.
-fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
+pub(crate) fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
     let norm = key.replace('-', "_");
     match norm.as_str() {
         "draft" => safe_draft(value),
@@ -526,8 +528,8 @@ fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
     }
 }
 
-/// Whether `[weights.extra]` keys and repositories are safe for remote recipes.
-fn safe_extras(extra: &BTreeMap<String, String>) -> bool {
+/// Whether `[weights.extra]` keys and repositories are safe remotely.
+pub(crate) fn safe_extras(extra: &BTreeMap<String, String>) -> bool {
     extra
         .iter()
         .all(|(k, spec)| REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()) && live::pin(spec))

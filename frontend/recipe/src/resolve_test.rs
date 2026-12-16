@@ -41,3 +41,105 @@ fn resolve_vectors() {
     let err = s.call("resolve", &bad, &mut []).unwrap_err().to_string();
     assert!(err.contains("newer resolver"), "{err}");
 }
+
+#[test]
+fn v2_runtime() {
+    use crate::v2::{Ask, Machine, check_overlay, classify, load_overlay, open_local, resolve};
+    let doc: Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
+    let m = Machine {
+        backend: "cuda".into(),
+        device_arch: "sm_121".into(),
+        device: "GB10".into(),
+        nodes: 2,
+        fabric: Some("ring".into()),
+        shares_host_memory: true,
+        device_memory_bytes: 128u64 << 30,
+        host_memory_bytes: 128u64 << 30,
+        room_bytes: 120u64 << 30,
+        host_room_bytes: 120u64 << 30,
+        tesserax: Some("0.8.2".into()),
+    };
+    let c = classify(&m).unwrap();
+    assert_eq!(
+        (c.ram_step, c.class.as_str()),
+        (128, "cuda.sm_121.128g.2x.ring")
+    );
+
+    let dir = tessera_testkit::scratch("v2-local");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = &doc["models"]["demo-llm"];
+    let base_ov = &doc["overlays"]["demo-llm"];
+    std::fs::write(dir.join("model.json"), model.to_string()).unwrap();
+    std::fs::write(dir.join("overlays.json"), base_ov.to_string()).unwrap();
+    let extra_path = dir.join("extra.json");
+    let extra_ov = json!({
+        "schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm",
+        "overlays": {"cuda": {"serve": {"reuse_prefix": false}}}
+    });
+    std::fs::write(&extra_path, extra_ov.to_string()).unwrap();
+
+    let bundle = open_local(&dir).unwrap().unwrap();
+    let ov = load_overlay(&extra_path.display().to_string(), Some("demo-llm"), None).unwrap();
+    let mut m1 = m.clone();
+    (m1.nodes, m1.fabric) = (1, None);
+    let out = resolve(
+        &bundle,
+        &[ov],
+        &m1,
+        &Ask {
+            slots: Some(2),
+            ..Ask::default()
+        },
+    )
+    .unwrap();
+    let r = out.recipe.as_ref().unwrap();
+    assert_eq!(
+        r.serve.get("reuse_prefix"),
+        Some(&toml::Value::Boolean(false))
+    );
+    assert_eq!(r.serve.get("slots"), Some(&toml::Value::Integer(2)));
+
+    let unsafe_ov = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"serve": {"host": "0.0.0.0"}}}});
+    assert!(check_overlay(&unsafe_ov, "git+x").is_err());
+
+    // Pinned kindling ref resolves v2 and falls back to v1.
+    let cache = tessera_testkit::scratch("v2-cache");
+    let pin = "0123456789abcdef0123456789abcdef01234567";
+    let root = cache.join("kindling").join(pin);
+    std::fs::create_dir_all(root.join("old/cuda/1x")).unwrap();
+    std::fs::write(
+        root.join("index.v2.json"),
+        json!({"schema": "2.0.0", "models": {"demo-llm": model}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("overlays.v2.json"),
+        json!({"schema": "2.0.0", "overlays": {"demo-llm": base_ov}}).to_string(),
+    )
+    .unwrap();
+    let v1_idx = json!({"recipes": [{"path": "old/cuda/1x", "model": "old", "count": 1, "status": "stable", "kindling": {"tessera": {"backend": "cuda", "bytes": 1000, "tesserax": ">=0.1.0"}}}]});
+    std::fs::write(root.join("index.json"), v1_idx.to_string()).unwrap();
+    std::fs::write(
+        root.join("old/cuda/1x/recipe.toml"),
+        "name = \"old\"\n[weights]\nhf = \"a/b@0123456789abcdef0123456789abcdef01234567\"\n",
+    )
+    .unwrap();
+    let km = crate::kindling::Machine {
+        backend: "cuda",
+        arch: "sm_121",
+        version: Some("0.8.2"),
+        bytes: 96u64 << 30,
+    };
+    assert_eq!(
+        crate::kindling::open(&format!("demo-llm@{pin}"), &km, Some(&cache))
+            .unwrap()
+            .name,
+        "demo-llm"
+    );
+    assert_eq!(
+        crate::kindling::open(&format!("old@{pin}"), &km, Some(&cache))
+            .unwrap()
+            .name,
+        "old"
+    );
+}

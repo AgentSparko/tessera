@@ -608,7 +608,7 @@ fn lower_diff(lower: &tessera_engine::Recipe) -> Result<toml::Table, Error> {
     Ok(out)
 }
 
-fn json_to_toml(v: &serde_json::Value) -> Option<toml::Value> {
+pub(crate) fn json_to_toml(v: &serde_json::Value) -> Option<toml::Value> {
     match v {
         serde_json::Value::Null => None,
         serde_json::Value::Bool(b) => Some(toml::Value::Boolean(*b)),

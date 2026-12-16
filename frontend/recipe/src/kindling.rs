@@ -208,8 +208,60 @@ pub(crate) fn check_standalone(recipe: &Recipe, source: &str) -> Result<(), Erro
     crate::check_remote(recipe, source)
 }
 
-/// The recipe `text` names for `machine`, kept in `cache`.
-pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
+/// Loads a v2 model bundle from `index.v2.json` when present.
+pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bundle>, Error> {
+    let spec = Spec::parse(text)?;
+    let cache = cache.ok_or(Error::NoCache)?;
+    let Ok(index_text) = file(&spec.reference, "index.v2.json", cache) else {
+        return Ok(None);
+    };
+    let index: serde_json::Value = match serde_json::from_str(&index_text) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let Some(model) = index
+        .get("models")
+        .and_then(|m| m.get(&spec.model))
+        .filter(|v| v.is_object())
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let source = format!("kindling:{text}");
+    let mut overlays = Vec::new();
+    if let Ok(ov_text) = file(&spec.reference, "overlays.v2.json", cache)
+        && let Ok(ov_index) = serde_json::from_str::<serde_json::Value>(&ov_text)
+        && let Some(mut ov) = ov_index
+            .get("overlays")
+            .and_then(|o| o.get(&spec.model))
+            .filter(|v| v.is_object())
+            .cloned()
+    {
+        crate::v2::check_overlay(&ov, &source)?;
+        if let serde_json::Value::Object(map) = &mut ov {
+            map.insert(
+                "_label".into(),
+                serde_json::Value::String("official".into()),
+            );
+        }
+        overlays.push(crate::v2::OverlayDoc {
+            doc: ov,
+            remote: true,
+        });
+    }
+    Ok(Some(crate::v2::Bundle {
+        model,
+        overlays,
+        dir: kept(&spec.reference, &spec.model, cache),
+        remote: true,
+        source,
+        spec_backend: spec.backend,
+        spec_count: spec.count,
+    }))
+}
+
+/// The v1 recipe `text` names for `machine`, kept in `cache`.
+pub fn open_v1(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
     let spec = Spec::parse(text)?;
     let cache = cache.ok_or(Error::NoCache)?;
     let index = Index::parse(&file(&spec.reference, "index.json", cache)?)?;
@@ -223,6 +275,37 @@ pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recip
     recipe.remote = true;
     check_standalone(&recipe, &format!("kindling:{text}"))?;
     Ok(recipe)
+}
+
+/// The recipe `text` names for `machine`, kept in `cache`.
+pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
+    if let Some(bundle) = load_v2(text, cache)? {
+        let backend = bundle
+            .spec_backend
+            .as_deref()
+            .unwrap_or(machine.backend)
+            .to_string();
+        let nodes = bundle.spec_count.unwrap_or(1) as u32;
+        let shares = matches!(backend.as_str(), "metal" | "host");
+        let v2_machine = crate::v2::Machine {
+            backend,
+            device_arch: machine.arch.to_string(),
+            device: String::new(),
+            nodes,
+            fabric: None,
+            shares_host_memory: shares,
+            device_memory_bytes: machine.bytes,
+            host_memory_bytes: machine.bytes,
+            room_bytes: machine.bytes,
+            host_room_bytes: machine.bytes,
+            tesserax: machine.version.map(String::from),
+        };
+        let ask = crate::v2::Ask::default();
+        let out = crate::v2::resolve(&bundle, &[], &v2_machine, &ask)?;
+        let id = bundle.model_id().unwrap_or(text);
+        return crate::v2::require_recipe(&out, id, &ask);
+    }
+    open_v1(text, machine, cache)
 }
 
 /// Where file `path` at `reference` is kept.

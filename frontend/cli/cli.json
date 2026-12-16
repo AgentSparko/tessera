@@ -10,6 +10,18 @@
       "takes": true
     },
     {
+      "flag": "--recipe-overlay",
+      "takes": true
+    },
+    {
+      "flag": "--variant",
+      "takes": true
+    },
+    {
+      "flag": "--component",
+      "takes": true
+    },
+    {
       "flag": "--model",
       "takes": true
     },
@@ -934,6 +946,18 @@
         },
         {
           "flag": "--integrated",
+          "takes": true
+        },
+        {
+          "flag": "--slots",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--fabric",
           "takes": true
         }
       ],

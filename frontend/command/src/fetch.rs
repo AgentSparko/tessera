@@ -13,7 +13,8 @@ pub struct Fetch {}
 impl Run<Source> for Fetch {
     fn run(self, source: Source, sink: &mut dyn Sink) -> Result<(), Error> {
         let mut paths: Vec<(String, PathBuf)> = Vec::new();
-        if let Some(recipe) = &source.recipe {
+        let v2_recipe = source.resolve_v2(&[])?;
+        if let Some(recipe) = v2_recipe.as_ref().or(source.recipe.as_ref()) {
             paths.push(("recipe".into(), recipe.dir.clone()));
             let (cache, token) = (source.cache.as_deref(), source.token.as_deref());
             let progress = &source.progress;
