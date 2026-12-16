@@ -7,7 +7,7 @@ use tern_sdk::ui::{
     self, Bound, Column, Extent, Node, StatItem, TableRow, Text, TextAlign, TextCell, Tone,
 };
 use tern_sdk::{View, nodes, spans};
-use tessera_engine::metrics::REGISTRIES;
+use tessera_engine::metrics::{HISTOGRAMS, Kind, REGISTRIES};
 use tessera_tasks::api::watch::{End, Run};
 
 /// One metric by name. Missing names are a bug.
@@ -77,19 +77,17 @@ fn head(page: &Page, now: Duration) -> ui::Row<Msg> {
         .child(badge.key("status"))
 }
 
-/// The model routes' counters: health checks stay out.
-const ROUTES: [&str; 6] = [
-    "tessera:chat_requests_total",
-    "tessera:completion_requests_total",
-    "tessera:embedding_requests_total",
-    "tessera:image_requests_total",
-    "tessera:messages_requests_total",
-    "tessera:response_requests_total",
-];
-
 /// Requests the model routes took.
 pub(crate) fn served() -> u64 {
-    ROUTES.iter().map(|name| metric(name)).sum()
+    let mut total = 0;
+    if let Some(api) = REGISTRIES.iter().find(|r| r.name == "api") {
+        for m in api.metrics.iter() {
+            if m.kind == Kind::Counter && m.name.ends_with("_requests_total") {
+                total += m.get();
+            }
+        }
+    }
+    total
 }
 
 /// The stats strip: requests, throughput, errors, KV rows.
@@ -329,8 +327,18 @@ fn load_body(load: Vec<Node<Msg>>) -> ui::Col<Msg> {
     ui::col().key("load").gap("md").children(load)
 }
 
-/// The Metrics tab: every registered metric.
-fn metrics_body() -> ui::Table<Msg> {
+/// One row in the metrics table.
+fn metric_row(name: &str, kind: &str, value: String, help: &str) -> TableRow {
+    let help = ui::span(help).style("muted");
+    TableRow::new(name)
+        .cell("name", name)
+        .cell("kind", kind)
+        .cell("value", value)
+        .cell("help", TextCell::new(help))
+}
+
+/// The Metrics tab: every registered metric and histogram.
+pub(crate) fn metrics_body() -> ui::Table<Msg> {
     let mut table = ui::table()
         .key("metrics")
         .col(Column::new("name", "Name").grow(1.0).mono(true))
@@ -345,18 +353,19 @@ fn metrics_body() -> ui::Table<Msg> {
     for registry in REGISTRIES.iter() {
         for m in registry.metrics.iter() {
             let kind = match m.kind {
-                tessera_engine::metrics::Kind::Counter => "counter",
-                tessera_engine::metrics::Kind::Gauge => "gauge",
+                Kind::Counter => "counter",
+                Kind::Gauge => "gauge",
             };
-            let help = ui::span(m.help).style("muted");
-            table = table.row(
-                TableRow::new(m.name)
-                    .cell("name", m.name)
-                    .cell("kind", kind)
-                    .cell("value", format!("{}", m.get()))
-                    .cell("help", TextCell::new(help)),
-            );
+            table = table.row(metric_row(m.name, kind, m.get().to_string(), m.help));
         }
+    }
+    for h in HISTOGRAMS.iter() {
+        table = table.row(metric_row(
+            h.name,
+            "histogram",
+            format!("{} obs", h.count()),
+            h.help,
+        ));
     }
     table
 }
