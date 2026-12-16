@@ -4,7 +4,11 @@ use std::error::Error;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_routed_mlp, streamed};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::{Cut, Part, from_streamed};
-use tessera_engine::bailing::{Config, Mixing, Moe, RotatedMoe, program, stepper};
+use tessera_engine::Linear;
+use tessera_engine::bailing::{
+    Config, FactoredF, FactoredG, Mixing, Moe, RotatedMoe, program, program_with, stepper,
+    stepper_with,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -21,6 +25,8 @@ tessera_bundle_core::arch!(
 );
 
 const LAYERS: &str = "model.layers";
+/// Extra-shard stem prefix for ASVD KDA gate factors (`exlr8-extra-factors`).
+const KDA_FACTORS: &str = "ling32_kda_factors";
 
 const MLP: [(&str, &str); 3] = [
     ("gate", "gate_proj"),
@@ -57,6 +63,21 @@ const MLA: [(&str, &str); 7] = [
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let cfg = parse_config(ask.json, ask.sizes)?;
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
+    let traces = if cfg.kda_gate_ranks.is_some() {
+        [
+            program_with::<Moe, Linear, FactoredF, FactoredG>,
+            stepper_with::<Moe, Linear, FactoredF, FactoredG>,
+            program_with::<RotatedMoe, Linear, FactoredF, FactoredG>,
+            stepper_with::<RotatedMoe, Linear, FactoredF, FactoredG>,
+        ]
+    } else {
+        [
+            program::<Moe>,
+            stepper::<Moe>,
+            program::<RotatedMoe>,
+            stepper::<RotatedMoe>,
+        ]
+    };
     streamed(
         offer,
         ask,
@@ -64,25 +85,22 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
         cfg,
         |c| &mut c.base.stack,
         rules,
-        [
-            program::<Moe>,
-            stepper::<Moe>,
-            program::<RotatedMoe>,
-            stepper::<RotatedMoe>,
-        ],
+        traces,
     )
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let cfg = parse_config(cut.json, cut.sized(256))?;
     let layers = cfg.base.stack.layers;
-    from_streamed(
-        cut,
-        cfg,
-        layers,
-        rules,
-        [stepper::<Moe>, stepper::<RotatedMoe>],
-    )
+    let traces = if cfg.kda_gate_ranks.is_some() {
+        [
+            stepper_with::<Moe, Linear, FactoredF, FactoredG>,
+            stepper_with::<RotatedMoe, Linear, FactoredF, FactoredG>,
+        ]
+    } else {
+        [stepper::<Moe>, stepper::<RotatedMoe>]
+    };
+    from_streamed(cut, cfg, layers, rules, traces)
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
@@ -116,7 +134,24 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             }
         };
         rules.push((format!("{dst}.norm"), format!("{at}.input_layernorm")));
-        push_table(&mut rules, (&dst, &attn), table);
+        if c.kda_gate_ranks.is_some() && kind == Mixing::Kda {
+            for (f, name) in table {
+                if *f == "f" || *f == "g" {
+                    continue;
+                }
+                rules.push((format!("{dst}.{f}"), format!("{attn}.{name}")));
+            }
+            for gate in ["f", "g"] {
+                for part in ["a", "b"] {
+                    rules.push((
+                        format!("{dst}.{gate}.{part}"),
+                        format!("{KDA_FACTORS}.{slot}.{gate}.{part}"),
+                    ));
+                }
+            }
+        } else {
+            push_table(&mut rules, (&dst, &attn), table);
+        }
         rules.push((
             format!("mlp_norm.{l}"),
             format!("{at}.post_attention_layernorm"),

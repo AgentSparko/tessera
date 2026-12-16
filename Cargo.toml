@@ -30,6 +30,7 @@ members = [
     "tools/hessians",
     "tools/inspect",
     "tools/load",
+    "tools/ling32_rans",
     "tools/parity",
     "tools/publish",
     "tools/ranks",

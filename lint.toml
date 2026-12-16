@@ -216,6 +216,10 @@ Tern takes a program's style as CSS text, so this sheet cannot be Rust.""" },
 Offline PyTorch Gram and Jacobian weighted SVD compression script for Ling-3.2 KDA gates.""" },
     { path = "tools/ling32_asvd/test_asvd.py", reason = """\
 Unit tests for the offline PyTorch Ling-3.2 ASVD compression script.""" },
+    { path = "tools/ling32_asvd/factor_k2_overlay.py", reason = """\
+Offline SVD factorizer for Ling-3.2 KDA f/g dense weights and overlay writer.""" },
+    { path = "tools/ling32_asvd/test_factor_overlay.py", reason = """\
+Unit tests for the offline Ling-3.2 KDA gate factor overlay script.""" },
 ]
 
 # Rules that report in the findings and do not fail the run.
