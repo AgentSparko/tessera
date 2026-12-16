@@ -80,7 +80,7 @@ pub fn apply_overlays(
         if let Some(idx) = crate::names::match_weight(&bundle.graph, stem) {
             return vec![(idx, tessera_overlay::merge::SliceOp::Full)];
         }
-        tessera_overlay::flux2_targets(stem)
+        tessera_overlay::mapped_targets(stem)
             .into_iter()
             .filter_map(|(t, op)| crate::names::match_weight(&bundle.graph, &t).map(|i| (i, op)))
             .collect()

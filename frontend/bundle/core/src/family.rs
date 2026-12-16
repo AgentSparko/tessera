@@ -1,13 +1,11 @@
 //! Vision and host-embed helpers that model families share.
 
 use crate::Overrides;
-use crate::arch::parse_keys;
 use crate::names::Rule;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_checkpoint::{Offer, Shards, exlr8};
-use tessera_engine::qwen3_vl::VisionConfig;
 use tessera_engine::{PleConfig, PleRowFormat, TrellisScales};
 
 pub type VisionOffer = (Option<PathBuf>, Box<dyn Offer>);
@@ -110,6 +108,7 @@ pub fn vision_desc(
         max_pixels,
         image_token: image_token as u32,
         max_merged: (max_pixels / (factor * factor).max(1)).max(1),
+        max_hw: None,
     }))
 }
 
@@ -132,43 +131,6 @@ pub fn pixel_bounds(dir: &Path, defaults: (usize, usize)) -> (usize, usize) {
         .map(|n| n as usize)
         .unwrap_or(defaults.1);
     (min_px, max_px)
-}
-
-const DEFAULT_MIN_PIXELS: usize = 65_536;
-const DEFAULT_MAX_PIXELS: usize = 16_777_216;
-pub const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
-pub const VISION_SIDECARS: [&str; 2] = [
-    "dense/exlr8-extra-vision.safetensors",
-    "exlr8-extra-vision.safetensors",
-];
-
-/// Describes the Qwen3.5 vision tower when present for `ask`.
-pub fn vision(
-    ask: &crate::arch::Ask,
-) -> Result<Option<crate::DecoderVision>, Box<dyn Error + Send + Sync>> {
-    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
-        return Ok(None);
-    };
-    let tower = Tower {
-        kind: "qwen35",
-        sidecars: &VISION_SIDECARS,
-        sentinel: VISION_PATCH,
-        pixels: (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
-    };
-    let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
-    let at = [vcfg.pos_grid() as usize, vcfg.image_token as usize];
-    vision_desc(ask, &tower, factor, at)
-}
-
-/// Whether `dir` has a Qwen3-VL vision config and weights.
-pub fn has_vision(
-    dir: &Path,
-    json: &str,
-    manifest: Option<&str>,
-    overrides: &Overrides,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    Ok(parse_keys(json, |k| VisionConfig::read(k, 1))?.is_some()
-        && vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)?.is_some())
 }
 
 /// Host cache capacity in rows for token embeddings.

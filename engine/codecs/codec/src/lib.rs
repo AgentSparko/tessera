@@ -28,7 +28,7 @@ pub type MakeInputs = Box<dyn FnOnce() -> Vec<Tensor> + Send>;
 pub struct Params {
     pub pos_embed: Option<Vec<f32>>,
     pub newline: Option<Vec<f32>>,
-    pub max_hw: [usize; 2],
+    pub max_hw: Option<[usize; 2]>,
     pub pos_grid: usize,
     pub min_pixels: usize,
     pub max_pixels: usize,

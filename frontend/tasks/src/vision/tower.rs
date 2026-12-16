@@ -108,7 +108,7 @@ impl VisionTower {
     pub fn open(vis: DecoderVision, settings: Settings) -> Result<Self, Error> {
         let codec = tessera_engine::codec::find(vis.kind)
             .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
-        let max_hw = DecoderVision::parse_image_hw(&vis.json);
+        let max_hw = vis.max_hw;
         let pos_grid = vis.pos_grid;
         let min_pixels = vis.min_pixels;
         let max_pixels = vis.max_pixels;

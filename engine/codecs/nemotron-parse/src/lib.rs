@@ -373,7 +373,7 @@ impl VisionCodec for NemotronParse {
         for bytes in raw_images {
             let page = prepare_bytes(
                 bytes,
-                params.max_hw,
+                params.max_hw.ok_or("missing Nemotron-Parse canvas size")?,
                 table,
                 params.pos_grid,
                 params.max_merged,

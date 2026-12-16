@@ -5,6 +5,7 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use tessera_bundle as _;
 use tessera_checkpoint::{File, Offer, Torch};
 use tessera_engine::Bf16;
 
@@ -57,41 +58,19 @@ fn base_file() -> Box<dyn Offer> {
         f32_bytes(&[0.0; 8]),
         bf16_bytes(&[1.0; 10]),
     );
+    let at = |s: &str| format!("transformer_blocks.0.attn.{s}.weight");
+    let (q, k, v, n) = (at("to_q"), at("to_k"), at("to_v"), at("norm_q"));
+    let single = "single_transformer_blocks.0.attn.to_out.weight";
     save_st(
         &path,
         BTreeMap::new(),
         &[
-            (
-                "transformer_blocks.0.attn.to_q.weight",
-                "F32",
-                &[2, 2],
-                &ones4,
-            ),
-            (
-                "transformer_blocks.0.attn.to_k.weight",
-                "F32",
-                &[2, 2],
-                &ones4,
-            ),
-            (
-                "transformer_blocks.0.attn.to_v.weight",
-                "F32",
-                &[2, 2],
-                &ones4,
-            ),
-            (
-                "transformer_blocks.0.attn.norm_q.weight",
-                "F32",
-                &[2],
-                &norm,
-            ),
+            (&q, "F32", &[2, 2], &ones4),
+            (&k, "F32", &[2, 2], &ones4),
+            (&v, "F32", &[2, 2], &ones4),
+            (&n, "F32", &[2], &norm),
             ("norm_out.linear.weight", "F32", &[4, 2], &zeros8),
-            (
-                "single_transformer_blocks.0.attn.to_out.weight",
-                "BF16",
-                &[5, 2],
-                &bf16_ten,
-            ),
+            (single, "BF16", &[5, 2], &bf16_ten),
             ("proj_out.weight", "BF16", &[5, 2], &bf16_ten),
         ],
     );

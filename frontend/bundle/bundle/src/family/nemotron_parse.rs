@@ -49,7 +49,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     else {
         return Ok(None);
     };
-    let [h, w] = DecoderVision::parse_image_hw(ask.json);
+    let [h, w] = canvas_hw(ask.json);
     Ok(Some(DecoderVision {
         kind: "nemotron_parse",
         dir: ask.dir.to_path_buf(),
@@ -61,7 +61,23 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         max_pixels: h * w,
         image_token: parse_keys(ask.json, |k| VisionConfig::read(k, 1))?.image_token,
         max_merged: h.div_ceil(16) * w.div_ceil(64),
+        max_hw: Some([h, w]),
     }))
+}
+
+/// Parses `[height, width]` canvas bounds from `config.json`.
+fn canvas_hw(json: &str) -> [usize; 2] {
+    let r: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let g = |i, k, d| {
+        r["image_size"][i]
+            .as_u64()
+            .or_else(|| r[k].as_u64())
+            .unwrap_or(d) as usize
+    };
+    [
+        g(0, "virtual_canvas_height", 2048),
+        g(1, "virtual_canvas_width", 1664),
+    ]
 }
 
 tessera_bundle_core::vision!("nemotron_parse", load_vision);

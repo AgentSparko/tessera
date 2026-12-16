@@ -3,9 +3,7 @@
 use std::error::Error;
 use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys};
-use tessera_bundle_core::family::{
-    VISION_PATCH, VISION_SIDECARS, has_vision, host_embed_named, vision,
-};
+use tessera_bundle_core::family::{Tower, host_embed_named, vision_desc, vision_offer};
 use tessera_bundle_core::names::{Rule, repo};
 use tessera_bundle_core::parts::{Cut, Part, from_offer};
 use tessera_bundle_core::{
@@ -27,6 +25,41 @@ const EMBED_STEMS: &[&str] = &[
     "model.embed_tokens",
     "embed_tokens",
 ];
+
+const DEFAULT_MIN_PIXELS: usize = 65_536;
+const DEFAULT_MAX_PIXELS: usize = 16_777_216;
+const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
+const VISION_SIDECARS: [&str; 2] = [
+    "dense/exlr8-extra-vision.safetensors",
+    "exlr8-extra-vision.safetensors",
+];
+
+/// Describes the Qwen3.5 vision tower when present for `ask`.
+pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
+    let Some(vcfg) = parse_keys(ask.json, |k| VisionConfig::read(k, 1))? else {
+        return Ok(None);
+    };
+    let tower = Tower {
+        kind: "qwen35",
+        sidecars: &VISION_SIDECARS,
+        sentinel: VISION_PATCH,
+        pixels: (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS),
+    };
+    let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
+    let at = [vcfg.pos_grid() as usize, vcfg.image_token as usize];
+    vision_desc(ask, &tower, factor, at)
+}
+
+/// Whether `dir` has a Qwen3-VL vision config and weights.
+pub(crate) fn has_vision(
+    dir: &Path,
+    json: &str,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<bool> {
+    Ok(parse_keys(json, |k| VisionConfig::read(k, 1))?.is_some()
+        && vision_offer(dir, manifest, overrides, &VISION_SIDECARS, VISION_PATCH)?.is_some())
+}
 
 fn rules() -> Vec<Rule> {
     repo("qwen35").expect("the repository has Qwen3.5 rules")

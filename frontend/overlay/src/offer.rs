@@ -1,6 +1,5 @@
 //! Checkpoint `Offer` wrapper that merges float overlays on read.
 
-use crate::flux2::flux2_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
 use crate::{Apply, Failure, OverlayFile, OverlaySpec, Term, fit_term, load_terms};
@@ -25,7 +24,7 @@ fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<
     if base_shapes.contains_key(&with_model) {
         return vec![(with_model, SliceOp::Full)];
     }
-    flux2_targets(stem)
+    crate::mapped_targets(stem)
 }
 
 /// Checkpoint wrapper that merges overlays on float weight reads.

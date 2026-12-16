@@ -480,7 +480,7 @@ pub struct Encoder {
     pub weights: Vec<Weight>,
     pub pins: Pins,
     pub tokenizer: Hf,
-    /// Present for multimodal packed causal embedders like Qwen3-VL.
+    /// Present for multimodal packed causal embedders.
     pub vision: Option<Vision>,
     /// Output embedding width when known statically.
     pub hidden: usize,

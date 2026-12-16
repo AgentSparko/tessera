@@ -526,6 +526,7 @@ pub(super) fn glm53_vision_desc(
         max_pixels: (GLM53_MAX_MERGED as usize) * 2 * 28 * 28,
         image_token,
         max_merged: GLM53_MAX_MERGED as usize,
+        max_hw: None,
     }))
 }
 

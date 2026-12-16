@@ -123,7 +123,7 @@ enum Out {
 fn build(ask: &Ask, out: Out) -> Result<Built> {
     let is_step = matches!(out, Out::Step | Out::HiddenStep);
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    cfg.multimodal = out == Out::Step && tessera_bundle_core::family::vision(ask)?.is_some();
+    cfg.multimodal = out == Out::Step && crate::family::qwen35::vision(ask)?.is_some();
     let base_offer = SplitQkvOffer::wrap(
         tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?,
         &cfg,
@@ -206,7 +206,7 @@ fn hidden_step(_: &Arch, ask: &Ask) -> Result<Built> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
     cfg.multimodal =
-        tessera_bundle_core::family::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
+        crate::family::qwen35::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
     let layers = cfg.stack.layers;
     let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
     let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
@@ -253,7 +253,7 @@ tessera_bundle_core::arch!(
     hidden_step: hidden_step,
     part: part,
     ple: ple,
-    vision: tessera_bundle_core::family::vision,
+    vision: crate::family::qwen35::vision,
 );
 
 const HC: &str = "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up";

@@ -49,6 +49,8 @@ fn families_register() {
     let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.kind).collect();
     audio.sort_unstable();
     assert_eq!(audio, ["nemotron_transcribe", "qwen3_asr"]);
+    let img_in = tessera_overlay::mapped_targets("lora_unet_img_in");
+    assert_eq!(img_in[0].0, "x_embedder.weight");
     assert!(rules(include_str!("../names/qwen3_vl.json")).unwrap().len() >= 40);
     let renderers: Vec<_> = RENDERERS.iter().map(|r| r.name()).collect();
     assert_eq!(renderers, ["kimi_k3"]);

@@ -338,6 +338,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         max_pixels: 4_194_304,
         image_token: vcfg.image_token,
         max_merged: MAX_MERGED as usize,
+        max_hw: None,
     }))
 }
 

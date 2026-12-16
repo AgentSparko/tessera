@@ -148,7 +148,7 @@ fn multimodal_config_and_vision() {
         (vis.kind, vis.pos_grid, vis.image_token),
         ("qwen35", 48, 248_056)
     );
-    assert!(tessera_bundle_core::family::has_vision(&dir, vl_json, None, &ov).unwrap());
+    assert!(crate::family::qwen35::has_vision(&dir, vl_json, None, &ov).unwrap());
 }
 
 #[test]

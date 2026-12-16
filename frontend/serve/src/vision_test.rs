@@ -60,6 +60,7 @@ fn vision_path_spec_flags() {
         max_pixels: 0,
         image_token: 0,
         max_merged: 0,
+        max_hw: None,
     };
     let r = open_towers(&follower, Some(vis), None, &def_s).unwrap();
     assert!(r.0.is_none());

@@ -1,13 +1,13 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
-mod flux2;
+mod keys;
 pub mod merge;
 mod offer;
 #[cfg(test)]
 mod overlay_test;
 mod spec;
 
-pub use flux2::flux2_targets;
+pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, scatter};
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
