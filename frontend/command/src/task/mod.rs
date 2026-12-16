@@ -7,10 +7,10 @@ mod route_test;
 pub use route::run as route;
 
 use crate::source::{Origin, Source, Stop};
-pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use tessera_engine::progress::Progress;
+pub(crate) use tessera_frontend_registry::scatter;
 use tessera_routes::{Model, Slot};
 use tessera_serve::start::{self, Options};
 use tessera_tasks::task::{Ask, Chat, Embed, Field, Image, Run, Sink, Tag, Task, Usage, Value};
@@ -78,10 +78,9 @@ pub(crate) const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: boo
     }
 }
 
-gather! {
+tessera_frontend_registry::adopt! {
     /// Every command and task entry registered in this CLI.
-    #[gather]
-    pub static ENTRIES: scattered_collect::ScatteredSlice<Entry>;
+    pub static CLI_ENTRIES: ByName<Entry>, key |e| format!("{} {}", e.group, e.name);
 }
 
 /// Registers a command or task entry.
@@ -89,7 +88,7 @@ macro_rules! register {
     ($task:ty, $target:ty, $group:expr, $stays:expr) => {
         const _: () = {
             $crate::task::scatter! {
-                #[scatter($crate::task::ENTRIES)]
+                #[scatter($crate::task::CLI_ENTRIES)]
                 static ENTRY: $crate::task::Entry =
                     $crate::task::entry::<$task, $target>($group, $stays);
             }
@@ -106,14 +105,16 @@ register!(Tag, OnTagger, TASK, false);
 
 /// Commands first, then tasks, in deterministic order.
 pub fn entries() -> Vec<&'static Entry> {
-    let mut out: Vec<&'static Entry> = ENTRIES.iter().collect();
+    let mut out: Vec<&'static Entry> = CLI_ENTRIES.iter().collect();
     out.sort_by_key(|e| (e.group, !e.stays, e.name));
     out
 }
 
 /// The entry that `group` and `name` name.
 pub fn find(group: &str, name: &str) -> Option<&'static Entry> {
-    ENTRIES.iter().find(|e| e.group == group && e.name == name)
+    CLI_ENTRIES
+        .iter()
+        .find(|e| e.group == group && e.name == name)
 }
 
 /// A task's run target, and how the CLI opens one.

@@ -9,10 +9,10 @@ use super::spec::{ContentArgs, TagType, find_tags_close, json_tag_inner, next_ta
 use super::tool_stream::ToolState;
 use super::{BlockSpec, Body, Opener, ParsedResponse, ResponseEvent, ResponseParser};
 use crate::template::{FunctionCall, Template, ToolCall};
-use scattered_collect::declarative::gather;
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::error::Error;
 
@@ -29,10 +29,15 @@ pub struct Format {
     pub json: &'static str,
 }
 
-gather! {
+tessera_frontend_registry::adopt! {
     /// Every registered built-in reply format.
-    #[gather]
-    pub static FORMATS: scattered_collect::ScatteredSlice<Format>;
+    pub static FORMATS: Ordered<Format>, key |f| f.name, rank rank;
+}
+
+/// Where `pick` tries `format`, if its JSON reads.
+fn rank(format: &Format) -> Option<(Reverse<usize>, &'static str)> {
+    let needs: Needs = serde_json::from_str(format.json).ok()?;
+    Some((Reverse(needs.requires.len()), format.name))
 }
 
 /// Registers a built-in reply format: name, then JSON text.
@@ -73,7 +78,7 @@ pub fn pick(
         let needs: Needs = serde_json::from_str(format.json)?;
         formats.push((needs.requires, format.name, format.json));
     }
-    formats.sort_by_key(|(requires, name, _)| (std::cmp::Reverse(requires.len()), *name));
+    formats.sort_by_key(|(requires, name, _)| (Reverse(requires.len()), *name));
     for (requires, name, json) in formats {
         let parser = ResponseParser::compile(serde_json::from_str(json)?)?;
         let opener = parser

@@ -120,10 +120,9 @@ macro_rules! decoder {
 #[doc(hidden)]
 pub use tessera_lower::rule::scatter;
 
-tessera_lower::rule::gather! {
+tessera_lower::rule::adopt! {
     /// Every spec a `suite!` links into this binary.
-    #[gather]
-    pub static SPECS: scattered_collect::ScatteredSlice<&'static Spec>;
+    pub static SPECS: All<&'static Spec>, key |s| s.name;
 }
 
 /// A trace of a config outside the releases.
@@ -132,10 +131,9 @@ pub struct Source {
     pub graph: fn() -> Graph,
 }
 
-tessera_lower::rule::gather! {
+tessera_lower::rule::adopt! {
     /// Every source a `source!` links into this binary.
-    #[gather]
-    pub static SOURCES: scattered_collect::ScatteredSlice<Source>;
+    pub static SOURCES: ByName<Source>, key |s| s.name;
 }
 
 /// Registers the trace a want's `source` names: `source!("name", graph_fn)`.

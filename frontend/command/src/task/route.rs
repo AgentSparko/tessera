@@ -1,6 +1,6 @@
 //! A prompt or chat turn driven by JavaScript.
 
-use super::{ENTRIES, Entry, describe, entries, load, model};
+use super::{CLI_ENTRIES, Entry, describe, entries, load, model};
 use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -255,7 +255,7 @@ pub fn argv(
     if name == "reply" {
         return Ok(None);
     }
-    let tool = ENTRIES
+    let tool = CLI_ENTRIES
         .iter()
         .find(|t| t.name == name && t.example.is_some());
     let tool = tool.ok_or_else(bad)?;
@@ -480,7 +480,7 @@ impl Session {
     /// Confirms and runs or replaces the picked command.
     fn run_task(&self, pick: &Value, allow_replace: bool) -> Result<Value, Stop> {
         let name = pick.get("tool").and_then(Value::as_str).unwrap_or_default();
-        let entry = ENTRIES
+        let entry = CLI_ENTRIES
             .iter()
             .find(|e| e.name == name)
             .ok_or_else(|| failed(format!("the model picked {pick}")))?;

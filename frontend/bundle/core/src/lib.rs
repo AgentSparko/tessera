@@ -187,10 +187,9 @@ pub struct VisionLoader {
     pub load: fn(&DecoderVision) -> Result<LoadedVision, Failure>,
 }
 
-arch::gather! {
+tessera_frontend_registry::adopt! {
     /// Every vision tower loader linked into this binary.
-    #[gather]
-    pub static VISION_LOADERS: scattered_collect::ScatteredSlice<VisionLoader>;
+    pub static VISION_LOADERS: ByName<VisionLoader>, key |l| l.kind;
 }
 
 /// Registers a vision tower weight loader by kind name.
@@ -244,10 +243,9 @@ pub struct AudioLoader {
     pub load: fn(&DecoderAudio) -> Result<LoadedAudio, Failure>,
 }
 
-arch::gather! {
+tessera_frontend_registry::adopt! {
     /// Every audio encoder loader linked into this binary.
-    #[gather]
-    pub static AUDIO_LOADERS: scattered_collect::ScatteredSlice<AudioLoader>;
+    pub static AUDIO_LOADERS: ByName<AudioLoader>, key |l| l.kind;
 }
 
 /// Registers an audio encoder weight loader by kind name.

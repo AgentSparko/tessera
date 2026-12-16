@@ -6,7 +6,9 @@ mod lib_test;
 pub use scattered_collect::ScatteredSlice;
 pub use scattered_collect::declarative::{gather, scatter};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry as Slot};
+use std::fmt::{Debug, Display};
 use std::ops::Deref;
 
 /// How callers select from a registry.
@@ -23,14 +25,28 @@ pub struct ByName;
 pub struct Detect;
 /// Tried by rank, lowest first.
 pub struct Ordered(pub i32);
+/// Every entry applies.
+pub struct All;
 
 impl Mode for ByName {}
 impl Mode for Detect {}
+impl Mode for All {}
 impl Mode for Ordered {
     fn rank(&self) -> Option<i32> {
         Some(self.0)
     }
 }
+
+/// A mode with no rank.
+pub trait Unranked: Mode {}
+
+impl Unranked for ByName {}
+impl Unranked for Detect {}
+impl Unranked for All {}
+
+/// Compiles only for a mode with no rank.
+#[doc(hidden)]
+pub const fn unranked<M: Unranked>() {}
 
 /// A registered value. It dereferences to the value.
 pub struct Entry<M, T> {
@@ -125,24 +141,79 @@ pub fn keys<M, T>(entries: &[Entry<M, T>]) -> Vec<&'static str> {
 
 /// Each repeated key and each shared rank in `entries`.
 pub fn entry_faults<M: Mode, T>(entries: &[Entry<M, T>]) -> Vec<String> {
-    let mut out: Vec<_> = repeats(&keys(entries))
-        .map(|key| format!("`{key}` is registered twice"))
-        .collect();
+    let ranked = entries
+        .iter()
+        .filter_map(|e| Some((e.mode.rank()?, e.keys[0])));
+    let mut out = key_faults(keys(entries));
+    out.extend(rank_faults(ranked));
+    out
+}
+
+/// Each key that `keys` repeats.
+fn key_faults<K: Ord + Display>(mut keys: Vec<K>) -> Vec<String> {
+    keys.sort_unstable();
+    let twice = repeats(&keys).map(|key| format!("`{key}` is registered twice"));
+    twice.collect()
+}
+
+/// Each pair of keys that shares a rank.
+fn rank_faults<R: Ord + Debug, K: Display>(
+    ranked: impl IntoIterator<Item = (R, K)>,
+) -> Vec<String> {
+    let mut out = Vec::new();
     let mut ranks = BTreeMap::new();
-    for e in entries {
-        if let Some(rank) = e.mode.rank()
-            && let Some(other) = ranks.insert(rank, e.keys[0])
-        {
-            out.push(format!("`{other}` and `{}` share rank {rank}", e.keys[0]));
+    for (rank, key) in ranked {
+        match ranks.entry(rank) {
+            Slot::Vacant(slot) => {
+                slot.insert(key);
+            }
+            Slot::Occupied(mut slot) => {
+                let shared = format!("`{}` and `{key}` share rank {:?}", slot.get(), slot.key());
+                out.push(shared);
+                slot.insert(key);
+            }
         }
     }
     out
 }
 
-/// Each name that `sorted` repeats, once.
-fn repeats<'a>(sorted: &[&'a str]) -> impl Iterator<Item = &'a str> + use<'a> {
+/// Each value that `sorted` repeats, once.
+fn repeats<K: Ord>(sorted: &[K]) -> impl Iterator<Item = &K> {
     let pairs = sorted.windows(2).filter(|w| w[0] == w[1]);
-    pairs.map(|w| w[0]).collect::<BTreeSet<_>>().into_iter()
+    pairs.map(|w| &w[0]).collect::<BTreeSet<_>>().into_iter()
+}
+
+/// The keys `key` gives `values`, sorted.
+#[doc(hidden)]
+pub fn adopted_keys<T, K: Display>(
+    values: &'static [T],
+    key: Option<fn(&'static T) -> K>,
+) -> Vec<String> {
+    let mut all: Vec<_> = key.map_or_else(Vec::new, |key| {
+        values.iter().map(|v| key(v).to_string()).collect()
+    });
+    all.sort_unstable();
+    all
+}
+
+/// Repeated keys, and shared ranks named by key or rank.
+#[doc(hidden)]
+pub fn adopted_faults<T, K: Display, R: Ord + Debug>(
+    values: &'static [T],
+    key: Option<fn(&'static T) -> K>,
+    rank: Option<fn(&'static T) -> R>,
+) -> Vec<String> {
+    let name = |v, r: &R| key.map_or_else(|| format!("{r:?}"), |k| k(v).to_string());
+    let mut out = key_faults(adopted_keys(values, key));
+    if let Some(rank) = rank {
+        let ranked = values.iter().map(|v| {
+            let r = rank(v);
+            let named = name(v, &r);
+            (r, named)
+        });
+        out.extend(rank_faults(ranked));
+    }
+    out
 }
 
 /// A declared registry.
@@ -152,7 +223,7 @@ pub struct Registry {
     pub module: &'static str,
     /// The name of its `Mode`.
     pub mode: &'static str,
-    pub keys: fn() -> Vec<&'static str>,
+    pub keys: fn() -> Vec<String>,
     pub faults: fn() -> Vec<String>,
 }
 
@@ -192,7 +263,7 @@ macro_rules! registry {
                     name: stringify!($name),
                     module: module_path!(),
                     mode: stringify!($mode),
-                    keys: || $crate::keys(&$name),
+                    keys: || $crate::keys(&$name).into_iter().map(String::from).collect(),
                     faults: || $crate::entry_faults(&$name),
                 };
             }
@@ -225,11 +296,58 @@ macro_rules! register {
     };
 }
 
+/// Declares a registry of plain values, with keys and ranks.
+#[macro_export]
+macro_rules! adopt {
+    (@some $ty:ty,) => {
+        None::<fn(&'static $ty) -> &'static str>
+    };
+    (@some $ty:ty, $f:expr) => {
+        Some::<fn(&'static $ty) -> _>($f)
+    };
+    (@mode $mode:ident) => {
+        const _: () = $crate::unranked::<$crate::$mode>();
+    };
+    (@mode $mode:ident $rank:expr) => {
+        const _: fn($crate::$mode) -> $crate::Ordered = |mode| mode;
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis static $name:ident: $mode:ident<$ty:ty> $(, key $key:expr)? $(, rank $rank:expr)?;
+    ) => {
+        $crate::gather! {
+            $(#[$meta])*
+            #[gather]
+            $vis static $name: $crate::ScatteredSlice<$ty>;
+        }
+        $crate::adopt!(@mode $mode $($rank)?);
+        const _: () = {
+            $crate::scatter! {
+                #[scatter($crate::REGISTRIES)]
+                static REGISTRY: $crate::Registry = $crate::Registry {
+                    name: stringify!($name),
+                    module: module_path!(),
+                    mode: stringify!($mode),
+                    keys: || $crate::adopted_keys(&$name, $crate::adopt!(@some $ty, $($key)?)),
+                    faults: || $crate::adopted_faults(
+                        &$name,
+                        $crate::adopt!(@some $ty, $($key)?),
+                        $crate::adopt!(@some $ty, $($rank)?),
+                    ),
+                };
+            }
+        };
+        $crate::symbol!(stringify!($name));
+    };
+}
+
 /// Exports a symbol that the linker accepts once.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! symbol {
     ($name:expr) => {
+        // A unit test binary can link its crate twice.
+        #[cfg(not(test))]
         const _: () = {
             #[used]
             #[unsafe(export_name = concat!("tessera_registry$", $name))]

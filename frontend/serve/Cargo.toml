@@ -23,6 +23,7 @@ guided = ["tessera-tasks/guided"]
 
 [dependencies]
 tessera-engine = { workspace = true }
+tessera-frontend-registry = { workspace = true }
 tessera-bundle = { workspace = true }
 tessera-tokenize = { workspace = true }
 serde = { version = "1", features = ["derive"] }
@@ -36,7 +37,6 @@ tessera-recipe = { workspace = true }
 tessera-routes = { workspace = true }
 tessera-speech = { workspace = true }
 tessera-video = { workspace = true }
-scattered-collect = "0.22"
 tessera-tasks = { workspace = true }
 
 [dev-dependencies]

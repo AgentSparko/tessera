@@ -13,4 +13,4 @@ pub mod task;
 #[cfg(test)]
 mod vision_test;
 
-pub(crate) use scattered_collect::declarative::{gather, scatter};
+pub(crate) use tessera_frontend_registry::{adopt, scatter};

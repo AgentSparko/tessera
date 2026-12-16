@@ -8,6 +8,6 @@ description = "Vision and audio codec traits, their registries and shared code"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-scattered-collect = "0.22"
+tessera-registry = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 tessera-mem = { workspace = true }

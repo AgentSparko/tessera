@@ -18,10 +18,10 @@ pub use marks::{EDGE_MARK, Marks, PLAIN_MARK};
 pub use native::{RENDERERS, Renderer, Signs};
 pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
-#[doc(hidden)]
-pub use scattered_collect::declarative::scatter;
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 pub use template::{compact, sort_json, spaced};
+#[doc(hidden)]
+pub use tessera_frontend_registry::scatter;
 
 use std::error::Error;
 use std::path::Path;

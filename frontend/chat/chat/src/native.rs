@@ -2,7 +2,6 @@
 
 use crate::marks::Marks;
 use crate::template::{Flags, Kind, Message, RenderOptions, Template};
-use scattered_collect::declarative::gather;
 use serde_json::Value;
 use std::error::Error;
 use std::path::Path;
@@ -38,10 +37,9 @@ pub trait Renderer: Sync {
     fn edges(&self) -> bool;
 }
 
-gather! {
+tessera_frontend_registry::adopt! {
     /// Every registered native renderer.
-    #[gather]
-    pub static RENDERERS: scattered_collect::ScatteredSlice<&'static dyn Renderer>;
+    pub static RENDERERS: Detect<&'static dyn Renderer>, key |r| r.name();
 }
 
 /// Registers a native renderer: a `&'static dyn Renderer` expression.

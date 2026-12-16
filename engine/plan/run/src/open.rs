@@ -5,7 +5,7 @@ use crate::{Error, Run};
 use tessera_codegen::Precision;
 use tessera_engine_settings::Settings;
 use tessera_lower::Plan;
-use tessera_lower::rule::{gather, scatter};
+use tessera_lower::rule::{adopt, scatter};
 
 /// A runner, or the plan back when declined.
 pub type Opened<T> = Result<Result<T, Error>, Box<Plan>>;
@@ -36,10 +36,9 @@ pub const GPU: u8 = 2;
 /// The host takes every plan the others decline.
 pub const HOST: u8 = 3;
 
-gather! {
+adopt! {
     /// Every opener linked into this binary.
-    #[gather]
-    pub static OPENERS: scattered_collect::ScatteredSlice<Opener>;
+    pub static OPENERS: Ordered<Opener>, rank |o| o.order;
 }
 
 /// The linked openers in the order they are tried.

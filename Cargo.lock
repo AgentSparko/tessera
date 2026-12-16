@@ -2197,12 +2197,12 @@ dependencies = [
 name = "tessera-bundle-core"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-overlay",
  "tessera-testkit",
  "tessera-tokenize",
@@ -2280,12 +2280,12 @@ dependencies = [
  "jiff",
  "minijinja",
  "minijinja-contrib",
- "scattered-collect",
  "serde",
  "serde_json",
  "sha2",
  "tessera-chat-formats",
  "tessera-chat-kimi",
+ "tessera-frontend-registry",
  "tessera-testkit",
 ]
 
@@ -2309,11 +2309,11 @@ dependencies = [
 name = "tessera-checkpoint"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "sha2",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-pagecache",
@@ -2334,9 +2334,9 @@ name = "tessera-codec"
 version = "0.1.0"
 dependencies = [
  "image",
- "scattered-collect",
  "serde",
  "tessera-mem",
+ "tessera-registry",
 ]
 
 [[package]]
@@ -2416,11 +2416,11 @@ name = "tessera-command"
 version = "0.1.0"
 dependencies = [
  "include_dir",
- "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-recipe",
@@ -2437,7 +2437,6 @@ dependencies = [
 name = "tessera-composites"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "tessera-graph",
  "tessera-lower",
  "tessera-trace",
@@ -2816,6 +2815,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-models",
+ "tessera-registry",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -2915,6 +2915,13 @@ dependencies = [
  "tessera-run",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-frontend-registry"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
 ]
 
 [[package]]
@@ -3155,13 +3162,13 @@ dependencies = [
 name = "tessera-kernel-registry"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-codegen",
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-platform",
+ "tessera-registry",
  "tessera-steps",
 ]
 
@@ -3227,7 +3234,6 @@ name = "tessera-lower"
 version = "0.1.0"
 dependencies = [
  "derive_more",
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-codegen",
@@ -3237,6 +3243,7 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-mem",
  "tessera-platform",
+ "tessera-registry",
  "tessera-sim",
  "tessera-steps",
  "tessera-testkit",
@@ -3343,10 +3350,10 @@ dependencies = [
 name = "tessera-models-core"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-graph",
+ "tessera-registry",
  "tessera-trace",
 ]
 
@@ -3427,11 +3434,11 @@ dependencies = [
 name = "tessera-overlay"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-testkit",
  "tessera-tokenize",
@@ -3448,7 +3455,6 @@ dependencies = [
 name = "tessera-parity"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
@@ -3649,11 +3655,11 @@ dependencies = [
 name = "tessera-routes"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-chat",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-http",
  "tessera-realtime",
  "tessera-speech",
@@ -3730,7 +3736,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rayon",
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-codegen",
@@ -3790,13 +3795,13 @@ dependencies = [
 name = "tessera-serve"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
  "tessera-frontend-comm",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-models",

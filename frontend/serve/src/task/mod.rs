@@ -35,10 +35,9 @@ mod intake_test;
 #[cfg(test)]
 mod priority_test;
 
-crate::gather! {
+crate::adopt! {
     /// Every task entry linked into this server.
-    #[gather]
-    pub static ENTRIES: scattered_collect::ScatteredSlice<Entry>;
+    pub static SERVE_ENTRIES: ByName<Entry>, key Entry::key;
 }
 
 /// Registers a serve task entry.
@@ -46,7 +45,7 @@ macro_rules! entry {
     ($entry:expr) => {
         const _: () = {
             $crate::scatter! {
-                #[scatter($crate::task::ENTRIES)]
+                #[scatter($crate::task::SERVE_ENTRIES)]
                 static ENTRY: $crate::task::Entry = $entry;
             }
         };
@@ -124,6 +123,17 @@ pub struct Entry {
     pub flags: &'static [Flag],
     /// Fills the slot, then serves until the process ends.
     pub open: fn(&Load, Settings) -> Result<(), String>,
+}
+
+impl Entry {
+    /// The task, then what picks this entry.
+    fn key(&self) -> String {
+        match self.pick {
+            Pick::Plain => self.task.to_string(),
+            Pick::Given(flags) => format!("{} {}", self.task, flags.join(" ")),
+            Pick::Class(class) => format!("{} class {class}", self.task),
+        }
+    }
 }
 
 /// The options, model name and slot an entry loads into.
@@ -286,7 +296,7 @@ impl<'a> Load<'a> {
 
 /// Registered entries in deterministic usage order.
 pub fn sorted() -> Vec<&'static Entry> {
-    let mut out: Vec<&'static Entry> = ENTRIES.iter().collect();
+    let mut out: Vec<&'static Entry> = SERVE_ENTRIES.iter().collect();
     out.sort_by_key(|e| {
         let pick = match e.pick {
             Pick::Plain => (0, ""),

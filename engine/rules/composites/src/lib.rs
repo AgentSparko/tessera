@@ -6,7 +6,7 @@ pub mod resid_gate;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
 use tessera_lower::form::Load;
-use tessera_lower::rule::{Declines, gather};
+use tessera_lower::rule::{Declines, adopt};
 use tessera_lower::{Compute, T, Tree};
 
 #[doc(hidden)]
@@ -56,11 +56,10 @@ impl Want {
     }
 }
 
-gather! {
+adopt! {
     /// Linked wants and one placeholder. Only `want!` names this.
     #[doc(hidden)]
-    #[gather]
-    pub static RAW_WANTS: scattered_collect::ScatteredSlice<Want>;
+    pub static RAW_WANTS: All<Want>, key |w| format!("{} reads {}", w.rule, w.name);
 }
 
 /// Every want a rule linked into this binary.

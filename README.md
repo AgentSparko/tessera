@@ -278,6 +278,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Maps files and evicts their pages from the OS cache</td></tr>
 <tr><td>&emsp;<a href="frontend/realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
+<tr><td>&emsp;<a href="frontend/registry">registry/</a></td><td>tessera-frontend-registry</td><td>Link-time registry macros for frontend crates</td></tr>
 <tr><td>&emsp;<a href="frontend/routes">routes/</a></td><td>tessera-routes</td><td>OpenAI and Anthropic shaped HTTP routes over a loaded model</td></tr>
 <tr><td>&emsp;<a href="frontend/script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>
 <tr><td>&emsp;<a href="frontend/serve">serve/</a></td><td>tessera-serve</td><td>Loads tasks over ranks, then serves them on HTTP</td></tr>

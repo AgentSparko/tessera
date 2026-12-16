@@ -1,16 +1,15 @@
 //! Registry of model key mappers for overlay stems.
 
 use crate::merge::SliceOp;
-use scattered_collect::declarative::gather;
-pub use scattered_collect::declarative::scatter;
+use tessera_frontend_registry::adopt;
+pub use tessera_frontend_registry::scatter;
 
 /// Targets for a stem it owns, else `None`.
 pub type KeyMapper = fn(&str) -> Option<Vec<(String, SliceOp)>>;
 
-gather! {
+adopt! {
     /// Every registered key mapper.
-    #[gather]
-    pub static KEY_MAPPERS: scattered_collect::ScatteredSlice<KeyMapper>;
+    pub static KEY_MAPPERS: All<KeyMapper>;
 }
 
 /// Registers a key mapper function.

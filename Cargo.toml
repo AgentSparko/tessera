@@ -69,6 +69,7 @@ tessera-engine-hooks = { path = "engine/hooks" }
 tessera-engine = { path = "engine/engine" }
 tessera-engine-settings = { path = "engine/settings" }
 tessera-frontend-comm = { path = "frontend/comm" }
+tessera-frontend-registry = { path = "frontend/registry" }
 tessera-frontend-settings = { path = "frontend/settings" }
 tessera-dl = { path = "engine/gpu/dl" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }

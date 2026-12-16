@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Named composites: the ports and values a rule reads, checked against traces"
 
 [dependencies]
-scattered-collect = "0.22"
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 

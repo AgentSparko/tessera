@@ -44,9 +44,8 @@ impl PartialEq for dyn Layout {
 
 impl Eq for dyn Layout {}
 
-tessera_registry::gather! {
-    #[gather]
-    pub static LAYOUTS: tessera_registry::ScatteredSlice<&'static dyn Layout>;
+tessera_registry::adopt! {
+    pub static LAYOUTS: ByName<&'static dyn Layout>, key |l| l.name();
 }
 
 /// Registers a layout for recipes to name.

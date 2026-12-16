@@ -3,7 +3,7 @@
 use crate::form::{BF16_FORM, Load, Pins};
 use crate::kernel_identity;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
-use crate::rule::{Rule, gather, rules_with};
+use crate::rule::{Rule, adopt, rules_with};
 use crate::{Crossing, Kernel, KernelRef, Ring};
 use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
@@ -211,10 +211,9 @@ impl Default for Device {
 /// The platform of the GPU `settings` picks, if it opens.
 pub type Ask = fn(&Settings) -> Option<LowerPlatform>;
 
-gather! {
+adopt! {
     /// Each linked runtime may answer for its GPU.
-    #[gather]
-    pub static ASKERS: scattered_collect::ScatteredSlice<Ask>;
+    pub static ASKERS: Detect<Ask>;
 }
 
 /// The GPU platform a linked runtime reports, if any.

@@ -8,7 +8,7 @@ description = "Registered kernel knobs, bases and backend files"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-scattered-collect = "0.22"
+tessera-registry = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-platform = { workspace = true }
 tessera-codegen = { workspace = true }

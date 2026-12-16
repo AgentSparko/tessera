@@ -13,6 +13,7 @@ testing = []
 
 [dependencies]
 tessera-engine = { workspace = true }
+tessera-frontend-registry = { workspace = true }
 tessera-chat = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 # Questions answer in the order a request gives them.
@@ -21,5 +22,4 @@ tessera-http = { workspace = true }
 tessera-realtime = { workspace = true }
 tessera-speech = { workspace = true }
 tessera-video = { workspace = true }
-scattered-collect = "0.22"
 tessera-tasks = { workspace = true }

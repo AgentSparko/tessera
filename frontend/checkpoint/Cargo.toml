@@ -7,9 +7,9 @@ publish.workspace = true
 description = "Reads weights from safetensors files"
 
 [dependencies]
-scattered-collect = "0.22"
 thiserror = "2"
 tessera-engine = { workspace = true }
+tessera-frontend-registry = { workspace = true }
 tessera-pagecache = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }

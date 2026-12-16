@@ -12,7 +12,7 @@ use tessera_codegen::kept::Layout;
 use tessera_engine_settings::Backend;
 use tessera_graph::Mask;
 
-pub use scattered_collect::declarative::{gather, scatter};
+pub use tessera_registry::{adopt, scatter};
 
 /// The sizes one attention works over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,18 +337,16 @@ impl PartialEq for Rule {
     }
 }
 
-gather! {
-    #[gather]
-    pub static RULES: scattered_collect::ScatteredSlice<Rule>;
+adopt! {
+    pub static RULES: All<Rule>, key |r| r.name;
 }
 
 /// Lists declined composite bodies. Its closure names rules here.
 pub type Declines = for<'a> fn(&Tree<'a>, &dyn Fn(&str) -> bool) -> Vec<String>;
 
-gather! {
+adopt! {
     /// Each linked scan for declined composite bodies.
-    #[gather]
-    pub static DECLINES: scattered_collect::ScatteredSlice<Declines>;
+    pub static DECLINES: All<Declines>;
 }
 
 fn none_declined(_: &Tree, _: &dyn Fn(&str) -> bool) -> Vec<String> {

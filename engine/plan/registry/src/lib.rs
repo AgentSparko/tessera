@@ -7,8 +7,8 @@ pub mod table;
 #[cfg(test)]
 mod table_test;
 
-pub use scattered_collect::declarative::{gather, scatter};
 pub use table::{Entry, Target};
+pub use tessera_registry::scatter;
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,9 +26,8 @@ pub struct Knob {
     pub legacy_env: Option<&'static str>,
 }
 
-gather! {
-    #[gather]
-    pub static KNOBS: scattered_collect::ScatteredSlice<Knob>;
+tessera_registry::adopt! {
+    pub static KNOBS: ByName<Knob>, key |k| format!("{}:{}", k.kernel, k.name);
 }
 
 /// Built-in plan override entries declared by one `knob_table!` block.
@@ -39,9 +38,8 @@ pub struct KnobTable {
     pub entries: &'static [Entry<'static>],
 }
 
-gather! {
-    #[gather]
-    pub static KNOB_TABLES: scattered_collect::ScatteredSlice<KnobTable>;
+tessera_registry::adopt! {
+    pub static KNOB_TABLES: All<KnobTable>, key |t| format!("{} {}", t.file, t.kernel);
 }
 
 static GUEST_KNOBS: OnceLock<Mutex<Vec<Knob>>> = OnceLock::new();

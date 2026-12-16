@@ -12,7 +12,8 @@ use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::{Graph, Pins, PleConfig, Steps};
 use tessera_tokenize::hf::Hf;
 
-pub use scattered_collect::declarative::{gather, scatter};
+use tessera_frontend_registry::adopt;
+pub use tessera_frontend_registry::scatter;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -132,9 +133,8 @@ impl Arch {
     }
 }
 
-gather! {
-    #[gather]
-    pub static ARCHES: scattered_collect::ScatteredSlice<Arch>;
+adopt! {
+    pub static ARCHES: Detect<Arch>, key |a| a.name;
 }
 
 /// Loads a one-file model: path, sizes, rules, steps, overrides, taps.
@@ -147,9 +147,8 @@ pub struct FileOpener {
     pub load: OpenFile,
 }
 
-gather! {
-    #[gather]
-    pub static FILE_OPENERS: scattered_collect::ScatteredSlice<FileOpener>;
+adopt! {
+    pub static FILE_OPENERS: Detect<FileOpener>;
 }
 
 /// Loads the one-file model at `path`.

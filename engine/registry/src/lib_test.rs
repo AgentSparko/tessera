@@ -32,3 +32,24 @@ fn selection_and_faults() {
     assert_eq!(ordered(&RANKED, |v| Some(*v)), Ok(2));
     assert_eq!(entry_faults(&RANKED), ["`late` and `tied` share rank 2"]);
 }
+
+adopt! {
+    static TIED: Ordered<(u8, &'static str)>, key |v| v.1, rank |v| v.0;
+}
+
+scatter! {
+    #[scatter(TIED)]
+    static FIRST: (u8, &str) = (1, "a");
+}
+
+scatter! {
+    #[scatter(TIED)]
+    static SECOND: (u8, &str) = (1, "a");
+}
+
+#[test]
+fn adopted_faults() {
+    let tied = REGISTRIES.iter().find(|r| r.name == "TIED").unwrap();
+    let faults = ["`a` is registered twice", "`a` and `a` share rank 1"];
+    assert_eq!((tied.faults)(), faults);
+}

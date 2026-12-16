@@ -1,7 +1,6 @@
 //! Template quirks of model families, as registered data.
 
 use minijinja::{Error, ErrorKind};
-use scattered_collect::declarative::gather;
 
 /// The template quirks of one model family.
 pub struct Dialect {
@@ -34,10 +33,9 @@ impl Dialect {
     };
 }
 
-gather! {
+tessera_frontend_registry::adopt! {
     /// Every registered dialect.
-    #[gather]
-    pub static DIALECTS: scattered_collect::ScatteredSlice<Dialect>;
+    pub static DIALECTS: Detect<Dialect>, key |d| d.name;
 }
 
 /// Registers a dialect: name, then the fields it sets.

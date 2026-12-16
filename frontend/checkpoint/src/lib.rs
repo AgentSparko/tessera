@@ -40,7 +40,7 @@ pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
 pub use offer::{Offer, OfferOverlay, RawSpan, Slice, Stored};
-pub(crate) use scattered_collect::declarative::{gather, scatter};
+pub(crate) use tessera_frontend_registry::scatter;
 pub use torch::Torch;
 
 use std::path::Path;
@@ -62,10 +62,9 @@ pub(crate) struct Loader {
     pub open: OpenFn,
 }
 
-gather! {
+tessera_frontend_registry::adopt! {
     /// Every checkpoint format loader linked into this binary.
-    #[gather]
-    pub(crate) static LOADERS: scattered_collect::ScatteredSlice<Loader>;
+    pub(crate) static LOADERS: Ordered<Loader>, rank |l| l.order;
 }
 
 /// Registers a checkpoint format loader.

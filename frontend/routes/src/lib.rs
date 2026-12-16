@@ -30,13 +30,13 @@ mod wire;
 use http::{Body, Request, Response};
 pub use images::base64;
 use responses::{MemoryStore, ResponseStore};
-pub use scattered_collect::declarative::{gather, scatter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::{RenderOptions, ResponseParser};
 use tessera_engine::progress::{Event, Open, Unit};
 use tessera_engine::turns::Turns;
+pub use tessera_frontend_registry::scatter;
 pub use tessera_tasks::api::Model;
 use tessera_tasks::api::ToolChoice;
 use wire::{Detokenize, Messages, Tokenize};
@@ -527,9 +527,8 @@ pub struct Route {
     pub handle: fn(&RouteCtx) -> Option<Response>,
 }
 
-gather! {
-    #[gather]
-    pub static ROUTES: scattered_collect::ScatteredSlice<Route>;
+tessera_frontend_registry::adopt! {
+    pub static ROUTES: ByName<Route>, key |r| format!("{} {}", r.method.unwrap_or("*"), r.path);
 }
 
 /// Registers an exact, counted, or prefix HTTP route.

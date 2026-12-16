@@ -19,10 +19,10 @@ tessera-sim = { workspace = true }
 tessera-work = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-scattered-collect = "0.22"
 tessera-codegen = { workspace = true }
 tessera-kernel-macro = { workspace = true }
 tessera-kernel-registry = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-steps = { workspace = true }

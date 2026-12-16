@@ -7,10 +7,10 @@ publish.workspace = true
 description = "Weight overlays for LoRA, spectral edits, deltas and replacements"
 
 [dependencies]
-scattered-collect = "0.22"
 serde_json = "1"
 tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }
+tessera-frontend-registry = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 
 [dev-dependencies]

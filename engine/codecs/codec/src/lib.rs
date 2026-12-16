@@ -9,9 +9,8 @@ pub use raster::{
     RgbImage, decode_image, parallel_chunks, resize_bicubic, resize_bilinear, resize_lanczos,
     synthetic_rgb, workers,
 };
-use scattered_collect::declarative::gather;
-pub use scattered_collect::declarative::scatter;
 use tessera_mem::Tensor;
+pub use tessera_registry::scatter;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -63,10 +62,9 @@ pub const fn caller<T: VisionCodec>(_: &T) -> Encode<T> {
     T::encode
 }
 
-gather! {
+tessera_registry::adopt! {
     /// Every registered vision codec.
-    #[gather]
-    pub static CODECS: scattered_collect::ScatteredSlice<&'static dyn VisionCodec>;
+    pub static CODECS: ByName<&'static dyn VisionCodec>, key |c| c.kind();
 }
 
 /// Registers a vision codec value.

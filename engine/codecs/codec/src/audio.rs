@@ -1,7 +1,6 @@
 //! The audio codec trait, its registry and shared transcript code.
 
 use crate::{Error, MakeInputs};
-use scattered_collect::declarative::gather;
 use std::path::Path;
 use std::sync::mpsc;
 use tessera_mem::Tensor;
@@ -211,10 +210,9 @@ pub const fn callers<C: AudioCodec, S: Session>(_: &C) {
     let _ = (S::encode, S::diarize);
 }
 
-gather! {
+tessera_registry::adopt! {
     /// Every registered audio codec.
-    #[gather]
-    pub static AUDIO_CODECS: scattered_collect::ScatteredSlice<&'static dyn AudioCodec>;
+    pub static AUDIO_CODECS: ByName<&'static dyn AudioCodec>, key |c| c.kind();
 }
 
 /// Registers an audio codec value and names its session type.

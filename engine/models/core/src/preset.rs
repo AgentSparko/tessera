@@ -3,7 +3,7 @@
 use tessera_trace::Graph;
 
 #[cfg(not(target_family = "wasm"))]
-pub use scattered_collect::declarative::{gather, scatter};
+pub use tessera_registry::scatter;
 
 /// A model's graphs by name.
 pub struct Preset {
@@ -26,9 +26,8 @@ impl Preset {
 
 // Wasm has no link sections, so no registry there.
 #[cfg(not(target_family = "wasm"))]
-gather! {
-    #[gather]
-    pub static PRESETS: scattered_collect::ScatteredSlice<Preset>;
+tessera_registry::adopt! {
+    pub static PRESETS: ByName<Preset>, key |p| p.name;
 }
 
 /// The preset value: name, then `field: value` pairs.

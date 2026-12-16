@@ -9,7 +9,7 @@ pub use crate::table::{self, Entry, Target};
 pub use tessera_codegen::guards::bare_bounds;
 pub use tessera_steps::Source;
 
-use crate::{Knobs, gather};
+use crate::Knobs;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -133,19 +133,16 @@ impl Header {
     }
 }
 
-gather! {
-    #[gather]
-    pub static HEADERS: scattered_collect::ScatteredSlice<Header>;
+tessera_registry::adopt! {
+    pub static HEADERS: ByName<Header>, key |h| format!("{}/{}", h.krate, h.file);
 }
 
-gather! {
-    #[gather]
-    pub static BASES: scattered_collect::ScatteredSlice<Base>;
+tessera_registry::adopt! {
+    pub static BASES: ByName<Base>, key |b| b.key();
 }
 
-gather! {
-    #[gather]
-    pub static MODULES: scattered_collect::ScatteredSlice<Module>;
+tessera_registry::adopt! {
+    pub static MODULES: ByName<Module>, key |m| format!("{}/{}", m.krate, m.file);
 }
 
 /// The end of `lead` then `-` or `_` in `bytes` from `at`.

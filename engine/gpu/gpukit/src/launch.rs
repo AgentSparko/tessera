@@ -4,7 +4,6 @@ use crate::Error;
 use crate::backend::Backend;
 use std::ffi::{CStr, c_void};
 use tessera_platform::limits::GRID_DOWN;
-use tessera_registry::{ScatteredSlice, gather};
 
 /// A raw driver handle.
 pub type Handle = *mut c_void;
@@ -61,10 +60,9 @@ pub struct Interposed {
     pub make: fn() -> Box<dyn Interposer>,
 }
 
-gather! {
+tessera_registry::adopt! {
     /// Every interposer linked into this binary.
-    #[gather]
-    pub static INTERPOSERS: ScatteredSlice<Interposed>;
+    pub static INTERPOSERS: ByName<Interposed>, key |i| i.backend.name();
 }
 
 /// The interposer linked for `backend`. Panics when two are linked.

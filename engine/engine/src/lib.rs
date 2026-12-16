@@ -111,6 +111,7 @@ pub use tessera_lower::{
     knobs, labels, rules,
 };
 pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
+pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;

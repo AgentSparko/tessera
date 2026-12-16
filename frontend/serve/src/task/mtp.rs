@@ -52,10 +52,9 @@ struct BuiltIn {
     open: fn(&Load, Settings, usize) -> Result<(), String>,
 }
 
-crate::gather! {
+crate::adopt! {
     /// Every built-in drafter linked into this server.
-    #[gather]
-    static BUILT_IN: scattered_collect::ScatteredSlice<BuiltIn>;
+    static BUILT_IN: Detect<BuiltIn>, key |b| b.name;
 }
 
 crate::scatter! {

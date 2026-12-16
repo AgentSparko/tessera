@@ -13,13 +13,13 @@ testing = []
 
 [dependencies]
 tessera-engine = { workspace = true }
+tessera-frontend-registry = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-overlay = { workspace = true }
 tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-scattered-collect = "0.22"
 
 [dev-dependencies]
 tessera-testkit = { workspace = true }

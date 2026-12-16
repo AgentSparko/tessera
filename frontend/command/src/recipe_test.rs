@@ -82,7 +82,7 @@ fn remote_flags_classified() {
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();
     let chk: BTreeSet<&str> = REMOTE_CHECKED.iter().copied().collect();
     assert!(allow.is_disjoint(&chk) && allow.is_disjoint(&loc) && chk.is_disjoint(&loc));
-    let mut known: BTreeSet<String> = tessera_serve::task::ENTRIES
+    let mut known: BTreeSet<String> = tessera_serve::task::SERVE_ENTRIES
         .iter()
         .flat_map(|e| e.flags)
         .map(|f| f.name.trim_start_matches("--").replace('-', "_"))
