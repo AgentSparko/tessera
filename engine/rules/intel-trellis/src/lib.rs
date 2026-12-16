@@ -12,7 +12,26 @@ mod prefill;
 #[cfg(test)]
 mod prefill_num_test;
 mod standalone;
-mod tune;
+mod tune {
+    //! Tuning knobs for Intel trellis prefill.
+
+    tessera_lower::knob_table! {
+        kernel "intel_trellis_prefill" as PrefillTune;
+        pre_min_rows = 32, knob 1..=65536;
+    }
+
+    tessera_lower::knob_table! {
+        kernel "intel_picked_trellis_prefill" as PickedPrefillTune;
+        pre_min_rows = 64, knob 1..=65536;
+        // Two same-expert tiles per weight decode.
+        pair = 1, knob 0..=1;
+    }
+
+    tessera_lower::knob_table! {
+        kernel "intel_trellis_mix" as MixTune;
+        bucket_rows = 16, knob 1..=64;
+    }
+}
 
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
@@ -31,6 +50,7 @@ pub(crate) const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 
 pub(crate) const COMMON: &str = include_str!("trellis.kernel");
 const DECODE: &str = include_str!("decode.kernel");
+const DECODE_MULTI: &str = include_str!("decode_multi.kernel");
 pub(crate) const PICKED: &str = concat!(
     include_str!("trellis.kernel"),
     include_str!("picked.kernel")
@@ -126,6 +146,10 @@ type Cache = std::sync::Mutex<
     std::collections::HashMap<(u32, u32, usize, usize, usize), (&'static str, &'static str)>,
 >;
 
+type MultiCache = std::sync::Mutex<
+    std::collections::HashMap<(u32, u32, usize, usize, usize), (&'static str, &'static str)>,
+>;
+
 type Fc1Cache = std::sync::Mutex<std::collections::HashMap<(u32, u32, u32, u32), &'static str>>;
 
 type DownCache = std::sync::Mutex<std::collections::HashMap<(u32, u32), &'static str>>;
@@ -185,6 +209,57 @@ pub(crate) fn dense_meta_stripes(
             let entry: &'static str = Box::leak(entry.into_boxed_str());
             (text, entry)
         })
+}
+
+/// Multi-row dense source and entry, folded in pairs.
+pub(crate) fn dense_meta_multi(
+    k2: u32,
+    book: u32,
+    rows: usize,
+    stripes: usize,
+    tile_read: usize,
+) -> (&'static str, &'static str) {
+    static CACHE: std::sync::OnceLock<MultiCache> = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    *guard
+        .entry((k2, book, rows, stripes, tile_read))
+        .or_insert_with(|| {
+            let mut tail = String::new();
+            if stripes > 1 {
+                tail.push_str(&format!("_s{stripes}"));
+            }
+            if tile_read != 0 {
+                tail.push_str("_d2");
+            }
+            let split = usize::from(stripes > 1);
+            let entry = format!("intel_trellis_k{k2}_b{book}_r{rows}{tail}_m{rows}");
+            let text = format!(
+                "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
+                 #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
+                 #define TRELLIS_KSTRIPES {stripes}u\n\
+                 #define TRELLIS_TILE_READ {tile_read}u\n\
+                 #define TRELLIS_SPLIT {split}u\n\
+                 #define INTEL_TRELLIS_ENTRY {entry}\n\
+                 #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n{COMMON}{DECODE_MULTI}"
+            );
+            let text: &'static str = Box::leak(text.into_boxed_str());
+            let entry: &'static str = Box::leak(entry.into_boxed_str());
+            (text, entry)
+        })
+}
+
+/// Reduce source and entry of a multi-row split dense kernel.
+pub(crate) fn dense_meta_multi_red(
+    k2: u32,
+    book: u32,
+    rows: usize,
+    stripes: usize,
+    tile_read: usize,
+) -> (&'static str, &'static str) {
+    let (text, entry) = dense_meta_multi(k2, book, rows, stripes, tile_read);
+    let red: &'static str = Box::leak(format!("{entry}_red").into_boxed_str());
+    (text, red)
 }
 
 /// Defines every picked module starts with.

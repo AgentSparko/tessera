@@ -6,7 +6,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{
     Backend, Compute, Device, Kernel, Knobs, Limits, Pins, Platform, Shape, Source, Step, T, lower,
 };
-use tessera_testkit::graphs::turned;
+use tessera_testkit::graphs::{linear, turned};
 
 use crate::decode::{DenseTune, dense_flags, stripe_count, tile_read};
 use crate::mix::mix_flags;
@@ -573,4 +573,246 @@ fn prep_scale_forms() {
     };
     assert!(single_prep_accepts(&single, 2, F32_FORM));
     assert!(!single_prep_accepts(&single, 2, BF16_FORM));
+}
+
+fn dense_form(k2: u32, book: u32) -> String {
+    let kname = match k2 {
+        4 => "2",
+        6 => "3",
+        8 => "4",
+        _ => panic!("k2={k2}"),
+    };
+    let book_name = match book {
+        0 => "",
+        1 => "_mul1",
+        2 => "_pmcgx",
+        _ => panic!("book={book}"),
+    };
+    format!("trellis_k{kname}{book_name}")
+}
+
+fn dense_plan_fav(
+    m: usize,
+    k: u64,
+    n: u64,
+    knob: Option<&str>,
+    favor: bool,
+) -> tessera_lower::Plan {
+    dense_plan_form(m, k, n, "trellis_k4_pmcgx", knob, favor)
+}
+
+fn dense_plan_form(
+    m: usize,
+    k: u64,
+    n: u64,
+    form: &str,
+    knob: Option<&str>,
+    favor: bool,
+) -> tessera_lower::Plan {
+    let form = named(form).expect("a trellis form");
+    let pins = Pins::all(form).activations(F32_FORM).outputs(F32_FORM);
+    let mut dev = Device::default()
+        .on(crate::testutil::b70_preset())
+        .pinned(pins);
+    if favor {
+        dev = dev.favoring("intel_trellis_mma");
+    }
+    if let Some(spec) = knob {
+        dev.knobs.parse(spec).expect("knob");
+    }
+    let g = linear(&[Dim::bounded(Rows, m.max(16) as u64)], k, n);
+    lower(&g, 0, &[(Rows, m as u64)], &dev).expect("a plan")
+}
+
+fn dense_plan(m: usize, k: u64, n: u64, knob: Option<&str>) -> tessera_lower::Plan {
+    dense_plan_fav(m, k, n, knob, false)
+}
+
+fn stripes_in(entry: &str) -> usize {
+    entry
+        .split_once("_s")
+        .and_then(|(_, rest)| rest.split('_').next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(1)
+}
+
+fn plan_entries(p: &tessera_lower::Plan) -> Vec<String> {
+    p.steps
+        .iter()
+        .map(|s| s.kernel.entry().to_string())
+        .collect()
+}
+
+fn plan_text(p: &tessera_lower::Plan) -> String {
+    p.steps
+        .iter()
+        .map(|s| match s.kernel.source() {
+            Source::Fixed { text, .. } => text[Backend::Intel].to_string(),
+            Source::Made(_) => panic!("expected fixed source"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const SERVED: [(u64, u64, usize); 3] = [(2560, 128, 20), (128, 2560, 1), (2560, 2560, 8)];
+
+fn want_entry(k2: u32, book: u32, rows: usize, stripes: usize, multi: bool) -> Vec<String> {
+    let suffix = if stripes > 1 {
+        format!("_s{stripes}")
+    } else {
+        String::new()
+    };
+    let m = if multi {
+        format!("_m{rows}")
+    } else {
+        String::new()
+    };
+    let e = format!("intel_trellis_k{k2}_b{book}_r{rows}{suffix}{m}");
+    if stripes > 1 {
+        vec![e.clone(), format!("{e}_red")]
+    } else {
+        vec![e]
+    }
+}
+
+#[test]
+fn multi_stripes_knob_default() {
+    let mut k = Knobs::default();
+    assert_eq!(DenseTune::of(&k).multi_stripes(), 0);
+    k.set("intel_trellis_mma:multi_stripes", 1).unwrap();
+    assert_eq!(DenseTune::of(&k).multi_stripes(), 1);
+}
+
+#[test]
+fn multi_stripes_knob_zero() {
+    let zero = Some("intel_trellis_mma:multi_stripes=0");
+    for (k, n, _) in SERVED {
+        for (m, rows) in [(4usize, 4usize), (16, 16)] {
+            let p = dense_plan(m, k, n, zero);
+            let entries = plan_entries(&p);
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| !e.contains("_m") && !e.contains("_s")),
+                "{entries:?}"
+            );
+            if entries[0] == format!("intel_trellis_k8_b2_r{rows}") {
+                assert_eq!(entries, vec![format!("intel_trellis_k8_b2_r{rows}")]);
+                assert_eq!(plan_text(&p), dense_meta_stripes(8, 2, rows, 1, 0).0);
+            } else {
+                assert!(entries[0].starts_with("linear_trellis"), "{entries:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_stripes_knob_one() {
+    for (k, n) in [(2560u64, 128u64), (2560, 2560), (128, 2560)] {
+        let stripes = SERVED
+            .iter()
+            .find(|(a, b, _)| *a == k && *b == n)
+            .unwrap()
+            .2;
+        for (m, rows) in [(4usize, 4usize), (16, 16)] {
+            let p = dense_plan(m, k, n, None);
+            assert_eq!(
+                plan_entries(&p),
+                want_entry(8, 2, rows, stripes, true),
+                "m={m}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_stripes_one_row() {
+    for (k, n, stripes) in SERVED {
+        let zero = dense_plan_fav(1, k, n, Some("intel_trellis_mma:multi_stripes=0"), true);
+        let one = dense_plan_fav(1, k, n, None, true);
+        let want = want_entry(8, 2, 1, stripes, false);
+        assert_eq!(plan_entries(&zero), want, "k={k} n={n}");
+        assert_eq!(plan_entries(&one), want, "k={k} n={n}");
+    }
+}
+
+#[test]
+fn multi_stripes_equal() {
+    for (k2, book) in [(4u32, 2u32), (6, 2), (8, 2), (8, 0), (8, 1)] {
+        let form = dense_form(k2, book);
+        for (k, n, _) in SERVED {
+            let p1 = dense_plan_form(1, k, n, &form, None, true);
+            let one = plan_entries(&p1);
+            let s = stripes_in(&one[0]);
+            assert_eq!(
+                one,
+                want_entry(k2, book, 1, s, false),
+                "k2={k2} b{book} k={k} n={n}"
+            );
+            let text = plan_text(&p1);
+            assert!(text.contains(&format!("#define TRELLIS_KSTRIPES {s}u")));
+            for m in 2..=16usize {
+                let rows = m.next_power_of_two();
+                let p = dense_plan_form(m, k, n, &form, None, true);
+                let multi = plan_entries(&p);
+                assert_eq!(
+                    stripes_in(&multi[0]),
+                    s,
+                    "k2={k2} b{book} k={k} n={n} m={m}"
+                );
+                assert_eq!(multi.len() == 2, s > 1, "k={k} n={n} m={m}");
+                let e = format!("intel_trellis_k{k2}_b{book}_r{rows}");
+                assert!(
+                    multi[0].starts_with(&e) && multi[0].ends_with(&format!("_m{rows}")),
+                    "{multi:?}"
+                );
+                let t = plan_text(&p);
+                assert!(t.contains(&format!("#define TRELLIS_KSTRIPES {s}u")));
+                assert!(t.contains("#define TRELLIS_FOLD 2u"));
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_stripes_prefill() {
+    for m in [32, 64] {
+        let zero = dense_plan(m, 2560, 128, Some("intel_trellis_mma:multi_stripes=0"));
+        let one = dense_plan(m, 2560, 128, None);
+        assert_eq!(plan_entries(&zero), plan_entries(&one), "m={m}");
+        assert!(plan_entries(&one).iter().all(|e| !e.contains("_m")));
+    }
+}
+
+#[test]
+fn multi_stripes_kill() {
+    let zero = Some("intel_trellis_mma:multi_stripes=0");
+    let base = dense_plan(4, 2560, 128, zero);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("TESSERA_DISABLE_TRELLIS_MULTI_STRIPES", "1") };
+    let off = dense_plan(4, 2560, 128, None);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::remove_var("TESSERA_DISABLE_TRELLIS_MULTI_STRIPES") };
+    assert_eq!(plan_entries(&off), plan_entries(&base));
+    assert_eq!(plan_text(&off), plan_text(&base));
+}
+
+#[test]
+fn multi_stripes_all_rows() {
+    for (k, n, stripes) in SERVED {
+        for m in 2..=16usize {
+            let rows = m.next_power_of_two();
+            let want = want_entry(8, 2, rows, stripes, true);
+            let favored = plan_entries(&dense_plan_fav(m, k, n, None, true));
+            assert_eq!(favored, want, "favored m={m} k={k} n={n}");
+            let picked = plan_entries(&dense_plan(m, k, n, None));
+            if m == 2 && (k, n) == (2560, 128) {
+                assert_eq!(picked.len(), 1);
+                assert!(picked[0].starts_with("linear_trellis"), "{picked:?}");
+            } else {
+                assert_eq!(picked, want, "m={m} k={k} n={n}");
+                assert!(picked.iter().all(|e| !e.contains("mma")), "m={m}");
+            }
+        }
+    }
 }

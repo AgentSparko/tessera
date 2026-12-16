@@ -1,12 +1,14 @@
 //! Shared harness for decode parity and XMX prefill checks.
 
 mod decode_r1;
+pub mod multi_host;
 mod picked;
 mod picked_fold;
 mod picked_fold_host;
 mod route;
 
 pub use decode_r1::*;
+pub use multi_host::ocloc_multi_gate;
 pub use picked::*;
 pub use picked_fold::*;
 use route::ze_field;

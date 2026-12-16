@@ -7,7 +7,7 @@ use tessera_intel_trellis::testutil as tu;
 use tessera_lower::form::{F32_FORM, Pins, named};
 use tessera_lower::{Device, lower};
 use tessera_rules as _;
-use tessera_testkit::graphs::picked_ffn;
+use tessera_testkit::graphs::{picked_ffn, picked_trellis};
 
 /// Plan with one whole-word book pinned: shape sets stripes.
 fn plan_form(g: &Graph, form: &str) -> tessera_lower::Plan {
@@ -129,4 +129,46 @@ fn picked_kill_switch() {
 #[test]
 fn picked_kill_probe() {
     tu::check_kill_probe(&picked_ffn(1, [10, 10, 2560, 640], true, false));
+}
+
+/// A batched three-bit site: four tokens, ten experts.
+fn fold_graph() -> Graph {
+    picked_trellis([10, 4, 640, 2560], true, true, 0)
+}
+
+macro_rules! fold_test {
+    ($name:ident => $check:path) => {
+        #[test]
+        fn $name() {
+            $check();
+        }
+    };
+}
+
+fold_test!(fold_k3_bits => tu::fold_k3_bits);
+fold_test!(fold_k3_narrow => tu::fold_k3_narrow);
+fold_test!(fold_k3_fits => tu::fold_k3_fits);
+
+/// Knob `0` keeps the one-row entries, step for step.
+#[test]
+fn fold_knob_off() {
+    tu::check_fold_knob_off(&fold_graph());
+}
+
+/// Knob `1` claims the batched site for the fold.
+#[test]
+fn fold_knob_on() {
+    tu::check_fold_knob_on(&fold_graph());
+}
+
+/// The kill switch must give back the knob-off plan.
+#[test]
+fn fold_kill_switch() {
+    tu::check_fold_kill_switch();
+}
+
+/// Child probe, spawned once with the fold kill switch set.
+#[test]
+fn fold_kill_probe() {
+    tu::check_fold_kill_probe(&fold_graph());
 }
