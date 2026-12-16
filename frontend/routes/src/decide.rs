@@ -514,7 +514,7 @@ fn decide(model: &Model, body: &[u8]) -> Result<Value, Refusal> {
     Ok(json!({"model": model.info.name, "answers": answers, "usage": laid.usage}))
 }
 
-crate::endpoint!("POST", "/v1/systemone", "tessera:systemone_requests_total", "Requests to /v1/systemone." => |ctx| systemone(ctx.slot, &ctx.request.body));
+crate::endpoint!("POST", "/v1/systemone", workload = "decide", "tessera:systemone_requests_total", "Requests to /v1/systemone." => |ctx| systemone(ctx.slot, &ctx.request.body));
 
 pub(crate) fn systemone(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| decide(m, body))

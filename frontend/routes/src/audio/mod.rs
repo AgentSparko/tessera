@@ -5,13 +5,13 @@ use crate::wire::refuse;
 use crate::{Slot, with_model};
 use tessera_tasks::audio::{AudioBody, TranscribeError, handle_diarize, handle_transcribe};
 
-crate::endpoint!("POST", "/v1/audio/transcriptions", "tessera:audio_requests_total", "Requests to /v1/audio/transcriptions." => |ctx| audio(ctx.slot, ctx.request, handle_transcribe));
-crate::endpoint!("POST", "/v1/diarize", "tessera:diarize_requests_total", "Requests to /v1/diarize." => |ctx| audio(ctx.slot, ctx.request, handle_diarize));
-crate::endpoint!("POST", "/v1/audio/speech", "tessera:speech_requests_total", "Requests to /v1/audio/speech." => |ctx| speech(ctx.slot, ctx.request));
-crate::endpoint!("GET", "/v1/audio/voices" => |ctx| speech(ctx.slot, ctx.request));
-crate::endpoint!("POST", "/v1/audio/voices" => |ctx| speech(ctx.slot, ctx.request));
-crate::endpoint!(prefix "/v1/audio/voices/" => |ctx| Some(speech(ctx.slot, ctx.request)));
-crate::endpoint!("GET", "/v1/realtime", "tessera:realtime_requests_total", "Requests to /v1/realtime." => |ctx| realtime(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/audio/transcriptions", workload = "transcribe", "tessera:audio_requests_total", "Requests to /v1/audio/transcriptions." => |ctx| audio(ctx.slot, ctx.request, handle_transcribe));
+crate::endpoint!("POST", "/v1/diarize", workload = "diarize", "tessera:diarize_requests_total", "Requests to /v1/diarize." => |ctx| audio(ctx.slot, ctx.request, handle_diarize));
+crate::endpoint!("POST", "/v1/audio/speech", workload = "speech", "tessera:speech_requests_total", "Requests to /v1/audio/speech." => |ctx| speech(ctx.slot, ctx.request));
+crate::endpoint!("GET", "/v1/audio/voices", workload = "speech" => |ctx| speech(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/audio/voices", workload = "speech" => |ctx| speech(ctx.slot, ctx.request));
+crate::endpoint!(prefix "/v1/audio/voices/", workload = "speech" => |ctx| Some(speech(ctx.slot, ctx.request)));
+crate::endpoint!("GET", "/v1/realtime", workload = "live", "tessera:realtime_requests_total", "Requests to /v1/realtime." => |ctx| realtime(ctx.slot, ctx.request));
 
 type Run = fn(&crate::Model, Option<&str>, &[u8]) -> Result<AudioBody, TranscribeError>;
 

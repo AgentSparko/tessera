@@ -1,4 +1,5 @@
 {
+  "schema": 1,
   "flags": [
     {
       "flag": "--recipe",
@@ -2571,5 +2572,222 @@
     "TESSERA_STAGE_WEIGHTS",
     "TESSERA_VERBS",
     "TESSERA_VISION_PATH"
-  ]
+  ],
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/detokenize",
+      "workload": "llm",
+      "generation": false
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "workload": null,
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/tokenize",
+      "workload": "llm",
+      "generation": false
+    },
+    {
+      "method": null,
+      "path": "/tune/",
+      "workload": null,
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/audio/speech",
+      "workload": "speech",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "workload": "transcribe",
+      "generation": false
+    },
+    {
+      "method": "GET",
+      "path": "/v1/audio/voices",
+      "workload": "speech",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/audio/voices",
+      "workload": "speech",
+      "generation": false
+    },
+    {
+      "method": null,
+      "path": "/v1/audio/voices/",
+      "workload": "speech",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "workload": "llm",
+      "generation": true
+    },
+    {
+      "method": "POST",
+      "path": "/v1/completions",
+      "workload": "llm",
+      "generation": true
+    },
+    {
+      "method": "POST",
+      "path": "/v1/detect",
+      "workload": "detect",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/diarize",
+      "workload": "diarize",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "workload": "embed",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/images/generations",
+      "workload": "image",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "workload": "llm",
+      "generation": true
+    },
+    {
+      "method": "GET",
+      "path": "/v1/realtime",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "workload": "llm",
+      "generation": true
+    },
+    {
+      "method": null,
+      "path": "/v1/responses/",
+      "workload": "llm",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/systemone",
+      "workload": "decide",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/videos",
+      "workload": "video",
+      "generation": false
+    },
+    {
+      "method": "GET",
+      "path": "/version",
+      "workload": null,
+      "generation": false
+    }
+  ],
+  "backends": [
+    "metal",
+    "cuda",
+    "rocm",
+    "intel",
+    "host"
+  ],
+  "recipe": {
+    "remote_allow": [
+      "allow_weight_streaming",
+      "attic",
+      "bounded_kv",
+      "bounded_kv_bias_scale",
+      "bounded_kv_prefix",
+      "classes",
+      "default_reasoning_effort",
+      "default_thinking_budget",
+      "diarizer_manifest",
+      "draft_shape",
+      "dtype",
+      "explain_lowering",
+      "guided",
+      "head_dtype",
+      "image_size",
+      "kv_cache_tokens",
+      "kv_dtype",
+      "kv_keep",
+      "kv_system_after",
+      "layers",
+      "loop_guard",
+      "manifest",
+      "max_batch_rows",
+      "max_connections",
+      "max_model_len",
+      "moe",
+      "mtp",
+      "no_host_embed",
+      "parts",
+      "prefix_marks",
+      "priority",
+      "read_threads",
+      "reads",
+      "reject_unknown_fields",
+      "require_fast_path",
+      "require_favored",
+      "reuse_prefix",
+      "sampling_defaults",
+      "served_model_name",
+      "shape",
+      "slots",
+      "spec_adaptive",
+      "spec_len",
+      "stage_weights",
+      "sum_wire",
+      "sums",
+      "swap_quantum",
+      "task",
+      "voc_strides",
+      "weight_dtype"
+    ],
+    "remote_checked": [
+      "asr_batch",
+      "asr_manifest",
+      "asr_priority",
+      "draft",
+      "kv_store",
+      "live_tts_ahead_ms",
+      "tts_context",
+      "tts_manifest",
+      "tts_slots",
+      "vision_path"
+    ],
+    "remote_extra": [
+      "asr",
+      "clip",
+      "codec_path",
+      "diarizer",
+      "draft",
+      "tts",
+      "vad",
+      "vision_path"
+    ]
+  }
 }

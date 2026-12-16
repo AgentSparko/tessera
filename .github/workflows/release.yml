@@ -940,6 +940,7 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.commit }}
           sparse-checkout: |
+            frontend/cli/cli.json
             tools/publish/install.sh
             tools/scripts/release-check.sh
           sparse-checkout-cone-mode: false
@@ -956,7 +957,8 @@ jobs:
           done
           cp bins/bin-windows-x64/tesserax-windows-x64.tar.gz dist/
           install -m 755 tools/publish/install.sh dist/install.sh
-          (cd dist && sha256sum tesserax-* install.sh > SHA256SUMS)
+          install -m 644 frontend/cli/cli.json dist/cli.json
+          (cd dist && sha256sum tesserax-* install.sh cli.json > SHA256SUMS)
           cat dist/SHA256SUMS
           tools/scripts/release-check.sh windows dist/tesserax-windows-x64.tar.gz
           tools/scripts/release-check.sh assets dist
@@ -985,7 +987,7 @@ jobs:
             image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
             echo "- Docker: \`docker pull $image:$TAG\` (linux/amd64, linux/arm64)"
             echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/download/$TAG/install.sh | TESSERA_VERSION=$VERSION sh\`"
-            echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`tesserax-windows-x64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`tesserax-windows-x64.tar.gz\`, \`cli.json\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"

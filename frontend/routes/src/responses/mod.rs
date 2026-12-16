@@ -808,8 +808,8 @@ impl Started {
     }
 }
 
-crate::endpoint!("POST", "/v1/responses", "tessera:response_requests_total", "Requests to /v1/responses." => |ctx| create(ctx.slot, ctx.responses.clone(), ctx.request));
-crate::endpoint!(prefix "/v1/responses/" => |ctx| route_stored(&**ctx.responses, &ctx.request.method, &ctx.request.path));
+crate::endpoint!("POST", "/v1/responses", workload = "llm", generation, "tessera:response_requests_total", "Requests to /v1/responses." => |ctx| create(ctx.slot, ctx.responses.clone(), ctx.request));
+crate::endpoint!(prefix "/v1/responses/", workload = "llm" => |ctx| route_stored(&**ctx.responses, &ctx.request.method, &ctx.request.path));
 
 /// Routes stored `/v1/responses/{id}` read and delete requests.
 fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<Response> {

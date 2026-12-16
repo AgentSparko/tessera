@@ -2,7 +2,7 @@
 
 use crate::http::Response;
 
-crate::endpoint!("GET", "/metrics" => |_| metrics());
+crate::endpoint!("GET", "/metrics", system => |_| metrics());
 
 pub(crate) fn metrics() -> Response {
     let bytes = tessera_engine::metrics::text().into_bytes();

@@ -26,9 +26,9 @@ fn dimensions(size: Option<&str>, s: Sizes) -> Result<[usize; 2], Refusal> {
     s.check(w, h).map_err(|why| bad(why, "size"))
 }
 
-crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
-crate::endpoint!("POST", "/v1/videos", "tessera:video_requests_total", "Requests to /v1/videos." => |ctx| video(ctx.slot, ctx.request));
-crate::endpoint!("POST", "/v1/detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/images/generations", workload = "image", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
+crate::endpoint!("POST", "/v1/videos", workload = "video", "tessera:video_requests_total", "Requests to /v1/videos." => |ctx| video(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/detect", workload = "detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
 
 fn video(slot: &Slot, req: &crate::http::Request) -> Response {
     crate::with_model(slot, |m| Ok(tessera_video::route(m, req))).unwrap_or_else(Into::into)

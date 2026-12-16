@@ -1,9 +1,15 @@
-//! `tesserax --cli-json`: commands, flags and words from usage text.
+//! `tesserax --cli-json`: commands, flags, routes, backends, and recipes.
 
 use crate::task::entries;
 use serde_json::{Map, Value, json};
+use tessera_engine::{Backend, Pick};
+use tessera_recipe::{REMOTE_ALLOW, REMOTE_CHECKED, REMOTE_EXTRA};
+use tessera_routes::{ROUTES, Route};
 use tessera_serve::ranks::FLAGS as RANKS;
 use tessera_serve::start::flags;
+
+/// Version of the `--cli-json` schema.
+const SCHEMA: u32 = 1;
 
 /// The usage of a command that takes the serve flags.
 const SERVE_FLAGS: &str = "[flags]";
@@ -65,7 +71,42 @@ fn usage_part(line: &str) -> &str {
     line.trim_start().split("  ").next().unwrap_or_default()
 }
 
-/// The whole command tree as JSON.
+/// Registered HTTP routes in deterministic order.
+fn routes_json() -> Value {
+    let mut routes: Vec<&'static Route> = ROUTES.iter().collect();
+    routes.sort_by_key(|r| (r.path, r.method.unwrap_or("")));
+    let mut list = Vec::with_capacity(routes.len());
+    for r in routes {
+        list.push(json!({
+            "method": r.method,
+            "path": r.path,
+            "workload": r.workload,
+            "generation": r.generation,
+        }));
+    }
+    Value::Array(list)
+}
+
+/// Supported execution backends.
+fn backends() -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(Backend::ALL.len() + 1);
+    for &b in Backend::ALL {
+        out.push(b.name());
+    }
+    out.push(Pick::Host.name());
+    out
+}
+
+/// Remote recipe allowlists.
+fn recipe_json() -> Value {
+    json!({
+        "remote_allow": REMOTE_ALLOW,
+        "remote_checked": REMOTE_CHECKED,
+        "remote_extra": REMOTE_EXTRA,
+    })
+}
+
+/// The whole command tree and engine surface as JSON.
 pub fn json() -> Value {
     let mut lines = crate::USAGE.lines();
     let mut top = Command::default();
@@ -110,7 +151,13 @@ pub fn json() -> Value {
         top.commands.insert(word.into(), command.json());
     }
     top.commands.extend(groups);
-    let mut out = top.json();
+    let mut out = json!({ "schema": SCHEMA });
+    if let Value::Object(map) = top.json() {
+        out.as_object_mut().expect("object").extend(map);
+    }
     out["env"] = json!(tessera_frontend_settings::env_vars());
+    out["routes"] = routes_json();
+    out["backends"] = json!(backends());
+    out["recipe"] = recipe_json();
     out
 }

@@ -708,6 +708,8 @@ pub struct RouteCtx<'a> {
 pub struct Route {
     pub method: Option<&'static str>,
     pub path: &'static str,
+    pub workload: Option<&'static str>,
+    pub generation: bool,
     pub handle: fn(&RouteCtx) -> Option<Response>,
 }
 
@@ -718,13 +720,19 @@ tessera_frontend_registry::adopt! {
 /// Registers an exact, counted, or prefix HTTP route.
 #[macro_export]
 macro_rules! endpoint {
-    (@add $method:expr, $path:literal, $handle:expr) => {
+    (@add $method:expr, $path:literal, $workload:expr, $generation:expr, $handle:expr) => {
         $crate::scatter! {
             #[scatter($crate::ROUTES)]
-            static ROUTE: $crate::Route = $crate::Route { method: $method, path: $path, handle: $handle };
+            static ROUTE: $crate::Route = $crate::Route {
+                method: $method,
+                path: $path,
+                workload: $workload,
+                generation: $generation,
+                handle: $handle,
+            };
         }
     };
-    ($method:literal, $path:literal $(, $metric:literal, $help:literal)? => $handle:expr) => {
+    (@exact $method:literal, $path:literal, $workload:expr, $generation:expr $(, $metric:literal, $help:literal)? => $handle:expr) => {
         const _: () = {
             $(use $crate::API; tessera_engine::metric!(COUNT in API = Counter $metric, $help);)?
             fn call(ctx: &$crate::RouteCtx) -> Option<$crate::http::Response> {
@@ -739,20 +747,32 @@ macro_rules! endpoint {
                 )?
                 Some(resp)
             }
-            $crate::endpoint!(@add Some($method), $path, call);
+            $crate::endpoint!(@add Some($method), $path, $workload, $generation, call);
         };
     };
-    (prefix $path:literal => $handle:expr) => {
-        const _: () = { $crate::endpoint!(@add None, $path, $handle); };
+    ($method:literal, $path:literal, system $(, $metric:literal, $help:literal)? => $handle:expr) => {
+        $crate::endpoint!(@exact $method, $path, None, false $(, $metric, $help)? => $handle);
+    };
+    ($method:literal, $path:literal, workload = $workload:literal, generation $(, $metric:literal, $help:literal)? => $handle:expr) => {
+        $crate::endpoint!(@exact $method, $path, Some($workload), true $(, $metric, $help)? => $handle);
+    };
+    ($method:literal, $path:literal, workload = $workload:literal $(, $metric:literal, $help:literal)? => $handle:expr) => {
+        $crate::endpoint!(@exact $method, $path, Some($workload), false $(, $metric, $help)? => $handle);
+    };
+    (prefix $path:literal, system => $handle:expr) => {
+        const _: () = { $crate::endpoint!(@add None, $path, None, false, $handle); };
+    };
+    (prefix $path:literal, workload = $workload:literal => $handle:expr) => {
+        const _: () = { $crate::endpoint!(@add None, $path, Some($workload), false, $handle); };
     };
 }
 
-endpoint!("GET", "/version" => |_| Response::json(200, &json!({"version": env!("CARGO_PKG_VERSION")})));
-endpoint!("POST", "/tokenize" => |ctx| tokenize(ctx.slot, &ctx.request.body));
-endpoint!("POST", "/detokenize" => |ctx| detokenize(ctx.slot, &ctx.request.body));
-endpoint!("POST", "/v1/completions", "tessera:completion_requests_total", "Requests to /v1/completions." => |ctx| answer::completions(ctx.slot, ctx.request));
-endpoint!("POST", "/v1/chat/completions", "tessera:chat_requests_total", "Requests to /v1/chat/completions." => |ctx| answer::chat_completions(ctx.slot, ctx.request));
-endpoint!("POST", "/v1/embeddings", "tessera:embedding_requests_total", "Requests to /v1/embeddings." => |ctx| embeddings(ctx.slot, &ctx.request.body));
+endpoint!("GET", "/version", system => |_| Response::json(200, &json!({"version": env!("CARGO_PKG_VERSION")})));
+endpoint!("POST", "/tokenize", workload = "llm" => |ctx| tokenize(ctx.slot, &ctx.request.body));
+endpoint!("POST", "/detokenize", workload = "llm" => |ctx| detokenize(ctx.slot, &ctx.request.body));
+endpoint!("POST", "/v1/completions", workload = "llm", generation, "tessera:completion_requests_total", "Requests to /v1/completions." => |ctx| answer::completions(ctx.slot, ctx.request));
+endpoint!("POST", "/v1/chat/completions", workload = "llm", generation, "tessera:chat_requests_total", "Requests to /v1/chat/completions." => |ctx| answer::chat_completions(ctx.slot, ctx.request));
+endpoint!("POST", "/v1/embeddings", workload = "embed", "tessera:embedding_requests_total", "Requests to /v1/embeddings." => |ctx| embeddings(ctx.slot, &ctx.request.body));
 
 /// Shared default in-memory store for `route`.
 fn default_store() -> Arc<dyn ResponseStore> {

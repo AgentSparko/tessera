@@ -41,9 +41,9 @@ fail windows "$work/missing.tar.gz"
 
 # assets
 mkdir "$work/dist"
-for n in install.sh tesserax-linux-x64 tesserax-linux-arm64 tesserax-darwin-arm64; do echo "$n" > "$work/dist/$n"; done
+for n in cli.json install.sh tesserax-linux-x64 tesserax-linux-arm64 tesserax-darwin-arm64; do echo "$n" > "$work/dist/$n"; done
 cp "$work/ok.tar.gz" "$work/dist/tesserax-windows-x64.tar.gz"
-(cd "$work/dist" && if command -v sha256sum > /dev/null; then sha256sum tesserax-* install.sh; else shasum -a 256 tesserax-* install.sh; fi > SHA256SUMS)
+(cd "$work/dist" && if command -v sha256sum > /dev/null; then sha256sum tesserax-* install.sh cli.json; else shasum -a 256 tesserax-* install.sh cli.json; fi > SHA256SUMS)
 pass assets "$work/dist"
 echo changed >> "$work/dist/tesserax-linux-arm64"
 fail assets "$work/dist"

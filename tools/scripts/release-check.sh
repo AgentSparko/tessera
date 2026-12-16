@@ -2,7 +2,7 @@
 # Checks that decide whether a release candidate is complete.
 #
 #   release-check.sh assets <dir>
-#       <dir> holds the four binaries, install.sh and a SHA256SUMS that matches.
+#       <dir> holds the four binaries, install.sh, cli.json and a SHA256SUMS that matches.
 #   release-check.sh windows <archive>
 #       The Windows archive holds tesserax.exe and one matching NVRTC DLL pair,
 #       all x64 PE files, and the exe does not import the dynamic C runtime.
@@ -40,7 +40,7 @@ retry() {
 
 check_assets() {
   local dir=$1 want have listed name sum
-  want=$(printf '%s\n' SHA256SUMS install.sh tesserax-darwin-arm64 tesserax-linux-arm64 tesserax-linux-x64 tesserax-windows-x64.tar.gz | LC_ALL=C sort)
+  want=$(printf '%s\n' SHA256SUMS cli.json install.sh tesserax-darwin-arm64 tesserax-linux-arm64 tesserax-linux-x64 tesserax-windows-x64.tar.gz | LC_ALL=C sort)
   have=$(find "$dir" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort)
   [ "$have" = "$want" ] || die "release assets are not the expected set: $(echo "$have" | tr '\n' ' ')"
   listed=$(awk '{sub(/^\*/, "", $2); print $2}' "$dir/SHA256SUMS" | LC_ALL=C sort)
