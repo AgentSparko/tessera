@@ -21,3 +21,5 @@ pub use shared_mlp::{PLAIN_BODIES, SITU_BODIES};
 mod topk;
 
 use tessera_device::module_text as kernel_text;
+
+tessera_kernel_registry::kernel_header!("hc_mix/up_mix_q8.cuh");

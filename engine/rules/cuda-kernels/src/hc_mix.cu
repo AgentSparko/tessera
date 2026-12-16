@@ -3,6 +3,7 @@
 #include <tessera/1/core>
 #include <tessera/1/matmul>
 #include <tessera/1/mma>
+#include "hc_mix/up_mix_q8.cuh"
 
 using namespace tessera;
 
