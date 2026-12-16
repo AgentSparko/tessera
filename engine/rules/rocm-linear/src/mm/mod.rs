@@ -758,7 +758,8 @@ fn rocm_mm_ks(
         if chunks < min_chunks || base >= 128 {
             return 1;
         }
-        let cap = 4usize.min(chunks / div);
+        let max_ks = if base < 16 { 16 } else { 4 };
+        let cap = max_ks.min(chunks / div);
         let want = 160usize.div_ceil(base).clamp(1, cap);
         return pick_divisor(chunks, want, cap);
     }
