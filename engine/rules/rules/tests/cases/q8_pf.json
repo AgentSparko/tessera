@@ -1,0 +1,47 @@
+[
+  {
+    "name": "rocm_q8_pf_m16_silu",
+    "graph": {"multi": {"k": 2080, "max_rows": 64, "outputs": [{"n": 200, "epi": {"silu": 1.0}}]}},
+    "sizes": {"Rows": 50},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "AMD Radeon 8060S", "units": 40, "bandwidth": 256000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "q8_0", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "rocm_q8_pf", "entry": "rocm_q8_pf_bn256_m16"}},
+    "tol": {"abs": 0.015, "peak": 0.0}
+  },
+  {
+    "name": "rocm_q8_pf_m32_plain",
+    "graph": {"multi": {"k": 2048, "max_rows": 768, "outputs": [{"n": 256, "epi": "plain"}]}},
+    "sizes": {"Rows": 650},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "AMD Radeon 8060S", "units": 40, "bandwidth": 256000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "q8_0", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "rocm_q8_pf", "entry": "rocm_q8_pf_bn256_m32"}},
+    "tol": {"abs": 0.015, "peak": 0.0}
+  },
+  {
+    "name": "rocm_q8_pf_m64_silu",
+    "graph": {"multi": {"k": 2048, "max_rows": 3200, "outputs": [{"n": 256, "epi": {"silu": 0.5}}]}},
+    "sizes": {"Rows": 3100},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "AMD Radeon 8060S", "units": 40, "bandwidth": 256000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "q8_0", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "rocm_q8_pf", "entry": "rocm_q8_pf_bn256_m64"}},
+    "tol": {"abs": 0.015, "peak": 0.0}
+  }
+]

@@ -374,7 +374,7 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
         .find(|&u| tree.node(u).args.contains(&t))
 }
 
-fn match_site(
+pub(crate) fn match_site(
     tree: &Tree,
     at: T,
     want_x: Option<T>,

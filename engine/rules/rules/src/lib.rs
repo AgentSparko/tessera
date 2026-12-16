@@ -38,6 +38,7 @@ mod kda_ab;
 mod near_bf16;
 mod picked_bf16;
 mod q8_multi;
+mod q8_pf;
 mod resid_gate_norm;
 mod resid_gate_small;
 mod rocm_batched;

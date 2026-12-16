@@ -9,5 +9,6 @@ tessera_rule_cases::cases_shards!(
     near_bf16_cases_match: "near_bf16.json" => ["fast_mm_near"];
     picked_bf16_cases_match: "picked_bf16.json" => ["cuda_picked_bf16"];
     q8_multi_cases_match: "q8_multi.json" => ["rocm_q8_multi"];
+    q8_pf_cases_match: "q8_pf.json" => ["rocm_q8_pf"];
     resid_gate_cases_match: "resid_gate.json" => ["cuda_resid_gate_norm", "cuda_resid_gate_small"];
 );
