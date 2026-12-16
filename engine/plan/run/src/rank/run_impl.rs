@@ -87,6 +87,7 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut move_kv_pages(kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>);
     fwd_run!(mut copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error>);
     fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
+    fwd_run!(ref has_state_snap(dst: u32, src: u32, snap: u32) -> bool);
     fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
 
     fn trim_caches(&mut self) -> Result<(), Error> {

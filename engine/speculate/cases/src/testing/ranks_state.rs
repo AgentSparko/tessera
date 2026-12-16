@@ -236,3 +236,84 @@ pub fn ranks_replay_snaps() {
     });
     assert!(bads.iter().all(|b| c0.exchange(b).is_ok()) && bad_f.join().is_ok());
 }
+
+/// Verifies 2-rank ERNIE-5.5 paged warm prefix replay parity.
+pub fn ranks_ernie_warm_replay() {
+    use tessera_models::ernie55;
+
+    let mut cfg = ernie55::Config::ernie55_small();
+    cfg.stack.max_context = 32;
+    let g = ernie55::stepper::<ernie55::Moe>(&cfg);
+    let recipe = Recipe {
+        kept: &kept::PAGED16,
+        ..Recipe::default()
+    };
+    let settings = host_settings();
+    let open = |g: Graph, links: Option<[Sockets; 2]>, recipe: &Recipe| {
+        let stored = float_weights(&g, 7);
+        let mut e = match links {
+            Some([sums, ctrl]) => Engine::open_ranked(
+                g,
+                32,
+                (recipe, &settings),
+                two_place(false),
+                sums,
+                Box::new(ctrl) as Box<dyn Transport>,
+            ),
+            None => Engine::open(g, 32, recipe, &settings),
+        }
+        .unwrap();
+        e.load(&stored).unwrap();
+        e
+    };
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let follower = std::thread::spawn({
+        let (g, recipe, settings) = (g.clone(), recipe.clone(), settings.clone());
+        move || {
+            let stored = float_weights(&g, 7);
+            let mut e = Engine::open_ranked(
+                g,
+                32,
+                (&recipe, &settings),
+                two_place(false),
+                s1,
+                Box::new(c1) as Box<dyn Transport>,
+            )
+            .unwrap();
+            e.load(&stored).unwrap();
+            e.follow()
+        }
+    });
+    let mut lead = open(g.clone(), Some([s0, c0]), &recipe);
+    let mut alone = open(g, None, &recipe);
+    let (mut lb, mut ab) = (
+        Batch::new(&mut lead, Box::new(Fair)),
+        Batch::new(&mut alone, Box::new(Fair)),
+    );
+    lb.budget(6);
+    ab.budget(6);
+    lb.reuse();
+    ab.reuse();
+    // Cold multi-chunk prefill saves HCA snaps, warm replay restores them.
+    let p1: Vec<u32> = (1..=20).collect();
+    let (e1, a1) = (batch_events(&mut lb, &p1, 3), batch_events(&mut ab, &p1, 3));
+    assert_eq!((kept_k(&e1), collect_ids(&e1)), (None, collect_ids(&a1)));
+    let (e2, a2) = (batch_events(&mut lb, &p1, 3), batch_events(&mut ab, &p1, 3));
+    assert!(kept_k(&e2).is_some_and(|k| k > 0));
+    assert_eq!(
+        (kept_k(&e2), collect_ids(&e2)),
+        (kept_k(&a2), collect_ids(&a2))
+    );
+    // Diverging tail reuses warm prefix with COW partial-page copy.
+    let mut p2 = p1.clone();
+    p2[19] = 42;
+    let (e3, a3) = (batch_events(&mut lb, &p2, 3), batch_events(&mut ab, &p2, 3));
+    assert!(kept_k(&e3).is_some_and(|k| k > 0));
+    assert_eq!(
+        (kept_k(&e3), collect_ids(&e3)),
+        (kept_k(&a3), collect_ids(&a3))
+    );
+    drop(lb);
+    lead.dismiss().unwrap();
+    follower.join().unwrap().unwrap();
+}

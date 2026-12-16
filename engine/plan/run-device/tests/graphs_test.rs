@@ -778,3 +778,38 @@ fn discrete_state_snaps() {
     assert!(runner.restore_state(0, 0, 0).unwrap());
     assert!(!runner.restore_state(0, 0, 4).unwrap());
 }
+
+#[test]
+fn ranked_dev_state_snaps() {
+    for unified in [true, false] {
+        let (_g, ctx) = lock_ctx();
+        ctx.state().unified = unified;
+        let mut plan = stateful_plan(64);
+        plan.ranks = 2;
+        let slot = plan.kept[0].1;
+        let mut rank = tessera_run_device::testing::rank::<TinyDevice, _>(
+            plan,
+            &settings(None),
+            CountTransport(Arc::new(Mutex::new(0))),
+        )
+        .unwrap();
+        rank.held_mut().upload_at(slot, 0, &[0x5Au8; 256]).unwrap();
+        assert!(!rank.has_state_snap(0, 0, 0));
+        assert!(!rank.has_state_snap(0, 0, 4));
+        assert!(rank.copy_state(0, 0, true).unwrap());
+        assert!(rank.copy_state(0, 4, true).unwrap());
+        assert!(rank.copy_state(0, 5, true).unwrap());
+        assert!(rank.has_state_snap(0, 0, 0));
+        assert!(rank.has_state_snap(0, 0, 4));
+        assert!(rank.has_state_snap(0, 0, 5));
+        assert!(!rank.has_state_snap(0, 0, 6));
+        assert!(!rank.has_state_snap(0, 0, u32::MAX));
+        rank.clear_state_snaps(0, &[5]);
+        assert!(rank.has_state_snap(0, 0, 0));
+        assert!(!rank.has_state_snap(0, 0, 4));
+        assert!(rank.has_state_snap(0, 0, 5));
+        assert!(rank.restore_state(0, 0, 5).unwrap());
+        rank.clear_state_snaps(0, &[]);
+        assert!(!rank.has_state_snap(0, 0, 5));
+    }
+}
