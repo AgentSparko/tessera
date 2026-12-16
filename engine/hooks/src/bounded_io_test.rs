@@ -77,6 +77,7 @@ pub(super) fn fixture(
         interleaved: false,
         page_rows: page_rows as u32,
         sparse: false,
+        replicated: false,
     };
     let mut plan = Plan {
         buffers: vec![form.bytes(elems); n],

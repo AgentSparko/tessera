@@ -43,14 +43,14 @@ impl<D: Device> Drop for HostKv<D> {
 /// Per-kept-index byte offset and page byte stride in host RAM.
 type HostSpans = HashMap<u32, (usize, usize)>;
 
-/// Computes per-index byte offsets and total pool size.
-fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize)> {
+/// Computes host offsets, total size, and whether entries are replicated.
+fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize, bool)> {
     if pages == 0 || page_rows == 0 {
         return None;
     }
     let paged = |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page_rows;
     let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
-    let (mut by_index, mut total) = (HashMap::new(), 0usize);
+    let (mut by_index, mut total, mut shareable) = (HashMap::new(), 0usize, true);
     for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
         if !paged(info) || (has_sparse && !info.sparse) {
             continue;
@@ -59,9 +59,10 @@ fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans
         if pbytes > 0 {
             by_index.insert(index, (total, pbytes));
             total += aligned(pages * pbytes);
+            shareable &= info.replicated;
         }
     }
-    (!by_index.is_empty() && total > 0).then_some((by_index, total))
+    (!by_index.is_empty() && total > 0).then_some((by_index, total, shareable))
 }
 
 impl<D: Device> HostKv<D> {
@@ -92,7 +93,8 @@ impl<D: Device> HostKv<D> {
         if ctx.unified() {
             return None;
         }
-        let (by_index, total) = host_layout(plan, pages, page_rows)?;
+        let (by_index, total, shareable) = host_layout(plan, pages, page_rows)?;
+        let by = if shareable { by } else { Backed::Own };
         if let Some(mut prev) = saved {
             if prev.matches(ctx, total, by) {
                 let _ = prev.settle();

@@ -311,6 +311,7 @@ pub struct KeptInfo {
     pub page_rows: u32,
     pub interleaved: bool,
     pub sparse: bool,
+    pub replicated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

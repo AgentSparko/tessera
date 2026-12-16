@@ -38,6 +38,7 @@ enum Fault {
 
 struct SharedState {
     trace: Mutex<Vec<Trace>>,
+    opened: Mutex<Vec<(u32, bool, String)>>,
     done: AtomicUsize,
     host_live: Mutex<HashSet<u32>>,
 }
@@ -46,6 +47,7 @@ impl SharedState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             trace: Mutex::new(Vec::new()),
+            opened: Mutex::new(Vec::new()),
             done: AtomicUsize::new(0),
             host_live: Mutex::new(HashSet::new()),
         })
@@ -149,6 +151,18 @@ impl Run for SpyRun {
         if pages == 0 {
             return Ok(HostPool::None);
         }
+        let info = &self.inner.plan().kept_info;
+        let repl = !info.is_empty() && info.iter().all(|i| i.replicated);
+        let kind = match by {
+            Backed::Own => "own".into(),
+            Backed::Lead => "lead".into(),
+            Backed::Follow(offer) => format!("follow:{offer}"),
+        };
+        self.shared
+            .opened
+            .lock()
+            .unwrap()
+            .push((self.rank, repl, kind));
         Ok(match by {
             Backed::Lead => HostPool::Shared("spy-shared-offer".into()),
             Backed::Follow(offer) => {
@@ -316,6 +330,7 @@ fn drain(batch: &mut Batch<'_>) {
 /// Runs all TP host-tier KV replay regression checks.
 pub fn run_all() {
     lanes_tier_unwind();
+    tp_host_pool_share();
     tp_host_kv_replays();
     tp_host_kv_fails();
     for (fault, many) in [
@@ -885,4 +900,64 @@ fn lanes_tier_unwind() {
     let moved = lanes.ensure_vram(&[], &[0], &prio, &mut ok_d).unwrap();
     assert!(moved, "prior Promote must still report table_stale");
     assert_eq!(d_retry, vec![(d_first[0].0, promo_host)]);
+}
+
+fn open_kv_model(
+    kv_heads: u64,
+    links: [Sockets; 2],
+    rank: u32,
+    shared: Arc<SharedState>,
+) -> Engine {
+    let mut cfg = tessera_models::decoder::Config::toy(2, 128);
+    cfg.kv_heads = kv_heads;
+    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
+        &cfg,
+    );
+    let ws: Vec<_> = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(37))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let r = Recipe {
+        kept: &layout::PAGED16,
+        kept_rows: Some(64),
+        ..Recipe::default()
+    };
+    let s = host_settings();
+    let [sm, ct] = links;
+    let mut e = Engine::open_ranked(g, 128, (&r, &s), two_place(false), sm, Box::new(ct)).unwrap();
+    e.load(&ws).unwrap();
+    let vram = Hooks::lanes(&e).unwrap().kv_pages() as u32;
+    SpyRun::wrap(&mut e, rank, vram, Fault::None, false, shared);
+    let kv = KvConfig::parse("ram:,size=16M").unwrap();
+    e.set_kv_store(&kv).unwrap();
+    assert!(Hooks::lanes(&e).is_some_and(|l| l.tiered()));
+    e
+}
+
+fn tp_host_pool_share() {
+    let cases = [
+        (2, false, "own", "own"),
+        (1, true, "lead", "follow:spy-shared-offer"),
+    ];
+    for (kv_heads, want_repl, want0, want1) in cases {
+        let shared = SharedState::new();
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let sf = shared.clone();
+        let follower = std::thread::spawn(move || {
+            let mut e = open_kv_model(kv_heads, [s1, c1], 1, sf);
+            e.follow()
+        });
+        let mut lead = open_kv_model(kv_heads, [s0, c0], 0, shared.clone());
+        lead.dismiss().unwrap();
+        follower.join().unwrap().unwrap();
+        let mut got = shared.opened.lock().unwrap().clone();
+        got.sort_by_key(|(rank, _, _)| *rank);
+        assert_eq!(
+            got,
+            vec![
+                (0, want_repl, want0.to_string()),
+                (1, want_repl, want1.to_string()),
+            ]
+        );
+    }
 }

@@ -671,6 +671,7 @@ fn stateful_plan(width: u32) -> Plan {
             page_rows: 0,
             interleaved: false,
             sparse: false,
+            replicated: false,
         }],
         ..Plan::default()
     }

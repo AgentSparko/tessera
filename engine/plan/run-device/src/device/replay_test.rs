@@ -519,6 +519,7 @@ fn host_kv_reused() {
             page_rows: 16,
             interleaved: false,
             sparse: false,
+            replicated: false,
         };
         Plan {
             id: Plan::fresh(),

@@ -766,6 +766,7 @@ fn arenas_pack_zones() {
         page_rows: 16,
         interleaved: false,
         sparse: false,
+        replicated: false,
     };
     let op = |reads, write, zone| Op {
         rule: "map",
@@ -898,6 +899,7 @@ fn comm_overlaps_compute() {
             page_rows: 0,
             interleaved: false,
             sparse: false,
+            replicated: false,
         },
     };
     let values = [Input(0), Temp, Temp, Temp, Input(1), Temp, Temp, Temp, kv].map(val);

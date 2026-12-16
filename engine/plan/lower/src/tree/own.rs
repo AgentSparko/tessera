@@ -589,6 +589,14 @@ impl<'a> Tree<'a> {
         self.sparse_kept.iter().any(|&s| s)
     }
 
+    /// True if kept tensor `index` is replicated across ranks.
+    pub fn kept_replicated(&self, index: u32) -> bool {
+        self.g
+            .kept
+            .get(index as usize)
+            .is_some_and(|k| k.placement == tessera_graph::Placement::Replicated)
+    }
+
     /// Fixed shape of kept state `index`, split for this rank.
     pub fn fixed_kept(&self, index: u32) -> Option<Vec<usize>> {
         let k = self.g.kept.get(index as usize)?;

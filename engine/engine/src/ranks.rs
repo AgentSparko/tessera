@@ -684,24 +684,27 @@ impl Engine {
             }
             _ => runner.open_host_kv(pages, page, by),
         };
-        let Some(control) = self.control.as_mut().filter(|c| c.ranks() > 1) else {
+        if self.control.as_ref().is_none_or(|c| c.ranks() <= 1) {
             return Ok(open(&mut self.runner, Backed::Own)? != HostPool::None);
-        };
+        }
+        let share = self.host_pool_replicated(page);
+        let control = self.control.as_mut().expect("ranked control");
         // Every rank joins both rounds, even after a failed open.
         let lead = control.rank() == 0;
-        let mut opened = match lead {
-            true => open(&mut self.runner, Backed::Lead),
-            false => Ok(HostPool::None),
+        let mut opened = match (lead, share) {
+            (true, true) => open(&mut self.runner, Backed::Lead),
+            (true, false) => open(&mut self.runner, Backed::Own),
+            (false, _) => Ok(HostPool::None),
         };
         let offer = match &opened {
-            Ok(HostPool::Shared(offer)) => offer.as_bytes(),
+            Ok(HostPool::Shared(offer)) if share => offer.as_bytes(),
             _ => &[],
         };
         let parts = control.exchange(offer).map_err(tessera_run::Error::from)?;
         if !lead {
             let offer = parts.first().and_then(|p| std::str::from_utf8(p).ok());
             let by = offer
-                .filter(|o| !o.is_empty())
+                .filter(|o| share && !o.is_empty())
                 .map_or(Backed::Own, Backed::Follow);
             opened = open(&mut self.runner, by);
         }

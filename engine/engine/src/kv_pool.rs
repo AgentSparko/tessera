@@ -18,6 +18,36 @@ impl Engine {
         self.max_pool_pages
     }
 
+    /// True if every host-tiered kept tensor is replicated across ranks.
+    pub(crate) fn host_pool_replicated(&self, page: usize) -> bool {
+        let plan = self
+            .kept_plan
+            .as_ref()
+            .filter(|_| self.runner.plan().kept.is_empty())
+            .unwrap_or_else(|| self.runner.plan());
+        let paged = |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page;
+        let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
+        let mut any = false;
+        for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
+            if !paged(info)
+                || (has_sparse && !info.sparse)
+                || slot.form.bytes(page * info.width as usize) == 0
+            {
+                continue;
+            }
+            any = true;
+            let repl = self
+                .graph
+                .kept
+                .get(index as usize)
+                .is_some_and(|k| k.placement == tessera_graph::Placement::Replicated);
+            if !info.replicated || !repl {
+                return false;
+            }
+        }
+        any
+    }
+
     fn resizable_pool(&self) -> Option<(usize, usize)> {
         let l = self.lanes.as_ref()?;
         (!l.split() && !l.tiered()).then_some((l.pages(), l.page))

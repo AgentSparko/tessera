@@ -307,6 +307,7 @@ impl<'a> Emit<'a> {
                     page_rows,
                     interleaved,
                     sparse,
+                    replicated: tree.kept_replicated(index),
                 };
                 (len, room, info, kept_form, pack_shape(&all, len))
             }
@@ -322,6 +323,7 @@ impl<'a> Emit<'a> {
                     page_rows: 1,
                     interleaved: false,
                     sparse: false,
+                    replicated: tree.kept_replicated(index),
                 };
                 (len, len, info, form::F32_FORM, pack_shape(&all, len))
             }

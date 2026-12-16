@@ -449,6 +449,9 @@ impl Device for TinyDevice {
     fn unpin(&self, ptr: u64) {
         self.state().pinned.remove(&ptr);
     }
+    fn register(&self, host: *mut u8, _size: usize) -> Result<u64, GpuError> {
+        Ok(host as u64)
+    }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "upload while gated");

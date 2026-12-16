@@ -145,6 +145,7 @@ fn kept(index: u32, len: usize) -> Value {
                 page_rows: 0,
                 sparse: false,
                 interleaved: false,
+                replicated: false,
             },
         },
     )

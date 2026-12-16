@@ -707,6 +707,7 @@ fn host_kv_opens() {
         page_rows: 16,
         interleaved: false,
         sparse,
+        replicated: false,
     };
     for (flags, want_v) in [([false, false], &pat[..]), ([true, false], &zero[..])] {
         let mut plan = make_plan(vec![512, 512], Vec::new());
@@ -723,5 +724,87 @@ fn host_kv_opens() {
         r.held().download(k, 256, &mut kg).unwrap();
         r.held().download(v, 256, &mut vg).unwrap();
         assert_eq!((&kg[..], &vg[..]), (&pat[..], want_v));
+    }
+}
+
+#[test]
+fn host_kv_share_policy() {
+    let (_guard, _ctx) = lock_ctx();
+    let (k, v) = (Slot::floats(0, 128), Slot::floats(1, 128));
+    let info = |sparse, replicated| KeptInfo {
+        slots: 1,
+        context: 32,
+        width: 4,
+        page_rows: 16,
+        interleaved: false,
+        sparse,
+        replicated,
+    };
+    let mk = |flags: [(bool, bool); 2]| {
+        let mut plan = make_plan(vec![512, 512], Vec::new());
+        plan.kept = vec![(0, k), (1, v)];
+        plan.kept_info = flags.map(|(sp, rep)| info(sp, rep)).to_vec();
+        device::<TinyDevice>(plan, &settings(None)).unwrap()
+    };
+    let (pat0, pat1) = (vec![0x11u8; 256], vec![0x22u8; 256]);
+    // Sharded and mixed plans keep per-rank host KV bytes.
+    for flags in [
+        [(false, false), (false, false)],
+        [(false, true), (false, false)],
+    ] {
+        let (mut r0, mut r1) = (mk(flags), mk(flags));
+        assert_eq!(r0.open_host_kv(2, 16, Backed::Lead).unwrap(), HostPool::Own);
+        assert_eq!(
+            r1.open_host_kv(2, 16, Backed::Follow("unused")).unwrap(),
+            HostPool::Own
+        );
+        for (r, pat) in [(&mut r0, &pat0), (&mut r1, &pat1)] {
+            r.held_mut().upload_at(k, 0, pat).unwrap();
+            assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+            assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+        }
+        let (mut g0, mut g1) = (vec![0u8; 256], vec![0u8; 256]);
+        r0.held().download(k, 256, &mut g0).unwrap();
+        r1.held().download(k, 256, &mut g1).unwrap();
+        assert_eq!((&g0[..], &g1[..]), (&pat0[..], &pat1[..]));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Replicated host-pooled caches share one pool across ranks.
+        for flags in [
+            [(false, true), (false, true)],
+            [(true, true), (false, false)],
+        ] {
+            let (mut r0, mut r1) = (mk(flags), mk(flags));
+            let HostPool::Shared(offer) = r0.open_host_kv(2, 16, Backed::Lead).unwrap() else {
+                panic!("expected shared lead pool");
+            };
+            assert_eq!(
+                r1.open_host_kv(2, 16, Backed::Follow(&offer)).unwrap(),
+                HostPool::Shared(offer)
+            );
+            r0.held_mut().upload_at(k, 0, &pat0).unwrap();
+            r1.held_mut().upload_at(k, 0, &pat1).unwrap();
+            assert!(r0.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+            assert!(r1.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+            assert!(r0.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+            assert!(r1.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+            let (mut g0, mut g1) = (vec![0u8; 256], vec![0u8; 256]);
+            r0.held().download(k, 256, &mut g0).unwrap();
+            r1.held().download(k, 256, &mut g1).unwrap();
+            assert_eq!((&g0[..], &g1[..]), (&pat0[..], &pat0[..]));
+        }
+        // Stashed shared pool is never reused for a sharded plan.
+        let mut rep = mk([(false, true), (false, true)]);
+        assert!(matches!(
+            rep.open_host_kv(2, 16, Backed::Lead).unwrap(),
+            HostPool::Shared(_)
+        ));
+        let mut sharded = mk([(false, false), (false, false)]);
+        sharded.stash_host_kv(rep.take_host_kv());
+        assert_eq!(
+            sharded.open_host_kv(2, 16, Backed::Lead).unwrap(),
+            HostPool::Own
+        );
     }
 }
