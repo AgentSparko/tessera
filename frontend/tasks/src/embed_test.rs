@@ -1,9 +1,9 @@
 use super::api::{EmbedOptions, finish_vec};
-use super::embed::{BatchWorker, Embedder, Limits, embed_recipe, pool};
+use super::embed::{BatchWorker, Embedder, Limits, embed_recipe, pool, use_padded};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use tessera_bundle::Overrides;
-use tessera_engine::{Compute, Dtype, Lower, Pick, Pins, Recipe, Settings};
+use tessera_engine::{Backend, Compute, Dtype, Lower, Pick, Pins, Recipe, Settings};
 use tessera_testkit::cosine_f32;
 
 /// Each eg2 case through the exlr8 release, against eg2cpu.
@@ -175,4 +175,13 @@ fn embed_recipe_defaults() {
     let mut act = Lower::default();
     act.recipe.dtype = vec![Dtype::parse("@activation=f32").unwrap()];
     assert!(!embed_recipe(&act, Pins::default(), true).pins.is_native());
+}
+
+#[test]
+fn use_padded_backends() {
+    assert!(use_padded(None));
+    assert!(use_padded(Some(Backend::Metal)));
+    assert!(use_padded(Some(Backend::Cuda)));
+    assert!(use_padded(Some(Backend::Rocm)));
+    assert!(!use_padded(Some(Backend::Intel)));
 }

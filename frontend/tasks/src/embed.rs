@@ -15,7 +15,9 @@ use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
-use tessera_engine::{Compute, DType, Knobs, Lower, Model, Pins, Recipe, Settings, Tensor};
+use tessera_engine::{
+    Backend, Compute, DType, Knobs, Lower, Model, Pins, Recipe, Settings, Tensor,
+};
 use tessera_tokenize::hf::Hf;
 
 const DEFAULT_SYSTEM: &str = "Represent the user's input.";
@@ -366,6 +368,14 @@ pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
     recipe
 }
 
+/// Whether `backend` supports fast listed-key padded embedding batches.
+pub(crate) fn use_padded(backend: Option<Backend>) -> bool {
+    matches!(
+        backend,
+        None | Some(Backend::Metal | Backend::Cuda | Backend::Rocm)
+    )
+}
+
 impl Embedder {
     /// Loads the model in `dir` where `settings` say.
     pub fn open(
@@ -386,8 +396,7 @@ impl Embedder {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let gpu = settings.gpu().is_some();
-        // GPUs lack a fast kernel for listed keys.
-        let padded = !gpu;
+        let padded = use_padded(settings.gpu());
         let reading = progress.step("read model", Unit::Items, None);
         let (shape, e) = encoder::open(dir, padded, lower.manifest.as_deref(), config)?;
         reading.finish();
