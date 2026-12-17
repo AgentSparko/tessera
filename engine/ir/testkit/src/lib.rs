@@ -67,3 +67,46 @@ pub fn freeze_local_rows(mut g: tessera_graph::Graph, local: u64) -> tessera_gra
     }
     g
 }
+
+/// Turns OpenCL vector literals of `tys` into C brace literals.
+pub fn brace_vectors(src: &str, tys: &[&str]) -> String {
+    let mut s = src.to_string();
+    for ty in tys {
+        let head = format!("({ty})(");
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(pos) = rest.find(&head) {
+            out.push_str(&rest[..pos + head.len() - 1]);
+            let after = &rest[pos + head.len()..];
+            let (end, comma) = close_of(after);
+            let (open, close) = if comma { ('{', '}') } else { ('(', ')') };
+            out.push(open);
+            out.push_str(&after[..end]);
+            out.push(close);
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        s = out;
+    }
+    s
+}
+
+/// Closing paren index, and whether a top-level comma came first.
+fn close_of(after: &str) -> (usize, bool) {
+    let mut depth = 1usize;
+    let mut comma = false;
+    for (i, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i, comma);
+                }
+            }
+            ',' if depth == 1 => comma = true,
+            _ => {}
+        }
+    }
+    panic!("unclosed vector literal in: {after}");
+}

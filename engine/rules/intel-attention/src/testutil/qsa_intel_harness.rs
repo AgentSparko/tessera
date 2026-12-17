@@ -210,6 +210,7 @@ const HOST_C: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <string.h>
 #include <ucontext.h>
 
@@ -273,8 +274,12 @@ static inline ushort4 vload4_us(size_t off, const ushort *p) {
 
 #define MAX_T 256
 #define FIBER_STACK (64 * 1024)
-static ucontext_t g_main_ctx;
 static ucontext_t g_ctx[MAX_T];
+// Switches use _setjmp, as swapcontext makes a syscall each.
+static jmp_buf g_main_jb;
+static jmp_buf g_jb[MAX_T];
+static int g_fresh[MAX_T];
+static int g_made[MAX_T];
 static char g_stacks[MAX_T][FIBER_STACK];
 static uint g_wg_size = 256;
 static uint g_gid[3] = {0, 0, 0};
@@ -293,8 +298,11 @@ static inline uint get_sub_group_id(void) { return g_tid >> 4u; }
 static inline uint get_sub_group_local_id(void) { return g_tid & 15u; }
 static inline uint get_sub_group_size(void) { return 16u; }
 
-static void yield_sg(void) { g_state[g_tid] = 1; swapcontext(&g_ctx[g_tid], &g_main_ctx); }
-static void barrier(int flags) { (void)flags; g_state[g_tid] = 2; swapcontext(&g_ctx[g_tid], &g_main_ctx); }
+static void fiber_yield(void) {
+    if (!_setjmp(g_jb[g_tid])) _longjmp(g_main_jb, 1);
+}
+static void yield_sg(void) { g_state[g_tid] = 1; fiber_yield(); }
+static void barrier(int flags) { (void)flags; g_state[g_tid] = 2; fiber_yield(); }
 
 static uint sub_group_reduce_add_u(uint v) {
     uint sg = g_tid >> 4u, l = g_tid & 15u;
@@ -385,18 +393,32 @@ static float8 intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b, float8 
 static void fiber_entry(void) {
     g_fn();
     g_state[g_tid] = 3;
-    setcontext(&g_main_ctx);
+    _longjmp(g_main_jb, 1);
+}
+// Runs fiber `t` until it yields or finishes.
+static void fiber_enter(uint t) {
+    g_tid = t;
+    if (_setjmp(g_main_jb)) return;
+    if (g_fresh[t]) {
+        g_fresh[t] = 0;
+        setcontext(&g_ctx[t]);
+    }
+    _longjmp(g_jb[t], 1);
 }
 static void run_wg(void (*fn)(void), uint wg_size, uint gx, uint gy, uint gz) {
     g_fn = fn; g_wg_size = wg_size;
     g_gid[0] = gx; g_gid[1] = gy; g_gid[2] = gz;
     for (uint t = 0u; t < wg_size; t++) {
         g_state[t] = 0;
-        getcontext(&g_ctx[t]);
+        if (!g_made[t]) {
+            getcontext(&g_ctx[t]);
+            g_made[t] = 1;
+        }
         g_ctx[t].uc_stack.ss_sp = g_stacks[t];
         g_ctx[t].uc_stack.ss_size = FIBER_STACK;
         g_ctx[t].uc_link = NULL;
         makecontext(&g_ctx[t], fiber_entry, 0);
+        g_fresh[t] = 1;
     }
     for (;;) {
         int progressed = 0;
@@ -407,8 +429,7 @@ static void run_wg(void (*fn)(void), uint wg_size, uint gx, uint gy, uint gz) {
                     uint t = sg * 16u + l;
                     if (g_state[t] == 0) {
                         sg_ran = 1; progressed = 1;
-                        g_tid = t;
-                        swapcontext(&g_main_ctx, &g_ctx[t]);
+                        fiber_enter(t);
                     }
                 }
                 int all_sg_wait = 1;
@@ -735,7 +756,7 @@ int main(int argc, char **argv) {
 "#;
 
 fn adapt(src: &str) -> String {
-    let mut s: String = src
+    let s: String = src
         .lines()
         .map(|l| {
             let trimmed = l.trim();
@@ -751,50 +772,7 @@ fn adapt(src: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    for ty in [
-        "(float4)(",
-        "(float8)(",
-        "(short8)(",
-        "(uint4)(",
-        "(uint2)(",
-    ] {
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s.as_str();
-        while let Some(pos) = rest.find(ty) {
-            out.push_str(&rest[..pos + ty.len() - 1]);
-            let after = &rest[pos + ty.len()..];
-            let mut depth = 1usize;
-            let mut end = 0usize;
-            let mut has_comma = false;
-            for (i, ch) in after.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = i;
-                            break;
-                        }
-                    }
-                    ',' if depth == 1 => has_comma = true,
-                    _ => {}
-                }
-            }
-            if has_comma {
-                out.push('{');
-                out.push_str(&after[..end]);
-                out.push('}');
-            } else {
-                out.push('(');
-                out.push_str(&after[..end]);
-                out.push(')');
-            }
-            rest = &after[end + 1..];
-        }
-        out.push_str(rest);
-        s = out;
-    }
-    s
+    tessera_testkit::brace_vectors(&s, &["float4", "float8", "short8", "uint4", "uint2"])
 }
 
 /// Runs both kernel builds on the CPU.

@@ -436,54 +436,6 @@ int main(void) {
 }
 "##;
 
-/// C needs brace constructors for OpenCL vector literals.
-fn brace_vectors(body: &str) -> String {
-    const TYS: [&str; 4] = ["float2", "float4", "ushort2", "ushort4"];
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    loop {
-        let mut best: Option<(usize, usize)> = None;
-        for ty in TYS {
-            if let Some(at) = rest.find(&format!("({ty})("))
-                && best.is_none_or(|(seen, _)| at < seen)
-            {
-                best = Some((at, ty.len()));
-            }
-        }
-        let Some((at, tylen)) = best else {
-            out.push_str(rest);
-            return out;
-        };
-        let open = at + tylen + 2;
-        let mut depth = 0i32;
-        let mut comma = false;
-        let mut end = open;
-        for (i, c) in rest[open..].char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = open + i;
-                        break;
-                    }
-                }
-                ',' if depth == 1 => comma = true,
-                _ => {}
-            }
-        }
-        out.push_str(&rest[..open]);
-        if comma {
-            out.push('{');
-            out.push_str(&rest[open + 1..end]);
-            out.push('}');
-        } else {
-            out.push_str(&rest[open..=end]);
-        }
-        rest = &rest[end + 1..];
-    }
-}
-
 /// Compile one reduce build and run the f64 check.
 fn run_reduce(dir: &Path, y_bf16: bool) -> String {
     let stem = if y_bf16 { "red_bf16" } else { "red_f32" };
@@ -496,7 +448,10 @@ fn run_reduce(dir: &Path, y_bf16: bool) -> String {
     let c = dir.join(format!("{stem}.c"));
     std::fs::write(
         &c,
-        format!("{REDUCE_HEAD}{}{REDUCE_DRIVER}", brace_vectors(&body)),
+        format!(
+            "{REDUCE_HEAD}{}{REDUCE_DRIVER}",
+            tessera_testkit::brace_vectors(&body, &["float2", "float4", "ushort2", "ushort4"])
+        ),
     )
     .unwrap();
     let bin = dir.join(stem);
