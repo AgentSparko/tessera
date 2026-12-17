@@ -23,38 +23,9 @@ use tessera_graph::{
 /// Max rows per launch a sliding ring reserves.
 pub const RING_CHUNK: usize = 2048;
 
-/// Entry outputs a launch reads, one bit each.
+/// Entry outputs a launch reads, and whether logits screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Wants(pub u32);
-
-impl Wants {
-    pub const ALL: Self = Self(u32::MAX);
-    /// No outputs: the launch only appends kept rows and state.
-    pub const NONE: Self = Self(0);
-
-    /// The outputs of `entry` with `role`.
-    pub fn role(g: &Graph, entry: usize, role: Role) -> Self {
-        Self::roles(g, entry, &[role])
-    }
-
-    /// The outputs of `entry` matching any of `roles`.
-    pub fn roles(g: &Graph, entry: usize, roles: &[Role]) -> Self {
-        let outputs = g.entries.get(entry).map_or(&[][..], |e| &e.outputs);
-        let at = outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| roles.contains(&o.role));
-        let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(31)));
-        // Wide entries take all or none, `upto` refuses the rest.
-        let some = outputs.len() > 32 && n > 0 && n < outputs.len();
-        Self(if some { 1 } else { bits })
-    }
-
-    /// Whether the launch reads output `output`.
-    pub fn has(self, output: usize) -> bool {
-        self.0 >> output.min(31) & 1 == 1
-    }
-}
+pub struct Wants(pub u32, pub bool);
 
 /// A node of the view. Arguments come before their readers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -178,6 +149,8 @@ pub struct Tree<'a> {
     kept_rings: Vec<Option<usize>>,
     /// Each screened weight's BF16 rows leaf and INT4 records leaf.
     screens: Vec<(T, T)>,
+    /// Sole logits matmul node lowered to screened bounds.
+    screen_node: Option<T>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -354,7 +327,7 @@ impl<'a> Tree<'a> {
             false => needed(g, &all),
         };
         let mut roots = outputs.clone();
-        if wants != Wants::ALL {
+        if wants.0 != u32::MAX {
             // Keep every append a full launch would make.
             roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
         }
@@ -415,6 +388,7 @@ impl<'a> Tree<'a> {
             sparse_kept: Vec::new(),
             kept_rings: Vec::new(),
             screens: Vec::new(),
+            screen_node: None,
         };
         for port in &e.inputs {
             let extents = sized(g, sizes, upto, &port.ty.shape)?;
@@ -602,6 +576,21 @@ impl<'a> Tree<'a> {
                 tree.leaf(t) || tree.appends(t) || tree.readers[i] > 1 || tree.is_output[i]
             })
             .collect();
+        if wants.is_screened() {
+            let logits: Vec<T> = e
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(i, o)| wants.has(*i) && o.role == Role::Logits)
+                .filter_map(|(_, o)| tree.at[o.node.0 as usize])
+                .collect();
+            if let [t] = logits[..]
+                && tree.readers[t.0 as usize] == 1
+                && tree.node(t).term == Term::Op(Op::Matmul)
+            {
+                tree.screen_node = Some(t);
+            }
+        }
         Ok(tree)
     }
 
@@ -755,6 +744,12 @@ impl<'a> Tree<'a> {
     pub fn screen(&self, t: T) -> Option<T> {
         self.screens.iter().find(|s| s.0 == t).map(|s| s.1)
     }
+
+    /// Sole logits matmul node lowered to screened bounds.
+    pub fn screen_node(&self) -> Option<T> {
+        self.screen_node
+    }
+
     pub fn leaf(&self, t: T) -> bool {
         matches!(self.node(t).term, Term::Leaf(_))
     }

@@ -231,42 +231,6 @@ impl Engine {
         Ok((ids[0], taps.expect("taps were asked for")))
     }
 
-    /// Runs `rows` locally: the `first` outputs, and taps if asked.
-    pub(crate) fn tapped(
-        &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        (head, peek): (Head, bool),
-        first: &[Role],
-        taps: bool,
-        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
-    ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
-        let width = taps
-            .then(|| self.taps.ok_or(Error::Taps))
-            .transpose()?
-            .unwrap_or(0);
-        let roles = [first, &[Role::Taps][..taps as usize]].concat();
-        let wants = Wants::roles(&self.graph, self.full, &roles);
-        // Outputs come in the entry's order.
-        let order = &self.graph.entries[self.full].outputs;
-        let wanted = order.iter().filter(|o| roles.contains(&o.role));
-        let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
-        let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
-        let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
-        let tessera_run::SliceOut::Done(outputs) =
-            self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)?
-        else {
-            unreachable!("single slice never suspends")
-        };
-        let buf = taps
-            .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
-            .transpose()?;
-        Ok((
-            places[..first.len()].iter().map(|&i| outputs[i]).collect(),
-            buf,
-        ))
-    }
-
     /// Wraps a tap output slot on device or host.
     pub(crate) fn taps_buf(
         &mut self,
@@ -883,14 +847,9 @@ impl Hooks for Engine {
             return self.step_taps_last(rows);
         }
         let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let (out, taps) = self.tapped(
-            rows,
-            &[0],
-            (Head::Full(None), false),
-            &[Role::Logits],
-            true,
-            None,
-        )?;
+        let screen = param.temp.is_finite() && self.screened(1);
+        let head = (Head::Full(None), false);
+        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen), None)?;
         let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
             Some(ids) => ids[0],
             None => {
@@ -899,7 +858,7 @@ impl Hooks for Engine {
             }
         };
         self.report();
-        Ok((anchor, taps.expect("taps were asked for")))
+        Ok((anchor, taps.expect("taps")))
     }
 
     fn logits_local(

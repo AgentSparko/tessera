@@ -4,7 +4,7 @@ use crate::sample::Sampler;
 use crate::{Allowed, Error, Request};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use tessera_run::{Drawn, NO_DRAFT, Run, VerifyRow};
+use tessera_run::{Drawn, NO_DRAFT, Run, SampleRow, VerifyRow};
 
 pub use tessera_run::{TapsBuf, TapsIn};
 
@@ -61,6 +61,30 @@ impl Pick {
         picks.iter().filter_map(draw).collect()
     }
 
+    /// Verify rows for all device picks when screened-eligible.
+    pub fn all_verify(picks: &[Pick]) -> Option<Vec<VerifyRow>> {
+        if picks.len() > 32
+            || picks.iter().any(|p| match p {
+                Pick::Top => false,
+                Pick::Draw(v) => !v.sample.temp.is_finite(),
+                Pick::Host => true,
+            })
+        {
+            return None;
+        }
+        let greedy = SampleRow::new(0.0, 1.0, 0.0, 0.0, 0);
+        Some(
+            picks
+                .iter()
+                .enumerate()
+                .map(|(r, p)| match p {
+                    Pick::Draw(v) => *v,
+                    _ => VerifyRow::new(greedy, NO_DRAFT, r as u32),
+                })
+                .collect(),
+        )
+    }
+
     /// The rows from the first to the last host row.
     pub fn span(picks: &[Pick], drew: bool) -> Range<usize> {
         let lo = picks.iter().position(|p| p.host(drew)).unwrap_or(0);
@@ -110,6 +134,17 @@ impl VerifyOut {
             lo,
             drawn,
         }
+    }
+
+    /// Builds mixed output from per-row screened verify draws.
+    pub fn from_all(vocab: usize, picks: &[Pick], all: Vec<Drawn>) -> Self {
+        let ids: Vec<u32> = all.iter().map(|d| d.id).collect();
+        let draws: Vec<Drawn> = picks
+            .iter()
+            .zip(all)
+            .filter_map(|(p, d)| matches!(p, Pick::Draw(_)).then_some(d))
+            .collect();
+        Self::mixed((ids, Vec::new()), (vocab, picks.len()), picks, Some(draws))
     }
 
     /// The rows from `off`. Host rows take read logits.

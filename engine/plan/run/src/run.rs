@@ -65,8 +65,7 @@ pub fn stage_bytes(plan: &Plan) -> usize {
 
 /// Byte slices of `slot`'s recurrent kept buffers and total bytes.
 pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
-    let mut slices = Vec::new();
-    let mut total = 0usize;
+    let (mut slices, mut total) = (Vec::new(), 0usize);
     for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
         if info.context == 1 && slot < info.slots {
             let off = s.form.offset(slot as usize * info.width as usize);
@@ -482,12 +481,16 @@ pub trait Run {
     fn can_sample_rows(&self) -> bool {
         false
     }
+    /// Whether CUDA screened sampling is open and reserved.
+    fn can_screen_rows(&mut self, _rows: usize, _vocab: usize) -> bool {
+        false
+    }
 
     /// Draws one token per row from F32 logits on device.
     fn sample_rows(
         &mut self,
-        _slot: Slot,
-        _vocab: usize,
+        _: Slot,
+        _: usize,
         _rows: &[crate::SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
         Ok(None)
@@ -508,8 +511,8 @@ pub trait Run {
     /// Each verify row's redraw without its draft, on device.
     fn verify_rows(
         &mut self,
-        _slot: Slot,
-        _vocab: usize,
+        _: Slot,
+        _: usize,
         _rows: &[crate::VerifyRow],
     ) -> Result<Option<Vec<crate::Drawn>>, Error> {
         Ok(None)
@@ -517,6 +520,9 @@ pub trait Run {
 
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        if !save {
+            return self.restore_state(slot, slot, snap);
+        }
         if snap == u32::MAX {
             return Ok(false);
         }
@@ -525,26 +531,20 @@ pub trait Run {
         if total == 0 {
             return Ok(true);
         }
-        let idx = slot as usize;
-        let s_idx = snap as usize;
-        if save {
-            let (mut buf, mut at) = (vec![0u8; total], 0);
-            for (s, off, len) in slices {
-                self.held().download(s, off, &mut buf[at..at + len])?;
-                at += len;
-            }
-            if s_idx < STATE_SNAPS {
-                let snaps = &mut self.base_mut().state_snaps;
-                if snaps.len() <= idx {
-                    snaps.resize_with(idx + 1, Default::default);
-                }
-                snaps[idx][s_idx] = buf;
-            } else {
-                self.base_mut().host_snaps.insert((slot, snap), buf);
-            }
-            return Ok(true);
+        let (idx, s_idx) = (slot as usize, snap as usize);
+        let (mut buf, mut at) = (vec![0u8; total], 0);
+        for (s, off, len) in slices {
+            self.held().download(s, off, &mut buf[at..at + len])?;
+            at += len;
         }
-        self.restore_state(slot, slot, snap)
+        if s_idx < STATE_SNAPS {
+            let snaps = &mut self.base_mut().state_snaps;
+            snaps.resize_with(snaps.len().max(idx + 1), Default::default);
+            snaps[idx][s_idx] = buf;
+        } else {
+            self.base_mut().host_snaps.insert((slot, snap), buf);
+        }
+        Ok(true)
     }
 
     /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
@@ -963,13 +963,11 @@ pub trait Run {
     fn feed_skip(&mut self, inputs: &[View], skip: &[bool]) -> Result<(), Error> {
         self.check_ready()?;
         let slots = self.plan().inputs.clone();
-        if inputs.len() != slots.len() {
-            return Err(Error::InputCount);
-        }
+        let n_ok = inputs.len() == slots.len();
+        n_ok.then_some(()).ok_or(Error::InputCount)?;
         for (at, (slot, input)) in slots.into_iter().zip(inputs).enumerate() {
-            if input.len() != slot.len || input.dtype() != slot.form.dtype() {
-                return Err(Error::InputShape(at));
-            }
+            let ok = input.len() == slot.len && input.dtype() == slot.form.dtype();
+            ok.then_some(()).ok_or(Error::InputShape(at))?;
             if !skip.get(at).copied().unwrap_or(false) {
                 self.write(slot, input.clone())?;
             }
@@ -981,16 +979,15 @@ pub trait Run {
     fn run(&mut self, inputs: &[View]) -> Result<Vec<Tensor>, Error> {
         self.feed(inputs)?;
         self.submit(0..self.plan().steps.len())?;
-        let outputs = self.plan().outputs.iter();
-        let shaped = |o: &tessera_lower::Output| Ok(self.read(o.slot)?.reshaped(o.shape.clone()));
-        outputs.map(shaped).collect()
+        let f = |o: &tessera_lower::Output| Ok(self.read(o.slot)?.reshaped(o.shape.clone()));
+        self.plan().outputs.iter().map(f).collect()
     }
 
     /// Runs step by step. Returns each step's seconds.
     fn run_timed(&mut self, inputs: &[View]) -> Result<Vec<f64>, Error> {
         self.feed(inputs)?;
-        let steps = 0..self.plan().steps.len();
-        steps.map(|i| self.repeat(i, 1)).collect()
+        let n = self.plan().steps.len();
+        (0..n).map(|i| self.repeat(i, 1)).collect()
     }
 }
 

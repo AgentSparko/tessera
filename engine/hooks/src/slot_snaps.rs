@@ -501,7 +501,7 @@ pub fn decode_launch(bytes: &[u8]) -> Option<ToldLaunch> {
     let (tag, k, wants) = (
         words.u32()?,
         words.u32()?,
-        tessera_lower::Wants(words.u32()?),
+        tessera_lower::Wants(words.u32()?, false),
     );
     let patches = crate::lanes::decode_patches(&mut words)?;
     let copies = decode_copies(&mut words)?;

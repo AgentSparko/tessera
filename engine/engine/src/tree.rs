@@ -131,7 +131,7 @@ impl Engine {
         let all_top = picks.iter().all(|p| *p == Pick::Top);
         let all_host = picks.iter().all(|p| *p == Pick::Host);
         let any_top = picks.contains(&Pick::Top);
-        let host_only = all_host || (any_top && !crate::pick::top_of_logits(&self.graph, entry));
+        let host_only = all_host || (any_top && !Wants::top_of_logits(&self.graph, entry));
         let first: &[Role] = if all_top {
             &[Role::Tokens]
         } else if host_only || !any_top {

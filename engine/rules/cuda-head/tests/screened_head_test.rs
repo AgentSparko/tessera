@@ -4,9 +4,11 @@ use tessera_cuda_head::SCREEN_KERNEL as SK;
 use tessera_gpukit::backend::{Backend::Cuda, picked};
 use tessera_graph::{DType::F32, Dim, DimName::Rows, PathSeg::Field, TensorType as TT};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, Pins, Weight, form::BF16_FORM as BF16, form::named, lower};
+use tessera_lower::{
+    Cache, Device, Pins, Wants, Weight, form::BF16_FORM as BF16, form::named, lower,
+};
 use tessera_rules as _;
-use tessera_run::open;
+use tessera_run::{NO_DRAFT, SampleRow as SR, VerifyRow as VR, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind::Forward, Linear, Model, Port, Role, Role::Logits as L};
@@ -106,4 +108,87 @@ fn screened_head_cuda() {
     let (mut wn, mut xn) = (vec![0.; 2048], vec![0.; 1024]);
     let _ = [(0, 1.), (8, -1.), (256, 2.9802322e-8)].map(|(i, v)| (wn[1024 + i], xn[i]) = (1., v));
     same(&dev, &plain, &wn, &xn, 1024, ex, Some(false));
+    let mut ws: Vec<f32> = gd(&mut rng, 8192 * 256, 127., 1. / 256.);
+    let base = ws[..256].to_vec();
+    for r in [7usize, 19] {
+        ws[r * 256..(r + 1) * 256].copy_from_slice(&base);
+    }
+    for rows in [1usize, 3, 8, 16, 32] {
+        let xr: Vec<f32> = gd(&mut rng, rows * 256, 8., 1. / 16.);
+        same(&dev, &plain, &ws, &xr, 256, ex, Some(true));
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let mut xb: Vec<f32> = gd(&mut rng, 3 * 256, 4., 1. / 16.);
+        xb[261] = bad;
+        same(&dev, &plain, &ws, &xb, 256, ex, Some(true));
+    }
+    let (v, k, mut c, pl0) = (8448usize, 256usize, Cache::default(), &plain);
+    let g = gr(v, k, 1, false, L);
+    let ws = Wants::role(&g, 0, L).screened();
+    let mut pair = |w: &[f32], x: &[f32]| {
+        let rr = &[(Rows, (x.len() / k) as u64)];
+        let ps = c.wanting(&g, 0, ws, rr, &[], &dev).unwrap().0.clone();
+        let ab = "cuda_dh_screen_ab";
+        assert!(ps.steps.iter().any(|t| t.kernel.name() == ab));
+        let pp = c
+            .wanting(&g, 0, Wants::ALL, rr, &[], pl0)
+            .unwrap()
+            .0
+            .clone();
+        let xt = Tensor::f32(vec![x.len() / k, k], x.to_vec());
+        [(ps, &dev), (pp, pl0)].map(|(pl, d)| {
+            let (mut r, f) = (open(pl, &s).unwrap(), d.pins.form(&head));
+            r.load_weight(0, &Weight::Packed(f, f.pack(w))).unwrap();
+            r.feed(&[xt.view()]).unwrap();
+            r.submit(0..r.plan().steps.len()).unwrap();
+            let slot = r.plan().outputs[0].slot;
+            (r, slot)
+        })
+    };
+    let rows = |tag: &str| {
+        let mut out = Vec::new();
+        for l in include_str!("screened_sample.txt").lines() {
+            let f: Vec<_> = l.split('|').collect();
+            if f[0] == tag {
+                let pf = |i: usize| f[i].parse().unwrap();
+                let pu = |i: usize| f[i].parse().unwrap();
+                let sr = SR::new(pf(1), pf(2), pf(3), pf(4), pu(5));
+                let dr = if f[6] == "-1" { NO_DRAFT } else { pu(6) };
+                out.push((sr, VR::new(sr, dr, pu(7))));
+            }
+        }
+        out
+    };
+    for (seed, tag, mode) in [(31, "s", 0), (53, "v", 1), (89, "u", 2), (101, "e", 3)] {
+        let (sp, vr): (Vec<_>, Vec<_>) = rows(tag).into_iter().unzip();
+        let (mut r, top) = (Noise(seed), if mode == 3 { 4. } else { 8. });
+        let mut w: Vec<f32> = gd(&mut r, v * k, 127., 1. / 256.);
+        let mut x: Vec<f32> = gd(&mut r, sp.len() * k, top, 1. / 16.);
+        if mode == 2 {
+            (0..1025).for_each(|i| (w[i * k] = 1., w[i * k + 1..(i + 1) * k].fill(0.)).0);
+            x[3 * k..4 * k].fill(0.);
+            x[3 * k] = 2f32.powi(30);
+        } else if mode == 3 {
+            let b = w[..k].to_vec();
+            (1..512).for_each(|i| w[i * k..(i + 1) * k].copy_from_slice(&b));
+            (x[k + 3], x[2 * k + 7], x[3 * k + 11]) = (f32::NAN, f32::INFINITY, f32::MAX);
+            (w[0], w[k], x[4 * k]) = (0.5, 2.0, f32::MAX);
+            w[1..k].fill(0.);
+            w[k + 1..2 * k].fill(0.);
+            x[4 * k + 1..5 * k].fill(0.);
+        }
+        let mut p = pair(&w, &x);
+        if mode == 0 || mode == 2 {
+            let a = p[0].0.sample_rows(p[0].1, v, &sp).unwrap();
+            assert_eq!(a, p[1].0.sample_rows(p[1].1, v, &sp).unwrap());
+        }
+        if mode > 0 {
+            let a = p[0].0.verify_rows(p[0].1, v, &vr).unwrap();
+            assert_eq!(a, p[1].0.verify_rows(p[1].1, v, &vr).unwrap());
+        }
+        if mode == 3 {
+            let oob = [VR::new(sp[0], 0, vr.len() as u32)];
+            assert!(p[0].0.verify_rows(p[0].1, v, &oob).is_err());
+        }
+    }
 }

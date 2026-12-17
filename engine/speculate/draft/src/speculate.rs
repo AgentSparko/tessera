@@ -496,7 +496,7 @@ impl Drafter {
                     .any(|s| matches!(s, tessera_graph::PathSeg::Field(f) if f == "markov_head"))
             });
         let base_wants = ttt_out
-            .map(|o| Wants(o.wants_bits(has_markov)))
+            .map(|o| Wants(o.wants_bits(has_markov), false))
             .unwrap_or_else(|| {
                 if selector_k.is_some() {
                     Wants::roles(&graph, 0, &[Role::Candidates, Role::Taps])
@@ -507,7 +507,7 @@ impl Drafter {
                 }
             });
         let wants = match beam_out {
-            Some(bo) => Wants(base_wants.0 | bo.extra_bits()),
+            Some(bo) => Wants(base_wants.0 | bo.extra_bits(), base_wants.1),
             None => base_wants,
         };
         let has_logits = graph
@@ -693,14 +693,14 @@ impl Drafter {
             roles.push(Role::Logits);
             Wants::roles(g, 0, &roles)
         } else if let Some(bits) = self.ttt.wants_bits() {
-            Wants(bits)
+            Wants(bits, false)
         } else if self.has_conf {
             Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
         } else {
             Wants::role(g, 0, Role::Tokens)
         };
         match self.beam.out {
-            Some(bo) => Wants(base.0 & !bo.extra_bits()),
+            Some(bo) => Wants(base.0 & !bo.extra_bits(), base.1),
             None => base,
         }
     }
@@ -708,7 +708,7 @@ impl Drafter {
     pub fn draft_wants_beam(&self, want_beam: bool) -> Wants {
         let base = self.draft_wants_for(!want_beam, want_beam);
         match (want_beam, self.beam.out) {
-            (true, Some(bo)) => Wants(base.0 | bo.extra_bits()),
+            (true, Some(bo)) => Wants(base.0 | bo.extra_bits(), base.1),
             _ => base,
         }
     }

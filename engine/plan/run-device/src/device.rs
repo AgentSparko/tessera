@@ -845,7 +845,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn can_sample_rows(&self) -> bool {
-        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm) && !matches!(self.sampler, Some(None))
+        self.can_sample_draws()
+    }
+    fn can_screen_rows(&mut self, rows: usize, vocab: usize) -> bool {
+        self.can_screen_draws(rows, vocab)
     }
 
     fn sample_rows(

@@ -438,7 +438,7 @@ impl Model {
         let Executor::Planned(p) = &mut self.executor else {
             return Ok(None);
         };
-        let wants = tessera_lower::Wants(u32::MAX);
+        let wants = tessera_lower::Wants::ALL;
         let report = p
             .plans
             .explain(&self.graph, entry, wants, sizes, &[], &p.device)?;

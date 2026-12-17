@@ -3,8 +3,8 @@
 use crate::{Allowed, Edit, Engine, Error, FEW, Head, Row, ends};
 use std::borrow::Cow;
 use std::ops::Range;
-use tessera_engine_hooks::pad_candidates;
-use tessera_graph::{DimExpr, Graph, Op, Role, Select, View};
+use tessera_engine_hooks::{Pick, TapCb, TapsBuf, VerifyOut, pad_candidates};
+use tessera_graph::Role;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Slot, Wants};
 
@@ -13,27 +13,6 @@ fn selected<'a, T: Clone>(all: &'a [T], idx: Option<&[usize]>) -> Cow<'a, [T]> {
         Some(ids) => Cow::Owned(ids.iter().map(|&i| all[i].clone()).collect()),
         None => Cow::Borrowed(all),
     }
-}
-
-/// Whether `entry`'s token output is its logits' top 1.
-pub(crate) fn top_of_logits(graph: &Graph, entry: usize) -> bool {
-    let outputs = &graph.entries[entry].outputs;
-    // One output per role, so the plan wants just these.
-    let of = |role| {
-        let all: Vec<_> = outputs.iter().filter(|o| o.role == role).collect();
-        (all.len() == 1).then(|| all[0].node)
-    };
-    let (Some(mut at), Some(logits)) = (of(Role::Tokens), of(Role::Logits)) else {
-        return false;
-    };
-    while let Op::View(View::Reshape(_)) = graph.node(at).op {
-        at = graph.node(at).args[0];
-    }
-    let top = graph.node(at);
-    let Op::Select(Select::TopK { k }) = &top.op else {
-        return false;
-    };
-    *k == DimExpr::Const(1) && top.args == [logits]
 }
 
 impl Engine {
@@ -128,7 +107,7 @@ impl Engine {
         let raw = runner.base().validate(plan, 0).is_ok()
             && plan.steps.iter().all(|s| s.kernel.resident().is_none());
         // A failed install falls back to host picks.
-        Ok(wide && raw && top_of_logits(graph, full) && runner.replan(plan).is_ok())
+        Ok(wide && raw && Wants::top_of_logits(graph, full) && runner.replan(plan).is_ok())
     }
 
     /// The place of `role` among the entry's `roles` outputs.
@@ -164,8 +143,11 @@ impl Engine {
         self.bounded_picks(rows, &picks, 0, |e, chunk, local, idx| {
             let sub = selected(params, idx);
             let vocab = e.vocab.ok_or(Error::Scores)?;
-            let wants = Wants::role(&e.graph, e.full, Role::Logits);
-            let out = e.run(chunk, local, Head::Full(None), wants)?[0];
+            let full = Wants::role(&e.graph, e.full, Role::Logits);
+            let screen = local.len() <= 32
+                && sub.iter().all(|p| p.temp.is_finite())
+                && e.screened(local.len());
+            let out = e.run(chunk, local, Head::Full(None), full.screen_if(screen))?[0];
             let ids = match e.runner.sample_rows(out, vocab, &sub)? {
                 Some(ids) => ids,
                 // Packed logits draw on the host, with the same units.
@@ -275,7 +257,7 @@ impl Engine {
             picks,
             (crate::Head::Full(None), peek),
             &[Role::Logits],
-            taps,
+            (taps, false),
             on_taps,
         )?;
         let logits = self.read_floats(out[0], picks.len() * vocab)?;
@@ -292,7 +274,14 @@ impl Engine {
         peek: bool,
         on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
     ) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), Error> {
-        let (out, taps) = self.tapped(rows, picks, (head, peek), &[Role::Tokens], taps, on_taps)?;
+        let (out, taps) = self.tapped(
+            rows,
+            picks,
+            (head, peek),
+            &[Role::Tokens],
+            (taps, false),
+            on_taps,
+        )?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(picks.len());
         self.report();
@@ -303,15 +292,8 @@ impl Engine {
     pub(crate) fn verify_picks(
         &mut self,
         rows: &[Row],
-        picks: &[tessera_engine_hooks::Pick],
-    ) -> Result<
-        (
-            tessera_engine_hooks::VerifyOut,
-            tessera_engine_hooks::TapsBuf,
-        ),
-        Error,
-    > {
-        use tessera_engine_hooks::{Pick, VerifyOut};
+        picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
         let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         if picks.iter().all(|p| *p == Pick::Top) {
@@ -320,8 +302,20 @@ impl Engine {
         }
         // Greedy and drawn rows stay on device. Host rows download.
         let host = picks.iter().all(|p| *p == Pick::Host);
+        if let Some(reqs) = Pick::all_verify(picks)
+            && self.screened(reqs.len())
+        {
+            let vocab = self.vocab.ok_or(Error::Scores)?;
+            let (out, taps) = self.tapped(rows, &all, head, &[Role::Logits], (true, true), None)?;
+            let res = match self.runner.verify_rows(out[0], vocab, &reqs)? {
+                Some(drawn) => VerifyOut::from_all(vocab, picks, drawn),
+                None => VerifyOut::Logits(self.read_floats(out[0], all.len() * vocab)?, vocab),
+            };
+            self.report();
+            return Ok((res, taps.expect("taps")));
+        }
         let any_top = picks.contains(&Pick::Top);
-        if host || (any_top && !top_of_logits(&self.graph, self.full)) {
+        if host || (any_top && !Wants::top_of_logits(&self.graph, self.full)) {
             let (logits, vocab, taps) = self.logits_with(rows, &all, true, peek, None)?;
             return Ok((
                 VerifyOut::Logits(logits, vocab),
@@ -333,7 +327,7 @@ impl Engine {
             true => &[Role::Tokens, Role::Logits],
             false => &[Role::Logits],
         };
-        let (out, taps) = self.tapped(rows, &all, head, roles, true, None)?;
+        let (out, taps) = self.tapped(rows, &all, head, roles, (true, false), None)?;
         let (mut ids, slot) = match any_top {
             true => (self.runner.ids(out[0])?, out[1]),
             false => (Vec::new(), out[0]),
@@ -349,5 +343,48 @@ impl Engine {
         self.report();
         let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
         Ok((out, taps.expect("taps were asked for")))
+    }
+
+    /// Runs `rows` locally: the `first` outputs, and taps if asked.
+    pub(crate) fn tapped(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        (head, peek): (crate::Head, bool),
+        first: &[Role],
+        (taps, screen): (bool, bool),
+        on_taps: Option<TapCb<'_>>,
+    ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
+        let width = taps
+            .then(|| self.taps.ok_or(Error::Taps))
+            .transpose()?
+            .unwrap_or(0);
+        let roles = [first, &[Role::Taps][..taps as usize]].concat();
+        let wants = tessera_lower::Wants::roles(&self.graph, self.full, &roles).screen_if(screen);
+        // Outputs come in the entry's order.
+        let order = &self.graph.entries[self.full].outputs;
+        let wanted = order.iter().filter(|o| roles.contains(&o.role));
+        let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
+        let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
+        let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
+        let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
+            tessera_run::SliceOut::Done(out) => out,
+            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
+        };
+        let buf = taps
+            .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
+            .transpose()?;
+        let out = places[..first.len()].iter().map(|&i| outputs[i]).collect();
+        Ok((out, buf))
+    }
+
+    /// Whether single-rank device sampling can use a screened head.
+    pub(crate) fn screened(&mut self, rows: usize) -> bool {
+        let Some(vocab) = self.vocab else {
+            return false;
+        };
+        self.control.is_none()
+            && tessera_lower::Wants::has_screen(&self.graph, self.full, &self.device.pins)
+            && self.runner.can_screen_rows(rows, vocab)
     }
 }
