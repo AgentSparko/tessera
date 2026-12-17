@@ -270,23 +270,31 @@ pub(crate) fn split_way(
     guess = GUESS,
     accepts = reduce_accepts,
     emits = form.name() == io(self.y_bf16),
-    needs = Needs::metal(THREADS, 0),
+    needs = Needs::metal(reduce_tile(self.shape[0], self.shape[1], self.goal).1, 0),
     order = Order::PerConfig,
     source = fixed("tm_reduce"),
     launches = reduce_launches,
     load = reduce_load,
     load_key = tessera_lower::load_key((
-        self.shape, self.splits, self.turned, self.scaled, self.epi, self.y_bf16, self.bias_bf16,
+        self.shape, self.splits, self.goal, self.turned, self.scaled, self.epi, self.y_bf16,
+        self.bias_bf16,
     )),
 )]
 pub(crate) struct MetalReduce {
     pub(crate) shape: [usize; 2],
     pub(crate) splits: usize,
+    pub(crate) goal: usize,
     pub(crate) turned: bool,
     pub(crate) scaled: bool,
     pub(crate) epi: u32,
     pub(crate) y_bf16: bool,
     pub(crate) bias_bf16: bool,
+}
+
+fn reduce_tile(m: usize, n: usize, goal: usize) -> (usize, usize) {
+    let down_want = goal.div_ceil((n / BLOCK).max(1)).max(1);
+    let rpt = (m / down_want).clamp(1, 64);
+    (rpt, rpt.min(8) * 32)
 }
 
 fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
@@ -296,6 +304,7 @@ fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
 
 fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
     let [m, n] = r.shape;
+    let (rpt, th) = reduce_tile(m, n, r.goal);
     let mut reads = vec![(4 * r.splits * m * n) as f64];
     if r.scaled {
         reads.push((4 * n) as f64);
@@ -304,8 +313,8 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
         reads.push((elem(r.bias_bf16) * n) as f64);
     }
     Some(Load {
-        threads: (n / BLOCK) * m.div_ceil(64) * THREADS,
-        group: THREADS,
+        threads: (n / BLOCK) * m.div_ceil(rpt) * th,
+        group: th,
         trips: r.splits as f64,
         reads,
         written: (elem(r.y_bf16) * m * n) as f64,
@@ -316,6 +325,7 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
 
 fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     let [m, n] = r.shape;
+    let (rpt, threads) = reduce_tile(m, n, r.goal);
     let svh = if r.scaled { step.read(1) } else { step.read(0) };
     let bias = if (r.epi & EPI_BIAS) != 0 {
         step.read(1 + usize::from(r.scaled))
@@ -326,11 +336,12 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
         | (usize::from(r.scaled) << 1)
         | ((r.epi as usize) << 2)
         | (usize::from(r.y_bf16) << 5)
-        | (usize::from(r.bias_bf16) << 6);
+        | (usize::from(r.bias_bf16) << 6)
+        | (rpt << 8);
     let mut args = vec![step.read(0), svh, step.out()];
     args.extend([m, n, r.splits, mask].map(Arg::count));
     args.push(bias);
-    let shape = Shape::grid((n / BLOCK, m.div_ceil(64)), THREADS);
+    let shape = Shape::grid((n / BLOCK, m.div_ceil(rpt)), threads);
     vec![Launch { args, shape }]
 }
 

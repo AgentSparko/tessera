@@ -48,6 +48,9 @@ tessera_kernel_registry::knob_table! {
     split_cap = 8, knob 1..=16;
     mid_rows = 16, knob 8..=64;
     pf32_max_rows = 32, knob 16..=2048;
+    pf_tile_goal = 32, knob 1..=512;
+    pf_split_goal = 64, knob 1..=512;
+    pf_split_min_k = 512, knob 256..=8192;
     tx_min_rows = 9, knob 9..=65536;
     tx_tile_goal = 64, knob 1..=512;
     a8 = 0, knob 0..=1;
@@ -80,12 +83,23 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
         let cap = tune.split_cap();
         return goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
     }
-    // Prefill split-K when large-K narrow-N underfills GPU cores.
-    if m > tune.mid_rows() && n <= 512 && ibs >= 8 {
-        let bm = tile_rows(m, n, tune.mid_rows(), tune.pf32_max_rows());
+    // Prefill split-K when the tile grid underfills GPU cores.
+    if k >= tune.pf_split_min_k() {
+        let bm = tile_rows(
+            m,
+            n,
+            tune.mid_rows(),
+            tune.pf32_max_rows(),
+            tune.pf_tile_goal(),
+        );
         let base = (n / BLOCK) * m.div_ceil(bm);
-        if base < 96 {
-            return 2;
+        let goal = tune.pf_split_goal();
+        if base > 0 && base < goal {
+            let mut s = (goal / base).clamp(1, tune.split_cap()).min(ibs);
+            while s > 1 && ibs.div_ceil(s) == ibs.div_ceil(s - 1) {
+                s -= 1;
+            }
+            return s;
         }
     }
     1
@@ -95,12 +109,12 @@ pub(crate) fn fixed(entry: &'static str) -> Source {
     tessera_lower::Source::metal(SOURCE, entry)
 }
 
-fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize) -> usize {
+fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize, tile_goal: usize) -> usize {
     if m <= 8 {
         m
     } else if m <= mid_rows {
         16
-    } else if m <= pf32_max_rows || (m > 64 && n <= 512 && (n / BLOCK) * m.div_ceil(64) < 64) {
+    } else if m <= pf32_max_rows || (m > 64 && (n / BLOCK) * m.div_ceil(64) < tile_goal) {
         32
     } else {
         64
@@ -132,7 +146,7 @@ fn entry(t: &TrellisMetal) -> &'static str {
     let tier = if m <= 8 {
         m - 1
     } else {
-        match tile_rows(m, n, t.mid_rows, t.pf32_max_rows) {
+        match tile_rows(m, n, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal) {
             16 => 8,
             32 => 9,
             _ => 10,
@@ -147,11 +161,20 @@ fn entry(t: &TrellisMetal) -> &'static str {
     set.map_or(DENSE_GEN, |s| s.2)[tier]
 }
 
-fn smem_bytes(m: usize, n: usize, book: u32, mid_rows: usize, pf32_max_rows: usize) -> usize {
+fn smem_bytes(
+    m: usize,
+    n: usize,
+    book: u32,
+    mid_rows: usize,
+    pf32_max_rows: usize,
+    tile_goal: usize,
+) -> usize {
     if m <= 8 {
         m.min(4) * 128 * 4 + usize::from(book == 1 && m == 8) * 2048
     } else {
-        (tile_rows(m, n, mid_rows, pf32_max_rows) * 132 + 8 * 16 * 18) * 2
+        let bm = tile_rows(m, n, mid_rows, pf32_max_rows, tile_goal);
+        let xs_stride = if bm == 64 { 68 } else { 132 };
+        (bm * xs_stride + 8 * 16 * 18) * 2
     }
 }
 
@@ -167,7 +190,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
         tile: m > 8,
         ..Needs::metal(
             THREADS,
-            smem_bytes(m, n, t.book, t.mid_rows, t.pf32_max_rows),
+            smem_bytes(m, n, t.book, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal),
         )
     }
 }
@@ -208,6 +231,8 @@ struct TrellisMetal {
     splits: usize,
     mid_rows: usize,
     pf32_max_rows: usize,
+    pf_tile_goal: usize,
+    pf_split_goal: usize,
     bits: u32,
     book: u32,
     turned_in: bool,
@@ -238,7 +263,7 @@ fn dense_accepts(t: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
 fn dense_load_key(t: &TrellisMetal) -> u64 {
     tessera_lower::load_key((
         t.shape,
-        [t.splits, t.mid_rows, t.pf32_max_rows, t.tx],
+        [t.splits, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal, t.tx],
         [t.bits, t.book, t.epi, t.a8],
         [t.turned_in, t.turned_out, t.scale_out, t.half_in, t.rot_out],
         [t.x_bf16, t.y_bf16, t.bias_bf16],
@@ -250,7 +275,13 @@ fn dense_bm(t: &TrellisMetal) -> usize {
     if t.tx > 0 {
         t.tx
     } else {
-        tile_rows(t.shape[0], t.shape[1], t.mid_rows, t.pf32_max_rows)
+        tile_rows(
+            t.shape[0],
+            t.shape[1],
+            t.mid_rows,
+            t.pf32_max_rows,
+            t.pf_tile_goal,
+        )
     }
 }
 
@@ -343,6 +374,8 @@ impl TrellisMetal {
             splits,
             mid_rows: tune.mid_rows(),
             pf32_max_rows: tune.pf32_max_rows(),
+            pf_tile_goal: tune.pf_tile_goal(),
+            pf_split_goal: tune.pf_split_goal(),
             bits: s.bits,
             book: s.book,
             turned_in: s.turn[0].is_some(),
@@ -372,13 +405,18 @@ impl TrellisMetal {
 
     /// The split-K partial product that `reduce` completes.
     fn partial(self, half_in: bool) -> Self {
+        self.after_turn(half_in).partial_inline()
+    }
+
+    /// Split-K partial product keeping inline input transform.
+    fn partial_inline(self) -> Self {
         TrellisMetal {
             turned_out: false,
             scale_out: false,
             y_bf16: false,
             bias_bf16: false,
             epi: 0,
-            ..self.after_turn(half_in)
+            ..self
         }
     }
 
@@ -396,6 +434,7 @@ impl TrellisMetal {
         MetalReduce {
             shape: [self.shape[0], self.shape[1]],
             splits: self.splits,
+            goal: self.pf_split_goal,
             turned: self.turned_out,
             scaled: self.scale_out,
             epi: self.epi,
@@ -429,7 +468,7 @@ fn build_drafts(
         let d0 = Draft::new(t.turn_in(swiz, 0), in_reads.clone(), (m * k) / 2);
         if splits > 1 {
             let r_reads = std::iter::once(Read::Draft(1)).chain(tail);
-            return vec![
+            vec![
                 d0,
                 Draft::new(
                     t.partial(!swiz),
@@ -437,9 +476,20 @@ fn build_drafts(
                     splits * m * n,
                 ),
                 Draft::new(t.reduce(), r_reads, m * n),
-            ];
+            ]
+        } else {
+            vec![d0, Draft::new(t.after_turn(!swiz), m_reads.clone(), m * n)]
         }
-        vec![d0, Draft::new(t.after_turn(!swiz), m_reads.clone(), m * n)]
+    } else if splits > 1 {
+        let p_reads = [Some(x), Some(w), suh]
+            .into_iter()
+            .flatten()
+            .map(Read::Node);
+        let r_reads = std::iter::once(Read::Draft(0)).chain(tail);
+        vec![
+            Draft::new(t.partial_inline(), p_reads, splits * m * n),
+            Draft::new(t.reduce(), r_reads, m * n),
+        ]
     } else {
         let reads = [Some(x), Some(w), suh, svh, bias]
             .into_iter()
@@ -447,9 +497,10 @@ fn build_drafts(
             .map(Read::Node);
         vec![Draft::new(t, reads, m * n)]
     };
-    if splits == 1 && t.epi == 0 && !t.y_bf16 && tx_bm > 0 && i32::try_from(tx_bm * k).is_ok() {
+    if t.epi == 0 && !t.y_bf16 && tx_bm > 0 && i32::try_from(tx_bm * k).is_ok() {
         let tx_mm = TrellisMetal {
             tx: tx_bm,
+            splits: 1,
             ..t.after_turn(true)
         };
         out.push(tx_rows(t.turn_in(false, tx_bm), in_reads, t.a8));
