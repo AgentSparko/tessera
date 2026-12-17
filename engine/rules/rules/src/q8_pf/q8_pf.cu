@@ -22,6 +22,50 @@ constexpr u32 Q8PF_BN = 256u;
 constexpr u32 Q8PF_BK = 32u;
 constexpr u32 Q8PF_BLK = 34u;
 
+struct alignas(4) Q8U4 {
+    u32 x, y, z, w;
+};
+
+TESSERA_FN uint4 q8pf_unpack8(u32 a, u32 b, f16x2 vsc) {
+    f16x2 vbias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
+    auto p2 = [&](u32 u, u32 sel) {
+        u32 bits = __builtin_amdgcn_perm(0x00640064u, u, sel);
+        return __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, bits) + vbias) * vsc);
+    };
+    u32 xa = a ^ 0x80808080u, xb = b ^ 0x80808080u;
+    return make_uint4(p2(xa, 0x04010400u), p2(xa, 0x04030402u), p2(xb, 0x04010400u),
+                      p2(xb, 0x04030402u));
+}
+
+TESSERA_FN void q8pf_load_blk(const u8* w, u64 bidx, u64 total_blks, u16& sc, uint4& q0,
+                              uint4& q1) {
+    const u8* bp = w + bidx * Q8PF_BLK;
+    if ((bidx & 1ull) != 0ull) {
+        sc = *reinterpret_cast<const u16*>(bp);
+        Q8U4 m0 = *reinterpret_cast<const Q8U4*>(bp + 2u);
+        Q8U4 m1 = *reinterpret_cast<const Q8U4*>(bp + 18u);
+        q0 = make_uint4(m0.x, m0.y, m0.z, m0.w);
+        q1 = make_uint4(m1.x, m1.y, m1.z, m1.w);
+    } else if (bidx + 1ull < total_blks) {
+        u32 h0 = *reinterpret_cast<const u32*>(bp);
+        Q8U4 m0 = *reinterpret_cast<const Q8U4*>(bp + 4u);
+        Q8U4 m1 = *reinterpret_cast<const Q8U4*>(bp + 20u);
+        sc = static_cast<u16>(h0);
+        q0 = make_uint4(__builtin_amdgcn_alignbyte(m0.x, h0, 2u),
+                        __builtin_amdgcn_alignbyte(m0.y, m0.x, 2u),
+                        __builtin_amdgcn_alignbyte(m0.z, m0.y, 2u),
+                        __builtin_amdgcn_alignbyte(m0.w, m0.z, 2u));
+        q1 = make_uint4(__builtin_amdgcn_alignbyte(m1.x, m0.w, 2u),
+                        __builtin_amdgcn_alignbyte(m1.y, m1.x, 2u),
+                        __builtin_amdgcn_alignbyte(m1.z, m1.y, 2u),
+                        __builtin_amdgcn_alignbyte(m1.w, m1.z, 2u));
+    } else {
+        __builtin_memcpy(&sc, bp, 2u);
+        __builtin_memcpy(&q0, bp + 2u, 16u);
+        __builtin_memcpy(&q1, bp + 18u, 16u);
+    }
+}
+
 TESSERA_FN u32 q8pf_swiz(u32 idx) {
     return ((idx >> 1u) & 3u) << 3u;
 }
@@ -48,18 +92,11 @@ TESSERA_FN f16_frag q8pf_load_frag(const short row_p[Q8PF_BK], u32 sw, u32 kk, u
 TESSERA_FN void q8pf_unpack_blk(u16 rw_sc, uint4 rw0, uint4 rw1, short* row_dst, u32 k0, u32 rsw) {
     _Float16 hsc = __builtin_bit_cast(_Float16, rw_sc);
     f16x2 vsc = {hsc, hsc};
-    f16x2 vbias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
     u32 ws[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
-    auto p2 = [&](u32 u, u32 sel) {
-        u32 bits = __builtin_amdgcn_perm(0x00640064u, u, sel);
-        return __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, bits) + vbias) * vsc);
-    };
 #pragma unroll
     for (u32 q = 0u; q < 4u; q++) {
-        u32 a = ws[q * 2u] ^ 0x80808080u, b = ws[q * 2u + 1u] ^ 0x80808080u;
         *reinterpret_cast<uint4*>(&row_dst[(k0 + q * 8u) ^ rsw]) =
-            make_uint4(p2(a, 0x04010400u), p2(a, 0x04030402u), p2(b, 0x04010400u),
-                       p2(b, 0x04030402u));
+            q8pf_unpack8(ws[q * 2u], ws[q * 2u + 1u], vsc);
     }
 }
 
@@ -96,7 +133,8 @@ TESSERA_FN void q8pf_run(const float* __restrict__ x, const u8* __restrict__ w,
 
     u32 col = c0 + tid;
     bool col_ok = col < n;
-    const u8* w_base = col_ok ? (w + u64(col) * ng * Q8PF_BLK) : nullptr;
+    u64 w_b0 = u64(col) * ng;
+    u64 total_blks = u64(n) * ng;
     bool full_m = r0 + BM <= m;
 
     u16 rw_sc = 0u;
@@ -121,10 +159,7 @@ TESSERA_FN void q8pf_run(const float* __restrict__ x, const u8* __restrict__ w,
             }
         }
         if (col_ok) {
-            const u8* bp = w_base + u64(g) * Q8PF_BLK;
-            __builtin_memcpy(&rw_sc, bp, 2u);
-            __builtin_memcpy(&rw0, bp + 2u, 16u);
-            __builtin_memcpy(&rw1, bp + 18u, 16u);
+            q8pf_load_blk(w, w_b0 + g, total_blks, rw_sc, rw0, rw1);
         } else {
             rw_sc = 0u;
             rw0 = rw1 = make_uint4(0u, 0u, 0u, 0u);
@@ -230,8 +265,40 @@ TESSERA_FN void q8mpf_swizzle(u32 group_m, u32& bm, u32& bn) {
     u32 grp = lin / grp_sz, rem = lin - grp * grp_sz;
     u32 m0 = grp * group_m;
     u32 gm = (m_tiles - m0 < group_m) ? (m_tiles - m0) : group_m;
-    bn = rem / gm;
-    bm = m0 + (rem - bn * gm);
+    u32 q = rem / gm;
+    bn = (grp & 1u) ? ((n_tiles - 1u) - q) : q;
+    bm = m0 + (rem - q * gm);
+}
+
+template <u32 BN, u32 THREADS>
+TESSERA_FN void q8mpf_stage_w(const Q8U4 rw[2], const u32 rtail[2], short s_w[BN][Q8MPF_BK],
+                              u32 tid, u32 lane) {
+    constexpr u32 CSTEP = THREADS >> 2u;
+    u32 q4 = tid & 3u, cl0 = tid >> 2u;
+#pragma unroll
+    for (u32 s = 0u; s < 2u; s++) {
+        Q8U4 v = rw[s];
+        u32 nxt = __shfl_down(v.x, 1, 32);
+        u32 sc_raw = (q4 == 0u) ? (v.x & 0xFFFFu) : ((q4 == 2u) ? (v.x >> 16u) : 0u);
+        u32 sc_b = __shfl(sc_raw, static_cast<int>(lane & ~1u), 32);
+        _Float16 hsc = __builtin_bit_cast(_Float16, static_cast<u16>(sc_b));
+        f16x2 vsc = {hsc, hsc};
+        u32 w0, w1, w2, w3;
+        if (q4 < 2u) {
+            w0 = __builtin_amdgcn_alignbyte(v.y, v.x, 2u);
+            w1 = __builtin_amdgcn_alignbyte(v.z, v.y, 2u);
+            w2 = __builtin_amdgcn_alignbyte(v.w, v.z, 2u);
+            w3 = __builtin_amdgcn_alignbyte(nxt, v.w, 2u);
+        } else {
+            w0 = v.y;
+            w1 = v.z;
+            w2 = v.w;
+            w3 = (q4 == 3u) ? rtail[s] : nxt;
+        }
+        u32 cl = s * CSTEP + cl0, rsw = q8mpf_swiz(cl);
+        *reinterpret_cast<uint4*>(&s_w[cl][(q4 * 16u) ^ rsw]) = q8pf_unpack8(w0, w1, vsc);
+        *reinterpret_cast<uint4*>(&s_w[cl][(q4 * 16u + 8u) ^ rsw]) = q8pf_unpack8(w2, w3, vsc);
+    }
 }
 
 template <u32 BM, u32 X_ROWS, u32 X_S>
@@ -285,12 +352,12 @@ TESSERA_FN void q8mpf_run(
 
     constexpr u32 X_ROWS = THREADS / 16u;
     constexpr u32 X_S = BM / X_ROWS;
+    constexpr u32 W_CSTEP = THREADS >> 2u;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 r0 = bm * BM, c0 = (bn - prev_t) * BN, ng = k >> 5u;
     u32 wm_id = warp / WARPS_N, wn_id = warp % WARPS_N, lane16 = lane & 15u;
     u32 sw = q8mpf_swiz(lane16);
-    u32 cl = tid >> 1u, part = tid & 1u, col = c0 + cl, k0 = part << 5u;
-    u32 rsw = q8mpf_swiz(cl);
+    u32 q4 = tid & 3u, cl0 = tid >> 2u;
 
     v8f acc[WM][WN] = {};
     alignas(16) __shared__ short s_x[BM][Q8MPF_BK];
@@ -299,8 +366,8 @@ TESSERA_FN void q8mpf_run(
     if (ng > 0u) {
         bool full_m = (r0 + BM <= m), full_n = (c0 + BN <= n);
         float4 rx[X_S];
-        uint4 rw0 = make_uint4(0u, 0u, 0u, 0u), rw1 = make_uint4(0u, 0u, 0u, 0u);
-        u16 rw_sc = 0u;
+        Q8U4 rw[2];
+        u32 rtail[2];
         u32 tr = tid >> 4u, tc = (tid & 15u) << 2u;
 
         auto fetch = [&](u32 gb) {
@@ -312,21 +379,23 @@ TESSERA_FN void q8mpf_run(
                     ? *reinterpret_cast<const float4*>(x + u64(row) * k + kb + tc)
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
-            u32 g = gb + part;
-            if ((full_n && gb + 2u <= ng) || (col < n && g < ng)) {
-                const u8* bp = w + (u64(col) * ng + g) * Q8PF_BLK;
-                __builtin_memcpy(&rw_sc, bp, 2u);
-                __builtin_memcpy(&rw0, bp + 2u, 16u);
-                __builtin_memcpy(&rw1, bp + 18u, 16u);
-            } else {
-                rw_sc = 0u;
-                rw0 = rw1 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (u32 s = 0u; s < 2u; s++) {
+                u32 col = c0 + s * W_CSTEP + cl0;
+                if (full_n || col < n) {
+                    const u8* bp = w + (u64(col) * ng + gb) * Q8PF_BLK;
+                    rw[s] = *reinterpret_cast<const Q8U4*>(bp + (q4 << 4u));
+                    rtail[s] = (q4 == 3u) ? *reinterpret_cast<const u32*>(bp + 64u) : 0u;
+                } else {
+                    rw[s] = {0u, 0u, 0u, 0u};
+                    rtail[s] = 0u;
+                }
             }
         };
 
         fetch(0u);
         q8mpf_stage_x<BM, X_ROWS, X_S>(rx, s_x, tid);
-        q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
+        q8mpf_stage_w<BN, THREADS>(rw, rtail, s_w, tid, lane);
         prim::lds_barrier();
 
         for (u32 g = 0u; g < ng; g += 2u) {
@@ -338,7 +407,7 @@ TESSERA_FN void q8mpf_run(
             if (g + 2u < ng) {
                 prim::lds_barrier();
                 q8mpf_stage_x<BM, X_ROWS, X_S>(rx, s_x, tid);
-                q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
+                q8mpf_stage_w<BN, THREADS>(rw, rtail, s_w, tid, lane);
                 prim::lds_barrier();
             }
         }
