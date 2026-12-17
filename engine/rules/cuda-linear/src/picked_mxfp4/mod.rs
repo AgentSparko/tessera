@@ -1,6 +1,6 @@
 //! CUDA warp-cooperative direct and expert-grouped MXFP4 picked matmul rules.
 
-use crate::gemv_mxfp8::match_relu2;
+use crate::gemv_mxfp8::match_clamped_relu2;
 use crate::plain_bf16;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
@@ -144,30 +144,28 @@ pub(crate) fn check_bounds(
 
 fn common_defs(
     base: Vec<(&'static str, usize)>,
-    k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    relu2: bool,
-    mid_bf16: bool,
-    evict: u32,
+    k: &CudaPickedMxfp4,
 ) -> Vec<(&'static str, usize)> {
-    let mut defs = io_defs(base, x_bf16, y_bf16, false);
-    if evict != 1 {
-        defs.push(("MX4_EVICT", evict as usize));
+    let mut defs = io_defs(base, k.x_bf16, k.y_bf16, false);
+    if k.evict != 1 {
+        defs.push(("MX4_EVICT", k.evict as usize));
     }
-    if relu2 {
+    if k.relu2 {
         defs.push(("MX4_RELU2", 1));
-        if mid_bf16 {
+        if k.mid_bf16 {
             defs.push(("MID_BF16", 1));
         }
+        if k.clamp_bits != 0 {
+            defs.push(("MX4_CLAMP_BITS", k.clamp_bits as usize));
+        }
     }
-    if k < 1024 {
+    if k.k < 1024 {
         defs.push(("MX4_NO_MAIN", 1));
     }
-    if k.is_multiple_of(512) {
+    if k.k.is_multiple_of(512) {
         defs.push(("MX4_K512", 1));
     }
-    if k.is_multiple_of(1024) {
+    if k.k.is_multiple_of(1024) {
         defs.push(("MX4_K1024", 1));
     }
     defs
@@ -192,7 +190,7 @@ fn common_defs(
     load = picked_load,
     load_key = load_key((
         (self.kind, self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.aux, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.evict, self.min_blocks, self.form.name()),
+        (self.aux, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.clamp_bits, self.evict, self.min_blocks, self.form.name()),
     )),
     unproven,
 )]
@@ -210,6 +208,7 @@ struct CudaPickedMxfp4 {
     y_bf16: bool,
     relu2: bool,
     mid_bf16: bool,
+    clamp_bits: u32,
     evict: u32,
     min_blocks: Option<u32>,
     form: &'static dyn Stored,
@@ -230,7 +229,7 @@ fn picked_source(k: &CudaPickedMxfp4) -> Source {
     if let Some(mb) = k.min_blocks {
         defs.push((blk_def, mb as usize));
     }
-    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16, k.evict);
+    let defs = common_defs(defs, k);
     picked_mxfp4_source_with(entry, defs)
 }
 
@@ -335,9 +334,9 @@ fn grp_meta_load(g: &CudaPickedMxfp4Group, _: usize) -> Option<Load> {
 
 fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
-    let (mat_t, relu2, mid_bf16) = match match_relu2(tree, at) {
-        Some((m, mid)) => (m, true, mid),
-        None => (at, false, false),
+    let (mat_t, relu2, mid_bf16, clamp_bits) = match match_clamped_relu2(tree, at) {
+        Some((m, mid, clamp)) => (m, true, mid, clamp),
+        None => (at, false, false, 0),
     };
     let site: sites::Matmul = tree.site(mat_t)?;
     let pick = site.picked?;
@@ -386,6 +385,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         y_bf16,
         relu2,
         mid_bf16,
+        clamp_bits,
         evict,
         min_blocks: min_blocks.map(|v| v.min(kind.meta().3)),
         form: site.form,

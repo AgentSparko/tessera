@@ -137,8 +137,8 @@ fn relu2_launches(k: &Mxfp8GemvRelu2, step: &Step) -> Vec<Launch> {
     vec![Launch::plain(step, &[k.n, k.k], k.shape().expect("a grid"))]
 }
 
-/// Matches `ReLU^2` over an unshared matmul, returning `(mat, mid_bf16)`.
-pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool)> {
+/// Matches `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` over an unshared matmul.
+pub(crate) fn match_clamped_relu2(tree: &Tree, at: T) -> Option<(T, bool, u32)> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]
     {
@@ -146,16 +146,27 @@ pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool)> {
     }
     let relu = node.args[0];
     let rnode = tree.node(relu);
-    if rnode.term != Term::Stage(Stage::Act(Act::Relu)) {
+    if !tree.joins_square(relu) || rnode.term != Term::Stage(Stage::Act(Act::Relu)) {
         return None;
     }
     let relu_bf16 = plain_bf16(rnode.form)?;
-    let &mat = rnode.args.first()?;
+    let &src = rnode.args.first()?;
+    let (mat, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, src) {
+        Some((x, cap)) => (x, cap.to_bits()),
+        None => (src, 0),
+    };
     if tree.root(mat) || tree.node(mat).term != Term::Op(Op::Matmul) {
         return None;
     }
     let mat_bf16 = plain_bf16(tree.node(mat).form)?;
-    Some((mat, mat_bf16 || relu_bf16))
+    Some((mat, mat_bf16 || relu_bf16, clamp_bits))
+}
+
+/// Matches plain `ReLU^2` over an unshared matmul, returning `(mat, mid_bf16)`.
+pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool)> {
+    match_clamped_relu2(tree, at)
+        .filter(|&(_, _, c)| c == 0)
+        .map(|(m, b, _)| (m, b))
 }
 
 /// Validates a single-row MXFP8 matmul leaf with f32/bf16 IO.

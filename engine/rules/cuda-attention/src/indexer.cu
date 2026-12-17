@@ -49,13 +49,16 @@ static __device__ __forceinline__ void idx_body(
         for (u32 j = j_begin + tid; j < j_end; j += 128u) mma::store_y(out_row, j, neg);
         return;
     }
-    if (tid < heads) sm.w[tid] = mma::load_o(weights, u64(row) * heads + tid);
-    u32 stride = (dim >> 1) + 2u, q_words = dim >> 2, total_q4 = heads * q_words;
+    u32 h_pad = (heads < 16u) ? 16u : heads;
+    if (tid < h_pad) sm.w[tid] = (tid < heads) ? mma::load_o(weights, u64(row) * heads + tid) : 0.f;
+    u32 stride = (dim >> 1) + 2u, q_words = dim >> 2, total_q4 = h_pad * q_words;
     const mma::x_t* q_base = q + u64(row) * heads * dim;
     for (u32 idx = tid; idx < total_q4; idx += 128u) {
         u32 h = idx / q_words, q4 = idx % q_words;
-        *reinterpret_cast<uint2*>(sm.q + h * stride + (q4 << 1)) =
-            attn_load_pack4_bf16(q_base + u64(h) * dim + (u64(q4) << 2));
+        uint2 v = (h < heads)
+            ? attn_load_pack4_bf16(q_base + u64(h) * dim + (u64(q4) << 2))
+            : make_uint2(0u, 0u);
+        *reinterpret_cast<uint2*>(sm.q + h * stride + (q4 << 1)) = v;
     }
     prim::block_sync();
     u32 warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u, d_steps = dim >> 4;
@@ -667,19 +670,27 @@ static __device__ __forceinline__ void idx_fp8_d128_body(
     mma::y_t* out_row = out + u64(row) * out_keys;
     float neg = attn_neg_inf();
     if (j_begin >= to) { for (u32 j = j_begin + tid; j < j_end; j += 128u) mma::store_y(out_row, j, neg); return; }
-    if (tid < heads) sm.w[tid] = mma::load_o(weights, u64(row) * heads + tid);
-    u32 grp4 = tid >> 2u, t = tid & 3u, total_blocks = heads << 2u;
+    u32 h_pad = (heads < 16u) ? 16u : heads;
+    if (tid < h_pad) sm.w[tid] = (tid < heads) ? mma::load_o(weights, u64(row) * heads + tid) : 0.f;
+    u32 grp4 = tid >> 2u, t = tid & 3u, total_blocks = h_pad << 2u;
     const mma::x_t* q_base = q + u64(row) * heads * 128ull;
     for (u32 blk = grp4; blk < total_blocks; blk += 32u) {
         u32 h = blk >> 2u, ds = blk & 3u;
-        const mma::x_t* qp = q_base + u64(h) * 128ull + u64(ds << 5u) + u64(t << 2u);
-        float inv;
-        float4 a0 = mma::load_x4(qp);
-        float4 b0 = mma::load_x4(qp + 16u);
-        u32 sc = mla_max4_scale(a0, b0, inv), ch0 = (ds << 1u) ^ (h & 7u), ch1 = ((ds << 1u) | 1u) ^ (h & 7u);
-        *reinterpret_cast<u32*>(&sm.q[h][(ch0 << 4u) + (t << 2u)]) = mla_pack4_fp8(a0, inv);
-        *reinterpret_cast<u32*>(&sm.q[h][(ch1 << 4u) + (t << 2u)]) = mla_pack4_fp8(b0, inv);
-        if (t == 0u) sm.q_sc[h][ds] = sc;
+        u32 ch0 = (ds << 1u) ^ (h & 7u), ch1 = ((ds << 1u) | 1u) ^ (h & 7u);
+        if (h < heads) {
+            const mma::x_t* qp = q_base + u64(h) * 128ull + u64(ds << 5u) + u64(t << 2u);
+            float inv;
+            float4 a0 = mma::load_x4(qp);
+            float4 b0 = mma::load_x4(qp + 16u);
+            u32 sc = mla_max4_scale(a0, b0, inv);
+            *reinterpret_cast<u32*>(&sm.q[h][(ch0 << 4u) + (t << 2u)]) = mla_pack4_fp8(a0, inv);
+            *reinterpret_cast<u32*>(&sm.q[h][(ch1 << 4u) + (t << 2u)]) = mla_pack4_fp8(b0, inv);
+            if (t == 0u) sm.q_sc[h][ds] = sc;
+        } else {
+            *reinterpret_cast<u32*>(&sm.q[h][(ch0 << 4u) + (t << 2u)]) = 0u;
+            *reinterpret_cast<u32*>(&sm.q[h][(ch1 << 4u) + (t << 2u)]) = 0u;
+            if (t == 0u) sm.q_sc[h][ds] = 0x7F7F7F7Fu;
+        }
     }
     prim::block_sync();
     u32 warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, q_r_off = lane & 15u, q_ch_bit = lane >> 4u;

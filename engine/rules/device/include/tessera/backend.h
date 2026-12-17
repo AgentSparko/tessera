@@ -838,6 +838,19 @@ TESSERA_FN float fast_tanh(float x) {
 #endif
 }
 
+TESSERA_FN float softcap_bits(float v, u32 bits) {
+#if defined(TESSERA_CUDA)
+    float cap = __uint_as_float(bits);
+#else
+    union {
+        u32 u;
+        float f;
+    } c = {bits};
+    float cap = c.f;
+#endif
+    return cap * fast_tanh(v * (1.0f / cap));
+}
+
 }  // namespace prim
 }  // namespace tessera
 

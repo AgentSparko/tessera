@@ -324,6 +324,9 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
     } else if ungrouped && k.opts.book == 1 && k.opts.k2 == 4 {
         defs.push(("R2_UP_BTAB", 1024));
     }
+    if k.clamp_bits != 0 {
+        defs.push(("R2_CLAMP_BITS", k.clamp_bits as usize));
+    }
     push_tune_defs(&mut defs, k.opts);
     moe_relu2_source_with(entry, defs)
 }
@@ -338,7 +341,7 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
     load = dec_up_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat),
-        (self.max_slots, self.active_slots, self.split_k, self.dual_up, self.flags, self.up_form.name(), self.opts),
+        (self.max_slots, self.active_slots, self.split_k, self.dual_up, self.flags, self.clamp_bits, self.up_form.name(), self.opts),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * self.hidden * self.ffn,
@@ -360,6 +363,7 @@ struct Relu2DecUp {
     split_k: usize,
     dual_up: bool,
     flags: u32,
+    clamp_bits: u32,
     opts: DecOpts,
     up_form: &'static dyn Stored,
     scale_firsts: [usize; 3],
@@ -730,6 +734,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 split_k: sk,
                 dual_up,
                 flags: up_flags,
+                clamp_bits: m.clamp_bits,
                 opts: DecOpts {
                     k2: m.uk2,
                     book: m.ubook,

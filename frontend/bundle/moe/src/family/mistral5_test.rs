@@ -35,7 +35,7 @@ fn parse_nano_flash() {
     assert_eq!(nano.blocks, want_n.blocks);
     assert_eq!(nano.bias_space, BiasSpace::Score);
     assert_eq!(nano.gdp.decay_lower, None);
-    assert_eq!((nano.index.raw_heads, nano.index.heads), (4, 16));
+    assert_eq!((nano.index.raw_heads, nano.index.heads), (4, 4));
     assert_eq!(nano.stack.layers, 40);
 
     let flash = parse_config(FLASH_JSON, [4, 1024]).unwrap();
@@ -43,7 +43,7 @@ fn parse_nano_flash() {
     assert_eq!(flash.blocks, want_f.blocks);
     assert_eq!(flash.bias_space, BiasSpace::Logit);
     assert_eq!(flash.gdp.decay_lower, Some(-20.0));
-    assert_eq!((flash.index.raw_heads, flash.index.heads), (8, 16));
+    assert_eq!((flash.index.raw_heads, flash.index.heads), (8, 8));
     assert_eq!(flash.stack.layers, 52);
 }
 

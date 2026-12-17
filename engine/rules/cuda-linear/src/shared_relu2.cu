@@ -53,6 +53,9 @@ static __device__ __forceinline__ void sr2_relu2_4(float v[4]) {
 #if defined(SR2_RELU_BF16) && SR2_RELU_BF16
         x = prim::round_bf16(x);
 #endif
+#if defined(SR2_CLAMP_BITS)
+        x = prim::softcap_bits(x, u32(SR2_CLAMP_BITS));
+#endif
         float r = fmaxf(x, 0.0f), sq = r * r;
 #if defined(SR2_SQ_BF16) && SR2_SQ_BF16
         sq = prim::round_bf16(sq);

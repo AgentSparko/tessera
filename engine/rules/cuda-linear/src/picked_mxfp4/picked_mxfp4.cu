@@ -90,6 +90,9 @@ TESSERA_FN float mx4_finish(float s) {
 #if defined(MID_BF16)
     s = __uint_as_float(u32(mma::f32_to_bf16(s)) << 16u);
 #endif
+#if defined(MX4_CLAMP_BITS)
+    s = prim::softcap_bits(s, u32(MX4_CLAMP_BITS));
+#endif
     float r = fmaxf(s, 0.0f);
     return r * r;
 #else

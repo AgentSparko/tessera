@@ -195,7 +195,7 @@ impl Config {
             },
             index: IndexConfig {
                 raw_heads: 4,
-                heads: 16,
+                heads: 4,
                 dim: 128,
                 keep: 2048,
                 eps: 1e-6,
@@ -225,7 +225,7 @@ impl Config {
             },
             index: IndexConfig {
                 raw_heads: 8,
-                heads: 16,
+                heads: 8,
                 ..Self::nano(max_seqs, max_context).index
             },
             blocks,

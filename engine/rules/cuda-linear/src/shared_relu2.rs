@@ -46,8 +46,8 @@ fn is_bf16(name: &str) -> Option<bool> {
     (name == "bf16" || name == "f32").then_some(name == "bf16")
 }
 
-/// Matches `Mul(r, r)` where `r = Act::Relu(up)`.
-fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool, bool)> {
+/// Matches `Mul(r, r)` where `r = Act::Relu(up)` or `Act::Relu(cap * tanh(up / cap))`.
+fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool, bool, u32)> {
     let n = tree.node(at);
     if n.term != Term::Stage(Stage::Mul) || n.args.len() != 2 || n.args[0] != n.args[1] {
         return None;
@@ -60,8 +60,13 @@ fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool, bool)> {
     if rn.term != Term::Stage(Stage::Act(Act::Relu)) || rn.args.len() != 1 {
         return None;
     }
-    let (relu_bf16, up) = (is_bf16(rn.form.name())?, rn.args[0]);
-    (!tree.root(up) && tree.elements(up) == tree.elements(at)).then_some((up, relu_bf16, sq_bf16))
+    let relu_bf16 = is_bf16(rn.form.name())?;
+    let (up, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, rn.args[0]) {
+        Some((x, cap)) => (x, cap.to_bits()),
+        None => (rn.args[0], 0),
+    };
+    (!tree.root(up) && tree.elements(up) == tree.elements(at))
+        .then_some((up, relu_bf16, sq_bf16, clamp_bits))
 }
 
 fn sr2_name(k: &SharedRelu2) -> &'static str {
@@ -147,6 +152,9 @@ fn sr2_source(k: &SharedRelu2) -> Source {
     if k.6 != 1 {
         defs.push(("SR2_BOOK", k.6 as usize));
     }
+    if k.7 != 0 {
+        defs.push(("SR2_CLAMP_BITS", k.7 as usize));
+    }
     let io = io_defs(defs, k.3 & F_X != 0, k.3 & F_Y != 0, false);
     shared_relu2_source_with(sr2_entry(k), io)
 }
@@ -172,6 +180,7 @@ fn sr2_source(k: &SharedRelu2) -> Source {
         self.4.name(),
         self.5,
         self.6,
+        self.7,
     )),
     unproven,
 )]
@@ -182,6 +191,7 @@ struct SharedRelu2(
     u8,
     &'static dyn Stored,
     Option<u32>,
+    u32,
     u32,
 );
 
@@ -247,12 +257,21 @@ fn sr2_draft(
     d: &Dense,
     kind: u8,
     cfg: (usize, usize, Option<u32>),
-    flags: u8,
+    (flags, clamp_bits): (u8, u32),
     evict: Option<u32>,
     reads: impl IntoIterator<Item = Read>,
     out_len: usize,
 ) -> Draft {
-    let kern = SharedRelu2(kind, [d.m, d.n, d.k], cfg, flags, d.form, evict, d.book);
+    let kern = SharedRelu2(
+        kind,
+        [d.m, d.n, d.k],
+        cfg,
+        flags,
+        d.form,
+        evict,
+        d.book,
+        clamp_bits,
+    );
     let mut draft = Draft::new(kern, reads, out_len);
     if cfg.0 > 1 {
         let cnt = (d.n / BLOCK) * d.m.div_ceil(cfg.1);
@@ -280,7 +299,12 @@ fn sr2_ks(m: usize, n: usize, k: usize, tree: &Tree, wave_ctas: usize) -> Result
     dtr_ks(m, n, k, tree, RULE)
 }
 
-fn plan_decode(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Vec<Draft>, String> {
+fn plan_decode(
+    tree: &Tree,
+    up: &Dense,
+    dn: Option<&Dense>,
+    (rf, clamp_bits): (u8, u32),
+) -> Result<Vec<Draft>, String> {
     let tgt = plan_target(tree, up.m);
     let tune = DtrTune::at(&tree.knobs, tgt, RULE);
     let [su_u, sv_u] = up.turn.ok_or("shared_up missing rotation")?;
@@ -301,7 +325,7 @@ fn plan_decode(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Ve
             up,
             DEC_UP_RELU2,
             cfg,
-            uf,
+            (uf, clamp_bits),
             evict,
             r,
             up.m * up.n,
@@ -310,11 +334,11 @@ fn plan_decode(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Ve
     let [su_d, sv_d] = dn.turn.ok_or("shared_down missing rotation")?;
     let ur = [up.x, up.w, su_u, sv_u, su_d].map(Read::Node);
     let up_len = up.m * (up.n / 2) + up.m * (up.n / BLOCK);
-    let up_d = sr2_draft(up, DEC_UP_ROT, cfg, uf, evict, ur, up_len);
+    let up_d = sr2_draft(up, DEC_UP_ROT, cfg, (uf, clamp_bits), evict, ur, up_len);
     let dcfg = (sr2_ks(dn.m, dn.n, dn.k, tree, 288)?, tile, blk);
     let dr = [Read::Draft(0), Read::Node(dn.w), Read::Node(sv_d)];
     let df = if dn.y_bf16 { F_Y } else { 0 };
-    let dn_d = sr2_draft(dn, DEC_DN_PREROT, dcfg, df, evict, dr, dn.m * dn.n);
+    let dn_d = sr2_draft(dn, DEC_DN_PREROT, dcfg, (df, 0), evict, dr, dn.m * dn.n);
     Ok(vec![up_d, dn_d])
 }
 
@@ -336,7 +360,12 @@ fn sr2_pre_ks(d: &Dense, tile: usize, blk: Option<u32>, is_down: bool, tree: &Tr
     1
 }
 
-fn plan_prefill(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Vec<Draft>, String> {
+fn plan_prefill(
+    tree: &Tree,
+    up: &Dense,
+    dn: Option<&Dense>,
+    (rf, clamp_bits): (u8, u32),
+) -> Result<Vec<Draft>, String> {
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, up.m), RULE);
     let [su_u, sv_u] = up.turn.ok_or("shared_up missing rotation")?;
     let (min_blocks, rocm) = (tune.prep_min_blocks().map(|v| v as u32), RocmSource(None));
@@ -363,14 +392,14 @@ fn plan_prefill(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<V
     let reads = ur.into_iter().chain(dn_turn.map(|t| Read::Node(t[0])));
     let ublk = pre_blk(tune, tile);
     let cfg = (sr2_pre_ks(up, tile, ublk, false, tree), tile, ublk);
-    out.push(sr2_draft(up, kind, cfg, rf, None, reads, len));
+    out.push(sr2_draft(up, kind, cfg, (rf, clamp_bits), None, reads, len));
     if let (Some(dn), Some([_, sv_d])) = (dn, dn_turn) {
         let dt = resolve_tile(tree, RULE, dn.m, dn.n)?;
         let df = if dn.y_bf16 { F_Y } else { 0 };
         let dr = [Read::Draft(1), Read::Node(dn.w), Read::Node(sv_d)];
         let dblk = pre_blk(tune, dt);
         let dcfg = (sr2_pre_ks(dn, dt, dblk, true, tree), dt, dblk);
-        out.push(sr2_draft(dn, PRE_DN, dcfg, df, None, dr, dn.m * dn.n));
+        out.push(sr2_draft(dn, PRE_DN, dcfg, (df, 0), None, dr, dn.m * dn.n));
     }
     Ok(out)
 }
@@ -379,7 +408,7 @@ fn dispatch(
     tree: &Tree,
     up: &Dense,
     dn: Option<&Dense>,
-    rf: u8,
+    act: (u8, u32),
 ) -> Option<Result<Vec<Draft>, String>> {
     let target = plan_target(tree, up.m);
     let tune = DtrTune::at(&tree.knobs, target, RULE);
@@ -393,12 +422,12 @@ fn dispatch(
         {
             return None;
         }
-        return Some(plan_prefill(tree, up, dn, rf));
+        return Some(plan_prefill(tree, up, dn, act));
     }
     if pmul {
         return None;
     }
-    Some(plan_decode(tree, up, dn, rf))
+    Some(plan_decode(tree, up, dn, act))
 }
 
 /// Fused shared-expert `down(relu2(up(x)))` and standalone `relu2(up(x))` rule.
@@ -406,7 +435,7 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(dn) = dense_pick(tree, at)
         && is_sr2_k4(&dn)
         && !tree.root(dn.x)
-        && let Some((up_t, r_bf, sq_bf)) = match_relu2(tree, dn.x)
+        && let Some((up_t, r_bf, sq_bf, clamp)) = match_relu2(tree, dn.x)
         && let Some(up) = dense_pick(tree, up_t)
         && is_sr2_k4(&up)
         && up.m == dn.m
@@ -417,10 +446,10 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         if tree.compute_at(up_mm) == Compute::Bf16 && tree.compute_at(dn_mm) == Compute::Bf16 {
             let r = if up.y_bf16 || r_bf { F_R_RELU } else { 0 };
             let s = if sq_bf { F_R_SQ } else { 0 };
-            return dispatch(tree, &up, Some(&dn), r | s);
+            return dispatch(tree, &up, Some(&dn), (r | s, clamp));
         }
     }
-    let (up_t, r_bf, sq_bf) = match_relu2(tree, at)?;
+    let (up_t, r_bf, sq_bf, clamp) = match_relu2(tree, at)?;
     let up = dense_pick(tree, up_t)?;
     if !is_sr2_k4(&up) {
         return None;
@@ -431,7 +460,7 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let r = if up.y_bf16 || r_bf { F_R_RELU } else { 0 };
     let y = if sq_bf { F_Y } else { 0 };
-    dispatch(tree, &up, None, r | y)
+    dispatch(tree, &up, None, (r | y, clamp))
 }
 
 cuda_rule!("trellis_shared_relu2", check = eval_shared_relu2);

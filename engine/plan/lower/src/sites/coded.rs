@@ -98,6 +98,22 @@ fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
     ok.then_some((x, cap))
 }
 
+impl Coded {
+    /// Unwraps an unshared f32/bf16 `cap * tanh(x / cap)` softcap at `at`.
+    pub fn softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
+        if tree.root(at) {
+            return None;
+        }
+        let (x, cap) = match_softcap(tree, at)?;
+        let t = tree.node(at).args[0];
+        let s = tree.node(t).args[0];
+        for n in [at, t, s] {
+            f32_or_bf16(tree, n)?;
+        }
+        Some((x, cap))
+    }
+}
+
 fn match_half_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
     let Term::Stage(Stage::Scale(s)) = tree.node(at).term else {
         return None;

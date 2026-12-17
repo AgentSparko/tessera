@@ -307,7 +307,11 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         },
         index: IndexConfig {
             raw_heads,
-            heads: raw_heads.div_ceil(16) * 16,
+            heads: if matches!(raw_heads, 4 | 8) {
+                raw_heads
+            } else {
+                raw_heads.div_ceil(16) * 16
+            },
             dim: p.dsa.head_dim,
             keep: p.dsa.topk,
             eps: p.dsa.norm_eps,

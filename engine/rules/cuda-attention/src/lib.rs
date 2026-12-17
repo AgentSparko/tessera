@@ -823,7 +823,7 @@ fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
     Some(Load {
         threads: blocks_x * blocks_y * group,
         group,
-        trips: tk.div_ceil(if k.qt { 32 } else { 64 }) as f64 * (k.heads / 16) as f64,
+        trips: tk.div_ceil(if k.qt { 32 } else { 64 }) as f64 * k.heads.div_ceil(16) as f64,
         reads: vec![k_bytes, q_bytes],
         written: out_bytes,
         flight: 1024.0,
@@ -891,8 +891,12 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let y_bf16 = tree.node(at).form.name() == "bf16";
     let o_bf16 = tree.node(by_head).form.name() == "bf16";
     require!(!q_node.extents[0].runtime(), "query rows are runtime-sized");
-    let fits = (16..=IDX_MAX_HEADS).contains(&heads) && heads.is_multiple_of(16);
-    require!(fits, "heads={heads} (requires n*16, max {IDX_MAX_HEADS})");
+    let fits = matches!(heads, 4 | 8)
+        || ((16..=IDX_MAX_HEADS).contains(&heads) && heads.is_multiple_of(16));
+    require!(
+        fits,
+        "heads={heads} (requires 4, 8, or n*16, max {IDX_MAX_HEADS})"
+    );
     let fits = dim >= 16 && dim.is_multiple_of(16);
     require!(fits, "dim={dim} (requires a multiple of 16)");
     let fits = heads.max(64) * (dim / 2 + 2) <= IDX_SM_WORDS;

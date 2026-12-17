@@ -66,6 +66,9 @@ static __device__ __forceinline__ void r2_store4(void* p, u64 off, bool bf16, fl
 
 static __device__ __forceinline__ float r2_act(float v, u32 flags) {
     if ((flags & R2_UP_Y_BF16) != 0u) v = prim::round_bf16(v);
+#if defined(R2_CLAMP_BITS)
+    v = prim::softcap_bits(v, u32(R2_CLAMP_BITS));
+#endif
     float r = (v > 0.0f) ? v : 0.0f;
     if ((flags & R2_RELU_BF16) != 0u) r = prim::round_bf16(r);
     float sq = r * r;
