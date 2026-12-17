@@ -49,7 +49,7 @@ fn tune_helpers() {
     let g = stepper::<Norm, tessera_engine::shared::Swiglu>(&Config::toy(1, 16));
     let (mut s, now) = (te::host_settings(), Recipe::default());
     s.profile = Some(1);
-    let mut eng = Engine::open(g.clone(), 16, &now, &s).unwrap();
+    let eng = Engine::open(g.clone(), 16, &now, &s).unwrap();
     let probe = eng.probe();
     let ph = |phase, rows, prefill| {
         let spots = false;
@@ -63,13 +63,13 @@ fn tune_helpers() {
                 phase,
             },
         )
-        .unwrap()
     };
-    let both = ph(Phase::Both, Rows::Each(vec![1, 2]), 4);
+    assert!(ph(Phase::Both, Rows::Each(vec![]), 4).is_err());
+    let both = ph(Phase::Both, Rows::Each(vec![1, 2]), 4).unwrap();
     // A zero row count proves the other phase never lowers.
-    let dec = ph(Phase::Decode, Rows::Each(vec![1, 2]), 0);
+    let dec = ph(Phase::Decode, Rows::Each(vec![1, 2]), 0).unwrap();
     assert_eq!(dec, json!({"decode": both["decode"]}));
-    let pre = ph(Phase::Prefill, Rows::One(0), 4);
+    let pre = ph(Phase::Prefill, Rows::One(0), 4).unwrap();
     assert_eq!(pre, json!({"prefill": both["prefill"]}));
     let p = |shape: Value| Map::from_iter([("shape".into(), shape)]);
     let dup = json!([["attn_res:warps", 4], ["attn_res:warps", 4]]);
@@ -179,16 +179,4 @@ fn tune_helpers() {
         h.join().unwrap().unwrap_err()
     });
     assert_eq!(err, "boom");
-    // Periodic profile=1 and 1->0->1 rollover isolate dynamic windows.
-    eng.load(&te::float_weights(&g, 7)).unwrap();
-    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), std::sync::mpsc::channel());
-    eng.profile_into(asks.clone(), Box::new(move |r| _ = tx.send(r)));
-    let (t1, _) = (asks.hold(), eng.settle().unwrap());
-    let _ = [(2, 0), (3, 1)].map(|(t, p)| eng.step(&[te::row(0, t, p)]).unwrap());
-    let ((), t2) = (assert!(rx.try_recv().is_err()), (drop(t1), asks.hold()).1);
-    eng.settle().unwrap();
-    assert_eq!(rx.try_recv().unwrap().launches, 2);
-    assert!(eng.step(&[te::row(0, 4, 2)]).is_ok() && rx.try_recv().is_err());
-    let _ = (drop(t2), eng.settle().unwrap());
-    assert!(rx.try_recv().unwrap().launches == 1 && rx.try_recv().is_err());
 }

@@ -119,13 +119,15 @@ pub fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, S
         Rows::Each(each) => each.iter().map(|&r| decode(r)).collect(),
     };
     let prefill = || report(probe, recipe, Launch::Prefill(lowers.prefill), lowers.spots);
+    if lowers.phase != Phase::Prefill {
+        check_rows(&lowers.rows)?;
+    }
+    if lowers.phase != Phase::Decode && lowers.prefill == 0 {
+        return Err("`prefill_rows` must be at least 1".into());
+    }
     match lowers.phase {
         Phase::Both => Ok(json!({"decode": decode_all()?, "prefill": prefill()?})),
-        Phase::Decode => {
-            check_rows(&lowers.rows)?;
-            Ok(json!({"decode": decode_all()?}))
-        }
-        Phase::Prefill if lowers.prefill == 0 => Err("`prefill_rows` must be at least 1".into()),
+        Phase::Decode => Ok(json!({"decode": decode_all()?})),
         Phase::Prefill => Ok(json!({"prefill": prefill()?})),
     }
 }
