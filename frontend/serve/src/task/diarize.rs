@@ -1,6 +1,6 @@
 //! Standalone speaker diarization via `nvidia/Nemotron-3-Diarization`.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_engine::Settings;
@@ -17,16 +17,12 @@ const DETECT_FLAGS: &[Flag] = &[
     },
 ];
 
-super::entry!(Entry {
-    task: "diarize",
-    pick: Pick::Plain,
+super::serve_entry!("diarize" {
     flags: FLAGS,
     open,
 });
 
-super::entry!(Entry {
-    task: "detect",
-    pick: Pick::Plain,
+super::serve_entry!("detect" {
     flags: DETECT_FLAGS,
     open: open_detect,
 });

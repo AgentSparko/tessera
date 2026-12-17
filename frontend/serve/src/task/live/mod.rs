@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod live_test;
 
-use super::{Beside, Entry, Flag, Load, Pick, generate, transcribe};
+use super::{Beside, Flag, Load, generate, transcribe};
 use crate::start::Options;
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
@@ -49,9 +49,7 @@ const FLAGS: &[Flag] = &[
     Flag::count("--prefix-marks", "<MiB>"),
 ];
 
-super::entry!(Entry {
-    task: "live",
-    pick: Pick::Plain,
+super::serve_entry!("live" {
     flags: FLAGS,
     open,
 });

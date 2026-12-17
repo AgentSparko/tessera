@@ -1,6 +1,6 @@
 //! Streaming and offline automatic speech recognition.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use tessera_engine::Settings;
 
 /// Encoder frames the streaming ASR holds for an offline clip.
@@ -13,9 +13,7 @@ const FLAGS: &[Flag] = &[
     Flag::text("--diarizer-manifest", "<name>"),
 ];
 
-super::entry!(Entry {
-    task: "transcribe",
-    pick: Pick::Plain,
+super::serve_entry!("transcribe" {
     flags: FLAGS,
     open,
 });

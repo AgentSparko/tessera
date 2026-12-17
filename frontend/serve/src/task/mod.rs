@@ -35,23 +35,38 @@ mod intake_test;
 #[cfg(test)]
 mod priority_test;
 
-crate::adopt! {
-    /// Every task entry linked into this server.
-    pub static SERVE_ENTRIES: ByName<Entry>, key Entry::key;
+tessera_frontend_registry::registry! {
+    /// Every serve task entry, by task and pick.
+    pub static SERVE_ENTRIES: ByName<Entry>;
 }
 
-/// Registers a serve task entry.
-macro_rules! entry {
-    ($entry:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::task::SERVE_ENTRIES)]
-                static ENTRY: $crate::task::Entry = $entry;
+/// Registers a serve task entry by its task and pick.
+macro_rules! serve_entry {
+    ($task:literal { $($body:tt)* }) => {
+        $crate::task::serve_entry!(@entry $task, $task, Plain, $($body)*);
+    };
+    ($task:literal given [$($flag:literal),+] { $($body:tt)* }) => {
+        $crate::task::serve_entry!(
+            @entry concat!($task $(, " ", $flag)+), $task, Given(&[$($flag),+]), $($body)*
+        );
+    };
+    ($task:literal class $class:literal { $($body:tt)* }) => {
+        $crate::task::serve_entry!(
+            @entry concat!($task, " class ", $class), $task, Class($class), $($body)*
+        );
+    };
+    (@entry $key:expr, $task:literal, $pick:ident $(($($arg:tt)*))?, $($body:tt)*) => {
+        tessera_frontend_registry::register! {
+            [$crate::task::SERVE_ENTRIES]: ByName<$crate::task::Entry>,
+            $key => $crate::task::Entry {
+                task: $task,
+                pick: $crate::task::Pick::$pick $(($($arg)*))?,
+                $($body)*
             }
-        };
+        }
     };
 }
-pub(crate) use entry;
+pub(crate) use serve_entry;
 
 /// One flag an entry owns.
 pub struct Flag {
@@ -123,17 +138,6 @@ pub struct Entry {
     pub flags: &'static [Flag],
     /// Fills the slot, then serves until the process ends.
     pub open: fn(&Load, Settings) -> Result<(), String>,
-}
-
-impl Entry {
-    /// The task, then what picks this entry.
-    fn key(&self) -> String {
-        match self.pick {
-            Pick::Plain => self.task.to_string(),
-            Pick::Given(flags) => format!("{} {}", self.task, flags.join(" ")),
-            Pick::Class(class) => format!("{} class {class}", self.task),
-        }
-    }
 }
 
 /// The options, model name and slot an entry loads into.
@@ -296,7 +300,7 @@ impl<'a> Load<'a> {
 
 /// Registered entries in deterministic usage order.
 pub fn sorted() -> Vec<&'static Entry> {
-    let mut out: Vec<&'static Entry> = SERVE_ENTRIES.iter().collect();
+    let mut out: Vec<&'static Entry> = SERVE_ENTRIES.iter().map(|e| &e.value).collect();
     out.sort_by_key(|e| {
         let pick = match e.pick {
             Pick::Plain => (0, ""),

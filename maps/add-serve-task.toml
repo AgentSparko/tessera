@@ -1,8 +1,7 @@
 # Add a task that serve can run, such as embed.
 [task.add-serve-task]
 steps = [
-  { do = "define", with = "tessera_serve::task::Entry", like = "frontend/serve/src/task/embed.rs" },
-  { do = "register", with = "tessera_serve::task::entry!", like = "frontend/serve/src/task/embed.rs" },
+  { do = "register", with = "tessera_serve::task::serve_entry!", like = "frontend/serve/src/task/embed.rs" },
   { do = "list", at = "frontend/serve/src/task/mod.rs", like = "frontend/serve/src/task/embed.rs" },
   { do = "run", pkg = "tessera-serve", mode = "test" },
   { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "serve", "--task", "<task>"] },

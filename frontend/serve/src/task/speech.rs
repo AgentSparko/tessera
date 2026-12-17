@@ -1,6 +1,6 @@
 //! Text-to-speech synthesis from a Drama-3 speech model.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use std::path::PathBuf;
 use tessera_engine::Settings;
 
@@ -10,9 +10,7 @@ const FLAGS: &[Flag] = &[
     Flag::text("--codec-path", "<path>"),
 ];
 
-super::entry!(Entry {
-    task: "speech",
-    pick: Pick::Plain,
+super::serve_entry!("speech" {
     flags: FLAGS,
     open,
 });

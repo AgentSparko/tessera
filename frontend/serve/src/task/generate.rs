@@ -4,7 +4,7 @@ use super::intake::{Arrival, Feed, Wake, Waker};
 use super::priority::Gates;
 pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
-use super::{Entry, Flag, Load, Pick, phase};
+use super::{Flag, Load, phase};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
@@ -34,9 +34,7 @@ const fn recall_limit(name: &'static str, value: &'static str) -> Flag {
     }
 }
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Plain,
+super::serve_entry!("generate" {
     flags: &[
         Flag::switch("--guided"),
         super::bounded::MODE,

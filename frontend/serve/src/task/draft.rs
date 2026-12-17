@@ -6,7 +6,7 @@ use super::generate::{
 };
 use super::intake::Feed;
 use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner, reopen};
-use super::{Entry, Flag, Load, Pick, phase};
+use super::{Flag, Load, phase};
 use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -23,9 +23,7 @@ use tessera_engine::{
 };
 use tessera_tasks::{Generate, Job, Steer};
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Given(&["--draft"]),
+super::serve_entry!("generate" given ["--draft"] {
     flags: &[
         Flag::text("--draft", "<path>"),
         ADAPTIVE,

@@ -1,6 +1,6 @@
 //! FLUX klein pictures from a diffusers repository.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use std::path::PathBuf;
 use tessera_engine::Settings;
 use tessera_tasks::Worker;
@@ -13,16 +13,12 @@ const FLAGS: &[Flag] = &[
     Flag::text("--script", "<file.js>"),
 ];
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("Flux2KleinPipeline"),
+super::serve_entry!("image" class "Flux2KleinPipeline" {
     flags: FLAGS,
     open,
 });
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("Flux3DistilledModularPipeline"),
+super::serve_entry!("image" class "Flux3DistilledModularPipeline" {
     flags: FLAGS,
     open,
 });
@@ -47,9 +43,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     Ok(())
 }
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("QwenImage21Pipeline"),
+super::serve_entry!("image" class "QwenImage21Pipeline" {
     flags: &[
         Flag::count("--image-size", "<px>"),
         Flag::text("--manifest", "<name>"),

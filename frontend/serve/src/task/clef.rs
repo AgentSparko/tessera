@@ -1,14 +1,12 @@
 //! Clef-2, which decides every question of a request together.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use std::sync::Arc;
 use tessera_engine::{Compute, Recipe, Settings, lower_recipe};
 use tessera_tasks::api::Decide;
 use tessera_tasks::{ClefLoad, ClefWorker};
 
-super::entry!(Entry {
-    task: "decide",
-    pick: Pick::Plain,
+super::serve_entry!("decide" {
     flags: &[
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),

@@ -1,13 +1,11 @@
 //! 16x16 sprites by masked diffusion, with a CLIP text tower.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use tessera_engine::Settings;
 use tessera_tasks::Worker;
 use tessera_tasks::paint::Painter;
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("TesseraSmallPipeline"),
+super::serve_entry!("image" class "TesseraSmallPipeline" {
     flags: &[Flag::text("--clip", "<dir>")],
     open,
 });

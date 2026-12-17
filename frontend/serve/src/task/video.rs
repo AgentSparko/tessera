@@ -1,12 +1,10 @@
 //! MiniMax-H3 clips from a diffusers repository.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use std::sync::Arc;
 use tessera_engine::Settings;
 
-super::entry!(Entry {
-    task: "video",
-    pick: Pick::Class("MiniMaxH3ModularPipeline"),
+super::serve_entry!("video" class "MiniMaxH3ModularPipeline" {
     flags: &[Flag::text("--manifest", "<name>")],
     open,
 });
