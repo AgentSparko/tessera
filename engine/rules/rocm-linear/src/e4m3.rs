@@ -314,6 +314,9 @@ impl Interposer for E4m3Cache {
         let Some((slot, book)) = pf_slot(name) else {
             return Ok(false);
         };
+        if args.u32_at(16).is_some_and(|m| (m & 0x8000_0000) != 0) {
+            return Ok(false);
+        }
         let (Some(w_ptr), Some(n), Some(k), Some(count), Some(bits)) = (
             args.ptr_at(1),
             args.u32_at(7),

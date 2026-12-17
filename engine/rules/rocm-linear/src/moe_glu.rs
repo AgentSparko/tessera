@@ -387,6 +387,7 @@ pub(crate) fn propose_glu(
                 bm,
                 min_blocks: moe_blk,
                 pre_off: pre_len,
+                mix_k: 0,
             };
             let gate_pf = RocmPickedPrefill {
                 site: *gate,
@@ -395,6 +396,7 @@ pub(crate) fn propose_glu(
                 bm,
                 min_blocks: moe_blk,
                 pre_off: 0,
+                mix_k: 0,
             };
             let up_reads = [
                 Read::Draft(1),

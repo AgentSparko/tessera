@@ -395,7 +395,9 @@ fn rocm_e4m3_pf_parity() {
                     .u32(book)
                     .u32(1)
                     .u32(0)
-                    .f32(0.0);
+                    .f32(0.0)
+                    .device_ptr(dsv)
+                    .u32(0);
                 launch_grid(ctx, kern, n / 128, mt, 256, 0, &mut a).unwrap();
             };
             run_pf(&k_pm, do_cache);

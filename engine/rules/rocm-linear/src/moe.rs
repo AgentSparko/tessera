@@ -40,6 +40,7 @@ tessera_kernel_registry::knob_table! {
     split_max_groups = 256, knob 1..=4096;
     group_min_rows = 16, knob 1..=256;
     shared_splits = 8, knob 1..=16;
+    pf_atomic_mix = 1, knob 0..=1;
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
@@ -393,8 +394,14 @@ const PREP_SMEM: usize = 4 * 1024;
 /// Grouped-expert WMMA picked trellis matmul for prefill.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed(if self.site.turned { "rocm_picked_pf_t" } else { "rocm_picked_pf" }),
-    sizes = [self.site.rows, self.site.n, self.site.k],
+    name = self.site.form.suffixed(if self.mix_k > 0 {
+        "rocm_picked_pf_mix_t"
+    } else if self.site.turned {
+        "rocm_picked_pf_t"
+    } else {
+        "rocm_picked_pf"
+    }),
+    sizes = [self.site.rows, self.site.n, self.site.k, self.mix_k],
     work = self.site.rows * self.site.n * self.site.k,
     accepts = prefill_accepts,
     emits = self.site.emits(form),
@@ -408,7 +415,7 @@ const PREP_SMEM: usize = 4 * 1024;
     ),
     launches = prefill_launches,
     load = prefill_load,
-    load_key = tessera_lower::load_key((tile_key(&self.site, self.bm, 1), self.pre_off)),
+    load_key = tessera_lower::load_key((tile_key(&self.site, self.bm, 1), self.pre_off, self.mix_k)),
     unproven,
 )]
 pub(crate) struct RocmPickedPrefill {
@@ -418,6 +425,7 @@ pub(crate) struct RocmPickedPrefill {
     pub(crate) bm: usize,
     pub(crate) min_blocks: Option<usize>,
     pub(crate) pre_off: usize,
+    pub(crate) mix_k: usize,
 }
 
 fn prefill_accepts(k: &RocmPickedPrefill, input: usize, form: &dyn Stored) -> bool {
@@ -438,13 +446,19 @@ fn prefill_load(k: &RocmPickedPrefill, _: usize) -> Option<Load> {
     if s.turned {
         reads.push((4 * s.count * s.n) as f64);
     }
+    if let Some(toks) = s.rows.checked_div(k.mix_k) {
+        reads.push((4 * s.rows) as f64);
+        let mut load = tile_load(&s, k.bm, k.bits, 1, reads);
+        load.written = (4 * toks * s.n) as f64;
+        return Some(load);
+    }
     Some(tile_load(&s, k.bm, k.bits, 1, reads))
 }
 
 fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
     let s = k.site;
     let read = |on: bool, i: usize| step.read(if on { i } else { 0 });
-    let args = vec![
+    let mut args = vec![
         Arg::at(step.reads[0], k.pre_off),
         step.read(1),
         step.read(2),
@@ -460,11 +474,27 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(s.turned)),
         Arg::value(&s.post),
         Arg::value(&s.cap),
+        read(k.mix_k > 0, 4 + usize::from(s.has_extra())),
+        Arg::count(k.mix_k),
     ];
-    vec![Launch {
-        args,
+    let main = Launch {
+        args: args.clone(),
         shape: tile_shape(&s, max_pick_tiles(s.rows, s.count, k.bm), 1),
-    }]
+    };
+    if k.mix_k == 0 {
+        return vec![main];
+    }
+    let zero_flag = (k.mix_k as u32) | 0x8000_0000;
+    args[16] = Arg::value(&zero_flag);
+    let zero = Launch {
+        args,
+        shape: Shape::Grid {
+            across: ((s.rows / k.mix_k) * s.n).div_ceil(1024),
+            down: 1,
+            threads: THREADS,
+        },
+    };
+    vec![zero, main]
 }
 
 /// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
@@ -753,7 +783,7 @@ pub(crate) struct MixMatch {
     pub(crate) toks: usize,
 }
 
-pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
+fn match_mix_raw(tree: &Tree, at: T) -> Option<MixMatch> {
     let MixSite {
         down_at,
         w_t,
@@ -776,12 +806,7 @@ pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
         return None;
     }
     let (bits, book) = parse_rocm_moe(site.form.name())?;
-    if !matches!(book, 1..=3) || bits == 9 {
-        return None;
-    }
-    let target = plan_target(tree, site.rows);
-    let tune = Tune::at(&tree.knobs, target);
-    if site.rows >= tune.group_min_rows() || pick_ks(&tree.knobs, target, &site) != 1 {
+    if !matches!(book, 1..=3) {
         return None;
     }
     Some(MixMatch {
@@ -795,7 +820,67 @@ pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
     })
 }
 
-/// Matches rotated ungrouped picked trellis decode feeding an expert Mix.
+pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
+    let m = match_mix_raw(tree, at)?;
+    let target = plan_target(tree, m.site.rows);
+    let tune = Tune::at(&tree.knobs, target);
+    if m.bits == 9
+        || m.site.rows >= tune.group_min_rows()
+        || pick_ks(&tree.knobs, target, &m.site) != 1
+    {
+        return None;
+    }
+    Some(m)
+}
+
+/// Emits group, prep, and prefill matmul steps.
+fn prefill_drafts(
+    site: Coded,
+    reads: &[T],
+    bits: u32,
+    book: u32,
+    bm: usize,
+    tune: &Tune,
+    mix: Option<(T, usize)>,
+) -> Vec<Draft> {
+    let (w_t, mix_k) = mix.map_or((None, 0), |(w, k)| (Some(w), k));
+    let kernel = RocmPickedPrefill {
+        site,
+        bits,
+        book,
+        bm,
+        min_blocks: tune.waves_per_eu(),
+        pre_off: 0,
+        mix_k,
+    };
+    let prep = RocmPickPrep {
+        rows: site.rows,
+        k: site.k,
+        count: site.count,
+        repeat: site.repeat,
+        su_first: site.su_first,
+        su2_first: None,
+        bm,
+        turned: site.turned,
+        min_blocks: tune.prep_waves_per_eu(),
+    };
+    let [prep_reads, mut pf_reads] = site.prep_pf_reads(reads);
+    if let Some(w) = w_t {
+        pf_reads.push(Read::Node(w));
+    }
+    let out_len = site.rows.checked_div(mix_k).unwrap_or(site.rows) * site.n;
+    vec![
+        group_draft(&site, reads[2], bm),
+        Draft::new(
+            prep,
+            prep_reads,
+            max_pick_subtiles(site.rows, site.count) * 8 * site.k,
+        ),
+        Draft::new(kernel, pf_reads, out_len),
+    ]
+}
+
+/// Matches picked trellis decode or prefill feeding Mix.
 fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let MixMatch {
         site,
@@ -805,9 +890,25 @@ fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         book,
         k_top,
         toks,
-    } = match_mix_site(tree, at)?;
+    } = match_mix_raw(tree, at)?;
     let target = plan_target(tree, site.rows);
     let tune = Tune::at(&tree.knobs, target);
+    if tune.pf_atomic_mix() != 0
+        && let Some(bm) = prefill_bm(&site)
+    {
+        return Some(prefill_drafts(
+            site,
+            &reads,
+            bits,
+            book,
+            bm,
+            &tune,
+            Some((w_t, k_top)),
+        ));
+    }
+    if bits == 9 || site.rows >= tune.group_min_rows() || pick_ks(&tree.knobs, target, &site) != 1 {
+        return None;
+    }
     let kernel = RocmPickedMix {
         site,
         bits,
@@ -847,38 +948,9 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let target = plan_target(tree, site.rows);
     let tune = Tune::at(&tree.knobs, target);
     let min_blocks = tune.waves_per_eu();
-    let prep_blk = tune.prep_waves_per_eu();
     let red_blk = tune.reduce_waves_per_eu();
     if let Some(bm) = prefill_bm(&site) {
-        let kernel = RocmPickedPrefill {
-            site,
-            bits,
-            book,
-            bm,
-            min_blocks,
-            pre_off: 0,
-        };
-        let prep = RocmPickPrep {
-            rows: site.rows,
-            k: site.k,
-            count: site.count,
-            repeat: site.repeat,
-            su_first: site.su_first,
-            su2_first: None,
-            bm,
-            turned: site.turned,
-            min_blocks: prep_blk,
-        };
-        let [prep_reads, pf_reads] = site.prep_pf_reads(&reads);
-        return Some(vec![
-            group_draft(&site, reads[2], bm),
-            Draft::new(
-                prep,
-                prep_reads,
-                max_pick_subtiles(site.rows, site.count) * 8 * site.k,
-            ),
-            Draft::new(kernel, pf_reads, site.rows * site.n),
-        ]);
+        return Some(prefill_drafts(site, &reads, bits, book, bm, &tune, None));
     }
     let ks = pick_ks(&tree.knobs, target, &site);
     let len = ks * site.rows * site.n;
