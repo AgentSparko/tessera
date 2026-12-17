@@ -610,7 +610,7 @@ impl PleInner {
                 if s.scale_bytes > 0 {
                     self.multi.push(MultiSpan {
                         file: &*table.files[s.file_idx],
-                        direct: None,
+                        direct,
                         at: s.scale_at,
                         bytes: s.scale_bytes,
                         // SAFETY: Disjoint slice of `table.scale_buf`.

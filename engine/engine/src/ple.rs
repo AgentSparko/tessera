@@ -96,8 +96,15 @@ impl crate::Engine {
     /// Attaches a host PLE store for `Role::Ple` graphs.
     pub fn set_ple(&mut self, mut store: PleStore) {
         self.stateful |= store.is_stateful();
-        if self.device.ranks() > 1 {
-            store.set_rank_shard(self.device.rank as usize, self.device.ranks());
+        let rank = self.device.rank as usize;
+        let world = self.device.ranks();
+        let sizing = self.runner.device().contains("sizing");
+        if world > 1 && !sizing {
+            store.set_rank_shard(rank, world);
+        }
+        self.ple_guard = None;
+        if tessera_run::sizer::counting() {
+            self.ple_guard = tessera_run::sizer::track_ple(store.host_bytes());
         }
         self.ple = Some(store);
     }

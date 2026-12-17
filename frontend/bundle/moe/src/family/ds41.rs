@@ -28,8 +28,8 @@ const YARN_COS: &str = "__ds41.yarn_cos";
 const YARN_SIN: &str = "__ds41.yarn_sin";
 const YARN_COS_R2: &str = "__ds41.yarn_cos_r2";
 const YARN_SIN_R2: &str = "__ds41.yarn_sin_r2";
-/// Per-table Engram host cache rows (~2.2 GiB across two layers).
-const ENGRAM_CACHE: usize = 1 << 22;
+/// Per-table Engram host cache rows.
+const ENGRAM_CACHE: usize = 1 << 20;
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()

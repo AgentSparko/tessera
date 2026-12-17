@@ -212,6 +212,7 @@ pub struct Engine {
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
     ple: Option<PleStore>,
+    ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
     disk: Option<tessera_kv::DiskKv>,
@@ -493,6 +494,7 @@ impl Engine {
             carry: ranks::ProfileCarry::default(),
             ranks: None,
             ple: None,
+            ple_guard: None,
             slot_visual: vec![None; slots],
             disk: None,
             pending_copies: Vec::new(),

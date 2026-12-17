@@ -10,8 +10,12 @@ use tessera_mem::ple::{PleRowFormat, decode_fp8_e8m0};
 /// Maximum launch rows eligible for decode head-sharding.
 pub const HEAD_SHARD_MAX_ROWS: usize = 256;
 pub(super) const DIRECT_MIN_BYTES: u64 = 1 << 30;
-const SCALE_RAM_CAP: u64 = 2_684_354_560;
-const FULL_SCALE_CAP: u64 = 8_589_934_592;
+/// Cap on per-rank resident sharded scale tables (4 GiB).
+const SCALE_RAM_CAP: u64 = 4 << 30;
+/// Host RAM reserve kept above resident scales and cache.
+const SCALE_RESERVE: u64 = 6 << 30;
+/// Small scale tables load regardless of host reserve.
+const SCALE_TINY_BYTES: u64 = 64 << 20;
 
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
@@ -257,6 +261,9 @@ impl super::PleStore {
             .map(|t| (t.cfg.heads(), t.row_dim))
             .collect();
         self.can_shard = ok;
+        if !ok {
+            return;
+        }
         let sum = |r, w| {
             inner.tables.iter().try_fold(0u64, |a, t| {
                 a.checked_add(RangeCache::strided_bytes(
@@ -267,14 +274,26 @@ impl super::PleStore {
                 )?)
             })
         };
-        let full = ok
-            && sum(0, 1).is_some_and(|n| {
-                n > 0
-                    && n <= FULL_SCALE_CAP
-                    && tessera_kv::mem_available().is_some_and(|m| m / 12 >= n)
+        let Some(sharded_bytes) = sum(rank, world).filter(|&n| n > 0 && n <= SCALE_RAM_CAP) else {
+            return;
+        };
+        let cache_bytes: u64 = inner
+            .tables
+            .iter()
+            .map(|t| {
+                (t.tags.len() as u64)
+                    .saturating_mul(8)
+                    .saturating_add(t.data.len() as u64)
+                    .saturating_add((t.clock.len() as u64).saturating_mul(2))
+            })
+            .sum();
+        let has_room = sharded_bytes <= SCALE_TINY_BYTES
+            || tessera_kv::mem_available().is_some_and(|m| {
+                m >= sharded_bytes
+                    .saturating_add(cache_bytes)
+                    .saturating_add(SCALE_RESERVE)
             });
-        let span = if full { (0, 1) } else { (rank, world) };
-        if !ok || (!full && !sum(rank, world).is_some_and(|n| n > 0 && n <= SCALE_RAM_CAP)) {
+        if !has_room {
             return;
         }
         for t in &mut inner.tables {
@@ -288,8 +307,25 @@ impl super::PleStore {
                 .collect();
             let heads = (t.cfg.offsets.as_slice(), t.cfg.vocab_sizes.as_slice());
             t.scale_cache =
-                RangeCache::load_strided(&t.files, &sh, heads, t.scale_bytes, span).ok();
+                RangeCache::load_strided(&t.files, &sh, heads, t.scale_bytes, (rank, world)).ok();
         }
+    }
+
+    /// Resident host RAM footprint for cache and loaded scales.
+    pub fn host_bytes(&mut self) -> u64 {
+        let inner = self.state.reclaim(self.bg.as_ref());
+        inner
+            .tables
+            .iter()
+            .map(|t| {
+                let cache = (t.tags.len() as u64)
+                    .saturating_mul(8)
+                    .saturating_add(t.data.len() as u64)
+                    .saturating_add((t.clock.len() as u64).saturating_mul(2));
+                let scales = t.scale_cache.as_ref().map_or(0, RangeCache::bytes);
+                cache.saturating_add(scales)
+            })
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Whether decode head-sharding is enabled across `world` ranks.

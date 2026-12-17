@@ -230,6 +230,7 @@ pub struct PleState {
     shape: Option<(usize, usize)>,
     round: PleRound,
     store: Option<PleStore>,
+    guard: Option<tessera_run::sizer::PleGuard>,
     tags: Vec<u64>,
     seen: Vec<u32>,
     epoch: u32,
@@ -241,6 +242,7 @@ impl PleState {
             shape: ple_shape(graph)?,
             round: ple_round(device),
             store: None,
+            guard: None,
             tags: Vec::new(),
             seen: Vec::new(),
             epoch: 0,
@@ -253,6 +255,10 @@ impl PleState {
 
     pub fn attach(&mut self, mut store: PleStore, ranked: bool) -> Result<(), Error> {
         validate_ple(self.shape, ranked && self.store.is_some(), &mut store)?;
+        self.guard = None;
+        if tessera_run::sizer::counting() {
+            self.guard = tessera_run::sizer::track_ple(store.host_bytes());
+        }
         self.tags.clear();
         self.seen.clear();
         self.epoch = 0;

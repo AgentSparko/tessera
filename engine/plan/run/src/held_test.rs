@@ -311,3 +311,21 @@ fn plan_parts_splits_aux() {
     assert_eq!((p[0], p[1], p[2], p[3]), (0, 1 << 20, 4096, 16));
     assert!(p[4] >= 64 && p[5] >= 128);
 }
+
+#[test]
+fn sizer_tracks_ple() {
+    let (plan, cfg) = (
+        Plan {
+            buffers: vec![128],
+            ..Plan::default()
+        },
+        Default::default(),
+    );
+    let guard = crate::sizer::sizing();
+    let _r = crate::sizer::Sizer::open(&plan, &cfg).expect("sizing runner");
+    let (g0, g1) = (crate::sizer::track_ple(1024), crate::sizer::track_ple(2048));
+    assert_eq!(guard.sized().ple, 3072);
+    drop((g0, g1));
+    let _g2 = crate::sizer::track_ple(1536);
+    assert_eq!(guard.sized().ple, 3072);
+}

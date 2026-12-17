@@ -381,6 +381,11 @@ impl RangeCache {
             .is_some_and(|&(start, end, _)| lo >= start && hi < end)
     }
 
+    /// Resident byte count across all cached ranges.
+    pub fn bytes(&self) -> u64 {
+        self.ranges.iter().map(|r| r.2.len() as u64).sum()
+    }
+
     /// Returns cached bytes for `row_id`, if resident.
     pub fn get(&self, row_id: u64, sb: usize) -> Option<&[u8]> {
         let idx = self.ranges.partition_point(|r| r.1 <= row_id);

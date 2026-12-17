@@ -118,4 +118,7 @@ fn fp8_e8m0_par_parity() {
         );
         assert_eq!(&cf[idx * dim..(idx + 1) * dim], &want[..]);
     }
+    assert!(st.host_bytes() > 0);
+    st.set_rank_shard(0, 0);
+    assert!(!st.can_head_shard(2));
 }

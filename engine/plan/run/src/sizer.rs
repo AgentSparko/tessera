@@ -23,6 +23,8 @@ pub struct Sizes {
     pub scratch: u64,
     /// The largest weight, which a load may copy.
     pub largest: u64,
+    /// Host PLE cache and resident scale tables.
+    pub ple: u64,
 }
 
 impl Add for Sizes {
@@ -34,13 +36,14 @@ impl Add for Sizes {
             kept: self.kept + o.kept,
             scratch: self.scratch + o.scratch,
             largest: self.largest.max(o.largest),
+            ple: self.ple + o.ple,
         }
     }
 }
 
 impl Sizes {
     fn total(self) -> u64 {
-        self.weights + self.kept + self.scratch + self.largest
+        self.weights + self.kept + self.scratch + self.largest + self.ple
     }
 }
 
@@ -52,6 +55,12 @@ struct Tracked {
 }
 
 impl Tracked {
+    fn clear(&mut self, at: usize) {
+        if let Some(entry) = self.live.get_mut(at) {
+            *entry = None;
+        }
+    }
+
     fn record(&mut self, at: usize, sizes: Sizes) {
         if let Some(entry) = self.live.get_mut(at) {
             let merged = match *entry {
@@ -60,6 +69,7 @@ impl Tracked {
                     kept: sizes.kept.max(prev.kept),
                     scratch: sizes.scratch,
                     largest: sizes.largest.max(prev.largest),
+                    ple: prev.ple.max(sizes.ple),
                 },
                 None => sizes,
             };
@@ -193,6 +203,29 @@ pub fn sizing() -> SizerGuard {
 /// Whether `open` gives runners that only count bytes.
 pub fn counting() -> bool {
     top_active().is_some() || crate::check::active()
+}
+
+/// Live host PLE allocation tracked until dropped.
+pub struct PleGuard(Arc<Mutex<Tracked>>, usize);
+
+impl Drop for PleGuard {
+    fn drop(&mut self) {
+        if let Ok(mut t) = self.0.lock() {
+            t.clear(self.1);
+        }
+    }
+}
+
+/// Tracks host PLE bytes until the guard drops.
+pub fn track_ple(bytes: u64) -> Option<PleGuard> {
+    let tracked = (bytes > 0).then(top_active).flatten()?;
+    let (mut t, mut s) = (tracked.lock().expect("sizes"), Sizes::default());
+    let at = t.live.len();
+    t.live.push(None);
+    s.ple = bytes;
+    t.record(at, s);
+    drop(t);
+    Some(PleGuard(tracked, at))
 }
 
 /// Post-reuse buffer sum of `base` after staging `plan`.
@@ -680,10 +713,8 @@ impl Counter {
 
 impl Drop for Counter {
     fn drop(&mut self) {
-        if let Ok(mut tracked) = self.tracked.lock()
-            && let Some(entry) = tracked.live.get_mut(self.at)
-        {
-            *entry = None;
+        if let Ok(mut tracked) = self.tracked.lock() {
+            tracked.clear(self.at);
         }
     }
 }

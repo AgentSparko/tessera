@@ -67,6 +67,9 @@ impl Run<Option<Origin>> for Size {
             out["kv"] = sizes.kept.into();
             out["scratch"] = sizes.scratch.into();
             out["load_copy"] = copy.into();
+            if sizes.ple > 0 {
+                out["ple"] = sizes.ple.into();
+            }
             out["need"] = need.into();
             if attic > 0 {
                 out["attic"] = attic.into();
@@ -176,8 +179,9 @@ fn plan(
     crate::task::load(options)?;
     let sizes = guard.sized();
     let copy = if specs.integrated { sizes.largest } else { 0 };
+    let ple = if specs.integrated { sizes.ple } else { 0 };
     let avail = room(specs).saturating_add(sizes.kept.min(attic));
-    let need = sizes.weights + sizes.kept + sizes.scratch + copy;
+    let need = sizes.weights + sizes.kept + sizes.scratch + copy + ple;
     Ok((sizes, copy, need, avail))
 }
 

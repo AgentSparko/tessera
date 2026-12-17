@@ -173,13 +173,13 @@ pub(super) fn open_engine(
             o.ranks
                 .open_bounded(links, graph.clone(), max, (recipe, settings), bounded)
         })?;
-        if let Some(store) = open_ple(ple, &e.device())? {
-            e.set_ple(store);
-        }
         if !o.ranks.alone() && !e.device().contains("sizing") {
             e.ready().map_err(|err| err.to_string())?;
         }
         load_weights!(e, weights, progress, n, "target weights")?;
+        if let Some(store) = open_ple(ple, &e.device())? {
+            e.set_ple(store);
+        }
         Ok(e)
     })?;
     ready_ranks(o, &mut engine, &o.progress)?;
@@ -434,11 +434,11 @@ fn open_drafter_at(
         if let Some(d2t) = &pair.d2t {
             drafter.set_d2t(d2t.clone()).map_err(|e| e.to_string())?;
         }
+        let n = drafter.weight_count();
+        load_weights!(drafter, pair.weights, progress, n, "DFlash drafter weights")?;
         if let Some(store) = open_ple(pair.ple.as_ref(), &drafter.device())? {
             drafter.set_ple(store).map_err(|e| e.to_string())?;
         }
-        let n = drafter.weight_count();
-        load_weights!(drafter, pair.weights, progress, n, "DFlash drafter weights")?;
         Ok(drafter)
     })
 }
