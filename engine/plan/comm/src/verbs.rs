@@ -647,10 +647,11 @@ impl Engine {
         let start = Instant::now();
         let mut spins = 0u32;
         loop {
-            self.relay(seq)?;
             if self.complete(seq) {
+                self.relay(seq)?;
                 return self.poll();
             }
+            self.relay(seq)?;
             spins = spins.wrapping_add(1);
             if spins.is_multiple_of(1024) {
                 self.poll()?;
@@ -665,7 +666,7 @@ impl Engine {
     }
 
     fn late(&self, seq: u64) -> Error {
-        let late = (0..self.ranks).find(|r| !self.arrived(*r, seq));
+        let late = (0..self.ranks).find(|r| *r != self.rank && !self.arrived(*r, seq));
         Error::Link(format!(
             "rank {} never reached round {seq}",
             late.unwrap_or(0)
