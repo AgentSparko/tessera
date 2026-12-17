@@ -81,17 +81,11 @@ extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_f
         if (s > 0u) prim::block_sync();
         float v[4];
         af_rot(v, xn, suhs[s], col, valid);
-        float sc = a8::store_row(tile, j, lane, v, a8::row_max(v));
-        if (lane == 0u) sxs[j] = sc;
+        a8::quant_row(tile, sxs, j, lane, v);
         prim::block_sync();
         u32* dst_s = out + u64(s) * slot_words;
-        uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * nblk + c0) * 2048u + (sub << 8u));
-        if (tid < 64u) a8::store_v4(dst + tid, reinterpret_cast<const uint4*>(tile)[tid]);
         float* sx_s = reinterpret_cast<float*>(dst_s + data_words);
-        if (tid < 2u) {
-            reinterpret_cast<uint4*>(sx_s + u64(c0) * mpad + r0)[tid] =
-                reinterpret_cast<const uint4*>(sxs)[tid];
-        }
+        a8::flush_block<1u>(tile, sxs, dst_s, sx_s, u64(rt) * nblk + c0, c0, mpad, r0, sub, tid);
     }
 #else
     constexpr u32 NB = A8_FUSED_NBLK;
@@ -230,20 +224,10 @@ extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_f
                 float vn[4], v[4];
                 read_norm(c0, vn);
                 af_rot(v, vn, suhs[s], (c0 << 7u) + (lane << 2u), valid);
-                float sc = a8::store_row(tile[b], j, lane, v, a8::row_max(v));
-                if (lane == 0u) sxs[b][j] = sc;
+                a8::quant_row(tile[b], sxs[b], j, lane, v);
             }
             prim::block_sync();
-            u32 b = tid >> 6u, idx = tid & 63u;
-            if (b < G) {
-                uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
-                a8::store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
-            }
-            if (tid < 2u * G) {
-                u32 sb = tid >> 1u, half = tid & 1u;
-                reinterpret_cast<uint4*>(sx_s + u64(cb + sb) * mpad + r0)[half] =
-                    reinterpret_cast<const uint4*>(sxs[sb])[half];
-            }
+            a8::flush_block<G>(tile[0], sxs[0], dst_s, sx_s, u64(rt) * NB + cb, cb, mpad, r0, sub, tid);
             dirty = true;
         }
 #endif

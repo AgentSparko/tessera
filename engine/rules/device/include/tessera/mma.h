@@ -404,12 +404,16 @@ static __device__ __noinline__ float4 mma_m16n8k16_sm70(
 }
 #endif
 
+// One m16n8k16 MMA with f32 sums and `TY` inputs.
+#define TESSERA_MMA_16816(TY)                                                     \
+    asm("mma.sync.aligned.m16n8k16.row.col.f32." TY "." TY ".f32 "               \
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"                   \
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])                          \
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]))
+
 TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    TESSERA_MMA_16816("f16");
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -430,6 +434,10 @@ TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 // Clamped bf16x2 to f16x2 conversion for pre-Ampere MMA.
 TESSERA_FN u32 bf16x2_to_f16x2(u32 b2) {
     return prim::to_fp16x2(__uint_as_float(b2 << 16u), __uint_as_float(b2 & 0xFFFF0000u));
+}
+
+TESSERA_FN uint4 bf16x8_to_f16x8(uint4 v) {
+    return make_uint4(bf16x2_to_f16x2(v.x), bf16x2_to_f16x2(v.y), bf16x2_to_f16x2(v.z), bf16x2_to_f16x2(v.w));
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
@@ -461,9 +469,7 @@ TESSERA_FN void sm70_bf_tile(
 #if defined(W_F16)
             *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = wv[q];
 #else
-            *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = make_uint4(
-                bf16x2_to_f16x2(wv[q].x), bf16x2_to_f16x2(wv[q].y),
-                bf16x2_to_f16x2(wv[q].z), bf16x2_to_f16x2(wv[q].w));
+            *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = bf16x8_to_f16x8(wv[q]);
 #endif
         }
     };
@@ -489,12 +495,8 @@ TESSERA_FN void sm70_bf_tile(
     };
     auto st_x = [&](u32 st, const float4 xv[4], const uint4 xb[2]) {
         if constexpr (X_BF) {
-            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
-                bf16x2_to_f16x2(xb[0].x), bf16x2_to_f16x2(xb[0].y),
-                bf16x2_to_f16x2(xb[0].z), bf16x2_to_f16x2(xb[0].w));
-            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(
-                bf16x2_to_f16x2(xb[1].x), bf16x2_to_f16x2(xb[1].y),
-                bf16x2_to_f16x2(xb[1].z), bf16x2_to_f16x2(xb[1].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = bf16x8_to_f16x8(xb[0]);
+            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = bf16x8_to_f16x8(xb[1]);
         } else {
             *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
                 prim::to_fp16x2(xv[0].x, xv[0].y), prim::to_fp16x2(xv[0].z, xv[0].w),
@@ -528,12 +530,8 @@ TESSERA_FN void sm70_bf_tile(
 #endif
 
 TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    TESSERA_MMA_16816("bf16");
 #else
     u32 fa[4] = {bf16x2_to_f16x2(a[0]), bf16x2_to_f16x2(a[1]),
                  bf16x2_to_f16x2(a[2]), bf16x2_to_f16x2(a[3])};
@@ -545,14 +543,12 @@ TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 // Staged m16n8k16 MMA: BF16 on sm_80+, FP16 on sm_70/sm_75.
 TESSERA_FN void mma_staged_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    TESSERA_MMA_16816("bf16");
 #else
     mma_m16n8k16(d, a, b);
 #endif
 }
+#undef TESSERA_MMA_16816
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
 template <u32 N, bool TRANS>
@@ -609,7 +605,6 @@ TESSERA_FN void ldmatrix_x4(u32 d[4], const void* smem) { ldmatrix_n<4u, false>(
 TESSERA_FN void ldmatrix_x2_trans(u32 d[2], const void* smem) { ldmatrix_n<2u, true>(d, smem); }
 TESSERA_FN void ldmatrix_x4_trans(u32 d[4], const void* smem) { ldmatrix_n<4u, true>(d, smem); }
 
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TESSERA_FN u32 mx_scale(float amax, float& inv) {
     u32 u = __float_as_uint(__fmul_rn(amax, 0.002232142857f));
@@ -656,14 +651,18 @@ TESSERA_FN uint2 mx8_quant8(float4 a, float4 b, u32& e) {
     return make_uint2(e4m3x4(a, inv), e4m3x4(b, inv));
 }
 
-TESSERA_FN void mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb,
-                        u16 bid_a = 0u) {
-    const u16 z = 0u;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(bid_a), "h"(z), "r"(sb), "h"(z), "h"(z));
+// Block-scaled m16n8k32 MMA: E4M3 A, `BT` B, UE8M0 scales.
+#define TESSERA_MMA_MX(BT)                                                                          \
+    const u16 z = 0u;                                                                               \
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3." BT \
+        ".f32.ue8m0 "                                                                               \
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};" \
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])                                            \
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),                         \
+          "r"(sa), "h"(bid_a), "h"(z), "r"(sb), "h"(z), "h"(z))
+
+TESSERA_FN void mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid_a = 0u) {
+    TESSERA_MMA_MX("e4m3");
 }
 
 // Spreads four packed E2M1 nibbles into bits 5..2 per byte.
@@ -672,15 +671,10 @@ TESSERA_FN u32 e2m1x4_b8(u32 q) {
     return ((p << 2u) & 0x003C003Cu) | ((p << 6u) & 0x3C003C00u);
 }
 
-TESSERA_FN void mma_mx8_mx4(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb,
-                            u16 bid_a = 0u) {
-    const u16 z = 0u;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(bid_a), "h"(z), "r"(sb), "h"(z), "h"(z));
+TESSERA_FN void mma_mx8_mx4(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid_a = 0u) {
+    TESSERA_MMA_MX("e2m1");
 }
+#undef TESSERA_MMA_MX
 #endif
 
 #elif defined(TESSERA_HIP)

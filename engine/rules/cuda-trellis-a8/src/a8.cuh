@@ -173,6 +173,34 @@ static __device__ __forceinline__ void store_v4(uint4* dst, uint4 val) {
 #endif
 }
 
+// Quantizes one row with its own block scale.
+static __device__ __forceinline__ void quant_row(u32* tile, float* sxs, u32 j, u32 lane, const float v[4]) {
+    float s = store_row(tile, j, lane, v, row_max(v));
+    if (lane == 0u) sxs[j] = s;
+}
+
+// Writes G shared tiles, 64 threads each.
+template <u32 G>
+static __device__ __forceinline__ void store_tiles(const u32* tile, u32* dst_s, u64 blk, u32 sub, u32 tid) {
+    u32 b = tid >> 6u, idx = tid & 63u;
+    if (b < G) {
+        uint4* dst = reinterpret_cast<uint4*>(dst_s + (blk + b) * 2048u + (sub << 8u));
+        store_v4(dst + idx, reinterpret_cast<const uint4*>(tile + b * TILE)[idx]);
+    }
+}
+
+// Writes G block-scaled tiles and their scales.
+template <u32 G>
+static __device__ __forceinline__ void flush_block(const u32* tile, const float* sxs, u32* dst_s, float* sx_s,
+                                                   u64 blk, u32 c0, u32 mpad, u32 r0, u32 sub, u32 tid) {
+    store_tiles<G>(tile, dst_s, blk, sub, tid);
+    if (tid < 2u * G) {
+        u32 sb = tid >> 1u, half = tid & 1u;
+        reinterpret_cast<uint4*>(sx_s + u64(c0 + sb) * mpad + r0)[half] =
+            reinterpret_cast<const uint4*>(sxs + (sb << 3u))[half];
+    }
+}
+
 // Quantizes and writes NB token-scaled tiles through G shared slots.
 template <u32 NB, u32 G>
 static __device__ __forceinline__ void flush_token(
@@ -187,11 +215,7 @@ static __device__ __forceinline__ void flush_token(
 #pragma unroll
         for (u32 b = 0u; b < G; b++) store_row(tile[b], j, lane, v[cb + b], amax);
         prim::block_sync();
-        u32 b = tid >> 6u, idx = tid & 63u;
-        if (b < G) {
-            uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
-            store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
-        }
+        store_tiles<G>(tile[0], dst_s, u64(rt) * NB + cb, sub, tid);
         if (cb == 0u && tid < 2u) {
             reinterpret_cast<uint4*>(sx_s + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
         }
