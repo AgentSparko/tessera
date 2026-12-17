@@ -10,9 +10,10 @@ use super::json::{
     json_escape_inner, json_str, scan_json_header, step_relaxed,
 };
 use super::pattern::TagDelims;
+use super::schema::{ArgType, ArgTypes};
 use super::spec::{
-    AttrScan, BlockSpec, Body, KeyScan, Opener, StringArgs, TagType, find_attr_closer,
-    find_key_end, find_tags_close, scan_typed_key, trim_partial_tag, trim_xtml_tail, unescape_attr,
+    AttrScan, BlockSpec, Body, KeyScan, Opener, TagType, find_attr_closer, find_key_end,
+    find_tags_close, scan_typed_key, trim_partial_tag, trim_xtml_tail, unescape_attr,
     unescape_caps,
 };
 
@@ -176,7 +177,7 @@ impl ToolState {
     pub(super) fn step(
         &mut self,
         spec: &BlockSpec,
-        args: &StringArgs,
+        args: &ArgTypes,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
         eof: bool,
@@ -198,14 +199,14 @@ impl ToolState {
     pub(super) fn finish(
         &mut self,
         spec: &BlockSpec,
-        string_args: &StringArgs,
+        arg_types: &ArgTypes,
         rest: &str,
         out: &mut Vec<ResponseEvent>,
         bounded: bool,
     ) {
         match self {
             Self::Start(_) | Self::Buffer | Self::BufferJson(_) => {
-                if let Some(calls) = parse_tool_in(spec, rest, rest.len(), string_args, bounded) {
+                if let Some(calls) = parse_tool_in(spec, rest, rest.len(), arg_types, bounded) {
                     out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
                 } else {
                     out.push(ResponseEvent::Content(rest.to_string()));
@@ -220,7 +221,7 @@ impl ToolState {
             }
             Self::RelaxedJson(state) => finish_relaxed(state, rest, out),
             Self::Tags(tags) => {
-                finish_tags(tags, spec, string_args, rest, out);
+                finish_tags(tags, spec, arg_types, rest, out);
                 out.push(ResponseEvent::ToolCallEnd);
             }
             Self::JsonArgs { .. } => {
@@ -442,7 +443,7 @@ impl ToolState {
     fn step_tags(
         &mut self,
         spec: &BlockSpec,
-        string_args: &StringArgs,
+        arg_types: &ArgTypes,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
         eof: bool,
@@ -601,6 +602,7 @@ impl ToolState {
                 prefix,
             } => {
                 let (first, key, tag_type) = (meta.first, &meta.key, meta.tag_type);
+                let hint = arg_type(arg_types, tool, key);
                 let structured = tag_type.is_structured();
                 let val_needles = delims.val_needles();
                 let (mut val_hit, mut blk_hit) = if structured {
@@ -633,7 +635,7 @@ impl ToolState {
                     }
                     let prefix = if first { "" } else { "," };
                     let suffix = if hit.done { "}" } else { "" };
-                    let encoded = tag_type.encode(held, keep_str(string_args, tool, key));
+                    let encoded = tag_type.encode(held, hint);
                     out.push(ResponseEvent::ToolCallArgs(format!(
                         "{prefix}{}:{encoded}{suffix}",
                         json_str(key)
@@ -651,13 +653,13 @@ impl ToolState {
                     if structured {
                         scan.feed(&buf[..emit]);
                     }
-                    prefix.feed(&buf[..emit]);
+                    prefix.feed_with(&buf[..emit], tag_type.bool_ci(hint));
                     held.push_str(&buf[..emit]);
                     buf.drain(..emit);
                 }
                 if !held.is_empty()
                     && (tag_type == TagType::String
-                        || (!structured && keep_str(string_args, tool, key))
+                        || (!structured && hint == Some(ArgType::String))
                         || !prefix.ok())
                 {
                     let prefix = if first { "" } else { "," };
@@ -776,7 +778,7 @@ impl ToolState {
 
 fn step_buffer(
     spec: &BlockSpec,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
     buf: &mut String,
     out: &mut Vec<ResponseEvent>,
     eof: bool,
@@ -802,7 +804,7 @@ fn step_buffer(
     }
     let raw_end = at + len;
     let context_end = if is_tags { buf.len() } else { raw_end };
-    match parse_tool_in(spec, &buf[..context_end], at, string_args, bounded) {
+    match parse_tool_in(spec, &buf[..context_end], at, arg_types, bounded) {
         Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
         None => out.push(ResponseEvent::Content(buf[..raw_end].to_string())),
     }
@@ -812,7 +814,7 @@ fn step_buffer(
 
 fn step_buffer_json(
     spec: &BlockSpec,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
     state: &mut BufJson,
     buf: &mut String,
     out: &mut Vec<ResponseEvent>,
@@ -839,7 +841,7 @@ fn step_buffer_json(
         });
     if let Some((at, len)) = hit {
         let mut raw_end = at + len;
-        match parse_tool_in(spec, &buf[..raw_end], at, string_args, bounded) {
+        match parse_tool_in(spec, &buf[..raw_end], at, arg_types, bounded) {
             Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
             None => {
                 if let Some((first_at, first_len)) =
@@ -899,14 +901,14 @@ fn step_drain_close(spec: &BlockSpec, buf: &mut String, eof: bool) -> StepOutcom
     StepOutcome::Wait
 }
 
-fn keep_str(string_args: &StringArgs, tool: &str, key: &str) -> bool {
-    string_args.get(tool).is_some_and(|keys| keys.contains(key))
+fn arg_type(arg_types: &ArgTypes, tool: &str, key: &str) -> Option<ArgType> {
+    arg_types.get(tool).and_then(|keys| keys.get(key).copied())
 }
 
 fn finish_tags(
     tags: &mut TagState,
     spec: &BlockSpec,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
     rest: &str,
     out: &mut Vec<ResponseEvent>,
 ) {
@@ -943,9 +945,8 @@ fn finish_tags(
             held.push_str(trim_partial_tag(rest, delims, spec, allow_lt));
             if !held.is_empty() {
                 let prefix = if meta.first { "" } else { "," };
-                let encoded = meta
-                    .tag_type
-                    .encode(held, keep_str(string_args, &tags.tool, &meta.key));
+                let hint = arg_type(arg_types, &tags.tool, &meta.key);
+                let encoded = meta.tag_type.encode(held, hint);
                 out.push(ResponseEvent::ToolCallArgs(format!(
                     "{prefix}{}:{encoded}}}",
                     json_str(&meta.key)

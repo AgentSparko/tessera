@@ -168,7 +168,7 @@ impl<'a> ResponseStream<'a> {
             return;
         }
         if self.mode == Mode::ToolCall {
-            let (args, bounded) = (&self.parser.string_args, self.bad_call.is_some());
+            let (args, bounded) = (&self.parser.arg_types, self.bad_call.is_some());
             if let Some(spec) = &self.parser.tool_calls
                 && (self.tool.started() || !self.buf.is_empty())
             {
@@ -620,7 +620,7 @@ impl<'a> ResponseStream<'a> {
                 spec,
                 &self.buf[start..],
                 end - start,
-                &self.parser.string_args,
+                &self.parser.arg_types,
                 self.bad_call.is_some(),
             );
             let Some(calls) = calls.filter(|c| !c.is_empty()) else {
@@ -661,7 +661,7 @@ impl<'a> ResponseStream<'a> {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
-        let (args, bounded) = (&self.parser.string_args, self.bad_call.is_some());
+        let (args, bounded) = (&self.parser.arg_types, self.bad_call.is_some());
         let close_safe = if eof {
             self.buf.len()
         } else {

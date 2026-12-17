@@ -6,11 +6,12 @@ use super::call::parse_json_bounded;
 use super::closer::{CloserCursor, Closers, find_literals_for, tail_hold};
 use super::json::{ObjScan, parse_json};
 use super::pattern::{TagDelims, split_opt_prefix};
+use super::schema::{ArgType, parse_bool_literal};
 use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -218,39 +219,6 @@ impl Opener {
     }
 }
 
-pub(super) type StringArgs = BTreeMap<String, BTreeSet<String>>;
-
-fn is_str_prop(prop: &Value) -> bool {
-    match prop.get("type") {
-        Some(Value::String(t)) => t == "string",
-        Some(Value::Array(ts)) => !ts.is_empty() && ts.iter().all(|v| v.as_str() == Some("string")),
-        _ => false,
-    }
-}
-
-pub(super) fn string_args(tools: &[Value]) -> StringArgs {
-    let mut out = StringArgs::new();
-    for tool in tools {
-        let func = tool.get("function").unwrap_or(tool);
-        let Some(name) = func.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(props) = func
-            .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        for (key, prop) in props {
-            if is_str_prop(prop) {
-                out.entry(name.to_string()).or_default().insert(key.clone());
-            }
-        }
-    }
-    out
-}
-
 /// Declared value type on a typed-tag argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TagType {
@@ -282,9 +250,18 @@ impl TagType {
         matches!(self, Self::Json | Self::Object | Self::Array)
     }
 
-    fn decode(self, raw: &str, force_str: bool, strict: bool) -> Option<Value> {
-        if force_str || self == Self::String {
+    pub(super) fn bool_ci(self, hint: Option<ArgType>) -> bool {
+        self == Self::Boolean || (self == Self::Any && hint == Some(ArgType::Boolean))
+    }
+
+    fn decode(self, raw: &str, hint: Option<ArgType>, strict: bool) -> Option<Value> {
+        if hint == Some(ArgType::String) || self == Self::String {
             return Some(Value::String(raw.to_string()));
+        }
+        if self.bool_ci(hint)
+            && let Some(b) = parse_bool_literal(raw)
+        {
+            return Some(Value::Bool(b));
         }
         let deep = strict
             && match self {
@@ -300,9 +277,14 @@ impl TagType {
         }
     }
 
-    pub(super) fn encode(self, raw: &str, force_str: bool) -> String {
-        if force_str || self == Self::String {
+    pub(super) fn encode(self, raw: &str, hint: Option<ArgType>) -> String {
+        if hint == Some(ArgType::String) || self == Self::String {
             return super::json::json_str(raw);
+        }
+        if self.bool_ci(hint)
+            && let Some(b) = parse_bool_literal(raw)
+        {
+            return if b { "true" } else { "false" }.to_string();
         }
         let trimmed = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
         match serde_json::from_str::<Value>(trimmed) {
@@ -376,7 +358,7 @@ impl Body {
         &self,
         full: &str,
         body_len: usize,
-        keep: Option<&BTreeSet<String>>,
+        hints: Option<&BTreeMap<String, ArgType>>,
         block_close: &Closers,
         bounded: bool,
         strict: bool,
@@ -446,7 +428,7 @@ impl Body {
                     } else {
                         Cow::Borrowed(key)
                     };
-                    let force_str = keep.is_some_and(|keys| keys.contains(key.as_ref()));
+                    let hint = hints.and_then(|map| map.get(key.as_ref()).copied());
                     let tag_type = TagType::parse(kind);
                     if tag_type.is_structured()
                         && let Some(delims) = delims
@@ -462,7 +444,7 @@ impl Body {
                         }
                         end = val_start + at + len;
                     }
-                    let val = tag_type.decode(raw, force_str, strict)?;
+                    let val = tag_type.decode(raw, hint, strict)?;
                     map.insert(key.into_owned(), val);
                     pos = end.max(pos + body[pos..].chars().next().map_or(1, char::len_utf8));
                 }
@@ -571,7 +553,7 @@ impl ResponseParser {
             tool_calls,
             content_close,
             stops,
-            string_args: std::sync::Arc::default(),
+            arg_types: std::sync::Arc::default(),
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
             thinking_off_budget: template.thinking_off_budget,

@@ -10,13 +10,15 @@ mod pattern_test;
 mod reply;
 #[cfg(test)]
 mod reply_test;
+mod schema;
 mod spec;
 mod tool_stream;
 
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
 use closer::Closers;
+use schema::ArgTypes;
 use serde_json::{Map, Value, json};
-use spec::{BlockSpec, Body, ConfigFile, Opener, StringArgs};
+use spec::{BlockSpec, Body, ConfigFile, Opener};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -67,7 +69,7 @@ pub struct ResponseParser {
     tool_prompt: Option<String>,
     thinking_off: Option<[String; 2]>,
     thinking_off_budget: Option<u32>,
-    string_args: Arc<StringArgs>,
+    arg_types: Arc<ArgTypes>,
 }
 
 impl ResponseParser {
@@ -90,9 +92,9 @@ impl ResponseParser {
         self.tool_prompt.as_deref()
     }
 
-    /// Constrains tag arguments declared `"type": "string"` in `tools`.
+    /// Constrains tag arguments by parameter `"type"` in `tools`.
     pub fn with_tools(mut self, tools: &[Value]) -> Self {
-        self.string_args = Arc::new(spec::string_args(tools));
+        self.arg_types = Arc::new(schema::arg_types(tools));
         self
     }
 

@@ -462,9 +462,9 @@ pub(super) struct PrefixScan {
 }
 
 impl PrefixScan {
-    pub(super) fn feed(&mut self, text: &str) {
+    pub(super) fn feed_with(&mut self, text: &str, bool_ci: bool) {
         for &b in text.as_bytes() {
-            self.step(b);
+            self.step(b, bool_ci);
         }
     }
 
@@ -472,28 +472,29 @@ impl PrefixScan {
         self.state != 21
     }
 
-    fn step(&mut self, b: u8) {
+    fn step(&mut self, b: u8, bool_ci: bool) {
         let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        let b_bool = if bool_ci { b.to_ascii_lowercase() } else { b };
         self.state = match self.state {
             0 if ws => 0,
             0 => match b {
                 b'{' | b'[' | b'"' => 1,
-                b't' => 2,
-                b'f' => 5,
                 b'n' => 9,
                 b'-' => 12,
                 b'0' => 13,
                 b'1'..=b'9' => 14,
+                _ if b_bool == b't' => 2,
+                _ if b_bool == b'f' => 5,
                 _ => 21,
             },
             1 => 1,
-            2 if b == b'r' => 3,
-            3 if b == b'u' => 4,
-            4 if b == b'e' => 20,
-            5 if b == b'a' => 6,
-            6 if b == b'l' => 7,
-            7 if b == b's' => 8,
-            8 if b == b'e' => 20,
+            2 if b_bool == b'r' => 3,
+            3 if b_bool == b'u' => 4,
+            4 if b_bool == b'e' => 20,
+            5 if b_bool == b'a' => 6,
+            6 if b_bool == b'l' => 7,
+            7 if b_bool == b's' => 8,
+            8 if b_bool == b'e' => 20,
             9 if b == b'u' => 10,
             10 if b == b'l' => 11,
             11 if b == b'l' => 20,

@@ -1,7 +1,8 @@
 //! Tool calls from parsed blocks, through `transform` templates.
 
 use super::json::Cursor;
-use super::spec::{BlockSpec, ContentArgs, StringArgs, unescape_caps};
+use super::schema::ArgTypes;
+use super::spec::{BlockSpec, ContentArgs, unescape_caps};
 use crate::template::{FunctionCall, ToolCall};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,11 +14,11 @@ pub(super) fn parse_tool_in(
     spec: &BlockSpec,
     text: &str,
     body_end: usize,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
     bounded: bool,
 ) -> Option<Vec<ToolCall>> {
     calls_from(
-        shape_tool(spec, text, body_end, string_args, bounded)?,
+        shape_tool(spec, text, body_end, arg_types, bounded)?,
         to_call,
     )
 }
@@ -28,18 +29,10 @@ pub(super) fn parse_tool_strict(
     captures: Captures,
     after_open: &str,
     body_len: usize,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
 ) -> Option<Vec<ToolCall>> {
     calls_from(
-        shape_tool_from(
-            spec,
-            captures,
-            after_open,
-            body_len,
-            string_args,
-            true,
-            true,
-        )?,
+        shape_tool_from(spec, captures, after_open, body_len, arg_types, true, true)?,
         to_call_strict,
     )
 }
@@ -48,7 +41,7 @@ fn shape_tool(
     spec: &BlockSpec,
     text: &str,
     body_end: usize,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
     bounded: bool,
 ) -> Option<Value> {
     let (captures, rest) = spec.open.strip(&text[..body_end])?;
@@ -58,7 +51,7 @@ fn shape_tool(
         captures,
         &text[open_len..],
         rest.len(),
-        string_args,
+        arg_types,
         false,
         bounded,
     )
@@ -79,7 +72,7 @@ fn shape_tool_from(
     mut captures: Captures,
     after_open: &str,
     body_len: usize,
-    string_args: &StringArgs,
+    arg_types: &ArgTypes,
     strict: bool,
     bounded: bool,
 ) -> Option<Value> {
@@ -89,10 +82,10 @@ fn shape_tool_from(
         .as_ref()
         .and_then(|tmpl| transform_meta(tmpl, &captures))
         .map(|(_, _, name)| name);
-    let keep = tool.as_deref().and_then(|name| string_args.get(name));
+    let hints = tool.as_deref().and_then(|name| arg_types.get(name));
     let parsed = spec
         .body
-        .parse(after_open, body_len, keep, &spec.close, bounded, strict)?;
+        .parse(after_open, body_len, hints, &spec.close, bounded, strict)?;
     if strict
         && let Some(tmpl) = &spec.transform
         && wrapper_conflict(tmpl, &parsed)

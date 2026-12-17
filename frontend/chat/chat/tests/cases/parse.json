@@ -498,6 +498,52 @@
     },
     {
       "kind": "parse",
+      "name": "glm53_bool_schema_args",
+      "parser": {
+        "format": "glm53"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "set_flags",
+            "parameters": {
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "verbose": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>set_flags<arg_key>enabled</arg_key><arg_value>True</arg_value><arg_key>verbose</arg_key><arg_value>False</arg_value><arg_key>label</arg_key><arg_value>True</arg_value><arg_key>extra</arg_key><arg_value>True</arg_value></tool_call>",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "set_flags",
+            "arguments": {
+              "enabled": true,
+              "verbose": false,
+              "label": "True",
+              "extra": "True"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "glm53_string_schema_args",
       "parser": {
         "format": "glm53"
@@ -1166,6 +1212,165 @@
       "no_tools": true,
       "want": {
         "content": "<think!</think>x"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_bool_schema_args",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "configure",
+            "parameters": {
+              "properties": {
+                "a": {
+                  "type": "boolean"
+                },
+                "b": {
+                  "type": "boolean"
+                },
+                "c": {
+                  "type": "boolean"
+                },
+                "d": {
+                  "type": "boolean"
+                },
+                "opt_arr": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "opt_null": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "opt_any": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "opt_one": {
+                  "oneOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "fallback": {
+                  "type": "boolean"
+                },
+                "as_str": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=configure>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nFalse\n</parameter>\n<parameter=c>\nTRUE\n</parameter>\n<parameter=d>\nFALSE\n</parameter>\n<parameter=opt_arr>\nTrue\n</parameter>\n<parameter=opt_null>\nnull\n</parameter>\n<parameter=opt_any>\nFalse\n</parameter>\n<parameter=opt_one>\nTrue\n</parameter>\n<parameter=fallback>\nTrueStory\n</parameter>\n<parameter=as_str>\nTrue\n</parameter>\n<parameter=untyped>\nTrue\n</parameter>\n</function>\n</tool_call><|im_end|>",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "configure",
+            "arguments": {
+              "a": true,
+              "b": false,
+              "c": true,
+              "d": false,
+              "opt_arr": true,
+              "opt_null": null,
+              "opt_any": false,
+              "opt_one": true,
+              "fallback": "TrueStory",
+              "as_str": "True",
+              "untyped": "True"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_bool_schema_eof_complete",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run",
+            "parameters": {
+              "properties": {
+                "flag": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=run>\n<parameter=flag>\nTrue",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "run",
+            "arguments": {
+              "flag": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_bool_schema_eof_partial",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run",
+            "parameters": {
+              "properties": {
+                "flag": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=run>\n<parameter=flag>\nTru",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "run",
+            "arguments": {
+              "flag": "Tru"
+            }
+          }
+        ]
       }
     },
     {
