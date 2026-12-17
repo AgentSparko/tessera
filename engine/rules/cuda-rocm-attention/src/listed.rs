@@ -1,14 +1,13 @@
 //! Native ROCm listed GQA and grouped QSA prefill attention rules.
 
-use crate::rocm_source;
-use tessera_cuda_rocm_attention::{
+use crate::{
     ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
     sunk_args,
 };
-use tessera_device::{ROCM_LACKS, rocm_rule};
+use tessera_device::{ROCM_LACKS, cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("listed.cu");
@@ -29,38 +28,10 @@ tessera_kernel_registry::knob_table! {
 tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL));
 
 fn listed_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static str> {
-    match (grouped, width, kv_form) {
-        (false, 64, "f32") => Some("rocm_listed_gqa_v2_64_f32"),
-        (false, 64, "bf16") => Some("rocm_listed_gqa_v2_64_bf16"),
-        (false, 64, "fp8") => Some("rocm_listed_gqa_v2_64_fp8"),
-        (false, 64, "int4_g32") => Some("rocm_listed_gqa_v2_64_int4"),
-        (false, 64, "nvfp4_g16") => Some("rocm_listed_gqa_v2_64_nvfp4"),
-        (false, 128, "f32") => Some("rocm_listed_gqa_v2_128_f32"),
-        (false, 128, "bf16") => Some("rocm_listed_gqa_v2_128_bf16"),
-        (false, 128, "fp8") => Some("rocm_listed_gqa_v2_128_fp8"),
-        (false, 128, "int4_g32") => Some("rocm_listed_gqa_v2_128_int4"),
-        (false, 128, "nvfp4_g16") => Some("rocm_listed_gqa_v2_128_nvfp4"),
-        (false, 256, "f32") => Some("rocm_listed_gqa_v2_256_f32"),
-        (false, 256, "bf16") => Some("rocm_listed_gqa_v2_256_bf16"),
-        (false, 256, "fp8") => Some("rocm_listed_gqa_v2_256_fp8"),
-        (false, 256, "int4_g32") => Some("rocm_listed_gqa_v2_256_int4"),
-        (false, 256, "nvfp4_g16") => Some("rocm_listed_gqa_v2_256_nvfp4"),
-        (true, 64, "f32") => Some("rocm_listed_grp_v2_64_f32"),
-        (true, 64, "bf16") => Some("rocm_listed_grp_v2_64_bf16"),
-        (true, 64, "fp8") => Some("rocm_listed_grp_v2_64_fp8"),
-        (true, 64, "int4_g32") => Some("rocm_listed_grp_v2_64_int4"),
-        (true, 64, "nvfp4_g16") => Some("rocm_listed_grp_v2_64_nvfp4"),
-        (true, 128, "f32") => Some("rocm_listed_grp_v2_128_f32"),
-        (true, 128, "bf16") => Some("rocm_listed_grp_v2_128_bf16"),
-        (true, 128, "fp8") => Some("rocm_listed_grp_v2_128_fp8"),
-        (true, 128, "int4_g32") => Some("rocm_listed_grp_v2_128_int4"),
-        (true, 128, "nvfp4_g16") => Some("rocm_listed_grp_v2_128_nvfp4"),
-        (true, 256, "f32") => Some("rocm_listed_grp_v2_256_f32"),
-        (true, 256, "bf16") => Some("rocm_listed_grp_v2_256_bf16"),
-        (true, 256, "fp8") => Some("rocm_listed_grp_v2_256_fp8"),
-        (true, 256, "int4_g32") => Some("rocm_listed_grp_v2_256_int4"),
-        (true, 256, "nvfp4_g16") => Some("rocm_listed_grp_v2_256_nvfp4"),
-        _ => None,
+    if grouped {
+        dec_table!("rocm_listed_grp_v2", "", width, kv_form)
+    } else {
+        dec_table!("rocm_listed_gqa_v2", "", width, kv_form)
     }
 }
 
@@ -83,7 +54,10 @@ fn listed_smem(width: usize, grouped: bool) -> usize {
     emits = form.name() == "f32",
     needs = listed_needs(self.m.width, self.grouped),
     order = Order::PerConfig,
-    source = rocm_source(rocm_listed_source(), "ROCM_LISTED_WAVES", self.waves, self.entry),
+    source = Source::rocm(
+        cuda_prefixed(rocm_listed_source(), self.waves.map(|v| ("ROCM_LISTED_WAVES", v))),
+        self.entry,
+    ),
     launches = listed_launches,
     load = listed_load,
     load_key = load_key((

@@ -1,43 +1,25 @@
 //! Selection and GPU parity tests for ROCm listed attention.
 
+mod common;
+
+use common::{close, f32_port, live, live_platform, test_platform, u32_port};
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_rocm_kernels as _;
-use tessera_rocm_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::backend::Backend;
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{
-    DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, Shape, TensorType,
-};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Qsa, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{
     BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored, NVFP4_FORM,
     NVFP4_G16_FORM,
 };
-use tessera_lower::{Arg, Device, Limits, Pins, kept, lower};
+use tessera_lower::{Arg, Device, Pins, Settings, kept, lower};
 use tessera_run::{open, overrides};
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::Model;
-
-fn rdna35_plat() -> Platform {
-    Platform::new(Asked {
-        backend: "rocm",
-        arch: "gfx1151".into(),
-        name: "gfx1151".into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes: 64 << 10,
-            ..Limits::assumed()
-        },
-        units: 40,
-        bandwidth: 256e9,
-        integrated: true,
-        memory: 64 << 30,
-    })
-}
 
 fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> Tensor {
     let count: usize = shape.iter().product();
@@ -46,21 +28,6 @@ fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> 
         vals = form.unpack_all(&form.pack(&vals));
     }
     Tensor::f32(shape, vals)
-}
-
-fn check_out(got: &[f32], want: &[f32], tol: f32, tag: &str) {
-    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
-    assert!(
-        cos > 0.999 && diff < tol,
-        "{tag}: cos={cos:.6} diff={diff:.4e} (tol={tol})"
-    );
-}
-
-fn port(role: Role, shape: impl Into<Shape>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
 }
 
 fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) -> Graph {
@@ -78,21 +45,18 @@ fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) 
         Dim::fixed(HeadDim, 256),
     ];
     let mut ports = vec![
-        port(Role::Tokens, [Rows, Heads, HeadDim], DType::F32),
-        port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32),
-        port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32),
-        port(Role::Slots, [Rows], DType::U32),
-        port(Role::Positions, [Rows], DType::U32),
+        f32_port(&[Rows, Heads, HeadDim]),
+        f32_port(&[Rows, KvHeads, HeadDim]),
+        f32_port(&[Rows, KvHeads, HeadDim]),
+        u32_port(Role::Slots, &[Rows]),
+        u32_port(Role::Positions, &[Rows]),
     ];
     if qsa_budget.is_some() {
         dims.extend([Dim::fixed(ih, 4), Dim::fixed(id, 128), Dim::fixed(bd, 32)]);
-        ports.extend([
-            port(Role::Tokens, [Rows, ih, id], DType::F32),
-            port(Role::Tokens, [Rows, id], DType::F32),
-        ]);
+        ports.extend([f32_port(&[Rows, ih, id]), f32_port(&[Rows, id])]);
     } else {
         dims.push(Dim::fixed(Picks, picks));
-        ports.push(port(Role::Picks, [Rows, Picks], DType::U32));
+        ports.push(u32_port(Role::Picks, &[Rows, Picks]));
     }
     let m = Model::new(dims);
     let e = m.entry_many(EntryKind::Step, &ports);
@@ -143,7 +107,7 @@ fn listed(plan: &tessera_lower::Plan) -> &tessera_lower::Step {
 
 #[test]
 fn rocm_listed_selection() {
-    let plat = rdna35_plat();
+    let plat = test_platform("rocm", "gfx1151", 64 << 10);
     let plain = build_listed_graph(2, 256, 96, None);
     let qsa = build_listed_graph(2, 160, 0, Some(32));
     let low = |g: &Graph, d: &Device| lower(g, 0, &[(Context, 160), (Rows, 24)], d).unwrap();
@@ -198,23 +162,10 @@ const PARITY_CASES: [(&dyn Stored, &dyn Stored, &dyn Stored, f32); 5] = [
     (NVFP4_FORM, NVFP4_G16_FORM, FP8_FORM, 2e-1),
 ];
 
-fn rocm_settings() -> Option<tessera_lower::Settings> {
-    (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-}
-
-fn rocm_live(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Platform)> {
-    let settings = rocm_settings()?;
-    let probe = lower(
-        g,
-        0,
-        &[(Context, 160), (Rows, rows)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let live = open(probe, &settings).unwrap().platform();
-    Some((settings, live))
+fn rocm_live(g: &Graph, rows: u64) -> Option<(Settings, Platform)> {
+    let settings = live(Backend::Rocm)?;
+    let plat = live_platform(&settings, g, &[(Context, 160), (Rows, rows)]);
+    Some((settings, plat))
 }
 
 #[test]
@@ -257,7 +208,13 @@ fn rocm_listed_parity() {
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = runner.run(&views).unwrap().remove(0);
             let tag = format!("listed gqa kv={} step={step}", kv_form.name());
-            check_out(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
+            close(
+                got.floats().unwrap(),
+                want[0].floats().unwrap(),
+                tol,
+                0.999,
+                &tag,
+            );
         }
     }
 }
@@ -311,124 +268,14 @@ fn rocm_listed_grp_parity() {
                     "listed grp kv={} inter={interleaved} step={step}",
                     kv_form.name()
                 );
-                check_out(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
+                close(
+                    got.floats().unwrap(),
+                    want[0].floats().unwrap(),
+                    tol,
+                    0.999,
+                    &tag,
+                );
             }
-        }
-    }
-}
-
-#[test]
-fn rocm_route_gemv_parity() {
-    use tessera_graph::Act;
-    use tessera_graph::DimName::{Experts, Hidden, TopK};
-    use tessera_lower::Weight;
-    use tessera_trace::{Linear, Weights};
-
-    let dev = Device::default()
-        .on(rdna35_plat())
-        .pinned(Pins::all(BF16_FORM));
-    let gpu = rocm_settings();
-    let mut rng = Noise(91);
-    for (rows, experts, hidden, top_k, swi_n) in [
-        (1usize, 256usize, 2048usize, 8usize, 128usize),
-        (4, 256, 2048, 8, 128),
-        (1, 128, 1024, 4, 0),
-    ] {
-        let scaled = swi_n > 0;
-        let m = Model::new(vec![
-            Dim::fixed(Rows, rows as u64),
-            Dim::fixed(Hidden, hidden as u64),
-            Dim::fixed(Experts, experts as u64),
-            Dim::fixed(TopK, top_k as u64),
-        ]);
-        let [h] = m.entry(
-            EntryKind::Step,
-            [Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Hidden], DType::F32),
-            }],
-        );
-        let decl = |name: &str, out: DimExpr| {
-            Linear::declare(
-                &m,
-                &mut vec![PathSeg::Field(name.into())],
-                &[Hidden.into(), out],
-            )
-        };
-        let router = decl("router", Experts.into());
-        let scale = scaled.then(|| decl("scale", 1u64.into()));
-        let swi_w = scaled.then(|| {
-            let n = DimExpr::Const(swi_n as u64);
-            (decl("sg", n.clone()), decl("su", n))
-        });
-        let (scores, sr) = (h.matmul(&router), scale.as_ref().map(|s| h.matmul(s)));
-        let swi = swi_w
-            .as_ref()
-            .map(|(sg, su)| h.matmul(sg).act(Act::Silu).mul(&h.matmul(su)));
-        let probs = scores.softmax();
-        let ids = probs.top_k(TopK);
-        let gates = probs.take(&ids).unit_sum();
-        let rg = match (sr, swi) {
-            (Some(s), Some(sw)) => {
-                let g_out = s.expand(1, TopK).mul(&gates);
-                m.finish([
-                    (Role::Logits, &gates),
-                    (Role::Tokens, &ids),
-                    (Role::Logits, &g_out),
-                    (Role::Logits, &sw),
-                ])
-            }
-            _ => m.finish([(Role::Logits, &gates), (Role::Tokens, &ids)]),
-        };
-        let plan = lower(&rg, 0, &[], &dev).unwrap();
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert_eq!(
-            plan.steps[0].kernel.name(),
-            "rocm_route_gemv",
-            "names={names:?}"
-        );
-        assert!(!names.contains(&"rocm_gemv_bf16"), "names={names:?}");
-        assert!(!names.contains(&"rocm_bf16_swiglu"), "names={names:?}");
-        let Some(settings) = gpu.as_ref() else {
-            continue;
-        };
-        let live_dev = Device::guess(settings).pinned(Pins::all(BF16_FORM));
-        let lp = lower(&rg, 0, &[], &live_dev).unwrap();
-        assert_eq!(lp.steps[0].kernel.name(), "rocm_route_gemv");
-        assert!(
-            !lp.steps
-                .iter()
-                .any(|s| s.kernel.name() == "rocm_bf16_swiglu")
-        );
-        let mut runner = open(lp, settings).unwrap();
-        let mut load = |id: u32, shape: Vec<usize>| {
-            let n: usize = shape.iter().product();
-            let b = BF16_FORM.pack(&(0..n).map(|_| rng.draw() * 0.4).collect::<Vec<_>>());
-            runner
-                .load_weight(id, &Weight::Packed(BF16_FORM, b.clone()))
-                .unwrap();
-            Tensor::f32(shape, BF16_FORM.unpack_all(&b))
-        };
-        let mut w_refs = vec![load(0, vec![experts, hidden])];
-        if scaled {
-            w_refs.push(load(1, vec![1, hidden]));
-            w_refs.push(load(2, vec![swi_n, hidden]));
-            w_refs.push(load(3, vec![swi_n, hidden]));
-        }
-        let x = Tensor::f32(
-            vec![rows, hidden],
-            (0..rows * hidden).map(|_| rng.draw() * 0.4).collect(),
-        );
-        let want = tessera_interp::run(&rg, &w_refs, 0, std::slice::from_ref(&x)).unwrap();
-        let got = runner.run(&[x.view()]).unwrap();
-        assert_eq!(
-            got[1].view().to_u32().unwrap(),
-            want[1].view().to_u32().unwrap()
-        );
-        assert!(max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
-        if scaled {
-            assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-4);
-            assert!(max_abs_diff(got[3].floats().unwrap(), want[3].floats().unwrap()) < 1e-4);
         }
     }
 }

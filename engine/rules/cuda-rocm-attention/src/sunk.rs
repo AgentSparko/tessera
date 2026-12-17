@@ -288,7 +288,7 @@ fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
 }
 
 /// Whether `reads[6]` is a matching ragged QSA op.
-pub fn qsa_unique_ids(tree: &Tree, reads: &[T; 8]) -> bool {
+pub(crate) fn qsa_unique_ids(tree: &Tree, reads: &[T; 8]) -> bool {
     let qsa_node = tree.node(reads[6]);
     let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
         return false;
@@ -300,7 +300,7 @@ pub fn qsa_unique_ids(tree: &Tree, reads: &[T; 8]) -> bool {
 }
 
 /// Whether QSA picks cover all causal keys densely.
-pub fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
+pub(crate) fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
     if m.picks == 0 || m.rel_win > 0 || !qsa_unique_ids(tree, reads) {
         return false;
     }

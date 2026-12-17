@@ -21,6 +21,7 @@ tessera-cuda-rocm-qsa = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
+tessera-rocm-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

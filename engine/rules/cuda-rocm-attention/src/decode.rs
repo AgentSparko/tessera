@@ -35,7 +35,7 @@ pub(crate) fn rocm_bk(width: usize, rdna4: bool) -> usize {
 }
 
 /// Plan-scoped knob lookup target for ragged attention rules.
-pub use tessera_lower::plan_target as decode_target;
+pub(crate) use tessera_lower::plan_target as decode_target;
 
 /// First row count that leaves decode for ragged prefill.
 pub(crate) fn decode_row_cap(tree: &Tree, m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
@@ -191,7 +191,7 @@ fn pick_splits(
 
 /// Shared ragged attention metadata for ROCm decode and prefill.
 #[derive(Clone, Copy, Debug)]
-pub struct RaggedMeta {
+pub(crate) struct RaggedMeta {
     pub rows: Extent,
     pub keys: Extent,
     /// Slots the rows span, at most `rows`.
@@ -453,7 +453,7 @@ pub(crate) fn parse_ragged_all(
     )))
 }
 
-pub fn parse_ragged_with(
+pub(crate) fn parse_ragged_with(
     tree: &Tree,
     at: T,
     allow_bf16: bool,
@@ -710,7 +710,12 @@ fn merge_load(k: &DecodeMerge, _: usize) -> Option<Load> {
 }
 
 /// Launch args of the sunk decode and prefill kernels.
-pub fn sunk_args(m: &RaggedMeta, step: &Step, splits: Option<usize>, sink_mode: usize) -> Vec<Arg> {
+pub(crate) fn sunk_args(
+    m: &RaggedMeta,
+    step: &Step,
+    splits: Option<usize>,
+    sink_mode: usize,
+) -> Vec<Arg> {
     let (kmode, kparam, pshift, pmask) = kept_mode(m.kept, m.context).expect("checked kept");
     let mut args = m.buffer_args(step);
     args.extend([
