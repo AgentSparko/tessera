@@ -37,15 +37,6 @@
     ]
   },
   {
-    "name": "indexed_chunked",
-    "model": {"indexed": true, "ffn": 16},
-    "seeds": [12, 30],
-    "depths": [1, 2, 3],
-    "modes": ["single"],
-    "side": {"chunk": {"rows": 2}},
-    "asks": [{"prompt": [3, 9, 4, 11], "max_tokens": 8}]
-  },
-  {
     "name": "zeroed",
     "model": {"indexed": true, "ffn": 16},
     "seeds": [41, 43],

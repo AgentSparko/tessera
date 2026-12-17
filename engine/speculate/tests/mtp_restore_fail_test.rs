@@ -228,16 +228,8 @@ fn run_fault_case(fault: Fault, tag: &str) {
 }
 
 #[test]
-fn restore_copy_error() {
+fn restore_faults() {
     run_fault_case(Fault::CopyErr, "mtp-copy-err");
-}
-
-#[test]
-fn restore_load_error() {
     run_fault_case(Fault::LoadErr, "mtp-load-err");
-}
-
-#[test]
-fn restore_cache_miss() {
     run_fault_case(Fault::LoadMiss, "mtp-load-miss");
 }

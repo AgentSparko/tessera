@@ -303,43 +303,34 @@ fn warm_skips_tail_split() {
     assert_eq!((s2 + 1, s3, s4), (s1, s2, s1));
 }
 
-/// A follower whose kept pool picks another slot fails.
+/// Followers that pick another slot or start cold fail.
 #[test]
-fn dflash_follower_slot_err() {
+fn dflash_follower_errs() {
     use tessera_speculate::SlotDraft;
     let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
-    let (res, _) = toy.with_batch(toy.target(), None, |batch| {
+    let (slot_res, _) = toy.with_batch(toy.target(), None, |batch| {
         batch.reuse();
         batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
         // Rank 0 holds one slot. The follower picks the other.
         let admitted = SlotDraft::admit_local(batch, false);
         SlotDraft::admit(batch, admitted, true)
     });
-    assert!(
-        matches!(res, Err(tessera_engine::Error::RowPlace)),
-        "{res:?}"
-    );
-}
-
-/// A cold follower under a warm rank 0 fails.
-#[test]
-fn dflash_follower_skip_err() {
-    use tessera_speculate::SlotDraft;
-    let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
     let (mut te, mut dr) = (toy.target(), toy.drafter());
     let mut follower = BatchDFlash::new(&mut te, &mut dr).unwrap();
     follower.reuse();
-    let (res, _) = toy.with_batch(toy.target(), None, |lead| {
+    let (cold_res, _) = toy.with_batch(toy.target(), None, |lead| {
         lead.reuse();
         kept_steps(lead, req(&[1, 3, 5, 2, 4, 6, 1, 2], 2));
         lead.submit(req(&[1, 3, 5, 2, 4, 6, 1, 2, 7, 3], 2), Box::new(|_| true));
         let admitted = SlotDraft::admit_local(lead, false);
         SlotDraft::admit(&mut follower, admitted, true)
     });
-    assert!(
-        matches!(res, Err(tessera_engine::Error::RowPlace)),
-        "{res:?}"
-    );
+    for res in [slot_res, cold_res] {
+        assert!(
+            matches!(res, Err(tessera_engine::Error::RowPlace)),
+            "{res:?}"
+        );
+    }
 }
 
 #[test]

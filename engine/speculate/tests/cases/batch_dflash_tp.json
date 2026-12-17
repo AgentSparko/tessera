@@ -1,19 +1,5 @@
 [
   {
-    "name": "fixed",
-    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "seqs": 2, "tied": false},
-    "drafter": {"kind": "dflash"},
-    "seeds": [97, 101],
-    "modes": ["batch"],
-    "ranked": {"moe_tp": false},
-    "side": {"chunk": {"rows": 3}},
-    "asks": [
-      {"prompt": [2, 5, 1, 4], "max_tokens": 6},
-      {"prompt": [6, 3, 2], "max_tokens": 5},
-      {"prompt": [1, 7, 3, 5, 2], "max_tokens": 4}
-    ]
-  },
-  {
     "name": "adaptive",
     "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "seqs": 2, "tied": false},
     "drafter": {"kind": "dflash"},

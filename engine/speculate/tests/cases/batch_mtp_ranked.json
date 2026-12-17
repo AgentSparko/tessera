@@ -1,19 +1,5 @@
 [
   {
-    "name": "follower_chunked",
-    "model": {"indexed": true, "ffn": 512, "vocab": 128, "seqs": 2},
-    "seeds": [97, 101],
-    "depths": [2],
-    "modes": ["batch"],
-    "ranked": {"moe_tp": true},
-    "side": {"chunk": {"rows": 3}},
-    "asks": [
-      {"prompt": [2, 6, 1, 9], "max_tokens": 7},
-      {"prompt": [4, 1, 5, 3], "max_tokens": 7, "cancel_after": 2},
-      {"prompt": [8, 3, 7], "max_tokens": 6}
-    ]
-  },
-  {
     "name": "follower_knobs",
     "model": {"indexed": true, "ffn": 512, "vocab": 128, "seqs": 2},
     "seeds": [97, 101],

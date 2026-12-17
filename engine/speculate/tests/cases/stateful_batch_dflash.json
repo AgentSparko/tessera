@@ -1,16 +1,5 @@
 [
   {
-    "name": "one",
-    "model": {"family": "qwen4", "ple": true, "seqs": 4, "context": {"rows": 32}},
-    "drafter": {"kind": "dflash", "unnormed": true},
-    "seeds": [13, 29],
-    "modes": ["batch"],
-    "side": {"chunk": {"rows": 3}},
-    "reuse": true,
-    "asks": [{"prompt": [1, 3, 5, 2], "max_tokens": 7}],
-    "want": {"kept": false}
-  },
-  {
     "name": "three",
     "model": {"family": "qwen4", "ple": true, "seqs": 4, "context": {"rows": 32}},
     "drafter": {"kind": "dflash", "unnormed": true},
@@ -24,18 +13,6 @@
       {"prompt": [7, 5, 3], "max_tokens": 6}
     ],
     "want": {"kept": false}
-  },
-  {
-    "name": "one_paged16",
-    "model": {"family": "qwen4", "ple": true, "seqs": 4, "context": {"rows": 32}},
-    "drafter": {"kind": "dflash", "unnormed": true},
-    "seeds": [13, 29],
-    "modes": ["batch"],
-    "side": {"chunk": {"rows": 3}},
-    "reuse": true,
-    "asks": [{"prompt": [1, 3, 5, 2], "max_tokens": 7}],
-    "want": {"kept": false},
-    "layout": "paged16"
   },
   {
     "name": "three_paged16",

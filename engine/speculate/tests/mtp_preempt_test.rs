@@ -346,34 +346,28 @@ fn run_dual_preempt(
     dflash_dr.tap_stats()
 }
 
+type DualRow = (u64, usize, Option<u64>, (usize, [usize; 3]), Check);
+
+/// Dual preemption resumes beside solo and in a window.
 #[test]
-fn dual_preempt_resume() {
+fn dual_preempt() {
     let (_, page, _) = tight_paged(2, 3);
-    for d_seqs in [1u64, 3u64] {
-        let tag = format!("dual d_seqs={d_seqs}");
-        let lens = (page + 2, [10, 10, 8]);
-        run_dual_preempt(d_seqs, 3, None, lens, &tag, run_and_check);
+    let (two, beside) = ((page + 2, [10, 10, 8]), (page + 2, [20, 6, 8]));
+    let slide = ((tight_paged(2, 4).1 * 2 - 2).max(28), [8, 8, 6]);
+    let rows: [DualRow; 4] = [
+        (1, 3, None, two, run_and_check),
+        (3, 3, None, two, run_and_check),
+        (1, 3, None, beside, step_shared),
+        (3, 4, Some(6), slide, run_and_check),
+    ];
+    for (i, (d_seqs, pages, window, lens, check)) in rows.into_iter().enumerate() {
+        let tag = format!("dual row {i}");
+        let (tap_rows, max_tap_end) = run_dual_preempt(d_seqs, pages, window, lens, &tag, check);
+        assert!(
+            window.is_none() || (max_tap_end <= 6 + 8 && tap_rows <= 18 + 22),
+            "{tag}: resume must keep the window, got taps={tap_rows} max_tap_end={max_tap_end}"
+        );
     }
-}
-
-#[test]
-fn dual_resume_beside_solo() {
-    let (_, page, _) = tight_paged(2, 3);
-    let lens = (page + 2, [20, 6, 8]);
-    run_dual_preempt(1, 3, None, lens, "resume beside solo", step_shared);
-}
-
-#[test]
-fn dual_preempt_sliding_window() {
-    let (_, page, _) = tight_paged(2, 4);
-    let p2_len = (page * 2 - 2).max(28);
-    let tag = "dual sliding preempt";
-    let lens = (p2_len, [8, 8, 6]);
-    let (tap_rows, max_tap_end) = run_dual_preempt(3, 4, Some(6), lens, tag, run_and_check);
-    assert!(
-        max_tap_end <= 6 + 8 && tap_rows <= 18 + 22,
-        "paused-prefill resume must preserve sliding window, got taps={tap_rows} max_tap_end={max_tap_end}"
-    );
 }
 
 fn visual_fixture() -> (Recipe, usize, usize, Graph, Graph, Vec<u32>, VisualPrompt) {
