@@ -1,7 +1,10 @@
 //! Picked trellis decode and split-K, then dense trellis items.
 
-use crate::trellis_metal::{DEC_SMEM, EPI_BIAS, GUESS, MetalSite, PickedTune, fixed, lut_smem};
+use crate::trellis_metal::{
+    DEC_SMEM, EPI_BIAS, EPI_GELU, EPI_GELU_TANH, GUESS, MetalSite, PickedTune, fixed, lut_smem,
+};
 use tessera_graph::{Act, Order, Stage};
+use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::elem;
 use tessera_lower::form::Load as Stored;
@@ -558,4 +561,86 @@ pub(crate) fn find_unscaled(
         epi,
         bias: bias_t,
     }))
+}
+
+fn find_base(
+    tree: &Tree,
+    at: T,
+    epi: u32,
+    bias: Option<(T, bool)>,
+    out_bf16: Option<bool>,
+) -> Option<Result<MetalSite, String>> {
+    if let Some(res) = Dense::find_half(tree, at, BLOCK, true) {
+        return Some(res.map(|d| {
+            let (bias_t, bias_bf16) = bias.map_or((None, false), |(t, b)| (Some(t), b));
+            MetalSite {
+                shape: [d.m, d.n, d.k],
+                bits: d.k2,
+                book: d.book,
+                form: d.form,
+                xw: [d.x, d.w],
+                turn: d.turn.map_or([None, None], |[u, v]| [Some(u), Some(v)]),
+                x_bf16: d.x_bf16,
+                y_bf16: out_bf16.unwrap_or(d.y_bf16),
+                bias_bf16,
+                epi,
+                bias: bias_t,
+            }
+        }));
+    }
+    find_unscaled(tree, at, epi, bias, out_bf16)
+}
+
+fn find_add(tree: &Tree, add: T, act: u32, out_bf16: bool) -> Option<MetalSite> {
+    let node = tree.node(add);
+    if node.term != Term::Stage(Stage::Add) || bf16_flag(node.form.name()).is_none() {
+        return None;
+    }
+    let (&a, &b) = (node.args.first()?, node.args.get(1)?);
+    let n = *node.shape.last()?;
+    for (mm, bias) in [(a, b), (b, a)] {
+        let bn = tree.node(bias);
+        let Some(b_bf16) = bf16_flag(bn.form.name()) else {
+            continue;
+        };
+        let ok = mm != bias
+            && !tree.root(mm)
+            && tree.node(mm).shape == node.shape
+            && bn.shape != node.shape
+            && tree.elements(bias) == n
+            && bn.shape.last() == Some(&n);
+        if ok
+            && let Some(Ok(s)) = find_base(
+                tree,
+                mm,
+                act | EPI_BIAS,
+                Some((bias, b_bf16)),
+                Some(out_bf16),
+            )
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn find_epi(tree: &Tree, at: T) -> Option<MetalSite> {
+    let node = tree.node(at);
+    let out_bf16 = bf16_flag(node.form.name())?;
+    let bits = match node.term {
+        Term::Stage(Stage::Act(Act::Gelu)) => EPI_GELU,
+        Term::Stage(Stage::Act(Act::GeluTanh)) => EPI_GELU_TANH,
+        Term::Stage(Stage::Add) => return find_add(tree, at, 0, out_bf16),
+        _ => return None,
+    };
+    let inner = *node.args.first()?;
+    if tree.root(inner) {
+        return None;
+    }
+    find_add(tree, inner, bits, out_bf16)
+        .or_else(|| find_base(tree, inner, bits, None, Some(out_bf16))?.ok())
+}
+
+pub(crate) fn find_site(tree: &Tree, at: T) -> Option<Result<MetalSite, String>> {
+    find_base(tree, at, 0, None, None).or_else(|| find_epi(tree, at).map(Ok))
 }

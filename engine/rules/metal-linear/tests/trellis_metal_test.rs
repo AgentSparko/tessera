@@ -426,4 +426,49 @@ fn knobs_tuned_parity() {
         check(f4, mode, rows, INP, &[], &[]);
     }
     check(f4, 1, 1, 512, &["splits=2"], &[]);
+    // Fused GeGLU ROT_OUT chain parity on pf64.
+    #[derive(Weights)]
+    struct SquareW {
+        #[shape(Hidden, Hidden)]
+        w: Linear,
+        #[shape(Hidden)]
+        s: Vector,
+    }
+    let mc = Model::new(vec![
+        Dim::bounded(Rows, 128),
+        Dim::fixed(Hidden, OUT as u64),
+    ]);
+    let cw: SquareW = tessera_trace::declare(&mc);
+    let ty = logits(TensorType::new([Rows, Hidden], DType::F32));
+    let [cx, cup] = mc.entry(EntryKind::Forward, [ty.clone(), ty]);
+    let r = |t: tessera_trace::Tensor| {
+        t.mul_vector(&cw.s)
+            .hadamard(128)
+            .matmul(&cw.w)
+            .hadamard(128)
+            .mul_vector(&cw.s)
+    };
+    let (cg, p4) = (
+        mc.finish([(Role::Logits, &r(r(cx).act(Act::GeluTanh).mul(&cup)))]),
+        named("trellis_k4_pmul1x_f16").unwrap(),
+    );
+    let (gw, cs) = (pack_codes(OUT, 8, &mut draws), draws.tensor(vec![OUT]));
+    let ins = [draws.tensor(vec![64, OUT]), draws.tensor(vec![64, OUT])];
+    let cdev = Device::guess(&settings)
+        .favoring(RULE)
+        .pinned(Pins::default().pin("w", p4));
+    let kn =
+        ["pf_tile_goal=1", "pf_split_goal=1", "tx_min_rows=4096"].map(|k| format!("{RULE}:{k}"));
+    let cplan = lower(&cg, 0, &[(Rows, 64)], &tuned(&cdev, &kn)).unwrap();
+    assert!(entries(&cplan, |r| r == RULE).contains(&"tm_pmul1xf16_k4_pf64_geglu"));
+    let wc = [Tensor::f32(vec![OUT, OUT], p4.unpack_all(&gw)), cs.clone()];
+    let wg = [Weight::Packed(p4, gw), Weight::Floats(cs)];
+    let want = run(&cg, &wc, 0, &ins).unwrap().remove(0);
+    let got = run_on(cplan, &settings, &wg, &ins);
+    assert_cos(
+        got.floats().unwrap(),
+        want.floats().unwrap(),
+        0.999,
+        "geglu chain pf64",
+    );
 }

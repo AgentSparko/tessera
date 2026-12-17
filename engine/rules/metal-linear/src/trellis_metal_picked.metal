@@ -817,14 +817,14 @@ kernel void tm_reduce(
 TM_GEN_DM(1) TM_GEN_DM(2) TM_GEN_DM(3) TM_GEN_DM(4)
 TM_GEN_DM(5) TM_GEN_DM(6) TM_GEN_DM(7) TM_GEN_DM(8)
 
-#define TM_CALL_PF(K2, BOOK, TM, HI) \
-    tm_pf_dense_body<K2, BOOK, TM, HI, xs_s>(x, w, suh, svh, bias, out, m, n, k, ks, turned, tg.x, tg.y, tid, xs, ws)
+#define TM_CALL_PF(K2, BOOK, TM, HI) TM_PF_RUN(K2, BOOK, TM, HI, 0u)
 #define TM_DISPATCH_PF(BOOK, TM, HI) TM_DISPATCH_K2(BOOK, bits, TM_CALL_PF, TM, HI)
 #define TM_GEN_PF(NAME, TM, HI) \
     kernel void NAME(TM_ARGS) { \
         TM_PF_SH(TM, HI) TM_BOOK_SWITCH(TM_DISPATCH_PF, TM, HI) \
     }
 TM_GEN_PF(tm_gen_any_pf16, 2u, false) TM_GEN_PF(tm_gen_any_pf32, 4u, true) TM_GEN_PF(tm_gen_any_pf64, 8u, true)
+TM_PF_MODE(tm_pmul1xf16_k4_pf64_geglu, 8u, TM_BOOK_PMUL1X_F16, 8u, true, 2u)
 
 #define TM_M1F_DM(M) \
     kernel void tm_m1f_any_d##M(TM_ARGS) { \

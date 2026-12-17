@@ -837,8 +837,8 @@ static inline void tm_pf_dense_loop(
         gb += walk.stride;
     }
 }
-// Stores dense prefill accumulators, batching 16 rows when plain.
-template <uint BOOK, uint TM, bool HALF_IN, bool PLAIN>
+// Stores dense prefill accumulators (`MODE`: 0=full, 1=plain, 2=geglu_rot).
+template <uint BOOK, uint TM, bool HALF_IN, uint MODE>
 static inline void tm_pf_store(
     threadgroup float *os, thread simdgroup_float8x8 acc[TM][2], device const float *suh,
     device const float *svh, device const float *bias, device float *out,
@@ -847,11 +847,12 @@ static inline void tm_pf_store(
     uint base = (ob << 7u) + (lane << 2u);
     bool turn_out = (turned & 2u) != 0u, y_bf16 = (turned & 512u) != 0u;
     float4 sc = ((turned & 4u) != 0u) ? *(device const float4 *)(svh + base) : float4(1.0f);
-    constexpr uint STEP = PLAIN ? 2u : 1u;
-    bool rot_out = !PLAIN && HALF_IN && ((turned & 128u) != 0u);
-    uint epi = PLAIN ? 0u : ((turned >> 4u) & 7u);
-    float4 b4 = (!PLAIN && (epi & 1u)) ? tm_load_x4(bias, base, (turned & 1024u) != 0u) : float4(0.0f);
-    float4 sn = (!PLAIN && rot_out) ? *(device const float4 *)(suh + base) : float4(1.0f);
+    constexpr uint STEP = (HALF_IN && TM == 8u) ? 2u : 1u;
+    bool rot_out = (MODE == 0u) && HALF_IN && ((turned & 128u) != 0u);
+    bool mul_other = (MODE == 0u) && ((turned & 2048u) != 0u);
+    uint epi = (MODE == 0u) ? ((turned >> 4u) & 7u) : 0u;
+    float4 b4 = (MODE == 0u && (epi & 1u)) ? tm_load_x4(bias, base, (turned & 1024u) != 0u) : float4(0.0f);
+    float4 sn = (MODE == 2u || rot_out) ? *(device const float4 *)(suh + base) : float4(1.0f);
     for (uint tm = 0u; tm < TM; tm += STEP) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
@@ -865,15 +866,23 @@ static inline void tm_pf_store(
             uint r = (tm + d) * 8u + simd;
             if (r < nr) {
                 float4 y = tm_get4(os + (d * 8u + simd) * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
-                if (ks > 1u) {
+                if constexpr (MODE == 2u) {
+                    if (turn_out) y = tm_turn_out(y, sc, lane);
+                    ulong off = ulong(r0 + r) * n + base;
+                    float4 uv = tm_load_x4(bias, off, (turned & 1024u) != 0u);
+                    float4 u = clamp(0.7978846f * (y + 0.044715f * y * y * y), -8.0f, 8.0f);
+                    float4 v = tm_turn_in((0.5f * y * (1.0f + tanh(u))) * uv, sn, lane);
+                    *(device half4 *)((device half *)out + off) = half4(v);
+                } else if (ks > 1u) {
                     *(device float4 *)(out + (ulong(ob) * ks + p) * m * 128u
                         + ulong(r0 + r) * 128u + (lane << 2u)) = y;
                 } else {
                     if (turn_out) y = tm_turn_out(y, sc, lane);
-                    if constexpr (PLAIN) {
+                    if constexpr (MODE == 1u) {
                         tm_store_y4(out, ulong(r0 + r) * n + base, y, y_bf16);
                     } else {
                         float4 v = tm_epi_act4(y + b4, epi);
+                        if (mul_other) v *= tm_load_x4(bias, ulong(r0 + r) * n + base, (turned & 1024u) != 0u);
                         if (rot_out) {
                             v = tm_turn_in(v, sn, lane);
                             *(device half4 *)((device half *)out + ulong(r0 + r) * n + base) = half4(v);
@@ -886,23 +895,17 @@ static inline void tm_pf_store(
         }
     }
 }
-// Dense prefill matmul with full epilogue and optional rot_out.
-template <uint K2, uint BOOK, uint TM, bool HALF_IN, uint XS_S = TM_XS_STRIDE>
-static inline void tm_pf_dense_body(
-    device const float *x, device const uchar *w, device const float *suh, device const float *svh,
-    device const float *bias, device float *out, uint m, uint n, uint k, uint ks, uint turned,
-    uint tg_x, uint tg_y, uint tid,
-    threadgroup half xs[TM * 8u][XS_S], threadgroup half ws[8][16 * TM_PF_WS_STRIDE]) {
-    constexpr uint bm = TM * 8u;
-    uint nblk = n >> 7u, ob = tg_x % nblk, p = tg_x / nblk, r0 = tg_y * bm;
-    if (ob >= nblk || p >= ks || r0 >= m) return;
-    uint nr = min(bm, m - r0), simd = tid >> 5u, lane = tid & 31u;
-    simdgroup_float8x8 acc[TM][2];
-    tm_pf_dense_loop<K2, BOOK, TM, HALF_IN, XS_S>(
-        x, w, suh, n, k, ks, turned, ob, p, r0, nr, simd, lane, xs, ws, acc);
-    tm_pf_store<BOOK, TM, HALF_IN, false>(
-        (threadgroup float *)&xs[0][0], acc, suh, svh, bias, out, m, n, ks, ob, p, r0, nr, simd, lane, turned);
-}
+#define TM_PF_RUN(K2, BOOK, TM, HI, MODE) { \
+        constexpr uint bm = (TM) * 8u; \
+        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * bm; \
+        if (ob >= nblk || p >= ks || r0 >= m) return; \
+        uint nr = min(bm, m - r0), simd = tid >> 5u, lane = tid & 31u; \
+        simdgroup_float8x8 acc[TM][2]; \
+        tm_pf_dense_loop<K2, BOOK, TM, HI, xs_s>( \
+            x, w, suh, n, k, ks, turned, ob, p, r0, nr, simd, lane, xs, ws, acc); \
+        tm_pf_store<BOOK, TM, HI, MODE>( \
+            (threadgroup float *)&xs[0][0], acc, suh, svh, bias, out, m, n, ks, ob, p, r0, nr, simd, lane, turned); \
+    }
 
 #define TM_ARGS \
     device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
@@ -927,24 +930,10 @@ static inline void tm_pf_dense_body(
     constexpr uint xs_s = ((HI) && (TM) == 8u) ? 72u : TM_XS_STRIDE; \
     threadgroup half xs[(TM) * 8u][xs_s]; threadgroup half ws[8][16 * TM_PF_WS_STRIDE];
 
-#define TM_PF_DEF(NAME, K2, BOOK, TM, HI) \
-    kernel void NAME(TM_ARGS) { \
-        (void)bits; (void)book; TM_PF_SH(TM, HI) \
-        tm_pf_dense_body<K2, BOOK, TM, HI, xs_s>(x, w, suh, svh, bias, out, m, n, k, ks, turned, tg.x, tg.y, tid, xs, ws); \
-    }
-#define TM_PF_PLAIN(NAME, K2, BOOK, TM, HI) \
-    kernel void NAME(TM_ARGS) { \
-        (void)bits; (void)book; (void)bias; TM_PF_SH(TM, HI) \
-        constexpr uint bm = (TM) * 8u; \
-        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * bm; \
-        if (ob >= nblk || p >= ks || r0 >= m) return; \
-        uint nr = min(bm, m - r0), simd = tid >> 5u, lane = tid & 31u; \
-        simdgroup_float8x8 acc[TM][2]; \
-        tm_pf_dense_loop<K2, BOOK, TM, HI, xs_s>( \
-            x, w, suh, n, k, ks, turned, ob, p, r0, nr, simd, lane, xs, ws, acc); \
-        tm_pf_store<BOOK, TM, HI, true>( \
-            (threadgroup float *)&xs[0][0], acc, suh, svh, bias, out, m, n, ks, ob, p, r0, nr, simd, lane, turned); \
-    }
+#define TM_PF_MODE(NAME, K2, BOOK, TM, HI, MODE) \
+    kernel void NAME(TM_ARGS) { (void)bits; (void)book; TM_PF_SH(TM, HI) TM_PF_RUN(K2, BOOK, TM, HI, MODE) }
+#define TM_PF_DEF(NAME, K2, BOOK, TM, HI) TM_PF_MODE(NAME, K2, BOOK, TM, HI, 0u)
+#define TM_PF_PLAIN(NAME, K2, BOOK, TM, HI) TM_PF_MODE(NAME, K2, BOOK, TM, HI, 1u)
 
 // One book and width: decode `d1..d8`, prefill `pf16..pf64`.
 #define TM_DENSE_SET(PFX, KN, K2, BOOK) \
