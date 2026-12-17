@@ -165,11 +165,19 @@ pub(crate) fn cuda_pre_ks(
 }
 
 pub fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
+    dtr_tile_for(tree, rule, m, usize::MAX)
+}
+
+pub(crate) fn dtr_tile_for(tree: &Tree, rule: &str, m: usize, groups: usize) -> usize {
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m <= tune.tile8_max_rows() {
         8
     } else if m <= tune.tile16_max_rows() {
-        16
+        if groups <= tune.tile8_min_groups() {
+            8
+        } else {
+            16
+        }
     } else {
         32
     }
@@ -260,7 +268,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Some(16) => 16,
         Some(32) => 32,
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
-        None => dtr_tile(tree, rule, m),
+        None => dtr_tile_for(tree, rule, m, (n / BLOCK) * ks),
     };
     let mma = TrellisMma {
         m,

@@ -1,6 +1,6 @@
 use super::prep_fuse::{resolve_tile, rocm_pre_ks, rocm_pre_tile};
 use super::rocm_mma::Tune as RocmTune;
-use super::{cuda_pre_ks, dtr_ks, dtr_tile, moe, plan_target, tune::PickedTune};
+use super::{cuda_pre_ks, dtr_ks, dtr_tile, dtr_tile_for, moe, plan_target, tune::PickedTune};
 use crate::{prefill_source, trellis_source};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::form::named;
@@ -69,10 +69,16 @@ fn decode_schedule_knobs() {
     for (m, want) in [(8, 8), (9, 16), (16, 16), (17, 32)] {
         assert_eq!(dtr_tile(&base, "trellis_mma", m), want);
     }
-    let custom = tree_with(&g, "trellis_mma", "tile8_max_rows=4 tile16_max_rows=24");
+    let custom = tree_with(
+        &g,
+        "trellis_mma",
+        "tile8_max_rows=4 tile16_max_rows=24 tile8_min_groups=64",
+    );
     for (m, want) in [(4, 8), (5, 16), (24, 16), (25, 32)] {
         assert_eq!(dtr_tile(&custom, "trellis_mma", m), want);
     }
+    assert_eq!(dtr_tile_for(&custom, "trellis_mma", 16, 64), 8);
+    assert_eq!(dtr_tile_for(&custom, "trellis_mma", 16, 65), 16);
 }
 
 #[test]

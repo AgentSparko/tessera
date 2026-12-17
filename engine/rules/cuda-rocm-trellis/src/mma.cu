@@ -294,8 +294,7 @@ template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, typename S>
 static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
                                                 const float* svh, trellis::y_t* out, float* part,
                                                 u32* cnt, const trellis::o_t* other, const u8* bias_p,
-                                                u32 mode, u32 m, u32 n, u32 k, u32 ks,
-                                                S& sm, u32& is_last) {
+                                                u32 mode, u32 m, u32 n, u32 k, u32 ks, S& sm) {
     u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * NT);
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
@@ -313,7 +312,7 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
             if (r < m) { pp[u64(r) * 128u + col] = acc[ti][0]; pp[u64(r) * 128u + col + 8u] = acc[ti][2]; }
             if (r + 1u < m) { pp[u64(r + 1u) * 128u + col] = acc[ti][1]; pp[u64(r + 1u) * 128u + col + 8u] = acc[ti][3]; }
         }
-        dtr_finish_split<TURNED>(part, svh, other, bias_p, out, cnt, is_last, ob, nblk, r0, nr, m, n, ks, mode, tid, j, lane);
+        dtr_finish_split<TURNED>(part, svh, other, bias_p, out, cnt, sm.k.btab[0], ob, nblk, r0, nr, m, n, ks, mode, tid, j, lane);
     } else if constexpr (!TURNED && (DTR_EPI == 0)) {
         trellis::store_tile<NT>(out, r0, m, n, ob << 7u, col, c << 1u, acc);
     } else {
@@ -339,13 +338,13 @@ struct dtr_run {
                                                 const float* svh, trellis::y_t* out, float* part,
                                                 u32* cnt, const trellis::o_t* other, const u8* bias_p,
                                                 u32 mode, u32 m, u32 n, u32 k, u32 ks, u32 turned,
-                                                S& sm, u32& is_last) {
+                                                S& sm) {
             if (ks > 1u) {
-                if (turned != 0u) dtr_body<K, BOOK, NT, true, true>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm, is_last);
-                else dtr_body<K, BOOK, NT, false, true>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm, is_last);
+                if (turned != 0u) dtr_body<K, BOOK, NT, true, true>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm);
+                else dtr_body<K, BOOK, NT, false, true>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm);
             } else {
-                if (turned != 0u) dtr_body<K, BOOK, NT, true, false>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, 1u, sm, is_last);
-                else dtr_body<K, BOOK, NT, false, false>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, 1u, sm, is_last);
+                if (turned != 0u) dtr_body<K, BOOK, NT, true, false>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, 1u, sm);
+                else dtr_body<K, BOOK, NT, false, false>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, 1u, sm);
             }
         }
     };
@@ -359,9 +358,9 @@ struct dtr_run {
         float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode)
 #define DTR_DEF(NAME, K, BOOK, NT, TURNED, SPLIT, MIN_BLK)                                    \
     DTR_KERNEL(NAME, MIN_BLK, bits) {                                                         \
-        (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm; __shared__ u32 is_last; \
+        (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm;                         \
         dtr_body<K, BOOK, NT, TURNED, SPLIT>(x, w, suh, svh, out, part, cnt, other, bias_p,   \
-                                             mode, m, n, k, ks, sm, is_last);                 \
+                                             mode, m, n, k, ks, sm);                          \
     }
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 1
@@ -370,14 +369,14 @@ struct dtr_run {
 #if defined(MMA_ONLY_M1F)
 #if defined(MMA_M1F_TURNED) && defined(MMA_M1F_SPLIT)
 #define DTR_M1F_RUN(NT) dtr_body<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16, NT, MMA_M1F_TURNED != 0, MMA_M1F_SPLIT != 0>( \
-    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm, is_last)
+    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm)
 #else
 #define DTR_M1F_RUN(NT) dtr_run<NT>::at<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16>::run( \
-    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm, is_last)
+    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm)
 #endif
 #define DTR_M1F_DEF(NAME, NT, MIN_BLK)                                                        \
     DTR_KERNEL(NAME, MIN_BLK, k2) {                                                           \
-        (void)k2; (void)book; (void)turned; __shared__ dtr_wide_smem sm; __shared__ u32 is_last; \
+        (void)k2; (void)book; (void)turned; __shared__ dtr_wide_smem sm;                      \
         DTR_M1F_RUN(NT);                                                                      \
     }
 
@@ -388,8 +387,8 @@ DTR_M1F_DEF(dtr_m1f4, 4u, DTR_T4_BLK)
 #elif defined(MMA_ONLY_Q7X)
 using dtr_q1_smem = stage_db_smem<float[8][128], 128u * MMA_ONLY_Q7X>; using dtr_q2_smem = stage_db_smem<float[16][128], 128u * MMA_ONLY_Q7X>;
 #define DTR_Q7X_DEF(NAME, NT, BLK, SM) DTR_KERNEL(NAME, BLK, k4) { \
-    (void)k4; (void)book; (void)turned; __shared__ SM sm; __shared__ u32 is_last; \
-    dtr_body<MMA_ONLY_Q7X, trellis::BOOK_Q7X, NT, MMA_Q7X_TURNED != 0, MMA_Q7X_SPLIT != 0>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm, is_last); }
+    (void)k4; (void)book; (void)turned; __shared__ SM sm; \
+    dtr_body<MMA_ONLY_Q7X, trellis::BOOK_Q7X, NT, MMA_Q7X_TURNED != 0, MMA_Q7X_SPLIT != 0>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm); }
 DTR_Q7X_DEF(dtr_q7x_1, 1u, DTR_T1_BLK, dtr_q1_smem) DTR_Q7X_DEF(dtr_q7x_2, 2u, DTR_T2_BLK, dtr_q2_smem) DTR_Q7X_DEF(dtr_q7x_4, 4u, DTR_T4_BLK, dtr_smem)
 #elif defined(MMA_ONLY_DTR_PMCGX)
 DTR_K4_SET(dtr_k4_pmcgx, trellis::BOOK_PMCGX)
@@ -406,10 +405,9 @@ DTR_K4_SET(dtr_k4_mul1, trellis::BOOK_MUL1)
 
 #define DTR_GEN_DEF(NAME, NT)                                                                 \
     DTR_KERNEL(NAME, DTR_GEN_BLK, bits) {                                                     \
-        __shared__ dtr_smem sm; __shared__ u32 is_last;                                       \
+        __shared__ dtr_smem sm;                                                               \
         trellis::by_book<dtr_run<NT>::at>(2u * bits, book, x, w, suh, svh, out, part, cnt,    \
-                                          other, bias_p, mode, m, n, k, ks, turned, sm,       \
-                                          is_last);                                           \
+                                          other, bias_p, mode, m, n, k, ks, turned, sm);      \
     }
 
 // Generic dense trellis matmul, 8, 16 or 32 rows.
@@ -426,17 +424,16 @@ DTR_GEN_DEF(dtr_gen4, 4u)
 #endif
 #define DTR_K2_SM(SM) SM
 #define DTR_K2_RUN(NT) dtr_body<MMA_K2_BITS, MMA_K2_BOOK, NT, MMA_K2_TURNED != 0, MMA_K2_SPLIT != 0>( \
-    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm, is_last)
+    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm)
 #else
 #define DTR_K2_BLK(NT, BLK) DTR_GEN_BLK
 #define DTR_K2_SM(SM) dtr_smem
 #define DTR_K2_RUN(NT) trellis::by_book<dtr_run<NT>::at, true, false>(k2, book, x, w, suh, svh, \
-    out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm, is_last)
+    out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm)
 #endif
 #define DTR_K2_DEF(NAME, NT, BLK, SM)                                                         \
     DTR_KERNEL(NAME, DTR_K2_BLK(NT, BLK), k2) {                                               \
-        (void)k2; (void)book; (void)turned; __shared__ DTR_K2_SM(SM) sm;                      \
-        __shared__ u32 is_last; DTR_K2_RUN(NT);                                               \
+        (void)k2; (void)book; (void)turned; __shared__ DTR_K2_SM(SM) sm; DTR_K2_RUN(NT);      \
     }
 DTR_K2_DEF(dtr_k2_gen1, 1u, DTR_T1_BLK, dtr_db1_smem)
 DTR_K2_DEF(dtr_k2_gen2, 2u, DTR_T2_BLK, dtr_db2_smem)
