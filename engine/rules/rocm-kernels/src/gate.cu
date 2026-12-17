@@ -1,8 +1,6 @@
 // Wave32 HIP fused dual-RMS concat, cross-pass gate, and post-norm kernels.
 
-#include <tessera/1/core>
-
-using namespace tessera;
+#include "peaks.cuh"
 
 #ifdef NP_MODE
 
@@ -13,18 +11,6 @@ using namespace tessera;
 #endif
 
 namespace {
-
-template <bool BF16>
-TESSERA_FN float np_load1(const u8* p, u64 idx) {
-    if constexpr (BF16) return prim::from_bf16(reinterpret_cast<const u16*>(p)[idx]);
-    return reinterpret_cast<const float*>(p)[idx];
-}
-
-template <bool BF16>
-TESSERA_FN void np_store1(u8* p, u64 idx, float v) {
-    if constexpr (BF16) reinterpret_cast<u16*>(p)[idx] = prim::to_bf16(v);
-    else reinterpret_cast<float*>(p)[idx] = v;
-}
 
 TESSERA_FN void np_unpack8(uint4 v, float dst[8]) {
     dst[0] = prim::from_bf16(u16(v.x));
@@ -102,7 +88,7 @@ extern "C" __global__ NP_BOUNDS void rocm_norm_post_k(
             const uint4* wp = reinterpret_cast<const uint4*>(w);
             const uint4* rp = reinterpret_cast<const uint4*>(res) + u64(row) * nv;
             uint4* yp = reinterpret_cast<uint4*>(y) + u64(row) * nv;
-            float scv = (NP_MODE == 3) ? np_load1<S_BF>(sc, 0u) : 1.0f;
+            float scv = (NP_MODE == 3) ? rocm_load1<S_BF>(sc, 0u) : 1.0f;
             if (width <= 1024u) {
                 float xv[4][8];
                 float ss = 0.0f;
@@ -137,19 +123,19 @@ extern "C" __global__ NP_BOUNDS void rocm_norm_post_k(
     u64 base = u64(row) * width;
     float ss = 0.0f;
     for (u32 i = lane; i < width; i += 32u) {
-        float v = np_load1<X_BF>(x, base + i);
+        float v = rocm_load1<X_BF>(x, base + i);
         if constexpr (NP_MODE == 1) v *= pre_scale;
         ss = fmaf(v, v, ss);
     }
     float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
-    float scv = (NP_MODE == 3) ? np_load1<S_BF>(sc, 0u) : 1.0f;
+    float scv = (NP_MODE == 3) ? rocm_load1<S_BF>(sc, 0u) : 1.0f;
     for (u32 i = lane; i < width; i += 32u) {
-        float v = np_load1<X_BF>(x, base + i);
+        float v = rocm_load1<X_BF>(x, base + i);
         if constexpr (NP_MODE == 1) v *= pre_scale;
-        v = v * inv * np_load1<W_BF>(w, i);
-        if constexpr (NP_MODE >= 2) v += np_load1<R_BF>(res, base + i);
+        v = v * inv * rocm_load1<W_BF>(w, i);
+        if constexpr (NP_MODE >= 2) v += rocm_load1<R_BF>(res, base + i);
         if constexpr (NP_MODE == 3) v *= scv;
-        np_store1<Y_BF>(y, base + i, v);
+        rocm_store1<Y_BF>(y, base + i, v);
     }
 }
 

@@ -4,10 +4,22 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role, Row,
-    Select, Shape, Stage, TensorType, View, Weight,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
+    Row, Select, Shape, Stage, TensorType, View, Weight,
 };
 use tessera_trace::{Linears, Model, Weights};
+
+/// Appends a two-input logits forward entry.
+pub fn push_picked_entry(g: &mut Graph, x: Port, ids: Port, out: NodeId) {
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![x, ids],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: out,
+        }],
+    });
+}
 
 /// Picked expert matmuls over ids, gated and rotated or plain.
 pub fn picked_ffn(
@@ -120,24 +132,18 @@ pub fn picked_ffn(
             out_ty,
         );
     }
-    let (role, ty) = (Role::Tokens, x_ty);
-    let inputs = vec![
-        Port { role, ty },
+    push_picked_entry(
+        &mut g,
+        Port {
+            role: Role::Tokens,
+            ty: x_ty,
+        },
         Port {
             role: Role::Picks,
             ty: ids_ty,
         },
-    ];
-    let outputs = vec![Output {
-        role: Role::Logits,
-        node: out,
-    }];
-    let kind = EntryKind::Forward;
-    g.entries.push(Entry {
-        kind,
-        inputs,
-        outputs,
-    });
+        out,
+    );
     g
 }
 

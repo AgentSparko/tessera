@@ -15,14 +15,13 @@ use common::{act_in, assert_close, cuda_settings_strict, gpu_out};
 use common::{push_relu2, rand_tensor};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Placement, Port, Role,
-    Select, TensorType, View,
+    DType, Dim, DimExpr, Graph, NodeId, Op, Output, Placement, Port, Role, Select, TensorType, View,
 };
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, Shape, lower};
 use tessera_run::{Run, open};
-use tessera_testkit::graphs::push_node;
+use tessera_testkit::graphs::{push_node, push_picked_entry};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const WIDE: &str = "cuda_picked_mxfp4_dec_wide";
@@ -126,7 +125,8 @@ fn push_inputs(g: &mut Graph, x_ty: &TensorType, ids_ty: &TensorType) -> (NodeId
 }
 
 fn push_entry(g: &mut Graph, x_ty: TensorType, ids_ty: TensorType, out: NodeId) {
-    let inputs = vec![
+    push_picked_entry(
+        g,
         Port {
             role: Role::Logits,
             ty: x_ty,
@@ -135,15 +135,8 @@ fn push_entry(g: &mut Graph, x_ty: TensorType, ids_ty: TensorType, out: NodeId) 
             role: Role::Tokens,
             ty: ids_ty,
         },
-    ];
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs,
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
-    });
+        out,
+    );
 }
 
 fn picked_graph(s: PickSpec) -> Graph {

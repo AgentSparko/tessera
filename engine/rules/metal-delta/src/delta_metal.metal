@@ -122,105 +122,23 @@ static inline void dm_delta_body(
     uint tid,
     threadgroup DmSmem<DK> &sm) {
     constexpr uint I_PER = DK / 8u;
+    SlotTile t;
+    if (!slot_begin_tile(
+            slots, seqs, heads, kv_heads, width, rows, DK, I_PER, 2u, 2u, 32u,
+            tg_x, tid, DM_THREADS, sm.first_sg, t)) return;
 
-    uint j_tiles = (width + 31u) >> 5u;
-    uint j_tile = tg_x % j_tiles;
-    uint sh = tg_x / j_tiles;
-    uint s = sh / heads;
-    uint h = sh % heads;
-    if (s >= seqs || rows == 0u) return;
-
-    uint sg = tid >> 5u;
-    uint lane = tid & 31u;
-
-    // Skip slots with no active rows.
-    uint my_first = rows;
-    for (uint r = tid; r < rows; r += DM_THREADS) {
-        if (slots[r] == s) {
-            my_first = r;
-            break;
-        }
-    }
-    uint sg_first = simd_min(my_first);
-    if (lane == 0u) sm.first_sg[sg] = sg_first;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint cursor = min(min(sm.first_sg[0], sm.first_sg[1]), min(sm.first_sg[2], sm.first_sg[3]));
-    if (cursor >= rows) return;
-
-    uint kh = h / (heads / kv_heads);
-    uint j_sub = lane & 3u;
-    uint i_part = lane >> 2u;
-    uint i_base = i_part * I_PER;
-    uint j_base = j_tile * 32u + sg * 8u;
-    bool active_j = (j_base < width);
-    uint j_col = j_base + j_sub * 2u;
-    ulong state_base = ulong(sh) * ulong(DK) * ulong(width);
-
-    float2 S[I_PER];
-    bool loaded = false;
-    uint prev = 0xFFFFFFFFu;
-    float2 last2 = float2(0.0f);
-
-    while (cursor < rows) {
-        if (tid == 0u) {
-            sm.cnt = slot_collect_chunk(
-                slots, positions, s, cursor, rows, DM_CHUNK, sm.r, sm.pos, sm.next);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint cnt = sm.cnt;
-        cursor = sm.next;
-        if (cnt == 0u) break;
-
-        dm_stage_chunk<DK, 4u>(
-            k, q, decay, rate, sm.r, cnt, heads, kv_heads, h, kh, tid, sg, lane,
-            sm.fade, sm.rate, sm.k, sm.q);
-
-        if (!loaded) {
-            loaded = true;
-            if (active_j) {
-                if (sm.pos[0] == 0u) {
-                    #pragma unroll
-                    for (uint u = 0u; u < I_PER; u++) S[u] = float2(0.0f);
-                } else {
-                    #pragma unroll
-                    for (uint u = 0u; u < I_PER; u++) {
-                        S[u] = *(device const float2 *)(state + state_base + ulong(i_base + u) * ulong(width) + ulong(j_col));
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (active_j) {
-            for (uint c = 0u; c < cnt; c++) {
-                uint r = sm.r[c];
-                uint pos = sm.pos[c];
-                if ((c > 0u || prev != 0xFFFFFFFFu) && pos == 0u && prev != 0u) {
-                    #pragma unroll
-                    for (uint u = 0u; u < I_PER; u++) S[u] = float2(0.0f);
-                }
-                ulong vo = ulong(r * heads + h) * ulong(width) + ulong(j_col);
-                if (pos == prev) {
-                    if (i_part == 0u) *(device float2 *)(out + vo) = last2;
-                } else {
-                    float2 v2 = *(device const float2 *)(v + vo);
-                    last2 = dm_step<float2, I_PER>(
-                        S, &sm.k[c][i_base], &sm.q[c][i_base], v2, sm.fade[c], sm.rate[c], scale);
-                    prev = pos;
-                    if (i_part == 0u) *(device float2 *)(out + vo) = last2;
-                }
-            }
-        }
-        if (cursor < rows) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (write_keep && loaded && active_j) {
-        #pragma unroll
-        for (uint u = 0u; u < I_PER; u++) {
-            *(device float2 *)(keep + state_base + ulong(i_base + u) * ulong(width) + ulong(j_col)) = S[u];
-        }
-    }
+    SLOT_SCAN_LOOP(
+        float2,
+        I_PER,
+        DM_CHUNK,
+        t,
+        (dm_stage_chunk<DK, 4u>(
+            k, q, decay, rate, sm.r, cnt, heads, kv_heads, t.h, t.kh, tid, t.sg, t.lane,
+            sm.fade, sm.rate, sm.k, sm.q)),
+        (dm_step<float2, I_PER>(
+            S, &sm.k[c][t.i_base], &sm.q[c][t.i_base], *(device const float2 *)(v + vo),
+            sm.fade[c], sm.rate[c], scale)),
+        (*(device float2 *)(out + vo) = last_v));
 }
 
 // Coalesced float4 decode kernel for 128-wide keys.

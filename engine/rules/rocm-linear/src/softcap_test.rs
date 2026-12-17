@@ -6,15 +6,15 @@ use crate::rocm_test::{
 };
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
-    Shape, Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, Graph, NodeId, Op, PathSeg, Port, Role, Shape, Stage, TensorType,
+    View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Pins, Weight};
 use tessera_run::open;
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::push_node;
+use tessera_testkit::graphs::{push_node, push_picked_entry};
 
 fn softcap(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
     let s1 = row_stage(g, Stage::Scale(cap.recip()), vec![x], ty.clone());
@@ -81,7 +81,8 @@ fn inkling_moe_graph_signed(dims: [u64; 4], gcap: f32, ucap: f32, signs_in: bool
     );
     let s_out = add_weight(&mut g, "signs_out", vec![h_d]);
     let out = row_stage(&mut g, Stage::Mul, vec![down, s_out], slot_ty);
-    let inputs = vec![
+    push_picked_entry(
+        &mut g,
         Port {
             role: Role::Logits,
             ty: x_ty,
@@ -90,16 +91,8 @@ fn inkling_moe_graph_signed(dims: [u64; 4], gcap: f32, ucap: f32, signs_in: bool
             role: Role::Tokens,
             ty: ids_ty,
         },
-    ];
-    let outputs = vec![Output {
-        role: Role::Logits,
-        node: out,
-    }];
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs,
-        outputs,
-    });
+        out,
+    );
     g
 }
 

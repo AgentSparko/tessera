@@ -780,6 +780,9 @@ static inline void tm_pf_kchunk(
     }
 }
 
+template <uint TM> static inline void tm_zero_acc(thread simdgroup_float8x8 acc[TM][2]) {
+    for (uint tm = 0u; tm < TM; tm++) acc[tm][0] = acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+}
 // Dense prefill matmul with 8x8 half->f32 simdgroup MMA.
 template <uint K2, uint BOOK, uint TM, bool HALF_IN, uint XS_S = TM_XS_STRIDE>
 static inline void tm_pf_dense_body(
@@ -798,11 +801,7 @@ static inline void tm_pf_dense_body(
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint rsh = 32u - wm.sh, lswap = lane ^ 1u, pswap = ((lane + 31u) & 31u) ^ 1u;
     simdgroup_float8x8 acc[TM][2];
-    #pragma unroll
-    for (uint tm = 0u; tm < TM; tm++) {
-        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
+    tm_zero_acc<TM>(acc);
     uint wt0 = cc * TM_PF_WS_STRIDE + (rr << 1u), wt1 = (cc + 8u) * TM_PF_WS_STRIDE + (rr << 1u);
     threadgroup half *wown = ws[simd];
 

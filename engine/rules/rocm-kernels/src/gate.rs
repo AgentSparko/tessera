@@ -18,7 +18,11 @@ tessera_lower::kernel_module! {
 }
 
 tessera_device::device_module!(
-    norm_post_text = Rocm("rocm_norm_post.kernel", include_str!("gate.cu"), &[])
+    norm_post_text = Rocm(
+        "rocm_norm_post.kernel",
+        include_str!("gate.cu"),
+        &[("peaks.cuh", include_str!("peaks.cuh"))]
+    )
 );
 
 tessera_kernel_registry::knob_table! {

@@ -87,4 +87,16 @@ TESSERA_FN void argmax_peaks(
     }
 }
 
+template <bool BF16>
+TESSERA_FN float rocm_load1(const u8* p, u64 idx) {
+    if constexpr (BF16) return prim::from_bf16(reinterpret_cast<const u16*>(p)[idx]);
+    return reinterpret_cast<const float*>(p)[idx];
+}
+
+template <bool BF16>
+TESSERA_FN void rocm_store1(u8* p, u64 idx, float v) {
+    if constexpr (BF16) reinterpret_cast<u16*>(p)[idx] = prim::to_bf16(v);
+    else reinterpret_cast<float*>(p)[idx] = v;
+}
+
 }  // namespace

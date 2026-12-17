@@ -8,10 +8,7 @@ static inline void tm_pf_accum(
     constexpr uint tw = 4u * K2;
     uint wr1 = wr0 + WS_S, wr8 = wr0 + 8u * WS_S, wr9 = wr8 + WS_S;
 
-    for (uint tm = 0u; tm < TM; tm++) {
-        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
+    tm_zero_acc<TM>(acc);
 
     device const uchar *gb = walk.at;
     for (uint b = 0u; b < walk.blocks; b++) {
@@ -425,11 +422,7 @@ static inline void tm_pickmix_pf_body(
     uint rsh = 32u - sh, rsh3 = 26u - sh;
     uint i0 = wm.i0, i1 = wm.i1, i2 = wm.i2;
     simdgroup_float8x8 acc[TM][2];
-    #pragma unroll
-    for (uint tm = 0u; tm < TM; tm++) {
-        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
+    tm_zero_acc<TM>(acc);
     uint wt0 = cc * TM_PF_WST_STRIDE + (rr << 1u);
     uint wt1 = (cc + 8u) * TM_PF_WST_STRIDE + (rr << 1u);
     threadgroup half *wown = ws[simd];

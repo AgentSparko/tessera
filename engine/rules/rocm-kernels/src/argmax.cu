@@ -63,18 +63,6 @@ extern "C" __global__ NR_ANG_BOUNDS void rocm_rope_angles_k(
 
 namespace {
 
-template <bool BF16>
-TESSERA_FN float nr_rd1(const u8* p, u64 idx) {
-    if constexpr (BF16) return prim::from_bf16(reinterpret_cast<const u16*>(p)[idx]);
-    return reinterpret_cast<const float*>(p)[idx];
-}
-
-template <bool BF16>
-TESSERA_FN void nr_wr1(u8* p, u64 idx, float v) {
-    if constexpr (BF16) reinterpret_cast<u16*>(p)[idx] = prim::to_bf16(v);
-    else reinterpret_cast<float*>(p)[idx] = v;
-}
-
 TESSERA_FN void nr_unpack2(u32 raw, float* dst) {
     dst[0] = prim::from_bf16(u16(raw));
     dst[1] = prim::from_bf16(u16(raw >> 16u));
@@ -252,18 +240,18 @@ extern "C" __global__ NR_BOUNDS void rocm_norm_rope_k(
         u64 dst_off = (u64(s) * heads + h) * width;
         float sq = 0.0f;
         for (u32 c = lane; c < width; c += 32u) {
-            float v = nr_rd1<X_BF>(x, src_off + c);
+            float v = rocm_load1<X_BF>(x, src_off + c);
             sq = fmaf(v, v, sq);
         }
         float inv = rsqrtf(prim::wave_sum_f32(sq) * inv_w + eps);
         for (u32 p = lane; p < pairs; p += 32u) {
             u32 ca = ADJ ? (2u * p) : p;
             u32 cb = ADJ ? (ca + 1u) : (pairs + p);
-            float a = nr_rd1<X_BF>(x, src_off + ca) * inv;
-            float b = nr_rd1<X_BF>(x, src_off + cb) * inv;
+            float a = rocm_load1<X_BF>(x, src_off + ca) * inv;
+            float b = rocm_load1<X_BF>(x, src_off + cb) * inv;
             if constexpr (WGT) {
-                a *= nr_rd1<W_BF>(w, ca);
-                b *= nr_rd1<W_BF>(w, cb);
+                a *= rocm_load1<W_BF>(w, ca);
+                b *= rocm_load1<W_BF>(w, cb);
             }
             float cs, sn;
             if constexpr (OTF) {
@@ -273,8 +261,8 @@ extern "C" __global__ NR_BOUNDS void rocm_norm_rope_k(
                 cs = f.x;
                 sn = f.y;
             }
-            nr_wr1<Y_BF>(out, dst_off + ca, fmaf(-b, sn, a * cs));
-            nr_wr1<Y_BF>(out, dst_off + cb, fmaf(b, cs, a * sn));
+            rocm_store1<Y_BF>(out, dst_off + ca, fmaf(-b, sn, a * cs));
+            rocm_store1<Y_BF>(out, dst_off + cb, fmaf(b, cs, a * sn));
         }
     }
 #endif
