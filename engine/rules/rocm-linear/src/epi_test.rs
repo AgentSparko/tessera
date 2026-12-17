@@ -333,6 +333,11 @@ fn rocm_rdna4_selection() {
             );
         }
     }
+    let mut q8_r3 = dev_of(&rdna3_platform(), "q8_0");
+    let q8_g = linear(&rows, 2048, 2048);
+    assert_eq!(plan_entries(&q8_g, 768, &q8_r3)[0], "rocm_mm_q8_0_r128");
+    q8_r3.knobs.set("rocm_mm:q8_r128_min_m", 4096).unwrap();
+    assert_eq!(plan_entries(&q8_g, 768, &q8_r3)[0], "rocm_mm_q8_0_r64x128");
 }
 
 fn plan_entries(g: &Graph, m: u64, dev: &Device) -> Vec<&'static str> {

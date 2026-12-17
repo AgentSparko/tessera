@@ -38,6 +38,8 @@ tessera_kernel_registry::knob_table! {
     wide_n_min = 512, chip "gfx1201";
     r128_min_m = 1024, knob 128..=4096;
     r128_min_m = 512, chip "gfx1151";
+    q8_r128_min_m = 4096, knob 128..=4096;
+    q8_r128_min_m = 512, chip "gfx1151";
     db_min_k = 0, knob 0..=16_384;
     db64_min_k = 1024, knob 0..=16_384;
     sk_target = 48, knob 32..=320;
@@ -49,6 +51,7 @@ tessera_kernel_registry::knob_table! {
 struct TileTune {
     wide_n_min: usize,
     r128_min_m: usize,
+    q8_r128_min_m: usize,
     db_min_k: usize,
     db64_min_k: usize,
     sk_target: usize,
@@ -528,7 +531,13 @@ fn mm_tile(kind: RocmMmForm, m: usize, n: usize, k: usize, tile: TileTune) -> (u
             (64, 64)
         }
     } else if matches!(kind, RocmMmForm::Mxfp8 | RocmMmForm::Q8_0) {
-        if m >= 64 && n >= 128 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
+        if kind == RocmMmForm::Q8_0
+            && m >= tile.q8_r128_min_m
+            && n >= 128
+            && m.div_ceil(128) * n.div_ceil(128) >= 32
+        {
+            (128, 128)
+        } else if m >= 64 && n >= 128 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
             (64, 128)
         } else {
             (64, 64)
@@ -840,6 +849,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
     let tile = TileTune {
         wide_n_min: tune.wide_n_min(),
         r128_min_m: tune.r128_min_m(),
+        q8_r128_min_m: tune.q8_r128_min_m(),
         db_min_k: tune.db_min_k(),
         db64_min_k: tune.db64_min_k(),
         sk_target: tune.sk_target(),
