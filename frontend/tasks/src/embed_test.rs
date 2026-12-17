@@ -3,7 +3,7 @@ use super::embed::{BatchWorker, Embedder, Limits, embed_recipe, pool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use tessera_bundle::Overrides;
-use tessera_engine::{Compute, Dtype, Lower, Pick, Pins, Settings};
+use tessera_engine::{Compute, Dtype, Lower, Pick, Pins, Recipe, Settings};
 use tessera_testkit::cosine_f32;
 
 /// Each eg2 case through the exlr8 release, against eg2cpu.
@@ -152,6 +152,20 @@ fn embed_recipe_defaults() {
     let gpu = embed_recipe(&lo, Pins::default(), true);
     assert!(gpu.compute == Compute::Bf16 && gpu.pins.is_native());
     assert_eq!(gpu.shape.get("tiled", "band"), Some(64));
+    let a8 = |r: &Recipe, rows, chip| {
+        let k = r.shape.for_plan(Some(rows), chip);
+        [
+            k.get("trellis_turned", "a8"),
+            k.get("trellis_turned", "a8_scale"),
+        ]
+    };
+    assert_eq!(a8(&gpu, 128, "sm_121"), [Some(1), Some(1)]);
+    assert_eq!(a8(&gpu, 4096, "sm_121"), [Some(1), None]);
+    assert_eq!(a8(&gpu, 128, "sm_120"), [None, None]);
+    assert_eq!(a8(&cpu, 128, "sm_121"), [None, None]);
+    lo.recipe.shape.set("trellis_turned:a8", 0).unwrap();
+    let off = embed_recipe(&lo, Pins::default(), true);
+    assert_eq!(a8(&off, 128, "sm_121")[0], Some(0));
     let mut exact = Lower::default();
     exact.recipe.dtype = vec![Dtype::parse(":operand=f32").unwrap()];
     assert_eq!(

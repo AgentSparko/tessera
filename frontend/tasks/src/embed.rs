@@ -15,7 +15,7 @@ use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
-use tessera_engine::{Compute, DType, Lower, Model, Pins, Recipe, Settings, Tensor};
+use tessera_engine::{Compute, DType, Knobs, Lower, Model, Pins, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 const DEFAULT_SYSTEM: &str = "Represent the user's input.";
@@ -238,6 +238,12 @@ fn groups(ids: &[Vec<u32>], padded: bool, shape: Shape) -> Vec<Vec<usize>> {
     out
 }
 
+/// GPU embedder knobs beneath the recipe: int8 activations on GB10.
+const GPU_EMBED_KNOBS: [(&str, u64); 2] = [
+    ("trellis_turned:a8,chip=sm_121", 1),
+    ("trellis_turned:a8_scale,rows=1..512,chip=sm_121", 1),
+];
+
 /// Builds an embedder lowering recipe, defaulting GPU compute to BF16.
 pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
     let mut recipe = lower.stage(pins);
@@ -249,6 +255,13 @@ pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
         .is_some_and(|s| s.compute == Some(Compute::Exact));
     if gpu && !exact && recipe.compute == Compute::Exact {
         recipe.compute = Compute::Bf16;
+    }
+    if gpu && recipe.compute == Compute::Bf16 {
+        let mut base = Knobs::default();
+        for (spot, value) in GPU_EMBED_KNOBS {
+            base.set(spot, value).expect("GPU embed knob");
+        }
+        recipe.shape = tessera_engine::layer_knobs(&base, &recipe.shape);
     }
     recipe
 }
