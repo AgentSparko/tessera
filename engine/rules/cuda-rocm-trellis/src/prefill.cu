@@ -9,6 +9,9 @@ using namespace tessera;
 #ifndef DTR_PRE_SWIZZLE
 #define DTR_PRE_SWIZZLE 16u
 #endif
+#ifndef DTR_OUT_STREAM_MB
+#define DTR_OUT_STREAM_MB 8u
+#endif
 #ifndef DTR_T4_BLK
 #define DTR_T4_BLK 2
 #endif
@@ -295,7 +298,8 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     }
     if constexpr (ROT_OUT) trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
     constexpr u32 E_STEP = ROT_OUT ? ((NT < 4u) ? NT : 4u) : S::EP_STEP;
-    bool cs_out = !ROT_OUT && u64(m) * n * sizeof(trellis::y_t) >= (8ull << 20u);
+    bool cs_out = !ROT_OUT && (DTR_OUT_STREAM_MB > 0u) &&
+        ((u64(m) * n * sizeof(trellis::y_t)) >> 20u) >= DTR_OUT_STREAM_MB;
 #pragma unroll
     for (u32 h = 0u; h < NT; h += E_STEP) {
         if (h >= active_ti) break;

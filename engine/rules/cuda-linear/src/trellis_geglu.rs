@@ -339,6 +339,7 @@ fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         rot_out: false,
         swizzle: tune.prefill_swizzle(),
         a8,
+        out_stream_mb: tune.out_stream_mb(),
         form: d.form,
     };
     let mma_reads: Vec<Read> = [Read::Draft(0), Read::Node(d.w)]

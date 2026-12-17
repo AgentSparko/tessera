@@ -519,6 +519,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let blk = t.min_blocks.map(|v| (def, v));
     let mut defs = prefill_defs(false, t.mx8, only_k4, blk, [false, t.y_bf16, t.o_bf16]);
     defs.extend((t.swizzle != 16).then_some(("DTR_PRE_SWIZZLE", t.swizzle)));
+    defs.extend((t.out_stream_mb != 8).then_some(("DTR_OUT_STREAM_MB", t.out_stream_mb)));
     defs.extend((t.a8 != 0).then_some(("DTR_A8", t.a8 as usize)));
     if !only_k4 {
         let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
@@ -599,6 +600,7 @@ dtr_mma_kernel! {
             rot_out: bool,
             swizzle: usize,
             a8: u32,
+            out_stream_mb: usize,
         }
     }
 }

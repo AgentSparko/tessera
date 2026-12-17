@@ -592,6 +592,7 @@ fn append_trellis_drafts(
         rot_out: false,
         swizzle: tune.prefill_swizzle(),
         a8: cfg.a8,
+        out_stream_mb: tune.out_stream_mb(),
         form: d.form,
     };
     let tail_reads = |head: &[Read]| {
