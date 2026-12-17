@@ -1,5 +1,6 @@
 //! Fused CPU A8 INT8 GEMM for dense `pmul1x-f16` trellis weights.
 
+use std::sync::OnceLock;
 use tessera_codegen::prelude::*;
 use tessera_linear::Dense;
 use tessera_lower::form::Load as Stored;
@@ -15,12 +16,18 @@ const PMUL1X_F16_BOOK: u32 = 3;
 
 tessera_kernel_registry::knob_table! {
     kernel "cpu_trellis_a8";
-    target_groups = 16, knob 1..=256;
-    min_chunk = 8, knob 1..=64;
-    max_chunk = 256, knob 8..=1024;
+    target_groups = 0, knob 0..=256;
+    min_chunk = 32, knob 2..=128;
+    max_chunk = 256, knob 8..=8192;
 }
 
-/// Native CPU entry for fused A8 prep and GEMM.
+/// Host hardware thread count, queried once.
+fn host_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(16, |n| n.get()))
+}
+
+/// Native CPU entry for fused A8 prep, decode, and GEMM.
 #[kernel]
 fn cpu_trellis_a8(
     x: Buf<F32>,
@@ -83,6 +90,37 @@ fn accepts(g: &TrellisA8, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+/// Computes `(chunks, chunk_rows)` with even `chunk_rows` when split.
+fn plan_chunks(
+    m: usize,
+    n: usize,
+    target_groups: usize,
+    min_chunk: usize,
+    max_chunk: usize,
+) -> (usize, usize) {
+    let n_blocks = (n / BLOCK).max(1);
+    let target = if target_groups == 0 {
+        host_threads() * 4
+    } else {
+        target_groups
+    };
+    let min_c = min_chunk.max(2).next_multiple_of(2);
+    let max_c = max_chunk.max(min_c).next_multiple_of(2);
+    // Single row strip when columns already saturate threads.
+    if n_blocks >= target {
+        return (1, m.max(1));
+    }
+    let want_chunks = target.div_ceil(n_blocks).max(1);
+    let min_chunks = m.div_ceil(max_c);
+    let max_chunks = m.div_ceil(min_c).max(min_chunks);
+    let chunks = want_chunks.clamp(min_chunks, max_chunks).max(1);
+    if chunks == 1 {
+        return (1, m.max(1));
+    }
+    let chunk = m.div_ceil(chunks).next_multiple_of(2);
+    (m.div_ceil(chunk), chunk)
+}
+
 fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
     let suh = if g.turned { step.read(2) } else { step.read(0) };
     let svh = if g.turned { step.read(3) } else { step.read(0) };
@@ -94,41 +132,32 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
         step.out_at(1),
         step.out(),
     ];
+    let make_args = |phase: usize, tile: usize| -> Vec<Arg> {
+        let mut args = bufs.to_vec();
+        args.extend([
+            Arg::count(phase),
+            Arg::count(g.m),
+            Arg::count(g.n),
+            Arg::count(g.k),
+            Arg::count(tile),
+            Arg::count(g.k4),
+            Arg::count(usize::from(g.turned)),
+        ]);
+        args
+    };
     let prep_strip = if g.m * g.k < 65536 {
-        g.m
+        g.m.next_multiple_of(2).max(2)
     } else {
-        g.m.div_ceil(16).clamp(1, 32)
+        g.m.div_ceil(host_threads() * 2)
+            .clamp(2, 32)
+            .next_multiple_of(2)
     };
     let prep_groups = g.m.div_ceil(prep_strip);
-    let mut prep_args = bufs.to_vec();
-    prep_args.extend([
-        Arg::count(0),
-        Arg::count(g.m),
-        Arg::count(g.n),
-        Arg::count(g.k),
-        Arg::count(prep_strip),
-        Arg::count(g.k4),
-        Arg::count(usize::from(g.turned)),
-    ]);
     let n_blocks = g.n / BLOCK;
-    let want_chunks = g.target_groups.div_ceil(n_blocks).max(1);
-    let min_chunks = g.m.div_ceil(g.max_chunk);
-    let max_chunks = g.m.div_ceil(g.min_chunk).max(min_chunks);
-    let chunks = want_chunks.clamp(min_chunks, max_chunks);
-    let chunk = g.m.div_ceil(chunks);
-    let mut gemm_args = bufs.to_vec();
-    gemm_args.extend([
-        Arg::count(1),
-        Arg::count(g.m),
-        Arg::count(g.n),
-        Arg::count(g.k),
-        Arg::count(chunk),
-        Arg::count(g.k4),
-        Arg::count(usize::from(g.turned)),
-    ]);
+    let (chunks, chunk) = plan_chunks(g.m, g.n, g.target_groups, g.min_chunk, g.max_chunk);
     vec![
         Launch {
-            args: prep_args,
+            args: make_args(0, prep_strip),
             shape: Shape::Grid {
                 across: prep_groups,
                 down: 1,
@@ -136,7 +165,7 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
             },
         },
         Launch {
-            args: gemm_args,
+            args: make_args(1, chunk),
             shape: Shape::Grid {
                 across: chunks * n_blocks,
                 down: 1,
@@ -147,8 +176,8 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
 }
 
 /// Packed `f32` words needed by prep scratch.
-fn prep_words(m: usize, k: usize) -> usize {
-    m * (k / 4 + k / BLOCK)
+fn scratch_words(m: usize, k: usize) -> usize {
+    m.next_multiple_of(2) * (k / 4) + m * (k / BLOCK)
 }
 
 /// Fused rotated or unrotated `pmul1x-f16` trellis matmul on CPU.
@@ -174,7 +203,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         max_chunk: tune.max_chunk(),
         form: d.form,
     };
-    let draft = Draft::new(kernel, reads, d.m * d.n).scratch(prep_words(d.m, d.k));
+    let draft = Draft::new(kernel, reads, d.m * d.n).scratch(scratch_words(d.m, d.k));
     Some(vec![draft])
 }
 

@@ -26,6 +26,12 @@ fn arm_int8() -> ArmInt8 {
     })
 }
 
+/// Whether ARM64 uses pair-packed SMMLA layout for `m >= 2`.
+#[inline]
+pub(crate) fn uses_smmla(m: usize) -> bool {
+    !cfg!(target_vendor = "apple") && m >= 2 && arm_int8() == ArmInt8::I8mm
+}
+
 /// Applies split-64 NEON Walsh-Hadamard transform to 32 vectors.
 #[target_feature(enable = "neon")]
 unsafe fn wht64_pair(lo: &mut [float32x4_t; 16], hi: &mut [float32x4_t; 16]) {
@@ -129,6 +135,22 @@ pub(crate) unsafe fn prep_block_neon(
             }
         }
         (amax / 127.0) * A8_STEP
+    }
+}
+
+/// Packs two 128-byte rows into SMMLA `[16 k8][16]` order.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn pack_smmla_pair(q0: &[i8; BLOCK], q1: &[i8; BLOCK], dst: &mut [u8]) {
+    // SAFETY: `q0` and `q1` hold 128B, `dst` holds 256B.
+    unsafe {
+        let p0 = q0.as_ptr();
+        let p1 = q1.as_ptr();
+        let dp = dst.as_mut_ptr().cast::<i8>();
+        for k8 in 0..16usize {
+            let v0 = vld1_s8(p0.add(k8 * 8));
+            let v1 = vld1_s8(p1.add(k8 * 8));
+            vst1q_s8(dp.add(k8 * 16), vcombine_s8(v0, v1));
+        }
     }
 }
 
@@ -392,64 +414,50 @@ unsafe fn flush_pair8(
     }
 }
 
-/// Runs ARM64 SMMLA 8x8 over one superblock.
+/// Runs ARM64 SMMLA 8x8 over one pre-packed superblock.
 #[target_feature(enable = "neon,i8mm")]
 unsafe fn run_smmla(
     panel: &[i8],
-    xq: &[i8],
-    scales: &[f32],
-    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
-    x_pack: &mut [i8],
+    xq_kb: &[i8],
+    sc_kb: &[f32],
+    (row0, rows): (usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
     let pairs = rows.div_ceil(2);
-    let xp = x_pack.as_mut_ptr();
-    for p in 0..pairs {
-        let r0 = row0 + p * 2;
-        let r1 = if p * 2 + 1 < rows { r0 + 1 } else { r0 };
-        let p0 = xq.as_ptr().wrapping_add(r0 * k + kb * BLOCK);
-        let p1 = xq.as_ptr().wrapping_add(r1 * k + kb * BLOCK);
-        for k8 in 0..16usize {
-            // SAFETY: `p0` and `p1` hold 128 bytes in `xq`.
-            unsafe {
-                let v0 = vld1_s8(p0.add(k8 * 8));
-                let v1 = vld1_s8(p1.add(k8 * 8));
-                vst1q_s8(xp.add((p * 16 + k8) * 16), vcombine_s8(v0, v1));
-            }
-        }
-    }
     let wp = panel.as_ptr();
+    let xp = xq_kb.as_ptr();
     let mut p = 0usize;
-    // SAFETY: `i8mm` enabled and `panel` / `acc` bounds validated above.
+    // SAFETY: `i8mm` enabled and `panel` / `xq_kb` / `acc` bounds validated above.
     unsafe {
         while p + 4 <= pairs {
-            smmla_pairs::<4>(wp, xp, scales, (kb, kb_cnt, row0, rows, p), acc);
+            smmla_pairs::<4>(wp, xp, sc_kb, (row0, rows, p), acc);
             p += 4;
         }
         while p < pairs {
-            smmla_pairs::<1>(wp, xp, scales, (kb, kb_cnt, row0, rows, p), acc);
+            smmla_pairs::<1>(wp, xp, sc_kb, (row0, rows, p), acc);
             p += 1;
         }
     }
 }
 
-/// Const-unrolled SMMLA microkernel over `P` row pairs (`2*P` rows).
+/// Const-unrolled SMMLA microkernel over `P` pre-packed row pairs.
 #[target_feature(enable = "neon,i8mm")]
 unsafe fn smmla_pairs<const P: usize>(
     wp: *const i8,
     xp: *const i8,
-    scales: &[f32],
-    (kb, kb_cnt, row0, rows, p): (usize, usize, usize, usize, usize),
+    sc_kb: &[f32],
+    (row0, rows, p): (usize, usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
     let sc = |r: usize| -> float32x4_t {
         if r < rows {
-            vdupq_n_f32(scales[(row0 + r) * kb_cnt + kb])
+            vdupq_n_f32(sc_kb[row0 + r])
         } else {
             vdupq_n_f32(0.0)
         }
     };
-    let ap: [*const i8; P] = std::array::from_fn(|i| xp.wrapping_add((p + i) * 256));
+    let pair0 = row0 / 2 + p;
+    let ap: [*const i8; P] = std::array::from_fn(|i| xp.wrapping_add((pair0 + i) * 256));
     let sp: [(float32x4_t, float32x4_t); P] = std::array::from_fn(|i| {
         let r = (p + i) * 2;
         (sc(r), sc(r + 1))
@@ -483,102 +491,129 @@ unsafe fn smmla_pairs<const P: usize>(
     }
 }
 
-/// Runs ARM64 SDOT over one superblock for `rows` input rows.
+/// Const-unrolled SDOT `R x 16` microkernel over one superblock.
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn run_sdot(
-    panel: &[i8],
-    xq: &[i8],
-    scales: &[f32],
-    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
+unsafe fn sdot_rows<const R: usize>(
+    wp: *const i8,
+    xq_kb: &[i8],
+    sc_kb: &[f32],
+    (row0, r): (usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
-    let wp = panel.as_ptr();
-    for (r, row_acc) in acc.iter_mut().enumerate().take(rows) {
-        let gr = row0 + r;
-        let xp = xq.as_ptr().wrapping_add(gr * k + kb * BLOCK);
-        let sv = vdupq_n_f32(scales[gr * kb_cnt + kb]);
-        let dst = row_acc.as_mut_ptr();
-        for cq in (0..32usize).step_by(4) {
-            // SAFETY: `panel` holds 32*512 bytes and `xp` holds 128 bytes.
-            unsafe {
-                let mut c0 = vdupq_n_s32(0);
-                let mut c1 = vdupq_n_s32(0);
-                let mut c2 = vdupq_n_s32(0);
-                let mut c3 = vdupq_n_s32(0);
-                let b0 = wp.add(cq * 512);
-                let b1 = wp.add((cq + 1) * 512);
-                let b2 = wp.add((cq + 2) * 512);
-                let b3 = wp.add((cq + 3) * 512);
-                for k16 in 0..8usize {
-                    let a = vld1q_s8(xp.add(k16 * 16));
-                    let o = k16 * 64;
-                    c0 = vdotq_laneq_s32::<0>(c0, vld1q_s8(b0.add(o)), a);
-                    c1 = vdotq_laneq_s32::<0>(c1, vld1q_s8(b1.add(o)), a);
-                    c2 = vdotq_laneq_s32::<0>(c2, vld1q_s8(b2.add(o)), a);
-                    c3 = vdotq_laneq_s32::<0>(c3, vld1q_s8(b3.add(o)), a);
-                    c0 = vdotq_laneq_s32::<1>(c0, vld1q_s8(b0.add(o + 16)), a);
-                    c1 = vdotq_laneq_s32::<1>(c1, vld1q_s8(b1.add(o + 16)), a);
-                    c2 = vdotq_laneq_s32::<1>(c2, vld1q_s8(b2.add(o + 16)), a);
-                    c3 = vdotq_laneq_s32::<1>(c3, vld1q_s8(b3.add(o + 16)), a);
-                    c0 = vdotq_laneq_s32::<2>(c0, vld1q_s8(b0.add(o + 32)), a);
-                    c1 = vdotq_laneq_s32::<2>(c1, vld1q_s8(b1.add(o + 32)), a);
-                    c2 = vdotq_laneq_s32::<2>(c2, vld1q_s8(b2.add(o + 32)), a);
-                    c3 = vdotq_laneq_s32::<2>(c3, vld1q_s8(b3.add(o + 32)), a);
-                    c0 = vdotq_laneq_s32::<3>(c0, vld1q_s8(b0.add(o + 48)), a);
-                    c1 = vdotq_laneq_s32::<3>(c1, vld1q_s8(b1.add(o + 48)), a);
-                    c2 = vdotq_laneq_s32::<3>(c2, vld1q_s8(b2.add(o + 48)), a);
-                    c3 = vdotq_laneq_s32::<3>(c3, vld1q_s8(b3.add(o + 48)), a);
+    let xps: [*const i8; R] =
+        std::array::from_fn(|i| xq_kb.as_ptr().wrapping_add((row0 + r + i) * BLOCK));
+    let svs: [float32x4_t; R] = std::array::from_fn(|i| vdupq_n_f32(sc_kb[row0 + r + i]));
+    for cq in (0..32usize).step_by(4) {
+        // SAFETY: `wp` holds 16 KB and `xps` hold 128B each.
+        unsafe {
+            let mut c = [[vdupq_n_s32(0); 4]; R];
+            let b0 = wp.add(cq * 512);
+            let b1 = wp.add((cq + 1) * 512);
+            let b2 = wp.add((cq + 2) * 512);
+            let b3 = wp.add((cq + 3) * 512);
+            for k16 in 0..8usize {
+                let o = k16 * 64;
+                let a: [int8x16_t; R] = std::array::from_fn(|i| vld1q_s8(xps[i].add(k16 * 16)));
+                macro_rules! step_lane {
+                    ($lane:literal, $off:expr) => {{
+                        let w0 = vld1q_s8(b0.add($off));
+                        let w1 = vld1q_s8(b1.add($off));
+                        let w2 = vld1q_s8(b2.add($off));
+                        let w3 = vld1q_s8(b3.add($off));
+                        for i in 0..R {
+                            c[i][0] = vdotq_laneq_s32::<$lane>(c[i][0], w0, a[i]);
+                            c[i][1] = vdotq_laneq_s32::<$lane>(c[i][1], w1, a[i]);
+                            c[i][2] = vdotq_laneq_s32::<$lane>(c[i][2], w2, a[i]);
+                            c[i][3] = vdotq_laneq_s32::<$lane>(c[i][3], w3, a[i]);
+                        }
+                    }};
                 }
-                let col = cq * 4;
-                vst1q_f32(
-                    dst.add(col),
-                    vfmaq_f32(vld1q_f32(dst.add(col)), vcvtq_f32_s32(c0), sv),
-                );
-                vst1q_f32(
-                    dst.add(col + 4),
-                    vfmaq_f32(vld1q_f32(dst.add(col + 4)), vcvtq_f32_s32(c1), sv),
-                );
-                vst1q_f32(
-                    dst.add(col + 8),
-                    vfmaq_f32(vld1q_f32(dst.add(col + 8)), vcvtq_f32_s32(c2), sv),
-                );
-                vst1q_f32(
-                    dst.add(col + 12),
-                    vfmaq_f32(vld1q_f32(dst.add(col + 12)), vcvtq_f32_s32(c3), sv),
-                );
+                step_lane!(0, o);
+                step_lane!(1, o + 16);
+                step_lane!(2, o + 32);
+                step_lane!(3, o + 48);
+            }
+            let col = cq * 4;
+            for i in 0..R {
+                let dst = acc[r + i].as_mut_ptr().add(col);
+                for (q, &cq_v) in c[i].iter().enumerate() {
+                    let p = dst.add(q * 4);
+                    vst1q_f32(p, vfmaq_f32(vld1q_f32(p), vcvtq_f32_s32(cq_v), svs[i]));
+                }
             }
         }
     }
 }
 
-/// Decodes and multiplies one 128x128 superblock on ARM64.
-#[allow(clippy::too_many_arguments, reason = "superblock GEMM operands")]
-pub(crate) fn run_superblock(
+/// Runs ARM64 4x16 register-blocked SDOT over one superblock.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn run_sdot(
+    panel: &[i8],
+    xq_kb: &[i8],
+    sc_kb: &[f32],
+    (row0, rows): (usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    let wp = panel.as_ptr();
+    let mut r = 0usize;
+    // SAFETY: `dotprod` enabled and panel / xq_kb bounds validated above.
+    unsafe {
+        while rows - r >= 4 {
+            sdot_rows::<4>(wp, xq_kb, sc_kb, (row0, r), acc);
+            r += 4;
+        }
+        while rows - r >= 2 {
+            sdot_rows::<2>(wp, xq_kb, sc_kb, (row0, r), acc);
+            r += 2;
+        }
+        while r < rows {
+            sdot_rows::<1>(wp, xq_kb, sc_kb, (row0, r), acc);
+            r += 1;
+        }
+    }
+}
+
+/// Decodes one 128x128 superblock into `panel` for ARM64.
+pub(crate) fn decode_superblock(
     k4: usize,
+    m: usize,
     w: &[u8],
     base_tile: usize,
-    xq: &[i8],
-    scales: &[f32],
-    dims: (usize, usize, usize, usize, usize),
-    (panel, x_pack): (&mut [i8], &mut [i8]),
-    acc: &mut [[f32; BLOCK]],
+    panel: &mut [i8],
 ) -> bool {
-    let rows = dims.4;
+    if uses_smmla(m) {
+        // SAFETY: aarch64 always supports NEON.
+        unsafe { decode_panel_smmla(k4, w, base_tile, panel) };
+        return true;
+    }
     match arm_int8() {
-        ArmInt8::I8mm if rows >= 2 => {
-            // SAFETY: `arm_int8()` detected `i8mm`.
-            unsafe {
-                decode_panel_smmla(k4, w, base_tile, panel);
-                run_smmla(panel, xq, scales, dims, x_pack, acc);
-            }
+        ArmInt8::I8mm | ArmInt8::DotProd => {
+            // SAFETY: aarch64 always supports NEON.
+            unsafe { decode_panel_sdot(k4, w, base_tile, panel) };
             true
         }
+        ArmInt8::Base => false,
+    }
+}
+
+/// Multiplies one pre-decoded 128x128 superblock on ARM64.
+pub(crate) fn run_panel(
+    m: usize,
+    panel: &[i8],
+    xq_kb: &[i8],
+    sc_kb: &[f32],
+    span: (usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) -> bool {
+    if uses_smmla(m) {
+        // SAFETY: `uses_smmla` verified `i8mm`.
+        unsafe { run_smmla(panel, xq_kb, sc_kb, span, acc) };
+        return true;
+    }
+    match arm_int8() {
         ArmInt8::I8mm | ArmInt8::DotProd => {
-            // SAFETY: `arm_int8()` detected `dotprod` (implied by `i8mm`).
-            unsafe {
-                decode_panel_sdot(k4, w, base_tile, panel);
-                run_sdot(panel, xq, scales, dims, acc);
-            }
+            // SAFETY: `arm_int8()` detected `dotprod`.
+            unsafe { run_sdot(panel, xq_kb, sc_kb, span, acc) };
             true
         }
         ArmInt8::Base => false,

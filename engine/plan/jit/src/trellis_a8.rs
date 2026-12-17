@@ -1,6 +1,7 @@
 //! Native JIT entrypoint for fused trellis A8 GEMM.
 
 use crate::runtime::{Ctx, within};
+use tessera_host::trellis_a8::{BLOCK, prep_words};
 
 /// Native host entry for `cpu_trellis_a8`.
 pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: usize) {
@@ -23,6 +24,7 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
     if m == 0 || n == 0 || k == 0 {
         return;
     }
+    let m_even = m.next_multiple_of(2);
     if phase == 0 {
         let row0 = lo.saturating_mul(tile);
         if row0 >= m {
@@ -38,9 +40,8 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
                 &*bufs.add(a[4].buf),
             )
         };
-        let kb = k / tessera_host::trellis_a8::BLOCK;
         let out_base = a[4].skip * 4;
-        let p_need = (a[4].skip + tessera_host::trellis_a8::prep_words(m, k)) * 4;
+        let p_need = (a[4].skip + prep_words(m, k)) * 4;
         let (Some(x), Some(_)) = (
             unsafe { within(xb.ptr, xb.len, (a[0].skip + row1 * k) * 4) },
             unsafe { within(pb.ptr, pb.len, p_need) },
@@ -55,25 +56,25 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
         } else {
             &[]
         };
-        // SAFETY: disjoint row slices of `xq` and `scales` within `pb`.
-        let (xq_dst, sc_dst) = unsafe {
-            (
-                std::slice::from_raw_parts_mut(pb.ptr.add(out_base + row0 * k), rows * k),
-                std::slice::from_raw_parts_mut(
-                    pb.ptr.add(out_base + m * k + row0 * kb * 4),
-                    rows * kb * 4,
-                ),
-            )
-        };
         let p = tessera_host::trellis_a8::PrepArgs {
             x_skip: a[0].skip,
             su_skip: a[2].skip,
+            m,
             k,
             row0,
             rows,
             turned,
         };
-        tessera_host::trellis_a8::prep_rows(xq_dst, sc_dst, x, suh, &p);
+        // SAFETY: `pb` bounds checked for disjoint row ranges.
+        unsafe {
+            tessera_host::trellis_a8::prep_rows(
+                pb.ptr.add(out_base),
+                pb.ptr.add(out_base + m_even * k),
+                x,
+                suh,
+                &p,
+            );
+        }
         return;
     }
     // SAFETY: buffer indices are validated by the launch planner.
@@ -85,7 +86,7 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
             &*bufs.add(a[5].buf),
         )
     };
-    let p_need = (a[4].skip + tessera_host::trellis_a8::prep_words(m, k)) * 4;
+    let p_need = (a[4].skip + prep_words(m, k)) * 4;
     let w_need = 16 + n * k * k4 / 32;
     let o_need = (a[5].skip + m * n) * 4;
     let (Some(prep), Some(w), Some(_)) = (
@@ -103,7 +104,7 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
     } else {
         &[]
     };
-    let n_blocks = n / tessera_host::trellis_a8::BLOCK;
+    let n_blocks = n / BLOCK;
     for g in lo..hi {
         let row0 = (g / n_blocks) * tile;
         if row0 >= m {

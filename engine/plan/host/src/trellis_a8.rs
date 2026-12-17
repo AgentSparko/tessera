@@ -8,6 +8,9 @@ use tessera_codegen::form::Read;
 /// Rotation and superblock channel width.
 pub const BLOCK: usize = 128;
 
+/// Bytes in one decoded `128x128` `i8` superblock panel.
+const PANEL_BYTES: usize = BLOCK * BLOCK;
+
 /// Trellis buffer header size in bytes.
 const HEAD: usize = 16;
 
@@ -130,66 +133,18 @@ pub(crate) fn decode_superblock_any(
 
 /// Packed `f32` words for `m` rows of width `k`.
 pub fn prep_words(m: usize, k: usize) -> usize {
-    m * (k / 4 + k / BLOCK)
+    m.next_multiple_of(2) * (k / 4) + m * (k / BLOCK)
 }
 
 /// Geometry for `prep_rows`.
 pub struct PrepArgs {
     pub x_skip: usize,
     pub su_skip: usize,
+    pub m: usize,
     pub k: usize,
     pub row0: usize,
     pub rows: usize,
     pub turned: bool,
-}
-
-/// Rotates and quantizes `rows` input rows from `row0`.
-pub fn prep_rows(xq_dst: &mut [u8], sc_dst: &mut [u8], x: &[u8], suh: &[u8], a: &PrepArgs) {
-    if a.rows == 0 || a.k == 0 {
-        return;
-    }
-    let kb = a.k / BLOCK;
-    let x_aligned = f32_aligned(x, a.x_skip + a.row0 * a.k, a.rows * a.k);
-    let su_aligned = if a.turned {
-        f32_aligned(suh, a.su_skip, a.k)
-    } else {
-        None
-    };
-    let mut x_tmp = [0.0f32; BLOCK];
-    let mut su_tmp = [0.0f32; BLOCK];
-    for r in 0..a.rows {
-        let gr = a.row0 + r;
-        for b in 0..kb {
-            let x_slice: &[f32] = if let Some(xf) = x_aligned {
-                &xf[r * a.k + b * BLOCK..r * a.k + (b + 1) * BLOCK]
-            } else {
-                widen_row(
-                    Read::F32,
-                    x,
-                    a.x_skip + gr * a.k + b * BLOCK,
-                    BLOCK,
-                    &mut x_tmp,
-                );
-                &x_tmp
-            };
-            let su_slice: Option<&[f32]> = if !a.turned {
-                None
-            } else if let Some(sf) = su_aligned {
-                Some(&sf[b * BLOCK..(b + 1) * BLOCK])
-            } else {
-                widen_row(Read::F32, suh, a.su_skip + b * BLOCK, BLOCK, &mut su_tmp);
-                Some(&su_tmp)
-            };
-            let mut q = [0i8; BLOCK];
-            let scale = prep_block(x_slice, su_slice, &mut q);
-            let q_off = r * a.k + b * BLOCK;
-            // SAFETY: `i8` and `u8` share layout and alignment.
-            let q_u8 = unsafe { std::slice::from_raw_parts(q.as_ptr().cast::<u8>(), BLOCK) };
-            xq_dst[q_off..q_off + BLOCK].copy_from_slice(q_u8);
-            let sc_off = (r * kb + b) * 4;
-            sc_dst[sc_off..sc_off + 4].copy_from_slice(&scale.to_le_bytes());
-        }
-    }
 }
 
 #[inline]
@@ -201,13 +156,152 @@ fn prep_block(src: &[f32], suh: Option<&[f32]>, dst_q: &mut [i8; BLOCK]) -> f32 
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA checked above.
-            return unsafe { crate::trellis_x86::prep_block_avx2(src, suh, dst_q) };
+        if let Some(scale) = crate::trellis_x86::prep_block_x86(src, suh, dst_q) {
+            return scale;
         }
     }
     #[allow(unreachable_code)]
     prep_scalar(src, suh, dst_q)
+}
+
+/// Resolves the `b`-th 128-wide `suh` slice, widening if unaligned.
+fn su_slice<'a>(
+    turned: bool,
+    su_aligned: Option<&'a [f32]>,
+    suh: &[u8],
+    su_skip: usize,
+    b: usize,
+    tmp: &'a mut [f32; BLOCK],
+) -> Option<&'a [f32]> {
+    if !turned {
+        None
+    } else if let Some(sf) = su_aligned {
+        Some(&sf[b * BLOCK..(b + 1) * BLOCK])
+    } else {
+        widen_row(Read::F32, suh, su_skip + b * BLOCK, BLOCK, tmp);
+        Some(&tmp[..])
+    }
+}
+
+/// Quantizes one 128-wide block and writes its scale.
+#[allow(clippy::too_many_arguments, reason = "row block prep operands")]
+#[inline]
+unsafe fn prep_one_block(
+    x: &[u8],
+    x_aligned: Option<&[f32]>,
+    suh: &[u8],
+    su_aligned: Option<&[f32]>,
+    a: &PrepArgs,
+    r: usize,
+    b: usize,
+    x_tmp: &mut [f32; BLOCK],
+    su_tmp: &mut [f32; BLOCK],
+    sc_ptr: *mut u8,
+) -> [i8; BLOCK] {
+    let gr = a.row0 + r;
+    let src: &[f32] = if let Some(xf) = x_aligned {
+        &xf[r * a.k + b * BLOCK..r * a.k + (b + 1) * BLOCK]
+    } else {
+        widen_row(Read::F32, x, a.x_skip + gr * a.k + b * BLOCK, BLOCK, x_tmp);
+        &x_tmp[..]
+    };
+    let su = su_slice(a.turned, su_aligned, suh, a.su_skip, b, su_tmp);
+    let mut q = [0i8; BLOCK];
+    let scale = prep_block(src, su, &mut q);
+    let sc_off = (b * a.m + gr) * 4;
+    // SAFETY: caller ensures disjoint row slices inside `sc_ptr`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(scale.to_le_bytes().as_ptr(), sc_ptr.add(sc_off), 4);
+    }
+    q
+}
+
+/// Rotates and quantizes `rows` input rows from `row0`.
+#[allow(clippy::missing_safety_doc, reason = "disjoint prep tile writes")]
+pub unsafe fn prep_rows(xq_ptr: *mut u8, sc_ptr: *mut u8, x: &[u8], suh: &[u8], a: &PrepArgs) {
+    if a.rows == 0 || a.k == 0 {
+        return;
+    }
+    let kb = a.k / BLOCK;
+    let m_even = a.m.next_multiple_of(2);
+    let x_aligned = f32_aligned(x, a.x_skip + a.row0 * a.k, a.rows * a.k);
+    let su_aligned = if a.turned {
+        f32_aligned(suh, a.su_skip, a.k)
+    } else {
+        None
+    };
+    let mut x_tmp = [0.0f32; BLOCK];
+    let mut su_tmp = [0.0f32; BLOCK];
+    #[cfg(target_arch = "aarch64")]
+    if crate::trellis_neon::uses_smmla(a.m) {
+        debug_assert!(a.row0.is_multiple_of(2));
+        let pairs = a.rows.div_ceil(2);
+        let pair0 = a.row0 / 2;
+        let m_pairs = m_even / 2;
+        for p in 0..pairs {
+            let r0 = p * 2;
+            let has_r1 = r0 + 1 < a.rows;
+            for b in 0..kb {
+                // SAFETY: caller validates `sc_ptr` and `xq_ptr` bounds.
+                unsafe {
+                    let q0 = prep_one_block(
+                        x,
+                        x_aligned,
+                        suh,
+                        su_aligned,
+                        a,
+                        r0,
+                        b,
+                        &mut x_tmp,
+                        &mut su_tmp,
+                        sc_ptr,
+                    );
+                    let q1 = if has_r1 {
+                        prep_one_block(
+                            x,
+                            x_aligned,
+                            suh,
+                            su_aligned,
+                            a,
+                            r0 + 1,
+                            b,
+                            &mut x_tmp,
+                            &mut su_tmp,
+                            sc_ptr,
+                        )
+                    } else {
+                        q0
+                    };
+                    let dst_off = (b * m_pairs + pair0 + p) * 256;
+                    let dst = std::slice::from_raw_parts_mut(xq_ptr.add(dst_off), 256);
+                    crate::trellis_neon::pack_smmla_pair(&q0, &q1, dst);
+                }
+            }
+        }
+        return;
+    }
+    for r in 0..a.rows {
+        let gr = a.row0 + r;
+        for b in 0..kb {
+            // SAFETY: caller ensures disjoint row slices inside `xq_ptr` and `sc_ptr`.
+            unsafe {
+                let q = prep_one_block(
+                    x,
+                    x_aligned,
+                    suh,
+                    su_aligned,
+                    a,
+                    r,
+                    b,
+                    &mut x_tmp,
+                    &mut su_tmp,
+                    sc_ptr,
+                );
+                let q_off = (b * m_even + gr) * BLOCK;
+                std::ptr::copy_nonoverlapping(q.as_ptr().cast::<u8>(), xq_ptr.add(q_off), BLOCK);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -217,6 +311,10 @@ fn store_block(acc: &[f32; BLOCK], svh: Option<&[f32]>, dst: &mut [f32]) {
         return;
     };
     crate::hadamard::wht128_at(crate::simd::Level::best(), acc, sv, dst, 2);
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
 /// Geometry for one `(row_strip, n_block)` GEMM task.
@@ -238,36 +336,27 @@ pub struct GemmArgs {
 struct GemmScratch {
     acc: Vec<[f32; BLOCK]>,
     panel: Vec<i8>,
-    w_sum: Vec<i32>,
-    x_pack: Vec<i8>,
+    w_bias: Vec<i32>,
 }
 
 thread_local! {
     static GEMM_SCRATCH: RefCell<GemmScratch> = RefCell::new(GemmScratch::default());
 }
 
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
-}
-
-/// Scalar superblock multiply-accumulate into `acc`.
-fn scalar_superblock(
-    k4: usize,
-    w: &[u8],
-    base_tile: usize,
-    xq: &[i8],
-    scales: &[f32],
-    (k, kb_idx, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
+/// Scalar superblock multiply-accumulate from a row-major `[128][128]` panel.
+fn scalar_panel(
+    panel: &[i8],
+    xq_kb: &[i8],
+    sc_kb: &[f32],
+    (row0, rows): (usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
-    let mut panel = [[0i8; BLOCK]; BLOCK];
-    decode_superblock_any(k4, w, base_tile, &mut panel);
     for (r, out_r) in acc.iter_mut().enumerate().take(rows) {
         let gr = row0 + r;
-        let xr = &xq[gr * k + kb_idx * BLOCK..gr * k + (kb_idx + 1) * BLOCK];
-        let s = scales[gr * kb_cnt + kb_idx];
+        let xr = &xq_kb[gr * BLOCK..(gr + 1) * BLOCK];
+        let s = sc_kb[gr];
         for c in 0..BLOCK {
-            let wr = &panel[c];
+            let wr = &panel[c * BLOCK..(c + 1) * BLOCK];
             let mut sum = 0i32;
             for kk in 0..BLOCK {
                 sum += i32::from(xr[kk]) * i32::from(wr[kk]);
@@ -283,19 +372,15 @@ pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: 
     if a.rows == 0 || a.k == 0 || a.n == 0 {
         return;
     }
-    let inp = read_u32(w, 0) as usize;
-    let out_dim = read_u32(w, 4) as usize;
-    let side = read_u32(w, 8);
-    assert!(
-        inp == a.k && out_dim == a.n,
-        "trellis header shape mismatch"
-    );
     let kb_cnt = a.k / BLOCK;
+    let m_even = a.m.next_multiple_of(2);
     let prep_base = a.prep_skip * 4;
-    let xq_u8 = &prep[prep_base..prep_base + a.m * a.k];
+    let xq_bytes = m_even * a.k;
+    let xq_u8 = &prep[prep_base..prep_base + xq_bytes];
     // SAFETY: `i8` and `u8` have identical layout.
-    let xq = unsafe { std::slice::from_raw_parts(xq_u8.as_ptr().cast::<i8>(), a.m * a.k) };
-    let sc_bytes = &prep[prep_base + a.m * a.k..prep_base + a.m * a.k + a.m * kb_cnt * 4];
+    let xq = unsafe { std::slice::from_raw_parts(xq_u8.as_ptr().cast::<i8>(), xq_bytes) };
+    let sc_start = prep_base + xq_bytes;
+    let sc_bytes = &prep[sc_start..sc_start + a.m * kb_cnt * 4];
     let mut sc_owned = Vec::new();
     // SAFETY: f32 has no invalid bit patterns.
     let (sh, sb, st) = unsafe { sc_bytes.align_to::<f32>() };
@@ -311,6 +396,13 @@ pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: 
         );
         &sc_owned
     };
+    let inp = read_u32(w, 0) as usize;
+    let out_dim = read_u32(w, 4) as usize;
+    let side = read_u32(w, 8);
+    assert!(
+        inp == a.k && out_dim == a.n,
+        "trellis header shape mismatch"
+    );
     let input_side = (side & 0xFFFF) == INPUT_SIDE;
     let sv_aligned = if a.turned {
         f32_aligned(svh, a.sv_skip + a.nb * BLOCK, BLOCK)
@@ -330,64 +422,71 @@ pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: 
         let mut sc = cell.borrow_mut();
         sc.acc.clear();
         sc.acc.resize(a.rows, [0.0f32; BLOCK]);
-        let panel_len = BLOCK * BLOCK;
-        if sc.panel.len() < panel_len {
-            sc.panel.resize(panel_len, 0);
+        if sc.panel.len() < PANEL_BYTES {
+            sc.panel.resize(PANEL_BYTES, 0);
         }
-        if sc.w_sum.len() < BLOCK {
-            sc.w_sum.resize(BLOCK, 0);
-        }
-        let need_x = a.rows.next_multiple_of(2) * BLOCK;
-        if sc.x_pack.len() < need_x {
-            sc.x_pack.resize(need_x, 0);
+        if sc.w_bias.len() < BLOCK {
+            sc.w_bias.resize(BLOCK, 0);
         }
         let sc = &mut *sc;
+        let span = (a.row0, a.rows);
         for kb in 0..kb_cnt {
+            let xq_kb = &xq[kb * m_even * BLOCK..(kb + 1) * m_even * BLOCK];
+            let sc_kb = &scales[kb * a.m..(kb + 1) * a.m];
             let base_tile = if input_side {
                 kb * (out_dim / 2) + 64 * a.nb
             } else {
                 a.nb * (inp / 2) + 64 * kb
             };
             #[cfg(target_arch = "aarch64")]
+            let decoded = crate::trellis_neon::decode_superblock(
+                a.k4,
+                a.m,
+                w,
+                base_tile,
+                &mut sc.panel[..PANEL_BYTES],
+            );
+            #[cfg(target_arch = "x86_64")]
+            let decoded = crate::trellis_x86::decode_superblock(
+                a.k4,
+                w,
+                base_tile,
+                &mut sc.panel[..PANEL_BYTES],
+                &mut sc.w_bias[..BLOCK],
+            );
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            let decoded = false;
+            if !decoded {
+                let mut tmp = [[0i8; BLOCK]; BLOCK];
+                decode_superblock_any(a.k4, w, base_tile, &mut tmp);
+                for (c, col) in tmp.iter().enumerate() {
+                    sc.panel[c * BLOCK..(c + 1) * BLOCK].copy_from_slice(col);
+                }
+            }
+            let panel_ref = &sc.panel[..PANEL_BYTES];
+            let bias_ref = &sc.w_bias[..BLOCK];
+            #[cfg(target_arch = "aarch64")]
             {
-                if crate::trellis_neon::run_superblock(
-                    a.k4,
-                    w,
-                    base_tile,
-                    xq,
-                    scales,
-                    (a.k, kb, kb_cnt, a.row0, a.rows),
-                    (&mut sc.panel[..panel_len], &mut sc.x_pack[..need_x]),
-                    &mut sc.acc,
-                ) {
+                let _ = bias_ref;
+                if crate::trellis_neon::run_panel(a.m, panel_ref, xq_kb, sc_kb, span, &mut sc.acc) {
                     continue;
                 }
             }
             #[cfg(target_arch = "x86_64")]
             {
-                if crate::trellis_x86::run_superblock(
-                    a.k4,
-                    w,
-                    base_tile,
-                    xq,
-                    scales,
-                    (a.k, kb, kb_cnt, a.row0, a.rows),
-                    (&mut sc.panel[..panel_len], &mut sc.w_sum[..BLOCK]),
+                if crate::trellis_x86::run_panel(
+                    panel_ref,
+                    bias_ref,
+                    xq_kb,
+                    sc_kb,
+                    span,
                     &mut sc.acc,
                 ) {
                     continue;
                 }
             }
             #[allow(unreachable_code)]
-            scalar_superblock(
-                a.k4,
-                w,
-                base_tile,
-                xq,
-                scales,
-                (a.k, kb, kb_cnt, a.row0, a.rows),
-                &mut sc.acc,
-            );
+            scalar_panel(panel_ref, xq_kb, sc_kb, span, &mut sc.acc);
         }
         let mut out_tmp = [0.0f32; BLOCK];
         for r in 0..a.rows {
@@ -463,18 +562,21 @@ pub(crate) fn exec_run(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
             )
         };
         let out_base = p_skip * 4;
-        let q_bytes = m * k;
+        let q_bytes = m.next_multiple_of(2) * k;
         let sc_bytes = m * (k / BLOCK) * 4;
-        let (xq_dst, sc_rest) = buffers[p_at][out_base..].split_at_mut(q_bytes);
+        assert!(out_base + q_bytes + sc_bytes <= buffers[p_at].len());
+        let p_ptr = buffers[p_at].as_mut_ptr();
         let a = PrepArgs {
             x_skip,
             su_skip,
+            m,
             k,
             row0: 0,
             rows: m,
             turned: turned != 0,
         };
-        prep_rows(xq_dst, &mut sc_rest[..sc_bytes], x, s, &a);
+        // SAFETY: `p_ptr` bounds checked above for `xq` and `sc` slices.
+        unsafe { prep_rows(p_ptr.add(out_base), p_ptr.add(out_base + q_bytes), x, s, &a) };
         return;
     }
     assert!(o_at != p_at && o_at != w_at && (turned == 0 || o_at != sv_at));
