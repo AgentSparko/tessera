@@ -156,6 +156,9 @@ fn entry(t: &TrellisMetal) -> &'static str {
     if t.book == MUL1_F16_BOOK {
         return DENSE_M1F[tier];
     }
+    if tier == 10 && (t.epi != 0 || t.rot_out) {
+        return DENSE_GEN[tier];
+    }
     let set = DENSE
         .iter()
         .find(|&&(book, k2, _)| book == t.book && k2 == t.bits);
@@ -174,7 +177,7 @@ fn smem_bytes(
         m.min(4) * 128 * 4 + usize::from(book == 1 && m == 8) * 2048
     } else {
         let bm = tile_rows(m, n, mid_rows, pf32_max_rows, tile_goal);
-        let xs_stride = if bm == 64 { 68 } else { 132 };
+        let xs_stride = if bm == 64 { 72 } else { 132 };
         (bm * xs_stride + 8 * 16 * 18) * 2
     }
 }
