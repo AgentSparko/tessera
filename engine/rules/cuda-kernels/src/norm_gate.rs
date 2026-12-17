@@ -2,10 +2,11 @@
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
-use tessera_graph::Order;
-use tessera_lower::form::{plain, writable};
+use tessera_graph::{Order, Stage};
+use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 tessera_device::device_module!(
@@ -351,3 +352,165 @@ fn propose_post(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 rocm_rule!("norm_gate_rocm", check = propose_rocm);
 cuda_rule!("cuda_ssm_gate_norm", propose_post);
+
+tessera_kernel_registry::knob_table! {
+    kernel "norm_post_cuda" as NormPostTune;
+    enable = 1, knob 0..=1;
+    small_rows = 64, knob 0..=512;
+}
+
+/// Fused CUDA pre-scale, RMSNorm, residual add, and scalar multiply.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = ["scale_norm_cuda", "norm_post_cuda", "norm_add_cuda", "norm_add_scale_cuda"]
+        [usize::from(self.flags & 64 != 0) * 2 + usize::from(self.flags & 128 != 0)],
+    sizes = [self.dims[0], self.dims[1], usize::from(self.small)],
+    work = self.dims[0] * self.dims[1],
+    guess = GUESS * 0.2,
+    order = Order::PerConfig,
+    accepts = resid_accepts(self.flags, input, form),
+    emits = form_bf16(form) == Some(flag_bf16(self.flags, 4)),
+    needs = PORT.module.needs(0, [4, 1][usize::from(self.small)] * WARP_LANES),
+    source = with_cuda_define(
+        with_cuda_define(
+            PORT.source(self.tune, ["ng_resid_w4", "ng_resid_w1"][usize::from(self.small)]),
+            "NG_POST_SLOTS",
+            slot_tier(self.dims[1], 128),
+        ),
+        "NG_RESID_FLAGS",
+        self.flags as usize,
+    ),
+    launches = resid_launches,
+    load = resid_load,
+    load_key = load_key((self.dims, self.small, self.flags, self.tune)),
+    pdl,
+)]
+struct NormPostCuda {
+    dims: [usize; 2],
+    small: bool,
+    vals: [f32; 2],
+    /// Bits 0..4 hold BF16 flags, bits 5..7 hold feature flags.
+    flags: u8,
+    tune: base::Tune,
+}
+
+fn resid_accepts(f: u8, i: usize, form: &dyn Stored) -> bool {
+    let bit = match (i, f & 64 != 0, f & 128 != 0) {
+        (0 | 1, ..) => i as u8,
+        (2, true, _) => 2,
+        (2, false, true) | (3, true, true) => 3,
+        _ => return false,
+    };
+    form_bf16(form) == Some(flag_bf16(f, bit))
+}
+
+fn resid_load(k: &NormPostCuda, _: usize) -> Option<Load> {
+    let ([r, wd], w, f) = (k.dims, [4, 1][usize::from(k.small)], k.flags);
+    let e = r * wd;
+    let mut reads = vec![flag_bytes(f, 0, e), flag_bytes(f, 1, wd)];
+    reads.extend((f & 64 != 0).then(|| flag_bytes(f, 2, e)));
+    reads.extend((f & 128 != 0).then(|| flag_bytes(f, 3, 1)));
+    let (group, threads) = (w * WARP_LANES, r.div_ceil(w) * w * WARP_LANES);
+    let (trips, written, flight) = ((wd / 128).max(1) as f64, flag_bytes(f, 4, e), 128.0);
+    Some(Load {
+        threads,
+        group,
+        trips,
+        reads,
+        written,
+        flight,
+        ..Load::default()
+    })
+}
+
+fn resid_launches(k: &NormPostCuda, s: &Step) -> Vec<Launch> {
+    let ([r, wd], f, w) = (k.dims, k.flags, [4, 1][usize::from(k.small)]);
+    let (a, c) = (usize::from(f & 64 != 0), f & 128 != 0);
+    let idx = [0, 1, a * 2, if c { 2 + a } else { 0 }];
+    let mut args: Vec<Arg> = idx.map(|i| s.read(i)).into();
+    args.extend([s.out(), Arg::value(&k.vals[0]), Arg::value(&k.vals[1])]);
+    args.extend([r, wd].map(Arg::count));
+    let shape = Shape::grid((r.div_ceil(w), 1), w * WARP_LANES);
+    vec![Launch { args, shape }]
+}
+
+fn propose_resid(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (node, elems) = (tree.node(at), tree.elements(at));
+    let width = *node.shape.last()?;
+    if width == 0 || !width.is_multiple_of(4) || elems == 0 || !elems.is_multiple_of(width) {
+        return None;
+    }
+    let rows = elems / width;
+    let _ = (u32::try_from(rows).ok()?, u32::try_from(width).ok()?);
+    let (ob, target) = (form_bf16(writable(node.form))?, plan_target(tree, rows));
+    let pt = NormPostTune::at(&tree.knobs, target);
+    if pt.enable() == 0 {
+        return None;
+    }
+    let free = |t| !tree.root(t) && !tree.outputs.iter().any(|(o, _)| *o == t) && !tree.appends(t);
+    let rms = |t: T| -> Option<(T, T, f32, Option<f32>)> {
+        let n = tree.node(t);
+        let (Term::Stage(Stage::RmsNorm { eps }), &[mut y, wt]) = (&n.term, &n.args[..]) else {
+            return None;
+        };
+        let sz = [tree.elements(t), tree.elements(y), tree.elements(wt)];
+        if n.shape.last() != Some(&width) || sz != [elems, elems, width] {
+            return None;
+        }
+        let mut ins = None;
+        let yn = tree.node(y);
+        if free(y)
+            && let (Term::Stage(Stage::Scale(by)), &[u]) = (&yn.term, &yn.args[..])
+            && tree.elements(u) == elems
+            && form_bf16(tree.node(u).form).is_some()
+        {
+            (y, ins) = (u, Some(*by));
+        }
+        Some((y, wt, *eps, ins))
+    };
+    let (core, sc_t) = match (&node.term, &node.args[..]) {
+        (Term::Stage(Stage::Mul), &[a, b]) => {
+            let mut p = [(a, b), (b, a)].into_iter();
+            let (u, v) =
+                p.find(|&(u, v)| tree.elements(v) == 1 && tree.elements(u) == elems && free(u))?;
+            (u, Some(v))
+        }
+        (Term::Stage(Stage::Mul), _) => return None,
+        _ => (at, None),
+    };
+    let cn = tree.node(core);
+    let (y, w, eps, ins, res_t) = match (&cn.term, &cn.args[..]) {
+        (Term::Stage(Stage::Add), &[a, b]) => [(a, b), (b, a)].into_iter().find_map(|(u, v)| {
+            (free(u) && tree.elements(v) == elems)
+                .then(|| rms(u).map(|r| (r.0, r.1, r.2, r.3, Some(v))))
+                .flatten()
+        })?,
+        _ => {
+            let (y, w, e, s) = rms(core)?;
+            (s.is_some() || sc_t.is_some()).then_some((y, w, e, s, None))?
+        }
+    };
+    let bf = |t: Option<T>| t.map_or(Some(false), |x| form_bf16(tree.node(x).form));
+    let mut flags = u8::from(ob) << 4 | u8::from(ins.is_some()) << 5;
+    flags |= u8::from(res_t.is_some()) << 6 | u8::from(sc_t.is_some()) << 7;
+    for (i, b) in [bf(Some(y))?, bf(Some(w))?, bf(res_t)?, bf(sc_t)?]
+        .into_iter()
+        .enumerate()
+    {
+        flags |= u8::from(b) << i;
+    }
+    let dims = [rows, width];
+    let (small, vals) = (rows <= pt.small_rows(), [eps, ins.unwrap_or(1.0)]);
+    let tune = PORT.tune(&tree.knobs, &target);
+    let k = NormPostCuda {
+        dims,
+        small,
+        vals,
+        flags,
+        tune,
+    };
+    let reads = [y, w].into_iter().chain(res_t).chain(sc_t).map(Read::Node);
+    Some(vec![Draft::new(k, reads, elems)])
+}
+
+cuda_rule!("norm_post_cuda", propose_resid);

@@ -28,8 +28,11 @@ using namespace tessera;
 #ifndef NG_SLOTS
 #define NG_SLOTS 0
 #endif
-#ifndef NG_POST_SLOTS
+#if !defined(NG_POST_SLOTS)
 #define NG_POST_SLOTS 4
+#endif
+#if !defined(NG_RESID_FLAGS)
+#define NG_RESID_FLAGS 0
 #endif
 
 namespace {
@@ -91,23 +94,22 @@ TESSERA_FN float4 ng_load_w4(const void* w, u32 col, bool bf16) {
     if (bf16) return ng_unpack_bf16x4(ng_ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(w) + col)));
     return ng_ldg(reinterpret_cast<const float4*>(static_cast<const float*>(w) + col));
 }
-TESSERA_FN void ng_store4(void* p, u64 off, float4 v, bool bf16) {
+TESSERA_FN void ng_store4(void* p, u64 off, float4 v, bool bf16, bool cs = true) {
     if (bf16) {
         u32 lo = prim::to_bf16x2(v.x, v.y), hi = prim::to_bf16x2(v.z, v.w);
         auto* q = reinterpret_cast<uint2*>(static_cast<u16*>(p) + off);
 #if defined(TESSERA_CUDA) && NG_FAST_PATH
-        asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(q), "r"(lo), "r"(hi));
-#else
-        *q = make_uint2(lo, hi);
+        if (cs) { asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(q), "r"(lo), "r"(hi)); return; }
 #endif
+        *q = make_uint2(lo, hi);
     } else {
         auto* q = reinterpret_cast<float4*>(static_cast<float*>(p) + off);
 #if defined(TESSERA_CUDA) && NG_FAST_PATH
-        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(q), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
-#else
-        *q = v;
+        if (cs) { asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(q), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)); return; }
 #endif
+        *q = v;
     }
+    (void)cs;
 }
 
 TESSERA_FN float4 ng_apply4(float4 xv, float4 wv, float4 zv, float inv, u32 silu) {
@@ -283,6 +285,17 @@ TESSERA_FN float4 ng_post_eval4(
                        yv.z * ng_gate_val(gv.z, silu), yv.w * ng_gate_val(gv.w, silu));
 }
 
+template <typename EvFn, typename PutFn>
+TESSERA_FN void ng_stream_f4(u32 lane, u32 width, float inv_w, float eps, EvFn ev, PutFn put) {
+    float ss = 0.0f, pre = 0.0f;
+    for (u32 c = lane << 2u; c < width; c += 128u) ss = ng_ss4(ev(c), ss);
+    float inv = ng_rms_inv(
+        ss, inv_w, eps, pre,
+        [&] { float m = 0.0f; for (u32 c = lane << 2u; c < width; c += 128u) m = ng_maxf(m, ng_absmax4(ev(c))); return m; },
+        [&](float a) { float s2 = 0.0f; for (u32 c = lane << 2u; c < width; c += 128u) s2 = ng_ss4(ng_div4(ev(c), a), s2); return s2; });
+    for (u32 c = lane << 2u; c < width; c += 128u) { float4 v = ev(c); put(c, pre != 0.0f ? ng_div4(v, pre) : v, inv); }
+}
+
 template <u32 BLOCK_WARPS>
 TESSERA_FN void ng_post_row(
     const void* __restrict__ scan, const void* __restrict__ x, const void* __restrict__ d,
@@ -294,7 +307,7 @@ TESSERA_FN void ng_post_row(
     u32 g0 = grp * width, hd_shift = ((head_dim & (head_dim - 1u)) == 0u) ? (31u - __clz(head_dim)) : 0u;
     u64 base = u64(row) * (u64(groups) * u64(width)) + u64(g0);
     bool wb = (flags & 2u) != 0u, ob = (flags & 128u) != 0u;
-    float inv_w = 1.0f / static_cast<float>(width), pre = 0.0f;
+    float inv_w = 1.0f / static_cast<float>(width);
     auto ev = [&](u32 c) { return ng_post_eval4(scan, x, d, g, base, g0, c, head_dim, hd_shift, flags); };
     auto put = [&](u32 c, float4 v, float inv) {
         float4 wv = ng_load_w4(w, g0 + c, wb);
@@ -303,13 +316,42 @@ TESSERA_FN void ng_post_row(
 #if NG_POST_SLOTS > 0
     if (width <= u32(NG_POST_SLOTS) * 128u) { ng_cached_f4<u32(NG_POST_SLOTS)>(lane, width, inv_w, eps, ev, put); return; }
 #endif
-    float ss = 0.0f;
-    for (u32 c = lane << 2u; c < width; c += 128u) ss = ng_ss4(ev(c), ss);
-    float inv = ng_rms_inv(
-        ss, inv_w, eps, pre,
-        [&] { float m = 0.0f; for (u32 c = lane << 2u; c < width; c += 128u) m = ng_maxf(m, ng_absmax4(ev(c))); return m; },
-        [&](float a) { float s2 = 0.0f; for (u32 c = lane << 2u; c < width; c += 128u) s2 = ng_ss4(ng_div4(ev(c), a), s2); return s2; });
-    for (u32 c = lane << 2u; c < width; c += 128u) { float4 v = ev(c); put(c, pre != 0.0f ? ng_div4(v, pre) : v, inv); }
+    ng_stream_f4(lane, width, inv_w, eps, ev, put);
+}
+
+template <u32 BLOCK_WARPS>
+TESSERA_FN void ng_resid_row(
+    const void* __restrict__ y, const void* __restrict__ w, const void* __restrict__ res,
+    const void* __restrict__ sc, void* __restrict__ out, float eps, float in_scale, u32 rows,
+    u32 width) {
+    u32 row = blockIdx.x * BLOCK_WARPS + (threadIdx.x >> 5u), lane = threadIdx.x & 31u;
+    if (row >= rows) return;
+    constexpr u32 F = NG_RESID_FLAGS;
+    constexpr bool YB = F & 1u, WB = F & 2u, RB = F & 4u, SB = F & 8u, OB = F & 16u;
+    constexpr bool HAS_IN = F & 32u, HAS_ADD = F & 64u, HAS_SC = F & 128u;
+    u64 base = u64(row) * width;
+    float out_s = 1.0f, inv_w = 1.0f / static_cast<float>(width);
+    if constexpr (HAS_SC) out_s = SB ? prim::from_bf16(*static_cast<const u16*>(sc)) : *static_cast<const float*>(sc); else (void)sc;
+    auto ev = [&](u32 c) {
+        float4 v = ng_load4(y, base + c, YB, true);
+        if constexpr (HAS_IN) return make_float4(v.x * in_scale, v.y * in_scale, v.z * in_scale, v.w * in_scale); else { (void)in_scale; return v; }
+    };
+    auto put = [&](u32 c, float4 v, float inv) {
+        float4 wv = ng_load_w4(w, c, WB), o = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+        if constexpr (HAS_ADD) { float4 r = ng_load4(res, base + c, RB, true); o.x += r.x; o.y += r.y; o.z += r.z; o.w += r.w; } else (void)res;
+        if constexpr (HAS_SC) { o.x *= out_s; o.y *= out_s; o.z *= out_s; o.w *= out_s; }
+        ng_store4(out, base + c, o, OB, false);
+    };
+#if NG_POST_SLOTS > 0
+    float4 buf[NG_POST_SLOTS]; float ss = 0.0f;
+#pragma unroll
+    for (u32 t = 0u; t < u32(NG_POST_SLOTS); t++) { u32 c = (t << 7u) + (lane << 2u); if (c < width) { buf[t] = ev(c); ss = ng_ss4(buf[t], ss); } }
+    float inv = rsqrtf(ng_warp_reduce(ss) * inv_w + eps);
+#pragma unroll
+    for (u32 t = 0u; t < u32(NG_POST_SLOTS); t++) { u32 c = (t << 7u) + (lane << 2u); if (c < width) put(c, buf[t], inv); }
+#else
+    ng_stream_f4(lane, width, inv_w, eps, ev, put);
+#endif
 }
 #endif
 
@@ -344,6 +386,16 @@ NG_ENTRY(ng_w4_mixed, 4u, NG_W4_THREADS, NG_W4_MIN_GROUPS, (mode & 2u) != 0u, (m
 NG_POST_ENTRY(ng_post_w1, 1u, NG_W1_THREADS, NG_W1_MIN_GROUPS)
 NG_POST_ENTRY(ng_post_w4, 4u, NG_W4_THREADS, NG_W4_MIN_GROUPS)
 #undef NG_POST_ENTRY
+#define NG_RESID_ENTRY(NAME, WARPS, TH, MG)                                                        \
+    extern "C" __global__ NG_BOUNDS(TH, MG) void NAME(                                             \
+        const void* y, const void* w, const void* res, const void* sc, void* out, float eps,       \
+        float in_scale, u32 rows, u32 width) {                                                     \
+        TESSERA_PDL();                                                                             \
+        ng_resid_row<WARPS>(y, w, res, sc, out, eps, in_scale, rows, width);                       \
+    }
+NG_RESID_ENTRY(ng_resid_w1, 1u, NG_W1_THREADS, NG_W1_MIN_GROUPS)
+NG_RESID_ENTRY(ng_resid_w4, 4u, NG_W4_THREADS, NG_W4_MIN_GROUPS)
+#undef NG_RESID_ENTRY
 #endif
 
 #undef NG_ENTRY

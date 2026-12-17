@@ -723,3 +723,56 @@ fn bf16_rne_and_sat() {
     assert_eq!((hyp[0], hyp[1]), (1.0, 1.015_625));
     assert!(hyp[2].is_infinite() && hyp[2].is_sign_positive() && max_abs_diff(&g0, &p0) <= 2e-2);
 }
+
+/// Fused pre-scale, RMSNorm, residual add, and scalar multiply parity.
+#[test]
+fn norm_post_cuda_parity() {
+    use tessera_graph::{Dim, DimName::Hidden, EntryKind, Role};
+    use tessera_testkit::graphs::floats;
+    use tessera_trace::{Model, Norm, Scalar, Weights, declare};
+    #[derive(Weights)]
+    struct Pw {
+        #[shape(Hidden)]
+        w: Norm,
+        #[shape()]
+        s: Scalar,
+    }
+    let Some(s) = cuda() else { return };
+    let mut rng = Noise(9057);
+    let dev = Device::guess(&s).pinned(bf16_io(Pins::default()));
+    let d0 = dev.clone().without("norm_post_cuda");
+    let fp = || floats([Rows, Hidden]);
+    for (mode, rows, w, want_k) in [
+        (0u8, 128, 512, "norm_add_scale_cuda"),
+        (1, 16, 512, "norm_add_cuda"),
+        (2, 130, 512, "scale_norm_cuda"),
+        (0, 73, 2048, "norm_add_scale_cuda"),
+    ] {
+        let dims = vec![
+            Dim::bounded(Rows, rows as u64),
+            Dim::fixed(Hidden, w as u64),
+        ];
+        let m = Model::new(dims);
+        let pw: Pw = declare(&m);
+        let [y, res] = m.entry(EntryKind::Forward, [fp(), fp()]);
+        let out = match mode {
+            0 => res.add(&y.rms_norm(&pw.w, 1e-6)).mul_scalar(&pw.s),
+            1 => res.add(&y.rms_norm(&pw.w, 1e-6)),
+            _ => y.scale((w as f32).powf(-0.5)).rms_norm(&pw.w, 1e-6),
+        };
+        let g = m.finish([(Role::Logits, &out)]);
+        let d = [(Rows, rows as u64)];
+        let p1 = lower(&g, 0, &d, &dev).unwrap();
+        let p0 = lower(&g, 0, &d, &d0).unwrap();
+        assert!(p1.steps.iter().any(|st| st.kernel.name() == want_k));
+        let ws = [rng.scaled(&[w], false, 1.0), rng.scaled(&[1], false, 0.5)];
+        let x = rng.scaled(&[rows, w], false, 1.0);
+        let xs = [x.clone(), x];
+        let wn = &ws[..1 + usize::from(mode == 0)];
+        let (a, b) = (
+            to_f32(&exec(p1, wn, &xs, &s)[0]),
+            to_f32(&exec(p0, wn, &xs, &s)[0]),
+        );
+        assert!(max_abs_diff(&a, &b) <= 2e-2);
+    }
+}
