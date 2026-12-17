@@ -2,6 +2,7 @@
 
 mod attend;
 mod conv;
+mod elemwise;
 mod expr;
 mod gated_act;
 #[cfg(test)]

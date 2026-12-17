@@ -5,6 +5,9 @@ pub mod attend_tiled;
 #[cfg(test)]
 mod attend_tiled_test;
 pub mod conv;
+pub mod elemwise;
+#[cfg(test)]
+mod elemwise_test;
 pub mod exec;
 pub mod gated_act;
 #[cfg(test)]

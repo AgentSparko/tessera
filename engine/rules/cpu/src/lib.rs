@@ -6,6 +6,7 @@ mod dense;
 #[cfg(test)]
 mod dense_test;
 mod dwconv;
+mod elemwise;
 mod gated_act;
 mod hadamard;
 mod near;
