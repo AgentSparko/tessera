@@ -247,6 +247,29 @@ TESSERA_FN u32 bf16_swizzle(u32 idx) {
     return (BK >= 64u) ? ((idx & 7u) << 3u) : (((idx >> 1u) & 3u) << 3u);
 }
 
+// Packs two finite-clamped floats as FP16.
+TESSERA_FN u32 pack2_f16_fast(float a, float b) {
+    float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
+    float cb = __builtin_amdgcn_fmed3f(b, -65504.0f, 65504.0f);
+    return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(ca, cb));
+}
+
+// Converts prefetched BF16 activations to FP16 in swizzled LDS.
+template <u32 BM, u32 BK, u32 NT>
+TESSERA_FN void store_x_f16(const uint4 rx[BM / (NT / (BK / 8u))], short s_x[BM][BK], u32 tid) {
+    constexpr u32 WTP = BK / 8u, CSTEP = NT / WTP;
+    u32 wr = tid / WTP, wc = (tid & (WTP - 1u)) << 3u;
+    auto c2 = [](u32 u) {
+        return pack2_f16_fast(__uint_as_float(u << 16u), __uint_as_float(u & 0xFFFF0000u));
+    };
+#pragma unroll
+    for (u32 s = 0u; s < BM / CSTEP; s++) {
+        u32 rl = s * CSTEP + wr;
+        *reinterpret_cast<uint4*>(&s_x[rl][wc ^ bf16_swizzle<BK>(rl)]) =
+            make_uint4(c2(rx[s].x), c2(rx[s].y), c2(rx[s].z), c2(rx[s].w));
+    }
+}
+
 TESSERA_FN u32 b8_swiz_off(u32 row, u32 sub) {
     return (sub ^ ((row >> 2u) & 3u)) << 3u;
 }

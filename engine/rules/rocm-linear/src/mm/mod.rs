@@ -811,7 +811,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
     if m < 2 && form.name() != "f16" {
         return None;
     }
-    if (x_bf16 && form.name() != "bf16") || (x_f16 && form.name() != "f16") {
+    if (x_bf16 && !matches!(form.name(), "bf16" | "q8_0")) || (x_f16 && form.name() != "f16") {
         return None;
     }
     let (kind, k_req) = match form.name() {
@@ -887,8 +887,8 @@ fn mm_site(tree: &Tree, mat: T) -> Option<RocmSite> {
 
 fn propose_rocm_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_f16_site(tree, at, mm_site, false)?;
-    let bad_bf16 =
-        site.mm.kind != RocmMmForm::Bf16 && (epi.y_bf16 || (per_out(epi.mode) && epi.o_bf16));
+    let bf16_ok = matches!(site.mm.kind, RocmMmForm::Bf16 | RocmMmForm::Q8_0);
+    let bad_bf16 = !bf16_ok && (epi.y_bf16 || (per_out(epi.mode) && epi.o_bf16));
     let bad_f16 = site.mm.kind != RocmMmForm::F16 && (epi.y_f16 || epi.o_f16);
     if bad_bf16 || bad_f16 {
         return None;

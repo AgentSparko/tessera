@@ -433,10 +433,11 @@ fn rocm_f16_parity() {
 #[test]
 fn rocm_bf16_io_parity() {
     let rows = [Dim::bounded(Rows, 2048)];
-    let (rdna, tr, tr_p) = (
+    let (rdna, tr, tr_p, q8) = (
         rdna3_platform(),
         named("trellis_k4_rot").unwrap(),
         named("trellis_k4").unwrap(),
+        named("q8_0").unwrap(),
     );
     let base = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
@@ -454,9 +455,14 @@ fn rocm_bf16_io_parity() {
         (1, 128, 256, 1, 5, true); (1, 1024, 256, 1, 4, true); (1, 1024, 256, 1, 2, true);
         (1, 1024, 256, 1, 2, false); (1, 1024, 256, 4, 6, true); (1, 512, 512, 8, 7, true);
         (1, 512, 512, 16, 8, true); (1, 512, 512, 24, 9, true); (2, 1024, 256, 1, 2, false);
-        (2, 128, 256, 4, 10, false); (2, 512, 512, 8, 11, false); (3, 1024, 256, 1, 5, false)
+        (2, 128, 256, 4, 10, false); (2, 512, 512, 8, 11, false); (3, 1024, 256, 1, 5, false);
+        (4, 256, 1024, 256, 0, true); (4, 160, 131, 70, 2, true)
     ] {
-        let (tr_on, bf_io, other) = (kind > 0, kind <= 1, matches!(mode, 2 | 6..=8 | 10 | 11));
+        let (tr_on, bf_io, other) = (
+            kind > 0 && kind < 4,
+            kind != 2 && kind != 3,
+            matches!(mode, 2 | 6..=8 | 10 | 11),
+        );
         let mut g = linear(&rows, k, n);
         if bf_io {
             g = with_bf16_x(g);
@@ -491,7 +497,7 @@ fn rocm_bf16_io_parity() {
                 g = with_stage(g, st, Some(mty));
             }
         }
-        let wf = [BF16_FORM, tr, tr, tr_p][kind as usize];
+        let wf = [BF16_FORM, tr, tr, tr_p, q8][kind as usize];
         let b_f = [F32_FORM, BF16_FORM][usize::from(b_bf)];
         let pins = if bf_io { base.clone() } else { Pins::default() }
             .pin("w", wf)
