@@ -169,7 +169,13 @@ fn np_load(k: &RocmNormPost, _: usize) -> Option<Load> {
         && flag_bf16(k.flags, 4)
         && (k.mode == MODE_SCALE_NORM || flag_bf16(k.flags, 2))
         && k.width.is_multiple_of(8);
-    let step = if fast_vec { 256.0 } else { 32.0 };
+    let step = if fast_vec {
+        256.0
+    } else if k.width.is_multiple_of(4) {
+        128.0
+    } else {
+        32.0
+    };
     Some(Load {
         threads: k.rows.div_ceil(k.warps) * k.warps * 32,
         group: k.warps * 32,

@@ -65,6 +65,68 @@ TESSERA_FN void np_emit8(const float (&xv)[8], const uint4* wp, const uint4* rp,
     yp[idx] = np_finish8<MODE>(xv, wp[idx], rr, inv, scv);
 }
 
+template <bool BF>
+TESSERA_FN float4 np_load4(const u8* p, u64 idx4) {
+    if constexpr (BF) {
+        uint2 v = reinterpret_cast<const uint2*>(p)[idx4];
+        return make_float4(
+            prim::from_bf16(u16(v.x)),
+            prim::from_bf16(u16(v.x >> 16u)),
+            prim::from_bf16(u16(v.y)),
+            prim::from_bf16(u16(v.y >> 16u)));
+    }
+    return reinterpret_cast<const float4*>(p)[idx4];
+}
+
+template <bool BF>
+TESSERA_FN void np_store4(u8* p, u64 idx4, float4 v) {
+    if constexpr (BF) {
+        reinterpret_cast<uint2*>(p)[idx4] = make_uint2(
+            prim::to_bf16x2(v.x, v.y),
+            prim::to_bf16x2(v.z, v.w));
+    } else {
+        reinterpret_cast<float4*>(p)[idx4] = v;
+    }
+}
+
+template <u32 MODE, bool X_BF>
+TESSERA_FN float np_load_sq4(const u8* x, u64 idx4, float pre_scale, float4& xv) {
+    float4 v = np_load4<X_BF>(x, idx4);
+    if constexpr (MODE == 1u) {
+        v.x *= pre_scale;
+        v.y *= pre_scale;
+        v.z *= pre_scale;
+        v.w *= pre_scale;
+    }
+    xv = v;
+    return fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, v.x * v.x)));
+}
+
+template <u32 MODE, bool W_BF, bool R_BF, bool Y_BF>
+TESSERA_FN void np_emit4(float4 xv, const u8* w, const u8* res, u8* y,
+                         u64 row4, u32 idx, float inv, float scv) {
+    float4 wv = np_load4<W_BF>(w, idx);
+    float4 ov = make_float4(
+        xv.x * inv * wv.x,
+        xv.y * inv * wv.y,
+        xv.z * inv * wv.z,
+        xv.w * inv * wv.w);
+    if constexpr (MODE >= 2u) {
+        float4 rv = np_load4<R_BF>(res, row4 + idx);
+        ov.x += rv.x;
+        ov.y += rv.y;
+        ov.z += rv.z;
+        ov.w += rv.w;
+    }
+    if constexpr (MODE == 3u) {
+        ov.x *= scv;
+        ov.y *= scv;
+        ov.z *= scv;
+        ov.w *= scv;
+    }
+    np_store4<Y_BF>(y, row4 + idx, ov);
+}
+
 }  // namespace
 
 // Wave32 fused pre-scale/RMSNorm/residual-add/scalar-mul kernel.
@@ -118,6 +180,42 @@ extern "C" __global__ NP_BOUNDS void rocm_norm_post_k(
             }
             return;
         }
+    }
+
+    u64 ptr_or = reinterpret_cast<u64>(x) | reinterpret_cast<u64>(w) | reinterpret_cast<u64>(y);
+    if constexpr (NP_MODE >= 2) ptr_or |= reinterpret_cast<u64>(res);
+    if ((width & 3u) == 0u && (ptr_or & 15u) == 0u) {
+        u32 nv = width >> 2u;
+        u64 row4 = u64(row) * nv;
+        float scv = (NP_MODE == 3) ? rocm_load1<S_BF>(sc, 0u) : 1.0f;
+        if (width <= 1024u) {
+            float4 xv[8];
+            float ss = 0.0f;
+#pragma unroll
+            for (u32 k = 0u; k < 8u; k++) {
+                u32 idx = k * 32u + lane;
+                if (idx < nv) ss += np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv[k]);
+            }
+            float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
+#pragma unroll
+            for (u32 k = 0u; k < 8u; k++) {
+                u32 idx = k * 32u + lane;
+                if (idx < nv) np_emit4<NP_MODE, W_BF, R_BF, Y_BF>(xv[k], w, res, y, row4, idx, inv, scv);
+            }
+            return;
+        }
+        float ss = 0.0f;
+        for (u32 idx = lane; idx < nv; idx += 32u) {
+            float4 xv;
+            ss += np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv);
+        }
+        float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
+        for (u32 idx = lane; idx < nv; idx += 32u) {
+            float4 xv;
+            (void)np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv);
+            np_emit4<NP_MODE, W_BF, R_BF, Y_BF>(xv, w, res, y, row4, idx, inv, scv);
+        }
+        return;
     }
 
     u64 base = u64(row) * width;
