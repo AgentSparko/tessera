@@ -1,5 +1,6 @@
 //! GEMM-tiled FlashAttention CPU rule for multi-query attention.
 
+use std::sync::OnceLock;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
     Arg, Attn, Draft, GUESS, Kernel, Launch, Shape, Source, Step, T, Tree, ZoneKind, sites,
@@ -45,9 +46,26 @@ fn cpu_attend_tiled(
 
 tessera_lower::knob_table! {
     kernel "cpu_attend_tiled" as AttendTune;
-    q_tile = 24, knob 6..=64;
-    k_tile = 64, knob 32..=128;
+    q_tile = 0, knob 0..=128;
+    k_tile = 128, knob 32..=256;
     min_q = 4, knob 1..=32;
+}
+
+/// Host hardware thread count, queried once.
+fn host_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(16, |n| n.get()))
+}
+
+/// Picks a Q-tile balancing K/V reuse against thread count.
+fn pick_q_tile(knob: usize, seqs: usize, kv_heads: usize, q_per_kv: usize) -> usize {
+    if knob > 0 {
+        return knob;
+    }
+    let outer = (seqs * kv_heads).max(1);
+    let want_q_blks = (host_threads() * 2).div_ceil(outer);
+    let raw = q_per_kv.div_ceil(want_q_blks);
+    raw.clamp(24, 60).next_multiple_of(12).min(60)
 }
 
 /// GEMM-tiled FlashAttention over `[seqs, queries, heads, width]` tensors.
@@ -140,11 +158,12 @@ fn propose_site(
     if q_per_kv < tune.min_q() {
         return None;
     }
+    let q_tile = pick_q_tile(tune.q_tile(), a.seqs, a.kv_heads, q_per_kv);
     let out = a.seqs * site.out();
     let kernel = AttendTiled {
         scale: site.scale,
         sizes: site.sizes,
-        q_tile: tune.q_tile(),
+        q_tile,
         k_tile: tune.k_tile().div_ceil(32) * 32,
         picks,
     };

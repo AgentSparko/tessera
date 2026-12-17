@@ -437,7 +437,9 @@ pub(crate) fn fma_row_at(level: Level, acc: &mut [f32], x: &[f32], w: &[f32]) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn exp_neon(z: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+pub(crate) unsafe fn exp_neon(
+    z: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
     use std::arch::aarch64::*;
     // SAFETY: aarch64 always has NEON.
     unsafe {
@@ -488,7 +490,7 @@ unsafe fn silu_neon(out: &mut [f32], sigmoid_only: bool) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-fn exp_avx2(z: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+pub(crate) fn exp_avx2(z: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
         z,
@@ -783,6 +785,30 @@ unsafe fn pack(w: &[&[f32]], packed: &mut [f32]) {
     }
 }
 
+/// Stack row-slice helper avoiding heap allocations for `<= 64` rows.
+#[inline]
+fn with_row_slices<'a, F: FnMut(&[&'a [f32]])>(
+    x: &[&'a [f32]],
+    start: usize,
+    end: usize,
+    mut f: F,
+) {
+    if start == 0 && end == x[0].len() {
+        f(x);
+        return;
+    }
+    if x.len() <= 64 {
+        let mut buf: [&[f32]; 64] = [&[]; 64];
+        for (dst, src) in buf.iter_mut().zip(x) {
+            *dst = &src[start..end];
+        }
+        f(&buf[..x.len()]);
+    } else {
+        let xs: Vec<&[f32]> = x.iter().map(|r| &r[start..end]).collect();
+        f(&xs);
+    }
+}
+
 /// Packs up to `cols` weight rows into `[k][WIDE]` panels.
 pub(crate) fn pack_panel_cols(
     level: Level,
@@ -805,7 +831,7 @@ pub(crate) fn pack_panel_cols(
         let _ = cols;
         for start in (0..k).step_by(PANEL) {
             let end = (start + PANEL).min(k);
-            let ws: Vec<&[f32]> = w.iter().map(|r| &r[start..end]).collect();
+            let ws: [&[f32]; WIDE] = std::array::from_fn(|i| &w[i][start..end]);
             // SAFETY: `Level::all` found AVX2.
             unsafe { pack(&ws, &mut packed[start * WIDE..end * WIDE]) };
         }
@@ -826,31 +852,29 @@ pub(crate) fn panel_packed_cols(
     let k = packed.len() / WIDE;
     #[cfg(target_arch = "aarch64")]
     if level == Level::Neon && !x.is_empty() {
-        let mut xs = Vec::with_capacity(x.len());
         for start in (0..k).step_by(PANEL) {
             let end = (start + PANEL).min(k);
-            xs.clear();
-            xs.extend(x.iter().map(|r| &r[start..end]));
-            crate::neon::panel_cols(&xs, &packed[start * WIDE..end * WIDE], acc, cols);
+            let p = &packed[start * WIDE..end * WIDE];
+            with_row_slices(x, start, end, |xs| {
+                crate::neon::panel_cols(xs, p, acc, cols);
+            });
         }
         return true;
     }
     #[cfg(target_arch = "x86_64")]
     if level != Level::Base && !x.is_empty() {
-        let mut xs = Vec::with_capacity(x.len());
         for start in (0..k).step_by(PANEL) {
             let end = (start + PANEL).min(k);
-            xs.clear();
-            xs.extend(x.iter().map(|r| &r[start..end]));
-            // SAFETY: `Level::all` found the features.
-            unsafe {
-                match level {
-                    Level::Avx512 => {
-                        avx512::panel_cols(&xs, &packed[start * WIDE..end * WIDE], acc, cols)
+            let p = &packed[start * WIDE..end * WIDE];
+            with_row_slices(x, start, end, |xs| {
+                // SAFETY: `Level::all` found the features.
+                unsafe {
+                    match level {
+                        Level::Avx512 => avx512::panel_cols(xs, p, acc, cols),
+                        _ => avx2::panel_cols(xs, p, acc, cols),
                     }
-                    _ => avx2::panel_cols(&xs, &packed[start * WIDE..end * WIDE], acc, cols),
                 }
-            }
+            });
         }
         return true;
     }

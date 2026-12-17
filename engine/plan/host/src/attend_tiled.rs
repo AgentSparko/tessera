@@ -26,6 +26,136 @@ fn fast_exp_neg(x: f32) -> f32 {
     p * scale
 }
 
+#[cfg(target_arch = "aarch64")]
+mod lanes {
+    use crate::simd::exp_neon;
+    use std::arch::aarch64::*;
+
+    pub(super) const W: usize = 4;
+
+    /// Scales `row` by `scale`, then returns its maximum.
+    pub(super) unsafe fn scale_max(row: &mut [f32], scale: f32) -> f32 {
+        // SAFETY: aarch64 has NEON and each chunk holds `W` floats.
+        unsafe {
+            let sv = vdupq_n_f32(scale);
+            let mut mv = vdupq_n_f32(f32::NEG_INFINITY);
+            for c in row.as_chunks_mut::<W>().0 {
+                let v = vmulq_f32(vld1q_f32(c.as_ptr()), sv);
+                vst1q_f32(c.as_mut_ptr(), v);
+                mv = vmaxq_f32(mv, v);
+            }
+            vmaxvq_f32(mv)
+        }
+    }
+
+    /// Replaces `row` by `exp(row - max)`, then returns the sum.
+    pub(super) unsafe fn exp_sum(row: &mut [f32], max: f32) -> f32 {
+        // SAFETY: aarch64 has NEON and each chunk holds `W` floats.
+        unsafe {
+            let (top, lo) = (vdupq_n_f32(max), vdupq_n_f32(-88.0));
+            let mut sv = vdupq_n_f32(0.0);
+            for c in row.as_chunks_mut::<W>().0 {
+                let z = vmaxq_f32(vsubq_f32(vld1q_f32(c.as_ptr()), top), lo);
+                let e = exp_neon(z);
+                vst1q_f32(c.as_mut_ptr(), e);
+                sv = vaddq_f32(sv, e);
+            }
+            vaddvq_f32(sv)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod lanes {
+    use crate::simd::exp_avx2;
+    use std::arch::x86_64::*;
+
+    pub(super) const W: usize = 8;
+
+    /// Scales `row` by `scale`, then returns its maximum.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scale_max(row: &mut [f32], scale: f32) -> f32 {
+        let mut lanes = [f32::NEG_INFINITY; W];
+        // SAFETY: AVX2 enabled and each chunk holds `W` floats.
+        unsafe {
+            let sv = _mm256_set1_ps(scale);
+            let mut mv = _mm256_set1_ps(f32::NEG_INFINITY);
+            for c in row.as_chunks_mut::<W>().0 {
+                let v = _mm256_mul_ps(_mm256_loadu_ps(c.as_ptr()), sv);
+                _mm256_storeu_ps(c.as_mut_ptr(), v);
+                mv = _mm256_max_ps(mv, v);
+            }
+            _mm256_storeu_ps(lanes.as_mut_ptr(), mv);
+        }
+        lanes.into_iter().fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Replaces `row` by `exp(row - max)`, then returns the sum.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn exp_sum(row: &mut [f32], max: f32) -> f32 {
+        let mut lanes = [0.0f32; W];
+        // SAFETY: AVX2 enabled and each chunk holds `W` floats.
+        unsafe {
+            let (top, lo) = (_mm256_set1_ps(max), _mm256_set1_ps(-88.0));
+            let mut sv = _mm256_setzero_ps();
+            for c in row.as_chunks_mut::<W>().0 {
+                let z = _mm256_max_ps(_mm256_sub_ps(_mm256_loadu_ps(c.as_ptr()), top), lo);
+                let e = exp_avx2(z);
+                _mm256_storeu_ps(c.as_mut_ptr(), e);
+                sv = _mm256_add_ps(sv, e);
+            }
+            _mm256_storeu_ps(lanes.as_mut_ptr(), sv);
+        }
+        lanes.iter().sum()
+    }
+}
+
+/// Row floats the vector lanes cover at `level`.
+fn lanes_len(level: Level, n: usize) -> usize {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if level != Level::Base {
+        return n - n % lanes::W;
+    }
+    let _ = (level, n);
+    0
+}
+
+/// Scales `row` by `scale`, then returns its maximum.
+fn scale_max(level: Level, row: &mut [f32], scale: f32) -> f32 {
+    let whole = lanes_len(level, row.len());
+    let (head, tail) = row.split_at_mut(whole);
+    let mut top = f32::NEG_INFINITY;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if whole > 0 {
+        // SAFETY: nonzero `lanes_len` implies `level` features.
+        top = unsafe { lanes::scale_max(head, scale) };
+    }
+    let _ = head;
+    for s in tail {
+        *s *= scale;
+        top = top.max(*s);
+    }
+    top
+}
+
+/// Replaces `row` by `exp(row - max)`, then returns the sum.
+fn exp_sum(level: Level, row: &mut [f32], max: f32) -> f32 {
+    let whole = lanes_len(level, row.len());
+    let (head, tail) = row.split_at_mut(whole);
+    let mut sum = 0.0f32;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if whole > 0 {
+        // SAFETY: nonzero `lanes_len` implies `level` features.
+        sum = unsafe { lanes::exp_sum(head, max) };
+    }
+    let _ = head;
+    for s in tail {
+        *s = fast_exp_neg(*s - max);
+        sum += *s;
+    }
+    sum
+}
+
 /// Launch configuration for a range of Q-tiles in `cpu_attend_tiled`.
 #[derive(Clone, Copy, Debug)]
 pub struct AttendTiledArgs {
@@ -60,6 +190,9 @@ struct TiledScratch {
     k_fallback: Vec<f32>,
     v_fallback: Vec<f32>,
     out_row: Vec<f32>,
+    q_win: Vec<(usize, usize)>,
+    row_max: Vec<f32>,
+    row_sum: Vec<f32>,
 }
 
 thread_local! {
@@ -111,6 +244,7 @@ fn pv_base(probs: &[&[f32]], v_packed: &[f32], acc: &mut [[f32; WIDE]], d_cols: 
 
 fn listed_range(
     ids: &[u8],
+    ids_u32: Option<&[u32]>,
     list_at: usize,
     picks: usize,
     from: usize,
@@ -119,19 +253,36 @@ fn listed_range(
     let mut lo = usize::MAX;
     let mut hi = 0usize;
     let mut count = 0usize;
-    for i in 0..picks {
-        let at = (list_at + i) * 4;
-        let j = u32::from_le_bytes([ids[at], ids[at + 1], ids[at + 2], ids[at + 3]]) as usize;
-        if (from..to).contains(&j) {
-            if count == 0 {
-                lo = j;
-                hi = j + 1;
-            } else if j == hi {
-                hi += 1;
-            } else {
-                return None;
+    if let Some(u) = ids_u32 {
+        for &raw in &u[list_at..list_at + picks] {
+            let j = raw as usize;
+            if (from..to).contains(&j) {
+                if count == 0 {
+                    lo = j;
+                    hi = j + 1;
+                } else if j == hi {
+                    hi += 1;
+                } else {
+                    return None;
+                }
+                count += 1;
             }
-            count += 1;
+        }
+    } else {
+        for i in 0..picks {
+            let at = (list_at + i) * 4;
+            let j = u32::from_le_bytes([ids[at], ids[at + 1], ids[at + 2], ids[at + 3]]) as usize;
+            if (from..to).contains(&j) {
+                if count == 0 {
+                    lo = j;
+                    hi = j + 1;
+                } else if j == hi {
+                    hi += 1;
+                } else {
+                    return None;
+                }
+                count += 1;
+            }
         }
     }
     Some(if count == 0 { (0, 0) } else { (lo, hi) })
@@ -174,10 +325,16 @@ pub unsafe fn attend_tiled_raw(
         sc.v_packed.resize(k_tile * WIDE, 0.0);
         sc.out_row.resize(a.width, 0.0);
 
-        let mut q_rows: Vec<&[f32]> = Vec::with_capacity(q_tile);
-        let mut q_win: Vec<(usize, usize)> = Vec::with_capacity(q_tile);
-        let mut row_max: Vec<f32> = Vec::with_capacity(q_tile);
-        let mut row_sum: Vec<f32> = Vec::with_capacity(q_tile);
+        let ids_u32 = if a.picks > 0 {
+            // SAFETY: u32 has no invalid bit patterns.
+            let (hd, body, tl) = unsafe { ids_buf.align_to::<u32>() };
+            (hd.is_empty() && tl.is_empty()).then_some(body)
+        } else {
+            None
+        };
+
+        let mut q_stack: [&[f32]; 64] = [&[]; 64];
+        let mut q_vec: Vec<&[f32]> = Vec::new();
 
         let end_tile = (a.t0 + a.take).min(total_tiles);
         for tile in a.t0..end_tile {
@@ -188,38 +345,58 @@ pub unsafe fn attend_tiled_raw(
             let q0 = qb * q_tile;
             let bq = (q_per_kv - q0).min(q_tile);
 
-            q_rows.clear();
-            q_win.clear();
+            if bq > 64 {
+                q_vec.clear();
+                q_vec.reserve(bq);
+            }
+            sc.q_win.clear();
             let mut min_from = a.keys;
             let mut max_to = 0usize;
             let mut contiguous = true;
+            let mut prev_t = usize::MAX;
+            let mut prev_win = (0usize, 0usize);
             for r in 0..bq {
                 let qi = q0 + r;
                 let t = qi / gqa;
                 let h = kh * gqa + (qi % gqa);
                 let q_off = ((seq * a.queries + t) * a.heads + h) * a.width;
-                q_rows.push(&q_all[q_off..q_off + a.width]);
-                let pos = a.keys - a.queries + t;
-                let from = pos.saturating_sub(a.before);
-                let to = (pos + 1 + a.after).min(a.keys);
-                let win = if a.picks == 0 {
-                    (from, to)
-                } else {
-                    let list_at = a.ids_skip + (seq * a.queries + t) * a.picks;
-                    match listed_range(ids_buf, list_at, a.picks, from, to) {
-                        Some(w) => w,
-                        None => {
-                            contiguous = false;
-                            break;
-                        }
+                let qr = &q_all[q_off..q_off + a.width];
+                if bq <= 64 {
+                    if let Some(slot) = q_stack.get_mut(r) {
+                        *slot = qr;
                     }
+                } else {
+                    q_vec.push(qr);
+                }
+                let win = if t == prev_t {
+                    prev_win
+                } else {
+                    let pos = a.keys - a.queries + t;
+                    let from = pos.saturating_sub(a.before);
+                    let to = (pos + 1 + a.after).min(a.keys);
+                    let w = if a.picks == 0 {
+                        (from, to)
+                    } else {
+                        let list_at = a.ids_skip + (seq * a.queries + t) * a.picks;
+                        match listed_range(ids_buf, ids_u32, list_at, a.picks, from, to) {
+                            Some(w) => w,
+                            None => {
+                                contiguous = false;
+                                break;
+                            }
+                        }
+                    };
+                    prev_t = t;
+                    prev_win = w;
+                    w
                 };
-                q_win.push(win);
+                sc.q_win.push(win);
                 if win.0 < win.1 {
                     min_from = min_from.min(win.0);
                     max_to = max_to.max(win.1);
                 }
             }
+            let q_rows: &[&[f32]] = if bq <= 64 { &q_stack[..bq] } else { &q_vec };
 
             if !contiguous {
                 let kv_first = (seq * a.keys * a.kv_heads + kh) * a.width;
@@ -263,10 +440,10 @@ pub unsafe fn attend_tiled_raw(
             sc.out_acc.fill([0.0; WIDE]);
             sc.scores_sub.resize(bq, [0.0; WIDE]);
             sc.scores_blk.resize(bq * k_tile, 0.0);
-            row_max.clear();
-            row_max.resize(bq, f32::NEG_INFINITY);
-            row_sum.clear();
-            row_sum.resize(bq, 0.0);
+            sc.row_max.clear();
+            sc.row_max.resize(bq, f32::NEG_INFINITY);
+            sc.row_sum.clear();
+            sc.row_sum.resize(bq, 0.0);
 
             let kv_seq_base = seq * a.keys * a.kv_heads;
             let mut k0 = min_from;
@@ -284,9 +461,9 @@ pub unsafe fn attend_tiled_raw(
                     if level != Level::Base
                         && pack_panel_cols(level, &k_ptrs, &mut sc.k_packed, cols)
                     {
-                        panel_packed_cols(level, &q_rows, &sc.k_packed, &mut sc.scores_sub, cols);
+                        panel_packed_cols(level, q_rows, &sc.k_packed, &mut sc.scores_sub, cols);
                     } else {
-                        matmul_base(&q_rows, &k_ptrs, &mut sc.scores_sub, cols);
+                        matmul_base(q_rows, &k_ptrs, &mut sc.scores_sub, cols);
                     }
                     for r in 0..bq {
                         let dst = &mut sc.scores_blk[r * k_take + sub..r * k_take + sub + cols];
@@ -297,7 +474,7 @@ pub unsafe fn attend_tiled_raw(
 
                 let mut any_valid = false;
                 for r in 0..bq {
-                    let (from, to) = q_win[r];
+                    let (from, to) = sc.q_win[r];
                     let v_lo = from.saturating_sub(k0).min(k_take);
                     let v_hi = to.saturating_sub(k0).min(k_take);
                     let row = &mut sc.scores_blk[r * k_take..(r + 1) * k_take];
@@ -306,18 +483,12 @@ pub unsafe fn attend_tiled_raw(
                         continue;
                     }
                     any_valid = true;
-                    let mut blk_max = f32::NEG_INFINITY;
-                    for s in &mut row[v_lo..v_hi] {
-                        *s *= a.scale;
-                        if *s > blk_max {
-                            blk_max = *s;
-                        }
-                    }
-                    let prev_max = row_max[r];
+                    let blk_max = scale_max(level, &mut row[v_lo..v_hi], a.scale);
+                    let prev_max = sc.row_max[r];
                     let new_max = prev_max.max(blk_max);
-                    if row_sum[r] > 0.0 && new_max > prev_max {
+                    if sc.row_sum[r] > 0.0 && new_max > prev_max {
                         let alpha = fast_exp_neg(prev_max - new_max);
-                        row_sum[r] *= alpha;
+                        sc.row_sum[r] *= alpha;
                         for ds in 0..d_strips {
                             for v in &mut sc.out_acc[ds * bq + r] {
                                 *v *= alpha;
@@ -325,21 +496,26 @@ pub unsafe fn attend_tiled_raw(
                         }
                     }
                     row[..v_lo].fill(0.0);
-                    let mut blk_sum = 0.0f32;
-                    for s in &mut row[v_lo..v_hi] {
-                        let e = fast_exp_neg(*s - new_max);
-                        *s = e;
-                        blk_sum += e;
-                    }
+                    let blk_sum = exp_sum(level, &mut row[v_lo..v_hi], new_max);
                     row[v_hi..].fill(0.0);
-                    row_max[r] = new_max;
-                    row_sum[r] += blk_sum;
+                    sc.row_max[r] = new_max;
+                    sc.row_sum[r] += blk_sum;
                 }
 
                 if any_valid {
-                    let p_rows: Vec<&[f32]> = (0..bq)
-                        .map(|r| &sc.scores_blk[r * k_take..(r + 1) * k_take])
-                        .collect();
+                    let mut p_stack: [&[f32]; 64] = [&[]; 64];
+                    let p_vec: Vec<&[f32]>;
+                    let p_rows: &[&[f32]] = if bq <= 64 {
+                        for (r, slot) in p_stack.iter_mut().enumerate().take(bq) {
+                            *slot = &sc.scores_blk[r * k_take..(r + 1) * k_take];
+                        }
+                        &p_stack[..bq]
+                    } else {
+                        p_vec = (0..bq)
+                            .map(|r| &sc.scores_blk[r * k_take..(r + 1) * k_take])
+                            .collect();
+                        &p_vec
+                    };
                     let vp = &mut sc.v_packed[..k_take * WIDE];
                     for ds in 0..d_strips {
                         let d0 = ds * WIDE;
@@ -355,16 +531,16 @@ pub unsafe fn attend_tiled_raw(
                         }
                         let acc_strip = &mut sc.out_acc[ds * bq..(ds + 1) * bq];
                         if level == Level::Base
-                            || !panel_packed_cols(level, &p_rows, vp, acc_strip, d_cols)
+                            || !panel_packed_cols(level, p_rows, vp, acc_strip, d_cols)
                         {
-                            pv_base(&p_rows, vp, acc_strip, d_cols);
+                            pv_base(p_rows, vp, acc_strip, d_cols);
                         }
                     }
                 }
                 k0 += k_take;
             }
 
-            for (r, &sum) in row_sum.iter().enumerate().take(bq) {
+            for (r, &sum) in sc.row_sum.iter().enumerate().take(bq) {
                 let qi = q0 + r;
                 let t = qi / gqa;
                 let h = kh * gqa + (qi % gqa);
