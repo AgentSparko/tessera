@@ -106,19 +106,6 @@ extern "C" __global__ __launch_bounds__(PTR_RED_THREADS, PTR_RED_MIN_BLOCKS) voi
 }
 #else
 
-// Rotates one 128-vector and stores a B fragment.
-template <bool TURNED>
-static __device__ __forceinline__ void stage_row(const trellis::x_t* xp, const float (&sc)[4], u32* tab,
-                                                 u32 row, u32 lane) {
-    float v[4];
-    trellis::load_x4(xp, v);
-    if constexpr (TURNED) {
-        v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-        trellis::wht128(v, trellis::INV_SQRT128);
-    }
-    trellis::store_bfrag(tab, row, lane, v);
-}
-
 using dtr_smem = trellis::stage_smem<float[32][128], trellis::runtime_words>;
 using dtr_wide_smem = trellis::stage_smem<float[32][128], 3072u>;
 using ptr_smem = trellis::stage_smem<float[128], trellis::runtime_words>;
@@ -211,70 +198,51 @@ static __device__ __forceinline__ void mma_tile(
     const u8* gb = mat + local * TB; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     trellis::word_map wm = trellis::book_map_b<K2, BOOK>(lane);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    trellis::Sm70Acc acc_q[NT]; trellis::sm70_zero<NT>(acc_q); auto& dst_acc = acc_q;
-#else
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-    auto& dst_acc = acc;
-#endif
-    if constexpr (K2 == 8u && !is_db_smem<S>::value && BOOK != trellis::BOOK_PMUL1X_F16 && BOOK != trellis::BOOK_Q7X) {
-        if (blk_per == 1u) {
-            trellis::blk_direct_k4<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
-                if (j < nr) {
-                    u32 col = (ib0 << 7u) + (lane << 2u);
-                    float sc[4];
-                    if constexpr (TURNED) trellis::load4(su + col, sc);
-                    for (u32 r = j; r < nr; r += 8u)
-                        stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + (r >> 3u) * 512u, r & 7u, lane);
-                }
-            }, dst_acc);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-            trellis::sm70_flush<NT>(acc_q, acc, lane);
-#endif
-            trellis::scale_acc<BOOK, NT>(acc);
-            return;
-        }
-    }
-    u32 nw[trellis::blk_regs_b<K2, BOOK>]; trellis::blk_load_b<K2, BOOK, true>(gb, tid, aligned, nw);
-    u32 buf = 0u;
-    for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
-        u32 nb = min(CHUNK, blk_per - c0);
-        if (c0 > 0u) prim::block_sync();
-        u32 wpb = (nb <= 2u) ? (8u / nb) : 2u, b = j / wpb, r_base = j - b * wpb;
-        if (b < nb && r_base < nr) {
-            u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
-            float sc[4];
-            if constexpr (TURNED) trellis::load4(su + col, sc);
-            u32 r = r_base;
-            if constexpr (NT == 2u && BOOK == trellis::BOOK_MUL1_F16) {
-                for (; r + wpb < nr; r += 2u * wpb) {
-                    float v0[4], v1[4]; u32 r2 = r + wpb;
-                    trellis::load_x4(x + u64(row_of(r)) * k + col, v0);
-                    trellis::load_x4(x + u64(row_of(r2)) * k + col, v1);
-                    if constexpr (TURNED) {
-                        for (u32 i = 0u; i < 4u; i++) { v0[i] *= sc[i]; v1[i] *= sc[i]; }
-                        trellis::wht128(v0, trellis::INV_SQRT128); trellis::wht128(v1, trellis::INV_SQRT128);
-                    }
-                    trellis::store_bfrag(sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane, v0);
-                    trellis::store_bfrag(sm.k.btab + ((r2 >> 3u) * nb + b) * 512u, r2 & 7u, lane, v1);
-                }
+    trellis::with_acc<BOOK, NT>(acc, lane, [&](trellis::AccTile* dst_acc) {
+        if constexpr (K2 == 8u && !is_db_smem<S>::value && BOOK != trellis::BOOK_PMUL1X_F16 && BOOK != trellis::BOOK_Q7X) {
+            if (blk_per == 1u) {
+                trellis::blk_direct_k4<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
+                    trellis::stage_direct<TURNED>(x, su, ib0, k, nr, j, lane, row_of, sm.k.btab);
+                }, dst_acc);
+                return;
             }
-            for (; r < nr; r += wpb)
-                stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
         }
-        if constexpr (is_db_smem<S>::value) {
-            trellis::blk_stream_db_b<K2, BOOK, NT, trellis::blk_words_b<K2, BOOK>, true>(
-                gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
-        } else {
-            (void)buf; trellis::blk_stream_b<K2, BOOK, NT, true>(
-                gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+        u32 nw[trellis::blk_regs_b<K2, BOOK>]; trellis::blk_load_b<K2, BOOK, true>(gb, tid, aligned, nw);
+        u32 buf = 0u;
+        for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
+            u32 nb = min(CHUNK, blk_per - c0);
+            if (c0 > 0u) prim::block_sync();
+            u32 wpb = (nb <= 2u) ? (8u / nb) : 2u, b = j / wpb, r_base = j - b * wpb;
+            if (b < nb && r_base < nr) {
+                u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
+                float sc[4];
+                if constexpr (TURNED) trellis::load4(su + col, sc);
+                u32 r = r_base;
+                if constexpr (NT == 2u && BOOK == trellis::BOOK_MUL1_F16) {
+                    for (; r + wpb < nr; r += 2u * wpb) {
+                        float v0[4], v1[4]; u32 r2 = r + wpb;
+                        trellis::load_x4(x + u64(row_of(r)) * k + col, v0);
+                        trellis::load_x4(x + u64(row_of(r2)) * k + col, v1);
+                        if constexpr (TURNED) {
+                            for (u32 i = 0u; i < 4u; i++) { v0[i] *= sc[i]; v1[i] *= sc[i]; }
+                            trellis::wht128(v0, trellis::INV_SQRT128); trellis::wht128(v1, trellis::INV_SQRT128);
+                        }
+                        trellis::store_bfrag(sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane, v0);
+                        trellis::store_bfrag(sm.k.btab + ((r2 >> 3u) * nb + b) * 512u, r2 & 7u, lane, v1);
+                    }
+                }
+                for (; r < nr; r += wpb)
+                    trellis::stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
+            }
+            if constexpr (is_db_smem<S>::value) {
+                trellis::blk_stream_db_b<K2, BOOK, NT, trellis::blk_words_b<K2, BOOK>, true>(
+                    gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+            } else {
+                (void)buf; trellis::blk_stream_b<K2, BOOK, NT, true>(
+                    gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+            }
         }
-    }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    trellis::sm70_flush<NT>(acc_q, acc, lane);
-#endif
-    trellis::scale_acc<BOOK, NT>(acc);
+    });
 }
 
 template <u32 NT>
@@ -485,7 +453,7 @@ static __device__ __forceinline__ void ptr_accum(
             u32 col = ((c0 + j) << 7u) + (lane << 2u);
             float sc[4];
             if constexpr (TURNED) trellis::load4(sur + col, sc);
-            stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
+            trellis::stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
         }
         trellis::blk_stream_b<K2, BOOK, 1u, EVICT>(
             gb, sG, c0, nb, ib1, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);

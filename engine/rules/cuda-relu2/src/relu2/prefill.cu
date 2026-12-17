@@ -888,16 +888,8 @@ template <bool DUAL, u32 NT> struct r2_pf_dn_run {
 #if R2_PF_MX8
 #if defined(R2_PF_K2_BOOK) && defined(R2_PF_K2_BITS)
 #define R2_PF_K2_WW ((R2_PF_K2_BITS <= 8u && R2_PF_K2_BOOK >= 2u && R2_PF_K2_BOOK <= 5u) ? 0u : (256u * R2_PF_K2_BITS))
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 3
-R2_PF_DN_FAST(r2_pf_dn1_k2_mx8, R2_PF_K2_BITS, R2_PF_K2_BOOK, false, R2_PF_K2_WW, 8u)
-#endif
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 4
-R2_PF_DN_FAST(r2_pf_dn2_k2_mx8, R2_PF_K2_BITS, R2_PF_K2_BOOK, true, 256u * R2_PF_K2_BITS, 8u)
-#endif
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 6
-R2_PF_DN_FAST(r2_pf16_dn1_k2_mx8, R2_PF_K2_BITS, R2_PF_K2_BOOK, false, R2_PF_K2_WW, 16u)
-#endif
-#undef R2_PF_K2_WW
+#define R2_PF_DN_FAMILY(PRE, DUAL, NT) \
+    R2_PF_DN_FAST(PRE##_k2_mx8, R2_PF_K2_BITS, R2_PF_K2_BOOK, DUAL, ((DUAL) ? (256u * R2_PF_K2_BITS) : R2_PF_K2_WW), NT)
 #else
 #define R2_PF_DN_FAMILY(PRE, DUAL, NT)                                                             \
     R2_PF_DN_FAST(PRE##_k2_mul1, 4u, trellis::BOOK_MUL1, DUAL, 0u, NT)                             \
@@ -906,30 +898,31 @@ R2_PF_DN_FAST(r2_pf16_dn1_k2_mx8, R2_PF_K2_BITS, R2_PF_K2_BOOK, false, R2_PF_K2_
     R2_PF_DN_FAST(PRE##_k3_pmcgx, 6u, trellis::BOOK_PMCGX, DUAL, 1536u, NT)                        \
     R2_PF_DN_FAST(PRE##_k4_pmcgx, 8u, trellis::BOOK_PMCGX, DUAL, 2048u, NT)                        \
     R2_PF_DN_GEN(PRE##_gen, DUAL, NT)
+#endif
+#else
+#define R2_PF_DN_NAME(x) R2_PF_FN(x)
+#if defined(R2_PF_K2_BOOK) && defined(R2_PF_K2_BITS)
+#define R2_PF_DN_FAMILY(PRE, DUAL, NT) \
+    R2_PF_DN_FAST(R2_PF_DN_NAME(PRE##_k2), R2_PF_K2_BITS, R2_PF_K2_BOOK, DUAL, 256u * R2_PF_K2_BITS, NT)
+#else
+#define R2_PF_DN_FAMILY(PRE, DUAL, NT) R2_PF_DN_GEN(R2_PF_DN_NAME(PRE##_k2), DUAL, NT)
+#endif
+#endif
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 3
 R2_PF_DN_FAMILY(r2_pf_dn1, false, 8u)
 #endif
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 4
 R2_PF_DN_FAMILY(r2_pf_dn2, true, 8u)
 #endif
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 6
+#if R2_PF_MX8 && (!defined(R2_PF_KIND) || R2_PF_KIND == 6)
 R2_PF_DN_FAMILY(r2_pf16_dn1, false, 16u)
 #endif
 #undef R2_PF_DN_FAMILY
+#ifdef R2_PF_K2_WW
+#undef R2_PF_K2_WW
 #endif
-#else
-#if defined(R2_PF_K2_BOOK) && defined(R2_PF_K2_BITS)
-#define R2_PF_DN_K2(NAME, DUAL) R2_PF_DN_FAST(NAME, R2_PF_K2_BITS, R2_PF_K2_BOOK, DUAL, 256u * R2_PF_K2_BITS, 8u)
-#else
-#define R2_PF_DN_K2(NAME, DUAL) R2_PF_DN_GEN(NAME, DUAL, 8u)
-#endif
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 3
-R2_PF_DN_K2(R2_PF_FN(r2_pf_dn1_k2), false)
-#endif
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 4
-R2_PF_DN_K2(R2_PF_FN(r2_pf_dn2_k2), true)
-#endif
-#undef R2_PF_DN_K2
+#ifdef R2_PF_DN_NAME
+#undef R2_PF_DN_NAME
 #endif
 #undef R2_PF_DN_FAST
 #undef R2_PF_DN_GEN

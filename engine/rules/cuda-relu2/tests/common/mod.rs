@@ -69,15 +69,10 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
     };
     let (x_ty, hid_ty, ffn_ty) = (f32t(&[&r, &h]), f32t(&[&r, &tk, &h]), f32t(&[&r, &tk, &f]));
     let ids_ty = TensorType::new(vec![r.clone(), tk.clone()], DType::U32);
+    let port = |role, ty| Port { role, ty };
     let mut inputs = vec![
-        Port {
-            role: Role::Logits,
-            ty: x_ty.clone(),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: ids_ty.clone(),
-        },
+        port(Role::Logits, x_ty.clone()),
+        port(Role::Tokens, ids_ty.clone()),
     ];
     let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
     let input = |port| Op::Input { entry: 0, port };
@@ -129,10 +124,7 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
     if c.with_tail {
         let (x_in, gty) = (cur, f32t(&[&r, &tk]));
         let en_w = push_f32_weight(&mut g, &["expert_norm"], vec![ex.clone(), h.clone()]);
-        inputs.push(Port {
-            role: Role::Logits,
-            ty: gty.clone(),
-        });
+        inputs.push(port(Role::Logits, gty.clone()));
         let gates = push_node(&mut g, input(2), vec![], gty);
         let start = NodeId(g.nodes.len() as u32);
         let rms = add_row(&mut g, Stage::Rms { eps: 1e-6 }, vec![x_in], hid_ty.clone());

@@ -63,44 +63,14 @@ TESSERA_FN void dh_x8(const u8* x, u32 x_bf16, u64 at, float (&v)[8]) {
     }
 }
 
-// Row `i`'s exact BF16 dot, in fast_gemv's order.
-TESSERA_FN float dh_exact_one(const u16* w, const u8* x, u32 x_bf16, u32 k, u32 i) {
-    const u16* wr = w + u64(i) * k;
-    float acc = 0.0f;
-    for (u32 c0 = (threadIdx.x & 31u) * 8u; c0 < k; c0 += 256u * DH_UNROLL) {
-        uint4 q[DH_UNROLL];
-#pragma unroll
-        for (u32 c = 0u; c < DH_UNROLL; c++) {
-            if (c0 + c * 256u < k) q[c] = __ldg(reinterpret_cast<const uint4*>(wr + c0 + c * 256u));
-        }
-#pragma unroll
-        for (u32 c = 0u; c < DH_UNROLL; c++) {
-            u32 e = c0 + c * 256u;
-            if (e >= k) break;
-            u32 ws[4] = {q[c].x, q[c].y, q[c].z, q[c].w};
-            float xv[8];
-            dh_x8(x, x_bf16, e, xv);
-#pragma unroll
-            for (u32 q4 = 0u; q4 < 8u; q4 += 4u) {
-#pragma unroll
-                for (u32 j = q4 + 3u; j + 1u > q4; j--) {
-                    u32 h = ws[j >> 1u];
-                    float wv = __uint_as_float(j & 1u ? h & 0xffff0000u : h << 16u);
-                    acc = fmaf(wv, xv[j], acc);
-                }
-            }
-        }
-    }
-    return dh_warp_sum(acc);
-}
-
 // Row `i`'s dots, summed in fast_gemv's order.
+template <u32 ROWS>
 TESSERA_FN void dh_exact(
     const u16* w, const u8* x, u32 x_bf16, u32 rows, u32 rmask, u32 k, u32 i,
-    float (&acc)[DH_ROWS]) {
+    float (&acc)[ROWS]) {
     const u16* wr = w + u64(i) * k;
 #pragma unroll
-    for (u32 r = 0u; r < DH_ROWS; r++) acc[r] = 0.0f;
+    for (u32 r = 0u; r < ROWS; r++) acc[r] = 0.0f;
     for (u32 c0 = (threadIdx.x & 31u) * 8u; c0 < k; c0 += 256u * DH_UNROLL) {
         uint4 q[DH_UNROLL];
 #pragma unroll
@@ -119,9 +89,11 @@ TESSERA_FN void dh_exact(
                 wv[j] = __uint_as_float(j & 1u ? h & 0xffff0000u : h << 16u);
             }
 #pragma unroll
-            for (u32 r = 0u; r < DH_ROWS; r++) {
-                if (r >= rows) break;
-                if (((rmask >> r) & 1u) == 0u) continue;
+            for (u32 r = 0u; r < ROWS; r++) {
+                if constexpr (ROWS > 1u) {
+                    if (r >= rows) break;
+                    if (((rmask >> r) & 1u) == 0u) continue;
+                }
                 float xv[8];
                 dh_x8(x, x_bf16, u64(r) * k + e, xv);
                 // The decode GEMV's order: each four elements last to first.
@@ -136,9 +108,15 @@ TESSERA_FN void dh_exact(
         }
     }
 #pragma unroll
-    for (u32 r = 0u; r < DH_ROWS; r++) {
-        if (r < rows && ((rmask >> r) & 1u) != 0u) acc[r] = dh_warp_sum(acc[r]);
+    for (u32 r = 0u; r < ROWS; r++) {
+        if (ROWS == 1u || (r < rows && ((rmask >> r) & 1u) != 0u)) acc[r] = dh_warp_sum(acc[r]);
     }
+}
+
+TESSERA_FN float dh_exact_one(const u16* w, const u8* x, u32 x_bf16, u32 k, u32 i) {
+    float acc[1];
+    dh_exact<1u>(w, x, x_bf16, 1u, 1u, k, i, acc);
+    return acc[0];
 }
 
 }  // namespace

@@ -782,35 +782,94 @@ TESSERA_FN u32 ld_k4_evict(const u8* p, u64 pol) {
 #endif
 }
 
+// Rotates a 128-vector if TURNED and stores B.
+template <bool TURNED>
+TESSERA_FN void stage_row(const x_t* xp, const float (&sc)[4], u32* tab, u32 row, u32 lane) {
+    float v[4];
+    load_x4(xp, v);
+    if constexpr (TURNED) {
+        v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
+        wht128(v, INV_SQRT128);
+    }
+    store_bfrag(tab, row, lane, v);
+}
+
+// Stages nr rows of block ib into btab.
+template <bool TURNED, typename RowOf>
+TESSERA_FN void stage_direct(const x_t* x, const float* su, u32 ib, u32 k, u32 nr, u32 j, u32 lane,
+                             RowOf&& row_of, u32* btab) {
+    if (j >= nr) return;
+    u32 col = (ib << 7u) + (lane << 2u);
+    float sc[4];
+    if constexpr (TURNED) load4(su + col, sc);
+    for (u32 r = j; r < nr; r += 8u) {
+        stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, btab + (r >> 3u) * 512u, r & 7u, lane);
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+using AccTile = Sm70Acc;
+#else
+using AccTile = float[4];
+#endif
+
+// Runs body with SM70 or fp32 accumulators.
+template <u32 BOOK, u32 NT, typename Body>
+TESSERA_FN void with_acc(float acc[NT][4], u32 lane, Body&& body) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    Sm70Acc acc_q[NT];
+    sm70_zero<NT>(acc_q);
+    body(acc_q);
+    sm70_flush<NT>(acc_q, acc, lane);
+#else
+    (void)lane;
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    body(acc);
+#endif
+    scale_acc<BOOK, NT>(acc);
+}
+
+// Runs one K=4 MMA step across NT tiles.
+template <u32 NT, typename Acc>
+TESSERA_FN void btab_mma(const u32 fa[4], const u32* xb, u32 u, u32 lane, Acc* acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    sm70_btab_mma<NT>(fa, xb, 512u, u * 64u, lane, acc);
+#else
+    (void)lane;
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * 512u + u * 64u);
+        u32 fb[2] = {b2.x, b2.y}; mma_m16n8k16(acc[ti], fa, fb);
+    }
+#endif
+}
+
 // Single-block K=4 direct-warp MMA without SMEM weight staging.
-template <u32 BOOK, u32 NT, typename StageX, typename Acc>
+template <u32 BOOK, u32 NT, bool EVICT = true, typename StageX, typename Acc>
 TESSERA_FN void blk_direct_k4(const u8* gb, u32 j, u32 lane, const word_map& wm,
                               const u32* btab, StageX&& stage_x, Acc* acc) {
     u64 pol = 0ull;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    if constexpr (EVICT) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #endif
+    auto ld = [&](const u8* p) -> u32 {
+        if constexpr (EVICT) return ld_k4_evict(p, pol);
+        return ld_nc_u32(p);
+    };
     const u8* wg = gb + (j << 7u) + (lane << 2u);
     u32 raw[4];
 #pragma unroll
-    for (u32 u = 0u; u < 4u; u++) raw[u] = ld_k4_evict(wg + (u << 10u), pol);
+    for (u32 u = 0u; u < 4u; u++) raw[u] = ld(wg + (u << 10u));
     stage_x();
     prim::block_sync();
     const u32* xb = btab + (lane << 1u);
 TESSERA_SM70_U1
     for (u32 u = 0u; u < 8u; u++) {
         u32 wv = raw[u & 3u], fa[4];
-        if (u < 4u) raw[u] = ld_k4_evict(wg + ((u + 4u) << 10u), pol);
+        if (u < 4u) raw[u] = ld(wg + ((u + 4u) << 10u));
         decode_word<4u, BOOK>(wv, wm, fa);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-        sm70_btab_mma<NT>(fa, xb, 512u, u * 64u, lane, acc);
-#else
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * 512u + u * 64u);
-            u32 fb[2] = {b2.x, b2.y}; mma_m16n8k16(acc[ti], fa, fb);
-        }
-#endif
+        btab_mma<NT>(fa, xb, u, lane, acc);
     }
 }
 #endif

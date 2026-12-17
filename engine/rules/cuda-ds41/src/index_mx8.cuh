@@ -212,33 +212,72 @@ TESSERA_FN void dsi_load_q2(
     }
 }
 
+template <bool X4>
+TESSERA_FN void dsi_mx8_step(
+    const u8 (*k_smem)[128], const u8 (*ksc_smem)[4], const u32 qh[4], u32 qsc,
+    u32 kr, u32 kb0, u32 ds, u32 k_ch_bit, u32 l_row7, u32 rg, float s0[4], float s1[4]) {
+    u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
+    if constexpr (X4) {
+        u32 kb[4];
+        attn_ldm_x4(kb, &k_smem[kr][k_sw]);
+        mma::mma_mx8(s0, qh, kb, qsc, u32(ksc_smem[kb0 + rg][ds]));
+        mma::mma_mx8(s1, qh, kb + 2u, qsc, u32(ksc_smem[kb0 + 8u + rg][ds]));
+    } else {
+        (void)s1;
+        u32 kb[2];
+        mma::ldmatrix_x2(kb, &k_smem[kr][k_sw]);
+        mma::mma_mx8(s0, qh, kb, qsc, u32(ksc_smem[kb0 + rg][ds]));
+    }
+}
+
+template <bool X4>
+TESSERA_FN void dsi_mx8_q(
+    const u8 (*k_smem)[128], const u8 (*ksc_smem)[4], const u32 qr[4][4], const u32 qsc[4],
+    float w0, float w8, u32 kr, u32 kb0, u32 k_ch_bit, u32 l_row7, u32 rg,
+    float* acc, bool first) {
+    float s0[4] = {}, s1[4] = {};
+#pragma unroll
+    for (u32 ds = 0u; ds < 4u; ds++) {
+        dsi_mx8_step<X4>(k_smem, ksc_smem, qr[ds], qsc[ds], kr, kb0, ds, k_ch_bit, l_row7, rg, s0, s1);
+    }
+    dsi_relu_pair_acc(acc, s0, w0, w8, first);
+    if constexpr (X4) dsi_relu_pair_acc(acc + 2u, s1, w0, w8, first);
+}
+
+template <bool X4>
+TESSERA_FN void dsi_mx8_tail(
+    const u8 (*k_smem)[128], const u8 (*ksc_smem)[4], const void* q, const void* w,
+    u32 m, u32 ih, u32 q_fmt, u32 w_fmt, u32 krow, u32 kbase, u32 k_ch_bit, u32 l_row7,
+    u32 rg, u32 t, u32 lane, float* acc) {
+    constexpr u32 HALVES = X4 ? 2u : 1u;
+#pragma unroll 1
+    for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
+        float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
+        float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
+#pragma unroll
+        for (u32 half = 0u; half < HALVES; half++) {
+            u32 kb0 = X4 ? (half << 4u) : kbase;
+            u32 kr = X4 ? (krow + kb0) : krow;
+            float s0[4] = {}, s1[4] = {};
+#pragma unroll 1
+            for (u32 ds = 0u; ds < 4u; ds++) {
+                u32 qh[4], hsc;
+                dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
+                dsi_mx8_step<X4>(k_smem, ksc_smem, qh, hsc, kr, kb0, ds, k_ch_bit, l_row7, rg, s0, s1);
+            }
+            dsi_relu_pair_acc(acc + (half << 2u), s0, hw0, hw8, false);
+            if constexpr (X4) dsi_relu_pair_acc(acc + (half << 2u) + 2u, s1, hw0, hw8, false);
+        }
+    }
+}
+
 TESSERA_FN void dsi_mma_mx8_16h(
     const u8 (*k_smem)[128], const u8 (*ksc_smem)[4],
     const u32 qr[4][4], const u32 qsc[4], float w0, float w8,
     u32 krow0, u32 k_ch_bit, u32 l_row7, u32 rg, float acc[8], bool first) {
-    float s0[4] = {}, s1[4] = {};
-#pragma unroll
-    for (u32 ds = 0u; ds < 4u; ds++) {
-        u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-        u32 kb[4];
-        attn_ldm_x4(kb, &k_smem[krow0][k_sw]);
-        mma::mma_mx8(s0, qr[ds], kb, qsc[ds], u32(ksc_smem[rg][ds]));
-        mma::mma_mx8(s1, qr[ds], kb + 2u, qsc[ds], u32(ksc_smem[8u + rg][ds]));
-    }
-    dsi_relu_pair_acc(acc + 0u, s0, w0, w8, first);
-    dsi_relu_pair_acc(acc + 2u, s1, w0, w8, first);
-    s0[0] = s0[1] = s0[2] = s0[3] = 0.0f;
-    s1[0] = s1[1] = s1[2] = s1[3] = 0.0f;
-#pragma unroll
-    for (u32 ds = 0u; ds < 4u; ds++) {
-        u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-        u32 kb[4];
-        attn_ldm_x4(kb, &k_smem[krow0 + 16u][k_sw]);
-        mma::mma_mx8(s0, qr[ds], kb, qsc[ds], u32(ksc_smem[16u + rg][ds]));
-        mma::mma_mx8(s1, qr[ds], kb + 2u, qsc[ds], u32(ksc_smem[24u + rg][ds]));
-    }
-    dsi_relu_pair_acc(acc + 4u, s0, w0, w8, first);
-    dsi_relu_pair_acc(acc + 6u, s1, w0, w8, first);
+    dsi_mx8_q<true>(k_smem, ksc_smem, qr, qsc, w0, w8, krow0, 0u, k_ch_bit, l_row7, rg, acc, first);
+    dsi_mx8_q<true>(k_smem, ksc_smem, qr, qsc, w0, w8, krow0 + 16u, 16u, k_ch_bit, l_row7, rg,
+                    acc + 4u, first);
 }
 
 TESSERA_FN void dsi_mx8_reduce_store(
@@ -277,27 +316,8 @@ TESSERA_FN void dsi_score_tile(
                         krow0, k_ch_bit, l_row7, rg, acc, false);
     }
     if (ih > 32u) {
-#pragma unroll 1
-        for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
-            float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
-            float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
-#pragma unroll
-            for (u32 half = 0u; half < 2u; half++) {
-                u32 kbase = half << 4u;
-                float s0[4] = {}, s1[4] = {};
-#pragma unroll 1
-                for (u32 ds = 0u; ds < 4u; ds++) {
-                    u32 qh[4], hsc, kb[4];
-                    dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
-                    u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                    attn_ldm_x4(kb, &k_smem[krow0 + kbase][k_sw]);
-                    mma::mma_mx8(s0, qh, kb, hsc, u32(ksc_smem[kbase + rg][ds]));
-                    mma::mma_mx8(s1, qh, kb + 2u, hsc, u32(ksc_smem[kbase + 8u + rg][ds]));
-                }
-                dsi_relu_pair_acc(acc + (half << 2u), s0, hw0, hw8, false);
-                dsi_relu_pair_acc(acc + (half << 2u) + 2u, s1, hw0, hw8, false);
-            }
-        }
+        dsi_mx8_tail<true>(k_smem, ksc_smem, q, w, m, ih, q_fmt, w_fmt,
+                           krow0, 0u, k_ch_bit, l_row7, rg, t, lane, acc);
     }
     dsi_mx8_reduce_store(acc, scores, sc_base, j0, lim, rg, t);
 }
@@ -588,44 +608,16 @@ TESSERA_FN void dsi_score_cand_mx8(
             bool has_next = (j0 + 64u < p_lim);
             if (has_next) load_k_row(nst, j0 + 64u);
             if (j0 + kbase < p_lim) {
-                float s0[4] = {};
-#pragma unroll
-                for (u32 ds = 0u; ds < 4u; ds++) {
-                    u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                    u32 kb[2];
-                    mma::ldmatrix_x2(kb, &sm.k[st][krow2][k_sw]);
-                    mma::mma_mx8(s0, qr[0][ds], kb, qsc[0][ds], u32(sm.ksc[st][kbase + rg][ds]));
-                }
                 float acc2[2];
-                dsi_relu_pair_acc(acc2, s0, w0[0], w8[0], true);
+                dsi_mx8_q<false>(sm.k[st], sm.ksc[st], qr[0], qsc[0], w0[0], w8[0],
+                                 krow2, kbase, k_ch_bit, l_row7, rg, acc2, true);
                 if (ih >= 32u) {
-                    s0[0] = s0[1] = s0[2] = s0[3] = 0.0f;
-#pragma unroll
-                    for (u32 ds = 0u; ds < 4u; ds++) {
-                        u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                        u32 kb[2];
-                        mma::ldmatrix_x2(kb, &sm.k[st][krow2][k_sw]);
-                        mma::mma_mx8(s0, qr[1][ds], kb, qsc[1][ds],
-                                     u32(sm.ksc[st][kbase + rg][ds]));
-                    }
-                    dsi_relu_pair_acc(acc2, s0, w0[1], w8[1], false);
+                    dsi_mx8_q<false>(sm.k[st], sm.ksc[st], qr[1], qsc[1], w0[1], w8[1],
+                                     krow2, kbase, k_ch_bit, l_row7, rg, acc2, false);
                 }
                 if (ih > 32u) {
-#pragma unroll 1
-                    for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
-                        float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
-                        float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
-                        s0[0] = s0[1] = s0[2] = s0[3] = 0.0f;
-#pragma unroll 1
-                        for (u32 ds = 0u; ds < 4u; ds++) {
-                            u32 qh[4], hsc, kb[2];
-                            dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
-                            u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                            mma::ldmatrix_x2(kb, &sm.k[st][krow2][k_sw]);
-                            mma::mma_mx8(s0, qh, kb, hsc, u32(sm.ksc[st][kbase + rg][ds]));
-                        }
-                        dsi_relu_pair_acc(acc2, s0, hw0, hw8, false);
-                    }
+                    dsi_mx8_tail<false>(sm.k[st], sm.ksc[st], q, w, m, ih, q_fmt, w_fmt,
+                                        krow2, kbase, k_ch_bit, l_row7, rg, t, lane, acc2);
                 }
                 acc2[0] += __shfl_xor_sync(0xFFFFFFFFu, acc2[0], 4u);
                 acc2[1] += __shfl_xor_sync(0xFFFFFFFFu, acc2[1], 4u);

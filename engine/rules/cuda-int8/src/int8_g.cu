@@ -313,40 +313,35 @@ TESSERA_FN void i8g_mm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
             for (u32 i = 0u; i < 4u; i++) sh[i >> 1u][i & 1u] = (row_sh[i >> 1u][i & 1u] + ch_sh) & 7u;
         }
     };
-#if I8G_FAST_PIPE
-    i8g_load_w(sm.k.sw[0], w, n0, n, row_bytes, 0u, tid);
+    constexpr bool FAST = (I8G_FAST_PIPE != 0u);
+    if constexpr (FAST) i8g_load_w(sm.k.sw[0], w, n0, n, row_bytes, 0u, tid);
     i8g_fetch_x(xr, x, r0, m, k, 0u, tid);
     for (u32 ch = 0u; ch < chunks; ch++) {
-        u32 cur = ch & 1u;
+        u32 cur = FAST ? (ch & 1u) : 0u;
+        if constexpr (!FAST) i8g_load_w(sm.k.sw[0], w, n0, n, row_bytes, ch, tid);
         i8g_store_x(sm.k.sx, xr, tid);
-        i8g_fetch_x(xr, x, r0, m, k, (ch << 7u) + 64u, tid);
+        if constexpr (FAST) {
+            i8g_fetch_x(xr, x, r0, m, k, (ch << 7u) + 64u, tid);
+        } else if (ch + 1u < chunks) {
+            i8g_fetch_x(xr, x, r0, m, k, (ch + 1u) << 7u, tid);
+        }
         matmul::cp_wait0();
         prim::block_sync();
-        if (ch + 1u < chunks) i8g_load_w(sm.k.sw[cur ^ 1u], w, n0, n, row_bytes, ch + 1u, tid);
+        if constexpr (FAST) {
+            if (ch + 1u < chunks) i8g_load_w(sm.k.sw[cur ^ 1u], w, n0, n, row_bytes, ch + 1u, tid);
+        }
         u32 sh[2][2] = {};
         calc_sh(ch, sh);
-        i8g_stage<0u, 4u>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);
+        i8g_stage<0u, FAST ? 4u : 8u>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);
         prim::block_sync();
-        i8g_store_x(sm.k.sx, xr, tid);
-        if (ch + 1u < chunks) i8g_fetch_x(xr, x, r0, m, k, (ch + 1u) << 7u, tid);
-        prim::block_sync();
-        i8g_stage<4u, 4u>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);
-        if (ch + 1u < chunks) prim::block_sync();
+        if constexpr (FAST) {
+            i8g_store_x(sm.k.sx, xr, tid);
+            if (ch + 1u < chunks) i8g_fetch_x(xr, x, r0, m, k, (ch + 1u) << 7u, tid);
+            prim::block_sync();
+            i8g_stage<4u, 4u>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);
+            if (ch + 1u < chunks) prim::block_sync();
+        }
     }
-#else
-    i8g_fetch_x(xr, x, r0, m, k, 0u, tid);
-    for (u32 ch = 0u; ch < chunks; ch++) {
-        i8g_load_w(sm.k.sw[0], w, n0, n, row_bytes, ch, tid);
-        i8g_store_x(sm.k.sx, xr, tid);
-        if (ch + 1u < chunks) i8g_fetch_x(xr, x, r0, m, k, (ch + 1u) << 7u, tid);
-        matmul::cp_wait0();
-        prim::block_sync();
-        u32 sh[2][2] = {};
-        calc_sh(ch, sh);
-        i8g_stage<0u, 8u>(sm.k.sw[0], sm.k.sx, sh, n_base, m_base, lane, acc);
-        prim::block_sync();
-    }
-#endif
     prefill_store_2pass<2u, 8u, 132u, 64u, 8u, 0u, false>(
         sm.out, acc, nullptr, nullptr, y, m, n, r0, n0, 0u, wm << 1u, n_base, lane >> 2u,
         lane & 3u, tid >> 5u, (tid & 31u) << 2u, 0u);

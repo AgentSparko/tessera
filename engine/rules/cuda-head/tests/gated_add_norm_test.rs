@@ -92,13 +92,8 @@ fn gated_add_norm_cuda() {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].rule, "cuda_gated_add_norm");
         let Some(s) = &gpu else { continue };
-        let base = lower(
-            &g,
-            0,
-            &[(Rows, rows as u64)],
-            &dev.clone().without("cuda_gated_add_norm"),
-        )
-        .unwrap();
+        let base_dev = dev.clone().without("cuda_gated_add_norm");
+        let base = lower(&g, 0, &[(Rows, rows as u64)], &base_dev).unwrap();
         let (mut r_new, mut r_ref) = (open(plan, s).unwrap(), open(base, s).unwrap());
         if norm {
             let wt = Weight::Floats(Tensor::f32(vec![width], fill(width, 0.25)));
