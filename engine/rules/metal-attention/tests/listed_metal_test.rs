@@ -1,11 +1,10 @@
 //! Verifies native Metal grouped-query attention over listed keys.
 
-mod common;
-
-use common::{advance, has, m4_pro, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::metal::{advance, metal, rows};
+use tessera_rule_cases::testing::{has_step as has, m4_pro};
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
@@ -160,7 +159,7 @@ fn listed_metal_matches() {
 #[test]
 fn listed_plan_rows_scope() {
     let g = tessera_testkit::freeze_local_rows(graph(16, 2, 64, 100), 4);
-    let base = Device::default().on(m4_pro()).favoring("listed_metal");
+    let base = Device::default().on(m4_pro(true)).favoring("listed_metal");
     for (spec, reduced) in [
         ("listed_metal:splits=3,rows=16,chip=apple9", true),
         ("listed_metal:splits=3,rows=4,chip=apple9", false),

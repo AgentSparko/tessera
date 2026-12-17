@@ -1,11 +1,10 @@
 //! Verifies native Metal GQA split-K decode and FlashAttention-2 prefill.
 
-mod common;
-
-use common::{advance, apple, has, kernels, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
+use tessera_rule_cases::testing::{has_step as has, names as kernels, tuned};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
@@ -141,13 +140,10 @@ fn gqa_step(
 }
 
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {
-    let mut dev = Device::guess(&host())
+    let dev = Device::guess(&host())
         .on(apple(arch, &format!("Apple {arch}"), 20, 273e9))
         .pinned(Pins::default().kept(BF16_FORM));
-    for spec in specs {
-        dev.knobs.parse(spec).unwrap();
-    }
-    dev
+    tuned(&dev, specs)
 }
 
 const ATTN: &str = "attn_metal_reduce";
@@ -270,10 +266,8 @@ fn knobs_tuned_parity() {
     for &(start, cnt, specs, expect_k) in steps {
         let (inputs, sizes) = gqa_step(&mut draws, &[(0, start, cnt)], [8, 2, 64], 2);
         let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-        let mut dev = Device::guess(&settings).pinned(Pins::default().kept(BF16_FORM));
-        for spec in specs {
-            dev.knobs.parse(spec).unwrap();
-        }
+        let dev = Device::guess(&settings).pinned(Pins::default().kept(BF16_FORM));
+        let dev = tuned(&dev, specs);
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         assert!(has(&plan, expect_k));
         let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
@@ -403,10 +397,7 @@ fn mla_bf16_sinks_parity() {
             let want = run_kept(&g, &ref_weights, &mut store, 0, &inputs).unwrap();
             let mut pins = Pins::default().kept(BF16_FORM);
             pins.weights = BF16_FORM;
-            let mut dev = Device::guess(&settings).pinned(pins);
-            for spec in specs {
-                dev.knobs.parse(spec).unwrap();
-            }
+            let dev = tuned(&Device::guess(&settings).pinned(pins), specs);
             let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             assert!(has(&plan, "mla_metal"), "h={heads} w={width}");
@@ -517,9 +508,7 @@ fn mla_nope512_parity() {
             if !want_tx {
                 dev.platform.limits.tensor_ops = false;
             }
-            for spec in specs {
-                dev.knobs.parse(spec).unwrap();
-            }
+            let dev = tuned(&dev, specs);
             let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let step = plan.steps.iter().find(|s| s.kernel.name() == "mla_metal");

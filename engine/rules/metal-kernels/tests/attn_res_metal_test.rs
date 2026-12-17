@@ -2,13 +2,14 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
+use tessera_rule_cases::testing::m4_pro;
 
 use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, DimName, EntryKind, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::module::module;
-use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -26,19 +27,6 @@ struct Query {
 fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
     let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
     Tensor::f32(shape, data)
-}
-
-fn m4_pro() -> Platform {
-    let mut p = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    };
-    p.limits.msl_bfloat = true;
-    p
 }
 
 fn attn_res_graph(
@@ -118,7 +106,9 @@ fn attn_res_matches() {
     ] {
         let g = attn_res_graph(prev as u64, width as u64, queries as u64, rms_last, true);
         let form = if q_bf16 { BF16_FORM } else { F32_FORM };
-        let plan_dev = Device::guess(&host()).on(m4_pro()).pinned(Pins::all(form));
+        let plan_dev = Device::guess(&host())
+            .on(m4_pro(true))
+            .pinned(Pins::all(form));
         let p = lower(&g, 0, &[(Rows, rows as u64)], &plan_dev).unwrap();
         let names: Vec<&str> = p.steps.iter().map(|s| s.kernel.name()).collect();
         let want_name = if queries == 3 {
@@ -208,7 +198,7 @@ fn has_attn_res(g: &tessera_trace::Graph, dev: &Device) -> bool {
 #[test]
 fn rejects_untransposed() {
     let dev = Device::guess(&host())
-        .on(m4_pro())
+        .on(m4_pro(true))
         .pinned(Pins::all(F32_FORM));
     assert!(
         has_attn_res(&attn_res_graph(2, 128, 3, true, true), &dev),
@@ -223,7 +213,7 @@ fn rejects_untransposed() {
 #[test]
 fn requires_bfloat() {
     let g = attn_res_graph(3, 128, 3, true, true);
-    let mut plat = m4_pro();
+    let mut plat = m4_pro(true);
     plat.limits.msl_bfloat = false;
     let dev = Device::guess(&host()).on(plat).pinned(Pins::all(F32_FORM));
     assert!(
@@ -235,7 +225,7 @@ fn requires_bfloat() {
         "missing msl_bfloat must not select bfloat shader"
     );
     let capable = Device::guess(&host())
-        .on(m4_pro())
+        .on(m4_pro(true))
         .pinned(Pins::all(F32_FORM));
     assert!(
         can_run_attn_res(&capable),

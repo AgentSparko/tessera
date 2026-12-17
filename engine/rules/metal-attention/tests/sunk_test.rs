@@ -1,11 +1,10 @@
 //! The tiled and split sink rules against the interpreter.
 
-mod common;
-
-use common::{advance, kernels, m4_pro, metal_bf16, rows, sink_logits};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::metal::{advance, metal_bf16, rows, sink_logits};
+use tessera_rule_cases::testing::{m4_pro, names as kernels};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
@@ -287,7 +286,7 @@ fn sunk_reads_rings() {
 /// Metal prefill takes the tiles. Few rows do not.
 #[test]
 fn metal_takes_sunk() {
-    let apple = Device::guess(&host()).on(m4_pro());
+    let apple = Device::guess(&host()).on(m4_pro(true));
     for c in CASES {
         let g = graph(c);
         let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &apple).unwrap();
@@ -306,7 +305,7 @@ fn metal_takes_sunk() {
 /// Wide Metal prefill takes the bf16 tiles, unfavored.
 #[test]
 fn sunk_metal_is_picked() {
-    let apple = Device::guess(&host()).on(m4_pro());
+    let apple = Device::guess(&host()).on(m4_pro(true));
     // A window keeps a ring. Causal rows keep all.
     for (c, kept) in [(CASES[2], "ring"), (CASES[5], "dense")] {
         let g = graph(c);
@@ -327,7 +326,7 @@ fn sunk_metal_is_picked() {
             Pins::all(F32_FORM).kept(BF16_FORM),
             Pins::all(BF16_FORM).kept(BF16_FORM),
         ] {
-            let bf = Device::guess(&host()).on(m4_pro()).pinned(pins);
+            let bf = Device::guess(&host()).on(m4_pro(true)).pinned(pins);
             let names = kernels(&lower(&g, 0, &sizes(LAUNCHES[0]), &bf).unwrap());
             assert!(
                 names.contains(&METAL) && !names.contains(&"listed_attend"),
@@ -336,7 +335,7 @@ fn sunk_metal_is_picked() {
         }
         let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
         assert!(!kernels(&few).contains(&METAL), "{c:?}");
-        let mut old_msl = m4_pro();
+        let mut old_msl = m4_pro(true);
         old_msl.limits.msl_bfloat = false;
         let old_dev = Device::guess(&host()).on(old_msl);
         let fallback = kernels(&lower(&g, 0, &sizes(LAUNCHES[0]), &old_dev).unwrap());

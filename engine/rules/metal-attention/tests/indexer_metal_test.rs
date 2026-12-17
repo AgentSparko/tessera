@@ -1,11 +1,10 @@
 //! Parity tests for native Metal simdgroup_matrix Lightning Indexer.
 
-mod common;
-
-use common::{advance, apple, has, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::has_step as has;
+use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
 
 use std::collections::BTreeSet;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};

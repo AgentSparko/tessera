@@ -1,11 +1,10 @@
 //! Verifies native Metal half-MMA FlashAttention-2 over packed sequences.
 
-mod common;
-
-use common::{apple, has, metal};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::has_step as has;
+use tessera_rule_cases::testing::metal::{apple, metal};
 
 use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};

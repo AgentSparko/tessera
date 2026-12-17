@@ -1,16 +1,14 @@
-//! Shared Metal test runs, platforms, rows and plan lookups.
-#![allow(dead_code)]
+//! Metal test helpers and mock Apple platforms.
 
+use super::{gpu_runs, opened};
 use tessera_interp::Tensor;
 use tessera_lower::{Backend, Device, Limits, Plan, Platform, Settings};
-use tessera_rule_cases::testing::opened;
 use tessera_run::Run;
-use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 
 /// The first Metal GPU run, if any.
 pub fn metal() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
+    gpu_runs(Backend::Metal)
 }
 
 /// The first Metal GPU run with MSL bfloat, if any.
@@ -29,23 +27,6 @@ pub fn apple(arch: &str, name: &str, units: usize, bandwidth: f64) -> Platform {
         bandwidth,
         ..Platform::assumed(Limits::assumed())
     }
-}
-
-/// An M4 Pro with MSL bfloat.
-pub fn m4_pro() -> Platform {
-    let mut plat = apple("apple9", "Apple M4 Pro", 20, 273e9);
-    plat.limits.msl_bfloat = true;
-    plat
-}
-
-/// The kernel names of `plan`.
-pub fn kernels(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
-/// Whether `plan` launches the kernel `name`.
-pub fn has(plan: &Plan, name: &str) -> bool {
-    plan.steps.iter().any(|s| s.kernel.name() == name)
 }
 
 /// Slots and positions for runs of (slot, first position, count).

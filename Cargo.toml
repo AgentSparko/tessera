@@ -112,6 +112,7 @@ tessera-intel-linear = { path = "engine/rules/intel-linear" }
 tessera-intel-trellis = { path = "engine/rules/intel-trellis" }
 tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
+tessera-metal-delta = { path = "engine/rules/metal-delta" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }

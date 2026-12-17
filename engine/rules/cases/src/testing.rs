@@ -5,6 +5,7 @@ mod check;
 pub mod cuda;
 pub mod int8;
 mod kit;
+pub mod metal;
 mod parity;
 pub mod scope;
 pub mod slot_bias;

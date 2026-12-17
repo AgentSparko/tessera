@@ -1,11 +1,10 @@
 //! Verifies native Metal Gated DeltaNet and causal conv1d kernels.
 
-mod common;
-
-use common::{advance, apple, has, m4_pro, metal};
 use tessera_attention as _;
 use tessera_kernels as _;
-use tessera_metal_attention as _;
+use tessera_metal_delta as _;
+use tessera_rule_cases::testing::metal::{advance, apple, metal};
+use tessera_rule_cases::testing::{has_step as has, m4_pro};
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role, Shape};
@@ -197,7 +196,9 @@ fn conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64, mo
 
 #[test]
 fn conv_sconv_modes() {
-    let dev = Device::guess(&host()).on(m4_pro()).favoring("conv_metal");
+    let dev = Device::guess(&host())
+        .on(m4_pro(true))
+        .favoring("conv_metal");
     // Positive checks for fused modes 1, 2, and SiLU (4).
     for mode in [1u8, 2, 4] {
         let g = conv_graph(2, 32, 4, 1, 32, mode);

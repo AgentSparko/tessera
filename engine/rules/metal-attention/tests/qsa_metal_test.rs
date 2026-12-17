@@ -1,11 +1,10 @@
 //! Verifies native Metal QSA block scores and top-k selection.
 
-mod common;
-
-use common::{advance, apple, kernels, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
+use tessera_rule_cases::testing::names as kernels;
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};

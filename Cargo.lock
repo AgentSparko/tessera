@@ -3282,6 +3282,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-metal-delta"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernel-registry",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-metal-kernels"
 version = "0.1.0"
 dependencies = [
@@ -3720,6 +3736,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-metal-attention",
+ "tessera-metal-delta",
  "tessera-metal-kernels",
  "tessera-metal-linear",
  "tessera-rocm-kernels",

@@ -24,6 +24,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 pub(crate) use tessera_lower::plan_target;
 use tessera_metal_attention as _;
+use tessera_metal_delta as _;
 use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
 use tessera_rocm_kernels as _;

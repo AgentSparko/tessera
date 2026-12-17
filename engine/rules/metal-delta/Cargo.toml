@@ -1,0 +1,21 @@
+[package]
+name = "tessera-metal-delta"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules"
+
+[dependencies]
+tessera-attention = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-kernel-registry = { workspace = true }
+
+[dev-dependencies]
+tessera-run-device = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-rule-cases = { workspace = true }
+tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }
