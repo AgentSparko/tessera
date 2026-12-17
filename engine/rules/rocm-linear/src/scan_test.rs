@@ -2,21 +2,29 @@
 
 use crate::epi_test::rdna4_platform;
 use crate::rocm_test::{
-    cases, fixed_rocm, knobbed, load_all, packed_ref, rdna3_platform, rocm_gpu_setup, run_close,
+    assert_bad_knobs, cases, dev_on, draw_f32, draw_vec, fixed_rocm, guess_on, knobbed, load_all,
+    low, packed_ref, rdna3_platform, rocm_gpu_setup, run_close,
 };
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, PEEK, Pins, Settings, Shape, lower};
-use tessera_run::open;
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::{Device, PEEK, Pins, Plan, Settings, Shape, Weight, explain, lower};
+use tessera_run::{Run, open};
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, unit_keys};
 use tessera_trace::{EntryKind, Model, Norm, PathSeg, Port, TensorType, Vector, Weights};
 
-fn draw_f32(shape: Vec<usize>, scale: f32, bias: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale + bias).collect())
+fn pack_specs(
+    specs: &[(Vec<usize>, f32, f32)],
+    form: &'static dyn Stored,
+    rng: &mut Noise,
+) -> (Vec<Tensor>, Vec<Option<Weight>>) {
+    let one = |(sh, sc, bi): &(Vec<usize>, f32, f32)| {
+        let v = draw_vec(sh.iter().product(), *sc, *bi, rng);
+        packed_ref(form, sh.clone(), &v)
+    };
+    specs.iter().map(one).unzip()
 }
 
 fn delta_inputs(rows: usize, [heads, kv, dk, dv]: [usize; 4], rng: &mut Noise) -> Vec<Tensor> {
@@ -29,47 +37,92 @@ fn delta_inputs(rows: usize, [heads, kv, dk, dv]: [usize; 4], rng: &mut Noise) -
     ]
 }
 
+struct KeptRun<'a> {
+    run: Box<dyn Run>,
+    st: Store,
+    g: &'a Graph,
+    ws: &'a [Tensor],
+}
+
+impl<'a> KeptRun<'a> {
+    fn new(
+        plan: Plan,
+        s: &Settings,
+        g: &'a Graph,
+        ws: &'a [Tensor],
+        pk: &[Option<Weight>],
+    ) -> Self {
+        let mut run = open(plan, s).unwrap();
+        load_all(&mut *run, ws, pk);
+        Self {
+            run,
+            st: Store::default(),
+            g,
+            ws,
+        }
+    }
+
+    fn step(&mut self, ins: &[Tensor], tol: [f32; 2], tag: &str) {
+        let want = run_kept(self.g, self.ws, &mut self.st, 0, ins).unwrap();
+        run_close(&mut *self.run, ins, &want[0], tol, tag);
+    }
+}
+
+fn has_peek(g: &Graph, rows: u64, dev: &Device) -> bool {
+    let p = lower(g, 0, &[(Rows, rows), (PEEK, 1)], dev).unwrap();
+    p.steps[0].kernel.commit().is_some()
+}
+
+fn assert_single(plan: &Plan, name: &str) {
+    assert_eq!((plan.steps.len(), plan.steps[0].kernel.name()), (1, name));
+}
+
+fn assert_no_knob(g: &Graph, dev: &Device, kernel: &str, name: &str, val: usize) {
+    let rep = explain(g, 0, &[], dev).unwrap();
+    let hit = rep
+        .knobs
+        .iter()
+        .any(|k| k.kernel == kernel && k.name == name && k.chosen && k.value == Some(val));
+    assert!(!hit);
+}
+
+enum DeltaMode {
+    VecDecay,
+    Static(u64, bool, bool),
+    Ng(Act, bool),
+}
+
 #[test]
 fn rocm_delta_selection() {
-    let dev = Device::guess(&Settings::default()).on(rdna3_platform());
+    let dev = guess_on(rdna3_platform(), Pins::default());
     for (dk, rows, want) in cases![
         (128u64, 8u64, "rocm_delta_dec_128"); (128, 24, "rocm_delta_128");
         (128, 64, "rocm_delta_wy128"); (64, 1, "rocm_delta_64")
     ] {
         let g = ragged_delta(8, [48, 16, dk, 128], 2048);
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        let step = &plan.steps[0];
-        assert_eq!(step.kernel.name(), "rocm_delta_rows");
-        assert_eq!(
-            fixed_rocm(step.kernel.source()).0,
-            want,
-            "dk={dk} rows={rows}"
-        );
-        let peek = lower(&g, 0, &[(Rows, rows), (PEEK, 1)], &dev).unwrap();
-        assert!(
-            peek.steps[0].kernel.commit().is_some(),
-            "dk={dk} rows={rows}"
-        );
-        // Scalar hand rule declines KDA vector decay.
-        let kda = build_delta([8, 2048, 48, 16, dk], true, None, false, false, None);
-        let kp = lower(&kda, 0, &[(Rows, rows)], &dev).unwrap();
-        assert_eq!(kp.steps[0].kernel.name(), "delta_rows");
+        let plan = low(&g, rows, &dev);
+        assert_eq!(plan.steps[0].kernel.name(), "rocm_delta_rows");
+        assert_eq!(fixed_rocm(plan.steps[0].kernel.source()).0, want);
+        assert!(has_peek(&g, rows, &dev));
+        let kda = build_delta([8, 2048, 48, 16, dk], DeltaMode::VecDecay);
+        assert_eq!(low(&kda, rows, &dev).steps[0].kernel.name(), "delta_rows");
     }
 
-    // Chunkwise WY honors wy_min_rows on RDNA 3/3.5 and RDNA 4.
+    // Chunkwise WY honors wy_min_rows on RDNA 3/3.5 and 4.
     let g128 = ragged_delta(8, [48, 16, 128, 128], 2048);
     for plat in [rdna3_platform(), rdna4_platform()] {
-        let dev_wy = Device::guess(&Settings::default()).on(plat);
+        let dev_wy = guess_on(plat, Pins::default());
         for (rows, want) in cases![
-            (16u64, "rocm_delta_dec_128"); (24, "rocm_delta_128"); (64, "rocm_delta_wy128");
-            (2048, "rocm_delta_wy128")
+            (16u64, "rocm_delta_dec_128"); (24, "rocm_delta_128");
+            (64, "rocm_delta_wy128"); (2048, "rocm_delta_wy128")
         ] {
-            let got = first_fixed(&g128, &[(Rows, rows)], &dev_wy).0;
-            assert_eq!(got, want, "rows={rows}");
+            assert_eq!(first_fixed(&g128, &[(Rows, rows)], &dev_wy).0, want);
         }
         let dev_tuned = knobbed(dev_wy, &["rocm_delta_rows:wy_min_rows=128"]);
-        let got = first_fixed(&g128, &[(Rows, 64)], &dev_tuned).0;
-        assert_eq!(got, "rocm_delta_128");
+        assert_eq!(
+            first_fixed(&g128, &[(Rows, 64)], &dev_tuned).0,
+            "rocm_delta_128"
+        );
     }
 }
 
@@ -85,67 +138,58 @@ fn delta_ab(
     }
     let decl = |n: &str| Vector::declare(m, &mut vec![PathSeg::Field(n.into())], &[heads.into()]);
     let (bias, alog) = (decl("dt_bias"), decl("a_log"));
-    let d = g
-        .add_vector(&bias)
-        .act(Act::Softplus)
-        .mul(&alog.stored().act(Act::Exp))
-        .scale(-1.0);
+    let exp = alog.stored().act(Act::Exp);
+    let d = g.add_vector(&bias).act(Act::Softplus).mul(&exp).scale(-1.0);
     (d, b.act(Act::Sigmoid))
 }
 
-fn build_delta(
-    [seqs, max_rows, heads, kv, dk]: [u64; 5],
-    vec_decay: bool,
-    static_rows: Option<u64>,
-    extra_rows: bool,
-    tail_silu: bool,
-    ng: Option<(Act, bool)>,
-) -> Graph {
+fn build_delta([seqs, max_rows, heads, kv, dk]: [u64; 5], mode: DeltaMode) -> Graph {
+    let (vec_decay, static_rows, extra_rows, tail_silu, ng) = match mode {
+        DeltaMode::VecDecay => (true, None, false, false, None),
+        DeltaMode::Static(sr, ex, tail) => (false, Some(sr), ex, tail, None),
+        DeltaMode::Ng(act, ab) => (false, None, false, false, Some((act, ab))),
+    };
     let mut dims = vec![Dim::fixed(Seqs, seqs)];
     if static_rows.is_none() || extra_rows {
         dims.push(Dim::bounded(Rows, max_rows));
     }
     let m = Model::new(dims);
     let r = static_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
-    let f = |s: &[u64]| tok(&r, s);
     let g_dims: &[u64] = if vec_decay { &[heads, dk] } else { &[heads] };
-    let kept = m.kept(TensorType::new(
-        vec![
-            DimExpr::from(Seqs),
-            DimExpr::Const(heads),
-            DimExpr::Const(dk),
-            DimExpr::Const(128),
-        ],
+    let k_ty = TensorType::new(
+        vec![Seqs.into(), heads.into(), dk.into(), 128u64.into()],
         DType::F32,
-    ));
+    );
+    let kept = m.kept(k_ty);
     let mut ports = vec![
-        f(&[kv, dk]),
-        f(&[kv, dk]),
-        f(&[heads, 128]),
-        f(g_dims),
-        f(&[heads]),
+        tok(&r, &[kv, dk]),
+        tok(&r, &[kv, dk]),
+        tok(&r, &[heads, 128]),
+        tok(&r, g_dims),
+        tok(&r, &[heads]),
     ];
     if ng.is_some() {
-        ports.push(f(&[heads, 128]));
+        ports.push(tok(&r, &[heads, 128]));
     }
     ports.extend(slot_ports(&r));
     let e = m.entry_many(EntryKind::Step, &ports);
-    let [q, k, v, g, b] = [&e[0], &e[1], &e[2], &e[3], &e[4]];
-    let by = [&e[ports.len() - 2], &e[ports.len() - 1]];
+    let (args, by) = (
+        [&e[0], &e[1], &e[2]],
+        [&e[ports.len() - 2], &e[ports.len() - 1]],
+    );
     let out = if let Some((act, fuse_ab)) = ng {
         let w = Norm::declare(
             &m,
             &mut vec![PathSeg::Field("norm".into())],
             &[128u64.into()],
         );
-        let (decay, rate) = delta_ab(&m, g, b, heads, fuse_ab);
-        m.delta_rows(0.125, &kept, [q, k, v], [&decay, &rate], by)
-            .rms_norm(&w, 1e-6)
-            .mul(&e[5].act(act))
+        let (decay, rate) = delta_ab(&m, &e[3], &e[4], heads, fuse_ab);
+        let d = m.delta_rows(0.125, &kept, args, [&decay, &rate], by);
+        d.rms_norm(&w, 1e-6).mul(&e[5].act(act))
     } else {
-        let d = m.delta_rows(0.125, &kept, [q, k, v], [g, b], by);
+        let d = m.delta_rows(0.125, &kept, args, [&e[3], &e[4]], by);
         if tail_silu {
-            d.reshape(vec![DimExpr::Const(24576)]).act(Act::Silu)
+            d.reshape(vec![24576u64.into()]).act(Act::Silu)
         } else {
             d
         }
@@ -166,41 +210,10 @@ fn tok(r: &DimExpr, s: &[u64]) -> Port {
 /// Slot and position ports over `r` rows.
 fn slot_ports(r: &DimExpr) -> [Port; 2] {
     let ids = TensorType::new(vec![r.clone()], DType::U32);
-    let port = |role, ty| Port { role, ty };
-    [port(Role::Slots, ids.clone()), port(Role::Positions, ids)]
-}
-
-fn check_delta_steps(
-    g: &Graph,
-    plan: tessera_lower::Plan,
-    settings: &Settings,
-    [seqs, rows]: [usize; 2],
-    dims: [usize; 4],
-    rng: &mut Noise,
-) {
-    let mut store = Store::default();
-    let mut runner = open(plan, settings).unwrap();
-    for step in 0..3u32 {
-        let per = (rows / seqs).max(1) as u32;
-        let mut slots = Vec::with_capacity(rows);
-        let mut pos = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let lead = (r / seqs) as u32;
-            let dup = seqs == 2 && r == 4 && (rows == 8 || rows >= 32);
-            pos.push(match (step, r < seqs, dup) {
-                (0, true, _) => 0,
-                (_, _, true) => step * per + lead - 1,
-                _ => step * per + lead,
-            });
-            slots.push((r % seqs) as u32);
-        }
-        let mut inputs = delta_inputs(rows, dims, rng);
-        inputs.push(Tensor::u32(vec![rows], slots));
-        inputs.push(Tensor::u32(vec![rows], pos));
-        let want = run_kept(g, &[], &mut store, 0, &inputs).unwrap();
-        let tag = format!("seqs={seqs} rows={rows} dk={} step={step}", dims[2]);
-        run_close(&mut *runner, &inputs, &want[0], [0.99999, 2e-4], &tag);
-    }
+    [Role::Slots, Role::Positions].map(|role| Port {
+        role,
+        ty: ids.clone(),
+    })
 }
 
 #[test]
@@ -210,8 +223,6 @@ fn rocm_delta_parity() {
     };
     let dev = Device::guess(&settings).without("conv_silu_rocm");
     let mut rng = Noise(0xDE17_A128);
-
-    // Decode, filler-row verify, chunked F32, then FP16 WMMA WY.
     for (seqs, dk, rows, wy) in cases![
         (2usize, 64usize, 1usize, false); (2, 64, 8, false); (2, 64, 64, false); (2, 128, 1, false);
         (2, 128, 8, false); (2, 128, 24, false); (1, 128, 128, true); (1, 128, 45, true);
@@ -219,16 +230,35 @@ fn rocm_delta_parity() {
     ] {
         let dims = [8usize, 4, dk, 128];
         let g = ragged_delta(seqs as u64, dims.map(|d| d as u64), 512);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let plan = low(&g, rows as u64, &dev);
         assert_eq!(plan.steps[0].kernel.name(), "rocm_delta_rows");
         if wy {
-            let entry = fixed_rocm(plan.steps[0].kernel.source()).0;
-            assert!(
-                matches!(entry, "rocm_delta_wy64" | "rocm_delta_wy128"),
-                "unexpected WY entry {entry}"
+            let e = fixed_rocm(plan.steps[0].kernel.source()).0;
+            assert!(matches!(e, "rocm_delta_wy64" | "rocm_delta_wy128"));
+        }
+        let mut kr = KeptRun::new(plan, &settings, &g, &[], &[]);
+        for step in 0..3u32 {
+            let per = (rows / seqs).max(1) as u32;
+            let (slots, pos) = (0..rows)
+                .map(|r| {
+                    let lead = (r / seqs) as u32;
+                    let dup = seqs == 2 && r == 4 && (rows == 8 || rows >= 32);
+                    let p = match (step, r < seqs, dup) {
+                        (0, true, _) => 0,
+                        (_, _, true) => step * per + lead - 1,
+                        _ => step * per + lead,
+                    };
+                    ((r % seqs) as u32, p)
+                })
+                .unzip();
+            let mut ins = delta_inputs(rows, dims, &mut rng);
+            ins.extend([Tensor::u32(vec![rows], slots), Tensor::u32(vec![rows], pos)]);
+            kr.step(
+                &ins,
+                [0.99999, 2e-4],
+                &format!("s={seqs} r={rows} dk={dk} t={step}"),
             );
         }
-        check_delta_steps(&g, plan, &settings, [seqs, rows], dims, &mut rng);
     }
 }
 
@@ -236,47 +266,42 @@ fn rocm_delta_parity() {
 fn conv_graph_rows(
     seqs: u64,
     width: u64,
-    dilation: u32,
+    dil: u32,
     post: &str,
     static_rows: Option<u64>,
-    extra_rows_dim: bool,
+    extra_rows: bool,
 ) -> Graph {
     let mut dims = vec![Dim::fixed(Seqs, seqs), Dim::fixed(Hidden, width)];
-    if static_rows.is_none() || extra_rows_dim {
+    if static_rows.is_none() || extra_rows {
         dims.push(Dim::bounded(Rows, 2048));
     }
     let m = Model::new(dims);
-    let port = |role, ty| Port { role, ty };
     let r = static_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
-    let x_ty = TensorType::new(vec![r.clone(), DimExpr::from(Hidden)], DType::F32);
-    let w_ty = TensorType::new(vec![DimExpr::from(Hidden), DimExpr::Const(4)], DType::F32);
-    let id_ty = TensorType::new(vec![r], DType::U32);
-    let hist = DimExpr::Const(3 * u64::from(dilation));
-    let state = m.kept(TensorType::new(
-        vec![DimExpr::from(Seqs), hist, DimExpr::from(Hidden)],
-        DType::F32,
-    ));
-    let ports = [
-        port(Role::Tokens, x_ty.clone()),
-        port(Role::Tokens, w_ty),
-        port(Role::Slots, id_ty.clone()),
-        port(Role::Positions, id_ty),
-    ];
+    let tp = |sh| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(sh, DType::F32),
+    };
+    let (x_p, w_p) = (
+        tp(vec![r.clone(), Hidden.into()]),
+        tp(vec![Hidden.into(), 4u64.into()]),
+    );
+    let [sp, pp] = slot_ports(&r);
+    let st_sh = vec![Seqs.into(), (3 * u64::from(dil)).into(), Hidden.into()];
+    let state = m.kept(TensorType::new(st_sh, DType::F32));
     let out = if post == "sconv_res" {
-        let [x, w, slots, pos, res] = m.entry(EntryKind::Step, {
-            let [a, b, c, d] = ports;
-            [a, b, c, d, port(Role::Tokens, x_ty)]
-        });
-        let conv = x.conv_rows_dynamic(&w, dilation, &state, [&slots, &pos]);
-        res.add(&x.add(&conv).scale(0.5))
+        let [x, w, slots, pos, res] = m.entry(EntryKind::Step, [x_p.clone(), w_p, sp, pp, x_p]);
+        res.add(
+            &x.add(&x.conv_rows_dynamic(&w, dil, &state, [&slots, &pos]))
+                .scale(0.5),
+        )
     } else {
-        let [x, w, slots, pos] = m.entry(EntryKind::Step, ports);
+        let [x, w, slots, pos] = m.entry(EntryKind::Step, [x_p, w_p, sp, pp]);
         let w_in = if post == "w_silu" {
             w.act(Act::Silu)
         } else {
             w
         };
-        let conv = x.conv_rows_dynamic(&w_in, dilation, &state, [&slots, &pos]);
+        let conv = x.conv_rows_dynamic(&w_in, dil, &state, [&slots, &pos]);
         match post {
             "silu" => conv.act(Act::Silu),
             "bias_silu" => {
@@ -297,23 +322,18 @@ fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
 #[test]
 fn rocm_conv_selection() {
     for plat in [rdna3_platform(), rdna4_platform()] {
-        let dev = Device::guess(&Settings::default())
-            .on(plat)
-            .without("conv_silu_rocm");
-        for (seqs, width, dil, rows, post, want) in [
-            (8u64, 8192u64, 1u32, 1u64, "silu", "rocm_conv_t4_d1"),
-            (8, 8192, 1, 2048, "silu", "rocm_conv_t4_d1"),
-            (8, 8192, 1, 2048, "bias_silu", "rocm_conv_t4_d1"),
-            (2, 64, 1, 8, "bias_silu", "rocm_conv_t4_d1"),
-            (8, 8192, 3, 8, "plain", "rocm_conv_t4_d3"),
-            (8, 8192, 1, 8, "sconv_res", "rocm_conv_t4_d1"),
-            (2, 64, 1, 8, "silu", "rocm_conv_t4_d1"),
-            (2, 64, 3, 64, "plain", "rocm_conv_t4_d3"),
+        let dev = guess_on(plat, Pins::default()).without("conv_silu_rocm");
+        for (seqs, width, dil, rows, post, want) in cases![
+            (8u64, 8192u64, 1u32, 1u64, "silu", "rocm_conv_t4_d1");
+            (8, 8192, 1, 2048, "silu", "rocm_conv_t4_d1");
+            (8, 8192, 1, 2048, "bias_silu", "rocm_conv_t4_d1");
+            (2, 64, 1, 8, "bias_silu", "rocm_conv_t4_d1");
+            (8, 8192, 3, 8, "plain", "rocm_conv_t4_d3");
+            (8, 8192, 1, 8, "sconv_res", "rocm_conv_t4_d1");
+            (2, 64, 1, 8, "silu", "rocm_conv_t4_d1"); (2, 64, 3, 64, "plain", "rocm_conv_t4_d3")
         ] {
-            let g = conv_graph(seqs, width, dil, post);
-            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-            assert_eq!(plan.steps.len(), 1, "w={width} d={dil} rows={rows} {post}");
-            assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
+            let plan = low(&conv_graph(seqs, width, dil, post), rows, &dev);
+            assert_single(&plan, "rocm_conv_rows");
             assert_eq!(fixed_rocm(plan.steps[0].kernel.source()).0, want, "{post}");
         }
     }
@@ -325,8 +345,7 @@ fn rocm_conv_parity() {
         return;
     };
     let dev = Device::guess(&settings).without("conv_silu_rocm");
-    let mut rng = Noise(0xC047_1D35);
-    let (seqs, width) = (2usize, 64usize);
+    let (mut rng, seqs, width) = (Noise(0xC047_1D35), 2usize, 64usize);
     for (dil, rows, post, b_form) in cases![
         (1u32, 8usize, "silu", None); (3, 64, "plain", None); (1, 8, "sconv_res", None);
         (1, 64, "bias_silu", Some(F32_FORM)); (1, 64, "bias_silu", Some(BF16_FORM));
@@ -337,16 +356,12 @@ fn rocm_conv_parity() {
             || dev.clone(),
             |f| dev.clone().pinned(Pins::default().pin("b", f)),
         );
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
+        let plan = low(&g, rows as u64, &d);
         assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
-        let (mut store, mut runner) = (Store::default(), open(plan, &settings).unwrap());
-        let mut w_refs = Vec::new();
-        if let Some(bf) = b_form {
-            let vals: Vec<f32> = (0..width).map(|_| rng.draw() * 0.5 - 0.1).collect();
-            let (r, p) = packed_ref(bf, vec![width], &vals);
-            load_all(&mut *runner, std::slice::from_ref(&r), &[p]);
-            w_refs.push(r);
-        }
+        let (w_refs, packed) = b_form.map_or_else(Default::default, |bf| {
+            pack_specs(&[(vec![width], 0.5, -0.1)], bf, &mut rng)
+        });
+        let mut kr = KeptRun::new(plan, &settings, &g, &w_refs, &packed);
         let w = draw_f32(vec![width, 4], 0.4, 0.0, &mut rng);
         for step in 0..3u32 {
             let per = (rows / seqs).max(1) as u32;
@@ -360,24 +375,27 @@ fn rocm_conv_parity() {
                     }
                 })
                 .collect();
-            let mut inputs = vec![
-                draw_f32(vec![rows, width], 0.4, 0.0, &mut rng),
+            let x = draw_f32(vec![rows, width], 0.4, 0.0, &mut rng);
+            let mut ins = vec![
+                x,
                 w.clone(),
                 Tensor::u32(vec![rows], slots),
                 Tensor::u32(vec![rows], pos),
             ];
             if post == "sconv_res" {
-                inputs.push(draw_f32(vec![rows, width], 0.4, 0.0, &mut rng));
+                ins.push(draw_f32(vec![rows, width], 0.4, 0.0, &mut rng));
             }
-            let want = run_kept(&g, &w_refs, &mut store, 0, &inputs).unwrap();
-            let tag = format!("d={dil} rows={rows} {post} step={step}");
-            run_close(&mut *runner, &inputs, &want[0], [0.99999, 2e-4], &tag);
+            kr.step(
+                &ins,
+                [0.99999, 2e-4],
+                &format!("d={dil} r={rows} {post} t={step}"),
+            );
         }
     }
 }
 
 fn dev_knobs(plat: tessera_gpukit::platform::Platform, specs: &[&str]) -> Device {
-    knobbed(Device::guess(&Settings::default()).on(plat), specs)
+    knobbed(guess_on(plat, Pins::default()), specs)
 }
 
 /// Entry and text of the first step's fixed ROCm source.
@@ -387,82 +405,60 @@ fn first_fixed(g: &Graph, sizes: &[(DimName, u64)], dev: &Device) -> (&'static s
 
 /// The `ROCM_DELTA_WAVES` define that leads `text`, if any.
 fn waves(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix("#define ROCM_DELTA_WAVES ")?;
-    rest.split_once('\n').map(|(v, _)| v)
+    text.strip_prefix("#define ROCM_DELTA_WAVES ")?
+        .split_once('\n')
+        .map(|(v, _)| v)
 }
 
 #[test]
 fn rocm_delta_knobs() {
-    let mut bad = Knobs::default();
-    for spec in [
+    assert_bad_knobs(&[
         "rocm_delta_rows:dec_max_rows=17",
         "rocm_delta_rows:waves_per_eu=0",
         "rocm_delta_rows:waves_per_eu=8",
-    ] {
-        assert!(bad.parse(spec).is_err(), "{spec}");
-    }
+    ]);
+    let (r3, r4) = (rdna3_platform(), rdna4_platform());
+    let dk = |s: &[&str]| dev_knobs(r3.clone(), s);
     let g = ragged_delta(8, [48, 16, 128, 128], 2048);
-    let r8 = &[(Rows, 8)][..];
-    // Defaults preserve decode entry and omit waves macro.
-    let (base_ent, base_txt) = first_fixed(&g, r8, &dev_knobs(rdna3_platform(), &[]));
-    assert_eq!(base_ent, "rocm_delta_dec_128");
-    assert_eq!(waves(base_txt), None);
+    let (r8, r9) = (&[(Rows, 8)][..], &[(Rows, 9)][..]);
+    let (base_ent, base_txt) = first_fixed(&g, r8, &dk(&[]));
+    assert_eq!((base_ent, waves(base_txt)), ("rocm_delta_dec_128", None));
 
-    // dec_max_rows switches rows=8 to chunk kernel while rows=4 stays decode.
-    let dev_dec = dev_knobs(rdna3_platform(), &["rocm_delta_rows:dec_max_rows=4"]);
+    let dev_dec = dk(&["rocm_delta_rows:dec_max_rows=4"]);
     assert_eq!(first_fixed(&g, r8, &dev_dec).0, "rocm_delta_128");
     assert_eq!(
         first_fixed(&g, &[(Rows, 4)], &dev_dec).0,
         "rocm_delta_dec_128"
     );
 
-    // waves_per_eu=7 emits 7 on gfx1151, clamps to 5 on gfx1201.
-    let dev_r3 = dev_knobs(
-        rdna3_platform(),
-        &["rocm_delta_rows:waves_per_eu=7,rows=1..8,chip=gfx1151"],
-    );
+    // waves_per_eu scoping, chip clamping and Rows precedence.
+    let dev_r3 = dk(&["rocm_delta_rows:waves_per_eu=7,rows=1..8,chip=gfx1151"]);
     let p_r3 = lower(&g, 0, &[(Rows, 8), (PEEK, 1)], &dev_r3).unwrap();
+    let c_r3 = p_r3.steps[0].kernel.commit().unwrap();
     assert_eq!(
         waves(fixed_rocm(p_r3.steps[0].kernel.source()).1),
         Some("7")
     );
-    let commit = p_r3.steps[0].kernel.commit().expect("commit");
-    assert_eq!(waves(fixed_rocm(commit.source()).1), Some("7"));
+    assert_eq!(waves(fixed_rocm(c_r3.source()).1), Some("7"));
     assert_eq!(waves(first_fixed(&g, &[(Rows, 16)], &dev_r3).1), None);
 
-    let dev_r4 = dev_knobs(
-        rdna4_platform(),
-        &["rocm_delta_rows:waves_per_eu=7,rows=1..8,chip=gfx1201"],
-    );
-    assert_eq!(waves(first_fixed(&g, r8, &dev_r4).1), Some("5"));
-    let dev_chip_miss = dev_knobs(
-        rdna4_platform(),
-        &["rocm_delta_rows:waves_per_eu=4,chip=gfx1151"],
-    );
-    assert_eq!(waves(first_fixed(&g, r8, &dev_chip_miss).1), None);
-
-    // Plan Rows=9 overrides static 4 rows.
-    let dev_r4_scope = dev_knobs(
-        rdna3_platform(),
-        &["rocm_delta_rows:waves_per_eu=6,rows=4..4,chip=gfx1151"],
-    );
-    let dev_r9_scope = dev_knobs(
-        rdna3_platform(),
-        &["rocm_delta_rows:waves_per_eu=6,rows=9..9,chip=gfx1151"],
-    );
-    let g_abs = build_delta([8, 2048, 48, 16, 128], false, Some(4), false, false, None);
-    assert_eq!(waves(first_fixed(&g_abs, &[], &dev_r4_scope).1), Some("6"));
-    let g_div = build_delta([8, 2048, 48, 16, 128], false, Some(4), true, false, None);
-    let r9 = &[(Rows, 9)][..];
-    assert_eq!(waves(first_fixed(&g_div, r9, &dev_r9_scope).1), Some("6"));
-    assert_eq!(waves(first_fixed(&g_div, r9, &dev_r4_scope).1), None);
+    let dims = [8, 2048, 48, 16, 128];
+    let g_abs = build_delta(dims, DeltaMode::Static(4, false, false));
+    let g_div = build_delta(dims, DeltaMode::Static(4, true, false));
+    for (gr, sz, plat, spec, want) in cases![
+        (&g, r8, &r4, "rocm_delta_rows:waves_per_eu=7,rows=1..8,chip=gfx1201", Some("5"));
+        (&g, r8, &r4, "rocm_delta_rows:waves_per_eu=4,chip=gfx1151", None);
+        (&g_abs, &[][..], &r3, "rocm_delta_rows:waves_per_eu=6,rows=4..4,chip=gfx1151", Some("6"));
+        (&g_div, r9, &r3, "rocm_delta_rows:waves_per_eu=6,rows=9..9,chip=gfx1151", Some("6"));
+        (&g_div, r9, &r3, "rocm_delta_rows:waves_per_eu=6,rows=4..4,chip=gfx1151", None)
+    ] {
+        let d = dev_knobs(plat.clone(), &[spec]);
+        assert_eq!(waves(first_fixed(gr, sz, &d).1), want);
+    }
 
     // Unrelated trailing nodes must not pollute explain knob traces.
-    let g_tail = build_delta([8, 2048, 48, 16, 128], false, Some(4), false, true, None);
-    let dev_tail = dev_knobs(
-        rdna3_platform(),
-        &["rocm_delta_rows:waves_per_eu=7,rows=24576..24576,chip=gfx1151"],
-    );
+    let g_tail = build_delta(dims, DeltaMode::Static(4, false, true));
+    let dev_tail = dk(&["rocm_delta_rows:waves_per_eu=7,rows=24576..24576,chip=gfx1151"]);
     let p_tail = lower(&g_tail, 0, &[], &dev_tail).unwrap();
     let d_step = p_tail
         .steps
@@ -470,176 +466,113 @@ fn rocm_delta_knobs() {
         .find(|s| s.kernel.name() == "rocm_delta_rows")
         .unwrap();
     assert_eq!(waves(fixed_rocm(d_step.kernel.source()).1), None);
-    let rep = tessera_lower::explain(&g_tail, 0, &[], &dev_tail).unwrap();
-    assert!(!rep.knobs.iter().any(|k| {
-        k.kernel == "rocm_delta_rows" && k.name == "waves_per_eu" && k.chosen && k.value == Some(7)
-    }));
+    assert_no_knob(&g_tail, &dev_tail, "rocm_delta_rows", "waves_per_eu", 7);
 }
 
 #[test]
 fn rocm_conv_knobs() {
-    let mut bad = Knobs::default();
-    for spec in [
+    assert_bad_knobs(&[
         "rocm_conv_rows:decode_max_rows=65",
         "rocm_conv_rows:warps=0",
         "rocm_conv_rows:warps=9",
-    ] {
-        assert!(bad.parse(spec).is_err(), "{spec}");
-    }
-    let r8 = &[(Rows, 8)][..];
-    let check = |g: &Graph, sizes: &[(DimName, u64)], dev: &Device, n: usize, grid: [_; 3]| {
-        let plan = lower(g, 0, sizes, dev).unwrap();
-        let step = &plan.steps[0];
-        assert_eq!(step.kernel.name(), "rocm_conv_rows");
-        let ls = step.kernel.launches(step);
-        let [across, down, threads] = grid;
-        assert_eq!(
-            (ls.len(), ls[0].shape),
-            (n, Shape::grid((across, down), threads))
-        );
-        plan
-    };
-    let key = |plan: &tessera_lower::Plan| plan.steps[0].kernel.load_key();
-    let g = conv_graph(8, 1024, 1, "silu");
-    let base_dev = dev_knobs(rdna3_platform(), &[]);
-    let base_dec_key = key(&check(&g, r8, &base_dev, 1, [4, 8, 64]));
-
-    // warps=4 overrides threads to 128 and updates grid + load_key.
-    let dev_w = dev_knobs(
+    ]);
+    let (r3, r8, r24, r9) = (
         rdna3_platform(),
-        &["rocm_conv_rows:warps=4,rows=8..8,chip=gfx1151"],
+        &[(Rows, 8)][..],
+        &[(Rows, 24)][..],
+        &[(Rows, 9)][..],
     );
-    let p_w = check(&g, r8, &dev_w, 1, [2, 8, 128]);
-    assert_ne!(key(&p_w), base_dec_key);
-    assert_eq!(p_w.steps[0].kernel.load(8 * 1024).unwrap().group, 128);
+    let dk = |s: &[&str]| dev_knobs(r3.clone(), s);
+    let check =
+        |g: &Graph, sz: &[(DimName, u64)], dev: &Device, n: usize, [a, d, t]: [usize; 3]| {
+            let plan = lower(g, 0, sz, dev).unwrap();
+            let ls = plan.steps[0].kernel.launches(&plan.steps[0]);
+            assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
+            assert_eq!((ls.len(), ls[0].shape), (n, Shape::grid((a, d), t)));
+            plan
+        };
+    let key = |p: &Plan| p.steps[0].kernel.load_key();
+    let (g, base_dev) = (conv_graph(8, 1024, 1, "silu"), dk(&[]));
+    let base_key = key(&check(&g, r8, &base_dev, 1, [4, 8, 64]));
+    let d_w = dk(&["rocm_conv_rows:warps=4,rows=8..8,chip=gfx1151"]);
+    let p_w = check(&g, r8, &d_w, 1, [2, 8, 128]);
+    assert!(key(&p_w) != base_key && p_w.steps[0].kernel.load(8 * 1024).unwrap().group == 128);
+    let d_chip = dk(&["rocm_conv_rows:warps=4,chip=gfx1201"]);
+    assert_eq!(key(&low(&g, 8, &d_chip)), base_key);
 
-    // Chip miss keeps defaults.
-    let dev_miss = dev_knobs(rdna3_platform(), &["rocm_conv_rows:warps=4,chip=gfx1201"]);
-    assert_eq!(key(&lower(&g, 0, r8, &dev_miss).unwrap()), base_dec_key);
-
-    // decode_max_rows=32 keeps rows=24 in single-launch decode mode.
-    let r24 = &[(Rows, 24)][..];
     let base_24 = check(&g, r24, &base_dev, 2, [1, 2, 256]);
-    let dev_d32 = dev_knobs(
-        rdna3_platform(),
-        &["rocm_conv_rows:decode_max_rows=32,rows=24..24,chip=gfx1151"],
-    );
-    let p_d32 = check(&g, r24, &dev_d32, 1, [4, 8, 64]);
-    assert_ne!(key(&p_d32), key(&base_24));
+    let dev_d32 = dk(&["rocm_conv_rows:decode_max_rows=32,rows=24..24,chip=gfx1151"]);
+    assert_ne!(key(&check(&g, r24, &dev_d32, 1, [4, 8, 64])), key(&base_24));
+    let dev_d0 = dk(&["rocm_conv_rows:decode_max_rows=0"]).favoring("rocm_conv1d");
+    assert_ne!(key(&check(&g, r8, &dev_d0, 2, [1, 1, 256])), base_key);
 
-    // decode_max_rows=0 routes rows=8 to prefill scan.
-    let dev_d0 =
-        dev_knobs(rdna3_platform(), &["rocm_conv_rows:decode_max_rows=0"]).favoring("rocm_conv1d");
-    assert_ne!(key(&check(&g, r8, &dev_d0, 2, [1, 1, 256])), base_dec_key);
-
-    // Plan Rows=9 overrides static 4 rows.
-    let dev_c4 = dev_knobs(
-        rdna3_platform(),
-        &["rocm_conv_rows:warps=4,rows=4..4,chip=gfx1151"],
-    );
-    let dev_c9 = dev_knobs(
-        rdna3_platform(),
-        &["rocm_conv_rows:warps=4,rows=9..9,chip=gfx1151"],
-    );
+    // Plan Rows=9 overrides static rows.
     let g_abs = conv_graph_rows(8, 1024, 1, "silu", Some(4), false);
-    check(&g_abs, &[], &dev_c4, 1, [2, 8, 128]);
-    let g_cdiv = conv_graph_rows(8, 1024, 1, "silu", Some(4), true);
-    let r9 = &[(Rows, 9)][..];
-    check(&g_cdiv, r9, &dev_c9, 1, [2, 8, 128]);
-    check(&g_cdiv, r9, &dev_c4, 1, [4, 8, 64]);
-
-    // Unrelated weight SiLU must not pollute explain traces.
+    let g_div = conv_graph_rows(8, 1024, 1, "silu", Some(4), true);
+    for (gr, sz, spec, grid) in cases![
+        (&g_abs, &[][..], "rocm_conv_rows:warps=4,rows=4..4,chip=gfx1151", [2, 8, 128]);
+        (&g_div, r9, "rocm_conv_rows:warps=4,rows=9..9,chip=gfx1151", [2, 8, 128]);
+        (&g_div, r9, "rocm_conv_rows:warps=4,rows=4..4,chip=gfx1151", [4, 8, 64])
+    ] {
+        check(gr, sz, &dk(&[spec]), 1, grid);
+    }
     let g_ws = conv_graph_rows(8, 1024, 1, "w_silu", Some(4), false);
-    let dev_ws = dev_knobs(
-        rdna3_platform(),
-        &["rocm_conv_rows:warps=8,rows=1024..1024,chip=gfx1151"],
-    );
+    let dev_ws = dk(&["rocm_conv_rows:warps=8,rows=1024..1024,chip=gfx1151"]);
     let p_ws = lower(&g_ws, 0, &[], &dev_ws).unwrap();
-    let c_step = p_ws
+    let st = p_ws
         .steps
         .iter()
         .find(|s| s.kernel.name() == "rocm_conv_rows")
         .unwrap();
-    assert_eq!(c_step.kernel.needs().group_threads, 64);
-    let rep = tessera_lower::explain(&g_ws, 0, &[], &dev_ws).unwrap();
-    assert!(!rep.knobs.iter().any(|k| {
-        k.kernel == "rocm_conv_rows" && k.name == "warps" && k.chosen && k.value == Some(8)
-    }));
+    assert_eq!(st.kernel.needs().group_threads, 64);
+    assert_no_knob(&g_ws, &dev_ws, "rocm_conv_rows", "warps", 8);
 }
 
 #[test]
 fn rocm_delta_ng_parity() {
-    let rdna = rdna3_platform();
-    let gpu = rocm_gpu_setup();
-    let mut rng = Noise(77);
+    let (rdna, gpu, mut rng) = (rdna3_platform(), rocm_gpu_setup(), Noise(77));
     for (act, w_form, fuse_ab) in cases![
         (Act::Silu, BF16_FORM, false); (Act::Sigmoid, F32_FORM, false);
         (Act::Silu, BF16_FORM, true); (Act::Sigmoid, F32_FORM, true)
     ] {
-        let g = build_delta(
-            [4, 64, 8, 4, 128],
-            false,
-            None,
-            false,
-            false,
-            Some((act, fuse_ab)),
-        );
+        let g = build_delta([4, 64, 8, 4, 128], DeltaMode::Ng(act, fuse_ab));
         let mut pins = Pins::default().pin("norm", w_form);
         if fuse_ab {
             pins = pins.pin("dt_bias", w_form).pin("a_log", w_form);
         }
-        let dev = Device::guess(&Settings::default())
-            .on(rdna.clone())
-            .pinned(pins.clone());
+        let dev = guess_on(rdna.clone(), pins.clone());
         let want_rule = if fuse_ab {
             "rocm_delta_ab"
         } else {
             "rocm_delta_ng"
         };
-        for (rows, entry) in [(1u64, "rocm_delta_ng128"), (45, "rocm_delta_wyng128")] {
-            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-            assert_eq!(
-                (
-                    plan.steps.len(),
-                    plan.steps[0].kernel.name(),
-                    plan.steps[0].rule
-                ),
-                (1, "rocm_delta_ng", want_rule)
-            );
+        for (rows, entry) in [(1, "rocm_delta_ng128"), (45, "rocm_delta_wyng128")] {
+            let plan = low(&g, rows, &dev);
+            assert_single(&plan, "rocm_delta_ng");
+            assert_eq!(plan.steps[0].rule, want_rule);
             assert_eq!(fixed_rocm(plan.steps[0].kernel.source()).0, entry);
-            let peek = lower(&g, 0, &[(Rows, rows), (PEEK, 1)], &dev).unwrap();
-            assert!(peek.steps[0].kernel.commit().is_some());
+            assert!(has_peek(&g, rows, &dev));
         }
         let wy_off =
             dev_knobs(rdna.clone(), &["rocm_delta_rows:wy_ng_fuse=0"]).pinned(pins.clone());
-        assert_ne!(
-            lower(&g, 0, &[(Rows, 45)], &wy_off).unwrap().steps[0]
-                .kernel
-                .name(),
-            "rocm_delta_ng"
-        );
+        assert_ne!(low(&g, 45, &wy_off).steps[0].kernel.name(), "rocm_delta_ng");
         let wdev =
             dev_knobs(rdna.clone(), &["rocm_delta_rows:waves_per_eu=2"]).pinned(pins.clone());
         assert_eq!(waves(first_fixed(&g, &[(Rows, 1)], &wdev).1), Some("2"));
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
-        let live_dev = Device::default().on(platform.clone()).pinned(pins);
-        let mut vals = vec![(0..128).map(|_| 0.5 + rng.draw() * 0.2).collect::<Vec<_>>()];
-        if fuse_ab {
-            vals.push((0..8).map(|_| -0.2 + rng.draw() * 0.5).collect());
-            vals.push((0..8).map(|_| -1.5 + rng.draw() * 0.4).collect());
-        }
-        let (w_refs, packed): (Vec<_>, Vec<_>) = vals
-            .iter()
-            .map(|v| packed_ref(w_form, vec![v.len()], v))
-            .unzip();
+        let live_dev = dev_on(platform, pins);
+        let specs = [
+            (vec![128], 0.2, 0.5),
+            (vec![8], 0.5, -0.2),
+            (vec![8], 0.4, -1.5),
+        ];
+        let (w_refs, packed) = pack_specs(&specs[..if fuse_ab { 3 } else { 1 }], w_form, &mut rng);
         for rows in [4usize, 45] {
-            let live_plan = lower(&g, 0, &[(Rows, rows as u64)], &live_dev).unwrap();
+            let live_plan = low(&g, rows as u64, &live_dev);
             assert_eq!(live_plan.steps.len(), 1);
-            let mut runner = open(live_plan, settings).unwrap();
-            load_all(&mut *runner, &w_refs, &packed);
-            let mut store = Store::default();
+            let mut kr = KeptRun::new(live_plan, settings, &g, &w_refs, &packed);
             for step in 0..2u32 {
                 let mut ins = delta_inputs(rows, [8, 4, 128, 128], &mut rng);
                 ins.push(draw_f32(vec![rows, 8, 128], 0.5, 0.0, &mut rng));
@@ -658,12 +591,9 @@ fn rocm_delta_ng_parity() {
                         .collect();
                     (s, p)
                 };
-                ins.push(Tensor::u32(vec![rows], slots));
-                ins.push(Tensor::u32(vec![rows], pos));
-                let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
-                let tag = format!("rows={rows} fuse_ab={fuse_ab} step={step}");
+                ins.extend([Tensor::u32(vec![rows], slots), Tensor::u32(vec![rows], pos)]);
                 let tol = [0.9999, if rows == 4 { 1e-3 } else { 2e-3 }];
-                run_close(&mut *runner, &ins, &want[0], tol, &tag);
+                kr.step(&ins, tol, &format!("r={rows} ab={fuse_ab} t={step}"));
             }
         }
     }
@@ -672,87 +602,68 @@ fn rocm_delta_ng_parity() {
 fn build_delta_conv(act: Act, fuse_ab: bool) -> Graph {
     let (seqs, heads, kv, d) = (2u64, 4u64, 2u64, 128u64);
     let m = Model::new(vec![Dim::fixed(Seqs, seqs), Dim::bounded(Rows, 8)]);
-    let r = DimExpr::from(Rows);
-    let tok = |s: &[u64]| tok(&r, s);
-    let [slot_port, pos_port] = slot_ports(&r);
-    let [qx, kx, vx, g, b, z, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            tok(&[kv * d]),
-            tok(&[kv * d]),
-            tok(&[heads * d]),
-            tok(&[heads]),
-            tok(&[heads]),
-            tok(&[heads, d]),
-            slot_port,
-            pos_port,
-        ],
-    );
+    let (r, [sp, pp]) = (DimExpr::from(Rows), slot_ports(&DimExpr::from(Rows)));
+    let ports = [
+        tok(&r, &[kv * d]),
+        tok(&r, &[kv * d]),
+        tok(&r, &[heads * d]),
+        tok(&r, &[heads]),
+        tok(&r, &[heads]),
+        tok(&r, &[heads, d]),
+        sp,
+        pp,
+    ];
+    let [qx, kx, vx, g, b, z, slots, pos] = m.entry(EntryKind::Step, ports);
     let arm = |name: &str, x: &tessera_trace::Tensor, ch: u64, h: u64, rms: bool| {
-        let w = m.weight(
-            &[PathSeg::Field(name.into())],
-            TensorType::new(vec![ch.into(), 4u64.into()], DType::F32),
-        );
-        let st = m.kept(TensorType::new(
-            vec![Seqs.into(), 3u64.into(), ch.into()],
-            DType::F32,
-        ));
+        let w_ty = TensorType::new(vec![ch.into(), 4u64.into()], DType::F32);
+        let w = m.weight(&[PathSeg::Field(name.into())], w_ty);
+        let st_ty = TensorType::new(vec![Seqs.into(), 3u64.into(), ch.into()], DType::F32);
+        let st = m.kept(st_ty);
         let y = x
             .conv_rows_dynamic(&w, 1, &st, [&slots, &pos])
-            .act(Act::Silu)
-            .reshape(vec![r.clone(), h.into(), d.into()]);
+            .act(Act::Silu);
+        let y = y.reshape(vec![r.clone(), h.into(), d.into()]);
         if rms {
             y.rms(1e-6 / d as f32).scale(128f32.sqrt().recip())
         } else {
             y
         }
     };
-    let (q, k, v) = (
-        arm("wq", &qx, kv * d, kv, true),
-        arm("wk", &kx, kv * d, kv, true),
-        arm("wv", &vx, heads * d, heads, false),
-    );
-    let kept = m.kept(TensorType::new(
+    let q = arm("wq", &qx, kv * d, kv, true);
+    let k = arm("wk", &kx, kv * d, kv, true);
+    let v = arm("wv", &vx, heads * d, heads, false);
+    let k_ty = TensorType::new(
         vec![Seqs.into(), heads.into(), d.into(), d.into()],
         DType::F32,
-    ));
+    );
+    let kept = m.kept(k_ty);
     let w = Norm::declare(&m, &mut vec![PathSeg::Field("norm".into())], &[d.into()]);
     let (decay, rate) = delta_ab(&m, &g, &b, heads, fuse_ab);
-    let out = m
-        .delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos])
-        .rms_norm(&w, 1e-6)
-        .mul(&z.act(act));
+    let d_out = m.delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos]);
+    let out = d_out.rms_norm(&w, 1e-6).mul(&z.act(act));
     m.finish([(Role::Logits, &out)])
 }
 
 #[test]
 fn rocm_delta_conv_parity() {
     let (rdna, gpu, mut rng) = (rdna3_platform(), rocm_gpu_setup(), Noise(91));
-    let has_dc =
-        |p: &tessera_lower::Plan| p.steps.iter().any(|s| s.kernel.name() == "rocm_delta_conv");
+    let has_dc = |p: &Plan| p.steps.iter().any(|s| s.kernel.name() == "rocm_delta_conv");
     for (act, w_form, fuse_ab) in [
         (Act::Silu, BF16_FORM, true),
         (Act::Sigmoid, F32_FORM, false),
     ] {
         let (g, pins) = (build_delta_conv(act, fuse_ab), Pins::all(w_form));
-        let dev = Device::guess(&Settings::default())
-            .on(rdna.clone())
-            .pinned(pins.clone());
-        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(
-            (plan.steps.len(), plan.steps[0].kernel.name()),
-            (1, "rocm_delta_conv")
-        );
+        let dev = guess_on(rdna.clone(), pins.clone());
+        assert_single(&low(&g, 1, &dev), "rocm_delta_conv");
         let off = dev_knobs(rdna.clone(), &["rocm_delta_rows:conv_fuse=0"]).pinned(pins.clone());
-        assert!(!has_dc(&lower(&g, 0, &[(Rows, 1)], &off).unwrap()));
-        assert!(has_dc(&lower(&g, 0, &[(Rows, 4)], &dev).unwrap()));
+        assert!(!has_dc(&low(&g, 1, &off)) && has_dc(&low(&g, 4, &dev)));
         for extra in [vec![(Rows, 17)], vec![(Rows, 1), (PEEK, 1)]] {
             assert!(!has_dc(&lower(&g, 0, &extra, &dev).unwrap()));
         }
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
-        let live_dev = Device::default().on(platform.clone()).pinned(pins);
+        let live_dev = dev_on(platform, pins);
         let specs = [
             (vec![256, 4], 0.3, 0.0),
             (vec![256, 4], 0.3, 0.0),
@@ -761,36 +672,17 @@ fn rocm_delta_conv_parity() {
             (vec![4], 0.5, -0.2),
             (vec![4], 0.4, -1.5),
         ];
-        let used = if fuse_ab { 6 } else { 4 };
-        let (mut w_refs, mut packed) = (Vec::new(), Vec::new());
-        for (shape, sc, bi) in specs.into_iter().take(used) {
-            let n: usize = shape.iter().product();
-            let vals: Vec<f32> = (0..n).map(|_| bi + rng.draw() * sc).collect();
-            let (r, p) = packed_ref(w_form, shape, &vals);
-            w_refs.push(r);
-            packed.push(p);
-        }
-        for (m, batches) in [
-            (
-                1u64,
-                &[(&[0u32][..], &[0u32][..]), (&[0], &[1]), (&[1], &[0])][..],
-            ),
-            (
-                4,
-                &[
-                    (&[0, 1, 0, 1], &[0, 0, 1, 1]),
-                    (&[1, 0, 0, 1], &[2, 2, 2, 3]),
-                ],
-            ),
-        ] {
-            let live_plan = lower(&g, 0, &[(Rows, m)], &live_dev).unwrap();
-            assert_eq!(
-                (live_plan.steps.len(), live_plan.steps[0].kernel.name()),
-                (1, "rocm_delta_conv")
-            );
-            let mut runner = open(live_plan, settings).unwrap();
-            load_all(&mut *runner, &w_refs, &packed);
-            let (mut store, ms) = (Store::default(), m as usize);
+        let (w_refs, packed) = pack_specs(&specs[..if fuse_ab { 6 } else { 4 }], w_form, &mut rng);
+        let b1: &[(&[u32], &[u32])] = &[(&[0], &[0]), (&[0], &[1]), (&[1], &[0])];
+        let b4: &[(&[u32], &[u32])] = &[
+            (&[0, 1, 0, 1], &[0, 0, 1, 1]),
+            (&[1, 0, 0, 1], &[2, 2, 2, 3]),
+        ];
+        for (m, batches) in [(1u64, b1), (4, b4)] {
+            let live_plan = low(&g, m, &live_dev);
+            assert_single(&live_plan, "rocm_delta_conv");
+            let mut kr = KeptRun::new(live_plan, settings, &g, &w_refs, &packed);
+            let ms = m as usize;
             for &(slots, pos) in batches {
                 let ins = vec![
                     draw_f32(vec![ms, 256], 0.4, 0.0, &mut rng),
@@ -802,14 +694,7 @@ fn rocm_delta_conv_parity() {
                     Tensor::u32(vec![ms], slots.to_vec()),
                     Tensor::u32(vec![ms], pos.to_vec()),
                 ];
-                let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
-                run_close(
-                    &mut *runner,
-                    &ins,
-                    &want[0],
-                    [0.9999, 1e-3],
-                    &format!("ab={fuse_ab} m={m}"),
-                );
+                kr.step(&ins, [0.9999, 1e-3], &format!("ab={fuse_ab} m={m}"));
             }
         }
     }
