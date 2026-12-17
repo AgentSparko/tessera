@@ -25,6 +25,7 @@ tessera_kernel_registry::knob_table! {
     narrow_rows = 4, knob 1..=16;
     split_cap = 8, knob 1..=64;
     pre_t256_min_groups = 40, knob 1..=1024;
+    pre_t256_min_groups = 1024, chip "gfx1151";
     pre_t256_tail_min = 192, knob 1..=256;
     pre_full_grid = 64, knob 1..=1024;
     pre_sk_mid_base = 32, knob 1..=1024;

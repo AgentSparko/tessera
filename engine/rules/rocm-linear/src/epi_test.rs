@@ -367,13 +367,20 @@ fn rocm_mul1_trellis_selection() {
             (4, 512, 512, 24, "k4{s}_t2"); (3, 512, 512, 1, "k3{s}_v1s");
             (2, 512, 512, 4, "k2{s}_n1s"); (3, 512, 512, 24, "gen2");
             (4, 256, 512, 64, "pre_k4{s}_t4"); (4, 512, 512, 64, "pre_k4{s}_t4s");
-            (4, 256, 4096, 256, "pre_k4{s}_t8"); (4, 256, 2560, 512, "pre_k4{s}_t16");
-            (3, 256, 2560, 512, "pre_k3{s}_t16"); (2, 256, 2560, 512, "pre_k2{s}_t16")
+            (4, 256, 4096, 256, "pre_k4{s}_t8"); (4, 256, 2560, 512, "pre_k4{s}_t8");
+            (3, 256, 2560, 512, "pre_k3{s}_t8"); (2, 256, 2560, 512, "pre_k2{s}_t8")
         ] {
             let want = format!("rocm_dtr_{}", suf.replace("{s}", sfx));
             let got = plan_entries(&linear(&rows, k, n), m, &dev_of(b, sfx));
             assert!(got.contains(&want.as_str()), "k{b}{sfx} m={m} {got:?}");
         }
+        let mut rdna4 = rdna.clone();
+        rdna4.arch = "gfx1201".into();
+        let dev4 = Device::default()
+            .on(rdna4)
+            .pinned(Pins::all(named(&format!("trellis_k4{sfx}_rot")).unwrap()));
+        let want16 = format!("rocm_dtr_pre_k4{sfx}_t16");
+        assert!(plan_entries(&linear(&rows, 256, 2560), 512, &dev4).contains(&want16.as_str()));
         let mut g_ch = with_stage(linear(&rows, 256, 512), Stage::Act(Act::Relu), None);
         let r = g_ch.entries[0].outputs[0].node;
         let ty = g_ch.nodes[r.0 as usize].ty.clone();
