@@ -4,14 +4,27 @@ using namespace tessera;
 
 #if defined(TESSERA_HIP)
 
+TESSERA_FN float rdl_scalar(const void* p, u32 idx, bool bf16) {
+    if (bf16) return __uint_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u);
+    return static_cast<const float*>(p)[idx];
+}
+
 namespace {
 
 constexpr u32 RWY_THREADS = 256u;
 constexpr u32 RWY_MIN_GROUPS = 1u;
 
+template <bool FUSE_NG>
+struct RwyNgTail {};
+
+template <>
+struct RwyNgTail<true> {
+    float last_norm[128];
+};
+
 // Shared layout for 32-row VN-col FP16 WMMA WY prefill.
-template <u32 VN>
-struct alignas(16) RwySmem {
+template <u32 VN, bool FUSE_NG = false>
+struct alignas(16) RwySmem : RwyNgTail<FUSE_NG> {
     u32 row_idx[32];
     u32 meta[8];
     u32 wg_flag[8];
@@ -45,6 +58,7 @@ struct alignas(16) RwySmem {
         struct {
             _Float16 u[VN][32];
             _Float16 ks[128][32];
+            float ss[32][4];
         } cd;
         struct {
             float q[128];
@@ -52,17 +66,39 @@ struct alignas(16) RwySmem {
             float v[VN];
             float pred[2][VN];
             float out[2][VN];
+            float ss[4];
         } seq;
     } main;
 };
 
-static_assert(sizeof(RwySmem<128u>) == 60096u, "RwySmem<128> size");
-static_assert(sizeof(RwySmem<64u>) == 43712u, "RwySmem<64> size");
+static_assert(sizeof(RwySmem<128u, false>) == 60096u, "RwySmem<128> size");
+static_assert(sizeof(RwySmem<64u, false>) == 43712u, "RwySmem<64> size");
+static_assert(sizeof(RwySmem<128u, true>) == 60608u, "RwySmem<128, ng> size");
 
 #if defined(__GFX11__) || defined(__GFX12__)
 
 using rwy_f32 = prim::wmma_f32;
 using rwy_f16 = prim::wmma_f16;
+
+TESSERA_FN float rwy_gate(float z, bool silu) {
+    float s = 1.0f / (1.0f + expf(-z));
+    return silu ? (z * s) : s;
+}
+
+TESSERA_FN void rwy_ab_load(
+    const float* decay, const float* rate, const void* dt_bias, const void* a_log,
+    u64 rh, u32 h, float decay_scale, u32 ng_flags, float& raw_g, float& bv) {
+    if ((ng_flags & 4u) != 0u) {
+        float av = decay[rh] + rdl_scalar(dt_bias, h, (ng_flags & 8u) != 0u);
+        float sp = (av > 20.0f) ? av : log1pf(expf(av));
+        float al = rdl_scalar(a_log, h, (ng_flags & 16u) != 0u);
+        raw_g = decay_scale * expf(al) * sp;
+        bv = rwy_gate(rate[rh], false);
+    } else {
+        raw_g = decay[rh];
+        bv = rate[rh];
+    }
+}
 
 TESSERA_FN u32 rwy_pin(u32 v) {
     asm volatile("" : "+v"(v));
@@ -248,20 +284,27 @@ TESSERA_FN void rwy_pack_k_scaled(
 }
 
 // Exact F32 fallback when WY inversion is unstable.
-template <u32 VN>
+template <u32 VN, bool FUSE_NG>
 TESSERA_FN void rwy_seq_chunk(
-    RwySmem<VN>& sm, rwy_f32 s_reg[4][VN / 64u], const float* q, const float* k, const float* v,
-    const float* decay, const float* rate, float* out, float scale,
-    u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base,
-    u32 cnt, u32 tid, u32 wm, u32 wn, u32 half, u32 l16) {
+    RwySmem<VN, FUSE_NG>& sm, rwy_f32 s_reg[4][VN / 64u], const float* q, const float* k,
+    const float* v, const float* decay, const float* rate, const void* w_norm, const float* z_gate,
+    const void* dt_bias, const void* a_log, float* out, float scale, float eps, float decay_scale,
+    u32 ng_flags, u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base, u32 cnt, u32 tid,
+    u32 wm, u32 wn, u32 half, u32 l16) {
     constexpr u32 NT = VN / 64u;
     constexpr u32 W_SHIFT = (VN == 128u) ? 5u : 4u;
 #pragma unroll 1
     for (u32 step = 0u; step < cnt; step++) {
         u32 row = sm.row_idx[step];
         u64 rh = u64(row) * heads + h;
-        float fade = expf(decay[rh]);
-        float b_val = rate[rh];
+        float raw_g, b_val;
+        if constexpr (FUSE_NG) {
+            rwy_ab_load(decay, rate, dt_bias, a_log, rh, h, decay_scale, ng_flags, raw_g, b_val);
+        } else {
+            raw_g = decay[rh];
+            b_val = rate[rh];
+        }
+        float fade = expf(raw_g);
         if (tid < 128u) {
             u64 kq = (u64(row) * kv_heads + kh) * 128ull + tid;
             sm.main.seq.q[tid] = q[kq];
@@ -312,7 +355,29 @@ TESSERA_FN void rwy_seq_chunk(
         }
         prim::lds_barrier();
 
-        if (tid < VN) {
+        if constexpr (FUSE_NG) {
+            if (tid < 128u) {
+                float ov = (sm.main.seq.out[0][tid] + sm.main.seq.out[1][tid]) * scale;
+                float ss = ov * ov;
+                ss += prim::wave_xor_f32(ss, 1u);
+                ss += prim::wave_xor_f32(ss, 2u);
+                ss += prim::wave_xor_f32(ss, 4u);
+                ss += prim::wave_xor_f32(ss, 8u);
+                ss += prim::wave_xor_f32(ss, 16u);
+                if ((tid & 31u) == 0u) sm.main.seq.ss[tid >> 5u] = ss;
+            }
+            prim::lds_barrier();
+            if (tid < 128u) {
+                float ov = (sm.main.seq.out[0][tid] + sm.main.seq.out[1][tid]) * scale;
+                float tot = (sm.main.seq.ss[0] + sm.main.seq.ss[1]) +
+                            (sm.main.seq.ss[2] + sm.main.seq.ss[3]);
+                float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+                float nv = ov * inv * rdl_scalar(w_norm, tid, (ng_flags & 2u) != 0u);
+                if (step + 1u == cnt) sm.last_norm[tid] = nv;
+                u64 off = (u64(row) * heads + h) * 128ull + tid;
+                out[off] = nv * rwy_gate(z_gate[off], (ng_flags & 1u) != 0u);
+            }
+        } else if (tid < VN) {
             float ov = sm.main.seq.out[0][tid] + sm.main.seq.out[1][tid];
             out[(u64(row) * heads + h) * width + v_base + tid] = ov * scale;
         }
@@ -341,12 +406,17 @@ TESSERA_FN void rwy_inv_step(
     }
 }
 
+#endif  // defined(__GFX11__) || defined(__GFX12__)
+
 // Chunkwise 32-row FP16 WMMA WY prefill with VN-col tile.
-template <u32 VN>
+template <u32 VN, bool FUSE_NG>
 TESSERA_FN void rocm_delta_wy_body(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
-    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+    const u32* slots, const u32* positions, const float* state, const void* w_norm,
+    const float* z_gate, const void* dt_bias, const void* a_log, float* out, float* keep,
+    float scale, float eps, float decay_scale, u32 ng_flags, u32 seqs, u32 heads, u32 kv_heads,
+    u32 width, u32 rows, u32 store) {
+#if defined(__GFX11__) || defined(__GFX12__)
     constexpr u32 NT = VN / 64u;
     constexpr u32 V_SHIFT = (VN == 128u) ? 7u : 6u;
     constexpr u32 W_SHIFT = (VN == 128u) ? 5u : 4u;
@@ -362,7 +432,7 @@ TESSERA_FN void rocm_delta_wy_body(
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u, lane = tid & 31u;
 
-    alignas(16) __shared__ RwySmem<VN> sm;
+    alignas(16) __shared__ RwySmem<VN, FUSE_NG> sm;
     bool hit = false;
     for (u32 r = tid; r < rows; r += RWY_THREADS) {
         if (slots[r] == s) { hit = true; break; }
@@ -452,9 +522,15 @@ TESSERA_FN void rocm_delta_wy_body(
                 if (tid < VN) {
                     u64 dst = (u64(dup_r) * heads + h) * width + v_base + tid;
                     u32 pr = sm.meta[6];
-                    out[dst] = (pr != 0xFFFFFFFFu)
-                        ? out[(u64(pr) * heads + h) * width + v_base + tid]
-                        : 0.0f;
+                    if constexpr (FUSE_NG) {
+                        out[dst] = (pr != 0xFFFFFFFFu)
+                            ? (sm.last_norm[tid] * rwy_gate(z_gate[dst], (ng_flags & 1u) != 0u))
+                            : 0.0f;
+                    } else {
+                        out[dst] = (pr != 0xFFFFFFFFu)
+                            ? out[(u64(pr) * heads + h) * width + v_base + tid]
+                            : 0.0f;
+                    }
                 }
                 prim::lds_barrier();
                 if (tid == 0u) sm.meta[7] = sm.meta[1];
@@ -506,10 +582,18 @@ TESSERA_FN void rocm_delta_wy_body(
         bool bad = false;
         if (pwarp == 0u) {
             u64 rh = (plane < cnt) ? (u64(sm.row_idx[plane]) * heads + h) : 0ull;
-            float raw_g = (plane < cnt) ? decay[rh] : 0.0f;
+            float raw_g = 0.0f, bv = 0.0f;
+            if (plane < cnt) {
+                if constexpr (FUSE_NG) {
+                    rwy_ab_load(
+                        decay, rate, dt_bias, a_log, rh, h, decay_scale, ng_flags, raw_g, bv);
+                } else {
+                    raw_g = decay[rh];
+                    bv = rate[rh];
+                }
+            }
             if (!(raw_g <= 0.0f && raw_g >= -88.0f)) bad = true;
             float gv = (plane < cnt) ? fmaxf(fminf(raw_g, 0.0f), -88.0f) : 0.0f;
-            float bv = (plane < cnt) ? rate[rh] : 0.0f;
             float vv = gv;
 #pragma unroll
             for (u32 off = 1u; off < 32u; off <<= 1u) {
@@ -665,10 +749,10 @@ TESSERA_FN void rocm_delta_wy_body(
         if (rwy_block_or(bad, pwarp, plane, sm.wg_flag)) {
             u32 ftid = rwy_pin(tid);
             u32 fw = ftid >> 5u, fl = ftid & 31u;
-            rwy_seq_chunk<VN>(
-                sm, s_reg, q, k, v, decay, rate, out, scale,
-                heads, kv_heads, width, h, kh, v_base, cnt, ftid, fw >> 2u, fw & 3u, fl >> 4u,
-                fl & 15u);
+            rwy_seq_chunk<VN, FUSE_NG>(
+                sm, s_reg, q, k, v, decay, rate, w_norm, z_gate, dt_bias, a_log, out, scale, eps,
+                decay_scale, ng_flags, heads, kv_heads, width, h, kh, v_base, cnt, ftid, fw >> 2u,
+                fw & 3u, fl >> 4u, fl & 15u);
             continue;
         }
 
@@ -740,14 +824,51 @@ TESSERA_FN void rocm_delta_wy_body(
         rwy_gemm_16xN<NT, 32u, 32u, VN, 32u, 32u>(
             o_acc, sm.buf_c, sm.main.cd.u, pwm << 4u, pwn << W_SHIFT, plane);
         u32 o_col = v_base + (pwn << W_SHIFT) + pl16;
+        if constexpr (FUSE_NG) {
 #pragma unroll
-        for (u32 e = 0u; e < 8u; e++) {
-            u32 r = (pwm << 4u) + prim::wmma_row(phalf, e);
-            if (r < cnt) {
-                u64 off = (u64(sm.row_idx[r]) * heads + h) * width + o_col;
+            for (u32 e = 0u; e < 8u; e++) {
+                u32 r = (pwm << 4u) + prim::wmma_row(phalf, e);
+                float v0 = o_acc[0][e] * scale, v1 = o_acc[1][e] * scale;
+                o_acc[0][e] = v0;
+                o_acc[1][e] = v1;
+                float ss = fmaf(v0, v0, v1 * v1);
+                ss += prim::wave_xor_f32(ss, 1u);
+                ss += prim::wave_xor_f32(ss, 2u);
+                ss += prim::wave_xor_f32(ss, 4u);
+                ss += prim::wave_xor_f32(ss, 8u);
+                if (pl16 == 0u) sm.main.cd.ss[r][pwn] = ss;
+            }
+            prim::lds_barrier();
+            bool silu = (ng_flags & 1u) != 0u, w_bf16 = (ng_flags & 2u) != 0u;
+            float w0 = rdl_scalar(w_norm, o_col, w_bf16);
+            float w1 = rdl_scalar(w_norm, o_col + 16u, w_bf16);
 #pragma unroll
-                for (u32 ni = 0u; ni < NT; ni++) {
-                    out[off + (ni << 4u)] = o_acc[ni][e] * scale;
+            for (u32 e = 0u; e < 8u; e++) {
+                u32 r = (pwm << 4u) + prim::wmma_row(phalf, e);
+                if (r < cnt) {
+                    float tot = (sm.main.cd.ss[r][0] + sm.main.cd.ss[r][1]) +
+                                (sm.main.cd.ss[r][2] + sm.main.cd.ss[r][3]);
+                    float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+                    float n0 = o_acc[0][e] * inv * w0, n1 = o_acc[1][e] * inv * w1;
+                    if (r + 1u == cnt) {
+                        sm.last_norm[o_col] = n0;
+                        sm.last_norm[o_col + 16u] = n1;
+                    }
+                    u64 off = (u64(sm.row_idx[r]) * heads + h) * 128ull + o_col;
+                    out[off] = n0 * rwy_gate(z_gate[off], silu);
+                    out[off + 16u] = n1 * rwy_gate(z_gate[off + 16u], silu);
+                }
+            }
+        } else {
+#pragma unroll
+            for (u32 e = 0u; e < 8u; e++) {
+                u32 r = (pwm << 4u) + prim::wmma_row(phalf, e);
+                if (r < cnt) {
+                    u64 off = (u64(sm.row_idx[r]) * heads + h) * width + o_col;
+#pragma unroll
+                    for (u32 ni = 0u; ni < NT; ni++) {
+                        out[off + (ni << 4u)] = o_acc[ni][e] * scale;
+                    }
                 }
             }
         }
@@ -784,44 +905,42 @@ TESSERA_FN void rocm_delta_wy_body(
             }
         }
     }
+#else
+    (void)q; (void)k; (void)v; (void)decay; (void)rate;
+    (void)slots; (void)positions; (void)state; (void)w_norm; (void)z_gate;
+    (void)dt_bias; (void)a_log; (void)out; (void)keep;
+    (void)scale; (void)eps; (void)decay_scale; (void)ng_flags;
+    (void)seqs; (void)heads; (void)kv_heads; (void)width; (void)rows; (void)store;
+#endif
 }
-
-#endif  // defined(__GFX11__) || defined(__GFX12__)
 
 }  // namespace
 
-// Chunkwise 32-row FP16 WMMA WY prefill (128 V-cols).
-extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_delta_wy128(
-    const float* q, const float* k, const float* v, const float* decay, const float* rate,
-    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-#if defined(__GFX11__) || defined(__GFX12__)
-    rocm_delta_wy_body<128u>(
-        q, k, v, decay, rate, slots, positions, state, out, keep,
-        scale, seqs, heads, kv_heads, width, rows, store);
-#else
-    (void)q; (void)k; (void)v; (void)decay; (void)rate;
-    (void)slots; (void)positions; (void)state; (void)out; (void)keep;
-    (void)scale; (void)seqs; (void)heads; (void)kv_heads;
-    (void)width; (void)rows; (void)store;
-#endif
-}
+#define RWY_PLAIN_ENTRY(NAME, VN)                                                                  \
+    extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void NAME(                \
+        const float* q, const float* k, const float* v, const float* decay, const float* rate,     \
+        const u32* slots, const u32* positions, const float* state, float* out, float* keep,       \
+        float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {          \
+        rocm_delta_wy_body<VN, false>(                                                             \
+            q, k, v, decay, rate, slots, positions, state, nullptr, nullptr, nullptr, nullptr,     \
+            out, keep, scale, 0.0f, 0.0f, 0u, seqs, heads, kv_heads, width, rows, store);          \
+    }
 
-// Chunkwise 32-row FP16 WMMA WY prefill (64 V-cols).
-extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_delta_wy64(
+// Chunkwise 32-row FP16 WMMA WY prefill entries.
+RWY_PLAIN_ENTRY(rocm_delta_wy128, 128u)
+RWY_PLAIN_ENTRY(rocm_delta_wy64, 64u)
+#undef RWY_PLAIN_ENTRY
+
+// Chunkwise 32-row FP16 WMMA WY prefill with fused norm+gate+ab.
+extern "C" __global__ __launch_bounds__(RWY_THREADS, RWY_MIN_GROUPS) void rocm_delta_wyng128(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
-    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-#if defined(__GFX11__) || defined(__GFX12__)
-    rocm_delta_wy_body<64u>(
-        q, k, v, decay, rate, slots, positions, state, out, keep,
-        scale, seqs, heads, kv_heads, width, rows, store);
-#else
-    (void)q; (void)k; (void)v; (void)decay; (void)rate;
-    (void)slots; (void)positions; (void)state; (void)out; (void)keep;
-    (void)scale; (void)seqs; (void)heads; (void)kv_heads;
-    (void)width; (void)rows; (void)store;
-#endif
+    const u32* slots, const u32* positions, const float* state, const void* w_norm,
+    const float* z_gate, const void* dt_bias, const void* a_log, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, float eps,
+    float decay_scale, u32 ng_flags) {
+    rocm_delta_wy_body<128u, true>(
+        q, k, v, decay, rate, slots, positions, state, w_norm, z_gate, dt_bias, a_log, out, keep,
+        scale, eps, decay_scale, ng_flags, seqs, heads, kv_heads, width, rows, store);
 }
 
 #endif  // defined(TESSERA_HIP)

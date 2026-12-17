@@ -21,6 +21,7 @@ const WY_THREADS: usize = 256;
 const WY_MIN_ROWS: usize = 32;
 const WY128_SMEM: usize = 60_096;
 const WY64_SMEM: usize = 43_712;
+const WY_NG_SMEM: usize = 60_608;
 
 tessera_device::device_module!(
     pub(crate) rocm_delta_source = Rocm("rocm_delta.kernel", KERNEL, DELTA_LOCAL)
@@ -30,6 +31,7 @@ tessera_kernel_registry::knob_table! {
     kernel "rocm_delta_rows";
     dec_max_rows = 16, knob 0..=16;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
+    wy_ng_fuse = 1, knob 0..=1;
     conv_fuse = 1, knob 0..=1;
     conv_max_rows = 16, knob 0..=16;
     waves_per_eu, knob 1..=7, unset;
@@ -191,9 +193,13 @@ struct AbFuse {
     guess = if self.ab.is_some() { GUESS * 0.10 } else { GUESS * 0.125 },
     accepts = ng_accepts,
     emits = f32_only,
-    needs = ng_needs(NG_SMEM),
+    needs = ng_needs(if self.wy { WY_NG_SMEM } else { NG_SMEM }, self.wy),
     order = Order::PerConfig,
-    source = rocm_delta_with("rocm_delta_ng128", self.waves),
+    source = if self.wy {
+        rocm_delta("rocm_delta_wyng128")
+    } else {
+        rocm_delta_with("rocm_delta_ng128", self.waves)
+    },
     launches = ng_launches,
     commit = ng_commit,
     no_spare,
@@ -206,6 +212,7 @@ struct RocmDeltaNg {
     w_bf16: bool,
     waves: Option<usize>,
     ab: Option<AbFuse>,
+    wy: bool,
 }
 
 fn form_is_bf16(bf16: bool) -> &'static str {
@@ -236,11 +243,12 @@ fn ng_accepts(k: &RocmDeltaNg, input: usize, form: &dyn Stored) -> bool {
     ng_accepts_core(k.w_bf16, k.ab, input, form)
 }
 
-fn ng_needs(group_bytes: usize) -> Needs {
+fn ng_needs(group_bytes: usize, tile: bool) -> Needs {
     Needs {
         lanes: 32,
         group_bytes,
         group_threads: NG_THREADS,
+        tile,
         compiler: true,
         lacks: ROCM_LACKS,
         ..Needs::default()
@@ -417,6 +425,7 @@ struct NgHead {
     w_bf16: bool,
     waves: Option<usize>,
     conv_max_rows: usize,
+    wy: bool,
 }
 
 fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
@@ -469,9 +478,13 @@ fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
             continue;
         }
         let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
-        if site.rows.most() > tune.dec_max_rows() {
+        let wy = if site.rows.most() <= tune.dec_max_rows() {
+            false
+        } else if site.rows.most() >= tune.wy_min_rows() && tune.wy_ng_fuse() != 0 {
+            true
+        } else {
             continue;
-        }
+        };
         let Some((state, [slots, positions])) = site.state else {
             continue;
         };
@@ -482,9 +495,19 @@ fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
         if tree.elements(w) != 128 || tree.elements(z) != len || tree.node(z).form.name() != "f32" {
             continue;
         }
-        let waves = tune
-            .waves_per_eu()
-            .map(|v| v.min(rocm_delta_waves_cap(&tree.chip)));
+        let (waves, conv_max_rows) = if wy {
+            (None, 0)
+        } else {
+            let waves = tune
+                .waves_per_eu()
+                .map(|v| v.min(rocm_delta_waves_cap(&tree.chip)));
+            let conv = if tune.conv_fuse() != 0 {
+                tune.conv_max_rows()
+            } else {
+                0
+            };
+            (waves, conv)
+        };
         return Some(NgHead {
             site,
             state,
@@ -496,11 +519,8 @@ fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
             silu: act == Act::Silu,
             w_bf16,
             waves,
-            conv_max_rows: if tune.conv_fuse() != 0 {
-                tune.conv_max_rows()
-            } else {
-                0
-            },
+            conv_max_rows,
+            wy,
         });
     }
     None
@@ -531,6 +551,7 @@ fn propose_delta_ng(tree: &Tree, at: T, fuse_ab: bool) -> Option<Vec<Draft>> {
         w_bf16: h.w_bf16,
         waves: h.waves,
         ab: None,
+        wy: h.wy,
     };
     if fuse_ab {
         let (a_raw, b_raw, dt_bias, a_log, ab) =
@@ -652,7 +673,7 @@ fn match_conv_arm(tree: &Tree, at: T, slots: T, pos: T, rms: bool) -> Option<Con
     guess = GUESS * 0.08,
     accepts = conv_accepts,
     emits = f32_only,
-    needs = ng_needs(CONV_SMEM),
+    needs = ng_needs(CONV_SMEM, false),
     order = Order::PerConfig,
     source = rocm_delta_with("rocm_delta_conv128", self.waves),
     launches = conv_launches,
@@ -728,7 +749,8 @@ fn propose_rocm_delta_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let h = match_ng_head(tree, at)?;
     let s = h.site;
-    if s.rows.most() > h.conv_max_rows
+    if h.wy
+        || s.rows.most() > h.conv_max_rows
         || !s.heads.is_multiple_of(s.kv_heads)
         || s.heads / s.kv_heads > CONV_V_WARPS
     {

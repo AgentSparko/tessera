@@ -240,11 +240,6 @@ TESSERA_FN void rdl_chunk_body(
 #define RDL_NG_BOUNDS __launch_bounds__(RDL_NG_THREADS)
 #endif
 
-TESSERA_FN float rdl_scalar(const void* p, u32 idx, bool bf16) {
-    if (bf16) return __uint_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u);
-    return static_cast<const float*>(p)[idx];
-}
-
 TESSERA_FN float rdl_dot4_bf16(u32 lo_pair, u32 hi_pair, float h0, float h1, float h2, float cur) {
     float t0 = __uint_as_float(lo_pair << 16u), t1 = __uint_as_float(lo_pair & 0xffff0000u);
     float t2 = __uint_as_float(hi_pair << 16u), t3 = __uint_as_float(hi_pair & 0xffff0000u);

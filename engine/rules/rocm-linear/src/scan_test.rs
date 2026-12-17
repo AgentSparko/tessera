@@ -591,29 +591,40 @@ fn rocm_delta_ng_parity() {
         let dev = Device::guess(&Settings::default())
             .on(rdna.clone())
             .pinned(pins.clone());
-        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "rocm_delta_ng");
-        assert_eq!(
-            plan.steps[0].rule,
-            if fuse_ab {
-                "rocm_delta_ab"
-            } else {
-                "rocm_delta_ng"
-            }
+        let want_rule = if fuse_ab {
+            "rocm_delta_ab"
+        } else {
+            "rocm_delta_ng"
+        };
+        for (rows, entry) in [(1u64, "rocm_delta_ng128"), (45, "rocm_delta_wyng128")] {
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            assert_eq!(
+                (
+                    plan.steps.len(),
+                    plan.steps[0].kernel.name(),
+                    plan.steps[0].rule
+                ),
+                (1, "rocm_delta_ng", want_rule)
+            );
+            assert_eq!(fixed_rocm(plan.steps[0].kernel.source()).0, entry);
+            let peek = lower(&g, 0, &[(Rows, rows), (PEEK, 1)], &dev).unwrap();
+            assert!(peek.steps[0].kernel.commit().is_some());
+        }
+        let wy_off =
+            dev_knobs(rdna.clone(), &["rocm_delta_rows:wy_ng_fuse=0"]).pinned(pins.clone());
+        assert_ne!(
+            lower(&g, 0, &[(Rows, 45)], &wy_off).unwrap().steps[0]
+                .kernel
+                .name(),
+            "rocm_delta_ng"
         );
         let wdev =
             dev_knobs(rdna.clone(), &["rocm_delta_rows:waves_per_eu=2"]).pinned(pins.clone());
         assert_eq!(waves(first_fixed(&g, &[(Rows, 1)], &wdev).1), Some("2"));
-        let peek = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
-        assert!(peek.steps[0].kernel.commit().is_some());
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
         let live_dev = Device::default().on(platform.clone()).pinned(pins);
-        let live_plan = lower(&g, 0, &[(Rows, 4)], &live_dev).unwrap();
-        assert_eq!(live_plan.steps.len(), 1);
-        let mut runner = open(live_plan, settings).unwrap();
         let mut vals = vec![(0..128).map(|_| 0.5 + rng.draw() * 0.2).collect::<Vec<_>>()];
         if fuse_ab {
             vals.push((0..8).map(|_| -0.2 + rng.draw() * 0.5).collect());
@@ -623,19 +634,37 @@ fn rocm_delta_ng_parity() {
             .iter()
             .map(|v| packed_ref(w_form, vec![v.len()], v))
             .unzip();
-        load_all(&mut *runner, &w_refs, &packed);
-        let mut store = Store::default();
-        for step in 0..2u32 {
-            let mut ins = delta_inputs(4, [8, 4, 128, 128], &mut rng);
-            ins.push(draw_f32(vec![4, 8, 128], 0.5, 0.0, &mut rng));
-            ins.push(Tensor::u32(vec![4], vec![0, 1, 0, 2]));
-            ins.push(Tensor::u32(
-                vec![4],
-                vec![step * 2, step, step * 2 + 1, step],
-            ));
-            let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
-            let tag = format!("fuse_ab={fuse_ab} step={step}");
-            run_close(&mut *runner, &ins, &want[0], [0.9999, 1e-3], &tag);
+        for rows in [4usize, 45] {
+            let live_plan = lower(&g, 0, &[(Rows, rows as u64)], &live_dev).unwrap();
+            assert_eq!(live_plan.steps.len(), 1);
+            let mut runner = open(live_plan, settings).unwrap();
+            load_all(&mut *runner, &w_refs, &packed);
+            let mut store = Store::default();
+            for step in 0..2u32 {
+                let mut ins = delta_inputs(rows, [8, 4, 128, 128], &mut rng);
+                ins.push(draw_f32(vec![rows, 8, 128], 0.5, 0.0, &mut rng));
+                let (slots, pos) = if rows == 4 {
+                    (vec![0, 1, 0, 2], vec![step * 2, step, step * 2 + 1, step])
+                } else {
+                    let s = (0..rows).map(|r| u32::from(r >= 40)).collect();
+                    let p = (0..rows)
+                        .map(|r| {
+                            if r >= 40 {
+                                step * 5 + (r - 40) as u32
+                            } else {
+                                step * 40 + if r == 34 { 33 } else { r as u32 }
+                            }
+                        })
+                        .collect();
+                    (s, p)
+                };
+                ins.push(Tensor::u32(vec![rows], slots));
+                ins.push(Tensor::u32(vec![rows], pos));
+                let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
+                let tag = format!("rows={rows} fuse_ab={fuse_ab} step={step}");
+                let tol = [0.9999, if rows == 4 { 1e-3 } else { 2e-3 }];
+                run_close(&mut *runner, &ins, &want[0], tol, &tag);
+            }
         }
     }
 }
