@@ -67,10 +67,10 @@ pub fn prep_words(m: usize, k: usize, mode: u32) -> usize {
     work = self.m * self.k,
     accepts = f32_reads,
     emits = f32_only,
-    // Group memory: one row amax per simdgroup.
-    needs = Needs::metal(THREADS, (THREADS / 32) * 4),
+    // Group memory: one row amax per simdgroup for token-scale mode.
+    needs = Needs::metal(THREADS, if self.mode == 2 { 0 } else { (THREADS / 32) * 4 }),
     order = Order::PerConfig,
-    source = Source::metal(self.text, "tm_a8_prep"),
+    source = Source::metal(self.text, prep_entry(self.k, self.mode)),
     launches = prep_launches,
     load = prep_load,
     load_key = tessera_lower::load_key((self.m, self.k, self.mode)),
@@ -91,12 +91,49 @@ fn f32_only(_: &A8Prep, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
+fn prep_entry(k: usize, mode: u32) -> &'static str {
+    if mode == 2 {
+        "tm_a8_prep_blk"
+    } else if k / BLOCK <= 8 {
+        "tm_a8_prep_tok8"
+    } else {
+        "tm_a8_prep"
+    }
+}
+
+fn prep_grid(m: usize, k: usize, mode: u32) -> (usize, usize) {
+    let rows = m.next_multiple_of(ROWS);
+    let kb = k / BLOCK;
+    if mode == 2 {
+        (kb, rows.div_ceil(8))
+    } else {
+        let sh = if kb <= 1 {
+            0
+        } else if kb <= 2 {
+            1
+        } else if kb <= 4 {
+            2
+        } else {
+            3
+        };
+        let rpt = 8 >> sh;
+        (1, rows.div_ceil(rpt))
+    }
+}
+
 fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
-    let passes = if p.mode == 1 { 2.0 } else { 1.0 };
+    let kb = p.k / BLOCK;
+    let passes = if p.mode == 1 && kb > 16 { 2.0 } else { 1.0 };
+    let (across, down) = prep_grid(p.m, p.k, p.mode);
+    let trips = if p.mode == 2 {
+        1.0
+    } else {
+        kb.div_ceil(THREADS / 32) as f64 * passes
+    };
     Some(Load {
-        threads: p.m.next_multiple_of(ROWS) * THREADS,
+        threads: across * down * THREADS,
         group: THREADS,
-        trips: (p.k / BLOCK).div_ceil(THREADS / 32) as f64 * passes,
+        trips,
         reads: vec![(4 * p.m * p.k) as f64 * passes, (4 * p.k) as f64 * passes],
         written: (4 * prep_words(p.m, p.k, p.mode)) as f64,
         flight: 512.0,
@@ -105,17 +142,17 @@ fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
 }
 
 fn prep_launches(p: &A8Prep, step: &Step) -> Vec<Launch> {
+    let (across, down) = prep_grid(p.m, p.k, p.mode);
     let args = vec![
         step.read(0),
         step.read(1),
         step.out(),
         Arg::count(p.m),
         Arg::count(p.k),
-        Arg::count(usize::from(p.mode == 2)),
     ];
     let shape = Shape::Grid {
-        across: 1,
-        down: p.m.next_multiple_of(ROWS),
+        across,
+        down,
         threads: THREADS,
     };
     vec![Launch { args, shape }]
