@@ -379,6 +379,25 @@ static inline void picked_epilogue_v2(float acc, local float *sm, uint lid,
     picked_storef_v2(out, orow + col, acc, y_bf);
 }
 
+// Column, pick, and zero-count or off-slice output exits.
+#define PICKED_OUT_HEAD()                                                       \
+    uint lid = get_local_id(0);                                                 \
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;                            \
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));                    \
+    uint pick = get_group_id(1);                                                \
+    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;                             \
+    if (count == 0u) {                                                          \
+        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);                        \
+        return;                                                                 \
+    }                                                                           \
+    uint id = ids[pick];                                                        \
+    bool live = id >= first && (id - first) < count;                            \
+    if (!live) {                                                                \
+        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);                        \
+        return;                                                                 \
+    }                                                                           \
+    uint e = id - first;
+
 // One column per work-item, one picked matrix per group row.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void INTEL_TRELLIS_PICKED_ENTRY(
@@ -396,25 +415,8 @@ kernel void INTEL_TRELLIS_PICKED_ENTRY(
     uint repeat,
     uint flags)
 {
-    uint lid = get_local_id(0);
+    PICKED_OUT_HEAD();
     uint lane = get_sub_group_local_id();
-    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
-    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
-    uint pick = get_group_id(1);
-    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
-    // A zero count writes zeros: the output is scratch.
-    if (count == 0u) {
-        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
-        return;
-    }
-    uint id = ids[pick];
-    // Off-slice pick writes zero and exits uniformly.
-    bool live = id >= first && (id - first) < count;
-    if (!live) {
-        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
-        return;
-    }
-    uint e = id - first;
     uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
     uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
     uint step = k2 >> 1u;
@@ -518,24 +520,7 @@ kernel void INTEL_TRELLIS_PICKED_RED(
     uint first,
     uint flags)
 {
-    uint lid = get_local_id(0);
-    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
-    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
-    uint pick = get_group_id(1);
-    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
-    // A zero count writes zeros: partials are scratch.
-    if (count == 0u) {
-        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
-        return;
-    }
-    uint id = ids[pick];
-    bool live = id >= first && (id - first) < count;
-    // Uniform off-slice early exit writes zero directly.
-    if (!live) {
-        tstoref(out, (ulong)pick * n + col, 0.0f, y_bf);
-        return;
-    }
-    uint e = id - first;
+    PICKED_OUT_HEAD();
     bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
     ulong vrow = (ulong)e * n;
     local float sm[128];

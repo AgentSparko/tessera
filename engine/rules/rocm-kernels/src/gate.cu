@@ -127,6 +127,42 @@ TESSERA_FN void np_emit4(float4 xv, const u8* w, const u8* res, u8* y,
     np_store4<Y_BF>(y, row4 + idx, ov);
 }
 
+struct NpVec8 {
+    float v[8];
+};
+
+template <typename Vec, u32 K, typename LoadFn, typename EmitFn>
+TESSERA_FN void np_run_vec(
+    u32 nv, u32 width, u32 lane, float eps, LoadFn load_sq, EmitFn emit) {
+    if (width <= 1024u) {
+        Vec xv[K];
+        float ss = 0.0f;
+#pragma unroll
+        for (u32 k = 0u; k < K; k++) {
+            u32 idx = k * 32u + lane;
+            if (idx < nv) ss += load_sq(idx, xv[k]);
+        }
+        float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
+#pragma unroll
+        for (u32 k = 0u; k < K; k++) {
+            u32 idx = k * 32u + lane;
+            if (idx < nv) emit(xv[k], idx, inv);
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (u32 idx = lane; idx < nv; idx += 32u) {
+        Vec xv;
+        ss += load_sq(idx, xv);
+    }
+    float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
+    for (u32 idx = lane; idx < nv; idx += 32u) {
+        Vec xv;
+        (void)load_sq(idx, xv);
+        emit(xv, idx, inv);
+    }
+}
+
 }  // namespace
 
 // Wave32 fused pre-scale/RMSNorm/residual-add/scalar-mul kernel.
@@ -151,33 +187,12 @@ extern "C" __global__ NP_BOUNDS void rocm_norm_post_k(
             const uint4* rp = reinterpret_cast<const uint4*>(res) + u64(row) * nv;
             uint4* yp = reinterpret_cast<uint4*>(y) + u64(row) * nv;
             float scv = (NP_MODE == 3) ? rocm_load1<S_BF>(sc, 0u) : 1.0f;
-            if (width <= 1024u) {
-                float xv[4][8];
-                float ss = 0.0f;
-#pragma unroll
-                for (u32 k = 0u; k < 4u; k++) {
-                    u32 idx = k * 32u + lane;
-                    if (idx < nv) ss += np_load_sq8<NP_MODE>(xp[idx], pre_scale, xv[k]);
-                }
-                float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
-#pragma unroll
-                for (u32 k = 0u; k < 4u; k++) {
-                    u32 idx = k * 32u + lane;
-                    if (idx < nv) np_emit8<NP_MODE>(xv[k], wp, rp, yp, idx, inv, scv);
-                }
-                return;
-            }
-            float ss = 0.0f;
-            for (u32 idx = lane; idx < nv; idx += 32u) {
-                float xv[8];
-                ss += np_load_sq8<NP_MODE>(xp[idx], pre_scale, xv);
-            }
-            float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
-            for (u32 idx = lane; idx < nv; idx += 32u) {
-                float xv[8];
-                (void)np_load_sq8<NP_MODE>(xp[idx], pre_scale, xv);
-                np_emit8<NP_MODE>(xv, wp, rp, yp, idx, inv, scv);
-            }
+            np_run_vec<NpVec8, 4u>(
+                nv, width, lane, eps,
+                [&](u32 idx, NpVec8& xv) { return np_load_sq8<NP_MODE>(xp[idx], pre_scale, xv.v); },
+                [&](const NpVec8& xv, u32 idx, float inv) {
+                    np_emit8<NP_MODE>(xv.v, wp, rp, yp, idx, inv, scv);
+                });
             return;
         }
     }
@@ -188,33 +203,14 @@ extern "C" __global__ NP_BOUNDS void rocm_norm_post_k(
         u32 nv = width >> 2u;
         u64 row4 = u64(row) * nv;
         float scv = (NP_MODE == 3) ? rocm_load1<S_BF>(sc, 0u) : 1.0f;
-        if (width <= 1024u) {
-            float4 xv[8];
-            float ss = 0.0f;
-#pragma unroll
-            for (u32 k = 0u; k < 8u; k++) {
-                u32 idx = k * 32u + lane;
-                if (idx < nv) ss += np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv[k]);
-            }
-            float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
-#pragma unroll
-            for (u32 k = 0u; k < 8u; k++) {
-                u32 idx = k * 32u + lane;
-                if (idx < nv) np_emit4<NP_MODE, W_BF, R_BF, Y_BF>(xv[k], w, res, y, row4, idx, inv, scv);
-            }
-            return;
-        }
-        float ss = 0.0f;
-        for (u32 idx = lane; idx < nv; idx += 32u) {
-            float4 xv;
-            ss += np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv);
-        }
-        float inv = rsqrtf(prim::wave_sum_f32(ss) / float(width) + eps);
-        for (u32 idx = lane; idx < nv; idx += 32u) {
-            float4 xv;
-            (void)np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv);
-            np_emit4<NP_MODE, W_BF, R_BF, Y_BF>(xv, w, res, y, row4, idx, inv, scv);
-        }
+        np_run_vec<float4, 8u>(
+            nv, width, lane, eps,
+            [&](u32 idx, float4& xv) {
+                return np_load_sq4<NP_MODE, X_BF>(x, row4 + idx, pre_scale, xv);
+            },
+            [&](const float4& xv, u32 idx, float inv) {
+                np_emit4<NP_MODE, W_BF, R_BF, Y_BF>(xv, w, res, y, row4, idx, inv, scv);
+            });
         return;
     }
 

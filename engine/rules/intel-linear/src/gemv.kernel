@@ -681,52 +681,44 @@ GEMV_SIG {
     bool aligned = ((((ulong)wp0) & 3ul) == 0ul) && ((stride & 3ul) == 0ul);
     uint r0 = 0u;
 #if ROW_CHUNK >= 4
-#define MX_CHUNK_PASS(WP, C) \
-    { \
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
-        for (uint g = strip * 16u; g < ng; g += SPLIT_K * 16u) { \
-            uint rem = min(16u, ng - g); \
-            if (rem == 16u && aligned && ((g * BLK_BYTES) & 3u) == 0u && (g + 16u) < ng) { \
-                MX_CHUNK_WORDS(WP) \
-                MX_CHUNK_ROW(MX_CHUNK_X(0u), a0) \
-                MX_CHUNK_ROW(MX_CHUNK_X(1u), a1) \
-                MX_CHUNK_ROW(MX_CHUNK_X(2u), a2) \
-                MX_CHUNK_ROW(MX_CHUNK_X(3u), a3) \
-            } else if (lane < rem) { \
-                MX_CHUNK_GATHER4(WP, a0, a1, a2, a3) \
-            } \
-        } \
-        MX_STORE_COL(a0, a1, a2, a3, C) \
-    }
-    for (; r0 + 4u <= m; r0 += 4u) {
-        MX_CHUNK_PASS(wp0, 0u)
-        MX_CHUNK_PASS(wp1, 1u)
-        MX_CHUNK_PASS(wp2, 2u)
-        MX_CHUNK_PASS(wp3, 3u)
-    }
+#define MX_RC_STEP 4u
+#define MX_RC_DECL float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#define MX_RC_ROWS \
+    MX_CHUNK_ROW(MX_CHUNK_X(0u), a0) \
+    MX_CHUNK_ROW(MX_CHUNK_X(1u), a1) \
+    MX_CHUNK_ROW(MX_CHUNK_X(2u), a2) \
+    MX_CHUNK_ROW(MX_CHUNK_X(3u), a3)
+#define MX_RC_GATHER(WP) MX_CHUNK_GATHER4(WP, a0, a1, a2, a3)
+#define MX_RC_STORE(C) MX_STORE_COL(a0, a1, a2, a3, C)
 #else
+#define MX_RC_STEP 2u
+#define MX_RC_DECL float a0 = 0.0f, a1 = 0.0f;
+#define MX_RC_ROWS \
+    MX_CHUNK_ROW(MX_CHUNK_X(0u), a0) \
+    MX_CHUNK_ROW(MX_CHUNK_X(1u), a1)
+#define MX_RC_GATHER(WP) MX_CHUNK_GATHER2(WP, a0, a1)
+#define MX_RC_STORE(C) MX_STORE_COL2(a0, a1, C)
+#endif
 #define MX_CHUNK_PASS(WP, C) \
     { \
-        float a0 = 0.0f, a1 = 0.0f; \
+        MX_RC_DECL \
         for (uint g = strip * 16u; g < ng; g += SPLIT_K * 16u) { \
             uint rem = min(16u, ng - g); \
             if (rem == 16u && aligned && ((g * BLK_BYTES) & 3u) == 0u && (g + 16u) < ng) { \
                 MX_CHUNK_WORDS(WP) \
-                MX_CHUNK_ROW(MX_CHUNK_X(0u), a0) \
-                MX_CHUNK_ROW(MX_CHUNK_X(1u), a1) \
+                MX_RC_ROWS \
             } else if (lane < rem) { \
-                MX_CHUNK_GATHER2(WP, a0, a1) \
+                MX_RC_GATHER(WP) \
             } \
         } \
-        MX_STORE_COL2(a0, a1, C) \
+        MX_RC_STORE(C) \
     }
-    for (; r0 + 2u <= m; r0 += 2u) {
+    for (; r0 + MX_RC_STEP <= m; r0 += MX_RC_STEP) {
         MX_CHUNK_PASS(wp0, 0u)
         MX_CHUNK_PASS(wp1, 1u)
         MX_CHUNK_PASS(wp2, 2u)
         MX_CHUNK_PASS(wp3, 3u)
     }
-#endif
     for (uint r = r0; r < m; r++) {
 #else
     for (uint r = 0u; r < m; r++) {

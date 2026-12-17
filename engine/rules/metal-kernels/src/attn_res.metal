@@ -31,6 +31,74 @@ static inline void attn_res_softmax(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+static inline float4 attn_res_q4(
+    device const float *query,
+    device const bfloat *qb,
+    bool q_bf16,
+    ulong off) {
+    return q_bf16
+        ? float4(*(device const bfloat4 *)(qb + off))
+        : *(device const float4 *)(query + off);
+}
+
+static inline float attn_res_inv_rms(
+    float sq,
+    threadgroup float (&rms_red)[AR_WARPS],
+    uint width,
+    float eps,
+    uint sg,
+    uint lane) {
+    sq = simd_sum(sq);
+    if (lane == 0u) rms_red[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_sq = 0.0f;
+    #pragma unroll
+    for (uint w = 0u; w < AR_WARPS; w++) tot_sq += rms_red[w];
+    return rsqrt(tot_sq / float(width) + eps);
+}
+
+template <uint NQ>
+static inline void attn_res_store_red(
+    thread float (&acc)[NQ],
+    threadgroup float (&red)[AR_WARPS][32][NQ],
+    uint slot,
+    uint sg,
+    uint lane) {
+    #pragma unroll
+    for (uint q = 0u; q < NQ; q++) {
+        float s = simd_sum(acc[q]);
+        if (lane == 0u) red[sg][slot][q] = s;
+    }
+}
+
+template <uint NQ, bool SCALED>
+static inline void attn_res_stream_dot(
+    device const float *src,
+    float scale_v,
+    device const float *query,
+    device const bfloat *qb,
+    bool q_bf16,
+    uint width,
+    uint tid,
+    uint sg,
+    uint lane,
+    threadgroup float (&red)[AR_WARPS][32][NQ],
+    uint slot) {
+    constexpr uint TH = AR_WARPS * 32u;
+    float acc[NQ];
+    #pragma unroll
+    for (uint q = 0u; q < NQ; q++) acc[q] = 0.0f;
+    for (uint c = tid * 4u; c < width; c += TH * 4u) {
+        float4 v = *(device const float4 *)(src + c);
+        if (SCALED) v *= scale_v;
+        #pragma unroll
+        for (uint q = 0u; q < NQ; q++) {
+            acc[q] += dot(v, attn_res_q4(query, qb, q_bf16, ulong(q) * width + c));
+        }
+    }
+    attn_res_store_red<NQ>(acc, red, slot, sg, lane);
+}
+
 template <uint NQ>
 static inline void attn_res_body(
     device const float *joined,
@@ -75,13 +143,7 @@ static inline void attn_res_body(
             }
         }
         if (rms_last) {
-            sq = simd_sum(sq);
-            if (lane == 0u) rms_red[sg] = sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot_sq = 0.0f;
-            #pragma unroll
-            for (uint w = 0u; w < AR_WARPS; w++) tot_sq += rms_red[w];
-            float inv_rms = rsqrt(tot_sq / float(width) + eps);
+            float inv_rms = attn_res_inv_rms(sq, rms_red, width, eps, sg, lane);
             #pragma unroll
             for (uint t = 0u; t < TRIPS; t++) {
                 if ((tid + t * TH) * 4u < width) p_val[t] *= inv_rms;
@@ -95,10 +157,7 @@ static inline void attn_res_body(
             if (c < width) {
                 #pragma unroll
                 for (uint q = 0u; q < NQ; q++) {
-                    ulong q_off = ulong(q) * width + c;
-                    q_val[q][t] = q_bf16
-                        ? float4(*(device const bfloat4 *)(qb + q_off))
-                        : *(device const float4 *)(query + q_off);
+                    q_val[q][t] = attn_res_q4(query, qb, q_bf16, ulong(q) * width + c);
                 }
             }
         }
@@ -117,11 +176,7 @@ static inline void attn_res_body(
                     for (uint q = 0u; q < NQ; q++) acc[q] += dot(jv, q_val[q][t]);
                 }
             }
-            #pragma unroll
-            for (uint q = 0u; q < NQ; q++) {
-                float s = simd_sum(acc[q]);
-                if (lane == 0u) red[sg][d][q] = s;
-            }
+            attn_res_store_red<NQ>(acc, red, d, sg, lane);
         }
         {
             float acc[NQ];
@@ -135,11 +190,7 @@ static inline void attn_res_body(
                     for (uint q = 0u; q < NQ; q++) acc[q] += dot(p_val[t], q_val[q][t]);
                 }
             }
-            #pragma unroll
-            for (uint q = 0u; q < NQ; q++) {
-                float s = simd_sum(acc[q]);
-                if (lane == 0u) red[sg][prev][q] = s;
-            }
+            attn_res_store_red<NQ>(acc, red, prev, sg, lane);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -189,58 +240,16 @@ static inline void attn_res_body(
             float4 v = *(device const float4 *)(partial + p_base + c);
             sq += dot(v, v);
         }
-        sq = simd_sum(sq);
-        if (lane == 0u) rms_red[sg] = sq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot_sq = 0.0f;
-        #pragma unroll
-        for (uint w = 0u; w < AR_WARPS; w++) tot_sq += rms_red[w];
-        inv_rms = rsqrt(tot_sq / float(width) + eps);
+        inv_rms = attn_res_inv_rms(sq, rms_red, width, eps, sg, lane);
     }
 
     for (uint d = 0u; d < prev; d++) {
-        float acc[NQ];
-        #pragma unroll
-        for (uint q = 0u; q < NQ; q++) acc[q] = 0.0f;
-        ulong j_off = j_row + ulong(d) * width;
-        for (uint c = tid * 4u; c < width; c += TH * 4u) {
-            float4 jv = *(device const float4 *)(joined + j_off + c);
-            #pragma unroll
-            for (uint q = 0u; q < NQ; q++) {
-                ulong q_off = ulong(q) * width + c;
-                float4 qv = q_bf16
-                    ? float4(*(device const bfloat4 *)(qb + q_off))
-                    : *(device const float4 *)(query + q_off);
-                acc[q] += dot(jv, qv);
-            }
-        }
-        #pragma unroll
-        for (uint q = 0u; q < NQ; q++) {
-            float s = simd_sum(acc[q]);
-            if (lane == 0u) red[sg][d][q] = s;
-        }
+        attn_res_stream_dot<NQ, false>(
+            joined + j_row + ulong(d) * width, 1.0f, query, qb, q_bf16, width, tid, sg, lane,
+            red, d);
     }
-    {
-        float acc[NQ];
-        #pragma unroll
-        for (uint q = 0u; q < NQ; q++) acc[q] = 0.0f;
-        for (uint c = tid * 4u; c < width; c += TH * 4u) {
-            float4 pv = *(device const float4 *)(partial + p_base + c) * inv_rms;
-            #pragma unroll
-            for (uint q = 0u; q < NQ; q++) {
-                ulong q_off = ulong(q) * width + c;
-                float4 qv = q_bf16
-                    ? float4(*(device const bfloat4 *)(qb + q_off))
-                    : *(device const float4 *)(query + q_off);
-                acc[q] += dot(pv, qv);
-            }
-        }
-        #pragma unroll
-        for (uint q = 0u; q < NQ; q++) {
-            float s = simd_sum(acc[q]);
-            if (lane == 0u) red[sg][prev][q] = s;
-        }
-    }
+    attn_res_stream_dot<NQ, true>(
+        partial + p_base, inv_rms, query, qb, q_bf16, width, tid, sg, lane, red, prev);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     attn_res_softmax<NQ>(red, prev + 1u, scale, sg, lane);

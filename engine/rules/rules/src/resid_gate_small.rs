@@ -277,33 +277,143 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
+/// Shared kernel metadata for fused residual gate norm chains.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChainSpec {
+    pub(crate) rows: usize,
+    pub(crate) width: usize,
+    pub(crate) flags: u32,
+    pub(crate) eps: [f32; 3],
+    pub(crate) forms: [&'static dyn Stored; 9],
+}
+
+impl ChainSpec {
+    pub(crate) fn from_chain(
+        tree: &Tree,
+        at: T,
+        rows: usize,
+        width: usize,
+        c: &Chain,
+    ) -> Option<(Self, Vec<T>)> {
+        let forms = chain_forms(tree, at, c);
+        let flags = pack_flags(c, forms)?;
+        let spec = Self {
+            rows,
+            width,
+            flags,
+            eps: [c.eps_inner, c.eps_post, c.eps_next],
+            forms,
+        };
+        Some((spec, chain_reads(c)))
+    }
+
+    pub(crate) fn io_mode(&self) -> u8 {
+        flags_io_mode(self.flags)
+    }
+
+    pub(crate) fn work(&self) -> usize {
+        self.rows * self.width * (8 + 2 * flags_norm_count(self.flags))
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        chain_name(
+            flags_has(self.flags, F_HAS_INNER),
+            flags_has(self.flags, F_HAS_ADD),
+            flags_has(self.flags, F_HAS_POST),
+            flags_has(self.flags, F_HAS_NEXT),
+            flags_has(self.flags, F_SAVE_X),
+        )
+    }
+
+    pub(crate) fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+        chain_input_slots(self.flags, &self.forms)
+            .get(input)
+            .is_some_and(|(f, _)| f.name() == form.name())
+    }
+
+    pub(crate) fn emits(&self, form: &dyn Stored) -> bool {
+        form.name() == self.forms[7].name()
+    }
+
+    pub(crate) fn emits_at(&self, output: usize, form: &dyn Stored) -> bool {
+        match output {
+            0 => form.name() == self.forms[7].name(),
+            1 if flags_has(self.flags, F_HAS_NEXT) && flags_has(self.flags, F_SAVE_X) => {
+                form.name() == self.forms[8].name()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn launches(&self, shape: Shape, step: &Step) -> Vec<Launch> {
+        chain_launches(self.rows, self.width, self.flags, &self.eps, shape, step)
+    }
+
+    pub(crate) fn load(
+        &self,
+        threads: usize,
+        smem_bytes: usize,
+        block_elems: usize,
+        held: f64,
+    ) -> Option<Load> {
+        chain_load(
+            self.rows,
+            self.width,
+            self.flags,
+            &self.forms,
+            threads,
+            smem_bytes,
+            self.width.div_ceil(block_elems),
+            held,
+        )
+    }
+
+    pub(crate) fn key(&self) -> ((usize, usize, u32), [u32; 3], [&'static str; 9]) {
+        (
+            (self.rows, self.width, self.flags),
+            self.eps.map(f32::to_bits),
+            self.forms.map(|f| f.name()),
+        )
+    }
+}
+
+pub(crate) fn finish_draft<K: Kernel + 'static>(
+    kernel: K,
+    reads: Vec<T>,
+    len: usize,
+    save_x: Option<T>,
+) -> Vec<Draft> {
+    let mut draft = Draft::new(kernel, reads, len);
+    if let Some(x) = save_x {
+        draft = draft.also(x, len);
+    }
+    vec![draft]
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = rgn_name(self),
-    sizes = [self.rows, self.width],
-    work = self.rows * self.width * (8 + 2 * self.norm_count()),
+    name = self.spec.name(),
+    sizes = [self.spec.rows, self.spec.width],
+    work = self.spec.work(),
     needs = needs(Backend::Cuda, SMEM_BYTES, THREADS),
     order = Order::PerConfig,
-    accepts = rgn_accepts,
-    emits = rgn_emits,
-    emits_at = rgn_emits_at,
+    accepts = self.spec.accepts(input, form),
+    emits = self.spec.emits(form),
+    emits_at = self.spec.emits_at(output, form),
     source = rgn_source(self),
-    launches = rgn_launches,
-    shape = Shape::grid((self.rows, 1), THREADS),
-    load = rgn_load,
-    load_key = load_key((
-        (self.rows, self.width, self.flags, self.fast_math, self.wide_cache),
-        self.eps.map(f32::to_bits),
-        self.forms.map(|f| f.name()),
-    )),
+    launches = self.spec.launches(self.shape().expect("a grid"), step),
+    shape = Shape::grid((self.spec.rows, 1), THREADS),
+    load = self.spec.load(
+        THREADS,
+        SMEM_BYTES,
+        BLOCK_ELEMS,
+        if self.spec.width > BLOCK_ELEMS { 64.0 } else { 56.0 },
+    ),
+    load_key = load_key((self.spec.key(), self.fast_math, self.wide_cache)),
     unproven, pdl,
 )]
 struct CudaResidGateSmall {
-    rows: usize,
-    width: usize,
-    flags: u32,
-    eps: [f32; 3],
-    forms: [&'static dyn Stored; 9],
+    spec: ChainSpec,
     fast_math: bool,
     wide_cache: bool,
 }
@@ -454,68 +564,16 @@ pub(crate) fn chain_load(
     })
 }
 
-impl CudaResidGateSmall {
-    fn has(&self, bit: u32) -> bool {
-        flags_has(self.flags, bit)
-    }
-
-    fn norm_count(&self) -> usize {
-        flags_norm_count(self.flags)
-    }
-
-    fn io_mode(&self) -> u8 {
-        flags_io_mode(self.flags)
-    }
-}
-
-fn rgn_name(k: &CudaResidGateSmall) -> &'static str {
-    chain_name(
-        k.has(F_HAS_INNER),
-        k.has(F_HAS_ADD),
-        k.has(F_HAS_POST),
-        k.has(F_HAS_NEXT),
-        k.has(F_SAVE_X),
-    )
-}
-
-fn rgn_accepts(k: &CudaResidGateSmall, input: usize, form: &dyn Stored) -> bool {
-    chain_input_slots(k.flags, &k.forms)
-        .get(input)
-        .is_some_and(|(f, _)| f.name() == form.name())
-}
-
-fn rgn_emits(k: &CudaResidGateSmall, form: &dyn Stored) -> bool {
-    form.name() == k.forms[7].name()
-}
-
-pub(crate) fn chain_emits_at(
-    flags: u32,
-    forms: &[&'static dyn Stored; 9],
-    output: usize,
-    form: &dyn Stored,
-) -> bool {
-    match output {
-        0 => form.name() == forms[7].name(),
-        1 if flags_has(flags, F_HAS_NEXT) && flags_has(flags, F_SAVE_X) => {
-            form.name() == forms[8].name()
-        }
-        _ => false,
-    }
-}
-
-fn rgn_emits_at(k: &CudaResidGateSmall, output: usize, form: &dyn Stored) -> bool {
-    chain_emits_at(k.flags, &k.forms, output, form)
-}
-
 fn rgn_source(k: &CudaResidGateSmall) -> Source {
-    let entry = if k.width > BLOCK_ELEMS {
-        if k.io_mode() == 0 {
+    let io_mode = k.spec.io_mode();
+    let entry = if k.spec.width > BLOCK_ELEMS {
+        if io_mode == 0 {
             "cuda_rgn_small_wide_f32"
         } else {
             "cuda_rgn_small_wide_mix"
         }
     } else {
-        match (k.flags & 0xFF, k.io_mode()) {
+        match (k.spec.flags & 0xFF, io_mode) {
             (0xFF, 1) => "cuda_rgn_small_t1_moe_bf16",
             (0xF8, 1) => "cuda_rgn_small_t1_post_bf16",
             (0x7F, 1) => "cuda_rgn_small_t1_moe_ns_bf16",
@@ -527,7 +585,7 @@ fn rgn_source(k: &CudaResidGateSmall) -> Source {
             _ => "cuda_rgn_small_t1_gen_mix",
         }
     };
-    let wide_mode = match k.flags & 0xFF {
+    let wide_mode = match k.spec.flags & 0xFF {
         0xFF => 1,
         0xF8 => 2,
         0x7F => 3,
@@ -535,10 +593,9 @@ fn rgn_source(k: &CudaResidGateSmall) -> Source {
         0xFC => 5,
         _ => 0,
     };
-    let io_mode = k.io_mode();
     let wide_t2 = k.wide_cache
-        && k.width > BLOCK_ELEMS
-        && k.width <= 2 * BLOCK_ELEMS
+        && k.spec.width > BLOCK_ELEMS
+        && k.spec.width <= 2 * BLOCK_ELEMS
         && (io_mode != 2 || wide_mode != 0);
     let defs = [
         ("RGN_FAST_MATH", usize::from(k.fast_math)),
@@ -547,30 +604,6 @@ fn rgn_source(k: &CudaResidGateSmall) -> Source {
         ("RGN_WIDE_MODE", wide_mode),
     ];
     rgn_small_source_with(entry, defs)
-}
-
-fn rgn_launches(k: &CudaResidGateSmall, step: &Step) -> Vec<Launch> {
-    chain_launches(
-        k.rows,
-        k.width,
-        k.flags,
-        &k.eps,
-        k.shape().expect("a grid"),
-        step,
-    )
-}
-
-fn rgn_load(k: &CudaResidGateSmall, _: usize) -> Option<Load> {
-    chain_load(
-        k.rows,
-        k.width,
-        k.flags,
-        &k.forms,
-        THREADS,
-        SMEM_BYTES,
-        k.width.div_ceil(BLOCK_ELEMS),
-        if k.width > BLOCK_ELEMS { 64.0 } else { 56.0 },
-    )
 }
 
 pub(crate) fn pack_flags(c: &Chain, forms: [&'static dyn Stored; 9]) -> Option<u32> {
@@ -613,22 +646,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (len, rows, width, c) = match_rgn(tree, at)?;
     let tune = ResidGateSmallTune::at(&tree.knobs, crate::plan_target(tree, rows));
     check_bounds(rows, width, tune.max_rows()).then_some(())?;
-    let (forms, reads) = (chain_forms(tree, at, &c), chain_reads(&c));
-    let flags = pack_flags(&c, forms)?;
+    let (spec, reads) = ChainSpec::from_chain(tree, at, rows, width, &c)?;
     let kernel = CudaResidGateSmall {
-        rows,
-        width,
-        flags,
-        eps: [c.eps_inner, c.eps_post, c.eps_next],
-        forms,
+        spec,
         fast_math: tune.fast_math() != 0,
         wide_cache: tune.wide_cache() != 0,
     };
-    let mut draft = Draft::new(kernel, reads, len);
-    if let Some(x) = c.save_x {
-        draft = draft.also(x, len);
-    }
-    Some(vec![draft])
+    Some(finish_draft(kernel, reads, len, c.save_x))
 }
 
 cuda_rule!("cuda_resid_gate_small", propose);

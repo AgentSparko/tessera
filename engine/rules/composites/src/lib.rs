@@ -2,6 +2,7 @@
 
 pub mod dflash_bridge;
 pub mod gate_norm;
+pub mod hc_post;
 pub mod resid_gate;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};

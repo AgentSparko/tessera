@@ -1,6 +1,7 @@
 //! Fused Metal HyperConn residual injection with grouped RMSNorm and gating.
 
 use crate::form_bf16;
+use tessera_composites::hc_post::{gain_shape_ok, match_post_norm, peel_reshape};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
@@ -25,13 +26,6 @@ fn is_f32(f: &dyn Stored) -> bool {
     f.name() == F32_FORM.name()
 }
 
-fn unreshape(tree: &Tree, mut id: T) -> T {
-    while let Term::Op(Op::View(View::Reshape(_))) = tree.node(id).term {
-        id = tree.node(id).args[0];
-    }
-    id
-}
-
 fn expand_src(tree: &Tree, id: T, axis_want: u32, target: &[usize]) -> Option<T> {
     let n = tree.node(id);
     let Term::Op(Op::View(View::Expand { axis, .. })) = n.term else {
@@ -48,7 +42,7 @@ fn expand_src(tree: &Tree, id: T, axis_want: u32, target: &[usize]) -> Option<T>
             .zip(target)
             .enumerate()
             .all(|(i, (&a, &b))| i == axis_want as usize || a == b);
-    ok.then(|| unreshape(tree, inner))
+    ok.then(|| peel_reshape(tree, inner))
 }
 
 struct PostSite {
@@ -81,7 +75,7 @@ fn peel_sigmoid_expand(tree: &Tree, id: T, expect_shape: &[usize], rows: usize) 
     if !ok {
         return None;
     }
-    let gate = unreshape(tree, *sn.args.first()?);
+    let gate = peel_reshape(tree, *sn.args.first()?);
     (tree.elements(gate) == rows && is_f32(tree.node(gate).form)).then_some(gate)
 }
 
@@ -339,11 +333,6 @@ fn pn_load(k: &MetalHcPostNorm, _: usize) -> Option<Load> {
     })
 }
 
-fn gain_shape_ok(shape: &[usize], hc: usize, hidden: usize) -> bool {
-    let trimmed: Vec<usize> = shape.iter().copied().skip_while(|&d| d == 1).collect();
-    trimmed == [hc * hidden] || trimmed == [hc, hidden]
-}
-
 fn propose_gated(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let site = find_post(tree, at)?;
     let (y2, gate) = site.gated?;
@@ -367,79 +356,36 @@ fn propose_gated(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
 }
 
 fn propose_post_norm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let add = tree.node(at);
-    let [a, b] = add.args[..] else { return None };
-    if add.term != Term::Stage(Stage::Add) || !is_f32(add.form) {
-        return None;
-    }
-    for (r_id, mul_id) in [(a, b), (b, a)] {
-        if tree.root(mul_id) {
-            continue;
-        }
-        let mn = tree.node(mul_id);
-        let [ma, mb] = mn.args[..] else { continue };
-        if mn.term != Term::Stage(Stage::Mul)
-            || mn.shape != add.shape
-            || tree.node(r_id).shape != add.shape
-        {
-            continue;
-        }
-        let gain_id = if ma == r_id {
-            mb
-        } else if mb == r_id {
-            ma
-        } else {
-            continue;
-        };
-        let Some(g_bf16) = form_bf16(tree.node(gain_id).form) else {
-            continue;
-        };
-        let rms_id = unreshape(tree, r_id);
-        let Term::Stage(Stage::Rms { eps }) = tree.node(rms_id).term else {
-            continue;
-        };
-        if tree.root(rms_id) || !eps.is_finite() || eps < 0.0 {
-            continue;
-        }
-        let post_id = tree.node(rms_id).args[0];
-        if !tree.root(post_id) || post_id.0 >= at.0 {
-            continue;
-        }
-        let Some(site) = find_post(tree, post_id) else {
-            continue;
-        };
-        if tree.node(rms_id).shape != tree.node(post_id).shape
-            || tree.elements(at) != site.total
-            || !gain_shape_ok(&tree.node(gain_id).shape, site.hc, site.hidden)
-            || site
+    let (norm, site) = match_post_norm(tree, at, false, |norm| {
+        let site = find_post(tree, norm.post_id)?;
+        let ok = tree.elements(at) == site.total
+            && gain_shape_ok(&tree.node(norm.gain_id).shape, site.hc, site.hidden)
+            && site
                 .rows
                 .checked_mul(site.hc)
                 .and_then(|g| u32::try_from(g).ok())
-                .is_none()
-            || ((post_id.0 + 1)..at.0)
-                .map(T)
-                .any(|u| u != rms_id && tree.node(u).args.contains(&post_id))
-        {
-            continue;
-        }
-        let (reads, gated) = match site.gated {
-            Some((y2, gate)) => (vec![site.hyper, site.y, site.inj, gain_id, y2, gate], true),
-            None => (vec![site.hyper, site.y, site.inj, gain_id], false),
-        };
-        let k = MetalHcPostNorm {
-            rows: site.rows,
-            hc: site.hc,
-            hidden: site.hidden,
-            eps,
-            gated,
-            gain_bf16: g_bf16,
-            tune: PORT.tune(&tree.knobs, &plan_target(tree, site.rows)),
-        };
-        return Some(vec![
-            Draft::new(k, reads, site.total).also(post_id, site.total),
-        ]);
-    }
-    None
+                .is_some();
+        ok.then_some(site)
+    })?;
+    let (reads, gated) = match site.gated {
+        Some((y2, gate)) => (
+            vec![site.hyper, site.y, site.inj, norm.gain_id, y2, gate],
+            true,
+        ),
+        None => (vec![site.hyper, site.y, site.inj, norm.gain_id], false),
+    };
+    let k = MetalHcPostNorm {
+        rows: site.rows,
+        hc: site.hc,
+        hidden: site.hidden,
+        eps: norm.eps,
+        gated,
+        gain_bf16: norm.gain_bf16,
+        tune: PORT.tune(&tree.knobs, &plan_target(tree, site.rows)),
+    };
+    Some(vec![
+        Draft::new(k, reads, site.total).also(norm.post_id, site.total),
+    ])
 }
 
 fn why(_: &Tree, _: T) -> Option<String> {

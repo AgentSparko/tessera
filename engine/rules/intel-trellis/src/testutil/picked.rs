@@ -622,7 +622,9 @@ pub fn picked_block_read_parity() {
 
 pub fn picked_dead_early_out() {
     let src = crate::PICKED;
-    assert_eq!(src.matches("if (!live) {").count(), 3);
+    assert_eq!(src.matches("if (!live) {").count(), 2);
+    assert_eq!(src.matches("PICKED_OUT_HEAD();").count(), 2);
+    assert_eq!(src.matches("PICKED_SPLIT_HEAD();").count(), 1);
     assert!(!src.contains("live ? id - first : 0u"));
 }
 

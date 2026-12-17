@@ -2,11 +2,12 @@
 
 use crate::indexer_metal::kept_params;
 use crate::qsa_keys_metal::keys_draft;
+use tessera_attention::qsa::score_site;
 use tessera_codegen::kept::Layout;
-use tessera_graph::{Op, Order};
-use tessera_lower::form::{Load as Stored, plain};
+use tessera_graph::Order;
+use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 
 tessera_kernel_registry::knob_table! {
@@ -249,47 +250,7 @@ fn select_launches(k: &MetalQsaSelect, step: &Step) -> Vec<Launch> {
 
 /// The generic score draft's site, if Metal serves it.
 fn site(tree: &Tree, at: T, score: &Draft) -> Option<Site> {
-    let node = tree.node(at);
-    let Term::Op(Op::Qsa(op)) = node.term else {
-        return None;
-    };
-    let (q, k) = (node.args[0], node.args[1]);
-    let &[seqs, most, dim] = &tree.node(k).shape[..] else {
-        return None;
-    };
-    let (rows, rows_ext, queries, heads, keys) = if op.ragged {
-        let &[rows, heads, _] = &tree.node(q).shape[..] else {
-            return None;
-        };
-        let rows_ext = tree.node(q).extents[0];
-        (rows, rows_ext, 1, heads, tree.node(k).extents[1])
-    } else {
-        let &[_, queries, heads, _] = &tree.node(q).shape[..] else {
-            return None;
-        };
-        let rows = seqs * queries;
-        (
-            rows,
-            Extent::Fixed(rows),
-            queries,
-            heads,
-            Extent::Fixed(most),
-        )
-    };
-    let compress = op.compress as usize;
-    let block_topk = (op.budget / op.compress) as usize;
-    if compress == 0 || block_topk > CAPS[CAPS.len() - 1].0 || heads == 0 || dim == 0 {
-        return None;
-    }
-    // 32-bit loop counters step by up to one group.
-    let room = u32::MAX as usize - THREADS;
-    if heads.max(dim).max(op.picks() as usize) > room {
-        return None;
-    }
-    let q_form = plain(tree.node(q).form).name();
-    if !matches!(q_form, "f32" | "bf16") {
-        return None;
-    }
+    let base = score_site(tree, at, CAPS[CAPS.len() - 1].0, THREADS)?;
     let cache = match score.reads.get(1) {
         Some(Read::Kept(bk)) => {
             let (_, layout, context) = tree.kept_layout(*bk)?;
@@ -304,31 +265,28 @@ fn site(tree: &Tree, at: T, score: &Draft) -> Option<Site> {
                 return None;
             }
             kept_params(layout, context)?;
-            if layout.run(context) < compress || !dim.is_multiple_of(compress) {
+            if layout.run(context) < base.compress || !base.dim.is_multiple_of(base.compress) {
                 return None;
             }
-            Some((layout, context, plain(tree.node(k).form).name() != "f32"))
+            Some((layout, context, base.k_bf16))
         }
         Some(Read::Draft(0)) => None,
         _ => return None,
     };
-    let wide_rows = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)).wide_rows();
-    // Wide rows read keys four channels at a time.
-    let rows_of_four = cache.is_none() || (dim / compress).is_multiple_of(4);
-    let quads = dim.is_multiple_of(4) && rows_of_four;
-    let wide = rows <= wide_rows * seqs && quads;
+    let wide_rows = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, base.rows)).wide_rows();
+    let wide = base.rows <= wide_rows * base.seqs && base.quads(cache.is_some());
     Some(Site {
-        rows,
-        rows_ext,
-        queries,
-        blocks: keys.most() / compress,
-        heads,
-        dim,
-        compress,
-        block_topk,
-        picks: op.picks() as usize,
-        ragged: op.ragged,
-        q_bf16: q_form == "bf16",
+        rows: base.rows,
+        rows_ext: base.rows_ext,
+        queries: base.queries,
+        blocks: base.blocks,
+        heads: base.heads,
+        dim: base.dim,
+        compress: base.compress,
+        block_topk: base.block_topk,
+        picks: base.picks,
+        ragged: base.ragged,
+        q_bf16: base.q_bf16,
         cache,
         wide,
     })

@@ -1,13 +1,14 @@
 //! Intel Xe2 native QSA block scores and stable top-k selection.
 
 use std::sync::OnceLock;
+use tessera_attention::qsa::score_site;
 use tessera_codegen::kept::Layout;
-use tessera_graph::{Op, Order};
-use tessera_lower::form::{Load as Stored, plain};
+use tessera_graph::Order;
+use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Term, Tree,
+    Tree,
 };
 
 tessera_lower::knob_table! {
@@ -376,60 +377,14 @@ fn select_launches(k: &IntelQsaSelect, step: &Step) -> Vec<Launch> {
 
 /// The generic score draft's site, if Intel serves it.
 fn site(tree: &Tree, at: T, score: &Draft, want_xmx: bool) -> Option<QsaSite> {
-    let node = tree.node(at);
-    let op = match node.term {
-        Term::Op(Op::Qsa(op)) => op,
-        _ => return None,
-    };
-    let (q, k) = (node.args[0], node.args[1]);
-    let &[seqs, most, dim] = &tree.node(k).shape[..] else {
-        return None;
-    };
-    let (q_dims, q_ext) = (&tree.node(q).shape, &tree.node(q).extents);
-    let (rows, queries, heads);
-    let rows_ext;
-    let keys;
-    if op.ragged {
-        let &[r, h, _] = &q_dims[..] else {
-            return None;
-        };
-        rows = r;
-        rows_ext = q_ext[0];
-        queries = 1;
-        heads = h;
-        keys = tree.node(k).extents[1];
-    } else {
-        let &[_, qd, hd, _] = &q_dims[..] else {
-            return None;
-        };
-        queries = qd;
-        heads = hd;
-        rows = seqs * qd;
-        rows_ext = Extent::Fixed(rows);
-        keys = Extent::Fixed(most);
-    }
-    let compress = op.compress as usize;
-    let block_topk = (op.budget / op.compress) as usize;
-    if compress == 0 || block_topk > CAPS[CAPS.len() - 1].0 || heads == 0 || dim == 0 {
-        return None;
-    }
-    // 32-bit loop counters step by up to one group.
-    let room = u32::MAX as usize - THREADS;
-    if heads.max(dim).max(op.picks() as usize) > room {
-        return None;
-    }
-    let q_name = plain(tree.node(q).form).name();
-    if !matches!(q_name, "f32" | "bf16") {
-        return None;
-    }
+    let base = score_site(tree, at, CAPS[CAPS.len() - 1].0, THREADS)?;
     let cache = match score.reads.get(1) {
         Some(Read::Kept(bk)) => {
             let (_, layout, context) = tree.kept_layout(*bk)?;
-            if !dim.is_multiple_of(compress) || layout.run(context) < compress {
+            if !base.dim.is_multiple_of(base.compress) || layout.run(context) < base.compress {
                 return None;
             }
-            let page = layout.page();
-            let (mode, param, shift, mask) = match page {
+            let (mode, param, shift, mask) = match layout.page() {
                 Some(page) if page.is_power_of_two() => (
                     1,
                     context.div_ceil(page),
@@ -447,7 +402,7 @@ fn site(tree: &Tree, at: T, score: &Draft, want_xmx: bool) -> Option<QsaSite> {
                 param,
                 shift,
                 mask,
-                bf16: plain(tree.node(k).form).name() != "f32",
+                bf16: base.k_bf16,
             })
         }
         Some(Read::Draft(0)) => None,
@@ -456,47 +411,42 @@ fn site(tree: &Tree, at: T, score: &Draft, want_xmx: bool) -> Option<QsaSite> {
     let tune = Tune::at(
         &tree.knobs,
         Target {
-            rows: rows as u64,
+            rows: base.rows as u64,
             chip: &tree.chip,
         },
     );
     if tune.on() != 1 {
         return None;
     }
-    let limit = tune.wide_rows();
-    let q_bf16 = q_name == "bf16";
-    // Wide rows read keys four channels at a time.
-    let quads = dim.is_multiple_of(4) && cache.is_none_or(|_| (dim / compress).is_multiple_of(4));
-    let wide = rows <= limit * seqs && quads;
+    let wide = base.rows <= tune.wide_rows() * base.seqs && base.quads(cache.is_some());
     let v2 = !qsa_v2_disabled();
     // XMX reads BF16 only, keeping score bits exact.
     let xmx = want_xmx
         && v2
-        && q_bf16
+        && base.q_bf16
         && cache.is_some_and(|c| c.bf16)
         && !wide
-        && dim.is_multiple_of(16)
-        && cache.is_none_or(|_| (dim / compress).is_multiple_of(4));
+        && base.dim.is_multiple_of(16)
+        && cache.is_none_or(|_| (base.dim / base.compress).is_multiple_of(4));
     if want_xmx && !xmx {
         return None;
     }
-    let picks = op.picks() as usize;
     let site = QsaSite {
-        ragged: op.ragged,
-        q_bf16,
+        ragged: base.ragged,
+        q_bf16: base.q_bf16,
         cache,
         wide,
         v2,
         xmx,
-        rows,
-        rows_ext,
-        queries,
-        heads,
-        dim,
-        compress,
-        blocks: keys.most() / compress,
-        block_topk,
-        picks,
+        rows: base.rows,
+        rows_ext: base.rows_ext,
+        queries: base.queries,
+        heads: base.heads,
+        dim: base.dim,
+        compress: base.compress,
+        blocks: base.blocks,
+        block_topk: base.block_topk,
+        picks: base.picks,
     };
     Some(site)
 }

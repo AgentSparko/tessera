@@ -3,6 +3,9 @@
 use crate::kit::{
     flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes, with_cuda_define,
 };
+use tessera_composites::hc_post::{
+    gain_shape_ok, match_post_norm as match_post_norm_site, peel_reshape,
+};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -431,7 +434,7 @@ fn peel_gated_add(
             {
                 continue;
             }
-            let gate = peel_reshape_local(tree, sn.args[0]);
+            let gate = peel_reshape(tree, sn.args[0]);
             if tree.elements(y_main) != rows * hidden
                 || tree.elements(y2) != rows * hidden
                 || tree.elements(gate) != rows
@@ -723,18 +726,6 @@ fn hc_pn_load(k: &HcPostNorm, _: usize) -> Option<Load> {
     })
 }
 
-fn peel_reshape_local(tree: &Tree, mut t: T) -> T {
-    while let Term::Op(Op::View(View::Reshape(_))) = tree.node(t).term {
-        t = tree.node(t).args[0];
-    }
-    t
-}
-
-fn valid_gain_shape(shape: &[usize], hc: usize, hidden: usize) -> bool {
-    let trimmed: Vec<usize> = shape.iter().copied().skip_while(|&d| d == 1).collect();
-    trimmed == [hc * hidden] || trimmed == [hc, hidden]
-}
-
 struct PostNormMatch {
     pm: PostMatch,
     post_id: T,
@@ -746,83 +737,38 @@ struct PostNormMatch {
 }
 
 fn match_post_norm(tree: &Tree, at: T, peel: bool) -> Option<PostNormMatch> {
-    let add = tree.node(at);
-    if add.term != Term::Stage(Stage::Add) {
-        return None;
-    }
-    let hn_bf16 = form_bf16(add.form)?;
-    let [a, b] = add.args[..] else { return None };
-    for (r_id, m_id) in [(a, b), (b, a)] {
-        let mn = tree.node(m_id);
-        if tree.root(m_id)
-            || mn.term != Term::Stage(Stage::Mul)
-            || mn.shape != add.shape
-            || tree.node(r_id).shape != add.shape
-        {
-            continue;
-        }
-        let [ma, mb] = mn.args[..] else { continue };
-        let gain_id = if ma == r_id {
-            mb
-        } else if mb == r_id {
-            ma
-        } else {
-            continue;
-        };
-        let Some(gain_bf16) = form_bf16(tree.node(gain_id).form) else {
-            continue;
-        };
-        let rms_id = peel_reshape_local(tree, r_id);
-        let Term::Stage(Stage::Rms { eps }) = tree.node(rms_id).term else {
-            continue;
-        };
-        if tree.root(rms_id) || !eps.is_finite() || eps < 0.0 {
-            continue;
-        }
-        let post_id = tree.node(rms_id).args[0];
-        if !tree.root(post_id) || post_id.0 >= at.0 {
-            continue;
-        }
-        let Some(pm) = match_hc_post(tree, post_id, peel) else {
-            continue;
-        };
-        if tree.node(rms_id).shape != tree.node(post_id).shape
-            || tree.elements(at) != pm.total
-            || !valid_gain_shape(&tree.node(gain_id).shape, pm.hc, pm.hidden)
-            || pm.hidden > (u32::MAX as usize) - NORM_THREADS
-            || pm
+    let (site, pm) = match_post_norm_site(tree, at, true, |site| {
+        let pm = match_hc_post(tree, site.post_id, peel)?;
+        let ok = tree.elements(at) == pm.total
+            && gain_shape_ok(&tree.node(site.gain_id).shape, pm.hc, pm.hidden)
+            && pm.hidden <= (u32::MAX as usize) - NORM_THREADS
+            && pm
                 .rows
                 .checked_mul(pm.hc)
                 .and_then(|g| i32::try_from(g).ok())
-                .is_none()
-            || ((post_id.0 + 1)..at.0)
-                .map(T)
-                .any(|u| u != rms_id && tree.node(u).args.contains(&post_id))
-        {
-            continue;
-        }
-        let base_flags = (pm.flags & 0b0111)
-            | (u8::from(gain_bf16) << 3)
-            | (u8::from(hn_bf16) << 4)
-            | (((pm.flags >> 3) & 1) << 5);
-        let (flags, gated) = match pm.gated {
-            Some((_, _, y2b, gb)) => (
-                base_flags | (u8::from(y2b) << 6) | (u8::from(gb) << 7),
-                true,
-            ),
-            None => (base_flags, false),
-        };
-        return Some(PostNormMatch {
-            pm,
-            post_id,
-            rms_id,
-            gain_id,
-            eps,
-            flags,
-            gated,
-        });
-    }
-    None
+                .is_some();
+        ok.then_some(pm)
+    })?;
+    let base_flags = (pm.flags & 0b0111)
+        | (u8::from(site.gain_bf16) << 3)
+        | (u8::from(site.out_bf16) << 4)
+        | (((pm.flags >> 3) & 1) << 5);
+    let (flags, gated) = match pm.gated {
+        Some((_, _, y2b, gb)) => (
+            base_flags | (u8::from(y2b) << 6) | (u8::from(gb) << 7),
+            true,
+        ),
+        None => (base_flags, false),
+    };
+    Some(PostNormMatch {
+        pm,
+        post_id: site.post_id,
+        rms_id: site.rms_id,
+        gain_id: site.gain_id,
+        eps: site.eps,
+        flags,
+        gated,
+    })
 }
 
 fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
@@ -831,7 +777,7 @@ fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
 
 /// The norm at `x`, also writing an MXFP8 prep.
 pub fn hc_norm_fold(tree: &Tree, x: T, (m, k, len): (usize, usize, usize)) -> Option<Draft> {
-    let draft = pn_draft(tree, peel_reshape_local(tree, x), false, true, Some(len))?;
+    let draft = pn_draft(tree, peel_reshape(tree, x), false, true, Some(len))?;
     let [rows, hc, hidden] = draft.kernel.sizes()[..] else {
         return None;
     };
