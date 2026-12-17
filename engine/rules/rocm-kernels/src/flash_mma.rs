@@ -20,6 +20,7 @@ mod base {
             t128: RFLASH_T128 = 128;
             t256: RFLASH_T256 = 256;
             d256_bk: RFLASH_D256_BK = 32, knob 16..=32;
+            d512_bk: RFLASH_D512_BK = 32, knob 16..=32;
             waves: RFLASH_WAVES = 0, knob 1..=16, unset;
         }
     }
@@ -29,7 +30,7 @@ mod base {
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["t128", "t256", "d256_bk"]
+        &["t128", "t256", "d256_bk", "d512_bk"]
     }
 }
 
@@ -80,7 +81,11 @@ impl RocmFlashMma {
                 let smem = if bk == 32 { 32_768 } else { 28_672 };
                 (32, bk, 128, smem)
             }
-            _ => (32, 16, 256, 57_344),
+            _ => {
+                let bk = self.tune.d512_bk();
+                let smem = if bk == 32 { 65_536 } else { 57_344 };
+                (32, bk, 256, smem)
+            }
         }
     }
 
@@ -207,6 +212,12 @@ fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Ve
         return Some(Err(format!(
             "d256_bk={} (requires 16 or 32)",
             tune.d256_bk()
+        )));
+    }
+    if a.width == 512 && !matches!(tune.d512_bk(), 16 | 32) {
+        return Some(Err(format!(
+            "d512_bk={} (requires 16 or 32)",
+            tune.d512_bk()
         )));
     }
     let kernel = RocmFlashMma {

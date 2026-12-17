@@ -21,6 +21,9 @@ namespace {
 #ifndef RFLASH_D256_BK
 #define RFLASH_D256_BK 32u
 #endif
+#ifndef RFLASH_D512_BK
+#define RFLASH_D512_BK 32u
+#endif
 #if defined(RFLASH_WAVES) && RFLASH_WAVES > 0
 #define RFLASH_BOUNDS(NT) __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(RFLASH_WAVES, 16)))
 #else
@@ -62,7 +65,7 @@ TESSERA_FN u32 rf_swiz_d(u32 r, u32 c) {
 
 template <u32 BK>
 TESSERA_FN u32 rf_swiz_v(u32 d) {
-    return ((d ^ (d >> 2u)) & ((BK >> 3u) - 1u)) << 3u;
+    return (((d >> 1u) ^ (d >> 3u)) & ((BK >> 3u) - 1u)) << 3u;
 }
 
 template <u32 R, u32 D>
@@ -81,11 +84,16 @@ TESSERA_FN rf_bf16 rf_frag(const u16 (&mat)[R][D], u32 row, u32 ks, u32 lane) {
 }
 
 template <u32 D, u32 BK>
-TESSERA_FN void rf_store_vt(u16 (&s_vt)[D][BK], u32 kr, u32 kc, uint2 p) {
-    s_vt[kc][kr ^ rf_swiz_v<BK>(kc)] = u16(p.x & 0xffffu);
-    s_vt[kc + 1u][kr ^ rf_swiz_v<BK>(kc + 1u)] = u16(p.x >> 16u);
-    s_vt[kc + 2u][kr ^ rf_swiz_v<BK>(kc + 2u)] = u16(p.y & 0xffffu);
-    s_vt[kc + 3u][kr ^ rf_swiz_v<BK>(kc + 3u)] = u16(p.y >> 16u);
+TESSERA_FN void rf_store_vt_pair(u16 (&s_vt)[D][BK], u32 kr_pair, u32 kc, u32 half, u32 sel,
+                                 uint4 vp) {
+    u32 vals[4] = {vp.x, vp.y, vp.z, vp.w};
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 peer = rf_xor16_u32(vals[i]);
+        u32 packed = __builtin_amdgcn_perm(peer, vals[i], sel);
+        u32 d = kc + i * 2u + half;
+        *reinterpret_cast<u32*>(&s_vt[d][kr_pair ^ rf_swiz_v<BK>(d)]) = packed;
+    }
 }
 
 template <u32 D, u32 BK>
@@ -183,34 +191,39 @@ struct RfCtx {
     }
 
     TESSERA_FN void stage_q(u16 (&s_q)[BQ][D], u32 tid) const {
-        constexpr u32 VECS = D / 4u;
+        constexpr u32 VECS = D / 8u;
         for (u32 idx = tid; idx < BQ * VECS; idx += THREADS) {
-            u32 qr = idx / VECS, qc = (idx % VECS) * 4u;
-            uint2 p = (qr < live_q)
-                          ? *reinterpret_cast<const uint2*>(qh + u64(q0 + qr) * q_stride + qc)
-                          : make_uint2(0u, 0u);
-            *reinterpret_cast<uint2*>(&s_q[qr][rf_swiz_d<D>(qr, qc)]) = p;
+            u32 qr = idx / VECS, qc = (idx % VECS) * 8u;
+            uint4 p = (qr < live_q)
+                          ? *reinterpret_cast<const uint4*>(qh + u64(q0 + qr) * q_stride + qc)
+                          : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_q[qr][rf_swiz_d<D>(qr, qc)]) = p;
         }
         prim::lds_barrier();
     }
 
     TESSERA_FN void stage_k(u16 (&s_k)[BK][D], u32 k0, u32 kt, u32 tid) const {
-        constexpr u32 VECS = D / 4u;
+        constexpr u32 VECS = D / 8u;
         for (u32 idx = tid; idx < BK * VECS; idx += THREADS) {
-            u32 kr = idx / VECS, kc = (idx % VECS) * 4u;
-            uint2 kp = (kr < kt) ? *reinterpret_cast<const uint2*>(kh + u64(k0 + kr) * kv_stride + kc)
-                                 : make_uint2(0u, 0u);
-            *reinterpret_cast<uint2*>(&s_k[kr][rf_swiz_d<D>(kr, kc)]) = kp;
+            u32 kr = idx / VECS, kc = (idx % VECS) * 8u;
+            uint4 kp = (kr < kt) ? *reinterpret_cast<const uint4*>(kh + u64(k0 + kr) * kv_stride + kc)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_k[kr][rf_swiz_d<D>(kr, kc)]) = kp;
         }
     }
 
     TESSERA_FN void stage_vt(u16 (&s_vt)[D][BK], u32 k0, u32 kt, u32 tid) const {
-        constexpr u32 VECS = D / 4u;
-        for (u32 idx = tid; idx < BK * VECS; idx += THREADS) {
-            u32 kr = idx / VECS, kc = (idx % VECS) * 4u;
-            uint2 vp = (kr < kt) ? *reinterpret_cast<const uint2*>(vh + u64(k0 + kr) * kv_stride + kc)
-                                 : make_uint2(0u, 0u);
-            rf_store_vt<D, BK>(s_vt, kr, kc, vp);
+        constexpr u32 NWARPS = THREADS / 32u, R_TILES = BK / 8u, C_TILES = D / 32u;
+        u32 warp = tid >> 5u, lane = tid & 31u, half = lane >> 4u;
+        u32 lane_r = (lane >> 2u) & 3u, lane_c = lane & 3u;
+        u32 sel = (half == 0u) ? 0x05040100u : 0x03020706u;
+        for (u32 t = warp; t < R_TILES * C_TILES; t += NWARPS) {
+            u32 kr_pair = (t / C_TILES) * 8u + lane_r * 2u;
+            u32 kr = kr_pair + half;
+            u32 kc = (t % C_TILES) * 32u + lane_c * 8u;
+            uint4 vp = (kr < kt) ? *reinterpret_cast<const uint4*>(vh + u64(k0 + kr) * kv_stride + kc)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            rf_store_vt_pair<D, BK>(s_vt, kr_pair, kc, half, sel, vp);
         }
     }
 };
@@ -398,10 +411,10 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
     if (st.active) rf_store_out<DT>(ctx.oh + u64(st.my_row) * ctx.q_stride, o_acc, st.l_sum, half);
 #else
     constexpr u32 BQ = 32u, DT = 8u, DW_CNT = D / 128u;
-    constexpr u32 BK = (D == 256u) ? RFLASH_D256_BK : 16u;
+    constexpr u32 BK = (D == 256u) ? RFLASH_D256_BK : RFLASH_D512_BK;
     constexpr u32 NT_K = BK / 16u;
     constexpr u32 THREADS = (D == 256u) ? 128u : 256u;
-    constexpr bool UNION_SC = (D == 256u && BK == 32u);
+    constexpr bool UNION_SC = (BK == 32u);
     alignas(16) __shared__ RfSplitSmem<D, BK, DW_CNT, UNION_SC> sm;
     auto& sc_buf = sm.scores();
     const u32 rg = warp / DW_CNT, dw = warp % DW_CNT;
