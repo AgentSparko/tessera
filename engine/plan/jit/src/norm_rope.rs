@@ -2,7 +2,8 @@
 
 use crate::runtime::{Ctx, within};
 use tessera_host::norm_rope::{
-    AddRmsArgs, RmsArgs, RopeArgs, add_rms_norm_rows, rms_norm_rows, rope_positions,
+    AddRmsArgs, RmsArgs, RopeArgs, add_rms_norm_rows, rms_norm_rows, rope_positions, weight_bytes,
+    weight_read,
 };
 
 unsafe fn run_norm(ctx: *const Ctx, lo: usize, hi: usize, fused_add: bool) {
@@ -29,6 +30,7 @@ unsafe fn run_norm(ctx: *const Ctx, lo: usize, hi: usize, fused_add: bool) {
     let row1 = hi.saturating_mul(strip).min(rows);
     let take = row1 - row0;
     let weighted = (flags & 1) != 0;
+    let w_read = weight_read(flags);
     let w_idx = if fused_add { 2 } else { 1 };
     let o_idx = if fused_add { 3 } else { 2 };
     // SAFETY: launch planner validates buffer indices.
@@ -48,7 +50,8 @@ unsafe fn run_norm(ctx: *const Ctx, lo: usize, hi: usize, fused_add: bool) {
         return;
     };
     let w_buf: &[u8] = if weighted {
-        let Some(ws) = (unsafe { within(wb.ptr, wb.len, (a[w_idx].skip + width) * 4) }) else {
+        let w_need = (a[w_idx].skip + width) * weight_bytes(w_read);
+        let Some(ws) = (unsafe { within(wb.ptr, wb.len, w_need) }) else {
             return;
         };
         ws
@@ -66,6 +69,7 @@ unsafe fn run_norm(ctx: *const Ctx, lo: usize, hi: usize, fused_add: bool) {
             take,
             eps,
             weighted,
+            w_read,
         };
         rms_norm_rows(out_dst, a_buf, w_buf, &cfg);
         return;
@@ -93,6 +97,7 @@ unsafe fn run_norm(ctx: *const Ctx, lo: usize, hi: usize, fused_add: bool) {
         eps,
         weighted,
         plus_one,
+        w_read,
     };
     add_rms_norm_rows(out_dst, sum_dst, a_buf, b_buf, w_buf, &cfg);
 }

@@ -251,6 +251,47 @@ fn call_rotate(row: &mut [f32], cos: &[f32], sin: &[f32], half: usize, adjacent:
     }
 }
 
+/// Decodes weight storage dtype from norm launch `flags`.
+pub fn weight_read(flags: u32) -> Read {
+    match (flags >> 3) & 3 {
+        1 => Read::Bf16,
+        2 => Read::F16,
+        _ => Read::F32,
+    }
+}
+
+/// Bytes per weight element for a decoded norm weight dtype.
+pub fn weight_bytes(read: Read) -> usize {
+    match read {
+        Read::F32 => 4,
+        _ => 2,
+    }
+}
+
+/// Loads norm gain weights into an `f32` slice.
+fn load_weights<'a>(
+    w: &'a [u8],
+    skip: usize,
+    width: usize,
+    read: Read,
+    stack: &'a mut [f32; 1024],
+    spill: &'a mut Vec<f32>,
+) -> &'a [f32] {
+    if read == Read::F32
+        && let Some(s) = f32_aligned(w, skip, width)
+    {
+        return s;
+    }
+    let dst = if width <= stack.len() {
+        &mut stack[..width]
+    } else {
+        spill.resize(width, 0.0);
+        spill.as_mut_slice()
+    };
+    widen_row(read, w, skip, width, dst);
+    dst
+}
+
 /// Geometry for `rms_norm_rows`.
 pub struct RmsArgs {
     pub x_skip: usize,
@@ -260,6 +301,7 @@ pub struct RmsArgs {
     pub take: usize,
     pub eps: f32,
     pub weighted: bool,
+    pub w_read: Read,
 }
 
 /// Runs fused SIMD RMSNorm over `take` rows starting at `row0`.
@@ -268,21 +310,11 @@ pub fn rms_norm_rows(out_dst: &mut [u8], x: &[u8], w: &[u8], a: &RmsArgs) {
         return;
     }
     let x_al = f32_aligned(x, a.x_skip + a.row0 * a.width, a.take * a.width);
-    let w_al = if a.weighted {
-        f32_aligned(w, a.w_skip, a.width)
-    } else {
-        None
-    };
-    let (mut x_tmp, mut w_tmp, mut o_tmp) = (Vec::new(), Vec::new(), Vec::new());
-    let wt: Option<&[f32]> = if !a.weighted {
-        None
-    } else if let Some(s) = w_al {
-        Some(s)
-    } else {
-        w_tmp.resize(a.width, 0.0);
-        widen_row(Read::F32, w, a.w_skip, a.width, &mut w_tmp);
-        Some(&w_tmp)
-    };
+    let (mut x_tmp, mut w_spill, mut o_tmp) = (Vec::new(), Vec::new(), Vec::new());
+    let mut w_stack = [0.0f32; 1024];
+    let wt: Option<&[f32]> = a
+        .weighted
+        .then(|| load_weights(w, a.w_skip, a.width, a.w_read, &mut w_stack, &mut w_spill));
     let inv_w = 1.0 / a.width as f32;
     for r in 0..a.take {
         let xr: &[f32] = if let Some(xf) = x_al {
@@ -325,6 +357,7 @@ pub struct AddRmsArgs {
     pub eps: f32,
     pub weighted: bool,
     pub plus_one: bool,
+    pub w_read: Read,
 }
 
 /// Runs fused SIMD `Add + RMSNorm` over `take` rows from `row0`.
@@ -341,22 +374,19 @@ pub fn add_rms_norm_rows(
     }
     let a_al = f32_aligned(a_buf, g.a_skip + g.row0 * g.width, g.take * g.width);
     let b_al = f32_aligned(b_buf, g.b_skip + g.row0 * g.width, g.take * g.width);
-    let w_al = if g.weighted {
-        f32_aligned(w_buf, g.w_skip, g.width)
-    } else {
-        None
-    };
-    let (mut a_tmp, mut b_tmp, mut w_tmp) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut a_tmp, mut b_tmp, mut w_spill) = (Vec::new(), Vec::new(), Vec::new());
     let (mut s_tmp, mut o_tmp) = (Vec::new(), Vec::new());
-    let wt: Option<&[f32]> = if !g.weighted {
-        None
-    } else if let Some(s) = w_al {
-        Some(s)
-    } else {
-        w_tmp.resize(g.width, 0.0);
-        widen_row(Read::F32, w_buf, g.w_skip, g.width, &mut w_tmp);
-        Some(&w_tmp)
-    };
+    let mut w_stack = [0.0f32; 1024];
+    let wt: Option<&[f32]> = g.weighted.then(|| {
+        load_weights(
+            w_buf,
+            g.w_skip,
+            g.width,
+            g.w_read,
+            &mut w_stack,
+            &mut w_spill,
+        )
+    });
     let inv_w = 1.0 / g.width as f32;
     for r in 0..g.take {
         let ar: &[f32] = if let Some(af) = a_al {
@@ -527,7 +557,7 @@ pub(crate) fn exec_rms(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
     let (w_at, w_skip) = buf_arg(&args[1]);
     let (o_at, o_skip) = buf_arg(&args[2]);
     let (rows, width) = (u32_arg(&args[3]) as usize, u32_arg(&args[4]) as usize);
-    let (eps, weighted) = (f32_arg(&args[6]), u32_arg(&args[7]) != 0);
+    let (eps, flags) = (f32_arg(&args[6]), u32_arg(&args[7]));
     let (xp, xl) = (buffers[x_at].as_ptr(), buffers[x_at].len());
     let (wp, wl) = (buffers[w_at].as_ptr(), buffers[w_at].len());
     // SAFETY: read slices remain valid during row-wise output writes.
@@ -544,7 +574,8 @@ pub(crate) fn exec_rms(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
         row0: 0,
         take: rows,
         eps,
-        weighted,
+        weighted: (flags & 1) != 0,
+        w_read: weight_read(flags),
     };
     let start = o_skip * 4;
     rms_norm_rows(
@@ -597,6 +628,7 @@ pub(crate) fn exec_add_rms(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
         eps,
         weighted: (flags & 1) != 0,
         plus_one: (flags & 2) != 0,
+        w_read: weight_read(flags),
     };
     add_rms_norm_rows(out_dst, sum_dst, a_buf, b_buf, w_buf, &cfg);
 }
