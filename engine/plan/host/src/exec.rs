@@ -884,6 +884,10 @@ pub fn run(
     precision: Precision,
 ) {
     assert_eq!(args.len(), body.params.len(), "one argument per parameter");
+    if body.entry == "cpu_trellis_a8" {
+        crate::trellis_a8::exec_run(args, buffers);
+        return;
+    }
     let mut named = Vec::with_capacity(body.params.len());
     if body.entry == "cpu_hadamard" {
         crate::hadamard::exec_hadamard(args, buffers);

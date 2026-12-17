@@ -376,8 +376,13 @@ impl Device {
             return self.pins.clone();
         }
         let mut wide = self.pins.clone();
+        // Keep `pmul1x-f16` trellis native for fused CPU A8 GEMM.
+        let native_cpu = |f: &dyn Load| {
+            let base = f.name().strip_suffix("_rot").unwrap_or(f.name());
+            tessera_mem::trellis::parse_form_half(base).is_some_and(|(_, book)| book == 3)
+        };
         let widen = |f: &mut &'static dyn Load| {
-            if f.heavy() {
+            if f.heavy() && !native_cpu(*f) {
                 *f = BF16_FORM;
             }
         };

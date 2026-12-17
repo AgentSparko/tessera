@@ -11,6 +11,7 @@ mod runtime_test;
 mod scalar;
 #[cfg(test)]
 mod scalar_test;
+mod trellis_a8;
 
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::settings::{self, Configurable};

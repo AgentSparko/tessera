@@ -9,4 +9,5 @@ mod hadamard;
 mod near;
 mod norm;
 mod softmax;
+mod trellis;
 mod view;

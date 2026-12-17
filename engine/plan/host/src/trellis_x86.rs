@@ -1,0 +1,559 @@
+//! x86_64 AVX-512 VNNI, AVX-VNNI, and AVX2 kernels for `pmul1x-f16` A8.
+
+use crate::trellis_a8::{A8_STEP, BLOCK, INV_SQRT_128, PMUL1X_1, PMUL1X_2, decode_tile_any};
+use std::arch::x86_64::*;
+use std::sync::OnceLock;
+
+/// Detected x86_64 INT8 dot-product ISA tier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum X86Int8 {
+    Avx512Vnni,
+    AvxVnni,
+    Avx2,
+    Base,
+}
+
+fn x86_int8() -> X86Int8 {
+    static LEVEL: OnceLock<X86Int8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vnni") {
+            X86Int8::Avx512Vnni
+        } else if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("avxvnni")
+        {
+            X86Int8::AvxVnni
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            X86Int8::Avx2
+        } else {
+            X86Int8::Base
+        }
+    })
+}
+
+/// Applies split-64 AVX2 Walsh-Hadamard transform to 16 vectors.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn wht64_avx2(lo: &mut [__m256; 8], hi: &mut [__m256; 8]) {
+    let s1 = _mm256_setr_ps(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
+    let s2 = _mm256_setr_ps(1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0);
+    let s4 = _mm256_setr_ps(1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0);
+    for half in [lo, hi] {
+        for slot in half.iter_mut() {
+            let x = *slot;
+            let x = _mm256_fmadd_ps(x, s1, _mm256_permute_ps::<0xB1>(x));
+            let x = _mm256_fmadd_ps(x, s2, _mm256_permute_ps::<0x4E>(x));
+            *slot = _mm256_fmadd_ps(x, s4, _mm256_permute2f128_ps::<0x01>(x, x));
+        }
+        for shift in 0..3 {
+            let stride = 1usize << shift;
+            let mut i = 0;
+            while i < 8 {
+                for j in 0..stride {
+                    let a = half[i + j];
+                    let b = half[i + j + stride];
+                    half[i + j] = _mm256_add_ps(a, b);
+                    half[i + j + stride] = _mm256_sub_ps(a, b);
+                }
+                i += stride * 2;
+            }
+        }
+    }
+}
+
+/// Fused AVX2 `suh` scale, WHT128, amax, and int8 quantization.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn prep_block_avx2(
+    src: &[f32],
+    suh: Option<&[f32]>,
+    dst_q: &mut [i8; BLOCK],
+) -> f32 {
+    // SAFETY: `src` and `suh` (if Some) hold 128 floats.
+    unsafe {
+        let sp = src.as_ptr();
+        let mut lo = [_mm256_setzero_ps(); 8];
+        let mut hi = [_mm256_setzero_ps(); 8];
+        if let Some(s) = suh {
+            let scp = s.as_ptr();
+            for i in 0..8 {
+                let a = _mm256_mul_ps(
+                    _mm256_loadu_ps(sp.add(i * 8)),
+                    _mm256_loadu_ps(scp.add(i * 8)),
+                );
+                let b = _mm256_mul_ps(
+                    _mm256_loadu_ps(sp.add((i + 8) * 8)),
+                    _mm256_loadu_ps(scp.add((i + 8) * 8)),
+                );
+                lo[i] = _mm256_add_ps(a, b);
+                hi[i] = _mm256_sub_ps(a, b);
+            }
+            wht64_avx2(&mut lo, &mut hi);
+        } else {
+            for i in 0..8 {
+                lo[i] = _mm256_loadu_ps(sp.add(i * 8));
+                hi[i] = _mm256_loadu_ps(sp.add((i + 8) * 8));
+            }
+        }
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+        let mut mv = _mm256_setzero_ps();
+        for i in 0..8 {
+            let a = _mm256_and_ps(lo[i], abs_mask);
+            let b = _mm256_and_ps(hi[i], abs_mask);
+            mv = _mm256_max_ps(mv, _mm256_max_ps(a, b));
+        }
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), mv);
+        let raw_amax = lanes.into_iter().fold(0.0f32, f32::max);
+        let scale_wht = if suh.is_some() { INV_SQRT_128 } else { 1.0 };
+        let amax = raw_amax * scale_wht;
+        let inv = if raw_amax > 0.0 {
+            127.0 / raw_amax
+        } else {
+            0.0
+        };
+        let inv_v = _mm256_set1_ps(inv);
+        let lo_c = _mm256_set1_epi32(-127);
+        let hi_c = _mm256_set1_epi32(127);
+        let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let qp = dst_q.as_mut_ptr();
+        for (half, base) in [(&lo, 0usize), (&hi, 64usize)] {
+            for g in 0..2usize {
+                let q0 = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4], inv_v)), lo_c),
+                    hi_c,
+                );
+                let q1 = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4 + 1], inv_v)),
+                        lo_c,
+                    ),
+                    hi_c,
+                );
+                let q2 = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4 + 2], inv_v)),
+                        lo_c,
+                    ),
+                    hi_c,
+                );
+                let q3 = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4 + 3], inv_v)),
+                        lo_c,
+                    ),
+                    hi_c,
+                );
+                let p01 = _mm256_packs_epi32(q0, q1);
+                let p23 = _mm256_packs_epi32(q2, q3);
+                let b = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+                _mm256_storeu_si256(qp.add(base + g * 32).cast(), b);
+            }
+        }
+        (amax / 127.0) * A8_STEP
+    }
+}
+
+/// Decodes one K4 `pmul1x-f16` 16x16 tile via AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn decode_k4_avx2(tile: &[u8], out: &mut [[i8; 16]; 16]) {
+    // SAFETY: `tile` holds 128 bytes (32 little-endian u32 words).
+    unsafe {
+        let tp = tile.as_ptr();
+        let mask20 = _mm256_set1_epi32(0xF_FFFF);
+        let mask8_16 = _mm256_set1_epi16(0x00FF);
+        let m1 = _mm256_set1_epi32(PMUL1X_1 as i32);
+        let m2 = _mm256_set1_epi32(PMUL1X_2 as i32);
+        let c509 = _mm256_set1_epi16(509);
+        let shuf_01 = _mm256_setr_epi8(
+            7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11,
+            4, 8, 9, 10, 11,
+        );
+        let shuf_12 = _mm256_setr_epi8(
+            11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11, 15, 8, 9, 10, 14, 15, 8, 9, 13,
+            14, 15, 8, 12, 13, 14, 15,
+        );
+        let pack_b = _mm256_setr_epi8(
+            0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 4, 6, 8, 10, 12, 14,
+            -1, -1, -1, -1, -1, -1, -1, -1,
+        );
+        let mut prev = _mm_loadu_si128(tp.add(7 * 16).cast());
+        for c0 in 0..8usize {
+            let cur = _mm_loadu_si128(tp.add(c0 * 16).cast());
+            let r0 = _mm_alignr_epi8::<12>(cur, prev);
+            prev = cur;
+            let raw0 = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(r0), shuf_01);
+            let raw1 = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(cur), shuf_12);
+            let mut lanes = [0u64; 4];
+            for (idx, raw) in [raw0, raw1].into_iter().enumerate() {
+                let wv = _mm256_and_si256(raw, mask20);
+                let x = _mm256_mullo_epi32(wv, m1);
+                let y = _mm256_mullo_epi32(wv, m2);
+                let xp = _mm256_add_epi16(
+                    _mm256_and_si256(x, mask8_16),
+                    _mm256_and_si256(_mm256_srli_epi16::<8>(x), mask8_16),
+                );
+                let yp = _mm256_add_epi16(
+                    _mm256_and_si256(y, mask8_16),
+                    _mm256_and_si256(_mm256_srli_epi16::<8>(y), mask8_16),
+                );
+                let yp = _mm256_shufflehi_epi16::<0xB1>(_mm256_shufflelo_epi16::<0xB1>(yp));
+                let e = _mm256_sub_epi16(_mm256_add_epi16(xp, yp), c509);
+                let q16 = _mm256_srai_epi16::<2>(_mm256_sub_epi16(e, _mm256_srai_epi16::<15>(e)));
+                let q8 = _mm256_shuffle_epi8(q16, pack_b);
+                lanes[idx * 2] = _mm256_extract_epi64::<0>(q8) as u64;
+                lanes[idx * 2 + 1] = _mm256_extract_epi64::<2>(q8) as u64;
+            }
+            let a = _mm_set_epi64x(lanes[2] as i64, lanes[0] as i64);
+            let b = _mm_set_epi64x(lanes[3] as i64, lanes[1] as i64);
+            let u0 = _mm_unpacklo_epi16(a, b);
+            let u1 = _mm_unpackhi_epi16(a, b);
+            let col_lo = _mm_unpacklo_epi32(u0, u1);
+            let col_hi = _mm_unpackhi_epi32(u0, u1);
+            _mm_storeu_si128(out[c0].as_mut_ptr().cast(), col_lo);
+            _mm_storeu_si128(out[c0 + 8].as_mut_ptr().cast(), col_hi);
+        }
+    }
+}
+
+/// Decodes superblock into `[128/G][32 k4][G * 4]` plus column sums.
+#[target_feature(enable = "avx2")]
+unsafe fn decode_panel_x86<const G: usize>(
+    k4: usize,
+    w: &[u8],
+    base_tile: usize,
+    panel: &mut [i8],
+    w_sum: &mut [i32],
+    need_sum: bool,
+) {
+    if need_sum {
+        w_sum[..BLOCK].fill(0);
+    }
+    let tile_bytes = 8 * k4;
+    let mut tile_i8 = [[0i8; 16]; 16];
+    let pp = panel.as_mut_ptr();
+    let per_tile = 16 / G;
+    let ones_u8 = _mm256_set1_epi8(1);
+    let ones_16 = _mm256_set1_epi16(1);
+    for c16 in 0..8usize {
+        for r16 in 0..8usize {
+            let at = 16 + (base_tile + r16 * 8 + c16) * tile_bytes;
+            if k4 == 16 {
+                // SAFETY: `at + 128` fits within trellis weight buffer.
+                unsafe { decode_k4_avx2(&w[at..at + 128], &mut tile_i8) };
+            } else {
+                decode_tile_any(k4, &w[at..at + tile_bytes], &mut tile_i8);
+            }
+            if need_sum {
+                // SAFETY: `tile_i8` holds 16 contiguous 16-byte rows.
+                unsafe {
+                    for p in 0..4usize {
+                        let base = p * 4;
+                        let r0 = _mm_loadu_si128(tile_i8[base].as_ptr().cast());
+                        let r1 = _mm_loadu_si128(tile_i8[base + 1].as_ptr().cast());
+                        let r2 = _mm_loadu_si128(tile_i8[base + 2].as_ptr().cast());
+                        let r3 = _mm_loadu_si128(tile_i8[base + 3].as_ptr().cast());
+                        let v01 = _mm256_set_m128i(r1, r0);
+                        let v23 = _mm256_set_m128i(r3, r2);
+                        let s01 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, v01), ones_16);
+                        let s23 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, v23), ones_16);
+                        let h0 = _mm256_hadd_epi32(s01, s23);
+                        let h1 = _mm256_hadd_epi32(h0, h0);
+                        w_sum[c16 * 16 + base] += _mm256_extract_epi32::<0>(h1);
+                        w_sum[c16 * 16 + base + 1] += _mm256_extract_epi32::<4>(h1);
+                        w_sum[c16 * 16 + base + 2] += _mm256_extract_epi32::<1>(h1);
+                        w_sum[c16 * 16 + base + 3] += _mm256_extract_epi32::<5>(h1);
+                    }
+                }
+            }
+            for sub in 0..per_tile {
+                let cg = c16 * per_tile + sub;
+                let base_off = (cg * 32 + r16 * 4) * (G * 4);
+                let stride = G * 4;
+                for q in 0..(G / 4) {
+                    let c = sub * G + q * 4;
+                    // SAFETY: `tile_i8` holds 16-byte rows and `panel` holds 16384 bytes.
+                    unsafe {
+                        let r0 = _mm_loadu_si128(tile_i8[c].as_ptr().cast());
+                        let r1 = _mm_loadu_si128(tile_i8[c + 1].as_ptr().cast());
+                        let r2 = _mm_loadu_si128(tile_i8[c + 2].as_ptr().cast());
+                        let r3 = _mm_loadu_si128(tile_i8[c + 3].as_ptr().cast());
+                        let t0 = _mm_unpacklo_epi32(r0, r1);
+                        let t1 = _mm_unpackhi_epi32(r0, r1);
+                        let t2 = _mm_unpacklo_epi32(r2, r3);
+                        let t3 = _mm_unpackhi_epi32(r2, r3);
+                        let d = pp.add(base_off + q * 16);
+                        _mm_storeu_si128(d.cast(), _mm_unpacklo_epi64(t0, t2));
+                        _mm_storeu_si128(d.add(stride).cast(), _mm_unpackhi_epi64(t0, t2));
+                        _mm_storeu_si128(d.add(stride * 2).cast(), _mm_unpacklo_epi64(t1, t3));
+                        _mm_storeu_si128(d.add(stride * 3).cast(), _mm_unpackhi_epi64(t1, t3));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// XORs 128 signed int8 activations with `0x80` into unsigned bytes.
+#[inline(always)]
+unsafe fn shift_x_u8(src: *const i8, dst: *mut u8) {
+    // SAFETY: AVX2 enabled and `src` and `dst` hold 128 bytes.
+    unsafe {
+        let m = _mm256_set1_epi8(-128i8);
+        for i in 0..4usize {
+            let v = _mm256_loadu_si256(src.add(i * 32).cast());
+            _mm256_storeu_si256(dst.add(i * 32).cast(), _mm256_xor_si256(v, m));
+        }
+    }
+}
+
+/// Const-unrolled AVX-512 VNNI microkernel over `R` rows and 128 columns.
+#[target_feature(enable = "avx512f,avx512vnni,avx2")]
+unsafe fn avx512_vnni_rows<const R: usize>(
+    panel: &[i8],
+    w_sum: &[i32],
+    xq: &[i8],
+    scales: &[f32],
+    (k, kb, kb_cnt, row0, r): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    let mut x_u8 = [[0u8; BLOCK]; R];
+    for (i, dst) in x_u8.iter_mut().enumerate() {
+        let src = xq.as_ptr().wrapping_add((row0 + r + i) * k + kb * BLOCK);
+        // SAFETY: `src` holds 128 bytes.
+        unsafe { shift_x_u8(src, dst.as_mut_ptr()) };
+    }
+    let wp = panel.as_ptr();
+    let wsp = w_sum.as_ptr();
+    for cg in 0..8usize {
+        // SAFETY: AVX-512 VNNI enabled with valid panel and acc bounds.
+        unsafe {
+            let mut sum = [_mm512_setzero_si512(); R];
+            let bp = wp.add(cg * 2048);
+            for k4i in 0..32usize {
+                let wv = _mm512_loadu_si512(bp.add(k4i * 64).cast());
+                for i in 0..R {
+                    let word = x_u8[i].as_ptr().add(k4i * 4).cast::<i32>().read_unaligned();
+                    sum[i] = _mm512_dpbusd_epi32(sum[i], _mm512_set1_epi32(word), wv);
+                }
+            }
+            let bias = _mm512_slli_epi32::<7>(_mm512_loadu_si512(wsp.add(cg * 16).cast()));
+            for i in 0..R {
+                let sv = _mm512_set1_ps(scales[(row0 + r + i) * kb_cnt + kb]);
+                let f = _mm512_cvtepi32_ps(_mm512_sub_epi32(sum[i], bias));
+                let dst = acc[r + i].as_mut_ptr().add(cg * 16);
+                _mm512_storeu_ps(dst, _mm512_fmadd_ps(f, sv, _mm512_loadu_ps(dst)));
+            }
+        }
+    }
+}
+
+macro_rules! dispatch_rows {
+    ($rows:expr, [$($step:literal),+], |$r:ident, $c:ident| $call:expr) => {{
+        let mut $r = 0usize;
+        $(
+            {
+                const $c: usize = $step;
+                while $rows - $r >= $c {
+                    $call;
+                    $r += $c;
+                }
+            }
+        )+
+    }};
+}
+
+macro_rules! avx2_pair_tile {
+    ($panel:expr, $scales:expr, $acc:expr, ($kb:expr, $kb_cnt:expr, $row0:expr, $r:expr), $R:expr,
+     $word_at:expr, $accum:expr, $bias:expr) => {{
+        let wp = $panel.as_ptr();
+        for cg in (0..16usize).step_by(2) {
+            let mut s0 = [_mm256_setzero_si256(); $R];
+            let mut s1 = [_mm256_setzero_si256(); $R];
+            let bp0 = wp.add(cg * 1024);
+            let bp1 = wp.add((cg + 1) * 1024);
+            for k4i in 0..32usize {
+                let w0 = _mm256_loadu_si256(bp0.add(k4i * 32).cast());
+                let w1 = _mm256_loadu_si256(bp1.add(k4i * 32).cast());
+                for i in 0..$R {
+                    let xv = _mm256_set1_epi32($word_at(i, k4i));
+                    $accum(&mut s0[i], &mut s1[i], xv, w0, w1);
+                }
+            }
+            let (b0, b1) = $bias(cg);
+            for i in 0..$R {
+                let sv = _mm256_set1_ps($scales[($row0 + $r + i) * $kb_cnt + $kb]);
+                let f0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(s0[i], b0));
+                let f1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(s1[i], b1));
+                let d0 = $acc[$r + i].as_mut_ptr().add(cg * 8);
+                let d1 = $acc[$r + i].as_mut_ptr().add((cg + 1) * 8);
+                _mm256_storeu_ps(d0, _mm256_fmadd_ps(f0, sv, _mm256_loadu_ps(d0)));
+                _mm256_storeu_ps(d1, _mm256_fmadd_ps(f1, sv, _mm256_loadu_ps(d1)));
+            }
+        }
+    }};
+}
+
+/// Runs AVX-512 VNNI over one superblock (16 cols per ZMM).
+#[target_feature(enable = "avx512f,avx512vnni,avx2")]
+unsafe fn run_avx512_vnni(
+    panel: &[i8],
+    w_sum: &[i32],
+    xq: &[i8],
+    scales: &[f32],
+    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    // SAFETY: AVX-512 VNNI + AVX2 enabled by target_feature.
+    unsafe {
+        dispatch_rows!(rows, [8, 4, 1], |r, N| {
+            avx512_vnni_rows::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+        });
+    }
+}
+
+/// Const-unrolled AVX-VNNI microkernel over `R` rows and 128 columns.
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn avx_vnni_rows<const R: usize>(
+    panel: &[i8],
+    w_sum: &[i32],
+    xq: &[i8],
+    scales: &[f32],
+    (k, kb, kb_cnt, row0, r): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    let mut x_u8 = [[0u8; BLOCK]; R];
+    for (i, dst) in x_u8.iter_mut().enumerate() {
+        let src = xq.as_ptr().wrapping_add((row0 + r + i) * k + kb * BLOCK);
+        // SAFETY: `src` holds 128 bytes.
+        unsafe { shift_x_u8(src, dst.as_mut_ptr()) };
+    }
+    let wsp = w_sum.as_ptr();
+    // SAFETY: AVX2+FMA+AVX-VNNI enabled with valid panel and acc bounds.
+    unsafe {
+        avx2_pair_tile!(
+            panel,
+            scales,
+            acc,
+            (kb, kb_cnt, row0, r),
+            R,
+            |i: usize, k4i: usize| x_u8[i].as_ptr().add(k4i * 4).cast::<i32>().read_unaligned(),
+            |s0: &mut __m256i, s1: &mut __m256i, xv, w0, w1| {
+                *s0 = _mm256_dpbusd_avx_epi32(*s0, xv, w0);
+                *s1 = _mm256_dpbusd_avx_epi32(*s1, xv, w1);
+            },
+            |cg: usize| (
+                _mm256_slli_epi32::<7>(_mm256_loadu_si256(wsp.add(cg * 8).cast())),
+                _mm256_slli_epi32::<7>(_mm256_loadu_si256(wsp.add((cg + 1) * 8).cast())),
+            )
+        );
+    }
+}
+
+/// Runs AVX-VNNI over one superblock (4x16 register-resident tiles).
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn run_avx_vnni(
+    panel: &[i8],
+    w_sum: &[i32],
+    xq: &[i8],
+    scales: &[f32],
+    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    // SAFETY: AVX2+FMA+AVX-VNNI enabled by target_feature.
+    unsafe {
+        dispatch_rows!(rows, [4, 2, 1], |r, N| {
+            avx_vnni_rows::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+        });
+    }
+}
+
+/// Const-unrolled AVX2 bit-exact INT8 microkernel over `R` rows.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_rows<const R: usize>(
+    panel: &[i8],
+    xq: &[i8],
+    scales: &[f32],
+    (k, kb, kb_cnt, row0, r): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    let ones16 = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let xps: [*const i8; R] =
+        std::array::from_fn(|i| xq.as_ptr().wrapping_add((row0 + r + i) * k + kb * BLOCK));
+    // SAFETY: AVX2+FMA enabled with valid panel and acc bounds.
+    unsafe {
+        avx2_pair_tile!(
+            panel,
+            scales,
+            acc,
+            (kb, kb_cnt, row0, r),
+            R,
+            |i: usize, k4i: usize| xps[i].add(k4i * 4).cast::<i32>().read_unaligned(),
+            |s0: &mut __m256i, s1: &mut __m256i, xv, w0, w1| {
+                let ax = _mm256_abs_epi8(xv);
+                let p0 = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(w0, xv));
+                let p1 = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(w1, xv));
+                *s0 = _mm256_add_epi32(*s0, _mm256_madd_epi16(p0, ones16));
+                *s1 = _mm256_add_epi32(*s1, _mm256_madd_epi16(p1, ones16));
+            },
+            |_cg: usize| (zero, zero)
+        );
+    }
+}
+
+/// Runs AVX2 bit-exact INT8 dot product over one superblock.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn run_avx2(
+    panel: &[i8],
+    xq: &[i8],
+    scales: &[f32],
+    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
+    // SAFETY: AVX2+FMA enabled by target_feature.
+    unsafe {
+        dispatch_rows!(rows, [4, 2, 1], |r, N| {
+            avx2_rows::<N>(panel, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+        });
+    }
+}
+
+/// Decodes and multiplies one 128x128 superblock on x86_64.
+#[allow(clippy::too_many_arguments, reason = "superblock GEMM operands")]
+pub(crate) fn run_superblock(
+    k4: usize,
+    w: &[u8],
+    base_tile: usize,
+    xq: &[i8],
+    scales: &[f32],
+    dims: (usize, usize, usize, usize, usize),
+    (panel, w_sum): (&mut [i8], &mut [i32]),
+    acc: &mut [[f32; BLOCK]],
+) -> bool {
+    match x86_int8() {
+        X86Int8::Avx512Vnni => {
+            // SAFETY: `x86_int8()` detected AVX-512F + AVX-512 VNNI.
+            unsafe {
+                decode_panel_x86::<16>(k4, w, base_tile, panel, w_sum, true);
+                run_avx512_vnni(panel, w_sum, xq, scales, dims, acc);
+            }
+            true
+        }
+        X86Int8::AvxVnni => {
+            // SAFETY: `x86_int8()` detected AVX2 + FMA + AVX-VNNI.
+            unsafe {
+                decode_panel_x86::<8>(k4, w, base_tile, panel, w_sum, true);
+                run_avx_vnni(panel, w_sum, xq, scales, dims, acc);
+            }
+            true
+        }
+        X86Int8::Avx2 => {
+            // SAFETY: `x86_int8()` detected AVX2 + FMA.
+            unsafe {
+                decode_panel_x86::<8>(k4, w, base_tile, panel, w_sum, false);
+                run_avx2(panel, xq, scales, dims, acc);
+            }
+            true
+        }
+        X86Int8::Base => false,
+    }
+}

@@ -12,6 +12,11 @@ pub mod lockstep;
 mod neon;
 pub mod ops;
 mod simd;
+pub mod trellis_a8;
+#[cfg(target_arch = "aarch64")]
+mod trellis_neon;
+#[cfg(target_arch = "x86_64")]
+mod trellis_x86;
 
 #[cfg(test)]
 mod exec_test;

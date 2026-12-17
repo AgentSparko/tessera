@@ -2450,6 +2450,7 @@ dependencies = [
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-linear",
  "tessera-lower",
  "tessera-run",

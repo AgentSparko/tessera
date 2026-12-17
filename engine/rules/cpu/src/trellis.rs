@@ -1,0 +1,181 @@
+//! Fused CPU A8 INT8 GEMM for dense `pmul1x-f16` trellis weights.
+
+use tessera_codegen::prelude::*;
+use tessera_linear::Dense;
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{
+    Arg, Draft, GUESS, Kernel, Launch, Read, Shape, Source, Step, T, Tree, ZoneKind,
+};
+
+/// Superblock width for `pmul1x-f16` trellis matrices.
+const BLOCK: usize = 128;
+
+/// Codebook id for `pmul1x-f16` in `tessera_mem::trellis`.
+const PMUL1X_F16_BOOK: u32 = 3;
+
+tessera_kernel_registry::knob_table! {
+    kernel "cpu_trellis_a8";
+    target_groups = 16, knob 1..=256;
+    min_chunk = 8, knob 1..=64;
+    max_chunk = 256, knob 8..=1024;
+}
+
+/// Native CPU entry for fused A8 prep and GEMM.
+#[kernel]
+fn cpu_trellis_a8(
+    x: Buf<F32>,
+    #[form(form)] w: Buf<Dyn>,
+    suh: Buf<F32>,
+    svh: Buf<F32>,
+    prep: BufMut<F32>,
+    out: BufMut<F32>,
+    phase: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    tile: u32,
+    k4: u32,
+    turned: u32,
+    #[build] form: &'static dyn Stored,
+) {
+    if gid()
+        >= phase
+            + m * n * k
+            + tile
+            + k4
+            + turned
+            + (x[0] + w[0] + suh[0] + svh[0] + prep[0] + out[0]) as u32
+    {
+        return;
+    }
+}
+
+/// Fused `pmul1x-f16` prep, decode, A8 INT8 GEMM, and output rotation.
+#[derive(Clone, Debug, Kernel)]
+#[launch(
+    crate = tessera_lower,
+    name = "cpu_trellis_a8",
+    sizes = [self.m, self.n, self.k],
+    work = self.m * self.n * self.k,
+    guess = GUESS / 16.0,
+    runs_on = ZoneKind::Cpu,
+    accepts = accepts(self, input, form),
+    source = Source::named(cpu_trellis_a8_ir(self.form), "cpu_trellis_a8"),
+    launches = launches,
+)]
+struct TrellisA8 {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub k4: usize,
+    pub turned: bool,
+    pub target_groups: usize,
+    pub min_chunk: usize,
+    pub max_chunk: usize,
+    pub form: &'static dyn Stored,
+}
+
+fn accepts(g: &TrellisA8, input: usize, form: &dyn Stored) -> bool {
+    if input == 1 {
+        form.name() == g.form.name()
+    } else {
+        form.name() == "f32"
+    }
+}
+
+fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
+    let suh = if g.turned { step.read(2) } else { step.read(0) };
+    let svh = if g.turned { step.read(3) } else { step.read(0) };
+    let bufs = [
+        step.read(0),
+        step.read(1),
+        suh,
+        svh,
+        step.out_at(1),
+        step.out(),
+    ];
+    let prep_strip = if g.m * g.k < 65536 {
+        g.m
+    } else {
+        g.m.div_ceil(16).clamp(1, 32)
+    };
+    let prep_groups = g.m.div_ceil(prep_strip);
+    let mut prep_args = bufs.to_vec();
+    prep_args.extend([
+        Arg::count(0),
+        Arg::count(g.m),
+        Arg::count(g.n),
+        Arg::count(g.k),
+        Arg::count(prep_strip),
+        Arg::count(g.k4),
+        Arg::count(usize::from(g.turned)),
+    ]);
+    let n_blocks = g.n / BLOCK;
+    let want_chunks = g.target_groups.div_ceil(n_blocks).max(1);
+    let min_chunks = g.m.div_ceil(g.max_chunk);
+    let max_chunks = g.m.div_ceil(g.min_chunk).max(min_chunks);
+    let chunks = want_chunks.clamp(min_chunks, max_chunks);
+    let chunk = g.m.div_ceil(chunks);
+    let mut gemm_args = bufs.to_vec();
+    gemm_args.extend([
+        Arg::count(1),
+        Arg::count(g.m),
+        Arg::count(g.n),
+        Arg::count(g.k),
+        Arg::count(chunk),
+        Arg::count(g.k4),
+        Arg::count(usize::from(g.turned)),
+    ]);
+    vec![
+        Launch {
+            args: prep_args,
+            shape: Shape::Grid {
+                across: prep_groups,
+                down: 1,
+                threads: 1,
+            },
+        },
+        Launch {
+            args: gemm_args,
+            shape: Shape::Grid {
+                across: chunks * n_blocks,
+                down: 1,
+                threads: 1,
+            },
+        },
+    ]
+}
+
+/// Packed `f32` words needed by prep scratch.
+fn prep_words(m: usize, k: usize) -> usize {
+    m * (k / 4 + k / BLOCK)
+}
+
+/// Fused rotated or unrotated `pmul1x-f16` trellis matmul on CPU.
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let d = Dense::find_half(tree, at, BLOCK, false)?.ok()?;
+    if d.book != PMUL1X_F16_BOOK {
+        return None;
+    }
+    let tune = Tune::at(&tree.knobs, tessera_linear::plan_target(tree, d.m));
+    let mut reads = vec![Read::Node(d.x), Read::Node(d.w)];
+    if let Some([suh, svh]) = d.turn {
+        reads.push(Read::Node(suh));
+        reads.push(Read::Node(svh));
+    }
+    let kernel = TrellisA8 {
+        m: d.m,
+        n: d.n,
+        k: d.k,
+        k4: (d.k2 * 2) as usize,
+        turned: d.turned(),
+        target_groups: tune.target_groups(),
+        min_chunk: tune.min_chunk(),
+        max_chunk: tune.max_chunk(),
+        form: d.form,
+    };
+    let draft = Draft::new(kernel, reads, d.m * d.n).scratch(prep_words(d.m, d.k));
+    Some(vec![draft])
+}
+
+tessera_lower::rule!("cpu_trellis_a8", propose);
