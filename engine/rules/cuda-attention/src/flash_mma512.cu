@@ -15,6 +15,9 @@
 #ifndef FM_SHARED_KV
 #define FM_SHARED_KV 0
 #endif
+#ifndef FM_LISTED
+#define FM_LISTED 0
+#endif
 #ifndef FLASH512_MIN_BLOCKS
 #define FLASH512_MIN_BLOCKS 1
 #endif
@@ -88,7 +91,11 @@ static __device__ __forceinline__ void fm_stage(
 extern "C" __global__ __launch_bounds__(FM_THREADS, FLASH512_MIN_BLOCKS) void
 FM_ENTRY(
     const u16* q, const u16* k, const u16* v, mma::y_t* out, float scale, u32 queries, u32 keys,
-    u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead) {
+    u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead
+#if FM_LISTED
+    , const u32* lists, u32 picks
+#endif
+) {
     extern __shared__ __align__(16) unsigned char fm_raw[];
     auto& sm = *reinterpret_cast<FmSmem*>(fm_raw);
 
@@ -97,10 +104,34 @@ FM_ENTRY(
     const u32 head = blockIdx.y % heads, seq = blockIdx.y / heads;
     const u32 kvh = head / (heads / kv_heads);
     const u32 q0 = blockIdx.x * FM_BQ;
-    const u64 q_stride = u64(heads) * FM_D, kv_stride = u64(kv_heads) * FM_D;
+    const u32 q_stride = heads * FM_D, kv_stride = kv_heads * FM_D;
     const u16* qh = q + u64(seq) * queries * q_stride + u64(head) * FM_D + u64(dw) * FM_DW;
     const u16* kh = k + u64(seq) * keys * kv_stride + u64(kvh) * FM_D;
     const u16* vh = v + u64(seq) * keys * kv_stride + u64(kvh) * FM_D;
+    auto zero_out = [&]() {
+        for (u32 i = tid; i < min(FM_BQ, queries - q0) * (FM_D >> 2u); i += FM_THREADS) {
+            u32 row = i / (FM_D >> 2u), c4 = (i % (FM_D >> 2u)) << 2u;
+            mma::store_y4(
+                out + (u64(seq) * queries + q0 + row) * q_stride + u64(head) * FM_D + c4,
+                make_float4(0.f, 0.f, 0.f, 0.f));
+        }
+    };
+#if FM_LISTED
+    u32 own = 0u;
+    if (!attn_listed_prefix(
+            reinterpret_cast<u32*>(fm_raw), lists, seq, queries, keys, picks, q0, FM_BQ, tid,
+            FM_THREADS, own)) {
+        attn_listed_slow<FM_D, FM_BQ, FM_WARPS>(
+            q, k, v, out, lists, scale, queries, keys, past, heads, kv_heads, back, ahead, picks,
+            seq, head, kvh, q0, tid);
+        return;
+    }
+    if (own == 0u) {
+        zero_out();
+        return;
+    }
+    keys = own;
+#endif
 
     auto lo_of = [&](u32 row) -> u32 { u32 p = past + row; return p > back ? p - back : 0u; };
     auto hi_of = [&](u32 row) -> u32 {
@@ -112,12 +143,7 @@ FM_ENTRY(
     const u32 solid_lo = lo_of(last_row), solid_hi = hi_of(q0);
     const u32 kb_lo = cta_lo / FM_BK, kb_hi = (min(cta_hi, keys) + FM_BK - 1u) / FM_BK;
     if (kb_hi <= kb_lo) {
-        for (u32 i = tid; i < min(FM_BQ, queries - q0) * (FM_D >> 2u); i += FM_THREADS) {
-            u32 row = i / (FM_D >> 2u), c4 = (i % (FM_D >> 2u)) << 2u;
-            mma::store_y4(
-                out + (u64(seq) * queries + q0 + row) * q_stride + u64(head) * FM_D + c4,
-                make_float4(0.f, 0.f, 0.f, 0.f));
-        }
+        zero_out();
         return;
     }
 

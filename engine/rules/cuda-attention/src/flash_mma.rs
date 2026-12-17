@@ -43,17 +43,17 @@ fn smem(width: usize, keys: usize) -> usize {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "fast_flash_attend",
+    name = if self.listed.is_some() { "fast_flash_attend_listed" } else { "fast_flash_attend" },
     sizes = self.a.sizes(),
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
-    accepts = input > 2 || form.name() == "bf16",
+    accepts = if input <= 2 { form.name() == "bf16" } else { self.listed.is_some() && form.name() == "u32" },
     emits = io_match(self.y_bf16, form),
     needs = flash_needs(self),
     order = Order::PerConfig,
     source = flash_source(self),
     launches = flash_launches,
     load = flash_load,
-    load_key = tessera_lower::load_key((self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys), self.min_blocks, self.y_bf16)),
+    load_key = tessera_lower::load_key((self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys, self.listed), self.min_blocks, self.y_bf16)),
     unproven,
 )]
 struct FlashMma {
@@ -61,6 +61,7 @@ struct FlashMma {
     scale: f32,
     warps: usize,
     block_keys: usize,
+    listed: Option<usize>,
     min_blocks: Option<u32>,
     y_bf16: bool,
 }
@@ -86,27 +87,33 @@ pub(super) fn flash_mma_source(
     }
 }
 
-pub(super) fn flash_mma_load(
-    a: &Attn,
-    warps: usize,
-    bq: usize,
-    block_keys: usize,
-    group_bytes: f64,
-    y_bf16: bool,
-    len: usize,
-) -> Load {
-    let threads = 32 * warps;
-    let groups = a.queries.div_ceil(bq);
+pub(super) struct MmaLoad {
+    pub warps: usize,
+    pub bq: usize,
+    pub block_keys: usize,
+    pub group_bytes: f64,
+    pub y_bf16: bool,
+    pub listed: Option<usize>,
+    pub len: usize,
+}
+
+pub(super) fn flash_mma_load(a: &Attn, cfg: MmaLoad) -> Load {
+    let threads = 32 * cfg.warps;
+    let groups = a.queries.div_ceil(cfg.bq);
     let blocks = groups * a.heads * a.seqs;
     let keys = a.seen() as f64;
     let side = (a.kv_heads * a.width) as f64;
     let bytes = 2.0 * 2.0 * keys * side * (groups * a.seqs) as f64;
     let per_t = |v: f64| v / threads as f64;
-    let (rows, width, bk) = (bq as f64, a.width as f64, block_keys as f64);
+    let (rows, width, bk) = (cfg.bq as f64, a.width as f64, cfg.block_keys as f64);
+    let mut reads = vec![2.0 * cfg.len as f64, bytes / 2.0, bytes / 2.0];
+    if let Some(picks) = cfg.listed {
+        reads.push((4 * a.seqs * a.queries * picks) as f64);
+    }
     Load {
         threads: blocks * threads,
         group: threads,
-        group_bytes,
+        group_bytes: cfg.group_bytes,
         trips: (keys / bk).ceil().max(1.0),
         trip: Ops {
             bf16_flops: per_t(4.0 * rows * bk * width),
@@ -115,8 +122,8 @@ pub(super) fn flash_mma_load(
             loads: 8.0,
             ..Ops::default()
         },
-        reads: vec![2.0 * len as f64, bytes / 2.0, bytes / 2.0],
-        written: (if y_bf16 { 2 } else { 4 } * len) as f64,
+        reads,
+        written: (if cfg.y_bf16 { 2 } else { 4 } * cfg.len) as f64,
         flight: 16.0,
     }
 }
@@ -131,6 +138,9 @@ fn flash_source(k: &FlashMma) -> Source {
         ("FLASH_WARPS", k.warps),
         ("FLASH_BK", k.block_keys),
     ];
+    if k.listed.is_some() {
+        defs.push(("FLASH_LISTED", 1));
+    }
     defs.extend(k.min_blocks.map(|v| ("FLASH_MIN_BLOCKS", v as usize)));
     flash_mma_source(flash_text(), ENTRY, defs, k.y_bf16)
 }
@@ -142,17 +152,27 @@ fn flash_groups(k: &FlashMma) -> usize {
 fn flash_load(k: &FlashMma, len: usize) -> Option<Load> {
     Some(flash_mma_load(
         &k.a,
-        k.warps,
-        block_rows(k.warps),
-        k.block_keys,
-        0.0,
-        k.y_bf16,
-        len,
+        MmaLoad {
+            warps: k.warps,
+            bq: block_rows(k.warps),
+            block_keys: k.block_keys,
+            group_bytes: 0.0,
+            y_bf16: k.y_bf16,
+            listed: k.listed,
+            len,
+        },
     ))
 }
 
 fn flash_launches(k: &FlashMma, step: &Step) -> Vec<Launch> {
-    whole_launch(&k.a, &k.scale, step, flash_groups(k), 32 * k.warps)
+    whole_launch(
+        &k.a,
+        &k.scale,
+        step,
+        flash_groups(k),
+        32 * k.warps,
+        k.listed,
+    )
 }
 
 /// One grid over query blocks, heads and sequences.
@@ -162,20 +182,34 @@ pub(super) fn whole_launch(
     step: &Step,
     across: usize,
     threads: usize,
+    listed: Option<usize>,
 ) -> Vec<Launch> {
     let buffers = [step.read(0), step.read(1), step.read(2), step.out()];
-    let args = buffers
+    let mut args: Vec<Arg> = buffers
         .into_iter()
         .chain([Arg::value(scale)])
         .chain(a.args())
         .chain(a.reach())
         .collect();
+    if let Some(picks) = listed {
+        args.push(step.read(3));
+        args.push(Arg::count(picks));
+    }
     let shape = Shape::Grid {
         across,
         down: a.heads * a.seqs,
         threads,
     };
     vec![Launch { args, shape }]
+}
+
+/// Read nodes for a plain or listed whole-sequence site.
+pub(super) fn whole_reads(site: &sites::Attend, ids: Option<T>) -> Vec<Read> {
+    let mut reads = vec![Read::Node(site.q), Read::Node(site.k), Read::Node(site.v)];
+    if let Some(id) = ids {
+        reads.push(Read::Node(id));
+    }
+    reads
 }
 
 /// Checks that query, key and value are all bf16.
@@ -193,11 +227,27 @@ pub(super) fn bf16_qkv(site: &sites::Attend) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a whole-sequence bf16 attention site.
-pub(super) fn whole_bf16_site(tree: &Tree, at: T) -> Option<Result<sites::Attend, String>> {
-    let site = tree
-        .site::<sites::Attend>(at)
-        .filter(|s| s.packed.is_none() && s.rows.is_none())?;
+pub(super) type WholeSite = (sites::Attend, Option<(T, usize)>);
+
+/// Validates a whole-sequence or listed bf16 attention site.
+pub(super) fn whole_bf16_site(
+    tree: &Tree,
+    at: T,
+    listed: bool,
+) -> Option<Result<WholeSite, String>> {
+    let (site, list) = if listed {
+        let (site, ids) = sites::Attend::listed(tree, at)?;
+        let picks = *tree.node(ids).shape.last()?;
+        if picks == 0 || site.sizes.keys.runtime() {
+            return None;
+        }
+        (site, Some((ids, picks)))
+    } else {
+        let site = tree
+            .site::<sites::Attend>(at)
+            .filter(|s| s.packed.is_none() && s.rows.is_none())?;
+        (site, None)
+    };
     let a = site.sizes;
     if let Err(e) = bf16_qkv(&site) {
         return Some(Err(e));
@@ -211,13 +261,13 @@ pub(super) fn whole_bf16_site(tree: &Tree, at: T) -> Option<Result<sites::Attend
     if a.keys.runtime() && a.seqs > 1 {
         return None;
     }
-    Some(Ok(site))
+    Some(Ok((site, list)))
 }
 
 /// Whole 16-bit sequences as tensor-core tiles.
-fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let site = match whole_bf16_site(tree, at)? {
-        Ok(site) => site,
+fn check_mode(tree: &Tree, at: T, listed: bool) -> Option<Result<Vec<Draft>, String>> {
+    let (site, list) = match whole_bf16_site(tree, at, listed)? {
+        Ok(found) => found,
         Err(e) => return Some(Err(e)),
     };
     let a = site.sizes;
@@ -240,15 +290,25 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         scale: site.scale,
         warps,
         block_keys,
+        listed: list.map(|(_, p)| p),
         min_blocks: tune.min_blocks().map(|v| v as u32),
         y_bf16: a.out_form.name() == "bf16",
     };
     let draft = Draft::new(
         kernel,
-        [Read::Node(site.q), Read::Node(site.k), Read::Node(site.v)],
+        whole_reads(&site, list.map(|(id, _)| id)),
         a.seqs * site.out(),
     );
     Some(Ok(vec![draft]))
 }
 
+fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_mode(tree, at, false)
+}
+
+fn check_listed(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_mode(tree, at, true)
+}
+
 cuda_rule!("fast_flash_attend", check = check);
+cuda_rule!("fast_flash_attend_listed", check = check_listed);

@@ -711,11 +711,102 @@ static __device__ __forceinline__ void attn_flash_store(
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
     l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
     const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
+    mma::y_t* oh0 = oh + u64(r0) * q_stride + (t << 1u);
+    mma::y_t* oh1 = oh + u64(r1) * q_stride + (t << 1u);
 #pragma unroll
     for (u32 i = 0u; i < DT; i++) {
-        u32 c = (i << 3u) + (t << 1u);
-        if (r0 < queries) mma::store_y2(oh + u64(r0) * q_stride + c, o[i][0] * i0, o[i][1] * i0);
-        if (r1 < queries) mma::store_y2(oh + u64(r1) * q_stride + c, o[i][2] * i1, o[i][3] * i1);
+        u32 c = i << 3u;
+        if (r0 < queries) mma::store_y2(oh0 + c, o[i][0] * i0, o[i][1] * i0);
+        if (r1 < queries) mma::store_y2(oh1 + c, o[i][2] * i1, o[i][3] * i1);
+    }
+}
+
+// Detects uniform prefix [0..own) across block query rows.
+static __device__ __forceinline__ bool attn_listed_prefix(
+    u32* scratch, const u32* lists, u32 seq, u32 queries, u32 keys, u32 picks, u32 q0, u32 bq,
+    u32 tid, u32 threads, u32& out_own) {
+    if (tid == 0u) {
+        scratch[0] = min(picks, keys);
+        scratch[1] = 1u;
+    }
+    __syncthreads();
+    const u64 base = (u64(seq) * queries + q0) * picks;
+    const u32* row0 = lists + base;
+    for (u32 j = tid; j < picks; j += threads) {
+        if (row0[j] >= keys) atomicMin(&scratch[0], j);
+    }
+    __syncthreads();
+    const u32 own = scratch[0];
+    const u32 live_q = min(bq, queries - q0);
+    const u32 warp = tid >> 5u, lane = tid & 31u, warps = threads >> 5u;
+    u32 bad = 0u;
+    for (u32 r = warp; r < live_q; r += warps) {
+        const u32* row = lists + base + u64(r) * picks;
+        for (u32 j = lane; j < picks; j += 32u) {
+            u32 val = row[j];
+            bool match = (j < own) ? (val == j) : (val >= keys);
+            if (!match) bad = 1u;
+        }
+    }
+    if (__any_sync(0xFFFFFFFFu, bad) && lane == 0u) scratch[1] = 0u;
+    __syncthreads();
+    bool ok = scratch[1] != 0u;
+    __syncthreads();
+    out_own = own;
+    return ok;
+}
+
+// Exact online-softmax fallback for arbitrary non-prefix listed key indices.
+template <u32 D, u32 BQ, u32 WARPS>
+static __device__ __noinline__ void attn_listed_slow(
+    const u16* q, const u16* k, const u16* v, mma::y_t* out, const u32* lists, float scale,
+    u32 queries, u32 keys, u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead, u32 picks,
+    u32 seq, u32 head, u32 kvh, u32 q0, u32 tid) {
+    constexpr u32 PER = D / 32u;
+    const u32 warp = tid >> 5u, lane = tid & 31u, live_q = min(BQ, queries - q0);
+    const u64 q_stride = u64(heads) * D, kv_stride = u64(kv_heads) * D;
+    const u16* qh = q + u64(seq) * queries * q_stride + u64(head) * D;
+    const u16* kh = k + u64(seq) * keys * kv_stride + u64(kvh) * D;
+    const u16* vh = v + u64(seq) * keys * kv_stride + u64(kvh) * D;
+    mma::y_t* oh = out + u64(seq) * queries * q_stride + u64(head) * D;
+    const float sl = scale * 1.4426950408889634f;
+    for (u32 r = warp; r < live_q; r += WARPS) {
+        u32 row = q0 + r, p = past + row;
+        u32 w_lo = p > back ? p - back : 0u;
+        u32 w_hi = (keys == 0u) ? 0u : ((keys - 1u - min(p, keys - 1u) > ahead) ? (p + ahead + 1u) : keys);
+        float qv[PER], ov[PER];
+#pragma unroll
+        for (u32 i = 0u; i < PER; i++) {
+            qv[i] = prim::from_bf16(qh[u64(row) * q_stride + lane + i * 32u]) * sl;
+            ov[i] = 0.f;
+        }
+        const u32* r_ids = lists + (u64(seq) * queries + row) * picks;
+        float mc = attn_neg_inf(), lc = 0.f;
+        for (u32 pi = 0u; pi < picks; pi++) {
+            u32 j = r_ids[pi];
+            if (j < w_lo || j >= w_hi) continue;
+            float dot = 0.f;
+#pragma unroll
+            for (u32 i = 0u; i < PER; i++) {
+                dot = fmaf(qv[i], prim::from_bf16(kh[u64(j) * kv_stride + lane + i * 32u]), dot);
+            }
+#pragma unroll
+            for (u32 o = 16u; o > 0u; o >>= 1u) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+            float mn = fmaxf(mc, dot);
+            float a = (mc == attn_neg_inf()) ? 0.f : attn_exp2(mc - mn);
+            float w = attn_exp2(dot - mn);
+            lc = lc * a + w;
+            mc = mn;
+#pragma unroll
+            for (u32 i = 0u; i < PER; i++) {
+                ov[i] = fmaf(w, prim::from_bf16(vh[u64(j) * kv_stride + lane + i * 32u]), ov[i] * a);
+            }
+        }
+        float inv = lc > 0.f ? 1.f / lc : 0.f;
+#pragma unroll
+        for (u32 i = 0u; i < PER; i++) {
+            mma::store_y(oh, u64(row) * q_stride + lane + i * 32u, ov[i] * inv);
+        }
     }
 }
 
