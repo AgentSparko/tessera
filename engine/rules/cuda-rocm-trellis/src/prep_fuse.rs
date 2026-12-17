@@ -8,7 +8,9 @@ use super::{
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
-use tessera_device::epilogue::{self, EPI_RELU2, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
+use tessera_device::epilogue::{
+    self, EPI_MUL, EPI_RELU2, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT,
+};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
@@ -649,6 +651,23 @@ fn slot_of(suhs: &[T], target: T) -> Option<u32> {
     suhs.iter().position(|&s| s == target).map(|i| i as u32)
 }
 
+const ROCM_EPI_GEGLU: u32 = 512;
+
+fn match_rocm_geglu_site(tree: &Tree, at: T, shape: [usize; 2]) -> Option<(Dense, Epi)> {
+    let (gate_t, up_t) = match_geglu(tree, at, shape)?;
+    if tree.compute_at(gate_t) != tree.compute_at(at) {
+        return None;
+    }
+    let p = rocm_dense_pick(tree, gate_t)?;
+    let epi = Epi {
+        mode: EPI_MUL | ROCM_EPI_GEGLU,
+        other: Some(up_t),
+        o_bf16: tree.node(up_t).form.name() == "bf16",
+        ..Epi::default()
+    };
+    Some((p, epi))
+}
+
 fn try_fuse_chain(
     tree: &Tree,
     at: T,
@@ -666,10 +685,15 @@ fn try_fuse_chain(
     } else {
         dense_pick_cuda
     };
-    let (p, p_epi) = match_cuda_site(tree, d.x, pick)?;
-    let same = (p.bits, p.book) == (d.bits, d.book);
+    let allow_geglu = rocm && RocmTune::at(&tree.knobs, plan_target(tree, d.m)).chain_geglu() != 0;
+    let (p, p_epi) = allow_geglu
+        .then(|| match_rocm_geglu_site(tree, d.x, [d.m, d.k]))
+        .flatten()
+        .or_else(|| match_cuda_site(tree, d.x, pick))?;
+    let same = (p.k2, p.book) == (d.k2, d.book);
+    let pair = allow_geglu && p.book == 3 && p.k2 <= 8 && same;
     let mul1 = matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4) && (!rocm || same);
-    let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));
+    let ok = mul1 || pair || (p.bits == 4 && p.book == 0 && (!rocm || same));
     let sr2_owned = !rocm
         && (p.book, p.bits, d.book, d.bits) == (1, 4, 1, 4)
         && epilogue::code(p_epi.mode) == EPI_RELU2
@@ -679,19 +703,21 @@ fn try_fuse_chain(
         || !p.turned()
         || !ok
         || sr2_owned
-        || is_k2_form(d.k2, d.book)
+        || (!pair && is_k2_form(d.k2, d.book))
         || (p.m, p.n) != (d.m, d.k)
     {
         return None;
     }
     let [p_suh, _] = p.turn?;
-    let (prep_d, p_slot, up) = if epilogue::code(p_epi.mode) == EPI_SILU_MUL
+    let is_glu =
+        epilogue::code(p_epi.mode) == EPI_SILU_MUL || (rocm && (p_epi.mode & ROCM_EPI_GEGLU) != 0);
+    let (prep_d, p_slot, up) = if is_glu
         && let Some(up_t) = p_epi.other
         && !tree.root(up_t)
         && tree.compute_at(up_t) == tree.compute_at(at)
         && let Some(up) = pick(tree, up_t)
-        && !is_k2_form(up.k2, up.book)
-        && (!rocm || (up.bits, up.book) == (p.bits, p.book))
+        && (pair || !is_k2_form(up.k2, up.book))
+        && (!rocm || (up.k2, up.book) == (p.k2, p.book))
         && (up.x, up.m, up.n, up.k) == (p.x, p.m, p.n, p.k)
         && let Some([up_suh, _]) = up.turn
     {
@@ -717,19 +743,24 @@ fn try_fuse_chain(
     let fuse = || -> Result<Vec<Draft>, String> {
         let mut drafts = vec![prep_d];
         let p_read = if let Some((up, up_slot)) = up {
+            let up_bf16 = rocm && up.y_bf16;
             let up_idx = append_trellis_drafts(
                 &mut drafts,
                 tree,
                 &up,
                 Read::Draft(0),
                 up_slot,
-                EpiRead::default(),
+                EpiRead {
+                    y_bf16: up_bf16,
+                    ..EpiRead::default()
+                },
                 None,
                 cfg,
             )?;
             EpiRead {
                 mode: p_epi.mode,
                 other: Some(Read::Draft(up_idx)),
+                o_bf16: up_bf16,
                 ..EpiRead::default()
             }
         } else {

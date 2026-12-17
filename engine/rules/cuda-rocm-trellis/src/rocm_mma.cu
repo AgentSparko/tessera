@@ -20,6 +20,12 @@ namespace {
 using trellis::v8f;
 using trellis::wmma_frag;
 inline constexpr bool SINGLE_X = DTR_SINGLE_X != 0;
+inline constexpr u32 ROCM_EPI_GEGLU = 512u;
+
+TESSERA_FN float rocm_gelu_tanh(float a) {
+    float e = exp2f(fminf(-2.30220829f * fmaf(0.044715f * a * a, a, a), 80.0f));
+    return a * __builtin_amdgcn_rcpf(1.0f + e);
+}
 
 // Stores a 128-row split into `RT`-row f16 hi/lo tiles.
 template <u32 RT>
@@ -78,6 +84,11 @@ __device__ __attribute__((noinline)) float4 apply_epi4(const trellis::o_t* other
 
 TESSERA_FN float4 finish_epi4(const trellis::o_t* other, u64 off, const float b[4],
                               const float v[4], u32 mode) {
+    if ((mode & ROCM_EPI_GEGLU) != 0u) {
+        float4 o = trellis::load_e4(other + off);
+        return make_float4(rocm_gelu_tanh(v[0]) * o.x, rocm_gelu_tanh(v[1]) * o.y,
+                           rocm_gelu_tanh(v[2]) * o.z, rocm_gelu_tanh(v[3]) * o.w);
+    }
     float4 fv = make_float4(v[0], v[1], v[2], v[3]), bv = make_float4(b[0], b[1], b[2], b[3]);
     if constexpr (DTR_EPI != 0) {
         return apply_epi4_at(other, off, bv, fv, u32(DTR_EPI), epi::col_scale(mode));
@@ -186,21 +197,26 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
         _Float16(*sh)[32][16] = reinterpret_cast<_Float16(*)[32][16]>(out);
         u32 u = lane >> 2u;
         u32 kk = (lane & 3u) << 2u;
+        u32 kk_sw = kk ^ ((u >> 2u) << 3u);
 #pragma unroll
-        for (u32 k = 0u; k < 4u; k++) *reinterpret_cast<f16x4*>(&sh[u][j + k * 8u][kk]) = pack[k];
+        for (u32 k = 0u; k < 4u; k++) {
+            *reinterpret_cast<f16x4*>(&sh[u][(j + k * 8u) ^ (u & 3u)][kk_sw]) = pack[k];
+        }
         prim::lds_barrier();
         u32 tid = (j << 5u) | lane;
         u32 mb = r0 >> 6u;
         u32 half = (r0 >> 5u) & 1u;
         u16* y16 = reinterpret_cast<u16*>(y);
         u64 blk_off = (u64(mb) * (n >> 7u) + ob) * 8192u + u64(half) * 512u;
-        const uint4* src = reinterpret_cast<const uint4*>(sh);
 #pragma unroll
         for (u32 s = 0u; s < 2u; s++) {
             u32 idx = s * 256u + tid;
             u32 su = idx >> 6u;
             u32 rem = idx & 63u;
-            reinterpret_cast<uint4*>(y16 + blk_off + u64(su) * 1024u)[rem] = src[idx];
+            u32 sr = rem >> 1u;
+            u32 h8 = (rem & 1u) << 3u;
+            reinterpret_cast<uint4*>(y16 + blk_off + u64(su) * 1024u)[rem] =
+                *reinterpret_cast<const uint4*>(&sh[su][sr ^ (su & 3u)][h8 ^ ((su >> 2u) << 3u)]);
         }
         return;
     }
@@ -835,11 +851,7 @@ TESSERA_FN void rocm_dtr_prep_body(const trellis::x_t* x, const trellis::o_t* up
                 float u4[4];
                 trellis::load_o4(up + off, u4);
 #pragma unroll
-                for (u32 i = 0u; i < 4u; i++) {
-                    float a = v[i];
-                    float e = exp2f(fminf(-2.30220829f * fmaf(0.044715f * a * a, a, a), 80.0f));
-                    v[i] = a * __builtin_amdgcn_rcpf(1.0f + e) * u4[i];
-                }
+                for (u32 i = 0u; i < 4u; i++) v[i] = rocm_gelu_tanh(v[i]) * u4[i];
             }
             if (turned != 0u) {
 #pragma unroll
