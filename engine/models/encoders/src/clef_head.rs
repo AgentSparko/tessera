@@ -228,28 +228,41 @@ fn norm(x: &Tensor, n: &Ln) -> Tensor {
     layer_norm(x, &n.gain, &n.bias, EPS)
 }
 
+/// Rows split into heads, as `[tokens, heads, head_dim]`.
+fn heads_3d(x: &Tensor, tokens: DimName) -> Tensor {
+    let shape = [tokens, Heads, HeadDim].map(DimExpr::from);
+    x.reshape(shape.to_vec())
+}
+
 /// Rows split into heads, as `[1, tokens, heads, head_dim]`.
 fn heads(x: &Tensor, tokens: DimName) -> Tensor {
     let shape = [Seqs, tokens, Heads, HeadDim].map(DimExpr::from);
     x.reshape(shape.to_vec())
 }
 
-/// Self-attention of `x` rows over itself.
-fn self_attend(m: &Model, c: &Config, a: &Attn, x: &Tensor, rows: DimName) -> Tensor {
+/// Self-attention of `x` rows over valid prefix keys.
+fn self_attend(
+    m: &Model,
+    c: &Config,
+    a: &Attn,
+    x: &Tensor,
+    rows: DimName,
+    by: [&Tensor; 2],
+) -> Tensor {
     let qkv = x.matmul(&a.qkv).add_vector(&a.qkv_bias);
     let at = |i: u64| qkv.slice(1, i * c.width, c.width);
     let scale = ((c.width / c.heads) as f32).powf(-0.5);
     let (q, k, v) = (
-        heads(&at(0), rows),
+        heads_3d(&at(0), rows),
         heads(&at(1), rows),
         heads(&at(2), rows),
     );
-    let o = m.attend(Mask::Bidirectional, scale, [&q, &k, &v], None);
+    let o = m.attend_rows(Mask::Causal, scale, [&q, &k, &v], by, None);
     let flat = o.reshape(vec![rows.into(), WIDTH.into()]);
     flat.matmul(&a.out).add_vector(&a.out_bias)
 }
 
-/// Cross-attention of `x` rows over `mem` rows.
+/// Cross-attention of `x` rows over valid `mem` prefix.
 fn cross_attend(
     m: &Model,
     c: &Config,
@@ -257,16 +270,17 @@ fn cross_attend(
     x: &Tensor,
     mem: &Tensor,
     rows: DimName,
+    by: [&Tensor; 2],
 ) -> Tensor {
     let q_proj = x.matmul(&a.q).add_vector(&a.q_bias);
     let kv = mem.matmul(&a.kv).add_vector(&a.kv_bias);
     let scale = ((c.width / c.heads) as f32).powf(-0.5);
     let (q, k, v) = (
-        heads(&q_proj, rows),
+        heads_3d(&q_proj, rows),
         heads(&kv.slice(1, 0, c.width), Rows),
         heads(&kv.slice(1, c.width, c.width), Rows),
     );
-    let o = m.attend(Mask::Bidirectional, scale, [&q, &k, &v], None);
+    let o = m.attend_rows(Mask::Causal, scale, [&q, &k, &v], by, None);
     let flat = o.reshape(vec![rows.into(), WIDTH.into()]);
     flat.matmul(&a.out).add_vector(&a.out_bias)
 }
@@ -318,6 +332,16 @@ pub fn program(c: &Config) -> Graph {
         port(Role::Tokens, [FIELDS], DType::U32),
         // Zero for options of the field, else very negative.
         port(Role::Tokens, [FIELDS, OPTIONS], DType::F32),
+        // Zero slot indices for option cross-attention.
+        port(Role::Tokens, [OPTIONS], DType::U32),
+        // Last valid row index for option cross-attention.
+        port(Role::Tokens, [OPTIONS], DType::U32),
+        // Zero slot indices for field attention.
+        port(Role::Tokens, [FIELDS], DType::U32),
+        // Last valid row index for field cross-attention.
+        port(Role::Tokens, [FIELDS], DType::U32),
+        // Last valid field index for field self-attention.
+        port(Role::Tokens, [FIELDS], DType::U32),
     ];
     let ins = m.entry_many(EntryKind::Forward, &ports);
     let [
@@ -330,7 +354,12 @@ pub fn program(c: &Config) -> Graph {
         owner,
         kinds,
         member,
-    ]: [&Tensor; 9] = std::array::from_fn(|i| &ins[i]);
+        slots_o,
+        row_pos_o,
+        slots_f,
+        row_pos_f,
+        field_pos,
+    ]: [&Tensor; 14] = std::array::from_fn(|i| &ins[i]);
     let seen = norm(rows, &w.hidden_norm);
     let memory = seen.matmul(&w.memory);
     let span_rows = seen.gather(span_ids).permute(&[1, 0]);
@@ -344,7 +373,7 @@ pub fn program(c: &Config) -> Graph {
     for l in &w.routing {
         let q = norm(&options, &l.query_norm);
         let mem = norm(&memory, &l.memory_norm);
-        let read = cross_attend(&m, c, &l.attn, &q, &mem, OPTIONS);
+        let read = cross_attend(&m, c, &l.attn, &q, &mem, OPTIONS, [slots_o, row_pos_o]);
         options = options.add(&read);
         options = options.add(&feed(&l.ff, &norm(&options, &l.ff_norm)));
     }
@@ -361,9 +390,24 @@ pub fn program(c: &Config) -> Graph {
         .add(&m.embed(kinds, &w.kinds));
     for l in &w.layers {
         let n = norm(&x, &l.norm1);
-        x = x.add(&self_attend(&m, c, &l.attn, &n, FIELDS));
+        x = x.add(&self_attend(
+            &m,
+            c,
+            &l.attn,
+            &n,
+            FIELDS,
+            [slots_f, field_pos],
+        ));
         let n = norm(&x, &l.norm2);
-        x = x.add(&cross_attend(&m, c, &l.cross, &n, &memory, FIELDS));
+        x = x.add(&cross_attend(
+            &m,
+            c,
+            &l.cross,
+            &n,
+            &memory,
+            FIELDS,
+            [slots_f, row_pos_f],
+        ));
         x = x.add(&feed(&l.ff, &norm(&x, &l.norm3)));
     }
     let field = norm(&x, &w.field_norm).gather(owner);

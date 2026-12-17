@@ -115,9 +115,9 @@ fn write(dir: &std::path::Path) {
     std::fs::write(dir.join("joint_head_config.json"), CONFIG).unwrap();
 }
 
-/// The nine graph inputs of the reference record.
-fn inputs() -> Vec<Tensor> {
-    let hidden: Vec<f32> = (0..ROWS * H)
+/// The fourteen graph inputs of the reference record, optionally padded.
+fn inputs(pad: Option<[usize; 4]>) -> Vec<Tensor> {
+    let mut hidden: Vec<f32> = (0..ROWS * H)
         .map(|i| ((i * 5) % 17) as f32 * 0.1 - 0.8)
         .collect();
     let table: Vec<f32> = (0..VOCAB * H)
@@ -137,14 +137,21 @@ fn inputs() -> Vec<Tensor> {
     span_ids.sort_unstable();
     span_ids.dedup();
     let n_spans = span_ids.len();
+    let (fields, options) = (
+        FIELDS.len(),
+        FIELDS.iter().map(|f| f.1.len()).sum::<usize>(),
+    );
+    let [rows_b, spans_b, fields_b, opts_b] = pad.unwrap_or([ROWS, n_spans, fields, options]);
+    // Fill padded hidden rows with non-zero values to prove masking.
+    hidden.resize(rows_b * H, 7.5);
+    span_ids.resize(spans_b, 0);
     let (mut pool_f, mut pool_o, mut lexical) = (Vec::new(), Vec::new(), Vec::new());
     let (mut owner, mut kinds, mut member) = (Vec::new(), Vec::new(), Vec::new());
-    let options = FIELDS.iter().map(|f| f.1.len()).sum::<usize>();
     let mean = |(a, b): (usize, usize)| -> Vec<f32> {
-        let mut row = vec![0.0f32; n_spans];
+        let mut row = vec![0.0f32; spans_b];
         let w = 1.0 / (b - a) as f32;
         for r in a..b {
-            let col = span_ids.binary_search(&(r as u32)).unwrap();
+            let col = span_ids[..n_spans].binary_search(&(r as u32)).unwrap();
             row[col] = w;
         }
         row
@@ -152,7 +159,7 @@ fn inputs() -> Vec<Tensor> {
     for (field, (span, spans)) in FIELDS.iter().enumerate() {
         pool_f.extend(mean(*span));
         kinds.push([1u32, 0][field]);
-        let mut row = vec![-1e30f32; options];
+        let mut row = vec![-1e30f32; opts_b];
         for &span in *spans {
             pool_o.extend(mean(span));
             owner.push(field as u32);
@@ -165,18 +172,33 @@ fn inputs() -> Vec<Tensor> {
         }
         member.extend(row);
     }
-    let last_id = vec![(ROWS - 1) as u32];
-    let (fields, n) = (FIELDS.len(), options);
+    pool_f.resize(fields_b * spans_b, 0.0);
+    pool_o.resize(opts_b * spans_b, 0.0);
+    lexical.resize(opts_b * H, 0.0);
+    owner.resize(opts_b, 0);
+    kinds.resize(fields_b, 0);
+    for _ in fields..fields_b {
+        let mut row = vec![-1e30f32; opts_b];
+        row[0] = 0.0;
+        member.extend(row);
+    }
+    let last_row = (ROWS - 1) as u32;
+    let last_field = (fields - 1) as u32;
     vec![
-        Tensor::f32(vec![ROWS, H], hidden),
-        Tensor::u32(vec![n_spans], span_ids),
-        Tensor::u32(vec![1], last_id),
-        Tensor::f32(vec![fields, n_spans], pool_f),
-        Tensor::f32(vec![n, n_spans], pool_o),
-        Tensor::f32(vec![n, H], lexical),
-        Tensor::u32(vec![n], owner),
-        Tensor::u32(vec![fields], kinds),
-        Tensor::f32(vec![fields, n], member),
+        Tensor::f32(vec![rows_b, H], hidden),
+        Tensor::u32(vec![spans_b], span_ids),
+        Tensor::u32(vec![1], vec![last_row]),
+        Tensor::f32(vec![fields_b, spans_b], pool_f),
+        Tensor::f32(vec![opts_b, spans_b], pool_o),
+        Tensor::f32(vec![opts_b, H], lexical),
+        Tensor::u32(vec![opts_b], owner),
+        Tensor::u32(vec![fields_b], kinds),
+        Tensor::f32(vec![fields_b, opts_b], member),
+        Tensor::u32(vec![opts_b], vec![0; opts_b]),
+        Tensor::u32(vec![opts_b], vec![last_row; opts_b]),
+        Tensor::u32(vec![fields_b], vec![0; fields_b]),
+        Tensor::u32(vec![fields_b], vec![last_row; fields_b]),
+        Tensor::u32(vec![fields_b], vec![last_field; fields_b]),
     ]
 }
 
@@ -184,7 +206,7 @@ fn inputs() -> Vec<Tensor> {
 fn matches_torch() {
     let dir = tessera_testkit::Scratch::new("clef-head");
     write(&dir);
-    let head = open(&dir, [ROWS as u64, 2, 5], &Overrides::default()).unwrap();
+    let head = open(&dir, [32, 8, 16], &Overrides::default()).unwrap();
     let recipe = Recipe {
         pins: head.pins,
         ..Recipe::default()
@@ -197,9 +219,11 @@ fn matches_torch() {
     for (at, w) in head.weights.iter().enumerate() {
         model.load_one(at as u32, w).unwrap();
     }
-    let out = model.run(&inputs()).unwrap();
-    let got = out[0].floats().unwrap();
-    for (g, w) in got.iter().zip(WANT) {
-        assert!((g - w).abs() < 1e-5, "{got:?} vs {WANT:?}");
+    for pad in [None, Some([32, 16, 8, 16])] {
+        let out = model.run(&inputs(pad)).unwrap();
+        let got = out[0].floats().unwrap();
+        for (g, w) in got.iter().zip(WANT) {
+            assert!((g - w).abs() < 1e-5, "pad={pad:?} {got:?} vs {WANT:?}");
+        }
     }
 }

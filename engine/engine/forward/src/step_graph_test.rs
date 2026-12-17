@@ -1,4 +1,4 @@
-use super::{StepInput, StepRunner};
+use super::{Model, ModelInput, StepInput, StepRunner};
 use tessera_graph::{Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
@@ -135,4 +135,52 @@ fn paged_multislot_pool() {
     let r = StepRunner::open(g, 20_000, &recipe, &Settings::default()).unwrap();
     let lanes = r.lanes.as_ref().expect("paged lanes");
     assert!(!lanes.shared() && lanes.pages() == 2 * 20_000usize.div_ceil(16));
+}
+
+#[test]
+fn device_rows_handoff() {
+    use tessera_trace::DimName::{Hidden, Rows};
+    use tessera_trace::{DType, Dim, EntryKind, Model as Trace, Port, TensorType};
+
+    let (g, _, mut noise, mut runner) = opened(23);
+    let h = Config::small().stack.hidden as usize;
+    let in0 = step_in(&mut noise, h, (0..10).collect(), vec![0; 10]);
+    let host0: Vec<_> = in0.iter().map(StepInput::Host).collect();
+    let taps = Wants::role(&g, 0, Role::Taps);
+    let (slots, filled) = runner.launch_step(0, &host0, 10, 9, 1, taps, true).unwrap();
+    let want = runner.read_rows(slots[0], 10, filled).unwrap();
+    let want_f = want.floats().unwrap();
+    let m = Trace::new(vec![Dim::bounded(Rows, 32), Dim::fixed(Hidden, h as u64)]);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        }],
+    );
+    let mg = m.finish([(Role::Logits, &x.scale(2.0))]);
+    let mut model = Model::open(mg, &Recipe::default(), &Settings::default()).unwrap();
+    let host_t = Tensor::f32(vec![10, h], want_f.to_vec());
+    let host_out = model.run_inputs(&[ModelInput::Host(&host_t)]).unwrap();
+    let host_f = host_out[0].floats().unwrap();
+    for (g, w) in host_f.iter().zip(want_f) {
+        assert!((g - w * 2.0).abs() < 1e-5);
+    }
+    if let Some(addr) = runner.output_addr(slots[0]) {
+        let dev_out = model
+            .run_inputs(&[ModelInput::DeviceRows {
+                addr,
+                rows: 10,
+                filled: 16,
+                width: h,
+            }])
+            .unwrap();
+        let dev_f = dev_out[0].floats().unwrap();
+        assert_eq!(dev_f.len(), 16 * h);
+        assert_eq!(&dev_f[..10 * h], host_f);
+        let tail = &host_f[9 * h..10 * h];
+        for r in 10..16 {
+            assert_eq!(&dev_f[r * h..(r + 1) * h], tail);
+        }
+    }
 }

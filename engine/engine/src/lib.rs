@@ -56,7 +56,9 @@ pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use scorer::DenseScorer;
-pub use tessera_engine_forward::{Lower, Model, StepInput, StepRunner, diffusers_offload};
+pub use tessera_engine_forward::{
+    Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload,
+};
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
     BoundedKvConfig, BoundedKvMode, Cancel, Error, Event, LiveMark, PhaseState, Place, Read,

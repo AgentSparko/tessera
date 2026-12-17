@@ -1,6 +1,6 @@
 //! The Clef-2 joint schema head beside its backbone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,8 +14,8 @@ use tessera_engine::clef_head::{Config, program};
 use tessera_engine::metrics::{Histogram, QueuedGuard, enter_request};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
-    Compute, Filed, Graph, Model, Pins, PleStore, Recipe, Row, Settings, StepRunner, Tensor, Wants,
-    Weight,
+    Filed, Graph, Model, ModelInput, Pins, PleStore, Recipe, Row, Settings, StepInput, StepRunner,
+    Tensor, Wants, Weight,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -251,11 +251,6 @@ enum Rows {
 }
 
 impl Lexicon {
-    /// Opens the output embedding of the backbone in `dir`.
-    pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_manifest(dir, None)
-    }
-
     /// Opens the output embedding using an optional `manifest`.
     pub fn open_manifest(dir: &Path, manifest: Option<&str>) -> Result<Self> {
         let offer = tessera_bundle_core::offer(dir, manifest)?;
@@ -317,6 +312,54 @@ impl Lexicon {
 
 /// Scores added to options a field does not own.
 const OFF: f32 = -1e30;
+/// Minimum bucketed row, span, field, and option counts.
+const ROWS_FLOOR: usize = 128;
+const SPANS_FLOOR: usize = 32;
+const FIELDS_FLOOR: usize = 4;
+const OPTIONS_FLOOR: usize = 16;
+
+/// Rounds `n` up to a power-of-two bucket within `max`.
+fn bucket(n: usize, floor: usize, max: usize) -> usize {
+    let p = n.max(1).checked_next_power_of_two().unwrap_or(max);
+    p.max(floor).min(max).max(n)
+}
+
+/// Rounds `n` up to a half-step power-of-two bucket.
+fn bucket_rows(n: usize, floor: usize, max: usize) -> usize {
+    let p = n
+        .max(1)
+        .checked_next_power_of_two()
+        .unwrap_or(max)
+        .max(floor);
+    let mid = p - (p >> 2);
+    let target = if n <= mid && mid >= floor { mid } else { p };
+    target.min(max).max(n)
+}
+
+/// Pads row-major `[r, c]` matrix to `[rb, cb]`.
+fn pad_mat(src: Vec<f32>, [r, c]: [usize; 2], [rb, cb]: [usize; 2], fill: f32) -> Vec<f32> {
+    if r == rb && c == cb {
+        return src;
+    }
+    let mut out = vec![fill; rb * cb];
+    for i in 0..r {
+        out[i * cb..i * cb + c].copy_from_slice(&src[i * c..(i + 1) * c]);
+    }
+    out
+}
+
+/// Zero-pads `[r, width]` F32 tensor to `[rb, width]`.
+fn pad_rows(rows: Tensor, rb: usize) -> Result<Tensor> {
+    let [r, w] = rows.shape[..] else {
+        return Err("head rows must be rank 2".into());
+    };
+    if r == rb {
+        return Ok(rows);
+    }
+    let mut out = vec![0.0f32; rb * w];
+    out[..r * w].copy_from_slice(rows.floats()?);
+    Ok(Tensor::f32(vec![rb, w], out))
+}
 
 /// Schema-head buffers prepared off the GPU thread.
 pub struct PreparedHead {
@@ -334,19 +377,41 @@ pub struct PreparedHead {
 }
 
 impl PreparedHead {
-    fn inputs(self, rows: Tensor) -> [Tensor; 9] {
-        let spans = self.span_ids.len();
-        [
-            rows,
-            Tensor::u32(vec![spans], self.span_ids),
-            Tensor::u32(vec![1], vec![self.last_id]),
-            Tensor::f32(vec![self.fields, spans], self.pool_f),
-            Tensor::f32(vec![self.options, spans], self.pool_o),
-            Tensor::f32(vec![self.options, self.width], self.lexical),
-            Tensor::u32(vec![self.options], self.owner),
-            Tensor::u32(vec![self.fields], self.kinds),
-            Tensor::f32(vec![self.fields, self.options], self.member),
-        ]
+    /// Pads the thirteen non-row head buffers within `bounds`.
+    fn tail_inputs(mut self, bounds: [usize; 3]) -> ([Tensor; 13], usize) {
+        let (spans, fields, options) = (self.span_ids.len(), self.fields, self.options);
+        let spans_b = bucket(spans, SPANS_FLOOR, bounds[0]);
+        let fields_b = bucket(fields, FIELDS_FLOOR, bounds[1]);
+        let options_b = bucket(options, OPTIONS_FLOOR, bounds[2]);
+        self.span_ids.resize(spans_b, 0);
+        let pool_f = pad_mat(self.pool_f, [fields, spans], [fields_b, spans_b], 0.0);
+        let pool_o = pad_mat(self.pool_o, [options, spans], [options_b, spans_b], 0.0);
+        self.lexical.resize(options_b * self.width, 0.0);
+        self.owner.resize(options_b, 0);
+        self.kinds.resize(fields_b, 0);
+        let mut member = pad_mat(self.member, [fields, options], [fields_b, options_b], OFF);
+        for f in fields..fields_b {
+            member[f * options_b] = 0.0;
+        }
+        let field_last = fields.saturating_sub(1) as u32;
+        (
+            [
+                Tensor::u32(vec![spans_b], self.span_ids),
+                Tensor::u32(vec![1], vec![self.last_id]),
+                Tensor::f32(vec![fields_b, spans_b], pool_f),
+                Tensor::f32(vec![options_b, spans_b], pool_o),
+                Tensor::f32(vec![options_b, self.width], self.lexical),
+                Tensor::u32(vec![options_b], self.owner),
+                Tensor::u32(vec![fields_b], self.kinds),
+                Tensor::f32(vec![fields_b, options_b], member),
+                Tensor::u32(vec![options_b], vec![0; options_b]),
+                Tensor::u32(vec![options_b], vec![self.last_id; options_b]),
+                Tensor::u32(vec![fields_b], vec![0; fields_b]),
+                Tensor::u32(vec![fields_b], vec![self.last_id; fields_b]),
+                Tensor::u32(vec![fields_b], vec![field_last; fields_b]),
+            ],
+            options,
+        )
     }
 }
 
@@ -402,13 +467,18 @@ pub struct ClefLimits {
 impl ClefLimits {
     /// Reads `[config.pipeline]` bounds, applying server overrides.
     pub fn read(config: &Overrides, slots: Option<usize>, batch: Option<usize>) -> Result<Self> {
-        let read = config.read("pipeline", None, |k| Self {
-            rows: k.or(&["rows"], 16384),
-            fields: k.or(&["fields"], 64),
-            options: k.or(&["options"], 512),
-            slots: k.or(&["slots"], 4),
-            chunk_rows: k.or(&["chunk_rows"], 2048),
-            batch_rows: k.or(&["batch_rows"], 2048),
+        let mut explicit_chunk: Option<usize> = None;
+        let read = config.read("pipeline", None, |k| {
+            explicit_chunk = k.or(&["chunk_rows"], None);
+            let batch_rows = k.or(&["batch_rows"], 2048);
+            Self {
+                rows: k.or(&["rows"], 16384),
+                fields: k.or(&["fields"], 64),
+                options: k.or(&["options"], 512),
+                slots: k.or(&["slots"], 4),
+                chunk_rows: explicit_chunk.unwrap_or(batch_rows),
+                batch_rows,
+            }
         });
         let mut l = read.map_err(|e| format!("clef [config.pipeline]:\n{e}"))?;
         if let Some(s) = slots {
@@ -416,6 +486,9 @@ impl ClefLimits {
         }
         if let Some(b) = batch {
             l.batch_rows = b;
+            if explicit_chunk.is_none() {
+                l.chunk_rows = b;
+            }
         }
         let max = l.rows.max(1);
         l.slots = l.slots.clamp(1, 64);
@@ -452,7 +525,7 @@ impl Drop for ClefFlight {
 fn collect(
     first: Job,
     queue: &mpsc::Receiver<Queued>,
-    pending: &mut Option<Job>,
+    pending: &mut VecDeque<Job>,
     flight: &AtomicUsize,
     l: ClefLimits,
 ) -> Vec<Job> {
@@ -461,15 +534,30 @@ fn collect(
     if rows > l.chunk_rows || l.slots <= 1 || batch[0].scope.is_some() {
         return batch;
     }
+    let mut deferred = VecDeque::new();
+    while let Some(next) = pending.pop_front() {
+        let n = next.ids.len();
+        if batch.len() < l.slots
+            && next.scope.is_none()
+            && n <= l.chunk_rows
+            && rows + n <= l.batch_rows
+        {
+            rows += n;
+            batch.push(next);
+        } else {
+            deferred.push_back(next);
+        }
+    }
+    *pending = deferred;
     let deadline = Instant::now() + COALESCE;
-    while batch.len() < l.slots {
+    while batch.len() < l.slots && rows < l.batch_rows {
         let next = match queue.try_recv() {
             Ok((job, f)) => {
                 drop(f);
                 Some(job)
             }
             Err(mpsc::TryRecvError::Empty) => {
-                if flight.load(Ordering::Acquire) == 0 {
+                if !pending.is_empty() || flight.load(Ordering::Acquire) == 0 {
                     None
                 } else {
                     match deadline.checked_duration_since(Instant::now()) {
@@ -493,8 +581,7 @@ fn collect(
             rows += n;
             batch.push(next);
         } else {
-            *pending = Some(next);
-            break;
+            pending.push_back(next);
         }
     }
     batch
@@ -584,9 +671,9 @@ impl ClefPool {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                let mut pending: Option<Job> = None;
+                let mut pending = VecDeque::new();
                 loop {
-                    let first = match pending.take() {
+                    let first = match pending.pop_front() {
                         Some(job) => job,
                         None => match queue.recv() {
                             Ok((job, f)) => {
@@ -638,7 +725,18 @@ struct ClefRunner {
     backbone: StepRunner,
     ple: Option<PleStore>,
     head: Model,
+    bounds: [usize; 3],
     chunk_rows: usize,
+}
+
+/// Backbone hidden states for one record, on GPU or host.
+enum RowSlice {
+    Device {
+        addr: u64,
+        rows: usize,
+        width: usize,
+    },
+    Host(Tensor),
 }
 
 impl ClefRunner {
@@ -674,59 +772,83 @@ impl ClefRunner {
         h.weights
             .each_counted(progress, count, |_| None, |at, w| backbone.load_one(at, w))?;
         let ple = h.ple.map(PleStore::open).transpose()?;
-        let compute = settings.gpu().map_or(Compute::Exact, |_| Compute::Bf16);
         let head_rec = Recipe {
-            pins: head.pins.default_native(),
-            compute,
-            ..Recipe::default()
+            pins: head.pins,
+            require_favored: false,
+            ..bb_rec
         };
         let head = Model::open_loaded(head.graph, &head_rec, settings, &head.weights, progress)?;
         Ok(Self {
             backbone,
             ple,
             head,
+            bounds,
             chunk_rows,
         })
     }
 
-    fn rows(&mut self, ids: &[u32]) -> Result<Tensor> {
-        let (n, chunk, mut all, mut width) = (ids.len(), self.chunk_rows, Vec::new(), 0);
+    fn chunk_inputs(&mut self, ids: &[u32], start: usize, end: usize) -> Result<Vec<Tensor>> {
+        let len = end - start;
+        let mut inputs = vec![
+            Tensor::u32(vec![len], ids[start..end].to_vec()),
+            Tensor::u32(vec![len], (start as u32..end as u32).collect()),
+            Tensor::u32(vec![len], vec![0u32; len]),
+        ];
+        if let Some(ple) = &mut self.ple {
+            let rs: Vec<Row> = (start..end)
+                .map(|at| Row {
+                    slot: 0,
+                    token: ids[at],
+                    position: at as u32,
+                })
+                .collect();
+            inputs.push(ple.fill(&rs, len)?);
+        }
+        Ok(inputs)
+    }
+
+    fn rows(&mut self, ids: &[u32]) -> Result<RowSlice> {
+        let (n, chunk) = (ids.len(), self.chunk_rows);
+        if n <= chunk {
+            let inputs = self.chunk_inputs(ids, 0, n)?;
+            let step: Vec<StepInput<'_>> = inputs.iter().map(StepInput::Host).collect();
+            let (outs, filled) =
+                self.backbone
+                    .launch_step(0, &step, n, n.saturating_sub(1), 1, Wants::ALL, true)?;
+            let slot = outs[0];
+            if let Some(addr) = self.backbone.output_addr(slot) {
+                return Ok(RowSlice::Device {
+                    addr,
+                    rows: n,
+                    width: slot.len / filled,
+                });
+            }
+            let hidden = self.backbone.read_rows(slot, n, filled)?;
+            let w = hidden.floats()?.len() / n;
+            return Ok(RowSlice::Host(hidden.reshaped(vec![n, w])));
+        }
+        let rows_b = bucket_rows(n, ROWS_FLOOR, self.bounds[0]);
+        let (mut all, mut width) = (Vec::new(), 0);
         for start in (0..n).step_by(chunk) {
             let end = (start + chunk).min(n);
             let len = end - start;
-            let mut inputs = vec![
-                Tensor::u32(vec![len], ids[start..end].to_vec()),
-                Tensor::u32(vec![len], (start as u32..end as u32).collect()),
-                Tensor::u32(vec![len], vec![0u32; len]),
-            ];
-            if let Some(ple) = &mut self.ple {
-                let rs: Vec<Row> = (start..end)
-                    .map(|at| Row {
-                        slot: 0,
-                        token: ids[at],
-                        position: at as u32,
-                    })
-                    .collect();
-                inputs.push(ple.fill(&rs, len)?);
-            }
+            let inputs = self.chunk_inputs(ids, start, end)?;
             let hidden = self
                 .backbone
                 .run_step(0, &inputs, len, end - 1, 1, Wants::ALL)?
                 .remove(0);
-            let w = hidden.floats()?.len() / len;
-            if start == 0 && end == n {
-                return Ok(hidden.reshaped(vec![n, w]));
-            }
+            let chunk_f = hidden.floats()?;
             if width == 0 {
-                width = w;
-                all.reserve(n * w);
+                width = chunk_f.len() / len;
+                all.reserve(rows_b * width);
             }
-            all.extend_from_slice(hidden.floats()?);
+            all.extend_from_slice(chunk_f);
         }
-        Ok(Tensor::f32(vec![n, width], all))
+        all.resize(rows_b * width, 0.0);
+        Ok(RowSlice::Host(Tensor::f32(vec![rows_b, width], all)))
     }
 
-    fn rows_batch(&mut self, seqs: &[&[u32]]) -> Result<Vec<Tensor>> {
+    fn rows_batch(&mut self, seqs: &[&[u32]]) -> Result<Vec<RowSlice>> {
         let total: usize = seqs.iter().map(|s| s.len()).sum();
         let (mut toks, mut pos, mut slots) = (
             Vec::with_capacity(total),
@@ -761,29 +883,67 @@ impl ClefRunner {
         if let Some(ple) = &mut self.ple {
             inputs.push(ple.fill(&ple_rows, total)?);
         }
-        let hidden = self
-            .backbone
-            .run_step(0, &inputs, total, furthest, seqs.len(), Wants::ALL)?
-            .remove(0);
+        let step: Vec<StepInput<'_>> = inputs.iter().map(StepInput::Host).collect();
+        let (outs, filled) =
+            self.backbone
+                .launch_step(0, &step, total, furthest, seqs.len(), Wants::ALL, true)?;
+        let slot = outs[0];
+        if let Some(base) = self.backbone.output_addr(slot) {
+            let width = slot.len / filled;
+            let (mut at, mut out) = (0usize, Vec::with_capacity(seqs.len()));
+            for ids in seqs {
+                out.push(RowSlice::Device {
+                    addr: base + (at * width * 4) as u64,
+                    rows: ids.len(),
+                    width,
+                });
+                at += ids.len();
+            }
+            return Ok(out);
+        }
+        let hidden = self.backbone.read_rows(slot, total, filled)?;
         let all = hidden.floats()?;
         let width = all.len() / total;
         let (mut at, mut out) = (0, Vec::with_capacity(seqs.len()));
         for ids in seqs {
             let next = at + ids.len() * width;
-            out.push(Tensor::f32(vec![ids.len(), width], all[at..next].to_vec()));
+            out.push(RowSlice::Host(Tensor::f32(
+                vec![ids.len(), width],
+                all[at..next].to_vec(),
+            )));
             at = next;
         }
         Ok(out)
+    }
+
+    fn score_one(&mut self, slice: RowSlice, head: PreparedHead) -> Result<Vec<f32>> {
+        let (tail, keep) = head.tail_inputs(self.bounds);
+        let host_rows;
+        let first = match slice {
+            RowSlice::Device { addr, rows, width } => ModelInput::DeviceRows {
+                addr,
+                rows,
+                filled: bucket_rows(rows, ROWS_FLOOR, self.bounds[0]),
+                width,
+            },
+            RowSlice::Host(tensor) => {
+                let actual = *tensor.shape.first().ok_or("head rows must be rank 2")?;
+                host_rows = pad_rows(tensor, bucket_rows(actual, ROWS_FLOOR, self.bounds[0]))?;
+                ModelInput::Host(&host_rows)
+            }
+        };
+        let mut ins = Vec::with_capacity(14);
+        ins.push(first);
+        ins.extend(tail.iter().map(ModelInput::Host));
+        let got = self.head.run_inputs(&ins)?;
+        Ok(got[0].floats()?[..keep].to_vec())
     }
 
     /// Runs the backbone and schema head over a ragged batch.
     fn score_batch(&mut self, items: Vec<(Vec<u32>, PreparedHead)>) -> Vec<Result<Vec<f32>>> {
         if items.len() == 1 {
             let (ids, head) = items.into_iter().next().expect("one");
-            let res = self.rows(&ids).and_then(|rows| {
-                let got = self.head.run(&head.inputs(rows))?;
-                Ok(got[0].floats()?.to_vec())
-            });
+            let res = self.rows(&ids).and_then(|rows| self.score_one(rows, head));
             return vec![res];
         }
         let seqs: Vec<&[u32]> = items.iter().map(|(ids, _)| ids.as_slice()).collect();
@@ -797,10 +957,7 @@ impl ClefRunner {
         items
             .into_iter()
             .zip(slices)
-            .map(|((_, head), rows)| {
-                let got = self.head.run(&head.inputs(rows))?;
-                Ok(got[0].floats()?.to_vec())
-            })
+            .map(|((_, head), rows)| self.score_one(rows, head))
             .collect()
     }
 }

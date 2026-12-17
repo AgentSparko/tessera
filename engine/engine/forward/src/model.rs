@@ -75,6 +75,28 @@ fn ported(g: &Graph, entry: usize, name: DimName) -> bool {
     })
 }
 
+/// Input tensor source for a [`Model`] launch.
+pub enum ModelInput<'a> {
+    /// Host tensor uploaded to device before launch.
+    Host(&'a Tensor),
+    /// Device F32 `[rows, width]` matrix tail-padded to `[filled, width]`.
+    DeviceRows {
+        addr: u64,
+        rows: usize,
+        filled: usize,
+        width: usize,
+    },
+}
+
+impl ModelInput<'_> {
+    fn shape(&self) -> Cow<'_, [usize]> {
+        match *self {
+            Self::Host(t) => Cow::Borrowed(&t.shape),
+            Self::DeviceRows { filled, width, .. } => Cow::Owned(vec![filled, width]),
+        }
+    }
+}
+
 /// Each bounded dimension's size, read off `entry` inputs' shapes.
 fn sizes_of(
     g: &Graph,
@@ -82,9 +104,19 @@ fn sizes_of(
     bounded: &[DimName],
     inputs: &[&Tensor],
 ) -> Result<Vec<(DimName, u64)>, Error> {
+    let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
+    sizes_from_shapes(g, entry, bounded, &shapes)
+}
+
+fn sizes_from_shapes(
+    g: &Graph,
+    entry: usize,
+    bounded: &[DimName],
+    shapes: &[&[usize]],
+) -> Result<Vec<(DimName, u64)>, Error> {
     let mut sizes: Vec<(DimName, u64)> = Vec::new();
-    for (port, t) in g.entries[entry].inputs.iter().zip(inputs) {
-        for (axis, n) in port.ty.shape.0.iter().zip(&t.shape) {
+    for (port, shape) in g.entries[entry].inputs.iter().zip(shapes) {
+        for (axis, n) in port.ty.shape.0.iter().zip(*shape) {
             if let DimExpr::Dim(name) = axis
                 && bounded.contains(name)
                 && !sizes.iter().any(|(d, _)| d == name)
@@ -331,6 +363,78 @@ impl Model {
     /// One launch of the forward entry from borrowed input tensors.
     pub fn run_refs(&mut self, inputs: &[&Tensor]) -> Result<Vec<Tensor>, Error> {
         self.run_refs_static(inputs, 0)
+    }
+
+    /// Launches the forward entry from host or device inputs.
+    pub fn run_inputs(&mut self, inputs: &[ModelInput<'_>]) -> Result<Vec<Tensor>, Error> {
+        if inputs.iter().all(|i| matches!(i, ModelInput::Host(_))) {
+            let refs: Vec<&Tensor> = inputs
+                .iter()
+                .map(|i| match i {
+                    ModelInput::Host(t) => *t,
+                    ModelInput::DeviceRows { .. } => unreachable!(),
+                })
+                .collect();
+            return self.run_refs(&refs);
+        }
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
+        let g = &self.graph;
+        let owned: Vec<Cow<'_, [usize]>> = inputs.iter().map(ModelInput::shape).collect();
+        let shapes: Vec<&[usize]> = owned.iter().map(|s| s.as_ref()).collect();
+        let sizes = sizes_from_shapes(g, 0, &self.bounded, &shapes)?;
+        let Executor::Planned(p) = &mut self.executor else {
+            return Err(tessera_run::Error::Unaddressed(0).into());
+        };
+        let (plan, bound) = p
+            .plans
+            .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
+        if !bound.is_empty() {
+            return Err(Error::BucketAxis);
+        }
+        p.runner.replan_shared(plan.clone())?;
+        p.runner.bind_all(&bound);
+        p.static_entry = None;
+        p.static_ports.clear();
+        if inputs.len() != plan.inputs.len() {
+            return Err(tessera_run::Error::InputCount.into());
+        }
+        for (at, (&slot, inp)) in plan.inputs.iter().zip(inputs).enumerate() {
+            if let ModelInput::Host(t) = *inp {
+                if t.dtype() != slot.form.dtype() || t.len() != slot.len {
+                    return Err(tessera_run::Error::InputShape(at).into());
+                }
+                p.runner.write(slot, t.view())?;
+            }
+        }
+        for (at, (&slot, inp)) in plan.inputs.iter().zip(inputs).enumerate() {
+            if let ModelInput::DeviceRows {
+                addr,
+                rows,
+                filled,
+                width,
+            } = *inp
+            {
+                if !crate::plain_f32(slot)
+                    || rows == 0
+                    || rows > filled
+                    || slot.len != filled * width
+                {
+                    return Err(tessera_run::Error::InputShape(at).into());
+                }
+                crate::fill_d2d(&mut *p.runner, slot, addr, width, rows, filled)?;
+            }
+        }
+        p.runner.submit(0..plan.steps.len())?;
+        let layout = Layout {
+            entry: 0,
+            plan,
+            sizes,
+            planned: Vec::new(),
+            bucketed: false,
+        };
+        read_outputs(p, g, &self.buckets, &layout)
     }
 
     /// Forward launch treating ports `0..static_prefix` as invariant across calls.
