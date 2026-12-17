@@ -22,6 +22,26 @@ tessera_lower::knob_table! {
     wmma_min_m = 3, knob 1..=64;
     wmma_max_m = 16, knob 0..=64;
     waves_per_eu, knob 1..=16, unset;
+    nt_hn = 1, knob 0..=1;
+    fast_sig = 1, knob 0..=1;
+}
+
+const DEF_NT_HN: usize = 1;
+const DEF_FAST_SIG: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RocmPfTune {
+    nt_hn: usize,
+    fast_sig: usize,
+}
+
+impl Default for RocmPfTune {
+    fn default() -> Self {
+        Self {
+            nt_hn: DEF_NT_HN,
+            fast_sig: DEF_FAST_SIG,
+        }
+    }
 }
 
 const DEC_M1_COL_TILE: usize = 2;
@@ -85,7 +105,7 @@ fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_q8, self.rocm_r16, self.tune, self.rocm, self.rocm_waves)),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_q8, self.rocm_r16, self.tune, (self.rocm, self.rocm_waves, self.rocm_pf))),
     pdl,
 )]
 struct HcUpMix {
@@ -99,6 +119,7 @@ struct HcUpMix {
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
+    rocm_pf: RocmPfTune,
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
@@ -118,9 +139,24 @@ fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
     }
 }
 
+fn rocm_source(k: &HcUpMix, sym: &'static str) -> Source {
+    let mut defs: Vec<(&'static str, usize)> = Vec::new();
+    if let Some(v) = k.rocm_waves {
+        defs.push(("HCM_DEC_WAVES", v));
+    }
+    if k.rocm_pf.nt_hn != DEF_NT_HN {
+        defs.push(("HCM_NT_HN", k.rocm_pf.nt_hn));
+    }
+    if k.rocm_pf.fast_sig != DEF_FAST_SIG {
+        defs.push(("HCM_FAST_SIG", k.rocm_pf.fast_sig));
+    }
+    Source::rocm(cuda_prefixed(rocm_text(), defs), sym)
+}
+
 fn hc_up_mix_source(k: &HcUpMix) -> Source {
     let down_bf16 = flag_bf16(k.flags, 0);
     if k.w_q8 {
+        let dec = dec_mr(k.rows, down_bf16, true);
         let sym = if k.rocm_r16 {
             if down_bf16 {
                 "rocm_hc_up_mix_q8_r16x16_bf16"
@@ -128,7 +164,7 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
                 "rocm_hc_up_mix_q8_r16x16_f32"
             }
         } else {
-            match (dec_mr(k.rows, down_bf16, true), down_bf16) {
+            match (dec, down_bf16) {
                 (Some(1), true) => "rocm_hc_up_mix_q8_dec_bf16_m1",
                 (Some(2), true) => "rocm_hc_up_mix_q8_dec_bf16_m2",
                 (Some(4), true) => "rocm_hc_up_mix_q8_dec_bf16_m4",
@@ -141,12 +177,10 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
                 (None, false) => "rocm_hc_up_mix_q8_f32",
             }
         };
-        return Source::rocm(
-            cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("HCM_DEC_WAVES", v))),
-            sym,
-        );
+        return rocm_source(k, sym);
     }
-    let sym = match (dec_mr(k.rows, down_bf16, false), down_bf16) {
+    let dec = dec_mr(k.rows, down_bf16, false);
+    let sym = match (dec, down_bf16) {
         (Some(1), true) => "cuda_hc_up_mix_dec_bf16_m1",
         (Some(8), true) => "cuda_hc_up_mix_dec_bf16_m8",
         (Some(_), true) => "cuda_hc_up_mix_dec_bf16_m16",
@@ -157,10 +191,7 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
     };
     match k.tune {
         Some(t) => PORT.source(t, sym),
-        None => Source::rocm(
-            cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("HCM_DEC_WAVES", v))),
-            sym,
-        ),
+        None => rocm_source(k, sym),
     }
 }
 
@@ -306,12 +337,22 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
     }
     let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
     let target = plan_target(tree, rows);
-    let (tune, rocm_waves, rocm_r16) = if rocm {
+    let (tune, rocm_waves, rocm_r16, rocm_pf) = if rocm {
         let rt = RocmTune::at(&tree.knobs, target);
         let r16 = site.w_q8 && rows >= rt.wmma_min_m() && rows <= rt.wmma_max_m();
-        (None, rt.waves_per_eu(), r16)
+        let prefill = !r16 && dec_mr(rows, d_bf16, site.w_q8).is_none();
+        let pf = RocmPfTune {
+            nt_hn: if prefill { rt.nt_hn() } else { DEF_NT_HN },
+            fast_sig: rt.fast_sig(),
+        };
+        (None, rt.waves_per_eu(), r16, pf)
     } else {
-        (Some(PORT.tune(&tree.knobs, &target)), None, false)
+        (
+            Some(PORT.tune(&tree.knobs, &target)),
+            None,
+            false,
+            RocmPfTune::default(),
+        )
     };
     let kernel = HcUpMix {
         rows,
@@ -323,6 +364,7 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
         tune,
         rocm,
         rocm_waves,
+        rocm_pf,
     };
     Some(Draft::new(kernel, site.reads, rows * hidden))
 }

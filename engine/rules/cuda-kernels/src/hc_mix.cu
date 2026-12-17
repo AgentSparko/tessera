@@ -600,20 +600,20 @@ TESSERA_FN void rocm_up_mix(
                 float hv0, hv1, hv2, hv3;
                 if (hn_bf16) {
                     const u16* hp = static_cast<const u16*>(hn_p) + hb;
-                    hv0 = prim::from_bf16(hp[0]);
-                    hv1 = prim::from_bf16(hp[hidden]);
-                    hv2 = prim::from_bf16(hp[u64(hidden) * 2ull]);
-                    hv3 = prim::from_bf16(hp[u64(hidden) * 3ull]);
+                    hv0 = prim::from_bf16(q8_ld_hn1(hp));
+                    hv1 = prim::from_bf16(q8_ld_hn1(hp + hidden));
+                    hv2 = prim::from_bf16(q8_ld_hn1(hp + u64(hidden) * 2ull));
+                    hv3 = prim::from_bf16(q8_ld_hn1(hp + u64(hidden) * 3ull));
                 } else {
                     const float* hp = static_cast<const float*>(hn_p) + hb;
-                    hv0 = hp[0];
-                    hv1 = hp[hidden];
-                    hv2 = hp[u64(hidden) * 2ull];
-                    hv3 = hp[u64(hidden) * 3ull];
+                    hv0 = q8_ld_hn1(hp);
+                    hv1 = q8_ld_hn1(hp + hidden);
+                    hv2 = q8_ld_hn1(hp + u64(hidden) * 2ull);
+                    hv3 = q8_ld_hn1(hp + u64(hidden) * 3ull);
                 }
-                float sum = fmaf(hv3, hc_sig(acc[3][e]),
-                            fmaf(hv2, hc_sig(acc[2][e]),
-                            fmaf(hv1, hc_sig(acc[1][e]), hv0 * hc_sig(acc[0][e]))));
+                float sum = fmaf(hv3, q8_sig(acc[3][e]),
+                            fmaf(hv2, q8_sig(acc[2][e]),
+                            fmaf(hv1, q8_sig(acc[1][e]), hv0 * q8_sig(acc[0][e]))));
                 hc_store1(out_p, u64(row) * u64(hidden) + u64(col), sum * 0.25f, out_bf16);
             }
         }

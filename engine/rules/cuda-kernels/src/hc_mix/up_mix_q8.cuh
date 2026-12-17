@@ -5,6 +5,12 @@
 #ifndef HCM_THREADS
 #define HCM_THREADS 256
 #endif
+#ifndef HCM_NT_HN
+#define HCM_NT_HN 1
+#endif
+#ifndef HCM_FAST_SIG
+#define HCM_FAST_SIG 1
+#endif
 
 using namespace tessera;
 
@@ -13,7 +19,19 @@ namespace {
 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
 typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
 
-TESSERA_FN float q8_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
+TESSERA_FN float q8_sig(float x) {
+    if constexpr (HCM_FAST_SIG != 0) {
+        float e;
+        asm("v_exp_f32 %0, %1" : "=v"(e) : "v"(-x * 1.4426950408889634f));
+        return 1.0f / (1.0f + e);
+    } else { return 1.0f / (1.0f + expf(-x)); }
+}
+
+template <typename T>
+TESSERA_FN T q8_ld_hn1(const T* p) {
+    if constexpr (HCM_NT_HN != 0) return __builtin_nontemporal_load(p);
+    else return *p;
+}
 
 TESSERA_FN u32 q8_pack2(float a, float b) {
     float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
@@ -279,8 +297,8 @@ TESSERA_FN void rocm_up_mix_q8_pf(
 #pragma unroll
             for (u32 hh = 0u; hh < 4u; hh++) {
                 u64 hi = hb + u64(hh) * hidden;
-                float hv = hn_bf16 ? prim::from_bf16(static_cast<const u16*>(hn_p)[hi])
-                                   : static_cast<const float*>(hn_p)[hi];
+                float hv = hn_bf16 ? prim::from_bf16(q8_ld_hn1(static_cast<const u16*>(hn_p) + hi))
+                                   : q8_ld_hn1(static_cast<const float*>(hn_p) + hi);
                 sum = fmaf(hv, q8_sig(acc[hh][e]), sum);
             }
             q8_store1(out_p, u64(row) * hidden + col, sum * 0.25f, out_bf16);
