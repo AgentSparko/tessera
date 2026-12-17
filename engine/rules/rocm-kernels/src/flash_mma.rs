@@ -43,10 +43,13 @@ tessera_lower::kernel_module! {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = match self.a.width {
-        512 => "rocm_flash_mma512",
-        256 => "rocm_flash_mma256",
-        _ => "rocm_flash_mma",
+    name = match (self.a.width, self.picks > 0) {
+        (512, true) => "rocm_flash_mma512_listed",
+        (256, true) => "rocm_flash_mma256_listed",
+        (_, true) => "rocm_flash_mma_listed",
+        (512, false) => "rocm_flash_mma512",
+        (256, false) => "rocm_flash_mma256",
+        (_, false) => "rocm_flash_mma",
     },
     sizes = self.a.sizes(),
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
@@ -61,6 +64,7 @@ tessera_lower::kernel_module! {
         self.a.load_key(),
         self.scale.to_bits(),
         self.y_bf16,
+        self.picks,
         self.tune,
     )),
     unproven,
@@ -69,6 +73,7 @@ struct RocmFlashMma {
     a: Attn,
     scale: f32,
     y_bf16: bool,
+    picks: usize,
     tune: base::Tune,
 }
 
@@ -97,14 +102,21 @@ impl RocmFlashMma {
     }
 
     fn source(&self) -> Source {
-        let mut src = PORT.source(
-            (self.tune, Some(("RFLASH_D", self.a.width))),
-            "tessera_rocm_flash_mma",
-        );
-        if self.y_bf16
+        let listed = self.picks > 0;
+        let entry = if listed {
+            "tessera_rocm_flash_mma_listed"
+        } else {
+            "tessera_rocm_flash_mma"
+        };
+        let mut src = PORT.source((self.tune, Some(("RFLASH_D", self.a.width))), entry);
+        let extra = [
+            self.y_bf16.then_some(("Y_BF16", 1)),
+            listed.then_some(("RFLASH_LISTED", 1)),
+        ];
+        if (self.y_bf16 || listed)
             && let Source::Fixed { text, .. } = &mut src
         {
-            let prefixed = cuda_prefixed(text[Backend::Rocm], [("Y_BF16", 1)]);
+            let prefixed = cuda_prefixed(text[Backend::Rocm], extra.into_iter().flatten());
             *text = ByBackend::from_fn(|_| prefixed);
         }
         src
@@ -119,6 +131,10 @@ impl RocmFlashMma {
         let tile_cells = (bq * bk) as f64;
         let inv_t = 1.0 / threads as f64;
         let out_elem = if self.y_bf16 { 2.0 } else { 4.0 };
+        let mut reads = vec![2.0 * len as f64, kv_bytes, kv_bytes];
+        if self.picks > 0 {
+            reads.push((4 * self.a.seqs * self.a.queries * self.picks) as f64);
+        }
         Some(Load {
             threads: grid_wgs * threads,
             group: threads,
@@ -131,7 +147,7 @@ impl RocmFlashMma {
                 loads: 8.0,
                 ..Ops::default()
             },
-            reads: vec![2.0 * len as f64, kv_bytes, kv_bytes],
+            reads,
             written: out_elem * len as f64,
             flight: 16.0,
         })
@@ -139,15 +155,17 @@ impl RocmFlashMma {
 
     fn launches(&self, step: &Step) -> Vec<Launch> {
         let (bq, _, threads, _) = self.geometry();
-        let mut args = vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.out(),
-            Arg::value(&self.scale),
-        ];
+        let mut args = vec![step.read(0), step.read(1), step.read(2)];
+        if self.picks > 0 {
+            args.push(step.read(3));
+        }
+        args.push(step.out());
+        args.push(Arg::value(&self.scale));
         args.extend(self.a.args());
         args.extend(self.a.reach());
+        if self.picks > 0 {
+            args.push(Arg::count(self.picks));
+        }
         vec![Launch {
             args,
             shape: Shape::Grid {
@@ -159,7 +177,10 @@ impl RocmFlashMma {
     }
 }
 
-fn rf_accepts(_: &RocmFlashMma, input: usize, form: &dyn Stored) -> bool {
+fn rf_accepts(k: &RocmFlashMma, input: usize, form: &dyn Stored) -> bool {
+    if k.picks > 0 && input == 3 {
+        return form.name() == "u32";
+    }
     input > 2 || form.name() == "bf16"
 }
 
@@ -167,11 +188,22 @@ fn rf_emits(k: &RocmFlashMma, form: &dyn Stored) -> bool {
     form.name() == if k.y_bf16 { "bf16" } else { "f32" }
 }
 
-/// Whole 16-bit sequences on ROCm WMMA tiles.
+/// Whole or listed 16-bit sequences on ROCm WMMA tiles.
 fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
-    let site = tree
+    let (site, ids, picks) = if let Some(s) = tree
         .site::<sites::Attend>(at)
-        .filter(|s| s.packed.is_none() && s.rows.is_none())?;
+        .filter(|s| s.packed.is_none() && s.rows.is_none())
+    {
+        (s, None, 0usize)
+    } else if let Some((s, id_node)) = sites::Attend::listed(tree, at) {
+        let picks = *tree.node(id_node).shape.last()?;
+        if picks == 0 || picks > u32::MAX as usize || tree.node(id_node).form.name() != "u32" {
+            return None;
+        }
+        (s, Some(id_node), picks)
+    } else {
+        return None;
+    };
     let a = site.sizes;
     if !matches!(a.width, 64 | 128 | 256 | 512)
         || a.queries == 0
@@ -223,12 +255,13 @@ fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Ve
         a,
         scale: site.scale,
         y_bf16: a.out_form.name() == "bf16",
+        picks,
         tune,
     };
-    let draft = Draft::new(
-        kernel,
-        [Read::Node(site.q), Read::Node(site.k), Read::Node(site.v)],
-        a.seqs * site.out(),
-    );
+    let mut reads = vec![Read::Node(site.q), Read::Node(site.k), Read::Node(site.v)];
+    if let Some(id_node) = ids {
+        reads.push(Read::Node(id_node));
+    }
+    let draft = Draft::new(kernel, reads, a.seqs * site.out());
     Some(Ok(vec![draft]))
 }
