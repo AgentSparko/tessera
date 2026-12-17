@@ -4,7 +4,7 @@ description: >
   runtime libraries and binary output, and optionally pushes by digest.
 inputs:
   arch:
-    description: Target architecture name (amd64, arm64 or intel)
+    description: Target architecture name (amd64 or arm64)
     required: true
   target:
     description: Dockerfile target to build
@@ -13,7 +13,7 @@ inputs:
   features:
     description: Comma list expected in tesserax --version features=
     required: false
-    default: "cuda,rocm"
+    default: "cuda,rocm,intel"
   platform:
     description: Docker platform string (linux/amd64 or linux/arm64)
     required: true

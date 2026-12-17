@@ -142,24 +142,12 @@ jobs:
             runners: X64
             fork: ubuntu-24.04
             platform: linux/amd64
-            features: cuda,rocm
-            target: prebuilt
-            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
           - arch: arm64
             runners: ARM
             fork: ubuntu-24.04-arm
             platform: linux/arm64
-            features: cuda,rocm
-            target: prebuilt
             libs: libnvrtc.so.13 libibverbs.so.1
-          - arch: intel
-            runners: X64
-            fork: ubuntu-24.04
-            platform: linux/amd64
-            # Level Zero and ocloc load at run time. No build-time deps.
-            features: intel
-            target: prebuilt-intel
-            libs: libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['docker-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)] || '{}').fork || matrix.fork }}
     permissions:
       contents: read
@@ -182,7 +170,7 @@ jobs:
           setup-linker: 'true'
       - name: Build tesserax
         run: |
-          cargo build --locked --release -p tessera-cli --bin tesserax --features "${{ matrix.features }}"
+          cargo build --locked --release -p tessera-cli --bin tesserax --features cuda,rocm,intel
           mkdir -p bin
           install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bin/tesserax
       - id: pkg
@@ -190,8 +178,6 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           platform: ${{ matrix.platform }}
-          target: ${{ matrix.target }}
-          features: ${{ matrix.features }}
           libs: ${{ matrix.libs }}
           commit: ${{ github.sha }}
           bin-dir: bin
@@ -253,7 +239,6 @@ jobs:
           set -euo pipefail
           amd64=$(cat digests/amd64)
           arm64=$(cat digests/arm64)
-          intel=$(cat digests/intel)
           docker buildx imagetools create \
             -t "$IMAGE:main" \
             -t "$IMAGE:sha-$SHORT_SHA" \
@@ -262,15 +247,6 @@ jobs:
             "$IMAGE@$amd64" \
             "$IMAGE@$arm64"
           docker buildx imagetools inspect "$IMAGE:main"
-
-          # Intel is its own tag set, not part of the multi-arch :main.
-          docker buildx imagetools create \
-            -t "$IMAGE:intel" \
-            -t "$IMAGE:sha-$SHORT_SHA-intel" \
-            --annotation "index:org.opencontainers.image.source=$SOURCE" \
-            --annotation "index:org.opencontainers.image.revision=$REVISION" \
-            "$IMAGE@$intel"
-          docker buildx imagetools inspect "$IMAGE:intel"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:main")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - if: github.event.repository.visibility == 'public'

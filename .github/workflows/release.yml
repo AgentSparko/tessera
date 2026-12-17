@@ -131,9 +131,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm" }
-          - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm" }
-          - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64-intel, features: "intel" }
+          - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm,intel" }
+          - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm,intel" }
           - { runners: MAC, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
     runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     environment: release
@@ -458,7 +457,7 @@ jobs:
         run: bash tools/scripts/npm-release.sh "@kindlingai/tessera"
 
   docker:
-    # Packages the release binaries into the unified CUDA/ROCm runtime image.
+    # Packages the release binaries into the unified CUDA/ROCm/Intel runtime image.
     name: docker (${{ matrix.arch }})
     needs: [release, build]
     strategy:
@@ -469,7 +468,7 @@ jobs:
             runners: X64
             platform: linux/amd64
             bin: bin-linux-x64
-            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
           - arch: arm64
             runners: ARM
             platform: linux/arm64
@@ -679,7 +678,7 @@ jobs:
           version=$(docker run --rm tessera-dev:check tesserax --version)
           echo "$version"
           printf '%s\n' "$version" | grep -q "commit=$COMMIT"
-          printf '%s\n' "$version" | grep -q "features=cuda"
+          printf '%s\n' "$version" | grep -q "features=cuda,rocm,intel"
       # rocminfo, rocm-smi, amd-smi and intel_gpu_top need a GPU to run.
       - name: Check the ROCm and Intel tools in the image
         if: matrix.arch == 'amd64'
@@ -789,7 +788,7 @@ jobs:
           - { backend: cuda, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
           - { backend: cuda, arch: arm64, runners: ARM, platform: linux/arm64, bin: bin-linux-arm64 }
           - { backend: rocm, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
-          - { backend: intel, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64-intel }
+          - { backend: intel, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
     runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-hwtest'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
