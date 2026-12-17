@@ -65,12 +65,64 @@ struct FlashMma {
     y_bf16: bool,
 }
 
-fn flash_needs(k: &FlashMma) -> Needs {
+pub(super) fn flash_mma_needs(dynamic_shared: usize, warps: usize) -> Needs {
     Needs {
-        dynamic_shared: smem(k.a.width, k.block_keys),
+        dynamic_shared,
         bf16_tile: true,
-        ..needs(Backend::Cuda, 0, 32 * k.warps)
+        ..needs(Backend::Cuda, 0, 32 * warps)
     }
+}
+
+pub(super) fn flash_mma_source(
+    src: &'static str,
+    entry: &'static str,
+    defs: Vec<(&'static str, usize)>,
+    y_bf16: bool,
+) -> Source {
+    let text = cuda_prefixed(src, io_defs(defs, false, y_bf16, false));
+    Source::Fixed {
+        text: ByBackend::from_fn(|_| text),
+        entry,
+    }
+}
+
+pub(super) fn flash_mma_load(
+    a: &Attn,
+    warps: usize,
+    bq: usize,
+    block_keys: usize,
+    group_bytes: f64,
+    y_bf16: bool,
+    len: usize,
+) -> Load {
+    let threads = 32 * warps;
+    let groups = a.queries.div_ceil(bq);
+    let blocks = groups * a.heads * a.seqs;
+    let keys = a.seen() as f64;
+    let side = (a.kv_heads * a.width) as f64;
+    let bytes = 2.0 * 2.0 * keys * side * (groups * a.seqs) as f64;
+    let per_t = |v: f64| v / threads as f64;
+    let (rows, width, bk) = (bq as f64, a.width as f64, block_keys as f64);
+    Load {
+        threads: blocks * threads,
+        group: threads,
+        group_bytes,
+        trips: (keys / bk).ceil().max(1.0),
+        trip: Ops {
+            bf16_flops: per_t(4.0 * rows * bk * width),
+            special: per_t(rows * bk),
+            float: per_t(3.0 * rows * bk),
+            loads: 8.0,
+            ..Ops::default()
+        },
+        reads: vec![2.0 * len as f64, bytes / 2.0, bytes / 2.0],
+        written: (if y_bf16 { 2 } else { 4 } * len) as f64,
+        flight: 16.0,
+    }
+}
+
+fn flash_needs(k: &FlashMma) -> Needs {
+    flash_mma_needs(smem(k.a.width, k.block_keys), k.warps)
 }
 
 fn flash_source(k: &FlashMma) -> Source {
@@ -80,11 +132,7 @@ fn flash_source(k: &FlashMma) -> Source {
         ("FLASH_BK", k.block_keys),
     ];
     defs.extend(k.min_blocks.map(|v| ("FLASH_MIN_BLOCKS", v as usize)));
-    let text = cuda_prefixed(flash_text(), io_defs(defs, false, k.y_bf16, false));
-    Source::Fixed {
-        text: ByBackend::from_fn(|_| text),
-        entry: ENTRY,
-    }
+    flash_mma_source(flash_text(), ENTRY, defs, k.y_bf16)
 }
 
 fn flash_groups(k: &FlashMma) -> usize {
@@ -92,32 +140,15 @@ fn flash_groups(k: &FlashMma) -> usize {
 }
 
 fn flash_load(k: &FlashMma, len: usize) -> Option<Load> {
-    let a = &k.a;
-    let threads = 32 * k.warps;
-    let blocks = flash_groups(k) * a.heads * a.seqs;
-    let keys = a.seen() as f64;
-    let side = (a.kv_heads * a.width) as f64;
-    let sweeps = flash_groups(k) as f64;
-    // Each block streams its head's keys and values once.
-    let bytes = 2.0 * 2.0 * keys * side * sweeps * a.seqs as f64;
-    let (rows, width, bk) = (16.0, a.width as f64, k.block_keys as f64);
-    let per_thread = |flops: f64| flops / 32.0;
-    Some(Load {
-        threads: blocks * threads,
-        group: threads,
-        trips: (keys / k.block_keys as f64).ceil(),
-        trip: Ops {
-            bf16_flops: per_thread(4.0 * rows * bk * width),
-            special: per_thread(rows * bk),
-            float: per_thread(3.0 * rows * bk),
-            loads: 8.0,
-            ..Ops::default()
-        },
-        reads: vec![2.0 * len as f64, bytes / 2.0, bytes / 2.0],
-        written: (if k.y_bf16 { 2 } else { 4 } * len) as f64,
-        flight: 16.0,
-        ..Load::default()
-    })
+    Some(flash_mma_load(
+        &k.a,
+        k.warps,
+        block_rows(k.warps),
+        k.block_keys,
+        0.0,
+        k.y_bf16,
+        len,
+    ))
 }
 
 fn flash_launches(k: &FlashMma, step: &Step) -> Vec<Launch> {
@@ -162,17 +193,14 @@ pub(super) fn bf16_qkv(site: &sites::Attend) -> Result<(), String> {
     Ok(())
 }
 
-/// Whole 16-bit sequences as tensor-core tiles.
-fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+/// Validates a whole-sequence bf16 attention site.
+pub(super) fn whole_bf16_site(tree: &Tree, at: T) -> Option<Result<sites::Attend, String>> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
     let a = site.sizes;
     if let Err(e) = bf16_qkv(&site) {
         return Some(Err(e));
-    }
-    if !matches!(a.width, 64 | 128) {
-        return Some(Err(format!("head width {} (requires 64 or 128)", a.width)));
     }
     if a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
         return Some(Err(format!(
@@ -182,6 +210,19 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     if a.keys.runtime() && a.seqs > 1 {
         return None;
+    }
+    Some(Ok(site))
+}
+
+/// Whole 16-bit sequences as tensor-core tiles.
+fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let site = match whole_bf16_site(tree, at)? {
+        Ok(site) => site,
+        Err(e) => return Some(Err(e)),
+    };
+    let a = site.sizes;
+    if !matches!(a.width, 64 | 128) {
+        return Some(Err(format!("head width {} (requires 64 or 128)", a.width)));
     }
     let tune = FlashTune::at(
         &tree.knobs,

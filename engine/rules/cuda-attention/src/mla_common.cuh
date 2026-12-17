@@ -684,4 +684,39 @@ static __device__ __forceinline__ void mla_mx8_store_o(
 }
 #endif
 
+template <u32 BK, u32 DT, typename Swz>
+static __device__ __forceinline__ void attn_flash_pv(
+    float o[DT][4], const u32 pa[BK / 16u][4], u32 vtile, u32 ch_base, u32 lane, Swz swz) {
+    const u32 mi = lane >> 3u;
+#pragma unroll
+    for (u32 kk = 0u; kk < BK / 16u; kk++) {
+        const u32 vr = (kk << 4u) + ((mi & 1u) << 3u) + (lane & 7u);
+#pragma unroll
+        for (u32 dp = 0u; dp < DT / 2u; dp++) {
+            u32 vb[4];
+            u32 ch = ch_base + (dp << 1u) + (mi >> 1u);
+            attn_ldm_x4_ts(vb, vtile + swz(vr, ch));
+            mma::mma_bf16_m16n8k16(o[dp * 2u], pa[kk], vb);
+            mma::mma_bf16_m16n8k16(o[dp * 2u + 1u], pa[kk], vb + 2u);
+        }
+    }
+}
+
+template <u32 DT>
+static __device__ __forceinline__ void attn_flash_store(
+    mma::y_t* oh, const float o[DT][4], float l0, float l1, u32 r0, u32 r1, u32 queries,
+    u64 q_stride, u32 t) {
+    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 1);
+    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 2);
+    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
+    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
+    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
+#pragma unroll
+    for (u32 i = 0u; i < DT; i++) {
+        u32 c = (i << 3u) + (t << 1u);
+        if (r0 < queries) mma::store_y2(oh + u64(r0) * q_stride + c, o[i][0] * i0, o[i][1] * i0);
+        if (r1 < queries) mma::store_y2(oh + u64(r1) * q_stride + c, o[i][2] * i1, o[i][3] * i1);
+    }
+}
+
 #endif

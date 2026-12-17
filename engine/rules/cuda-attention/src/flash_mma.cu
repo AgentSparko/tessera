@@ -183,33 +183,11 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
             pa[nt >> 1u][(nt & 1u) * 2u + 1u] = flash_pack(p2, p3);
         }
 
-#pragma unroll
-        for (u32 kk = 0u; kk < FLASH_BK / 16u; kk++) {
-#pragma unroll
-            for (u32 dp = 0u; dp < FLASH_DT / 2u; dp++) {
-                u32 b[4];
-                u32 mi = lane >> 3u;
-                u32 row = kk * 16u + (mi & 1u) * 8u + (lane & 7u);
-                u32 chunk = dp * 2u + (mi >> 1u);
-                attn_ldm_x4_ts(b, vtile + flash_at(row, chunk));
-                mma::mma_bf16_m16n8k16(o[dp * 2u], pa[kk], b);
-                mma::mma_bf16_m16n8k16(o[dp * 2u + 1u], pa[kk], b + 2);
-            }
-        }
+        attn_flash_pv<FLASH_BK, FLASH_DT>(o, pa, vtile, 0u, lane, flash_at);
     }
 
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 1);
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 2);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
-    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
     mma::y_t* oh = out + u64(seq) * queries * q_stride + u64(head) * FLASH_D;
-#pragma unroll
-    for (u32 i = 0u; i < FLASH_DT; i++) {
-        u32 c = i * 8u + (t << 1u);
-        if (r0 < queries) mma::store_y2(oh + u64(r0) * q_stride + c, o[i][0] * i0, o[i][1] * i0);
-        if (r1 < queries) mma::store_y2(oh + u64(r1) * q_stride + c, o[i][2] * i1, o[i][3] * i1);
-    }
+    attn_flash_store<FLASH_DT>(oh, o, l0, l1, r0, r1, queries, q_stride, t);
 }
 
 #endif

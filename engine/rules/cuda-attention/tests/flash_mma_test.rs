@@ -32,6 +32,13 @@ const FLASH_MMA: Rule = Rule {
     tol: 6e-3,
 };
 
+const FLASH_MMA256: Rule = Rule {
+    step: "flash_mma256",
+    entry: "tessera_flash_mma256",
+    bound: 1024,
+    tol: 8e-3,
+};
+
 const FLASH_MMA512: Rule = Rule {
     step: "flash_mma512",
     entry: "tessera_flash_mma512",
@@ -130,6 +137,25 @@ fn flash_mma_parity() {
         (1, [1, 1, 128], [1, 1], Mask::Bidirectional, false),
     ] {
         check(&c, &FLASH_MMA, &mut rng);
+    }
+}
+
+#[test]
+fn flash_mma256_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let mut rng = Noise(256256);
+    for c in [
+        (1, [4, 2, 256], [512, 512], Mask::Within(512), true),
+        (2, [4, 2, 256], [137, 137], Mask::Within(40), false),
+        (1, [4, 2, 256], [192, 192], Mask::Bidirectional, true),
+        (1, [4, 1, 256], [77, 77], Mask::Causal, true),
+        (1, [2, 1, 256], [50, 90], Mask::Bidirectional, false),
+        (1, [2, 2, 256], [110, 110], Mask::Back(40), true),
+        (1, [1, 1, 256], [1, 1], Mask::Within(512), true),
+    ] {
+        check(&c, &FLASH_MMA256, &mut rng);
     }
 }
 
