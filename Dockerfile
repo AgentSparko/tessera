@@ -37,11 +37,19 @@ FROM runtime-base AS runtime-arm64
 # AMD and Intel publish GPU packages for amd64 only. hip-runtime-amd
 # holds the HIP runtime and hiprtc. libze1, libze-intel-gpu1 and
 # intel-ocloc hold the Level Zero loader, driver and in-memory compiler.
-# tesserax opens all of them at run time.
+# tesserax opens all of them at run time. The pin stops apt from taking
+# the older Ubuntu rocminfo, hipcc and other ROCm packages, whose version
+# strings sort higher. A pin does not downgrade an installed package, so
+# it comes before the first ROCm install.
 FROM runtime-base AS runtime-amd64
 ARG ROCM_VERSION
 ARG INTEL_GPU_APT
 
+COPY <<'EOF' /etc/apt/preferences.d/rocm-pin-600
+Package: *
+Pin: release o=repo.radeon.com
+Pin-Priority: 600
+EOF
 ADD --chmod=644 https://repo.radeon.com/rocm/rocm.gpg.key /etc/apt/keyrings/rocm.asc
 ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /etc/apt/keyrings/intel-graphics.asc
 RUN echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.asc] https://repo.radeon.com/rocm/apt/${ROCM_VERSION} noble main" \
@@ -72,17 +80,10 @@ COPY --from=bin /tesserax /usr/local/bin/tesserax
 # The dev-<arch> stages add the GPU SDKs for that architecture.
 FROM runtime-arm64 AS dev-arm64
 
-# runtime-amd64 holds the ROCm apt source. The pin stops apt from taking
-# the older Ubuntu hipcc and rocminfo, whose version strings sort higher.
-# libdw1t64 provides libdw.so.1 for rocprofv3. HIP_PLATFORM stops hipcc
-# from selecting nvcc.
+# runtime-amd64 holds the ROCm apt source and pin. libdw1t64 provides
+# libdw.so.1 for rocprofv3. HIP_PLATFORM stops hipcc from selecting nvcc.
 FROM runtime-amd64 AS dev-amd64
 
-COPY <<'EOF' /etc/apt/preferences.d/rocm-pin-600
-Package: *
-Pin: release o=repo.radeon.com
-Pin-Priority: 600
-EOF
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         hip-dev hipcc rocm-llvm rocm-device-libs rocminfo rocprofiler-sdk libdw1t64 rocm-smi-lib amd-smi-lib \

@@ -679,14 +679,15 @@ jobs:
           echo "$version"
           printf '%s\n' "$version" | grep -q "commit=$COMMIT"
           printf '%s\n' "$version" | grep -q "features=cuda,rocm,intel"
-      # rocminfo, rocm-smi, amd-smi and intel_gpu_top need a GPU to run.
+      # rocminfo, rocprofv3, rocm-smi, amd-smi and intel_gpu_top need a GPU to run.
       - name: Check the ROCm and Intel tools in the image
         if: matrix.arch == 'amd64'
         run: |
           docker run --rm tessera-dev:check bash -euo pipefail -c '
-            hipcc --version | grep -q "HIP version: 7\."
-            rocprofv3 --help > /dev/null
-            for t in rocminfo rocm-smi amd-smi; do [ "$(command -v "$t")" = "/opt/rocm/bin/$t" ]; done
+            v=$(hipcc --version 2>&1 || true)
+            printf "%s\n" "$v"
+            grep -q "HIP version: 7\." <<< "$v"
+            for t in rocminfo rocprofv3 rocm-smi amd-smi; do [ "$(command -v "$t")" = "/opt/rocm/bin/$t" ]; done
             which ocloc intel_gpu_top
             test -f /usr/include/level_zero/ze_api.h
           '
