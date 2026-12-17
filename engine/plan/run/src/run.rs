@@ -2,16 +2,18 @@
 
 use crate::held::Held;
 use crate::kernels::Pending;
+use crate::slice::filed;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
 use crate::{Backed, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
-use std::collections::HashMap;
-use std::fmt;
-use std::ops::Range;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    fmt,
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use tessera_codegen::Precision;
-use tessera_engine_settings::progress::Progress;
-use tessera_engine_settings::{Memory, Reads};
+use tessera_engine_settings::{Memory, Reads, progress::Progress};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
@@ -630,6 +632,10 @@ pub trait Run {
     }
     /// Runs these steps in order and waits for them.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error>;
+    /// Runs stateless plans concurrently when supported.
+    fn run_many(&mut self, _: &[(&Plan, &[&Tensor])]) -> Result<Option<Vec<Vec<Tensor>>>, Error> {
+        Ok(None)
+    }
     /// Queues these steps in order without waiting when supported.
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.submit(steps)
@@ -992,5 +998,3 @@ pub trait Run {
         (0..n).map(|i| self.repeat(i, 1)).collect()
     }
 }
-
-use crate::slice::filed;

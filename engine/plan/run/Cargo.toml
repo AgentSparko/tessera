@@ -25,7 +25,6 @@ tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-profile = { workspace = true }
-rayon = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "0.8"

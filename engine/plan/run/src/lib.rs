@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod check;
 mod cpu;
+mod cpu_batch;
 pub mod grid;
 pub mod held;
 #[cfg(test)]

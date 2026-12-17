@@ -3215,6 +3215,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "rayon",
  "tessera-codegen",
  "tessera-host",
 ]
@@ -3844,7 +3845,6 @@ name = "tessera-run"
 version = "0.1.0"
 dependencies = [
  "libc",
- "rayon",
  "serde",
  "serde_json",
  "tessera-codegen",

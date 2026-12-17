@@ -1,6 +1,7 @@
 //! Kernel bodies compiled for the host at plan time.
 
 mod attend;
+pub mod batch;
 mod conv;
 mod elemwise;
 mod expr;
