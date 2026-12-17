@@ -12,6 +12,7 @@ mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod picked_mxfp4;
 mod shared_relu2;
+mod trellis_geglu;
 
 use tessera_device::module_text as kernel_text;
 use tessera_graph::Op;
