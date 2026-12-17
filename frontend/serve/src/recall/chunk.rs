@@ -335,11 +335,85 @@ fn looks_code(block: &str) -> bool {
     })
 }
 
+/// Scans matching closing brace for a JSON object.
+fn json_obj_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let (mut depth, mut in_str, mut esc, mut i) = (0usize, false, false, start);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts atomic tool JSON objects from `<tools>` blocks.
+fn extract_tools(text: &str) -> (Vec<String>, String) {
+    let (mut tools, mut rest, mut pos) = (Vec::new(), String::with_capacity(text.len()), 0);
+    while let Some(rel) = text[pos..].find("<tools>") {
+        let open = pos + rel;
+        let body = open + "<tools>".len();
+        rest.push_str(&text[pos..open]);
+        rest.push('\n');
+        let end = text[body..].find("</tools>").map(|r| body + r);
+        let slice = &text[body..end.unwrap_or(text.len())];
+        let bytes = slice.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{'
+                && let Some(obj_end) = json_obj_end(bytes, i)
+            {
+                let raw = slice[i..=obj_end].trim();
+                if raw.contains("\"name\"") {
+                    tools.push(raw.to_string());
+                }
+                i = obj_end + 1;
+                continue;
+            }
+            i += 1;
+        }
+        pos = end.map_or(text.len(), |e| e + "</tools>".len());
+    }
+    if pos < text.len() {
+        rest.push_str(&text[pos..]);
+    }
+    (tools, rest)
+}
+
 /// Prose chunks by words, code chunks by item and path.
 pub(super) fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
     let cap = max_words.max(24);
-    let (mut out, mut path) = (Vec::new(), None::<String>);
-    for (fenced, block) in blocks(text) {
+    let (mut out, body_owned);
+    let body = if text.contains("<tools>") {
+        let (tools, rest) = extract_tools(text);
+        out = tools;
+        body_owned = rest;
+        body_owned.as_str()
+    } else {
+        out = Vec::new();
+        text
+    };
+    let mut path = None::<String>;
+    for (fenced, block) in blocks(body) {
         let own = file_header(&block).map(str::to_string);
         if own.is_some() {
             if block.lines().count() == 1 {

@@ -285,22 +285,26 @@ impl DiskRecall {
             Some(s) if !s.trim().is_empty() => strip_recall(&s).into_owned(),
             _ => return,
         };
+        let chains = message_chains(messages);
         let cutoff = last_u.saturating_sub(self.cfg.window_turns);
         if cutoff == 0 {
             if let Some((split_at, block)) = self.overflow_recall(&query) {
                 inject_recall(&mut messages[last_u], &query, &block, Some(split_at));
+                return;
+            }
+            if let Some(block) = self.system_recall(messages, &chains, last_u, &query) {
+                inject_recall(&mut messages[last_u], &query, &block, None);
             }
             return;
         }
-        let chains = message_chains(messages);
         let mut inner = self.inner.lock().expect("recall lock");
         for (turn, msg) in messages.iter().enumerate().take(cutoff) {
-            if msg.role == "system" {
-                continue;
-            }
             let Some(text) = msg.joined_text() else {
                 continue;
             };
+            if is_sys_role(&msg.role) && !is_sys_overflow(&text, self.cfg.window_chars) {
+                continue;
+            }
             let clean = strip_recall(&text);
             inner.index_text(chains[turn], turn as u32, clean.as_ref());
         }
@@ -336,6 +340,45 @@ impl DiskRecall {
             inner.log_recall(n, pread_ms);
             inject_recall(&mut messages[last_u], &query, &block, None);
         }
+    }
+
+    fn system_recall(
+        &self,
+        messages: &[Message],
+        chains: &[u64],
+        last_u: usize,
+        query: &str,
+    ) -> Option<String> {
+        if is_followup_only(query) {
+            return None;
+        }
+        let mut inner = self.inner.lock().expect("recall lock");
+        let mut indexed = false;
+        for (turn, msg) in messages.iter().enumerate().take(last_u) {
+            if !is_sys_role(&msg.role) {
+                continue;
+            }
+            let Some(text) = msg.joined_text() else {
+                continue;
+            };
+            if !is_sys_overflow(&text, self.cfg.window_chars) {
+                continue;
+            }
+            let clean = strip_recall(&text);
+            inner.index_text(chains[turn], turn as u32, clean.as_ref());
+            indexed = true;
+        }
+        if !indexed {
+            return None;
+        }
+        let scope = Scope {
+            chains,
+            exclude_turns: Some((last_u as u32, u32::MAX)),
+            max_doc: None,
+        };
+        let (block, n, pread_ms) = inner.recall(&self.cfg, query, scope)?;
+        inner.log_recall(n, pread_ms);
+        Some(block)
     }
 
     fn overflow_recall(&self, prompt: &str) -> Option<(usize, String)> {
@@ -741,6 +784,14 @@ impl tessera_tasks::api::Recall for DiskRecall {
     fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
         DiskRecall::augment_prompt(self, prompt)
     }
+}
+
+fn is_sys_role(role: &str) -> bool {
+    role == "system" || role == "developer"
+}
+
+fn is_sys_overflow(text: &str, window_chars: usize) -> bool {
+    text.len() > window_chars || text.contains("<tools>")
 }
 
 fn strip_think(text: &str) -> Cow<'_, str> {

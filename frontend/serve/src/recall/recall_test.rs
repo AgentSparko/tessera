@@ -302,3 +302,48 @@ fn centered_mmr_recall() {
     let ex = excerpt_of(last_msg(&msgs));
     assert!(ex.contains("Kiasma"));
 }
+
+#[test]
+fn mmr_gate_system_tools() {
+    // Budget-gated MMR stops before low-utility tail distractors.
+    let bm = vec![(0, 10.0), (1, 9.5), (2, 9.0), (3, 8.5), (4, 8.0), (5, 7.5)];
+    let dn = vec![
+        (0, 0.90),
+        (1, 0.85),
+        (2, 0.80),
+        (3, 0.75),
+        (4, 0.70),
+        (5, 0.65),
+        (6, 0.36),
+        (7, 0.35),
+    ];
+    let vecs: Vec<Vec<f32>> = (0..8)
+        .map(|i| {
+            let mut v = vec![0.0f32; 8];
+            v[i] = 1.0;
+            v
+        })
+        .collect();
+    let picked = fuse_gated_mmr(&bm, &dn, &[], &vecs, None, 1.8, 0.35, 10);
+    assert_eq!(picked.len(), 6);
+
+    // Cold Turn-1 system `<tools>` overflow recalls atomic JSON schema.
+    let mut cfg = RecallConfig::sysmem();
+    cfg.window_turns = 4;
+    cfg.window_chars = 200;
+    let rec = DiskRecall::open(cfg, None, &Progress::default()).unwrap();
+    let sys = concat!(
+        "Rules.\n<tools>\n",
+        r#"{"type":"function","function":{"name":"comfyui_generate","description":"Generate images via ComfyUI.","parameters":{"type":"object","properties":{"seed":{"type":"integer"}}}}}"#,
+        "\n",
+        r#"{"type":"function","function":{"name":"pg_readonly_query","description":"Run read-only PostgreSQL query.","parameters":{"type":"object","properties":{"sql":{"type":"string"}}}}}"#,
+        "\n</tools>\n",
+    );
+    let mut msgs = vec![
+        Message::text("system", sys),
+        Message::text("user", "Generate an image via ComfyUI with seed 42."),
+    ];
+    rec.augment_messages(&mut msgs);
+    let ex = excerpt_of(last_msg(&msgs));
+    assert!(ex.contains("\"comfyui_generate\"") && ex.contains("\"seed\""));
+}

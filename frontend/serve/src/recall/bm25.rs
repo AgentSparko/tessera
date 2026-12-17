@@ -663,9 +663,13 @@ pub(super) fn fuse_gated_mmr(
                 best = Some((idx, mmr));
             }
         }
-        let Some((pick, _)) = best else {
+        let Some((pick, best_mmr)) = best else {
             break;
         };
+        // Prune low-gain tail distractors on large recall budgets.
+        if top_k >= 8 && out.len() >= 6 && best_mmr < 0.40 {
+            break;
+        }
         let doc = ranked[pick].0;
         used[pick] = true;
         out.push(doc);
