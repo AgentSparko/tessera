@@ -94,7 +94,27 @@ COPY --from=bin /tesserax /usr/local/bin/tesserax
 
 # GPU development image. release.yml builds it with --target dev and
 # --build-context bin=<dir>. A build without --target does not build it.
-FROM runtime-base AS dev
+# The dev-<arch> stages add the GPU SDKs for that architecture.
+FROM runtime-arm64 AS dev-arm64
+
+# runtime-amd64 holds the ROCm apt source. The pin stops apt from taking
+# the older Ubuntu hipcc and rocminfo, whose version strings sort higher.
+# libdw1t64 provides libdw.so.1 for rocprofv3. HIP_PLATFORM stops hipcc
+# from selecting nvcc.
+FROM runtime-amd64 AS dev-amd64
+
+COPY <<'EOF' /etc/apt/preferences.d/rocm-pin-600
+Package: *
+Pin: release o=repo.radeon.com
+Pin-Priority: 600
+EOF
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        hip-dev hipcc rocm-llvm rocm-device-libs rocminfo rocprofiler-sdk libdw1t64 rocm-smi-lib amd-smi-lib \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH=/opt/rocm/bin:$PATH HIP_PLATFORM=amd
+
+FROM dev-${TARGETARCH} AS dev
 ARG CUDA_PKG
 ARG NEXTEST_VERSION=0.9.152
 ARG SCCACHE_VERSION=0.20.1
@@ -102,7 +122,7 @@ ARG HF_HUB_VERSION=2.5.0
 ARG REALMARK_REV=957f600d20005663b14461dfe9755a047e88e105
 
 LABEL org.opencontainers.image.title="tessera-dev" \
-    org.opencontainers.image.description="CUDA toolkit, Nsight Compute, Nsight Systems, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
+    org.opencontainers.image.description="CUDA toolkit, Nsight Compute, Nsight Systems, ROCm HIP SDK and rocprofv3 on amd64, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
     ai.kindling.tessera.hf-cache="/root/.cache/huggingface: mount a volume. The image has no model weights." \
     ai.kindling.tessera.kernel-cache="/root/.cache/tessera/kernels: mount a volume. It is empty in the image." \
     ai.kindling.tessera.sccache="/root/.cache/sccache: mount a volume to keep compiled crates."
@@ -110,7 +130,7 @@ LABEL org.opencontainers.image.title="tessera-dev" \
 # The CUDA packages match CUDA_PKG in runtime-base.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential curl git jq less libssl-dev pkg-config python3 python3-venv \
+        build-essential curl git jq less libssl-dev lld pkg-config python3 python3-venv rsync zstd \
         cuda-nvcc-${CUDA_PKG} cuda-nvrtc-dev-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cuobjdump-${CUDA_PKG} \
         cuda-nvdisasm-${CUDA_PKG} cuda-sanitizer-${CUDA_PKG} cuda-nsight-compute-${CUDA_PKG} cuda-nsight-systems-${CUDA_PKG} \
     && rm -rf /var/lib/apt/lists/*
@@ -151,12 +171,13 @@ RUN ln -s /opt/realmark/ripal.py /usr/local/bin/realmark
 COPY <<'EOF' /etc/tessera-dev.txt
 tessera GPU development image
 
-tesserax is the release build with CUDA support.
+tesserax is the release build with CUDA and ROCm support.
 Mount these volumes to keep their contents across runs:
   -v hf:/root/.cache/huggingface           Hugging Face cache. The image has no model weights.
   -v kernels:/root/.cache/tessera/kernels  Compiled kernel cache. It is empty in the image.
   -v sccache:/root/.cache/sccache          sccache cache for cargo builds.
-Run with --gpus all. ncu also needs --cap-add SYS_ADMIN.
+NVIDIA: run with --gpus all. ncu also needs --cap-add SYS_ADMIN.
+AMD (amd64): run with --device /dev/kfd --device /dev/dri --group-add video.
 EOF
 RUN echo '[ -z "$PS1" ] || cat /etc/tessera-dev.txt' >> /etc/bash.bashrc
 

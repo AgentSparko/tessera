@@ -590,8 +590,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
-          - { arch: arm64, runners: ARM, platform: linux/arm64, bin: bin-linux-arm64 }
+          - arch: amd64
+            runners: X64
+            platform: linux/amd64
+            bin: bin-linux-x64
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
+          - arch: arm64
+            runners: ARM
+            platform: linux/arm64
+            bin: bin-linux-arm64
+            libs: libnvrtc.so.13 libibverbs.so.1
     runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-docker-dev'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
@@ -645,9 +653,13 @@ jobs:
             ${{ env.PUBLISH == 'true' &&
             format('type=registry,ref={0}:buildcache-dev-{1},mode=max,ignore-error=true', steps.meta.outputs.image, matrix.arch) || '' }}
       - name: Check the tools in the image
+        env:
+          LIBS: ${{ matrix.libs }}
         run: |
           set -euo pipefail
           docker image ls tessera-dev:check --format 'image size {{.Size}}'
+          # shellcheck disable=SC2086
+          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" tessera-dev:check sh /scripts/image-libs.sh $LIBS
           docker run --rm tessera-dev:check bash -euo pipefail -c '
             nvcc --version
             ptxas --version
@@ -661,12 +673,22 @@ jobs:
             sccache --version
             hf --version
             realmark --help > /dev/null
+            which rsync zstd ld.lld
             test -z "$(ls -A /root/.cache/tessera/kernels)"
           '
           version=$(docker run --rm tessera-dev:check tesserax --version)
           echo "$version"
           printf '%s\n' "$version" | grep -q "commit=$COMMIT"
           printf '%s\n' "$version" | grep -q "features=cuda"
+      # rocminfo, rocm-smi and amd-smi need a GPU to run.
+      - name: Check the ROCm tools in the image
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm tessera-dev:check bash -euo pipefail -c '
+            hipcc --version | grep -q "HIP version: 7\."
+            rocprofv3 --help > /dev/null
+            for t in rocminfo rocm-smi amd-smi; do [ "$(command -v "$t")" = "/opt/rocm/bin/$t" ]; done
+          '
       - if: env.PUBLISH == 'true'
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
