@@ -73,7 +73,7 @@ fn usage_part(line: &str) -> &str {
 
 /// Registered HTTP routes in deterministic order.
 fn routes_json() -> Value {
-    let mut routes: Vec<&'static Route> = ROUTES.iter().collect();
+    let mut routes: Vec<&'static Route> = ROUTES.iter().map(|r| &r.value).collect();
     routes.sort_by_key(|r| (r.path, r.method.unwrap_or("")));
     let mut list = Vec::with_capacity(routes.len());
     for r in routes {

@@ -41,7 +41,8 @@ use std::time::{Duration, Instant};
 use tessera_chat::{RenderOptions, ResponseParser};
 use tessera_engine::progress::{Event, Open, Unit};
 use tessera_engine::turns::Turns;
-pub use tessera_frontend_registry::scatter;
+#[doc(hidden)]
+pub use tessera_frontend_registry::register;
 pub use tessera_tasks::api::Model;
 use tessera_tasks::api::{Finish, Step, ToolChoice};
 use wire::{Detokenize, Messages, Tokenize};
@@ -739,23 +740,24 @@ pub struct Route {
     pub handle: fn(&RouteCtx) -> Option<Response>,
 }
 
-tessera_frontend_registry::adopt! {
-    pub static ROUTES: ByName<Route>, key |r| format!("{} {}", r.method.unwrap_or("*"), r.path);
+tessera_frontend_registry::registry! {
+    /// Every HTTP route, by method and path.
+    pub static ROUTES: ByName<Route>;
 }
 
 /// Registers an exact, counted, or prefix HTTP route.
 #[macro_export]
 macro_rules! endpoint {
-    (@add $method:expr, $path:literal, $workload:expr, $generation:expr, $handle:expr) => {
-        $crate::scatter! {
-            #[scatter($crate::ROUTES)]
-            static ROUTE: $crate::Route = $crate::Route {
+    (@add $key:expr, $method:expr, $path:literal, $workload:expr, $generation:expr, $handle:expr) => {
+        $crate::register! {
+            [$crate::ROUTES]: ByName<$crate::Route>,
+            $key => $crate::Route {
                 method: $method,
                 path: $path,
                 workload: $workload,
                 generation: $generation,
                 handle: $handle,
-            };
+            }
         }
     };
     (@exact $method:literal, $path:literal, $workload:expr, $generation:expr $(, $metric:literal, $help:literal)? => $handle:expr) => {
@@ -773,7 +775,7 @@ macro_rules! endpoint {
                 )?
                 Some(resp)
             }
-            $crate::endpoint!(@add Some($method), $path, $workload, $generation, call);
+            $crate::endpoint!(@add concat!($method, " ", $path), Some($method), $path, $workload, $generation, call);
         };
     };
     ($method:literal, $path:literal, system $(, $metric:literal, $help:literal)? => $handle:expr) => {
@@ -786,10 +788,10 @@ macro_rules! endpoint {
         $crate::endpoint!(@exact $method, $path, Some($workload), false $(, $metric, $help)? => $handle);
     };
     (prefix $path:literal, system => $handle:expr) => {
-        const _: () = { $crate::endpoint!(@add None, $path, None, false, $handle); };
+        const _: () = { $crate::endpoint!(@add concat!("* ", $path), None, $path, None, false, $handle); };
     };
     (prefix $path:literal, workload = $workload:literal => $handle:expr) => {
-        const _: () = { $crate::endpoint!(@add None, $path, Some($workload), false, $handle); };
+        const _: () = { $crate::endpoint!(@add concat!("* ", $path), None, $path, Some($workload), false, $handle); };
     };
 }
 
