@@ -109,13 +109,11 @@ fn mask_graph(heads: u64, queries: u64, keys: u64, kind: Mask) -> Graph {
         Dim::bounded(Rows, queries),
         Dim::fixed(Context, keys),
     ]);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Heads, Rows, Context], DType::F32),
-        }],
+    let (role, ty) = (
+        Role::Tokens,
+        TensorType::new([Heads, Rows, Context], DType::F32),
     );
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
     let masked = x.scale(1.0).mask(kind);
     m.finish([(Role::Logits, &masked)])
 }

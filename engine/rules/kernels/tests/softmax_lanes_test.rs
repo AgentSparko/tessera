@@ -29,15 +29,10 @@ fn softmax_graph(width: usize, silu: bool) -> Graph {
 
 /// `plan` matches the interpreter on each run.
 fn parity(g: &Graph, plan: &Plan, inp: &Tensor, tol: f32, label: &str) {
-    let want = run(g, &[], 0, std::slice::from_ref(inp)).unwrap();
+    let inp = std::slice::from_ref(inp);
+    let want = run(g, &[], 0, inp).unwrap();
     for settings in runs() {
-        let diff = gap(
-            plan.clone(),
-            &settings,
-            &[],
-            std::slice::from_ref(inp),
-            &want,
-        );
+        let diff = gap(plan.clone(), &settings, &[], inp, &want);
         assert!(diff < tol, "{label} diff={diff:e}");
     }
 }
@@ -60,10 +55,10 @@ fn lane_softmax_parity() {
         let inp = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
         let dev = Device::guess(&host()).favoring("lane_softmax");
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        let got = names(&plan);
         assert!(
-            plan.steps.iter().any(|s| s.kernel.name() == want_kernel),
-            "rows={rows} width={width}: expected {want_kernel}, got {:?}",
-            names(&plan)
+            got.contains(&want_kernel),
+            "rows={rows} width={width}: {got:?}"
         );
         parity(&g, &plan, &inp, 1e-5, &format!("rows={rows} width={width}"));
     }

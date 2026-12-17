@@ -8,7 +8,7 @@ use tessera_graph::DimName::{Context, Rows, Seqs, TopK};
 use tessera_graph::{Dim, Graph, Placement};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
-use tessera_rule_cases::testing::gap;
+use tessera_rule_cases::testing::{gap, has_step, rule_step};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{self, floats};
@@ -40,11 +40,8 @@ fn check_parity(rows: usize, width: usize, k: usize, data: Vec<f32>, want_kernel
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), want_kernel);
         let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
-        assert_eq!(
-            diff, 0.0,
-            "rows={rows} width={width} k={k} {:?}",
-            settings.backend
-        );
+        let backend = settings.backend;
+        assert_eq!(diff, 0.0, "rows={rows} width={width} k={k} {backend:?}");
     }
 }
 
@@ -267,33 +264,20 @@ fn take_narrow_parity() {
         let x = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut Noise(61)).unwrap();
         // Include out-of-range ids to verify zero fill.
         let ids_vec: Vec<u32> = (0..rows * picks)
-            .map(|i| {
-                if i % 7 == 0 {
-                    width as u32 + 5
-                } else {
-                    (i * 13 % width) as u32
-                }
-            })
+            .map(|i| if i % 7 == 0 { width + 5 } else { i * 13 % width } as u32)
             .collect();
         let ids = Tensor::u32(vec![rows, picks], ids_vec);
         let inputs = [x, ids];
         let want = run(&g, &[], 0, &inputs).unwrap();
         let dev = Device::guess(&host()).pinned(Pins::all(act).activations(act).outputs(out_form));
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "take")
-            .expect("take step");
-        assert!(!plan.steps.iter().any(|s| s.kernel.name() == "widen"));
-        assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
-        if let Source::Made(body) = step.kernel.source() {
-            let want_entry = match (act.name(), out_form.name()) {
-                ("f32", "f32") => "plan_take".into(),
-                (a, b) => format!("plan_take_{a}_{b}"),
-            };
-            assert_eq!(body.entry, want_entry);
-        }
+        assert!(!has_step(&plan, "widen") && !has_step(&plan, "narrow"));
+        let want_entry = match (act.name(), out_form.name()) {
+            ("f32", "f32") => "plan_take".into(),
+            (a, b) => format!("plan_take_{a}_{b}"),
+        };
+        let src = rule_step(&plan, "take", Some("take")).kernel.source();
+        assert_eq!(src.entry(), want_entry);
         for settings in runs() {
             let diff = gap(plan.clone(), &settings, &[], &inputs, &want);
             assert!(

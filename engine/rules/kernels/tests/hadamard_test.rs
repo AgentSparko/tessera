@@ -14,13 +14,8 @@ use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn hadamard_graph(width: u64) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 512), Dim::fixed(Hidden, width)]);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        }],
-    );
+    let (role, ty) = (Role::Tokens, TensorType::new([Rows, Hidden], DType::F32));
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
     // Double transform creates an internal activation edge for narrow pins.
     let mid = x.hadamard(128);
     let out = mid.hadamard(128);

@@ -138,22 +138,11 @@ fn opencl_text_renders() {
                 continue;
             };
             let text = body.text().bounded(Dialect::OpenCl, None);
-            assert!(
-                text.contains("kernel void"),
-                "{} lost its kernel",
-                step.kernel.name()
-            );
-            assert!(
-                text.contains(body.entry.as_str()),
-                "{} lost its entry",
-                step.kernel.name()
-            );
-            assert_eq!(
-                text.matches('{').count(),
-                text.matches('}').count(),
-                "{} braces unbalanced",
-                step.kernel.name()
-            );
+            let name = step.kernel.name();
+            assert!(text.contains("kernel void"), "{name} lost its kernel");
+            assert!(text.contains(body.entry.as_str()), "{name} lost its entry");
+            let (open, close) = (text.matches('{').count(), text.matches('}').count());
+            assert_eq!(open, close, "{name} braces unbalanced");
         }
     }
 }
@@ -161,14 +150,8 @@ fn opencl_text_renders() {
 fn verify_cast(cols: u64, rows: u64, form: &'static dyn Stored, tag: &str, tol: f32) {
     let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
     let ty = TensorType::new(vec![1u64.into(), Rows.into(), cols.into()], DType::F32);
-    let x = m.entry_many(
-        EntryKind::Forward,
-        &[Port {
-            role: Role::Tokens,
-            ty,
-        }],
-    )[0]
-    .clone();
+    let role = Role::Tokens;
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
     let taps = m.weight(
         &[PathSeg::Field("taps".into())],
         TensorType::new(vec![DimExpr::Const(cols), 1u64.into()], DType::F32),

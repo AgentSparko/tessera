@@ -803,7 +803,7 @@ impl Picked {
 }
 
 /// Accepts only `u32` outputs.
-pub(crate) fn u32_out<K>(_: &K, form: &dyn Stored) -> bool {
+pub fn u32_out<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == "u32"
 }
 

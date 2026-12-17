@@ -253,6 +253,12 @@ fn plus_one_rms_parity() {
     one_step(&g, 2, "block_add_norm1_save", 1);
 }
 
+/// The plan is one `pair_rms_concat` step.
+fn one_pair(plan: &tessera_lower::Plan) {
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].rule, "pair_rms_concat");
+}
+
 #[test]
 fn pair_rms_parity() {
     let device = gpu_device();
@@ -264,10 +270,7 @@ fn pair_rms_parity() {
         };
         let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
         let g = m.finish([(Role::Logits, &a.rms(1e-6).concat(&b.rms(1e-5)))]);
-        assert_parity(&g, rows, &device, 1e-5, |plan| {
-            assert_eq!(plan.steps.len(), 1);
-            assert_eq!(plan.steps[0].rule, "pair_rms_concat");
-        });
+        assert_parity(&g, rows, &device, 1e-5, one_pair);
     }
     let m = Model::new(vec![
         Dim::bounded(Rows, 64),
@@ -283,9 +286,6 @@ fn pair_rms_parity() {
     let sb = b.slice(1, 17u64, 1u64).reshape([Rows, Hidden]);
     let g = m.finish([(Role::Logits, &sa.rms(1e-6).concat(&sb.rms(1e-6)))]);
     for rows in [1u64, 16] {
-        assert_parity(&g, rows, &device, 1e-5, |plan| {
-            assert_eq!(plan.steps.len(), 1);
-            assert_eq!(plan.steps[0].rule, "pair_rms_concat");
-        });
+        assert_parity(&g, rows, &device, 1e-5, one_pair);
     }
 }

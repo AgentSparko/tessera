@@ -3,7 +3,8 @@
 use tessera_graph::Dim;
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_kernels as _;
-use tessera_lower::{Device, Source, lower};
+use tessera_lower::{Device, lower};
+use tessera_rule_cases::testing::rule_step;
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::floats;
 use tessera_trace::{EntryKind, Model, Role};
@@ -25,11 +26,8 @@ fn tile_launch_coverage() {
             dev.knobs.parse(&format!("view:{key}={value}")).unwrap();
         }
         let p = lower(&g, 0, &[], &dev).unwrap();
-        let step = p.steps.iter().find(|s| s.rule == "view").unwrap();
-        let Source::Made(body) = step.kernel.source() else {
-            panic!("expected generated view")
-        };
-        assert_eq!(body.entry, entry);
+        let step = rule_step(&p, "view", None);
+        assert_eq!(step.kernel.source().entry(), entry);
         assert!(
             matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == threads)
         );

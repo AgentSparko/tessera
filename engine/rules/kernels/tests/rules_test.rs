@@ -6,20 +6,20 @@ use tessera_linear as _;
 use tessera_tree_attn as _;
 
 use std::slice::from_ref;
-use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimName, Graph, NodeId, cut, verify};
+use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
+use tessera_graph::{DType, Dim, DimName, Graph, NodeId, TensorType, cut, verify};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_lower::{
     Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, Unsupported, View, Wants, lower,
     rules,
 };
-use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages};
+use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages, rule_step};
 use tessera_run::open;
 use tessera_run_device::testing::{host, lockstep, runs};
 use tessera_testkit::graphs::{self, floats, ids};
 use tessera_testkit::{Noise, fill, max_abs_diff};
-use tessera_trace::{Act, EntryKind, Model, Pairs, Role};
+use tessera_trace::{Act, EntryKind, Model, Norm, Pairs, Role, Vector, Weights, declare};
 
 const SIZES: [(DimName, u64); 3] = [(Seqs, 2), (Rows, 3), (Context, 5)];
 
@@ -55,7 +55,16 @@ fn gap(g: &Graph, inputs: &[Tensor], device: &Device, settings: &Settings) -> f3
     worst
 }
 
-fn port(role: Role, ty: tessera_graph::TensorType) -> tessera_trace::Port {
+/// A norm weight and bias.
+#[derive(Weights)]
+struct LnW {
+    #[shape(Hidden)]
+    w: Norm,
+    #[shape(Hidden)]
+    b: Vector,
+}
+
+fn port(role: Role, ty: TensorType) -> tessera_trace::Port {
     tessera_trace::Port { role, ty }
 }
 
@@ -68,15 +77,6 @@ fn ours() -> Vec<&'static tessera_lower::Rule> {
 
 /// Residual add, center, RMS norm and bias.
 fn layer_norm_graph(d: &[Dim], width: u64) -> Graph {
-    use tessera_graph::DimName::Hidden;
-    use tessera_trace::{Norm, Vector, Weights, declare};
-    #[derive(Weights)]
-    struct LnW {
-        #[shape(Hidden)]
-        w: Norm,
-        #[shape(Hidden)]
-        b: Vector,
-    }
     let mut dims = d.to_vec();
     dims.push(Dim::fixed(Hidden, width));
     let m = Model::new(dims);
@@ -262,8 +262,6 @@ fn limits_bar_kernels() {
 
 #[test]
 fn cast_wide_narrow_match() {
-    use tessera_graph::DimName::Hidden;
-    use tessera_lower::form::{FP8_FORM, Load};
     let forms: [(&'static dyn Load, f32); 3] =
         [(F32_FORM, 1e-5), (BF16_FORM, 2.0), (FP8_FORM, 4.0)];
     for width in [8u64, 5u64] {
@@ -298,12 +296,10 @@ fn cast_wide_narrow_match() {
                 }
                 let p_f = lower(&g_f32, 0, &[(Rows, 3)], &dev).unwrap();
                 assert_eq!(p_f.steps.len(), 1, "direct narrow cast_f32");
-                let tessera_lower::Source::Made(body) = p_f.steps[0].kernel.source() else {
-                    panic!("expected Made source");
-                };
-                assert_eq!(body.entry.contains("_x4"), width.is_multiple_of(4));
+                let entry = p_f.steps[0].kernel.source().entry().to_string();
+                assert_eq!(entry.contains("_x4"), width.is_multiple_of(4));
                 let diff = testing::gap(p_f, &settings, &[], from_ref(&inp_u), &want_f);
-                assert!(diff <= tol, "{} w={width}: {diff:e}", body.entry);
+                assert!(diff <= tol, "{entry} w={width}: {diff:e}");
             }
         }
     }
@@ -323,10 +319,8 @@ fn tables_keep_forms() {
 
 #[test]
 fn wide_kept_join_matches() {
-    use tessera_graph::DimName::{Context, HeadDim};
-    use tessera_graph::{Size, TensorType};
+    use tessera_graph::Size;
     use tessera_interp::{Store, run_kept};
-    use tessera_lower::form::{FP8_FORM, Load};
     use tessera_lower::kept::{self, Layout};
     let right_dim = tessera_graph::DimName::named("Right");
     let build = |left: u64, right: u64, both: bool| {
@@ -398,21 +392,14 @@ fn wide_kept_join_matches() {
                     let mut dev = Device::guess(&settings).pinned(pins);
                     dev.kept = layout;
                     let plan = lower(&g, 0, &sizes, &dev).unwrap();
-                    let kj = plan
-                        .steps
-                        .iter()
-                        .find(|s| s.kernel.name() == "kept_join")
-                        .unwrap();
-                    let tessera_lower::Source::Made(body) = kj.kernel.source() else {
-                        panic!("expected Made source");
-                    };
-                    assert_eq!(body.entry.contains("_x4_"), expect_x4, "{}", body.entry);
+                    let kj = rule_step(&plan, "view", Some("kept_join")).kernel.source();
+                    assert_eq!(kj.entry().contains("_x4_"), expect_x4, "{}", kj.entry());
                     assert!(plan.index_table.is_none());
                     let mut runner = open(plan, &settings).unwrap();
                     reverse_pages(&mut *runner).unwrap();
                     let got = runner.run(&views).unwrap();
                     let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
-                    assert!(diff < tol, "{left}+{right} {}: {diff:e}", body.entry);
+                    assert!(diff < tol, "{left}+{right} {}: {diff:e}", kj.entry());
                 }
             }
         }
@@ -431,7 +418,6 @@ fn stage_rules() {
 
 #[test]
 fn wide_strided_narrow_forms() {
-    use tessera_graph::DimName::Hidden;
     let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 16)]);
     let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
     let sliced = x.act(Act::Silu).slice(1, 4, 8);
@@ -446,11 +432,8 @@ fn wide_strided_narrow_forms() {
     ] {
         let pins = Pins::all(BF16_FORM).activations(BF16_FORM).outputs(out);
         let plan = lower(&g, 0, &[(Rows, 4)], &Device::default().pinned(pins)).unwrap();
-        let strided = plan.steps.iter().find(|s| s.rule == "view").unwrap();
-        let tessera_lower::Source::Made(body) = strided.kernel.source() else {
-            panic!("expected Made source")
-        };
-        assert_eq!(body.entry, entry);
+        let src = rule_step(&plan, "view", None).kernel.source();
+        assert_eq!(src.entry(), entry);
         if out.name() == "f32" {
             for settings in runs() {
                 let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
@@ -462,7 +445,6 @@ fn wide_strided_narrow_forms() {
 
 #[test]
 fn tiled_strided_unaligned() {
-    use tessera_graph::DimName::Hidden;
     let slice_entry = |full: u64, start: u64, width: u64, rows: u64| {
         let m = Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(Hidden, full)]);
         let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
@@ -523,11 +505,7 @@ fn kernel_launch_knobs() {
     let mut sm_dev = Device::default().on(gpu).favoring("softmax");
     sm_dev.knobs = knobs;
     let sm_tuned = lower(&wide, 0, &SIZES, &sm_dev).unwrap();
-    let step = sm_tuned
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "softmax")
-        .unwrap();
+    let step = rule_step(&sm_tuned, "softmax", Some("softmax"));
     assert!(matches!(
         step.launches()[0].shape,
         tessera_lower::Shape::Grid { threads: 64, .. }
@@ -537,14 +515,13 @@ fn kernel_launch_knobs() {
 /// Exact GELU and 2D/3D M-RoPE match the interpreter.
 #[test]
 fn gelu_and_mrope() {
-    use tessera_graph::{Shape, TensorType};
+    use tessera_graph::Shape;
     let mut noise = Noise(19);
     let cases = [
         (72u64, 2u64, 10_000.0f32, [18u32, 18, 0], false),
         (128u64, 3u64, 5_000_000.0f32, [24u32, 20, 20], true),
     ];
     for (width, axes, theta, sections, interleaved) in cases {
-        use tessera_trace::{Norm, Weights, declare};
         #[derive(Weights)]
         struct QkW {
             #[shape(HeadDim)]
@@ -606,15 +583,6 @@ fn gelu_and_mrope() {
 /// Fused layer norm and wide-row block norm match the interpreter.
 #[test]
 fn fused_layer_norm() {
-    use tessera_graph::DimName::Hidden;
-    use tessera_trace::{Norm, Vector, Weights, declare};
-    #[derive(Weights)]
-    struct LnW {
-        #[shape(Hidden)]
-        w: Norm,
-        #[shape(Hidden)]
-        b: Vector,
-    }
     let m = Model::new(vec![Dim::bounded(Rows, 4096), Dim::fixed(Hidden, 1152)]);
     let lw: LnW = declare(&m);
     let [a, b] = m.entry(
@@ -652,8 +620,7 @@ fn fused_layer_norm() {
 /// Fused slice-rope, sliced norm-rope and biased ln match.
 #[test]
 fn fused_slice_ln() {
-    use tessera_graph::DimName::Hidden;
-    use tessera_trace::{DType, DimExpr, Norm, Shape, TensorType, Vector, Weights, declare};
+    use tessera_trace::{DimExpr, Shape};
     #[derive(Weights)]
     struct W {
         #[shape(Hidden)]
@@ -807,7 +774,6 @@ fn lane_clip_matches() {
 
 #[test]
 fn join_bounds() {
-    use tessera_graph::DimName::Hidden;
     use tessera_lower::Shape;
     let dev = apple9("Apple M4 Pro");
     let build = |rows: u64, width: u64| {

@@ -4,8 +4,8 @@ use tessera_kernels as _;
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, Shape as GraphShape, TensorType};
-use tessera_lower::{Device, Plan, Shape, Source, lower};
-use tessera_rule_cases::testing::cuda_gpu;
+use tessera_lower::{Device, Plan, Shape, lower};
+use tessera_rule_cases::testing::{cuda_gpu, rule_step};
 use tessera_testkit::graphs::{self, floats};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -27,23 +27,15 @@ fn gpu_dev(rule: Option<&str>, spec: Option<&str>) -> Device {
 }
 
 fn rule_threads(plan: &Plan, rule: &str, kernel: Option<&str>) -> Option<usize> {
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.rule == rule && kernel.is_none_or(|k| s.kernel.name() == k))
-        .unwrap();
-    match step.launches()[0].shape {
+    match rule_step(plan, rule, kernel).launches()[0].shape {
         Shape::Grid { threads, .. } => Some(threads),
         Shape::Line(_) | Shape::Runtime(_) => None,
     }
 }
 
 fn step_entry(plan: &Plan, rule: &str) -> String {
-    let step = plan.steps.iter().find(|s| s.rule == rule).unwrap();
-    let Source::Made(body) = step.kernel.source() else {
-        panic!("expected Made source for {rule}");
-    };
-    body.entry
+    let src = rule_step(plan, rule, None).kernel.source();
+    src.entry().to_string()
 }
 
 /// Checks unset, plan-row hit, local-row miss, and chip miss.
@@ -162,11 +154,8 @@ fn stage_knobs_scoped() {
         m.finish([(Role::Logits, &x.center())])
     };
     let plan = lower(&sum_g, 0, &SIZES, &gpu_dev(Some("lane_sum"), None)).unwrap();
-    let step = plan.steps.iter().find(|s| s.rule == "lane_sum").unwrap();
-    let key = |p: &Plan| {
-        let step = p.steps.iter().find(|s| s.rule == "lane_sum").unwrap();
-        step.kernel.load_key().unwrap()
-    };
+    let step = rule_step(&plan, "lane_sum", None);
+    let key = |p: &Plan| rule_step(p, "lane_sum", None).kernel.load_key().unwrap();
     let base = key(&plan);
     let ahead = "lane_sum:ahead=2";
     check_scope(&sum_g, Some("lane_sum"), ahead, false, true, |p| {

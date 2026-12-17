@@ -13,7 +13,6 @@ pub mod gate_mm;
 mod gather;
 mod hadamard;
 mod l2_clip;
-pub mod lmhead;
 mod log_scale;
 mod mask;
 pub mod mean;
@@ -25,7 +24,6 @@ pub mod route;
 mod softmax;
 mod softmax_lanes;
 mod take;
-pub mod topk;
 mod view;
 
 pub use hadamard::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};

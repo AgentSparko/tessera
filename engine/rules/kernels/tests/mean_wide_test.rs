@@ -112,14 +112,19 @@ fn mix_join_expand() {
         noise.tensor(vec![rows, inner]),
         noise.tensor(vec![rows, ca + cb]),
     ];
-    let want = run(&g, &[], 0, &inputs).unwrap();
-    for settings in runs() {
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
-        let names = names(&plan);
-        assert!(names.contains(&"mix_join"), "{names:?}");
-        let diff = gap(plan, &settings, &[], &inputs, &want);
-        assert!(diff < 1e-4, "mix_join diff={diff:e}");
-    }
+    // Each run picks `kernel` and matches the interpreter.
+    let check = |g: &tessera_graph::Graph, inputs: &[Tensor], kernel: &str| {
+        let want = run(g, &[], 0, inputs).unwrap();
+        for settings in runs() {
+            let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
+            let names = names(&plan);
+            assert!(names.contains(&kernel), "{names:?}");
+            assert!(!names.contains(&"strided"), "expected zero-copy: {names:?}");
+            let diff = gap(plan, &settings, &[], inputs, &want);
+            assert!(diff < 1e-4, "{kernel} diff={diff:e}");
+        }
+    };
+    check(&g, &inputs, "mix_join");
 
     let m2 = Model::new(vec![
         Dim::bounded(Rows, 16),
@@ -151,15 +156,7 @@ fn mix_join_expand() {
         noise.tensor(vec![rows, 2, inner]),
         noise.tensor(vec![rows, queries, 2]),
     ];
-    let want2 = run(&g2, &[], 0, &inputs2).unwrap();
-    for settings in runs() {
-        let plan = lower(&g2, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
-        let names = names(&plan);
-        assert!(names.contains(&"mix_expand"), "{names:?}");
-        assert!(!names.contains(&"strided"), "expected zero-copy: {names:?}");
-        let diff = gap(plan, &settings, &[], &inputs2, &want2);
-        assert!(diff < 1e-4, "mix_expand + strided norm diff={diff:e}");
-    }
+    check(&g2, &inputs2, "mix_expand");
 }
 
 #[test]

@@ -9,7 +9,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, named};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::{gap, reverse_pages};
+use tessera_rule_cases::testing::{gap, reverse_pages, rule_step};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -122,15 +122,8 @@ fn kept_gather_wide_matches() {
                     device.kept = layout;
                     let plan =
                         lower(&g, 0, &[(Seqs, 4), (Rows, 6), (Context, 3)], &device).unwrap();
-                    let step = plan
-                        .steps
-                        .iter()
-                        .find(|s| s.kernel.name() == "kept_gather")
-                        .unwrap();
+                    let step = rule_step(&plan, "gather", Some("kept_gather"));
                     assert_eq!(step.write.form.name(), if bf_out { "bf16" } else { "f32" });
-                    let tessera_lower::Source::Made(body) = step.kernel.source() else {
-                        panic!()
-                    };
                     let suf = if feat.is_multiple_of(4) { "_x4" } else { "" };
                     let lnm = layout.name();
                     let want_entry = match (form.name(), bf_out) {
@@ -138,7 +131,7 @@ fn kept_gather_wide_matches() {
                         (f, false) => format!("plan_kept_gather{suf}_{lnm}_{f}"),
                         (f, true) => format!("plan_kept_gather{suf}_{lnm}_{f}_bf16"),
                     };
-                    assert_eq!(body.entry, want_entry);
+                    assert_eq!(step.kernel.source().entry(), want_entry);
                     assert!(plan.index_table.is_none());
                     let mut runner = open(plan, &settings).unwrap();
                     reverse_pages(&mut *runner).unwrap();
@@ -170,11 +163,8 @@ fn gather_vector_width() {
         let mut dev = Device::guess(&tessera_run_device::testing::host()).favoring("gather");
         dev.knobs.parse(&format!("gather:vector={vector}")).unwrap();
         let plan = lower(&g, 0, &[], &dev).unwrap();
-        let step = plan.steps.iter().find(|s| s.rule == "gather").unwrap();
-        let tessera_lower::Source::Made(body) = step.kernel.source() else {
-            panic!()
-        };
-        assert_eq!(body.entry, format!("plan_gather{suffix}"));
+        let step = rule_step(&plan, "gather", None);
+        assert_eq!(step.kernel.source().entry(), format!("plan_gather{suffix}"));
         let expected = 3 * width as usize / span;
         assert!(
             matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == expected)

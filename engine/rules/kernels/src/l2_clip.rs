@@ -1,6 +1,7 @@
 //! Rows longer than a threshold, shrunk to it. Generated.
 
 use crate::{AHEAD, WIDE, per_row};
+use tessera_codegen::ir::Body;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain};
@@ -136,7 +137,7 @@ fn l2_clip_vec16(
     shape = Shape::Line(self.rows),
     work = self.rows * 16,
     order = Order::PerConfig,
-    accepts = vec16_accepts,
+    accepts = clip_accepts(self.scaled, self.w_form, input, form),
     source = vec16_source,
     load = Some(vec16_load(self)),
     load_key = tessera_lower::load_key((
@@ -159,33 +160,40 @@ struct Vec16L2Clip {
     w_form: &'static dyn Stored,
 }
 
-fn vec16_accepts(k: &Vec16L2Clip, input: usize, form: &dyn Stored) -> bool {
+/// The scale, when fused, is the second input.
+fn clip_accepts(scaled: bool, w_form: &dyn Stored, input: usize, form: &dyn Stored) -> bool {
     match input {
-        1 if k.scaled => form.name() == k.w_form.name(),
+        1 if scaled => form.name() == w_form.name(),
         _ => !form.narrow(),
     }
 }
 
-fn vec16_body(k: &Vec16L2Clip) -> tessera_codegen::ir::Body {
-    let mut body = l2_clip_vec16_ir(k.w_form, k.scaled, k.log_scaled);
-    if !k.scaled {
-        body.params
-            .retain(|p| p.name() != "w" && p.name() != "period");
-    }
-    if !k.log_scaled {
-        body.params.retain(|p| {
-            p.name() != "positions"
-                && p.name() != "per"
-                && p.name() != "floor"
-                && p.name() != "alpha"
-        });
-    }
+/// Drops the parameters of an unfused scale or `log_scale`.
+fn clip_params(mut body: Body, scaled: bool, log_scaled: bool) -> Body {
+    let unused: &[&str] = match (scaled, log_scaled) {
+        (true, true) => &[],
+        (false, true) => &["w", "period"],
+        (true, false) => &["positions", "per", "floor", "alpha"],
+        (false, false) => &["w", "period", "positions", "per", "floor", "alpha"],
+    };
+    body.params.retain(|p| !unused.contains(&p.name()));
     body
+}
+
+/// Reads of the fused scale and positions.
+fn clip_reads(reads: &mut Vec<f64>, scale: Option<usize>, positions: Option<usize>) {
+    reads.extend(scale.map(|bytes| bytes as f64));
+    reads.extend(positions.map(|n| (4 * n) as f64));
+}
+
+fn vec16_body(k: &Vec16L2Clip) -> Body {
+    let body = l2_clip_vec16_ir(k.w_form, k.scaled, k.log_scaled);
+    clip_params(body, k.scaled, k.log_scaled)
 }
 
 fn clip_source(
     base: &str,
-    body: tessera_codegen::ir::Body,
+    body: Body,
     scaled: bool,
     log_scaled: bool,
     w_form: &dyn Stored,
@@ -229,12 +237,9 @@ fn vec16_load(k: &Vec16L2Clip) -> Load {
     let body = vec16_body(k);
     let all = 4.0 * (k.rows * 16) as f64;
     let mut reads = vec![all];
-    if k.scaled {
-        reads.push(k.w_form.bytes(k.period * 16) as f64);
-    }
-    if k.log_scaled {
-        reads.push((4 * k.rows.div_ceil(k.per.max(1))) as f64);
-    }
+    let scale = k.scaled.then(|| k.w_form.bytes(k.period * 16));
+    let positions = k.log_scaled.then(|| k.rows.div_ceil(k.per.max(1)));
+    clip_reads(&mut reads, scale, positions);
     Load {
         threads: k.rows,
         group: 256,
@@ -339,7 +344,7 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
     needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
-    accepts = lane_accepts,
+    accepts = clip_accepts(self.scaled, self.w_form, input, form),
     source = lane_source,
     load = Some(lane_load(self)),
     load_key = tessera_lower::load_key((
@@ -371,32 +376,13 @@ impl LaneL2Clip {
     }
 }
 
-fn lane_accepts(k: &LaneL2Clip, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 if k.scaled => form.name() == k.w_form.name(),
-        _ => !form.narrow(),
-    }
-}
-
-fn lane_body(k: &LaneL2Clip) -> tessera_codegen::ir::Body {
+fn lane_body(k: &LaneL2Clip) -> Body {
     let lanes = k.lanes as u32;
-    let mut body = match k.cached() {
+    let body = match k.cached() {
         true => l2_clip_lanes_ir::<WIDE, true>(lanes, k.w_form, k.scaled, k.log_scaled, AHEAD),
         false => l2_clip_lanes_ir::<WIDE, false>(lanes, k.w_form, k.scaled, k.log_scaled, AHEAD),
     };
-    if !k.scaled {
-        body.params
-            .retain(|p| p.name() != "w" && p.name() != "period");
-    }
-    if !k.log_scaled {
-        body.params.retain(|p| {
-            p.name() != "positions"
-                && p.name() != "per"
-                && p.name() != "floor"
-                && p.name() != "alpha"
-        });
-    }
-    body
+    clip_params(body, k.scaled, k.log_scaled)
 }
 
 fn lane_source(k: &LaneL2Clip) -> Source {
@@ -433,12 +419,9 @@ fn lane_load(k: &LaneL2Clip) -> Load {
         true => vec![all],
         false => vec![all, all],
     };
-    if k.scaled {
-        reads.push(k.w_form.bytes(k.period * k.width) as f64);
-    }
-    if k.log_scaled {
-        reads.push((4 * k.rows.div_ceil(k.per.max(1))) as f64);
-    }
+    let scale = k.scaled.then(|| k.w_form.bytes(k.period * k.width));
+    let positions = k.log_scaled.then(|| k.rows.div_ceil(k.per.max(1)));
+    clip_reads(&mut reads, scale, positions);
     Load {
         threads: k.rows * k.lanes,
         group: 256,
