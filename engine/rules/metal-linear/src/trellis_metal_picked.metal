@@ -764,3 +764,25 @@ TM_PICKMIX_PF_BOOK(pmul1x, TM_BOOK_PMUL1X)
 TM_PICKMIX_PF_BOOK(pmul1xf16, TM_BOOK_PMUL1X_F16)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf16_gen, 2u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf32_gen, 4u)
+
+// Fused GeGLU-tanh and half4 input transform for prefill.
+kernel void tm_turn_in_geglu(
+    device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+    device const float *suh [[buffer(2)]], device half4 *out [[buffer(3)]],
+    constant uint &m [[buffer(4)]], constant uint &k [[buffer(5)]],
+    constant uint &flags [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint simd = tid >> 5u, lane = tid & 31u, row = tg.y * 8u + simd, blk = tg.x;
+    if (blk >= (k >> 7u)) return;
+    uint col = (blk << 7u) + (lane << 2u);
+    if (row >= m) {
+        if (flags & 2u) out[(ulong(row) * k + col) >> 2u] = half4(0.0h);
+        return;
+    }
+    ulong off = ulong(row) * k + col;
+    float4 gv = tm_load_x4(gate, off, (flags & 4u) != 0u);
+    float4 uv = tm_load_x4(up, off, (flags & 8u) != 0u);
+    float4 xv = tm_epi_act4(gv, 4u) * uv;
+    if (flags & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+    out[off >> 2u] = half4(xv);
+}

@@ -48,9 +48,18 @@ fn dense_graph_shape(mode: u8, inp: usize, out: usize) -> Graph {
         let y = if mode == 4 { mm.add_vector(&w.sv) } else { mm };
         return m.finish([(Role::Logits, &y)]);
     }
-    let turned = x.mul_vector(&w.su).hadamard(128).matmul(&w.w).hadamard(128);
+    let src = if mode == 8 {
+        x.act(Act::GeluTanh).mul(&x)
+    } else {
+        x.clone()
+    };
+    let turned = src
+        .mul_vector(&w.su)
+        .hadamard(128)
+        .matmul(&w.w)
+        .hadamard(128);
     let y = match mode {
-        1 => turned.mul_vector(&w.sv),
+        1 | 8 => turned.mul_vector(&w.sv),
         3 => turned.add_vector(&w.sv),
         5 => turned.mul_vector(&w.sv).add_vector(&w.sv).act(Act::Gelu),
         6 => turned.mul_vector(&w.sv).act(Act::GeluTanh),
@@ -403,9 +412,17 @@ fn knobs_tuned_parity() {
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);
     check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
+    check(
+        p3,
+        8,
+        40,
+        INP,
+        &k64,
+        &["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"],
+    );
     // Native bf16 inputs and outputs across decode and prefill.
     let f4 = "trellis_k4_mul1";
-    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64)] {
+    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64), (8, 64)] {
         check(f4, mode, rows, INP, &[], &[]);
     }
     check(f4, 1, 1, 512, &["splits=2"], &[]);

@@ -1,8 +1,8 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
 use crate::trellis_picked_sk::{
-    MetalReduce, MetalTurnIn, PickedTrellisMetal, bf16_flag, find_unscaled, io, split_k_picked,
-    split_way, why_picked,
+    MetalReduce, MetalTurnIn, PickedTrellisMetal, bf16_flag, find_geglu, find_unscaled, io,
+    split_k_picked, split_way, turn_in_reads, why_picked,
 };
 use crate::trellis_tensor::{
     TX_THREADS, dense_source, dense_tx_bm, mma_flops, pick_turn_draft, tensor_way, tx_in_bytes,
@@ -55,6 +55,7 @@ tessera_kernel_registry::knob_table! {
     tx_tile_goal = 64, knob 1..=512;
     a8 = 0, knob 0..=1;
     a8_scale = 0, knob 0..=1;
+    geglu = 1, knob 0..=1;
 }
 
 tessera_kernel_registry::knob_table! {
@@ -420,13 +421,14 @@ impl TrellisMetal {
         }
     }
 
-    fn turn_in(&self, swiz: bool, pad: usize) -> MetalTurnIn {
+    fn turn_in(&self, swiz: bool, pad: usize, geglu: Option<[bool; 2]>) -> MetalTurnIn {
         MetalTurnIn {
             shape: [self.shape[0], self.shape[2]],
             turned: self.turned_in,
             swiz,
             pad,
-            x_bf16: self.x_bf16,
+            x_bf16: geglu.map_or(self.x_bf16, |g| g[0]),
+            up_bf16: geglu.map(|g| g[1]),
         }
     }
 
@@ -450,14 +452,11 @@ fn build_drafts(
     [x, w]: [T; 2],
     [suh, svh]: [Option<T>; 2],
     bias: Option<T>,
+    geglu: Option<([T; 2], [bool; 2])>,
 ) -> Vec<Draft> {
     let [m, n, k] = t.shape;
     let splits = t.splits;
-    let in_reads: Vec<Read> = [Some(x), suh]
-        .into_iter()
-        .flatten()
-        .map(Read::Node)
-        .collect();
+    let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, geglu.filter(|_| m > t.mid_rows));
     let tail: Vec<Read> = [svh, bias].into_iter().flatten().map(Read::Node).collect();
     let m_reads: Vec<Read> = [Read::Draft(0), Read::Node(w)]
         .into_iter()
@@ -465,7 +464,7 @@ fn build_drafts(
         .collect();
     let mut out = if m <= 8 || m > t.mid_rows {
         let swiz = m <= 8;
-        let d0 = Draft::new(t.turn_in(swiz, 0), in_reads.clone(), (m * k) / 2);
+        let d0 = Draft::new(t.turn_in(swiz, 0, g_flags), in_reads.clone(), (m * k) / 2);
         if splits > 1 {
             let r_reads = std::iter::once(Read::Draft(1)).chain(tail);
             vec![
@@ -503,7 +502,12 @@ fn build_drafts(
             splits: 1,
             ..t.after_turn(true)
         };
-        out.push(tx_rows(t.turn_in(false, tx_bm), in_reads, t.a8));
+        let (tx_in, tx_fl) = if t.a8 != 0 {
+            (plain_reads, None)
+        } else {
+            (in_reads, g_flags)
+        };
+        out.push(tx_rows(t.turn_in(false, tx_bm, tx_fl), tx_in, t.a8));
         out.push(Draft::new(tx_mm, m_reads, m * n).choice(1));
     }
     out
@@ -524,7 +528,10 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         a8,
         ..TrellisMetal::new(&s, tune, split_k(tune, m, n, k))
     };
-    build_drafts(kernel, tx_bm, s.xw, s.turn, s.bias)
+    let geglu = (tune.geglu() != 0)
+        .then(|| find_geglu(tree, s.xw[0]))
+        .flatten();
+    build_drafts(kernel, tx_bm, s.xw, s.turn, s.bias, geglu)
 }
 
 #[derive(Clone, Copy)]
@@ -558,7 +565,7 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
     let [p_suh, p_svh] = p.turn;
     let first = TrellisMetal::new(&p, tune, 1);
     let d0 = Draft::new(
-        first.turn_in(false, 0),
+        first.turn_in(false, 0, None),
         [Some(p.xw[0]), p_suh].into_iter().flatten().map(Read::Node),
         (p.shape[0] * p.shape[2]) / 2,
     );
