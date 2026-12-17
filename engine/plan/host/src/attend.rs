@@ -221,6 +221,9 @@ mod arch {
 }
 
 #[cfg(target_arch = "x86_64")]
+pub(crate) use arch::hsum256;
+
+#[cfg(target_arch = "x86_64")]
 mod arch {
     use super::*;
     use std::arch::x86_64::*;
@@ -247,7 +250,7 @@ mod arch {
     }
 
     #[inline(always)]
-    unsafe fn hsum256(v: __m256) -> f32 {
+    pub(crate) unsafe fn hsum256(v: __m256) -> f32 {
         // SAFETY: caller enables AVX2.
         unsafe {
             let lo = _mm256_castps256_ps128(v);

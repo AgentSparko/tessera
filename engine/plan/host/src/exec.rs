@@ -884,15 +884,15 @@ pub fn run(
     precision: Precision,
 ) {
     assert_eq!(args.len(), body.params.len(), "one argument per parameter");
-    if body.entry == "cpu_trellis_a8" {
-        crate::trellis_a8::exec_run(args, buffers);
-        return;
+    match body.entry.as_str() {
+        "cpu_trellis_a8" => return crate::trellis_a8::exec_run(args, buffers),
+        "cpu_hadamard" => return crate::hadamard::exec_hadamard(args, buffers),
+        "cpu_rms_norm" => return crate::norm_rope::exec_rms(args, buffers),
+        "cpu_add_rms_norm" => return crate::norm_rope::exec_add_rms(args, buffers),
+        "cpu_rope" => return crate::norm_rope::exec_rope(args, buffers),
+        _ => {}
     }
     let mut named = Vec::with_capacity(body.params.len());
-    if body.entry == "cpu_hadamard" {
-        crate::hadamard::exec_hadamard(args, buffers);
-        return;
-    }
     let mut helpers = Vec::new();
     for (param, arg) in body.params.iter().zip(args) {
         if let Param::Buffer { form, .. } = param {

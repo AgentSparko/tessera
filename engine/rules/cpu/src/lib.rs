@@ -8,6 +8,7 @@ mod dwconv;
 mod hadamard;
 mod near;
 mod norm;
+mod rope;
 mod softmax;
 mod trellis;
 mod view;

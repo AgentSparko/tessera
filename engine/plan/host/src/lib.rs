@@ -10,6 +10,11 @@ mod intrinsic {
 pub mod lockstep;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+pub mod norm_rope;
+#[cfg(target_arch = "aarch64")]
+mod norm_rope_neon;
+#[cfg(target_arch = "x86_64")]
+mod norm_rope_x86;
 pub mod ops;
 mod simd;
 pub mod trellis_a8;
@@ -22,5 +27,7 @@ mod trellis_x86;
 mod exec_test;
 #[cfg(test)]
 mod lockstep_test;
+#[cfg(test)]
+mod norm_rope_test;
 #[cfg(test)]
 mod simd_test;

@@ -5,6 +5,7 @@ mod expr;
 #[cfg(test)]
 mod lib_test;
 mod lower;
+mod norm_rope;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;

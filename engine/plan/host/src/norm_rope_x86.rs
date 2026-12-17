@@ -1,0 +1,203 @@
+//! x86_64 AVX2+FMA kernels for RMSNorm, add+RMSNorm, and RoPE.
+
+use crate::attend::hsum256;
+use crate::norm_rope::{
+    COS_C1, COS_C2, COS_C3, COS_C4, FRAC_2_PI, PI2_HI, PI2_LO, PI2_MID, SIN_C1, SIN_C2, SIN_C3,
+};
+use std::arch::x86_64::*;
+use std::sync::OnceLock;
+
+pub(crate) fn has_avx2() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn sum_sq_avx2(x: &[f32]) -> f32 {
+    let n = x.len();
+    let whole16 = n & !15;
+    let whole8 = n & !7;
+    let xp = x.as_ptr();
+    // SAFETY: AVX2+FMA enabled and `x` holds `n` floats.
+    let mut s = unsafe {
+        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let mut i = 0;
+        while i < whole16 {
+            let v0 = _mm256_loadu_ps(xp.add(i));
+            let v1 = _mm256_loadu_ps(xp.add(i + 8));
+            a0 = _mm256_fmadd_ps(v0, v0, a0);
+            a1 = _mm256_fmadd_ps(v1, v1, a1);
+            i += 16;
+        }
+        if i < whole8 {
+            let v0 = _mm256_loadu_ps(xp.add(i));
+            a0 = _mm256_fmadd_ps(v0, v0, a0);
+        }
+        hsum256(_mm256_add_ps(a0, a1))
+    };
+    for &v in &x[whole8..n] {
+        s = v.mul_add(v, s);
+    }
+    s
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn add_sum_sq_avx2(a: &[f32], b: &[f32], dst: &mut [f32]) -> f32 {
+    let n = a.len();
+    let whole16 = n & !15;
+    let whole8 = n & !7;
+    let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: AVX2+FMA enabled and slices hold `n` floats.
+    let mut s = unsafe {
+        let (mut s0, mut s1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let mut i = 0;
+        while i < whole16 {
+            let u0 = _mm256_add_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
+            let u1 = _mm256_add_ps(
+                _mm256_loadu_ps(ap.add(i + 8)),
+                _mm256_loadu_ps(bp.add(i + 8)),
+            );
+            _mm256_storeu_ps(dp.add(i), u0);
+            _mm256_storeu_ps(dp.add(i + 8), u1);
+            s0 = _mm256_fmadd_ps(u0, u0, s0);
+            s1 = _mm256_fmadd_ps(u1, u1, s1);
+            i += 16;
+        }
+        if i < whole8 {
+            let u0 = _mm256_add_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
+            _mm256_storeu_ps(dp.add(i), u0);
+            s0 = _mm256_fmadd_ps(u0, u0, s0);
+        }
+        hsum256(_mm256_add_ps(s0, s1))
+    };
+    for i in whole8..n {
+        let u = a[i] + b[i];
+        dst[i] = u;
+        s = u.mul_add(u, s);
+    }
+    s
+}
+
+crate::norm_rope::impl_scale_row!(
+    scale_row_avx2,
+    "avx2,fma",
+    8,
+    _mm256_set1_ps,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_add_ps,
+    _mm256_mul_ps
+);
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn fill_sincos_avx2(pos: u32, inv_f32: &[f32], cos: &mut [f32], sin: &mut [f32]) {
+    let n = inv_f32.len();
+    let whole = n & !7;
+    let (fp, cp, sp) = (inv_f32.as_ptr(), cos.as_mut_ptr(), sin.as_mut_ptr());
+    // SAFETY: AVX2+FMA enabled and slices hold `n` floats.
+    unsafe {
+        let pv = _mm256_set1_ps(pos as f32);
+        let k2pi = _mm256_set1_ps(FRAC_2_PI);
+        let p_hi = _mm256_set1_ps(PI2_HI);
+        let p_mid = _mm256_set1_ps(PI2_MID);
+        let p_lo = _mm256_set1_ps(PI2_LO);
+        let one = _mm256_set1_ps(1.0);
+        let m1 = _mm256_set1_epi32(1);
+        let m2 = _mm256_set1_epi32(2);
+        let z = _mm256_setzero_si256();
+        let sign_bit = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+        let mut i = 0;
+        while i < whole {
+            let x = _mm256_mul_ps(pv, _mm256_loadu_ps(fp.add(i)));
+            let q = _mm256_round_ps::<0x08>(_mm256_mul_ps(x, k2pi));
+            let qi = _mm256_cvtps_epi32(q);
+            let r = _mm256_fnmadd_ps(
+                q,
+                p_lo,
+                _mm256_fnmadd_ps(q, p_mid, _mm256_fnmadd_ps(q, p_hi, x)),
+            );
+            let r2 = _mm256_mul_ps(r, r);
+            let spoly = _mm256_fmadd_ps(r2, _mm256_set1_ps(SIN_C3), _mm256_set1_ps(SIN_C2));
+            let spoly = _mm256_fmadd_ps(r2, spoly, _mm256_set1_ps(SIN_C1));
+            let sv = _mm256_fmadd_ps(_mm256_mul_ps(r, r2), spoly, r);
+            let cpoly = _mm256_fmadd_ps(r2, _mm256_set1_ps(COS_C4), _mm256_set1_ps(COS_C3));
+            let cpoly = _mm256_fmadd_ps(r2, cpoly, _mm256_set1_ps(COS_C2));
+            let cpoly = _mm256_fmadd_ps(r2, cpoly, _mm256_set1_ps(COS_C1));
+            let cv = _mm256_fmadd_ps(r2, cpoly, one);
+            let swap = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(qi, m1), m1));
+            let s_sel = _mm256_blendv_ps(sv, cv, swap);
+            let c_sel = _mm256_blendv_ps(cv, sv, swap);
+            let s_neg = _mm256_and_ps(
+                _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(qi, m2), z)),
+                sign_bit,
+            );
+            let c_neg = _mm256_and_ps(
+                _mm256_castsi256_ps(_mm256_cmpgt_epi32(
+                    _mm256_and_si256(_mm256_add_epi32(qi, m1), m2),
+                    z,
+                )),
+                sign_bit,
+            );
+            _mm256_storeu_ps(cp.add(i), _mm256_xor_ps(c_sel, c_neg));
+            _mm256_storeu_ps(sp.add(i), _mm256_xor_ps(s_sel, s_neg));
+            i += 8;
+        }
+    }
+    for i in whole..n {
+        let (sn, cs) = (pos as f32 * inv_f32[i]).sin_cos();
+        cos[i] = cs;
+        sin[i] = sn;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn rotate_halves_avx2(row: &mut [f32], cos: &[f32], sin: &[f32], half: usize) {
+    let n = cos.len();
+    let whole16 = n & !15;
+    let whole8 = n & !7;
+    let (op, cp, sp) = (row.as_mut_ptr(), cos.as_ptr(), sin.as_ptr());
+    // SAFETY: AVX2+FMA enabled and `row` holds `half + n` floats.
+    unsafe {
+        let mut i = 0;
+        while i < whole16 {
+            let x0a = _mm256_loadu_ps(op.add(i));
+            let x1a = _mm256_loadu_ps(op.add(half + i));
+            let ca = _mm256_loadu_ps(cp.add(i));
+            let sa = _mm256_loadu_ps(sp.add(i));
+            let x0b = _mm256_loadu_ps(op.add(i + 8));
+            let x1b = _mm256_loadu_ps(op.add(half + i + 8));
+            let cb = _mm256_loadu_ps(cp.add(i + 8));
+            let sb = _mm256_loadu_ps(sp.add(i + 8));
+            _mm256_storeu_ps(op.add(i), _mm256_fnmadd_ps(x1a, sa, _mm256_mul_ps(x0a, ca)));
+            _mm256_storeu_ps(
+                op.add(half + i),
+                _mm256_fmadd_ps(x1a, ca, _mm256_mul_ps(x0a, sa)),
+            );
+            _mm256_storeu_ps(
+                op.add(i + 8),
+                _mm256_fnmadd_ps(x1b, sb, _mm256_mul_ps(x0b, cb)),
+            );
+            _mm256_storeu_ps(
+                op.add(half + i + 8),
+                _mm256_fmadd_ps(x1b, cb, _mm256_mul_ps(x0b, sb)),
+            );
+            i += 16;
+        }
+        if i < whole8 {
+            let x0 = _mm256_loadu_ps(op.add(i));
+            let x1 = _mm256_loadu_ps(op.add(half + i));
+            let c = _mm256_loadu_ps(cp.add(i));
+            let s = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(op.add(i), _mm256_fnmadd_ps(x1, s, _mm256_mul_ps(x0, c)));
+            _mm256_storeu_ps(
+                op.add(half + i),
+                _mm256_fmadd_ps(x1, c, _mm256_mul_ps(x0, s)),
+            );
+        }
+    }
+    for i in whole8..n {
+        let (x0, x1, c, s) = (row[i], row[half + i], cos[i], sin[i]);
+        row[i] = x0 * c - x1 * s;
+        row[half + i] = x0 * s + x1 * c;
+    }
+}

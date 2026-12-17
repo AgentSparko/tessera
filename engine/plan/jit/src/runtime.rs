@@ -850,6 +850,9 @@ pub(crate) fn native_entry(body: &tessera_codegen::ir::Body) -> Option<Entry> {
     match body.entry.as_str() {
         "cpu_hadamard" => Some(cpu_hadamard_entry),
         "cpu_trellis_a8" => Some(crate::trellis_a8::cpu_trellis_a8),
+        "cpu_rms_norm" => Some(crate::norm_rope::cpu_rms_norm),
+        "cpu_add_rms_norm" => Some(crate::norm_rope::cpu_add_rms_norm),
+        "cpu_rope" => Some(crate::norm_rope::cpu_rope),
         _ => None,
     }
 }
