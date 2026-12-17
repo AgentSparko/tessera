@@ -268,6 +268,8 @@ fn repacks_head_and_body() {
     }
     let nat = repack_weights(toy(), Some("mxfp8"), Some("native"), &p1, ep).unwrap();
     assert_eq!(forms(&nat, [&head, &q, &dn]), ["bf16", "mxfp8", "mxfp8"]);
+    let q8 = repack_weights(toy(), Some("q8_0"), Some("native"), &p1, ep).unwrap();
+    assert_eq!(forms(&q8, [&head, &q, &dn]), ["bf16", "q8_0", "q8_0"]);
     let g = toy().graph;
     let tags = g.weights.iter().map(|w| w.path == dn).collect();
     let fp8 = bundle_of(g, Weights::Streamed(Box::new(NoStream(tags))));
