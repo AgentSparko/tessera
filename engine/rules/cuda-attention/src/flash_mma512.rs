@@ -25,7 +25,10 @@ tessera_kernel_registry::knob_table! {
 
 tessera_kernel_registry::knob_table! {
     kernel "flash_mma512" as Flash512MmaTune;
+    block_keys = 16, knob 16..=64;
     min_blocks, knob 1..=2, unset;
+    block_keys = 32, chip "sm_120";
+    block_keys = 32, chip "sm_121";
 }
 
 fn split_d(width: usize) -> usize {
@@ -115,7 +118,7 @@ fn check_width(tree: &Tree, at: T, width: usize) -> Option<Result<Vec<Draft>, St
         )
     } else {
         let tune = Flash512MmaTune::at(&tree.knobs, target);
-        (8, 16, tune.min_blocks().map(|v| v as u32))
+        (8, tune.block_keys(), tune.min_blocks().map(|v| v as u32))
     };
     let sd = split_d(width);
     let chunks = width / 8;
