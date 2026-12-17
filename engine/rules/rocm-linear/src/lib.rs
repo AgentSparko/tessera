@@ -37,3 +37,5 @@ pub(crate) fn rocm_source(
 pub(crate) fn reduce_accepts<K>(_: &K, input: usize, form: &dyn Stored) -> bool {
     form.name() == if input == 1 { "u32" } else { "f32" }
 }
+
+pub(crate) const ROCMFPX_CUH: (&str, &str) = ("rocmfpx.cuh", include_str!("rocmfpx.cuh"));

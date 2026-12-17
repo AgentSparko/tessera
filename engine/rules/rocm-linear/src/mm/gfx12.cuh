@@ -26,6 +26,76 @@ TESSERA_FN void fetch_x_fast(const float* __restrict__ x, float4 rx[BM / (NT / (
     }
 }
 
+typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+TESSERA_FN uint2 i8x4_to_f16x4(u32 p, _Float16 h) {
+    f16x2 s2 = {h, h};
+    f16x2 a = f16x2{_Float16(static_cast<signed char>(p & 0xFFu)), _Float16(static_cast<signed char>((p >> 8u) & 0xFFu))} * s2;
+    f16x2 b = f16x2{_Float16(static_cast<signed char>((p >> 16u) & 0xFFu)), _Float16(static_cast<signed char>(p >> 24u))} * s2;
+    return make_uint2(__builtin_bit_cast(u32, a), __builtin_bit_cast(u32, b));
+}
+// KIND: 0=int4, 1=q4_0, 2=fp4, 3=fast, 4=fp2.
+template <u32 KIND>
+TESSERA_FN void fetch_blk_one(const u8* __restrict__ w, u32 col, u32 g, u32 ng, uint4& rw_q, u16& rw_sc) {
+    constexpr u32 BLK = (KIND == 4u) ? 10u : (KIND == 3u ? 17u : 18u);
+    const u8* bp = w + (u64(col) * ng + g) * BLK;
+    if constexpr (KIND <= 1u) { rw_sc = *reinterpret_cast<const u16*>(bp); __builtin_memcpy(&rw_q, bp + 2u, 16u); }
+    else if constexpr (KIND == 4u) {
+        u32 q0, q1; __builtin_memcpy(&q0, bp, 4u); __builtin_memcpy(&q1, bp + 4u, 4u);
+        rw_q = make_uint4(q0, q1, 0u, 0u); rw_sc = u16(bp[8u]) | (u16(bp[9u]) << 8u);
+    } else {
+        __builtin_memcpy(&rw_q, bp, 16u);
+        rw_sc = (KIND == 2u) ? (u16(bp[16u]) | (u16(bp[17u]) << 8u)) : u16(bp[16u]);
+    }
+}
+template <u32 KIND>
+TESSERA_FN void unpack_int4_lds(uint4 rw_q, u16 rw_sc, _Float16* row_dst, u32 k0, u32 rsw) {
+    auto st4 = [&](u32 o, u32 a, u32 b, u32 c, u32 d) {
+        *reinterpret_cast<uint4*>(&row_dst[(k0 + o) ^ rsw]) = make_uint4(a, b, c, d);
+    };
+    u32 ws[4] = {rw_q.x, rw_q.y, rw_q.z, rw_q.w};
+    if constexpr (KIND >= 2u) {
+        _Float16 h0 = _Float16(rocm_ue4m3(rw_sc & 0xFFu));
+        _Float16 h1 = (KIND == 3u) ? h0 : _Float16(rocm_ue4m3(rw_sc >> 8u));
+        uint2 lo[4], hi[4];
+#pragma unroll
+        for (u32 q = 0u; q < 4u; q++) {
+            if constexpr (KIND == 4u) {
+                lo[q] = i8x4_to_f16x4(rocmfp2_unpack4_i8((rw_q.x >> (q * 8u)) & 0xFFu), h0);
+                hi[q] = i8x4_to_f16x4(rocmfp2_unpack4_i8((rw_q.y >> (q * 8u)) & 0xFFu), h1);
+            } else {
+                uint2 lh = rocmfp4_unpack8_i8(ws[q]);
+                lo[q] = i8x4_to_f16x4(lh.x, h0); hi[q] = i8x4_to_f16x4(lh.y, h1);
+            }
+        }
+        st4(0u, lo[0].x, lo[0].y, lo[1].x, lo[1].y); st4(8u, lo[2].x, lo[2].y, lo[3].x, lo[3].y);
+        st4(16u, hi[0].x, hi[0].y, hi[1].x, hi[1].y); st4(24u, hi[2].x, hi[2].y, hi[3].x, hi[3].y);
+        return;
+    }
+    _Float16 hsc = __builtin_bit_cast(_Float16, rw_sc);
+    f16x2 hsc2 = {hsc, hsc}, bias = {_Float16(1032.0f), _Float16(1032.0f)};
+    auto sc2 = [&](u32 b) -> u32 { return __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, b) - bias) * hsc2); };
+    u32 lo_p[8], hi_p[8];
+#pragma unroll
+    for (u32 q = 0u; q < 4u; q++) {
+        u32 w4 = ws[q];
+        u32 s0 = sc2((w4 & 0x000F000Fu) | 0x64006400u), s1 = sc2(((w4 >> 4u) & 0x000F000Fu) | 0x64006400u);
+        u32 s2 = sc2(((w4 >> 8u) & 0x000F000Fu) | 0x64006400u), s3 = sc2(((w4 >> 12u) & 0x000F000Fu) | 0x64006400u);
+        if constexpr (KIND == 1u) {
+            lo_p[q * 2u] = __builtin_amdgcn_perm(s2, s0, 0x05040100u);
+            lo_p[q * 2u + 1u] = __builtin_amdgcn_perm(s2, s0, 0x07060302u);
+            hi_p[q * 2u] = __builtin_amdgcn_perm(s3, s1, 0x05040100u);
+            hi_p[q * 2u + 1u] = __builtin_amdgcn_perm(s3, s1, 0x07060302u);
+        } else {
+            st4(q * 8u, __builtin_amdgcn_perm(s1, s0, 0x05040100u), __builtin_amdgcn_perm(s3, s2, 0x05040100u),
+                __builtin_amdgcn_perm(s1, s0, 0x07060302u), __builtin_amdgcn_perm(s3, s2, 0x07060302u));
+        }
+    }
+    if constexpr (KIND == 1u) {
+        st4(0u, lo_p[0], lo_p[1], lo_p[2], lo_p[3]); st4(8u, lo_p[4], lo_p[5], lo_p[6], lo_p[7]);
+        st4(16u, hi_p[0], hi_p[1], hi_p[2], hi_p[3]); st4(24u, hi_p[4], hi_p[5], hi_p[6], hi_p[7]);
+    }
+}
+
 #if defined(__GFX12__)
 template <u32 BM, u32 NT>
 TESSERA_FN void fetch_x_mxfp8_g12(const float* x, float4 rx0[(BM + NT / 4u - 1u) / (NT / 4u)],
@@ -224,76 +294,23 @@ TESSERA_FN void store_x_f16(const float4 rx[BM / (NT / (BK / 4u))], _Float16 s_x
     }
 }
 
-template <bool Q4_0>
-TESSERA_FN void unpack_int4_lds(uint4 rw_q, u16 rw_sc, _Float16* row_dst, u32 k0, u32 rsw) {
-    typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-    _Float16 hsc = __builtin_bit_cast(_Float16, rw_sc);
-    f16x2 hsc2 = {hsc, hsc};
-    f16x2 bias = {static_cast<_Float16>(1032.0f), static_cast<_Float16>(1032.0f)};
-    auto scale2 = [&](u32 bits) -> u32 {
-        f16x2 v = (__builtin_bit_cast(f16x2, bits) - bias) * hsc2;
-        return __builtin_bit_cast(u32, v);
-    };
-    u32 ws[4] = {rw_q.x, rw_q.y, rw_q.z, rw_q.w};
-    if constexpr (Q4_0) {
-        u32 lo_p[8], hi_p[8];
-#pragma unroll
-        for (u32 q = 0u; q < 4u; q++) {
-            u32 w4 = ws[q];
-            u32 s0 = scale2((w4 & 0x000F000Fu) | 0x64006400u);
-            u32 s1 = scale2(((w4 >> 4u) & 0x000F000Fu) | 0x64006400u);
-            u32 s2 = scale2(((w4 >> 8u) & 0x000F000Fu) | 0x64006400u);
-            u32 s3 = scale2(((w4 >> 12u) & 0x000F000Fu) | 0x64006400u);
-            lo_p[q * 2u] = __builtin_amdgcn_perm(s2, s0, 0x05040100u);
-            lo_p[q * 2u + 1u] = __builtin_amdgcn_perm(s2, s0, 0x07060302u);
-            hi_p[q * 2u] = __builtin_amdgcn_perm(s3, s1, 0x05040100u);
-            hi_p[q * 2u + 1u] = __builtin_amdgcn_perm(s3, s1, 0x07060302u);
-        }
-        *reinterpret_cast<uint4*>(&row_dst[k0 ^ rsw]) =
-            make_uint4(lo_p[0], lo_p[1], lo_p[2], lo_p[3]);
-        *reinterpret_cast<uint4*>(&row_dst[(k0 + 8u) ^ rsw]) =
-            make_uint4(lo_p[4], lo_p[5], lo_p[6], lo_p[7]);
-        *reinterpret_cast<uint4*>(&row_dst[(k0 + 16u) ^ rsw]) =
-            make_uint4(hi_p[0], hi_p[1], hi_p[2], hi_p[3]);
-        *reinterpret_cast<uint4*>(&row_dst[(k0 + 24u) ^ rsw]) =
-            make_uint4(hi_p[4], hi_p[5], hi_p[6], hi_p[7]);
-    } else {
-#pragma unroll
-        for (u32 q = 0u; q < 4u; q++) {
-            u32 w4 = ws[q];
-            u32 s0 = scale2((w4 & 0x000F000Fu) | 0x64006400u);
-            u32 s1 = scale2(((w4 >> 4u) & 0x000F000Fu) | 0x64006400u);
-            u32 s2 = scale2(((w4 >> 8u) & 0x000F000Fu) | 0x64006400u);
-            u32 s3 = scale2(((w4 >> 12u) & 0x000F000Fu) | 0x64006400u);
-            u32 p01 = __builtin_amdgcn_perm(s1, s0, 0x05040100u);
-            u32 p23 = __builtin_amdgcn_perm(s3, s2, 0x05040100u);
-            u32 p45 = __builtin_amdgcn_perm(s1, s0, 0x07060302u);
-            u32 p67 = __builtin_amdgcn_perm(s3, s2, 0x07060302u);
-            *reinterpret_cast<uint4*>(&row_dst[(k0 + q * 8u) ^ rsw]) =
-                make_uint4(p01, p23, p45, p67);
-        }
-    }
-}
-
-template <u32 BN, u32 NT>
+template <u32 BN, u32 NT, u32 KIND>
 TESSERA_FN void fetch_w_k64(const u8* __restrict__ w, uint4& rw_q, u16& rw_sc, u32 c0, u32 g_base,
                             u32 g1, u32 ng, u32 n, u32 tid, bool full_n) {
     static_assert(NT == BN * 2u);
     u32 cl = tid >> 1u, part = tid & 1u, col = c0 + cl, g = g_base + part;
     if ((full_n && g_base + 2u <= g1) || (col < n && g < g1)) {
-        const u8* bp = w + (u64(col) * ng + g) * 18u;
-        rw_sc = *reinterpret_cast<const u16*>(bp);
-        __builtin_memcpy(&rw_q, bp + 2u, 16u);
+        fetch_blk_one<KIND>(w, col, g, ng, rw_q, rw_sc);
     } else {
         rw_sc = 0u;
         rw_q = make_uint4(0u, 0u, 0u, 0u);
     }
 }
 
-template <u32 BN, u32 NT, bool Q4_0>
+template <u32 BN, u32 NT, u32 KIND>
 TESSERA_FN void store_w_k64(uint4 rw_q, u16 rw_sc, _Float16 s_w[BN][64], u32 tid) {
     u32 cl = tid >> 1u, part = tid & 1u;
-    unpack_int4_lds<Q4_0>(rw_q, rw_sc, s_w[cl], part << 5u, bf16_swizzle<64u>(cl));
+    unpack_int4_lds<KIND>(rw_q, rw_sc, s_w[cl], part << 5u, bf16_swizzle<64u>(cl));
 }
 
 template <u32 WM, u32 WN, u32 BM, u32 BN, u32 BK>
@@ -318,7 +335,7 @@ TESSERA_FN void wmma_f16_k(const _Float16 s_x[BM][BK], const _Float16 s_w[BN][BK
     }
 }
 
-template <u32 BM, u32 BN, u32 NT, bool SPLIT, bool Q4_0>
+template <u32 BM, u32 BN, u32 NT, bool SPLIT, u32 KIND>
 TESSERA_FN void mm_int4_k64_run(const float* __restrict__ x, const u8* __restrict__ w,
                                 const float* other, const u8* bias_p, float* __restrict__ y, u32 m,
                                 u32 n, u32 k, u32 mode, u32 ks) {
@@ -346,20 +363,20 @@ TESSERA_FN void mm_int4_k64_run(const float* __restrict__ x, const u8* __restric
         uint4 rw_q;
         u16 rw_sc = 0u;
         fetch_x_fast<BM, 64u, NT>(x, rx, r0, g0 << 5u, m, k, tid, full_m);
-        fetch_w_k64<BN, NT>(w, rw_q, rw_sc, c0, g0, g1, ng, n, tid, full_n);
+        fetch_w_k64<BN, NT, KIND>(w, rw_q, rw_sc, c0, g0, g1, ng, n, tid, full_n);
         store_x_f16<BM, 64u, NT>(rx, s_x, tid);
-        store_w_k64<BN, NT, Q4_0>(rw_q, rw_sc, s_w, tid);
+        store_w_k64<BN, NT, KIND>(rw_q, rw_sc, s_w, tid);
         lds_sync();
         for (u32 g = g0; g < g1; g += 2u) {
             if (g + 2u < g1) {
                 fetch_x_fast<BM, 64u, NT>(x, rx, r0, (g + 2u) << 5u, m, k, tid, full_m);
-                fetch_w_k64<BN, NT>(w, rw_q, rw_sc, c0, g + 2u, g1, ng, n, tid, full_n);
+                fetch_w_k64<BN, NT, KIND>(w, rw_q, rw_sc, c0, g + 2u, g1, ng, n, tid, full_n);
             }
             wmma_f16_k<WM, WN, BM, BN, 64u>(s_x, s_w, wm_id, wn_id, lane, sw, acc);
             if (g + 2u < g1) {
                 lds_sync();
                 store_x_f16<BM, 64u, NT>(rx, s_x, tid);
-                store_w_k64<BN, NT, Q4_0>(rw_q, rw_sc, s_w, tid);
+                store_w_k64<BN, NT, KIND>(rw_q, rw_sc, s_w, tid);
                 lds_sync();
             }
         }
@@ -368,7 +385,7 @@ TESSERA_FN void mm_int4_k64_run(const float* __restrict__ x, const u8* __restric
                                    lane);
 }
 
-template <u32 BM, bool SPLIT, bool Q4_0>
+template <u32 BM, bool SPLIT, u32 KIND>
 TESSERA_FN void mm_int4_k128_g12(const float* __restrict__ x, const u8* __restrict__ w,
                                  const float* other, const u8* bias_p, float* __restrict__ y, u32 m,
                                  u32 n, u32 k, u32 mode, u32 ks) {
@@ -395,9 +412,7 @@ TESSERA_FN void mm_int4_k128_g12(const float* __restrict__ x, const u8* __restri
                 u32 gid = p * 128u + tid, cl = gid >> 2u, gi = gid & 3u;
                 u32 col = c0 + cl, g = g0 + gi;
                 if ((full_n && g0 + 4u <= ng) || (col < n && g < ng)) {
-                    const u8* bp = w + (u64(col) * ng + g) * 18u;
-                    rw_sc[p] = *reinterpret_cast<const u16*>(bp);
-                    __builtin_memcpy(&rw_q[p], bp + 2u, 16u);
+                    fetch_blk_one<KIND>(w, col, g, ng, rw_q[p], rw_sc[p]);
                 } else {
                     rw_sc[p] = 0u;
                     rw_q[p] = make_uint4(0u, 0u, 0u, 0u);
@@ -409,7 +424,7 @@ TESSERA_FN void mm_int4_k128_g12(const float* __restrict__ x, const u8* __restri
 #pragma unroll
             for (u32 p = 0u; p < 2u; p++) {
                 u32 gid = p * 128u + tid, cl = gid >> 2u, gi = gid & 3u;
-                unpack_int4_lds<Q4_0>(rw_q[p], rw_sc[p], s_w[cl], gi << 5u, bf16_swizzle<BK>(cl));
+                unpack_int4_lds<KIND>(rw_q[p], rw_sc[p], s_w[cl], gi << 5u, bf16_swizzle<BK>(cl));
             }
         };
         fetch(s0);

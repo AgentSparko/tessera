@@ -215,10 +215,11 @@ fn rocm_rdna3_selection() {
         }
     }
 
-    // INT4_G32, Q4_0, MXFP8 and Q8_0 selection.
+    // Block quant selection for GEMV and GEMM.
     for (fname, k, n) in cases![
-        ("int4_g32", 6144u64, 2048u64); ("int4_g32", 4096, 12288);
-        ("q4_0", 2560, 2560); ("mxfp8", 2048, 2048); ("q8_0", 2048, 2048)
+        ("int4_g32", 6144u64, 2048u64); ("int4_g32", 4096, 12288); ("q4_0", 2560, 2560);
+        ("mxfp8", 2048, 2048); ("q8_0", 2048, 2048); ("rocmfp4", 2560, 2560);
+        ("rocmfp4_fast", 2560, 2560); ("rocmfp2", 2560, 2560)
     ] {
         let dev = dev_on(&rdna, Pins::all(named(fname).unwrap()));
         let g = linear(&rows, k, n);
@@ -252,6 +253,21 @@ fn rocm_rdna3_selection() {
             let ok = names.iter().any(|n| n.starts_with(want));
             assert!(ok && !names.iter().any(|n| n.starts_with("picked")));
             no_fb(&g, m, &dev);
+        }
+    }
+
+    // Picked ROCmFPX MoE selection on RDNA 3/4.
+    let pg = picked_trellis_graph([8, 4, 256, 256], false, true, 0);
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let dev = Device::default()
+            .on(rdna.clone())
+            .pinned(Pins::default().pin("w", named(fname).unwrap()));
+        for m in [1u64, 16] {
+            let p = lower(&pg, 0, &[(Rows, m)], &dev).unwrap();
+            assert_eq!(
+                (p.steps.len(), p.steps[0].kernel.name()),
+                (1, format!("rocm_picked_{fname}").as_str())
+            );
         }
     }
 
@@ -495,7 +511,7 @@ fn rocm_gpu_parity() {
     }
     for (fname, k, n) in cases![
         ("f32", 2304u64, 32u64); ("f32", 128, 160); ("int4_g32", 1024, 512);
-        ("int4_g32", 512, 2048); ("q4_0", 512, 256); ("mxfp8", 1024, 512); ("q8_0", 1024, 512)
+        ("int4_g32", 512, 2048); ("q4_0", 512, 256); ("mxfp8", 1024, 512); ("q8_0", 1024, 512); ("rocmfp4", 512, 256); ("rocmfp4_fast", 512, 256); ("rocmfp2", 512, 256)
     ] {
         for m in [1, 16, 64, 256] {
             check_gpu_case(fname, [m, k, n], 0.9995, &mut env);

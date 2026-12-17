@@ -1,6 +1,7 @@
 use crate::rocm_test::{
-    GpuEnv, add_weight, gpu_env, load_all, mixed_bytes, picked_trellis_graph, rdna3_platform,
-    rocm_gpu_setup, row_stage, run_close, trellis_bytes,
+    GpuEnv, add_weight, dev_on, draw_f32, draw_vec, gpu_env, load_all, low, mixed_bytes,
+    picked_trellis_graph, rdna3_platform, rocm_gpu_setup, row_stage, run_close, step_names,
+    trellis_bytes,
 };
 use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
@@ -380,4 +381,41 @@ fn rocm_picked_mix_parity() {
         names.contains(&"rocm_picked_pf_a8_t_trellis_k4p5_pmul1x_f16"),
         "{names:?}"
     );
+}
+
+#[test]
+fn rocm_picked_rocmfpx_parity() {
+    let Some(mut env) = gpu_env(97) else { return };
+    let [ex, tk, inp, out] = [8usize, 4, 1056, 259];
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let form = named(fname).unwrap();
+        let bytes = form.pack(&draw_vec(ex * out * inp, 0.5, 0.0, &mut env.draws));
+        let weights = vec![Tensor::f32(vec![ex, out, inp], form.unpack_all(&bytes))];
+        let dev = dev_on(&env.platform, Pins::default().pin("w", form));
+        for (rep, m) in [(true, 1u64), (false, 16u64)] {
+            let g = picked_trellis_graph([ex, tk, inp, out].map(|d| d as u64), false, rep, 0);
+            let ms = m as usize;
+            let sh = if rep {
+                vec![ms, inp]
+            } else {
+                vec![ms, tk, inp]
+            };
+            let ids = Tensor::u32(
+                vec![ms, tk],
+                (0..ms * tk).map(|i| (i % ex) as u32).collect(),
+            );
+            let inputs = vec![draw_f32(sh, 0.5, 0.0, &mut env.draws), ids];
+            let want = run(&g, &weights, 0, &inputs).unwrap();
+            let plan = low(&g, m, &dev);
+            assert_eq!(step_names(&plan), [format!("rocm_picked_{fname}")]);
+            let mut r = open(plan, &env.settings).unwrap();
+            load_all(
+                &mut *r,
+                &weights,
+                &[Some(Weight::Packed(form, bytes.clone()))],
+            );
+            let tag = format!("{fname} r={rep} m={m}");
+            run_close(&mut *r, &inputs, &want[0], [0.99999, 1e-3], &tag);
+        }
+    }
 }
