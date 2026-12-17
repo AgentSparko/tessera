@@ -157,8 +157,45 @@ static __device__ __forceinline__ float store_row(u32* tile, u32 row, u32 lane, 
     return amax / 127.0f;
 }
 
+static __device__ __forceinline__ float abs_max4(const float v[4]) {
+    return fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+}
+
 static __device__ __forceinline__ float row_max(const float v[4]) {
-    return warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    return warp_max(abs_max4(v));
+}
+
+static __device__ __forceinline__ void store_v4(uint4* dst, uint4 val) {
+#if defined(A8_PREP_STREAM) && A8_PREP_STREAM
+    trellis::store_cs_v4(dst, val);
+#else
+    *dst = val;
+#endif
+}
+
+// Quantizes and writes NB token-scaled tiles through G shared slots.
+template <u32 NB, u32 G>
+static __device__ __forceinline__ void flush_token(
+    u32 tile[G][TILE], float sxs[8], u32* dst_s, float* sx_s, u32 tid, u32 j, u32 lane, u32 rt,
+    u32 sub, u32 r0, const float v[NB][4], float amax, bool sync_before) {
+    amax = warp_max(amax);
+    if (sync_before) prim::block_sync();
+    if (lane == 0u) sxs[j] = amax / 127.0f;
+#pragma unroll
+    for (u32 cb = 0u; cb < NB; cb += G) {
+        if (cb > 0u) prim::block_sync();
+#pragma unroll
+        for (u32 b = 0u; b < G; b++) store_row(tile[b], j, lane, v[cb + b], amax);
+        prim::block_sync();
+        u32 b = tid >> 6u, idx = tid & 63u;
+        if (b < G) {
+            uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
+            store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
+        }
+        if (cb == 0u && tid < 2u) {
+            reinterpret_cast<uint4*>(sx_s + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
+        }
+    }
 }
 
 template <u32 NT, u32 K2, bool TOKEN>

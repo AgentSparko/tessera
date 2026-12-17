@@ -14,14 +14,6 @@ using namespace tessera;
 #endif
 #endif
 
-static __device__ __forceinline__ void af_st4(uint4* dst, uint4 val) {
-#if defined(A8_PREP_STREAM) && A8_PREP_STREAM
-    trellis::store_cs_v4(dst, val);
-#else
-    *dst = val;
-#endif
-}
-
 static __device__ __forceinline__ void af_load4(const u8* p, u32 col, bool bf16, float v[4]) {
     if (bf16) {
         uint2 w = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + col);
@@ -94,7 +86,7 @@ extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_f
         prim::block_sync();
         u32* dst_s = out + u64(s) * slot_words;
         uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * nblk + c0) * 2048u + (sub << 8u));
-        if (tid < 64u) af_st4(dst + tid, reinterpret_cast<const uint4*>(tile)[tid]);
+        if (tid < 64u) a8::store_v4(dst + tid, reinterpret_cast<const uint4*>(tile)[tid]);
         float* sx_s = reinterpret_cast<float*>(dst_s + data_words);
         if (tid < 2u) {
             reinterpret_cast<uint4*>(sx_s + u64(c0) * mpad + r0)[tid] =
@@ -224,27 +216,9 @@ extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_f
             float vn[4];
             read_norm(c0, vn);
             af_rot(v[c0], vn, suhs[s], (c0 << 7u) + (lane << 2u), valid);
-            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[c0][0]), fabsf(v[c0][1])),
-                                     fmaxf(fabsf(v[c0][2]), fabsf(v[c0][3]))));
+            amax = fmaxf(amax, a8::abs_max4(v[c0]));
         }
-        amax = a8::warp_max(amax);
-        if (dirty) prim::block_sync();
-        if (lane == 0u) sxs[j] = amax / 127.0f;
-#pragma unroll
-        for (u32 cb = 0u; cb < NB; cb += G) {
-            if (cb > 0u) prim::block_sync();
-#pragma unroll
-            for (u32 b = 0u; b < G; b++) a8::store_row(tile[b], j, lane, v[cb + b], amax);
-            prim::block_sync();
-            u32 b = tid >> 6u, idx = tid & 63u;
-            if (b < G) {
-                uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
-                af_st4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
-            }
-            if (cb == 0u && tid < 2u) {
-                reinterpret_cast<uint4*>(sx_s + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
-            }
-        }
+        a8::flush_token<NB, G>(tile, sxs, dst_s, sx_s, tid, j, lane, rt, sub, r0, v, amax, dirty);
         dirty = true;
 #else
 #pragma unroll
@@ -263,7 +237,7 @@ extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_f
             u32 b = tid >> 6u, idx = tid & 63u;
             if (b < G) {
                 uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
-                af_st4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
+                a8::store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
             }
             if (tid < 2u * G) {
                 u32 sb = tid >> 1u, half = tid & 1u;
