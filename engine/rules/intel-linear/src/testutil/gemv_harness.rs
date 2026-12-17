@@ -590,7 +590,7 @@ pub fn parity() {
 }
 
 /// bf16 bits, round-to-nearest-even.
-pub(crate) fn f32_to_bf16_bits(v: f32) -> u16 {
+pub(crate) fn f32_bf16_bits(v: f32) -> u16 {
     let b = v.to_bits();
     ((b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1)) >> 16) as u16
 }
@@ -600,7 +600,7 @@ fn bf16_tensor(shape: Vec<usize>, vals: &[f32]) -> (tessera_interp::Tensor, Vec<
     let mut bytes = Vec::with_capacity(vals.len() * 2);
     let mut q = Vec::with_capacity(vals.len());
     for &v in vals {
-        let h = f32_to_bf16_bits(v);
+        let h = f32_bf16_bits(v);
         bytes.extend_from_slice(&h.to_le_bytes());
         q.push(f32::from_bits(u32::from(h) << 16));
     }
@@ -658,7 +658,7 @@ pub fn mxfp8_v2_gpu_parity() {
                 .sum();
             acc += sc * part;
         }
-        let want = f32::from_bits(u32::from(f32_to_bf16_bits(acc as f32)) << 16);
+        let want = f32::from_bits(u32::from(f32_bf16_bits(acc as f32)) << 16);
         assert!(
             got.is_finite() && (got - want).abs() <= 0.02 * want.abs().max(1e-2),
             "col {c}: got {got} want {want}"

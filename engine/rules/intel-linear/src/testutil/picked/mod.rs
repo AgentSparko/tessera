@@ -14,8 +14,8 @@ use tessera_testkit::{Noise, graphs::picked};
 
 use super::b70_platform;
 use super::gemv_harness::{
-    f32_to_bf16_bits, picked_cells, picked_close, picked_feed, picked_fill, picked_gap,
-    picked_packed, picked_router, picked_view,
+    f32_bf16_bits, picked_cells, picked_close, picked_feed, picked_fill, picked_gap, picked_packed,
+    picked_router, picked_view,
 };
 use super::gemv_mxfp8_v2::{opencl, ze_compile_pair};
 use super::intel_gpu;
@@ -843,7 +843,7 @@ pub(crate) fn bf16_grid(t: &tessera_interp::Tensor) -> tessera_interp::Tensor {
         .floats()
         .expect("floats")
         .iter()
-        .map(|&v| f32::from_bits(u32::from(f32_to_bf16_bits(v)) << 16))
+        .map(|&v| f32::from_bits(u32::from(f32_bf16_bits(v)) << 16))
         .collect();
     let (rows, cols) = t.rows();
     tessera_interp::Tensor::f32(vec![rows, cols], vals)

@@ -1,7 +1,7 @@
 //! Verifies Intel Xe2 native QSA block key preparation.
 
 use tessera_gpukit::testing;
-use tessera_intel_linear::testutil as harness;
+use tessera_intel_attention::testutil as harness;
 
 #[test]
 fn prepares_whole_keys() {

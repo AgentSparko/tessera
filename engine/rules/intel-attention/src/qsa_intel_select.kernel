@@ -1,0 +1,613 @@
+// Intel Xe2 QSA stable block selection.
+
+// Order-preserving key of a score, zero marks NaN and -inf.
+static inline uint qs_order(float v) {
+    uint bits = as_uint(v);
+    uint mag = bits & 0x7FFFFFFFu;
+    uint valid = (mag <= 0x7F800000u) && (bits != 0xFF800000u);
+    uint ord = (mag == 0u) ? 0x80000000u
+                           : (((bits & 0x80000000u) != 0u) ? ~bits : (bits ^ 0x80000000u));
+    return valid ? ord : 0u;
+}
+
+#if QS_V2
+
+// Compare-swap in one SIMD16 subgroup.
+
+// Runs bitonic steps below 16.
+static inline void qs_sg_bitonic_step(uint *k, uint *id, uint idx, uint stage, uint step) {
+    uint pk = sub_group_shuffle_xor(*k, step);
+    uint pid = sub_group_shuffle_xor(*id, step);
+    uint asc = ((idx & stage) == 0u) ? 1u : 0u;
+    uint is_lo = ((idx & step) == 0u) ? 1u : 0u;
+    uint want_max = (asc == is_lo) ? 1u : 0u;
+    uint p_gt = (pk > *k || (pk == *k && pid < *id)) ? 1u : 0u;
+    uint take_p = (want_max != 0u) ? p_gt : (1u - p_gt);
+    if (take_p != 0u) {
+        *k = pk;
+        *id = pid;
+    }
+}
+
+// Radix select in 3 or 4 passes.
+
+// Fuses the `vload4` gather and subgroup bitonic sort.
+
+// Bit-identical to v1.
+static inline void qs_select_v2(
+    global const float *scores,
+    global const uint *slots,
+    global const uint *positions,
+    global uint *out,
+    uint rows,
+    uint queries,
+    uint blocks,
+    uint picks,
+    uint block_topk,
+    uint compress,
+    uint ragged,
+    uint cap,
+    uint wide_hist,
+    local volatile uint *hist,
+    local uint *scan,
+    local uint *keys,
+    local uint *idxs,
+    local uint *prefix,
+    local uint *rem,
+    local uint *total,
+    local uint *win_sg,
+    local uint *win_rem) {
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint pos = row % queries;
+    if (ragged != 0u) {
+        pos = positions[row];
+    }
+    uint complete = min((pos + 1u) / compress, blocks);
+    global uint *dst = out + (ulong)row * picks;
+    if (complete <= block_topk) {
+        for (uint i = tid; i < picks; i += QS_THREADS) {
+            dst[i] = (i <= pos) ? i : QS_SKIP;
+        }
+        return;
+    }
+    global const float *sc = scores + (ulong)row * blocks;
+    uint npasses = (wide_hist != 0u) ? 3u : 4u;
+    uint nbins_full = (wide_hist != 0u) ? 2048u : 256u;
+
+    for (uint pass = 0u; pass < npasses; pass++) {
+        uint shift;
+        uint bmask;
+        uint pmask;
+        uint nbins;
+        if (wide_hist != 0u) {
+            if (pass == 0u) {
+                shift = 21u;
+                bmask = 0x7FFu;
+                pmask = 0u;
+                nbins = 2048u;
+            } else if (pass == 1u) {
+                shift = 10u;
+                bmask = 0x7FFu;
+                pmask = 0xFFE00000u;
+                nbins = 2048u;
+            } else {
+                shift = 0u;
+                bmask = 0x3FFu;
+                pmask = 0xFFFFFC00u;
+                nbins = 1024u;
+            }
+        } else {
+            shift = 24u - pass * 8u;
+            bmask = 0xFFu;
+            pmask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+            nbins = 256u;
+        }
+        for (uint b = tid; b < nbins; b += QS_THREADS) {
+            hist[b] = 0u;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint keep = *prefix;
+        uint vec_lim = complete & ~3u;
+        for (uint g4 = tid * 4u; g4 < vec_lim; g4 += QS_THREADS * 4u) {
+            float4 sv = vload4(0, sc + g4);
+            uint k0 = qs_order(sv.x);
+            uint k1 = qs_order(sv.y);
+            uint k2 = qs_order(sv.z);
+            uint k3 = qs_order(sv.w);
+            if (k0 != 0u && (k0 & pmask) == keep) {
+                atomic_inc(&hist[(k0 >> shift) & bmask]);
+            }
+            if (k1 != 0u && (k1 & pmask) == keep) {
+                atomic_inc(&hist[(k1 >> shift) & bmask]);
+            }
+            if (k2 != 0u && (k2 & pmask) == keep) {
+                atomic_inc(&hist[(k2 >> shift) & bmask]);
+            }
+            if (k3 != 0u && (k3 & pmask) == keep) {
+                atomic_inc(&hist[(k3 >> shift) & bmask]);
+            }
+        }
+        if (tid < (complete & 3u)) {
+            uint k = qs_order(sc[vec_lim + tid]);
+            if (k != 0u && (k & pmask) == keep) {
+                atomic_inc(&hist[(k >> shift) & bmask]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Parallel descending prefix scan over `nbins`.
+        
+        // 16 subgroups scan 16, 64 or 128 bins each.
+        
+        // Subgroup 0 owns the highest bins.
+        uint per_sg = nbins >> 4u;
+        uint sg_hi = nbins - 1u - sg * per_sg;
+        uint my_sum = 0u;
+        for (uint i = lane; i < per_sg; i += 16u) {
+            my_sum += hist[sg_hi - i];
+        }
+        uint sg_sum = sub_group_reduce_add(my_sum);
+        if (lane == 0u) {
+            scan[sg] = sg_sum;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (sg == 0u) {
+            uint s = scan[lane];
+            uint all_sum = sub_group_reduce_add(s);
+            if (pass == 0u && lane == 0u) {
+                *total = all_sum;
+            }
+            uint left0 = *rem;
+            uint excl = sub_group_scan_exclusive_add(s);
+            if (left0 > excl && left0 <= excl + s) {
+                *win_sg = lane;
+                *win_rem = left0 - excl;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (*total < block_topk) {
+            break;
+        }
+        if (sg == *win_sg) {
+            uint left = *win_rem;
+            for (uint off = 0u; off < per_sg; off += 16u) {
+                uint bin = sg_hi - (off + lane);
+                uint n = hist[bin];
+                uint excl = sub_group_scan_exclusive_add(n);
+                uint wtot = sub_group_reduce_add(n);
+                if (left > excl && left <= excl + n) {
+                    *prefix = keep | (bin << shift);
+                    *rem = left - excl;
+                }
+                if (left <= wtot) {
+                    break;
+                }
+                left -= wtot;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // Fused gather of above and equal scores.
+    uint full = (*total >= block_topk) ? 1u : 0u;
+    uint thr = (full != 0u) ? *prefix : 0u;
+    uint above = (full != 0u) ? (block_topk - *rem) : min(*total, block_topk);
+    uint cnt_gt = 0u;
+    uint cnt_eq = 0u;
+    for (uint g0 = 0u; g0 < complete; g0 += QS_THREADS * 4u) {
+        uint g4 = g0 + tid * 4u;
+        uint ks4[4] = {0u, 0u, 0u, 0u};
+        uint gt_m = 0u;
+        uint eq_m = 0u;
+        if (g4 + 4u <= complete) {
+            float4 sv = vload4(0, sc + g4);
+            ks4[0] = qs_order(sv.x);
+            ks4[1] = qs_order(sv.y);
+            ks4[2] = qs_order(sv.z);
+            ks4[3] = qs_order(sv.w);
+        } else {
+            #pragma unroll
+            for (uint e = 0u; e < 4u; e++) {
+                if (g4 + e < complete) {
+                    ks4[e] = qs_order(sc[g4 + e]);
+                }
+            }
+        }
+        uint n_gt = 0u;
+        uint n_eq = 0u;
+        #pragma unroll
+        for (uint e = 0u; e < 4u; e++) {
+            uint k = ks4[e];
+            if (k > thr) {
+                gt_m |= (1u << e);
+                n_gt++;
+            } else if (full != 0u && k != 0u && k == thr) {
+                eq_m |= (1u << e);
+                n_eq++;
+            }
+        }
+        // Packs `(n_gt, n_eq)` into one word.
+        
+        // Counts stay below 65536 per tile.
+        uint packed = n_gt | (n_eq << 16u);
+        uint sg_off = sub_group_scan_exclusive_add(packed);
+        uint sg_tot = sub_group_reduce_add(packed);
+        if (lane == 0u) {
+            scan[sg] = sg_tot;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint wg_base = 0u;
+        uint wg_tot = 0u;
+        #pragma unroll
+        for (uint w = 0u; w < QS_WARPS; w++) {
+            uint sw = scan[w];
+            wg_base += (w < sg) ? sw : 0u;
+            wg_tot += sw;
+        }
+        uint pos_gt = cnt_gt + (wg_base & 0xFFFFu) + (sg_off & 0xFFFFu);
+        uint pos_eq = cnt_eq + (wg_base >> 16u) + (sg_off >> 16u);
+        #pragma unroll
+        for (uint e = 0u; e < 4u; e++) {
+            if ((gt_m & (1u << e)) != 0u) {
+                if (pos_gt < above) {
+                    keys[pos_gt] = ks4[e];
+                    idxs[pos_gt] = g4 + e;
+                }
+                pos_gt++;
+            } else if ((eq_m & (1u << e)) != 0u) {
+                uint dst_i = above + pos_eq;
+                if (dst_i < block_topk) {
+                    keys[dst_i] = ks4[e];
+                    idxs[dst_i] = g4 + e;
+                }
+                pos_eq++;
+            }
+        }
+        cnt_gt += (wg_tot & 0xFFFFu);
+        cnt_eq += (wg_tot >> 16u);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    uint cnt = min(cnt_gt + ((full != 0u) ? cnt_eq : 0u), block_topk);
+    for (uint i = tid; i < cap; i += QS_THREADS) {
+        if (i >= cnt) {
+            keys[i] = 0u;
+            idxs[i] = (i < block_topk) ? blocks : QS_SKIP;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Small stages sort in registers.
+    
+    // Uses `sub_group_shuffle_xor` with no barriers.
+    for (uint base = sg * 16u; base < cap; base += QS_THREADS) {
+        uint idx = base + lane;
+        uint k = keys[idx];
+        uint id = idxs[idx];
+        qs_sg_bitonic_step(&k, &id, idx, 2u, 1u);
+        qs_sg_bitonic_step(&k, &id, idx, 4u, 2u);
+        qs_sg_bitonic_step(&k, &id, idx, 4u, 1u);
+        qs_sg_bitonic_step(&k, &id, idx, 8u, 4u);
+        qs_sg_bitonic_step(&k, &id, idx, 8u, 2u);
+        qs_sg_bitonic_step(&k, &id, idx, 8u, 1u);
+        qs_sg_bitonic_step(&k, &id, idx, 16u, 8u);
+        qs_sg_bitonic_step(&k, &id, idx, 16u, 4u);
+        qs_sg_bitonic_step(&k, &id, idx, 16u, 2u);
+        qs_sg_bitonic_step(&k, &id, idx, 16u, 1u);
+        keys[idx] = k;
+        idxs[idx] = id;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Large stages sort in SLM.
+    
+    // Small steps use register shuffles.
+    for (uint stage = 32u; stage <= cap; stage <<= 1u) {
+        for (uint step = stage >> 1u; step >= 16u; step >>= 1u) {
+            for (uint p = tid; p < cap / 2u; p += QS_THREADS) {
+                uint i = (p / step) * (step << 1u) + (p % step);
+                uint j = i + step;
+                uint ki = keys[i];
+                uint ii = idxs[i];
+                uint kj = keys[j];
+                uint ij = idxs[j];
+                uint asc = ((i & stage) == 0u) ? 1u : 0u;
+                uint swap = (asc != 0u) ? (((kj > ki) || (kj == ki && ij < ii)) ? 1u : 0u)
+                                        : (((ki > kj) || (ki == kj && ii < ij)) ? 1u : 0u);
+                if (swap != 0u) {
+                    keys[i] = kj;
+                    idxs[i] = ij;
+                    keys[j] = ki;
+                    idxs[j] = ii;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        for (uint base = sg * 16u; base < cap; base += QS_THREADS) {
+            uint idx = base + lane;
+            uint k = keys[idx];
+            uint id = idxs[idx];
+            qs_sg_bitonic_step(&k, &id, idx, stage, 8u);
+            qs_sg_bitonic_step(&k, &id, idx, stage, 4u);
+            qs_sg_bitonic_step(&k, &id, idx, stage, 2u);
+            qs_sg_bitonic_step(&k, &id, idx, stage, 1u);
+            keys[idx] = k;
+            idxs[idx] = id;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    uint block_tokens = block_topk * compress;
+    uint tail = (pos + 1u) % compress;
+    for (uint i = tid; i < picks; i += QS_THREADS) {
+        if (i < block_tokens) {
+            dst[i] = idxs[i / compress] * compress + (i % compress);
+        } else if (i < block_tokens + tail) {
+            dst[i] = complete * compress + (i - block_tokens);
+        } else {
+            dst[i] = QS_SKIP;
+        }
+    }
+}
+
+#define QS_SELECT(NAME, CAP, HSIZE, WIDE)                                                     \
+    __attribute__((intel_reqd_sub_group_size(16)))                                            \
+    kernel void NAME(                                                                         \
+        global const float *scores,                                                           \
+        global const uint *slots,                                                             \
+        global const uint *positions,                                                         \
+        global uint *out,                                                                     \
+        uint rows,                                                                            \
+        uint queries,                                                                         \
+        uint blocks,                                                                          \
+        uint picks,                                                                           \
+        uint block_topk,                                                                      \
+        uint compress,                                                                        \
+        uint ragged) {                                                                        \
+        local uint hist[HSIZE];                                                               \
+        local uint scan[QS_WARPS];                                                            \
+        local uint keys[CAP];                                                                 \
+        local uint idxs[CAP];                                                                 \
+        local uint prefix;                                                                    \
+        local uint rem;                                                                       \
+        local uint total;                                                                     \
+        local uint win_sg;                                                                    \
+        local uint win_rem;                                                                   \
+        if (get_local_id(0) == 0u) {                                                          \
+            prefix = 0u;                                                                      \
+            rem = block_topk;                                                                 \
+            total = 0u;                                                                       \
+            win_sg = 0u;                                                                      \
+            win_rem = 0u;                                                                     \
+        }                                                                                     \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+        qs_select_v2(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
+                     compress, ragged, CAP, WIDE, hist, scan, keys, idxs, &prefix, &rem,      \
+                     &total, &win_sg, &win_rem);                                              \
+    }
+
+QS_SELECT(qs_select_256, 256u, 2048u, 1u)
+QS_SELECT(qs_select_512, 512u, 2048u, 1u)
+QS_SELECT(qs_select_1024, 1024u, 2048u, 1u)
+QS_SELECT(qs_select_2048, 2048u, 2048u, 1u)
+QS_SELECT(qs_select_4096, 4096u, 256u, 0u)
+
+#else
+
+// Appends hits above, or equal to, thr in block order.
+static inline uint qs_gather(
+    global const float *sc,
+    uint complete,
+    uint thr,
+    uint block_topk,
+    uint cnt,
+    uint eq,
+    uint tid,
+    uint warp,
+    uint warps,
+    local uint *keys,
+    local uint *idxs,
+    local uint *scan) {
+    for (ulong g0 = 0ul; g0 < complete && (eq == 0u || cnt < block_topk); g0 += QS_THREADS) {
+        uint g = (uint)g0 + tid;
+        uint k = (g < complete) ? qs_order(sc[g]) : 0u;
+        uint hit = (eq != 0u) ? ((k != 0u && k == thr) ? 1u : 0u) : ((k > thr) ? 1u : 0u);
+        uint off = sub_group_scan_exclusive_add(hit);
+        uint wsum = sub_group_reduce_add(hit);
+        if (get_sub_group_local_id() == 0u) {
+            scan[warp] = wsum;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint base = 0u;
+        uint tile = 0u;
+        for (uint w = 0u; w < warps; w++) {
+            base += (w < warp) ? scan[w] : 0u;
+            tile += scan[w];
+        }
+        if (hit != 0u && cnt + base + off < block_topk) {
+            keys[cnt + base + off] = k;
+            idxs[cnt + base + off] = g;
+        }
+        cnt += tile;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return cnt;
+}
+
+// Per row, four radix passes then bitonic sort.
+static inline void qs_select(
+    global const float *scores,
+    global const uint *slots,
+    global const uint *positions,
+    global uint *out,
+    uint rows,
+    uint queries,
+    uint blocks,
+    uint picks,
+    uint block_topk,
+    uint compress,
+    uint ragged,
+    uint cap,
+    local volatile uint *hist,
+    local uint *scan,
+    local uint *keys,
+    local uint *idxs,
+    local uint *prefix,
+    local uint *rem,
+    local uint *total) {
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    uint warp = get_sub_group_id();
+    uint width = get_sub_group_size();
+    uint warps = (QS_THREADS + width - 1u) / width;
+    uint pos = row % queries;
+    if (ragged != 0u) {
+        pos = positions[row];
+    }
+    uint complete = min((pos + 1u) / compress, blocks);
+    global uint *dst = out + (ulong)row * picks;
+    if (complete <= block_topk) {
+        for (uint i = tid; i < picks; i += QS_THREADS) {
+            dst[i] = (i <= pos) ? i : QS_SKIP;
+        }
+        return;
+    }
+    global const float *sc = scores + (ulong)row * blocks;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - pass * 8u;
+        uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+        hist[tid] = 0u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint keep = *prefix;
+        for (ulong g = tid; g < complete; g += QS_THREADS) {
+            uint k = qs_order(sc[g]);
+            if (k != 0u && (k & mask) == keep) {
+                atomic_add(&hist[(k >> shift) & 0xFFu], 1u);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid == 0u) {
+            if (pass == 0u) {
+                uint seen = 0u;
+                for (uint b = 0u; b < 256u; b++) {
+                    seen += hist[b];
+                }
+                *total = seen;
+            }
+            if (*total >= block_topk) {
+                uint left = *rem;
+                for (int b = 255; b >= 0; b--) {
+                    uint n = hist[b];
+                    if (left <= n) {
+                        *prefix = keep | ((uint)b << shift);
+                        *rem = left;
+                        break;
+                    }
+                    left -= n;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (*total < block_topk) {
+            break;
+        }
+    }
+    uint full = (*total >= block_topk) ? 1u : 0u;
+    uint thr = (full != 0u) ? *prefix : 0u;
+    uint cnt = qs_gather(sc, complete, thr, block_topk, 0u, 0u, tid, warp, warps, keys, idxs,
+                         scan);
+    if (full != 0u && cnt < block_topk) {
+        cnt = qs_gather(sc, complete, thr, block_topk, cnt, 1u, tid, warp, warps, keys, idxs,
+                        scan);
+    }
+    cnt = min(cnt, block_topk);
+    for (uint i = tid; i < cap; i += QS_THREADS) {
+        if (i >= cnt) {
+            keys[i] = 0u;
+            idxs[i] = (i < block_topk) ? blocks : QS_SKIP;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stage = 2u; stage <= cap; stage <<= 1u) {
+        for (uint step = stage >> 1u; step > 0u; step >>= 1u) {
+            for (uint p = tid; p < cap / 2u; p += QS_THREADS) {
+                uint i = (p / step) * (step << 1u) + (p % step);
+                uint j = i + step;
+                uint ki = keys[i];
+                uint ii = idxs[i];
+                uint kj = keys[j];
+                uint ij = idxs[j];
+                uint asc = ((i & stage) == 0u) ? 1u : 0u;
+                uint swap = (asc != 0u) ? (((kj > ki) || (kj == ki && ij < ii)) ? 1u : 0u)
+                                        : (((ki > kj) || (ki == kj && ii < ij)) ? 1u : 0u);
+                if (swap != 0u) {
+                    keys[i] = kj;
+                    idxs[i] = ij;
+                    keys[j] = ki;
+                    idxs[j] = ii;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    uint block_tokens = block_topk * compress;
+    uint tail = (pos + 1u) % compress;
+    for (uint i = tid; i < picks; i += QS_THREADS) {
+        if (i < block_tokens) {
+            dst[i] = idxs[i / compress] * compress + (i % compress);
+        } else if (i < block_tokens + tail) {
+            dst[i] = complete * compress + (i - block_tokens);
+        } else {
+            dst[i] = QS_SKIP;
+        }
+    }
+}
+
+#define QS_SELECT(NAME, CAP)                                                              \
+    __attribute__((intel_reqd_sub_group_size(16)))                                        \
+    kernel void NAME(                                                                     \
+        global const float *scores,                                                       \
+        global const uint *slots,                                                         \
+        global const uint *positions,                                                     \
+        global uint *out,                                                                 \
+        uint rows,                                                                        \
+        uint queries,                                                                     \
+        uint blocks,                                                                      \
+        uint picks,                                                                       \
+        uint block_topk,                                                                  \
+        uint compress,                                                                    \
+        uint ragged) {                                                                    \
+        local uint hist[256];                                                             \
+        local uint scan[QS_WARPS];                                                        \
+        local uint keys[CAP];                                                             \
+        local uint idxs[CAP];                                                             \
+        local uint prefix;                                                                \
+        local uint rem;                                                                   \
+        local uint total;                                                                 \
+        if (get_local_id(0) == 0u) {                                                      \
+            prefix = 0u;                                                                  \
+            rem = block_topk;                                                             \
+            total = 0u;                                                                   \
+        }                                                                                 \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                     \
+        qs_select(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
+                  compress, ragged, CAP, hist, scan, keys, idxs, &prefix, &rem, &total);   \
+    }
+
+QS_SELECT(qs_select_256, 256u)
+QS_SELECT(qs_select_512, 512u)
+QS_SELECT(qs_select_1024, 1024u)
+QS_SELECT(qs_select_2048, 2048u)
+QS_SELECT(qs_select_4096, 4096u)
+
+#endif // QS_V2

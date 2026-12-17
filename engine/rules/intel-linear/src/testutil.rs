@@ -957,8 +957,6 @@ mod gemv_mxfp8_v2;
 mod mm_harness;
 mod mm_splitk_harness;
 pub mod picked;
-mod qsa_keys_gpu;
-mod qsa_keys_harness;
 pub use gemv_harness::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,
     parity, picked_size_gate, xe2_gemv_dispatch,
@@ -975,9 +973,4 @@ pub use mm_harness::{
 pub use mm_splitk_harness::{
     reduce_matches_cpu, splitk_compile_gate, splitk_covers_narrow_tiles, splitk_fills_low_m,
     splitk_hardware_parity, splitk_leaves_prefill_alone, splitk_strips,
-};
-pub use qsa_keys_gpu::{intel_settings, keys_parity_ragged, keys_parity_whole};
-pub use qsa_keys_harness::{
-    emits_slm_tables, prepares_exlr8_keys, prepares_expand_short_context, prepares_ragged_keys,
-    prepares_split_mrope, prepares_whole_keys, runs_bf16_pinned, table_port_bits,
 };

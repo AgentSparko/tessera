@@ -18,6 +18,7 @@ use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_fused as _;
 use tessera_hca as _;
+use tessera_intel_attention as _;
 use tessera_intel_linear as _;
 use tessera_intel_trellis as _;
 use tessera_kernels as _;

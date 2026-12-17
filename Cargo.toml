@@ -108,6 +108,7 @@ tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }
 tessera-device-linear = { path = "engine/rules/device-linear" }
 tessera-fused = { path = "engine/rules/fused" }
+tessera-intel-attention = { path = "engine/rules/intel-attention" }
 tessera-intel-linear = { path = "engine/rules/intel-linear" }
 tessera-intel-trellis = { path = "engine/rules/intel-trellis" }
 tessera-linear = { path = "engine/rules/linear" }

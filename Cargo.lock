@@ -3089,6 +3089,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-intel-attention"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-codegen",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-attention",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-run",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-intel-linear"
 version = "0.1.0"
 dependencies = [
@@ -3729,6 +3747,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-hca",
+ "tessera-intel-attention",
  "tessera-intel-linear",
  "tessera-intel-trellis",
  "tessera-interp",

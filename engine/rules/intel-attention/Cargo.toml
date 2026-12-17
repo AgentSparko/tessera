@@ -1,0 +1,34 @@
+[package]
+name = "tessera-intel-attention"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Intel Xe2 OpenCL C attention lowering rules"
+
+[features]
+testutil = [
+    "dep:tessera-gpukit",
+    "dep:tessera-interp",
+    "dep:tessera-kernels",
+    "dep:tessera-run",
+    "dep:tessera-testkit",
+    "dep:tessera-trace",
+]
+
+[dependencies]
+tessera-attention = { workspace = true }
+tessera-codegen = { workspace = true }
+tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-gpukit = { workspace = true, optional = true }
+tessera-interp = { workspace = true, optional = true }
+tessera-kernels = { workspace = true, optional = true }
+tessera-lower = { workspace = true }
+tessera-run = { workspace = true, optional = true }
+tessera-testkit = { workspace = true, optional = true }
+tessera-trace = { workspace = true, optional = true }
+
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
+tessera-intel-attention = { path = ".", features = ["testutil"] }
