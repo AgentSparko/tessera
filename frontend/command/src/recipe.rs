@@ -153,7 +153,7 @@ impl Run<Option<Origin>> for RecipeCmd {
     }
 }
 
-crate::task::register!(RecipeCmd, crate::task::OnOrigin<false>, "", false);
+crate::task::cli_entry!("recipe": RecipeCmd, crate::task::OnOrigin<false>, false);
 
 pub(crate) fn render(
     raw: &Recipe,

@@ -44,4 +44,4 @@ impl Run<()> for Machine {
     }
 }
 
-crate::task::register!(Machine, crate::task::OnMachine, "", false);
+crate::task::cli_entry!("machine": Machine, crate::task::OnMachine, false);

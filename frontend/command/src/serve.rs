@@ -34,7 +34,7 @@ impl Run<Source> for Serve {
     }
 }
 
-crate::task::register!(Serve, crate::task::OnSource, "", true);
+crate::task::cli_entry!("serve": Serve, crate::task::OnSource, true);
 
 /// A line for each finished request, through the load's progress.
 pub(crate) struct Lines {

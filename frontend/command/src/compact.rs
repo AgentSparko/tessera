@@ -82,4 +82,4 @@ impl Run<()> for CompactMemory {
     }
 }
 
-crate::task::register!(CompactMemory, crate::task::OnMachine, "", false);
+crate::task::cli_entry!("compact-memory": CompactMemory, crate::task::OnMachine, false);

@@ -81,7 +81,7 @@ impl Run<Option<Origin>> for Size {
     }
 }
 
-crate::task::register!(Size, crate::task::OnOrigin<true>, "", false);
+crate::task::cli_entry!("size": Size, crate::task::OnOrigin<true>, false);
 
 /// The device and memory of this machine, in bytes.
 #[derive(Default)]

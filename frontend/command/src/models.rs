@@ -37,7 +37,7 @@ impl Run<()> for Models {
     }
 }
 
-crate::task::register!(Models, crate::task::OnMachine, "", false);
+crate::task::cli_entry!("models": Models, crate::task::OnMachine, false);
 
 fn readme(path: &Path) -> Result<(), Stop> {
     let failed = |e: std::io::Error| Stop::Failed(format!("{}: {e}", path.display()));

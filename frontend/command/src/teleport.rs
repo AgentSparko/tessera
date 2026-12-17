@@ -979,7 +979,7 @@ impl Run<()> for Teleport {
     }
 }
 
-crate::task::register!(Teleport, crate::task::OnMachine, "", false);
+crate::task::cli_entry!("teleport": Teleport, crate::task::OnMachine, false);
 
 pub fn run(rest: &[String], sink: &mut dyn Sink) -> Result<(), Stop> {
     let args = parse(rest)?;

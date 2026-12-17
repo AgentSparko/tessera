@@ -40,4 +40,4 @@ impl Run<Source> for Fetch {
     }
 }
 
-crate::task::register!(Fetch, crate::task::OnSource, "", false);
+crate::task::cli_entry!("fetch": Fetch, crate::task::OnSource, false);

@@ -523,7 +523,7 @@ impl Run<Option<Origin>> for Tune {
     }
 }
 
-crate::task::register!(Tune, crate::task::OnOrigin<true>, "", false);
+crate::task::cli_entry!("tune": Tune, crate::task::OnOrigin<true>, false);
 
 /// Enables `--tune` and sizes slots for `streams`.
 pub(crate) fn enable_tune(

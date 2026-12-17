@@ -559,4 +559,4 @@ impl Run<Option<Origin>> for Transcribe {
     }
 }
 
-crate::task::register!(Transcribe, crate::task::OnOrigin<true>, "", false);
+crate::task::cli_entry!("transcribe": Transcribe, crate::task::OnOrigin<true>, false);

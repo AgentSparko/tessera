@@ -72,7 +72,7 @@ impl Run<Option<Origin>> for CheckKernels {
     }
 }
 
-crate::task::register!(CheckKernels, crate::task::OnOrigin<true>, "", false);
+crate::task::cli_entry!("check-kernels": CheckKernels, crate::task::OnOrigin<true>, false);
 
 pub(crate) fn finish_outcome(report: &CheckReport) -> Result<(), Stop> {
     if report.kernels.is_empty() {

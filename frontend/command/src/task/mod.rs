@@ -10,7 +10,6 @@ use crate::source::{Origin, Source, Stop};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use tessera_engine::progress::Progress;
-pub(crate) use tessera_frontend_registry::scatter;
 use tessera_routes::{Model, Slot};
 use tessera_serve::start::{self, Options};
 use tessera_tasks::task::{Ask, Chat, Embed, Field, Image, Run, Sink, Tag, Task, Usage, Value};
@@ -78,43 +77,51 @@ pub(crate) const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: boo
     }
 }
 
-tessera_frontend_registry::adopt! {
-    /// Every command and task entry registered in this CLI.
-    pub static CLI_ENTRIES: ByName<Entry>, key |e| format!("{} {}", e.group, e.name);
+tessera_frontend_registry::registry! {
+    /// Every command and task entry, by group and name.
+    pub static CLI_ENTRIES: ByName<Entry>;
 }
 
-/// Registers a command or task entry.
-macro_rules! register {
-    ($task:ty, $target:ty, $group:expr, $stays:expr) => {
-        const _: () = {
-            $crate::task::scatter! {
-                #[scatter($crate::task::CLI_ENTRIES)]
-                static ENTRY: $crate::task::Entry =
-                    $crate::task::entry::<$task, $target>($group, $stays);
-            }
-        };
+/// Registers a command, or a task with `task`.
+macro_rules! cli_entry {
+    (task $name:literal: $task:ty, $target:ty, $stays:expr) => {
+        $crate::task::cli_entry!(@entry "task", $name, $task, $target, $stays);
+        const _: () = assert!($crate::task::same_text($crate::task::TASK, "task"));
+    };
+    ($name:literal: $task:ty, $target:ty, $stays:expr) => {
+        $crate::task::cli_entry!(@entry "", $name, $task, $target, $stays);
+    };
+    (@entry $group:literal, $name:literal, $task:ty, $target:ty, $stays:expr) => {
+        tessera_frontend_registry::register! {
+            [$crate::task::CLI_ENTRIES]: ByName<$crate::task::Entry>,
+            concat!($group, " ", $name) =>
+                $crate::task::entry::<$task, $target>($group, $stays)
+        }
+        const _: () = assert!(
+            $crate::task::same_text($name, <$task as tessera_tasks::task::Task>::NAME),
+            concat!("entry \"", $name, "\" is not the task name"),
+        );
     };
 }
-pub(crate) use register;
+pub(crate) use cli_entry;
+pub(crate) use tessera_engine::same_text;
 
-register!(Ask, OnModel<false>, TASK, false);
-register!(Chat, OnModel<true>, TASK, false);
-register!(Embed, OnModel<false>, TASK, false);
-register!(Image, OnModel<false>, TASK, false);
-register!(Tag, OnTagger, TASK, false);
+cli_entry!(task "ask": Ask, OnModel<false>, false);
+cli_entry!(task "chat": Chat, OnModel<true>, false);
+cli_entry!(task "embed": Embed, OnModel<false>, false);
+cli_entry!(task "image": Image, OnModel<false>, false);
+cli_entry!(task "tag": Tag, OnTagger, false);
 
 /// Commands first, then tasks, in deterministic order.
 pub fn entries() -> Vec<&'static Entry> {
-    let mut out: Vec<&'static Entry> = CLI_ENTRIES.iter().collect();
+    let mut out: Vec<&'static Entry> = CLI_ENTRIES.iter().map(|e| &e.value).collect();
     out.sort_by_key(|e| (e.group, !e.stays, e.name));
     out
 }
 
 /// The entry that `group` and `name` name.
 pub fn find(group: &str, name: &str) -> Option<&'static Entry> {
-    CLI_ENTRIES
-        .iter()
-        .find(|e| e.group == group && e.name == name)
+    tessera_frontend_registry::find(&CLI_ENTRIES, &format!("{group} {name}"))
 }
 
 /// A task's run target, and how the CLI opens one.
