@@ -1,9 +1,12 @@
-//! CUDA listed GQA-256 attention rules (BF16 MMA and exact FP32).
+//! CUDA listed GQA-256 attention (BF16 MMA, FP32) and wide top-k.
+
+mod topk;
 
 use tessera_cuda_attention::{
     MLA_COMMON_CUH, io_forms, io_match, page_shift, parse_span, plain_io,
 };
 
+use tessera_device::module_text as kernel_text;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;

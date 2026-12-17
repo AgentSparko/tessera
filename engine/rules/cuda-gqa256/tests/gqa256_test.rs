@@ -13,7 +13,10 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
+use tessera_rule_cases::testing::tuned;
 use tessera_run::open;
+use tessera_testkit::Noise;
+use tessera_testkit::graphs::{WideTopK, wide_top_k};
 
 /// The q dtype of the case format is f32 only.
 #[test]
@@ -100,5 +103,42 @@ fn gqa256_crafted_parity() {
         find_step(&plan_f, "fast_gqa256_attend");
         let got_f = open(plan_f, &settings).unwrap().run(&fp8_views).unwrap();
         assert_out("fp8 Q=131072", &got_f, &fp8_exp, 1.0e-2);
+    }
+}
+
+/// Values on a 1/8 grid tie at the threshold.
+#[test]
+fn top_k_ties() {
+    let Some(settings) = cuda_runs().into_iter().next() else {
+        return;
+    };
+    let mut rng = Noise(4099);
+    for (rows, width, k, knob) in [
+        (1usize, 65_536usize, 2048u64, &[][..]),
+        (256, 16_384, 256, &[]),
+        (256, 16_384, 256, &["fast_top_k:splits=4"]),
+        (16, 16_385, 2048, &[]),
+        (16, 32_768, 2048, &[]),
+        (16, 32_768, 2048, &["fast_top_k:row_wide_min_width=16384"]),
+        (16, 65_536, 2048, &["fast_top_k:row_full_min_width=49152"]),
+    ] {
+        let spec = WideTopK {
+            max_rows: rows as u64,
+            max_width: width as u64,
+            top_k: k,
+        };
+        let g = wide_top_k(&spec);
+        let mut x: Vec<f32> = (0..rows * width)
+            .map(|_| (rng.draw() * 8.0).round() / 8.0)
+            .collect();
+        (x[0], x[2], x[width - 1]) = (4.0, 4.0, f32::NEG_INFINITY);
+        let inputs = [Tensor::f32(vec![rows, width], x)];
+        let want = run(&g, &[], 0, &inputs).unwrap();
+        let dev = tuned(&Device::guess(&settings), knob);
+        let sizes = [(Rows, rows as u64), (Context, width as u64)];
+        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        let got = open(plan, &settings).unwrap().run(&[inputs[0].view()]).unwrap();
+        let same = got[0].indices().unwrap() == want[0].indices().unwrap();
+        assert!(same, "rows={rows} {knob:?}");
     }
 }

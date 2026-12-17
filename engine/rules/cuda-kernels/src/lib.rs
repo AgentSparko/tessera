@@ -18,7 +18,6 @@ mod route;
 mod shared_mlp;
 
 pub use shared_mlp::{PLAIN_BODIES, SITU_BODIES};
-mod topk;
 
 use tessera_device::module_text as kernel_text;
 

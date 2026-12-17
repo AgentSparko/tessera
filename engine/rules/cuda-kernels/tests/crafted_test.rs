@@ -4,7 +4,7 @@ use common::{assert_close, bf16_io, bits, cuda, exec, gb10_host, live_platform, 
 use common::{sig_gate, smlp, to_f32, tuned, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
-use tessera_graph::DimName::{Context, Rows};
+use tessera_graph::DimName::Rows;
 use tessera_graph::{Bf16, Composite, DType, Graph, NodeId, Op, Region};
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
@@ -14,7 +14,7 @@ use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::names;
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
 use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi};
-use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, narrow, wide_top_k};
+use tessera_testkit::graphs::{gate_down, hc_mix, narrow};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
@@ -402,40 +402,6 @@ fn hc_mix_exact_rejects() {
     for (which, rule) in [inject, inject, "cuda_hc_up_mix"].into_iter().enumerate() {
         let plan = lower(&scoped(pre.clone(), which), 0, &[(Rows, 2048)], &dev).unwrap();
         assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
-    }
-}
-/// Values on a 1/8 grid tie at the threshold.
-#[test]
-fn top_k_ties() {
-    let Some(settings) = cuda() else { return };
-    let mut rng = Noise(4099);
-    for (rows, width, k, knob) in [
-        (1usize, 65_536usize, 2048u64, &[][..]),
-        (256, 16_384, 256, &[]),
-        (256, 16_384, 256, &["fast_top_k:splits=4"]),
-        (16, 16_385, 2048, &[]),
-        (16, 32_768, 2048, &[]),
-        (16, 32_768, 2048, &["fast_top_k:row_wide_min_width=16384"]),
-        (16, 65_536, 2048, &["fast_top_k:row_full_min_width=49152"]),
-    ] {
-        let spec = WideTopK {
-            max_rows: rows as u64,
-            max_width: width as u64,
-            top_k: k,
-        };
-        let g = wide_top_k(&spec);
-        let mut x: Vec<f32> = (0..rows * width)
-            .map(|_| (rng.draw() * 8.0).round() / 8.0)
-            .collect();
-        (x[0], x[2], x[width - 1]) = (4.0, 4.0, f32::NEG_INFINITY);
-        let inputs = [Tensor::f32(vec![rows, width], x)];
-        let want = run(&g, &[], 0, &inputs).unwrap();
-        let dev = tuned(&Device::guess(&settings), knob);
-        let sizes = [(Rows, rows as u64), (Context, width as u64)];
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let got = exec(plan, &[], &inputs, &settings);
-        let same = got[0].indices().unwrap() == want[0].indices().unwrap();
-        assert!(same, "rows={rows} {knob:?}");
     }
 }
 /// Narrow matmul on exact, extreme and rounding inputs.

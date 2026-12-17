@@ -15,5 +15,4 @@ tessera_rule_cases::cases_shards!(
     route_cases_match: "route.json" => ["cuda_route", "rocm_route"];
     shared_mlp_cases_match: "shared_mlp.json" => ["shared_down_scaled_cuda", "shared_swiglu_cuda"];
     ssm_gate_norm_cases_match: "ssm_gate_norm.json" => ["cuda_ssm_gate_norm"];
-    top_k_cases_match: "top_k.json" => ["fast_top_k"];
 );
