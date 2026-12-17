@@ -142,11 +142,14 @@ impl<'a> LanePost<'a> {
     /// Writes a slice and inline tail in one WR.
     pub(crate) fn write_raw(&mut self, slice: LaneSlice) -> Result<(), Error> {
         let mut prepared = self.prepare_write(slice);
-        let bits = if self.link.posted.is_multiple_of(32) {
+        let mut bits = if self.link.posted.is_multiple_of(32) {
             ibv::SEND_SIGNALED
         } else {
             0
         };
+        if slice.total > 0 && slice.total <= self.link.inline_max as usize {
+            bits |= ibv::SEND_INLINE;
+        }
         let mut write = SendWr::write(
             &mut prepared.data,
             prepared.to_recv,

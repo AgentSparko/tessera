@@ -635,10 +635,13 @@ impl Engine {
             spins = spins.wrapping_add(1);
             if spins.is_multiple_of(1024) {
                 self.poll()?;
-                if start.elapsed() > ROUND {
+                let elapsed = start.elapsed();
+                if elapsed > ROUND {
                     return Err(self.late(seq));
                 }
-                thread::yield_now();
+                if elapsed > Duration::from_millis(2) {
+                    thread::yield_now();
+                }
             } else {
                 std::hint::spin_loop();
             }
