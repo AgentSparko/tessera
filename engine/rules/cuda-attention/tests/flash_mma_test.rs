@@ -125,56 +125,54 @@ fn flash_mma_parity() {
     if picked() != Some(Backend::Cuda) {
         return;
     }
-    let mut rng = Noise(4242);
-    // Odd tails, grouped heads, windows and unequal lengths.
-    for c in [
-        (2, [4, 4, 128], [1000, 1000], Mask::Bidirectional, false),
-        (1, [8, 2, 128], [777, 777], Mask::Causal, true),
-        (1, [2, 2, 64], [300, 300], Mask::Within(40), false),
-        (1, [2, 2, 128], [300, 500], Mask::Bidirectional, true),
-        (1, [2, 1, 128], [300, 500], Mask::Causal, false),
-        (1, [2, 2, 128], [520, 520], Mask::Back(100), true),
-        (1, [1, 1, 128], [1, 1], Mask::Bidirectional, false),
-    ] {
-        check(&c, &FLASH_MMA, &mut rng);
-    }
-}
-
-#[test]
-fn flash_mma256_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let mut rng = Noise(256256);
-    for c in [
-        (1, [4, 2, 256], [512, 512], Mask::Within(512), true),
-        (2, [4, 2, 256], [137, 137], Mask::Within(40), false),
-        (1, [4, 2, 256], [192, 192], Mask::Bidirectional, true),
-        (1, [4, 1, 256], [77, 77], Mask::Causal, true),
-        (1, [2, 1, 256], [50, 90], Mask::Bidirectional, false),
-        (1, [2, 2, 256], [110, 110], Mask::Back(40), true),
-        (1, [1, 1, 256], [1, 1], Mask::Within(512), true),
-    ] {
-        check(&c, &FLASH_MMA256, &mut rng);
-    }
-}
-
-#[test]
-fn flash_mma512_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let mut rng = Noise(512512);
-    for c in [
-        (1, [1, 1, 512], [192, 192], Mask::Bidirectional, false),
-        (1, [1, 1, 512], [137, 137], Mask::Bidirectional, true),
-        (2, [2, 2, 512], [65, 65], Mask::Within(24), false),
-        (1, [4, 2, 512], [77, 77], Mask::Causal, true),
-        (1, [2, 1, 512], [50, 90], Mask::Bidirectional, true),
-        (1, [2, 1, 512], [50, 90], Mask::Causal, false),
-        (1, [2, 2, 512], [110, 110], Mask::Back(40), true),
-        (1, [1, 1, 512], [1, 1], Mask::Bidirectional, false),
-    ] {
-        check(&c, &FLASH_MMA512, &mut rng);
+    // Odd tails, grouped heads, windows and unequal lengths across D=64..512.
+    let suites: [(u64, &Rule, &[Case]); 3] = [
+        (
+            4242,
+            &FLASH_MMA,
+            &[
+                (2, [4, 4, 128], [1000, 1000], Mask::Bidirectional, false),
+                (1, [8, 2, 128], [777, 777], Mask::Causal, true),
+                (1, [2, 2, 64], [300, 300], Mask::Within(40), false),
+                (1, [2, 2, 128], [300, 500], Mask::Bidirectional, true),
+                (1, [2, 1, 128], [300, 500], Mask::Causal, false),
+                (1, [2, 2, 128], [520, 520], Mask::Back(100), true),
+                (1, [1, 1, 128], [1, 1], Mask::Bidirectional, false),
+            ],
+        ),
+        (
+            256256,
+            &FLASH_MMA256,
+            &[
+                (1, [4, 2, 256], [512, 512], Mask::Within(512), true),
+                (4, [4, 1, 256], [192, 192], Mask::Within(512), true),
+                (2, [4, 2, 256], [137, 137], Mask::Within(40), false),
+                (1, [4, 2, 256], [192, 192], Mask::Bidirectional, true),
+                (1, [4, 1, 256], [77, 77], Mask::Causal, true),
+                (1, [2, 1, 256], [50, 90], Mask::Bidirectional, false),
+                (1, [2, 2, 256], [110, 110], Mask::Back(40), true),
+                (1, [1, 1, 256], [1, 1], Mask::Within(512), true),
+            ],
+        ),
+        (
+            512512,
+            &FLASH_MMA512,
+            &[
+                (1, [1, 1, 512], [192, 192], Mask::Bidirectional, false),
+                (1, [1, 1, 512], [137, 137], Mask::Bidirectional, true),
+                (2, [2, 2, 512], [65, 65], Mask::Within(24), false),
+                (1, [4, 2, 512], [77, 77], Mask::Causal, true),
+                (1, [2, 1, 512], [50, 90], Mask::Bidirectional, true),
+                (1, [2, 1, 512], [50, 90], Mask::Causal, false),
+                (1, [2, 2, 512], [110, 110], Mask::Back(40), true),
+                (1, [1, 1, 512], [1, 1], Mask::Bidirectional, false),
+            ],
+        ),
+    ];
+    for (seed, rule, cases) in suites {
+        let mut rng = Noise(seed);
+        for c in cases {
+            check(c, rule, &mut rng);
+        }
     }
 }

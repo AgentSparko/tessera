@@ -19,8 +19,14 @@ tessera_kernel_registry::knob_table! {
     kernel "flash_mma256" as Flash256MmaTune;
     warps = 8, knob 2..=8;
     block_keys = 32, knob 16..=64;
+    nosplit = 0, knob 0..=1;
+    shared_kv = 0, knob 0..=1;
     min_blocks, knob 1..=4, unset;
     warps = 4, rows 1..=128;
+    warps = 4, rows 256..=u64::MAX, chip "sm_121";
+    nosplit = 1, rows 256..=u64::MAX, chip "sm_121";
+    shared_kv = 1, rows 513..=u64::MAX, chip "sm_121";
+    min_blocks = 2, rows 513..=u64::MAX, chip "sm_121";
 }
 
 tessera_kernel_registry::knob_table! {
@@ -31,16 +37,22 @@ tessera_kernel_registry::knob_table! {
     block_keys = 32, chip "sm_121";
 }
 
-fn split_d(width: usize) -> usize {
-    width / 128
+fn split_d(width: usize, nosplit: bool) -> usize {
+    if nosplit { 1 } else { width / 128 }
 }
 
-fn block_rows(width: usize, warps: usize) -> usize {
-    (warps / split_d(width)) * 16
+fn block_rows(width: usize, warps: usize, nosplit: bool) -> usize {
+    (warps / split_d(width, nosplit)) * 16
 }
 
-fn smem_bytes(width: usize, warps: usize, bk: usize) -> usize {
-    2 * bk * width * 2 + warps * bk * 64
+fn smem_bytes(width: usize, warps: usize, bk: usize, nosplit: bool, shared_kv: bool) -> usize {
+    if nosplit {
+        let bq = block_rows(width, warps, true);
+        let kv_tiles = if shared_kv { 1 } else { 2 };
+        (bq + kv_tiles * bk) * width * 2
+    } else {
+        2 * bk * width * 2 + warps * bk * 64
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -50,27 +62,27 @@ fn smem_bytes(width: usize, warps: usize, bk: usize) -> usize {
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
     accepts = input > 2 || form.name() == "bf16",
     emits = io_match(self.y_bf16, form),
-    needs = flash_mma_needs(smem_bytes(self.a.width, self.warps, self.block_keys), self.warps),
+    needs = flash_mma_needs(smem_bytes(self.a.width, self.warps, self.block_keys, self.nosplit, self.shared_kv), self.warps),
     order = Order::PerConfig,
     source = fm_source(self),
     launches = whole_launch(
         &self.a,
         &self.scale,
         step,
-        self.a.queries.div_ceil(block_rows(self.a.width, self.warps)),
+        self.a.queries.div_ceil(block_rows(self.a.width, self.warps, self.nosplit)),
         32 * self.warps,
     ),
     load = Some(flash_mma_load(
         &self.a,
         self.warps,
-        block_rows(self.a.width, self.warps),
+        block_rows(self.a.width, self.warps, self.nosplit),
         self.block_keys,
-        smem_bytes(self.a.width, self.warps, self.block_keys) as f64,
+        smem_bytes(self.a.width, self.warps, self.block_keys, self.nosplit, self.shared_kv) as f64,
         self.y_bf16,
         len,
     )),
     load_key = tessera_lower::load_key((
-        self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys), self.min_blocks, self.y_bf16
+        self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys, self.nosplit, self.shared_kv), self.min_blocks, self.y_bf16
     )),
     unproven,
 )]
@@ -79,6 +91,8 @@ struct FlashMmaSplit {
     scale: f32,
     warps: usize,
     block_keys: usize,
+    nosplit: bool,
+    shared_kv: bool,
     min_blocks: Option<u32>,
     y_bf16: bool,
 }
@@ -89,6 +103,12 @@ fn fm_source(k: &FlashMmaSplit) -> Source {
         ("FM_WARPS", k.warps),
         ("FM_BK", k.block_keys),
     ];
+    if k.nosplit {
+        defs.push(("FM_NOSPLIT", 1));
+    }
+    if k.shared_kv {
+        defs.push(("FM_SHARED_KV", 1));
+    }
     defs.extend(k.min_blocks.map(|v| ("FLASH512_MIN_BLOCKS", v as usize)));
     let entry = if k.a.width == 256 {
         ENTRY_256
@@ -109,25 +129,38 @@ fn check_width(tree: &Tree, at: T, width: usize) -> Option<Result<Vec<Draft>, St
         return None;
     }
     let target = tessera_lower::plan_target(tree, a.seqs * a.queries);
-    let (warps, block_keys, min_blocks) = if width == 256 {
+    let (warps, block_keys, nosplit, shared_kv, min_blocks) = if width == 256 {
         let tune = Flash256MmaTune::at(&tree.knobs, target);
+        let nosplit = tune.nosplit() != 0;
+        let shared_kv = nosplit && tune.shared_kv() != 0;
         (
             tune.warps(),
             tune.block_keys(),
+            nosplit,
+            shared_kv,
             tune.min_blocks().map(|v| v as u32),
         )
     } else {
         let tune = Flash512MmaTune::at(&tree.knobs, target);
-        (8, tune.block_keys(), tune.min_blocks().map(|v| v as u32))
+        (
+            8,
+            tune.block_keys(),
+            false,
+            false,
+            tune.min_blocks().map(|v| v as u32),
+        )
     };
-    let sd = split_d(width);
+    let sd = split_d(width, nosplit);
     let chunks = width / 8;
     let threads = 32 * warps;
+    let rstep = threads / chunks;
+    let bq = block_rows(width, warps, nosplit);
     if !warps.is_multiple_of(sd)
         || !block_keys.is_multiple_of(16)
         || threads < chunks
         || !threads.is_multiple_of(chunks)
-        || !block_keys.is_multiple_of(threads / chunks)
+        || !block_keys.is_multiple_of(rstep)
+        || (nosplit && !bq.is_multiple_of(rstep))
     {
         return Some(Err(format!(
             "warps={warps} block_keys={block_keys} invalid for D={width}"
@@ -138,6 +171,8 @@ fn check_width(tree: &Tree, at: T, width: usize) -> Option<Result<Vec<Draft>, St
         scale: site.scale,
         warps,
         block_keys,
+        nosplit,
+        shared_kv,
         min_blocks,
         y_bf16: a.out_form.name() == "bf16",
     };

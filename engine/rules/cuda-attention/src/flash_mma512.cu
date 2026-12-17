@@ -9,17 +9,23 @@
 #define FM_WARPS 8
 #define FM_BK 16
 #endif
+#ifndef FM_NOSPLIT
+#define FM_NOSPLIT 0
+#endif
+#ifndef FM_SHARED_KV
+#define FM_SHARED_KV 0
+#endif
 #ifndef FLASH512_MIN_BLOCKS
 #define FLASH512_MIN_BLOCKS 1
 #endif
 
 namespace {
 
-constexpr u32 FM_DW = 128u;
+constexpr u32 FM_DW = FM_NOSPLIT ? FM_D : 128u;
 constexpr u32 FM_SPLIT_D = FM_D / FM_DW;
 constexpr u32 FM_RG = FM_WARPS / FM_SPLIT_D;
-constexpr u32 FM_DT = 16u;
-constexpr u32 FM_KS = 8u;
+constexpr u32 FM_DT = FM_DW / 8u;
+constexpr u32 FM_KS = FM_DW / 16u;
 constexpr u32 FM_BQ = FM_RG * 16u;
 constexpr u32 FM_NT = FM_BK / 8u;
 constexpr u32 FM_THREADS = FM_WARPS * 32u;
@@ -27,11 +33,24 @@ constexpr u32 FM_CHUNKS = FM_D / 8u;
 constexpr u32 FM_ROW_BYTES = FM_D * 2u;
 constexpr float FM_LOG2E = 1.4426950408889634f;
 
+#if FM_NOSPLIT && FM_SHARED_KV
+struct FmSmem {
+    alignas(16) u16 s_q[FM_BQ][FM_D];
+    alignas(16) u16 s_k[FM_BK][FM_D];
+};
+#elif FM_NOSPLIT
+struct FmSmem {
+    alignas(16) u16 s_q[FM_BQ][FM_D];
+    alignas(16) u16 s_k[FM_BK][FM_D];
+    alignas(16) u16 s_v[FM_BK][FM_D];
+};
+#else
 struct FmSmem {
     alignas(16) u16 s_k[FM_BK][FM_D];
     alignas(16) u16 s_v[FM_BK][FM_D];
-    float sc[FM_RG][FM_SPLIT_D][FM_NT][4][32];
+    alignas(16) float4 sc[FM_RG][FM_SPLIT_D][FM_NT][32];
 };
+#endif
 
 static __device__ __forceinline__ u32 fm_swz(u32 r, u32 c) {
     return r * FM_ROW_BYTES + ((c ^ (r & 7u)) << 4u);
@@ -41,15 +60,16 @@ static __device__ __forceinline__ bool fm_ninf(float v) {
     return __float_as_uint(v) == 0xff800000u;
 }
 
+template <u32 NROWS>
 static __device__ __forceinline__ void fm_stage(
-    u32 tile, const u16* base, u64 stride, u32 key0, u32 keys, u32 tid) {
+    u32 tile, const u16* base, u64 stride, u32 row0, u32 limit, u32 tid) {
     constexpr u32 RSTEP = FM_THREADS / FM_CHUNKS;
     u32 c = tid & (FM_CHUNKS - 1u), r0 = tid / FM_CHUNKS;
 #pragma unroll
-    for (u32 st = 0u; st < FM_BK / RSTEP; st++) {
+    for (u32 st = 0u; st < NROWS / RSTEP; st++) {
         u32 r = r0 + st * RSTEP;
-        bool live = (key0 + r) < keys;
-        const u16* src = base + u64(live ? (key0 + r) : 0u) * stride + (c << 3u);
+        bool live = (row0 + r) < limit;
+        const u16* src = base + u64(live ? (row0 + r) : 0u) * stride + (c << 3u);
         u32 dst = tile + fm_swz(r, c);
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                      :: "r"(dst), "l"(src), "r"(live ? 16u : 0u) : "memory");
@@ -102,15 +122,6 @@ FM_ENTRY(
     }
 
     const u32 r0 = q0 + (rg << 4u) + g, r1 = r0 + 8u;
-    u32 qa[FM_KS][4];
-#pragma unroll
-    for (u32 ks = 0u; ks < FM_KS; ks++) {
-        u32 c = (ks << 4u) + (t << 1u);
-        qa[ks][0] = r0 < queries ? *reinterpret_cast<const u32*>(qh + u64(r0) * q_stride + c) : 0u;
-        qa[ks][1] = r1 < queries ? *reinterpret_cast<const u32*>(qh + u64(r1) * q_stride + c) : 0u;
-        qa[ks][2] = r0 < queries ? *reinterpret_cast<const u32*>(qh + u64(r0) * q_stride + c + 8u) : 0u;
-        qa[ks][3] = r1 < queries ? *reinterpret_cast<const u32*>(qh + u64(r1) * q_stride + c + 8u) : 0u;
-    }
     const u32 from0 = lo_of(min(r0, queries - 1u)), to0 = r0 < queries ? hi_of(r0) : 0u;
     const u32 from1 = lo_of(min(r1, queries - 1u)), to1 = r1 < queries ? hi_of(r1) : 0u;
 
@@ -121,48 +132,101 @@ FM_ENTRY(
     const float sl = scale * FM_LOG2E;
 
     const u32 ktile = u32(__cvta_generic_to_shared(sm.s_k));
+#if FM_NOSPLIT
+    const u32 qtile = u32(__cvta_generic_to_shared(sm.s_q));
+#if FM_SHARED_KV
+    const u32 vtile = ktile;
+#else
     const u32 vtile = u32(__cvta_generic_to_shared(sm.s_v));
-    fm_stage(ktile, kh, kv_stride, kb_lo * FM_BK, keys, tid);
+#endif
+    fm_stage<FM_BQ>(qtile, qh, q_stride, q0, queries, tid);
+    fm_stage<FM_BK>(ktile, kh, kv_stride, kb_lo * FM_BK, keys, tid);
     attn_cp_commit();
     attn_cp_wait0();
     __syncthreads();
+    const u32 qr_ldm = (rg << 4u) + (lane & 15u), qc_bit = lane >> 4u;
+#else
+    u32 qa[FM_KS][4];
+#pragma unroll
+    for (u32 ks = 0u; ks < FM_KS; ks++) {
+        u32 c = (ks << 4u) + (t << 1u);
+        qa[ks][0] = r0 < queries ? *reinterpret_cast<const u32*>(qh + u64(r0) * q_stride + c) : 0u;
+        qa[ks][1] = r1 < queries ? *reinterpret_cast<const u32*>(qh + u64(r1) * q_stride + c) : 0u;
+        qa[ks][2] = r0 < queries ? *reinterpret_cast<const u32*>(qh + u64(r0) * q_stride + c + 8u) : 0u;
+        qa[ks][3] = r1 < queries ? *reinterpret_cast<const u32*>(qh + u64(r1) * q_stride + c + 8u) : 0u;
+    }
+    const u32 vtile = u32(__cvta_generic_to_shared(sm.s_v));
+    fm_stage<FM_BK>(ktile, kh, kv_stride, kb_lo * FM_BK, keys, tid);
+    attn_cp_commit();
+    attn_cp_wait0();
+    __syncthreads();
+#endif
 
     for (u32 kb = kb_lo; kb < kb_hi; kb++) {
         const u32 key0 = kb * FM_BK;
-        fm_stage(vtile, vh, kv_stride, key0, keys, tid);
+#if !FM_SHARED_KV
+        fm_stage<FM_BK>(vtile, vh, kv_stride, key0, keys, tid);
         attn_cp_commit();
+#endif
 
         float s[FM_NT][4];
 #pragma unroll
         for (u32 nt = 0u; nt < FM_NT; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
 #pragma unroll
         for (u32 ks = 0u; ks < FM_KS; ks++) {
+#if FM_NOSPLIT
+            u32 qf[4];
+            attn_ldm_x4_s(qf, qtile + fm_swz(qr_ldm, (ks << 1u) + qc_bit));
+#endif
 #pragma unroll
             for (u32 np = 0u; np < FM_NT / 2u; np++) {
                 u32 b[4];
                 u32 kr = (np << 4u) + (lane & 7u) + ((lane >> 4u) << 3u);
                 u32 ch = (dw << 4u) + (ks << 1u) + ((lane >> 3u) & 1u);
                 attn_ldm_x4_s(b, ktile + fm_swz(kr, ch));
+#if FM_NOSPLIT
+                mma::mma_bf16_m16n8k16(s[np * 2u], qf, b);
+                mma::mma_bf16_m16n8k16(s[np * 2u + 1u], qf, b + 2u);
+#else
                 mma::mma_bf16_m16n8k16(s[np * 2u], qa[ks], b);
                 mma::mma_bf16_m16n8k16(s[np * 2u + 1u], qa[ks], b + 2u);
+#endif
             }
         }
+#if FM_SHARED_KV
+        __syncthreads();
+        fm_stage<FM_BK>(vtile, vh, kv_stride, key0, keys, tid);
+        attn_cp_commit();
+#endif
+#if !FM_NOSPLIT
 #pragma unroll
         for (u32 nt = 0u; nt < FM_NT; nt++) {
-#pragma unroll
-            for (u32 e = 0u; e < 4u; e++) sm.sc[rg][dw][nt][e][lane] = s[nt][e];
+            sm.sc[rg][dw][nt][lane] = make_float4(s[nt][0], s[nt][1], s[nt][2], s[nt][3]);
         }
         asm volatile("bar.sync %0, %1;" :: "r"(rg + 1u), "r"(FM_SPLIT_D * 32u) : "memory");
+#endif
         bool masked = (key0 < solid_lo) || (key0 + FM_BK > solid_hi);
 #pragma unroll
         for (u32 nt = 0u; nt < FM_NT; nt++) {
+#if !FM_NOSPLIT
+            if constexpr (FM_SPLIT_D == 2u) {
+                float4 o4 = sm.sc[rg][dw ^ 1u][nt][lane];
+                s[nt][0] += o4.x;
+                s[nt][1] += o4.y;
+                s[nt][2] += o4.z;
+                s[nt][3] += o4.w;
+            } else {
+                float4 a = sm.sc[rg][0][nt][lane], b = sm.sc[rg][1][nt][lane];
+                float4 c = sm.sc[rg][2][nt][lane], d = sm.sc[rg][3][nt][lane];
+                s[nt][0] = a.x + b.x + c.x + d.x;
+                s[nt][1] = a.y + b.y + c.y + d.y;
+                s[nt][2] = a.z + b.z + c.z + d.z;
+                s[nt][3] = a.w + b.w + c.w + d.w;
+            }
+#endif
 #pragma unroll
             for (u32 e = 0u; e < 4u; e++) {
-                float sv = sm.sc[rg][0][nt][e][lane] + sm.sc[rg][1][nt][e][lane];
-                if constexpr (FM_SPLIT_D == 4u) {
-                    sv += sm.sc[rg][2][nt][e][lane] + sm.sc[rg][3][nt][e][lane];
-                }
-                sv *= sl;
+                float sv = s[nt][e] * sl;
                 if (masked) {
                     u32 j = key0 + (nt << 3u) + (t << 1u) + (e & 1u);
                     bool ok = (e < 2u) ? (j >= from0 && j < to0) : (j >= from1 && j < to1);
@@ -220,14 +284,21 @@ FM_ENTRY(
         attn_cp_wait0();
         __syncthreads();
         const bool has_next = (kb + 1u) < kb_hi;
+#if !FM_SHARED_KV
         if (has_next) {
-            fm_stage(ktile, kh, kv_stride, (kb + 1u) * FM_BK, keys, tid);
+            fm_stage<FM_BK>(ktile, kh, kv_stride, (kb + 1u) * FM_BK, keys, tid);
             attn_cp_commit();
         }
+#endif
 
         attn_flash_pv<FM_BK, FM_DT>(o, pa, vtile, dw << 4u, lane, fm_swz);
 
         if (has_next) {
+#if FM_SHARED_KV
+            __syncthreads();
+            fm_stage<FM_BK>(ktile, kh, kv_stride, (kb + 1u) * FM_BK, keys, tid);
+            attn_cp_commit();
+#endif
             attn_cp_wait0();
             __syncthreads();
         }
