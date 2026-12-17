@@ -15,14 +15,6 @@ fn make_join(left: usize, right: usize, rows: usize) -> Join {
     }
 }
 
-fn render_metal(left: usize, right: usize, rows: usize) -> String {
-    let join = make_join(left, right, rows);
-    let Source::Made(body) = join.source() else {
-        panic!("join is generated");
-    };
-    body.text().render(Dialect::Metal)
-}
-
 #[test]
 fn offsets_widen() {
     // Cases 1 and 3 overflow u32 offsets or widths.
@@ -52,7 +44,10 @@ fn offsets_widen() {
         ),
     ];
     for ([left, right, rows], has, lacks) in cases {
-        let text = render_metal(left, right, rows);
+        let Source::Made(body) = make_join(left, right, rows).source() else {
+            panic!("join is generated");
+        };
+        let text = body.text().render(Dialect::Metal);
         for want in has {
             assert!(text.contains(want), "expected {want}:\n{text}");
         }

@@ -1,12 +1,10 @@
+use common::{f32t, push_entry};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType,
-};
+use tessera_graph::{Act, Dim, EntryKind, Graph, NodeId, Op, Role, Row, Stage};
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::sites::Chain;
 use tessera_lower::{
@@ -14,6 +12,8 @@ use tessera_lower::{
     Wants, define_prefix, kernel_identity, prefixed,
 };
 use tessera_testkit::graphs::push_node as push;
+
+mod common;
 
 struct CountingAlloc;
 
@@ -50,29 +50,8 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
 
-fn f32_ty(dims: Vec<tessera_graph::DimExpr>) -> TensorType {
-    TensorType::new(dims, DType::F32)
-}
-
 fn row(stage: Stage) -> Op {
     Op::Row(Row(vec![stage]))
-}
-
-/// A step entry with two `ty` token inputs.
-fn step_entry(g: &mut Graph, ty: &TensorType, outs: &[NodeId]) {
-    let port = || Port {
-        role: Role::Tokens,
-        ty: ty.clone(),
-    };
-    let output = |&node: &NodeId| Output {
-        role: Role::Logits,
-        node,
-    };
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![port(), port()],
-        outputs: outs.iter().map(output).collect(),
-    });
 }
 
 /// The chain site at `g`'s first output, and its tree.
@@ -164,11 +143,7 @@ fn source_identity() {
         [("made_a", add), ("made_b", add), ("made_a", mul)],
     ] {
         let dev = Device::default();
-        let (a, b, c) = (
-            Same(a.0, a.1, 1e-6),
-            Same(b.0, b.1, 9e-6),
-            Same(c.0, c.1, 5e-6),
-        );
+        let [a, b, c] = [(a, 1e-6), (b, 9e-6), (c, 5e-6)].map(|((n, body), g)| Same(n, body, g));
         let [ia, ib, ic] = [a, b, c].map(|k| kernel_identity(&k));
         assert_eq!((ia.0.as_ref(), ib.0.as_ref()), (a.0, b.0));
         assert!(ia != ib && ia != ic);
@@ -422,11 +397,8 @@ impl PolicyKernel {
 
 #[test]
 fn derived_load_key_explicit() {
-    let (len, a, b) = (
-        16_777_216,
-        DerivedKeyed { scale: false },
-        DerivedKeyed { scale: true },
-    );
+    let len = 16_777_216;
+    let [a, b] = [false, true].map(|scale| DerivedKeyed { scale });
     assert!(a.load_key().is_some() && b.load_key().is_some() && a.load_key() != b.load_key());
     let dev = gb10_device();
     DERIVED_LOADS.with(|n| n.set(0));
@@ -439,10 +411,7 @@ fn derived_load_key_explicit() {
     assert_eq!(DERIVED_LOADS.with(Cell::get), 2);
     assert_eq!(order_free(&a, &b, len), (sa, sb));
     // Missing load_key stays uncached even with equal Debug text.
-    let (pa, pb) = (
-        PolicyKernel(LoadPolicy(true)),
-        PolicyKernel(LoadPolicy(false)),
-    );
+    let [pa, pb] = [true, false].map(|p| PolicyKernel(LoadPolicy(p)));
     assert_eq!(
         (format!("{pa:?}"), pa.load_key(), pb.load_key()),
         (format!("{pb:?}"), None, None)
@@ -488,7 +457,7 @@ fn gpu_skips_lacked_rules() {
 /// `silu(min(x, 7)) * clamp(up, lo, 7)`. `shared` also outputs the clamp.
 fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
     let mut graph = Graph::new(vec![Dim::bounded(Rows, 8)]);
-    let x_ty = f32_ty(vec![Rows.into(), 128u64.into()]);
+    let x_ty = f32t(vec![Rows.into(), 128u64.into()]);
     let g = &mut graph;
     let x = push(g, Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
     let up = push(g, Op::Input { entry: 0, port: 1 }, vec![], x_ty.clone());
@@ -499,7 +468,9 @@ fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
     let hi = push(g, row(first), vec![up], x_ty.clone());
     let held = push(g, row(second), vec![hi], x_ty.clone());
     let out = push(g, row(Stage::Mul), vec![act, held], x_ty.clone());
-    step_entry(g, &x_ty, &[out, held][..1 + usize::from(shared)]);
+    let ins = [(Role::Tokens, &x_ty), (Role::Tokens, &x_ty)];
+    let outs = &[out, held][..1 + usize::from(shared)];
+    push_entry(g, EntryKind::Step, &ins, outs);
     (graph, [x, up])
 }
 

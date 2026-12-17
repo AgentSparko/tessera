@@ -11,7 +11,6 @@ mod cache;
 pub mod cache_test;
 mod cost;
 mod error;
-pub mod form;
 pub mod kernels;
 mod recipe;
 pub mod rule;
@@ -37,7 +36,7 @@ pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
-pub use tessera_kernel_registry::{kernel_base, knob_table, module};
+pub use tessera_kernel_registry::{kernel_base, knob_table, metal_source, module};
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
@@ -52,6 +51,15 @@ pub use tessera_work::{Load, Ops};
 pub use tree::{
     RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack, yoco_tail,
 };
+
+/// Pins: registered storage forms for a lowered graph.
+pub mod form {
+    pub use tessera_codegen::form::{
+        BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
+        NVFP4_G16_FORM, U32_FORM, named,
+    };
+    pub use tessera_kernel_registry::form::*;
+}
 
 /// Sliding-ring chunk cap from `kv:ring_chunk`, defaulting to `RING_CHUNK`.
 pub fn ring_chunk_cap(knobs: &Knobs) -> usize {

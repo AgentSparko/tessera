@@ -3238,6 +3238,7 @@ dependencies = [
  "tessera-codegen",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-mem",
  "tessera-platform",
  "tessera-registry",
  "tessera-steps",

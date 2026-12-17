@@ -13,6 +13,7 @@ tessera-graph = { workspace = true }
 tessera-platform = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-engine-settings = { workspace = true }
+tessera-mem = { workspace = true }
 tessera-steps = { workspace = true }
 
 [dev-dependencies]

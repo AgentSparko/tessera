@@ -345,7 +345,7 @@ pub(super) fn kept_quant(
     } else {
         match plan.mla_kept.get(k as usize).copied().unwrap_or(0) as usize {
             tessera_mem::form::MLA_WIDTH => crate::form::INT4_FORM,
-            tessera_mem::form::MLA_LATENT => crate::form::INT4_512_FORM,
+            tessera_mem::form::MLA_LATENT => tessera_codegen::form::INT4_512_FORM,
             _ if gqa_w != 0 && gqa_w.is_multiple_of(32) => crate::form::INT4_G32_FORM,
             _ if plan.has_mla_kept || plan.has_gqa_32 => crate::form::FP8_FORM,
             _ => crate::form::INT4_FORM,

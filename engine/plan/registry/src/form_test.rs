@@ -1,7 +1,8 @@
 //! An expert-split mixed set is sized from its own experts.
 
-use tessera_lower::Share;
-use tessera_lower::form::{Pins, named};
+use crate::form::Pins;
+use tessera_codegen::form::named;
+use tessera_steps::Share;
 
 #[test]
 fn expert_split_sizes() {

@@ -1,17 +1,19 @@
 //! Verifies `Coded` peels shared `Expand(Reshape(x))` views without strided copies.
 
+use common::{f32t, made as r, push_entry};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Select, Shape,
+    Act, DType, Dim, DimExpr, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Select, Shape,
     Stage, TensorType, View, Weight,
 };
 use tessera_lower::form::{Load as Stored, Pins, named};
-use tessera_lower::rule::ProposeFn;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
-    ByBackend, Device, Draft, Kernel, Launch, Load, Needs, Rule, Source, Step, T, Term, Tree, lower,
+    ByBackend, Device, Draft, Kernel, Launch, Load, Needs, Source, Step, T, Term, Tree, lower,
 };
 use tessera_testkit::graphs::push_node;
+
+mod common;
 
 #[derive(Clone, Copy, Debug)]
 struct MockCoded(Coded);
@@ -62,26 +64,6 @@ impl Kernel for MockCoded {
 )]
 struct MockOp(&'static str, f64);
 
-fn r(name: &'static str, f: ProposeFn) -> &'static Rule {
-    Rule::made(name, "coded_expand_test", f)
-}
-fn f32t(shape: Vec<tessera_graph::DimExpr>) -> TensorType {
-    TensorType::new(shape, DType::F32)
-}
-
-fn push_entry(g: &mut Graph, inputs: &[(Role, TensorType)], outs: &[NodeId]) {
-    let port = |(role, ty): (Role, TensorType)| Port { role, ty };
-    let output = |&node: &NodeId| Output {
-        role: Role::Logits,
-        node,
-    };
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: inputs.iter().cloned().map(port).collect(),
-        outputs: outs.iter().map(output).collect(),
-    });
-}
-
 fn add_w(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     let idx = g.weights.len() as u32;
     g.weights.push(Weight {
@@ -96,7 +78,7 @@ fn inp(g: &mut Graph, port: u32, ty: TensorType) -> NodeId {
 fn stage(g: &mut Graph, st: Stage, args: &[NodeId], ty: TensorType) -> NodeId {
     push_node(g, Op::Row(Row(vec![st])), args.to_vec(), ty)
 }
-fn expand(g: &mut Graph, x: NodeId, to: u64, ty: TensorType) -> NodeId {
+fn expand(g: &mut Graph, x: NodeId, to: impl Into<DimExpr>, ty: TensorType) -> NodeId {
     let op = Op::View(View::Expand {
         axis: 1,
         to: to.into(),
@@ -107,13 +89,6 @@ fn reshape_one(g: &mut Graph, x: NodeId, k: u64) -> NodeId {
     let sh = vec![Rows.into(), 1u64.into(), k.into()];
     let op = Op::View(View::Reshape(Shape(sh.clone())));
     push_node(g, op, vec![x], f32t(sh))
-}
-fn expand_pair(g: &mut Graph, x: NodeId, k: u64, top_k: u64) -> NodeId {
-    let (rsh, ty) = (
-        reshape_one(g, x, k),
-        f32t(vec![Rows.into(), top_k.into(), k.into()]),
-    );
-    expand(g, rsh, top_k, ty)
 }
 fn gather(g: &mut Graph, w: NodeId, ids: NodeId, ty: TensorType) -> NodeId {
     push_node(g, Op::Select(Select::Gather), vec![w, ids], ty)
@@ -172,19 +147,21 @@ fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Gra
     let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
     let picks = if narrow_ids { 1 } else { top_k };
     let ids_dims = [Rows.into(), top_k.into()][..2 - usize::from(narrow_ids)].to_vec();
-    let (w_ty, x_ty, ids_ty) = (
-        f32t(vec![experts.into(), n.into(), k.into()]),
-        f32t(vec![Rows.into(), k.into()]),
-        TensorType::new(ids_dims, DType::U32),
-    );
+    let w_ty = f32t(vec![experts.into(), n.into(), k.into()]);
+    let x_ty = f32t(vec![Rows.into(), k.into()]);
+    let ids_ty = TensorType::new(ids_dims, DType::U32);
     let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
     let (w0, w1) = (add_w(&mut g, "w0", w_ty.clone()), add_w(&mut g, "w1", w_ty));
-    let exp = expand_pair(&mut g, x, k, top_k);
-    let p_ty = f32t(vec![Rows.into(), picks.into(), n.into(), k.into()]);
-    let (pick0, pick1) = (
-        gather(&mut g, w0, ids, p_ty.clone()),
-        gather(&mut g, w1, ids, p_ty),
+    let rsh = reshape_one(&mut g, x, k);
+    let exp = expand(
+        &mut g,
+        rsh,
+        top_k,
+        f32t(vec![Rows.into(), top_k.into(), k.into()]),
     );
+    let p_ty = f32t(vec![Rows.into(), picks.into(), n.into(), k.into()]);
+    let pick0 = gather(&mut g, w0, ids, p_ty.clone());
+    let pick1 = gather(&mut g, w1, ids, p_ty);
     let o_ty = f32t(vec![Rows.into(), top_k.into(), n.into()]);
     let mut outs = vec![
         mm(&mut g, exp, pick0, o_ty.clone()),
@@ -197,11 +174,8 @@ fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Gra
     if output_expand {
         outs.push(exp);
     }
-    push_entry(
-        &mut g,
-        &[(Role::Tokens, x_ty), (Role::Positions, ids_ty)],
-        &outs,
-    );
+    let ins = [(Role::Tokens, &x_ty), (Role::Positions, &ids_ty)];
+    push_entry(&mut g, EntryKind::Forward, &ins, &outs);
     g
 }
 
@@ -265,7 +239,12 @@ fn check_kept_view_ancestor(non_view_root: bool, want_fused: usize) {
     let exp_inner = expand(&mut g, rsh, top_k, exp_ty.clone());
     let sum = stage(&mut g, Stage::Add, &[exp_shared, exp_inner], exp_ty.clone());
     let out = stage(&mut g, Stage::Scale(3.0), &[exp_shared], exp_ty);
-    push_entry(&mut g, &[(Role::Tokens, x_ty)], &[sum, out]);
+    push_entry(
+        &mut g,
+        EntryKind::Forward,
+        &[(Role::Tokens, &x_ty)],
+        &[sum, out],
+    );
     let dev = Device::default()
         .adding(r("mock_view", propose_mock_view))
         .adding(r("mock_fallback", propose_mock_fallback))
@@ -285,11 +264,7 @@ fn clamp_swiglu_posts() {
     for post_want in [6u32, 7] {
         let mut g = build_graph(false, false, false);
         let (x_exp, ids, w0) = (NodeId(5), NodeId(1), NodeId(2));
-        let (k_ty, o_ty, p_ty) = (
-            g.nodes[5].ty.clone(),
-            g.nodes[8].ty.clone(),
-            g.nodes[6].ty.clone(),
-        );
+        let [k_ty, o_ty, p_ty] = [5, 8, 6].map(|i| g.nodes[i].ty.clone());
         let w1d = f32t(vec![8u64.into(), 128u64.into()]);
         let rot = |g: &mut Graph, n, ty| stage(g, Stage::Hadamard { block: 128 }, &[n], ty);
         let (su, sv) = (add_w(&mut g, "su", w1d.clone()), add_w(&mut g, "sv", w1d));
@@ -298,10 +273,8 @@ fn clamp_swiglu_posts() {
         let xr = rot(&mut g, xs, k_ty);
         let wp = gather(&mut g, w0, ids, p_ty);
         let m_out = mm(&mut g, xr, wp, o_ty.clone());
-        let (yr, sv_p) = (
-            rot(&mut g, m_out, o_ty.clone()),
-            gather(&mut g, sv, ids, o_ty.clone()),
-        );
+        let yr = rot(&mut g, m_out, o_ty.clone());
+        let sv_p = gather(&mut g, sv, ids, o_ty.clone());
         let c = stage(&mut g, Stage::Mul, &[yr, sv_p], o_ty.clone());
         let mut hi = stage(&mut g, Stage::Min(7.0), &[c], o_ty.clone());
         let out = if post_want == 6 {
@@ -335,17 +308,10 @@ fn map_peels_expand() {
         let full = f32t(vec![seqs.into(), Rows.into(), 8u64.into()]);
         let one = f32t(vec![seqs.into(), 1u64.into(), 8u64.into()]);
         let (x, s) = (inp(&mut g, 0, full.clone()), inp(&mut g, 1, one.clone()));
-        let exp = push_node(
-            &mut g,
-            Op::View(View::Expand {
-                axis: 1,
-                to: Rows.into(),
-            }),
-            vec![s],
-            full.clone(),
-        );
+        let exp = expand(&mut g, s, Rows, full.clone());
         let out = stage(&mut g, Stage::Mul, &[x, exp], full.clone());
-        push_entry(&mut g, &[(Role::Tokens, full), (Role::Tokens, one)], &[out]);
+        let ins = [(Role::Tokens, &full), (Role::Tokens, &one)];
+        push_entry(&mut g, EntryKind::Forward, &ins, &[out]);
         let dev = Device::default().adding(r("mock_view", propose_mock_view));
         lower(&g, 0, &[(Rows, 8)], &dev).unwrap().steps.len()
     };

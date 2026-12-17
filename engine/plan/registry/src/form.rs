@@ -7,12 +7,10 @@ use tessera_engine_settings::Reads;
 use tessera_graph::{Graph, PathSeg};
 use tessera_mem::Tensor;
 
-pub(crate) use tessera_codegen::form::INT4_512_FORM;
-pub use tessera_codegen::form::{
-    BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
-    NVFP4_G16_FORM, U32_FORM, named,
+use tessera_codegen::form::{
+    BF16_FORM, F32_FORM, INT4_512_FORM, INT4_FORM, INT4_G32_FORM, Load, NVFP4_FORM, NVFP4_G16_FORM,
+    named,
 };
-pub use tessera_kernel_registry::module::{E4M3_TABLE, METAL_HEAD};
 
 /// A weight in a file's layout.
 pub enum Weight {
@@ -131,7 +129,7 @@ impl Pins {
     pub fn mixed_bytes(
         &self,
         path: &str,
-        share: Option<crate::Share>,
+        share: Option<tessera_steps::Share>,
         shape: &[usize],
     ) -> Option<usize> {
         let widths = self.mixed.get(path)?;
@@ -471,7 +469,7 @@ impl<'de> Deserialize<'de> for Pins {
 }
 
 /// Whether `label` fits `at`. Layer indices may be sets: `1-26`.
-pub(crate) fn in_scope(at: &str, label: &str) -> bool {
+pub fn in_scope(at: &str, label: &str) -> bool {
     // The index after `layer.` and the rest, if any.
     fn parts(text: &str) -> Option<(&str, Option<&str>)> {
         let rest = text.strip_prefix("layer.")?;
@@ -542,7 +540,7 @@ macro_rules! metal_source {
     ($body:expr) => {{
         static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
         *TEXT.get_or_init(|| {
-            let (head, table) = ($crate::form::METAL_HEAD, $crate::form::E4M3_TABLE);
+            let (head, table) = ($crate::module::METAL_HEAD, $crate::module::E4M3_TABLE);
             Box::leak(format!("{head}{table}{}", $body).into_boxed_str())
         })
     }};

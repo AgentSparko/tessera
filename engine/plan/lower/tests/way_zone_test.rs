@@ -1,5 +1,6 @@
 //! Per-way zone fitness checks for mixed CPU/GPU rules.
 
+use common::{f32t, made as mk_rule, push_entry};
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{
     DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
@@ -7,13 +8,14 @@ use tessera_graph::{
 };
 use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
-use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
     ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Link, Load, Needs, Pins, Platform,
-    Rule, Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
+    Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
 };
 use tessera_sim::Tag;
 use tessera_testkit::graphs::push_node;
+
+mod common;
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -55,23 +57,13 @@ fn propose_heavy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
     let mut g = Graph::new(dims);
-    let ty = TensorType::new(vec![Rows.into(), 16u64.into()], DType::F32);
+    let ty = f32t(vec![Rows.into(), 16u64.into()]);
     let mut cur = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], ty.clone());
     for s in stages {
         let op = Op::Row(Row(vec![s.clone()]));
         cur = push_node(&mut g, op, vec![cur], ty.clone());
     }
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty,
-        }],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: cur,
-        }],
-    });
+    push_entry(&mut g, EntryKind::Forward, &[(Role::Tokens, &ty)], &[cur]);
     g
 }
 
@@ -79,13 +71,16 @@ fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     let mid = matches!(n.term, Term::Stage(Stage::UnitSum)).then_some(n.args[0])?;
     let m = tree.node(mid);
-    matches!(m.term, Term::Stage(Stage::Center)).then(|| {
-        vec![Draft::new(
-            Map::plain(vec![MapStage::Scale(1.0)]),
-            [m.args[0]],
-            tree.elements(at),
-        )]
-    })
+    matches!(m.term, Term::Stage(Stage::Center)).then(|| scale_one(tree, at, m.args[0]))
+}
+
+/// One identity-scale map at `at` reading `x`.
+fn scale_one(tree: &Tree, at: T, x: T) -> Vec<Draft> {
+    vec![Draft::new(
+        Map::plain(vec![MapStage::Scale(1.0)]),
+        [x],
+        tree.elements(at),
+    )]
 }
 
 fn gb10_platform() -> Platform {
@@ -104,10 +99,6 @@ fn cpu_keeps_made() {
         let p = lower(&g, 0, &[(Rows, 4)], &d).unwrap();
         assert_eq!((p.steps.len(), p.steps[0].kernel.name()), (1, "map"));
     }
-}
-
-fn mk_rule(name: &'static str, f: ProposeFn) -> &'static Rule {
-    Rule::made(name, "way_zone_test", f)
 }
 
 fn check_zone0(g: &Graph, dev: &Device) {
@@ -139,13 +130,8 @@ fn ranked_plans_one_zone() {
             .ranked(vec![0, 1])
             .adding(r)
     };
-    check_zone0(
-        &g,
-        &dev_on(
-            Cluster::mesh(2, ZoneKind::Gpu),
-            mk_rule("heavy_gpu", propose_heavy),
-        ),
-    );
+    let heavy = mk_rule("heavy_gpu", propose_heavy);
+    check_zone0(&g, &dev_on(Cluster::mesh(2, ZoneKind::Gpu), heavy));
     // Zero-latency host links still stay on zone 0.
     let mut mixed = Cluster::one("gpu");
     let host = mixed.add(Zone {
@@ -209,18 +195,10 @@ fn uncovered_names_refusal() {
         .adding(mk_rule("heavy_gpu", propose_heavy))
         .adding(mk_rule("fused_center", propose_fused));
     let u = uncovered(&[Stage::Softmax, Stage::Center, Stage::UnitSum], &gpu);
-    assert_eq!(
-        (u.term, u.under, u.refused.len()),
-        (
-            Term::Stage(Stage::Softmax),
-            Some(Term::Stage(Stage::UnitSum)),
-            1
-        )
-    );
-    assert_eq!(
-        (u.refused[0].rule, &*u.refused[0].reason),
-        ("heavy_gpu", "requires kernel compiler")
-    );
+    let (soft, unit) = (Term::Stage(Stage::Softmax), Term::Stage(Stage::UnitSum));
+    assert_eq!((u.term, u.under, u.refused.len()), (soft, Some(unit), 1));
+    let why = (u.refused[0].rule, &*u.refused[0].reason);
+    assert_eq!(why, ("heavy_gpu", "requires kernel compiler"));
 }
 
 #[test]
@@ -264,11 +242,7 @@ fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         );
         assert_eq!(tune.def_k(), at_t.def_k());
         let _ = (tune.dyn_k(|| 12), at_t.dyn_k(|| 12), tune.raw_k());
-        vec![Draft::new(
-            Map::plain(vec![MapStage::Scale(1.0)]),
-            [n.args[0]],
-            tree.elements(at),
-        )]
+        scale_one(tree, at, n.args[0])
     })
 }
 
@@ -333,7 +307,7 @@ fn masked_topk_f32() {
     use tessera_lower::{Site, Unsupported::Align};
     let (f32_n, bf16_n, all) = (F32_FORM.name(), BF16_FORM.name(), Wants::ALL);
     let (n0, n1, n2, n3) = (NodeId(0), NodeId(1), NodeId(2), NodeId(3));
-    let f2 = |k: u64| TensorType::new(vec![Rows.into(), k.into()], DType::F32);
+    let f2 = |k: u64| f32t(vec![Rows.into(), k.into()]);
     let u2 = |k: u64| TensorType::new(vec![Rows.into(), k.into()], DType::U32);
     let own = |mut t: TensorType| {
         t.placement = Placement::Owned { axis: 0 };
@@ -522,14 +496,7 @@ fn weight_only(dims: &[u64], path: Vec<tessera_graph::PathSeg>) -> Graph {
         ty: ty.clone(),
     });
     let node = push_node(&mut g, Op::Weight(0), Vec::new(), ty);
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: Vec::new(),
-        outputs: vec![Output {
-            role: Role::Logits,
-            node,
-        }],
-    });
+    push_entry(&mut g, EntryKind::Step, &[], &[node]);
     g
 }
 
@@ -567,7 +534,7 @@ fn mixed_span_streams() {
 fn biased_topk_f32() {
     use tessera_graph::{Act, Parts, PathSeg, Select, verify};
     use tessera_lower::form::{BF16_FORM as BF, F32_FORM as F3};
-    let f2 = |c: u64| TensorType::new(vec![Rows.into(), c.into()], DType::F32);
+    let f2 = |c: u64| f32t(vec![Rows.into(), c.into()]);
     let u2 = TensorType::new(vec![Rows.into(), 8u64.into()], DType::U32);
     let mut g = weight_only(&[288], vec![PathSeg::Field("b".into())]);
     g.dims.push(Dim::bounded(Rows, 16));
