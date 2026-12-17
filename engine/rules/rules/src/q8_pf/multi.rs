@@ -14,10 +14,13 @@ const BK: usize = 64;
 const TILE_R64X128: u8 = 0;
 const TILE_R16X64: u8 = 1;
 const TILE_R16X32: u8 = 2;
+const TILE_R128X128: u8 = 3;
 
 tessera_lower::knob_table! {
     kernel "rocm_q8_multi_pf" as Q8MultiPfTune;
     min_m = 32, knob 16..=4096;
+    r128_min_m = 4096, knob 128..=4096;
+    r128_min_m = 512, chip "gfx1151";
     small_min_m = 5, knob 5..=32;
     small_max_m = 16, knob 0..=32;
     narrow_max_n = 2048, knob 0..=32768;
@@ -71,12 +74,16 @@ struct Q8MultiPf {
 
 impl Q8MultiPf {
     fn bm(self) -> usize {
-        if self.tile == TILE_R64X128 { 64 } else { 16 }
+        match self.tile {
+            TILE_R128X128 => 128,
+            TILE_R64X128 => 64,
+            _ => 16,
+        }
     }
 
     fn bn(self) -> usize {
         match self.tile {
-            TILE_R64X128 => 128,
+            TILE_R128X128 | TILE_R64X128 => 128,
             TILE_R16X64 => 64,
             _ => 32,
         }
@@ -84,7 +91,7 @@ impl Q8MultiPf {
 
     fn threads(self) -> usize {
         match self.tile {
-            TILE_R64X128 => THREADS,
+            TILE_R128X128 | TILE_R64X128 => THREADS,
             TILE_R16X64 => 128,
             _ => 64,
         }
@@ -96,6 +103,7 @@ impl Q8MultiPf {
 
     fn entry(self) -> &'static str {
         match self.tile {
+            TILE_R128X128 => "rocm_q8mpf_r128x128",
             TILE_R64X128 => "rocm_q8mpf_r64x128",
             TILE_R16X64 => "rocm_q8mpf_r16x64",
             _ => "rocm_q8mpf_r16x32",
@@ -208,7 +216,12 @@ fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let tile = if !is_small {
-        TILE_R64X128
+        let r128_tiles: usize = group.iter().map(|s| s.n.div_ceil(128)).sum();
+        if rows >= tune.r128_min_m() && r128_tiles * rows.div_ceil(128) >= 32 {
+            TILE_R128X128
+        } else {
+            TILE_R64X128
+        }
     } else if total_n <= tune.narrow_max_n() {
         TILE_R16X32
     } else {

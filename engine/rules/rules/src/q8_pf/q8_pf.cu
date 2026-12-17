@@ -213,6 +213,7 @@ Q8PF_ENTRY(64)
 namespace {
 
 constexpr u32 Q8MPF_BK = 64u;
+typedef float q8_f32x4 __attribute__((ext_vector_type(4)));
 
 TESSERA_FN u32 q8mpf_swiz(u32 idx) {
     return (idx & 7u) << 3u;
@@ -242,6 +243,54 @@ TESSERA_FN void q8mpf_stage_x(const float4 rx[X_S], short s_x[BM][Q8MPF_BK], u32
         u32 rl = s * X_ROWS + tr;
         *reinterpret_cast<uint2*>(&s_x[rl][tc ^ q8mpf_swiz(rl)]) =
             make_uint2(q8pf_pack2(rx[s].x, rx[s].y), q8pf_pack2(rx[s].z, rx[s].w));
+    }
+}
+
+template <u32 WM, u32 WN, u32 EPI_STRIDE>
+TESSERA_FN void q8mpf_store(const v8f acc[WM][WN], float epi[16u][EPI_STRIDE],
+                            float* __restrict__ y, u32 r0, u32 c0, u32 wm_id, u32 wn_id, u32 m,
+                            u32 n, u32 mode, float pa, float pb, bool use_nt, u32 lane) {
+    constexpr u32 EPI_W = WN * 16u;
+    constexpr u32 VEC_C = EPI_W / 4u;
+    constexpr u32 R_STEP = 32u / VEC_C;
+    u32 half_r = lane >> 4u, lane16 = lane & 15u;
+    u32 r_lane = lane / VEC_C, c_off = (lane % VEC_C) << 2u;
+    u32 cn = c0 + wn_id * EPI_W + c_off;
+    bool aligned4 = ((n & 3u) == 0u) && (cn + 4u <= n);
+
+    for (u32 mi = 0u; mi < WM; mi++) {
+#pragma unroll
+        for (u32 ni = 0u; ni < WN; ni++) {
+#pragma unroll
+            for (u32 e = 0u; e < 8u; e++) {
+                float v = acc[mi][ni][e];
+                if (mode != 0u) v = q8pf_act(v, mode, pa, pb);
+                epi[prim::wmma_row(half_r, e)][ni * 16u + lane16] = v;
+            }
+        }
+        prim::lds_wait();
+
+        u32 rm = r0 + (wm_id * WM + mi) * 16u;
+#pragma unroll
+        for (u32 rs = 0u; rs < 16u; rs += R_STEP) {
+            u32 rl = rs + r_lane;
+            u32 row = rm + rl;
+            if (row < m && cn < n) {
+                q8_f32x4 fv = *reinterpret_cast<const q8_f32x4*>(&epi[rl][c_off]);
+                float* yp = y + u64(row) * n + cn;
+                if (aligned4) {
+                    if (use_nt) __builtin_nontemporal_store(fv, reinterpret_cast<q8_f32x4*>(yp));
+                    else *reinterpret_cast<q8_f32x4*>(yp) = fv;
+                } else {
+                    float vals[4] = {fv[0], fv[1], fv[2], fv[3]};
+#pragma unroll
+                    for (u32 j = 0u; j < 4u; j++) {
+                        if (cn + j < n) yp[j] = vals[j];
+                    }
+                }
+            }
+        }
+        if (mi + 1u < WM) prim::lds_wait();
     }
 }
 
@@ -292,9 +341,18 @@ TESSERA_FN void q8mpf_run(
     u32 cl = tid >> 1u, part = tid & 1u, col = c0 + cl, k0 = part << 5u;
     u32 rsw = q8mpf_swiz(cl);
 
+    constexpr u32 WARPS = THREADS / 32u;
+    constexpr u32 EPI_STRIDE = WN * 16u + 4u;
+    union Smem {
+        struct {
+            short x[BM][Q8MPF_BK];
+            short w[BN][Q8MPF_BK];
+        } t;
+        float epi[WARPS][16u][EPI_STRIDE];
+    };
+    alignas(16) __shared__ Smem sm;
+    static_assert(sizeof(sm.epi) <= sizeof(sm.t));
     v8f acc[WM][WN] = {};
-    alignas(16) __shared__ short s_x[BM][Q8MPF_BK];
-    alignas(16) __shared__ short s_w[BN][Q8MPF_BK];
 
     if (ng > 0u) {
         bool full_m = (r0 + BM <= m), full_n = (c0 + BN <= n);
@@ -325,47 +383,28 @@ TESSERA_FN void q8mpf_run(
         };
 
         fetch(0u);
-        q8mpf_stage_x<BM, X_ROWS, X_S>(rx, s_x, tid);
-        q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
+        q8mpf_stage_x<BM, X_ROWS, X_S>(rx, sm.t.x, tid);
+        q8pf_unpack_blk(rw_sc, rw0, rw1, sm.t.w[cl], k0, rsw);
         prim::lds_barrier();
 
         for (u32 g = 0u; g < ng; g += 2u) {
             if (g + 2u < ng) fetch(g + 2u);
 #pragma clang loop unroll(disable)
             for (u32 kk = 0u; kk < Q8MPF_BK; kk += 16u) {
-                prim::wmma_kstep<WM, WN, true>(s_x, s_w, wm_id, wn_id, lane, sw, kk, acc);
+                prim::wmma_kstep<WM, WN, true>(sm.t.x, sm.t.w, wm_id, wn_id, lane, sw, kk, acc);
             }
             if (g + 2u < ng) {
                 prim::lds_barrier();
-                q8mpf_stage_x<BM, X_ROWS, X_S>(rx, s_x, tid);
-                q8pf_unpack_blk(rw_sc, rw0, rw1, s_w[cl], k0, rsw);
+                q8mpf_stage_x<BM, X_ROWS, X_S>(rx, sm.t.x, tid);
+                q8pf_unpack_blk(rw_sc, rw0, rw1, sm.t.w[cl], k0, rsw);
                 prim::lds_barrier();
             }
         }
     }
 
-    u32 half_r = lane >> 4u;
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++) {
-        u32 rm = r0 + (wm_id * WM + mi) * 16u;
-#pragma unroll
-        for (u32 ni = 0u; ni < WN; ni++) {
-            u32 oc = c0 + (wn_id * WN + ni) * 16u + lane16;
-            if (oc < n) {
-#pragma unroll
-                for (u32 e = 0u; e < 8u; e++) {
-                    u32 row = rm + prim::wmma_row(half_r, e);
-                    if (row < m) {
-                        float v = acc[mi][ni][e];
-                        if (mode != 0u) v = q8pf_act(v, mode, pa, pb);
-                        u64 off = u64(row) * n + oc;
-                        if (use_nt != 0u) __builtin_nontemporal_store(v, y + off);
-                        else y[off] = v;
-                    }
-                }
-            }
-        }
-    }
+    prim::lds_barrier();
+    q8mpf_store<WM, WN, EPI_STRIDE>(acc, sm.epi[warp], y, r0, c0, wm_id, wn_id, m, n, mode, pa, pb,
+                                    use_nt != 0u, lane);
 }
 
 }  // namespace
@@ -388,6 +427,7 @@ TESSERA_FN void q8mpf_run(
             a0, a1, a2, a3, a4, a5, b0, b1, b2, b3, b4, b5);                                       \
     }
 
+Q8MPF_ENTRY(rocm_q8mpf_r128x128, 128, 128, 256, 4, 4, 2)
 Q8MPF_ENTRY(rocm_q8mpf_r64x128, 64, 128, 256, 4, 2, 2)
 Q8MPF_ENTRY(rocm_q8mpf_r16x64, 16, 64, 128, 4, 1, 1)
 Q8MPF_ENTRY(rocm_q8mpf_r16x32, 16, 32, 64, 2, 1, 1)
