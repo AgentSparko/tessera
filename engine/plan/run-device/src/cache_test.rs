@@ -1,8 +1,9 @@
 use crate::cache::{
     GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
     MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS, PRESSURE_FLOOR_MAX,
-    UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS, graph_budget, prepared_budget,
-    store_graph, unified_budget, unified_excess, unified_pressure,
+    UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS, discrete_plan_budget,
+    graph_budget, host_excess, prepared_budget, store_graph, unified_budget, unified_excess,
+    unified_pressure,
 };
 use tessera_graph::DimName;
 
@@ -44,21 +45,36 @@ fn graph_budget_memory() {
     assert_eq!(unified_excess(0, Some(64 << 30)), 0);
     assert_eq!(unified_excess(128 << 30, None), 0);
     assert_eq!(unified_excess(128 << 30, Some(PRESSURE_FLOOR_MAX)), 0);
-    let (ug, us) = (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS);
-    let up = UNIFIED_PREPARED_STEPS;
-    let pf = PRESSURE_FLOOR_MAX;
-    let (mg, ms, mp) = (MAX_GRAPHS, MAX_GRAPH_STEPS, MAX_UNIFIED_PLAN_STEPS);
-    assert_eq!(unified_excess(128 << 30, Some(pf + (8 << 30))), 8 << 30);
-    for (ex, want) in [
-        (0, (ug, us, up)),
-        (256 << 20, (ug, us, up)),
-        (2 << 30, (ug, us, 786_432)),
-        (4 << 30, (mg, ms, 1_572_864)),
-        (8 << 30, (mg, ms, 3_145_728)),
-        (64 << 30, (mg, ms, mp)),
+    let (ug, us, up) = (
+        UNIFIED_MAX_GRAPHS,
+        UNIFIED_GRAPH_STEPS,
+        UNIFIED_PREPARED_STEPS,
+    );
+    let (mg, ms, mp, pf) = (
+        MAX_GRAPHS,
+        MAX_GRAPH_STEPS,
+        MAX_UNIFIED_PLAN_STEPS,
+        PRESSURE_FLOOR_MAX,
+    );
+    let (g8, d0) = (8 << 30, MAX_PREPARED_STEPS);
+    assert_eq!(unified_excess(128 << 30, Some(pf + g8)), g8);
+    for (ex, want, disc) in [
+        (0, (ug, us, up), d0),
+        (256 << 20, (ug, us, up), d0),
+        (2 << 30, (ug, us, 786_432), d0),
+        (4 << 30, (mg, ms, 1_572_864), 524_288),
+        (g8, (mg, ms, 3_145_728), 1_048_576),
+        (32 << 30, (mg, ms, mp), mp),
+        (64 << 30, (mg, ms, mp), mp),
     ] {
-        assert_eq!(unified_budget(ex), want);
+        assert_eq!((unified_budget(ex), discrete_plan_budget(ex)), (want, disc));
     }
+    let t = 128 << 30;
+    assert_eq!(host_excess(0, Some(64 << 30), false), None);
+    assert_eq!(host_excess(t, None, false), None);
+    assert_eq!(host_excess(t, None, true), Some(0));
+    assert_eq!(host_excess(t, Some(pf), false), Some(0));
+    assert_eq!(host_excess(t, Some(pf + g8), false), Some(g8));
 }
 
 #[test]

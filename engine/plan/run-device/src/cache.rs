@@ -25,7 +25,7 @@ pub(crate) const LARGE_MEM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 2048;
 /// Tighter prepared-plan budget on unified-memory devices (~256 MiB).
 pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
-/// Upper unified-memory plan step budget when headroom permits.
+/// Upper headroom-scaled plan step budget when host RAM permits.
 pub(crate) const MAX_UNIFIED_PLAN_STEPS: usize = 4 * 1024 * 1024;
 /// Max host headroom floor triggering unified-memory cache eviction (4 GiB).
 pub(crate) const PRESSURE_FLOOR_MAX: u64 = 4 << 30;
@@ -61,6 +61,22 @@ pub(crate) fn unified_excess(total: u64, avail: Option<u64>) -> u64 {
         return 0;
     }
     avail.unwrap_or(0).saturating_sub(pressure_floor(total))
+}
+
+/// Host headroom above the floor, `None` when discrete telemetry misses.
+pub(crate) fn host_excess(total: u64, avail: Option<u64>, unified: bool) -> Option<u64> {
+    if unified {
+        Some(unified_excess(total, avail))
+    } else if total == 0 {
+        None
+    } else {
+        avail.map(|a| unified_excess(total, Some(a)))
+    }
+}
+
+/// Discrete plan-step budget scaled from host headroom above the floor.
+pub(crate) fn discrete_plan_budget(excess: u64) -> usize {
+    ((excess / 4) / 2048).clamp(MAX_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64) as usize
 }
 
 /// Unified `(max_graphs, graph_steps, plan_steps)` scaled from headroom.

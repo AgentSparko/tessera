@@ -472,24 +472,28 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
-    /// Unified headroom above the pressure floor when integrated.
+    /// Host headroom above the pressure floor for cache-budget scaling.
     pub(crate) fn unified_excess(&self) -> Option<u64> {
-        self.ctx.platform().integrated.then(|| {
-            crate::cache::unified_excess(
-                tessera_gpukit::platform::host_memory(),
-                tessera_gpukit::platform::host_headroom_opt(),
-            )
-        })
+        crate::cache::host_excess(
+            tessera_gpukit::platform::host_memory(),
+            tessera_gpukit::platform::host_headroom_opt(),
+            self.ctx.platform().integrated,
+        )
     }
 
-    /// Scales unified plan and graph budgets from `excess` bytes.
+    /// Scales plan (and, when integrated, graph) budgets from `excess` bytes.
     pub(crate) fn apply_unified_excess(&mut self, excess: u64) -> Option<usize> {
-        if !self.ctx.platform().integrated {
+        if self.ctx.platform().integrated {
+            let (graphs, graph_steps, plan_steps) = crate::cache::unified_budget(excess);
+            self.plans.set_budget(usize::MAX, plan_steps);
+            self.graphs.set_budget(graphs, graph_steps);
+            return Some(plan_steps);
+        }
+        if excess > 0 && self.unified_excess().is_none() {
             return None;
         }
-        let (graphs, graph_steps, plan_steps) = crate::cache::unified_budget(excess);
+        let plan_steps = crate::cache::discrete_plan_budget(excess);
         self.plans.set_budget(usize::MAX, plan_steps);
-        self.graphs.set_budget(graphs, graph_steps);
         Some(plan_steps)
     }
 
@@ -530,9 +534,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             grid.reclaim_scratch()?;
         }
         self.clear_plans();
-        if self.ctx.platform().integrated {
-            self.apply_unified_excess(0);
-        }
+        self.apply_unified_excess(0);
         tessera_gpukit::heap::trim_heap();
         Ok(())
     }
