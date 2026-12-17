@@ -1,4 +1,4 @@
-//! Decode and split-K reduction for picked trellis experts on Metal.
+//! Picked trellis decode and split-K, then dense trellis items.
 
 use crate::trellis_metal::{DEC_SMEM, EPI_BIAS, GUESS, MetalSite, PickedTune, fixed, lut_smem};
 use tessera_graph::Order;
@@ -258,6 +258,8 @@ pub(crate) fn split_way(
         Draft::new(red, red_reads, site.rows * site.n),
     ]
 }
+
+// Dense trellis items.
 
 /// Deterministic split-K reduction, output rotation, and epilogue on Metal.
 #[derive(Clone, Copy, Debug, Kernel)]

@@ -1,14 +1,7 @@
 //! Metal matmul kernels. Linking this crate registers them.
 
-/// An array of each suffix after the joined prefix parts.
-macro_rules! names {
-    (@ [$($p:literal)+] $s:literal) => {
-        concat!($($p,)+ $s)
-    };
-    ($p:tt $($s:literal)+) => {
-        [$(names!(@ $p $s)),+]
-    };
-}
+#[macro_use(names)]
+extern crate tessera_kernel_registry;
 
 /// Picked trellis entries `tm_{kind}_{book}_t` for books 0 to 4.
 macro_rules! book_row {

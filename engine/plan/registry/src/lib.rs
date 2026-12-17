@@ -162,6 +162,17 @@ pub const fn idle_knobs(knobs: &[Knob], entries: &[Entry<'static>]) -> Option<&'
     None
 }
 
+/// An array of each suffix after the joined prefix parts.
+#[macro_export]
+macro_rules! names {
+    (@ [$($p:literal)+] $s:literal) => {
+        concat!($($p,)+ $s)
+    };
+    ($p:tt $($s:literal)+) => {
+        [$($crate::names!(@ $p $s)),+]
+    };
+}
+
 /// Declares a typed knob table with optional plan overrides.
 #[macro_export]
 macro_rules! knob_table {
