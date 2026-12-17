@@ -5,7 +5,7 @@ use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
+    Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
 
 const SRC: &str = include_str!("prefill.cu");
@@ -118,35 +118,18 @@ fn pf_launches(k: &Bf16MultiPf, step: &Step) -> Vec<Launch> {
         step,
         (k.rows, k.k),
         (k.bm(), k.bn(), k.threads()),
-        (k.group_m, k.use_nt, true),
+        (k.group_m, k.use_nt),
     )
 }
 
 fn pf_load(k: &Bf16MultiPf, _: usize) -> Option<Load> {
-    let threads = k.threads();
-    let x_elem = if k.x_bf16 { 2 } else { 4 };
-    let mut written = 0usize;
-    for idx in 0..k.g.count() {
-        let y_elem = if k.g.y_bf16(idx) { 2 } else { 4 };
-        written += k.rows * k.g.ns[idx] * y_elem;
-    }
-    let reads = vec![
+    k.g.pf_load(
+        (k.rows, k.k),
+        (k.bm(), k.bn(), k.threads(), BK),
+        k.x_bf16,
         (2 * k.g.total_n() * k.k) as f64,
-        (x_elem * k.rows * k.k) as f64,
-    ];
-    Some(Load {
-        threads: k.g.total_tiles(k.bn()) * k.rows.div_ceil(k.bm()) * threads,
-        group: threads,
-        trips: k.k.div_ceil(BK).max(1) as f64,
-        reads,
-        written: written as f64,
-        flight: 1024.0,
-        group_bytes: k.smem() as f64,
-        trip: Ops {
-            fresh: 1.0,
-            ..Ops::default()
-        },
-    })
+        k.smem(),
+    )
 }
 
 fn pick_tile(group: &[Site], rows: usize, total_n: usize, tune: &Bf16MultiPfTune<'_>) -> u8 {

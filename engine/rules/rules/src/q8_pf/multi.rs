@@ -1,10 +1,9 @@
 //! Multi-output ROCm Q8_0 prefill WMMA GEMM sharing one activation matrix.
 
 use super::{THREADS, rocm_text};
-use crate::bf16_multi::{MultiGroup, find_group_for, multi_draft};
+use crate::bf16_multi::{MultiGroup, find_group_for, multi_draft, plain_bf16};
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
-use tessera_lower::form::F32_FORM;
 use tessera_lower::{
     Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
@@ -36,12 +35,12 @@ tessera_lower::knob_table! {
     order = Order::PerConfig,
     needs = Needs { tile: true, ..needs(Backend::Rocm, self.smem(), self.threads()) },
     accepts = match input {
-        0 => form.name() == F32_FORM.name(),
+        0 => plain_bf16(form) == Some(self.x_bf16),
         i if i <= self.g.count() => form.name() == "q8_0",
         _ => false,
     },
-    emits = form.name() == F32_FORM.name(),
-    emits_at = output < self.g.count() && form.name() == F32_FORM.name(),
+    emits = plain_bf16(form) == Some(self.g.y_bf16(0)),
+    emits_at = output < self.g.count() && plain_bf16(form) == Some(self.g.y_bf16(output)),
     source = Source::rocm(
         cuda_prefixed(rocm_text(), self.waves.map(|v| ("Q8PF_WAVES", v))),
         self.entry(),
@@ -50,7 +49,7 @@ tessera_lower::knob_table! {
     shape = Shape::grid((self.g.total_tiles(self.bn()), self.rows.div_ceil(self.bm())), self.threads()),
     load = mpf_load,
     load_key = load_key((
-        (self.rows, self.g.count, self.g.ns, self.k),
+        (self.rows, self.g.count, self.g.ns, self.k, self.x_bf16, self.g.y_mask),
         (self.g.modes, self.tile, self.group_m, self.use_nt, self.waves),
     )),
 )]
@@ -58,6 +57,7 @@ struct Q8MultiPf {
     rows: usize,
     g: MultiGroup,
     tile: u8,
+    x_bf16: bool,
     k: usize,
     group_m: usize,
     use_nt: bool,
@@ -90,10 +90,13 @@ impl Q8MultiPf {
     }
 
     fn entry(self) -> &'static str {
-        match self.tile {
-            TILE_R64X128 => "rocm_q8mpf_r64x128",
-            TILE_R16X64 => "rocm_q8mpf_r16x64",
-            _ => "rocm_q8mpf_r16x32",
+        match (self.tile, self.x_bf16) {
+            (TILE_R64X128, false) => "rocm_q8mpf_r64x128",
+            (TILE_R64X128, true) => "rocm_q8mpf_r64x128_bf16x",
+            (TILE_R16X64, false) => "rocm_q8mpf_r16x64",
+            (TILE_R16X64, true) => "rocm_q8mpf_r16x64_bf16x",
+            (_, false) => "rocm_q8mpf_r16x32",
+            (_, true) => "rocm_q8mpf_r16x32_bf16x",
         }
     }
 }
@@ -103,19 +106,16 @@ fn mpf_launches(k: &Q8MultiPf, step: &Step) -> Vec<Launch> {
         step,
         (k.rows, k.k),
         (k.bm(), k.bn(), k.threads()),
-        (k.group_m, k.use_nt, false),
+        (k.group_m, k.use_nt),
     )
 }
 
 fn mpf_load(k: &Q8MultiPf, _: usize) -> Option<Load> {
-    let threads = k.threads();
-    crate::q8_multi::q8_multi_load(
-        k.rows,
-        k.g.total_n(),
-        k.k,
-        k.g.total_tiles(k.bn()) * k.rows.div_ceil(k.bm()) * threads,
-        threads,
-        (k.k / BK).max(1) as f64,
+    k.g.pf_load(
+        (k.rows, k.k),
+        (k.bm(), k.bn(), k.threads(), BK),
+        k.x_bf16,
+        (k.g.total_n() * (k.k / 32) * 34) as f64,
         k.smem(),
     )
 }
@@ -124,7 +124,7 @@ fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !tree.chip.starts_with("gfx11") && !tree.chip.starts_with("gfx12") {
         return None;
     }
-    let group = find_group_for(tree, at, "q8_0", BK, usize::MAX, true)?;
+    let group = find_group_for(tree, at, "q8_0", BK, usize::MAX, false)?;
     if group.len() < 2 {
         return None;
     }
@@ -144,12 +144,20 @@ fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let group_m = if is_small { 1 } else { tune.group_m() };
     let nt_mib = tune.nt_min_mib();
-    let use_nt = nt_mib > 0 && rows.saturating_mul(total_n).saturating_mul(4) >= nt_mib << 20;
+    let out_bytes: usize = group
+        .iter()
+        .map(|s| {
+            rows.saturating_mul(s.n)
+                .saturating_mul(if s.y_bf16 { 2 } else { 4 })
+        })
+        .sum();
+    let use_nt = nt_mib > 0 && out_bytes >= nt_mib << 20;
     let (g, reads) = MultiGroup::from_sites(&group);
     let kernel = Q8MultiPf {
         rows,
         g,
         tile,
+        x_bf16: group[0].x_bf16,
         k: group[0].k,
         group_m,
         use_nt,

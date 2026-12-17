@@ -140,7 +140,7 @@ impl Bf16Multi {
     }
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     if form.name() == BF16_FORM.name() {
         Some(true)
     } else if form.name() == F32_FORM.name() {
@@ -238,11 +238,11 @@ impl MultiGroup {
         step: &Step,
         dims: (usize, usize),
         tile: (usize, usize, usize),
-        cfg: (usize, bool, bool),
+        cfg: (usize, bool),
     ) -> Vec<Launch> {
         let (rows, k) = dims;
         let (bm, bn, threads) = tile;
-        let (group_m, use_nt, with_y_mask) = cfg;
+        let (group_m, use_nt) = cfg;
         let count = self.count();
         let ends = self.tile_ends(bn);
         let mut args = vec![
@@ -252,10 +252,8 @@ impl MultiGroup {
             Arg::count(k),
             Arg::count(group_m),
             Arg::count(usize::from(use_nt)),
+            Arg::count(self.y_mask as usize),
         ];
-        if with_y_mask {
-            args.push(Arg::count(self.y_mask as usize));
-        }
         args.extend((0..MAX_OUTS).map(|i| step.read(1 + i.min(count - 1))));
         args.extend((0..MAX_OUTS).map(|i| step.out_at(i.min(count - 1))));
         args.extend(ends.into_iter().map(Arg::count));
@@ -265,6 +263,36 @@ impl MultiGroup {
         args.extend(self.b.iter().map(Arg::value));
         let shape = Shape::grid((ends[count - 1], rows.div_ceil(bm)), threads);
         vec![Launch { args, shape }]
+    }
+
+    pub(crate) fn pf_load(
+        self,
+        dims: (usize, usize),
+        tile: (usize, usize, usize, usize),
+        x_bf16: bool,
+        w_bytes: f64,
+        smem: usize,
+    ) -> Option<Load> {
+        let (rows, k) = dims;
+        let (bm, bn, threads, bk) = tile;
+        let x_elem = if x_bf16 { 2 } else { 4 };
+        let mut written = 0usize;
+        for idx in 0..self.count() {
+            written += rows * self.ns[idx] * if self.y_bf16(idx) { 2 } else { 4 };
+        }
+        Some(Load {
+            threads: self.total_tiles(bn) * rows.div_ceil(bm) * threads,
+            group: threads,
+            trips: k.div_ceil(bk).max(1) as f64,
+            reads: vec![w_bytes, (x_elem * rows * k) as f64],
+            written: written as f64,
+            flight: 1024.0,
+            group_bytes: smem as f64,
+            trip: Ops {
+                fresh: 1.0,
+                ..Ops::default()
+            },
+        })
     }
 }
 
