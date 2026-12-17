@@ -92,8 +92,41 @@ mod x86 {
     use super::*;
     use std::arch::x86_64::*;
 
+    pub(super) fn has_avx512_fma() -> bool {
+        is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma")
+    }
+
     pub(super) fn has_avx2_fma() -> bool {
         is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+
+    #[target_feature(enable = "avx512f", enable = "fma")]
+    pub(super) unsafe fn gated_avx512<const GELU: bool>(gate: &[f32], up: &[f32], out: &mut [f32]) {
+        let n = out.len();
+        let whole = n & !15;
+        // SAFETY: `whole <= n` and caller checks AVX-512F+FMA.
+        unsafe {
+            let (lo, hi) = (_mm512_set1_ps(-CLAMP), _mm512_set1_ps(CLAMP));
+            let (one, zero) = (_mm512_set1_ps(1.0), _mm512_setzero_ps());
+            let (k0, k1) = (_mm512_set1_ps(GELU_2K0), _mm512_set1_ps(GELU_K1));
+            for i in (0..whole).step_by(16) {
+                let x = _mm512_loadu_ps(gate.as_ptr().add(i));
+                let y = _mm512_loadu_ps(up.as_ptr().add(i));
+                let raw = if GELU {
+                    let x2 = _mm512_mul_ps(x, x);
+                    _mm512_mul_ps(_mm512_mul_ps(k0, x), _mm512_fmadd_ps(k1, x2, one))
+                } else {
+                    x
+                };
+                let u = _mm512_min_ps(_mm512_max_ps(raw, lo), hi);
+                let denom = _mm512_add_ps(one, crate::simd::exp_avx512(_mm512_sub_ps(zero, u)));
+                _mm512_storeu_ps(
+                    out.as_mut_ptr().add(i),
+                    _mm512_div_ps(_mm512_mul_ps(x, y), denom),
+                );
+            }
+        }
+        gated_scalar::<GELU>(&gate[whole..], &up[whole..], &mut out[whole..]);
     }
 
     #[target_feature(enable = "avx2", enable = "fma")]
@@ -155,7 +188,11 @@ fn run_slices<const GELU: bool>(gate: &[f32], up: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     neon::gated::<GELU>(gate, up, out);
     #[cfg(target_arch = "x86_64")]
-    if x86::has_avx2_fma() {
+    if x86::has_avx512_fma() {
+        // SAFETY: runtime check confirmed AVX-512F and FMA.
+        unsafe { x86::gated_avx512::<GELU>(gate, up, out) };
+        return;
+    } else if x86::has_avx2_fma() {
         // SAFETY: runtime check confirmed AVX2 and FMA.
         unsafe { x86::gated_avx2::<GELU>(gate, up, out) };
         return;

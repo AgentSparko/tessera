@@ -67,10 +67,11 @@ mod lanes {
 
 #[cfg(target_arch = "x86_64")]
 mod lanes {
-    use crate::simd::exp_avx2;
+    use crate::simd::{exp_avx2, exp_avx512};
     use std::arch::x86_64::*;
 
     pub(super) const W: usize = 8;
+    pub(super) const W512: usize = 16;
 
     /// Scales `row` by `scale`, then returns its maximum.
     #[target_feature(enable = "avx2,fma")]
@@ -108,10 +109,59 @@ mod lanes {
         }
         lanes.iter().sum()
     }
+
+    /// Scales `row` by `scale` in AVX-512, returning max.
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn scale_max_512(row: &mut [f32], scale: f32) -> f32 {
+        // SAFETY: AVX-512F enabled and each chunk holds `W512` floats.
+        unsafe {
+            let sv = _mm512_set1_ps(scale);
+            let (mut m0, mut m1) = (
+                _mm512_set1_ps(f32::NEG_INFINITY),
+                _mm512_set1_ps(f32::NEG_INFINITY),
+            );
+            let (pairs, rem) = row.as_chunks_mut::<W512>().0.as_chunks_mut::<2>();
+            for [p0, p1] in pairs {
+                let v0 = _mm512_mul_ps(_mm512_loadu_ps(p0.as_ptr()), sv);
+                let v1 = _mm512_mul_ps(_mm512_loadu_ps(p1.as_ptr()), sv);
+                _mm512_storeu_ps(p0.as_mut_ptr(), v0);
+                _mm512_storeu_ps(p1.as_mut_ptr(), v1);
+                m0 = _mm512_max_ps(m0, v0);
+                m1 = _mm512_max_ps(m1, v1);
+            }
+            for c in rem {
+                let v = _mm512_mul_ps(_mm512_loadu_ps(c.as_ptr()), sv);
+                _mm512_storeu_ps(c.as_mut_ptr(), v);
+                m0 = _mm512_max_ps(m0, v);
+            }
+            _mm512_reduce_max_ps(_mm512_max_ps(m0, m1))
+        }
+    }
+
+    /// Replaces `row` by `exp(row - max)` in AVX-512, returning sum.
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn exp_sum_512(row: &mut [f32], max: f32) -> f32 {
+        // SAFETY: AVX-512F+FMA enabled and each chunk holds `W512` floats.
+        unsafe {
+            let (top, lo) = (_mm512_set1_ps(max), _mm512_set1_ps(-88.0));
+            let mut sv = _mm512_setzero_ps();
+            for c in row.as_chunks_mut::<W512>().0 {
+                let z = _mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(c.as_ptr()), top), lo);
+                let e = exp_avx512(z);
+                _mm512_storeu_ps(c.as_mut_ptr(), e);
+                sv = _mm512_add_ps(sv, e);
+            }
+            _mm512_reduce_add_ps(sv)
+        }
+    }
 }
 
 /// Row floats the vector lanes cover at `level`.
 fn lanes_len(level: Level, n: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if level == Level::Avx512 {
+        return n - n % lanes::W512;
+    }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if level != Level::Base {
         return n - n % lanes::W;
@@ -125,9 +175,20 @@ fn scale_max(level: Level, row: &mut [f32], scale: f32) -> f32 {
     let whole = lanes_len(level, row.len());
     let (head, tail) = row.split_at_mut(whole);
     let mut top = f32::NEG_INFINITY;
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     if whole > 0 {
         // SAFETY: nonzero `lanes_len` implies `level` features.
+        top = unsafe {
+            if level == Level::Avx512 {
+                lanes::scale_max_512(head, scale)
+            } else {
+                lanes::scale_max(head, scale)
+            }
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if whole > 0 {
+        // SAFETY: nonzero `lanes_len` implies NEON.
         top = unsafe { lanes::scale_max(head, scale) };
     }
     let _ = head;
@@ -143,9 +204,20 @@ fn exp_sum(level: Level, row: &mut [f32], max: f32) -> f32 {
     let whole = lanes_len(level, row.len());
     let (head, tail) = row.split_at_mut(whole);
     let mut sum = 0.0f32;
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     if whole > 0 {
         // SAFETY: nonzero `lanes_len` implies `level` features.
+        sum = unsafe {
+            if level == Level::Avx512 {
+                lanes::exp_sum_512(head, max)
+            } else {
+                lanes::exp_sum(head, max)
+            }
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if whole > 0 {
+        // SAFETY: nonzero `lanes_len` implies NEON.
         sum = unsafe { lanes::exp_sum(head, max) };
     }
     let _ = head;
@@ -183,6 +255,8 @@ pub struct AttendTiledArgs {
 struct TiledScratch {
     k_packed: Vec<f32>,
     v_packed: Vec<f32>,
+    k_ready: Vec<bool>,
+    v_ready: Vec<bool>,
     scores_sub: Vec<[f32; WIDE]>,
     scores_blk: Vec<f32>,
     out_acc: Vec<[f32; WIDE]>,
@@ -305,11 +379,12 @@ pub unsafe fn attend_tiled_raw(
     let gqa = a.heads / a.kv_heads;
     let q_per_kv = a.queries * gqa;
     let q_tile = a.q_tile.max(1);
-    let k_tile = a.k_tile.max(WIDE);
+    let k_tile = a.k_tile.max(WIDE).next_multiple_of(WIDE);
     let q_blks = q_per_kv.div_ceil(q_tile);
     let total_tiles = a.seqs * a.kv_heads * q_blks;
     let d_strips = a.width.div_ceil(WIDE);
     let level = Level::best();
+    let cache_kv = a.take >= 4 && q_blks > 1 && level != Level::Base;
     let q_elems = a.seqs * a.queries * a.heads * a.width;
     let kv_elems = a.seqs * a.keys * a.kv_heads * a.width;
     assert!(q_elems * 4 <= out_bytes);
@@ -321,8 +396,16 @@ pub unsafe fn attend_tiled_raw(
         let k_all = view_f32(k_buf, a.k_skip, kv_elems, &mut sc.k_fallback);
         let v_all = view_f32(v_buf, a.v_skip, kv_elems, &mut sc.v_fallback);
 
-        sc.k_packed.resize(a.width * WIDE, 0.0);
-        sc.v_packed.resize(k_tile * WIDE, 0.0);
+        let n_kb = a.keys.div_ceil(WIDE);
+        if cache_kv {
+            sc.k_packed.resize(n_kb * a.width * WIDE, 0.0);
+            sc.v_packed.resize(d_strips * a.keys * WIDE, 0.0);
+            sc.k_ready.resize(n_kb, false);
+            sc.v_ready.resize(n_kb, false);
+        } else {
+            sc.k_packed.resize(a.width * WIDE, 0.0);
+            sc.v_packed.resize(k_tile * WIDE, 0.0);
+        }
         sc.out_row.resize(a.width, 0.0);
 
         let ids_u32 = if a.picks > 0 {
@@ -335,6 +418,7 @@ pub unsafe fn attend_tiled_raw(
 
         let mut q_stack: [&[f32]; 64] = [&[]; 64];
         let mut q_vec: Vec<&[f32]> = Vec::new();
+        let mut cached_sk = usize::MAX;
 
         let end_tile = (a.t0 + a.take).min(total_tiles);
         for tile in a.t0..end_tile {
@@ -446,24 +530,55 @@ pub unsafe fn attend_tiled_raw(
             sc.row_sum.resize(bq, 0.0);
 
             let kv_seq_base = seq * a.keys * a.kv_heads;
-            let mut k0 = min_from;
+            if cache_kv && cached_sk != sk {
+                cached_sk = sk;
+                sc.k_ready.fill(false);
+                sc.v_ready.fill(false);
+            }
+            let mut k0 = if cache_kv {
+                min_from & !(WIDE - 1)
+            } else {
+                min_from
+            };
             while k0 < max_to {
                 let k_take = (max_to - k0).min(k_tile);
                 let mut sub = 0usize;
                 while sub < k_take {
                     let cols = (k_take - sub).min(WIDE);
-                    let k_ptrs: [&[f32]; WIDE] = std::array::from_fn(|c| {
-                        let ki = k0 + sub + c.min(cols - 1);
-                        let off = (kv_seq_base + ki * a.kv_heads + kh) * a.width;
-                        &k_all[off..off + a.width]
-                    });
                     sc.scores_sub.fill([0.0; WIDE]);
-                    if level != Level::Base
-                        && pack_panel_cols(level, &k_ptrs, &mut sc.k_packed, cols)
-                    {
-                        panel_packed_cols(level, q_rows, &sc.k_packed, &mut sc.scores_sub, cols);
+                    if cache_kv {
+                        let kb = (k0 + sub) / WIDE;
+                        let blk = &mut sc.k_packed[kb * a.width * WIDE..(kb + 1) * a.width * WIDE];
+                        if !sc.k_ready[kb] {
+                            let (c0, bcols) = (kb * WIDE, (a.keys - kb * WIDE).min(WIDE));
+                            let k_ptrs: [&[f32]; WIDE] = std::array::from_fn(|c| {
+                                let ki = c0 + c.min(bcols - 1);
+                                let off = (kv_seq_base + ki * a.kv_heads + kh) * a.width;
+                                &k_all[off..off + a.width]
+                            });
+                            pack_panel_cols(level, &k_ptrs, blk, bcols);
+                            sc.k_ready[kb] = true;
+                        }
+                        panel_packed_cols(level, q_rows, blk, &mut sc.scores_sub, cols);
                     } else {
-                        matmul_base(q_rows, &k_ptrs, &mut sc.scores_sub, cols);
+                        let k_ptrs: [&[f32]; WIDE] = std::array::from_fn(|c| {
+                            let ki = k0 + sub + c.min(cols - 1);
+                            let off = (kv_seq_base + ki * a.kv_heads + kh) * a.width;
+                            &k_all[off..off + a.width]
+                        });
+                        if level != Level::Base
+                            && pack_panel_cols(level, &k_ptrs, &mut sc.k_packed, cols)
+                        {
+                            panel_packed_cols(
+                                level,
+                                q_rows,
+                                &sc.k_packed,
+                                &mut sc.scores_sub,
+                                cols,
+                            );
+                        } else {
+                            matmul_base(q_rows, &k_ptrs, &mut sc.scores_sub, cols);
+                        }
                     }
                     for r in 0..bq {
                         let dst = &mut sc.scores_blk[r * k_take + sub..r * k_take + sub + cols];
@@ -516,24 +631,57 @@ pub unsafe fn attend_tiled_raw(
                             .collect();
                         &p_vec
                     };
-                    let vp = &mut sc.v_packed[..k_take * WIDE];
-                    for ds in 0..d_strips {
-                        let d0 = ds * WIDE;
-                        let d_cols = (a.width - d0).min(WIDE);
-                        for c in 0..k_take {
-                            let ki = k0 + c;
-                            let v_off = (kv_seq_base + ki * a.kv_heads + kh) * a.width + d0;
-                            let dst = &mut vp[c * WIDE..(c + 1) * WIDE];
-                            dst[..d_cols].copy_from_slice(&v_all[v_off..v_off + d_cols]);
-                            if d_cols < WIDE {
-                                dst[d_cols..].fill(0.0);
+                    if cache_kv {
+                        let kb_lo = k0 / WIDE;
+                        let kb_hi = (k0 + k_take).div_ceil(WIDE);
+                        for kb in kb_lo..kb_hi {
+                            if sc.v_ready[kb] {
+                                continue;
                             }
+                            let c0 = kb * WIDE;
+                            let c1 = (c0 + WIDE).min(a.keys);
+                            for ds in 0..d_strips {
+                                let (d0, d_cols) = (ds * WIDE, (a.width - ds * WIDE).min(WIDE));
+                                let strip =
+                                    &mut sc.v_packed[ds * a.keys * WIDE..(ds + 1) * a.keys * WIDE];
+                                for ki in c0..c1 {
+                                    let v_off = (kv_seq_base + ki * a.kv_heads + kh) * a.width + d0;
+                                    let dst = &mut strip[ki * WIDE..(ki + 1) * WIDE];
+                                    dst[..d_cols].copy_from_slice(&v_all[v_off..v_off + d_cols]);
+                                    if d_cols < WIDE {
+                                        dst[d_cols..].fill(0.0);
+                                    }
+                                }
+                            }
+                            sc.v_ready[kb] = true;
                         }
-                        let acc_strip = &mut sc.out_acc[ds * bq..(ds + 1) * bq];
-                        if level == Level::Base
-                            || !panel_packed_cols(level, p_rows, vp, acc_strip, d_cols)
-                        {
-                            pv_base(p_rows, vp, acc_strip, d_cols);
+                        for ds in 0..d_strips {
+                            let d_cols = (a.width - ds * WIDE).min(WIDE);
+                            let v_lo = (ds * a.keys + k0) * WIDE;
+                            let vp = &sc.v_packed[v_lo..v_lo + k_take * WIDE];
+                            let acc_strip = &mut sc.out_acc[ds * bq..(ds + 1) * bq];
+                            panel_packed_cols(level, p_rows, vp, acc_strip, d_cols);
+                        }
+                    } else {
+                        let vp = &mut sc.v_packed[..k_take * WIDE];
+                        for ds in 0..d_strips {
+                            let d0 = ds * WIDE;
+                            let d_cols = (a.width - d0).min(WIDE);
+                            for c in 0..k_take {
+                                let ki = k0 + c;
+                                let v_off = (kv_seq_base + ki * a.kv_heads + kh) * a.width + d0;
+                                let dst = &mut vp[c * WIDE..(c + 1) * WIDE];
+                                dst[..d_cols].copy_from_slice(&v_all[v_off..v_off + d_cols]);
+                                if d_cols < WIDE {
+                                    dst[d_cols..].fill(0.0);
+                                }
+                            }
+                            let acc_strip = &mut sc.out_acc[ds * bq..(ds + 1) * bq];
+                            if level == Level::Base
+                                || !panel_packed_cols(level, p_rows, vp, acc_strip, d_cols)
+                            {
+                                pv_base(p_rows, vp, acc_strip, d_cols);
+                            }
                         }
                     }
                 }

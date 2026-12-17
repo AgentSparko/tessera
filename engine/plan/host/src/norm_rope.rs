@@ -229,7 +229,10 @@ fn call_fill_sincos(pos: u32, inv_f32: &[f32], cos: &mut [f32], sin: &mut [f32])
     // SAFETY: aarch64 always supports NEON.
     return unsafe { crate::norm_rope_neon::fill_sincos(pos, inv_f32, cos, sin) };
     #[cfg(target_arch = "x86_64")]
-    if crate::norm_rope_x86::has_avx2() {
+    if crate::norm_rope_x86::has_avx512_rope() {
+        // SAFETY: AVX-512F/DQ+FMA checked above.
+        return unsafe { crate::norm_rope_x86::fill_sincos_avx512(pos, inv_f32, cos, sin) };
+    } else if crate::norm_rope_x86::has_avx2() {
         // SAFETY: AVX2+FMA checked above.
         return unsafe { crate::norm_rope_x86::fill_sincos_avx2(pos, inv_f32, cos, sin) };
     }
@@ -248,7 +251,10 @@ fn call_rotate(row: &mut [f32], cos: &[f32], sin: &[f32], half: usize, adjacent:
         }
     };
     #[cfg(target_arch = "x86_64")]
-    if !adjacent && crate::norm_rope_x86::has_avx2() {
+    if !adjacent && crate::norm_rope_x86::has_avx512_rope() {
+        // SAFETY: AVX-512F+FMA checked above.
+        return unsafe { crate::norm_rope_x86::rotate_halves_avx512(row, cos, sin, half) };
+    } else if !adjacent && crate::norm_rope_x86::has_avx2() {
         // SAFETY: AVX2+FMA checked above.
         return unsafe { crate::norm_rope_x86::rotate_halves_avx2(row, cos, sin, half) };
     }

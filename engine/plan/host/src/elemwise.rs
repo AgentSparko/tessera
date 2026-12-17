@@ -43,6 +43,12 @@ fn run_f32_core(a: &[f32], b: &[f32], out: &mut [f32], scale: f32, mode: u32) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn run_f32_avx512(a: &[f32], b: &[f32], out: &mut [f32], scale: f32, mode: u32) {
+    run_f32_core(a, b, out, scale, mode);
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn run_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32], scale: f32, mode: u32) {
     run_f32_core(a, b, out, scale, mode);
@@ -51,7 +57,11 @@ unsafe fn run_f32_avx2(a: &[f32], b: &[f32], out: &mut [f32], scale: f32, mode: 
 #[inline(always)]
 fn run_f32(a: &[f32], b: &[f32], out: &mut [f32], scale: f32, mode: u32) {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
+    if std::is_x86_feature_detected!("avx512f") {
+        // SAFETY: runtime check confirmed AVX-512F support.
+        unsafe { run_f32_avx512(a, b, out, scale, mode) };
+        return;
+    } else if std::is_x86_feature_detected!("avx2") {
         // SAFETY: runtime check confirmed AVX2 support.
         unsafe { run_f32_avx2(a, b, out, scale, mode) };
         return;

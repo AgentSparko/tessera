@@ -520,6 +520,37 @@ pub(crate) fn exp_avx2(z: std::arch::x86_64::__m256) -> std::arch::x86_64::__m25
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+pub(crate) fn exp_avx512(z: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let k = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+        _mm512_mul_ps(z, _mm512_set1_ps(std::f32::consts::LOG2_E)),
+    );
+    let f = _mm512_fnmadd_ps(
+        k,
+        _mm512_set1_ps(1.428_606_8e-6),
+        _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693_145_75), z),
+    );
+    let one = _mm512_set1_ps(1.0);
+    let mut q = _mm512_fmadd_ps(
+        _mm512_set1_ps(0.001_388_888_9),
+        f,
+        _mm512_set1_ps(0.008_333_334),
+    );
+    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(0.041_666_668));
+    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(0.166_666_67));
+    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(0.5));
+    q = _mm512_fmadd_ps(q, f, one);
+    q = _mm512_fmadd_ps(q, f, one);
+    let exp_i = _mm512_slli_epi32::<23>(_mm512_add_epi32(
+        _mm512_cvtps_epi32(k),
+        _mm512_set1_epi32(127),
+    ));
+    _mm512_mul_ps(q, _mm512_castsi512_ps(exp_i))
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn silu_avx2(out: &mut [f32], sigmoid_only: bool) {
     use std::arch::x86_64::*;

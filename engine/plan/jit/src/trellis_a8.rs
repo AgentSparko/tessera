@@ -90,9 +90,10 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
         }
         if phase == 2 {
             let total_sb = n_blocks * kb_cnt;
+            let full_single = lo == 0 && hi == prep_groups + total_sb;
             let d_lo = lo.saturating_sub(prep_groups);
             let d_hi = hi.saturating_sub(prep_groups).min(total_sb);
-            if d_lo < d_hi {
+            if !full_single && d_lo < d_hi {
                 let w_need = 16 + n * k * k4 / 32;
                 let Some(w) = (unsafe { within(wb.ptr, wb.len, w_need) }) else {
                     return;
@@ -142,6 +143,28 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
     } else {
         &[]
     };
+    let total_p1 = m.div_ceil(tile) * n_blocks;
+    if lo == 0 && hi == total_p1 {
+        for nb in 0..n_blocks {
+            let ga = tessera_host::trellis_a8::GemmArgs {
+                out_skip: a[5].skip,
+                prep_skip: a[4].skip,
+                sv_skip: a[3].skip,
+                m,
+                n,
+                k,
+                row0: 0,
+                rows: m,
+                nb,
+                k4,
+                turned,
+                predecoded: false,
+            };
+            // SAFETY: `ob` bounds checked above for disjoint column tiles.
+            unsafe { tessera_host::trellis_a8::gemm_tile(ob.ptr, prep, w, svh, &ga) };
+        }
+        return;
+    }
     for g in lo..hi {
         let row0 = (g / n_blocks) * tile;
         if row0 >= m {
