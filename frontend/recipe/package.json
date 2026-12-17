@@ -1,0 +1,17 @@
+{
+  "name": "@kindlingai/recipe-resolver",
+  "version": "2.0.0",
+  "description": "Recipes 2.0 resolver shared by Tessera and Kindling web surfaces",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/resolve.js",
+  "exports": {
+    ".": "./src/resolve.js",
+    "./vectors.json": "./src/resolve-vectors.json"
+  },
+  "files": [
+    "src/resolve.js",
+    "src/resolve-vectors.json"
+  ]
+}
