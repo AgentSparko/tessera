@@ -1,6 +1,6 @@
 //! Admission, occupancy, and override ABI tests for MXFP8 r64.
 mod common;
-use common::{cuda_plat, find_multi, multi_graph};
+use common::{cases, cuda_plat, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -85,11 +85,9 @@ fn r64_smem_override_contract() {
         assert_eq!(smem as usize, MX64_DBUF_SMEM);
         dbuf_keys.push(want.to_string());
     }
-    for (count, n, split_pad, sfx) in [
-        (2usize, 2048u64, 0usize, "m2"),
-        (3, 2048, 0, "m3"),
-        (2, 1024, 16, "m2_sk"),
-        (3, 512, 16, "m3_sk"),
+    for (count, n, split_pad, sfx) in cases![
+        (2usize, 2048u64, 0usize, "m2"); (3, 2048, 0, "m3"); (2, 1024, 16, "m2_sk");
+        (3, 512, 16, "m3_sk")
     ] {
         let want_dbuf = format!("tessera_mm_mxfp8_r64_dbuf_{sfx}");
         let want_legacy = format!("tessera_mm_mxfp8_r64_{sfx}");
@@ -144,14 +142,11 @@ fn mxfp8_exact_rejects_prep() {
     let prep: Bad = |s| s.kernel.name() == "fast_mm_mxfp8_prep";
     let mx8_sk: Bad = |s| override_entry(&s.kernel.source()) == "tessera_mm_mxfp8_mx8_sk";
     // Exact rejects lossy prep r64_mx8, prefill mx8_wide split and multi_mx8.
-    for (g, m, rule, bad) in [
-        (&g_mx, 32, "fast_mm_mx8_r64", prep),
-        (&g_epi, 32, "fast_mm_mx8_r64", prep),
-        (&g_mx, 32, "fast_mm_mx8_r64_wide", prep),
-        (&g_epi, 32, "fast_mm_mx8_r64_wide", prep),
-        (&g_pf, 2048, "fast_mm_mx8_wide", mx8_sk),
-        (&g_multi, 16, "fast_mm_multi_mx8", prep),
-        (&g_multi, 16, "fast_mm_multi_mx8_wide", prep),
+    for (g, m, rule, bad) in cases![
+        (&g_mx, 32, "fast_mm_mx8_r64", prep); (&g_epi, 32, "fast_mm_mx8_r64", prep);
+        (&g_mx, 32, "fast_mm_mx8_r64_wide", prep); (&g_epi, 32, "fast_mm_mx8_r64_wide", prep);
+        (&g_pf, 2048, "fast_mm_mx8_wide", mx8_sk); (&g_multi, 16, "fast_mm_multi_mx8", prep);
+        (&g_multi, 16, "fast_mm_multi_mx8_wide", prep)
     ] {
         let p = lower(g, 0, &[(Rows, m)], &dev_exact.clone().favoring(rule)).unwrap();
         assert!(!p.steps.iter().any(bad), "Exact picks prep via {rule}");

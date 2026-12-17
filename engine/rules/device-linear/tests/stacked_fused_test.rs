@@ -1,6 +1,6 @@
 //! Lowering and launch-arg tests for CUDA stacked_fused BF16 matmul.
 mod common;
-use common::{cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
+use common::{cases, cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
@@ -128,13 +128,9 @@ fn has_fused(p: &Plan) -> bool {
 #[test]
 fn stacked_fused_variants() {
     let dev = dev_on(cuda_plat("sm_121"), true);
-    for (sw, rows, sfx, thr, args) in [
-        (false, 64u64, "mma", 256, 16),
-        (true, 64, "mma_t", 256, 16),
-        (false, 8, "mma16", 128, 16),
-        (true, 8, "mma16_t", 128, 16),
-        (false, 1, "lanes", 256, 17),
-        (true, 1, "mma16_t", 128, 16),
+    for (sw, rows, sfx, thr, args) in cases![
+        (false, 64u64, "mma", 256, 16); (true, 64, "mma_t", 256, 16); (false, 8, "mma16", 128, 16);
+        (true, 8, "mma16_t", 128, 16); (false, 1, "lanes", 256, 17); (true, 1, "mma16_t", 128, 16)
     ] {
         let g = stacked_graph((16, 128, 512, 576, 64, sw, !sw, sw, F32));
         let p = plan_at(&g, rows, &dev);
@@ -151,12 +147,8 @@ fn stacked_fused_guards() {
     let g_p = stacked_graph((16, 128, 512, 512, 0, false, true, false, F32));
     // Non-bf16-tile CUDA, Metal, and ROCm reject stacked_fused.
     let mut plat = Platform::assumed(Limits::assumed());
-    for (b, rows) in [
-        ("cuda", 1u64),
-        ("cuda", 8),
-        ("cuda", 64),
-        ("metal", 64),
-        ("rocm", 64),
+    for (b, rows) in cases![
+        ("cuda", 1u64); ("cuda", 8); ("cuda", 64); ("metal", 64); ("rocm", 64)
     ] {
         plat.backend = b.into();
         let dev = dev_on(plat.clone(), false);
@@ -174,13 +166,9 @@ fn stacked_fused_guards() {
 #[test]
 fn stacked_fused_precision() {
     let base = dev_on(cuda_plat("sm_121"), false);
-    for (sw, rows, dt, want) in [
-        (false, 8u64, F32, "lanes"),
-        (false, 64, F32, "lanes"),
-        (true, 8, F32, "wide"),
-        (true, 64, F32, "wide"),
-        (false, 8, DType::Bf16, "mma16"),
-        (false, 64, DType::Bf16, "mma"),
+    for (sw, rows, dt, want) in cases![
+        (false, 8u64, F32, "lanes"); (false, 64, F32, "lanes"); (true, 8, F32, "wide");
+        (true, 64, F32, "wide"); (false, 8, DType::Bf16, "mma16"); (false, 64, DType::Bf16, "mma")
     ] {
         let g = stacked_graph((2, 128, 64, 64, 0, sw, !sw, sw, dt));
         only(&plan_at(&g, rows, &base), want);
@@ -191,10 +179,8 @@ fn stacked_fused_precision() {
         .pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
     let pins = Pins::all(BF16_FORM).site(Site::Matmul, BF16_FORM);
     let d_mat = base.pinned(pins).without("fast_stacked_lanes");
-    for (xw, pin, pout, dev) in [
-        (64u64, true, false, &d_act),
-        (128, false, false, &d_act),
-        (64, false, true, &d_mat),
+    for (xw, pin, pout, dev) in cases![
+        (64u64, true, false, &d_act); (128, false, false, &d_act); (64, false, true, &d_mat)
     ] {
         let g = stacked_graph((2, 128, 64, xw, 0, false, pin, pout, F32));
         let p = plan_at(&g, 1, dev);
@@ -248,20 +234,14 @@ fn stacked_fused_overflow() {
 }
 #[test]
 fn stacked_fused_knobs() {
-    for (sfx, name, lo, hi, def) in [
-        ("lanes", "min_blocks", 1u64, 5u64, None),
-        ("wide", "min_blocks", 1, 6, None),
-        ("wide", "max_k", 64, 4096, Some(512)),
-        ("mma", "min_blocks", 1, 4, None),
-        ("mma", "min_rows", 1, 4096, Some(32)),
-        ("mma_t", "min_blocks", 1, 4, None),
-        ("mma_t", "min_rows", 1, 4096, Some(32)),
-        ("mma16", "min_blocks", 1, 12, None),
-        ("mma16", "min_rows", 1, 4096, Some(2)),
-        ("mma16", "max_rows", 1, 4096, Some(31)),
-        ("mma16_t", "min_blocks", 1, 8, None),
-        ("mma16_t", "min_rows", 1, 4096, Some(2)),
-        ("mma16_t", "max_rows", 1, 4096, Some(31)),
+    for (sfx, name, lo, hi, def) in cases![
+        ("lanes", "min_blocks", 1u64, 5u64, None); ("wide", "min_blocks", 1, 6, None);
+        ("wide", "max_k", 64, 4096, Some(512)); ("mma", "min_blocks", 1, 4, None);
+        ("mma", "min_rows", 1, 4096, Some(32)); ("mma_t", "min_blocks", 1, 4, None);
+        ("mma_t", "min_rows", 1, 4096, Some(32)); ("mma16", "min_blocks", 1, 12, None);
+        ("mma16", "min_rows", 1, 4096, Some(2)); ("mma16", "max_rows", 1, 4096, Some(31));
+        ("mma16_t", "min_blocks", 1, 8, None); ("mma16_t", "min_rows", 1, 4096, Some(2));
+        ("mma16_t", "max_rows", 1, 4096, Some(31))
     ] {
         let kn = format!("stacked_fused_{sfx}");
         let k = tessera_lower::find_knob(&kn, name).expect("knob");
@@ -277,23 +257,18 @@ fn stacked_fused_knobs() {
     let s1 = ["mma_t:min_rows=128", "mma16_t:max_rows=16"];
     let (s2, m2) = (["mma16:min_rows=16"], tuned(&["mma16_t:min_rows=2"]));
     let s3 = ["wide:max_k=1024", "mma16_t:min_rows=2"];
-    for (g, rows, sp, want) in [
-        (&gl, 64u64, &s0[..], "lanes"),
-        (&gw, 64, &s1[..], "wide"),
-        (&gl, 8, &s2[..], "lanes"),
-        (&gw1k, 1, &s3[..], "wide"),
+    for (g, rows, sp, want) in cases![
+        (&gl, 64u64, &s0[..], "lanes"); (&gw, 64, &s1[..], "wide"); (&gl, 8, &s2[..], "lanes");
+        (&gw1k, 1, &s3[..], "wide")
     ] {
         only(&plan_at(g, rows, &tuned(sp)), want);
     }
     let w0 = tuned_sf(&m2, &["wide:max_k=256"]);
     assert!(!has_fused(&plan_at(&gw, 1, &w0)));
-    for (g, rows, sfx, mac, val) in [
-        (&gl, 64u64, "mma", "SF_MMA_BLK", 3usize),
-        (&gw, 64, "mma_t", "SF_MMA_T_BLK", 3),
-        (&gl, 8, "mma16", "SF_MMA16_BLK", 6),
-        (&gw, 8, "mma16_t", "SF_MMA16_T_BLK", 6),
-        (&gl, 1, "lanes", "SF_LANES_BLK", 4),
-        (&gw, 1, "wide", "SF_WIDE_BLK", 4),
+    for (g, rows, sfx, mac, val) in cases![
+        (&gl, 64u64, "mma", "SF_MMA_BLK", 3usize); (&gw, 64, "mma_t", "SF_MMA_T_BLK", 3);
+        (&gl, 8, "mma16", "SF_MMA16_BLK", 6); (&gw, 8, "mma16_t", "SF_MMA16_T_BLK", 6);
+        (&gl, 1, "lanes", "SF_LANES_BLK", 4); (&gw, 1, "wide", "SF_WIDE_BLK", 4)
     ] {
         let d0 = if sfx == "wide" { &m2 } else { &base };
         let (bp, sp) = (plan_at(g, rows, d0), format!("{sfx}:min_blocks={val}"));
@@ -343,13 +318,9 @@ fn stacked_fused_parity() {
         assert!(cos > 0.9999, "{want} rows={rows} {sp:?}: cos={cos}");
     };
     let mk = |sw: bool, k: u64| (4, 128, k, k + 64, 64, sw, !sw, sw, F32);
-    for (sw, rows, sfx, mb) in [
-        (false, 1u64, "lanes", 5u32),
-        (true, 1, "wide", 6),
-        (false, 8, "mma16", 12),
-        (true, 8, "mma16_t", 8),
-        (false, 64, "mma", 4),
-        (true, 64, "mma_t", 4),
+    for (sw, rows, sfx, mb) in cases![
+        (false, 1u64, "lanes", 5u32); (true, 1, "wide", 6); (false, 8, "mma16", 12);
+        (true, 8, "mma16_t", 8); (false, 64, "mma", 4); (true, 64, "mma_t", 4)
     ] {
         let f = format!("{sfx}:min_blocks={mb}");
         let b: &[&str] = if sfx == "wide" { &["mma16_t"] } else { &[] };
@@ -360,9 +331,8 @@ fn stacked_fused_parity() {
     let w3 = [w1[0], "mma16_t:min_rows=16", "mma_t:min_rows=64"];
     check(mk(true, 1024), 1, &w1, &[], "wide", &mut rng);
     check(mk(true, 1024), 3, &w3, &[], "wide", &mut rng);
-    for (sw, bar, m, m6) in [
-        (false, "lanes", "mma", "mma16"),
-        (true, "wide", "mma_t", "mma16_t"),
+    for (sw, bar, m, m6) in cases![
+        (false, "lanes", "mma", "mma16"); (true, "wide", "mma_t", "mma16_t")
     ] {
         let (mlo, mhi) = (format!("{m}:min_rows=1"), format!("{m}:min_rows=64"));
         let (s1, s2) = (format!("{m6}:min_rows=1"), format!("{m6}:min_rows=64"));
@@ -382,13 +352,9 @@ fn fast_stacked_int8_parity() {
     let mut rng = Noise(0x1864_57AC);
     for fname in ["int8_g16", "q8_0", "int8_g64", "int8_g128"] {
         let form = tessera_lower::form::named(fname).unwrap();
-        for (sw, rows, bf16) in [
-            (true, 1u64, true),
-            (true, 64, false),
-            (true, 64, true),
-            (false, 1, false),
-            (false, 8, true),
-            (false, 64, true),
+        for (sw, rows, bf16) in cases![
+            (true, 1u64, true); (true, 64, false); (true, 64, true); (false, 1, false);
+            (false, 8, true); (false, 64, true)
         ] {
             let b = if rows == 64 && bf16 && fname == "int8_g64" {
                 32

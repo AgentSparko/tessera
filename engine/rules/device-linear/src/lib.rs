@@ -1,10 +1,9 @@
-//! CUDA and ROCm dense, GEMV, stacked and grouped matmul rules.
+//! CUDA and ROCm dense, GEMV and stacked matmul rules.
 
 #[cfg(test)]
 mod device_test;
 mod epi;
 mod gemv;
-pub mod grouped;
 pub(crate) mod mm;
 mod stacked;
 

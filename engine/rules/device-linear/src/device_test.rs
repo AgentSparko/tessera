@@ -19,13 +19,17 @@ use tessera_lower::{
 use tessera_run as _;
 use tessera_run_device as _;
 use tessera_testkit::graphs::{linear, push_node, turned, with_bf16_x, with_epi, with_stage};
-pub(crate) fn with_knobs(specs: &[&str]) -> Knobs {
+/// Case tuples, several to a line.
+macro_rules! cases {
+    ($(($($x:expr),* $(,)?));* $(;)?) => { [$(($($x),*)),*] };
+}
+fn with_knobs(specs: &[&str]) -> Knobs {
     specs.iter().fold(Knobs::default(), |mut k, s| {
         k.parse(s).unwrap();
         k
     })
 }
-pub(crate) fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
+fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
     let Source::Fixed { text, entry, .. } = k.source() else {
         panic!("expected fixed source");
     };
@@ -40,7 +44,7 @@ type Entry = (&'static str, &'static str, usize);
 fn mm_entry(g: &Graph, rows: u64, form: &str, specs: &[&str]) -> Option<Entry> {
     mm_draft(g, rows, form, with_knobs(specs), false).map(|(n, e, r, _)| (n, e, r))
 }
-pub(crate) fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a> {
+fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a> {
     let dev = Device::default().pinned(pins);
     let parts = dev.division();
     let r = [(Rows, rows)];
@@ -132,12 +136,10 @@ fn fast_mm_selection() {
     let y = base.entries[0].outputs[0].node.0 as usize;
     let out_ty = base.nodes[y].ty.clone();
     let (eb, em) = ("tessera_mm_bf16", "tessera_mm_mxfp8_r8");
-    for (g, reads) in [
-        (with_epi(base.clone(), 1), 3),
-        (with_epi(base.clone(), 2), 3),
-        (with_epi(base.clone(), 3), 3),
-        (with_stage(base.clone(), Stage::Mul, Some(out_ty)), 3),
-        (with_stage(base.clone(), Stage::Act(Act::Silu), None), 2),
+    for (g, reads) in cases![
+        (with_epi(base.clone(), 1), 3); (with_epi(base.clone(), 2), 3);
+        (with_epi(base.clone(), 3), 3); (with_stage(base.clone(), Stage::Mul, Some(out_ty)), 3);
+        (with_stage(base.clone(), Stage::Act(Act::Silu), None), 2)
     ] {
         assert_eq!(mm_entry(&g, 16, "bf16", &[]), Some((bf, eb, reads)));
         assert_eq!(mm_entry(&g, 8, "mxfp8", &[]), Some((mx, em, reads)));
@@ -207,30 +209,20 @@ fn fast_mm_loads() {
     let (mx, ms) = ("fast_mm_mxfp8", "fast_mm_mxfp8_sk");
     let (i4, i4s) = ("fast_mm_int4", "fast_mm_int4_sk");
     let (b, x, q) = ("bf16", "mxfp8", "int4_g32");
-    let cases = [
-        (4096, 12288, 16, b, bf, "bf16", false),
-        (12288, 4096, 16, b, bf, "bf16_ks2", false),
-        (36864, 1536, 8, b, bs, "bf16_sk", false),
-        (2304, 24, 8, b, bs, "bf16_sk", false),
-        (256, 24, 8, b, bf, "bf16_ks2", false),
-        (6144, 576, 72, x, ms, "mxfp8_r64_dbuf_sk", true),
-        (256, 64, 8, x, mx, "mxfp8_r8", true),
-        (2304, 512, 8, x, ms, "mxfp8_r8_sk", true),
-        (2304, 3072, 256, x, mx, "mxfp8_r64_dbuf", true),
-        (6144, 4096, 8, x, mx, "mxfp8_r8", true),
-        (6144, 576, 8, x, ms, "mxfp8_r8_sk", true),
-        (12288, 6144, 16, x, mx, "mxfp8_r16", true),
-        (6144, 576, 16, x, ms, "mxfp8_r16_sk", true),
-        (12288, 6144, 24, x, mx, "mxfp8_r32", true),
-        (6144, 576, 24, x, ms, "mxfp8_r32_sk", true),
-        (2048, 4096, 256, x, mx, "mxfp8_r64_dbuf", true),
-        (12288, 6144, 40, x, ms, "mxfp8_r64_dbuf_sk", true),
-        (4096, 6144, 4, q, i4, "int4_r8", false),
-        (4096, 512, 8, q, i4s, "int4_r8_sk", false),
-        (4096, 6144, 12, q, i4, "int4_r16", false),
-        (4096, 512, 16, q, i4s, "int4_r16_sk", false),
-        (4096, 6144, 256, q, i4, "int4_r64", false),
-        (4096, 2048, 32, q, i4s, "int4_r64_sk", false),
+    let cases = cases![
+        (4096, 12288, 16, b, bf, "bf16", false); (12288, 4096, 16, b, bf, "bf16_ks2", false);
+        (36864, 1536, 8, b, bs, "bf16_sk", false); (2304, 24, 8, b, bs, "bf16_sk", false);
+        (256, 24, 8, b, bf, "bf16_ks2", false); (6144, 576, 72, x, ms, "mxfp8_r64_dbuf_sk", true);
+        (256, 64, 8, x, mx, "mxfp8_r8", true); (2304, 512, 8, x, ms, "mxfp8_r8_sk", true);
+        (2304, 3072, 256, x, mx, "mxfp8_r64_dbuf", true); (6144, 4096, 8, x, mx, "mxfp8_r8", true);
+        (6144, 576, 8, x, ms, "mxfp8_r8_sk", true); (12288, 6144, 16, x, mx, "mxfp8_r16", true);
+        (6144, 576, 16, x, ms, "mxfp8_r16_sk", true); (12288, 6144, 24, x, mx, "mxfp8_r32", true);
+        (6144, 576, 24, x, ms, "mxfp8_r32_sk", true);
+        (2048, 4096, 256, x, mx, "mxfp8_r64_dbuf", true);
+        (12288, 6144, 40, x, ms, "mxfp8_r64_dbuf_sk", true);
+        (4096, 6144, 4, q, i4, "int4_r8", false); (4096, 512, 8, q, i4s, "int4_r8_sk", false);
+        (4096, 6144, 12, q, i4, "int4_r16", false); (4096, 512, 16, q, i4s, "int4_r16_sk", false);
+        (4096, 6144, 256, q, i4, "int4_r64", false); (4096, 2048, 32, q, i4s, "int4_r64_sk", false)
     ];
     for (k, n, m, form, want_kind, want_entry, want_e4m3) in cases {
         let (kind, entry, reads, load) =
@@ -354,14 +346,10 @@ fn sm121_platform() -> Platform {
 fn bf16_inputs_skip_widen() {
     let g = with_bf16_x(linear(&[Dim::bounded(Rows, 256)], 4096, 4096));
     let cuda = Device::default().on(sm121_platform());
-    for &(w_form, list) in &[
-        ("bf16", &[1u64, 16, 64, 256][..]),
-        ("mxfp8", &[1, 16, 64]),
-        ("int4_g32", &[1, 16]),
-        ("rocmfp4", &[1, 16]),
-        ("rocmfp4_fast", &[1, 16]),
-        ("rocmfp2", &[1, 16]),
-        ("trellis_k4", &[1, 64]),
+    for (w_form, list) in cases![
+        ("bf16", &[1u64, 16, 64, 256][..]); ("mxfp8", &[1, 16, 64]); ("int4_g32", &[1, 16]);
+        ("rocmfp4", &[1, 16]); ("rocmfp4_fast", &[1, 16]); ("rocmfp2", &[1, 16]);
+        ("trellis_k4", &[1, 64])
     ] {
         let pins = Pins::all(named(w_form).unwrap())
             .site(Site::Matmul, BF16_FORM)

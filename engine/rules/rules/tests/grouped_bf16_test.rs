@@ -1,14 +1,13 @@
 //! CUDA parity for grouped BF16 BM64 and BM128 kernels.
-mod common;
-use common::{cuda_plat, cuda_platform, device_run, packed_weight, tuned};
-use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Device, Pins, Plan, Platform, Source, lower};
+use tessera_lower::{Device, Pins, Plan, Platform, Source, Weight, lower};
+use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized};
+use tessera_rule_cases::testing::{run_step, tuned};
+use tessera_rules as _;
+use tessera_run::open;
 use tessera_testkit::graphs::picked_ffn;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 const EXPS: usize = 8;
@@ -28,7 +27,22 @@ fn picked_dev(platform: Platform, [w, a, o]: Forms, specs: &[&str]) -> Device {
     let d = Device::default()
         .on(platform)
         .pinned(Pins::all(w).activations(a).outputs(o));
-    tuned(d.favoring("picked_bf16"), specs)
+    tuned(&d.favoring("picked_bf16"), specs)
+}
+/// Noise packed in `form`, with its widened reference.
+fn packed_weight(
+    form: &'static dyn Stored,
+    shape: Vec<usize>,
+    rng: &mut Noise,
+) -> (Tensor, Weight) {
+    let raw: Vec<f32> = (0..shape.iter().product())
+        .map(|_| rng.draw() * 0.25)
+        .collect();
+    let bytes = form.pack(&raw);
+    (
+        Tensor::f32(shape, form.unpack_all(&bytes)),
+        Weight::Packed(form, bytes),
+    )
 }
 fn plan_entry(plan: &Plan) -> Option<&'static str> {
     plan.steps
@@ -55,7 +69,7 @@ fn uneven_picks() -> Vec<u32> {
 }
 #[test]
 fn rows_bounds_lowering() {
-    let cuda = cuda_plat("sm_120", 170, 1792e9, 99 * 1024);
+    let cuda = cuda_sized("sm_120", "", 170, 1792e9, Some(true));
     let g = moe_graph(false, OUT, 2048);
     let dev = picked_dev(cuda.clone(), [BF16_FORM; 3], &[]);
     let entry = |d: &Device, rows| plan_entry(&lower(&g, 0, &[(Rows, rows)], d).unwrap());
@@ -67,7 +81,7 @@ fn rows_bounds_lowering() {
 }
 #[test]
 fn bm64_gpu_parity() {
-    let Some((settings, plat)) = cuda_platform() else {
+    let Some((settings, plat)) = cuda_runner() else {
         return;
     };
     let (rows, mut rng) = (75usize, Noise(0xB640_1478));
@@ -76,13 +90,16 @@ fn bm64_gpu_parity() {
     let ids = Tensor::u32(vec![rows, TOPK], uneven_picks());
     let (wg_ref, wg) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
     let (wu_ref, wu) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
-    let run_bm =
-        |g: &Graph, fs: Forms, ws: &[&tessera_lower::Weight], ins: &[&Tensor], bm: u32, e: &str| {
-            let dev = picked_dev(plat.clone(), fs, &[&format!("picked_bf16:bm={bm}")]);
-            let plan = lower(g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-            assert_eq!(plan_entry(&plan), Some(e));
-            device_run(&settings, plan, ws, ins).remove(0)
-        };
+    let run_bm = |g: &Graph, fs: Forms, ws: &[&Weight], ins: &[Tensor], bm: u32, e: &str| {
+        let dev = picked_dev(plat.clone(), fs, &[&format!("picked_bf16:bm={bm}")]);
+        let plan = lower(g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert_eq!(plan_entry(&plan), Some(e));
+        let mut exe = open(plan, &settings).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            exe.load_weight(i as u32, w).unwrap();
+        }
+        run_step(exe.as_mut(), ins)
+    };
     for fused in [false, true] {
         let g = moe_graph(fused, OUT, 80);
         let (ref_w, dev_w) = if fused {
@@ -98,7 +115,7 @@ fn bm64_gpu_parity() {
             } else {
                 x_ref.clone()
             };
-            let ins = [&x_in, &ids];
+            let ins = [x_in, ids.clone()];
             for out in [BF16_FORM, F32_FORM] {
                 let (an, on) = (act.name(), out.name());
                 let e128 = format!("pbf16_{kind}_{an}_{on}");
@@ -130,7 +147,8 @@ fn bm64_gpu_parity() {
             (64, "pbf16_gemm_bm64_bf16_f32"),
             (128, "pbf16_gemm_bf16_f32"),
         ] {
-            let got = run_bm(&g, [wf, BF16_FORM, F32_FORM], &[&w], &[&x_ref, &ids], bm, e);
+            let ins = [x_ref.clone(), ids.clone()];
+            let got = run_bm(&g, [wf, BF16_FORM, F32_FORM], &[&w], &ins, bm, e);
             assert!(cosine_f32(got.floats().unwrap(), want[0].floats().unwrap()) > 0.999);
         }
     }

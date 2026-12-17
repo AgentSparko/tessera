@@ -1,10 +1,25 @@
-use crate::device_test::{fixed_src, pinned_tree, with_knobs};
-use crate::grouped::{cuda_source, propose_picked_bf16, round_bf16, sort_cpu, syrk_tiles_cpu};
+use super::{cuda_source, propose_picked_bf16, round_bf16, sort_cpu, syrk_tiles_cpu};
+use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Knobs, Pins, Tree};
+use tessera_lower::{Backend, Device, Kernel, Pins, Tree, Wants};
+use tessera_rule_cases::testing::fixed_src;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_ffn;
+/// Tree of `g` at `rows`, with `pins` and knob `specs`.
+fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, specs: &[&str]) -> Tree<'a> {
+    let dev = Device::default().pinned(pins);
+    let (parts, r) = (dev.division(), [(Rows, rows)]);
+    let mut tree = Tree::upto(g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
+    for s in specs {
+        tree.knobs.parse(s).unwrap();
+    }
+    tree
+}
+/// The CUDA text of `k`.
+fn text(k: &dyn Kernel) -> &'static str {
+    fixed_src(k.source(), Backend::Cuda)
+}
 #[test]
 fn calib_cuda_entries() {
     let src = cuda_source();
@@ -84,12 +99,12 @@ fn picked_bf16_selection() {
         let g = moe_graph(fused);
         for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 45_568)] {
             let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
-            let tree = pinned_tree(&g, 16, pins, Knobs::default());
+            let tree = pinned_tree(&g, 16, pins, &[]);
             let drafts =
                 propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches picked_bf16");
             assert_eq!(drafts.len(), 4);
-            let (entry, src) = fixed_src(&*drafts[3].kernel);
-            assert_eq!(entry, want_entry);
+            let (source, src) = (drafts[3].kernel.source(), text(&*drafts[3].kernel));
+            assert_eq!(source.entry(), want_entry);
             assert_eq!(src.contains("PBF16_W_MXFP8 1"), w_form.name() == "mxfp8");
             assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
             let load = drafts[3].kernel.load(0).expect("gemm_load");
@@ -100,7 +115,7 @@ fn picked_bf16_selection() {
     for (n, tiles) in [(64u64, 1usize), (192, 2), (1856, 15)] {
         let g = picked_ffn(64, [8, 4, 256, n], false, false);
         for wf in [BF16_FORM, mxfp8] {
-            let t = pinned_tree(&g, 16, Pins::all(wf), Knobs::default());
+            let t = pinned_tree(&g, 16, Pins::all(wf), &[]);
             let drafts = propose_picked_bf16(&t, t.outputs[0].0).unwrap();
             let ld = drafts[3].kernel.load(0).unwrap();
             assert_eq!(ld.threads / ld.group, tiles * 8);
@@ -110,7 +125,7 @@ fn picked_bf16_selection() {
 fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
     let bf = BF16_FORM;
     let pins = Pins::all(bf).activations(bf).outputs(bf);
-    let mut tree = pinned_tree(g, rows, pins, with_knobs(specs));
+    let mut tree = pinned_tree(g, rows, pins, specs);
     tree.chip = chip.into();
     tree
 }
@@ -159,12 +174,12 @@ fn picked_bf16_knobs() {
         (3, "PBF16_MIN_BLOCKS 3"),
         (3, "PBF16_GM 4"),
     ] {
-        assert!(fixed_src(&*h[i].kernel).1.contains(def), "{def}");
+        assert!(text(&*h[i].kernel).contains(def), "{def}");
     }
     let other = build_tree(&plain, 16, "sm_90", &defs);
     let o = propose_picked_bf16(&other, other.outputs[0].0).expect("other");
     for d in &o {
-        assert!(std::ptr::eq(fixed_src(&*d.kernel).1, cuda_source()));
+        assert!(std::ptr::eq(text(&*d.kernel), cuda_source()));
     }
 }
 #[test]
@@ -185,10 +200,10 @@ fn picked_mx8_tc_selection() {
             (96, "sm_90", Bf16, None, false, 45_568),
         ] {
             let pins = Pins::all(mxfp8).activations(BF16_FORM).outputs(BF16_FORM);
-            let mut t = pinned_tree(&g, rows, pins, with_knobs(sp.as_slice()));
+            let mut t = pinned_tree(&g, rows, pins, sp.as_slice());
             (t.chip, t.compute) = (chip.into(), comp);
             let d = &propose_picked_bf16(&t, t.outputs[0].0).unwrap()[3].kernel;
-            assert_eq!(fixed_src(&**d).1.contains("PBF16_MX8_TC 1"), tc);
+            assert_eq!(text(&**d).contains("PBF16_MX8_TC 1"), tc);
             assert_eq!((d.needs().mxfp8_tile, d.needs().group_bytes), (tc, smem));
             assert_eq!(d.load(0).unwrap().trip.e4m3 == 0.0, tc);
         }

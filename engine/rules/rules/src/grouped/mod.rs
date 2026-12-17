@@ -261,7 +261,10 @@ fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
         Arg::count(k.first),
         Arg::count(k.sort_blocks),
     ];
-    crate::one_launch(args, Shape::grid((k.sort_blocks, 1), THREADS))
+    vec![Launch {
+        args,
+        shape: Shape::grid((k.sort_blocks, 1), THREADS),
+    }]
 }
 
 /// Pass 2 of deterministic sort: prefix sums and tile schedule.
@@ -313,7 +316,10 @@ fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
         Arg::count(k.sort_blocks),
         Arg::count(k.tile_m),
     ];
-    crate::one_launch(args, Shape::grid((1, 1), THREADS))
+    vec![Launch {
+        args,
+        shape: Shape::grid((1, 1), THREADS),
+    }]
 }
 
 /// Pass 3 of deterministic sort: stable scatter into `perm`.
@@ -360,7 +366,10 @@ fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
         Arg::count(k.first),
         Arg::count(k.sort_blocks),
     ];
-    crate::one_launch(args, Shape::grid((k.sort_blocks, 1), 32))
+    vec![Launch {
+        args,
+        shape: Shape::grid((k.sort_blocks, 1), 32),
+    }]
 }
 
 macro_rules! io_entries {

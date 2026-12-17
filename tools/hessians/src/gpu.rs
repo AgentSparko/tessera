@@ -10,9 +10,6 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use tessera_bundle::family::mla::rules as mla_rules;
 use tessera_checkpoint::{Offer, open as open_ckpt};
-use tessera_device_linear::grouped::{
-    MAX_EXPERTS, SORT_BLOCKS, TILE, cuda_source, sort_cpu, syrk_dense_cpu, syrk_tiles_cpu,
-};
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::cuda::{Context, Kernel};
 use tessera_gpukit::device::{Device as GpuDevice, cached_context};
@@ -22,6 +19,9 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cache, Compute, Device as LowerDev, Pins, Site, Slot};
 use tessera_mem::{Tensor, View};
 use tessera_models::mla;
+use tessera_rules::grouped::{
+    MAX_EXPERTS, SORT_BLOCKS, TILE, cuda_source, sort_cpu, syrk_dense_cpu, syrk_tiles_cpu,
+};
 use tessera_run::{Run, open as open_runner, select as select_gpu};
 
 /// Pins activations and outputs to BF16, keeping router F32.

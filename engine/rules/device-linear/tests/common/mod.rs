@@ -10,6 +10,11 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+/// Case tuples, several to a line.
+macro_rules! cases {
+    ($(($($x:expr),* $(,)?));* $(;)?) => { [$(($($x),*)),*] };
+}
+pub(crate) use cases;
 /// Returns `(settings, platform)` when CUDA is selected and available.
 pub fn cuda_platform() -> Option<(Settings, Platform)> {
     tessera_gpukit::testing::require_gpu();

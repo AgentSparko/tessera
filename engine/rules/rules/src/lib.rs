@@ -36,6 +36,7 @@ use tessera_tree_kda as _;
 mod bf16_multi;
 mod dwconv;
 mod gdn_ab;
+pub mod grouped;
 mod kda_ab;
 mod near_bf16;
 mod picked_bf16;

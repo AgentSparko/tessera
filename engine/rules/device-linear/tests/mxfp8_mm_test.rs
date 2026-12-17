@@ -1,8 +1,8 @@
 //! Lowering and CUDA parity tests for small-batch MXFP8 matmul.
 mod common;
 use common::{
-    cuda_bf16, cuda_plat, cuda_platform, device_run, draw, find_multi, fixed_meta, floats_weight,
-    multi_graph, parity, same, tuned, with_rms_x,
+    cases, cuda_bf16, cuda_plat, cuda_platform, device_run, draw, find_multi, fixed_meta,
+    floats_weight, multi_graph, parity, same, tuned, with_rms_x,
 };
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -14,6 +14,22 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Pins, Plan, Platform, Settings, Site, Source, lower};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
+const R8: &str = "tessera_mm_mxfp8_r8";
+const R8_SK: &str = "tessera_mm_mxfp8_r8_sk";
+const R16: &str = "tessera_mm_mxfp8_r16";
+const R16_SK: &str = "tessera_mm_mxfp8_r16_sk";
+const R32: &str = "tessera_mm_mxfp8_r32";
+const R64: &str = "tessera_mm_mxfp8_r64_dbuf";
+const R64_MX8: &str = "tessera_mm_mxfp8_r64_mx8";
+const R64_MX8_SK: &str = "tessera_mm_mxfp8_r64_mx8_sk";
+const K256: &str = "tessera_mm_mxfp8_r64_mx8_k256";
+const K256_SK: &str = "tessera_mm_mxfp8_r64_mx8_k256_sk";
+const MX8: &str = "tessera_mm_mxfp8_mx8";
+const MX8_SK: &str = "tessera_mm_mxfp8_mx8_sk";
+const GEMV: &str = "tessera_gemv_mxfp8";
+const PREP: &str = "tessera_mm_mxfp8_prep";
+const R8_SK_WIDE: &str = "tessera_mm_mxfp8_r8_sk:wide";
+const R16_SK_WIDE: &str = "tessera_mm_mxfp8_r16_sk:wide";
 fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
     let g = linear(rows, k, n);
     with_epi(if x_bf16 { with_bf16_x(g) } else { g }, mode)
@@ -77,13 +93,10 @@ fn mxfp8_small_batch_smem() {
     cuda.row.as_mut().unwrap().mxfp8_tile = None;
     let dev = Device::default().on(cuda).pinned(Pins::all(form));
     let (sm, sm256) = (2 * 16 * 140 * 4, 2 * 16 * 72 * 4);
-    for (k, n, m, want, smem) in [
-        (1024, 4096, 8, "tessera_mm_mxfp8_r8", sm),
-        (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", sm + 16),
-        (1024, 4096, 16, "tessera_mm_mxfp8_r16", sm),
-        (2048, 576, 16, "tessera_mm_mxfp8_r16_sk", sm + 16),
-        (768, 4096, 8, "tessera_mm_mxfp8_r8", sm256),
-        (768, 256, 8, "tessera_mm_mxfp8_r8_sk", sm256 + 16),
+    for (k, n, m, want, smem) in cases![
+        (1024, 4096, 8, R8, sm); (2048, 576, 8, R8_SK, sm + 16); (1024, 4096, 16, R16, sm);
+        (2048, 576, 16, R16_SK, sm + 16); (768, 4096, 8, R8, sm256);
+        (768, 256, 8, R8_SK, sm256 + 16)
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let step = &plan.steps[0];
@@ -113,40 +126,25 @@ fn cuda_mxfp8_mm_parity() {
     let r64 = format!("tessera_mm_mxfp8_r64{}", if has_mx8 { "_dbuf" } else { "" });
     let (r64_sk, r64_sk_wide) = (format!("{r64}_sk"), format!("{r64}_sk:wide"));
     let (r64, r64_sk, r64_sk_wide) = (r64.as_str(), r64_sk.as_str(), r64_sk_wide.as_str());
-    const R16_SK_WIDE: &str = "tessera_mm_mxfp8_r16_sk:wide";
-    let cases: &[(u64, u64, u64, u8, bool, bool, &str)] = &[
-        (1024, 4096, 5, 0, false, false, "tessera_mm_mxfp8_r8"),
-        (1024, 4096, 8, 1, true, true, "tessera_mm_mxfp8_r8"),
-        (1024, 4096, 8, 3, true, false, "tessera_mm_mxfp8_r8"),
-        (2048, 576, 4, 0, false, false, "tessera_mm_mxfp8_r8_sk"),
-        (1024, 4096, 13, 0, false, false, "tessera_mm_mxfp8_r16"),
-        (1024, 4096, 16, 1, true, true, "tessera_mm_mxfp8_r16"),
-        (2048, 576, 11, 0, true, true, "tessera_mm_mxfp8_r16_sk"),
-        (6144, 576, 4, 0, true, true, "tessera_mm_mxfp8_r8_sk"),
-        (256, 2048, 1, 0, false, false, "tessera_gemv_mxfp8"),
-        (768, 2048, 1, 0, false, false, "tessera_gemv_mxfp8"),
-        (2304, 3072, 1, 0, true, false, "tessera_gemv_mxfp8"),
-        (2304, 3072, 1, 0, false, true, "tessera_gemv_mxfp8"),
-        (256, 2048, 4, 0, false, false, "tessera_mm_mxfp8_r8"),
-        (2304, 512, 4, 0, false, false, "tessera_mm_mxfp8_r8_sk"),
-        (2304, 3072, 8, 1, true, true, "tessera_mm_mxfp8_r8"),
-        (2304, 512, 12, 0, true, true, "tessera_mm_mxfp8_r16_sk"),
-        (2304, 3072, 24, 0, false, false, "tessera_mm_mxfp8_r32"),
-        (4608, 64, 48, 0, true, false, r64_sk),
-        (768, 10240, 48, 0, true, true, r64),
-        (768, 10240, 37, 1, false, false, r64),
-        (2304, 10256, 32, 0, false, false, "tessera_mm_mxfp8_r32"),
-        (2304, 3072, 129, 0, false, false, "tessera_mm_mxfp8_prep"),
-        (768, 512, 129, 0, true, true, "tessera_mm_mxfp8_prep"),
-        (2304, 3072, 8, 0, true, false, "tessera_mm_mxfp8_r8_sk:wide"),
-        (3072, 2304, 16, 0, true, false, R16_SK_WIDE),
-        (2304, 3072, 32, 0, true, false, r64_sk_wide),
-        (4608, 64, 48, 0, true, false, R16_SK_WIDE),
-        (4608, 64, 32, 0, true, true, R16_SK_WIDE),
-        (4608, 64, 37, 1, false, false, R16_SK_WIDE),
-    ];
-    for &(k, n, m, mode, x_bf16, y_bf16, want_spec) in cases {
-        if !has_mx8 && want_spec == "tessera_mm_mxfp8_prep" {
+    for (k, n, m, mode, x_bf16, y_bf16, want_spec) in cases![
+        (1024, 4096, 5, 0, false, false, R8); (1024, 4096, 8, 1, true, true, R8);
+        (1024, 4096, 8, 3, true, false, R8); (2048, 576, 4, 0, false, false, R8_SK);
+        (1024, 4096, 13, 0, false, false, R16); (1024, 4096, 16, 1, true, true, R16);
+        (2048, 576, 11, 0, true, true, R16_SK); (6144, 576, 4, 0, true, true, R8_SK);
+        (256, 2048, 1, 0, false, false, GEMV); (768, 2048, 1, 0, false, false, GEMV);
+        (2304, 3072, 1, 0, true, false, GEMV); (2304, 3072, 1, 0, false, true, GEMV);
+        (256, 2048, 4, 0, false, false, R8); (2304, 512, 4, 0, false, false, R8_SK);
+        (2304, 3072, 8, 1, true, true, R8); (2304, 512, 12, 0, true, true, R16_SK);
+        (2304, 3072, 24, 0, false, false, R32); (4608, 64, 48, 0, true, false, r64_sk);
+        (768, 10240, 48, 0, true, true, r64); (768, 10240, 37, 1, false, false, r64);
+        (2304, 10256, 32, 0, false, false, R32); (2304, 3072, 129, 0, false, false, PREP);
+        (768, 512, 129, 0, true, true, PREP); (2304, 3072, 8, 0, true, false, R8_SK_WIDE);
+        (3072, 2304, 16, 0, true, false, R16_SK_WIDE);
+        (2304, 3072, 32, 0, true, false, r64_sk_wide);
+        (4608, 64, 48, 0, true, false, R16_SK_WIDE); (4608, 64, 32, 0, true, true, R16_SK_WIDE);
+        (4608, 64, 37, 1, false, false, R16_SK_WIDE)
+    ] {
+        if !has_mx8 && want_spec == PREP {
             continue;
         }
         let (want_entry, wide) = match want_spec.strip_suffix(":wide") {
@@ -157,8 +155,8 @@ fn cuda_mxfp8_mm_parity() {
         let g = mxfp8_graph(&rows, k, n, mode, x_bf16);
         let fallback = !has_mx8 && want_entry.starts_with("tessera_mm_mxfp8_r64");
         let rule = match (want_entry, wide, fallback) {
-            ("tessera_gemv_mxfp8", ..) => "fast_gemv",
-            ("tessera_mm_mxfp8_prep", ..) => "fast_mm_mx8",
+            (GEMV, ..) => "fast_gemv",
+            (PREP, ..) => "fast_mm_mx8",
             (_, true, true) => "fast_mm_mxfp8_wide_fallback",
             (_, true, false) => "fast_mm_mxfp8_wide",
             (_, false, true) => "fast_mm_r64_fallback",
@@ -259,14 +257,12 @@ fn cuda_mxfp8_mx8_k2304() {
             assert!(cos >= 0.995, "{m}x{n}x{k} x_mx8={use_x_mx8}: cos={cos}");
         }
         // Vectorized mx8 epilogue parity (direct and split-K reduce).
-        const MX8_E: &str = "tessera_mm_mxfp8_mx8";
-        const RED_E: &str = "tessera_mm_reduce_mx8";
-        for &(m, n, k, mode, y_bf16, o_mx8, want_epi) in &[
-            (1024u64, 1024u64, 2304u64, 1u8, true, false, MX8_E),
-            (1024, 1024, 2304, 2, true, false, MX8_E),
-            (1024, 1024, 2304, 3, false, false, MX8_E),
-            (1024, 1024, 2304, 9, true, true, MX8_E),
-            (129, 512, 2304, 9, true, true, RED_E),
+        const RED: &str = "tessera_mm_reduce_mx8";
+        for (m, n, k, mode, y_bf16, o_mx8, want_epi) in cases![
+            (1024u64, 1024u64, 2304u64, 1u8, true, false, MX8);
+            (1024, 1024, 2304, 2, true, false, MX8); (1024, 1024, 2304, 3, false, false, MX8);
+            (1024, 1024, 2304, 9, true, true, MX8);
+            (129, 512, 2304, 9, true, true, RED)
         ] {
             let g = if o_mx8 {
                 assert_eq!(mode, 9, "rms_gate_graph builds a sigmoid gate");
@@ -303,8 +299,6 @@ fn cuda_mxfp8_mx8_k2304() {
         // Native 64x64 k=2304 direct and wide split-K parity.
         const R64_R: &str = "fast_mm_mx8_r64";
         const R64_W: &str = "fast_mm_mx8_r64_wide";
-        const K256: &str = "tessera_mm_mxfp8_r64_mx8_k256";
-        const K256_SK: &str = "tessera_mm_mxfp8_r64_mx8_k256_sk";
         for &(m, n, k, mode, x_bf16, y_bf16, rule, want_entry) in &[
             (32u64, 3072u64, 2304u64, 0u8, false, false, R64_R, K256),
             (48, 3072, 2304, 0, true, false, R64_W, K256_SK),
@@ -394,17 +388,6 @@ fn mxfp8_wide_sm_split() {
         };
         (step.kernel.source().entry().to_string(), grid)
     };
-    const R8: &str = "tessera_mm_mxfp8_r8";
-    const R8_SK: &str = "tessera_mm_mxfp8_r8_sk";
-    const R16: &str = "tessera_mm_mxfp8_r16";
-    const R16_SK: &str = "tessera_mm_mxfp8_r16_sk";
-    const R64: &str = "tessera_mm_mxfp8_r64_dbuf";
-    const R64_MX8: &str = "tessera_mm_mxfp8_r64_mx8";
-    const R64_MX8_SK: &str = "tessera_mm_mxfp8_r64_mx8_sk";
-    const K256: &str = "tessera_mm_mxfp8_r64_mx8_k256";
-    const K256_SK: &str = "tessera_mm_mxfp8_r64_mx8_k256_sk";
-    const MX8: &str = "tessera_mm_mxfp8_mx8";
-    const MX8_SK: &str = "tessera_mm_mxfp8_mx8_sk";
     let prefill_rows = [Dim::bounded(Rows, 2048)];
     for (rows, m, n, k, spark_want, wide_want) in [
         (&rows, 8, 3072, 2304, (R8, 192), (R8_SK, 576)),

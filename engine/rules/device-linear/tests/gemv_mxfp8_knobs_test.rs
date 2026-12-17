@@ -1,7 +1,8 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
 mod common;
 use common::{
-    cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity, tuned,
+    cases, cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity,
+    tuned,
 };
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -114,11 +115,9 @@ fn gemv_override_abi_isolation() {
             Some(Pending::Compile { .. })
         )
     };
-    let io = [
-        (false, false, "f32_f32"),
-        (false, true, "f32_bf16"),
-        (true, false, "bf16_f32"),
-        (true, true, "bf16_bf16"),
+    let io = cases![
+        (false, false, "f32_f32"); (false, true, "f32_bf16"); (true, false, "bf16_f32");
+        (true, true, "bf16_bf16")
     ];
     for (fname, legacy, def) in [
         ("mxfp8", "tessera_gemv_mxfp8", "GEMV_MXFP8"),
@@ -185,19 +184,14 @@ fn mxfp8_knobs_parity() {
         return;
     };
     let (mxfp8, mut rng) = (named("mxfp8").unwrap(), Noise(0x5EED_F808));
-    for (k, n, xb, yb, w, pf, lh, u) in [
-        (2304u64, 384u64, false, false, 1u64, 0u64, 1u64, 2u64),
-        (2304, 384, true, false, 2, 0, 2, 4),
-        (2304, 1024, true, true, 4, 0, 1, 1),
-        (3072, 1024, false, false, 8, 1, 2, 8),
-        (1792, 512, true, false, 16, 0, 0, 4),
-        (768, 256, false, true, 1, 1, 1, 8),
-        (256, 128, true, true, 4, 0, 2, 2),
-        (1024, 256, false, true, 4, 0, 1, 4),
-        (128, 37, false, false, 4, 1, 2, 4),
-        (384, 37, true, false, 1, 0, 1, 2),
-        (896, 37, false, true, 2, 1, 0, 4),
-        (2688, 257, true, true, 8, 1, 2, 4),
+    for (k, n, xb, yb, w, pf, lh, u) in cases![
+        (2304u64, 384u64, false, false, 1u64, 0u64, 1u64, 2u64);
+        (2304, 384, true, false, 2, 0, 2, 4); (2304, 1024, true, true, 4, 0, 1, 1);
+        (3072, 1024, false, false, 8, 1, 2, 8); (1792, 512, true, false, 16, 0, 0, 4);
+        (768, 256, false, true, 1, 1, 1, 8); (256, 128, true, true, 4, 0, 2, 2);
+        (1024, 256, false, true, 4, 0, 1, 4); (128, 37, false, false, 4, 1, 2, 4);
+        (384, 37, true, false, 1, 0, 1, 2); (896, 37, false, true, 2, 1, 0, 4);
+        (2688, 257, true, true, 8, 1, 2, 4)
     ] {
         let sp = [
             format!("fast_gemv_mxfp8:warps={w}"),
@@ -221,18 +215,10 @@ fn int4_warps_parity() {
         return;
     };
     let mut rng = Noise(0x1474_0A19);
-    for (k, w, yb) in [
-        (1024u64, 1u64, false),
-        (1024, 4, false),
-        (1024, 4, true),
-        (1024, 8, false),
-        (1024, 16, false),
-        (256, 8, false),
-        (512, 8, false),
-        (768, 4, true),
-        (1280, 8, false),
-        (1536, 8, false),
-        (1792, 4, false),
+    for (k, w, yb) in cases![
+        (1024u64, 1u64, false); (1024, 4, false); (1024, 4, true); (1024, 8, false);
+        (1024, 16, false); (256, 8, false); (512, 8, false); (768, 4, true); (1280, 8, false);
+        (1536, 8, false); (1792, 4, false)
     ] {
         let sp = [format!("fast_gemv_int4_g32:warps={w}")];
         let (nm, ent) = check_parity((&set, &gpu), int4, &sp, (k, 256, 1, false, yb), &mut rng);
@@ -246,11 +232,8 @@ fn int4_warps_parity() {
     }
     // Preserve F32/BF16 range across full chunks and tails.
     let sub_f16 = f32::from_bits(0x3300_0000);
-    for (k, xb) in [
-        (1024usize, false),
-        (256, false),
-        (1280, true),
-        (2560, false),
+    for (k, xb) in cases![
+        (1024usize, false); (256, false); (1280, true); (2560, false)
     ] {
         let mut w_raw = vec![0x88u8; 32 * (k / 32) * 18];
         for (i, chunk) in w_raw.as_chunks_mut::<18>().0.iter_mut().enumerate() {
@@ -284,12 +267,9 @@ fn rocmfpx_cuda_parity() {
     let mut rng = Noise(0x524F_434D);
     for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
         let f = named(fname).unwrap();
-        for (k, n, m, bf) in [
-            (1024, 256, 1, false),
-            (512, 256, 1, true),
-            (1024, 256, 4, false),
-            (1024, 256, 16, true),
-            (2048, 256, 64, false),
+        for (k, n, m, bf) in cases![
+            (1024, 256, 1, false); (512, 256, 1, true); (1024, 256, 4, false);
+            (1024, 256, 16, true); (2048, 256, 64, false)
         ] {
             let (nm, _) = check_parity((&set, &plat), f, &[""; 0], (k, n, m, bf, bf), &mut rng);
             assert!(nm.contains(fname), "{fname} m={m}: {nm}");

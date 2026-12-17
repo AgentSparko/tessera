@@ -1,6 +1,6 @@
 //! Selection and parity tests for narrow F32 and BF16 GEMV/MM.
 mod common;
-use common::{cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
+use common::{cases, cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph};
@@ -108,12 +108,9 @@ fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases
 #[test]
 fn narrow_cuda_parity() {
     let (gemv, mm) = ("fast_gemv_f32", "fast_mm_f32");
-    let plain = [
-        (1, 8, 12288, gemv),
-        (64, 8, 12288, mm),
-        (16, 12, 1024, mm),
-        (64, 12, 1024, mm),
-        (64, 16, 1024, mm),
+    let plain = cases![
+        (1, 8, 12288, gemv); (64, 8, 12288, mm); (16, 12, 1024, mm); (64, 12, 1024, mm);
+        (64, 16, 1024, mm)
     ];
     run_cuda_cases(true, None, 2026, 1e-4, &plain);
     run_cuda_cases(true, Some(1e-5), 3031, 1e-4, &plain);

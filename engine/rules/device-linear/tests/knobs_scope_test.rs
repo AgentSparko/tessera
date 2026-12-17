@@ -1,6 +1,6 @@
 //! Scoped knob resolution tests across device-linear rules.
 mod common;
-use common::{cuda_plat, fixed_meta, multi_graph};
+use common::{cases, cuda_plat, fixed_meta, multi_graph};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, Op, TensorType};
@@ -63,11 +63,11 @@ impl Case<'_> {
 fn gemv_scope() {
     let (g, g32) = (gemv_rows(1024, 128), gemv_rows(1024, 32));
     let (h, m, cs) = ([(Rows, 1)], [(Rows, 8)], ["sm_120", "sm_121"]);
-    for (gr, pin, nm, blk) in [
-        (&g, "bf16", "fast_gemv_bf16", "GEMV_BF16_BLK"),
-        (&g, "mxfp8", "fast_gemv_mxfp8", "GEMV_MXFP8_BLK"),
-        (&g, "int4_g32", "fast_gemv_int4_g32", "GEMV_INT4_BLK"),
-        (&g32, "f32", "fast_gemv_f32", "GEMV_F32_BLK"),
+    for (gr, pin, nm, blk) in cases![
+        (&g, "bf16", "fast_gemv_bf16", "GEMV_BF16_BLK");
+        (&g, "mxfp8", "fast_gemv_mxfp8", "GEMV_MXFP8_BLK");
+        (&g, "int4_g32", "fast_gemv_int4_g32", "GEMV_INT4_BLK");
+        (&g32, "f32", "fast_gemv_f32", "GEMV_F32_BLK");
     ] {
         let c = Case(gr, pin, "fast_gemv", nm);
         let sp =
