@@ -522,15 +522,11 @@ fn run_groups(entry: Entry, shared: &Shared, groups: usize, work: f64) {
         // SAFETY: the entry was compiled for this body's parameters.
         unsafe { entry(&shared.0, lo, hi) };
     };
-    if workers == cores {
-        pool.broadcast(|_| steal());
-    } else {
-        pool.scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|_| steal());
-            }
-        });
-    }
+    pool.scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|_| steal());
+        }
+    });
 }
 
 /// Converts a host argument into its JIT ABI form.
