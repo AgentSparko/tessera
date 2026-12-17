@@ -164,6 +164,63 @@ kernel void qs_score_w(
     scores[(ulong)row * blocks + b] = sum;
 }
 
+// Picks the next unprocessed slot and loads its block bases.
+static inline bool qs_next_slot(
+    uint tid,
+    uint nr,
+    uint b0,
+    uint block_topk,
+    uint flags,
+    uint blocks,
+    uint dim,
+    uint compress,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    global const uint *page_table,
+    local const uint *sm_slot,
+    local const uint *sm_comp,
+    local uint *sm_lead,
+    local ulong *sm_base,
+    uint *done,
+    uint *cur_out,
+    uint *cur_max_out) {
+    if (tid == 0u) {
+        uint pick = QS_NONE;
+        for (uint i = 0u; i < nr; i++) {
+            uint open = (*done >> i) & 1u;
+            if (open == 0u && sm_comp[i] > block_topk && b0 < sm_comp[i]) {
+                pick = i;
+                break;
+            }
+        }
+        *sm_lead = pick;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint lead = *sm_lead;
+    if (lead == QS_NONE) {
+        return false;
+    }
+    uint cur = sm_slot[lead];
+    uint cur_max = 0u;
+    for (uint i = 0u; i < nr; i++) {
+        if (sm_slot[i] == cur) {
+            *done |= 1u << i;
+            cur_max = max(cur_max, sm_comp[i]);
+        }
+    }
+    if (tid < QS_TILE_BLOCKS) {
+        sm_base[tid] = (b0 + tid < cur_max)
+                           ? qs_base(flags, blocks, dim, compress, kept_param, page_shift,
+                                     page_mask, page_table, cur, b0 + tid)
+                           : 0ul;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    *cur_out = cur;
+    *cur_max_out = cur_max;
+    return true;
+}
+
 // Scores 32 rows by 64 blocks (`XMX` or scalar fallback).
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qs_score_t(
@@ -197,16 +254,6 @@ kernel void qs_score_t(
     local uint sm_slot[QS_TILE_ROWS];
     local uint sm_comp[QS_TILE_ROWS];
     local uint sm_lead;
-
-#if QS_V2 && QS_V2_XMX
-    // XMX BF16 DPAS: `<= 25.4 KiB` SLM, 16 subgroups.
-    uint sg = get_sub_group_id();
-    uint lane = get_sub_group_local_id();
-
-    local ushort sm_q[4u * 4u * QS_TILE_ROWS * 16u];
-    local uint sm_k[4u * 4u * 128u];
-    local uint sm_tile_max;
-
     if (tid < QS_TILE_ROWS) {
         uint rr = r0 + tid;
         uint comp = 0u;
@@ -223,6 +270,19 @@ kernel void qs_score_t(
         sm_slot[tid] = slot;
         sm_comp[tid] = comp;
     }
+    uint qf = (flags >> 2u) & 1u;
+    uint kf = (flags >> 3u) & 1u;
+    uint done = 0u;
+
+#if QS_V2 && QS_V2_XMX
+    // XMX BF16 DPAS: `<= 25.4 KiB` SLM, 16 subgroups.
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+
+    local ushort sm_q[4u * 4u * QS_TILE_ROWS * 16u];
+    local uint sm_k[4u * 4u * 128u];
+    local uint sm_tile_max;
+
     if (tid == 0u) {
         sm_tile_max = 0u;
     }
@@ -240,42 +300,11 @@ kernel void qs_score_t(
 
     uint rb = sg >> 2u;
     uint cb = sg & 3u;
-    uint qf = (flags >> 2u) & 1u;
-    uint kf = (flags >> 3u) & 1u;
-    uint done = 0u;
-
-    while (true) {
-        if (tid == 0u) {
-            uint pick = QS_NONE;
-            for (uint i = 0u; i < nr; i++) {
-                uint open = (done >> i) & 1u;
-                if (open == 0u && sm_comp[i] > block_topk && b0 < sm_comp[i]) {
-                    pick = i;
-                    break;
-                }
-            }
-            sm_lead = pick;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        uint lead = sm_lead;
-        if (lead == QS_NONE) {
-            break;
-        }
-        uint cur = sm_slot[lead];
-        uint cur_max = 0u;
-        for (uint i = 0u; i < nr; i++) {
-            if (sm_slot[i] == cur) {
-                done |= 1u << i;
-                cur_max = max(cur_max, sm_comp[i]);
-            }
-        }
-        if (tid < QS_TILE_BLOCKS) {
-            sm_base[tid] = (b0 + tid < cur_max)
-                               ? qs_base(flags, blocks, dim, compress, kept_param, page_shift,
-                                         page_mask, page_table, cur, b0 + tid)
-                               : 0ul;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+    uint cur = 0u;
+    uint cur_max = 0u;
+    while (qs_next_slot(tid, nr, b0, block_topk, flags, blocks, dim, compress, kept_param,
+                        page_shift, page_mask, page_table, sm_slot, sm_comp, &sm_lead, sm_base,
+                        &done, &cur, &cur_max)) {
 
         // True when a subgroup row is active for `cur`.
         uint sg_active = 0u;
@@ -415,62 +444,16 @@ kernel void qs_score_t(
 #else
     local float sm_q[QS_TILE_ROWS][4][17];
     local float sm_k[QS_TILE_BLOCKS][17];
-    if (tid < QS_TILE_ROWS) {
-        uint rr = r0 + tid;
-        if (tid < nr) {
-            uint slot = rr / queries;
-            uint pos = rr % queries;
-            if (((flags >> 4u) & 1u) != 0u) {
-                slot = slots[rr];
-                pos = positions[rr];
-            }
-            sm_slot[tid] = slot;
-            sm_comp[tid] = min((pos + 1u) / compress, blocks);
-        } else {
-            sm_slot[tid] = QS_NONE;
-            sm_comp[tid] = 0u;
-        }
-    }
     barrier(CLK_LOCAL_MEM_FENCE);
     uint ty = tid >> 3u;
     uint tx = tid & 7u;
     uint my_slot = sm_slot[ty];
     uint my_comp = sm_comp[ty];
-    uint done = 0u;
-    uint qf = (flags >> 2u) & 1u;
-    uint kf = (flags >> 3u) & 1u;
-    while (true) {
-        if (tid == 0u) {
-            uint pick = QS_NONE;
-            for (uint i = 0u; i < nr; i++) {
-                uint open = (done >> i) & 1u;
-                if (open == 0u && sm_comp[i] > block_topk && b0 < sm_comp[i]) {
-                    pick = i;
-                    break;
-                }
-            }
-            sm_lead = pick;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        uint lead = sm_lead;
-        if (lead == QS_NONE) {
-            break;
-        }
-        uint cur = sm_slot[lead];
-        uint cur_max = 0u;
-        for (uint i = 0u; i < nr; i++) {
-            if (sm_slot[i] == cur) {
-                done |= 1u << i;
-                cur_max = max(cur_max, sm_comp[i]);
-            }
-        }
-        if (tid < QS_TILE_BLOCKS) {
-            sm_base[tid] = (b0 + tid < cur_max)
-                               ? qs_base(flags, blocks, dim, compress, kept_param, page_shift,
-                                         page_mask, page_table, cur, b0 + tid)
-                               : 0ul;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+    uint cur = 0u;
+    uint cur_max = 0u;
+    while (qs_next_slot(tid, nr, b0, block_topk, flags, blocks, dim, compress, kept_param,
+                        page_shift, page_mask, page_table, sm_slot, sm_comp, &sm_lead, sm_base,
+                        &done, &cur, &cur_max)) {
         uint active = (ty < nr && my_comp > block_topk && my_slot == cur) ? 1u : 0u;
         float tot[QS_COLS];
 #pragma unroll

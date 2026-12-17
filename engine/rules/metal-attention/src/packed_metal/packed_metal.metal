@@ -28,6 +28,69 @@ static inline half4 pm_load4_half(device const uchar *base, ulong off) {
     }
 }
 
+// Stages one K/V tile block into threadgroup memory.
+template <uint D, uint FMT, uint STRIDE>
+static inline void pm_stage_kv(
+    device const uchar *k_ptr,
+    device const uchar *v_ptr,
+    uint k0,
+    uint blk_to,
+    uint k_stride,
+    uint v_stride,
+    uint tid,
+    threadgroup half *ks,
+    threadgroup half *vs) {
+    constexpr uint VECS = D / 4u;
+    constexpr uint KV_VECS = PM_BK * VECS;
+    constexpr uint KV_STEPS = (KV_VECS + PM_THREADS - 1u) / PM_THREADS;
+    #pragma unroll
+    for (uint s = 0u; s < KV_STEPS; s++) {
+        uint idx = tid + s * PM_THREADS;
+        if (idx < KV_VECS) {
+            uint kr = idx / VECS;
+            uint d = (idx - kr * VECS) << 2u;
+            uint kp = k0 + kr;
+            bool ok = kp < blk_to;
+            *(threadgroup half4 *)(ks + kr * STRIDE + d) =
+                ok ? pm_load4_half<FMT>(k_ptr, ulong(kp) * k_stride + d) : half4(0.0h);
+            *(threadgroup half4 *)(vs + kr * STRIDE + d) =
+                ok ? pm_load4_half<FMT>(v_ptr, ulong(kp) * v_stride + d) : half4(0.0h);
+        }
+    }
+}
+
+// Rescales output tiles and accumulates one V block.
+template <uint DTILES, uint STRIDE>
+static inline void pm_rescale_accum(
+    thread simdgroup_float8x8 *o,
+    float alpha,
+    threadgroup const float *my_diag,
+    threadgroup const half *ps_row,
+    threadgroup const half *vs) {
+    if (simd_any(alpha != 1.0f)) {
+        simdgroup_float8x8 da;
+        simdgroup_load(da, my_diag, 8u);
+        #pragma unroll
+        for (uint j = 0u; j < DTILES; j++) {
+            simdgroup_multiply(o[j], da, o[j]);
+        }
+    }
+    simdgroup_half8x8 pa[4];
+    #pragma unroll
+    for (uint k8 = 0u; k8 < 4u; k8++) {
+        simdgroup_load(pa[k8], ps_row + k8 * 8u, PM_PS_STRIDE);
+    }
+    #pragma unroll
+    for (uint j = 0u; j < DTILES; j++) {
+        #pragma unroll
+        for (uint k8 = 0u; k8 < 4u; k8++) {
+            simdgroup_half8x8 vb;
+            simdgroup_load(vb, vs + (k8 * 8u) * STRIDE + j * 8u, STRIDE);
+            simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
+        }
+    }
+}
+
 // Half-MMA FlashAttention-2 over packed variable-length sequences.
 template <uint D, uint FMT, bool CAUSAL>
 static inline void pm_body(
@@ -57,8 +120,6 @@ static inline void pm_body(
     constexpr uint DTILES = D / 8u;
     constexpr uint VECS = D / 4u;
     constexpr uint Q_VECS = PM_BQ * VECS;
-    constexpr uint KV_VECS = PM_BK * VECS;
-    constexpr uint KV_STEPS = (KV_VECS + PM_THREADS - 1u) / PM_THREADS;
     constexpr uint KV_SHIFT = (FMT == PM_F32) ? 2u : 1u;
 
     // Keep Q blocks inner to share K/V in cache.
@@ -150,22 +211,7 @@ static inline void pm_body(
     }
 
     for (uint k0 = blk_from; k0 < blk_to; k0 += PM_BK) {
-        #pragma unroll
-        for (uint s = 0u; s < KV_STEPS; s++) {
-            uint idx = tid + s * PM_THREADS;
-            if (idx < KV_VECS) {
-                uint kr = idx / VECS;
-                uint d = (idx - kr * VECS) << 2u;
-                uint kp = k0 + kr;
-                half4 kh = half4(0.0h), vh = half4(0.0h);
-                if (kp < blk_to) {
-                    kh = pm_load4_half<FMT>(k_ptr, ulong(kp) * k_stride + d);
-                    vh = pm_load4_half<FMT>(v_ptr, ulong(kp) * v_stride + d);
-                }
-                *(threadgroup half4 *)(ks + kr * STRIDE + d) = kh;
-                *(threadgroup half4 *)(vs + kr * STRIDE + d) = vh;
-            }
-        }
+        pm_stage_kv<D, FMT, STRIDE>(k_ptr, v_ptr, k0, blk_to, k_stride, v_stride, tid, ks, vs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -224,30 +270,7 @@ static inline void pm_body(
         *(threadgroup half2 *)(prow + 24u) = half2(p30, p31);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Diagonal matrix rescale keeps O tiles in matrix registers.
-        if (simd_any(alpha != 1.0f)) {
-            simdgroup_float8x8 da;
-            simdgroup_load(da, my_diag, 8u);
-            #pragma unroll
-            for (uint j = 0u; j < DTILES; j++) {
-                simdgroup_multiply(o[j], da, o[j]);
-            }
-        }
-
-        simdgroup_half8x8 pa[4];
-        #pragma unroll
-        for (uint k8 = 0u; k8 < 4u; k8++) {
-            simdgroup_load(pa[k8], ps + (simd * 8u) * PM_PS_STRIDE + k8 * 8u, PM_PS_STRIDE);
-        }
-        #pragma unroll
-        for (uint j = 0u; j < DTILES; j++) {
-            #pragma unroll
-            for (uint k8 = 0u; k8 < 4u; k8++) {
-                simdgroup_half8x8 vb;
-                simdgroup_load(vb, vs + (k8 * 8u) * STRIDE + j * 8u, STRIDE);
-                simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
-            }
-        }
+        pm_rescale_accum<DTILES, STRIDE>(o, alpha, my_diag, ps + (simd * 8u) * PM_PS_STRIDE, vs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
