@@ -14,8 +14,18 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::{Linears, Model, Weights};
 
-const FORMS: [&str; 8] = [
-    "f32", "bf16", "f16", "fp8", "mxfp8", "q8_0", "int4_g32", "q4_0",
+const FORMS: [&str; 11] = [
+    "f32",
+    "bf16",
+    "f16",
+    "fp8",
+    "mxfp8",
+    "q8_0",
+    "int4_g32",
+    "q4_0",
+    "rocmfp4",
+    "rocmfp4_fast",
+    "rocmfp2",
 ];
 
 #[derive(Weights)]
@@ -133,6 +143,9 @@ fn edges_match_cpu() {
         ("mxfp8", 64, 48, Some((8, 25)), 2),
         ("q8_0", 96, 48, Some((4, 33)), 3),
         ("int4_g32", 64, 40, Some((6, 19)), 2),
+        ("rocmfp4", 64, 40, Some((6, 19)), 2),
+        ("rocmfp4_fast", 64, 40, Some((6, 19)), 2),
+        ("rocmfp2", 64, 40, Some((6, 19)), 2),
         ("q4_0", 128, 36, None, 2),
     ];
     for settings in metal_runs() {
@@ -192,5 +205,18 @@ fn moe_tx_matches_cpu() {
             let (off, cos) = (scaled_off(&got, &want), cosine_f32(&got, &want));
             assert!(off < 2e-2 && cos > 0.9999, "k={k}: off {off:e} cos {cos}");
         }
+    }
+}
+
+#[test]
+fn moe_rocmfpx_selects_metal() {
+    let g = bare_picked(8, 256, 256, None, 2);
+    let m4 = asked("metal", "apple9");
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let dev = Device::guess(&Settings::default())
+            .on(m4.clone())
+            .pinned(Pins::all(named(fname).unwrap()));
+        let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
+        assert_eq!(names(&plan), [format!("moe_metal_{fname}")]);
     }
 }

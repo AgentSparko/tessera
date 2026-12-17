@@ -78,6 +78,9 @@ fn mm_metal_matches() {
         ("q8_0", true, 9, 0.1),
         ("int4_g32", true, 9, 0.5),
         ("q4_0", true, 9, 0.5),
+        ("rocmfp4", true, 9, 0.5),
+        ("rocmfp4_fast", true, 9, 0.5),
+        ("rocmfp2", true, 9, 0.5),
     ];
     let shapes = [
         (11usize, 19usize, 32usize),
@@ -282,6 +285,12 @@ fn small_tile_select() {
         ("mxfp8", 12, "mm16_mxfp8", 32, 6_912),
         ("q8_0", 15, "mm16_q8_0", 32, 6_912),
         ("q4_0", 16, "mm16_q4_0", 32, 6_912),
+        ("rocmfp4", 16, "mm16_rocmfp4", 32, 6_912),
+        ("rocmfp4_fast", 16, "mm16_rocmfp4_fast", 32, 6_912),
+        ("rocmfp2", 16, "mm16_rocmfp2", 32, 6_912),
+        ("rocmfp4", 33, "mm64_rocmfp4", 16, 18_432),
+        ("rocmfp4_fast", 33, "mm64_rocmfp4_fast", 16, 18_432),
+        ("rocmfp2", 33, "mm64_rocmfp2", 16, 18_432),
         ("int4_g32", 17, "mm32_int4_g32", 16, 13_824),
         ("int4_g32", 33, "mm64_int4_g32", 16, 18_432),
         ("bf16", 32, "mm32_bf16", 16, 7_680),

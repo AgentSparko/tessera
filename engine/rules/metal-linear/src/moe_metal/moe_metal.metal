@@ -14,6 +14,9 @@ enum PmKind : uint {
     PM_Q8_0 = 5u,
     PM_INT4_G32 = 6u,
     PM_Q4_0 = 7u,
+    PM_ROCMFP4 = 8u,
+    PM_ROCMFP4_FAST = 9u,
+    PM_ROCMFP2 = 10u,
 };
 
 // Branchless E4M3FN byte quad to float4.
@@ -65,6 +68,8 @@ template <uint KIND>
 static inline constexpr uint pm_blk_bytes() {
     if constexpr (KIND == PM_MXFP8) return 33u;
     else if constexpr (KIND == PM_Q8_0) return 34u;
+    else if constexpr (KIND == PM_ROCMFP4_FAST) return 17u;
+    else if constexpr (KIND == PM_ROCMFP2) return 10u;
     else return 18u;
 }
 
@@ -93,6 +98,10 @@ static inline void pm_blk8(
         uint p1 = u[2u + sub * 2u];
         w0 = float4(p0 & 15u, (p0 >> 4u) & 15u, (p0 >> 8u) & 15u, p0 >> 12u) - 8.0f;
         w1 = float4(p1 & 15u, (p1 >> 4u) & 15u, (p1 >> 8u) & 15u, p1 >> 12u) - 8.0f;
+    } else if constexpr (KIND == PM_ROCMFP4 || KIND == PM_ROCMFP4_FAST) {
+        rf4_decode8<float4, KIND == PM_ROCMFP4>(b, sub, sc, w0, w1);
+    } else if constexpr (KIND == PM_ROCMFP2) {
+        rf2_decode8<float4>(b, sub, sc, w0, w1);
     } else {
         device const ushort *u = (device const ushort *)b;
         sc = float(as_type<half>(u[0]));
@@ -318,3 +327,6 @@ PM_BLOCK(pm_mxfp8, PM_MXFP8)
 PM_BLOCK(pm_q8_0, PM_Q8_0)
 PM_BLOCK(pm_int4_g32, PM_INT4_G32)
 PM_BLOCK(pm_q4_0, PM_Q4_0)
+PM_BLOCK(pm_rocmfp4, PM_ROCMFP4)
+PM_BLOCK(pm_rocmfp4_fast, PM_ROCMFP4_FAST)
+PM_BLOCK(pm_rocmfp2, PM_ROCMFP2)

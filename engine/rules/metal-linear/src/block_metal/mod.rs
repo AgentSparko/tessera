@@ -17,7 +17,10 @@ const SPLIT_K_MAX_TILES: usize = 96;
 const SPLIT_K_GOAL_TGS: usize = 512;
 const SPLIT_K_MAX: usize = 8;
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("block_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("../rocmfpx.metal"),
+    include_str!("block_metal.metal")
+);
 const GUESS: f64 = 1.0e-13;
 
 tessera_kernel_registry::knob_table! {
@@ -47,6 +50,9 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         Some("bm_int4_g32_m1_c2"),
     ),
     ("q4_0", bm_entries!("bm_q4_0"), Some("bm_q4_0_m1_c2")),
+    ("rocmfp4", bm_entries!("bm_rocmfp4"), None),
+    ("rocmfp4_fast", bm_entries!("bm_rocmfp4_fast"), None),
+    ("rocmfp2", bm_entries!("bm_rocmfp2"), None),
     ("fp8_g128", bm_entries!("bm_fp8_g128"), None),
 ];
 

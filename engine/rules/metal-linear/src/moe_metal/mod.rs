@@ -13,7 +13,10 @@ const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;
 const BLOCK: usize = 32;
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("moe_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("../rocmfpx.metal"),
+    include_str!("moe_metal.metal")
+);
 /// Low default guess so Metal prefers coalesced MoE matmul.
 const GUESS: f64 = 1.0e-12;
 
@@ -26,6 +29,9 @@ const ENTRIES: &[(&str, &str, bool)] = &[
     ("q8_0", "pm_q8_0", true),
     ("int4_g32", "pm_int4_g32", true),
     ("q4_0", "pm_q4_0", true),
+    ("rocmfp4", "pm_rocmfp4", true),
+    ("rocmfp4_fast", "pm_rocmfp4_fast", true),
+    ("rocmfp2", "pm_rocmfp2", true),
 ];
 
 fn lookup(form: &str) -> Option<(&'static str, bool)> {

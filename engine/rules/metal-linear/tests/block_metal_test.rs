@@ -79,7 +79,15 @@ fn check_runs(split: bool, runs: &[Run]) {
     }
 }
 
-const G32: &[&str] = &["mxfp8", "q8_0", "int4_g32", "q4_0"];
+const G32: &[&str] = &[
+    "mxfp8",
+    "q8_0",
+    "int4_g32",
+    "q4_0",
+    "rocmfp4",
+    "rocmfp4_fast",
+    "rocmfp2",
+];
 const FP8: &[&str] = &["fp8_g128"];
 const INT4: &[&str] = &["int4_g32"];
 const ROWS: &[usize] = &[1, 2, 3, 4, 5, 7, 8, 9];
@@ -152,6 +160,16 @@ fn split_k_select() {
             );
         }
         assert_eq!(names(&plan), want, "{m}x{n}x{k}");
+    }
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let dev = Device::guess(&host())
+            .on(asked("metal", "apple9"))
+            .favoring("block_metal")
+            .pinned(Pins::all(named(fname).unwrap()));
+        for m in [1u64, 4, 8] {
+            let plan = lower(&linear(16, 512, 1024), 0, &[(Rows, m)], &dev).unwrap();
+            assert_eq!(names(&plan)[0], format!("block_metal_{fname}"));
+        }
     }
 }
 

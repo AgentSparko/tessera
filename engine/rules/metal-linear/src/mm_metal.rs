@@ -8,9 +8,13 @@ use tessera_lower::{
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("mm_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("rocmfpx.metal"),
+    include_str!("mm_metal.metal")
+);
 const TX_SOURCE: &str = concat!(
     "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("rocmfpx.metal"),
     include_str!("mm_metal.metal")
 );
 /// Low default guess so Metal prefers native prefill matmul.
@@ -47,6 +51,9 @@ const ENTRIES: &[Entry] = mm_entries![
     ("q8_0", 32, 9, Some("mm16_q8_0")),
     ("int4_g32", 32, 9, Some("mm16_int4_g32")),
     ("q4_0", 32, 9, Some("mm16_q4_0")),
+    ("rocmfp4", 32, 9, Some("mm16_rocmfp4")),
+    ("rocmfp4_fast", 32, 9, Some("mm16_rocmfp4_fast")),
+    ("rocmfp2", 32, 9, Some("mm16_rocmfp2")),
 ];
 
 fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
@@ -55,7 +62,17 @@ fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
             [$(($f, [concat!("mm_tx16_", $f), concat!("mm_tx32_", $f), concat!("mm_tx64_", $f)])),+]
         };
     }
-    const TX: &[(&str, [&str; 3])] = &tx!("f16", "fp8", "mxfp8", "q8_0", "int4_g32", "q4_0");
+    const TX: &[(&str, [&str; 3])] = &tx!(
+        "f16",
+        "fp8",
+        "mxfp8",
+        "q8_0",
+        "int4_g32",
+        "q4_0",
+        "rocmfp4",
+        "rocmfp4_fast",
+        "rocmfp2"
+    );
     let (_, triple) = TX.iter().find(|(f, _)| *f == form)?;
     Some(triple[tier])
 }

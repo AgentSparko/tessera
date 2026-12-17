@@ -10,6 +10,7 @@ constant uint MM_STRIDE = 36u;
 enum MmKind : uint {
     MM_F16 = 0u, MM_FP8 = 1u, MM_MXFP8 = 2u, MM_Q8_0 = 3u,
     MM_INT4_G32 = 4u, MM_Q4_0 = 5u, MM_BF16 = 6u,
+    MM_ROCMFP4 = 7u, MM_ROCMFP4_FAST = 8u, MM_ROCMFP2 = 9u,
 };
 
 // Branchless E4M3FN byte quad to float4.
@@ -61,6 +62,17 @@ static inline void mm_load_w8(
         uint p0 = b[1u + sub * 2u], p1 = b[2u + sub * 2u];
         v0 = (float4(p0 & 15u, (p0 >> 4u) & 15u, (p0 >> 8u) & 15u, p0 >> 12u) - 8.0f) * sc;
         v1 = (float4(p1 & 15u, (p1 >> 4u) & 15u, (p1 >> 8u) & 15u, p1 >> 12u) - 8.0f) * sc;
+    } else if constexpr (KIND == MM_ROCMFP4 || KIND == MM_ROCMFP4_FAST) {
+        constexpr uint BLK = (KIND == MM_ROCMFP4) ? 18u : 17u;
+        device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * BLK;
+        float sc;
+        rf4_decode8<float4, KIND == MM_ROCMFP4>(b, sub, sc, v0, v1);
+        v0 *= sc; v1 *= sc;
+    } else if constexpr (KIND == MM_ROCMFP2) {
+        device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 10u;
+        float sc;
+        rf2_decode8<float4>(b, sub, sc, v0, v1);
+        v0 *= sc; v1 *= sc;
     } else {
         device const ushort *b = (device const ushort *)(w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 18u);
         float sc = float(as_type<half>(b[0]));
@@ -401,6 +413,9 @@ MM_BLOCK(mxfp8, MM_MXFP8)
 MM_BLOCK(q8_0, MM_Q8_0)
 MM_BLOCK(int4_g32, MM_INT4_G32)
 MM_BLOCK(q4_0, MM_Q4_0)
+MM_BLOCK(rocmfp4, MM_ROCMFP4)
+MM_BLOCK(rocmfp4_fast, MM_ROCMFP4_FAST)
+MM_BLOCK(rocmfp2, MM_ROCMFP2)
 
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
@@ -480,6 +495,9 @@ MM_TX_TRIPLE(mxfp8, MM_MXFP8)
 MM_TX_TRIPLE(q8_0, MM_Q8_0)
 MM_TX_TRIPLE(int4_g32, MM_INT4_G32)
 MM_TX_TRIPLE(q4_0, MM_Q4_0)
+MM_TX_TRIPLE(rocmfp4, MM_ROCMFP4)
+MM_TX_TRIPLE(rocmfp4_fast, MM_ROCMFP4_FAST)
+MM_TX_TRIPLE(rocmfp2, MM_ROCMFP2)
 
 // Coalesced MXFP8/FP8 to BF16 dequant for large-M prefill.
 template <bool MX>
