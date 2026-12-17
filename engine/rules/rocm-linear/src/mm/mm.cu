@@ -888,13 +888,27 @@ ROCM_MM_F32_DEF(rocm_mm_f32_sk, true)
 extern "C" __global__ ROCM_MM_RED_BOUNDS void rocm_mm_reduce(
     const float* part, const mm_o_t* other, const u8* bias_p, mm_y_t* y, u32 m, u32 n, u32 ks,
     u32 mode) {
-    u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
+    u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
     u64 total = u64(m) * n;
     if (idx >= total) return;
+    const float* p = part + idx;
     float sum = 0.0f;
-    for (u32 s = 0u; s < ks; s++) sum += part[u64(s) * total + idx];
-    u32 col = static_cast<u32>(idx % n);
-    store_y_elem(y, idx, apply_mm_act(sum, mode, other, bias_p, idx, col));
+    u32 s = 0u;
+    for (; s + 3u < ks; s += 4u) {
+        float v0 = p[0];
+        float v1 = p[total];
+        float v2 = p[total * 2u];
+        float v3 = p[total * 3u];
+        sum = (((sum + v0) + v1) + v2) + v3;
+        p += total * 4u;
+    }
+    for (; s < ks; s++, p += total) sum += *p;
+    if (mode == 0u) {
+        store_y_elem(y, idx, sum);
+    } else {
+        u32 col = static_cast<u32>(idx % n);
+        store_y_elem(y, idx, apply_mm_act(sum, mode, other, bias_p, idx, col));
+    }
 }
 
 #undef ROCM_MM_BF16_IO

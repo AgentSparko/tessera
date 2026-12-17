@@ -17,7 +17,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
     work = self.m * self.n * self.ks,
     accepts = mm_red_accepts,
     emits = x_accepts(self.y_bf16, form),
-    needs = mm_red_needs(self.rocm.is_some()),
+    needs = mm_red_needs(self),
     order = Order::PerConfig,
     source = red_source(self),
     launches = mm_red_launches,
@@ -63,20 +63,37 @@ fn mm_red_accepts(r: &FastMmReduce, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mm_red_needs(rocm: bool) -> Needs {
-    if rocm {
-        rocm_needs(0, 256, false)
+fn mm_red_threads(r: &FastMmReduce) -> usize {
+    if r.rocm.is_some() {
+        let total = r.m * r.n;
+        if total <= 2048 {
+            32
+        } else if total <= 8192 {
+            64
+        } else {
+            256
+        }
     } else {
-        needs(Backend::Cuda, 0, 256)
+        256
+    }
+}
+
+fn mm_red_needs(r: &FastMmReduce) -> Needs {
+    let threads = mm_red_threads(r);
+    if r.rocm.is_some() {
+        rocm_needs(0, threads, false)
+    } else {
+        needs(Backend::Cuda, 0, threads)
     }
 }
 
 fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
+    let threads = mm_red_threads(r);
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
     push_epi_reads(&mut reads, r.mode, r.o_bf16, r.m, r.n);
     Some(Load {
-        threads: (r.m * r.n).div_ceil(256) * 256,
-        group: 256,
+        threads: (r.m * r.n).div_ceil(threads) * threads,
+        group: threads,
         trips: r.ks as f64,
         reads,
         written: (if r.y_bf16 { 2 } else { 4 } * r.m * r.n) as f64,
@@ -86,7 +103,8 @@ fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
 }
 
 fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
-    let shape = Shape::grid(((r.m * r.n).div_ceil(256), 1), 256);
+    let threads = mm_red_threads(r);
+    let shape = Shape::grid(((r.m * r.n).div_ceil(threads), 1), threads);
     let pick = |ok, i| step.read(if ok { i } else { 0 });
     let args = vec![
         step.read(0),
