@@ -66,22 +66,6 @@ pub struct YoloRunner {
 }
 
 impl YoloRunner {
-    /// Opens a square YOLO26 runner (`imgsz x imgsz`).
-    pub fn open(
-        path: &Path,
-        imgsz: u64,
-        weight_dtype: Option<&str>,
-        recipe: &Recipe,
-        settings: &Settings,
-        progress: &Progress,
-    ) -> Result<Self, String> {
-        let opts = YoloOptions {
-            weight_dtype: weight_dtype.map(str::to_string),
-            ..YoloOptions::default()
-        };
-        Self::open_with(path, imgsz, &opts, recipe, settings, progress)
-    }
-
     /// Opens a square YOLO26/Pose26/YOLOE-26 runner with options.
     pub fn open_with(
         path: &Path,
@@ -437,15 +421,6 @@ impl YoloRunner {
             detections,
             timing_ms: out.timing(decode_ms, pre_ms, post_ms),
         })
-    }
-
-    /// Decodes encoded image bytes and runs detection.
-    #[cfg(test)]
-    pub(crate) fn detect_bytes(&mut self, req: &DetectRequest) -> Result<DetectResult, Error> {
-        let t_dec = Instant::now();
-        let img = decode_image(&req.image)?;
-        let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        self.detect_rgb(&img.pixels, img.width, img.height, req, dec_ms)
     }
 }
 

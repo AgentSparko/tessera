@@ -23,6 +23,7 @@ tessera-engine = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
+tessera-tasks = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

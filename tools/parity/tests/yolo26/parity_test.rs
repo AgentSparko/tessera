@@ -29,3 +29,20 @@ mod pose_yoloe {
         tessera_parity::yolo26::pose_yoloe_golden();
     }
 }
+
+mod detect {
+    #[test]
+    fn pose() {
+        tessera_parity::detect::pose_e2e();
+    }
+
+    #[test]
+    fn yoloe() {
+        tessera_parity::detect::yoloe_e2e();
+    }
+
+    #[test]
+    fn concurrent_batch() {
+        tessera_parity::detect::concurrent_batch_e2e();
+    }
+}
