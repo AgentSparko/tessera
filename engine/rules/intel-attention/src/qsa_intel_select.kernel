@@ -50,6 +50,75 @@ static inline bool qs_select_short(
     return true;
 }
 
+// Pads unused sort slots past `cnt`.
+static inline void qs_pad_slots(
+    local uint *keys,
+    local uint *idxs,
+    uint tid,
+    uint cap,
+    uint cnt,
+    uint block_topk,
+    uint blocks) {
+    for (uint i = tid; i < cap; i += QS_THREADS) {
+        if (i >= cnt) {
+            keys[i] = 0u;
+            idxs[i] = (i < block_topk) ? blocks : QS_SKIP;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// One SLM bitonic compare-exchange step across `cap` slots.
+static inline void qs_bitonic_step(
+    local uint *keys,
+    local uint *idxs,
+    uint tid,
+    uint cap,
+    uint stage,
+    uint step) {
+    for (uint p = tid; p < cap / 2u; p += QS_THREADS) {
+        uint i = (p / step) * (step << 1u) + (p % step);
+        uint j = i + step;
+        uint ki = keys[i];
+        uint ii = idxs[i];
+        uint kj = keys[j];
+        uint ij = idxs[j];
+        uint asc = ((i & stage) == 0u) ? 1u : 0u;
+        uint swap = (asc != 0u) ? (((kj > ki) || (kj == ki && ij < ii)) ? 1u : 0u)
+                                : (((ki > kj) || (ki == kj && ii < ij)) ? 1u : 0u);
+        if (swap != 0u) {
+            keys[i] = kj;
+            idxs[i] = ij;
+            keys[j] = ki;
+            idxs[j] = ii;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Expands sorted block indices and trailing tokens into `dst`.
+static inline void qs_scatter_picks(
+    global uint *dst,
+    local const uint *idxs,
+    uint tid,
+    uint pos,
+    uint picks,
+    uint complete,
+    uint block_topk,
+    uint compress) {
+    uint block_tokens = block_topk * compress;
+    uint tail = (pos + 1u) % compress;
+    for (uint i = tid; i < picks; i += QS_THREADS) {
+        if (i < block_tokens) {
+            dst[i] = idxs[i / compress] * compress + (i % compress);
+        } else if (i < block_tokens + tail) {
+            dst[i] = complete * compress + (i - block_tokens);
+        } else {
+            dst[i] = QS_SKIP;
+        }
+    }
+}
+
 #if QS_V2
 
 // Compare-swap in one SIMD16 subgroup.
@@ -293,13 +362,7 @@ static inline void qs_select_v2(
     }
 
     uint cnt = min(cnt_gt + ((full != 0u) ? cnt_eq : 0u), block_topk);
-    for (uint i = tid; i < cap; i += QS_THREADS) {
-        if (i >= cnt) {
-            keys[i] = 0u;
-            idxs[i] = (i < block_topk) ? blocks : QS_SKIP;
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    qs_pad_slots(keys, idxs, tid, cap, cnt, block_topk, blocks);
 
     // Small stages sort in registers.
     
@@ -328,24 +391,7 @@ static inline void qs_select_v2(
     // Small steps use register shuffles.
     for (uint stage = 32u; stage <= cap; stage <<= 1u) {
         for (uint step = stage >> 1u; step >= 16u; step >>= 1u) {
-            for (uint p = tid; p < cap / 2u; p += QS_THREADS) {
-                uint i = (p / step) * (step << 1u) + (p % step);
-                uint j = i + step;
-                uint ki = keys[i];
-                uint ii = idxs[i];
-                uint kj = keys[j];
-                uint ij = idxs[j];
-                uint asc = ((i & stage) == 0u) ? 1u : 0u;
-                uint swap = (asc != 0u) ? (((kj > ki) || (kj == ki && ij < ii)) ? 1u : 0u)
-                                        : (((ki > kj) || (ki == kj && ii < ij)) ? 1u : 0u);
-                if (swap != 0u) {
-                    keys[i] = kj;
-                    idxs[i] = ij;
-                    keys[j] = ki;
-                    idxs[j] = ii;
-                }
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
+            qs_bitonic_step(keys, idxs, tid, cap, stage, step);
         }
         for (uint base = sg * 16u; base < cap; base += QS_THREADS) {
             uint idx = base + lane;
@@ -361,60 +407,21 @@ static inline void qs_select_v2(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    uint block_tokens = block_topk * compress;
-    uint tail = (pos + 1u) % compress;
-    for (uint i = tid; i < picks; i += QS_THREADS) {
-        if (i < block_tokens) {
-            dst[i] = idxs[i / compress] * compress + (i % compress);
-        } else if (i < block_tokens + tail) {
-            dst[i] = complete * compress + (i - block_tokens);
-        } else {
-            dst[i] = QS_SKIP;
-        }
-    }
+    qs_scatter_picks(dst, idxs, tid, pos, picks, complete, block_topk, compress);
 }
 
-#define QS_SELECT(NAME, CAP, HSIZE, WIDE)                                                     \
-    __attribute__((intel_reqd_sub_group_size(16)))                                            \
-    kernel void NAME(                                                                         \
-        global const float *scores,                                                           \
-        global const uint *slots,                                                             \
-        global const uint *positions,                                                         \
-        global uint *out,                                                                     \
-        uint rows,                                                                            \
-        uint queries,                                                                         \
-        uint blocks,                                                                          \
-        uint picks,                                                                           \
-        uint block_topk,                                                                      \
-        uint compress,                                                                        \
-        uint ragged) {                                                                        \
+#define QS_SELECT_BODY(CAP, HSIZE, WIDE)                                                      \
         local uint hist[HSIZE];                                                               \
-        local uint scan[QS_WARPS];                                                            \
-        local uint keys[CAP];                                                                 \
-        local uint idxs[CAP];                                                                 \
-        local uint prefix;                                                                    \
-        local uint rem;                                                                       \
-        local uint total;                                                                     \
         local uint win_sg;                                                                    \
         local uint win_rem;                                                                   \
         if (get_local_id(0) == 0u) {                                                          \
-            prefix = 0u;                                                                      \
-            rem = block_topk;                                                                 \
-            total = 0u;                                                                       \
             win_sg = 0u;                                                                      \
             win_rem = 0u;                                                                     \
         }                                                                                     \
         barrier(CLK_LOCAL_MEM_FENCE);                                                         \
         qs_select_v2(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
                      compress, ragged, CAP, WIDE, hist, scan, keys, idxs, &prefix, &rem,      \
-                     &total, &win_sg, &win_rem);                                              \
-    }
-
-QS_SELECT(qs_select_256, 256u, 2048u, 1u)
-QS_SELECT(qs_select_512, 512u, 2048u, 1u)
-QS_SELECT(qs_select_1024, 1024u, 2048u, 1u)
-QS_SELECT(qs_select_2048, 2048u, 2048u, 1u)
-QS_SELECT(qs_select_4096, 4096u, 256u, 0u)
+                     &total, &win_sg, &win_rem);
 
 #else
 
@@ -525,49 +532,24 @@ static inline void qs_select(
                         scan);
     }
     cnt = min(cnt, block_topk);
-    for (uint i = tid; i < cap; i += QS_THREADS) {
-        if (i >= cnt) {
-            keys[i] = 0u;
-            idxs[i] = (i < block_topk) ? blocks : QS_SKIP;
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    qs_pad_slots(keys, idxs, tid, cap, cnt, block_topk, blocks);
     for (uint stage = 2u; stage <= cap; stage <<= 1u) {
         for (uint step = stage >> 1u; step > 0u; step >>= 1u) {
-            for (uint p = tid; p < cap / 2u; p += QS_THREADS) {
-                uint i = (p / step) * (step << 1u) + (p % step);
-                uint j = i + step;
-                uint ki = keys[i];
-                uint ii = idxs[i];
-                uint kj = keys[j];
-                uint ij = idxs[j];
-                uint asc = ((i & stage) == 0u) ? 1u : 0u;
-                uint swap = (asc != 0u) ? (((kj > ki) || (kj == ki && ij < ii)) ? 1u : 0u)
-                                        : (((ki > kj) || (ki == kj && ii < ij)) ? 1u : 0u);
-                if (swap != 0u) {
-                    keys[i] = kj;
-                    idxs[i] = ij;
-                    keys[j] = ki;
-                    idxs[j] = ii;
-                }
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
+            qs_bitonic_step(keys, idxs, tid, cap, stage, step);
         }
     }
-    uint block_tokens = block_topk * compress;
-    uint tail = (pos + 1u) % compress;
-    for (uint i = tid; i < picks; i += QS_THREADS) {
-        if (i < block_tokens) {
-            dst[i] = idxs[i / compress] * compress + (i % compress);
-        } else if (i < block_tokens + tail) {
-            dst[i] = complete * compress + (i - block_tokens);
-        } else {
-            dst[i] = QS_SKIP;
-        }
-    }
+    qs_scatter_picks(dst, idxs, tid, pos, picks, complete, block_topk, compress);
 }
 
-#define QS_SELECT(NAME, CAP)                                                              \
+#define QS_SELECT_BODY(CAP, HSIZE, WIDE)                                                  \
+        local uint hist[256];                                                             \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                     \
+        qs_select(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
+                  compress, ragged, CAP, hist, scan, keys, idxs, &prefix, &rem, &total);
+
+#endif // QS_V2
+
+#define QS_SELECT(NAME, CAP, HSIZE, WIDE)                                                 \
     __attribute__((intel_reqd_sub_group_size(16)))                                        \
     kernel void NAME(                                                                     \
         global const float *scores,                                                       \
@@ -581,7 +563,6 @@ static inline void qs_select(
         uint block_topk,                                                                  \
         uint compress,                                                                    \
         uint ragged) {                                                                    \
-        local uint hist[256];                                                             \
         local uint scan[QS_WARPS];                                                        \
         local uint keys[CAP];                                                             \
         local uint idxs[CAP];                                                             \
@@ -593,15 +574,11 @@ static inline void qs_select(
             rem = block_topk;                                                             \
             total = 0u;                                                                   \
         }                                                                                 \
-        barrier(CLK_LOCAL_MEM_FENCE);                                                     \
-        qs_select(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
-                  compress, ragged, CAP, hist, scan, keys, idxs, &prefix, &rem, &total);   \
+        QS_SELECT_BODY(CAP, HSIZE, WIDE)                                                  \
     }
 
-QS_SELECT(qs_select_256, 256u)
-QS_SELECT(qs_select_512, 512u)
-QS_SELECT(qs_select_1024, 1024u)
-QS_SELECT(qs_select_2048, 2048u)
-QS_SELECT(qs_select_4096, 4096u)
-
-#endif // QS_V2
+QS_SELECT(qs_select_256, 256u, 2048u, 1u)
+QS_SELECT(qs_select_512, 512u, 2048u, 1u)
+QS_SELECT(qs_select_1024, 1024u, 2048u, 1u)
+QS_SELECT(qs_select_2048, 2048u, 2048u, 1u)
+QS_SELECT(qs_select_4096, 4096u, 256u, 0u)

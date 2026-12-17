@@ -8,7 +8,7 @@ use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
 };
 
-pub(crate) use super::{CACHE_TRIPS, MAX_WARPS, RowCfg, WARPS};
+pub(crate) use super::{CACHE_TRIPS, MAX_WARPS, RowBase, RowCfg, WARPS};
 
 /// Thread count in block mode for `warps`.
 pub(crate) fn block_threads(warps: u32, lanes: usize) -> u32 {
@@ -500,7 +500,7 @@ fn rms_norm_lanes<const WIDE: u32>(
 /// An RMS norm over `rows` of `width`, one launch.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = match (self.weighted, self.block, self.plus_one) {
+    name = match (self.base.weighted, self.base.block, self.base.plus_one) {
         (true, true, true) => "block_norm1",
         (true, true, false) => "block_norm",
         (false, true, _) => "block_rms",
@@ -509,41 +509,29 @@ fn rms_norm_lanes<const WIDE: u32>(
         (false, false, _) => "lane_rms",
     },
     launches = norm_launches,
-    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
-    work = self.rows * self.width,
-    needs = row_needs(self.block, self.warps, self.lanes),
+    shape = row_shape(self.base.rows, self.base.block, self.base.warps, self.base.lanes),
+    work = self.base.rows * self.base.width,
+    needs = row_needs(self.base.block, self.base.warps, self.base.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = norm_accepts,
-    emits = form.name() == self.out_form.name(),
+    emits = form.name() == self.base.out_form.name(),
     source = norm_source,
     source_key = norm_spec(self).source_key(self.name()),
     load = norm_load,
-    load_key = norm_spec(self).load_key(self.name(), self.rows, self.eps),
+    load_key = norm_spec(self).load_key(self.name(), self.base.rows, self.base.eps),
     unproven,
 )]
 pub(crate) struct LaneNorm {
-    pub lanes: usize,
-    pub rows: usize,
-    pub width: usize,
-    pub eps: f32,
-    pub weighted: bool,
-    pub plus_one: bool,
-    pub w_groups: u32,
-    pub block: bool,
-    pub warps: u32,
-    pub cache_trips: u32,
-    pub ahead: u32,
+    pub base: RowBase,
     pub in_stride: usize,
     pub in_off: usize,
     pub x_form: &'static dyn Stored,
-    pub w_form: &'static dyn Stored,
-    pub out_form: &'static dyn Stored,
 }
 
 impl LaneNorm {
     fn strided_in(&self) -> bool {
-        self.in_stride != self.width || self.in_off != 0
+        self.in_stride != self.base.width || self.in_off != 0
     }
 }
 
@@ -573,7 +561,7 @@ pub(crate) fn row_needs(block: bool, warps: u32, lanes: usize) -> Needs {
 fn norm_accepts(k: &LaneNorm, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == k.x_form.name(),
-        1 => form.name() == k.w_form.name(),
+        1 => form.name() == k.base.w_form.name(),
         _ => !form.narrow(),
     }
 }
@@ -761,8 +749,8 @@ fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
         k,
         norm_spec(k),
         step,
-        k.rows,
-        k.eps,
+        k.base.rows,
+        k.base.eps,
         (k.in_stride, k.in_off),
     )
 }
@@ -770,16 +758,15 @@ fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
 fn norm_source(k: &LaneNorm) -> Source {
     let body = row_body(norm_spec(k));
     let base = k.name();
-    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
-    let grp = if k.w_groups > 1 {
-        format!("_g{}", k.w_groups)
-    } else {
-        String::new()
-    };
+    let tag = k.base.tag();
     let st = if k.strided_in() { "_strided" } else { "" };
     let entry = plan_entry(
-        &format!("{base}{tag}{grp}{st}"),
-        &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
+        &format!("{base}{tag}{st}"),
+        &[
+            k.x_form.name(),
+            k.base.w_form.name(),
+            k.base.out_form.name(),
+        ],
     );
     Source::named(body, entry)
 }
@@ -891,26 +878,15 @@ pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usiz
 fn norm_spec(k: &LaneNorm) -> RowSpec {
     RowSpec {
         keep_w: true,
-        plus_one: k.plus_one,
-        w_groups: k.w_groups,
+        plus_one: k.base.plus_one,
+        w_groups: k.base.w_groups,
         strided_in: k.strided_in(),
-        ..RowSpec::base(
-            k.lanes,
-            k.width,
-            k.block,
-            k.warps,
-            k.cache_trips,
-            k.ahead,
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.weighted,
-        )
+        ..k.base.spec(k.x_form)
     }
 }
 
 fn norm_load(k: &LaneNorm, _: usize) -> Option<Load> {
-    row_load(&norm_spec(k), k.rows, 2)
+    row_load(&norm_spec(k), k.base.rows, 2)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -933,22 +909,24 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let cfg = RowCfg::at(&tree.knobs, "lane_norm", crate::plan_target(tree, rows));
     let block = cfg.use_block(rows, width);
     let kernel = LaneNorm {
-        lanes: tree.lanes,
-        rows,
-        width,
-        eps,
-        weighted,
-        plus_one,
-        w_groups,
-        block,
-        warps: cfg.warps(width),
-        cache_trips: cfg.cache_trips,
-        ahead: cfg.ahead,
+        base: RowBase {
+            lanes: tree.lanes,
+            rows,
+            width,
+            eps,
+            weighted,
+            plus_one,
+            w_groups,
+            block,
+            warps: cfg.warps(width),
+            cache_trips: cfg.cache_trips,
+            ahead: cfg.ahead,
+            w_form,
+            out_form,
+        },
         in_stride: width,
         in_off: 0,
         x_form,
-        w_form,
-        out_form,
     };
     let mut drafts = vec![Draft::new(kernel, [x, w.unwrap_or(x)], len).choice(0)];
     if let Some((src, in_stride, in_off)) = super::peel_row_slice(tree, x, rows, width, x_form) {

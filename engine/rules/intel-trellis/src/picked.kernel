@@ -47,15 +47,6 @@
 
 // One block read per tile for whole-word windows.
 
-// Word `q` of a tile's two block-read halves.
-
-// `w0` carries words 0..15, `w1` the tail.
-static inline uint tword(uint q, uint w0, uint w1) {
-    uint lo = sub_group_shuffle(w0, q & 15u);
-    uint hi = sub_group_shuffle(w1, q & 15u);
-    return q < 16u ? lo : hi;
-}
-
 #if TRELLIS_PICKED_READ != 0u && TRELLIS_K2 >= 4u && TRELLIS_K2 <= 8u
 #define PICKED_TILE_BLOCK 1
 #else

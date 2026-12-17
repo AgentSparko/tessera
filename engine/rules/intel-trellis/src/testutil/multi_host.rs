@@ -122,25 +122,19 @@ fn host_c(src: &str) -> String {
 
 const UNDEF_DECODE: &[&str] = &[
     "INTEL_TRELLIS_DECODE",
-    "TRELLIS_TILE_WORDS",
-    "TRELLIS_WORD",
     "TRELLIS_WQ_N",
     "TRELLIS_WQ_OFF",
     "TRELLIS_WQ_PAIR",
     "TRELLIS_PAIR_WEIGHT",
     "TRELLIS_TWO_WEIGHTS",
-    "TRELLIS_DEC",
 ];
 
 const UNDEF_MULTI: &[&str] = &[
     "INTEL_TRELLIS_DECODE_MULTI",
-    "TRELLIS_M_WORD",
-    "TRELLIS_M_TILE_WORDS",
     "TRELLIS_M_TWO_WEIGHTS",
     "TRELLIS_M_SPLIT_TILE",
     "TRELLIS_M_PULL_ROWS",
     "TRELLIS_M_PUSH_ROWS",
-    "TRELLIS_M_DEC",
 ];
 
 fn macros(
@@ -172,9 +166,7 @@ fn decode_section(
     let entry = format!("e_{tag}");
     let red = format!("r_{tag}");
     let mut s = macros(k2, book, rows, stripes, split, &entry, &red);
-    s.push_str(&format!("#define tword tword_{tag}\n"));
     s.push_str(&host_c(DECODE));
-    s.push_str("\n#undef tword\n");
     for m in UNDEF_DECODE {
         s.push_str(&format!("#undef {m}\n"));
     }
@@ -196,11 +188,11 @@ fn multi_section(tag: &str, k2: u32, book: u32, stripes: usize, split: usize) ->
     let entry = format!("e_{tag}");
     let red = format!("r_{tag}");
     let mut s = macros(k2, book, 16, stripes, split, &entry, &red);
-    for name in ["mword", "mstage_pull", "mstage_push"] {
+    for name in ["mstage_pull", "mstage_push"] {
         s.push_str(&format!("#define {name} {name}_{tag}\n"));
     }
     s.push_str(&host_c(DECODE_MULTI));
-    for name in ["mword", "mstage_pull", "mstage_push"] {
+    for name in ["mstage_pull", "mstage_push"] {
         s.push_str(&format!("\n#undef {name}\n"));
     }
     for m in UNDEF_MULTI {

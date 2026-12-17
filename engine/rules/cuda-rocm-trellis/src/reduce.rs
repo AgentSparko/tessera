@@ -184,29 +184,49 @@ fn prep_accepts(p: &TrellisPrep, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn prep_load(p: &TrellisPrep, _: usize) -> Option<Load> {
-    let groups = (p.k / BLOCK) * p.m.div_ceil(64);
-    let mut reads = vec![(elem(p.x_bf16) * p.m * p.k) as f64];
-    if p.turned {
-        reads.push((4 * p.k) as f64);
+fn prep_load_for(m: usize, k: usize, turned: bool, mut reads: Vec<f64>) -> Option<Load> {
+    let groups = (k / BLOCK) * m.div_ceil(64);
+    if turned {
+        reads.push((4 * k) as f64);
     }
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
         trips: 1.0,
         reads,
-        written: (p.m * p.k) as f64,
+        written: (m * k) as f64,
         flight: 512.0,
         ..Load::default()
     })
 }
 
-fn prep_launches(p: &TrellisPrep, step: &Step) -> Vec<Launch> {
-    let shape = Shape::grid((p.k / BLOCK, p.m.div_ceil(64)), THREADS);
-    let suh = if p.turned { step.read(1) } else { step.read(0) };
-    let mut args = vec![step.read(0), suh, step.out()];
-    args.extend([p.m, p.k, usize::from(p.turned)].map(Arg::count));
+fn prep_launch_for(
+    m: usize,
+    k: usize,
+    turned: bool,
+    mut args: Vec<Arg>,
+    suh: Arg,
+    out: Arg,
+) -> Vec<Launch> {
+    let shape = Shape::grid((k / BLOCK, m.div_ceil(64)), THREADS);
+    args.push(suh);
+    args.push(out);
+    args.extend([m, k, usize::from(turned)].map(Arg::count));
     crate::one_launch(args, shape)
+}
+
+fn prep_load(p: &TrellisPrep, _: usize) -> Option<Load> {
+    prep_load_for(
+        p.m,
+        p.k,
+        p.turned,
+        vec![(elem(p.x_bf16) * p.m * p.k) as f64],
+    )
+}
+
+fn prep_launches(p: &TrellisPrep, step: &Step) -> Vec<Launch> {
+    let suh = if p.turned { step.read(1) } else { step.read(0) };
+    prep_launch_for(p.m, p.k, p.turned, vec![step.read(0)], suh, step.out())
 }
 
 /// Fuses `gelu_tanh(gate) * up` into 64x128 ROCm trellis prep.
@@ -250,29 +270,25 @@ fn geglu_prep_accepts(p: &RocmTrellisPrepGeglu, input: usize, form: &dyn Stored)
 }
 
 fn geglu_prep_load(p: &RocmTrellisPrepGeglu, _: usize) -> Option<Load> {
-    let groups = (p.k / BLOCK) * p.m.div_ceil(64);
-    let mut reads = vec![
-        (elem(p.x_bf16) * p.m * p.k) as f64,
-        (elem(p.o_bf16) * p.m * p.k) as f64,
-    ];
-    if p.turned {
-        reads.push((4 * p.k) as f64);
-    }
-    Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: 1.0,
-        reads,
-        written: (p.m * p.k) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+    prep_load_for(
+        p.m,
+        p.k,
+        p.turned,
+        vec![
+            (elem(p.x_bf16) * p.m * p.k) as f64,
+            (elem(p.o_bf16) * p.m * p.k) as f64,
+        ],
+    )
 }
 
 fn geglu_prep_launches(p: &RocmTrellisPrepGeglu, step: &Step) -> Vec<Launch> {
-    let shape = Shape::grid((p.k / BLOCK, p.m.div_ceil(64)), THREADS);
     let suh = if p.turned { step.read(2) } else { step.read(0) };
-    let mut args = vec![step.read(0), step.read(1), suh, step.out()];
-    args.extend([p.m, p.k, usize::from(p.turned)].map(Arg::count));
-    crate::one_launch(args, shape)
+    prep_launch_for(
+        p.m,
+        p.k,
+        p.turned,
+        vec![step.read(0), step.read(1)],
+        suh,
+        step.out(),
+    )
 }

@@ -15,70 +15,9 @@
 #define TRELLIS_FOLD 2u
 #endif
 
-#ifndef TRELLIS_TILE_READ
-#define TRELLIS_TILE_READ 0u
-#endif
-
-// Tile word `q`, fetched per half across the sub-group.
-static inline uint mword(uint q, uint w0, uint w1) {
-    uint lo = sub_group_shuffle(w0, q & 15u);
-    uint hi = sub_group_shuffle(w1, q & 15u);
-    return q < 16u ? lo : hi;
-}
-
-#define TRELLIS_M_WORD(Q, W0, W1) mword((Q), (W0), (W1))
-
-#if TRELLIS_TILE_READ
-#define TRELLIS_M_TILE_WORDS(TW, LANE, WC, W0, W1)                                 \
-    do {                                                                           \
-        if (TRELLIS_K2 == 8u && (WC) == 32u) {                                     \
-            (W0) = intel_sub_group_block_read((const __global uint *)(TW));        \
-            (W1) = intel_sub_group_block_read((const __global uint *)((TW) + 16u)); \
-        } else if (TRELLIS_K2 == 6u && (WC) == 24u) {                              \
-            (W0) = intel_sub_group_block_read((const __global uint *)(TW));        \
-            (W1) = (LANE) < 8u ? (TW)[16u + (LANE)] : 0u;                          \
-        } else if (TRELLIS_K2 == 4u && (WC) == 16u) {                              \
-            (W0) = intel_sub_group_block_read((const __global uint *)(TW));        \
-            (W1) = 0u;                                                             \
-        } else {                                                                   \
-            (W0) = (LANE) < (WC) ? (TW)[(LANE)] : 0u;                              \
-            (W1) = ((LANE) + 16u) < (WC) ? (TW)[(LANE) + 16u] : 0u;                \
-        }                                                                          \
-    } while (0)
-#else
-#define TRELLIS_M_TILE_WORDS(TW, LANE, WC, W0, W1)                                 \
-    do {                                                                           \
-        (W0) = (LANE) < (WC) ? (TW)[(LANE)] : 0u;                                  \
-        (W1) = ((LANE) + 16u) < (WC) ? (TW)[(LANE) + 16u] : 0u;                    \
-    } while (0)
-#endif
-
 // Both weights of one codebook state.
-#if TRELLIS_BOOK == BOOK_MCG
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1) TRELLIS_TWO_MCG(V0, V1, ST0, ST1)
-#elif TRELLIS_BOOK == BOOK_PMCGX
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1) TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1)
-#elif TRELLIS_BOOK == BOOK_MUL1
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                           \
-        (V0) = tmul1_fast(ST0);                                                    \
-        (V1) = tmul1_fast(ST1);                                                    \
-    } while (0)
-#elif TRELLIS_BOOK == BOOK_PMUL1X_F16
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                           \
-        (V0) = tpmul1x_f16_fast((ST0), 0u);                                        \
-        (V1) = tpmul1x_f16_fast((ST0), 1u);                                        \
-        (void)(ST1);                                                               \
-    } while (0)
-#else
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                           \
-        (V0) = tpmul1x_fast((ST0), 0u);                                            \
-        (V1) = tpmul1x_fast((ST0), 1u);                                            \
-        (void)(ST1);                                                               \
-    } while (0)
-#endif
+#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1) \
+    TRELLIS_TWO_BY_BOOK(TRELLIS_BOOK, V0, V1, ST0, ST1)
 
 #if TRELLIS_SPLIT
 // One 128-channel block staged by one sub-group.
@@ -123,8 +62,8 @@ static inline void mstage_push(float v[8], bool turned, local float *sa) {
             uint s_ = tstart(tslot(re_, c), k2, book);                             \
             uint q_ = s_ >> 5u, sh_ = s_ & 31u;                                    \
             uint qn_ = (q_ + 1u == wc) ? 0u : q_ + 1u;                             \
-            uint wa_ = TRELLIS_M_WORD(q_, w0, w1);                                 \
-            uint wb_ = TRELLIS_M_WORD(qn_, w0, w1);                                \
+            uint wa_ = TRELLIS_WORD(q_, w0, w1);                                 \
+            uint wb_ = TRELLIS_WORD(qn_, w0, w1);                                \
             uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));     \
             uint st0_ = win_ >> st_sh;                                             \
             uint st1_ = (book >= BOOK_PMCGX)                                       \
@@ -212,7 +151,7 @@ kernel void INTEL_TRELLIS_ENTRY(
                     (global const uint *)(w + wbase +
                                           tlocal(ti, to, k, n, side) * (16u * k2));
                 uint w0 = 0u, w1 = 0u;
-                TRELLIS_M_TILE_WORDS(tw, lane, wc, w0, w1);
+                TRELLIS_TILE_WORDS(tw, lane, wc, w0, w1);
                 TRELLIS_M_SPLIT_TILE(sa[it & 1u], t);
             }
         }
@@ -250,47 +189,14 @@ kernel void INTEL_TRELLIS_ENTRY_RED(
     uint col_blk = get_group_id(0) << 7u;
     uint r_step = (uint)get_num_groups(1) << 3u;
     for (uint r = ((uint)get_group_id(1) << 3u) + sg; r < m; r += r_step) {
-        float v[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = 0.0f;
-        }
-#pragma unroll
-        for (uint s = 0u; s < TRELLIS_KSTRIPES; s++) {
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) {
-                v[i] += part[((ulong)r * TRELLIS_KSTRIPES + s) * n + col_blk +
-                             16u * i + lane];
-            }
-        }
-        if (turned) {
-            mix_wht128_reg(v);
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) {
-                v[i] *= svh[col_blk + 16u * i + lane];
-            }
-        }
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            tstoref(out, (ulong)r * n + col_blk + 16u * i + lane, v[i], y_bf);
-        }
+        trellis_reduce_row(
+            part, svh, out, (ulong)r * TRELLIS_KSTRIPES, (ulong)r * n, n, col_blk, lane,
+            TRELLIS_KSTRIPES, turned, y_bf);
     }
 }
 #endif
 
 #if !TRELLIS_SPLIT
-// Decodes one weight of row `R` from the cached tile.
-#define TRELLIS_M_DEC(R, ODD, W0, W1, WC, STSH, BOOK, C, K2, OUT)                 \
-    do {                                                                           \
-        uint s_ = tstart(tslot((R), (C)), (K2), (BOOK));                           \
-        uint q_ = s_ >> 5u, sh_ = s_ & 31u;                                        \
-        uint qn_ = (q_ + 1u == (WC)) ? 0u : q_ + 1u;                               \
-        uint wa_ = TRELLIS_M_WORD(q_, (W0), (W1));                                 \
-        uint wb_ = TRELLIS_M_WORD(qn_, (W0), (W1));                                \
-        uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));         \
-        (OUT) = tweight(win_ >> (STSH), (ODD), (BOOK));                            \
-    } while (0)
-
 // Multi-row single-pass kernel, matching the one-row accumulation.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void INTEL_TRELLIS_ENTRY(
@@ -336,14 +242,14 @@ kernel void INTEL_TRELLIS_ENTRY(
                     (global const uint *)(w + wbase +
                                           tlocal(ti, to, k, n, side) * (16u * k2));
                 uint w0 = 0u, w1 = 0u;
-                TRELLIS_M_TILE_WORDS(tw, lane, wc, w0, w1);
+                TRELLIS_TILE_WORDS(tw, lane, wc, w0, w1);
 #pragma unroll
                 for (uint r = 0u; r < 16u; r += 4u) {
                     float v0, v1, v2, v3;
-                    TRELLIS_M_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
-                    TRELLIS_M_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
-                    TRELLIS_M_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
-                    TRELLIS_M_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
+                    TRELLIS_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
+                    TRELLIS_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
+                    TRELLIS_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
+                    TRELLIS_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
                     a0 = fma(v0, sa[(t << 4u) + r + 0u], a0);
                     a1 = fma(v1, sa[(t << 4u) + r + 1u], a1);
                     a2 = fma(v2, sa[(t << 4u) + r + 2u], a2);

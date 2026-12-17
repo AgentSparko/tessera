@@ -688,20 +688,44 @@ pub fn ranked_guided_dflash() {
         },
         |te, dr| {
             let mut sp = Speculate::new(te, dr).unwrap().with_prefill_chunk(4);
-            let (mut mixed, mut scripts) = ranked_guided_reqs(stop1, &p0, &p1);
-            let (mut mixed_w, mut scripts_w) = ranked_guided_reqs(stop1, &p0, &p1);
-            let cases = [
-                ("solo_dflash_pen", mixed.remove(1), mixed_w.remove(1)),
-                ("solo_dflash_span", scripts.remove(0), scripts_w.remove(0)),
-                ("solo_dflash_imm", scripts.remove(0), scripts_w.remove(0)),
-            ];
-            for (tag, ask, want_req) in cases {
-                let want = gen_events(&mut baseline, want_req);
-                let (got, _) = super::spec_events(|e| sp.generate(ask, e));
-                check_solo_parity(&want, &got, tag);
-            }
+            check_solo_guided(&mut baseline, "solo_dflash", true, stop1, &p0, &p1, |ask| {
+                super::spec_events(|e| sp.generate(ask, e)).0
+            });
         },
     );
+}
+
+fn check_solo_guided(
+    baseline: &mut tessera_engine::Engine,
+    prefix: &str,
+    include_imm: bool,
+    stop1: u32,
+    p0: &[u32],
+    p1: &[u32],
+    mut run: impl FnMut(tessera_engine::Request) -> Vec<tessera_engine::Event>,
+) {
+    let (mut mixed, mut scripts) = ranked_guided_reqs(stop1, p0, p1);
+    let (mut mixed_w, mut scripts_w) = ranked_guided_reqs(stop1, p0, p1);
+    let mut cases = vec![
+        (format!("{prefix}_pen"), mixed.remove(1), mixed_w.remove(1)),
+        (
+            format!("{prefix}_span"),
+            scripts.remove(0),
+            scripts_w.remove(0),
+        ),
+    ];
+    if include_imm {
+        cases.push((
+            format!("{prefix}_imm"),
+            scripts.remove(0),
+            scripts_w.remove(0),
+        ));
+    }
+    for (tag, ask, want_req) in cases {
+        let want = gen_events(baseline, want_req);
+        let got = run(ask);
+        check_solo_parity(&want, &got, &tag);
+    }
 }
 
 /// 2-rank TP `BatchMtp` and solo `MtpSpeculate` match guided baseline.
@@ -758,16 +782,9 @@ pub fn ranked_guided_mtp() {
         },
         |te, dr| {
             let mut sp = MtpSpeculate::new(te, dr, 2).unwrap().with_prefill_chunk(4);
-            let (mut mixed, mut scripts) = ranked_guided_reqs(stop1, &p0, &p1);
-            let (mut mixed_w, mut scripts_w) = ranked_guided_reqs(stop1, &p0, &p1);
-            for (tag, ask, want_req) in [
-                ("solo_mtp_pen", mixed.remove(1), mixed_w.remove(1)),
-                ("solo_mtp_span", scripts.remove(0), scripts_w.remove(0)),
-            ] {
-                let want = gen_events(&mut baseline, want_req);
-                let (got, _) = super::spec_events(|e| sp.generate(ask, e));
-                check_solo_parity(&want, &got, tag);
-            }
+            check_solo_guided(&mut baseline, "solo_mtp", false, stop1, &p0, &p1, |ask| {
+                super::spec_events(|e| sp.generate(ask, e)).0
+            });
         },
     );
 }

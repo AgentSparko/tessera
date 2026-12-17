@@ -28,7 +28,11 @@ tessera_device::device_module!(
     name = "cuda_mxfp8_verify_swiglu",
     sizes = self.dims,
     work = 2 * self.dims[0] * self.dims[1] * self.dims[2],
-    accepts = sg_accepts,
+    accepts = match input {
+        0 => x_accepts(self.x_bf16, form),
+        1 | 2 => form.name() == self.form.name(),
+        _ => false,
+    },
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         mxfp8_tile: true,
@@ -94,27 +98,21 @@ fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
     swiglu_source_with(sg_entry(k.dims[0]), io)
 }
 
-fn sg_accepts(k: &CudaMxfp8VerifySwiglu, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        1 | 2 => form.name() == k.form.name(),
-        _ => false,
-    }
-}
-
 fn sg_launches(k: &CudaMxfp8VerifySwiglu, step: &Step) -> Vec<Launch> {
-    let args = vec![
+    let [m, n, kk] = k.dims;
+    let args = [
         step.read(0),
         step.read(1),
         step.read(2),
         step.out(),
-        Arg::count(k.dims[0]),
-        Arg::count(k.dims[1]),
-        Arg::count(k.dims[2]),
+        Arg::count(m),
+        Arg::count(n),
+        Arg::count(kk),
         Arg::count(k.ks),
         step.out_at(1),
         step.out_at(2),
-    ];
+    ]
+    .into();
     vec![Launch {
         args,
         shape: k.shape().expect("a grid"),

@@ -2,7 +2,7 @@
 
 use crate::WIDE;
 use crate::norm::lane_norm::{
-    RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
+    RowBase, RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape,
 };
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
@@ -13,39 +13,27 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, si
 #[launch(
     name = add_norm_name(self),
     launches = add_norm_launches,
-    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
-    work = self.rows * self.width,
-    needs = row_needs(self.block, self.warps, self.lanes),
+    shape = row_shape(self.base.rows, self.base.block, self.base.warps, self.base.lanes),
+    work = self.base.rows * self.base.width,
+    needs = row_needs(self.base.block, self.base.warps, self.base.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = add_norm_accepts,
-    emits = form.name() == self.out_form.name(),
+    emits = form.name() == self.base.out_form.name(),
     emits_at = add_norm_emits_at,
     source = add_norm_source,
     source_key = add_norm_spec(self).source_key(add_norm_name(self)),
     load = add_norm_load,
-    load_key = add_norm_spec(self).load_key(add_norm_name(self), self.rows, self.eps),
+    load_key = add_norm_spec(self).load_key(add_norm_name(self), self.base.rows, self.base.eps),
     unproven,
 )]
 pub(crate) struct AddLaneNorm {
-    pub lanes: usize,
-    pub rows: usize,
-    pub width: usize,
-    pub eps: f32,
+    pub base: RowBase,
     pub add3: bool,
-    pub weighted: bool,
-    pub plus_one: bool,
-    pub w_groups: u32,
     pub save_sum: bool,
-    pub block: bool,
-    pub warps: u32,
-    pub cache_trips: u32,
-    pub ahead: u32,
     pub a_form: &'static dyn Stored,
     pub b_form: &'static dyn Stored,
     pub c_form: &'static dyn Stored,
-    pub w_form: &'static dyn Stored,
-    pub out_form: &'static dyn Stored,
     pub sum_form: &'static dyn Stored,
 }
 
@@ -57,7 +45,13 @@ impl AddLaneNorm {
 }
 
 fn add_norm_name(k: &AddLaneNorm) -> &'static str {
-    match (k.block, k.add3, k.weighted, k.save_sum, k.plus_one) {
+    match (
+        k.base.block,
+        k.add3,
+        k.base.weighted,
+        k.save_sum,
+        k.base.plus_one,
+    ) {
         (true, false, true, true, true) => "block_add_norm1_save",
         (true, false, true, true, false) => "block_add_norm_save",
         (true, false, false, true, _) => "block_add_rms_save",
@@ -90,8 +84,8 @@ fn add_norm_accepts(k: &AddLaneNorm, input: usize, form: &dyn Stored) -> bool {
         0 => k.a_form,
         1 => k.b_form,
         2 if k.add3 => k.c_form,
-        2 if k.weighted => k.w_form,
-        3 if k.add3 && k.weighted => k.w_form,
+        2 if k.base.weighted => k.base.w_form,
+        3 if k.add3 && k.base.weighted => k.base.w_form,
         _ => return !form.narrow(),
     };
     form.name() == want.name()
@@ -99,7 +93,7 @@ fn add_norm_accepts(k: &AddLaneNorm, input: usize, form: &dyn Stored) -> bool {
 
 fn add_norm_emits_at(k: &AddLaneNorm, output: usize, form: &dyn Stored) -> bool {
     match output {
-        0 => form.name() == k.out_form.name(),
+        0 => form.name() == k.base.out_form.name(),
         1 if k.save_sum => form.name() == k.sum_form.name(),
         _ => !form.narrow(),
     }
@@ -112,55 +106,39 @@ fn add_norm_spec(k: &AddLaneNorm) -> RowSpec {
         sum_form: k.sum_form,
         add2: true,
         add3: k.add3,
-        plus_one: k.plus_one,
-        w_groups: k.w_groups,
+        plus_one: k.base.plus_one,
+        w_groups: k.base.w_groups,
         save_sum: k.save_sum,
         reload_sum: k.reload_sum(),
-        ..RowSpec::base(
-            k.lanes,
-            k.width,
-            k.block,
-            k.warps,
-            k.cache_trips,
-            k.ahead,
-            k.a_form,
-            k.w_form,
-            k.out_form,
-            k.weighted,
-        )
+        ..k.base.spec(k.a_form)
     }
 }
 
 fn add_norm_launches(k: &AddLaneNorm, step: &Step) -> Vec<Launch> {
-    row_launches(k, add_norm_spec(k), step, k.rows, k.eps, (0, 0))
+    row_launches(k, add_norm_spec(k), step, k.base.rows, k.base.eps, (0, 0))
 }
 
 fn add_norm_source(k: &AddLaneNorm) -> Source {
     let body = row_body(add_norm_spec(k));
     let base = k.name();
-    let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
-    let grp = if k.w_groups > 1 {
-        format!("_g{}", k.w_groups)
-    } else {
-        String::new()
-    };
+    let tag = k.base.tag();
     let mut forms = vec![k.a_form.name(), k.b_form.name()];
     if k.add3 {
         forms.push(k.c_form.name());
     }
-    if k.weighted {
-        forms.push(k.w_form.name());
+    if k.base.weighted {
+        forms.push(k.base.w_form.name());
     }
-    forms.push(k.out_form.name());
+    forms.push(k.base.out_form.name());
     if k.save_sum {
         forms.push(k.sum_form.name());
     }
-    let entry = plan_entry(&format!("{base}{tag}{grp}"), &forms);
+    let entry = plan_entry(&format!("{base}{tag}"), &forms);
     Source::named(body, entry)
 }
 
 fn add_norm_load(k: &AddLaneNorm, _: usize) -> Option<Load> {
-    row_load(&add_norm_spec(k), k.rows, 1)
+    row_load(&add_norm_spec(k), k.base.rows, 1)
 }
 
 /// Full-length `Stage::Add` operands of `t`, if elementwise add.
@@ -203,24 +181,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let warps = cfg.warps(width);
     let make = |reads: Vec<T>, forms: [&'static dyn Stored; 3], add3: bool, choice: usize| {
         let kernel = AddLaneNorm {
-            lanes: tree.lanes,
-            rows,
-            width,
-            eps,
+            base: RowBase {
+                lanes: tree.lanes,
+                rows,
+                width,
+                eps,
+                weighted,
+                plus_one,
+                w_groups,
+                block,
+                warps,
+                cache_trips: cfg.cache_trips,
+                ahead: cfg.ahead,
+                w_form,
+                out_form,
+            },
             add3,
-            weighted,
-            plus_one,
-            w_groups,
             save_sum,
-            block,
-            warps,
-            cache_trips: cfg.cache_trips,
-            ahead: cfg.ahead,
             a_form: forms[0],
             b_form: forms[1],
             c_form: forms[2],
-            w_form,
-            out_form,
             sum_form,
         };
         let mut draft = Draft::new(kernel, reads, len).choice(choice);

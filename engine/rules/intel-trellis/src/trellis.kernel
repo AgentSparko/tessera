@@ -405,4 +405,113 @@ static inline void tstoref(global float *p, ulong i, float v, bool bf) {
         }                                                                                  \
     } while (0)
 
+#ifndef TRELLIS_TILE_READ
+#define TRELLIS_TILE_READ 0u
+#endif
+
+// Tile words: two 1D block reads.
+#if TRELLIS_TILE_READ
+#define TRELLIS_TILE_WORDS(TW, LANE, WC, W0, W1)                                   \
+    do {                                                                           \
+        if (TRELLIS_K2 == 8u && (WC) == 32u) {                                     \
+            (W0) = intel_sub_group_block_read((const __global uint *)(TW));        \
+            (W1) = intel_sub_group_block_read((const __global uint *)((TW) + 16u)); \
+        } else if (TRELLIS_K2 == 6u && (WC) == 24u) {                              \
+            (W0) = intel_sub_group_block_read((const __global uint *)(TW));        \
+            (W1) = (LANE) < 8u ? (TW)[16u + (LANE)] : 0u;                          \
+        } else if (TRELLIS_K2 == 4u && (WC) == 16u) {                              \
+            (W0) = intel_sub_group_block_read((const __global uint *)(TW));        \
+            (W1) = 0u;                                                             \
+        } else {                                                                   \
+            (W0) = (LANE) < (WC) ? (TW)[(LANE)] : 0u;                              \
+            (W1) = ((LANE) + 16u) < (WC) ? (TW)[(LANE) + 16u] : 0u;                \
+        }                                                                          \
+    } while (0)
+#else
+#define TRELLIS_TILE_WORDS(TW, LANE, WC, W0, W1)                                   \
+    do {                                                                           \
+        (W0) = (LANE) < (WC) ? (TW)[(LANE)] : 0u;                                  \
+        (W1) = ((LANE) + 16u) < (WC) ? (TW)[(LANE) + 16u] : 0u;                    \
+    } while (0)
+#endif
+
+// Tile word `q`, fetched per half across the sub-group.
+static inline uint tword(uint q, uint w0, uint w1) {
+    uint lo = sub_group_shuffle(w0, q & 15u);
+    uint hi = sub_group_shuffle(w1, q & 15u);
+    return q < 16u ? lo : hi;
+}
+
+#define TRELLIS_WORD(Q, W0, W1) tword((Q), (W0), (W1))
+
+// Narrowed weights of two states, dispatched by compile-time `BOOK`.
+#define TRELLIS_TWO_BY_BOOK(BOOK, V0, V1, ST0, ST1)            \
+    do {                                                       \
+        if ((BOOK) == BOOK_MCG) {                              \
+            TRELLIS_TWO_MCG(V0, V1, ST0, ST1);                 \
+        } else if ((BOOK) == BOOK_PMCGX) {                     \
+            TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1);               \
+        } else if ((BOOK) == BOOK_MUL1) {                      \
+            (V0) = tmul1_fast(ST0);                            \
+            (V1) = tmul1_fast(ST1);                            \
+        } else if ((BOOK) == BOOK_PMUL1X_F16) {                \
+            (V0) = tpmul1x_f16_fast((ST0), 0u);                \
+            (V1) = tpmul1x_f16_fast((ST0), 1u);                \
+            (void)(ST1);                                       \
+        } else {                                               \
+            (V0) = tpmul1x_fast((ST0), 0u);                    \
+            (V1) = tpmul1x_fast((ST0), 1u);                    \
+            (void)(ST1);                                       \
+        }                                                      \
+    } while (0)
+
+// Decodes one weight of row `R` from the cached tile.
+#define TRELLIS_DEC(R, ODD, W0, W1, WC, STSH, BOOK, C, K2, OUT)              \
+    do {                                                                     \
+        uint s_ = tstart(tslot((R), (C)), (K2), (BOOK));                     \
+        uint q_ = s_ >> 5u, sh_ = s_ & 31u;                                  \
+        uint qn_ = (q_ + 1u == (WC)) ? 0u : q_ + 1u;                         \
+        uint wa_ = TRELLIS_WORD(q_, (W0), (W1));                             \
+        uint wb_ = TRELLIS_WORD(qn_, (W0), (W1));                            \
+        uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));   \
+        (OUT) = tweight(win_ >> (STSH), (ODD), (BOOK));                      \
+    } while (0)
+
+// Sums `kstripes` partials for one row block and writes output.
+static inline void trellis_reduce_row(
+    global const float *part,
+    global const float *svh,
+    global float *out,
+    ulong part_base,
+    ulong out_base,
+    uint n,
+    uint col_blk,
+    uint lane,
+    uint kstripes,
+    bool turned,
+    bool y_bf) {
+    float v[8];
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] = 0.0f;
+    }
+    for (uint s = 0u; s < kstripes; s++) {
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] += part[(part_base + s) * n + col_blk + 16u * i + lane];
+        }
+    }
+    if (turned) {
+        mix_wht128_reg(v);
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] *= svh[col_blk + 16u * i + lane];
+        }
+    }
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        tstoref(out, out_base + col_blk + 16u * i + lane, v[i], y_bf);
+    }
+}
+
 #endif

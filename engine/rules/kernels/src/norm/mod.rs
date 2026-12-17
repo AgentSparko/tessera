@@ -128,6 +128,57 @@ impl RowCfg {
     }
 }
 
+/// Shared launch geometry and forms for row-wise RMS norm kernels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowBase {
+    pub lanes: usize,
+    pub rows: usize,
+    pub width: usize,
+    pub eps: f32,
+    pub weighted: bool,
+    pub plus_one: bool,
+    pub w_groups: u32,
+    pub block: bool,
+    pub warps: u32,
+    pub cache_trips: u32,
+    pub ahead: u32,
+    pub w_form: &'static dyn Stored,
+    pub out_form: &'static dyn Stored,
+}
+
+impl RowBase {
+    pub(crate) fn spec(self, x_form: &'static dyn Stored) -> lane_norm::RowSpec {
+        lane_norm::RowSpec::base(
+            self.lanes,
+            self.width,
+            self.block,
+            self.warps,
+            self.cache_trips,
+            self.ahead,
+            x_form,
+            self.w_form,
+            self.out_form,
+            self.weighted,
+        )
+    }
+
+    pub(crate) fn tag(self) -> String {
+        let tag = lane_norm::row_tag(
+            self.width,
+            self.block,
+            self.warps,
+            self.cache_trips,
+            self.ahead,
+            self.lanes,
+        );
+        if self.w_groups > 1 {
+            format!("{tag}_g{}", self.w_groups)
+        } else {
+            tag
+        }
+    }
+}
+
 /// Peels an unshared `Reshape -> Slice` per row.
 pub(crate) fn peel_row_slice(
     tree: &Tree,
