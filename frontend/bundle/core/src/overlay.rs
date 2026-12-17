@@ -86,7 +86,7 @@ pub fn apply_overlays(
             .collect()
     })?;
     if !planned.graph_ops.is_empty() {
-        bundle.graph = tessera_engine::apply_overlays(&bundle.graph, &planned.graph_ops)?;
+        bundle.graph = tessera_overlay::apply_overlays(&bundle.graph, &planned.graph_ops)?;
     }
     bundle.pins = Some(planned.pins.clone());
     bundle.weights = match bundle.weights {

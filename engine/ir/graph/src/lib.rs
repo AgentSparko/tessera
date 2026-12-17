@@ -7,14 +7,12 @@ mod json;
 mod node;
 mod numerics;
 mod ops;
-mod overlay;
 mod own;
 mod parts;
 mod regions;
 mod scalar;
 mod select;
 mod shard;
-mod split;
 mod stages;
 mod trim;
 mod types;
@@ -30,7 +28,6 @@ pub use node::{
     Region, Role, Row, Select, SparseIndex, Ssm, View, Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};
-pub use overlay::{GraphOverlay, apply_overlays};
 pub use own::{own_rows, own_rows_attn};
 pub use parts::Parts;
 pub use regions::{Number, body_hash, cut, cut_region, name_region, tap, value};
@@ -39,7 +36,6 @@ pub use shard::{
     DEFAULT_MIN_GATHER_ELEMS, MoeShard, Sharded, Shares, Whole, adopt_split, coalesce_moe_sums,
     shard, shard_aligned, shard_mode, shard_with,
 };
-pub use split::{HALF_ROWS, split_batch};
 pub use stages::{Lower, Pin, STAGES, Stage, Takes};
 pub use trim::trim;
 pub use types::{DType, EpPart, Outer, Placement, TensorType};

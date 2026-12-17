@@ -420,7 +420,7 @@ fn tapped_own_rows() {
         .unwrap();
         for g in [
             sh.graph.clone(),
-            tessera_graph::split_batch(&sh.graph, 0).unwrap(),
+            tessera_engine::split_batch(&sh.graph, 0).unwrap(),
         ] {
             let plain = tessera_graph::own_rows(&g).unwrap();
             let attn = tessera_graph::own_rows_attn(&g).unwrap();

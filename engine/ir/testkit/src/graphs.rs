@@ -20,7 +20,7 @@ pub use crate::mixers::{
 };
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
 pub use crate::norm_gate::{NormGate, PostGateNorm, norm_gate, post_gate_norm};
-pub use crate::picked::{PickedRows, picked_ffn, picked_rows, push_picked_entry};
+pub use crate::picked::{PickedRows, picked_ffn, picked_rows, push_picked_entry, push_typed};
 pub use crate::route::{Bias, Gates, Route, WideTopK, route, wide_top_k};
 pub use crate::shared_mlp::{MlpPart, SharedMlp, shared_mlp};
 use tessera_graph::DimName::*;

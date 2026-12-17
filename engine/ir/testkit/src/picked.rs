@@ -4,8 +4,8 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
-    Row, Select, Shape, Stage, TensorType, View, Weight,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Numerics, Op, Output, PathSeg, Port,
+    Role, Row, Select, Shape, Stage, TensorType, View, Weight, infer,
 };
 use tessera_trace::{Linears, Model, Weights};
 
@@ -19,6 +19,16 @@ pub fn push_picked_entry(g: &mut Graph, x: Port, ids: Port, out: NodeId) {
             node: out,
         }],
     });
+}
+
+/// Appends `op` over `args`, typed by the rules.
+pub fn push_typed(g: &mut Graph, op: Op, args: &[NodeId]) -> NodeId {
+    let tys: Vec<&TensorType> = args.iter().map(|a| &g.node(*a).ty).collect();
+    let ty = infer(g, &op, &tys).expect("typed node");
+    let numerics = op.reduces().then(Numerics::default);
+    let id = push_node(g, op, args.to_vec(), ty);
+    g.nodes[id.0 as usize].numerics = numerics;
+    id
 }
 
 /// Picked expert matmuls over ids, gated and rotated or plain.

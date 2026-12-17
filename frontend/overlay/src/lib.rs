@@ -1,5 +1,8 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
+mod graph;
+#[cfg(test)]
+mod graph_test;
 mod keys;
 pub mod merge;
 mod offer;
@@ -7,6 +10,7 @@ mod offer;
 mod overlay_test;
 mod spec;
 
+pub use graph::{GraphOverlay, apply_overlays};
 pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, scatter};
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
@@ -18,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, File, Offer, Slice, Torch};
 use tessera_engine::form::F32_FORM;
-use tessera_engine::{Graph, GraphOverlay, PathSeg, Pins};
+use tessera_engine::{Graph, PathSeg, Pins};
 
 pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 

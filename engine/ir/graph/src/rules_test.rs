@@ -57,6 +57,18 @@ fn add() -> Op {
     Op::Row(Row(vec![Stage::Add]))
 }
 
+/// Causal attention over whole sequences, scale 0.5.
+const PLAIN: Attend = Attend {
+    mask: Mask::Causal,
+    scale: 0.5,
+    picked: false,
+    ragged: false,
+    sinks: false,
+    rel_bias: false,
+    tree: false,
+    slot_bias: false,
+};
+
 #[test]
 fn broadcast_split_axes() {
     let x = f32s([Rows, Ffn], Placement::split(1));
@@ -115,18 +127,7 @@ fn reshape_keeps_split_axis() {
 fn decode_and_constants() {
     let q = f32s([Seqs, Rows, Heads, HeadDim], Replicated);
     let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
-    let attend = |scale| {
-        Op::Attend(Attend {
-            mask: Mask::Causal,
-            scale,
-            picked: false,
-            ragged: false,
-            sinks: false,
-            rel_bias: false,
-            tree: false,
-            slot_bias: false,
-        })
-    };
+    let attend = |scale| Op::Attend(Attend { scale, ..PLAIN });
     let tys = vec![q.clone(), kv.clone(), kv.clone()];
     assert!(result(tys.clone(), attend(0.5)).is_ok());
     let err = result(tys, attend(f32::INFINITY)).unwrap_err();
@@ -186,14 +187,8 @@ fn picks_by_index() {
     let q = f32s([Seqs, Rows, Heads, HeadDim], Replicated);
     let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
     let attend = Op::Attend(Attend {
-        mask: Mask::Causal,
-        scale: 0.5,
         picked: true,
-        ragged: false,
-        sinks: false,
-        rel_bias: false,
-        tree: false,
-        slot_bias: false,
+        ..PLAIN
     });
     let tys = vec![q, kv.clone(), kv];
     assert_eq!(placed(tys.clone(), attend.clone()), Err(ErrorKind::Arity));
@@ -210,13 +205,8 @@ fn ragged_causal() {
     let attend = |mask| {
         Op::Attend(Attend {
             mask,
-            scale: 0.5,
-            picked: false,
             ragged: true,
-            sinks: false,
-            rel_bias: false,
-            tree: false,
-            slot_bias: false,
+            ..PLAIN
         })
     };
     assert!(result(tys.clone(), attend(Mask::Causal)).is_ok());
@@ -308,14 +298,9 @@ fn attend_sinks_infer() {
     let by = TensorType::new([Rows], DType::U32);
     let sinks = f32s([Heads], Replicated);
     let op = Op::Attend(Attend {
-        mask: Mask::Causal,
-        scale: 0.5,
-        picked: false,
         ragged: true,
         sinks: true,
-        rel_bias: false,
-        tree: false,
-        slot_bias: false,
+        ..PLAIN
     });
     let tys = vec![
         q.clone(),
@@ -351,13 +336,10 @@ fn biased(sinks: TensorType, win: DimName) -> (Vec<TensorType>, Op) {
     let rel = f32s([Rows, Heads, win], Replicated);
     let op = Op::Attend(Attend {
         mask: Mask::Back(2),
-        scale: 0.5,
-        picked: false,
         ragged: true,
         sinks: true,
         rel_bias: true,
-        tree: false,
-        slot_bias: false,
+        ..PLAIN
     });
     (vec![q, kv.clone(), kv, by.clone(), by, sinks, rel], op)
 }
@@ -396,14 +378,9 @@ fn attend_bias_infer() {
     // Whole sequences carry one sink per query head.
     let q = f32s([Seqs, Context, Heads, HeadDim], Replicated);
     let whole = Op::Attend(Attend {
-        mask: Mask::Causal,
-        scale: 0.5,
-        picked: false,
-        ragged: false,
         sinks: true,
         rel_bias: true,
-        tree: false,
-        slot_bias: false,
+        ..PLAIN
     });
     let sinks = f32s([Seqs, Context, Heads], Replicated);
     let rel = f32s([Seqs, Context, Heads, Ffn], Replicated);
@@ -466,13 +443,10 @@ fn slot_bias_infer() {
             } else {
                 Mask::Causal
             },
-            scale: 0.5,
-            picked: false,
             ragged: !packed,
-            sinks: false,
-            rel_bias: false,
             tree,
             slot_bias: true,
+            ..PLAIN
         })
     };
     let ragged = op(false, false);

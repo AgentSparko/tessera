@@ -1,11 +1,10 @@
 //! Splits a step graph into two microbatches for comm/compute overlap.
 
-use crate::dims::{Dim, DimExpr, DimName, Shape, Size};
-use crate::infer::{ErrorKind, infer};
-use crate::node::{Composite, EntryKind, Graph, Node, NodeId, Op, Region, View};
-use crate::types::{DType, TensorType};
-use crate::verify::{VerifyError, verify};
 use DimName::Rows;
+use tessera_graph::{
+    Composite, DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Node, NodeId, Op, Region,
+    Shape, Size, TensorType, TypeError, VerifyError, View, infer, verify,
+};
 
 /// Half the batch row count for two-microbatch execution.
 pub const HALF_ROWS: DimName = DimName::named("HalfRows");
@@ -13,7 +12,10 @@ pub const HALF_ROWS: DimName = DimName::named("HalfRows");
 fn err(node: Option<u32>, message: String) -> VerifyError {
     VerifyError {
         node,
-        error: ErrorKind::Shape.err(message),
+        error: TypeError {
+            kind: ErrorKind::Shape,
+            message,
+        },
     }
 }
 

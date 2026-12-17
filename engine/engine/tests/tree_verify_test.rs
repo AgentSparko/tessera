@@ -142,9 +142,9 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
 
 #[test]
 fn mla_tree_shards() {
+    use tessera_engine::split_batch;
     use tessera_graph::{
-        EntryKind, MoeShard, Parts, Role, own_rows, own_rows_attn, shard_mode, split_batch, trim,
-        verify,
+        EntryKind, MoeShard, Parts, Role, own_rows, own_rows_attn, shard_mode, trim, verify,
     };
     let (parts, all) = (Parts::even(2), |_: u32, _: &[usize], _: usize, _: usize| {
         true

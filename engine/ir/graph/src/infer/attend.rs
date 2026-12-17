@@ -454,13 +454,6 @@ pub(crate) fn hca(g: &Graph, h: Hca, a: &[&TensorType]) -> Result<TensorType, Ty
     Ok(q.clone())
 }
 
-fn scaled_dim(d: &DimExpr, ratio: u32) -> DimExpr {
-    DimExpr::Mul(
-        Box::new(d.clone()),
-        Box::new(DimExpr::Const(u64::from(ratio))),
-    )
-}
-
 /// Validates softmax-gated KV pooling in forward or ragged mode.
 pub(crate) fn pool_kv(g: &Graph, p: PoolKv, a: &[&TensorType]) -> Result<TensorType, TypeError> {
     finite(p.eps, "pool_kv norm eps")?;
@@ -526,7 +519,7 @@ pub(crate) fn cache_comp(
         && kept.rank() == 3
         && same(
             &g.dims,
-            &scaled_dim(&kept.shape.0[2], c.ratio),
+            &(kept.shape.0[2].clone() * u64::from(c.ratio)),
             &rows.shape.0[1],
         )?;
     need(fits, ErrorKind::Shape, || {
@@ -564,7 +557,7 @@ pub(crate) fn sparse_index(
         && if s.ragged {
             same(
                 &g.dims,
-                &scaled_dim(&k.shape.0[2], s.ratio),
+                &(k.shape.0[2].clone() * u64::from(s.ratio)),
                 &q.shape.0[lead + 1],
             )?
         } else {
@@ -637,7 +630,7 @@ pub(crate) fn dual_attend(
                 && same(&g.dims, &swa.shape.0[1], &comp.shape.0[1])?
                 && same(
                     &g.dims,
-                    &scaled_dim(&comp.shape.0[2], d.ratio),
+                    &(comp.shape.0[2].clone() * u64::from(d.ratio)),
                     &q.shape.0[dim_ax],
                 )?
         } else {

@@ -10,6 +10,7 @@ mod offload_test;
 mod scorer;
 #[cfg(test)]
 mod scorer_test;
+mod split;
 #[cfg(test)]
 mod step_graph_test;
 pub mod variants;
@@ -18,6 +19,7 @@ pub use lower::Lower;
 pub use model::{Model, ModelInput};
 pub use offload::diffusers_offload;
 pub use scorer::DenseScorer;
+pub use split::{HALF_ROWS, split_batch};
 use tessera_engine_hooks::{
     Error, context_bucket, lanes, resolve_engine, row_bucket, stored_device,
 };

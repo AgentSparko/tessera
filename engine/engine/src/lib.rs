@@ -54,7 +54,7 @@ pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::{
-    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload,
+    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload, split_batch,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
@@ -97,9 +97,10 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
+pub use tessera_graph as graph;
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, GraphOverlay, MoeShard, Op, Outer,
-    Parts, PathSeg, Placement, Role, Shape, apply_overlays, layers, same_text, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, MoeShard, Op, Outer, Parts, PathSeg,
+    Placement, Role, Shape, layers, same_text, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;

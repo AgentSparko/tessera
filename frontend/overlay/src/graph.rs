@@ -1,16 +1,10 @@
 //! Graph-level low-rank and spectral overlays on matmul weights.
 
-#[cfg(test)]
-mod overlay_test;
-
-use crate::dims::{DimExpr, Shape};
-use crate::infer::{ErrorKind, infer, need, poly};
-use crate::node::{Graph, Node, NodeId, Op, PathSeg, Row, Weight};
-use crate::numerics::Numerics;
-use crate::stages::Stage;
-use crate::types::{Placement, TensorType};
-use crate::verify::{VerifyError, verify};
 use std::collections::HashMap;
+use tessera_engine::graph::{
+    DType, DimExpr, ErrorKind, Graph, Node, NodeId, Numerics, Op, PathSeg, Placement, Row, Shape,
+    Stage, TensorType, TypeError, VerifyError, Weight, infer, verify,
+};
 
 /// One graph-level low-rank or spectral overlay on a matmul weight.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,26 +69,29 @@ fn push_branch(
     push_node(out, row, vec![delta, base], None)
 }
 
+/// A graph-level error of `kind`.
+fn top(kind: ErrorKind, message: String) -> VerifyError {
+    let error = TypeError { kind, message };
+    VerifyError { node: None, error }
+}
+
 /// Fixed `[N, K]` dimensions of a 2D weight in `g`.
 fn weight_dims(g: &Graph, weight: u32) -> Result<[u64; 2], VerifyError> {
-    let top = |error| VerifyError { node: None, error };
+    use ErrorKind::{Reference, Shape};
     let w = g
         .weights
         .get(weight as usize)
-        .ok_or_else(|| top(ErrorKind::Reference.err(format!("overlay weight {weight} missing"))))?;
-    need(w.ty.shape.rank() == 2, ErrorKind::Shape, || {
-        format!("overlay weight {weight} is not 2D")
-    })
-    .map_err(top)?;
-    let n = poly(&g.dims, &w.ty.shape.0[0])
-        .map_err(top)?
-        .as_const()
-        .ok_or_else(|| top(ErrorKind::Shape.err(format!("weight {weight} N not constant"))))?;
-    let k = poly(&g.dims, &w.ty.shape.0[1])
-        .map_err(top)?
-        .as_const()
-        .ok_or_else(|| top(ErrorKind::Shape.err(format!("weight {weight} K not constant"))))?;
-    Ok([n, k])
+        .ok_or_else(|| top(Reference, format!("overlay weight {weight} missing")))?;
+    if w.ty.shape.rank() != 2 {
+        return Err(top(Shape, format!("overlay weight {weight} is not 2D")));
+    }
+    let size = |axis: usize, name: &str| {
+        let p = w.ty.shape.0[axis].poly(&g.dims);
+        let p = p.map_err(|d| top(Reference, format!("undeclared dimension {d:?}")))?;
+        p.as_const()
+            .ok_or_else(|| top(Shape, format!("weight {weight} {name} not constant")))
+    };
+    Ok([size(0, "N")?, size(1, "K")?])
 }
 
 /// Appends one overlay weight entry to `out.weights`.
@@ -108,7 +105,7 @@ fn push_weight(out: &mut Graph, base: &[PathSeg], slot: u32, field: &str, dims: 
         path,
         ty: TensorType {
             shape: Shape(vec![DimExpr::Const(dims[0]), DimExpr::Const(dims[1])]),
-            dtype: crate::DType::F32,
+            dtype: DType::F32,
             placement: Placement::Replicated,
         },
     });
@@ -120,7 +117,6 @@ pub fn apply_overlays(g: &Graph, overlays: &[GraphOverlay]) -> Result<Graph, Ver
     if overlays.is_empty() {
         return Ok(g.clone());
     }
-    let top = |error| VerifyError { node: None, error };
     let mut out = Graph {
         version: g.version,
         dims: g.dims.clone(),
@@ -167,11 +163,13 @@ pub fn apply_overlays(g: &Graph, overlays: &[GraphOverlay]) -> Result<Graph, Ver
                 )
             }
         };
-        need(rank > 0, ErrorKind::Value, || "overlay rank is 0".into()).map_err(top)?;
-        need(coeff.is_finite(), ErrorKind::Value, || {
-            format!("overlay scale {coeff} is not finite")
-        })
-        .map_err(top)?;
+        if rank == 0 {
+            return Err(top(ErrorKind::Value, "overlay rank is 0".into()));
+        }
+        if !coeff.is_finite() {
+            let message = format!("overlay scale {coeff} is not finite");
+            return Err(top(ErrorKind::Value, message));
+        }
         let slot = by_weight.get(&w).map_or(0, Vec::len) as u32;
         let base_path = g.weights[w as usize].path.clone();
         let first = push_weight(&mut out, &base_path, slot, names[0], d1);

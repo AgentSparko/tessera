@@ -188,7 +188,9 @@ fn wide_glm53() -> tessera_graph::Graph {
 
 #[test]
 fn split_batch_overlaps_glm53() {
-    use tessera_graph::{DimName, HALF_ROWS, Parts, shard, split_batch, trim};
+    use crate::split_batch;
+    use tessera_engine_forward::HALF_ROWS;
+    use tessera_graph::{DimName, Parts, shard, trim};
     use tessera_lower::{Cluster, Device, lower};
     use tessera_run_device::testing::host;
     let base = trim(&wide_glm53(), 0).unwrap();
