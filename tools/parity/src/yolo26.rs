@@ -131,6 +131,61 @@ fn check_golden(tag: &str, got: &[Tensor], want_b: &[f32], want_s: &[f32]) {
     );
 }
 
+fn golden_inputs(path: &Path) -> Vec<Tensor> {
+    let pixels: Vec<f32> = read_f32s(path).into_iter().map(|v| v / 255.0).collect();
+    let mut inputs: Vec<Tensor> = spatial_ids(640, 640)
+        .tables
+        .into_iter()
+        .map(|(sh, data)| Tensor::u32(sh, data))
+        .collect();
+    inputs.push(Tensor::f32(vec![1, 640 * 640, 3], pixels));
+    inputs
+}
+
+fn open_pair(
+    graph: Graph,
+    pins: Pins,
+    weights: &[Weight],
+    cpu_backend: Pick,
+) -> (Model, Option<Model>) {
+    let recipe = Recipe {
+        pins: pins.activations(F32_FORM).kept(F32_FORM),
+        ..Recipe::default()
+    };
+    let cpu_s = Settings {
+        backend: cpu_backend,
+        ..Settings::default()
+    };
+    let cpu = Model::open_loaded(
+        graph.clone(),
+        &recipe,
+        &cpu_s,
+        weights,
+        &Progress::default(),
+    )
+    .unwrap();
+    let gpu = gpu_settings()
+        .map(|gs| Model::open_loaded(graph, &recipe, &gs, weights, &Progress::default()).unwrap());
+    (cpu, gpu)
+}
+
+fn run_pair(
+    tag: &str,
+    cpu: &mut Model,
+    gpu: &mut Option<Model>,
+    inputs: &[Tensor],
+    check: impl Fn(&str, &[Tensor]),
+) -> (Vec<Tensor>, Option<Vec<Tensor>>) {
+    let got_cpu = cpu.run(inputs).unwrap();
+    check(&format!("{tag} cpu ({})", cpu.device()), &got_cpu);
+    let got_gpu = gpu.as_mut().map(|g| {
+        let got = g.run(inputs).unwrap();
+        check(&format!("{tag} gpu ({})", g.device()), &got);
+        got
+    });
+    (got_cpu, got_gpu)
+}
+
 /// Verifies `yolo26n.pt` and `yolo26m.pt` against Ultralytics PyTorch tensors.
 #[allow(clippy::disallowed_methods)]
 pub fn golden_parity() {
@@ -138,65 +193,22 @@ pub fn golden_parity() {
         return;
     };
     let root = Path::new(&dir);
-    let pixels: Vec<f32> = read_f32s(&root.join("bus_lb_rgb.f32"))
-        .into_iter()
-        .map(|v| v / 255.0)
-        .collect();
-    let mut inputs: Vec<Tensor> = spatial_ids(640, 640)
-        .tables
-        .into_iter()
-        .map(|(sh, data)| Tensor::u32(sh, data))
-        .collect();
-    inputs.push(Tensor::f32(vec![1, 640 * 640, 3], pixels));
+    let inputs = golden_inputs(&root.join("bus_lb_rgb.f32"));
 
     for name in ["yolo26n", "yolo26m"] {
         let pt = root.join(format!("{name}.pt"));
         let want_b = read_f32s(&root.join(format!("{name}_boxes.f32")));
         let want_s = read_f32s(&root.join(format!("{name}_scores.f32")));
         let loaded = tessera_bundle::family::yolo26::load(&pt, 640, Some("f32")).unwrap();
-        let recipe = Recipe {
-            pins: loaded.pins.activations(F32_FORM).kept(F32_FORM),
-            ..Recipe::default()
-        };
-
-        let cpu_settings = Settings {
-            backend: Pick::Cpu,
-            ..Settings::default()
-        };
-        let mut cpu = Model::open_loaded(
-            loaded.graph.clone(),
-            &recipe,
-            &cpu_settings,
-            &loaded.weights,
-            &Progress::default(),
-        )
-        .unwrap();
+        let (mut cpu, mut gpu) = open_pair(loaded.graph, loaded.pins, &loaded.weights, Pick::Cpu);
         assert!(!cpu.interpreted());
-        let got_cpu = cpu.run(&inputs).unwrap();
-        check_golden(
-            &format!("{name} cpu ({})", cpu.device()),
-            &got_cpu,
-            &want_b,
-            &want_s,
-        );
-
-        if let Some(gs) = gpu_settings() {
-            let mut gpu = Model::open_loaded(
-                loaded.graph,
-                &recipe,
-                &gs,
-                &loaded.weights,
-                &Progress::default(),
-            )
-            .unwrap();
-            assert!(!gpu.interpreted());
-            let got_gpu = gpu.run(&inputs).unwrap();
-            check_golden(
-                &format!("{name} gpu ({})", gpu.device()),
-                &got_gpu,
-                &want_b,
-                &want_s,
-            );
+        if let Some(g) = gpu.as_ref() {
+            assert!(!g.interpreted());
+        }
+        let (got_cpu, got_gpu) = run_pair(name, &mut cpu, &mut gpu, &inputs, |t, got| {
+            check_golden(t, got, &want_b, &want_s);
+        });
+        if let Some(got_gpu) = got_gpu {
             let cg_b = max_abs_diff(got_cpu[0].floats().unwrap(), got_gpu[0].floats().unwrap());
             let cg_s = max_abs_diff(got_cpu[1].floats().unwrap(), got_gpu[1].floats().unwrap());
             eprintln!("{name} cpu-vs-gpu: box={cg_b:.3e} score={cg_s:.3e}");
@@ -301,66 +313,19 @@ pub fn pose_yoloe_golden() {
         return;
     };
     let root = Path::new(&dir);
-    let pixels: Vec<f32> = read_f32s(Path::new("/tmp/yolo26_cache/bus_lb_rgb.f32"))
-        .into_iter()
-        .map(|v| v / 255.0)
-        .collect();
-    let mut base_inputs: Vec<Tensor> = spatial_ids(640, 640)
-        .tables
-        .into_iter()
-        .map(|(sh, data)| Tensor::u32(sh, data))
-        .collect();
-    base_inputs.push(Tensor::f32(vec![1, 640 * 640, 3], pixels));
+    let base_inputs = golden_inputs(Path::new("/tmp/yolo26_cache/bus_lb_rgb.f32"));
 
     // 1. Pose26 (`yolo26s-pose.pt`)
     let loaded =
         tessera_bundle::family::yolo26::load(&root.join("yolo26s-pose.pt"), 640, Some("f32"))
             .unwrap();
-    let recipe = Recipe {
-        pins: loaded.pins.activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
     let want_b = read_f32s(&root.join("pose26s_boxes.f32"));
     let want_s = read_f32s(&root.join("pose26s_scores.f32"));
     let want_k = read_f32s(&root.join("pose26s_kpts.f32"));
-    let cpu_s = Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    };
-    let mut cpu = Model::open_loaded(
-        loaded.graph.clone(),
-        &recipe,
-        &cpu_s,
-        &loaded.weights,
-        &Progress::default(),
-    )
-    .unwrap();
-    let got_cpu = cpu.run(&base_inputs).unwrap();
-    check_pose_golden(
-        &format!("pose26s cpu ({})", cpu.device()),
-        &got_cpu,
-        &want_b,
-        &want_s,
-        &want_k,
-    );
-    if let Some(gs) = gpu_settings() {
-        let mut gpu = Model::open_loaded(
-            loaded.graph,
-            &recipe,
-            &gs,
-            &loaded.weights,
-            &Progress::default(),
-        )
-        .unwrap();
-        let got_gpu = gpu.run(&base_inputs).unwrap();
-        check_pose_golden(
-            &format!("pose26s gpu ({})", gpu.device()),
-            &got_gpu,
-            &want_b,
-            &want_s,
-            &want_k,
-        );
-    }
+    let (mut cpu, mut gpu) = open_pair(loaded.graph, loaded.pins, &loaded.weights, Pick::Host);
+    run_pair("pose26s", &mut cpu, &mut gpu, &base_inputs, |t, got| {
+        check_pose_golden(t, got, &want_b, &want_s, &want_k);
+    });
 
     // 2. YOLOE-26L (`yoloe-26l-seg.pt` + `mobileclip2_b.ts`) for 14 home-ops & 4 ad-hoc labels.
     let loaded =
@@ -369,33 +334,12 @@ pub fn pose_yoloe_golden() {
     let Yolo26Variant::Yoloe(head) = loaded.variant else {
         panic!("expected YOLOE variant");
     };
-    let recipe = Recipe {
-        pins: loaded.pins.activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
     let clip_s = Settings {
         backend: Pick::Cpu,
         ..Settings::default()
     };
     let mut clip = MobileClip2::open(&root.join("mobileclip2_b.ts"), None, &clip_s).unwrap();
-    let mut cpu = Model::open_loaded(
-        loaded.graph.clone(),
-        &recipe,
-        &cpu_s,
-        &loaded.weights,
-        &Progress::default(),
-    )
-    .unwrap();
-    let mut gpu = gpu_settings().map(|gs| {
-        Model::open_loaded(
-            loaded.graph,
-            &recipe,
-            &gs,
-            &loaded.weights,
-            &Progress::default(),
-        )
-        .unwrap()
-    });
+    let (mut cpu, mut gpu) = open_pair(loaded.graph, loaded.pins, &loaded.weights, Pick::Host);
     let sets: [(&str, &[&str]); 2] = [
         (
             "14",
@@ -432,22 +376,13 @@ pub fn pose_yoloe_golden() {
         }
         let want_b = read_f32s(&root.join(format!("yoloe26l_{tag}_boxes.f32")));
         let want_s = read_f32s(&root.join(format!("yoloe26l_{tag}_scores.f32")));
-        let got_cpu = cpu.run(&inputs).unwrap();
-        check_golden(
-            &format!("yoloe26l_{tag} cpu ({})", cpu.device()),
-            &got_cpu,
-            &want_b,
-            &want_s,
+        run_pair(
+            &format!("yoloe26l_{tag}"),
+            &mut cpu,
+            &mut gpu,
+            &inputs,
+            |t, got| check_golden(t, got, &want_b, &want_s),
         );
-        if let Some(gpu) = gpu.as_mut() {
-            let got_gpu = gpu.run(&inputs).unwrap();
-            check_golden(
-                &format!("yoloe26l_{tag} gpu ({})", gpu.device()),
-                &got_gpu,
-                &want_b,
-                &want_s,
-            );
-        }
     }
 }
 

@@ -1,9 +1,7 @@
 //! Hub weights through a local model-loader, read in place.
 
 use crate::dense;
-use crate::hub::{
-    Files, choose, components, header_only, index, is_exlr8, sole_manifest, wanted_file,
-};
+use crate::hub::{Files, header_only, select_files};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
@@ -758,38 +756,14 @@ pub(crate) fn snapshot(
         .map(|f| (f.path.as_str(), f.size))
         .collect();
     let dir = store.dir();
-    let (read, want) = if let Some(target) = file {
-        (Manifest::default(), wanted_file(&names, target)?)
-    } else {
-        let exlr8 = is_exlr8(&names);
-        let picked = match (exlr8, manifest) {
-            (false, _) => None,
-            (true, Some(name)) => Some(name),
-            (true, None) => sole_manifest(&names),
-        };
-        let read = match picked {
-            Some(name) => read_manifest(&mut job, (repo, name), (&names, &sizes), &dir)?,
-            None => Manifest::default(),
-        };
-        let folders = match index(&names) {
-            Some(file) => Some(components(&dir.join(file))?),
-            None => None,
-        };
-        if exlr8 {
-            dense::validate_overrides(&names, read.dense_overrides())
-                .map_err(|e| Error::Http(repo.into(), e))?;
-            dense::validate_ple(&names, read.ple_overrides())
-                .map_err(|e| Error::Http(repo.into(), e))?;
-        }
-        let want = choose(
-            &names,
-            width,
-            picked.or(manifest),
-            &read,
-            (folders.as_deref(), draft),
-        );
-        (read, want)
-    };
+    let (read, want) = select_files(
+        repo,
+        &names,
+        &dir,
+        (width, manifest, file, draft),
+        |_| Ok(()),
+        |name| read_manifest(&mut job, (repo, name), (&names, &sizes), &dir),
+    )?;
     if !want.iter().all(|name| safe_path(name)) {
         return Err(Error::Source(repo.into(), "unsafe file path in repository"));
     }
