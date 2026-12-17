@@ -85,7 +85,7 @@ jobs:
           client-id: ${{ secrets.CI_GATE_APP_ID }}
           private-key: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
       - if: steps.meta.outputs.post_comment == 'true'
-        uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+        uses: kindlingai/tessera-stickler@596290c6844d3ea5f1544e281efba9bf7c58ab3f # tessera-stickler#70
         with:
           include: none
       # A rerun keeps the artifacts of earlier attempts under the same

@@ -138,7 +138,7 @@ jobs:
           tools/scripts/install-test.sh
           tools/scripts/release-check-test.sh
       - id: stickler
-        uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+        uses: kindlingai/tessera-stickler@596290c6844d3ea5f1544e281efba9bf7c58ab3f # tessera-stickler#70
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -171,7 +171,7 @@ jobs:
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+      - uses: kindlingai/tessera-stickler@596290c6844d3ea5f1544e281efba9bf7c58ab3f # tessera-stickler#70
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -422,7 +422,7 @@ jobs:
 
   similarity:
     # Near-copies of code (stickler simcheck) on PRs with code, lint.toml, or
-    # allow.toml changes. Cache warming on main runs in simcheck-warm.yml.
+    # allow.toml changes. simcheck-warm.yml fills the embedding cache in R2.
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.similarity == 'true'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
@@ -434,10 +434,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+      - uses: kindlingai/tessera-stickler@596290c6844d3ea5f1544e281efba9bf7c58ab3f # tessera-stickler#70
         with:
           include: simcheck
           artifact-name: checks-simcheck
+          # Public read-only R2 endpoint (hardcoded so fork PRs work when vars.* are withheld).
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
 
   platforms:
     # The platform table and planned kernels against nvcc, cuobjdump, and

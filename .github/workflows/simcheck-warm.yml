@@ -1,7 +1,7 @@
 name: Simcheck warm
 
-# Periodically fills the near-copy embedding cache on main so pull requests
-# restore warm shards without blocking pushes to main.
+# Periodically fills the near-copy embedding cache in R2 from main, so pull
+# requests read warm shards from the public endpoint.
 on:
   schedule:
     - cron: '0 */2 * * *'
@@ -11,17 +11,26 @@ concurrency:
   group: simcheck-warm
   cancel-in-progress: true
 
-# actions: write deletes older simcheck2-* cache entries on main after save.
 permissions:
   contents: read
-  actions: write
 
 jobs:
   warm:
+    if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['simcheck-warm-warm'] || fromJSON(vars.RUNNERS_X64).default }}
+    # The main-only environment that holds the R2 write key.
+    environment: sccache-ci
+    # 20000 windows take about 32 minutes at 95 s per 1000 on 4 CPUs.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+      - uses: kindlingai/tessera-stickler@596290c6844d3ea5f1544e281efba9bf7c58ab3f # tessera-stickler#70
         with:
           include: simcheck
           artifact-name: checks-simcheck
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
+          simcheck-cache-endpoint: ${{ vars.SCCACHE_CI_R2_ENDPOINT }}
+          simcheck-cache-bucket: ${{ vars.SCCACHE_CI_BUCKET }}
+          simcheck-cache-access-key-id: ${{ secrets.SCCACHE_CI_R2_ACCESS_KEY_ID }}
+          simcheck-cache-secret-access-key: ${{ secrets.SCCACHE_CI_R2_SECRET_ACCESS_KEY }}
+          simcheck-warm-budget: '20000'
