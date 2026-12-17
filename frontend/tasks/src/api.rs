@@ -919,7 +919,8 @@ pub mod watch {
                     run.tokens.fetch_add(1, Relaxed);
                     let _ = run.first.set(Instant::now());
                 }
-                Step::Text { .. } => {
+                Step::Text { token, .. } => {
+                    run.tokens.fetch_max(*token, Relaxed);
                     let _ = run.first.set(Instant::now());
                 }
                 Step::Done {

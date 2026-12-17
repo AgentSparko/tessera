@@ -78,16 +78,13 @@ fn output_paths() {
 
 #[test]
 fn tokens_end_drop() {
+    let token = |id| Step::Token {
+        id,
+        text: "a".into(),
+    };
     let run = Arc::new(Run::new("chatcmpl-1", "/v1/chat/completions", "m", 3));
     let running = Running(run.clone());
-    assert!(running.step(&Step::Token {
-        id: 1,
-        text: "a".into()
-    }));
-    assert!(running.step(&Step::Token {
-        id: 2,
-        text: "b".into()
-    }));
+    assert!(running.step(&token(1)) && running.step(&token(2)));
     assert!(run.tokens() == 2 && run.first().is_some());
     let done = Step::Done {
         text: "ab".into(),
@@ -105,18 +102,18 @@ fn tokens_end_drop() {
 
     let early = Arc::new(Run::new("chatcmpl-2", "/v1/chat/completions", "m", 3));
     let r = Running(early.clone());
-    r.step(&Step::Token {
-        id: 1,
-        text: "a".into(),
-    });
+    r.step(&token(1));
     drop(r);
     assert_eq!(early.end().map(|(_, e)| e), Some(End::Early));
 
+    // Buffered text counts by the token it came from.
     let stopped = Arc::new(Run::new("chatcmpl-3", "/v1/chat/completions", "m", 3));
-    let r = Running(stopped.clone());
+    let (r, text) = (Running(stopped.clone()), |token| Step::Text {
+        token,
+        text: "a".into(),
+    });
+    assert!([1, 2, 2, 3].into_iter().all(|t| r.step(&text(t))));
+    assert_eq!(stopped.tokens(), 3);
     stopped.stop();
-    assert!(!r.step(&Step::Text {
-        token: 0,
-        text: "a".into()
-    }));
+    assert!(!r.step(&text(4)));
 }
