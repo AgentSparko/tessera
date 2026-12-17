@@ -19,9 +19,10 @@ mod base {
         concrete {
             t128: RFLASH_T128 = 128;
             t256: RFLASH_T256 = 256;
+            t512: RFLASH_T512 = 512;
             d256_bk: RFLASH_D256_BK = 32, knob 16..=32;
             d512_bk: RFLASH_D512_BK = 32, knob 16..=32;
-            waves: RFLASH_WAVES = 0, knob 1..=16, unset;
+            waves: RFLASH_WAVES = 7, knob 0..=16;
         }
     }
 
@@ -30,7 +31,7 @@ mod base {
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["t128", "t256", "d256_bk", "d512_bk"]
+        &["t128", "t256", "t512", "d256_bk", "d512_bk", "waves"]
     }
 }
 
@@ -78,13 +79,11 @@ impl RocmFlashMma {
             128 => (64, 32, 128, 32_768),
             256 => {
                 let bk = self.tune.d256_bk();
-                let smem = if bk == 32 { 32_768 } else { 28_672 };
-                (32, bk, 128, smem)
+                (64, bk, 256, 4 * bk * 256)
             }
             _ => {
                 let bk = self.tune.d512_bk();
-                let smem = if bk == 32 { 65_536 } else { 57_344 };
-                (32, bk, 256, smem)
+                (64, bk, 512, 4 * bk * 512)
             }
         }
     }

@@ -18,6 +18,9 @@ namespace {
 #ifndef RFLASH_T256
 #define RFLASH_T256 256u
 #endif
+#ifndef RFLASH_T512
+#define RFLASH_T512 512u
+#endif
 #ifndef RFLASH_D256_BK
 #define RFLASH_D256_BK 32u
 #endif
@@ -78,6 +81,20 @@ TESSERA_FN rf_bf16 rf_frag(const u16 (&mat)[R][D], u32 row, u32 ks, u32 lane) {
     (void)lane;
     rf_u32x4 lo = *reinterpret_cast<const rf_u32x4*>(&mat[row][rf_swiz_d<D>(row, ks * 16u)]);
     rf_u32x4 hi = *reinterpret_cast<const rf_u32x4*>(&mat[row][rf_swiz_d<D>(row, ks * 16u + 8u)]);
+    return __builtin_bit_cast(
+        rf_bf16, rf_u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
+#endif
+}
+
+TESSERA_FN rf_bf16 rf_frag_glb(const u16* row_ptr, u32 ks, bool active, u32 lane) {
+    if (!active) return rf_bf16{};
+#if defined(__GFX12__)
+    rf_u32x4 v = *reinterpret_cast<const rf_u32x4*>(row_ptr + ks * 16u + prim::wmma_koff(lane));
+    return __builtin_bit_cast(rf_bf16, v);
+#else
+    (void)lane;
+    rf_u32x4 lo = *reinterpret_cast<const rf_u32x4*>(row_ptr + ks * 16u);
+    rf_u32x4 hi = *reinterpret_cast<const rf_u32x4*>(row_ptr + ks * 16u + 8u);
     return __builtin_bit_cast(
         rf_bf16, rf_u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
 #endif
@@ -273,13 +290,17 @@ template <u32 D, u32 BK, u32 DT>
 TESSERA_FN void rf_accum_v(
     rf_f32x8 o_acc[DT], float alpha, bool do_scale, const u16 (&s_vt)[D][BK],
     u32 dt_base, u32 nt, u32 lane, rf_bf16 pf) {
+    if (do_scale) {
 #pragma unroll
-    for (u32 dt = 0u; dt < DT; dt++) {
-        if (do_scale) {
+        for (u32 dt = 0u; dt < DT; dt++) {
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
         }
+    }
+#pragma unroll
+    for (u32 dt = 0u; dt < DT; dt++) {
         o_acc[dt] = prim::mma_bf16(o_acc[dt], rf_vf<D, BK>(s_vt, dt_base + dt, nt, lane), pf);
+        if ((dt & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
     }
 }
 
@@ -303,26 +324,13 @@ struct RfSmem {
     u16 s_vt[D][BK];
 };
 
-template <u32 D, u32 BK, u32 DW_CNT, bool UNION_SC>
+template <u32 D, u32 BK, u32 RG_CNT, u32 DW_CNT>
 struct RfSplitSmem {
-    u16 s_q[32u][D];
     union {
         u16 s_k[BK][D];
-        u16 s_vt[D][BK];
-    } kv;
-    float sc[2u][DW_CNT][BK / 16u][16u][16u];
-    TESSERA_FN float (&scores())[2u][DW_CNT][BK / 16u][16u][16u] { return sc; }
-};
-
-template <u32 D, u32 BK, u32 DW_CNT>
-struct RfSplitSmem<D, BK, DW_CNT, true> {
-    u16 s_q[32u][D];
-    union {
-        u16 s_k[BK][D];
-        u16 s_vt[D][BK];
-        float sc[2u][DW_CNT][BK / 16u][16u][16u];
-    } kv;
-    TESSERA_FN float (&scores())[2u][DW_CNT][BK / 16u][16u][16u] { return kv.sc; }
+        float sc[RG_CNT][DW_CNT][BK / 16u][16u][16u];
+    } ks;
+    u16 s_vt[D][BK];
 };
 
 template <u32 BQ, u32 BK, u32 D, u32 NT_K, u32 KS_CNT, bool NO_UNROLL>
@@ -349,6 +357,8 @@ TESSERA_FN void rf_qk_mma(rf_f32x8 (&acc)[NT_K], const u16 (&s_q)[BQ][D], const 
 }  // namespace
 
 #if RFLASH_D == 512
+#define RFLASH_THREADS RFLASH_T512
+#elif RFLASH_D == 256
 #define RFLASH_THREADS RFLASH_T256
 #else
 #define RFLASH_THREADS RFLASH_T128
@@ -410,37 +420,45 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
     }
     if (st.active) rf_store_out<DT>(ctx.oh + u64(st.my_row) * ctx.q_stride, o_acc, st.l_sum, half);
 #else
-    constexpr u32 BQ = 32u, DT = 8u, DW_CNT = D / 128u;
+    constexpr u32 BQ = 64u, RG_CNT = 4u, DT = 8u, DW_CNT = D / 128u;
     constexpr u32 BK = (D == 256u) ? RFLASH_D256_BK : RFLASH_D512_BK;
     constexpr u32 NT_K = BK / 16u;
-    constexpr u32 THREADS = (D == 256u) ? 128u : 256u;
-    constexpr bool UNION_SC = (BK == 32u);
-    alignas(16) __shared__ RfSplitSmem<D, BK, DW_CNT, UNION_SC> sm;
-    auto& sc_buf = sm.scores();
+    constexpr u32 THREADS = (D == 256u) ? 256u : 512u;
+    alignas(16) __shared__ RfSplitSmem<D, BK, RG_CNT, DW_CNT> sm;
     const u32 rg = warp / DW_CNT, dw = warp % DW_CNT;
     RfCtx<D, BQ, BK, THREADS> ctx;
     if (!ctx.init(q, k, v, out, queries, keys, past, heads, kv_heads, back, ahead, tid)) return;
-    ctx.stage_q(sm.s_q, tid);
 
     RfRowState st;
     st.init(ctx, rg * 16u + col16, half, scale, queries);
+    const u16* q_row = ctx.qh + u64(st.my_row) * ctx.q_stride;
     rf_f32x8 o_acc[DT];
     rf_zero<DT>(o_acc);
 
     for (u32 kb = ctx.kb_lo; kb < ctx.kb_hi; kb++) {
         const u32 k0 = kb * BK, kt = (k0 < keys) ? min(BK, keys - k0) : 0u;
-        ctx.stage_k(sm.kv.s_k, k0, kt, tid);
+        ctx.stage_k(sm.ks.s_k, k0, kt, tid);
+        ctx.stage_vt(sm.s_vt, k0, kt, tid);
         prim::lds_barrier();
 
         rf_f32x8 part[NT_K];
-        rf_qk_mma<BQ, BK, D, NT_K, 8u, true>(part, sm.s_q, sm.kv.s_k, st.q_local, col16, dw * 8u,
-                                             lane);
-        if constexpr (UNION_SC) prim::lds_barrier();
+        rf_zero<NT_K>(part);
+#pragma clang loop unroll(disable)
+        for (u32 ks = 0u; ks < DT; ks++) {
+            u32 k_sl = dw * DT + ks;
+            rf_bf16 qf = rf_frag_glb(q_row, k_sl, st.active, lane);
+#pragma unroll
+            for (u32 nt = 0u; nt < NT_K; nt++) {
+                rf_bf16 kf = rf_frag<BK, D>(sm.ks.s_k, nt * 16u + col16, k_sl, lane);
+                part[nt] = prim::mma_bf16(part[nt], kf, qf);
+            }
+        }
+        prim::lds_barrier();
 #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
-                sc_buf[rg][dw][nt][col16][prim::wmma_row(half, e)] = part[nt][e];
+                sm.ks.sc[rg][dw][nt][prim::wmma_row(half, e)][col16] = part[nt][e];
             }
         }
         prim::lds_barrier();
@@ -455,7 +473,7 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
                 u32 r = prim::wmma_row(half, e);
                 float v_sum = 0.0f;
 #pragma unroll
-                for (u32 dwi = 0u; dwi < DW_CNT; dwi++) v_sum += sc_buf[rg][dwi][nt][col16][r];
+                for (u32 dwi = 0u; dwi < DW_CNT; dwi++) v_sum += sm.ks.sc[rg][dwi][nt][r][col16];
                 v_sum *= st.sl;
                 if (masked) {
                     u32 kp = k0 + nt * 16u + r;
@@ -468,21 +486,12 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
         float m_safe = 0.0f;
         const float alpha = st.step_max(rm, m_safe);
         float rsum = 0.0f;
-        rf_bf16 pf[NT_K];
 #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
-            pf[nt] = rf_prob_frag(sv[nt], m_safe, st.sel0, st.sel1, rsum);
+            rf_bf16 pf = rf_prob_frag(sv[nt], m_safe, st.sel0, st.sel1, rsum);
+            rf_accum_v<D, BK, DT>(o_acc, alpha, nt == 0u, sm.s_vt, dw * DT, nt, lane, pf);
         }
         st.step_sum(alpha, rsum);
-        if constexpr (UNION_SC) prim::lds_barrier();
-
-        ctx.stage_vt(sm.kv.s_vt, k0, kt, tid);
-        prim::lds_barrier();
-
-#pragma unroll
-        for (u32 nt = 0u; nt < NT_K; nt++) {
-            rf_accum_v<D, BK, DT>(o_acc, alpha, nt == 0u, sm.kv.s_vt, dw * DT, nt, lane, pf[nt]);
-        }
         if (kb + 1u < ctx.kb_hi) prim::lds_barrier();
     }
     if (st.active) {
