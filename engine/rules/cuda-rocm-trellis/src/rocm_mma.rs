@@ -22,6 +22,7 @@ tessera_kernel_registry::knob_table! {
     kernel "rocm_trellis_mma";
     target_small = 80, knob 1..=1024;
     target_large = 96, knob 1..=1024;
+    target_large = 64, chip "gfx1151";
     narrow_rows = 4, knob 1..=16;
     split_cap = 8, knob 1..=64;
     pre_t256_min_groups = 40, knob 1..=1024;
@@ -30,6 +31,7 @@ tessera_kernel_registry::knob_table! {
     pre_full_grid = 64, knob 1..=1024;
     pre_sk_mid_base = 32, knob 1..=1024;
     prep_geglu = 1, knob 0..=1;
+    bf16_single_x = 1, knob 0..=1;
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
@@ -99,6 +101,8 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let ks = dtr_ks_for(tune, m, n, k);
     let tail = [
         (m < 33 && epi.mode != 0).then_some(("DTR_EPI", (epi.mode & 15) as usize)),
+        (m > 8 && m < 33 && d.x_bf16 && tune.bf16_single_x() != 0)
+            .then_some(("DTR_SINGLE_X", 1usize)),
         tune.waves_per_eu().map(|v| ("ROCM_DTR_WAVES", v)),
         tune.prep_waves_per_eu().map(|v| ("ROCM_DTR_PREP_WAVES", v)),
         tune.reduce_waves_per_eu()

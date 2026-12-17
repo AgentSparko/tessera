@@ -11,11 +11,15 @@ using namespace tessera;
 #ifndef DTR_EPI
 #define DTR_EPI 0
 #endif
+#ifndef DTR_SINGLE_X
+#define DTR_SINGLE_X 0
+#endif
 
 namespace {
 
 using trellis::v8f;
 using trellis::wmma_frag;
+inline constexpr bool SINGLE_X = DTR_SINGLE_X != 0;
 
 // Stores a 128-row split into `RT`-row f16 hi/lo tiles.
 template <u32 RT>
@@ -28,7 +32,9 @@ TESSERA_FN void store_x_split(const float v[4], u32 lane, u32 r, _Float16* hi_ba
     for (u32 i = 0u; i < 4u; i++) {
         _Float16 h = static_cast<_Float16>(v[i]);
         hi_base[off + i] = h;
-        lo_base[off + i] = static_cast<_Float16>(v[i] - static_cast<float>(h));
+        if constexpr (!SINGLE_X) {
+            lo_base[off + i] = static_cast<_Float16>(v[i] - static_cast<float>(h));
+        }
     }
 }
 
@@ -251,7 +257,11 @@ template <u32 R> inline constexpr bool X_DOT = R <= 4u;
 // Stages `W` code words and `R` x rows per block.
 template <u32 NT, u32 W = 2048u, u32 R = 16u * NT, bool DOT = X_DOT<R>>
 union alignas(16) dtr_smem {
-    struct { u32 wtiles[W]; u32 w_lds[8u][192u]; _Float16 x[2u * R * 128u]; } k;
+    struct {
+        u32 wtiles[W];
+        u32 w_lds[8u][128u];
+        _Float16 x[(SINGLE_X ? 1u : 2u) * R * 128u];
+    } k;
     float out[16u * NT][128];
 };
 template <u32 NT, u32 W, u32 R>
@@ -328,7 +338,7 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT, W, R>& sm, const trellis::x_t* x, const
                 }
             }
             if constexpr (X_DOT<R>) store_x_dot(v, lane, sm.k.x + (x_slot * R + r) * 256u);
-            else store_x_split<X_TILE<R>>(v, lane, r, sm.k.x, sm.k.x + X_LO<R>);
+            else store_x_split<X_TILE<R>>(v, lane, r, sm.k.x, SINGLE_X ? nullptr : sm.k.x + X_LO<R>);
         }
     }
     prim::lds_barrier();
@@ -346,7 +356,7 @@ TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W, R>& sm, wmma_frag wf, v8f (&acc
         u32 x_off = (ti * 8u + u) * (16u * RT) + row * 16u + koff;
         if (row < RT) xh = *reinterpret_cast<const wmma_frag*>(sm.k.x + x_off);
         acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
-        if constexpr (X_PACKED<R>) continue;
+        if constexpr (X_PACKED<R> || SINGLE_X) continue;
         if (row < RT) xl = *reinterpret_cast<const wmma_frag*>(sm.k.x + X_LO<R> + x_off);
         acc[ti] = trellis::wmma_f16(acc[ti], xl, wf);
     }
@@ -373,32 +383,6 @@ TESSERA_FN void run_dtr_wmma(dtr_smem<NT, W, R>& sm, dtr_cta& c, const trellis::
             wmma_dtr_x<NT>(sm, decode_tile(tile, w_buf), acc, u, c.lane);
         }
     }
-}
-
-template <u32 STRIDE>
-TESSERA_FN wmma_frag load_w_frag(const u32* w_lds, u32 lane) {
-    const u32* wp = w_lds + (lane & 15u) * STRIDE + (prim::wmma_koff(lane) >> 1u);
-    if constexpr (STRIDE != 10u) return *reinterpret_cast<const wmma_frag*>(wp);
-    constexpr u32 NW = sizeof(wmma_frag) / 8u;
-    uint2 v[NW];
-#pragma unroll
-    for (u32 i = 0u; i < NW; i++) v[i] = *reinterpret_cast<const uint2*>(wp + i * 2u);
-    return __builtin_bit_cast(wmma_frag, v);
-}
-
-// Decodes staged tile `tw` into a WMMA fragment via `w_buf`.
-template <u32 STRIDE, u32 K2, u32 BOOK>
-TESSERA_FN wmma_frag decode_frag(const u32* tw, const trellis::word_map& wm, u32 lane,
-                                 u32* w_buf) {
-    u32 fa[4];
-    decode_words_k2<K2, BOOK>(tw[wm.i0], tw[wm.i1], wm, fa);
-    u32 g = lane >> 2u, p = lane & 3u;
-    w_buf[g * STRIDE + p] = fa[0];
-    w_buf[(g + 8u) * STRIDE + p] = fa[1];
-    w_buf[g * STRIDE + p + 4u] = fa[2];
-    w_buf[(g + 8u) * STRIDE + p + 4u] = fa[3];
-    asm volatile("" ::: "memory");
-    return load_w_frag<STRIDE>(w_buf, lane);
 }
 
 // Decodes tile `tw` into a WMMA fragment via swizzled LDS.
@@ -488,7 +472,7 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const trellis::x_t* x, cons
             [&](const u8* p, u32 dst[8]) { trellis::blk_load_k2<K2>(p, c.tid, c.aligned, dst); },
             [&](const u32 src[8], u32* dst) { trellis::blk_store_k2<K2>(src, c.tid, dst); },
             [&](const u32* tw, u32* wb) {
-                return decode_frag<12u, K2, BOOK>(tw, wm, c.lane, wb);
+                return decode_frag_swiz8<K2, BOOK>(tw, wm, c.lane, wb);
             });
     }
 
