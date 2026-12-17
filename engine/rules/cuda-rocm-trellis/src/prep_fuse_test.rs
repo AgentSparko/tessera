@@ -51,6 +51,41 @@ fn prep_knobs_reach_plan() {
 }
 
 #[test]
+fn prep_a8_fuse() {
+    let mut pins = Pins::all(named("trellis_k4_pmul1x_f16_rot").unwrap());
+    for vec in ["nw", "nb", "b1", "b2", "rt"] {
+        pins = pins.pin(vec, BF16_FORM);
+    }
+    let run = |g: &Graph, m: u64, arch: &str, knobs: &[&str]| {
+        let mut plat = sm120("NVIDIA", 48, 273e9);
+        plat.arch = arch.into();
+        let mut dev = Device::default().on(plat).pinned(pins.clone());
+        dev.compute = tessera_lower::Compute::Bf16;
+        for kv in knobs {
+            dev.knobs.parse(kv).unwrap();
+        }
+        let plan = lower(g, 0, &[(Rows, m)], &dev).unwrap();
+        plan.steps
+            .iter()
+            .map(|s| s.kernel.name())
+            .collect::<Vec<_>>()
+    };
+    let pair = fuse_test_graph(0, 512, 512);
+    let ln = fuse_test_graph(1, 512, 512);
+    let on = ["trellis_turned:a8=1", "trellis_turned:a8_scale=1"];
+    let off = [
+        "trellis_turned:a8=1",
+        "trellis_turned:a8_scale=1",
+        "trellis_turned:a8_fuse=0",
+    ];
+    assert!(run(&pair, 128, "sm_121", &on).contains(&"trellis_prep_a8_pair"));
+    assert!(run(&ln, 128, "sm_121", &on).contains(&"trellis_prep_a8_ln"));
+    assert!(!run(&pair, 128, "sm_121", &off).contains(&"trellis_prep_a8_pair"));
+    assert!(!run(&pair, 1024, "sm_121", &on).contains(&"trellis_prep_a8_pair"));
+    assert!(run(&pair, 1024, "sm_120", &on).contains(&"trellis_prep_a8_pair"));
+}
+
+#[test]
 fn cuda_fuse_parity() {
     check_prep_fuse(
         &[

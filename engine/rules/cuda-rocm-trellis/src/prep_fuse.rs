@@ -13,9 +13,8 @@ use tessera_device::epilogue::{
 };
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::Dense;
-use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
+use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs};
 use tessera_linear::{Epi, is_io, match_cuda_site};
-use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -96,7 +95,7 @@ fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
     name = prep_fused_name(self),
     sizes = [self.m, self.k, self.count],
     work = self.m * self.k * self.count,
-    accepts = prep_fused_accepts,
+    accepts = tessera_cuda_trellis_a8::norm_accepts(self.flags, self.x_bf16, input, form),
     emits = f32_only,
     needs = if self.rocm { rocm_needs(8192, THREADS, true) } else { dtr_needs(if self.mx8 { 4352 } else { 8192 }) },
     order = Order::PerConfig,
@@ -121,27 +120,6 @@ struct TrellisPrepFused {
     x_bf16: bool,
     stream_out: bool,
     rocm: bool,
-}
-
-fn prep_fused_accepts(p: &TrellisPrepFused, input: usize, form: &dyn Stored) -> bool {
-    if input == 0 {
-        return x_accepts(p.x_bf16, form);
-    }
-    let (w, b, _) = input_slots(p.flags);
-    for (slot, bf) in [(w, 2), (b, 8)] {
-        if slot == Some(input) {
-            return x_accepts((p.flags & bf) != 0, form);
-        }
-    }
-    form.name() == "f32"
-}
-
-/// Input slots of norm weight, norm bias and first suh.
-fn input_slots(flags: u32) -> (Option<usize>, Option<usize>, usize) {
-    let w = ((flags & 1) != 0).then_some(1);
-    let next = 1 + usize::from(w.is_some());
-    let b = ((flags & 4) != 0).then_some(next);
-    (w, b, next + usize::from(b.is_some()))
 }
 
 fn prep_fused_load(p: &TrellisPrepFused, _: usize) -> Option<Load> {
@@ -171,7 +149,7 @@ fn prep_fused_load(p: &TrellisPrepFused, _: usize) -> Option<Load> {
 fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
     let across = if (p.flags & 32) != 0 { 1 } else { p.k / BLOCK };
     let shape = Shape::grid((across, p.m.div_ceil(8)), THREADS);
-    let (w, b, suh0) = input_slots(p.flags);
+    let (w, b, suh0) = tessera_cuda_trellis_a8::norm_input_slots(p.flags);
     let opt = |slot: Option<usize>| slot.map_or(step.read(0), |i| step.read(i));
     let suh = |i: usize| match p.flags & 64 {
         0 => step.read(0),
@@ -341,6 +319,19 @@ fn build_fused_prep(
         (0.0, tree.node(h).form.name() == "bf16")
     };
     reads.extend(suhs.iter().copied().map(Read::Node));
+    if cfg.a8 != 0 {
+        let spec = tessera_cuda_trellis_a8::FusedSpec {
+            m,
+            k,
+            mode: cfg.a8,
+            count,
+            eps,
+            flags,
+            x_bf16,
+            min_blocks: cfg.prep_blk,
+        };
+        return tessera_cuda_trellis_a8::fused_prep_draft(spec, reads);
+    }
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
     let stream_mb =
         DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned").prep_stream_mb();
@@ -374,6 +365,7 @@ fn shared_prep_plan(
     [m, k]: [usize; 2],
     cfg: PrepCfg,
     absorb_norm: bool,
+    my_suh: Option<T>,
 ) -> Option<(Draft, Vec<T>)> {
     let h_live = tree.outputs.iter().any(|(o, _)| *o == h) || tree.appends(h);
     let mut direct = 0usize;
@@ -391,6 +383,15 @@ fn shared_prep_plan(
     if direct == 0 {
         return None;
     }
+    let a8_norm_min = if cfg.a8 != 0 {
+        let (on, min_rows) = tessera_cuda_trellis_a8::fuse_cfg(tree, m);
+        if !on || (cfg.a8 == 1 && k / BLOCK > tessera_cuda_trellis_a8::MAX_SINGLE_NBLK) {
+            return None;
+        }
+        Some(min_rows)
+    } else {
+        None
+    };
     let want_c = tree.compute_at(at);
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned");
     let mut found = 0usize;
@@ -420,11 +421,16 @@ fn shared_prep_plan(
         };
         let c_mx8 =
             want_c == Compute::Bf16 && crate::dense_mx8_ok(c.k2, c.book, tune.mx8_f16() != 0);
+        let c_a8 = if cfg.a8 != 0 {
+            tessera_cuda_trellis_a8::dense_mode(tree, t, &c, c_mx8)
+        } else {
+            0
+        };
         if c.x == h
             && c.m == m
             && c.k == k
             && tree.compute_at(t) == want_c
-            && (cfg.rocm.is_some() || c_mx8 == cfg.mx8)
+            && (cfg.rocm.is_some() || (c_mx8 == cfg.mx8 && c_a8 == cfg.a8))
             && let Some([suh, _]) = c.turn
         {
             found += 1;
@@ -433,13 +439,31 @@ fn shared_prep_plan(
     }
     suhs.sort_by_key(|t| t.0);
     suhs.dedup();
-    if suhs.is_empty() || suhs.len() > 4 {
+    if suhs.is_empty() {
         return None;
+    }
+    if suhs.len() > 4 {
+        if cfg.a8 == 0 {
+            return None;
+        }
+        let pos = suhs.iter().position(|&s| Some(s) == my_suh)?;
+        let start = (pos / 4) * 4;
+        suhs = suhs[start..(start + 4).min(suhs.len())].to_vec();
+        if suhs.len() < 2 {
+            return None;
+        }
     }
     let all_trellis = all_mul && found == direct;
     // Fuse norm only when all readers are rotated trellis.
-    let norm_fits_sm = m >= tune.prep_norm_min_rows() && m * k >= tune.prep_norm_min_elems();
-    let can_absorb = absorb_norm && all_trellis && norm_fits_sm && direct <= 2;
+    let (norm_fits_sm, max_direct) = if let Some(min_rows) = a8_norm_min {
+        (m >= min_rows, 4)
+    } else {
+        (
+            m >= tune.prep_norm_min_rows() && m * k >= tune.prep_norm_min_elems(),
+            2,
+        )
+    };
+    let can_absorb = absorb_norm && all_trellis && norm_fits_sm && direct <= max_direct;
     let norm = if can_absorb {
         match_norm_input(tree, h, m, k, true)
     } else {
@@ -721,20 +745,21 @@ fn try_fuse_chain(
         && (up.x, up.m, up.n, up.k) == (p.x, p.m, p.n, p.k)
         && let Some([up_suh, _]) = up.turn
     {
-        let (prep_d, up_slot, gate_slot) =
-            if let Some((pd, suhs)) = shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, true) {
-                (pd, slot_of(&suhs, up_suh)?, slot_of(&suhs, p_suh)?)
-            } else if up_suh == p_suh {
-                (plain_prep_draft(&up, cfg), 0, 0)
-            } else {
-                let mut suhs = [up_suh, p_suh];
-                suhs.sort_by_key(|t| t.0);
-                let pd = build_fused_prep(tree, p.x, None, &suhs, [p.m, p.k], cfg, 0);
-                (pd, slot_of(&suhs, up_suh)?, slot_of(&suhs, p_suh)?)
-            };
+        let (prep_d, up_slot, gate_slot) = if let Some((pd, suhs)) =
+            shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, true, None)
+        {
+            (pd, slot_of(&suhs, up_suh)?, slot_of(&suhs, p_suh)?)
+        } else if up_suh == p_suh {
+            (plain_prep_draft(&up, cfg), 0, 0)
+        } else {
+            let mut suhs = [up_suh, p_suh];
+            suhs.sort_by_key(|t| t.0);
+            let pd = build_fused_prep(tree, p.x, None, &suhs, [p.m, p.k], cfg, 0);
+            (pd, slot_of(&suhs, up_suh)?, slot_of(&suhs, p_suh)?)
+        };
         (prep_d, gate_slot, Some((up, up_slot)))
     } else if let Some((pd, suhs)) =
-        shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, !tree.root(p.x))
+        shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, !tree.root(p.x), None)
     {
         (pd, slot_of(&suhs, p_suh)?, None)
     } else {
@@ -875,11 +900,21 @@ pub(crate) fn plan_trellis_pre(
     epi: Epi,
     cfg: PrepCfg,
 ) -> Result<Vec<Draft>, String> {
-    if let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg) {
+    if cfg.a8 == 0
+        && let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg)
+    {
         return fused;
     }
-    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn.filter(|_| cfg.a8 == 0)
-        && let Some((pd, suhs)) = shared_prep_plan(tree, at, d.x, [d.m, d.k], cfg, !tree.root(d.x))
+    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn
+        && let Some((pd, suhs)) = shared_prep_plan(
+            tree,
+            at,
+            d.x,
+            [d.m, d.k],
+            cfg,
+            !tree.root(d.x),
+            Some(my_suh),
+        )
         && let Some(slot) = slot_of(&suhs, my_suh)
     {
         (pd, slot)

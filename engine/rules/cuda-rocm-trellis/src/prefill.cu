@@ -267,7 +267,10 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     const u8* gb = trellis::tile_ptr_b<K2, BOOK>(w, k, n, 0u, ib0 << 3u, ob, input_side);
     trellis::word_map wm = trellis::book_map_b<K2, BOOK, DTR_MX8>(lane);
     float acc[NT][4];
-    if constexpr (DTR_A8 != 0) a8::dense<K2, NT, DTR_A8 == 1>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f, m, blk_total, r0, ib0);
+    if constexpr (DTR_A8 != 0) {
+        u64 a8_slot = u64((m + 63u) >> 6u) * (u64(blk_total) * 2048u + (DTR_A8 == 1 ? 64u : 64u * blk_total));
+        a8::dense<K2, NT, DTR_A8 == 1>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f + u64(xslot) * a8_slot, m, blk_total, r0, ib0);
+    }
     else dtr_kloop<K2, BOOK, NT, S::BS, S::WW, S::HALF, S::BW>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles, sm.k.btab, acc, [&](u32* dst, u32 c0, u32 half) {
         dtr_load_x<NT, S::HALF>(dst, xpre, ib0 + c0, half, blk_total, rblk, active_ti, tid);
     }, trellis::no_rescale<NT>);
@@ -352,7 +355,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                     trellis::load4(&sm.ep[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
                     v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
                     u64 off = u64(r0 + r) * n + base;
-                    if (mode != 0u) dtr_apply_epi4(other, off, bias, v, mode, cs_out);
+                    if (eb != 0u) dtr_apply_epi4(other, off, bias, v, mode, cs_out);
                     if (cs_out) dtr_store_y4_cs(out + off, make_float4(v[0], v[1], v[2], v[3]));
                     else trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
                 }
