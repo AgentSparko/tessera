@@ -9,6 +9,7 @@ mod flash_mma512;
 mod gqa512;
 mod group_index;
 mod group_tree;
+mod norm_rope;
 mod split_q;
 mod stage;
 #[cfg(test)]
