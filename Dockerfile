@@ -5,6 +5,8 @@
 ARG ROCM_VERSION=7.2
 ARG CUDA_IMAGE=nvidia/cuda:13.0.1-base-ubuntu24.04
 ARG CUDA_PKG=13-0
+# Intel GPU apt component providing libze1, libze-intel-gpu1 and intel-ocloc.
+ARG INTEL_GPU_APT=noble/intel-omix/0.4
 
 # The Rust version matches rust-toolchain.toml.
 FROM rust:1.99.1-bookworm AS builder
@@ -64,8 +66,7 @@ COPY --from=bin /tesserax /usr/local/bin/tesserax
 # Level Zero alone, unlike runtime-base with its CUDA NVRTC. Verbs
 # packages below keep parity with the amd64 and arm64 runtime stages.
 FROM ubuntu:noble AS runtime-intel
-# Intel GPU apt component providing libze1, libze-intel-gpu1 and intel-ocloc.
-ARG INTEL_GPU_APT=noble/intel-omix/0.4
+ARG INTEL_GPU_APT
 
 ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /tmp/intel-graphics.key
 RUN apt-get update \
@@ -100,18 +101,25 @@ FROM runtime-arm64 AS dev-arm64
 # runtime-amd64 holds the ROCm apt source. The pin stops apt from taking
 # the older Ubuntu hipcc and rocminfo, whose version strings sort higher.
 # libdw1t64 provides libdw.so.1 for rocprofv3. HIP_PLATFORM stops hipcc
-# from selecting nvcc.
+# from selecting nvcc. The Intel packages match runtime-intel, so a build
+# with --features intel runs in this image.
 FROM runtime-amd64 AS dev-amd64
+ARG INTEL_GPU_APT
 
 COPY <<'EOF' /etc/apt/preferences.d/rocm-pin-600
 Package: *
 Pin: release o=repo.radeon.com
 Pin-Priority: 600
 EOF
-RUN apt-get update \
+ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /etc/apt/keyrings/intel-graphics.asc
+RUN echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-graphics.asc] https://repositories.intel.com/gpu/ubuntu ${INTEL_GPU_APT} unified" \
+        > /etc/apt/sources.list.d/intel-gpu.list \
+    && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         hip-dev hipcc rocm-llvm rocm-device-libs rocminfo rocprofiler-sdk libdw1t64 rocm-smi-lib amd-smi-lib \
-    && rm -rf /var/lib/apt/lists/*
+        libze1 libze-intel-gpu1 libze-dev intel-ocloc intel-gpu-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig
 ENV PATH=/opt/rocm/bin:$PATH HIP_PLATFORM=amd
 
 FROM dev-${TARGETARCH} AS dev
@@ -122,7 +130,7 @@ ARG HF_HUB_VERSION=2.5.0
 ARG REALMARK_REV=957f600d20005663b14461dfe9755a047e88e105
 
 LABEL org.opencontainers.image.title="tessera-dev" \
-    org.opencontainers.image.description="CUDA toolkit, Nsight Compute, Nsight Systems, ROCm HIP SDK and rocprofv3 on amd64, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
+    org.opencontainers.image.description="CUDA toolkit, Nsight Compute, Nsight Systems, ROCm HIP SDK, rocprofv3 and Intel Level Zero on amd64, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
     ai.kindling.tessera.hf-cache="/root/.cache/huggingface: mount a volume. The image has no model weights." \
     ai.kindling.tessera.kernel-cache="/root/.cache/tessera/kernels: mount a volume. It is empty in the image." \
     ai.kindling.tessera.sccache="/root/.cache/sccache: mount a volume to keep compiled crates."
@@ -178,6 +186,7 @@ Mount these volumes to keep their contents across runs:
   -v sccache:/root/.cache/sccache          sccache cache for cargo builds.
 NVIDIA: run with --gpus all. ncu also needs --cap-add SYS_ADMIN.
 AMD (amd64): run with --device /dev/kfd --device /dev/dri --group-add video.
+Intel (amd64): run with --device /dev/dri. Build with --features intel.
 EOF
 RUN echo '[ -z "$PS1" ] || cat /etc/tessera-dev.txt' >> /etc/bash.bashrc
 

@@ -594,7 +594,7 @@ jobs:
             runners: X64
             platform: linux/amd64
             bin: bin-linux-x64
-            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
           - arch: arm64
             runners: ARM
             platform: linux/arm64
@@ -680,14 +680,16 @@ jobs:
           echo "$version"
           printf '%s\n' "$version" | grep -q "commit=$COMMIT"
           printf '%s\n' "$version" | grep -q "features=cuda"
-      # rocminfo, rocm-smi and amd-smi need a GPU to run.
-      - name: Check the ROCm tools in the image
+      # rocminfo, rocm-smi, amd-smi and intel_gpu_top need a GPU to run.
+      - name: Check the ROCm and Intel tools in the image
         if: matrix.arch == 'amd64'
         run: |
           docker run --rm tessera-dev:check bash -euo pipefail -c '
             hipcc --version | grep -q "HIP version: 7\."
             rocprofv3 --help > /dev/null
             for t in rocminfo rocm-smi amd-smi; do [ "$(command -v "$t")" = "/opt/rocm/bin/$t" ]; done
+            which ocloc intel_gpu_top
+            test -f /usr/include/level_zero/ze_api.h
           '
       - if: env.PUBLISH == 'true'
         id: push
