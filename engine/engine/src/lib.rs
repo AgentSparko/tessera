@@ -234,6 +234,8 @@ pub struct Engine {
     loaded: retune::Loaded,
     pool_gen: u64,
     pub(crate) bounded: Option<bounded::BoundedState>,
+    /// Verified rows awaiting bounded commit after speculative peek.
+    pub(crate) bounded_verify: Option<Vec<Row>>,
     /// Bounded-KV `(slot, word)` resets and rewinds awaiting the next launch.
     pending_bounded: Vec<[u32; 2]>,
     /// Unified-memory launch counter gating periodic pressure checks.
@@ -493,6 +495,7 @@ impl Engine {
             loaded,
             pool_gen: 0,
             bounded: bounded_plan.map(|p| bounded::BoundedState::new(p, slots)),
+            bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,
         };

@@ -826,6 +826,12 @@ pub trait Hooks {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
+    /// Remaining rows in `slot`'s bounded frame before compaction.
+    fn bounded_chunk_cap(&self, _slot: u32) -> Option<usize> {
+        None
+    }
+    /// Resets `slot`'s bounded-KV state for a fresh sequence.
+    fn reset_bounded(&mut self, _slot: u32) {}
     /// As `logits_local`, firing `cb(addr)` once taps finish.
     fn logits_local_on_taps(
         &mut self,

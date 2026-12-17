@@ -771,3 +771,67 @@ pub fn ranked_guided_mtp() {
         },
     );
 }
+
+/// Solo bounded-KV DFlash matches plain bounded decoding across compactions.
+pub fn bounded_dflash_parity() {
+    use tessera_engine::{BoundedKvConfig, BoundedKvMode};
+    let mut cfg = qwen4_exp::Config::tiny();
+    cfg.ple = None;
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 512);
+    let spec = target_spec(
+        cfg.stack.vocab,
+        cfg.stack.hidden,
+        cfg.stack.layers,
+        cfg.tied,
+    );
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 512);
+    cfg.stack.taps = d_cfg.tap_layers();
+    let (t_graph, d_graph) = (
+        qwen4_exp::stepper::<Moe>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(311)),
+        weights(&d_graph, &mut Noise(317)),
+        host_settings(),
+    );
+    let bcfg = BoundedKvConfig {
+        mode: BoundedKvMode::Merge,
+        sinks: 64,
+        merged: 64,
+        window: 64,
+        slack: 64,
+        ..BoundedKvConfig::default()
+    };
+    let recipe = Recipe::default();
+    let stored: Vec<_> = tw
+        .iter()
+        .cloned()
+        .map(tessera_engine::Weight::Floats)
+        .collect();
+    let mut baseline =
+        Engine::open_bounded(t_graph.clone(), 512, &recipe, &settings, bcfg).unwrap();
+    baseline.load(&stored).unwrap();
+    let mut te = Engine::open_bounded(t_graph, 512, &recipe, &settings, bcfg).unwrap();
+    te.load(&stored).unwrap();
+    let mut dr = open_drafter(&d_graph, &dw, 512, 4, 0, &settings);
+
+    let p1: Vec<u32> = (0..280u32).map(|i| (i % 13) + 1).collect();
+    let want1 = gen_ids(&mut baseline, req(&p1, 90));
+    let mut sp = Speculate::new(&mut te, &mut dr)
+        .unwrap()
+        .with_prefill_chunk(64);
+    let (evs1, stats1) = super::spec_events(|e| sp.generate(req(&p1, 90), e));
+    assert_eq!(collect_ids(&evs1), want1, "bounded dflash req 1 parity");
+    assert!(stats1.drafted > 0, "bounded dflash should speculate");
+
+    // Second request verifies bounded slot reset across turns.
+    let p2: Vec<u32> = (0..200u32).map(|i| ((i * 3) % 13) + 1).collect();
+    let want2 = gen_ids(&mut baseline, req(&p2, 80));
+    let (evs2, stats2) = super::spec_events(|e| sp.generate(req(&p2, 80), e));
+    assert_eq!(collect_ids(&evs2), want2, "bounded dflash req 2 parity");
+    assert!(stats2.drafted > 0, "bounded dflash req 2 should speculate");
+    drop(sp);
+    let st = te.bounded_stats(0).expect("bounded stats");
+    assert!(st.compactions >= 1, "expected compaction, got {st:?}");
+}

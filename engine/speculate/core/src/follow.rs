@@ -68,6 +68,9 @@ pub fn span(rows: &mut Vec<Row>, slot: u32, start: usize, tokens: impl IntoItera
 /// Mapped context limit for slot zero on fixed-pool paged targets.
 pub fn solo_max_ctx(target: &dyn Hooks) -> usize {
     let ctx = target.context();
+    if target.bounded_chunk_cap(0).is_some() {
+        return ctx;
+    }
     target
         .lanes()
         .filter(|l| (target.slots() > 1 && l.shared()) || l.split() || l.tiered())
@@ -77,10 +80,14 @@ pub fn solo_max_ctx(target: &dyn Hooks) -> usize {
 /// Maps slot zero for a shared paged pool.
 pub fn solo_cap(target: &mut dyn Hooks) -> usize {
     let ctx = target.context();
+    let bounded = target.bounded_chunk_cap(0).is_some();
     match target.lanes_mut() {
-        Some(lanes) if lanes.shared() => ctx.min(lanes.map_solo()),
-        Some(lanes) => ctx.min(lanes.pages() * lanes.page),
-        None => ctx,
+        Some(lanes) if lanes.shared() => {
+            let mapped = lanes.map_solo();
+            if bounded { ctx } else { ctx.min(mapped) }
+        }
+        Some(lanes) if !bounded => ctx.min(lanes.pages() * lanes.page),
+        _ => ctx,
     }
 }
 

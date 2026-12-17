@@ -399,6 +399,7 @@ impl Ranks {
     }
 
     /// The engine, over `links` if the rank joined peers.
+    #[cfg(test)]
     pub(crate) fn open(
         &self,
         links: Option<Links>,

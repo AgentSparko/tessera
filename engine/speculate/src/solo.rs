@@ -371,9 +371,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 prompt.extend(forced);
             }
         }
-        let cap = target.lanes().map_or(target.context(), |l| {
-            target.context().min(l.pages() * l.page)
-        });
+        let cap = if target.bounded_chunk_cap(0).is_some() {
+            target.context()
+        } else {
+            target.lanes().map_or(target.context(), |l| {
+                target.context().min(l.pages() * l.page)
+            })
+        };
         if prompt.len() > cap {
             break 'run Some(Reason::Context);
         }
@@ -393,9 +397,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
         };
         let need_taps = request.max_tokens.saturating_sub(st.sim_emitted) > 1;
         let (mut pos, split) = drafter.kept().map_or((0, 0), |k| (k.skip, k.split(n)));
+        if pos == 0 {
+            target.reset_bounded(0);
+        }
         let (id, lp, taps) = if let Some(top_n) = request.prompt_logprobs {
             loop {
-                let len = split_len(n, pos, step.min(n - pos), split);
+                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+                let len = split_len(n, pos, step.min(bcap).min(n - pos), split);
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 let rem = request.max_tokens.saturating_sub(st.sim_emitted);
@@ -470,7 +478,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
         } else {
             let greedy = guided.is_none() && !sampling;
             loop {
-                let len = split_len(n, pos, prefill_len(n, pos, step, greedy), split);
+                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+                let take = prefill_len(n, pos, step, greedy).min(bcap);
+                let len = split_len(n, pos, take, split);
                 if pos + len == n {
                     break;
                 }
@@ -599,7 +609,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 if remaining > 1 {
                     let _ = drafter.draft(target, &mut state, (start, anchor, 0), None)?;
                 }
-                let take_n = q_cap.min(g.queue().len() - 1).max(1);
+                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+                let take_n = q_cap.min(bcap).min(g.queue().len() - 1).max(1);
                 let chunk = g.drain_front(take_n);
                 let mut rows = Vec::with_capacity(take_n);
                 span(
@@ -626,11 +637,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 anchor = chunk[take_n - 1];
                 continue;
             }
-            let speculate = guided
-                .as_ref()
-                .is_none_or(|g| g.can_speculate(target, sampling));
+            let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+            let speculate = bcap > 1
+                && guided
+                    .as_ref()
+                    .is_none_or(|g| g.can_speculate(target, sampling));
             let draft_rem = if speculate {
-                remaining
+                remaining.min(bcap)
             } else if remaining > 1 {
                 0
             } else {
@@ -709,7 +722,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
             };
             let unguided_cap = remaining
                 .saturating_sub(1)
-                .min(max_ctx.saturating_sub(start + 1));
+                .min(max_ctx.saturating_sub(start + 1))
+                .min(bcap.saturating_sub(1));
             let max_block = unguided_cap.min(MAX_FF_BLOCK);
             let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
             let ban_stop = request.think.is_none();

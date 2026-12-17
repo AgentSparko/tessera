@@ -216,6 +216,26 @@ impl Engine {
         }
     }
 
+    /// Prepares one local bounded chunk, deferring commit on peek.
+    pub(crate) fn bounded_local_begin(&mut self, rows: &[Row], peek: bool) -> Result<(), Error> {
+        let Some(b) = &mut self.bounded else {
+            return Ok(());
+        };
+        let end = b.prepare_chunk(self.runner.as_mut(), rows, 0, self.ring_chunk)?;
+        if end != rows.len() {
+            return Err(Error::Rows);
+        }
+        self.bounded_verify = peek.then(|| rows.to_vec());
+        Ok(())
+    }
+
+    /// Commits a non-peek local bounded chunk after launch.
+    pub(crate) fn bounded_local_end(&mut self, rows: &[Row], peek: bool) {
+        if !peek && let Some(b) = &mut self.bounded {
+            b.commit_chunk(rows);
+        }
+    }
+
     /// Resident bytes across owned global KV kept buffers.
     pub fn global_kv_bytes(&self) -> u64 {
         self.bounded.as_ref().map_or_else(

@@ -124,6 +124,11 @@ impl Engine {
     /// Stores state after the last verify's first `rows` rows.
     pub fn commit(&mut self, rows: usize) -> Result<(), Error> {
         self.require_synced()?;
+        if let Some(vrows) = self.bounded_verify.take()
+            && let Some(b) = &mut self.bounded
+        {
+            b.commit_chunk(&vrows[..rows.min(vrows.len())]);
+        }
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
@@ -137,6 +142,16 @@ impl Engine {
     /// Stores state for each verified row where `keep[i]` is true.
     pub fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
         self.require_synced()?;
+        if let Some(vrows) = self.bounded_verify.take()
+            && let Some(b) = &mut self.bounded
+        {
+            let kept: Vec<Row> = vrows
+                .iter()
+                .zip(keep.iter())
+                .filter_map(|(&r, &k)| k.then_some(r))
+                .collect();
+            b.commit_chunk(&kept);
+        }
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
@@ -742,7 +757,9 @@ impl Hooks for Engine {
             self.launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)?;
             return Ok(());
         }
+        self.bounded_local_begin(rows, false)?;
         self.run_local(rows, &[], Head::Full(None), headless, false)?;
+        self.bounded_local_end(rows, false);
         self.report();
         Ok(())
     }
@@ -761,15 +778,21 @@ impl Hooks for Engine {
         let wants = Wants::role(&self.graph, self.full, Role::Taps);
         let both = Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]);
         let last = [rows.len() as u32 - 1];
-        let slices = if self.control.is_some() { 1 } else { slices };
+        let slices = if self.control.is_some() || self.bounded.is_some() {
+            1
+        } else {
+            slices
+        };
         let use_slice = slices > 1 && self.can_slice_taps(rows, wants, slices);
         if !use_slice && self.prefer_head(rows, &last, wants, both, true)? {
             let (_, buf) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
             return Ok(TapsSlice::Done(buf.expect("taps were asked for")));
         }
         let s = if use_slice { slices } else { 1 };
+        self.bounded_local_begin(rows, false)?;
         match self.run_sliced(rows, &[], Head::Full(None), wants, false, s, None)? {
             tessera_run::SliceOut::Done(outputs) => {
+                self.bounded_local_end(rows, false);
                 let buf = self.taps_buf(outputs[0], rows.len(), width)?;
                 self.report();
                 Ok(TapsSlice::Done(buf))
@@ -869,6 +892,14 @@ impl Hooks for Engine {
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
         self.logits_with(rows, picks, taps, peek, None)
+    }
+
+    fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
+        Engine::bounded_chunk_cap(self, slot)
+    }
+
+    fn reset_bounded(&mut self, slot: u32) {
+        Engine::reset_slot(self, slot);
     }
 
     fn logits_local_on_taps(

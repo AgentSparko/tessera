@@ -24,3 +24,10 @@ fn ranked_guided_dflash() {
 fn ranked_guided_mtp() {
     tessera_speculate_cases::testing::guided::ranked_guided_mtp();
 }
+
+/// Verifies bounded-KV solo DFlash parity across compactions.
+#[test]
+fn bounded_dflash_parity() {
+    let run = tessera_speculate_cases::testing::guided::bounded_dflash_parity;
+    run();
+}

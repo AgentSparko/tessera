@@ -367,10 +367,12 @@ impl Engine {
         let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
         let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
         let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
+        self.bounded_local_begin(rows, peek)?;
         let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };
+        self.bounded_local_end(rows, peek);
         let buf = taps
             .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
             .transpose()?;

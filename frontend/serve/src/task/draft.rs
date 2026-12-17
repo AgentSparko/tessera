@@ -17,8 +17,9 @@ use tessera_engine::comm::Transport;
 use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Pins, Place, PleConfig,
-    PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
+    BatchDFlash, BoundedKvConfig, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Pins,
+    Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats,
+    Speculate, Steps,
 };
 use tessera_tasks::{Generate, Job, Steer};
 
@@ -91,6 +92,7 @@ pub(super) fn open_target(
     settings: &Settings,
     spec_defaults: &Knobs,
     (verify, held, peak): (usize, u64, impl FnOnce(Option<usize>) -> u64),
+    bounded: Option<BoundedKvConfig>,
 ) -> Result<(Engine, Bundle, Recipe), String> {
     let (o, target) = (load.options, repack_target(load, target)?);
     let mut recipe = target_recipe(o, settings, &target, false);
@@ -108,7 +110,7 @@ pub(super) fn open_target(
         recipe.shape = tessera_engine::layer_knobs(&base, &recipe.shape);
     }
     let parts = (&target.graph, &target.weights, target.ple.as_ref());
-    let engine = open_engine(o, links, parts, &recipe, settings)?;
+    let engine = open_engine(o, links, parts, &recipe, settings, bounded)?;
     Ok((engine, target, recipe))
 }
 
@@ -165,11 +167,13 @@ pub(super) fn open_engine(
     (graph, weights, ple): Parts<'_>,
     recipe: &Recipe,
     settings: &Settings,
+    bounded: Option<BoundedKvConfig>,
 ) -> Result<Engine, String> {
     let (n, max) = (graph.weights.len() as u32, o.max_model_len);
     let mut engine = phase(&o.progress, "target", |progress| {
         let mut e = phase(progress, "compile", |_| {
-            o.ranks.open(links, graph.clone(), max, (recipe, settings))
+            o.ranks
+                .open_bounded(links, graph.clone(), max, (recipe, settings), bounded)
         })?;
         if let Some(store) = open_ple(ple, &e.device())? {
             e.set_ple(store);
@@ -214,13 +218,21 @@ pub(super) fn guided_steps(
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
+    flags: (bool, bool),
+) -> Result<Begin<'a>, String> {
+    if super::bounded::config(load.options)?.is_some() {
+        return Err("--bounded-kv does not combine with --mtp".into());
+    }
+    begin_inner(load, settings, flags)
+}
+
+fn begin_inner<'a>(
+    load: &'a Load,
+    settings: &Settings,
     (refuse_guided, dual_arx): (bool, bool),
 ) -> Result<Begin<'a>, String> {
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
-    }
-    if super::bounded::config(load.options)?.is_some() {
-        return Err("--bounded-kv does not combine with --draft or --mtp".into());
     }
     let (mode, steps) = guided_steps(refuse_guided, load.on("--guided"))?;
     let start = Instant::now();
@@ -594,12 +606,25 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let dual_arx = o.slots == 1
         && tree_budget <= 1
         && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
-    let b = begin(load, &settings, (false, dual_arx))?;
+    let bounded = super::bounded::config(o)?;
+    if bounded.is_some() {
+        if o.slots > 1 || !o.ranks.alone() {
+            return Err("--bounded-kv with --draft requires --slots 1 on one rank".into());
+        }
+        if tree_budget > 1 || load.on("--reuse-prefix") || load.on("--tune") {
+            return Err(
+                "--bounded-kv with --draft cannot combine with tree, --reuse-prefix, or --tune"
+                    .into(),
+            );
+        }
+    }
+    let b = begin_inner(load, &settings, (false, dual_arx))?;
     let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
+    super::bounded::dense_frame_override(&o.model, bounded, &mut config, &o.progress);
     if tree_budget > 1 {
         config.enable_tree_verify();
     }
@@ -621,8 +646,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     tessera_engine::trim_heap();
     let v = (o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1)).max(tree_budget);
     let res = (v, drafter.held_bytes(), |p| drafter.peak_bytes(p));
-    let (mut engine, mut target, recipe) =
-        open_target(load, target_links, target, &settings, &spec_defaults, res)?;
+    let (mut engine, mut target, recipe) = open_target(
+        load,
+        target_links,
+        target,
+        &settings,
+        &spec_defaults,
+        res,
+        bounded,
+    )?;
     target.weights = Weights::Held(Vec::new());
     tessera_engine::trim_heap();
     let (sec, dev, slt) = (start.elapsed().as_secs_f64(), engine.device(), o.slots);
@@ -630,7 +662,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress,
         "{dev}: loaded target + dflash (block {block}, slots {slt}) in {sec:.1} s"
     );
-    let kv_on = kv_ready(o, &settings, &mut engine, &o.progress)?;
+    let kv_on = if let Some(cfg) = bounded {
+        let sizing = engine.device().contains("sizing");
+        super::bounded::ready(o, &o.progress, &mut engine, cfg, sizing)?;
+        false
+    } else {
+        kv_ready(o, &settings, &mut engine, &o.progress)?
+    };
     let own = own_rows(&recipe, &settings);
     let max_rows = warm_spec_cap(o, &engine, draft_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
