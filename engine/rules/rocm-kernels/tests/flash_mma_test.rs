@@ -72,10 +72,10 @@ fn check(
         .with_compute(Compute::Bf16)
         .pinned(pins);
     let plan = lower(&g, 0, &sizes, &dev).unwrap();
-    let want_name = if width == 512 {
-        "rocm_flash_mma512"
-    } else {
-        "rocm_flash_mma"
+    let want_name = match width {
+        512 => "rocm_flash_mma512",
+        256 => "rocm_flash_mma256",
+        _ => "rocm_flash_mma",
     };
     let names: Vec<_> = plan.steps.iter().map(|st| st.kernel.name()).collect();
     assert!(
@@ -119,6 +119,9 @@ fn rocm_flash_mma_parity() {
         (2, [2, 2, 64], [90, 90], Mask::Within(24), false),
         (1, [2, 1, 128], [50, 90], Mask::Bidirectional, true),
         (1, [2, 2, 128], [110, 110], Mask::Back(40), true),
+        (1, [4, 2, 256], [200, 200], Mask::Within(512), true),
+        (2, [4, 2, 256], [90, 90], Mask::Within(24), false),
+        (1, [2, 1, 256], [50, 90], Mask::Bidirectional, true),
         (1, [1, 1, 512], [137, 137], Mask::Bidirectional, true),
         (1, [2, 1, 512], [50, 80], Mask::Causal, false),
         (1, [1, 1, 512], [1, 1], Mask::Bidirectional, false),

@@ -1,4 +1,4 @@
-//! ROCm BF16 WMMA whole-sequence attention for D=64, 128, and 512.
+//! ROCm BF16 WMMA whole-sequence attention for D=64..512.
 
 use tessera_device::{Backend, cuda_prefixed, needs};
 use tessera_graph::Order;
@@ -19,6 +19,8 @@ mod base {
         concrete {
             t128: RFLASH_T128 = 128;
             t256: RFLASH_T256 = 256;
+            d256_bk: RFLASH_D256_BK = 32, knob 16..=32;
+            waves: RFLASH_WAVES = 0, knob 1..=16, unset;
         }
     }
 
@@ -27,7 +29,7 @@ mod base {
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["t128", "t256"]
+        &["t128", "t256", "d256_bk"]
     }
 }
 
@@ -39,7 +41,11 @@ tessera_lower::kernel_module! {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.a.width == 512 { "rocm_flash_mma512" } else { "rocm_flash_mma" },
+    name = match self.a.width {
+        512 => "rocm_flash_mma512",
+        256 => "rocm_flash_mma256",
+        _ => "rocm_flash_mma",
+    },
     sizes = self.a.sizes(),
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
     accepts = rf_accepts,
@@ -69,6 +75,11 @@ impl RocmFlashMma {
         match self.a.width {
             64 => (64, 32, 128, 16_384),
             128 => (64, 32, 128, 32_768),
+            256 => {
+                let bk = self.tune.d256_bk();
+                let smem = if bk == 32 { 32_768 } else { 28_672 };
+                (32, bk, 128, smem)
+            }
             _ => (32, 16, 256, 57_344),
         }
     }
@@ -158,7 +169,7 @@ fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Ve
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
     let a = site.sizes;
-    if !matches!(a.width, 64 | 128 | 512)
+    if !matches!(a.width, 64 | 128 | 256 | 512)
         || a.queries == 0
         || a.seqs == 0
         || a.heads == 0
@@ -191,11 +202,18 @@ fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Ve
         rows: a.queries as u64,
         chip: &tree.chip,
     };
+    let tune = port.tune(&tree.knobs, &target);
+    if a.width == 256 && !matches!(tune.d256_bk(), 16 | 32) {
+        return Some(Err(format!(
+            "d256_bk={} (requires 16 or 32)",
+            tune.d256_bk()
+        )));
+    }
     let kernel = RocmFlashMma {
         a,
         scale: site.scale,
         y_bf16: a.out_form.name() == "bf16",
-        tune: port.tune(&tree.knobs, &target),
+        tune,
     };
     let draft = Draft::new(
         kernel,
