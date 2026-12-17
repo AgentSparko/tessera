@@ -4,7 +4,7 @@ name: Simcheck warm
 # requests read warm shards from the public endpoint.
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '0 */4 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -17,20 +17,23 @@ permissions:
 jobs:
   warm:
     if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
-    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['simcheck-warm-warm'] || fromJSON(vars.RUNNERS_X64).default }}
+    # Any pooled GPU runner, CUDA or ROCm. Stickler embeds on its GPU.
+    runs-on:
+      group: gpu-pool
     # The main-only environment that holds the R2 write key.
     environment: sccache-ci
-    # 20000 windows take about 32 minutes at 95 s per 1000 on 4 CPUs.
+    # Every window takes about 11 minutes on one DGX Spark.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
+      - uses: kindlingai/tessera-stickler@7fcab86ac58a8b23c72b18130b65def8901ecfad # v0.4.32
         with:
           include: simcheck
           artifact-name: checks-simcheck
-          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/eg2-k4
           simcheck-cache-endpoint: ${{ vars.SCCACHE_CI_R2_ENDPOINT }}
           simcheck-cache-bucket: ${{ vars.SCCACHE_CI_BUCKET }}
           simcheck-cache-access-key-id: ${{ secrets.SCCACHE_CI_R2_ACCESS_KEY_ID }}
           simcheck-cache-secret-access-key: ${{ secrets.SCCACHE_CI_R2_SECRET_ACCESS_KEY }}
-          simcheck-warm-budget: '20000'
+          # Empty embeds every uncached window.
+          simcheck-warm-budget: ''

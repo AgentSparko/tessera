@@ -139,7 +139,7 @@ jobs:
           tools/scripts/install-test.sh
           tools/scripts/release-check-test.sh
       - id: stickler
-        uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
+        uses: kindlingai/tessera-stickler@7fcab86ac58a8b23c72b18130b65def8901ecfad # v0.4.32
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -172,7 +172,7 @@ jobs:
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
+      - uses: kindlingai/tessera-stickler@7fcab86ac58a8b23c72b18130b65def8901ecfad # v0.4.32
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -435,12 +435,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
+      - uses: kindlingai/tessera-stickler@7fcab86ac58a8b23c72b18130b65def8901ecfad # v0.4.32
         with:
           include: simcheck
           artifact-name: checks-simcheck
           # Public read-only R2 endpoint (hardcoded so fork PRs work when vars.* are withheld).
-          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/eg2-k4
 
   platforms:
     # The platform table and planned kernels against nvcc, cuobjdump, and
