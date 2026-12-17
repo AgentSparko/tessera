@@ -129,7 +129,7 @@ TESSERA_FN bool rocm_pf_zero(float* out, u32 rows, u32 n, u32 mix_k) {
 
 // Grouped-expert WMMA tile body reading packed subtiles.
 template <u32 K2, u32 BOOK, u32 NT, bool TURNED, u32 W = 2048u, bool A8 = false>
-TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT, W>& sm, const u32* row_ids, const u16* pre,
+TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT, W, A8>& sm, const u32* row_ids, const u16* pre,
                              const u8* w, const u8* mat, const float* sv, const float* extra,
                              float* out, u32 n, u32 k, u32 post, float cap, u32 e, u32 ob, u32 st,
                              u32 total_sub, u32 nr, const float* mix_w = nullptr, u32 mix_k = 0u) {
@@ -144,7 +144,7 @@ TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT, W>& sm, const u32* row_ids, const 
     for (u32 q = 0u; q < PASSES; q++) {
         u32 r0 = q * PR;
         if (r0 >= nr) break;
-        rocm_pf_stage<NT>(sm, acc, q);
+        rocm_pf_stage<NT, W, A8>(sm, acc, q);
         u32 end_r = (nr - r0 < PR) ? (nr - r0) : PR;
         for (u32 r = j; r < end_r; r += 8u) {
             rocm_strip_put<TURNED>(s, sm.out[r], extra, out, n, post, cap, row_ids[r0 + r], lane,
@@ -832,7 +832,7 @@ ROCM_PREP_PAIR_DEF(rocm_pick_prep_pair_a8, true)
         float* out, u32 rows, u32 n, u32 k, u32 count, u32 bits, u32, u32, u32 post,           \
         float cap, const float* mix_w, u32 mix_k) {                                            \
         if (rocm_pf_zero(out, rows, n, mix_k)) return;                                         \
-        __shared__ rocm_pf_smem<NT, W> sm; __shared__ u32 row_ids[16u * NT];                   \
+        __shared__ rocm_pf_smem<NT, W, A8> sm; __shared__ u32 row_ids[16u * NT];               \
         u32 ob, split, e, ek, nr, st; const u8* mat;                                           \
         if (!rocm_pf_start<16u * NT>(w, meta, out, rows, n, k, count, bits, mix_k ? 0u : 1u, row_ids, ob, split, e, ek, nr, st, mat)) return; \
         u32 tsub = meta[1];                                                                    \

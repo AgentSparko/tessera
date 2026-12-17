@@ -27,11 +27,11 @@ TESSERA_FN u32 rocm_max_tiles(u32 rows, u32 count, u32 bm) {
 }
 
 // Grouped prefill LDS: ping-pong weights, scratch, or output block.
-template <u32 NT, u32 W = 2048u>
+template <u32 NT, u32 W = 2048u, bool A8 = false>
 union alignas(16) rocm_pf_smem {
     struct {
-        u32 wtiles[2][W];
-        u32 w_lds[8][128];
+        u32 wtiles[A8 ? 1u : 2u][W];
+        u32 w_lds[8][A8 ? 512u : 128u];
     } k;
     float out[(NT > 1u ? 32u : 16u)][128];
 };
@@ -352,8 +352,8 @@ TESSERA_FN u16 rocm_pmul1x_i8x2(u32 w) {
 
 // Decodes one pmul1x-f16 tile into LDS as signed int8.
 template <u32 K2>
-TESSERA_FN void rocm_decode_wmma_i8_store(const u32* tw, const trellis::word_map& wm, u32 lane,
-                                          u32* w_lds) {
+TESSERA_FN void rocm_decode_wmma_i8_store(const u32* tw, const trellis::word_map& wm, u32 i2,
+                                          u32 lane, u32* w_lds) {
     u32 a = tw[wm.i0], b = tw[wm.i1], e0, e1, e2, e3;
     if constexpr (K2 == 8u) {
         e0 = __builtin_amdgcn_alignbit(a, b, 24u) & 0xFFFFFu;
@@ -361,7 +361,7 @@ TESSERA_FN void rocm_decode_wmma_i8_store(const u32* tw, const trellis::word_map
         e2 = __builtin_amdgcn_ubfe(b, 8u, 20u);
         e3 = b & 0xFFFFFu;
     } else {
-        u32 c = (K2 == 9u) ? tw[(wm.i1 + 1u) % (4u * K2)] : 0u;
+        u32 c = (K2 == 9u) ? tw[i2] : 0u;
         u32 hi = trellis::shf_l(b, a, wm.sh);
         u32 lo = (K2 == 9u) ? trellis::shf_l(c, b, wm.sh) : (b << wm.sh);
         e0 = trellis::word_at<12u>(hi, lo, 0u);
@@ -398,6 +398,7 @@ TESSERA_FN void rocm_scale_acc8(trellis::v8f& acc, trellis::v8f tmp, const float
 }
 #endif
 
+#if defined(__GFX12__)
 // Accumulates 8-bit WMMA tiles over subtiles and rescales.
 template <u32 NT, u64 SUB_BYTES, typename Frag, typename Acc, typename Mma>
 TESSERA_FN void rocm_pf_tiles8(const u8* pre_p, const Frag (&wf)[8], bool full_m, u32 rem_t,
@@ -429,10 +430,56 @@ TESSERA_FN void rocm_pf_tiles8(const u8* pre_p, const Frag (&wf)[8], bool full_m
         rocm_scale_acc8_vals(acc[ti], tmp, s0, s1);
     }
 }
+#endif
+
+#if defined(__GFX11__)
+// Accumulates paired int8 WMMA subtiles from LDS weights.
+template <u32 NT, u64 SUB_BYTES>
+TESSERA_FN void rocm_pf_tiles8_i8(const u8* pre_b, const u32* w_buf, bool full_m, u32 rem_t,
+                                  u32 x_off, u32 sc_off, trellis::v8f (&acc)[NT]) {
+    const u8* wb = reinterpret_cast<const u8*>(w_buf) + x_off;
+    constexpr u32 STEP = (NT > 1u) ? 2u : 1u;
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti += STEP) {
+        if (!full_m && ti >= rem_t) continue;
+        bool has1 = (STEP == 2u) && (full_m || (ti + 1u < rem_t));
+        const u8* tp0 = pre_b + u64(ti) * SUB_BYTES;
+        const u8* tp1 = has1 ? (tp0 + SUB_BYTES) : tp0;
+        const u8* xp0 = tp0 + x_off;
+        const u8* xp1 = tp1 + x_off;
+        prim::wmma_i32 tmp0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        prim::wmma_i32 tmp1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma clang loop unroll_count(2)
+        for (u32 u = 0u; u < 8u; u++) {
+            prim::wmma_i8 w = *reinterpret_cast<const prim::wmma_i8*>(wb + u * 256u);
+            prim::wmma_i8 x0 = *reinterpret_cast<const prim::wmma_i8*>(xp0 + u * 256u);
+            if constexpr (STEP == 2u) {
+                prim::wmma_i8 x1 = *reinterpret_cast<const prim::wmma_i8*>(xp1 + u * 256u);
+                tmp0 = prim::mma_iu8(tmp0, x0, w);
+                tmp1 = prim::mma_iu8(tmp1, x1, w);
+            } else {
+                tmp0 = prim::mma_iu8(tmp0, x0, w);
+            }
+        }
+        const float* sp0 = reinterpret_cast<const float*>(tp0 + sc_off);
+        rocm_scale_acc8_vals(acc[ti], tmp0, *reinterpret_cast<const float4*>(sp0),
+                             *reinterpret_cast<const float4*>(sp0 + 4u));
+        if constexpr (STEP == 2u) {
+            if (has1) {
+                const float* sp1 = reinterpret_cast<const float*>(tp1 + sc_off);
+                rocm_scale_acc8_vals(acc[ti + 1u], tmp1, *reinterpret_cast<const float4*>(sp1),
+                                     *reinterpret_cast<const float4*>(sp1 + 4u));
+            }
+        } else {
+            (void)has1; (void)tp1; (void)xp1; (void)tmp1;
+        }
+    }
+}
+#endif
 
 // Sums grouped-expert WMMA tiles over packed subtiles.
 template <u32 K2, u32 BOOK, u32 NT, u32 W = 2048u, bool A8 = false>
-TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w, const u8* mat,
+TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W, A8>& sm, const u16* pre, const u8* w, const u8* mat,
                             u32 n, u32 k, u32 ob, u32 st, u32 total_sub, u32 nr,
                             trellis::v8f (&acc)[NT]) {
     constexpr u32 TW = 4u * K2, PRE_T = (NT > 4u) ? 4u : NT;
@@ -460,7 +507,7 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w
 #endif
     u64 ib_stride = u64(total_sub) * SUB_ELEMS;
     for (u32 ib = 0u; ib < wk.blk_per; ib++) {
-        u32 cur = ib & 1u;
+        u32 cur = A8 ? 0u : (ib & 1u);
         if (ib + 1u < wk.blk_per) { wk.gb += wk.sG; trellis::blk_load_k2<K2>(wk.gb, tid, wk.aligned, nw); }
 #if defined(__GFX12__)
         prim::wmma_fp8 wf[8];
@@ -489,18 +536,14 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w
 #else
         if constexpr (A8) {
 #if defined(__GFX11__)
-            prim::wmma_i8 wf[8];
+            u32 i2 = (wm.i1 + 1u < TW) ? (wm.i1 + 1u) : 0u;
 #pragma unroll
-            for (u32 u = 0u; u < 8u; u += 2u) {
-                rocm_decode_wmma_i8_store<K2>(&sm.k.wtiles[cur][(u * 8u + j) * TW], wm, lane, w_buf);
-                rocm_decode_wmma_i8_store<K2>(&sm.k.wtiles[cur][((u + 1u) * 8u + j) * TW], wm, lane, w_buf + 64u);
-                asm volatile("" ::: "memory");
-                wf[u] = *reinterpret_cast<const prim::wmma_i8*>(reinterpret_cast<const u8*>(w_buf) + x_off);
-                wf[u + 1u] = *reinterpret_cast<const prim::wmma_i8*>(reinterpret_cast<const u8*>(w_buf + 64u) + x_off);
+            for (u32 u = 0u; u < 8u; u++) {
+                rocm_decode_wmma_i8_store<K2>(&sm.k.wtiles[0][(u * 8u + j) * TW], wm, i2, lane,
+                                              w_buf + u * 64u);
             }
-            rocm_pf_tiles8<NT, SUB_ELEMS, prim::wmma_i8, prim::wmma_i32>(
-                pre_b, wf, full_m, rem_t, x_off, sc_off, acc,
-                [](prim::wmma_i32 a, prim::wmma_i8 x, prim::wmma_i8 b) { return prim::mma_iu8(a, x, b); });
+            asm volatile("" ::: "memory");
+            rocm_pf_tiles8_i8<NT, SUB_ELEMS>(pre_b, w_buf, full_m, rem_t, x_off, sc_off, acc);
             pre_b += ib_stride;
 #endif
         } else {
@@ -542,7 +585,11 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w
             pre_p += ib_stride;
         }
 #endif
-        if (ib + 1u < wk.blk_per) { trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[cur ^ 1u]); prim::lds_barrier(); }
+        if (ib + 1u < wk.blk_per) {
+            if constexpr (A8) prim::lds_barrier();
+            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[A8 ? 0u : (cur ^ 1u)]);
+            prim::lds_barrier();
+        }
     }
 #if !defined(__GFX12__)
     if constexpr (!A8 && trellis::book_scale<BOOK>() != 1.0f) {
@@ -554,8 +601,8 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT, W>& sm, const u16* pre, const u8* w
 }
 
 // Stages the WMMA tiles of output pass `q` in `sm.out`.
-template <u32 NT, u32 W = 2048u>
-TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT, W>& sm, const trellis::v8f (&acc)[NT], u32 q) {
+template <u32 NT, u32 W = 2048u, bool A8 = false>
+TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT, W, A8>& sm, const trellis::v8f (&acc)[NT], u32 q) {
     constexpr u32 PT = (NT > 1u) ? 2u : 1u;
     u32 j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     prim::lds_barrier();

@@ -58,7 +58,7 @@ fn glu_smem(bm: usize, k2: u32) -> usize {
     if bm == 0 {
         decode_smem(k2)
     } else {
-        tile_smem(bm, k2)
+        tile_smem(bm, k2, false)
     }
 }
 
@@ -382,7 +382,7 @@ pub(crate) fn propose_glu(
         ];
         let prep_draft = Draft::new(pair, prep_reads, 2 * pre_len);
         if bm > 32 {
-            let moe_blk = moe_tune.waves_per_eu();
+            let moe_blk = crate::moe::pf_waves(&moe_tune, a8);
             let up_pf = RocmPickedPrefill {
                 site: up,
                 bits: ubits,
