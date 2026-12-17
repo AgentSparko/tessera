@@ -69,6 +69,9 @@ impl Fixture {
                 let (ty, f) = match (norm, form.name()) {
                     (true, _) => (GgufType::F32, F32_FORM),
                     (false, "q8_0") => (GgufType::Q8_0, form),
+                    (false, "rocmfp4") => (GgufType::Q4_0RocmFp4, form),
+                    (false, "rocmfp4_fast") => (GgufType::Q4_0RocmFp4Fast, form),
+                    (false, "rocmfp2") => (GgufType::Q2_0RocmFpX, form),
                     _ => (GgufType::Q4_0, form),
                 };
                 GgufTensor {
@@ -195,6 +198,9 @@ fn compare(form: &'static dyn Load) {
 fn packed_engine() {
     compare(named("q8_0").unwrap());
     compare(named("q4_0").unwrap());
+    compare(named("rocmfp4").unwrap());
+    compare(named("rocmfp4_fast").unwrap());
+    compare(named("rocmfp2").unwrap());
 }
 
 #[test]

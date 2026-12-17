@@ -8,6 +8,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use tessera_engine::block;
 use tessera_engine::kv::file_at::FileExt;
+use tessera_engine::rocmfpx;
 use tessera_engine::storage::{self, Form};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +35,9 @@ pub enum GgufType {
     BF16,
     Q4_0,
     Q8_0,
+    Q4_0RocmFp4,
+    Q4_0RocmFp4Fast,
+    Q2_0RocmFpX,
 }
 
 fn format(message: impl ToString) -> Error {
@@ -124,6 +128,12 @@ impl GgufType {
             2 => Ok(Self::Q4_0),
             8 => Ok(Self::Q8_0),
             30 => Ok(Self::BF16),
+            100 => Ok(Self::Q4_0RocmFp4),
+            101 => Ok(Self::Q4_0RocmFp4Fast),
+            107 => Err(Error::DType(format!(
+                "{name}: GGUF type 107 (ambiguous legacy ROCmFP2) is refused; retag to type 111"
+            ))),
+            111 => Ok(Self::Q2_0RocmFpX),
             _ => Err(Error::DType(format!("{name}: GGUF type {id}"))),
         }
     }
@@ -135,6 +145,9 @@ impl GgufType {
             Self::Q4_0 => 2,
             Self::Q8_0 => 8,
             Self::BF16 => 30,
+            Self::Q4_0RocmFp4 => 100,
+            Self::Q4_0RocmFp4Fast => 101,
+            Self::Q2_0RocmFpX => 111,
         }
     }
 
@@ -146,6 +159,9 @@ impl GgufType {
             Self::BF16 => (1, size_of::<tessera_engine::Bf16>()),
             Self::Q4_0 => of(&block::Q4_0),
             Self::Q8_0 => of(&block::Q8_0),
+            Self::Q4_0RocmFp4 => of(&rocmfpx::ROCMFP4),
+            Self::Q4_0RocmFp4Fast => of(&rocmfpx::ROCMFP4_FAST),
+            Self::Q2_0RocmFpX => of(&rocmfpx::ROCMFP2),
         };
         if !elements.is_multiple_of(block) {
             return Err(format("incomplete GGUF block"));
@@ -479,7 +495,11 @@ impl Gguf {
             return Ok((entry.ty, Vec::new()));
         }
         let block = match entry.ty {
-            GgufType::Q4_0 | GgufType::Q8_0 => 32,
+            GgufType::Q4_0
+            | GgufType::Q8_0
+            | GgufType::Q4_0RocmFp4
+            | GgufType::Q4_0RocmFp4Fast
+            | GgufType::Q2_0RocmFpX => 32,
             _ => 1,
         };
         if !entry.bytes.is_multiple_of(rows)
@@ -552,6 +572,9 @@ impl Offer for Gguf {
             GgufType::BF16 => Stored::BF16,
             GgufType::Q8_0 => Stored::Form(&block::Q8_0),
             GgufType::Q4_0 => Stored::Form(&block::Q4_0),
+            GgufType::Q4_0RocmFp4 => Stored::Form(&rocmfpx::ROCMFP4),
+            GgufType::Q4_0RocmFp4Fast => Stored::Form(&rocmfpx::ROCMFP4_FAST),
+            GgufType::Q2_0RocmFpX => Stored::Form(&rocmfpx::ROCMFP2),
         };
         (self.entries.iter())
             .map(|(name, e)| {

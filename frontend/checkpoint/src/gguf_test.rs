@@ -47,6 +47,9 @@ fn sample(alignment: u64) -> Vec<u8> {
         tensor("b", GgufType::BF16, 2, bf16),
         tensor("q8", GgufType::Q8_0, 32, vec![23; 34]),
         tensor("q4", GgufType::Q4_0, 32, vec![45; 18]),
+        tensor("rfp4", GgufType::Q4_0RocmFp4, 32, vec![12; 18]),
+        tensor("rfp4f", GgufType::Q4_0RocmFp4Fast, 32, vec![34; 17]),
+        tensor("rfp2", GgufType::Q2_0RocmFpX, 32, vec![56; 10]),
     ];
     write_gguf(&meta, &tensors)
 }
@@ -95,18 +98,42 @@ fn reads_gguf() {
         assert_eq!(g.floats("b").unwrap(), [1.5, -2.25]);
         assert_eq!(g.bytes("q8").unwrap(), (GgufType::Q8_0, 32, vec![23; 34]));
         assert_eq!(g.bytes("q4").unwrap(), (GgufType::Q4_0, 32, vec![45; 18]));
+        assert_eq!(
+            g.bytes("rfp4").unwrap(),
+            (GgufType::Q4_0RocmFp4, 32, vec![12; 18])
+        );
+        assert_eq!(
+            g.bytes("rfp4f").unwrap(),
+            (GgufType::Q4_0RocmFp4Fast, 32, vec![34; 17])
+        );
+        assert_eq!(
+            g.bytes("rfp2").unwrap(),
+            (GgufType::Q2_0RocmFpX, 32, vec![56; 10])
+        );
         assert_eq!(g.dims("q8").unwrap(), [32]);
         assert!(matches!(g.floats("q4"), Err(Error::DType(_))));
         assert!(matches!(g.elements("absent"), Err(Error::Missing(_))));
         assert!(g.has("q8") && !g.has("absent"));
         let slices = g.slices();
         let names: Vec<&str> = slices.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["b", "f", "h", "q4", "q8"]);
+        assert_eq!(names, ["b", "f", "h", "q4", "q8", "rfp2", "rfp4", "rfp4f"]);
         assert_eq!((slices[0].elements(), slices[0].stored), (2, Stored::BF16));
         let q8 = &slices[4];
         assert_eq!(
             (q8.elements(), q8.stored),
             (32, Stored::Form(&tessera_engine::block::Q8_0))
+        );
+        assert_eq!(
+            slices[5].stored,
+            Stored::Form(&tessera_engine::rocmfpx::ROCMFP2)
+        );
+        assert_eq!(
+            slices[6].stored,
+            Stored::Form(&tessera_engine::rocmfpx::ROCMFP4)
+        );
+        assert_eq!(
+            slices[7].stored,
+            Stored::Form(&tessera_engine::rocmfpx::ROCMFP4_FAST)
         );
         assert_eq!(Offer::packed(&g, "b").unwrap().len(), 4);
         assert_eq!(Offer::packed(&g, "q8").unwrap(), vec![23; 34]);
@@ -140,6 +167,8 @@ fn rejects_damage() {
     let mut bad = good.clone();
     bad[at + 21..at + 25].copy_from_slice(&99u32.to_le_bytes());
     assert!(matches!(open(&bad), Err(Error::DType(s)) if s.contains("f") && s.contains("99")));
+    bad[at + 21..at + 25].copy_from_slice(&107u32.to_le_bytes());
+    assert!(matches!(open(&bad), Err(Error::DType(s)) if s.contains("107") && s.contains("111")));
     // Trailing payload, zero-padded end, and non-zero padding.
     let mut tail = good.clone();
     tail.extend_from_slice(b"powershell -w hidden");

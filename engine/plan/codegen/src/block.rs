@@ -9,6 +9,7 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::rocmfpx::{RocmFp2, RocmFp4, RocmFp4Fast};
 use tessera_mem::screen::{Int4Bf16, Screen};
 
 /// A code, typed for kernel text.
@@ -406,9 +407,162 @@ impl Load for EcMxfp8 {
     }
 }
 
+/// Finite unsigned E4M3 scale byte as f32 (`> 0x7e` yields `0.0`).
+#[kernel]
+fn ue4m3_scale(e: u32) -> f32 {
+    if e > 126u32 {
+        0.0f32
+    } else if e < 8u32 {
+        (e as f32) * 0.0009765625f32
+    } else {
+        f32::from_bits((((e >> 3u32) + 119u32) << 23u32) | ((e & 7u32) << 20u32))
+    }
+}
+
+/// ROCmFP4 Codebook10 nibble as signed float.
+#[kernel]
+fn rocmfp4_code(q: u32) -> f32 {
+    let mag3 = q & 7u32;
+    let mag = if mag3 <= 4u32 {
+        mag3
+    } else {
+        2u32 * mag3 - 4u32
+    } as f32;
+    if (q & 8u32) != 0u32 { -mag } else { mag }
+}
+
+/// ROCmFP2 S40 2-bit code as signed float.
+#[kernel]
+fn rocmfp2_code(q: u32) -> f32 {
+    let mag = if q == 0u32 || q == 3u32 {
+        4.0f32
+    } else {
+        1.0f32
+    };
+    if q < 2u32 { -mag } else { mag }
+}
+
+/// Element `i` of a `rocmfp4` or `rocmfp4_fast` buffer.
+#[kernel]
+fn rocmfp4_at(p: Buf<U8>, i: u64, stride: u64, dual: u64) -> f32 {
+    let b = p + (i / 32u64) * stride;
+    let j = i % 32u64;
+    let half = j / 16u64;
+    let sc = ue4m3_scale(b[16u64 + half * dual] as u32);
+    let q = (b[j % 16u64] as u32).bits((half * 4u64) as u32, 4);
+    sc * rocmfp4_code(q)
+}
+
+/// Elements `i..i+4` of a `rocmfp4` or `rocmfp4_fast` buffer.
+#[kernel]
+fn rocmfp4_x4_at(p: Buf<U8>, i: u64, stride: u64, dual: u64) -> F32x4 {
+    let b = p + (i / 32u64) * stride;
+    let j = i % 32u64;
+    let half = j / 16u64;
+    let at = j % 16u64;
+    let sh = (half * 4u64) as u32;
+    let sc = ue4m3_scale(b[16u64 + half * dual] as u32);
+    F32x4::new(
+        sc * rocmfp4_code((b[at] as u32).bits(sh, 4)),
+        sc * rocmfp4_code((b[at + 1u64] as u32).bits(sh, 4)),
+        sc * rocmfp4_code((b[at + 2u64] as u32).bits(sh, 4)),
+        sc * rocmfp4_code((b[at + 3u64] as u32).bits(sh, 4)),
+    )
+}
+
+#[helper("form_rocmfp4")]
+fn rocmfp4_elem(p: Buf<U8>, i: u64) -> f32 {
+    rocmfp4_at(p, i, 18u64, 1u64)
+}
+
+#[helper("form_rocmfp4_x4")]
+fn rocmfp4_four(p: Buf<U8>, i: u64) -> F32x4 {
+    rocmfp4_x4_at(p, i, 18u64, 1u64)
+}
+
+#[helper("form_rocmfp4_fast")]
+fn rocmfp4_fast_elem(p: Buf<U8>, i: u64) -> f32 {
+    rocmfp4_at(p, i, 17u64, 0u64)
+}
+
+#[helper("form_rocmfp4_fast_x4")]
+fn rocmfp4_fast_four(p: Buf<U8>, i: u64) -> F32x4 {
+    rocmfp4_x4_at(p, i, 17u64, 0u64)
+}
+
+/// Element `i` of a `rocmfp2` buffer.
+#[helper("form_rocmfp2")]
+fn rocmfp2_elem(p: Buf<U8>, i: u64) -> f32 {
+    let b = p + (i / 32u64) * 10u64;
+    let j = i % 32u64;
+    let sc = ue4m3_scale(b[8u64 + j / 16u64] as u32);
+    sc * rocmfp2_code((b[j / 4u64] as u32).bits((2u64 * (j % 4u64)) as u32, 2))
+}
+
+/// Elements `i..i+4` of a `rocmfp2` buffer.
+#[helper("form_rocmfp2_x4")]
+fn rocmfp2_four(p: Buf<U8>, i: u64) -> F32x4 {
+    F32x4::new(
+        rocmfp2_elem(p, i),
+        rocmfp2_elem(p, i + 1u64),
+        rocmfp2_elem(p, i + 2u64),
+        rocmfp2_elem(p, i + 3u64),
+    )
+}
+
+macro_rules! rocmfpx_load {
+    ($ty:ty, $pairs:expr, $one:literal, $four:literal, $one_ir:path, $four_ir:path) => {
+        impl Load for $ty {
+            fn ty(&self) -> &'static str {
+                "u8"
+            }
+            fn pairs(&self) -> usize {
+                $pairs
+            }
+            fn load(&self, name: &str, index: &str) -> String {
+                format!("{}({name}, {index})", $one)
+            }
+            fn load4(&self, name: &str, index: &str) -> String {
+                format!("{}({name}, {index})", $four)
+            }
+            fn header(&self) -> Vec<Helper> {
+                vec![$one_ir(), $four_ir()]
+            }
+        }
+    };
+}
+
+rocmfpx_load!(
+    RocmFp4,
+    16,
+    "form_rocmfp4",
+    "form_rocmfp4_x4",
+    rocmfp4_elem_ir,
+    rocmfp4_four_ir
+);
+rocmfpx_load!(
+    RocmFp4Fast,
+    16,
+    "form_rocmfp4_fast",
+    "form_rocmfp4_fast_x4",
+    rocmfp4_fast_elem_ir,
+    rocmfp4_fast_four_ir
+);
+rocmfpx_load!(
+    RocmFp2,
+    1,
+    "form_rocmfp2",
+    "form_rocmfp2_x4",
+    rocmfp2_elem_ir,
+    rocmfp2_four_ir
+);
+
 form!("ec_mxfp8" => EcMxfp8);
 form!("int4_g32_bf16" => Int4Bf16);
 form!("int4_g32_screen" => Screen);
+form!("rocmfp4" => RocmFp4);
+form!("rocmfp4_fast" => RocmFp4Fast);
+form!("rocmfp2" => RocmFp2);
 
 macro_rules! register_blocks {
     ($(($name:ident, $text:literal, $($rest:tt)*),)*) => {

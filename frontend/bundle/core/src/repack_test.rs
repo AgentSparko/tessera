@@ -86,7 +86,7 @@ fn toy_sized(vocab: u64, hidden: u64, heads: u64, ffn: u64) -> Bundle {
     bundle_of(graph, Weights::Held(held))
 }
 
-fn forms<'a>(b: &'a Bundle, paths: [&[PathSeg]; 3]) -> [&'a str; 3] {
+fn forms<'a, const N: usize>(b: &'a Bundle, paths: [&[PathSeg]; N]) -> [&'a str; N] {
     let pins = b.pins.as_ref().unwrap();
     paths.map(|p| pins.form(p).name())
 }
@@ -268,8 +268,10 @@ fn repacks_head_and_body() {
     }
     let nat = repack_weights(toy(), Some("mxfp8"), Some("native"), &p1, ep).unwrap();
     assert_eq!(forms(&nat, [&head, &q, &dn]), ["bf16", "mxfp8", "mxfp8"]);
-    let q8 = repack_weights(toy(), Some("q8_0"), Some("native"), &p1, ep).unwrap();
-    assert_eq!(forms(&q8, [&head, &q, &dn]), ["bf16", "q8_0", "q8_0"]);
+    for wf in ["q8_0", "rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let r = repack_weights(toy(), Some(wf), Some("native"), &p1, ep).unwrap();
+        assert_eq!(forms(&r, [&head, &q, &dn]), ["bf16", wf, wf]);
+    }
     let g = toy().graph;
     let tags = g.weights.iter().map(|w| w.path == dn).collect();
     let fp8 = bundle_of(g, Weights::Streamed(Box::new(NoStream(tags))));
@@ -300,13 +302,15 @@ fn repacks_moe_modes() {
         [f("layers"), PathSeg::Index(1), f("moe"), f("down")],
         [f("layers"), PathSeg::Index(1), f("moe"), f("down_proj")],
     );
-    for (ffn, exp, r, moe, wg, wd) in [
-        (512, 4, 4, MoeShard::Ep, "mxfp8", "mxfp8"),
-        (512, 14, 6, MoeShard::EpBal(1), "mxfp8", "mxfp8"),
-        (512, 4, 4, MoeShard::Grid(2), "mxfp8", "mxfp8"),
-        (1088, 4, 4, MoeShard::Tp, "mxfp8", "bf16"),
-        (1600, 4, 6, MoeShard::Tp, "mxfp8", "mxfp8"),
-        (1632, 12, 6, MoeShard::Tp, "mxfp8", "bf16"),
+    for (wf, ffn, exp, r, moe, wg, wd) in [
+        ("mxfp8", 512, 4, 4, MoeShard::Ep, "mxfp8", "mxfp8"),
+        ("rocmfp4", 512, 4, 4, MoeShard::Ep, "rocmfp4", "rocmfp4"),
+        ("rocmfp2", 512, 4, 4, MoeShard::Ep, "rocmfp2", "rocmfp2"),
+        ("mxfp8", 512, 14, 6, MoeShard::EpBal(1), "mxfp8", "mxfp8"),
+        ("mxfp8", 512, 4, 4, MoeShard::Grid(2), "mxfp8", "mxfp8"),
+        ("mxfp8", 1088, 4, 4, MoeShard::Tp, "mxfp8", "bf16"),
+        ("mxfp8", 1600, 4, 6, MoeShard::Tp, "mxfp8", "mxfp8"),
+        ("mxfp8", 1632, 12, 6, MoeShard::Tp, "mxfp8", "bf16"),
     ] {
         let mut cfg = KCfg::kimi_k31_small();
         cfg.stack = Stack::sized([64, 512, 2, 4, 128, ffn], 1, 16);
@@ -317,8 +321,8 @@ fn repacks_moe_modes() {
             Weights::Streamed(Box::new(NoStream(Vec::new()))),
         );
         let parts = Parts::even(r);
-        let out = repack_weights(b, Some("mxfp8"), None, &parts, moe).unwrap();
-        assert_eq!(forms(&out, [&gate, &down, &dp]), [wg, wd, "mxfp8"]);
+        let out = repack_weights(b, Some(wf), None, &parts, moe).unwrap();
+        assert_eq!(forms(&out, [&gate, &down, &dp]), [wg, wd, wf]);
         assert_sharded(&out, &parts, moe, &[&gate, &down]);
     }
     let mut cfg = KCfg::kimi_k31_small();
@@ -331,13 +335,7 @@ fn repacks_moe_modes() {
     let ec = repack_weights(b, Some("ec_mxfp8"), None, &Parts::even(1), MoeShard::Ep).unwrap();
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
-    assert_eq!(
-        (
-            ec.pins.as_ref().unwrap().form(&res).name(),
-            ec.pins.as_ref().unwrap().form(&o).name()
-        ),
-        ("bf16", "ec_mxfp8")
-    );
+    assert_eq!(forms(&ec, [&res, &o]), ["bf16", "ec_mxfp8"]);
 }
 
 #[test]

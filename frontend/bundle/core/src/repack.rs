@@ -234,13 +234,13 @@ fn is_head(path: &[PathSeg]) -> bool {
 
 fn weight_repack(form: &str) -> Result<Repack, Failure> {
     match form {
-        "mxfp8" | "mxint8" | "q8_0" => {
+        "mxfp8" | "mxint8" | "q8_0" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => {
             Repack::body(form).ok_or(format!("{form} form unavailable").into())
         }
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, q8_0, ec_mxfp8, or int4_g32)"
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, q8_0, ec_mxfp8, int4_g32, rocmfp4, rocmfp4_fast, or rocmfp2)"
         )
         .into()),
     }
@@ -287,10 +287,12 @@ fn axis_fits(
         .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
 }
 
+const REPACK_3D: &[&str] = &["mxfp8", "rocmfp4", "rocmfp4_fast", "rocmfp2"];
+
 /// Whether `target` fits `dims` under its sharded `placement`.
 fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts: &Parts) -> bool {
     let (outer, [r, c]) = dims;
-    if (outer.is_some() && target.form.name() != "mxfp8") || !target.fits([r, c]) {
+    if (outer.is_some() && !REPACK_3D.contains(&target.form.name())) || !target.fits([r, c]) {
         return false;
     }
     if parts.ranks() <= 1 {
@@ -529,7 +531,7 @@ fn repack_matching(
                     (false, _) => fits_placement(t, dims, Placement::Replicated, parts),
                     // Defer ragged splits so sharder can pick aligned groups.
                     (true, Some(p)) if is_ragged(p) => {
-                        (dims.0.is_none() || t.form.name() == "mxfp8") && t.fits(dims.1)
+                        (dims.0.is_none() || REPACK_3D.contains(&t.form.name())) && t.fits(dims.1)
                     }
                     (true, Some(p)) => fits_placement(t, dims, p, parts),
                     (true, None) => false,

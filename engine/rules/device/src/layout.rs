@@ -204,6 +204,11 @@ const HEAD_KINDS: &[Kind] = &[
     ("FORM_INT4_SCREEN", &tessera_mem::screen::Screen, 42),
     ("FORM_EC_MXFP8", &tessera_mem::ec_mxfp8::EcMxfp8, 48),
 ];
+const ROCMFPX_KINDS: &[Kind] = &[
+    ("FORM_ROCMFP4", &tessera_mem::rocmfpx::ROCMFP4, 57),
+    ("FORM_ROCMFP4_FAST", &tessera_mem::rocmfpx::ROCMFP4_FAST, 58),
+    ("FORM_ROCMFP2", &tessera_mem::rocmfpx::ROCMFP2, 59),
+];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
@@ -212,6 +217,7 @@ fn kinds() -> impl Iterator<Item = &'static Kind> {
         .chain(MIX_KINDS)
         .chain(KV_KINDS)
         .chain(HEAD_KINDS)
+        .chain(ROCMFPX_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.
