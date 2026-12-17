@@ -604,15 +604,15 @@ fn check_post_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     accepts = hc_pn_accepts,
-    emits = hc_pn_emits,
+    emits = hc_pn_emits_at(self, 0, form),
     emits_at = hc_pn_emits_at,
     needs = norm_needs(self.hidden, self.rocm, self.rocm_tune.norm_256, false),
-    source = norm_source(self.tune, self.rocm_waves, entry_name(true, self.gated, self.flags), self.slots, self.hidden, self.flags, self.rocm.then_some(RocmNormCfg { tune: self.rocm_tune, hc: self.hc, n_inj: None })),
+    source = hc_pn_source(self),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, (self.rocm, self.rocm_waves, self.rocm_tune, self.slots))),
-    row_slice = (rows, 1, 1, 0b11_0111, 0, 0),
-    stream_io = (norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, false) * 0b01_0011, norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, false) * 2),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, (self.rocm, self.rocm_waves, self.rocm_tune, self.slots, self.fold))),
+    row_slice = (rows, 1, if self.fold { self.rows + 1 } else { 1 }, 0b11_0111, 0, 0),
+    stream_io = (if self.fold { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, false) * 0b01_0011 }, if self.fold { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, false) * 2 }),
     pdl,
 )]
 struct HcPostNorm {
@@ -628,6 +628,30 @@ struct HcPostNorm {
     rocm_waves: Option<usize>,
     rocm_tune: RocmPostTune,
     slots: usize,
+    /// Whether output 0 is the next matmul's MXFP8 prep.
+    fold: bool,
+}
+
+fn hc_pn_source(k: &HcPostNorm) -> Source {
+    let entry = entry_name(true, k.gated, k.flags);
+    let rocm_cfg = k.rocm.then_some(RocmNormCfg {
+        tune: k.rocm_tune,
+        hc: k.hc,
+        n_inj: None,
+    });
+    let mut s = norm_source(
+        k.tune,
+        k.rocm_waves,
+        entry,
+        k.slots,
+        k.hidden,
+        k.flags,
+        rocm_cfg,
+    );
+    if k.fold {
+        s = with_cuda_define(s, "HCP_FOLD", 1);
+    }
+    s
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -638,14 +662,14 @@ fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
     }
 }
 
-fn hc_pn_emits(k: &HcPostNorm, f: &dyn Stored) -> bool {
-    flag_form(k.flags, 4, f)
-}
-
 fn hc_pn_emits_at(k: &HcPostNorm, output: usize, f: &dyn Stored) -> bool {
-    [4u8, 5u8]
-        .get(output)
-        .is_some_and(|&b| flag_form(k.flags, b, f))
+    let bit = match output.checked_sub(usize::from(k.fold)) {
+        None => return f.name() == "f32",
+        Some(0) => 4,
+        Some(1) => 5,
+        _ => return false,
+    };
+    flag_form(k.flags, bit, f)
 }
 
 fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
@@ -656,9 +680,14 @@ fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
     let mut args: Vec<Arg> = (0..if k.gated { 6 } else { 4 })
         .map(|i| step.read(i))
         .collect();
+    let hn = usize::from(k.fold);
+    args.extend([step.out_at(hn), step.out_at(hn + 1)]);
+    args.push(if k.fold {
+        step.out_at(0)
+    } else {
+        Arg::value(&0u64)
+    });
     args.extend([
-        step.out_at(0),
-        step.out_at(1),
         Arg::count(k.rows),
         Arg::count(k.hc),
         Arg::count(k.hidden),
@@ -681,12 +710,13 @@ fn hc_pn_load(k: &HcPostNorm, _: usize) -> Option<Load> {
         reads.push(flag_bytes(k.flags, 7, k.rows));
     }
     let nt = norm_threads(k.hidden, k.rocm, k.rocm_tune.norm_256, false);
+    let prep = k.rows.div_ceil(128) * 128 * k.hc * k.hidden * 33 / 32 * usize::from(k.fold);
     Some(Load {
         threads: k.rows * k.hc * nt,
         group: nt,
         trips: k.hidden.div_ceil(nt * 8) as f64,
         reads,
-        written: flag_bytes(k.flags, 4, h_elems) + flag_bytes(k.flags, 5, h_elems),
+        written: flag_bytes(k.flags, 4, h_elems) + flag_bytes(k.flags, 5, h_elems) + prep as f64,
         flight: nt as f64,
         group_bytes: norm_smem(nt, false) as f64,
         ..Load::default()
@@ -798,7 +828,18 @@ fn match_post_norm(tree: &Tree, at: T, peel: bool) -> Option<PostNormMatch> {
 fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
     match_post_norm(tree, at, true)
 }
-fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Vec<Draft>, String>> {
+
+/// The norm at `x`, also writing an MXFP8 prep.
+pub fn hc_norm_fold(tree: &Tree, x: T, (m, k, len): (usize, usize, usize)) -> Option<Draft> {
+    let draft = pn_draft(tree, peel_reshape_local(tree, x), false, true, Some(len))?;
+    let [rows, hc, hidden] = draft.kernel.sizes()[..] else {
+        return None;
+    };
+    let fits = rows == m && hc * hidden == k && hidden.is_multiple_of(128) && hidden <= 2560;
+    fits.then_some(draft)
+}
+
+fn pn_draft(tree: &Tree, at: T, rocm: bool, peel: bool, fold: Option<usize>) -> Option<Draft> {
     let m = match_post_norm(tree, at, peel)?;
     let mut reads = vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id];
     if let Some((y2, gate, _, _)) = m.pm.gated {
@@ -818,10 +859,15 @@ fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Ve
         rocm_waves,
         rocm_tune,
         slots,
+        fold: fold.is_some(),
     };
-    Some(Ok(vec![
-        Draft::new(kernel, reads, m.pm.total).also(m.post_id, m.pm.total),
-    ]))
+    let mut draft = Draft::new(kernel, reads, fold.unwrap_or(m.pm.total));
+    draft.also.extend(fold.map(|_| (at, m.pm.total)));
+    Some(draft.also(m.post_id, m.pm.total))
+}
+
+fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Vec<Draft>, String>> {
+    Some(Ok(vec![pn_draft(tree, at, rocm, peel, None)?]))
 }
 fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_pn_with(tree, at, false, true)

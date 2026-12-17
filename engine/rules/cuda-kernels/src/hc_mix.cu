@@ -83,13 +83,6 @@ TESSERA_FN uint4 hc_ld_u4_cs(const u16* p) {
 #endif
 }
 
-TESSERA_FN void hc_unpack8(uint4 u, float4& a, float4& b) {
-    a = make_float4(prim::from_bf16(u16(u.x)), prim::from_bf16(u16(u.x >> 16u)),
-                    prim::from_bf16(u16(u.y)), prim::from_bf16(u16(u.y >> 16u)));
-    b = make_float4(prim::from_bf16(u16(u.z)), prim::from_bf16(u16(u.z >> 16u)),
-                    prim::from_bf16(u16(u.w)), prim::from_bf16(u16(u.w >> 16u)));
-}
-
 TESSERA_FN float hc_dot8(float4 x0, float4 x1, float4 w0, float4 w1, float acc) {
     acc = fmaf(x0.w, w0.w, fmaf(x0.z, w0.z, fmaf(x0.y, w0.y, fmaf(x0.x, w0.x, acc))));
     return fmaf(x1.w, w1.w, fmaf(x1.z, w1.z, fmaf(x1.y, w1.y, fmaf(x1.x, w1.x, acc))));
@@ -97,7 +90,7 @@ TESSERA_FN float hc_dot8(float4 x0, float4 x1, float4 w0, float4 w1, float acc) 
 
 #if defined(TESSERA_CUDA)
 TESSERA_FN void hc_ld_hn8(const void* p, u64 off, bool bf16, float4& a, float4& b) {
-    if (bf16) hc_unpack8(hc_ld_u4_cs(static_cast<const u16*>(p) + off), a, b);
+    if (bf16) prim::unpack_bf16x8(hc_ld_u4_cs(static_cast<const u16*>(p) + off), a, b);
     else {
         const float* fp = static_cast<const float*>(p) + off;
         a = hc_ld_f4_cs(fp);
@@ -631,7 +624,7 @@ TESSERA_FN float hc_dot8_m1(uint4 w, const void* down_p, u32 i, float acc) {
 #else
         uint4 xv = *reinterpret_cast<const uint4*>(static_cast<const u16*>(down_p) + i);
 #endif
-        hc_unpack8(xv, x0, x1);
+        prim::unpack_bf16x8(xv, x0, x1);
     } else {
         const float* dp = static_cast<const float*>(down_p) + i;
 #if defined(TESSERA_CUDA)
@@ -749,7 +742,7 @@ TESSERA_FN void hc_up_mix_dec_body(
             u32 sr = tid >> 5u, sc = (tid & 31u) << 3u;
             if (sr < MR) {
                 float4 a, b;
-                hc_unpack8(*reinterpret_cast<const uint4*>(
+                prim::unpack_bf16x8(*reinterpret_cast<const uint4*>(
                                static_cast<const u16*>(down_p) + u64(sr) * 256u + sc),
                            a, b);
                 *reinterpret_cast<float4*>(&sh.sx[sr][sc]) = a;
@@ -768,7 +761,7 @@ TESSERA_FN void hc_up_mix_dec_body(
 #pragma unroll
         for (u32 step = 0u; step < 4u; step++) {
             float4 w0, w1;
-            hc_unpack8(wvs[step], w0, w1);
+            prim::unpack_bf16x8(wvs[step], w0, w1);
             u32 kk = step * 64u + wbase;
 #pragma unroll
             for (u32 r = 0u; r < MR; r++) {
@@ -785,7 +778,7 @@ TESSERA_FN void hc_up_mix_dec_body(
             u32 kk = kb + (s << 3u);
             if (kk < k) {
                 float4 w0, w1;
-                hc_unpack8(hc_ld_u4_cs(wp + kk), w0, w1);
+                prim::unpack_bf16x8(hc_ld_u4_cs(wp + kk), w0, w1);
 #pragma unroll
                 for (u32 r = 0u; r < MR; r++) {
                     if (r < m) {
@@ -799,7 +792,7 @@ TESSERA_FN void hc_up_mix_dec_body(
                             uint4 xv = *reinterpret_cast<const uint4*>(
                                 static_cast<const u16*>(down_p) + doff);
 #endif
-                            hc_unpack8(xv, x0, x1);
+                            prim::unpack_bf16x8(xv, x0, x1);
                         } else {
                             const float* dp = static_cast<const float*>(down_p) + doff;
 #if defined(TESSERA_CUDA)

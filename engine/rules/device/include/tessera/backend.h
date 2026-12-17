@@ -348,6 +348,17 @@ TESSERA_FN float round_bf16(float x) {
     return from_bf16(to_bf16(x));
 }
 
+TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b) {
+    return make_uint4(to_bf16x2(a.x, a.y), to_bf16x2(a.z, a.w), to_bf16x2(b.x, b.y), to_bf16x2(b.z, b.w));
+}
+
+TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b) {
+    a = make_float4(from_bits(pk.x << 16), from_bits(pk.x & 0xFFFF0000u),
+                    from_bits(pk.y << 16), from_bits(pk.y & 0xFFFF0000u));
+    b = make_float4(from_bits(pk.z << 16), from_bits(pk.z & 0xFFFF0000u),
+                    from_bits(pk.w << 16), from_bits(pk.w & 0xFFFF0000u));
+}
+
 // `x` within the finite FP16 range. NaN stays NaN.
 TESSERA_FN float clamp_fp16(float x) {
     return x > 65504.0f ? 65504.0f : (x < -65504.0f ? -65504.0f : x);

@@ -120,9 +120,9 @@ TESSERA_FN bool ranges_disjoint(u64 a, u64 a_len, u64 b, u64 b_len) {
 TESSERA_FN uint4 load_cv4(const void* p);
 TESSERA_FN u64 recv_off(u64 par, u32 src, u32 nr);
 TESSERA_FN void piece_bounds(u64 slice, u32 p, u64& lo, u64& hi);
-TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b);
+using prim::pack_bf16x8;
+using prim::unpack_bf16x8;
 TESSERA_FN uint2 pack_bf16x4(float4 v);
-TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b);
 TESSERA_FN void load_f32x16(const float* src, u64 blk, bool aligned, float4& v0, float4& v1,
                             float4& v2, float4& v3);
 TESSERA_FN void store_f32x16(float* dst, u64 blk, bool aligned, float4 v0, float4 v1, float4 v2,

@@ -1,6 +1,8 @@
 // Fused CUDA HyperConn residual injection kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/mma>
+#include <tessera/1/matmul>
 
 #ifndef HCP_THREADS
 #define HCP_THREADS 256
@@ -472,12 +474,21 @@ TESSERA_FN void hc_norm_body(
                         hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
                         o0[sl] = hc_gain4(o0[sl], ga, inv);
                         o1[sl] = hc_gain4(o1[sl], gb, inv);
-                        if constexpr (!INJECT) hc_st8<HCP_NT_HN>(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
-                        else {
+                        if constexpr (!INJECT) {
+#if defined(HCP_FOLD)
+                            hc_st8_round<HCP_NT_HN>(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
+#else
+                            hc_st8<HCP_NT_HN>(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
+#endif
+                        } else {
                             hc_st8_round<HCP_NT_HN>(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
                             hc_inj_accum8(acc, o0[sl], o1[sl], w_inj, 0u, n_inj, hc * hidden, u32(col));
                         }
                     }
+#if defined(HCP_FOLD)
+                    // Matmul prep from `hn` values.
+                    matmul::mx8_store8(inj_out, rows, hc * hidden, r, h * hidden + c, c < hidden, o0[sl], o1[sl]);
+#endif
                 }
             }
         }
@@ -558,9 +569,9 @@ TESSERA_FN void hc_norm_body(
 #define HC_PG(N, H, Y, I, O, Y2, G2) \
     extern "C" __global__ HCP_BOUNDS void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ y2, const void* __restrict__ g, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 flags) { TESSERA_PDL(); (void)flags; hc_post_body<true>(h, y, i, y2, g, o, r, hc, hd, H, Y, I, O, Y2, G2); }
 #define HC_PN(N, FL) \
-    extern "C" __global__ HCP_NORM_BOUNDS void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, float eps, u32 flags) { TESSERA_PDL(); (void)hc; (void)flags; hc_norm_body<false, false>(h, y, i, g, nullptr, nullptr, nullptr, nullptr, hn, o, r, HC_CNT, hd, 0u, eps, 1.0f, 1.0f, FL, 0u); }
+    extern "C" __global__ HCP_NORM_BOUNDS void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, void* __restrict__ hn, void* __restrict__ o, void* __restrict__ xq, u32 r, u32 hc, u32 hd, float eps, u32 flags) { TESSERA_PDL(); (void)hc; (void)flags; hc_norm_body<false, false>(h, y, i, g, nullptr, nullptr, nullptr, xq, hn, o, r, HC_CNT, hd, 0u, eps, 1.0f, 1.0f, FL, 0u); }
 #define HC_PNG(N, FL) \
-    extern "C" __global__ HCP_NORM_BOUNDS void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, const void* __restrict__ y2, const void* __restrict__ gt, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, float eps, u32 flags) { TESSERA_PDL(); (void)hc; (void)flags; hc_norm_body<true, false>(h, y, i, g, nullptr, y2, gt, nullptr, hn, o, r, HC_CNT, hd, 0u, eps, 1.0f, 1.0f, FL, 0u); }
+    extern "C" __global__ HCP_NORM_BOUNDS void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, const void* __restrict__ y2, const void* __restrict__ gt, void* __restrict__ hn, void* __restrict__ o, void* __restrict__ xq, u32 r, u32 hc, u32 hd, float eps, u32 flags) { TESSERA_PDL(); (void)hc; (void)flags; hc_norm_body<true, false>(h, y, i, g, nullptr, y2, gt, xq, hn, o, r, HC_CNT, hd, 0u, eps, 1.0f, 1.0f, FL, 0u); }
 #define HC_PNI(N, FL) \
     extern "C" __global__ HCP_NORM_INJ_BOUNDS void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, const u16* __restrict__ w, void* __restrict__ io, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 ni, float eps, float s1, float s2, u32 flags, u32 ifl) { TESSERA_PDL(); (void)hc; (void)ni; (void)flags; hc_norm_body<false, true>(h, y, i, g, w, nullptr, nullptr, io, hn, o, r, HC_CNT, hd, HC_NI, eps, s1, s2, FL, ifl); }
 #define HC_PNIG(N, FL) \

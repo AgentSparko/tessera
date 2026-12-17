@@ -8,6 +8,7 @@ mod gate_mm;
 mod hc_mix;
 mod hc_post;
 mod hc_pre;
+pub use hc_post::hc_norm_fold;
 mod kfly_meld;
 mod kit;
 mod mhc;

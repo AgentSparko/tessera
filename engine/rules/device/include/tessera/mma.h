@@ -629,6 +629,33 @@ TESSERA_FN u16 f2_e4m3x2(float a, float b) {
     return r;
 }
 
+// The largest magnitude's bits. NaN sorts above infinity.
+TESSERA_FN u32 umax4(float4 v) {
+    return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
+               max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
+}
+
+TESSERA_FN u32 e4m3x4(float4 v, float inv) {
+    return u32(f2_e4m3x2(v.x * inv, v.y * inv)) | (u32(f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
+}
+
+// Scale bytes from lanes 0, `STEP`, 2x and 3x down.
+template <u32 STEP> TESSERA_FN u32 pack_sc4(u32 e) {
+    return (e & 0xFFu) | ((__shfl_down_sync(0xFFFFFFFFu, e, STEP) & 0xFFu) << 8u)
+         | ((__shfl_down_sync(0xFFFFFFFFu, e, 2u * STEP) & 0xFFu) << 16u)
+         | ((__shfl_down_sync(0xFFFFFFFFu, e, 3u * STEP) & 0xFFu) << 24u);
+}
+
+// Eight E4M3 codes. Four lanes share one group scale.
+TESSERA_FN uint2 mx8_quant8(float4 a, float4 b, u32& e) {
+    u32 m = max(umax4(a), umax4(b));
+    m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 1u));
+    m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 2u));
+    float inv = 1.0f;
+    e = m > 0x7F800000u ? 0xFFu : mx_scale(__uint_as_float(m), inv);
+    return make_uint2(e4m3x4(a, inv), e4m3x4(b, inv));
+}
+
 TESSERA_FN void mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb,
                         u16 bid_a = 0u) {
     const u16 z = 0u;

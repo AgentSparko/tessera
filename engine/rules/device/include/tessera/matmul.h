@@ -239,6 +239,20 @@ template <u32 KS> TESSERA_FN u32 swiz(u32 r, u32 c) {
     return (c ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Stores row values at `col` as the MXFP8 prep would.
+TESSERA_FN void mx8_store8(void* xq, u32 m, u32 k, u32 row, u32 col, bool live, float4 a, float4 b) {
+    u32 e, r = row & 127u;
+    uint2 q = mma::mx8_quant8(a, b, e);
+    u32 sc = mma::pack_sc4<4u>(e);
+    if (!live) return;
+    u32* tile = static_cast<u32*>(xq) + (u64(row >> 7u) * (k >> 6u) + (col >> 6u)) * 2048ull;
+    *reinterpret_cast<uint2*>(tile + (r << 4u) + swiz<16u>(r, (col >> 4u) & 3u) + ((col >> 2u) & 2u)) = q;
+    u32* xs = reinterpret_cast<u32*>(static_cast<u8*>(xq) + (u64((m + 127u) >> 7u) << 7u) * k);
+    if ((col & 127u) == 0u) xs[(u64(row >> 7u) * (k >> 7u) + (col >> 7u)) * 128ull + r] = sc;
+}
+#endif
+
 TESSERA_FN void mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
     mma::mma_staged_m16n8k16(d, a, b);
 }

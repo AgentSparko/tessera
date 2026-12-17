@@ -36,18 +36,6 @@ TESSERA_FN u64 recv_off(u64 par, u32 src, u32 nr) {
     return (par * nr + src) * SLOT_BYTES;
 }
 
-TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b) {
-    return make_uint4(prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
-                      prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
-}
-
-TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b) {
-    a = make_float4(prim::from_bits(pk.x << 16), prim::from_bits(pk.x & 0xFFFF0000u),
-                    prim::from_bits(pk.y << 16), prim::from_bits(pk.y & 0xFFFF0000u));
-    b = make_float4(prim::from_bits(pk.z << 16), prim::from_bits(pk.z & 0xFFFF0000u),
-                    prim::from_bits(pk.w << 16), prim::from_bits(pk.w & 0xFFFF0000u));
-}
-
 TESSERA_FN void load_f32x16(const float* src, u64 blk, bool aligned, float4& v0, float4& v1,
                             float4& v2, float4& v3) {
     if (aligned) {

@@ -312,13 +312,8 @@ fn intel_one_shot_dispatch() {
         "compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0"
     ))
     .unwrap();
-    let dis = b.status.success()
-        && run(&format!(
-            "disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q"
-        ))
-        .unwrap()
-        .status
-        .success();
+    let cmd = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
+    let dis = b.status.success() && run(&cmd).unwrap().status.success();
     let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
     let (ze, a0, a1) = (
         rd(".ze_info"),

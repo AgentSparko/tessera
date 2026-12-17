@@ -2598,6 +2598,7 @@ name = "tessera-cuda-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-composites",
+ "tessera-cuda-kernels",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-a8",
  "tessera-device",
