@@ -167,7 +167,7 @@ fn rocm_softcap_selection() {
         (1u64, "rocm_pick_glu_p16k9"),
         (4, "rocm_pick_glu_gk9"),
         (256, "rocm_glu_pf32_p16k9"),
-        (900, "rocm_pick_pf128_p16k9"),
+        (900, "rocm_pick_pf128_p16k9_a8"),
     ] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev_k9).unwrap();
         let entries: Vec<_> = plan.steps.iter().map(|s| s.kernel.entry()).collect();
@@ -272,7 +272,8 @@ fn rocm_softcap_parity() {
             let mut runner = open(plan, &env.settings).unwrap();
             load_all(&mut *runner, &ws, &packed);
             let tag = format!("{fname} m={m} gcap={gcap} ucap={ucap}");
-            let tol = [0.9999, f32::INFINITY];
+            let q8 = names.iter().any(|nm| nm.contains("_a8_"));
+            let tol = [if q8 { 0.999 } else { 0.9999 }, f32::INFINITY];
             run_close(&mut *runner, &inputs, &want[0], tol, &tag);
         }
     }

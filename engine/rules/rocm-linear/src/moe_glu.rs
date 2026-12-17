@@ -359,7 +359,9 @@ pub(crate) fn propose_glu(
     };
     let len = gate.rows * gate.n;
     if let Some(bm) = prefill_bm(gate) {
-        let pre_len = max_pick_subtiles(gate.rows, gate.count) * 8 * gate.k;
+        let moe_tune = crate::moe::Tune::at(&tree.knobs, target);
+        let a8 = bm > 32 && crate::moe::use_pf_a8(tree, &moe_tune, gate, gbook);
+        let pre_len = crate::moe::pre_len(gate.rows, gate.count, gate.k, a8);
         let pair = RocmPickPrep {
             rows: gate.rows,
             k: gate.k,
@@ -370,6 +372,7 @@ pub(crate) fn propose_glu(
             bm,
             turned: true,
             min_blocks: prep_blk,
+            a8,
         };
         let prep_reads = [
             node(greads, 0),
@@ -379,7 +382,7 @@ pub(crate) fn propose_glu(
         ];
         let prep_draft = Draft::new(pair, prep_reads, 2 * pre_len);
         if bm > 32 {
-            let moe_blk = crate::moe::Tune::at(&tree.knobs, target).waves_per_eu();
+            let moe_blk = moe_tune.waves_per_eu();
             let up_pf = RocmPickedPrefill {
                 site: up,
                 bits: ubits,
@@ -388,6 +391,7 @@ pub(crate) fn propose_glu(
                 min_blocks: moe_blk,
                 pre_off: pre_len,
                 mix_k: 0,
+                a8,
             };
             let gate_pf = RocmPickedPrefill {
                 site: *gate,
@@ -397,6 +401,7 @@ pub(crate) fn propose_glu(
                 min_blocks: moe_blk,
                 pre_off: 0,
                 mix_k: 0,
+                a8,
             };
             let up_reads = [
                 Read::Draft(1),

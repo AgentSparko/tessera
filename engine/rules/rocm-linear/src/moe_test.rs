@@ -139,8 +139,10 @@ fn check_picked_trellis(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes))]);
     let tag = format!("{fname} p={post} s={side} m={m} {names:?}");
-    let gfx12_pf = env.platform.arch.starts_with("gfx12") && want_prefix == "rocm_picked_pf";
-    let tol = [if gfx12_pf { 0.999 } else { 0.9999 }, f32::INFINITY];
+    let q8_pf = (env.platform.arch.starts_with("gfx12")
+        || names.iter().any(|n| n.contains("_a8_")))
+        && want_prefix == "rocm_picked_pf";
+    let tol = [if q8_pf { 0.999 } else { 0.9999 }, f32::INFINITY];
     run_close(&mut *runner, &inputs, &want[0], tol, &tag);
 }
 
@@ -270,10 +272,12 @@ fn rocm_picked_mix_parity() {
         let pins = Pins::default().pin("w", form).pin("w_sh", BF16_FORM);
         let dev = Device::default().on(rdna.clone()).pinned(pins.clone());
         let g = mix_graph([ex, top_k, inp, out], post, shared_k);
-        let pfx = match (toks > 1, shared_k.is_some()) {
-            (true, _) => "rocm_picked_pf_mix_t",
-            (false, true) => "rocm_picked_mix_shared",
-            (false, false) => "rocm_picked_trellis_mix_t",
+        let a8_def = toks > 1 && fname.contains("pmul1x_f16");
+        let pfx = match (toks > 1, a8_def, shared_k.is_some()) {
+            (true, true, _) => "rocm_picked_pf_mix_a8_t",
+            (true, false, _) => "rocm_picked_pf_mix_t",
+            (false, _, true) => "rocm_picked_mix_shared",
+            (false, _, false) => "rocm_picked_trellis_mix_t",
         };
         let plan = lower(&g, 0, &[(Rows, toks as u64)], &dev).unwrap();
         assert_eq!(
@@ -288,8 +292,24 @@ fn rocm_picked_mix_parity() {
                 .parse("rocm_picked_trellis:pf_atomic_mix=0")
                 .unwrap();
             let p = lower(&g, 0, &[(Rows, toks as u64)], &off).unwrap();
-            let unfused = format!("rocm_picked_pf_t_{fname}");
-            assert!(p.steps.iter().any(|s| s.kernel.name() == unfused));
+            let uf = format!(
+                "{}_{fname}",
+                if a8_def {
+                    "rocm_picked_pf_a8_t"
+                } else {
+                    "rocm_picked_pf_t"
+                }
+            );
+            assert!(p.steps.iter().any(|s| s.kernel.name() == uf));
+            if a8_def {
+                let mut f16 = dev.clone();
+                f16.knobs.parse("rocm_picked_trellis:a8=0").unwrap();
+                let p = lower(&g, 0, &[(Rows, toks as u64)], &f16).unwrap();
+                assert_eq!(
+                    p.steps.last().unwrap().kernel.name(),
+                    format!("rocm_picked_pf_mix_t_{fname}")
+                );
+            }
         }
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
@@ -327,13 +347,37 @@ fn rocm_picked_mix_parity() {
         }
         let want = run(&g, &ws, 0, &ins).unwrap();
         let live = Device::default().on(platform.clone()).pinned(pins);
-        let mut runner = open(
-            lower(&g, 0, &[(Rows, toks as u64)], &live).unwrap(),
-            settings,
-        )
-        .unwrap();
+        let live_plan = lower(&g, 0, &[(Rows, toks as u64)], &live).unwrap();
+        let is_a8 = live_plan
+            .steps
+            .iter()
+            .any(|s| s.kernel.name().contains("_a8_"));
+        let mut runner = open(live_plan, settings).unwrap();
         load_all(&mut *runner, &ws, &packed);
         let tag = format!("{fname} m={toks} p={post} sh={}", shared_k.is_some());
-        run_close(&mut *runner, &ins, &want[0], [0.9999, 1e-2], &tag);
+        let tol = if is_a8 {
+            [0.999, f32::INFINITY]
+        } else {
+            [0.9999, 1e-2]
+        };
+        run_close(&mut *runner, &ins, &want[0], tol, &tag);
     }
+    let a8 = Device::default().on(rdna).pinned(
+        Pins::default()
+            .pin("gate_w", named("trellis_k4p5_pmul1x_f16").unwrap())
+            .pin("up_w", named("trellis_k4p5_pmul1x_f16").unwrap())
+            .pin("down_w", named("trellis_k4p5_pmul1x_f16").unwrap()),
+    );
+    let g = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
+    let names: Vec<&str> = lower(&g, 0, &[(Rows, 65)], &a8)
+        .unwrap()
+        .steps
+        .iter()
+        .map(|s| s.kernel.name())
+        .collect();
+    assert!(names.contains(&"rocm_picked_prep_pair_a8"), "{names:?}");
+    assert!(
+        names.contains(&"rocm_picked_pf_a8_t_trellis_k4p5_pmul1x_f16"),
+        "{names:?}"
+    );
 }

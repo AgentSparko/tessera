@@ -41,6 +41,8 @@ tessera_kernel_registry::knob_table! {
     group_min_rows = 16, knob 1..=256;
     shared_splits = 8, knob 1..=16;
     pf_atomic_mix = 1, knob 0..=1;
+    a8 = 0, knob 0..=1;
+    a8 = 1, chip "gfx1151";
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
@@ -52,6 +54,14 @@ pub(crate) fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
 
 pub(crate) fn max_pick_subtiles(rows: usize, count: usize) -> usize {
     rows.min(rows / 16 + count)
+}
+
+pub(crate) fn pre_len(rows: usize, count: usize, k: usize, a8: bool) -> usize {
+    max_pick_subtiles(rows, count) * if a8 { 33 * (k / 8) } else { 8 * k }
+}
+
+pub(crate) fn use_pf_a8(tree: &Tree, tune: &Tune, site: &Coded, book: u32) -> bool {
+    tune.a8() != 0 && site.turned && book == 3 && tree.chip.starts_with("gfx11")
 }
 
 /// Group meta words: two counts, tiles of four, row order.
@@ -116,48 +126,55 @@ fn decode_name(s: &Coded, grouped: bool, ks: usize) -> &'static str {
     }
 }
 
+macro_rules! pf_row {
+    ($s:literal) => {
+        [
+            concat!("rocm_pick_pf16_", $s),
+            concat!("rocm_pick_pf32_", $s),
+            concat!("rocm_pick_pf64_", $s),
+            concat!("rocm_pick_pf128_", $s),
+        ]
+    };
+}
+
 fn prefill_entry(k: &RocmPickedPrefill) -> &'static str {
-    match (k.site.turned, k.book, k.bits, k.bm) {
-        (true, 2, _, 16) => "rocm_pick_pf16_pmcgx",
-        (true, 2, _, 32) => "rocm_pick_pf32_pmcgx",
-        (true, 2, _, 64) => "rocm_pick_pf64_pmcgx",
-        (true, 2, _, _) => "rocm_pick_pf128_pmcgx",
-        (true, 1, _, 16) => "rocm_pick_pf16_mul1",
-        (true, 1, _, 32) => "rocm_pick_pf32_mul1",
-        (true, 1, _, 64) => "rocm_pick_pf64_mul1",
-        (true, 1, _, _) => "rocm_pick_pf128_mul1",
-        (true, 3, 9, 16) => "rocm_pick_pf16_p16k9",
-        (true, 3, 9, 32) => "rocm_pick_pf32_p16k9",
-        (true, 3, 9, 64) => "rocm_pick_pf64_p16k9",
-        (true, 3, 9, _) => "rocm_pick_pf128_p16k9",
-        (true, 3, _, 16) => "rocm_pick_pf16_p16",
-        (true, 3, _, 32) => "rocm_pick_pf32_p16",
-        (true, 3, _, 64) => "rocm_pick_pf64_p16",
-        (true, 3, _, _) => "rocm_pick_pf128_p16",
-        (_, _, _, 16) => "rocm_pick_pf16_gen",
-        (_, _, _, 32) => "rocm_pick_pf32_gen",
-        (_, _, _, 64) => "rocm_pick_pf64_gen",
-        _ => "rocm_pick_pf128_gen",
-    }
+    const T: [[&str; 4]; 7] = [
+        pf_row!("pmcgx"),
+        pf_row!("mul1"),
+        pf_row!("p16k9"),
+        pf_row!("p16"),
+        pf_row!("p16k9_a8"),
+        pf_row!("p16_a8"),
+        pf_row!("gen"),
+    ];
+    let r = match (k.site.turned, k.book, k.bits, k.a8) {
+        (true, 2, _, _) => 0,
+        (true, 1, _, _) => 1,
+        (true, 3, 9, false) => 2,
+        (true, 3, _, false) => 3,
+        (true, 3, 9, true) => 4,
+        (true, 3, _, true) => 5,
+        _ => 6,
+    };
+    T[r][(k.bm / 16).ilog2().min(3) as usize]
 }
 
 pub(crate) fn tile_smem(bm: usize, k2: u32) -> usize {
     (if k2 == 9 { 22 } else { 20 }) * 1024 + 4 * bm
 }
 
+fn prep_tag(pair: bool, a8: bool) -> [&'static str; 2] {
+    match (pair, a8) {
+        (false, false) => ["rocm_picked_prep", "rocm_pick_prep"],
+        (true, false) => ["rocm_picked_prep_pair", "rocm_pick_prep_pair"],
+        (false, true) => ["rocm_picked_prep_a8", "rocm_pick_prep_a8"],
+        (true, true) => ["rocm_picked_prep_pair_a8", "rocm_pick_prep_pair_a8"],
+    }
+}
+
 pub(crate) fn tile_key(s: &Coded, bm: usize, ks: usize) -> u64 {
-    tessera_lower::load_key((
-        s.rows,
-        s.n,
-        s.k,
-        s.count,
-        s.repeat,
-        s.turned,
-        s.post,
-        s.form.name(),
-        (s.x_bf16, s.y_bf16, s.o_bf16),
-        (bm, ks),
-    ))
+    let f = (s.rows, s.n, s.k, s.count, s.repeat, s.turned, s.post);
+    tessera_lower::load_key((f, s.form.name(), (s.x_bf16, s.y_bf16, s.o_bf16), bm, ks))
 }
 
 /// Appends the reads of the post-op operand.
@@ -394,12 +411,12 @@ const PREP_SMEM: usize = 4 * 1024;
 /// Grouped-expert WMMA picked trellis matmul for prefill.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed(if self.mix_k > 0 {
-        "rocm_picked_pf_mix_t"
-    } else if self.site.turned {
-        "rocm_picked_pf_t"
-    } else {
-        "rocm_picked_pf"
+    name = self.site.form.suffixed(match (self.mix_k > 0, self.a8, self.site.turned) {
+        (true, true, _) => "rocm_picked_pf_mix_a8_t",
+        (true, false, _) => "rocm_picked_pf_mix_t",
+        (false, true, _) => "rocm_picked_pf_a8_t",
+        (false, false, true) => "rocm_picked_pf_t",
+        (false, false, false) => "rocm_picked_pf",
     }),
     sizes = [self.site.rows, self.site.n, self.site.k, self.mix_k],
     work = self.site.rows * self.site.n * self.site.k,
@@ -415,7 +432,7 @@ const PREP_SMEM: usize = 4 * 1024;
     ),
     launches = prefill_launches,
     load = prefill_load,
-    load_key = tessera_lower::load_key((tile_key(&self.site, self.bm, 1), self.pre_off, self.mix_k)),
+    load_key = tessera_lower::load_key((tile_key(&self.site, self.bm, 1), self.pre_off, self.mix_k, self.a8)),
     unproven,
 )]
 pub(crate) struct RocmPickedPrefill {
@@ -426,6 +443,7 @@ pub(crate) struct RocmPickedPrefill {
     pub(crate) min_blocks: Option<usize>,
     pub(crate) pre_off: usize,
     pub(crate) mix_k: usize,
+    pub(crate) a8: bool,
 }
 
 fn prefill_accepts(k: &RocmPickedPrefill, input: usize, form: &dyn Stored) -> bool {
@@ -440,7 +458,7 @@ fn prefill_load(k: &RocmPickedPrefill, _: usize) -> Option<Load> {
     let passes = s.rows.div_ceil(s.count.max(1)).div_ceil(k.bm);
     let mut reads = vec![
         s.form.bytes(s.count * passes * s.n * s.k) as f64,
-        (2 * s.rows * s.k) as f64,
+        (if k.a8 { 33.0 / 32.0 } else { 2.0 }) * (s.rows * s.k) as f64,
         (4 * meta_len(s.rows, s.count, k.bm)) as f64,
     ];
     if s.turned {
@@ -500,7 +518,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
 /// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.su2_first.is_some() { "rocm_picked_prep_pair" } else { "rocm_picked_prep" },
+    name = prep_tag(self.su2_first.is_some(), self.a8)[0],
     sizes = [self.rows, self.k, self.count, self.bm],
     work = self.rows * self.k * if self.su2_first.is_some() { 2 } else { 1 },
     accepts = prep_accepts,
@@ -511,19 +529,11 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         rocm_moe_source(),
         "ROCM_MOE_PREP_WAVES",
         self.min_blocks,
-        if self.su2_first.is_some() { "rocm_pick_prep_pair" } else { "rocm_pick_prep" },
+        prep_tag(self.su2_first.is_some(), self.a8)[1],
     ),
     launches = prep_launches,
     load = prep_load,
-    load_key = tessera_lower::load_key((
-        self.rows,
-        self.k,
-        self.count,
-        self.repeat,
-        self.bm,
-        self.turned,
-        self.su2_first.is_some(),
-    )),
+    load_key = tessera_lower::load_key(((self.rows, self.k, self.count, self.repeat), (self.bm, self.turned, self.su2_first.is_some(), self.a8))),
     shared,
     unproven,
 )]
@@ -537,6 +547,7 @@ pub(crate) struct RocmPickPrep {
     pub(crate) bm: usize,
     pub(crate) turned: bool,
     pub(crate) min_blocks: Option<usize>,
+    pub(crate) a8: bool,
 }
 
 fn prep_accepts(_: &RocmPickPrep, _: usize, form: &dyn Stored) -> bool {
@@ -558,7 +569,7 @@ fn prep_load(p: &RocmPickPrep, _: usize) -> Option<Load> {
         group: THREADS,
         trips: (mult * (p.bm / 16)) as f64,
         reads,
-        written: (2 * mult * p.rows * p.k) as f64,
+        written: (if p.a8 { 33.0 / 32.0 } else { 2.0 }) * (mult * p.rows * p.k) as f64,
         flight: 512.0,
         group_bytes: PREP_SMEM as f64,
         ..Load::default()
@@ -580,6 +591,11 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
     if let Some(su2) = p.su2_first {
         args.push(Arg::at(step.reads[3], su2 * p.k));
     }
+    let last = if p.su2_first.is_some() {
+        max_pick_subtiles(p.rows, p.count)
+    } else {
+        usize::from(p.turned)
+    };
     args.extend([
         step.out(),
         Arg::count(p.rows),
@@ -587,12 +603,8 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
         Arg::count(p.count),
         Arg::count(p.repeat),
         Arg::count(p.bm),
+        Arg::count(last),
     ]);
-    if p.su2_first.is_some() {
-        args.push(Arg::count(max_pick_subtiles(p.rows, p.count)));
-    } else {
-        args.push(Arg::count(usize::from(p.turned)));
-    }
     vec![Launch { args, shape }]
 }
 
@@ -835,15 +847,15 @@ pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
 
 /// Emits group, prep, and prefill matmul steps.
 fn prefill_drafts(
+    tree: &Tree,
     site: Coded,
     reads: &[T],
-    bits: u32,
-    book: u32,
-    bm: usize,
+    (bits, book, bm): (u32, u32, usize),
     tune: &Tune,
     mix: Option<(T, usize)>,
 ) -> Vec<Draft> {
     let (w_t, mix_k) = mix.map_or((None, 0), |(w, k)| (Some(w), k));
+    let a8 = use_pf_a8(tree, tune, &site, book);
     let kernel = RocmPickedPrefill {
         site,
         bits,
@@ -852,6 +864,7 @@ fn prefill_drafts(
         min_blocks: tune.waves_per_eu(),
         pre_off: 0,
         mix_k,
+        a8,
     };
     let prep = RocmPickPrep {
         rows: site.rows,
@@ -863,6 +876,7 @@ fn prefill_drafts(
         bm,
         turned: site.turned,
         min_blocks: tune.prep_waves_per_eu(),
+        a8,
     };
     let [prep_reads, mut pf_reads] = site.prep_pf_reads(reads);
     if let Some(w) = w_t {
@@ -871,11 +885,7 @@ fn prefill_drafts(
     let out_len = site.rows.checked_div(mix_k).unwrap_or(site.rows) * site.n;
     vec![
         group_draft(&site, reads[2], bm),
-        Draft::new(
-            prep,
-            prep_reads,
-            max_pick_subtiles(site.rows, site.count) * 8 * site.k,
-        ),
+        Draft::new(prep, prep_reads, pre_len(site.rows, site.count, site.k, a8)),
         Draft::new(kernel, pf_reads, out_len),
     ]
 }
@@ -897,11 +907,10 @@ fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && let Some(bm) = prefill_bm(&site)
     {
         return Some(prefill_drafts(
+            tree,
             site,
             &reads,
-            bits,
-            book,
-            bm,
+            (bits, book, bm),
             &tune,
             Some((w_t, k_top)),
         ));
@@ -950,7 +959,14 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let min_blocks = tune.waves_per_eu();
     let red_blk = tune.reduce_waves_per_eu();
     if let Some(bm) = prefill_bm(&site) {
-        return Some(prefill_drafts(site, &reads, bits, book, bm, &tune, None));
+        return Some(prefill_drafts(
+            tree,
+            site,
+            &reads,
+            (bits, book, bm),
+            &tune,
+            None,
+        ));
     }
     let ks = pick_ks(&tree.knobs, target, &site);
     let len = ks * site.rows * site.n;
