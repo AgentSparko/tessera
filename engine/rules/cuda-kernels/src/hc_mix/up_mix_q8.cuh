@@ -52,6 +52,30 @@ TESSERA_FN void q8_store1(void* dst, u64 idx, float v, bool bf16) {
     else reinterpret_cast<float*>(dst)[idx] = v;
 }
 
+TESSERA_FN void q8_mix_row(
+    const void* hn_p, void* out_p, u32 row, u32 col, u32 hidden,
+    float a0, float a1, float a2, float a3, bool hn_bf16, bool out_bf16) {
+    u64 hb = u64(row) * 4ull * u64(hidden) + u64(col);
+    float hv0, hv1, hv2, hv3;
+    if (hn_bf16) {
+        const u16* hp = static_cast<const u16*>(hn_p) + hb;
+        hv0 = prim::from_bf16(q8_ld_hn1(hp));
+        hv1 = prim::from_bf16(q8_ld_hn1(hp + hidden));
+        hv2 = prim::from_bf16(q8_ld_hn1(hp + u64(hidden) * 2ull));
+        hv3 = prim::from_bf16(q8_ld_hn1(hp + u64(hidden) * 3ull));
+    } else {
+        const float* hp = static_cast<const float*>(hn_p) + hb;
+        hv0 = q8_ld_hn1(hp);
+        hv1 = q8_ld_hn1(hp + hidden);
+        hv2 = q8_ld_hn1(hp + u64(hidden) * 2ull);
+        hv3 = q8_ld_hn1(hp + u64(hidden) * 3ull);
+    }
+    float sum = fmaf(hv3, q8_sig(a3),
+                fmaf(hv2, q8_sig(a2),
+                fmaf(hv1, q8_sig(a1), hv0 * q8_sig(a0))));
+    q8_store1(out_p, u64(row) * u64(hidden) + u64(col), sum * 0.25f, out_bf16);
+}
+
 TESSERA_FN uint2 q8_unpack4_f16(u32 w4, _Float16 sc) {
     f16x2 vsc = {sc, sc};
     f16x2 vbias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
@@ -219,9 +243,9 @@ TESSERA_FN void rocm_up_mix_q8_pf(
             }
             u32 cl = (s << 6u) | cl0, rsw = (cl & 7u) << 3u;
             uint2 u0 = q8_unpack4_f16(w0, hsc), u1 = q8_unpack4_f16(w1, hsc);
-            uint2 u2 = q8_unpack4_f16(w2, hsc), u3 = q8_unpack4_f16(w3, hsc);
             *reinterpret_cast<uint4*>(&s_w[cl][(q4 * 16u) ^ rsw]) =
                 make_uint4(u0.x, u0.y, u1.x, u1.y);
+            uint2 u2 = q8_unpack4_f16(w2, hsc), u3 = q8_unpack4_f16(w3, hsc);
             *reinterpret_cast<uint4*>(&s_w[cl][(q4 * 16u + 8u) ^ rsw]) =
                 make_uint4(u2.x, u2.y, u3.x, u3.y);
         }
@@ -292,16 +316,9 @@ TESSERA_FN void rocm_up_mix_q8_pf(
     for (u32 e = 0u; e < 8u; e++) {
         u32 row = rm + prim::wmma_row(half_r, e);
         if (full_m || row < m) {
-            u64 hb = u64(row) * 4ull * hidden + col;
-            float sum = 0.0f;
-#pragma unroll
-            for (u32 hh = 0u; hh < 4u; hh++) {
-                u64 hi = hb + u64(hh) * hidden;
-                float hv = hn_bf16 ? prim::from_bf16(q8_ld_hn1(static_cast<const u16*>(hn_p) + hi))
-                                   : q8_ld_hn1(static_cast<const float*>(hn_p) + hi);
-                sum = fmaf(hv, q8_sig(acc[hh][e]), sum);
-            }
-            q8_store1(out_p, u64(row) * hidden + col, sum * 0.25f, out_bf16);
+            q8_mix_row(
+                hn_p, out_p, row, col, hidden, acc[0][e], acc[1][e], acc[2][e], acc[3][e],
+                hn_bf16, out_bf16);
         }
     }
 }
@@ -574,9 +591,14 @@ TESSERA_FN void rocm_up_mix_q8_r16x16(
 #else
 #define HC_Q8_BOUNDS(NT) __launch_bounds__(NT)
 #endif
+#if defined(HCM_PF_WAVES)
+#define HC_Q8_PF_BOUNDS __launch_bounds__(HCM_THREADS) __attribute__((amdgpu_waves_per_eu(HCM_PF_WAVES, 16)))
+#else
+#define HC_Q8_PF_BOUNDS HC_Q8_BOUNDS(HCM_THREADS)
+#endif
 
 #define HC_Q8_PF_DEF(NAME, DB)                                                                    \
-    extern "C" __global__ HC_Q8_BOUNDS(HCM_THREADS) void NAME(                                    \
+    extern "C" __global__ HC_Q8_PF_BOUNDS void NAME(                                              \
         const void* __restrict__ down_p, const u8* __restrict__ w_up,                             \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
@@ -617,6 +639,7 @@ HC_Q8_DEC_DEF(rocm_hc_up_mix_q8_dec_bf16_m8, true, 8u, 1u)
 
 #undef HC_Q8_DEC_THREADS
 #undef HC_Q8_BOUNDS
+#undef HC_Q8_PF_BOUNDS
 #undef HC_Q8_PF_DEF
 #undef HC_Q8_R16_DEF
 #undef HC_Q8_DEC_DEF

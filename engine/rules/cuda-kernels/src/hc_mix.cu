@@ -596,25 +596,9 @@ TESSERA_FN void rocm_up_mix(
         for (u32 e = 0u; e < 8u; e++) {
             u32 row = rm + prim::wmma_row(half_r, e);
             if (row < m) {
-                u64 hb = u64(row) * 4ull * u64(hidden) + u64(col);
-                float hv0, hv1, hv2, hv3;
-                if (hn_bf16) {
-                    const u16* hp = static_cast<const u16*>(hn_p) + hb;
-                    hv0 = prim::from_bf16(q8_ld_hn1(hp));
-                    hv1 = prim::from_bf16(q8_ld_hn1(hp + hidden));
-                    hv2 = prim::from_bf16(q8_ld_hn1(hp + u64(hidden) * 2ull));
-                    hv3 = prim::from_bf16(q8_ld_hn1(hp + u64(hidden) * 3ull));
-                } else {
-                    const float* hp = static_cast<const float*>(hn_p) + hb;
-                    hv0 = q8_ld_hn1(hp);
-                    hv1 = q8_ld_hn1(hp + hidden);
-                    hv2 = q8_ld_hn1(hp + u64(hidden) * 2ull);
-                    hv3 = q8_ld_hn1(hp + u64(hidden) * 3ull);
-                }
-                float sum = fmaf(hv3, q8_sig(acc[3][e]),
-                            fmaf(hv2, q8_sig(acc[2][e]),
-                            fmaf(hv1, q8_sig(acc[1][e]), hv0 * q8_sig(acc[0][e]))));
-                hc_store1(out_p, u64(row) * u64(hidden) + u64(col), sum * 0.25f, out_bf16);
+                q8_mix_row(
+                    hn_p, out_p, row, col, hidden, acc[0][e], acc[1][e], acc[2][e], acc[3][e],
+                    hn_bf16, out_bf16);
             }
         }
     }
@@ -911,8 +895,13 @@ HC_UP_DEF(cuda_hc_up_mix_bf16, true)
 #endif
 
 #if defined(TESSERA_HIP)
+#if defined(HCM_PF_WAVES)
+#define HC_UP_PF_BOUNDS __launch_bounds__(HCM_THREADS) __attribute__((amdgpu_waves_per_eu(HCM_PF_WAVES, 16)))
+#else
+#define HC_UP_PF_BOUNDS HC_UP_DEC_BOUNDS
+#endif
 #define HC_UP_ROCM_DEF(NAME, DB)                                                                  \
-    extern "C" __global__ HC_UP_DEC_BOUNDS void NAME(                                             \
+    extern "C" __global__ HC_UP_PF_BOUNDS void NAME(                                              \
         const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
@@ -922,6 +911,7 @@ HC_UP_DEF(cuda_hc_up_mix_bf16, true)
 HC_UP_ROCM_DEF(cuda_hc_up_mix_f32, false)
 HC_UP_ROCM_DEF(cuda_hc_up_mix_bf16, true)
 #undef HC_UP_ROCM_DEF
+#undef HC_UP_PF_BOUNDS
 #endif
 
 #define HC_UP_DEC_M1_DEF(NAME, DB)                                                                \
