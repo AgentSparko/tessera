@@ -6,6 +6,9 @@ pub mod attend_tiled;
 mod attend_tiled_test;
 pub mod conv;
 pub mod exec;
+pub mod gated_act;
+#[cfg(test)]
+mod gated_act_test;
 pub mod hadamard;
 mod intrinsic {
     include!("../../codegen/src/intrinsic.rs");

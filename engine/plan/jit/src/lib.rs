@@ -3,6 +3,7 @@
 mod attend;
 mod conv;
 mod expr;
+mod gated_act;
 #[cfg(test)]
 mod lib_test;
 mod lower;

@@ -891,6 +891,7 @@ pub fn run(
         "cpu_add_rms_norm" => return crate::norm_rope::exec_add_rms(args, buffers),
         "cpu_rope" => return crate::norm_rope::exec_rope(args, buffers),
         "cpu_attend_tiled" => return crate::attend_tiled::exec_attend_tiled(args, buffers),
+        "cpu_gated_act" => return crate::gated_act::exec_gated_act(args, buffers),
         _ => {}
     }
     let mut named = Vec::with_capacity(body.params.len());
