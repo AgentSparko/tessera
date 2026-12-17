@@ -467,12 +467,8 @@ fn coupled_feeders_split() {
     let out = row(&mut g, vec![Stage::Add], &[x2, d2]);
     finish(&mut g, out);
     let s = shard(&g, &Parts::even(3)).unwrap();
-    assert!(
-        s.whole.is_empty()
-            && placements(&s.graph)
-                .iter()
-                .all(|p| matches!(p, Split { .. }))
-    );
+    let ps = placements(&s.graph);
+    assert!(s.whole.is_empty() && ps.iter().all(|p| matches!(p, Split { .. })));
 }
 
 #[test]
@@ -489,10 +485,8 @@ fn summed_k_splits() {
     finish(&mut g, add);
     let even = |_: u32, _: &[usize], _: usize, c: usize| c.is_multiple_of(2);
     let s = shard_aligned(&g, &Parts::even(6), &even).unwrap();
-    let (ar, out) = (
-        Op::Row(Row(vec![Stage::AllReduce])),
-        s.graph.entries[0].outputs[0].node,
-    );
+    let ar = Op::Row(Row(vec![Stage::AllReduce]));
+    let out = s.graph.entries[0].outputs[0].node;
     let sums = s.graph.nodes.iter().enumerate().filter(|&(i, n)| {
         let id = NodeId(i as u32);
         n.op == ar && (id == out || s.graph.nodes.iter().any(|u| u.args.contains(&id)))

@@ -148,3 +148,20 @@ fn tags_stay() {
     assert_eq!(Stage::Scale(1.0).tag(), "Scale", "{why}");
     assert_eq!(Stage::Act(Act::Silu).tag(), "Act", "{why}");
 }
+
+/// Sharding leaves an inserted sum outside a named composite.
+#[test]
+fn named_leaves_sum() {
+    let mut g = with_regions(&[(7, 10, &[9])]);
+    let mut r = g.regions.pop().expect("one region");
+    let ports = [("h", 6), ("up", 3), ("down", 4)].map(|(p, n)| (p, NodeId(n)));
+    name_region(&g, &mut r, "probe", &ports, &["y"], &[], &[]).expect("a named region");
+    let want = r.named.as_ref().unwrap().body;
+    g.regions.push(r);
+    let s = shard(&g, &Parts::even(2)).unwrap().graph;
+    assert_eq!(body_hash(&s, &s.regions[0]), want);
+    assert_eq!(
+        s.node(s.regions[0].end).op,
+        Op::Row(Row(vec![Stage::AllReduce]))
+    );
+}

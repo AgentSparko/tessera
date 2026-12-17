@@ -1,5 +1,6 @@
 //! K-sharding, column-gathered sharding, and incremental transactional retyping.
 
+use super::coalesce::leave_region;
 use super::ragged::{meets_min, try_ragged_tx};
 use super::{
     Fit, Whole, adopt, insert, insert_sum, misfit, misfit_node, overlay_weight, retype_node,
@@ -599,24 +600,6 @@ fn sum_branch_fast(
     None
 }
 
-/// Keeps the node after `id` outside regions ending there.
-pub(super) fn leave_region(g: &mut Graph, id: NodeId) {
-    let new = NodeId(id.0 + 1);
-    let end = NodeId(new.0 + 1);
-    let stuck: Vec<_> = g
-        .regions
-        .iter()
-        .filter(|r| r.end == end && r.outputs != [new])
-        .map(|r| r.start)
-        .collect();
-    for r in &mut g.regions {
-        if r.outputs == [new] && r.end == end && !stuck.iter().any(|&s| r.start <= s) {
-            r.outputs = vec![id];
-            r.end = new;
-        }
-    }
-}
-
 /// Two sums an add reads become one, after any region.
 pub(super) fn merge(g: &Graph) -> Graph {
     let mut g = g.clone();
@@ -672,7 +655,7 @@ pub(super) fn merge(g: &Graph) -> Graph {
         let was_b = boundary[id.0 as usize];
         boundary[id.0 as usize] = false;
         boundary.insert(new, was_b);
-        leave_region(&mut g, id);
+        leave_region(&mut g, id, false);
         if g.regions.iter().any(|r| r.outputs.contains(&id)) {
             boundary[id.0 as usize] = true;
             let new_id = NodeId(new as u32);
@@ -826,8 +809,8 @@ pub(super) fn split_summed_k(out: &mut Graph, fit: &Fit, mut fast: bool, mut bas
             base_clean = true;
             let new = mm.0 as usize + 1;
             let was_b = boundary[mm.0 as usize];
-            boundary[mm.0 as usize] = false;
-            boundary.insert(new, was_b);
+            boundary[mm.0 as usize] = was_b && is_boundary(out, mm);
+            boundary.insert(new, was_b && is_boundary(out, NodeId(new as u32)));
             at += 1;
         }
     }

@@ -7,7 +7,8 @@ mod ragged;
 mod summed_k;
 
 use coalesce::{
-    attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, overlap_misfit, scale_fits,
+    attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, leave_region, overlap_misfit,
+    scale_fits,
 };
 use ragged::{
     axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
@@ -15,8 +16,8 @@ use ragged::{
 };
 pub use summed_k::DEFAULT_MIN_GATHER_ELEMS;
 use summed_k::{
-    Tx, adopt_tx, count_uses, feeders, is_typed, leave_region, merge, overlay_add, retype_tx,
-    settle_tx, split_summed_k,
+    Tx, adopt_tx, count_uses, feeders, is_typed, merge, overlay_add, retype_tx, settle_tx,
+    split_summed_k,
 };
 
 use crate::infer::{TypeError, infer, keeps_zero, poly};
@@ -687,7 +688,7 @@ fn gather(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
                 numerics: Some(Numerics::default()),
             };
             insert(&mut tried, reader, joined);
-            leave_region(&mut tried, reader);
+            leave_region(&mut tried, reader, false);
         }
         if adopt(out, tried, fit, 0, Some(whole)) {
             at += 1;
@@ -916,11 +917,7 @@ pub(crate) fn open(g: &mut Graph, new: NodeId, node: Node) {
 fn insert(g: &mut Graph, at: NodeId, node: Node) {
     let new = NodeId(at.0 + 1);
     open(g, new, node);
-    let redirect = |n: &mut NodeId| {
-        if *n == at {
-            *n = new;
-        }
-    };
+    let redirect = |n: &mut NodeId| *n = if *n == at { new } else { *n };
     for n in &mut g.nodes[new.0 as usize + 1..] {
         n.args.iter_mut().for_each(redirect);
     }
@@ -930,6 +927,7 @@ fn insert(g: &mut Graph, at: NodeId, node: Node) {
     for r in &mut g.regions {
         r.inputs.iter_mut().chain(&mut r.outputs).for_each(redirect);
     }
+    leave_region(g, at, true);
 }
 
 /// Retypes every op in order. Kept rows follow their appends.

@@ -478,3 +478,31 @@ pub(super) fn scale_fits(g: &Graph, w: u32, place: Placement, fit: &Fit) -> bool
                 })
         })
 }
+
+/// Keeps the node after `id` outside regions ending there.
+pub(super) fn leave_region(g: &mut Graph, id: NodeId, named_only: bool) {
+    let (new, end) = (NodeId(id.0 + 1), NodeId(id.0 + 2));
+    let can = |r: &crate::node::Region| {
+        r.end == end
+            && if named_only {
+                r.named.is_some() && r.outputs.contains(&new)
+            } else {
+                r.outputs == [new]
+            }
+    };
+    let stuck: Vec<_> = g
+        .regions
+        .iter()
+        .filter(|r| r.end == end && !can(r))
+        .map(|r| r.start)
+        .collect();
+    for r in &mut g.regions {
+        if can(r) && !stuck.iter().any(|&s| r.start <= s) {
+            r.outputs
+                .iter_mut()
+                .filter(|o| **o == new)
+                .for_each(|o| *o = id);
+            r.end = new;
+        }
+    }
+}
