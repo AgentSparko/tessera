@@ -780,8 +780,9 @@ extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
     }
 }
 
-extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
-    const trellis::x_t* x, const float* suh, u16* out, u32 m, u32 k, u32 turned) {
+template <bool GEGLU>
+TESSERA_FN void rocm_dtr_prep_body(const trellis::x_t* x, const trellis::o_t* up, const float* suh,
+                                   u16* out, u32 m, u32 k, u32 turned) {
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
     u32 ib = blockIdx.x, mb = blockIdx.y, ibs = k >> 7u;
     u32 r0 = mb * 64u, k_off = ib * 128u + lane * 4u;
@@ -792,7 +793,18 @@ extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
     for (u32 r = j; r < 64u; r += 8u) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (r0 + r < m) {
-            trellis::load_x4(x + u64(r0 + r) * k + k_off, v);
+            u64 off = u64(r0 + r) * k + k_off;
+            trellis::load_x4(x + off, v);
+            if constexpr (GEGLU) {
+                float u4[4];
+                trellis::load_o4(up + off, u4);
+#pragma unroll
+                for (u32 i = 0u; i < 4u; i++) {
+                    float a = v[i];
+                    float e = exp2f(fminf(-2.30220829f * fmaf(0.044715f * a * a, a, a), 80.0f));
+                    v[i] = a * __builtin_amdgcn_rcpf(1.0f + e) * u4[i];
+                }
+            }
             if (turned != 0u) {
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
@@ -807,6 +819,17 @@ extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
     uint4* dst = reinterpret_cast<uint4*>(out + (u64(mb) * ibs + ib) * 8192u);
 #pragma unroll
     for (u32 v = 0u; v < 4u; v++) dst[v * 256u + tid] = src[v * 256u + tid];
+}
+
+extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
+    const trellis::x_t* x, const float* suh, u16* out, u32 m, u32 k, u32 turned) {
+    rocm_dtr_prep_body<false>(x, nullptr, suh, out, m, k, turned);
+}
+
+extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep_geglu(
+    const trellis::x_t* gate, const trellis::o_t* up, const float* suh, u16* out, u32 m, u32 k,
+    u32 turned) {
+    rocm_dtr_prep_body<true>(gate, up, suh, out, m, k, turned);
 }
 #endif
 

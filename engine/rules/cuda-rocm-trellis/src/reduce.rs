@@ -208,3 +208,71 @@ fn prep_launches(p: &TrellisPrep, step: &Step) -> Vec<Launch> {
     args.extend([p.m, p.k, usize::from(p.turned)].map(Arg::count));
     crate::one_launch(args, shape)
 }
+
+/// Fuses `gelu_tanh(gate) * up` into 64x128 ROCm trellis prep.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "rocm_trellis_prep_geglu",
+    sizes = [self.m, self.k],
+    work = self.m * self.k,
+    accepts = geglu_prep_accepts,
+    emits = f32_only,
+    needs = rocm_needs(16 * 1024, THREADS, true),
+    order = Order::PerConfig,
+    source = tessera_lower::Source::rocm(
+        cuda_prefixed(
+            self.rocm.0.expect("rocm geglu prep requires rocm source"),
+            io_defs([], self.x_bf16, false, self.o_bf16),
+        ),
+        "rocm_dtr_prep_geglu",
+    ),
+    launches = geglu_prep_launches,
+    load = geglu_prep_load,
+    load_key = tessera_lower::load_key((self.m, self.k, self.turned, self.x_bf16, self.o_bf16)),
+    shared,
+    unproven,
+)]
+pub(crate) struct RocmTrellisPrepGeglu {
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) turned: bool,
+    pub(crate) x_bf16: bool,
+    pub(crate) o_bf16: bool,
+    pub(crate) rocm: RocmSource,
+}
+
+fn geglu_prep_accepts(p: &RocmTrellisPrepGeglu, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => x_accepts(p.x_bf16, form),
+        1 => x_accepts(p.o_bf16, form),
+        _ => form.name() == "f32",
+    }
+}
+
+fn geglu_prep_load(p: &RocmTrellisPrepGeglu, _: usize) -> Option<Load> {
+    let groups = (p.k / BLOCK) * p.m.div_ceil(64);
+    let mut reads = vec![
+        (elem(p.x_bf16) * p.m * p.k) as f64,
+        (elem(p.o_bf16) * p.m * p.k) as f64,
+    ];
+    if p.turned {
+        reads.push((4 * p.k) as f64);
+    }
+    Some(Load {
+        threads: groups * THREADS,
+        group: THREADS,
+        trips: 1.0,
+        reads,
+        written: (p.m * p.k) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn geglu_prep_launches(p: &RocmTrellisPrepGeglu, step: &Step) -> Vec<Launch> {
+    let shape = Shape::grid((p.k / BLOCK, p.m.div_ceil(64)), THREADS);
+    let suh = if p.turned { step.read(2) } else { step.read(0) };
+    let mut args = vec![step.read(0), step.read(1), suh, step.out()];
+    args.extend([p.m, p.k, usize::from(p.turned)].map(Arg::count));
+    crate::one_launch(args, shape)
+}

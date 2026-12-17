@@ -28,6 +28,7 @@ tessera_kernel_registry::knob_table! {
     pre_t256_tail_min = 192, knob 1..=256;
     pre_full_grid = 64, knob 1..=1024;
     pre_sk_mid_base = 32, knob 1..=1024;
+    prep_geglu = 1, knob 0..=1;
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;

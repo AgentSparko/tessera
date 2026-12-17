@@ -1,5 +1,6 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
+use super::reduce::RocmTrellisPrepGeglu;
 use super::rocm_mma::Tune as RocmTune;
 use super::{
     DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
@@ -802,6 +803,37 @@ fn match_split_silu(tree: &Tree, h: T, [m, k]: [usize; 2]) -> Option<T> {
     None
 }
 
+/// Matches unshared `gelu_tanh(gate) * up` feeding a trellis matmul.
+fn match_geglu(tree: &Tree, h: T, [m, k]: [usize; 2]) -> Option<(T, T)> {
+    let hn = tree.node(h);
+    if tree.root(h)
+        || tree.outputs.iter().any(|(o, _)| *o == h)
+        || tree.appends(h)
+        || hn.term != Term::Stage(Stage::Mul)
+        || hn.args.len() != 2
+        || tree.elements(h) != m * k
+    {
+        return None;
+    }
+    for (g, up) in [(hn.args[0], hn.args[1]), (hn.args[1], hn.args[0])] {
+        if !tree.root(g)
+            && !tree.outputs.iter().any(|(o, _)| *o == g)
+            && !tree.appends(g)
+            && tree.node(g).term == Term::Stage(Stage::Act(Act::GeluTanh))
+            && let Some(&gate) = tree.node(g).args.first()
+            && tree.node(gate).shape.last() == Some(&k)
+            && tree.elements(gate) == m * k
+            && is_io(tree.node(gate).form, true)
+            && tree.node(up).shape.last() == Some(&k)
+            && tree.elements(up) == m * k
+            && is_io(tree.node(up).form, true)
+        {
+            return Some((gate, up));
+        }
+    }
+    None
+}
+
 /// Plans prefill trellis drafts with fused prep and chains.
 pub(crate) fn plan_trellis_pre(
     tree: &Tree,
@@ -826,6 +858,21 @@ pub(crate) fn plan_trellis_pre(
             build_fused_prep(tree, raw, None, &suh, [d.m, d.k], cfg, 128),
             0,
         )
+    } else if cfg.rocm.is_some()
+        && RocmTune::at(&tree.knobs, plan_target(tree, d.m)).prep_geglu() != 0
+        && let Some((gate, up)) = match_geglu(tree, d.x, [d.m, d.k])
+    {
+        let suh = d.turn.map(|[u, _]| u);
+        let reads: Vec<_> = [gate, up].into_iter().chain(suh).map(Read::Node).collect();
+        let prep = RocmTrellisPrepGeglu {
+            m: d.m,
+            k: d.k,
+            turned: d.turned(),
+            x_bf16: tree.node(gate).form.name() == "bf16",
+            o_bf16: tree.node(up).form.name() == "bf16",
+            rocm: cfg.rocm,
+        };
+        (Draft::new(prep, reads, pre_len(d.m, d.k)), 0)
     } else {
         (plain_prep_draft(d, cfg), 0)
     };
