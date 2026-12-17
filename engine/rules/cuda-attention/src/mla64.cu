@@ -212,41 +212,62 @@ static __device__ __forceinline__ float2 mla64_lds_f2(u32 addr) {
     return r;
 }
 
-template <bool USE_BF16>
-static __device__ __forceinline__ void mla64_softmax(
-    mla64_smem& sm, u32 vmask, float scale2, u32 tid) {
+struct mla64_probs {
+    float4 p;
+    float tmax, nm;
+};
+
+template <typename SM>
+static __device__ __forceinline__ mla64_probs mla64_softmax_core(
+    SM& sm, u32 red_base, u32 vmask, float scale2, u32 tid) {
     u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u, c0 = sc_pair << 1u;
-    u32 rsw = mla_red_swz(shl), sm_base = u32(__cvta_generic_to_shared(&sm));
-    u32 a0 = sm_base + u32(sizeof(mla64_smem::kv)) + (shg << 13u) + (shl << 7u) + ((c0 ^ rsw) << 2u);
-    float2 sum0 = mla64_lds_f2(a0), sum1 = mla64_lds_f2(a0 ^ 64u);
+    u32 ra0 = red_base + (shg << 13u) + (shl << 7u) + ((c0 ^ mla_red_swz(shl)) << 2u);
+    float2 sum0 = mla64_lds_f2(ra0), sum1 = mla64_lds_f2(ra0 ^ 64u);
 #pragma unroll
     for (u32 w = 1u; w < 4u; w++) {
-        float2 t0 = mla64_lds_f2(a0 + (w << 11u));
-        float2 t1 = mla64_lds_f2((a0 ^ 64u) + (w << 11u));
+        float2 t0 = mla64_lds_f2(ra0 + (w << 11u));
+        float2 t1 = mla64_lds_f2((ra0 ^ 64u) + (w << 11u));
         sum0.x += t0.x; sum0.y += t0.y;
         sum1.x += t1.x; sum1.y += t1.y;
     }
-    bool ok0 = ((vmask >> c0) & 1u) != 0u, ok1 = ((vmask >> (c0 + 1u)) & 1u) != 0u;
-    bool ok2 = ((vmask >> (c0 + 16u)) & 1u) != 0u, ok3 = ((vmask >> (c0 + 17u)) & 1u) != 0u;
-    float v0 = ok0 ? sum0.x * scale2 : attn_neg_inf();
-    float v1 = ok1 ? sum0.y * scale2 : attn_neg_inf();
-    float v2 = ok2 ? sum1.x * scale2 : attn_neg_inf();
-    float v3 = ok3 ? sum1.y * scale2 : attn_neg_inf();
+    float v0, v1, v2, v3;
+    if (vmask == 0xFFFFFFFFu) {
+        v0 = sum0.x * scale2; v1 = sum0.y * scale2; v2 = sum1.x * scale2; v3 = sum1.y * scale2;
+    } else {
+        v0 = ((vmask >> c0) & 1u) ? sum0.x * scale2 : attn_neg_inf();
+        v1 = ((vmask >> (c0 + 1u)) & 1u) ? sum0.y * scale2 : attn_neg_inf();
+        v2 = ((vmask >> (c0 + 16u)) & 1u) ? sum1.x * scale2 : attn_neg_inf();
+        v3 = ((vmask >> (c0 + 17u)) & 1u) ? sum1.y * scale2 : attn_neg_inf();
+    }
     float tmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
-    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
-    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
+#pragma unroll
+    for (u32 off = 4u; off > 0u; off >>= 1u) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off, 8));
     float om = sm.m[sh], ol = sm.l[sh], nm = fmaxf(om, tmax);
     float cv = (ol > 0.0f) ? ((nm > om) ? attn_exp2(om - nm) : 1.0f) : 0.0f;
-    float pv0 = ok0 ? attn_exp2(v0 - nm) : 0.0f, pv1 = ok1 ? attn_exp2(v1 - nm) : 0.0f;
-    float pv2 = ok2 ? attn_exp2(v2 - nm) : 0.0f, pv3 = ok3 ? attn_exp2(v3 - nm) : 0.0f;
-    sm.p16[shg][shl][sc_pair] = attn_pack2<USE_BF16>(pv0, pv1);
-    sm.p16[shg][shl][8u + sc_pair] = attn_pack2<USE_BF16>(pv2, pv3);
+    float pv0, pv1, pv2, pv3;
+    if (vmask == 0xFFFFFFFFu) {
+        pv0 = attn_exp2(v0 - nm); pv1 = attn_exp2(v1 - nm); pv2 = attn_exp2(v2 - nm); pv3 = attn_exp2(v3 - nm);
+    } else {
+        pv0 = ((vmask >> c0) & 1u) ? attn_exp2(v0 - nm) : 0.0f;
+        pv1 = ((vmask >> (c0 + 1u)) & 1u) ? attn_exp2(v1 - nm) : 0.0f;
+        pv2 = ((vmask >> (c0 + 16u)) & 1u) ? attn_exp2(v2 - nm) : 0.0f;
+        pv3 = ((vmask >> (c0 + 17u)) & 1u) ? attn_exp2(v3 - nm) : 0.0f;
+    }
     float ps = (pv0 + pv1) + (pv2 + pv3);
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
+#pragma unroll
+    for (u32 off = 4u; off > 0u; off >>= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, off, 8);
     if (sc_pair == 0u) { sm.m[sh] = nm; sm.l[sh] = ol * cv + ps; sm.corr[sh] = cv; }
+    return {make_float4(pv0, pv1, pv2, pv3), tmax, nm};
+}
+
+template <bool USE_BF16>
+static __device__ __forceinline__ void mla64_softmax(
+    mla64_smem& sm, u32 vmask, float scale2, u32 tid) {
+    u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u;
+    u32 red_base = u32(__cvta_generic_to_shared(&sm)) + u32(sizeof(mla64_smem::kv));
+    mla64_probs pr = mla64_softmax_core(sm, red_base, vmask, scale2, tid);
+    sm.p16[shg][shl][sc_pair] = attn_pack2<USE_BF16>(pr.p.x, pr.p.y);
+    sm.p16[shg][shl][8u + sc_pair] = attn_pack2<USE_BF16>(pr.p.z, pr.p.w);
 }
 
 static __device__ __forceinline__ u32 mla64_range_mask(u32 from, u32 to, u32 p0, u32 p_end) {
@@ -634,43 +655,13 @@ static __device__ __forceinline__ void mla64_mx8_step(
     mla64_sts_f2_pair(a0 ^ 64u, s2[0], s2[1], s2[2], s2[3]); mla64_sts_f2_pair(a0 ^ 96u, s3[0], s3[1], s3[2], s3[3]);
     prim::block_sync();
     post_sync();
-    u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u, c0 = sc_pair << 1u;
-    u32 ra0 = red_base + (shg << 13u) + (shl << 7u) + ((c0 ^ mla_red_swz(shl)) << 2u);
-    float2 sum0 = mla64_lds_f2(ra0), sum1 = mla64_lds_f2(ra0 ^ 64u);
-#pragma unroll
-    for (u32 w = 1u; w < 4u; w++) {
-        float2 t0 = mla64_lds_f2(ra0 + (w << 11u)), t1 = mla64_lds_f2((ra0 ^ 64u) + (w << 11u));
-        sum0.x += t0.x; sum0.y += t0.y; sum1.x += t1.x; sum1.y += t1.y;
-    }
-    float v0, v1, v2, v3;
-    if (vmask == 0xFFFFFFFFu) {
-        v0 = sum0.x * scale2; v1 = sum0.y * scale2; v2 = sum1.x * scale2; v3 = sum1.y * scale2;
-    } else {
-        v0 = ((vmask >> c0) & 1u) ? sum0.x * scale2 : attn_neg_inf();
-        v1 = ((vmask >> (c0 + 1u)) & 1u) ? sum0.y * scale2 : attn_neg_inf();
-        v2 = ((vmask >> (c0 + 16u)) & 1u) ? sum1.x * scale2 : attn_neg_inf();
-        v3 = ((vmask >> (c0 + 17u)) & 1u) ? sum1.y * scale2 : attn_neg_inf();
-    }
-    float tmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-#pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, off, 8));
-    float om = sm.m[sh], ol = sm.l[sh], nm = fmaxf(om, tmax), cv = (ol > 0.0f) ? ((nm > om) ? attn_exp2(om - nm) : 1.0f) : 0.0f;
-    float pv0, pv1, pv2, pv3;
-    if (vmask == 0xFFFFFFFFu) {
-        pv0 = attn_exp2(v0 - nm); pv1 = attn_exp2(v1 - nm); pv2 = attn_exp2(v2 - nm); pv3 = attn_exp2(v3 - nm);
-    } else {
-        pv0 = ((vmask >> c0) & 1u) ? attn_exp2(v0 - nm) : 0.0f;
-        pv1 = ((vmask >> (c0 + 1u)) & 1u) ? attn_exp2(v1 - nm) : 0.0f;
-        pv2 = ((vmask >> (c0 + 16u)) & 1u) ? attn_exp2(v2 - nm) : 0.0f;
-        pv3 = ((vmask >> (c0 + 17u)) & 1u) ? attn_exp2(v3 - nm) : 0.0f;
-    }
-    float ps = (pv0 + pv1) + (pv2 + pv3);
-#pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, off, 8);
-    float pm = (vmask == 0u) ? 0.0f : ((tmax >= nm) ? 1.0f : attn_exp2(tmax - nm)), pinv;
+    u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u;
+    mla64_probs pr = mla64_softmax_core(sm, red_base, vmask, scale2, tid);
+    float pm = (vmask == 0u) ? 0.0f : ((pr.tmax >= pr.nm) ? 1.0f : attn_exp2(pr.tmax - pr.nm)), pinv;
     u32 psc = mma::mx_scale(pm, pinv) * 0x01010101u, pi = ((sc_pair & 3u) << 1u) | ((sc_pair >> 2u) & 1u);
-    sm.p8[shg][shl][pi] = mma::f2_e4m3x2(pv0 * pinv, pv1 * pinv); sm.p8[shg][shl][8u | pi] = mma::f2_e4m3x2(pv2 * pinv, pv3 * pinv);
-    if (sc_pair == 0u) { sm.m[sh] = nm; sm.l[sh] = ol * cv + ps; sm.corr[sh] = cv; sm.p_sc[shg][shl] = psc; }
+    sm.p8[shg][shl][pi] = mma::f2_e4m3x2(pr.p.x * pinv, pr.p.y * pinv);
+    sm.p8[shg][shl][8u | pi] = mma::f2_e4m3x2(pr.p.z * pinv, pr.p.w * pinv);
+    if (sc_pair == 0u) sm.p_sc[shg][shl] = psc;
     prim::block_sync();
     mla_rescale<16u>(o, sm.corr + (hg << 4u), g);
     u32 pa[4] = {*reinterpret_cast<const u32*>(&sm.p8[hg][g][t << 1u]), *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][t << 1u]),

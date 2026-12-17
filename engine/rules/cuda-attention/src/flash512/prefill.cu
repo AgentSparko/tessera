@@ -125,62 +125,41 @@ TESSERA_FN void f512_stage(
     const F512Args& a, const u8* dev_buf, const u8* host_buf,
     u32 slot, u32 kvh, u32 k0, u32 kv_end, u32 tid) {
     constexpr u32 BK = USE_FP8 ? 32u : 16u;
-    u32 warp = tid >> 5u, lane = tid & 31u;
+    constexpr u32 SHIFT = USE_FP8 ? 4u : 3u;
+    constexpr u32 R_STEP = USE_FP8 ? 8u : 4u;
+    constexpr u32 BYTE_SHIFT = USE_FP8 ? 0u : 1u;
+    constexpr bool DIRECT = USE_FP8 || (KV_FMT == 1u);
+    u32 lane = tid & 31u;
+    u32 c = USE_FP8 ? lane : (tid & 63u);
+    u32 r0 = USE_FP8 ? (tid >> 5u) : (tid >> 6u);
     u32 kt = (k0 < kv_end) ? min(kv_end - k0, BK) : 0u;
-    if constexpr (USE_FP8) {
-        u32 c = lane;
 #pragma unroll
-        for (u32 st = 0u; st < 4u; st++) {
-            u32 r = warp + st * 8u;
-            bool live = (r < kt);
-            u64 row = 0ull;
-            bool is_host = false;
-            if (live) {
-                if (a.page_shift == 0u) {
-                    row = u64(slot) * a.context + u64(k0 + r);
-                } else {
-                    if (lane == 0u) row = kv_row_tier(a.page_table, slot, k0 + r, a.context, a.page_shift, is_host);
-                    row = __shfl_sync(0xffffffffu, row, 0);
-                    is_host = __shfl_sync(0xffffffffu, u32(is_host), 0) != 0u;
-                }
-            }
-            u64 off = (row * a.kv_heads + kvh) * u64(F512_D) + u64(c << 4u);
-            u32 sc = (c ^ (r & 7u)) << 4u;
-            if (live && is_host) {
-                *reinterpret_cast<uint4*>(&dst[r][sc]) = *reinterpret_cast<const uint4*>(host_buf + off);
+    for (u32 st = 0u; st < 4u; st++) {
+        u32 r = r0 + st * R_STEP;
+        bool live = (r < kt);
+        u64 row = 0ull;
+        bool is_host = false;
+        if (live) {
+            if (a.page_shift == 0u) {
+                row = u64(slot) * a.context + u64(k0 + r);
             } else {
-                attn_cp_async16(&dst[r][sc], live ? (dev_buf + off) : dev_buf, live ? 16u : 0u);
+                if (lane == 0u) row = kv_row_tier(a.page_table, slot, k0 + r, a.context, a.page_shift, is_host);
+                row = __shfl_sync(0xffffffffu, row, 0);
+                is_host = __shfl_sync(0xffffffffu, u32(is_host), 0) != 0u;
             }
         }
-    } else {
-        u32 c = tid & 63u, r0 = tid >> 6u;
-#pragma unroll
-        for (u32 st = 0u; st < 4u; st++) {
-            u32 r = r0 + st * 4u;
-            bool live = (r < kt);
-            u64 row = 0ull;
-            bool is_host = false;
-            if (live) {
-                if (a.page_shift == 0u) {
-                    row = u64(slot) * a.context + u64(k0 + r);
-                } else {
-                    if (lane == 0u) row = kv_row_tier(a.page_table, slot, k0 + r, a.context, a.page_shift, is_host);
-                    row = __shfl_sync(0xffffffffu, row, 0);
-                    is_host = __shfl_sync(0xffffffffu, u32(is_host), 0) != 0u;
-                }
-            }
-            u64 off = (row * a.kv_heads + kvh) * u64(F512_D) + u64(c << 3u);
-            u32 sc = (c ^ (r & 7u)) << 3u;
-            if constexpr (KV_FMT == 1u) {
-                if (live && is_host) {
-                    *reinterpret_cast<uint4*>(&dst[r][sc]) = *reinterpret_cast<const uint4*>(host_buf + (off << 1u));
-                } else {
-                    attn_cp_async16(&dst[r][sc], live ? (dev_buf + (off << 1u)) : dev_buf, live ? 16u : 0u);
-                }
+        u64 off = (row * a.kv_heads + kvh) * u64(F512_D) + u64(c << SHIFT);
+        u32 sc = (c ^ (r & 7u)) << SHIFT;
+        if constexpr (DIRECT) {
+            u64 boff = off << BYTE_SHIFT;
+            if (live && is_host) {
+                *reinterpret_cast<uint4*>(&dst[r][sc]) = *reinterpret_cast<const uint4*>(host_buf + boff);
             } else {
-                uint4 v = live ? f512_ld8_bf16<KV_FMT>(is_host ? host_buf : dev_buf, off) : make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&dst[r][sc]) = v;
+                attn_cp_async16(&dst[r][sc], live ? (dev_buf + boff) : dev_buf, live ? 16u : 0u);
             }
+        } else {
+            uint4 v = live ? f512_ld8_bf16<KV_FMT>(is_host ? host_buf : dev_buf, off) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&dst[r][sc]) = v;
         }
     }
 }

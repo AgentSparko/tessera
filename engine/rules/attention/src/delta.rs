@@ -23,6 +23,55 @@ tessera_kernel_registry::knob_table! {
     threads = 128, knob 32..=1024;
 }
 
+/// One thread's state column across key dimensions.
+#[derive(Group)]
+struct StateCol {
+    val: [f32; 128],
+}
+
+/// Applies one recurrence row and returns its query output.
+#[kernel]
+fn delta_step(
+    col: &mut StateCol,
+    q: Buf<F32>,
+    k: Buf<F32>,
+    v: Buf<F32>,
+    decay: Buf<F32>,
+    rate: Buf<F32>,
+    scale: f32,
+    row: u32,
+    at: u64,
+    o: u64,
+    #[build] key_width: u32,
+    #[build] decay_stride: u32,
+    #[build] decay_step: u32,
+    #[build] erase: bool,
+) -> f32 {
+    let d_base = row as u64 * decay_stride as u64;
+    let mut read = 0.0f32;
+    if erase {
+        let mut seen = 0.0f32;
+        for i in 0..key_width {
+            col.val[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
+            seen += col.val[i as usize] * k[at + i as u64];
+        }
+        let change = (v[o] - seen) * rate[row as u64];
+        for i in 0..key_width {
+            col.val[i as usize] += k[at + i as u64] * change;
+            read += col.val[i as usize] * q[at + i as u64];
+        }
+        read *= scale;
+    } else {
+        let da = exp(decay[d_base]);
+        let dx = rate[row as u64] * v[o];
+        for i in 0..key_width {
+            col.val[i as usize] = col.val[i as usize] * da + dx * k[at + i as u64];
+            read += col.val[i as usize] * q[at + i as u64];
+        }
+    }
+    read
+}
+
 /// Per row: decay, write the value, answer the query.
 #[kernel]
 fn delta_rule(
@@ -51,37 +100,30 @@ fn delta_rule(
     let s = sh / heads;
     let h = sh % heads;
     let kh = h / (heads / kv_heads);
-    let mut col = [0.0f32; 128];
+    let mut col = StateCol { val: [0.0f32; 128] };
     for i in 0..key_width {
-        col[i as usize] = 0.0;
+        col.val[i as usize] = 0.0;
     }
     for t in 0..rows {
         let row = (s * rows + t) * heads + h;
         let at = ((s * rows + t) * kv_heads + kh) as u64 * key_width as u64;
-        let d_base = row as u64 * decay_stride as u64;
         let o = row as u64 * width as u64 + j as u64;
-        let mut read = 0.0f32;
-        if erase {
-            let mut seen = 0.0f32;
-            for i in 0..key_width {
-                col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
-                seen += col[i as usize] * k[at + i as u64];
-            }
-            let change = (v[o] - seen) * rate[row as u64];
-            for i in 0..key_width {
-                col[i as usize] += k[at + i as u64] * change;
-                read += col[i as usize] * q[at + i as u64];
-            }
-            read *= scale;
-        } else {
-            let da = exp(decay[d_base]);
-            let dx = rate[row as u64] * v[o];
-            for i in 0..key_width {
-                col[i as usize] = col[i as usize] * da + dx * k[at + i as u64];
-                read += col[i as usize] * q[at + i as u64];
-            }
-        }
-        out[o] = read;
+        out[o] = delta_step(
+            &mut col,
+            q,
+            k,
+            v,
+            decay,
+            rate,
+            scale,
+            row,
+            at,
+            o,
+            key_width,
+            decay_stride,
+            decay_step,
+            erase,
+        );
     }
 }
 
@@ -120,23 +162,23 @@ slot_scan!(
         let s = sh / heads;
         let h = sh % heads;
         let kh = h / (heads / kv_heads);
-        let mut col = [0.0f32; 128];
+        let mut col = StateCol { val: [0.0f32; 128] };
         let base = (sh * key_width) as u64 * width as u64 + j as u64;
     },
     open: {},
     zero: {
         for i in 0..key_width {
-            col[i as usize] = 0.0;
+            col.val[i as usize] = 0.0;
         }
     },
     load: {
         for i in 0..key_width {
-            col[i as usize] = state[base + (i * width) as u64];
+            col.val[i as usize] = state[base + (i * width) as u64];
         }
     },
     store: {
         for i in 0..key_width {
-            keep[base + (i * width) as u64] = col[i as usize];
+            keep[base + (i * width) as u64] = col.val[i as usize];
         }
     },
     row: {
@@ -145,29 +187,22 @@ slot_scan!(
     },
     step: {
         let at = (r * kv_heads + kh) as u64 * key_width as u64;
-        let d_base = row as u64 * decay_stride as u64;
-        let mut read = 0.0f32;
-        if erase {
-            let mut seen = 0.0f32;
-            for i in 0..key_width {
-                col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
-                seen += col[i as usize] * k[at + i as u64];
-            }
-            let change = (v[o] - seen) * rate[row as u64];
-            for i in 0..key_width {
-                col[i as usize] += k[at + i as u64] * change;
-                read += col[i as usize] * q[at + i as u64];
-            }
-            read *= scale;
-        } else {
-            let da = exp(decay[d_base]);
-            let dx = rate[row as u64] * v[o];
-            for i in 0..key_width {
-                col[i as usize] = col[i as usize] * da + dx * k[at + i as u64];
-                read += col[i as usize] * q[at + i as u64];
-            }
-        }
-        last = read;
+        last = delta_step(
+            &mut col,
+            q,
+            k,
+            v,
+            decay,
+            rate,
+            scale,
+            row,
+            at,
+            o,
+            key_width,
+            decay_stride,
+            decay_step,
+            erase,
+        );
     },
 );
 
