@@ -1,9 +1,9 @@
 use super::api::{EmbedOptions, finish_vec};
-use super::embed::{BatchWorker, Embedder, Limits, pool};
+use super::embed::{BatchWorker, Embedder, Limits, embed_recipe, pool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use tessera_bundle::Overrides;
-use tessera_engine::{Pick, Settings};
+use tessera_engine::{Compute, Dtype, Lower, Pick, Pins, Settings};
 use tessera_testkit::cosine_f32;
 
 /// Each eg2 case through the exlr8 release, against eg2cpu.
@@ -140,4 +140,25 @@ fn run_panic_fails_jobs() {
 fn pool_keeps_scale() {
     let rows = [3.0, 4.0, 9.0, 9.0, 1.0, 2.0, 3.0, 6.0];
     assert_eq!(pool(&rows, &[1, 2], 2, true), [[3.0, 4.0], [2.0, 4.0]]);
+}
+
+#[test]
+fn embed_recipe_defaults() {
+    let mut lo = Lower::default();
+    lo.recipe.shape.set("tiled:band", 64).unwrap();
+    let cpu = embed_recipe(&lo, Pins::default(), false);
+    assert_eq!(cpu.compute, Compute::Exact);
+    assert_eq!(cpu.shape.get("tiled", "band"), Some(64));
+    let gpu = embed_recipe(&lo, Pins::default(), true);
+    assert!(gpu.compute == Compute::Bf16 && gpu.pins.is_native());
+    assert_eq!(gpu.shape.get("tiled", "band"), Some(64));
+    let mut exact = Lower::default();
+    exact.recipe.dtype = vec![Dtype::parse(":operand=f32").unwrap()];
+    assert_eq!(
+        embed_recipe(&exact, Pins::default(), true).compute,
+        Compute::Exact
+    );
+    let mut act = Lower::default();
+    act.recipe.dtype = vec![Dtype::parse("@activation=f32").unwrap()];
+    assert!(!embed_recipe(&act, Pins::default(), true).pins.is_native());
 }

@@ -15,7 +15,7 @@ use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
-use tessera_engine::{DType, Model, Recipe, Settings, Tensor};
+use tessera_engine::{Compute, DType, Lower, Model, Pins, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 const DEFAULT_SYSTEM: &str = "Represent the user's input.";
@@ -238,6 +238,21 @@ fn groups(ids: &[Vec<u32>], padded: bool, shape: Shape) -> Vec<Vec<usize>> {
     out
 }
 
+/// Builds an embedder lowering recipe, defaulting GPU compute to BF16.
+pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
+    let mut recipe = lower.stage(pins);
+    let exact = recipe
+        .scoped
+        .iter()
+        .rev()
+        .find(|s| s.at == "*" && s.compute.is_some())
+        .is_some_and(|s| s.compute == Some(Compute::Exact));
+    if gpu && !exact && recipe.compute == Compute::Exact {
+        recipe.compute = Compute::Bf16;
+    }
+    recipe
+}
+
 impl Embedder {
     /// Loads the model in `dir` where `settings` say.
     pub fn open(
@@ -246,16 +261,26 @@ impl Embedder {
         config: &Overrides,
         progress: &Progress,
     ) -> Result<Self, Error> {
+        Self::open_lower(dir, settings, config, &Lower::default(), progress)
+    }
+
+    /// Loads the model in `dir` under `lower` choices.
+    pub fn open_lower(
+        dir: &Path,
+        settings: &Settings,
+        config: &Overrides,
+        lower: &Lower,
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        let gpu = settings.gpu().is_some();
         // GPUs lack a fast kernel for listed keys.
-        let padded = settings.gpu().is_none();
+        let padded = !gpu;
         let reading = progress.step("read model", Unit::Items, None);
         let (shape, e) = encoder::open(dir, padded, config)?;
         reading.finish();
-        let recipe = Recipe {
-            pins: e.pins,
-            ..Recipe::default()
-        };
-        let model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;
+        let recipe = embed_recipe(lower, e.pins, gpu);
+        let mut model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;
+        lower.check("embed", &mut model, progress)?;
         let mut prep = Prep {
             tokenizer: e.tokenizer,
             shape,
@@ -269,11 +294,10 @@ impl Embedder {
         };
         let mut vision = None;
         if let Some(v) = e.vision {
-            let v_recipe = Recipe {
-                pins: v.pins,
-                ..Recipe::default()
-            };
-            let v_model = Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
+            let v_recipe = embed_recipe(lower, v.pins, gpu);
+            let mut v_model =
+                Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
+            lower.check("vision", &mut v_model, progress)?;
             prep = Prep {
                 has_vision: true,
                 pos_grid: v.pos_grid,
@@ -694,9 +718,20 @@ impl Threaded {
         config: Overrides,
         progress: Progress,
     ) -> Result<Self, Error> {
+        Self::open_lower(dir, settings, config, Lower::default(), progress)
+    }
+
+    /// Opens the model in `dir` under `lower` choices.
+    pub fn open_lower(
+        dir: PathBuf,
+        settings: Settings,
+        config: Overrides,
+        lower: Lower,
+        progress: Progress,
+    ) -> Result<Self, Error> {
         let (worker, prep) = BatchWorker::spawn(
             move || {
-                let embedder = Embedder::open(&dir, &settings, &config, &progress)?;
+                let embedder = Embedder::open_lower(&dir, &settings, &config, &lower, &progress)?;
                 note!(progress, "{}: embedder loaded", embedder.device());
                 let prep = embedder.prep.clone();
                 let limits = prep.limits();
