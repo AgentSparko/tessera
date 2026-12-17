@@ -303,50 +303,69 @@ static inline void norm_rope_half128(
     }
 }
 
-template <uint FMT>
-static inline void norm_rope_half256(
+template <uint FMT, uint CHUNKS>
+static inline void norm_rope_half_wide(
     const device uchar* x,
     const device uchar* w,
     device uchar* out,
     thread const NormCtx& ctx,
     threadgroup float* tg_c,
     threadgroup float* tg_s) {
-    uint col0 = ctx.lane * 4u;
-    uint col1 = 128u + col0;
-    float4 g0 = ctx.weighted ? rp_load4(w, ctx.w_fmt, col0) : float4(1.0f);
-    float4 g1 = ctx.weighted ? rp_load4(w, ctx.w_fmt, col1) : float4(1.0f);
-    bool rot = col0 < ctx.turned;
-    float4 cv = float4(1.0f);
-    float4 sv = float4(0.0f);
+    constexpr uint PAIRS = CHUNKS * 128u;
+    constexpr uint WIDTH = CHUNKS * 256u;
+    float4 g0[CHUNKS], g1[CHUNKS], cv[CHUNKS], sv[CHUNKS];
+    bool rot[CHUNKS];
     if (ctx.nwarps > 1u) {
-        rp_fill_tg(ctx, 128u, tg_c, tg_s);
-        if (rot) {
-            cv = float4(tg_c[col0], tg_c[col0 + 1u], tg_c[col0 + 2u], tg_c[col0 + 3u]);
-            sv = float4(tg_s[col0], tg_s[col0 + 1u], tg_s[col0 + 2u], tg_s[col0 + 3u]);
+        rp_fill_tg(ctx, PAIRS, tg_c, tg_s);
+    }
+    #pragma unroll
+    for (uint ch = 0u; ch < CHUNKS; ++ch) {
+        uint col0 = ch * 128u + ctx.lane * 4u;
+        uint col1 = PAIRS + col0;
+        g0[ch] = ctx.weighted ? rp_load4(w, ctx.w_fmt, col0) : float4(1.0f);
+        g1[ch] = ctx.weighted ? rp_load4(w, ctx.w_fmt, col1) : float4(1.0f);
+        rot[ch] = col0 < ctx.turned;
+        cv[ch] = float4(1.0f);
+        sv[ch] = float4(0.0f);
+        if (rot[ch]) {
+            if (ctx.nwarps > 1u) {
+                cv[ch] = float4(tg_c[col0], tg_c[col0 + 1u], tg_c[col0 + 2u], tg_c[col0 + 3u]);
+                sv[ch] = float4(tg_s[col0], tg_s[col0 + 1u], tg_s[col0 + 2u], tg_s[col0 + 3u]);
+            } else {
+                float c0, s0, c1, s1, c2, s2, c3, s3;
+                rp_cs(ctx.pos, col0 + 0u, ctx.width, ctx.turned, ctx.theta, c0, s0);
+                rp_cs(ctx.pos, col0 + 1u, ctx.width, ctx.turned, ctx.theta, c1, s1);
+                rp_cs(ctx.pos, col0 + 2u, ctx.width, ctx.turned, ctx.theta, c2, s2);
+                rp_cs(ctx.pos, col0 + 3u, ctx.width, ctx.turned, ctx.theta, c3, s3);
+                cv[ch] = float4(c0, c1, c2, c3);
+                sv[ch] = float4(s0, s1, s2, s3);
+            }
         }
-    } else if (rot) {
-        float c0, s0, c1, s1, c2, s2, c3, s3;
-        rp_cs(ctx.pos, col0 + 0u, ctx.width, ctx.turned, ctx.theta, c0, s0);
-        rp_cs(ctx.pos, col0 + 1u, ctx.width, ctx.turned, ctx.theta, c1, s1);
-        rp_cs(ctx.pos, col0 + 2u, ctx.width, ctx.turned, ctx.theta, c2, s2);
-        rp_cs(ctx.pos, col0 + 3u, ctx.width, ctx.turned, ctx.theta, c3, s3);
-        cv = float4(c0, c1, c2, c3);
-        sv = float4(s0, s1, s2, s3);
     }
 
-    ulong base = ulong(ctx.p * ctx.heads + ctx.h0 + ctx.warp) * 256ul;
-    ulong h_stride = ulong(ctx.nwarps) * 256ul;
+    ulong base = ulong(ctx.p * ctx.heads + ctx.h0 + ctx.warp) * ulong(WIDTH);
+    ulong h_stride = ulong(ctx.nwarps) * ulong(WIDTH);
     for (uint h = ctx.h0 + ctx.warp; h < ctx.h_end; h += ctx.nwarps) {
-        float4 v0 = rp_load4_t<FMT>(x, base + col0);
-        float4 v1 = rp_load4_t<FMT>(x, base + col1);
-        float acc = simd_sum(dot(v0, v0) + dot(v1, v1));
-        float inv = rsqrt(acc * (1.0f / 256.0f) + ctx.eps);
-        float4 y0 = (v0 * inv) * g0;
-        float4 y1 = (v1 * inv) * g1;
-        float4 o0 = rot ? (y0 * cv - y1 * sv) : y0;
-        float4 o1 = rot ? (y0 * sv + y1 * cv) : y1;
-        rp_store4_t<FMT>(out, base + col0, o0);
-        rp_store4_t<FMT>(out, base + col1, o1);
+        float4 v0[CHUNKS], v1[CHUNKS];
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint ch = 0u; ch < CHUNKS; ++ch) {
+            uint col0 = ch * 128u + ctx.lane * 4u;
+            v0[ch] = rp_load4_t<FMT>(x, base + col0);
+            v1[ch] = rp_load4_t<FMT>(x, base + PAIRS + col0);
+            sum += dot(v0[ch], v0[ch]) + dot(v1[ch], v1[ch]);
+        }
+        float inv = rsqrt(simd_sum(sum) * (1.0f / float(WIDTH)) + ctx.eps);
+        #pragma unroll
+        for (uint ch = 0u; ch < CHUNKS; ++ch) {
+            uint col0 = ch * 128u + ctx.lane * 4u;
+            float4 y0 = (v0[ch] * inv) * g0[ch];
+            float4 y1 = (v1[ch] * inv) * g1[ch];
+            float4 o0 = rot[ch] ? (y0 * cv[ch] - y1 * sv[ch]) : y0;
+            float4 o1 = rot[ch] ? (y0 * sv[ch] + y1 * cv[ch]) : y1;
+            rp_store4_t<FMT>(out, base + col0, o0);
+            rp_store4_t<FMT>(out, base + PAIRS + col0, o1);
+        }
         base += h_stride;
     }
 }
@@ -446,7 +465,7 @@ static inline void norm_rope_general(
             x, pos, positions, heads, width, turned, heads_per_tg, theta, tgid, tid); \
     }
 
-#define DEFINE_NORM_ROPE_KERNEL(NAME, BODY)                                          \
+#define DEFINE_NORM_ROPE_KERNEL(NAME, ...)                                           \
     kernel void NAME(                                                                \
         const device uchar* x [[buffer(0)]], const device uint* pos [[buffer(1)]],   \
         const device uchar* w [[buffer(2)]], device uchar* out [[buffer(3)]],        \
@@ -468,7 +487,7 @@ static inline void norm_rope_general(
             flags & 3u, (flags >> 2u) & 3u, (flags >> 4u) & 3u,                      \
             ((flags >> 6u) & 1u) != 0u, eps, pos[p], theta, warp, nwarps, lane          \
         };                                                                           \
-        BODY                                                                         \
+        __VA_ARGS__                                                                  \
     }
 
 #define DEFINE_NORM_ROPE_H128(NAME, FMT)                                             \
@@ -477,11 +496,11 @@ static inline void norm_rope_general(
         threadgroup float tg_s[64];                                                  \
         norm_rope_half128<FMT>(x, w, out, ctx, tg_c, tg_s);)
 
-#define DEFINE_NORM_ROPE_H256(NAME, FMT)                                             \
+#define DEFINE_NORM_ROPE_WIDE(NAME, FMT, CHUNKS)                                     \
     DEFINE_NORM_ROPE_KERNEL(NAME,                                                    \
-        threadgroup float tg_c[128];                                                 \
-        threadgroup float tg_s[128];                                                 \
-        norm_rope_half256<FMT>(x, w, out, ctx, tg_c, tg_s);)
+        threadgroup float tg_c[(CHUNKS) * 128u];                                     \
+        threadgroup float tg_s[(CHUNKS) * 128u];                                     \
+        norm_rope_half_wide<FMT, CHUNKS>(x, w, out, ctx, tg_c, tg_s);)
 
 #define DEFINE_NORM_ROPE_GEN(NAME, ADJ)                                              \
     DEFINE_NORM_ROPE_KERNEL(NAME, norm_rope_general<ADJ>(x, w, out, ctx);)
@@ -496,8 +515,11 @@ DEFINE_ROPE_MTL(rope_mtl_f16_adj, 2u, true)
 DEFINE_NORM_ROPE_H128(norm_rope_mtl_h128_f32, 0u)
 DEFINE_NORM_ROPE_H128(norm_rope_mtl_h128_bf16, 1u)
 DEFINE_NORM_ROPE_H128(norm_rope_mtl_h128_f16, 2u)
-DEFINE_NORM_ROPE_H256(norm_rope_mtl_h256_f32, 0u)
-DEFINE_NORM_ROPE_H256(norm_rope_mtl_h256_bf16, 1u)
-DEFINE_NORM_ROPE_H256(norm_rope_mtl_h256_f16, 2u)
+DEFINE_NORM_ROPE_WIDE(norm_rope_mtl_h256_f32, 0u, 1u)
+DEFINE_NORM_ROPE_WIDE(norm_rope_mtl_h256_bf16, 1u, 1u)
+DEFINE_NORM_ROPE_WIDE(norm_rope_mtl_h256_f16, 2u, 1u)
+DEFINE_NORM_ROPE_WIDE(norm_rope_mtl_h512_f32, 0u, 2u)
+DEFINE_NORM_ROPE_WIDE(norm_rope_mtl_h512_bf16, 1u, 2u)
+DEFINE_NORM_ROPE_WIDE(norm_rope_mtl_h512_f16, 2u, 2u)
 DEFINE_NORM_ROPE_GEN(norm_rope_mtl_gen_half, false)
 DEFINE_NORM_ROPE_GEN(norm_rope_mtl_gen_adj, true)

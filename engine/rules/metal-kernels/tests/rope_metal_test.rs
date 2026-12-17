@@ -284,56 +284,24 @@ fn norm_rope_matches() {
         return;
     };
     let mut noise = Noise(197);
-    let cases = [
-        norm_case(
-            [1, 16, 128],
-            None,
-            Pairs::Halves,
-            true,
-            [F32_FORM, BF16_FORM],
-            5e-4,
-        ),
-        norm_case(
-            [32, 16, 128],
-            None,
-            Pairs::Halves,
-            true,
-            [BF16_FORM, BF16_FORM],
-            2e-2,
-        ),
-        norm_case(
-            [16, 8, 256],
-            Some(32),
-            Pairs::Halves,
-            true,
-            [F32_FORM, BF16_FORM],
-            1e-3,
-        ),
-        norm_case(
-            [4, 1, 256],
-            None,
-            Pairs::Halves,
-            false,
-            [F32_FORM, F32_FORM],
-            5e-4,
-        ),
-        norm_case(
-            [17, 6, 128],
-            Some(40),
-            Pairs::Adjacent,
-            true,
-            [F32_FORM, F32_FORM],
-            1e-3,
-        ),
-        norm_case(
-            [3, 2, 640],
-            Some(64),
-            Pairs::Halves,
-            true,
-            [F32_FORM, F32_FORM],
-            1e-3,
-        ),
+    let (h, a) = (Pairs::Halves, Pairs::Adjacent);
+    let (f, b): (&'static dyn Stored, &'static dyn Stored) = (F32_FORM, BF16_FORM);
+    let specs = [
+        ([1, 16, 128], None, h, true, [f, b], 5e-4),
+        ([32, 16, 128], None, h, true, [b, b], 2e-2),
+        ([16, 8, 256], Some(32), h, true, [f, b], 1e-3),
+        ([4, 1, 256], None, h, false, [f, f], 5e-4),
+        ([17, 6, 128], Some(40), a, true, [f, f], 1e-3),
+        ([16, 4, 512], None, h, true, [f, b], 1e-3),
+        ([16, 1, 512], Some(160), h, true, [b, b], 2e-2),
+        ([3, 2, 640], Some(64), h, true, [f, f], 1e-3),
     ];
+    let cases: Vec<NormCase> = specs
+        .iter()
+        .map(|&(dims, turned, pairs, weighted, forms, tol)| {
+            norm_case(dims, turned, pairs, weighted, forms, tol)
+        })
+        .collect();
 
     for c in &cases {
         let g = norm_rope_graph(

@@ -29,6 +29,11 @@ const NORM_H256_ENTRIES: [&str; 3] = [
     "norm_rope_mtl_h256_bf16",
     "norm_rope_mtl_h256_f16",
 ];
+const NORM_H512_ENTRIES: [&str; 3] = [
+    "norm_rope_mtl_h512_f32",
+    "norm_rope_mtl_h512_bf16",
+    "norm_rope_mtl_h512_f16",
+];
 const NORM_GEN_ENTRIES: [&str; 2] = ["norm_rope_mtl_gen_half", "norm_rope_mtl_gen_adj"];
 
 tessera_kernel_registry::knob_table! {
@@ -100,18 +105,19 @@ impl NormRopeMetal {
             if self.width == 256 {
                 return NORM_H256_ENTRIES[code];
             }
+            if self.width == 512 {
+                return NORM_H512_ENTRIES[code];
+            }
         }
         NORM_GEN_ENTRIES[usize::from(self.adjacent)]
     }
 
     fn shared_bytes(&self) -> usize {
-        if !self.adjacent && self.x_form.name() == self.out_form.name() {
-            if self.width == 128 {
-                return 64 * 2 * 4;
-            }
-            if self.width == 256 {
-                return 128 * 2 * 4;
-            }
+        if !self.adjacent
+            && self.x_form.name() == self.out_form.name()
+            && matches!(self.width, 128 | 256 | 512)
+        {
+            return (self.width / 2) * 2 * 4;
         }
         0
     }
@@ -224,7 +230,7 @@ impl Kernel for NormRopeMetal {
             reads.push(self.w_form.bytes(self.width) as f64);
         }
         let trips = hpg.div_ceil(warps) as f64;
-        let vec_wide = !self.adjacent && (self.width == 128 || self.width == 256);
+        let vec_wide = !self.adjacent && matches!(self.width, 128 | 256 | 512);
         let chunks = if vec_wide {
             (self.width / 128) as f64
         } else {
