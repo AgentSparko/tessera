@@ -10,6 +10,9 @@ use tessera_lower::{
 /// Superblock width for `pmul1x-f16` trellis matrices.
 const BLOCK: usize = 128;
 
+/// Packed `f32` words for one decoded superblock panel and bias.
+const DECODED_SB_WORDS: usize = BLOCK * BLOCK / 4 + BLOCK;
+
 /// Codebook id for `pmul1x-f16` in `tessera_mem::trellis`.
 const PMUL1X_F16_BOOK: u32 = 3;
 
@@ -18,6 +21,7 @@ tessera_kernel_registry::knob_table! {
     target_groups = 0, knob 0..=256;
     min_chunk = 32, knob 2..=128;
     max_chunk = 256, knob 8..=8192;
+    decode_kib = 8192, knob 0..=65536;
 }
 
 /// Native CPU entry for fused A8 prep, decode, and GEMM.
@@ -72,6 +76,7 @@ struct TrellisA8 {
     pub target_groups: usize,
     pub min_chunk: usize,
     pub max_chunk: usize,
+    pub decode_kib: usize,
     pub form: &'static dyn Stored,
 }
 
@@ -114,6 +119,15 @@ fn plan_chunks(
     (m.div_ceil(chunk), chunk)
 }
 
+/// Whether superblocks should predecode once into scratch.
+fn use_predecode(chunks: usize, n: usize, k: usize, decode_kib: usize) -> bool {
+    if chunks < 4 || decode_kib == 0 {
+        return false;
+    }
+    let blocks = (n / BLOCK) * (k / BLOCK);
+    blocks * DECODED_SB_WORDS * 4 <= decode_kib * 1024
+}
+
 fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
     let suh = if g.turned { step.read(2) } else { step.read(0) };
     let svh = if g.turned { step.read(3) } else { step.read(0) };
@@ -147,18 +161,25 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
     };
     let prep_groups = g.m.div_ceil(prep_strip);
     let n_blocks = g.n / BLOCK;
+    let kb_cnt = g.k / BLOCK;
     let (chunks, chunk) = plan_chunks(g.m, g.n, g.target_groups, g.min_chunk, g.max_chunk);
+    let predecode = use_predecode(chunks, g.n, g.k, g.decode_kib);
+    let (p0, p1, p0_groups) = if predecode {
+        (2, 3, prep_groups + n_blocks * kb_cnt)
+    } else {
+        (0, 1, prep_groups)
+    };
     vec![
         Launch {
-            args: make_args(0, prep_strip),
+            args: make_args(p0, prep_strip),
             shape: Shape::Grid {
-                across: prep_groups,
+                across: p0_groups,
                 down: 1,
                 threads: 1,
             },
         },
         Launch {
-            args: make_args(1, chunk),
+            args: make_args(p1, chunk),
             shape: Shape::Grid {
                 across: chunks * n_blocks,
                 down: 1,
@@ -168,9 +189,14 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
     ]
 }
 
-/// Packed `f32` words needed by prep scratch.
-fn scratch_words(m: usize, k: usize) -> usize {
-    m.next_multiple_of(2) * (k / 4) + m * (k / BLOCK)
+/// Packed `f32` words needed by prep and optional predecoded weights.
+fn scratch_words(m: usize, n: usize, k: usize, predecode: bool) -> usize {
+    let base = m.next_multiple_of(2) * (k / 4) + m * (k / BLOCK);
+    if predecode {
+        base.next_multiple_of(16) + (n / BLOCK) * (k / BLOCK) * DECODED_SB_WORDS
+    } else {
+        base
+    }
 }
 
 /// Fused rotated or unrotated `pmul1x-f16` trellis matmul on CPU.
@@ -185,6 +211,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(Read::Node(suh));
         reads.push(Read::Node(svh));
     }
+    let (chunks, _) = plan_chunks(
+        d.m,
+        d.n,
+        tune.target_groups(),
+        tune.min_chunk(),
+        tune.max_chunk(),
+    );
+    let predecode = use_predecode(chunks, d.n, d.k, tune.decode_kib());
     let kernel = TrellisA8 {
         m: d.m,
         n: d.n,
@@ -194,9 +228,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         target_groups: tune.target_groups(),
         min_chunk: tune.min_chunk(),
         max_chunk: tune.max_chunk(),
+        decode_kib: tune.decode_kib(),
         form: d.form,
     };
-    let draft = Draft::new(kernel, reads, d.m * d.n).scratch(scratch_words(d.m, d.k));
+    let draft =
+        Draft::new(kernel, reads, d.m * d.n).scratch(scratch_words(d.m, d.n, d.k, predecode));
     Some(vec![draft])
 }
 

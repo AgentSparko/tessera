@@ -11,6 +11,12 @@ pub const BLOCK: usize = 128;
 /// Bytes in one decoded `128x128` `i8` superblock panel.
 const PANEL_BYTES: usize = BLOCK * BLOCK;
 
+/// Packed `f32` words for one decoded superblock panel and bias.
+pub const DECODED_SB_WORDS: usize = PANEL_BYTES / 4 + BLOCK;
+
+/// Bytes in one predecoded superblock slot.
+const DECODED_SB_BYTES: usize = DECODED_SB_WORDS * 4;
+
 /// Trellis buffer header size in bytes.
 const HEAD: usize = 16;
 
@@ -134,6 +140,11 @@ pub(crate) fn decode_superblock_any(
 /// Packed `f32` words for `m` rows of width `k`.
 pub fn prep_words(m: usize, k: usize) -> usize {
     m.next_multiple_of(2) * (k / 4) + m * (k / BLOCK)
+}
+
+/// Aligned `f32` word offset of predecoded superblocks in scratch.
+pub fn decoded_offset_words(m: usize, k: usize) -> usize {
+    prep_words(m, k).next_multiple_of(16)
 }
 
 /// Geometry for `prep_rows`.
@@ -330,6 +341,7 @@ pub struct GemmArgs {
     pub nb: usize,
     pub k4: usize,
     pub turned: bool,
+    pub predecoded: bool,
 }
 
 #[derive(Default)]
@@ -366,6 +378,91 @@ fn scalar_panel(
     }
 }
 
+/// Decodes one superblock into `panel` and `w_bias`.
+fn decode_one_superblock(
+    k4: usize,
+    m: usize,
+    w: &[u8],
+    base_tile: usize,
+    panel: &mut [i8],
+    w_bias: &mut [i32],
+) {
+    #[cfg(target_arch = "aarch64")]
+    let decoded = {
+        let _ = w_bias;
+        crate::trellis_neon::decode_superblock(k4, m, w, base_tile, panel)
+    };
+    #[cfg(target_arch = "x86_64")]
+    let decoded = {
+        let _ = m;
+        crate::trellis_x86::decode_superblock(k4, w, base_tile, panel, w_bias)
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let decoded = {
+        let _ = (m, w_bias);
+        false
+    };
+    if !decoded {
+        let mut tmp = [[0i8; BLOCK]; BLOCK];
+        decode_superblock_any(k4, w, base_tile, &mut tmp);
+        for (c, col) in tmp.iter().enumerate() {
+            panel[c * BLOCK..(c + 1) * BLOCK].copy_from_slice(col);
+        }
+    }
+}
+
+/// Decodes superblock range `lo..hi` into disjoint scratch slots.
+#[allow(
+    clippy::missing_safety_doc,
+    clippy::too_many_arguments,
+    reason = "disjoint predecoded superblock writes"
+)]
+pub unsafe fn decode_superblocks(
+    dst_ptr: *mut u8,
+    w: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+    k4: usize,
+    lo: usize,
+    hi: usize,
+) {
+    if lo >= hi || n == 0 || k == 0 {
+        return;
+    }
+    let inp = read_u32(w, 0) as usize;
+    let out_dim = read_u32(w, 4) as usize;
+    let side = read_u32(w, 8);
+    assert!(inp == k && out_dim == n, "trellis header shape mismatch");
+    let input_side = (side & 0xFFFF) == INPUT_SIDE;
+    let kb_cnt = k / BLOCK;
+    let mut bias_tmp = [0i32; BLOCK];
+    for s in lo..hi {
+        let nb = s / kb_cnt;
+        let kb = s % kb_cnt;
+        let base_tile = if input_side {
+            kb * (out_dim / 2) + 64 * nb
+        } else {
+            nb * (inp / 2) + 64 * kb
+        };
+        // SAFETY: caller bounds-checked `dst_ptr` for disjoint `DECODED_SB_BYTES` slots.
+        unsafe {
+            let slot_ptr = dst_ptr.add(s * DECODED_SB_BYTES);
+            let panel = std::slice::from_raw_parts_mut(slot_ptr.cast::<i8>(), PANEL_BYTES);
+            let bias_bytes = std::slice::from_raw_parts_mut(slot_ptr.add(PANEL_BYTES), BLOCK * 4);
+            let (hd, bias_i32, _) = bias_bytes.align_to_mut::<i32>();
+            if hd.is_empty() && bias_i32.len() == BLOCK {
+                decode_one_superblock(k4, m, w, base_tile, panel, bias_i32);
+            } else {
+                decode_one_superblock(k4, m, w, base_tile, panel, &mut bias_tmp);
+                for (dst, &v) in bias_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&bias_tmp) {
+                    *dst = v.to_le_bytes();
+                }
+            }
+        }
+    }
+}
+
 /// Runs one A8 trellis GEMM superblock tile.
 #[allow(clippy::missing_safety_doc, reason = "disjoint output tile writes")]
 pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: &GemmArgs) {
@@ -396,14 +493,19 @@ pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: 
         );
         &sc_owned
     };
-    let inp = read_u32(w, 0) as usize;
-    let out_dim = read_u32(w, 4) as usize;
-    let side = read_u32(w, 8);
-    assert!(
-        inp == a.k && out_dim == a.n,
-        "trellis header shape mismatch"
-    );
-    let input_side = (side & 0xFFFF) == INPUT_SIDE;
+    let (inp, out_dim, input_side) = if a.predecoded {
+        (a.k, a.n, false)
+    } else {
+        let inp = read_u32(w, 0) as usize;
+        let out_dim = read_u32(w, 4) as usize;
+        let side = read_u32(w, 8);
+        assert!(
+            inp == a.k && out_dim == a.n,
+            "trellis header shape mismatch"
+        );
+        (inp, out_dim, (side & 0xFFFF) == INPUT_SIDE)
+    };
+    let dec_base = (a.prep_skip + decoded_offset_words(a.m, a.k)) * 4;
     let sv_aligned = if a.turned {
         f32_aligned(svh, a.sv_skip + a.nb * BLOCK, BLOCK)
     } else {
@@ -422,49 +524,54 @@ pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: 
         let mut sc = cell.borrow_mut();
         sc.acc.clear();
         sc.acc.resize(a.rows, [0.0f32; BLOCK]);
-        if sc.panel.len() < PANEL_BYTES {
-            sc.panel.resize(PANEL_BYTES, 0);
-        }
-        if sc.w_bias.len() < BLOCK {
-            sc.w_bias.resize(BLOCK, 0);
+        if !a.predecoded {
+            if sc.panel.len() < PANEL_BYTES {
+                sc.panel.resize(PANEL_BYTES, 0);
+            }
+            if sc.w_bias.len() < BLOCK {
+                sc.w_bias.resize(BLOCK, 0);
+            }
         }
         let sc = &mut *sc;
         let span = (a.row0, a.rows);
+        let mut bias_tmp = [0i32; BLOCK];
         for kb in 0..kb_cnt {
             let xq_kb = &xq[kb * m_even * BLOCK..(kb + 1) * m_even * BLOCK];
             let sc_kb = &scales[kb * a.m..(kb + 1) * a.m];
-            let base_tile = if input_side {
-                kb * (out_dim / 2) + 64 * a.nb
+            let (panel_ref, bias_ref): (&[i8], &[i32]) = if a.predecoded {
+                let slot = dec_base + (a.nb * kb_cnt + kb) * DECODED_SB_BYTES;
+                let p_u8 = &prep[slot..slot + PANEL_BYTES];
+                // SAFETY: `i8` and `u8` have identical layout.
+                let panel =
+                    unsafe { std::slice::from_raw_parts(p_u8.as_ptr().cast::<i8>(), PANEL_BYTES) };
+                let b_u8 = &prep[slot + PANEL_BYTES..slot + DECODED_SB_BYTES];
+                // SAFETY: `i32` has no invalid bit patterns.
+                let (bh, b_i32, _) = unsafe { b_u8.align_to::<i32>() };
+                let bias = if bh.is_empty() && b_i32.len() == BLOCK {
+                    b_i32
+                } else {
+                    for (dst, ch) in bias_tmp.iter_mut().zip(b_u8.as_chunks::<4>().0) {
+                        *dst = i32::from_le_bytes(*ch);
+                    }
+                    &bias_tmp
+                };
+                (panel, bias)
             } else {
-                a.nb * (inp / 2) + 64 * kb
+                let base_tile = if input_side {
+                    kb * (out_dim / 2) + 64 * a.nb
+                } else {
+                    a.nb * (inp / 2) + 64 * kb
+                };
+                decode_one_superblock(
+                    a.k4,
+                    a.m,
+                    w,
+                    base_tile,
+                    &mut sc.panel[..PANEL_BYTES],
+                    &mut sc.w_bias[..BLOCK],
+                );
+                (&sc.panel[..PANEL_BYTES], &sc.w_bias[..BLOCK])
             };
-            #[cfg(target_arch = "aarch64")]
-            let decoded = crate::trellis_neon::decode_superblock(
-                a.k4,
-                a.m,
-                w,
-                base_tile,
-                &mut sc.panel[..PANEL_BYTES],
-            );
-            #[cfg(target_arch = "x86_64")]
-            let decoded = crate::trellis_x86::decode_superblock(
-                a.k4,
-                w,
-                base_tile,
-                &mut sc.panel[..PANEL_BYTES],
-                &mut sc.w_bias[..BLOCK],
-            );
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            let decoded = false;
-            if !decoded {
-                let mut tmp = [[0i8; BLOCK]; BLOCK];
-                decode_superblock_any(a.k4, w, base_tile, &mut tmp);
-                for (c, col) in tmp.iter().enumerate() {
-                    sc.panel[c * BLOCK..(c + 1) * BLOCK].copy_from_slice(col);
-                }
-            }
-            let panel_ref = &sc.panel[..PANEL_BYTES];
-            let bias_ref = &sc.w_bias[..BLOCK];
             #[cfg(target_arch = "aarch64")]
             {
                 let _ = bias_ref;
@@ -487,6 +594,16 @@ pub unsafe fn gemm_tile(out_ptr: *mut u8, prep: &[u8], w: &[u8], svh: &[u8], a: 
             }
             #[allow(unreachable_code)]
             scalar_panel(panel_ref, xq_kb, sc_kb, span, &mut sc.acc);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::trellis_x86::store_blocks(
+            &sc.acc[..a.rows],
+            sv_slice,
+            out_ptr,
+            a.out_skip + a.row0 * a.n + a.nb * BLOCK,
+            a.n,
+        ) {
+            return;
         }
         let mut out_tmp = [0.0f32; BLOCK];
         for r in 0..a.rows {
@@ -550,21 +667,30 @@ pub(crate) fn exec_run(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
         panic!("cpu_trellis_a8 argument mismatch");
     };
     let (m, n, k, tile) = (m as usize, n as usize, k as usize, (tile as usize).max(1));
-    if phase == 0 {
-        assert!(p_at != x_at && (turned == 0 || p_at != su_at));
+    let n_blocks = n / BLOCK;
+    let kb_cnt = k / BLOCK;
+    let predecoded = phase == 2 || phase == 3;
+    if phase == 0 || phase == 2 {
+        assert!(p_at != x_at && (turned == 0 || p_at != su_at) && (!predecoded || p_at != w_at));
         let (xp, xl) = (buffers[x_at].as_ptr(), buffers[x_at].len());
         let (sp, sl) = (buffers[su_at].as_ptr(), buffers[su_at].len());
-        // SAFETY: `p_at` is distinct from `x_at` and `su_at`.
-        let (x, s) = unsafe {
+        let (wp, wl) = (buffers[w_at].as_ptr(), buffers[w_at].len());
+        // SAFETY: `p_at` is distinct from `x_at`, `su_at`, and `w_at`.
+        let (x, s, w) = unsafe {
             (
                 std::slice::from_raw_parts(xp, xl),
                 std::slice::from_raw_parts(sp, sl),
+                std::slice::from_raw_parts(wp, wl),
             )
         };
         let out_base = p_skip * 4;
         let q_bytes = m.next_multiple_of(2) * k;
-        let sc_bytes = m * (k / BLOCK) * 4;
-        assert!(out_base + q_bytes + sc_bytes <= buffers[p_at].len());
+        let need = if predecoded {
+            (p_skip + decoded_offset_words(m, k) + n_blocks * kb_cnt * DECODED_SB_WORDS) * 4
+        } else {
+            (p_skip + prep_words(m, k)) * 4
+        };
+        assert!(need <= buffers[p_at].len());
         let p_ptr = buffers[p_at].as_mut_ptr();
         let a = PrepArgs {
             x_skip,
@@ -575,8 +701,23 @@ pub(crate) fn exec_run(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
             rows: m,
             turned: turned != 0,
         };
-        // SAFETY: `p_ptr` bounds checked above for `xq` and `sc` slices.
-        unsafe { prep_rows(p_ptr.add(out_base), p_ptr.add(out_base + q_bytes), x, s, &a) };
+        // SAFETY: `p_ptr` bounds checked above for all slices.
+        unsafe {
+            prep_rows(p_ptr.add(out_base), p_ptr.add(out_base + q_bytes), x, s, &a);
+            if predecoded {
+                let dec_base = (p_skip + decoded_offset_words(m, k)) * 4;
+                decode_superblocks(
+                    p_ptr.add(dec_base),
+                    w,
+                    m,
+                    n,
+                    k,
+                    k4 as usize,
+                    0,
+                    n_blocks * kb_cnt,
+                );
+            }
+        }
         return;
     }
     assert!(o_at != p_at && o_at != w_at && (turned == 0 || o_at != sv_at));
@@ -593,7 +734,6 @@ pub(crate) fn exec_run(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
     };
     assert!((o_skip + m * n) * 4 <= buffers[o_at].len());
     let out_ptr = buffers[o_at].as_mut_ptr();
-    let n_blocks = n / BLOCK;
     for row0 in (0..m).step_by(tile) {
         let rows = (m - row0).min(tile);
         for nb in 0..n_blocks {
@@ -609,6 +749,7 @@ pub(crate) fn exec_run(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
                 nb,
                 k4: k4 as usize,
                 turned: turned != 0,
+                predecoded,
             };
             // SAFETY: `out_ptr` bounds checked above.
             unsafe { gemm_tile(out_ptr, prep, w, svh, &a) };
