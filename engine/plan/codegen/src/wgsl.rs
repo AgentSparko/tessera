@@ -1,7 +1,7 @@
 //! Generated kernels as WGSL modules, for WebGPU.
 
 use crate::dialect::{wgsl_entry, wgsl_function};
-use crate::ir::{Body, Helper, Intrinsic, Param, Ty, gather};
+use crate::ir::{Body, Helper, Intrinsic, Param, Rendered, Ty};
 use crate::print::{Kind, Printer};
 
 /// One kernel as a WGSL module.
@@ -133,30 +133,24 @@ impl Helper {
 impl Body {
     /// This kernel in WGSL. Errs on the first unspelled part.
     pub fn wgsl(&self) -> Result<Wgsl, String> {
-        assert!(self.ret.is_none(), "`{}` has a value: call it", self.entry);
-        let mut p = Printer::new(&self.params, true, self.lanes);
-        let (mut buffers, mut scalars, mut helpers) = (Vec::new(), Vec::new(), Vec::new());
-        for param in p.params {
-            match param {
-                Param::Buffer { name, form, writes } => {
-                    let ty = form
-                        .wgsl_ty()
-                        .ok_or_else(|| format!("form `{}`", form.name()))?;
-                    p.bind(name, Kind::Buffer(*form));
-                    buffers.push((p.c_name(name), ty, *writes));
-                    gather(&form.header(), &mut helpers);
-                }
-                Param::Scalar { ty: Ty::Bool, name } => return Err(format!("flag `{name}`")),
-                Param::Scalar { name, ty } => {
-                    p.bind(name, Kind::Value(*ty));
-                    scalars.push((p.c_name(name), self::ty(*ty)));
-                }
-                _ => panic!("`{}` takes `{}` from a caller", self.entry, param.name()),
-            }
-        }
-        p.stmts(&self.stmts);
-        checked(&p)?;
-        gather(&self.helpers, &mut helpers);
+        let Rendered {
+            printer: p,
+            buffers,
+            scalars,
+            helpers,
+        } = self.render(
+            true,
+            |name, form, p| {
+                let ty = form
+                    .wgsl_ty()
+                    .ok_or_else(|| format!("form `{}`", form.name()))?;
+                Ok((p.c_name(name), ty))
+            },
+            |name, ty, p| match ty {
+                Ty::Bool => Err(format!("flag `{name}`")),
+                _ => Ok((p.c_name(name), self::ty(ty))),
+            },
+        )?;
         let mut used = p.used.clone();
         let mut defined = String::new();
         for h in &helpers {

@@ -64,6 +64,76 @@ fn as_f32_slice(bytes: &[u8]) -> Option<&[f32]> {
     (head.is_empty() && tail.is_empty()).then_some(body)
 }
 
+/// Three-pass vectorized in-place softmax over `scores`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+macro_rules! normalize_simd {
+    (
+        $scores:expr,
+        $w:expr,
+        $set1:ident,
+        $zero:expr,
+        $load:ident,
+        $store:ident,
+        $max:ident,
+        $sub:ident,
+        $add:ident,
+        $mul:ident,
+        $exp:ident,
+        $hmax:ident,
+        $hsum:ident $(,)?
+    ) => {{
+        let scores: &mut [f32] = $scores;
+        let n = scores.len();
+        let whole = n & !($w - 1);
+        let sp = scores.as_mut_ptr();
+        // SAFETY: SIMD enabled and `scores` holds `n` floats.
+        let top = unsafe {
+            let mut mv = $set1(f32::NEG_INFINITY);
+            let mut i = 0;
+            while i < whole {
+                mv = $max(mv, $load(sp.add(i)));
+                i += $w;
+            }
+            let mut m = $hmax(mv);
+            for s in &scores[whole..n] {
+                m = m.max(*s);
+            }
+            m
+        };
+        // SAFETY: SIMD enabled and `scores` holds `n` floats.
+        let total = unsafe {
+            let tv = $set1(top);
+            let mut acc = $zero;
+            let mut i = 0;
+            while i < whole {
+                let e = $exp($sub($load(sp.add(i)), tv));
+                $store(sp.add(i), e);
+                acc = $add(acc, e);
+                i += $w;
+            }
+            let mut sum = $hsum(acc);
+            for s in &mut scores[whole..n] {
+                *s = (*s - top).exp();
+                sum += *s;
+            }
+            sum
+        };
+        let inv = 1.0 / total;
+        // SAFETY: SIMD enabled and `scores` holds `n` floats.
+        unsafe {
+            let iv = $set1(inv);
+            let mut i = 0;
+            while i < whole {
+                $store(sp.add(i), $mul($load(sp.add(i)), iv));
+                i += $w;
+            }
+        }
+        for s in &mut scores[whole..n] {
+            *s *= inv;
+        }
+    }};
+}
+
 #[cfg(target_arch = "aarch64")]
 mod arch {
     use super::*;
@@ -169,54 +239,21 @@ mod arch {
 
     /// NEON in-place softmax over `scores`.
     pub(super) fn normalize_scores(scores: &mut [f32]) {
-        let n = scores.len();
-        let whole = n & !3;
-        let sp = scores.as_mut_ptr();
-        // SAFETY: `scores` holds `n` floats and aarch64 supports NEON.
-        let top = unsafe {
-            let mut mv = vdupq_n_f32(f32::NEG_INFINITY);
-            let mut i = 0;
-            while i < whole {
-                mv = vmaxq_f32(mv, vld1q_f32(sp.add(i)));
-                i += 4;
-            }
-            let mut m = vmaxvq_f32(mv);
-            for s in &scores[whole..n] {
-                m = m.max(*s);
-            }
-            m
-        };
-        // SAFETY: `scores` holds `n` floats and aarch64 supports NEON.
-        let total = unsafe {
-            let tv = vdupq_n_f32(top);
-            let mut acc = vdupq_n_f32(0.0);
-            let mut i = 0;
-            while i < whole {
-                let e = exp_neon(vsubq_f32(vld1q_f32(sp.add(i)), tv));
-                vst1q_f32(sp.add(i), e);
-                acc = vaddq_f32(acc, e);
-                i += 4;
-            }
-            let mut sum = vaddvq_f32(acc);
-            for s in &mut scores[whole..n] {
-                *s = (*s - top).exp();
-                sum += *s;
-            }
-            sum
-        };
-        let inv = 1.0 / total;
-        // SAFETY: `scores` holds `n` floats and aarch64 supports NEON.
-        unsafe {
-            let iv = vdupq_n_f32(inv);
-            let mut i = 0;
-            while i < whole {
-                vst1q_f32(sp.add(i), vmulq_f32(vld1q_f32(sp.add(i)), iv));
-                i += 4;
-            }
-        }
-        for s in &mut scores[whole..n] {
-            *s *= inv;
-        }
+        normalize_simd!(
+            scores,
+            4,
+            vdupq_n_f32,
+            vdupq_n_f32(0.0),
+            vld1q_f32,
+            vst1q_f32,
+            vmaxq_f32,
+            vsubq_f32,
+            vaddq_f32,
+            vmulq_f32,
+            exp_neon,
+            vmaxvq_f32,
+            vaddvq_f32,
+        );
     }
 }
 
@@ -418,58 +455,33 @@ mod arch {
         }
     }
 
+    #[inline(always)]
+    unsafe fn hmax256(v: __m256) -> f32 {
+        // SAFETY: caller enables AVX2.
+        unsafe {
+            let mut lanes = [0.0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+            lanes.into_iter().fold(f32::NEG_INFINITY, f32::max)
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     unsafe fn normalize_avx2(scores: &mut [f32]) {
-        let n = scores.len();
-        let whole = n & !7;
-        let sp = scores.as_mut_ptr();
-        // SAFETY: AVX2+FMA enabled and `scores` holds `n` floats.
-        let top = unsafe {
-            let mut mv = _mm256_set1_ps(f32::NEG_INFINITY);
-            let mut i = 0;
-            while i < whole {
-                mv = _mm256_max_ps(mv, _mm256_loadu_ps(sp.add(i)));
-                i += 8;
-            }
-            let mut lanes = [0.0f32; 8];
-            _mm256_storeu_ps(lanes.as_mut_ptr(), mv);
-            let mut m = lanes.into_iter().fold(f32::NEG_INFINITY, f32::max);
-            for s in &scores[whole..n] {
-                m = m.max(*s);
-            }
-            m
-        };
-        // SAFETY: AVX2+FMA enabled and `scores` holds `n` floats.
-        let total = unsafe {
-            let tv = _mm256_set1_ps(top);
-            let mut acc = _mm256_setzero_ps();
-            let mut i = 0;
-            while i < whole {
-                let e = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(sp.add(i)), tv));
-                _mm256_storeu_ps(sp.add(i), e);
-                acc = _mm256_add_ps(acc, e);
-                i += 8;
-            }
-            let mut sum = hsum256(acc);
-            for s in &mut scores[whole..n] {
-                *s = (*s - top).exp();
-                sum += *s;
-            }
-            sum
-        };
-        let inv = 1.0 / total;
-        // SAFETY: AVX2+FMA enabled and `scores` holds `n` floats.
-        unsafe {
-            let iv = _mm256_set1_ps(inv);
-            let mut i = 0;
-            while i < whole {
-                _mm256_storeu_ps(sp.add(i), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), iv));
-                i += 8;
-            }
-        }
-        for s in &mut scores[whole..n] {
-            *s *= inv;
-        }
+        normalize_simd!(
+            scores,
+            8,
+            _mm256_set1_ps,
+            _mm256_setzero_ps(),
+            _mm256_loadu_ps,
+            _mm256_storeu_ps,
+            _mm256_max_ps,
+            _mm256_sub_ps,
+            _mm256_add_ps,
+            _mm256_mul_ps,
+            exp_avx2,
+            hmax256,
+            hsum256,
+        );
     }
 
     /// Dot products of `q` against four key rows simultaneously.

@@ -421,6 +421,14 @@ pub struct Helper {
     pub body: Body,
 }
 
+/// Printed body with its buffers, scalars, and helpers.
+pub(crate) struct Rendered<'a> {
+    pub(crate) printer: Printer<'a>,
+    pub(crate) buffers: Vec<(String, &'static str, bool)>,
+    pub(crate) scalars: Vec<(String, &'static str)>,
+    pub(crate) helpers: Vec<Helper>,
+}
+
 impl Body {
     /// Deterministic structural hash, without rendering dialect text.
     pub fn hash(&self) -> u64 {
@@ -429,22 +437,32 @@ impl Body {
         h.finish()
     }
 
-    /// The text of this body, with buffers and scalars declared.
-    pub fn text(&self) -> Text {
+    /// Binds parameters, prints statements, and gathers helpers.
+    pub(crate) fn render(
+        &self,
+        wgsl: bool,
+        mut on_buffer: impl FnMut(
+            &str,
+            &'static dyn Load,
+            &Printer<'_>,
+        ) -> Result<(String, &'static str), String>,
+        mut on_scalar: impl FnMut(&str, Ty, &Printer<'_>) -> Result<(String, &'static str), String>,
+    ) -> Result<Rendered<'_>, String> {
         assert!(self.ret.is_none(), "`{}` has a value: call it", self.entry);
-        let mut p = Printer::new(&self.params, false, self.lanes);
-        let (mut buffers, mut scalars) = (Vec::new(), Vec::new());
-        let mut helpers: Vec<Helper> = Vec::new();
+        let mut p = Printer::new(&self.params, wgsl, self.lanes);
+        let (mut buffers, mut scalars, mut helpers) = (Vec::new(), Vec::new(), Vec::new());
         for param in p.params {
             match param {
                 Param::Buffer { name, form, writes } => {
                     p.bind(name, Kind::Buffer(*form));
-                    buffers.push((name.clone(), form.ty(), *writes));
+                    let (rendered, ty) = on_buffer(name, *form, &p)?;
+                    buffers.push((rendered, ty, *writes));
                     gather(&form.header(), &mut helpers);
                 }
                 Param::Scalar { name, ty } => {
                     p.bind(name, Kind::Value(*ty));
-                    scalars.push((name.clone(), ty.c()));
+                    let (rendered, ty_name) = on_scalar(name, *ty, &p)?;
+                    scalars.push((rendered, ty_name));
                 }
                 Param::Shared { name, .. } | Param::Tiles { name } | Param::Array { name, .. } => {
                     panic!("`{}` takes `{name}` from a caller", self.entry);
@@ -452,7 +470,32 @@ impl Body {
             }
         }
         p.stmts(&self.stmts);
+        if let Some(err) = p.refused.take() {
+            return Err(err);
+        }
         gather(&self.helpers, &mut helpers);
+        Ok(Rendered {
+            printer: p,
+            buffers,
+            scalars,
+            helpers,
+        })
+    }
+
+    /// The text of this body, with buffers and scalars declared.
+    pub fn text(&self) -> Text {
+        let Rendered {
+            printer: p,
+            buffers,
+            scalars,
+            helpers,
+        } = self
+            .render(
+                false,
+                |name, form, _| Ok((name.into(), form.ty())),
+                |name, ty, _| Ok((name.into(), ty.c())),
+            )
+            .expect("C text does not refuse");
         let mut lines = p.module;
         if p.lane {
             lines.push(format!("    u32 lane = gid % {};", self.group()));

@@ -3,7 +3,7 @@
 use crate::fabric::{Fabric, HEADER, Lane, Peer, Wiring, parts};
 use crate::ibv::{self, Gid, Lib, Mr, QpAttr, QpInitAttr, mask};
 use crate::pin::{Pinned, Pinning};
-use crate::verbs_lane::{PostCtx, poll_cq_one, post_lane_link, post_lane_raw_link, quiesce_link};
+use crate::verbs_lane::{LanePost, LaneSlice, PostCtx, poll_cq_one, quiesce_link};
 use crate::{Error, Transport};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
@@ -412,6 +412,19 @@ impl Engine {
         (0..self.ranks).all(|r| r == self.rank || self.arrived(r, seq))
     }
 
+    /// Borrowed post handle for `(channel, lane)`.
+    fn lane_post(&mut self, channel: usize, lane: usize) -> LanePost<'_> {
+        let ctx = PostCtx {
+            lib: self.lib,
+            regions: &self.regions,
+            wiring: &self.wiring,
+            peers: &self.peers,
+            opened: &self.opened,
+            lanes: self.lanes,
+        };
+        LanePost::new(ctx, &mut self.links[channel][lane], channel, lane)
+    }
+
     /// Writes a region slice on one lane, then flags `seq`.
     #[allow(clippy::too_many_arguments)]
     fn post_lane_inner(
@@ -425,26 +438,8 @@ impl Engine {
         seq: u64,
         wr_id: Option<u64>,
     ) -> Result<(), (bool, Error)> {
-        let ctx = PostCtx {
-            lib: self.lib,
-            regions: &self.regions,
-            wiring: &self.wiring,
-            peers: &self.peers,
-            opened: &self.opened,
-            lanes: self.lanes,
-        };
-        post_lane_link(
-            &ctx,
-            &mut self.links[channel][lane],
-            channel,
-            lane,
-            from,
-            total,
-            slot,
-            source,
-            seq,
-            wr_id,
-        )
+        self.lane_post(channel, lane)
+            .write(LaneSlice { from, total, slot }, source, seq, wr_id)
     }
 
     /// Writes a region slice on one lane, then flags `seq`.
@@ -472,23 +467,8 @@ impl Engine {
         total: usize,
         slot: usize,
     ) -> Result<(), Error> {
-        let ctx = PostCtx {
-            lib: self.lib,
-            regions: &self.regions,
-            wiring: &self.wiring,
-            peers: &self.peers,
-            opened: &self.opened,
-            lanes: self.lanes,
-        };
-        post_lane_raw_link(
-            &ctx,
-            &mut self.links[channel][lane],
-            channel,
-            lane,
-            from,
-            total,
-            slot,
-        )
+        self.lane_post(channel, lane)
+            .write_raw(LaneSlice { from, total, slot })
     }
 
     /// Writes a region's bytes to the peer, then flags `seq`.

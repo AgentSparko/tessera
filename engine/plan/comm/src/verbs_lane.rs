@@ -16,125 +16,153 @@ pub(crate) struct PostCtx<'a> {
     pub(crate) lanes: usize,
 }
 
-fn prepare_write<'a>(
-    ctx: &'a PostCtx<'_>,
-    link: &mut Link,
-    channel: usize,
-    lane: usize,
-    from: (usize, usize),
-    total: usize,
-    slot: usize,
-) -> (u32, Sge, u64, u32, &'a Peer, &'a crate::fabric::Lane) {
-    let (which, at) = from;
-    let c = &ctx.wiring.channels[channel];
-    let peer = &ctx.peers[c.peer as usize];
-    let far = &peer.channels[c.meets][lane];
-    let lkey = unsafe { (*ctx.opened[link.port].mrs[which]).lkey };
-    let data = Sge {
-        addr: ctx.regions[which].at(at) as u64,
-        length: total as u32,
-        lkey,
-    };
-    link.posted += 1;
-    (
-        c.peer,
-        data,
-        peer.regions[RECV] + slot as u64,
-        far.rkeys[RECV],
-        peer,
-        far,
-    )
+/// Slice of a local region targeting a remote receive slot.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneSlice {
+    pub(crate) from: (usize, usize),
+    pub(crate) total: usize,
+    pub(crate) slot: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn post_lane_link(
-    ctx: &PostCtx<'_>,
-    link: &mut Link,
+struct PreparedWrite<'a> {
+    peer_id: u32,
+    data: Sge,
+    to_recv: u64,
+    rkey_recv: u32,
+    peer: &'a Peer,
+    far: &'a crate::fabric::Lane,
+}
+
+/// Borrowed context and exclusive link for one `(channel, lane)` post.
+pub(crate) struct LanePost<'a> {
+    ctx: PostCtx<'a>,
+    link: &'a mut Link,
     channel: usize,
     lane: usize,
-    from: (usize, usize),
-    total: usize,
-    slot: usize,
-    source: u32,
-    seq: u64,
-    wr_id: Option<u64>,
-) -> Result<(), (bool, Error)> {
-    let (peer_id, mut data, to_recv, rkey_recv, peer, far) =
-        prepare_write(ctx, link, channel, lane, from, total, slot);
-    let mut write_flags = if total > 0 && wr_id.is_some() {
-        ibv::SEND_SIGNALED
-    } else {
-        0
-    };
-    if wr_id.is_none() && total > 0 && total <= link.inline_max as usize {
-        write_flags |= ibv::SEND_INLINE;
-    }
-    let mut write = SendWr::write(&mut data, to_recv, rkey_recv, write_flags);
-    if total > 0
-        && let Some(id) = wr_id
-    {
-        write.wr_id = id;
-    }
-    let mut seq_word = seq;
-    let mut word = Sge {
-        addr: &mut seq_word as *mut u64 as u64,
-        length: 8,
-        lkey: 0,
-    };
-    let mut bits = ibv::SEND_INLINE;
-    if (total == 0 && wr_id.is_some()) || link.posted.is_multiple_of(32) {
-        bits |= ibv::SEND_SIGNALED;
-    }
-    let flag_at = source as usize * ctx.lanes + lane;
-    let to_flag = peer.regions[FLAGS] + 8 * flag_at as u64;
-    let mut flag = SendWr::write(&mut word, to_flag, far.rkeys[FLAGS], bits);
-    if total == 0
-        && let Some(id) = wr_id
-    {
-        flag.wr_id = id;
-    }
-    let head = match total {
-        0 => &mut flag,
-        _ => {
-            write.next = &mut flag;
-            &mut write
+}
+
+impl<'a> LanePost<'a> {
+    pub(crate) fn new(ctx: PostCtx<'a>, link: &'a mut Link, channel: usize, lane: usize) -> Self {
+        Self {
+            ctx,
+            link,
+            channel,
+            lane,
         }
-    };
-    let (e, bad) = unsafe { ctx.lib.post_send_bad(link.qp, head) };
-    if e != 0 {
-        let first_accepted = total > 0 && std::ptr::eq(bad, &raw mut flag);
-        let why = std::io::Error::from_raw_os_error(e);
-        return Err((
-            first_accepted,
-            Error::Link(format!("post to rank {peer_id}: {why}")),
-        ));
     }
-    Ok(())
-}
 
-pub(crate) fn post_lane_raw_link(
-    ctx: &PostCtx<'_>,
-    link: &mut Link,
-    channel: usize,
-    lane: usize,
-    from: (usize, usize),
-    total: usize,
-    slot: usize,
-) -> Result<(), Error> {
-    let (peer_id, mut data, to_recv, rkey_recv, _, _) =
-        prepare_write(ctx, link, channel, lane, from, total, slot);
-    let bits = if link.posted.is_multiple_of(32) {
-        ibv::SEND_SIGNALED
-    } else {
-        0
-    };
-    let mut write = SendWr::write(&mut data, to_recv, rkey_recv, bits);
-    let e = unsafe { ctx.lib.post_send(link.qp, &mut write) };
-    if e != 0 {
-        let why = std::io::Error::from_raw_os_error(e);
-        return Err(Error::Link(format!("post to rank {peer_id}: {why}")));
+    fn prepare_write(&mut self, slice: LaneSlice) -> PreparedWrite<'a> {
+        let (which, at) = slice.from;
+        let c = &self.ctx.wiring.channels[self.channel];
+        let peer = &self.ctx.peers[c.peer as usize];
+        let far = &peer.channels[c.meets][self.lane];
+        let lkey = unsafe { (*self.ctx.opened[self.link.port].mrs[which]).lkey };
+        let data = Sge {
+            addr: self.ctx.regions[which].at(at) as u64,
+            length: slice.total as u32,
+            lkey,
+        };
+        self.link.posted += 1;
+        PreparedWrite {
+            peer_id: c.peer,
+            data,
+            to_recv: peer.regions[RECV] + slice.slot as u64,
+            rkey_recv: far.rkeys[RECV],
+            peer,
+            far,
+        }
     }
-    Ok(())
+
+    /// Writes a slice on this lane, then flags `seq`.
+    pub(crate) fn write(
+        &mut self,
+        slice: LaneSlice,
+        source: u32,
+        seq: u64,
+        wr_id: Option<u64>,
+    ) -> Result<(), (bool, Error)> {
+        let mut prepared = self.prepare_write(slice);
+        let total = slice.total;
+        let mut write_flags = if total > 0 && wr_id.is_some() {
+            ibv::SEND_SIGNALED
+        } else {
+            0
+        };
+        if wr_id.is_none() && total > 0 && total <= self.link.inline_max as usize {
+            write_flags |= ibv::SEND_INLINE;
+        }
+        let mut write = SendWr::write(
+            &mut prepared.data,
+            prepared.to_recv,
+            prepared.rkey_recv,
+            write_flags,
+        );
+        if total > 0
+            && let Some(id) = wr_id
+        {
+            write.wr_id = id;
+        }
+        let mut seq_word = seq;
+        let mut word = Sge {
+            addr: &mut seq_word as *mut u64 as u64,
+            length: 8,
+            lkey: 0,
+        };
+        let mut bits = ibv::SEND_INLINE;
+        if (total == 0 && wr_id.is_some()) || self.link.posted.is_multiple_of(32) {
+            bits |= ibv::SEND_SIGNALED;
+        }
+        let flag_at = source as usize * self.ctx.lanes + self.lane;
+        let to_flag = prepared.peer.regions[FLAGS] + 8 * flag_at as u64;
+        let mut flag = SendWr::write(&mut word, to_flag, prepared.far.rkeys[FLAGS], bits);
+        if total == 0
+            && let Some(id) = wr_id
+        {
+            flag.wr_id = id;
+        }
+        let head = match total {
+            0 => &mut flag,
+            _ => {
+                write.next = &mut flag;
+                &mut write
+            }
+        };
+        let (e, bad) = unsafe { self.ctx.lib.post_send_bad(self.link.qp, head) };
+        if e != 0 {
+            let first_accepted = total > 0 && std::ptr::eq(bad, &raw mut flag);
+            let why = std::io::Error::from_raw_os_error(e);
+            return Err((
+                first_accepted,
+                Error::Link(format!("post to rank {}: {why}", prepared.peer_id)),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes a slice and inline tail in one WR.
+    pub(crate) fn write_raw(&mut self, slice: LaneSlice) -> Result<(), Error> {
+        let mut prepared = self.prepare_write(slice);
+        let bits = if self.link.posted.is_multiple_of(32) {
+            ibv::SEND_SIGNALED
+        } else {
+            0
+        };
+        let mut write = SendWr::write(
+            &mut prepared.data,
+            prepared.to_recv,
+            prepared.rkey_recv,
+            bits,
+        );
+        let e = unsafe { self.ctx.lib.post_send(self.link.qp, &mut write) };
+        if e != 0 {
+            let why = std::io::Error::from_raw_os_error(e);
+            return Err(Error::Link(format!(
+                "post to rank {}: {why}",
+                prepared.peer_id
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn quiesce_link(lib: &Lib, link: &mut Link) -> bool {
@@ -347,19 +375,14 @@ impl LaneEngine {
             .get_mut(channel)
             .and_then(Option::as_mut)
             .ok_or_else(|| Error::Link(format!("arx missing lane link for channel {channel}")))?;
-        post_lane_link(
-            &ctx,
-            link,
-            channel,
-            self.lane,
-            (which, at + start),
-            len,
-            slot + start,
-            source,
-            seq,
-            None,
-        )
-        .map_err(|(_, e)| e)
+        let slice = LaneSlice {
+            from: (which, at + start),
+            total: len,
+            slot: slot + start,
+        };
+        LanePost::new(ctx, link, channel, self.lane)
+            .write(slice, source, seq, None)
+            .map_err(|(_, e)| e)
     }
 
     /// Writes a single-lane raw slice with inline tail.
@@ -376,7 +399,7 @@ impl LaneEngine {
             .get_mut(channel)
             .and_then(Option::as_mut)
             .ok_or_else(|| Error::Link(format!("arx missing lane link for channel {channel}")))?;
-        post_lane_raw_link(&ctx, link, channel, self.lane, from, total, slot)
+        LanePost::new(ctx, link, channel, self.lane).write_raw(LaneSlice { from, total, slot })
     }
 
     /// Writes this lane's direct-staged slice with signaled completion tag.
@@ -410,14 +433,13 @@ impl LaneEngine {
                     Error::Link(format!("arx missing lane link for channel {channel}")),
                 )
             })?;
-        match post_lane_link(
-            &ctx,
-            link,
-            channel,
-            self.lane,
-            (which, at + start),
-            len,
-            slot + start,
+        let slice = LaneSlice {
+            from: (which, at + start),
+            total: len,
+            slot: slot + start,
+        };
+        match LanePost::new(ctx, link, channel, self.lane).write(
+            slice,
             source,
             seq,
             Some(tag_of(qp_idx)),
