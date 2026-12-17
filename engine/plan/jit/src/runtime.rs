@@ -844,3 +844,67 @@ pub unsafe extern "C" fn tiles_block(
         );
     }
 }
+
+/// Returns a native Rust entry for specialized CPU bodies.
+pub(crate) fn native_entry(body: &tessera_codegen::ir::Body) -> Option<Entry> {
+    match body.entry.as_str() {
+        "cpu_hadamard" => Some(cpu_hadamard_entry),
+        _ => None,
+    }
+}
+
+/// Native SIMD entry for `cpu_hadamard` over groups `lo..hi`.
+unsafe extern "C" fn cpu_hadamard_entry(ctx: *const Ctx, lo: usize, hi: usize) {
+    // SAFETY: runner passes valid `Ctx` with 7 arguments.
+    let (bufs, args) = unsafe {
+        let c = &*ctx;
+        (c.bufs, std::slice::from_raw_parts(c.args, 7))
+    };
+    let (blocks, bpr, strip, mode) = (
+        args[3].bits as usize,
+        args[4].bits as usize,
+        args[5].bits as usize,
+        args[6].bits,
+    );
+    let first = lo.saturating_mul(strip);
+    if first >= blocks || lo >= hi {
+        return;
+    }
+    let last = hi.saturating_mul(strip).min(blocks);
+    let count = last - first;
+    // SAFETY: argument indices point to valid launch buffers.
+    let (xb, sb, ob) = unsafe {
+        (
+            &*bufs.add(args[0].buf),
+            &*bufs.add(args[1].buf),
+            &*bufs.add(args[2].buf),
+        )
+    };
+    let elems_end = (first + count) * tessera_host::hadamard::BLOCK;
+    let out_end = (args[2].skip + elems_end) * 4;
+    let x_end = (args[0].skip + elems_end) * 4;
+    let s_end = if mode != 0 {
+        (args[1].skip + bpr * tessera_host::hadamard::BLOCK) * 4
+    } else {
+        0
+    };
+    let (Some(_), Some(x), Some(s)) = (
+        unsafe { within(ob.ptr, ob.len, out_end) },
+        unsafe { within(xb.ptr, xb.len, x_end) },
+        unsafe { within(sb.ptr, sb.len, s_end) },
+    ) else {
+        return;
+    };
+    // SAFETY: bounds checked above and output is distinct from inputs.
+    let out = unsafe { std::slice::from_raw_parts_mut(ob.ptr, ob.len) };
+    let a = tessera_host::hadamard::HadamardArgs {
+        out_skip: args[2].skip,
+        x_skip: args[0].skip,
+        s_skip: args[1].skip,
+        bpr,
+        first,
+        count,
+        mode,
+    };
+    tessera_host::hadamard::hadamard_blocks(out, x, s, &a);
+}

@@ -3,6 +3,7 @@
 pub mod attend;
 pub mod conv;
 pub mod exec;
+pub mod hadamard;
 mod intrinsic {
     include!("../../codegen/src/intrinsic.rs");
 }
