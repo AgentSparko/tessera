@@ -48,14 +48,19 @@ mod linux {
     use crate::file_at::{FileExt, read_direct_at};
     use crate::uring::raw::{RawDrainGuard, RawRing};
     use std::cell::RefCell;
+    use std::ffi::c_int;
     use std::io;
+    use std::marker::PhantomData;
     use std::os::fd::AsRawFd;
     use std::ptr;
 
+    const EINVAL: i32 = -22;
     const RING_DEPTH: u32 = 256;
     const PAR_MIN_SPANS: usize = 2048;
     const MAX_WORKERS: usize = 8;
-    const DIRECT_ALIGN: usize = 4096;
+    const SLAB_ALIGN: usize = 4096;
+    const MIN_DIRECT_ALIGN: usize = 512;
+    const PAD_BATCH: usize = 8;
     const MAX_RING_SPAN: usize = 1 << 20;
 
     #[derive(Clone, Copy)]
@@ -83,8 +88,8 @@ mod linux {
         fn ensure(&mut self, len: usize) -> *mut u8 {
             if len > self.cap {
                 self.free();
-                let cap = len.next_multiple_of(DIRECT_ALIGN).max(DIRECT_ALIGN * 16);
-                let lay = std::alloc::Layout::from_size_align(cap, DIRECT_ALIGN).expect("layout");
+                let cap = len.next_multiple_of(SLAB_ALIGN).max(SLAB_ALIGN * 16);
+                let lay = std::alloc::Layout::from_size_align(cap, SLAB_ALIGN).expect("layout");
                 // SAFETY: `cap` is non-zero and 4096-aligned.
                 let p = unsafe { std::alloc::alloc(lay) };
                 assert!(!p.is_null(), "uring slab alloc failed");
@@ -96,7 +101,7 @@ mod linux {
         fn free(&mut self) {
             if !self.ptr.is_null() {
                 let lay =
-                    std::alloc::Layout::from_size_align(self.cap, DIRECT_ALIGN).expect("layout");
+                    std::alloc::Layout::from_size_align(self.cap, SLAB_ALIGN).expect("layout");
                 // SAFETY: Matches `alloc` layout.
                 unsafe { std::alloc::dealloc(self.ptr, lay) };
                 (self.ptr, self.cap) = (ptr::null_mut(), 0);
@@ -113,18 +118,23 @@ mod linux {
     struct DirectRing {
         ring: RawRing,
         slab: Slab,
+        align: usize,
         plans: Vec<Plan>,
         results: Vec<i32>,
+        _not_send: PhantomData<*const ()>,
     }
 
     impl DirectRing {
         fn try_new() -> Option<Self> {
-            let ring = RawRing::open(RING_DEPTH, false)?;
+            // SAFETY: `DirectRing` is `!Send` and stays on its creating thread.
+            let ring = unsafe { RawRing::open_single_issuer(RING_DEPTH, false) }?;
             Some(Self {
                 ring,
                 slab: Slab::new(),
+                align: MIN_DIRECT_ALIGN,
                 plans: Vec::with_capacity(RING_DEPTH as usize),
                 results: Vec::with_capacity(RING_DEPTH as usize),
+                _not_send: PhantomData,
             })
         }
 
@@ -134,7 +144,9 @@ mod linux {
             self.results.resize(chunk.len(), -1);
             let mut total_slab = 0usize;
             let mut queued = 0usize;
-            let align = DIRECT_ALIGN as u64;
+            let mut pad_src: Option<(c_int, u64)> = None;
+            let da = self.align;
+            let align = da as u64;
             for s in chunk {
                 if s.bytes == 0 || s.bytes > MAX_RING_SPAN {
                     self.plans.push(Plan {
@@ -146,11 +158,11 @@ mod linux {
                     });
                     continue;
                 }
-                if s.direct.is_some() {
+                if let Some(df) = s.direct {
                     let base = s.at & !(align - 1);
                     let lead = (s.at - base) as usize;
                     let need = lead + s.bytes;
-                    let alen = need.next_multiple_of(DIRECT_ALIGN);
+                    let alen = need.next_multiple_of(da);
                     self.plans.push(Plan {
                         slab_off: total_slab,
                         lead,
@@ -159,6 +171,10 @@ mod linux {
                         in_ring: true,
                     });
                     total_slab += alen;
+                    if pad_src.is_none() {
+                        // SAFETY: Direct file handle outlives this call.
+                        pad_src = Some((unsafe { (*df).as_raw_fd() }, s.at));
+                    }
                 } else {
                     self.plans.push(Plan {
                         slab_off: 0,
@@ -170,6 +186,16 @@ mod linux {
                 }
                 queued += 1;
             }
+            let sq_entries = self.ring.sq_entries() as usize;
+            let pad_count =
+                if pad_src.is_some() && queued > 0 && queued < PAD_BATCH && PAD_BATCH <= sq_entries
+                {
+                    PAD_BATCH - queued
+                } else {
+                    0
+                };
+            let pad_slab_off = total_slab;
+            total_slab += pad_count * da;
             let slab_ptr = if total_slab > 0 {
                 self.slab.ensure(total_slab)
             } else {
@@ -186,7 +212,7 @@ mod linux {
                     }
                     let (fd, off, addr, len) = if let Some(df) = s.direct {
                         let base = s.at & !(align - 1);
-                        let alen = pl.need.next_multiple_of(DIRECT_ALIGN);
+                        let alen = pl.need.next_multiple_of(da);
                         // SAFETY: Direct file handle and slab slice are valid.
                         unsafe {
                             (
@@ -201,6 +227,15 @@ mod linux {
                         unsafe { ((*s.file).as_raw_fd(), s.at, s.dst as u64, s.bytes as u32) }
                     };
                     g.0.stage_read(fd, off, addr, len, i as u64);
+                }
+                if let Some((pfd, max_at)) = pad_src {
+                    for p in 0..pad_count {
+                        let cand = (p as u64) * (SLAB_ALIGN as u64);
+                        let off = if cand < max_at { cand } else { 0 };
+                        // SAFETY: Scratch tail holds `pad_count * da` bytes.
+                        let addr = unsafe { slab_ptr.add(pad_slab_off + p * da) as u64 };
+                        g.0.stage_read(pfd, off, addr, da as u32, u64::MAX);
+                    }
                 }
                 let mut eagain_spins = 0u32;
                 let mut first_err: Option<io::Error> = None;
@@ -219,6 +254,16 @@ mod linux {
                 }
                 if let Some(err) = first_err {
                     return Err(err);
+                }
+            }
+            if da == MIN_DIRECT_ALIGN {
+                let bad = self
+                    .plans
+                    .iter()
+                    .zip(&self.results)
+                    .any(|(pl, &r)| pl.in_ring && pl.direct && r == EINVAL);
+                if bad {
+                    self.align = SLAB_ALIGN;
                 }
             }
             for (i, (s, pl)) in chunk.iter().zip(&self.plans).enumerate() {

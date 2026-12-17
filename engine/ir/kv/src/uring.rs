@@ -100,6 +100,9 @@ pub(crate) mod raw {
     const IORING_OP_READ: u8 = 22;
     const IORING_ENTER_GETEVENTS: u32 = 1;
     const IORING_FEAT_SINGLE_MMAP: u32 = 1;
+    const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+    const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+    const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
     const IORING_REGISTER_PROBE: u32 = 8;
     const IO_URING_OP_SUPPORTED: u16 = 1;
 
@@ -324,8 +327,23 @@ pub(crate) mod raw {
 
     impl RawRing {
         pub(crate) fn open(entries: u32, check_probe: bool) -> Option<Self> {
-            let mut params = Params::default();
-            // SAFETY: Zeroed `Params` with `flags = 0` initializes the ring.
+            Self::open_with_flags(entries, check_probe, 0)
+        }
+
+        /// Opens a single-issuer ring pinned to this thread.
+        pub(crate) unsafe fn open_single_issuer(entries: u32, check_probe: bool) -> Option<Self> {
+            const FLAGS: u32 =
+                IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+            Self::open_with_flags(entries, check_probe, FLAGS)
+                .or_else(|| Self::open_with_flags(entries, check_probe, 0))
+        }
+
+        fn open_with_flags(entries: u32, check_probe: bool, flags: u32) -> Option<Self> {
+            let mut params = Params {
+                flags,
+                ..Params::default()
+            };
+            // SAFETY: Zero-initialized `Params` matches Linux `io_uring_params`.
             let raw_fd = unsafe {
                 syscall(
                     SYS_IO_URING_SETUP,

@@ -1,7 +1,9 @@
 //! Persistent worker pool and background prefetch for host PLE reads.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tessera_kv::file_at::{FileExt, advise_random};
 pub(crate) use tessera_kv::read_pool::{ReadPool, read_multi};
 pub(crate) use tessera_kv::uring_pool::SpanIo as MultiSpan;
@@ -60,10 +62,20 @@ struct BgShared {
     panicked: bool,
 }
 
+const BG_SPIN: Duration = Duration::from_millis(50);
+const TAKE_SPIN: Duration = Duration::from_millis(2);
+const KEEPALIVE_PERIOD: Duration = Duration::from_millis(5);
+const ACTIVE_WINDOW: Duration = Duration::from_millis(500);
+
+#[repr(C, align(4096))]
+struct KeepalivePage([u8; 4096]);
+
 struct BgState {
     shared: Mutex<BgShared>,
     wake: Condvar,
     finished: Condvar,
+    has_job: AtomicBool,
+    has_done: AtomicBool,
 }
 
 struct BgPanicGuard<'a> {
@@ -77,6 +89,7 @@ impl Drop for BgPanicGuard<'_> {
             let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
             s.panicked = true;
             s.closed = true;
+            self.state.has_done.store(true, Ordering::Release);
             self.state.finished.notify_one();
         }
     }
@@ -117,22 +130,64 @@ pub(super) struct BgWorker {
 }
 
 impl BgWorker {
-    fn spawn() -> io::Result<Self> {
+    fn spawn(keepalive: Option<Arc<std::fs::File>>) -> io::Result<Self> {
         let state = Arc::new(BgState {
             shared: Mutex::new(BgShared::default()),
             wake: Condvar::new(),
             finished: Condvar::new(),
+            has_job: AtomicBool::new(false),
+            has_done: AtomicBool::new(false),
         });
         let st = Arc::clone(&state);
         let handle = std::thread::Builder::new()
             .name("ple-bg".into())
             .spawn(move || {
+                let mut page = Box::new(KeepalivePage([0u8; 4096]));
+                let mut last_active: Option<Instant> = None;
                 loop {
+                    if let Some(t) = last_active {
+                        let spin_start = Instant::now();
+                        let mut last_ping = spin_start;
+                        while !st.has_job.load(Ordering::Acquire) {
+                            if spin_start.elapsed() >= BG_SPIN || t.elapsed() >= ACTIVE_WINDOW {
+                                break;
+                            }
+                            if let Some(f) = &keepalive
+                                && last_ping.elapsed() >= KEEPALIVE_PERIOD
+                            {
+                                let _ = f.read_at(&mut page.0, 0);
+                                last_ping = Instant::now();
+                            }
+                            for _ in 0..64 {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    }
                     let job = {
                         let mut s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                         while s.job.is_none() && !s.closed {
-                            s = st.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                            let active = last_active.is_some_and(|t| {
+                                keepalive.is_some() && t.elapsed() < ACTIVE_WINDOW
+                            });
+                            if active {
+                                let (ns, _) = st
+                                    .wake
+                                    .wait_timeout(s, KEEPALIVE_PERIOD)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                s = ns;
+                                if s.job.is_none()
+                                    && !s.closed
+                                    && let Some(f) = &keepalive
+                                {
+                                    drop(s);
+                                    let _ = f.read_at(&mut page.0, 0);
+                                    s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                }
+                            } else {
+                                s = st.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                            }
                         }
+                        st.has_job.store(false, Ordering::Release);
                         match s.job.take() {
                             Some(j) => j,
                             None => break,
@@ -146,7 +201,10 @@ impl BgWorker {
                     guard.completed = true;
                     let mut s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                     s.done = Some(res);
+                    st.has_done.store(true, Ordering::Release);
                     st.finished.notify_one();
+                    drop(s);
+                    last_active = Some(Instant::now());
                 }
             })?;
         Ok(Self {
@@ -158,10 +216,20 @@ impl BgWorker {
     fn submit(&self, job: BgJob) {
         let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
         s.job = Some(job);
+        self.state.has_job.store(true, Ordering::Release);
         self.state.wake.notify_one();
     }
 
     fn take(&self) -> BgDone {
+        let spin_start = Instant::now();
+        while !self.state.has_done.load(Ordering::Acquire) {
+            if spin_start.elapsed() >= TAKE_SPIN {
+                break;
+            }
+            for _ in 0..64 {
+                std::hint::spin_loop();
+            }
+        }
         self.wait().expect("ple background worker panicked")
     }
 
@@ -175,6 +243,7 @@ impl BgWorker {
                 .wait(s)
                 .unwrap_or_else(|e| e.into_inner());
         }
+        self.state.has_done.store(false, Ordering::Release);
         s.done.take()
     }
 }
@@ -184,6 +253,7 @@ impl Drop for BgWorker {
         {
             let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
             s.closed = true;
+            self.state.has_job.store(true, Ordering::Release);
             self.state.wake.notify_one();
         }
         if let Some(h) = self.handle.take() {
@@ -453,10 +523,20 @@ impl super::PleInner {
     }
 }
 
+fn first_direct(inner: &super::PleInner) -> Option<Arc<std::fs::File>> {
+    inner
+        .tables
+        .iter()
+        .flat_map(|t| t.direct_files.iter())
+        .flatten()
+        .next()
+        .cloned()
+}
+
 impl super::PleStore {
-    fn ensure_bg(&mut self) -> Option<&BgWorker> {
+    fn ensure_bg(&mut self, keepalive: Option<Arc<std::fs::File>>) -> Option<&BgWorker> {
         if self.bg.is_none() {
-            self.bg = BgWorker::spawn().ok();
+            self.bg = BgWorker::spawn(keepalive).ok();
         }
         self.bg.as_ref()
     }
@@ -502,6 +582,7 @@ impl super::PleStore {
             return;
         }
         let inner = self.state.take_idle(self.bg.as_ref());
+        let ka = self.bg.is_none().then(|| first_direct(&inner)).flatten();
         let saved_lens: Vec<usize> = inner.tokens.iter().map(Vec::len).collect();
         let job = BgJob::Prefetch {
             inner,
@@ -511,7 +592,7 @@ impl super::PleStore {
             inv,
             saved_lens,
         };
-        self.state = if let Some(bg) = self.ensure_bg() {
+        self.state = if let Some(bg) = self.ensure_bg(ka) {
             bg.submit(job);
             StoreState::Prefetch
         } else {
@@ -557,7 +638,8 @@ impl super::PleStore {
             return;
         }
         let inner = self.state.take_idle(self.bg.as_ref());
-        if let Some(bg) = self.ensure_bg() {
+        let ka = self.bg.is_none().then(|| first_direct(&inner)).flatten();
+        if let Some(bg) = self.ensure_bg(ka) {
             bg.submit(BgJob::Warm(inner));
             self.state = StoreState::Warm;
         } else {
