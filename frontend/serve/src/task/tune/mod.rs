@@ -118,7 +118,8 @@ fn build_tuner(
     let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
         .ranked(!o.ranks.alone())
         .world_size(o.ranks.count())
-        .slots(slots);
+        .slots(slots)
+        .build(&o.build);
     if let Some((probe, dr)) = draft {
         tuner = tuner.with_draft(probe, dr);
     }

@@ -128,6 +128,8 @@ pub struct Options {
     pub also: Vec<Options>,
     /// Optional pluggable store for `/v1/responses`.
     pub response_store: Option<Arc<dyn tessera_routes::responses::ResponseStore>>,
+    /// The version and commit `/tune/schema` reports.
+    pub build: String,
 }
 
 impl Default for Options {
@@ -184,6 +186,7 @@ impl Default for Options {
             quantum: 4.0,
             also: Vec::new(),
             response_store: None,
+            build: env!("CARGO_PKG_VERSION").into(),
         }
     }
 }

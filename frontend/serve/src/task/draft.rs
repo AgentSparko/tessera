@@ -7,6 +7,7 @@ use super::generate::{
 use super::intake::Feed;
 use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::time::Instant;
@@ -19,7 +20,6 @@ use tessera_engine::{
     BatchDFlash, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Pins, Place, PleConfig,
     PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
 };
-use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan};
 use tessera_tasks::{Generate, Job, Steer};
 
 super::entry!(Entry {

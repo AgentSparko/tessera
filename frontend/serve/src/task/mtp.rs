@@ -12,6 +12,7 @@ use super::generate::{
 };
 use super::tune::{ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use tessera_engine::{
     DualSpeculate, Engine, Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Probe,
     Recipe, Settings, SpecLen,
 };
-use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 
 super::entry!(Entry {
     task: "generate",

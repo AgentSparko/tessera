@@ -837,6 +837,7 @@ impl Source {
     fn one(&self, rest: &[String]) -> Result<Options, Stop> {
         let mut options = Options::default();
         options.progress = self.progress.clone();
+        options.build = crate::version::build();
         let custom = self.override_weights();
         let resolved = if let Some(r) = self.resolve_v2(rest)? {
             Some(r)

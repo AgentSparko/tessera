@@ -1,5 +1,6 @@
 use super::tuner::{Asked, Measure, Reload, ReloadMode, Tuner, prepare, prompts, reopen, run};
 use super::{FIXED_REFUSAL, Fixed};
+use crate::lower::{Lowers, Phase, Rows, merge_recipe};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -14,7 +15,6 @@ use tessera_models::shared::Swiglu;
 use tessera_routes::Slot;
 use tessera_routes::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
 use tessera_tasks::api::{Generator, Params, Sink, Tune};
-use tessera_tasks::tune::{Lowers, Phase, Rows, merge_recipe};
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
     tuned(ReloadMode::Full).0
@@ -33,7 +33,7 @@ fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
     let (engine, g, recipe) = toy();
     let asker = Turns::new(RULES).seat("m", 0, 0).asker();
     let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
-    let tuner = Arc::new(tuner.slots(4).reload_mode(mode));
+    let tuner = Arc::new(tuner.slots(4).build("0.1.0+t").reload_mode(mode));
     let mock = Arc::new(MockGenerator::default());
     (loaded_as(&mock, |m| m.tune = Some(tuner.clone())), tuner)
 }
@@ -380,7 +380,7 @@ fn phase_cache_apply() {
     let ((slot, tuner), now) = (tuned(ReloadMode::Full), toy().2);
     let sc = json(&slot, "/tune/schema", None).1;
     assert!(sc["reload_mode"] == "full" && sc["apply_force"] == true);
-    assert!(sc["world_size"] == 1 && sc["build"].as_str().unwrap().contains('+'));
+    assert!(sc["world_size"] == 1 && sc["build"] == "0.1.0+t");
     assert!(json(&slot, "/tune/recipe", None).1["recovered"] == true);
     // Pinning inherited drafter to equal shape triggers reload.
     let (e2, g2, r2) = toy();

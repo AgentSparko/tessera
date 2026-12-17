@@ -874,14 +874,13 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let tuner = load.on("--tune").then(|| {
         let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
         let asker = (Waker::Seat(seat.asker()), load.asks.clone());
-        let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
+        let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker)
+            .ranked(!o.ranks.alone())
+            .world_size(o.ranks.count())
+            .slots(o.slots)
+            .build(&o.build);
         tuner.attach(&mut engine);
-        Arc::new(
-            tuner
-                .ranked(!o.ranks.alone())
-                .world_size(o.ranks.count())
-                .slots(o.slots),
-        )
+        Arc::new(tuner)
     });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
     let _abort = tuner.as_deref().map(Tuner::guard);

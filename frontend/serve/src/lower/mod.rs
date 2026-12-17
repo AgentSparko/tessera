@@ -1,7 +1,7 @@
 //! Pure explain, schema and recipe-merge helpers for `Tune`.
 
 #[cfg(test)]
-mod tune_test;
+mod lower_test;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use tessera_engine::{
 /// Decode row counts: one number or a list.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-pub enum Rows {
+pub(crate) enum Rows {
     One(usize),
     Each(Vec<usize>),
 }
@@ -25,7 +25,7 @@ pub enum Rows {
 /// Which reports an explain lowers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Phase {
+pub(crate) enum Phase {
     #[default]
     Both,
     Decode,
@@ -34,7 +34,7 @@ pub enum Phase {
 
 /// The row counts, detail level and phase an explain lowers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Lowers {
+pub(crate) struct Lowers {
     pub rows: Rows,
     pub prefill: usize,
     pub spots: bool,
@@ -42,7 +42,7 @@ pub struct Lowers {
 }
 
 /// The text of a caught panic.
-pub fn panicked(e: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panicked(e: Box<dyn std::any::Any + Send>) -> String {
     match (e.downcast_ref::<&str>(), e.downcast_ref::<String>()) {
         (Some(s), _) => s.to_string(),
         (_, Some(s)) => s.clone(),
@@ -51,7 +51,10 @@ pub fn panicked(e: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Replaces `patch` keys on `now`, keeping hidden runtime fields.
-pub fn merge_recipe(now: &Recipe, patch: serde_json::Map<String, Value>) -> Result<Recipe, String> {
+pub(crate) fn merge_recipe(
+    now: &Recipe,
+    patch: serde_json::Map<String, Value>,
+) -> Result<Recipe, String> {
     let mut fields = serde_json::to_value(now).map_err(|e| e.to_string())?;
     for (key, value) in patch {
         fields[key] = value;
@@ -112,7 +115,7 @@ fn report(
 }
 
 /// Decode and prefill reports for `recipe` on `probe`.
-pub fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
+pub(crate) fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
     let decode = |rows| report(probe, recipe, Launch::Decode(rows), lowers.spots);
     let decode_all = || match &lowers.rows {
         Rows::One(rows) => decode(*rows),
@@ -357,7 +360,7 @@ fn op_name(op: &Op) -> String {
 }
 
 /// Each layer of `g` by number: its blocks and weights.
-pub fn layer_shapes(g: &Graph) -> Value {
+pub(crate) fn layer_shapes(g: &Graph) -> Value {
     let mut by: BTreeMap<u32, Value> = BTreeMap::new();
     for (k, i) in layers(g) {
         let layer = &g.regions[i];
@@ -382,7 +385,7 @@ pub fn layer_shapes(g: &Graph) -> Value {
 }
 
 /// Weight paths, shapes and active forms for schema output.
-pub fn schema_weights(g: &Graph, pins: &Pins) -> Vec<Value> {
+pub(crate) fn schema_weights(g: &Graph, pins: &Pins) -> Vec<Value> {
     g.weights
         .iter()
         .map(|w| {
@@ -396,8 +399,8 @@ pub fn schema_weights(g: &Graph, pins: &Pins) -> Vec<Value> {
 }
 
 /// Builds the `/tune/schema` JSON payload for a target probe.
-pub fn schema_body(
-    model: &str,
+pub(crate) fn schema_body(
+    (model, build): (&str, &str),
     probe: &Probe,
     pins: &Pins,
     layers: &Value,
@@ -422,11 +425,7 @@ pub fn schema_body(
     let layouts: Vec<&str> = LAYOUTS.iter().map(|l| l.name()).collect();
     let sites: Vec<&str> = SITES.iter().map(|(name, _)| *name).collect();
     let (backend, chip) = probe.chip();
-    let tesserax_version = env!("CARGO_PKG_VERSION").to_string();
-    let build = match option_env!("TESSERA_BUILD") {
-        Some(tag) if !tag.is_empty() => format!("{tesserax_version}+{tag}"),
-        _ => tesserax_version.clone(),
-    };
+    let tesserax_version = env!("CARGO_PKG_VERSION");
     let weights = schema_weights(probe.graph(), pins);
     let schema_hash = fnv1a_hex(
         &json!([
@@ -484,7 +483,7 @@ fn bytes(plan: &Plan) -> Value {
 }
 
 /// Per-rank kernel times, and each key's slowest time.
-pub fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
+pub(crate) fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
     let mut spent = serde_json::Map::new();
     let mut each = Vec::new();
     for profile in ranks.profiles.iter().flatten() {
@@ -529,7 +528,7 @@ fn is_boot_spec(spot: &str) -> bool {
 }
 
 /// Rejects `spec:*` knobs inside a drafter recipe.
-pub fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
+pub(crate) fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
     for (spot, _) in entries(shape) {
         if spec_knob(&spot).is_some() {
             return Err(format!(
@@ -541,7 +540,7 @@ pub fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
 }
 
 /// Returns `shape` with all `spec:*` entries removed.
-pub fn without_spec(shape: &Knobs) -> Knobs {
+pub(crate) fn without_spec(shape: &Knobs) -> Knobs {
     let mut kept = entries(shape);
     kept.retain(|(spot, _)| spec_knob(spot).is_none());
     Knobs::try_from(kept).expect("subset of validated knobs")
@@ -549,7 +548,7 @@ pub fn without_spec(shape: &Knobs) -> Knobs {
 
 /// Slow-path reload action for a speculative `/tune/apply`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReloadPlan {
+pub(crate) enum ReloadPlan {
     /// Only target retune or reload runs.
     TargetOnly,
     /// Only the drafter reopens while target stays untouched.
@@ -561,7 +560,7 @@ pub enum ReloadPlan {
 }
 
 /// Chooses the slow-path reload plan for target and draft changes.
-pub fn reload_plan(target_changed: bool, target_live: bool, has_draft: bool) -> ReloadPlan {
+pub(crate) fn reload_plan(target_changed: bool, target_live: bool, has_draft: bool) -> ReloadPlan {
     match (target_changed, target_live, has_draft) {
         (_, _, false) => ReloadPlan::TargetOnly,
         (false, _, true) => ReloadPlan::DraftOnly,
@@ -571,14 +570,14 @@ pub fn reload_plan(target_changed: bool, target_live: bool, has_draft: bool) -> 
 }
 
 /// Whether `now` and `next` differ on any non-live `spec` knob.
-pub fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
+pub(crate) fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
     let keep = |e: &(String, u64)| is_boot_spec(&e.0);
     let (na, nb) = (entries(&now.shape), entries(&next.shape));
     !na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
 /// Whether `now` and `next` differ only on live `spec` knobs.
-pub fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
+pub(crate) fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
     let (mut a, mut b) = (now.clone(), next.clone());
     (a.shape, b.shape) = (Knobs::default(), Knobs::default());
     let keep = |e: &(String, u64)| !is_live_entry(&e.0);
@@ -609,10 +608,10 @@ impl ProfileState {
 
 /// Profile delivery channel waking waiters on worker stop or error.
 #[derive(Default)]
-pub struct ProfileBus(Mutex<ProfileState>, Condvar);
+pub(crate) struct ProfileBus(Mutex<ProfileState>, Condvar);
 
 /// Armed wait for one profile, clearing wait state on drop.
-pub struct ProfileWait<'a>(&'a ProfileBus);
+pub(crate) struct ProfileWait<'a>(&'a ProfileBus);
 
 impl Drop for ProfileWait<'_> {
     fn drop(&mut self) {
@@ -624,7 +623,7 @@ impl Drop for ProfileWait<'_> {
 
 impl ProfileWait<'_> {
     /// Waits for one profile, or fails if the worker stopped.
-    pub fn recv(self) -> Result<Ranks, String> {
+    pub(crate) fn recv(self) -> Result<Ranks, String> {
         let mut s = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(ranks) = s.ready.take() {
@@ -650,7 +649,7 @@ impl Drop for Attached {
 
 impl ProfileBus {
     /// Creates an engine sink tracked until dropped.
-    pub fn attach_sink(self: &Arc<Self>) -> Box<dyn FnMut(Ranks) + Send> {
+    pub(crate) fn attach_sink(self: &Arc<Self>) -> Box<dyn FnMut(Ranks) + Send> {
         let guard = Attached(self.clone());
         {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -669,20 +668,20 @@ impl ProfileBus {
     }
 
     /// Wakes a waiting measure on worker loop error.
-    pub fn abort(&self, error: &str) {
+    pub(crate) fn abort(&self, error: &str) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.aborted = Some(error.into());
         self.1.notify_all();
     }
 
     /// Rejects dead or aborted workers before a measure runs.
-    pub fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.alive()
     }
 
     /// Arms delivery for the profile flushed after the current hold.
-    pub fn arm(&self) -> Result<ProfileWait<'_>, String> {
+    pub(crate) fn arm(&self) -> Result<ProfileWait<'_>, String> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.alive()?;
         s.ready = None;

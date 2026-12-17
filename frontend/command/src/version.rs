@@ -6,6 +6,15 @@ pub const COMMIT: Option<&str> = match option_env!("TESSERA_COMMIT") {
     None => option_env!("TESSERA_GIT_COMMIT"),
 };
 
+/// The version and short commit for `/tune/schema`.
+pub fn build() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match COMMIT {
+        Some(_) => format!("{version}+{}", id()),
+        None => version.into(),
+    }
+}
+
 /// The `<arch>-<os>` pair that `teleport` compares with `uname -sm`.
 pub fn platform() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)

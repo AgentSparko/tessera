@@ -1,5 +1,9 @@
 //! Explains, applies and measures recipes on a running generator.
 
+use crate::lower::{
+    Lowers, Phase, ProfileBus, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower,
+    merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest, without_spec,
+};
 use crate::task::intake::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,10 +15,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tessera_engine::{Asks, Engine, Graph, Probe, Recipe};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
-use tessera_tasks::tune::{
-    Lowers, Phase, ProfileBus, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower,
-    merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest, without_spec,
-};
 
 fn yes() -> bool {
     true
@@ -389,6 +389,8 @@ pub(crate) struct Tuner {
     world_size: usize,
     /// Answers the engine runs at once.
     slots: usize,
+    /// The version and commit `/tune/schema` reports.
+    build: String,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
     /// Recent explains, oldest first. A matching apply skips lowering.
@@ -430,6 +432,7 @@ impl Tuner {
             ranked: false,
             world_size: 1,
             slots: 1,
+            build: env!("CARGO_PKG_VERSION").into(),
             mode: ReloadMode::Full,
             explained: Mutex::new(VecDeque::new()),
         }
@@ -485,6 +488,12 @@ impl Tuner {
     /// The same tuner, measuring up to `slots` answers at once.
     pub(crate) fn slots(mut self, slots: usize) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// The same tuner, reporting `build` as its version.
+    pub(crate) fn build(mut self, build: &str) -> Self {
+        self.build = build.into();
         self
     }
 
@@ -685,7 +694,7 @@ impl Tune for Tuner {
         let probe = lock(&self.probe);
         let pins = lock(&self.recipe).pins.clone();
         let mut out = schema_body(
-            &self.model,
+            (&self.model, &self.build),
             &probe,
             &pins,
             &self.layers,

@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod loading_test;
+pub(crate) mod lower;
 pub mod ranks;
 #[cfg(test)]
 mod ranks_test;
