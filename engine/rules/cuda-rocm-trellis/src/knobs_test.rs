@@ -42,7 +42,9 @@ fn t7_tile_knobs() {
     }
     let forced = tree_with(&g, "trellis_turned", "prefill_tile=64");
     assert_eq!(tile(&forced, 24, 1024), Ok(64));
-    let bad = tree_with(&g, "trellis_turned", "prefill_tile=96");
+    let forced96 = tree_with(&g, "trellis_turned", "prefill_tile=96");
+    assert_eq!(tile(&forced96, 24, 1024), Ok(96));
+    let bad = tree_with(&g, "trellis_turned", "prefill_tile=80");
     assert!(tile(&bad, 24, 1024).is_err());
     let custom = "prefill_tile32_max_rows=64 prefill_wide_rows=128 prefill_wide_cols=4096";
     let custom = tree_with(&g, "trellis_turned", custom);
@@ -223,10 +225,11 @@ fn scoped_trellis_knobs() {
     );
     for (m, n, k, want_tile, want_sk) in [
         (192, 4096, 2048, 64, 1),
-        (256, 4096, 2048, 64, 1),
-        (512, 2048, 6144, 64, 1),
+        (256, 4096, 2048, 96, 1),
+        (512, 2048, 6144, 96, 1),
+        (2048, 512, 512, 96, 1),
         (192, 6144, 4096, 64, 1),
-        (384, 3072, 6144, 64, 1),
+        (384, 3072, 6144, 96, 1),
         (256, 5120, 4096, 128, 1),
         (128, 6144, 4096, 128, 1),
         (64, 6144, 4096, 64, 1),
@@ -247,6 +250,7 @@ fn trellis_entries() {
     let pre = "dtr_prep( dtr_reduce_epi( PTR_M1(k2,|4u) PTR_M1(k3,|6u) PTR_M1(k4,|8u) \
         DTR_PRE_DEF(dtr_pre_k4_t4, DTR_PRE_DEF(dtr_pre_k4_t4s, DTR_PRE_DEF(dtr_pre_k4_t4r, \
         DTR_PRE_DEF(dtr_pre_k4_t8, DTR_PRE_DEF(dtr_pre_k4_t8s, DTR_PRE_DEF(dtr_pre_k4_t8r, \
+        DTR_PRE_DEF(dtr_pre_k4_t12, DTR_PRE_DEF(dtr_pre_k4_t12s, DTR_PRE_DEF(dtr_pre_k4_t12r, \
         DTR_PRE_DEF(dtr_pre_k4_t16, DTR_PRE_DEF(dtr_pre_k4_t16s, DTR_PRE_DEF(dtr_pre_k4_t16r,";
     for entry in pre.split_whitespace() {
         let e = entry.replace('|', " ");

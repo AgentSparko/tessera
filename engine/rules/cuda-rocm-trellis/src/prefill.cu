@@ -31,6 +31,9 @@ using namespace tessera;
 #define DTR_T8_BLK 2
 #define DTR_T8_K2_BLK (DTR_MX8 ? 3 : 2)
 #endif
+#ifndef DTR_T12_BLK
+#define DTR_T12_BLK 2
+#endif
 #ifndef DTR_T16_BLK
 #define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
 #endif
@@ -40,6 +43,9 @@ using namespace tessera;
 #ifndef DTR_GEN8_BLK
 #define DTR_GEN8_BLK 2
 #define DTR_GEN8_DEFAULT 1
+#endif
+#ifndef DTR_GEN12_BLK
+#define DTR_GEN12_BLK 2
 #endif
 #ifndef DTR_GEN16_BLK
 #if __CUDA_ARCH__ == 750 && PRE_ONLY_K2 == 9 && PRE_ONLY_BOOK == 3
@@ -333,7 +339,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                 trellis::store_frag<DTR_MX8>(sm.e.rot + ti * DTR_TILE, j, lane, r < nr, v);
             }
             prim::block_sync();
-            u32 rt = (r0 >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u), sub_ti = ((r0 >> 3u) & 7u) + (h & 7u);
+            u32 g = (r0 >> 3u) + h, rt = g >> 3u, sub_ti = g & 7u, n_v4 = n_ti * (DTR_TILE >> 2u);
             uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk + ob) * DTR_STRIDE + sub_ti * DTR_TILE);
             const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
             for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
@@ -382,6 +388,9 @@ DTR_PRE_DEF(dtr_pre_k4_t4r, 4u, false, true, DTR_T4_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8, 8u, false, false, DTR_T8_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8s, 8u, true, false, DTR_T8_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8r, 8u, false, true, DTR_T8_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t12, 12u, false, false, DTR_T12_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t12s, 12u, true, false, DTR_T12_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t12r, 12u, false, true, DTR_T12_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16, 16u, false, false, DTR_T16_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16s, 16u, true, false, DTR_T16_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
@@ -415,6 +424,8 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 #if PRE_ONLY_NT == 16
 #define DTR_PK2_BLK DTR_PK2_16_BLK
+#elif PRE_ONLY_NT == 12
+#define DTR_PK2_BLK DTR_GEN12_BLK
 #elif PRE_ONLY_NT == 8
 #if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DTR_PK2_BLK 3

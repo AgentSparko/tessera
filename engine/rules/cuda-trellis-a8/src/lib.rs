@@ -56,12 +56,12 @@ macro_rules! pre_names {
 
 /// The int8 prefill entry for `nt` tile rows.
 pub fn pre_entry(nt: usize, k2: u32, split: bool) -> &'static str {
-    const NAMES: [[[&str; 2]; 5]; 3] = pre_names!(4, 8, 16);
+    const NAMES: [[[&str; 2]; 5]; 4] = pre_names!(4, 8, 12, 16);
     let ki = [3, 4, 5, 6, 8]
         .iter()
         .position(|&v| v == k2)
         .expect("A8 width");
-    NAMES[nt.ilog2() as usize - 2][ki][usize::from(split)]
+    NAMES[nt / 4 - 1][ki][usize::from(split)]
 }
 
 /// A8 mode of a dense prefill site, 0 under MXFP8.
@@ -170,7 +170,7 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     } else {
         words(1)
     };
-    let step = if nt >= 8 && k_bytes >= 64 * 132 * 4 {
+    let step = if nt.is_multiple_of(8) && k_bytes >= 64 * 132 * 4 {
         8
     } else {
         nt.min(4)

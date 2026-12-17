@@ -575,8 +575,8 @@ fn dense_f16_mx8_knob() {
     };
     let (k3, k4) = ("trellis_k3_mul1", "trellis_k4_mul1");
     check_smem(&cuda, k3, [512, 512, 512], "dtr_pre_gen8_k6_b1", 33_792);
-    check_smem(&sm121, k3, [2048, 512, 6144], "dtr_pre_gen8_k6_b1", 33_792);
-    check_smem(&sm121, k4, [2048, 512, 6144], "dtr_pre_gen8_k8_b1", 33_792);
+    check_smem(&sm121, k3, [2048, 512, 6144], "dtr_pre_gen12_k6_b1", 42_496);
+    check_smem(&sm121, k4, [2048, 512, 6144], "dtr_pre_gen12_k8_b1", 42_496);
     check_smem(&sm121, k3, [64, 4608, 6144], "dtr_pre_gen8_k6_b1s", 20_736);
     check_smem(&sm121, k4, [64, 4608, 6144], "dtr_pre_gen8_k8_b1s", 20_736);
     let d16 = [2048, 4608, 6144];

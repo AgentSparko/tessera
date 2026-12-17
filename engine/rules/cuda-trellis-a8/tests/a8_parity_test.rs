@@ -64,14 +64,15 @@ fn a8_turned_parity() {
         return;
     };
     let mut rng = Noise(0xA8A8);
-    for (fname, k, block, m) in [
-        ("k3", K, 0, 37),
-        ("k2p5", K, 1, 130),
-        ("k4", K, 0, 200),
-        ("k4", 1024, 0, 129),
-        ("k4", 2048, 0, 73),
-        ("k4", 2048, 1, 73),
-        ("k4", 3072, 0, 65),
+    for (fname, k, block, m, tile) in [
+        ("k3", K, 0, 37, 128),
+        ("k2p5", K, 1, 130, 128),
+        ("k4", K, 0, 200, 128),
+        ("k4", K, 0, 200, 96),
+        ("k4", 1024, 0, 129, 128),
+        ("k4", 2048, 0, 73, 128),
+        ("k4", 2048, 1, 73, 96),
+        ("k4", 3072, 0, 65, 128),
     ] {
         let g = if k == K {
             turned(&[Dim::bounded(Rows, 256)])
@@ -85,7 +86,11 @@ fn a8_turned_parity() {
         let w = form.unpack_all(&bytes);
         let [suh, svh, x] = [vec![k], vec![128], vec![m, k]].map(|s| fill_f32(s, 1.0, &mut rng));
         let mut dev = pinned(&live, Compute::Bf16, &fname);
-        for kv in ["a8=1", "prefill_tile=128", &format!("a8_scale={block}")] {
+        for kv in [
+            "a8=1",
+            &format!("prefill_tile={tile}"),
+            &format!("a8_scale={block}"),
+        ] {
             dev.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
         }
         let mut runner = tessera_run::open(low(&g, m as u64, &dev), &target).unwrap();

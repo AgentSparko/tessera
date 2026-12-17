@@ -501,8 +501,9 @@ pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize
     match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
         Some(32) => Ok(32),
         Some(64) => Ok(64),
+        Some(96) => Ok(96),
         Some(128) => Ok(128),
-        Some(v) => Err(format!("prefill_tile={v} (requires 32, 64, or 128)")),
+        Some(v) => Err(format!("prefill_tile={v} (requires 32, 64, 96, or 128)")),
         None => Ok(dtr_pre_tile(tree, rule, m, n)),
     }
 }

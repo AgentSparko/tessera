@@ -16,13 +16,13 @@ constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 
 template <u32 NT, u32 W = 2048u, bool SPLIT = false>
 union alignas(16) dtr_pre_smem {
-    static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (NT == 16u && W == 2048u && __CUDA_ARCH__ >= 1200)));
+    static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (NT >= 12u && W == 2048u && __CUDA_ARCH__ >= 1200)));
     static constexpr bool W_DIR = (DTR_MX8 && ((W > 2048u && NT >= 8u) || (W == 2048u && (NT >= 16u || SPLIT))));
-    static constexpr u32 BS = (HALF || W_DIR) ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
+    static constexpr u32 BS = (HALF || W_DIR) ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 12u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
     static constexpr u32 WS = (HALF || (DTR_MX8 && !W_DIR)) ? 2u : ((W_DIR || (NT == 16u && W > 2048u)) ? 1u : 2u);
     static constexpr u32 BW = NT * (HALF ? (DTR_TILE / 2u) : DTR_TILE), WW = W_DIR ? 4u : (HALF ? (W / 2u) : W);
     static constexpr u32 K_BYTES = (BS * BW + WS * WW) * 4u;
-    static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
+    static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
     struct { u32 btab[BS][BW]; u32 wtiles[WS][WW]; } k;
     struct { float out[32][128]; u32 rot[4 * DTR_TILE]; } e;
@@ -82,6 +82,16 @@ static __device__ __forceinline__ void dtr_load_x(
         u32 r0 = rblk * (8u * NT), rt = r0 >> 6u, ti0 = (r0 >> 3u) & 7u, n_v4 = active_ti * (DTR_TILE >> 2u);
         const u32* src = xpre + (u64(rt) * blk_total + c0) * DTR_STRIDE + ti0 * DTR_TILE;
         for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst_base + (i << 2u), src + (i << 2u), true);
+        return;
+    }
+    if constexpr (NT % 8u != 0u) {
+        u32 g0 = rblk * NT;
+        constexpr u32 TW = HALF ? (DTR_TILE / 2u) : DTR_TILE, TV4 = TW >> 2u;
+        for (u32 i = tid; i < active_ti * TV4; i += 256u) {
+            u32 s = i / TV4, off = (i % TV4) << 2u, g = g0 + s;
+            const u32* src = xpre + (u64(g >> 3u) * blk_total + c0) * DTR_STRIDE + (g & 7u) * DTR_TILE + (HALF ? half * TW : 0u) + off;
+            matmul::cp16(dst_base + s * TW + off, src, true);
+        }
         return;
     }
     constexpr u32 SUBS = NT / 8u;

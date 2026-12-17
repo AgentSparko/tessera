@@ -33,12 +33,19 @@ static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
 template <u32 K2>
 static __device__ __forceinline__ void tile(const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
     u32 a = tw[wm.i0], b = tw[wm.i1];
-    u32 hi = trellis::shf_l(b, a, wm.sh), lo = b << wm.sh;
+    u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : wm.sh), lo = (K2 == 8u) ? 0u : (b << wm.sh);
+    auto st = [&](u32 n) {
+        if constexpr (K2 == 8u) {
+            return (n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu)
+                 : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu);
+        }
+        return trellis::word_at<12u>(hi, lo, n);
+    };
     int q[8];
-    pair(trellis::word_at<12u>(hi, lo, 0u), q[0], q[1]);
-    pair(trellis::word_at<12u>(hi, lo, K2), q[2], q[3]);
-    pair(trellis::word_at<12u>(hi, lo, 2u * K2), q[4], q[5]);
-    pair(trellis::word_at<12u>(hi, lo, 3u * K2), q[6], q[7]);
+    pair(st(0u), q[0], q[1]);
+    pair(st(K2), q[2], q[3]);
+    pair(st(2u * K2), q[4], q[5]);
+    pair(st(3u * K2), q[6], q[7]);
     lo8 = pack4(q[0], q[1], q[2], q[3]);
     hi8 = pack4(q[4], q[5], q[6], q[7]);
 }
@@ -159,7 +166,7 @@ union alignas(16) smem {
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
     static constexpr u32 WS = (TOKEN && (2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
     static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
-    static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
+    static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
     struct { u32 btab[2][SLOT]; u32 wtiles[WS][W]; } k;
     float ep[EP_STEP * 8u][EP_STRIDE];

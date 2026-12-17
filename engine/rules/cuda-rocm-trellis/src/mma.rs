@@ -415,29 +415,31 @@ macro_rules! q7x_names {
 
 /// A prefill entry, and true for a hand k4 entry.
 fn dtr_pre_entry(t: &TrellisPreMma) -> (&'static str, bool) {
-    let ni = pre_nt(t.tile).ilog2() as usize - 2;
+    let ni = pre_nt(t.tile) / 4 - 1;
     if is_q7x(t.book) {
-        const Q7X: [[[&str; 3]; 3]; 2] = [q7x_names!(""; 4, 8, 16), q7x_names!("s"; 4, 8, 16)];
+        const Q7X: [[[&str; 3]; 4]; 2] =
+            [q7x_names!(""; 4, 8, 12, 16), q7x_names!("s"; 4, 8, 12, 16)];
         let ki = (t.bits as usize).saturating_sub(3).min(2);
         return (Q7X[usize::from(t.ks > 1)][ni][ki], false);
     }
     if is_k2_form(t.bits, t.book) {
         let entry = match t.tile {
             128 => pre_k2_entry!(16, t),
+            96 => pre_k2_entry!(12, t),
             64 => pre_k2_entry!(8, t),
             _ => pre_k2_entry!(4, t),
         };
         return (entry, false);
     }
-    if (t.bits, t.book, t.turned) == (8, 0, true) && matches!(t.tile, 32 | 64 | 128) {
+    if (t.bits, t.book, t.turned) == (8, 0, true) && matches!(t.tile, 32 | 64 | 96 | 128) {
         let names = [
             ["dtr_pre_k4_t4", "dtr_pre_k4_t4s", "dtr_pre_k4_t4r"],
             ["dtr_pre_k4_t8", "dtr_pre_k4_t8s", "dtr_pre_k4_t8r"],
+            ["dtr_pre_k4_t12", "dtr_pre_k4_t12s", "dtr_pre_k4_t12r"],
             ["dtr_pre_k4_t16", "dtr_pre_k4_t16s", "dtr_pre_k4_t16r"],
         ];
-        let ti = usize::from(t.tile == 64) + 2 * usize::from(t.tile == 128);
         let si = usize::from(t.ks > 1) + 2 * usize::from(t.ks <= 1 && t.rot_out);
-        return (names[ti][si], true);
+        return (names[ni][si], true);
     }
     let (k2, book) = pgen_branch(t);
     let at = PGEN_BOOKS
@@ -452,6 +454,7 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> (&'static str, bool) {
 fn pre_nt(tile: usize) -> usize {
     match tile {
         128 => 16,
+        96 => 12,
         64 => 8,
         _ => 4,
     }
@@ -480,10 +483,10 @@ macro_rules! pgen_names {
     };
 }
 
-const PGEN: [[[[&str; 4]; 3]; 3]; 3] = [
-    pgen_names!(""; 4, 8, 16),
-    pgen_names!("s"; 4, 8, 16),
-    pgen_names!("r"; 4, 8, 16),
+const PGEN: [[[[&str; 4]; 3]; 4]; 3] = [
+    pgen_names!(""; 4, 8, 12, 16),
+    pgen_names!("s"; 4, 8, 12, 16),
+    pgen_names!("r"; 4, 8, 12, 16),
 ];
 
 /// The books of `PGEN`'s last index.
@@ -511,10 +514,15 @@ fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let (entry, only_k4) = dtr_pre_entry(t);
     let k2 = is_k2_form(t.bits, t.book);
-    let ti = usize::from(t.tile == 64) + 2 * usize::from(t.tile == 128);
+    let ti = pre_nt(t.tile) / 4 - 1;
     let def = [
-        ["DTR_GEN4_BLK", "DTR_GEN8_BLK", "DTR_GEN16_BLK"],
-        ["DTR_T4_BLK", "DTR_T8_BLK", "DTR_T16_BLK"],
+        [
+            "DTR_GEN4_BLK",
+            "DTR_GEN8_BLK",
+            "DTR_GEN12_BLK",
+            "DTR_GEN16_BLK",
+        ],
+        ["DTR_T4_BLK", "DTR_T8_BLK", "DTR_T12_BLK", "DTR_T16_BLK"],
     ][usize::from(only_k4)][ti];
     let blk = t.min_blocks.map(|v| (def, v));
     let mut defs = prefill_defs(false, t.mx8, only_k4, blk, [false, t.y_bf16, t.o_bf16]);
@@ -542,25 +550,28 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
     if t.a8 != 0 {
         return tessera_cuda_trellis_a8::mma_smem(pre_nt(t.tile), t.bits, t.a8 == 1);
     }
-    let (ti, w) = (
-        usize::from(t.tile == 64) + 2 * usize::from(t.tile == 128),
-        t.bits as usize,
-    );
+    let (ti, w) = (pre_nt(t.tile) / 4 - 1, t.bits as usize);
     if is_q7x(t.book) {
         return if t.mx8 {
             [
                 20_736,
                 ((4352 + 256 * w) * 4).max(20_736),
+                (6528 + 256 * w) * 4,
                 (8704 + 256 * w) * 4,
             ][ti]
         } else if t.tile == 32 {
             24_576
+        } else if t.tile == 96 {
+            24_576 + 1024 * w
         } else {
             32_768 + 1024 * w
         };
     }
     if t.bits > 8 {
-        return [[40_960, 28_672, 45_056], [33_280, 20_736, 34_832]][usize::from(t.mx8)][ti];
+        return [
+            [40_960, 28_672, 36_864, 45_056],
+            [33_280, 20_736, 26_128, 34_832],
+        ][usize::from(t.mx8)][ti];
     }
     let small_k2 = is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4);
     match (t.tile, t.mx8, small_k2) {
@@ -568,11 +579,16 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
         (32, true, false) => 25_088,
         (64, true, true) => (4352 + 512 * w) * 4,
         (64, true, false) if t.ks > 1 => 20_736,
+        (96, true, true) => (6528 + 512 * w) * 4,
+        (96, true, false) if t.ks > 1 => 26_128,
+        (96, true, false) => 42_496,
         (128, true, true) => (8704 + 512 * w) * 4,
         (128, true, false) => 34_832,
         (_, true, _) => 33_792,
         (32, false, true) => 24_576,
         (32, false, false) => 32_768,
+        (96, false, true) => 24_576 + 2048 * w,
+        (96, false, false) => 40_960,
         (_, false, true) => 32_768 + 2048 * w,
         (_, false, false) => 49_152,
     }
