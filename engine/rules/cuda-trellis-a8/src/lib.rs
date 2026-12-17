@@ -87,6 +87,12 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
     mode(on, &tree.chip, [d.k2, d.book], ok, d.k)
 }
 
+/// Largest `k / 128` handled in one register-buffered token-scale pass.
+const MAX_SINGLE_NBLK: usize = 16;
+
+/// Output byte threshold above which `a8_prep` streams stores past L2.
+const STREAM_BYTES: usize = 20 << 20;
+
 /// Int8 prep draft, or `plain` when A8 is off.
 pub fn prep_or(
     d: &Dense,
@@ -99,14 +105,18 @@ pub fn prep_or(
         return plain(reads);
     }
     let (m, k, x_bf16) = (d.m, d.k, d.x_bf16);
+    let single = mode == 1 && (k / BLOCK) <= MAX_SINGLE_NBLK;
+    let stream_out = m.saturating_mul(k) >= STREAM_BYTES;
     let prep = A8Prep {
         m,
         k,
         mode,
         x_bf16,
         min_blocks,
+        single,
+        stream_out,
     };
-    Draft::new(prep, reads, xpre_len(m, k, mode))
+    Draft::new(prep, reads, xpre_len(m, k, mode, single))
 }
 
 /// A8 mode: 0 off, 1 token scales, 2 block scales.
@@ -135,12 +145,13 @@ fn int8_mma(chip: &str) -> bool {
     digits.parse::<u32>().is_ok_and(|v| v >= 80)
 }
 
-/// Prep output words: tiles, scales, token maxima.
-fn xpre_len(m: usize, k: usize, mode: u32) -> usize {
+/// Prep output words: tiles, scales, and two-pass maxima.
+fn xpre_len(m: usize, k: usize, mode: u32, single: bool) -> usize {
     let (tiles, blocks) = (m.div_ceil(64), k / BLOCK);
     let data = tiles * blocks * 8 * TILE_WORDS;
-    match mode {
-        1 => data + tiles * 64 + m * blocks,
+    match (mode, single) {
+        (1, true) => data + tiles * 64,
+        (1, false) => data + tiles * 64 + m * blocks,
         _ => data + tiles * 64 * blocks,
     }
 }
@@ -168,6 +179,38 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     k_bytes.max(step * 8 * stride * 4)
 }
 
+fn prep_smem(p: &A8Prep) -> usize {
+    if p.single {
+        let nb = p.k / BLOCK;
+        let g = if nb.is_multiple_of(4) {
+            4
+        } else if nb.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        g * TILE_WORDS * 4 + 32
+    } else if p.mode == 2 {
+        TILE_WORDS * 4 + 32
+    } else {
+        8 * TILE_WORDS * 4 + 256
+    }
+}
+
+fn prep_defs(p: &A8Prep) -> Vec<(&'static str, usize)> {
+    let mut defs = vec![("A8_GRAN", p.mode as usize)];
+    if p.single {
+        defs.push(("A8_SINGLE_NBLK", p.k / BLOCK));
+    }
+    if p.stream_out {
+        defs.push(("A8_PREP_STREAM", 1));
+    }
+    if let Some(v) = p.min_blocks {
+        defs.push(("A8_PREP_BLK", v as usize));
+    }
+    io_defs(defs, p.x_bf16, false, false)
+}
+
 /// Rotates rows and quantizes them to int8 tiles with scales.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -176,22 +219,12 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     work = self.m * self.k,
     accepts = prep_accepts,
     emits = f32_only,
-    needs = cuda_needs(8 * TILE_WORDS * 4),
+    needs = cuda_needs(prep_smem(self)),
     order = Order::PerConfig,
-    source = a8_source_with(
-        "a8_prep",
-        io_defs(
-            [("A8_GRAN", self.mode as usize)]
-                .into_iter()
-                .chain(self.min_blocks.map(|v| ("A8_PREP_BLK", v as usize))),
-            self.x_bf16,
-            false,
-            false,
-        ),
-    ),
+    source = a8_source_with("a8_prep", prep_defs(self)),
     launches = prep_launches,
     load = prep_load,
-    load_key = tessera_lower::load_key((self.m, self.k, self.mode, self.x_bf16, self.min_blocks)),
+    load_key = tessera_lower::load_key((self.m, self.k, self.mode, self.x_bf16, self.min_blocks, self.single, self.stream_out)),
     shared,
     unproven,
 )]
@@ -201,6 +234,8 @@ struct A8Prep {
     mode: u32,
     x_bf16: bool,
     min_blocks: Option<u32>,
+    single: bool,
+    stream_out: bool,
 }
 
 fn prep_accepts(p: &A8Prep, input: usize, form: &dyn Stored) -> bool {
@@ -211,10 +246,17 @@ fn prep_accepts(p: &A8Prep, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
-    let passes = if p.mode == 1 { 2.0 } else { 1.0 };
+    let passes = if p.mode == 1 && !p.single { 2.0 } else { 1.0 };
     let x_elem = if p.x_bf16 { 2 } else { 4 };
+    let (across, down) = if p.single {
+        (1, p.m.div_ceil(8))
+    } else if p.mode == 2 {
+        (p.k / BLOCK, p.m.div_ceil(8))
+    } else {
+        (p.k / BLOCK, p.m.div_ceil(64))
+    };
     Some(Load {
-        threads: (p.k / BLOCK) * p.m.div_ceil(64) * THREADS,
+        threads: across * down * THREADS,
         group: THREADS,
         trips: passes,
         reads: vec![(x_elem * p.m * p.k) as f64 * passes, (4 * p.k) as f64],
@@ -225,8 +267,14 @@ fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
 }
 
 fn prep_launches(p: &A8Prep, step: &Step) -> Vec<Launch> {
-    let first = if p.mode == 1 { 0u32 } else { 1 };
-    let mut launches = Vec::with_capacity(2);
+    let (first, across, down) = if p.single {
+        (1u32, 1, p.m.div_ceil(8))
+    } else if p.mode == 2 {
+        (1u32, p.k / BLOCK, p.m.div_ceil(8))
+    } else {
+        (0u32, p.k / BLOCK, p.m.div_ceil(64))
+    };
+    let mut launches = Vec::with_capacity(2 - first as usize);
     for phase in first..2 {
         let args = vec![
             step.read(0),
@@ -237,8 +285,8 @@ fn prep_launches(p: &A8Prep, step: &Step) -> Vec<Launch> {
             Arg::value(&phase),
         ];
         let shape = Shape::Grid {
-            across: p.k / BLOCK,
-            down: p.m.div_ceil(64),
+            across,
+            down,
             threads: THREADS,
         };
         launches.push(Launch { args, shape });
