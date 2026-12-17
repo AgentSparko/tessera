@@ -481,7 +481,7 @@ pub fn load(
         (true, false) => stepper::<RotatedMoe>(&dcfg),
         (true, true) => stepper_host_embed::<RotatedMoe>(&dcfg),
     };
-    let head_mxfp8 = [Repack::mxfp8()];
+    let head_repack = [Repack::int4_g32(), Repack::mxfp8()];
     let pins = repack::pins(
         &graph,
         &dspark_offer,
@@ -489,7 +489,7 @@ pub fn load(
         &[&all_rules],
         |p, d| {
             matches!(p, [PathSeg::Field(f)] if f == "head")
-                .then(|| Repack::first_fit(&head_mxfp8, d))
+                .then(|| Repack::first_fit(&head_repack, d))
                 .flatten()
         },
     )

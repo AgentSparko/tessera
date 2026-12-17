@@ -744,6 +744,8 @@ TESSERA_FN void dm_step_peaks_tc(
     const u32 ldm_row = lane & 15u, ldm_cbit = lane >> 4u;
     u16* w_warp = sm_w + warp * 16u * W_STRIDE;
     const u64 pol = dm_evict_pol();
+    const bool keep_l2 = (a.step_idx + 1u < a.n_steps) &&
+        (static_cast<u64>(a.width) * static_cast<u64>(a.rank) * 2ull <= (20ull << 20u));
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
     auto load_w = [&](u32 vb, u32 k, uint4 cur[N_LD]) {
@@ -752,7 +754,13 @@ TESSERA_FN void dm_step_peaks_tc(
             const u32 vr = vb + i * ROWS_PER_CP + cp_r0;
             const u16* src =
                 a.w2 + static_cast<u64>(vr) * static_cast<u64>(a.rank) + k + (cp_c << 3u);
-            cur[i] = (vr < a.to) ? dm_ld_evict4(src, pol) : z4;
+            if (vr >= a.to) {
+                cur[i] = z4;
+            } else if (keep_l2) {
+                cur[i] = *reinterpret_cast<const uint4*>(src);
+            } else {
+                cur[i] = dm_ld_evict4(src, pol);
+            }
         }
     };
 
@@ -867,7 +875,7 @@ extern "C" __global__ __launch_bounds__(DM_THREADS, DM_STEP_MIN_BLOCKS) void cud
                  width, rank, n_steps, step_idx, parts, flags};
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if ((rank & 15u) == 0u && p_cnt <= 16u) {
+    if ((rank & 15u) == 0u && p_cnt >= 2u && p_cnt <= 16u) {
         const u32 tiles = (width + 63u) >> 6u;
         const u32 base_t = tiles / parts, rem_t = tiles % parts;
         const u32 t0 = part * base_t + ((part < rem_t) ? part : rem_t);

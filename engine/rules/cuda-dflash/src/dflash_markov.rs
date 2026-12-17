@@ -162,6 +162,9 @@ impl DSparkMarkov {
         if self.kind == Kind::StepPeaks {
             let pt = self.step_p_tile();
             let rank = self.dims[2];
+            if pt == 1 {
+                return (rank * 2).next_multiple_of(16);
+            }
             let p_pad = if pt <= 8 { 8 } else { 16 };
             let sm_x = (p_pad * ((rank >> 1) + 1) * 4).next_multiple_of(16);
             let w_stride = if rank.is_multiple_of(64) {

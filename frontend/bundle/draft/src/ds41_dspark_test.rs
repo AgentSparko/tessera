@@ -177,16 +177,16 @@ fn release_rules_and_offer() {
         resolve(&g, &offer.slices(), &[&r]).unwrap().len(),
         g.weights.len()
     );
-    let head_mx = [Repack::mxfp8()];
+    let head_repack = [Repack::int4_g32(), Repack::mxfp8()];
     let pins = repack::pins(&g, &offer, cfg.stack.layers, &[&r], |p, d| {
         matches!(p, [PathSeg::Field(f)] if f == "head")
-            .then(|| Repack::first_fit(&head_mx, d))
+            .then(|| Repack::first_fit(&head_repack, d))
             .flatten()
     })
     .unwrap()
     .kept(BF16_FORM);
     let fld = |s: &str| PathSeg::Field(s.into());
-    assert_eq!(pins.form(&[fld("head")]).name(), "mxfp8");
+    assert_eq!(pins.form(&[fld("head")]).name(), "int4_g32");
     assert_eq!(
         pins.form(&[fld("markov_head"), fld("markov_w2")]).name(),
         "bf16"
