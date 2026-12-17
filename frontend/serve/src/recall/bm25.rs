@@ -482,55 +482,196 @@ pub(super) fn dot_unit(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Fuses threshold-gated BM25 and dense rankings via RRF.
-pub(super) fn fuse_gated(
+/// Unit-normalized centroid over scoped embeddings (`>= 4` vectors).
+pub(super) fn unit_centroid(
+    vecs: &[Vec<f32>],
+    docs: impl IntoIterator<Item = usize>,
+) -> Option<Vec<f32>> {
+    let mut sum: Vec<f32> = Vec::new();
+    let mut count = 0usize;
+    for d in docs {
+        let Some(v) = vecs.get(d).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if sum.is_empty() {
+            sum.resize(v.len(), 0.0);
+        }
+        if v.len() == sum.len() {
+            for (acc, &x) in sum.iter_mut().zip(v.iter()) {
+                *acc += x;
+            }
+            count += 1;
+        }
+    }
+    if count < 4 {
+        return None;
+    }
+    let unit = normalize_l2(&sum);
+    (!unit.is_empty()).then_some(unit)
+}
+
+/// Centroid-projection denominator for hubness removal.
+#[inline]
+pub(super) fn centroid_denom(h: f32, beta: f32) -> f32 {
+    (1.0 - beta * h * h).max(1e-4).sqrt()
+}
+
+/// Cosine similarity after soft corpus-centroid removal.
+#[inline]
+pub(super) fn centered_cos(raw: f32, h_a: f32, d_a: f32, h_b: f32, d_b: f32, beta: f32) -> f32 {
+    ((raw - beta * h_a * h_b) / (d_a * d_b)).clamp(-1.0, 1.0)
+}
+
+/// Fuses BM25 and dual-channel dense rankings with document-centered MMR.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fuse_gated_mmr(
     bm25: &[(usize, f32)],
-    dense: &[(usize, f32)],
+    dense_raw: &[(usize, f32)],
+    dense_centered: &[(usize, f32)],
+    vecs: &[Vec<f32>],
+    centroid: Option<&[f32]>,
     min_bm25: f32,
     min_cos: f32,
     top_k: usize,
 ) -> Vec<usize> {
+    if top_k == 0 {
+        return Vec::new();
+    }
+    let pool = top_k.saturating_mul(4).max(16);
     let bm_ok: Vec<usize> = bm25
         .iter()
         .filter(|&&(_, s)| s >= min_bm25)
-        .take(top_k.saturating_mul(4))
+        .take(pool)
         .map(|&(d, _)| d)
         .collect();
-    let dn_ok: Vec<usize> = dense
+    let dn_ok: Vec<usize> = dense_raw
         .iter()
         .filter(|&&(_, s)| s >= min_cos)
-        .take(top_k.saturating_mul(4))
+        .take(pool)
         .map(|&(d, _)| d)
         .collect();
-    if bm_ok.is_empty() && dn_ok.is_empty() {
+    let ctr_ok: Vec<usize> = dense_centered
+        .iter()
+        .filter(|&&(_, s)| s >= min_cos)
+        .take(pool)
+        .map(|&(d, _)| d)
+        .collect();
+    if bm_ok.is_empty() && dn_ok.is_empty() && ctr_ok.is_empty() {
         return Vec::new();
     }
+    let rrf_k = 24.0f32;
     let mut rrf: HashMap<usize, f32> = HashMap::new();
     for (rank, &d) in bm_ok.iter().enumerate() {
-        *rrf.entry(d).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f32);
+        *rrf.entry(d).or_insert(0.0) += 1.0 / (rrf_k + (rank + 1) as f32);
     }
     for (rank, &d) in dn_ok.iter().enumerate() {
-        *rrf.entry(d).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f32);
+        *rrf.entry(d).or_insert(0.0) += 1.0 / (rrf_k + (rank + 1) as f32);
+    }
+    for (rank, &d) in ctr_ok.iter().enumerate() {
+        *rrf.entry(d).or_insert(0.0) += 0.75 / (rrf_k + (rank + 1) as f32);
     }
     let mut ranked: Vec<(usize, f32)> = rrf.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let has_dense = !dn_ok.is_empty() || !ctr_ok.is_empty();
     let mut out = Vec::with_capacity(top_k.min(ranked.len()));
-    // Guarantee rank-1 diversity when both modalities pass gate.
-    if let Some(&d) = bm_ok.first() {
-        out.push(d);
-    }
-    if let Some(&d) = dn_ok.first()
-        && !out.contains(&d)
-        && out.len() < top_k
-    {
-        out.push(d);
-    }
-    for (d, _) in ranked {
-        if out.len() >= top_k {
-            break;
-        }
-        if !out.contains(&d) {
+    if !has_dense || ranked.len() <= 1 {
+        if let Some(&d) = bm_ok.first() {
             out.push(d);
+        }
+        for (d, _) in ranked {
+            if out.len() >= top_k {
+                break;
+            }
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+        return out;
+    }
+
+    let top_score = ranked[0].1.max(1e-6);
+    let (lambda, mmr_beta) = (0.78f32, 0.90f32);
+    let emb_stats = |v: &[f32]| -> (f32, f32) {
+        if let Some(c) = centroid
+            && c.len() == v.len()
+        {
+            let h = dot_unit(v, c).clamp(-1.0, 1.0);
+            (h, centroid_denom(h, mmr_beta))
+        } else {
+            (0.0, 1.0)
+        }
+    };
+    let mut used = vec![false; ranked.len()];
+    let mut picked_vecs: Vec<(usize, &[f32], f32, f32)> = Vec::with_capacity(top_k);
+    // Seed rank-1 from each active modality.
+    let mut initial = Vec::with_capacity(2);
+    if let Some(&d) = bm_ok.first() {
+        initial.push(d);
+    }
+    if let Some(&d) = dn_ok.first().or_else(|| ctr_ok.first())
+        && !initial.contains(&d)
+    {
+        initial.push(d);
+    }
+    if initial.is_empty() {
+        initial.push(ranked[0].0);
+    }
+    for doc in initial {
+        if let Some(idx) = ranked.iter().position(|&(d, _)| d == doc)
+            && !used[idx]
+            && out.len() < top_k
+        {
+            used[idx] = true;
+            out.push(doc);
+            if let Some(v) = vecs.get(doc).filter(|v| !v.is_empty()) {
+                let (h, denom) = emb_stats(v);
+                picked_vecs.push((doc, v.as_slice(), h, denom));
+            }
+        }
+    }
+    while out.len() < top_k {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, &(doc, score)) in ranked.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            let rel = (score / top_score).clamp(0.0, 1.0);
+            let max_sim = if let Some(v) = vecs.get(doc).filter(|v| !v.is_empty()) {
+                let (hc, dc) = emb_stats(v);
+                let use_ctr = centroid.is_some_and(|c| c.len() == v.len());
+                picked_vecs
+                    .iter()
+                    .filter(|(_, sv, _, _)| sv.len() == v.len())
+                    .map(|&(sid, sv, hs, ds)| {
+                        let raw = dot_unit(v, sv).clamp(0.0, 1.0);
+                        let mut sim = if use_ctr {
+                            centered_cos(raw, hc, dc, hs, ds, mmr_beta).max(0.0)
+                        } else {
+                            raw
+                        };
+                        if raw < 0.94 && doc.abs_diff(sid) == 1 {
+                            sim *= 0.55;
+                        }
+                        sim
+                    })
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
+            let mmr = lambda * rel - (1.0 - lambda) * max_sim;
+            if best.is_none_or(|(_, b)| mmr > b) {
+                best = Some((idx, mmr));
+            }
+        }
+        let Some((pick, _)) = best else {
+            break;
+        };
+        let doc = ranked[pick].0;
+        used[pick] = true;
+        out.push(doc);
+        if let Some(v) = vecs.get(doc).filter(|v| !v.is_empty()) {
+            let (h, denom) = emb_stats(v);
+            picked_vecs.push((doc, v.as_slice(), h, denom));
         }
     }
     out

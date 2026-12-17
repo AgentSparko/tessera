@@ -2,7 +2,8 @@
 
 use super::{Flag, generate};
 use crate::start::Options;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tessera_bundle::Overrides;
 use tessera_engine::progress::Progress;
 use tessera_engine::{BoundedKvConfig, BoundedKvMode, Engine, note};
 
@@ -103,7 +104,6 @@ fn parse(spec: &str) -> Result<Option<BoundedKvConfig>, String> {
         "code" if budget.is_none() => (cfg.merged, cfg.window) = (4096, 8192),
         "streaming" | "stream" => {
             cfg.mode = BoundedKvMode::Streaming;
-            cfg.window += cfg.merged;
             cfg.merged = 0;
         }
         _ => return Err("--bounded-kv expects merge, streaming, code or off".into()),
@@ -173,4 +173,48 @@ pub(super) fn config(o: &Options) -> Result<Option<BoundedKvConfig>, String> {
     }
     cfg.validate()?;
     Ok(Some(cfg))
+}
+
+/// Raises QSA `indexer_budget` to cover the bounded KV frame.
+pub(super) fn dense_frame_override(
+    model: &Path,
+    cfg: Option<BoundedKvConfig>,
+    overrides: &mut Overrides,
+    progress: &Progress,
+) {
+    let Some(cfg) = cfg else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(model.join("config.json")) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let tc = val.get("text_config").unwrap_or(&val);
+    let Some(budget) = tc.get("indexer_budget").and_then(|v| v.as_u64()) else {
+        return;
+    };
+    let compress = tc
+        .get("indexer_compress_ratio")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4)
+        .max(1);
+    let want = (cfg.c_max() as u64).div_ceil(compress) * compress;
+    if want <= budget {
+        return;
+    }
+    if val.get("text_config").is_some() {
+        overrides.set(
+            "config.json",
+            "text_config",
+            serde_json::json!({ "indexer_budget": want }),
+        );
+    } else {
+        overrides.set("config.json", "indexer_budget", serde_json::json!(want));
+    }
+    note!(
+        progress,
+        "bounded kv: QSA dense-frame override (indexer_budget {budget} -> {want})"
+    );
 }

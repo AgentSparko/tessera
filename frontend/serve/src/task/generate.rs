@@ -811,7 +811,8 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let at = [slots, context];
     let manifest = load.given("--manifest");
-    let config = config_with_vision(o, &settings);
+    let mut config = config_with_vision(o, &settings);
+    super::bounded::dense_frame_override(&o.model, bounded, &mut config, &o.progress);
     let module = o.module.as_deref();
     let loaded = phase(&o.progress, "read model", |_| {
         let built =

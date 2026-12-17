@@ -254,3 +254,51 @@ fn torn_tail_truncates() {
     assert_eq!(s.next_record().unwrap().unwrap().text, "short");
     assert!(s.next_record().unwrap().is_none());
 }
+
+#[test]
+fn centered_mmr_recall() {
+    use super::bm25::{fuse_gated_mmr, normalize_l2, unit_centroid};
+
+    // Centered MMR picks distinct evidence over near-duplicate.
+    let v0 = normalize_l2(&[0.90, 0.43, 0.0, 0.0]);
+    let v1_dup = normalize_l2(&[0.89, 0.45, 0.0, 0.0]);
+    let v2_distinct = normalize_l2(&[0.88, 0.0, 0.47, 0.0]);
+    let v3_bg = normalize_l2(&[0.98, 0.1, 0.1, 0.0]);
+    let v4_bg = normalize_l2(&[0.99, 0.05, 0.05, 0.0]);
+    let vecs = vec![v0, v1_dup, v2_distinct, v3_bg, v4_bg];
+    let centroid = unit_centroid(&vecs, 0..vecs.len()).unwrap();
+    let dense_raw = vec![(0, 0.90), (1, 0.89), (2, 0.86)];
+    let picked = fuse_gated_mmr(
+        &[],
+        &dense_raw,
+        &dense_raw,
+        &vecs,
+        Some(&centroid),
+        1.8,
+        0.35,
+        2,
+    );
+    assert_eq!(picked, vec![0, 2]);
+
+    // Centroid hubness removal surfaces a zero-keyword needle.
+    let mut cfg = RecallConfig::sysmem();
+    cfg.window_turns = 1;
+    cfg.top_k = 2;
+    cfg.min_cos = 0.35;
+    let emb: EmbedFn = Box::new(|text: &str| {
+        if text.contains("Kiasma") {
+            Some(vec![0.10, 0.99, 0.0, 0.0])
+        } else if text.contains("Helsinki") {
+            Some(vec![0.45, 0.35, 0.0, 0.82])
+        } else {
+            Some(vec![0.99, 0.05, 0.05, 0.0])
+        }
+    });
+    let rec = DiskRecall::open(cfg, Some(emb), &Progress::default()).unwrap();
+    let mut msgs = turns(
+        "Afternoon weather story one.|Ok.|Afternoon weather story two.|Ok.|Afternoon weather story three.|Ok.|Afternoon weather story four.|Ok.|Mandy lives near the Kiasma art museum.|Ok.|Recent chat.|Ok.|Which person visited Helsinki?",
+    );
+    rec.augment_messages(&mut msgs);
+    let ex = excerpt_of(last_msg(&msgs));
+    assert!(ex.contains("Kiasma"));
+}

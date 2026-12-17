@@ -14,8 +14,8 @@ mod store_test;
 
 use crate::task::{Flag, Load, phase};
 use bm25::{
-    Bm25Index, Scope, dot_unit, fuse_gated, is_followup_only, normalize_l2, split_sub_queries,
-    tokenize,
+    Bm25Index, Scope, centered_cos, centroid_denom, dot_unit, fuse_gated_mmr, is_followup_only,
+    normalize_l2, split_sub_queries, tokenize, unit_centroid,
 };
 use chunk::chunk_text;
 use std::borrow::Cow;
@@ -29,6 +29,13 @@ use tessera_engine::progress::Progress;
 use tessera_engine::{DenseScorer, Settings, note};
 use tessera_tasks::api::{Embed, Recall};
 use tessera_tasks::embed::Threaded;
+
+/// Raw and centroid-centered dense rankings with scoped centroid.
+struct DenseRanking {
+    raw: Vec<(usize, f32)>,
+    centered: Vec<(usize, f32)>,
+    centroid: Option<Vec<f32>>,
+}
 
 /// Optional callback producing a unit-normalized dense embedding for text.
 type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
@@ -521,7 +528,16 @@ impl RecallInner {
     ) -> Option<(String, usize, f64)> {
         let bm = self.bm25.score_expanded(query, scope, cfg.min_bm25);
         let dense = self.dense_scores(query, scope);
-        let picked = fuse_gated(&bm, &dense, cfg.min_bm25, cfg.min_cos, cfg.top_k);
+        let picked = fuse_gated_mmr(
+            &bm,
+            &dense.raw,
+            &dense.centered,
+            &self.vecs,
+            dense.centroid.as_deref(),
+            cfg.min_bm25,
+            cfg.min_cos,
+            cfg.top_k,
+        );
         if picked.is_empty() {
             return None;
         }
@@ -599,9 +615,15 @@ impl RecallInner {
         Some((out, count, pread_ms))
     }
 
-    fn dense_scores(&mut self, query: &str, scope: Scope) -> Vec<(usize, f32)> {
+    fn dense_scores(&mut self, query: &str, scope: Scope) -> DenseRanking {
+        const HUB_BETA: f32 = 0.95;
+        let empty = || DenseRanking {
+            raw: Vec::new(),
+            centered: Vec::new(),
+            centroid: None,
+        };
         let Some(emb) = self.embedder.as_ref() else {
-            return Vec::new();
+            return empty();
         };
         let qvecs: Vec<Vec<f32>> = split_sub_queries(query)
             .into_iter()
@@ -609,45 +631,105 @@ impl RecallInner {
             .filter(|v| !v.is_empty())
             .collect();
         if qvecs.is_empty() {
-            return Vec::new();
+            return empty();
         }
+        let scoped_docs = (0..self.vecs.len())
+            .filter(|&d| scope.allows(d, self.bm25.chain(d), self.bm25.turn(d)));
+        let centroid = unit_centroid(&self.vecs, scoped_docs);
+        let q_stats: Vec<(f32, f32)> = qvecs
+            .iter()
+            .map(|qv| {
+                if let Some(c) = centroid.as_deref()
+                    && c.len() == qv.len()
+                {
+                    let h = dot_unit(qv, c).clamp(-1.0, 1.0);
+                    (h, centroid_denom(h, HUB_BETA))
+                } else {
+                    (0.0, 1.0)
+                }
+            })
+            .collect();
+
+        let mut raw_out: Vec<(usize, f32)> = Vec::new();
+        let mut ctr_out: Vec<(usize, f32)> = Vec::new();
+
         if let Some(sc) = self.scorer.as_mut()
             && let Ok((scores, count)) = sc.score(&qvecs)
             && count > 0
         {
-            let mut out: Vec<(usize, f32)> = (0..count)
-                .filter(|&d| {
-                    self.vecs.get(d).is_some_and(|v| !v.is_empty())
-                        && scope.allows(d, self.bm25.chain(d), self.bm25.turn(d))
-                })
-                .map(|d| {
-                    let best = (0..qvecs.len())
-                        .map(|qi| scores[qi * count + d])
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    (d, best)
-                })
-                .collect();
-            out.sort_by(|a, b| b.1.total_cmp(&a.1));
-            return out;
-        }
-        let mut out: Vec<(usize, f32)> = self
-            .vecs
-            .iter()
-            .enumerate()
-            .filter(|(d, v)| {
-                !v.is_empty() && scope.allows(*d, self.bm25.chain(*d), self.bm25.turn(*d))
-            })
-            .filter_map(|(d, v)| {
-                let best = qvecs
-                    .iter()
-                    .filter(|qv| qv.len() == v.len())
-                    .map(|qv| dot_unit(qv, v))
+            for d in 0..count {
+                let Some(v) = self.vecs.get(d).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                if !scope.allows(d, self.bm25.chain(d), self.bm25.turn(d)) {
+                    continue;
+                }
+                let best_raw = (0..qvecs.len())
+                    .map(|qi| scores[qi * count + d])
                     .fold(f32::NEG_INFINITY, f32::max);
-                best.is_finite().then_some((d, best))
-            })
-            .collect();
-        out.sort_by(|a, b| b.1.total_cmp(&a.1));
-        out
+                if best_raw.is_finite() {
+                    raw_out.push((d, best_raw));
+                }
+                if let Some(c) = centroid.as_deref()
+                    && c.len() == v.len()
+                {
+                    let hd = dot_unit(v, c).clamp(-1.0, 1.0);
+                    let dd = centroid_denom(hd, HUB_BETA);
+                    let best_ctr = (0..qvecs.len())
+                        .map(|qi| {
+                            let (hq, dq) = q_stats[qi];
+                            centered_cos(scores[qi * count + d], hq, dq, hd, dd, HUB_BETA)
+                        })
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if best_ctr.is_finite() {
+                        ctr_out.push((d, best_ctr));
+                    }
+                }
+            }
+            raw_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ctr_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return DenseRanking {
+                raw: raw_out,
+                centered: ctr_out,
+                centroid,
+            };
+        }
+
+        for (d, v) in self.vecs.iter().enumerate() {
+            if v.is_empty() || !scope.allows(d, self.bm25.chain(d), self.bm25.turn(d)) {
+                continue;
+            }
+            let mut best_raw = f32::NEG_INFINITY;
+            let mut best_ctr = f32::NEG_INFINITY;
+            let doc_ctr = centroid.as_deref().filter(|c| c.len() == v.len()).map(|c| {
+                let hd = dot_unit(v, c).clamp(-1.0, 1.0);
+                (hd, centroid_denom(hd, HUB_BETA))
+            });
+            for (qi, qv) in qvecs.iter().enumerate() {
+                if qv.len() != v.len() {
+                    continue;
+                }
+                let raw = dot_unit(qv, v);
+                best_raw = best_raw.max(raw);
+                if let Some((hd, dd)) = doc_ctr {
+                    let (hq, dq) = q_stats[qi];
+                    best_ctr = best_ctr.max(centered_cos(raw, hq, dq, hd, dd, HUB_BETA));
+                }
+            }
+            if best_raw.is_finite() {
+                raw_out.push((d, best_raw));
+            }
+            if best_ctr.is_finite() {
+                ctr_out.push((d, best_ctr));
+            }
+        }
+        raw_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ctr_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        DenseRanking {
+            raw: raw_out,
+            centered: ctr_out,
+            centroid,
+        }
     }
 }
 
