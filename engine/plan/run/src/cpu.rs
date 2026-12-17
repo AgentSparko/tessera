@@ -6,6 +6,7 @@ use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tessera_codegen::Precision;
 use tessera_codegen::ir::{Body, Param, Ty};
@@ -458,6 +459,9 @@ impl Run for Runner {
 /// Multiply-adds a launch is worth spreading over cores.
 const SPREAD: f64 = 65536.0;
 
+/// Inline stack slots before spilling launch arrays to heap.
+const INLINE: usize = 32;
+
 /// Workers with room for a body's lane arrays.
 fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -469,18 +473,19 @@ fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Group ranges over the cores, or one for small `work`.
-fn ranges(groups: usize, work: f64) -> Vec<(usize, usize)> {
-    let cores = match work >= SPREAD {
-        true => pool().current_num_threads(),
-        false => 1,
+/// Worker count and atomic claim grain for a launch.
+fn dispatch_plan(groups: usize, work: f64, cores: usize) -> (usize, usize) {
+    let workers = if work >= SPREAD && groups > 1 {
+        cores.min(groups).max(1)
+    } else {
+        1
     };
-    let workers = cores.min(groups).max(1);
-    let per = groups.div_ceil(workers);
-    (0..workers)
-        .map(|w| (w * per, ((w + 1) * per).min(groups)))
-        .filter(|(lo, hi)| lo < hi)
-        .collect()
+    let grain = if workers <= 1 {
+        groups
+    } else {
+        (groups / (workers * 4)).max(1)
+    };
+    (workers, grain)
 }
 
 /// A context the worker threads share. Groups write disjoint rows.
@@ -488,6 +493,64 @@ struct Shared(Ctx);
 
 // SAFETY: every field points at memory that outlives the launch.
 unsafe impl Sync for Shared {}
+
+/// Runs `entry` over `0..groups` with dynamic atomic work-stealing.
+fn run_groups(entry: Entry, shared: &Shared, groups: usize, work: f64) {
+    if groups == 0 {
+        return;
+    }
+    let pool = pool();
+    if pool.current_thread_index().is_some() {
+        // SAFETY: the entry was compiled for this body's parameters.
+        unsafe { entry(&shared.0, 0, groups) };
+        return;
+    }
+    let cores = pool.current_num_threads();
+    let (workers, grain) = dispatch_plan(groups, work, cores);
+    if workers <= 1 {
+        // SAFETY: the entry was compiled for this body's parameters.
+        unsafe { entry(&shared.0, 0, groups) };
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let steal = || loop {
+        let lo = next.fetch_add(grain, Ordering::Relaxed);
+        if lo >= groups {
+            break;
+        }
+        let hi = (lo + grain).min(groups);
+        // SAFETY: the entry was compiled for this body's parameters.
+        unsafe { entry(&shared.0, lo, hi) };
+    };
+    if workers == cores {
+        pool.broadcast(|_| steal());
+    } else {
+        pool.scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|_| steal());
+            }
+        });
+    }
+}
+
+/// Converts a host argument into its JIT ABI form.
+fn jit_arg(arg: ArgVal) -> tessera_jit::Arg {
+    match arg {
+        ArgVal::Buf { at, skip, .. } => tessera_jit::Arg {
+            buf: at,
+            skip,
+            bits: 0,
+        },
+        ArgVal::U32(v) => tessera_jit::Arg {
+            bits: v,
+            ..tessera_jit::Arg::default()
+        },
+        ArgVal::F32(v) => tessera_jit::Arg {
+            bits: v.to_bits(),
+            ..tessera_jit::Arg::default()
+        },
+    }
+}
 
 /// One launch of `entry` over `grid`, spread over the pool.
 fn compiled(
@@ -499,51 +562,47 @@ fn compiled(
     lanes: usize,
     precision: &Precision,
 ) -> Result<(), Error> {
-    let bufs: Vec<Buf> = mapped
-        .iter_mut()
-        .map(|b| Buf {
+    let mut stack_bufs = [const {
+        Buf {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        }
+    }; INLINE];
+    let mut heap_bufs = Vec::new();
+    let bufs_ptr = if mapped.len() <= INLINE {
+        for (dst, b) in stack_bufs.iter_mut().zip(mapped.iter_mut()) {
+            *dst = Buf {
+                ptr: b.as_mut_ptr(),
+                len: b.len(),
+            };
+        }
+        stack_bufs.as_ptr()
+    } else {
+        heap_bufs.extend(mapped.iter_mut().map(|b| Buf {
             ptr: b.as_mut_ptr(),
             len: b.len(),
-        })
-        .collect();
-    let args: Vec<tessera_jit::Arg> = args
-        .iter()
-        .map(|a| match *a {
-            ArgVal::Buf { at, skip, .. } => tessera_jit::Arg {
-                buf: at,
-                skip,
-                bits: 0,
-            },
-            ArgVal::U32(v) => tessera_jit::Arg {
-                bits: v,
-                ..tessera_jit::Arg::default()
-            },
-            ArgVal::F32(v) => tessera_jit::Arg {
-                bits: v.to_bits(),
-                ..tessera_jit::Arg::default()
-            },
-        })
-        .collect();
+        }));
+        heap_bufs.as_ptr()
+    };
+    let mut stack_args = [tessera_jit::Arg::default(); INLINE];
+    let mut heap_args = Vec::new();
+    let args_ptr = if args.len() <= INLINE {
+        for (dst, &a) in stack_args.iter_mut().zip(args.iter()) {
+            *dst = jit_arg(a);
+        }
+        stack_args.as_ptr()
+    } else {
+        heap_args.extend(args.iter().copied().map(jit_arg));
+        heap_args.as_ptr()
+    };
     let shared = Shared(Ctx {
-        bufs: bufs.as_ptr(),
-        args: args.as_ptr(),
+        bufs: bufs_ptr,
+        args: args_ptr,
         threads: grid.threads,
         lanes,
         precision,
     });
-    let (ranges, shared) = (ranges(grid.groups, work), &shared);
-    let run = |(lo, hi): (usize, usize)| {
-        // SAFETY: the entry was compiled for this body's parameters.
-        unsafe { entry(&shared.0, lo, hi) }
-    };
-    match ranges.len() {
-        1 => run(ranges[0]),
-        _ => pool().scope(|scope| {
-            for range in &ranges {
-                scope.spawn(move |_| run(*range));
-            }
-        }),
-    }
+    run_groups(entry, &shared, grid.groups, work);
     match tessera_jit::failure() {
         Some(why) => Err(Error::Jit(why)),
         None => Ok(()),
