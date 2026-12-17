@@ -261,7 +261,8 @@ pub(crate) fn stage_owned(
     runner: &mut dyn Run,
     defer: bool,
 ) -> Result<(ranks::Variant, bool, Option<Plan>, u64), Error> {
-    let fb = || Ok((ranks::build_owned(base, min, false), false, None, 0));
+    let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
+    let fb = || Ok((ranks::build_owned(base, min, false, 0), false, None, 0));
     let p = device.division();
     let ranks = p.ranks();
     let is_even = |r: usize| {
@@ -272,7 +273,7 @@ pub(crate) fn stage_owned(
     if min == 0 || !is_even(r0) {
         return fb();
     }
-    let Some((g, min)) = ranks::build_owned(base, min, true) else {
+    let Some((g, min)) = ranks::build_owned(base, min, true, max_unshard) else {
         return fb();
     };
     if !g
@@ -285,7 +286,7 @@ pub(crate) fn stage_owned(
     }
     let split_own = split
         .as_ref()
-        .and_then(|(sg, smin)| ranks::build_owned(sg, *smin, true));
+        .and_then(|(sg, smin)| ranks::build_owned(sg, *smin, true, max_unshard));
     // Probe full KV capacity without initial dynamic-pool capping.
     let probe_dev = device.clone().with_kept_alloc(None);
     let stateful = g.nodes.iter().any(|n| n.op.recurrent())
@@ -407,27 +408,28 @@ pub(crate) fn stage_owned(
 pub(crate) fn fallback_pair(
     own_src: &Graph,
     split: &ranks::Variant,
-    own_rows: usize,
+    (own_rows, max_unshard): (usize, usize),
     used_attn: bool,
     pending: Option<Plan>,
     host_need: u64,
 ) -> Option<(ranks::Variant, ranks::Variant, Option<Plan>, u64)> {
-    let has_extra = ranks::build_owned(own_src, own_rows.max(1), true).is_some_and(|(g, _)| {
-        g.weights
-            .iter()
-            .zip(&own_src.weights)
-            .any(|(w, b)| w.ty.placement != b.ty.placement)
-    });
+    let has_extra =
+        ranks::build_owned(own_src, own_rows.max(1), true, max_unshard).is_some_and(|(g, _)| {
+            g.weights
+                .iter()
+                .zip(&own_src.weights)
+                .any(|(w, b)| w.ty.placement != b.ty.placement)
+        });
     if !has_extra {
         return None;
     }
     let ofb = used_attn
-        .then(|| ranks::build_owned(own_src, own_rows, false))
+        .then(|| ranks::build_owned(own_src, own_rows, false, 0))
         .flatten();
     let sfb = split
         .as_ref()
         .zip(ofb.as_ref())
-        .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, false));
+        .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, false, 0));
     Some((ofb, sfb, pending, host_need))
 }
 

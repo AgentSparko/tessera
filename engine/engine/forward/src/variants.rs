@@ -12,7 +12,12 @@ pub fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, us
 }
 
 /// Builds the row-owned graph and its minimum row threshold.
-pub fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usize)> {
+pub fn build_owned(
+    graph: &Graph,
+    min: usize,
+    attn: bool,
+    max_unshard: usize,
+) -> Option<(Graph, usize)> {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
             &n.op,
@@ -23,7 +28,7 @@ pub fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usiz
         return None;
     }
     let out = if attn {
-        tessera_graph::own_rows_attn(graph)
+        tessera_graph::own_rows_attn_with(graph, max_unshard)
     } else {
         tessera_graph::own_rows(graph)
     };

@@ -449,13 +449,18 @@ fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
 
 /// Sums over rows scatter. Readers of all rows gather.
 pub fn own_rows(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, false, false)
+    own_rows_with(g, false, false, 0)
 }
 
 /// Row ownership with replicated-cache attention run on owned rows.
 pub fn own_rows_attn(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, true, true).or_else(|e| {
-        let o = own_rows_with(g, false, true)?;
+    own_rows_attn_with(g, 0)
+}
+
+/// Row ownership with attention and optional small-weight unsharding.
+pub fn own_rows_attn_with(g: &Graph, cap: usize) -> Result<Graph, VerifyError> {
+    own_rows_with(g, true, true, cap).or_else(|e| {
+        let o = own_rows_with(g, false, true, cap)?;
         let hit = o
             .weights
             .iter()
@@ -474,8 +479,8 @@ fn in_owned_attn(g: &Graph, at: usize, owned_attn: &[bool]) -> bool {
         .any(|(ri, r)| owned_attn[ri] && r.start.0 <= at && at < r.end.0)
 }
 
-/// Replicates column-sharded PLE matmul weights and drops their gathers.
-fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>) {
+/// Replicates gathered column-sharded matmuls and drops gathers.
+fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>, cap: usize) {
     let mut from_ple = vec![false; g.nodes.len()];
     let mut readers = vec![Vec::new(); g.nodes.len()];
     let mut w_nodes = vec![Vec::new(); g.weights.len()];
@@ -502,10 +507,16 @@ fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>) {
         is_out[o.node.0 as usize] = true;
     }
     let (mut drop, mut dropped) = (vec![false; g.nodes.len()], false);
+    let rep = Placement::Replicated;
+    let dim = |a: usize, d: &DimExpr| a.checked_mul(d.value(&g.dims, &|_| None)? as usize);
     for (w, wns) in w_nodes.iter().enumerate() {
-        if g.weights[w].ty.placement != Placement::split(0) || wns.is_empty() {
+        let wt = &g.weights[w];
+        if wt.ty.placement != Placement::split(0) || wns.is_empty() {
             continue;
         }
+        let head = matches!(wt.path.as_slice(), [crate::PathSeg::Field(f)] if f == "head");
+        let elems = wt.ty.shape.0.iter().try_fold(1, dim);
+        let small = cap > 0 && !head && elems.is_some_and(|e| e <= cap);
         let (mut gathers, mut ok) = (Vec::new(), true);
         'w: for &wn in wns {
             for &u in &readers[wn] {
@@ -513,12 +524,12 @@ fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>) {
                     continue;
                 }
                 let n = &g.nodes[u];
-                let ple_mm = n.op == Op::Matmul
-                    && n.args[1].0 as usize == wn
-                    && from_ple[n.args[0].0 as usize]
-                    && !is_out[u];
+                let ok_mm = n.op == Op::Matmul && n.args[1].0 as usize == wn && !is_out[u];
                 let rs = &readers[u];
-                if !ple_mm || rs.len() != 1 || g.nodes[rs[0]].op != join {
+                let ok_x = ok_mm
+                    && (from_ple[n.args[0].0 as usize]
+                        || (small && g.node(n.args[0]).ty.placement == rep));
+                if !ok_x || rs.len() != 1 || g.nodes[rs[0]].op != join {
                     ok = false;
                     break 'w;
                 }
@@ -630,7 +641,7 @@ fn own_ple_inputs(g: &mut Graph) {
     }
 }
 
-fn own_rows_with(g: &Graph, attn: bool, ple: bool) -> Result<Graph, VerifyError> {
+fn own_rows_with(g: &Graph, attn: bool, ple: bool, cap: usize) -> Result<Graph, VerifyError> {
     let mut out = g.clone();
     let mut wire = None;
     for n in &out.nodes {
@@ -646,7 +657,7 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool) -> Result<Graph, VerifyError>
         vec![false; out.regions.len()]
     };
     if ple {
-        unshard_ple_matmuls(&mut out, &mut owned_attn);
+        unshard_ple_matmuls(&mut out, &mut owned_attn, cap);
     }
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op

@@ -28,7 +28,7 @@ pub use node::{
     Region, Role, Row, Select, SparseIndex, Ssm, View, Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};
-pub use own::{own_rows, own_rows_attn};
+pub use own::{own_rows, own_rows_attn, own_rows_attn_with};
 pub use parts::Parts;
 pub use regions::{Number, body_hash, cut, cut_region, name_region, tap, value};
 pub use scalar::{Bf16, E2M1, E4M3, E8M0, F16};

@@ -56,7 +56,9 @@ pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use live::{Live, LiveMark};
-pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
+pub use place::{
+    Place, open_rank, own_unshard_elems, resolve_activations, resolve_engine, stored_device,
+};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{

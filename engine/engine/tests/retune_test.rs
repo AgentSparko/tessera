@@ -74,6 +74,7 @@ fn check_ranked_retune() {
         knob("grid_sum:threads=256"),
         knob("p2p_sum:threads=128"),
         knob("shard:min_gather_elems=4000000"),
+        knob("shard:own_unshard_elems=16000000"),
         knob("ranks:own_rows=0"),
         knob("ranks:own_rows=2"),
         knob("ranks:split_rows=0"),
