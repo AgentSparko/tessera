@@ -36,9 +36,22 @@ tessera_kernel_registry::knob_table! {
     nt_min_elems = 0, knob 0..=67_108_864;
     wide_n_min = 8192, knob 512..=32_768;
     wide_n_min = 512, chip "gfx1201";
+    r128_min_m = 1024, knob 128..=4096;
+    r128_min_m = 512, chip "gfx1151";
     db_min_k = 0, knob 0..=16_384;
+    db64_min_k = 1024, knob 0..=16_384;
+    sk_target = 48, knob 32..=320;
     waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TileTune {
+    wide_n_min: usize,
+    r128_min_m: usize,
+    db_min_k: usize,
+    db64_min_k: usize,
+    sk_target: usize,
 }
 
 fn mm_text(
@@ -81,8 +94,9 @@ macro_rules! mm_tile_entry {
 }
 
 /// Double-buffered BF16 tiles: wide N and long K.
-fn bf16_db(bm: usize, bn: usize, k: usize, db_min_k: usize) -> bool {
-    (bm == 64 && bn > 64 && k >= 1024) || (bm >= 128 && bn == 128 && db_min_k > 0 && k >= db_min_k)
+fn bf16_db(bm: usize, bn: usize, k: usize, tile: TileTune) -> bool {
+    (bm == 64 && bn > 64 && tile.db64_min_k > 0 && k >= tile.db64_min_k)
+        || (bm >= 128 && bn == 128 && tile.db_min_k > 0 && k >= tile.db_min_k)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,7 +115,7 @@ impl RocmMmForm {
         matches!(self, RocmMmForm::Bf16 | RocmMmForm::F16)
     }
 
-    fn entry(self, bm: usize, bn: usize, k: usize, db_min_k: usize, split: bool) -> &'static str {
+    fn entry(self, bm: usize, bn: usize, k: usize, tile: TileTune, split: bool) -> &'static str {
         match self {
             RocmMmForm::Bf16 if bm == 128 && bn == 256 => {
                 if split {
@@ -110,7 +124,7 @@ impl RocmMmForm {
                     "rocm_mm_bf16_r128x256"
                 }
             }
-            RocmMmForm::Bf16 if bf16_db(bm, bn, k, db_min_k) => match (bm, split) {
+            RocmMmForm::Bf16 if bf16_db(bm, bn, k, tile) => match (bm, split) {
                 (64, false) => "rocm_mm_bf16_r64x128_db",
                 (64, true) => "rocm_mm_bf16_r64x128_db_sk",
                 (_, false) => "rocm_mm_bf16_r128_db",
@@ -118,7 +132,7 @@ impl RocmMmForm {
             },
             RocmMmForm::Bf16 => mm_tile_entry!("rocm_mm_bf16", bm, bn, split),
             RocmMmForm::F16 if bm == 128 && bn == 256 => "rocm_mm_f16_r128x256",
-            RocmMmForm::F16 if bf16_db(bm, bn, k, db_min_k) => {
+            RocmMmForm::F16 if bf16_db(bm, bn, k, tile) => {
                 if bm == 64 {
                     "rocm_mm_f16_r64x128_db"
                 } else {
@@ -152,14 +166,14 @@ impl RocmMmForm {
         }
     }
 
-    fn smem(self, bm: usize, bn: usize, k: usize, db_min_k: usize, rdna4: bool) -> usize {
+    fn smem(self, bm: usize, bn: usize, k: usize, tile: TileTune, rdna4: bool) -> usize {
         if self == RocmMmForm::Mxfp8 && rdna4 {
             return 144 * (bm + bn);
         }
         if self.is_half() && bm == 128 && bn == 256 {
             return 48 * 1024;
         }
-        if self.is_half() && bf16_db(bm, bn, k, db_min_k) {
+        if self.is_half() && bf16_db(bm, bn, k, tile) {
             return if bm == 64 { 48 * 1024 } else { 64 * 1024 };
         }
         match (self, bm, bn) {
@@ -295,7 +309,7 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
     load = mm_load,
     load_key = tessera_lower::load_key((
         (self.m, self.n, self.k, self.ks), self.mode, self.kind, self.form.name(),
-        self.iu8, self.rdna4, self.mv_cap, self.wide_n_min, self.db_min_k,
+        self.iu8, self.rdna4, self.mv_cap, self.tile,
         (self.x_bf16, self.y_bf16, self.o_bf16), self.f16_io,
     )),
     unproven,
@@ -307,8 +321,7 @@ struct RocmMm {
     ks: usize,
     mv_cap: usize,
     nt_min_elems: usize,
-    wide_n_min: usize,
-    db_min_k: usize,
+    tile: TileTune,
     mode: u32,
     kind: RocmMmForm,
     form: &'static dyn Stored,
@@ -396,7 +409,7 @@ impl RocmMm {
             return "rocm_mm_bf16_mv8_w8";
         }
         if !is_bf16_mv(self.kind, self.m) {
-            let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.wide_n_min);
+            let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.tile);
             if self.iu8 {
                 return match self.kind {
                     RocmMmForm::Int4 => mm_tile_entry!("rocm_mm_int4_iu8", bm, bn, split),
@@ -404,7 +417,7 @@ impl RocmMm {
                     _ => unreachable!(),
                 };
             }
-            return self.kind.entry(bm, bn, self.k, self.db_min_k, split);
+            return self.kind.entry(bm, bn, self.k, self.tile, split);
         }
         let (rn, _, nw, _) = mv_cfg(self.n, self.k);
         let wi = match (nw, rn) {
@@ -428,7 +441,7 @@ impl RocmMm {
             let (rn, g, nw, _) = mv_cfg(self.n, self.k);
             return if nw > 1 { g * rn * self.m * nw * 4 } else { 0 };
         }
-        let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.wide_n_min);
+        let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.tile);
         if self.iu8 {
             return match (bm, bn) {
                 (64, 64) => 9 * 1024,
@@ -436,7 +449,7 @@ impl RocmMm {
                 _ => 18 * 1024,
             };
         }
-        self.kind.smem(bm, bn, self.k, self.db_min_k, self.rdna4)
+        self.kind.smem(bm, bn, self.k, self.tile, self.rdna4)
     }
 
     fn threads(&self) -> usize {
@@ -449,7 +462,7 @@ impl RocmMm {
         } else if is_bf16_mv(self.kind, self.m) {
             mv_cfg(self.n, self.k).3
         } else {
-            match mm_tile(self.kind, self.m, self.n, self.k, self.wide_n_min).1 {
+            match mm_tile(self.kind, self.m, self.n, self.k, self.tile).1 {
                 256 => 512,
                 128 => THREADS,
                 _ => MM_THREADS,
@@ -472,7 +485,7 @@ impl RocmMm {
             let cap = mv_cap_for(self.n, self.k, self.mv_cap);
             return (self.n.div_ceil(rn * g).min(cap) * self.ks, 1);
         }
-        let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.wide_n_min);
+        let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.tile);
         (self.n.div_ceil(bn) * self.ks, self.m.div_ceil(bm))
     }
 }
@@ -485,7 +498,7 @@ fn mm_name(kind: RocmMmForm, m: usize, split: bool) -> &'static str {
     }
 }
 
-fn mm_tile(kind: RocmMmForm, m: usize, n: usize, k: usize, wide_n_min: usize) -> (usize, usize) {
+fn mm_tile(kind: RocmMmForm, m: usize, n: usize, k: usize, tile: TileTune) -> (usize, usize) {
     if kind == RocmMmForm::F32 {
         (32, 32)
     } else if m <= 16 {
@@ -497,9 +510,17 @@ fn mm_tile(kind: RocmMmForm, m: usize, n: usize, k: usize, wide_n_min: usize) ->
     {
         (32, 64)
     } else if kind.is_half() {
-        if m >= 1024 && n >= wide_n_min && k >= 512 {
+        if m >= tile.r128_min_m
+            && n >= tile.wide_n_min
+            && k >= 512
+            && (m >= 1024 || m.div_ceil(128) * n.div_ceil(256) >= 32)
+        {
             (128, 256)
-        } else if m >= 1024 && n >= 1024 && k >= 1024 {
+        } else if m >= tile.r128_min_m
+            && n >= 1024
+            && k >= 1024
+            && m.div_ceil(128) * n.div_ceil(128) >= 32
+        {
             (128, 128)
         } else if m > 64 && n >= 128 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
             (64, 128)
@@ -587,7 +608,7 @@ fn mm_load(k: &RocmMm, _: usize) -> Option<Load> {
         (
             mm_bk(
                 k.kind,
-                mm_tile(k.kind, k.m, k.n, k.k, k.wide_n_min).0,
+                mm_tile(k.kind, k.m, k.n, k.k, k.tile).0,
                 k.iu8,
                 k.rdna4,
             ),
@@ -706,7 +727,7 @@ fn rocm_mm_ks(
     m: usize,
     n: usize,
     k: usize,
-    wide_n_min: usize,
+    tile: TileTune,
     iu8: bool,
     rdna4: bool,
 ) -> usize {
@@ -716,7 +737,7 @@ fn rocm_mm_ks(
     if is_bf16_mv(kind, m) {
         return rocm_mv_ks(n, k);
     }
-    let (bm, bn) = mm_tile(kind, m, n, k, wide_n_min);
+    let (bm, bn) = mm_tile(kind, m, n, k, tile);
     let bk = mm_bk(kind, bm, iu8, rdna4);
     let chunks = k.div_ceil(bk);
     let base = n.div_ceil(bn) * m.div_ceil(bm);
@@ -763,11 +784,12 @@ fn rocm_mm_ks(
         let want = 160usize.div_ceil(base).clamp(1, cap);
         return pick_divisor(chunks, want, cap);
     }
-    if chunks < min_chunks || base >= 32 {
+    let max_base = (tile.sk_target * 2) / 3;
+    if chunks < min_chunks || base >= max_base {
         return 1;
     }
     let cap = if base >= 16 { 4 } else { 8 }.min(chunks / div);
-    let want = 48usize.div_ceil(base).clamp(1, cap);
+    let want = tile.sk_target.div_ceil(base).clamp(1, cap);
     pick_divisor(chunks, want, cap)
 }
 
@@ -815,16 +837,22 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
     let rdna4 = tree.chip.starts_with("gfx12");
     let iu8 = use_iu8(rdna4, kind, m, k);
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
-    let wide_n_min = tune.wide_n_min();
+    let tile = TileTune {
+        wide_n_min: tune.wide_n_min(),
+        r128_min_m: tune.r128_min_m(),
+        db_min_k: tune.db_min_k(),
+        db64_min_k: tune.db64_min_k(),
+        sk_target: tune.sk_target(),
+    };
     let splits = tune.splits();
     let ks = if kind == RocmMmForm::F16 {
         1
     } else if splits == 0 {
-        rocm_mm_ks(kind, m, n, k, wide_n_min, iu8, rdna4)
+        rocm_mm_ks(kind, m, n, k, tile, iu8, rdna4)
     } else if is_bf16_mv(kind, m) {
         pick_divisor(k / 8, splits, splits)
     } else {
-        let bk = mm_bk(kind, mm_tile(kind, m, n, k, wide_n_min).0, iu8, rdna4);
+        let bk = mm_bk(kind, mm_tile(kind, m, n, k, tile).0, iu8, rdna4);
         pick_divisor(k.div_ceil(bk), splits, splits)
     };
     Some(Ok(RocmSite {
@@ -837,8 +865,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
             ks,
             mv_cap: tune.mv_max_groups(),
             nt_min_elems: tune.nt_min_elems(),
-            wide_n_min,
-            db_min_k: tune.db_min_k(),
+            tile,
             mode: 0,
             kind,
             form,

@@ -87,32 +87,35 @@ fn rocm_epi_selection() {
 
 #[test]
 fn rocm_bf16_decode_grid() {
-    let dev = rdna3_dev();
+    let mut dev = rdna3_dev();
     let rows = [Dim::bounded(Rows, 2048)];
-    for (k, n, m, want_entry, want_across) in cases![
+    for (k, n, m, want, acc) in cases![
         (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 80usize);
         (3072, 2304, 1, "rocm_gemv_bf16_r4", 80); (2304, 3072, 1, "rocm_gemv_bf16_r4", 80);
         (2304, 201024, 1, "rocm_gemv_bf16_r4", 80); (2304, 128, 1, "rocm_gemv_bf16_narrow", 128);
-        (3072, 2304, 4, "rocm_mm_bf16_mv4_w8r4", 160);
-        (2304, 3072, 4, "rocm_mm_bf16_mv4_w8r4", 160);
-        (2304, 1024, 4, "rocm_mm_bf16_mv4_w8r4", 160);
-        (2304, 201024, 4, "rocm_mm_bf16_mv4_w8r4", 160); (3072, 2304, 8, "rocm_mm_bf16_r16", 36);
-        (2304, 201024, 8, "rocm_mm_bf16_r16", 3141); (3072, 2304, 32, "rocm_mm_bf16_r32", 36);
-        (2304, 201024, 32, "rocm_mm_bf16_r32", 3141); (2304, 3072, 64, "rocm_mm_bf16_r64", 48);
-        (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24);
-        (3072, 2304, 916, "rocm_mm_bf16_r64x128_db", 18);
-        (2304, 3072, 2048, "rocm_mm_bf16_r128", 24);
+        (3072, 2304, 4, "rocm_mm_bf16_mv4_w8r4", 160); (2304, 3072, 4, "rocm_mm_bf16_mv4_w8r4", 160);
+        (2304, 1024, 4, "rocm_mm_bf16_mv4_w8r4", 160); (2304, 201024, 4, "rocm_mm_bf16_mv4_w8r4", 160);
+        (3072, 2304, 8, "rocm_mm_bf16_r16", 36); (2304, 201024, 8, "rocm_mm_bf16_r16", 3141);
+        (3072, 2304, 32, "rocm_mm_bf16_r32", 36); (2304, 201024, 32, "rocm_mm_bf16_r32", 3141);
+        (2304, 3072, 64, "rocm_mm_bf16_r64", 48); (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24);
+        (3072, 2304, 916, "rocm_mm_bf16_r128", 18); (2304, 3072, 2048, "rocm_mm_bf16_r128", 24);
         (2048, 8192, 2048, "rocm_mm_bf16_r128x256", 32)
     ] {
-        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
-        let k0 = &plan.steps[0].kernel;
+        let p = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        let k0 = &p.steps[0].kernel;
         let Some(Shape::Grid { across, .. }) = k0.shape() else {
-            panic!("not a grid");
+            panic!("not a grid")
         };
-        assert_eq!(
-            (fixed_rocm(k0.source()).0, across),
-            (want_entry, want_across)
-        );
+        assert_eq!((fixed_rocm(k0.source()).0, across), (want, acc));
+    }
+    for (k, n, m, knob, val, want) in cases![
+        (2048, 2048, 768, "rocm_mm:r128_min_m", 1024, "rocm_mm_bf16_r64x128_db");
+        (2048, 512, 768, "rocm_mm:db64_min_k", 0, "rocm_mm_bf16_r64x128");
+        (2048, 256, 768, "rocm_mm:sk_target", 96, "rocm_mm_bf16_r64_sk")
+    ] {
+        dev.knobs.set(knob, val).unwrap();
+        let p = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        assert_eq!(fixed_rocm(p.steps[0].kernel.source()).0, want);
     }
 }
 
