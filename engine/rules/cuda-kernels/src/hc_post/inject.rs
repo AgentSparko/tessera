@@ -1,7 +1,7 @@
 //! Fused CUDA `hc_post_norm` and narrow BF16 inject projection.
 
 use crate::kit::plan_target;
-use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
+use tessera_device::{cuda_rule, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
@@ -9,8 +9,9 @@ use tessera_lower::{
 };
 
 use super::{
-    HcSlotsTune, MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, RocmTune, base, flag_bf16, flag_bytes,
-    flag_form, form_bf16, hc_source, match_hc_post_norm, pick_norm_slots,
+    MAX_INJ, RocmNormCfg, RocmPostTune, RocmTune, base, flag_bf16, flag_bytes, flag_form,
+    form_bf16, match_hc_post_norm, norm_needs, norm_setup, norm_smem, norm_source, norm_stream,
+    norm_threads,
 };
 
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
@@ -37,19 +38,16 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     accepts = pni_accepts,
     emits = pni_emits,
     emits_at = pni_emits_at,
-    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_INJ_SMEM, NORM_THREADS),
-    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj), self.slots, NORM_THREADS, Some(self.flags)),
+    needs = norm_needs(self.hidden, self.rocm, self.rocm_tune.norm_256, true),
+    source = norm_source(self.tune, self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj), self.slots, self.hidden, self.flags, self.rocm.then_some(RocmNormCfg { tune: self.rocm_tune, hc: self.hc, n_inj: Some(self.n_inj) })),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
-        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves, self.slots),
+        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves, self.rocm_tune, self.slots),
     )),
     row_slice = (rows, 1, 33, 0b110_0111, 0, 0),
-    stream_io = (
-        if (self.hidden & 7) == 0 && self.hidden <= self.slots * 2560 { 0b010_0011 } else { 0 },
-        if (self.hidden & 7) == 0 && self.hidden <= self.slots * 2560 { 4 } else { 0 },
-    ),
+    stream_io = (norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 0b010_0011, norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 4),
     pdl,
 )]
 struct HcPostNormInject {
@@ -66,6 +64,7 @@ struct HcPostNormInject {
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
+    rocm_tune: RocmPostTune,
     slots: usize,
 }
 
@@ -109,12 +108,13 @@ fn pni_launches(k: &HcPostNormInject, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(k.inj_flags)),
     ];
     let args = (0..n_in).map(|i| step.read(i)).chain(tail).collect();
+    let nt = norm_threads(k.hidden, k.rocm, k.rocm_tune.norm_256, true);
     vec![Launch {
         args,
         shape: Shape::Grid {
             across: k.rows,
             down: 1,
-            threads: NORM_THREADS,
+            threads: nt,
         },
     }]
 }
@@ -134,15 +134,16 @@ fn pni_load(k: &HcPostNormInject, _: usize) -> Option<Load> {
             flag_bytes(k.flags, 7, k.rows),
         ]);
     }
+    let nt = norm_threads(k.hidden, k.rocm, k.rocm_tune.norm_256, true);
     let inj_b = if (k.inj_flags & 1) != 0 { 2 } else { 4 } * k.rows * k.n_inj;
     Some(Load {
-        threads: k.rows * NORM_THREADS,
-        group: NORM_THREADS,
-        trips: (k.hc * k.hidden.div_ceil(NORM_THREADS * 8)) as f64,
+        threads: k.rows * nt,
+        group: nt,
+        trips: (k.hc * k.hidden.div_ceil(nt * 8)) as f64,
         reads,
         written: flag_bytes(k.flags, 4, h_el) + flag_bytes(k.flags, 5, h_el) + inj_b as f64,
-        flight: NORM_THREADS as f64,
-        group_bytes: NORM_INJ_SMEM as f64,
+        flight: nt as f64,
+        group_bytes: norm_smem(nt, true) as f64,
         ..Load::default()
     })
 }
@@ -223,15 +224,7 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
     if let Some((y2, gate, _, _)) = m.pm.gated {
         reads.extend([y2, gate]);
     }
-    let (tune, rocm_waves) = if rocm {
-        (
-            None,
-            RocmTune::at(&tree.knobs, target).norm_inj_waves_per_eu(),
-        )
-    } else {
-        (Some(PORT.tune(&tree.knobs, &target)), None)
-    };
-    let slots = pick_norm_slots(m.pm.hidden, rocm, HcSlotsTune::at(&tree.knobs, target));
+    let (tune, rocm_waves, rocm_tune, slots) = norm_setup(tree, m.pm.rows, m.pm.hidden, rocm, true);
     let kernel = HcPostNormInject {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -246,6 +239,7 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
         tune,
         rocm,
         rocm_waves,
+        rocm_tune,
         slots,
     };
     Some(Ok(vec![
