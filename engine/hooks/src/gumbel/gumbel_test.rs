@@ -63,13 +63,14 @@ fn philox_exact_kl() {
 fn lattice_couples() {
     let mut cfg = Sampling::default();
     (cfg.temperature, cfg.top_p, cfg.seed) = (0.9, 0.95, Some(314));
-    let key = GumbelKey {
-        sampling: cfg,
+    let key_of = |sampling, seed, pos| GumbelKey {
+        sampling,
         think_phase: None,
-        seed: 314,
-        pos: 10,
+        seed,
+        pos,
         draft_temp_cap: None,
     };
+    let key = key_of(cfg, 314, 10);
     let (r0, r1) = ([1.2f32, 2.0, 1.9, 0.5], [0.7f32, 1.5, 2.1, 1.8]);
     let drafted = draw_logits(
         &[r0, r1].concat(),
@@ -82,11 +83,8 @@ fn lattice_couples() {
     );
     let mut ver = Sampler::new(cfg).with_gumbel(true);
     ver.gumbel = Some((314, 10));
-    assert_eq!(
-        ver.verify(&drafted, &mut [r0, r1, r0].concat(), 4, &[], 0)
-            .0,
-        2
-    );
+    let (accepted, _) = ver.verify(&drafted, &mut [r0, r1, r0].concat(), 4, &[], 0);
+    assert_eq!(accepted, 2);
     let scores = [[r0; 4], [r1; 4]].concat().concat();
     let (lat, lp) = walk_lattice(&[0, 1, 2, 3, 0, 1, 2, 3], &scores, 2, 4, Some(key));
     assert_eq!(lat, drafted);
@@ -97,15 +95,6 @@ fn lattice_couples() {
     assert!(super::decode_logits(&[], None, None, (2, false), &[Some(key)]).is_none());
     let mut tie = Sampling::default();
     (tie.temperature, tie.top_k, tie.seed) = (1.0, 1, Some(9));
-    let tkey = GumbelKey {
-        sampling: tie,
-        think_phase: None,
-        seed: 9,
-        pos: 0,
-        draft_temp_cap: None,
-    };
-    assert_eq!(
-        walk_lattice(&[7, 3], &[1.0; 4], 1, 2, Some(tkey)).0,
-        vec![3]
-    );
+    let (tied, _) = walk_lattice(&[7, 3], &[1.0; 4], 1, 2, Some(key_of(tie, 9, 0)));
+    assert_eq!(tied, vec![3]);
 }

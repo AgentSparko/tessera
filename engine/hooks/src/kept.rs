@@ -6,7 +6,7 @@ use tessera_kv::{
     EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
 };
 
-fn text_key(tokens: &[u32]) -> Vec<u128> {
+pub(crate) fn text_key(tokens: &[u32]) -> Vec<u128> {
     tokens.iter().copied().map(u128::from).collect()
 }
 
@@ -63,12 +63,23 @@ pub struct ExactAdopt {
 impl ExactAdopt {
     /// Adopts `slot` at `skip` with no snapshot restore or checkpoints.
     pub fn plain(slot: u32, skip: usize) -> Self {
+        Self::new((slot, slot), skip, None, Vec::new())
+    }
+
+    /// Adopts `slot` from `source`, keeping checkpoints up to `skip`.
+    pub(crate) fn new(
+        (slot, source_slot): (u32, u32),
+        skip: usize,
+        restored: Option<u32>,
+        mut snaps: Vec<(usize, u32)>,
+    ) -> Self {
+        snaps.retain(|&(p, _)| p <= skip);
         Self {
             slot,
-            source_slot: slot,
+            source_slot,
             skip,
-            restored: None,
-            snaps: Vec::new(),
+            restored,
+            snaps,
         }
     }
 }
@@ -366,10 +377,7 @@ impl Kept {
             return None;
         }
         let page = self.pool.page_size();
-        let need_rows = match self.shared {
-            true => prompt_len.max(1).min(self.context),
-            false => self.context,
-        };
+        let need_rows = self.need(prompt_len);
         let need_pages = need_rows.div_ceil(page);
         let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.spare());
         (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
@@ -400,7 +408,7 @@ impl Kept {
         self.admit_drop(&text_key(prompt), limit, 0)
     }
 
-    /// Like `admit_exact`, reporting snapshot ID and inherited checkpoints.
+    /// Adopts on exact-tail or boundary match, with checkpoints.
     pub fn admit_exact_snap(&mut self, prompt: &[u32], limit: usize) -> Option<ExactAdopt> {
         self.admit_exact_drop(&text_key(prompt), limit, 0)
     }
@@ -449,40 +457,24 @@ impl Kept {
                 let entry = self.take_tail(s as u32).expect("matched exact slot");
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
-                    self.runs[slot as usize] = Some(adopted);
-                    self.count(skip);
-                    let snaps = entry
-                        .snaps
-                        .into_iter()
-                        .filter(|&(p, _)| p <= skip)
-                        .collect();
+                    self.bind(slot, adopted, skip);
                     // Marks may keep the cut tail for its owner.
                     if cut {
                         self.evicted = tail_text(entry.tail).map(|t| (slot, t));
                     }
-                    return Some(ExactAdopt {
-                        slot,
-                        source_slot: slot,
-                        skip,
-                        restored,
-                        snaps,
-                    });
+                    return Some(ExactAdopt::new((slot, slot), skip, restored, entry.snaps));
                 }
             }
             let run = self.pool.reserve(TAG, 1, worst).ok()?;
             let slot = self.pool.pages(run).ok()?[0];
             self.evict(slot);
-            self.runs[slot as usize] = Some(run);
-            self.count(0);
+            self.bind(slot, run, 0);
             return Some(ExactAdopt::plain(slot, 0));
         }
         if self.free.is_empty() {
             return None;
         }
-        let need = match self.shared {
-            true => prompt.len().max(1).min(worst),
-            false => worst,
-        };
+        let need = self.need(prompt.len());
         while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit, drop) {
             let src = self.free[idx];
             let (src_run, src_len) = {
@@ -504,18 +496,8 @@ impl Kept {
                         let _ = self.pool.release(old.run);
                     }
                     self.free.remove(dst_idx);
-                    self.runs[dst as usize] = Some(forked);
-                    if let Some(laned) = &mut self.laned {
-                        laned[dst as usize] = 0;
-                    }
-                    self.count(skip);
-                    return Some(ExactAdopt {
-                        slot: dst,
-                        source_slot: src,
-                        skip,
-                        restored,
-                        snaps: Vec::new(),
-                    });
+                    self.bind(dst, forked, skip);
+                    return Some(ExactAdopt::new((dst, src), skip, restored, Vec::new()));
                 }
             }
             let run = self.exact[src as usize]
@@ -526,23 +508,8 @@ impl Kept {
                 Ok(adopted) => {
                     let entry = self.take_tail(src).expect("matched exact slot");
                     self.free.remove(idx);
-                    self.runs[src as usize] = Some(adopted);
-                    if let Some(laned) = &mut self.laned {
-                        laned[src as usize] = 0;
-                    }
-                    self.count(skip);
-                    let snaps = entry
-                        .snaps
-                        .into_iter()
-                        .filter(|&(p, _)| p <= skip)
-                        .collect();
-                    return Some(ExactAdopt {
-                        slot: src,
-                        source_slot: src,
-                        skip,
-                        restored,
-                        snaps,
-                    });
+                    self.bind(src, adopted, skip);
+                    return Some(ExactAdopt::new((src, src), skip, restored, entry.snaps));
                 }
                 Err(tessera_kv::Error::NoRoom(_)) => return None,
                 Err(_) => {
@@ -555,11 +522,7 @@ impl Kept {
         self.evict(slot);
         let run = self.pool.reserve(TAG, 0, need).ok()?;
         self.free.remove(idx);
-        self.runs[slot as usize] = Some(run);
-        if let Some(laned) = &mut self.laned {
-            laned[slot as usize] = 0;
-        }
-        self.count(0);
+        self.bind(slot, run, 0);
         Some(ExactAdopt::plain(slot, 0))
     }
 
@@ -657,7 +620,7 @@ impl Kept {
     fn admit_drop(&mut self, prompt: &[u128], limit: usize, drop: usize) -> Option<(u32, usize)> {
         let hit = self.index.find(&self.pool, TAG, prompt, limit);
         let worst = self.context;
-        let Some(laned) = &mut self.laned else {
+        if self.laned.is_none() {
             let adopted = hit.and_then(|(run, found)| {
                 let skip = found.saturating_sub(drop);
                 let run = self.pool.adopt(run, skip, worst).ok()?;
@@ -668,15 +631,11 @@ impl Kept {
                 None => (self.pool.reserve(TAG, 1, worst).ok()?, 0),
             };
             let slot = self.pool.pages(run).ok()?[0];
-            self.runs[slot as usize] = Some(run);
-            self.count(skip);
+            self.bind(slot, run, skip);
             return Some((slot, skip));
-        };
+        }
         let slot = *self.free.last()?;
-        let need = match self.shared {
-            true => prompt.len().max(1).min(worst),
-            false => worst,
-        };
+        let need = self.need(prompt.len());
         let forked = hit.and_then(|(run, found)| {
             let skip = found.saturating_sub(drop);
             if skip == 0 {
@@ -703,10 +662,25 @@ impl Kept {
             None => (self.pool.reserve(TAG, 0, need).ok()?, 0),
         };
         self.free.pop();
-        self.runs[slot as usize] = Some(run);
-        laned[slot as usize] = 0;
-        self.count(skip);
+        self.bind(slot, run, skip);
         Some((slot, skip))
+    }
+
+    /// Rows a new run reserves for a `len`-token prompt.
+    pub(crate) fn need(&self, len: usize) -> usize {
+        match self.shared {
+            true => len.max(1).min(self.context),
+            false => self.context,
+        }
+    }
+
+    /// Gives `slot` the run `run` and counts the hit.
+    pub(crate) fn bind(&mut self, slot: u32, run: RunId, skip: usize) {
+        self.runs[slot as usize] = Some(run);
+        if let Some(laned) = &mut self.laned {
+            laned[slot as usize] = 0;
+        }
+        self.count(skip);
     }
 
     pub(crate) fn count(&mut self, skip: usize) {

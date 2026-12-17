@@ -158,11 +158,6 @@ impl Sampler {
         self
     }
 
-    /// Whether this sampler uses Philox Gumbel-Max coupling.
-    pub fn is_gumbel(&self) -> bool {
-        self.gumbel.is_some()
-    }
-
     /// Whether the sampler is inside a think block.
     pub fn in_think(&self) -> bool {
         self.think_phase.is_some_and(|(_, s)| s.inside)
@@ -346,15 +341,7 @@ impl Sampler {
         let allowed = narrowed.as_ref().or(allowed);
         let w = self.weights(logits, allowed, edits);
         let id = self.draw_next(&w);
-        let lp = top_n.map(|n| {
-            let (logprob, top) = top_logprobs(logits, id, n);
-            TokenLogprob {
-                token: id,
-                logprob,
-                top,
-            }
-        });
-        (id, lp)
+        (id, top_n.map(|n| TokenLogprob::scored(logits, id, n)))
     }
 
     /// Verifies `drafts`, returning accepted count, bonus token, and optional logprobs.
@@ -436,7 +423,7 @@ impl Sampler {
 
     /// One row's device sampling settings. Takes one draw.
     pub fn device_row(&mut self) -> SampleRow {
-        let row = self.ahead_row(0);
+        let row = self.ahead_row_temp(0, self.active_temp());
         self.unit();
         row
     }
@@ -457,11 +444,6 @@ impl Sampler {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
         ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
-    }
-
-    /// Device settings with the uniform `ahead` draws on.
-    pub fn ahead_row(&self, ahead: usize) -> SampleRow {
-        self.ahead_row_temp(ahead, self.active_temp())
     }
 
     /// Device settings at `temp` with uniform `ahead` on.
@@ -511,15 +493,7 @@ pub struct Weights {
 impl Weights {
     /// All the weight on `id`.
     pub fn one(id: u32) -> Self {
-        Self::new(vec![(id, 1.0)], 1.0)
-    }
-
-    /// `cands` put in id order, summed in fixed point.
-    fn new(mut cands: Vec<(u32, f32)>, scale: f32) -> Self {
-        if !cands.is_sorted_by_key(|c| c.0) {
-            cands.sort_unstable_by_key(|c| c.0);
-        }
-        Self::ordered(cands, scale)
+        Self::ordered(vec![(id, 1.0)], 1.0)
     }
 
     /// `cands`, already in id order, summed in fixed point.
@@ -540,11 +514,6 @@ impl Weights {
         (on as f64 / self.total as f64) as f32
     }
 
-    /// The fixed-point weight at `unit`, rounded down.
-    fn target(&self, unit: f32) -> u64 {
-        goal(unit, self.total)
-    }
-
     /// The device verify answer: redraw at `unit` without `draft`.
     pub fn drawn(&self, draft: u32, unit: f32) -> Drawn {
         let on = self.cands.iter().filter(|c| c.0 == draft);
@@ -555,7 +524,7 @@ impl Weights {
     /// Whether `unit` falls within `id`'s weight.
     pub fn holds(&self, id: u32, unit: f32) -> bool {
         let on = self.cands.iter().filter(|c| c.0 == id);
-        self.target(unit) < on.map(|c| fixed(c.1, self.scale)).sum::<u64>()
+        goal(unit, self.total) < on.map(|c| fixed(c.1, self.scale)).sum::<u64>()
     }
 
     /// Remaps candidate ids through `map`.
@@ -575,7 +544,7 @@ impl Weights {
 
     /// The id at `unit` of the weight, walking ids upward.
     pub fn draw(&self, unit: f32) -> u32 {
-        let target = self.target(unit);
+        let target = goal(unit, self.total);
         let mut acc = 0u64;
         for &(id, w) in &self.cands {
             acc += fixed(w, self.scale);
@@ -720,23 +689,13 @@ pub fn take_lp(
         if lead && !*stopped {
             tessera_engine_settings::metrics::MADE.add(1);
             *emitted += 1;
-            if !emit_lp(id, lp, emit) {
+            if !(lp.is_none_or(|e| emit(Event::Logprob(e))) && emit(Event::Token(id))) {
                 *stopped = true;
                 let _ = emit(Event::Done(Reason::Stop));
             }
         }
         true
     })
-}
-
-/// Sends optional logprob then token through `emit`.
-fn emit_lp(id: u32, lp: Option<TokenLogprob>, emit: &mut dyn FnMut(Event) -> bool) -> bool {
-    if let Some(entry) = lp
-        && !emit(Event::Logprob(entry))
-    {
-        return false;
-    }
-    emit(Event::Token(id))
 }
 
 /// Calls `f` for every allowed finite `(id, logit)`.
@@ -922,24 +881,19 @@ impl TokenLogprob {
         vocab: usize,
         top_n: usize,
     ) -> Vec<Option<Self>> {
-        tokens
-            .iter()
-            .enumerate()
-            .map(|(i, &token)| {
-                let (logprob, top) =
-                    top_logprobs(&logits[i * vocab..(i + 1) * vocab], token, top_n);
-                Some(Self {
-                    token,
-                    logprob,
-                    top,
-                })
-            })
-            .collect()
+        let row = |(i, &t): (usize, &u32)| {
+            Some(Self::scored(&logits[i * vocab..(i + 1) * vocab], t, top_n))
+        };
+        tokens.iter().enumerate().map(row).collect()
     }
 
     /// The token `unit` draws from `weights`, scored against `logits`.
     pub fn drawn(weights: &Weights, unit: f32, logits: &[f32], top_n: usize) -> Self {
-        let token = weights.draw(unit);
+        Self::scored(logits, weights.draw(unit), top_n)
+    }
+
+    /// `token` scored against one row of `logits`.
+    pub fn scored(logits: &[f32], token: u32, top_n: usize) -> Self {
         let (logprob, top) = top_logprobs(logits, token, top_n);
         Self {
             token,

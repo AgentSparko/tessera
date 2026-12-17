@@ -15,11 +15,7 @@ pub struct WalkPlan {
 impl WalkPlan {
     /// Plan with zero tokens and one rule for anchor.
     pub fn empty(first: Rules) -> Self {
-        Self {
-            tokens: Vec::new(),
-            forced: Vec::new(),
-            rules: vec![first],
-        }
+        Self::fixed(Vec::new(), first)
     }
 
     /// Plan for a pure forced queue followed by `next`.
@@ -131,12 +127,7 @@ impl Sampler {
         let limited = self.narrow_then_ban(self.think, allowed, hold.0, hold.1, words);
         let weights = self.weights(logits, limited.as_ref(), edits);
         let id = self.draw_next(&weights);
-        let lp = top_n.and_then(|top| {
-            TokenLogprob::score_rows(&[id], logits, logits.len(), top)
-                .pop()
-                .flatten()
-        });
-        (id, lp)
+        (id, top_n.map(|top| TokenLogprob::scored(logits, id, top)))
     }
 
     /// Verifies `plan` against sparse `picked_logits` for non-forced rows.
@@ -181,11 +172,7 @@ impl Sampler {
             };
             drawn += 1;
             if let Some(top) = top_n {
-                lps.push(
-                    TokenLogprob::score_rows(&[id], row, vocab, top)
-                        .pop()
-                        .flatten(),
-                );
+                lps.push(Some(TokenLogprob::scored(&row[..vocab], id, top)));
             }
             if i < n && id == plan.tokens[i] {
                 if let Some((l, t)) = &mut ahead {

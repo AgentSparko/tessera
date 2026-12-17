@@ -1,7 +1,12 @@
 //! Per-slot recurrent checkpoints for stateful prefix reuse.
 
 use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
-use crate::{Error, ExactAdopt, Hooks, SnapTrack};
+use crate::{Error, ExactAdopt, Head, Hooks, SnapTrack};
+use tessera_engine_comm::{Reader, Writer};
+use tessera_kv::PageCopy;
+
+/// COW page copies: page, copy, and sparse flag.
+type Copies = Vec<(usize, PageCopy, Option<bool>)>;
 
 impl ExactAdopt {
     /// Host snapshot IDs of `slot` the adopted answer still reads.
@@ -276,7 +281,7 @@ pub fn state_ops_fit<const N: usize>(
 pub fn check_launch_head(
     rows: usize,
     picks: &[u32],
-    head: &crate::Head,
+    head: &Head,
     words: Option<usize>,
     edit_cap: Option<usize>,
 ) -> Result<(), crate::Error> {
@@ -284,18 +289,18 @@ pub fn check_launch_head(
         return Err(crate::Error::Rows);
     }
     match head {
-        crate::Head::Full(None) => Ok(()),
-        crate::Head::Full(Some(bits)) => {
+        Head::Full(None) => Ok(()),
+        Head::Full(Some(bits)) => {
             let w = words.ok_or(crate::Error::Mask)?;
             (picks.len().checked_mul(w) == Some(bits.len()))
                 .then_some(())
                 .ok_or(crate::Error::Mask)
         }
-        crate::Head::Sparse(ids, k) => {
+        Head::Sparse(ids, k) => {
             let ok = *k > 0 && !picks.is_empty() && picks.len().checked_mul(*k) == Some(ids.len());
             ok.then_some(()).ok_or(crate::Error::Scores)
         }
-        crate::Head::Edited(bits, edits, k) => {
+        Head::Edited(bits, edits, k) => {
             let w = words.ok_or(crate::Error::Mask)?;
             let cap = edit_cap.is_some_and(|c| *k <= c);
             let ok = cap
@@ -321,7 +326,7 @@ pub(crate) fn state_op_words(ops: &[StateOp]) -> usize {
 }
 
 /// Encodes recurrent-state and PLE ops for follower ranks.
-pub(crate) fn encode_state_ops(words: &mut tessera_engine_comm::Writer, ops: &[StateOp]) {
+pub(crate) fn encode_state_ops(words: &mut Writer, ops: &[StateOp]) {
     words.u32(ops.len() as u32);
     for op in ops {
         match op {
@@ -335,7 +340,7 @@ pub(crate) fn encode_state_ops(words: &mut tessera_engine_comm::Writer, ops: &[S
 
 /// Encodes a tagged `STATE_OPS` frame for follower ranks.
 pub fn encode_state_frame(tag: u32, ops: &[StateOp]) -> Vec<u8> {
-    let mut w = tessera_engine_comm::Writer(Vec::with_capacity((1 + state_op_words(ops)) * 4));
+    let mut w = Writer(Vec::with_capacity((1 + state_op_words(ops)) * 4));
     w.u32(tag);
     encode_state_ops(&mut w, ops);
     w.0
@@ -343,14 +348,12 @@ pub fn encode_state_frame(tag: u32, ops: &[StateOp]) -> Vec<u8> {
 
 /// Decodes a `STATE_OPS` payload with no trailing bytes.
 pub fn decode_state_frame(bytes: &[u8]) -> Option<Vec<StateOp>> {
-    let mut r = tessera_engine_comm::Reader(bytes);
+    let mut r = Reader(bytes);
     decode_state_ops(&mut r).filter(|_| r.0.is_empty())
 }
 
 /// Decodes recurrent-state and PLE ops from `words`.
-pub(crate) fn decode_state_ops(
-    words: &mut tessera_engine_comm::Reader<'_>,
-) -> Option<Vec<StateOp>> {
+pub(crate) fn decode_state_ops(words: &mut Reader<'_>) -> Option<Vec<StateOp>> {
     let n = words.u32()? as usize;
     let mut out = Vec::with_capacity(n.min(words.0.len() / 12));
     for _ in 0..n {
@@ -366,30 +369,17 @@ pub(crate) fn decode_state_ops(
 }
 
 /// Encodes COW page copies for follower ranks.
-fn encode_copies(
-    words: &mut tessera_engine_comm::Writer,
-    copies: &[(usize, tessera_kv::PageCopy, Option<bool>)],
-) {
+fn encode_copies(words: &mut Writer, copies: &[(usize, PageCopy, Option<bool>)]) {
     words.u32(copies.len() as u32);
     for &(page, c, sparse) in copies {
-        let sp = match sparse {
-            None => 0u32,
-            Some(false) => 1,
-            Some(true) => 2,
-        };
-        words
-            .u32(page as u32)
-            .u32(c.from)
-            .u32(c.to)
-            .u32(c.rows as u32)
-            .u32(sp);
+        let sp = sparse.map_or(0, |b| 1 + u32::from(b));
+        let w = words.u32(page as u32).u32(c.from).u32(c.to);
+        w.u32(c.rows as u32).u32(sp);
     }
 }
 
 /// Decodes COW page copies from `words`.
-fn decode_copies(
-    words: &mut tessera_engine_comm::Reader<'_>,
-) -> Option<Vec<(usize, tessera_kv::PageCopy, Option<bool>)>> {
+fn decode_copies(words: &mut Reader<'_>) -> Option<Copies> {
     let n = words.u32()? as usize;
     let mut out = Vec::with_capacity(n.min(words.0.len() / 20));
     for _ in 0..n {
@@ -403,7 +393,7 @@ fn decode_copies(
             2 => Some(true),
             _ => return None,
         };
-        out.push((page, tessera_kv::PageCopy { from, to, rows }, sparse));
+        out.push((page, PageCopy { from, to, rows }, sparse));
     }
     Some(out)
 }
@@ -412,46 +402,37 @@ fn decode_copies(
 pub struct ToldLaunch {
     pub rows: Vec<crate::Row>,
     pub picks: Vec<u32>,
-    pub head: crate::Head,
+    pub head: Head,
     pub wants: tessera_lower::Wants,
     pub patches: Vec<(u32, Vec<u32>)>,
-    pub copies: Vec<(usize, tessera_kv::PageCopy, Option<bool>)>,
+    pub copies: Copies,
     pub state_ops: Vec<StateOp>,
 }
 
 /// Encodes `head` into `w` for follower ranks.
-pub fn encode_head(w: &mut tessera_engine_comm::Writer, head: &crate::Head) {
+pub fn encode_head(w: &mut Writer, head: &Head) {
     match head {
-        crate::Head::Full(None) => {
-            w.u32(0);
-        }
-        crate::Head::Full(Some(masks)) => {
-            w.u32(1).u32s(masks);
-        }
-        crate::Head::Sparse(ids, k) => {
-            w.u32(2).u32(*k as u32).u32s(ids);
-        }
-        crate::Head::Edited(masks, edits, k) => {
-            w.u32(3).u32(*k as u32).u32s(masks).u32s(edits);
-        }
-    }
+        Head::Full(None) => w.u32(0),
+        Head::Full(Some(masks)) => w.u32(1).u32s(masks),
+        Head::Sparse(ids, k) => w.u32(2).u32(*k as u32).u32s(ids),
+        Head::Edited(masks, edits, k) => w.u32(3).u32(*k as u32).u32s(masks).u32s(edits),
+    };
 }
 
 /// Decodes a `Head` written by `encode_head`.
-pub fn decode_head(r: &mut tessera_engine_comm::Reader) -> Option<crate::Head> {
+pub fn decode_head(r: &mut Reader) -> Option<Head> {
     match r.u32()? {
-        0 => Some(crate::Head::Full(None)),
-        1 => Some(crate::Head::Full(Some(r.u32s()?))),
+        0 => Some(Head::Full(None)),
+        1 => Some(Head::Full(Some(r.u32s()?))),
         2 => {
             let k = r.u32()? as usize;
             let ids = r.u32s()?;
-            (k > 0 && ids.len().is_multiple_of(k)).then_some(crate::Head::Sparse(ids, k))
+            (k > 0 && ids.len().is_multiple_of(k)).then_some(Head::Sparse(ids, k))
         }
         3 => {
             let k = r.u32()? as usize;
             let (masks, edits) = (r.u32s()?, r.u32s()?);
-            (k > 0 && edits.len().is_multiple_of(3 * k))
-                .then_some(crate::Head::Edited(masks, edits, k))
+            (k > 0 && edits.len().is_multiple_of(3 * k)).then_some(Head::Edited(masks, edits, k))
         }
         _ => None,
     }
@@ -461,17 +442,17 @@ pub fn decode_head(r: &mut tessera_engine_comm::Reader) -> Option<crate::Head> {
 pub fn encode_launch(
     rows: &[crate::Row],
     picks: &[u32],
-    head: &crate::Head,
+    head: &Head,
     wants: tessera_lower::Wants,
     patches: &[(u32, &[u32])],
-    copies: &[(usize, tessera_kv::PageCopy, Option<bool>)],
+    copies: &[(usize, PageCopy, Option<bool>)],
     state_ops: &[StateOp],
 ) -> Vec<u8> {
     let (tag, k, list, edits): (u32, usize, &[u32], &[u32]) = match head {
-        crate::Head::Full(None) => (0, 0, &[], &[]),
-        crate::Head::Full(Some(masks)) => (1, 0, masks, &[]),
-        crate::Head::Sparse(ids, k) => (2, *k, ids, &[]),
-        crate::Head::Edited(masks, edits, k) => (3, *k, masks, edits),
+        Head::Full(None) => (0, 0, &[], &[]),
+        Head::Full(Some(masks)) => (1, 0, masks, &[]),
+        Head::Sparse(ids, k) => (2, *k, ids, &[]),
+        Head::Edited(masks, edits, k) => (3, *k, masks, edits),
     };
     let pwords: usize = patches.iter().map(|(_, v)| 2 + v.len()).sum();
     let count = 9
@@ -482,7 +463,7 @@ pub fn encode_launch(
         + picks.len()
         + list.len()
         + edits.len();
-    let mut words = tessera_engine_comm::Writer(Vec::with_capacity(count * 4));
+    let mut words = Writer(Vec::with_capacity(count * 4));
     words.u32(tag).u32(k as u32).u32(wants.0);
     crate::lanes::encode_patches(&mut words, patches);
     encode_copies(&mut words, copies);
@@ -497,7 +478,7 @@ pub fn encode_launch(
 
 /// The launch `bytes` hold, if they hold one.
 pub fn decode_launch(bytes: &[u8]) -> Option<ToldLaunch> {
-    let mut words = tessera_engine_comm::Reader(bytes);
+    let mut words = Reader(bytes);
     let (tag, k, wants) = (
         words.u32()?,
         words.u32()?,
@@ -510,7 +491,7 @@ pub fn decode_launch(bytes: &[u8]) -> Option<ToldLaunch> {
     if count == 0 || !count.is_multiple_of(3) {
         return None;
     }
-    let mut raw = tessera_engine_comm::Reader(words.take(count.checked_mul(4)?)?);
+    let mut raw = Reader(words.take(count.checked_mul(4)?)?);
     let mut rows = Vec::with_capacity(count / 3);
     for _ in 0..count / 3 {
         rows.push(crate::Row {
@@ -528,20 +509,20 @@ pub fn decode_launch(bytes: &[u8]) -> Option<ToldLaunch> {
     }
     let k = k as usize;
     let head = match tag {
-        0 if k == 0 && list.is_empty() && edits.is_empty() => crate::Head::Full(None),
-        1 if k == 0 && edits.is_empty() => crate::Head::Full(Some(list)),
+        0 if k == 0 && list.is_empty() && edits.is_empty() => Head::Full(None),
+        1 if k == 0 && edits.is_empty() => Head::Full(Some(list)),
         2 if k > 0
             && edits.is_empty()
             && !picks.is_empty()
             && picks.len().checked_mul(k) == Some(list.len()) =>
         {
-            crate::Head::Sparse(list, k)
+            Head::Sparse(list, k)
         }
         3 if k > 0
             && !picks.is_empty()
             && picks.len().checked_mul(3).and_then(|n| n.checked_mul(k)) == Some(edits.len()) =>
         {
-            crate::Head::Edited(list, edits, k)
+            Head::Edited(list, edits, k)
         }
         _ => return None,
     };

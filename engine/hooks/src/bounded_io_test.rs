@@ -11,15 +11,9 @@ use tessera_lower::{KeptInfo, Plan, Slot};
 use tessera_mem::{Backing, Buffer};
 use tessera_run::{Held, Run};
 
-pub(super) fn lcg_vec(mut x: u64, len: usize) -> Vec<f32> {
-    (0..len)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (((x >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0
-        })
-        .collect()
+pub(super) fn lcg_vec(x: u64, len: usize) -> Vec<f32> {
+    let mut noise = tessera_testkit::Noise(x);
+    (0..len).map(|_| noise.draw()).collect()
 }
 
 struct CountBuf {

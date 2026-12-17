@@ -1,4 +1,5 @@
 use super::pool::{BatchSlot, MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
+use crate::ple_test::row as r;
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -93,11 +94,6 @@ fn warm_cache_hits() {
     cfg.cache_rows = 256;
 
     // Simulate rejected drafts at pos 2, 3 left in history.
-    let r = |slot, token, position| crate::Row {
-        slot,
-        token,
-        position,
-    };
     let prev = [r(0, 10, 0), r(0, 20, 1), r(0, 30, 2), r(0, 40, 3)];
     let wrong = [r(0, 99, 2), r(0, 88, 3)];
     let actual = [r(0, 55, 2), r(0, 66, 3), r(0, 77, 4)];
@@ -169,11 +165,6 @@ fn warm_stream_parity() {
     let dir = Scratch::new("ple-multistream");
     let (_, mut cfg) = super::ple_table_in(&dir);
     cfg.stop_at_eos = false;
-    let r = |slot, token, position| crate::Row {
-        slot,
-        token,
-        position,
-    };
     for (cache_rows, check_hits) in [(512usize, true), (16usize, false)] {
         cfg.cache_rows = cache_rows;
         for streams in [1u32, 4, 16] {
@@ -214,36 +205,18 @@ fn clock_scan_resistant() {
     let dir = Scratch::new("ple-clock");
     let path = dir.join("direct.bin");
     let vocab = 128u32;
-    let raw: Vec<u8> = (0..vocab)
-        .flat_map(|i| ((i + 1) as f32).to_le_bytes())
-        .collect();
-    std::fs::write(&path, &raw).unwrap();
+    crate::ple_test::write_f32_table(&path, vocab, 1, |i, _| (i + 1) as f32);
     // Single 4-way set holds all rows.
     let cfg = crate::PleConfig::direct(path, 0, crate::PleRowFormat::F32, vocab as usize, 1, 4);
     let mut store = crate::PleStore::open(cfg).unwrap();
     // Warm two hot rows and set their ref bits.
-    let hot = [
-        crate::Row {
-            slot: 0,
-            token: 1,
-            position: 0,
-        },
-        crate::Row {
-            slot: 0,
-            token: 2,
-            position: 1,
-        },
-    ];
+    let hot = [r(0, 1, 0), r(0, 2, 1)];
     store.fill(&hot, 2).unwrap();
     store.fill(&hot, 2).unwrap();
     assert_eq!(store.table_stats(0).1, 0);
     // Stream ten cold rows via warm_cache then fill.
     for tok in 10u32..20 {
-        let cold = [crate::Row {
-            slot: 0,
-            token: tok,
-            position: tok,
-        }];
+        let cold = [r(0, tok, tok)];
         store.warm_cache(cold.to_vec());
         store.warm_rows(&cold);
         let out = store.fill(&cold, 1).unwrap();

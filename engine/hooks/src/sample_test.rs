@@ -31,10 +31,7 @@ fn top_logprobs_sorted() {
     let max = 3.0f64;
     let lse = max + ((1.0 - max).exp() + 1.0 + (2.0 - max).exp()).ln();
     assert!((chosen - (2.0 - lse) as f32).abs() < 1e-5);
-    assert_eq!(top.len(), 3);
-    assert_eq!(top[0].0, 1);
-    assert_eq!(top[1].0, 2);
-    assert_eq!(top[2].0, 0);
+    assert_eq!(top.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2, 0]);
 }
 
 /// Follower ranks decode thinking limits, phase, and logprobs.
@@ -77,25 +74,12 @@ fn think_crosses_ranks() {
             ..Request::default()
         };
         request.encode(&mut w);
-        let got = Request::decode(&mut Reader(&w.0)).map(|r| {
-            (
-                r.think,
-                r.think_phase,
-                r.sampling.think_temperature,
-                r.logprobs,
-                r.prompt_logprobs,
-            )
-        });
-        assert_eq!(
-            got,
-            Some((
-                think,
-                think_phase,
-                think_temperature,
-                logprobs,
-                prompt_logprobs
-            ))
-        );
+        let key = |r: &Request| {
+            let t = r.sampling.think_temperature;
+            (r.think, r.think_phase, t, r.logprobs, r.prompt_logprobs)
+        };
+        let got = Request::decode(&mut Reader(&w.0));
+        assert_eq!(got.as_ref().map(key), Some(key(&request)));
     }
     assert_eq!(crate::sample::prompt_lp_chunk(154_880, 8192, 192), 324);
     assert_eq!(crate::sample::prompt_lp_chunk(248_320, 8192, 192), 202);

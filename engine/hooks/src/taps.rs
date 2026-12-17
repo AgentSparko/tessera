@@ -29,7 +29,11 @@ impl Pick {
                 .think_temperature
                 .is_none_or(f32::is_finite);
         // The device draws plain sampling. The rest reads logits.
-        if !finite || request.logprobs.is_some() || request.think.is_some() || sampler.is_gumbel() {
+        if !finite
+            || request.logprobs.is_some()
+            || request.think.is_some()
+            || sampler.gumbel.is_some()
+        {
             return vec![Pick::Host; n];
         }
         // Every row redraws with the last of the request's uniforms.
@@ -246,32 +250,27 @@ pub struct ThinkPhase {
 impl ThinkPhase {
     /// The state before the first answer token.
     pub fn start(&self) -> PhaseState {
+        let inside = self.inside;
         PhaseState {
-            inside: self.inside,
-            tail: [0; 4],
-            tail_len: 0,
+            inside,
+            ..PhaseState::default()
         }
     }
 
     /// The phase state after `id`.
     pub fn after(&self, s: PhaseState, id: u32) -> PhaseState {
         let (tail, tail_len) = push_tail(s.tail, s.tail_len, id);
-        let hit = match s.inside {
-            false => self.open.matched(&tail, tail_len),
-            true => self.close.matched(&tail, tail_len),
-        };
-        if hit {
-            PhaseState {
+        let mark = if s.inside { self.close } else { self.open };
+        match mark.matched(&tail, tail_len) {
+            true => PhaseState {
                 inside: !s.inside,
-                tail: [0; 4],
-                tail_len: 0,
-            }
-        } else {
-            PhaseState {
-                inside: s.inside,
+                ..PhaseState::default()
+            },
+            false => PhaseState {
                 tail,
                 tail_len,
-            }
+                ..s
+            },
         }
     }
 }
@@ -302,47 +301,38 @@ pub struct Thought {
 impl ThinkLimit {
     /// The place before the first answer token.
     pub fn start(&self) -> Thought {
+        let inside = self.inside;
         Thought {
-            inside: self.inside,
-            spent: 0,
-            cut: false,
-            tail: [0; 4],
-            tail_len: 0,
+            inside,
+            ..Thought::default()
         }
     }
 
     /// The place after `id`.
     pub fn after(&self, t: Thought, id: u32) -> Thought {
         let (tail, tail_len) = push_tail(t.tail, t.tail_len, id);
-        match t.inside {
-            false if self.open.matched(&tail, tail_len) => Thought {
-                inside: true,
-                spent: t.spent,
-                cut: false,
-                tail: [0; 4],
-                tail_len: 0,
-            },
-            false => Thought {
-                inside: false,
-                spent: t.spent,
-                cut: false,
-                tail,
-                tail_len,
-            },
-            true if self.close.matched(&tail, tail_len) => Thought {
-                inside: false,
-                spent: t.spent,
-                cut: t.spent >= self.budget,
-                tail: [0; 4],
-                tail_len: 0,
-            },
-            true => Thought {
-                inside: true,
-                spent: t.spent + 1,
-                cut: false,
-                tail,
-                tail_len,
-            },
+        let mark = if t.inside { self.close } else { self.open };
+        let (inside, spent) = (t.inside, t.spent);
+        match mark.matched(&tail, tail_len) {
+            true => {
+                let cut = inside && spent >= self.budget;
+                Thought {
+                    inside: !inside,
+                    spent,
+                    cut,
+                    ..Thought::default()
+                }
+            }
+            false => {
+                let spent = spent + u32::from(inside);
+                Thought {
+                    spent,
+                    cut: false,
+                    tail,
+                    tail_len,
+                    ..t
+                }
+            }
         }
     }
 

@@ -343,20 +343,10 @@ fn pick_lattice_slot(
     }
     let scale = fixed_scale(kept.len().max(1));
     let pos = key.pos.wrapping_add(slot as u64);
-    let mut best_id = kept[0].0;
-    let mut best_score = f64::NEG_INFINITY;
-    let mut found = false;
-    for &(tid, v) in &kept {
-        let q = fixed(weight(v, max_v, temp), scale);
-        if q == 0 {
-            continue;
-        }
-        let s = (q as f64).ln() + noise(key.seed, pos, tid);
-        if !found || s > best_score || (s == best_score && tid < best_id) {
-            best_score = s;
-            best_id = tid;
-            found = true;
-        }
-    }
+    let w: Vec<(u32, f32)> = kept
+        .iter()
+        .map(|&(t, v)| (t, weight(v, max_v, temp)))
+        .collect();
+    let best_id = draw_cands(&w, scale, key.seed, pos);
     pairs.iter().find(|p| p.0 == best_id).map_or(0, |p| p.2)
 }

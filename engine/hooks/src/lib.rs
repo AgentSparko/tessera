@@ -328,12 +328,8 @@ impl Request {
             .u32s(&think)
             .u32s(&think_phase);
         // Logprobs choose the verify path, so followers need them.
-        let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
-        w.u32s(&logprobs);
-        let prompt_lp = self
-            .prompt_logprobs
-            .map_or_else(Vec::new, |n| vec![n as u32]);
-        w.u32s(&prompt_lp);
+        w.u32s(self.logprobs.map(|n| n as u32).as_slice());
+        w.u32s(self.prompt_logprobs.map(|n| n as u32).as_slice());
         self.sampling.encode(w);
     }
 
@@ -372,16 +368,13 @@ impl Request {
                 inside: inside != 0,
             })
         };
-        let logprobs = match r.u32s()?[..] {
-            [] => None,
-            [n] => Some(n as usize),
-            _ => return None,
+        let opt = |v: Vec<u32>| match v[..] {
+            [] => Some(None),
+            [n] => Some(Some(n as usize)),
+            _ => None,
         };
-        let prompt_logprobs = match r.u32s()?[..] {
-            [] => None,
-            [n] => Some(n as usize),
-            _ => return None,
-        };
+        let logprobs = opt(r.u32s()?)?;
+        let prompt_logprobs = opt(r.u32s()?)?;
         Some(Self {
             max_tokens,
             min_tokens,
@@ -545,21 +538,8 @@ pub fn mtp_row_bucket(m: usize) -> usize {
 
 /// All `mtp_row_bucket` values up to `cap`.
 pub fn mtp_buckets(cap: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    for n in 1..=4usize {
-        if n <= cap {
-            out.push(n);
-        }
-    }
-    let mut p = 8usize;
-    while p <= cap {
-        out.push(p);
-        let Some(next) = p.checked_mul(2) else {
-            break;
-        };
-        p = next;
-    }
-    out
+    let pows = std::iter::successors(Some(8usize), |p| p.checked_mul(2));
+    (1..=4).chain(pows).take_while(|&n| n <= cap).collect()
 }
 
 /// Callback fired with the device tap address once taps finish.

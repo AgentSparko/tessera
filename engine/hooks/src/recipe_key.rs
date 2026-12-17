@@ -71,8 +71,8 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
     } in spots
     {
         push_str(&mut out, at);
-        push_opt(&mut out, activations.map(|f| f.name()));
-        push_opt(&mut out, kept.map(|f| f.name()));
+        push_opt(&mut out, activations.map(|f| f.name()), push_str);
+        push_opt(&mut out, kept.map(|f| f.name()), push_str);
         push_sites(&mut out, sites);
     }
     out.push(mixed.len() as u32);
@@ -81,7 +81,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         out.push(widths.len() as u32);
         out.extend(widths.iter().copied());
     }
-    push_opt_dtype(&mut out, *sum_all);
+    push_opt(&mut out, *sum_all, |o, d| o.push(dtype_tag(d)));
     push_wire_rules(&mut out, sum_named);
     push_wire_rules(&mut out, sum_spots);
     let wires: Vec<Option<DType>> = graph
@@ -92,7 +92,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         .collect();
     out.push(wires.len() as u32);
     for wire in wires {
-        push_opt_dtype(&mut out, wire);
+        push_opt(&mut out, wire, |o, d| o.push(dtype_tag(d)));
     }
     let entries: Vec<(String, u64)> = shape.clone().into();
     out.push(entries.len() as u32);
@@ -100,7 +100,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         push_str(&mut out, &spot);
         out.extend([val as u32, (val >> 32) as u32]);
     }
-    push_opt(&mut out, favor.as_deref());
+    push_opt(&mut out, favor.as_deref(), push_str);
     push_sorted(&mut out, barred);
     out.push(scoped.len() as u32);
     for Scoped {
@@ -112,16 +112,10 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
     } in scoped
     {
         push_str(&mut out, at);
-        push_opt(&mut out, favor.as_deref());
+        push_opt(&mut out, favor.as_deref(), push_str);
         push_sorted(&mut out, barred);
-        push_opt(&mut out, pick.as_deref());
-        match compute {
-            Some(c) => {
-                out.push(1);
-                push_compute(&mut out, *c);
-            }
-            None => out.push(0),
-        }
+        push_opt(&mut out, pick.as_deref(), push_str);
+        push_opt(&mut out, *compute, push_compute);
     }
     let mut made: Vec<(&str, &str, [u64; 2])> = Vec::with_capacity(rules.len());
     for r in rules {
@@ -134,7 +128,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         push_str(&mut out, name);
         out.extend([lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
     }
-    push_opt(&mut out, config.as_deref());
+    push_opt(&mut out, config.as_deref(), push_str);
     Some(out)
 }
 
@@ -143,13 +137,10 @@ fn push_str(out: &mut Vec<u32>, text: &str) {
     out.extend(text.bytes().map(u32::from));
 }
 
-fn push_opt(out: &mut Vec<u32>, text: Option<&str>) {
-    match text {
-        Some(s) => {
-            out.push(1);
-            push_str(out, s);
-        }
-        None => out.push(0),
+fn push_opt<T>(out: &mut Vec<u32>, v: Option<T>, push: impl FnOnce(&mut Vec<u32>, T)) {
+    out.push(u32::from(v.is_some()));
+    if let Some(v) = v {
+        push(out, v);
     }
 }
 
@@ -170,16 +161,6 @@ fn dtype_tag(dt: DType) -> u32 {
         DType::U32 => 5,
         DType::U8 => 6,
         DType::Bool => 7,
-    }
-}
-
-fn push_opt_dtype(out: &mut Vec<u32>, dt: Option<DType>) {
-    match dt {
-        Some(d) => {
-            out.push(1);
-            out.push(dtype_tag(d));
-        }
-        None => out.push(0),
     }
 }
 

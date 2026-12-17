@@ -1,6 +1,6 @@
 use crate::ple::{engram_tables, ple_table_in};
 
-fn row(slot: u32, token: u32, position: u32) -> Row {
+pub(crate) fn row(slot: u32, token: u32, position: u32) -> Row {
     Row {
         slot,
         token,
@@ -18,7 +18,7 @@ use std::path::Path;
 use tessera_graph::{Bf16, E4M3};
 use tessera_testkit::Scratch;
 
-fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f32) {
+pub(crate) fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f32) {
     let mut raw = Vec::with_capacity((rows as usize) * (dim as usize) * 4);
     for r in 0..rows {
         for d in 0..dim {

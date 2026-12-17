@@ -11,6 +11,10 @@ fn row(slot: u32, pos: u32) -> Row {
     }
 }
 
+fn rows(slot: u32, at: std::ops::Range<u32>) -> Vec<Row> {
+    at.map(|p| row(slot, p)).collect()
+}
+
 #[test]
 fn tier_demote_reuse() {
     let (slots, context, page) = (2, 128, 16);
@@ -26,7 +30,7 @@ fn tier_demote_reuse() {
         Ok(true)
     };
     let (s0, _) = kept.admit(&[1; 80], 0).unwrap();
-    let rows0: Vec<Row> = (0..80).map(|p| row(s0, p)).collect();
+    let rows0 = rows(s0, 0..80);
     kept.grow_rows_tiered(&rows0[..64], &mut lanes, &mut note)
         .unwrap();
     assert!(moves.borrow().is_empty());
@@ -59,12 +63,8 @@ fn tail_cow_adopt() {
     let mut kept = Kept::paged(slots, context, lanes.pages(), page);
     let mut allow = |_: Move, _: &[(u32, u32)]| Ok(true);
     let (s0, _) = kept.admit(&[1; 20], 0).unwrap();
-    let rows0: Vec<Row> = (0..20).map(|p| row(s0, p)).collect();
-    assert!(
-        kept.grow_rows_tiered(&rows0, &mut lanes, &mut allow)
-            .unwrap()
-            .is_empty()
-    );
+    let grown = kept.grow_rows_tiered(&rows(s0, 0..20), &mut lanes, &mut allow);
+    assert!(grown.unwrap().is_empty());
     kept.finish(s0, (0..20).collect());
     let prompt: Vec<u32> = (0..20).chain([99]).collect();
     let (s1, skip) = kept.admit(&prompt, 20).unwrap();
@@ -85,7 +85,7 @@ fn tail_cow_adopt() {
     assert!(dense.tiered() && !dense.split());
     let mut dense_kept = Kept::paged(slots, context, dense.pages(), page);
     let (d0, _) = dense_kept.admit(&[1; 20], 0).unwrap();
-    let drows: Vec<Row> = (0..20).map(|p| row(d0, p)).collect();
+    let drows = rows(d0, 0..20);
     dense_kept
         .grow_rows_tiered(&drows, &mut dense, &mut allow)
         .unwrap();
@@ -102,8 +102,7 @@ fn tail_cow_adopt() {
     let mut tight = Kept::paged(1, 32, 2, 16);
     let mut tight_lanes = Lanes::new(16, 2, 1, 2);
     let (t0, _) = tight.admit(&[1; 10], 0).unwrap();
-    let r0: Vec<Row> = (0..10).map(|p| row(t0, p)).collect();
-    tight.grow_rows(&r0, &mut tight_lanes).unwrap();
+    tight.grow_rows(&rows(t0, 0..10), &mut tight_lanes).unwrap();
     tight.finish(t0, (0..10).collect());
     let (t1, tskip) = tight
         .admit(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50], 10)
@@ -121,19 +120,17 @@ fn tail_cow_adopt() {
 fn exact_tail_adopt() {
     let mut paged = Kept::paged(2, 64, 8, 16);
     let mut lanes = Lanes::new(16, 8, 2, 8);
-    let (s0, _) = paged.admit_exact(&[1, 2, 3, 4], 3).unwrap();
-    let (s1, _) = paged.admit_exact(&[9, 8, 7], 2).unwrap();
-    let r0: Vec<Row> = (0..4).map(|p| row(s0, p)).collect();
-    let r1: Vec<Row> = (0..3).map(|p| row(s1, p)).collect();
-    paged.grow_rows(&r0, &mut lanes).unwrap();
-    paged.grow_rows(&r1, &mut lanes).unwrap();
-    paged.finish_exact(s0, vec![1, 2, 3, 4]);
-    paged.finish_exact(s1, vec![9, 8, 7]);
+    let s0 = paged.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap().slot;
+    let s1 = paged.admit_exact_snap(&[9, 8, 7], 2).unwrap().slot;
+    paged.grow_rows(&rows(s0, 0..4), &mut lanes).unwrap();
+    paged.grow_rows(&rows(s1, 0..3), &mut lanes).unwrap();
+    paged.finish_exact_snaps(s0, vec![1, 2, 3, 4], vec![], 0);
+    paged.finish_exact_snaps(s1, vec![9, 8, 7], vec![], 0);
     // Out-of-order continuations adopt their own physical slots.
-    let (a0, k0) = paged.admit_exact(&[1, 2, 3, 4, 5], 4).unwrap();
-    assert_eq!((a0, k0), (s0, 4));
-    let (a1, k1) = paged.admit_exact(&[9, 8, 7, 6], 3).unwrap();
-    assert_eq!((a1, k1), (s1, 3));
+    let a0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
+    assert_eq!((a0.slot, a0.skip), (s0, 4));
+    let a1 = paged.admit_exact_snap(&[9, 8, 7, 6], 3).unwrap();
+    assert_eq!((a1.slot, a1.skip), (s1, 3));
     assert_eq!(paged.totals().hits, 2);
 }
 
@@ -142,25 +139,24 @@ fn prompt_boundary_adopt() {
     let mut dense = Kept::new(2, 32).with_slack(4);
     let a = dense.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
     assert_eq!((a.skip, a.restored), (0, None));
-    dense.finish_exact_prompt(a.slot, vec![1, 2, 3, 4, 5, 6], Some(4), 6);
+    dense.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
     // Exact tail wins without snapshot restore.
     let a0 = dense.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7], 6).unwrap();
     assert_eq!((a0.slot, a0.skip, a0.restored), (a.slot, 6, None));
-    dense.finish_exact_prompt(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(4), 8);
+    dense.finish_exact_snaps(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(4, 0)], 8);
     // Diverging reply rewinds to prompt boundary within ring slack.
     let a1 = dense.admit_exact_snap(&[1, 2, 3, 4, 9, 10], 5).unwrap();
     assert_eq!((a1.slot, a1.skip, a1.restored), (a.slot, 4, Some(0)));
     // Overrunning ring slack disables prompt-boundary fallback.
-    dense.finish_exact_prompt(a1.slot, vec![1, 2, 3, 4, 9, 10], Some(4), 9);
+    dense.finish_exact_snaps(a1.slot, vec![1, 2, 3, 4, 9, 10], vec![(4, 0)], 9);
     let miss = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
     assert_eq!((miss.skip, miss.restored), (0, None));
 
     let mut paged = Kept::paged(2, 64, 8, 4).with_slack(4);
     let mut lanes = Lanes::new(4, 8, 2, 8);
     let p0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
-    let rows: Vec<Row> = (0..8).map(|p| row(p0.slot, p)).collect();
-    paged.grow_rows(&rows, &mut lanes).unwrap();
-    paged.finish_exact_prompt(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(5), 8);
+    paged.grow_rows(&rows(p0.slot, 0..8), &mut lanes).unwrap();
+    paged.finish_exact_snaps(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(5, 0)], 8);
     let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
     assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
 }
@@ -172,15 +168,13 @@ fn multi_snap_prefix_adopt() {
     let mut lanes = Lanes::new(4, 16, 2, 16);
     let doc: Vec<u32> = (1..=16).collect();
     let a0 = kept.admit_exact_snap(&doc, 15).unwrap();
-    let rows: Vec<Row> = (0..20).map(|p| row(a0.slot, p)).collect();
-    kept.grow_rows(&rows, &mut lanes).unwrap();
-    let mut hist = doc.clone();
-    hist.extend_from_slice(&[21, 22, 23, 24]);
+    let rows0 = rows(a0.slot, 0..20);
+    kept.grow_rows(&rows0, &mut lanes).unwrap();
+    let hist = [&doc[..], &[21, 22, 23, 24]].concat();
     kept.finish_exact_snaps(a0.slot, hist, vec![(4, 0), (8, 1), (12, 2), (16, 3)], 20);
 
     // Diverging at 10 hits snap 1 (pos 8).
-    let mut q2 = doc[..10].to_vec();
-    q2.extend_from_slice(&[99, 98, 97]);
+    let q2 = [&doc[..10], &[99, 98, 97]].concat();
     let a1 = kept.admit_exact_snap(&q2, q2.len() - 1).unwrap();
     assert_eq!((a1.slot, a1.skip, a1.restored), (a0.slot, 8, Some(1)));
     assert_eq!(a1.snaps, vec![(4, 0), (8, 1)]);
@@ -196,15 +190,13 @@ fn multi_snap_prefix_adopt() {
     let pid = tr.prompt_id();
     assert_eq!(pid, 3);
     tr.record(13, pid);
-    let mut h2 = q2.clone();
-    h2.push(77);
-    let rows2: Vec<Row> = (8..h2.len() as u32).map(|p| row(a1.slot, p)).collect();
-    kept.grow_rows(&rows2, &mut lanes).unwrap();
+    let h2 = [&q2[..], &[77]].concat();
+    kept.grow_rows(&rows(a1.slot, 8..h2.len() as u32), &mut lanes)
+        .unwrap();
     kept.finish_exact_snaps(a1.slot, h2, tr.into_snaps(), 14);
 
     // Query 3 diverging at 9 still hits snap 1.
-    let mut q3 = doc[..9].to_vec();
-    q3.extend_from_slice(&[88, 87]);
+    let q3 = [&doc[..9], &[88, 87]].concat();
     let a2 = kept.admit_exact_snap(&q3, q3.len() - 1).unwrap();
     assert_eq!((a2.slot, a2.skip, a2.restored), (a0.slot, 8, Some(1)));
 
@@ -222,7 +214,7 @@ fn multi_snap_prefix_adopt() {
     let mut fk = Kept::paged(2, 64, 16, 4);
     let mut fl = Lanes::new(4, 16, 2, 16);
     let p0 = fk.admit_exact_snap(&doc, 15).unwrap();
-    fk.grow_rows(&rows, &mut fl).unwrap();
+    fk.grow_rows(&rows0, &mut fl).unwrap();
     fk.finish_exact_snaps(p0.slot, doc.clone(), vec![(8, 4)], 16);
     let f1 = fk
         .admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 8)

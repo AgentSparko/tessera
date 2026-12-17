@@ -5,69 +5,6 @@ use sha2::{Digest, Sha256};
 use tessera_graph::{Graph, Port, Role};
 use tessera_interp::Tensor;
 
-/// Packs per-row 3D M-RoPE coordinates `(t, h, w)`.
-fn fill_mrope(
-    slot_visual: &[Option<VisualPrompt>],
-    rows: &[Row],
-    filled: usize,
-    order: Option<&[usize]>,
-) -> Tensor {
-    let mut data = Vec::with_capacity(filled * 3);
-    for i in 0..filled {
-        let r = rows[order.map_or(i, |p| p[i]).min(rows.len() - 1)];
-        let coords = slot_visual
-            .get(r.slot as usize)
-            .and_then(|v| v.as_ref())
-            .map_or([r.position, r.position, r.position], |v| {
-                v.mrope_at(r.position)
-            });
-        data.extend_from_slice(&coords);
-    }
-    Tensor::u32(vec![filled, 3], data)
-}
-
-/// Packs per-row visual embeddings for multimodal steps.
-fn fill_visual(
-    slot_visual: &[Option<VisualPrompt>],
-    rows: &[Row],
-    filled: usize,
-    order: Option<&[usize]>,
-    hidden: usize,
-) -> Tensor {
-    let mut data = vec![0.0f32; filled * hidden];
-    for i in 0..filled {
-        let r = rows[order.map_or(i, |p| p[i]).min(rows.len() - 1)];
-        if let Some(emb) = slot_visual
-            .get(r.slot as usize)
-            .and_then(|v| v.as_ref())
-            .and_then(|v| v.embed_at(r.position))
-            && emb.len() == hidden
-        {
-            data[i * hidden..(i + 1) * hidden].copy_from_slice(emb);
-        }
-    }
-    Tensor::f32(vec![filled, hidden], data)
-}
-
-/// Packs per-row text keep mask: 1 text, 0 visual.
-fn fill_mask(
-    slot_visual: &[Option<VisualPrompt>],
-    rows: &[Row],
-    filled: usize,
-    order: Option<&[usize]>,
-) -> Tensor {
-    let mut data = Vec::with_capacity(filled);
-    for i in 0..filled {
-        let r = rows[order.map_or(i, |p| p[i]).min(rows.len() - 1)];
-        let is_vis = slot_visual
-            .get(r.slot as usize)
-            .and_then(|v| v.as_ref())
-            .is_some_and(|v| v.embed_at(r.position).is_some());
-        data.push(if is_vis { 0.0f32 } else { 1.0f32 });
-    }
-    Tensor::f32(vec![filled, 1], data)
-}
-
 /// Whether the engine fills input ports of `role`.
 pub fn fillable(role: Role) -> bool {
     matches!(
@@ -96,8 +33,20 @@ pub fn fill_port(
     filled: usize,
     order: Option<&[usize]>,
 ) -> Tensor {
+    let at = |i: usize| {
+        let r = rows[order.map_or(i, |p| p[i]).min(rows.len() - 1)];
+        let v = slot_visual.get(r.slot as usize).and_then(|v| v.as_ref());
+        (r.position, v)
+    };
     match port.role {
-        Role::Mrope => fill_mrope(slot_visual, rows, filled, order),
+        Role::Mrope => {
+            let mut data = Vec::with_capacity(filled * 3);
+            for i in 0..filled {
+                let (p, v) = at(i);
+                data.extend_from_slice(&v.map_or([p, p, p], |v| v.mrope_at(p)));
+            }
+            Tensor::u32(vec![filled, 3], data)
+        }
         Role::Visual => {
             let hidden = port
                 .ty
@@ -106,9 +55,28 @@ pub fn fill_port(
                 .last()
                 .and_then(|d| d.value(&graph.dims, &|_| None))
                 .unwrap_or(0) as usize;
-            fill_visual(slot_visual, rows, filled, order, hidden)
+            let mut data = vec![0.0f32; filled * hidden];
+            for i in 0..filled {
+                let (p, v) = at(i);
+                if let Some(emb) = v.and_then(|v| v.embed_at(p))
+                    && emb.len() == hidden
+                {
+                    data[i * hidden..(i + 1) * hidden].copy_from_slice(emb);
+                }
+            }
+            Tensor::f32(vec![filled, hidden], data)
         }
-        _ => fill_mask(slot_visual, rows, filled, order),
+        _ => {
+            let text = |i| {
+                let (p, v) = at(i);
+                if v.is_some_and(|v| v.embed_at(p).is_some()) {
+                    0.0f32
+                } else {
+                    1.0
+                }
+            };
+            Tensor::f32(vec![filled, 1], (0..filled).map(text).collect())
+        }
     }
 }
 

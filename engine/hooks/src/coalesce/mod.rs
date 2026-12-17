@@ -142,14 +142,8 @@ impl CoalesceCfg {
 
     /// Shifted MTP batch configuration (`drop = 1`).
     pub fn mtp(can_coalesce: bool, exact: bool, stateful: bool) -> Self {
-        Self {
-            can_coalesce,
-            drop: 1,
-            exact,
-            stateful,
-            pregrow: true,
-            visual_reuse: false,
-        }
+        let batch = Self::batch(can_coalesce, exact, stateful);
+        Self { drop: 1, ..batch }
     }
 
     /// Enables visual matches on drivers that retain visual keys.
@@ -254,13 +248,13 @@ fn place_coalesce(
     (cfg, can_coalesce, reuse): (CoalesceCfg, bool, bool),
     mut allow: impl FnMut(usize) -> bool,
 ) -> PlaceResult {
-    let page = kept.page_size();
+    let page = kept.page;
     let drop = usize::from(reuse) * cfg.drop;
     let plan = if can_coalesce
         && !leaders.is_empty()
         && page > 0
         && kept.ring_slack == usize::MAX
-        && kept.has_free_slot()
+        && !kept.free.is_empty()
         && limit >= cuts.min + drop
     {
         let fb = kept.best_exact_len(key, limit, drop, cfg.exact);
@@ -513,16 +507,6 @@ impl SnapTrack {
 }
 
 impl Kept {
-    /// Rows per KV page, or zero when dense.
-    pub fn page_size(&self) -> usize {
-        self.page
-    }
-
-    /// Whether a free slot is currently available.
-    pub fn has_free_slot(&self) -> bool {
-        !self.free.is_empty()
-    }
-
     /// Longest cached prefix currently available on free or indexed runs.
     fn best_exact_len(&mut self, prompt: &[u128], limit: usize, drop: usize, exact: bool) -> usize {
         if !exact {
@@ -556,58 +540,20 @@ impl Kept {
             return None;
         }
         let src_run = self.runs.get(src as usize).copied().flatten()?;
-        let need = match self.shared {
-            true => prompt_len.max(1).min(self.context),
-            false => self.context,
-        };
+        let need = self.need(prompt_len);
         let forked = self.pool.fork(src_run, skip, need).ok()?;
         let dst_idx = self.pick_miss_slot();
         let dst = self.free[dst_idx];
         self.evict(dst);
         self.free.remove(dst_idx);
-        self.runs[dst as usize] = Some(forked);
-        if let Some(laned) = &mut self.laned {
-            laned[dst as usize] = 0;
-        }
-        self.count(skip);
-        Some(ExactAdopt {
-            slot: dst,
-            source_slot: src,
-            skip,
-            restored: snap,
-            snaps: Vec::new(),
-        })
-    }
-}
-
-impl Kept {
-    /// Adopts a free slot on exact-tail or boundary match.
-    pub fn admit_exact(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
-        self.admit_exact_snap(prompt, limit)
-            .map(|a| (a.slot, a.skip))
+        self.bind(dst, forked, skip);
+        Some(ExactAdopt::new((dst, src), skip, snap, Vec::new()))
     }
 
     /// Admits for MTP. Shifted KV drops one row on `reuse`.
     pub fn admit_mtp(&mut self, prompt: &[u32], reuse: bool, exact: bool) -> Option<ExactAdopt> {
         let limit = usize::from(reuse) * prompt.len().saturating_sub(1);
         self.admit_any(prompt, limit, (exact, usize::from(reuse)))
-    }
-
-    /// Keeps a slot's rows pinned for exact-tail adoption.
-    pub fn finish_exact(&mut self, slot: u32, history: Vec<u32>) {
-        self.finish_exact_prompt(slot, history, None, 0);
-    }
-
-    /// Keeps a slot's exact tail and optional prompt-boundary checkpoint.
-    pub fn finish_exact_prompt(
-        &mut self,
-        slot: u32,
-        history: Vec<u32>,
-        prompt_len: Option<usize>,
-        written: usize,
-    ) {
-        let snaps = prompt_len.into_iter().map(|p| (p, 0)).collect();
-        self.finish_exact_snaps(slot, history, snaps, written);
     }
 
     /// Keeps a slot's exact tail and boundary state checkpoints.
@@ -618,22 +564,7 @@ impl Kept {
         snaps: Vec<(usize, u32)>,
         written: usize,
     ) {
-        self.finish_exact_drop(slot, history, snaps, (0, written));
-    }
-
-    /// Like `finish_exact_snaps`, but the tail keys `drop` extra tokens.
-    pub fn finish_exact_drop(
-        &mut self,
-        slot: u32,
-        history: Vec<u32>,
-        snaps: Vec<(usize, u32)>,
-        (drop, written): (usize, usize),
-    ) {
-        self.finish_exact_key(
-            slot,
-            history.into_iter().map(u128::from).collect(),
-            snaps,
-            (drop, written),
-        );
+        let key = crate::kept::text_key(&history);
+        self.finish_exact_key(slot, key, snaps, (0, written));
     }
 }
