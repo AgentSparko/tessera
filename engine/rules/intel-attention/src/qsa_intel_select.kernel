@@ -10,6 +10,46 @@ static inline uint qs_order(float v) {
     return valid ? ord : 0u;
 }
 
+#define QS_SELECT_COMMON_PARAMS      \
+    global const float *scores,      \
+    global const uint *slots,        \
+    global const uint *positions,    \
+    global uint *out,                \
+    uint rows,                       \
+    uint queries,                    \
+    uint blocks,                     \
+    uint picks,                      \
+    uint block_topk,                 \
+    uint compress,                   \
+    uint ragged,                     \
+    uint cap
+
+#define QS_SELECT_LOCAL_PARAMS \
+    local volatile uint *hist, \
+    local uint *scan,          \
+    local uint *keys,          \
+    local uint *idxs,          \
+    local uint *prefix,        \
+    local uint *rem,           \
+    local uint *total
+
+// Writes identity picks when all complete blocks fit in top-k.
+static inline bool qs_select_short(
+    global uint *dst,
+    uint tid,
+    uint pos,
+    uint picks,
+    uint complete,
+    uint block_topk) {
+    if (complete > block_topk) {
+        return false;
+    }
+    for (uint i = tid; i < picks; i += QS_THREADS) {
+        dst[i] = (i <= pos) ? i : QS_SKIP;
+    }
+    return true;
+}
+
 #if QS_V2
 
 // Compare-swap in one SIMD16 subgroup.
@@ -35,26 +75,9 @@ static inline void qs_sg_bitonic_step(uint *k, uint *id, uint idx, uint stage, u
 
 // Bit-identical to v1.
 static inline void qs_select_v2(
-    global const float *scores,
-    global const uint *slots,
-    global const uint *positions,
-    global uint *out,
-    uint rows,
-    uint queries,
-    uint blocks,
-    uint picks,
-    uint block_topk,
-    uint compress,
-    uint ragged,
-    uint cap,
+    QS_SELECT_COMMON_PARAMS,
     uint wide_hist,
-    local volatile uint *hist,
-    local uint *scan,
-    local uint *keys,
-    local uint *idxs,
-    local uint *prefix,
-    local uint *rem,
-    local uint *total,
+    QS_SELECT_LOCAL_PARAMS,
     local uint *win_sg,
     local uint *win_rem) {
     uint row = get_group_id(0);
@@ -64,16 +87,10 @@ static inline void qs_select_v2(
     uint tid = get_local_id(0);
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
-    uint pos = row % queries;
-    if (ragged != 0u) {
-        pos = positions[row];
-    }
+    uint pos = (ragged != 0u) ? positions[row] : (row % queries);
     uint complete = min((pos + 1u) / compress, blocks);
     global uint *dst = out + (ulong)row * picks;
-    if (complete <= block_topk) {
-        for (uint i = tid; i < picks; i += QS_THREADS) {
-            dst[i] = (i <= pos) ? i : QS_SKIP;
-        }
+    if (qs_select_short(dst, tid, pos, picks, complete, block_topk)) {
         return;
     }
     global const float *sc = scores + (ulong)row * blocks;
@@ -443,25 +460,8 @@ static inline uint qs_gather(
 
 // Per row, four radix passes then bitonic sort.
 static inline void qs_select(
-    global const float *scores,
-    global const uint *slots,
-    global const uint *positions,
-    global uint *out,
-    uint rows,
-    uint queries,
-    uint blocks,
-    uint picks,
-    uint block_topk,
-    uint compress,
-    uint ragged,
-    uint cap,
-    local volatile uint *hist,
-    local uint *scan,
-    local uint *keys,
-    local uint *idxs,
-    local uint *prefix,
-    local uint *rem,
-    local uint *total) {
+    QS_SELECT_COMMON_PARAMS,
+    QS_SELECT_LOCAL_PARAMS) {
     uint row = get_group_id(0);
     if (row >= rows) {
         return;
@@ -470,16 +470,10 @@ static inline void qs_select(
     uint warp = get_sub_group_id();
     uint width = get_sub_group_size();
     uint warps = (QS_THREADS + width - 1u) / width;
-    uint pos = row % queries;
-    if (ragged != 0u) {
-        pos = positions[row];
-    }
+    uint pos = (ragged != 0u) ? positions[row] : (row % queries);
     uint complete = min((pos + 1u) / compress, blocks);
     global uint *dst = out + (ulong)row * picks;
-    if (complete <= block_topk) {
-        for (uint i = tid; i < picks; i += QS_THREADS) {
-            dst[i] = (i <= pos) ? i : QS_SKIP;
-        }
+    if (qs_select_short(dst, tid, pos, picks, complete, block_topk)) {
         return;
     }
     global const float *sc = scores + (ulong)row * blocks;
