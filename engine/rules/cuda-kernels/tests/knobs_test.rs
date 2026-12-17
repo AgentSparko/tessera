@@ -3,6 +3,7 @@ mod common;
 use common::{assert_close, bf16_io, cuda, exec, gb10_host, sig_gate, smlp};
 use common::{step_text_for, to_f32, tuned, typed};
 use tessera_cuda_kernels::{PLAIN_BODIES, SITU_BODIES};
+use tessera_cuda_mhc as _;
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName::Rows, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};

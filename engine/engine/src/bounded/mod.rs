@@ -282,6 +282,24 @@ impl Engine {
         self.fill_chunk(rows)
     }
 
+    /// Appends only global kept state via `Wants::EARLY`.
+    pub fn fill_early(&mut self, rows: &[Row]) -> Result<(), Error> {
+        if self.bounded.is_some() || self.yoco_tail == 0 {
+            return self.fill(rows);
+        }
+        self.run(rows, &[], Head::Full(None), Wants::EARLY)?;
+        self.report();
+        Ok(())
+    }
+
+    pub(crate) fn fill_early_local_impl(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.require_synced()?;
+        self.check_rows(rows)?;
+        self.run_local(rows, &[], Head::Full(None), Wants::EARLY, false)?;
+        self.report();
+        Ok(())
+    }
+
     /// One launch: full logits after each slot's last row.
     pub fn last_logits(&mut self, rows: &[Row]) -> Result<(Vec<f32>, usize), Error> {
         self.logits_for(rows, &ends(rows))

@@ -136,7 +136,8 @@ pub(crate) fn row(
     need(x.rank() >= 1, ErrorKind::Shape, || {
         "a row op needs rank 1 or more".into()
     })?;
-    need(x.dtype.is_float(), ErrorKind::DType, || {
+    let u32_gather = x.dtype == DType::U32 && stages == [Stage::GatherRows];
+    need(x.dtype.is_float() || u32_gather, ErrorKind::DType, || {
         format!("row stages need floats, got {:?}", x.dtype)
     })?;
     let last = x.rank() as u32 - 1;

@@ -1,6 +1,6 @@
 //! Bounded KV serving budgets.
 
-use super::{Flag, generate};
+use super::{Flag, Load, generate};
 use crate::start::Options;
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
@@ -217,4 +217,27 @@ pub(super) fn dense_frame_override(
         progress,
         "bounded kv: QSA dense-frame override (indexer_budget {budget} -> {want})"
     );
+}
+
+/// Validates bounded KV options for DFlash drafting.
+pub(super) fn draft_config(
+    load: &Load,
+    tree_budget: usize,
+) -> Result<Option<BoundedKvConfig>, String> {
+    let o = load.options;
+    let Some(cfg) = config(o)? else {
+        return Ok(None);
+    };
+    if load.given("--mtp").is_some() {
+        return Err("--bounded-kv does not combine with --mtp".into());
+    }
+    if o.slots > 1 || !o.ranks.alone() {
+        return Err("--bounded-kv with --draft requires --slots 1 on one rank".into());
+    }
+    if tree_budget > 1 || load.on("--reuse-prefix") || load.on("--tune") {
+        return Err(
+            "--bounded-kv with --draft cannot combine with tree, --reuse-prefix, or --tune".into(),
+        );
+    }
+    Ok(Some(cfg))
 }

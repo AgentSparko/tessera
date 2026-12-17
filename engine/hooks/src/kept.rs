@@ -221,37 +221,7 @@ impl SnapTrack {
     }
 }
 
-/// Retained exact-tail run with optional boundary checkpoints.
-pub(crate) struct ExactSlot {
-    pub(crate) run: RunId,
-    tail: Vec<u128>,
-    pub(crate) snaps: Vec<(usize, u32)>,
-    pub(crate) kept_at: u64,
-}
-
-/// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
-fn match_exact(
-    entry: &ExactSlot,
-    prompt: &[u128],
-    limit: usize,
-    drop: usize,
-) -> Option<(usize, Option<u32>)> {
-    let mut best: Option<(usize, Option<u32>)> = None;
-    let len = entry.tail.len().saturating_sub(drop);
-    if len > 0 && len <= limit && prompt.starts_with(&entry.tail) {
-        best = Some((len, None));
-    }
-    for &(p, id) in &entry.snaps {
-        if p <= limit
-            && p + drop <= entry.tail.len()
-            && prompt.starts_with(&entry.tail[..p + drop])
-            && best.is_none_or(|(b, bs)| (p, false) > (b, bs.is_none()))
-        {
-            best = Some((p, Some(id)));
-        }
-    }
-    best
-}
+pub(crate) use crate::slot_snaps::{ExactSlot, match_exact};
 
 /// Dense: each slot is one page of `context` rows.
 pub struct Kept {
@@ -266,6 +236,8 @@ pub struct Kept {
     pub(crate) exact: Vec<Option<ExactSlot>>,
     /// Max tokens past a prompt boundary before sliding rings wrap.
     pub(crate) ring_slack: usize,
+    /// Periodic recurrent reset stride for snapshot-free rewind, or `0`.
+    rewind_stride: usize,
     /// Paged: the free slots.
     pub(crate) free: Vec<u32>,
     /// Paged: the pages each slot's lane names.
@@ -296,6 +268,7 @@ impl Kept {
             runs: vec![None; slots],
             exact: (0..slots).map(|_| None).collect(),
             ring_slack: usize::MAX,
+            rewind_stride: 0,
             free: Vec::new(),
             laned: None,
             shared: false,
@@ -314,6 +287,19 @@ impl Kept {
     pub fn with_slack(mut self, slack: usize) -> Self {
         self.ring_slack = slack;
         self
+    }
+
+    /// Sets periodic recurrent reset stride for snapshot-free exact rewind.
+    pub fn with_rewind_stride(mut self, stride: usize) -> Self {
+        self.rewind_stride = stride;
+        self
+    }
+
+    /// Raises `slot`'s minimum snapshot-free rewind position to `floor`.
+    pub fn set_exact_floor(&mut self, slot: u32, floor: usize) {
+        if let Some(e) = self.exact.get_mut(slot as usize).and_then(Option::as_mut) {
+            e.floor = e.floor.max(floor);
+        }
     }
 
     /// Slots share whole and partial pages of `page` rows.
@@ -536,7 +522,7 @@ impl Kept {
         for (s, entry) in self.exact.iter().enumerate() {
             let Some((len, restored)) = entry
                 .as_ref()
-                .and_then(|e| match_exact(e, prompt, limit, drop))
+                .and_then(|e| match_exact(e, prompt, limit, drop, self.rewind_stride))
             else {
                 continue;
             };
@@ -557,7 +543,7 @@ impl Kept {
         for (idx, &slot) in self.free.iter().enumerate() {
             let Some((len, restored)) = self.exact[slot as usize]
                 .as_ref()
-                .and_then(|e| match_exact(e, prompt, limit, drop))
+                .and_then(|e| match_exact(e, prompt, limit, drop, self.rewind_stride))
             else {
                 continue;
             };
@@ -951,6 +937,11 @@ impl Kept {
         let (rows, mut snaps) = (history.len().saturating_sub(drop), snaps);
         let peak = written.max(rows);
         snaps.retain(|&(p, _)| p > 0 && p < rows && peak.saturating_sub(p) <= self.ring_slack);
+        let floor = if self.rewind_stride > 0 {
+            peak.saturating_sub(self.ring_slack)
+        } else {
+            usize::MAX
+        };
         if let Some(run) = self.retain_slot(slot, rows) {
             let kept_at = self.next_stamp();
             self.exact[slot as usize] = Some(ExactSlot {
@@ -958,6 +949,7 @@ impl Kept {
                 tail: history,
                 snaps,
                 kept_at,
+                floor,
             });
         }
     }

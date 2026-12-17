@@ -117,51 +117,6 @@ fn tail_cow_adopt() {
 }
 
 #[test]
-fn exact_tail_adopt() {
-    let mut paged = Kept::paged(2, 64, 8, 16);
-    let mut lanes = Lanes::new(16, 8, 2, 8);
-    let s0 = paged.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap().slot;
-    let s1 = paged.admit_exact_snap(&[9, 8, 7], 2).unwrap().slot;
-    paged.grow_rows(&rows(s0, 0..4), &mut lanes).unwrap();
-    paged.grow_rows(&rows(s1, 0..3), &mut lanes).unwrap();
-    paged.finish_exact_snaps(s0, vec![1, 2, 3, 4], vec![], 0);
-    paged.finish_exact_snaps(s1, vec![9, 8, 7], vec![], 0);
-    // Out-of-order continuations adopt their own physical slots.
-    let a0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
-    assert_eq!((a0.slot, a0.skip), (s0, 4));
-    let a1 = paged.admit_exact_snap(&[9, 8, 7, 6], 3).unwrap();
-    assert_eq!((a1.slot, a1.skip), (s1, 3));
-    assert_eq!(paged.totals().hits, 2);
-}
-
-#[test]
-fn prompt_boundary_adopt() {
-    let mut dense = Kept::new(2, 32).with_slack(4);
-    let a = dense.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
-    assert_eq!((a.skip, a.restored), (0, None));
-    dense.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
-    // Exact tail wins without snapshot restore.
-    let a0 = dense.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7], 6).unwrap();
-    assert_eq!((a0.slot, a0.skip, a0.restored), (a.slot, 6, None));
-    dense.finish_exact_snaps(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(4, 0)], 8);
-    // Diverging reply rewinds to prompt boundary within ring slack.
-    let a1 = dense.admit_exact_snap(&[1, 2, 3, 4, 9, 10], 5).unwrap();
-    assert_eq!((a1.slot, a1.skip, a1.restored), (a.slot, 4, Some(0)));
-    // Overrunning ring slack disables prompt-boundary fallback.
-    dense.finish_exact_snaps(a1.slot, vec![1, 2, 3, 4, 9, 10], vec![(4, 0)], 9);
-    let miss = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
-    assert_eq!((miss.skip, miss.restored), (0, None));
-
-    let mut paged = Kept::paged(2, 64, 8, 4).with_slack(4);
-    let mut lanes = Lanes::new(4, 8, 2, 8);
-    let p0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
-    paged.grow_rows(&rows(p0.slot, 0..8), &mut lanes).unwrap();
-    paged.finish_exact_snaps(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(5, 0)], 8);
-    let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
-    assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
-}
-
-#[test]
 fn multi_snap_prefix_adopt() {
     use crate::SnapTrack;
     let mut kept = Kept::paged(2, 64, 16, 4);

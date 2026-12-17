@@ -319,6 +319,11 @@ impl Cache {
         self.max_steps = if unified { UNIFIED_STEPS } else { MAX_STEPS };
     }
 
+    /// Sets the step budget, keeping at least `UNIFIED_STEPS`.
+    pub fn set_max_steps(&mut self, max_steps: usize) {
+        self.max_steps = max_steps.max(UNIFIED_STEPS);
+    }
+
     pub fn len(&self) -> usize {
         self.plans.len()
     }

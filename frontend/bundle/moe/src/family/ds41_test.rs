@@ -1,0 +1,175 @@
+use super::ds41::{Ds41Offer, parse_config, rules};
+use super::ds41_vision::vision_rules;
+use std::collections::HashMap;
+use std::io::Write;
+use tessera_bundle_core::arch::{parse_keys, spot};
+use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::testing::FloatOffer;
+use tessera_checkpoint::{Offer, Slice, Stored};
+use tessera_engine::ds41::vision::{VisionConfig, vision_program};
+use tessera_engine::ds41::{Config, Moe, RotatedMoe, stepper};
+use tessera_engine::{Linear, PathSeg, PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row};
+
+const SAMPLE_CFG: &str = concat!(
+    r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41","image_token_id":129264,"#,
+    r#""text_config":{"vocab_size":129280,"hidden_size":5120,"moe_intermediate_size":2304,"#,
+    r#""num_hidden_layers":40,"num_attention_heads":64,"head_dim":512,"qk_rope_head_dim":64,"#,
+    r#""q_lora_rank":1280,"o_lora_rank":1024,"o_groups":8,"swiglu_limit":10.0,"rms_norm_eps":1e-20,"#,
+    r#""rope_theta":10000,"compress_rope_theta":160000,"rope_scaling":{"rope_type":"yarn","factor":16,"#,
+    r#""beta_fast":32,"beta_slow":1,"original_max_position_embeddings":65536},"n_routed_experts":384,"#,
+    r#""n_shared_experts":1,"num_experts_per_tok":6,"norm_topk_prob":true,"routed_scaling_factor":1.5,"#,
+    r#""sliding_window":128,"compress_ratios":[0,0,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,1,1,1,1,1,1,1,"#,
+    r#"1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0],"kv_source_layer_ids":[2,8,14,20],"#,
+    r#""index_source_layer_ids":[2,8,14,20,24,28,32,36],"index_n_heads":32,"index_head_dim":128,"#,
+    r#""index_topk":512,"candidate_source_layer_id":20,"candidate_topk_blocks":2048,"candidate_block_size":8,"#,
+    r#""hc_mult":4,"hc_sinkhorn_iters":20,"hc_eps":1e-6,"engram_layer_ids":[1,14],"#,
+    r#""engram_num_embeddings":[384006168,384016682],"engram_max_ngram_size":4,"engram_vocab_size":16000000,"#,
+    r#""engram_n_heads":8,"engram_head_dim":256,"engram_pad_token_id":2,"engram_compressed_vocab_size":99092},"#,
+    r#""vision_config":{"model_type":"deepseek_v41_vision","num_hidden_layers":32,"hidden_size":1024,"#,
+    r#""num_attention_heads":16,"intermediate_size":2816,"patch_size":14,"rope_theta":10000,"#,
+    r#""downsample_ratio":3,"max_image_tokens":1024,"min_pixels":295936,"max_wh_ratio":null}}"#,
+);
+
+fn vis_slices() -> Vec<Slice> {
+    let sl = |n: &str, s: &[usize]| Slice {
+        name: n.into(),
+        shape: s.to_vec(),
+        stored: Stored::BF16,
+    };
+    let mut out = vec![
+        sl("vision.patch_embed.proj.weight", &[1024, 588]),
+        sl("vision.patch_embed.proj.bias", &[1024]),
+        sl("vision.norm.weight", &[1024]),
+        sl("aligner.w1.weight", &[5120, 9216]),
+        sl("aligner.w1.bias", &[5120]),
+        sl("aligner.w2.weight", &[5120, 5120]),
+        sl("aligner.w2.bias", &[5120]),
+        sl("image_start", &[5120]),
+        sl("image_end", &[5120]),
+        sl("image_newline", &[5120]),
+    ];
+    for l in 0..32 {
+        for (k, s) in [
+            ("norm1.weight", &[1024][..]),
+            ("attn.wqkv.weight", &[3072, 1024]),
+            ("attn.wqkv.bias", &[3072]),
+            ("attn.wo.weight", &[1024, 1024]),
+            ("attn.wo.bias", &[1024]),
+            ("norm2.weight", &[1024]),
+            ("mlp.w1.weight", &[5632, 1024]),
+            ("mlp.w2.weight", &[1024, 2816]),
+        ] {
+            out.push(sl(&format!("vision.blocks.{l}.{k}"), s));
+        }
+    }
+    out
+}
+
+#[test]
+fn ds41_rules_match() {
+    assert_eq!(spot(SAMPLE_CFG).unwrap().name, "ds41");
+    let cfg = parse_config(SAMPLE_CFG, [2, 128]).unwrap();
+    assert_eq!(cfg.stack.layers, 40);
+    assert_eq!(cfg.engram.as_ref().unwrap().layers, vec![1, 14]);
+    let sm = Config::ds41_small();
+    let mut mm = sm.clone();
+    mm.multimodal = true;
+    for (c, rot, g) in [
+        (&sm, false, stepper::<Moe>(&sm)),
+        (&sm, true, stepper::<RotatedMoe>(&sm)),
+        (&mm, false, stepper::<Moe>(&mm)),
+        (&mm, true, stepper::<RotatedMoe>(&mm)),
+    ] {
+        let mut exp: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+        let mut got: Vec<String> = rules(c, rot).into_iter().map(|(k, _)| k).collect();
+        exp.sort();
+        got.sort();
+        assert_eq!(got, exp);
+    }
+    let mock = FloatOffer {
+        slices: vec![],
+        floats: HashMap::new(),
+    };
+    let offer = Ds41Offer::with_rope(Box::new(mock), &sm);
+    assert_eq!(offer.floats("__ds41.yarn_cos").unwrap().len(), 64);
+    assert_eq!(
+        offer
+            .packed_rows("__ds41.yarn_cos_r2", (1, 1))
+            .unwrap()
+            .len(),
+        16
+    );
+}
+
+#[test]
+fn ds41_vision_check() {
+    let vcfg = parse_keys(SAMPLE_CFG, |k| VisionConfig::read(k, 0))
+        .unwrap()
+        .unwrap();
+    assert!(
+        tessera_engine::registries::find(&tessera_bundle_core::VISION_LOADERS, "ds41").is_some()
+    );
+    assert_eq!(vcfg, VisionConfig::ds41_flash(1024));
+    let g_rel = vision_program::<Linear>(&vcfg);
+    let claims = resolve(&g_rel, &vis_slices(), &[&vision_rules(32)]).unwrap();
+    assert_eq!(
+        (claims.len(), claims[0].name.as_str()),
+        (263, "vision.patch_embed.proj.weight")
+    );
+}
+
+#[test]
+fn engram_dead_token() {
+    let dir = tessera_testkit::Scratch::new("ds41-dead-ple");
+    let path = dir.join("ple.bin");
+    let data: Vec<u8> = (0..31usize)
+        .flat_map(|r| (r as f32).to_le_bytes())
+        .collect();
+    std::fs::File::create(&path)
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+    let mut map: Vec<i32> = (0..16).collect();
+    map[9] = -1;
+    let tbl = PleTable {
+        shards: vec![PleShard::new(path, 0, 31)],
+        format: PleRowFormat::F32,
+        multipliers: vec![3, 5, 7],
+        offsets: vec![0, 0],
+        vocab_sizes: vec![31, 31],
+        token_map: Some(map),
+        row_dim: None,
+        cache_rows: None,
+        trellis: None,
+    };
+    let cfg = PleConfig {
+        tables: vec![tbl],
+        pad_token: 2,
+        stop_at_eos: false,
+        row_dim: 1,
+        cache_rows: 64,
+    };
+    let mut store = PleStore::open(cfg).unwrap();
+    let rows: Vec<Row> = [4u32, 9, 5, 6, 7]
+        .iter()
+        .enumerate()
+        .map(|(p, &t)| Row {
+            slot: 0,
+            position: p as u32,
+            token: t,
+        })
+        .collect();
+    let got = store.fill(&rows, 5).unwrap().floats().unwrap().to_vec();
+    let h = |a: i64, b: i64, c: i64| {
+        let m2 = (a * 3) ^ (b * 5);
+        [
+            m2.rem_euclid(31) as f32,
+            (m2 ^ (c * 7)).rem_euclid(31) as f32,
+        ]
+    };
+    let want: Vec<f32> = [h(4, 2, 2), h(2, 2, 2), h(5, 2, 2), h(6, 5, 2), h(7, 6, 5)]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(got, want);
+}

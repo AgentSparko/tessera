@@ -2,7 +2,7 @@
 
 use crate::dims::{DimExpr, DimName};
 use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, View};
 use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
 use crate::stages::Stage;
@@ -45,6 +45,11 @@ fn gathered(
     if let Some(found) = found {
         return (NodeId(found as u32), false);
     }
+    let wire = if g.node(from).ty.dtype == DType::U32 {
+        Some(DType::F32)
+    } else {
+        wire
+    };
     let node = Node {
         op,
         args: vec![from],
@@ -92,6 +97,11 @@ fn attn_own(g: &Graph, r: &Region) -> AttnOwn {
             Op::Compact(_) => return AttnOwn::None,
             Op::Append(k) => {
                 if g.kept[*k as usize].placement != Placement::Replicated {
+                    return AttnOwn::None;
+                }
+            }
+            Op::CacheComp(c) => {
+                if g.kept[c.kept as usize].placement != Placement::Replicated {
                     return AttnOwn::None;
                 }
             }
@@ -439,12 +449,20 @@ fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
 
 /// Sums over rows scatter. Readers of all rows gather.
 pub fn own_rows(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, false)
+    own_rows_with(g, false, false)
 }
 
 /// Row ownership with replicated-cache attention run on owned rows.
 pub fn own_rows_attn(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, true)
+    own_rows_with(g, true, true).or_else(|e| {
+        let o = own_rows_with(g, false, true)?;
+        let hit = o
+            .weights
+            .iter()
+            .zip(&g.weights)
+            .any(|(a, b)| a.ty.placement != b.ty.placement);
+        if hit { Ok(o) } else { Err(e) }
+    })
 }
 
 /// Whether node `at` sits inside a row-owned attention region.
@@ -456,7 +474,163 @@ fn in_owned_attn(g: &Graph, at: usize, owned_attn: &[bool]) -> bool {
         .any(|(ri, r)| owned_attn[ri] && r.start.0 <= at && at < r.end.0)
 }
 
-fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
+/// Replicates column-sharded PLE matmul weights and drops their gathers.
+fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>) {
+    let mut from_ple = vec![false; g.nodes.len()];
+    let mut readers = vec![Vec::new(); g.nodes.len()];
+    let mut w_nodes = vec![Vec::new(); g.weights.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        for &a in &n.args {
+            readers[a.0 as usize].push(i);
+        }
+        if let Some(w) = weight_of(g, NodeId(i as u32)) {
+            w_nodes[w as usize].push(i);
+        }
+        if let Op::Input { entry, port } = n.op {
+            let p = &g.entries[entry as usize].inputs[port as usize];
+            from_ple[i] = p.role == Role::Ple
+                && n.ty.placement == Placement::Replicated
+                && n.ty.dtype.is_float()
+                && n.ty.rank() == 2;
+        } else if matches!(n.op, Op::View(_)) {
+            from_ple[i] = n.args.first().is_some_and(|a| from_ple[a.0 as usize]);
+        }
+    }
+    let join = Op::Row(Row(vec![Stage::AllGather]));
+    let mut is_out = vec![false; g.nodes.len()];
+    for o in g.entries.iter().flat_map(|e| &e.outputs) {
+        is_out[o.node.0 as usize] = true;
+    }
+    let (mut drop, mut dropped) = (vec![false; g.nodes.len()], false);
+    for (w, wns) in w_nodes.iter().enumerate() {
+        if g.weights[w].ty.placement != Placement::split(0) || wns.is_empty() {
+            continue;
+        }
+        let (mut gathers, mut ok) = (Vec::new(), true);
+        'w: for &wn in wns {
+            for &u in &readers[wn] {
+                if weight_of(g, NodeId(u as u32)) == Some(w as u32) {
+                    continue;
+                }
+                let n = &g.nodes[u];
+                let ple_mm = n.op == Op::Matmul
+                    && n.args[1].0 as usize == wn
+                    && from_ple[n.args[0].0 as usize]
+                    && !is_out[u];
+                let rs = &readers[u];
+                if !ple_mm || rs.len() != 1 || g.nodes[rs[0]].op != join {
+                    ok = false;
+                    break 'w;
+                }
+                gathers.push(rs[0]);
+            }
+        }
+        if ok && !gathers.is_empty() {
+            g.weights[w].ty.placement = Placement::Replicated;
+            wns.iter()
+                .for_each(|&wn| g.nodes[wn].ty.placement = Placement::Replicated);
+            gathers.into_iter().for_each(|ag| drop[ag] = true);
+            dropped = true;
+        }
+    }
+    if dropped {
+        compact(g, &drop, owned_attn);
+    }
+}
+
+/// Slices `Role::Ple` inputs after `ReduceScatter` when weights replicate.
+fn own_ple_inputs(g: &mut Graph) {
+    let Some(first_rs) = g
+        .nodes
+        .iter()
+        .position(|n| matches!(&n.op, Op::Row(r) if r.0.contains(&Stage::ReduceScatter)))
+    else {
+        return;
+    };
+    let mut i = 0;
+    while i < g.nodes.len() {
+        let Op::Input { entry, port } = g.nodes[i].op else {
+            i += 1;
+            continue;
+        };
+        let is_ple = g
+            .entries
+            .get(entry as usize)
+            .and_then(|e| e.inputs.get(port as usize))
+            .is_some_and(|p| p.role == Role::Ple);
+        let ty = &g.nodes[i].ty;
+        if !is_ple
+            || ty.placement != Placement::Replicated
+            || !ty.dtype.is_float()
+            || ty.rank() != 2
+            || matches!(
+                ty.shape.0[0],
+                DimExpr::Const(_) | DimExpr::Dim(DimName::Picks)
+            )
+        {
+            i += 1;
+            continue;
+        }
+        let id = NodeId(i as u32);
+        let first_use = g
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, n)| n.args.contains(&id))
+            .map(|(u, _)| u);
+        if !first_use.is_some_and(|u| u > first_rs) {
+            i += 1;
+            continue;
+        }
+        let mut from_ple = vec![false; g.nodes.len()];
+        from_ple[i] = true;
+        let mut ok = true;
+        for (u, n) in g.nodes.iter().enumerate().skip(i + 1) {
+            if matches!(n.op, Op::View(_)) && from_ple[n.args[0].0 as usize] {
+                from_ple[u] = true;
+            } else if n.op == Op::Matmul
+                && from_ple[n.args[0].0 as usize]
+                && g.node(n.args[1]).ty.placement != Placement::Replicated
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            i += 1;
+            continue;
+        }
+        let node = Node {
+            op: own_op(),
+            args: vec![id],
+            ty: g.nodes[i].ty.clone(),
+            numerics: None,
+        };
+        let new = NodeId((i + 1) as u32);
+        open(g, new, node);
+        for r in &mut g.regions {
+            if r.end.0 == new.0 + 1 && r.start < new {
+                r.end = new;
+            }
+        }
+        for n in &mut g.nodes[i + 2..] {
+            n.args
+                .iter_mut()
+                .filter(|a| **a == id)
+                .for_each(|a| *a = new);
+        }
+        for ri in 0..g.regions.len() {
+            let (start, end) = (g.regions[ri].start, g.regions[ri].end);
+            if end.0 as usize > i + 1 {
+                g.regions[ri].inputs = g.reads(start, end);
+            }
+        }
+        i += 2;
+    }
+}
+
+fn own_rows_with(g: &Graph, attn: bool, ple: bool) -> Result<Graph, VerifyError> {
     let mut out = g.clone();
     let mut wire = None;
     for n in &out.nodes {
@@ -466,11 +640,14 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             wire = wire.or(n.numerics.and_then(|num| num.wire));
         }
     }
-    let owned_attn = if attn {
+    let mut owned_attn = if attn {
         unshard_attn(&mut out)
     } else {
         vec![false; out.regions.len()]
     };
+    if ple {
+        unshard_ple_matmuls(&mut out, &mut owned_attn);
+    }
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op
             && n.ty.rank() >= 2
@@ -481,6 +658,7 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             }
         }
     }
+    own_ple_inputs(&mut out);
     let mut at = 0;
     while at < out.nodes.len() {
         if enter_regions(&mut out, at, wire, &owned_attn)
@@ -489,11 +667,20 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             continue;
         }
         let retyped = retype_node(&mut out, at);
-        let bad_int = retyped.is_ok()
-            && owned(&out, NodeId(at as u32))
-            && !out.nodes[at].ty.dtype.is_float()
-            && !in_owned_attn(&out, at, &owned_attn);
-        if retyped.is_ok() && !bad_int {
+        let owned_u32 = out.nodes[at].ty.dtype == DType::U32
+            && matches!(
+                out.nodes[at].op,
+                Op::SparseIndex(s) if s.ragged
+            )
+            || (out.nodes[at].ty.dtype == DType::U32
+                && matches!(out.nodes[at].op, Op::View(View::Slice { axis, .. }) if axis > 0));
+        let bad_own = retyped.is_ok()
+            && !in_owned_attn(&out, at, &owned_attn)
+            && ((owned(&out, NodeId(at as u32))
+                && !out.nodes[at].ty.dtype.is_float()
+                && !owned_u32)
+                || matches!(out.nodes[at].ty.placement, Placement::Owned { axis } if axis != 0));
+        if retyped.is_ok() && !bad_own {
             at += 1;
             continue;
         }

@@ -25,9 +25,9 @@ pub use dims::{Dim, DimExpr, DimName, Shape, Size, same_text};
 pub use infer::{ErrorKind, TypeError, infer};
 pub use json::{FormatError, VERSION};
 pub use node::{
-    Act, Attend, CalibTap, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Hca, Mask,
-    Node, NodeId, Op, Output, Pairs, PathSeg, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm,
-    View, Weight, erf,
+    Act, Attend, CacheComp, CalibTap, Composite, Conv, Delta, DualAttend, Entry, EntryKind, Graph,
+    GroupIndex, Hca, Mask, Node, NodeId, Op, Output, Pairs, PathSeg, PoolKv, Port, Qsa, QsaMrope,
+    Region, Role, Row, Select, SparseIndex, Ssm, View, Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};
 pub use overlay::{GraphOverlay, apply_overlays};

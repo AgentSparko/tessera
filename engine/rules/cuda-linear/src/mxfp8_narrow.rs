@@ -246,22 +246,31 @@ fn is_epi(term: &Term) -> bool {
     matches!(term, Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_)))
 }
 
-fn feeds_epilogue(tree: &Tree, t: T) -> bool {
-    let mut r = ((t.0 + 1)..tree.len() as u32)
-        .map(T)
-        .filter(|&u| tree.node(u).args.contains(&t));
-    !tree.root(t) && matches!((r.next(), r.next()), (Some(u), None) if is_epi(&tree.node(u).term))
+pub(crate) fn feeds_epilogue(tree: &Tree, t: T) -> bool {
+    if tree.root(t) {
+        return false;
+    }
+    let users = tree.users(t);
+    let Some(&u) = users.first() else {
+        return false;
+    };
+    users.iter().all(|&v| v == u) && is_epi(&tree.node(u).term)
 }
 
-fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<Vec<(T, T, usize)>> {
-    let (base, cmp) = (head.x_t.0 + 1, tree.compute_at(at));
-    let is_sib = |id: u32| {
-        let (t, n) = (T(id), tree.node(T(id)));
+pub(crate) fn find_multi_group(
+    tree: &Tree,
+    at: T,
+    head: &MatmulSite,
+    w: usize,
+) -> Option<Vec<(T, T, usize)>> {
+    let cmp = tree.compute_at(at);
+    let is_sib = |t: T| {
+        let n = tree.node(t);
         if n.term != Term::Op(Op::Matmul) || n.args.first() != Some(&head.x_t) {
             return None;
         }
         let s = match_matmul_with(tree, t, mx8_weight, 256)?;
-        (s.m == 1
+        (s.m == head.m
             && s.n > 0
             && s.n.is_multiple_of(w)
             && s.form.name() == head.form.name()
@@ -269,39 +278,50 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
             && tree.compute_at(t) == cmp)
             .then_some((t, s.w_t, s.n))
     };
-    let mut raw: Vec<_> = (base..at.0).filter_map(is_sib).collect();
-    if raw.is_empty() {
-        return None;
-    }
-    raw.push((at, head.w_t, head.n));
-    raw.extend(((at.0 + 1)..tree.len() as u32).filter_map(is_sib));
-    let mut slot = vec![u32::MAX; tree.len() - base as usize];
-    for (i, &(t, _, _)) in raw.iter().enumerate() {
-        slot[(t.0 - base) as usize] = i as u32;
-    }
-    let mut meta = vec![(u32::MAX, 0u8, false); raw.len()];
-    for id in base..tree.len() as u32 {
-        for &a in &tree.node(T(id)).args {
-            if a.0 >= base && slot[(a.0 - base) as usize] != u32::MAX {
-                let m = &mut meta[slot[(a.0 - base) as usize] as usize];
-                if m.0 == u32::MAX {
-                    (m.0, m.1) = (id, 1);
-                } else if m.0 != id {
-                    m.1 = 2;
-                }
+    let mut raw = Vec::new();
+    let mut prev = None;
+    let mut has_before = false;
+    for &t in tree.users(head.x_t) {
+        if Some(t) == prev {
+            continue;
+        }
+        prev = Some(t);
+        if t == at {
+            if !has_before {
+                return None;
             }
+            raw.push((at, head.w_t, head.n));
+        } else if let Some(s) = is_sib(t) {
+            if t.0 < at.0 {
+                has_before = true;
+            }
+            raw.push(s);
         }
     }
-    for &(o, _) in &tree.outputs {
-        if o.0 >= base && slot[(o.0 - base) as usize] != u32::MAX {
-            meta[slot[(o.0 - base) as usize] as usize].2 = true;
-        }
+    if !has_before {
+        return None;
     }
     let sibs: Vec<_> = raw
         .into_iter()
-        .zip(meta)
-        .filter(|&((t, _, _), (f, r, _))| tree.root(t) || r != 1 || !is_epi(&tree.node(T(f)).term))
-        .map(|((t, wt, n), (f, _, o))| (t, wt, n, f, o))
+        .filter_map(|(t, wt, n)| {
+            let users = tree.users(t);
+            let first = users.first().map_or(u32::MAX, |u| u.0);
+            let distinct = match users {
+                [] => 0u8,
+                [u, rest @ ..] => {
+                    if rest.iter().all(|v| v == u) {
+                        1
+                    } else {
+                        2
+                    }
+                }
+            };
+            if !tree.root(t) && distinct == 1 && is_epi(&tree.node(T(first)).term) {
+                return None;
+            }
+            let is_o = tree.outputs.iter().any(|(o, _)| *o == t);
+            Some((t, wt, n, first, is_o))
+        })
         .collect();
     let mut av: Vec<usize> = Vec::with_capacity(2);
     for (hi, &(t, wt, n, f, is_o)) in sibs.iter().enumerate() {
@@ -318,7 +338,7 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
             let ok = tot.is_some_and(|m| {
                 m >= MIN_MULTI_N
                     && m / w <= i32::MAX as usize
-                    && check_bounds(1, m, head.k).is_some()
+                    && check_bounds(head.m, m, head.k).is_some()
             });
             if t == at {
                 let mut g = vec![(t, wt, n)];

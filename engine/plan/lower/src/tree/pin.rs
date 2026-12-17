@@ -40,6 +40,7 @@ pub(super) fn pinned_form(
         Pin::Prob => Some(Site::Softmax),
         Pin::Residual if routed => Some(Site::Router),
         Pin::Residual => Some(Site::Residual),
+        Pin::Router if in_moe && matches!(op, Op::Mix(_)) => Some(Site::Residual),
         Pin::Router => Some(Site::Router),
         Pin::Attention => Some(Site::Attention),
         Pin::Matmul => Some(Site::Matmul),
@@ -301,18 +302,26 @@ pub(super) fn kept_forms<'a>(
         });
     }
     for (i, n) in g.nodes.iter().enumerate() {
-        if let Op::Append(k) = n.op
-            && g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float())
-        {
-            let p = pins_for(i, base_pins, labels, spotted);
-            let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
-                kept_quant(mla_int4, k, p.kept)
-            } else {
-                p.kept
-            };
-            if let Some(slot) = forms.get_mut(k as usize) {
-                *slot = form;
+        match n.op {
+            Op::Append(k) | Op::CacheComp(tessera_graph::CacheComp { kept: k, .. })
+                if g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float()) =>
+            {
+                let p = pins_for(i, base_pins, labels, spotted);
+                let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
+                    kept_quant(mla_int4, k, p.kept)
+                } else {
+                    p.kept
+                };
+                if let Some(slot) = forms.get_mut(k as usize) {
+                    *slot = form;
+                }
             }
+            Op::PoolKv(tessera_graph::PoolKv { state: Some(k), .. }) => {
+                if let Some(slot) = forms.get_mut(k as usize) {
+                    *slot = crate::form::F32_FORM;
+                }
+            }
+            _ => {}
         }
     }
     forms
@@ -556,6 +565,9 @@ pub(super) fn lower_row(
         let stage_role = is_last.then_some(role).flatten();
         let masked = keep_from.is_some_and(|k| orig_idx >= k);
         let keep_f32 = masked || (is_last && role_clash);
+        let moe_stage = in_moe
+            && !(matches!(stage, Stage::Add)
+                && (is_moe_mix(tree, cur) || op_t.is_some_and(|t| is_moe_mix(tree, t))));
         let stage_form = match n.ty.dtype.is_float() {
             true if exact
                 || keep_f32
@@ -565,7 +577,7 @@ pub(super) fn lower_row(
             {
                 F32_FORM
             }
-            true => pinned_form(pins, &n.op, Some(stage), stage_role, in_moe),
+            true => pinned_form(pins, &n.op, Some(stage), stage_role, moe_stage),
             false => tessera_codegen::form::of(n.ty.dtype),
         };
         let stage_form = fit_align(stage_form, &cur_sh, stage_split, n.ty.dtype.is_float(), i)?;
@@ -620,4 +632,126 @@ fn align_owned_op(
         *cur_owned = true;
     }
     Some(ta)
+}
+
+/// Sliding-window span for a pure bounded-window append, if any.
+fn ring_append_window(g: &Graph, op: &Op) -> Option<usize> {
+    let Op::Append(index) = *op else { return None };
+    let mut max_back: Option<usize> = None;
+    for n in &g.nodes {
+        for (pos, a) in n.args.iter().enumerate() {
+            if g.nodes[a.0 as usize].op == Op::Append(index) {
+                let b = own::ring_read_back(&n.op, pos)?;
+                max_back = Some(max_back.map_or(b, |m| m.max(b)));
+            }
+        }
+    }
+    Some(max_back? + 1)
+}
+
+/// Kept-mutating nodes in `full` that are not pure sliding-ring appends.
+pub(super) fn early_keeps(g: &Graph, full: &[bool]) -> Vec<usize> {
+    (0..g.nodes.len())
+        .filter(|&i| {
+            full[i] && g.nodes[i].op.keeps() && ring_append_window(g, &g.nodes[i].op).is_none()
+        })
+        .collect()
+}
+
+/// Full-depth tail tokens required before `Wants::EARLY` is exact.
+pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
+    let Some(e) = g.entries.get(entry) else {
+        return 0;
+    };
+    let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
+    let full = if all.is_empty() {
+        entry_owned(g, entry)
+    } else {
+        super::needed(g, &all)
+    };
+    let roots = early_keeps(g, &full);
+    if roots.is_empty() {
+        return 0;
+    }
+    let early = super::needed(g, &roots);
+    let (mut tail, mut omitted) = (0usize, false);
+    for i in 0..g.nodes.len() {
+        if !full[i] || early[i] || !g.nodes[i].op.keeps() {
+            continue;
+        }
+        let Some(w) = ring_append_window(g, &g.nodes[i].op) else {
+            return 0;
+        };
+        tail = tail.saturating_add(w.saturating_sub(1));
+        omitted = true;
+    }
+    if omitted { tail.saturating_add(1) } else { 0 }
+}
+
+/// Whether `t` is a routed MoE `Op::Mix` through view wrappers.
+fn is_moe_mix(tree: &Tree, mut t: T) -> bool {
+    loop {
+        match tree.node(t).term {
+            Term::Op(Op::Mix(_)) => return true,
+            Term::Op(Op::View(View::Slice { .. } | View::Reshape(_))) => t = tree.node(t).args[0],
+            _ => return false,
+        }
+    }
+}
+
+/// Roots inside a cover at `t`. `None` if one leaks.
+pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
+    let args = &tree.node(t).args;
+    if writes.is_empty() && args.iter().all(|a| tree.leaf(*a) || reads.contains(a)) {
+        return Some(Vec::new());
+    }
+    if writes.iter().any(|w| *w != t && w.0 >= t.0) {
+        return None;
+    }
+    let inside = tree.inside_with(t, reads, writes);
+    let (mut absorbed, mut kept) = (Vec::new(), Vec::new());
+    for n in inside.iter().copied().rev().filter(|&n| n != t) {
+        let us = tree.users(n);
+        if writes.contains(&n) {
+            let early = |u: &T| u.0 > n.0 && u.0 < t.0 && (!inside.contains(u) || kept.contains(u));
+            let is_map = |u: T| matches!(&tree.node(u).term, Term::Stage(s) if super::map_stage(s).is_some());
+            let ch = |&u: &T| u.0 > t.0 && tree.node(u).args.contains(&t) && is_map(u);
+            if us.iter().any(early) || (tree.joins(n) && us.iter().any(ch)) {
+                return None;
+            }
+            absorbed.push(n);
+            continue;
+        }
+        let ok = |m: &&T| !kept.contains(m) && inside.contains(m);
+        let view = matches!(
+            tree.node(n).term,
+            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+        );
+        if us.iter().filter(ok).count() == tree.readers[n.0 as usize] as usize {
+            absorbed.extend(tree.root(n).then_some(n));
+        } else if !tree.output(n) && view {
+            kept.push(n);
+        } else {
+            return None;
+        }
+    }
+    absorbed.reverse();
+    Some(absorbed)
+}
+
+/// Builds CSR offsets and targets mapping nodes to direct consumers.
+pub(super) fn build_users(nodes: &[super::Node], counts: &[u32]) -> (Vec<u32>, Vec<T>) {
+    let mut off = Vec::with_capacity(nodes.len() + 1);
+    off.push(0);
+    for &c in counts {
+        off.push(off[off.len() - 1] + c);
+    }
+    let (mut cur, mut dst) = (off.clone(), vec![T(0); *off.last().unwrap() as usize]);
+    for (i, n) in nodes.iter().enumerate() {
+        for a in &n.args {
+            let s = &mut cur[a.0 as usize];
+            (dst[*s as usize], *s) = (T(i as u32), *s + 1);
+        }
+    }
+    (off, dst)
 }

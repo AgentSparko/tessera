@@ -13,7 +13,7 @@ template <u32 NT>
 TESSERA_FN void mv_swiglu_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w_gate,
                               const u8* __restrict__ w_up, mma::y_t* __restrict__ out,
                               float* __restrict__ part, u32* __restrict__ cnt,
-                              u32 m, u32 n, u32 k, u32 ks) {
+                              u32 m, u32 n, u32 k, u32 ks, float clamp_lim) {
     constexpr u32 M_PAD = NT * 8u;
     constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0);
     __shared__ MvSmem<M_PAD, ONE_CH> sm; __shared__ u32 is_last;
@@ -47,6 +47,12 @@ TESSERA_FN void mv_swiglu_run(const mma::x_t* __restrict__ x, const u8* __restri
 #if (MV_SG_MID_BF16 & 1)
             gv = mv_r_bf16(gv);
 #endif
+            if (clamp_lim > 0.0f) {
+                gv = fminf(gv, clamp_lim);
+#if (MV_SG_MID_BF16 & 8)
+                gv = mv_r_bf16(gv);
+#endif
+            }
             float sg = gv / (1.0f + expf(-gv));
 #if (MV_SG_MID_BF16 & 2)
             sg = mv_r_bf16(sg);
@@ -54,13 +60,19 @@ TESSERA_FN void mv_swiglu_run(const mma::x_t* __restrict__ x, const u8* __restri
 #if (MV_SG_MID_BF16 & 4)
             uv = mv_r_bf16(uv);
 #endif
+            if (clamp_lim > 0.0f) {
+                uv = fmaxf(fminf(uv, clamp_lim), -clamp_lim);
+#if (MV_SG_MID_BF16 & 16)
+                uv = mv_r_bf16(uv);
+#endif
+            }
             mma::store_y(out, u64(tr) * u64(n) + u64(gc), sg * uv);
         }
     }
 }
 #endif
 }  // namespace
-#define MV_SG_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w_gate, const u8* __restrict__ w_up, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((mv_swiglu_run<NT>(x, w_gate, w_up, out, part, cnt, m, n, k, ks)), ((void)x, (void)w_gate, (void)w_up, (void)out, (void)m, (void)n, (void)k, (void)ks, (void)part, (void)cnt)); }
+#define MV_SG_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w_gate, const u8* __restrict__ w_up, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks, float* __restrict__ part, u32* __restrict__ cnt, float clamp_lim) { MV_BODY((mv_swiglu_run<NT>(x, w_gate, w_up, out, part, cnt, m, n, k, ks, clamp_lim)), ((void)x, (void)w_gate, (void)w_up, (void)out, (void)m, (void)n, (void)k, (void)ks, (void)part, (void)cnt, (void)clamp_lim)); }
 MV_SG_DEF(cuda_mxfp8_verify_swiglu_m8, 1u, MV_SK_M8_BLK)
 MV_SG_DEF(cuda_mxfp8_verify_swiglu_m16, 2u, MV_SK_M16_BLK)
 #undef MV_SG_DEF

@@ -899,32 +899,26 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         self.kv.download(self.ctx, &self.base, p, g, dst)
     }
-
     fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
         self.kv.upload(self.ctx, &mut self.base, p, g, src)
     }
-
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         self.check_ready()?;
         let ok = self.kv.open(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
         Ok(ok)
     }
-
     fn take_host_kv(&mut self) -> Option<SavedKv> {
         self.kv.take()
     }
-
     fn stash_host_kv(&mut self, pool: Option<SavedKv>) {
         self.kv.stash(pool);
     }
-
     fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
         self.check_ready()?;
         self.kv.copy(&self.base.held, &self.base.plan, kind, p)
     }
-
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.check_ready()?;
         if !save {
@@ -933,38 +927,36 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
         crate::kv::save_dev_state(self.ctx, &self.base.plan, slot, snap, &mut self.snaps, ptr)
     }
-
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
         let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
         crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, ptr)
     }
-
     fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
         crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps)
     }
-
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps);
     }
-
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         self.run_tap_stage(op)
     }
-
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         self.stash_frame(spans)
     }
-
     fn restore_spans(&mut self, token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> {
         self.restore_frame(token, spans)
     }
-
     fn clear_stash(&mut self) {
         self.stash.clear();
     }
     fn trim_caches(&mut self) -> Result<(), Error> {
         self.trim_caches_with(None)
+    }
+    fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
+        Ok(self
+            .unified_excess()
+            .and_then(|e| self.apply_unified_excess(e)))
     }
     fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
         if !self.has_cache_pressure(has_plans) {

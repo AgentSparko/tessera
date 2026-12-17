@@ -314,7 +314,7 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_argmax_pair
             out[dst] = dm_maybe_bf16(best, val_bf16);
             out[dst + 1ull] = static_cast<float>(first + arg);
         } else {
-            out[dst] = 0.0f;
+            out[dst] = DM_NEG_INF;
             out[dst + 1ull] = static_cast<float>(whole);
         }
     }
@@ -419,7 +419,7 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_reduce_pair
             out[dst] = dm_maybe_bf16(best, (flags & 2u) != 0u);
             out[dst + 1ull] = static_cast<float>(first + arg);
         } else {
-            out[dst] = 0.0f;
+            out[dst] = DM_NEG_INF;
             out[dst + 1ull] = static_cast<float>(whole);
         }
     }

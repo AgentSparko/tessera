@@ -490,6 +490,7 @@ impl Lowerer<'_, '_> {
             }
             Intrinsic::Erf => math(self, "erf")?,
             Intrinsic::Log => math(self, "log")?,
+            Intrinsic::Log1p => math(self, "log1p")?,
             Intrinsic::Cos => math(self, "cos")?,
             Intrinsic::Sin => math(self, "sin")?,
             Intrinsic::Max => {

@@ -1,7 +1,7 @@
 //! Thin `Drafter` runtime glue for two-pass cached-KV beam expansion.
 
-use crate::speculate::{DraftOut, Drafter};
-use tessera_engine_hooks::gumbel::conf_lps;
+use crate::speculate::{DraftOut, Drafter, VARY};
+use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps};
 use tessera_engine_hooks::{Error, context_bucket};
 use tessera_graph::Role;
 use tessera_interp::Tensor;
@@ -23,6 +23,141 @@ impl Drafter {
     /// Whether two-pass cached-KV beam-tree drafting is active.
     pub fn beam_enabled(&self) -> bool {
         self.beam.enabled()
+    }
+
+    /// Whether this drafter graph includes an Entry-1 cached-KV pass.
+    pub fn has_cached(&self) -> bool {
+        self.beam.has_cached
+    }
+
+    /// Entry-1 output wants matching `draft_wants_for`.
+    pub fn cached_wants_for(&self, any_gumbel: bool, any_greedy: bool) -> Wants {
+        let g = &self.core.graph;
+        if self.selector_k.is_some() {
+            Wants::roles(g, 1, &[Role::Candidates, Role::Taps])
+        } else if any_gumbel && self.has_logits {
+            let mut roles = Vec::with_capacity(3);
+            if any_greedy || self.has_markov {
+                roles.push(Role::Tokens);
+            }
+            if self.has_conf {
+                roles.push(Role::Taps);
+            }
+            roles.push(Role::Logits);
+            Wants::roles(g, 1, &roles)
+        } else if self.has_conf {
+            Wants::roles(g, 1, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::role(g, 1, Role::Tokens)
+        }
+    }
+
+    /// Warms Entry-1 cached-KV plans for batched multi-block chaining.
+    pub fn warm_chain(&mut self, max_picks: usize, with_refill: bool) -> Result<(), Error> {
+        if !self.beam.has_cached {
+            return Ok(());
+        }
+        let wants = self.cached_wants_for(false, true);
+        let cap = max_picks.min(self.core.slots).max(1);
+        let ctx = context_bucket(self.block * 4, self.core.context);
+        let mut picks_list = Vec::new();
+        let mut p = 1usize;
+        while p < cap {
+            picks_list.push(p);
+            p = p.saturating_mul(2);
+        }
+        picks_list.push(cap);
+        for picks in picks_list {
+            let s = cached_sizes(self.core.slots, ctx, picks);
+            let c = &mut self.core;
+            let (plan, _) = c.plans.wanting(&c.graph, 1, wants, &s, &VARY, &c.device)?;
+            c.runner.replan(plan)?;
+            if with_refill {
+                let (rp, _) = c
+                    .plans
+                    .wanting(&c.graph, 1, Wants::NONE, &s, &VARY, &c.device)?;
+                c.runner.replan(rp)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Synchronizes rank 0's chained-slot selection flags across TP ranks.
+    pub fn agree_chain_flags(&mut self, flags: &[u8]) -> Result<Vec<u8>, Error> {
+        let Some(c) = self.comm.as_mut() else {
+            return Ok(flags.to_vec());
+        };
+        let msg = if c.rank() == 0 { flags } else { &[] };
+        let vs = c.exchange(msg).map_err(tessera_run::Error::from)?;
+        let got = vs.first().ok_or(Error::Rows)?;
+        if got.len() != flags.len() {
+            return Err(Error::Rows);
+        }
+        Ok(got.clone())
+    }
+
+    /// Runs Entry 1 (cached-KV) over `(slot, start, seed)` blocks.
+    pub fn run_cached_blocks(
+        &mut self,
+        blocks: &[(u32, usize, &[u32])],
+        wants: Wants,
+        gumbels: &[Option<GumbelKey>],
+    ) -> Result<Vec<DraftOut>, Error> {
+        if blocks.is_empty() || blocks.len() > self.core.slots || !self.beam.has_cached {
+            return Err(Error::Rows);
+        }
+        self.drain_overlap()?;
+        let (picks, block, total) = (blocks.len(), self.block, blocks.len() * self.block);
+        let (mut toks, mut pos, mut slots, mut attend) = (
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+        );
+        let mut max_end = 0usize;
+        for &(slot, start, seed) in blocks {
+            if slot as usize >= self.core.slots || start + block > self.core.context {
+                return Err(Error::RowPlace);
+            }
+            max_end = max_end.max(start + block);
+            let keep = seed.len().min(block);
+            toks.extend_from_slice(&seed[..keep]);
+            toks.extend(std::iter::repeat_n(self.mask_token, block - keep));
+            let end_p = (start + block - 1) as u32;
+            for p in start..start + block {
+                let pu = p as u32;
+                pos.push(pu);
+                slots.push(slot);
+                attend.push(if self.causal { pu } else { end_p });
+            }
+        }
+        let ple = self.ple.fill(self.comm.as_mut(), &toks, total)?;
+        let anchors = self.d2t.anchors(toks.chunks_exact(block).map(|c| c[0]))?;
+        let t = |v| Some(Tensor::u32(vec![total], v));
+        let mut feeds = Vec::with_capacity(8);
+        feeds.extend([
+            t(toks),
+            t(pos.clone()),
+            t(slots.clone()),
+            t(attend),
+            t(pos),
+            t(slots),
+        ]);
+        if let Some(pl) = ple {
+            feeds.push(Some(pl));
+        }
+        if let Some(a) = anchors {
+            feeds.push(Some(a));
+        }
+        let ctx = context_bucket(max_end, self.core.context);
+        let sizes = cached_sizes(self.core.slots, ctx, picks);
+        let out = self.core.exec_entry(1, &feeds, &[], &sizes, wants, true)?;
+        self.last_entry = 1;
+        self.last_wants = wants;
+        if wants == Wants::NONE {
+            return Ok(Vec::new());
+        }
+        self.read_draft_coupled(&out, gumbels)
     }
 
     /// `(pass2_launches, batched_multi_fork_launches, chain_extensions)`.

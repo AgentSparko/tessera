@@ -437,16 +437,17 @@ fn scale_by_one(x: &Tensor, s: &Vector, shape: Vec<DimExpr>) -> Tensor {
     x.reshape(with_one).mul_vector(s).reshape(shape)
 }
 
-fn rope_tail(
+pub fn rope_tail_at(
     x: &Tensor,
     ax: u32,
+    nope: DimName,
     [cos, sin]: [&Tensor; 2],
     [pre, lead]: [&[DimExpr]; 2],
     inv: bool,
 ) -> Tensor {
     let last = pre.len() as u32 + 1;
     let pairs = x
-        .slice(ax, HCA_NOPE, ROPE)
+        .slice(ax, nope, ROPE)
         .reshape(cat(pre, [ROPE_HALF.into(), 2u64.into()]));
     let (even, odd) = (pairs.slice(last, 0u64, 1u64), pairs.slice(last, 1u64, 1u64));
     let c = cos.reshape(cat(lead, [ROPE_HALF.into(), 1u64.into()]));
@@ -454,8 +455,24 @@ fn rope_tail(
     let sign = if inv { 1.0 } else { -1.0 };
     let re = even.mul(&c).add(&odd.mul(&s).scale(sign));
     let ro = odd.mul(&c).add(&even.mul(&s).scale(-sign));
-    x.slice(ax, 0u64, HCA_NOPE)
+    x.slice(ax, 0u64, nope)
         .concat(&re.concat(&ro).reshape(cat(pre, [ROPE.into()])))
+}
+
+pub fn group_out_proj(o: &Tensor, w: &Linear, lead: &[DimExpr], step: bool) -> Tensor {
+    let n_rows = if step { Rows.into() } else { Seqs * Context };
+    let og = o.reshape(vec![n_rows, O_GROUPS.into(), O_GROUP_IN.into()]);
+    let wo = w
+        .stored()
+        .reshape(vec![O_GROUPS.into(), O_RANK.into(), O_GROUP_IN.into()]);
+    og.permute(&[1, 0, 2])
+        .matmul_rows(&wo)
+        .permute(&[1, 0, 2])
+        .reshape(cat(lead, [O_GROUPS * O_RANK]))
+}
+
+fn rope_tail(x: &Tensor, ax: u32, cs: [&Tensor; 2], shapes: [&[DimExpr]; 2], inv: bool) -> Tensor {
+    rope_tail_at(x, ax, HCA_NOPE, cs, shapes, inv)
 }
 
 /// Rotates per-head tails with heads leading so tables broadcast.
@@ -581,20 +598,7 @@ impl Pass<'_> {
     }
 
     fn group_out(&self, o: &Tensor, w: &Linear) -> Tensor {
-        let lead = self.lead([]);
-        let n_rows = if self.step.is_some() {
-            Rows.into()
-        } else {
-            Seqs * Context
-        };
-        let og = o.reshape(vec![n_rows, O_GROUPS.into(), O_GROUP_IN.into()]);
-        let wo = w
-            .stored()
-            .reshape(vec![O_GROUPS.into(), O_RANK.into(), O_GROUP_IN.into()]);
-        og.permute(&[1, 0, 2])
-            .matmul_rows(&wo)
-            .permute(&[1, 0, 2])
-            .reshape(cat(&lead, [O_GROUPS * O_RANK]))
+        group_out_proj(o, w, &self.lead([]), self.step.is_some())
     }
 
     fn hca(&self, l: usize, w: &Hca, [cos_e, sin_e]: [&Embed; 2], h: &Tensor) -> Tensor {

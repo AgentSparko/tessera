@@ -415,3 +415,77 @@ fn hc_down_inject_parity() {
         }
     }
 }
+
+#[test]
+fn decode_multi_lower() {
+    let gb10 = ("sm_121", "GB10", 48usize, 273e9);
+    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
+    for m in [2u64, 3, 4] {
+        for (ns, k, bf16) in [
+            (&[576u64, 576][..], 5120, true),
+            (&[1536, 576], 5120, true),
+            (&[512, 512, 512], 1536, false),
+            (&[512, 512], 2560, true),
+        ] {
+            let ns_got = lower_names(gb10, m, ns, k, bf16, 0);
+            assert!(
+                ns_got.contains(&"cuda_mxfp8_decode_multi"),
+                "m={m} ns={ns:?} k={k} bf16={bf16} -> {ns_got:?}"
+            );
+        }
+    }
+    assert!(lower_names(sm120, 2, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi"));
+    assert!(
+        !lower_names(sm120, 3, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi")
+    );
+    assert!(!lower_names(gb10, 1, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi"));
+}
+
+#[test]
+fn decode_multi_parity() {
+    let Some(s) = cuda_settings() else { return };
+    let mx8 = named("mxfp8").unwrap();
+    for (m, ns, k, bf16) in [
+        (2usize, &[576usize, 576][..], 5120usize, true),
+        (3, &[1536, 576], 5120, true),
+        (4, &[512, 512, 512], 768, true),
+        (3, &[512, 512], 1536, false),
+        (4, &[512, 256, 256], 2048, false),
+    ] {
+        let ns64: Vec<_> = ns.iter().map(|&n| n as u64).collect();
+        let g = proj_graph(&ns64, k as u64, 0);
+        let af: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
+        let cm = if bf16 { Compute::Bf16 } else { Compute::Exact };
+        let mut dev = Device::guess(&s)
+            .pinned(pin_projs(ns.len(), af, mx8))
+            .with_compute(cm);
+        dev.knobs.parse("cuda_mxfp8_decode:max_rows=4").unwrap();
+        let plan = lower(
+            &g,
+            0,
+            &[(Rows, m as u64)],
+            &dev.favoring("cuda_mxfp8_decode_multi"),
+        )
+        .unwrap();
+        assert!(
+            names(&plan).contains(&"cuda_mxfp8_decode_multi"),
+            "m={m} ns={ns:?} -> {:?}",
+            names(&plan)
+        );
+        let mut rng = Noise(4200 + (m + ns[0] + k + ns.len()) as u64);
+        let ws: Vec<_> = ns
+            .iter()
+            .map(|&n| rand_tensor(&mut rng, vec![n, k], 0.25, mx8))
+            .collect();
+        let x = rand_tensor(&mut rng, vec![m, k], 0.5, af);
+        let exp = ref_out(&g, &ws, std::slice::from_ref(&x));
+        let got = gpu_out(plan, &s, &ws.iter().collect::<Vec<_>>(), &[x]);
+        assert_close(
+            &exp,
+            &got,
+            0.9999,
+            if bf16 { 0.2 } else { 1e-3 },
+            &format!("dm {m}x{ns:?}x{k} bf16={bf16}"),
+        );
+    }
+}

@@ -66,7 +66,7 @@ static inline void mr_store_gate(device float *out_gates, ulong idx, float v, ui
 static inline void mr_store_norm_gate(
     device float *out_gates, ulong idx, float sc, float sum, float route_scale,
     uint unit_bf16, uint out_bf16) {
-    float g = sc / sum;
+    float g = (sum == 0.0f) ? 0.0f : (sc / sum);
     if (unit_bf16 != 0u) g = mr_round_bf16(g);
     mr_store_gate(out_gates, idx, g * route_scale, out_bf16);
 }
@@ -546,7 +546,7 @@ static inline void mr_wide_body(
                     out_gates, out_base + tid, sm_sc[tid], sm_v[0],
                     route_scale, unit_bf16, out_bf16);
             } else {
-                out_gates[out_base + tid] = (sm_sc[tid] / sm_v[0]) * route_scale;
+                out_gates[out_base + tid] = ((sm_v[0] == 0.0f) ? 0.0f : (sm_sc[tid] / sm_v[0])) * route_scale;
             }
         }
     }

@@ -73,6 +73,9 @@ impl Drafter {
 
     /// Warms drafter plans across solo, batched, sampled, and deep-context buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
+        if let Some(steps) = self.core.runner.sync_cache_budget()? {
+            self.core.plans.set_max_steps(steps);
+        }
         let _trim = tessera_run::TrimGuard;
         let (block, slots, max_ctx) = (self.block, self.core.slots, self.core.context);
         let max_rows = max_ctx.max(slots * block);

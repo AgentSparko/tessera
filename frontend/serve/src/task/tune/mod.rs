@@ -142,7 +142,14 @@ impl Served {
         let (tune, live, tuner) = match at {
             Some(at) => {
                 let tuner = build_tuner(load, engine, at, draft, &wake, batched);
-                match mode.filter(|_| load.options.ranks.alone()) {
+                let active = match (mode, load.options.ranks.alone()) {
+                    (Some(mode), true) => Some(mode),
+                    (Some(ReloadMode::Retune | ReloadMode::SpecFull), false) if batched => {
+                        Some(ReloadMode::LiveOnly)
+                    }
+                    _ => None,
+                };
+                match active {
                     Some(mode) => {
                         let tuner = Arc::new(tuner.reload_mode(mode));
                         (

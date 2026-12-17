@@ -335,7 +335,7 @@ fn mix_expand_source(k: &MixExpand) -> Source {
 }
 
 /// Strips unshared reshape views above `t`.
-pub(crate) fn strip_reshapes(tree: &Tree, mut t: T) -> T {
+pub fn strip_reshapes(tree: &Tree, mut t: T) -> T {
     while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
         t = tree.node(t).args[0];
     }

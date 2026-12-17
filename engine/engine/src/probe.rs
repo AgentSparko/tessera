@@ -93,7 +93,7 @@ impl Lowering<'_> {
             base,
             self.slots,
             self.context,
-            crate::schedule::ring_chunk(base),
+            crate::schedule::ring_chunk(base, &self.device.knobs),
         );
         let bctx = (bucket_ranks(self.device), cap);
         let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);

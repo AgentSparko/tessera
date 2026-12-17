@@ -288,16 +288,42 @@ impl Engine {
         Ok((ids, taps))
     }
 
+    /// Picks an anchor token and taps for prefill.
+    pub(crate) fn prefill_pick_with(
+        &mut self,
+        rows: &[Row],
+        sampler: &mut tessera_engine_hooks::sample::Sampler,
+    ) -> Result<(u32, tessera_engine_hooks::TapsBuf), Error> {
+        if sampler.greedy() {
+            return self.step_taps_last(rows);
+        }
+        let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
+        let screen = param.temp.is_finite() && self.screened(1);
+        let head = (Head::Full(None), false);
+        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen), None)?;
+        let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
+            Some(ids) => ids[0],
+            None => {
+                let mut logits = self.read_floats(out[0], vocab)?;
+                sampler.weights(&mut logits, None, &[]).draw(param.unit)
+            }
+        };
+        self.report();
+        Ok((anchor, taps.expect("taps were asked for")))
+    }
+
     /// Runs target verify for mixed picks on device.
     pub(crate) fn verify_picks(
         &mut self,
         rows: &[Row],
         picks: &[Pick],
+        on_taps: Option<TapCb<'_>>,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         if picks.iter().all(|p| *p == Pick::Top) {
-            let (ids, taps) = self.launch_with(rows, &all, Head::Full(None), true, peek, None)?;
+            let (ids, taps) =
+                self.launch_with(rows, &all, Head::Full(None), true, peek, on_taps)?;
             return Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")));
         }
         // Greedy and drawn rows stay on device. Host rows download.
@@ -306,7 +332,8 @@ impl Engine {
             && self.screened(reqs.len())
         {
             let vocab = self.vocab.ok_or(Error::Scores)?;
-            let (out, taps) = self.tapped(rows, &all, head, &[Role::Logits], (true, true), None)?;
+            let (out, taps) =
+                self.tapped(rows, &all, head, &[Role::Logits], (true, true), on_taps)?;
             let res = match self.runner.verify_rows(out[0], vocab, &reqs)? {
                 Some(drawn) => VerifyOut::from_all(vocab, picks, drawn),
                 None => VerifyOut::Logits(self.read_floats(out[0], all.len() * vocab)?, vocab),
@@ -316,7 +343,7 @@ impl Engine {
         }
         let any_top = picks.contains(&Pick::Top);
         if host || (any_top && !Wants::top_of_logits(&self.graph, self.full)) {
-            let (logits, vocab, taps) = self.logits_with(rows, &all, true, peek, None)?;
+            let (logits, vocab, taps) = self.logits_with(rows, &all, true, peek, on_taps)?;
             return Ok((
                 VerifyOut::Logits(logits, vocab),
                 taps.expect("taps were asked for"),
@@ -327,7 +354,7 @@ impl Engine {
             true => &[Role::Tokens, Role::Logits],
             false => &[Role::Logits],
         };
-        let (out, taps) = self.tapped(rows, &all, head, roles, (true, false), None)?;
+        let (out, taps) = self.tapped(rows, &all, head, roles, (true, false), on_taps)?;
         let (mut ids, slot) = match any_top {
             true => (self.runner.ids(out[0])?, out[1]),
             false => (Vec::new(), out[0]),

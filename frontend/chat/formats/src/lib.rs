@@ -1,6 +1,7 @@
 //! Built-in reply formats and dialects, one per model family.
 
 tessera_chat::reply_format!("deepseek", include_str!("../deepseek.json"));
+tessera_chat::reply_format!("deepseek_v41", include_str!("../deepseek_v41.json"));
 tessera_chat::reply_format!("gemma4", include_str!("../gemma4.json"));
 tessera_chat::reply_format!("glm53", include_str!("../glm53.json"));
 tessera_chat::reply_format!("granite", include_str!("../granite.json"));

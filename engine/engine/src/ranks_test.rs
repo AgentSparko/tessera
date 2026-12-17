@@ -9,7 +9,7 @@ use tessera_models::hy4::{Config, PlainLatent, stepper};
 #[test]
 fn zigzag_balances_chunks() {
     for (filled, chunks, ranks, page) in [(4096, 2, 4, 64), (2048, 1, 4, 64), (16, 2, 2, 8)] {
-        let (perm, inv) = zigzag_order(filled, chunks, ranks, page).expect("order");
+        let (perm, inv) = zigzag_order(filled, chunks, ranks, page, 1).expect("order");
         assert_eq!(perm.len(), filled);
         assert_eq!(inv.len(), filled);
         for i in 0..filled {
@@ -30,8 +30,16 @@ fn zigzag_balances_chunks() {
             assert!(sums.iter().all(|&s| s == sums[0]), "imbalanced: {sums:?}");
         }
     }
-    assert!(zigzag_order(4, 2, 2, 8).is_none());
-    assert!(zigzag_order(16, 1, 1, 8).is_none());
+    let (p2, _) = zigzag_order(16384, 1, 4, 64, 2).expect("ratio-2 order");
+    assert!(
+        p2.as_chunks::<2>()
+            .0
+            .iter()
+            .all(|c| c[0] % 2 == 0 && c[1] == c[0] + 1)
+    );
+    assert!(zigzag_order(4, 2, 2, 8, 1).is_none());
+    assert!(zigzag_order(16, 1, 1, 8, 1).is_none());
+    assert!(zigzag_order(8, 1, 4, 8, 2).is_none());
 }
 
 #[test]

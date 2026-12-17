@@ -27,6 +27,9 @@ const WARM_HIGH_CAP: usize = 32;
 /// Recent occurrence slots stored per n-gram hash.
 const SLOTS: usize = 4;
 
+/// Local edit-recovery window around the copy cursor.
+const CURSOR_WINDOW: usize = 64;
+
 /// Bounded L3-resident table cap (`12.5 MiB` retained, `<= 19 MiB` peak).
 const MAX_ENTRIES: usize = 262_144;
 
@@ -241,12 +244,11 @@ impl Default for SuffixCfg {
     }
 }
 
-/// FNV-1a 64-bit hash of trailing `len` tokens.
-fn hash_tail(history: &[u32], extra: &[u32], len: usize) -> u64 {
-    let total = history.len() + extra.len();
-    let start = total - len;
+/// FNV-1a hash of `len` tokens ending at `end`.
+fn hash_at(history: &[u32], extra: &[u32], end: usize, len: usize) -> u64 {
+    let start = end - len;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for idx in start..total {
+    for idx in start..end {
         let tok = if idx < history.len() {
             history[idx]
         } else {
@@ -275,6 +277,8 @@ pub struct SuffixState {
     mtp_k: usize,
     suf_k: usize,
     acc_ema: f32,
+    cursor_offset: Option<usize>,
+    pending_offset: Option<usize>,
 }
 
 impl SuffixState {
@@ -316,7 +320,7 @@ impl SuffixState {
     }
 
     fn push_slot(&mut self, history: &[u32], pos: usize, compact: bool) {
-        let h = hash_tail(&history[..=pos], &[], self.key_len);
+        let h = hash_at(&history[..=pos], &[], pos + 1, self.key_len);
         let Ok(val) = u32::try_from(pos + 1) else {
             return;
         };
@@ -358,12 +362,49 @@ impl SuffixState {
         if history.len() < self.indexed {
             self.table.clear();
             self.indexed = 0;
+            self.cursor_offset = None;
+            self.pending_offset = None;
         }
         let first = self.indexed.max(self.key_len.saturating_sub(1));
         for pos in first..history.len() {
             self.push_slot(history, pos, true);
         }
         self.indexed = history.len();
+    }
+
+    fn match_at(
+        &self,
+        history: &[u32],
+        extra: &[u32],
+        pos: usize,
+        min_len: usize,
+        max_needle: usize,
+    ) -> usize {
+        let nh = history.len();
+        let nt = nh + extra.len();
+        let need = if pos < self.prompt_len {
+            min_len
+        } else {
+            min_len + 2
+        };
+        if pos >= nh || pos + 1 >= nt || pos + 1 < need {
+            return 0;
+        }
+        let lim = max_needle.max(need).min(pos + 1).min(nt - 1);
+        let mut matched = 0usize;
+        while matched < lim {
+            let idx = nt - 1 - matched;
+            let tok = if idx < nh {
+                history[idx]
+            } else {
+                extra[idx - nh]
+            };
+            if history[pos - matched] != tok {
+                break;
+            }
+            matched += 1;
+        }
+        if matched >= need { matched } else { 0 }
     }
 
     /// Finds longest match length and end index.
@@ -373,45 +414,52 @@ impl SuffixState {
         if nt <= min_len {
             return None;
         }
-        let h = hash_tail(history, extra, self.key_len);
-        let cands = self.table.get(&h)?;
-        let at = |idx: usize| -> u32 {
-            if idx < nh {
-                history[idx]
-            } else {
-                extra[idx - nh]
-            }
-        };
         let max_needle = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
             HIGH_M_NEEDLE_MAX
         } else {
             MAX_NEEDLE
         };
-        let mut best_len = 0usize;
-        let mut best_pos = 0usize;
-        for &raw in cands.iter().rev() {
-            if raw == 0 {
-                continue;
+        let (mut best_len, mut best_pos) = (0usize, 0usize);
+        if let Some(off) = self.cursor_offset
+            && let Some(exp) = (nt - 1).checked_sub(off)
+        {
+            let m = self.match_at(history, extra, exp, min_len, max_needle);
+            if m > 0 {
+                (best_len, best_pos) = (m, exp);
+            } else if nh > 0 {
+                let last = extra.last().copied().unwrap_or_else(|| history[nh - 1]);
+                let lo = exp.saturating_sub(CURSOR_WINDOW);
+                let hi = exp.saturating_add(CURSOR_WINDOW).min(nh - 1);
+                for pos in lo..=hi {
+                    if pos != exp && history[pos] == last {
+                        let m = self.match_at(history, extra, pos, min_len, max_needle);
+                        if m > best_len {
+                            (best_len, best_pos) = (m, pos);
+                        }
+                    }
+                }
             }
-            let pos = (raw - 1) as usize;
-            let need = if pos < self.prompt_len {
-                min_len
-            } else {
-                min_len + 2
-            };
-            if pos >= nh || pos + 1 >= nt || pos + 1 < need {
-                continue;
-            }
-            let lim = max_needle.max(need).min(pos + 1).min(nt - 1);
-            let mut matched = 0usize;
-            while matched < lim && history[pos - matched] == at(nt - 1 - matched) {
-                matched += 1;
-            }
-            if matched >= need && matched > best_len {
-                best_len = matched;
-                best_pos = pos;
-                if best_len >= max_needle.max(need) {
+        }
+        if best_len < max_needle {
+            for shift in [0usize, 4, 8] {
+                if shift > 0 && (nt < shift + self.key_len || best_len >= max_needle) {
                     break;
+                }
+                let h = hash_at(history, extra, nt - shift, self.key_len);
+                if let Some(cands) = self.table.get(&h) {
+                    for &raw in cands.iter().rev() {
+                        if raw == 0 {
+                            continue;
+                        }
+                        let pos = (raw - 1) as usize + shift;
+                        let m = self.match_at(history, extra, pos, min_len, max_needle);
+                        if m > best_len {
+                            (best_len, best_pos) = (m, pos);
+                            if best_len >= max_needle {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -534,6 +582,7 @@ impl SuffixState {
                 return None;
             }
             let (_, best_pos) = self.find_pos(history, tail, min_len)?;
+            self.pending_offset = Some(history.len() + tail.len() - 1 - best_pos);
             return Some(Self::take_cont(history, tail, best_pos, k));
         }
         let (matched_len, best_pos) = self.find_pos(history, tail, min_len)?;
@@ -542,6 +591,7 @@ impl SuffixState {
         if k == 0 {
             return None;
         }
+        self.pending_offset = Some(history.len() + tail.len() - 1 - best_pos);
         Some(Self::take_cont(history, tail, best_pos, k))
     }
 
@@ -610,6 +660,7 @@ impl SuffixState {
             return false;
         }
         let ext = Self::take_cont(history, extra, best_pos, ext_k);
+        self.pending_offset = Some(history.len() + extra.len() - 1 - best_pos);
         self.suf_k = ext.len();
         drafts.extend_from_slice(&ext);
         true
@@ -653,6 +704,7 @@ impl SuffixState {
         if cap == 0 {
             return None;
         }
+        self.pending_offset = Some(history.len() - 1 - best_pos);
         Some(Self::take_cont(history, &[], best_pos, cap))
     }
 
@@ -687,6 +739,7 @@ impl SuffixState {
             return false;
         }
         let ext = Self::take_cont(history, drafts, best_pos, cap);
+        self.pending_offset = Some(history.len() + drafts.len() - 1 - best_pos);
         self.suf_k = ext.len();
         drafts.extend_from_slice(&ext);
         true
@@ -700,6 +753,7 @@ impl SuffixState {
         drafts.truncate(self.mtp_k);
         self.suf_k = 0;
         self.streak = 0;
+        self.pending_offset = None;
         true
     }
 
@@ -727,6 +781,7 @@ impl SuffixState {
         self.mtp_k = 0;
         self.suf_k = 0;
         self.streak = 0;
+        self.pending_offset = None;
     }
 
     fn update_ema(&mut self, accepted: usize, denom: usize) {
@@ -762,6 +817,7 @@ impl SuffixState {
     /// Updates suffix state and returns MTP `(k, accepted)`.
     pub fn observe(&mut self, k: usize, accepted: usize) -> (usize, usize) {
         let (mk, sk) = (self.mtp_k, self.suf_k);
+        let pending = self.pending_offset.take();
         (self.mtp_k, self.suf_k) = (0, 0);
         if !self.cfg.on() || sk == 0 {
             return (k, accepted);
@@ -771,13 +827,18 @@ impl SuffixState {
             self.update_ema(accepted, sk);
             if accepted >= 3 {
                 (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
+                self.cursor_offset = pending.or(self.cursor_offset);
                 self.grow_cap(accepted, sk, probe);
             } else if accepted >= 1 {
                 (self.streak, self.misses) = (0, 0);
+                self.cursor_offset = pending.or(self.cursor_offset);
                 self.k_cap = probe.max(accepted + 2).min(self.k_cap);
             } else {
                 (self.streak, self.misses, self.k_cap) = (0, self.misses.saturating_add(1), probe);
                 self.cooldown = 1u16 << self.misses.saturating_sub(1).min(3);
+                if self.misses >= 4 {
+                    self.cursor_offset = None;
+                }
             }
             return (0, 0);
         }
@@ -787,12 +848,17 @@ impl SuffixState {
         }
         if suf_acc >= 2 {
             (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
+            self.cursor_offset = pending.or(self.cursor_offset);
             self.grow_cap(suf_acc, sk, probe);
         } else if suf_acc == 1 {
             (self.streak, self.misses, self.k_cap) = (0, 0, probe);
+            self.cursor_offset = pending.or(self.cursor_offset);
         } else if accepted >= mk {
             (self.streak, self.misses, self.k_cap) = (0, self.misses.saturating_add(1), probe);
             self.cooldown = 1u16 << self.misses.min(4);
+            if self.misses >= 4 {
+                self.cursor_offset = None;
+            }
         } else {
             self.streak = 0;
         }

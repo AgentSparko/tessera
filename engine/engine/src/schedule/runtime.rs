@@ -47,6 +47,8 @@ tessera_kernel_registry::knob_table! {
     keep_percent = 200, knob 100..=1_000;
     // Host MiB snapshots keep free. Unset: min(8 GiB, total/4).
     snap_floor_mib, knob 0..=usize::MAX as u64, dynamic;
+    // Max rows per launch a sliding KV ring reserves.
+    ring_chunk = tessera_lower::RING_CHUNK, knob 64..=65_536;
 }
 
 impl Batch<'_> {
@@ -321,6 +323,39 @@ impl Batch<'_> {
             let cuts = &self.coalesce_cuts[seq.slot as usize];
             tessera_engine_hooks::trim_slot_rows(rows, seq.slot, seq.fed, cut, cuts);
         }
+    }
+
+    /// Hints the next host-PLE chunk during single-sequence prefill.
+    pub(super) fn hint_ple(&mut self, at: usize, fed_now: usize, budget: usize) {
+        let seq = &self.active[at];
+        let rem = self.cut_limit_at(seq, seq.fed + fed_now);
+        if rem == 0 {
+            return;
+        }
+        let take = self.fold_take(budget, 0, rem).unwrap_or(rem.min(budget));
+        let next: Vec<Row> = (fed_now..fed_now + take)
+            .filter_map(|i| seq.row(i))
+            .collect();
+        if !next.is_empty() {
+            self.engine.hint_next_ple(next);
+        }
+    }
+
+    /// Whether `rows` can skip trailing sliding-window layers via `Wants::EARLY`.
+    pub(super) fn can_yoco_early(&self, rows: &[Row], owners: &[(usize, bool)]) -> bool {
+        let tail = self.engine.yoco_tail();
+        if tail == 0 || self.engine.bounded_plan().is_some() {
+            return false;
+        }
+        owners.iter().all(|&(at, _)| {
+            let seq = &self.active[at];
+            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+            let end = seq.fed + n;
+            let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
+            seq.pending().saturating_sub(n) >= tail
+                && !hits(&seq.marks)
+                && !hits(&self.coalesce_cuts[seq.slot as usize])
+        })
     }
 
     /// Saves a recurrent checkpoint for `active[idx]` at its current `fed`.
@@ -685,8 +720,10 @@ impl Seq {
 }
 
 /// Launch row limit when `graph` uses sliding KV rings.
-pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
-    let any = (0..graph.kept.len() as u32).any(|i| tessera_lower::sliding_ring(graph, i).is_some());
+pub(crate) fn ring_chunk(graph: &tessera_graph::Graph, knobs: &tessera_lower::Knobs) -> usize {
+    let cap = tessera_lower::ring_chunk_cap(knobs);
+    let any = (0..graph.kept.len() as u32)
+        .any(|i| tessera_lower::sliding_ring_with(graph, i, cap).is_some());
     if !any {
         return 0;
     }
@@ -694,9 +731,7 @@ pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
         .dims
         .iter()
         .find(|d| d.name == tessera_graph::DimName::Rows)
-        .map_or(tessera_lower::RING_CHUNK, |d| {
-            (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
-        })
+        .map_or(cap, |d| (d.size.max() as usize).min(cap))
 }
 
 impl Batch<'_> {

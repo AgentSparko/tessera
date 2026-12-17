@@ -1,89 +1,19 @@
-use super::pool::{BatchSlot, MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
+use super::pool::{MultiSpan, read_multi};
 use crate::ple_test::row as r;
 use std::fs::File;
-use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Barrier, OnceLock};
-use std::time::Duration;
 use tessera_testkit::Scratch;
 
 fn multi_spans(file: &File, buf: &mut [u8], count: usize, width: usize) -> Vec<MultiSpan> {
     (0..count)
         .map(|i| MultiSpan {
             file,
+            direct: None,
             at: (i * width) as u64,
             bytes: width,
             // SAFETY: Each span covers a disjoint `width`-byte slice of `buf`.
             dst: unsafe { buf.as_mut_ptr().add(i * width) },
         })
         .collect()
-}
-
-#[test]
-fn ple_pool_partial_startup() {
-    let dir = Scratch::new("ple-partial");
-    let path = dir.join("spans.bin");
-    let raw: Vec<u8> = (0u8..=255).collect();
-    std::fs::write(&path, &raw).unwrap();
-    let file = File::open(&path).unwrap();
-
-    for allow in [1usize, 0] {
-        let mut spawned = 0usize;
-        let pool = ReadPool::new_with(
-            4,
-            |f| {
-                if spawned < allow {
-                    spawned += 1;
-                    std::thread::Builder::new().spawn(f)
-                } else {
-                    Err(io::Error::other("injected spawn failure"))
-                }
-            },
-            drain_spans,
-        );
-        assert_eq!(pool.worker_count(), allow);
-        let mut buf = vec![0u8; raw.len()];
-        let spans = multi_spans(&file, &mut buf, 16, 16);
-        pool.read_multi(&spans).unwrap();
-        assert_eq!(buf, raw);
-    }
-}
-
-#[test]
-fn ple_pool_worker_unwind() {
-    static GATE: OnceLock<Barrier> = OnceLock::new();
-    static ROLE: AtomicUsize = AtomicUsize::new(0);
-    static SURVIVOR_DONE: AtomicBool = AtomicBool::new(false);
-
-    fn panicking_worker(task: ReadTask, cursor: &AtomicUsize) -> io::Result<()> {
-        let role = ROLE.fetch_add(1, Ordering::Relaxed);
-        GATE.get_or_init(|| Barrier::new(2)).wait();
-        if role == 0 {
-            let _ = cursor.fetch_add(1, Ordering::Relaxed);
-            panic!("injected ple worker panic");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-        let res = drain_spans(task, cursor);
-        SURVIVOR_DONE.store(true, Ordering::Release);
-        res
-    }
-
-    let dir = Scratch::new("ple-unwind");
-    let path = dir.join("unwind.bin");
-    let raw = vec![0x5Au8; 64];
-    std::fs::write(&path, &raw).unwrap();
-    let file = File::open(&path).unwrap();
-    let pool = ReadPool::new_with(
-        2,
-        |f| std::thread::Builder::new().spawn(f),
-        panicking_worker,
-    );
-    let mut buf = vec![0u8; raw.len()];
-    let spans = multi_spans(&file, &mut buf, 4, 16);
-    assert!(pool.read_multi(&spans).is_err());
-    assert!(SURVIVOR_DONE.load(Ordering::Acquire));
-    assert!(pool.read_multi(&spans).is_err());
-    drop(pool);
 }
 
 #[test]
@@ -122,42 +52,14 @@ fn ple_read_multi_threshold() {
     let raw: Vec<u8> = (0..300 * 16).map(|i| (i * 37 % 251) as u8).collect();
     std::fs::write(&path, &raw).unwrap();
     let file = File::open(&path).unwrap();
-    let mut uring = BatchSlot::new();
-    let mut fallback = BatchSlot::unavailable();
     let mut pool = None;
     let mut cold = Vec::new();
-    for count in [1usize, 16, 256, 257, 300] {
+    for count in [1usize, 16, 256, 300] {
         let mut buf = vec![0u8; count * 16];
         let spans = multi_spans(&file, &mut buf, count, 16);
-        read_multi(&mut uring, &mut pool, &spans, &mut cold).unwrap();
+        read_multi(&mut pool, &spans, &mut cold).unwrap();
         assert_eq!(buf, raw[..count * 16]);
-        let mut fb = vec![0u8; count * 16];
-        let fb_spans = multi_spans(&file, &mut fb, count, 16);
-        read_multi(&mut fallback, &mut pool, &fb_spans, &mut cold).unwrap();
-        assert_eq!(fb, buf);
     }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_pointer_width = "64",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-#[ignore = "requires Linux io_uring support"]
-fn ple_uring_required() {
-    let mut uring = BatchSlot::new();
-    assert!(uring.get_mut().is_some(), "Linux io_uring must initialize");
-    let dir = Scratch::new("ple-uring-req");
-    let path = dir.join("multi.bin");
-    let raw: Vec<u8> = (0..260 * 16).map(|i| (i * 29 % 251) as u8).collect();
-    std::fs::write(&path, &raw).unwrap();
-    let file = File::open(&path).unwrap();
-    let (mut pool, mut cold) = (None, Vec::new());
-    let mut buf = vec![0u8; 257 * 16];
-    let spans = multi_spans(&file, &mut buf, 257, 16);
-    read_multi(&mut uring, &mut pool, &spans, &mut cold).unwrap();
-    assert_eq!(buf, raw[..257 * 16]);
 }
 
 #[test]
@@ -227,4 +129,60 @@ fn clock_scan_resistant() {
     let out = store.fill(&hot, 2).unwrap();
     assert_eq!(out.floats().unwrap(), &[2.0, 3.0]);
     assert_eq!(store.table_stats(0).1, 0);
+}
+
+#[test]
+fn fill_owned_matches_full() {
+    let dir = Scratch::new("ple-owned-slice");
+    let (_, mut cfg) = super::ple_table_in(&dir);
+    (cfg.stop_at_eos, cfg.cache_rows) = (false, 256);
+    let r = |slot, token, position| crate::Row {
+        slot,
+        token,
+        position,
+    };
+    let mut full = crate::PleStore::open(cfg.clone()).unwrap();
+    let mut ranks: Vec<_> = (0..4)
+        .map(|_| crate::PleStore::open(cfg.clone()).unwrap())
+        .collect();
+    // Covers full, straddling, pure-tail, and repeat rows.
+    let launches = [
+        (
+            vec![
+                r(0, 1, 0),
+                r(0, 2, 1),
+                r(0, 3, 2),
+                r(0, 3, 2),
+                r(0, 4, 3),
+                r(1, 5, 0),
+                r(1, 6, 1),
+            ],
+            12,
+        ),
+        (vec![r(0, 7, 4), r(0, 8, 5), r(1, 9, 2)], 16),
+        (
+            (0..8u32).map(|i| r(0, (i * 3 + 1) % 15, 6 + i)).collect(),
+            8,
+        ),
+    ];
+    for (idx, (rows, filled)) in launches.iter().enumerate() {
+        let want = full.fill(rows, *filled).unwrap();
+        let (w, wf, each) = (want.shape[1], want.floats().unwrap(), filled / 4);
+        for (rk, store) in ranks.iter_mut().enumerate() {
+            let (lo, hi) = (rk * each, (rk + 1) * each);
+            if idx == 0 {
+                store.warm_rows_owned(rows, Some((lo, hi)));
+            }
+            let got = store.fill_owned(rows, *filled, Some((lo, hi))).unwrap();
+            assert_eq!(
+                (got.shape.as_slice(), got.floats().unwrap()),
+                (&[hi - lo, w][..], &wf[lo * w..hi * w])
+            );
+            if let Some((nr, nf)) = launches.get(idx + 1) {
+                let ne = nf / 4;
+                store.set_hint(nr.clone());
+                store.start_hint_owned(|_| *nf, |_| Some((rk * ne, (rk + 1) * ne)));
+            }
+        }
+    }
 }

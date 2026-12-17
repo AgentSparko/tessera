@@ -57,6 +57,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         crate::device::Runner::trim_caches_with(self, sum)
     }
 
+    fn unified_excess(&self) -> Option<u64> {
+        crate::device::Runner::unified_excess(self)
+    }
+
+    fn apply_unified_excess(&mut self, excess: u64) -> Option<usize> {
+        crate::device::Runner::apply_unified_excess(self, excess)
+    }
+
     fn retain(&mut self) {
         crate::device::Runner::retain(self);
     }

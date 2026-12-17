@@ -93,6 +93,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `bailing` | `bailing_moe_v3_vl`, `bailing_hybrid` | `BailingMoeV3VLForConditionalGeneration` |
 | `clef_head` |  | `ClefJointSchemaHead` |
 | `drama3` | `fish_omni`, `fish_omni_text` | `FishOmniModel` |
+| `ds41` | `deepseek_v41`, `deepseek_v41_text` | `DeepseekV41ForCausalLM` |
 | `eg2` |  | `EmbeddingGemma2Model` |
 | `ergo` | `ergo` | `ErgoForCausalLM` |
 | `ernie55` | `ernie5_5_moe` | `Ernie5_5_MoeForCausalLM` |
@@ -152,6 +153,7 @@ for offline analysis.
 <tr><td colspan="3"><a href="engine"><b>engine/</b></a></td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/codecs"><b>codecs/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/codec">codec/</a></td><td>tessera-codec</td><td>Vision and audio codec traits, their registries and shared code</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/ds41">ds41/</a></td><td>tessera-codec-ds41</td><td>The DeepSeek-V4.1 vision codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/glm53">glm53/</a></td><td>tessera-codec-glm53</td><td>The GLM-5.3 vision codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/hy4">hy4/</a></td><td>tessera-codec-hy4</td><td>The Hy4 vision codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/inkling2">inkling2/</a></td><td>tessera-codec-inkling2</td><td>The Inkling-2 vision codec</td></tr>
@@ -181,6 +183,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/models/core">core/</a></td><td>tessera-models-core</td><td>Parts that model descriptions share</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/dense">dense/</a></td><td>tessera-models-dense</td><td>Dense decoder and encoder model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/diffusion">diffusion/</a></td><td>tessera-models-diffusion</td><td>Diffusion model descriptions and their text and image coders</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/ds41">ds41/</a></td><td>tessera-models-ds41</td><td>DeepSeek-V4.1-Flash model, DSpark drafter, and vision descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/encoders">encoders/</a></td><td>tessera-models-encoders</td><td>Embedding, document and tagging model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>
@@ -206,11 +209,13 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 group weights</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-mhc">cuda-mhc/</a></td><td>tessera-cuda-mhc</td><td>CUDA 4-stream mHC kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA fused ReLU^2 rotated trellis MoE kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA kernels, registered as lowering rules</td></tr>

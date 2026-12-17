@@ -1,0 +1,562 @@
+// Shared helpers, resident-weight down_proj, and BM=256 gate+up+SwiGLU MXFP4 kernels.
+#if defined(TESSERA_CUDA)
+
+using namespace tessera;
+
+#ifndef DS41_MX4_MIN_BLOCKS
+#define DS41_MX4_MIN_BLOCKS 2
+#endif
+#ifndef DS41_MX4_GM
+#define DS41_MX4_GM 8u
+#endif
+constexpr u32 DS41_MX4_THREADS = 256u;
+constexpr u32 DS41_MX4_SLAB = 2u;
+constexpr u32 DS41_MX4_BLK_B = 17u;
+#ifndef DS41_MX4_DMIX_GN
+#define DS41_MX4_DMIX_GN 0u
+#endif
+
+static __device__ __forceinline__ float mx4_silu(float v) {
+    return v / (1.0f + expf(-v));
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+struct Mx4Epi {
+    void* out_ptr;
+    void* out_s_ptr;
+    const void* gates;
+    const u32* perm;
+    u32 start, n_tok, m0, n0, n, top_k, g_bf16;
+    float swiglu_lim;
+};
+
+static __device__ __forceinline__ u32 mx4_swiz16(u32 r, u32 c16) {
+    return (c16 ^ ((r >> 1u) & 3u)) << 2u;
+}
+
+static __device__ __forceinline__ u32 mx4_pack4(float4 v, float inv) {
+    u32 lo = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+    u32 hi = mma::f2_e4m3x2(v.z * inv, v.w * inv);
+    return lo | (hi << 16u);
+}
+
+static __device__ __forceinline__ u32 mx4_u4(float4 a) {
+    u32 x = max(__float_as_uint(a.x) & 0x7FFFFFFFu, __float_as_uint(a.y) & 0x7FFFFFFFu);
+    u32 y = max(__float_as_uint(a.z) & 0x7FFFFFFFu, __float_as_uint(a.w) & 0x7FFFFFFFu);
+    return max(x, y);
+}
+
+template <u32 BM>
+static __device__ __forceinline__ u32 mx4_fetch_x_s(
+    const u8* x_s, const u32 src_rows[BM], u32 kb, u32 nb, u32 k_blks) {
+    u32 r = threadIdx.x;
+    if (r >= BM) return 0u;
+    u32 sr = src_rows[r];
+    if (sr == 0xFFFFFFFFu) return 127u | (127u << 8u);
+    u64 off = u64(sr) * u64(k_blks) + u64(kb);
+    if (nb > 1u && ((k_blks & 1u) == 0u) && ((reinterpret_cast<u64>(x_s) & 1ull) == 0ull)) {
+        return u32(__ldg(reinterpret_cast<const u16*>(x_s + off)));
+    }
+    u32 s0 = u32(__ldg(x_s + off));
+    u32 s1 = (nb > 1u) ? u32(__ldg(x_s + off + 1ull)) : 127u;
+    return s0 | (s1 << 8u);
+}
+
+static __device__ __forceinline__ void mx4_cp_row(
+    const u8* bp, u32 c, u32 slab_bytes, bool last_slab, u32* dst_row) {
+    u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
+    u32 tot = rem + slab_bytes, n_ch = (tot + 15u) >> 4u;
+    if (c >= n_ch) return;
+    const u8* src = (bp - rem) + (c << 4u);
+    u32* d = &dst_row[c << 2u];
+    if (last_slab && c + 1u == n_ch) {
+        u32 nb = tot - (c << 4u);
+        u8* db = reinterpret_cast<u8*>(d);
+        for (u32 i = 0u; i < nb; i++) db[i] = __ldg(src + i);
+    } else {
+        matmul::cp16(d, src, true);
+    }
+}
+
+static __device__ __forceinline__ float mx4_ld_g(const void* gates, u32 idx, u32 g_bf16) {
+    if (g_bf16 != 0u) return __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + idx)) << 16u);
+    return __ldg(static_cast<const float*>(gates) + idx);
+}
+
+template <bool OUT_F32>
+static __device__ __forceinline__ void mx4_init_out(
+    void* out_ptr, const void* bias, u32 bias_mode, u32 rows, u32 n) {
+    u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
+    u64 total_v4 = (u64(rows) * n) >> (OUT_F32 ? 2u : 3u);
+    if (idx >= total_v4) return;
+    if (bias_mode == 0u) {
+        reinterpret_cast<uint4*>(out_ptr)[idx] = make_uint4(0u, 0u, 0u, 0u);
+    } else if constexpr (OUT_F32) {
+        if (bias_mode == 1u) {
+            reinterpret_cast<uint4*>(out_ptr)[idx] =
+                __ldg(reinterpret_cast<const uint4*>(bias) + idx);
+        } else {
+            uint2 h = __ldg(reinterpret_cast<const uint2*>(bias) + idx);
+            reinterpret_cast<float4*>(out_ptr)[idx] = make_float4(
+                __uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+        }
+    } else if (bias_mode == 2u) {
+        reinterpret_cast<uint4*>(out_ptr)[idx] = __ldg(reinterpret_cast<const uint4*>(bias) + idx);
+    } else {
+        const float4* bp = reinterpret_cast<const float4*>(bias) + (idx << 1u);
+        float4 a = __ldg(bp), b = __ldg(bp + 1ull);
+        reinterpret_cast<uint4*>(out_ptr)[idx] = make_uint4(
+            mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
+            mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+    }
+}
+
+constexpr u32 DS41_MX4_RES_W_U32 = 9800u;
+
+struct alignas(16) mx4_smem_res {
+    u32 w_raw[DS41_MX4_RES_W_U32];
+    union {
+        struct {
+            u32 a_q[2][32][16];
+            u32 a_s[2][32];
+        };
+        u16 ep_bf16[32][128];
+        float ep_f32[16][128];
+    };
+    u32 rows[32];
+};
+
+struct alignas(16) mx4_smem_gu256 {
+    union {
+        struct {
+            u32 a_q[2][256][16];
+            u32 w_raw[2][64][20];
+        };
+        float ep[64][36];
+    };
+    u32 a_s[2][256];
+    u32 rows[256];
+    Mx4Epi epi;
+};
+
+static __device__ __forceinline__ void mx4_load_x_q32(
+    const u8* x_q, const u32 src_rows[32], u32 kb, u32 nb, u32 k, u32 a_q[32][16]) {
+    u32 tid = threadIdx.x;
+    if (tid >= 128u) return;
+    u32 r = tid >> 2u, c16 = tid & 3u, sr = src_rows[r];
+    bool ok = (sr != 0xFFFFFFFFu) && (c16 < (nb << 1u));
+    const u8* src = ok ? (x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u))) : x_q;
+    matmul::cp16(&a_q[r][mx4_swiz16(r, c16)], src, ok);
+}
+
+static __device__ __forceinline__ void mx4_load_x_q256(
+    const u8* x_q, const u32 src_rows[256], u32 kb, u32 nb, u32 k, u32 a_q[256][16]) {
+    u32 r = threadIdx.x, sr = src_rows[r];
+    bool r_ok = (sr != 0xFFFFFFFFu);
+    const u8* base = r_ok ? (x_q + u64(sr) * k + u64(kb << 5u)) : x_q;
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 0u)], base, r_ok);
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 1u)], base + 16u, r_ok);
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 2u)], base + 32u, r_ok && (nb > 1u));
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 3u)], base + 48u, r_ok && (nb > 1u));
+}
+
+static __device__ __forceinline__ void mx4_tc_k64_res(
+    const u32 a_q[32][16], const u32 a_s[32], const u32* w_raw, u32 rem0, u32 rb,
+    u32 kb, u32 nb, u32 wm, u32 wn, u32 lane, float acc[4][4]) {
+    u32 g = lane >> 2u, t = lane & 3u, a_ld_r = lane & 15u, half_c = lane >> 4u;
+    u32 m_base = wm << 4u, r0 = m_base + a_ld_r;
+    u32 sa_off = m_base + g + ((t & 1u) << 3u);
+    const u8* w8 = reinterpret_cast<const u8*>(w_raw);
+#pragma unroll
+    for (u32 sb = 0u; sb < 2u; sb++) {
+        if (sb >= nb) break;
+        u32 a_frag[4];
+        mma::ldmatrix_x4(a_frag, &a_q[r0][mx4_swiz16(r0, (sb << 1u) | half_c)]);
+        u32 sp = a_s[sa_off];
+        u32 sa = (sb == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
+        u32 k_off = (kb + sb) * DS41_MX4_BLK_B;
+#pragma unroll
+        for (u32 ni = 0u; ni < 4u; ni++) {
+            u32 wr = (wn << 5u) + (ni << 3u) + g;
+            u32 bo = rem0 + wr * rb + k_off;
+            u32 sb_w = u32(w8[bo]);
+            u32 p0 = bo + 1u + (t << 1u), w0 = p0 >> 2u, sh = (p0 & 3u) << 3u;
+            u32 v0 = sh ? __funnelshift_r(w_raw[w0], w_raw[w0 + 1u], sh) : w_raw[w0];
+            u32 v1 = sh ? __funnelshift_r(w_raw[w0 + 2u], w_raw[w0 + 3u], sh) : w_raw[w0 + 2u];
+            u32 b_w[2] = {mma::e2m1x4_b8(v0), mma::e2m1x4_b8(v1)};
+            mma::mma_mx8_mx4(acc[ni], a_frag, b_w, sa, sb_w);
+        }
+    }
+}
+
+template <bool OUT_F32, bool SORTED_X>
+static __device__ __forceinline__ void mx4_dm_res_body(
+    const u8* x_q, const u8* x_s, const u8* w0, const void* gates, const u32* offsets,
+    const u32* perm, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat,
+    u32 g_bf16, u32 top_k, const void* bias, u32 bias_mode, mx4_smem_res& sm) {
+    if (repeat == 0u) {
+        mx4_init_out<OUT_F32>(out_ptr, bias, bias_mode, k, n);
+        return;
+    }
+    u32 n_tiles = gridDim.x, count = gridDim.y;
+    u32 linear = blockIdx.y * n_tiles + blockIdx.x;
+    u32 gn = (DS41_MX4_DMIX_GN > 0u) ? u32(DS41_MX4_DMIX_GN) : (OUT_F32 ? 1u : 2u);
+    u32 ng = linear / (gn * count), rem = linear - ng * (gn * count);
+    u32 gn_size = min(n_tiles - ng * gn, gn);
+    u32 e = rem / gn_size, n_tile = ng * gn + (rem - e * gn_size);
+    u32 start = offsets[e], n_tok = offsets[e + 1u] - start;
+    if (n_tok == 0u) return;
+
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 wm = warp >> 2u, wn = warp & 3u, g = lane >> 2u, t4 = lane & 3u;
+    u32 n0 = n_tile << 7u, k_blks = k >> 5u, rb = k_blks * DS41_MX4_BLK_B;
+    const u8* wb0 = w0 + (u64(e) * stride + w_off + n0) * u64(rb);
+    u32 rem0 = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull);
+    u32 tot_b = rem0 + 128u * rb, n_v4 = (tot_b + 15u) >> 4u;
+    const u8* base_a = wb0 - rem0;
+    for (u32 i = tid; i + 1u < n_v4; i += DS41_MX4_THREADS) {
+        matmul::cp16(&sm.w_raw[i << 2u], base_a + (u64(i) << 4u), true);
+    }
+    matmul::cp_commit();
+    if (tid == 0u) {
+        u32 last = n_v4 - 1u, nb = tot_b - (last << 4u);
+        u8* dst = reinterpret_cast<u8*>(&sm.w_raw[last << 2u]);
+        for (u32 j = 0u; j < nb; j++) dst[j] = __ldg(base_a + (u64(last) << 4u) + j);
+    }
+    matmul::cp_wait0();
+    prim::block_sync();
+
+    u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u)
+        ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
+    bool v4_ok = !OUT_F32 && (reinterpret_cast<u64>(out_ptr) & 15ull) == 0ull;
+    for (u32 m0 = 0u; m0 < n_tok; m0 += 32u) {
+        if (tid < 32u) {
+            u32 t = m0 + tid, r = 0xFFFFFFFFu;
+            if (t < n_tok) {
+                if constexpr (SORTED_X) {
+                    r = start + t;
+                } else {
+                    u32 p = perm[start + t];
+                    r = (shift < 32u) ? (p >> shift) : (p / repeat);
+                }
+            }
+            sm.rows[tid] = r;
+        }
+        prim::block_sync();
+        bool m_act = (m0 + (wm << 4u)) < n_tok;
+        float acc[4][4] = {};
+        auto load_a = [&](u32 kb, u32 st) {
+            u32 nb = min(DS41_MX4_SLAB, k_blks - kb);
+            mx4_load_x_q32(x_q, sm.rows, kb, nb, k, sm.a_q[st]);
+            matmul::cp_commit();
+            u32 sx = mx4_fetch_x_s<32u>(x_s, sm.rows, kb, nb, k_blks);
+            if (tid < 32u) sm.a_s[st][tid] = sx;
+        };
+        load_a(0u, 0u);
+        matmul::cp_wait0();
+        prim::block_sync();
+        u32 stage = 0u;
+        for (u32 kb = 0u; kb < k_blks; kb += DS41_MX4_SLAB) {
+            u32 nb = min(DS41_MX4_SLAB, k_blks - kb);
+            bool has_next = (kb + DS41_MX4_SLAB < k_blks);
+            if (has_next) load_a(kb + DS41_MX4_SLAB, stage ^ 1u);
+            if (m_act) {
+                mx4_tc_k64_res(sm.a_q[stage], sm.a_s[stage], sm.w_raw, rem0, rb, kb, nb, wm, wn,
+                               lane, acc);
+            }
+            if (has_next) {
+                matmul::cp_wait0();
+                prim::block_sync();
+                stage ^= 1u;
+            }
+        }
+        prim::block_sync();
+        u32 t_r0 = m0 + (wm << 4u) + g, t_r1 = t_r0 + 8u;
+        bool ok0 = m_act && (t_r0 < n_tok), ok1 = m_act && (t_r1 < n_tok);
+        float g0 = ok0 ? mx4_ld_g(gates, perm[start + t_r0], g_bf16) : 0.0f;
+        float g1 = ok1 ? mx4_ld_g(gates, perm[start + t_r1], g_bf16) : 0.0f;
+        if constexpr (!OUT_F32) {
+            u32 lr0 = (wm << 4u) + g, lr1 = lr0 + 8u;
+#pragma unroll
+            for (u32 ni = 0u; ni < 4u; ni++) {
+                u32 c = (wn << 5u) + (ni << 3u) + (t4 << 1u);
+                if (ok0) {
+                    *reinterpret_cast<u32*>(&sm.ep_bf16[lr0][c]) =
+                        mma::f32x2_to_bf16x2(acc[ni][0] * g0, acc[ni][1] * g0);
+                }
+                if (ok1) {
+                    *reinterpret_cast<u32*>(&sm.ep_bf16[lr1][c]) =
+                        mma::f32x2_to_bf16x2(acc[ni][2] * g1, acc[ni][3] * g1);
+                }
+            }
+            prim::block_sync();
+            if (v4_ok) {
+                u32 half = lane >> 4u, c8 = (lane & 15u) << 3u;
+#pragma unroll
+                for (u32 r0 = warp << 1u; r0 < 32u; r0 += 16u) {
+                    u32 rr = r0 + half, t_r = m0 + rr;
+                    if (t_r < n_tok) {
+                        u64 rb_o = u64(perm[start + t_r] / top_k) * n + n0 + c8;
+                        uint4 pk = *reinterpret_cast<const uint4*>(&sm.ep_bf16[rr][c8]);
+                        asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                                     :: "l"(static_cast<u16*>(out_ptr) + rb_o),
+                                     "r"(pk.x), "r"(pk.y), "r"(pk.z), "r"(pk.w) : "memory");
+                    }
+                }
+            } else {
+                for (u32 rr = warp; rr < 32u; rr += 8u) {
+                    u32 t_r = m0 + rr;
+                    if (t_r >= n_tok) continue;
+                    u64 rb_o = u64(perm[start + t_r] / top_k) * n + n0;
+                    for (u32 h = 0u; h < 2u; h++) {
+                        u32 c2 = (h << 6u) + (lane << 1u);
+                        u32 pk = *reinterpret_cast<const u32*>(&sm.ep_bf16[rr][c2]);
+                        asm volatile("red.global.add.noftz.bf16x2 [%0], %1;"
+                                     :: "l"(static_cast<u16*>(out_ptr) + rb_o + c2), "r"(pk) : "memory");
+                    }
+                }
+            }
+            prim::block_sync();
+        } else {
+#pragma unroll
+            for (u32 hw = 0u; hw < 2u; hw++) {
+                if (wm == hw && m_act) {
+#pragma unroll
+                    for (u32 ni = 0u; ni < 4u; ni++) {
+                        u32 c = (wn << 5u) + (ni << 3u) + (t4 << 1u);
+                        if (ok0) {
+                            *reinterpret_cast<float2*>(&sm.ep_f32[g][c]) =
+                                make_float2(acc[ni][0] * g0, acc[ni][1] * g0);
+                        }
+                        if (ok1) {
+                            *reinterpret_cast<float2*>(&sm.ep_f32[g + 8u][c]) =
+                                make_float2(acc[ni][2] * g1, acc[ni][3] * g1);
+                        }
+                    }
+                }
+                prim::block_sync();
+                for (u32 rr = warp; rr < 16u; rr += 8u) {
+                    u32 t_r = m0 + (hw << 4u) + rr;
+                    if (t_r >= n_tok) continue;
+                    u64 rb_o = u64(perm[start + t_r] / top_k) * n + n0 + (lane << 2u);
+                    float4 v = *reinterpret_cast<const float4*>(&sm.ep_f32[rr][lane << 2u]);
+                    asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
+                                 :: "l"(static_cast<float*>(out_ptr) + rb_o),
+                                 "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+                }
+                prim::block_sync();
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void mx4_tc_k64_gu256(
+    const u32 a_q[256][16], const u32 a_s[256], const u32 w_raw[64][20],
+    u32 nb, u32 kt_slab, u32 rem_pack, u32 wm, u32 wn, u32 lane,
+    u32 m_mask, float acc[4][4][4]) {
+    u32 g = lane >> 2u, t = lane & 3u, a_ld_r = lane & 15u, half_c = lane >> 4u;
+    u32 sa_off = g + ((t & 1u) << 3u);
+#pragma unroll
+    for (u32 sb = 0u; sb < 2u; sb++) {
+        if (sb >= nb) break;
+        u32 sb_off = sb * DS41_MX4_BLK_B;
+        u32 b_w[4][2], sb_w[4];
+#pragma unroll
+        for (u32 ni = 0u; ni < 4u; ni++) {
+            u32 hi_w = ni >> 1u;
+            u32 r_in = (wn << 4u) + ((ni & 1u) << 3u) + g;
+            u32 wr = (hi_w << 5u) + r_in;
+            u32 rem_w = (((hi_w ? (rem_pack >> 8u) : rem_pack) & 15u)
+                         + r_in * (rem_pack >> 16u) + kt_slab) & 15u;
+            u32 bo = rem_w + sb_off;
+            sb_w[ni] = u32(reinterpret_cast<const u8*>(w_raw[wr])[bo]);
+            u32 p0 = bo + 1u + (t << 1u), w0 = p0 >> 2u, sh = (p0 & 3u) << 3u;
+            u32 r0 = sh ? __funnelshift_r(w_raw[wr][w0], w_raw[wr][w0 + 1u], sh) : w_raw[wr][w0];
+            u32 r1 = sh ? __funnelshift_r(w_raw[wr][w0 + 2u], w_raw[wr][w0 + 3u], sh) : w_raw[wr][w0 + 2u];
+            b_w[ni][0] = mma::e2m1x4_b8(r0);
+            b_w[ni][1] = mma::e2m1x4_b8(r1);
+        }
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) if ((m_mask >> mi) & 1u) {
+            u32 m_base = (wm * 4u + mi) << 4u, r0 = m_base + a_ld_r;
+            u32 a_frag[4];
+            mma::ldmatrix_x4(a_frag, &a_q[r0][mx4_swiz16(r0, (sb << 1u) | half_c)]);
+            u32 sp = a_s[m_base + sa_off];
+            u32 sa = (sb == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
+#pragma unroll
+            for (u32 ni = 0u; ni < 4u; ni++) {
+                mma::mma_mx8_mx4(acc[mi][ni], a_frag, b_w[ni], sa, sb_w[ni]);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void mx4_gu_q_bm256_body(
+    const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, const u32* offsets, const u32* perm,
+    const u32* tile_meta, void* out_ptr, void* out_s_ptr, u32 n, u32 k, u32 stride, u32 repeat,
+    float swiglu_lim, mx4_smem_gu256& sm) {
+    u32 total_m = tile_meta[0];
+    if (blockIdx.y >= total_m) return;
+    u32 n_tiles = gridDim.x, linear = blockIdx.y * n_tiles + blockIdx.x;
+    u32 gm = DS41_MX4_GM;
+    u32 mg = linear / (gm * n_tiles), rem = linear - mg * (gm * n_tiles);
+    u32 gm_size = min(total_m - mg * gm, gm);
+    u32 n_tile = rem / gm_size, m_tile = mg * gm + (rem - n_tile * gm_size);
+    u32 e = tile_meta[1u + 2u * m_tile], m0 = tile_meta[2u + 2u * m_tile];
+    u32 start = offsets[e], n_tok = offsets[e + 1u] - start;
+    u32 n0 = n_tile << 5u;
+    u64 rb = u64(k >> 5u) * u64(DS41_MX4_BLK_B), w_shift = (u64(e) * stride + n0) * rb;
+    const u8* wb0 = wg + w_shift;
+    const u8* wb1 = wu + w_shift;
+    u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u)
+        ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
+    u32 tid = threadIdx.x;
+    if (tid == 0u) {
+        sm.epi = {out_ptr, out_s_ptr, nullptr, perm, start, n_tok, m0, n0, n, 1u, 0u, swiglu_lim};
+    }
+    u32 t_row = m0 + tid, r_src = 0xFFFFFFFFu;
+    if (t_row < n_tok) {
+        u32 p = perm[start + t_row];
+        r_src = (shift < 32u) ? (p >> shift) : (p / repeat);
+    }
+    sm.rows[tid] = r_src;
+    prim::block_sync();
+
+    float acc[4][4][4] = {};
+    u32 warp = tid >> 5u, lane = tid & 31u, wm = warp >> 1u, wn = warp & 1u;
+    u32 warp_m0 = m0 + ((wm * 4u) << 4u), m_mask = 0u;
+#pragma unroll
+    for (u32 mi = 0u; mi < 4u; mi++) {
+        if (warp_m0 + (mi << 4u) < n_tok) m_mask |= (1u << mi);
+    }
+    u32 wr = tid >> 2u, c0 = tid & 3u;
+    u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
+        | (static_cast<u32>(reinterpret_cast<u64>(wb1) & 15ull) << 8u)
+        | (static_cast<u32>(rb & 15ull) << 16u);
+    u32 k_blks = k >> 5u, stage = 0u;
+    auto load_slab = [&](u32 kb, u32 st) -> u32 {
+        u32 rem_b = k_blks - kb, nb = min(DS41_MX4_SLAB, rem_b), sb_b = nb * DS41_MX4_BLK_B;
+        bool last = rem_b <= DS41_MX4_SLAB;
+        u64 bo = u64(kb) * u64(DS41_MX4_BLK_B);
+        const u8* bp = (wr < 32u ? (wb0 + u64(wr) * rb) : (wb1 + u64(wr - 32u) * rb)) + bo;
+        mx4_cp_row(bp, c0, sb_b, last, sm.w_raw[st][wr]);
+        mx4_load_x_q256(x_q, sm.rows, kb, nb, k, sm.a_q[st]);
+        matmul::cp_commit();
+        return mx4_fetch_x_s<256u>(x_s, sm.rows, kb, nb, k_blks);
+    };
+    u32 sx0 = load_slab(0u, 0u);
+    sm.a_s[0][tid] = sx0;
+    matmul::cp_wait0();
+    prim::block_sync();
+    for (u32 kb = 0u; kb < k_blks; kb += DS41_MX4_SLAB) {
+        u32 next = stage ^ 1u, nb = min(DS41_MX4_SLAB, k_blks - kb);
+        bool has_next = (kb + DS41_MX4_SLAB < k_blks);
+        u32 sx_next = has_next ? load_slab(kb + DS41_MX4_SLAB, next) : 0u;
+        if (m_mask != 0u) {
+            mx4_tc_k64_gu256(sm.a_q[stage], sm.a_s[stage], sm.w_raw[stage], nb, kb & 15u,
+                             rem_pack, wm, wn, lane, m_mask, acc);
+        }
+        if (has_next) {
+            sm.a_s[next][tid] = sx_next;
+            matmul::cp_wait0();
+            prim::block_sync();
+        }
+        stage = next;
+    }
+    const volatile Mx4Epi* ep = &sm.epi;
+    u8* oq = static_cast<u8*>(ep->out_ptr);
+    u8* os = static_cast<u8*>(ep->out_s_ptr);
+    u32 e_start = ep->start, e_ntok = ep->n_tok, e_m0 = ep->m0, e_n0 = ep->n0, e_n = ep->n;
+    float e_lim = ep->swiglu_lim;
+    u32 e_tid = threadIdx.x, e_warp = e_tid >> 5u, e_lane = e_tid & 31u;
+    u32 e_wm = e_warp >> 1u, e_wn = e_warp & 1u, g = e_lane >> 2u, t4 = e_lane & 3u;
+    u32 n_blks = e_n >> 5u, rr = e_tid >> 2u, sub4 = e_tid & 3u;
+    prim::block_sync();
+#pragma unroll
+    for (u32 mi = 0u; mi < 4u; mi++) {
+        if ((m_mask >> mi) & 1u) {
+            u32 lr0 = (e_wm << 4u) + g, lr1 = lr0 + 8u;
+            u32 t_r0 = e_m0 + ((e_wm * 4u + mi) << 4u) + g, t_r1 = t_r0 + 8u;
+            bool ok0 = t_r0 < e_ntok, ok1 = t_r1 < e_ntok;
+            auto act = [&](float a, float b) -> float {
+                if (e_lim > 0.0f) {
+                    a = fminf(a, e_lim);
+                    b = fmaxf(fminf(b, e_lim), -e_lim);
+                }
+                return mx4_silu(a) * b;
+            };
+#pragma unroll
+            for (u32 ni = 0u; ni < 2u; ni++) {
+                u32 c = (e_wn << 4u) + (ni << 3u) + (t4 << 1u);
+                if (ok0) {
+                    *reinterpret_cast<float2*>(&sm.ep[lr0][c]) = make_float2(
+                        act(acc[mi][ni][0], acc[mi][ni + 2u][0]),
+                        act(acc[mi][ni][1], acc[mi][ni + 2u][1]));
+                }
+                if (ok1) {
+                    *reinterpret_cast<float2*>(&sm.ep[lr1][c]) = make_float2(
+                        act(acc[mi][ni][2], acc[mi][ni + 2u][2]),
+                        act(acc[mi][ni][3], acc[mi][ni + 2u][3]));
+                }
+            }
+        }
+        prim::block_sync();
+        u32 t_r = e_m0 + (((rr >> 4u) * 4u + mi) << 4u) + (rr & 15u);
+        bool ok = t_r < e_ntok;
+        u32 col0 = sub4 << 3u;
+        float4 v0 = ok ? *reinterpret_cast<const float4*>(&sm.ep[rr][col0])
+                       : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 v1 = ok ? *reinterpret_cast<const float4*>(&sm.ep[rr][col0 + 4u])
+                       : make_float4(0.f, 0.f, 0.f, 0.f);
+        u32 uam = max(mx4_u4(v0), mx4_u4(v1));
+        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u, 4));
+        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 2u, 4));
+        if (ok) {
+            float inv = 1.0f;
+            u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+            u64 s_row = u64(e_start + t_r);
+            *reinterpret_cast<uint2*>(oq + s_row * u64(e_n) + u64(e_n0 + col0)) =
+                make_uint2(mx4_pack4(v0, inv), mx4_pack4(v1, inv));
+            if (sub4 == 0u) os[s_row * u64(n_blks) + u64(e_n0 >> 5u)] = static_cast<u8>(sc);
+        }
+        prim::block_sync();
+    }
+}
+
+#define DS41_MX4_DMRES_DEF(NAME, OF, SQ)                                                           \
+    extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void NAME(      \
+        const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
+        const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
+        const void* bias, u32 bmode) {                                                             \
+        (void)tm;                                                                                  \
+        __shared__ mx4_smem_res sm;                                                                \
+        mx4_dm_res_body<OF, SQ>(xq, xs, w, gates, o, p, out, n, k, s, wo, r, gb, tk, bias, bmode,  \
+                                sm);                                                               \
+    }
+
+extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void
+ds41_mx4_guq_bm256(
+    const u8* xq, const u8* xs, const u8* wg, const u8* wu, const u32* o, const u32* p,
+    const u32* tm, void* out, void* out_s, u32 n, u32 k, u32 s, u32 r, float lim) {
+    __shared__ mx4_smem_gu256 sm;
+    mx4_gu_q_bm256_body(xq, xs, wg, wu, o, p, tm, out, out_s, n, k, s, r, lim, sm);
+}
+#else
+#define DS41_MX4_DMRES_DEF(NAME, OF, SQ)                                                           \
+    extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const void*, const u32*,      \
+                                    const u32*, const u32*, void*, u32, u32, u32, u32, u32, u32,   \
+                                    u32, const void*, u32) {}
+extern "C" __global__ void ds41_mx4_guq_bm256(
+    const u8*, const u8*, const u8*, const u8*, const u32*, const u32*, const u32*, void*, void*,
+    u32, u32, u32, u32, float) {}
+#endif
+
+DS41_MX4_DMRES_DEF(ds41_mx4_dmres_bf16, false, false)
+DS41_MX4_DMRES_DEF(ds41_mx4_dmres_f32, true, false)
+DS41_MX4_DMRES_DEF(ds41_mx4_dmres_sq_bf16, false, true)
+DS41_MX4_DMRES_DEF(ds41_mx4_dmres_sq_f32, true, true)
+
+#endif
+

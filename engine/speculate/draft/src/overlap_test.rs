@@ -13,38 +13,54 @@ fn ctx_pre_matches_entry0() {
     let mut cfg = dflash::Config::toy(&spec(24, 16, 4, false), 4, 0, 1, 32);
     (cfg.causal, cfg.target_layers) = (true, vec![1, 2]);
     let g = dflash::stepper::<()>(&cfg);
-    let open = || {
-        let mut d = loaded(&g, 32, 4, 77, &Settings::default());
+    let open = |graph: &tessera_graph::Graph| {
+        let mut d = loaded(graph, 32, 4, 77, &Settings::default());
         d.set_causal(true);
         d
     };
-    let (mut r, mut o) = (open(), open());
-    let (tw, wants) = (r.tap_width(), r.draft_wants());
+    let (tw, wants) = {
+        let d = open(&g);
+        (d.tap_width(), d.draft_wants())
+    };
     let seed: Vec<f32> = (0..4 * tw)
         .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
         .collect();
-    let r0 = r.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
-    let o0 = o.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
-    assert_eq!(r.read_draft(&r0).unwrap(), o.read_draft(&o0).unwrap());
-    let blk: Vec<f32> = (0..4 * tw)
-        .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
-        .collect();
-    let r1 = r
-        .run_taps(0, 7, 6, 4, TapsIn::Host(&blk[..2 * tw]), wants)
-        .unwrap();
-    let pre = [
-        Some(Tensor::f32(vec![4, tw], blk)),
-        Some(Tensor::u32(vec![4], vec![4, 5, 6, 7])),
-        Some(Tensor::u32(vec![4], vec![0; 4])),
-    ];
-    o.core
-        .exec_entry(2, &pre, &[], &o.ctx_pre_sizes(8), Wants::NONE, true)
-        .unwrap();
-    let o1 = o.run_cached_query(0, 7, 6, wants).unwrap();
-    assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());
+    let mut fcfg = cfg.clone();
+    fcfg.sample_from_anchor = true;
+    let fg = dflash::stepper::<()>(&fcfg);
+    for (graph, cap, commit) in [(&g, 4usize, 2usize), (&fg, 5, 5), (&fg, 5, 1)] {
+        let (mut r, mut o) = (open(graph), open(graph));
+        assert_eq!(o.overlap_rows(), cap);
+        let r0 = r.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
+        let o0 = o.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
+        assert_eq!(r.read_draft(&r0).unwrap(), o.read_draft(&o0).unwrap());
+        let blk: Vec<f32> = (0..cap * tw)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
+            .collect();
+        let r1 = r
+            .run_taps(
+                0,
+                7,
+                4 + commit,
+                4,
+                TapsIn::Host(&blk[..commit * tw]),
+                wants,
+            )
+            .unwrap();
+        let pre = [
+            Some(Tensor::f32(vec![cap, tw], blk)),
+            Some(Tensor::u32(vec![cap], (4..4 + cap as u32).collect())),
+            Some(Tensor::u32(vec![cap], vec![0; cap])),
+        ];
+        o.core
+            .exec_entry(2, &pre, &[], &o.ctx_pre_sizes(4 + cap), Wants::NONE, true)
+            .unwrap();
+        let o1 = o.run_cached_query(0, 7, 4 + commit, wants).unwrap();
+        assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());
+    }
 
     // Intermediate prefill ingestion uses Entry-2 and matches Entry-0 KV.
-    let (mut pr, mut po) = (open(), open());
+    let (mut pr, mut po) = (open(&g), open(&g));
     let chunk: Vec<f32> = (0..6 * tw)
         .map(|i| ((i % 19) as f32 - 9.0) * 0.04)
         .collect();

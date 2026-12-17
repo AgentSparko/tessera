@@ -1,18 +1,19 @@
 //! End-to-end two-pass causal DSpark cached-KV beam-tree verification harness.
 
+use super::drive::{asks, ids_of, run_all};
 use super::helpers::{open_dflash_on, open_tp_dflash_on};
 use crate::testing::{spec_events, stored, target_spec};
 use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_target, req, two_place,
+    collect_ids, gen_ids, host_settings, loopback_links, open_engine, open_target, req, two_place,
 };
-use tessera_engine::{Recipe, Sampling, Settings};
+use tessera_engine::{Event, Knobs, Recipe, Sampling, Settings};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
-use tessera_speculate::{Drafter, Speculate};
+use tessera_speculate::{BatchDFlash, Drafter, SpecLen, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -302,4 +303,102 @@ pub fn run_beam_checks() {
     )
     .is_err();
     assert!(r0_err && h_m.join().unwrap());
+    run_batch_chain(&settings);
+}
+
+fn run_batch_chain(settings: &Settings) {
+    let mut t_cfg = Config::toy(2, 64);
+    (t_cfg.tied, t_cfg.stack.taps) = (false, vec![1, 2]);
+    let tg = stepper::<Norm, Swiglu>(&t_cfg);
+    let tw = weights(&tg, &mut Noise(331));
+    let s = &t_cfg.stack;
+    let spec = target_spec(s.vocab, s.hidden, s.layers, false);
+    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 2, 64);
+    (
+        d_cfg.causal,
+        d_cfg.sample_from_anchor,
+        d_cfg.markov_shortlist,
+    ) = (true, true, 16);
+    d_cfg.markov = Some(dflash::MarkovConfig {
+        rank: 8,
+        confidence: Some(true),
+    });
+    let dg = dflash::stepper::<Norm>(&d_cfg);
+    let dw = weights(&dg, &mut Noise(337));
+    let prompts: &[(&[u32], usize)] = &[(&[1, 3, 2, 4, 1], 14), (&[4, 2, 1, 3, 2], 12)];
+    let want: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|&(p, n)| gen_ids(&mut open_target(&tg, &tw, 64, settings), req(p, n)))
+        .collect();
+    for (causal, refill) in [(false, 0usize), (false, 1), (true, 0), (true, 1)] {
+        let mut r = Recipe::default();
+        r.shape.parse("spec:draft_chain=3").unwrap();
+        r.shape.parse("spec:chain_conf=0").unwrap();
+        r.shape
+            .parse(&format!("spec:chain_refill={refill}"))
+            .unwrap();
+        let mut te = open_engine(&tg, &tw, 64, &r, settings);
+        let mut dr = open_dflash_on(&dg, &dw, 64, &Recipe::default(), settings);
+        dr.set_causal(causal);
+        dr.warm_chain(2, refill != 0).unwrap();
+        let mut batch = BatchDFlash::new(&mut te, &mut dr)
+            .unwrap()
+            .with_spec_len(SpecLen::fixed(12))
+            .with_knobs(|k, n| r.shape.get(k, n));
+        let ev = run_all(&mut batch, asks(prompts));
+        assert_eq!(ids_of(&ev), want, "causal={causal} refill={refill}");
+        let hi = ev
+            .iter()
+            .flatten()
+            .filter_map(|e| match *e {
+                Event::Spec { drafted, .. } => Some(drafted),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(hi > dr.draft_k(), "chained draft {hi} <= {}", dr.draft_k());
+    }
+    // Live knob toggle and TP=2 sync keep greedy output exact.
+    let mut k_on = Knobs::default();
+    k_on.parse("spec:draft_chain=2").unwrap();
+    k_on.parse("spec:chain_conf=0").unwrap();
+    k_on.parse("spec:chain_refill=1").unwrap();
+    let k_off = Knobs::default();
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let (tg1, dg1, s_f) = (tg.clone(), dg.clone(), settings.clone());
+    let f = std::thread::spawn(move || {
+        let links = (Box::new(s1) as _, c1);
+        let (mut te, mut dr) = open_tp_dflash_on(
+            (&tg1, 331),
+            (&dg1, 337),
+            64,
+            false,
+            (&Recipe::default(), &s_f),
+            links,
+        );
+        BatchDFlash::new(&mut te, &mut dr)
+            .unwrap()
+            .with_spec_len(SpecLen::fixed(12))
+            .follow()
+            .unwrap();
+    });
+    let (mut te, mut dr) = open_tp_dflash_on(
+        (&tg, 331),
+        (&dg, 337),
+        64,
+        false,
+        (&Recipe::default(), settings),
+        (Box::new(s0), c0),
+    );
+    let mut b = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(12));
+    b.apply_knobs(&k_on, None);
+    let ev_on = run_all(&mut b, asks(prompts));
+    b.apply_knobs(&k_off, None);
+    let ev_off = run_all(&mut b, asks(prompts));
+    drop(b);
+    te.dismiss().unwrap();
+    f.join().unwrap();
+    assert_eq!((ids_of(&ev_on), ids_of(&ev_off)), (want.clone(), want));
 }

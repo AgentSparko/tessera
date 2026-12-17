@@ -113,12 +113,12 @@ pub struct TttOutputs {
 impl TttOutputs {
     /// Bitmask selecting shortlist, optional Markov tokens, and confidence.
     pub fn wants_bits(self, has_markov: bool) -> u32 {
-        let mut bits = (1u32 << self.ids_out.min(31)) | (1u32 << self.vals_out.min(31));
+        let mut bits = (1u32 << self.ids_out.min(30)) | (1u32 << self.vals_out.min(30));
         if has_markov && let Some(b) = self.base_out {
-            bits |= 1u32 << b.min(31);
+            bits |= 1u32 << b.min(30);
         }
         if let Some(c) = self.conf_out {
-            bits |= 1u32 << c.min(31);
+            bits |= 1u32 << c.min(30);
         }
         bits
     }

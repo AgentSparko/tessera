@@ -742,7 +742,7 @@ fn find_qkv_site(tree: &Tree, at: T) -> Option<Draft> {
     let [v_raw, v_slots, v_pos] = v_node.args[..] else {
         return None;
     };
-    let (q_out, k_app) = ((at.0 + 1)..tree.len() as u32).map(T).find_map(|u| {
+    let (q_out, k_app) = tree.users(at).iter().copied().find_map(|u| {
         let n = tree.node(u);
         matches!(n.term, Term::Op(Op::Attend(_)))
             .then(|| (n.args.len() >= 3 && n.args[2] == at).then_some((n.args[0], n.args[1])))

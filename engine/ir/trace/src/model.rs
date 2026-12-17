@@ -519,6 +519,78 @@ impl Model {
         )
     }
 
+    /// Softmax-gated pooling of consecutive rows over whole sequences.
+    pub fn pool_kv(&self, mut cfg: tessera_graph::PoolKv, args: [&Tensor; 3]) -> Tensor {
+        cfg.state = None;
+        push(&self.g, Op::PoolKv(cfg), &args)
+    }
+
+    /// Ragged softmax-gated pooling updating per-slot partial-group state.
+    pub fn pool_kv_rows(
+        &self,
+        mut cfg: tessera_graph::PoolKv,
+        [kv, gate, norm]: [&Tensor; 3],
+        [slots, positions]: [&Tensor; 2],
+        state: &Kept,
+    ) -> Tensor {
+        cfg.state = Some(state.0);
+        push(
+            &self.g,
+            Op::PoolKv(cfg),
+            &[kv, gate, norm, slots, positions],
+        )
+    }
+
+    /// Conditionally appends completed compressed rows to a paged kept cache.
+    pub fn cache_comp(
+        &self,
+        kept: &Kept,
+        ratio: u32,
+        rows: &Tensor,
+        [slots, positions]: [&Tensor; 2],
+    ) -> Tensor {
+        let cfg = tessera_graph::CacheComp {
+            kept: kept.0,
+            ratio,
+        };
+        push(&self.g, Op::CacheComp(cfg), &[rows, slots, positions])
+    }
+
+    /// Sparse ReLU MQA indexer with optional candidate block filter.
+    pub fn sparse_index(
+        &self,
+        mut cfg: tessera_graph::SparseIndex,
+        [q, w, k]: [&Tensor; 3],
+        cand: Option<&Tensor>,
+        step: Option<[&Tensor; 2]>,
+    ) -> Tensor {
+        cfg.has_cand = cand.is_some();
+        cfg.ragged = step.is_some();
+        let mut args = vec![q, w, k];
+        if let Some(c) = cand {
+            args.push(c);
+        }
+        if let Some([slots, positions]) = step {
+            args.extend([slots, positions]);
+        }
+        push(&self.g, Op::SparseIndex(cfg), &args)
+    }
+
+    /// Shared-softmax MQA attention over SWA keys, picked keys, sinks.
+    pub fn dual_attend(
+        &self,
+        mut cfg: tessera_graph::DualAttend,
+        [q, swa, comp, ids, sinks]: [&Tensor; 5],
+        step: Option<[&Tensor; 2]>,
+    ) -> Tensor {
+        cfg.ragged = step.is_some();
+        let mut args = vec![q, swa, comp, ids, sinks];
+        if let Some([slots, positions]) = step {
+            args.extend([slots, positions]);
+        }
+        push(&self.g, Op::DualAttend(cfg), &args)
+    }
+
     /// Marks `body`'s nodes as composite `name`, with named ports.
     pub fn named<'v, const N: usize>(
         &self,

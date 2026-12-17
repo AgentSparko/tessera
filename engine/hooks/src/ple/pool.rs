@@ -1,93 +1,10 @@
-//! Persistent work-stealing thread pool for parallel PLE span reads.
+//! Persistent worker pool and background prefetch for host PLE reads.
 
-use std::fs::File;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tessera_kv::file_at::FileExt;
-pub(crate) use tessera_kv::uring::{BatchSlot, ReadSpan as MultiSpan};
-
-/// Persistent reader workers (plus caller) saturating NVMe queue depth.
-const READ_WORKERS: usize = 31;
-
-/// Above this span count skip the caller `RWF_NOWAIT` pass.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-const NOWAIT_MAX_SPANS: usize = 256;
-
-/// Hints random-access I/O so Linux skips sequential readahead.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-pub(super) fn advise_random(file: &File) {
-    use std::ffi::c_int;
-    use std::os::fd::AsRawFd;
-
-    unsafe extern "C" {
-        fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
-    }
-
-    // SAFETY: `file` owns the descriptor during the call.
-    unsafe {
-        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, 1);
-    }
-}
-
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-)))]
-pub(super) fn advise_random(_file: &File) {}
-
-/// Reads a page-cache-resident span without blocking or waking workers.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn try_read_nowait(m: &MultiSpan) -> bool {
-    use std::ffi::{c_int, c_long, c_ulong, c_void};
-    use std::os::fd::AsRawFd;
-
-    #[repr(C)]
-    struct IoVec {
-        iov_base: *mut c_void,
-        iov_len: usize,
-    }
-    const RWF_NOWAIT: c_int = 0x0000_0008;
-    const SYS_PREADV2: c_long = if cfg!(target_arch = "x86_64") {
-        327
-    } else {
-        286
-    };
-
-    unsafe extern "C" {
-        fn syscall(num: c_long, ...) -> c_long;
-    }
-
-    let Ok(off) = i64::try_from(m.at) else {
-        return false;
-    };
-    let iov = IoVec {
-        iov_base: m.dst.cast::<c_void>(),
-        iov_len: m.bytes,
-    };
-    // SAFETY: Caller keeps `m.file` and `m.dst` valid for `m.bytes`.
-    let n = unsafe {
-        syscall(
-            SYS_PREADV2,
-            (*m.file).as_raw_fd() as c_int,
-            (&raw const iov).cast::<c_void>(),
-            1 as c_int,
-            off as c_ulong,
-            0 as c_ulong,
-            RWF_NOWAIT,
-        )
-    };
-    n == m.bytes as c_long
-}
+use tessera_kv::file_at::{FileExt, advise_random};
+pub(crate) use tessera_kv::read_pool::{ReadPool, read_multi};
+pub(crate) use tessera_kv::uring_pool::SpanIo as MultiSpan;
 
 pub(crate) struct Span {
     pub(crate) at: u64,
@@ -97,268 +14,13 @@ pub(crate) struct Span {
     pub(crate) end: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReadTask {
-    multi: *const MultiSpan,
-    len: usize,
-}
-
-// SAFETY: Shared only while `read_multi` waits for workers.
-unsafe impl Send for ReadTask {}
-// SAFETY: Each span writes a disjoint slice of its buffer.
-unsafe impl Sync for ReadTask {}
-
-#[derive(Default)]
-struct PoolShared {
-    epoch: u64,
-    active: usize,
-    closed: bool,
-    poisoned: bool,
-    task: Option<ReadTask>,
-    err: Option<io::Error>,
-}
-
-struct PoolState {
-    shared: Mutex<PoolShared>,
-    wake: Condvar,
-    done: Condvar,
-    cursor: AtomicUsize,
-}
-
-pub(crate) struct ReadPool {
-    state: Arc<PoolState>,
-    workers: Vec<std::thread::JoinHandle<()>>,
-}
-
-struct WorkerGuard<'a> {
-    state: &'a PoolState,
-    err: Option<io::Error>,
-    finished: bool,
-}
-
-impl Drop for WorkerGuard<'_> {
-    fn drop(&mut self) {
-        let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.finished {
-            s.poisoned = true;
-            s.closed = true;
-            if let Some(t) = s.task {
-                self.state.cursor.store(t.len, Ordering::Relaxed);
-            }
-            if s.err.is_none() {
-                s.err = Some(io::Error::other("ple read worker panicked"));
-            }
-            self.state.wake.notify_all();
-        } else if s.err.is_none() {
-            s.err = self.err.take();
-        }
-        s.active = s.active.saturating_sub(1);
-        if s.active == 0 {
-            self.state.done.notify_one();
-        }
-    }
-}
-
-struct WaitGuard<'a> {
-    state: &'a PoolState,
-}
-
-impl Drop for WaitGuard<'_> {
-    fn drop(&mut self) {
-        let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
-        while s.active > 0 {
-            s = self.state.done.wait(s).unwrap_or_else(|e| e.into_inner());
-        }
-        s.task = None;
-    }
-}
-
-pub(crate) fn drain_spans(task: ReadTask, cursor: &AtomicUsize) -> io::Result<()> {
-    // SAFETY: `multi` points to `task.len` valid entries.
-    let multi = unsafe { std::slice::from_raw_parts(task.multi, task.len) };
-    loop {
-        let i = cursor.fetch_add(1, Ordering::Relaxed);
-        if i >= task.len {
-            return Ok(());
-        }
-        let m = &multi[i];
-        // SAFETY: Each entry owns a disjoint buffer slice.
-        let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
-        // SAFETY: Caller keeps table files alive during `read_multi`.
-        if let Err(e) = unsafe { &*m.file }.read_exact_at(dst, m.at) {
-            cursor.store(task.len, Ordering::Relaxed);
-            return Err(e);
-        }
-    }
-}
-
-fn worker_loop(st: Arc<PoolState>, run_task: fn(ReadTask, &AtomicUsize) -> io::Result<()>) {
-    let mut seen = 0u64;
-    loop {
-        let (task, poisoned) = {
-            let mut s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
-            while s.epoch == seen && !s.closed {
-                s = st.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            if s.epoch == seen {
-                break;
-            }
-            seen = s.epoch;
-            (s.task.expect("ple task present"), s.poisoned)
-        };
-        let mut guard = WorkerGuard {
-            state: &st,
-            err: None,
-            finished: false,
-        };
-        if !poisoned && let Err(e) = run_task(task, &st.cursor) {
-            guard.err = Some(e);
-        }
-        guard.finished = true;
-    }
-}
-
-impl ReadPool {
-    pub(crate) fn new(threads: usize) -> Self {
-        Self::new_with(
-            threads,
-            |f| std::thread::Builder::new().name("ple-read".into()).spawn(f),
-            drain_spans,
-        )
-    }
-
-    pub(crate) fn new_with<F>(
-        threads: usize,
-        mut spawn: F,
-        run_task: fn(ReadTask, &AtomicUsize) -> io::Result<()>,
-    ) -> Self
-    where
-        F: FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>>,
-    {
-        let state = Arc::new(PoolState {
-            shared: Mutex::new(PoolShared::default()),
-            wake: Condvar::new(),
-            done: Condvar::new(),
-            cursor: AtomicUsize::new(0),
-        });
-        let mut workers = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let st = Arc::clone(&state);
-            let body: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-                worker_loop(st, run_task);
-            });
-            match spawn(body) {
-                Ok(handle) => workers.push(handle),
-                Err(_) => break,
-            }
-        }
-        Self { state, workers }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn worker_count(&self) -> usize {
-        self.workers.len()
-    }
-
-    fn run_task(&self, task: ReadTask) -> io::Result<()> {
-        {
-            let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if s.poisoned {
-                return Err(io::Error::other("ple read pool poisoned"));
-            }
-            self.state.cursor.store(0, Ordering::Release);
-            s.task = Some(task);
-            s.err = None;
-            s.active = self.workers.len();
-            s.epoch += 1;
-            self.state.wake.notify_all();
-        }
-        let guard = WaitGuard { state: &self.state };
-        let caller_err = drain_spans(task, &self.state.cursor).err();
-        drop(guard);
-        let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let worker_err = s.err.take().or_else(|| {
-            s.poisoned
-                .then(|| io::Error::other("ple read pool poisoned"))
-        });
-        caller_err.or(worker_err).map_or(Ok(()), Err)
-    }
-
-    pub(crate) fn read_multi(&self, multi: &[MultiSpan]) -> io::Result<()> {
-        self.run_task(ReadTask {
-            multi: multi.as_ptr(),
-            len: multi.len(),
-        })
-    }
-}
-
-impl Drop for ReadPool {
-    fn drop(&mut self) {
-        {
-            let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.closed = true;
-            self.state.wake.notify_all();
-        }
-        for h in self.workers.drain(..) {
-            let _ = h.join();
-        }
-    }
-}
-
-fn read_single(m: &MultiSpan) -> io::Result<()> {
-    // SAFETY: Single-span fallback reads directly into owned slice.
-    let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
-    // SAFETY: Caller keeps all files alive across `read_multi`.
-    unsafe { &*m.file }.read_exact_at(dst, m.at)
-}
-
-pub(super) fn read_multi(
-    uring: &mut BatchSlot,
-    pool: &mut Option<ReadPool>,
-    spans: &[MultiSpan],
-    cold: &mut Vec<MultiSpan>,
-) -> io::Result<()> {
-    if spans.len() <= 1 {
-        for m in spans {
-            read_single(m)?;
-        }
-        return Ok(());
-    }
-    if let Some(ring) = uring.get_mut() {
-        // SAFETY: Spans stay live and disjoint until `read_spans` returns.
-        return unsafe { ring.read_spans(spans) };
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    if spans.len() <= NOWAIT_MAX_SPANS {
-        cold.clear();
-        for m in spans {
-            if !try_read_nowait(m) {
-                cold.push(*m);
-            }
-        }
-        if cold.is_empty() {
-            return Ok(());
-        }
-        if cold.len() == 1 {
-            return read_single(&cold[0]);
-        }
-        return pool
-            .get_or_insert_with(|| ReadPool::new(READ_WORKERS))
-            .read_multi(cold);
-    }
-    let _ = cold;
-    pool.get_or_insert_with(|| ReadPool::new(READ_WORKERS))
-        .read_multi(spans)
-}
-
 enum BgJob {
     Prefetch {
         inner: Box<super::PleInner>,
         rows: Vec<crate::Row>,
         filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<Vec<u32>>,
         saved_lens: Vec<usize>,
     },
     Warm(Box<super::PleInner>),
@@ -373,6 +35,8 @@ pub(super) struct PrefetchDone {
     inner: Box<super::PleInner>,
     rows: Vec<crate::Row>,
     filled: usize,
+    own: Option<(usize, usize)>,
+    inv: Option<Vec<u32>>,
     saved_lens: Vec<usize>,
     result: io::Result<Vec<f32>>,
 }
@@ -424,13 +88,17 @@ fn run_bg_job(job: BgJob) -> BgDone {
             mut inner,
             rows,
             filled,
+            own,
+            inv,
             saved_lens,
         } => {
-            let result = inner.fill_vec(&rows, filled);
+            let result = inner.fill_vec(&rows, filled, own, inv.as_deref(), None);
             BgDone::Prefetch(Box::new(PrefetchDone {
                 inner,
                 rows,
                 filled,
+                own,
+                inv,
                 saved_lens,
                 result,
             }))
@@ -565,6 +233,8 @@ impl StoreState {
         bg: Option<&BgWorker>,
         rows: &[crate::Row],
         filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
     ) -> Option<io::Result<tessera_interp::Tensor>> {
         let done = match std::mem::replace(self, Self::Empty) {
             Self::Prefetch => match bg.expect("ple bg worker").take() {
@@ -580,12 +250,16 @@ impl StoreState {
                 return None;
             }
         };
-        if done.filled == filled && done.rows == rows {
-            let width = done.inner.embed_dim;
+        if done.filled == filled
+            && done.own == own
+            && done.inv.as_deref() == inv
+            && done.rows == rows
+        {
+            let (width, out_rows) = (done.inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
             *self = Self::Idle(done.inner);
             return Some(
                 done.result
-                    .map(|out| tessera_interp::Tensor::f32(vec![filled, width], out)),
+                    .map(|out| tessera_interp::Tensor::f32(vec![out_rows, width], out)),
             );
         }
         *self = Self::Idle(done.rollback());
@@ -665,7 +339,12 @@ fn distinct_decode_rows(rows: &[crate::Row]) -> bool {
 
 impl super::PleInner {
     /// Computes n-gram row IDs and miss spans without mutating `tokens`.
-    pub(super) fn prepare_warm_rows(&mut self, rows: &[crate::Row]) -> bool {
+    pub(super) fn prepare_warm_rows(
+        &mut self,
+        rows: &[crate::Row],
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) -> bool {
         if rows.is_empty() {
             return false;
         }
@@ -681,8 +360,21 @@ impl super::PleInner {
         for q in &mut self.jobs {
             q.clear();
         }
+        let head_shard =
+            (own.is_none() && inv.is_none() && rows.len() <= super::format::HEAD_SHARD_MAX_ROWS)
+                .then_some(self.shard)
+                .flatten();
+        let last_r = rows.len().saturating_sub(1);
+        let need_last = inv.is_none() && own.is_some_and(|(_, hi)| hi > rows.len());
+        let is_mine = |r| {
+            let dst = inv.map_or(r, |v| v[r] as usize);
+            own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst) || (need_last && r == last_r))
+        };
         if distinct_decode_rows(rows) {
-            for row in rows {
+            for (r, row) in rows.iter().enumerate() {
+                if !is_mine(r) {
+                    continue;
+                }
                 let s = row.slot as usize;
                 let pos = row.position as usize;
                 let tok = row.token as i32;
@@ -705,14 +397,14 @@ impl super::PleInner {
                     self.stop_at_eos,
                     &mut self.ids_buf,
                 );
-                self.queue_ids_buf(None);
+                self.queue_ids_buf(None, head_shard);
             }
         } else {
             let mut scratch: std::collections::HashMap<
                 usize,
                 (bool, std::collections::HashMap<usize, i32>),
             > = std::collections::HashMap::new();
-            for row in rows {
+            for (r, row) in rows.iter().enumerate() {
                 let s = row.slot as usize;
                 let pos = row.position as usize;
                 let tok = row.token as i32;
@@ -724,6 +416,9 @@ impl super::PleInner {
                     written.clear();
                 }
                 written.insert(pos, tok);
+                if !is_mine(r) {
+                    continue;
+                }
                 let win = (pos + 1).min(max_ctx);
                 let start = pos + 1 - win;
                 self.warm_hist.clear();
@@ -747,7 +442,7 @@ impl super::PleInner {
                     self.stop_at_eos,
                     &mut self.ids_buf,
                 );
-                self.queue_ids_buf(None);
+                self.queue_ids_buf(None, head_shard);
             }
         }
         let mut any = false;
@@ -766,20 +461,57 @@ impl super::PleStore {
         self.bg.as_ref()
     }
 
-    pub(super) fn start_bg_prefetch(
+    /// Prefetches an owned slice of the next chunk.
+    pub fn start_hint_owned(
         &mut self,
-        inner: Box<super::PleInner>,
+        bucket: impl FnOnce(usize) -> usize,
+        own: impl FnOnce(usize) -> Option<(usize, usize)>,
+    ) {
+        self.start_hint_inv(bucket, |_, nf| (own(nf), None));
+    }
+
+    /// Prefetches the next chunk with optional owned slice and `inv`.
+    pub fn start_hint_inv(
+        &mut self,
+        bucket: impl FnOnce(usize) -> usize,
+        plan: impl FnOnce(&[crate::Row], usize) -> (Option<(usize, usize)>, Option<Vec<u32>>),
+    ) {
+        if let Some(rows) = self.hint.take() {
+            let filled = bucket(rows.len());
+            let (own, inv) = plan(&rows, filled);
+            self.prefetch_next_inv(rows, filled, own, inv);
+        }
+    }
+
+    pub(super) fn prefetch_next_inv(
+        &mut self,
         rows: Vec<crate::Row>,
         filled: usize,
-        saved_lens: Vec<usize>,
-    ) -> StoreState {
+        own: Option<(usize, usize)>,
+        inv: Option<Vec<u32>>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        self.last_warm.clear();
+        let inner = self.state.reclaim(self.bg.as_ref());
+        if rows.iter().any(|r| {
+            r.position == 0
+                || (r.position as usize) < inner.tokens.get(r.slot as usize).map_or(0, Vec::len)
+        }) {
+            return;
+        }
+        let inner = self.state.take_idle(self.bg.as_ref());
+        let saved_lens: Vec<usize> = inner.tokens.iter().map(Vec::len).collect();
         let job = BgJob::Prefetch {
             inner,
             rows,
             filled,
+            own,
+            inv,
             saved_lens,
         };
-        if let Some(bg) = self.ensure_bg() {
+        self.state = if let Some(bg) = self.ensure_bg() {
             bg.submit(job);
             StoreState::Prefetch
         } else {
@@ -787,7 +519,7 @@ impl super::PleStore {
                 BgDone::Prefetch(done) => StoreState::ReadyPrefetch(done),
                 BgDone::Warm(inner) => StoreState::Idle(inner),
             }
-        }
+        };
     }
 
     /// Whether a background prefetch or warm task is in flight.
@@ -797,12 +529,31 @@ impl super::PleStore {
 
     /// Warms cache entries for `rows` without mutating token history.
     pub fn warm_rows(&mut self, rows: &[crate::Row]) {
+        self.warm_rows_inv(rows, None, None);
+    }
+
+    /// Warms cache entries for `own` rows without mutating token history.
+    pub fn warm_rows_owned(&mut self, rows: &[crate::Row], own: Option<(usize, usize)>) {
+        self.warm_rows_inv(rows, own, None);
+    }
+
+    /// Warms cache entries for `own` rows with optional `inv`.
+    pub fn warm_rows_inv(
+        &mut self,
+        rows: &[crate::Row],
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) {
         if rows.is_empty() || self.last_warm == rows {
             return;
         }
         self.last_warm.clear();
         self.last_warm.extend_from_slice(rows);
-        if !self.state.reclaim(self.bg.as_ref()).prepare_warm_rows(rows) {
+        if !self
+            .state
+            .reclaim(self.bg.as_ref())
+            .prepare_warm_rows(rows, own, inv)
+        {
             return;
         }
         let inner = self.state.take_idle(self.bg.as_ref());
@@ -817,86 +568,39 @@ impl super::PleStore {
         }
     }
 
+    /// Fills owned (or full) embeddings, padding the tail.
+    pub fn fill_owned(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+    ) -> io::Result<tessera_interp::Tensor> {
+        self.fill_owned_inv(rows, filled, own, None)
+    }
+
+    /// Fills owned (or full) embeddings placed by optional zigzag `inv`.
+    pub fn fill_owned_inv(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) -> io::Result<tessera_interp::Tensor> {
+        self.last_warm.clear();
+        if let Some(res) = self
+            .state
+            .take_prefetch(self.bg.as_ref(), rows, filled, own, inv)
+        {
+            return res;
+        }
+        self.state
+            .reclaim(self.bg.as_ref())
+            .fill(rows, filled, own, inv)
+    }
+
     /// Warms cache entries for owned `rows` without mutating history.
     pub fn warm_cache(&mut self, rows: Vec<crate::Row>) {
         self.warm_rows(&rows);
-    }
-}
-
-/// Writes a small single-table BF16 PLE fixture into `dir`.
-pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleConfig) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join(format!("ple-{id}.bin"));
-    let rows = 128usize;
-    let row_dim = 1usize;
-    let mut bytes = Vec::with_capacity(rows * row_dim * 2);
-    for r in 0..rows {
-        let v = ((r as f32) * 0.037).sin() * 0.2;
-        bytes.extend_from_slice(&tessera_graph::Bf16::from(v).0.to_le_bytes());
-    }
-    std::fs::write(&path, &bytes).unwrap();
-    let table = super::PleTable {
-        shards: vec![super::PleShard::new(path.clone(), 0, rows as u64)],
-        format: super::PleRowFormat::Bf16,
-        multipliers: vec![100003, 200003, 300007],
-        offsets: (0..16).map(|h| h * 8).collect(),
-        vocab_sizes: vec![8; 16],
-        token_map: None,
-        row_dim: None,
-        cache_rows: None,
-        trellis: None,
-    };
-    (path, super::PleConfig::single(table, 15, row_dim, 64))
-}
-
-/// Writes `n_tables` Engram PLE tables into `dir`.
-pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig {
-    std::fs::create_dir_all(dir).unwrap();
-    let row_dim = 4usize;
-    let stride = 128usize;
-    let heads = 4usize;
-    let vocab_sizes = vec![7i64, 11, 13, 17];
-    let mut offsets = Vec::with_capacity(heads);
-    let mut total_rows = 0i64;
-    for &v in &vocab_sizes {
-        offsets.push(total_rows);
-        total_rows += v;
-    }
-    let mut tables = Vec::with_capacity(n_tables);
-    for t in 0..n_tables {
-        let path = dir.join(format!("engram_{t}.bin"));
-        let mut raw = vec![0u8; total_rows as usize * stride];
-        for r in 0..total_rows as usize {
-            let off = r * stride;
-            let scale = tessera_graph::Bf16::from(0.05 + (r % 7) as f32 * 0.02 + t as f32 * 0.01);
-            for d in 0..row_dim {
-                let v = (((r * 13 + d * 5 + t * 3) % 29) as f32 - 14.0) * 0.25;
-                raw[off + d] = tessera_graph::E4M3::from(v).0;
-            }
-            raw[off + row_dim..off + row_dim + 2].copy_from_slice(&scale.0.to_le_bytes());
-        }
-        std::fs::write(&path, &raw).unwrap();
-        let token_map: Vec<i32> = (0..32).map(|i| (i * 3 + t as i32) % 23).collect();
-        tables.push(super::PleTable {
-            shards: vec![super::PleShard::new(path, 0, total_rows as u64)],
-            format: super::PleRowFormat::Fp8RowScale { stride },
-            multipliers: vec![101 + t as i64 * 2, 211 + t as i64 * 2, 307 + t as i64 * 2],
-            offsets: offsets.clone(),
-            vocab_sizes: vocab_sizes.clone(),
-            token_map: Some(token_map),
-            row_dim: None,
-            cache_rows: None,
-            trellis: None,
-        });
-    }
-    super::PleConfig {
-        tables,
-        pad_token: 31,
-        stop_at_eos: false,
-        row_dim,
-        cache_rows: 16,
     }
 }
 
@@ -932,24 +636,4 @@ pub(super) fn open_shard_files(
         indices.push(idx);
     }
     Ok((files, indices))
-}
-
-/// Verifies `file` covers `rows` of `disk_bytes` starting at `offset`.
-pub(super) fn check_extent(
-    file: &std::fs::File,
-    offset: u64,
-    rows: u64,
-    disk_bytes: usize,
-) -> std::io::Result<()> {
-    let need = rows
-        .checked_mul(disk_bytes as u64)
-        .and_then(|n| offset.checked_add(n));
-    let have = file.metadata()?.len();
-    match need {
-        Some(end) if end <= have => Ok(()),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("PLE backing file too short ({have} bytes)"),
-        )),
-    }
 }

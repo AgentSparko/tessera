@@ -152,15 +152,16 @@ fn suffix_split_metrics() {
     assert_eq!(st.split_counts(3, 3), ((2, 2), (1, 1)));
 
     let snap = || {
-        (
-            counter_val("tessera:spec_drafter_steps_total"),
-            counter_val("tessera:spec_drafter_draft_tokens_total"),
-            counter_val("tessera:spec_drafter_accepted_tokens_total"),
-            counter_val("tessera:spec_suffix_steps_total"),
-            counter_val("tessera:spec_suffix_bypass_steps_total"),
-            counter_val("tessera:spec_suffix_draft_tokens_total"),
-            counter_val("tessera:spec_suffix_accepted_tokens_total"),
-        )
+        [
+            "tessera:spec_drafter_steps_total",
+            "tessera:spec_drafter_draft_tokens_total",
+            "tessera:spec_drafter_accepted_tokens_total",
+            "tessera:spec_suffix_steps_total",
+            "tessera:spec_suffix_bypass_steps_total",
+            "tessera:spec_suffix_draft_tokens_total",
+            "tessera:spec_suffix_accepted_tokens_total",
+        ]
+        .map(counter_val)
     };
     let b = snap();
     SpecStats::record_source_metrics((0, 0), (0, 0));
@@ -168,16 +169,29 @@ fn suffix_split_metrics() {
     SpecStats::record_source_metrics((0, 0), (8, 6));
     SpecStats::record_source_metrics((3, 3), (5, 2));
     let a = snap();
+    let d: Vec<u64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+    assert_eq!(d, [2, 7, 6, 2, 1, 13, 8]);
+}
+
+#[test]
+fn suffix_cursor_boilerplate() {
+    let prompt: Vec<u32> = (0u32..40)
+        .flat_map(|i| [1, 2, 3, 4, 5, 6, 1000 + i, 7, 8, 9, 10, 11])
+        .collect();
+    let mut hist = prompt.clone();
+    let mut st = SuffixState::new(SuffixCfg::default(), &hist);
+    let flat = SpecLen::fixed(5).with_cost(CostModel::default());
+    hist.extend_from_slice(&prompt[6..18]);
+    let d0 = st.peek_bypass(&hist, &[], &flat, 64).unwrap();
+    assert_eq!(&d0[..4], &prompt[18..22]);
+    st.set_direct(d0.len());
+    st.observe(d0.len(), d0.len());
+    hist.extend_from_slice(&prompt[18..30]);
+    assert_eq!(st.peek_bypass(&hist, &[], &flat, 64).unwrap()[0], 1002);
+    hist.extend_from_slice(&[9999, 9998]);
+    hist.extend_from_slice(&prompt[30..36]);
     assert_eq!(
-        (
-            a.0 - b.0,
-            a.1 - b.1,
-            a.2 - b.2,
-            a.3 - b.3,
-            a.4 - b.4,
-            a.5 - b.5,
-            a.6 - b.6,
-        ),
-        (2, 7, 6, 2, 1, 13, 8)
+        st.peek_bypass(&hist, &[], &flat, 64).unwrap()[0],
+        prompt[36]
     );
 }

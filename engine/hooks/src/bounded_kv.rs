@@ -362,6 +362,8 @@ fn kept_refs(op: &mut Op) -> Vec<&mut u32> {
         Op::Qsa(q) => q.block_cache.iter_mut().collect(),
         Op::GroupIndex(gi) => gi.raw_state.iter_mut().chain(&mut gi.group_cache).collect(),
         Op::Hca(h) => h.state.iter_mut().collect(),
+        Op::PoolKv(p) => p.state.iter_mut().collect(),
+        Op::CacheComp(c) => vec![&mut c.kept],
         _ => Vec::new(),
     }
 }

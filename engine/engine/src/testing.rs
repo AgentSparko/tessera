@@ -189,6 +189,8 @@ pub fn argmax_rows(logits: &[f32], vocab: usize) -> Vec<u32> {
         .collect()
 }
 
+#[doc(hidden)]
+pub use crate::ple::{pack_f32_bytes, scatter_head_shards};
 pub use tessera_engine_hooks::ple::engram_tables;
 
 /// A small single-table PLE file and its config.

@@ -45,6 +45,9 @@ tessera_kernel_registry::knob_table! {
     tree_cost_prune = 0, knob 0..=1;
     // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
     draft_mode = 0, knob 0..=3;
+    draft_chain = 1, knob 1..=3;
+    chain_conf = 50, knob 0..=100;
+    chain_refill = 0, knob 0..=1;
     max_k = 0, knob 0..=15;
     lp_scale = 1000, knob 250..=4000;
     cal_prior = 4000, knob 100..=64_000;
@@ -70,6 +73,9 @@ pub(crate) const LIVE_SPEC: &[&str] = &[
     "draft_temp_cap",
     "pack_prefill",
     "draft_mode",
+    "draft_chain",
+    "chain_conf",
+    "chain_refill",
     "max_k",
     "lp_scale",
     "cal_prior",
@@ -202,6 +208,8 @@ pub(crate) struct Policy {
     pub draft_temp_cap_milli: usize,
     /// True when `spec:draft_mode = 1` bypasses model drafting.
     pub draft_off: bool,
+    /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
+    pub chain_cfg: [usize; 3],
 }
 
 impl Policy {
@@ -209,6 +217,7 @@ impl Policy {
     pub(crate) fn of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Self {
         let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
         let probe = r.draft.load().map_or(0, |l| l.probe());
+        let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
         let core = &r.core;
         Self {
             chunk: core.prefill_chunk,
@@ -220,6 +229,7 @@ impl Policy {
             gumbel: core.gumbel_coupled,
             draft_temp_cap_milli: core.draft_temp_cap_milli,
             draft_off: core.draft_off,
+            chain_cfg,
         }
     }
 
@@ -230,6 +240,9 @@ impl Policy {
         }
         if let Some(load) = r.draft.load() {
             load.set_probe(self.probe);
+        }
+        if let Some(chain) = r.draft.chain() {
+            *chain = self.chain_cfg;
         }
         let core = &mut r.core;
         core.prefill_chunk = self.chunk;
@@ -259,6 +272,11 @@ impl Policy {
             self.draft_off,
             self.prefill_rows,
         );
+        let [blocks, conf, refill] = self.chain_cfg;
+        let packed = (blocks.clamp(1, 3) as u32)
+            | ((conf.min(100) as u32) << 8)
+            | ((u32::from(refill != 0)) << 16);
+        w.u32(packed);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
@@ -270,6 +288,13 @@ impl Policy {
             draft_off,
             prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
+        let packed = r.u32()?;
+        let blocks = (packed & 0xff) as usize;
+        let conf = ((packed >> 8) & 0xff) as usize;
+        let refill = ((packed >> 16) & 0xff) as usize;
+        if !(1..=3).contains(&blocks) || conf > 100 || refill > 1 {
+            return None;
+        }
         Some(Self {
             chunk,
             prefill_rows,
@@ -280,6 +305,7 @@ impl Policy {
             gumbel,
             draft_temp_cap_milli,
             draft_off,
+            chain_cfg: [blocks, conf, refill],
         })
     }
 }

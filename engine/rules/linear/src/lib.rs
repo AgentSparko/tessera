@@ -45,25 +45,19 @@ fn has_fused_reader(tree: &tessera_lower::Tree, t: tessera_lower::T) -> bool {
     if tree.root(t) {
         return false;
     }
-    let mut reader = None;
-    for u in ((t.0 + 1)..tree.len() as u32).map(tessera_lower::T) {
-        if tree.node(u).args.contains(&t) {
-            if reader.is_some() {
-                return false;
-            }
-            reader = Some(u);
-        }
+    let users = tree.users(t);
+    let Some(&u) = users.first() else {
+        return false;
+    };
+    if users.iter().any(|&v| v != u) {
+        return false;
     }
-    reader.is_some_and(|u| {
-        matches!(
-            tree.node(u).term,
-            tessera_lower::Term::Stage(
-                tessera_graph::Stage::Add
-                    | tessera_graph::Stage::Mul
-                    | tessera_graph::Stage::Act(_)
-            )
+    matches!(
+        tree.node(u).term,
+        tessera_lower::Term::Stage(
+            tessera_graph::Stage::Add | tessera_graph::Stage::Mul | tessera_graph::Stage::Act(_)
         )
-    })
+    )
 }
 
 /// Sibling MXFP8 matmuls sharing one input.
@@ -80,7 +74,6 @@ pub fn find_mxfp8_siblings(
     min_n: usize,
     k_align: usize,
 ) -> Option<SiblingGroup> {
-    use tessera_lower::T;
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
     if !io::mx8_weight(first.form)
         || first.x_mx8
@@ -99,8 +92,12 @@ pub fn find_mxfp8_siblings(
     let want_c = tree.compute_at(at);
     let mut group = Vec::with_capacity(3);
     group.push((at, first.w, first.n));
-    for i in ((first.x.0 + 1)..at.0).rev() {
-        let t = T(i);
+    let mut prev = None;
+    for &t in tree.users(first.x).iter().rev() {
+        if t.0 >= at.0 || Some(t) == prev {
+            continue;
+        }
+        prev = Some(t);
         let Some(Ok(s)) = check_mm_base_with(tree, t, true, false) else {
             continue;
         };
@@ -115,9 +112,7 @@ pub fn find_mxfp8_siblings(
             && tree.node(t).form.name() == y_form
             && tree.compute_at(t) == want_c
             && !tree.outputs.iter().any(|(o, _)| *o == t)
-            && !((t.0 + 1)..at.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&t))
+            && !tree.users(t).iter().any(|&u| u.0 > t.0 && u.0 < at.0)
             && !has_fused_reader(tree, t)
         {
             group.push((t, s.w, s.n));

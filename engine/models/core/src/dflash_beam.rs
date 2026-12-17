@@ -76,7 +76,7 @@ pub struct BeamOutputs {
 impl BeamOutputs {
     /// Bitmask bits enabling step-0 candidate extraction on Entry 0.
     pub fn extra_bits(self) -> u32 {
-        (1u32 << self.ids_out.min(31)) | (1u32 << self.vals_out.min(31))
+        (1u32 << self.ids_out.min(30)) | (1u32 << self.vals_out.min(30))
     }
 
     /// Filters padded (`>= vocab`) and non-finite step-0 outputs.

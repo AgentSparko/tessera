@@ -109,6 +109,46 @@ fn retune_target_paths() {
     assert_eq!(r["recipe"], serde_json::json!(cur));
     assert!(t.apply(ok).unwrap_err().contains("worker stopped"));
 }
+
+#[test]
+fn live_only_mode() {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
+    let cur = Recipe::default();
+    let eng = Engine::open(g.clone(), 16, &cur, &host_settings()).unwrap();
+    let seat = Turns::new(tessera_routes::mocks::RULES).seat("m", 0, 0);
+    let mk =
+        |m| Tuner::new("m", &eng, &g, 4, &cur, (Waker::Seat(seat.asker()), None)).reload_mode(m);
+    let put = |t: &Tuner, s| t.apply(format!(r#"{{"recipe":{{"shape":[{s}]}}}}"#).as_bytes());
+    let t = mk(ReloadMode::Retune);
+    let res = put(&t, r#"["spec:suffix_max",64]"#).unwrap();
+    assert!(res["applying"] == true && res["live"] == true);
+    let asked = t.take().unwrap();
+    assert!(asked.live && asked.recipe.shape.get("spec", "suffix_max") == Some(64));
+    t.loaded_live(&asked.recipe, 0.001);
+    assert_eq!(t.recipe()["loads"], serde_json::json!(1));
+    for s in [
+        r#"["spec:tree_budget",8]"#,
+        r#"["spec:dflash_overlap",0]"#,
+        r#"["spec:ttt_lr",100]"#,
+        r#"["spec:dual_dwell",12]"#,
+        r#"["spec:tree_budget",8],["attn_res:warps",4]"#,
+    ] {
+        assert!(put(&t, s).unwrap_err().contains("boot-only spec"));
+    }
+    let res = put(&t, r#"["spec:lp_scale",1200],["attn_res:warps",4]"#).unwrap();
+    assert!(res["live"] == false && res["lowered"].is_object() && !t.take().unwrap().live);
+    let err = t.apply(br#"{"draft":{"shape":[]}}"#).unwrap_err();
+    assert!(err.contains("no drafter"));
+    let t = mk(ReloadMode::LiveOnly);
+    assert_eq!(t.schema()["reload_mode"], "live_only");
+    let res = put(&t, r#"["spec:draft_mode",2],["spec:draft_chain",2]"#).unwrap();
+    assert_eq!(res["live"], true);
+    t.loaded_live(&t.take().unwrap().recipe, 0.001);
+    assert_eq!(t.apply(b"{}").unwrap()["unchanged"], true);
+    assert!(t.apply(br#"{"force":true}"#).is_err());
+    assert!(put(&t, r#"["attn_res:warps",4]"#).is_err());
+}
+
 #[test]
 fn ranked_guided_steps() {
     use super::draft::guided_steps;

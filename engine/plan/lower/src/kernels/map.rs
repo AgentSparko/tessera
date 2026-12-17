@@ -198,9 +198,11 @@ fn act_expr(a: Act) -> Expr {
         }
         Act::Softplus => {
             let most = call(Intrinsic::Max, vec![v(), neg(v())]);
-            let tail = Expr::bin(BinOp::Add, lit(1.0), call(Intrinsic::Exp, vec![neg(most)]));
-            let floor = call(Intrinsic::Max, vec![v(), lit(0.0)]);
-            Expr::bin(BinOp::Add, floor, call(Intrinsic::Log, vec![tail]))
+            let tail = call(
+                Intrinsic::Log1p,
+                vec![call(Intrinsic::Exp, vec![neg(most)])],
+            );
+            Expr::bin(BinOp::Add, call(Intrinsic::Max, vec![v(), lit(0.0)]), tail)
         }
         Act::Gelu => {
             let scaled = Expr::bin(BinOp::Mul, v(), lit(std::f64::consts::FRAC_1_SQRT_2));

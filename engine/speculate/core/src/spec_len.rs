@@ -2,7 +2,7 @@
 
 pub use batch::{BatchSkip, pad_tail, row_lp, take_cols};
 pub use depth::{LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths};
-use length::{ADAPTIVE, FIXED, LENGTHS};
+use length::{ADAPTIVE, FIXED, LENGTHS, VERIFY_SLOTS, verify_slot};
 use serde::{Deserialize, Serialize};
 use tessera_engine_comm::{Reader, Writer};
 
@@ -324,7 +324,7 @@ pub struct SpecLen {
     pub cost: CostModel,
     seed_cost: CostModel,
     timing: StepTiming,
-    verify_tbl: [f64; MAX_K + 2],
+    verify_tbl: [f64; VERIFY_SLOTS],
     verify_curve: (f64, f64, f64),
     pub seed: [f64; MAX_K + 1],
     pn: [f64; MAX_K + 1],
@@ -495,12 +495,12 @@ impl SpecLen {
         if b == 0 {
             return self.cost.verify_ms(0);
         }
-        if b <= MAX_K + 1 {
-            return self.verify_tbl[b];
+        if let Some(idx) = verify_slot(b) {
+            return self.verify_tbl[idx];
         }
         let (base, slope, gamma) = self.verify_curve;
         let tail = base + slope * ((b - 1) as f64).powf(gamma);
-        tail.max(self.verify_tbl[MAX_K + 1])
+        tail.max(self.verify_tbl[VERIFY_SLOTS - 1])
     }
 
     fn refresh_timing(&mut self) {

@@ -1,11 +1,11 @@
 //! Typing rules for attention and its optional arguments.
 
-use crate::dims::{Dim, DimExpr};
+use crate::dims::{Dim, DimExpr, Shape};
 use crate::infer::{
     ErrorKind, TypeError, finite, front, groups, key_lists, need, poly, row_ids, same, same_shape,
     side, valued,
 };
-use crate::node::{Attend, Graph, Hca};
+use crate::node::{Attend, CacheComp, DualAttend, Graph, Hca, PoolKv, SparseIndex};
 use crate::types::{DType, Placement, TensorType};
 
 /// Keys match values, heads group, split by query head.
@@ -450,6 +450,243 @@ pub(crate) fn hca(g: &Graph, h: Hca, a: &[&TensorType]) -> Result<TensorType, Ty
                 cos.shape.0[0]
             )
         })?;
+    }
+    Ok(q.clone())
+}
+
+fn scaled_dim(d: &DimExpr, ratio: u32) -> DimExpr {
+    DimExpr::Mul(
+        Box::new(d.clone()),
+        Box::new(DimExpr::Const(u64::from(ratio))),
+    )
+}
+
+/// Validates softmax-gated KV pooling in forward or ragged mode.
+pub(crate) fn pool_kv(g: &Graph, p: PoolKv, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+    finite(p.eps, "pool_kv norm eps")?;
+    need(p.ratio > 0, ErrorKind::Value, || {
+        "pool_kv ratio must be positive".into()
+    })?;
+    let (kv, gate, norm) = (a[0], a[1], a[2]);
+    let lead = if p.state.is_some() { 1 } else { 2 };
+    let fits = kv.rank() == lead + 1
+        && same_shape(&g.dims, &kv.shape, &gate.shape)?
+        && norm.rank() == 1
+        && same(&g.dims, &norm.shape.0[0], &kv.shape.0[lead])?;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "pool_kv shapes mismatch: kv={}, gate={}, norm={}",
+            kv.shape, gate.shape, norm.shape
+        )
+    })?;
+    need(
+        [kv, gate, norm]
+            .iter()
+            .all(|t| t.dtype.is_float() && t.placement == Placement::Replicated),
+        ErrorKind::DType,
+        || "pool_kv requires replicated float inputs".into(),
+    )?;
+    if let Some(idx) = p.state {
+        let st = g
+            .kept
+            .get(idx as usize)
+            .ok_or_else(|| ErrorKind::Reference.err("pool_kv kept state index out of range"))?;
+        let ok = st.rank() == 3
+            && st.dtype == DType::F32
+            && st.placement == Placement::Replicated
+            && same(
+                &g.dims,
+                &st.shape.0[1],
+                &DimExpr::Const(2 * u64::from(p.ratio)),
+            )?
+            && same(&g.dims, &st.shape.0[2], &kv.shape.0[lead])?;
+        need(ok, ErrorKind::Shape, || {
+            format!("pool_kv state {} invalid", st.shape)
+        })?;
+        row_ids(&g.dims, &kv.shape, a[3], a[4])?;
+    }
+    Ok(kv.clone())
+}
+
+/// Validates conditional compressed-row writes into a paged kept cache.
+pub(crate) fn cache_comp(
+    g: &Graph,
+    c: CacheComp,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
+    need(c.ratio > 0, ErrorKind::Value, || {
+        "cache_comp ratio must be positive".into()
+    })?;
+    let kept = g
+        .kept
+        .get(c.kept as usize)
+        .ok_or_else(|| ErrorKind::Reference.err("cache_comp kept index out of range"))?;
+    let (rows, slots, pos) = (a[0], a[1], a[2]);
+    let fits = rows.rank() == 2
+        && kept.rank() == 3
+        && same(
+            &g.dims,
+            &scaled_dim(&kept.shape.0[2], c.ratio),
+            &rows.shape.0[1],
+        )?;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "cache_comp rows {} do not fit kept {}",
+            rows.shape, kept.shape
+        )
+    })?;
+    row_ids(&g.dims, &rows.shape, slots, pos)?;
+    need(
+        rows.dtype == kept.dtype
+            && rows.dtype.is_float()
+            && rows.placement == Placement::Replicated
+            && kept.placement == Placement::Replicated,
+        ErrorKind::DType,
+        || "cache_comp requires replicated matching float types".into(),
+    )?;
+    Ok(kept.clone())
+}
+
+/// Validates the sparse ReLU MQA indexer with optional candidate blocks.
+pub(crate) fn sparse_index(
+    g: &Graph,
+    s: SparseIndex,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
+    let cfg_ok =
+        s.ratio > 0 && s.topk > 0 && ((s.cand_topk == 0 && !s.has_cand) || s.block_size > 0);
+    need(cfg_ok, ErrorKind::Value, || {
+        "invalid sparse_index parameters".into()
+    })?;
+    let (q, w, k) = (a[0], a[1], a[2]);
+    let lead = if s.ragged { 1 } else { 2 };
+    let k_dim_ok = k.rank() == 3
+        && if s.ragged {
+            same(
+                &g.dims,
+                &scaled_dim(&k.shape.0[2], s.ratio),
+                &q.shape.0[lead + 1],
+            )?
+        } else {
+            same_shape(&g.dims, &front(&k.shape, 2), &front(&q.shape, 2))?
+                && same(&g.dims, &k.shape.0[2], &q.shape.0[lead + 1])?
+        };
+    let fits = q.rank() == lead + 2
+        && w.rank() == lead + 1
+        && same_shape(&g.dims, &front(&q.shape, lead), &front(&w.shape, lead))?
+        && same(&g.dims, &q.shape.0[lead], &w.shape.0[lead])?
+        && k_dim_ok;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "sparse_index shapes mismatch: q={}, w={}, k={}",
+            q.shape, w.shape, k.shape
+        )
+    })?;
+    let want = if s.ragged && q.placement == (Placement::Owned { axis: 0 }) {
+        Placement::Owned { axis: 0 }
+    } else {
+        Placement::Replicated
+    };
+    need(
+        [q, w]
+            .iter()
+            .all(|t| t.dtype.is_float() && t.placement == want)
+            && k.dtype.is_float()
+            && k.placement == Placement::Replicated,
+        ErrorKind::DType,
+        || "sparse_index requires replicated or owned float inputs".into(),
+    )?;
+    if s.has_cand {
+        let cand = a[3];
+        let ok = cand.rank() == lead + 1
+            && same_shape(&g.dims, &front(&cand.shape, lead), &front(&q.shape, lead))?;
+        need(ok, ErrorKind::Shape, || {
+            format!("sparse_index cand {} mismatch", cand.shape)
+        })?;
+        side("sparse_index cand", cand, DType::U32, want)?;
+    }
+    if s.ragged {
+        let base = 3 + usize::from(s.has_cand);
+        row_ids(&g.dims, &q.shape, a[base], a[base + 1])?;
+    }
+    let mut out = front(&q.shape, lead).0;
+    out.push(DimExpr::Const(s.out_len()));
+    Ok(TensorType {
+        shape: Shape(out),
+        dtype: DType::U32,
+        placement: want,
+    })
+}
+
+/// Validates shared-softmax attention over SWA keys, picked keys, sinks.
+pub(crate) fn dual_attend(
+    g: &Graph,
+    d: DualAttend,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
+    finite(d.scale, "dual_attend scale")?;
+    need(d.window > 0 && d.ratio > 0, ErrorKind::Value, || {
+        "dual_attend requires positive window and ratio".into()
+    })?;
+    let (q, swa, comp, ids, sinks) = (a[0], a[1], a[2], a[3], a[4]);
+    let lead = if d.ragged { 1 } else { 2 };
+    let (head_ax, dim_ax) = (lead, lead + 1);
+    let comp_ok = comp.rank() == 3
+        && if d.ragged {
+            same(&g.dims, &swa.shape.0[0], &comp.shape.0[0])?
+                && same(&g.dims, &swa.shape.0[1], &comp.shape.0[1])?
+                && same(
+                    &g.dims,
+                    &scaled_dim(&comp.shape.0[2], d.ratio),
+                    &q.shape.0[dim_ax],
+                )?
+        } else {
+            same_shape(&g.dims, &front(&comp.shape, 2), &front(&q.shape, 2))?
+                && same(&g.dims, &comp.shape.0[2], &q.shape.0[dim_ax])?
+        };
+    let fits = q.rank() == lead + 2
+        && swa.rank() == 4
+        && sinks.rank() == 1
+        && same(&g.dims, &swa.shape.0[2], &DimExpr::Const(1))?
+        && same(&g.dims, &swa.shape.0[3], &q.shape.0[dim_ax])?
+        && same(&g.dims, &sinks.shape.0[0], &q.shape.0[head_ax])?
+        && (d.ragged || same_shape(&g.dims, &front(&swa.shape, 2), &front(&q.shape, 2))?)
+        && comp_ok;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "dual_attend mismatch: q={}, swa={}, comp={}, sinks={}",
+            q.shape, swa.shape, comp.shape, sinks.shape
+        )
+    })?;
+    key_lists(&g.dims, ids, q, lead)?;
+    need(
+        [q, swa, comp, sinks].iter().all(|t| t.dtype.is_float()),
+        ErrorKind::DType,
+        || "dual_attend requires float inputs".into(),
+    )?;
+    let want_sinks = match q.placement {
+        Placement::Replicated => Placement::Replicated,
+        Placement::Split { axis, groups } if axis == head_ax as u32 => {
+            Placement::Split { axis: 0, groups }
+        }
+        other => {
+            return Err(ErrorKind::Placement.err(format!("dual_attend q {other:?} unsupported")));
+        }
+    };
+    need(
+        swa.placement == Placement::Replicated
+            && comp.placement == Placement::Replicated
+            && sinks.placement == want_sinks,
+        ErrorKind::Placement,
+        || {
+            format!(
+                "dual_attend placement mismatch: q={:?}, sinks={:?}",
+                q.placement, sinks.placement
+            )
+        },
+    )?;
+    if d.ragged {
+        row_ids(&g.dims, &q.shape, a[5], a[6])?;
     }
     Ok(q.clone())
 }

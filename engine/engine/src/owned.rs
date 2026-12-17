@@ -237,7 +237,12 @@ fn probe_shapes(
     let reserve = (max_k("reserve_mib") as u64).saturating_mul(1 << 20);
     let held_reserve = (max_k("held_mib") as u64).saturating_mul(1 << 20);
     let ranks = bucket_ranks(device);
-    let cap = graph_row_cap(g, slots, context, crate::schedule::ring_chunk(g));
+    let cap = graph_row_cap(
+        g,
+        slots,
+        context,
+        crate::schedule::ring_chunk(g, &device.knobs),
+    );
     let bucket_clamped = |raw: usize| {
         let clamped = raw.clamp(1, cap.max(1));
         let bucket = row_bucket_capped(clamped, ranks, cap);
@@ -283,7 +288,8 @@ pub(crate) fn stage_owned(
         .and_then(|(sg, smin)| ranks::build_owned(sg, *smin, true));
     // Probe full KV capacity without initial dynamic-pool capping.
     let probe_dev = device.clone().with_kept_alloc(None);
-    let stateful = g.nodes.iter().any(|n| n.op.recurrent()) || crate::schedule::ring_chunk(&g) > 0;
+    let stateful = g.nodes.iter().any(|n| n.op.recurrent())
+        || crate::schedule::ring_chunk(&g, &device.knobs) > 0;
     let ((prefill, verify), reserve) = probe_shapes(&g, full, (slots, context), device);
     let hi = prefill.max(verify);
     if hi < r0 {
@@ -303,7 +309,12 @@ pub(crate) fn stage_owned(
     let upto = &[Context, Segments];
     let bctx = (
         bucket_ranks(device),
-        graph_row_cap(&g, slots, context, crate::schedule::ring_chunk(&g)),
+        graph_row_cap(
+            &g,
+            slots,
+            context,
+            crate::schedule::ring_chunk(&g, &device.knobs),
+        ),
     );
     let sizes_for = |rows: &[Row], picks: &[u32]| {
         let (mut sizes, _) = launch_of(rows, picks, slots, context, bctx);
@@ -331,10 +342,10 @@ pub(crate) fn stage_owned(
         delta,
         sizer::largest_full_weight(base, runner.plan(), &plan, ranks),
     );
-    let (mut high, mut need) = ((0u64, 0u64, 0u64), 0u64);
+    let (mut high, mut need) = ([0u64; 5], 0u64);
     let mut admit = |p: &Plan| {
-        let (_, pk, pc, pp) = sizer::plan_parts(p);
-        high = (high.0.max(pk), high.1.max(pc), high.2.max(pp));
+        let pp = sizer::plan_parts(p);
+        high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
         let Some(n) = sizer::stage_fits(runner, stats, high, reserve) else {
             return false;
         };
@@ -356,7 +367,7 @@ pub(crate) fn stage_owned(
     while r <= hi {
         let filled = row_bucket_capped(r, bctx.0, bctx.1);
         r = filled.saturating_add(1);
-        let picks: Vec<u32> = (0..filled as u32).collect();
+        let picks: Vec<u32> = (0..filled.min(verify.max(slots).max(1)) as u32).collect();
         let rows = make_rows(filled);
         let peeks = stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1);
         for peek in [false, true].into_iter().filter(|&p| !p || peeks) {

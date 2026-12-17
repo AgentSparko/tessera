@@ -301,6 +301,74 @@ pub struct Hca {
     pub state: Option<u32>,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Softmax-gated pooling of consecutive rows with RMSNorm.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolKv {
+    pub ratio: u32,
+    pub eps: f32,
+    /// Kept partial-group state `[Seqs, 2 * ratio, D]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<u32>,
+}
+
+/// Writes completed compressed rows into paged kept cache.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheComp {
+    pub kept: u32,
+    pub ratio: u32,
+}
+
+/// Sparse ReLU MQA indexer with optional candidate blocks.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SparseIndex {
+    pub ratio: u32,
+    pub topk: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cand_topk: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub block_size: u32,
+    /// Offset in `cand` where candidate block ids start.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cand_off: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_cand: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ragged: bool,
+}
+
+impl SparseIndex {
+    /// Expected argument count.
+    pub fn arity(&self) -> usize {
+        3 + usize::from(self.has_cand) + 2 * usize::from(self.ragged)
+    }
+
+    /// Output width: top-k positions plus optional candidate blocks.
+    pub fn out_len(&self) -> u64 {
+        u64::from(self.topk) + u64::from(self.cand_topk)
+    }
+}
+
+/// Shared-softmax MQA over sliding window, picked keys, sinks.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DualAttend {
+    pub window: u32,
+    pub ratio: u32,
+    pub scale: f32,
+    /// Prefix of `ids` to read (`0` reads all entries).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub topk: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ragged: bool,
+}
+
 /// Multi-axis rotary parameters for QSA block keys.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

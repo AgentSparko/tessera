@@ -273,15 +273,28 @@ fn warm_suffix_verify() {
 #[test]
 fn warm_deep_contexts() {
     let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
-    let e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
-    // Prefills and decodes expand. Small tails and deep contexts stay.
+    let mut e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
+    // Prefills, tail splits, and decodes expand, others stay shallow.
+    let d: &[usize] = &[1024, 4096, 8192, 16384, 32768, 65536];
     for (rows, prefill, ctx, want) in [
-        (8192, true, 8192, vec![8192, 16384, 32768, 65536]),
-        (1024, true, 1024, vec![1024, 8192, 32768, 65536]),
-        (512, true, 512, vec![512]),
-        (1, false, 1, vec![1, 8192, 32768, 65536]),
-        (1, false, 8192, vec![8192]),
+        (8192, true, 8192, &d[2..]),
+        (1024, true, 1024, d),
+        (64, true, 64, &[64, 4096, 8192, 16384, 32768, 65536][..]),
+        (64, true, 8192, &[8192][..]),
+        (512, true, 512, &[512][..]),
+        (1, false, 1, &[1, 4096, 8192, 16384, 32768, 65536][..]),
+        (4, false, 1, &[1, 8192, 32768, 65536][..]),
+        (1, false, 8192, &[8192][..]),
     ] {
         assert_eq!(e.warm_contexts(rows, prefill, ctx), want);
+    }
+    (e.recurrent, e.zigzag_ratio) = (true, 2);
+    assert_eq!(
+        e.warm_contexts(2, false, 1),
+        [1, 4096, 8192, 16384, 32768, 65536]
+    );
+    for (st, r, w) in [(false, 1, 1), (true, 1, 0), (true, 2, 1), (true, 0, 0)] {
+        (e.used_attn, e.stateful, e.zigzag_ratio) = (true, st, r);
+        assert_eq!(e.can_zigzag(), w == 1);
     }
 }

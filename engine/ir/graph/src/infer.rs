@@ -7,7 +7,9 @@ use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
 use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
 use crate::types::{DType, EpPart, Outer, Placement, TensorType};
-use attend::{attend, hca, heads_fit, ssm, ssm_rows};
+use attend::{
+    attend, cache_comp, dual_attend, hca, heads_fit, pool_kv, sparse_index, ssm, ssm_rows,
+};
 pub(crate) use rows::keeps_zero;
 use rows::{max_axis, mean, mix, row, shift};
 
@@ -177,6 +179,10 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         },
         Op::GroupIndex(gi) => group_index(g, *gi, args),
         Op::Hca(h) => hca(g, *h, args),
+        Op::PoolKv(p) => pool_kv(g, *p, args),
+        Op::CacheComp(c) => cache_comp(g, *c, args),
+        Op::SparseIndex(s) => sparse_index(g, *s, args),
+        Op::DualAttend(d) => dual_attend(g, *d, args),
         Op::Qsa(q) => qsa(g, q, args),
         Op::Row(r) => row(&g.dims, &r.0, args),
         Op::Mask(_) => select::mask(args[0]),

@@ -1,4 +1,13 @@
 use crate::kept::Kept;
+use crate::{Lanes, Row};
+
+fn row(slot: u32, pos: u32) -> Row {
+    Row {
+        slot,
+        token: 0,
+        position: pos,
+    }
+}
 
 /// Keeps a 40-row tail with snapshots.
 fn keep_tail(kept: &mut Kept, tok: Vec<u32>, snaps: Vec<(usize, u32)>, drop: usize) -> u32 {
@@ -100,4 +109,78 @@ fn snap_cap_order() {
         last = check_churn(&mut kept, &mut host, slots, t, cap);
     }
     assert_eq!(last.map(|s| kept.snap_ids(s)), [vec![4], vec![6, 7, 4]]);
+}
+
+#[test]
+fn exact_tail_adopt() {
+    let mut paged = Kept::paged(2, 64, 8, 16);
+    let mut lanes = Lanes::new(16, 8, 2, 8);
+    let s0 = paged.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap().slot;
+    let s1 = paged.admit_exact_snap(&[9, 8, 7], 2).unwrap().slot;
+    let r0: Vec<Row> = (0..4).map(|p| row(s0, p)).collect();
+    let r1: Vec<Row> = (0..3).map(|p| row(s1, p)).collect();
+    paged.grow_rows(&r0, &mut lanes).unwrap();
+    paged.grow_rows(&r1, &mut lanes).unwrap();
+    paged.finish_exact_snaps(s0, vec![1, 2, 3, 4], vec![], 0);
+    paged.finish_exact_snaps(s1, vec![9, 8, 7], vec![], 0);
+    // Out-of-order continuations adopt their own physical slots.
+    let a0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
+    assert_eq!((a0.slot, a0.skip), (s0, 4));
+    let a1 = paged.admit_exact_snap(&[9, 8, 7, 6], 3).unwrap();
+    assert_eq!((a1.slot, a1.skip), (s1, 3));
+    assert_eq!(paged.totals().hits, 2);
+}
+
+#[test]
+fn prompt_boundary_adopt() {
+    let mut dense = Kept::new(2, 32).with_slack(4);
+    let a = dense.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
+    assert_eq!((a.skip, a.restored), (0, None));
+    dense.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
+    // Exact tail wins without snapshot restore.
+    let a0 = dense.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7], 6).unwrap();
+    assert_eq!((a0.slot, a0.skip, a0.restored), (a.slot, 6, None));
+    dense.finish_exact_snaps(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(4, 0)], 8);
+    // Diverging reply rewinds to prompt boundary within ring slack.
+    let a1 = dense.admit_exact_snap(&[1, 2, 3, 4, 9, 10], 5).unwrap();
+    assert_eq!((a1.slot, a1.skip, a1.restored), (a.slot, 4, Some(0)));
+    // Overrunning ring slack disables prompt-boundary fallback.
+    dense.finish_exact_snaps(a1.slot, vec![1, 2, 3, 4, 9, 10], vec![(4, 0)], 9);
+    let miss = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
+    assert_eq!((miss.skip, miss.restored), (0, None));
+
+    let mut paged = Kept::paged(2, 64, 8, 4).with_slack(4);
+    let mut lanes = Lanes::new(4, 8, 2, 8);
+    let p0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
+    let rows: Vec<Row> = (0..8).map(|p| row(p0.slot, p)).collect();
+    paged.grow_rows(&rows, &mut lanes).unwrap();
+    paged.finish_exact_snaps(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(5, 0)], 8);
+    let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
+    assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
+}
+
+#[test]
+fn periodic_rewind() {
+    let mut k = Kept::new(2, 128).with_slack(6).with_rewind_stride(2);
+    let short: Vec<u32> = (1..=30).collect();
+    let s0 = k.admit_exact_snap(&short, 29).unwrap();
+    k.finish_exact_snaps(s0.slot, (1..=32).collect(), vec![], 32);
+    // Skips tiny template-only rewinds below EXACT_TAIL_SPLIT.
+    assert_eq!(k.admit_exact_snap(&short, 29).unwrap().skip, 0);
+    let long: Vec<u32> = (1..=70).collect();
+    let a = k.admit_exact_snap(&long, 69).unwrap();
+    k.finish_exact_snaps(a.slot, (1..=72).collect(), vec![], 72);
+    // Aligns down to stride 2 within ring slack without snapshots.
+    let h = k.admit_exact_snap(&long, 69).unwrap();
+    assert_eq!((h.slot, h.skip, h.restored), (a.slot, 68, None));
+    // Blocks rewind below the raised YOCO floor.
+    k.finish_exact_snaps(h.slot, long.clone(), vec![], 70);
+    k.set_exact_floor(h.slot, 69);
+    let miss = k.admit_exact_snap(&long, 69).unwrap();
+    assert_eq!((miss.skip, miss.restored), (0, None));
+    // Stride 0 never rewinds without a snapshot.
+    let mut off = Kept::new(2, 128).with_slack(6);
+    let o = off.admit_exact_snap(&long, 69).unwrap();
+    off.finish_exact_snaps(o.slot, (1..=72).collect(), vec![], 72);
+    assert_eq!(off.admit_exact_snap(&long, 69).unwrap().skip, 0);
 }

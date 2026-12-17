@@ -538,3 +538,62 @@ fn overlap_balance_after_route() {
         "expected scale ({scale_pos}) < balance ({bal_pos}) < gather ({gather_pos})"
     );
 }
+
+#[test]
+fn own_ple_unshards() {
+    use tessera_graph::{MoeShard, Placement, own_rows, own_rows_attn, shard_with};
+    let ty = TensorType::new([Rows, Hidden], DType::F32);
+    let wt = TensorType::new([Hidden, Hidden], DType::F32);
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 1024)]);
+    let p = |role| Port {
+        role,
+        ty: ty.clone(),
+    };
+    let inputs = vec![p(Role::Tokens), p(Role::Ple)];
+    let outputs = vec![Output {
+        role: Role::Logits,
+        node: NodeId(10),
+    }];
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs,
+        outputs,
+    });
+    let w = |i| Weight {
+        path: vec![PathSeg::Index(i)],
+        ty: wt.clone(),
+    };
+    g.weights = (0..3).map(w).collect();
+    let rw = |s| Op::Row(Row(vec![s]));
+    let nd = |(op, a): (Op, &[u32])| Node {
+        numerics: op.reduces().then(Numerics::default),
+        ty: if matches!(op, Op::Weight(_)) {
+            wt.clone()
+        } else {
+            ty.clone()
+        },
+        args: a.iter().copied().map(NodeId).collect(),
+        op,
+    };
+    let ops: [(Op, &[u32]); 11] = [
+        (Op::Input { entry: 0, port: 0 }, &[]),
+        (Op::Input { entry: 0, port: 1 }, &[]),
+        (Op::Weight(0), &[]),
+        (Op::Weight(1), &[]),
+        (Op::Weight(2), &[]),
+        (Op::Matmul, &[0, 2]),
+        (rw(Stage::Act(Act::Silu)), &[5]),
+        (Op::Matmul, &[6, 3]),
+        (rw(Stage::Add), &[0, 7]),
+        (Op::Matmul, &[1, 4]),
+        (rw(Stage::Add), &[8, 9]),
+    ];
+    g.nodes = ops.into_iter().map(nd).collect();
+    let s = shard_with(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp, 0).unwrap();
+    let (s, ag, ow) = (s.graph, rw(Stage::AllGather), rw(Stage::OwnRows));
+    let (sp, oa) = (Placement::split(0), own_rows_attn(&s).unwrap());
+    let has = |x: &Graph, o: &Op| x.nodes.iter().any(|k| k.op == *o);
+    let pw = |x: &Graph| x.weights[2].ty.placement;
+    assert!(pw(&s) == sp && pw(&own_rows(&s).unwrap()) == sp && pw(&oa) == Placement::Replicated);
+    assert!(has(&s, &ag) && !has(&oa, &ag) && has(&oa, &ow));
+}

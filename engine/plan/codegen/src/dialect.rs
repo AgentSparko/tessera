@@ -143,6 +143,7 @@ fn opencl_intrinsic(i: Intrinsic) -> String {
     let text = match i {
         Intrinsic::ShflXor => "#define f_shfl_xor(v, m) intel_sub_group_shuffle_xor(v, m)\n",
         Intrinsic::Log => "#define f_log(x) log(x)\n",
+        Intrinsic::Log1p => "#define f_log1p(x) log1p(x)\n",
         Intrinsic::Pow => "#define f_pow(a, b) pow(a, b)\n",
         Intrinsic::Cos => "#define f_cos(x) cos(x)\n",
         Intrinsic::Sin => "#define f_sin(x) sin(x)\n",

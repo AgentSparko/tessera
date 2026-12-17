@@ -78,10 +78,20 @@ fn warm_rows_buckets() {
     );
     assert_eq!(warm_prefill_rows(1), Vec::<usize>::new());
     assert_eq!(warm_prefill_rows(4), vec![4]);
-    assert_eq!(warm_prefill_rows(64), vec![64, 48, 32]);
+    assert_eq!(warm_prefill_rows(64), vec![64, 56, 48, 40, 32, 24, 16]);
     assert_eq!(
         warm_prefill_rows(2048),
-        vec![2048, 1024, 512, 256, 128, 64, 48, 32]
+        vec![
+            2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40,
+            32, 24, 16,
+        ]
+    );
+    assert_eq!(
+        warm_prefill_rows(16384),
+        vec![
+            16384, 12288, 8192, 6144, 4096, 3072, 2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224,
+            192, 160, 128, 96, 64, 56, 48, 40, 32, 24, 16,
+        ]
     );
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
@@ -89,6 +99,7 @@ fn warm_rows_buckets() {
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 64, 256), 65);
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
+    assert_eq!(crate::task::spec_warm_rows(16, 12, 64, 128, 256), 208);
 }
 /// A plain batch for a speculative one. Fails once stopped.
 struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);
@@ -247,9 +258,16 @@ fn spec_measures() {
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
     spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
+        let (solo, no_live) = Served::new(load, words(), engine, Some(at), None, false, FULL);
+        assert!(no_live.is_none());
+        let refused = solo.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
+        assert!(refused.contains("cannot reload"), "{refused}");
         let (fixed, live) = Served::new(load, words(), engine, Some(at), None, true, FULL);
-        assert!(live.is_none());
-        let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
+        assert!(live.is_some());
+        let tune = fixed.tune.unwrap();
+        assert_eq!(tune.schema()["reload_mode"], "live_only");
+        let slow = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
+        let refused = tune.apply(slow).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");
         let mut schema = |batched| {
             let served = Served::new(load, words(), engine, Some(at), None, batched, None).0;

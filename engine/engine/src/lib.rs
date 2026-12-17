@@ -1,6 +1,7 @@
 //! Graphs on runners: decode loops and single launches.
 
 // Linking the crates registers their rules and codecs.
+use tessera_codec_ds41 as _;
 use tessera_codec_glm53 as _;
 use tessera_codec_hy4 as _;
 use tessera_codec_inkling2 as _;
@@ -35,9 +36,6 @@ mod retune;
 #[cfg(test)]
 mod retune_test;
 mod schedule;
-mod scorer;
-#[cfg(test)]
-mod scorer_test;
 mod target;
 #[cfg(test)]
 mod target_test;
@@ -55,9 +53,8 @@ pub use probe::{Launch, Probe};
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
-pub use scorer::DenseScorer;
 pub use tessera_engine_forward::{
-    Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload,
+    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
@@ -129,7 +126,8 @@ pub use tessera_wasm as wasm;
 
 /// Whether `graph` holds recurrent or sliding-ring slot state.
 pub fn graph_stateful(graph: &Graph) -> bool {
-    graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
+    graph.nodes.iter().any(|n| n.op.recurrent())
+        || schedule::ring_chunk(graph, &tessera_lower::Knobs::default()) > 0
 }
 
 /// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
@@ -219,10 +217,14 @@ pub struct Engine {
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
+    /// Required row alignment for zigzag ordering (`0` disables zigzag).
+    zigzag_ratio: usize,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
     /// Max tokens past a boundary before sliding rings wrap.
     ring_slack: usize,
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    yoco_tail: usize,
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
@@ -417,9 +419,11 @@ impl Engine {
         let taps = width(&graph, full, Role::Taps);
         let vocab = width(&graph, full, Role::Logits);
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
-        let ring_chunk = schedule::ring_chunk(&graph);
-        let ring_slack = tessera_lower::sliding_ring_slack(&graph);
+        let ring_chunk = schedule::ring_chunk(&graph, &device.knobs);
+        let ring_slack = tessera_lower::sliding_ring_slack_with(&graph, &device.knobs);
+        let yoco_tail = tessera_lower::yoco_tail(&graph, full);
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
+        let zigzag_ratio = ranks::zigzag_pool_ratio(&graph);
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
         let (own_rows, split_rows) = device.knobs.rank_thresholds();
@@ -486,8 +490,10 @@ impl Engine {
             pending_state_ops: Some(Vec::new()),
             stateful,
             recurrent,
+            zigzag_ratio,
             ring_chunk,
             ring_slack,
+            yoco_tail,
             verified: None,
             head_pref: HashMap::new(),
             kept_plan: None,
@@ -506,6 +512,17 @@ impl Engine {
     /// Whether slots carry state that a kept prefix cannot restore.
     pub fn stateful(&self) -> bool {
         self.stateful
+    }
+
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    pub fn yoco_tail(&self) -> usize {
+        self.yoco_tail
+    }
+
+    /// Whether causal block-zigzag row reordering is allowed.
+    pub(crate) fn can_zigzag(&self) -> bool {
+        let attn = self.used_attn || ranks::has_owned_causal(&self.owned);
+        (!self.stateful && self.used_attn) || (self.zigzag_ratio > 1 && attn)
     }
 
     /// Runs resident steps through `grid` from now on.
@@ -760,19 +777,25 @@ impl Engine {
             &mut sizes,
         );
         let is = |v: &ranks::Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(graph, g));
-        let chunks = match (
-            !self.used_attn || self.stateful || peek,
-            is(&self.split_owned),
-        ) {
+        let chunks = match (!self.can_zigzag() || peek, is(&self.split_owned)) {
             (true, _) => 0,
             (false, true) => 2,
             (false, false) => usize::from(is(&self.owned)),
         };
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
         // Padded launches keep order, so copies stay adjacent.
-        let order = if chunks > 0 && filled == rows.len() && ranks::order_free(graph, entry, wants)
+        let order = if chunks > 0
+            && filled == rows.len()
+            && ranks::pool_aligned(rows, self.zigzag_ratio)
+            && ranks::order_free(graph, entry, wants)
         {
-            ranks::zigzag_order(filled, chunks, self.device.division().ranks(), page)
+            ranks::zigzag_order(
+                filled,
+                chunks,
+                self.device.division().ranks(),
+                page,
+                self.zigzag_ratio,
+            )
         } else {
             None
         };
@@ -870,12 +893,14 @@ impl Engine {
         if masks.is_some() || edits.is_some() {
             return Err(Error::Mask);
         }
+        let ple_own = ple::owned_slice(&self.device, graph, entry, &ple_feeds, filled);
+        let inv = order.as_ref().map(|(_, i)| i.as_slice());
         if !ple_feeds.is_empty()
             && (rows.len() > 1 || self.plans.len() == 0)
             && let Some(ple) = &mut self.ple
             && !ple.is_busy()
         {
-            ple.warm_rows(rows);
+            ple.warm_rows_inv(rows, ple_own, inv);
         }
         Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
         let start = Instant::now();
@@ -894,18 +919,9 @@ impl Engine {
         let planned = Instant::now();
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
-        let perm = order.as_ref().map(|(p, _)| p.as_slice());
-        let ple_dt = self.fill_ple_feeds(&ple_feeds, rows, filled, perm, &mut feeds)?;
-        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        self.runner.feed(&views)?;
+        let ple_dt = self.feed_with_ple(&ple_feeds, rows, filled, ple_own, inv, &mut feeds)?;
         let fed = Instant::now();
-        if let Some(ple) = &mut self.ple {
-            let (ranks, cap) = (
-                ranks::bucket_ranks(&self.device),
-                ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-            );
-            ple.start_hint(|n| ranks::row_bucket_capped(n, ranks, cap));
-        }
+        self.start_ple_hint(entry, &ple_feeds, wants, peek);
         let out = match on_taps {
             Some((idx, cb)) => {
                 tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)?;
@@ -938,6 +954,7 @@ impl Engine {
         }
         if runner.check_memory_pressure(plans.len() > 1)? {
             plans.clear();
+            plans.set_unified(runner.platform().integrated);
             trim_heap();
         }
         Ok(())

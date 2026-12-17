@@ -374,10 +374,24 @@ fn shared_load(
             (hc * k.div_ceil(128)) as f64,
             tc_ops(2 * 64 * 64 * 128, 64 * 128),
         ),
-        ExecMode::M16 => (
-            (hc * k.div_ceil(128)) as f64,
-            tc_ops(2 * 16 * 16 * 128, 16 * 128),
-        ),
+        ExecMode::M16 => {
+            let mut o = Ops {
+                bf16_flops: (2 * 16 * 16 * 128 / threads) as f64,
+                e4m3: (16 * 128 / threads) as f64,
+                float: 32.0,
+                int: 24.0,
+                loads: 4.0,
+                width: 16.0,
+                fresh: 1.0,
+                shared: 6.0,
+                held: 72.0,
+                ..Ops::default()
+            };
+            if hc_mix {
+                o.float += 8.0;
+            }
+            ((hc * k.div_ceil(128)) as f64, o)
+        }
         _ => {
             let mut o = Ops {
                 width: 16.0,

@@ -461,13 +461,22 @@ fn kept_join_launches(k: &KeptJoin, step: &Step) -> Vec<Launch> {
     }]
 }
 
-/// Copies a contiguous `u32` slice along axis zero.
+/// Copies a `u32` slice along any axis.
 #[kernel]
-fn slice_u32(x: Buf<U32>, mut out: BufMut<U32>, len: u32, start: u32) {
+fn slice_u32(
+    x: Buf<U32>,
+    mut out: BufMut<U32>,
+    len: u32,
+    start: u32,
+    row_len: u32,
+    row_stride: u32,
+) {
     if gid() >= len {
         return;
     }
-    out[gid() as u64] = x[(start + gid()) as u64];
+    let row = gid() / row_len;
+    let col = gid() % row_len;
+    out[gid() as u64] = x[(start as u64) + (row as u64) * (row_stride as u64) + (col as u64)];
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -481,6 +490,8 @@ fn slice_u32(x: Buf<U32>, mut out: BufMut<U32>, len: u32, start: u32) {
 pub(crate) struct SliceU32 {
     pub len: usize,
     pub start: usize,
+    pub row_len: usize,
+    pub row_stride: usize,
 }
 
 fn slice_u32_source(_: &SliceU32) -> Source {
@@ -493,7 +504,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::View(view)) = &node.term else {
         return None;
     };
-    if let View::Slice { axis: 0, start, .. } = view
+    if let View::Slice { axis, start, .. } = view
         && node.form.dtype() == DType::U32
     {
         let x = node.args[0];
@@ -501,10 +512,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if x_node.form.dtype() != DType::U32 {
             return None;
         }
-        let inner: usize = x_node.shape[1..].iter().product();
-        let off = tree.eval(start)? as usize * inner;
-        let len = tree.elements(at);
-        return Some(vec![Draft::new(SliceU32 { len, start: off }, [x], len)]);
+        let (ax, len) = (*axis as usize, tree.elements(at));
+        let inner: usize = x_node.shape[ax + 1..].iter().product();
+        let (rl, rs) = (node.shape[ax] * inner, x_node.shape[ax] * inner);
+        if rl == 0 {
+            return None;
+        }
+        let start = tree.eval(start)? as usize * inner;
+        let k = SliceU32 {
+            len,
+            start,
+            row_len: rl,
+            row_stride: rs,
+        };
+        return Some(vec![Draft::new(k, [x], len)]);
     }
     // The rule reading a weight owns its views.
     let ours = |t: &T| {

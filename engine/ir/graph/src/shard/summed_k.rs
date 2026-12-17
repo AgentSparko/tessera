@@ -323,16 +323,13 @@ pub(super) fn is_typed(g: &Graph) -> bool {
         {
             return false;
         }
-        if let Op::GroupIndex(gi) = n.op
-            && let (Some(rk), Some(gk)) = (gi.raw_state, gi.group_cache)
-            && (kept[rk as usize] != Placement::Replicated
-                || kept[gk as usize] != Placement::Replicated)
-        {
-            return false;
-        }
-        if let Op::Qsa(qsa) = n.op
-            && let Some(bk) = qsa.block_cache
-            && kept[bk as usize] != Placement::Replicated
+        if matches!(
+            n.op,
+            Op::GroupIndex(_) | Op::Qsa(_) | Op::CacheComp(_) | Op::PoolKv(_)
+        ) && op_kept_indices(&n.op)
+            .into_iter()
+            .flatten()
+            .any(|k| kept[k] != Placement::Replicated)
         {
             return false;
         }
@@ -397,6 +394,8 @@ fn op_kept_indices(op: &Op) -> [Option<usize>; 2] {
             gi.group_cache.map(|k| k as usize),
         ],
         Op::Qsa(qsa) => [qsa.block_cache.map(|k| k as usize), None],
+        Op::PoolKv(p) => [p.state.map(|k| k as usize), None],
+        Op::CacheComp(c) => [Some(c.kept as usize), None],
         _ => [None, None],
     }
 }

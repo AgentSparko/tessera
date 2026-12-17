@@ -81,6 +81,7 @@ fn policy_sends_depth_probe() {
         gumbel: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
+        chain_cfg: [1, 50, 0],
     };
     let trip = |p: Policy| {
         let mut w = Writer(Vec::new());

@@ -101,6 +101,26 @@ macro_rules! table {
                 host: |g, args, mask| g.unary(args, mask, f32::ln),
                 count: |c, _| c.tally(special(1.0), true),
             }
+            /// Natural log of `1 + x`, exact near zero.
+            Log1p = fn log1p(f32) -> f32 {
+                device: spelled(
+                    "f_fn float f_log1p_val(float x) {
+    float s = 1.0f + x;
+    return s == 1.0f ? x : precise::log(s) * (x / (s - 1.0f));
+}
+#define f_log1p(x) f_log1p_val(x)
+",
+                    "#define f_log1p(x) log1pf(x)\n",
+                ),
+                text: |p, args| p.spell("f_log1p", args),
+                wgsl: Some(wgsl_function(
+                    "f_log1p(x: f32)",
+                    "f32",
+                    "    let s = 1.0 + x;\n    return select(log(s) * (x / (s - 1.0)), x, s == 1.0);",
+                )),
+                host: |g, args, mask| g.unary(args, mask, f32::ln_1p),
+                count: |c, _| c.tally(special(1.0), true),
+            }
             Tanh = fn tanh(f32) -> f32 {
                 device: define("f_tanh(x)", "tanh(x)", "tanhf(x)"),
                 text: |p, args| p.spell("f_tanh", args),

@@ -218,6 +218,7 @@ fn mxfp8_decode_cuda_parity() {
         ((1, 7168, 3584, "cuda_mxfp8_dec_wide_m1"), false),
         ((2, 7168, 3584, "cuda_mxfp8_dec_wide_m2"), true),
         ((2, 1024, 1280, "cuda_mxfp8_dec_wide_m2"), false),
+        ((4, 1024, 1280, "cuda_mxfp8_dec_wide_m4"), false),
         ((3, 1024, 2048, "cuda_mxfp8_dec_wide_m3"), false),
         ((4, 1024, 2048, "cuda_mxfp8_dec_wide_m4"), false),
         ((2, 256, 2304, "cuda_mxfp8_dec_nar4_m2"), false),

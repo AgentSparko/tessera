@@ -164,7 +164,7 @@ impl SpareCache {
     }
 }
 
-fn mem_available() -> Option<u64> {
+pub fn mem_available() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;

@@ -159,12 +159,29 @@ fn glm53_tp4_skips_head() {
             .filter(|s| s.kernel.name() == "all_gather")
             .map(|s| s.write.len)
             .collect();
-        (p.steps.len(), h, g)
+        let has_win = p
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_dspark_winner");
+        (p.steps.len(), h, g, has_win)
     };
-    let (ts, th, tg_g) = stats(Wants::role(&sharded, 0, Role::Taps));
-    let (bs, bh, bg_g) = stats(Wants::roles(&sharded, 0, &[Role::Tokens, Role::Taps]));
+    let (ts, th, tg_g, tw) = stats(Wants::role(&sharded, 0, Role::Taps));
+    let (bs, bh, bg_g, bw) = stats(Wants::roles(&sharded, 0, &[Role::Tokens, Role::Taps]));
+    let (_, lh, lg_g, lw) = stats(Wants::roles(&sharded, 0, &[Role::Logits, Role::Taps]));
     // Proves spec_loop whole-step fallback (taps > both) never triggers.
-    assert!(ts < bs && th == 0 && bh >= 1 && !tg_g.contains(&vocab) && bg_g.contains(&vocab));
+    assert!(
+        ts < bs
+            && th == 0
+            && bh >= 1
+            && lh >= 1
+            && !tw
+            && bw
+            && !lw
+            && !tg_g.contains(&vocab)
+            && !bg_g.contains(&vocab)
+            && bg_g.contains(&8)
+            && lg_g.contains(&vocab)
+    );
 }
 
 #[test]

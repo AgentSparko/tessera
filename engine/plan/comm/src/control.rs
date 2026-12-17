@@ -4,7 +4,7 @@ use crate::fabric::HEADER;
 use crate::{Error, Transport};
 
 /// Slot capacity in bytes for the RDMA control channel.
-pub const CONTROL_CAPACITY: usize = 4096;
+pub const CONTROL_CAPACITY: usize = 1 << 20;
 /// Max inline payload bytes on the RDMA control channel.
 pub const CONTROL_MAX_INLINE: usize = CONTROL_CAPACITY - HEADER - 1;
 

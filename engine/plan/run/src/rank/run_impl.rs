@@ -97,6 +97,30 @@ impl<T: Transport> Run for Rank<T> {
         }
     }
 
+    fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
+        let local = match &self.runner {
+            Inner::Device(dev) => dev.unified_excess().map(|v| v.min(u64::MAX - 1)),
+            Inner::Plain(_) => None,
+        };
+        let agreed = if self.transport.ranks() <= 1 {
+            local
+        } else {
+            let votes = self
+                .transport
+                .exchange(&local.unwrap_or(u64::MAX).to_le_bytes())?;
+            let min = votes
+                .iter()
+                .filter_map(|v| Some(u64::from_le_bytes(v.get(..8)?.try_into().ok()?)))
+                .min()
+                .unwrap_or(u64::MAX);
+            (min < u64::MAX).then_some(min)
+        };
+        Ok(match (agreed, &mut self.runner) {
+            (Some(excess), Inner::Device(dev)) => dev.apply_unified_excess(excess),
+            _ => None,
+        })
+    }
+
     fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
         if self.any_integrated == Some(false) {
             return Ok(false);

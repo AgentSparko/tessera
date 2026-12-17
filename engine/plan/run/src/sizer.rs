@@ -286,8 +286,12 @@ pub fn largest_full_weight(
     };
     let full_w = |l: &tessera_lower::Loaded| -> u64 {
         let slot = l.bytes() as u64;
-        if l.part.is_some_and(|p| p > 0) {
+        if l.part.is_some() {
             return slot.saturating_mul(ranks as u64);
+        }
+        if l.slot.form.block() > 1 || l.slot.form.narrow() {
+            // Packed and narrow weights stream without F32 decode.
+            return slot;
         }
         let Some(w) = graph.weights.get(l.weight as usize) else {
             return peak(l.slot.len as u64, slot);
@@ -389,7 +393,7 @@ pub fn host_id() -> u64 {
 pub fn stage_fits(
     runner: &dyn Run,
     (net_extra, largest): (u64, u64),
-    (fk, fc, fp): (u64, u64, u64),
+    full: [u64; 5],
     (knob_reserve, held_reserve): (u64, u64),
 ) -> Option<u64> {
     let pending = runner.held().pending_var_bytes();
@@ -401,8 +405,8 @@ pub fn stage_fits(
     };
     let platform = runner.platform();
     let beside = runner.base().beside.saturating_add(runner.base().stage);
-    let (bw, bk, bc, bp) = plan_parts(runner.plan());
-    let rounded_base = [bw, pending, bk, bc, bp, beside]
+    let [bw, bk, bt, bn, bc, bp] = plan_parts(runner.plan());
+    let rounded_base = [bw, pending, bk, bt, bn, bc, bp, beside]
         .into_iter()
         .fold(0u64, u64::saturating_add);
     let base_bytes = runner
@@ -412,7 +416,7 @@ pub fn stage_fits(
         .saturating_add(beside)
         .max(rounded_base)
         .max(runner.base().planned().saturating_add(pending));
-    // Growth allocates a replacement while old buffers stay live.
+    // Non-zoned scratch drops before growing, avoiding overlap spikes.
     let grow = |full: u64, base: u64| {
         if full > base {
             full.saturating_mul(2).saturating_sub(base)
@@ -420,7 +424,15 @@ pub fn stage_fits(
             0
         }
     };
-    let need_extra = [net_extra, grow(fk, bk), grow(fc, bc), grow(fp, bp)]
+    let sgrow: fn(u64, u64) -> u64 = if runner.plan().zoned() {
+        grow
+    } else {
+        u64::saturating_sub
+    };
+    let [fk, ft, fn_, fc, fp] = full;
+    let (gk, gt, gn) = (grow(fk, bk), grow(ft, bt), grow(fn_, bn));
+    let (gc, gp) = (sgrow(fc, bc), sgrow(fp, bp));
+    let need_extra = [net_extra, gk, gt, gn, gc, gp]
         .into_iter()
         .fold(0u64, u64::saturating_add);
     let reserve = runner.base().reserve.max(knob_reserve);
@@ -446,9 +458,13 @@ pub fn stage_fits(
                 .saturating_sub(unheld_reserve);
             cap = cap.min(live);
         }
-        let projected = base_bytes
-            .saturating_add(need_extra)
-            .saturating_add(largest);
+        let load_pk = base_bytes.saturating_add(net_extra).saturating_add(largest);
+        let run_pk = base_bytes.saturating_add(need_extra);
+        let projected = if runner.held().weights_loaded() {
+            run_pk
+        } else {
+            load_pk.max(run_pk)
+        };
         return (projected <= cap).then_some(if live_check {
             projected.saturating_add(unheld_reserve)
         } else {
@@ -672,37 +688,37 @@ impl Drop for Counter {
     }
 }
 
-/// Weight, kept, control scratch, and compute scratch bytes in `plan`.
-pub fn plan_parts(plan: &Plan) -> (u64, u64, u64, u64) {
-    let mut kind = vec![0u8; plan.buffers.len()];
+/// Weight, kept, table, counters, control, and compute scratch bytes.
+pub fn plan_parts(plan: &Plan) -> [u64; 6] {
+    let mut kind = vec![5u8; plan.buffers.len()];
     for l in &plan.weights {
-        kind[l.slot.buffer as usize] = 1;
+        kind[l.slot.buffer as usize] = 0;
     }
-    for s in plan
-        .kept
-        .iter()
-        .map(|(_, s)| s)
-        .chain(&plan.table)
-        .chain(&plan.counters)
-    {
+    for &(_, s) in &plan.kept {
+        kind[s.buffer as usize] = 1;
+    }
+    for s in plan.table.iter().chain(&plan.index_table) {
         kind[s.buffer as usize] = 2;
     }
+    if let Some(s) = plan.counters {
+        kind[s.buffer as usize] = 3;
+    }
     for s in &plan.inputs {
-        if kind[s.buffer as usize] == 0 {
-            kind[s.buffer as usize] = 3;
+        if kind[s.buffer as usize] == 5 {
+            kind[s.buffer as usize] = 4;
         }
     }
-    let (mut weights, mut kept, mut ctrl, mut comp) = (0u64, 0u64, 0u64, 0u64);
+    let mut out = [0u64; 6];
     for (&bytes, k) in plan.buffers.iter().zip(kind) {
-        let scratch = crate::held::scratch_size(bytes) as u64;
-        match k {
-            1 => weights = weights.saturating_add(bytes as u64),
-            2 => kept = kept.saturating_add(bytes as u64),
-            3 => ctrl = ctrl.saturating_add(scratch),
-            _ => comp = comp.saturating_add(scratch),
-        }
+        let b = bytes as u64;
+        let sz = match k {
+            3 if b > 0 => b.next_power_of_two(),
+            4 | 5 => crate::held::scratch_size(bytes) as u64,
+            _ => b,
+        };
+        out[k as usize] = out[k as usize].saturating_add(sz);
     }
-    (weights, kept, ctrl, comp)
+    out
 }
 
 /// Peak bytes a drafter needs across solo and batched launches.
@@ -723,8 +739,9 @@ pub fn probe_draft_peak(
             .saturating_add(pending)
             .saturating_add(beside),
     );
-    let (bw, bk, bc, bp) = plan_parts(runner.plan());
-    let (mut max_w, mut max_k, mut max_c, mut max_p) = (bw.saturating_add(pending), bk, bc, bp);
+    let base = plan_parts(runner.plan());
+    let mut max = base;
+    max[0] = max[0].saturating_add(pending);
     let chip = &device.platform.arch;
     let knob_rows = (0..=slots)
         .map(|rows| {
@@ -810,11 +827,8 @@ pub fn probe_draft_peak(
         }
         let mut cache = tessera_lower::Cache::default();
         if let Ok((plan, _)) = cache.wanting(graph, 0, wants, &sizes, &[Context, Segments], &dev) {
-            let (pw, pk, pc, pp) = plan_parts(plan);
-            max_w = max_w.max(pw);
-            max_k = max_k.max(pk);
-            max_c = max_c.max(pc);
-            max_p = max_p.max(pp);
+            let p = plan_parts(plan);
+            max = std::array::from_fn(|i| max[i].max(p[i]));
         }
     };
     for rows in rows_list {
@@ -823,18 +837,17 @@ pub fn probe_draft_peak(
             probe(rows, 1);
         }
     }
-    // Growth allocates replacements while old kept/scratch arenas stay live.
-    let peak_of = |max: u64, base: u64| {
-        if max > base {
+    // Non-zoned scratch drops before growing, avoiding overlap spikes.
+    let zoned = runner.plan().zoned();
+    let peak_of = |i: usize, max: u64, base: u64| {
+        if max > base && (zoned || i < 4) {
             max.saturating_mul(2)
         } else {
             max
         }
     };
-    let high = max_w
-        .saturating_add(peak_of(max_k, bk))
-        .saturating_add(peak_of(max_c, bc))
-        .saturating_add(peak_of(max_p, bp))
+    let high = (1..6)
+        .fold(max[0], |a, i| a.saturating_add(peak_of(i, max[i], base[i])))
         .saturating_add(beside);
     peak.max(high)
 }

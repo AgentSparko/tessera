@@ -3,7 +3,8 @@
 use super::Fit;
 use crate::dims::{Dim, DimExpr, Shape};
 use crate::infer::{poly, same};
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row, View};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row, Select, View};
+use crate::numerics::Numerics;
 use crate::stages::Stage;
 use crate::types::{DType, Placement, TensorType};
 
@@ -505,4 +506,134 @@ pub(super) fn leave_region(g: &mut Graph, id: NodeId, named_only: bool) {
             r.end = new;
         }
     }
+}
+
+/// Replaces full-vocab `TopK(1)(AllGather(Split(1)))` with per-rank argmax gather.
+pub(super) fn shard_argmax(out: &mut Graph, fit: &Fit) {
+    let mut start = 0usize;
+    while let Some(next) = shard_argmax_from(out, fit, start) {
+        start = next;
+    }
+}
+
+fn shard_argmax_from(out: &mut Graph, fit: &Fit, start: usize) -> Option<usize> {
+    let nr = fit.parts.ranks() as u64;
+    if nr <= 1
+        || fit.parts.0.windows(2).any(|w| w[0] != w[1])
+        || fit.parts.counts(nr as usize) != Some(vec![1; nr as usize])
+    {
+        return None;
+    }
+    let gather_op = Op::Row(Row(vec![Stage::AllGather]));
+    let val = |d: &DimExpr| d.value(&out.dims, &|_| None);
+    let (local_id, cands_id, n_expr) =
+        out.nodes
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(i, n)| {
+                let (Op::Select(Select::TopK { k }), [gather_id]) = (&n.op, &n.args[..]) else {
+                    return None;
+                };
+                let gnode = out.node(*gather_id);
+                let local_id = (gnode.op == gather_op).then(|| gnode.args[0])?;
+                let lnode = out.node(local_id);
+                let (Placement::Split { axis: 1, groups }, 2) =
+                    (lnode.ty.placement, lnode.ty.rank())
+                else {
+                    return None;
+                };
+                let cands_id = NodeId(i as u32);
+                let (Some(vocab), Some(1)) = (val(&lnode.ty.shape.0[1]), val(k)) else {
+                    return None;
+                };
+                let in_reg = out
+                    .regions
+                    .iter()
+                    .any(|r| r.start <= cands_id && r.end > cands_id);
+                let bad_split = fit
+                    .parts
+                    .split_counts(vocab as usize, groups)
+                    .is_none_or(|c| c.contains(&0));
+                let takes = out
+                    .nodes
+                    .iter()
+                    .any(|u| u.op == Op::Select(Select::Take) && u.args == [*gather_id, cands_id]);
+                (vocab <= (1u64 << 24) && !in_reg && !bad_split && !takes)
+                    .then(|| (local_id, cands_id, lnode.ty.shape.0[0].clone()))
+            })?;
+    let (mut tried, pos, mut built) = (out.clone(), cands_id.0 as usize, Vec::with_capacity(15));
+    let dummy = TensorType::new(Vec::<DimExpr>::new(), DType::F32);
+    let mut push = |op: Op, args: Vec<NodeId>, reduces: bool| -> NodeId {
+        let id = NodeId((pos + built.len()) as u32);
+        let numerics = reduces.then(Numerics::default);
+        built.push(Node {
+            op,
+            args,
+            ty: dummy.clone(),
+            numerics,
+        });
+        id
+    };
+    let (rk, rs) = (DimExpr::Const(nr), |s| Op::View(View::Reshape(s)));
+    let topk = |k| Op::Select(Select::TopK { k });
+    let slice1 = |s: u64| {
+        Op::View(View::Slice {
+            axis: 1,
+            start: s.into(),
+            len: 1u64.into(),
+        })
+    };
+    let pair_in = Shape(vec![n_expr.clone(), rk.clone(), DimExpr::Const(1)]);
+    let flat = Shape(vec![n_expr, rk.clone()]);
+    let local_idx = push(topk(rk), vec![local_id], false);
+    let local_val = push(Op::Select(Select::Take), vec![local_id, local_idx], false);
+    let local_idx_f = push(Op::Cast(DType::F32), vec![local_idx], false);
+    let val_3 = push(rs(pair_in.clone()), vec![local_val], false);
+    let idx_3 = push(rs(pair_in), vec![local_idx_f], false);
+    let both_3 = push(Op::View(View::Concat), vec![val_3, idx_3], false);
+    let both = push(Op::View(View::Permute(vec![0, 2, 1])), vec![both_3], false);
+    let gathered = push(Op::Row(Row(vec![Stage::AllGather])), vec![both], true);
+    let all_val_3 = push(slice1(0), vec![gathered], false);
+    let all_val = push(rs(flat.clone()), vec![all_val_3], false);
+    let all_idx_3 = push(slice1(1), vec![gathered], false);
+    let all_idx_f = push(rs(flat), vec![all_idx_3], false);
+    let pick = push(topk(1u64.into()), vec![all_val], false);
+    let global_idx_f = push(Op::Select(Select::Take), vec![all_idx_f, pick], false);
+    let global_cands = push(Op::Cast(DType::U32), vec![global_idx_f], false);
+    let shift = built.len() as u32;
+    let old_cands = NodeId(cands_id.0 + shift);
+    let remap = |n: &mut NodeId| {
+        if n.0 >= pos as u32 {
+            n.0 += shift;
+        }
+        if *n == old_cands {
+            *n = global_cands;
+        }
+    };
+    tried.nodes.splice(pos..pos, built);
+    for n in &mut tried.nodes[pos + shift as usize..] {
+        n.args.iter_mut().for_each(remap);
+    }
+    for o in tried.entries.iter_mut().flat_map(|e| &mut e.outputs) {
+        remap(&mut o.node);
+    }
+    for r in &mut tried.regions {
+        if r.start <= local_id && local_id < r.end && !r.outputs.contains(&local_id) {
+            r.outputs.push(local_id);
+        }
+        if r.start.0 >= pos as u32 {
+            r.start.0 += shift;
+        }
+        if r.end.0 > pos as u32 {
+            r.end.0 += shift;
+        }
+        r.inputs.iter_mut().chain(&mut r.outputs).for_each(remap);
+    }
+    let next = if super::adopt(out, tried, fit, 0, None) {
+        pos + shift as usize + 1
+    } else {
+        pos + 1
+    };
+    Some(next)
 }

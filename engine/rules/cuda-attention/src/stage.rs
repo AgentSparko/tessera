@@ -101,7 +101,7 @@ pub fn io_forms(rule: &str, [q, y, k, v]: [&dyn Stored; 4]) -> Result<(), String
     Ok(())
 }
 
-pub(super) fn kept_stride(
+pub fn kept_stride(
     kept: &'static dyn Layout,
     context: usize,
 ) -> Option<(usize, &'static dyn Layout)> {

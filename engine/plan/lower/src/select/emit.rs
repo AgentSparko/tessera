@@ -250,7 +250,8 @@ impl<'a> Emit<'a> {
                     crate::Term::Op(
                         tessera_graph::Op::GroupIndex(_)
                         | tessera_graph::Op::Qsa(_)
-                        | tessera_graph::Op::Compact(_),
+                        | tessera_graph::Op::Compact(_)
+                        | tessera_graph::Op::CacheComp(_),
                     ) => {
                         let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
                         (sh, tree.kept_row_form(index))

@@ -583,12 +583,10 @@ pub trait Run {
         let snaps = &mut self.base_mut().host_snaps;
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
-
     /// Copies transient `(buffer, offset, bytes)` spans into a stash.
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
     }
-
     /// Restores spans stashed under `token` into active plan buffers.
     fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
         Err(Error::Sizing)
@@ -598,6 +596,9 @@ pub trait Run {
     /// Drops cached plans and graphs, trimming host heap.
     fn trim_caches(&mut self) -> Result<(), Error> {
         Ok(())
+    }
+    fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
+        Ok(None)
     }
     /// Trims caches across ranks when unified memory is tight.
     fn check_memory_pressure(&mut self, _has_plans: bool) -> Result<bool, Error> {
@@ -966,11 +967,12 @@ pub trait Run {
         let n_ok = inputs.len() == slots.len();
         n_ok.then_some(()).ok_or(Error::InputCount)?;
         for (at, (slot, input)) in slots.into_iter().zip(inputs).enumerate() {
+            if skip.get(at).copied().unwrap_or(false) {
+                continue;
+            }
             let ok = input.len() == slot.len && input.dtype() == slot.form.dtype();
             ok.then_some(()).ok_or(Error::InputShape(at))?;
-            if !skip.get(at).copied().unwrap_or(false) {
-                self.write(slot, input.clone())?;
-            }
+            self.write(slot, input.clone())?;
         }
         Ok(())
     }

@@ -665,6 +665,22 @@ TESSERA_FN void mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
           "r"(sa), "h"(bid_a), "h"(z), "r"(sb), "h"(z), "h"(z));
 }
+
+// Spreads four packed E2M1 nibbles into bits 5..2 per byte.
+TESSERA_FN u32 e2m1x4_b8(u32 q) {
+    u32 p = __byte_perm(q, 0u, 0x4140u);
+    return ((p << 2u) & 0x003C003Cu) | ((p << 6u) & 0x3C003C00u);
+}
+
+TESSERA_FN void mma_mx8_mx4(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb,
+                            u16 bid_a = 0u) {
+    const u16 z = 0u;
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "r"(sa), "h"(bid_a), "h"(z), "r"(sb), "h"(z), "h"(z));
+}
 #endif
 
 #elif defined(TESSERA_HIP)

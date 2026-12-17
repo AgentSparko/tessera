@@ -14,12 +14,11 @@ mod format_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
-pub use format::{PleRowFormat, PleShard, TrellisScales};
-use pool::{
-    BatchSlot, BgWorker, MultiSpan, ReadPool, Span, StoreState, check_extent, open_shard_files,
-    read_multi,
-};
-pub use pool::{engram_tables, ple_table_in};
+use format::{DIRECT_MIN_BYTES, check_shards, hash_all_tables};
+pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
+use pool::{BgWorker, MultiSpan, ReadPool, Span, StoreState, open_shard_files, read_multi};
+use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
+pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};
 
 /// Configuration for one on-disk n-gram embedding table.
@@ -77,50 +76,16 @@ impl PleTable {
         if let Some(err) = self.format.validate(row_dim) {
             return Some(err);
         }
-        let mut needed_rows = 0u64;
-        for (&offset, &vocab) in self.offsets.iter().zip(&self.vocab_sizes) {
-            if vocab <= 0 {
-                return Some("a head has no rows".into());
-            }
-            let Some(end) = u64::try_from(offset)
-                .ok()
-                .and_then(|o| o.checked_add(vocab as u64))
-            else {
-                return Some(format!("invalid head range {offset}+{vocab}"));
-            };
-            needed_rows = needed_rows.max(end);
-        }
-        if self.shards.is_empty() {
-            return Some("PLE table requires at least one shard".into());
-        }
-        let disk_bytes = self.format.disk_bytes(row_dim) as u64;
-        let is_fp8 = matches!(self.format, PleRowFormat::Fp8(_));
-        let mut total_rows = 0u64;
-        for (i, shard) in self.shards.iter().enumerate() {
-            if shard.rows == 0 {
-                return Some(format!("PLE shard {i} has zero rows"));
-            }
-            if shard
-                .rows
-                .checked_mul(disk_bytes)
-                .and_then(|b| shard.data_offset.checked_add(b))
-                .is_none()
-            {
-                return Some(format!("PLE shard {i} byte range overflows u64"));
-            }
-            if shard.fp8_scale.is_some_and(|s| !is_fp8 || !s.is_finite()) {
-                return Some(format!("PLE shard {i} has invalid fp8_scale"));
-            }
-            let Some(next) = total_rows.checked_add(shard.rows) else {
-                return Some("PLE shard row count overflows u64".into());
-            };
-            total_rows = next;
-        }
-        if total_rows < needed_rows {
-            return Some(format!(
-                "PLE shards cover {total_rows} rows, need {needed_rows}"
-            ));
-        }
+        let needed_rows = match check_shards(
+            &self.shards,
+            self.format,
+            row_dim,
+            &self.offsets,
+            &self.vocab_sizes,
+        ) {
+            Ok(n) => n,
+            Err(e) => return Some(e),
+        };
         let is_trellis = matches!(self.format, PleRowFormat::RowTrellis { .. });
         match (is_trellis, &self.trellis) {
             (true, Some(sc)) if sc.suh.len() != row_dim => {
@@ -171,18 +136,19 @@ impl PleConfig {
         row_dim: usize,
         cache_rows: usize,
     ) -> Self {
+        let table = PleTable {
+            shards: vec![PleShard::new(path, data_offset, vocab as u64)],
+            format,
+            multipliers: Vec::new(),
+            offsets: vec![0],
+            vocab_sizes: vec![vocab as i64],
+            token_map: None,
+            row_dim: None,
+            cache_rows: None,
+            trellis: None,
+        };
         Self {
-            tables: vec![PleTable {
-                shards: vec![PleShard::new(path, data_offset, vocab as u64)],
-                format,
-                multipliers: Vec::new(),
-                offsets: vec![0],
-                vocab_sizes: vec![vocab as i64],
-                token_map: None,
-                row_dim: None,
-                cache_rows: None,
-                trellis: None,
-            }],
+            tables: vec![table],
             pad_token: 0,
             stop_at_eos: false,
             row_dim,
@@ -200,14 +166,8 @@ impl PleConfig {
         cache_rows: usize,
     ) -> Self {
         let (vocab, row_dim) = (scales.svh.len(), scales.suh.len());
-        let mut cfg = Self::direct(
-            path,
-            data_offset,
-            PleRowFormat::RowTrellis { k, codebook },
-            vocab,
-            row_dim,
-            cache_rows,
-        );
+        let fmt = PleRowFormat::RowTrellis { k, codebook };
+        let mut cfg = Self::direct(path, data_offset, fmt, vocab, row_dim, cache_rows);
         cfg.tables[0].trellis = Some(scales);
         cfg
     }
@@ -250,6 +210,7 @@ const COALESCE_BYTES: u64 = 4096;
 struct ShardEntry {
     file_idx: usize,
     data_offset: u64,
+    scale_offset: u64,
     row_start: u64,
     row_end: u64,
     fp8_scale: f32,
@@ -259,17 +220,23 @@ struct ShardSpan {
     file_idx: usize,
     shard_idx: usize,
     span: Span,
+    scale_at: u64,
+    scale_bytes: usize,
+    scale_buf_off: usize,
 }
 
 struct TableReader {
     files: Vec<Arc<File>>,
+    direct_files: Vec<Option<Arc<File>>>,
     shards: Vec<ShardEntry>,
     uniform_scale: f32,
     has_shard_scales: bool,
     cfg: PleTable,
     row_dim: usize,
     disk_bytes: usize,
+    scale_bytes: usize,
     cache_bytes: usize,
+    scale_cache: Option<RangeCache>,
     tags: Vec<u64>,
     data: Vec<u8>,
     clock: Vec<u16>,
@@ -277,86 +244,10 @@ struct TableReader {
     way_mask: usize,
     set_mask: usize,
     read_buf: Vec<u8>,
+    scale_buf: Vec<u8>,
+    hits: Vec<(u64, usize, usize)>,
     misses: Vec<(u64, usize)>,
     spans: Vec<ShardSpan>,
-}
-
-fn hash_table_token(
-    cfg: &PleTable,
-    history: &[i32],
-    pad_token: i32,
-    stop_at_eos: bool,
-    ids: &mut [u64],
-) {
-    let compress = |raw: i32| -> i64 {
-        let Some(lut) = &cfg.token_map else {
-            return i64::from(raw);
-        };
-        let fallback = usize::try_from(pad_token)
-            .ok()
-            .and_then(|i| lut.get(i).copied())
-            .unwrap_or(0);
-        let mapped = usize::try_from(raw)
-            .ok()
-            .and_then(|i| lut.get(i).copied())
-            .unwrap_or(fallback);
-        i64::from(mapped)
-    };
-    let m = &cfg.multipliers;
-    if m.is_empty() {
-        let raw = history.last().copied().unwrap_or(pad_token);
-        let size = cfg.vocab_sizes[0];
-        if cfg.token_map.is_some() {
-            ids[0] = (compress(raw).rem_euclid(size) + cfg.offsets[0]) as u64;
-        } else {
-            let tok = i64::from(raw as u32);
-            ids[0] = if (0..size).contains(&tok) {
-                (tok + cfg.offsets[0]) as u64
-            } else {
-                u64::MAX
-            };
-        }
-        return;
-    }
-    let per = cfg.heads() / (m.len() - 1);
-    let (mut mix, mut ended) = (0i64, false);
-    for (j, &mj) in m.iter().enumerate() {
-        let raw = match history.len().checked_sub(j + 1) {
-            Some(at) if !ended => history[at],
-            _ => pad_token,
-        };
-        if stop_at_eos {
-            ended |= j > 0 && raw == pad_token;
-        }
-        mix ^= compress(raw).wrapping_mul(mj);
-        let heads = j.saturating_sub(1) * per..j * per;
-        let sizes = cfg.vocab_sizes[heads.clone()].iter();
-        let rows = sizes.zip(&cfg.offsets[heads.clone()]);
-        for (id, (size, offset)) in ids[heads].iter_mut().zip(rows) {
-            *id = (mix.rem_euclid(*size) + offset) as u64;
-        }
-    }
-}
-
-fn hash_all_tables<'a>(
-    tables: impl IntoIterator<Item = &'a PleTable>,
-    history: &[i32],
-    pad_token: i32,
-    stop_at_eos: bool,
-    ids: &mut [u64],
-) {
-    let mut off = 0;
-    for table in tables {
-        let heads = table.heads();
-        hash_table_token(
-            table,
-            history,
-            pad_token,
-            stop_at_eos,
-            &mut ids[off..off + heads],
-        );
-        off += heads;
-    }
 }
 
 impl TableReader {
@@ -365,8 +256,16 @@ impl TableReader {
         row_dim: usize,
         cache_rows: usize,
         open_files: &mut HashMap<PathBuf, Arc<File>>,
+        open_direct: &mut HashMap<PathBuf, Option<Arc<File>>>,
     ) -> io::Result<Self> {
         let (files, file_indices) = open_shard_files(&cfg.shards, open_files)?;
+        let ent: Vec<_> = cfg
+            .shards
+            .iter()
+            .zip(&file_indices)
+            .map(|(s, &i)| (s.path.as_path(), s.file.is_some(), i))
+            .collect();
+        let direct_files = open_direct_map(&ent, &files, DIRECT_MIN_BYTES, open_direct);
         let mut shards = Vec::with_capacity(cfg.shards.len());
         let base_scale = match cfg.format {
             PleRowFormat::Fp8(s) => s,
@@ -375,12 +274,15 @@ impl TableReader {
         let mut row_start = 0u64;
         for (s, file_idx) in cfg.shards.iter().zip(file_indices) {
             let row_end = row_start + s.rows;
+            let (data_offset, scale_offset) = (s.data_offset, s.scale_offset.unwrap_or(0));
+            let fp8_scale = s.fp8_scale.unwrap_or(base_scale);
             shards.push(ShardEntry {
                 file_idx,
-                data_offset: s.data_offset,
+                data_offset,
+                scale_offset,
                 row_start,
                 row_end,
-                fp8_scale: s.fp8_scale.unwrap_or(base_scale),
+                fp8_scale,
             });
             row_start = row_end;
         }
@@ -389,28 +291,33 @@ impl TableReader {
             && shards
                 .iter()
                 .any(|s| s.fp8_scale.to_bits() != uniform_scale.to_bits());
-        let (cap, disk_bytes, cache_bytes) = (
-            cache_rows.max(1).next_power_of_two(),
-            cfg.format.disk_bytes(row_dim),
-            cfg.format.cache_bytes(row_dim),
-        );
+        let cap = cache_rows.max(1).next_power_of_two();
+        let disk_bytes = cfg.format.disk_bytes(row_dim);
+        let scale_bytes = cfg.format.scale_bytes(row_dim);
+        let cache_bytes = cfg.format.cache_bytes(row_dim);
         let ways = cap.min(4);
         let sets = cap / ways;
+        let read_buf = vec![0u8; COALESCE_BYTES.max(disk_bytes as u64) as usize];
         Ok(Self {
             files,
+            direct_files,
             shards,
             uniform_scale,
             has_shard_scales,
             row_dim,
             disk_bytes,
+            scale_bytes,
             cache_bytes,
+            scale_cache: None,
             tags: vec![u64::MAX; cap],
             data: vec![0u8; cap * cache_bytes],
             clock: vec![0u16; sets],
             ways,
             way_mask: ways - 1,
             set_mask: sets - 1,
-            read_buf: vec![0u8; COALESCE_BYTES.max(disk_bytes as u64) as usize],
+            read_buf,
+            scale_buf: Vec::new(),
+            hits: Vec::new(),
             misses: Vec::new(),
             spans: Vec::new(),
             cfg,
@@ -461,12 +368,12 @@ impl TableReader {
 
     #[inline(always)]
     fn insert_slot(&mut self, row_id: u64, warmed: bool) -> usize {
-        let set = self.set_index(row_id);
-        let base = set * self.ways;
-        if self.ways == 1 {
+        let (set, ways) = (self.set_index(row_id), self.ways);
+        let base = set * ways;
+        if ways == 1 {
             return base;
         }
-        for w in 0..self.ways {
+        for w in 0..ways {
             let tag = self.tags[base + w];
             if tag == row_id || tag == u64::MAX {
                 let wbit = 1u16 << (8 + w);
@@ -479,22 +386,18 @@ impl TableReader {
             }
         }
         // Protect hot ways from scans, aging when almost full.
-        let state = self.clock[set];
-        let ways_mask = (1u16 << self.ways) - 1;
-        let mut refs = state & ways_mask;
-        let hand = ((state >> 4) as usize) & self.way_mask;
-        let mut age = (state >> 6) & 3;
-        let mut wbits = (state >> 8) & ways_mask;
-        let victim = if refs == ways_mask {
-            refs = 0;
-            age = 0;
+        let (state, wm) = (self.clock[set], (1u16 << ways) - 1);
+        let (mut refs, hand) = (state & wm, ((state >> 4) as usize) & self.way_mask);
+        let (mut age, mut wbits) = ((state >> 6) & 3, (state >> 8) & wm);
+        let victim = if refs == wm {
+            (refs, age) = (0, 0);
             hand
         } else {
             let mut v = hand;
             while (refs & (1u16 << v)) != 0 {
                 v = (v + 1) & self.way_mask;
             }
-            if refs.count_ones() as usize + 1 >= self.ways {
+            if refs.count_ones() as usize + 1 >= ways {
                 age = (age + 1) & 3;
                 if age == 0 {
                     refs &= !(1u16 << ((v + 1) & self.way_mask));
@@ -508,7 +411,7 @@ impl TableReader {
             wbits &= !(1u16 << victim);
         }
         let next = (victim + 1) & self.way_mask;
-        self.clock[set] = (refs & ways_mask) | ((next as u16) << 4) | (age << 6) | (wbits << 8);
+        self.clock[set] = (refs & wm) | ((next as u16) << 4) | (age << 6) | (wbits << 8);
         base + victim
     }
 
@@ -516,11 +419,15 @@ impl TableReader {
     fn prepare(&mut self, jobs: &[(u64, usize)], mut out: Option<&mut [f32]>) -> bool {
         let dim = self.row_dim;
         let consume = out.is_some();
+        let par_hits = consume && jobs.len().saturating_mul(dim) >= format::PAR_DECODE_ELEMS;
+        self.hits.clear();
         self.misses.clear();
         self.spans.clear();
         for &(row_id, dst_off) in jobs {
             if let Some(idx) = self.lookup(row_id, consume) {
-                if let Some(out) = out.as_deref_mut() {
+                if par_hits {
+                    self.hits.push((row_id, idx * self.cache_bytes, dst_off));
+                } else if let Some(out) = out.as_deref_mut() {
                     let off = idx * self.cache_bytes;
                     let scale = if self.has_shard_scales {
                         self.shards[self.shard_for(row_id)].fp8_scale
@@ -538,6 +445,12 @@ impl TableReader {
                 self.misses.push((row_id, dst_off));
             }
         }
+        if par_hits
+            && !self.hits.is_empty()
+            && let Some(out) = out
+        {
+            format::decode_hits_par(self, &self.hits, out);
+        }
         self.build_spans();
         !self.spans.is_empty()
     }
@@ -547,11 +460,10 @@ impl TableReader {
             return;
         }
         self.misses.sort_unstable_by_key(|&(row_id, _)| row_id);
-        let rb = self.disk_bytes as u64;
-        let max_span_rows = (COALESCE_BYTES / rb).max(1);
-        let mut total_bytes = 0usize;
-        let mut i = 0;
-        let mut shard_idx = 0usize;
+        let (rb, sb) = (self.disk_bytes as u64, self.scale_bytes as u64);
+        let (max_span_rows, mut total_bytes, mut total_scale) =
+            ((COALESCE_BYTES / rb).max(1), 0usize, 0usize);
+        let (mut i, mut shard_idx) = (0, 0usize);
         while i < self.misses.len() {
             let r0 = self.misses[i].0;
             if r0 >= self.shards[shard_idx].row_end {
@@ -565,25 +477,36 @@ impl TableReader {
             {
                 j += 1;
             }
-            let r_last = self.misses[j - 1].0;
-            let bytes = ((r_last - r0 + 1) * rb) as usize;
+            let last_r = self.misses[j - 1].0;
+            let (span_rows, off) = (last_r - r0 + 1, r0 - shard.row_start);
+            let cached = self
+                .scale_cache
+                .as_ref()
+                .is_some_and(|s| s.covers(r0, last_r));
+            let (bytes, s_bytes) = (
+                (span_rows * rb) as usize,
+                if cached { 0 } else { (span_rows * sb) as usize },
+            );
             self.spans.push(ShardSpan {
                 file_idx: shard.file_idx,
                 shard_idx,
                 span: Span {
-                    at: shard.data_offset + (r0 - shard.row_start) * rb,
+                    at: shard.data_offset + off * rb,
                     bytes,
                     buf_off: total_bytes,
                     start: i,
                     end: j,
                 },
+                scale_at: shard.scale_offset + off * sb,
+                scale_bytes: s_bytes,
+                scale_buf_off: total_scale,
             });
-            total_bytes += bytes;
-            i = j;
+            (total_bytes, total_scale, i) = (total_bytes + bytes, total_scale + s_bytes, j);
         }
-        if self.read_buf.len() < total_bytes {
-            self.read_buf.resize(total_bytes, 0);
-        }
+        self.read_buf
+            .resize(self.read_buf.len().max(total_bytes), 0);
+        self.scale_buf
+            .resize(self.scale_buf.len().max(total_scale), 0);
     }
 
     #[inline(always)]
@@ -591,47 +514,72 @@ impl TableReader {
         if self.spans.is_empty() {
             return;
         }
-        let dim = self.row_dim;
-        let rb = self.disk_bytes as u64;
+        let (dim, rb, sb) = (
+            self.row_dim,
+            self.disk_bytes as u64,
+            self.scale_bytes as u64,
+        );
+        let par_misses =
+            out.is_some() && self.misses.len().saturating_mul(dim) >= format::PAR_DECODE_ELEMS;
         for si in 0..self.spans.len() {
-            let (start, end, buf_off, shard_idx) = {
-                let s = &self.spans[si];
-                (s.span.start, s.span.end, s.span.buf_off, s.shard_idx)
-            };
-            let r0 = self.misses[start].0;
-            let scale = self.shards[shard_idx].fp8_scale;
-            let mut prev_cached = u64::MAX;
+            let s = &self.spans[si];
+            let (start, end, buf_off, s_off, disk_sc) = (
+                s.span.start,
+                s.span.end,
+                s.span.buf_off,
+                s.scale_buf_off,
+                s.scale_bytes > 0,
+            );
+            let (r0, scale) = (self.misses[start].0, self.shards[s.shard_idx].fp8_scale);
+            let (mut prev_cached, mut prev_at) = (u64::MAX, 0usize);
             for k in start..end {
                 let (row_id, dst_off) = self.misses[k];
                 let need_cache = row_id != prev_cached;
-                if out.is_none() && !need_cache {
+                if (out.is_none() || par_misses) && !need_cache {
                     continue;
                 }
-                let rel = buf_off + ((row_id - r0) * rb) as usize;
-                if let Some(out) = out.as_deref_mut() {
-                    let src = &self.read_buf[rel..rel + self.cache_bytes];
+                if need_cache {
+                    let at = self.insert_slot(row_id, out.is_none()) * self.cache_bytes;
+                    let rel = buf_off + ((row_id - r0) * rb) as usize;
+                    if sb == 0 {
+                        self.data[at..at + self.cache_bytes]
+                            .copy_from_slice(&self.read_buf[rel..rel + self.cache_bytes]);
+                    } else {
+                        let sc = if disk_sc {
+                            let srel = s_off + ((row_id - r0) * sb) as usize;
+                            &self.scale_buf[srel..srel + self.scale_bytes]
+                        } else {
+                            self.scale_cache
+                                .as_ref()
+                                .and_then(|c| c.get(row_id, self.scale_bytes))
+                                .expect("cached PLE scale")
+                        };
+                        self.data[at..at + self.disk_bytes]
+                            .copy_from_slice(&self.read_buf[rel..rel + self.disk_bytes]);
+                        self.data[at + self.disk_bytes..at + self.cache_bytes].copy_from_slice(sc);
+                    }
+                    self.tags[at / self.cache_bytes] = row_id;
+                    (prev_cached, prev_at) = (row_id, at);
+                }
+                if !par_misses && let Some(out) = out.as_deref_mut() {
+                    let src = &self.data[prev_at..prev_at + self.cache_bytes];
                     self.decode(row_id, src, scale, &mut out[dst_off..dst_off + dim]);
                 }
-                if need_cache {
-                    let idx = self.insert_slot(row_id, out.is_none());
-                    let at = idx * self.cache_bytes;
-                    let src = &self.read_buf[rel..rel + self.cache_bytes];
-                    self.data[at..at + self.cache_bytes].copy_from_slice(src);
-                    self.tags[idx] = row_id;
-                    prev_cached = row_id;
-                }
             }
+        }
+        if par_misses && let Some(out) = out {
+            format::decode_misses_par(self, out);
         }
     }
 }
 
 struct PleInner {
     tables: Vec<TableReader>,
-    uring: BatchSlot,
     pool: Option<ReadPool>,
     pad_token: i32,
     stop_at_eos: bool,
     embed_dim: usize,
+    shard: Option<(usize, usize)>,
     tokens: Vec<Vec<i32>>,
     prev_pos: Vec<u32>,
     jobs: Vec<Vec<(u64, usize)>>,
@@ -648,17 +596,31 @@ impl PleInner {
         self.multi.clear();
         for table in &mut self.tables {
             for s in &table.spans {
+                let direct = table.direct_files[s.file_idx]
+                    .as_deref()
+                    .map(|f| f as *const File);
                 self.multi.push(MultiSpan {
                     file: &*table.files[s.file_idx],
+                    direct,
                     at: s.span.at,
                     bytes: s.span.bytes,
                     // SAFETY: Each span covers a disjoint slice of `table.read_buf`.
                     dst: unsafe { table.read_buf.as_mut_ptr().add(s.span.buf_off) },
                 });
+                if s.scale_bytes > 0 {
+                    self.multi.push(MultiSpan {
+                        file: &*table.files[s.file_idx],
+                        direct: None,
+                        at: s.scale_at,
+                        bytes: s.scale_bytes,
+                        // SAFETY: Disjoint slice of `table.scale_buf`.
+                        dst: unsafe { table.scale_buf.as_mut_ptr().add(s.scale_buf_off) },
+                    });
+                }
             }
         }
         if !self.multi.is_empty() {
-            read_multi(&mut self.uring, &mut self.pool, &self.multi, &mut self.cold)?;
+            read_multi(&mut self.pool, &self.multi, &mut self.cold)?;
             for table in &mut self.tables {
                 table.finish(out.as_deref_mut());
             }
@@ -679,6 +641,9 @@ pub struct PleStore {
     stateful: bool,
     direct: Option<(usize, usize, PleRowFormat)>,
     cache_len: usize,
+    embed_dim: usize,
+    can_shard: bool,
+    head_meta: Vec<(usize, usize)>,
     state: StoreState,
     bg: Option<BgWorker>,
     hint: Option<Vec<Row>>,
@@ -688,15 +653,6 @@ pub struct PleStore {
 impl Drop for PleStore {
     fn drop(&mut self) {
         self.state.finish(self.bg.as_ref());
-    }
-}
-
-fn pad_tail(out: &mut [f32], used: usize, filled: usize, width: usize) {
-    if let Some(last) = used.checked_sub(1) {
-        let last_off = last * width;
-        for r in used..filled {
-            out.copy_within(last_off..last_off + width, r * width);
-        }
     }
 }
 
@@ -729,47 +685,77 @@ impl PleInner {
         self.tables.iter().map(|t| t.cfg.heads()).sum()
     }
 
-    fn queue_ids_buf(&mut self, row_base: Option<usize>) {
+    fn queue_ids_buf(&mut self, row_base: Option<usize>, shard: Option<(usize, usize)>) {
         let (mut h_off, mut col_off) = (0, 0);
         for (ti, table) in self.tables.iter().enumerate() {
             let (heads, dim) = (table.cfg.heads(), table.row_dim);
-            for (h, &id) in self.ids_buf[h_off..h_off + heads].iter().enumerate() {
+            let (start, step) = shard.unwrap_or((0, 1));
+            for (lh, h) in (start..heads).step_by(step).enumerate() {
+                let id = self.ids_buf[h_off + h];
                 if id != u64::MAX {
-                    let dst_off = row_base.map_or(0, |b| b + col_off + h * dim);
+                    let dst_off = row_base.map_or(0, |b| b + col_off + lh * dim);
                     self.jobs[ti].push((id, dst_off));
                 }
             }
             h_off += heads;
-            col_off += heads * dim;
+            col_off += (heads / step) * dim;
         }
     }
 
-    fn fill_vec(&mut self, rows: &[Row], filled: usize) -> io::Result<Vec<f32>> {
-        let width = self.embed_dim;
-        let mut out = vec![0.0f32; filled * width];
-        let total_heads = self.total_heads();
-        self.ids_buf.resize(total_heads, 0);
-        for q in &mut self.jobs {
-            q.clear();
-        }
+    fn prep_jobs(&mut self) {
+        self.ids_buf.resize(self.total_heads(), 0);
+        self.jobs.iter_mut().for_each(Vec::clear);
+    }
+
+    fn hash_into(&mut self, history: &[i32]) {
+        hash_all_tables(
+            self.tables.iter().map(|t| &t.cfg),
+            history,
+            self.pad_token,
+            self.stop_at_eos,
+            &mut self.ids_buf,
+        );
+    }
+
+    fn fill_vec(
+        &mut self,
+        rows: &[Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+    ) -> io::Result<Vec<f32>> {
+        let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
+        let (base, out_rows) = own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
+        let mut out = vec![0.0f32; out_rows * width];
+        self.prep_jobs();
         // Repeats count only within one launch.
         self.prev_pos.fill(u32::MAX);
         self.repeat_buf.clear();
         self.repeat_buf.resize(rows.len(), None);
         self.last_slot_buf.clear();
         self.last_slot_buf.resize(self.tokens.len(), None);
-
+        let last_r = rows.len().saturating_sub(1);
+        let need_last =
+            inv.is_none() && own.is_some_and(|(_, hi)| hi > rows.len()) && !rows.is_empty();
         for (r, row) in rows.iter().enumerate() {
-            let s = row.slot as usize;
+            let (s, pos, tok) = (row.slot as usize, row.position as usize, row.token as i32);
             self.ensure_slot(s);
             if self.last_slot_buf.len() <= s {
                 self.last_slot_buf.resize(s + 1, None);
             }
-            let pos = row.position as usize;
-            let tok = row.token as i32;
+            let dst = inv.map_or(r, |v| v[r] as usize);
+            let in_slice = own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst));
+            let mine = in_slice || (need_last && r == last_r && out_rows > 0);
+            let dst_r = if in_slice { dst - base } else { 0 };
             if row.position == self.prev_pos[s] && self.tokens[s].get(pos).copied() == Some(tok) {
-                self.repeat_buf[r] = self.last_slot_buf[s];
-                continue;
+                if !mine {
+                    continue;
+                }
+                if let Some(src_d) = self.last_slot_buf[s] {
+                    self.repeat_buf[r] = Some(src_d);
+                    continue;
+                }
             }
             if pos == 0 {
                 self.tokens[s].clear();
@@ -778,57 +764,60 @@ impl PleInner {
                 self.tokens[s].resize(pos + 1, self.pad_token);
             }
             self.tokens[s][pos] = tok;
-            hash_all_tables(
-                self.tables.iter().map(|t| &t.cfg),
-                &self.tokens[s][..=pos],
-                self.pad_token,
-                self.stop_at_eos,
-                &mut self.ids_buf,
-            );
-            self.queue_ids_buf(Some(r * width));
-            self.prev_pos[s] = row.position;
-            self.last_slot_buf[s] = Some(r);
-        }
-
-        self.fetch_all(&mut out)?;
-
-        for (r, src_r) in self.repeat_buf.iter().enumerate() {
-            if let Some(src_r) = *src_r {
-                let src_off = src_r * width;
-                out.copy_within(src_off..src_off + width, r * width);
+            if mine {
+                hash_all_tables(
+                    self.tables.iter().map(|t| &t.cfg),
+                    &self.tokens[s][..=pos],
+                    self.pad_token,
+                    self.stop_at_eos,
+                    &mut self.ids_buf,
+                );
+                self.queue_ids_buf(Some(dst_r * width), shard);
+                (self.prev_pos[s], self.last_slot_buf[s]) = (row.position, Some(dst_r));
+            } else {
+                (self.prev_pos[s], self.last_slot_buf[s]) = (u32::MAX, None);
             }
         }
-
-        pad_tail(&mut out, rows.len(), filled, width);
+        self.fetch_all(&mut out)?;
+        for (r, &src_d) in self.repeat_buf.iter().enumerate() {
+            if let Some(src_d) = src_d {
+                let dst = inv.map_or(r, |v| v[r] as usize);
+                let dst_d = if own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst)) {
+                    dst - base
+                } else {
+                    0
+                };
+                out.copy_within(src_d * width..(src_d + 1) * width, dst_d * width);
+            }
+        }
+        if inv.is_none() {
+            format::pad_tail(&mut out, rows.len(), filled, width, own);
+        }
         Ok(out)
     }
 
-    fn fill(&mut self, rows: &[Row], filled: usize) -> io::Result<Tensor> {
-        let width = self.embed_dim;
-        self.fill_vec(rows, filled)
-            .map(|out| Tensor::f32(vec![filled, width], out))
+    fn fill(
+        &mut self,
+        rows: &[Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) -> io::Result<Tensor> {
+        let (width, out_rows) = (self.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
+        self.fill_vec(rows, filled, own, inv, None)
+            .map(|out| Tensor::f32(vec![out_rows, width], out))
     }
 
     fn fill_tokens(&mut self, tokens: &[u32], filled: usize) -> io::Result<Tensor> {
         let width = self.embed_dim;
         let mut out = vec![0.0f32; filled * width];
-        let total_heads = self.total_heads();
-        self.ids_buf.resize(total_heads, 0);
-        for q in &mut self.jobs {
-            q.clear();
-        }
+        self.prep_jobs();
         for (r, &tok) in tokens.iter().enumerate() {
-            hash_all_tables(
-                self.tables.iter().map(|t| &t.cfg),
-                &[tok as i32],
-                self.pad_token,
-                self.stop_at_eos,
-                &mut self.ids_buf,
-            );
-            self.queue_ids_buf(Some(r * width));
+            self.hash_into(&[tok as i32]);
+            self.queue_ids_buf(Some(r * width), None);
         }
         self.fetch_all(&mut out)?;
-        pad_tail(&mut out, tokens.len(), filled, width);
+        format::pad_tail(&mut out, tokens.len(), filled, width, None);
         Ok(Tensor::f32(vec![filled, width], out))
     }
 }
@@ -848,26 +837,35 @@ impl PleStore {
         };
         let n_tables = cfg.tables.len();
         let mut tables = Vec::with_capacity(n_tables);
-        let mut open_files = HashMap::new();
+        let (mut open_files, mut open_direct) = (HashMap::new(), HashMap::new());
         for table in cfg.tables {
             let (rd, cr) = (
                 table.row_dim.unwrap_or(cfg.row_dim),
                 table.cache_rows.unwrap_or(cfg.cache_rows),
             );
-            tables.push(TableReader::open(table, rd, cr, &mut open_files)?);
+            tables.push(TableReader::open(
+                table,
+                rd,
+                cr,
+                &mut open_files,
+                &mut open_direct,
+            )?);
         }
         let cache_len = cfg.cache_rows.max(1).next_power_of_two();
         Ok(Self {
             stateful,
             direct,
             cache_len,
+            embed_dim,
+            can_shard: false,
+            head_meta: Vec::new(),
             state: StoreState::Idle(Box::new(PleInner {
                 tables,
-                uring: BatchSlot::new(),
                 pool: None,
                 pad_token: cfg.pad_token,
                 stop_at_eos: cfg.stop_at_eos,
                 embed_dim,
+                shard: None,
                 tokens: Vec::new(),
                 prev_pos: Vec::new(),
                 jobs: vec![Vec::new(); n_tables],
@@ -891,29 +889,7 @@ impl PleStore {
 
     /// Launches background prefetch for any queued prefill chunk.
     pub fn start_hint(&mut self, bucket: impl FnOnce(usize) -> usize) {
-        if let Some(rows) = self.hint.take() {
-            let filled = bucket(rows.len());
-            self.prefetch_next(rows, filled);
-        }
-    }
-
-    /// Prefetches the next prefill chunk on the background worker.
-    pub fn prefetch_next(&mut self, rows: Vec<Row>, filled: usize) {
-        if rows.is_empty() {
-            return;
-        }
-        self.last_warm.clear();
-        let inner = self.state.reclaim(self.bg.as_ref());
-        // Only prefetch append-only continuations so rollback via truncate is lossless.
-        if rows.iter().any(|r| {
-            r.position == 0
-                || (r.position as usize) < inner.tokens.get(r.slot as usize).map_or(0, Vec::len)
-        }) {
-            return;
-        }
-        let inner = self.state.take_idle(self.bg.as_ref());
-        let saved_lens: Vec<usize> = inner.tokens.iter().map(Vec::len).collect();
-        self.state = self.start_bg_prefetch(inner, rows, filled, saved_lens);
+        self.start_hint_owned(bucket, |_| None);
     }
 
     /// Whether any table depends on prior token history (n-gram multipliers).
@@ -937,6 +913,9 @@ impl PleStore {
             for s in &t.shards {
                 let (f, n) = (&t.files[s.file_idx], s.row_end - s.row_start);
                 check_extent(f, s.data_offset, n, t.disk_bytes)?;
+                if t.scale_bytes > 0 {
+                    check_extent(f, s.scale_offset, n, t.scale_bytes)?;
+                }
             }
         }
         Ok(())
@@ -956,11 +935,7 @@ impl PleStore {
 
     /// Fills `[filled, embed_dim]` embeddings for `rows`, padding tail.
     pub fn fill(&mut self, rows: &[Row], filled: usize) -> io::Result<Tensor> {
-        self.last_warm.clear();
-        if let Some(res) = self.state.take_prefetch(self.bg.as_ref(), rows, filled) {
-            return res;
-        }
-        self.state.reclaim(self.bg.as_ref()).fill(rows, filled)
+        self.fill_owned(rows, filled, None)
     }
 
     /// Fills `[filled, embed_dim]` direct embeddings for `tokens`.

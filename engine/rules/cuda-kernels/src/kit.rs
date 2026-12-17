@@ -1,29 +1,12 @@
 //! Helpers the kernel rule files share.
 
-use tessera_device::Backend;
-pub(crate) use tessera_device::{flag_bf16, flag_bytes, form_bf16, kernel_file};
-use tessera_graph::{Op, View};
+pub(crate) use tessera_device::{
+    bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, with_cuda_define,
+};
+pub(crate) use tessera_kernels::mean::strip_reshapes;
 use tessera_lower::form::BF16_FORM;
 pub(crate) use tessera_lower::plan_target;
-use tessera_lower::{Source, T, Term, Tree, define_prefix, prefixed};
-
-/// Peels unshared reshapes off `t`.
-pub(crate) fn strip_reshapes(tree: &Tree, mut t: T) -> T {
-    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
-        t = tree.node(t).args[0];
-    }
-    t
-}
-
-/// Prepends `#define <name> <val>` to a fixed CUDA source.
-pub(crate) fn with_cuda_define(src: Source, name: &str, val: usize) -> Source {
-    let Source::Fixed { text, entry } = src else {
-        unreachable!()
-    };
-    let s = val.to_string();
-    let prefix = define_prefix([(name, s.as_str())]).expect("valid define");
-    Source::only(Backend::Cuda, prefixed(&prefix, text[Backend::Cuda]), entry)
-}
+use tessera_lower::{T, Tree};
 
 /// A matmul of rows `x` by a BF16 leaf weight.
 pub(crate) struct LeafMm {

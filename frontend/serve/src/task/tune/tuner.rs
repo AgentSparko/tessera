@@ -252,6 +252,7 @@ pub(crate) enum ReloadMode {
     Full,
     SpecFull,
     Retune,
+    LiveOnly,
 }
 
 /// The apply stage and the last reload, under one lock.
@@ -704,11 +705,12 @@ impl Tune for Tuner {
         out["draft_reload"] = json!(!self.ranked);
         out["explain_spots"] = json!(true);
         out["explain_phase"] = json!(true);
-        out["apply_force"] = json!(true);
+        out["apply_force"] = json!(self.mode != ReloadMode::LiveOnly);
         out["reload_mode"] = json!(match self.mode {
             ReloadMode::Full => "full",
             ReloadMode::SpecFull => "spec_full",
             ReloadMode::Retune => "retune",
+            ReloadMode::LiveOnly => "live_only",
         });
         if let Some(d) = &self.draft {
             let dp = lock(&d.probe);
@@ -871,6 +873,9 @@ impl Tune for Tuner {
             let load_id = lock(&self.reload).fenced(generation, Some(asked))?;
             self.asker.asked();
             return Ok(json!({"applying": true, "live": true, "load_id": load_id}));
+        }
+        if self.mode == ReloadMode::LiveOnly {
+            return Err(crate::task::tune::FIXED_REFUSAL.into());
         }
         let target_slow = parsed.force || !draft_changed || (target_changed && !target_live);
         if target_slow && self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {

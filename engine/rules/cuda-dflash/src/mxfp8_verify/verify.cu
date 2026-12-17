@@ -423,12 +423,35 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
         }
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
 #else
-        if (ch + 1u < ch1) mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch + 1u, nchunks, lane, pol, cur, cur_ph);
         const u32 *sw0 = sm.k.sw[buf][g], *sw1 = sm.k.sw[buf][g + 8u];
         u32 ph0 = u32(sm.k.w_ph[buf][g]), ph1 = u32(sm.k.w_ph[buf][g + 8u]);
+        bool has_n = (ch + 1u < ch1);
+        bool fast_n = has_n && (ch + 2u < nchunks) && (n0 + 16u <= n);
+        u64 b_off_n = u64((ch + 1u) << 4u) * 33ull, l16 = u64(lane) << 4u;
+        auto ld_row = [&](u32 r) -> uint4 {
+            u64 base = u64(n0 + r_base + r) * row_bytes + b_off_n;
+            return mv_ld_evict4(w + (base & ~15ull) + l16, pol);
+        };
+        if (fast_n) {
+            if (lane < 4u) cur_ph = u8((u64(n0 + r_base + lane) * row_bytes + b_off_n) & 15ull);
+            cur[0] = ld_row(0u);
+        }
         mv_mma_blk<NT, 0u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+        if (fast_n) cur[1] = ld_row(1u);
         mv_mma_blk<NT, 1u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+        if (fast_n) cur[2] = ld_row(2u);
         mv_mma_blk<NT, 2u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+        if (has_n) {
+            if (fast_n) {
+                cur[3] = ld_row(3u);
+                if (lane < 8u) {
+                    u64 base = u64(n0 + r_base + (lane & 3u)) * row_bytes + b_off_n;
+                    cur[4] = mv_ld_evict4(w + (base & ~15ull) + (u64(32u + (lane >> 2u)) << 4u), pol);
+                }
+            } else {
+                mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch + 1u, nchunks, lane, pol, cur, cur_ph);
+            }
+        }
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
 #endif
     }

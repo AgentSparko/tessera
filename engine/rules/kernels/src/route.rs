@@ -430,6 +430,13 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
 
 /// Drafts the router or top-k with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+    if !matches!(
+        tree.node(at).term,
+        Term::Stage(Stage::Scale(_) | Stage::UnitSum | Stage::Softmax)
+            | Term::Op(Op::Select(Select::TopK { .. }))
+    ) {
+        return None;
+    }
     let site: Option<sites::Top> = tree.site(at);
     let target = crate::plan_target(tree, site.map_or(0, |top| top.rows));
     let tune = port.tune(&tree.knobs, &target);

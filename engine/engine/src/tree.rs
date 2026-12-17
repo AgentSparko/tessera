@@ -276,9 +276,7 @@ impl Engine {
         self.runner.replan_shared(plan)?;
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
-        let _ = self.fill_ple_feeds(&ple_feeds, rows, filled, None, &mut feeds)?;
-        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        self.runner.feed(&views)?;
+        let _ = self.feed_with_ple(&ple_feeds, rows, filled, None, None, &mut feeds)?;
         let out = match tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, 1)? {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),

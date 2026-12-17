@@ -491,8 +491,7 @@ fn summed_k_splits() {
         let id = NodeId(i as u32);
         n.op == ar && (id == out || s.graph.nodes.iter().any(|u| u.args.contains(&id)))
     });
-    assert_eq!(sums.count(), 1);
-    assert_eq!(placements(&s.graph)[2], Split { axis: 1, groups: 7 });
+    assert!(sums.count() == 1 && placements(&s.graph)[2] == Split { axis: 1, groups: 7 });
 }
 
 #[test]

@@ -7,6 +7,7 @@ mod bounded;
 mod col_scale;
 mod composite;
 pub mod detect;
+pub mod ds41_vision;
 mod golden;
 mod gpu;
 mod live;

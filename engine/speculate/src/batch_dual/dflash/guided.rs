@@ -13,6 +13,7 @@ use crate::spec_loop::{fnv_u32, span};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Error, TapsBuf, TokenLogprob};
+use tessera_lower::Wants;
 
 impl<'a> Round<'a, DFlash<'a>> {
     /// Finishes final-row prefills for sampled or guided requests.
@@ -358,14 +359,112 @@ impl<'a> Round<'a, DFlash<'a>> {
         Ok(true)
     }
 
+    /// Extends Pass-1 drafts via batched Entry-1 cached-KV chaining.
+    pub(super) fn chain_draft_blocks(
+        &mut self,
+        jobs: &[DFlashJob],
+        raw: &mut [(Vec<u32>, Option<Vec<f32>>)],
+    ) -> Result<(), Error> {
+        let [chain, conf_pct, refill_flag] = self.draft.chain_cfg;
+        let drafter = &mut *self.draft.drafter;
+        if chain <= 1 || !drafter.has_cached() || drafter.ttt_enabled() || jobs.is_empty() {
+            return Ok(());
+        }
+        let (block, draft_ctx) = (self.draft.block, self.draft.draft_ctx);
+        let max_k = self.cfg.spec_len.max_k().min(drafter.draft_k() * chain);
+        let thresh = (conf_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let refill = refill_flag != 0;
+        for _pass in 1..chain {
+            let mut flags = vec![0u8; jobs.len()];
+            for (idx, (job, (toks, lp))) in jobs.iter().zip(raw.iter()).enumerate() {
+                let len = toks.len();
+                let room = job.avail.min(max_k);
+                let fits = job.gumbel.is_none()
+                    && len > 0
+                    && len < room
+                    && job.d_new + len + block <= draft_ctx;
+                if !fits {
+                    continue;
+                }
+                let ok = if thresh <= 0.0 {
+                    true
+                } else if let Some(lps) = lp {
+                    let sum: f32 = lps.iter().copied().sum();
+                    sum.is_finite() && sum.exp() >= thresh
+                } else {
+                    false
+                };
+                if ok {
+                    flags[idx] = 1;
+                }
+            }
+            let agreed = drafter.agree_chain_flags(&flags)?;
+            let picks: Vec<usize> = agreed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| (f != 0).then_some(i))
+                .collect();
+            if picks.is_empty() {
+                break;
+            }
+            if refill {
+                let mut ref_seeds: Vec<Vec<u32>> = Vec::with_capacity(picks.len());
+                for &i in &picks {
+                    let toks = &raw[i].0;
+                    let take = toks.len().min(block);
+                    ref_seeds.push(toks[toks.len() - take..].to_vec());
+                }
+                let ref_blocks: Vec<(u32, usize, &[u32])> = picks
+                    .iter()
+                    .zip(&ref_seeds)
+                    .map(|(&i, seed)| {
+                        let start = jobs[i].d_new + raw[i].0.len() - seed.len() + 1;
+                        (jobs[i].slot, start, seed.as_slice())
+                    })
+                    .collect();
+                let _ = drafter.run_cached_blocks(&ref_blocks, Wants::NONE, &[])?;
+            }
+            let seeds: Vec<[u32; 1]> = picks
+                .iter()
+                .map(|&i| [*raw[i].0.last().expect("non-empty")])
+                .collect();
+            let blocks: Vec<(u32, usize, &[u32])> = picks
+                .iter()
+                .zip(&seeds)
+                .map(|(&i, seed)| {
+                    (
+                        jobs[i].slot,
+                        jobs[i].d_new + raw[i].0.len(),
+                        seed.as_slice(),
+                    )
+                })
+                .collect();
+            let wants = drafter.cached_wants_for(false, true);
+            let gumbels = vec![None; picks.len()];
+            let ext = drafter.run_cached_blocks(&blocks, wants, &gumbels)?;
+            for (&i, (more_toks, more_lp)) in picks.iter().zip(ext) {
+                let room = jobs[i].avail.min(max_k);
+                let take = more_toks.len().min(room.saturating_sub(raw[i].0.len()));
+                raw[i].0.extend_from_slice(&more_toks[..take]);
+                if let (Some(dst), Some(src)) = (&mut raw[i].1, more_lp) {
+                    dst.extend_from_slice(&src[..take.min(src.len())]);
+                } else {
+                    raw[i].1 = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Runs verify and draft for batches with guided slots.
     pub(super) fn verify_and_draft_guided(&mut self) -> Result<(), Error> {
         let max_ctx = self.core.max_ctx;
-        let cap = self
+        let ring_cap = self
             .core
-            .prefill_chunk
-            .min(tessera_lower::RING_CHUNK)
-            .min(max_ctx);
+            .target
+            .knob("kv", "ring_chunk")
+            .unwrap_or(tessera_lower::RING_CHUNK);
+        let cap = self.core.prefill_chunk.min(ring_cap).min(max_ctx);
         let q_cap = (cap / self.active.len().max(1)).saturating_sub(1).max(1);
         if self.drain_long_queue(q_cap)? || self.active.is_empty() {
             return Ok(());

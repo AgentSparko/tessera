@@ -358,7 +358,12 @@ impl<'a> Cover<'a> {
                     (ReduceScatter::NAME, Draft::new(rs, [src], len))
                 }
                 Stage::GatherRows => {
-                    let (wire, start) = (self.tree.wire(t)?, row_start(n.shape[0]));
+                    let wire = if n.form.name() == "u32" {
+                        tessera_graph::DType::F32
+                    } else {
+                        self.tree.wire(t)?
+                    };
+                    let start = row_start(n.shape[0]);
                     let gr = GatherRows {
                         len,
                         start,
@@ -757,6 +762,7 @@ impl<'a> Cover<'a> {
                                     tessera_graph::Op::GroupIndex(_)
                                         | tessera_graph::Op::Qsa(_)
                                         | tessera_graph::Op::Compact(_)
+                                        | tessera_graph::Op::CacheComp(_)
                                 )
                             ) =>
                         {

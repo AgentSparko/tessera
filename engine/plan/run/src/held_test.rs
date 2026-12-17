@@ -295,3 +295,19 @@ fn passive_sizing_io() {
     assert!(matches!(run.read(slot), Err(crate::Error::Sizing)));
     assert!(matches!(run.ids(slot), Err(crate::Error::Sizing)));
 }
+
+#[test]
+fn plan_parts_splits_aux() {
+    use tessera_lower::Slot;
+    let plan = Plan {
+        buffers: vec![1 << 20, 4096, 12, 64, 128],
+        kept: vec![(0, Slot::floats(0, 1 << 18))],
+        table: Some(Slot::floats(1, 1024)),
+        counters: Some(Slot::floats(2, 3)),
+        inputs: vec![Slot::floats(3, 16)],
+        ..Plan::default()
+    };
+    let p = crate::sizer::plan_parts(&plan);
+    assert_eq!((p[0], p[1], p[2], p[3]), (0, 1 << 20, 4096, 16));
+    assert!(p[4] >= 64 && p[5] >= 128);
+}

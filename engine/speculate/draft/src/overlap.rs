@@ -83,8 +83,13 @@ impl Drafter {
         std::mem::take(&mut self.overlap.launched)
     }
 
+    /// Maximum verify rows accepted by overlapped Entry-2 `ctx_pre`.
+    pub fn overlap_rows(&self) -> usize {
+        self.block.max(self.draft_k + 1)
+    }
+
     pub(crate) fn ctx_pre_sizes(&self, end: usize) -> Vec<(tessera_graph::DimName, u64)> {
-        self.ctx_pre_sizes_rows(self.block, end)
+        self.ctx_pre_sizes_rows(self.overlap_rows(), end)
     }
 
     pub(crate) fn ctx_pre_sizes_at(
@@ -195,13 +200,14 @@ impl Drafter {
         wants_list: &[Wants],
         items: &mut Vec<crate::warm::WarmItem>,
     ) {
-        if !self.supports_overlap() {
+        let cap = self.overlap_rows();
+        if !self.supports_overlap() || cap > self.core.context {
             return;
         }
-        let end = self.block.saturating_mul(2).min(self.core.context);
+        let end = cap.saturating_add(self.block).min(self.core.context);
         let contexts = crate::warm::warm_contexts(end, self.core.context, true);
         for &ctx in &contexts {
-            items.push((2, Wants::NONE, self.ctx_pre_sizes_at(self.block, ctx)));
+            items.push((2, Wants::NONE, self.ctx_pre_sizes_at(cap, ctx)));
             for &wants in wants_list {
                 let q_sizes = vec![
                     (Seqs, self.core.slots as u64),
@@ -221,16 +227,17 @@ impl Drafter {
         d_start: usize,
         n_rows: usize,
     ) -> Result<bool, Error> {
+        let cap = self.overlap_rows();
         if !self.supports_overlap()
             || n_rows == 0
-            || n_rows > self.block
+            || n_rows > cap
             || slot as usize >= self.core.slots
-            || d_start + self.block > self.core.context
+            || d_start + cap > self.core.context
         {
             return Ok(false);
         }
         self.drain_overlap()?;
-        let end = d_start + self.block;
+        let end = d_start + cap;
         self.core.ensure_solo_pool(end)?;
         let sizes = self.ctx_pre_sizes(end);
         let (plan, bound) = self.core.plans.wanting_shared(
@@ -259,16 +266,16 @@ impl Drafter {
         if inputs.len() != 3 {
             return Err(RunError::InputCount.into());
         }
-        let mut kv_pos = Vec::with_capacity(self.block);
+        let mut kv_pos = Vec::with_capacity(cap);
         kv_pos.extend((d_start..d_start + n_rows).map(|p| p as u32));
-        kv_pos.resize(self.block, (d_start + n_rows - 1) as u32);
-        let kv_slots = vec![slot; self.block];
+        kv_pos.resize(cap, (d_start + n_rows - 1) as u32);
+        let kv_slots = vec![slot; cap];
         self.core
             .runner
-            .write(inputs[1], Tensor::u32(vec![self.block], kv_pos).view())?;
+            .write(inputs[1], Tensor::u32(vec![cap], kv_pos).view())?;
         self.core
             .runner
-            .write(inputs[2], Tensor::u32(vec![self.block], kv_slots).view())?;
+            .write(inputs[2], Tensor::u32(vec![cap], kv_slots).view())?;
         self.overlap.prep = Some(OverlapPrep {
             tap_slot: inputs[0],
             n_steps,
@@ -282,8 +289,9 @@ impl Drafter {
         let Some(prep) = self.overlap.prep.take() else {
             return Ok(());
         };
+        let cap = self.overlap_rows();
         let plain4 = prep.tap_slot.form.block() == 1 && prep.tap_slot.form.bytes(1) == 4;
-        if !plain4 || self.block * self.tap_width() > prep.tap_slot.len {
+        if !plain4 || cap * self.tap_width() > prep.tap_slot.len {
             return Err(RunError::InputShape(0).into());
         }
         let copy = D2dCopy {
@@ -291,7 +299,7 @@ impl Drafter {
             src: tap_addr,
             dst_row: 0,
             rows: prep.n_rows,
-            pad_to: self.block,
+            pad_to: cap,
             width: self.tap_width(),
         };
         self.core.runner.set_lane(OVERLAP_LANE);

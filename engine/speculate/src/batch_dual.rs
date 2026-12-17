@@ -17,6 +17,8 @@ use tessera_speculate_draft::{
 
 mod dflash;
 pub mod round;
+#[cfg(test)]
+mod round_test;
 mod shared;
 pub use shared::*;
 mod dual_batch;
@@ -822,6 +824,7 @@ pub(crate) fn hint_prefill_ple<P>(
     target: &mut dyn Hooks,
     (packed, more): (&[PackedSlice<P>], bool),
     chunk: usize,
+    next_split: impl FnOnce(&P, usize) -> usize,
     seq_of: impl Fn(&P) -> (u32, &[u32]),
 ) {
     let [s] = packed else {
@@ -832,7 +835,8 @@ pub(crate) fn hint_prefill_ple<P>(
     }
     let (slot, tokens) = seq_of(&s.seq);
     let end = s.pos0 + s.len;
-    let take = tokens.len().saturating_sub(end).min(chunk);
+    let raw = tokens.len().saturating_sub(end).min(chunk);
+    let take = split_len(tokens.len(), end, raw, next_split(&s.seq, end));
     if take > 0 {
         let mut next = Vec::with_capacity(take);
         span(

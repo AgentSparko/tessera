@@ -255,6 +255,7 @@ pub(super) fn string_args(tools: &[Value]) -> StringArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TagType {
     Any,
+    Json,
     String,
     Number,
     Boolean,
@@ -266,7 +267,8 @@ pub(super) enum TagType {
 impl TagType {
     pub(super) fn parse(s: Option<&str>) -> Self {
         match s {
-            Some("string") => Self::String,
+            Some("string" | "true") => Self::String,
+            Some("false") => Self::Json,
             Some("number") => Self::Number,
             Some("boolean") => Self::Boolean,
             Some("null") => Self::Null,
@@ -276,13 +278,17 @@ impl TagType {
         }
     }
 
+    pub(super) fn is_structured(self) -> bool {
+        matches!(self, Self::Json | Self::Object | Self::Array)
+    }
+
     fn decode(self, raw: &str, force_str: bool, strict: bool) -> Option<Value> {
         if force_str || self == Self::String {
             return Some(Value::String(raw.to_string()));
         }
         let deep = strict
             && match self {
-                Self::Any => true,
+                Self::Any | Self::Json => true,
                 Self::Object => raw.trim_start().starts_with('{'),
                 Self::Array => raw.trim_start().starts_with('['),
                 _ => false,
@@ -310,7 +316,7 @@ impl TagType {
 
     fn matches(self, v: &Value) -> bool {
         match self {
-            Self::Any => true,
+            Self::Any | Self::Json => true,
             Self::String => false,
             Self::Number => v.is_number(),
             Self::Boolean => v.is_boolean(),
@@ -442,7 +448,7 @@ impl Body {
                     };
                     let force_str = keep.is_some_and(|keys| keys.contains(key.as_ref()));
                     let tag_type = TagType::parse(kind);
-                    if matches!(tag_type, TagType::Object | TagType::Array)
+                    if tag_type.is_structured()
                         && let Some(delims) = delims
                         && let Some((at, len)) = ObjScan::default().find_closers(
                             &delims.val_close,
@@ -504,26 +510,19 @@ impl ResponseParser {
     pub(super) fn compile(
         template: ResponseTemplate,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let mut thinking = None;
-        let mut content = None;
-        let mut tool_calls = None;
+        let (mut thinking, mut content, mut tool_calls) = (None, None, None);
         let stops = match template.stop {
             Some(list) => {
-                let items: Vec<String> =
-                    list.list().into_iter().filter(|s| !s.is_empty()).collect();
+                let mut items = list.list();
+                items.retain(|s| !s.is_empty());
                 Closers::compile(items, None)?
             }
             None => Closers::empty(),
         };
         let mut content_close = Closers::empty();
         for (name, spec) in template.fields {
-            let raw_close: Vec<String> = spec
-                .close
-                .map(Strings::list)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
+            let mut raw_close = spec.close.map(Strings::list).unwrap_or_default();
+            raw_close.retain(|s| !s.is_empty());
             let close = Closers::compile(raw_close, spec.close_pattern)?;
             if name != "tool_calls" && spec.in_text.is_some() {
                 return Err(format!("{name}: in_text belongs to tool_calls").into());
@@ -966,7 +965,7 @@ pub(super) fn find_tags_close(
         match scan_typed_key(&buf[after_ko..], d, &mut key_pos) {
             KeyScan::Found(_, end, tag_type) => {
                 let val_start = after_ko + end;
-                if matches!(tag_type, TagType::Object | TagType::Array) {
+                if tag_type.is_structured() {
                     let c_hit = ObjScan::default().find_closer(closers, &buf[val_start..], eof);
                     let v_hit =
                         ObjScan::default().find_closers(&d.val_close, &buf[val_start..], eof);

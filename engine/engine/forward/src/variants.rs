@@ -1,20 +1,20 @@
 //! Graph-sharding variants and causal zigzag ordering across ranks.
 
-use crate::Asks;
-use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::{Row, row_bucket};
+use tessera_engine_settings::Asks;
 use tessera_graph::Graph;
 use tessera_lower::{Device, Wants};
 use tessera_run::Ranks;
 
 /// Builds the two-microbatch overlap graph and its row threshold.
-pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
+pub fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
     tessera_graph::split_batch(graph, entry)
         .ok()
         .map(|g| (g, min))
 }
 
 /// Builds the row-owned graph and its minimum row threshold.
-pub(crate) fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usize)> {
+pub fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usize)> {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
             &n.op,
@@ -33,10 +33,10 @@ pub(crate) fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Grap
 }
 
 /// Optional transformed graph paired with its minimum row count.
-pub(crate) type Variant = Option<(Graph, usize)>;
+pub type Variant = Option<(Graph, usize)>;
 
 /// Graph variants selected per launch: base, owned, split, split-owned.
-pub(crate) type Variants<'a> = (&'a Graph, &'a Variant, &'a Variant, &'a Variant);
+pub type Variants<'a> = (&'a Graph, &'a Variant, &'a Variant, &'a Variant);
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -50,14 +50,14 @@ fn lcm(a: usize, b: usize) -> usize {
 }
 
 /// Rounds launch rows up to rank-aligned buckets above 64.
-pub(crate) fn row_bucket_for(n: usize, ranks: usize) -> usize {
+pub fn row_bucket_for(n: usize, ranks: usize) -> usize {
     if ranks <= 1
         || ranks.is_power_of_two()
         || ranks > 24
         || (ranks >> ranks.trailing_zeros()) != 3
         || n <= 64
     {
-        return crate::row_bucket(n);
+        return row_bucket(n);
     }
     let s32 = lcm(32, ranks);
     let lim32 = 256usize.div_ceil(s32) * s32;
@@ -82,7 +82,7 @@ pub(crate) fn row_bucket_for(n: usize, ranks: usize) -> usize {
 }
 
 /// Rank alignment and own-rows floor (`1` legacy).
-pub(crate) fn bucket_ranks(device: &Device) -> (usize, usize) {
+pub fn bucket_ranks(device: &Device) -> (usize, usize) {
     let r = device.ranks();
     let min_own = device.knobs.rank_thresholds().0;
     if r <= 1 || r.is_power_of_two() || r > 24 || (r >> r.trailing_zeros()) != 3 || min_own == 0 {
@@ -90,19 +90,14 @@ pub(crate) fn bucket_ranks(device: &Device) -> (usize, usize) {
     }
     let w = device.division().0;
     if w.first().copied().unwrap_or(0) > 0 && w.windows(2).all(|p| p[0] == p[1]) {
-        (r, crate::row_bucket(min_own))
+        (r, row_bucket(min_own))
     } else {
         (1, 0)
     }
 }
 
 /// Launch row cap from slots, context, ring, graph.
-pub(crate) fn graph_row_cap(
-    graph: &Graph,
-    slots: usize,
-    context: usize,
-    ring_chunk: usize,
-) -> usize {
+pub fn graph_row_cap(graph: &Graph, slots: usize, context: usize, ring_chunk: usize) -> usize {
     let base = slots.max(1).saturating_mul(context.max(1));
     let ring = (ring_chunk > 0).then_some(ring_chunk);
     let g = graph
@@ -114,12 +109,12 @@ pub(crate) fn graph_row_cap(
 }
 
 /// Rank-aligned bucket up to `cap`, else legacy `row_bucket`.
-pub(crate) fn row_bucket_capped(n: usize, (ranks, floor): (usize, usize), cap: usize) -> usize {
+pub fn row_bucket_capped(n: usize, (ranks, floor): (usize, usize), cap: usize) -> usize {
     let b = row_bucket_for(n, ranks);
     if b >= floor && b <= cap {
         b
     } else {
-        crate::row_bucket(n)
+        row_bucket(n)
     }
 }
 
@@ -131,7 +126,7 @@ fn even_rows(device: &Device, rows: usize) -> bool {
 }
 
 /// Picks split-owned, split, owned, or base graph for `filled` rows.
-pub(crate) fn pick_graph<'a>(
+pub fn pick_graph<'a>(
     (base, owned, split, split_owned): Variants<'a>,
     device: &Device,
     allow_split: bool,
@@ -165,7 +160,7 @@ pub(crate) fn pick_graph<'a>(
 }
 
 /// Whether every wanted output of `entry` is indexed by `Picks`.
-pub(crate) fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
+pub fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
     let e = &graph.entries[entry];
     let has_picks = e
         .inputs
@@ -177,12 +172,52 @@ pub(crate) fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
     })
 }
 
+/// Required row alignment for zigzag ordering, or `0` if disallowed.
+pub fn zigzag_pool_ratio(graph: &Graph) -> usize {
+    let mut ratio = 1usize;
+    for n in &graph.nodes {
+        match n.op {
+            tessera_graph::Op::PoolKv(p) if p.state.is_some() => {
+                ratio = lcm(ratio, p.ratio.max(1) as usize);
+            }
+            ref op if op.recurrent() => return 0,
+            _ => {}
+        }
+    }
+    ratio
+}
+
+/// Whether `owned` shards causal indexer or dual-attention work across ranks.
+pub fn has_owned_causal(owned: &Variant) -> bool {
+    owned.as_ref().is_some_and(|(g, _)| {
+        g.nodes.iter().any(|n| {
+            matches!(
+                &n.op,
+                tessera_graph::Op::SparseIndex(_) | tessera_graph::Op::DualAttend(_)
+            )
+        })
+    })
+}
+
+/// Checks whether `rows` preserves aligned `ratio`-tuples for `Op::PoolKv`.
+pub fn pool_aligned(rows: &[Row], ratio: usize) -> bool {
+    ratio <= 1
+        || (rows.len().is_multiple_of(ratio)
+            && rows.chunks_exact(ratio).all(|c| {
+                (c[0].position as usize).is_multiple_of(ratio)
+                    && c[1..].iter().enumerate().all(|(i, r)| {
+                        r.slot == c[0].slot && r.position == c[0].position + i as u32 + 1
+                    })
+            }))
+}
+
 /// Block-zigzag permutation `(perm, inv)` balancing causal lengths across ranks.
-pub(crate) fn zigzag_order(
+pub fn zigzag_order(
     filled: usize,
     chunks: usize,
     ranks: usize,
     page: usize,
+    min_block: usize,
 ) -> Option<(Vec<usize>, Vec<u32>)> {
     if ranks <= 1 || chunks == 0 || !filled.is_multiple_of(chunks) {
         return None;
@@ -196,7 +231,11 @@ pub(crate) fn zigzag_order(
         return None;
     }
     let half_per = per / 2;
-    let mut block = 1usize;
+    let base_blk = min_block.max(1);
+    if !half_per.is_multiple_of(base_blk) {
+        return None;
+    }
+    let mut block = base_blk;
     while block * 2 <= page && half_per.is_multiple_of(block * 2) {
         block *= 2;
     }
@@ -226,11 +265,11 @@ pub(crate) fn zigzag_order(
 
 /// Profile state preserved across engine eviction or reload.
 pub struct ParkedProfile {
-    pub(crate) carried: Option<Ranks>,
-    pub(crate) epoch: u64,
-    pub(crate) periodic: Option<(u64, Option<Ranks>)>,
-    pub(crate) asks: Option<Asks>,
-    pub(crate) sink: Option<Box<dyn FnMut(Ranks) + Send>>,
+    pub carried: Option<Ranks>,
+    pub epoch: u64,
+    pub periodic: Option<(u64, Option<Ranks>)>,
+    pub asks: Option<Asks>,
+    pub sink: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
 
 impl Drop for ParkedProfile {
@@ -241,7 +280,7 @@ impl Drop for ParkedProfile {
 
 impl ParkedProfile {
     /// Emits any carried profile if never resumed.
-    pub(crate) fn flush(&mut self) {
+    pub fn flush(&mut self) {
         if let Some(ranks) = self.carried.take() {
             match &mut self.sink {
                 Some(sink) => sink(ranks),
@@ -256,13 +295,13 @@ impl ParkedProfile {
 
 /// Active profiling mode: dynamic or periodic.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProfileMode {
+pub enum ProfileMode {
     Dynamic(u64),
     Periodic { every: u64, done: u64, since: u64 },
 }
 
 impl ProfileMode {
-    pub(super) fn same_on(prev: Option<Self>, next: Self) -> bool {
+    pub fn same_on(prev: Option<Self>, next: Self) -> bool {
         match (prev, next) {
             (Some(Self::Dynamic(_)), Self::Dynamic(_)) => true,
             (Some(a), b) => a == b,
@@ -270,7 +309,7 @@ impl ProfileMode {
         }
     }
 
-    pub(super) fn keep_on_stop(self, has_asks: bool) -> Option<u64> {
+    pub fn keep_on_stop(self, has_asks: bool) -> Option<u64> {
         match self {
             Self::Dynamic(launches) => Some(launches),
             Self::Periodic { since, .. } if !has_asks && since > 0 => Some(since),
@@ -281,37 +320,34 @@ impl ProfileMode {
 
 /// Separate dynamic and periodic carried profile state.
 #[derive(Default)]
-pub(crate) struct ProfileCarry {
-    pub(crate) dynamic: Option<tessera_run::Ranks>,
-    pub(crate) periodic: Option<tessera_run::Ranks>,
-    pub(crate) carrying: bool,
-    pub(crate) epoch: u64,
-    pub(crate) sync_periodic: bool,
+pub struct ProfileCarry {
+    pub dynamic: Option<tessera_run::Ranks>,
+    pub periodic: Option<tessera_run::Ranks>,
+    pub carrying: bool,
+    pub epoch: u64,
+    pub sync_periodic: bool,
 }
 
-pub(super) fn decode_profile_mode(payload: &[u8]) -> ProfileMode {
-    let mut r = Reader(payload);
-    match (r.u64(), r.u64()) {
-        (Some(every), Some(done)) => ProfileMode::Periodic {
-            every,
-            done,
+pub fn decode_profile_mode(payload: &[u8]) -> ProfileMode {
+    match payload.split_first_chunk::<16>() {
+        Some((b, _)) => ProfileMode::Periodic {
+            every: u64::from_le_bytes(b[..8].try_into().expect("8")),
+            done: u64::from_le_bytes(b[8..].try_into().expect("8")),
             since: 0,
         },
         _ => ProfileMode::Dynamic(0),
     }
 }
 
-pub(super) fn encode_periodic_on(tag: u32, every: u64, done: u64) -> Vec<u8> {
-    let mut w = Writer(Vec::with_capacity(20));
-    w.u32(tag).u64(every).u64(done);
-    w.0
+pub fn encode_periodic_on(tag: u32, every: u64, done: u64) -> [u8; 20] {
+    let mut buf = [0u8; 20];
+    buf[..4].copy_from_slice(&tag.to_le_bytes());
+    buf[4..12].copy_from_slice(&every.to_le_bytes());
+    buf[12..20].copy_from_slice(&done.to_le_bytes());
+    buf
 }
 
-pub(super) fn emit_ranks(
-    profiled: &mut Option<Box<dyn FnMut(Ranks) + Send>>,
-    alone: bool,
-    ranks: &Ranks,
-) {
+pub fn emit_ranks(profiled: &mut Option<Box<dyn FnMut(Ranks) + Send>>, alone: bool, ranks: &Ranks) {
     match profiled {
         Some(sink) => sink(ranks.clone()),
         None if alone && ranks.profiles.len() == 1 => {
@@ -327,14 +363,14 @@ pub(super) fn emit_ranks(
     }
 }
 
-pub(super) fn single_rank(launches: u64, profile: tessera_run::Profile) -> tessera_run::Ranks {
+pub fn single_rank(launches: u64, profile: tessera_run::Profile) -> tessera_run::Ranks {
     tessera_run::Ranks {
         launches,
         profiles: vec![Some(profile)],
     }
 }
 
-pub(super) fn merge_ranks(
+pub fn merge_ranks(
     carried: Option<tessera_run::Ranks>,
     now: Option<tessera_run::Ranks>,
 ) -> Option<tessera_run::Ranks> {

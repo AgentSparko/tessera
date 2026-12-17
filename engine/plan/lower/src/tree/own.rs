@@ -14,30 +14,30 @@ use tessera_graph::{
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
 /// Ring capacity and window size for sliding-window kept `index`.
-fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
+pub(super) fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
     match op {
         Op::Attend(a) if a.ragged && !a.picked && matches!(pos, 1 | 2) => match a.mask {
             Mask::Back(back) => Some(back as usize),
             _ => None,
         },
         Op::Hca(h) if h.state.is_some() && pos == 1 => Some(h.window.saturating_sub(1) as usize),
+        Op::DualAttend(d) if d.ragged && pos == 1 => Some(d.window.saturating_sub(1) as usize),
         _ => None,
     }
 }
 
+pub(crate) fn sliding_ring_window(g: &Graph, index: u32, cap: usize) -> Option<(usize, usize)> {
+    kept_flags(g, cap).1.get(index as usize).copied().flatten()
+}
+
 /// Ring capacity for sliding-window kept `index`, if smaller than context.
 pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
-    let rings = kept_flags(g).1;
-    rings
-        .get(index as usize)
-        .copied()
-        .flatten()
-        .map(|(ring, _)| ring)
+    sliding_ring_window(g, index, RING_CHUNK).map(|(ring, _)| ring)
 }
 
 /// Max tokens written past a boundary before sliding rings wrap.
 pub fn sliding_ring_slack(g: &Graph) -> usize {
-    let rings = kept_flags(g).1.into_iter().flatten();
+    let rings = kept_flags(g, RING_CHUNK).1.into_iter().flatten();
     let slack = rings.map(|(ring, window)| ring.saturating_sub(window));
     slack.min().unwrap_or(usize::MAX)
 }
@@ -287,7 +287,7 @@ fn split_last(tree: &mut Tree<'_>, t: T, groups: u32) -> T {
 
 /// Sparse KV and dense index kept row widths.
 pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
-    let (sparse, rings) = kept_flags(g);
+    let (sparse, rings) = kept_flags(g, RING_CHUNK);
     let dim_max = |expr: &DimExpr| {
         expr.value(&g.dims, &|name| {
             g.dims.iter().find(|d| d.name == name).map(|d| d.size.max())
@@ -310,7 +310,7 @@ pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
 }
 
 /// Sparse-kept flags and each sliding ring's capacity and window.
-pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<(usize, usize)>>) {
+pub(crate) fn kept_flags(g: &Graph, cap: usize) -> (Vec<bool>, Vec<Option<(usize, usize)>>) {
     let n_kept = g.kept.len();
     if n_kept == 0 {
         return (Vec::new(), Vec::new());
@@ -356,8 +356,8 @@ pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<(usize, usize)>>) 
         .dims
         .iter()
         .find(|d| d.name == DimName::Rows)
-        .map_or(RING_CHUNK, |d| d.size.max() as usize);
-    let chunk = rows_max.min(RING_CHUNK);
+        .map_or(cap, |d| d.size.max() as usize);
+    let chunk = rows_max.min(cap);
     let kept_rings = (0..n_kept)
         .map(|index| {
             if ring_bad[index] {
@@ -388,6 +388,7 @@ impl<'a> Tree<'a> {
         for (idx, n) in self.nodes.iter().enumerate() {
             let k = match &n.term {
                 Term::Op(Op::Append(k)) => Some(*k),
+                Term::Op(Op::CacheComp(c)) => Some(c.kept),
                 Term::Op(Op::GroupIndex(gi)) => gi.group_cache,
                 Term::Op(Op::Qsa(qsa)) => qsa.block_cache,
                 _ => None,
@@ -407,7 +408,12 @@ impl<'a> Tree<'a> {
             }
         }
         self.kept_appends = kept_appends;
-        let (sparse, rings) = kept_flags(self.g);
+        self.index_rings(crate::ring_chunk_cap(&self.knobs));
+    }
+
+    /// Recomputes sparse-kept flags and sliding rings for `cap`.
+    pub(crate) fn index_rings(&mut self, cap: usize) {
+        let (sparse, rings) = kept_flags(self.g, cap);
         self.sparse_kept = sparse;
         self.kept_rings = rings.into_iter().map(|r| r.map(|(ring, _)| ring)).collect();
     }
@@ -715,33 +721,34 @@ pub(crate) fn mla_int4_plan(
     let mut found = vec![false; n_kept];
     let mut gqa_found = vec![false; n_kept];
     let mut bad = vec![false; n_kept];
+    let mut no_rot = vec![false; n_kept];
     for (i, n) in g.nodes.iter().enumerate() {
-        if let Op::Append(k) = n.op {
+        if let Op::Append(k) | Op::CacheComp(tessera_graph::CacheComp { kept: k, .. }) = n.op {
             kept_of[i] = Some(k);
         }
         for (pos, a) in n.args.iter().enumerate() {
             if let Some(k) = kept_of[a.0 as usize]
                 && (k as usize) < n_kept
             {
+                let ku = k as usize;
                 match &n.op {
                     Op::View(_) => kept_of[i] = Some(k),
-                    Op::Attend(att)
-                        if att.ragged
-                            && n.args.len() >= 3
-                            && n.args[1] == n.args[2]
-                            && (pos == 1 || pos == 2) =>
-                    {
-                        found[k as usize] = true;
+                    Op::Attend(att) if att.ragged && n.args.len() >= 3 && matches!(pos, 1 | 2) => {
+                        if n.args[1] == n.args[2] {
+                            found[ku] = true
+                        } else {
+                            gqa_found[ku] = true
+                        }
                     }
-                    Op::Attend(att)
-                        if att.ragged
-                            && n.args.len() >= 3
-                            && n.args[1] != n.args[2]
-                            && (pos == 1 || pos == 2) =>
-                    {
-                        gqa_found[k as usize] = true;
+                    Op::DualAttend(d) if d.ragged && matches!(pos, 1 | 2) => {
+                        gqa_found[ku] = true;
+                        no_rot[ku] = true;
                     }
-                    _ => bad[k as usize] = true,
+                    Op::SparseIndex(s) if s.ragged && pos == 2 => {
+                        gqa_found[ku] = true;
+                        no_rot[ku] = true;
+                    }
+                    _ => bad[ku] = true,
                 }
             }
         }
@@ -766,7 +773,8 @@ pub(crate) fn mla_int4_plan(
     );
     let mut gqa_rot: Vec<bool> = gqa_kept
         .iter()
-        .map(|&w| w >= 128 && w.is_multiple_of(128))
+        .enumerate()
+        .map(|(k, &w)| !no_rot[k] && w >= 128 && w.is_multiple_of(128))
         .collect();
     for (i, n) in g.nodes.iter().enumerate() {
         let Op::Attend(att) = &n.op else {

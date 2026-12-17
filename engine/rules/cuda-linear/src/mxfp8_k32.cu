@@ -45,12 +45,12 @@ TESSERA_FN float mk_dot8(float a, uint2 qw, float sc, float4 xa, float4 xb) {
                    mk_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc), xb);
 }
 TESSERA_FN float4 mk_ld_x4_bf16(const u16* __restrict__ p) {
-    uint2 h = *reinterpret_cast<const uint2*>(p);
+    uint2 h = __ldg(reinterpret_cast<const uint2*>(p));
     return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
                        __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
 }
 TESSERA_FN void mk_ld_x8_bf16(const u16* __restrict__ p, float4& a, float4& b) {
-    uint4 h = *reinterpret_cast<const uint4*>(p);
+    uint4 h = __ldg(reinterpret_cast<const uint4*>(p));
     a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
                     __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
     b = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u),
@@ -96,7 +96,7 @@ TESSERA_FN void mk_stream_row(float acc[RM], u32* sm_u32, const u8* __restrict__
     uint4 cur0, cur1;
     auto ld_full = [&](u32 ch, uint4& d0, uint4& d1) {
         u64 p = u64(ch) * 528ull;
-        d0 = lu_ld_evict4(w_a + p + u64(lane << 4u), pol);
+        d0 = mk_ld_stream4(w_a + p + u64(lane << 4u), pol);
         if (lane < tail_lanes) d1 = mk_ld_evict4_safe(w_a, p + 512ull + u64(lane << 4u), w_rem, pol);
     };
     auto ld_tail = [&](uint4& d0) {
@@ -117,7 +117,7 @@ TESSERA_FN void mk_stream_row(float acc[RM], u32* sm_u32, const u8* __restrict__
             if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) = cur1;
         } else {
             u64 p = u64(ch) * 528ull;
-            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = lu_ld_evict4(w_a + p + u64(lane << 4u), pol);
+            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = mk_ld_stream4(w_a + p + u64(lane << 4u), pol);
             if (lane < tail_lanes)
                 *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) =
                     mk_ld_evict4_safe(w_a, p + 512ull + u64(lane << 4u), w_rem, pol);

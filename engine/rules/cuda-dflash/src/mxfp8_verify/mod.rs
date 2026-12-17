@@ -42,6 +42,7 @@ tessera_kernel_registry::knob_table! {
     target_groups = 192, knob 1..=2048;
     target_groups = 512, chip "sm_120";
     target_groups = 1024, rows 5..=8, chip "sm_120";
+    target_groups = 512, chip "sm_121";
     min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
     m8_min_blocks = 4, chip "sm_120";

@@ -806,7 +806,8 @@ pub(crate) fn stage(
         }),
         Stage::UnitSum => out.chunks_mut(width).for_each(|r| {
             let sum = acc.sum(r.iter().copied());
-            r.iter_mut().for_each(|v| *v /= sum);
+            r.iter_mut()
+                .for_each(|v| *v = if sum == 0.0 { 0.0 } else { *v / sum });
         }),
     }
     Ok(Tensor::f32(x.shape.clone(), out))

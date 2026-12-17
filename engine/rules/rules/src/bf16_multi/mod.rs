@@ -527,9 +527,7 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
     if tree.root(t) || tree.outputs.iter().any(|(o, _)| *o == t) {
         return None;
     }
-    ((t.0 + 1)..tree.len() as u32)
-        .map(T)
-        .find(|&u| tree.node(u).args.contains(&t))
+    tree.users(t).first().copied()
 }
 
 pub(crate) fn match_site(

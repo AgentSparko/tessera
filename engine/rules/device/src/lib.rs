@@ -104,6 +104,32 @@ pub fn flag_bf16(flags: u8, bit: u8) -> bool {
     (flags & (1 << bit)) != 0
 }
 
+/// Packs BF16 tensor flags into a single bitmask byte.
+pub fn bf16_mask(flags: &[bool]) -> u8 {
+    flags
+        .iter()
+        .enumerate()
+        .fold(0u8, |m, (i, &b)| m | (u8::from(b) << i))
+}
+
+/// Prepends `#define <name> <val>` to a fixed CUDA source.
+pub fn with_cuda_define(
+    src: tessera_lower::Source,
+    name: &str,
+    val: usize,
+) -> tessera_lower::Source {
+    let tessera_lower::Source::Fixed { text, entry } = src else {
+        unreachable!()
+    };
+    let s = val.to_string();
+    let prefix = tessera_lower::define_prefix([(name, s.as_str())]).expect("valid define");
+    tessera_lower::Source::only(
+        Backend::Cuda,
+        tessera_lower::prefixed(&prefix, text[Backend::Cuda]),
+        entry,
+    )
+}
+
 /// Bytes of `elems` values, BF16 when `flags` sets `bit`.
 pub fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
     (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64

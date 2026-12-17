@@ -199,6 +199,7 @@ pub(crate) fn select_with(
             .for_plan_traced(tree.size(DimName::Rows), &tree.chip),
         false => device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip),
     };
+    tree.index_rings(crate::ring_chunk_cap(&device.knobs));
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // Devices without matrix tiles fall back to split lanes.
@@ -324,7 +325,7 @@ pub(crate) fn select_with(
         .entries
         .iter()
         .filter(|en| en.kind == tessera_graph::EntryKind::Step);
-    e.out.split_kept = steps.count() > 1;
+    e.out.split_kept = steps.count() > 1 || crate::tree::yoco_tail(tree.g, entry) > 0;
     e.out.offered = std::mem::take(&mut cover.offered);
     for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
         let val = e.value(

@@ -12,7 +12,9 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
+pub(crate) use own::sliding_ring_window;
 pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
+pub use pin::yoco_tail;
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
@@ -88,6 +90,9 @@ pub struct Tree<'a> {
     elements: Vec<usize>,
     /// Per node: how many arguments and outputs name it.
     readers: Vec<u32>,
+    /// CSR consumer index (`use_off`, `use_dst`).
+    use_off: Vec<u32>,
+    use_dst: Vec<T>,
     /// Per node: whether the node is an entry output.
     is_output: Vec<bool>,
     /// Per node: whether the value must have its own buffer.
@@ -316,7 +321,7 @@ impl<'a> Tree<'a> {
         let Some(e) = g.entries.get(entry) else {
             return Err(Unsupported::Entry(entry).into());
         };
-        if e.outputs.len() > 32 && wants != Wants::ALL && wants != Wants::NONE {
+        if e.outputs.len() > 31 && !matches!(wants, Wants::ALL | Wants::NONE | Wants::EARLY) {
             return Err(Unsupported::Wants(entry).into());
         }
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
@@ -327,11 +332,13 @@ impl<'a> Tree<'a> {
             false => needed(g, &all),
         };
         let mut roots = outputs.clone();
-        if wants.0 != u32::MAX {
+        if wants == Wants::EARLY {
+            roots.extend(pin::early_keeps(g, &full));
+        } else if wants.0 != u32::MAX {
             // Keep every append a full launch would make.
             roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
         }
-        let needed = match wants == Wants::ALL {
+        let needed = match wants.0 == u32::MAX {
             true => full.clone(),
             false => needed(g, &roots),
         };
@@ -357,6 +364,8 @@ impl<'a> Tree<'a> {
             nodes: Vec::with_capacity(g.nodes.len()),
             elements: Vec::with_capacity(g.nodes.len()),
             readers: Vec::new(),
+            use_off: Vec::new(),
+            use_dst: Vec::new(),
             is_output: Vec::new(),
             roots: Vec::new(),
             outputs: Vec::new(),
@@ -553,6 +562,7 @@ impl<'a> Tree<'a> {
                 tree.readers[a.0 as usize] += 1;
             }
         }
+        (tree.use_off, tree.use_dst) = pin::build_users(&tree.nodes, &tree.readers);
         tree.index_kept();
         for (_, out) in wanted {
             let o = out.node.0 as usize;
@@ -790,6 +800,11 @@ impl<'a> Tree<'a> {
     pub(crate) fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]
     }
+    /// Direct consumer nodes of `t`, in ascending order.
+    pub fn users(&self, t: T) -> &[T] {
+        let i = t.0 as usize;
+        &self.use_dst[self.use_off[i] as usize..self.use_off[i + 1] as usize]
+    }
     /// Whether the value must have a buffer of its own.
     pub fn root(&self, t: T) -> bool {
         self.roots[t.0 as usize]
@@ -861,68 +876,7 @@ impl<'a> Tree<'a> {
 
     /// Roots inside a cover at `t`. `None` if one leaks.
     pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
-        if writes.is_empty()
-            && self
-                .node(t)
-                .args
-                .iter()
-                .all(|a| self.leaf(*a) || reads.contains(a))
-        {
-            return Some(Vec::new());
-        }
-        if writes.iter().any(|w| *w != t && w.0 >= t.0) {
-            return None;
-        }
-        let inside = self.inside_with(t, reads, writes);
-        // Outside readers may read written outputs after `t`.
-        let mut absorbed = Vec::new();
-        let mut kept = Vec::new();
-        for n in inside.iter().copied().rev() {
-            if n == t {
-                continue;
-            }
-            if writes.contains(&n) {
-                let early = (n.0 + 1..t.0).map(T).any(|u| {
-                    (!inside.contains(&u) || kept.contains(&u)) && self.node(u).args.contains(&n)
-                });
-                // Map chains swallow joined stages, stranding `also`.
-                let chained = self.joins(n)
-                    && (t.0 + 1..self.len() as u32).map(T).any(|u| {
-                        let node = self.node(u);
-                        node.args.contains(&n)
-                            && node.args.contains(&t)
-                            && matches!(&node.term, Term::Stage(s) if map_stage(s).is_some())
-                    });
-                if early || chained {
-                    return None;
-                }
-                absorbed.push(n);
-            } else {
-                let seen = inside
-                    .iter()
-                    .filter(|m| !kept.contains(m))
-                    .flat_map(|m| &self.node(*m).args)
-                    .filter(|a| **a == n)
-                    .count();
-                if seen == self.readers[n.0 as usize] as usize {
-                    if self.root(n) {
-                        absorbed.push(n);
-                    }
-                } else if !self.output(n)
-                    && matches!(
-                        self.node(n).term,
-                        Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
-                    )
-                {
-                    // Keep shared views live for outside or kept readers.
-                    kept.push(n);
-                } else {
-                    return None;
-                }
-            }
-        }
-        absorbed.reverse();
-        Some(absorbed)
+        pin::absorbs(self, t, reads, writes)
     }
 
     /// Tree nodes a cover computes, with extra writes.
@@ -930,19 +884,13 @@ impl<'a> Tree<'a> {
         let mut nodes = Vec::new();
         let mut stack = Vec::with_capacity(1 + writes.len());
         stack.push(t);
-        for &w in writes {
-            if w != t {
-                stack.push(w);
-            }
-        }
+        stack.extend(writes.iter().copied().filter(|&w| w != t));
         while let Some(n) = stack.pop() {
-            // A root with two readers inside is reached twice.
-            if nodes.contains(&n) {
-                continue;
+            if !nodes.contains(&n) {
+                nodes.push(n);
+                let inside = |a: &&T| !reads.contains(a) && !self.leaf(**a);
+                stack.extend(self.node(n).args.iter().filter(inside));
             }
-            nodes.push(n);
-            let inside = |a: &&T| !reads.contains(a) && !self.leaf(**a);
-            stack.extend(self.node(n).args.iter().filter(inside));
         }
         nodes.sort_unstable();
         nodes

@@ -55,6 +55,7 @@ tessera-command = { path = "frontend/command" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
 tessera-pagecache = { path = "frontend/pagecache" }
 tessera-codec = { path = "engine/codecs/codec" }
+tessera-codec-ds41 = { path = "engine/codecs/ds41" }
 tessera-codec-glm53 = { path = "engine/codecs/glm53" }
 tessera-codec-hy4 = { path = "engine/codecs/hy4" }
 tessera-codec-inkling2 = { path = "engine/codecs/inkling2" }
@@ -93,11 +94,13 @@ tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
+tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }
 tessera-cuda-int8 = { path = "engine/rules/cuda-int8" }
 tessera-cuda-kernels = { path = "engine/rules/cuda-kernels" }
 tessera-cuda-linear = { path = "engine/rules/cuda-linear" }
+tessera-cuda-mhc = { path = "engine/rules/cuda-mhc" }
 tessera-cuda-relu2 = { path = "engine/rules/cuda-relu2" }
 tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
 tessera-cuda-rocm-qsa = { path = "engine/rules/cuda-rocm-qsa" }
@@ -133,6 +136,7 @@ tessera-models = { path = "engine/models/models" }
 tessera-models-core = { path = "engine/models/core" }
 tessera-models-dense = { path = "engine/models/dense" }
 tessera-models-diffusion = { path = "engine/models/diffusion" }
+tessera-models-ds41 = { path = "engine/models/ds41" }
 tessera-models-encoders = { path = "engine/models/encoders" }
 tessera-models-moe = { path = "engine/models/moe" }
 tessera-platform = { path = "engine/gpu/platform" }

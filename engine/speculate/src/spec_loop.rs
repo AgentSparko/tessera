@@ -12,7 +12,7 @@ use tessera_engine_hooks::{
 };
 use tessera_lower::Slot;
 use tessera_run::Error as RunError;
-use tessera_speculate_draft::Drafter;
+use tessera_speculate_draft::{Drafter, warm_solo_ple};
 use tessera_speculate_tree::{
     LogitsDraft, MarkovStep, SpecTree, TreeConfig, build_logits_at, build_markov_at, verify_greedy,
     verify_sampled,
@@ -251,14 +251,15 @@ impl SoloDraft for DFlashCtx<'_> {
         if self.draft_off || !self.overlap || self.tree.is_some() {
             return Ok(false);
         }
-        let [block, _, _, d_ctx, drop, _] = self.dims;
+        let [_, _, _, d_ctx, drop, _] = self.dims;
         let Some(d_start) = start.checked_sub(drop) else {
             return Ok(false);
         };
+        let cap = self.dr.overlap_rows();
         if st.state.taps.ctx_pos() != d_start
             || n_rows == 0
-            || n_rows > block
-            || d_start + block > d_ctx
+            || n_rows > cap
+            || d_start + cap > d_ctx
         {
             return Ok(false);
         }
@@ -356,16 +357,18 @@ impl SoloDraft for DFlashCtx<'_> {
             .min(max_rows.saturating_sub(1));
         let bypassed = st.try_bypass(dr.runner_mut(), t.runner(), tap_w, fits, rem, slim)?;
         dr.note_stage(st.state.taps.take_stats());
-        if bypassed.is_some() {
+        if let Some(ref drafts) = bypassed {
             dr.drain_overlap()?;
             dr.ttt.clear_cached([0]);
             self.last_anchor = None;
+            warm_solo_ple(t, 0, start, anchor, drafts);
             return Ok(bypassed);
         }
         let Some(avail) = self.prepare_step(t, st, (fits, rem, room), (gkey.is_none(), true))?
         else {
             return Ok(None);
         };
+        warm_solo_ple(t, 0, start, anchor, &[]);
         let dr = &mut *self.dr;
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
@@ -384,6 +387,7 @@ impl SoloDraft for DFlashCtx<'_> {
         }
         self.note_draft(t, st, t0, flushed);
         let picked = st.finish_draft(drafts, lp, avail, slim);
+        warm_solo_ple(t, 0, start, anchor, picked.as_deref().unwrap_or(&[]));
         if picked.is_none() {
             self.dr.ttt.clear_cached([0]);
             self.last_anchor = None;

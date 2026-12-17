@@ -663,6 +663,10 @@ pub extern "C" fn log(x: f32) -> f32 {
     x.ln()
 }
 
+pub extern "C" fn log1p(x: f32) -> f32 {
+    x.ln_1p()
+}
+
 pub extern "C" fn pow(a: f32, b: f32) -> f32 {
     a.powf(b)
 }

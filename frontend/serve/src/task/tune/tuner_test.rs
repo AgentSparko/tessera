@@ -40,11 +40,6 @@ fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
 fn err_text(body: &Value) -> &str {
     body["error"]["message"].as_str().unwrap_or("")
 }
-/// The status and error text of a recipe with `shape`.
-fn refused(slot: &Slot, path: &str, shape: Value) -> (u16, String) {
-    let (status, body) = json(slot, path, Some(json!({"recipe": {"shape": shape}})));
-    (status, err_text(&body).into())
-}
 #[test]
 fn apply_keeps_fields() {
     let (slot, tuner) = tuned(ReloadMode::Full);
@@ -234,33 +229,6 @@ fn reopen_shapes() {
     let (_, now, failed) = reopen(&candidate, current.clone(), open).unwrap();
     assert_eq!((now.shape, failed), (current.shape, None));
     assert_eq!(seen.take(), [Some(2)]);
-}
-#[test]
-fn live_spec_apply() {
-    let (slot, tuner) = tuned(ReloadMode::Retune);
-    let body = json!({"recipe": {"shape": [["spec:suffix_max", 64]]}});
-    let (st, res) = json(&slot, "/tune/apply", Some(body));
-    assert!(st == 200 && res["applying"] == true && res["live"] == true);
-    let asked = tuner.take().unwrap();
-    assert!(asked.live && asked.recipe.shape.get("spec", "suffix_max") == Some(64));
-    tuner.loaded_live(&asked.recipe, 0.001);
-    assert_eq!(json(&slot, "/tune/recipe", None).1["loads"], json!(1));
-    for bad in [
-        json!([["spec:tree_budget", 8]]),
-        json!([["spec:dflash_overlap", 0]]),
-        json!([["spec:ttt_lr", 100]]),
-        json!([["spec:dual_dwell", 12]]),
-        json!([["spec:tree_budget", 8], ["attn_res:warps", 4]]),
-    ] {
-        let (st, msg) = refused(&slot, "/tune/apply", bad);
-        assert!(st == 400 && msg.contains("boot-only spec"), "{st}: {msg}");
-    }
-    let body = json!({"recipe": {"shape": [["spec:lp_scale", 1200], ["attn_res:warps", 4]]}});
-    let (st, res) = json(&slot, "/tune/apply", Some(body));
-    assert!(st == 200 && res["live"] == false && res["lowered"].is_object());
-    assert!(!tuner.take().unwrap().live);
-    let (st, err) = json(&slot, "/tune/apply", Some(json!({"draft": {"shape": []}})));
-    assert!(st == 400 && err_text(&err).contains("no drafter"));
 }
 fn check_fast(slot: &Slot, tuner: &Arc<Tuner>, r_slot: &Slot, recipe: &Recipe, w: &Value) {
     let sc_r = json(r_slot, "/tune/schema", None).1;

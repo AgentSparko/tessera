@@ -31,10 +31,12 @@ fn by_sum<const DIVIDE: bool>(
     }
     let mean = sum / width as f32;
     for i in 0..width {
+        let j = at + i as u64;
         if DIVIDE {
-            out[at + i as u64] = x[at + i as u64] / sum;
+            let v = if sum == 0.0f32 { 0.0 } else { x[j] / sum };
+            out[j] = v;
         } else {
-            out[at + i as u64] = x[at + i as u64] - mean;
+            out[j] = x[j] - mean;
         }
     }
 }
@@ -67,10 +69,12 @@ fn sum_lanes<const WIDE: u32, const DIVIDE: bool>(
         let v = x.load4(at + i as u64);
         let mut o = F32x4::zero();
         if DIVIDE {
-            o.x = v.x / sum;
-            o.y = v.y / sum;
-            o.z = v.z / sum;
-            o.w = v.w / sum;
+            if sum != 0.0f32 {
+                o.x = v.x / sum;
+                o.y = v.y / sum;
+                o.z = v.z / sum;
+                o.w = v.w / sum;
+            }
         } else {
             o.x = v.x - mean;
             o.y = v.y - mean;

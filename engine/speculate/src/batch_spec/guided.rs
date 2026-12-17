@@ -595,11 +595,12 @@ impl BatchMtp<'_> {
     /// Runs verify and draft for batches with guided slots.
     pub(super) fn verify_and_draft_guided(&mut self) -> Result<(), Error> {
         let (mark, max_ctx) = (self.mark(), self.core.max_ctx);
-        let cap = self
+        let ring_cap = self
             .core
-            .prefill_chunk
-            .min(tessera_lower::RING_CHUNK)
-            .min(max_ctx);
+            .target
+            .knob("kv", "ring_chunk")
+            .unwrap_or(tessera_lower::RING_CHUNK);
+        let cap = self.core.prefill_chunk.min(ring_cap).min(max_ctx);
         let q_cap = (cap / self.active.len().max(1)).saturating_sub(1).max(1);
         if self.drain_long_queue(q_cap)? || self.active.is_empty() {
             return Ok(());

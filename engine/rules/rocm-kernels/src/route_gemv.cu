@@ -183,7 +183,7 @@ TESSERA_FN void rg_route_row(
     float w = active ? ((mode == 2u) ? expf(my_sc - max_sc) : my_sc) : 0.0f;
     float sum = prim::wave_sum_f32(w);
     if (lane < top_k) {
-        float g = w / sum;
+        float g = (sum == 0.0f) ? 0.0f : (w / sum);
         if (unit_bf16) g = prim::round_bf16(g);
         rg_store_f(out_gates, out_base + lane, g * route_scale, out_bf16);
     }

@@ -27,7 +27,6 @@ use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::{EpPart, Outer, Placement};
 use crate::verify::{VerifyError, verify};
-
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
 pub struct Sharded {
@@ -176,6 +175,7 @@ pub fn shard_with(
         out = merged;
     }
     summed_k::gather_heavy(&mut out, fit, &mut whole);
+    coalesce::shard_argmax(&mut out, fit);
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
 }
@@ -789,10 +789,11 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
         if matches!(node.op, Op::Mix(_)) {
             continue;
         }
-        if let Op::Hca(_) = node.op {
-            // HCA splits q and sinks by heads, keys stay whole.
+        if matches!(node.op, Op::Hca(_) | Op::DualAttend(_)) {
+            let si = if matches!(node.op, Op::Hca(_)) { 8 } else { 4 };
             pending.push(node.args[0]);
-            col_weights.extend(whole_weight(g, node.args[8], 1).then(|| weight_idx(node.args[8])));
+            col_weights
+                .extend(whole_weight(g, node.args[si], 1).then(|| weight_idx(node.args[si])));
             continue;
         }
         // Keep shared relative bias projection whole while splitting heads.
@@ -946,46 +947,44 @@ fn typed(g: &Graph) -> Result<Graph, (usize, crate::infer::TypeError)> {
 
 /// Retypes op `i` from its arguments' types.
 pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer::TypeError> {
-    if let Op::Append(k) = out.nodes[i].op {
-        let rows = out.node(out.nodes[i].args[0]).ty.placement;
-        out.kept[k as usize].placement = match rows {
-            Placement::Split { axis, groups } => Placement::Split {
-                axis: axis + 1,
-                groups,
-            },
+    let p0 = |idx: usize| out.node(out.nodes[i].args[idx]).ty.placement;
+    let upd: Option<(u32, Placement)> = match &out.nodes[i].op {
+        Op::Append(k) => match p0(0) {
+            Placement::Split { axis, groups } => Some((
+                *k,
+                Placement::Split {
+                    axis: axis + 1,
+                    groups,
+                },
+            )),
             // Kept rows never follow a share of the rows.
-            Placement::Owned { .. } => out.kept[k as usize].placement,
-            p => p,
-        };
-    } else if let Op::Conv(c) = out.nodes[i].op
-        && let Some(k) = c.state
-    {
-        out.kept[k as usize].placement = match out.node(out.nodes[i].args[0]).ty.placement {
-            Placement::Split { axis: 1, groups } => Placement::Split { axis: 2, groups },
-            Placement::Owned { .. } => out.kept[k as usize].placement,
-            other => other,
-        };
-    } else if let Op::Delta(d) = out.nodes[i].op
-        && let Some(k) = d.state
-    {
-        out.kept[k as usize].placement = out.node(out.nodes[i].args[2]).ty.placement;
-    } else if let Op::Ssm(s) = out.nodes[i].op
-        && let Some(k) = s.state
-    {
-        out.kept[k as usize].placement = out.node(out.nodes[i].args[0]).ty.placement;
-    } else if let Op::GroupIndex(gi) = out.nodes[i].op
-        && let (Some(rk), Some(gk)) = (gi.raw_state, gi.group_cache)
-    {
-        out.kept[rk as usize].placement = Placement::Replicated;
-        out.kept[gk as usize].placement = Placement::Replicated;
-    } else if let Op::Qsa(qsa) = out.nodes[i].op
-        && let Some(bk) = qsa.block_cache
-    {
-        out.kept[bk as usize].placement = Placement::Replicated;
-    } else if let Op::Hca(h) = out.nodes[i].op
-        && let Some(k) = h.state
-    {
-        out.kept[k as usize].placement = Placement::Replicated;
+            Placement::Owned { .. } => None,
+            p => Some((*k, p)),
+        },
+        Op::Conv(c) => c.state.and_then(|k| match p0(0) {
+            // Split conv channel axis shifts by one in state.
+            Placement::Split { axis: 1, groups } => Some((k, Placement::Split { axis: 2, groups })),
+            Placement::Owned { .. } => None,
+            p => Some((k, p)),
+        }),
+        // Recurrent state inherits its update argument placement.
+        Op::Delta(d) => d.state.map(|k| (k, p0(2))),
+        Op::Ssm(s) => s.state.map(|k| (k, p0(0))),
+        // Compressed and indexed caches stay replicated across ranks.
+        Op::Qsa(q) => q.block_cache.map(|k| (k, Placement::Replicated)),
+        Op::CacheComp(c) => Some((c.kept, Placement::Replicated)),
+        Op::Hca(h) => h.state.map(|k| (k, Placement::Replicated)),
+        Op::PoolKv(p) => p.state.map(|k| (k, Placement::Replicated)),
+        Op::GroupIndex(g) => {
+            for k in [g.raw_state, g.group_cache].into_iter().flatten() {
+                out.kept[k as usize].placement = Placement::Replicated;
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some((k, p)) = upd {
+        out.kept[k as usize].placement = p;
     }
     let args: Vec<_> = out.nodes[i]
         .args

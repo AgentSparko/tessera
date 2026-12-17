@@ -228,7 +228,9 @@ impl Engine {
         }
         let next_device =
             tessera_engine_hooks::resolve_engine(&next_device, &self.graph, self.full, &sizes)?;
-        if self.device.pins.kept.name() != next_device.pins.kept.name() {
+        if self.device.pins.kept.name() != next_device.pins.kept.name()
+            || self.ring_chunk != crate::schedule::ring_chunk(&self.graph, &next_device.knobs)
+        {
             return Ok(None);
         }
         let mut next_plans = Cache::default();

@@ -29,7 +29,28 @@ const FRESH_WINDOW: u32 = 64;
 const EXPIRE_TICKS: u32 = 512;
 const DEFAULT_GAMMA: f64 = 0.75;
 const GAMMAS: [f64; 6] = [0.55, 0.65, 0.75, 0.85, 0.92, 1.0];
+const HIGH_BUCKETS: [usize; 12] = [24, 32, 40, 48, 56, 64, 96, 128, 160, 192, 224, 256];
+pub(super) const VERIFY_SLOTS: usize = MAX_K + 2 + HIGH_BUCKETS.len();
 pub(super) const ZERO_STREAK_SKIP: u8 = 5;
+
+pub(super) fn verify_slot(bucket: usize) -> Option<usize> {
+    if (1..=MAX_K + 1).contains(&bucket) {
+        Some(bucket)
+    } else {
+        HIGH_BUCKETS
+            .iter()
+            .position(|&b| b == bucket)
+            .map(|i| MAX_K + 2 + i)
+    }
+}
+
+fn slot_rows(idx: usize) -> usize {
+    if idx <= MAX_K + 1 {
+        idx
+    } else {
+        HIGH_BUCKETS[idx - (MAX_K + 2)]
+    }
+}
 
 /// Chooses draft lengths. Ranks name a choice by its index.
 pub(super) trait Length: Sync {
@@ -118,6 +139,13 @@ impl Length for Adaptive {
             if r > best_r * (1.0 + 1e-9) {
                 best_r = r;
                 best_k = k;
+            }
+        }
+        if limit > 0 && !spec.levels.contains(&limit) {
+            let r = spec.ratio(limit, lp, drafted).1;
+            if r > best_r * (1.0 + 1e-9) {
+                best_r = r;
+                best_k = limit;
             }
         }
         match best_k {
@@ -255,7 +283,7 @@ impl TimedSample {
 
 /// Enforces non-decreasing order via weighted pool-adjacent-violators regression.
 fn pava(vals: &mut [f64], wts: &[f64]) {
-    let (mut blk, mut n) = ([(0usize, 0usize, 0.0f64, 0.0f64); MAX_K + 2], 0usize);
+    let (mut blk, mut n) = ([(0usize, 0usize, 0.0f64, 0.0f64); VERIFY_SLOTS], 0usize);
     for i in 0..vals.len() {
         (blk[n], n) = ((i, i, vals[i], wts[i]), n + 1);
         while n >= 2 && blk[n - 2].2 > blk[n - 1].2 {
@@ -272,7 +300,7 @@ fn pava(vals: &mut [f64], wts: &[f64]) {
 /// Runtime-measured split verify and draft latency EWMA table.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StepTiming {
-    verify: [TimedSample; MAX_K + 2],
+    verify: [TimedSample; VERIFY_SLOTS],
     draft: TimedSample,
     tick: u32,
 }
@@ -292,14 +320,14 @@ impl StepTiming {
 
     /// Drops stale buckets out of order with a fresh bucket.
     fn evict_regime(&mut self) {
-        for r in 1..=MAX_K + 1 {
+        for r in 1..VERIFY_SLOTS {
             let Some(v) = self.verify[r].value() else {
                 continue;
             };
             if self.is_fresh(r) {
                 continue;
             }
-            for b in 1..=MAX_K + 1 {
+            for b in 1..VERIFY_SLOTS {
                 if !self.is_fresh(b) {
                     continue;
                 }
@@ -314,13 +342,13 @@ impl StepTiming {
 
     fn evict_stale(&mut self) {
         self.evict_regime();
-        let fresh = (1..=MAX_K + 1).filter(|&r| self.is_fresh(r)).count();
+        let fresh = (1..VERIFY_SLOTS).filter(|&r| self.is_fresh(r)).count();
         let (lim, keep1) = if fresh >= 2 {
             (FRESH_WINDOW, false)
         } else {
             (EXPIRE_TICKS, true)
         };
-        for r in 1..=MAX_K + 1 {
+        for r in 1..VERIFY_SLOTS {
             if self.verify[r].value().is_some()
                 && (!keep1 || r > 1)
                 && self.age(self.verify[r]) > lim
@@ -330,25 +358,31 @@ impl StepTiming {
         }
     }
 
-    fn anchors(&self) -> [Option<f64>; MAX_K + 2] {
-        let (mut rs, mut av, mut aw) = ([0usize; MAX_K + 1], [0.0; MAX_K + 1], [0.0; MAX_K + 1]);
+    fn anchors(&self) -> [Option<f64>; VERIFY_SLOTS] {
+        let (mut rs, mut av, mut aw) = (
+            [0usize; VERIFY_SLOTS - 1],
+            [0.0; VERIFY_SLOTS - 1],
+            [0.0; VERIFY_SLOTS - 1],
+        );
         let mut na = 0usize;
-        for r in 1..=MAX_K + 1 {
+        for r in 1..VERIFY_SLOTS {
             if let Some(v) = self.verify[r].value() {
                 (rs[na], av[na], aw[na]) = (r, v, self.freshness(self.verify[r]).max(1e-4));
                 na += 1;
             }
         }
         pava(&mut av[..na], &aw[..na]);
-        let mut out = [None; MAX_K + 2];
+        let mut out = [None; VERIFY_SLOTS];
         (0..na).for_each(|i| out[rs[i]] = Some(av[i]));
         out
     }
 
     /// Records one measured target verify step for `rows`.
     pub fn observe_verify(&mut self, rows: usize, ms: f64) -> bool {
-        let b = row_bucket(rows);
-        if rows == 0 || b > MAX_K + 1 || !self.verify[b].observe(ms, self.tick.saturating_add(1)) {
+        let Some(idx) = (rows > 0).then(|| verify_slot(row_bucket(rows))).flatten() else {
+            return false;
+        };
+        if !self.verify[idx].observe(ms, self.tick.saturating_add(1)) {
             return false;
         }
         self.tick = self.tick.saturating_add(1);
@@ -363,11 +397,11 @@ impl StepTiming {
 
     /// Monotonic measured verify latency EWMA for `rows`, if warmed.
     pub fn verify_ms(&self, rows: usize) -> Option<f64> {
-        let b = row_bucket(rows);
-        if rows == 0 || b > MAX_K + 1 || self.verify[b].value().is_none() {
-            return None;
-        }
-        self.anchors()[b]
+        let idx = (rows > 0)
+            .then(|| verify_slot(row_bucket(rows)))
+            .flatten()?;
+        self.verify[idx].value()?;
+        self.anchors()[idx]
     }
 
     /// Measured draft latency EWMA, if warmed.
@@ -377,14 +411,14 @@ impl StepTiming {
 
     /// Whether at least one warmed bucket exists.
     pub fn has_measurements(&self) -> bool {
-        self.draft.value().is_some() || (1..=MAX_K + 1).any(|r| self.verify[r].value().is_some())
+        self.draft.value().is_some() || (1..VERIFY_SLOTS).any(|r| self.verify[r].value().is_some())
     }
 
     /// Merges measurements from `other` into `self`.
     pub fn absorb(&mut self, other: &Self) {
         let newer = other.tick > self.tick;
         self.draft.absorb(other.draft);
-        for r in 1..=MAX_K + 1 {
+        for r in 1..VERIFY_SLOTS {
             let o = other.verify[r];
             if newer && (o.count < 2 || o.last_tick > self.verify[r].last_tick) {
                 self.verify[r] = o;
@@ -398,25 +432,28 @@ impl StepTiming {
 
     /// Encodes warmed timing buckets for rank broadcast.
     pub(super) fn encode(&self, w: &mut Writer) {
-        let (mut vals, mut ages) = ([0.0f64; MAX_K + 2], [0u32; MAX_K + 2]);
+        let has_high = (MAX_K + 2..VERIFY_SLOTS).any(|r| self.verify[r].value().is_some());
+        let len = if has_high { VERIFY_SLOTS } else { MAX_K + 2 };
+        let (mut vals, mut ages) = ([0.0f64; VERIFY_SLOTS], [0u32; VERIFY_SLOTS]);
         (vals[0], ages[0]) = (self.draft.value().unwrap_or(0.0), self.tick);
-        for r in 1..=MAX_K + 1 {
+        for r in 1..len {
             (vals[r], ages[r]) = (
                 self.verify[r].value().unwrap_or(0.0),
                 self.age(self.verify[r]),
             );
         }
-        w.f64s(&vals).u32s(&ages);
+        w.f64s(&vals[..len]).u32s(&ages[..len]);
     }
 
     /// Decodes warmed timing buckets sent by rank 0.
     pub(super) fn decode(r: &mut Reader) -> Option<Self> {
         let (vals, ages) = (r.f64s()?, r.u32s()?);
-        if vals.len() != MAX_K + 2 || ages.len() != MAX_K + 2 {
+        let n = vals.len();
+        if ages.len() != n || (n != MAX_K + 2 && n != VERIFY_SLOTS) {
             return None;
         }
-        let (tick, mut verify) = (ages[0], [TimedSample::default(); MAX_K + 2]);
-        (1..=MAX_K + 1).for_each(|i| {
+        let (tick, mut verify) = (ages[0], [TimedSample::default(); VERIFY_SLOTS]);
+        (1..n).for_each(|i| {
             verify[i] = TimedSample::from_wire(vals[i], tick.saturating_sub(ages[i]))
         });
         Some(Self {
@@ -435,7 +472,7 @@ impl StepTiming {
         verify_ms: f64,
         draft_ms: f64,
     ) -> (u32, f64) {
-        if !any_draft || flushed > block {
+        if !any_draft || flushed > block || rows > 0xFF {
             return (VERIFY_TAG | rows as u32, verify_ms);
         }
         let draft_us = (draft_ms * 1000.0).round();
@@ -468,10 +505,13 @@ impl StepTiming {
 
     /// Fits concave power-law `(base_ms, slope_ms, gamma)` across warmed buckets.
     pub(super) fn fit_curve(&self, seed: CostModel) -> (f64, f64, f64) {
-        let (mut pts, mut n) = ([(0usize, 0.0, 0.0); MAX_K + 1], 0usize);
-        for r in 1..=MAX_K + 1 {
-            if let Some(v) = self.verify[r].value() {
-                (pts[n], n) = ((r, v, self.freshness(self.verify[r]).max(1e-4)), n + 1);
+        let (mut pts, mut n) = ([(0usize, 0.0, 0.0); VERIFY_SLOTS - 1], 0usize);
+        for i in 1..VERIFY_SLOTS {
+            if let Some(v) = self.verify[i].value() {
+                (pts[n], n) = (
+                    (slot_rows(i), v, self.freshness(self.verify[i]).max(1e-4)),
+                    n + 1,
+                );
             }
         }
         if n == 0 {
@@ -486,9 +526,10 @@ impl StepTiming {
                 1.0,
             );
         }
+        let has_high = pts[n - 1].0 > MAX_K + 1;
         let grid = if n == 2 {
             &GAMMAS[2..3]
-        } else if pts[0].0 == 1 {
+        } else if pts[0].0 == 1 || has_high {
             &GAMMAS[..]
         } else {
             &GAMMAS[2..]
@@ -536,19 +577,21 @@ impl StepTiming {
         (best.1, best.2, best.3)
     }
 
-    /// Builds monotonic, anchored verify latencies for buckets `1..=16`.
-    pub(super) fn verify_table(&self, seed: CostModel) -> [f64; MAX_K + 2] {
+    /// Builds monotonic, anchored verify latencies for buckets `1..=256`.
+    pub(super) fn verify_table(&self, seed: CostModel) -> [f64; VERIFY_SLOTS] {
         let ((base, slope, gamma), anchor) = (self.fit_curve(seed), self.anchors());
-        let mut vals = [0.0; MAX_K + 2];
-        for r in 1..=MAX_K + 1 {
-            if let Some(a) = anchor[r] {
-                vals[r] = a;
+        let mut vals = [0.0; VERIFY_SLOTS];
+        for i in 1..VERIFY_SLOTS {
+            if let Some(a) = anchor[i] {
+                vals[i] = a;
                 continue;
             }
-            let xr = ((r - 1) as f64).powf(gamma);
-            let lo = (1..r).rev().find_map(|k| anchor[k].map(|v| (k, v)));
-            let hi = ((r + 1)..=MAX_K + 1).find_map(|k| anchor[k].map(|v| (k, v)));
-            vals[r] = match (lo, hi) {
+            let xr = ((slot_rows(i) - 1) as f64).powf(gamma);
+            let lo = (1..i)
+                .rev()
+                .find_map(|k| anchor[k].map(|v| (slot_rows(k), v)));
+            let hi = ((i + 1)..VERIFY_SLOTS).find_map(|k| anchor[k].map(|v| (slot_rows(k), v)));
+            vals[i] = match (lo, hi) {
                 (Some((_, lv)), Some((_, hv))) => (base + slope * xr).clamp(lv, hv),
                 (Some((lk, lv)), None) => lv + slope * (xr - ((lk - 1) as f64).powf(gamma)),
                 (None, Some((hk, hv))) => {
@@ -564,7 +607,7 @@ impl StepTiming {
     /// Fits a calibrated `CostModel` from measured buckets and `seed`.
     pub fn fit_cost(&self, seed: CostModel, block_draft: bool) -> CostModel {
         let mut out = seed;
-        if (1..=MAX_K + 1).any(|r| self.verify[r].value().is_some()) {
+        if (1..VERIFY_SLOTS).any(|r| self.verify[r].value().is_some()) {
             let tbl = self.verify_table(seed);
             (out.base_ms, out.per_row_ms) = (tbl[1].max(0.05), ((tbl[8] - tbl[1]) / 7.0).max(0.0));
         }

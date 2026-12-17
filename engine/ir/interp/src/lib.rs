@@ -27,6 +27,7 @@ mod run;
 #[cfg(test)]
 mod run_test;
 mod sizes;
+mod sparse;
 mod ssm;
 #[cfg(test)]
 mod ssm_test;

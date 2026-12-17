@@ -47,7 +47,7 @@ TESSERA_FN void route_store_gate(float* out_gates, u64 idx, float v, u32 out_bf1
 
 TESSERA_FN void route_store_norm_gate(
     float* out_gates, u64 idx, float sc, float sum, float route_scale, u32 unit_bf16, u32 out_bf16) {
-    float g = sc / sum;
+    float g = (sum == 0.0f) ? 0.0f : (sc / sum);
     if (unit_bf16 != 0u) g = prim::round_bf16(g);
     route_store_gate(out_gates, idx, g * route_scale, out_bf16);
 }
@@ -597,7 +597,7 @@ extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void N
         if (write_ids != 0u) out_ids[out_base + tid] = (wi < width) ? (first + wi) : whole;     \
         if (route_mode != 0u) {                                                                 \
             if (EXT_BF16) route_store_norm_gate(out_gates, out_base + tid, sm.st.sc[tid], sm.st.v[0], route_scale, unit_bf16, out_bf16); \
-            else out_gates[out_base + tid] = (sm.st.sc[tid] / sm.st.v[0]) * route_scale;        \
+            else out_gates[out_base + tid] = ((sm.st.v[0] == 0.0f) ? 0.0f : (sm.st.sc[tid] / sm.st.v[0])) * route_scale;        \
         }                                                                                       \
     }                                                                                           \
 }

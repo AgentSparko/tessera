@@ -350,6 +350,28 @@ fn sliding_ring_wraps() {
     }
 }
 
+tessera_kernel_registry::knob_table! {
+    kernel "kv" as KvRingTest;
+    ring_chunk = tessera_lower::RING_CHUNK, knob 64..=65_536;
+}
+
+#[test]
+fn sliding_ring_chunk() {
+    let g = ragged_scaled([1, 4096, 8192], (Mask::Back(127), 0.25), [1, 1, 16], false);
+    let ring = |dev: &Device, r| {
+        lower(&g, 0, &[(Seqs, 1), (Rows, r), (Context, 8192)], dev)
+            .unwrap()
+            .kept_info[0]
+            .context
+    };
+    let mut dev = Device::guess(&host());
+    assert_eq!(ring(&dev, 4096), 2176);
+    dev.knobs.parse("kv:ring_chunk=1024,rows=1..1").unwrap();
+    assert_eq!(ring(&dev, 1), 2176);
+    dev.knobs.parse("kv:ring_chunk=4096").unwrap();
+    assert_eq!((ring(&dev, 4096), ring(&dev, 1)), (4224, 4224));
+}
+
 #[test]
 fn attend_flash_knobs() {
     let g = attention(Mask::Bidirectional, 4, 64);

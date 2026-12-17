@@ -486,15 +486,24 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 }
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
+                let tail = target.yoco_tail();
+                let mut early = false;
                 if need_taps {
                     let taps = target.step_taps_only(&rows)?;
                     drafter.on_chunk(target, pos, &prompt, len, taps)?;
+                } else if tail > 0 && n.saturating_sub(pos + len) >= tail {
+                    target.fill_early_local(&rows)?;
+                    early = true;
                 } else {
                     target.fill_local(&rows)?;
                 }
                 pos += len;
                 if let Some(k) = drafter.kept() {
-                    k.save(target, pos, n)?;
+                    if early {
+                        k.raise_floor(pos + tail.saturating_sub(1));
+                    } else {
+                        k.save(target, pos, n)?;
+                    }
                 }
                 if st.cancelled_at(
                     target,
@@ -590,10 +599,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
         let mut state = drafter.init(target, at)?;
         let mut start = n;
         let mut round = 0usize;
+        let ring_cap = target
+            .knob("kv", "ring_chunk")
+            .unwrap_or(tessera_lower::RING_CHUNK);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
-            .min(tessera_lower::RING_CHUNK)
+            .min(ring_cap)
             .min(max_ctx)
             .saturating_sub(1)
             .max(1);

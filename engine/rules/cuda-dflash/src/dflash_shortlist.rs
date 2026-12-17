@@ -3,10 +3,11 @@
 use crate::kit::{form_bf16, plan_target};
 use crate::shortlist_match::{match_branch, match_conf, match_walk};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::Order;
+use tessera_graph::{Act, DType, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 pub const SHORTLIST_RULE: &str = "cuda_dspark_shortlist";
@@ -331,6 +332,13 @@ fn opt_u32(v: Option<usize>) -> Option<u32> {
 }
 
 fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if !matches!(
+        tree.node(at).term,
+        Term::Op(Op::Cast(DType::U32))
+            | Term::Stage(Stage::Act(Act::Sigmoid) | Stage::Scale(_) | Stage::Add)
+    ) {
+        return None;
+    }
     let rows_hint = tree.node(at).shape.first().copied().unwrap_or(1).max(1);
     let target = plan_target(tree, rows_hint);
     let st = ShortlistTune::at(&tree.knobs, target);

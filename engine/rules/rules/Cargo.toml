@@ -17,11 +17,13 @@ tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-cuda-delta = { workspace = true }
 tessera-cuda-dflash = { workspace = true }
+tessera-cuda-ds41 = { workspace = true }
 tessera-cuda-gqa256 = { workspace = true }
 tessera-cuda-head = { workspace = true }
 tessera-cuda-int8 = { workspace = true }
 tessera-cuda-kernels = { workspace = true }
 tessera-cuda-linear = { workspace = true }
+tessera-cuda-mhc = { workspace = true }
 tessera-cuda-relu2 = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
 tessera-cuda-rocm-attention = { workspace = true }

@@ -82,8 +82,17 @@ TESSERA_FN u16 mk_smem_u16(const u8* p, u32 off) {
     return u16(p[off]) | (u16(p[off + 1u]) << 8u);
 }
 
+TESSERA_FN uint4 mk_ld_stream4(const void* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void)pol;
+    return lu_ld_cs4(p);
+#else
+    return lu_ld_evict4(p, pol);
+#endif
+}
+
 TESSERA_FN uint4 mk_ld_evict4_safe(const u8* w, u64 p, u64 w_total, u64 pol) {
-    if (p + 16ull <= w_total) return lu_ld_evict4(w + p, pol);
+    if (p + 16ull <= w_total) return mk_ld_stream4(w + p, pol);
     u32 w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
     u32 rem = (p < w_total) ? u32(w_total - p) : 0u;
 #pragma unroll 1

@@ -4,45 +4,27 @@ use tessera_chat::{DIALECTS, FORMATS, RENDERERS};
 use tessera_engine::registries::find;
 
 /// Every family name, grouped by registering crate.
-const DENSE: [&str; 11] = [
-    "qwen2",
-    "qwen3",
-    "qwen3_moe",
-    "llama",
-    "granite",
-    "granitemoe",
-    "gemma4",
+const DENSE: &str =
+    "qwen2 qwen3 qwen3_moe llama granite granitemoe gemma4 qwen35 qwen3_asr qwen4_exp drama3";
+const MOE: &str = "mla kimi_k31 ernie55 glm53f hy4 inkling2 ergo ds41";
+const FACADE: &str = "eg2 flux2 flux3 minimax_h3 minimax_h3_audio minimax_h3_vae nemotron3_diarization nemotron_asr_stream nemotron_parse qwen3_vl qwen_image qwen_image_vae silero_vad vae";
+const TOWERS: [&str; 6] = [
+    "ds41",
     "qwen35",
-    "qwen3_asr",
-    "qwen4_exp",
-    "drama3",
-];
-const MOE: [&str; 7] = [
-    "mla", "kimi_k31", "ernie55", "glm53f", "hy4", "inkling2", "ergo",
-];
-const FACADE: [&str; 14] = [
-    "eg2",
-    "flux2",
-    "flux3",
-    "minimax_h3",
-    "minimax_h3_audio",
-    "minimax_h3_vae",
-    "nemotron3_diarization",
-    "nemotron_asr_stream",
+    "glm53",
+    "hy4",
+    "inkling2",
     "nemotron_parse",
-    "qwen3_vl",
-    "qwen_image",
-    "qwen_image_vae",
-    "silero_vad",
-    "vae",
 ];
-const TOWERS: [&str; 5] = ["qwen35", "glm53", "hy4", "inkling2", "nemotron_parse"];
 
 #[test]
 fn families_register() {
     let known = tessera_bundle::architectures();
-    for name in DENSE.iter().chain(&MOE).chain(&FACADE) {
-        assert!(known.iter().any(|k| k.name == *name), "{name}");
+    for name in [DENSE, MOE, FACADE]
+        .into_iter()
+        .flat_map(str::split_whitespace)
+    {
+        assert!(known.iter().any(|k| k.name == name), "{name}");
     }
     for kind in TOWERS {
         assert!(find(&VISION_LOADERS, kind).is_some(), "{kind}");
@@ -57,10 +39,10 @@ fn families_register() {
     assert_eq!(renderers, ["kimi_k3"]);
     let mut formats: Vec<_> = FORMATS.iter().map(|f| f.name).collect();
     formats.sort_unstable();
-    let want = [
-        "deepseek", "gemma4", "glm53", "granite", "hy4", "inkling2", "kimi_k31", "qwen3", "qwen35",
-        "smollm2",
-    ];
+    let want: Vec<_> =
+        "deepseek deepseek_v41 gemma4 glm53 granite hy4 inkling2 kimi_k31 qwen3 qwen35 smollm2"
+            .split_whitespace()
+            .collect();
     assert_eq!(formats, want);
     let mut dialects: Vec<_> = DIALECTS.iter().map(|d| d.name).collect();
     dialects.sort_unstable();

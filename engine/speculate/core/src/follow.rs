@@ -113,6 +113,8 @@ pub struct SoloKept {
     fed: Vec<u32>,
     /// One past the furthest written row.
     peak: usize,
+    /// Minimum snapshot-free rewind position.
+    floor: usize,
 }
 
 impl SoloKept {
@@ -125,6 +127,7 @@ impl SoloKept {
             skip: 0,
             fed: Vec::new(),
             peak: 0,
+            floor: 0,
         }
     }
 
@@ -136,6 +139,9 @@ impl SoloKept {
         let adopt = self.kept.admit_any(tokens, limit, (self.exact, 0));
         let adopt = adopt.ok_or(Error::RowPlace)?;
         (self.skip, self.peak) = (adopt.skip, 0);
+        if adopt.skip == 0 {
+            self.floor = 0;
+        }
         self.fed.clear();
         let adopted = self.snaps.adopt(target, 0, adopt, &tokens[..self.skip]);
         if adopted.is_err() {
@@ -154,6 +160,11 @@ impl SoloKept {
         self.snaps.save(self.exact, target, 0, (end, n))
     }
 
+    /// Raises the minimum snapshot-free rewind position.
+    pub fn raise_floor(&mut self, floor: usize) {
+        self.floor = self.floor.max(floor);
+    }
+
     /// Notes fed tokens and the furthest written row.
     pub fn feed(&mut self, tokens: impl IntoIterator<Item = u32>, peak: usize) {
         self.fed.extend(tokens);
@@ -170,6 +181,7 @@ impl SoloKept {
             history.truncate(usize::from(cut >= history.len()) * cut);
             let key = match_key(&history, None).expect("text key");
             self.kept.finish_exact_key(0, key, snaps, (0, self.peak));
+            self.kept.set_exact_floor(0, self.floor);
         } else {
             history.truncate(cut);
             self.kept.finish(0, history);

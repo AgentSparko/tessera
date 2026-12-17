@@ -69,3 +69,18 @@ fn reads_marks() {
     // Plain encoding keeps the marks as text.
     assert_eq!(hf.encode("<\u{FDD0}|").unwrap(), [3, 7, 4]);
 }
+
+#[test]
+fn compressed_vocab_normalizes() {
+    let doc = bpe_json(
+        json!({"Hello": 0, "hello": 1, "é": 2, "e": 3, " ": 4, "\t": 5}),
+        false,
+    );
+    let hf = Hf::from_json(doc.as_bytes()).unwrap();
+    let (map, cvocab) = hf.compressed_vocab().unwrap();
+    assert_eq!(map.len(), 6);
+    assert_eq!(map[0], map[1]);
+    assert_eq!(map[2], map[3]);
+    assert_eq!(map[4], map[5]);
+    assert_eq!(cvocab, 3);
+}

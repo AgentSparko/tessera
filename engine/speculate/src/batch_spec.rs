@@ -84,13 +84,14 @@ impl<'a> BatchCore<'a> {
         if paged && let Some(lanes) = target.lanes_mut() {
             lanes.reset();
         }
-        let slack = target.exact_tail_slack();
+        let (slack, stride) = (target.exact_tail_slack(), target.state_period());
+        let mk = |p, g| {
+            Kept::paged(slots, max_ctx, p, g)
+                .with_slack(slack)
+                .with_rewind_stride(stride)
+        };
         let kept = paged
-            .then(|| {
-                target
-                    .lanes()
-                    .map(|l| Kept::paged(slots, max_ctx, l.pages(), l.page).with_slack(slack))
-            })
+            .then(|| target.lanes().map(|l| mk(l.pages(), l.page)))
             .flatten();
         let free = if kept.is_some() {
             Vec::new()
@@ -122,12 +123,9 @@ impl<'a> BatchCore<'a> {
 
     /// Prefill row budget, capped by `batch:prefill_rows` while decoding.
     pub(crate) fn prefill_cap(&self, decoding: bool) -> usize {
-        match decoding {
-            true => self
-                .prefill_rows
-                .map_or(self.prefill_chunk, |r| r.min(self.prefill_chunk)),
-            false => self.prefill_chunk,
-        }
+        self.prefill_rows
+            .filter(|_| decoding)
+            .map_or(self.prefill_chunk, |r| r.min(self.prefill_chunk))
     }
 
     pub fn reuse(&mut self, slots: usize) -> bool {
@@ -135,7 +133,12 @@ impl<'a> BatchCore<'a> {
             return false;
         }
         if self.kept.is_none() {
-            self.kept = Some(Kept::new(slots, self.max_ctx).with_slack(self.slack));
+            let (sl, st) = (self.slack, self.target.state_period());
+            self.kept = Some(
+                Kept::new(slots, self.max_ctx)
+                    .with_slack(sl)
+                    .with_rewind_stride(st),
+            );
             self.free.clear();
         }
         true
@@ -962,20 +965,14 @@ impl BatchMtp<'_> {
                 let left = seq.request.max_tokens.saturating_sub(seq.emitted);
                 seq.start + p.block <= self.core.max_ctx && self.draft.mode.promote(flight, left)
             });
-        let mut draft_ms = None;
-        let mut drafted_depths = depths.clone();
-        let mut kept_any = false;
+        let (mut draft_ms, mut drafted_depths, mut kept_any) = (None, depths.clone(), false);
         if promote {
             let job = jobs.remove(0);
             let (d_all, m_all) = self.split_dual_taps(raw_taps, rows)?;
-            let peer = self.draft.peer();
-            let seq = &mut self.active[job.active_idx];
-            peer.push_rows(
-                &mut seq.d.d_tail,
-                &d_all,
-                job.tap_row_off,
-                job.committed.len(),
-            );
+            let tail = &mut self.active[job.active_idx].d.d_tail;
+            self.draft
+                .peer()
+                .push_rows(tail, &d_all, job.tap_row_off, job.committed.len());
             self.promote_solo(job, &m_all)?;
         } else if !jobs.is_empty() {
             let (dms, exec_d, kept) =

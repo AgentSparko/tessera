@@ -44,20 +44,18 @@ pub(crate) fn match_anchor(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
     else {
         return None;
     };
+    if n.shape.len() != 3 || tree.eval(start)? != 0 || tree.eval(len)? != 1 || !all_fixed(tree, at)
+    {
+        return None;
+    }
     let root_reshape = !tree.root(at)
-        && ((at.0 + 1)..tree.len() as u32).any(|i| {
-            let u = T(i);
+        && tree.users(at).iter().copied().any(|u| {
             tree.root(u)
                 && matches!(tree.node(u).term, Term::Op(Op::View(View::Reshape(_))))
                 && tree.node(u).args.as_slice() == [at]
                 && tree.node(u).form.name() == n.form.name()
         });
-    if (!tree.root(at) && !root_reshape)
-        || tree.eval(start)? != 0
-        || tree.eval(len)? != 1
-        || n.shape.len() != 3
-        || !all_fixed(tree, at)
-    {
+    if !tree.root(at) && !root_reshape {
         return None;
     }
     let [picks, _, rank] = n.shape[..] else {

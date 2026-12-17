@@ -434,7 +434,7 @@ pub fn solo_plan(
     (unguided_cap, max_block, min_left): (usize, usize, usize),
     (stop, ban_stop, sampling): (&[u32], bool, bool),
 ) -> Result<(WalkPlan, Option<Head>), Error> {
-    let lead = crate::is_lead(target);
+    let lead = target.rank().is_none_or(|r| r == 0);
     match guided {
         Some(g) if lead => {
             let plan = g.plan(

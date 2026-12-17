@@ -113,6 +113,8 @@ struct RenderCtx<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     clear_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    drop_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<Effort<'a>>,
@@ -124,12 +126,16 @@ struct RenderCtx<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Effort<'a> {
+    Int(i64),
     Level(f64),
     Name(&'a str),
 }
 
 impl<'a> Effort<'a> {
     fn of(text: &'a str) -> Self {
+        if let Ok(n) = text.parse::<i64>() {
+            return Self::Int(n);
+        }
         match text.parse::<f64>() {
             Ok(level) if level.is_finite() => Self::Level(level),
             _ => Self::Name(text),
@@ -814,6 +820,7 @@ impl Template {
             eos_token: self.eos_token.as_deref(),
             enable_thinking,
             clear_thinking: options.clear_thinking,
+            drop_thinking: options.clear_thinking,
             preserve_thinking: options.clear_thinking.map(|c| !c),
             reasoning_effort: effort.map(Effort::of),
             tools: (!options.tools.is_empty()).then_some(options.tools),
