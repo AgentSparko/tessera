@@ -1,5 +1,6 @@
 //! Kernel bodies compiled for the host at plan time.
 
+mod attend;
 mod conv;
 mod expr;
 #[cfg(test)]

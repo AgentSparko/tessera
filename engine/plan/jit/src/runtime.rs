@@ -853,6 +853,7 @@ pub(crate) fn native_entry(body: &tessera_codegen::ir::Body) -> Option<Entry> {
         "cpu_rms_norm" => Some(crate::norm_rope::cpu_rms_norm),
         "cpu_add_rms_norm" => Some(crate::norm_rope::cpu_add_rms_norm),
         "cpu_rope" => Some(crate::norm_rope::cpu_rope),
+        "cpu_attend_tiled" => Some(crate::attend::cpu_attend_tiled),
         _ => None,
     }
 }

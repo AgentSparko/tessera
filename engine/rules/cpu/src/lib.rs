@@ -1,5 +1,6 @@
 //! CPU kernels for matmuls, convs, softmax, and views.
 
+mod attend;
 mod batched;
 mod dense;
 #[cfg(test)]
