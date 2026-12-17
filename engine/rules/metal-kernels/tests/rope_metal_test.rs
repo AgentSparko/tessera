@@ -4,7 +4,7 @@ use tessera_kernels as _;
 use tessera_metal_kernels as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, Graph, Mask, Pairs, TensorType};
+use tessera_graph::{DType, Dim, DimName, Graph, Mask, Pairs, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
@@ -530,15 +530,16 @@ fn whole_graph(
     max_s: u64,
     max_q: u64,
     max_k: u64,
+    picks: Option<u64>,
 ) -> Graph {
-    let m = Model::new(vec![
+    let mut dims = vec![
         Dim::bounded(Seqs, max_s),
         Dim::bounded(Rows, max_q),
         Dim::bounded(Context, max_k),
         Dim::fixed(Heads, heads),
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, width),
-    ]);
+    ];
     let q = Port {
         role: Role::Tokens,
         ty: TensorType::new([Seqs, Rows, Heads, HeadDim], DType::F32),
@@ -547,11 +548,58 @@ fn whole_graph(
         role: Role::Keys,
         ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
     };
-    let [q, k, v] = m.entry(EntryKind::Forward, [q, kv(), kv()]);
-    let (q, k, v) = (q.scale(1.0), k.scale(1.0), v.scale(1.0));
     let scale = 1.0f32 / (width as f32).sqrt();
-    let out = m.attend(mask, scale, [&q, &k, &v], None);
+    let (m, out) = if let Some(p) = picks {
+        dims.push(Dim::fixed(DimName::Picks, p));
+        let m = Model::new(dims);
+        let ids = Port {
+            role: Role::Keys,
+            ty: TensorType::new([Seqs, Rows, DimName::Picks], DType::U32),
+        };
+        let [q, k, v, ids] = m.entry(EntryKind::Forward, [q, kv(), kv(), ids]);
+        let (q, k, v) = (q.scale(1.0), k.scale(1.0), v.scale(1.0));
+        let out = m.attend(mask, scale, [&q, &k, &v], Some(&ids));
+        (m, out)
+    } else {
+        let m = Model::new(dims);
+        let [q, k, v] = m.entry(EntryKind::Forward, [q, kv(), kv()]);
+        let (q, k, v) = (q.scale(1.0), k.scale(1.0), v.scale(1.0));
+        let out = m.attend(mask, scale, [&q, &k, &v], None);
+        (m, out)
+    };
     m.finish([(Role::Logits, &out)])
+}
+
+fn check_flash_runs(
+    settings: &Settings,
+    g: &Graph,
+    inputs: &[Tensor],
+    sizes: &[(DimName, u64)],
+    label: &str,
+) {
+    let want = run(g, &[], 0, inputs).unwrap().remove(0);
+    for (compute, pins, tol) in [
+        (Compute::Exact, Pins::default(), 1e-4f32),
+        (Compute::Bf16, Pins::default(), 5e-3f32),
+        (
+            Compute::Bf16,
+            Pins::default().activations(BF16_FORM).outputs(BF16_FORM),
+            2e-2,
+        ),
+    ] {
+        let dev = Device::guess(settings)
+            .with_compute(compute)
+            .pinned(pins.clone());
+        let plan = lower(g, 0, sizes, &dev).unwrap();
+        assert!(
+            has_rule(&plan, "flash_metal"),
+            "{label} {compute:?} {pins:?}"
+        );
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = open(plan, settings).unwrap().run(&views).unwrap().remove(0);
+        let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+        assert!(diff < tol, "{label} {compute:?} {pins:?}: diff={diff}");
+    }
 }
 
 #[test]
@@ -577,42 +625,76 @@ fn flash_metal_matches() {
     ];
     for (mask, dims, seqs, qn, kn) in cases {
         let [h, kvh, w] = dims.map(|d| d as usize);
-        let g = whole_graph(mask, dims, seqs as u64, qn as u64, kn as u64);
+        let g = whole_graph(mask, dims, seqs as u64, qn as u64, kn as u64, None);
         let inputs = [
             draws.tensor(vec![seqs, qn, h, w]),
             draws.tensor(vec![seqs, kn, kvh, w]),
             draws.tensor(vec![seqs, kn, kvh, w]),
         ];
-        let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
         let sizes = [(Seqs, seqs as u64), (Rows, qn as u64), (Context, kn as u64)];
-        for (compute, pins, tol) in [
-            (Compute::Exact, Pins::default(), 1e-4f32),
-            (Compute::Bf16, Pins::default(), 5e-3f32),
-            (
-                Compute::Bf16,
-                Pins::default().activations(BF16_FORM).outputs(BF16_FORM),
-                2e-2,
-            ),
-        ] {
-            let dev = Device::guess(&settings)
-                .with_compute(compute)
-                .pinned(pins.clone());
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert!(
-                has_rule(&plan, "flash_metal"),
-                "w={w} q={qn} k={kn} {compute:?} {pins:?}"
-            );
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = open(plan, &settings)
-                .unwrap()
-                .run(&views)
-                .unwrap()
-                .remove(0);
-            let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(
-                diff < tol,
-                "w={w} q={qn} k={kn} {compute:?} {pins:?}: diff={diff}"
-            );
+        check_flash_runs(
+            &settings,
+            &g,
+            &inputs,
+            &sizes,
+            &format!("w={w} q={qn} k={kn}"),
+        );
+    }
+    // Contiguous padded prefixes (MMA fast path) and sparse lists (fallback).
+    let listed_cases: &[(Mask, [u64; 3], &[usize], bool)] = &[
+        (Mask::Within(64), [4, 2, 256], &[19, 41, 73], true),
+        (Mask::Bidirectional, [4, 1, 512], &[11, 41], true),
+        (Mask::Causal, [4, 2, 128], &[7, 35], false),
+        (Mask::Within(32), [4, 2, 256], &[29], false),
+    ];
+    for &(mask, dims, lens, contig) in listed_cases {
+        let ([h, kvh, w], seqs, len) = (
+            dims.map(|d| d as usize),
+            lens.len(),
+            *lens.iter().max().unwrap(),
+        );
+        let g = whole_graph(
+            mask,
+            dims,
+            seqs as u64,
+            len as u64,
+            len as u64,
+            Some(len as u64),
+        );
+        let mut ids = Vec::with_capacity(seqs * len * len);
+        for &own in lens {
+            for r in 0..len {
+                for j in 0..len {
+                    let v = if contig {
+                        if j < own { j } else { len }
+                    } else if r % 5 == 0 {
+                        len
+                    } else if j * 2 < own {
+                        own - 1 - j * 2
+                    } else {
+                        len
+                    };
+                    ids.push(v as u32);
+                }
+            }
         }
+        let inputs = [
+            draws.tensor(vec![seqs, len, h, w]),
+            draws.tensor(vec![seqs, len, kvh, w]),
+            draws.tensor(vec![seqs, len, kvh, w]),
+            Tensor::u32(vec![seqs, len, len], ids),
+        ];
+        let sizes = [
+            (Seqs, seqs as u64),
+            (Rows, len as u64),
+            (Context, len as u64),
+        ];
+        check_flash_runs(
+            &settings,
+            &g,
+            &inputs,
+            &sizes,
+            &format!("listed w={w} c={contig}"),
+        );
     }
 }

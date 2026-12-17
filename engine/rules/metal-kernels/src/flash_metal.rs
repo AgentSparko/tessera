@@ -127,6 +127,7 @@ fn slice_source(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usi
         self.strides,
         self.cols,
         self.exact,
+        self.picks,
     )),
 )]
 struct FlashMetal {
@@ -136,6 +137,7 @@ struct FlashMetal {
     strides: [usize; 3],
     cols: [usize; 3],
     exact: bool,
+    picks: usize,
     entry: &'static str,
     tune: base::Tune,
 }
@@ -149,6 +151,7 @@ fn accepts(k: &FlashMetal, input: usize, form: &dyn Stored) -> bool {
         0 => form.name() == k.q_form.name(),
         1 => form.name() == k.a.k_form.name(),
         2 => form.name() == k.a.v_form.name(),
+        3 if k.picks > 0 => !form.narrow(),
         _ => false,
     }
 }
@@ -204,6 +207,13 @@ fn launches(k: &FlashMetal, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(k.strides[i]));
         args.push(Arg::count(k.cols[i]));
     }
+    let ids = if k.picks > 0 {
+        step.read(3)
+    } else {
+        step.read(0)
+    };
+    args.push(ids);
+    args.push(Arg::count(k.picks));
     vec![Launch {
         args,
         shape: Shape::Grid {
@@ -215,9 +225,19 @@ fn launches(k: &FlashMetal, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let site = tree
+    let (site, listed) = if let Some(s) = tree
         .site::<sites::Attend>(at)
-        .filter(|s| s.packed.is_none() && s.rows.is_none())?;
+        .filter(|s| s.packed.is_none() && s.rows.is_none())
+    {
+        (s, None)
+    } else {
+        let (s, ids) = sites::Attend::listed(tree, at)?;
+        let picks = *tree.node(ids).shape.last()?;
+        if picks == 0 {
+            return None;
+        }
+        (s, Some((ids, picks)))
+    };
     let a = site.sizes;
     if a.k_form.name() != a.v_form.name() || a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads)
     {
@@ -256,8 +276,13 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
         strides: [qs, ks, vs],
         cols: [qc, kc, vc],
         exact,
+        picks: listed.map_or(0, |(_, p)| p),
         entry,
         tune: port.tune(&tree.knobs, &plan_target(tree, a.queries)),
     };
-    Some(vec![Draft::new(kernel, [q, k, v], a.seqs * site.out())])
+    let mut reads = vec![q, k, v];
+    if let Some((ids, _)) = listed {
+        reads.push(ids);
+    }
+    Some(vec![Draft::new(kernel, reads, a.seqs * site.out())])
 }
