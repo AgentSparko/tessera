@@ -1,6 +1,7 @@
 //! Native Metal block-quantized matmul decode for small batches.
 
 use tessera_graph::{Op, Order};
+use tessera_kernel_registry::names;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};

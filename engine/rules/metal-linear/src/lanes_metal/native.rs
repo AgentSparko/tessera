@@ -2,6 +2,7 @@
 
 use super::Tune;
 use tessera_graph::{Act, Order};
+use tessera_kernel_registry::names;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::MapStage;

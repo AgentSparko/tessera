@@ -1,5 +1,6 @@
 //! Small-M fused K-concat RMS-norm matmul on Metal.
 
+use tessera_kernel_registry::names;
 use tessera_linear::Product;
 use tessera_lower::{Draft, Load, Needs, Read, Source, Tree};
 

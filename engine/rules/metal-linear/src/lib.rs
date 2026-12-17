@@ -1,12 +1,9 @@
 //! Metal matmul kernels. Linking this crate registers them.
 
-#[macro_use(names)]
-extern crate tessera_kernel_registry;
-
 /// Picked trellis entries `tm_{kind}_{book}_t` for books 0 to 4.
 macro_rules! book_row {
     ($k:literal) => {
-        names!(["tm_" $k "_"] "mcg_t" "mul1_t" "pmcgx_t" "pmul1xf16_t" "pmul1x_t")
+        tessera_kernel_registry::names!(["tm_" $k "_"] "mcg_t" "mul1_t" "pmcgx_t" "pmul1xf16_t" "pmul1x_t")
     };
 }
 

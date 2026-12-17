@@ -9,6 +9,7 @@ use crate::trellis_tensor::{
     tx_rows, tx_smem,
 };
 use tessera_graph::{Act, Order, Stage};
+use tessera_kernel_registry::names;
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::{elem, max_tiles};

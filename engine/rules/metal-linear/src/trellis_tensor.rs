@@ -3,6 +3,7 @@
 use crate::trellis_metal::{GUESS, TrellisTune, fixed, group_draft, grouped_accepts, grouped_load};
 use crate::trellis_picked_sk::MetalTurnIn;
 use tessera_graph::Order;
+use tessera_kernel_registry::names;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
