@@ -629,6 +629,15 @@ TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
 #endif
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
+// ROCmFPX unsigned finite E4M3 scale and code decoders.
+TESSERA_FN float rocmfpx_ue4m3(u32 e) {
+    if (e > 0x7Eu) return 0.0f;
+    u32 exp = e >> 3u, man = e & 7u;
+    return exp == 0u ? float(man) * 0.0009765625f : __uint_as_float(((exp + 119u) << 23u) | (man << 20u));
+}
+TESSERA_FN int rocmfp4_code_i(u32 c) { u32 m = c & 7u; int v = int(m > 4u ? (m * 2u - 4u) : m); return (c & 8u) ? -v : v; }
+TESSERA_FN int rocmfp2_code_i(u32 c) { u32 q = c & 3u; return (int(q & 2u) - 1) * (((q ^ (q >> 1u)) & 1u) ? 1 : 4); }
+
 // Scalar activation or gated multiply epilogue for GEMV.
 TESSERA_FN float dl_gemv_act(float v, u32 mode, float a, float b, const float* other, u32 row) {
     if (mode == 1u) return epi::silu(a * v);

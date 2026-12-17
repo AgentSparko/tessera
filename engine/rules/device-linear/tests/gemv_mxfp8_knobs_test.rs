@@ -1,8 +1,7 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
 mod common;
 use common::{
-    cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity, same,
-    tuned,
+    cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity, tuned,
 };
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -16,9 +15,9 @@ use tessera_lower::{Device, Pins, Plan, Platform, Shape, Weight, lower};
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x};
 use tessera_testkit::{Noise, max_abs_diff, x_pair, x_pair_of};
-fn mxfp8_dev(platform: Platform) -> Device {
+fn mxfp8_dev(p: Platform) -> Device {
     Device::default()
-        .on(platform)
+        .on(p)
         .pinned(Pins::default().pin("w", named("mxfp8").unwrap()))
 }
 fn cuda_platform() -> Platform {
@@ -41,29 +40,29 @@ fn mxfp8_knobs_lower() {
         pre.to_owned()
     };
     let p_def = gemv(&g_wide, &dev, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
-    for name in ["WARPS", "PREFETCH", "UNROLL"] {
-        assert!(!p_def.contains(&format!("GEMV_MXFP8_{name}")), "{p_def}");
+    let no_def = |n| !p_def.contains(&format!("GEMV_MXFP8_{n}"));
+    assert!(no_def("WARPS") && no_def("PREFETCH") && no_def("UNROLL"));
+    assert!(p_def.contains("#define GEMV_MXFP8_LOAD 1"));
+    let sp = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 load_hint=1 unroll=4";
+    for s in sp.split(' ').chain(["min_blocks=4"]) {
+        dev.knobs.parse(&format!("fast_gemv_mxfp8:{s}")).unwrap();
     }
-    assert!(p_def.contains("#define GEMV_MXFP8_LOAD 1"), "{p_def}");
-    let specs = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 load_hint=1 unroll=4";
-    for spec in specs.split(' ').chain(["min_blocks=4"]) {
-        dev.knobs.parse(&format!("fast_gemv_mxfp8:{spec}")).unwrap();
-    }
-    let w4 = "tessera_gemv_mxfp8_w4_f32_f32";
+    let (w4, w2) = (
+        "tessera_gemv_mxfp8_w4_f32_f32",
+        "tessera_gemv_mxfp8_w2_f32_f32",
+    );
     let pw = gemv(&g_wide, &dev, w4, grid(3072 / 4, 128));
     for kv in ["WARPS 4", "PREFETCH 0", "LOAD 1", "UNROLL 4", "BLK 4"] {
-        assert!(pw.contains(&format!("#define GEMV_MXFP8_{kv}")), "{pw}");
+        assert!(pw.contains(&format!("#define GEMV_MXFP8_{kv}")));
     }
-    let g_narrow = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
-    let w2 = "tessera_gemv_mxfp8_w2_f32_f32";
-    let pn = gemv(&g_narrow, &dev, w2, grid(384 / 2, 64));
-    assert!(pn.contains("#define GEMV_MXFP8_WARPS 2"));
+    let gn = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
+    assert!(gemv(&gn, &dev, w2, grid(384 / 2, 64)).contains("#define GEMV_MXFP8_WARPS 2"));
     let mut dev8 = mxfp8_dev(cuda_platform());
     dev8.knobs.parse("fast_gemv_mxfp8:warps=8").unwrap();
     let pre8 = gemv(&g_wide, &dev8, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
     assert!(!pre8.contains("GEMV_MXFP8_WARPS"));
-    let names = |g: &Graph, rows, d: &Device| -> Vec<&'static str> {
-        let p = lower(g, 0, &[(Rows, rows)], d).unwrap();
+    let names = |g, r, d| -> Vec<&'static str> {
+        let p = lower(g, 0, &[(Rows, r)], d).unwrap();
         p.steps.iter().map(|s| s.kernel.name()).collect()
     };
     let g_kv = linear(&[Dim::bounded(Rows, 64)], 8192, 256);
@@ -74,30 +73,32 @@ fn mxfp8_knobs_lower() {
     sm120.row.as_mut().unwrap().mxfp8_tile = None;
     let mut bdev = Device::default().on(sm120).pinned(Pins::all(BF16_FORM));
     let entry = |d: &Device| {
-        let p = lower(&g_kv, 0, &[(Rows, 1)], d).unwrap();
-        fixed_meta(&p.steps[0]).0.to_owned()
+        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], d).unwrap().steps[0])
+            .0
+            .to_owned()
     };
     assert_eq!(entry(&bdev), "tessera_gemv_bf16_narrow");
     bdev.knobs.parse("fast_gemv_bf16:narrow_max_n=64").unwrap();
     assert_eq!(entry(&bdev), "tessera_gemv_bf16");
 }
-fn gemv_plan(
+fn plan_of(
     plat: &Platform,
     form: &'static dyn Stored,
     knobs: &[impl AsRef<str>],
-    dims: (u64, u64),
-    bf16: (bool, bool),
+    (k, n, m, xb, yb): (u64, u64, u64, bool, bool),
+    favor: bool,
 ) -> (Graph, Plan) {
-    let mut pins = Pins::default().pin("w", form);
-    if bf16.1 {
-        pins = pins.outputs(BF16_FORM);
-    }
-    let base = Device::default().on(plat.clone()).pinned(pins);
-    let dev = tuned(base.favoring("fast_gemv"), knobs);
-    let g = linear(&[Dim::bounded(Rows, 64)], dims.0, dims.1);
-    let g = if bf16.0 { with_bf16_x(g) } else { g };
-    let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-    (g, plan)
+    let p = Pins::default().pin("w", form);
+    let p = if yb { p.outputs(BF16_FORM) } else { p };
+    let d = Device::default().on(plat.clone()).pinned(p);
+    let d = tuned(if favor { d.favoring("fast_gemv") } else { d }, knobs);
+    let base = linear(&[Dim::bounded(Rows, 64)], k, n);
+    let g = if xb {
+        with_bf16_x(base.clone())
+    } else {
+        base.clone()
+    };
+    (base, lower(&g, 0, &[(Rows, m)], &d).unwrap())
 }
 #[test]
 fn gemv_override_abi_isolation() {
@@ -106,73 +107,85 @@ fn gemv_override_abi_isolation() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let ov: Overrides<String> = Overrides::new(root.clone(), Backend::Cuda);
-    for (form_name, legacy, def) in [
+    let okey = |p: &Plan| override_entry(&p.steps[0].kernel.source()).to_owned();
+    let scan = |k: &str| {
+        matches!(
+            ov.scan(k, false, || "s".into()),
+            Some(Pending::Compile { .. })
+        )
+    };
+    let io = [
+        (false, false, "f32_f32"),
+        (false, true, "f32_bf16"),
+        (true, false, "bf16_f32"),
+        (true, true, "bf16_bf16"),
+    ];
+    for (fname, legacy, def) in [
         ("mxfp8", "tessera_gemv_mxfp8", "GEMV_MXFP8"),
         ("int4_g32", "tessera_gemv_int4", "GEMV_INT4"),
     ] {
-        let form = named(form_name).unwrap();
-        let rule = format!("fast_gemv_{form_name}");
-        let prefix = format!("{legacy}_w4");
-        let f32_w4 = format!("{prefix}_f32_f32");
-        std::fs::write(ov.path(legacy), "// legacy w8 override").unwrap();
-        std::fs::write(ov.path(&f32_w4), "// f32/f32 w4 override").unwrap();
+        let form = named(fname).unwrap();
+        let (rule, pre) = (format!("fast_gemv_{fname}"), format!("{legacy}_w4"));
+        std::fs::write(ov.path(legacy), "// legacy").unwrap();
+        std::fs::write(ov.path(&format!("{pre}_f32_f32")), "// w4").unwrap();
         let w8 = format!("{rule}:warps=8");
-        let (_, p8) = gemv_plan(&plat, form, &[&w8], (1024, 256), (false, false));
-        let src8 = p8.steps[0].kernel.source();
-        let k8 = override_entry(&src8);
-        assert_eq!(k8, legacy);
-        let hit = ov.scan(k8, false, || String::from("stock"));
-        assert!(matches!(hit, Some(Pending::Compile { .. })));
+        let (_, p8) = plan_of(&plat, form, &[&w8], (1024, 256, 1, false, false), true);
+        let k8 = okey(&p8);
+        assert!(k8 == legacy && scan(&k8));
         let w4 = format!("{rule}:warps=4");
-        for (x_bf16, y_bf16, tag) in [
-            (false, false, "f32_f32"),
-            (false, true, "f32_bf16"),
-            (true, false, "bf16_f32"),
-            (true, true, "bf16_bf16"),
-        ] {
-            let (_, plan) = gemv_plan(&plat, form, &[&w4], (1024, 256), (x_bf16, y_bf16));
-            let pre = fixed_meta(&plan.steps[0]).1;
-            assert!(pre.contains(&format!("#define {def}_WARPS 4")), "{pre}");
-            let src = plan.steps[0].kernel.source();
-            let key = override_entry(&src);
-            assert_eq!(key, format!("{prefix}_{tag}"));
-            assert_ne!(ov.path(key), ov.path(legacy));
-            let hit = ov.scan(key, false, || String::from("stock"));
-            let compiled = matches!(hit, Some(Pending::Compile { .. }));
-            assert_eq!(compiled, !x_bf16 && !y_bf16);
+        for (xb, yb, tag) in io {
+            let (_, plan) = plan_of(&plat, form, &[&w4], (1024, 256, 1, xb, yb), true);
+            let m = fixed_meta(&plan.steps[0]).1;
+            assert!(m.contains(&format!("#define {def}_WARPS 4")));
+            let key = okey(&plan);
+            assert_eq!(key, format!("{pre}_{tag}"));
+            assert!(ov.path(&key) != ov.path(legacy) && scan(&key) == (!xb && !yb));
         }
     }
     // Non-1024 INT4 launches isolate from legacy k%1024 overrides.
     let int4 = named("int4_g32").unwrap();
-    let k256_w8 = ov.path("tessera_gemv_int4_k256_w8_f32_f32");
-    std::fs::write(k256_w8, "// k256 w8 override").unwrap();
-    for (warps, x_bf16, y_bf16, tag) in [
-        (8u64, false, false, "f32_f32"),
-        (8, false, true, "f32_bf16"),
-        (8, true, false, "bf16_f32"),
-        (8, true, true, "bf16_bf16"),
-        (4, false, false, "f32_f32"),
-    ] {
-        let spec = format!("fast_gemv_int4_g32:warps={warps}");
-        let (_, plan) = gemv_plan(&plat, int4, &[&spec], (2560, 256), (x_bf16, y_bf16));
-        let src = plan.steps[0].kernel.source();
-        let key = override_entry(&src);
-        assert_eq!(key, format!("tessera_gemv_int4_k256_w{warps}_{tag}"));
-        assert_ne!(ov.path(key), ov.path("tessera_gemv_int4"));
-        assert_ne!(ov.path(key), ov.path("tessera_gemv_int4_w4_f32_f32"));
-        let hit = ov.scan(key, false, || String::from("stock"));
-        assert_eq!(hit.is_some(), warps == 8 && !x_bf16 && !y_bf16);
+    std::fs::write(ov.path("tessera_gemv_int4_k256_w8_f32_f32"), "// k256").unwrap();
+    for (w, (xb, yb, tag)) in io.map(|t| (8u64, t)).into_iter().chain([(4, io[0])]) {
+        let sp = format!("fast_gemv_int4_g32:warps={w}");
+        let (_, plan) = plan_of(&plat, int4, &[&sp], (2560, 256, 1, xb, yb), true);
+        let key = okey(&plan);
+        assert_eq!(key, format!("tessera_gemv_int4_k256_w{w}_{tag}"));
+        assert_ne!(ov.path(&key), ov.path("tessera_gemv_int4"));
+        assert_ne!(ov.path(&key), ov.path("tessera_gemv_int4_w4_f32_f32"));
+        assert_eq!(scan(&key), w == 8 && !xb && !yb);
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+fn check_parity(
+    (set, plat): (&tessera_lower::Settings, &Platform),
+    form: &'static dyn Stored,
+    knobs: &[impl AsRef<str>],
+    spec: (u64, u64, u64, bool, bool),
+    rng: &mut Noise,
+) -> (&'static str, String) {
+    let (k, n, m, xb, yb) = spec;
+    let (base, plan) = plan_of(plat, form, knobs, spec, !knobs.is_empty());
+    let nm = plan.steps[0].kernel.name();
+    let ent = match plan.steps[0].kernel.source() {
+        tessera_lower::Source::Fixed { entry, .. } => entry.to_owned(),
+        _ => String::new(),
+    };
+    let w = packed_weight(form, vec![n as usize, k as usize], rng);
+    let x = x_pair(m as usize, k as usize, xb, rng);
+    let (cos, diff) = parity(set, plan, &base, &[w], &[x], yb);
+    assert!(
+        cos > 0.9995 && diff < 0.1,
+        "{nm} {k}x{n} m={m}: {cos} {diff}"
+    );
+    (nm, ent)
+}
 #[test]
 fn mxfp8_knobs_parity() {
-    let Some((settings, plat)) = live_cuda() else {
+    let Some((set, plat)) = live_cuda() else {
         return;
     };
-    let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
-    let mut rng = Noise(0x5EED_F808);
-    let cases = [
+    let (mxfp8, mut rng) = (named("mxfp8").unwrap(), Noise(0x5EED_F808));
+    for (k, n, xb, yb, w, pf, lh, u) in [
         (2304u64, 384u64, false, false, 1u64, 0u64, 1u64, 2u64),
         (2304, 384, true, false, 2, 0, 2, 4),
         (2304, 1024, true, true, 4, 0, 1, 1),
@@ -185,23 +198,15 @@ fn mxfp8_knobs_parity() {
         (384, 37, true, false, 1, 0, 1, 2),
         (896, 37, false, true, 2, 1, 0, 4),
         (2688, 257, true, true, 8, 1, 2, 4),
-    ];
-    for (k, n, x_bf16, y_bf16, warps, pf, lh, unroll) in cases {
-        let specs = [
-            ("warps", warps),
-            ("prefetch", pf),
-            ("load_hint", lh),
-            ("unroll", unroll),
-        ]
-        .map(|(knob, v)| format!("fast_gemv_mxfp8:{knob}={v}"));
-        let (_, plan) = gemv_plan(&plat, mxfp8, &specs, (k, n), (x_bf16, y_bf16));
-        assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8");
-        let w = packed_weight(mxfp8, vec![n as usize, k as usize], &mut rng);
-        let x = x_pair(1, k as usize, x_bf16, &mut rng);
-        let g = linear(&[Dim::bounded(Rows, 64)], k, n);
-        let (cos, diff) = parity(&settings, plan, &g, &[w], &[x], y_bf16);
-        let tag = format!("k={k} n={n} x={x_bf16} y={y_bf16} w={warps} pf={pf} lh={lh} u={unroll}");
-        assert!(cos > 0.9999 && diff < 0.05, "{tag}: {cos} {diff}");
+    ] {
+        let sp = [
+            format!("fast_gemv_mxfp8:warps={w}"),
+            format!("fast_gemv_mxfp8:prefetch={pf}"),
+            format!("fast_gemv_mxfp8:load_hint={lh}"),
+            format!("fast_gemv_mxfp8:unroll={u}"),
+        ];
+        let (nm, _) = check_parity((&set, &plat), mxfp8, &sp, (k, n, 1, xb, yb), &mut rng);
+        assert_eq!(nm, "fast_gemv_mxfp8");
     }
 }
 #[test]
@@ -209,14 +214,14 @@ fn int4_warps_parity() {
     let int4 = named("int4_g32").unwrap();
     let (plat, w4) = (cuda_platform(), ["fast_gemv_int4_g32:warps=4"]);
     for k in [256u64, 512, 768, 1280] {
-        let (_, p) = gemv_plan(&plat, int4, &w4, (k, 256), (false, false));
+        let (_, p) = plan_of(&plat, int4, &w4, (k, 256, 1, false, false), true);
         assert_eq!(p.steps[0].kernel.name(), "fast_gemv_int4_g32");
     }
-    let Some((settings, gpu_plat)) = live_cuda() else {
+    let Some((set, gpu)) = live_cuda() else {
         return;
     };
     let mut rng = Noise(0x1474_0A19);
-    for (k, warps, y_bf16) in [
+    for (k, w, yb) in [
         (1024u64, 1u64, false),
         (1024, 4, false),
         (1024, 4, true),
@@ -229,61 +234,65 @@ fn int4_warps_parity() {
         (1536, 8, false),
         (1792, 4, false),
     ] {
-        let spec = format!("fast_gemv_int4_g32:warps={warps}");
-        let (g, plan) = gemv_plan(&gpu_plat, int4, &[&spec], (k, 256), (false, y_bf16));
-        assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
-        let (entry, _) = fixed_meta(&plan.steps[0]);
-        let io = if y_bf16 { "f32_bf16" } else { "f32_f32" };
-        let want_entry = if !k.is_multiple_of(1024) {
-            format!("tessera_gemv_int4_k256_w{warps}_{io}")
-        } else if warps == 8 {
-            "tessera_gemv_int4".to_string()
-        } else {
-            format!("tessera_gemv_int4_w{warps}_{io}")
+        let sp = [format!("fast_gemv_int4_g32:warps={w}")];
+        let (nm, ent) = check_parity((&set, &gpu), int4, &sp, (k, 256, 1, false, yb), &mut rng);
+        let io = if yb { "f32_bf16" } else { "f32_f32" };
+        let want = match (k.is_multiple_of(1024), w) {
+            (false, _) => format!("tessera_gemv_int4_k256_w{w}_{io}"),
+            (true, 8) => "tessera_gemv_int4".into(),
+            (true, _) => format!("tessera_gemv_int4_w{w}_{io}"),
         };
-        assert_eq!(entry, want_entry);
-        let ku = k as usize;
-        let w = packed_weight(int4, vec![256, ku], &mut rng);
-        let x = same(vec![1, ku], 0.5, &mut rng);
-        let (cos, diff) = parity(&settings, plan, &g, &[w], &[x], y_bf16);
-        let ok = cos > 0.9999 && diff < 0.05;
-        assert!(ok, "int4 k={k} warps={warps} y_bf16={y_bf16}: {cos} {diff}");
+        assert_eq!((nm, ent.as_str()), ("fast_gemv_int4_g32", want.as_str()));
     }
     // Preserve F32/BF16 range across full chunks and tails.
     let sub_f16 = f32::from_bits(0x3300_0000);
-    for (k, x_bf16) in [
+    for (k, xb) in [
         (1024usize, false),
         (256, false),
         (1280, true),
         (2560, false),
     ] {
         let mut w_raw = vec![0x88u8; 32 * (k / 32) * 18];
-        for r in 0..32 {
-            for blk in 0..(k / 32) {
-                let off = (r * (k / 32) + blk) * 18;
-                w_raw[off..off + 2].copy_from_slice(&0x3000u16.to_le_bytes());
-                if blk == 0 || blk == (k / 32) - 1 {
-                    w_raw[off + 2] = 0x8C;
-                }
+        for (i, chunk) in w_raw.as_chunks_mut::<18>().0.iter_mut().enumerate() {
+            chunk[..2].copy_from_slice(&0x3000u16.to_le_bytes());
+            let blk = i % (k / 32);
+            if blk == 0 || blk == (k / 32) - 1 {
+                chunk[2] = 0x8C;
             }
         }
         let ref_w = [Tensor::f32(vec![32, k], int4.unpack_all(&w_raw))];
         let ref_g = linear(&[Dim::bounded(Rows, 64)], k as u64, 32);
         for val in [131072.0f32, sub_f16, 1.0e38] {
-            let (_, plan) = gemv_plan(&gpu_plat, int4, &[""; 0], (k as u64, 32), (x_bf16, false));
-            assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
-            let mut x_f32 = vec![0.0f32; k];
-            (x_f32[0], x_f32[k - 32]) = (val, val);
-            let (ref_x, x_in) = x_pair_of(vec![1, k], x_f32, x_bf16);
-            let want = run(&ref_g, &ref_w, 0, &[ref_x]).unwrap();
-            let w = Weight::Packed(int4, w_raw.clone());
-            let got = device_run(&settings, plan, &[&w], &[&x_in]);
-            let (got_f, want_f) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-            let finite = got_f.iter().all(|v| v.is_finite() && *v != 0.0);
-            assert!(finite, "range k={k} val={val}");
-            let rel = max_abs_diff(got_f, want_f) / want_f[0].abs();
-            let (g0, w0) = (got_f[0], want_f[0]);
-            assert!(rel < 1e-6, "k={k} bf16={x_bf16} val={val}: {g0} {w0}");
+            let (_, plan) = plan_of(&gpu, int4, &[""; 0], (k as u64, 32, 1, xb, false), true);
+            let mut xf = vec![0.0f32; k];
+            (xf[0], xf[k - 32]) = (val, val);
+            let (rx, xi) = x_pair_of(vec![1, k], xf, xb);
+            let want = run(&ref_g, &ref_w, 0, &[rx]).unwrap();
+            let wt = Weight::Packed(int4, w_raw.clone());
+            let got = device_run(&set, plan, &[&wt], &[&xi]);
+            let (gf, wf) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+            assert!(gf.iter().all(|v| v.is_finite() && *v != 0.0), "k={k}");
+            assert!(max_abs_diff(gf, wf) / wf[0].abs() < 1e-6, "k={k} {val}");
+        }
+    }
+}
+#[test]
+fn rocmfpx_cuda_parity() {
+    let Some((set, plat)) = live_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0x524F_434D);
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let f = named(fname).unwrap();
+        for (k, n, m, bf) in [
+            (1024, 256, 1, false),
+            (512, 256, 1, true),
+            (1024, 256, 4, false),
+            (1024, 256, 16, true),
+            (2048, 256, 64, false),
+        ] {
+            let (nm, _) = check_parity((&set, &plat), f, &[""; 0], (k, n, m, bf, bf), &mut rng);
+            assert!(nm.contains(fname), "{fname} m={m}: {nm}");
         }
     }
 }

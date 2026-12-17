@@ -29,11 +29,8 @@ pub fn cuda_bf16() -> Option<(Settings, Platform)> {
 }
 /// `dev` with each `kernel:knob=value` of `knobs`.
 pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
-    for knob in knobs {
-        let knob = knob.as_ref();
-        dev.knobs
-            .parse(knob)
-            .unwrap_or_else(|e| panic!("{knob}: {e}"));
+    for k in knobs {
+        dev.knobs.parse(k.as_ref()).unwrap();
     }
     dev
 }
@@ -42,18 +39,22 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
     let mut g = linear(rows, k, ns[0]);
     let mat0_id = g.entries[0].outputs[0].node;
     let mat0 = g.nodes[mat0_id.0 as usize].clone();
-    let x_in = mat0.args[0];
-    let w0_spec = g.weights[0].clone();
-    let w0_ty = g.nodes[mat0.args[1].0 as usize].ty.clone();
-    let out_tmpl = g.entries[0].outputs[0].clone();
+    let (x_in, w0_spec) = (mat0.args[0], g.weights[0].clone());
+    let (w0_ty, out_tmpl) = (
+        g.nodes[mat0.args[1].0 as usize].ty.clone(),
+        g.entries[0].outputs[0].clone(),
+    );
     let scale = || Op::Row(Row(vec![Stage::Scale(1.0)]));
+    let push_out = |g: &mut Graph, op, node, ty| {
+        let mut out = out_tmpl.clone();
+        out.node = push_node(g, op, vec![node], ty);
+        g.entries[0].outputs.push(out);
+    };
     let mut mats = vec![(mat0_id, mat0.ty.clone())];
     for (idx, &n) in ns.iter().enumerate().skip(1) {
         if early == Some(idx - 1) {
             let (prev, prev_ty) = mats[idx - 1].clone();
-            let mut out = out_tmpl.clone();
-            out.node = push_node(&mut g, scale(), vec![prev], prev_ty);
-            g.entries[0].outputs.push(out);
+            push_out(&mut g, scale(), prev, prev_ty);
         }
         let mut w_ty = w0_ty.clone();
         w_ty.shape = vec![DimExpr::Const(n), DimExpr::Const(k)].into();
@@ -64,8 +65,10 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
         let w_id = push_node(&mut g, Op::Weight(idx as u32), vec![], w_ty);
         let mut m_ty = mat0.ty.clone();
         m_ty.shape = vec![DimExpr::Dim(Rows), DimExpr::Const(n)].into();
-        let m_id = push_node(&mut g, Op::Matmul, vec![x_in, w_id], m_ty.clone());
-        mats.push((m_id, m_ty));
+        mats.push((
+            push_node(&mut g, Op::Matmul, vec![x_in, w_id], m_ty.clone()),
+            m_ty,
+        ));
     }
     g.entries[0].outputs.clear();
     for (idx, (m_id, m_ty)) in mats.into_iter().enumerate() {
@@ -77,9 +80,7 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
         } else {
             scale()
         };
-        let mut out = out_tmpl.clone();
-        out.node = push_node(&mut g, op, vec![m_id], m_ty);
-        g.entries[0].outputs.push(out);
+        push_out(&mut g, op, m_id, m_ty);
     }
     g
 }

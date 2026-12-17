@@ -195,16 +195,32 @@ fn spec(k: &FastGemv) -> Spec {
                 ..trip(40, 48, 3, 48)
             },
         ),
-        (false, Int4) => (
-            int4_entry(kk, warps, x_bf16, y_bf16),
-            "fast_gemv_int4_g32",
-            1024 * 4 + warps * 296 * 4,
-            (n / 2).div_ceil(warps),
-            Ops {
-                shared: 40.0,
-                ..trip(80, 160, 3, 48)
-            },
-        ),
+        (false, Int4) => {
+            const NM: [&str; 3] = [
+                "fast_gemv_rocmfp4",
+                "fast_gemv_rocmfp4_fast",
+                "fast_gemv_rocmfp2",
+            ];
+            let name = crate::rocmfpx_idx(k.form.name()).map_or("fast_gemv_int4_g32", |i| NM[i]);
+            let ops = if k.form.name() == "rocmfp2" {
+                Ops {
+                    shared: 16.0,
+                    ..trip(48, 96, 2, 32)
+                }
+            } else {
+                Ops {
+                    shared: 40.0,
+                    ..trip(80, 160, 3, 48)
+                }
+            };
+            (
+                int4_entry(kk, warps, x_bf16, y_bf16),
+                name,
+                1024 * 4 + warps * 296 * 4,
+                (n / 2).div_ceil(warps),
+                ops,
+            )
+        }
         (true, Bf16 | Bf16R4 | Bf16R2) => {
             let (entry, rows, smem) = match kind {
                 Bf16R4 => ("rocm_gemv_bf16_r4", 2, 8 * 4),
@@ -387,6 +403,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         }
     }
     defs.extend(mx8_code(k.form));
+    defs.extend(crate::rocmfpx_code(k.form, "GEMV_I4_FORM"));
     gemv_source_with(entry, defs)
 }
 
@@ -497,16 +514,21 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         f @ ("mxfp8" | "mxint8") => {
             return Some(Err(format!("k={k} is not a multiple of 128 for {f}")));
         }
-        "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
-        "int4_g32" if !k.is_multiple_of(256) => {
-            return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
+        f @ ("int4_g32" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2") => {
+            let align = if f == "rocmfp4_fast" { 512 } else { 256 };
+            if !k.is_multiple_of(align) {
+                return Some(Err(format!("k={k} is not a multiple of {align} for {f}")));
+            }
+            if !n.is_multiple_of(2) {
+                return Some(Err(format!("n={n} is not even for {f}")));
+            }
+            GemvKind::Int4
         }
-        "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
         "f32" if k.is_multiple_of(4) && n <= rms_max_n && k >= 256 => GemvKind::F32Narrow,
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports bf16, mxfp8, mxint8, int4_g32)"
+                "weight form {other} (supports bf16, mxfp8, mxint8, int4_g32, rocmfp4, rocmfp4_fast, rocmfp2)"
             )));
         }
     };
@@ -528,7 +550,10 @@ fn rocm_kind(
     }
     let w_form = tree.node(w).form.name();
     if (tree.chip.starts_with("gfx11") || tree.chip.starts_with("gfx12"))
-        && matches!(w_form, "int4_g32" | "q4_0" | "mxfp8")
+        && matches!(
+            w_form,
+            "int4_g32" | "q4_0" | "mxfp8" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2"
+        )
     {
         return None;
     }
