@@ -20,7 +20,7 @@ use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, DimName, EntryKind, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_run::{Error as RunError, Run, TapStageOp, TapStageOut, open};
+use tessera_run::{Error as RunError, Run, SampleRow, TapStageOp, TapStageOut, open};
 
 const VARY: [DimName; 2] = [Context, Segments];
 type PlanSizes = (Vec<(DimName, u64)>, &'static [DimName], usize);
@@ -155,6 +155,17 @@ fn fill_prepend(
         )?;
     }
     pad_d2d_tail(runner, slot, width, rows, filled)
+}
+
+macro_rules! delegate_runner {
+    ($(#[doc = $doc:literal] $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
+        $(
+            #[doc = $doc]
+            pub fn $name(&mut self, $($arg: $ty),*) -> Result<$ret, Error> {
+                Ok(self.runner.$name($($arg),*)?)
+            }
+        )*
+    };
 }
 
 /// Runs arbitrary multi-slot step graphs while keeping KV/recurrent state.
@@ -667,28 +678,17 @@ impl StepRunner {
             .collect())
     }
 
-    /// Draws one token per row from F32 logits on device.
-    pub fn sample_rows(
-        &mut self,
-        slot: Slot,
-        vocab: usize,
-        rows: &[tessera_run::SampleRow],
-    ) -> Result<Option<Vec<u32>>, Error> {
-        Ok(self.runner.sample_rows(slot, vocab, rows)?)
-    }
-
-    /// Queues row sampling into device pointer `dst` without sync.
-    pub fn sample_rows_into(
-        &mut self,
-        slot: Slot,
-        vocab: usize,
-        rows: &[tessera_run::SampleRow],
-        dst: u64,
-        param_slot: (usize, usize),
-    ) -> Result<bool, Error> {
-        Ok(self
-            .runner
-            .sample_rows_into(slot, vocab, rows, dst, param_slot)?)
+    delegate_runner! {
+        /// Draws one token per row from F32 logits on device.
+        sample_rows(slot: Slot, vocab: usize, rows: &[SampleRow]) -> Option<Vec<u32>>;
+        /// Queues row sampling into device pointer `dst` without sync.
+        sample_rows_into(
+            slot: Slot,
+            vocab: usize,
+            rows: &[SampleRow],
+            dst: u64,
+            param_slot: (usize, usize),
+        ) -> bool;
     }
 
     /// Executes `entry` on `inputs`, returning every output in `wants`.

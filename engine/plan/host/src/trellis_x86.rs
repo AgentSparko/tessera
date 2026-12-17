@@ -392,23 +392,33 @@ macro_rules! avx2_pair_tile {
     }};
 }
 
-/// Runs AVX-512 VNNI over one superblock (16 cols per ZMM).
-#[target_feature(enable = "avx512f,avx512vnni,avx2")]
-unsafe fn run_avx512_vnni(
-    panel: &[i8],
-    w_sum: &[i32],
-    xq: &[i8],
-    scales: &[f32],
-    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
-    acc: &mut [[f32; BLOCK]],
-) {
-    // SAFETY: AVX-512 VNNI + AVX2 enabled by target_feature.
-    unsafe {
-        dispatch_rows!(rows, [8, 4, 1], |r, N| {
-            avx512_vnni_rows::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-        });
-    }
+macro_rules! def_run_vnni {
+    ($name:ident, $feat:literal, [$($step:literal),+], $kernel:ident) => {
+        #[target_feature(enable = $feat)]
+        unsafe fn $name(
+            panel: &[i8],
+            w_sum: &[i32],
+            xq: &[i8],
+            scales: &[f32],
+            (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
+            acc: &mut [[f32; BLOCK]],
+        ) {
+            // SAFETY: target_feature enables the required SIMD instructions.
+            unsafe {
+                dispatch_rows!(rows, [$($step),+], |r, N| {
+                    $kernel::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+                });
+            }
+        }
+    };
 }
+
+def_run_vnni!(
+    run_avx512_vnni,
+    "avx512f,avx512vnni,avx2",
+    [8, 4, 1],
+    avx512_vnni_rows
+);
 
 /// Const-unrolled AVX-VNNI microkernel over `R` rows and 128 columns.
 #[target_feature(enable = "avx2,fma,avxvnni")]
@@ -448,23 +458,7 @@ unsafe fn avx_vnni_rows<const R: usize>(
     }
 }
 
-/// Runs AVX-VNNI over one superblock (4x16 register-resident tiles).
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn run_avx_vnni(
-    panel: &[i8],
-    w_sum: &[i32],
-    xq: &[i8],
-    scales: &[f32],
-    (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
-    acc: &mut [[f32; BLOCK]],
-) {
-    // SAFETY: AVX2+FMA+AVX-VNNI enabled by target_feature.
-    unsafe {
-        dispatch_rows!(rows, [4, 2, 1], |r, N| {
-            avx_vnni_rows::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-        });
-    }
-}
+def_run_vnni!(run_avx_vnni, "avx2,fma,avxvnni", [4, 2, 1], avx_vnni_rows);
 
 /// Const-unrolled AVX2 bit-exact INT8 microkernel over `R` rows.
 #[target_feature(enable = "avx2,fma")]
