@@ -49,8 +49,8 @@ fn cpu_add_rms_norm(
 
 tessera_lower::knob_table! {
     kernel "cpu_rms_norm" as NormTune;
-    par_elems = 262_144, knob 16_384..=4_194_304;
-    groups = 16, knob 1..=64;
+    par_elems = 131_072, knob 16_384..=4_194_304;
+    groups = 0, knob 0..=256;
 }
 
 /// Adaptive row strip avoiding Rayon overhead on small launches.
@@ -58,7 +58,12 @@ fn row_strip(rows: usize, width: usize, par_elems: usize, groups: usize) -> usiz
     if rows * width < par_elems {
         rows.max(1)
     } else {
-        rows.div_ceil(groups.max(1)).clamp(1, 64)
+        let g = if groups == 0 {
+            crate::host_threads() * 2
+        } else {
+            groups
+        };
+        rows.div_ceil(g.max(1)).clamp(1, 64)
     }
 }
 

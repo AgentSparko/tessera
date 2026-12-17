@@ -1,4 +1,4 @@
-//! x86_64 AVX2+FMA kernels for RMSNorm, add+RMSNorm, and RoPE.
+//! x86_64 AVX2 and AVX-512 kernels for RMSNorm, add+RMSNorm, and RoPE.
 
 use crate::attend::hsum256;
 use crate::norm_rope::{
@@ -12,71 +12,111 @@ pub(crate) fn has_avx2() -> bool {
     *OK.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
 }
 
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn sum_sq_avx2(x: &[f32]) -> f32 {
-    let n = x.len();
-    let whole16 = n & !15;
-    let whole8 = n & !7;
-    let xp = x.as_ptr();
-    // SAFETY: AVX2+FMA enabled and `x` holds `n` floats.
-    let mut s = unsafe {
-        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let mut i = 0;
-        while i < whole16 {
-            let v0 = _mm256_loadu_ps(xp.add(i));
-            let v1 = _mm256_loadu_ps(xp.add(i + 8));
-            a0 = _mm256_fmadd_ps(v0, v0, a0);
-            a1 = _mm256_fmadd_ps(v1, v1, a1);
-            i += 16;
-        }
-        if i < whole8 {
-            let v0 = _mm256_loadu_ps(xp.add(i));
-            a0 = _mm256_fmadd_ps(v0, v0, a0);
-        }
-        hsum256(_mm256_add_ps(a0, a1))
-    };
-    for &v in &x[whole8..n] {
-        s = v.mul_add(v, s);
-    }
-    s
+pub(crate) fn has_avx512() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| is_x86_feature_detected!("avx512f"))
 }
 
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn add_sum_sq_avx2(a: &[f32], b: &[f32], dst: &mut [f32]) -> f32 {
-    let n = a.len();
-    let whole16 = n & !15;
-    let whole8 = n & !7;
-    let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
-    // SAFETY: AVX2+FMA enabled and slices hold `n` floats.
-    let mut s = unsafe {
-        let (mut s0, mut s1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let mut i = 0;
-        while i < whole16 {
-            let u0 = _mm256_add_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
-            let u1 = _mm256_add_ps(
-                _mm256_loadu_ps(ap.add(i + 8)),
-                _mm256_loadu_ps(bp.add(i + 8)),
-            );
-            _mm256_storeu_ps(dp.add(i), u0);
-            _mm256_storeu_ps(dp.add(i + 8), u1);
-            s0 = _mm256_fmadd_ps(u0, u0, s0);
-            s1 = _mm256_fmadd_ps(u1, u1, s1);
-            i += 16;
-        }
-        if i < whole8 {
-            let u0 = _mm256_add_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
-            _mm256_storeu_ps(dp.add(i), u0);
-            s0 = _mm256_fmadd_ps(u0, u0, s0);
-        }
-        hsum256(_mm256_add_ps(s0, s1))
-    };
-    for i in whole8..n {
-        let u = a[i] + b[i];
-        dst[i] = u;
-        s = u.mul_add(u, s);
-    }
-    s
+#[target_feature(enable = "avx512f")]
+#[inline]
+fn hsum512(v: __m512) -> f32 {
+    _mm512_reduce_add_ps(v)
 }
+
+macro_rules! impl_sum_sq_x86 {
+    ($sum_fn:ident, $add_fn:ident, $feat:literal, $lanes:literal, $zero:ident, $load:ident, $store:ident, $add:ident, $fma:ident, $hsum:ident) => {
+        #[target_feature(enable = $feat)]
+        pub(crate) unsafe fn $sum_fn(x: &[f32]) -> f32 {
+            let n = x.len();
+            let step2 = $lanes * 2;
+            let whole2 = n - (n % step2);
+            let whole1 = n - (n % $lanes);
+            let xp = x.as_ptr();
+            // SAFETY: SIMD feature enabled and `x` holds `n` floats.
+            let mut s = unsafe {
+                let (mut a0, mut a1) = ($zero(), $zero());
+                let mut i = 0;
+                while i < whole2 {
+                    let v0 = $load(xp.add(i));
+                    let v1 = $load(xp.add(i + $lanes));
+                    a0 = $fma(v0, v0, a0);
+                    a1 = $fma(v1, v1, a1);
+                    i += step2;
+                }
+                if i < whole1 {
+                    let v0 = $load(xp.add(i));
+                    a0 = $fma(v0, v0, a0);
+                }
+                $hsum($add(a0, a1))
+            };
+            for &v in &x[whole1..n] {
+                s = v.mul_add(v, s);
+            }
+            s
+        }
+
+        #[target_feature(enable = $feat)]
+        pub(crate) unsafe fn $add_fn(a: &[f32], b: &[f32], dst: &mut [f32]) -> f32 {
+            let n = a.len();
+            let step2 = $lanes * 2;
+            let whole2 = n - (n % step2);
+            let whole1 = n - (n % $lanes);
+            let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
+            // SAFETY: SIMD feature enabled and slices hold `n` floats.
+            let mut s = unsafe {
+                let (mut s0, mut s1) = ($zero(), $zero());
+                let mut i = 0;
+                while i < whole2 {
+                    let u0 = $add($load(ap.add(i)), $load(bp.add(i)));
+                    let u1 = $add($load(ap.add(i + $lanes)), $load(bp.add(i + $lanes)));
+                    $store(dp.add(i), u0);
+                    $store(dp.add(i + $lanes), u1);
+                    s0 = $fma(u0, u0, s0);
+                    s1 = $fma(u1, u1, s1);
+                    i += step2;
+                }
+                if i < whole1 {
+                    let u0 = $add($load(ap.add(i)), $load(bp.add(i)));
+                    $store(dp.add(i), u0);
+                    s0 = $fma(u0, u0, s0);
+                }
+                $hsum($add(s0, s1))
+            };
+            for i in whole1..n {
+                let u = a[i] + b[i];
+                dst[i] = u;
+                s = u.mul_add(u, s);
+            }
+            s
+        }
+    };
+}
+
+impl_sum_sq_x86!(
+    sum_sq_avx2,
+    add_sum_sq_avx2,
+    "avx2,fma",
+    8,
+    _mm256_setzero_ps,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_add_ps,
+    _mm256_fmadd_ps,
+    hsum256
+);
+
+impl_sum_sq_x86!(
+    sum_sq_avx512,
+    add_sum_sq_avx512,
+    "avx512f",
+    16,
+    _mm512_setzero_ps,
+    _mm512_loadu_ps,
+    _mm512_storeu_ps,
+    _mm512_add_ps,
+    _mm512_fmadd_ps,
+    hsum512
+);
 
 crate::norm_rope::impl_scale_row!(
     scale_row_avx2,
@@ -87,6 +127,17 @@ crate::norm_rope::impl_scale_row!(
     _mm256_storeu_ps,
     _mm256_add_ps,
     _mm256_mul_ps
+);
+
+crate::norm_rope::impl_scale_row!(
+    scale_row_avx512,
+    "avx512f",
+    16,
+    _mm512_set1_ps,
+    _mm512_loadu_ps,
+    _mm512_storeu_ps,
+    _mm512_add_ps,
+    _mm512_mul_ps
 );
 
 #[target_feature(enable = "avx2,fma")]

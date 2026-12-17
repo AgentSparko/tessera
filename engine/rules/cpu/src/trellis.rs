@@ -1,6 +1,5 @@
 //! Fused CPU A8 INT8 GEMM for dense `pmul1x-f16` trellis weights.
 
-use std::sync::OnceLock;
 use tessera_codegen::prelude::*;
 use tessera_linear::Dense;
 use tessera_lower::form::Load as Stored;
@@ -19,12 +18,6 @@ tessera_kernel_registry::knob_table! {
     target_groups = 0, knob 0..=256;
     min_chunk = 32, knob 2..=128;
     max_chunk = 256, knob 8..=8192;
-}
-
-/// Host hardware thread count, queried once.
-fn host_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(16, |n| n.get()))
 }
 
 /// Native CPU entry for fused A8 prep, decode, and GEMM.
@@ -100,7 +93,7 @@ fn plan_chunks(
 ) -> (usize, usize) {
     let n_blocks = (n / BLOCK).max(1);
     let target = if target_groups == 0 {
-        host_threads() * 4
+        crate::host_threads() * 4
     } else {
         target_groups
     };
@@ -148,7 +141,7 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
     let prep_strip = if g.m * g.k < 65536 {
         g.m.next_multiple_of(2).max(2)
     } else {
-        g.m.div_ceil(host_threads() * 2)
+        g.m.div_ceil(crate::host_threads() * 2)
             .clamp(2, 32)
             .next_multiple_of(2)
     };

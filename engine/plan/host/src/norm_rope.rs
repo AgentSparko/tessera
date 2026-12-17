@@ -181,7 +181,10 @@ fn call_sum_sq(x: &[f32]) -> f32 {
     // SAFETY: aarch64 always supports NEON.
     return unsafe { crate::norm_rope_neon::sum_sq(x) };
     #[cfg(target_arch = "x86_64")]
-    if crate::norm_rope_x86::has_avx2() {
+    if crate::norm_rope_x86::has_avx512() {
+        // SAFETY: AVX-512F checked above.
+        return unsafe { crate::norm_rope_x86::sum_sq_avx512(x) };
+    } else if crate::norm_rope_x86::has_avx2() {
         // SAFETY: AVX2+FMA checked above.
         return unsafe { crate::norm_rope_x86::sum_sq_avx2(x) };
     }
@@ -194,7 +197,10 @@ fn call_add_sum_sq(a: &[f32], b: &[f32], dst: &mut [f32]) -> f32 {
     // SAFETY: aarch64 always supports NEON.
     return unsafe { crate::norm_rope_neon::add_and_sum_sq(a, b, dst) };
     #[cfg(target_arch = "x86_64")]
-    if crate::norm_rope_x86::has_avx2() {
+    if crate::norm_rope_x86::has_avx512() {
+        // SAFETY: AVX-512F checked above.
+        return unsafe { crate::norm_rope_x86::add_sum_sq_avx512(a, b, dst) };
+    } else if crate::norm_rope_x86::has_avx2() {
         // SAFETY: AVX2+FMA checked above.
         return unsafe { crate::norm_rope_x86::add_sum_sq_avx2(a, b, dst) };
     }
@@ -207,7 +213,10 @@ fn call_scale_row(src: &[f32], w: Option<&[f32]>, dst: &mut [f32], inv: f32, plu
     // SAFETY: aarch64 always supports NEON.
     return unsafe { crate::norm_rope_neon::scale_row(src, w, dst, inv, plus_one) };
     #[cfg(target_arch = "x86_64")]
-    if crate::norm_rope_x86::has_avx2() {
+    if crate::norm_rope_x86::has_avx512() {
+        // SAFETY: AVX-512F checked above.
+        return unsafe { crate::norm_rope_x86::scale_row_avx512(src, w, dst, inv, plus_one) };
+    } else if crate::norm_rope_x86::has_avx2() {
         // SAFETY: AVX2+FMA checked above.
         return unsafe { crate::norm_rope_x86::scale_row_avx2(src, w, dst, inv, plus_one) };
     }
