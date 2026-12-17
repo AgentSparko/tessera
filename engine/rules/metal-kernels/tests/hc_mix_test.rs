@@ -13,7 +13,7 @@ use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{NormGate, norm_gate};
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Linear, Model, Port, Vector, Weights};
+use tessera_trace::{Linear, Model, Norm, Port, Scalar, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
 const RANK: DimName = DimName::named("Rank");
@@ -806,5 +806,117 @@ fn norm_gate_parity() {
         let got = runner.run(&[x.view(), z.view()]).unwrap().remove(0);
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(off < 5e-4, "{rows}x{width} silu={silu}: off {off:e}");
+    }
+}
+
+#[derive(Weights)]
+struct PostNormW {
+    #[shape(Hidden)]
+    w: Norm,
+    #[shape()]
+    s: Scalar,
+}
+
+#[test]
+fn norm_post_metal_parity() {
+    let devs = runs();
+    let Some(settings) = devs
+        .iter()
+        .find(|s| Device::guess(s).platform.backend == "metal")
+    else {
+        return;
+    };
+    let mut rng = Noise(0x9057_1234);
+    for &(rows, width, pre, res, sc, bf16, want_name, want_entry) in &[
+        (
+            300usize,
+            512usize,
+            false,
+            true,
+            true,
+            true,
+            "norm_add_scale_metal",
+            "mng_resid_w4",
+        ),
+        (
+            16,
+            512,
+            false,
+            true,
+            false,
+            false,
+            "norm_add_metal",
+            "mng_resid_w1",
+        ),
+        (
+            300,
+            512,
+            true,
+            false,
+            false,
+            true,
+            "scale_norm_metal",
+            "mng_resid_w4",
+        ),
+        (
+            300,
+            2048,
+            false,
+            true,
+            true,
+            false,
+            "norm_add_scale_metal",
+            "mng_resid_w4",
+        ),
+    ] {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, 512),
+            Dim::fixed(Hidden, width as u64),
+        ]);
+        let wt: PostNormW = tessera_trace::declare(&m);
+        let ty = TensorType::new([Rows, Hidden], DType::F32);
+        let [x, r] = m.entry(EntryKind::Forward, [port(ty.clone()), port(ty)]);
+        let y = if pre {
+            x.scale((width as f32).powf(-0.5))
+        } else {
+            x
+        };
+        let mut out = y.rms_norm(&wt.w, 1e-6);
+        if res {
+            out = r.add(&out);
+        }
+        if sc {
+            out = out.mul_scalar(&wt.s);
+        }
+        let g = m.finish([(Role::Logits, &out)]);
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let dev = Device::guess(settings).pinned(Pins::all(form));
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let entries: Vec<_> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match s.kernel.source() {
+                Source::Fixed { entry, .. } => Some(entry),
+                Source::Made(_) => None,
+            })
+            .collect();
+        assert_eq!(names, [want_name], "{rows}x{width}");
+        assert_eq!(entries, [want_entry], "{rows}x{width}");
+        let w_raw = fill_scaled(vec![width], &mut rng, 0.5);
+        let w = Tensor::f32(w_raw.shape.clone(), form.roundtrip(w_raw.floats().unwrap()));
+        let s = Tensor::f32(vec![], form.roundtrip(&[0.75]));
+        let tx = fill_scaled(vec![rows, width], &mut rng, 0.5);
+        let tr = fill_scaled(vec![rows, width], &mut rng, 0.5);
+        let ins = [tx.clone(), tr.clone()];
+        let want = run(&g, &[w.clone(), s.clone()], 0, &ins).unwrap();
+        let mut runner = open(plan, settings).unwrap();
+        runner.load(0, w.view()).unwrap();
+        if sc {
+            runner.load(1, s.view()).unwrap();
+        }
+        let got = runner.run(&[tx.view(), tr.view()]).unwrap().remove(0);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(off < 5e-4, "{rows}x{width} {want_name}: off {off:e}");
     }
 }

@@ -32,6 +32,68 @@ static inline float mng_absmax4(float4 v) {
     return max(max(a.x, a.y), max(a.z, a.w));
 }
 
+#ifndef MNG_RESID_FLAGS
+#define MNG_RESID_FLAGS 0u
+#endif
+#ifndef MNG_POST_SLOTS
+#define MNG_POST_SLOTS 0u
+#endif
+
+static inline ushort4 mng_f32_to_bf16_4(float4 v) {
+    uint4 u = as_type<uint4>(v);
+    bool4 is_nan = (u & 0x7FFFFFFFu) > 0x7F800000u;
+    uint4 bias = 0x7FFFu + ((u >> 16u) & 1u);
+    uint4 rounded = (u + bias) >> 16u;
+    return ushort4(select(rounded, (u >> 16u) | 0x0040u, is_nan));
+}
+
+template <uint FMT>
+static inline float mng_load_fmt1(device const uchar *p) {
+    if constexpr (FMT == 0u) return *(device const float *)p;
+    else if constexpr (FMT == 1u) return as_type<float>(uint(*(device const ushort *)p) << 16u);
+    else return float(*(device const half *)p);
+}
+
+template <uint FMT>
+static inline float4 mng_load_fmt4(device const uchar *p, ulong idx) {
+    if constexpr (FMT == 0u) return *(device const float4 *)((device const float *)p + idx);
+    else if constexpr (FMT == 1u) {
+        ushort4 u = *(device const ushort4 *)((device const ushort *)p + idx);
+        return as_type<float4>(uint4(u) << 16u);
+    } else return float4(*(device const half4 *)((device const half *)p + idx));
+}
+
+template <uint FMT>
+static inline void mng_store_fmt4(device uchar *p, ulong idx, float4 v) {
+    if constexpr (FMT == 0u) {
+        *(device float4 *)((device float *)p + idx) = v;
+    } else if constexpr (FMT == 1u) {
+        *(device ushort4 *)((device ushort *)p + idx) = mng_f32_to_bf16_4(v);
+    } else {
+        *(device half4 *)((device half *)p + idx) = half4(v);
+    }
+}
+
+template <uint ITERS>
+static inline float mng_safe_inv_reg(thread float4 (&v)[ITERS], float ss, float inv_w, float eps) {
+    float mean_sq = simd_sum(ss) * inv_w + eps;
+    if (isfinite(mean_sq) && mean_sq > 1e-30f) return rsqrt(mean_sq);
+    float am = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < ITERS; i++) am = max(am, mng_absmax4(v[i]));
+    float amax = simd_max(am);
+    if (amax > 0.0f && isfinite(amax)) {
+        float ss2 = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < ITERS; i++) {
+            v[i] /= amax;
+            ss2 += dot(v[i], v[i]);
+        }
+        return rsqrt(simd_sum(ss2) * inv_w + (eps / amax) / amax);
+    }
+    return rsqrt(mean_sq);
+}
+
 template <uint SIMDS>
 static inline void mng_body(
     device const float *x, device const uchar *w, device const float *z,
@@ -133,27 +195,7 @@ static inline void mng_post_reg(
         v[i] = prod;
         ss += dot(prod, prod);
     }
-    float mean_sq = simd_sum(ss) * inv_w + eps;
-    float inv;
-    if (isfinite(mean_sq) && mean_sq > 1e-30f) {
-        inv = rsqrt(mean_sq);
-    } else {
-        float am = 0.0f;
-        #pragma unroll
-        for (uint i = 0u; i < ITERS; i++) am = max(am, mng_absmax4(v[i]));
-        float amax = simd_max(am);
-        if (amax > 0.0f && isfinite(amax)) {
-            float ss2 = 0.0f;
-            #pragma unroll
-            for (uint i = 0u; i < ITERS; i++) {
-                v[i] /= amax;
-                ss2 += dot(v[i], v[i]);
-            }
-            inv = rsqrt(simd_sum(ss2) * inv_w + (eps / amax) / amax);
-        } else {
-            inv = rsqrt(mean_sq);
-        }
-    }
+    float inv = mng_safe_inv_reg<ITERS>(v, ss, inv_w, eps);
     #pragma unroll
     for (uint i = 0u; i < ITERS; i++) {
         uint col = i * (MNG_LANES * 4u) + (lane << 2u);
@@ -275,4 +317,104 @@ kernel void mng_w4(
     constant uint &width [[buffer(6)]], constant uint &flags [[buffer(7)]],
     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     mng_body<4u>(x, w, z, out, eps, rows, width, flags, tg, tid);
+}
+
+template <uint FLAGS>
+static inline void mng_resid_write4(
+    device const uchar *w, device const uchar *res, device uchar *out,
+    ulong base, uint col, float4 normed, float sc) {
+    float4 y = normed * mng_load_fmt4<(FLAGS >> 2u) & 3u>(w, col);
+    if constexpr ((FLAGS & (1u << 11u)) != 0u) {
+        y += mng_load_fmt4<(FLAGS >> 4u) & 3u>(res, base + col);
+    }
+    if constexpr ((FLAGS & (1u << 12u)) != 0u) y *= sc;
+    mng_store_fmt4<(FLAGS >> 8u) & 3u>(out, base + col, y);
+}
+
+template <uint X_FMT, bool HAS_PRE>
+static inline float4 mng_load_scaled4(device const uchar *x, ulong idx, float pre_scale) {
+    float4 xv = mng_load_fmt4<X_FMT>(x, idx);
+    if constexpr (HAS_PRE) xv *= pre_scale;
+    return xv;
+}
+
+template <uint SIMDS, uint FLAGS, uint SLOTS>
+static inline void mng_resid_body(
+    device const uchar *x, device const uchar *w, device const uchar *res,
+    device const uchar *scalar, device uchar *out, float eps, float pre_scale,
+    uint rows, uint width, uint tg, uint tid) {
+    uint row = tg * SIMDS + (tid >> 5u);
+    if (row >= rows) return;
+    uint lane = tid & 31u;
+    ulong base = ulong(row) * width;
+    float inv_w = 1.0f / float(width);
+    constexpr uint X_FMT = FLAGS & 3u;
+    constexpr bool HAS_PRE = (FLAGS & (1u << 10u)) != 0u;
+    constexpr bool HAS_SC = (FLAGS & (1u << 12u)) != 0u;
+    float sc = HAS_SC ? mng_load_fmt1<(FLAGS >> 6u) & 3u>(scalar) : 1.0f;
+    if constexpr (SLOTS > 0u) {
+        float4 v[SLOTS];
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < SLOTS; i++) {
+            uint col = i * (MNG_LANES * 4u) + (lane << 2u);
+            float4 xv = mng_load_scaled4<X_FMT, HAS_PRE>(x, base + col, pre_scale);
+            v[i] = xv;
+            ss += dot(xv, xv);
+        }
+        float inv = mng_safe_inv_reg<SLOTS>(v, ss, inv_w, eps);
+        #pragma unroll
+        for (uint i = 0u; i < SLOTS; i++) {
+            uint col = i * (MNG_LANES * 4u) + (lane << 2u);
+            mng_resid_write4<FLAGS>(w, res, out, base, col, v[i] * inv, sc);
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
+        float4 xv = mng_load_scaled4<X_FMT, HAS_PRE>(x, base + col, pre_scale);
+        ss += dot(xv, xv);
+    }
+    float mean_sq = simd_sum(ss) * inv_w + eps;
+    float inv = rsqrt(mean_sq);
+    float norm_scale = 0.0f;
+    if (!isfinite(mean_sq) || mean_sq <= 1e-30f) {
+        float am = 0.0f;
+        for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
+            am = max(am, mng_absmax4(mng_load_scaled4<X_FMT, HAS_PRE>(x, base + col, pre_scale)));
+        }
+        float amax = simd_max(am);
+        if (amax > 0.0f && isfinite(amax)) {
+            float ss2 = 0.0f;
+            for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
+                float4 xv = mng_load_scaled4<X_FMT, HAS_PRE>(x, base + col, pre_scale) / amax;
+                ss2 += dot(xv, xv);
+            }
+            norm_scale = amax;
+            inv = rsqrt(simd_sum(ss2) * inv_w + (eps / amax) / amax);
+        }
+    }
+    for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
+        float4 xv = mng_load_scaled4<X_FMT, HAS_PRE>(x, base + col, pre_scale);
+        if (norm_scale != 0.0f) xv /= norm_scale;
+        mng_resid_write4<FLAGS>(w, res, out, base, col, xv * inv, sc);
+    }
+}
+
+#define MNG_RESID_ARGS                                                                       \
+    device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],                \
+    device const uchar *res [[buffer(2)]], device const uchar *scalar [[buffer(3)]],         \
+    device uchar *out [[buffer(4)]], constant float &eps [[buffer(5)]],                      \
+    constant float &pre_scale [[buffer(6)]], constant uint &rows [[buffer(7)]],              \
+    constant uint &width [[buffer(8)]],                                                      \
+    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+
+kernel void mng_resid_w1(MNG_RESID_ARGS) {
+    mng_resid_body<1u, MNG_RESID_FLAGS, MNG_POST_SLOTS>(
+        x, w, res, scalar, out, eps, pre_scale, rows, width, tg, tid);
+}
+
+kernel void mng_resid_w4(MNG_RESID_ARGS) {
+    mng_resid_body<4u, MNG_RESID_FLAGS, MNG_POST_SLOTS>(
+        x, w, res, scalar, out, eps, pre_scale, rows, width, tg, tid);
 }
