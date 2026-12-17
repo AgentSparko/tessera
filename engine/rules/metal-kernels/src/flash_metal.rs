@@ -73,8 +73,7 @@ fn smem_bytes(width: usize, exact: bool) -> usize {
     let (elem, pad) = if exact { (4, 4) } else { (2, 8) };
     let (stride, ps_s, qw) = (width + pad, bk + 4, WARPS / dw);
     let kv = if dbl { 2 * bk } else { kvr } * stride * elem;
-    let ss = if dw > 1 { (dw - 1) * bq * ps_s * 4 } else { 4 };
-    kv + ss + bq * ps_s * elem + (qw * 64 + qw + bq * 2) * 4
+    kv + bq * ps_s * elem + (qw * 64 + qw + bq * 2) * 4
 }
 
 fn slice_source(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usize) {

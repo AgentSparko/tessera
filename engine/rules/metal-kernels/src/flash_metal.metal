@@ -136,7 +136,6 @@ static inline void fm_body(
     uint3 tg,
     uint tid,
     threadgroup E *kv,
-    threadgroup float *ss,
     threadgroup E *ps,
     threadgroup float *diag_s,
     threadgroup uint *rescale_s,
@@ -153,6 +152,7 @@ static inline void fm_body(
     constexpr uint PS_STRIDE = BK + 4u;
     constexpr uint VECS = D / 4u;
     constexpr bool DIRECT_KV = (sizeof(E) == 4u) && (KVFMT == FM_F32);
+    threadgroup float *ss = (threadgroup float *)kv;
 
     uint n_qblk = (queries + BQ - 1u) / BQ;
     uint head = tg.x / n_qblk;
@@ -301,15 +301,21 @@ static inline void fm_body(
                 fm_qk_row<DTILES>(ks + (k8 * 8u) * STRIDE, STRIDE, d_base, q_reg, s[k8]);
             }
         } else {
-            for (uint ko = 0u; ko < BK && k0 + ko < blk_to; ko += KV_ROWS) {
-                uint rows = min(KV_ROWS, BK - ko);
-                fm_stage_rows<E, KVFMT, D, STRIDE>(k_ptr, k0 + ko, rows, blk_to, k_stride, tid, ks);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                uint k8_end = rows >> 3u;
-                for (uint sub = 0u; sub < k8_end; sub++) {
-                    fm_qk_row<DTILES>(ks + (sub * 8u) * STRIDE, STRIDE, d_base, q_reg, s[(ko >> 3u) + sub]);
+            constexpr uint K_CHUNKS = BK / KV_ROWS;
+            constexpr uint SUB_TILES = KV_ROWS / 8u;
+            #pragma unroll
+            for (uint kc = 0u; kc < K_CHUNKS; kc++) {
+                uint ko = kc * KV_ROWS;
+                if (k0 + ko < blk_to) {
+                    fm_stage_rows<E, KVFMT, D, STRIDE>(k_ptr, k0 + ko, KV_ROWS, blk_to, k_stride, tid, ks);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma unroll
+                    for (uint sub = 0u; sub < SUB_TILES; sub++) {
+                        fm_qk_row<DTILES>(
+                            ks + (sub * 8u) * STRIDE, STRIDE, d_base, q_reg, s[kc * SUB_TILES + sub]);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
@@ -386,7 +392,8 @@ static inline void fm_body(
         }
 
         // Diagonal matrix rescale keeps O tiles in matrix registers.
-        bool do_rescale = (D_WARPS > 1u) ? (rescale_s[qg] != 0u) : simd_any(alpha != 1.0f);
+        bool do_rescale = (k0 > blk_from)
+            && ((D_WARPS > 1u) ? (rescale_s[qg] != 0u) : simd_any(alpha != 1.0f));
         if (do_rescale) {
             simdgroup_float8x8 da;
             simdgroup_load(da, my_diag, 8u);
@@ -396,42 +403,48 @@ static inline void fm_body(
             }
         }
 
-        simdgroup_matrix<E, 8, 8> pa[KTILES];
-        #pragma unroll
-        for (uint k8 = 0u; k8 < KTILES; k8++) {
-            simdgroup_load(pa[k8], ps + (qg * 8u) * PS_STRIDE + k8 * 8u, PS_STRIDE);
-        }
-
         if constexpr (DIRECT_KV) {
             device const E *vd = (device const E *)v_ptr;
             #pragma unroll
             for (uint k8 = 0u; k8 < KTILES; k8++) {
                 uint kr0 = k0 + k8 * 8u;
+                simdgroup_matrix<E, 8, 8> pa_tile;
+                simdgroup_load(pa_tile, ps + (qg * 8u) * PS_STRIDE + k8 * 8u, PS_STRIDE);
                 if (kr0 + 8u <= blk_to) {
-                    fm_pv_row<DTILES>(vd + ulong(kr0) * v_stride, v_stride, d_base, pa[k8], o);
+                    fm_pv_row<DTILES>(vd + ulong(kr0) * v_stride, v_stride, d_base, pa_tile, o);
                 } else if (kr0 < blk_to) {
                     fm_stage_rows<E, KVFMT, D, STRIDE>(v_ptr, kr0, 8u, blk_to, v_stride, tid, vs);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    fm_pv_row<DTILES>(vs, STRIDE, d_base, pa[k8], o);
+                    fm_pv_row<DTILES>(vs, STRIDE, d_base, pa_tile, o);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
         } else if constexpr (DOUBLE_KV) {
             #pragma unroll
             for (uint k8 = 0u; k8 < KTILES; k8++) {
-                fm_pv_row<DTILES>(vs + (k8 * 8u) * STRIDE, STRIDE, d_base, pa[k8], o);
+                simdgroup_matrix<E, 8, 8> pa_tile;
+                simdgroup_load(pa_tile, ps + (qg * 8u) * PS_STRIDE + k8 * 8u, PS_STRIDE);
+                fm_pv_row<DTILES>(vs + (k8 * 8u) * STRIDE, STRIDE, d_base, pa_tile, o);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            for (uint ko = 0u; ko < BK && k0 + ko < blk_to; ko += KV_ROWS) {
-                uint rows = min(KV_ROWS, BK - ko);
-                fm_stage_rows<E, KVFMT, D, STRIDE>(v_ptr, k0 + ko, rows, blk_to, v_stride, tid, vs);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                uint k8_end = rows >> 3u;
-                for (uint sub = 0u; sub < k8_end; sub++) {
-                    fm_pv_row<DTILES>(vs + (sub * 8u) * STRIDE, STRIDE, d_base, pa[(ko >> 3u) + sub], o);
+            constexpr uint K_CHUNKS = BK / KV_ROWS;
+            constexpr uint SUB_TILES = KV_ROWS / 8u;
+            #pragma unroll
+            for (uint kc = 0u; kc < K_CHUNKS; kc++) {
+                uint ko = kc * KV_ROWS;
+                if (k0 + ko < blk_to) {
+                    fm_stage_rows<E, KVFMT, D, STRIDE>(v_ptr, k0 + ko, KV_ROWS, blk_to, v_stride, tid, vs);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma unroll
+                    for (uint sub = 0u; sub < SUB_TILES; sub++) {
+                        simdgroup_matrix<E, 8, 8> pa_tile;
+                        simdgroup_load(
+                            pa_tile, ps + (qg * 8u) * PS_STRIDE + (kc * SUB_TILES + sub) * 8u, PS_STRIDE);
+                        fm_pv_row<DTILES>(vs + (sub * 8u) * STRIDE, STRIDE, d_base, pa_tile, o);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -486,7 +499,6 @@ static inline void fm_body(
         constexpr uint PS_S = (BK) + 4u;                                                     \
         constexpr uint QW = FM_WARPS / (DW);                                                 \
         threadgroup E kv[((DBL) ? (2u * (BK)) : (KVR)) * STRIDE];                            \
-        threadgroup float ss[((DW) > 1u) ? (((DW) - 1u) * (BQ) * PS_S) : 1u];                \
         threadgroup E ps[(BQ) * PS_S];                                                       \
         threadgroup float diag_s[QW * 64u];                                                  \
         threadgroup uint rescale_s[QW];                                                      \
@@ -495,7 +507,7 @@ static inline void fm_body(
         fm_body<D, BQ, BK, DW, KVR, DBL, E, QFMT, KVFMT, OFMT>(                              \
             q, k_buf, v_buf, out, scale, queries, keys, past, heads, kv_heads,               \
             back, ahead, q_stride, q_col, k_stride, k_col, v_stride, v_col,                  \
-            tg, tid, kv, ss, ps, diag_s, rescale_s, from_s, to_s);                           \
+            tg, tid, kv, ps, diag_s, rescale_s, from_s, to_s);                               \
     }
 
 #define FM_HALF_SET(D, BQ, BK, DW, KVR, DBL)                                                 \
