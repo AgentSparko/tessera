@@ -10,6 +10,111 @@ use tessera_lower::{
 
 const WIDE: usize = 4;
 
+/// Wide per-head RMS inverse scale and first quad.
+#[derive(Group)]
+pub(crate) struct WideRms {
+    pub(crate) inv: f32,
+    pub(crate) v0: f32,
+    pub(crate) v1: f32,
+    pub(crate) v2: f32,
+    pub(crate) v3: f32,
+}
+
+/// Computes wide per-head RMS scale and caches single-pass quad.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wide_rms(
+    #[form(x_form)] x: Buf<Dyn>,
+    base: u64,
+    head_dim: u32,
+    eps: f32,
+    #[build] lanes: u32,
+    #[build] single_pass: bool,
+    #[build] x_form: &'static dyn Stored,
+) -> WideRms {
+    let l = lane();
+    let mut first = F32x4::new(0.0, 0.0, 0.0, 0.0);
+    let mut sq = 0.0f32;
+    if single_pass {
+        let col = l * 4u32;
+        if col < head_dim {
+            first = x.load4(base + col as u64);
+            sq = (first.x * first.x + first.y * first.y) + (first.z * first.z + first.w * first.w);
+        }
+    } else {
+        let stride = lanes * 4u32;
+        for col in (l * 4u32..head_dim).by(stride) {
+            let v = x.load4(base + col as u64);
+            sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+    }
+    sq = sum32(sq);
+    let inv = rsqrt(sq / head_dim as f32 + eps);
+    WideRms {
+        inv,
+        v0: first.x,
+        v1: first.y,
+        v2: first.z,
+        v3: first.w,
+    }
+}
+
+/// Applies adjacent-pair table rotation to a quad.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn table_rot4(
+    #[form(c_form)] cos: Buf<Dyn>,
+    #[form(s_form)] sin: Buf<Dyn>,
+    tbase: u64,
+    a0: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    #[build] c_form: &'static dyn Stored,
+    #[build] s_form: &'static dyn Stored,
+) -> F32x4 {
+    let c = cos.load4(tbase);
+    let s = sin.load4(tbase);
+    F32x4::new(
+        a0 * c.x + a1 * s.x,
+        a1 * c.y + a0 * s.y,
+        a2 * c.z + a3 * s.z,
+        a3 * c.w + a2 * s.w,
+    )
+}
+
+/// Normalizes and table-rotates one quad at `col`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn norm_table4(
+    #[form(c_form)] cos: Buf<Dyn>,
+    #[form(s_form)] sin: Buf<Dyn>,
+    #[form(w_form)] w: Buf<Dyn>,
+    tbase: u64,
+    col: u32,
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+    inv: f32,
+    #[build] c_form: &'static dyn Stored,
+    #[build] s_form: &'static dyn Stored,
+    #[build] w_form: &'static dyn Stored,
+) -> F32x4 {
+    let nw = w.load4(col as u64);
+    table_rot4(
+        cos,
+        sin,
+        tbase + col as u64,
+        v0 * inv * nw.x,
+        v1 * inv * nw.y,
+        v2 * inv * nw.z,
+        v3 * inv * nw.w,
+        c_form,
+        s_form,
+    )
+}
+
 /// Applies per-head RMS norm and adjacent-pair table RoPE.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
@@ -41,58 +146,27 @@ fn norm_rope(
     let tbase = tok as u64 * head_dim as u64;
     let l = lane();
     if wide {
+        let rms = wide_rms(x, base, head_dim, eps, lanes, single_pass, x_form);
         if single_pass {
             let col = l * 4u32;
-            let mut v = F32x4::new(0.0, 0.0, 0.0, 0.0);
             if col < head_dim {
-                v = x.load4(base + col as u64);
-            }
-            let mut sq = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-            sq = sum32(sq);
-            let inv = rsqrt(sq / head_dim as f32 + eps);
-            if col < head_dim {
-                let nw = w.load4(col as u64);
-                let a0 = v.x * inv * nw.x;
-                let a1 = v.y * inv * nw.y;
-                let a2 = v.z * inv * nw.z;
-                let a3 = v.w * inv * nw.w;
-                let c = cos.load4(tbase + col as u64);
-                let s = sin.load4(tbase + col as u64);
                 out.store4(
                     base + col as u64,
-                    F32x4::new(
-                        a0 * c.x + a1 * s.x,
-                        a1 * c.y + a0 * s.y,
-                        a2 * c.z + a3 * s.z,
-                        a3 * c.w + a2 * s.w,
+                    norm_table4(
+                        cos, sin, w, tbase, col, rms.v0, rms.v1, rms.v2, rms.v3, rms.inv, c_form,
+                        s_form, w_form,
                     ),
                 );
             }
         } else {
             let stride = lanes * 4u32;
-            let mut sq = 0.0f32;
             for col in (l * 4u32..head_dim).by(stride) {
                 let v = x.load4(base + col as u64);
-                sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-            }
-            sq = sum32(sq);
-            let inv = rsqrt(sq / head_dim as f32 + eps);
-            for col in (l * 4u32..head_dim).by(stride) {
-                let v = x.load4(base + col as u64);
-                let nw = w.load4(col as u64);
-                let a0 = v.x * inv * nw.x;
-                let a1 = v.y * inv * nw.y;
-                let a2 = v.z * inv * nw.z;
-                let a3 = v.w * inv * nw.w;
-                let c = cos.load4(tbase + col as u64);
-                let s = sin.load4(tbase + col as u64);
                 out.store4(
                     base + col as u64,
-                    F32x4::new(
-                        a0 * c.x + a1 * s.x,
-                        a1 * c.y + a0 * s.y,
-                        a2 * c.z + a3 * s.z,
-                        a3 * c.w + a2 * s.w,
+                    norm_table4(
+                        cos, sin, w, tbase, col, v.x, v.y, v.z, v.w, rms.inv, c_form, s_form,
+                        w_form,
                     ),
                 );
             }
@@ -149,16 +223,9 @@ fn plain_rope(
     let tbase = tok as u64 * head_dim as u64 + col as u64;
     if wide {
         let v = x.load4(base);
-        let c = cos.load4(tbase);
-        let s = sin.load4(tbase);
         out.store4(
             base,
-            F32x4::new(
-                v.x * c.x + v.y * s.x,
-                v.y * c.y + v.x * s.y,
-                v.z * c.z + v.w * s.z,
-                v.w * c.w + v.z * s.w,
-            ),
+            table_rot4(cos, sin, tbase, v.x, v.y, v.z, v.w, c_form, s_form),
         );
     } else {
         let v0 = x[base];

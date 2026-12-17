@@ -213,6 +213,23 @@ TESSERA_FN void store_f32_vec(typename Local<LOCAL_BF16>::type* dst_r, u32 j, fl
     }
 }
 
+// Unpacks FP8 blocks and tail elements into `dst_r`.
+template <bool LOCAL_BF16, typename LoadBlk, typename LoadTail>
+TESSERA_FN void unpack_fp8_rank(typename Local<LOCAL_BF16>::type* dst_r, u32 n, bool dst_aligned,
+                                u32 tid, u32 stride, LoadBlk load_blk, LoadTail load_tail) {
+    u32 n_chunks = n >> 10;
+    u32 n_blks = n_chunks << 6;
+    for (u32 j = tid; j < n_blks; j += stride) {
+        float4 v0, v1, v2, v3;
+        prim::unpack_fp8_blk(load_blk(j), v0, v1, v2, v3);
+        store_local16<LOCAL_BF16>(dst_r, j, dst_aligned, v0, v1, v2, v3);
+    }
+    u32 base = n_chunks << 10;
+    for (u32 i = tid; i < n - base; i += stride) {
+        dst_r[base + i] = load_tail(base, i);
+    }
+}
+
 // Copies local rank data directly with wire rounding.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void copy_self_one(const typename Local<LOCAL_BF16>::type* src_r,
@@ -221,16 +238,14 @@ TESSERA_FN void copy_self_one(const typename Local<LOCAL_BF16>::type* src_r,
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     if constexpr (W == Wire::Fp8) {
-        u32 n_chunks = n >> 10;
-        u32 n_blks = n_chunks << 6;
-        for (u32 j = tid; j < n_blks; j += stride) {
-            float4 v0, v1, v2, v3;
-            load_local16<LOCAL_BF16>(src_r, j, src_aligned, v0, v1, v2, v3);
-            prim::unpack_fp8_blk(pack_fp8_16(v0, v1, v2, v3), v0, v1, v2, v3);
-            store_local16<LOCAL_BF16>(dst_r, j, dst_aligned, v0, v1, v2, v3);
-        }
-        u32 base = n_chunks << 10;
-        for (u32 i = tid; i < n - base; i += stride) dst_r[base + i] = src_r[base + i];
+        unpack_fp8_rank<LOCAL_BF16>(
+            dst_r, n, dst_aligned, tid, stride,
+            [&](u32 j) {
+                float4 v0, v1, v2, v3;
+                load_local16<LOCAL_BF16>(src_r, j, src_aligned, v0, v1, v2, v3);
+                return pack_fp8_16(v0, v1, v2, v3);
+            },
+            [&](u32 base, u32 i) { return src_r[base + i]; });
     } else if constexpr (LOCAL_BF16) {
         u32 v8 = (src_aligned && dst_aligned) ? (n >> 3) : 0u;
         for (u32 j = tid; j < v8; j += stride) {

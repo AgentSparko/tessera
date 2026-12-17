@@ -7,7 +7,9 @@ use tessera_lower::{
     Arg, Draft, Extent, Home, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-use crate::table_rope::{peel_reshapes, rope_cost, rope_fits, rope_stride};
+use crate::table_rope::{
+    peel_reshapes, rope_cost, rope_fits, rope_stride, wide_rms, wide_rms_inline,
+};
 
 const WIDE: usize = 4;
 
@@ -104,20 +106,10 @@ fn axes_rope_kernel(
         let p1 = pos1[tok as u64] as f32;
         let p2 = pos2[tok as u64] as f32;
         if wide {
+            let rms = wide_rms(x, base, head_dim, eps, lanes, single_pass, x_form);
             let stride = lanes * 4u32;
-            let mut first = F32x4::new(0.0, 0.0, 0.0, 0.0);
-            let mut sq = 0.0f32;
             for col in (l * 4u32..head_dim).by(stride) {
-                let v = x.load4(base + col as u64);
-                if single_pass {
-                    first = v;
-                }
-                sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
-            }
-            sq = sum32(sq);
-            let inv = rsqrt(sq / head_dim as f32 + eps);
-            for col in (l * 4u32..head_dim).by(stride) {
-                let mut v = first;
+                let mut v = F32x4::new(rms.v0, rms.v1, rms.v2, rms.v3);
                 if !single_pass {
                     v = x.load4(base + col as u64);
                 }
@@ -125,10 +117,10 @@ fn axes_rope_kernel(
                 out.store4(
                     base + col as u64,
                     rot4(
-                        v.x * inv * nw.x,
-                        v.y * inv * nw.y,
-                        v.z * inv * nw.z,
-                        v.w * inv * nw.w,
+                        v.x * rms.inv * nw.x,
+                        v.y * rms.inv * nw.y,
+                        v.z * rms.inv * nw.z,
+                        v.w * rms.inv * nw.w,
                         p0,
                         p1,
                         p2,

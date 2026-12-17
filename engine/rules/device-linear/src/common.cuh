@@ -380,57 +380,46 @@ static __device__ __forceinline__ void fg_mx64_load_sw256(
     matmul::cp_commit();
 }
 
+template <bool BRANCHLESS = false>
 static __device__ __forceinline__ void fg_mx64_quant_x(
     u32 (*sx)[36], u32* sxs, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
     u32 xr = tid >> 5u, qb = (tid >> 3u) & 3u, sub = tid & 7u;
     u32 xcol = (qb << 3u) + sub, k_col = k_st + (xcol << 2u);
-#pragma unroll
-    for (u32 dr = 0u; dr < 64u; dr += 8u) {
-        if (dr >= 32u && r0 + 32u >= m) break;
-        u32 r = dr + xr;
-        if (r0 + r < m) {
-            float4 v = mma::load_x4(x + u64(r0 + r) * k + k_col);
-            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
-            float inv;
-            u32 e = mma::mx_scale(amax, inv);
-            u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
-            u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
-            sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
-            if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = u8(e);
-        } else {
-            sx[r][xcol] = 0u;
-            if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = 0u;
-        }
-    }
-}
-
-static __device__ __forceinline__ void fg_mx64_quant_dbuf(
-    u32 (*sx)[36], u32* sxs, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
-    u32 xr = tid >> 5u, qb = (tid >> 3u) & 3u, sub = tid & 7u;
-    u32 xcol = (qb << 3u) + sub, k_col = k_st + (xcol << 2u);
+    auto quant_vec = [&](u32 r, float4 v) {
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
+        float inv;
+        u32 e = mma::mx_scale(amax, inv);
+        u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+        u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
+        sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
+        if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = u8(e);
+    };
     auto quant_half = [&](u32 base_dr) {
 #pragma unroll
         for (u32 dr = 0u; dr < 32u; dr += 8u) {
             u32 r = base_dr + dr + xr;
-            float4 v = (r0 + r < m) ? mma::load_x4(x + u64(r0 + r) * k + k_col)
-                                    : make_float4(0.f, 0.f, 0.f, 0.f);
-            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u));
-            float inv;
-            u32 e = mma::mx_scale(amax, inv);
-            u16 p0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
-            u16 p1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
-            sx[r][xcol] = u32(p0) | (u32(p1) << 16u);
-            if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = u8(e);
+            if constexpr (BRANCHLESS) {
+                float4 v = (r0 + r < m) ? mma::load_x4(x + u64(r0 + r) * k + k_col)
+                                        : make_float4(0.f, 0.f, 0.f, 0.f);
+                quant_vec(r, v);
+            } else if (r0 + r < m) {
+                quant_vec(r, mma::load_x4(x + u64(r0 + r) * k + k_col));
+            } else {
+                sx[r][xcol] = 0u;
+                if (sub == 0u) reinterpret_cast<u8*>(&sxs[r])[qb] = 0u;
+            }
         }
     };
     quant_half(0u);
     if (r0 + 32u < m) quant_half(32u);
+}
+
+static __device__ __forceinline__ void fg_mx64_quant_dbuf(
+    u32 (*sx)[36], u32* sxs, const mma::x_t* x, u32 m, u32 k, u32 r0, u32 k_st, u32 tid) {
+    fg_mx64_quant_x<true>(sx, sxs, x, m, k, r0, k_st, tid);
 }
 #else
 struct alignas(16) fg_mx64_smem {

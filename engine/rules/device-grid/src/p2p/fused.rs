@@ -288,6 +288,56 @@ pub(crate) fn hc_post_fusable(a: &HcPostSum) -> bool {
         && hyper_len <= u32::MAX as usize
 }
 
+/// Plans and launches a single-CTA fused all-reduce consumer.
+#[allow(clippy::too_many_arguments)]
+fn launch_fused_one<D>(
+    p: &mut P2p<D>,
+    kernel: Option<<D as Device>::Kernel>,
+    fused_id: u64,
+    len: usize,
+    io_bf16: bool,
+    wire: DType,
+    push_args: impl FnOnce(&mut KernelArgs),
+) -> Result<bool, Error>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+{
+    let wbytes = super::wire_bytes(len, wire);
+    if wbytes > super::wire_chunk(wire) {
+        return Ok(false);
+    }
+    let Some(kernel) = kernel else {
+        return Ok(false);
+    };
+    let bytes = len * if io_bf16 { 2 } else { 4 };
+    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1))?;
+    // The fused consumer is one CTA, so one-shot qualifies.
+    if sched & 7 != 4 || grid != 1 {
+        return Ok(false);
+    }
+    let sched = if io_bf16 {
+        sched | SCHED_IO_BF16
+    } else {
+        sched
+    };
+    let mut args = KernelArgs::new();
+    args.device_ptr(p.areas.device_ptr())
+        .device_ptr(p.counters.device_ptr())
+        .device_ptr(p.fault.device_ptr())
+        .device_ptr(p.seq.device_ptr());
+    push_args(&mut args);
+    report_fused(
+        &mut p.seen_paths,
+        p.rank,
+        fused_id,
+        io_bf16,
+        wire,
+        len as u32,
+    );
+    p.finish_launch(&kernel, sched, 1, args)?;
+    Ok(true)
+}
+
 /// Queues fused all-reduce plus add and RMS norm, or declines.
 pub(super) fn launch_sum_add_norm<D>(p: &mut P2p<D>, a: AddNorm) -> Result<bool, Error>
 where
@@ -318,48 +368,18 @@ where
     if overlaps(a.out) || a.save.is_some_and(overlaps) {
         return Ok(false);
     }
-    let wbytes = super::wire_bytes(len, a.wire);
-    if wbytes > super::wire_chunk(a.wire) {
-        return Ok(false);
-    }
-    let Some(kernel) = fused_by_wire(&p.sum_norm_kernel, &p.sum_norm_bf16_kernel, a.wire).cloned()
-    else {
-        return Ok(false);
-    };
-    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1))?;
-    // The fused consumer is one CTA, so one-shot qualifies.
-    if sched & 7 != 4 || grid != 1 {
-        return Ok(false);
-    }
-    let sched = if a.io_bf16 {
-        sched | SCHED_IO_BF16
-    } else {
-        sched
-    };
-    let mut args = KernelArgs::new();
-    args.device_ptr(p.areas.device_ptr())
-        .device_ptr(p.counters.device_ptr())
-        .device_ptr(p.fault.device_ptr())
-        .device_ptr(p.seq.device_ptr())
-        .u64(a.from)
-        .u64(a.resid)
-        .u64(a.weight)
-        .u64(a.out)
-        .u64(a.save.unwrap_or(0))
-        .u32(a.rows as u32)
-        .u32(a.width as u32)
-        .u32(a.eps.to_bits())
-        .u32(u32::from(a.w_bf16));
-    report_fused(
-        &mut p.seen_paths,
-        p.rank,
-        FUSED_ADD_NORM,
-        a.io_bf16,
-        a.wire,
-        len as u32,
-    );
-    p.finish_launch(&kernel, sched, 1, args)?;
-    Ok(true)
+    let kernel = fused_by_wire(&p.sum_norm_kernel, &p.sum_norm_bf16_kernel, a.wire).cloned();
+    launch_fused_one(p, kernel, FUSED_ADD_NORM, len, a.io_bf16, a.wire, |args| {
+        args.u64(a.from)
+            .u64(a.resid)
+            .u64(a.weight)
+            .u64(a.out)
+            .u64(a.save.unwrap_or(0))
+            .u32(a.rows as u32)
+            .u32(a.width as u32)
+            .u32(a.eps.to_bits())
+            .u32(u32::from(a.w_bf16));
+    })
 }
 
 /// Queues the fused all-reduce + hyper-connection post-mix, or declines.
@@ -373,45 +393,15 @@ where
     let Some(len) = a.rows.checked_mul(a.hidden) else {
         return Ok(false);
     };
-    let bytes = len * if a.io_bf16 { 2 } else { 4 };
-    let wbytes = super::wire_bytes(len, a.wire);
-    if wbytes > super::wire_chunk(a.wire) {
-        return Ok(false);
-    }
-    let Some(kernel) = fused_by_wire(&p.hc_post_kernel, &p.hc_post_bf16_kernel, a.wire).cloned()
-    else {
-        return Ok(false);
-    };
-    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1))?;
-    if sched & 7 != 4 || grid != 1 {
-        return Ok(false);
-    }
-    let sched = if a.io_bf16 {
-        sched | SCHED_IO_BF16
-    } else {
-        sched
-    };
-    let mut args = KernelArgs::new();
-    args.device_ptr(p.areas.device_ptr())
-        .device_ptr(p.counters.device_ptr())
-        .device_ptr(p.fault.device_ptr())
-        .device_ptr(p.seq.device_ptr())
-        .u64(a.from)
-        .u64(a.hyper)
-        .u64(a.inj)
-        .u64(a.out)
-        .u32(a.rows as u32)
-        .u32(a.hc as u32)
-        .u32(a.hidden as u32)
-        .u32(u32::from(a.flags));
-    report_fused(
-        &mut p.seen_paths,
-        p.rank,
-        FUSED_HC_POST,
-        a.io_bf16,
-        a.wire,
-        len as u32,
-    );
-    p.finish_launch(&kernel, sched, 1, args)?;
-    Ok(true)
+    let kernel = fused_by_wire(&p.hc_post_kernel, &p.hc_post_bf16_kernel, a.wire).cloned();
+    launch_fused_one(p, kernel, FUSED_HC_POST, len, a.io_bf16, a.wire, |args| {
+        args.u64(a.from)
+            .u64(a.hyper)
+            .u64(a.inj)
+            .u64(a.out)
+            .u32(a.rows as u32)
+            .u32(a.hc as u32)
+            .u32(a.hidden as u32)
+            .u32(u32::from(a.flags));
+    })
 }

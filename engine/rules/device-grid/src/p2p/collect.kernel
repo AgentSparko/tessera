@@ -523,6 +523,40 @@ TESSERA_FN bool rs_push_chunk(const u64* areas, u32* counters, u32* ci, u64 mine
     return true;
 }
 
+TESSERA_FN void signal_peers_meta(const u64* areas, u32* ci, u64 seq, u32 me, u32 nr, bool pow2,
+                                  u64 my_meta) {
+    if (last_cta<true>(ci + 0) && prim::leader_thread()) {
+        for (u32 k = nr - 1u; k >= 1u; k--) {
+            u32 dst_r = peer_of(me, k, nr, pow2);
+            prim::store_release_sys(size_of(areas[dst_r], seq, me, nr), my_meta);
+            prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
+        }
+    }
+}
+
+template <typename OnPeer>
+TESSERA_FN bool recv_peers_meta(u64 mine, u64 seq, u32 me, u32 nr, u64 deadline, u32* fault,
+                                int* stop, prim::Timing* tm, OnPeer on_peer) {
+    u32 done = 1u << me;
+    u32 full = (1u << nr) - 1u;
+    bool first = true;
+    while (done != full) {
+        u32 mask = 0u;
+        if (!wait_any_peers<false>(mine, seq, nr, done, false, deadline, fault, stop, mask))
+            return false;
+        if (first && prim::leader()) prim::timing_mark(tm);
+        first = false;
+        done |= mask;
+        for (u32 r = 0u; r < nr; r++) {
+            if (mask & (1u << r)) {
+                u64 pmeta = prim::load_acquire_sys(size_of(mine, seq, r, nr));
+                on_peer(r, u32(pmeta), u32(pmeta >> 32));
+            }
+        }
+    }
+    return true;
+}
+
 template <Wire W>
 TESSERA_FN bool gr_push_chunk(const u64* areas, u32* counters, u32* ci, u64 mine, u64 seq, u32 me,
                               u32 nr, bool pow2, u64 src_chunk, u64 to_ptr, u32 n,
@@ -546,33 +580,13 @@ TESSERA_FN bool gr_push_chunk(const u64* areas, u32* counters, u32* ci, u64 mine
         }
         if (k > 1u) local_grid_barrier(ci + 2u + k, barrier_gen(counters, seq, k), seq);
     }
-    if (last_cta<true>(ci + 0) && prim::leader_thread()) {
-        for (u32 k = nr - 1u; k >= 1u; k--) {
-            u32 dst_r = peer_of(me, k, nr, pow2);
-            prim::store_release_sys(size_of(areas[dst_r], seq, me, nr), my_meta);
-            prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
-        }
-    }
-    u32 done = 1u << me;
-    u32 full = (1u << nr) - 1u;
-    bool first = true;
-    while (done != full) {
-        u32 mask = 0u;
-        if (!wait_any_peers(mine, seq, nr, done, false, deadline, fault, stop, mask)) return false;
-        if (first && prim::leader()) prim::timing_mark(tm);
-        first = false;
-        done |= mask;
-        for (u32 r = 0u; r < nr; r++) {
-            if (mask & (1u << r)) {
-                u64 pmeta = prim::load_acquire_sys(size_of(mine, seq, r, nr));
-                u32 rn = u32(pmeta);
-                u32 rdst = u32(pmeta >> 32);
-                copy_gathered<W>(mine, seq, r, me, nr, src_chunk, io_off(to_ptr, rdst, io_bf16),
-                                 rn, blocks, al_src, io_bf16);
-            }
-        }
-    }
-    return true;
+    signal_peers_meta(areas, ci, seq, me, nr, pow2, my_meta);
+    return recv_peers_meta(mine, seq, me, nr, deadline, fault, stop, tm,
+                           [&](u32 r, u32 rn, u32 rdst) {
+                               copy_gathered<W>(mine, seq, r, me, nr, src_chunk,
+                                                io_off(to_ptr, rdst, io_bf16), rn, blocks, al_src,
+                                                io_bf16);
+                           });
 }
 #endif
 
@@ -807,37 +821,15 @@ TESSERA_FN bool gather_push(const u64* areas, u32* counters, u32* ci, u64 mine, 
         write_slice<W>(areas[dst_r], seq, me, nr, src_chunk, n, lo4, hi4, al_src, io_bf16);
         if (k > 1u) local_grid_barrier(ci + 2u + k, barrier_gen(counters, seq, k), seq);
     }
-    if (last_cta<true>(ci + 0) && prim::leader_thread()) {
-        for (u32 k = nr - 1u; k >= 1u; k--) {
-            u32 dst_r = peer_of(me, k, nr, pow2);
-            prim::store_release_sys(size_of(areas[dst_r], seq, me, nr), my_meta);
-            prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
-        }
-    }
+    signal_peers_meta(areas, ci, seq, me, nr, pow2, my_meta);
     gather_copy(src_chunk, io_off(to_ptr, u64(r0) * cols + my_off, io_bf16), local_w, cols, r_cnt,
                 true, io_bf16, first, stride);
-    u32 done = 1u << me;
-    u32 full = (1u << nr) - 1u;
-    bool first_rx = true;
-    while (done != full) {
-        u32 mask = 0u;
-        if (!wait_any_peers<false>(mine, seq, nr, done, false, deadline, fault, stop, mask))
-            return false;
-        if (first_rx && prim::leader()) prim::timing_mark(tm);
-        first_rx = false;
-        done |= mask;
-        for (u32 r = 0u; r < nr; r++) {
-            if (mask & (1u << r)) {
-                u64 pmeta = prim::load_acquire_sys(size_of(mine, seq, r, nr));
-                u32 rk_w = u32(pmeta);
-                u32 roff = u32(pmeta >> 32);
-                gather_copy(mine + slot_off(seq, r, nr),
-                            io_off(to_ptr, u64(r0) * cols + roff, io_bf16), rk_w, cols, r_cnt,
-                            false, io_bf16, first, stride);
-            }
-        }
-    }
-    return true;
+    return recv_peers_meta(mine, seq, me, nr, deadline, fault, stop, tm,
+                           [&](u32 r, u32 rk_w, u32 roff) {
+                               gather_copy(mine + slot_off(seq, r, nr),
+                                           io_off(to_ptr, u64(r0) * cols + roff, io_bf16), rk_w,
+                                           cols, r_cnt, false, io_bf16, first, stride);
+                           });
 }
 #endif
 
