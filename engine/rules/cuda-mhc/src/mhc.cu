@@ -342,18 +342,16 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
 }
 
 template <u32 RB>
-static __device__ __forceinline__ void mhc_rms_proj_rb(
-    const void* x, const void* w, const void* scale, const void* base, void* out,
-    u32 rows, u32 k, float eps, u32 mask, float (&sm_d)[16][8], float (&sm_s)[16][8]) {
-    u32 r0 = blockIdx.x * RB, col = blockIdx.y;
-    if (r0 >= rows || col >= 24u) return;
+static __device__ __forceinline__ void mhc_rms_proj_accum(
+    const void* x, const void* w, u32 r0, u32 rows, u32 col, u32 k, u32 c0, u32 c1,
+    u32 xb, u32 wb, float (&sm_d)[16][8], float (&sm_s)[16][8]) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 xb = mask & 1u, wb = (mask >> 1u) & 1u, sc_b = (mask >> 2u) & 1u, bs_b = (mask >> 3u) & 1u, ob = (mask >> 4u) & 1u;
     u64 w_base = u64(col) * u64(k);
     float dot[RB], sq[RB];
 #pragma unroll
     for (u32 j = 0u; j < RB; j++) { dot[j] = 0.0f; sq[j] = 0.0f; }
-    for (u32 i = tid << 3u; i < k; i += 256u << 3u) {
+    for (u32 idx = c0 + tid; idx < c1; idx += 256u) {
+        u32 i = idx << 3u;
         float4 w0, w1;
         if (wb != 0u) {
             uint4 wu = __ldcs(reinterpret_cast<const uint4*>(static_cast<const u16*>(w) + w_base + u64(i)));
@@ -395,17 +393,39 @@ static __device__ __forceinline__ void mhc_rms_proj_rb(
         if (lane == 0u) { sm_d[j][warp] = d; sm_s[j][warp] = s; }
     }
     __syncthreads();
+}
+
+static __device__ __forceinline__ void mhc_rms_proj_warp_sum(
+    const float (&sm_d)[16][8], const float (&sm_s)[16][8], u32 row_idx, float& dt, float& st) {
+    dt = 0.0f; st = 0.0f;
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) { dt += sm_d[row_idx][i]; st += sm_s[row_idx][i]; }
+}
+
+static __device__ __forceinline__ void mhc_rms_proj_store(
+    void* out, const void* scale, const void* base, u32 row, u32 col, u32 k, float eps,
+    float dt, float st, u32 mask) {
+    float inv = rsqrtf(st / float(k) + eps);
+    u32 si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
+    float sv = mhc_load_f(scale, u64(si), (mask >> 2u) & 1u);
+    float bv = mhc_load_f(base, u64(col), (mask >> 3u) & 1u);
+    mhc_store_f(out, u64(row) * 24ull + u64(col), fmaf(dt * inv, sv, bv), (mask >> 4u) & 1u);
+}
+
+template <u32 RB>
+static __device__ __forceinline__ void mhc_rms_proj_rb(
+    const void* x, const void* w, const void* scale, const void* base, void* out,
+    u32 rows, u32 k, float eps, u32 mask, float (&sm_d)[16][8], float (&sm_s)[16][8]) {
+    u32 r0 = blockIdx.x * RB, col = blockIdx.y;
+    if (r0 >= rows || col >= 24u) return;
+    mhc_rms_proj_accum<RB>(x, w, r0, rows, col, k, 0u, k >> 3u, mask & 1u, (mask >> 1u) & 1u, sm_d, sm_s);
+    u32 tid = threadIdx.x;
     if (tid < RB) {
         u32 row = r0 + tid;
         if (row < rows) {
-            float dt = 0.0f, st = 0.0f;
-#pragma unroll
-            for (u32 i = 0u; i < 8u; i++) { dt += sm_d[tid][i]; st += sm_s[tid][i]; }
-            float inv = rsqrtf(st / float(k) + eps);
-            u32 si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
-            float sv = mhc_load_f(scale, u64(si), sc_b);
-            float bv = mhc_load_f(base, u64(col), bs_b);
-            mhc_store_f(out, u64(row) * 24ull + u64(col), fmaf(dt * inv, sv, bv), ob);
+            float dt, st;
+            mhc_rms_proj_warp_sum(sm_d, sm_s, tid, dt, st);
+            mhc_rms_proj_store(out, scale, base, row, col, k, eps, dt, st, mask);
         }
     }
 }
@@ -429,61 +449,13 @@ static __device__ __forceinline__ void mhc_rms_proj_sk_rb(
     float (&sm_d)[16][8], float (&sm_s)[16][8], u32& is_last) {
     u32 sp = blockIdx.x, col = blockIdx.y;
     if (sp >= ks || col >= 24u) return;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 xb = mask & 1u, wb = (mask >> 1u) & 1u, sc_b = (mask >> 2u) & 1u, bs_b = (mask >> 3u) & 1u, ob = (mask >> 4u) & 1u;
-    u64 w_base = u64(col) * u64(k);
-    u32 k8 = k >> 3u;
+    u32 tid = threadIdx.x, k8 = k >> 3u;
     u32 c0 = static_cast<u32>((u64(k8) * sp) / ks), c1 = static_cast<u32>((u64(k8) * (sp + 1u)) / ks);
-    float dot[RB], sq[RB];
-#pragma unroll
-    for (u32 j = 0u; j < RB; j++) { dot[j] = 0.0f; sq[j] = 0.0f; }
-    for (u32 idx = c0 + tid; idx < c1; idx += 256u) {
-        u32 i = idx << 3u;
-        float4 w0, w1;
-        if (wb != 0u) {
-            uint4 wu = __ldcs(reinterpret_cast<const uint4*>(static_cast<const u16*>(w) + w_base + u64(i)));
-            w0 = mhc_u2_f4(wu.x, wu.y); w1 = mhc_u2_f4(wu.z, wu.w);
-        } else {
-            const float* wp = static_cast<const float*>(w) + w_base + u64(i);
-            w0 = __ldcs(reinterpret_cast<const float4*>(wp));
-            w1 = __ldcs(reinterpret_cast<const float4*>(wp + 4u));
-        }
-#pragma unroll
-        for (u32 j = 0u; j < RB; j++) {
-            if (j < rows) {
-                float4 x0, x1;
-                u64 x_base = u64(j) * u64(k) + u64(i);
-                if (xb != 0u) {
-                    uint4 xu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(x) + x_base);
-                    x0 = mhc_u2_f4(xu.x, xu.y); x1 = mhc_u2_f4(xu.z, xu.w);
-                } else {
-                    const float* xp = static_cast<const float*>(x) + x_base;
-                    x0 = *reinterpret_cast<const float4*>(xp);
-                    x1 = *reinterpret_cast<const float4*>(xp + 4u);
-                }
-                dot[j] = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, fmaf(x0.z, w0.z, fmaf(x0.w, w0.w, dot[j]))));
-                dot[j] = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, fmaf(x1.z, w1.z, fmaf(x1.w, w1.w, dot[j]))));
-                sq[j] = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x0.z, x0.z, fmaf(x0.w, x0.w, sq[j]))));
-                sq[j] = fmaf(x1.x, x1.x, fmaf(x1.y, x1.y, fmaf(x1.z, x1.z, fmaf(x1.w, x1.w, sq[j]))));
-            }
-        }
-    }
-#pragma unroll
-    for (u32 j = 0u; j < RB; j++) {
-        float d = dot[j], s = sq[j];
-#pragma unroll
-        for (u32 o = 16u; o > 0u; o >>= 1u) {
-            d += __shfl_xor_sync(0xFFFFFFFFu, d, o);
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
-        }
-        if (lane == 0u) { sm_d[j][warp] = d; sm_s[j][warp] = s; }
-    }
-    __syncthreads();
+    mhc_rms_proj_accum<RB>(x, w, 0u, rows, col, k, c0, c1, mask & 1u, (mask >> 1u) & 1u, sm_d, sm_s);
     u64 stride = u64(2u * RB), c_base = u64(col) * u64(ks) * stride;
     if (tid < rows) {
-        float dt = 0.0f, st = 0.0f;
-#pragma unroll
-        for (u32 i = 0u; i < 8u; i++) { dt += sm_d[tid][i]; st += sm_s[tid][i]; }
+        float dt, st;
+        mhc_rms_proj_warp_sum(sm_d, sm_s, tid, dt, st);
         u64 p_off = c_base + u64(sp) * stride;
         part[p_off + tid] = dt;
         part[p_off + RB + tid] = st;
@@ -504,11 +476,7 @@ static __device__ __forceinline__ void mhc_rms_proj_sk_rb(
             dt += __ldcg(part + p_off + tid);
             st += __ldcg(part + p_off + RB + tid);
         }
-        float inv = rsqrtf(st / float(k) + eps);
-        u32 si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
-        float sv = mhc_load_f(scale, u64(si), sc_b);
-        float bv = mhc_load_f(base, u64(col), bs_b);
-        mhc_store_f(out, u64(tid) * 24ull + u64(col), fmaf(dt * inv, sv, bv), ob);
+        mhc_rms_proj_store(out, scale, base, tid, col, k, eps, dt, st, mask);
     }
 }
 

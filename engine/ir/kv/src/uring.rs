@@ -88,20 +88,14 @@ mod imp {
     target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod imp {
-    use super::ReadSpan;
+pub(crate) mod raw {
     use std::ffi::{c_int, c_long, c_uint, c_void};
-    use std::io::{self, ErrorKind};
-    use std::os::fd::AsRawFd;
+    use std::io;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SYS_IO_URING_SETUP: c_long = 425;
     const SYS_IO_URING_ENTER: c_long = 426;
     const SYS_IO_URING_REGISTER: c_long = 427;
-
-    const RING_ENTRIES: u32 = 256;
-    const REAP_BATCH: u32 = 32;
-    const MAX_READ_CHUNK: usize = 1 << 30;
 
     const IORING_OP_READ: u8 = 22;
     const IORING_ENTER_GETEVENTS: u32 = 1;
@@ -115,8 +109,8 @@ mod imp {
 
     const PROT_RW: c_int = 3;
     const MAP_SHARED: c_int = 1;
-    const EINTR: i32 = 4;
-    const EAGAIN: i32 = 11;
+    pub(crate) const EINTR: i32 = 4;
+    pub(crate) const EAGAIN: i32 = 11;
 
     unsafe extern "C" {
         fn syscall(num: c_long, ...) -> c_long;
@@ -192,10 +186,10 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Cqe {
-        user_data: u64,
-        res: i32,
-        flags: u32,
+    pub(crate) struct Cqe {
+        pub(crate) user_data: u64,
+        pub(crate) res: i32,
+        pub(crate) flags: u32,
     }
 
     #[repr(C)]
@@ -264,44 +258,6 @@ mod imp {
         }
     }
 
-    #[derive(Clone, Copy, Default)]
-    struct Slot {
-        span_idx: usize,
-        done: usize,
-        tag: u32,
-        live: bool,
-    }
-
-    /// Thread-agile Linux `io_uring` batched positional reader.
-    pub struct BatchReader {
-        fd: RingFd,
-        _sq_map: Mapping,
-        _cq_map: Option<Mapping>,
-        _sqes_map: Mapping,
-        sq_head_ptr: *const AtomicU32,
-        sq_tail_ptr: *const AtomicU32,
-        sq_array: *mut u32,
-        sqes: *mut Sqe,
-        sq_mask: u32,
-        cq_head_ptr: *const AtomicU32,
-        cq_tail_ptr: *const AtomicU32,
-        cqes: *const Cqe,
-        cq_mask: u32,
-        max_inflight: u32,
-        sq_head_seen: u32,
-        sq_tail: u32,
-        cq_head: u32,
-        pending: u32,
-        accepted: u32,
-        next_tag: u32,
-        slots: Vec<Slot>,
-        free_slots: Vec<u16>,
-        retry: Vec<(usize, usize)>,
-    }
-
-    // SAFETY: Ring with `flags = 0` moves safely across threads.
-    unsafe impl Send for BatchReader {}
-
     fn probe_read(fd: c_int) -> bool {
         let mut probe = Probe {
             last_op: 0,
@@ -325,28 +281,55 @@ mod imp {
             && (probe.ops[usize::from(IORING_OP_READ)].flags & IO_URING_OP_SUPPORTED) != 0
     }
 
-    struct DrainGuard<'a>(&'a mut BatchReader);
+    /// Low-level Linux `io_uring` ring handle shared across readers.
+    pub(crate) struct RawRing {
+        fd: RingFd,
+        _sq_map: Mapping,
+        _cq_map: Option<Mapping>,
+        _sqes_map: Mapping,
+        sq_head_ptr: *const AtomicU32,
+        sq_tail_ptr: *const AtomicU32,
+        sq_array: *mut u32,
+        sqes: *mut Sqe,
+        sq_mask: u32,
+        sq_entries: u32,
+        cq_head_ptr: *const AtomicU32,
+        cq_tail_ptr: *const AtomicU32,
+        cqes: *const Cqe,
+        cq_mask: u32,
+        cq_entries: u32,
+        sq_head_seen: u32,
+        sq_tail: u32,
+        cq_head: u32,
+        pending: u32,
+        accepted: u32,
+    }
 
-    impl Drop for DrainGuard<'_> {
+    // SAFETY: Ring with `flags = 0` moves safely across threads.
+    unsafe impl Send for RawRing {}
+
+    /// Guard that discards pending SQEs and drains accepted CQEs.
+    pub(crate) struct RawDrainGuard<'a>(pub(crate) &'a mut RawRing);
+
+    impl Drop for RawDrainGuard<'_> {
         fn drop(&mut self) {
             if self.0.pending > 0 {
-                self.0.discard_pending();
+                self.0.discard_pending(|_| {});
             }
             if self.0.accepted > 0 {
-                self.0.drain_accepted();
+                self.0.drain_accepted(|_| true);
             }
         }
     }
 
-    impl BatchReader {
-        /// Opens and probes a Linux `io_uring` ring, or returns `None`.
-        pub fn open() -> Option<Self> {
+    impl RawRing {
+        pub(crate) fn open(entries: u32, check_probe: bool) -> Option<Self> {
             let mut params = Params::default();
             // SAFETY: Zeroed `Params` with `flags = 0` initializes the ring.
             let raw_fd = unsafe {
                 syscall(
                     SYS_IO_URING_SETUP,
-                    RING_ENTRIES as c_uint,
+                    entries as c_uint,
                     (&raw mut params).cast::<c_void>(),
                 )
             };
@@ -356,7 +339,7 @@ mod imp {
             let fd = RingFd(raw_fd as c_int);
             if !params.sq_entries.is_power_of_two()
                 || !params.cq_entries.is_power_of_two()
-                || !probe_read(fd.0)
+                || (check_probe && !probe_read(fd.0))
             {
                 return None;
             }
@@ -401,13 +384,6 @@ mod imp {
             if sq_mask + 1 != params.sq_entries || cq_mask + 1 != params.cq_entries {
                 return None;
             }
-            let max_inflight = params
-                .sq_entries
-                .min(params.cq_entries)
-                .min(RING_ENTRIES)
-                .min(u16::MAX as u32);
-            let cap = max_inflight as usize;
-            let free_slots: Vec<u16> = (0..cap as u16).rev().collect();
             // SAFETY: Mapped ring pointers stay valid until `Mapping` drops.
             let (sq_head_seen, sq_tail, cq_head) = unsafe {
                 (
@@ -427,21 +403,38 @@ mod imp {
                 sq_array,
                 sqes,
                 sq_mask,
+                sq_entries: params.sq_entries,
                 cq_head_ptr,
                 cq_tail_ptr,
                 cqes,
                 cq_mask,
-                max_inflight,
+                cq_entries: params.cq_entries,
                 sq_head_seen,
                 sq_tail,
                 cq_head,
                 pending: 0,
                 accepted: 0,
-                next_tag: 1,
-                slots: vec![Slot::default(); cap],
-                free_slots,
-                retry: Vec::with_capacity(cap),
             })
+        }
+
+        pub(crate) fn sq_entries(&self) -> u32 {
+            self.sq_entries
+        }
+
+        pub(crate) fn cq_entries(&self) -> u32 {
+            self.cq_entries
+        }
+
+        pub(crate) fn pending(&self) -> u32 {
+            self.pending
+        }
+
+        pub(crate) fn accepted(&self) -> u32 {
+            self.accepted
+        }
+
+        pub(crate) fn live(&self) -> u32 {
+            self.pending + self.accepted
         }
 
         fn sq_head(&self) -> u32 {
@@ -464,55 +457,47 @@ mod imp {
             unsafe { (*self.cq_head_ptr).store(head, Ordering::Release) };
         }
 
-        fn live(&self) -> u32 {
-            self.pending + self.accepted
+        pub(crate) fn sync_head(&mut self) {
+            self.sq_head_seen = self.sq_head();
         }
 
-        fn stage_span(&mut self, span: &ReadSpan, span_idx: usize, done: usize) -> io::Result<()> {
-            let off = span
-                .at
-                .checked_add(done as u64)
-                .and_then(|v| i64::try_from(v).ok())
-                .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
-            let Some(slot_id) = self.free_slots.pop() else {
-                return Err(io::Error::from(ErrorKind::Other));
-            };
-            let rem = (span.bytes - done).min(MAX_READ_CHUNK);
-            let tag = self.next_tag;
-            self.next_tag = self.next_tag.wrapping_add(1).max(1);
-            self.slots[slot_id as usize] = Slot {
-                span_idx,
-                done,
-                tag,
-                live: true,
-            };
+        pub(crate) fn reset_tail(&mut self) {
+            let head = self.sq_head();
+            self.sq_head_seen = head;
+            self.sq_tail = head;
+        }
+
+        pub(crate) fn stage_read(
+            &mut self,
+            fd: c_int,
+            off: u64,
+            addr: u64,
+            len: u32,
+            user_data: u64,
+        ) {
             let sq_idx = self.sq_tail & self.sq_mask;
-            // SAFETY: Caller keeps `span.file` and `span.dst` live until return.
-            let sqe = unsafe {
-                Sqe {
-                    opcode: IORING_OP_READ,
-                    flags: 0,
-                    ioprio: 0,
-                    fd: (*span.file).as_raw_fd(),
-                    off: off as u64,
-                    addr: span.dst.add(done) as u64,
-                    len: rem as u32,
-                    rw_flags: 0,
-                    user_data: (u64::from(tag) << 32) | u64::from(slot_id),
-                    pad: [0; 3],
-                }
+            let sqe = Sqe {
+                opcode: IORING_OP_READ,
+                flags: 0,
+                ioprio: 0,
+                fd,
+                off,
+                addr,
+                len,
+                rw_flags: 0,
+                user_data,
+                pad: [0; 3],
             };
-            // SAFETY: `sq_idx` is unowned by kernel since `pending < sq_entries`.
+            // SAFETY: `sq_idx` is unowned by kernel while `pending < sq_entries`.
             unsafe {
                 self.sqes.add(sq_idx as usize).write(sqe);
                 self.sq_array.add(sq_idx as usize).write(sq_idx);
             }
             self.sq_tail = self.sq_tail.wrapping_add(1);
             self.pending += 1;
-            Ok(())
         }
 
-        fn enter(&self, to_submit: u32, min_complete: u32) -> Result<u32, io::Error> {
+        fn enter(&self, to_submit: u32, min_complete: u32) -> io::Result<u32> {
             let flags = if min_complete > 0 {
                 IORING_ENTER_GETEVENTS
             } else {
@@ -546,7 +531,158 @@ mod imp {
             consumed
         }
 
-        fn release_slot(&mut self, user_data: u64) -> Option<Slot> {
+        fn reap_cqes(&mut self, mut on_cqe: impl FnMut(Cqe) -> bool) -> u32 {
+            let tail = self.cq_tail();
+            let mut head = self.cq_head;
+            let mut reaped = 0u32;
+            while head != tail {
+                let idx = (head & self.cq_mask) as usize;
+                // SAFETY: `head != tail` after Acquire load guarantees valid CQE.
+                let cqe = unsafe { self.cqes.add(idx).read() };
+                head = head.wrapping_add(1);
+                if on_cqe(cqe) {
+                    reaped += 1;
+                    self.accepted = self.accepted.saturating_sub(1);
+                }
+            }
+            if head != self.cq_head {
+                self.cq_head = head;
+                self.set_cq_head(head);
+            }
+            reaped
+        }
+
+        pub(crate) fn discard_pending(&mut self, mut on_discard: impl FnMut(u64)) {
+            self.sync_submitted();
+            let head = self.sq_head_seen;
+            for k in 0..self.pending {
+                let sq_idx = (head.wrapping_add(k) & self.sq_mask) as usize;
+                // SAFETY: Unsent SQEs belong exclusively to userspace.
+                let ud = unsafe { (*self.sqes.add(sq_idx)).user_data };
+                on_discard(ud);
+            }
+            self.sq_tail = head;
+            self.set_sq_tail(head);
+            self.pending = 0;
+        }
+
+        pub(crate) fn drain_accepted(&mut self, mut on_cqe: impl FnMut(Cqe) -> bool) {
+            while self.accepted > 0 {
+                self.reap_cqes(&mut on_cqe);
+                if self.accepted == 0 {
+                    break;
+                }
+                if let Err(e) = self.enter(0, self.accepted)
+                    && e.raw_os_error() != Some(EINTR)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        pub(crate) fn submit_and_reap(
+            &mut self,
+            wait: u32,
+            eagain_spins: &mut u32,
+            first_err: &mut Option<io::Error>,
+            mut on_cqe: impl FnMut(Cqe, &mut Option<io::Error>) -> bool,
+        ) {
+            let to_submit = self.pending;
+            if to_submit > 0 {
+                self.set_sq_tail(self.sq_tail);
+            }
+            let res = self.enter(to_submit, wait);
+            let consumed = self.sync_submitted();
+            let reaped = self.reap_cqes(|cqe| on_cqe(cqe, first_err));
+            match res {
+                Ok(submitted) => {
+                    *eagain_spins = 0;
+                    let progressed = consumed > 0 || submitted > 0 || reaped > 0;
+                    if !progressed && self.pending > 0 && self.accepted == 0 && first_err.is_none()
+                    {
+                        *first_err = Some(io::Error::other("io_uring stalled"));
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(EINTR) => {}
+                Err(e) if e.raw_os_error() == Some(EAGAIN) => {
+                    if self.accepted > 0 {
+                        *eagain_spins = 0;
+                        if reaped == 0 {
+                            let _ = self.enter(0, 1);
+                            let _ = self.reap_cqes(|cqe| on_cqe(cqe, first_err));
+                        }
+                    } else if consumed > 0 || reaped > 0 {
+                        *eagain_spins = 0;
+                    } else if *eagain_spins < 64 {
+                        *eagain_spins += 1;
+                        std::thread::yield_now();
+                    } else if first_err.is_none() {
+                        *first_err = Some(e);
+                    }
+                }
+                Err(e) if first_err.is_none() => *first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod imp {
+    use super::ReadSpan;
+    use super::raw::{Cqe, EAGAIN, EINTR, RawRing};
+    use std::io::{self, ErrorKind};
+    use std::os::fd::AsRawFd;
+
+    const RING_ENTRIES: u32 = 256;
+    const REAP_BATCH: u32 = 32;
+    const MAX_READ_CHUNK: usize = 1 << 30;
+
+    #[derive(Clone, Copy, Default)]
+    struct Slot {
+        span_idx: usize,
+        done: usize,
+        tag: u32,
+        live: bool,
+    }
+
+    struct SlotTable {
+        next_tag: u32,
+        slots: Vec<Slot>,
+        free_slots: Vec<u16>,
+        retry: Vec<(usize, usize)>,
+    }
+
+    impl SlotTable {
+        fn new(cap: usize) -> Self {
+            Self {
+                next_tag: 1,
+                slots: vec![Slot::default(); cap],
+                free_slots: (0..cap as u16).rev().collect(),
+                retry: Vec::with_capacity(cap),
+            }
+        }
+
+        fn alloc(&mut self, span_idx: usize, done: usize) -> io::Result<u64> {
+            let Some(slot_id) = self.free_slots.pop() else {
+                return Err(io::Error::from(ErrorKind::Other));
+            };
+            let tag = self.next_tag;
+            self.next_tag = self.next_tag.wrapping_add(1).max(1);
+            self.slots[slot_id as usize] = Slot {
+                span_idx,
+                done,
+                tag,
+                live: true,
+            };
+            Ok((u64::from(tag) << 32) | u64::from(slot_id))
+        }
+
+        fn release(&mut self, user_data: u64) -> Option<Slot> {
             let slot_id = (user_data & 0xffff) as usize;
             let tag = (user_data >> 32) as u32;
             let slot = self.slots.get_mut(slot_id)?;
@@ -559,73 +695,99 @@ mod imp {
             Some(copy)
         }
 
-        fn reap_cqes(&mut self, spans: &[ReadSpan], first_err: &mut Option<io::Error>) -> u32 {
-            let tail = self.cq_tail();
-            let mut head = self.cq_head;
-            let mut reaped = 0u32;
-            while head != tail {
-                let idx = (head & self.cq_mask) as usize;
-                // SAFETY: `head != tail` after Acquire load guarantees valid CQE.
-                let cqe = unsafe { self.cqes.add(idx).read() };
-                head = head.wrapping_add(1);
-                let Some(slot) = self.release_slot(cqe.user_data) else {
-                    continue;
-                };
-                reaped += 1;
-                self.accepted = self.accepted.saturating_sub(1);
-                if first_err.is_some() {
-                    continue;
+        fn handle_cqe(
+            &mut self,
+            cqe: Cqe,
+            spans: &[ReadSpan],
+            first_err: &mut Option<io::Error>,
+        ) -> bool {
+            let Some(slot) = self.release(cqe.user_data) else {
+                return false;
+            };
+            if first_err.is_some() {
+                return true;
+            }
+            if cqe.res > 0 {
+                let done = slot.done + cqe.res as usize;
+                if done < spans[slot.span_idx].bytes {
+                    self.retry.push((slot.span_idx, done));
                 }
-                if cqe.res > 0 {
-                    let done = slot.done + cqe.res as usize;
-                    if done < spans[slot.span_idx].bytes {
-                        self.retry.push((slot.span_idx, done));
-                    }
-                } else if cqe.res == 0 {
-                    *first_err = Some(io::Error::from(ErrorKind::UnexpectedEof));
+            } else if cqe.res == 0 {
+                *first_err = Some(io::Error::from(ErrorKind::UnexpectedEof));
+            } else {
+                let code = -cqe.res;
+                if code == EINTR || code == EAGAIN {
+                    self.retry.push((slot.span_idx, slot.done));
                 } else {
-                    let code = -cqe.res;
-                    if code == EINTR || code == EAGAIN {
-                        self.retry.push((slot.span_idx, slot.done));
-                    } else {
-                        *first_err = Some(io::Error::from_raw_os_error(code));
-                    }
+                    *first_err = Some(io::Error::from_raw_os_error(code));
                 }
             }
-            if head != self.cq_head {
-                self.cq_head = head;
-                self.set_cq_head(head);
+            true
+        }
+    }
+
+    /// Thread-agile Linux `io_uring` batched positional reader.
+    pub struct BatchReader {
+        ring: RawRing,
+        max_inflight: u32,
+        table: SlotTable,
+    }
+
+    struct DrainGuard<'a>(&'a mut BatchReader);
+
+    impl Drop for DrainGuard<'_> {
+        fn drop(&mut self) {
+            if self.0.ring.pending() > 0 {
+                self.0.discard_pending();
             }
-            reaped
+            if self.0.ring.accepted() > 0 {
+                self.0.drain_accepted();
+            }
+        }
+    }
+
+    impl BatchReader {
+        /// Opens and probes a Linux `io_uring` ring, or returns `None`.
+        pub fn open() -> Option<Self> {
+            let ring = RawRing::open(RING_ENTRIES, true)?;
+            let max_inflight = ring
+                .sq_entries()
+                .min(ring.cq_entries())
+                .min(RING_ENTRIES)
+                .min(u16::MAX as u32);
+            Some(Self {
+                ring,
+                max_inflight,
+                table: SlotTable::new(max_inflight as usize),
+            })
+        }
+
+        fn stage_span(&mut self, span: &ReadSpan, span_idx: usize, done: usize) -> io::Result<()> {
+            let off = span
+                .at
+                .checked_add(done as u64)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+            let user_data = self.table.alloc(span_idx, done)?;
+            let rem = (span.bytes - done).min(MAX_READ_CHUNK);
+            // SAFETY: Caller keeps `span.file` and `span.dst` live until return.
+            let (fd, addr) = unsafe { ((*span.file).as_raw_fd(), span.dst.add(done) as u64) };
+            self.ring
+                .stage_read(fd, off as u64, addr, rem as u32, user_data);
+            Ok(())
         }
 
         fn discard_pending(&mut self) {
-            self.sync_submitted();
-            let head = self.sq_head_seen;
-            for k in 0..self.pending {
-                let sq_idx = (head.wrapping_add(k) & self.sq_mask) as usize;
-                // SAFETY: Unsent SQEs belong exclusively to userspace.
-                let ud = unsafe { (*self.sqes.add(sq_idx)).user_data };
-                let _ = self.release_slot(ud);
-            }
-            self.sq_tail = head;
-            self.set_sq_tail(head);
-            self.pending = 0;
+            let table = &mut self.table;
+            self.ring.discard_pending(|ud| {
+                let _ = table.release(ud);
+            });
         }
 
         fn drain_accepted(&mut self) {
-            let mut sink: Option<io::Error> = Some(io::Error::from(ErrorKind::Other));
-            while self.accepted > 0 {
-                self.reap_cqes(&[], &mut sink);
-                if self.accepted == 0 {
-                    break;
-                }
-                if let Err(e) = self.enter(0, self.accepted)
-                    && e.raw_os_error() != Some(EINTR)
-                {
-                    std::thread::yield_now();
-                }
-            }
+            let table = &mut self.table;
+            self.ring
+                .drain_accepted(|cqe| table.release(cqe.user_data).is_some());
         }
 
         /// # Safety
@@ -635,13 +797,13 @@ mod imp {
             let mut eagain_spins = 0u32;
             let mut first_err: Option<io::Error> = None;
             let g = DrainGuard(self);
-            g.0.retry.clear();
-            g.0.sq_head_seen = g.0.sq_head();
+            g.0.table.retry.clear();
+            g.0.ring.sync_head();
 
             loop {
-                if first_err.is_none() && g.0.pending == 0 {
-                    while g.0.live() < g.0.max_inflight {
-                        let item = if let Some(r) = g.0.retry.pop() {
+                if first_err.is_none() && g.0.ring.pending() == 0 {
+                    while g.0.ring.live() < g.0.max_inflight {
+                        let item = if let Some(r) = g.0.table.retry.pop() {
                             Some(r)
                         } else {
                             while next < spans.len() && spans[next].bytes == 0 {
@@ -672,8 +834,8 @@ mod imp {
                 while next < spans.len() && spans[next].bytes == 0 {
                     next += 1;
                 }
-                let has_more = !g.0.retry.is_empty() || next < spans.len();
-                let total = g.0.live();
+                let has_more = !g.0.table.retry.is_empty() || next < spans.len();
+                let total = g.0.ring.live();
                 if total == 0 {
                     if !has_more {
                         return Ok(());
@@ -685,45 +847,11 @@ mod imp {
                 } else {
                     total
                 };
-                let to_submit = g.0.pending;
-                if to_submit > 0 {
-                    g.0.set_sq_tail(g.0.sq_tail);
-                }
-                let res = g.0.enter(to_submit, wait);
-                let consumed = g.0.sync_submitted();
-                let reaped = g.0.reap_cqes(spans, &mut first_err);
-                match res {
-                    Ok(submitted) => {
-                        eagain_spins = 0;
-                        let progressed = consumed > 0 || submitted > 0 || reaped > 0;
-                        if !progressed
-                            && g.0.pending > 0
-                            && g.0.accepted == 0
-                            && first_err.is_none()
-                        {
-                            first_err = Some(io::Error::from(ErrorKind::Other));
-                        }
-                    }
-                    Err(e) if e.raw_os_error() == Some(EINTR) => {}
-                    Err(e) if e.raw_os_error() == Some(EAGAIN) => {
-                        if g.0.accepted > 0 {
-                            eagain_spins = 0;
-                            if reaped == 0 {
-                                let _ = g.0.enter(0, 1);
-                                let _ = g.0.reap_cqes(spans, &mut first_err);
-                            }
-                        } else if consumed > 0 || reaped > 0 {
-                            eagain_spins = 0;
-                        } else if eagain_spins < 64 {
-                            eagain_spins += 1;
-                            std::thread::yield_now();
-                        } else if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(e) if first_err.is_none() => first_err = Some(e),
-                    Err(_) => {}
-                }
+                let r = &mut *g.0;
+                r.ring
+                    .submit_and_reap(wait, &mut eagain_spins, &mut first_err, |cqe, err| {
+                        r.table.handle_cqe(cqe, spans, err)
+                    });
             }
         }
     }

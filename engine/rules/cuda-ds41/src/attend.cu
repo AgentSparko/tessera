@@ -129,6 +129,67 @@ struct DaDecSmem {
     float m[4], l[4];
 };
 
+TESSERA_FN void da_stage_q_group(
+    const DaArgs& a, u32 row, u32 h0, u32 hn, u32 warp, u32 lane, float qs,
+    float q_sm[8][8][64]) {
+    if (warp < hn) {
+        u64 qb = (u64(row) * a.heads + u64(h0 + warp)) * u64(DA_D);
+#pragma unroll
+        for (u32 hh = 0u; hh < 2u; hh++) {
+            float tmp[8];
+            da_ld8(static_cast<const u8*>(a.q), qb + u64(hh * 256u + lane * 8u), a.q_fmt, tmp);
+#pragma unroll
+            for (u32 i = 0u; i < 8u; i++) q_sm[warp][i][(hh << 5u) | lane] = tmp[i] * qs;
+        }
+    }
+    __syncthreads();
+}
+
+TESSERA_FN void da_reset_group(float (&acc)[8][8], float (&m_g)[8], float (&l_g)[8]) {
+#pragma unroll
+    for (u32 g = 0u; g < 8u; g++) {
+        m_g[g] = attn_neg_inf();
+        l_g[g] = 0.0f;
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) acc[g][i] = 0.0f;
+    }
+}
+
+struct DaRowSpan {
+    u32 s, p, lo, n_swa, klen, ks, ke;
+    bool valid_row;
+};
+
+TESSERA_FN DaRowSpan da_row_span(const DaArgs& a, u32 row, u32 sp) {
+    DaRowSpan r{};
+    r.s = (a.ragged != 0u) ? a.slots[row] : (row / a.live_ctx);
+    r.p = (a.ragged != 0u) ? a.positions[row] : (row % a.live_ctx);
+    r.valid_row = (a.ragged == 0u) || (r.s < a.seqs && r.p < a.live_ctx);
+    r.lo = (r.valid_row && r.p + 1u > a.window) ? (r.p + 1u - a.window) : 0u;
+    r.n_swa = r.valid_row ? (r.p + 1u - r.lo) : 0u;
+    r.klen = r.valid_row ? ((r.p + 1u) / a.ratio) : 0u;
+    u32 eff_topk = (r.klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, r.klen) : a.topk);
+    u32 total_k = r.valid_row ? (r.n_swa + eff_topk) : 0u;
+    da_span(total_k, a.splits, sp, r.ks, r.ke);
+    return r;
+}
+
+TESSERA_FN void da_zero_heads(const DaArgs& a, u32 row, u32 h0, u32 h_cnt, u32 sp, u32 tid) {
+    for (u32 h = 0u; h < h_cnt; h++) {
+        u64 list = u64(row) * a.heads + u64(h0 + h);
+        if (a.splits == 1u) {
+            for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, list * DA_D + d, 0.0f, a.out_fmt);
+        } else {
+            u64 pb = (list * a.splits + sp) * u64(DA_STRIDE);
+            if (tid == 0u) {
+                da_st_f(a.out, pb + DA_D, attn_neg_inf(), 0u);
+                da_st_f(a.out, pb + DA_D + 1u, 0.0f, 0u);
+            }
+            for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, pb + d, 0.0f, 0u);
+        }
+    }
+}
+
 // Split-K single-load decode kernel for D==512.
 TESSERA_FN void da_dec512(const DaArgs& a) {
     __shared__ DaDecSmem sm;
@@ -138,32 +199,12 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
     if (row >= limit) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 pair = warp >> 1u, half = warp & 1u;
-    u32 s = (a.ragged != 0u) ? a.slots[row] : (row / a.live_ctx);
-    u32 p = (a.ragged != 0u) ? a.positions[row] : (row % a.live_ctx);
-    bool valid_row = (a.ragged == 0u) || (s < a.seqs && p < a.live_ctx);
-    u32 lo = (valid_row && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
-    u32 n_swa = valid_row ? (p + 1u - lo) : 0u;
-    u32 klen = valid_row ? ((p + 1u) / a.ratio) : 0u;
-    u32 eff_topk = (klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, klen) : a.topk);
-    u32 total_k = valid_row ? (n_swa + eff_topk) : 0u;
-    u32 ks = 0u, ke = 0u;
-    da_span(total_k, a.splits, sp, ks, ke);
-    if (!valid_row || ks >= ke) {
-        for (u32 h = 0u; h < a.heads; h++) {
-            u64 list = u64(row) * a.heads + h;
-            if (a.splits == 1u) {
-                for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, list * DA_D + d, 0.0f, a.out_fmt);
-            } else {
-                u64 pb = (list * a.splits + sp) * u64(DA_STRIDE);
-                if (tid == 0u) {
-                    da_st_f(a.out, pb + DA_D, attn_neg_inf(), 0u);
-                    da_st_f(a.out, pb + DA_D + 1u, 0.0f, 0u);
-                }
-                for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, pb + d, 0.0f, 0u);
-            }
-        }
+    DaRowSpan rs = da_row_span(a, row, sp);
+    if (!rs.valid_row || rs.ks >= rs.ke) {
+        da_zero_heads(a, row, 0u, a.heads, sp, tid);
         return;
     }
+    u32 s = rs.s, lo = rs.lo, n_swa = rs.n_swa, klen = rs.klen, ks = rs.ks, ke = rs.ke;
 
     u64 id_base = u64(row) * u64(a.id_stride);
     float qs = a.scale * DA_LOG2E;
@@ -171,26 +212,9 @@ TESSERA_FN void da_dec512(const DaArgs& a) {
 
     for (u32 h0 = 0u; h0 < a.heads; h0 += 8u) {
         u32 hn = min(a.heads - h0, 8u);
-        if (warp < hn) {
-            u64 qb = (u64(row) * a.heads + u64(h0 + warp)) * u64(DA_D);
-#pragma unroll
-            for (u32 hh = 0u; hh < 2u; hh++) {
-                float tmp[8];
-                da_ld8(static_cast<const u8*>(a.q), qb + u64(hh * 256u + lane * 8u), a.q_fmt, tmp);
-#pragma unroll
-                for (u32 i = 0u; i < 8u; i++) sm.q[warp][i][(hh << 5u) | lane] = tmp[i] * qs;
-            }
-        }
-        __syncthreads();
-
+        da_stage_q_group(a, row, h0, hn, warp, lane, qs, sm.q);
         float acc[8][8], m_g[8], l_g[8];
-#pragma unroll
-        for (u32 g = 0u; g < 8u; g++) {
-            m_g[g] = attn_neg_inf();
-            l_g[g] = 0.0f;
-#pragma unroll
-            for (u32 i = 0u; i < 8u; i++) acc[g][i] = 0.0f;
-        }
+        da_reset_group(acc, m_g, l_g);
         u32 iter = 0u;
         for (u32 idx = ks + pair; idx < ke; idx += 4u, iter++) {
             const u8* kptr = nullptr;
@@ -302,33 +326,12 @@ TESSERA_FN void da_tc512(const DaArgs& a) {
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 h0 = hg << 4u;
-    u32 s = (a.ragged != 0u) ? a.slots[row] : (row / a.live_ctx);
-    u32 p = (a.ragged != 0u) ? a.positions[row] : (row % a.live_ctx);
-    bool valid_row = (a.ragged == 0u) || (s < a.seqs && p < a.live_ctx);
-    u32 lo = (valid_row && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
-    u32 n_swa = valid_row ? (p + 1u - lo) : 0u;
-    u32 klen = valid_row ? ((p + 1u) / a.ratio) : 0u;
-    u32 eff_topk = (klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, klen) : a.topk);
-    u32 total_k = valid_row ? (n_swa + eff_topk) : 0u;
-    u32 ks = 0u, ke = 0u;
-    da_span(total_k, a.splits, sp, ks, ke);
-
-    if (!valid_row || ks >= ke) {
-        for (u32 h = 0u; h < 16u; h++) {
-            u64 list = u64(row) * a.heads + u64(h0 + h);
-            if (a.splits == 1u) {
-                for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, list * DA_D + d, 0.0f, a.out_fmt);
-            } else {
-                u64 pb = (list * a.splits + sp) * u64(DA_STRIDE);
-                if (tid == 0u) {
-                    da_st_f(a.out, pb + DA_D, attn_neg_inf(), 0u);
-                    da_st_f(a.out, pb + DA_D + 1u, 0.0f, 0u);
-                }
-                for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, pb + d, 0.0f, 0u);
-            }
-        }
+    DaRowSpan rs = da_row_span(a, row, sp);
+    if (!rs.valid_row || rs.ks >= rs.ke) {
+        da_zero_heads(a, row, h0, 16u, sp, tid);
         return;
     }
+    u32 s = rs.s, lo = rs.lo, n_swa = rs.n_swa, klen = rs.klen, ks = rs.ks, ke = rs.ke;
 
     if (tid < 16u) {
         sm.m[tid] = (a.splits == 1u) ? (a.sinks[h0 + tid] * DA_LOG2E) : attn_neg_inf();

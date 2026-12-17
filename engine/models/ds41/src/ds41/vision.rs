@@ -5,7 +5,7 @@ use tessera_models_core::shared::Dense;
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, EntryKind, Graph, Linear, Model, Norm, Port,
-    Role, Shape, TensorType, Vector, Weights, declare,
+    Role, Shape, Tensor, TensorType, Vector, Weights, declare,
 };
 
 /// Aligner output tokens (`n_llm_h * n_llm_w`) per vision launch.
@@ -48,37 +48,27 @@ impl VisionConfig {
         if depth == 0 {
             return None;
         }
-        let hidden: u64 = k.read_or(&top, "vision_config.hidden_size", 1024);
-        let intermediate: u64 = k.read_or(&top, "vision_config.intermediate_size", 2816);
-        let heads: u64 = k.read_or(&top, "vision_config.num_attention_heads", 16);
-        let flat_out: u64 = k.read_or(&top, "hidden_size", 5120);
-        let out_hidden: u64 = k.read_or(&top, "text_config.hidden_size", flat_out);
-        let patch_size: u64 = k.read_or(&top, "vision_config.patch_size", 14);
-        let downsample_ratio: u64 = k.read_or(&top, "vision_config.downsample_ratio", 3);
-        let rope_theta: f32 = k.read_or(&top, "vision_config.rope_theta", 10_000.0);
-        let max_image_tokens: u64 = k.read_or(&top, "vision_config.max_image_tokens", 1024);
-        let min_pixels: u64 = k.read_or(&top, "vision_config.min_pixels", 295_936);
-        let image_token: u32 = k.read_or(&top, "image_token_id", 129_264);
-        Some(Self {
-            depth,
-            hidden,
-            intermediate,
-            heads,
-            out_hidden,
-            patch_size,
-            in_channels: 3,
-            downsample_ratio,
-            rope_theta,
-            eps: 1e-6,
-            max_image_tokens,
-            min_pixels,
-            image_token,
-            max_merged: if max_merged == 0 {
-                max_image_tokens
-            } else {
-                max_merged
-            },
-        })
+        let mut cfg = Self::ds41_flash(max_merged);
+        cfg.depth = depth;
+        for (name, slot) in [
+            ("hidden_size", &mut cfg.hidden),
+            ("intermediate_size", &mut cfg.intermediate),
+            ("num_attention_heads", &mut cfg.heads),
+            ("patch_size", &mut cfg.patch_size),
+            ("downsample_ratio", &mut cfg.downsample_ratio),
+            ("max_image_tokens", &mut cfg.max_image_tokens),
+            ("min_pixels", &mut cfg.min_pixels),
+        ] {
+            *slot = k.read_or(&top, format!("vision_config.{name}").as_str(), *slot);
+        }
+        let flat_out = k.read_or(&top, "hidden_size", cfg.out_hidden);
+        cfg.out_hidden = k.read_or(&top, "text_config.hidden_size", flat_out);
+        cfg.rope_theta = k.read_or(&top, "vision_config.rope_theta", cfg.rope_theta);
+        cfg.image_token = k.read_or(&top, "image_token_id", cfg.image_token);
+        if cfg.max_merged == 0 {
+            cfg.max_merged = cfg.max_image_tokens;
+        }
+        Some(cfg)
     }
 
     /// Released DeepSeek-V4.1-Flash vision tower sizes.
@@ -139,23 +129,58 @@ impl VisionConfig {
 
     fn dims(&self) -> Vec<Dim> {
         let area = self.merge_area();
+        let head_dim = self.head_dim();
         assert!(self.hidden.is_multiple_of(self.heads));
-        assert!(self.head_dim().is_multiple_of(4));
-        vec![
-            Dim::bounded(MERGED, self.max_merged),
-            Dim::bounded(TOKENS, self.max_tokens()),
-            Dim::fixed(PATCH_DIM, self.patch_dim()),
-            Dim::fixed(MERGE_AREA, area),
-            Dim::fixed(Hidden, self.hidden),
-            Dim::fixed(Ffn, self.intermediate),
-            Dim::fixed(MLP_W1_DIM, 2 * self.intermediate),
-            Dim::fixed(Heads, self.heads),
-            Dim::fixed(HeadDim, self.head_dim()),
-            Dim::fixed(Layers, self.depth),
-            Dim::fixed(MERGE_DIM, area * self.hidden),
-            Dim::fixed(QKV_DIM, 3 * self.hidden),
-            Dim::fixed(OUT_HIDDEN, self.out_hidden),
-        ]
+        assert!(head_dim.is_multiple_of(4));
+        let fixed = [
+            (PATCH_DIM, self.patch_dim()),
+            (MERGE_AREA, area),
+            (Hidden, self.hidden),
+            (Ffn, self.intermediate),
+            (MLP_W1_DIM, 2 * self.intermediate),
+            (Heads, self.heads),
+            (HeadDim, head_dim),
+            (Layers, self.depth),
+            (MERGE_DIM, area * self.hidden),
+            (QKV_DIM, 3 * self.hidden),
+            (OUT_HIDDEN, self.out_hidden),
+        ];
+        let mut out = Vec::with_capacity(fixed.len() + 2);
+        out.push(Dim::bounded(MERGED, self.max_merged));
+        out.push(Dim::bounded(TOKENS, self.max_tokens()));
+        for (name, size) in fixed {
+            out.push(Dim::fixed(name, size));
+        }
+        out
+    }
+}
+
+struct VitCtx<'a> {
+    m: &'a Model,
+    rot_coords: &'a Tensor,
+    bounds: &'a Tensor,
+    eps: f32,
+    rope_theta: f32,
+    sections: [u32; 3],
+    scale: f32,
+}
+
+impl<'a> VitCtx<'a> {
+    fn project_heads(&self, qkv: &Tensor, index: u64, rotate: bool) -> Tensor {
+        let hidden: DimExpr = Hidden.into();
+        let offset: DimExpr = match index {
+            0 => 0u64.into(),
+            1 => hidden.clone(),
+            _ => DimExpr::Const(index) * hidden.clone(),
+        };
+        let part =
+            qkv.slice(1, offset, hidden)
+                .reshape(vec![TOKENS.into(), Heads.into(), HeadDim.into()]);
+        if rotate {
+            part.mrope(self.rot_coords, self.rope_theta, self.sections, false)
+        } else {
+            part
+        }
     }
 }
 
@@ -179,6 +204,36 @@ struct VitBlock<D: Dense> {
     mlp_w2: D,
 }
 
+impl<D: Dense> VitBlock<D> {
+    fn apply_attn(&self, ctx: &VitCtx<'_>, x: &Tensor) -> Tensor {
+        let [attn] = ctx.m.composite(Composite::Attention, || {
+            let h = x.rms_norm(&self.norm1, ctx.eps);
+            let qkv = self.wqkv.apply(&h).add_vector(&self.wqkv_bias);
+            let q = ctx.project_heads(&qkv, 0, true);
+            let k = ctx.project_heads(&qkv, 1, true);
+            let v = ctx.project_heads(&qkv, 2, false);
+            let o = ctx
+                .m
+                .attend_packed(false, ctx.scale, [&q, &k, &v], ctx.bounds)
+                .reshape(vec![TOKENS.into(), Hidden.into()]);
+            [self.wo.apply(&o).add_vector(&self.wo_bias)]
+        });
+        attn
+    }
+
+    fn apply_mlp(&self, m: &Model, eps: f32, x: &Tensor) -> Tensor {
+        let [mlp] = m.composite(Composite::Mlp, || {
+            let h = x.rms_norm(&self.norm2, eps);
+            let gu = self.mlp_w1.apply(&h);
+            let ffn: DimExpr = Ffn.into();
+            let gate = gu.slice(1, 0u64, ffn.clone());
+            let up = gu.slice(1, ffn.clone(), ffn);
+            [self.mlp_w2.apply(&gate.act(Act::Silu).mul(&up))]
+        });
+        mlp
+    }
+}
+
 #[derive(Weights)]
 struct Aligner<D: Dense> {
     #[shape(MERGE_DIM, OUT_HIDDEN)]
@@ -189,6 +244,17 @@ struct Aligner<D: Dense> {
     w2: D,
     #[shape(OUT_HIDDEN)]
     w2_bias: Vector,
+}
+
+impl<D: Dense> Aligner<D> {
+    fn apply(&self, unfolded: &Tensor) -> Tensor {
+        let hidden = self
+            .w1
+            .apply(unfolded)
+            .add_vector(&self.w1_bias)
+            .act(Act::Gelu);
+        self.w2.apply(&hidden).add_vector(&self.w2_bias)
+    }
 }
 
 #[derive(Weights)]
@@ -234,42 +300,20 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
 
     let mut x = patches.matmul(&w.patch_proj).add_vector(&w.patch_bias);
     let rf = (c.head_dim() / 4) as u32;
-    let sections = [rf, rf, 0];
-    let scale = (c.head_dim() as f32).powf(-0.5);
-    let head_shape = vec![TOKENS.into(), Heads.into(), HeadDim.into()];
-    let flat_shape = vec![TOKENS.into(), Hidden.into()];
-    let hidden_dim: DimExpr = Hidden.into();
-    let two_hidden: DimExpr = DimExpr::Const(2) * hidden_dim.clone();
-    let ffn_dim: DimExpr = Ffn.into();
+    let ctx = VitCtx {
+        m: &m,
+        rot_coords: &rot_coords,
+        bounds: &bounds,
+        eps: c.eps,
+        rope_theta: c.rope_theta,
+        sections: [rf, rf, 0],
+        scale: (c.head_dim() as f32).powf(-0.5),
+    };
 
     for blk in &w.blocks {
-        let [attn] = m.composite(Composite::Attention, || {
-            let h = x.rms_norm(&blk.norm1, c.eps);
-            let qkv = blk.wqkv.apply(&h).add_vector(&blk.wqkv_bias);
-            let q = qkv
-                .slice(1, 0u64, hidden_dim.clone())
-                .reshape(head_shape.clone())
-                .mrope(&rot_coords, c.rope_theta, sections, false);
-            let k = qkv
-                .slice(1, hidden_dim.clone(), hidden_dim.clone())
-                .reshape(head_shape.clone())
-                .mrope(&rot_coords, c.rope_theta, sections, false);
-            let v = qkv
-                .slice(1, two_hidden.clone(), hidden_dim.clone())
-                .reshape(head_shape.clone());
-            let o = m
-                .attend_packed(false, scale, [&q, &k, &v], &bounds)
-                .reshape(flat_shape.clone());
-            [blk.wo.apply(&o).add_vector(&blk.wo_bias)]
-        });
+        let attn = blk.apply_attn(&ctx, &x);
         x = x.add(&attn);
-        let [mlp] = m.composite(Composite::Mlp, || {
-            let h = x.rms_norm(&blk.norm2, c.eps);
-            let gu = blk.mlp_w1.apply(&h);
-            let gate = gu.slice(1, 0u64, ffn_dim.clone());
-            let up = gu.slice(1, ffn_dim.clone(), ffn_dim.clone());
-            [blk.mlp_w2.apply(&gate.act(Act::Silu).mul(&up))]
-        });
+        let mlp = blk.apply_mlp(&m, c.eps, &x);
         x = x.add(&mlp);
     }
 
@@ -282,12 +326,6 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
         .mul(&unfold_mask.expand(2, Hidden))
         .permute(&[0, 2, 1])
         .reshape(vec![MERGED.into(), MERGE_DIM.into()]);
-    let hidden = w
-        .aligner
-        .w1
-        .apply(&unfolded)
-        .add_vector(&w.aligner.w1_bias)
-        .act(Act::Gelu);
-    let out = w.aligner.w2.apply(&hidden).add_vector(&w.aligner.w2_bias);
+    let out = w.aligner.apply(&unfolded);
     m.finish([(Role::Logits, &out)])
 }

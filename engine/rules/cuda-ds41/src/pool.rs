@@ -162,68 +162,69 @@ fn p_load(k: &Ds41PoolStep, _: usize) -> Option<Load> {
     })
 }
 
+fn pool_bf16(form: &dyn Stored, msg: &str) -> Result<bool, String> {
+    tessera_device::form_bf16(form).ok_or_else(|| msg.into())
+}
+
 fn check_pool(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::PoolKv(cfg)) = &node.term else {
         return None;
     };
-    let (kv, gate, norm) = (node.args[0], node.args[1], node.args[2]);
-    if !plain_io(tree.node(kv).form) {
-        return Some(Err("ds41 pool kv form must be f32 or bf16".into()));
-    }
-    let val_bf16 = tree.node(kv).form.name() == "bf16";
+    let &[kv, gate, norm] = &node.args[..3] else {
+        return None;
+    };
+    let val_bf16 = match pool_bf16(tree.node(kv).form, "ds41 pool kv form must be f32 or bf16") {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     if !io_match(val_bf16, tree.node(gate).form) {
         return Some(Err("ds41 pool gate form must match kv".into()));
     }
-    if !plain_io(tree.node(norm).form) {
-        return Some(Err("ds41 pool norm form must be f32 or bf16".into()));
-    }
-    let norm_bf16 = tree.node(norm).form.name() == "bf16";
-    if !plain_io(node.form) {
-        return Some(Err("ds41 pool out form must be f32 or bf16".into()));
-    }
-    let out_bf16 = node.form.name() == "bf16";
-    let (seqs, rows, dim, out_len, reads) = if let Some(st) = cfg.state {
-        let &[r, d] = &tree.node(kv).shape[..] else {
-            return None;
-        };
-        let s = tree.fixed_kept(st)?[0];
-        (
-            s,
-            tree.node(kv).extents[0],
-            d,
-            r * d,
-            vec![
-                Read::Node(kv),
-                Read::Node(gate),
-                Read::Node(norm),
+    let norm_bf16 = match pool_bf16(
+        tree.node(norm).form,
+        "ds41 pool norm form must be f32 or bf16",
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let out_bf16 = match pool_bf16(node.form, "ds41 pool out form must be f32 or bf16") {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let kvn = tree.node(kv);
+    let mut reads = vec![Read::Node(kv), Read::Node(gate), Read::Node(norm)];
+    let (seqs, rows, dim, out_len, keeping) = match cfg.state {
+        Some(st) => {
+            let &[r, d] = &kvn.shape[..] else {
+                return None;
+            };
+            reads.extend([
                 Read::Node(node.args[3]),
                 Read::Node(node.args[4]),
                 Read::Kept(st),
-            ],
-        )
-    } else {
-        let &[s, c, d] = &tree.node(kv).shape[..] else {
-            return None;
-        };
-        if tree.node(kv).extents[0].runtime() {
-            return None;
+            ]);
+            (
+                tree.fixed_kept(st)?[0],
+                kvn.extents[0],
+                d,
+                r * d,
+                tree.keeping(),
+            )
         }
-        (
-            s,
-            tree.node(kv).extents[1],
-            d,
-            s * c * d,
-            vec![Read::Node(kv), Read::Node(gate), Read::Node(norm)],
-        )
+        None => {
+            let &[s, c, d] = &kvn.shape[..] else {
+                return None;
+            };
+            if kvn.extents[0].runtime() {
+                return None;
+            }
+            (s, kvn.extents[1], d, s * c * d, Keeping::Stores)
+        }
     };
     let step = Ds41PoolStep {
         ragged: cfg.state.is_some(),
-        keeping: if cfg.state.is_some() {
-            tree.keeping()
-        } else {
-            Keeping::Stores
-        },
+        keeping,
         seqs,
         rows,
         ratio: cfg.ratio as usize,
@@ -248,7 +249,7 @@ fn check_pool(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     source = pool_source("tessera_ds41_cache_comp"),
     launches = cc_launches,
     load = cc_load,
-    load_key = load_key((self.seqs, self.rows, self.context, self.ratio, self.dim, self.kept.name(), self.sparse, self.src_fmt, self.kept_fmt)),
+    load_key = load_key((self.seqs, self.rows, self.context, self.ratio, self.dim, self.kept.name(), self.sparse, self.fmts)),
     unproven,
 )]
 struct Ds41CacheCompStep {
@@ -260,8 +261,7 @@ struct Ds41CacheCompStep {
     dim: usize,
     kept: &'static dyn Layout,
     sparse: bool,
-    src_fmt: u8,
-    kept_fmt: u8,
+    fmts: [u8; 2],
 }
 
 fn cc_needs() -> Needs {
@@ -270,9 +270,9 @@ fn cc_needs() -> Needs {
 
 fn cc_accepts(k: &Ds41CacheCompStep, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => fmt_code(form.name()) == Some(k.src_fmt),
+        0 => fmt_code(form.name()) == Some(k.fmts[0]),
         1 | 2 => form.name() == "u32",
-        3 => fmt_code(form.name()) == Some(k.kept_fmt),
+        3 => fmt_code(form.name()) == Some(k.fmts[1]),
         _ => false,
     }
 }
@@ -302,8 +302,8 @@ fn cc_launches(k: &Ds41CacheCompStep, step: &Step) -> Vec<Launch> {
             Arg::count(pshift),
             Arg::count(k.ratio),
             Arg::count(k.dim),
-            Arg::count(k.src_fmt as usize),
-            Arg::count(k.kept_fmt as usize),
+            Arg::count(k.fmts[0] as usize),
+            Arg::count(k.fmts[1] as usize),
         ],
         shape: Shape::grid((k.rows.most().max(1), 1), THREADS),
     }]
@@ -330,47 +330,44 @@ fn check_cache_comp(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let [src, slots, pos] = node.args[..] else {
         return None;
     };
-    let &[_, dim] = &tree.node(src).shape[..] else {
+    let src_n = tree.node(src);
+    let &[_, dim] = &src_n.shape[..] else {
         return None;
     };
     let (_, kept, context) = tree.kept_layout(cfg.kept)?;
     if !matches!(kept.name(), "dense" | "paged" | "paged16") {
         return Some(Err(format!("ds41 cache_comp layout {}", kept.name())));
     }
-    let sh = tree.fixed_kept(cfg.kept)?;
-    let Some(src_fmt) = fmt_code(tree.node(src).form.name()) else {
+    let seqs = tree.fixed_kept(cfg.kept)?[0];
+    let Some(src_fmt) = fmt_code(src_n.form.name()) else {
         return Some(Err("ds41 cache_comp src form unsupported".into()));
     };
     let kform = kv_read(tree.kept_row_form(cfg.kept));
     let Some(kept_fmt) = fmt_code(kform.name()) else {
         return Some(Err(format!("ds41 cache_comp kept form {}", kform.name())));
     };
-    if kept_fmt == 4 && (!(dim / cfg.ratio as usize).is_multiple_of(16) || !dim.is_multiple_of(16))
-    {
+    let ratio = cfg.ratio as usize;
+    if kept_fmt == 4 && (!(dim / ratio).is_multiple_of(16) || !dim.is_multiple_of(16)) {
         return Some(Err("ds41 cache_comp nvfp4 requires 16-aligned width".into()));
     }
+    let reads = [
+        Read::Node(src),
+        Read::Node(slots),
+        Read::Node(pos),
+        Read::Kept(cfg.kept),
+    ];
     let step = Ds41CacheCompStep {
-        seqs: sh[0],
-        rows: tree.node(src).extents[0],
+        seqs,
+        rows: src_n.extents[0],
         live_ctx: node.extents[1],
         context,
-        ratio: cfg.ratio as usize,
+        ratio,
         dim,
         kept,
         sparse: tree.is_sparse_kept(cfg.kept),
-        src_fmt,
-        kept_fmt,
+        fmts: [src_fmt, kept_fmt],
     };
-    Some(Ok(vec![Draft::new(
-        step,
-        vec![
-            Read::Node(src),
-            Read::Node(slots),
-            Read::Node(pos),
-            Read::Kept(cfg.kept),
-        ],
-        1,
-    )]))
+    Some(Ok(vec![Draft::new(step, reads, 1)]))
 }
 
 cuda_rule!("fast_ds41_pool", check = check_pool);

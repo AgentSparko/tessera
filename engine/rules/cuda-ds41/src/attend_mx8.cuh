@@ -108,25 +108,32 @@ TESSERA_FN float4 da_ld_q4(const void* q, u64 off, u32 fmt) {
     return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(q) + off));
 }
 
-TESSERA_FN u32 da_pack4_e2m1(u32 q16, u32 se_h2, float se) {
+TESSERA_FN uint2 da_pack8_e2m1(u32 q32, u32 se_h2, float se) {
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
     (void)se;
-    u32 r;
-    asm("{.reg .b8 b0, b1; .reg .b16 lo, hi, q0, q1; .reg .b32 h0, h1; "
-        "mov.b32 {lo, hi}, %1; mov.b16 {b0, b1}, lo; "
-        "cvt.rn.f16x2.e2m1x2 h0, b0; cvt.rn.f16x2.e2m1x2 h1, b1; "
-        "mul.rn.f16x2 h0, h0, %2; mul.rn.f16x2 h1, h1, %2; "
-        "cvt.rn.satfinite.e4m3x2.f16x2 q0, h0; cvt.rn.satfinite.e4m3x2.f16x2 q1, h1; "
-        "mov.b32 %0, {q0, q1};}"
-        : "=r"(r)
-        : "r"(q16), "r"(se_h2));
-    return r;
+    u32 lo, hi;
+    asm("{.reg .b8 b0, b1, b2, b3; .reg .b16 e0, e1, e2, e3; .reg .b32 f0, f1, f2, f3; "
+        "mov.b32 {b0, b1, b2, b3}, %2; "
+        "cvt.rn.f16x2.e2m1x2 f0, b0; mul.rn.f16x2 f0, f0, %3; cvt.rn.satfinite.e4m3x2.f16x2 e0, f0; "
+        "cvt.rn.f16x2.e2m1x2 f1, b1; mul.rn.f16x2 f1, f1, %3; cvt.rn.satfinite.e4m3x2.f16x2 e1, f1; "
+        "cvt.rn.f16x2.e2m1x2 f2, b2; mul.rn.f16x2 f2, f2, %3; cvt.rn.satfinite.e4m3x2.f16x2 e2, f2; "
+        "cvt.rn.f16x2.e2m1x2 f3, b3; mul.rn.f16x2 f3, f3, %3; cvt.rn.satfinite.e4m3x2.f16x2 e3, f3; "
+        "mov.b32 %0, {e0, e1}; mov.b32 %1, {e2, e3};}"
+        : "=r"(lo), "=r"(hi)
+        : "r"(q32), "r"(se_h2));
+    return make_uint2(lo, hi);
 #else
     (void)se_h2;
-    return mla_pack4_fp8(
-        make_float4(prim::from_e2m1(q16 & 0xFu), prim::from_e2m1((q16 >> 4u) & 0xFu),
-                    prim::from_e2m1((q16 >> 8u) & 0xFu), prim::from_e2m1((q16 >> 12u) & 0xFu)),
-        se);
+    u32 out[2];
+#pragma unroll
+    for (u32 w = 0u; w < 2u; w++) {
+        u32 v = q32 >> (w << 4u);
+        out[w] = mla_pack4_fp8(
+            make_float4(prim::from_e2m1(v & 0xFu), prim::from_e2m1((v >> 4u) & 0xFu),
+                        prim::from_e2m1((v >> 8u) & 0xFu), prim::from_e2m1((v >> 12u) & 0xFu)),
+            se);
+    }
+    return make_uint2(out[0], out[1]);
 #endif
 }
 
@@ -216,9 +223,10 @@ TESSERA_FN void da_mx8_unpack_nv4(DaMx8Smem<4u>& sm, u32 tid, u32 mask, u32 rbuf
             u32 v0 = rw[w0], v1 = rw[w0 + 1u], v2 = sh ? rw[w0 + 2u] : 0u;
             u32 q0 = sh ? __funnelshift_r(v0, v1, sh) : v0;
             u32 q1 = sh ? __funnelshift_r(v1, v2, sh) : v1;
-            *reinterpret_cast<uint4*>(&sm.nope[0][r][((ch0 | sub) ^ r7) << 4u]) = make_uint4(
-                da_pack4_e2m1(q0, se_h2, se), da_pack4_e2m1(q0 >> 16u, se_h2, se),
-                da_pack4_e2m1(q1, se_h2, se), da_pack4_e2m1(q1 >> 16u, se_h2, se));
+            uint2 p0 = da_pack8_e2m1(q0, se_h2, se);
+            uint2 p1 = da_pack8_e2m1(q1, se_h2, se);
+            *reinterpret_cast<uint4*>(&sm.nope[0][r][((ch0 | sub) ^ r7) << 4u]) =
+                make_uint4(p0.x, p0.y, p1.x, p1.y);
         }
     }
 }

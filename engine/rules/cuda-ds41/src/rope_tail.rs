@@ -22,11 +22,112 @@ fn rt_source(entry: &'static str) -> Source {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RopeTailCore {
+    rows: Extent,
+    heads: usize,
+    nope: usize,
+    half: usize,
+    cos_off: usize,
+    inv: bool,
+    x_bf16: bool,
+    c_bf16: bool,
+    s_bf16: bool,
+}
+
+impl RopeTailCore {
+    fn key(&self) -> impl std::hash::Hash + '_ {
+        (
+            self.rows,
+            self.heads,
+            self.nope,
+            self.half,
+            self.inv,
+            self.x_bf16,
+            self.c_bf16,
+            self.s_bf16,
+        )
+    }
+
+    fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+        match input {
+            0 => io_match(self.x_bf16, form),
+            1 => io_match(self.c_bf16, form),
+            2 => io_match(self.s_bf16, form),
+            _ => false,
+        }
+    }
+
+    fn launch(&self, step: &Step, out_bf16: Option<bool>) -> Vec<Launch> {
+        let dim_half = if out_bf16.is_some() {
+            self.nope / 2 + self.half
+        } else {
+            self.half
+        };
+        let total = (self.rows.most() * self.heads * dim_half).max(1);
+        let sign = if self.inv { 1.0f32 } else { -1.0f32 };
+        let mut args = if out_bf16.is_some() {
+            vec![step.read(0), step.read(1), step.read(2), step.out()]
+        } else {
+            vec![step.out(), step.read(1), step.read(2)]
+        };
+        args.extend([
+            Arg::size(self.rows),
+            Arg::count(self.heads),
+            Arg::count(self.nope),
+            Arg::count(self.half),
+            Arg::count(self.cos_off),
+            Arg::value(&sign),
+            Arg::count(usize::from(self.x_bf16)),
+            Arg::count(usize::from(self.c_bf16)),
+            Arg::count(usize::from(self.s_bf16)),
+        ]);
+        if let Some(o_bf16) = out_bf16 {
+            args.push(Arg::count(usize::from(o_bf16)));
+        }
+        vec![Launch {
+            args,
+            shape: Shape::grid((total.div_ceil(THREADS), 1), THREADS),
+        }]
+    }
+
+    fn load(&self, out_bf16: Option<bool>) -> Option<Load> {
+        let rows = self.rows.most().max(1);
+        let width = |bf16: bool| if bf16 { 2 } else { 4 };
+        let (elems, threads, o_b) = match out_bf16 {
+            Some(o) => (
+                rows * self.heads * (self.nope + self.half * 2),
+                rows * self.heads * (self.nope / 2 + self.half),
+                width(o),
+            ),
+            None => (
+                rows * self.heads * self.half * 2,
+                rows * self.heads * self.half,
+                width(self.x_bf16),
+            ),
+        };
+        let cs = rows * self.half;
+        Some(Load {
+            threads: threads.max(1),
+            group: THREADS,
+            trips: 1.0,
+            trip: Ops::default(),
+            reads: vec![
+                (elems * width(self.x_bf16)) as f64,
+                (cs * width(self.c_bf16)) as f64,
+                (cs * width(self.s_bf16)) as f64,
+            ],
+            written: (elems * o_b) as f64,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_ds41_rope_tail_inplace",
-    sizes = [self.rows.most(), self.heads, self.nope, self.half],
-    work = self.rows.most() * self.heads * self.half * 2,
+    sizes = [self.0.rows.most(), self.0.heads, self.0.nope, self.0.half],
+    work = self.0.rows.most() * self.0.heads * self.0.half * 2,
     accepts = rti_accepts,
     emits = rti_emits,
     needs = needs(Backend::Cuda, 0, THREADS),
@@ -34,84 +135,33 @@ fn rt_source(entry: &'static str) -> Source {
     source = rt_source("tessera_ds41_rope_tail_inplace"),
     launches = rti_launches,
     load = rti_load,
-    load_key = load_key((self.rows, self.heads, self.nope, self.half, self.inv, self.x_bf16, self.c_bf16, self.s_bf16)),
+    load_key = load_key(self.0.key()),
     overwrites,
     unproven,
 )]
-struct Ds41RopeTailInPlace {
-    rows: Extent,
-    heads: usize,
-    nope: usize,
-    half: usize,
-    cos_off: usize,
-    inv: bool,
-    x_bf16: bool,
-    c_bf16: bool,
-    s_bf16: bool,
-}
+struct Ds41RopeTailInPlace(RopeTailCore);
 
 fn rti_accepts(k: &Ds41RopeTailInPlace, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => io_match(k.x_bf16, form),
-        1 => io_match(k.c_bf16, form),
-        2 => io_match(k.s_bf16, form),
-        _ => false,
-    }
+    k.0.accepts(input, form)
 }
 
 fn rti_emits(k: &Ds41RopeTailInPlace, form: &dyn Stored) -> bool {
-    io_match(k.x_bf16, form)
+    io_match(k.0.x_bf16, form)
 }
 
 fn rti_launches(k: &Ds41RopeTailInPlace, step: &Step) -> Vec<Launch> {
-    let total = (k.rows.most() * k.heads * k.half).max(1);
-    let sign = if k.inv { 1.0f32 } else { -1.0f32 };
-    vec![Launch {
-        args: vec![
-            step.out(),
-            step.read(1),
-            step.read(2),
-            Arg::size(k.rows),
-            Arg::count(k.heads),
-            Arg::count(k.nope),
-            Arg::count(k.half),
-            Arg::count(k.cos_off),
-            Arg::value(&sign),
-            Arg::count(usize::from(k.x_bf16)),
-            Arg::count(usize::from(k.c_bf16)),
-            Arg::count(usize::from(k.s_bf16)),
-        ],
-        shape: Shape::grid((total.div_ceil(THREADS), 1), THREADS),
-    }]
+    k.0.launch(step, None)
 }
 
 fn rti_load(k: &Ds41RopeTailInPlace, _: usize) -> Option<Load> {
-    let rows = k.rows.most().max(1);
-    let rope_elems = rows * k.heads * k.half * 2;
-    let x_b = if k.x_bf16 { 2 } else { 4 };
-    let c_b = if k.c_bf16 { 2 } else { 4 };
-    let s_b = if k.s_bf16 { 2 } else { 4 };
-    let cs = rows * k.half;
-    Some(Load {
-        threads: (rows * k.heads * k.half).max(1),
-        group: THREADS,
-        trips: 1.0,
-        trip: Ops::default(),
-        reads: vec![
-            (rope_elems * x_b) as f64,
-            (cs * c_b) as f64,
-            (cs * s_b) as f64,
-        ],
-        written: (rope_elems * x_b) as f64,
-        ..Default::default()
-    })
+    k.0.load(None)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_ds41_rope_tail_copy",
-    sizes = [self.rows.most(), self.heads, self.nope, self.half],
-    work = self.rows.most() * self.heads * (self.nope + self.half * 2),
+    sizes = [self.core.rows.most(), self.core.heads, self.core.nope, self.core.half],
+    work = self.core.rows.most() * self.core.heads * (self.core.nope + self.core.half * 2),
     accepts = rtc_accepts,
     emits = rtc_emits,
     needs = needs(Backend::Cuda, 0, THREADS),
@@ -119,29 +169,16 @@ fn rti_load(k: &Ds41RopeTailInPlace, _: usize) -> Option<Load> {
     source = rt_source("tessera_ds41_rope_tail_copy"),
     launches = rtc_launches,
     load = rtc_load,
-    load_key = load_key((self.rows, self.heads, self.nope, self.half, self.inv, self.x_bf16, self.c_bf16, self.s_bf16, self.out_bf16)),
+    load_key = load_key((self.core.key(), self.out_bf16)),
     unproven,
 )]
 struct Ds41RopeTailCopy {
-    rows: Extent,
-    heads: usize,
-    nope: usize,
-    half: usize,
-    cos_off: usize,
-    inv: bool,
-    x_bf16: bool,
-    c_bf16: bool,
-    s_bf16: bool,
+    core: RopeTailCore,
     out_bf16: bool,
 }
 
 fn rtc_accepts(k: &Ds41RopeTailCopy, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => io_match(k.x_bf16, form),
-        1 => io_match(k.c_bf16, form),
-        2 => io_match(k.s_bf16, form),
-        _ => false,
-    }
+    k.core.accepts(input, form)
 }
 
 fn rtc_emits(k: &Ds41RopeTailCopy, form: &dyn Stored) -> bool {
@@ -149,47 +186,11 @@ fn rtc_emits(k: &Ds41RopeTailCopy, form: &dyn Stored) -> bool {
 }
 
 fn rtc_launches(k: &Ds41RopeTailCopy, step: &Step) -> Vec<Launch> {
-    let dim_half = k.nope / 2 + k.half;
-    let total = (k.rows.most() * k.heads * dim_half).max(1);
-    let sign = if k.inv { 1.0f32 } else { -1.0f32 };
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.out(),
-            Arg::size(k.rows),
-            Arg::count(k.heads),
-            Arg::count(k.nope),
-            Arg::count(k.half),
-            Arg::count(k.cos_off),
-            Arg::value(&sign),
-            Arg::count(usize::from(k.x_bf16)),
-            Arg::count(usize::from(k.c_bf16)),
-            Arg::count(usize::from(k.s_bf16)),
-            Arg::count(usize::from(k.out_bf16)),
-        ],
-        shape: Shape::grid((total.div_ceil(THREADS), 1), THREADS),
-    }]
+    k.core.launch(step, Some(k.out_bf16))
 }
 
 fn rtc_load(k: &Ds41RopeTailCopy, _: usize) -> Option<Load> {
-    let rows = k.rows.most().max(1);
-    let elems = rows * k.heads * (k.nope + k.half * 2);
-    let x_b = if k.x_bf16 { 2 } else { 4 };
-    let c_b = if k.c_bf16 { 2 } else { 4 };
-    let s_b = if k.s_bf16 { 2 } else { 4 };
-    let o_b = if k.out_bf16 { 2 } else { 4 };
-    let cs = rows * k.half;
-    Some(Load {
-        threads: (rows * k.heads * (k.nope / 2 + k.half)).max(1),
-        group: THREADS,
-        trips: 1.0,
-        trip: Ops::default(),
-        reads: vec![(elems * x_b) as f64, (cs * c_b) as f64, (cs * s_b) as f64],
-        written: (elems * o_b) as f64,
-        ..Default::default()
-    })
+    k.core.load(Some(k.out_bf16))
 }
 
 fn peel_cos(tree: &Tree, mut t: T, head_ax: Option<u32>) -> Option<(T, usize, bool, bool)> {
@@ -548,33 +549,26 @@ fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 
     let reads = vec![Read::Node(x_t), Read::Node(cos), Read::Node(sin)];
     let out_elems = rows_ext.most() * heads * dim;
+    let core = RopeTailCore {
+        rows: rows_ext,
+        heads,
+        nope,
+        half,
+        cos_off,
+        inv,
+        x_bf16,
+        c_bf16,
+        s_bf16,
+    };
     let can_inplace = base_unshared && !tree.leaf(base) && x_bf16 == out_bf16;
     if can_inplace {
-        let k = Ds41RopeTailInPlace {
-            rows: rows_ext,
-            heads,
-            nope,
-            half,
-            cos_off,
-            inv,
-            x_bf16,
-            c_bf16,
-            s_bf16,
-        };
-        Some(Ok(vec![Draft::new(k, reads, out_elems)]))
+        Some(Ok(vec![Draft::new(
+            Ds41RopeTailInPlace(core),
+            reads,
+            out_elems,
+        )]))
     } else {
-        let k = Ds41RopeTailCopy {
-            rows: rows_ext,
-            heads,
-            nope,
-            half,
-            cos_off,
-            inv,
-            x_bf16,
-            c_bf16,
-            s_bf16,
-            out_bf16,
-        };
+        let k = Ds41RopeTailCopy { core, out_bf16 };
         Some(Ok(vec![Draft::new(k, reads, out_elems)]))
     }
 }

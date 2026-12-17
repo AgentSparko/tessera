@@ -246,34 +246,42 @@ static __device__ __forceinline__ u32 smx8_f4_umax(float4 v) {
     return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
                max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
 }
-static __device__ __forceinline__ void smx8_quant_x(
-    const mma::x_t* xb, u32 r0, u32 rows, u32 x_rs, u32 kb, u32 nb, u32 a_q[64][16], u32 a_s[64]) {
-    u32 tid = threadIdx.x, r = tid >> 2u, bk = (tid >> 1u) & 1u, sub = tid & 1u;
-    bool ok = (r0 + r < rows) && (bk < nb);
+static __device__ __forceinline__ void smx8_quant16(
+    const mma::x_t* xp, bool ok, uint4& q, u32& sc) {
     float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
     if (ok) {
-        const mma::x_t* xp = xb + u64(r0 + r) * x_rs + ((kb + bk) << 5u) + (sub << 4u);
         v0 = mma::load_x4(xp); v1 = mma::load_x4(xp + 4u);
         v2 = mma::load_x4(xp + 8u); v3 = mma::load_x4(xp + 12u);
     }
     u32 uam = max(max(smx8_f4_umax(v0), smx8_f4_umax(v1)),
                   max(smx8_f4_umax(v2), smx8_f4_umax(v3)));
-    uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1));
-    u32 sc = 127u;
-    uint4 q = make_uint4(0u, 0u, 0u, 0u);
+    uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
+    sc = 127u;
+    q = make_uint4(0u, 0u, 0u, 0u);
     if (ok) {
         float inv = 1.0f;
         sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
         q = make_uint4(smx8_f4_e4m3(v0, inv), smx8_f4_e4m3(v1, inv),
                        smx8_f4_e4m3(v2, inv), smx8_f4_e4m3(v3, inv));
     }
+}
+
+static __device__ __forceinline__ void smx8_quant_x(
+    const mma::x_t* xb, u32 r0, u32 rows, u32 x_rs, u32 kb, u32 nb, u32 a_q[64][16], u32 a_s[64]) {
+    u32 tid = threadIdx.x, r = tid >> 2u, bk = (tid >> 1u) & 1u, sub = tid & 1u;
+    bool ok = (r0 + r < rows) && (bk < nb);
+    const mma::x_t* xp = xb + u64(r0 + r) * x_rs + ((kb + bk) << 5u) + (sub << 4u);
+    uint4 q;
+    u32 sc;
+    smx8_quant16(xp, ok, q, sc);
     *reinterpret_cast<uint4*>(&a_q[r][smx8_swiz16(r, (bk << 1u) | sub)]) = q;
     u32 sc_hi = __shfl_xor_sync(0xFFFFFFFFu, sc, 2);
     if ((tid & 3u) == 0u) a_s[r] = (sc & 0xFFu) | ((sc_hi & 0xFFu) << 8u);
 }
+template <u32 W_ROWS, u32 W_COLS>
 static __device__ __forceinline__ void smx8_cp_w(
     const u8* w0, u32 wr, u32 c, u64 step, u64 bo, u32 slab_bytes, bool last_slab,
-    u32 dst[64][24]) {
+    u32 (&dst)[W_ROWS][W_COLS]) {
     const u8* bp = w0 + u64(wr) * step + bo;
     u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
     u32 tot = rem + slab_bytes, n_ch = (tot + 15u) >> 4u;
@@ -297,45 +305,15 @@ static __device__ __forceinline__ void smx8_quant_x32(
     for (u32 p = 0u; p < 2u; p++) {
         u32 r = r16 + (p << 4u);
         bool ok = (r0 + r) < rows;
-        float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
-        if (ok) {
-            const mma::x_t* xp = xb + u64(r0 + r) * x_rs + ((kb + bk) << 5u) + (sub << 4u);
-            v0 = mma::load_x4(xp); v1 = mma::load_x4(xp + 4u);
-            v2 = mma::load_x4(xp + 8u); v3 = mma::load_x4(xp + 12u);
-        }
-        u32 uam = max(max(smx8_f4_umax(v0), smx8_f4_umax(v1)),
-                      max(smx8_f4_umax(v2), smx8_f4_umax(v3)));
-        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
-        u32 sc = 127u;
-        uint4 q = make_uint4(0u, 0u, 0u, 0u);
-        if (ok) {
-            float inv = 1.0f;
-            sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-            q = make_uint4(smx8_f4_e4m3(v0, inv), smx8_f4_e4m3(v1, inv),
-                           smx8_f4_e4m3(v2, inv), smx8_f4_e4m3(v3, inv));
-        }
+        const mma::x_t* xp = xb + u64(r0 + r) * x_rs + ((kb + bk) << 5u) + (sub << 4u);
+        uint4 q;
+        u32 sc;
+        smx8_quant16(xp, ok, q, sc);
         *reinterpret_cast<uint4*>(&a_q[r][(((bk << 1u) | sub) ^ (r & 7u)) << 2u]) = q;
         u32 s1 = __shfl_xor_sync(0xFFFFFFFFu, sc, 2u);
         u32 pair = (sc & 0xFFu) | ((s1 & 0xFFu) << 8u);
         u32 hi = __shfl_xor_sync(0xFFFFFFFFu, pair, 4u);
         if ((tid & 7u) == 0u) a_s[r] = pair | (hi << 16u);
-    }
-}
-static __device__ __forceinline__ void smx8_cp_w32_one(
-    const u8* w0, u32 wr, u32 c, u64 step, u64 bo, bool last_slab, u32 dst[16][44]) {
-    const u8* bp = w0 + u64(wr) * step + bo;
-    u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
-    u32 tot = rem + 132u, n_ch = (tot + 15u) >> 4u;
-    if (c < n_ch) {
-        const u8* src = (bp - rem) + (c << 4u);
-        u32* d = &dst[wr][c << 2u];
-        if (last_slab && c + 1u == n_ch) {
-            u32 nb = tot - (c << 4u);
-            u8* db = reinterpret_cast<u8*>(d);
-            for (u32 i = 0u; i < nb; i++) db[i] = __ldg(src + i);
-        } else {
-            matmul::cp16(d, src, true);
-        }
     }
 }
 
@@ -470,188 +448,202 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC16_B
     smx8_tc16_run<2u>(x, w, out, batches, rows, n, k, block, first, step, x_bs, x_rs, o_bs, o_rs);
 }
 
-// High-CTA 32x16x128 Blackwell MXFP8 kernel for small-batch decode.
-extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC32_BLK) void ds41_stacked_mx8_tc32(
-    const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
-    u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
-    (void)n;
-    union alignas(16) sm_mx32_t {
-        struct { u32 a_q[2][32][32]; u32 w_raw[2][16][44]; u32 a_s[2][32]; } k;
-        float red[2][32][16];
-    };
-    __shared__ sm_mx32_t sm;
-    u32 rtiles = (rows + 31u) >> 5u, batch = blockIdx.y / rtiles;
-    if (batch >= batches) return;
-    u32 r0 = (blockIdx.y % rtiles) << 5u, n0 = blockIdx.x << 4u;
+static __device__ __forceinline__ void smx8_mma_w(
+    float acc[4], const u32 a_frag[4], const u32* rw, u32 sa,
+    u32 w_rem, u32 wr, u32 step_rem, u32 kt_slab, u32 sb, u32 t) {
+    u32 bo = ((w_rem + wr * step_rem + kt_slab) & 15u) + sb * 33u;
+    u32 sb_w = u32(reinterpret_cast<const u8*>(rw)[bo]);
+    u32 qo = bo + 1u, w0 = (qo >> 2u) + t, sh = (qo & 3u) << 3u;
+    u32 b[2];
+    b[0] = sh ? __funnelshift_r(rw[w0], rw[w0 + 1u], sh) : rw[w0];
+    b[1] = sh ? __funnelshift_r(rw[w0 + 4u], rw[w0 + 5u], sh) : rw[w0 + 4u];
+    mma::mma_mx8(acc, a_frag, b, sa, sb_w);
+}
+
+template <u32 NI, u32 STRIDE>
+static __device__ __forceinline__ void smx8_dump_acc(
+    float (*dst)[STRIDE], const float acc[NI][4], u32 lr, u32 col0, u32 t) {
+#pragma unroll
+    for (u32 ni = 0u; ni < NI; ni++) {
+        u32 lc = col0 + (ni << 3u) + (t << 1u);
+        *reinterpret_cast<float2*>(&dst[lr][lc]) = make_float2(acc[ni][0], acc[ni][1]);
+        *reinterpret_cast<float2*>(&dst[lr + 8u][lc]) = make_float2(acc[ni][2], acc[ni][3]);
+    }
+}
+
+static __device__ __forceinline__ void smx8_store_row4(
+    mma::y_t* d, float4 v, u32 o_rs, u32 o_bs) {
+    if (((o_rs | o_bs) & 3u) == 0u) mma::store_y4(d, v);
+    else {
+        mma::store_y(d, 0u, v.x); mma::store_y(d, 1u, v.y);
+        mma::store_y(d, 2u, v.z); mma::store_y(d, 3u, v.w);
+    }
+}
+
+struct Smx8TcCtx {
+    const mma::x_t* xb;
+    const u8* wb;
+    mma::y_t* ob;
+    u32 tid, warp, lane, g, t, a_ld_r, half_c, sa_off;
+    u32 wr0, c0, wr1, c1, w_rem, step_rem, k_blks;
+};
+
+template <u32 W_COLS, u32 THREADS>
+static __device__ __forceinline__ Smx8TcCtx smx8_tc_ctx(
+    const mma::x_t* x, const u8* w, mma::y_t* out, u32 batch, u32 n0, u32 k, u32 block,
+    u32 first, u32 step, u32 x_bs, u32 o_bs) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 g = lane >> 2u, t = lane & 3u, wm = warp & 1u, wk = warp >> 1u;
-    u32 a_ld_r = lane & 15u, half_c = lane >> 4u, sa_off = g + ((t & 1u) << 3u);
-    const mma::x_t* xb = x + u64(batch) * x_bs;
+    u32 g = lane >> 2u, t = lane & 3u;
+    u32 wr0 = tid / W_COLS, c0 = tid - wr0 * W_COLS;
+    u32 i1 = tid + THREADS, wr1 = i1 / W_COLS, c1 = i1 - wr1 * W_COLS;
     const u8* wb = w + u64(batch) * block + first + u64(n0) * step;
-    mma::y_t* ob = out + u64(batch) * o_bs;
-    u32 wr0 = tid / 10u, c0 = tid - wr0 * 10u;
-    u32 i1 = tid + 128u, wr1 = i1 / 10u, c1 = i1 - wr1 * 10u;
-    u32 w_rem = static_cast<u32>(reinterpret_cast<u64>(wb) & 15ull), step_rem = step & 15u;
-    u32 k_blks = k >> 5u, stage = 0u;
-    auto load_w = [&](u32 kb, u32 dst[16][44]) {
-        bool last = (kb + 4u) >= k_blks;
+    return {
+        x + u64(batch) * x_bs, wb, out + u64(batch) * o_bs,
+        tid, warp, lane, g, t, lane & 15u, lane >> 4u, g + ((t & 1u) << 3u),
+        wr0, c0, wr1, c1,
+        static_cast<u32>(reinterpret_cast<u64>(wb) & 15ull), step & 15u, k >> 5u,
+    };
+}
+
+template <u32 K_STEP, u32 W_ROWS, u32 W_COLS, typename QuantXFn, typename MmaFn>
+static __device__ __forceinline__ void smx8_tc_loop(
+    const Smx8TcCtx& c, u32 step, u32 (&w_raw)[2][W_ROWS][W_COLS],
+    QuantXFn&& quant_x, MmaFn&& run_mma) {
+    auto load_w = [&](u32 kb, u32 st) {
+        u32 rem_b = c.k_blks - kb;
+        u32 sb_b = (K_STEP == 4u) ? 132u : (min(K_STEP, rem_b) * 33u);
+        bool last = rem_b <= K_STEP;
         u64 bo = u64(kb) * 33ull;
-        smx8_cp_w32_one(wb, wr0, c0, step, bo, last, dst);
-        if (tid < 32u) smx8_cp_w32_one(wb, wr1, c1, step, bo, last, dst);
+        smx8_cp_w(c.wb, c.wr0, c.c0, step, bo, sb_b, last, w_raw[st]);
+        if (c.wr1 < W_ROWS) smx8_cp_w(c.wb, c.wr1, c.c1, step, bo, sb_b, last, w_raw[st]);
         matmul::cp_commit();
     };
-    float acc[2][4] = {};
-    load_w(0u, sm.k.w_raw[0]);
-    smx8_quant_x32(xb, r0, rows, x_rs, 0u, sm.k.a_q[0], sm.k.a_s[0]);
-    matmul::cp_wait0(); prim::block_sync();
-    for (u32 kb = 0u; kb < k_blks; kb += 4u) {
+    u32 stage = 0u;
+    load_w(0u, 0u);
+    quant_x(0u, 0u);
+    matmul::cp_wait0();
+    prim::block_sync();
+    for (u32 kb = 0u; kb < c.k_blks; kb += K_STEP) {
         u32 next = stage ^ 1u;
-        bool has_next = (kb + 4u) < k_blks;
-        if (has_next) load_w(kb + 4u, sm.k.w_raw[next]);
-        u32 kt_slab = kb & 15u, sb_base = wk << 1u, m_base = wm << 4u, r_ld = m_base + a_ld_r;
-#pragma unroll
-        for (u32 sbi = 0u; sbi < 2u; sbi++) {
-            u32 sb = sb_base + sbi, a_frag[4];
-            mma::ldmatrix_x4(
-                a_frag, &sm.k.a_q[stage][r_ld][(((sb << 1u) | half_c) ^ (r_ld & 7u)) << 2u]);
-            u32 sa = (sm.k.a_s[stage][m_base + sa_off] >> (sb << 3u)) & 0xFFu;
-#pragma unroll
-            for (u32 ni = 0u; ni < 2u; ni++) {
-                u32 wr = (ni << 3u) + g, rem_w = (w_rem + wr * step_rem + kt_slab) & 15u;
-                u32 bo = rem_w + sb * 33u;
-                const u32* rw = sm.k.w_raw[stage][wr];
-                u32 sb_w = u32(reinterpret_cast<const u8*>(rw)[bo]);
-                u32 qo = bo + 1u, w0 = (qo >> 2u) + t, sh = (qo & 3u) << 3u;
-                u32 b[2];
-                b[0] = sh ? __funnelshift_r(rw[w0], rw[w0 + 1u], sh) : rw[w0];
-                b[1] = sh ? __funnelshift_r(rw[w0 + 4u], rw[w0 + 5u], sh) : rw[w0 + 4u];
-                mma::mma_mx8(acc[ni], a_frag, b, sa, sb_w);
-            }
-        }
+        bool has_next = (kb + K_STEP) < c.k_blks;
+        if (has_next) load_w(kb + K_STEP, next);
+        run_mma(stage, kb);
         if (has_next) {
-            smx8_quant_x32(xb, r0, rows, x_rs, kb + 4u, sm.k.a_q[next], sm.k.a_s[next]);
-            matmul::cp_wait0(); prim::block_sync();
+            quant_x(kb + K_STEP, next);
+            matmul::cp_wait0();
+            prim::block_sync();
         }
         stage = next;
     }
     prim::block_sync();
-    u32 lr = (wm << 4u) + g;
-#pragma unroll
-    for (u32 ni = 0u; ni < 2u; ni++) {
-        u32 lc = (ni << 3u) + (t << 1u);
-        *reinterpret_cast<float2*>(&sm.red[wk][lr][lc]) = make_float2(acc[ni][0], acc[ni][1]);
-        *reinterpret_cast<float2*>(&sm.red[wk][lr + 8u][lc]) = make_float2(acc[ni][2], acc[ni][3]);
+}
+
+#define DS41_SMX8_TC_PARAMS                                                                        \
+    const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k,            \
+        u32 block, u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs
+#define DS41_SMX8_TC_ARGS                                                                          \
+    x, w, out, batches, rows, n, k, block, first, step, x_bs, x_rs, o_bs, o_rs
+
+template <bool TC64>
+static __device__ __forceinline__ void smx8_tc_tile(DS41_SMX8_TC_PARAMS) {
+    (void)n;
+    constexpr u32 M_ROWS = TC64 ? 64u : 32u, A_COLS = TC64 ? 16u : 32u;
+    constexpr u32 W_ROWS = TC64 ? 64u : 16u, W_COLS = TC64 ? 24u : 44u;
+    constexpr u32 K_STEP = TC64 ? 2u : 4u, NI = TC64 ? 4u : 2u;
+    union alignas(16) sm_t {
+        struct { u32 a_q[2][M_ROWS][A_COLS]; u32 w_raw[2][W_ROWS][W_COLS]; u32 a_s[2][M_ROWS]; } k;
+        float ep[TC64 ? 1u : 2u][32][TC64 ? 68u : 16u];
+    };
+    __shared__ sm_t sm;
+    u32 rtiles = (rows + M_ROWS - 1u) >> (TC64 ? 6u : 5u);
+    u32 batch, r0, n0;
+    if constexpr (TC64) {
+        bool row_outer = (x_rs > x_bs || o_rs > o_bs)
+            && u64(rows) * x_rs * sizeof(mma::x_t) >= (12ull << 20u);
+        batch = row_outer ? (blockIdx.y % batches) : (blockIdx.y / rtiles);
+        r0 = (row_outer ? (blockIdx.y / batches) : (blockIdx.y % rtiles)) << 6u;
+        n0 = blockIdx.x << 6u;
+    } else {
+        batch = blockIdx.y / rtiles;
+        if (batch >= batches) return;
+        r0 = (blockIdx.y % rtiles) << 5u;
+        n0 = blockIdx.x << 4u;
     }
-    prim::block_sync();
-    u32 sr = tid >> 2u, sc4 = (tid & 3u) << 2u;
-    if (r0 + sr < rows) {
-        float4 va = *reinterpret_cast<const float4*>(&sm.red[0][sr][sc4]);
-        float4 vb = *reinterpret_cast<const float4*>(&sm.red[1][sr][sc4]);
-        float4 v = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
-        mma::y_t* d = ob + u64(r0 + sr) * o_rs + n0 + sc4;
-        if (((o_rs | o_bs) & 3u) == 0u) mma::store_y4(d, v);
-        else {
-            mma::store_y(d, 0u, v.x); mma::store_y(d, 1u, v.y);
-            mma::store_y(d, 2u, v.z); mma::store_y(d, 3u, v.w);
+    Smx8TcCtx c = smx8_tc_ctx<TC64 ? 6u : 10u, TC64 ? 256u : 128u>(
+        x, w, out, batch, n0, k, block, first, step, x_bs, o_bs);
+    u32 wm = TC64 ? (c.warp >> 1u) : (c.warp & 1u);
+    u32 w_other = TC64 ? (c.warp & 1u) : (c.warp >> 1u);
+    float acc[NI][4] = {};
+    smx8_tc_loop<K_STEP>(
+        c, step, sm.k.w_raw,
+        [&](u32 kb, u32 st) {
+            if constexpr (TC64) {
+                smx8_quant_x(c.xb, r0, rows, x_rs, kb, min(2u, c.k_blks - kb),
+                             sm.k.a_q[st], sm.k.a_s[st]);
+            } else {
+                smx8_quant_x32(c.xb, r0, rows, x_rs, kb, sm.k.a_q[st], sm.k.a_s[st]);
+            }
+        },
+        [&](u32 st, u32 kb) {
+            u32 nb = TC64 ? min(2u, c.k_blks - kb) : 2u, kt_slab = kb & 15u;
+            u32 m_base = wm << 4u, r_ld = m_base + c.a_ld_r;
+#pragma unroll
+            for (u32 sbi = 0u; sbi < 2u; sbi++) {
+                if constexpr (TC64) { if (sbi >= nb) break; }
+                u32 sb = TC64 ? sbi : ((w_other << 1u) + sbi), a_frag[4];
+                u32 a_col = TC64 ? smx8_swiz16(r_ld, (sb << 1u) | c.half_c)
+                                 : ((((sb << 1u) | c.half_c) ^ (r_ld & 7u)) << 2u);
+                mma::ldmatrix_x4(a_frag, &sm.k.a_q[st][r_ld][a_col]);
+                u32 sp = sm.k.a_s[st][m_base + c.sa_off];
+                u32 sa = TC64 ? ((sb == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu))
+                              : ((sp >> (sb << 3u)) & 0xFFu);
+#pragma unroll
+                for (u32 ni = 0u; ni < NI; ni++) {
+                    u32 wr = (TC64 ? (w_other << 5u) : 0u) + (ni << 3u) + c.g;
+                    smx8_mma_w(acc[ni], a_frag, sm.k.w_raw[st][wr], sa,
+                               c.w_rem, wr, c.step_rem, kt_slab, sb, c.t);
+                }
+            }
+        });
+    if constexpr (TC64) {
+        u32 sr = c.tid >> 4u, sc4 = (c.tid & 15u) << 2u;
+#pragma unroll
+        for (u32 half = 0u; half < 2u; half++) {
+            if ((wm >> 1u) == half) {
+                smx8_dump_acc<4u, 68u>(sm.ep[0], acc, ((wm & 1u) << 4u) + c.g, w_other << 5u, c.t);
+            }
+            prim::block_sync();
+#pragma unroll
+            for (u32 dr = 0u; dr < 32u; dr += 16u) {
+                u32 r = r0 + (half << 5u) + sr + dr;
+                if (r >= rows) continue;
+                float4 v = *reinterpret_cast<const float4*>(&sm.ep[0][sr + dr][sc4]);
+                smx8_store_row4(c.ob + u64(r) * o_rs + n0 + sc4, v, o_rs, o_bs);
+            }
+            if (half == 0u) prim::block_sync();
+        }
+    } else {
+        smx8_dump_acc<2u, 16u>(sm.ep[w_other], acc, (wm << 4u) + c.g, 0u, c.t);
+        prim::block_sync();
+        u32 sr = c.tid >> 2u, sc4 = (c.tid & 3u) << 2u;
+        if (r0 + sr < rows) {
+            float4 va = *reinterpret_cast<const float4*>(&sm.ep[0][sr][sc4]);
+            float4 vb = *reinterpret_cast<const float4*>(&sm.ep[1][sr][sc4]);
+            float4 v = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+            smx8_store_row4(c.ob + u64(r0 + sr) * o_rs + n0 + sc4, v, o_rs, o_bs);
         }
     }
 }
 
+// High-CTA 32x16x128 Blackwell MXFP8 kernel for small-batch decode.
+extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC32_BLK) void ds41_stacked_mx8_tc32(
+    DS41_SMX8_TC_PARAMS) {
+    smx8_tc_tile<false>(DS41_SMX8_TC_ARGS);
+}
+
 extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC_BLK) void ds41_stacked_mx8_tc64(
-    const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
-    u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
-    union alignas(16) sm_mx_t {
-        struct { u32 a_q[2][64][16]; u32 w_raw[2][64][24]; u32 a_s[2][64]; } k;
-        float out[32][68];
-    };
-    __shared__ sm_mx_t sm;
-    u32 tile = blockIdx.x, rtiles = (rows + 63u) >> 6u, tid = threadIdx.x, warp = tid >> 5u;
-    bool row_outer = (x_rs > x_bs || o_rs > o_bs) && u64(rows) * x_rs * sizeof(mma::x_t) >= (12ull << 20u);
-    u32 batch = row_outer ? (blockIdx.y % batches) : (blockIdx.y / rtiles);
-    u32 r0 = (row_outer ? (blockIdx.y / batches) : (blockIdx.y % rtiles)) << 6u, n0 = tile << 6u;
-    u32 lane = tid & 31u, g = lane >> 2u, t = lane & 3u, wm = warp >> 1u, wn = warp & 1u;
-    u32 a_ld_r = lane & 15u, half_c = lane >> 4u, sa_off = g + ((t & 1u) << 3u);
-    const mma::x_t* xb = x + u64(batch) * x_bs;
-    const u8* wb = w + u64(batch) * block + first + u64(n0) * step;
-    mma::y_t* ob = out + u64(batch) * o_bs;
-    u32 wr0 = tid / 6u, c0 = tid - wr0 * 6u;
-    u32 i1 = tid + 256u, wr1 = i1 / 6u, c1 = i1 - wr1 * 6u;
-    u32 w_rem = static_cast<u32>(reinterpret_cast<u64>(wb) & 15ull), step_rem = step & 15u;
-    u32 k_blks = k >> 5u, stage = 0u;
-    auto load_w = [&](u32 kb, u32 dst[64][24]) {
-        u32 rem_b = k_blks - kb, sb_b = min(2u, rem_b) * 33u;
-        bool last = rem_b <= 2u;
-        u64 bo = u64(kb) * 33ull;
-        smx8_cp_w(wb, wr0, c0, step, bo, sb_b, last, dst);
-        if (wr1 < 64u) smx8_cp_w(wb, wr1, c1, step, bo, sb_b, last, dst);
-        matmul::cp_commit();
-    };
-    float acc[4][4] = {};
-    load_w(0u, sm.k.w_raw[0]);
-    smx8_quant_x(xb, r0, rows, x_rs, 0u, min(2u, k_blks), sm.k.a_q[0], sm.k.a_s[0]);
-    matmul::cp_wait0(); prim::block_sync();
-    for (u32 kb = 0u; kb < k_blks; kb += 2u) {
-        u32 next = stage ^ 1u, nb = min(2u, k_blks - kb);
-        bool has_next = (kb + 2u < k_blks);
-        if (has_next) load_w(kb + 2u, sm.k.w_raw[next]);
-        u32 kt_slab = kb & 15u;
-#pragma unroll
-        for (u32 sb = 0u; sb < 2u; sb++) {
-            if (sb >= nb) break;
-            u32 m_base = wm << 4u, r_ld = m_base + a_ld_r, a_frag[4];
-            mma::ldmatrix_x4(a_frag, &sm.k.a_q[stage][r_ld][smx8_swiz16(r_ld, (sb << 1u) | half_c)]);
-            u32 sp = sm.k.a_s[stage][m_base + sa_off];
-            u32 sa = (sb == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
-#pragma unroll
-            for (u32 ni = 0u; ni < 4u; ni++) {
-                u32 wr = (wn << 5u) + (ni << 3u) + g;
-                u32 rem_w = (w_rem + wr * step_rem + kt_slab) & 15u;
-                u32 bo = rem_w + sb * 33u;
-                u32 sb_w = u32(reinterpret_cast<const u8*>(sm.k.w_raw[stage][wr])[bo]);
-                u32 qo = bo + 1u, w0 = (qo >> 2u) + t, sh = (qo & 3u) << 3u;
-                u32 b[2];
-                b[0] = sh ? __funnelshift_r(sm.k.w_raw[stage][wr][w0], sm.k.w_raw[stage][wr][w0 + 1u], sh)
-                          : sm.k.w_raw[stage][wr][w0];
-                b[1] = sh ? __funnelshift_r(sm.k.w_raw[stage][wr][w0 + 4u], sm.k.w_raw[stage][wr][w0 + 5u], sh)
-                          : sm.k.w_raw[stage][wr][w0 + 4u];
-                mma::mma_mx8(acc[ni], a_frag, b, sa, sb_w);
-            }
-        }
-        if (has_next) {
-            smx8_quant_x(xb, r0, rows, x_rs, kb + 2u, min(2u, k_blks - (kb + 2u)),
-                         sm.k.a_q[next], sm.k.a_s[next]);
-            matmul::cp_wait0(); prim::block_sync();
-        }
-        stage = next;
-    }
-    prim::block_sync();
-    u32 sr = tid >> 4u, sc4 = (tid & 15u) << 2u;
-#pragma unroll
-    for (u32 half = 0u; half < 2u; half++) {
-        if ((wm >> 1u) == half) {
-            u32 lr = ((wm & 1u) << 4u) + g;
-#pragma unroll
-            for (u32 ni = 0u; ni < 4u; ni++) {
-                u32 lc = (wn << 5u) + (ni << 3u) + (t << 1u);
-                *reinterpret_cast<float2*>(&sm.out[lr][lc]) = make_float2(acc[ni][0], acc[ni][1]);
-                *reinterpret_cast<float2*>(&sm.out[lr + 8u][lc]) = make_float2(acc[ni][2], acc[ni][3]);
-            }
-        }
-        prim::block_sync();
-#pragma unroll
-        for (u32 dr = 0u; dr < 32u; dr += 16u) {
-            u32 r = r0 + (half << 5u) + sr + dr;
-            if (r >= rows) continue;
-            float4 v = *reinterpret_cast<const float4*>(&sm.out[sr + dr][sc4]);
-            mma::y_t* d = ob + u64(r) * o_rs + n0 + sc4;
-            if (((o_rs | o_bs) & 3u) == 0u) mma::store_y4(d, v);
-            else {
-                mma::store_y(d, 0u, v.x); mma::store_y(d, 1u, v.y);
-                mma::store_y(d, 2u, v.z); mma::store_y(d, 3u, v.w);
-            }
-        }
-        if (half == 0u) prim::block_sync();
-    }
+    DS41_SMX8_TC_PARAMS) {
+    smx8_tc_tile<true>(DS41_SMX8_TC_ARGS);
 }
 
 // Swapped A=W, B=X 128x128x64 Blackwell MXFP8 Tensor-Core kernel.

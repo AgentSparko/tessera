@@ -343,41 +343,106 @@ pub(crate) struct PickSite {
     pub(crate) w: T,
     pub(crate) ids: T,
     pub(crate) rows: usize,
-    pub(crate) n: usize,
-    pub(crate) k: usize,
-    pub(crate) count: usize,
-    pub(crate) first: usize,
-    pub(crate) shared: bool,
+    pub(crate) dims: [usize; 3],
+    pub(crate) share: Option<usize>,
     pub(crate) repeat: usize,
     pub(crate) x_f32: bool,
 }
 
-fn match_pick_raw(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
+impl PickSite {
+    pub(crate) fn count(&self) -> usize {
+        self.dims[0]
+    }
+    pub(crate) fn n(&self) -> usize {
+        self.dims[1]
+    }
+    pub(crate) fn k(&self) -> usize {
+        self.dims[2]
+    }
+    pub(crate) fn first(&self) -> usize {
+        self.share.unwrap_or(0)
+    }
+    pub(crate) fn shared(&self) -> bool {
+        self.share.is_some()
+    }
+}
+
+pub(crate) struct MixMatch {
+    pub(crate) down: T,
+    pub(crate) gates: T,
+    pub(crate) x_rows: usize,
+    pub(crate) top_k: usize,
+    pub(crate) n: usize,
+    pub(crate) g_bf16: bool,
+}
+
+pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixMatch> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    let &[down, gates] = node.args.as_slice() else {
+        return None;
+    };
+    if tree.root(down) {
+        return None;
+    }
+    let g_bf16 = tessera_device::form_bf16(tree.node(gates).form)?;
+    let dsh = &tree.node(down).shape;
+    let ax = axis as usize;
+    if ax + 2 != dsh.len() {
+        return None;
+    }
+    let x_rows: usize = dsh[..ax].iter().product();
+    let (top_k, n) = (dsh[ax], dsh[ax + 1]);
+    if x_rows == 0 || top_k == 0 || tree.elements(gates) != x_rows * top_k {
+        return None;
+    }
+    Some(MixMatch {
+        down,
+        gates,
+        x_rows,
+        top_k,
+        n,
+        g_bf16,
+    })
+}
+
+pub(crate) fn match_mx4_pick(
+    tree: &Tree,
+    mat: T,
+    n_align: usize,
+    max_count: Option<usize>,
+) -> Option<PickSite> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
     }
-    let (x, pick) = (node.args[0], node.args[1]);
+    let &[x, pick] = node.args.as_slice() else {
+        return None;
+    };
     let pnode = tree.node(pick);
     if pnode.term != Term::Op(Op::Select(Select::Gather)) || tree.root(pick) {
         return None;
     }
-    let (w, ids) = (pnode.args[0], pnode.args[1]);
-    if tree.node(w).form.name() != "mxfp4" || !tree.leaf(w) || tree.node(ids).form.name() != "u32" {
-        return None;
-    }
-    let (first, shared) = match tree.share(w).and_then(|s| s.first_axis0()) {
-        Some(f) => (f, true),
-        None => (0, false),
-    };
-    let x_form = tree.node(x).form;
-    if !plain_float(x_form) {
-        return None;
-    }
-    let &[count, n, k] = tree.node(w).shape.as_slice() else {
+    let &[w, ids] = pnode.args.as_slice() else {
         return None;
     };
-    if count == 0 || count > MAX_EXPERTS || !n.is_multiple_of(n_align) || !k.is_multiple_of(BK) {
+    let wnode = tree.node(w);
+    if wnode.form.name() != "mxfp4" || !tree.leaf(w) || tree.node(ids).form.name() != "u32" {
+        return None;
+    }
+    let x_bf16 = tessera_device::form_bf16(tree.node(x).form)?;
+    let &[count, n, k] = wnode.shape.as_slice() else {
+        return None;
+    };
+    if count == 0
+        || max_count.is_some_and(|cap| count > cap)
+        || n == 0
+        || k == 0
+        || !n.is_multiple_of(n_align)
+        || !k.is_multiple_of(BK)
+    {
         return None;
     }
     let rows = tree.elements(ids);
@@ -390,13 +455,10 @@ fn match_pick_raw(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         w,
         ids,
         rows,
-        n,
-        k,
-        count,
-        first,
-        shared,
+        dims: [count, n, k],
+        share: tree.share(w).and_then(|s| s.first_axis0()),
         repeat: rows / x_rows,
-        x_f32: x_form.name() == "f32",
+        x_f32: !x_bf16,
     })
 }
 
@@ -406,12 +468,12 @@ fn match_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     {
         return None;
     }
-    let site = match_pick_raw(tree, mat, n_align)?;
+    let site = match_mx4_pick(tree, mat, n_align, Some(MAX_EXPERTS))?;
     let x_rows = site.rows / site.repeat;
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     if tune.enabled() == 0
         || site.rows < tune.min_rows()
-        || site.rows < site.count.saturating_mul(tune.min_rpe())
+        || site.rows < site.count().saturating_mul(tune.min_rpe())
     {
         return None;
     }
@@ -440,7 +502,12 @@ fn prep_drafts(
     prep_drafts_raw(
         (site.x, site.ids),
         (
-            site.rows, in_rows, site.k, site.count, site.first, site.x_f32,
+            site.rows,
+            in_rows,
+            site.k(),
+            site.count(),
+            site.first(),
+            site.x_f32,
         ),
         sort_blocks,
         tile_m,
@@ -461,16 +528,16 @@ fn build_drafts(
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
-    let tile_m = pick_tile_m(&tune, site.rows, site.count, false);
+    let tile_m = pick_tile_m(&tune, site.rows, site.count(), false);
     let (mut drafts, max_tiles) = prep_drafts(site, site.rows / site.repeat, sort_blocks, tile_m);
     let (g_bf16, dmix_topk, bias) = dmix.map_or((false, 0, None), |(_, gb, tk, b)| (gb, tk, b));
-    let dmix_res = dmix_topk > 0 && use_dmix_res(&tune, site.n, site.k);
+    let dmix_res = dmix_topk > 0 && use_dmix_res(&tune, site.n(), site.k());
     let gemm = GroupedMx4 {
         rows: site.rows,
-        n: site.n,
-        k: site.k,
-        count: site.count,
-        stride: site.n,
+        n: site.n(),
+        k: site.k(),
+        count: site.count(),
+        stride: site.n(),
         offset: 0,
         repeat: site.repeat,
         tile_m,
@@ -483,9 +550,9 @@ fn build_drafts(
         fused: w_up.is_some(),
         gu_q: false,
         sorted_x: false,
-        dmix_bn256: !dmix_res && dmix_topk > 0 && use_dmix_bn256(&tune, site.n, tile_m),
+        dmix_bn256: !dmix_res && dmix_topk > 0 && use_dmix_bn256(&tune, site.n(), tile_m),
         dmix_res,
-        shared: site.shared,
+        shared: site.shared(),
         g_bf16,
         bias_mode: bias.map_or(0, |(_, m)| m),
         swiglu_lim: swiglu_lim.to_bits(),
@@ -503,9 +570,9 @@ fn build_drafts(
         gemm_reads.push(Read::Node(b));
     }
     let out_elems = if dmix_topk > 0 {
-        x_rows * site.n
+        x_rows * site.n()
     } else {
-        site.rows * site.n
+        site.rows * site.n()
     };
     drafts.push(Draft::new(gemm, gemm_reads, out_elems));
     drafts
@@ -573,12 +640,12 @@ pub(crate) fn match_swiglu_pair(tree: &Tree, at: T) -> Option<(PickSite, T, f32)
             _ => (g_in, other, 0.0f32),
         };
         let (Some(gs), Some(us)) = (
-            match_pick_raw(tree, gate_mat, 1),
-            match_pick_raw(tree, up_mat, 1),
+            match_mx4_pick(tree, gate_mat, 1, Some(MAX_EXPERTS)),
+            match_mx4_pick(tree, up_mat, 1, Some(MAX_EXPERTS)),
         ) else {
             continue;
         };
-        let key = |s: &PickSite| (s.x, s.ids, s.n, s.k, s.count, s.first, s.shared);
+        let key = |s: &PickSite| (s.x, s.ids, s.dims, s.share);
         if key(&gs) == key(&us) {
             return Some((gs, us.w, lim));
         }
@@ -589,7 +656,7 @@ pub(crate) fn match_swiglu_pair(tree: &Tree, at: T) -> Option<(PickSite, T, f32)
 fn match_fused(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<Draft>> {
     let (gs, w_up, lim) = match_swiglu_pair(tree, at)?;
     if !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
-        || !gs.n.is_multiple_of(64)
+        || !gs.n().is_multiple_of(64)
         || tree.compute_at(at) != Compute::Bf16
     {
         return None;
@@ -598,43 +665,22 @@ fn match_fused(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     if tune.enabled() == 0
         || gs.rows < tune.min_rows()
-        || gs.rows < gs.count.saturating_mul(tune.min_rpe())
+        || gs.rows < gs.count().saturating_mul(tune.min_rpe())
     {
         return None;
     }
     Some(build_drafts(tree, &gs, out_form, Some(w_up), lim, None))
 }
 
-fn mix_site(tree: &Tree, at: T) -> Option<(PickSite, T, usize, usize)> {
+fn mix_site(tree: &Tree, at: T) -> Option<(PickSite, MixMatch)> {
     if !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
         || tree.compute_at(at) != Compute::Bf16
     {
         return None;
     }
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    let (down, gates) = (node.args[0], *node.args.get(1)?);
-    if tree.root(down) || !plain_float(tree.node(gates).form) {
-        return None;
-    }
-    let dnode = tree.node(down);
-    let ax = axis as usize;
-    if ax + 2 != dnode.shape.len() {
-        return None;
-    }
-    let (x_rows, top_k, n) = (
-        dnode.shape[..ax].iter().product(),
-        dnode.shape[ax],
-        dnode.shape[ax + 1],
-    );
-    if x_rows == 0 || top_k == 0 || tree.elements(gates) != x_rows * top_k {
-        return None;
-    }
-    let site = match_pick_raw(tree, down, 64)?;
-    (site.repeat == 1 && site.rows == x_rows * top_k && site.n == n)
-        .then_some((site, gates, x_rows, top_k))
+    let m = match_mix(tree, at)?;
+    let site = match_mx4_pick(tree, m.down, 64, Some(MAX_EXPERTS))?;
+    (site.repeat == 1 && site.rows == m.x_rows * m.top_k && site.n() == m.n).then_some((site, m))
 }
 
 fn match_down_mix(
@@ -643,24 +689,23 @@ fn match_down_mix(
     out_form: &'static dyn Stored,
     bias: Option<(T, u8)>,
 ) -> Option<Vec<Draft>> {
-    let (site, gates, x_rows, top_k) = mix_site(tree, at)?;
-    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let (site, m) = mix_site(tree, at)?;
+    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, m.x_rows));
     if tune.enabled() == 0
         || tune.down_mix() == 0
         || (bias.is_some() && tune.fuse_add() == 0)
         || site.rows < tune.min_rows()
-        || site.rows < site.count.saturating_mul(tune.min_rpe())
+        || site.rows < site.count().saturating_mul(tune.min_rpe())
     {
         return None;
     }
-    let g_bf16 = tree.node(gates).form.name() == "bf16";
     Some(build_drafts(
         tree,
         &site,
         out_form,
         None,
         0.0,
-        Some((gates, g_bf16, top_k, bias)),
+        Some((m.gates, m.g_bf16, m.top_k, bias)),
     ))
 }
 
@@ -670,43 +715,42 @@ fn match_routed_ffn(
     out_form: &'static dyn Stored,
     bias: Option<(T, u8)>,
 ) -> Option<Vec<Draft>> {
-    let (ds, gates, x_rows, top_k) = mix_site(tree, at)?;
+    let (ds, m) = mix_site(tree, at)?;
     if tree.root(ds.x) {
         return None;
     }
     let (gs, w_up, lim) = match_swiglu_pair(tree, ds.x)?;
-    if gs.n != ds.k
-        || !gs.n.is_multiple_of(64)
+    if gs.n() != ds.k()
+        || !gs.n().is_multiple_of(64)
         || gs.ids != ds.ids
-        || gs.count != ds.count
-        || gs.first != ds.first
-        || gs.shared != ds.shared
+        || gs.count() != ds.count()
+        || gs.share != ds.share
         || gs.rows != ds.rows
-        || gs.repeat != top_k
+        || gs.repeat != m.top_k
     {
         return None;
     }
-    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, m.x_rows));
     if tune.enabled() == 0
         || tune.down_mix() == 0
         || tune.routed_ffn() == 0
         || (bias.is_some() && tune.fuse_add() == 0)
         || gs.rows < tune.min_rows()
-        || gs.rows < gs.count.saturating_mul(tune.min_rpe())
+        || gs.rows < gs.count().saturating_mul(tune.min_rpe())
     {
         return None;
     }
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
-    let dmix_res = use_dmix_res(&tune, ds.n, ds.k);
+    let dmix_res = use_dmix_res(&tune, ds.n(), ds.k());
     let tile_m = pick_tile_m(
         &tune,
         gs.rows,
-        gs.count,
-        dmix_res && gs.n.is_multiple_of(32),
+        gs.count(),
+        dmix_res && gs.n().is_multiple_of(32),
     );
-    let (mut drafts, max_tiles) = prep_drafts(&gs, x_rows, sort_blocks, tile_m);
-    let mid_words = gs.rows * (gs.n / 4) + (gs.rows * (gs.n / BK)).div_ceil(4);
+    let (mut drafts, max_tiles) = prep_drafts(&gs, m.x_rows, sort_blocks, tile_m);
+    let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
     let gu = GroupedMx4 {
         out_form,
         fused: true,
@@ -714,7 +758,7 @@ fn match_routed_ffn(
         sorted_x: false,
         dmix_bn256: false,
         dmix_res: false,
-        shared: gs.shared,
+        shared: gs.shared(),
         g_bf16: false,
         bias_mode: 0,
         swiglu_lim: lim.to_bits(),
@@ -727,10 +771,10 @@ fn match_routed_ffn(
         min_blocks: u(tune.min_blocks()),
         group_m: u(tune.group_m()),
         rows: gs.rows,
-        n: gs.n,
-        k: gs.k,
-        count: gs.count,
-        stride: gs.n,
+        n: gs.n(),
+        k: gs.k(),
+        count: gs.count(),
+        stride: gs.n(),
         offset: 0,
         repeat: gs.repeat,
     };
@@ -738,17 +782,17 @@ fn match_routed_ffn(
         fused: false,
         gu_q: false,
         sorted_x: true,
-        dmix_bn256: !dmix_res && use_dmix_bn256(&tune, ds.n, tile_m),
+        dmix_bn256: !dmix_res && use_dmix_bn256(&tune, ds.n(), tile_m),
         dmix_res,
-        g_bf16: tree.node(gates).form.name() == "bf16",
-        bias_mode: bias.map_or(0, |(_, m)| m),
+        g_bf16: m.g_bf16,
+        bias_mode: bias.map_or(0, |(_, b)| b),
         swiglu_lim: 0,
-        dmix_topk: top_k,
+        dmix_topk: m.top_k,
         dmix_gn: tune.dmix_gn() as u32,
         dmix_evict: tune.dmix_evict() as u32,
-        n: ds.n,
-        k: ds.k,
-        stride: ds.n,
+        n: ds.n(),
+        k: ds.k(),
+        stride: ds.n(),
         repeat: 1,
         ..gu
     };
@@ -766,14 +810,14 @@ fn match_routed_ffn(
     let mut dmix_reads = vec![
         Read::Draft(4),
         Read::Node(ds.w),
-        Read::Node(gates),
+        Read::Node(m.gates),
         Read::Draft(2),
         Read::Draft(3),
     ];
     if let Some((b, _)) = bias {
         dmix_reads.push(Read::Node(b));
     }
-    drafts.push(Draft::new(dmix, dmix_reads, x_rows * ds.n));
+    drafts.push(Draft::new(dmix, dmix_reads, m.x_rows * ds.n()));
     Some(drafts)
 }
 

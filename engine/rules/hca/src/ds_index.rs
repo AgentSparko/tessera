@@ -389,25 +389,18 @@ fn sc_source(k: &ScoreStep) -> Source {
             ih, id, r, kd, cs, co, cl, bs, k.q_form, k.w_form, k.k_form,
         ),
     };
-    let layout = if k.ragged { k.k_kept } else { kept::DENSE };
-    let body = kept::attach(raw, layout);
-    let entry = format!(
-        "plan_ds_sc_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}",
-        usize::from(k.ragged),
-        usize::from(k.has_cand),
-        layout.name(),
-        k.q_form.name(),
-        k.w_form.name(),
-        k.k_form.name(),
-        ih,
-        id,
-        r,
-        cs,
-        co,
-        cl,
-        bs
-    );
-    Source::named(body, entry)
+    crate::kept_source(
+        raw,
+        k.ragged,
+        k.k_kept,
+        format!(
+            "plan_ds_sc_{}_{}",
+            usize::from(k.ragged),
+            usize::from(k.has_cand)
+        ),
+        &[k.q_form, k.w_form, k.k_form],
+        &[ih, id, r, cs, co, cl, bs],
+    )
 }
 
 fn sc_launches(k: &ScoreStep, step: &Step) -> Vec<Launch> {
@@ -441,13 +434,7 @@ fn sc_launches(k: &ScoreStep, step: &Step) -> Vec<Launch> {
         Arg::count(k.max_cols),
         Arg::count(k.cols_per_row()),
     ]);
-    let layout = if k.ragged { k.k_kept } else { kept::DENSE };
-    args.extend(
-        layout
-            .values(k.seqs, k.context)
-            .into_iter()
-            .map(|v| Arg::count(v as usize)),
-    );
+    crate::push_kept_vals(&mut args, k.ragged, k.k_kept, k.seqs, k.context);
     vec![Launch {
         args,
         shape: Shape::grid((k.groups().max(1), 1), SCORE_THREADS as usize),

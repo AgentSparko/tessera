@@ -203,6 +203,19 @@ impl IdxCore {
             Arg::count(self.k_fmt as usize),
         ]);
     }
+
+    fn score_load(&self, group: usize, out_cols: usize) -> Option<Load> {
+        let rows = self.total_rows.most();
+        Some(Load {
+            threads: rows.max(1) * group,
+            group,
+            trips: self.ih as f64,
+            trip: Ops::default(),
+            reads: vec![(rows * self.max_cols * self.id) as f64],
+            written: (rows * out_cols * 4) as f64,
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -294,17 +307,7 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
 }
 
 fn idx_load(k: &Ds41IdxStep, _: usize) -> Option<Load> {
-    let c = &k.c;
-    let bytes = (c.total_rows.most() * c.max_cols * c.id) as f64;
-    Some(Load {
-        threads: c.total_rows.most().max(1) * SEL_THREADS,
-        group: SEL_THREADS,
-        trips: c.ih as f64,
-        trip: Ops::default(),
-        reads: vec![bytes],
-        written: (c.total_rows.most() * (k.topk + k.ctopk) * 4) as f64,
-        ..Default::default()
-    })
+    k.c.score_load(SEL_THREADS, k.topk + k.ctopk)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -384,17 +387,7 @@ fn sc_launches(k: &Ds41IdxScore, step: &Step) -> Vec<Launch> {
 }
 
 fn sc_load(k: &Ds41IdxScore, _: usize) -> Option<Load> {
-    let c = &k.c;
-    let bytes = (c.total_rows.most() * c.max_cols * c.id) as f64;
-    Some(Load {
-        threads: c.total_rows.most().max(1) * SCORE_THREADS,
-        group: SCORE_THREADS,
-        trips: c.ih as f64,
-        trip: Ops::default(),
-        reads: vec![bytes],
-        written: (c.total_rows.most() * c.max_cols * 4) as f64,
-        ..Default::default()
-    })
+    k.c.score_load(SCORE_THREADS, k.c.max_cols)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -489,6 +482,90 @@ fn sel_load(k: &Ds41IdxSelect, _: usize) -> Option<Load> {
     })
 }
 
+struct IndexInputs {
+    seqs: usize,
+    total_rows: Extent,
+    context: usize,
+    live_ctx: Extent,
+    ih: usize,
+    id: usize,
+    kd: usize,
+    k_kept: &'static dyn Layout,
+    k_sparse: bool,
+    k_read: Read,
+    dep: Option<Read>,
+    k_fmt: u8,
+}
+
+fn index_inputs(tree: &Tree, q: T, k_t: T, ragged: bool) -> Option<Result<IndexInputs, String>> {
+    let qn = tree.node(q);
+    if ragged {
+        let &[_, ih, id] = &qn.shape[..] else {
+            return None;
+        };
+        let kn = tree.node(k_t);
+        let &[seqs, _, kd] = &kn.shape[..] else {
+            return None;
+        };
+        let kc = resolve_cache(tree, k_t)?;
+        if !matches!(kc.layout.name(), "dense" | "paged" | "paged16") {
+            return Some(Err(format!("ds41 index layout {}", kc.layout.name())));
+        }
+        let Some(k_fmt) = fmt_code(kc.form.name()) else {
+            return Some(Err(format!("ds41 index k form {}", kc.form.name())));
+        };
+        return Some(Ok(IndexInputs {
+            seqs,
+            total_rows: qn.extents[0],
+            context: kc.context,
+            live_ctx: kn.extents[1],
+            ih,
+            id,
+            kd,
+            k_kept: kc.layout,
+            k_sparse: kc.sparse,
+            k_read: kc.read,
+            dep: kc.dep,
+            k_fmt,
+        }));
+    }
+    if qn.extents[0].runtime() {
+        return None;
+    }
+    let &[seqs, context, ih, id] = &qn.shape[..] else {
+        return None;
+    };
+    let Some(k_fmt) = fmt_code(tree.node(k_t).form.name()) else {
+        return Some(Err("ds41 index forward k form unsupported".into()));
+    };
+    let live_ctx = qn.extents[1];
+    Some(Ok(IndexInputs {
+        seqs,
+        total_rows: Extent::Fixed(seqs * live_ctx.most()),
+        context,
+        live_ctx,
+        ih,
+        id,
+        kd: id,
+        k_kept: kept::DENSE,
+        k_sparse: false,
+        k_read: Read::Node(k_t),
+        dep: None,
+        k_fmt,
+    }))
+}
+
+fn push_opt_reads(dst: &mut Vec<Read>, args: &[T], has_cand: bool, ragged: bool) {
+    if has_cand {
+        dst.push(Read::Node(args[3]));
+    }
+    if ragged {
+        let base = 3 + usize::from(has_cand);
+        dst.push(Read::Node(args[base]));
+        dst.push(Read::Node(args[base + 1]));
+    }
+}
+
 fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::SparseIndex(cfg)) = &node.term else {
@@ -498,70 +575,16 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return Some(Err("ds41 index topk exceeds 2048".into()));
     }
     let (q, w, k_t) = (node.args[0], node.args[1], node.args[2]);
-    if !plain_io(tree.node(q).form) {
+    let Some(q_bf16) = tessera_device::form_bf16(tree.node(q).form) else {
         return Some(Err("ds41 index q form unsupported".into()));
-    }
-    let q_bf16 = tree.node(q).form.name() == "bf16";
-    if !plain_io(tree.node(w).form) {
+    };
+    let Some(w_bf16) = tessera_device::form_bf16(tree.node(w).form) else {
         return Some(Err("ds41 index w form unsupported".into()));
-    }
-    let w_bf16 = tree.node(w).form.name() == "bf16";
-    let (seqs, total_rows, context, live_ctx, ih, id, kd, k_kept, k_sparse, k_read, dep, k_fmt) =
-        if cfg.ragged {
-            let &[_, ih, id] = &tree.node(q).shape[..] else {
-                return None;
-            };
-            let kn = tree.node(k_t);
-            let &[seqs, _, kd] = &kn.shape[..] else {
-                return None;
-            };
-            let kc = resolve_cache(tree, k_t)?;
-            if !matches!(kc.layout.name(), "dense" | "paged" | "paged16") {
-                return Some(Err(format!("ds41 index layout {}", kc.layout.name())));
-            }
-            let Some(k_fmt) = fmt_code(kc.form.name()) else {
-                return Some(Err(format!("ds41 index k form {}", kc.form.name())));
-            };
-            (
-                seqs,
-                tree.node(q).extents[0],
-                kc.context,
-                kn.extents[1],
-                ih,
-                id,
-                kd,
-                kc.layout,
-                kc.sparse,
-                kc.read,
-                kc.dep,
-                k_fmt,
-            )
-        } else {
-            let qn = tree.node(q);
-            if qn.extents[0].runtime() {
-                return None;
-            }
-            let &[seqs, ctx, ih, id] = &qn.shape[..] else {
-                return None;
-            };
-            let Some(k_fmt) = fmt_code(tree.node(k_t).form.name()) else {
-                return Some(Err("ds41 index forward k form unsupported".into()));
-            };
-            (
-                seqs,
-                Extent::Fixed(seqs * qn.extents[1].most()),
-                ctx,
-                qn.extents[1],
-                ih,
-                id,
-                id,
-                kept::DENSE,
-                false,
-                Read::Node(k_t),
-                None,
-                k_fmt,
-            )
-        };
+    };
+    let inp = match index_inputs(tree, q, k_t, cfg.ragged)? {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     let ratio = cfg.ratio as usize;
     let bs = cfg.block_size.max(1) as usize;
     let cand_stride = if cfg.has_cand {
@@ -571,21 +594,21 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     };
     let cand_off = (cfg.cand_off as usize).min(cand_stride);
     let cand_len = cand_stride.saturating_sub(cand_off);
-    let live_cols = (live_ctx.most().min(context) / ratio).max(1);
+    let live_cols = (inp.live_ctx.most().min(inp.context) / ratio).max(1);
     let max_cols = if cfg.has_cand {
         (cand_len * bs).max(1)
     } else {
         live_cols
     };
-    let rows = total_rows.most().max(1);
+    let rows = inp.total_rows.most().max(1);
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let auto_batch = (SCRATCH_FLOATS / max_cols).clamp(1, rows);
     let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
-    let tc = id == 128 && ih >= 16 && ih.is_multiple_of(16);
+    let tc = inp.id == 128 && inp.ih >= 16 && inp.ih.is_multiple_of(16);
     let mx8 = tc
         && cfg.ragged
         && (cfg.has_cand || batch >= 2)
-        && matches!(k_fmt, 2 | 4)
+        && matches!(inp.k_fmt, 2 | 4)
         && tune.mx8() != 0
         && tree.chip.starts_with("sm_12");
     let score_y = score_grid_y(batch, mx8);
@@ -595,62 +618,48 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         .clamp(32, 2048);
     let tile_cols = tune.tile_cols(|| auto_tc).next_multiple_of(32).max(32);
 
-    let mut reads = vec![Read::Node(q), Read::Node(w), k_read];
-    if cfg.has_cand {
-        reads.push(Read::Node(node.args[3]));
-    }
-    if cfg.ragged {
-        let b = 3 + usize::from(cfg.has_cand);
-        reads.push(Read::Node(node.args[b]));
-        reads.push(Read::Node(node.args[b + 1]));
-    }
-    if let Some(d) = dep {
+    let mut reads = vec![Read::Node(q), Read::Node(w), inp.k_read];
+    push_opt_reads(&mut reads, &node.args, cfg.has_cand, cfg.ragged);
+    if let Some(d) = inp.dep {
         reads.push(d);
     }
     let sc_len = (batch * max_cols).max(1);
-    let out_len = total_rows.most() * cfg.out_len() as usize;
+    let out_len = inp.total_rows.most() * cfg.out_len() as usize;
     let core = IdxCore {
         ragged: cfg.ragged,
         has_cand: cfg.has_cand,
-        has_dep: dep.is_some(),
+        has_dep: inp.dep.is_some(),
         tc,
         mx8,
-        seqs,
-        total_rows,
-        live_ctx,
-        context,
+        seqs: inp.seqs,
+        total_rows: inp.total_rows,
+        live_ctx: inp.live_ctx,
+        context: inp.context,
         max_cols,
         tile_cols,
-        ih,
-        id,
+        ih: inp.ih,
+        id: inp.id,
         ratio,
-        kd,
+        kd: inp.kd,
         cand_stride,
         cand_off,
         cand_len,
         bs,
-        k_kept,
-        k_sparse,
+        k_kept: inp.k_kept,
+        k_sparse: inp.k_sparse,
         q_bf16,
         w_bf16,
-        k_fmt,
+        k_fmt: inp.k_fmt,
     };
     if batch >= rows {
         let mut sel_reads = vec![Read::Draft(0)];
-        if cfg.has_cand {
-            sel_reads.push(Read::Node(node.args[3]));
-        }
-        if cfg.ragged {
-            let b = 3 + usize::from(cfg.has_cand);
-            sel_reads.push(Read::Node(node.args[b]));
-            sel_reads.push(Read::Node(node.args[b + 1]));
-        }
+        push_opt_reads(&mut sel_reads, &node.args, cfg.has_cand, cfg.ragged);
         let select = Ds41IdxSelect {
             ragged: cfg.ragged,
             has_cand: cfg.has_cand,
-            seqs,
-            total_rows,
-            live_ctx,
+            seqs: inp.seqs,
+            total_rows: inp.total_rows,
+            live_ctx: inp.live_ctx,
             max_cols,
             ratio,
             topk: cfg.topk as usize,

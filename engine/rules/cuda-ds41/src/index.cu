@@ -358,6 +358,23 @@ TESSERA_FN void dsi_radix_topk(
     }
     if (n_valid == 0u) return;
     u32 take = min(n_valid, limit_k);
+    auto compact_hit = [&](bool hit, u32 i, u32& cnt) {
+        u32 bmask = __ballot_sync(0xFFFFFFFFu, hit);
+        u32 w_off = __popc(bmask & ((1u << lane) - 1u));
+        if (lane == 31u) s_scan[warp] = __popc(bmask);
+        prim::block_sync();
+        u32 wb = 0u, tot = 0u;
+        for (u32 w = 0u; w < 8u; w++) {
+            if (w < warp) wb += s_scan[w];
+            tot += s_scan[w];
+        }
+        if (hit) {
+            u32 slot_i = cnt + wb + w_off;
+            if (slot_i < take) s_pick[slot_i] = fetch_id(i);
+        }
+        cnt += tot;
+        prim::block_sync();
+    };
     if (n_valid <= limit_k) {
         if (KNOWN_VALID) {
             for (u32 i = tid; i < take; i += DS_IDX_SEL_THREADS) s_pick[i] = fetch_id(i);
@@ -367,110 +384,78 @@ TESSERA_FN void dsi_radix_topk(
             for (u32 i0 = 0u; i0 < count; i0 += DS_IDX_SEL_THREADS) {
                 u32 i = i0 + tid;
                 bool ok = (i < count) && (fetch_val(i) != attn_neg_inf());
-                u32 bmask = __ballot_sync(0xFFFFFFFFu, ok);
-                u32 w_off = __popc(bmask & ((1u << lane) - 1u));
-                if (lane == 31u) s_scan[warp] = __popc(bmask);
-                prim::block_sync();
-                u32 wb = 0u, tot = 0u;
-                for (u32 w = 0u; w < 8u; w++) {
-                    if (w < warp) wb += s_scan[w];
-                    tot += s_scan[w];
-                }
-                if (ok) {
-                    u32 slot_i = cnt + wb + w_off;
-                    if (slot_i < take) s_pick[slot_i] = fetch_id(i);
-                }
-                cnt += tot;
-                prim::block_sync();
+                compact_hit(ok, i, cnt);
             }
         }
-        dsi_bitonic_sort(s_pick, take, tid);
-        for (u32 i = tid; i < take; i += DS_IDX_SEL_THREADS) dst[i] = s_pick[i];
+    } else {
+        if (tid == 0u) {
+            s_prefix = 0u;
+            s_rem = take;
+        }
         prim::block_sync();
-        return;
-    }
-
-    if (tid == 0u) {
-        s_prefix = 0u;
-        s_rem = take;
-    }
-    prim::block_sync();
-    for (u32 pass = 0u; pass < 4u; pass++) {
-        u32 shift = 24u - pass * 8u;
-        u32 mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-        hist[tid] = 0u;
-        prim::block_sync();
-        u32 pref = s_prefix;
-        for (u32 i0 = 0u; i0 < count; i0 += DS_IDX_SEL_THREADS) {
-            u32 i = i0 + tid;
-            bool ok = false;
-            u32 bkt = 0u;
-            if (i < count) {
-                float v = fetch_val(i);
-                if (v != attn_neg_inf()) {
-                    u32 k = dsi_f32_order(v);
-                    if ((k & mask) == pref) {
-                        ok = true;
-                        bkt = (k >> shift) & 0xFFu;
+        for (u32 pass = 0u; pass < 4u; pass++) {
+            u32 shift = 24u - pass * 8u;
+            u32 mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+            hist[tid] = 0u;
+            prim::block_sync();
+            u32 pref = s_prefix;
+            for (u32 i0 = 0u; i0 < count; i0 += DS_IDX_SEL_THREADS) {
+                u32 i = i0 + tid;
+                bool ok = false;
+                u32 bkt = 0u;
+                if (i < count) {
+                    float v = fetch_val(i);
+                    if (v != attn_neg_inf()) {
+                        u32 k = dsi_f32_order(v);
+                        if ((k & mask) == pref) {
+                            ok = true;
+                            bkt = (k >> shift) & 0xFFu;
+                        }
                     }
                 }
-            }
-            u32 active = __ballot_sync(0xFFFFFFFFu, ok);
-            if (ok) {
-                u32 eq = __match_any_sync(active, bkt);
-                if (lane == (__ffs(eq) - 1u)) atomicAdd(&hist[bkt], __popc(eq));
-            }
-        }
-        prim::block_sync();
-        u32 c = hist[255u - tid];
-        u32 wsum = c;
-#pragma unroll
-        for (u32 o = 1u; o < 32u; o <<= 1u) {
-            u32 v = __shfl_up_sync(0xFFFFFFFFu, wsum, o);
-            if (lane >= o) wsum += v;
-        }
-        if (lane == 31u) s_scan[warp] = wsum;
-        u32 rem = s_rem;
-        prim::block_sync();
-        u32 wb = 0u;
-#pragma unroll
-        for (u32 w = 0u; w < 8u; w++) if (w < warp) wb += s_scan[w];
-        u32 incl = wb + wsum;
-        u32 excl = incl - c;
-        if (rem == 0u ? (tid == 0u) : (excl < rem && rem <= incl)) {
-            s_prefix = pref | ((255u - tid) << shift);
-            s_rem = (rem == 0u) ? 0u : (rem - excl);
-        }
-        prim::block_sync();
-    }
-    u32 thr = s_prefix;
-    u32 cnt = 0u;
-    for (u32 pass = 0u; pass < 2u && cnt < take; pass++) {
-        for (u32 i0 = 0u; i0 < count && cnt < take; i0 += DS_IDX_SEL_THREADS) {
-            u32 i = i0 + tid;
-            bool hit = false;
-            if (i < count) {
-                float v = fetch_val(i);
-                if (v != attn_neg_inf()) {
-                    u32 ord = dsi_f32_order(v);
-                    hit = (pass == 0u) ? (ord > thr) : (ord == thr);
+                u32 active = __ballot_sync(0xFFFFFFFFu, ok);
+                if (ok) {
+                    u32 eq = __match_any_sync(active, bkt);
+                    if (lane == (__ffs(eq) - 1u)) atomicAdd(&hist[bkt], __popc(eq));
                 }
             }
-            u32 bmask = __ballot_sync(0xFFFFFFFFu, hit);
-            u32 w_off = __popc(bmask & ((1u << lane) - 1u));
-            if (lane == 31u) s_scan[warp] = __popc(bmask);
             prim::block_sync();
-            u32 wb = 0u, tot = 0u;
-            for (u32 w = 0u; w < 8u; w++) {
-                if (w < warp) wb += s_scan[w];
-                tot += s_scan[w];
+            u32 c = hist[255u - tid];
+            u32 wsum = c;
+#pragma unroll
+            for (u32 o = 1u; o < 32u; o <<= 1u) {
+                u32 v = __shfl_up_sync(0xFFFFFFFFu, wsum, o);
+                if (lane >= o) wsum += v;
             }
-            if (hit) {
-                u32 slot_i = cnt + wb + w_off;
-                if (slot_i < take) s_pick[slot_i] = fetch_id(i);
-            }
-            cnt += tot;
+            if (lane == 31u) s_scan[warp] = wsum;
+            u32 rem = s_rem;
             prim::block_sync();
+            u32 wb = 0u;
+#pragma unroll
+            for (u32 w = 0u; w < 8u; w++) if (w < warp) wb += s_scan[w];
+            u32 incl = wb + wsum;
+            u32 excl = incl - c;
+            if (rem == 0u ? (tid == 0u) : (excl < rem && rem <= incl)) {
+                s_prefix = pref | ((255u - tid) << shift);
+                s_rem = (rem == 0u) ? 0u : (rem - excl);
+            }
+            prim::block_sync();
+        }
+        u32 thr = s_prefix;
+        u32 cnt = 0u;
+        for (u32 pass = 0u; pass < 2u && cnt < take; pass++) {
+            for (u32 i0 = 0u; i0 < count && cnt < take; i0 += DS_IDX_SEL_THREADS) {
+                u32 i = i0 + tid;
+                bool hit = false;
+                if (i < count) {
+                    float v = fetch_val(i);
+                    if (v != attn_neg_inf()) {
+                        u32 ord = dsi_f32_order(v);
+                        hit = (pass == 0u) ? (ord > thr) : (ord == thr);
+                    }
+                }
+                compact_hit(hit, i, cnt);
+            }
         }
     }
     dsi_bitonic_sort(s_pick, take, tid);
@@ -651,39 +636,32 @@ TESSERA_FN void dsi_select(
         }                                                                                          \
     }
 
-DSI_BATCH_ENTRY(
-    tessera_ds41_idx_batch,
-    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
-                 m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
-                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+#define DSI_TC_CALL(M0)                                                                            \
+    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,                                  \
+                 M0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,                           \
+                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,                         \
+                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-DSI_BATCH_MX8_ENTRY(
-    tessera_ds41_idx_batch_mx8,
-    dsi_score_mx8(q, w, k_buf, slots, positions, scores, pt,
-                  m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                  ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-DSI_BATCH_MX8_ENTRY(
-    tessera_ds41_idx_batch_cand_mx8,
-    dsi_score_cand_mx8(q, w, k_buf, cand, slots, positions, scores, pt,
-                       m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                       ih, ratio, kd, cand_stride, cand_off, cand_len, bs,
-                       ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+#define DSI_MX8_CALL(M0)                                                                           \
+    dsi_score_mx8(q, w, k_buf, slots, positions, scores, pt,                                       \
+                  M0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,                          \
+                  ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt)
+#define DSI_CAND_MX8_CALL(M0)                                                                      \
+    dsi_score_cand_mx8(q, w, k_buf, cand, slots, positions, scores, pt,                            \
+                       M0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,                     \
+                       ih, ratio, kd, cand_stride, cand_off, cand_len, bs,                         \
+                       ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt)
+#define DSI_BATCH_MX8_DEF DSI_BATCH_MX8_ENTRY
 #else
-DSI_BATCH_ENTRY(
-    tessera_ds41_idx_batch_mx8,
-    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
-                 m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
-                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-DSI_BATCH_ENTRY(
-    tessera_ds41_idx_batch_cand_mx8,
-    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
-                 m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
-                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
+#define DSI_MX8_CALL(M0) DSI_TC_CALL(M0)
+#define DSI_CAND_MX8_CALL(M0) DSI_TC_CALL(M0)
+#define DSI_BATCH_MX8_DEF DSI_BATCH_ENTRY
 #endif
+
+DSI_BATCH_ENTRY(tessera_ds41_idx_batch, DSI_TC_CALL(m0))
+DSI_BATCH_MX8_DEF(tessera_ds41_idx_batch_mx8, DSI_MX8_CALL(m0))
+DSI_BATCH_MX8_DEF(tessera_ds41_idx_batch_cand_mx8, DSI_CAND_MX8_CALL(m0))
 
 #define DSI_SCORE_ENTRY(NAME, THREADS, CALL)                                                       \
     extern "C" __global__ __launch_bounds__(THREADS) void NAME(                                    \
@@ -696,46 +674,15 @@ DSI_BATCH_ENTRY(
         CALL;                                                                                      \
     }
 
-DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_tc, DS_IDX_SCORE_THREADS,
-    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
-                 0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
-                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-
+DSI_SCORE_ENTRY(tessera_ds41_idx_score_tc, DS_IDX_SCORE_THREADS, DSI_TC_CALL(0u))
 DSI_SCORE_ENTRY(
     tessera_ds41_idx_score_gen, DS_IDX_SCORE_THREADS,
     dsi_score_gen(q, w, k_buf, cand, slots, positions, scores, pt,
                   0u, nm, live_rows, seqs, live_ctx, max_cols,
                   ih, id, ratio, kd, has_cand, cand_stride, cand_off,
                   cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_mx8, DS_IDX_MX8_THREADS,
-    dsi_score_mx8(q, w, k_buf, slots, positions, scores, pt,
-                  0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                  ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_cand_mx8, DS_IDX_MX8_THREADS,
-    dsi_score_cand_mx8(q, w, k_buf, cand, slots, positions, scores, pt,
-                       0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                       ih, ratio, kd, cand_stride, cand_off, cand_len, bs,
-                       ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-#else
-DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_mx8, DS_IDX_MX8_THREADS,
-    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
-                 0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
-                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-DSI_SCORE_ENTRY(
-    tessera_ds41_idx_score_cand_mx8, DS_IDX_MX8_THREADS,
-    dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt,
-                 0u, nm, live_rows, seqs, live_ctx, max_cols, tile_cols,
-                 ih, ratio, kd, has_cand, cand_stride, cand_off, cand_len,
-                 bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-#endif
+DSI_SCORE_ENTRY(tessera_ds41_idx_score_mx8, DS_IDX_MX8_THREADS, DSI_MX8_CALL(0u))
+DSI_SCORE_ENTRY(tessera_ds41_idx_score_cand_mx8, DS_IDX_MX8_THREADS, DSI_CAND_MX8_CALL(0u))
 
 extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS) void tessera_ds41_idx_select(
     const float* scores, const u32* cand, const u32* slots, const u32* positions, u32* out,

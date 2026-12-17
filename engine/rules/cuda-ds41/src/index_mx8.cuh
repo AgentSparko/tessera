@@ -203,6 +203,15 @@ TESSERA_FN void dsi_load_q_mx8(
     w8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
 }
 
+TESSERA_FN void dsi_load_q2(
+    const void* q, const void* w, u32 m, u32 ih, u32 rg, u32 t, u32 lane,
+    u32 q_fmt, u32 w_fmt, u32 qr[2][4][4], u32 qsc[2][4], float w0[2], float w8[2]) {
+    dsi_load_q_mx8(q, w, m, ih, 0u, rg, t, lane, q_fmt, w_fmt, qr[0], qsc[0], w0[0], w8[0]);
+    if (ih >= 32u) {
+        dsi_load_q_mx8(q, w, m, ih, 16u, rg, t, lane, q_fmt, w_fmt, qr[1], qsc[1], w0[1], w8[1]);
+    }
+}
+
 TESSERA_FN void dsi_mma_mx8_16h(
     const u8 (*k_smem)[128], const u8 (*ksc_smem)[4],
     const u32 qr[4][4], const u32 qsc[4], float w0, float w8,
@@ -255,6 +264,98 @@ TESSERA_FN void dsi_mx8_reduce_store(
     }
 }
 
+TESSERA_FN void dsi_score_tile(
+    const u8 (*k_smem)[128], const u8 (*ksc_smem)[4], const void* q, const void* w,
+    u32 m, u32 ih, u32 q_fmt, u32 w_fmt, const u32 qr[2][4][4], const u32 qsc[2][4],
+    const float w0[2], const float w8[2], u32 krow0, u32 k_ch_bit, u32 l_row7,
+    u32 rg, u32 t, u32 lane, float* scores, u64 sc_base, u32 j0, u32 lim) {
+    float acc[8];
+    dsi_mma_mx8_16h(k_smem, ksc_smem, qr[0], qsc[0], w0[0], w8[0],
+                    krow0, k_ch_bit, l_row7, rg, acc, true);
+    if (ih >= 32u) {
+        dsi_mma_mx8_16h(k_smem, ksc_smem, qr[1], qsc[1], w0[1], w8[1],
+                        krow0, k_ch_bit, l_row7, rg, acc, false);
+    }
+    if (ih > 32u) {
+#pragma unroll 1
+        for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
+            float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
+            float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
+#pragma unroll
+            for (u32 half = 0u; half < 2u; half++) {
+                u32 kbase = half << 4u;
+                float s0[4] = {}, s1[4] = {};
+#pragma unroll 1
+                for (u32 ds = 0u; ds < 4u; ds++) {
+                    u32 qh[4], hsc, kb[4];
+                    dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
+                    u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
+                    attn_ldm_x4(kb, &k_smem[krow0 + kbase][k_sw]);
+                    mma::mma_mx8(s0, qh, kb, hsc, u32(ksc_smem[kbase + rg][ds]));
+                    mma::mma_mx8(s1, qh, kb + 2u, hsc, u32(ksc_smem[kbase + 8u + rg][ds]));
+                }
+                dsi_relu_pair_acc(acc + (half << 2u), s0, hw0, hw8, false);
+                dsi_relu_pair_acc(acc + (half << 2u) + 2u, s1, hw0, hw8, false);
+            }
+        }
+    }
+    dsi_mx8_reduce_store(acc, scores, sc_base, j0, lim, rg, t);
+}
+
+TESSERA_FN void dsi_stage_krow(
+    const void* k_buf, u8 k_dst[128], u8 ksc_dst[4], u8* valid_dst,
+    u32 kr, u32 c, u32 lane, u32 cc, u32 lim, u32 klen, bool ident,
+    const u32* cand, u64 crow, u32 cand_len, u32 bs,
+    u32 ragged, const u32* pt, u32 slot, u32 ratio, u32 ctx_param, u32 pshift,
+    u32 kd, u32 k_fmt) {
+    u32 src = lane & 24u;
+    u32 ok_u = 0u, pr_lo = 0u, pr_hi = 0u;
+    if (c == 0u) {
+        u32 tok = cc;
+        bool ok = (cc < lim)
+            && (ident ? (cc < klen)
+                      : dsi_resolve_col(cc, klen, 1u, cand, crow, cand_len, bs, tok));
+        if (valid_dst != nullptr) *valid_dst = ok ? 1u : 0u;
+        ok_u = ok ? 1u : 0u;
+        if (ok) {
+            u64 pr = dsi_krow(ragged, pt, slot, tok, ratio, ctx_param, pshift);
+            pr_lo = u32(pr);
+            pr_hi = u32(pr >> 32u);
+        }
+    }
+    ok_u = __shfl_sync(0xFFFFFFFFu, ok_u, src);
+    pr_lo = __shfl_sync(0xFFFFFFFFu, pr_lo, src);
+    pr_hi = __shfl_sync(0xFFFFFFFFu, pr_hi, src);
+    u64 prow = u64(pr_lo) | (u64(pr_hi) << 32u);
+    dsi_load_k16_mx8(k_buf, k_dst, ksc_dst, kr, c, ok_u != 0u, prow, kd, k_fmt);
+}
+
+template <u32 K_CAP, typename LoadKFn, typename ActiveFn>
+TESSERA_FN void dsi_run_k32(
+    u32 c_begin, u32 c_lim, u32 store_lim, LoadKFn&& load_k, ActiveFn&& is_active,
+    const u8 (&k_buf_sm)[2][K_CAP][128], const u8 (&ksc_sm)[2][K_CAP][4], const void* q,
+    const void* w, u32 m, u32 ih, u32 q_fmt, u32 w_fmt, const u32 qr[2][4][4], const u32 qsc[2][4],
+    const float w0[2], const float w8[2], u32 lane, float* scores, u64 sc_base) {
+    u32 rg = lane >> 2u, t = lane & 3u;
+    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
+    u32 k_ch_bit = (lane >> 3u) & 1u, l_row7 = lane & 7u;
+    u32 st = 0u;
+    load_k(0u, c_begin);
+    prim::block_sync();
+    for (u32 j0 = c_begin; j0 < c_lim; j0 += 32u) {
+        u32 nst = st ^ 1u;
+        bool has_next = (j0 + 32u < c_lim);
+        if (has_next) load_k(nst, j0 + 32u);
+        if (is_active(j0)) {
+            dsi_score_tile(k_buf_sm[st], ksc_sm[st], q, w, m, ih, q_fmt, w_fmt,
+                           qr, qsc, w0, w8, krow0, k_ch_bit, l_row7, rg, t, lane,
+                           scores, sc_base, j0, store_lim);
+        }
+        if (has_next) prim::block_sync();
+        st = nst;
+    }
+}
+
 // Blackwell 8-row mma_mx8 scorer for has_cand==0, id==128, ih%16==0.
 TESSERA_FN void dsi_score_mx8(
     const void* q, const void* w, const void* k_buf,
@@ -298,36 +399,17 @@ TESSERA_FN void dsi_score_mx8(
     u32 my_klen = (warp < nr) ? sm.my_klen[warp] : 0u;
     u64 sc_base = u64(lm) * u64(max_cols);
 
-    u32 rg = lane >> 2u, t = lane & 3u;
     u32 qr[2][4][4], qsc[2][4];
     float w0[2] = {}, w8[2] = {};
     if (my_klen > c_begin) {
-        u32 m = m0 + lm;
-        dsi_load_q_mx8(q, w, m, ih, 0u, rg, t, lane, q_fmt, w_fmt, qr[0], qsc[0], w0[0], w8[0]);
-        if (ih >= 32u) {
-            dsi_load_q_mx8(q, w, m, ih, 16u, rg, t, lane, q_fmt, w_fmt, qr[1], qsc[1], w0[1], w8[1]);
-        }
+        dsi_load_q2(q, w, m0 + lm, ih, lane >> 2u, lane & 3u, lane, q_fmt, w_fmt, qr, qsc, w0, w8);
     }
     auto load_k = [&](u32 st, u32 j0) {
         u32 kr = tid >> 3u, c = tid & 7u;
-        u32 cc = j0 + kr;
-        bool ok = cc < sm.c_lim;
-        u32 pr_lo = 0u, pr_hi = 0u;
-        if (c == 0u && ok) {
-            u64 pr = dsi_krow(ragged, pt, sm.cur_slot, cc, ratio, ctx_param, pshift);
-            pr_lo = u32(pr);
-            pr_hi = u32(pr >> 32u);
-        }
-        u32 src = lane & 24u;
-        pr_lo = __shfl_sync(0xFFFFFFFFu, pr_lo, src);
-        pr_hi = __shfl_sync(0xFFFFFFFFu, pr_hi, src);
-        u64 prow = u64(pr_lo) | (u64(pr_hi) << 32u);
-        dsi_load_k16_mx8(k_buf, sm.k[st][kr], sm.ksc[st][kr], kr, c, ok, prow, kd, k_fmt);
+        dsi_stage_krow(k_buf, sm.k[st][kr], sm.ksc[st][kr], nullptr, kr, c, lane, j0 + kr,
+                       sm.c_lim, sm.c_lim, true, nullptr, 0ull, 0u, 1u,
+                       ragged, pt, sm.cur_slot, ratio, ctx_param, pshift, kd, k_fmt);
     };
-
-    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 k_ch_bit = (lane >> 3u) & 1u;
-    u32 l_row7 = lane & 7u;
     u32 passes = sm.same_slot ? 1u : nr;
     for (u32 pass = 0u; pass < passes; pass++) {
         if (pass > 0u) prim::block_sync();
@@ -344,60 +426,10 @@ TESSERA_FN void dsi_score_mx8(
         }
         prim::block_sync();
         if (c_begin >= sm.c_lim) continue;
-        u32 st = 0u;
-        load_k(0u, c_begin);
-        prim::block_sync();
-        for (u32 j0 = c_begin; j0 < sm.c_lim; j0 += 32u) {
-            u32 nst = st ^ 1u;
-            bool has_next = (j0 + 32u < sm.c_lim);
-            if (has_next) load_k(nst, j0 + 32u);
-            bool active = sm.same_slot ? (j0 < my_klen) : (warp == pass && j0 < my_klen);
-            if (active) {
-                float acc[8];
-                dsi_mma_mx8_16h(sm.k[st], sm.ksc[st], qr[0], qsc[0], w0[0], w8[0],
-                                krow0, k_ch_bit, l_row7, rg, acc, true);
-                if (ih >= 32u) {
-                    dsi_mma_mx8_16h(sm.k[st], sm.ksc[st], qr[1], qsc[1], w0[1], w8[1],
-                                    krow0, k_ch_bit, l_row7, rg, acc, false);
-                }
-                if (ih > 32u) {
-                    u32 m = m0 + lm;
-#pragma unroll 1
-                    for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
-                        float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
-                        float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
-                        float s0[4] = {}, s1[4] = {};
-#pragma unroll 1
-                        for (u32 ds = 0u; ds < 4u; ds++) {
-                            u32 qh[4], hsc, kb[4];
-                            dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
-                            u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                            attn_ldm_x4(kb, &sm.k[st][krow0][k_sw]);
-                            mma::mma_mx8(s0, qh, kb, hsc, u32(sm.ksc[st][rg][ds]));
-                            mma::mma_mx8(s1, qh, kb + 2u, hsc, u32(sm.ksc[st][8u + rg][ds]));
-                        }
-                        dsi_relu_pair_acc(acc + 0u, s0, hw0, hw8, false);
-                        dsi_relu_pair_acc(acc + 2u, s1, hw0, hw8, false);
-                        s0[0] = s0[1] = s0[2] = s0[3] = 0.0f;
-                        s1[0] = s1[1] = s1[2] = s1[3] = 0.0f;
-#pragma unroll 1
-                        for (u32 ds = 0u; ds < 4u; ds++) {
-                            u32 qh[4], hsc, kb[4];
-                            dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
-                            u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                            attn_ldm_x4(kb, &sm.k[st][krow0 + 16u][k_sw]);
-                            mma::mma_mx8(s0, qh, kb, hsc, u32(sm.ksc[st][16u + rg][ds]));
-                            mma::mma_mx8(s1, qh, kb + 2u, hsc, u32(sm.ksc[st][24u + rg][ds]));
-                        }
-                        dsi_relu_pair_acc(acc + 4u, s0, hw0, hw8, false);
-                        dsi_relu_pair_acc(acc + 6u, s1, hw0, hw8, false);
-                    }
-                }
-                dsi_mx8_reduce_store(acc, scores, sc_base, j0, min(my_klen, c_end), rg, t);
-            }
-            if (has_next) prim::block_sync();
-            st = nst;
-        }
+        dsi_run_k32(c_begin, sm.c_lim, min(my_klen, c_end), load_k,
+                    [&](u32 j0) { return sm.same_slot ? (j0 < my_klen) : (warp == pass && j0 < my_klen); },
+                    sm.k, sm.ksc, q, w, m0 + lm, ih, q_fmt, w_fmt, qr, qsc, w0, w8,
+                    lane, scores, sc_base);
     }
 }
 
@@ -503,93 +535,20 @@ TESSERA_FN void dsi_score_cand_mx8(
         u32 qr[2][4][4], qsc[2][4];
         float w0[2] = {}, w8[2] = {};
         if (my_lim > c_begin) {
-            u32 m = m0 + lm;
-            dsi_load_q_mx8(q, w, m, ih, 0u, rg, t, lane, q_fmt, w_fmt, qr[0], qsc[0], w0[0], w8[0]);
-            if (ih >= 32u) {
-                dsi_load_q_mx8(q, w, m, ih, 16u, rg, t, lane, q_fmt, w_fmt, qr[1], qsc[1], w0[1],
-                               w8[1]);
-            }
+            dsi_load_q2(q, w, m0 + lm, ih, rg, t, lane, q_fmt, w_fmt, qr, qsc, w0, w8);
         }
         bool ident = (sm.ident != 0u);
-        auto load_k = [&](u32 st, u32 j0) {
-            u32 kr = tid >> 3u, c = tid & 7u, src = lane & 24u;
-            u32 cc = j0 + kr;
-            u32 ok_u = 0u, pr_lo = 0u, pr_hi = 0u;
-            if (c == 0u) {
-                u32 tok = cc;
-                bool ok = (cc < sm.c_lim)
-                    && (ident ? (cc < sm.max_klen)
-                              : dsi_resolve_col(cc, sm.max_klen, 1u, cand, sm.cur_crow, cand_len,
-                                                bs, tok));
-                ok_u = ok ? 1u : 0u;
-                if (ok) {
-                    u64 pr = dsi_krow(ragged, pt, sm.cur_slot, tok, ratio, ctx_param, pshift);
-                    pr_lo = u32(pr);
-                    pr_hi = u32(pr >> 32u);
-                }
-            }
-            ok_u = __shfl_sync(0xFFFFFFFFu, ok_u, src);
-            pr_lo = __shfl_sync(0xFFFFFFFFu, pr_lo, src);
-            pr_hi = __shfl_sync(0xFFFFFFFFu, pr_hi, src);
-            u64 prow = u64(pr_lo) | (u64(pr_hi) << 32u);
-            dsi_load_k16_mx8(k_buf, sm.k[st][kr], sm.ksc[st][kr], kr, c, ok_u != 0u, prow, kd,
-                             k_fmt);
-        };
-        u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
-        u32 st = 0u;
-        load_k(0u, c_begin);
-        prim::block_sync();
         u32 store_lim = ident ? min(my_klen, c_end) : my_lim;
-        for (u32 j0 = c_begin; j0 < sm.c_lim; j0 += 32u) {
-            u32 nst = st ^ 1u;
-            bool has_next = (j0 + 32u < sm.c_lim);
-            if (has_next) load_k(nst, j0 + 32u);
-            if (j0 < store_lim) {
-                float acc[8];
-                dsi_mma_mx8_16h(sm.k[st], sm.ksc[st], qr[0], qsc[0], w0[0], w8[0], krow0, k_ch_bit,
-                                l_row7, rg, acc, true);
-                if (ih >= 32u) {
-                    dsi_mma_mx8_16h(sm.k[st], sm.ksc[st], qr[1], qsc[1], w0[1], w8[1], krow0,
-                                    k_ch_bit, l_row7, rg, acc, false);
-                }
-                if (ih > 32u) {
-                    u32 m = m0 + lm;
-#pragma unroll 1
-                    for (u32 h0 = 32u; h0 < ih; h0 += 16u) {
-                        float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
-                        float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
-                        float s0[4] = {}, s1[4] = {};
-#pragma unroll 1
-                        for (u32 ds = 0u; ds < 4u; ds++) {
-                            u32 qh[4], hsc, kb[4];
-                            dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
-                            u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                            attn_ldm_x4(kb, &sm.k[st][krow0][k_sw]);
-                            mma::mma_mx8(s0, qh, kb, hsc, u32(sm.ksc[st][rg][ds]));
-                            mma::mma_mx8(s1, qh, kb + 2u, hsc, u32(sm.ksc[st][8u + rg][ds]));
-                        }
-                        dsi_relu_pair_acc(acc + 0u, s0, hw0, hw8, false);
-                        dsi_relu_pair_acc(acc + 2u, s1, hw0, hw8, false);
-                        s0[0] = s0[1] = s0[2] = s0[3] = 0.0f;
-                        s1[0] = s1[1] = s1[2] = s1[3] = 0.0f;
-#pragma unroll 1
-                        for (u32 ds = 0u; ds < 4u; ds++) {
-                            u32 qh[4], hsc, kb[4];
-                            dsi_load_q_mx8_ds(q, m, ih, h0, ds, rg, t, lane, q_fmt, qh, hsc);
-                            u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
-                            attn_ldm_x4(kb, &sm.k[st][krow0 + 16u][k_sw]);
-                            mma::mma_mx8(s0, qh, kb, hsc, u32(sm.ksc[st][16u + rg][ds]));
-                            mma::mma_mx8(s1, qh, kb + 2u, hsc, u32(sm.ksc[st][24u + rg][ds]));
-                        }
-                        dsi_relu_pair_acc(acc + 4u, s0, hw0, hw8, false);
-                        dsi_relu_pair_acc(acc + 6u, s1, hw0, hw8, false);
-                    }
-                }
-                dsi_mx8_reduce_store(acc, scores, sc_base, j0, store_lim, rg, t);
-            }
-            if (has_next) prim::block_sync();
-            st = nst;
-        }
+        auto load_k = [&](u32 st, u32 j0) {
+            u32 kr = tid >> 3u, c = tid & 7u;
+            dsi_stage_krow(k_buf, sm.k[st][kr], sm.ksc[st][kr], nullptr, kr, c, lane, j0 + kr,
+                           sm.c_lim, sm.max_klen, ident, cand, sm.cur_crow, cand_len, bs,
+                           ragged, pt, sm.cur_slot, ratio, ctx_param, pshift, kd, k_fmt);
+        };
+        dsi_run_k32(c_begin, sm.c_lim, store_lim, load_k,
+                    [&](u32 j0) { return j0 < store_lim; },
+                    sm.k, sm.ksc,
+                    q, w, m0 + lm, ih, q_fmt, w_fmt, qr, qsc, w0, w8, lane, scores, sc_base);
         return;
     }
 
@@ -611,30 +570,14 @@ TESSERA_FN void dsi_score_cand_mx8(
                            w8[1]);
         }
         auto load_k_row = [&](u32 st, u32 j0) {
-            u32 kr0 = tid >> 3u, c = tid & 7u, src = lane & 24u;
+            u32 kr0 = tid >> 3u, c = tid & 7u;
 #pragma unroll
             for (u32 rep = 0u; rep < 2u; rep++) {
                 u32 kr = kr0 + (rep << 5u);
-                u32 cc = j0 + kr;
-                u32 ok_u = 0u, pr_lo = 0u, pr_hi = 0u;
-                if (c == 0u) {
-                    u32 tok = 0u;
-                    bool ok = (cc < p_lim)
-                        && dsi_resolve_col(cc, p_klen, 1u, cand, p_crow, cand_len, bs, tok);
-                    sm.valid[st][kr] = ok ? 1u : 0u;
-                    ok_u = ok ? 1u : 0u;
-                    if (ok) {
-                        u64 pr = dsi_krow(ragged, pt, p_slot, tok, ratio, ctx_param, pshift);
-                        pr_lo = u32(pr);
-                        pr_hi = u32(pr >> 32u);
-                    }
-                }
-                ok_u = __shfl_sync(0xFFFFFFFFu, ok_u, src);
-                pr_lo = __shfl_sync(0xFFFFFFFFu, pr_lo, src);
-                pr_hi = __shfl_sync(0xFFFFFFFFu, pr_hi, src);
-                u64 prow = u64(pr_lo) | (u64(pr_hi) << 32u);
-                dsi_load_k16_mx8(k_buf, sm.k[st][kr], sm.ksc[st][kr], kr, c, ok_u != 0u, prow, kd,
-                                 k_fmt);
+                dsi_stage_krow(k_buf, sm.k[st][kr], sm.ksc[st][kr], &sm.valid[st][kr],
+                               kr, c, lane, j0 + kr, p_lim, p_klen, false,
+                               cand, p_crow, cand_len, bs,
+                               ragged, pt, p_slot, ratio, ctx_param, pshift, kd, k_fmt);
             }
         };
         u32 st = 0u;

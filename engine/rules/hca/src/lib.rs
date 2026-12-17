@@ -183,25 +183,27 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         eps: site.cfg.eps,
     };
     let attend = HcaAttendStep {
-        zone,
-        ragged,
-        seqs: site.seqs,
-        total_rows,
-        live_ctx: site.live_ctx,
-        context: site.context,
+        spec: attend::AttendSpec {
+            zone,
+            ragged,
+            kept: site.swa_kept,
+            sparse: site.swa_sparse,
+            seqs: site.seqs,
+            total_rows,
+            live_ctx: site.live_ctx,
+            context: site.context,
+            heads: site.heads,
+            hg,
+            dim: site.dim,
+            scale: site.cfg.scale,
+            q_form: site.q_form,
+            swa_form: site.swa_form,
+            out_form,
+        },
         max_blocks: site.max_blocks,
         comp_stride,
-        heads: site.heads,
-        hg,
         ratio,
         window,
-        dim: site.dim,
-        scale: site.cfg.scale,
-        swa_kept: site.swa_kept,
-        swa_sparse: site.swa_sparse,
-        q_form: site.q_form,
-        swa_form: site.swa_form,
-        out_form,
     };
     match site.state {
         Some((st_idx, [slots, positions])) => {
@@ -283,6 +285,44 @@ fn on_cpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn on_gpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     propose(ZoneKind::Gpu, tree, at)
+}
+
+pub(crate) fn kept_source(
+    raw: tessera_codegen::ir::Body,
+    ragged: bool,
+    kept_layout: &'static dyn Layout,
+    head: String,
+    forms: &[&'static dyn Stored],
+    nums: &[u32],
+) -> tessera_lower::Source {
+    use std::fmt::Write;
+    let layout = if ragged { kept_layout } else { kept::DENSE };
+    let body = kept::attach(raw, layout);
+    let mut entry = format!("{head}_{}", layout.name());
+    for f in forms {
+        entry.push('_');
+        entry.push_str(f.name());
+    }
+    for n in nums {
+        let _ = write!(entry, "_{n}");
+    }
+    tessera_lower::Source::named(body, entry)
+}
+
+pub(crate) fn push_kept_vals(
+    dst: &mut Vec<tessera_lower::Arg>,
+    ragged: bool,
+    kept_layout: &'static dyn Layout,
+    seqs: usize,
+    context: usize,
+) {
+    let layout = if ragged { kept_layout } else { kept::DENSE };
+    dst.extend(
+        layout
+            .values(seqs, context)
+            .into_iter()
+            .map(|v| tessera_lower::Arg::count(v as usize)),
+    );
 }
 
 pub(crate) fn kept_comp(

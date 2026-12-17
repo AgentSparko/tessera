@@ -20,6 +20,92 @@ static __device__ __forceinline__ float mx4_silu(float v) {
     return v / (1.0f + expf(-v));
 }
 
+// Computes inclusive-exclusive pick span `[lo, hi)` for block `b`.
+static __device__ __forceinline__ void mx4_pick_span(
+    u32 total_picks, u32 b, u32 num_blocks, u32& lo, u32& hi) {
+    lo = static_cast<u32>((u64(total_picks) * b) / num_blocks);
+    hi = static_cast<u32>((u64(total_picks) * (b + 1u)) / num_blocks);
+}
+
+// Maps global expert ID into local `[0, experts)`.
+static __device__ __forceinline__ bool mx4_local_expert(
+    u32 raw, u32 first, u32 experts, u32& local) {
+    if (raw < first) return false;
+    local = raw - first;
+    return local < experts;
+}
+
+// Per-block expert histogram body.
+static __device__ __forceinline__ void mx4_sort_hist_body(
+    u32* sm, const u32* ids, u32* block_hist, u32 total_picks, u32 experts, u32 first,
+    u32 num_blocks) {
+    u32 tid = threadIdx.x;
+    for (u32 e = tid; e < experts; e += blockDim.x) sm[e] = 0u;
+    prim::block_sync();
+    u32 b = blockIdx.x;
+    if (b >= num_blocks) return;
+    u32 lo = 0u, hi = 0u;
+    mx4_pick_span(total_picks, b, num_blocks, lo, hi);
+    for (u32 i = lo + tid; i < hi; i += blockDim.x) {
+        u32 e = 0u;
+        if (mx4_local_expert(ids[i], first, experts, e)) atomicAdd(&sm[e], 1u);
+    }
+    prim::block_sync();
+    u32* dst = block_hist + u64(b) * experts;
+    for (u32 e = tid; e < experts; e += blockDim.x) dst[e] = sm[e];
+}
+
+// Stable per-block scatter body.
+static __device__ __forceinline__ void mx4_sort_scatter_body(
+    u32* cur, const u32* ids, const u32* block_off, const u32* offsets, u32* perm,
+    u32 total_picks, u32 experts, u32 first, u32 num_blocks) {
+    u32 b = blockIdx.x;
+    if (b >= num_blocks) return;
+    u32 tid = threadIdx.x;
+    const u32* bo = block_off + u64(b) * experts;
+    for (u32 e = tid; e < experts; e += blockDim.x) cur[e] = offsets[e] + bo[e];
+    prim::block_sync();
+    if (tid != 0u) return;
+    u32 lo = 0u, hi = 0u;
+    mx4_pick_span(total_picks, b, num_blocks, lo, hi);
+    for (u32 i = lo; i < hi; i++) {
+        u32 e = 0u;
+        if (mx4_local_expert(ids[i], first, experts, e)) perm[cur[e]++] = i;
+    }
+}
+
+// Prefix-scans per-block histograms into `block_off` and `ec`.
+static __device__ __forceinline__ void mx4_scan_expert_blocks(
+    const u32* block_hist, u32* block_off, u32* ec, u32 experts, u32 num_blocks) {
+    for (u32 e = threadIdx.x; e < experts; e += blockDim.x) {
+        u32 total = 0u;
+        for (u32 b = 0u; b < num_blocks; b++) {
+            u64 at = u64(b) * experts + e;
+            block_off[at] = total;
+            total += block_hist[at];
+        }
+        ec[e] = total;
+    }
+}
+
+// Emits expert prefix offsets and M-tile schedule into `tile_meta`.
+static __device__ __forceinline__ void mx4_schedule_tiles(
+    const u32* ec, u32* offsets, u32* tile_meta, u32 experts, u32 tile_m) {
+    u32 cur = 0u, tiles = 0u;
+    for (u32 e = 0u; e < experts; e++) {
+        offsets[e] = cur;
+        u32 n = ec[e];
+        cur += n;
+        for (u32 m0 = 0u; m0 < n; m0 += tile_m) {
+            tile_meta[1u + 2u * tiles] = e;
+            tile_meta[2u + 2u * tiles] = m0;
+            tiles++;
+        }
+    }
+    offsets[experts] = cur;
+    tile_meta[0] = tiles;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 struct Mx4Epi {

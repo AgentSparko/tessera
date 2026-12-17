@@ -243,44 +243,18 @@ TESSERA_FN void ds41_route_wide(
 #define DS41_ROUTE_W384_THREADS 384
 #define DS41_ROUTE_W512_THREADS 512
 
-// Fused DS4.1 router for width up to 128.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_128(DS41_ROUTE_PARAMS) {
-    ds41_route_body<4u>(DS41_ROUTE_ARGS);
-}
+#define DS41_ROUTE_KERNEL(NAME, THREADS, IMPL, VAL) \
+    extern "C" __global__ __launch_bounds__(THREADS) void NAME(DS41_ROUTE_PARAMS) { \
+        IMPL<VAL>(DS41_ROUTE_ARGS); \
+    }
 
-// Fused DS4.1 router for width up to 256.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_256(DS41_ROUTE_PARAMS) {
-    ds41_route_body<8u>(DS41_ROUTE_ARGS);
-}
-
-// Fused DS4.1 router for width up to 384.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_384(DS41_ROUTE_PARAMS) {
-    ds41_route_body<12u>(DS41_ROUTE_ARGS);
-}
-
-// Fused DS4.1 router for width up to 512.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_512(DS41_ROUTE_PARAMS) {
-    ds41_route_body<16u>(DS41_ROUTE_ARGS);
-}
-
-// Wide single-row DS4.1 router for width up to 128.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_w128(DS41_ROUTE_PARAMS) {
-    ds41_route_wide<4u>(DS41_ROUTE_ARGS);
-}
-
-// Wide single-row DS4.1 router for width up to 256.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_W256_THREADS) void tessera_ds41_route_w256(DS41_ROUTE_PARAMS) {
-    ds41_route_wide<8u>(DS41_ROUTE_ARGS);
-}
-
-// Wide single-row DS4.1 router for width up to 384.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_W384_THREADS) void tessera_ds41_route_w384(DS41_ROUTE_PARAMS) {
-    ds41_route_wide<12u>(DS41_ROUTE_ARGS);
-}
-
-// Wide single-row DS4.1 router for width up to 512.
-extern "C" __global__ __launch_bounds__(DS41_ROUTE_W512_THREADS) void tessera_ds41_route_w512(DS41_ROUTE_PARAMS) {
-    ds41_route_wide<16u>(DS41_ROUTE_ARGS);
-}
+DS41_ROUTE_KERNEL(tessera_ds41_route_128, DS41_ROUTE_THREADS, ds41_route_body, 4u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_256, DS41_ROUTE_THREADS, ds41_route_body, 8u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_384, DS41_ROUTE_THREADS, ds41_route_body, 12u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_512, DS41_ROUTE_THREADS, ds41_route_body, 16u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_w128, DS41_ROUTE_THREADS, ds41_route_wide, 4u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_w256, DS41_ROUTE_W256_THREADS, ds41_route_wide, 8u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_w384, DS41_ROUTE_W384_THREADS, ds41_route_wide, 12u)
+DS41_ROUTE_KERNEL(tessera_ds41_route_w512, DS41_ROUTE_W512_THREADS, ds41_route_wide, 16u)
 
 #endif

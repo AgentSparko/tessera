@@ -18,7 +18,7 @@ use tessera_models_core::shared::{
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, DualAttend, Embed, EntryKind, Graph, Kept,
-    Linear, Mask, Model, Norm, PathSeg, PoolKv, Role, Size, SparseIndex, Tensor, TensorType,
+    Linear, Mask, Model, Norm, PathSeg, PoolKv, Port, Role, Size, SparseIndex, Tensor, TensorType,
     Vector, Weights, pick,
 };
 
@@ -926,36 +926,40 @@ fn make_caches(m: &Model, c: &Config) -> StepCaches {
     }
 }
 
+fn ple_port(c: &Config, lead: &[DimName]) -> Option<Port> {
+    c.engram.as_ref().map(|_| {
+        let mut s: Vec<DimExpr> = lead.iter().map(|&d| d.into()).collect();
+        s.push(ENGRAM_LAYERS * ENGRAM_DIM);
+        port(Role::Ple, s, DType::F32)
+    })
+}
+
 /// Whole-sequence forward graph.
 pub fn program<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w = Ds41::<R>::declare(&m, c);
-    let mut ports = vec![
-        port(Role::Tokens, [Seqs, Context], DType::U32),
-        port(Role::Positions, [Seqs, Context], DType::U32),
-    ];
-    if c.engram.is_some() {
-        let s = vec![Seqs.into(), Context.into(), ENGRAM_LAYERS * ENGRAM_DIM];
-        ports.push(port(Role::Ple, s, DType::F32));
-    }
+    let mut ports = Vec::with_capacity(5);
+    ports.push(port(Role::Tokens, [Seqs, Context], DType::U32));
+    ports.push(port(Role::Positions, [Seqs, Context], DType::U32));
+    ports.extend(ple_port(c, &[Seqs, Context]));
     if c.multimodal {
         push_visual(&mut ports, &rows([]), false);
     }
-    let ins = m.entry_many(EntryKind::Forward, &ports);
-    let mut at = 2usize;
-    let ple = c.engram.is_some().then(|| {
-        let t = &ins[at];
-        at += 1;
-        t
-    });
-    let vis = c.multimodal.then(|| (&ins[at], &ins[at + 1]));
+    let mut ins = m.entry_many(EntryKind::Forward, &ports).into_iter();
+    let tokens = ins.next().expect("tokens");
+    let positions = ins.next().expect("positions");
+    let ple = c.engram.as_ref().map(|_| ins.next().expect("ple"));
+    let vis = c
+        .multimodal
+        .then(|| (ins.next().expect("vis"), ins.next().expect("mask")));
     let pass = Pass {
         m: &m,
         c,
-        positions: &ins[1],
+        positions: &positions,
         step: None,
     };
-    let (logits, _) = pass.run(&w, &ins[0], ple, vis, &[]);
+    let vis_ref = vis.as_ref().map(|(e, mk)| (e, mk));
+    let (logits, _) = pass.run(&w, &tokens, ple.as_ref(), vis_ref, &[]);
     m.finish([(Role::Logits, &logits)])
 }
 
@@ -969,15 +973,8 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(dims);
     let w = Ds41::<R>::declare(&m, c);
     let masked = c.stack.steps == Steps::Masked;
-    let ple_port = c.engram.as_ref().map(|_| {
-        port(
-            Role::Ple,
-            vec![Rows.into(), ENGRAM_LAYERS * ENGRAM_DIM],
-            DType::F32,
-        )
-    });
     let ([tokens, positions, slots], ple_in, vis_raw, allowed) =
-        step_ports_vis(&m, masked, ple_port, c.multimodal, false);
+        step_ports_vis(&m, masked, ple_port(c, &[Rows]), c.multimodal, false);
     let visual = vis_raw.as_ref().map(|(_, e, mk)| (e, mk));
     let caches = make_caches(&m, c);
     let pass = Pass {

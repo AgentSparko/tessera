@@ -411,40 +411,42 @@ struct Ports {
 
 fn entry_ports(m: &Model, block: u64, host_embed: bool, with_ctx: bool) -> Ports {
     let blk: DimExpr = Picks * block;
-    let kv: DimExpr = if with_ctx {
-        Rows + Picks * block
-    } else {
-        blk.clone()
+    let kv: DimExpr = match with_ctx {
+        true => Rows + Picks * block,
+        false => blk.clone(),
     };
-    let mut ports = vec![
-        port(Role::Tokens, vec![blk.clone()], DType::U32),
-        port(Role::Positions, vec![blk.clone()], DType::U32),
-        port(Role::Slots, vec![blk.clone()], DType::U32),
-        port(Role::Positions, vec![blk.clone()], DType::U32),
-    ];
-    if with_ctx {
-        ports.push(port(
+    let spec: &[(bool, Role, Vec<DimExpr>, DType)] = &[
+        (true, Role::Tokens, vec![blk.clone()], DType::U32),
+        (true, Role::Positions, vec![blk.clone()], DType::U32),
+        (true, Role::Slots, vec![blk.clone()], DType::U32),
+        (true, Role::Positions, vec![blk.clone()], DType::U32),
+        (
+            with_ctx,
             Role::Taps,
             vec![Rows.into(), Embedding.into()],
             DType::F32,
-        ));
-    }
-    ports.push(port(Role::Positions, vec![kv.clone()], DType::U32));
-    ports.push(port(Role::Slots, vec![kv], DType::U32));
-    if host_embed {
-        ports.push(port(Role::Ple, vec![blk, Hidden.into()], DType::F32));
+        ),
+        (true, Role::Positions, vec![kv.clone()], DType::U32),
+        (true, Role::Slots, vec![kv], DType::U32),
+        (host_embed, Role::Ple, vec![blk, Hidden.into()], DType::F32),
+    ];
+    let mut ports = Vec::with_capacity(spec.len());
+    for (enabled, role, dims, dt) in spec {
+        if *enabled {
+            ports.push(port(*role, dims.clone(), *dt));
+        }
     }
     let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-    let mut next = || ins.next().unwrap();
+    let mut take = || ins.next().expect("dspark entry port");
     Ports {
-        block_tokens: next(),
-        block_pos: next(),
-        block_slots: next(),
-        attend_pos: next(),
-        ctx_taps: with_ctx.then(&mut next),
-        kv_pos: next(),
-        kv_slots: next(),
-        ple: host_embed.then(&mut next),
+        block_tokens: take(),
+        block_pos: take(),
+        block_slots: take(),
+        attend_pos: take(),
+        ctx_taps: with_ctx.then(&mut take),
+        kv_pos: take(),
+        kv_slots: take(),
+        ple: host_embed.then(&mut take),
     }
 }
 

@@ -35,6 +35,15 @@ namespace {
 // E8M0 scale: raw exponent byte << 23 (0 -> 0.0, 255 -> +inf).
 TESSERA_FN float mx4_e8m0(u32 eb) { return __uint_as_float(eb << 23u); }
 
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200) && !defined(MX4_FORCE_ALU)
+#else
+TESSERA_FN u32 mx4_nib2(u32 v) {
+    u32 h = ((v & 0x00080008u) << 12u) | ((v & 0x00070007u) << 9u);
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(h), "r"(0x74007400u));
+    return h;
+}
+#endif
+
 // Decodes 8 E2M1 nibbles and applies E8M0 scale.
 TESSERA_FN void mx4_decode8_scaled(u32 q, float sc, float4& w0, float4& w1) {
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200) && !defined(MX4_FORCE_ALU)
@@ -49,17 +58,8 @@ TESSERA_FN void mx4_decode8_scaled(u32 q, float sc, float4& w0, float4& w1) {
     w1 = make_float4(mma::f16_to_f32(h2 & 0xFFFFu) * sc, mma::f16_to_f32(h2 >> 16u) * sc,
                      mma::f16_to_f32(h3 & 0xFFFFu) * sc, mma::f16_to_f32(h3 >> 16u) * sc);
 #else
-    u32 h04 = ((q & 0x00080008u) << 12u) | ((q & 0x00070007u) << 9u);
-    u32 q1 = q >> 4u;
-    u32 h15 = ((q1 & 0x00080008u) << 12u) | ((q1 & 0x00070007u) << 9u);
-    u32 q2 = q >> 8u;
-    u32 h26 = ((q2 & 0x00080008u) << 12u) | ((q2 & 0x00070007u) << 9u);
-    u32 q3 = q >> 12u;
-    u32 h37 = ((q3 & 0x00080008u) << 12u) | ((q3 & 0x00070007u) << 9u);
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(0x74007400u));
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(0x74007400u));
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(0x74007400u));
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(0x74007400u));
+    u32 h04 = mx4_nib2(q), h15 = mx4_nib2(q >> 4u);
+    u32 h26 = mx4_nib2(q >> 8u), h37 = mx4_nib2(q >> 12u);
     w0 = make_float4(mma::f16_to_f32(h04 & 0xFFFFu) * sc, mma::f16_to_f32(h15 & 0xFFFFu) * sc,
                      mma::f16_to_f32(h26 & 0xFFFFu) * sc, mma::f16_to_f32(h37 & 0xFFFFu) * sc);
     w1 = make_float4(mma::f16_to_f32(h04 >> 16u) * sc, mma::f16_to_f32(h15 >> 16u) * sc,
@@ -104,6 +104,22 @@ TESSERA_FN u32 mx4_ld_sm1(const u32* s, u32 wi, u32 sh) {
     return out;
 }
 
+template <u32 M>
+TESSERA_FN void mx4_step8(float acc[M], const u32* sm_u32, const u8* sm_u8, u32 b_off, u32 sub_off,
+                          const mma::x_t* __restrict__ x, const u64 x_off[M], u64 col) {
+    float sc = mx4_e8m0(sm_u8[b_off]);
+    u32 q_off = b_off + sub_off;
+    u32 q = mx4_ld_sm1(sm_u32, q_off >> 2u, (q_off & 3u) << 3u);
+    float4 w0, w1;
+    mx4_decode8_scaled(q, sc, w0, w1);
+#pragma unroll
+    for (u32 r = 0u; r < M; r++) {
+        float4 xa, xb;
+        mx4_load_x8(x + x_off[r] + col, xa, xb);
+        acc[r] = mx4_dot8(w0, w1, xa, xb, acc[r]);
+    }
+}
+
 #if !defined(MX4_NO_MAIN) || defined(MX4_K512)
 // 8 elements/lane x STEPS for M rows sharing weights.
 template <u32 M, u32 STEPS, u32 UNROLL = STEPS>
@@ -112,22 +128,10 @@ TESSERA_FN void mx4_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, u32
     u32 b_base = align_rem + (lane >> 2u) * 17u;
     u32 sub_off = 1u + ((lane & 3u) << 2u);
     u64 col0 = k_off + u64(lane << 3u);
-
 #pragma unroll UNROLL
     for (u32 step = 0u; step < STEPS; step++) {
-        u32 b_off = b_base + step * 136u;
-        float sc = mx4_e8m0(sm_u8[b_off]);
-        u32 q_off = b_off + sub_off;
-        u32 q = mx4_ld_sm1(sm_u32, q_off >> 2u, (q_off & 3u) << 3u);
-        float4 w0, w1;
-        mx4_decode8_scaled(q, sc, w0, w1);
-        u64 col = col0 + u64(step << 8u);
-#pragma unroll
-        for (u32 r = 0u; r < M; r++) {
-            float4 xa, xb;
-            mx4_load_x8(x + x_off[r] + col, xa, xb);
-            acc[r] = mx4_dot8(w0, w1, xa, xb, acc[r]);
-        }
+        mx4_step8<M>(acc, sm_u32, sm_u8, b_base + step * 136u, sub_off, x, x_off,
+                     col0 + u64(step << 8u));
     }
 }
 #endif
@@ -205,19 +209,8 @@ TESSERA_FN void mx4_tail_blocks(float acc[M], u32* sm_u32, const mma::x_t* __res
 #pragma unroll 1
     for (u32 blk0 = 0u; blk0 < rem_blks; blk0 += 8u) {
         if (blk0 + lb < rem_blks) {
-            u32 b_off = align_rem + (blk0 + lb) * 17u;
-            float sc = mx4_e8m0(sm_u8[b_off]);
-            u32 q_off = b_off + sub_off;
-            u32 q = mx4_ld_sm1(sm_u32, q_off >> 2u, (q_off & 3u) << 3u);
-            float4 w0, w1;
-            mx4_decode8_scaled(q, sc, w0, w1);
-            u64 col = base_k + (u64(blk0) << 5u) + u64(lane << 3u);
-#pragma unroll
-            for (u32 r = 0u; r < M; r++) {
-                float4 xa, xb;
-                mx4_load_x8(x + x_off[r] + col, xa, xb);
-                acc[r] = mx4_dot8(w0, w1, xa, xb, acc[r]);
-            }
+            mx4_step8<M>(acc, sm_u32, sm_u8, align_rem + (blk0 + lb) * 17u, sub_off, x, x_off,
+                         base_k + (u64(blk0) << 5u) + u64(lane << 3u));
         }
     }
     __syncwarp();
@@ -504,18 +497,11 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         return;
     }
     u64 w_row = u64(e) * u64(stride) + u64(offset) + u64(col);
-    if (nr == 1u) {
-        mx4_grp_finish<1u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride,
-                           repeat, col, lane);
-    } else if (nr == 2u) {
-        mx4_grp_finish<2u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride,
-                           repeat, col, lane);
-    } else if (nr == 3u) {
-        mx4_grp_finish<3u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride,
-                           repeat, col, lane);
-    } else {
-        mx4_grp_finish<4u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride,
-                           repeat, col, lane);
+    switch (nr) {
+        case 1u: mx4_grp_finish<1u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride, repeat, col, lane); break;
+        case 2u: mx4_grp_finish<2u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride, repeat, col, lane); break;
+        case 3u: mx4_grp_finish<3u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride, repeat, col, lane); break;
+        default: mx4_grp_finish<4u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride, repeat, col, lane); break;
     }
 }
 #endif

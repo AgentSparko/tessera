@@ -1,12 +1,12 @@
 //! Fused MXFP4 gate+up+SwiGLU and down+mix CUDA decode rules.
 
-use crate::grouped_mx4::{PickSite, match_swiglu_pair};
+use crate::grouped_mx4::{match_mix, match_mx4_pick, match_swiglu_pair};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
-use tessera_graph::{Op, Order, Select};
+use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
-    load_key, plan_target,
+    Arg, Compute, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    plan_target,
 };
 
 const KERNEL: &str = include_str!("picked_mx4.cu");
@@ -474,15 +474,16 @@ fn dgrp_load(k: &Pmx4DownGrp, _: usize) -> Option<Load> {
 
 fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let (gs, w_up, lim) = match_swiglu_pair(tree, at)?;
+    let (count, n, k, first) = (gs.count(), gs.n(), gs.k(), gs.first());
     let x_rows = gs.rows / gs.repeat;
     let tune = Pmx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
-    let gu_lim = gs.count.saturating_mul(tune.gu_max_rpe()).max(32);
+    let gu_lim = count.saturating_mul(tune.gu_max_rpe()).max(32);
     if tune.enabled() == 0
         || tune.gu_max_rpe() == 0
         || gs.rows >= gu_lim
         || u32::try_from(gs.rows).is_err()
-        || u32::try_from(gs.n).is_err()
-        || u32::try_from(gs.k).is_err()
+        || u32::try_from(n).is_err()
+        || u32::try_from(k).is_err()
     {
         return None;
     }
@@ -490,31 +491,31 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let tc = tune.gu_tc() != 0
         && tree.compute_at(at) == Compute::Bf16
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
-        && gs.n.is_multiple_of(16)
-        && gs.k.is_multiple_of(512);
+        && n.is_multiple_of(16)
+        && k.is_multiple_of(512);
     let bm = if tc { TC_BM } else { GRP_BM };
     if gs.rows >= tune.group_min_rows()
-        && let Some((mt, mlen)) = group_sizes(gs.rows, gs.count, bm)
+        && let Some((mt, mlen)) = group_sizes(gs.rows, count, bm)
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
         let group = Pmx4Group {
             rows: gs.rows,
-            count: gs.count,
-            first: gs.first,
+            count,
+            first,
             bm,
         };
         let kern = Pmx4Gu {
             grouped: true,
             tc,
             rows: gs.rows,
-            n: gs.n,
-            k: gs.k,
-            count: gs.count,
-            stride: gs.n,
+            n,
+            k,
+            count,
+            stride: n,
             offset: 0,
             repeat: gs.repeat,
-            first: gs.first,
+            first,
             max_tiles: mt,
             x_bf16: !gs.x_f32,
             y_bf16,
@@ -532,7 +533,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
                     Read::Node(w_up),
                     Read::Draft(0),
                 ],
-                gs.rows * gs.n,
+                gs.rows * n,
             ),
         ]);
     }
@@ -541,13 +542,13 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         grouped: false,
         tc: false,
         rows: gs.rows,
-        n: gs.n,
-        k: gs.k,
-        count: gs.count,
-        stride: gs.n,
+        n,
+        k,
+        count,
+        stride: n,
         offset: 0,
         repeat: gs.repeat,
-        first: gs.first,
+        first,
         max_tiles: 0,
         x_bf16: !gs.x_f32,
         y_bf16,
@@ -558,94 +559,34 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(
         kern,
         [gs.x, gs.w, w_up, gs.ids],
-        gs.rows * gs.n,
+        gs.rows * n,
     )])
 }
 
-fn match_down_pick(tree: &Tree, mat: T) -> Option<PickSite> {
-    let node = tree.node(mat);
-    if node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let (x, pick) = (node.args[0], node.args[1]);
-    let pnode = tree.node(pick);
-    if pnode.term != Term::Op(Op::Select(Select::Gather)) || tree.root(pick) {
-        return None;
-    }
-    let (w, ids) = (pnode.args[0], pnode.args[1]);
-    if tree.node(w).form.name() != "mxfp4" || !tree.leaf(w) || tree.node(ids).form.name() != "u32" {
-        return None;
-    }
-    let x_bf16 = form_bf16(tree.node(x).form)?;
-    let &[count, n, k] = tree.node(w).shape.as_slice() else {
-        return None;
-    };
-    if count == 0 || n == 0 || k == 0 || !k.is_multiple_of(32) {
-        return None;
-    }
-    let rows = tree.elements(ids);
-    let x_rows = tree.elements(x) / k;
-    if rows == 0 || x_rows != rows || tree.elements(x) != rows * k {
-        return None;
-    }
-    let (first, shared) = match tree.share(w).and_then(|s| s.first_axis0()) {
-        Some(f) => (f, true),
-        None => (0, false),
-    };
-    Some(PickSite {
-        x,
-        w,
-        ids,
-        rows,
-        n,
-        k,
-        count,
-        first,
-        shared,
-        repeat: 1,
-        x_f32: !x_bf16,
-    })
-}
-
 fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    let down = node.args[0];
-    let gates = *node.args.get(1)?;
-    if tree.root(down) {
-        return None;
-    }
-    let g_bf16 = form_bf16(tree.node(gates).form)?;
-    let dnode = tree.node(down);
-    let ax = axis as usize;
-    if ax + 2 != dnode.shape.len() {
+    let m = match_mix(tree, at)?;
+    let site = match_mx4_pick(tree, m.down, 1, None)?;
+    let (count, n, k, first) = (site.count(), site.n(), site.k(), site.first());
+    if site.repeat != 1
+        || site.rows != m.x_rows * m.top_k
+        || tree.elements(site.x) != site.rows * k
+        || n != m.n
+    {
         return None;
     }
-    let x_rows: usize = dnode.shape[..ax].iter().product();
-    let top_k = dnode.shape[ax];
-    let n = dnode.shape[ax + 1];
-    if x_rows == 0 || top_k == 0 || tree.elements(gates) != x_rows * top_k {
-        return None;
-    }
-    let site = match_down_pick(tree, down)?;
-    if site.rows != x_rows * top_k || site.n != n {
-        return None;
-    }
-    let tune = Pmx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let tune = Pmx4Tune::at(&tree.knobs, plan_target(tree, m.x_rows));
     if tune.enabled() == 0 {
         return None;
     }
     let mb = tune.dmix_min_blocks().map(|v| v as u32);
     let bf16_red_ok = !y_bf16 || tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 90);
     let tc = tune.tc() != 0
-        && tree.compute_at(down) == Compute::Bf16
+        && tree.compute_at(m.down) == Compute::Bf16
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
         && n.is_multiple_of(64)
-        && site.k <= 576;
+        && k <= 576;
     let bm = if tc { TC_BM } else { GRP_BM };
-    let dmix_lim = site.count.saturating_mul(tune.dmix_max_rpe()).max(32);
+    let dmix_lim = count.saturating_mul(tune.dmix_max_rpe()).max(32);
     if tune.dmix_grp() != 0
         && tune.dmix_max_rpe() > 0
         && bf16_red_ok
@@ -654,29 +595,29 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && site.rows < dmix_lim
         && u32::try_from(site.rows).is_ok()
         && u32::try_from(n).is_ok()
-        && u32::try_from(site.k).is_ok()
-        && let Some((mt, mlen)) = group_sizes(site.rows, site.count, bm)
+        && u32::try_from(k).is_ok()
+        && let Some((mt, mlen)) = group_sizes(site.rows, count, bm)
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
         let group = Pmx4Group {
             rows: site.rows,
-            count: site.count,
-            first: site.first,
+            count,
+            first,
             bm,
         };
         let kern = Pmx4DownGrp {
             tc,
-            x_rows,
-            top_k,
+            x_rows: m.x_rows,
+            top_k: m.top_k,
             n,
-            k: site.k,
-            count: site.count,
+            k,
+            count,
             stride: n,
             offset: 0,
             max_tiles: mt,
             x_bf16: !site.x_f32,
-            g_bf16,
+            g_bf16: m.g_bf16,
             y_bf16,
             mb,
             evict: tune.evict() != Some(0),
@@ -688,35 +629,35 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
                 [
                     Read::Node(site.x),
                     Read::Node(site.w),
-                    Read::Node(gates),
+                    Read::Node(m.gates),
                     Read::Draft(0),
                 ],
-                x_rows * n,
+                m.x_rows * n,
             ),
         ]);
     }
-    if x_rows > tune.down_mix_max_rows() || u16::try_from(x_rows).is_err() {
+    if m.x_rows > tune.down_mix_max_rows() || u16::try_from(m.x_rows).is_err() {
         return None;
     }
     let kern = Pmx4DownMix {
-        x_rows,
-        top_k,
+        x_rows: m.x_rows,
+        top_k: m.top_k,
         n,
-        k: site.k,
-        count: site.count,
+        k,
+        count,
         stride: n,
         offset: 0,
-        first: site.first,
+        first,
         x_bf16: !site.x_f32,
-        g_bf16,
+        g_bf16: m.g_bf16,
         y_bf16,
         mb,
         evict: tune.evict() != Some(0),
     };
     Some(vec![Draft::new(
         kern,
-        [site.x, site.w, site.ids, gates],
-        x_rows * n,
+        [site.x, site.w, site.ids, m.gates],
+        m.x_rows * n,
     )])
 }
 

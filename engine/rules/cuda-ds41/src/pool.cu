@@ -103,31 +103,18 @@ TESSERA_FN void ds_pool_norm_out(
     }
 }
 
-}  // namespace
-
-// Non-ragged forward pool.
-extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_fwd(
-    const void* kv, const void* gate, const void* norm, void* out,
-    u32 seqs, u32 rows, u32 ratio, u32 dim, float eps,
-    u32 val_bf16, u32 norm_bf16, u32 out_bf16) {
-    u32 g = blockIdx.x, tid = threadIdx.x;
-    if (g >= seqs * rows) return;
-    __shared__ float s_sum[4];
-    __shared__ float s_pool[512];
+template <typename FetchFn>
+TESSERA_FN void ds_pool_reduce(
+    void* out, u64 ob, const void* norm, float s_pool[512], float s_sum[4],
+    u32 tid, u32 ratio, u32 dim, float eps, u32 norm_bf16, u32 out_bf16,
+    FetchFn&& fetch_kg) {
     bool use_smem = dim <= 512u;
-    u32 s = g / rows, p = g % rows;
-    u64 ob = u64(g) * u64(dim);
-    if ((p + 1u) % ratio != 0u) {
-        for (u32 d = tid; d < dim; d += DS_POOL_THREADS) ds_st_plain(out, ob + d, 0.0f, out_bf16);
-        return;
-    }
-    u64 p0 = (u64(s) * u64(rows) + u64(p + 1u - ratio)) * u64(dim);
     float lsq = 0.0f;
     for (u32 d = tid; d < dim; d += DS_POOL_THREADS) {
         float mg = attn_neg_inf(), sw = 0.0f, acc = 0.0f;
         for (u32 k = 0u; k < ratio; k++) {
-            float gv = ds_ld_plain(gate, p0 + u64(k) * dim + d, val_bf16);
-            float kv_v = ds_ld_plain(kv, p0 + u64(k) * dim + d, val_bf16);
+            float kv_v, gv;
+            fetch_kg(k, d, kv_v, gv);
             float mn = fmaxf(mg, gv);
             float corr = (mg == attn_neg_inf()) ? 0.0f : attn_exp2((mg - mn) * DS_POOL_LOG2E);
             float e = attn_exp2((gv - mn) * DS_POOL_LOG2E);
@@ -143,6 +130,91 @@ extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_
     ds_pool_norm_out(out, ob, norm, s_pool, s_sum, lsq, tid, dim, eps, norm_bf16, out_bf16);
 }
 
+TESSERA_FN void ds_pool_copy_state(
+    const float* state_in, float* state_out, u64 sb, u64 st_elems, u32 tid) {
+    if (state_out != state_in) {
+        for (u64 i = tid; i < st_elems; i += DS_POOL_THREADS) state_out[sb + i] = state_in[sb + i];
+        prim::block_sync();
+    }
+}
+
+TESSERA_FN void ds_pool_commit(
+    const void* kv, const void* gate, const u32* slots, const u32* positions,
+    const float* state_in, float* state_out, u32 s, u32 rows, u32 ratio, u32 dim,
+    u32 val_bf16, u64 st_elems, u32 tid) {
+    u64 sb = u64(s) * st_elems;
+    ds_pool_copy_state(state_in, state_out, sb, st_elems, tid);
+    __shared__ int s_br[4];
+    __shared__ u32 s_bp[4];
+    for (u32 sub = 0u; sub < ratio; sub++) {
+        int br = -1;
+        u32 bp = 0u;
+        for (u32 r = tid; r < rows; r += DS_POOL_THREADS) {
+            if (slots[r] != s) continue;
+            u32 p = positions[r];
+            if (p % ratio != sub) continue;
+            if (br < 0 || p > bp || (p == bp && int(r) > br)) { br = int(r); bp = p; }
+        }
+#pragma unroll
+        for (u32 o = 16u; o > 0u; o >>= 1u) {
+            int or_ = __shfl_xor_sync(0xffffffffu, br, o);
+            u32 op_ = __shfl_xor_sync(0xffffffffu, bp, o);
+            if (or_ >= 0 && (br < 0 || op_ > bp || (op_ == bp && or_ > br))) { br = or_; bp = op_; }
+        }
+        if ((tid & 31u) == 0u) { s_br[tid >> 5u] = br; s_bp[tid >> 5u] = bp; }
+        prim::block_sync();
+        if (tid == 0u) {
+            int wr = -1;
+            u32 wp = 0u;
+            for (u32 w = 0u; w < 4u; w++) {
+                if (s_br[w] >= 0 && (wr < 0 || s_bp[w] > wp || (s_bp[w] == wp && s_br[w] > wr))) {
+                    wr = s_br[w];
+                    wp = s_bp[w];
+                }
+            }
+            s_br[0] = wr;
+        }
+        prim::block_sync();
+        int win = s_br[0];
+        if (win >= 0) {
+            u64 kdst = sb + u64(sub) * dim;
+            u64 gdst = sb + u64(ratio + sub) * dim;
+            u64 src = u64(win) * dim;
+            for (u32 d = tid; d < dim; d += DS_POOL_THREADS) {
+                state_out[kdst + d] = ds_ld_plain(kv, src + d, val_bf16);
+                state_out[gdst + d] = ds_ld_plain(gate, src + d, val_bf16);
+            }
+        }
+        prim::block_sync();
+    }
+}
+
+}  // namespace
+
+// Non-ragged forward pool.
+extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_fwd(
+    const void* kv, const void* gate, const void* norm, void* out,
+    u32 seqs, u32 rows, u32 ratio, u32 dim, float eps,
+    u32 val_bf16, u32 norm_bf16, u32 out_bf16) {
+    u32 g = blockIdx.x, tid = threadIdx.x;
+    if (g >= seqs * rows) return;
+    __shared__ float s_sum[4];
+    __shared__ float s_pool[512];
+    u32 s = g / rows, p = g % rows;
+    u64 ob = u64(g) * u64(dim);
+    if ((p + 1u) % ratio != 0u) {
+        for (u32 d = tid; d < dim; d += DS_POOL_THREADS) ds_st_plain(out, ob + d, 0.0f, out_bf16);
+        return;
+    }
+    u64 p0 = (u64(s) * u64(rows) + u64(p + 1u - ratio)) * u64(dim);
+    ds_pool_reduce(out, ob, norm, s_pool, s_sum, tid, ratio, dim, eps, norm_bf16, out_bf16,
+                   [&](u32 k, u32 d, float& kv_v, float& gv) {
+                       u64 off = p0 + u64(k) * dim + d;
+                       gv = ds_ld_plain(gate, off, val_bf16);
+                       kv_v = ds_ld_plain(kv, off, val_bf16);
+                   });
+}
+
 // Ragged multi-row parallel pool (commit == 0) + state commit (commit != 0).
 extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_par(
     const void* kv, const void* gate, const void* norm,
@@ -153,64 +225,9 @@ extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_
     u32 tid = threadIdx.x;
     u64 st_elems = u64(2u * ratio) * u64(dim);
     if (commit != 0u) {
-        u32 s = blockIdx.x;
-        if (s >= seqs) return;
-        u64 sb = u64(s) * st_elems;
-        if (state_out != state_in) {
-            for (u64 i = tid; i < st_elems; i += DS_POOL_THREADS) state_out[sb + i] = state_in[sb + i];
-            prim::block_sync();
-        }
-        __shared__ int s_br[4];
-        __shared__ u32 s_bp[4];
-        for (u32 sub = 0u; sub < ratio; sub++) {
-            int br = -1;
-            u32 bp = 0u;
-            for (u32 r = tid; r < rows; r += DS_POOL_THREADS) {
-                if (slots[r] != s) continue;
-                u32 p = positions[r];
-                if (p % ratio != sub) continue;
-                if (br < 0 || p > bp || (p == bp && int(r) > br)) {
-                    br = int(r);
-                    bp = p;
-                }
-            }
-#pragma unroll
-            for (u32 o = 16u; o > 0u; o >>= 1u) {
-                int or_ = __shfl_xor_sync(0xffffffffu, br, o);
-                u32 op_ = __shfl_xor_sync(0xffffffffu, bp, o);
-                if (or_ >= 0 && (br < 0 || op_ > bp || (op_ == bp && or_ > br))) {
-                    br = or_;
-                    bp = op_;
-                }
-            }
-            if ((tid & 31u) == 0u) {
-                s_br[tid >> 5u] = br;
-                s_bp[tid >> 5u] = bp;
-            }
-            prim::block_sync();
-            if (tid == 0u) {
-                int wr = -1;
-                u32 wp = 0u;
-                for (u32 w = 0u; w < 4u; w++) {
-                    if (s_br[w] >= 0 && (wr < 0 || s_bp[w] > wp || (s_bp[w] == wp && s_br[w] > wr))) {
-                        wr = s_br[w];
-                        wp = s_bp[w];
-                    }
-                }
-                s_br[0] = wr;
-            }
-            prim::block_sync();
-            int win = s_br[0];
-            if (win >= 0) {
-                u64 kdst = sb + u64(sub) * dim;
-                u64 gdst = sb + u64(ratio + sub) * dim;
-                u64 src = u64(win) * dim;
-                for (u32 d = tid; d < dim; d += DS_POOL_THREADS) {
-                    state_out[kdst + d] = ds_ld_plain(kv, src + d, val_bf16);
-                    state_out[gdst + d] = ds_ld_plain(gate, src + d, val_bf16);
-                }
-            }
-            prim::block_sync();
+        if (blockIdx.x < seqs) {
+            ds_pool_commit(kv, gate, slots, positions, state_in, state_out,
+                           blockIdx.x, rows, ratio, dim, val_bf16, st_elems, tid);
         }
         return;
     }
@@ -226,7 +243,6 @@ extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_
     __shared__ float s_sum[4];
     __shared__ float s_pool[512];
     __shared__ int s_idx[8];
-    bool use_smem = dim <= 512u;
     u32 base_p = p + 1u - ratio;
     bool contig = (r + 1u >= ratio) && (slots[r + 1u - ratio] == s)
                 && (positions[r + 1u - ratio] == base_p);
@@ -236,34 +252,21 @@ extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_
     }
     if (!contig) prim::block_sync();
     u64 sb = u64(s) * st_elems;
-    float lsq = 0.0f;
-    for (u32 d = tid; d < dim; d += DS_POOL_THREADS) {
-        float mg = attn_neg_inf(), sw = 0.0f, acc = 0.0f;
-        for (u32 k = 0u; k < ratio; k++) {
-            float kv_v, gv;
-            int rk = contig ? int(r + 1u - ratio + k)
-                   : (k < 8u ? s_idx[k] : ds_find_partner(slots, positions, s, r, rows, base_p, base_p + k));
-            if (rk >= 0) {
-                u64 so = u64(rk) * u64(dim) + d;
-                kv_v = ds_ld_plain(kv, so, val_bf16);
-                gv = ds_ld_plain(gate, so, val_bf16);
-            } else {
-                kv_v = state_in[sb + u64(k) * dim + d];
-                gv = state_in[sb + u64(ratio + k) * dim + d];
-            }
-            float mn = fmaxf(mg, gv);
-            float corr = (mg == attn_neg_inf()) ? 0.0f : attn_exp2((mg - mn) * DS_POOL_LOG2E);
-            float e = attn_exp2((gv - mn) * DS_POOL_LOG2E);
-            sw = sw * corr + e;
-            acc = acc * corr + e * kv_v;
-            mg = mn;
-        }
-        float pooled = acc / sw;
-        if (use_smem) s_pool[d] = pooled;
-        else ds_st_plain(out, ob + d, pooled, out_bf16);
-        lsq += pooled * pooled;
-    }
-    ds_pool_norm_out(out, ob, norm, s_pool, s_sum, lsq, tid, dim, eps, norm_bf16, out_bf16);
+    ds_pool_reduce(out, ob, norm, s_pool, s_sum, tid, ratio, dim, eps, norm_bf16, out_bf16,
+                   [&](u32 k, u32 d, float& kv_v, float& gv) {
+                       int rk = contig ? int(r + 1u - ratio + k)
+                              : (k < 8u ? s_idx[k]
+                                        : ds_find_partner(slots, positions, s, r, rows, base_p,
+                                                          base_p + k));
+                       if (rk >= 0) {
+                           u64 so = u64(rk) * u64(dim) + d;
+                           kv_v = ds_ld_plain(kv, so, val_bf16);
+                           gv = ds_ld_plain(gate, so, val_bf16);
+                       } else {
+                           kv_v = state_in[sb + u64(k) * dim + d];
+                           gv = state_in[sb + u64(ratio + k) * dim + d];
+                       }
+                   });
 }
 
 // Ragged single-row decode/serial update + pool.
@@ -277,13 +280,9 @@ extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_
     if (s >= seqs) return;
     __shared__ float s_sum[4];
     __shared__ float s_pool[512];
-    bool use_smem = dim <= 512u;
     u64 st_elems = u64(2u * ratio) * u64(dim);
     u64 sb = u64(s) * st_elems;
-    if (state_out != state_in) {
-        for (u64 i = tid; i < st_elems; i += DS_POOL_THREADS) state_out[sb + i] = state_in[sb + i];
-        prim::block_sync();
-    }
+    ds_pool_copy_state(state_in, state_out, sb, st_elems, tid);
     for (u32 r = 0u; r < rows; r++) {
         if (slots[r] != s) continue;
         u32 p = positions[r];
@@ -300,25 +299,11 @@ extern "C" __global__ __launch_bounds__(DS_POOL_THREADS) void tessera_ds41_pool_
             for (u32 d = tid; d < dim; d += DS_POOL_THREADS) ds_st_plain(out, src + d, 0.0f, out_bf16);
             continue;
         }
-        float lsq = 0.0f;
-        for (u32 d = tid; d < dim; d += DS_POOL_THREADS) {
-            float mg = attn_neg_inf(), sw = 0.0f, acc = 0.0f;
-            for (u32 k = 0u; k < ratio; k++) {
-                float kv_v = state_out[sb + u64(k) * dim + d];
-                float gv = state_out[sb + u64(ratio + k) * dim + d];
-                float mn = fmaxf(mg, gv);
-                float corr = (mg == attn_neg_inf()) ? 0.0f : attn_exp2((mg - mn) * DS_POOL_LOG2E);
-                float e = attn_exp2((gv - mn) * DS_POOL_LOG2E);
-                sw = sw * corr + e;
-                acc = acc * corr + e * kv_v;
-                mg = mn;
-            }
-            float pooled = acc / sw;
-            if (use_smem) s_pool[d] = pooled;
-            else ds_st_plain(out, src + d, pooled, out_bf16);
-            lsq += pooled * pooled;
-        }
-        ds_pool_norm_out(out, src, norm, s_pool, s_sum, lsq, tid, dim, eps, norm_bf16, out_bf16);
+        ds_pool_reduce(out, src, norm, s_pool, s_sum, tid, ratio, dim, eps, norm_bf16, out_bf16,
+                       [&](u32 k, u32 d, float& kv_v, float& gv) {
+                           kv_v = state_out[sb + u64(k) * dim + d];
+                           gv = state_out[sb + u64(ratio + k) * dim + d];
+                       });
         prim::block_sync();
     }
 }

@@ -132,24 +132,46 @@ static __device__ __forceinline__ void pmx4_scan2(u32& a, u32& b, u32 lane) {
     }
 }
 
+template <u32 NR, u32 STEPS, typename LoadXFn>
+static __device__ __forceinline__ void pmx4_dual_steps(
+    float acc0[NR], float acc1[NR], const u32* sm0, const u32* sm1,
+    u32 base0, u32 base1, u32 b0, u32 nb, u32 lane, LoadXFn&& load_x) {
+    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
+    const u8* s8_0 = reinterpret_cast<const u8*>(sm0);
+    const u8* s8_1 = reinterpret_cast<const u8*>(sm1);
+#pragma unroll
+    for (u32 step = 0u; step < STEPS; step++) {
+        u32 bi = step * 8u + lb;
+        if (bi < nb) {
+            u32 o0 = base0 + bi * 17u, o1 = base1 + bi * 17u;
+            float sc0 = pmx4_e8m0(s8_0[o0]), sc1 = pmx4_e8m0(s8_1[o1]);
+            u32 qo0 = o0 + sub_off, qo1 = o1 + sub_off;
+            u32 q0 = pmx4_sm_u32(sm0, qo0 >> 2u, (qo0 & 3u) << 3u);
+            u32 q1 = pmx4_sm_u32(sm1, qo1 >> 2u, (qo1 & 3u) << 3u);
+            float4 w0a, w0b, w1a, w1b;
+            pmx4_decode8_raw(q0, w0a, w0b);
+            pmx4_decode8_raw(q1, w1a, w1b);
+            u64 col = (u64(b0 + step * 8u) << 5u) + u64(lane << 3u);
+#pragma unroll
+            for (u32 r = 0u; r < NR; r++) {
+                float4 xa, xb;
+                load_x(r, col, xa, xb);
+                acc0[r] = fmaf(sc0, pmx4_dot8(w0a, w0b, xa, xb), acc0[r]);
+                acc1[r] = fmaf(sc1, pmx4_dot8(w1a, w1b, xa, xb), acc1[r]);
+            }
+        }
+    }
+}
+
 template <u32 NR>
-static __device__ __forceinline__ void pmx4_gu_accum(
+static __device__ __forceinline__ void pmx4_gu_row(
     float acc_g[NR], float acc_u[NR], u32* sm_g, u32* sm_u, const mma::x_t* x,
-    const u64 x_off[NR], const u8* wg, const u8* wu, u64 w_row, u32 count, u32 stride, u32 k,
-    u32 lane) {
+    const u64 x_off[NR], const u8* wg, const u8* wu, u64 row_off, u64 next_off, bool has_next_row,
+    u64 w_total, u32 k_blks, u32 lane, uint4& pg, uint4& pu, u32& rg, u32& ru) {
 #pragma unroll
     for (u32 r = 0u; r < NR; r++) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
-    u32 k_blks = k >> 5u;
-    u64 row_bytes = u64(k_blks) * 17ull;
-    u64 row_off = w_row * row_bytes;
-    u64 w_total = u64(count) * u64(stride) * row_bytes;
-    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
-    const u8* g8 = reinterpret_cast<const u8*>(sm_g);
-    const u8* u8p = reinterpret_cast<const u8*>(sm_u);
-    u32 rg = 0u, ru = 0u, nrg = 0u, nru = 0u;
     u32 nb0 = min(24u, k_blks);
-    uint4 pg = pmx4_ld_chunk(wg, row_off, w_total, nb0, lane, rg);
-    uint4 pu = pmx4_ld_chunk(wu, row_off, w_total, nb0, lane, ru);
+    u32 nrg = 0u, nru = 0u;
 #pragma unroll 1
     for (u32 b0 = 0u; b0 < k_blks; b0 += 24u) {
         u32 nb = min(24u, k_blks - b0);
@@ -160,36 +182,38 @@ static __device__ __forceinline__ void pmx4_gu_accum(
         __syncwarp();
         if (b0 + 24u < k_blks) {
             u32 nnb = min(24u, k_blks - (b0 + 24u));
-            u64 ncoff = row_off + u64(b0 + 24u) * 17ull;
-            pg = pmx4_ld_chunk(wg, ncoff, w_total, nnb, lane, nrg);
-            pu = pmx4_ld_chunk(wu, ncoff, w_total, nnb, lane, nru);
+            u64 noff = row_off + u64(b0 + 24u) * 17ull;
+            pg = pmx4_ld_chunk(wg, noff, w_total, nnb, lane, nrg);
+            pu = pmx4_ld_chunk(wu, noff, w_total, nnb, lane, nru);
+        } else if (has_next_row) {
+            pg = pmx4_ld_chunk(wg, next_off, w_total, nb0, lane, nrg);
+            pu = pmx4_ld_chunk(wu, next_off, w_total, nb0, lane, nru);
         }
-#pragma unroll
-        for (u32 step = 0u; step < 3u; step++) {
-            u32 bi = step * 8u + lb;
-            if (bi < nb) {
-                u32 go = rg + bi * 17u, uo = ru + bi * 17u;
-                float sg = pmx4_e8m0(g8[go]), su = pmx4_e8m0(u8p[uo]);
-                u32 gq_o = go + sub_off, uq_o = uo + sub_off;
-                u32 gq = pmx4_sm_u32(sm_g, gq_o >> 2u, (gq_o & 3u) << 3u);
-                u32 uq = pmx4_sm_u32(sm_u, uq_o >> 2u, (uq_o & 3u) << 3u);
-                float4 wg0, wg1, wu0, wu1;
-                pmx4_decode8_raw(gq, wg0, wg1);
-                pmx4_decode8_raw(uq, wu0, wu1);
-                u64 col = (u64(b0 + step * 8u) << 5u) + u64(lane << 3u);
-#pragma unroll
-                for (u32 r = 0u; r < NR; r++) {
-                    float4 xa, xb;
-                    pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
-                    acc_g[r] = fmaf(sg, pmx4_dot8(wg0, wg1, xa, xb), acc_g[r]);
-                    acc_u[r] = fmaf(su, pmx4_dot8(wu0, wu1, xa, xb), acc_u[r]);
-                }
-            }
-        }
+        pmx4_dual_steps<NR, 3u>(
+            acc_g, acc_u, sm_g, sm_u, rg, ru, b0, nb, lane,
+            [&](u32 r, u64 col, float4& xa, float4& xb) {
+                pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
+            });
         rg = nrg;
         ru = nru;
         __syncwarp();
     }
+}
+
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_gu_accum(
+    float acc_g[NR], float acc_u[NR], u32* sm_g, u32* sm_u, const mma::x_t* x,
+    const u64 x_off[NR], const u8* wg, const u8* wu, u64 w_row, u32 count, u32 stride, u32 k,
+    u32 lane) {
+    u32 k_blks = k >> 5u;
+    u64 row_bytes = u64(k_blks) * 17ull;
+    u64 row_off = w_row * row_bytes;
+    u64 w_total = u64(count) * u64(stride) * row_bytes;
+    u32 rg = 0u, ru = 0u, nb0 = min(24u, k_blks);
+    uint4 pg = pmx4_ld_chunk(wg, row_off, w_total, nb0, lane, rg);
+    uint4 pu = pmx4_ld_chunk(wu, row_off, w_total, nb0, lane, ru);
+    pmx4_gu_row<NR>(acc_g, acc_u, sm_g, sm_u, x, x_off, wg, wu, row_off, 0ull, false,
+                    w_total, k_blks, lane, pg, pu, rg, ru);
 }
 
 template <u32 NR>
@@ -204,63 +228,15 @@ static __device__ __forceinline__ void pmx4_grp_finish(
     u32 k_blks = k >> 5u;
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 w_total = u64(count) * u64(stride) * row_bytes;
-    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
-    const u8* g8 = reinterpret_cast<const u8*>(sm_g);
-    const u8* u8p = reinterpret_cast<const u8*>(sm_u);
-    u32 rg = 0u, ru = 0u, nrg = 0u, nru = 0u;
-    u32 nb0 = min(24u, k_blks);
+    u32 rg = 0u, ru = 0u, nb0 = min(24u, k_blks);
     uint4 pg = pmx4_ld_chunk(wg, w_row0 * row_bytes, w_total, nb0, lane, rg);
     uint4 pu = pmx4_ld_chunk(wu, w_row0 * row_bytes, w_total, nb0, lane, ru);
 #pragma unroll 1
     for (u32 c = 0u; c < nc; c++) {
         float acc_g[NR], acc_u[NR];
-#pragma unroll
-        for (u32 r = 0u; r < NR; r++) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
         u64 row_off = (w_row0 + u64(c)) * row_bytes;
-#pragma unroll 1
-        for (u32 b0 = 0u; b0 < k_blks; b0 += 24u) {
-            u32 nb = min(24u, k_blks - b0);
-            if (lane < 27u) {
-                *reinterpret_cast<uint4*>(sm_g + (lane << 2u)) = pg;
-                *reinterpret_cast<uint4*>(sm_u + (lane << 2u)) = pu;
-            }
-            __syncwarp();
-            if (b0 + 24u < k_blks) {
-                u32 nnb = min(24u, k_blks - (b0 + 24u));
-                u64 noff = row_off + u64(b0 + 24u) * 17ull;
-                pg = pmx4_ld_chunk(wg, noff, w_total, nnb, lane, nrg);
-                pu = pmx4_ld_chunk(wu, noff, w_total, nnb, lane, nru);
-            } else if (c + 1u < nc) {
-                u64 noff = (w_row0 + u64(c + 1u)) * row_bytes;
-                pg = pmx4_ld_chunk(wg, noff, w_total, nb0, lane, nrg);
-                pu = pmx4_ld_chunk(wu, noff, w_total, nb0, lane, nru);
-            }
-#pragma unroll
-            for (u32 step = 0u; step < 3u; step++) {
-                u32 bi = step * 8u + lb;
-                if (bi < nb) {
-                    u32 go = rg + bi * 17u, uo = ru + bi * 17u;
-                    float sg = pmx4_e8m0(g8[go]), su = pmx4_e8m0(u8p[uo]);
-                    u32 gq_o = go + sub_off, uq_o = uo + sub_off;
-                    u32 gq = pmx4_sm_u32(sm_g, gq_o >> 2u, (gq_o & 3u) << 3u);
-                    u32 uq = pmx4_sm_u32(sm_u, uq_o >> 2u, (uq_o & 3u) << 3u);
-                    float4 wg0, wg1, wu0, wu1;
-                    pmx4_decode8_raw(gq, wg0, wg1);
-                    pmx4_decode8_raw(uq, wu0, wu1);
-                    u64 col = (u64(b0 + step * 8u) << 5u) + u64(lane << 3u);
-#pragma unroll
-                    for (u32 r = 0u; r < NR; r++) {
-                        float4 xa, xb;
-                        pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
-                        acc_g[r] = fmaf(sg, pmx4_dot8(wg0, wg1, xa, xb), acc_g[r]);
-                        acc_u[r] = fmaf(su, pmx4_dot8(wu0, wu1, xa, xb), acc_u[r]);
-                    }
-                }
-            }
-            rg = nrg;
-            ru = nru;
-            __syncwarp();
-        }
+        pmx4_gu_row<NR>(acc_g, acc_u, sm_g, sm_u, x, x_off, wg, wu, row_off,
+                        row_off + row_bytes, c + 1u < nc, w_total, k_blks, lane, pg, pu, rg, ru);
         u32 oc = (warp << 2u) + c;
 #pragma unroll
         for (u32 r = 0u; r < NR; r++) {
@@ -282,7 +258,6 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
     u32 k_blks = k >> 5u;
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 w_total = u64(count) * u64(stride) * row_bytes;
-    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
     const u8* sm8 = reinterpret_cast<const u8*>(sm);
     if (k_blks <= 18u) {
         u32 rb32 = static_cast<u32>(row_bytes);
@@ -312,28 +287,11 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
             float acc0[NR], acc1[NR];
 #pragma unroll
             for (u32 r = 0u; r < NR; r++) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
-#pragma unroll
-            for (u32 step = 0u; step < 2u; step++) {
-                u32 bi = step * 8u + lb;
-                if (bi < k_blks) {
-                    u32 bo0 = rem + bi * 17u, bo1 = bo0 + rb32;
-                    float sc0 = pmx4_e8m0(sm8[bo0]), sc1 = pmx4_e8m0(sm8[bo1]);
-                    u32 qo0 = bo0 + sub_off, qo1 = bo1 + sub_off;
-                    u32 q0 = pmx4_sm_u32(sm, qo0 >> 2u, (qo0 & 3u) << 3u);
-                    u32 q1 = pmx4_sm_u32(sm, qo1 >> 2u, (qo1 & 3u) << 3u);
-                    float4 w0a, w0b, w1a, w1b;
-                    pmx4_decode8_raw(q0, w0a, w0b);
-                    pmx4_decode8_raw(q1, w1a, w1b);
-                    u32 col_k = ((step * 8u) << 5u) + (lane << 3u);
-#pragma unroll
-                    for (u32 r = 0u; r < NR; r++) {
-                        float4 xa, xb;
-                        pmx4_ld_x8(&sm_x[r][col_k], xa, xb);
-                        acc0[r] = fmaf(sc0, pmx4_dot8(w0a, w0b, xa, xb), acc0[r]);
-                        acc1[r] = fmaf(sc1, pmx4_dot8(w1a, w1b, xa, xb), acc1[r]);
-                    }
-                }
-            }
+            pmx4_dual_steps<NR, 2u>(
+                acc0, acc1, sm, sm, rem, rem + rb32, 0u, k_blks, lane,
+                [&](u32 r, u64 col, float4& xa, float4& xb) {
+                    pmx4_ld_x8(&sm_x[r][static_cast<u32>(col)], xa, xb);
+                });
             if (k_blks > 16u && lane < 16u) {
                 u32 is_r1 = lane >> 3u;
                 u32 bi = 16u + ((lane & 7u) >> 2u);
@@ -387,28 +345,11 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
             pmx4_stage_blks(sm, w, row0_off + u64(b0) * 17ull, w_total, nb, lane, rem0);
             pmx4_stage_blks(sm + 80u, w, row1_off + u64(b0) * 17ull, w_total, nb, lane, rem1);
             __syncwarp();
-#pragma unroll
-            for (u32 step = 0u; step < 2u; step++) {
-                u32 bi = step * 8u + lb;
-                if (bi < nb) {
-                    u32 bo0 = rem0 + bi * 17u, bo1 = 320u + rem1 + bi * 17u;
-                    float sc0 = pmx4_e8m0(sm8[bo0]), sc1 = pmx4_e8m0(sm8[bo1]);
-                    u32 qo0 = bo0 + sub_off, qo1 = bo1 + sub_off;
-                    u32 q0 = pmx4_sm_u32(sm, qo0 >> 2u, (qo0 & 3u) << 3u);
-                    u32 q1 = pmx4_sm_u32(sm, qo1 >> 2u, (qo1 & 3u) << 3u);
-                    float4 w0a, w0b, w1a, w1b;
-                    pmx4_decode8_raw(q0, w0a, w0b);
-                    pmx4_decode8_raw(q1, w1a, w1b);
-                    u64 col_k = (u64(b0 + step * 8u) << 5u) + u64(lane << 3u);
-#pragma unroll
-                    for (u32 r = 0u; r < NR; r++) {
-                        float4 xa, xb;
-                        pmx4_ld_x8(x + x_off[r] + col_k, xa, xb);
-                        acc0[r] = fmaf(sc0, pmx4_dot8(w0a, w0b, xa, xb), acc0[r]);
-                        acc1[r] = fmaf(sc1, pmx4_dot8(w1a, w1b, xa, xb), acc1[r]);
-                    }
-                }
-            }
+            pmx4_dual_steps<NR, 2u>(
+                acc0, acc1, sm, sm, rem0, 320u + rem1, b0, nb, lane,
+                [&](u32 r, u64 col, float4& xa, float4& xb) {
+                    pmx4_ld_x8(x + x_off[r] + col, xa, xb);
+                });
             __syncwarp();
         }
 #pragma unroll
@@ -424,6 +365,54 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
     }
 }
 
+struct Pmx4GroupBuf {
+    u32* tiles;
+    u32* order;
+    u32* counts;
+    u32* cursor;
+    u32 buckets;
+};
+
+static __device__ __forceinline__ Pmx4GroupBuf pmx4_group_buf(
+    u32* meta, u32* sh, u32 rows, u32 count, u32 bm) {
+    u32 buckets = count + 1u;
+    u32 max_tiles = min(rows, (rows / bm) + buckets);
+    u32* tiles = meta + 1u;
+    u32* order = tiles + 3u * max_tiles;
+    bool in_smem = buckets <= 1024u;
+    u32* counts = in_smem ? sh : (order + rows);
+    u32* cursor = in_smem ? (sh + buckets) : (counts + buckets);
+    return {tiles, order, counts, cursor, buckets};
+}
+
+static __device__ __forceinline__ void pmx4_block_scan(
+    u32 c, u32 nt, u32* wc, u32* wt, u32 warp, u32 lane, u32& c_excl, u32& t_excl) {
+    u32 c_sc = c, t_sc = nt;
+    pmx4_scan2<32u>(c_sc, t_sc, lane);
+    if (lane == 31u) { wc[warp] = c_sc; wt[warp] = t_sc; }
+    prim::block_sync();
+    if (warp == 0u) {
+        u32 vc = (lane < 8u) ? wc[lane] : 0u;
+        u32 vt = (lane < 8u) ? wt[lane] : 0u;
+        pmx4_scan2<8u>(vc, vt, lane);
+        if (lane < 8u) { wc[lane] = vc; wt[lane] = vt; }
+    }
+    prim::block_sync();
+    c_excl = c_sc - c + (warp > 0u ? wc[warp - 1u] : 0u);
+    t_excl = t_sc - nt + (warp > 0u ? wt[warp - 1u] : 0u);
+}
+
+static __device__ __forceinline__ void pmx4_emit_tiles(
+    u32* tiles, u32 b, u32 c, u32 tbm, u32 nt, u32 c_pre, u32 t_pre) {
+    for (u32 i = 0u; i < nt; i++) {
+        u32 off = i * tbm;
+        u32* d = tiles + 3u * (t_pre + i);
+        d[0] = b;
+        d[1] = c_pre + off;
+        d[2] = min(tbm, c - off);
+    }
+}
+
 }  // namespace
 
 #if !defined(PMX4_KIND) || PMX4_KIND == 1
@@ -433,53 +422,34 @@ extern "C" __global__ __launch_bounds__(PMX4_SORT_THREADS, PMX4_SORT_BLK) void d
     __shared__ u32 sh[2048];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 buckets = count + 1u;
-    u32 max_tiles = min(rows, (rows / bm) + buckets);
-    u32* tiles = meta + 1u;
-    u32* order = tiles + 3u * max_tiles;
-    u32* counts = (buckets <= 1024u) ? sh : (order + rows);
-    u32* cursor = (buckets <= 1024u) ? (sh + buckets) : (counts + buckets);
-    for (u32 b = tid; b < buckets; b += PMX4_SORT_THREADS) counts[b] = 0u;
+    Pmx4GroupBuf buf = pmx4_group_buf(meta, sh, rows, count, bm);
+    for (u32 b = tid; b < buf.buckets; b += PMX4_SORT_THREADS) buf.counts[b] = 0u;
     prim::block_sync();
     for (u32 r = tid; r < rows; r += PMX4_SORT_THREADS) {
-        atomicAdd(counts + pmx4_bucket(ids[r], first, count), 1u);
+        atomicAdd(buf.counts + pmx4_bucket(ids[r], first, count), 1u);
     }
     prim::block_sync();
     u32 c_carry = 0u, t_carry = 0u;
-    for (u32 base = 0u; base < buckets; base += PMX4_SORT_THREADS) {
+    for (u32 base = 0u; base < buf.buckets; base += PMX4_SORT_THREADS) {
         u32 b = base + tid;
-        u32 c = (b < buckets) ? counts[b] : 0u;
+        u32 c = (b < buf.buckets) ? buf.counts[b] : 0u;
         u32 tbm = (b == count) ? 32u : bm;
-        u32 nt_b = (c > 0u) ? ((c + tbm - 1u) / tbm) : 0u;
-        u32 c_sc = c, t_sc = nt_b;
-        pmx4_scan2<32u>(c_sc, t_sc, lane);
-        if (lane == 31u) { wc_tot[warp] = c_sc; wt_tot[warp] = t_sc; }
-        prim::block_sync();
-        if (warp == 0u) {
-            u32 vc = (lane < 8u) ? wc_tot[lane] : 0u;
-            u32 vt = (lane < 8u) ? wt_tot[lane] : 0u;
-            pmx4_scan2<8u>(vc, vt, lane);
-            if (lane < 8u) { wc_tot[lane] = vc; wt_tot[lane] = vt; }
-        }
-        prim::block_sync();
-        u32 c_pre = c_carry + c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
-        u32 t_pre = t_carry + t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
-        if (b < buckets) {
-            cursor[b] = c_pre;
-            for (u32 i = 0u; i < nt_b; i++) {
-                u32 off = i * tbm;
-                u32* d = tiles + 3u * (t_pre + i);
-                d[0] = b; d[1] = c_pre + off; d[2] = min(tbm, c - off);
-            }
+        u32 nt = (c > 0u) ? ((c + tbm - 1u) / tbm) : 0u;
+        u32 c_ex, t_ex;
+        pmx4_block_scan(c, nt, wc_tot, wt_tot, warp, lane, c_ex, t_ex);
+        if (b < buf.buckets) {
+            u32 c_pre = c_carry + c_ex;
+            buf.cursor[b] = c_pre;
+            pmx4_emit_tiles(buf.tiles, b, c, tbm, nt, c_pre, t_carry + t_ex);
         }
         c_carry += wc_tot[7];
         t_carry += wt_tot[7];
-        if (base + PMX4_SORT_THREADS < buckets) prim::block_sync();
+        if (base + PMX4_SORT_THREADS < buf.buckets) prim::block_sync();
     }
     if (tid == 0u) meta[0] = t_carry;
     prim::block_sync();
     for (u32 r = tid; r < rows; r += PMX4_SORT_THREADS) {
-        order[atomicAdd(cursor + pmx4_bucket(ids[r], first, count), 1u)] = r;
+        buf.order[atomicAdd(buf.cursor + pmx4_bucket(ids[r], first, count), 1u)] = r;
     }
 }
 #endif

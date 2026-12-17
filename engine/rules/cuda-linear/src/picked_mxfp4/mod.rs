@@ -41,18 +41,16 @@ tessera_kernel_registry::knob_table! {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum DecKind {
+enum PickKind {
     Wide,
     Nar4,
     Nar8,
+    Grp,
 }
 
-impl DecKind {
+impl PickKind {
     fn warps(self) -> usize {
-        match self {
-            Self::Wide | Self::Nar4 => 4,
-            Self::Nar8 => 8,
-        }
+        if self == Self::Nar8 { 8 } else { 4 }
     }
 
     fn threads(self) -> usize {
@@ -61,7 +59,7 @@ impl DecKind {
 
     fn smem(self) -> usize {
         match self {
-            Self::Wide => WIDE_SMEM,
+            Self::Wide | Self::Grp => WIDE_SMEM,
             Self::Nar4 | Self::Nar8 => (self.warps() * SMEM_U32_PER_WARP + self.warps()) * 4,
         }
     }
@@ -71,12 +69,13 @@ impl DecKind {
             Self::Wide => ("cuda_picked_mxfp4_dec_wide", 1, "MX4_WIDE_BLK", 6),
             Self::Nar4 => ("cuda_picked_mxfp4_dec_nar4", 2, "MX4_NAR4_BLK", 6),
             Self::Nar8 => ("cuda_picked_mxfp4_dec_nar8", 3, "MX4_NAR8_BLK", 3),
+            Self::Grp => ("cuda_picked_mxfp4_grp4", 5, "MX4_GRP_BLK", GRP_MAX_BLK),
         }
     }
 
     fn across(self, n: usize) -> usize {
         match self {
-            Self::Wide => n.div_ceil(WIDE_WARPS),
+            Self::Wide | Self::Grp => n.div_ceil(WIDE_WARPS),
             Self::Nar4 | Self::Nar8 => n,
         }
     }
@@ -129,14 +128,12 @@ pub(crate) fn check_bounds(
     if offset.checked_add(n)? > stride {
         return None;
     }
-    u32::try_from(rows).ok()?;
-    u32::try_from(n).ok()?;
-    u32::try_from(k).ok()?;
-    u32::try_from(count).ok()?;
-    u32::try_from(stride).ok()?;
-    u32::try_from(offset).ok()?;
-    u32::try_from(repeat).ok()?;
-    u32::try_from(first).ok()?;
+    if [rows, n, k, count, stride, offset, repeat, first]
+        .iter()
+        .any(|&v| u32::try_from(v).is_err())
+    {
+        return None;
+    }
     let x_rows = rows / repeat;
     x_rows.checked_mul(k)?.checked_mul(4)?;
     let row_bytes = (k / 32).checked_mul(17)?;
@@ -176,28 +173,31 @@ fn common_defs(
     defs
 }
 
-/// Direct warp-cooperative CUDA picked MXFP4 kernel (thin rows / ungrouped).
+/// Direct or expert-grouped warp-cooperative CUDA picked MXFP4 kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_picked_mxfp4",
+    name = if self.kind == PickKind::Grp { "cuda_picked_mxfp4_grp" } else { "cuda_picked_mxfp4" },
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k,
-    accepts = dec_accepts,
+    accepts = picked_accepts,
     emits = x_accepts(self.y_bf16, form),
     needs = needs(Backend::Cuda, self.kind.smem(), self.kind.threads()),
     order = Order::PerConfig,
-    source = dec_source(self),
-    launches = dec_launches,
-    shape = Shape::grid((self.kind.across(self.n), self.rows), self.kind.threads()),
-    load = dec_load,
+    source = picked_source(self),
+    launches = picked_launches,
+    shape = Shape::grid(
+        (self.kind.across(self.n), if self.kind == PickKind::Grp { self.aux } else { self.rows }),
+        self.kind.threads(),
+    ),
+    load = picked_load,
     load_key = load_key((
         (self.kind, self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.first, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.evict, self.min_blocks, self.form.name()),
+        (self.aux, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.evict, self.min_blocks, self.form.name()),
     )),
     unproven,
 )]
-struct CudaPickedMxfp4Dec {
-    kind: DecKind,
+struct CudaPickedMxfp4 {
+    kind: PickKind,
     rows: usize,
     n: usize,
     k: usize,
@@ -205,7 +205,7 @@ struct CudaPickedMxfp4Dec {
     stride: usize,
     offset: usize,
     repeat: usize,
-    first: usize,
+    aux: usize,
     x_bf16: bool,
     y_bf16: bool,
     relu2: bool,
@@ -215,7 +215,7 @@ struct CudaPickedMxfp4Dec {
     form: &'static dyn Stored,
 }
 
-fn dec_accepts(k: &CudaPickedMxfp4Dec, input: usize, form: &dyn Stored) -> bool {
+fn picked_accepts(k: &CudaPickedMxfp4, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => plain_bf16(form) == Some(k.x_bf16),
         1 => form.name() == k.form.name(),
@@ -224,7 +224,7 @@ fn dec_accepts(k: &CudaPickedMxfp4Dec, input: usize, form: &dyn Stored) -> bool 
     }
 }
 
-fn dec_source(k: &CudaPickedMxfp4Dec) -> Source {
+fn picked_source(k: &CudaPickedMxfp4) -> Source {
     let (entry, kind, blk_def, _) = k.kind.meta();
     let mut defs = vec![("MX4_ONLY_KIND", kind)];
     if let Some(mb) = k.min_blocks {
@@ -234,45 +234,47 @@ fn dec_source(k: &CudaPickedMxfp4Dec) -> Source {
     picked_mxfp4_source_with(entry, defs)
 }
 
-fn dec_launches(k: &CudaPickedMxfp4Dec, step: &Step) -> Vec<Launch> {
-    let counts = [k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.first];
+fn picked_launches(k: &CudaPickedMxfp4, step: &Step) -> Vec<Launch> {
+    let counts = [k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.aux];
     vec![Launch::plain(step, &counts, k.shape().expect("a grid"))]
 }
 
-fn mx4_trip_ops(float: f64, held: f64) -> Ops {
-    Ops {
-        float,
-        int: 20.0,
-        loads: 1.5,
-        width: 16.0,
-        fresh: 1.0,
-        shared: 1.0,
-        held,
-        e2m1: 32.0,
-        ..Ops::default()
-    }
-}
-
-fn dec_load(k: &CudaPickedMxfp4Dec, _: usize) -> Option<Load> {
+fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
     let x_rows = k.rows / k.repeat;
-    let groups = k.kind.across(k.n) * k.rows;
     let threads = k.kind.threads();
-    let step_k = match k.kind {
-        DecKind::Wide => 1024.0,
-        DecKind::Nar4 => 4096.0,
-        DecKind::Nar8 => 8192.0,
+    let (tile_rows, meta_bytes, step_k, float_ops, held) = if k.kind == PickKind::Grp {
+        let est = k.rows.div_ceil(GRP_BM).max(k.rows.min(k.count));
+        (est, 4 * meta_len(k.rows, k.count)?, 1024.0, 40.0, 64.0)
+    } else {
+        let sk = match k.kind {
+            PickKind::Nar4 => 4096.0,
+            PickKind::Nar8 => 8192.0,
+            _ => 1024.0,
+        };
+        (k.rows, 4 * k.rows, sk, 24.0, 48.0)
     };
+    let groups = k.kind.across(k.n) * tile_rows;
     Some(Load {
         threads: groups * threads,
         group: threads,
         trips: (k.k as f64 / step_k).max(1.0),
-        trip: mx4_trip_ops(24.0, 48.0),
+        trip: Ops {
+            float: float_ops,
+            int: 20.0,
+            loads: 1.5,
+            width: 16.0,
+            fresh: 1.0,
+            shared: 1.0,
+            held,
+            e2m1: 32.0,
+            ..Ops::default()
+        },
         reads: vec![
-            k.form.bytes(k.rows * k.n * k.k) as f64,
+            k.form.bytes(tile_rows * k.n * k.k) as f64,
             (x_elem * x_rows * k.k) as f64,
-            (4 * k.rows) as f64,
+            meta_bytes as f64,
         ],
         written: (y_elem * k.rows * k.n) as f64,
         flight: 256.0,
@@ -331,91 +333,6 @@ fn grp_meta_load(g: &CudaPickedMxfp4Group, _: usize) -> Option<Load> {
     })
 }
 
-/// Expert-grouped `BM=4` warp-cooperative CUDA picked MXFP4 kernel.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "cuda_picked_mxfp4_grp",
-    sizes = [self.rows, self.n, self.k],
-    work = self.rows * self.n * self.k,
-    accepts = grp_accepts,
-    emits = x_accepts(self.y_bf16, form),
-    needs = needs(Backend::Cuda, WIDE_SMEM, WIDE_WARPS * 32),
-    order = Order::PerConfig,
-    source = grp_source(self),
-    launches = grp_launches,
-    shape = Shape::grid((self.n.div_ceil(WIDE_WARPS), self.max_tiles), WIDE_WARPS * 32),
-    load = grp_load,
-    load_key = load_key((
-        (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat, self.max_tiles),
-        (self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.evict, self.min_blocks, self.form.name()),
-    )),
-    unproven,
-)]
-struct CudaPickedMxfp4Grp {
-    rows: usize,
-    n: usize,
-    k: usize,
-    count: usize,
-    stride: usize,
-    offset: usize,
-    repeat: usize,
-    max_tiles: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    relu2: bool,
-    mid_bf16: bool,
-    evict: u32,
-    min_blocks: Option<u32>,
-    form: &'static dyn Stored,
-}
-
-fn grp_accepts(k: &CudaPickedMxfp4Grp, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == k.form.name(),
-        2 => form.name() == "u32",
-        _ => false,
-    }
-}
-
-fn grp_source(k: &CudaPickedMxfp4Grp) -> Source {
-    let mut defs = vec![("MX4_ONLY_KIND", 5usize)];
-    if let Some(mb) = k.min_blocks {
-        defs.push(("MX4_GRP_BLK", mb as usize));
-    }
-    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16, k.evict);
-    picked_mxfp4_source_with("cuda_picked_mxfp4_grp4", defs)
-}
-
-fn grp_launches(k: &CudaPickedMxfp4Grp, step: &Step) -> Vec<Launch> {
-    let counts = [k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.max_tiles];
-    vec![Launch::plain(step, &counts, k.shape().expect("a grid"))]
-}
-
-fn grp_load(k: &CudaPickedMxfp4Grp, _: usize) -> Option<Load> {
-    let x_elem = if k.x_bf16 { 2 } else { 4 };
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
-    let x_rows = k.rows / k.repeat;
-    let active = k.rows.min(k.count);
-    let est_tiles = k.rows.div_ceil(GRP_BM).max(active);
-    let groups = k.n.div_ceil(WIDE_WARPS) * est_tiles;
-    let threads = WIDE_WARPS * 32;
-    Some(Load {
-        threads: groups * threads,
-        group: threads,
-        trips: (k.k as f64 / 1024.0).max(1.0),
-        trip: mx4_trip_ops(40.0, 64.0),
-        reads: vec![
-            k.form.bytes(est_tiles * k.n * k.k) as f64,
-            (x_elem * x_rows * k.k) as f64,
-            (4 * meta_len(k.rows, k.count)?) as f64,
-        ],
-        written: (y_elem * k.rows * k.n) as f64,
-        flight: 256.0,
-        group_bytes: WIDE_SMEM as f64,
-    })
-}
-
 fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat_t, relu2, mid_bf16) = match match_relu2(tree, at) {
@@ -455,6 +372,24 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PickedMx4Tune::at(&tree.knobs, target);
     let evict = tune.evict() as u32;
     let min_blocks = tune.min_blocks().map(|v| v as u32);
+    let make = |kind: PickKind, aux: usize| CudaPickedMxfp4 {
+        kind,
+        rows: site.m,
+        n: site.n,
+        k: site.k,
+        count: pick.count,
+        stride: pick.stride,
+        offset: pick.offset,
+        repeat: pick.repeat,
+        aux,
+        x_bf16,
+        y_bf16,
+        relu2,
+        mid_bf16,
+        evict,
+        min_blocks: min_blocks.map(|v| v.min(kind.meta().3)),
+        form: site.form,
+    };
     let use_grouped = site.m >= tune.group_min_rows();
     if use_grouped
         && let (Some(mt), Some(mlen)) =
@@ -468,27 +403,10 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             count: pick.count,
             first,
         };
-        let grp = CudaPickedMxfp4Grp {
-            rows: site.m,
-            n: site.n,
-            k: site.k,
-            count: pick.count,
-            stride: pick.stride,
-            offset: pick.offset,
-            repeat: pick.repeat,
-            max_tiles: mt,
-            x_bf16,
-            y_bf16,
-            relu2,
-            mid_bf16,
-            evict,
-            min_blocks: min_blocks.map(|v| v.min(GRP_MAX_BLK)),
-            form: site.form,
-        };
         return Some(vec![
             Draft::new(group, [Read::Node(pick.ids)], mlen),
             Draft::new(
-                grp,
+                make(PickKind::Grp, mt),
                 [Read::Node(site.x), Read::Node(site.w), Read::Draft(0)],
                 site.m * site.n,
             ),
@@ -506,35 +424,17 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let kind = if site.n <= narrow_max_n && site.k >= 2048 {
         if site.k >= 4096 {
-            DecKind::Nar8
+            PickKind::Nar8
         } else {
-            DecKind::Nar4
+            PickKind::Nar4
         }
     } else {
-        DecKind::Wide
+        PickKind::Wide
     };
     u32::try_from(kind.across(site.n)).ok()?;
     u16::try_from(site.m).ok()?;
-    let dec = CudaPickedMxfp4Dec {
-        kind,
-        rows: site.m,
-        n: site.n,
-        k: site.k,
-        count: pick.count,
-        stride: pick.stride,
-        offset: pick.offset,
-        repeat: pick.repeat,
-        first,
-        x_bf16,
-        y_bf16,
-        relu2,
-        mid_bf16,
-        evict,
-        min_blocks: min_blocks.map(|v| v.min(kind.meta().3)),
-        form: site.form,
-    };
     Some(vec![Draft::new(
-        dec,
+        make(kind, first),
         [site.x, site.w, pick.ids],
         site.m * site.n,
     )])

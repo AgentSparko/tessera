@@ -1,6 +1,6 @@
 //! High-occupancy direct-FMA MXFP8 thin-decode (M = 1..4) CUDA rules.
 
-use crate::mxfp8_narrow::{feeds_epilogue, find_multi_group};
+use crate::mxfp8_narrow::{feeds_epilogue, find_multi_group, finish_multi};
 use crate::{MatmulSite, match_matmul_with};
 use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
@@ -15,7 +15,7 @@ use tessera_linear::{Epi, MmDims, epi_mid_bf16, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, load_key,
 };
 
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
@@ -74,17 +74,26 @@ impl DecKind {
         (nw * SMEM_U32_PER_WARP + if self == Self::Wide { 0 } else { m * nw }) * 4
     }
     fn entry(self, m: usize) -> &'static str {
-        match (self, m) {
-            (Self::Wide, 1) => "cuda_mxfp8_dec_wide_m1",
-            (Self::Wide, 2) => "cuda_mxfp8_dec_wide_m2",
-            (Self::Wide, 3) => "cuda_mxfp8_dec_wide_m3",
-            (Self::Wide, 4) => "cuda_mxfp8_dec_wide_m4",
-            (Self::Nar4, 2) => "cuda_mxfp8_dec_nar4_m2",
-            (Self::Nar4, 3) => "cuda_mxfp8_dec_nar4_m3",
-            (Self::Nar4, 4) => "cuda_mxfp8_dec_nar4_m4",
-            (Self::Nar8, 2) => "cuda_mxfp8_dec_nar8_m2",
-            (Self::Nar8, 3) => "cuda_mxfp8_dec_nar8_m3",
-            (Self::Nar8, 4) => "cuda_mxfp8_dec_nar8_m4",
+        const WIDE: [&str; 4] = [
+            "cuda_mxfp8_dec_wide_m1",
+            "cuda_mxfp8_dec_wide_m2",
+            "cuda_mxfp8_dec_wide_m3",
+            "cuda_mxfp8_dec_wide_m4",
+        ];
+        const NAR4: [&str; 3] = [
+            "cuda_mxfp8_dec_nar4_m2",
+            "cuda_mxfp8_dec_nar4_m3",
+            "cuda_mxfp8_dec_nar4_m4",
+        ];
+        const NAR8: [&str; 3] = [
+            "cuda_mxfp8_dec_nar8_m2",
+            "cuda_mxfp8_dec_nar8_m3",
+            "cuda_mxfp8_dec_nar8_m4",
+        ];
+        match self {
+            Self::Wide if (1..=4).contains(&m) => WIDE[m - 1],
+            Self::Nar4 if (2..=4).contains(&m) => NAR4[m - 2],
+            Self::Nar8 if (2..=4).contains(&m) => NAR8[m - 2],
             _ => unreachable!("mxfp8_decode invalid (kind, m)"),
         }
     }
@@ -143,18 +152,19 @@ struct CudaMxfp8Decode {
     early: bool,
 }
 
-fn dec_source(k: &CudaMxfp8Decode) -> Source {
+fn dec_source_for(k: &CudaMxfp8Decode, entry: &'static str) -> Source {
     let flags = [
         (k.mode == 0, "MXD_PLAIN"),
         (k.dims[2].is_multiple_of(512), "MXD_NO_T256"),
         (k.mid_bf16, "MXD_MID_BF16"),
         (k.early, "MXD_EARLY"),
     ];
-    let mut defs: Vec<_> = flags
-        .into_iter()
-        .filter(|f| f.0)
-        .map(|f| (f.1, 1))
-        .collect();
+    let mut defs = Vec::new();
+    for (on, name) in flags {
+        if on {
+            defs.push((name, 1));
+        }
+    }
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
     defs.extend(mx8_code(k.form));
     let wide = k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS;
@@ -168,10 +178,11 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         };
         defs.push((name, blk as usize));
     }
-    mxfp8_decode_source_with(
-        k.kind.entry(k.dims[0]),
-        io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]),
-    )
+    mxfp8_decode_source_with(entry, io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]))
+}
+
+fn dec_source(k: &CudaMxfp8Decode) -> Source {
+    dec_source_for(k, k.kind.entry(k.dims[0]))
 }
 
 fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
@@ -252,7 +263,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
 fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
     let k = &tree.knobs;
     if m == 1 {
-        let g = [
+        const G: [&str; 7] = [
             "warps",
             "narrow_max_n",
             "narrow_warps",
@@ -261,7 +272,7 @@ fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
             "unroll",
             "min_blocks",
         ];
-        return g.iter().any(|n| k.get("fast_gemv_mxfp8", n).is_some());
+        return G.iter().any(|n| k.get("fast_gemv_mxfp8", n).is_some());
     }
     ["splits", "min_blocks", "wide_rows", "target_groups"]
         .iter()
@@ -419,29 +430,24 @@ fn dm_accepts(k: &CudaMxfp8DecodeMulti, input: usize, form: &dyn Stored) -> bool
 }
 
 fn dm_source(k: &CudaMxfp8DecodeMulti) -> Source {
-    let entry = match (k.m, k.count) {
-        (2, 2) => "cuda_mxfp8_dec_m2_c2",
-        (3, 2) => "cuda_mxfp8_dec_m3_c2",
-        (4, 2) => "cuda_mxfp8_dec_m4_c2",
-        (2, 3) => "cuda_mxfp8_dec_m2_c3",
-        (3, 3) => "cuda_mxfp8_dec_m3_c3",
-        (4, 3) => "cuda_mxfp8_dec_m4_c3",
-        _ => unreachable!("mxfp8_decode_multi invalid (m, c)"),
+    const ENTRIES: [[&str; 3]; 2] = [
+        [
+            "cuda_mxfp8_dec_m2_c2",
+            "cuda_mxfp8_dec_m3_c2",
+            "cuda_mxfp8_dec_m4_c2",
+        ],
+        [
+            "cuda_mxfp8_dec_m2_c3",
+            "cuda_mxfp8_dec_m3_c3",
+            "cuda_mxfp8_dec_m4_c3",
+        ],
+    ];
+    let entry = if (2..=4).contains(&k.m) && (2..=3).contains(&k.count) {
+        ENTRIES[(k.count - 2) as usize][k.m - 2]
+    } else {
+        unreachable!("mxfp8_decode_multi invalid (m, c)")
     };
-    let mut defs = vec![("MXD_PLAIN", 1)];
-    if k.k.is_multiple_of(512) {
-        defs.push(("MXD_NO_T256", 1));
-    }
-    if k.early {
-        defs.push(("MXD_EARLY", 1));
-    }
-    defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
-    defs.extend(mx8_code(k.form));
-    if k.wide_warps != WIDE_WARPS {
-        defs.push(("MXD_WIDE_WARPS", k.wide_warps));
-    }
-    defs.extend(k.min_blocks.map(|b| ("MXD_WIDE_MN_BLK", b as usize)));
-    mxfp8_decode_source_with(entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
+    dec_source_for(&k.as_single(), entry)
 }
 
 fn dm_launches(k: &CudaMxfp8DecodeMulti, step: &Step) -> Vec<Launch> {
@@ -489,35 +495,25 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let group = find_multi_group(tree, at, &head, w)?;
-    let (mut ns, mut reads) = ([0usize; 3], vec![Read::Node(head.x_t)]);
-    for (i, &(_, wt, n)) in group.iter().enumerate() {
-        (ns[i], _) = (n, reads.push(Read::Node(wt)));
-    }
-    let tot: usize = ns[..group.len()].iter().sum();
-    if tot.div_ceil(w) > i32::MAX as usize {
-        return None;
-    }
     let early = group.iter().all(|&(_, wt, _)| tree.weighed(wt));
-    let k = CudaMxfp8DecodeMulti {
-        count: group.len() as u8,
-        m: head.m,
-        ns,
-        k: head.k,
-        x_bf16: head.x_bf16,
-        y_bf16: head.y_bf16,
-        form: head.form,
-        wide_warps: w,
-        evict: tune.evict().map(|v| v as u32),
-        min_blocks: clamp_blk(tune.wide_mn_min_blocks(), 28, w),
-        sm12x: tree.chip.starts_with("sm_120") || tree.chip.starts_with("sm_121"),
-        early,
-    };
-    let d = group[1..]
-        .iter()
-        .fold(Draft::new(k, reads, head.m * ns[0]), |d, &(t, _, n)| {
-            d.also(t, head.m * n)
-        });
-    Some(vec![d])
+    let sm12x = tree.chip.starts_with("sm_120") || tree.chip.starts_with("sm_121");
+    finish_multi(&head, &group, |count, ns| {
+        let tot: usize = ns[..count as usize].iter().sum();
+        (tot.div_ceil(w) <= i32::MAX as usize).then_some(CudaMxfp8DecodeMulti {
+            count,
+            m: head.m,
+            ns,
+            k: head.k,
+            x_bf16: head.x_bf16,
+            y_bf16: head.y_bf16,
+            form: head.form,
+            wide_warps: w,
+            evict: tune.evict().map(|v| v as u32),
+            min_blocks: clamp_blk(tune.wide_mn_min_blocks(), 28, w),
+            sm12x,
+            early,
+        })
+    })
 }
 
 cuda_rule!("cuda_mxfp8_decode", propose_mode::<false>);

@@ -203,6 +203,15 @@ fn narrow_mid_bf16(tree: &Tree, at: T, mat: T, mode: u32) -> Option<u8> {
     Some(m | u8::from(plain_bf16(tree.node(mat).form)?))
 }
 
+fn narrow_cfg(tune: &NarrowTune<'_>, k: usize, chip: &str) -> [usize; 4] {
+    [
+        tune.warps().min(k.div_ceil(1024)).max(1),
+        tune.min_blocks(),
+        load_hint_for(tune.load_hint(), chip),
+        tune.unroll(),
+    ]
+}
+
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
@@ -223,12 +232,6 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     check_bounds(1, s.n, s.k)?;
     let mid = narrow_mid_bf16(tree, at, mat, mode)?;
-    let cfg = [
-        tune.warps().min(s.k.div_ceil(1024)).max(1),
-        tune.min_blocks(),
-        load_hint_for(tune.load_hint(), &tree.chip),
-        tune.unroll(),
-    ];
     let k = Mxfp8Gemv {
         count: 1,
         ns: [s.n, 0, 0],
@@ -236,7 +239,7 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16: s.x_bf16,
         y_bf16,
         epi: (mode as u8, mid, ep_a, ep_b),
-        cfg,
+        cfg: narrow_cfg(&tune, s.k, &tree.chip),
         form: s.form,
     };
     Some(vec![Draft::new(k, [s.x_t, s.w_t], s.n)])
@@ -363,6 +366,24 @@ pub(crate) fn find_multi_group(
     None
 }
 
+pub(crate) fn finish_multi<K: Kernel + 'static>(
+    head: &MatmulSite,
+    group: &[(T, T, usize)],
+    make: impl FnOnce(u8, [usize; 3]) -> Option<K>,
+) -> Option<Vec<Draft>> {
+    let (mut ns, mut reads) = ([0usize; 3], vec![Read::Node(head.x_t)]);
+    for (i, &(_, wt, n)) in group.iter().enumerate() {
+        ns[i] = n;
+        reads.push(Read::Node(wt));
+    }
+    let k = make(group.len() as u8, ns)?;
+    let mut d = Draft::new(k, reads, head.m * ns[0]);
+    for &(t, _, n) in &group[1..] {
+        d = d.also(t, head.m * n);
+    }
+    Some(vec![d])
+}
+
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tgt = Target {
         rows: 1,
@@ -377,29 +398,24 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let group = find_multi_group(tree, at, &head, w)?;
-    let (mut ns, mut reads) = ([0usize; 3], vec![Read::Node(head.x_t)]);
-    for (i, &(_, wt, n)) in group.iter().enumerate() {
-        (ns[i], _) = (n, reads.push(Read::Node(wt)));
-    }
-    let k = Mxfp8Gemv {
-        count: group.len() as u8,
-        ns,
-        k: head.k,
-        x_bf16: head.x_bf16,
-        y_bf16: head.y_bf16,
-        epi: (0, 0, 1.0, 1.0),
-        cfg: [
-            w,
-            tune.min_blocks(),
-            load_hint_for(tune.load_hint(), &tree.chip),
-            tune.unroll(),
-        ],
-        form: head.form,
-    };
-    let d = group[1..]
-        .iter()
-        .fold(Draft::new(k, reads, ns[0]), |d, &(t, _, n)| d.also(t, n));
-    Some(vec![d])
+    let cfg = [
+        w,
+        tune.min_blocks(),
+        load_hint_for(tune.load_hint(), &tree.chip),
+        tune.unroll(),
+    ];
+    finish_multi(&head, &group, |count, ns| {
+        Some(Mxfp8Gemv {
+            count,
+            ns,
+            k: head.k,
+            x_bf16: head.x_bf16,
+            y_bf16: head.y_bf16,
+            epi: (0, 0, 1.0, 1.0),
+            cfg,
+            form: head.form,
+        })
+    })
 }
 
 cuda_rule!("cuda_gemv_mxfp8_narrow", propose_narrow);
@@ -606,12 +622,6 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if n_dn > tune.max_narrow_n().min(i32::MAX as usize) || k < tune.min_narrow_k() {
         return None;
     }
-    let cfg = [
-        tune.warps().min(k.div_ceil(1024)).max(1),
-        tune.min_blocks(),
-        load_hint_for(tune.load_hint(), &tree.chip),
-        tune.unroll(),
-    ];
     let kernel = HcDownInjectMx8 {
         n_dn,
         n_inj,
@@ -623,7 +633,7 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dn_bf16,
         inj_bf16,
         down_main,
-        cfg,
+        cfg: narrow_cfg(&tune, k, &tree.chip),
         form: w_dn_node.form,
     };
     Some(vec![

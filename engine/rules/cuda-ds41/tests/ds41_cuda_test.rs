@@ -5,13 +5,16 @@ use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
+mod common;
+
+use common::{MoeParity, check_moe_parity, clamped_ffn, moe_down_graph, pack_wt, with_bias_out};
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{
-    Act, CacheComp, DType, Dim, DimExpr, DualAttend, Entry, EntryKind, Graph, Node, NodeId, Op,
-    Output, PoolKv, Port, Role, Row, SparseIndex, Stage, TensorType, View, Weight as GWeight,
+    CacheComp, DType, Dim, DimExpr, DualAttend, Entry, EntryKind, Graph, Node, NodeId, Op, Output,
+    PoolKv, Port, Role, SparseIndex, TensorType, View, Weight as GWeight,
 };
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM, Pins, named};
@@ -478,47 +481,6 @@ fn ds41_cuda_parity() {
     }
 }
 
-fn clamped_ffn(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
-    let mut g = picked_ffn(max_rows, dims, true, false);
-    let mul = g.entries[0].outputs[0].node;
-    let silu = g.nodes[mul.0 as usize].args[0];
-    let up = g.nodes[mul.0 as usize].args[1];
-    let gate = g.nodes[silu.0 as usize].args[0];
-    let ty = g.nodes[gate.0 as usize].ty.clone();
-    let gmin = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Min(lim)])),
-        vec![gate],
-        ty.clone(),
-    );
-    let gsilu = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-        vec![gmin],
-        ty.clone(),
-    );
-    let umin = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Min(lim)])),
-        vec![up],
-        ty.clone(),
-    );
-    let umax = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Max(-lim)])),
-        vec![umin],
-        ty.clone(),
-    );
-    let out = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Mul])),
-        vec![gsilu, umax],
-        ty,
-    );
-    g.entries[0].outputs[0].node = out;
-    g
-}
-
 fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType) -> Graph {
     let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
     let ty = |d: DType, dims: Vec<DimExpr>| TensorType::new(dims, d);
@@ -571,15 +533,6 @@ fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType) -> Graph {
         }],
     });
     g
-}
-
-fn pack_wt(form: &'static dyn Load, shape: Vec<usize>, rng: &mut Noise) -> (Tensor, Weight) {
-    let raw: Vec<f32> = (0..shape.iter().product())
-        .map(|_| rng.draw() * 0.25)
-        .collect();
-    let bytes = form.pack(&raw);
-    let t = Tensor::f32(shape, form.unpack_all(&bytes));
-    (t, Weight::Packed(form, bytes))
 }
 
 fn mx_dev(arch: &str, form: &'static dyn Load, comp: Compute) -> Device {
@@ -788,82 +741,6 @@ fn ds41_stacked_mx8_parity() {
     }
 }
 
-fn moe_down_graph(max_rows: u64, [ex, tk, hid, ffn]: [u64; 4], lim: f32) -> Graph {
-    let mut g = if lim > 0.0 {
-        clamped_ffn(max_rows, [ex, tk, hid, ffn], lim)
-    } else {
-        picked_ffn(max_rows, [ex, tk, hid, ffn], true, false)
-    };
-    let mid = g.entries[0].outputs[0].node;
-    let ids = NodeId(g.entries[0].inputs.len() as u32 - 1);
-    let ids_node = g
-        .nodes
-        .iter()
-        .position(|n| matches!(n.op, Op::Input { port: 1, .. }))
-        .unwrap();
-    let _ = ids;
-    let wi = g.weights.len() as u32;
-    let wd_sh = vec![ex.into(), hid.into(), ffn.into()];
-    g.weights.push(tessera_graph::Weight {
-        path: vec![tessera_graph::PathSeg::Field("wd".into())],
-        ty: TensorType::new(wd_sh.clone(), DType::F32),
-    });
-    let wd = push_node(
-        &mut g,
-        Op::Weight(wi),
-        vec![],
-        TensorType::new(wd_sh, DType::F32),
-    );
-    let gp = g.entries[0].inputs.len() as u32;
-    g.entries[0].inputs.push(tessera_graph::Port {
-        role: Role::Tokens,
-        ty: TensorType::new(vec![Rows.into(), tk.into()], DType::F32),
-    });
-    let gates = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: gp },
-        vec![],
-        TensorType::new(vec![Rows.into(), tk.into()], DType::F32),
-    );
-    let pd = push_node(
-        &mut g,
-        Op::Select(tessera_graph::Select::Gather),
-        vec![wd, NodeId(ids_node as u32)],
-        TensorType::new(
-            vec![Rows.into(), tk.into(), hid.into(), ffn.into()],
-            DType::F32,
-        ),
-    );
-    let down = push_node(
-        &mut g,
-        Op::Matmul,
-        vec![mid, pd],
-        TensorType::new(vec![Rows.into(), tk.into(), hid.into()], DType::F32),
-    );
-    let out = push_node(
-        &mut g,
-        Op::Mix(1),
-        vec![down, gates],
-        TensorType::new(vec![Rows.into(), hid.into()], DType::F32),
-    );
-    g.entries[0].outputs[0].node = out;
-    g
-}
-
-fn with_bias_out(mut g: Graph, hid: u64) -> Graph {
-    let bp = g.entries[0].inputs.len() as u32;
-    let ty = TensorType::new(vec![Rows.into(), hid.into()], DType::F32);
-    g.entries[0].inputs.push(tessera_graph::Port {
-        role: Role::Tokens,
-        ty: ty.clone(),
-    });
-    let b = push_node(&mut g, Op::Input { entry: 0, port: bp }, vec![], ty.clone());
-    let prev = g.entries[0].outputs[0].node;
-    g.entries[0].outputs[0].node =
-        push_node(&mut g, Op::Row(Row(vec![Stage::Add])), vec![prev, b], ty);
-    g
-}
-
 #[test]
 fn ds41_pmx4_parity() {
     let mx4 = named("mxfp4").unwrap();
@@ -958,43 +835,21 @@ fn ds41_pmx4_parity() {
             "cuda_ds41_pmx4"
         };
         assert!(plan.steps.iter().any(|st| st.rule == want_rule));
-        let (wg_r, wg) = pack_wt(mx4, vec![ex as usize, ffn as usize, hid as usize], &mut rng);
-        let (wu_r, wu) = pack_wt(mx4, vec![ex as usize, ffn as usize, hid as usize], &mut rng);
-        let (wd_r, wd) = pack_wt(mx4, vec![ex as usize, hid as usize, ffn as usize], &mut rng);
-        let xr: Vec<f32> = (0..rows * hid as usize).map(|_| rng.draw() * 0.5).collect();
-        let xt = Tensor::f32(
-            vec![rows, hid as usize],
-            if bf16 { BF16_FORM.roundtrip(&xr) } else { xr },
-        );
-        let it = Tensor::u32(
-            vec![rows, tk as usize],
-            (0..rows * tk as usize)
-                .map(|i| ((i * 7 + 3) as u32) % ex as u32)
-                .collect(),
-        );
-        let gt = Tensor::f32(
-            vec![rows, tk as usize],
-            (0..rows * tk as usize)
-                .map(|i| 0.1 + 0.05 * (i % 5) as f32)
-                .collect(),
-        );
-        let mut ins = vec![xt.clone(), it.clone(), gt.clone()];
-        if add_b {
-            let br: Vec<f32> = (0..rows * hid as usize).map(|_| rng.draw() * 0.3).collect();
-            ins.push(Tensor::f32(
-                vec![rows, hid as usize],
-                if bf16 { BF16_FORM.roundtrip(&br) } else { br },
-            ));
-        }
-        let want = run(&g, &[wg_r, wu_r, wd_r], 0, &ins).unwrap();
-        let mut exe = open(plan, &s).unwrap();
-        for (i, w) in [&wg, &wu, &wd].into_iter().enumerate() {
-            exe.load_weight(i as u32, w).unwrap();
-        }
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        let got = exe.run(&views).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         let min_cos = if rows >= 64 || bf16 { 0.998 } else { 0.99999 };
-        assert!(cos > min_cos, "rows={rows} bf16={bf16} cos={cos}");
+        let cfg = MoeParity {
+            dims: [rows, ex as usize, tk as usize, hid as usize, ffn as usize],
+            bf16,
+            add_b,
+            hot: false,
+            min_cos,
+        };
+        check_moe_parity(
+            &g,
+            open(plan, &s).unwrap(),
+            mx4,
+            &mut rng,
+            cfg,
+            &format!("rows={rows} bf16={bf16}"),
+        );
     }
 }

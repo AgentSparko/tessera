@@ -36,156 +36,156 @@ fn sort_needs(bytes: usize, threads: usize) -> Needs {
     needs(Backend::Cuda, bytes, threads)
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "ds41_mx4_sort_hist",
-    sizes = [self.rows, self.count, self.sort_blocks],
-    work = self.rows,
-    accepts = u32_accept,
-    emits = u32_only,
-    needs = sort_needs(MAX_EXPERTS * 4, THREADS),
-    order = Order::PerConfig,
-    source = tessera_device::cuda_source_with(mx4_source(), "ds41_mx4_sort_hist", []),
-    launches = hist_launches,
-    load = hist_load,
-    load_key = load_key((self.rows, self.count, self.first, self.sort_blocks)),
-    shared,
-    unproven,
-)]
-pub(crate) struct SortHist {
-    pub(crate) rows: usize,
-    pub(crate) count: usize,
-    pub(crate) first: usize,
-    pub(crate) sort_blocks: usize,
+#[derive(Clone, Copy, Debug, Hash)]
+pub(crate) enum SortPass {
+    Hist { rows: usize, first: usize },
+    Prefix { max_tiles: usize, tile_m: usize },
+    Scatter { rows: usize, first: usize },
 }
 
-fn hist_load(k: &SortHist, _: usize) -> Option<Load> {
-    Some(Load {
-        threads: k.sort_blocks * THREADS,
-        group: THREADS,
-        trips: (k.rows / k.sort_blocks).max(1) as f64,
-        reads: vec![(4 * k.rows) as f64],
-        written: (4 * k.sort_blocks * k.count) as f64,
-        flight: 256.0,
-        ..Load::default()
-    })
-}
+impl SortPass {
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Hist { .. } => "ds41_mx4_sort_hist",
+            Self::Prefix { .. } => "ds41_mx4_sort_prefix",
+            Self::Scatter { .. } => "ds41_mx4_sort_scatter",
+        }
+    }
 
-fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
-    one_launch(
-        vec![
-            step.read(0),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.sort_blocks),
-        ],
-        Shape::grid((k.sort_blocks, 1), THREADS),
-    )
+    fn threads(self) -> usize {
+        match self {
+            Self::Scatter { .. } => 32,
+            Self::Hist { .. } | Self::Prefix { .. } => THREADS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "ds41_mx4_sort_prefix",
-    sizes = [self.count, self.max_tiles, self.sort_blocks],
-    work = self.count * self.sort_blocks,
+    name = self.pass.entry(),
+    sizes = [self.size0(), self.size1(), self.sort_blocks],
+    work = self.work(),
     accepts = u32_accept,
     emits = u32_only,
-    needs = sort_needs(MAX_EXPERTS * 4, THREADS),
+    needs = sort_needs(MAX_EXPERTS * 4, self.pass.threads()),
     order = Order::PerConfig,
-    source = tessera_device::cuda_source_with(mx4_source(), "ds41_mx4_sort_prefix", []),
-    launches = prefix_launches,
-    load = prefix_load,
-    load_key = load_key((self.count, self.max_tiles, self.sort_blocks, self.tile_m)),
+    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), []),
+    launches = sort_launches,
+    load = sort_load,
+    load_key = load_key((self.count, self.sort_blocks, self.pass)),
     shared,
     unproven,
 )]
-pub(crate) struct SortPrefix {
+pub(crate) struct SortStep {
     pub(crate) count: usize,
-    pub(crate) max_tiles: usize,
     pub(crate) sort_blocks: usize,
-    pub(crate) tile_m: usize,
+    pub(crate) pass: SortPass,
 }
 
-fn prefix_load(k: &SortPrefix, _: usize) -> Option<Load> {
-    let words = k.sort_blocks * k.count + k.count + 1 + 1 + 2 * k.max_tiles;
+impl SortStep {
+    fn size0(&self) -> usize {
+        match self.pass {
+            SortPass::Hist { rows, .. } | SortPass::Scatter { rows, .. } => rows,
+            SortPass::Prefix { .. } => self.count,
+        }
+    }
+
+    fn size1(&self) -> usize {
+        match self.pass {
+            SortPass::Hist { .. } | SortPass::Scatter { .. } => self.count,
+            SortPass::Prefix { max_tiles, .. } => max_tiles,
+        }
+    }
+
+    fn work(&self) -> usize {
+        match self.pass {
+            SortPass::Hist { rows, .. } | SortPass::Scatter { rows, .. } => rows,
+            SortPass::Prefix { .. } => self.count * self.sort_blocks,
+        }
+    }
+}
+
+fn sort_load(k: &SortStep, _: usize) -> Option<Load> {
+    let group = k.pass.threads();
+    let hist_bytes = (4 * k.sort_blocks * k.count) as f64;
+    let (blocks, trips, reads, written, flight) = match k.pass {
+        SortPass::Hist { rows, .. } => (
+            k.sort_blocks,
+            (rows / k.sort_blocks).max(1) as f64,
+            vec![(4 * rows) as f64],
+            hist_bytes,
+            256.0,
+        ),
+        SortPass::Prefix { max_tiles, .. } => {
+            let words = k.sort_blocks * k.count + k.count + 2 + 2 * max_tiles;
+            (
+                1,
+                k.sort_blocks as f64,
+                vec![hist_bytes],
+                (4 * words) as f64,
+                128.0,
+            )
+        }
+        SortPass::Scatter { rows, .. } => (
+            k.sort_blocks,
+            (rows / k.sort_blocks).max(1) as f64,
+            vec![(4 * rows) as f64, hist_bytes],
+            (4 * rows) as f64,
+            256.0,
+        ),
+    };
     Some(Load {
-        threads: THREADS,
-        group: THREADS,
-        trips: k.sort_blocks as f64,
-        reads: vec![(4 * k.sort_blocks * k.count) as f64],
-        written: (4 * words) as f64,
-        flight: 128.0,
+        threads: blocks * group,
+        group,
+        trips,
+        reads,
+        written,
+        flight,
         ..Load::default()
     })
 }
 
-fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
-    let off_start = k.sort_blocks * k.count;
-    one_launch(
-        vec![
-            step.read(0),
-            step.out(),
-            Arg::at(step.write, off_start),
-            Arg::at(step.write, off_start + k.count + 1),
-            Arg::count(k.count),
-            Arg::count(k.sort_blocks),
-            Arg::count(k.tile_m),
-        ],
-        Shape::grid((1, 1), THREADS),
-    )
-}
-
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "ds41_mx4_sort_scatter",
-    sizes = [self.rows, self.count, self.sort_blocks],
-    work = self.rows,
-    accepts = u32_accept,
-    emits = u32_only,
-    needs = sort_needs(MAX_EXPERTS * 4, 32),
-    order = Order::PerConfig,
-    source = tessera_device::cuda_source_with(mx4_source(), "ds41_mx4_sort_scatter", []),
-    launches = scatter_launches,
-    load = scatter_load,
-    load_key = load_key((self.rows, self.count, self.first, self.sort_blocks)),
-    shared,
-    unproven,
-)]
-pub(crate) struct SortScatter {
-    pub(crate) rows: usize,
-    pub(crate) count: usize,
-    pub(crate) first: usize,
-    pub(crate) sort_blocks: usize,
-}
-
-fn scatter_load(k: &SortScatter, _: usize) -> Option<Load> {
-    Some(Load {
-        threads: k.sort_blocks * 32,
-        group: 32,
-        trips: (k.rows / k.sort_blocks).max(1) as f64,
-        reads: vec![(4 * k.rows) as f64, (4 * k.sort_blocks * k.count) as f64],
-        written: (4 * k.rows) as f64,
-        flight: 256.0,
-        ..Load::default()
-    })
-}
-
-fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
-    one_launch(
-        vec![
-            step.read(0),
-            step.read(1),
-            Arg::at(step.reads[1], k.sort_blocks * k.count),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.sort_blocks),
-        ],
-        Shape::grid((k.sort_blocks, 1), 32),
-    )
+fn sort_launches(k: &SortStep, step: &Step) -> Vec<Launch> {
+    let off = k.sort_blocks * k.count;
+    let (args, grid_x) = match k.pass {
+        SortPass::Hist { rows, first } => (
+            vec![
+                step.read(0),
+                step.out(),
+                Arg::count(rows),
+                Arg::count(k.count),
+                Arg::count(first),
+                Arg::count(k.sort_blocks),
+            ],
+            k.sort_blocks,
+        ),
+        SortPass::Prefix { tile_m, .. } => (
+            vec![
+                step.read(0),
+                step.out(),
+                Arg::at(step.write, off),
+                Arg::at(step.write, off + k.count + 1),
+                Arg::count(k.count),
+                Arg::count(k.sort_blocks),
+                Arg::count(tile_m),
+            ],
+            1,
+        ),
+        SortPass::Scatter { rows, first } => (
+            vec![
+                step.read(0),
+                step.read(1),
+                Arg::at(step.reads[1], off),
+                step.out(),
+                Arg::count(rows),
+                Arg::count(k.count),
+                Arg::count(first),
+                Arg::count(k.sort_blocks),
+            ],
+            k.sort_blocks,
+        ),
+    };
+    one_launch(args, Shape::grid((grid_x, 1), k.pass.threads()))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -260,6 +260,11 @@ pub(crate) fn prep_drafts_raw(
     let max_tiles = count + rows.div_ceil(tile_m);
     let q_words = in_rows * (k / 4) + (in_rows * (k / BK)).div_ceil(4);
     let prefix_len = sort_blocks * count + count + 1 + 1 + 2 * max_tiles;
+    let sort = |pass| SortStep {
+        count,
+        sort_blocks,
+        pass,
+    };
     let drafts = vec![
         Draft::new(
             QuantX {
@@ -271,32 +276,17 @@ pub(crate) fn prep_drafts_raw(
             q_words,
         ),
         Draft::new(
-            SortHist {
-                rows,
-                count,
-                first,
-                sort_blocks,
-            },
+            sort(SortPass::Hist { rows, first }),
             [Read::Node(ids)],
             sort_blocks * count,
         ),
         Draft::new(
-            SortPrefix {
-                count,
-                max_tiles,
-                sort_blocks,
-                tile_m,
-            },
+            sort(SortPass::Prefix { max_tiles, tile_m }),
             [Read::Draft(1)],
             prefix_len,
         ),
         Draft::new(
-            SortScatter {
-                rows,
-                count,
-                first,
-                sort_blocks,
-            },
+            sort(SortPass::Scatter { rows, first }),
             [Read::Node(ids), Read::Draft(2)],
             rows,
         ),
