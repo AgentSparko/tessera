@@ -572,6 +572,8 @@ fn flash_metal_matches() {
         (Mask::Bidirectional, [8, 4, 64], 1, 35, 141),
         (Mask::Causal, [4, 2, 128], 2, 70, 70),
         (Mask::Within(32), [4, 2, 64], 1, 64, 96),
+        (Mask::Within(64), [4, 2, 256], 2, 73, 73),
+        (Mask::Bidirectional, [4, 1, 512], 2, 41, 41),
     ];
     for (mask, dims, seqs, qn, kn) in cases {
         let [h, kvh, w] = dims.map(|d| d as usize);
@@ -583,21 +585,23 @@ fn flash_metal_matches() {
         ];
         let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
         let sizes = [(Seqs, seqs as u64), (Rows, qn as u64), (Context, kn as u64)];
-        // Exact f32 stays off half-MMA flash_metal.
-        let exact = Device::guess(&settings);
-        assert!(lower(&g, 0, &sizes, &exact).is_err());
-        for (pins, tol) in [
-            (Pins::default(), 5e-3f32),
+        for (compute, pins, tol) in [
+            (Compute::Exact, Pins::default(), 1e-4f32),
+            (Compute::Bf16, Pins::default(), 5e-3f32),
             (
+                Compute::Bf16,
                 Pins::default().activations(BF16_FORM).outputs(BF16_FORM),
                 2e-2,
             ),
         ] {
             let dev = Device::guess(&settings)
-                .with_compute(Compute::Bf16)
+                .with_compute(compute)
                 .pinned(pins.clone());
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert!(has_rule(&plan, "flash_metal"), "q={qn} k={kn} {pins:?}");
+            assert!(
+                has_rule(&plan, "flash_metal"),
+                "w={w} q={qn} k={kn} {compute:?} {pins:?}"
+            );
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = open(plan, &settings)
                 .unwrap()
@@ -605,7 +609,10 @@ fn flash_metal_matches() {
                 .unwrap()
                 .remove(0);
             let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(diff < tol, "q={qn} k={kn} {pins:?}: diff={diff}");
+            assert!(
+                diff < tol,
+                "w={w} q={qn} k={kn} {compute:?} {pins:?}: diff={diff}"
+            );
         }
     }
 }

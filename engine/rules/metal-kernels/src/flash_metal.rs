@@ -1,4 +1,4 @@
-//! Native Metal half-MMA FlashAttention-2 over whole sequences.
+//! Native Metal MMA FlashAttention-2 over whole sequences.
 
 use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
@@ -10,9 +10,6 @@ use tessera_lower::{
 
 const THREADS: usize = 256;
 const WARPS: usize = 8;
-const BQ: usize = 64;
-const BK: usize = 32;
-const PS_STRIDE: usize = 36;
 const LACKS: &[Backend] = Backend::Metal.others();
 /// Low default guess so Metal prefers native whole-sequence attention.
 const GUESS: f64 = 1.0e-12;
@@ -34,28 +31,50 @@ macro_rules! fm_entries {
             concat!("fm_", stringify!($w), "_f32_f16_f32"),
             concat!("fm_", stringify!($w), "_bf16_bf16_bf16"),
             concat!("fm_", stringify!($w), "_bf16_bf16_f32"),
+            concat!("fm_", stringify!($w), "_f32_exact"),
         ])),*]
     };
 }
 
-const ENTRIES: &[(usize, [&str; 6])] = fm_entries!(64, 72, 80, 96, 128);
+const ENTRIES: &[(usize, [&str; 7])] = fm_entries!(64, 72, 80, 96, 128, 256, 512);
 
-fn find_entry(width: usize, q: &str, kv: &str, out: &str) -> Option<&'static str> {
-    let idx = match (q, kv, out) {
-        ("f32", "f32", "f32") => 0,
-        ("f32", "f32", "bf16") => 1,
-        ("f32", "bf16", "f32") => 2,
-        ("f32", "f16", "f32") => 3,
-        ("bf16", "bf16", "bf16") => 4,
-        ("bf16", "bf16", "f32") => 5,
+/// Returns `(bq, bk, d_warps, kv_rows, double_kv)` for `(width, exact)`.
+fn tile_cfg(width: usize, exact: bool) -> (usize, usize, usize, usize, bool) {
+    let dw = (width / 128).clamp(1, 4);
+    let bq = (WARPS / dw) * 8;
+    if exact {
+        (bq, 32, dw, 8, false)
+    } else if dw == 1 {
+        (bq, 32, 1, 32, true)
+    } else if dw == 2 {
+        (bq, 32, 2, 16, false)
+    } else {
+        (bq, 16, 4, 8, false)
+    }
+}
+
+fn find_entry(width: usize, q: &str, kv: &str, out: &str, exact: bool) -> Option<&'static str> {
+    let idx = match (q, kv, out, exact) {
+        ("f32", "f32", "f32", true) => 6,
+        ("f32", "f32", "f32", false) => 0,
+        ("f32", "f32", "bf16", _) => 1,
+        ("f32", "bf16", "f32", _) => 2,
+        ("f32", "f16", "f32", _) => 3,
+        ("bf16", "bf16", "bf16", _) => 4,
+        ("bf16", "bf16", "f32", _) => 5,
         _ => return None,
     };
     let (_, names) = ENTRIES.iter().find(|(w, _)| *w == width)?;
     Some(names[idx])
 }
 
-fn smem_bytes(width: usize) -> usize {
-    (2 * BK * (width + 8) + BQ * PS_STRIDE) * 2 + (WARPS * 64 + BQ * 2) * 4
+fn smem_bytes(width: usize, exact: bool) -> usize {
+    let (bq, bk, dw, kvr, dbl) = tile_cfg(width, exact);
+    let (elem, pad) = if exact { (4, 4) } else { (2, 8) };
+    let (stride, ps_s, qw) = (width + pad, bk + 4, WARPS / dw);
+    let kv = if dbl { 2 * bk } else { kvr } * stride * elem;
+    let ss = if dw > 1 { (dw - 1) * bq * ps_s * 4 } else { 4 };
+    kv + ss + bq * ps_s * elem + (qw * 64 + qw + bq * 2) * 4
 }
 
 fn slice_source(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usize) {
@@ -108,6 +127,7 @@ fn slice_source(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usi
         self.q_form.name(),
         self.strides,
         self.cols,
+        self.exact,
     )),
 )]
 struct FlashMetal {
@@ -116,6 +136,7 @@ struct FlashMetal {
     q_form: &'static dyn Stored,
     strides: [usize; 3],
     cols: [usize; 3],
+    exact: bool,
     entry: &'static str,
     tune: base::Tune,
 }
@@ -136,7 +157,7 @@ fn accepts(k: &FlashMetal, input: usize, form: &dyn Stored) -> bool {
 fn needs(k: &FlashMetal) -> Needs {
     Needs {
         lanes: 32,
-        group_bytes: smem_bytes(k.a.width),
+        group_bytes: smem_bytes(k.a.width, k.exact),
         group_threads: THREADS,
         tile: true,
         compiler: true,
@@ -147,7 +168,8 @@ fn needs(k: &FlashMetal) -> Needs {
 
 fn load(k: &FlashMetal, len: usize) -> Option<Load> {
     let a = &k.a;
-    let blocks = a.queries.div_ceil(BQ);
+    let (bq, bk, ..) = tile_cfg(a.width, k.exact);
+    let blocks = a.queries.div_ceil(bq);
     let groups = blocks * a.heads * a.seqs;
     let keys = a.seen() as f64;
     let kv_eb = a.k_form.element_bytes();
@@ -157,18 +179,19 @@ fn load(k: &FlashMetal, len: usize) -> Option<Load> {
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: (keys / BK as f64).ceil(),
+        trips: (keys / bk as f64).ceil(),
         reads: vec![q_bytes, kv_bytes / 2.0, kv_bytes / 2.0],
         written: out_bytes,
         flight: 256.0,
-        group_bytes: smem_bytes(a.width) as f64,
+        group_bytes: smem_bytes(a.width, k.exact) as f64,
         ..Load::default()
     })
 }
 
 fn launches(k: &FlashMetal, step: &Step) -> Vec<Launch> {
     let a = &k.a;
-    let across = a.queries.div_ceil(BQ) * a.heads;
+    let (bq, ..) = tile_cfg(a.width, k.exact);
+    let across = a.queries.div_ceil(bq) * a.heads;
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -204,17 +227,15 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
     if a.keys.runtime() && a.seqs > 1 {
         return None;
     }
-    // Keep exact f32 graphs on portable f32 flash.
     let all_f32 =
         site.q_form.name() == "f32" && a.k_form.name() == "f32" && a.out_form.name() == "f32";
-    if all_f32 && tree.compute_at(at) != Compute::Bf16 {
-        return None;
-    }
+    let exact = all_f32 && tree.compute_at(at) != Compute::Bf16;
     let entry = find_entry(
         a.width,
         site.q_form.name(),
         a.k_form.name(),
         a.out_form.name(),
+        exact,
     )?;
     let (qw, kvw) = (a.heads * a.width, a.kv_heads * a.width);
     let (q, qs, qc) = if a.seqs == 1 {
@@ -235,6 +256,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
         q_form: site.q_form,
         strides: [qs, ks, vs],
         cols: [qc, kc, vc],
+        exact,
         entry,
         tune: port.tune(&tree.knobs, &plan_target(tree, a.queries)),
     };
