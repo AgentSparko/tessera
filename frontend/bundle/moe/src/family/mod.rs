@@ -17,6 +17,9 @@ pub(crate) mod inkling2;
 pub mod kimi_k31;
 #[cfg(test)]
 mod kimi_k31_test;
+pub mod mistral5;
+#[cfg(test)]
+mod mistral5_test;
 pub mod mla;
 #[cfg(test)]
 mod mla_test;

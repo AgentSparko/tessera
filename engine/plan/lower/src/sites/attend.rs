@@ -230,6 +230,8 @@ pub struct Delta {
     pub width: usize,
     /// True when log-decay has per-key-channel shape `[..., Heads, Dk]` (KDA).
     pub vector_decay: bool,
+    /// Sequential Householder updates per token.
+    pub householder: usize,
 }
 
 impl Pattern for Delta {
@@ -238,14 +240,25 @@ impl Pattern for Delta {
         let Term::Op(Op::Delta(d)) = &node.term else {
             return None;
         };
+        let householder = d.householder as usize;
         if let Some(idx) = d.state {
             let [q_t, k_t, v_t, dec_t, rate_t, slots, positions] = node.args[..] else {
                 return None;
             };
             let (q, v) = (tree.node(q_t), tree.node(v_t));
-            let (&[_, kv_heads, key_width], &[_, heads, width]) = (&q.shape[..], &v.shape[..])
-            else {
+            let &[_, kv_heads, key_width] = &q.shape[..] else {
                 return None;
+            };
+            let (heads, width) = if householder == 1 {
+                let &[_, heads, width] = &v.shape[..] else {
+                    return None;
+                };
+                (heads, width)
+            } else {
+                let &[_, heads, _, width] = &v.shape[..] else {
+                    return None;
+                };
+                (heads, width)
             };
             let seqs = *tree.fixed_kept(idx)?.first()?;
             let vector_decay = tree.node(dec_t).shape.len() == 3;
@@ -260,6 +273,7 @@ impl Pattern for Delta {
                 key_width,
                 width,
                 vector_decay,
+                householder,
             });
         }
         let reads: [T; 5] = node.args[..].try_into().ok()?;
@@ -269,9 +283,19 @@ impl Pattern for Delta {
             return None;
         }
         let rows = q.extents[1];
-        let (&[seqs, _, kv_heads, key_width], &[_, _, heads, width]) = (&q.shape[..], &v.shape[..])
-        else {
+        let &[seqs, _, kv_heads, key_width] = &q.shape[..] else {
             return None;
+        };
+        let (heads, width) = if householder == 1 {
+            let &[_, _, heads, width] = &v.shape[..] else {
+                return None;
+            };
+            (heads, width)
+        } else {
+            let &[_, _, heads, _, width] = &v.shape[..] else {
+                return None;
+            };
+            (heads, width)
         };
         let vector_decay = tree.node(reads[3]).shape.len() == 4;
         Some(Self {
@@ -285,6 +309,7 @@ impl Pattern for Delta {
             key_width,
             width,
             vector_decay,
+            householder,
         })
     }
 }

@@ -2,6 +2,7 @@
 
 use super::Error;
 use super::prefix_cache::PrefixCache;
+use super::tekken;
 use super::tiktoken;
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -43,6 +44,9 @@ impl Hf {
         }
         if dir.join(tiktoken::FILE).is_file() {
             return Self::from_json(&serde_json::to_vec(&tiktoken::document(dir)?)?);
+        }
+        if dir.join(tekken::FILE).is_file() {
+            return Self::from_json(&serde_json::to_vec(&tekken::document(dir)?)?);
         }
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");

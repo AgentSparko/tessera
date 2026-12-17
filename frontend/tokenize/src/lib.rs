@@ -7,6 +7,9 @@ mod prefix_cache;
 #[cfg(test)]
 mod prefix_cache_test;
 pub mod spacy;
+mod tekken;
+#[cfg(test)]
+mod tekken_test;
 mod tiktoken;
 #[cfg(test)]
 mod tiktoken_test;

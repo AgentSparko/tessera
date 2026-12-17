@@ -927,7 +927,9 @@ impl Context<'_> {
                 cpu::attend(num, a, [args[0], args[1], args[2]], keys, extra)
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),
-            Op::Delta(d) => cpu::delta(num, d, [args[0], args[1], args[2], args[3], args[4]]),
+            Op::Delta(d) => {
+                crate::cpu_tree::delta(num, d, [args[0], args[1], args[2], args[3], args[4]])
+            }
             Op::Ssm(_) => crate::ssm::ssm(num, [args[0], args[1], args[2], args[3], args[4]]),
             Op::GroupIndex(gi) => crate::group_index::group_index(
                 *gi,

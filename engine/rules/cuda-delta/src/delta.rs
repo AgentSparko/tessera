@@ -1,8 +1,8 @@
 //! Native CUDA Gated DeltaNet and Mamba-2 SSM recurrence rules.
 
 use crate::kit::{
-    Backend, cuda_rule, delta_args, flag_bf16, form_bf16, kernel_file, needs, plan_target,
-    ssm_io_load, ssm_to_delta,
+    Backend, accepts_io, cuda_rule, delta_args, emits_io, form_bf16, kernel_file, needs,
+    plan_target, ssm_io_load, ssm_to_delta,
 };
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
@@ -25,6 +25,16 @@ tessera_kernel_registry::knob_table! {
     wide_rows = 1, knob 0..=65536;
     wide_peek_rows = 4, knob 0..=65536;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
+}
+
+/// Shared row-threshold knobs for delta rules.
+pub(crate) fn row_knobs(tree: &Tree, rows: usize) -> [usize; 3] {
+    let t = Tune::at(&tree.knobs, plan_target(tree, rows));
+    let slot_rows = match tree.keeping() {
+        Keeping::Stores => t.wide_rows(),
+        _ => t.wide_peek_rows(),
+    };
+    [t.dec_max_rows(), t.one_row(), slot_rows]
 }
 
 tessera_kernel_registry::knob_table! {
@@ -196,15 +206,11 @@ fn delta_load(k: &CudaDelta, _: usize) -> Option<Load> {
 }
 
 fn delta_accepts(k: &CudaDelta, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=4 => form_bf16(form) == Some(flag_bf16(k.io_flags, input as u8)),
-        5 | 6 => !form.narrow(),
-        _ => form.name() == "f32",
-    }
+    accepts_io(k.io_flags, input, form)
 }
 
 fn delta_emits(k: &CudaDelta, form: &dyn Stored) -> bool {
-    form_bf16(form) == Some(flag_bf16(k.io_flags, 5))
+    emits_io(k.io_flags, form)
 }
 
 fn delta_launches(k: &CudaDelta, step: &Step) -> Vec<Launch> {
@@ -228,7 +234,12 @@ fn check_site(
     site: sites::Delta,
     allow_bf16: bool,
 ) -> Option<(sites::Delta, Vec<Read>, u8)> {
-    if site.vector_decay || site.width == 0 || !site.width.is_multiple_of(8) || site.kv_heads == 0 {
+    if site.householder != 1
+        || site.vector_decay
+        || site.width == 0
+        || !site.width.is_multiple_of(8)
+        || site.kv_heads == 0
+    {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;

@@ -11,7 +11,7 @@ use std::path::Path;
 pub(crate) const FILE: &str = "tiktoken.model";
 
 /// The GPT-2 text each byte takes in a byte-level vocabulary.
-fn letters() -> [char; 256] {
+pub(crate) fn letters() -> [char; 256] {
     let plain = |b: u32| matches!(b, 33..=126 | 161..=172 | 174..=255);
     let mut out = ['\0'; 256];
     let mut next = 256;
@@ -39,61 +39,55 @@ fn ranks(text: &str) -> Result<HashMap<Vec<u8>, u32>, Error> {
 }
 
 /// The two lower-rank tokens whose merge makes `token`.
-fn halves(ranks: &HashMap<Vec<u8>, u32>, token: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn halves<'a>(
+    ranks: &HashMap<Vec<u8>, u32>,
+    token: &'a [u8],
+) -> Option<(&'a [u8], &'a [u8])> {
+    if token.len() < 2 {
+        return None;
+    }
     let below = ranks[token];
-    let mut parts: Vec<Vec<u8>> = token.iter().map(|b| vec![*b]).collect();
-    while parts.len() > 2 {
+    let mut cuts: Vec<usize> = (0..=token.len()).collect();
+    while cuts.len() > 3 {
         let mut best: Option<(u32, usize)> = None;
-        for i in 0..parts.len() - 1 {
-            let joined = [parts[i].as_slice(), parts[i + 1].as_slice()].concat();
-            match ranks.get(&joined) {
+        for i in 0..cuts.len() - 2 {
+            let joined = &token[cuts[i]..cuts[i + 2]];
+            match ranks.get(joined) {
                 Some(&r) if r < below && best.is_none_or(|(b, _)| r < b) => best = Some((r, i)),
                 _ => {}
             }
         }
         let (_, i) = best?;
-        let next = parts.remove(i + 1);
-        parts[i].extend(next);
+        cuts.remove(i + 1);
     }
-    let [a, b]: [Vec<u8>; 2] = parts.try_into().ok()?;
-    Some((a, b))
+    Some((&token[cuts[0]..cuts[1]], &token[cuts[1]..cuts[2]]))
 }
 
-/// A tokenizer document for `dir`'s rank file, split by `pretokenize_regex`.
-pub(crate) fn document(dir: &Path) -> Result<Value, Error> {
-    let ranks = ranks(&fs::read_to_string(dir.join(FILE))?)?;
-    let config: Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("tokenizer_config.json"))?)?;
-    let pattern = config["pretokenize_regex"]
-        .as_str()
-        .ok_or("tokenizer_config.json needs pretokenize_regex")?;
+/// Builds a byte-level BPE `tokenizer.json` document from `ranks`.
+pub(crate) fn bpe_document(
+    ranks: &HashMap<Vec<u8>, u32>,
+    offset: u32,
+    pattern: &str,
+    added: Vec<Value>,
+) -> Value {
     let letters = letters();
     let text = |bytes: &[u8]| -> String { bytes.iter().map(|b| letters[*b as usize]).collect() };
     let mut by_rank: Vec<(&Vec<u8>, u32)> = ranks.iter().map(|(t, r)| (t, *r)).collect();
     by_rank.sort_unstable_by_key(|(_, r)| *r);
-    let (mut vocab, mut merges) = (Map::new(), Vec::new());
-    for (token, rank) in by_rank {
-        vocab.insert(text(token), json!(rank));
-        // Unreachable tokens stay whole in the vocabulary.
-        if let Some((a, b)) = halves(&ranks, token) {
-            merges.push(json!([text(&a), text(&b)]));
+    let (mut vocab, mut merges) = (Map::with_capacity(by_rank.len() + added.len()), Vec::new());
+    if offset > 0 {
+        for entry in &added {
+            if let (Some(content), Some(id)) = (entry["content"].as_str(), entry["id"].as_u64()) {
+                vocab.insert(content.to_string(), json!(id));
+            }
         }
     }
-    let mut added = Vec::new();
-    for (id, token) in config["added_tokens_decoder"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        added.push(json!({
-            "id": id.parse::<u64>()?,
-            "content": token["content"].as_str().unwrap_or_default(),
-            "single_word": false,
-            "lstrip": false,
-            "rstrip": false,
-            "normalized": false,
-            "special": token["special"].as_bool().unwrap_or(false),
-        }));
+    for (token, rank) in by_rank {
+        vocab.insert(text(token), json!(rank + offset));
+        // Unreachable tokens stay whole in the vocabulary.
+        if let Some((a, b)) = halves(ranks, token) {
+            merges.push(json!([text(a), text(b)]));
+        }
     }
     let byte_level = json!({
         "type": "ByteLevel",
@@ -101,7 +95,7 @@ pub(crate) fn document(dir: &Path) -> Result<Value, Error> {
         "trim_offsets": false,
         "use_regex": false,
     });
-    Ok(json!({
+    json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
@@ -133,5 +127,32 @@ pub(crate) fn document(dir: &Path) -> Result<Value, Error> {
             "vocab": vocab,
             "merges": merges,
         },
-    }))
+    })
+}
+
+/// A tokenizer document for `dir`'s rank file, split by `pretokenize_regex`.
+pub(crate) fn document(dir: &Path) -> Result<Value, Error> {
+    let ranks = ranks(&fs::read_to_string(dir.join(FILE))?)?;
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("tokenizer_config.json"))?)?;
+    let pattern = config["pretokenize_regex"]
+        .as_str()
+        .ok_or("tokenizer_config.json needs pretokenize_regex")?;
+    let mut added = Vec::new();
+    for (id, token) in config["added_tokens_decoder"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        added.push(json!({
+            "id": id.parse::<u64>()?,
+            "content": token["content"].as_str().unwrap_or_default(),
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": token["special"].as_bool().unwrap_or(false),
+        }));
+    }
+    Ok(bpe_document(&ranks, 0, pattern, added))
 }

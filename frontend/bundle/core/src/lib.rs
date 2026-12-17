@@ -410,13 +410,14 @@ impl Overrides {
         Ok(config)
     }
 
-    /// The config `build` reads from `dir/config.json`, as `read`.
+    /// The config `build` reads from `dir/config.json` or `params.json`.
     pub fn config<T>(
         &self,
         dir: &Path,
         build: impl FnOnce(&mut Keys) -> T,
     ) -> Result<T, Box<dyn Error + Send + Sync>> {
-        self.read("config.json", Some(&dir.join("config.json")), build)
+        let (key, path) = arch::config_file(dir);
+        self.read(key, Some(&path), build)
     }
 
     /// Optional JSON object with recipe values applied.
@@ -844,7 +845,8 @@ pub fn load_module(
     if !module.builds() || dir.is_file() {
         return Ok(None);
     }
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let (key, path) = arch::config_file(dir);
+    let json = overrides.merged(key, &path)?;
     let Some(graph) = module.graph(&json, sizes[0], Some(sizes[1]))? else {
         return Ok(None);
     };
@@ -926,7 +928,15 @@ fn dressed(
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
     let tokenizer = Hf::open_dir(dir)?;
-    let tok_cfg = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
+    let tok_path = dir.join("tokenizer_config.json");
+    let tekken = dir.join("tekken.json").is_file();
+    let tok_cfg = if tok_path.is_file() || overrides.files.contains_key("tokenizer_config.json") {
+        overrides.merged("tokenizer_config.json", &tok_path)?
+    } else if tekken {
+        "{}".into()
+    } else {
+        overrides.merged("tokenizer_config.json", &tok_path)?
+    };
     let chat = ChatConfig {
         dir: dir.to_owned(),
         text: tok_cfg,
@@ -937,6 +947,12 @@ fn dressed(
         && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
             .templated_eos()
             .and_then(|t| tokenizer.id(t))
+    {
+        stop.push(id);
+    }
+    if stop.is_empty()
+        && tekken
+        && let Some(id) = tokenizer.id("</s>")
     {
         stop.push(id);
     }

@@ -41,29 +41,43 @@ fn delta_step(
     scale: f32,
     row: u32,
     at: u64,
-    o: u64,
+    v_base: u64,
     #[build] key_width: u32,
-    #[build] decay_stride: u32,
-    #[build] decay_step: u32,
-    #[build] erase: bool,
+    #[build] width: u32,
+    #[build] vector_decay: bool,
+    #[build] householder: u32,
 ) -> f32 {
-    let d_base = row as u64 * decay_stride as u64;
     let mut read = 0.0f32;
-    if erase {
-        let mut seen = 0.0f32;
+    if householder > 0 {
+        let d_base = if vector_decay {
+            row as u64 * key_width as u64
+        } else {
+            row as u64
+        };
+        let d_step = if vector_decay { 1u32 } else { 0u32 };
         for i in 0..key_width {
-            col.val[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
-            seen += col.val[i as usize] * k[at + i as u64];
+            col.val[i as usize] *= exp(decay[d_base + (i * d_step) as u64]);
         }
-        let change = (v[o] - seen) * rate[row as u64];
+        let k_row = at * householder as u64;
+        for m in 0..householder {
+            let k_at = k_row + (m * key_width) as u64;
+            let v_at = v_base + (m * width) as u64;
+            let mut seen = 0.0f32;
+            for i in 0..key_width {
+                seen += col.val[i as usize] * k[k_at + i as u64];
+            }
+            let change = (v[v_at] - seen) * rate[(row * householder + m) as u64];
+            for i in 0..key_width {
+                col.val[i as usize] += k[k_at + i as u64] * change;
+            }
+        }
         for i in 0..key_width {
-            col.val[i as usize] += k[at + i as u64] * change;
             read += col.val[i as usize] * q[at + i as u64];
         }
         read *= scale;
     } else {
-        let da = exp(decay[d_base]);
-        let dx = rate[row as u64] * v[o];
+        let da = exp(decay[row as u64]);
+        let dx = rate[row as u64] * v[v_base];
         for i in 0..key_width {
             col.val[i as usize] = col.val[i as usize] * da + dx * k[at + i as u64];
             read += col.val[i as usize] * q[at + i as u64];
@@ -88,9 +102,8 @@ fn delta_rule(
     #[build] kv_heads: u32,
     #[build] key_width: u32,
     #[build] width: u32,
-    #[build] decay_stride: u32,
-    #[build] decay_step: u32,
-    #[build] erase: bool,
+    #[build] vector_decay: bool,
+    #[build] householder: u32,
 ) {
     if gid() >= jobs {
         return;
@@ -104,10 +117,12 @@ fn delta_rule(
     for i in 0..key_width {
         col.val[i as usize] = 0.0;
     }
+    let stride_h = if householder > 0 { householder } else { 1 };
     for t in 0..rows {
         let row = (s * rows + t) * heads + h;
         let at = ((s * rows + t) * kv_heads + kh) as u64 * key_width as u64;
         let o = row as u64 * width as u64 + j as u64;
+        let v_base = (row * stride_h) as u64 * width as u64 + j as u64;
         out[o] = delta_step(
             &mut col,
             q,
@@ -118,11 +133,11 @@ fn delta_rule(
             scale,
             row,
             at,
-            o,
+            v_base,
             key_width,
-            decay_stride,
-            decay_step,
-            erase,
+            width,
+            vector_decay,
+            householder,
         );
     }
 }
@@ -147,9 +162,8 @@ slot_scan!(
         #[build] kv_heads: u32,
         #[build] key_width: u32,
         #[build] width: u32,
-        #[build] decay_stride: u32,
-        #[build] decay_step: u32,
-        #[build] erase: bool,
+        #[build] vector_decay: bool,
+        #[build] householder: u32,
     ),
     [slots, positions, out, rows],
     [s, r, pos, o, last],
@@ -164,6 +178,7 @@ slot_scan!(
         let kh = h / (heads / kv_heads);
         let mut col = StateCol { val: [0.0f32; 128] };
         let base = (sh * key_width) as u64 * width as u64 + j as u64;
+        let stride_h = if householder > 0 { householder } else { 1 };
     },
     open: {},
     zero: {
@@ -187,6 +202,7 @@ slot_scan!(
     },
     step: {
         let at = (r * kv_heads + kh) as u64 * key_width as u64;
+        let v_base = (row * stride_h) as u64 * width as u64 + j as u64;
         last = delta_step(
             &mut col,
             q,
@@ -197,11 +213,11 @@ slot_scan!(
             scale,
             row,
             at,
-            o,
+            v_base,
             key_width,
-            decay_stride,
-            decay_step,
-            erase,
+            width,
+            vector_decay,
+            householder,
         );
     },
 );
@@ -212,25 +228,30 @@ slot_scan!(
     crate = tessera_lower,
     name = self.name(),
     sizes = vec![self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
-    work = self.site.out() * self.site.key_width * 4,
+    work = self.site.out() * self.site.key_width * self.site.householder * 4,
     guess = GUESS,
     runs_on = self.zone,
     source = source(self.name(), self.body()),
     launches = launches,
     load = delta_load,
     load_key = load_key((
-        self.zone as u8,
-        self.site.seqs,
-        self.site.rows,
-        self.site.heads,
-        self.site.kv_heads,
-        self.site.key_width,
-        self.site.width,
-        self.site.vector_decay,
-        self.site.state.is_some(),
-        self.threads,
-        self.erase,
-        self.cuda,
+        (
+            self.zone as u8,
+            self.site.seqs,
+            self.site.rows,
+            self.site.heads,
+            self.site.kv_heads,
+            self.site.key_width,
+            self.site.width,
+        ),
+        (
+            self.site.vector_decay,
+            self.site.householder,
+            self.site.state.is_some(),
+            self.threads,
+            self.erase,
+            self.cuda,
+        ),
     )),
     commit = self.keeping.twin(|keeping| Delta { keeping, ..*self }),
 )]
@@ -265,29 +286,23 @@ impl Delta {
         let d = &self.site;
         let [heads, kv_heads] = [d.heads, d.kv_heads].map(|n| n as u32);
         let [key_width, width] = [d.key_width, d.width].map(|n| n as u32);
-        let (decay_stride, decay_step) = if d.vector_decay {
-            (key_width, 1)
-        } else {
-            (1, 0)
-        };
+        let householder = if self.erase { d.householder as u32 } else { 0 };
         match d.state {
             Some(_) => delta_rule_rows_ir(
                 heads,
                 kv_heads,
                 key_width,
                 width,
-                decay_stride,
-                decay_step,
-                self.erase,
+                d.vector_decay,
+                householder,
             ),
             None => delta_rule_ir(
                 heads,
                 kv_heads,
                 key_width,
                 width,
-                decay_stride,
-                decay_step,
-                self.erase,
+                d.vector_decay,
+                householder,
             ),
         }
     }
@@ -415,6 +430,7 @@ fn ssm_site(s: sites::Ssm) -> sites::Delta {
         key_width: s.state_dim,
         width: s.head_dim,
         vector_decay: false,
+        householder: 1,
     }
 }
 

@@ -142,7 +142,12 @@ fn propose_rocm_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    if site.vector_decay || site.key_width != 128 || site.width == 0 || site.kv_heads == 0 {
+    if site.vector_decay
+        || site.householder != 1
+        || site.key_width != 128
+        || site.width == 0
+        || site.kv_heads == 0
+    {
         return None;
     }
     if !site.width.is_multiple_of(128) {
@@ -470,6 +475,7 @@ fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
             continue;
         };
         if site.vector_decay
+            || site.householder != 1
             || site.key_width != 128
             || site.width != 128
             || site.kv_heads == 0

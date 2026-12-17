@@ -152,6 +152,171 @@ fn delta_rule_vector_decay() {
 }
 
 #[test]
+fn delta_householder_matches_expanded() {
+    let (seqs, ctx, heads, hh, dk, dv) = (1usize, 3usize, 2usize, 3usize, 4usize, 2usize);
+    let q_data: Vec<f32> = (0..seqs * ctx * heads * dk)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+        .collect();
+    let k_data: Vec<f32> = (0..seqs * ctx * heads * hh * dk)
+        .map(|i| ((i as f32) * 0.19).cos() * 0.35)
+        .collect();
+    let v_data: Vec<f32> = (0..seqs * ctx * heads * hh * dv)
+        .map(|i| ((i as f32) * 0.23).sin() * 0.5)
+        .collect();
+    let g_data: Vec<f32> = (0..seqs * ctx * heads)
+        .map(|i| -0.05 * ((i + 1) as f32))
+        .collect();
+    let b_data: Vec<f32> = (0..seqs * ctx * heads * hh)
+        .map(|i| 0.2 + 0.1 * ((i % 5) as f32))
+        .collect();
+    let scale = (dk as f32).sqrt().recip();
+
+    // Expand to 3*ctx single-Householder steps matching Mistral GDP reference.
+    let mut eq = vec![0.0f32; seqs * ctx * hh * heads * dk];
+    let mut ek = vec![0.0f32; seqs * ctx * hh * heads * dk];
+    let mut ev = vec![0.0f32; seqs * ctx * hh * heads * dv];
+    let mut eg = vec![0.0f32; seqs * ctx * hh * heads];
+    let mut eb = vec![0.0f32; seqs * ctx * hh * heads];
+    for t in 0..ctx {
+        for h in 0..heads {
+            eg[(t * hh) * heads + h] = g_data[t * heads + h];
+            let q_src = (t * heads + h) * dk;
+            let q_dst = ((t * hh + hh - 1) * heads + h) * dk;
+            eq[q_dst..q_dst + dk].copy_from_slice(&q_data[q_src..q_src + dk]);
+            for m in 0..hh {
+                eb[(t * hh + m) * heads + h] = b_data[(t * heads + h) * hh + m];
+                let k_src = ((t * heads + h) * hh + m) * dk;
+                let k_dst = ((t * hh + m) * heads + h) * dk;
+                ek[k_dst..k_dst + dk].copy_from_slice(&k_data[k_src..k_src + dk]);
+                let v_src = ((t * heads + h) * hh + m) * dv;
+                let v_dst = ((t * hh + m) * heads + h) * dv;
+                ev[v_dst..v_dst + dv].copy_from_slice(&v_data[v_src..v_src + dv]);
+            }
+        }
+    }
+    let make_model = || {
+        Model::new(vec![
+            Dim::bounded(Seqs, seqs as u64),
+            Dim::bounded(Context, (ctx * hh) as u64),
+            Dim::fixed(Heads, heads as u64),
+            Dim::fixed(KvHeads, heads as u64),
+            Dim::fixed(HeadDim, dk as u64),
+            Dim::fixed(Rows, dv as u64),
+        ])
+    };
+    let exp_ports = [
+        typed([Seqs, Context, KvHeads, HeadDim], DType::F32),
+        typed([Seqs, Context, KvHeads, HeadDim], DType::F32),
+        typed([Seqs, Context, Heads, Rows], DType::F32),
+        typed([Seqs, Context, Heads], DType::F32),
+        typed([Seqs, Context, Heads], DType::F32),
+    ];
+    let exp_in = [
+        Tensor::f32(vec![seqs, ctx * hh, heads, dk], eq),
+        Tensor::f32(vec![seqs, ctx * hh, heads, dk], ek),
+        Tensor::f32(vec![seqs, ctx * hh, heads, dv], ev),
+        Tensor::f32(vec![seqs, ctx * hh, heads], eg),
+        Tensor::f32(vec![seqs, ctx * hh, heads], eb),
+    ];
+    let em = make_model();
+    let [q, k, v, g, b] = em.entry(EntryKind::Forward, exp_ports);
+    let eout = em.delta(scale, [&q, &k, &v], [&g, &b]);
+    let egraph = em.finish([(Role::Logits, &eout)]);
+    let exp_out = run(&egraph, &[], 0, &exp_in).unwrap();
+    let exp_vals = exp_out[0].floats().unwrap();
+    let mut want = Vec::with_capacity(ctx * heads * dv);
+    for t in 0..ctx {
+        let base = (t * hh + hh - 1) * heads * dv;
+        want.extend_from_slice(&exp_vals[base..base + heads * dv]);
+    }
+
+    // Whole-sequence multi-Householder delta.
+    let hh_d = tessera_graph::DimExpr::Const(hh as u64);
+    let fport = |dims: Vec<tessera_graph::DimExpr>| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(tessera_graph::Shape(dims), DType::F32),
+    };
+    let m = make_model();
+    let ports = [
+        typed([Seqs, Context, KvHeads, HeadDim], DType::F32),
+        fport(vec![
+            Seqs.into(),
+            Context.into(),
+            KvHeads.into(),
+            hh_d.clone(),
+            HeadDim.into(),
+        ]),
+        fport(vec![
+            Seqs.into(),
+            Context.into(),
+            Heads.into(),
+            hh_d.clone(),
+            Rows.into(),
+        ]),
+        typed([Seqs, Context, Heads], DType::F32),
+        fport(vec![
+            Seqs.into(),
+            Context.into(),
+            Heads.into(),
+            hh_d.clone(),
+        ]),
+    ];
+    let [q, k, v, g, b] = m.entry(EntryKind::Forward, ports);
+    let out = m.delta_householder(scale, hh as u32, [&q, &k, &v], [&g, &b]);
+    let graph = m.finish([(Role::Logits, &out)]);
+    let ins = [
+        Tensor::f32(vec![seqs, ctx, heads, dk], q_data.clone()),
+        Tensor::f32(vec![seqs, ctx, heads, hh, dk], k_data.clone()),
+        Tensor::f32(vec![seqs, ctx, heads, hh, dv], v_data.clone()),
+        Tensor::f32(vec![seqs, ctx, heads], g_data.clone()),
+        Tensor::f32(vec![seqs, ctx, heads, hh], b_data.clone()),
+    ];
+    let got = run(&graph, &[], 0, &ins).unwrap();
+    close(&got[0], &want);
+
+    // Ragged multi-Householder delta across slots.
+    let m = make_model();
+    let st = m.kept(TensorType::new(
+        tessera_graph::Shape(vec![Seqs.into(), Heads.into(), HeadDim.into(), Rows.into()]),
+        DType::F32,
+    ));
+    let rports = [
+        typed([Context, KvHeads, HeadDim], DType::F32),
+        fport(vec![
+            Context.into(),
+            KvHeads.into(),
+            hh_d.clone(),
+            HeadDim.into(),
+        ]),
+        fport(vec![
+            Context.into(),
+            Heads.into(),
+            hh_d.clone(),
+            Rows.into(),
+        ]),
+        typed([Context, Heads], DType::F32),
+        fport(vec![Context.into(), Heads.into(), hh_d]),
+        typed([Context], DType::U32),
+        typed([Context], DType::U32),
+    ];
+    let [q, k, v, g, b, sl, po] = m.entry(EntryKind::Step, rports);
+    let out = m.delta_householder_rows(scale, hh as u32, &st, [&q, &k, &v], [&g, &b], [&sl, &po]);
+    let graph = m.finish([(Role::Logits, &out)]);
+    let mut store = Store::default();
+    let ins_r = [
+        Tensor::f32(vec![ctx, heads, dk], q_data),
+        Tensor::f32(vec![ctx, heads, hh, dk], k_data),
+        Tensor::f32(vec![ctx, heads, hh, dv], v_data),
+        Tensor::f32(vec![ctx, heads], g_data),
+        Tensor::f32(vec![ctx, heads, hh], b_data),
+        Tensor::u32(vec![ctx], vec![0, 0, 0]),
+        Tensor::u32(vec![ctx], vec![0, 1, 2]),
+    ];
+    let got_r = run_kept(&graph, &[], &mut store, 0, &ins_r).unwrap();
+    close(&got_r[0], &want);
+}
+
+#[test]
 fn narrow_values() {
     let m = model();
     let shape = [Seqs, Context, Heads, HeadDim];

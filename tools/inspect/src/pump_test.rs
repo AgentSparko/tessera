@@ -39,7 +39,7 @@ fn uneven_ranks_meet() {
             .held
             .iter()
             .filter_map(|h| h.share)
-            .next()
+            .max_by_key(|s| s[3])
     };
     assert_eq!(held(0).map(|s| s[2]), Some(3 * held(1).unwrap()[2]));
     let laps = laps(&passes).unwrap();

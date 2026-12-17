@@ -207,7 +207,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     } else {
         ssm_to_delta(tree.site(at)?)
     };
-    if site.vector_decay {
+    if site.vector_decay || site.householder != 1 {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;

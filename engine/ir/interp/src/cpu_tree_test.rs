@@ -39,6 +39,7 @@ fn bf16_tree_dtype() {
         scale: 1.0,
         state: Some(0),
         tree: true,
+        householder: 1,
     };
     let do_t = delta_tree(
         &Numerics::default(),

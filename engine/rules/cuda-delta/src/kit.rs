@@ -3,6 +3,7 @@
 pub(crate) use tessera_device::{
     Backend, cuda_rule, flag_bf16, flag_bytes, form_bf16, kernel_file, needs,
 };
+use tessera_lower::form::Load as Stored;
 pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{Arg, Keeping, Step, sites};
 
@@ -19,6 +20,7 @@ pub(crate) fn ssm_to_delta(s: sites::Ssm) -> sites::Delta {
         key_width: s.state_dim,
         width: s.head_dim,
         vector_decay: false,
+        householder: 1,
     }
 }
 
@@ -57,4 +59,18 @@ pub(crate) fn ssm_io_load(
         state_b + o_b
     };
     (rows, active, vec![state_b + v_b, qkd_b], written)
+}
+
+/// Checks whether a CUDA delta input form matches `io_flags`.
+pub(crate) fn accepts_io(io_flags: u8, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0..=4 => form_bf16(form) == Some(flag_bf16(io_flags, input as u8)),
+        5 | 6 => !form.narrow(),
+        _ => form.name() == "f32",
+    }
+}
+
+/// Checks whether a CUDA delta output form matches `io_flags`.
+pub(crate) fn emits_io(io_flags: u8, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(flag_bf16(io_flags, 5))
 }

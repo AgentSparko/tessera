@@ -168,3 +168,37 @@ fn dense_layer_full_names() {
     assert_eq!(h.floats(l1).unwrap(), [5.0, 6.0]);
     assert_eq!(h.floats(b0).unwrap(), [9.0, 10.0]);
 }
+
+#[test]
+fn mistral5_vocab_full_names() {
+    let d = tessera_testkit::Scratch::new("exlr8-mistral5-full-names");
+    let m = r#""tensor_prefix":"layers.""#;
+    let tok = "mm_embeddings.tok_embeddings.weight";
+    let norm = "norm.weight";
+    let wr = "wide_residual_readout.0.weight";
+    let out = "output.weight";
+    let l0 = "layers.0.attention_norm.weight";
+    write_st(
+        &d.join("dense/exlr8-vocab.safetensors"),
+        m,
+        &[
+            (tok, "F32", "2", &le_f32(&[1.0, 2.0])),
+            (norm, "F32", "2", &le_f32(&[3.0, 4.0])),
+            (wr, "F32", "2", &le_f32(&[5.0, 6.0])),
+            (out, "F32", "2", &le_f32(&[7.0, 8.0])),
+            ("tok_embeddings.record", "U8", "2", &[0, 0]),
+        ],
+    );
+    wf(&d, "dense/exlr8-dense-000", m, l0, &[9.0, 10.0]);
+    let r = Release::open(&d);
+    let ns: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
+    for w in [tok, norm, wr, out, l0] {
+        assert!(ns.iter().any(|n| n == w), "missing {w} in {ns:?}");
+    }
+    assert!(ns.iter().all(|n| !n.starts_with("model.")));
+    assert_eq!(r.floats(tok).unwrap(), [1.0, 2.0]);
+    assert_eq!(r.floats(norm).unwrap(), [3.0, 4.0]);
+    assert_eq!(r.floats(wr).unwrap(), [5.0, 6.0]);
+    assert_eq!(r.floats(out).unwrap(), [7.0, 8.0]);
+    assert_eq!(r.floats(l0).unwrap(), [9.0, 10.0]);
+}

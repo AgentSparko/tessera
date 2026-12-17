@@ -265,10 +265,20 @@ pub fn write_route(
     write_file(path, &m, &tensors)
 }
 
-/// Computes `weights_id` from raw `config.json` and index bytes.
+/// Computes `weights_id` from raw config and shard index bytes.
 pub fn weights_id(model_dir: &Path) -> Result<String, Error> {
-    let cfg = fs::read(model_dir.join("config.json"))?;
-    let idx = fs::read(model_dir.join("model.safetensors.index.json"))?;
+    let cfg_path = model_dir.join("config.json");
+    let cfg = fs::read(if cfg_path.is_file() {
+        cfg_path
+    } else {
+        model_dir.join("params.json")
+    })?;
+    let idx_path = model_dir.join("model.safetensors.index.json");
+    let idx = fs::read(if idx_path.is_file() {
+        idx_path
+    } else {
+        model_dir.join("consolidated.safetensors.index.json")
+    })?;
     Ok(weights_id_bytes(&cfg, &idx))
 }
 

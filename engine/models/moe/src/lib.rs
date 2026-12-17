@@ -14,6 +14,7 @@ mod kda;
 pub mod kimi_k31;
 #[cfg(test)]
 mod kimi_k31_test;
+pub mod mistral5;
 pub mod mla;
 pub mod mtp;
 pub mod nemotron_h;

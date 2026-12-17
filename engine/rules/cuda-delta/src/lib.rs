@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod bounds_test;
 mod delta;
+mod delta_hh;
 mod delta_tree_wy;
 mod fast_delta;
 mod kit;

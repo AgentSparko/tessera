@@ -19,6 +19,7 @@ mod kimi_k31;
 mod minimax_h3;
 mod minimax_h3_audio;
 mod minimax_h3_vae;
+mod mistral5;
 mod mobileclip2;
 mod nanogpt;
 mod nemotron3_diarization;

@@ -152,7 +152,7 @@ fn kda_launches(k: &MetalKdaRows, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    if !site.vector_decay {
+    if !site.vector_decay || site.householder != 1 {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;

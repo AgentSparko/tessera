@@ -226,9 +226,8 @@ impl Cut<'_> {
 
 /// The architecture in `dir`, when one has part graphs.
 fn kind(dir: &Path, overrides: &Overrides) -> Option<&'static Arch> {
-    let text = overrides
-        .merged("config.json", &dir.join("config.json"))
-        .ok()?;
+    let (key, path) = arch::config_file(dir);
+    let text = overrides.merged(key, &path).ok()?;
     arch::spot(&text).ok().filter(|a| a.part.is_some())
 }
 
@@ -240,7 +239,7 @@ pub fn names_with(
 ) -> Result<Vec<String>> {
     let index = dir.join("model_index.json");
     let Ok(text) = std::fs::read_to_string(&index) else {
-        if module.is_some_and(Module::builds) && dir.join("config.json").exists() {
+        if module.is_some_and(Module::builds) && arch::config_file(dir).1.exists() {
             return Ok(vec![WHOLE.into()]);
         }
         return match kind(dir, overrides) {
@@ -265,8 +264,9 @@ pub fn open_with(dir: &Path, name: &str, spec: &Spec<'_>) -> Result<Part> {
     let part_dir = if whole { dir.into() } else { dir.join(name) };
     let scoped = (!whole).then(|| spec.overrides.under(name));
     let overrides = scoped.as_ref().unwrap_or(spec.overrides);
+    let (key, path) = arch::config_file(&part_dir);
     let json = overrides
-        .merged("config.json", &part_dir.join("config.json"))
+        .merged(key, &path)
         .map_err(|_| format!("no model the bundle loads in {name}"))?;
     if whole
         && let Some(module) = spec.module

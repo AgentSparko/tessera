@@ -61,17 +61,29 @@ fn redirect(g: &mut Graph, from: NodeId, to: NodeId) {
     }
 }
 
-/// Queues `Attend` inputs, leaving shared `rel_proj` whole.
+/// Queues `Attend` inputs, keeping shared KV, picks, and `rel_proj` whole.
 pub(super) fn attend_args(g: &Graph, node: &Node, pending: &mut Vec<NodeId>) -> bool {
     let Op::Attend(a) = &node.op else {
         return false;
     };
-    let Some(rel_i) = a.rel_bias_arg() else {
+    let (rel_i, pick_i) = (a.rel_bias_arg(), a.ids_arg());
+    let kv_axis = if a.packed() { 1 } else { 2 };
+    let shared_kv = node
+        .args
+        .get(1)
+        .and_then(|&k| g.node(k).ty.shape.0.get(kv_axis))
+        .and_then(|d| crate::infer::poly(&g.dims, d).ok())
+        .and_then(|p| p.as_const())
+        == Some(1);
+    if rel_i.is_none() && pick_i.is_none() && !shared_kv {
         return false;
-    };
+    }
     for (i, &arg) in node.args.iter().enumerate() {
+        if Some(i) == pick_i || (shared_kv && matches!(i, 1 | 2)) {
+            continue;
+        }
         let rel = g.node(arg);
-        if i == rel_i && rel.op == Op::Matmul && super::whole_weight(g, rel.args[1], 2) {
+        if Some(i) == rel_i && rel.op == Op::Matmul && super::whole_weight(g, rel.args[1], 2) {
             pending.push(rel.args[0]);
         } else {
             pending.push(arg);

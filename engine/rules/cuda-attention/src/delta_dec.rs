@@ -244,7 +244,8 @@ fn dec_commit(k: &CudaDeltaDecFast) -> Option<KernelRef> {
 
 fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let s: sites::Delta = tree.site(at)?;
-    let ok = s.key_width == 128
+    let ok = s.householder == 1
+        && s.key_width == 128
         && s.width >= 16
         && s.width.is_multiple_of(16)
         && s.kv_heads > 0

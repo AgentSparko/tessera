@@ -319,7 +319,11 @@ impl Dense {
             s.name.starts_with("model.")
                 || s.name.starts_with("llm.")
                 || s.name.starts_with("language_model.")
-                || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
+                || s.name.starts_with("tok_embeddings.")
+                || s.name.starts_with("mm_embeddings.")
+                || s.name.starts_with("wide_residual_readout.")
+                || s.name.starts_with("output.")
+                || s.name == "lm_head.weight"
         });
         let vocab = match parse_hf_names(vocab_file, vocab_label)? {
             Some(v) => v,

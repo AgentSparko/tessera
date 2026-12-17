@@ -217,6 +217,10 @@ fn one() -> u32 {
     1
 }
 
+fn is_one(v: &u32) -> bool {
+    *v == 1
+}
+
 /// Causal depthwise filter along the sequence axis.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -244,6 +248,9 @@ pub struct Delta {
     /// Rows carry parent indices `[Rows]` (`u32::MAX` for root).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree: bool,
+    /// Sequential Householder updates per token.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub householder: u32,
 }
 
 /// Selective state-space recurrence. Each head keeps a state.

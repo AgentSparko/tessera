@@ -70,7 +70,7 @@ pub(crate) fn match_kda(tree: &Tree, at: T, flat_jobs: bool) -> Option<KdaSpec> 
     let Term::Op(Op::Delta(d)) = &node.term else {
         return None;
     };
-    if !d.tree {
+    if !d.tree || d.householder != 1 {
         return None;
     }
     let num = tree.g.node(node.from).numerics.unwrap_or_default();

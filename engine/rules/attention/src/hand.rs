@@ -119,7 +119,8 @@ pub fn propose_delta_with(
     source_with: Option<fn(&'static str, Option<usize>) -> Source>,
 ) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    let (idx, [slots, positions]) = (!site.vector_decay).then_some(site.state)??;
+    let (idx, [slots, positions]) =
+        (!site.vector_decay && site.householder == 1).then_some(site.state)??;
     if !matches!(site.key_width, 64 | 128)
         || !site.width.is_multiple_of(8)
         || site.width == 0

@@ -110,6 +110,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `minimax_h3` |  | `MiniMaxH3Transformer3DModel` |
 | `minimax_h3_audio` |  | `AutoencoderKLMiniMaxH3Audio` |
 | `minimax_h3_vae` |  | `AutoencoderKLMiniMaxH3` |
+| `mistral5` | mistral5 |  |
 | `mla` | DeepSeek-V3 config keys |  |
 | `nemotron3_diarization` | `nemotron3_diarization` | `Nemotron3DiarizationForAudioFrameClassification` |
 | `nemotron_asr_stream` | `nemotron3_5_asr` | `Nemotron3_5AsrForRNNT` |

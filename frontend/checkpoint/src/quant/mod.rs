@@ -17,13 +17,14 @@ use tessera_engine::{E4M3, Filed};
 const PARALLEL_ELEMS: usize = 65_536;
 
 /// Calibration scale suffixes hidden when quantized weights exist.
-const AUX_SUFFIXES: [&str; 6] = [
+const AUX_SUFFIXES: [&str; 7] = [
     ".input_scale",
     "_input_scale",
     ".k_scale",
     ".v_scale",
     ".q_scale",
     ".kv_scale",
+    ".qscale_weight",
 ];
 
 /// Decodes one FP8 row into f32 using block scales.

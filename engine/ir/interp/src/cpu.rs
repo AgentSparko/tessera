@@ -2,7 +2,7 @@
 
 use crate::round::Acc;
 use crate::tensor::Error;
-use tessera_graph::{Act, Attend, Delta, Mask, Numerics, Pairs, Stage};
+use tessera_graph::{Act, Attend, Mask, Numerics, Pairs, Stage};
 use tessera_mem::Tensor;
 
 /// Exact GELU using `erf(x / sqrt(2))`.
@@ -425,124 +425,6 @@ pub(crate) fn conv_rows(
         prev[s] = pos;
     }
     Ok(Tensor::f32(x.shape.clone(), out))
-}
-
-/// Ragged delta rule updating `[Seqs, Heads, KeyDim, ValueDim]` state.
-pub(crate) fn delta_rows(
-    n: &Numerics,
-    d: &Delta,
-    args: [&Tensor; 7],
-    seqs: usize,
-    state: &mut [f32],
-) -> Result<Tensor, Error> {
-    let inp = crate::cpu_tree::DeltaInputs::parse(n, args)?;
-    let (acc, rows, heads, kv_heads, group, dk, dv) = (
-        inp.acc,
-        inp.rows,
-        inp.heads,
-        inp.kv_heads,
-        inp.group,
-        inp.dk,
-        inp.dv,
-    );
-    let (qs, ks, vs, gs, rates) = (inp.qs, inp.ks, inp.vs, inp.gs, inp.rates);
-    let (vector_decay, slots, positions) = (inp.vector_decay, inp.slots, inp.positions);
-    let mut out = vec![0.0; rows * heads * dv];
-    let mut prev = vec![usize::MAX; seqs];
-    let mut last = vec![0.0f32; seqs * heads * dv];
-    let mut query = vec![0.0; dk];
-    let mut fade = vec![0.0; dk];
-    let mut col = vec![0.0; dk];
-    for r in 0..rows {
-        let (s, pos) = (slots[r], positions[r]);
-        if s >= seqs {
-            return Err(Error::Mismatch(format!("slot {s} past {seqs}")));
-        }
-        let dst = &mut out[r * heads * dv..(r + 1) * heads * dv];
-        if pos == prev[s] {
-            dst.copy_from_slice(&last[s * heads * dv..(s + 1) * heads * dv]);
-            continue;
-        }
-        let st = &mut state[s * heads * dk * dv..(s + 1) * heads * dk * dv];
-        if pos == 0 {
-            st.fill(0.0);
-        }
-        for h in 0..heads {
-            let row = r * heads + h;
-            let at = (r * kv_heads + h / group) * dk;
-            let dec = if vector_decay {
-                &gs[row * dk..(row + 1) * dk]
-            } else {
-                &gs[row..row + 1]
-            };
-            crate::cpu_tree::delta_head_step(
-                acc,
-                d.scale,
-                &qs[at..at + dk],
-                &ks[at..at + dk],
-                &vs[row * dv..(row + 1) * dv],
-                dec,
-                rates[row],
-                &mut st[h * dk * dv..(h + 1) * dk * dv],
-                &mut dst[h * dv..(h + 1) * dv],
-                (&mut query, &mut fade, &mut col),
-            );
-        }
-        last[s * heads * dv..(s + 1) * heads * dv].copy_from_slice(dst);
-        prev[s] = pos;
-    }
-    crate::cpu_tree::typed_float(vec![rows, heads, dv], args[2].dtype(), out)
-}
-
-/// Holds each value head's state as key columns.
-pub(crate) fn delta(n: &Numerics, d: &Delta, args: [&Tensor; 5]) -> Result<Tensor, Error> {
-    let acc = Acc::new(n.accumulate)?;
-    let [q, k, v, g, beta] = args;
-    let [seqs, ctx, kv_heads, dk] = q.shape[..] else {
-        return Err(Error::Mismatch("the delta rule wants rank 4".into()));
-    };
-    let (heads, dv) = (v.shape[2], v.shape[3]);
-    let group = heads / kv_heads;
-    let (qs, ks, vs) = (q.floats()?, k.floats()?, v.floats()?);
-    let (gs, rates) = (g.floats()?, beta.floats()?);
-    let vector_decay = g.shape.len() == 4;
-    let mut out = vec![0.0; seqs * ctx * heads * dv];
-    let mut state = vec![0.0; dv * dk];
-    let mut query = vec![0.0; dk];
-    let mut fade = vec![0.0; dk];
-    for s in 0..seqs {
-        for h in 0..heads {
-            state.fill(0.0);
-            for t in 0..ctx {
-                let row = (s * ctx + t) * heads + h;
-                let at = ((s * ctx + t) * kv_heads + h / group) * dk;
-                let key = &ks[at..at + dk];
-                for (qi, &x) in query.iter_mut().zip(&qs[at..at + dk]) {
-                    *qi = x * d.scale;
-                }
-                if vector_decay {
-                    for (fi, &gi) in fade.iter_mut().zip(&gs[row * dk..(row + 1) * dk]) {
-                        *fi = gi.exp();
-                    }
-                } else {
-                    fade.fill(gs[row].exp());
-                }
-                let values = &vs[row * dv..(row + 1) * dv];
-                let o = &mut out[row * dv..(row + 1) * dv];
-                for ((col, &value), oj) in state.chunks_mut(dk).zip(values).zip(o) {
-                    for (x, &f) in col.iter_mut().zip(&fade) {
-                        *x *= f;
-                    }
-                    let change = (value - acc.dot(col, key)) * rates[row];
-                    for (x, &ki) in col.iter_mut().zip(key) {
-                        *x += ki * change;
-                    }
-                    *oj = acc.dot(col, &query);
-                }
-            }
-        }
-    }
-    Ok(Tensor::f32(vec![seqs, ctx, heads, dv], out))
 }
 
 /// Rows read their slot to their position, or listed keys.

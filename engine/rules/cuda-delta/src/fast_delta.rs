@@ -416,7 +416,12 @@ fn rec_launches(k: &FastDeltaRec, step: &Step) -> Vec<Launch> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
     let (idx, [slots, positions]) = site.state?;
-    if site.key_width == 0 || site.key_width > 128 || site.width == 0 || site.width > 128 {
+    if site.householder != 1
+        || site.key_width == 0
+        || site.key_width > 128
+        || site.width == 0
+        || site.width > 128
+    {
         return None;
     }
     let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
