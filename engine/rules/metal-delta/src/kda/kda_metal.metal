@@ -1,7 +1,3 @@
-#include <metal_stdlib>
-
-using namespace metal;
-
 constant uint KDA_CHUNK = 16u;
 
 static inline ushort kda_f32_to_bf16(float x) {
@@ -98,29 +94,6 @@ struct KdaSmem {
     uint cnt;
     uint next;
 };
-
-static inline uint kda_collect_chunk(
-    device const uint *slots,
-    device const uint *positions,
-    uint s,
-    uint cursor,
-    uint rows,
-    threadgroup uint *r_out,
-    threadgroup uint *pos_out,
-    threadgroup uint &next_out) {
-    uint cnt = 0u;
-    uint r = cursor;
-    while (r < rows && cnt < KDA_CHUNK) {
-        if (slots[r] == s) {
-            r_out[cnt] = r;
-            pos_out[cnt] = positions[r];
-            cnt++;
-        }
-        r++;
-    }
-    next_out = r;
-    return cnt;
-}
 
 template <uint DK>
 static inline void kda_stage_chunk(
@@ -249,7 +222,8 @@ static inline void kda_rows_body(
 
     while (cursor < rows) {
         if (tid == 0u) {
-            sm.cnt = kda_collect_chunk(slots, positions, s, cursor, rows, sm.r, sm.pos, sm.next);
+            sm.cnt = slot_collect_chunk(
+                slots, positions, s, cursor, rows, KDA_CHUNK, sm.r, sm.pos, sm.next);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -8,7 +8,10 @@ use tessera_lower::{
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("kda_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("../slot_chunk.metal"),
+    include_str!("kda_metal.metal"),
+);
 /// Low default guess so Metal prefers native KDA recurrence.
 const GUESS: f64 = 1.0e-13;
 

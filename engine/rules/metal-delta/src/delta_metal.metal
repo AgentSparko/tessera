@@ -1,7 +1,3 @@
-#include <metal_stdlib>
-
-using namespace metal;
-
 constant uint DM_THREADS = 128u;
 constant uint DM_DEC_THREADS = 256u;
 constant uint DM_CHUNK = 8u;
@@ -68,6 +64,40 @@ struct DmSmem {
     uint next;
 };
 
+template <uint DK, uint SG_STEP>
+static inline void dm_stage_chunk(
+    device const float *k,
+    device const float *q,
+    device const float *decay,
+    device const float *rate,
+    threadgroup const uint *sm_r,
+    uint cnt,
+    uint heads,
+    uint kv_heads,
+    uint h,
+    uint kh,
+    uint tid,
+    uint sg,
+    uint lane,
+    threadgroup float *sm_fade,
+    threadgroup float *sm_rate,
+    threadgroup float (*sm_k)[DK],
+    threadgroup float (*sm_q)[DK]) {
+    if (tid < cnt) {
+        ulong rh = ulong(sm_r[tid]) * ulong(heads) + ulong(h);
+        sm_fade[tid] = exp(decay[rh]);
+        sm_rate[tid] = rate[rh];
+    }
+    constexpr uint DK4 = DK / 4u;
+    if (lane < DK4) {
+        for (uint c = sg; c < cnt; c += SG_STEP) {
+            ulong kq_off = ulong(sm_r[c] * kv_heads + kh) * ulong(DK) + ulong(lane * 4u);
+            *(threadgroup float4 *)(&sm_k[c][lane * 4u]) = *(device const float4 *)(k + kq_off);
+            *(threadgroup float4 *)(&sm_q[c][lane * 4u]) = *(device const float4 *)(q + kq_off);
+        }
+    }
+}
+
 // Prefill and general ragged Gated DeltaNet recurrence.
 template <uint DK>
 static inline void dm_delta_body(
@@ -133,18 +163,8 @@ static inline void dm_delta_body(
 
     while (cursor < rows) {
         if (tid == 0u) {
-            uint cnt = 0u;
-            uint r = cursor;
-            while (r < rows && cnt < DM_CHUNK) {
-                if (slots[r] == s) {
-                    sm.r[cnt] = r;
-                    sm.pos[cnt] = positions[r];
-                    cnt++;
-                }
-                r++;
-            }
-            sm.cnt = cnt;
-            sm.next = r;
+            sm.cnt = slot_collect_chunk(
+                slots, positions, s, cursor, rows, DM_CHUNK, sm.r, sm.pos, sm.next);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -152,20 +172,9 @@ static inline void dm_delta_body(
         cursor = sm.next;
         if (cnt == 0u) break;
 
-        if (tid < cnt) {
-            ulong rh = ulong(sm.r[tid]) * ulong(heads) + ulong(h);
-            sm.fade[tid] = exp(decay[rh]);
-            sm.rate[tid] = rate[rh];
-        }
-
-        constexpr uint DK4 = DK / 4u;
-        if (lane < DK4) {
-            for (uint c = sg; c < cnt; c += 4u) {
-                ulong kq_off = ulong(sm.r[c] * kv_heads + kh) * ulong(DK) + ulong(lane * 4u);
-                *(threadgroup float4 *)(&sm.k[c][lane * 4u]) = *(device const float4 *)(k + kq_off);
-                *(threadgroup float4 *)(&sm.q[c][lane * 4u]) = *(device const float4 *)(q + kq_off);
-            }
-        }
+        dm_stage_chunk<DK, 4u>(
+            k, q, decay, rate, sm.r, cnt, heads, kv_heads, h, kh, tid, sg, lane,
+            sm.fade, sm.rate, sm.k, sm.q);
 
         if (!loaded) {
             loaded = true;
@@ -242,6 +251,7 @@ kernel void dm_dec_128(
     threadgroup float sm_k[16][128];
     threadgroup float sm_q[16][128];
     threadgroup uint sm_cnt;
+    threadgroup uint sm_next;
 
     uint j_tiles = (width + 127u) >> 7u;
     uint j_tile = tg_x % j_tiles;
@@ -251,15 +261,7 @@ kernel void dm_dec_128(
     if (s >= seqs || rows == 0u) return;
 
     if (tid == 0u) {
-        uint cnt = 0u;
-        for (uint r = 0u; r < rows && cnt < 16u; r++) {
-            if (slots[r] == s) {
-                sm_r[cnt] = r;
-                sm_pos[cnt] = positions[r];
-                cnt++;
-            }
-        }
-        sm_cnt = cnt;
+        sm_cnt = slot_collect_chunk(slots, positions, s, 0u, rows, 16u, sm_r, sm_pos, sm_next);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint cnt = sm_cnt;
@@ -269,16 +271,9 @@ kernel void dm_dec_128(
     uint lane = tid & 31u;
     uint kh = h / (heads / kv_heads);
 
-    if (tid < cnt) {
-        ulong rh = ulong(sm_r[tid]) * ulong(heads) + ulong(h);
-        sm_fade[tid] = exp(decay[rh]);
-        sm_rate[tid] = rate[rh];
-    }
-    for (uint c = sg; c < cnt; c += 8u) {
-        ulong kq_off = ulong(sm_r[c] * kv_heads + kh) * 128ull + ulong(lane * 4u);
-        *(threadgroup float4 *)(&sm_k[c][lane * 4u]) = *(device const float4 *)(k + kq_off);
-        *(threadgroup float4 *)(&sm_q[c][lane * 4u]) = *(device const float4 *)(q + kq_off);
-    }
+    dm_stage_chunk<128u, 8u>(
+        k, q, decay, rate, sm_r, cnt, heads, kv_heads, h, kh, tid, sg, lane,
+        sm_fade, sm_rate, sm_k, sm_q);
 
     uint j_sub = lane & 3u;
     uint i_part = lane >> 2u;
