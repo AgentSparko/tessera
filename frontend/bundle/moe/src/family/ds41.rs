@@ -2,14 +2,14 @@
 
 use super::ds41_vision;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::{Read as IoRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle_core::Weights;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_rules, streamed};
+use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_routed, push_rules, streamed};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_checkpoint::{Offer, Slice, Stored};
@@ -89,13 +89,12 @@ impl Offer for Ds41Offer {
 
     fn slices(&self) -> Vec<Slice> {
         let mut out = self.inner.slices();
-        for (name, (shape, _)) in &self.synthetic {
-            out.push(Slice {
-                name: name.clone(),
-                shape: shape.clone(),
-                stored: Stored::F32,
-            });
-        }
+        let extra = self.synthetic.iter().map(|(k, (shape, _))| Slice {
+            name: k.clone(),
+            shape: shape.clone(),
+            stored: Stored::F32,
+        });
+        out.extend(extra);
         out
     }
 
@@ -176,13 +175,14 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     }
     let inner = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let offer: Box<dyn Offer> = Box::new(Ds41Offer::with_rope(inner, &cfg));
+    let mlp_shared = mlp_shared_layers(&offer.slices());
     streamed(
         offer,
         ask,
         is_step,
         cfg,
         |c| &mut c.stack,
-        rules,
+        |c, rotated| rules_with(c, rotated, &mlp_shared),
         [
             program::<Moe>,
             stepper::<Moe>,
@@ -203,11 +203,13 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
         let inner = tessera_bundle_core::offer(dir, manifest)?;
         Ok(Box::new(Ds41Offer::with_rope(inner, &open_cfg)))
     };
+    let probe = open(&cut.dir, cut.manifest)?;
+    let mlp_shared = mlp_shared_layers(&probe.slices());
     from_opened(
         cut,
         cfg,
         layers,
-        rules,
+        |c, rotated| rules_with(c, rotated, &mlp_shared),
         [stepper::<Moe>, stepper::<RotatedMoe>],
         open,
     )
@@ -369,8 +371,20 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
     })
 }
 
+/// Layers whose shared experts live under `mlp.shared_experts` (EXLR8 layout).
+pub(crate) fn mlp_shared_layers(slices: &[Slice]) -> HashSet<usize> {
+    slices
+        .iter()
+        .filter_map(|s| {
+            let (layer, tail) = s.name.strip_prefix("layers.")?.split_once('.')?;
+            tail.starts_with("mlp.shared_experts.")
+                .then(|| layer.parse().ok())?
+        })
+        .collect()
+}
+
 /// Maps traced DeepSeek-V4.1 weights to checkpoint tensor names.
-pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
+pub(crate) fn rules_with(c: &Config, rotated: bool, mlp_shared: &HashSet<usize>) -> Vec<Rule> {
     let mut rules = vec![
         ("embed".into(), "embed".into()),
         ("norm".into(), "norm".into()),
@@ -430,27 +444,25 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
                 format!("{ffn}.gate.bias_vl"),
             ));
         }
-        push_rules(
-            &mut rules,
-            &format!("{ffn}.shared"),
-            &format!("{ffn}.shared_experts"),
-            "gate=w1 up=w3 down=w2",
-        );
-        let ex_src = format!("{ffn}.experts");
-        if rotated {
-            for side in ["signs_in", "signs_out"] {
-                rules.push((format!("{ffn}.{side}"), format!("{ex_src}.{side}")));
-            }
-            for (dst, src) in [("gate", "w1"), ("up", "w3"), ("down", "w2")] {
-                for end in ["su", "sv"] {
-                    rules.push((
-                        format!("{ffn}.{dst}_{end}"),
-                        format!("{ex_src}.{src}.{end}"),
-                    ));
-                }
-                rules.push((format!("{ffn}.{dst}"), format!("{ex_src}.{src}")));
-            }
+        if mlp_shared.contains(&l) {
+            push_rules(
+                &mut rules,
+                &format!("{ffn}.shared"),
+                &format!("{at}.mlp.shared_experts"),
+                "gate=gate_proj up=up_proj down=down_proj",
+            );
         } else {
+            push_rules(
+                &mut rules,
+                &format!("{ffn}.shared"),
+                &format!("{ffn}.shared_experts"),
+                "gate=w1 up=w3 down=w2",
+            );
+        }
+        if rotated {
+            push_routed(&mut rules, (&ffn, "", &format!("{at}.mlp.experts")), true);
+        } else {
+            let ex_src = format!("{ffn}.experts");
             for (dst, src) in [("gate", "w1"), ("up", "w3"), ("down", "w2")] {
                 rules.push((format!("{ffn}.{dst}"), format!("{ex_src}.{{}}.{src}")));
             }

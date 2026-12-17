@@ -1,9 +1,9 @@
-use super::ds41::{Ds41Offer, parse_config, rules};
+use super::ds41::{Ds41Offer, mlp_shared_layers, parse_config, rules_with};
 use super::ds41_vision::vision_rules;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use tessera_bundle_core::arch::{parse_keys, spot};
-use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::names::{has_rotated_experts, resolve};
 use tessera_bundle_core::testing::FloatOffer;
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::vision::{VisionConfig, vision_program};
@@ -81,10 +81,58 @@ fn ds41_rules_match() {
         (&mm, true, stepper::<RotatedMoe>(&mm)),
     ] {
         let mut exp: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
-        let mut got: Vec<String> = rules(c, rot).into_iter().map(|(k, _)| k).collect();
+        let mut got: Vec<String> = rules_with(c, rot, &HashSet::new())
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         exp.sort();
         got.sort();
         assert_eq!(got, exp);
+    }
+    let sl = |n: &str| Slice {
+        name: n.into(),
+        shape: vec![1],
+        stored: Stored::F32,
+    };
+    let ex_slices = vec![
+        sl("layers.0.mlp.experts.signs_in"),
+        sl("layers.0.mlp.shared_experts.gate_proj.weight"),
+        sl("layers.1.ffn.shared_experts.w1.weight"),
+    ];
+    assert!(has_rotated_experts(&ex_slices));
+    let mlp_shared = mlp_shared_layers(&ex_slices);
+    assert_eq!(mlp_shared, HashSet::from([0]));
+    let ex_rules: HashMap<String, String> =
+        rules_with(&sm, true, &mlp_shared).into_iter().collect();
+    for (k, v) in [
+        ("layers.0.ffn.signs_in", "layers.0.mlp.experts.signs_in"),
+        ("layers.0.ffn.signs_out", "layers.0.mlp.experts.signs_out"),
+        ("layers.0.ffn.gate", "layers.0.mlp.experts.gate"),
+        ("layers.0.ffn.gate_su", "layers.0.mlp.experts.gate.su"),
+        ("layers.0.ffn.gate_sv", "layers.0.mlp.experts.gate.sv"),
+        ("layers.0.ffn.up", "layers.0.mlp.experts.up"),
+        ("layers.0.ffn.up_su", "layers.0.mlp.experts.up.su"),
+        ("layers.0.ffn.up_sv", "layers.0.mlp.experts.up.sv"),
+        ("layers.0.ffn.down", "layers.0.mlp.experts.down"),
+        ("layers.0.ffn.down_su", "layers.0.mlp.experts.down.su"),
+        ("layers.0.ffn.down_sv", "layers.0.mlp.experts.down.sv"),
+        (
+            "layers.0.ffn.shared.gate",
+            "layers.0.mlp.shared_experts.gate_proj",
+        ),
+        (
+            "layers.0.ffn.shared.up",
+            "layers.0.mlp.shared_experts.up_proj",
+        ),
+        (
+            "layers.0.ffn.shared.down",
+            "layers.0.mlp.shared_experts.down_proj",
+        ),
+        ("layers.1.ffn.shared.gate", "layers.1.ffn.shared_experts.w1"),
+        ("layers.1.ffn.shared.up", "layers.1.ffn.shared_experts.w3"),
+        ("layers.1.ffn.shared.down", "layers.1.ffn.shared_experts.w2"),
+    ] {
+        assert_eq!(ex_rules.get(k).map(String::as_str), Some(v), "key={k}");
     }
     let mock = FloatOffer {
         slices: vec![],
