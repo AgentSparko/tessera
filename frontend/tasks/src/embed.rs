@@ -214,6 +214,106 @@ pub struct Embedder {
     prep: Arc<Prep>,
     /// Texts of unlike length share launches, padded.
     padded: bool,
+    gpu: bool,
+}
+
+/// One text segment packed inside a CPU sequence slot.
+struct PackedSeg {
+    orig: usize,
+    slot: usize,
+    offset: usize,
+    len: usize,
+}
+
+/// One bin-packed ragged launch wave for CPU `batched` graphs.
+struct PackedWave {
+    slots: usize,
+    slot_len: usize,
+    segs: Vec<PackedSeg>,
+}
+
+/// Packs one candidate wave across `n_slots` using least-loaded placement.
+fn pack_one_wave(ids: &[Vec<u32>], remaining: &[usize], n_slots: usize, cap: usize) -> PackedWave {
+    let mut used = vec![0usize; n_slots];
+    let mut segs = Vec::new();
+    for &orig in remaining {
+        let len = ids[orig].len();
+        let mut best: Option<(usize, usize)> = None;
+        for (s, &u) in used.iter().enumerate() {
+            if u + len <= cap && best.is_none_or(|(_, bu)| u < bu) {
+                best = Some((s, u));
+            }
+        }
+        if let Some((slot, offset)) = best {
+            segs.push(PackedSeg {
+                orig,
+                slot,
+                offset,
+                len,
+            });
+            used[slot] += len;
+        }
+    }
+    let slots = used.iter().filter(|&&u| u > 0).count().max(1);
+    let slot_len = used.iter().copied().max().unwrap_or(1).max(1);
+    PackedWave {
+        slots,
+        slot_len,
+        segs,
+    }
+}
+
+/// Bin-packs variable-length texts into minimal-padding CPU waves.
+fn pack_waves(ids: &[Vec<u32>], shape: Shape) -> Vec<PackedWave> {
+    let mut remaining: Vec<usize> = (0..ids.len()).collect();
+    remaining.sort_by(|&a, &b| ids[b].len().cmp(&ids[a].len()).then(a.cmp(&b)));
+    let mut waves = Vec::new();
+    while !remaining.is_empty() {
+        let longest = ids[remaining[0]].len();
+        let max_slots = shape.seqs.min(remaining.len()).max(1);
+        let mut best_wave: Option<(f64, PackedWave)> = None;
+        for n_slots in 1..=max_slots {
+            let cap = (shape.rows / n_slots).min(shape.max_tokens);
+            if longest > cap {
+                continue;
+            }
+            let wave = pack_one_wave(ids, &remaining, n_slots, cap);
+            if wave.segs.is_empty() {
+                continue;
+            }
+            let real_toks: usize = wave.segs.iter().map(|s| s.len).sum();
+            let padded_toks = wave.slots * wave.slot_len;
+            let key_cost = 0.0015 * (padded_toks * wave.slot_len) as f64;
+            let score = real_toks as f64 / (512.0 + padded_toks as f64 + key_cost);
+            if best_wave.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                best_wave = Some((score, wave));
+            }
+        }
+        let (_, wave) = best_wave.unwrap_or_else(|| {
+            let orig = remaining[0];
+            let len = ids[orig].len();
+            (
+                0.0,
+                PackedWave {
+                    slots: 1,
+                    slot_len: len,
+                    segs: vec![PackedSeg {
+                        orig,
+                        slot: 0,
+                        offset: 0,
+                        len,
+                    }],
+                },
+            )
+        });
+        let mut taken = vec![false; ids.len()];
+        for seg in &wave.segs {
+            taken[seg.orig] = true;
+        }
+        remaining.retain(|&idx| !taken[idx]);
+        waves.push(wave);
+    }
+    waves
 }
 
 /// Texts that share a launch: shortest first, or equal unpadded.
@@ -333,6 +433,7 @@ impl Embedder {
             vision,
             prep,
             padded,
+            gpu,
         })
     }
 
@@ -486,6 +587,12 @@ impl Embedder {
             return self.run_packed(&seqs, &spans, &imgs, &opts);
         }
         let mut out = vec![Vec::new(); ids.len()];
+        if self.padded && !self.gpu && ids.len() > 1 {
+            for wave in pack_waves(ids, shape) {
+                self.launch_packed(ids, &wave, &mut out)?;
+            }
+            return Ok(out);
+        }
         for group in groups(ids, self.padded, shape) {
             let got = self.launch(ids, &group)?;
             for (i, v) in group.into_iter().zip(got) {
@@ -493,6 +600,59 @@ impl Embedder {
             }
         }
         Ok(out)
+    }
+
+    /// Runs one bin-packed ragged CPU wave and pools each segment.
+    fn launch_packed(
+        &mut self,
+        ids: &[Vec<u32>],
+        wave: &PackedWave,
+        out: &mut [Vec<f32>],
+    ) -> Result<(), Error> {
+        let (n, len) = (wave.slots, wave.slot_len);
+        let mut tokens = vec![0u32; n * len];
+        let mut positions = vec![0u32; n * len];
+        let mut lists = vec![len as u32; n * len * len];
+        for seg in &wave.segs {
+            let base = seg.slot * len + seg.offset;
+            tokens[base..base + seg.len].copy_from_slice(&ids[seg.orig]);
+            for t in 0..seg.len {
+                positions[base + t] = t as u32;
+            }
+            let mut row_keys = vec![len as u32; len];
+            for (j, slot) in row_keys.iter_mut().enumerate().take(seg.len) {
+                *slot = (seg.offset + j) as u32;
+            }
+            for t in 0..seg.len {
+                let row_at = (base + t) * len;
+                lists[row_at..row_at + len].copy_from_slice(&row_keys);
+            }
+        }
+        let shape = vec![n, len];
+        let inputs = vec![
+            Tensor::u32(shape.clone(), tokens),
+            Tensor::u32(shape, positions),
+            Tensor::u32(vec![n, len, len], lists),
+        ];
+        let got = self.model.run(&inputs)?;
+        let floats = got[0].floats()?;
+        let hidden = floats.len() / (n * len);
+        for seg in &wave.segs {
+            let mut sum = vec![0.0f32; hidden];
+            let slot_base = seg.slot * len * hidden;
+            for t in 0..seg.len {
+                let row_at = slot_base + (seg.offset + t) * hidden;
+                for (s, &v) in sum.iter_mut().zip(&floats[row_at..row_at + hidden]) {
+                    *s += v;
+                }
+            }
+            let inv = 1.0 / seg.len as f32;
+            for s in &mut sum {
+                *s *= inv;
+            }
+            out[seg.orig] = sum;
+        }
+        Ok(())
     }
 
     /// One launch of `group`, padded to its longest text.
