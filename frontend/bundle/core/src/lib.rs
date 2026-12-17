@@ -228,40 +228,30 @@ pub struct LoadedAudio {
     pub tensors: Vec<(String, Vec<f32>)>,
 }
 
-/// One registered audio encoder weight loader.
-pub struct AudioLoader {
-    pub kind: &'static str,
-    pub load: fn(&DecoderAudio) -> Result<LoadedAudio, Failure>,
-}
+/// An audio encoder weight loader.
+pub type AudioLoader = fn(&DecoderAudio) -> Result<LoadedAudio, Failure>;
 
-tessera_frontend_registry::adopt! {
-    /// Every audio encoder loader linked into this binary.
-    pub static AUDIO_LOADERS: ByName<AudioLoader>, key |l| l.kind;
+tessera_frontend_registry::registry! {
+    /// Every audio encoder loader linked into this binary, by kind.
+    pub static AUDIO_LOADERS: ByName<AudioLoader>;
 }
 
 /// Registers an audio encoder weight loader by kind name.
 #[macro_export]
 macro_rules! audio {
     ($kind:literal, $load:expr $(,)?) => {
-        const _: () = {
-            $crate::arch::scatter! {
-                #[scatter($crate::AUDIO_LOADERS)]
-                static LOADER: $crate::AudioLoader = $crate::AudioLoader {
-                    kind: $kind,
-                    load: $load,
-                };
-            }
-        };
+        $crate::arch::register! {
+            [$crate::AUDIO_LOADERS]: ByName<$crate::AudioLoader>,
+            $kind => $load
+        }
     };
 }
 
 /// Loads audio encoder weights from a `DecoderAudio` descriptor.
 pub fn load_audio(aud: &DecoderAudio) -> Result<LoadedAudio, Failure> {
-    let loader = AUDIO_LOADERS
-        .iter()
-        .find(|l| l.kind == aud.kind)
+    let load = tessera_frontend_registry::find(&AUDIO_LOADERS, aud.kind)
         .ok_or_else(|| format!("unknown audio kind `{}`", aud.kind))?;
-    (loader.load)(aud)
+    load(aud)
 }
 
 pub struct Bundle {

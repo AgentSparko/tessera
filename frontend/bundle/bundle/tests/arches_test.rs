@@ -47,7 +47,7 @@ fn families_register() {
     for kind in TOWERS {
         assert!(find(&VISION_LOADERS, kind).is_some(), "{kind}");
     }
-    let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.kind).collect();
+    let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.keys[0]).collect();
     audio.sort_unstable();
     assert_eq!(audio, ["nemotron_transcribe", "qwen3_asr"]);
     let img_in = tessera_overlay::mapped_targets("lora_unet_img_in");
