@@ -792,38 +792,35 @@ fn sole_reader(tree: &Tree, target: T) -> Option<T> {
     found
 }
 
-/// True when `at` feeds only a sharded `rms_gather_mix`.
-fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> bool {
+/// Sharded `rms_gather_mix` consumer when `at` feeds only it.
+fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> Option<T> {
     let (ids, first, count) = (m.down_reads[2], m.down.first, m.down.count);
-    let check = || -> Option<bool> {
-        let rms_t = (m.x_rows >= m.up.repeat).then(|| sole_reader(tree, at))??;
-        let rms = tree.node(rms_t);
-        let rms_ok = !tree.root(rms_t)
-            && matches!(rms.term, Term::Stage(Stage::Rms { .. }))
-            && rms.args.first() == Some(&at);
-        let mul_t = rms_ok.then(|| sole_reader(tree, rms_t))??;
-        let mul = tree.node(mul_t);
-        let &[a, b] = mul.args.as_slice() else {
-            return None;
-        };
-        let gather_t = if a == rms_t { b } else { a };
-        let gather = tree.node(gather_t);
-        let &[table, g_ids] = gather.args.as_slice() else {
-            return None;
-        };
-        let ok = !tree.root(mul_t)
-            && mul.term == Term::Stage(Stage::Mul)
-            && !tree.root(gather_t)
-            && gather.term == Term::Op(Op::Select(Select::Gather))
-            && g_ids == ids
-            && tree.node(table).shape.first() == Some(&count)
-            && tree.share(table).and_then(|s| s.first_axis0()) == Some(first)
-            && whole_experts(tree, table, count) > count;
-        let mix_t = ok.then(|| sole_reader(tree, mul_t))??;
-        let mix = tree.node(mix_t);
-        Some(matches!(mix.term, Term::Op(Op::Mix(_))) && mix.args.first() == Some(&mul_t))
+    let rms_t = (m.x_rows >= m.up.repeat).then(|| sole_reader(tree, at))??;
+    let rms = tree.node(rms_t);
+    let rms_ok = !tree.root(rms_t)
+        && matches!(rms.term, Term::Stage(Stage::Rms { .. }))
+        && rms.args.first() == Some(&at);
+    let mul_t = rms_ok.then(|| sole_reader(tree, rms_t))??;
+    let mul = tree.node(mul_t);
+    let &[a, b] = mul.args.as_slice() else {
+        return None;
     };
-    check().unwrap_or(false)
+    let gather_t = if a == rms_t { b } else { a };
+    let gather = tree.node(gather_t);
+    let &[table, g_ids] = gather.args.as_slice() else {
+        return None;
+    };
+    let ok = !tree.root(mul_t)
+        && mul.term == Term::Stage(Stage::Mul)
+        && !tree.root(gather_t)
+        && gather.term == Term::Op(Op::Select(Select::Gather))
+        && g_ids == ids
+        && tree.node(table).shape.first() == Some(&count)
+        && tree.share(table).and_then(|s| s.first_axis0()) == Some(first)
+        && whole_experts(tree, table, count) > count;
+    let mix_t = ok.then(|| sole_reader(tree, mul_t))??;
+    let mix = tree.node(mix_t);
+    (matches!(mix.term, Term::Op(Op::Mix(_))) && mix.args.first() == Some(&mul_t)).then_some(mix_t)
 }
 
 pub(crate) fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
@@ -895,11 +892,13 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let dual_ob = tune
         .dual_ob()
         .map_or(bm == 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);
-    let skip_zero = sharded_rgm_consumer(tree, at, &m) && tune.skip_zero().is_none_or(|v| v != 0);
+    let rgm_mix = tune
+        .skip_zero()
+        .is_none_or(|v| v != 0)
+        .then(|| sharded_rgm_consumer(tree, at, &m))
+        .flatten();
     let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
-    let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16)
-        | flag(split_half, R2_DN_SPLIT_HALF)
-        | flag(skip_zero, R2_SKIP_ZERO);
+    let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16) | flag(split_half, R2_DN_SPLIT_HALF);
     let mut down_reads = vec![
         Read::Draft(2),
         Read::Draft(0),
@@ -978,11 +977,19 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Read::Node(m.down_reads[2]),
         opt(tune.group_min_blocks()),
     );
+    let mut dn_draft = Draft::new(down, down_reads, m.total_rows * m.down.n);
+    if let Some(mix_t) = rgm_mix {
+        let fast = Relu2PfDown {
+            flags: down_flags | R2_SKIP_ZERO,
+            ..down
+        };
+        dn_draft = dn_draft.when_chosen(mix_t, "rms_gather_mix", fast);
+    }
     Some(vec![
         grp,
         Draft::new(prep, prep_reads, pf_pre_len(up_dims, mx8, a8)),
         Draft::new(up, up_reads, pf_pre_len(dn_dims, mx8, a8)),
-        Draft::new(down, down_reads, m.total_rows * m.down.n),
+        dn_draft,
     ])
 }
 

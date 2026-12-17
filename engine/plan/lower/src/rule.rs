@@ -180,6 +180,8 @@ pub struct Draft {
     pub scratch: usize,
     /// Zeroed `u32` counter elements needed by this launch.
     pub counters: usize,
+    /// Alternate kernel used when `rule` wins `at`.
+    pub(crate) if_chosen: Option<(T, &'static str, KernelRef)>,
 }
 
 impl Draft {
@@ -197,6 +199,7 @@ impl Draft {
             also: Vec::new(),
             scratch: 0,
             counters: 0,
+            if_chosen: None,
         }
     }
 
@@ -221,6 +224,12 @@ impl Draft {
     /// The same draft, as part of way `choice`.
     pub fn choice(mut self, choice: usize) -> Self {
         self.choice = choice;
+        self
+    }
+
+    /// Uses `kernel` when `rule` wins `at`.
+    pub fn when_chosen(mut self, at: T, rule: &'static str, kernel: impl Kernel + 'static) -> Self {
+        self.if_chosen = Some((at, rule, KernelRef::new(kernel)));
         self
     }
 }

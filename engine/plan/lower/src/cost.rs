@@ -527,6 +527,11 @@ impl Device {
         rules_with(&self.made)
     }
 
+    /// Whether `rule` is a linked built-in rule.
+    pub(crate) fn is_builtin_rule(&self, rule: &Rule) -> bool {
+        self.made.is_empty() || crate::rule::RULES.iter().any(|r| std::ptr::eq(r, rule))
+    }
+
     /// The spot precision for nodes labelled `label`.
     pub(crate) fn compute_at(&self, label: &str) -> Option<Compute> {
         let fits = |s: &&Scoped| s.compute.is_some() && crate::form::in_scope(&s.at, label);

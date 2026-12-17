@@ -293,6 +293,28 @@ pub(crate) fn select_with(
             }
         }
     }
+    let winners: Vec<Option<(&'static str, u32)>> = own
+        .iter()
+        .enumerate()
+        .map(|(i, z)| {
+            let z = (*z)?;
+            let c = cover.get_best(T(i as u32), z)?;
+            c.builtin.then_some((c.rule, z))
+        })
+        .collect();
+    for (i, &z) in own.iter().enumerate() {
+        let Some(zone) = z else { continue };
+        let idx = i * cover.zone_count + zone as usize;
+        if let Some(Some(choice)) = &mut cover.best[idx] {
+            for d in &mut choice.drafts {
+                if let Some((at, rule, fast)) = d.if_chosen.take()
+                    && winners[at.0 as usize] == Some((rule, zone))
+                {
+                    d.kernel = fast;
+                }
+            }
+        }
+    }
     trace::write(&cover, entry, sizes, None);
     let scan = explain.then(|| scan_cover(&cover, &own));
     let mut e = Emit::with_labels(cover.labels.as_deref());

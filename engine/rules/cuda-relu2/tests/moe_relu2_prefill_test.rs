@@ -6,9 +6,13 @@ use common::{R2Cfg, entry_of, ergo_moe_graph, r2_knobs, shard4};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for, flatten_local};
-use tessera_graph::{DimName::Rows, Graph, MoeShard, PathSeg, Placement};
+use tessera_graph::{DimName::Rows, Graph, MoeShard, Op, PathSeg, Placement};
 use tessera_interp::Tensor;
-use tessera_lower::{Compute, Device, Knobs, Plan, Platform, Settings, Weight, form, lower};
+use tessera_lower::rule::ProposeFn;
+use tessera_lower::{
+    Compute, Device, Draft, Knobs, Plan, Platform, Rule, Settings, T, Term, Tree, Weight, form,
+    lower, rules,
+};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized, find_step, opt_bf16_x};
 use tessera_rule_cases::testing::cuda::{ref_out, step_text};
@@ -22,6 +26,7 @@ use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
+use tessera_rules as _;
 
 const R2_PF: &str = "picked_trellis_relu2_prefill";
 
@@ -103,66 +108,63 @@ fn r2_ergo_shards() {
     let base = ergo_moe_graph(R2Cfg::ergo());
     let [tp, ep, epbal] =
         [MoeShard::Tp, MoeShard::Ep, MoeShard::EpBal(24)].map(|m| shard4(&base, m));
+    let low = |g: &Graph, r: u64, d: &Device| lower(g, 0, &[(Rows, r)], d).unwrap();
+    let shards = [
+        ("tp-r0", &tp, 0u32),
+        ("ep-r0", &ep, 0),
+        ("ep-r1", &ep, 1),
+        ("epbal-r1", &epbal, 1),
+    ];
     for (pname, plat) in [("gb10", gb10_plat()), ("sm120", sm120_plat())] {
-        for (sname, g, rank) in [
-            ("tp-r0", &tp, 0u32),
-            ("ep-r0", &ep, 0),
-            ("ep-r1", &ep, 1),
-            ("epbal-r1", &epbal, 1),
-        ] {
+        for (sname, g, rank) in shards {
             let f = "trellis_k2_mul1";
             let dev = r2_device(&plat, f, f, true, Compute::Bf16, 4, rank);
-            for rows in [1u64, 4, 8, 9, 18, 36, 72] {
-                assert_pf_declined(
-                    &lower(g, 0, &[(Rows, rows)], &dev).unwrap(),
-                    &format!("{pname}/{sname}/spec-verify={rows}"),
-                );
+            for r in [1, 4, 8, 9, 18, 36, 72] {
+                assert_pf_declined(&low(g, r, &dev), &format!("{pname}/{sname}/spec={r}"));
             }
-            let dec_cap = if pname == "gb10" { 288 } else { 72 };
-            let bm128_min = if pname == "gb10" { 2048 } else { 1024 };
-            for &rows in &[
-                16u64, 64, 73, 74, 256, 288, 289, 512, 768, 896, 1023, 1024, 2048,
+            let (dec_cap, bm128_min) = if pname == "gb10" {
+                (288, 2048)
+            } else {
+                (72, 1024)
+            };
+            for r in [
+                16, 64, 73, 74, 256, 288, 289, 512, 768, 896, 1023, 1024, 2048,
             ] {
-                let lbl = format!("{pname}/{sname}/rows={rows}");
-                let p = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
-                if rows <= dec_cap {
+                let lbl = format!("{pname}/{sname}/rows={r}");
+                let p = low(g, r, &dev);
+                if r <= dec_cap {
                     assert_pf_declined(&p, &lbl);
                     continue;
                 }
                 assert_pf_selected(&p, &lbl);
-                let bm128 = rows >= bm128_min;
-                let (want_up, want_dn) = if bm128 {
-                    ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1")
-                } else if pname == "gb10" {
-                    ("r2_pf_up_k2_mul1", "r2_pf_dn1_k2_mul1")
-                } else {
-                    ("r2_pf_up_k2_mul1", "r2_pf_dn2_k2_mul1")
+                let want = match (r >= bm128_min, pname) {
+                    (true, _) => ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1"),
+                    (_, "gb10") => ("r2_pf_up_k2_mul1", "r2_pf_dn1_k2_mul1"),
+                    _ => ("r2_pf_up_k2_mul1", "r2_pf_dn2_k2_mul1"),
                 };
-                let up_e = entry_of(&p, "picked_trellis_r2_pf_up");
-                let dn_e = entry_of(&p, "picked_trellis_r2_pf_down");
-                assert_eq!((up_e, dn_e), (want_up, want_dn), "{lbl}");
+                let up = entry_of(&p, "picked_trellis_r2_pf_up");
+                let dn = entry_of(&p, "picked_trellis_r2_pf_down");
+                assert_eq!((up, dn), want, "{lbl}");
             }
             let ex = r2_device(&plat, f, f, true, Compute::Exact, 4, rank);
-            assert_pf_declined(&lower(g, 0, &[(Rows, 256)], &ex).unwrap(), "exact");
+            assert_pf_declined(&low(g, 256, &ex), "exact");
         }
     }
     let f = "trellis_k2_mul1";
     let d89 = r2_device(&sm89_plat(), f, f, true, Compute::Bf16, 4, 0);
-    let p89 = lower(&tp, 0, &[(Rows, 256)], &d89).unwrap();
+    let p89 = low(&tp, 256, &d89);
     assert_pf_selected(&p89, "sm89/tp-r0");
     assert_eq!(entry_of(&p89, "picked_trellis_r2_pf_up"), "r2_pf_up_k2_f16");
     let (u2, d2) = ("trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16");
     let dk2 = r2_device(&sm120_plat(), u2, d2, true, Compute::Bf16, 4, 0);
-    for rows in [512u64, 2048] {
-        let pk2 = lower(&tp, 0, &[(Rows, rows)], &dk2).unwrap();
-        assert_pf_selected(&pk2, &format!("sm120/k2p5/rows={rows}"));
+    for r in [512, 2048] {
+        let pk2 = low(&tp, r, &dk2);
+        assert_pf_selected(&pk2, &format!("sm120/k2p5/rows={r}"));
+        let got =
+            ["prep", "up", "down"].map(|s| entry_of(&pk2, &format!("picked_trellis_r2_pf_{s}")));
         assert_eq!(
-            (
-                entry_of(&pk2, "picked_trellis_r2_pf_prep"),
-                entry_of(&pk2, "picked_trellis_r2_pf_up"),
-                entry_of(&pk2, "picked_trellis_r2_pf_down"),
-            ),
-            ("r2_pf_prep_f16", "r2_pf_up_k2_f16", "r2_pf_dn2_k2_f16"),
+            got,
+            ["r2_pf_prep_f16", "r2_pf_up_k2_f16", "r2_pf_dn2_k2_f16"]
         );
     }
     let mut ep_base = base.clone();
@@ -172,20 +174,39 @@ fn r2_ergo_shards() {
         }
     }
     let ep_rgm = shard4(&ep_base, MoeShard::Ep);
-    let mut ep_dev = r2_device(&sm120_plat(), f, f, true, Compute::Bf16, 4, 0);
-    let ep_def = lower(&ep_rgm, 0, &[(Rows, 256)], &ep_dev).unwrap();
+    let bdev = || r2_device(&sm120_plat(), f, f, true, Compute::Bf16, 4, 0);
+    let (rgm, dn) = ("rms_gather_mix", "picked_trellis_r2_pf_down");
+    let (mut ep_dev, mut dec, mut slow, mut unm) = (bdev(), bdev(), bdev(), ep_rgm.clone());
+    let ep_def = low(&ep_rgm, 256, &ep_dev);
+    assert!(names(&ep_def).contains(&rgm));
     ep_dev.knobs = pf_knobs(&[("skip_zero", 0)]);
-    let ep_nosz = lower(&ep_rgm, 0, &[(Rows, 256)], &ep_dev).unwrap();
+    let ep_nosz = low(&ep_rgm, 256, &ep_dev);
+    let (def_k, nosz) = (lkey(&ep_def, dn), lkey(&ep_nosz, dn));
     ep_dev.knobs = pf_knobs(&[("skip_zero", 1)]);
-    let ep_sz1 = lower(&ep_rgm, 0, &[(Rows, 256)], &ep_dev).unwrap();
-    let dn = "picked_trellis_r2_pf_down";
-    assert_ne!(lkey(&ep_def, dn), lkey(&ep_nosz, dn));
-    assert_eq!(lkey(&ep_def, dn), lkey(&ep_sz1, dn));
-    let load_def = find_step(&ep_def, dn).kernel.load(0).unwrap();
-    let load_nosz = find_step(&ep_nosz, dn).kernel.load(0).unwrap();
-    assert_eq!(load_def.written, (2 * 512 * 8192) as f64);
-    assert_eq!(load_nosz.written, (2 * 2048 * 8192) as f64);
-    assert_eq!(load_def.trip.fp8_flops, load_nosz.trip.fp8_flops);
+    assert!(def_k == lkey(&low(&ep_rgm, 256, &ep_dev), dn) && def_k != nosz);
+    let ld = find_step(&ep_def, dn).kernel.load(0).unwrap();
+    let ln = find_step(&ep_nosz, dn).kernel.load(0).unwrap();
+    assert_eq!((ld.written, ln.written), (8_388_608.0, 33_554_432.0));
+    assert_eq!(ld.trip.fp8_flops, ln.trip.fp8_flops);
+    dec.knobs.set("rms_gather_mix:cache_trips", 0).unwrap();
+    slow.fit([(find_step(&ep_def, rgm), 1e-1)]);
+    unm.regions.clear();
+    fn mix(t: &Tree, a: T) -> Option<Vec<Draft>> {
+        let mean = rules().into_iter().find(|r| r.name == "mean")?;
+        matches!(t.node(a).term, Term::Op(Op::Mix(_))).then(|| mean.propose.at(t, a))?
+    }
+    let mr = Rule::made(rgm, "t", mix as ProposeFn);
+    let mp = low(&ep_rgm, 256, &dec.clone().adding(mr).favoring(rgm));
+    assert_eq!((find_step(&mp, "mix").rule, lkey(&mp, dn)), (rgm, nosz));
+    for (g, d) in [
+        (&ep_rgm, bdev().without(rgm)),
+        (&ep_rgm, bdev().favoring("lane_norm")),
+        (&ep_rgm, dec),
+        (&ep_rgm, slow),
+        (&unm, ep_dev),
+    ] {
+        assert_eq!(lkey(&low(g, 256, &d), dn), nosz);
+    }
 }
 
 #[test]

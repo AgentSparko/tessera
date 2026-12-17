@@ -2,8 +2,9 @@
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics, Op, Output,
-    Parts, Port, Role, Row, Select, Shape as GShape, Stage, TensorType, View, shard_mode,
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics, Op,
+    Output, Parts, Port, Region, Role, Row, Select, Shape as GShape, Stage, TensorType, View,
+    name_region, shard_mode,
 };
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Knobs, Pins, Plan, Platform, ZoneKind};
@@ -126,19 +127,35 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
         cur = add_row(&mut g, Stage::Mul, vec![cur, sg], hid_ty.clone());
     }
     if c.with_tail {
+        let (x_in, gty) = (cur, f32t(&[&r, &tk]));
         let en_w = push_f32_weight(&mut g, &["expert_norm"], vec![ex.clone(), h.clone()]);
-        let en = push_node(&mut g, gather.clone(), vec![en_w, ids], hid_ty.clone());
-        let rms = add_row(&mut g, Stage::Rms { eps: 1e-6 }, vec![cur], hid_ty.clone());
-        g.nodes[rms.0 as usize].numerics = Some(Numerics::default());
-        let normed = add_row(&mut g, Stage::Mul, vec![rms, en], hid_ty);
-        let gty = f32t(&[&r, &tk]);
         inputs.push(Port {
             role: Role::Logits,
             ty: gty.clone(),
         });
         let gates = push_node(&mut g, input(2), vec![], gty);
+        let start = NodeId(g.nodes.len() as u32);
+        let rms = add_row(&mut g, Stage::Rms { eps: 1e-6 }, vec![x_in], hid_ty.clone());
+        g.nodes[rms.0 as usize].numerics = Some(Numerics::default());
+        let en = push_node(&mut g, gather.clone(), vec![en_w, ids], hid_ty.clone());
+        let normed = add_row(&mut g, Stage::Mul, vec![rms, en], hid_ty);
         cur = push_node(&mut g, Op::Mix(1), vec![normed, gates], f32t(&[&r, &h]));
         g.nodes[cur.0 as usize].numerics = Some(Numerics::default());
+        let end = NodeId(g.nodes.len() as u32);
+        let (mut r, p) = (
+            Region {
+                kind: Composite::Named,
+                start,
+                end,
+                inputs: g.reads(start, end),
+                outputs: vec![cur],
+                named: None,
+            },
+            [("x", x_in), ("table", en_w), ("ids", ids), ("gates", gates)],
+        );
+        let n = "rms_gather_mix";
+        name_region(&g, &mut r, n, &p, &["mix"], &[("eps", rms)], &[]).unwrap();
+        g.regions.push(r);
     }
     let mut outputs = vec![cur];
     if c.extra_relu_reader {
@@ -182,8 +199,18 @@ pub fn shard4(g: &Graph, mode: MoeShard) -> Graph {
         remap[i] = NodeId(nodes.len() as u32);
         nodes.push(n);
     }
-    for o in &mut g.entries[0].outputs {
-        o.node = remap[sub[o.node.0 as usize].0 as usize];
+    let map = |id: NodeId| remap[sub[id.0 as usize].0 as usize];
+    let pos = |e: NodeId| NodeId(keep[..e.0 as usize].iter().filter(|&&k| k).count() as u32);
+    g.entries[0]
+        .outputs
+        .iter_mut()
+        .for_each(|o| o.node = map(o.node));
+    for r in &mut g.regions {
+        (r.start, r.end) = (pos(r.start), pos(r.end));
+        r.inputs
+            .iter_mut()
+            .chain(&mut r.outputs)
+            .for_each(|n| *n = map(*n));
     }
     g.nodes = nodes;
     g
