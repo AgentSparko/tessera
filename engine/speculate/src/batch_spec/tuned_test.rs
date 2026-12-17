@@ -82,32 +82,21 @@ fn policy_sends_depth_probe() {
         draft_temp_cap_milli: 0,
         draft_off: false,
     };
-    let mut w = Writer(Vec::new());
-    sent.encode(&mut w);
-    assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(sent));
-    let capped = Policy {
-        gumbel: true,
-        draft_temp_cap_milli: 500,
-        ..sent
+    let trip = |p: Policy| {
+        let mut w = Writer(Vec::new());
+        p.encode(&mut w);
+        assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(p));
+        w.0.len()
     };
-    let mut wc = Writer(Vec::new());
-    capped.encode(&mut wc);
-    assert_eq!(Policy::decode(&mut Reader(&wc.0)), Some(capped));
-    assert_eq!(wc.0.len(), w.0.len() + 8);
-    let off = Policy {
-        draft_off: true,
-        ..capped
-    };
-    let mut wo = Writer(Vec::new());
-    off.encode(&mut wo);
-    assert_eq!(Policy::decode(&mut Reader(&wo.0)), Some(off));
-    let capped_pf = Policy {
-        prefill_rows: 32,
-        ..off
-    };
-    let mut wp = Writer(Vec::new());
-    capped_pf.encode(&mut wp);
-    assert_eq!(Policy::decode(&mut Reader(&wp.0)), Some(capped_pf));
+    let mut capped = sent;
+    (capped.gumbel, capped.draft_temp_cap_milli) = (true, 500);
+    assert_eq!(trip(capped), trip(sent) + 8);
+    let mut off = capped;
+    off.draft_off = true;
+    trip(off);
+    let mut pf = off;
+    pf.prefill_rows = 32;
+    trip(pf);
     let round = encode_round((9, 0), (&[1], &[]), (None, sent, &[], None));
     assert!(decode_told(&round, decode_round).unwrap().is_some());
     let spec = crate::spec_len::SpecLen::fixed(3).tuned(&|_, n| (n == "lp_scale").then_some(1450));

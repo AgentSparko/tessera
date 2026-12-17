@@ -402,7 +402,7 @@ impl EmitCtx<'_> {
 }
 
 /// Settles initial forced tokens before prompt prefill begins.
-pub fn settle_admitted(
+pub(crate) fn settle_admitted(
     request: &mut Request,
     sink: &mut Option<Sink>,
     max_ctx: usize,
@@ -472,7 +472,10 @@ pub struct GuidedSlot<'a> {
 }
 
 /// Builds a `GuidedBatch` from slot cursors and verify plans.
-pub fn batch_from_plans(slots: &[(u32, usize, u32)], plans: Vec<GuidedVerify>) -> GuidedBatch {
+pub(crate) fn batch_from_plans(
+    slots: &[(u32, usize, u32)],
+    plans: Vec<GuidedVerify>,
+) -> GuidedBatch {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(slots.len());
     let mut pick_rows = Vec::new();

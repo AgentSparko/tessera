@@ -38,23 +38,20 @@ fn run_guided_case(reqs: Vec<Request>) -> (bool, u64) {
 
 #[test]
 fn guided_records_timing() {
-    let p0 = [2u32, 5, 1, 4, 3];
-    let p1 = [4u32, 1, 6, 2, 7];
+    let (p0, p1) = ([2u32, 5, 1, 4, 3], [4u32, 1, 6, 2, 7]);
     let pen = Penalties {
         presence: 1.5,
         ..Default::default()
     };
-
-    // Single guided slot populates step timing and batch costs.
-    let mut solo = req(&p0, 20);
-    (solo.guide, solo.min_tokens) = (pen.guide(&p0), 16);
-    let (has_solo, obs_solo) = run_guided_case(vec![solo]);
+    let guided = || {
+        let mut g = req(&p0, 20);
+        (g.guide, g.min_tokens) = (pen.guide(&p0), 16);
+        g
+    };
+    // Lone guided slot, then guided beside plain.
+    let (has_solo, obs_solo) = run_guided_case(vec![guided()]);
     assert!(has_solo, "single guided slot must populate StepTiming");
     assert!(obs_solo > 0, "single guided slot must observe step cost");
-
-    // Mixed guided batch populates multi-slot adaptive step costs.
-    let mut g0 = req(&p0, 20);
-    (g0.guide, g0.min_tokens) = (pen.guide(&p0), 16);
-    let (_, obs_mixed) = run_guided_case(vec![g0, req(&p1, 20)]);
+    let (_, obs_mixed) = run_guided_case(vec![guided(), req(&p1, 20)]);
     assert!(obs_mixed > 0, "mixed guided batch must observe step cost");
 }

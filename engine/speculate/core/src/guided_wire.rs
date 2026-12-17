@@ -1,13 +1,11 @@
 //! Cross-rank sync wire for guided speculative decoding.
 
+use crate::guided::{GuidedBatch, GuidedSeq, GuidedVerify, batch_from_plans, settle_admitted};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::sample::plan::WalkPlan;
 use tessera_engine_hooks::{
     Allowed, Error, Head, Hooks, Reason, Request, Sink, decode_head, encode_head,
-};
-use tessera_speculate_core::guided::{
-    GuidedBatch, GuidedSeq, GuidedVerify, batch_from_plans, settle_admitted,
 };
 
 const ADMIT_TAG: u32 = 10;
@@ -18,7 +16,7 @@ const OUTCOME_TAG: u32 = 14;
 const PLAN_TAG: u32 = 15;
 
 /// Guided prefill outcome sent from rank 0 to followers.
-pub(crate) struct PrefillOut {
+pub struct PrefillOut {
     pub anchor: u32,
     pub emitted: usize,
     pub done: bool,
@@ -28,7 +26,7 @@ pub(crate) struct PrefillOut {
 }
 
 /// Guided verify outcome sent from rank 0 to followers.
-pub(crate) struct VerifyOutRow {
+pub struct VerifyOutRow {
     pub accepted: usize,
     pub bonus: u32,
     pub emitted: usize,
@@ -119,7 +117,7 @@ fn unpack_bools(r: &mut Reader, len: usize) -> Option<Vec<bool>> {
 }
 
 /// Syncs initial guided admission settlement across ranks.
-pub(crate) fn sync_admit_raw(
+pub fn sync_admit_raw(
     target: &mut dyn Hooks,
     lead: Option<(bool, usize, &[u32])>,
 ) -> Result<Option<(bool, usize, Vec<u32>)>, Error> {
@@ -149,10 +147,10 @@ pub(crate) fn sync_admit_raw(
 }
 
 /// Settled guide, sampler, counts, and optional early stop.
-pub(crate) type AdmittedGuide = (Option<GuidedSeq>, Sampler, usize, bool, Option<Reason>);
+pub type AdmittedGuide = (Option<GuidedSeq>, Sampler, usize, bool, Option<Reason>);
 
 /// Settles admitted guided request on lead and mirrors on followers.
-pub(crate) fn sync_admit(
+pub fn sync_admit(
     target: &mut dyn Hooks,
     guided: bool,
     request: &mut Request,
@@ -194,7 +192,7 @@ pub(crate) fn sync_admit(
 }
 
 /// Broadcasts optional device head from rank 0 to followers.
-pub(crate) fn sync_head(target: &mut dyn Hooks, head: Option<Head>) -> Result<Option<Head>, Error> {
+pub fn sync_head(target: &mut dyn Hooks, head: Option<Head>) -> Result<Option<Head>, Error> {
     let Some(bytes) = told_step(target, || {
         let mut w = Writer(Vec::new());
         w.u32(HEAD_TAG);
@@ -218,7 +216,7 @@ pub(crate) fn sync_head(target: &mut dyn Hooks, head: Option<Head>) -> Result<Op
 }
 
 /// Broadcasts guided prefill outcomes from rank 0 to followers.
-pub(crate) fn sync_prefill(
+pub fn sync_prefill(
     target: &mut dyn Hooks,
     outs: &[PrefillOut],
 ) -> Result<Option<Vec<PrefillOut>>, Error> {
@@ -266,7 +264,7 @@ pub(crate) fn sync_prefill(
 }
 
 /// Broadcasts packed guided verify plans and head from rank 0.
-pub(crate) fn sync_batch(
+pub fn sync_batch(
     target: &mut dyn Hooks,
     slots: &[(u32, usize, u32)],
     lead: Option<(GuidedBatch, Option<Head>)>,
@@ -316,7 +314,7 @@ pub(crate) fn sync_batch(
 }
 
 /// Broadcasts guided verify outcomes from rank 0 to followers.
-pub(crate) fn sync_outcomes(
+pub fn sync_outcomes(
     target: &mut dyn Hooks,
     outs: &[VerifyOutRow],
 ) -> Result<Option<Vec<VerifyOutRow>>, Error> {
@@ -370,7 +368,7 @@ pub(crate) fn sync_outcomes(
 }
 
 /// Broadcasts one solo verify plan and head from rank 0.
-pub(crate) fn sync_plan(
+fn sync_plan(
     target: &mut dyn Hooks,
     lead: Option<(WalkPlan, Option<Head>)>,
 ) -> Result<(WalkPlan, Option<Head>), Error> {
@@ -409,7 +407,7 @@ pub(crate) fn sync_plan(
 type SyncMany<T> = fn(&mut dyn Hooks, &[T]) -> Result<Option<Vec<T>>, Error>;
 
 /// Syncs one solo outcome between rank 0 and followers.
-pub(crate) fn sync_one<T>(
+pub fn sync_one<T>(
     target: &mut dyn Hooks,
     lead_out: Option<T>,
     sync: SyncMany<T>,
@@ -429,7 +427,7 @@ pub(crate) fn sync_one<T>(
 
 /// Builds a solo guided verify plan and optional device head.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solo_plan(
+pub fn solo_plan(
     target: &mut dyn Hooks,
     guided: Option<&GuidedSeq>,
     drafts: Option<&[u32]>,

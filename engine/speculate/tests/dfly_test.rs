@@ -7,7 +7,6 @@ use common::{
     req, two_place,
 };
 use std::sync::mpsc::channel;
-
 use tessera_engine::comm::Sockets;
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit, Weight};
 use tessera_engine_hooks::Hooks;
@@ -56,10 +55,6 @@ fn dfly_pair_win(
     )
 }
 
-fn small_dfly_pair() -> (Graph, Graph, Graph, dfly::DflyConfig) {
-    dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 1))
-}
-
 fn load_drafter(drafter: &mut DflyDrafter, weights: &[Weight]) {
     for (at, w) in weights.iter().enumerate() {
         drafter.load_weight(at as u32, w).unwrap();
@@ -87,7 +82,7 @@ fn collect_spec(spec: &mut DflySpeculate<'_>, max_tokens: usize) -> Vec<u32> {
 
 #[test]
 fn dfly_matches_target() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = small_dfly_pair();
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 1));
     let (target_w, dfly_w) = (float_weights(&plain_g, 7), float_weights(&dfly_g, 19));
     let (settings, recipe) = (Settings::default(), Recipe::default());
     let ref_toks = gen_ids(
@@ -171,13 +166,6 @@ fn dfly_self_ring_parity() {
     assert_eq!(collect_spec(&mut spec, steps), ref_toks);
 }
 
-fn ask(tokens: &[u32], max_tokens: usize, think: Option<ThinkLimit>) -> Request {
-    Request {
-        think,
-        ..req(tokens, max_tokens)
-    }
-}
-
 fn dfly_pair_evs(batch: &mut BatchDfly<'_>, requests: [Request; 2]) -> [Vec<Event>; 2] {
     let rxs = requests.map(|request| {
         let (tx, rx) = channel();
@@ -210,9 +198,12 @@ fn dfly_batch_matches_single() {
         budget: 0,
         inside: false,
     });
-    let limited = gen_ids(&mut base, ask(&p0, 8, think));
+    let ask = || Request {
+        think,
+        ..req(&p0, 8)
+    };
+    let limited = gen_ids(&mut base, ask());
     assert!(!limited.contains(&want0[0]), "{limited:?}");
-
     let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &target_w);
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     load_drafter(&mut drafter, &dfly_w);
@@ -220,7 +211,7 @@ fn dfly_batch_matches_single() {
     assert!(batch.reuse());
     let g = dfly_pair_evs(&mut batch, [req(&p0, 8), req(&p1, 8)]).map(|e| collect_ids(&e));
     assert_eq!(g, [want0.clone(), want1.clone()]);
-    let t = dfly_pair_evs(&mut batch, [ask(&p0, 8, think), req(&p1, 8)]).map(|e| collect_ids(&e));
+    let t = dfly_pair_evs(&mut batch, [ask(), req(&p1, 8)]).map(|e| collect_ids(&e));
     assert_eq!(t, [limited, want1.clone()]);
     let r = |(p, t, l): (&[u32], f32, usize)| {
         let mut q = req(p, 4);
@@ -251,10 +242,10 @@ fn dfly_batch_reuses() {
     let mut base = open_loaded(plain_g, 4096, &Recipe::default(), &settings, &target_w);
     let first = [1, 3, 5, 7, 9, 11];
     let ids = gen_ids(&mut base, req(&first, 12));
-    let mut asks = vec![(first.to_vec(), 12), (cat(&cat(&first, &ids), &[9]), 4)];
+    let mut asks = vec![(first.to_vec(), 12), ([&first[..], &ids, &[9]].concat(), 4)];
     let mut want = greedy_answers(&mut base, &asks);
     let cut = want[0][..5].to_vec();
-    let next = (cat(&cat(&first, &cut), &[9]), 4);
+    let next = ([&first[..], &cut, &[9]].concat(), 4);
     want.extend([cut, gen_ids(&mut base, req(&next.0, 4))]);
     asks.extend([(first.to_vec(), 12), next]);
     for (is_paged, recipe) in [(false, Recipe::default()), (true, paged())] {
@@ -303,7 +294,7 @@ fn dfly_batch_reuses() {
 
 #[test]
 fn dfly_batch_tp_matches() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = small_dfly_pair();
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 1));
     let (target_w, recipe, settings) = (float_weights(&plain_g, 7), paged(), host_settings());
     let (p0, p1) = ([1, 3, 5, 7, 9, 11], [2, 4, 6, 8]);
     let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, &target_w);
@@ -362,8 +353,4 @@ fn first_ev(evs: &[Event]) -> (u32, usize, Option<tessera_engine_hooks::TokenLog
         }
     }
     (collect_ids(evs)[0], lps.len(), lps.into_iter().next())
-}
-
-fn cat(a: &[u32], b: &[u32]) -> Vec<u32> {
-    [a, b].concat()
 }

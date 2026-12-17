@@ -52,7 +52,6 @@ fn headless_ple_tp_matches() {
     let mut baseline = open_target(&graphs[0], &base_t, 24, &host_settings());
     let prompts: &[(&[u32], usize)] = &[(&[2, 6, 1, 9], 7), (&[4, 1, 5, 3], 7), (&[8, 3, 7], 6)];
     let expected = greedy_answers(&mut baseline, prompts);
-
     let [[s0, s1], [c0, c1]] = loopback_links();
     let (graphs_f, ple_f) = (graphs.clone(), ple.clone());
     let follower = std::thread::spawn(move || {
@@ -63,7 +62,6 @@ fn headless_ple_tp_matches() {
             .follow()
             .unwrap();
     });
-
     let (mut target, mut drafter) = ranked_pair(&graphs, &ple, [s0, c0]);
     assert!(!target.stateful(), "direct host embed must stay stateless");
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
@@ -73,7 +71,6 @@ fn headless_ple_tp_matches() {
     drop(batch);
     target.dismiss().unwrap();
     follower.join().unwrap();
-
     for (evs, want) in got.iter().zip(&expected) {
         assert_eq!(&collect_ids(evs), want);
         assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));

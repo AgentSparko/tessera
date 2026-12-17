@@ -57,7 +57,6 @@ fn chunked_prefill_interleaves() {
     all0.extend(rx0.try_iter());
     assert_eq!(collect_ids(&all0), want_short);
     assert_eq!(collect_ids(&rx1.try_iter().collect::<Vec<_>>()), want_long);
-
     // Follow-up prompts reuse full and partial prefixes identically to baseline.
     for (prompt, min_kept) in [
         (&[1u32, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13][..], 8usize),
@@ -185,7 +184,6 @@ fn mtp_prefill_skips_head() {
     let (ns, nv) = has_head(Wants::NONE);
     let (bs, bv) = has_head(Wants::roles(&m1, 0, &[Role::Tokens, Role::Taps]));
     assert!(ns < bs && bv && !nv);
-
     // Non-final prefill chunks run zero head or argmax ops.
     let mut base = open_target(&g1, &tw, 24, &hs);
     let prompt = [1u32, 3, 5, 7, 2, 4, 6, 8];
@@ -209,7 +207,6 @@ fn mtp_prefill_skips_head() {
             assert_eq!(head_counts(&t_prof), (1, 1));
         }
     }
-
     let prompt2 = [8u32, 6, 4, 2, 7, 5, 3, 1];
     let (mut target2, mut drafter2) = (
         open_target(&g1, &tw, 24, &hs),
