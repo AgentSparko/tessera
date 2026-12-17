@@ -354,3 +354,62 @@ fn first_ev(evs: &[Event]) -> (u32, usize, Option<tessera_engine_hooks::TokenLog
     }
     (collect_ids(evs)[0], lps.len(), lps.into_iter().next())
 }
+
+#[test]
+fn dfly_prompt_lp() {
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2));
+    let (target_w, dfly_w) = (float_weights(&plain_g, 7), float_weights(&dfly_g, 19));
+    let (recipe, settings) = (paged(), Settings::default());
+    let prompt = [1, 3, 5, 7, 9, 11];
+    let mk = |max_tokens| Request {
+        logprobs: Some(1),
+        prompt_logprobs: Some(1),
+        ..req(&prompt, max_tokens)
+    };
+    let run = |batch: &mut BatchDfly<'_>, q: Request| {
+        let (tx, rx) = channel();
+        batch.submit(q, Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        rx.try_iter().collect::<Vec<_>>()
+    };
+    let plps = |evs: &[Event]| -> Vec<f32> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::PromptLogprobs(v) => Some(v.iter().map(|x| x.logprob)),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, &target_w);
+    let mut ref_batch = tessera_engine::Batch::new(&mut base, Box::new(tessera_engine::Fair));
+    let ref_evs: Vec<Vec<Event>> = [0, 1, 2]
+        .into_iter()
+        .map(|max| {
+            let (tx, rx) = channel();
+            ref_batch.submit(mk(max), Box::new(move |e| tx.send(e).is_ok()));
+            while ref_batch.step().unwrap() {}
+            rx.try_iter().collect()
+        })
+        .collect();
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &target_w);
+    let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
+    load_drafter(&mut drafter, &dfly_w);
+    let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
+    assert!(batch.reuse());
+    for (max, want) in [0, 1, 2].into_iter().zip(&ref_evs) {
+        let got = run(&mut batch, mk(max));
+        assert_eq!(collect_ids(&got), collect_ids(want));
+        assert_eq!(kept_count(&got), 0);
+        let (gp, wp) = (plps(&got), plps(want));
+        assert_eq!((gp.len(), wp.len()), (prompt.len() - 1, prompt.len() - 1));
+        for (g, w) in gp.iter().zip(&wp) {
+            assert!((g - w).abs() < 1e-4, "max={max} got {g} want {w}");
+        }
+        if max == 1 {
+            let after = run(&mut batch, req(&prompt, 4));
+            assert_eq!(kept_count(&after), 0);
+            assert_eq!(collect_ids(&after), gen_ids(&mut base, req(&prompt, 4)));
+        }
+    }
+}

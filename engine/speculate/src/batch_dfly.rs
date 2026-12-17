@@ -266,7 +266,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn feed(r: &mut BatchDfly<'a>, s: &Packed<i32>, taps: Option<&TapsBuf>) -> Res<()> {
-        let taps = taps.expect("DFly prefill always has taps");
+        let Some(taps) = taps else {
+            return Ok(());
+        };
         let end = s.pos0 + s.len;
         Self::save_snap(r, s.seq.slot, (end, s.seq.request.tokens.len()))?;
         if s.seq.request.tokens.len() <= r.core.max_ctx && s.len > 0 {
