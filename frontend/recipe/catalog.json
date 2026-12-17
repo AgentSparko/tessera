@@ -46,10 +46,11 @@
       "name": "embeddinggemma-2",
       "about": "EmbeddingGemma 2: one vector for each text, for search",
       "weights": {
-       "hf": "kindlingai/embeddinggemma-2-exlr8-mixed-k@ac98b5925dec74a5ab2f036feb7718d99f56f78f"
+       "hf": "kindlingai/embeddinggemma-2-exlr8-mixed-k@bcc16c7055a681ffc32a283345932359e11ff06c"
       },
       "serve": {
-       "task": "embed"
+       "task": "embed",
+       "manifest": "bit400"
       }
      },
      "needs": {

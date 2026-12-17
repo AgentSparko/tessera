@@ -35,6 +35,7 @@ fn encoder(
     dir: &Path,
     [seqs, max_tokens]: [u64; 2],
     _: bool,
+    manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Encoder> {
     let max_rows = max_tokens.max(16_384);
@@ -43,7 +44,7 @@ fn encoder(
     let text_graph = text_program::<Linear>(&cfg.text);
     let vis_graph = vision_program::<Linear>(&cfg.vision);
     let rules = repo("qwen3_vl").unwrap_or_default();
-    let offer = tessera_checkpoint::open(dir, None)?;
+    let offer = tessera_checkpoint::open(dir, manifest)?;
     // Warm cached slice inventory once before pulling weights.
     let _ = offer.slices();
     let tok_path = dir.join("tokenizer.json");

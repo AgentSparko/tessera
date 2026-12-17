@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 use tessera_tasks::Embedder;
 use tessera_tasks::api::{EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Image};
+use tessera_tasks::flow::Lower;
 use tessera_tasks::png;
 
 #[derive(Serialize)]
@@ -43,13 +44,24 @@ pub struct Bench {
 /// Embeds each text with the release in `model`.
 pub fn embed(
     model: &Path,
+    manifest: Option<&str>,
     texts: &Path,
     vectors: Option<&Path>,
     dimensions: Option<usize>,
 ) -> Result<Speed, Failure> {
     let settings = tessera_frontend_settings::read();
+    let lower = Lower {
+        manifest: manifest.map(str::to_string),
+        ..Lower::default()
+    };
     let start = Instant::now();
-    let mut embedder = Embedder::open(model, &settings, &Default::default(), &Default::default())?;
+    let mut embedder = Embedder::open_lower(
+        model,
+        &settings,
+        &Default::default(),
+        &lower,
+        &Default::default(),
+    )?;
     let load_s = start.elapsed().as_secs_f64();
     let texts: Vec<String> = serde_json::from_str(&std::fs::read_to_string(texts)?)?;
     let inputs: Vec<EmbedInput> = texts.iter().cloned().map(EmbedInput::Text).collect();
@@ -134,14 +146,25 @@ fn scenario_inputs(name: &str) -> Result<(Vec<EmbedInput>, usize), Failure> {
 /// Runs gr8-aligned embedding benchmark scenarios against `model`.
 pub fn bench(
     model: &Path,
+    manifest: Option<&str>,
     spec: &str,
     warmup: usize,
     iters: usize,
     dimensions: Option<usize>,
 ) -> Result<Bench, Failure> {
     let settings = tessera_frontend_settings::read();
+    let lower = Lower {
+        manifest: manifest.map(str::to_string),
+        ..Lower::default()
+    };
     let start = Instant::now();
-    let mut embedder = Embedder::open(model, &settings, &Default::default(), &Default::default())?;
+    let mut embedder = Embedder::open_lower(
+        model,
+        &settings,
+        &Default::default(),
+        &lower,
+        &Default::default(),
+    )?;
     let load_s = start.elapsed().as_secs_f64();
     let list = if spec == "all" {
         "b1_l64,b16_l256,b64_l256,mm_512,mm_4x512"

@@ -389,7 +389,7 @@ impl Embedder {
         // GPUs lack a fast kernel for listed keys.
         let padded = !gpu;
         let reading = progress.step("read model", Unit::Items, None);
-        let (shape, e) = encoder::open(dir, padded, config)?;
+        let (shape, e) = encoder::open(dir, padded, lower.manifest.as_deref(), config)?;
         reading.finish();
         let recipe = embed_recipe(lower, e.pins, gpu);
         let mut model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;

@@ -232,6 +232,7 @@ fn model(name: &str, fixture: &Path, n: u64) -> Result<Loaded, Box<dyn std::erro
                 &fixture.join("exlr8"),
                 [1, n],
                 false,
+                None,
                 &Default::default(),
             )
             .map_err(|e| e.to_string())?;

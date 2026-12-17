@@ -16,8 +16,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let c = config(&cut.dir, cut.sized(512), &Overrides::default())?;
     let (dir, layers) = (cut.dir.clone(), c.stack.layers);
+    let manifest = cut.manifest.map(str::to_string);
     Ok(Part::new(program::<Linear>(&c), move |g| {
-        weights(&dir, layers, g)
+        weights(&dir, layers, manifest.as_deref(), g)
     }))
 }
 
@@ -37,7 +38,12 @@ tessera_bundle_core::arch!(
 );
 
 /// The embedding model in `dir` at its own launch sizes.
-pub fn open(dir: &Path, padded: bool, overrides: &Overrides) -> Result<(Shape, Encoder)> {
+pub fn open(
+    dir: &Path,
+    padded: bool,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<(Shape, Encoder)> {
     let (_, arch) = read(dir, overrides)?;
     let embeds = arch.embed.as_ref();
     let embeds = embeds.ok_or_else(|| format!("{} is not an embedding model", arch.name))?;
@@ -46,7 +52,7 @@ pub fn open(dir: &Path, padded: bool, overrides: &Overrides) -> Result<(Shape, E
         None => embeds.shape,
     };
     let at = [shape.seqs as u64, shape.max_tokens as u64];
-    Ok((shape, (embeds.open)(dir, at, padded, overrides)?))
+    Ok((shape, (embeds.open)(dir, at, padded, manifest, overrides)?))
 }
 
 /// `shape`, if one launch holds a text of `max_tokens`.
@@ -70,6 +76,7 @@ pub fn encoder(
     dir: &Path,
     sizes: [u64; 2],
     padded: bool,
+    manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Encoder> {
     let config = config(dir, sizes, overrides)?;
@@ -77,7 +84,7 @@ pub fn encoder(
         true => batched::<Linear>(&config),
         false => program::<Linear>(&config),
     };
-    let (weights, pins) = weights(dir, config.stack.layers, &graph)?;
+    let (weights, pins) = weights(dir, config.stack.layers, manifest, &graph)?;
     let tokenizer = Hf::open(&dir.join("tokenizer.json"))?;
     Ok(Encoder {
         graph,
@@ -95,8 +102,13 @@ pub fn config(dir: &Path, [seqs, context]: [u64; 2], overrides: &Overrides) -> R
 }
 
 /// The weights and storage pins `graph` reads from `dir`.
-pub fn weights(dir: &Path, layers: u64, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
+pub fn weights(
+    dir: &Path,
+    layers: u64,
+    manifest: Option<&str>,
+    graph: &Graph,
+) -> Result<(Vec<Weight>, Pins)> {
     let rules = repo("eg2").unwrap_or_default();
-    let offer = tessera_checkpoint::open(dir, None)?;
+    let offer = tessera_checkpoint::open(dir, manifest)?;
     pull(graph, offer.as_ref(), layers, &[&rules])
 }

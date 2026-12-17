@@ -457,11 +457,14 @@ pub struct Shape {
     pub rows: usize,
 }
 
+/// Opens an embedding tower at `[seqs, max_tokens]`, plain or padded.
+pub type OpenEmbed = fn(&Path, [u64; 2], bool, Option<&str>, &Overrides) -> Result<Encoder>;
+
 /// An embedding model's launch sizes and text tower.
 pub struct Embeds {
     pub shape: Shape,
     /// The tower at `[seqs, max_tokens]`, plain or padded.
-    pub open: fn(&Path, [u64; 2], bool, &Overrides) -> Result<Encoder>,
+    pub open: OpenEmbed,
 }
 
 /// Vision tower graph, weights, and preprocessing bounds.

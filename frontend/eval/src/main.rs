@@ -387,14 +387,23 @@ fn main() -> ExitCode {
         .map(|b| serde_json::to_string_pretty(&b))
     } else {
         match (&args.embed, &args.embed_bench) {
-            (Some(texts), _) => {
-                embed::embed(&args.model, texts, args.vectors.as_deref(), args.dimensions)
-                    .map(|s| serde_json::to_string_pretty(&s))
-            }
-            (None, Some(spec)) => {
-                embed::bench(&args.model, spec, args.warmup, args.iters, args.dimensions)
-                    .map(|b| serde_json::to_string_pretty(&b))
-            }
+            (Some(texts), _) => embed::embed(
+                &args.model,
+                args.manifest.as_deref(),
+                texts,
+                args.vectors.as_deref(),
+                args.dimensions,
+            )
+            .map(|s| serde_json::to_string_pretty(&s)),
+            (None, Some(spec)) => embed::bench(
+                &args.model,
+                args.manifest.as_deref(),
+                spec,
+                args.warmup,
+                args.iters,
+                args.dimensions,
+            )
+            .map(|b| serde_json::to_string_pretty(&b)),
             (None, None) => match &args.forward {
                 Some(texts) => {
                     forward::forward(&args.model, texts).map(|p| serde_json::to_string_pretty(&p))

@@ -1,6 +1,6 @@
 //! Text vectors from an embedding model.
 
-use super::{Entry, Load, Pick};
+use super::{Entry, Flag, Load, Pick};
 use std::sync::Arc;
 use tessera_engine::Settings;
 use tessera_tasks::Threaded;
@@ -9,7 +9,7 @@ use tessera_tasks::api::Embed;
 super::entry!(Entry {
     task: "embed",
     pick: Pick::Plain,
-    flags: &[],
+    flags: &[Flag::text("--manifest", "<name>")],
     open,
 });
 
