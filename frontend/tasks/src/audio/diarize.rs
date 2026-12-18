@@ -110,14 +110,8 @@ fn parse_bool(raw: &str, field: &'static str) -> Result<bool, TranscribeError> {
     }
 }
 
-fn parse_temp(raw: &str) -> Result<f32, TranscribeError> {
-    match raw.parse::<f32>() {
-        Ok(t) if t.is_finite() && t >= 0.0 => Ok(t),
-        _ => Err(TranscribeError::bad(
-            "temperature must be non-negative",
-            "temperature",
-        )),
-    }
+fn bad_temp() -> TranscribeError {
+    TranscribeError::bad("temperature must be non-negative", "temperature")
 }
 
 fn check_format(fmt: &str) -> Result<(), TranscribeError> {
@@ -141,7 +135,7 @@ fn validate_form(form: &AudioForm) -> Result<(), TranscribeError> {
         return fail("min_speakers cannot exceed max_speakers", "min_speakers");
     }
     if !form.temperature.is_finite() || form.temperature < 0.0 {
-        return fail("temperature must be non-negative", "temperature");
+        return Err(bad_temp());
     }
     Ok(())
 }
@@ -168,7 +162,7 @@ pub(crate) fn parse_form(content_type: &str, body: &[u8]) -> Result<AudioForm, T
             ("min_speakers", Some(s)) => f.min_speakers = Some(parse_speakers(&s, "min_speakers")?),
             ("max_speakers", Some(s)) => f.max_speakers = Some(parse_speakers(&s, "max_speakers")?),
             ("response_format", v) => f.response_format = v.or(f.response_format.take()),
-            ("temperature", Some(s)) => f.temperature = parse_temp(&s)?,
+            ("temperature", Some(s)) => f.temperature = s.parse().map_err(|_| bad_temp())?,
             ("timestamps", Some(s)) => f.timestamps = parse_bool(&s, "timestamps")?,
             ("diarize", Some(s)) => f.diarize = parse_bool(&s, "diarize")?,
             ("timestamp_granularities[]" | "timestamp_granularities", Some(s))
@@ -200,8 +194,6 @@ pub(crate) fn diarize_audio(
         .diarize
         .as_ref()
         .ok_or_else(|| TranscribeError::err(404, "the model does not diarize audio"))?;
-    check_format(format)?;
-    validate_form(form)?;
     let started = Instant::now();
     let (pcm_16k, duration) = form.pcm()?;
     let req = DiarizeRequest {
@@ -229,6 +221,7 @@ pub(crate) fn run_diarize(
     form: &AudioForm,
     format: &str,
 ) -> Result<AudioBody, TranscribeError> {
+    check_format(format)?;
     let out = diarize_audio(model, form, format)?;
     format_diarize(&out, format, &model.info.name, form.filename.as_deref())
 }
