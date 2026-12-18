@@ -846,6 +846,14 @@ pub fn vocab_file(dir: &Path) -> Option<(&'static str, PathBuf)> {
     None
 }
 
+/// Hub folder for snapshots that hold only tensor headers.
+pub const HEADERS_DIR: &str = "hf-headers";
+
+/// Whether `dir` is a header-only hub snapshot.
+pub fn is_headers(dir: &Path) -> bool {
+    dir.components().any(|c| c.as_os_str() == HEADERS_DIR)
+}
+
 /// Verifies `path` exists and matches lowercase hex `expected` SHA-256.
 pub fn verify_sha256(path: &Path, expected: &str, sidecar: Option<&Path>) -> Result<(), Error> {
     if !path.is_file() {

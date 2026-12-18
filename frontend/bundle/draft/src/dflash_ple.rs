@@ -306,10 +306,16 @@ pub(crate) fn resolve_target_vocab(
         )
         .into());
     };
-    let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
-    tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
-        .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
+    // Header-only snapshots skip content hashes.
+    if !tessera_exlr8::is_headers(target_dir) {
+        let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
+        tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
+            .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
+    }
     let override_path = draft_dir.join(&tv.file);
+    if tessera_exlr8::is_headers(draft_dir) && override_path.is_file() {
+        return Ok(override_path);
+    }
     let first = tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None);
     if first.is_ok() {
         return Ok(override_path);

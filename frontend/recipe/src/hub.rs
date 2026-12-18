@@ -539,7 +539,10 @@ pub(crate) fn snapshot(
     // Apart, so header files never pass as whole.
     let dir = match files {
         Files::Whole => dir,
-        Files::Headers => cache.join("hf-headers").join(repo).join(commit),
+        Files::Headers => cache
+            .join(tessera_exlr8::HEADERS_DIR)
+            .join(repo)
+            .join(commit),
     };
     let done = dir.join(if skips { &partial } else { &marker });
     if have(&dir) {
