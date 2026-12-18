@@ -1,12 +1,13 @@
 //! HTTP request decoding and JSON rendering for `POST /v1/detect`.
 
-use crate::api::{DetectRequest, Model};
-use crate::vision::decode_uri;
+use crate::wire::{Refusal, bad, refuse};
 use serde_json::{Value, json};
 use std::time::Instant;
 use tessera_engine::metrics::enter_request;
 use tessera_http::form::multipart_parts;
 use tessera_http::pct_bytes;
+use tessera_tasks::api::{DetectRequest, Model, Refused};
+use tessera_tasks::vision::decode_uri;
 
 tessera_engine::metric!(
     DETECT_SECONDS = "tessera:detect_request_seconds",
@@ -17,30 +18,6 @@ tessera_engine::metric!(
     ]
 );
 
-/// HTTP error returned by `handle_detect`.
-#[derive(Debug)]
-pub struct DetectError {
-    pub status: u16,
-    pub message: String,
-    pub field: Option<&'static str>,
-}
-
-fn bad(message: impl Into<String>, field: &'static str) -> DetectError {
-    DetectError {
-        status: 400,
-        message: message.into(),
-        field: Some(field),
-    }
-}
-
-fn refuse(status: u16, message: impl Into<String>) -> DetectError {
-    DetectError {
-        status,
-        message: message.into(),
-        field: None,
-    }
-}
-
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -48,14 +25,14 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
-fn check_unit(val: f32, field: &'static str) -> Result<f32, DetectError> {
+fn check_unit(val: f32, field: &'static str) -> Result<f32, Refusal> {
     if !val.is_finite() || !(0.0..=1.0).contains(&val) {
         return Err(bad(format!("{field} must be in [0, 1]"), field));
     }
     Ok(val)
 }
 
-fn parse_unit(raw: &str, field: &'static str) -> Result<f32, DetectError> {
+fn parse_unit(raw: &str, field: &'static str) -> Result<f32, Refusal> {
     let val: f32 = raw
         .trim()
         .parse()
@@ -63,7 +40,7 @@ fn parse_unit(raw: &str, field: &'static str) -> Result<f32, DetectError> {
     check_unit(val, field)
 }
 
-fn parse_pos(raw: &str, field: &'static str) -> Result<usize, DetectError> {
+fn parse_pos(raw: &str, field: &'static str) -> Result<usize, Refusal> {
     let n: usize = raw
         .trim()
         .parse()
@@ -74,17 +51,11 @@ fn parse_pos(raw: &str, field: &'static str) -> Result<usize, DetectError> {
     Ok(n)
 }
 
-fn check_imgsz(n: usize) -> Result<usize, DetectError> {
-    if n == 0 || !n.is_multiple_of(32) || n as u64 > super::MAX_IMGSZ {
-        return Err(bad(
-            format!(
-                "imgsz must be a multiple of 32 between 32 and {}",
-                super::MAX_IMGSZ
-            ),
-            "imgsz",
-        ));
+fn check_imgsz(n: usize) -> Result<usize, Refusal> {
+    match tessera_tasks::detect::check_imgsz(n as u64) {
+        Ok(_) => Ok(n),
+        Err(why) => Err(bad(why.0, why.1)),
     }
-    Ok(n)
 }
 
 fn split_csv(raw: &str) -> Option<Vec<String>> {
@@ -96,7 +67,7 @@ fn split_csv(raw: &str) -> Option<Vec<String>> {
     (!list.is_empty()).then_some(list)
 }
 
-fn apply_query(query: &str, out: &mut DetectRequest) -> Result<(), DetectError> {
+fn apply_query(query: &str, out: &mut DetectRequest) -> Result<(), Refusal> {
     if let Some(v) = query_param(query, "conf") {
         out.conf = parse_unit(&v, "conf")?;
     }
@@ -115,7 +86,7 @@ fn apply_query(query: &str, out: &mut DetectRequest) -> Result<(), DetectError> 
     Ok(())
 }
 
-fn parse_multipart(ct: &str, query: &str, body: &[u8]) -> Result<DetectRequest, DetectError> {
+fn parse_multipart(ct: &str, query: &str, body: &[u8]) -> Result<DetectRequest, Refusal> {
     let parts = multipart_parts(ct, body).map_err(|e| bad(e, "file"))?;
     let mut out = DetectRequest::new(Vec::new());
     apply_query(query, &mut out)?;
@@ -161,7 +132,7 @@ fn parse_multipart(ct: &str, query: &str, body: &[u8]) -> Result<DetectRequest, 
     Ok(out)
 }
 
-fn parse_json(query: &str, body: &[u8]) -> Result<DetectRequest, DetectError> {
+fn parse_json(query: &str, body: &[u8]) -> Result<DetectRequest, Refusal> {
     let obj = serde_json::from_slice::<Value>(body)
         .map_err(|e| bad(e.to_string(), "body"))?
         .as_object()
@@ -238,7 +209,7 @@ fn parse_request(
     content_type: Option<&str>,
     query: &str,
     body: &[u8],
-) -> Result<DetectRequest, DetectError> {
+) -> Result<DetectRequest, Refusal> {
     let ct = content_type.unwrap_or_default();
     let lower = ct.to_ascii_lowercase();
     if lower.starts_with("multipart/form-data") {
@@ -256,20 +227,23 @@ fn parse_request(
 }
 
 /// Parses and executes one `POST /v1/detect` request, returning JSON bytes.
-pub fn handle_detect(
+pub(crate) fn handle_detect(
     model: &Model,
     content_type: Option<&str>,
     query: &str,
     body: &[u8],
-) -> Result<Vec<u8>, DetectError> {
+) -> Result<Vec<u8>, Refusal> {
     let detect = model
         .detect
         .as_ref()
-        .ok_or_else(|| refuse(404, "the model does not run object detection"))?;
+        .ok_or_else(|| refuse(404, "the model does not run object detection", None))?;
     let req = parse_request(content_type, query, body)?;
     let started = Instant::now();
     let _running = enter_request(0, true);
     let res = detect.detect(&req).map_err(|e| {
+        if let Some(why) = e.downcast_ref::<Refused>() {
+            return bad(why.0.clone(), why.1);
+        }
         let msg = e.to_string();
         if msg.contains("unknown class")
             || msg.contains("too many classes")
@@ -278,10 +252,8 @@ pub fn handle_detect(
             bad(msg, "classes")
         } else if msg.contains("decode image") || msg.contains("zero dimension") {
             bad(msg, "image")
-        } else if msg.contains("imgsz") {
-            bad(msg, "imgsz")
         } else {
-            refuse(500, msg)
+            refuse(500, msg, None)
         }
     })?;
     drop(_running);
@@ -295,5 +267,5 @@ pub fn handle_detect(
         "detections": res.detections,
         "timing_ms": res.timing_ms,
     });
-    serde_json::to_vec(&payload).map_err(|e| refuse(500, format!("encode detect: {e}")))
+    serde_json::to_vec(&payload).map_err(|e| refuse(500, format!("encode detect: {e}"), None))
 }

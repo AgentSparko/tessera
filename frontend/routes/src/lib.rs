@@ -7,6 +7,9 @@ mod audio;
 mod decide;
 #[cfg(test)]
 mod decide_test;
+mod detect;
+#[cfg(test)]
+mod detect_test;
 mod echo;
 #[cfg(test)]
 mod echo_test;

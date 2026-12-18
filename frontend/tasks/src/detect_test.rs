@@ -1,64 +1,11 @@
-use crate::api::{
-    BoundingBox, Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection, Image,
-    Info, Model,
-};
-use crate::audio::audio_test::multipart;
 use crate::detect::codec::{
     EmbedCache, ExtraKpts, LetterboxScratch, decode_full, decode_keypoints, default_labels,
     letterbox_rgb, letterbox_rgb_into, resolve_classes, scale_box,
 };
-use crate::detect::{PixelPool, evict_pixels, handle_detect, return_pixels, take_pixels};
+use crate::detect::{PixelPool, evict_pixels, return_pixels, take_pixels};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tessera_http::base64;
-
-struct MockDetect;
-
-impl Detect for MockDetect {
-    fn info(&self) -> DetectInfo {
-        DetectInfo {
-            task: "detect",
-            image_size: 640,
-            classes: vec!["person".into(), "bus".into()],
-        }
-    }
-
-    fn detect(&self, req: &DetectRequest) -> Result<DetectResult, crate::Error> {
-        let img = tessera_engine::codec::decode_image(&req.image)?;
-        Ok(DetectResult {
-            width: img.width,
-            height: img.height,
-            detections: vec![Detection {
-                label: "person".into(),
-                class_id: 0,
-                confidence: req.conf,
-                bbox: BoundingBox {
-                    x1: 1.0,
-                    y1: 2.0,
-                    x2: 3.0,
-                    y2: 4.0,
-                },
-                keypoints: None,
-            }],
-            timing_ms: DetectTiming::default(),
-        })
-    }
-}
-
-fn mock_model(with_detect: bool) -> Model {
-    let d: Arc<dyn Detect> = Arc::new(MockDetect);
-    let info = Info {
-        name: "yolo26n".into(),
-        context: 0,
-    };
-    let detect = with_detect.then_some(d);
-    Model {
-        info,
-        detect,
-        ..crate::audio::audio_test::stub_model(None)
-    }
-}
 
 #[test]
 fn letterbox_pads() {
@@ -196,64 +143,6 @@ fn end2end_topk() {
     let ag = dec(None, true, Some(ek));
     assert_eq!((ag.len(), ag[0].class_id), (1, 5));
     assert!(ag[0].keypoints.as_ref().unwrap()[0][2] > 0.88);
-}
-
-#[test]
-fn detect_http() {
-    let m = mock_model(true);
-    let png = crate::png::encode(&Image {
-        width: 4,
-        height: 4,
-        rgba: vec![128u8; 4 * 4 * 4],
-    });
-
-    // Raw bytes + query params.
-    let raw = handle_detect(&m, Some("image/png"), "conf=0.4&image_size=640", &png).unwrap();
-    let got: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(
-        (
-            got["image"]["width"].as_u64(),
-            got["image"]["height"].as_u64()
-        ),
-        (Some(4), Some(4))
-    );
-    assert_eq!(got["detections"][0]["label"], "person");
-
-    // JSON data URI payload with classes and null optionals.
-    let jbody = serde_json::to_vec(&json!({
-        "image": format!("data:image/png;base64,{}", base64(&png)),
-        "conf": null, "iou": null, "max_det": null, "imgsz": null,
-        "image_size": 640, "classes": ["person", 5],
-    }))
-    .unwrap();
-    let raw = handle_detect(&m, Some("application/json"), "", &jbody).unwrap();
-    let got: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(got["model"].as_str(), Some("yolo26n"));
-
-    // Multipart form payload.
-    let (kind, mp) = multipart(&[("file", Some("a.png"), &png), ("conf", None, b"0.5")]);
-    let raw = handle_detect(&m, Some(&kind), "", &mp).unwrap();
-    let got: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(got["detections"].as_array().unwrap().len(), 1);
-
-    let nbody = format!(
-        r#"{{"image":"{}","conf":null,"iou":null,"max_det":null,"imgsz":null,"image_size":640,"classes":null}}"#,
-        base64(&png)
-    );
-    assert!(handle_detect(&m, Some("application/json"), "", nbody.as_bytes()).is_ok());
-    let st = |md, q| {
-        handle_detect(md, Some("image/png"), q, &png)
-            .unwrap_err()
-            .status
-    };
-    assert_eq!(
-        (
-            st(&m, "conf=2.0"),
-            st(&m, "imgsz=4096"),
-            st(&mock_model(false), "")
-        ),
-        (400, 400, 404)
-    );
 }
 
 #[test]

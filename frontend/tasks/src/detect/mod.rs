@@ -1,18 +1,16 @@
 //! YOLO26 object detection, pose, and open-vocab runner and server worker.
 
 pub(crate) mod codec;
-mod http;
 
 use crate::Error;
 use crate::api::{
-    Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection, Tokens,
+    Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection, Refused, Tokens,
 };
 use crate::vision::decode_image;
 use codec::{
     FusedLevels, LetterboxMeta, LetterboxScratch, PromptBank, SharedBank, check_classes,
     clean_labels, decode_full, default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
 };
-pub use http::handle_detect;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -527,6 +525,15 @@ enum DetectMode {
 
 /// Maximum allowed dynamic detection resolution in pixels.
 pub(crate) const MAX_IMGSZ: u64 = 2048;
+
+/// `n` if it is a multiple of 32 in 32..=`MAX_IMGSZ`.
+pub fn check_imgsz(n: u64) -> Result<u64, Refused> {
+    if n == 0 || !n.is_multiple_of(32) || n > MAX_IMGSZ {
+        let why = format!("imgsz {n} must be a multiple of 32 in 32..={MAX_IMGSZ}");
+        return Err(Refused(why, "imgsz"));
+    }
+    Ok(n)
+}
 /// Maximum number of non-default resolution runners cached concurrently.
 const MAX_DYNAMIC_RUNNERS: usize = 2;
 /// Maximum pooled pixel buffers per resolution.
@@ -578,11 +585,7 @@ impl Detector {
         settings: &Settings,
         progress: &Progress,
     ) -> Result<Self, String> {
-        if image_size == 0 || !image_size.is_multiple_of(32) || image_size as u64 > MAX_IMGSZ {
-            return Err(format!(
-                "--image-size {image_size} must be a multiple of 32 in 32..={MAX_IMGSZ}"
-            ));
-        }
+        check_imgsz(image_size as u64).map_err(|why| format!("--image-size: {why}"))?;
         let max_batch = if settings.gpu().is_some() {
             DEFAULT_GPU_MAX_BATCH
         } else {
@@ -760,10 +763,7 @@ impl Detect for Detector {
     }
 
     fn detect(&self, req: &DetectRequest) -> Result<DetectResult, Error> {
-        let sz = req.imgsz.map(|n| n as u64).unwrap_or(self.default_sz);
-        if sz == 0 || !sz.is_multiple_of(32) || sz > MAX_IMGSZ {
-            return Err(format!("imgsz {sz} must be a multiple of 32 in 32..={MAX_IMGSZ}").into());
-        }
+        let sz = check_imgsz(req.imgsz.map(|n| n as u64).unwrap_or(self.default_sz))?;
         let filter = match self.mode {
             DetectMode::Detect { .. } | DetectMode::Pose { .. } => {
                 resolve_classes(req.classes.as_deref(), &self.info.classes).map_err(Error::from)?

@@ -1,5 +1,6 @@
 //! Mocks of each trait, and a client for the routes.
 mod chat;
+mod detect;
 mod embed;
 mod generator;
 mod image;
@@ -8,6 +9,7 @@ use crate::http::{Body, Request, Response};
 use crate::responses::MemoryStore;
 use crate::{Fault, Model, Models, Slot, route};
 pub(crate) use chat::MockChat;
+use detect::MockDetect;
 use embed::MockEmbed;
 pub use generator::MockGenerator;
 pub use generator::{done, token};
@@ -47,6 +49,7 @@ pub fn loaded_as(generator: &Arc<MockGenerator>, change: impl FnOnce(&mut Model)
 fn model(generator: &Arc<MockGenerator>, strict: bool, response: Option<ResponseParser>) -> Model {
     let mut m = on_chat(Arc::new(MockChat { response }), generator.clone());
     m.info.context = 16;
+    m.detect = Some(Arc::new(MockDetect));
     m.embed = Some(Arc::new(MockEmbed));
     m.image = Some(Arc::new(MockImage));
     m.score = Some(generator.clone());

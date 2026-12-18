@@ -36,13 +36,8 @@ fn video(slot: &Slot, req: &crate::http::Request) -> Response {
 
 fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
     crate::with_model(slot, |m| {
-        let out = tessera_tasks::detect::handle_detect(
-            m,
-            req.header("content-type"),
-            &req.query,
-            &req.body,
-        )
-        .map_err(|e| refuse(e.status, e.message, e.field))?;
+        let ct = req.header("content-type");
+        let out = crate::detect::handle_detect(m, ct, &req.query, &req.body)?;
         Ok(crate::full("application/json", out))
     })
     .unwrap_or_else(Into::into)
