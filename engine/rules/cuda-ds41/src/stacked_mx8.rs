@@ -9,6 +9,8 @@ use tessera_lower::{
 };
 
 const KERNEL: &str = include_str!("stacked_mx8.cu");
+const TC16_CUH: &str = include_str!("stacked_mx8_tc16.cuh");
+const SMX8_LOCAL: &[(&str, &str)] = &[("stacked_mx8_tc16.cuh", TC16_CUH)];
 const WARPS: usize = 8;
 const THREADS: usize = 256;
 const TC32_THREADS: usize = 128;
@@ -19,7 +21,7 @@ const TC128_SMEM: usize = 38_016;
 
 tessera_device::device_module!(
     smx8_source,
-    smx8_source_with = Cuda("ds41_stacked_mx8.cu", KERNEL)
+    smx8_source_with = Cuda("ds41_stacked_mx8.cu", KERNEL, SMX8_LOCAL)
 );
 
 tessera_lower::knob_table! {
@@ -30,6 +32,7 @@ tessera_lower::knob_table! {
     tc_min_rows = 5, chip "sm_121";
     tc32_max_rows = 32, knob 0..=128;
     tc128_min_rows = 128, knob 16..=8192;
+    tc16_splits, knob 1..=8, unset;
     min_blocks, knob 1..=16, unset;
     tc32_min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
@@ -53,7 +56,7 @@ tessera_lower::knob_table! {
     load = smx8_load,
     load_key = load_key((
         (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
-        (self.x_stride, self.o_stride, self.tc_tile, self.min_blocks, self.x_bf16, self.y_bf16, self.early),
+        (self.x_stride, self.o_stride, self.tc_tile, self.ks, self.min_blocks, self.x_bf16, self.y_bf16, self.early),
     )),
     pdl,
     unproven,
@@ -70,6 +73,7 @@ struct StackedMx8 {
     x_stride: [usize; 2],
     o_stride: [usize; 2],
     tc_tile: u8,
+    ks: u8,
     min_blocks: Option<u32>,
     x_bf16: bool,
     y_bf16: bool,
@@ -98,10 +102,18 @@ fn smx8_needs(k: &StackedMx8) -> Needs {
             mxfp8_tile: true,
             ..needs(Backend::Cuda, TC32_SMEM, TC32_THREADS)
         },
-        16 => Needs {
-            mxfp8_tile: true,
-            ..needs(Backend::Cuda, TC16_SMEM, TC32_THREADS)
-        },
+        16 => {
+            let ks = usize::from(k.ks);
+            let smem = if ks > 1 {
+                if ks == k.k / 512 { 8_976 } else { 17_936 }
+            } else {
+                TC16_SMEM
+            };
+            Needs {
+                mxfp8_tile: true,
+                ..needs(Backend::Cuda, smem, TC32_THREADS)
+            }
+        }
         _ => needs(Backend::Cuda, WARPS * 544, THREADS),
     }
 }
@@ -112,10 +124,11 @@ fn smx8_source_for(k: &StackedMx8) -> Source {
         64 => ("ds41_stacked_mx8_tc64", "DS41_SMX8_TC_BLK"),
         32 => ("ds41_stacked_mx8_tc32", "DS41_SMX8_TC32_BLK"),
         16 => (
-            if k.rows <= 8 {
-                "ds41_stacked_mx8_tc8"
-            } else {
-                "ds41_stacked_mx8_tc16"
+            match (k.ks > 1, k.rows <= 8) {
+                (false, true) => "ds41_stacked_mx8_tc8",
+                (false, false) => "ds41_stacked_mx8_tc16",
+                (true, true) => "ds41_stacked_mx8_sk8",
+                (true, false) => "ds41_stacked_mx8_sk16",
             },
             "DS41_SMX8_TC16_BLK",
         ),
@@ -137,6 +150,9 @@ fn smx8_source_for(k: &StackedMx8) -> Source {
     if k.early {
         base.push(("DS41_SMX8_EARLY", 1));
     }
+    if k.ks > 1 && usize::from(k.ks) == k.k / 512 {
+        base.push(("DS41_SMX8_ONE_CHUNK", 1));
+    }
     let defs = io_defs(base, k.x_bf16, k.y_bf16, false);
     smx8_source_with(entry, defs)
 }
@@ -152,11 +168,16 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
             fresh: 1.0,
             ..Ops::default()
         };
+        let ks = if k.tc_tile == 16 {
+            usize::from(k.ks)
+        } else {
+            1
+        };
         let step_k = if k.tc_tile == 16 { 512.0 } else { 128.0 };
         (
-            (k.n / 16) * k.batches * rtiles,
+            (k.n / 16) * k.batches * rtiles * ks,
             TC32_THREADS,
-            k.k as f64 / step_k,
+            (k.k as f64 / step_k) / ks as f64,
             ops,
             1024.0,
         )
@@ -193,13 +214,22 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
             512.0,
         )
     };
+    let (mut reads, mut written) = (
+        vec![w_bytes as f64, x_bytes as f64],
+        (elem(k.y_bf16) * k.len) as f64,
+    );
+    if k.ks > 1 {
+        let sk_bytes = (4 * usize::from(k.ks) * k.len) as f64;
+        reads.push(sk_bytes);
+        written += sk_bytes;
+    }
     Some(Load {
         threads: groups * group,
         group,
         trips,
         trip,
-        reads: vec![w_bytes as f64, x_bytes as f64],
-        written: (elem(k.y_bf16) * k.len) as f64,
+        reads,
+        written,
         flight,
         ..Load::default()
     })
@@ -210,7 +240,7 @@ fn smx8_launches(k: &StackedMx8, step: &Step) -> Vec<Launch> {
     let dims = [k.rows, k.n, k.k, k.block, k.first, k.step, xb, xr, ob, or];
     let bn = k.batches * k.n;
     let (across, down, thr) = if k.tc_tile == 16 {
-        (k.n / 16, k.batches, TC32_THREADS)
+        ((k.n / 16) * usize::from(k.ks), k.batches, TC32_THREADS)
     } else if k.tc_tile == 32 {
         (k.n / 16, k.batches * k.rows.div_ceil(32), TC32_THREADS)
     } else if k.tc_tile > 0 {
@@ -222,6 +252,13 @@ fn smx8_launches(k: &StackedMx8, step: &Step) -> Vec<Launch> {
     let mut args = vec![step.read(0), step.read(1), step.out()];
     args.push(Arg::count(if k.tc_tile > 0 { k.batches } else { bn }));
     args.extend(dims.map(Arg::count));
+    if k.ks > 1 {
+        args.extend([
+            Arg::count(usize::from(k.ks)),
+            step.out_at(1),
+            step.out_at(2),
+        ]);
+    }
     vec![Launch {
         args,
         shape: Shape::grid((across, down), thr),
@@ -341,6 +378,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     .map(|v| v as u32);
     let len = batches * rows * n;
+    let nchunks = k / 512;
+    let want_ks = if tc_tile == 16 && nchunks > 1 {
+        tune.tc16_splits().unwrap_or(1).clamp(1, nchunks.min(8))
+    } else {
+        1
+    };
+    let ks_ok = want_ks > 1
+        && want_ks
+            .checked_mul(len)
+            .and_then(|v| v.checked_mul(4))
+            .is_some()
+        && u32::try_from((n / 16).saturating_mul(want_ks)).is_ok()
+        && u32::try_from(batches.saturating_mul(n / 16)).is_ok();
+    let ks = if ks_ok { want_ks as u8 } else { 1 };
     let kern = StackedMx8 {
         len,
         batches,
@@ -353,12 +404,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_stride,
         o_stride,
         tc_tile,
+        ks,
         min_blocks,
         x_bf16,
         y_bf16,
         early: tree.weighed(leaf),
     };
-    Some(vec![Draft::new(kern, [x, leaf], len)])
+    let mut draft = Draft::new(kern, [x, leaf], len);
+    if ks > 1 {
+        draft = draft
+            .scratch(usize::from(ks) * len)
+            .counters(batches * (n / 16));
+    }
+    Some(vec![draft])
 }
 
 cuda_rule!("cuda_stacked_mx8", propose);
