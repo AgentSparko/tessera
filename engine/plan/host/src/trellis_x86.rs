@@ -78,21 +78,35 @@ unsafe fn wht64_avx2(lo: &mut [__m256; 8], hi: &mut [__m256; 8]) {
     }
 }
 
-/// Fused AVX2 `suh` scale, WHT128, amax, and int8/u8 quantization.
+fn prep_scales(raw_amax: f32, has_suh: bool) -> (f32, f32) {
+    let amax = raw_amax * if has_suh { INV_SQRT_128 } else { 1.0 };
+    let inv = if raw_amax > 0.0 {
+        127.0 / raw_amax
+    } else {
+        0.0
+    };
+    (inv, (amax / 127.0) * A8_STEP)
+}
+
 #[target_feature(enable = "avx2,fma")]
-unsafe fn prep_block_avx2(
-    src: &[f32],
-    suh: Option<&[f32]>,
-    dst_q: &mut [i8; BLOCK],
-    shift_u8: bool,
-) -> f32 {
-    // SAFETY: `src` and `suh` (if Some) hold 128 floats.
+#[inline]
+unsafe fn quant_i32_avx2(v: __m256, inv_v: __m256, lo_c: __m256i, hi_c: __m256i) -> __m256i {
+    _mm256_min_epi32(
+        _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v, inv_v)), lo_c),
+        hi_c,
+    )
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn load_wht_avx2(
+    sp: *const f32,
+    suh: Option<*const f32>,
+) -> ([__m256; 8], [__m256; 8], f32) {
+    // SAFETY: AVX2+FMA enabled and pointers hold 128 floats.
     unsafe {
-        let sp = src.as_ptr();
         let mut lo = [_mm256_setzero_ps(); 8];
         let mut hi = [_mm256_setzero_ps(); 8];
-        if let Some(s) = suh {
-            let scp = s.as_ptr();
+        if let Some(scp) = suh {
             for i in 0..8 {
                 let a = _mm256_mul_ps(
                     _mm256_loadu_ps(sp.add(i * 8)),
@@ -121,54 +135,40 @@ unsafe fn prep_block_avx2(
         }
         let mut lanes = [0.0f32; 8];
         _mm256_storeu_ps(lanes.as_mut_ptr(), mv);
-        let raw_amax = lanes.into_iter().fold(0.0f32, f32::max);
-        let scale_wht = if suh.is_some() { INV_SQRT_128 } else { 1.0 };
-        let amax = raw_amax * scale_wht;
-        let inv = if raw_amax > 0.0 {
-            127.0 / raw_amax
-        } else {
-            0.0
-        };
+        (lo, hi, lanes.into_iter().fold(0.0f32, f32::max))
+    }
+}
+
+/// Fused AVX2 `suh` scale, WHT128, amax, and int8/u8 quantization.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn prep_block_avx2(
+    src: &[f32],
+    suh: Option<&[f32]>,
+    dst_q: &mut [i8; BLOCK],
+    shift_u8: bool,
+) -> f32 {
+    // SAFETY: `src` and `suh` (if Some) hold 128 floats.
+    unsafe {
+        let (lo, hi, raw_amax) = load_wht_avx2(src.as_ptr(), suh.map(<[f32]>::as_ptr));
+        let (inv, out_scale) = prep_scales(raw_amax, suh.is_some());
         let inv_v = _mm256_set1_ps(inv);
-        let lo_c = _mm256_set1_epi32(-127);
-        let hi_c = _mm256_set1_epi32(127);
+        let (lo_c, hi_c) = (_mm256_set1_epi32(-127), _mm256_set1_epi32(127));
         let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         let xor_m = _mm256_set1_epi8(if shift_u8 { -128i8 } else { 0 });
         let qp = dst_q.as_mut_ptr();
         for (half, base) in [(&lo, 0usize), (&hi, 64usize)] {
             for g in 0..2usize {
-                let q0 = _mm256_min_epi32(
-                    _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4], inv_v)), lo_c),
-                    hi_c,
-                );
-                let q1 = _mm256_min_epi32(
-                    _mm256_max_epi32(
-                        _mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4 + 1], inv_v)),
-                        lo_c,
-                    ),
-                    hi_c,
-                );
-                let q2 = _mm256_min_epi32(
-                    _mm256_max_epi32(
-                        _mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4 + 2], inv_v)),
-                        lo_c,
-                    ),
-                    hi_c,
-                );
-                let q3 = _mm256_min_epi32(
-                    _mm256_max_epi32(
-                        _mm256_cvtps_epi32(_mm256_mul_ps(half[g * 4 + 3], inv_v)),
-                        lo_c,
-                    ),
-                    hi_c,
-                );
+                let q0 = quant_i32_avx2(half[g * 4], inv_v, lo_c, hi_c);
+                let q1 = quant_i32_avx2(half[g * 4 + 1], inv_v, lo_c, hi_c);
+                let q2 = quant_i32_avx2(half[g * 4 + 2], inv_v, lo_c, hi_c);
+                let q3 = quant_i32_avx2(half[g * 4 + 3], inv_v, lo_c, hi_c);
                 let p01 = _mm256_packs_epi32(q0, q1);
                 let p23 = _mm256_packs_epi32(q2, q3);
                 let b = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
                 _mm256_storeu_si256(qp.add(base + g * 32).cast(), _mm256_xor_si256(b, xor_m));
             }
         }
-        (amax / 127.0) * A8_STEP
+        out_scale
     }
 }
 
@@ -240,17 +240,9 @@ unsafe fn prep_block_avx512(
         for &v in &r {
             mv = _mm512_max_ps(mv, _mm512_abs_ps(v));
         }
-        let raw_amax = _mm512_reduce_max_ps(mv);
-        let scale_wht = if suh.is_some() { INV_SQRT_128 } else { 1.0 };
-        let amax = raw_amax * scale_wht;
-        let inv = if raw_amax > 0.0 {
-            127.0 / raw_amax
-        } else {
-            0.0
-        };
+        let (inv, out_scale) = prep_scales(_mm512_reduce_max_ps(mv), suh.is_some());
         let inv_v = _mm512_set1_ps(inv);
-        let lo_c = _mm512_set1_epi32(-127);
-        let hi_c = _mm512_set1_epi32(127);
+        let (lo_c, hi_c) = (_mm512_set1_epi32(-127), _mm512_set1_epi32(127));
         let xor_m = _mm_set1_epi8(if shift_u8 { -128i8 } else { 0 });
         let qp = dst_q.as_mut_ptr();
         for (i, &v) in r.iter().enumerate() {
@@ -261,7 +253,7 @@ unsafe fn prep_block_avx512(
             let b = _mm_xor_si128(_mm512_cvtsepi32_epi8(q), xor_m);
             _mm_storeu_si128(qp.add(i * 16).cast(), b);
         }
-        (amax / 127.0) * A8_STEP
+        out_scale
     }
 }
 

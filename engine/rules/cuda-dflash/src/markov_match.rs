@@ -1,7 +1,7 @@
 //! Tree pattern matchers for `cuda_dspark_markov`.
 
 use crate::dflash_markov::{DSparkMarkov, Kind, MAX_STEPS, MAX_WIDTH, MarkovCfg, base};
-use crate::kit::{all_fixed, flag_bf16, form_bf16, pack_flags, peel_reshapes};
+use crate::kit::{all_fixed, flag_bf16, form_bf16, match_u32_leaves, pack_flags, peel_reshapes};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
 use tessera_lower::{Compute, Draft, Extent, Read, T, Term, Tree, sites};
@@ -549,29 +549,16 @@ fn collect_u32_leaves(tree: &Tree, t: T, picks: usize, out: &mut Vec<T>) -> Opti
 
 /// Matches `Cast(U32)(Concat(...Cast(F32, tok_i)...))` packing.
 pub(crate) fn match_pack(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Draft>> {
-    let n = tree.node(at);
-    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
-        return None;
-    }
-    let cat_t = peel_reshapes(tree, n.args[0]);
-    if tree.root(cat_t) || tree.node(cat_t).term != Term::Op(Op::View(View::Concat)) {
-        return None;
-    }
-    let picks = match tree.node(cat_t).shape.as_slice() {
-        [p, _] => *p,
-        [_] => 1,
-        _ => return None,
-    };
-    if picks == 0 {
-        return None;
-    }
-    let mut leaves = Vec::new();
-    collect_u32_leaves(tree, cat_t, picks, &mut leaves)?;
+    let (picks, out_len, leaves) = match_u32_leaves(
+        tree,
+        at,
+        2,
+        MAX_STEPS,
+        true,
+        peel_reshapes,
+        collect_u32_leaves,
+    )?;
     let steps = leaves.len();
-    let out_len = picks.checked_mul(steps)?;
-    if !(2..=MAX_STEPS).contains(&steps) || tree.elements(at) != out_len {
-        return None;
-    }
     let k = DSparkMarkov {
         kind: Kind::Pack,
         dims: [picks, steps, 0, 0],

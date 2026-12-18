@@ -1,7 +1,7 @@
 //! Tree pattern matchers for `cuda_dspark_shortlist`.
 
 use crate::dflash_shortlist::{DS_THREADS, DSparkShortlist, Kind, ShortlistCfg};
-use crate::kit::{all_fixed, form_bf16};
+use crate::kit::{all_fixed, form_bf16, match_u32_leaves};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
 use tessera_lower::{Compute, Draft, T, Term, Tree, sites};
@@ -367,26 +367,9 @@ fn parse_step(
 
 /// Matches the full sequential Top-K shortlist Markov walk at `ids`.
 pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
-    let n = tree.node(at);
-    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
-        return None;
-    }
-    let inner = peel_reshapes(tree, n.args[0]);
-    let picks = match tree.node(inner).shape.as_slice() {
-        [p, _] => *p,
-        [_] => 1,
-        _ => return None,
-    };
-    if picks == 0 {
-        return None;
-    }
-    let mut leaves = Vec::new();
-    collect_leaves(tree, inner, picks, &mut leaves)?;
+    let (picks, out_len, leaves) =
+        match_u32_leaves(tree, at, 1, MAX_DIM, false, peel_reshapes, collect_leaves)?;
     let steps = leaves.len();
-    let out_len = picks.checked_mul(steps)?;
-    if steps == 0 || steps > MAX_DIM || tree.elements(at) != out_len {
-        return None;
-    }
     let s0 = parse_step(tree, leaves[0], 0, picks, steps, None)?;
     let (blk, block_size) = s0.block_tokens?;
     for (i, &leaf) in leaves.iter().enumerate().skip(1) {

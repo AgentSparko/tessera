@@ -488,67 +488,67 @@ unsafe fn silu_neon(out: &mut [f32], sigmoid_only: bool) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-pub(crate) fn exp_avx2(z: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
-        z,
-        _mm256_set1_ps(std::f32::consts::LOG2_E),
-    ));
-    let f = _mm256_fnmadd_ps(
-        k,
-        _mm256_set1_ps(1.428_606_8e-6),
-        _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_145_75), z),
-    );
-    let one = _mm256_set1_ps(1.0);
-    let mut q = _mm256_fmadd_ps(
-        _mm256_set1_ps(0.001_388_888_9),
-        f,
-        _mm256_set1_ps(0.008_333_334),
-    );
-    q = _mm256_fmadd_ps(q, f, _mm256_set1_ps(0.041_666_668));
-    q = _mm256_fmadd_ps(q, f, _mm256_set1_ps(0.166_666_67));
-    q = _mm256_fmadd_ps(q, f, _mm256_set1_ps(0.5));
-    q = _mm256_fmadd_ps(q, f, one);
-    q = _mm256_fmadd_ps(q, f, one);
-    let exp_i = _mm256_slli_epi32::<23>(_mm256_add_epi32(
-        _mm256_cvtps_epi32(k),
-        _mm256_set1_epi32(127),
-    ));
-    _mm256_mul_ps(q, _mm256_castsi256_ps(exp_i))
+macro_rules! impl_exp_x86 {
+    (
+        $name:ident, $feat:literal, $vec:ty,
+        $set1:ident, $set1_i:ident, $mul:ident, $fnma:ident, $fma:ident,
+        $round:ident, $cvt:ident, $add_i:ident, $slli:ident, $cast:ident
+    ) => {
+        #[target_feature(enable = $feat)]
+        #[inline]
+        pub(crate) fn $name(z: $vec) -> $vec {
+            use std::arch::x86_64::*;
+            let k = $round::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>($mul(
+                z,
+                $set1(std::f32::consts::LOG2_E),
+            ));
+            let f = $fnma(k, $set1(1.428_606_8e-6), $fnma(k, $set1(0.693_145_75), z));
+            let one = $set1(1.0);
+            let mut q = $fma($set1(0.001_388_888_9), f, $set1(0.008_333_334));
+            q = $fma(q, f, $set1(0.041_666_668));
+            q = $fma(q, f, $set1(0.166_666_67));
+            q = $fma(q, f, $set1(0.5));
+            q = $fma(q, f, one);
+            q = $fma(q, f, one);
+            let exp_i = $slli::<23>($add_i($cvt(k), $set1_i(127)));
+            $mul(q, $cast(exp_i))
+        }
+    };
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
-#[inline]
-pub(crate) fn exp_avx512(z: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
-    use std::arch::x86_64::*;
-    let k = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-        _mm512_mul_ps(z, _mm512_set1_ps(std::f32::consts::LOG2_E)),
-    );
-    let f = _mm512_fnmadd_ps(
-        k,
-        _mm512_set1_ps(1.428_606_8e-6),
-        _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693_145_75), z),
-    );
-    let one = _mm512_set1_ps(1.0);
-    let mut q = _mm512_fmadd_ps(
-        _mm512_set1_ps(0.001_388_888_9),
-        f,
-        _mm512_set1_ps(0.008_333_334),
-    );
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(0.041_666_668));
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(0.166_666_67));
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(0.5));
-    q = _mm512_fmadd_ps(q, f, one);
-    q = _mm512_fmadd_ps(q, f, one);
-    let exp_i = _mm512_slli_epi32::<23>(_mm512_add_epi32(
-        _mm512_cvtps_epi32(k),
-        _mm512_set1_epi32(127),
-    ));
-    _mm512_mul_ps(q, _mm512_castsi512_ps(exp_i))
-}
+impl_exp_x86!(
+    exp_avx2,
+    "avx2,fma",
+    std::arch::x86_64::__m256,
+    _mm256_set1_ps,
+    _mm256_set1_epi32,
+    _mm256_mul_ps,
+    _mm256_fnmadd_ps,
+    _mm256_fmadd_ps,
+    _mm256_round_ps,
+    _mm256_cvtps_epi32,
+    _mm256_add_epi32,
+    _mm256_slli_epi32,
+    _mm256_castsi256_ps
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_exp_x86!(
+    exp_avx512,
+    "avx512f,fma",
+    std::arch::x86_64::__m512,
+    _mm512_set1_ps,
+    _mm512_set1_epi32,
+    _mm512_mul_ps,
+    _mm512_fnmadd_ps,
+    _mm512_fmadd_ps,
+    _mm512_roundscale_ps,
+    _mm512_cvtps_epi32,
+    _mm512_add_epi32,
+    _mm512_slli_epi32,
+    _mm512_castsi512_ps
+);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
