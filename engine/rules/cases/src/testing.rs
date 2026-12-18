@@ -7,6 +7,7 @@ pub mod int8;
 mod kit;
 pub mod metal;
 mod parity;
+pub mod rocm;
 pub mod scope;
 pub mod slot_bias;
 pub mod trellis;

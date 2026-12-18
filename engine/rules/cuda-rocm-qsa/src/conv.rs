@@ -1,9 +1,8 @@
 //! Native ROCm wave32 causal conv1d rule with fused epilogues.
 
-use crate::plan_target;
 use tessera_attention::hand::{ConvKernels, propose_conv_with};
 use tessera_device::{ROCM_LACKS, rocm_rule};
-use tessera_lower::{Draft, GUESS, Source, T, Tree};
+use tessera_lower::{Draft, GUESS, Source, T, Tree, plan_target};
 
 const KERNEL: &str = include_str!("conv.cu");
 

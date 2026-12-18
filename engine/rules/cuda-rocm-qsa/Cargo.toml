@@ -4,9 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CUDA and ROCm QSA kernels, registered as lowering rules"
+description = "CUDA and ROCm QSA, ROCm Gated DeltaNet kernels, registered as lowering rules"
 
 [dependencies]
+tessera-attention = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
@@ -14,8 +15,13 @@ tessera-lower = { workspace = true }
 tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
-tessera-attention = { workspace = true }
+tessera-cuda-rocm-attention = { workspace = true }
+tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-rocm-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

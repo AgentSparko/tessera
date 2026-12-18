@@ -1,7 +1,5 @@
 //! RDNA 3/3.5 ROCm linear matmul and MoE rules.
 
-mod conv;
-mod delta;
 mod e4m3;
 #[cfg(test)]
 mod epi_test;
@@ -17,8 +15,6 @@ mod picked_mxfp4;
 mod picked_mxfp4_test;
 #[cfg(test)]
 mod rocm_test;
-#[cfg(test)]
-mod scan_test;
 #[cfg(test)]
 mod softcap_test;
 

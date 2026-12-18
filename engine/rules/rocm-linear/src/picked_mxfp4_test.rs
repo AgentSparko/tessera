@@ -1,7 +1,7 @@
 use crate::picked_mxfp4::rocm_mx4_source;
 use crate::rocm_test::{
-    GpuEnv, assert_bad_knobs, cases, dev_on, draw_vec, fixed_rocm, gpu_env, knobbed, low,
-    rdna3_platform, row_stage, step_names,
+    GpuEnv, assert_bad_knobs, cases, dev_on, draw_vec, fixed_rocm, gpu_env, low, rdna3_platform,
+    row_stage, step_names, tuned,
 };
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -12,7 +12,7 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Pins, Weight};
+use tessera_lower::{Device, Pins, Weight};
 use tessera_run::open;
 use tessera_testkit::graphs::{push_node as pn, push_picked_entry};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -264,10 +264,13 @@ fn check_mx4_edges(env: &GpuEnv) {
 
 fn check_mx4_lowers() {
     assert_eq!(bare_bounds(rocm_mx4_source(), Backend::Rocm), 0);
-    assert_bad_knobs(&[
-        "rocm_picked_mxfp4:waves_per_eu=0",
-        "rocm_picked_mxfp4:tile_mode=4",
-    ]);
+    assert_bad_knobs(
+        &Device::default(),
+        &[
+            "rocm_picked_mxfp4:waves_per_eu=0",
+            "rocm_picked_mxfp4:tile_mode=4",
+        ],
+    );
     let rdna = rdna3_platform();
     let src = |p: &tessera_lower::Plan| fixed_rocm(p.steps[0].kernel.source());
     for bf16 in [false, true] {
@@ -295,7 +298,7 @@ fn check_mx4_lowers() {
             "rocm_picked_mxfp4:waves_per_eu=6",
             "rocm_picked_mxfp4:nt=0",
         ];
-        let (e2, t2) = src(&low(&g_up, 1, &knobbed(dev, &sp)));
+        let (e2, t2) = src(&low(&g_up, 1, &tuned(&dev, &sp)));
         assert!(
             e2 == "rocm_mx4_r2"
                 && t2.contains("#define ROCM_MX4_WAVES 6")

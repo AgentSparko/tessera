@@ -1,13 +1,12 @@
 //! Native ROCm wave32 Gated DeltaNet ragged recurrence and WY rules.
 
-use crate::{plan_target, rocm_source};
 use tessera_attention::hand::{DeltaKernels, propose_delta_with};
-use tessera_device::{ROCM_LACKS, f32_only, rocm_rule};
+use tessera_device::{ROCM_LACKS, cuda_prefixed, f32_only, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
     Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, sites,
+    Term, Tree, plan_target, sites,
 };
 
 const KERNEL: &str = include_str!("delta.cu");
@@ -46,7 +45,8 @@ fn rocm_delta(entry: &'static str) -> Source {
 }
 
 fn rocm_delta_with(entry: &'static str, waves: Option<usize>) -> Source {
-    rocm_source(rocm_delta_source(), "ROCM_DELTA_WAVES", waves, entry)
+    let waves = waves.map(|v| ("ROCM_DELTA_WAVES", v));
+    Source::rocm(cuda_prefixed(rocm_delta_source(), waves), entry)
 }
 
 static ROCM_DELTA: DeltaKernels = DeltaKernels {

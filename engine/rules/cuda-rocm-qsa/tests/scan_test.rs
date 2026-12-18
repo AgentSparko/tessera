@@ -1,15 +1,23 @@
 //! Selection and parity tests for the ROCm ragged recurrence kernels.
 
-use crate::epi_test::rdna4_platform;
-use crate::rocm_test::{
-    assert_bad_knobs, cases, dev_on, draw_f32, draw_vec, fixed_rocm, guess_on, knobbed, load_all,
-    low, packed_ref, rdna3_platform, rocm_gpu_setup, run_close,
-};
+use tessera_cuda_rocm_attention as _;
+use tessera_cuda_rocm_qsa as _;
+use tessera_kernels as _;
+use tessera_linear as _;
+use tessera_rocm_linear as _;
+
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, PEEK, Pins, Plan, Settings, Shape, Weight, explain, lower};
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::rocm::{
+    dev_on, draw_f32, draw_vec, fixed_rocm, guess_on, load_all, packed_ref, rdna3_platform,
+    rdna4_platform, rocm_gpu_setup, run_close,
+};
+use tessera_rule_cases::testing::trellis::low;
+use tessera_rule_cases::testing::{assert_bad_knobs, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, unit_keys};
@@ -118,7 +126,7 @@ fn rocm_delta_selection() {
         ] {
             assert_eq!(first_fixed(&g128, &[(Rows, rows)], &dev_wy).0, want);
         }
-        let dev_tuned = knobbed(dev_wy, &["rocm_delta_rows:wy_min_rows=128"]);
+        let dev_tuned = tuned(&dev_wy, &["rocm_delta_rows:wy_min_rows=128"]);
         assert_eq!(
             first_fixed(&g128, &[(Rows, 64)], &dev_tuned).0,
             "rocm_delta_128"
@@ -395,7 +403,7 @@ fn rocm_conv_parity() {
 }
 
 fn dev_knobs(plat: tessera_gpukit::platform::Platform, specs: &[&str]) -> Device {
-    knobbed(guess_on(plat, Pins::default()), specs)
+    tuned(&guess_on(plat, Pins::default()), specs)
 }
 
 /// Entry and text of the first step's fixed ROCm source.
@@ -412,11 +420,14 @@ fn waves(text: &str) -> Option<&str> {
 
 #[test]
 fn rocm_delta_knobs() {
-    assert_bad_knobs(&[
-        "rocm_delta_rows:dec_max_rows=17",
-        "rocm_delta_rows:waves_per_eu=0",
-        "rocm_delta_rows:waves_per_eu=8",
-    ]);
+    assert_bad_knobs(
+        &Device::default(),
+        &[
+            "rocm_delta_rows:dec_max_rows=17",
+            "rocm_delta_rows:waves_per_eu=0",
+            "rocm_delta_rows:waves_per_eu=8",
+        ],
+    );
     let (r3, r4) = (rdna3_platform(), rdna4_platform());
     let dk = |s: &[&str]| dev_knobs(r3.clone(), s);
     let g = ragged_delta(8, [48, 16, 128, 128], 2048);
@@ -471,11 +482,14 @@ fn rocm_delta_knobs() {
 
 #[test]
 fn rocm_conv_knobs() {
-    assert_bad_knobs(&[
-        "rocm_conv_rows:decode_max_rows=65",
-        "rocm_conv_rows:warps=0",
-        "rocm_conv_rows:warps=9",
-    ]);
+    assert_bad_knobs(
+        &Device::default(),
+        &[
+            "rocm_conv_rows:decode_max_rows=65",
+            "rocm_conv_rows:warps=0",
+            "rocm_conv_rows:warps=9",
+        ],
+    );
     let (r3, r8, r24, r9) = (
         rdna3_platform(),
         &[(Rows, 8)][..],

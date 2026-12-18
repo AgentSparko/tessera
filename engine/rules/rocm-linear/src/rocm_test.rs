@@ -1,16 +1,15 @@
 use crate::{
-    conv::rocm_conv_source,
-    delta::rocm_delta_source,
     mm::rocm_mm_source,
     moe::rocm_moe_source,
     moe_glu::rocm_glu_source,
     softcap_test::{inkling_moe_graph, moe_pins},
 };
+use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_trellis::rocm_trellis_source;
 use tessera_device_linear::rocm_gemv_source;
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::backend::Backend;
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     DType, Dim, DimExpr, F16, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
@@ -19,31 +18,19 @@ use tessera_interp::{Tensor, run};
 use tessera_kernel_registry::module::bare_bounds;
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, Load as Stored, named};
-use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Settings, Source, Weight, explain, lower};
+use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::{Device, Pins, Plan, Settings, Source, Weight, explain, lower};
 use tessera_mem::trellis;
-use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
+pub(crate) use tessera_rule_cases::cases;
+pub(crate) use tessera_rule_cases::testing::rocm::{
+    dev_on, draw_f32, draw_vec, fixed_rocm, guess_on, load_all, rdna3_platform, rdna4_platform,
+    rocm_gpu_setup, run_close,
+};
+pub(crate) use tessera_rule_cases::testing::trellis::low;
+pub(crate) use tessera_rule_cases::testing::{assert_bad_knobs, tuned};
+use tessera_run::open;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, push_node, turned, with_epi};
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-
-pub(crate) fn rdna3_platform() -> Platform {
-    let limits = Limits {
-        group_bytes: 64 * 1024,
-        ..Limits::assumed()
-    };
-    Platform::new(Asked {
-        backend: "rocm",
-        arch: "gfx1151".into(),
-        name: "AMD Strix Halo".into(),
-        driver: String::new(),
-        limits,
-        units: 40,
-        bandwidth: 256e9,
-        integrated: true,
-        memory: 112 << 30,
-    })
-}
 
 /// Bias GELU variants and residual add, with residual flags.
 fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, bool)> {
@@ -60,44 +47,6 @@ fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, b
         .collect()
 }
 
-/// Case tuples, several to a line.
-macro_rules! cases {
-    ($(($($x:expr),* $(,)?));* $(;)?) => { [$(($($x),*)),*] };
-}
-pub(crate) use cases;
-
-pub(crate) fn low(g: &Graph, m: u64, dev: &Device) -> Plan {
-    lower(g, 0, &[(Rows, m)], dev).unwrap()
-}
-
-pub(crate) fn step_names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
-pub(crate) fn dev_on(plat: &Platform, pins: Pins) -> Device {
-    Device::default().on(plat.clone()).pinned(pins)
-}
-
-pub(crate) fn guess_on(plat: Platform, pins: Pins) -> Device {
-    Device::guess(&Settings::default()).on(plat).pinned(pins)
-}
-
-pub(crate) fn draw_vec(n: usize, scale: f32, bias: f32, rng: &mut Noise) -> Vec<f32> {
-    (0..n).map(|_| bias + rng.draw() * scale).collect()
-}
-
-pub(crate) fn draw_f32(shape: Vec<usize>, scale: f32, bias: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, draw_vec(n, scale, bias, rng))
-}
-
-pub(crate) fn assert_bad_knobs(specs: &[&str]) {
-    let mut bad = Knobs::default();
-    for spec in specs {
-        assert!(bad.parse(spec).is_err(), "{spec}");
-    }
-}
-
 pub(crate) fn add_weight(g: &mut Graph, name: &str, shape: Vec<DimExpr>) -> NodeId {
     let (id, ty) = (g.weights.len() as u32, TensorType::new(shape, DType::F32));
     let path = vec![PathSeg::Field(name.into())];
@@ -106,6 +55,10 @@ pub(crate) fn add_weight(g: &mut Graph, name: &str, shape: Vec<DimExpr>) -> Node
         ty: ty.clone(),
     });
     push_node(g, Op::Weight(id), Vec::new(), ty)
+}
+
+pub(crate) fn step_names(plan: &Plan) -> Vec<&'static str> {
+    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
 pub(crate) fn row_stage(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {
@@ -339,47 +292,6 @@ pub(crate) fn mixed_bytes(
     bytes
 }
 
-/// The unpacked reference and upload of `vals` packed in `form`.
-pub(crate) fn packed_ref(
-    form: &'static dyn Stored,
-    shape: Vec<usize>,
-    vals: &[f32],
-) -> (Tensor, Option<Weight>) {
-    let bytes = form.pack(vals);
-    let ref_t = Tensor::f32(shape, form.unpack_all(&bytes));
-    (ref_t, Some(Weight::Packed(form, bytes)))
-}
-
-/// Uploads `weights`, packed where `packed` holds an entry.
-pub(crate) fn load_all(runner: &mut dyn Run, weights: &[Tensor], packed: &[Option<Weight>]) {
-    for (i, w) in weights.iter().enumerate() {
-        match packed.get(i).and_then(Option::as_ref) {
-            Some(p) => runner.load_weight(i as u32, p).unwrap(),
-            None => runner.load(i as u32, w.view()).unwrap(),
-        }
-    }
-}
-
-/// Runs `inputs` and checks the first output against `want`.
-pub(crate) fn run_close(
-    runner: &mut dyn Run,
-    inputs: &[Tensor],
-    want: &Tensor,
-    [min_cos, max_diff]: [f32; 2],
-    tag: &str,
-) {
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let out = runner.run(&views).unwrap().remove(0);
-    let got = out.view().to_f32().unwrap();
-    let want = want.view().to_f32().unwrap();
-    let (cos, diff) = (cosine_f32(&got, &want), max_abs_diff(&got, &want));
-    println!("{tag} cos={cos:.6} max_abs={diff:.3e}");
-    assert!(
-        cos >= min_cos && diff < max_diff,
-        "{tag}: cos={cos:.6} diff={diff:.3e}"
-    );
-}
-
 /// Checks a plain `[k] -> [n]` linear layer at `m` rows.
 fn check_gpu_case(form_name: &str, [m, k, n]: [u64; 3], min_cos: f32, env: &mut GpuEnv) {
     let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
@@ -484,18 +396,6 @@ pub(crate) fn check_epi_gpu(
     );
 }
 
-pub(crate) fn rocm_gpu_setup() -> Option<(Settings, Platform)> {
-    if picked() != Some(Backend::Rocm) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Rocm))?;
-    let g = linear(&[Dim::bounded(Rows, 2048)], 64, 64);
-    let probe = low(&g, 1, &Device::guess(&settings));
-    Some((settings.clone(), open(probe, &settings).unwrap().platform()))
-}
-
 #[test]
 fn rocm_gpu_parity() {
     let Some(mut env) = gpu_env(42) else { return };
@@ -554,22 +454,6 @@ fn rocm_gpu_parity() {
     }
 }
 
-/// Entry and ROCm text of a fixed source.
-pub(crate) fn fixed_rocm(src: Source) -> (&'static str, &'static str) {
-    match src {
-        Source::Fixed { entry, text } => (entry, text[Backend::Rocm]),
-        Source::Made(_) => panic!("expected fixed ROCm source"),
-    }
-}
-
-/// `dev` with each knob spec parsed.
-pub(crate) fn knobbed(mut dev: Device, specs: &[&str]) -> Device {
-    for spec in specs {
-        dev.knobs.parse(spec).unwrap();
-    }
-    dev
-}
-
 /// Whether some fixed ROCm preamble in `plan` has `define`.
 fn has_define(plan: &Plan, define: &str) -> bool {
     plan.steps.iter().any(|s| match s.kernel.source() {
@@ -584,8 +468,6 @@ fn has_define(plan: &Plan, define: &str) -> bool {
 #[test]
 fn rocm_launch_bounds_knobs() {
     let srcs = [
-        rocm_conv_source(),
-        rocm_delta_source(),
         rocm_gemv_source(),
         rocm_mm_source(),
         rocm_trellis_source(),
@@ -602,7 +484,7 @@ fn rocm_launch_bounds_knobs() {
         "rocm_picked_glu:reduce_waves_per_eu",
     ];
     for k in ks {
-        assert_bad_knobs(&[&format!("{k}=0"), &format!("{k}=17")]);
+        assert_bad_knobs(&Device::default(), &[&format!("{k}=0"), &format!("{k}=17")]);
     }
     let (rdna, rows) = (rdna3_platform(), [Dim::bounded(Rows, 2048)]);
     let pw = |f: &str| Pins::default().pin("w", named(f).unwrap());
@@ -644,7 +526,7 @@ fn rocm_launch_bounds_knobs() {
         assert!(!has_define(&base_plan, &pre));
         let specs: Vec<_> = pairs.iter().map(|(s, _)| format!("{kn}:{s}")).collect();
         let refs: Vec<_> = specs.iter().map(String::as_str).collect();
-        let tuned = knobbed(base, &refs);
+        let tuned = tuned(&base, &refs);
         let plan = low(g, m, &tuned);
         for (_, w) in pairs {
             if !w.is_empty() {

@@ -2,7 +2,7 @@
 
 use crate::rocm_test::{
     add_weight, cases, check_epi_gpu, check_trellis_case, fixed_rocm, gpu_env, rdna3_platform,
-    row_stage, run_close,
+    rdna4_platform, row_stage, run_close,
 };
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
@@ -232,13 +232,6 @@ fn rocm_bf16_wmma_parity() {
     let mut run = tessera_run::open(plan, &env.settings).unwrap();
     run.load(0, w.view()).unwrap();
     run_close(&mut *run, &[x], &want[0], [0.99995, f32::INFINITY], entry);
-}
-
-pub(crate) fn rdna4_platform() -> Platform {
-    let mut p = rdna3_platform();
-    (p.arch, p.name) = ("gfx1201".into(), "AMD Radeon AI PRO R9700".into());
-    (p.units, p.bandwidth, p.integrated, p.memory) = (64, 644.1e9, false, 32 << 30);
-    p
 }
 
 #[test]

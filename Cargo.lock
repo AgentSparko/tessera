@@ -2744,14 +2744,20 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
+ "tessera-cuda-rocm-attention",
  "tessera-device",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernel-registry",
+ "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
+ "tessera-rocm-linear",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3830,6 +3836,7 @@ dependencies = [
  "tessera-mem",
  "tessera-registry",
  "tessera-rocm-kernels",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
