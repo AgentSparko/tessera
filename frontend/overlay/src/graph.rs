@@ -117,16 +117,10 @@ pub fn apply_overlays(g: &Graph, overlays: &[GraphOverlay]) -> Result<Graph, Ver
     if overlays.is_empty() {
         return Ok(g.clone());
     }
-    let mut out = Graph {
-        version: g.version,
-        dims: g.dims.clone(),
-        weights: g.weights.clone(),
-        kept: g.kept.clone(),
-        nodes: Vec::with_capacity(g.nodes.len() + overlays.len() * 5),
-        regions: g.regions.clone(),
-        entries: g.entries.clone(),
-    };
+    let mut out = g.clone();
+    out.nodes = Vec::with_capacity(g.nodes.len() + overlays.len() * 5);
 
+    let direct = g.direct_matmul_weights();
     let mut by_weight: HashMap<u32, Vec<Planned>> = HashMap::new();
     for &spec in overlays {
         let (w, rank, coeff, names, d1, d2) = match spec {
@@ -135,15 +129,8 @@ pub fn apply_overlays(g: &Graph, overlays: &[GraphOverlay]) -> Result<Graph, Ver
                 rank,
                 scale,
             } => {
-                let [n, k] = weight_dims(g, weight)?;
-                (
-                    weight,
-                    rank,
-                    scale,
-                    ["a", "b"],
-                    [u64::from(rank), k],
-                    [n, u64::from(rank)],
-                )
+                let ([n, k], r) = (weight_dims(g, weight)?, u64::from(rank));
+                (weight, rank, scale, ["a", "b"], [r, k], [n, r])
             }
             GraphOverlay::Spectral {
                 weight,
@@ -152,17 +139,14 @@ pub fn apply_overlays(g: &Graph, overlays: &[GraphOverlay]) -> Result<Graph, Ver
                 right,
             } => {
                 let [n, k] = weight_dims(g, weight)?;
-                let d = if right { k } else { n };
-                (
-                    weight,
-                    rank,
-                    alpha,
-                    ["qt", "q"],
-                    [u64::from(rank), d],
-                    [d, u64::from(rank)],
-                )
+                let (r, d) = (u64::from(rank), if right { k } else { n });
+                (weight, rank, alpha, ["qt", "q"], [r, d], [d, r])
             }
         };
+        if !direct[w as usize] {
+            let message = format!("overlay weight {w} is not a direct matmul");
+            return Err(top(ErrorKind::Shape, message));
+        }
         if rank == 0 {
             return Err(top(ErrorKind::Value, "overlay rank is 0".into()));
         }

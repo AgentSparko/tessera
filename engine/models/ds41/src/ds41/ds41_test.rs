@@ -376,3 +376,22 @@ fn engram_and_multimodal() {
     ];
     check_mm_step(&mstp, &mws, &stp_in, &mvl);
 }
+
+#[test]
+fn wo_a_matmul_weights() {
+    let stp = stepper::<Moe>(&Config::ds41_small());
+    let sh = tessera_graph::shard(&stp, &tessera_graph::Parts::even(2))
+        .unwrap()
+        .graph;
+    for gr in [&stp, &sh] {
+        let mw = gr.matmul_weights();
+        let wo: Vec<bool> = gr
+            .weights
+            .iter()
+            .zip(&mw)
+            .filter(|(w, _)| PathSeg::dotted(&w.path).ends_with(".wo_a"))
+            .map(|(_, &m)| m)
+            .collect();
+        assert!(!wo.is_empty() && wo.iter().all(|&m| m));
+    }
+}

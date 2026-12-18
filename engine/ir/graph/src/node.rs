@@ -52,41 +52,59 @@ impl Graph {
         out
     }
 
+    /// Whether `dst` forwards a weight's rows from `src`.
+    fn passes_weight(&self, dst: &Node, src: &Node, gathered: bool) -> bool {
+        let (s, d) = (&src.ty.shape.0, &dst.ty.shape.0);
+        match &dst.op {
+            Op::Select(Select::Gather) => matches!(src.op, Op::Weight(_)),
+            Op::View(View::Reshape(_)) if !gathered && s.len() >= 2 && d.len() >= 2 => {
+                let (sl, dl) = (&s[s.len() - 1], &d[d.len() - 1]);
+                let val = |e: &DimExpr| e.value(&self.dims, &|_| None);
+                sl == dl || val(sl).is_some_and(|v| Some(v) == val(dl))
+            }
+            Op::View(View::Slice { axis, .. }) if !gathered => (*axis as usize) + 1 < s.len(),
+            _ => false,
+        }
+    }
+
     /// Which weights feed only the right side of matmuls.
     pub fn matmul_weights(&self) -> Vec<bool> {
-        let mut of = vec![None; self.nodes.len()];
-        let mut gathered = vec![false; self.nodes.len()];
+        self.matmul_uses(true)
+    }
+
+    /// Which weights feed only direct matmul right sides.
+    pub fn direct_matmul_weights(&self) -> Vec<bool> {
+        self.matmul_uses(false)
+    }
+
+    fn matmul_uses(&self, indirect: bool) -> Vec<bool> {
+        let (mut of, mut g) = (vec![None; self.nodes.len()], vec![false; self.nodes.len()]);
         for (i, n) in self.nodes.iter().enumerate() {
-            match n.op {
-                Op::Weight(w) => of[i] = Some(w as usize),
-                Op::Select(Select::Gather) if !n.args.is_empty() => {
-                    if let Some(w) = of[n.args[0].0 as usize] {
-                        of[i] = Some(w);
-                        gathered[i] = true;
-                    }
-                }
-                _ => {}
+            if let Op::Weight(w) = n.op {
+                of[i] = Some(w as usize);
+            } else if indirect
+                && let Some(&a) = n.args.first()
+                && let Some(w) = of[a.0 as usize]
+                && self.passes_weight(n, &self.nodes[a.0 as usize], g[a.0 as usize])
+            {
+                of[i] = Some(w);
+                g[i] = n.op == Op::Select(Select::Gather);
             }
         }
-        let mut direct = vec![true; self.weights.len()];
-        let mut used = vec![false; self.weights.len()];
+        let nw = self.weights.len();
+        let (mut ok, mut used) = (vec![true; nw], vec![false; nw]);
         for n in &self.nodes {
             for (pos, &a) in n.args.iter().enumerate() {
                 let ai = a.0 as usize;
-                if let Some(w) = of[ai] {
-                    if n.op == Op::Select(Select::Gather) && pos == 0 && !gathered[ai] {
-                        continue;
-                    }
+                if let Some(w) = of[ai]
+                    && (!indirect || pos != 0 || !self.passes_weight(n, &self.nodes[ai], g[ai]))
+                {
                     used[w] = true;
-                    if n.op != Op::Matmul || pos != 1 {
-                        direct[w] = false;
-                    }
+                    ok[w] &= n.op == Op::Matmul && pos == 1;
                 }
             }
         }
-        (0..self.weights.len())
-            .map(|i| used[i] && direct[i])
-            .collect()
+        ok.into_iter().zip(used).map(|(d, u)| d && u).collect()
     }
 }
 

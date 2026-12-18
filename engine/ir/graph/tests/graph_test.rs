@@ -94,75 +94,83 @@ fn verify_kept_and_shapes() {
 
 #[test]
 fn matmul_weights_gather() {
+    use std::cell::RefCell;
     use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK, Vocab};
     use tessera_graph::{
-        DType, Dim, Graph, Node, NodeId, Op, PathSeg, Row, Select, Stage, TensorType, Weight,
+        DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Select, Shape, Stage,
+        TensorType, View, Weight,
     };
 
-    let mut g = Graph::new(vec![
+    let (c, rd, hd) = (DimExpr::Const, DimExpr::from(Rows), DimExpr::from(Hidden));
+    let g = RefCell::new(Graph::new(vec![
         Dim::bounded(Rows, 16),
         Dim::fixed(Vocab, 32),
         Dim::fixed(Experts, 4),
         Dim::fixed(TopK, 2),
         Dim::fixed(Hidden, 64),
         Dim::fixed(Ffn, 64),
-    ]);
-    let emb_ty = TensorType::new([Vocab, Hidden], DType::F32);
-    let lin_ty = TensorType::new([Hidden, Hidden], DType::F32);
-    let exp_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
-    for (name, ty) in [
-        ("embed", emb_ty.clone()),
-        ("tied", emb_ty.clone()),
-        ("dense", lin_ty.clone()),
-        ("expert", exp_ty.clone()),
-    ] {
-        g.weights.push(Weight {
-            path: vec![PathSeg::Field(name.into())],
-            ty,
-        });
-    }
-    let mut add = |op: Op, args: Vec<NodeId>, ty: TensorType| {
+    ]));
+    let push = |op, args, s: &[DimExpr]| {
+        let mut g = g.borrow_mut();
         let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
+        let ty = TensorType::new(s.to_vec(), DType::F32);
+        let n = Node {
             op,
             args,
             ty,
             numerics: None,
-        });
+        };
+        g.nodes.push(n);
         id
     };
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let toks = add(
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        TensorType::new([Rows], DType::U32),
-    );
-    let ids = add(
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        TensorType::new([Rows, TopK], DType::U32),
-    );
-    let w_emb = add(Op::Weight(0), vec![], emb_ty.clone());
-    let w_tied = add(Op::Weight(1), vec![], emb_ty);
-    let w_dense = add(Op::Weight(2), vec![], lin_ty);
-    let w_exp = add(Op::Weight(3), vec![], exp_ty);
-    let e0 = add(Op::Select(Select::Gather), vec![w_emb, toks], x_ty.clone());
-    let e1 = add(Op::Select(Select::Gather), vec![w_tied, toks], x_ty.clone());
-    let x = add(Op::Row(Row(vec![Stage::Add])), vec![e0, e1], x_ty.clone());
-    let h = add(Op::Matmul, vec![x, w_dense], x_ty);
-    let pick_ty = TensorType::new([Rows, TopK, Ffn, Hidden], DType::F32);
-    let picked = add(Op::Select(Select::Gather), vec![w_exp, ids], pick_ty);
-    add(
-        Op::Matmul,
-        vec![h, picked],
-        TensorType::new([Rows, TopK, Ffn], DType::F32),
-    );
-    add(
-        Op::Matmul,
-        vec![h, w_tied],
-        TensorType::new([Rows, Vocab], DType::F32),
-    );
-    assert_eq!(g.matmul_weights(), vec![false, false, true, true]);
+    let wt = |s: &[DimExpr]| {
+        let ty = TensorType::new(s.to_vec(), DType::F32);
+        let i = g.borrow().weights.len() as u32;
+        let path = vec![PathSeg::Field(format!("w{i}"))];
+        g.borrow_mut().weights.push(Weight { path, ty });
+        push(Op::Weight(i), vec![], s)
+    };
+    let xs = [rd.clone(), hd.clone()];
+    let inp = |p, s: &[DimExpr]| push(Op::Input { entry: 0, port: p }, vec![], s);
+    let gat = |a, b| push(Op::Select(Select::Gather), vec![a, b], &xs);
+    let mm = |a, b| push(Op::Matmul, vec![a, b], &xs);
+    let add = |a, b| push(Op::Row(Row(vec![Stage::Add])), vec![a, b], &xs);
+    let rs = |a, s: &[DimExpr]| push(Op::View(View::Reshape(Shape(s.to_vec()))), vec![a], s);
+    let sl = |a, axis, len, s: &[DimExpr]| {
+        let v = View::Slice {
+            axis,
+            start: c(0),
+            len: c(len),
+        };
+        push(Op::View(v), vec![a], s)
+    };
+    let (toks, ids) = (inp(0, &xs), inp(1, &xs));
+    let [w0, w1] = [0, 1].map(|_| wt(&[Vocab.into(), hd.clone()]));
+    let w2 = wt(&[hd.clone(), hd.clone()]);
+    let w3 = wt(&[Experts.into(), Ffn.into(), hd.clone()]);
+    let x = add(gat(w0, toks), gat(w1, toks));
+    let h = mm(x, w2);
+    let _ = (mm(h, gat(w3, ids)), mm(h, w1));
+    let (s2, s3) = ([c(8), hd.clone()], [c(2), c(4), hd.clone()]);
+    let wv = || wt(&s2);
+    let r0 = rs(wv(), &[c(2), c(4), c(64)]);
+    mm(h, r0);
+    mm(h, sl(rs(wv(), &s3), 1, 2, &[c(2), c(2), hd.clone()]));
+    mm(h, sl(wv(), 0, 4, &[c(4), hd.clone()]));
+    mm(h, sl(wv(), 1, 32, &[c(8), c(32)]));
+    mm(h, rs(wv(), &[c(16), c(32)]));
+    let ra = rs(wv(), &s3);
+    add(ra, ra);
+    mm(rs(wv(), &s3), r0);
+    rs(wv(), &s3);
+    mm(h, rs(wt(std::slice::from_ref(&hd)), &[c(1), hd.clone()]));
+    let wm = wv();
+    let _ = (mm(h, wm), mm(h, sl(wm, 0, 4, &[c(4), hd])));
+    let ok = [0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1].map(|b| b == 1);
+    let dir = [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].map(|b| b == 1);
+    let g = g.into_inner();
+    assert_eq!(g.matmul_weights(), ok);
+    assert_eq!(g.direct_matmul_weights(), dir);
 }
 
 #[test]
