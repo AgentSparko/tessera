@@ -2295,7 +2295,11 @@ dependencies = [
 name = "tessera-chat-formats"
 version = "0.1.0"
 dependencies = [
+ "minijinja",
+ "serde",
+ "serde_json",
  "tessera-chat",
+ "tessera-testkit",
 ]
 
 [[package]]

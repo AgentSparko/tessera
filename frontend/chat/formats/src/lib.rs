@@ -1,5 +1,11 @@
 //! Built-in reply formats and dialects, one per model family.
 
+mod mistral5;
+#[cfg(test)]
+mod mistral5_test;
+
+tessera_chat::renderer!(&mistral5::Mistral5);
+
 tessera_chat::reply_format!("deepseek", include_str!("../deepseek.json"));
 tessera_chat::reply_format!("deepseek_v41", include_str!("../deepseek_v41.json"));
 tessera_chat::reply_format!("gemma4", include_str!("../gemma4.json"));
@@ -7,6 +13,7 @@ tessera_chat::reply_format!("glm53", include_str!("../glm53.json"));
 tessera_chat::reply_format!("granite", include_str!("../granite.json"));
 tessera_chat::reply_format!("hy4", include_str!("../hy4.json"));
 tessera_chat::reply_format!("inkling2", include_str!("../inkling2.json"));
+tessera_chat::reply_format!("mistral5", include_str!("../mistral5.json"));
 tessera_chat::reply_format!("qwen3", include_str!("../qwen3.json"));
 tessera_chat::reply_format!("qwen35", include_str!("../qwen35.json"));
 tessera_chat::reply_format!("smollm2", include_str!("../smollm2.json"));

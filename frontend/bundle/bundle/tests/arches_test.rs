@@ -36,11 +36,11 @@ fn families_register() {
     assert_eq!(img_in[0].0, "x_embedder.weight");
     assert!(rules(include_str!("../names/qwen3_vl.json")).unwrap().len() >= 40);
     let renderers: Vec<_> = RENDERERS.iter().map(|r| r.name()).collect();
-    assert_eq!(renderers, ["kimi_k3"]);
+    assert_eq!(renderers, ["kimi_k3", "mistral5"]);
     let mut formats: Vec<_> = FORMATS.iter().map(|f| f.name).collect();
     formats.sort_unstable();
     let want: Vec<_> =
-        "deepseek deepseek_v41 gemma4 glm53 granite hy4 inkling2 kimi_k31 qwen3 qwen35 smollm2"
+        "deepseek deepseek_v41 gemma4 glm53 granite hy4 inkling2 kimi_k31 mistral5 qwen3 qwen35 smollm2"
             .split_whitespace()
             .collect();
     assert_eq!(formats, want);

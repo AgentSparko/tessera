@@ -1,0 +1,32 @@
+{
+  "requires": [
+    "[ARGS]"
+  ],
+  "stop": [
+    "</s>"
+  ],
+  "fields": {
+    "thinking": {
+      "open": "[THINK]",
+      "close": "[/THINK]",
+      "content": "text"
+    },
+    "content": {
+      "close": "</s>",
+      "content": "text"
+    },
+    "tool_calls": {
+      "open_pattern": "\\[TOOL_CALLS\\](?P<name>[^\\[]+)\\[ARGS\\]",
+      "call_prefix": "[TOOL_CALLS]{name}[ARGS]",
+      "close_pattern": "(?=\\[TOOL_CALLS\\]|</s>|$)",
+      "content": "json",
+      "transform": {
+        "type": "function",
+        "function": {
+          "name": "{name}",
+          "arguments": "{content}"
+        }
+      }
+    }
+  }
+}

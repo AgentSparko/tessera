@@ -7,4 +7,10 @@ publish.workspace = true
 description = "Built-in reply formats for model families"
 
 [dependencies]
+minijinja = { version = "3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 tessera-chat = { workspace = true }
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }
