@@ -7,6 +7,7 @@ use super::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tessera_bundle_core::Overrides;
 use tessera_engine::Settings;
@@ -14,6 +15,8 @@ use tessera_engine::metrics::CounterWindow;
 use tessera_testkit::{Noise, Scratch, max_abs_diff};
 
 const TINY_CFG: &str = r#"{"architectures":["Nemotron3_5AsrForRNNT"],"model_type":"nemotron3_5_asr","hidden_act":"relu","vocab_size":16,"blank_token_id":15,"decoder_hidden_size":16,"num_decoder_layers":2,"num_prompts":4,"default_prompt_id":1,"prompt_intermediate_size":32,"max_symbols_per_step":3,"encoder_config":{"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":64,"num_mel_bins":128,"subsampling_factor":8,"subsampling_conv_channels":16,"subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,"conv_kernel_size":9,"sliding_window":9,"max_position_embeddings":128,"scale_input":false,"hidden_act":"silu","default_num_lookahead_tokens":3,"supported_num_lookahead_tokens":[3,0]}}"#;
+/// Serializes tests that read the global `ASR_STREAM` counters.
+static COUNTERS: Mutex<()> = Mutex::new(());
 const NORMS: &str =
     "norm_feed_forward1 norm_self_att norm_conv conv.norm norm_feed_forward2 norm_out";
 const ATTN: &str = "q_proj k_proj v_proj o_proj relative_k_proj";
@@ -93,6 +96,7 @@ pub(super) fn write_tiny_model(dir: &Path) {
 
 #[test]
 fn runner_parity() {
+    let _counters = COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = Scratch::new("nemotron_asr_stream");
     write_tiny_model(&dir);
     let sized = {
@@ -196,6 +200,7 @@ fn tone(seed: usize, len: usize) -> Vec<f32> {
 
 #[test]
 fn batched_sessions_match() {
+    let _counters = COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = Scratch::new("nemotron_asr_batch");
     write_tiny_model(&dir);
     let (o, s) = (Overrides::default(), Settings::default());
