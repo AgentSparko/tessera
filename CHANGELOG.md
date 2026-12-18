@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.8.9](https://github.com/kindlingai/tessera/compare/v0.8.8...v0.8.9) (2026-12-18)
+
+
+### Features
+
+* **draft:** add --draft-head-dtype override for headed drafters ([#3446](https://github.com/kindlingai/tessera/issues/3446)) ([bc21a2f](https://github.com/kindlingai/tessera/commit/bc21a2f5fcd6b6cf754e2f76e20c49d60edd66b1))
+* **fitq:** add FITQ 1.0 container crate, storage forms, and CUDA kernels ([#3657](https://github.com/kindlingai/tessera/issues/3657)) ([29e1bec](https://github.com/kindlingai/tessera/commit/29e1bec9f14c47f30faf6542c1b19e1e278000e3))
+* **mistral5:** add native headless MTP speculative decoding ([#3673](https://github.com/kindlingai/tessera/issues/3673)) ([244d460](https://github.com/kindlingai/tessera/commit/244d460c95b47013e4f57299d758ee0425ba3dbc))
+
+
+### Bug Fixes
+
+* **cuda:** eliminate sm_121a register spills in flash_sunk fp8 and wide_residual ([#3701](https://github.com/kindlingai/tessera/issues/3701)) ([ba0c0cc](https://github.com/kindlingai/tessera/commit/ba0c0ccca6d51dc7829c962ce4bb9a09cd2eee08))
+* **exlr8:** fail loudly on bad release files and wrap mtp on all paths ([#3669](https://github.com/kindlingai/tessera/issues/3669)) ([1f74a13](https://github.com/kindlingai/tessera/commit/1f74a134bd18bb8da44ecec49bddbd060f3f9c37))
+* **gpukit:** compile NVRTC programs one at a time ([#3699](https://github.com/kindlingai/tessera/issues/3699)) ([81bf7cc](https://github.com/kindlingai/tessera/commit/81bf7cccc2288d1fb4e22eb284edbeebf3636771))
+* **graph,kernels:** keep lm_head column-sharded under Stage::Allow ([#3666](https://github.com/kindlingai/tessera/issues/3666)) ([fa439d7](https://github.com/kindlingai/tessera/commit/fa439d7824dc2215a64243450083a0175a3325de))
+* **metal-trellis:** send capped grouped decode to split-K ([#3677](https://github.com/kindlingai/tessera/issues/3677)) ([776efb8](https://github.com/kindlingai/tessera/commit/776efb817535197d00b82e5627c50ac4fee484cc))
+* **scripts:** run comment style rules in stickler.sh lint ([#3668](https://github.com/kindlingai/tessera/issues/3668)) ([09f13e8](https://github.com/kindlingai/tessera/commit/09f13e8239b51049e3f8f6bfb531f601044fd049))
+* **speculate:** coordinate TP collective KV growth and preflight agreement ([#3335](https://github.com/kindlingai/tessera/issues/3335)) ([e6c55fc](https://github.com/kindlingai/tessera/commit/e6c55fc9deacf14ee20e4c1bd17af31a58f3f21a))
+* **speculate:** share the solo round tail to clear a main near-copy ([#3713](https://github.com/kindlingai/tessera/issues/3713)) ([deeb3f1](https://github.com/kindlingai/tessera/commit/deeb3f1baa63ccf998e404b9781530a3d9566d89))
+
+
+### Performance
+
+* **cuda-attention:** add ROCm DSA lightning indexer kernel ([#3696](https://github.com/kindlingai/tessera/issues/3696)) ([9f09432](https://github.com/kindlingai/tessera/commit/9f09432a2696c169aa3560bac35082c4dc240bf3))
+* **cuda-delta:** add ROCm multi-Householder GDP kernel ([#3674](https://github.com/kindlingai/tessera/issues/3674)) ([40a16e3](https://github.com/kindlingai/tessera/commit/40a16e36590c4ddbf7bc2c8deb7e4a5d31f328cd))
+* **cuda-dflash:** add early PDL and evict=2..3 on mxfp8_verify ([#3671](https://github.com/kindlingai/tessera/issues/3671)) ([38e4332](https://github.com/kindlingai/tessera/commit/38e433265d63b38c715451295cd0bfefe87d6b85))
+* **cuda-ds41:** add opt-in in-place bias reduction for grouped MXFP4 dmix ([#3680](https://github.com/kindlingai/tessera/issues/3680)) ([c614b7c](https://github.com/kindlingai/tessera/commit/c614b7c0dc9e1668612d576fc4aa1d01e80506c4))
+* **cuda-ds41:** add stacked_mx8 tc16 split-K entries ([#3708](https://github.com/kindlingai/tessera/issues/3708)) ([0425e8d](https://github.com/kindlingai/tessera/commit/0425e8d0b2b5bc9fd131ed88dd5ad16754f06366))
+* **cuda-ds41:** guard stacked_mx8 tc128 row_outer on weight size ([#3709](https://github.com/kindlingai/tessera/issues/3709)) ([a30c4c2](https://github.com/kindlingai/tessera/commit/a30c4c2ea8316bb2e608668963a5bdf838325576))
+* **cuda-ds41:** prefetch stacked_mx8 chunk 0 before PDL wait ([#3702](https://github.com/kindlingai/tessera/issues/3702)) ([eb9c419](https://github.com/kindlingai/tessera/commit/eb9c419d4418c15548b7933f038ee8a9e2152819))
+* **cuda-ds41:** reuse shared MXFP8 prefill prep in grouped MXFP4 ([#3682](https://github.com/kindlingai/tessera/issues/3682)) ([8455c1d](https://github.com/kindlingai/tessera/commit/8455c1d2b91bd243eac1743e743fe93b54f86d18))
+* **cuda-kernels:** add ROCm fast top_k kernel ([#3697](https://github.com/kindlingai/tessera/issues/3697)) ([f93e92f](https://github.com/kindlingai/tessera/commit/f93e92f6e6f7f709e1e7c8de0128150ff0278152))
+* **cuda-rocm-attention:** enable BK=32 and warp-per-row D=256 staging in flash_sunk_rocm ([#3684](https://github.com/kindlingai/tessera/issues/3684)) ([dc2cc5c](https://github.com/kindlingai/tessera/commit/dc2cc5c4bef67a9974c70547e5ba03beb3c354f2))
+* **cuda-rocm-attention:** tile single-slot ROCm convolution prefill ([#3704](https://github.com/kindlingai/tessera/issues/3704)) ([2b81d02](https://github.com/kindlingai/tessera/commit/2b81d026415824a2d158848c092ee48139571e2d))
+* **device-linear:** fuse clamped_relu2 epilogue in ROCm BF16 GEMV ([#3686](https://github.com/kindlingai/tessera/issues/3686)) ([0d4b087](https://github.com/kindlingai/tessera/commit/0d4b087bdd6c908cbe23902adecda6f64891c28a))
+* **graph:** generalize coalesce_moe_sums to all multi-rank TP (ranks &gt;= 2) ([#3679](https://github.com/kindlingai/tessera/issues/3679)) ([41fa9c4](https://github.com/kindlingai/tessera/commit/41fa9c4b27f9ac55fd63b3364cd0b0f0d1250434))
+* **intel-trellis:** decode each multi-row tile once per row group ([#3605](https://github.com/kindlingai/tessera/issues/3605)) ([5ad4164](https://github.com/kindlingai/tessera/commit/5ad416479ee8cc19eb7cb1b85a97fc4f55503a16))
+* **rocm-kernels:** fuse sigmoid router GEMV and top-k ([#3693](https://github.com/kindlingai/tessera/issues/3693)) ([f05fe70](https://github.com/kindlingai/tessera/commit/f05fe702990fec4710011e6fe8618ee53ada27bf))
+* **rocm-linear:** add native ROCm picked MXFP4 decode kernel ([#3676](https://github.com/kindlingai/tessera/issues/3676)) ([7170da9](https://github.com/kindlingai/tessera/commit/7170da9f7226a65997825e64b44b42bd15e7b28f))
+* **rocm-linear:** load picked MXFP4 decode blocks directly into registers ([#3703](https://github.com/kindlingai/tessera/issues/3703)) ([ec79b6c](https://github.com/kindlingai/tessera/commit/ec79b6cf2b394b58d26d0e5c69abec2c9cdcfdf4))
+* **rules:** fuse sibling MXFP8 GEMV projections on ROCm ([#3711](https://github.com/kindlingai/tessera/issues/3711)) ([eea3bad](https://github.com/kindlingai/tessera/commit/eea3bad139ec9fe1e6284064fcef2cdd0edcb0ac))
+* **rules:** support asymmetric multi-Householder gdn_ab on ROCm ([#3700](https://github.com/kindlingai/tessera/issues/3700)) ([48b9bf8](https://github.com/kindlingai/tessera/commit/48b9bf86f2aacfefd672bc9f4014644b1a921d0d))
+
 ## [0.8.8](https://github.com/kindlingai/tessera/compare/v0.8.7...v0.8.8) (2026-12-18)
 
 
