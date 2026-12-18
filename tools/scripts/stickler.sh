@@ -100,6 +100,14 @@ case "${1:-} ${2:-}" in
     fi
     status=0
     "$bin" "$@" || status=$?
+    # CI also runs the comment style rules on the added lines.
+    spacy="$HOME/.cache/tessera/check/spacy"
+    [ -d "$spacy" ] || "$bin" style fetch "$spacy"
+    if $staged; then
+        "$bin" style staged "$spacy" || status=$?
+    else
+        "$bin" style diff "$spacy" "$base" "${head:-HEAD}" || status=$?
+    fi
     if [ -s "$json" ]; then
         git -c core.quotePath=false diff --numstat --no-renames "${range[@]}" |
             "$root/tools/scripts/crate-headroom.sh" "$json" ||
