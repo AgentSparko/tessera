@@ -657,7 +657,8 @@ __device__ __forceinline__ void fitq_rot_out_store(
     uint32_t out_base,
     uint32_t ob,
     uint32_t rot_out,
-    uint32_t y_bf16
+    uint32_t y_bf16,
+    const uint32_t* slot_list = nullptr
 ) {
     uint32_t tid = threadIdx.x;
     __syncthreads();
@@ -669,7 +670,8 @@ __device__ __forceinline__ void fitq_rot_out_store(
         if (tid < ob) {
             uint32_t r = out_base + tid;
             float val = row_s[tid] * fitq_sign(out_signs, r);
-            fitq_store_y(y, (m_base + b) * n + r, val, y_bf16);
+            uint32_t dst_row = slot_list ? slot_list[m_base + b] : (m_base + b);
+            fitq_store_y(y, dst_row * n + r, val, y_bf16);
         }
         __syncthreads();
     }
@@ -682,7 +684,7 @@ union alignas(16) FitqMmaSmem {
 };
 
 // Tensor-Core m16n8k32 u8*s8 prefill block for 128 rows.
-template <int CODE, u32 NT>
+template <int CODE, u32 NT, bool IS_MOE = false>
 __device__ __forceinline__ void fitq_mma_block(
     const uint8_t* w,
     const uint8_t* prep,
@@ -694,7 +696,9 @@ __device__ __forceinline__ void fitq_mma_block(
     uint32_t n,
     uint32_t k,
     uint32_t out_base,
-    uint32_t y_bf16
+    uint32_t y_bf16,
+    uint32_t expert = 0u,
+    const uint32_t* slots = nullptr
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t warp = tid >> 5u;
@@ -713,7 +717,8 @@ __device__ __forceinline__ void fitq_mma_block(
     }
 
     uint32_t b_tok = (warp << 3u) + r_lo;
-    uint32_t b_row = (b_tok < m_cnt) ? (m_base + b_tok) : (m_base + m_cnt - 1u);
+    uint32_t b_idx = (b_tok < m_cnt) ? b_tok : (m_cnt - 1u);
+    uint32_t b_row = IS_MOE ? slots[b_idx] : (m_base + b_idx);
     const uint32_t* a_row = reinterpret_cast<const uint32_t*>(prep + (uint64_t)b_row * (uint64_t)k);
 
     if (warp < NT) {
@@ -739,7 +744,9 @@ __device__ __forceinline__ void fitq_mma_block(
     if constexpr (CODE < 7) {
         st_lo = trellis::fitq::make_step<CODE>((r_lo << 2u) | lane4);
     }
-    const uint8_t* streams = w + 32u;
+    const uint8_t* streams = IS_MOE
+        ? (w + *reinterpret_cast<const uint64_t*>(w + 32u + (uint64_t)expert * 16ull))
+        : (w + 32u);
     uint32_t kt = k >> 4u;
     const uint32_t* tile_row = reinterpret_cast<const uint32_t*>(streams)
         + (uint64_t)((out_base + warp_r) >> 4u) * (uint64_t)kt * (uint64_t)TW;
@@ -790,9 +797,11 @@ __device__ __forceinline__ void fitq_mma_block(
     uint32_t r_hi_g = out_base + warp_r + r_hi;
     uint64_t meta_off = ((uint64_t)m * (uint64_t)k + 15ull) & ~15ull;
     const uint32_t* hdr = reinterpret_cast<const uint32_t*>(w);
-    uint32_t rot_in = hdr[2];
-    uint32_t rot_out = hdr[3];
-    float unit = __uint_as_float(hdr[4]);
+    uint32_t rot_in = IS_MOE ? hdr[3] : hdr[2];
+    uint32_t rot_out = IS_MOE ? hdr[4] : hdr[3];
+    float unit = IS_MOE
+        ? __uint_as_float(*reinterpret_cast<const uint32_t*>(w + 32u + (uint64_t)expert * 16ull + 12u))
+        : __uint_as_float(hdr[4]);
     uint32_t stream_len = trellis::fitq::stream_bytes(CODE, n, k);
     const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
     uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5u) * 4u) : 0u;
@@ -802,7 +811,7 @@ __device__ __forceinline__ void fitq_mma_block(
 
     float sr_lo = fitq_f16(s_row[r_lo_g]);
     float sr_hi = fitq_f16(s_row[r_hi_g]);
-    const uint8_t* meta_base = prep + meta_off + (uint64_t)m_base * 8ull;
+    const uint8_t* meta_base = prep + meta_off;
     uint32_t c0 = lane4 << 1u;
     uint32_t c1 = c0 + 1u;
 
@@ -815,16 +824,18 @@ __device__ __forceinline__ void fitq_mma_block(
 
         uint32_t m0_l = t_base + c0;
         uint32_t m1_l = t_base + c1;
+        uint32_t m0_row = (m0_l < m_cnt) ? (IS_MOE ? slots[m0_l] : (m_base + m0_l)) : 0u;
+        uint32_t m1_row = (m1_l < m_cnt) ? (IS_MOE ? slots[m1_l] : (m_base + m1_l)) : 0u;
         float y_lo0 = 0.0f, y_hi0 = 0.0f, y_lo1 = 0.0f, y_hi1 = 0.0f;
         if (m0_l < m_cnt) {
-            float am0 = *reinterpret_cast<const float*>(meta_base + (uint64_t)m0_l * 8ull);
-            int sa0 = *reinterpret_cast<const int*>(meta_base + (uint64_t)m0_l * 8ull + 4ull);
+            float am0 = *reinterpret_cast<const float*>(meta_base + (uint64_t)m0_row * 8ull);
+            int sa0 = *reinterpret_cast<const int*>(meta_base + (uint64_t)m0_row * 8ull + 4ull);
             y_lo0 = trellis::fitq::epilogue(d[ti][0], sa0, am0, CODE, C256, unit, sr_lo);
             y_hi0 = trellis::fitq::epilogue(d[ti][2], sa0, am0, CODE, C256, unit, sr_hi);
         }
         if (m1_l < m_cnt) {
-            float am1 = *reinterpret_cast<const float*>(meta_base + (uint64_t)m1_l * 8ull);
-            int sa1 = *reinterpret_cast<const int*>(meta_base + (uint64_t)m1_l * 8ull + 4ull);
+            float am1 = *reinterpret_cast<const float*>(meta_base + (uint64_t)m1_row * 8ull);
+            int sa1 = *reinterpret_cast<const int*>(meta_base + (uint64_t)m1_row * 8ull + 4ull);
             y_lo1 = trellis::fitq::epilogue(d[ti][1], sa1, am1, CODE, C256, unit, sr_lo);
             y_hi1 = trellis::fitq::epilogue(d[ti][3], sa1, am1, CODE, C256, unit, sr_hi);
         }
@@ -838,16 +849,26 @@ __device__ __forceinline__ void fitq_mma_block(
                 smem.y[c1 * 128u + warp_r + r_hi] = y_hi1;
             }
             fitq_rot_out_store(
-                smem.y, out_signs, y, m_base + t_base, t_cnt, n, out_base, 128u, rot_out, y_bf16
+                smem.y,
+                out_signs,
+                y,
+                IS_MOE ? t_base : (m_base + t_base),
+                t_cnt,
+                n,
+                out_base,
+                128u,
+                rot_out,
+                y_bf16,
+                IS_MOE ? slots : nullptr
             );
         } else {
             if (m0_l < m_cnt) {
-                fitq_store_y(y, (m_base + m0_l) * n + r_lo_g, y_lo0, y_bf16);
-                fitq_store_y(y, (m_base + m0_l) * n + r_hi_g, y_hi0, y_bf16);
+                fitq_store_y(y, m0_row * n + r_lo_g, y_lo0, y_bf16);
+                fitq_store_y(y, m0_row * n + r_hi_g, y_hi0, y_bf16);
             }
             if (m1_l < m_cnt) {
-                fitq_store_y(y, (m_base + m1_l) * n + r_lo_g, y_lo1, y_bf16);
-                fitq_store_y(y, (m_base + m1_l) * n + r_hi_g, y_hi1, y_bf16);
+                fitq_store_y(y, m1_row * n + r_lo_g, y_lo1, y_bf16);
+                fitq_store_y(y, m1_row * n + r_hi_g, y_hi1, y_bf16);
             }
         }
     }

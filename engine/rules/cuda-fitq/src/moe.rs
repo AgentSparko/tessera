@@ -4,10 +4,11 @@ use crate::{
     DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, TILE_SMEM, gemm_load_est, pick_ob,
     plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
 };
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, needs, sm_arch};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
+use tessera_lower::module::Target;
 use tessera_lower::sites;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Tree, load_key,
@@ -19,6 +20,12 @@ tessera_device::device_module!(
     moe_text,
     moe_source_with = Cuda("fitq_moe.kernel", SRC, DECODE_HDR)
 );
+
+tessera_lower::knob_table! {
+    kernel "cuda_fitq_moe_mma" as FitqMoeTune;
+    moe_mma_min_rows = 32, knob 8..=1024;
+    moe_mma_nt = 4, knob 1..=8;
+}
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -125,6 +132,121 @@ fn moe_gemm_load(k: &FitqMoeGemm, _: usize) -> Option<Load> {
     )
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_moe_bin",
+    sizes = [self.rows, self.experts],
+    work = self.rows,
+    guess = GUESS * 0.01,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, 0, GEMM_THREADS),
+    accepts = input == 0 && form.name() == "u32",
+    emits = form.name() == "f32",
+    source = moe_source_with("fitq_moe_bin", []),
+    launches = moe_bin_launches,
+    shape = Shape::grid((1, 1), GEMM_THREADS),
+    load = moe_bin_load,
+    load_key = load_key((self.rows, self.experts, self.first, self.bm)),
+)]
+struct FitqMoeBin {
+    rows: usize,
+    experts: usize,
+    first: usize,
+    bm: usize,
+}
+
+fn moe_bin_launches(k: &FitqMoeBin, step: &Step) -> Vec<Launch> {
+    vec![Launch::plain(
+        step,
+        &[k.rows, k.experts, k.first, k.bm],
+        k.shape().expect("grid"),
+    )]
+}
+
+fn moe_bin_load(k: &FitqMoeBin, _: usize) -> Option<Load> {
+    Some(Load {
+        threads: GEMM_THREADS,
+        group: GEMM_THREADS,
+        trips: k.rows.div_ceil(GEMM_THREADS).max(1) as f64,
+        reads: vec![(k.rows * 4) as f64],
+        written: (bin_f32_len(k.rows, k.experts, k.bm) * 4) as f64,
+        ..Load::default()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_moe_mma",
+    sizes = [self.rows, self.n, self.k],
+    work = self.rows * self.n * self.k,
+    guess = GUESS * 0.05,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, 4096, GEMM_THREADS),
+    accepts = moe_mma_accepts(input, form, self.form),
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
+    source = moe_source_with("fitq_moe_mma", [("FITQ_MOE_NT", self.nt)]),
+    launches = moe_mma_launches,
+    shape = Shape::grid((self.n / 128, self.max_tiles), GEMM_THREADS),
+    load = moe_mma_load,
+    load_key = load_key((self.rows, self.experts, self.n, self.k, self.nt, self.flags)),
+)]
+struct FitqMoeMma {
+    rows: usize,
+    experts: usize,
+    n: usize,
+    k: usize,
+    nt: usize,
+    max_tiles: usize,
+    flags: u32,
+    form: &'static dyn Stored,
+}
+
+fn moe_mma_accepts(input: usize, form: &dyn Stored, w_form: &dyn Stored) -> bool {
+    match input {
+        0 | 2 => form.name() == "f32",
+        1 => form.name() == w_form.name(),
+        _ => false,
+    }
+}
+
+fn moe_mma_launches(k: &FitqMoeMma, step: &Step) -> Vec<Launch> {
+    moe_launch(
+        step,
+        &[k.rows, k.experts, k.n, k.k],
+        k.shape().expect("grid"),
+        k.flags,
+    )
+}
+
+fn moe_mma_load(k: &FitqMoeMma, _: usize) -> Option<Load> {
+    let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
+    gemm_load_est(
+        (k.n / 128) * k.max_tiles,
+        k.k / 2,
+        k.nt * 8,
+        vec![(k.experts * k.n * k.k / 2) as f64, (k.rows * k.k) as f64],
+        (k.rows * k.n * y_w) as f64,
+        4096.0,
+    )
+}
+
+fn moe_max_tiles(rows: usize, experts: usize, bm: usize) -> usize {
+    experts + 1 + rows / bm
+}
+
+fn bin_f32_len(rows: usize, experts: usize, bm: usize) -> usize {
+    1 + 2 * (experts + 1) + rows + 3 * moe_max_tiles(rows, experts, bm)
+}
+
+fn pick_moe_nt(want: usize) -> usize {
+    for nt in [1, 2, 4, 8] {
+        if want <= nt {
+            return nt;
+        }
+    }
+    8
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let site: sites::Matmul = tree.site(at)?;
@@ -155,6 +277,55 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags,
         form: site.form,
     };
+    let experts = *tree.node(site.w).shape.first()?;
+    let target = Target {
+        rows: x_rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = FitqMoeTune::at(&tree.knobs, target);
+    if experts > 0
+        && ob == 128
+        && site.k.is_multiple_of(32)
+        && site.m >= tune.moe_mma_min_rows()
+        && sm_arch(&tree.chip).is_some_and(|v| v >= 80)
+    {
+        let nt = pick_moe_nt(tune.moe_mma_nt());
+        let bm = nt * 8;
+        let max_tiles = moe_max_tiles(site.m, experts, bm);
+        let bin = FitqMoeBin {
+            rows: site.m,
+            experts,
+            first,
+            bm,
+        };
+        let mma = FitqMoeMma {
+            rows: site.m,
+            experts,
+            n: site.n,
+            k: site.k,
+            nt,
+            max_tiles,
+            flags,
+            form: site.form,
+        };
+        return Some(vec![
+            Draft::new(
+                prep,
+                [Read::Node(site.x), Read::Node(site.w), Read::Node(pick.ids)],
+                prep_f32_len(site.m, site.k),
+            ),
+            Draft::new(
+                bin,
+                [Read::Node(pick.ids)],
+                bin_f32_len(site.m, experts, bm),
+            ),
+            Draft::new(
+                mma,
+                [Read::Draft(0), Read::Node(site.w), Read::Draft(1)],
+                site.m * site.n,
+            ),
+        ]);
+    }
     let gemm = FitqMoeGemm {
         rows: site.m,
         n: site.n,

@@ -126,73 +126,84 @@ fn fitq_cuda_parity() {
         );
     }
 
-    let (m, topk, experts, n, k) = (2usize, 2usize, 4usize, 64usize, 64usize);
-    let codes = [FitqCode::T2, FitqCode::T3p5, FitqCode::T4, FitqCode::Plain8];
-    let mats: Vec<Vec<u8>> = codes
-        .iter()
-        .map(|&c| make_matrix(&mut seed, c, [n, k, 64, 64]))
-        .collect();
-    let items: Vec<_> = codes
-        .iter()
-        .zip(&mats)
-        .map(|(&c, b)| {
-            (
-                c,
-                if matches!(c, FitqCode::Plain8) {
-                    1.0
-                } else {
-                    0.05
+    for (m, topk, n, k, ids_vec) in [
+        (2usize, 2usize, 64usize, 64usize, vec![0u32, 3, 1, 2]),
+        (
+            18usize,
+            2usize,
+            128usize,
+            128usize,
+            (0..36u32).map(|i| (i * 3 + 1) % 4).collect(),
+        ),
+    ] {
+        let experts = 4usize;
+        let codes = [FitqCode::T2, FitqCode::T3p5, FitqCode::T4, FitqCode::Plain8];
+        let mats: Vec<Vec<u8>> = codes
+            .iter()
+            .map(|&c| make_matrix(&mut seed, c, [n, k, k, n]))
+            .collect();
+        let items: Vec<_> = codes
+            .iter()
+            .zip(&mats)
+            .map(|(&c, b)| {
+                (
+                    c,
+                    if matches!(c, FitqCode::Plain8) {
+                        1.0
+                    } else {
+                        0.05
+                    },
+                    &b[HEAD..],
+                )
+            })
+            .collect();
+        let mix = pack_mix(
+            MixMeta {
+                experts,
+                n,
+                k,
+                rot_in: k,
+                rot_out: n,
+            },
+            &items,
+        );
+        let model = Model::new(vec![
+            Dim::bounded(Rows, m as u64),
+            Dim::fixed(TopK, topk as u64),
+            Dim::fixed(Experts, experts as u64),
+            Dim::fixed(Hidden, k as u64),
+            Dim::fixed(Ffn, n as u64),
+        ]);
+        let w: MoeW = declare(&model);
+        let [x, ids] = model.entry(
+            EntryKind::Forward,
+            [
+                Port {
+                    role: Role::Logits,
+                    ty: TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32),
                 },
-                &b[HEAD..],
-            )
-        })
-        .collect();
-    let mix = pack_mix(
-        MixMeta {
-            experts,
-            n,
-            k,
-            rot_in: 64,
-            rot_out: 64,
-        },
-        &items,
-    );
-    let model = Model::new(vec![
-        Dim::bounded(Rows, m as u64),
-        Dim::fixed(TopK, topk as u64),
-        Dim::fixed(Experts, experts as u64),
-        Dim::fixed(Hidden, k as u64),
-        Dim::fixed(Ffn, n as u64),
-    ]);
-    let w: MoeW = declare(&model);
-    let [x, ids] = model.entry(
-        EntryKind::Forward,
-        [
-            Port {
-                role: Role::Logits,
-                ty: TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![Rows.into(), TopK.into()], DType::U32),
-            },
-        ],
-    );
-    let g = model.finish([(
-        Role::Logits,
-        &x.reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
-            .expand(1, TopK)
-            .matmul_rows(&model.pick(&w.w, &ids)),
-    )]);
-    check_parity(
-        &g,
-        m as u64,
-        "fitq_mix",
-        vec![experts, n, k],
-        mix,
-        vec![
-            fill_f32(vec![m, k], 1.0, &mut rng),
-            Tensor::u32(vec![m, topk], vec![0, 3, 1, 2]),
-        ],
-    );
+                Port {
+                    role: Role::Tokens,
+                    ty: TensorType::new(vec![Rows.into(), TopK.into()], DType::U32),
+                },
+            ],
+        );
+        let g = model.finish([(
+            Role::Logits,
+            &x.reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
+                .expand(1, TopK)
+                .matmul_rows(&model.pick(&w.w, &ids)),
+        )]);
+        check_parity(
+            &g,
+            m as u64,
+            "fitq_mix",
+            vec![experts, n, k],
+            mix,
+            vec![
+                fill_f32(vec![m, k], 1.0, &mut rng),
+                Tensor::u32(vec![m, topk], ids_vec),
+            ],
+        );
+    }
 }
