@@ -9,7 +9,7 @@ pub(crate) mod audio_test;
 mod diarize_test;
 
 use crate::Error;
-use crate::api::Step;
+use crate::api::{channel, collect};
 use std::f64::consts::PI;
 use std::io::Cursor;
 use std::time::Instant;
@@ -404,26 +404,12 @@ pub(crate) fn transcribe_audio(
             },
             ..crate::api::Params::default()
         };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let failed = |e: Error| TranscribeError::err(500, e.to_string());
+        let (sink, steps) = channel();
         generator
-            .generate_visual(
-                expanded,
-                Some(visual),
-                params,
-                Box::new(move |s| tx.send(s).is_ok()),
-            )
-            .map_err(|e| TranscribeError::err(500, e.to_string()))?;
-        let mut raw = String::new();
-        for step in rx {
-            match step {
-                Step::Token { text, .. } | Step::Text { text, .. } => raw.push_str(&text),
-                Step::Done { text, .. } => {
-                    raw.push_str(&text);
-                    break;
-                }
-                Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => {}
-            }
-        }
+            .generate_visual(expanded, Some(visual), params, sink)
+            .map_err(failed)?;
+        let raw = collect(steps, &mut |_| {}).map_err(failed)?.1;
         let (lang, text) = codec.parse(&raw, forced_lang);
         if detected_lang.is_none() {
             detected_lang = lang;

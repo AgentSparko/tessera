@@ -39,7 +39,13 @@ impl Generator for Stub {
         mut s: ApiSink,
     ) -> Result<(), Error> {
         let text = "language English<asr_text>plain".into();
-        s(Step::Text { token: 1, text });
+        let (finish, tokens, cached) = (Finish::Stop, 1, 0);
+        s(Step::Done {
+            text,
+            finish,
+            tokens,
+            cached,
+        });
         Ok(())
     }
     fn audio_codec(&self) -> Option<&'static dyn AudioCodec> {

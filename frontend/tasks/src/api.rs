@@ -563,6 +563,8 @@ pub use audio::{
     StreamAsr, StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector,
     WordTimestamp,
 };
+mod steps;
+pub(crate) use steps::{channel, collect};
 mod detect;
 pub use detect::{
     BoundingBox, Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection,

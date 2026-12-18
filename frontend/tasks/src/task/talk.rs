@@ -2,9 +2,8 @@
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{Format, Model, Params, Refused, Step};
+use crate::api::{Format, Model, Params, Refused, channel, collect};
 use std::borrow::Cow;
-use std::sync::mpsc;
 use tessera_chat::Message;
 
 impl Model {
@@ -59,22 +58,9 @@ impl Model {
             format,
             ..Params::default()
         };
-        let (sink, steps) = mpsc::channel();
-        generator.generate(ids, params, Box::new(move |step| sink.send(step).is_ok()))?;
-        let mut answer = String::new();
-        while let Ok(step) = steps.recv() {
-            let (text, done) = match step {
-                Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => continue,
-                Step::Token { text, .. } | Step::Text { text, .. } => (text, false),
-                Step::Done { text, .. } => (text, true),
-            };
-            each(&text);
-            answer += &text;
-            if done {
-                return Ok(answer);
-            }
-        }
-        Err("the engine stopped".into())
+        let (sink, steps) = channel();
+        generator.generate(ids, params, sink)?;
+        Ok(collect(steps, each)?.1)
     }
 }
 

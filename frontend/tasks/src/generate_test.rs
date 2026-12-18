@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::api::{Finish, Format, Generator, Params, Refused, Step, ToolChoice};
+use crate::api::{Finish, Format, Generator, Params, Refused, Step, ToolChoice, channel, collect};
 use crate::generate::{Generate, Queued, Steer};
 use crate::guided::Guides;
 use crate::scopes::{think_limit, think_phase};
@@ -71,6 +71,23 @@ fn done(tokens: usize, cached: usize) -> Step {
     }
 }
 
+/// An answer needs `Done`. A closed channel is an error.
+#[test]
+fn collect_needs_done() {
+    for ends in [false, true] {
+        let (mut sink, steps) = channel();
+        let text = "a".to_string();
+        assert!(sink(Step::Token { id: 3, text }));
+        if ends {
+            sink(done(1, 0));
+        }
+        drop(sink);
+        let got = collect(steps, &mut |_| {}).map_err(|e| e.to_string());
+        let want = (vec![3], "a".to_string());
+        assert_eq!(got, ends.then_some(want).ok_or("the engine stopped".into()));
+    }
+}
+
 #[test]
 fn speculative_engine_gate() {
     let (jobs, queue) = mpsc::channel();
@@ -112,14 +129,12 @@ fn check_stop_token_identity() {
     let file = r#"{"model":{"type":"WordLevel","vocab":{"preface ":0,"<think>é":1},"unk_token":"preface "},"decoder":{"type":"Fuse"}}"#.as_bytes();
     let (jobs, queue) = mpsc::channel();
     let queued = make_queued(file, Steer::Guided(None), jobs);
-    let (tx, rx) = mpsc::channel();
+    let (sink, rx) = channel();
     let params = Params {
         stop: vec!["ZZ".into()],
         ..Params::default()
     };
-    queued
-        .generate(vec![0], params, Box::new(move |step| tx.send(step).is_ok()))
-        .unwrap();
+    queued.generate(vec![0], params, sink).unwrap();
     let (_, mut engine_sink) = queue.recv().unwrap().into_parts();
     assert!(engine_sink(Event::Spec {
         drafted: 4,
@@ -268,8 +283,7 @@ fn guarded(server: Option<&str>) -> (Queued, mpsc::Receiver<crate::generate::Job
 /// A looping answer's run requests, client ids and last step.
 fn guard_run(mode: &str, after: &[u32]) -> (Vec<tessera_engine::Request>, Vec<u32>, Step) {
     let (queued, queue) = guarded(Some(&format!("{mode},min=4,text=z")));
-    let (tx, rx) = mpsc::channel();
-    let sink = Box::new(move |step| tx.send(step).is_ok());
+    let (sink, rx) = channel();
     queued
         .generate(vec![7, 7], thinking(Some(100)), sink)
         .unwrap();
