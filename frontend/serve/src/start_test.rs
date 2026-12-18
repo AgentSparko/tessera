@@ -105,6 +105,8 @@ fn loading_flags() {
     assert!(o.flag("--read-threads", "0".into()).is_none());
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
+    let h = crate::start::help();
+    assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
 }
 
 #[test]

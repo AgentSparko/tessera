@@ -1,9 +1,9 @@
-//! `transcribe`: transcribe and optionally diarize an audio file.
+//! `task transcribe`: transcribe and optionally diarize an audio file.
 
 #[cfg(test)]
 mod transcribe_test;
 
-use crate::source::{Origin, Source, Stop};
+use crate::source::{Origin, Source};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tessera_recipe::Files;
@@ -17,7 +17,7 @@ use tessera_tasks::task::{Argv, Field, Json, Role, Run, Sink, Task, Usage};
 
 const FORMATS: [&str; 5] = ["text", "json", "diarized_json", "verbose_json", "rttm"];
 
-/// Parsed arguments for `tesserax transcribe`.
+/// Parsed arguments for `tesserax task transcribe`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Transcribe {
     pub audio: PathBuf,
@@ -397,7 +397,7 @@ fn emit_output(
 
 impl Task for Transcribe {
     const NAME: &'static str = "transcribe";
-    const KIND: Option<&'static str> = None;
+    const KIND: Option<&'static str> = Some("transcribe");
     const ABOUT: &'static str = "Transcribe and optionally diarize an audio file.";
     const EXAMPLE: Option<&'static str> = None;
     const FIELDS: &'static [Field] = TRANSCRIBE_FIELDS;
@@ -540,14 +540,9 @@ impl Task for Transcribe {
 impl Run<Option<Origin>> for Transcribe {
     fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
         self.validate()?;
-        if origin.is_none() {
-            return Err(Stop::Failed(
-                "transcribe requires --model <dir | hf:...> or --recipe <src>".into(),
-            )
-            .into());
-        }
         let bytes =
             std::fs::read(&self.audio).map_err(|e| format!("{}: {e}", self.audio.display()))?;
+        let origin = origin.or_else(|| crate::source::default_origin(Self::NAME));
         let at = self.flags.iter().position(|f| f == "--manifest");
         let manifest = at.and_then(|i| self.flags.get(i + 1)).map(String::as_str);
         let source = Source::open_as(origin, sink.progress(), (Files::Whole, manifest))?;
@@ -559,4 +554,4 @@ impl Run<Option<Origin>> for Transcribe {
     }
 }
 
-crate::task::cli_entry!("transcribe": Transcribe, crate::task::OnOrigin<true>, false);
+crate::task::cli_entry!(task "transcribe": Transcribe, crate::task::OnOrigin<true>, false);

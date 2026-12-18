@@ -79,6 +79,29 @@ static RECIPES: Dir = include_dir!("$CARGO_MANIFEST_DIR/recipe");
 /// Default built-in recipe name.
 const DEFAULT: &str = "gemma-4-e4b";
 
+/// Default kindling recipe for each `task <name>`.
+pub(crate) const TASK_DEFAULTS: &[(&str, &str)] = &[
+    ("ask", "kindling:gemma-4-e4b"),
+    ("chat", "kindling:gemma-4-e4b"),
+    ("embed", "kindling:embeddinggemma-2"),
+    ("image", "kindling:qwen-image-2.1"),
+    ("tag", "kindling:spacy"),
+    ("transcribe", "kindling:qwen3-asr-1.7b"),
+];
+
+/// Default recipe spec for `task <name>`, if any.
+pub(crate) fn task_default(name: &str) -> Option<&'static str> {
+    TASK_DEFAULTS
+        .iter()
+        .find(|(task, _)| *task == name)
+        .map(|(_, spec)| *spec)
+}
+
+/// Default origin for `task <name>`, if any.
+pub(crate) fn default_origin(name: &str) -> Option<Origin> {
+    task_default(name).map(|spec| recipe_origin(spec.to_string()))
+}
+
 /// Built-in recipes by name, default first, then sorted.
 pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
     let mut out = Vec::new();

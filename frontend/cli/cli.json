@@ -59,6 +59,42 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -75,14 +111,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -91,15 +119,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -119,11 +187,15 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -137,6 +209,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -296,82 +372,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -485,6 +485,42 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -501,14 +537,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -517,15 +545,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -545,11 +613,15 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -563,6 +635,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -722,82 +798,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -987,6 +987,42 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -1003,14 +1039,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -1019,15 +1047,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -1047,11 +1115,15 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -1065,6 +1137,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -1224,82 +1300,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -1378,436 +1378,6 @@
         },
         {
           "flag": "--host",
-          "takes": true
-        }
-      ],
-      "words": true,
-      "commands": {}
-    },
-    "transcribe": {
-      "flags": [
-        {
-          "flag": "--diarize",
-          "takes": false
-        },
-        {
-          "flag": "--no-diarize",
-          "takes": false
-        },
-        {
-          "flag": "--language",
-          "takes": true
-        },
-        {
-          "flag": "--prompt",
-          "takes": true
-        },
-        {
-          "flag": "--format",
-          "takes": true
-        },
-        {
-          "flag": "--num-speakers",
-          "takes": true
-        },
-        {
-          "flag": "--min-speakers",
-          "takes": true
-        },
-        {
-          "flag": "--max-speakers",
-          "takes": true
-        },
-        {
-          "flag": "--out",
-          "takes": true
-        },
-        {
-          "flag": "--host",
-          "takes": true
-        },
-        {
-          "flag": "--port",
-          "takes": true
-        },
-        {
-          "flag": "--port-file",
-          "takes": true
-        },
-        {
-          "flag": "--max-model-len",
-          "takes": true
-        },
-        {
-          "flag": "--slots",
-          "takes": true
-        },
-        {
-          "flag": "--max-batch-rows",
-          "takes": true
-        },
-        {
-          "flag": "--layers",
-          "takes": true
-        },
-        {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--dtype",
-          "takes": true
-        },
-        {
-          "flag": "--shape",
-          "takes": true
-        },
-        {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
-          "flag": "--overlay",
-          "takes": true
-        },
-        {
-          "flag": "--lora",
-          "takes": true
-        },
-        {
-          "flag": "--kv-cache-tokens",
-          "takes": true
-        },
-        {
-          "flag": "--kv-store",
-          "takes": true
-        },
-        {
-          "flag": "--kv-keep",
-          "takes": true
-        },
-        {
-          "flag": "--kv-system-after",
-          "takes": true
-        },
-        {
-          "flag": "--loop-guard",
-          "takes": true
-        },
-        {
-          "flag": "--served-model-name",
-          "takes": true
-        },
-        {
-          "flag": "--default-reasoning-effort",
-          "takes": true
-        },
-        {
-          "flag": "--default-thinking-budget",
-          "takes": true
-        },
-        {
-          "flag": "--sampling-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--task",
-          "takes": true
-        },
-        {
-          "flag": "--guided",
-          "takes": false
-        },
-        {
-          "flag": "--bounded-kv",
-          "takes": true
-        },
-        {
-          "flag": "--bounded-kv-prefix",
-          "takes": true
-        },
-        {
-          "flag": "--bounded-kv-bias-scale",
-          "takes": true
-        },
-        {
-          "flag": "--bounded-kv-pool",
-          "takes": true
-        },
-        {
-          "flag": "--reuse-prefix",
-          "takes": false
-        },
-        {
-          "flag": "--prefix-marks",
-          "takes": true
-        },
-        {
-          "flag": "--tune",
-          "takes": false
-        },
-        {
-          "flag": "--manifest",
-          "takes": true
-        },
-        {
-          "flag": "--weight-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--vision-path",
-          "takes": true
-        },
-        {
-          "flag": "--recall-store",
-          "takes": true
-        },
-        {
-          "flag": "--recall-tier",
-          "takes": true
-        },
-        {
-          "flag": "--recall-lru-mb",
-          "takes": true
-        },
-        {
-          "flag": "--recall-embed",
-          "takes": true
-        },
-        {
-          "flag": "--recall-top-k",
-          "takes": true
-        },
-        {
-          "flag": "--recall-max-chars",
-          "takes": true
-        },
-        {
-          "flag": "--draft",
-          "takes": true
-        },
-        {
-          "flag": "--spec-adaptive",
-          "takes": false
-        },
-        {
-          "flag": "--spec-len",
-          "takes": true
-        },
-        {
-          "flag": "--mtp",
-          "takes": true
-        },
-        {
-          "flag": "--image-size",
-          "takes": true
-        },
-        {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
-          "flag": "--classes",
-          "takes": true
-        },
-        {
-          "flag": "--script",
-          "takes": true
-        },
-        {
-          "flag": "--asr",
-          "takes": true
-        },
-        {
-          "flag": "--asr-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--asr-batch",
-          "takes": true
-        },
-        {
-          "flag": "--asr-priority",
-          "takes": false
-        },
-        {
-          "flag": "--vad",
-          "takes": true
-        },
-        {
-          "flag": "--tts",
-          "takes": true
-        },
-        {
-          "flag": "--tts-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--tts-context",
-          "takes": true
-        },
-        {
-          "flag": "--tts-slots",
-          "takes": true
-        },
-        {
-          "flag": "--live-tts-ahead-ms",
-          "takes": true
-        },
-        {
-          "flag": "--voc-strides",
-          "takes": true
-        },
-        {
-          "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--diarizer",
-          "takes": true
-        },
-        {
-          "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
-          "takes": true
-        },
-        {
-          "flag": "--rank",
-          "takes": true
-        },
-        {
-          "flag": "--peers",
-          "takes": true
-        },
-        {
-          "flag": "--parts",
-          "takes": true
-        },
-        {
-          "flag": "--verbs",
-          "takes": true
-        },
-        {
-          "flag": "--ring",
-          "takes": true
-        },
-        {
-          "flag": "--sums",
-          "takes": true
-        },
-        {
-          "flag": "--sum-wire",
-          "takes": true
-        },
-        {
-          "flag": "--moe",
-          "takes": true
-        },
-        {
-          "flag": "--mentat",
-          "takes": true
-        },
-        {
-          "flag": "--group",
-          "takes": true
-        },
-        {
-          "flag": "--ranks",
-          "takes": true
-        },
-        {
-          "flag": "--head",
-          "takes": true
-        },
-        {
-          "flag": "--mentat-shape",
-          "takes": true
-        },
-        {
-          "flag": "--peer-port",
-          "takes": true
-        },
-        {
-          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -1925,6 +1495,38 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -1941,14 +1543,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -1957,15 +1551,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -1985,11 +1619,15 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -2003,6 +1641,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -2158,78 +1800,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -2543,6 +2113,436 @@
         },
         "tag": {
           "flags": [],
+          "words": true,
+          "commands": {}
+        },
+        "transcribe": {
+          "flags": [
+            {
+              "flag": "--diarize",
+              "takes": false
+            },
+            {
+              "flag": "--no-diarize",
+              "takes": false
+            },
+            {
+              "flag": "--language",
+              "takes": true
+            },
+            {
+              "flag": "--prompt",
+              "takes": true
+            },
+            {
+              "flag": "--format",
+              "takes": true
+            },
+            {
+              "flag": "--num-speakers",
+              "takes": true
+            },
+            {
+              "flag": "--min-speakers",
+              "takes": true
+            },
+            {
+              "flag": "--max-speakers",
+              "takes": true
+            },
+            {
+              "flag": "--out",
+              "takes": true
+            },
+            {
+              "flag": "--host",
+              "takes": true
+            },
+            {
+              "flag": "--port",
+              "takes": true
+            },
+            {
+              "flag": "--port-file",
+              "takes": true
+            },
+            {
+              "flag": "--max-connections",
+              "takes": true
+            },
+            {
+              "flag": "--api-key",
+              "takes": true
+            },
+            {
+              "flag": "--api-key-file",
+              "takes": true
+            },
+            {
+              "flag": "--cors-origin",
+              "takes": true
+            },
+            {
+              "flag": "--reject-unknown-fields",
+              "takes": false
+            },
+            {
+              "flag": "--served-model-name",
+              "takes": true
+            },
+            {
+              "flag": "--priority",
+              "takes": true
+            },
+            {
+              "flag": "--swap-quantum",
+              "takes": true
+            },
+            {
+              "flag": "--also",
+              "takes": true
+            },
+            {
+              "flag": "--max-model-len",
+              "takes": true
+            },
+            {
+              "flag": "--slots",
+              "takes": true
+            },
+            {
+              "flag": "--max-batch-rows",
+              "takes": true
+            },
+            {
+              "flag": "--layers",
+              "takes": true
+            },
+            {
+              "flag": "--dtype",
+              "takes": true
+            },
+            {
+              "flag": "--shape",
+              "takes": true
+            },
+            {
+              "flag": "--overlay",
+              "takes": true
+            },
+            {
+              "flag": "--lora",
+              "takes": true
+            },
+            {
+              "flag": "--require-favored",
+              "takes": false
+            },
+            {
+              "flag": "--explain-lowering",
+              "takes": false
+            },
+            {
+              "flag": "--require-fast-path",
+              "takes": false
+            },
+            {
+              "flag": "--allow-weight-streaming",
+              "takes": false
+            },
+            {
+              "flag": "--stage-weights",
+              "takes": false
+            },
+            {
+              "flag": "--reads",
+              "takes": true
+            },
+            {
+              "flag": "--read-threads",
+              "takes": true
+            },
+            {
+              "flag": "--no-host-embed",
+              "takes": false
+            },
+            {
+              "flag": "--attic",
+              "takes": false
+            },
+            {
+              "flag": "--kernel-cache",
+              "takes": true
+            },
+            {
+              "flag": "--kv-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--kv-cache-tokens",
+              "takes": true
+            },
+            {
+              "flag": "--kv-store",
+              "takes": true
+            },
+            {
+              "flag": "--kv-keep",
+              "takes": true
+            },
+            {
+              "flag": "--kv-system-after",
+              "takes": true
+            },
+            {
+              "flag": "--head-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--draft-shape",
+              "takes": true
+            },
+            {
+              "flag": "--loop-guard",
+              "takes": true
+            },
+            {
+              "flag": "--default-reasoning-effort",
+              "takes": true
+            },
+            {
+              "flag": "--default-thinking-budget",
+              "takes": true
+            },
+            {
+              "flag": "--sampling-defaults",
+              "takes": true
+            },
+            {
+              "flag": "--trust-chat-template",
+              "takes": false
+            },
+            {
+              "flag": "--task",
+              "takes": true
+            },
+            {
+              "flag": "--guided",
+              "takes": false
+            },
+            {
+              "flag": "--bounded-kv",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-prefix",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-bias-scale",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-pool",
+              "takes": true
+            },
+            {
+              "flag": "--reuse-prefix",
+              "takes": false
+            },
+            {
+              "flag": "--prefix-marks",
+              "takes": true
+            },
+            {
+              "flag": "--tune",
+              "takes": false
+            },
+            {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
+              "flag": "--weight-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
+              "takes": true
+            },
+            {
+              "flag": "--recall-lru-mb",
+              "takes": true
+            },
+            {
+              "flag": "--recall-embed",
+              "takes": true
+            },
+            {
+              "flag": "--recall-top-k",
+              "takes": true
+            },
+            {
+              "flag": "--recall-max-chars",
+              "takes": true
+            },
+            {
+              "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--spec-adaptive",
+              "takes": false
+            },
+            {
+              "flag": "--spec-len",
+              "takes": true
+            },
+            {
+              "flag": "--mtp",
+              "takes": true
+            },
+            {
+              "flag": "--image-size",
+              "takes": true
+            },
+            {
+              "flag": "--clip",
+              "takes": true
+            },
+            {
+              "flag": "--classes",
+              "takes": true
+            },
+            {
+              "flag": "--script",
+              "takes": true
+            },
+            {
+              "flag": "--asr",
+              "takes": true
+            },
+            {
+              "flag": "--asr-manifest",
+              "takes": true
+            },
+            {
+              "flag": "--asr-batch",
+              "takes": true
+            },
+            {
+              "flag": "--asr-priority",
+              "takes": false
+            },
+            {
+              "flag": "--vad",
+              "takes": true
+            },
+            {
+              "flag": "--tts",
+              "takes": true
+            },
+            {
+              "flag": "--tts-manifest",
+              "takes": true
+            },
+            {
+              "flag": "--tts-context",
+              "takes": true
+            },
+            {
+              "flag": "--tts-slots",
+              "takes": true
+            },
+            {
+              "flag": "--live-tts-ahead-ms",
+              "takes": true
+            },
+            {
+              "flag": "--voc-strides",
+              "takes": true
+            },
+            {
+              "flag": "--codec-path",
+              "takes": true
+            },
+            {
+              "flag": "--diarizer",
+              "takes": true
+            },
+            {
+              "flag": "--diarizer-manifest",
+              "takes": true
+            },
+            {
+              "flag": "--rank",
+              "takes": true
+            },
+            {
+              "flag": "--peers",
+              "takes": true
+            },
+            {
+              "flag": "--parts",
+              "takes": true
+            },
+            {
+              "flag": "--verbs",
+              "takes": true
+            },
+            {
+              "flag": "--ring",
+              "takes": true
+            },
+            {
+              "flag": "--sums",
+              "takes": true
+            },
+            {
+              "flag": "--sum-wire",
+              "takes": true
+            },
+            {
+              "flag": "--moe",
+              "takes": true
+            },
+            {
+              "flag": "--mentat",
+              "takes": true
+            },
+            {
+              "flag": "--group",
+              "takes": true
+            },
+            {
+              "flag": "--ranks",
+              "takes": true
+            },
+            {
+              "flag": "--head",
+              "takes": true
+            },
+            {
+              "flag": "--mentat-shape",
+              "takes": true
+            },
+            {
+              "flag": "--peer-port",
+              "takes": true
+            },
+            {
+              "flag": "--join-timeout",
+              "takes": true
+            }
+          ],
           "words": true,
           "commands": {}
         }

@@ -355,6 +355,89 @@ pub(crate) fn usage() -> String {
     out
 }
 
+/// Registered `/v1/` routes for `task`.
+fn endpoints_of(task: &str) -> Vec<&'static str> {
+    let workload = match task {
+        "generate" => "llm",
+        other => other,
+    };
+    let mut paths: Vec<&'static str> = tessera_routes::ROUTES
+        .iter()
+        .filter(|r| {
+            r.workload == Some(workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/')
+        })
+        .map(|r| r.path)
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// Appends `items` wrapped at 88 columns with `indent`.
+fn wrap_items(out: &mut String, indent: &str, items: &[String]) {
+    let mut line = String::new();
+    for item in items {
+        if !line.is_empty() && indent.len() + line.len() + 1 + item.len() > 88 {
+            out.push_str(indent);
+            out.push_str(&line);
+            out.push('\n');
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(item);
+    }
+    if !line.is_empty() {
+        out.push_str(indent);
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+/// Grouped help text for `serve`, organized by endpoint.
+pub(crate) fn help() -> String {
+    use crate::start::{ENGINE_FLAGS, GENERATE_FLAGS, SERVER_FLAGS};
+    let mut out = String::from(
+        "usage: serve [flags]\n\nStart or run a model as an OpenAI-compatible server.\n",
+    );
+    let mut server: Vec<String> = SERVER_FLAGS.iter().map(|s| (*s).into()).collect();
+    server.push(format!("[--task {}]", names().join("|")));
+    out.push_str("\nserver:\n");
+    wrap_items(&mut out, "  ", &server);
+
+    let engine: Vec<String> = ENGINE_FLAGS.iter().map(|s| (*s).into()).collect();
+    out.push_str("\nmodel & engine:\n");
+    wrap_items(&mut out, "  ", &engine);
+
+    out.push_str("\ndistributed:\n  ");
+    out.push_str(crate::ranks::FLAGS);
+    out.push('\n');
+
+    out.push_str("\nendpoint flags:\n");
+    for task in names() {
+        let mut items: Vec<String> = Vec::new();
+        if task == "generate" {
+            items.extend(GENERATE_FLAGS.iter().map(|s| (*s).into()));
+        }
+        for flag in flags_of(task) {
+            items.push(flag.usage());
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let routes = endpoints_of(task);
+        if routes.is_empty() {
+            out.push_str(&format!("\n  --task {task}:\n"));
+        } else {
+            out.push_str(&format!("\n  {} (--task {task}):\n", routes.join(", ")));
+        }
+        wrap_items(&mut out, "    ", &items);
+    }
+    out.push_str("\nserve reads model sampling defaults when available; use --sampling-defaults greedy for deterministic evaluation.\n");
+    out
+}
+
 /// The pipeline class: the recipe's, else the model index's.
 fn class(options: &Options) -> Result<String, String> {
     let files = ["model_index.json", "modular_model_index.json"];

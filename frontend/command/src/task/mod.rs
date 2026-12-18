@@ -16,7 +16,7 @@ use tessera_tasks::task::{Ask, Chat, Embed, Field, Image, Run, Sink, Tag, Task, 
 use tessera_tasks::{Error, Tagger};
 
 /// The word before a task's name.
-const TASK: &str = "task";
+pub(crate) const TASK: &str = "task";
 
 /// Runs an entry on an origin and words.
 pub type Call = fn(Option<Origin>, &[String], &mut dyn Sink) -> Result<(), Stop>;
@@ -132,9 +132,18 @@ pub(crate) trait Target<T: Task> {
     fn takes(flag: &str) -> Option<bool>;
     /// The extra flags' usage.
     fn extra() -> String;
+    /// Help text for this command or task.
+    fn help() -> String {
+        let mut out = T::help(&Self::extra());
+        if let Some(default) = crate::source::task_default(T::NAME) {
+            out.push_str(&format!("\ndefault model: {default}\n"));
+        }
+        out
+    }
     fn run(task: T, source: Source, sink: &mut dyn Sink) -> Result<(), Error>;
     /// Opens the source for `origin`, then runs.
     fn call(task: T, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Stop> {
+        let origin = origin.or_else(|| crate::source::default_origin(T::NAME));
         let source = Source::open_or_kind(origin, T::KIND, sink.progress())?;
         Self::run(task, source, sink).map_err(stop)
     }
@@ -217,7 +226,7 @@ impl<T: Task + Run<()>> Target<T> for OnMachine {
     }
 }
 
-fn serve_takes(flag: &str) -> Option<bool> {
+pub(crate) fn serve_takes(flag: &str) -> Option<bool> {
     // `--also` starts the next model's flags.
     Some(flag != "--also" && !Options::default().switch(flag))
 }
@@ -280,7 +289,7 @@ fn call_entry<T: Task, O: Target<T>>(
     let task = match T::parse(args, &O::takes) {
         Ok(task) => task,
         Err(e) if e.is_help() => {
-            sink.text(&T::help(&O::extra()));
+            sink.text(&O::help());
             return Ok(());
         }
         Err(e) => return Err(Stop::Tasks(Some(format!("{}: {e}", T::NAME)))),

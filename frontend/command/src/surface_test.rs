@@ -44,4 +44,11 @@ fn compact_surface() {
             .iter()
             .any(|f| f["flag"] == "--headroom-mib" && f["takes"] == true)
     );
+    for e in crate::task::entries() {
+        assert!(
+            e.group != crate::task::TASK || crate::source::task_default(e.name).is_some(),
+            "task `{}` missing default model",
+            e.name
+        );
+    }
 }

@@ -21,13 +21,71 @@ use tessera_routes::{Fault, Models, Slot};
 use tessera_tasks::api::{Info, SamplingSource};
 use tessera_tasks::loopguard::Spec as LoopGuard;
 
+pub(crate) const SERVER_FLAGS: &[&str] = &[
+    "[--host <addr>]",
+    "[--port <n>]",
+    "[--port-file <path>]",
+    "[--max-connections <n>]",
+    "[--api-key <key>]",
+    "[--api-key-file <path>]",
+    "[--cors-origin <origin>]",
+    "[--reject-unknown-fields]",
+    "[--served-model-name <name>]",
+    "[--priority <n>]",
+    "[--swap-quantum <x>]",
+    "[--also <model and its flags>]...",
+];
+
+pub(crate) const ENGINE_FLAGS: &[&str] = &[
+    "[--max-model-len <tokens>]",
+    "[--slots <n>]",
+    "[--max-batch-rows <n>]",
+    "[--layers <n>]",
+    "[--dtype <spot>=<dtype>]...",
+    "[--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
+    "[--overlay <spec>]...",
+    "[--lora <spec>]...",
+    "[--require-favored]",
+    "[--explain-lowering]",
+    "[--require-fast-path]",
+    "[--allow-weight-streaming]",
+    "[--stage-weights]",
+    "[--reads <cached|direct|mmap>]",
+    "[--read-threads <n>]",
+    "[--no-host-embed]",
+    "[--attic]",
+    "[--kernel-cache <dir|off>]",
+];
+
+pub(crate) const GENERATE_FLAGS: &[&str] = &[
+    "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
+    "[--kv-cache-tokens <tokens>]",
+    "[--kv-store <spec>]...",
+    "[--kv-keep <system|sessions|all>]",
+    "[--kv-system-after <n>]",
+    "[--head-dtype <form>]",
+    "[--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
+    "[--loop-guard <spec>]...",
+    "[--default-reasoning-effort <effort>]",
+    "[--default-thinking-budget <tokens>]",
+    "[--sampling-defaults <model|greedy>]",
+    "[--trust-chat-template]",
+];
+
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
-    let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
-    let tail = "[--max-connections <n>] [--api-key <key>] [--api-key-file <path>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
-[--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
-    format!("{head} {} {tail}", task::usage())
+    format!(
+        "{} {} {} {}",
+        SERVER_FLAGS.join(" "),
+        ENGINE_FLAGS.join(" "),
+        GENERATE_FLAGS.join(" "),
+        task::usage(),
+    )
+}
+
+/// Grouped help text for `serve`, organized by endpoint.
+pub fn help() -> String {
+    task::help()
 }
 
 pub struct Options {

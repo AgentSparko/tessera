@@ -77,7 +77,7 @@ fn parses_and_runs() {
     let v = json!({"audio":"a.wav","format":"rttm","max_speakers":3});
     let a = Transcribe::from_json(&v).unwrap().args();
     assert_eq!(a, ["--format", "rttm", "--max-speakers", "3", "a.wav"]);
-    let surf = &crate::surface::json()["commands"]["transcribe"];
+    let surf = &crate::surface::json()["commands"]["task"]["commands"]["transcribe"];
     let flags = surf["flags"].as_array().unwrap();
     let has = |k, v| flags.iter().any(|f| f["flag"] == k && f["takes"] == v);
     assert!(surf["words"] == true && has("--no-diarize", false) && has("--manifest", true));

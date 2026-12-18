@@ -41,8 +41,6 @@ mod version;
 use source::{Stop, split};
 use std::process::ExitCode;
 pub use tessera_engine::configure_heap;
-use tessera_serve::ranks::FLAGS as RANKS;
-use tessera_serve::start::flags;
 use tessera_tasks::task::Shown;
 
 const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--profile <name>] [--recipe-overlay <path | git+<url>#<commit>>] [--variant <name>] [--component <name>=<rung>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
@@ -90,7 +88,10 @@ fn views(given: &[String]) -> bool {
     {
         return false;
     }
-    if verb == "transcribe" && !transcribe::uses_views(&args[1..]) {
+    if verb == "task"
+        && args.get(1).map(String::as_str) == Some("transcribe")
+        && !transcribe::uses_views(&args[2..])
+    {
         return false;
     }
     !matches!(verb.as_str(), "mcp" | "recipe" | "-h" | "--help" | "help")
@@ -139,12 +140,12 @@ fn finish(result: Result<(), Stop>) -> u8 {
         Ok(()) => 0,
         Err(Stop::Usage) => {
             let default = source::default_model();
-            eprintln!("{USAGE}\nwith neither flag, the model is {default}");
-            eprintln!("{}", task::list());
-            eprintln!("serve flags: {} {RANKS}", flags());
             eprintln!(
-                "serve reads model sampling defaults when available; use --sampling-defaults greedy for deterministic evaluation."
+                "{USAGE}\nwith neither flag, the model is {default} \
+                 (tasks use per-task defaults; run `tesserax task <task> --help`)"
             );
+            eprintln!("{}", task::list());
+            eprintln!("run `tesserax serve --help` for serve flags grouped by /v1/ endpoint.");
             2
         }
         Err(Stop::Tasks(message)) => {

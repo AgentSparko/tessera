@@ -34,7 +34,27 @@ impl Run<Source> for Serve {
     }
 }
 
-crate::task::cli_entry!("serve": Serve, crate::task::OnSource, true);
+struct OnServe;
+
+impl crate::task::Target<Serve> for OnServe {
+    fn takes(flag: &str) -> Option<bool> {
+        crate::task::serve_takes(flag)
+    }
+
+    fn extra() -> String {
+        "[flags]".into()
+    }
+
+    fn help() -> String {
+        tessera_serve::start::help()
+    }
+
+    fn run(task: Serve, source: Source, sink: &mut dyn Sink) -> Result<(), Error> {
+        task.run(source, sink)
+    }
+}
+
+crate::task::cli_entry!("serve": Serve, OnServe, true);
 
 /// A line for each finished request, through the load's progress.
 pub(crate) struct Lines {
