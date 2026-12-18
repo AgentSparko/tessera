@@ -45,7 +45,7 @@ tessera_kernel_registry::knob_table! {
     occ_wave_sms = 0, knob 0..=512;
     occ_wave_sms = 48, chip "sm_121";
     prefill_min_rows = 32, knob 9..=4096;
-    prefill_min_rows = 9, chip "sm_121";
+    prefill_min_rows = 17, chip "sm_121";
 }
 
 fn pick_min_blocks(groups: usize, sms: usize, base: usize, want: Option<usize>) -> Option<u32> {
