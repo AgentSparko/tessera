@@ -9,13 +9,41 @@ use tessera_mem::ple::{PleRowFormat, decode_fp8_e8m0};
 
 /// Maximum launch rows eligible for decode head-sharding.
 pub const HEAD_SHARD_MAX_ROWS: usize = 256;
-pub(super) const DIRECT_MIN_BYTES: u64 = 1 << 30;
+const DIRECT_MIN_BYTES: u64 = 1 << 30;
 /// Cap on per-rank resident sharded scale tables (4 GiB).
 const SCALE_RAM_CAP: u64 = 4 << 30;
 /// Host RAM reserve kept above resident scales and cache.
 const SCALE_RESERVE: u64 = 6 << 30;
 /// Small scale tables load regardless of host reserve.
 const SCALE_TINY_BYTES: u64 = 64 << 20;
+
+/// Total on-disk data and scale bytes across PLE tables.
+pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
+    let mut total = 0u64;
+    for t in &cfg.tables {
+        let dim = t.row_dim.unwrap_or(cfg.row_dim);
+        let row =
+            (t.format.disk_bytes(dim) as u64).saturating_add(t.format.scale_bytes(dim) as u64);
+        for s in &t.shards {
+            total = total.saturating_add(s.rows.saturating_mul(row));
+        }
+    }
+    total
+}
+
+/// Returns whether PLE tables exceed host page-cache headroom.
+pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
+    if table_bytes < DIRECT_MIN_BYTES {
+        return false;
+    }
+    let Some(avail) = mem_avail else {
+        return true;
+    };
+    let need = table_bytes
+        .saturating_mul(2)
+        .max(table_bytes.saturating_add(SCALE_RESERVE));
+    avail < need
+}
 
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;

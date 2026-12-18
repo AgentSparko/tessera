@@ -122,3 +122,22 @@ fn fp8_e8m0_par_parity() {
     st.set_rank_shard(0, 0);
     assert!(!st.can_head_shard(2));
 }
+
+#[test]
+fn direct_io_headroom() {
+    use super::format::{ple_disk_bytes, use_direct_io as u};
+    let (gb, gib) = (1_000_000_000u64, 1u64 << 30);
+    assert!(!u(0, None) && !u(gib - 1, None) && u(gib, None));
+    assert!(u(2 * gib, Some(7 * gib)) && !u(2 * gib, Some(8 * gib)));
+    assert!(!u(10_560_000_000, Some(95 * gb)) && !u(40_960_000_000, Some(95 * gb)));
+    assert!(u(40_960_000_000, Some(40 * gb)) && u(196 * gb, Some(50 * gb)));
+    assert!(u(196 * gb, Some(180 * gb)) && !u(196 * gb, Some(430 * gb)));
+    let p = std::path::PathBuf::from("ple.bin");
+    let mut cfg = PleConfig::direct(p.clone(), 0, PleRowFormat::Fp8E8m0Group32, 100, 64, 4);
+    cfg.tables[0].shards.push(PleShard::new(p.clone(), 0, 50));
+    let mut t1 = cfg.tables[0].clone();
+    (t1.format, t1.row_dim) = (PleRowFormat::Bf16, Some(16));
+    t1.shards = vec![PleShard::new(p, 0, 10)];
+    cfg.tables.push(t1);
+    assert_eq!(ple_disk_bytes(&cfg), 150 * (64 + 2) + 10 * 32);
+}

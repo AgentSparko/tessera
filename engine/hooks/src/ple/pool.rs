@@ -126,11 +126,13 @@ fn run_bg_job(job: BgJob) -> BgDone {
 /// Persistent single background thread for PLE prefetch and cache warming.
 pub(super) struct BgWorker {
     state: Arc<BgState>,
+    spin: bool,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl BgWorker {
     fn spawn(keepalive: Option<Arc<std::fs::File>>) -> io::Result<Self> {
+        let spin = keepalive.is_some();
         let state = Arc::new(BgState {
             shared: Mutex::new(BgShared::default()),
             wake: Condvar::new(),
@@ -145,16 +147,14 @@ impl BgWorker {
                 let mut page = Box::new(KeepalivePage([0u8; 4096]));
                 let mut last_active: Option<Instant> = None;
                 loop {
-                    if let Some(t) = last_active {
+                    if let (Some(t), Some(f)) = (last_active, &keepalive) {
                         let spin_start = Instant::now();
                         let mut last_ping = spin_start;
                         while !st.has_job.load(Ordering::Acquire) {
                             if spin_start.elapsed() >= BG_SPIN || t.elapsed() >= ACTIVE_WINDOW {
                                 break;
                             }
-                            if let Some(f) = &keepalive
-                                && last_ping.elapsed() >= KEEPALIVE_PERIOD
-                            {
+                            if last_ping.elapsed() >= KEEPALIVE_PERIOD {
                                 let _ = f.read_at(&mut page.0, 0);
                                 last_ping = Instant::now();
                             }
@@ -209,6 +209,7 @@ impl BgWorker {
             })?;
         Ok(Self {
             state,
+            spin,
             handle: Some(handle),
         })
     }
@@ -221,13 +222,15 @@ impl BgWorker {
     }
 
     fn take(&self) -> BgDone {
-        let spin_start = Instant::now();
-        while !self.state.has_done.load(Ordering::Acquire) {
-            if spin_start.elapsed() >= TAKE_SPIN {
-                break;
-            }
-            for _ in 0..64 {
-                std::hint::spin_loop();
+        if self.spin {
+            let spin_start = Instant::now();
+            while !self.state.has_done.load(Ordering::Acquire) {
+                if spin_start.elapsed() >= TAKE_SPIN {
+                    break;
+                }
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
             }
         }
         self.wait().expect("ple background worker panicked")

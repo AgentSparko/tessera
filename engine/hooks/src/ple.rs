@@ -14,8 +14,8 @@ mod format_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
-use format::{DIRECT_MIN_BYTES, check_shards, hash_all_tables};
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
+use format::{check_shards, hash_all_tables, ple_disk_bytes, use_direct_io};
 use pool::{BgWorker, MultiSpan, ReadPool, Span, StoreState, open_shard_files, read_multi};
 use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
 pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
@@ -255,17 +255,22 @@ impl TableReader {
         cfg: PleTable,
         row_dim: usize,
         cache_rows: usize,
+        use_direct: bool,
         open_files: &mut HashMap<PathBuf, Arc<File>>,
         open_direct: &mut HashMap<PathBuf, Option<Arc<File>>>,
     ) -> io::Result<Self> {
         let (files, file_indices) = open_shard_files(&cfg.shards, open_files)?;
-        let ent: Vec<_> = cfg
-            .shards
-            .iter()
-            .zip(&file_indices)
-            .map(|(s, &i)| (s.path.as_path(), s.file.is_some(), i))
-            .collect();
-        let direct_files = open_direct_map(&ent, &files, DIRECT_MIN_BYTES, open_direct);
+        let direct_files = if use_direct {
+            let ent: Vec<_> = cfg
+                .shards
+                .iter()
+                .zip(&file_indices)
+                .map(|(s, &i)| (s.path.as_path(), s.file.is_some(), i))
+                .collect();
+            open_direct_map(&ent, &files, 0, open_direct)
+        } else {
+            vec![None; files.len()]
+        };
         let mut shards = Vec::with_capacity(cfg.shards.len());
         let base_scale = match cfg.format {
             PleRowFormat::Fp8(s) => s,
@@ -835,6 +840,7 @@ impl PleStore {
             }
             _ => None,
         };
+        let use_direct = use_direct_io(ple_disk_bytes(&cfg), tessera_kv::mem_available());
         let n_tables = cfg.tables.len();
         let mut tables = Vec::with_capacity(n_tables);
         let (mut open_files, mut open_direct) = (HashMap::new(), HashMap::new());
@@ -847,6 +853,7 @@ impl PleStore {
                 table,
                 rd,
                 cr,
+                use_direct,
                 &mut open_files,
                 &mut open_direct,
             )?);
