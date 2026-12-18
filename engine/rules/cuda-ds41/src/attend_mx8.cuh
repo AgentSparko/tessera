@@ -137,24 +137,25 @@ TESSERA_FN uint2 da_pack8_e2m1(u32 q32, u32 se_h2, float se) {
 #endif
 }
 
-template <u32 KV_FMT>
+template <u32 KV_FMT, u32 R_SHIFT = 2u, typename Smem>
 TESSERA_FN void da_mx8_stage(
-    DaMx8Smem<KV_FMT>& sm, const DaArgs& a, u32 s, u32 lo, u32 n_swa, u32 klen, u64 id_base,
+    Smem& sm, const DaArgs& a, u32 s, u32 lo, u32 n_swa, u32 klen, u64 id_base,
     u32 k0, u32 ke, u32 warp, u32 lane, u32 buf) {
+    constexpr u32 RPW = 1u << R_SHIFT;
     u32 kt = (k0 < ke) ? min(ke - k0, 32u) : 0u;
     const u8* kp = a.swa;
     u64 kb = 0ull;
     u32 kf = 0u;
     bool ok = false;
-    if (lane < 4u) {
-        u32 idx = (warp << 2u) + lane;
+    if (lane < RPW) {
+        u32 idx = (warp << R_SHIFT) + lane;
         ok = (idx < kt) && da_resolve_key(a, s, lo, n_swa, klen, id_base, k0 + idx, kp, kb, kf);
         sm.valid_b[buf][idx] = ok ? 1u : 0u;
     }
     u64 kp_u = reinterpret_cast<u64>(kp);
 #pragma unroll
-    for (u32 j = 0u; j < 4u; j++) {
-        u32 r = (warp << 2u) + j;
+    for (u32 j = 0u; j < RPW; j++) {
+        u32 r = (warp << R_SHIFT) + j;
         const u8* kpj = reinterpret_cast<const u8*>(__shfl_sync(0xFFFFFFFFu, kp_u, j));
         u64 kbj = __shfl_sync(0xFFFFFFFFu, kb, j);
         bool okj = __shfl_sync(0xFFFFFFFFu, u32(ok), j) != 0u;
@@ -179,12 +180,14 @@ TESSERA_FN void da_mx8_stage(
     attn_cp_commit();
 }
 
-TESSERA_FN void da_mx8_unpack_nv4(DaMx8Smem<4u>& sm, u32 tid, u32 mask, u32 rbuf) {
-    u32 db = tid >> 4u, r16 = tid & 15u, bo0 = db * 18u;
-    u32 mx = 0u, sp[2] = {0u, 0u};
+template <u32 ROW_LANES, typename Smem>
+TESSERA_FN void da_mx8_unpack_nv4(Smem& sm, u32 tid, u32 mask, u32 rbuf) {
+    constexpr u32 ROWS = 32u / ROW_LANES;
+    u32 db = tid / ROW_LANES, rl = tid & (ROW_LANES - 1u), bo0 = db * 18u;
+    u32 mx = 0u, sp[ROWS] = {};
 #pragma unroll
-    for (u32 h = 0u; h < 2u; h++) {
-        u32 r = r16 + (h << 4u);
+    for (u32 h = 0u; h < ROWS; h++) {
+        u32 r = rl + h * ROW_LANES;
         if ((mask >> r) & 1u) {
             const u8* sb = reinterpret_cast<const u8*>(sm.raw[rbuf][r]);
             u32 s0 = sb[bo0], s1 = sb[bo0 + 9u];
@@ -192,17 +195,17 @@ TESSERA_FN void da_mx8_unpack_nv4(DaMx8Smem<4u>& sm, u32 tid, u32 mask, u32 rbuf
             mx = max(mx, max((s0 < 0x7Fu) ? s0 : 0u, (s1 < 0x7Fu) ? s1 : 0u));
         }
     }
-    mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8u));
-    mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4u));
-    mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2u));
-    mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1u));
+#pragma unroll
+    for (u32 off = ROW_LANES >> 1u; off > 0u; off >>= 1u) {
+        mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+    }
     float inv;
     u32 sc_b = mma::mx_scale(6.0f * mma::e4m3_to_f32(mx), inv);
-    if (r16 == 0u) sm.kv_sc[db] = u8(sc_b);
+    if (rl == 0u) sm.kv_sc[db] = u8(sc_b);
     u32 ch0 = db << 1u;
 #pragma unroll
-    for (u32 h = 0u; h < 2u; h++) {
-        u32 r = r16 + (h << 4u);
+    for (u32 h = 0u; h < ROWS; h++) {
+        u32 r = rl + h * ROW_LANES;
         u32 r7 = r & 7u;
         if (((mask >> r) & 1u) == 0u) {
             *reinterpret_cast<uint4*>(&sm.nope[0][r][(ch0 ^ r7) << 4u]) = make_uint4(0u, 0u, 0u, 0u);
@@ -232,104 +235,11 @@ TESSERA_FN void da_mx8_unpack_nv4(DaMx8Smem<4u>& sm, u32 tid, u32 mask, u32 rbuf
 }
 
 template <u32 KV_FMT>
-TESSERA_FN void da_tc512_mx8(const DaArgs& a) {
-    __shared__ DaMx8Smem<KV_FMT> sm;
-    u32 hg_count = a.heads >> 4u;
-    u32 sp = blockIdx.x % a.splits;
-    u32 rh = blockIdx.x / a.splits;
-    u32 hg = rh % hg_count;
-    u32 row = rh / hg_count;
-    u32 limit = (a.ragged != 0u) ? a.rows : (a.seqs * a.live_ctx);
-    if (row >= limit) return;
-
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 h0 = hg << 4u;
-    u32 s = (a.ragged != 0u) ? a.slots[row] : (row / a.live_ctx);
-    u32 p = (a.ragged != 0u) ? a.positions[row] : (row % a.live_ctx);
-    bool valid_row = (a.ragged == 0u) || (s < a.seqs && p < a.live_ctx);
-    u32 lo = (valid_row && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
-    u32 n_swa = valid_row ? (p + 1u - lo) : 0u;
-    u32 klen = valid_row ? ((p + 1u) / a.ratio) : 0u;
-    u32 eff_topk = (klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, klen) : a.topk);
-    u32 total_k = valid_row ? (n_swa + eff_topk) : 0u;
-    u32 ks = 0u, ke = 0u;
-    da_span(total_k, a.splits, sp, ks, ke);
-
-    if (!valid_row || ks >= ke) {
-        for (u32 h = 0u; h < 16u; h++) {
-            u64 list = u64(row) * a.heads + u64(h0 + h);
-            if (a.splits == 1u) {
-                for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, list * DA_D + d, 0.0f, a.out_fmt);
-            } else {
-                u64 pb = (list * a.splits + sp) * u64(DA_STRIDE);
-                if (tid == 0u) {
-                    da_st_f(a.out, pb + DA_D, attn_neg_inf(), 0u);
-                    da_st_f(a.out, pb + DA_D + 1u, 0.0f, 0u);
-                }
-                for (u32 d = tid; d < DA_D; d += DA_THREADS) da_st_f(a.out, pb + d, 0.0f, 0u);
-            }
-        }
-        return;
-    }
-
-    if (tid < 16u) {
-        float sv = (a.splits == 1u) ? a.sinks[h0 + tid] : attn_neg_inf();
-        bool has_sv = (a.splits == 1u) && !da_ninf(sv);
-        sm.m[tid] = has_sv ? (sv * DA_LOG2E) : attn_neg_inf();
-        sm.l[tid] = has_sv ? 1.0f : 0.0f;
-        if constexpr (KV_FMT == 2u) sm.kv_sc[tid] = 127u;
-    }
-
-    // Load and MXFP8-quantize Q[16, 128] per wl into registers.
-    u32 wg = warp >> 2u, wl = warp & 3u, g = lane >> 2u, t = lane & 3u;
-    u32 qa[4][4], q_sa = 0u;
-    u64 qb = u64(row) * a.heads * u64(DA_D);
-    u64 qr0 = qb + u64(h0 + g) * u64(DA_D);
-    u64 qr8 = qb + u64(h0 + g + 8u) * u64(DA_D);
-#pragma unroll
-    for (u32 st = 0u; st < 4u; st++) {
-        u32 off = ((wl * 4u + st) << 5u) + (t << 2u);
-        float4 a0 = da_ld_q4(a.q, qr0 + off, a.q_fmt);
-        float4 b0 = da_ld_q4(a.q, qr0 + off + 16u, a.q_fmt);
-        float4 a1 = da_ld_q4(a.q, qr8 + off, a.q_fmt);
-        float4 b1 = da_ld_q4(a.q, qr8 + off + 16u, a.q_fmt);
-        float inv0, inv1;
-        u32 sc0 = mla_max4_scale(a0, b0, inv0), sc1 = mla_max4_scale(a1, b1, inv1);
-        q_sa |= (((lane & 1u) ? sc1 : sc0) & 0xFFu) << (st << 3u);
-        qa[st][0] = mla_pack4_fp8(a0, inv0);
-        qa[st][1] = mla_pack4_fp8(a1, inv1);
-        qa[st][2] = mla_pack4_fp8(b0, inv0);
-        qa[st][3] = mla_pack4_fp8(b1, inv1);
-    }
-
-    float o[8][4] = {};
-    u64 id_base = u64(row) * u64(a.id_stride);
-    float scale2 = a.scale * DA_LOG2E;
-    u32 krow = (wg << 4u) + ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 kcol = ((lane >> 3u) & 1u) << 4u;
-    u32 d_base = warp << 6u, vrow = lane;
-
-    da_mx8_stage<KV_FMT>(sm, a, s, lo, n_swa, klen, id_base, ks, ke, warp, lane, 0u);
-    u32 bi = 0u;
-    for (u32 k0 = ks; k0 < ke; k0 += 32u, bi++) {
-        bool has_next = (k0 + 32u) < ke;
-        u32 cur = (KV_FMT == 2u) ? (bi & 1u) : 0u;
-        u32 vcur = (KV_FMT == 2u || KV_FMT == 4u) ? (bi & 1u) : 0u;
-        attn_cp_wait0();
-        prim::block_sync();
-        u32 mask = __ballot_sync(0xFFFFFFFFu, sm.valid_b[vcur][lane] != 0u);
-        if (has_next) {
-            da_mx8_stage<KV_FMT>(sm, a, s, lo, n_swa, klen, id_base, k0 + 32u, ke, warp, lane,
-                                 vcur ^ 1u);
-        }
-        if constexpr (KV_FMT == 4u) {
-            if (mask != 0u) {
-                da_mx8_unpack_nv4(sm, tid, mask, vcur);
-                prim::block_sync();
-            }
-        }
-        if (mask == 0u) continue;
-
+struct DaMx8Qk16 {
+    static TESSERA_FN void run(
+        DaMx8Smem<KV_FMT>& sm, u32 cur, u32 warp, u32 lane, u32 wg, u32 wl, u32 g, u32 t,
+        const u32 qa[4][4], u32 q_sa, u32 krow0, u32 kcol, u32 mask, float scale2) {
+        u32 krow = (wg << 4u) + krow0;
         float s0[4] = {}, s1[4] = {};
         u32 kb[4], kbn[4];
         auto ldm_k = [&](u32 dst[4], u32 st) {
@@ -356,52 +266,191 @@ TESSERA_FN void da_tc512_mx8(const DaArgs& a) {
 
         mla_mx8_softmax(sm, 0u, 0u, warp, lane, mask, scale2);
         prim::block_sync();
+    }
+};
 
-        mla_rescale<8u>(o, sm.corr, g);
+template <u32 KV_FMT, u32 HEADS, u32 NTH, typename QkFn, typename Smem>
+TESSERA_FN void da_mx8_run(const DaArgs& a, Smem& sm) {
+    constexpr bool IS64 = (HEADS == 64u);
+    constexpr u32 H_SHIFT = IS64 ? 6u : 4u;
+    constexpr u32 R_SHIFT = IS64 ? 1u : 2u;
+    constexpr u32 ROW_LANES = IS64 ? 32u : 16u;
+    constexpr u32 NT = IS64 ? 16u : 8u;
+    static_assert(HEADS == 16u || HEADS == 64u, "da heads");
+    static_assert(!IS64 || KV_FMT == 4u, "da64 kv fmt");
+
+    u32 hg_count = a.heads >> H_SHIFT;
+    u32 sp = blockIdx.x % a.splits;
+    u32 rh = blockIdx.x / a.splits;
+    u32 hb = rh % hg_count;
+    u32 row = rh / hg_count;
+    u32 limit = (a.ragged != 0u) ? a.rows : (a.seqs * a.live_ctx);
+    if (row >= limit) return;
+
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 h0 = hb << H_SHIFT;
+    u32 s = (a.ragged != 0u) ? a.slots[row] : (row / a.live_ctx);
+    u32 p = (a.ragged != 0u) ? a.positions[row] : (row % a.live_ctx);
+    bool valid_row = (a.ragged == 0u) || (s < a.seqs && p < a.live_ctx);
+    u32 lo = (valid_row && p + 1u > a.window) ? (p + 1u - a.window) : 0u;
+    u32 n_swa = valid_row ? (p + 1u - lo) : 0u;
+    u32 klen = valid_row ? ((p + 1u) / a.ratio) : 0u;
+    u32 eff_topk = (klen == 0u) ? 0u : ((a.packed_ids != 0u) ? min(a.topk, klen) : a.topk);
+    u32 total_k = valid_row ? (n_swa + eff_topk) : 0u;
+    u32 ks = 0u, ke = 0u;
+    da_span(total_k, a.splits, sp, ks, ke);
+
+    if (!valid_row || ks >= ke) {
+        for (u32 h = 0u; h < HEADS; h++) {
+            u64 list = u64(row) * a.heads + u64(h0 + h);
+            if (a.splits == 1u) {
+                if constexpr (NTH == DA_D) {
+                    da_st_f(a.out, list * DA_D + tid, 0.0f, a.out_fmt);
+                } else {
+                    for (u32 d = tid; d < DA_D; d += NTH) {
+                        da_st_f(a.out, list * DA_D + d, 0.0f, a.out_fmt);
+                    }
+                }
+            } else {
+                u64 pb = (list * a.splits + sp) * u64(DA_STRIDE);
+                if (tid == 0u) {
+                    da_st_f(a.out, pb + DA_D, attn_neg_inf(), 0u);
+                    da_st_f(a.out, pb + DA_D + 1u, 0.0f, 0u);
+                }
+                if constexpr (NTH == DA_D) {
+                    da_st_f(a.out, pb + tid, 0.0f, 0u);
+                } else {
+                    for (u32 d = tid; d < DA_D; d += NTH) da_st_f(a.out, pb + d, 0.0f, 0u);
+                }
+            }
+        }
+        return;
+    }
+
+    if (tid < HEADS) {
+        float sv = (a.splits == 1u) ? a.sinks[h0 + tid] : attn_neg_inf();
+        bool has_sv = (a.splits == 1u) && !da_ninf(sv);
+        sm.m[tid] = has_sv ? (sv * DA_LOG2E) : attn_neg_inf();
+        sm.l[tid] = has_sv ? 1.0f : 0.0f;
+        if constexpr (KV_FMT == 2u) sm.kv_sc[tid] = 127u;
+    }
+
+    // Load and MXFP8-quantize Q[16, 128] per wl into registers.
+    u32 wg = warp >> 2u, wl = warp & 3u, g = lane >> 2u, t = lane & 3u;
+    u32 hg = IS64 ? wg : 0u;
+    u32 gh0 = h0 + (hg << 4u);
+    u32 qa[4][4], q_sa = 0u;
+    u64 qb = u64(row) * a.heads * u64(DA_D);
+    u64 qr0 = qb + u64(gh0 + g) * u64(DA_D);
+    u64 qr8 = qb + u64(gh0 + g + 8u) * u64(DA_D);
+#pragma unroll
+    for (u32 st = 0u; st < 4u; st++) {
+        u32 off = ((wl * 4u + st) << 5u) + (t << 2u);
+        float4 a0 = da_ld_q4(a.q, qr0 + off, a.q_fmt);
+        float4 b0 = da_ld_q4(a.q, qr0 + off + 16u, a.q_fmt);
+        float4 a1 = da_ld_q4(a.q, qr8 + off, a.q_fmt);
+        float4 b1 = da_ld_q4(a.q, qr8 + off + 16u, a.q_fmt);
+        float inv0, inv1;
+        u32 sc0 = mla_max4_scale(a0, b0, inv0), sc1 = mla_max4_scale(a1, b1, inv1);
+        q_sa |= (((lane & 1u) ? sc1 : sc0) & 0xFFu) << (st << 3u);
+        qa[st][0] = mla_pack4_fp8(a0, inv0);
+        qa[st][1] = mla_pack4_fp8(a1, inv1);
+        qa[st][2] = mla_pack4_fp8(b0, inv0);
+        qa[st][3] = mla_pack4_fp8(b1, inv1);
+    }
+
+    float o[NT][4] = {};
+    u64 id_base = u64(row) * u64(a.id_stride);
+    float scale2 = a.scale * DA_LOG2E;
+    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
+    u32 kcol = ((lane >> 3u) & 1u) << 4u;
+    u32 d_base = IS64 ? (wl << 7u) : (warp << 6u), vrow = lane;
+
+    da_mx8_stage<KV_FMT, R_SHIFT>(sm, a, s, lo, n_swa, klen, id_base, ks, ke, warp, lane, 0u);
+    u32 bi = 0u;
+    for (u32 k0 = ks; k0 < ke; k0 += 32u, bi++) {
+        u32 cur = (KV_FMT == 2u) ? (bi & 1u) : 0u;
+        u32 vcur = (KV_FMT == 2u || KV_FMT == 4u) ? (bi & 1u) : 0u;
+        attn_cp_wait0();
+        prim::block_sync();
+        u32 mask = __ballot_sync(0xFFFFFFFFu, sm.valid_b[vcur][lane] != 0u);
+        if (k0 + 32u < ke) {
+            da_mx8_stage<KV_FMT, R_SHIFT>(
+                sm, a, s, lo, n_swa, klen, id_base, k0 + 32u, ke, warp, lane, vcur ^ 1u);
+        }
+        if (mask == 0u) continue;
+        if constexpr (KV_FMT == 4u) {
+            da_mx8_unpack_nv4<ROW_LANES>(sm, tid, mask, vcur);
+            prim::block_sync();
+        }
+
+        QkFn::run(sm, cur, warp, lane, wg, wl, g, t, qa, q_sa, krow0, kcol, mask, scale2);
+
+        mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
         u32 pa[4] = {
-            *reinterpret_cast<const u32*>(&sm.p8[0][g][t << 1u]),
-            *reinterpret_cast<const u32*>(&sm.p8[0][g + 8u][t << 1u]),
-            *reinterpret_cast<const u32*>(&sm.p8[0][g][8u + (t << 1u)]),
-            *reinterpret_cast<const u32*>(&sm.p8[0][g + 8u][8u + (t << 1u)]),
+            *reinterpret_cast<const u32*>(&sm.p8[hg][g][t << 1u]),
+            *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][t << 1u]),
+            *reinterpret_cast<const u32*>(&sm.p8[hg][g][8u + (t << 1u)]),
+            *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][8u + (t << 1u)]),
         };
-        u32 sa = sm.p_sc[0][g + ((lane & 1u) << 3u)];
-        u32 vsb0 = (KV_FMT == 4u) ? u32(sm.kv_sc[d_base >> 5u]) : 127u;
-        u32 vsb1 = (KV_FMT == 4u) ? u32(sm.kv_sc[(d_base >> 5u) + 1u]) : 127u;
+        u32 sa = sm.p_sc[hg][g + ((lane & 1u) << 3u)];
+        u32 sb0 = d_base >> 5u;
+        u32 vsb0 = 0u, vsb1 = 0u;
+        if constexpr (KV_FMT == 4u) {
+            if constexpr (IS64) {
+                vsb0 = *reinterpret_cast<const u32*>(&sm.kv_sc[sb0]);
+            } else {
+                vsb0 = u32(sm.kv_sc[sb0]);
+                vsb1 = u32(sm.kv_sc[sb0 + 1u]);
+            }
+        }
         u32 raw[4], raw_n[4];
         attn_ldm_x4_t(raw, mla_nope_at(sm, cur, vrow, d_base));
 #pragma unroll
-        for (u32 nt = 0u; nt < 8u; nt += 2u) {
-            if (nt + 2u < 8u) attn_ldm_x4_t(raw_n, mla_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
+        for (u32 nt = 0u; nt < NT; nt += 2u) {
+            if (nt + 2u < NT) {
+                attn_ldm_x4_t(raw_n, mla_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
+            }
             u32 even[2] = {mla_prmt(raw[0], raw[1], 0x6420u), mla_prmt(raw[2], raw[3], 0x6420u)};
             u32 odd[2] = {mla_prmt(raw[0], raw[1], 0x7531u), mla_prmt(raw[2], raw[3], 0x7531u)};
-            u32 vsb = (nt < 4u) ? vsb0 : vsb1;
+            u32 vsb = 127u;
+            if constexpr (KV_FMT == 4u) {
+                if constexpr (IS64) vsb = (vsb0 >> ((nt >> 2u) << 3u)) & 0xFFu;
+                else vsb = (nt < 4u) ? vsb0 : vsb1;
+            }
             mma::mma_mx8(o[nt], pa, even, sa, vsb);
             mma::mma_mx8(o[nt + 1u], pa, odd, sa, vsb);
-            if (nt + 2u < 8u) { raw[0] = raw_n[0]; raw[1] = raw_n[1]; raw[2] = raw_n[2]; raw[3] = raw_n[3]; }
+            if (nt + 2u < NT) { raw[0] = raw_n[0]; raw[1] = raw_n[1]; raw[2] = raw_n[2]; raw[3] = raw_n[3]; }
         }
     }
 
-    if (a.splits > 1u && warp == 0u && lane < 16u) {
-        u64 list = u64(row) * a.heads + u64(h0 + lane);
+    if (a.splits > 1u && tid < HEADS) {
+        u64 list = u64(row) * a.heads + u64(h0 + tid);
         u64 pb = (list * a.splits + sp) * u64(DA_STRIDE);
-        da_st_f(a.out, pb + DA_D, sm.m[lane], 0u);
-        da_st_f(a.out, pb + DA_D + 1u, sm.l[lane], 0u);
+        da_st_f(a.out, pb + DA_D, sm.m[tid], 0u);
+        da_st_f(a.out, pb + DA_D + 1u, sm.l[tid], 0u);
     }
     u32 ofmt = (a.splits == 1u) ? a.out_fmt : 0u;
 #pragma unroll
     for (u32 hi = 0u; hi < 2u; hi++) {
-        u32 head = g + (hi << 3u);
+        u32 head = (hg << 4u) + g + (hi << 3u);
         float inv = (a.splits == 1u && da_live(sm.l[head])) ? (1.0f / sm.l[head]) : 1.0f;
         u64 list = u64(row) * a.heads + u64(h0 + head);
         u64 ob = (a.splits == 1u) ? (list * DA_D) : ((list * a.splits + sp) * DA_STRIDE);
 #pragma unroll
-        for (u32 nt = 0u; nt < 8u; nt += 2u) {
+        for (u32 nt = 0u; nt < NT; nt += 2u) {
             u32 col = d_base + nt * 8u + (t << 2u);
             da_st4(a.out, ob + col, make_float4(
                 o[nt][hi * 2u] * inv, o[nt + 1u][hi * 2u] * inv,
                 o[nt][hi * 2u + 1u] * inv, o[nt + 1u][hi * 2u + 1u] * inv), ofmt);
         }
     }
+}
+
+template <u32 KV_FMT>
+TESSERA_FN void da_tc512_mx8(const DaArgs& a) {
+    __shared__ DaMx8Smem<KV_FMT> sm;
+    da_mx8_run<KV_FMT, 16u, DA_THREADS, DaMx8Qk16<KV_FMT>>(a, sm);
 }
 
 #else

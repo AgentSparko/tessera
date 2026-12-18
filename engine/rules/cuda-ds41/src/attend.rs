@@ -13,11 +13,15 @@ use tessera_lower::{
 
 const ATTN_SRC: &str = include_str!("attend.cu");
 const ATTN_MX8_CUH: &str = include_str!("attend_mx8.cuh");
+const ATTN_MX8_64_CUH: &str = include_str!("attend_mx8_64.cuh");
 const ATTN_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", tessera_cuda_attention::MLA_COMMON_CUH),
     ("attend_mx8.cuh", ATTN_MX8_CUH),
+    ("attend_mx8_64.cuh", ATTN_MX8_64_CUH),
 ];
 const THREADS: usize = 256;
+const THREADS_64: usize = 512;
+const SMEM_MX8_64: usize = 71 * 1024;
 const WIDTH: usize = 512;
 const STRIDE: usize = WIDTH + 4;
 
@@ -34,6 +38,7 @@ tessera_lower::knob_table! {
     split_min_keys = 40, chip "sm_121";
     tc_min_rows = 4, knob 1..=256;
     mx8 = 1, knob 0..=1;
+    hg64 = 0, knob 0..=1;
 }
 
 fn da_source(entry: &'static str) -> Source {
@@ -50,6 +55,7 @@ fn da_entry(mode: u8) -> &'static str {
         1 => "tessera_ds41_da_tc512",
         3 => "tessera_ds41_da_mx8n",
         4 => "tessera_ds41_da_mx8f",
+        5 => "tessera_ds41_da_mx8n64",
         _ => "tessera_ds41_da_gen",
     }
 }
@@ -99,18 +105,24 @@ struct Ds41DaStep {
     out_bf16: bool,
 }
 
+fn da_threads(mode: u8) -> usize {
+    if mode == 5 { THREADS_64 } else { THREADS }
+}
+
 fn da_needs(k: &Ds41DaStep) -> Needs {
-    let smem = match k.mode {
-        0 => 17 * 1024,
-        1 => 26 * 1024,
-        3 => 45 * 1024,
-        4 => 43 * 1024,
-        _ => 64,
+    let (smem, dyn_smem) = match k.mode {
+        0 => (17 * 1024, 0),
+        1 => (26 * 1024, 0),
+        3 => (45 * 1024, 0),
+        4 => (43 * 1024, 0),
+        5 => (0, SMEM_MX8_64),
+        _ => (64, 0),
     };
     Needs {
         fp16_tile: k.mode == 1,
-        mxfp8_tile: matches!(k.mode, 3 | 4),
-        ..needs(Backend::Cuda, smem, THREADS)
+        mxfp8_tile: matches!(k.mode, 3..=5),
+        dynamic_shared: dyn_smem,
+        ..needs(Backend::Cuda, smem, da_threads(k.mode))
     }
 }
 
@@ -168,6 +180,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
     let blocks = match k.mode {
         0 => rows * k.splits,
         1 | 3 | 4 => rows * (k.heads / 16) * k.splits,
+        5 => rows * (k.heads / 64) * k.splits,
         _ => rows * k.heads,
     };
     let args = vec![
@@ -211,7 +224,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
     ];
     vec![Launch {
         args,
-        shape: Shape::grid((blocks.max(1), 1), THREADS),
+        shape: Shape::grid((blocks.max(1), 1), da_threads(k.mode)),
     }]
 }
 
@@ -230,9 +243,10 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
     let swa_b = k.window as f64 * fmt_elem_bytes(k.swa_fmt);
     let comp_b = k.topk as f64 * fmt_elem_bytes(k.comp_fmt);
     let bytes = rows * (swa_b + comp_b) * k.dim as f64;
+    let th = da_threads(k.mode);
     Some(Load {
-        threads: k.total_rows.most().max(1) * k.splits * THREADS,
-        group: THREADS,
+        threads: k.total_rows.most().max(1) * k.splits * th,
+        group: th,
         trips: keys,
         trip: Ops::default(),
         reads: vec![bytes],
@@ -440,7 +454,11 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let mode: u8 = if dim == WIDTH {
         if heads.is_multiple_of(16) && rows >= tune.tc_min_rows() {
             if sm120 && tune.mx8() != 0 && swa_fmt == 4 && comp_fmt == 4 {
-                3
+                if tune.hg64() != 0 && heads.is_multiple_of(64) {
+                    5
+                } else {
+                    3
+                }
             } else if sm120 && tune.mx8() != 0 && swa_fmt == 2 && comp_fmt == 2 {
                 4
             } else {
@@ -455,6 +473,7 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let groups = match mode {
         0 => rows,
         1 | 3 | 4 => rows * (heads / 16),
+        5 => rows * (heads / 64),
         _ => rows * heads,
     };
     let splits = if mode == 2 {
