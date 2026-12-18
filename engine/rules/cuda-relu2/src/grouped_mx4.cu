@@ -453,7 +453,20 @@ static __device__ __forceinline__ void mx4_slab_loop(
     }
 }
 
-template <bool OUT_F32, bool FUSED, u32 BM, bool DMIX = false, bool GU_Q = false, bool SORTED_X = false>
+static __device__ __forceinline__ float mx4_relu2(float v, float cap, u32 flags) {
+    if ((flags & 1u) != 0u) v = prim::round_bf16(v);
+    if (cap > 0.0f) {
+        float arg = v * __frcp_rn(cap);
+        v = cap * tanhf(fminf(8.0f, fmaxf(-8.0f, arg)));
+    }
+    float r = fmaxf(v, 0.0f);
+    float sq = r * r;
+    if ((flags & 2u) != 0u) sq = prim::round_bf16(sq);
+    return sq;
+}
+
+template <bool OUT_F32, bool FUSED, u32 BM, bool DMIX = false, bool GU_Q = false,
+          bool SORTED_X = false, bool RELU2 = false>
 static __device__ __forceinline__ void mx4_grouped_body(
     const u8* x_q, const u8* x_s, const u8* w0, const u8* w1, const u32* offsets, const u32* perm,
     const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat,
@@ -562,53 +575,82 @@ static __device__ __forceinline__ void mx4_grouped_body(
         u8* oq = static_cast<u8*>(e_out);
         u8* os = static_cast<u8*>(e_out_s);
         u32 n_blks = e_n >> 5u;
-        u32 rr = e_tid >> 3u, blk = (e_tid >> 2u) & 1u, sub4 = e_tid & 3u;
+        constexpr bool r2q = !FUSED && RELU2;
+        constexpr u32 fragments = r2q ? 4u : 2u;
+        u32 rr = e_tid >> 3u;
 #pragma unroll
         for (u32 mi = 0u; mi < MI; mi++) {
             if (warp_active && ((m_mask >> mi) & 1u)) {
                 u32 lr0 = (e_wm << 4u) + g, lr1 = lr0 + 8u;
                 u32 t_r0 = e_m0 + ((e_wm * MI + mi) << 4u) + g, t_r1 = t_r0 + 8u;
                 bool ok0 = t_r0 < e_ntok, ok1 = t_r1 < e_ntok;
-                auto act = [&](float a, float b) -> float {
-                    if (e_lim > 0.0f) {
-                        a = fminf(a, e_lim);
-                        b = fmaxf(fminf(b, e_lim), -e_lim);
+                auto act = [&](u32 ni, u32 i) -> float {
+                    float a = acc[mi][ni][i];
+                    if constexpr (r2q) {
+                        return mx4_relu2(a, e_lim, e_gbf16);
+                    } else {
+                        float b = acc[mi][ni + 2u][i];
+                        if (e_lim > 0.0f) {
+                            a = fminf(a, e_lim);
+                            b = fmaxf(fminf(b, e_lim), -e_lim);
+                        }
+                        return mx4_silu(a) * b;
                     }
-                    return mx4_silu(a) * b;
                 };
 #pragma unroll
-                for (u32 ni = 0u; ni < 2u; ni++) {
-                    u32 c = (e_wn << 4u) + (ni << 3u) + (t4 << 1u);
+                for (u32 ni = 0u; ni < fragments; ni++) {
+                    u32 c = ((e_wn * fragments + ni) << 3u) + (t4 << 1u);
                     if (ok0) {
-                        *reinterpret_cast<float2*>(&sm.ep[lr0][c]) = make_float2(
-                            act(acc[mi][ni][0], acc[mi][ni + 2u][0]),
-                            act(acc[mi][ni][1], acc[mi][ni + 2u][1]));
+                        *reinterpret_cast<float2*>(&sm.ep[lr0][c]) = make_float2(act(ni, 0u), act(ni, 1u));
                     }
                     if (ok1) {
-                        *reinterpret_cast<float2*>(&sm.ep[lr1][c]) = make_float2(
-                            act(acc[mi][ni][2], acc[mi][ni + 2u][2]),
-                            act(acc[mi][ni][3], acc[mi][ni + 2u][3]));
+                        *reinterpret_cast<float2*>(&sm.ep[lr1][c]) = make_float2(act(ni, 2u), act(ni, 3u));
                     }
                 }
             }
             prim::block_sync();
             u32 t_r = e_m0 + (((rr >> 4u) * MI + mi) << 4u) + (rr & 15u);
-            bool ok = t_r < e_ntok;
-            u32 col0 = (blk << 5u) + (sub4 << 3u);
-            float4 v0 = ok ? *reinterpret_cast<const float4*>(&sm.ep[rr][col0])
-                           : make_float4(0.f, 0.f, 0.f, 0.f);
-            float4 v1 = ok ? *reinterpret_cast<const float4*>(&sm.ep[rr][col0 + 4u])
-                           : make_float4(0.f, 0.f, 0.f, 0.f);
-            u32 uam = max(mx4_u4(v0), mx4_u4(v1));
-            uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u, 4));
-            uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 2u, 4));
-            if (ok) {
-                float inv = 1.0f;
-                u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-                u64 s_row = u64(e_start + t_r);
-                *reinterpret_cast<uint2*>(oq + s_row * u64(e_n) + u64(e_n0 + col0)) =
-                    make_uint2(mx4_pack4(v0, inv), mx4_pack4(v1, inv));
-                if (sub4 == 0u) os[s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk)] = static_cast<u8>(sc);
+            if constexpr (r2q) {
+                u32 blk = (e_tid >> 1u) & 3u, sub = e_tid & 1u;
+                u32 col0 = (blk << 5u) + (sub << 4u);
+                bool ok = (t_r < e_ntok) && (e_n0 + col0 < e_n);
+                float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
+                if (ok) {
+                    const float* src = &sm.ep[rr][col0];
+                    v0 = *reinterpret_cast<const float4*>(src);
+                    v1 = *reinterpret_cast<const float4*>(src + 4u);
+                    v2 = *reinterpret_cast<const float4*>(src + 8u);
+                    v3 = *reinterpret_cast<const float4*>(src + 12u);
+                }
+                u32 uam = max(max(mx4_u4(v0), mx4_u4(v1)), max(mx4_u4(v2), mx4_u4(v3)));
+                uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
+                if (ok) {
+                    float inv = 1.0f;
+                    u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+                    u64 s_row = u64(e_start + t_r);
+                    *reinterpret_cast<uint4*>(oq + s_row * u64(e_n) + u64(e_n0 + col0)) = make_uint4(
+                        mx4_pack4(v0, inv), mx4_pack4(v1, inv), mx4_pack4(v2, inv), mx4_pack4(v3, inv));
+                    if (sub == 0u) os[s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk)] = static_cast<u8>(sc);
+                }
+            } else {
+                u32 blk = (e_tid >> 2u) & 1u, sub4 = e_tid & 3u;
+                bool ok = t_r < e_ntok;
+                u32 col0 = (blk << 5u) + (sub4 << 3u);
+                float4 v0 = ok ? *reinterpret_cast<const float4*>(&sm.ep[rr][col0])
+                               : make_float4(0.f, 0.f, 0.f, 0.f);
+                float4 v1 = ok ? *reinterpret_cast<const float4*>(&sm.ep[rr][col0 + 4u])
+                               : make_float4(0.f, 0.f, 0.f, 0.f);
+                u32 uam = max(mx4_u4(v0), mx4_u4(v1));
+                uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u, 4));
+                uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 2u, 4));
+                if (ok) {
+                    float inv = 1.0f;
+                    u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+                    u64 s_row = u64(e_start + t_r);
+                    *reinterpret_cast<uint2*>(oq + s_row * u64(e_n) + u64(e_n0 + col0)) =
+                        make_uint2(mx4_pack4(v0, inv), mx4_pack4(v1, inv));
+                    if (sub4 == 0u) os[s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk)] = static_cast<u8>(sc);
+                }
             }
             prim::block_sync();
         }
@@ -623,6 +665,9 @@ static __device__ __forceinline__ void mx4_grouped_body(
                 b1 = fmaxf(fminf(b1, e_lim), -e_lim);
             }
             mx4_store2<OUT_F32>(e_out, u64(pick) * e_n + col, mx4_silu(a0) * b0, mx4_silu(a1) * b1);
+        } else if constexpr (RELU2) {
+            mx4_store2<OUT_F32>(e_out, u64(pick) * e_n + col, mx4_relu2(a0, e_lim, e_gbf16),
+                                mx4_relu2(a1, e_lim, e_gbf16));
         } else {
             mx4_store2<OUT_F32>(e_out, u64(pick) * e_n + col, a0, a1);
         }
@@ -724,10 +769,12 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
     const void* x, u32* out, u32 x_rows, u32 k) {
     mx4_quant_body<true>(x, out, x_rows, k);
 }
-#define DS41_MX4_GEMM_DEF(NAME, OF, BM)                                                            \
+#define DS41_MX4_GEMM_KERNEL(NAME, ...)                                                            \
     extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void NAME(      \
         const u8* xq, const u8* xs, const u8* w, const u32* o, const u32* p, const u32* tm,        \
-        void* out, u32 n, u32 k, u32 s, u32 wo, u32 r) {                                           \
+        void* out, __VA_ARGS__)
+#define DS41_MX4_GEMM_DEF(NAME, OF, BM)                                                            \
+    DS41_MX4_GEMM_KERNEL(NAME, u32 n, u32 k, u32 s, u32 wo, u32 r) {                               \
         __shared__ mx4_smem<BM> sm;                                                                \
         mx4_grouped_body<OF, false, BM>(xq, xs, w, nullptr, o, p, tm, out, n, k, s, wo, r, 0.0f,   \
                                         sm);                                                       \
@@ -766,6 +813,20 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
         mx4_dmix_bn256_body<OF, SQ, TM>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk,   \
                                         bias, bmode, sm);                                          \
     }
+#define DS41_MX4_R2_DEF(NAME, OF, BM)                                                              \
+    DS41_MX4_GEMM_KERNEL(NAME, u32 n, u32 k, u32 s, u32 wo, u32 r, float cap, u32 flags) {         \
+        __shared__ mx4_smem<BM> sm;                                                                \
+        mx4_grouped_body<OF, false, BM, false, false, false, true>(                                \
+            xq, xs, w, nullptr, o, p, tm, out, n, k, s, wo, r, cap, sm, nullptr, flags);           \
+    }
+#define DS41_MX4_R2Q_DEF(NAME, BM)                                                                 \
+    DS41_MX4_GEMM_KERNEL(NAME, void* out_s, u32 n, u32 k, u32 s, u32 wo, u32 r,                     \
+                         float cap, u32 flags) {                                                   \
+        __shared__ mx4_smem<BM> sm;                                                                \
+        mx4_grouped_body<false, false, BM, false, true, false, true>(                              \
+            xq, xs, w, nullptr, o, p, tm, out, n, k, s, wo, r, cap, sm, nullptr, flags, 1u,        \
+            out_s);                                                                                \
+    }
 #else
 extern "C" __global__ void ds41_mx4_quant_bf16(const void*, u32*, u32, u32) {}
 extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
@@ -787,6 +848,13 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
     extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const void*, const u32*,      \
                                     const u32*, const u32*, void*, u32, u32, u32, u32, u32, u32,   \
                                     u32, const void*, u32) {}
+#define DS41_MX4_R2_DEF(NAME, OF, BM)                                                              \
+    extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const u32*, const u32*,       \
+                                    const u32*, void*, u32, u32, u32, u32, u32, float, u32) {}
+#define DS41_MX4_R2Q_DEF(NAME, BM)                                                                 \
+    extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const u32*, const u32*,       \
+                                    const u32*, void*, void*, u32, u32, u32, u32, u32, float,      \
+                                    u32) {}
 #endif
 
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16, false, DS41_MX4_TILE)
@@ -815,5 +883,11 @@ DS41_MX4_DM256_DEF(ds41_mx4_dm256_sq_bf16, false, DS41_MX4_TILE, true)
 DS41_MX4_DM256_DEF(ds41_mx4_dm256_sq_f32, true, DS41_MX4_TILE, true)
 DS41_MX4_DM256_DEF(ds41_mx4_dm256_sqm64_bf16, false, 64u, true)
 DS41_MX4_DM256_DEF(ds41_mx4_dm256_sqm64_f32, true, 64u, true)
+DS41_MX4_R2_DEF(ds41_mx4_r2_bf16, false, DS41_MX4_TILE)
+DS41_MX4_R2_DEF(ds41_mx4_r2_f32, true, DS41_MX4_TILE)
+DS41_MX4_R2_DEF(ds41_mx4_r2_bm64_bf16, false, 64u)
+DS41_MX4_R2_DEF(ds41_mx4_r2_bm64_f32, true, 64u)
+DS41_MX4_R2Q_DEF(ds41_mx4_r2q, DS41_MX4_TILE)
+DS41_MX4_R2Q_DEF(ds41_mx4_r2q_bm64, 64u)
 
 #endif

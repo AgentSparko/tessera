@@ -2,7 +2,7 @@
 
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree, load_key,
@@ -40,7 +40,7 @@ macro_rules! mx4_entries {
     )+]};
 }
 
-const GEMM_ENTRIES: [&str; 24] = mx4_entries!(
+const GEMM_ENTRIES: [&str; 28] = mx4_entries!(
     "ds41_mx4_gemm",
     "ds41_mx4_gemm_bm64",
     "ds41_mx4_gu",
@@ -52,7 +52,9 @@ const GEMM_ENTRIES: [&str; 24] = mx4_entries!(
     "ds41_mx4_dm256",
     "ds41_mx4_dm256_m64",
     "ds41_mx4_dm256_sq",
-    "ds41_mx4_dm256_sqm64"
+    "ds41_mx4_dm256_sqm64",
+    "ds41_mx4_r2",
+    "ds41_mx4_r2_bm64"
 );
 
 pub(crate) fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static str {
@@ -374,4 +376,180 @@ pub(crate) fn prep_drafts_raw(
         false
     };
     (drafts, max_tiles, tiled)
+}
+
+pub(crate) struct PickSite {
+    pub(crate) x: T,
+    pub(crate) w: T,
+    pub(crate) ids: T,
+    pub(crate) rows: usize,
+    pub(crate) dims: [usize; 3],
+    pub(crate) share: Option<usize>,
+    pub(crate) repeat: usize,
+    pub(crate) x_f32: bool,
+}
+
+impl PickSite {
+    pub(crate) fn count(&self) -> usize {
+        self.dims[0]
+    }
+    pub(crate) fn n(&self) -> usize {
+        self.dims[1]
+    }
+    pub(crate) fn k(&self) -> usize {
+        self.dims[2]
+    }
+    pub(crate) fn first(&self) -> usize {
+        self.share.unwrap_or(0)
+    }
+    pub(crate) fn shared(&self) -> bool {
+        self.share.is_some()
+    }
+}
+
+pub(crate) struct MixMatch {
+    pub(crate) down: T,
+    pub(crate) gates: T,
+    pub(crate) x_rows: usize,
+    pub(crate) top_k: usize,
+    pub(crate) n: usize,
+    pub(crate) g_bf16: bool,
+}
+
+pub(crate) struct Relu2Site {
+    pub(crate) pick: PickSite,
+    pub(crate) mat: T,
+    pub(crate) clamp_bits: u32,
+    pub(crate) flags: u32,
+}
+
+pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixMatch> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    let &[down, gates] = node.args.as_slice() else {
+        return None;
+    };
+    if tree.root(down) {
+        return None;
+    }
+    let g_bf16 = tessera_device::form_bf16(tree.node(gates).form)?;
+    let dsh = &tree.node(down).shape;
+    let ax = axis as usize;
+    if ax + 2 != dsh.len() {
+        return None;
+    }
+    let x_rows: usize = dsh[..ax].iter().product();
+    let (top_k, n) = (dsh[ax], dsh[ax + 1]);
+    if x_rows == 0 || top_k == 0 || tree.elements(gates) != x_rows * top_k {
+        return None;
+    }
+    Some(MixMatch {
+        down,
+        gates,
+        x_rows,
+        top_k,
+        n,
+        g_bf16,
+    })
+}
+
+pub(crate) fn match_mx4_pick(
+    tree: &Tree,
+    mat: T,
+    n_align: usize,
+    max_count: Option<usize>,
+) -> Option<PickSite> {
+    let node = tree.node(mat);
+    if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let &[x, pick] = node.args.as_slice() else {
+        return None;
+    };
+    let pnode = tree.node(pick);
+    if pnode.term != Term::Op(Op::Select(Select::Gather)) || tree.root(pick) {
+        return None;
+    }
+    let &[w, ids] = pnode.args.as_slice() else {
+        return None;
+    };
+    let wnode = tree.node(w);
+    if wnode.form.name() != "mxfp4" || !tree.leaf(w) || tree.node(ids).form.name() != "u32" {
+        return None;
+    }
+    let x_bf16 = tessera_device::form_bf16(tree.node(x).form)?;
+    let &[count, n, k] = wnode.shape.as_slice() else {
+        return None;
+    };
+    if count == 0
+        || max_count.is_some_and(|cap| count > cap)
+        || n == 0
+        || k == 0
+        || !n.is_multiple_of(n_align)
+        || !k.is_multiple_of(BK)
+    {
+        return None;
+    }
+    let rows = tree.elements(ids);
+    let x_rows = tree.elements(x) / k;
+    if rows == 0 || x_rows == 0 || !rows.is_multiple_of(x_rows) {
+        return None;
+    }
+    Some(PickSite {
+        x,
+        w,
+        ids,
+        rows,
+        dims: [count, n, k],
+        share: tree.share(w).and_then(|s| s.first_axis0()),
+        repeat: rows / x_rows,
+        x_f32: !x_bf16,
+    })
+}
+
+/// Matches clamped or plain ReLU^2 over MXFP4 picked matmul.
+pub(crate) fn match_clamped_relu2_pick(tree: &Tree, at: T, n_align: usize) -> Option<Relu2Site> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Mul)
+        || node.args.len() != 2
+        || node.args[0] != node.args[1]
+        || !plain_float(node.form)
+    {
+        return None;
+    }
+    let relu = node.args[0];
+    let rnode = tree.node(relu);
+    if !tree.joins_square(relu)
+        || rnode.term != Term::Stage(Stage::Act(Act::Relu))
+        || !plain_float(rnode.form)
+    {
+        return None;
+    }
+    let &src = rnode.args.first()?;
+    let (mat, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, src) {
+        Some((x, cap)) => {
+            let tanh = tree.node(src).args[0];
+            let scale = tree.node(tanh).args[0];
+            if tree.node(scale).term != Term::Stage(Stage::Scale(cap.recip())) {
+                return None;
+            }
+            (x, cap.to_bits())
+        }
+        None => (src, 0),
+    };
+    if tree.root(mat) || !plain_float(tree.node(mat).form) {
+        return None;
+    }
+    let pick = match_mx4_pick(tree, mat, n_align, Some(MAX_EXPERTS))?;
+    let up_bf16 = tree.node(mat).form.name() == "bf16";
+    let inner_bf16 = node.form.name() == "bf16";
+    let flags = u32::from(up_bf16) | (u32::from(inner_bf16) << 1);
+    Some(Relu2Site {
+        pick,
+        mat,
+        clamp_bits,
+        flags,
+    })
 }

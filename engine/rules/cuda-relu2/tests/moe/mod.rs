@@ -53,12 +53,7 @@ pub fn clamped_ffn(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
     g
 }
 
-pub fn moe_down_graph(max_rows: u64, [ex, tk, hid, ffn]: [u64; 4], lim: f32) -> Graph {
-    let mut g = if lim > 0.0 {
-        clamped_ffn(max_rows, [ex, tk, hid, ffn], lim)
-    } else {
-        picked_ffn(max_rows, [ex, tk, hid, ffn], true, false)
-    };
+pub fn attach_down_mix(mut g: Graph, [ex, tk, hid, ffn]: [u64; 4]) -> Graph {
     let mid = g.entries[0].outputs[0].node;
     let ids_node = g
         .nodes
@@ -107,6 +102,15 @@ pub fn moe_down_graph(max_rows: u64, [ex, tk, hid, ffn]: [u64; 4], lim: f32) -> 
     );
     g.entries[0].outputs[0].node = out;
     g
+}
+
+pub fn moe_down_graph(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
+    let g = if lim > 0.0 {
+        clamped_ffn(max_rows, dims, lim)
+    } else {
+        picked_ffn(max_rows, dims, true, false)
+    };
+    attach_down_mix(g, dims)
 }
 
 pub fn with_bias_out(mut g: Graph, hid: u64) -> Graph {
