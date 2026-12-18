@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 use tessera_engine::trellis::{self, Codebook};
+use tessera_http::client::get_text;
 
 const FORMAT: &str = "exlr8-v4-manifest";
 const VOCAB: &str = "dense/exlr8-vocab";
@@ -217,7 +218,10 @@ pub(crate) fn open_dir(
 pub(crate) fn open_url(base: &str, name: &str) -> Result<Opened, Error> {
     let (json_rel, safe_rel) = manifest_rels(name);
     let (json_url, safe_url) = (format!("{base}{json_rel}"), format!("{base}{safe_rel}"));
-    let (safe, json) = (File::remote_opt(&safe_url)?, fetch_text(&json_url)?);
+    let (safe, json) = (
+        File::remote_opt(&safe_url)?,
+        get_text(&json_url).map_err(Error::Net)?,
+    );
     match (json, safe) {
         (Some(_), Some(_)) => Err(ambiguous_err(name, &json_rel, &safe_rel)),
         (None, Some(file)) => Ok(Opened::Safe(safe_url, file)),
@@ -241,19 +245,6 @@ pub(crate) fn decode_opened(
             Ok((source, m, Some(file)))
         }
     }
-}
-
-/// Reads a remote UTF-8 text file, or `None` on 404.
-fn fetch_text(url: &str) -> Result<Option<String>, Error> {
-    let resp = match tessera_http::client::AGENT.get(url).call() {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(e) => return Err(Error::Net(format!("{url}: {e}"))),
-    };
-    let text = resp
-        .into_string()
-        .map_err(|e| Error::Net(format!("{url}: {e}")))?;
-    Ok(Some(text))
 }
 
 /// Parses manifest `requires`, dense widths, and expert widths.

@@ -1,0 +1,83 @@
+[
+  {
+    "names": ["qwen3_vl", "qwen4", "qwen4_moe", "qwen4_exp"],
+    "prefix": "model.language_model.",
+    "renames": [["lm_head", "lm_head"]],
+    "groups": [
+      ["text", "model.language_model.layers."],
+      ["vision", "model.visual.blocks."]
+    ]
+  },
+  {
+    "names": ["fish_omni"],
+    "prefix": "model.language_model.",
+    "renames": [["lm_head", "lm_head"]],
+    "groups": [
+      ["gdn", "model.language_model.layers."],
+      ["attn", "model.language_model.layers."],
+      ["mtp_shared", "audio_decoder_mtp_shared.layers."],
+      ["mtp", "audio_decoder_mtp.layers."]
+    ]
+  },
+  {
+    "names": ["qwen4_text", "qwen4_moe_text", "qwen4_exp_text"],
+    "prefix": "model.",
+    "renames": [["lm_head", "lm_head"]],
+    "groups": [["text", "model.layers."]]
+  },
+  {
+    "names": ["embedding_gemma2"],
+    "prefix": "language_model.",
+    "renames": [],
+    "groups": [
+      ["text", "language_model.layers."],
+      ["vision", "vision_tower.encoder.layers."],
+      ["audio", "audio_tower.layers."]
+    ]
+  },
+  {
+    "names": ["qwen3_asr"],
+    "prefix": "thinker.model.",
+    "renames": [["lm_head", "thinker.lm_head"]],
+    "groups": [
+      ["text", "thinker.model.layers."],
+      ["audio", "thinker.audio_tower.layers."]
+    ]
+  },
+  {
+    "names": ["nemotron_parse"],
+    "prefix": "decoder.",
+    "renames": [],
+    "groups": [
+      ["text", "decoder.layers."],
+      ["vision", "encoder.model_encoder.radio_model.model.blocks."]
+    ]
+  },
+  {
+    "names": ["qwen_image_21"],
+    "prefix": "",
+    "renames": [],
+    "groups": [["blocks", "transformer_blocks."]]
+  },
+  {
+    "names": ["flux_3_klein"],
+    "prefix": "",
+    "renames": [],
+    "groups": [
+      ["txt_mode", "txt_mode_blocks."],
+      ["image_mode", "mode_blocks.image."],
+      ["cond_mode", "mode_blocks.image_cond."],
+      ["single", "single_transformer_blocks."]
+    ]
+  },
+  {
+    "names": ["minimax_h3"],
+    "prefix": "",
+    "renames": [],
+    "groups": [
+      ["blocks", "transformer_blocks."],
+      ["refiner", "token_refiner.refiner_blocks."],
+      ["adaln", "transformer_blocks."]
+    ]
+  }
+]

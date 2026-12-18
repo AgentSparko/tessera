@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tessera_bundle_core::arch::{Spot, push_routed, push_rules};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::Family;
-use tessera_checkpoint::{Floats, Offer, OfferOverlay, Slice, Stored};
+use tessera_bundle_core::rope::Floats;
+use tessera_checkpoint::{Offer, OfferOverlay, Slice, Stored};
 use tessera_engine::ernie55::{
     Config, Index, Mixing, Moe, RotatedMoe, Yarn, hca_rope_tables, program, stepper,
 };

@@ -257,11 +257,11 @@ assert_eq aarch64-host arm64 true
 assert_eq aarch64-host arm64_crates '--workspace'
 assert_eq aarch64-host arm64_filter "$excl"
 
-# 9b. aarch64 + macOS frontend crate (tessera-checkpoint).
-run_case "$(printf 'frontend/checkpoint/src/disk.rs\n')"
+# 9b. aarch64 + macOS frontend crate (tessera-pagecache).
+run_case "$(printf 'frontend/pagecache/src/disk.rs\n')"
 assert_eq aarch64-ckpt scope scoped
 assert_eq aarch64-ckpt arm64 true
-assert_contains aarch64-ckpt arm64_crates '-p tessera-checkpoint'
+assert_contains aarch64-ckpt arm64_crates '-p tessera-pagecache'
 assert_not_contains aarch64-ckpt arm64_crates '--workspace'
 assert_eq aarch64-ckpt macos true
 assert_eq aarch64-ckpt macos_kernels false

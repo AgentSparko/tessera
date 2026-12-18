@@ -1,5 +1,4 @@
 //! Tests single-file safetensors manifests, overlay overrides and checksums.
-
 use super::format;
 use super::overlay::View;
 use crate::exlr8::{self, Release};
@@ -13,9 +12,7 @@ use std::path::Path;
 use tessera_engine::block::{INT4_G32, INT8_G64, MXFP8, Q8_0};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
-
 const EMPTY: [(&str, &str); 2] = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
-
 fn check_xxh64_vectors() {
     let h: Vec<u8> = (0..100).map(|i| ((i * 37 + 11) % 256) as u8).collect();
     let seq16: Vec<u8> = (0..16).collect();
@@ -30,7 +27,6 @@ fn check_xxh64_vectors() {
     let parts = [&h[..7], &h[7..40], &h[40..99], &h[99..]];
     assert_eq!(xxh64(&parts), 0x4826_e367_566e_a023);
 }
-
 fn check_overlay_dense(dir: &Path) {
     make_overlay_release(dir);
     assert_eq!(Release::open(dir).manifests(), ["bit225", "ov225"]);
@@ -91,7 +87,6 @@ fn check_overlay_dense(dir: &Path) {
     assert_eq!(reset.floats("model.norm.weight").unwrap(), [1.0; 4]);
     assert_eq!(reset.floats(l0n).unwrap(), [1.0; 4]);
 }
-
 fn check_overlay_single(dir: &Path) {
     let key = "model.language_model.layers.0.norm.weight";
     let (d, v) = ([f32t(key, &[1.0, 2.0])], [f32t("norm.weight", &[1.0])]);
@@ -107,7 +102,6 @@ fn check_overlay_single(dir: &Path) {
     assert_eq!(rel.floats(key).unwrap(), [5.0, 6.0]);
     assert_eq!(rel.floats("model.norm.weight").unwrap(), [7.0]);
 }
-
 fn check_whole_manifest(dir: &Path) {
     let (l, n) = ("model.llm.layers.0.norm.weight", "model.llm.norm.weight");
     let q = "model.llm.attn_res.output_query";
@@ -156,7 +150,6 @@ fn check_whole_manifest(dir: &Path) {
         bad(name, &[f32t(key, &[1.0])], msg);
     }
 }
-
 fn check_overlay_remote(dir: &Path) {
     let f = "exlr8-v4-manifest";
     let pad = "x".repeat(70_000);
@@ -183,7 +176,6 @@ fn check_overlay_remote(dir: &Path) {
     server.join().unwrap();
     check_remote_range_faults(dir);
 }
-
 #[derive(Clone, Copy, Debug)]
 enum RemoteFault {
     WrongSpan,
@@ -195,7 +187,6 @@ enum RemoteFault {
     HugeKnownTotal,
     HugeUnknownTotal,
 }
-
 fn serve_faulty_remote(
     root: std::path::PathBuf,
     fault: RemoteFault,
@@ -240,7 +231,6 @@ fn serve_faulty_remote(
         }
     })
 }
-
 /// Remote reads reject bad ranges, oversized bodies, and huge headers.
 fn check_remote_range_faults(dir: &Path) {
     use RemoteFault as F;
@@ -270,7 +260,6 @@ fn check_remote_range_faults(dir: &Path) {
         srv.join().unwrap();
     }
 }
-
 fn check_overlay_bad(dir: &Path) {
     let valid_json =
         r#"{"format":"exlr8-v4-manifest","name":"ov","set_id":"s1","dense":{"0":{"q":3}}}"#;
@@ -360,7 +349,6 @@ fn check_overlay_bad(dir: &Path) {
         check_err(&format!("c{i}"), &ok_meta, &[(k, dt, sh, b)], want);
     }
 }
-
 /// Corrupted base matrices must fail checksum verification before substitution.
 fn check_corrupt_base(dir: &Path) {
     let d1 = dir.join("corrupt_dense");
@@ -421,7 +409,6 @@ fn check_corrupt_base(dir: &Path) {
     let err = Offer::packed_rows(&r3, "model.embed_tokens.weight", (0, 1)).unwrap_err();
     assert!(err.to_string().contains("block 1: base checksum"), "{err}");
 }
-
 /// Malformed base `.record` tensors return format errors without panicking.
 fn check_malformed_record(dir: &Path) {
     let v1 = [f32t("norm.weight", &[1.0])];
@@ -447,7 +434,6 @@ fn check_malformed_record(dir: &Path) {
         assert!(err.to_string().contains(want), "{tag}: {err}");
     }
 }
-
 #[test]
 fn overlay_manifest() {
     let dir = tessera_testkit::scratch(&format!("{}-overlay-exlr8", std::process::id()));
@@ -467,7 +453,6 @@ fn overlay_manifest() {
     check_dense_overrides(&dir.join("dense-ov"));
     std::fs::remove_dir_all(dir).unwrap();
 }
-
 fn check_vocab_override(dir: &Path) {
     make_overlay_release(dir);
     for (name, t) in [
@@ -515,7 +500,6 @@ fn check_vocab_override(dir: &Path) {
     assert!(exlr8::verify_sha256(&ov_path, &bad, None).is_err());
     assert!(exlr8::verify_sha256(&dir.join("missing.safetensors"), &got, None).is_err());
 }
-
 fn check_vocab_compose(dir: &Path) {
     let (fd, out, inp) = (dir.join("fp8_row"), 16usize, 256usize);
     let sg: Vec<_> = (0..inp).map(|j| (j * 7 + 3) % 3 == 0).collect();
@@ -642,7 +626,6 @@ fn check_vocab_compose(dir: &Path) {
     assert_eq!(bc.floats(nm).unwrap(), [-2.0, 1.5, 1.0, 0.25]);
     assert_eq!(mv(&bc, 4, 4, &bx), mv(&bp, 4, 4, &bx));
 }
-
 /// Tests `matrices` metadata and `int8 gG` dense matrices.
 fn check_int8(dir: &Path) {
     let descs = r#"{"a":{"format":"int8 g64","side":"out","unit":128,"solve":"hessian"},"b":{"format":"int8 g32","side":"in","unit":128,"solve":"rtn"},"c":{"format":"int8 g64","side":"in","unit":128,"solve":"rtn"},"mx":{"format":"mxfp8","side":"replicated","solve":"copy"}}"#;
@@ -744,7 +727,6 @@ fn check_int8(dir: &Path) {
     build(&sp, descs, &|t| t[7].3[0] ^= 1);
     assert!(format::verify_dense(&File::open(&sp).unwrap(), "dense", "b").is_err());
 }
-
 /// Tests `matrices` trellis widths against equivalent legacy `record[3]` codes.
 fn check_matrices_width(dir: &Path) {
     let open = |name: &str, fmt: &str, rec: [i64; 8]| {
@@ -774,7 +756,6 @@ fn check_matrices_width(dir: &Path) {
         }
     }
 }
-
 fn check_dense_overrides(dir: &Path) {
     let m4 = [("format", "exlr8-v4"), ("tensor_prefix", "model.layers.")];
     let fl = |r: &Release, k| r.floats(k).unwrap();
@@ -857,7 +838,6 @@ fn check_dense_overrides(dir: &Path) {
     let gr = exlr8::open_manifest(&gdir, Some("bf")).unwrap();
     assert_eq!([fl(&gr, l0n)[0], fl(&gr, vn)[0]], [5.0, 4.0]);
 }
-
 /// Needs `TESSERA_K56_SAMPLES`: K5 and K6 mul1-f16 encodes and weights.
 #[test]
 #[ignore]

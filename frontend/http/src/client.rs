@@ -1,5 +1,6 @@
 //! HTTP client agents that use graviola for HTTPS.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, LazyLock};
@@ -22,9 +23,138 @@ static CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
 /// Agent with default settings, for one-off requests.
 pub static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| builder().build());
 
+/// Bytes reserved for a range reply before it arrives.
+const FIRST_ALLOC: u64 = 65_536;
+
 /// Agent builder that connects HTTPS URLs with graviola.
 pub fn builder() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new().tls_connector(Arc::new(Tls))
+}
+
+fn ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parses an HTTP 206 `Content-Range` header.
+fn content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = raw.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total_str) = rest.trim().split_once('/')?;
+    let (lo, hi) = span.split_once('-')?;
+    let (start, end) = (ascii_u64(lo)?, ascii_u64(hi)?);
+    if start > end {
+        return None;
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        let size = ascii_u64(total_str)?;
+        if end >= size {
+            return None;
+        }
+        Some(size)
+    };
+    Some((start, end, total))
+}
+
+/// A 206 reply's bytes and the file size it names.
+pub struct Range {
+    pub bytes: Vec<u8>,
+    pub total: Option<u64>,
+}
+
+/// A failed range request.
+pub enum RangeError {
+    Io(io::Error),
+    Net(String),
+}
+
+/// Bytes `start..start + len` of `url`, or `None` on 404.
+pub fn get_range(
+    url: &str,
+    start: u64,
+    len: u64,
+    exact: bool,
+) -> Result<Option<Range>, RangeError> {
+    if len == 0 {
+        return Ok(Some(Range {
+            bytes: Vec::new(),
+            total: None,
+        }));
+    }
+    let net = |e: &dyn fmt::Display| RangeError::Net(format!("{url}: {e}"));
+    let last = start
+        .checked_add(len)
+        .and_then(|end| end.checked_sub(1))
+        .ok_or_else(|| net(&"byte range overflow"))?;
+    let range = format!("bytes={start}-{last}");
+    let resp = match AGENT.get(url).set("Range", &range).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(net(&e)),
+    };
+    if resp.status() != 206 {
+        return Err(net(&format_args!("status {} for {range}", resp.status())));
+    }
+    let raw_cr = resp
+        .header("Content-Range")
+        .ok_or_else(|| net(&format_args!("missing Content-Range for {range}")))?;
+    let (r_start, r_end, total) = content_range(raw_cr)
+        .ok_or_else(|| net(&format_args!("invalid Content-Range {raw_cr}")))?;
+    let want_end = match (exact, total) {
+        (false, Some(size)) if size > start => last.min(size - 1),
+        _ => last,
+    };
+    if r_start != start || r_end != want_end {
+        return Err(net(&format_args!(
+            "wrong Content-Range {raw_cr} for {range}"
+        )));
+    }
+    let expected = want_end - start + 1;
+    let cap = expected
+        .checked_add(1)
+        .ok_or_else(|| net(&"byte range overflow"))?;
+    if let Some(cl) = resp.header("Content-Length") {
+        let declared = ascii_u64(cl.trim())
+            .ok_or_else(|| net(&format_args!("invalid Content-Length {cl}")))?;
+        if declared != expected {
+            return Err(net(&format_args!(
+                "Content-Length {declared} != {expected} for {range}"
+            )));
+        }
+    }
+    let mut bytes = Vec::with_capacity(expected.min(FIRST_ALLOC) as usize);
+    let read = resp.into_reader().take(cap).read_to_end(&mut bytes);
+    read.map_err(RangeError::Io)?;
+    if (bytes.len() as u64) < expected {
+        return Err(net(&format_args!(
+            "short byte range: {} of {expected} bytes",
+            bytes.len()
+        )));
+    }
+    if bytes.len() as u64 > expected {
+        return Err(net(&format_args!(
+            "oversized byte range: more than {expected} bytes"
+        )));
+    }
+    Ok(Some(Range { bytes, total }))
+}
+
+/// The UTF-8 text at `url`, or `None` on 404.
+pub fn get_text(url: &str) -> Result<Option<String>, String> {
+    let resp = match AGENT.get(url).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(format!("{url}: {e}")),
+    };
+    resp.into_string()
+        .map(Some)
+        .map_err(|e| format!("{url}: {e}"))
 }
 
 /// Missing CPU features among those graviola needs.

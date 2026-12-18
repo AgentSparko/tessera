@@ -18,6 +18,11 @@ fn scalars() -> [Meta; 11] {
     ]
 }
 
+fn nested() -> Meta {
+    let inner = [vec![Meta::U16(7), Meta::U16(9)], vec![Meta::U16(11)]];
+    Meta::Array(inner.map(Meta::Array).to_vec())
+}
+
 fn sample(alignment: u64) -> Vec<u8> {
     let mut meta: Vec<(String, Meta)> = IDS
         .iter()
@@ -26,12 +31,18 @@ fn sample(alignment: u64) -> Vec<u8> {
         .collect();
     let hello = Meta::Str("hello".into());
     let ints = Meta::Array(vec![Meta::I32(1), Meta::I32(2)]);
+    let align = match alignment {
+        32 => Meta::U32(32),
+        n => Meta::U64(n),
+    };
     meta.extend([
         ("t8".into(), hello.clone()),
         ("strings".into(), Meta::Array(vec![hello])),
         ("integers".into(), ints),
         ("positive".into(), Meta::I64(3)),
-        ("general.alignment".into(), Meta::U64(alignment)),
+        ("general.alignment".into(), align),
+        ("empty".into(), Meta::Array(vec![])),
+        ("nested".into(), nested()),
     ]);
     let floats = [1.25f32, -2.5].iter().flat_map(|f| f.to_le_bytes());
     let tensor = |name: &str, ty, count, bytes: Vec<u8>| GgufTensor {
@@ -74,6 +85,8 @@ fn metadata(g: &Gguf) {
     assert_eq!(g.u64("t10"), Some(13));
     assert_eq!(g.f32("t12"), Some(2.5));
     assert_eq!(g.f32("t6"), Some(1.5));
+    assert_eq!(g.meta("empty"), Some(&Meta::Array(vec![])));
+    assert_eq!(g.meta("nested"), Some(&nested()));
 }
 
 fn rejected(bytes: &[u8]) {

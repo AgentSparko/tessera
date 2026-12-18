@@ -1,5 +1,6 @@
 //! A file on disk, read into memory the caller owns.
 
+use crate::{Map, evict_cache, evict_range, page_size};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
-use tessera_pagecache::{Map, evict_cache, evict_range, page_size};
 
 /// The least share of a read for one thread.
 const SHARE: usize = 4 << 20;
@@ -42,7 +42,7 @@ pub(crate) fn reader_cap(local: bool, configured: Option<usize>) -> usize {
 }
 
 /// Reader thread limit for a local checkpoint directory.
-pub(crate) fn dir_max_readers(dir: &Path) -> usize {
+pub fn dir_max_readers(dir: &Path) -> usize {
     let local = fs::File::open(dir).is_ok_and(|f| is_local(&f));
     reader_cap(local, tessera_frontend_settings::read_threads())
 }
@@ -115,7 +115,7 @@ fn uncached(_: &Path, _: &fs::File) -> Option<fs::File> {
 
 /// True when `file` resides on a local macOS mount.
 #[cfg(target_os = "macos")]
-pub(crate) fn is_local(file: &fs::File) -> bool {
+pub fn is_local(file: &fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     const MNT_LOCAL: u32 = 0x0000_1000;
     #[repr(C)]
@@ -152,7 +152,7 @@ pub(crate) fn is_local(file: &fs::File) -> bool {
 
 /// Non-macOS targets keep threaded reads.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn is_local(_file: &fs::File) -> bool {
+pub fn is_local(_file: &fs::File) -> bool {
     true
 }
 
@@ -163,7 +163,7 @@ enum Backing<'a> {
     Mapped(&'a Map),
 }
 
-pub(crate) struct Disk {
+pub struct Disk {
     path: PathBuf,
     cached: fs::File,
     local: bool,
@@ -176,7 +176,7 @@ pub(crate) struct Disk {
 }
 
 impl Disk {
-    pub(crate) fn new(path: &Path, cached: fs::File) -> Self {
+    pub fn new(path: &Path, cached: fs::File) -> Self {
         let local = is_local(&cached);
         evict_cache(&cached);
         Self {
@@ -189,12 +189,12 @@ impl Disk {
         }
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Opens an independent descriptor pinned to `self.cached`'s inode.
-    pub(crate) fn open_pinned(&self) -> io::Result<fs::File> {
+    pub fn open_pinned(&self) -> io::Result<fs::File> {
         let want = file_id(&self.cached.metadata()?);
         if let Ok(fresh) = fs::File::open(&self.path)
             && let Ok(got) = fresh.metadata()
@@ -207,7 +207,7 @@ impl Disk {
     }
 
     /// Maximum reader threads for this file.
-    pub(crate) fn max_readers(&self) -> usize {
+    pub fn max_readers(&self) -> usize {
         reader_cap(self.local, tessera_frontend_settings::read_threads())
     }
 
@@ -222,12 +222,12 @@ impl Disk {
     }
 
     /// Fills `into` from `at`, respecting mount and thread limits.
-    pub(crate) fn read(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
+    pub fn read(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
         self.read_with(at, into, reads, self.max_readers())
     }
 
     /// Fills `into` from `at` on the calling thread.
-    pub(crate) fn read_one(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
+    pub fn read_one(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
         self.read_with(at, into, reads, 1)
     }
 
@@ -385,10 +385,10 @@ fn staged(
 }
 
 /// One tensor's bytes in a file on disk.
-pub(crate) struct Span {
-    pub(crate) disk: Arc<Disk>,
-    pub(crate) at: u64,
-    pub(crate) bytes: usize,
+pub struct Span {
+    pub disk: Arc<Disk>,
+    pub at: u64,
+    pub bytes: usize,
 }
 
 impl Filed for Span {

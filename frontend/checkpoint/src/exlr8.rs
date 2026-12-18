@@ -7,6 +7,8 @@ mod overlay;
 mod overlay_test;
 mod pack;
 mod shard;
+#[cfg(test)]
+mod shard_test;
 
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice};
@@ -988,7 +990,7 @@ impl Offer for Release {
             .map(|f| f.max_readers())
             .min();
         cap.unwrap_or_else(|| match &self.at {
-            Where::Dir(dir) => crate::disk::dir_max_readers(dir),
+            Where::Dir(dir) => tessera_pagecache::dir_max_readers(dir),
             Where::Url(_) => 1,
         })
     }

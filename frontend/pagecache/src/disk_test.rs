@@ -6,25 +6,17 @@
 #[test]
 fn evicts_cache() {
     use crate::disk::Disk;
-    use std::ffi::c_int;
-    use std::io::ErrorKind;
-    use std::os::fd::AsRawFd;
+    use std::{ffi::c_int, io::ErrorKind, os::fd::AsRawFd};
     use tessera_engine::Reads;
     const RWF_NOWAIT: c_int = 0x8;
     #[repr(C)]
-    struct IoVec {
-        base: *mut u8,
-        len: usize,
-    }
+    struct IoVec(*mut u8, usize);
     unsafe extern "C" {
         fn preadv2(fd: c_int, iov: *const IoVec, cnt: c_int, off: i64, flags: c_int) -> isize;
     }
     fn probe_cached(file: &std::fs::File, off: i64) -> Result<bool, ErrorKind> {
         let mut buf = [0u8; 4096];
-        let iov = IoVec {
-            base: buf.as_mut_ptr(),
-            len: buf.len(),
-        };
+        let iov = IoVec(buf.as_mut_ptr(), buf.len());
         // SAFETY: `file` and `buf` stay live.
         let rc = unsafe { preadv2(file.as_raw_fd(), &iov, 1, off, RWF_NOWAIT) };
         if rc > 0 {

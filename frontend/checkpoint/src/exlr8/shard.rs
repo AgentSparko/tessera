@@ -8,7 +8,7 @@ use crate::offer::{Offer, Slice, Stored};
 use crate::st_write::{StTensor, write_to};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tessera_engine::trellis;
 
 /// `name` past `stem`, where `stem` is a whole first part.
@@ -378,64 +378,31 @@ impl Dense {
     }
 }
 
-/// Group prefixes for `qwen3_vl`, `qwen4`, and `qwen4_moe` releases.
-const QWEN3_VL: &[(&str, &str)] = &[
-    ("text", "model.language_model.layers."),
-    ("vision", "model.visual.blocks."),
-];
+/// One `model_profile` row of the multi-group layout table.
+#[derive(serde::Deserialize)]
+struct Profile<'a> {
+    #[serde(borrow)]
+    names: Vec<&'a str>,
+    /// Vocab shard prefix when names are short.
+    prefix: &'a str,
+    renames: Vec<(&'a str, &'a str)>,
+    /// Group name and HF layer prefix.
+    groups: Vec<(&'a str, &'a str)>,
+}
 
-/// Group prefixes for text-only `qwen4` releases.
-const QWEN4_TEXT: &[(&str, &str)] = &[("text", "model.layers.")];
+static PROFILES: LazyLock<Vec<Profile<'static>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("profiles.json")).expect("exlr8 profiles.json")
+});
 
-/// Group prefixes for `embedding_gemma2` releases.
-const EG2: &[(&str, &str)] = &[
-    ("text", "language_model.layers."),
-    ("vision", "vision_tower.encoder.layers."),
-    ("audio", "audio_tower.layers."),
-];
-
-/// Group prefixes for `qwen3_asr` releases.
-const QWEN3_ASR: &[(&str, &str)] = &[
-    ("text", "thinker.model.layers."),
-    ("audio", "thinker.audio_tower.layers."),
-];
-
-/// Group prefixes for `nemotron_parse` releases.
-const NEMOTRON_PARSE: &[(&str, &str)] = &[
-    ("text", "decoder.layers."),
-    ("vision", "encoder.model_encoder.radio_model.model.blocks."),
-];
-
-/// Group prefixes for `qwen_image_21` releases.
-const QWEN_IMAGE: &[(&str, &str)] = &[("blocks", "transformer_blocks.")];
-
-/// Group prefixes for `flux_3_klein` releases.
-const FLUX3: &[(&str, &str)] = &[
-    ("txt_mode", "txt_mode_blocks."),
-    ("image_mode", "mode_blocks.image."),
-    ("cond_mode", "mode_blocks.image_cond."),
-    ("single", "single_transformer_blocks."),
-];
-
-/// Group prefixes for `minimax_h3` releases. `adaln` shares the block prefix.
-const MINIMAX_H3: &[(&str, &str)] = &[
-    ("blocks", "transformer_blocks."),
-    ("refiner", "token_refiner.refiner_blocks."),
-    ("adaln", "transformer_blocks."),
-];
+/// The table row for `name`.
+fn profile(name: &str) -> Option<&'static Profile<'static>> {
+    PROFILES.iter().find(|p| p.names.contains(&name))
+}
 
 /// Whether `group` holds text backbone layers.
 fn is_text(group: &str) -> bool {
     matches!(group, "text" | "gdn" | "attn")
 }
-
-/// Group prefixes for `fish_omni` releases.
-const FISH_OMNI: &[(&str, &str)] = &[
-    ("gdn", "model.language_model.layers."),
-    ("attn", "model.language_model.layers."),
-    ("mtp_shared", "audio_decoder_mtp_shared.layers."),
-    ("mtp", "audio_decoder_mtp.layers."),
-];
 
 /// Multi-group dense layout: vocab, global, and per-group layer files.
 #[derive(Default)]
@@ -458,33 +425,22 @@ pub(crate) struct Groups {
 impl Groups {
     /// Default root layout when opening lazily before reading files.
     pub(crate) fn fallback() -> Self {
+        let eg2 = profile("embedding_gemma2").expect("embedding_gemma2 profile");
         Self {
-            groups: EG2,
-            vocab_prefix: "language_model.".into(),
+            groups: &eg2.groups,
+            vocab_prefix: eg2.prefix.into(),
             ..Self::default()
         }
     }
 
     /// Reads a multi-group layout from its vocab shard metadata.
     pub(crate) fn read(f: &File, dir: &str) -> Result<Option<Self>, Error> {
-        let profile = f.meta("model_profile").unwrap_or("");
-        let (lang, lm): (_, &[(&str, &str)]) = ("model.language_model.", &[("lm_head", "lm_head")]);
-        let (groups, default_prefix, default_renames): (_, &str, &[(&str, &str)]) = match profile {
-            "qwen3_vl" | "qwen4" | "qwen4_moe" | "qwen4_exp" => (QWEN3_VL, lang, lm),
-            "fish_omni" => (FISH_OMNI, lang, lm),
-            "qwen4_text" | "qwen4_moe_text" | "qwen4_exp_text" => (QWEN4_TEXT, "model.", lm),
-            "embedding_gemma2" => (EG2, "language_model.", &[]),
-            "qwen3_asr" => (
-                QWEN3_ASR,
-                "thinker.model.",
-                &[("lm_head", "thinker.lm_head")],
-            ),
-            "nemotron_parse" => (NEMOTRON_PARSE, "decoder.", &[]),
-            "qwen_image_21" => (QWEN_IMAGE, "", &[]),
-            "flux_3_klein" => (FLUX3, "", &[]),
-            "minimax_h3" => (MINIMAX_H3, "", &[]),
-            "" if dir.is_empty() => (EG2, "language_model.", &[]),
-            _ => return Ok(None),
+        let name = match f.meta("model_profile").unwrap_or("") {
+            "" if dir.is_empty() => "embedding_gemma2",
+            name => name,
+        };
+        let Some(p) = profile(name) else {
+            return Ok(None);
         };
         let slices = f.slices();
         let has_short = slices.iter().any(|s| {
@@ -498,16 +454,16 @@ impl Groups {
             Some(v) => (v, String::new()),
             None if full => (Vec::new(), String::new()),
             None => (
-                default_renames
+                p.renames
                     .iter()
                     .map(|(a, b)| ((*a).into(), (*b).into()))
                     .collect(),
-                default_prefix.into(),
+                p.prefix.into(),
             ),
         };
         Ok(Some(Self {
             dir: dir.into(),
-            groups,
+            groups: &p.groups,
             vocab_prefix,
             vocab,
             ..Self::default()

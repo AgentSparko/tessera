@@ -798,29 +798,42 @@ fn group_profiles() {
     check_dit_groups();
 }
 
-#[test]
-fn vocab_language_model_prefix() {
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-vocab-lm", std::process::id()));
-    let emb = "language_model.model.embed_tokens.weight";
-    let norm = "language_model.model.norm.weight";
-    let head = "language_model.lm_head.weight";
-    let ln = "language_model.model.layers.0.input_layernorm.weight";
-    let want = [
-        (emb, [1.0, 2.0]),
-        (norm, [0.5, 0.25]),
-        (head, [3.0, 4.0]),
-        (ln, [1.5, 2.5]),
-    ];
-    let ts = want.map(|(n, v)| f32t(n, &v));
-    write(&dir.join("dense/exlr8-vocab.safetensors"), &ts[..3]);
-    write(&dir.join("dense/exlr8-dense-000.safetensors"), &ts[3..]);
-    let release = Release::open(&dir);
+/// Each `want` name loads unchanged. The last is dense.
+fn check_vocab_names(meta: &[(&str, &str)], want: &[(&str, [f32; 2])], extra: &[Tensor]) {
+    let d = tessera_testkit::Scratch::new(&format!("exlr8-vocab-{}", want[0].0));
+    let mut ts: Vec<_> = want.iter().map(|(n, v)| f32t(n, v)).collect();
+    let dense = ts.pop().unwrap();
+    ts.extend(extra.iter().cloned());
+    write_meta(&d.join("dense/exlr8-vocab.safetensors"), meta, &ts);
+    write_meta(&d.join("dense/exlr8-dense-000.safetensors"), meta, &[dense]);
+    let release = Release::open(&d);
     let names: Vec<String> = release.slices().into_iter().map(|s| s.name).collect();
-    let bad = |n: &String| n.starts_with("model.language_model.");
-    assert!(!names.iter().any(bad), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("model.")), "{names:?}");
     for (n, v) in want {
         assert!(names.iter().any(|x| x == n), "missing {n} in {names:?}");
         assert_eq!(release.floats(n).unwrap(), v, "{n}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn vocab_full_names() {
+    let lm = [
+        ("language_model.model.embed_tokens.weight", [1.0, 2.0]),
+        ("language_model.model.norm.weight", [0.5, 0.25]),
+        ("language_model.lm_head.weight", [3.0, 4.0]),
+        (
+            "language_model.model.layers.0.input_layernorm.weight",
+            [1.5, 2.5],
+        ),
+    ];
+    check_vocab_names(&[], &lm, &[]);
+    let mistral5 = [
+        ("mm_embeddings.tok_embeddings.weight", [1.0, 2.0]),
+        ("norm.weight", [3.0, 4.0]),
+        ("wide_residual_readout.0.weight", [5.0, 6.0]),
+        ("output.weight", [7.0, 8.0]),
+        ("layers.0.attention_norm.weight", [9.0, 10.0]),
+    ];
+    let rec = [("tok_embeddings.record", "U8", vec![2], vec![0, 0])];
+    check_vocab_names(&[("tensor_prefix", "layers.")], &mistral5, &rec);
 }

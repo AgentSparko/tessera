@@ -1,8 +1,5 @@
 //! Reads weights from safetensors, GGUF and PyTorch files.
 
-mod disk;
-#[cfg(test)]
-mod disk_test;
 pub mod exlr8;
 #[cfg(test)]
 mod exlr8_experts_test;
@@ -35,12 +32,12 @@ mod torch;
 mod torch_test;
 mod zip;
 
-pub use disk::trim_read_buffers;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
-pub use offer::{Floats, Offer, OfferOverlay, RawSpan, Slice, Stored};
+pub use offer::{Offer, OfferOverlay, RawSpan, Slice, Stored};
 pub(crate) use tessera_frontend_registry::scatter;
+pub use tessera_pagecache::trim_read_buffers;
 pub use torch::Torch;
 
 use std::path::Path;

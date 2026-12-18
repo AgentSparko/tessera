@@ -1,7 +1,12 @@
-//! Maps files and evicts their pages from the OS cache.
+//! Reads and maps files, and evicts their cached pages.
 
+mod disk;
+#[cfg(test)]
+mod disk_test;
 #[cfg(test)]
 mod pagecache_test;
+
+pub use disk::{Disk, Span, dir_max_readers, is_local, trim_read_buffers};
 
 use std::fs;
 use std::io;

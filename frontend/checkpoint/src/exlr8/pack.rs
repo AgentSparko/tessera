@@ -176,7 +176,7 @@ pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(Str
     if missing.is_empty() {
         return Vec::new();
     }
-    let workers = crate::disk::dir_max_readers(dir).min(missing.len());
+    let workers = tessera_pagecache::dir_max_readers(dir).min(missing.len());
     let next = AtomicUsize::new(0);
     let out = Mutex::new(Vec::with_capacity(missing.len()));
     let run_worker = || {

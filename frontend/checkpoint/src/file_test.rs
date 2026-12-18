@@ -55,17 +55,6 @@ fn refuses_short_files() {
 }
 
 #[test]
-fn widens_f16() {
-    let header = r#"{"h":{"dtype":"F16","shape":[3],"data_offsets":[0,6]}}"#;
-    let path = write("f16", header, &[0x00, 0x3c, 0x66, 0x2e, 0x80, 0xc2]);
-    let f = File::open(&path).unwrap();
-    // 0.1 is not exact in f16.
-    assert_eq!(f.floats("h").unwrap(), [1.0, 0.099_975_586, -3.25]);
-    assert_eq!(f.slices()[0].stored, Stored::F16);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn reads_filed_spans() {
     // Two reader threads, starting off a block boundary.
     let bytes = 10 << 20;
@@ -76,7 +65,8 @@ fn reads_filed_spans() {
     );
     let data: Vec<u8> = (0..2 + bytes).map(|i| (i % 251) as u8).collect();
     let path = write("filed", &header, &data);
-    assert!(crate::disk::is_local(&std::fs::File::open(&path).unwrap()));
+    let raw = std::fs::File::open(&path).unwrap();
+    assert!(tessera_pagecache::is_local(&raw));
     let span = File::open(&path).unwrap().filed("w").unwrap();
     for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
         let mut got = vec![0u8; span.bytes()];
@@ -109,6 +99,8 @@ fn widens_large_tensors() {
     );
     let path = write("large_floats", &header, &data);
     let f = File::open(&path).unwrap();
+    let stored: Vec<Stored> = f.slices().iter().map(|s| s.stored).collect();
+    assert_eq!(stored, [Stored::BF16, Stored::F32, Stored::F16]);
     let got_bf = f.floats("bf").unwrap();
     for (g, &b) in got_bf.iter().zip(&bf_bits) {
         assert_eq!(g.to_bits(), f32::from(Bf16(b)).to_bits());
