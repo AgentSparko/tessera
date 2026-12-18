@@ -2,7 +2,10 @@ use super::{
     BiasSpace, Config, FLASH_PATTERN, FfnKind, MixerKind, Moe, NANO_PATTERN, RotatedMoe,
     parse_pattern, program, stepper, stepper_host_embed,
 };
-use tessera_graph::{MoeShard, Parts, PathSeg, Placement, shard_mode, verify};
+use tessera_graph::{
+    Composite, DType, MoeShard, Op, Parts, PathSeg, Placement, Row, Stage, coalesce_moe_sums,
+    shard_mode, verify,
+};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
 use tessera_testkit::{Noise, weights};
 
@@ -198,5 +201,52 @@ fn shards_tp2_tp4() {
                 .fold(0.0f32, f32::max);
             assert!(diff < 1e-4, "ranks={ranks} mode={mode:?} diff={diff:.3e}");
         }
+    }
+}
+
+#[test]
+fn flash_tp4_coalesce() {
+    let g = stepper::<Moe>(&Config::flash(1, 4096));
+    let is_live = |gr: &tessera_graph::Graph, id: u32| {
+        let nid = tessera_graph::NodeId(id);
+        gr.nodes.iter().any(|n| n.args.contains(&nid))
+            || gr
+                .entries
+                .iter()
+                .flat_map(|e| &e.outputs)
+                .any(|o| o.node == nid)
+            || gr
+                .regions
+                .iter()
+                .flat_map(|r| &r.outputs)
+                .any(|&o| o == nid)
+    };
+    let live_moe_ars = |gr: &tessera_graph::Graph| -> Vec<usize> {
+        let is_ar = |id: u32| {
+            gr.nodes[id as usize].op == Op::Row(Row(vec![Stage::AllReduce])) && is_live(gr, id)
+        };
+        gr.regions
+            .iter()
+            .filter(|r| r.kind == Composite::Moe)
+            .map(|r| (r.start.0..r.end.0).filter(|&i| is_ar(i)).count())
+            .collect()
+    };
+    for mode in [MoeShard::Tp, MoeShard::Ep] {
+        let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, mode)
+            .unwrap()
+            .graph
+            .wired(DType::F32);
+        verify(&sh).unwrap();
+        let up = sh
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path).ends_with(".moe.up_proj"))
+            .unwrap();
+        assert_eq!(up.ty.placement, Placement::split(1), "mode={mode:?}");
+        // Merged up_proj + shared leaves only ar_latent live in Moe.
+        assert_eq!(live_moe_ars(&sh), vec![1; 36], "mode={mode:?}");
+        let coal = coalesce_moe_sums(&sh, 4);
+        verify(&coal).unwrap();
+        assert_eq!(live_moe_ars(&coal), vec![1; 36], "mode={mode:?}");
     }
 }

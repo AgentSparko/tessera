@@ -448,7 +448,7 @@ fn moe_fp8_wire() {
     assert_eq!(sum_count(&out_f32_bf16), 2);
     verify(&out_f32_bf16).unwrap();
 
-    // Four-rank fixed F32 crossover must not coalesce.
+    // Single-rank is a no-op. Four-rank fixed F32 coalesces cleanly.
     let mut p2p = moe_graph(Composite::Moe, 2);
     p2p.dims[0] = Dim::fixed(Rows, 1);
     p2p.dims[1] = Dim::fixed(Hidden, 4096);
@@ -457,9 +457,41 @@ fn moe_fp8_wire() {
         .graph
         .wired(DType::F32);
     verify(&sh_4r).unwrap();
+    assert_eq!(sum_count(&coalesce_moe_sums(&sh_4r, 1)), 2);
     let out_4r = coalesce_moe_sums(&sh_4r, 4);
-    assert_eq!(sum_count(&out_4r), 2);
+    assert_eq!(sum_count(&out_4r), 1);
     verify(&out_4r).unwrap();
+
+    // Four-rank numeric parity on CPU interpreter.
+    let base4 = moe_graph(Composite::Moe, 2);
+    let ws4 = vec![
+        sample_f32(&[4, 4], 1.0),
+        sample_f32(&[4, 4], 2.0),
+        sample_f32(&[4, 4], 3.0),
+        sample_f32(&[4, 4], 4.0),
+    ];
+    let in4 = vec![sample_f32(&[2, 4], 0.5)];
+    let ref4 = run(&base4, &ws4, 0, &in4).unwrap();
+    let s4 = shard(&base4, &Parts::even(4))
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let c4 = coalesce_moe_sums(&s4, 4);
+    assert_eq!(sum_count(&s4), 2);
+    assert_eq!(sum_count(&c4), 1);
+    verify(&c4).unwrap();
+    let u4 = run_ranks(&s4, &ws4, 0, &in4, 4).unwrap();
+    let o4 = run_ranks(&c4, &ws4, 0, &in4, 4).unwrap();
+    for ((&a, &b), &r) in u4[0]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(o4[0].floats().unwrap())
+        .zip(ref4[0].floats().unwrap())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+        assert!((b - r).abs() < 1e-5);
+    }
 
     // Two-rank fixed F32 at the same shape coalesces cleanly.
     let sh_2r = shard(&p2p, &Parts::even(2))

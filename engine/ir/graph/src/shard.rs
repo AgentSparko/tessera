@@ -180,7 +180,7 @@ pub fn shard_with(
     Ok(Sharded { graph: out, whole })
 }
 
-/// Coalesces paired MoE `AllReduce` sums on two ranks.
+/// Coalesces paired MoE `AllReduce` sums across ranks.
 pub fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
     retype(&coalesce_pass(g, ranks))
         .ok()

@@ -77,8 +77,10 @@ fn moe_coalesces_sums() {
     // Unresolved wire is declined until pinned.
     assert_eq!(count(&coalesce_moe_sums(&s.graph, 2)), 2);
     let wired = s.graph.wired(DType::F32);
+    assert_eq!(count(&coalesce_moe_sums(&wired, 1)), 2);
     assert_eq!(count(&coalesce_moe_sums(&wired, 2)), 1);
-    assert_eq!(count(&coalesce_moe_sums(&wired, 4)), 2);
+    assert_eq!(count(&coalesce_moe_sums(&wired, 3)), 1);
+    assert_eq!(count(&coalesce_moe_sums(&wired, 4)), 1);
 }
 
 #[test]

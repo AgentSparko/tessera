@@ -101,6 +101,32 @@ fn router_pin_loopback() {
     let b = eval(&c);
     assert_eq!(a, b);
     assert_eq!(b, vec![1.0 / 256.0; 8]);
+
+    let c4 = coalesce_moe_sums(&g, 4);
+    verify(&c4).unwrap();
+    let dev4 = Device::guess(&settings)
+        .pinned(
+            Pins::all(F32_FORM)
+                .activations(F32_FORM)
+                .outputs(F32_FORM)
+                .site(Site::Router, BF16_FORM),
+        )
+        .zoned(Cluster::mesh(4, ZoneKind::Cpu))
+        .ranked(vec![0, 1, 2, 3]);
+    let eval4 = |gr: &Graph| {
+        let plans: Vec<_> = (0..4)
+            .map(|r| lower(gr, 0, &[], &dev4.clone().as_rank(r)).unwrap())
+            .collect();
+        let mut lb = Loopback::open(&plans, &settings).unwrap();
+        lb.run(&[x.view(), y.view()]).unwrap()[0]
+            .view()
+            .to_f32()
+            .unwrap()
+    };
+    let a4 = eval4(&g);
+    let b4 = eval4(&c4);
+    assert_eq!(a4, b4);
+    assert_eq!(b4, vec![1.0 / 128.0; 8]);
 }
 
 #[test]

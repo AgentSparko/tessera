@@ -225,9 +225,9 @@ fn hoist_cone(
     Some([map_id(pa), map_id(pb), map_id(ar_a), map_id(ar_b)])
 }
 
-/// Coalesces two independent MoE `AllReduce` sums on two ranks.
+/// Coalesces two independent MoE `AllReduce` sums across ranks.
 pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
-    if ranks != 2 {
+    if ranks < 2 {
         return g.clone();
     }
     let mut g = g.clone();

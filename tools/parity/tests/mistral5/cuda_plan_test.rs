@@ -1,11 +1,12 @@
 //! Verifies `sm_121` CUDA lowering for Nano and Flash step graphs.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::{DType, MoeShard, Parts, coalesce_moe_sums, shard_mode};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Compute, Device, Pins, Platform, Recipe, Settings, lower};
+use tessera_lower::{Cluster, Compute, Device, Pins, Platform, Recipe, Settings, ZoneKind, lower};
 use tessera_models::mistral5::{Config, Moe, stepper};
 
-fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize) {
+fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
     let g = stepper::<Moe>(cfg);
     let _ = tessera_graph::trim(&g, 0).expect("trim mistral5 stepper");
     let platform = Platform::preset("cuda", "sm_121").expect("sm_121 preset");
@@ -29,10 +30,32 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
         assert!(count("fast_gqa256_attend") >= want_dsa, "rows={rows}");
         assert_eq!(count("cuda_route"), want_moe, "rows={rows}");
     }
+    let sh = shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, MoeShard::Tp)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let coal = coalesce_moe_sums(&sh, ranks);
+    let rdev = dev
+        .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
+        .ranked((0..ranks as u32).collect())
+        .as_rank(0);
+    let sz = [(Seqs, 1), (Rows, 1), (Context, 4096)];
+    let sums = |gr| {
+        lower(gr, 0, &sz, &rdev)
+            .unwrap()
+            .steps
+            .iter()
+            .filter(|s| s.kernel.wire().is_some())
+            .count()
+    };
+    // Mixers + 4 dense + 2 per MoE (latent + merged up_proj/shared).
+    let want_sums = want_gdp + want_dsa + 4 + 2 * want_moe;
+    assert_eq!(sums(&sh), want_sums, "ranks={ranks}");
+    assert_eq!(sums(&coal), want_sums, "ranks={ranks}");
 }
 
 #[test]
 fn cuda_fast_paths() {
-    check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28);
-    check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36);
+    check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28, 2);
+    check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36, 4);
 }
