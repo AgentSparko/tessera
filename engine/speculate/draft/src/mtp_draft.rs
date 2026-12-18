@@ -369,7 +369,7 @@ impl MtpDrafter {
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),
-            (Context, context_bucket(max_end, self.core.context)),
+            (Context, context_bucket(max_end, self.core.effective_ctx())),
             (Segments, segments as u64),
             (Picks, picks as u64),
         ];
@@ -408,18 +408,19 @@ impl MtpDrafter {
         if m == 0 {
             return Err(Error::Rows);
         }
+        let ctx = self.core.effective_ctx();
         let mut max_end = 0usize;
         for s in spans {
             if s.tokens.is_empty() {
                 return Err(Error::Rows);
             }
             let end = s.start_pos as usize + s.tokens.len();
-            if s.slot as usize >= self.core.slots || end > self.core.context {
+            if s.slot as usize >= self.core.slots || end > ctx {
                 return Err(Error::RowPlace);
             }
             max_end = max_end.max(end);
         }
-        let filled = mtp_row_bucket(m).min(self.core.context);
+        let filled = mtp_row_bucket(m).min(ctx);
         let mut tok_buf = Vec::with_capacity(filled);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
@@ -551,14 +552,15 @@ impl MtpDrafter {
         if m == 0 || positions.len() != m || tok_addrs.len() != m || hid_addrs.len() != m {
             return Err(Error::Rows);
         }
+        let ctx = self.core.effective_ctx();
         let mut max_end = 0usize;
         for (&slot, &pos) in slots.iter().zip(positions) {
-            if slot as usize >= self.core.slots || pos as usize + 1 > self.core.context {
+            if slot as usize >= self.core.slots || pos as usize + 1 > ctx {
                 return Err(Error::RowPlace);
             }
             max_end = max_end.max(pos as usize + 1);
         }
-        let filled = mtp_row_bucket(m).min(self.core.context);
+        let filled = mtp_row_bucket(m).min(ctx);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
         let mut scale_buf = Vec::with_capacity(filled);

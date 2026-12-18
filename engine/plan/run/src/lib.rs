@@ -98,6 +98,7 @@ impl SavedKv {
 }
 pub use sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_codegen::Precision;
+pub use tessera_gpukit::Error as GpuError;
 pub use tessera_gpukit::Platform;
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
@@ -210,6 +211,17 @@ pub enum Error {
     InputCount,
     #[error("input {0} does not match the plan")]
     InputShape(usize),
+}
+
+impl Error {
+    /// True when this error is a budget or allocator OOM.
+    pub fn is_oom(&self) -> bool {
+        match self {
+            Self::OverBudget { .. } => true,
+            Self::Gpu(e) => e.is_oom(),
+            _ => false,
+        }
+    }
 }
 
 use std::sync::Arc;

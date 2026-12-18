@@ -315,9 +315,9 @@ pub fn solo_mtp_prompt_cap() {
     let prompt = ramp(40, 1);
     let want = greedy(&mtp_tg, 23, &settings, [req(&prompt, 4)]).remove(0);
     let mut recipe = paged_recipe();
-    recipe.share_kept(64);
+    recipe.share_kept(32);
     let mut te = open_plain(&mtp_tg, 64, &dense, &settings, 23);
-    let mut dr = MtpDrafter::open(mtp_dg.clone(), 64, &recipe, &settings).unwrap();
+    let mut dr = MtpDrafter::open(mtp_dg.clone(), 32, &recipe, &settings).unwrap();
     dr.load(&float_weights(&mtp_dg, 29)).unwrap();
     dr.lanes_mut().unwrap().set_pool(2);
     assert_eq!(dr.lanes().unwrap().pages() * dr.lanes().unwrap().page, 32);

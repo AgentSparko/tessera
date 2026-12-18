@@ -306,7 +306,7 @@ impl Drafter {
             self.block,
             self.mask_token,
             self.core.slots,
-            self.core.context,
+            self.core.effective_ctx(),
         );
         let (picks, wants, n) = (forks.len(), self.cached_wants(), self.draft_k);
         let prep = (|| -> Result<_, Error> {
@@ -387,8 +387,9 @@ impl Drafter {
         avail: usize,
     ) -> Result<BeamTree, Error> {
         let mut plan = plan_pass2(self.beam.cfg, p1_ids, p1_lps, p1_top1, self.draft_k, avail);
+        let cap = self.core.beam_ctx();
         plan.forks
-            .retain(|f| d_start + f.pos_offset + self.block <= self.core.context);
+            .retain(|f| d_start + f.pos_offset + self.block <= cap);
         if self.beam_enabled()
             && let Some(c) = self.comm.as_deref_mut()
         {

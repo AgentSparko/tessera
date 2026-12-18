@@ -154,6 +154,10 @@ fn agree_prep_with<T, E: Into<Error>>(
                 budget: *budget,
             })
         }
+        Err(Error::Run(r)) if r.is_oom() => Err(tessera_run::Error::OverBudget {
+            planned: 0,
+            budget: 0,
+        }),
         Err(_) => Err(tessera_run::Error::RankOrder),
     };
     match agree(vote) {
@@ -163,11 +167,7 @@ fn agree_prep_with<T, E: Into<Error>>(
             _ => Err(e.into()),
         },
         Err(e) => match res {
-            Err(local_err)
-                if !matches!(local_err, Error::Run(tessera_run::Error::OverBudget { .. })) =>
-            {
-                Err(local_err)
-            }
+            Err(local_err) if !matches!(&local_err, Error::Run(r) if r.is_oom()) => Err(local_err),
             _ => Err(e.into()),
         },
     }
@@ -321,16 +321,22 @@ pub fn span(rows: &mut Vec<Row>, slot: u32, start: usize, tokens: impl IntoItera
     }
 }
 
-/// Mapped context limit for slot zero on fixed-pool paged targets.
+/// Context limit for slot zero on paged targets including growth.
 pub fn solo_max_ctx(target: &dyn Hooks) -> usize {
     let ctx = target.context();
     if target.bounded_chunk_cap(0).is_some() {
         return ctx;
     }
-    target
-        .lanes()
-        .filter(|l| (target.slots() > 1 && l.shared()) || l.split() || l.tiered())
-        .map_or(ctx, |l| ctx.min(l.kv_pages() * l.page))
+    match target.lanes() {
+        None => ctx,
+        Some(l) if l.split() || l.tiered() => ctx.min(l.kv_pages().saturating_mul(l.page)),
+        Some(l) => ctx.min(
+            target
+                .max_pool_pages()
+                .max(l.pages())
+                .saturating_mul(l.page),
+        ),
+    }
 }
 
 /// Whether a target's paged KV uses tiers or split pools.
@@ -341,19 +347,6 @@ pub fn solo_target_unmanaged(target: &dyn Hooks) -> bool {
 /// Whether a single-rank target or drafter uses unmanaged KV.
 pub fn solo_local_bad(target: &dyn Hooks, draft_bad: bool) -> bool {
     target.rank().is_none() && (draft_bad || solo_target_unmanaged(target))
-}
-/// Maps slot zero for a shared paged pool.
-pub fn solo_cap(target: &mut dyn Hooks) -> usize {
-    let ctx = target.context();
-    let bounded = target.bounded_chunk_cap(0).is_some();
-    match target.lanes_mut() {
-        Some(lanes) if lanes.shared() => {
-            let mapped = lanes.map_solo();
-            if bounded { ctx } else { ctx.min(mapped) }
-        }
-        Some(lanes) if !bounded => ctx.min(lanes.pages() * lanes.page),
-        _ => ctx,
-    }
 }
 
 /// Decodes rank 0's bytes. Empty bytes dismiss and give None.
@@ -747,10 +740,8 @@ pub(crate) fn capacity_err(err: &Error) -> bool {
     matches!(
         err,
         Error::Kept(tessera_kv::Error::NoRoom(_))
-            | Error::Run(
-                tessera_run::Error::OverBudget { .. } | tessera_run::Error::Streaming { .. }
-            )
-    )
+            | Error::Run(tessera_run::Error::Streaming { .. })
+    ) || matches!(err, Error::Run(r) if r.is_oom())
 }
 
 /// Maps a non-capacity error or yields `RankOrder`.

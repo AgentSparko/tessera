@@ -182,4 +182,7 @@ fn dense_tier_demote() {
     solo.reset();
     let (_, vals) = solo.pending()[0];
     assert!(vals.iter().all(|&e| e == 0), "tiered solo resets to zero");
+    assert_eq!(solo.map_solo(), 64);
+    let (_, mapped) = solo.pending()[0];
+    assert_eq!(&mapped[..4], &[0, 1, 2, 3]);
 }

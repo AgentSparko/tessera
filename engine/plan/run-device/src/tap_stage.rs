@@ -7,16 +7,7 @@ use tessera_gpukit::launch::Launch;
 use tessera_run::{Error, Run, Sum, TapStageOp, TapStageOut};
 
 pub(crate) fn is_alloc_oom(err: &dyn std::fmt::Display) -> bool {
-    let msg = err.to_string();
-    msg.contains("OUT_OF_MEMORY")
-        || msg.contains("OutOfMemory")
-        || msg.contains("out of memory")
-        || msg.contains("buffer allocation")
-        // Level Zero names and gpukit Display hex codes.
-        || msg.contains("OUT_OF_DEVICE_MEMORY")
-        || msg.contains("OUT_OF_HOST_MEMORY")
-        || msg.contains("0x70000002")
-        || msg.contains("0x70000003")
+    tessera_gpukit::is_oom_message(&err.to_string())
 }
 
 struct SlotStage<D: Device> {

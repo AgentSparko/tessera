@@ -1,7 +1,7 @@
 # Tune DFlash, MTP and adaptive batch speculation.
 [task.profile-speculate]
 steps = [
-  { do = "define", with = "tessera_speculate::DualSelector", like = "engine/speculate/src/dual.rs" },
+  { do = "define", with = "tessera_speculate_core::dual_selector::DualSelector", like = "engine/speculate/core/src/dual_selector.rs" },
   { do = "define", with = "tessera_speculate_core::spec_len::SpecLen", like = "engine/speculate/core/src/spec_len.rs" },
   { do = "define", with = "tessera_speculate_core::spec_len::CostModel", like = "engine/speculate/core/src/spec_len.rs" },
   { do = "define", with = "tessera_speculate::BatchMtp", like = "engine/speculate/src/batch_spec.rs" },

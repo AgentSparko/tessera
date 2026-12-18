@@ -14,10 +14,9 @@ use tessera_engine_hooks::{
     Error, Event, GumbelKey, Hooks, Pick, Request, TapsBuf, TokenLogprob, VerifyOut,
 };
 use tessera_lower::Slot;
-use tessera_run::Error as RunError;
 pub(crate) use tessera_speculate_core::follow::ttt_observe_solo;
 use tessera_speculate_core::follow::{agree_taps_runner, agree_target_prep};
-use tessera_speculate_draft::{Drafter, warm_solo_ple};
+use tessera_speculate_draft::{Drafter, SoloPool, warm_solo_ple};
 use tessera_speculate_tree::{
     LogitsDraft, MarkovStep, SpecTree, TreeConfig, build_logits_at, build_markov_at, verify_greedy,
     verify_sampled,
@@ -129,9 +128,14 @@ struct DFlashCtx<'a> {
     timing: DFlashTiming,
     last_anchor: Option<u32>,
     kept: Option<&'a mut SoloKept>,
+    pool: Option<SoloPool>,
 }
 
 impl<'a> DFlashCtx<'a> {
+    fn ensure_draft(&mut self, t: &mut dyn Hooks, need: usize) -> Result<bool, Error> {
+        SoloPool::ensure_capped(&mut self.pool, t, self.dr, &mut self.dims[3], need)
+    }
+
     fn new(
         t: &dyn Hooks,
         dr: &'a mut Drafter,
@@ -174,6 +178,7 @@ impl<'a> DFlashCtx<'a> {
             timing: DFlashTiming::new(t.rank(), req.guided, policy),
             last_anchor: None,
             kept,
+            pool: None,
         }
     }
 
@@ -195,8 +200,9 @@ impl<'a> DFlashCtx<'a> {
         let first = agree_target_prep(t, dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w));
         let out = match first {
             Ok(out) => out,
-            Err(Error::Run(RunError::OverBudget { .. }))
-                if t.agree_sums_range(u64::from(st.taps.is_device_staged()))?.0 > 0 =>
+            Err(Error::Run(r))
+                if r.is_oom()
+                    && t.agree_sums_range(u64::from(st.taps.is_device_staged()))?.0 > 0 =>
             {
                 let sp = st.taps.spill_host(dr.runner_mut(), tap_w);
                 agree_target_prep(t, sp)?;
@@ -258,6 +264,7 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn prep_overlap(
         &mut self,
+        t: &mut dyn Hooks,
         st: &DFlashSuffix,
         start: usize,
         n_rows: usize,
@@ -274,10 +281,28 @@ impl SoloDraft for DFlashCtx<'_> {
             || n_rows == 0
             || n_rows > cap
             || d_start + cap > d_ctx
+            || !self.ensure_draft(t, d_start + cap)?
         {
             return Ok(false);
         }
         self.dr.prepare_ctx_pre(0, d_start, n_rows)
+    }
+
+    fn set_max_ctx(&mut self, max_ctx: usize) {
+        self.dims[2] = self.dims[2].min(max_ctx);
+        self.dims[5] = self.dims[5].min(max_ctx);
+    }
+
+    fn init_pool(&mut self, _t: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
+        self.set_max_ctx(target_max_ctx);
+        let pool = SoloPool::bind_drafter(self.dr);
+        self.dims[3] = self.dims[3].min(pool.max_ctx);
+        self.pool = Some(pool);
+        Ok(())
+    }
+
+    fn set_managed_pool(&mut self, managed: bool) {
+        self.dr.set_managed_pool(managed);
     }
 
     fn on_taps(&mut self, addr: u64) -> Result<(), Error> {
@@ -310,7 +335,8 @@ impl SoloDraft for DFlashCtx<'_> {
         }
         let [block, tap_w, _, d_ctx, drop, _] = self.dims;
         let end = pos + len;
-        if end > drop && (p.len() - drop) + block <= d_ctx {
+        let need = (p.len() - drop) + block;
+        if end > drop && need <= d_ctx && self.ensure_draft(t, need)? {
             let skip = drop.saturating_sub(pos);
             let res = self.dr.ingest_prefill_taps(
                 0,
@@ -346,10 +372,13 @@ impl SoloDraft for DFlashCtx<'_> {
         (start, anchor, rem): (usize, u32, usize),
         gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
-        let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        let (d_start, w) = (start - drop, self.dr.draft_wants_beam(gkey.is_none()));
+        let mut fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        if fits && !self.ensure_draft(t, d_start + block)? {
+            fits = false;
+        }
+        let dr = &mut *self.dr;
         if rem == 0 {
             if d_start > st.state.taps.ctx_pos() && fits {
                 let w0 = dr.draft_wants();
@@ -399,18 +428,21 @@ impl SoloDraft for DFlashCtx<'_> {
         let (mut drafts, mut lp) = agree_target_prep(t, read)?.pop().expect("one draft");
         if dr.beam_enabled() && gkey.is_none() {
             let top1 = agree_target_prep(t, dr.read_beam_top1(&out))?;
-            let exp = dr.beam_expand(
-                None,
-                0,
-                d_start,
-                anchor,
-                &drafts,
-                lp.as_deref(),
-                &top1,
-                avail,
-            );
-            let tree = agree_target_prep(t, exp)?;
-            (drafts, lp) = (tree.best_linear, tree.best_lps);
+            let beam_need = d_start + block + 1;
+            if beam_need <= self.dims[3] && self.ensure_draft(t, beam_need)? {
+                let exp = self.dr.beam_expand(
+                    None,
+                    0,
+                    d_start,
+                    anchor,
+                    &drafts,
+                    lp.as_deref(),
+                    &top1,
+                    avail,
+                );
+                let tree = agree_target_prep(t, exp)?;
+                (drafts, lp) = (tree.best_linear, tree.best_lps);
+            }
         }
         self.note_draft(t, st, t0, flushed);
         let picked = st.finish_draft(drafts, lp, avail, slim);
@@ -441,10 +473,13 @@ impl SoloDraft for DFlashCtx<'_> {
             let _ = self.draft(t, st, (start, anchor, 0), gkey)?;
             return Ok(DraftProposal::None);
         }
-        let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_tree());
-        let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        let (d_start, w) = (start - drop, self.dr.draft_wants_tree());
+        let mut fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        if fits && !self.ensure_draft(t, d_start + block)? {
+            fits = false;
+        }
+        let dr = &mut *self.dr;
         let room = rem.saturating_sub(1).min(max_ctx.saturating_sub(start + 1));
         let slim = room
             .min(t.exact_tail_slack())

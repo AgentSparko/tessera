@@ -7,13 +7,13 @@ use super::{
 };
 use crate::batch_spec::mode::SeqMode;
 use crate::batch_spec::{BatchMtp, KeepRule, PrefillSeq, retire_finished, verify_rows};
-use crate::dual::{DualSelector, read_dev_cols};
+use crate::dual::DualSelector;
 use crate::spec_len::{SpecStats, take_cols};
 use crate::spec_loop::span;
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob};
+use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob, read_dev_cols};
 use tessera_speculate_core::adaptive::{Mode, SlotRates};
 use tessera_speculate_core::follow::{
     agree_dual_round, agree_slot_drafts, agree_sums_u32s, sync_adopt,

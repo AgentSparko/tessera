@@ -430,6 +430,8 @@ impl<'a> BatchMtp<'a> {
             room,
             depth: draft.depth,
             max_ctx: self.core.max_ctx,
+            d_ctx: peer.dflash.context(),
+            can_mtp: true,
             chunk: self.core.prefill_chunk,
         };
         let (tgt, dr) = (&mut *self.core.target, &mut *draft.drafter);

@@ -10,6 +10,11 @@ use tessera_graph::Role;
 use tessera_kv::Move;
 use tessera_lower::Wants;
 
+pub(crate) fn capacity_err(e: &Error) -> bool {
+    matches!(e, Error::Kept(tessera_kv::Error::NoRoom(_)))
+        || matches!(e, Error::Run(r) if r.is_oom())
+}
+
 impl Engine {
     /// The plan holding kept buffers, past any headless unembed.
     pub(crate) fn kept_source(&self) -> &tessera_lower::Plan {
@@ -58,8 +63,29 @@ impl Engine {
         }
     }
 
+    fn try_replan_shared(
+        &mut self,
+        want: Wants,
+        sizes: &[(tessera_graph::DimName, u64)],
+    ) -> Result<(), (Error, bool)> {
+        let dyn_d = &[Context, Segments];
+        match self
+            .plans
+            .wanting_shared(&self.graph, self.full, want, sizes, dyn_d, &self.device)
+        {
+            Ok((p, _)) => self.runner.replan_shared(p).map_err(|e| {
+                let comm = matches!(e, tessera_run::Error::Comm(_));
+                (Error::from(e), comm)
+            }),
+            Err(e) => {
+                let comm = matches!(self.runner.abort_replan(), Err(tessera_run::Error::Comm(_)));
+                Err((Error::from(e), comm))
+            }
+        }
+    }
+
     fn replan_kv(&mut self, new_pages: usize) -> Result<usize, Error> {
-        let Some((_, page)) = self.resizable_pool() else {
+        let Some((cur, page)) = self.resizable_pool() else {
             return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
         };
         let old = self.device.clone();
@@ -68,35 +94,37 @@ impl Engine {
         self.kept_plan = None;
         let (sizes, _) = self.sized(&crate::FIRST, &[0]);
         let want = Wants::role(&self.graph, self.full, Role::Tokens);
-        let dyn_d = &[Context, Segments];
-        let res = self
-            .plans
-            .wanting_shared(&self.graph, self.full, want, &sizes, dyn_d, &self.device)
-            .map(|(p, _)| p)
-            .map_err(Error::from)
-            .and_then(|plan| self.runner.replan_shared(plan).map_err(Error::from));
-        if let Err(e) = res {
+        if let Err((e, comm)) = self.try_replan_shared(want, &sizes) {
             self.device = old;
             self.plans.clear();
             self.kept_plan = None;
+            if !comm && self.try_replan_shared(want, &sizes).is_err() {
+                return Err(Error::Run(tessera_run::Error::Inconsistent));
+            }
             return Err(e);
         }
-        self.lanes.as_mut().unwrap().set_pool(new_pages);
-        self.pool_gen = self.pool_gen.wrapping_add(1);
-        self.runner.clear_stash();
+        if new_pages != cur {
+            self.lanes.as_mut().unwrap().set_pool(new_pages);
+            self.pool_gen = self.pool_gen.wrapping_add(1);
+            self.runner.clear_stash();
+        }
         crate::trim_heap();
         Ok(new_pages)
     }
 
     /// Pool sizes `[cur, page, new]`, else the pages to report.
-    fn pool_target(&self, target: usize) -> Result<ControlFlow<usize, [usize; 3]>, Error> {
+    fn pool_target(
+        &self,
+        target: usize,
+        allow_same: bool,
+    ) -> Result<ControlFlow<usize, [usize; 3]>, Error> {
         self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
         self.verified.is_none().then_some(()).ok_or(Error::Wire)?;
         let Some((cur, page)) = self.resizable_pool() else {
             return Ok(Break(self.lanes.as_ref().map_or(0, |l| l.pages())));
         };
         let new = target.clamp(self.min_pool_pages, self.max_pool_pages);
-        Ok(if new == cur {
+        Ok(if new == cur && !allow_same {
             Break(cur)
         } else {
             Continue([cur, page, new])
@@ -105,7 +133,8 @@ impl Engine {
 
     /// Resizes physical paged KV pool locally, preserving live KV pages.
     pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        let [cur, page, new] = match self.pool_target(target_pages)? {
+        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
+        let [cur, page, new] = match self.pool_target(target_pages, ranked)? {
             Continue(at) => at,
             Break(pages) => return Ok(pages),
         };
@@ -122,25 +151,41 @@ impl Engine {
         if self.control.as_ref().is_none_or(|c| c.ranks() <= 1) {
             return res;
         }
-        let vote = match &res {
-            Ok(got) if *got == target => Ok(()),
-            Ok(got) => Err(format!("pool size {got} != {target}")),
-            Err(e) => Err(e.to_string()),
-        };
-        if self.agree(vote)?.is_ok() {
+        let ok = res.as_ref().is_ok_and(|&got| got == target);
+        let fatal = res.as_ref().is_err_and(|e| !capacity_err(e));
+        let agreed = self.sync_min(usize::from(ok))? > 0;
+        let no_fatal = self.sync_min(usize::from(!fatal))? > 0;
+        if agreed {
             let got = res?;
             self.log_kv_resize(cur, got, page);
             return Ok(got);
         }
-        if res.is_ok_and(|got| got != cur) && cur > 0 {
-            self.replan_kv(cur)?;
+        let need_restore = self.lanes.as_ref().is_some_and(|l| l.pages() != cur);
+        let any_restore = self.sync_min(usize::from(!need_restore))? == 0;
+        let bad = matches!(&res, Err(Error::Run(tessera_run::Error::Inconsistent)));
+        let restored = if any_restore {
+            cur > 0
+                && self.replan_kv(cur).is_ok_and(|g| g == cur)
+                && self.lanes.as_ref().is_some_and(|l| l.pages() == cur)
+                && !bad
+        } else {
+            !bad
+        };
+        if self.sync_min(usize::from(restored))? == 0 {
+            return Err(Error::Run(tessera_run::Error::Inconsistent));
+        }
+        if !no_fatal {
+            return Err(match res {
+                Err(e) if !capacity_err(&e) => e,
+                _ => Error::RowPlace,
+            });
         }
         Ok(cur)
     }
 
     /// Broadcasts and commits a paged KV resize across ranks.
     pub(crate) fn sync_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        let [cur, page, new] = match self.pool_target(target_pages)? {
+        let [cur, page, new] = match self.pool_target(target_pages, false)? {
             Continue(at) => at,
             Break(pages) => return Ok(pages),
         };

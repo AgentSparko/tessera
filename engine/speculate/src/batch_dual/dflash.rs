@@ -669,7 +669,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             );
             let code = match &res {
                 Ok(()) => 2usize,
-                Err(Error::Run(tessera_run::Error::OverBudget { .. })) => 1,
+                Err(Error::Run(r)) if r.is_oom() => 1,
                 Err(_) => 0,
             };
             let vote = if ranked {

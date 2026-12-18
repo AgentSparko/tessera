@@ -17,6 +17,8 @@ const PARTIAL: u8 = 16;
 const FAIL_TRIM: u8 = 2;
 const FAIL_FINISH: u8 = 4;
 const DROPPED: u8 = 8;
+const FAIL_OOM: u8 = 32;
+const FAIL_FATAL: u8 = 64;
 
 struct MockDev {
     base: Base,
@@ -71,7 +73,14 @@ impl RankRun for MockDev {
         _: &Plan,
         _: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), RunError> {
-        Ok(())
+        let f = self.flags.load(SeqCst);
+        if f & FAIL_OOM != 0 {
+            Err(RunError::Gpu(tessera_gpukit::Error::Gpu("out of memory")))
+        } else if f & FAIL_FATAL != 0 {
+            Err(RunError::Gpu(tessera_gpukit::Error::Gpu("command buffer")))
+        } else {
+            Ok(())
+        }
     }
     fn run_with(
         &mut self,
@@ -262,4 +271,50 @@ fn unified_budget_full() {
         (b(Device, &p), b(Off, &p), b(Bytes(1), &p)),
         (Some(mem), None, Some(1))
     );
+}
+
+#[test]
+fn agree_replan_normalizes_oom() {
+    let disc = Platform::preset("cuda", "sm_80").unwrap();
+    let ((t0, t1, _), f0, d1) = (pair(), Arc::new(AtomicU8::new(FAIL_OOM)), disc.clone());
+    let p2 = |rank| Plan {
+        rank,
+        ranks: 2,
+        ..Plan::default()
+    };
+    let h = std::thread::spawn(move || {
+        let (mut r1, _) = mk_rank(d1, Arc::new(AtomicU8::new(0)), t1, None);
+        r1.require_replan_vote();
+        let p = p2(1);
+        [0; 5].map(|_| r1.replan(&p))
+    });
+    let (mut r0, _) = mk_rank(disc, f0.clone(), t0, None);
+    r0.require_replan_vote();
+    let p = p2(0);
+    let oom0 = r0.replan(&p);
+    f0.store(FAIL_FATAL, SeqCst);
+    let fat0 = r0.replan(&p);
+    f0.store(0, SeqCst);
+    let (abr0, ok0, abr2_0) = (r0.abort_replan(), r0.replan(&p), r0.abort_replan());
+    let [oom1, fat1, abr1, ok1, abr2_1] = h.join().unwrap();
+    assert!(matches!(
+        (oom0, oom1),
+        (
+            Err(RunError::OverBudget { .. }),
+            Err(RunError::OverBudget { .. })
+        )
+    ));
+    assert!(matches!(
+        (fat0, fat1),
+        (Err(RunError::Gpu(_)), Err(RunError::RankOrder))
+    ));
+    assert!(matches!(
+        (abr0, abr1),
+        (Err(RunError::RankOrder), Err(RunError::RankOrder))
+    ));
+    assert!(ok0.is_ok() && ok1.is_ok());
+    assert!(matches!(
+        (abr2_0, abr2_1),
+        (Err(RunError::RankOrder), Err(RunError::RankOrder))
+    ));
 }

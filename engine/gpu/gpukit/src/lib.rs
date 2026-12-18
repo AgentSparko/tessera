@@ -2,7 +2,7 @@
 
 mod error;
 pub use ::tessera_platform::{Limits, LowerPlatform, Platform, heap, platform, pressure};
-pub use error::Error;
+pub use error::{Error, is_oom_message};
 
 pub mod attic;
 #[cfg(test)]

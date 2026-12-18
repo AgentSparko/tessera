@@ -12,7 +12,7 @@ use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_graph::Role;
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
-use tessera_speculate_draft::DflyDrafter;
+use tessera_speculate_draft::{DflyDrafter, SoloPool};
 
 /// Built-in Hy4-flash DFly2 speculative decoding over a tapped target.
 pub struct DflySpeculate<'a> {
@@ -68,6 +68,13 @@ struct DflySolo<'a> {
     mrope_delta: i32,
     wants: Wants,
     spec: Option<SpecLen>,
+    pool: Option<SoloPool>,
+}
+
+impl DflySolo<'_> {
+    fn ensure_draft(&mut self, target: &mut dyn Hooks, need: usize) -> Result<bool, Error> {
+        SoloPool::ensure_capped(&mut self.pool, target, self.d, &mut self.max_ctx, need)
+    }
 }
 
 fn run_dfly(
@@ -99,12 +106,29 @@ fn run_dfly(
         mrope_delta,
         wants,
         spec: Some(spec),
+        pool: None,
     };
     run_solo(target, &mut solo, req, emit)
 }
 
 impl SoloDraft for DflySolo<'_> {
     type State = DflyState;
+
+    fn set_max_ctx(&mut self, max_ctx: usize) {
+        self.max_ctx = self.max_ctx.min(max_ctx);
+    }
+
+    fn init_pool(&mut self, _t: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
+        self.set_max_ctx(target_max_ctx);
+        let pool = SoloPool::bind_drafter(self.d);
+        self.max_ctx = self.max_ctx.min(pool.max_ctx);
+        self.pool = Some(pool);
+        Ok(())
+    }
+
+    fn set_managed_pool(&mut self, managed: bool) {
+        self.d.set_managed_pool(managed);
+    }
 
     fn on_chunk(
         &mut self,
@@ -114,9 +138,14 @@ impl SoloDraft for DflySolo<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        let d = &mut *self.d;
         let end = pos + len;
-        if prompt.len() <= self.max_ctx && len > 0 && end + d.draft_k() < self.max_ctx {
+        let need = end + self.d.draft_k() + 1;
+        if prompt.len() <= self.max_ctx
+            && len > 0
+            && need <= self.max_ctx
+            && self.ensure_draft(t, need)?
+        {
+            let d = &mut *self.d;
             let seq = DflySeq {
                 slot: 0,
                 ctx_start: pos as u32,
@@ -149,12 +178,11 @@ impl SoloDraft for DflySolo<'_> {
         (start, bonus_tok, rem): (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let (d, max_ctx) = (&mut *self.d, self.max_ctx);
+        let need = start + self.d.draft_k() + 1;
         if rem == 0 {
-            if st.pending_len > 0
-                && st.pending_start as usize + st.pending_len <= max_ctx
-                && start + d.draft_k() < max_ctx
-            {
+            let end = (st.pending_start as usize + st.pending_len).max(need);
+            if st.pending_len > 0 && end <= self.max_ctx && self.ensure_draft(t, end)? {
+                let d = &mut *self.d;
                 let seq = DflySeq {
                     slot: 0,
                     ctx_start: st.pending_start,
@@ -169,14 +197,17 @@ impl SoloDraft for DflySolo<'_> {
             }
             return Ok(None);
         }
-        let avail = d
+        let max_ctx = self.max_ctx;
+        let avail = self
+            .d
             .draft_k()
             .min(st.spec.max_k())
             .min(rem.saturating_sub(1))
             .min(max_ctx.saturating_sub(start + 1));
-        if avail == 0 || start + d.draft_k() + 1 > max_ctx {
+        if avail == 0 || need > max_ctx || !self.ensure_draft(t, need)? {
             return Ok(None);
         }
+        let d = &mut *self.d;
         let seq = DflySeq {
             slot: 0,
             ctx_start: st.pending_start,

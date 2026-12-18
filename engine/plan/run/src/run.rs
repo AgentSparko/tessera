@@ -557,6 +557,12 @@ pub trait Run {
     fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
         self.replan(&plan)
     }
+    /// Votes fatal replan failure after local lowering fails.
+    fn abort_replan(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Enables unconditional rank replan agreement on this runner.
+    fn require_replan_vote(&mut self) {}
     /// Adds the uncached kernels of `plan` to `jobs`.
     fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}
     /// Builds `jobs` at once, for later plans to take up.

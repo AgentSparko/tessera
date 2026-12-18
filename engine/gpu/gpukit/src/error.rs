@@ -24,3 +24,26 @@ pub enum Error {
     #[error("metal: {0}")]
     Metal(String),
 }
+
+/// True when `msg` matches a known allocator OOM message.
+pub fn is_oom_message(msg: &str) -> bool {
+    msg.contains("OUT_OF_MEMORY")
+        || msg.contains("OutOfMemory")
+        || msg.contains("out of memory")
+        || msg.contains("buffer allocation")
+        // Level Zero names and gpukit Display hex codes.
+        || msg.contains("OUT_OF_DEVICE_MEMORY")
+        || msg.contains("OUT_OF_HOST_MEMORY")
+        || msg.contains("0x70000002")
+        || msg.contains("0x70000003")
+}
+
+impl Error {
+    /// True when this error is a device allocation OOM.
+    pub fn is_oom(&self) -> bool {
+        match self {
+            Self::Gpu(msg) => is_oom_message(msg),
+            _ => is_oom_message(&self.to_string()),
+        }
+    }
+}

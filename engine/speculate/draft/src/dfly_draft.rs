@@ -172,7 +172,7 @@ impl DflyDrafter {
     ) -> Result<Vec<Vec<u32>>, Error> {
         let packed = pack_step_batch(DflyBatchArgs {
             slots: self.core.slots,
-            context: self.core.context,
+            context: self.core.effective_ctx(),
             draft_k: self.draft_k,
             mask_token: self.mask_token,
             kv_width: self.kv_width,

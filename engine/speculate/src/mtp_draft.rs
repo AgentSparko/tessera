@@ -12,7 +12,7 @@ use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
-use tessera_speculate_draft::{MtpDrafter, draft_mtp, split_tail_prefill, warm_solo_ple};
+use tessera_speculate_draft::{MtpDrafter, SoloPool, draft_mtp, split_tail_prefill, warm_solo_ple};
 
 /// Native MTP speculative decoding over a target and MTP pair.
 pub struct MtpSpeculate<'a> {
@@ -96,6 +96,7 @@ fn run_mtp_req(
         spec: Some(policy.spec),
         scfg,
         draft_off: policy.draft_off,
+        pool: None,
     };
     run_solo(target, &mut solo, req, emit)
 }
@@ -108,6 +109,19 @@ struct MtpSolo<'a> {
     spec: Option<SpecLen>,
     scfg: SuffixCfg,
     draft_off: bool,
+    pool: Option<SoloPool>,
+}
+
+impl MtpSolo<'_> {
+    fn ensure_draft(&mut self, target: &mut dyn Hooks, need: usize) -> Result<bool, Error> {
+        SoloPool::ensure_capped(
+            &mut self.pool,
+            target,
+            self.drafter,
+            &mut self.max_ctx,
+            need,
+        )
+    }
 }
 
 struct MtpState {
@@ -133,6 +147,22 @@ impl SoloDraft for MtpSolo<'_> {
         st.suffix.split_counts(spec_n, spec_acc)
     }
 
+    fn set_max_ctx(&mut self, max_ctx: usize) {
+        self.max_ctx = self.max_ctx.min(max_ctx);
+    }
+
+    fn init_pool(&mut self, _target: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
+        self.set_max_ctx(target_max_ctx);
+        let pool = SoloPool::bind_drafter(self.drafter);
+        self.max_ctx = self.max_ctx.min(pool.max_ctx);
+        self.pool = Some(pool);
+        Ok(())
+    }
+
+    fn set_managed_pool(&mut self, managed: bool) {
+        self.drafter.set_managed_pool(managed);
+    }
+
     fn on_chunk(
         &mut self,
         target: &mut dyn Hooks,
@@ -141,7 +171,10 @@ impl SoloDraft for MtpSolo<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        if !self.draft_off && prompt.len() <= self.max_ctx {
+        if !self.draft_off
+            && prompt.len() <= self.max_ctx
+            && self.ensure_draft(target, prompt.len())?
+        {
             let t = &prompt[pos + 1..pos + len + 1];
             let d = &mut *self.drafter;
             d.run_taps(target, (0, pos as u32), t, taps.as_in(), Wants::NONE, true)?;
@@ -151,18 +184,21 @@ impl SoloDraft for MtpSolo<'_> {
 
     fn init(&mut self, target: &mut dyn Hooks, at: Prefilled<'_>) -> Result<MtpState, Error> {
         let (pos, prompt, anchor) = (at.pos, at.prompt, at.anchor);
-        let (drafter, hidden) = (&mut *self.drafter, self.hidden);
+        let hidden = self.hidden;
         let spec = self.spec.take().expect("init runs once per request");
         let mut hist = prompt.to_vec();
         hist.push(anchor);
         let suffix = SuffixState::new(self.scfg, &hist);
         let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
         vocab.observe(&[anchor]);
-        let (pstart, ptoks, ptaps) = if self.draft_off || prompt.len() > self.max_ctx {
+        let can_init = !self.draft_off
+            && prompt.len() <= self.max_ctx
+            && self.ensure_draft(target, prompt.len())?;
+        let (pstart, ptoks, ptaps) = if !can_init {
             (pos as u32, Vec::new(), TapsBuf::Host(Vec::new()))
         } else {
             let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-            split_tail_prefill(target, drafter, 0, pos, pend, at.taps, hidden)?
+            split_tail_prefill(target, &mut *self.drafter, 0, pos, pend, at.taps, hidden)?
         };
         Ok(MtpState {
             pstart,
@@ -183,7 +219,7 @@ impl SoloDraft for MtpSolo<'_> {
         (start, anchor, remaining): (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let (drafter, depth, max_ctx) = (&mut *self.drafter, self.depth, self.max_ctx);
+        let depth = self.depth;
         let MtpState {
             pstart,
             ptoks,
@@ -201,7 +237,7 @@ impl SoloDraft for MtpSolo<'_> {
             *last_lp = None;
             let room = remaining
                 .saturating_sub(1)
-                .min(max_ctx.saturating_sub(start + 1));
+                .min(self.max_ctx.saturating_sub(start + 1));
             let slim = room.min(target.exact_tail_slack());
             if remaining > 0
                 && let Some(drafts) = suffix.peek_direct(hist, slim)
@@ -213,31 +249,46 @@ impl SoloDraft for MtpSolo<'_> {
             return Ok(None);
         }
         if remaining == 0 {
-            if !ptoks.is_empty() && (*pstart as usize + ptoks.len()) <= max_ctx {
-                flush(drafter, target)?;
+            let end = *pstart as usize + ptoks.len();
+            if !ptoks.is_empty() && end <= self.max_ctx && self.ensure_draft(target, end)? {
+                flush(&mut *self.drafter, target)?;
             }
             *last_lp = None;
             return Ok(None);
         }
         let room = remaining
             .saturating_sub(1)
-            .min(max_ctx.saturating_sub(start + 1));
-        let avail = depth.min(spec.max_k()).min(room);
+            .min(self.max_ctx.saturating_sub(start + 1));
+        let mut avail = depth.min(spec.max_k()).min(room);
         if avail == 0 {
             return Ok(None);
         }
         let slim = room.min(target.exact_tail_slack());
         if let Some(drafts) = suffix.peek_direct(hist, slim) {
-            flush(drafter, target)?;
+            let end = *pstart as usize + ptoks.len();
+            if !ptoks.is_empty() && end <= self.max_ctx && self.ensure_draft(target, end)? {
+                flush(&mut *self.drafter, target)?;
+            }
             suffix.set_direct(drafts.len());
             *last_lp = None;
             warm_solo_ple(target, 0, start, anchor, &drafts);
             return Ok(Some(drafts));
         }
+        let need = (*pstart as usize + ptoks.len()).max(start + avail);
+        if !self.ensure_draft(target, need)? {
+            let room = remaining
+                .saturating_sub(1)
+                .min(self.max_ctx.saturating_sub(start + 1));
+            avail = depth.min(spec.max_k()).min(room);
+            let retry = (*pstart as usize + ptoks.len()).max(start + avail);
+            if avail == 0 || !self.ensure_draft(target, retry)? {
+                return Ok(None);
+            }
+        }
         let t0 = Instant::now();
         let (mut drafts, lp) = draft_mtp(
             target,
-            drafter,
+            &mut *self.drafter,
             spec,
             0,
             *pstart,

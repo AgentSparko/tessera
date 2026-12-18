@@ -394,7 +394,7 @@ pub(crate) fn sync_prep_with<T>(
     };
     let code = match &res {
         Ok(_) => 2usize,
-        Err(Error::Run(RunError::OverBudget { .. })) => 1,
+        Err(Error::Run(r)) if r.is_oom() => 1,
         Err(_) => 0,
     };
     match sync_min(code)? {
@@ -408,7 +408,7 @@ pub(crate) fn sync_prep_with<T>(
             .into()),
         },
         _ => match res {
-            Err(e) if !matches!(e, Error::Run(RunError::OverBudget { .. })) => Err(e),
+            Err(e) if !matches!(&e, Error::Run(r) if r.is_oom()) => Err(e),
             _ => Err(Error::RowPlace),
         },
     }
@@ -496,7 +496,7 @@ pub(crate) fn agree_open_rank<D>(
             }
             0u64
         }
-        Err(Error::Run(RunError::OverBudget { .. })) => {
+        Err(Error::Run(r)) if r.is_oom() => {
             msg[..8].copy_from_slice(&1u64.to_le_bytes());
             1
         }
@@ -515,7 +515,7 @@ pub(crate) fn agree_open_rank<D>(
     }
     if max_tag == 2 {
         return match res {
-            Err(e) if !matches!(e, Error::Run(RunError::OverBudget { .. })) => Err(e),
+            Err(e) if !matches!(&e, Error::Run(r) if r.is_oom()) => Err(e),
             _ => Err(RunError::RankOrder.into()),
         };
     }
@@ -577,8 +577,16 @@ impl DraftCore {
             return Err(Error::Rows);
         }
         let cap = match &mut self.lanes {
-            Some(l) if self.slots > 1 && l.shared() => self.context.min(l.map_solo()),
-            Some(l) if l.shared() => self.context.min(self.max_pool_pages * l.page),
+            Some(l) if l.shared() => {
+                if self.slots > 1 {
+                    let _ = l.map_solo();
+                }
+                self.context
+                    .min(self.max_pool_pages.max(l.pages()).saturating_mul(l.page))
+            }
+            Some(l) if !l.split() && !l.tiered() => self
+                .context
+                .min(self.max_pool_pages.max(l.pages()).saturating_mul(l.page)),
             _ => self.context,
         }
         .min(limit);
@@ -614,12 +622,77 @@ impl DraftCore {
         (old, plan)
     }
 
+    pub(crate) fn effective_ctx(&self) -> usize {
+        self.solo_ctx.map_or(self.context, |c| self.context.min(c))
+    }
+
+    pub(crate) fn beam_ctx(&self) -> usize {
+        let ctx = self.effective_ctx();
+        self.solo_rows.map_or(ctx, |r| ctx.min(r))
+    }
+
+    pub(crate) fn set_solo_bounds(&mut self, max_ctx: Option<usize>, cur_rows: Option<usize>) {
+        self.solo_ctx = max_ctx;
+        self.solo_rows = cur_rows;
+    }
+
+    pub(crate) fn resize_kv_pool_with(
+        &mut self,
+        target_pages: usize,
+        preflight: Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let Some(lanes) = &self.lanes else {
+            preflight?;
+            return Ok(0);
+        };
+        let cur = lanes.pages();
+        let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
+        if new_pages == cur && self.runner.plan().ranks <= 1 {
+            preflight?;
+            return Ok(cur);
+        }
+        let (old, planned) = self.plan_resize_pool(new_pages);
+        let plan = preflight.and(planned);
+        let res = match plan {
+            Ok(p) => self.runner.replan_shared(p).map_err(|e| {
+                let comm = matches!(e, RunError::Comm(_));
+                (Error::from(e), comm)
+            }),
+            Err(e) => {
+                let comm = matches!(self.runner.abort_replan(), Err(RunError::Comm(_)));
+                Err((e, comm))
+            }
+        };
+        if let Err((e, comm)) = res {
+            self.restore_device(old);
+            if !comm {
+                let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
+                let restored = self
+                    .plans
+                    .wanting_shared(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
+                    .map_err(Error::from)
+                    .and_then(|(p, _)| Ok(self.runner.replan_shared(p)?));
+                if restored.is_err() {
+                    return Err(Error::Run(RunError::Inconsistent));
+                }
+            }
+            return Err(e);
+        }
+        if new_pages != cur
+            && let Some(lanes) = &mut self.lanes
+        {
+            lanes.set_pool(new_pages);
+        }
+        tessera_run::trim_heap();
+        Ok(new_pages)
+    }
+
     pub(crate) fn restore_device(&mut self, old: tessera_lower::Device) {
         (self.device, _) = (old, self.plans.clear());
     }
 
     fn want_solo_grow(&self, sizes: &[(DimName, u64)]) -> usize {
-        if self.slots != 1 {
+        if self.managed_pool || self.slots != 1 {
             return 0;
         }
         let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) else {

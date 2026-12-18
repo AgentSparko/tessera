@@ -571,6 +571,13 @@ impl Lanes {
     pub fn map_solo(&mut self) -> usize {
         self.reset();
         let count = self.pool.min(self.table.width);
+        if let Some(t) = &mut self.tier {
+            for p in 0..count {
+                if let (Some(slot), Some(v)) = (t.loc.get_mut(p), t.vram_free.pop()) {
+                    *slot = Some(Loc::Vram(v));
+                }
+            }
+        }
         let pages: Vec<u32> = (0..count as u32).collect();
         self.set(0, &pages);
         count * self.page

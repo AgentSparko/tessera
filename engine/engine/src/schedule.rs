@@ -541,24 +541,8 @@ impl<'a> Batch<'a> {
         !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty()
     }
 
-    fn maybe_shrink_kv_pool(&mut self) {
-        if self.busy() || !self.reading.is_empty() {
-            return;
-        }
-        let keep = self.engine.keep_percent();
-        let min = self.engine.min_pool_pages();
-        if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
-            return;
-        }
-        if self.engine.sync_kv_pool(min).is_ok_and(|got| got == min)
-            && let Some(kept) = &mut self.kept
-        {
-            kept.shrink(min);
-        }
-    }
-
     /// Picks the next waiting request, coalescing shared cold prefixes.
-    fn place_coalesced(&mut self) -> Option<(usize, ExactAdopt, usize)> {
+    fn place_coalesced(&mut self) -> Result<Option<(usize, ExactAdopt, usize)>, Error> {
         let (exact, st) = (self.exact_reuse(), self.engine.stateful());
         let on = !self.waiting.is_empty()
             && self.engine.rank().is_none()
@@ -580,11 +564,11 @@ impl<'a> Batch<'a> {
             let cuts = &mut self.coalesce_cuts;
             let (r, need) = pick_waiting(q, &ls, cuts, cfg, !st || exact, |_, _| true);
             if r.is_some() || need == 0 || !pregrow {
-                return r;
+                return Ok(r);
             }
-            let _ = self.grow_kv_pool(need);
+            self.best_effort_grow(need)?;
         }
-        None
+        Ok(None)
     }
 
     /// Restores adopted slot state and pages, then seeds PLE history.
@@ -627,7 +611,7 @@ impl<'a> Batch<'a> {
                 .as_ref()
                 .and_then(|k| k.grow_needed_for_admit(tokens.len()))
             {
-                let _ = self.grow_kv_pool(need);
+                self.best_effort_grow(need)?;
             }
             let exact = self.exact_reuse();
             let limit = match (self.engine.stateful() && !exact) || has_vis || prompt_lp {
@@ -661,7 +645,7 @@ impl<'a> Batch<'a> {
         if self.closed {
             return Ok(());
         }
-        while let Some((idx, ad, limit)) = self.place_coalesced() {
+        while let Some((idx, ad, limit)) = self.place_coalesced()? {
             self.coalesce_cuts[ad.slot as usize].clear();
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             let text_end = visual_cut(request.visual.as_ref(), limit);
@@ -705,7 +689,7 @@ impl<'a> Batch<'a> {
             match seq.settle() {
                 Some(reason) => {
                     (seq.sink)(Event::Done(reason));
-                    self.retire(seq);
+                    self.retire(seq)?;
                 }
                 None => {
                     seq.prompt_len = seq.fed + seq.pending.len();
@@ -776,9 +760,9 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    fn finish(&mut self, i: usize) {
+    fn finish(&mut self, i: usize) -> Result<(), Error> {
         let seq = self.active.swap_remove(i);
-        self.retire(seq);
+        self.retire(seq)
     }
 
     /// Pauses the policy's victim to free shared pages.
@@ -814,9 +798,10 @@ impl<'a> Batch<'a> {
     }
 
     /// Frees an answer's slot, or keeps its rows.
-    fn retire(&mut self, seq: Seq) {
+    fn retire(&mut self, seq: Seq) -> Result<(), Error> {
         if seq.live.is_some() {
-            return self.live_back(seq);
+            self.live_back(seq);
+            return Ok(());
         }
         let written = seq.history.len();
         self.release_slot(
@@ -825,7 +810,7 @@ impl<'a> Batch<'a> {
             seq.snaps.into_snaps(),
             (written, seq.request.visual.as_ref()),
         );
-        self.maybe_shrink_kv_pool();
+        self.maybe_shrink_kv_pool()
     }
 
     /// Publishes current active and waiting request gauges.
@@ -853,11 +838,11 @@ impl<'a> Batch<'a> {
     }
 
     fn turn(&mut self) -> Result<bool, Error> {
-        self.drop_cancelled();
+        self.drop_cancelled()?;
         self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
         let mut read = self.read()?;
-        while self.fit() {
+        while self.fit()? {
             self.admit()?;
             read |= self.read()?;
         }
@@ -988,7 +973,9 @@ impl<'a> Batch<'a> {
         }
         for i in done.into_iter().rev() {
             err = err.or_else(|| self.save_points(i, false).err());
-            self.finish(i);
+            if let Err(e) = self.finish(i) {
+                err.get_or_insert(e);
+            }
         }
         err.map_or(Ok(true), Err)
     }

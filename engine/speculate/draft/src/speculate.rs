@@ -41,6 +41,9 @@ pub struct DraftCore {
     pub label: &'static str,
     pub disk: Option<tessera_kv::DiskKv>,
     pub(crate) pressure_steps: u32,
+    pub managed_pool: bool,
+    pub(crate) solo_ctx: Option<usize>,
+    pub(crate) solo_rows: Option<usize>,
 }
 
 pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
@@ -120,34 +123,20 @@ impl DraftCore {
             label,
             disk: None,
             pressure_steps: 0,
+            managed_pool: false,
+            solo_ctx: None,
+            solo_rows: None,
         })
     }
 
     /// Resizes drafter physical paged KV pool, preserving live pages.
     pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        let Some(lanes) = &self.lanes else {
-            return Ok(0);
-        };
-        let cur = lanes.pages();
-        let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
-        if new_pages == cur {
-            return Ok(cur);
-        }
-        let (old, planned) = self.plan_resize_pool(new_pages);
-        let res = planned.and_then(|p| Ok(self.runner.replan_shared(p)?));
-        if let Err(e) = res {
-            self.restore_device(old);
-            return Err(e);
-        }
-        if let Some(lanes) = &mut self.lanes {
-            lanes.set_pool(new_pages);
-        }
-        tessera_run::trim_heap();
-        Ok(new_pages)
+        self.resize_kv_pool_with(target_pages, Ok(()))
     }
 
     pub(crate) fn ensure_solo_pool(&mut self, ctx: usize) -> Result<(), Error> {
-        if self.slots == 1
+        if !self.managed_pool
+            && self.slots == 1
             && let Some(lanes) = &self.lanes
             && lanes.pages() < self.max_pool_pages
         {
@@ -204,6 +193,17 @@ macro_rules! draft_methods {
             }
             pub fn held_bytes(&self) -> u64 {
                 self.core.runner.held().total()
+            }
+            /// Toggles external solo pool growth management on this drafter.
+            pub fn set_managed_pool(&mut self, managed: bool) {
+                self.core.managed_pool = managed;
+                if !managed {
+                    self.core.set_solo_bounds(None, None);
+                }
+            }
+            /// Sets rank-agreed solo context and mapped row limits.
+            pub fn set_solo_bounds(&mut self, max_ctx: Option<usize>, cur_rows: Option<usize>) {
+                self.core.set_solo_bounds(max_ctx, cur_rows);
             }
         }
     };
@@ -590,6 +590,17 @@ impl Drafter {
     /// Paged KV lanes of the drafter, if paged.
     pub fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
+    }
+
+    /// Mutable access to the drafter's paged KV map.
+    pub fn lanes_mut(&mut self) -> Option<&mut Lanes> {
+        self.core.lanes.as_mut()
+    }
+
+    /// Resizes the drafter's physical paged KV pool after draining overlap.
+    pub fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        let drain = self.drain_overlap();
+        self.core.resize_kv_pool_with(target_pages, drain)
     }
 
     /// Upper bound on drafter physical KV pool pages.

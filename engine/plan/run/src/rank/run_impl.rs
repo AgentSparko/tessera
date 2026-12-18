@@ -197,6 +197,12 @@ impl<T: Transport> Run for Rank<T> {
         });
         self.agree_replan(res)
     }
+    fn abort_replan(&mut self) -> Result<(), Error> {
+        self.agree_replan(Err(Error::RankOrder))
+    }
+    fn require_replan_vote(&mut self) {
+        self.vote_replan = true;
+    }
     fwd_run!(mut gather(plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) -> ());
     fwd_run!(pause build(jobs: Vec<crate::kernels::Pending>) -> Result<(), Error>);
     fwd_run!(pause stage_weights(plan: &Plan) -> Result<(), Error>);
@@ -355,7 +361,8 @@ impl<T: Transport> Run for Rank<T> {
                 }
                 let tag: u8 = match &local {
                     Ok(TapStageOut::Addr { .. }) => 1,
-                    Ok(_) | Err(Error::OverBudget { .. }) => 0,
+                    Ok(_) => 0,
+                    Err(e) if e.is_oom() => 0,
                     Err(_) => 2,
                 };
                 let votes = self.transport.exchange(&[tag])?;
@@ -369,7 +376,7 @@ impl<T: Transport> Run for Rank<T> {
                 }
                 if votes.iter().any(|v| !matches!(v.as_slice(), [0] | [1])) {
                     return match local {
-                        Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
+                        Err(e) if !e.is_oom() => Err(e),
                         _ => Err(Error::RankOrder),
                     };
                 }
@@ -390,13 +397,17 @@ impl<T: Transport> Run for Rank<T> {
                         let (planned, budget) = (*planned, *budget);
                         Err(Error::OverBudget { planned, budget })
                     }
+                    Err(e) if e.is_oom() => Err(Error::OverBudget {
+                        planned: 0,
+                        budget: 0,
+                    }),
                     Err(_) => Err(Error::RankOrder),
                 };
                 return match self.agree_outcome(vote) {
                     Ok(()) => res,
                     Err(e @ Error::OverBudget { .. }) => res.and(Err(e)),
                     Err(e) => match res {
-                        Err(local) if !matches!(local, Error::OverBudget { .. }) => Err(local),
+                        Err(local) if !local.is_oom() => Err(local),
                         _ => Err(e),
                     },
                 };

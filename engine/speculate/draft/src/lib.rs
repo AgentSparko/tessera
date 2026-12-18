@@ -2,6 +2,7 @@
 
 mod beam;
 mod dfly_draft;
+pub mod dual_state;
 mod launch;
 mod mtp_draft;
 #[cfg(test)]
@@ -13,6 +14,9 @@ mod overlap;
 #[cfg(test)]
 mod overlap_test;
 mod peak;
+pub mod solo_pool;
+#[cfg(test)]
+mod solo_pool_test;
 mod speculate;
 #[cfg(test)]
 mod speculate_test;
@@ -26,6 +30,7 @@ pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_prefill,
     warm_batch_ple, warm_solo_ple,
 };
+pub use solo_pool::{SoloPool, map_solo_lanes};
 pub use speculate::{Drafter, TapJob};
 pub use tessera_engine_forward::probe::DraftProbe;
 use tessera_speculate_core::spec_len;
@@ -124,9 +129,7 @@ pub fn run_dflash_chunks<T>(
             };
             let code = match &res {
                 Ok(_) => 2usize,
-                Err(tessera_engine_hooks::Error::Run(tessera_run::Error::OverBudget {
-                    ..
-                })) => 1,
+                Err(tessera_engine_hooks::Error::Run(r)) if r.is_oom() => 1,
                 Err(_) => 0,
             };
             match taps.sync_min(code)? {

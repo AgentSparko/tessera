@@ -853,20 +853,20 @@ impl Engine {
                     budget: *budget,
                 })
             }
+            Err(Error::Run(r)) if r.is_oom() => Err(tessera_run::Error::OverBudget {
+                planned: 0,
+                budget: 0,
+            }),
             Err(_) => Err(tessera_run::Error::RankOrder),
         };
         match self.runner.agree_prep(local) {
             Ok(()) => res,
             Err(e @ tessera_run::Error::OverBudget { .. }) => match res {
-                Err(local_err @ Error::Run(tessera_run::Error::OverBudget { .. })) => {
-                    Err(local_err)
-                }
+                Err(Error::Run(r)) if r.is_oom() => Err(Error::Run(r)),
                 _ => Err(Error::Run(e)),
             },
             Err(e) => match res {
-                Err(local_err)
-                    if !matches!(local_err, Error::Run(tessera_run::Error::OverBudget { .. })) =>
-                {
+                Err(local_err) if !matches!(&local_err, Error::Run(r) if r.is_oom()) => {
                     Err(local_err)
                 }
                 _ => Err(Error::Run(e)),

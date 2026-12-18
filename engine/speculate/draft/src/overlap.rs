@@ -302,7 +302,7 @@ impl Drafter {
             || n_rows == 0
             || n_rows > cap
             || slot as usize >= self.core.slots
-            || d_start + cap > self.core.context
+            || d_start + cap > self.core.effective_ctx()
         {
             return Ok(false);
         }
@@ -321,7 +321,7 @@ impl Drafter {
         let (inputs, n_steps, table) = (plan.inputs.clone(), plan.steps.len(), plan.table);
         match self.core.runner.replan_shared(plan) {
             Ok(()) => {}
-            Err(RunError::OverBudget { .. }) => return Ok(false),
+            Err(e) if e.is_oom() => return Ok(false),
             Err(e) => return Err(e.into()),
         }
         if let (Some(table), Some(lanes)) = (table, self.core.lanes.as_mut()) {

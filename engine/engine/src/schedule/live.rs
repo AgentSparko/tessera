@@ -21,7 +21,7 @@ impl Batch<'_> {
             return Err(Error::Live("live rewind requires uncompressed KV"));
         }
         if let Some(need) = self.kept.as_ref().and_then(|k| k.grow_needed_for_admit(1)) {
-            let _ = self.grow_kv_pool(need);
+            self.best_effort_grow(need)?;
         }
         let exact = self.exact_reuse();
         let placed = match &mut self.kept {
