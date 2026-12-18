@@ -45,7 +45,11 @@ extern "C" __global__ void fitq_dense_prep(
 #define FITQ_BM 4
 #endif
 
-extern "C" __global__ void fitq_dense_gemm(
+#ifndef FITQ_CODE_ID
+#define FITQ_CODE_ID 3
+#endif
+
+extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS) void fitq_dense_gemm(
     const uint8_t* __restrict__ prep,
     const uint8_t* __restrict__ w,
     void* __restrict__ y,
@@ -55,13 +59,13 @@ extern "C" __global__ void fitq_dense_gemm(
     uint32_t ob,
     uint32_t flags
 ) {
-    __shared__ float smem[FITQ_BM * 128];
+    __shared__ float y_smem[FITQ_BM * 128];
+    __shared__ int32_t k_red[2][8][16];
 
     const uint32_t* hdr = reinterpret_cast<const uint32_t*>(w);
     uint32_t rot_in = hdr[2];
     uint32_t rot_out = hdr[3];
     float unit = __uint_as_float(hdr[4]);
-    uint32_t code_id = hdr[5];
 
     uint32_t out_base = blockIdx.x * ob;
     if (out_base >= n) return;
@@ -70,7 +74,7 @@ extern "C" __global__ void fitq_dense_gemm(
     uint32_t m_cnt = m - m_base;
     if (m_cnt > FITQ_BM) m_cnt = FITQ_BM;
 
-    uint32_t stream_len = fitq_stream_bytes(code_id, n, k);
+    uint32_t stream_len = fitq_stream_bytes(FITQ_CODE_ID, n, k);
     const uint8_t* streams = w + 32u;
     const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
     uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5) * 4u) : 0u;
@@ -80,90 +84,109 @@ extern "C" __global__ void fitq_dense_gemm(
 
     uint64_t a_bytes = (uint64_t)m * (uint64_t)k;
     uint64_t meta_off = (a_bytes + 15ull) & ~15ull;
-    float amax[FITQ_BM];
-    int32_t suma[FITQ_BM];
-    const uint32_t* a_ptrs[FITQ_BM];
-    #pragma unroll
-    for (uint32_t b = 0u; b < FITQ_BM; b++) {
-        uint32_t mr = (b < m_cnt) ? (m_base + b) : (m - 1u);
-        amax[b] = *reinterpret_cast<const float*>(prep + meta_off + (uint64_t)mr * 8ull);
-        suma[b] = *reinterpret_cast<const int32_t*>(prep + meta_off + (uint64_t)mr * 8ull + 4ull);
-        a_ptrs[b] = reinterpret_cast<const uint32_t*>(prep + (uint64_t)mr * (uint64_t)k);
-    }
+    uint32_t y_bf16 = flags & FITQ_FLAG_Y_BF16;
+#if FITQ_CODE_ID == 7
+    fitq_plain8_block<FITQ_BM, false>(
+        streams, s_row, prep, meta_off, y, y_smem, nullptr, 0u, k >> 4,
+        m_base, m_cnt, n, k, out_base, ob, rot_out, y_bf16
+    );
+#else
+    fitq_packed_block<FITQ_CODE_ID, FITQ_BM, false>(
+        streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, k >> 4,
+        m_base, m_cnt, n, k, out_base, ob, rot_out, y_bf16
+    );
+#endif
 
-    uint32_t tid = threadIdx.x;
-    uint32_t row_group = tid >> 2;
-    uint32_t lane4 = tid & 3u;
+    if (rot_out > 1u) {
+        fitq_rot_out_store(
+            y_smem, out_signs, y, m_base, m_cnt, n, out_base, ob, rot_out, y_bf16
+        );
+    }
+}
+
+extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MIN_BLOCKS) void fitq_dense_split(
+    const uint8_t* __restrict__ prep,
+    const uint8_t* __restrict__ w,
+    int32_t* __restrict__ part,
+    uint32_t n,
+    uint32_t k,
+    uint32_t ob,
+    uint32_t splits
+) {
+    __shared__ int32_t k_red[2][8][16];
+    uint32_t out_base = blockIdx.x * ob;
+    uint32_t sp = blockIdx.y;
+    if (out_base >= n || sp >= splits) return;
+
     uint32_t kt = k >> 4;
-    uint32_t tw = fitq_tile_words(code_id);
-    int32_t c256 = fitq_centre256(code_id);
+    uint32_t kt_start = (kt * sp) / splits;
+    uint32_t kt_end = (kt * (sp + 1u)) / splits;
+    const uint8_t* streams = w + 32u;
+    int32_t* part_out = part + (uint64_t)sp * (uint64_t)n;
+
+#if FITQ_CODE_ID == 7
+    fitq_plain8_block<1, true>(
+        streams, nullptr, prep, 0ull, nullptr, nullptr, part_out, kt_start, kt_end,
+        0u, 1u, n, k, out_base, ob, 1u, 0u
+    );
+#else
+    fitq_packed_block<FITQ_CODE_ID, 1, true>(
+        streams, nullptr, prep, 0ull, 1.0f, nullptr, nullptr, k_red, part_out,
+        kt_start, kt_end, 0u, 1u, n, k, out_base, ob, 1u, 0u
+    );
+#endif
+}
+
+extern "C" __global__ void fitq_dense_reduce(
+    const uint8_t* __restrict__ prep,
+    const uint8_t* __restrict__ w,
+    const int32_t* __restrict__ part,
+    void* __restrict__ y,
+    uint32_t n,
+    uint32_t k,
+    uint32_t ob,
+    uint32_t splits,
+    uint32_t flags
+) {
+    __shared__ float y_smem[128];
+    uint32_t out_base = blockIdx.x * ob;
+    if (out_base >= n) return;
+    uint32_t tid = threadIdx.x;
+
+    const uint32_t* hdr = reinterpret_cast<const uint32_t*>(w);
+    uint32_t rot_in = hdr[2];
+    uint32_t rot_out = hdr[3];
+    float unit = __uint_as_float(hdr[4]);
+
+    uint32_t stream_len = fitq_stream_bytes(FITQ_CODE_ID, n, k);
+    const uint8_t* streams = w + 32u;
+    const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
+    uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5) * 4u) : 0u;
+    const uint32_t* out_signs = reinterpret_cast<const uint32_t*>(
+        streams + stream_len + n * 2u + sin_len
+    );
+
+    uint64_t meta_off = ((uint64_t)k + 15ull) & ~15ull;
+    float amax = *reinterpret_cast<const float*>(prep + meta_off);
+    int32_t suma = *reinterpret_cast<const int32_t*>(prep + meta_off + 4ull);
+    int32_t c256 = fitq_centre256(FITQ_CODE_ID);
     uint32_t y_bf16 = flags & FITQ_FLAG_Y_BF16;
 
-    // 128 threads = 32 row groups of 4 threads each.
-    for (uint32_t lr = row_group; lr < ob; lr += 32u) {
-        uint32_t r = out_base + lr;
-        int32_t acc[FITQ_BM];
-        #pragma unroll
-        for (uint32_t b = 0u; b < FITQ_BM; b++) acc[b] = 0;
-
-        if (code_id == 7u) {
-            const uint32_t* w_row = reinterpret_cast<const uint32_t*>(
-                streams + (uint64_t)r * (uint64_t)k
-            );
-            uint32_t k4 = k >> 2;
-            for (uint32_t j = lane4; j < k4; j += 4u) {
-                uint32_t q4 = w_row[j];
-                #pragma unroll
-                for (uint32_t b = 0u; b < FITQ_BM; b++) {
-                    acc[b] = fitq_dp4a_su(a_ptrs[b][j], q4, acc[b]);
-                }
-            }
-        } else {
-            uint32_t ti = r >> 4;
-            uint32_t tile_r = r & 15u;
-            uint32_t step = (tile_r << 2) | lane4;
-            const uint32_t* tile_row = reinterpret_cast<const uint32_t*>(streams)
-                + (uint64_t)ti * (uint64_t)kt * (uint64_t)tw;
-            for (uint32_t tj = 0u; tj < kt; tj++) {
-                uint32_t q4 = fitq_decode_step(code_id, tile_row + (uint64_t)tj * (uint64_t)tw, step);
-                uint32_t col4 = (tj << 2) | lane4;
-                #pragma unroll
-                for (uint32_t b = 0u; b < FITQ_BM; b++) {
-                    acc[b] = fitq_dp4a_su(a_ptrs[b][col4], q4, acc[b]);
-                }
-            }
+    if (tid < ob) {
+        uint32_t r = out_base + tid;
+        int32_t sum = 0;
+        for (uint32_t sp = 0u; sp < splits; sp++) {
+            sum += part[(uint64_t)sp * (uint64_t)n + r];
         }
-
-        float sr = fitq_f16(s_row[r]);
-        #pragma unroll
-        for (uint32_t b = 0u; b < FITQ_BM; b++) {
-            int32_t v = acc[b];
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-            if (lane4 == 0u) {
-                float y_tilde = fitq_epilogue(v, suma[b], amax[b], code_id, c256, unit, sr);
-                if (rot_out > 1u) {
-                    smem[b * ob + lr] = y_tilde;
-                } else if (b < m_cnt) {
-                    fitq_store_y(y, (m_base + b) * n + r, y_tilde, y_bf16);
-                }
-            }
+        float y_tilde = fitq_epilogue(sum, suma, amax, FITQ_CODE_ID, c256, unit, fitq_f16(s_row[r]));
+        if (rot_out > 1u) {
+            y_smem[tid] = y_tilde;
+        } else {
+            fitq_store_y(y, r, y_tilde, y_bf16);
         }
     }
 
     if (rot_out > 1u) {
-        __syncthreads();
-        for (uint32_t b = 0u; b < m_cnt; b++) {
-            float* row_s = smem + b * ob;
-            for (uint32_t sub = 0u; sub < ob; sub += rot_out) {
-                fitq_hadamard(row_s + sub, rot_out, tid, blockDim.x);
-            }
-            if (tid < ob) {
-                uint32_t r = out_base + tid;
-                float val = row_s[tid] * fitq_sign(out_signs, r);
-                fitq_store_y(y, (m_base + b) * n + r, val, y_bf16);
-            }
-            __syncthreads();
-        }
+        fitq_rot_out_store(y_smem, out_signs, y, 0u, 1u, n, out_base, ob, rot_out, y_bf16);
     }
 }

@@ -1,8 +1,8 @@
 //! MoE picked CUDA FITQ 1.0 matmul lowering rule for `fitq_mix`.
 
 use crate::{
-    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, PREP_THREADS, gemm_load_est, pick_ob,
-    plain_bf16, prep_f32_len, prep_load_est, prep_smem,
+    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, TILE_SMEM, gemm_load_est, pick_ob,
+    plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
@@ -27,7 +27,7 @@ tessera_device::device_module!(
     work = self.rows * self.k,
     guess = GUESS * 0.05,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, prep_smem(self.k), PREP_THREADS),
+    needs = needs(Backend::Cuda, prep_smem(self.k), prep_threads(self.k)),
     accepts = moe_accepts(
         input,
         form,
@@ -37,7 +37,7 @@ tessera_device::device_module!(
     emits = form.name() == "f32",
     source = moe_source_with("fitq_moe_prep", [("FITQ_SMEM", self.k.min(8192) + 32)]),
     launches = moe_prep_launches,
-    shape = Shape::grid((self.rows, 1), PREP_THREADS),
+    shape = Shape::grid((self.rows, 1), prep_threads(self.k)),
     load = moe_prep_load,
     load_key = load_key((self.rows, self.k, self.repeat, self.first, self.flags)),
 )]
@@ -85,7 +85,7 @@ fn moe_prep_load(k: &FitqMoePrep, _: usize) -> Option<Load> {
     work = self.rows * self.n * self.k,
     guess = GUESS * 0.1,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, self.ob * 4, GEMM_THREADS),
+    needs = needs(Backend::Cuda, self.ob * 4 + TILE_SMEM, GEMM_THREADS),
     accepts = moe_accepts(input, form, self.form, form.name() == "f32"),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = moe_source_with("fitq_moe_gemm", []),

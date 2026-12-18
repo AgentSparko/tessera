@@ -13,7 +13,13 @@ pub(crate) const DECODE_HDR: &[(&str, &str)] =
 pub(crate) const FLAG_X_BF16: u32 = 1 << 0;
 pub(crate) const FLAG_Y_BF16: u32 = 1 << 1;
 pub(crate) const PREP_THREADS: usize = 256;
-pub(crate) const GEMM_THREADS: usize = 128;
+pub(crate) const GEMM_THREADS: usize = 256;
+pub(crate) const REDUCE_THREADS: usize = 128;
+pub(crate) const TILE_SMEM: usize = 1024;
+
+pub(crate) fn prep_threads(k: usize) -> usize {
+    if k >= 2048 { 512 } else { PREP_THREADS }
+}
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
@@ -46,11 +52,12 @@ pub(crate) fn prep_smem(k: usize) -> usize {
 }
 
 pub(crate) fn prep_load_est(rows: usize, k: usize, flags: u32) -> Option<Load> {
+    let nt = prep_threads(k);
     let x_w = if (flags & FLAG_X_BF16) != 0 { 2 } else { 4 };
     Some(Load {
-        threads: rows * PREP_THREADS,
-        group: PREP_THREADS,
-        trips: k.div_ceil(PREP_THREADS).max(1) as f64,
+        threads: rows * nt,
+        group: nt,
+        trips: k.div_ceil(nt).max(1) as f64,
         reads: vec![(rows * k * x_w) as f64],
         written: (prep_f32_len(rows, k) * 4) as f64,
         group_bytes: prep_smem(k) as f64,

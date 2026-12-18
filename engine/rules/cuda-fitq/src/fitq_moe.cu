@@ -52,7 +52,7 @@ extern "C" __global__ void fitq_moe_prep(
     );
 }
 
-extern "C" __global__ void fitq_moe_gemm(
+extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS) void fitq_moe_gemm(
     const uint8_t* __restrict__ prep,
     const uint8_t* __restrict__ w,
     const uint32_t* __restrict__ ids,
@@ -64,7 +64,8 @@ extern "C" __global__ void fitq_moe_gemm(
     uint32_t first,
     uint32_t flags
 ) {
-    __shared__ float smem[128];
+    __shared__ float y_smem[128];
+    __shared__ int32_t k_red[2][8][16];
 
     const uint32_t* hdr = reinterpret_cast<const uint32_t*>(w);
     uint32_t experts = hdr[0];
@@ -99,60 +100,22 @@ extern "C" __global__ void fitq_moe_gemm(
 
     uint64_t a_bytes = (uint64_t)rows * (uint64_t)k;
     uint64_t meta_off = (a_bytes + 15ull) & ~15ull;
-    float amax = *reinterpret_cast<const float*>(prep + meta_off + (uint64_t)slot * 8ull);
-    int32_t suma = *reinterpret_cast<const int32_t*>(prep + meta_off + (uint64_t)slot * 8ull + 4ull);
-    const uint32_t* a_ptr = reinterpret_cast<const uint32_t*>(prep + (uint64_t)slot * (uint64_t)k);
 
-    uint32_t tid = threadIdx.x;
-    uint32_t row_group = tid >> 2;
-    uint32_t lane4 = tid & 3u;
     uint32_t kt = k >> 4;
-    uint32_t tw = fitq_tile_words(code_id);
-    int32_t c256 = fitq_centre256(code_id);
-
-    for (uint32_t lr = row_group; lr < ob; lr += 32u) {
-        uint32_t r = out_base + lr;
-        int32_t acc = 0;
-        if (code_id == 7u) {
-            const uint32_t* w_row = reinterpret_cast<const uint32_t*>(
-                streams + (uint64_t)r * (uint64_t)k
-            );
-            uint32_t k4 = k >> 2;
-            for (uint32_t j = lane4; j < k4; j += 4u) {
-                acc = fitq_dp4a_su(a_ptr[j], w_row[j], acc);
-            }
-        } else {
-            uint32_t ti = r >> 4;
-            uint32_t tile_r = r & 15u;
-            uint32_t step = (tile_r << 2) | lane4;
-            const uint32_t* tile_row = reinterpret_cast<const uint32_t*>(streams)
-                + (uint64_t)ti * (uint64_t)kt * (uint64_t)tw;
-            for (uint32_t tj = 0u; tj < kt; tj++) {
-                uint32_t q4 = fitq_decode_step(code_id, tile_row + (uint64_t)tj * (uint64_t)tw, step);
-                uint32_t col4 = (tj << 2) | lane4;
-                acc = fitq_dp4a_su(a_ptr[col4], q4, acc);
-            }
-        }
-        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
-        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
-        if (lane4 == 0u) {
-            float y_tilde = fitq_epilogue(acc, suma, amax, code_id, c256, unit, fitq_f16(s_row[r]));
-            if (rot_out > 1u) {
-                smem[lr] = y_tilde;
-            } else {
-                fitq_store_y(y, slot * n + r, y_tilde, y_bf16);
-            }
-        }
+    switch (code_id) {
+        case 0: fitq_packed_block<0, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 1: fitq_packed_block<1, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 2: fitq_packed_block<2, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 3: fitq_packed_block<3, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 4: fitq_packed_block<4, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 5: fitq_packed_block<5, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 6: fitq_packed_block<6, 1, false>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        default: fitq_plain8_block<1, false>(streams, s_row, prep, meta_off, y, y_smem, nullptr, 0u, kt, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
     }
 
     if (rot_out > 1u) {
-        for (uint32_t sub = 0u; sub < ob; sub += rot_out) {
-            fitq_hadamard(smem + sub, rot_out, tid, blockDim.x);
-        }
-        if (tid < ob) {
-            uint32_t r = out_base + tid;
-            float val = smem[tid] * fitq_sign(out_signs, r);
-            fitq_store_y(y, slot * n + r, val, y_bf16);
-        }
+        fitq_rot_out_store(
+            y_smem, out_signs, y, slot, 1u, n, out_base, ob, rot_out, y_bf16
+        );
     }
 }

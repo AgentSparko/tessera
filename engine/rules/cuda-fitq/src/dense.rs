@@ -1,13 +1,14 @@
 //! Dense CUDA FITQ 1.0 matmul lowering rule.
 
 use crate::{
-    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, PREP_THREADS, gemm_load_est, pick_ob,
-    plain_bf16, prep_f32_len, prep_load_est, prep_smem,
+    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, REDUCE_THREADS, TILE_SMEM, gemm_load_est,
+    pick_ob, plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, load_key,
 };
@@ -20,6 +21,13 @@ tessera_device::device_module!(
     dense_source_with = Cuda("fitq_dense.kernel", SRC, DECODE_HDR)
 );
 
+tessera_kernel_registry::knob_table! {
+    kernel "cuda_fitq_dense_split" as FitqSplitTune;
+    split_target = 96, knob 16..=256;
+    max_splits = 24, knob 1..=64;
+    max_split_gx = 32, knob 0..=64;
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_fitq_dense_prep",
@@ -27,12 +35,12 @@ tessera_device::device_module!(
     work = self.m * self.k,
     guess = GUESS * 0.05,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, prep_smem(self.k), PREP_THREADS),
+    needs = needs(Backend::Cuda, prep_smem(self.k), prep_threads(self.k)),
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
     emits = form.name() == "f32",
     source = dense_source_with("fitq_dense_prep", [("FITQ_SMEM", self.k.min(8192) + 32)]),
     launches = prep_launches,
-    shape = Shape::grid((self.m, 1), PREP_THREADS),
+    shape = Shape::grid((self.m, 1), prep_threads(self.k)),
     load = prep_load,
     load_key = load_key((self.m, self.k, self.flags, self.form.name())),
 )]
@@ -60,10 +68,13 @@ fn prep_load(k: &FitqDensePrep, _: usize) -> Option<Load> {
     work = self.m * self.n * self.k,
     guess = GUESS * 0.1,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, self.bm * self.ob * 4, GEMM_THREADS),
+    needs = needs(Backend::Cuda, self.bm * self.ob * 4 + TILE_SMEM, GEMM_THREADS),
     accepts = gemm_accepts(self, input, form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
-    source = dense_source_with("fitq_dense_gemm", [("FITQ_BM", self.bm)]),
+    source = dense_source_with(
+        "fitq_dense_gemm",
+        [("FITQ_BM", self.bm), ("FITQ_CODE_ID", self.code_id)]
+    ),
     launches = gemm_launches,
     shape = Shape::grid((self.n / self.ob, self.m.div_ceil(self.bm)), GEMM_THREADS),
     load = gemm_load,
@@ -75,6 +86,7 @@ struct FitqDenseGemm {
     k: usize,
     ob: usize,
     bm: usize,
+    code_id: usize,
     flags: u32,
     form: &'static dyn Stored,
 }
@@ -106,6 +118,124 @@ fn gemm_load(k: &FitqDenseGemm, _: usize) -> Option<Load> {
     )
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_dense_split",
+    sizes = [self.n, self.k, self.splits],
+    work = self.n * self.k,
+    guess = GUESS * 0.09,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, TILE_SMEM, GEMM_THREADS),
+    accepts = gemm_accepts_base(input, form, self.form),
+    emits = form.name() == "f32",
+    source = dense_source_with("fitq_dense_split", [("FITQ_CODE_ID", self.code_id)]),
+    launches = split_launches,
+    shape = Shape::grid((self.n / self.ob, self.splits), GEMM_THREADS),
+    load = split_load,
+    load_key = load_key((self.n, self.k, self.ob, self.splits, self.form.name())),
+)]
+struct FitqDenseSplit {
+    n: usize,
+    k: usize,
+    ob: usize,
+    splits: usize,
+    code_id: usize,
+    form: &'static dyn Stored,
+}
+
+fn gemm_accepts_base(input: usize, form: &dyn Stored, w_form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == "f32",
+        1 => form.name() == w_form.name(),
+        _ => false,
+    }
+}
+
+fn split_launches(k: &FitqDenseSplit, step: &Step) -> Vec<Launch> {
+    vec![Launch::plain(
+        step,
+        &[k.n, k.k, k.ob, k.splits],
+        k.shape().expect("grid"),
+    )]
+}
+
+fn split_load(k: &FitqDenseSplit, _: usize) -> Option<Load> {
+    gemm_load_est(
+        (k.n / k.ob) * k.splits,
+        k.k / k.splits,
+        1,
+        vec![k.form.bytes(k.n * k.k) as f64, k.k as f64],
+        (k.splits * k.n * 4) as f64,
+        TILE_SMEM as f64,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_dense_reduce",
+    sizes = [self.n, self.splits],
+    work = self.n * self.splits,
+    guess = GUESS * 0.01,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, self.ob * 4, REDUCE_THREADS),
+    accepts = reduce_accepts(self, input, form),
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
+    source = dense_source_with("fitq_dense_reduce", [("FITQ_CODE_ID", self.code_id)]),
+    launches = reduce_launches,
+    shape = Shape::grid((self.n / self.ob, 1), REDUCE_THREADS),
+    load = reduce_load,
+    load_key = load_key((self.n, self.k, self.ob, self.splits, self.flags, self.form.name())),
+)]
+struct FitqDenseReduce {
+    n: usize,
+    k: usize,
+    ob: usize,
+    splits: usize,
+    code_id: usize,
+    flags: u32,
+    form: &'static dyn Stored,
+}
+
+fn reduce_accepts(k: &FitqDenseReduce, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 | 2 => form.name() == "f32",
+        1 => form.name() == k.form.name(),
+        _ => false,
+    }
+}
+
+fn reduce_launches(k: &FitqDenseReduce, step: &Step) -> Vec<Launch> {
+    let mut launch = Launch::plain(step, &[k.n, k.k, k.ob, k.splits], k.shape().expect("grid"));
+    launch.args.push(Arg::value(&k.flags));
+    vec![launch]
+}
+
+fn reduce_load(k: &FitqDenseReduce, _: usize) -> Option<Load> {
+    let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
+    Some(Load {
+        threads: (k.n / k.ob) * REDUCE_THREADS,
+        group: REDUCE_THREADS,
+        trips: k.splits as f64,
+        reads: vec![(k.splits * k.n * 4) as f64],
+        written: (k.n * y_w) as f64,
+        group_bytes: (k.ob * 4) as f64,
+        ..Load::default()
+    })
+}
+
+fn pick_splits(m: usize, n: usize, k: usize, ob: usize, tune: &FitqSplitTune) -> usize {
+    if m != 1 || k < 512 {
+        return 1;
+    }
+    let gx = n / ob;
+    if gx > tune.max_split_gx() {
+        return 1;
+    }
+    (tune.split_target() / gx)
+        .clamp(1, tune.max_splits())
+        .min((k / 64).max(1))
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if node.term != Term::Op(Op::Matmul) {
@@ -118,7 +248,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let w_node = tree.node(w_t);
-    parse_form(w_node.form.name())?;
+    let code = parse_form(w_node.form.name())?;
     let [n, k] = w_node.shape[..] else {
         return None;
     };
@@ -136,10 +266,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ob = pick_ob(n);
     let bm = if m == 1 {
         1
-    } else if m <= 4 {
+    } else if m <= 4 || code == tessera_mem::fitq::FitqCode::Plain8 {
         4
     } else {
-        8
+        6
     };
     let prep = FitqDensePrep {
         m,
@@ -147,12 +277,47 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags,
         form: w_node.form,
     };
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let tune = FitqSplitTune::at(&tree.knobs, target);
+    let splits = pick_splits(m, n, k, ob, &tune);
+    if splits > 1 {
+        let split = FitqDenseSplit {
+            n,
+            k,
+            ob,
+            splits,
+            code_id: code.id() as usize,
+            form: w_node.form,
+        };
+        let reduce = FitqDenseReduce {
+            n,
+            k,
+            ob,
+            splits,
+            code_id: code.id() as usize,
+            flags,
+            form: w_node.form,
+        };
+        return Some(vec![
+            Draft::new(prep, [Read::Node(x_t), Read::Node(w_t)], prep_f32_len(m, k)),
+            Draft::new(split, [Read::Draft(0), Read::Node(w_t)], splits * n),
+            Draft::new(
+                reduce,
+                [Read::Draft(0), Read::Node(w_t), Read::Draft(1)],
+                m * n,
+            ),
+        ]);
+    }
     let gemm = FitqDenseGemm {
         m,
         n,
         k,
         ob,
         bm,
+        code_id: code.id() as usize,
         flags,
         form: w_node.form,
     };
