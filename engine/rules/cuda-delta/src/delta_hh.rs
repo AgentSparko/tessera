@@ -15,7 +15,7 @@ const HH_SMEM: usize = 256;
 
 tessera_device::device_module!(rocm_hh_source = Rocm("delta_hh.kernel", KERNEL));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_delta_hh" as RocmTune;
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;

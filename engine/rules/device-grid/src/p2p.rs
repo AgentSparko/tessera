@@ -75,7 +75,7 @@ const SCHED_IO_BF16: u32 = 8;
 /// Payload bytes where `Auto` leaves fan-out, then picks scatter.
 pub(crate) const CROSS: [usize; 2] = [CROSSOVER, SCATTER_CROSSOVER];
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "p2p_sum";
     threads = MAX_THREADS as usize, knob 32..=1024;
     grid, knob 1..=128, unset;

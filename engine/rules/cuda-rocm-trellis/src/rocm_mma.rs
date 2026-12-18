@@ -18,7 +18,7 @@ const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
 
 tessera_device::device_module!(pub rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_trellis_mma";
     target_small = 80, knob 1..=1024;
     target_large = 96, knob 1..=1024;

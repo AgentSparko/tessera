@@ -19,7 +19,7 @@ const PF_SMEM: usize = (2 * (16 * 32 + 64 * 32) * 2) + (32 * 4);
 
 tessera_device::device_module!(pub(crate) rocm_mx4_source = Rocm("rocm_picked_mxfp4.kernel", SRC));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_picked_mxfp4" as Mx4Tune;
     tile_mode = 0, knob 0..=3;
     narrow_max_n = 128, knob 0..=1024;

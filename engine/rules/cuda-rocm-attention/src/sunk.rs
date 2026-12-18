@@ -22,7 +22,7 @@ fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
     if width < 256 || fp8_mma { 64 } else { 16 }
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_sunk_cuda" as FlashTune;
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
@@ -30,7 +30,7 @@ tessera_kernel_registry::knob_table! {
     min_blocks, knob 1..=2, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_sunk_rocm" as RocmFlashTune;
     bk_256 = 32, knob 16..=32;
     waves_per_eu, knob 1..=2, unset;

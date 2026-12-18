@@ -17,7 +17,7 @@ const SOURCE: &str = concat!(
 const GUESS: f64 = 1.0e-12;
 
 // Capped at IDX_MAX_TILE = 256 to match acc_s in indexer_metal.metal.
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "indexer_metal";
     tile_keys, knob 32..=256, unset;
     tiny_keys = TINY_KEYS, knob 128..=8192;

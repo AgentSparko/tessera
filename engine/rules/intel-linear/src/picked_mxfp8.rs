@@ -21,7 +21,7 @@ const GUESS: f64 = 1.0e-12;
 /// Output rows one launch covers, one grid axis deep.
 const MAX_PAIRS: usize = 256;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "intel_picked_mxfp8" as PickedMxfp8Tune;
     // The generic picked kernel keeps every plan while off.
     on = 0, knob 0..=1;

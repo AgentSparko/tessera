@@ -23,39 +23,39 @@ const P16_SMEM: usize = (16 + 32) * 36 * 4;
 const P16T_SMEM: usize = (16 + 64) * 36 * 4;
 const WIDE_SMEM: usize = 4 * WARPS * 128 * 4;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "stacked_fused_lanes" as LanesTune;
     min_blocks, knob 1..=5, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "stacked_fused_wide" as WideTune;
     min_blocks, knob 1..=6, unset;
     max_k = 512, knob 64..=4096;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "stacked_fused_mma" as MmaTune;
     min_blocks, knob 1..=4, unset;
     min_blocks = 4, rows 512..=u64::MAX, chip "sm_121";
     min_rows = 32, knob 1..=4096;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "stacked_fused_mma_t" as MmaTTune;
     min_blocks, knob 1..=4, unset;
     min_blocks = 4, chip "sm_121";
     min_rows = 32, knob 1..=4096;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "stacked_fused_mma16" as Mma16Tune;
     min_blocks, knob 1..=12, unset;
     min_rows = 2, knob 1..=4096;
     max_rows = 31, knob 1..=4096;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "stacked_fused_mma16_t" as Mma16TTune;
     min_blocks, knob 1..=8, unset;
     min_rows = 2, knob 1..=4096;

@@ -12,7 +12,6 @@ tessera-composites = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }

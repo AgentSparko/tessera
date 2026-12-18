@@ -8,10 +8,10 @@ use tessera_gpukit as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, PathSeg, Port, Role, Row, Stage, TensorType};
 use tessera_interp as _;
-use tessera_kernel_registry::module::bare_bounds;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::module::bare_bounds;
 use tessera_lower::{
     Backend, Compute, Device, Draft, Kernel, Knobs, Limits, Pins, Platform, Site, Source, Tree,
     Wants, explain, lower,

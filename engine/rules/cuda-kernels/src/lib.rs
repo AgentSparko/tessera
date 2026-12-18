@@ -21,4 +21,4 @@ mod topk;
 
 use tessera_device::module_text as kernel_text;
 
-tessera_kernel_registry::kernel_header!("cuda-kernels", "hc_mix/up_mix_q8.cuh");
+tessera_lower::kernel_header!("cuda-kernels", "hc_mix/up_mix_q8.cuh");

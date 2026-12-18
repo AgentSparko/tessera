@@ -23,7 +23,7 @@ const MMA_SMEM: usize = 13_312;
 const GEN_SMEM: usize = 1_152;
 const GUESS: f64 = 1.0e-12;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "group_index_metal";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;

@@ -83,7 +83,7 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     dec_table!("rocm_dec_grp_v2", "", m.width, m.kv_form.name())
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=64, dynamic;
     split_wave = 0, knob 0..=1024;
@@ -116,7 +116,7 @@ fn rocm_waves_cap(chip: &str) -> usize {
     }
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
     splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;

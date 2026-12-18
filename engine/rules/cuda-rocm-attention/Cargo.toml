@@ -10,7 +10,6 @@ description = "CUDA and ROCm attention kernels, registered as lowering rules"
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

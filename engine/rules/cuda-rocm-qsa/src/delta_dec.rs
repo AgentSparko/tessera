@@ -11,7 +11,7 @@ use tessera_lower::{
 const DEC_MAX_ROWS: usize = 32;
 const CFG: [(usize, usize, usize, usize); 2] = [(64, 16, 1_280, 640), (256, 32, 3_072, 1_536)];
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_delta_dec_fast";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=32;
     wide_min_rows = 2, knob 1..=33;

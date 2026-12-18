@@ -10,8 +10,8 @@ use tessera_graph::{
     View,
 };
 use tessera_interp::{Tensor, run};
-use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::module::bare_bounds;
 use tessera_lower::{Device, Pins, Weight};
 use tessera_run::open;
 use tessera_testkit::graphs::{push_node as pn, push_picked_entry};

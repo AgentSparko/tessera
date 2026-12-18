@@ -14,7 +14,7 @@ use tessera_lower::module::Target;
 use tessera_run::run::stage_bytes;
 use tessera_run::sizer;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "batch" as BatchKnobs;
     // Each step's row budget. Decodes always run, as with `Fair`.
     rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=usize::MAX as u64;
@@ -40,7 +40,7 @@ tessera_kernel_registry::knob_table! {
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "kv" as KvKnobs;
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;

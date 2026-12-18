@@ -16,7 +16,6 @@ tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 

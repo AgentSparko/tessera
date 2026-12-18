@@ -44,7 +44,7 @@ tessera_device::device_module!(
     pub(crate) moe_relu2_source_with = Cuda("moe_relu2.kernel", MOE_RELU2)
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "picked_trellis_relu2_decode" as DecodeRelu2Tune;
     max_rows = 72, knob 1..=256;
     k2_max_rows_per_expert = 0, knob 0..=64;

@@ -36,7 +36,9 @@ pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
-pub use tessera_kernel_registry::{kernel_base, knob_table, metal_source, module};
+pub use tessera_kernel_registry::{
+    kernel_base, kernel_header, knob_table, metal_source, module, names,
+};
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};

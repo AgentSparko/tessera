@@ -2,14 +2,14 @@
 
 use crate::lanes_metal::Post;
 use tessera_graph::Order;
-use tessera_kernel_registry::names;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::names;
 use tessera_lower::{
     Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, plan_target,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fewrow_metal";
     min_rows = MIN_ROWS, knob 8..=32;
     cols = COLS, knob 16..=32;

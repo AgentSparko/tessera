@@ -9,11 +9,11 @@ use crate::trellis_tensor::{
     tx_rows, tx_smem,
 };
 use tessera_graph::Order;
-use tessera_kernel_registry::names;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::{elem, max_tiles};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::names;
 use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
@@ -38,7 +38,7 @@ pub(crate) const EPI_BIAS: u32 = 1;
 pub(crate) const EPI_GELU: u32 = 2;
 pub(crate) const EPI_GELU_TANH: u32 = 4;
 const EPI_MUL: u32 = 8;
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
@@ -57,7 +57,7 @@ tessera_kernel_registry::knob_table! {
     geglu_chain_tgs = 1024, knob 1..=8192;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "picked_trellis_metal" as PickedTune;
     group_min_rows = 16, knob 1..=512;
     pf_min_rows = 64, knob 1..=2048;

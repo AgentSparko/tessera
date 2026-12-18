@@ -16,7 +16,7 @@ tessera_device::device_module!(
     flash512_text = Cuda("flash_mma512.cu", include_str!("flash_mma512.cu"), LOCAL)
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_mma256" as Flash256MmaTune;
     warps = 8, knob 2..=8;
     block_keys = 32, knob 16..=64;
@@ -30,7 +30,7 @@ tessera_kernel_registry::knob_table! {
     min_blocks = 2, rows 513..=u64::MAX, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_mma512" as Flash512MmaTune;
     block_keys = 16, knob 16..=64;
     min_blocks, knob 1..=2, unset;

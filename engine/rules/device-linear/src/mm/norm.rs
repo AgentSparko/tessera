@@ -9,7 +9,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_norm_mxfp8" as NormMx8Tune;
     min_blocks, knob 1..=6, unset;
 }

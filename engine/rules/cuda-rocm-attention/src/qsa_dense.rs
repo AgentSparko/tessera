@@ -20,7 +20,7 @@ const QSA_DENSE_MX8_SMEM: usize = 34_976;
 
 tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_qsa_dense_attend";
     min_rows = 16, knob 1..=256;
     min_slot_rows = 2, knob 0..=64;

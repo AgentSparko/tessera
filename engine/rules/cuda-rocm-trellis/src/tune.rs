@@ -19,12 +19,12 @@ macro_rules! dtr_knobs {
     (@ret unset) => { Option<usize> };
     ($($name:ident $(= $default:expr)?, knob $range:expr $(, $unset:ident)?;)*
      $(@chip $($cname:ident = $cval:expr, chip $chip:literal;)*)?) => {
-        tessera_kernel_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel "trellis_mma" as MmaTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
             $($($cname = $cval, chip $chip;)*)?
         }
-        tessera_kernel_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel "trellis_turned" as TurnedTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
             $($($cname = $cval, chip $chip;)*)?
@@ -99,7 +99,7 @@ dtr_knobs! {
     out_stream_mb = 20, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "trellis_pre_sk" as PreSkTune;
     splits, knob 1..=16, unset;
     min_ibs = 8, knob 2..=64;
@@ -119,7 +119,7 @@ tessera_kernel_registry::knob_table! {
     cap_t128 = 3, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "picked_trellis" as PickedTune;
     chunk, knob 1..=4, unset;
     min_blocks, knob 1..=16, unset;

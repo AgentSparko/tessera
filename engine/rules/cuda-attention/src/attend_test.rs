@@ -503,8 +503,7 @@ fn double_rows_in(g: &mut Graph) {
 fn check_stage_knobs() {
     use super::stage_test::{cuda_dev, paged_tree, sparse_mla};
     assert!(tessera_lower::knob_faults().is_empty());
-    let bare =
-        tessera_kernel_registry::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda);
+    let bare = tessera_lower::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda);
     assert_eq!(bare, 0);
     let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());
     let has6 = |d: &[Draft]| draft_cuda_text(&d[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n");

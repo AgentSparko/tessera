@@ -9,7 +9,7 @@ pub(super) mod base {
     use super::{MetalBridge, match_metal};
     use tessera_lower::{Draft, T, Tree, plan_target};
 
-    tessera_kernel_registry::kernel_base! {
+    tessera_lower::kernel_base! {
         kernel "dflash_bridge_metal";
         abstract {}
         concrete {

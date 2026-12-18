@@ -35,7 +35,7 @@ tessera_device::device_module!(
 
 macro_rules! a8_knobs {
     ($($kernel:literal as $name:ident;)*) => {$(
-        tessera_kernel_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel $kernel as $name;
             a8 = 0, knob 0..=1;
             a8_scale = 0, knob 0..=1;

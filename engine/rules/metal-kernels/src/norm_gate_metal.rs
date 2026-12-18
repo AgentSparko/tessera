@@ -11,7 +11,7 @@ use tessera_lower::{
 const LANES: usize = 32;
 const SMALL_ROWS: usize = 256;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "norm_post_metal" as PostTune;
     enable = 1, knob 0..=1;
     small_rows = 256, knob 0..=1024;

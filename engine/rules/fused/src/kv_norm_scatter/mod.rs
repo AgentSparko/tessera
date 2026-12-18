@@ -11,7 +11,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "kv_norm_scatter";
     vec = WIDE as usize, knob 1..=4;
 }

@@ -56,10 +56,7 @@ fn lo(n: u64, k: u64, m: u64, b: bool, e: u8, d: &Device) -> Plan {
 #[test]
 fn verify_bounds() {
     let b = |m, n, k, s| cb(m, n, k, s).is_none();
-    assert_eq!(
-        tessera_kernel_registry::module::bare_bounds(SRC, Backend::Cuda),
-        0
-    );
+    assert_eq!(tessera_lower::module::bare_bounds(SRC, Backend::Cuda), 0);
     assert!(b(MIN_M - 1, 64, 32, 1) && b(MAX_M + 1, 64, 32, 1) && b(7, 0, 32, 1));
     assert!(b(7, 64, 0, 1) && b(7, 64, 48, 1) && b(7, 64, 32, 0) && b(7, 64, 32, 2));
     assert!(b(7, MAX_N + 1, 32, 1) && b(7, 64, MAX_K + 1, 1) && b(5, 64, 1 << 30, 2048));
@@ -283,7 +280,7 @@ fn check_cuda_2w_parity(ctx: ParityCtx<'_>, ws: &[Tensor; 2], x_f32: &Tensor) {
 fn swiglu_verify_parity() {
     use tessera_trace::Act;
     assert_eq!(
-        tessera_kernel_registry::module::bare_bounds(SWIGLU_SRC, Backend::Cuda),
+        tessera_lower::module::bare_bounds(SWIGLU_SRC, Backend::Cuda),
         0
     );
     let (mx8, mut rng) = (named("mxfp8").unwrap(), Noise(0x5357_4947));
@@ -353,7 +350,7 @@ fn swiglu_verify_parity() {
 fn hc_down_inject_parity() {
     use tessera_testkit::graphs::named_down_inject;
     assert_eq!(
-        tessera_kernel_registry::module::bare_bounds(HC_DI_SRC, Backend::Cuda),
+        tessera_lower::module::bare_bounds(HC_DI_SRC, Backend::Cuda),
         0
     );
     let mx8 = named("mxfp8").unwrap();

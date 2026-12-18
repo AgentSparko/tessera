@@ -353,7 +353,7 @@ fn propose_post(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 rocm_rule!("norm_gate_rocm", check = propose_rocm);
 cuda_rule!("cuda_ssm_gate_norm", propose_post);
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "norm_post_cuda" as NormPostTune;
     enable = 1, knob 0..=1;
     small_rows = 64, knob 0..=512;

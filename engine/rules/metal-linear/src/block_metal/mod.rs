@@ -1,9 +1,9 @@
 //! Native Metal block-quantized matmul decode for small batches.
 
 use tessera_graph::{Op, Order};
-use tessera_kernel_registry::names;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::names;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
 
 const THREADS: usize = 128;
@@ -23,7 +23,7 @@ const SOURCE: &str = concat!(
 );
 const GUESS: f64 = 1.0e-13;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "block_metal" as BlockKnobs;
     small_n = SMALL_N, knob 128..=8192;
     splits, knob 1..=32, unset;

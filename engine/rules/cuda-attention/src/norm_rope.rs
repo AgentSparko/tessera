@@ -12,7 +12,7 @@ const ENTRY: &str = "norm_rope_cuda";
 
 tessera_device::device_module!(norm_rope_text = Cuda("norm_rope.cu", include_str!("norm_rope.cu")));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "norm_rope_cuda" as NormRopeTune;
     enable = 1, knob 0..=1;
     warps = 8, knob 1..=16;

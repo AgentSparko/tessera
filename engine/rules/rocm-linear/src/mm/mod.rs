@@ -30,7 +30,7 @@ const MM_THREADS: usize = 128;
 tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, MM_LOCAL));
 tessera_device::device_module!(pub(crate) rocm_mm_iu8 = Rocm("rocm_mm_iu8.kernel", ROCM_MM_IU8, MM_IU8_LOCAL));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_mm";
     splits = 0, knob 0..=16;
     mv_max_groups = 160, knob 40..=65535;

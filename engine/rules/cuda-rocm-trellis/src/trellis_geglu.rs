@@ -19,7 +19,7 @@ tessera_device::device_module!(
     geglu_source_with = Cuda("trellis_geglu.kernel", GEGLU_CU, &[("a8.cuh", A8_CUH)])
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "trellis_geglu" as GegluTune;
     enable = 1, knob 0..=1;
     single_max_nblk = 16, knob 0..=16;

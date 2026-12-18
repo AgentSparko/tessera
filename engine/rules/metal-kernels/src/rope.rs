@@ -36,7 +36,7 @@ const NORM_H512_ENTRIES: [&str; 3] = [
 ];
 const NORM_GEN_ENTRIES: [&str; 2] = ["norm_rope_mtl_gen_half", "norm_rope_mtl_gen_adj"];
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "norm_rope_metal" as NormTune;
     warps = 4, knob 1..=32;
     target_groups = 8, knob 1..=256;

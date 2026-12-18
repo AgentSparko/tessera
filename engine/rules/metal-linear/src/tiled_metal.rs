@@ -2,10 +2,10 @@
 
 use crate::catrms_small::{small_load, small_needs, small_source};
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_kernel_registry::names;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::MapStage;
+use tessera_lower::names;
 use tessera_lower::{
     Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
     Term, Tree, sites,

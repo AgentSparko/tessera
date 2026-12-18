@@ -9,12 +9,12 @@ use tessera_lower::{
     Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_packed_cuda" as CudaTune;
     min_blocks, knob 1..=5, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_packed_rocm" as RocmTune;
     waves_per_eu, knob 1..=16, unset;
 }

@@ -11,7 +11,7 @@ use tessera_lower::{
 };
 use tessera_run::{Rank, Run, Sum, sum_wire};
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "shard" as ShardKnobs;
     min_gather_elems = DEFAULT_MIN_GATHER_ELEMS, knob 0..=usize::MAX as u64;
     own_unshard_elems = 0, knob 0..=usize::MAX as u64;

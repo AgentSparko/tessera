@@ -21,7 +21,7 @@ tessera_device::device_module!(
     dense_source_with = Cuda("fitq_dense.kernel", SRC, DECODE_HDR)
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_fitq_dense_split" as FitqSplitTune;
     split_target = 96, knob 16..=256;
     max_splits = 24, knob 1..=64;

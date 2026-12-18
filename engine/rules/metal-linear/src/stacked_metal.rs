@@ -1,10 +1,10 @@
 //! Native Metal decode and simdgroup_matrix prefill kernels for stacked matmuls.
 
 use tessera_graph::{Op, Order, View};
-use tessera_kernel_registry::names;
 use tessera_linear::blocks;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::names;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };

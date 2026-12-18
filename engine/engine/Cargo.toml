@@ -36,7 +36,6 @@ tessera-turns = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-wasm = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-models = { workspace = true }

@@ -350,7 +350,7 @@ fn sliding_ring_wraps() {
     }
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "kv" as KvRingTest;
     ring_chunk = tessera_lower::RING_CHUNK, knob 64..=65_536;
 }

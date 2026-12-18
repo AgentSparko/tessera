@@ -26,7 +26,7 @@ fn mxfp8_v2_enabled() -> bool {
     std::env::var_os(MXFP8_V2_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "intel_gemv";
     // Rows 1..=16 ride GEMV, rows >= 17 ride XMX.
     max_m = 16, knob 1..=64;

@@ -7,7 +7,7 @@ use tessera_lower::{Draft, Extent, Kernel, Source, T, Term, Tree};
 
 const WIDE: u32 = 4;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "dflash_conv";
     vec = WIDE as usize, knob 1..=4;
 }

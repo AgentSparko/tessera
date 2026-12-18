@@ -18,7 +18,7 @@ thread_local! {
 /// Its row limit: each thread keeps one sum per row.
 const ROWS: usize = 8;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "turned";
     max_rows = ROWS, knob 1..=16;
 }

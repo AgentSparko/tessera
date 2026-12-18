@@ -14,7 +14,7 @@ use tessera_speculate_core::spec_len::LoadDepth;
 pub use tessera_speculate_core::spec_len::is_live_spec;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;

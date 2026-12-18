@@ -15,10 +15,10 @@ use tessera_graph::{
     DType, Dim, DimExpr, F16, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
-use tessera_kernel_registry::module::bare_bounds;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::module::bare_bounds;
 use tessera_lower::{Device, Pins, Plan, Settings, Source, Weight, explain, lower};
 use tessera_mem::trellis;
 pub(crate) use tessera_rule_cases::cases;

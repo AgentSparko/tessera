@@ -15,7 +15,7 @@ use tessera_lower::{
 const STACKED: &str = include_str!("stacked.cu");
 const LANES: &str = include_str!("lanes.cu");
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
     tiled64_min_rows = 17, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
@@ -28,7 +28,7 @@ tessera_kernel_registry::knob_table! {
     tiled128_min_rows = usize::MAX, rows 256..=u64::MAX, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_stacked_lanes" as LanesTune;
     tiled64_min_rows = 32, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=usize::MAX as u64;

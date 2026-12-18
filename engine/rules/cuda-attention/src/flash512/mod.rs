@@ -22,7 +22,7 @@ const PREFILL_SOURCE: &str = include_str!("prefill.cu");
 
 tessera_device::device_module!(flash512_source = Cuda("flash512.cu", PREFILL_SOURCE, LOCAL));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_flash512_cuda" as Flash512Tune;
     min_rows = 16, knob 1..=128;
     min_blocks, knob 1..=2, unset;

@@ -22,7 +22,7 @@ tessera_lower::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_kernel_registry::kernel_base! {
+    tessera_lower::kernel_base! {
         kernel "dflash_bridge";
         abstract {}
         concrete {

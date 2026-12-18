@@ -18,7 +18,7 @@ const THREADS: usize = WARPS * 32;
 const LISTED_BK: usize = 64;
 const GRP_BK: usize = 16;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "listed_gqa_rocm" as ListedTune;
     min_rows = 16, knob 1..=65;
     grp_max_ratio = 8, knob 0..=64;

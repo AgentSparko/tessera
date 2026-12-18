@@ -12,7 +12,7 @@ use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T,
 /// Rows a thread sums: each row keeps one sum.
 pub(crate) const THIN_ROWS: usize = 32;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "thin";
     max_rows = THIN_ROWS, knob 1..=64;
     split, knob 0..=1, unset;

@@ -98,7 +98,7 @@ mod base {
 
     const REQ: &[&str] = &["warps", "trips"];
 
-    tessera_kernel_registry::kernel_base! {
+    tessera_lower::kernel_base! {
         kernel "kimi_attn_res";
         abstract {}
         concrete {

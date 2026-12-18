@@ -16,7 +16,7 @@ const DECODED_SB_WORDS: usize = BLOCK * BLOCK / 4 + BLOCK;
 /// Codebook id for `pmul1x-f16` in `tessera_mem::trellis`.
 const PMUL1X_F16_BOOK: u32 = 3;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cpu_trellis_a8";
     target_groups = 0, knob 0..=256;
     min_chunk = 32, knob 2..=128;

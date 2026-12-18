@@ -28,7 +28,7 @@ fn bf16_v2_enabled() -> bool {
     std::env::var_os(BF16_V2_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "intel_mm";
     min_m = 17, knob 1..=64;
     // Scaled forms ride XMX tiles under the bf16 floor.
