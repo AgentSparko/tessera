@@ -17,12 +17,12 @@ const THREADS: usize = WARPS * 32;
 const GU_TC_THREADS: usize = 64;
 const SORT_THREADS: usize = 256;
 const SORT_SMEM: usize = 2064 * 4;
-const GU_SMEM: usize = WARPS * 216 * 4;
+const GU_SMEM: usize = WARPS * 272 * 4;
 const DMIX_COLS: usize = WARPS * 2;
 const DMIX_SMEM: usize = WARPS * 164 * 4;
 const GRP_BM: usize = 4;
 const TC_BM: usize = 16;
-const GRP_SMEM: usize = (WARPS * 216 + 4 * 16 + 16) * 4;
+const GRP_SMEM: usize = (WARPS * 272 + 4 * 16 + 16) * 4;
 const GU_TC_SMEM: usize = 2 * 16 * 68 * 4 * 2 + 2 * 16 * 64 * 2 + 16 * 12;
 const DGRP_TC_SMEM: usize = 16 * 576 * 2 + 4908 * 4 + 16 * 8;
 
@@ -190,6 +190,18 @@ fn gu_accepts(k: &Pmx4Gu, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+const F_K32: u8 = 1;
+const F_K18: u8 = 2;
+const F_ALIGN16: u8 = 4;
+
+fn pmx4_align16(count: usize, stride: usize, offset: usize, n: usize, k: usize) -> bool {
+    let total = count
+        .checked_mul(stride)
+        .and_then(|v| v.checked_mul(k / 32))
+        .and_then(|v| v.checked_mul(17));
+    offset.saturating_add(n) <= stride && total.is_some_and(|v| v.is_multiple_of(16))
+}
+
 fn pmx4_source(
     entry: &'static str,
     kind: usize,
@@ -197,8 +209,15 @@ fn pmx4_source(
     mb: Option<u32>,
     x_bf16: bool,
     y_bf16: bool,
+    flags: u8,
 ) -> Source {
-    let mut base = vec![("PMX4_KIND", kind), ("PMX4_EVICT", usize::from(evict))];
+    let mut base = vec![
+        ("PMX4_KIND", kind),
+        ("PMX4_EVICT", usize::from(evict)),
+        ("PMX4_K32", usize::from((flags & F_K32) != 0)),
+        ("PMX4_K18", usize::from((flags & F_K18) != 0)),
+        ("PMX4_ALIGN16", usize::from((flags & F_ALIGN16) != 0)),
+    ];
     if let Some(v) = mb {
         base.push(("PMX4_BLK", v as usize));
     }
@@ -213,7 +232,16 @@ fn gu_source(k: &Pmx4Gu) -> Source {
     } else {
         ("ds41_pmx4_gu", 2usize)
     };
-    pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16)
+    let k32 = !k.tc && (k.k / 32).is_multiple_of(32) && k.offset.saturating_add(k.n) <= k.stride;
+    pmx4_source(
+        entry,
+        kind,
+        k.evict,
+        k.mb,
+        k.x_bf16,
+        k.y_bf16,
+        if k32 { F_K32 } else { 0 },
+    )
 }
 
 fn gu_launches(k: &Pmx4Gu, step: &Step) -> Vec<Launch> {
@@ -293,7 +321,20 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(Backend::Cuda, DMIX_SMEM, THREADS),
     order = Order::PerConfig,
-    source = pmx4_source("ds41_pmx4_dmix", 4, self.evict, self.mb, self.x_bf16, self.y_bf16),
+    source = pmx4_source(
+        "ds41_pmx4_dmix",
+        4,
+        self.evict,
+        self.mb,
+        self.x_bf16,
+        self.y_bf16,
+        if (self.k / 32) <= 18 && self.n.is_multiple_of(2) { F_K18 } else { 0 }
+            | if pmx4_align16(self.count, self.stride, self.offset, self.n, self.k) {
+                F_ALIGN16
+            } else {
+                0
+            },
+    ),
     launches = dmix_launches,
     load = dmix_load,
     load_key = load_key((
@@ -381,6 +422,12 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
         self.mb,
         self.x_bf16,
         self.y_bf16,
+        if !self.tc && (self.k / 32) <= 18 { F_K18 } else { 0 }
+            | if !self.tc && pmx4_align16(self.count, self.stride, self.offset, self.n, self.k) {
+                F_ALIGN16
+            } else {
+                0
+            },
     ),
     launches = dgrp_launches,
     load = dgrp_load,

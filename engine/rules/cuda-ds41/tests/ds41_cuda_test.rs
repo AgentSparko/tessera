@@ -801,15 +801,12 @@ fn ds41_pmx4_parity() {
     .unwrap();
     let plat = open(p0, &s).unwrap().platform();
     let mut rng = Noise(0x504D_5834);
-    for (rows, ex, tk, hid, ffn, lim, bf16) in [
-        (1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true),
-        (5, 16, 6, 512, 576, 10.0, true),
-        (5, 16, 6, 1024, 576, 0.0, false),
-        (64, 16, 6, 512, 576, 10.0, true),
-        (64, 16, 6, 512, 576, 10.0, false),
-        (192, 16, 6, 512, 576, 10.0, true),
-        (192, 16, 6, 512, 576, 10.0, false),
-    ] {
+    #[rustfmt::skip]
+    let cases = [(1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true), (1, 16, 6, 1024, 576, 10.0, false),
+        (5, 16, 6, 512, 576, 10.0, true), (5, 8, 6, 1024, 576, 0.0, false),
+        (64, 16, 6, 512, 576, 10.0, true), (64, 16, 6, 512, 576, 10.0, false),
+        (192, 16, 6, 512, 576, 10.0, true), (192, 16, 6, 512, 576, 10.0, false)];
+    for (rows, ex, tk, hid, ffn, lim, bf16) in cases {
         let add_b = rows >= 64;
         let g = {
             let base = moe_down_graph(256, [ex, tk, hid, ffn], lim);
