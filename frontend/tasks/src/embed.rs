@@ -7,6 +7,7 @@ use crate::api::{
     Embed, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, Tokens, finish_vec,
 };
 use crate::vision::decode_image;
+use crate::worker::spawn_ready;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -613,63 +614,56 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
             Condvar::new(),
         ));
         let worker_state = Closer(state.clone());
-        let (ready, opened) = mpsc::channel();
-        let open = crate::worker::scoped(open);
-        std::thread::spawn(move || {
-            let result = open();
-            let (mut target, meta, limits) = match result {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = ready.send(Err(e));
-                    return;
-                }
-            };
-            let _ = ready.send(Ok(meta));
-            let (lock, cvar) = &*worker_state.0;
-            loop {
-                let batch = {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    while guard.pending.is_empty() && !guard.closed {
-                        guard = match cvar.wait(guard) {
+        let open = crate::worker::scoped(move || open().map(|(t, m, l)| ((t, l), m)));
+        let meta = spawn_ready(
+            "tessera-embed",
+            open,
+            move |(mut target, limits): (T, Limits)| {
+                let (lock, cvar) = &*worker_state.0;
+                loop {
+                    let batch = {
+                        let mut guard = match lock.lock() {
                             Ok(g) => g,
                             Err(_) => return,
                         };
-                    }
-                    if guard.pending.is_empty() {
-                        return;
-                    }
-                    drain_batch(&mut guard.pending, limits)
-                };
-                let scope = batch[0].scope.clone();
-                let count = batch.len() as u64;
-                let (payloads, replies): (Vec<P>, Vec<_>) =
-                    batch.into_iter().map(|j| (j.payload, j.reply)).unzip();
-                RUNNING.add(count);
-                let _running = BatchRunning(count);
-                let res = match scope {
-                    Some(scope) => scope.run(|| run(&mut target, &payloads)),
-                    None => run(&mut target, &payloads),
-                };
-                drop(_running);
-                match res {
-                    Ok(results) => {
-                        for (reply, item) in replies.into_iter().zip(results) {
-                            let _ = reply.send(Ok(item));
+                        while guard.pending.is_empty() && !guard.closed {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
                         }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        for reply in replies {
-                            let _ = reply.send(Err(msg.clone().into()));
+                        if guard.pending.is_empty() {
+                            return;
+                        }
+                        drain_batch(&mut guard.pending, limits)
+                    };
+                    let scope = batch[0].scope.clone();
+                    let count = batch.len() as u64;
+                    let (payloads, replies): (Vec<P>, Vec<_>) =
+                        batch.into_iter().map(|j| (j.payload, j.reply)).unzip();
+                    RUNNING.add(count);
+                    let _running = BatchRunning(count);
+                    let res = match scope {
+                        Some(scope) => scope.run(|| run(&mut target, &payloads)),
+                        None => run(&mut target, &payloads),
+                    };
+                    drop(_running);
+                    match res {
+                        Ok(results) => {
+                            for (reply, item) in replies.into_iter().zip(results) {
+                                let _ = reply.send(Ok(item));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            for reply in replies {
+                                let _ = reply.send(Err(msg.clone().into()));
+                            }
                         }
                     }
                 }
-            }
-        });
-        let meta = opened.recv().map_err(|_| "the model thread stopped")??;
+            },
+        )?;
         let state = Closer(state);
         Ok((Self { state }, meta))
     }

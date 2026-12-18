@@ -7,6 +7,7 @@ use crate::api::{
     Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection, Refused, Tokens,
 };
 use crate::vision::decode_image;
+use crate::worker::spawn_ready;
 use codec::{
     FusedLevels, LetterboxMeta, LetterboxScratch, PromptBank, SharedBank, check_classes,
     clean_labels, decode_full, default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
@@ -583,52 +584,39 @@ impl Detector {
             1
         };
         let (tx, rx) = mpsc::channel::<Job>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(DetectInfo, DetectMode), String>>();
         let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
         let worker_pool = pool.clone();
         let (path, recipe) = (path.to_path_buf(), recipe.clone());
         let (settings, progress) = (settings.clone(), progress.clone());
         let default_sz = image_size as u64;
-        let scopes = tessera_engine::sizer::Scopes::current();
-
-        std::thread::Builder::new()
-            .name("tessera-detect".into())
-            .spawn(move || {
-                let mut ctx = WorkerCtx {
-                    path,
-                    opts,
-                    max_batch,
-                    shared_bank: None,
-                    recipe,
-                    settings,
-                    default_sz,
-                };
-                let first = match scopes.run(|| ctx.open(default_sz, &progress)) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                ctx.shared_bank = first.shared_bank();
-                let mode = first.detect_mode();
-                let labels = first.labels().to_vec();
-                let info = DetectInfo {
-                    task: first.task(),
-                    image_size,
-                    classes: labels,
-                };
-                let _ = ready_tx.send(Ok((info, mode)));
-
-                let mut runners = HashMap::from([(default_sz, first)]);
-                let mut dynamic_order = VecDeque::new();
-                worker_loop(rx, &mut runners, &mut dynamic_order, &worker_pool, &ctx);
-            })
-            .map_err(|e| format!("spawn detect worker: {e}"))?;
-
-        let (info, mode) = ready_rx
-            .recv()
-            .map_err(|_| "detect worker exited before loading".to_string())??;
+        let open = move || {
+            let mut ctx = WorkerCtx {
+                path,
+                opts,
+                max_batch,
+                shared_bank: None,
+                recipe,
+                settings,
+                default_sz,
+            };
+            let first = ctx.open(default_sz, &progress)?;
+            ctx.shared_bank = first.shared_bank();
+            let mode = first.detect_mode();
+            let labels = first.labels().to_vec();
+            let info = DetectInfo {
+                task: first.task(),
+                image_size,
+                classes: labels,
+            };
+            Ok::<_, String>(((ctx, first), (info, mode)))
+        };
+        let open = crate::worker::scoped(open);
+        let (info, mode) = spawn_ready("tessera-detect", open, move |(ctx, first)| {
+            let mut runners = HashMap::from([(default_sz, first)]);
+            let mut dynamic_order = VecDeque::new();
+            worker_loop(rx, &mut runners, &mut dynamic_order, &worker_pool, &ctx);
+        })
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             jobs: Arc::new(Mutex::new(tx)),
             pool,

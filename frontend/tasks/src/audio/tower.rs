@@ -2,7 +2,8 @@
 
 use crate::Error;
 use crate::api::{Diarization, DiarizeRequest, Params};
-use crate::vision::tower::{expand_prompt, open_stage, run_floats, spawn_ready};
+use crate::vision::tower::{expand_prompt, open_stage, run_floats};
+use crate::worker::spawn_ready;
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::{DecoderAudio, LoadedAudio};

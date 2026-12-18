@@ -14,6 +14,27 @@ pub(crate) fn scoped<R>(f: impl FnOnce() -> R + Send) -> impl FnOnce() -> R + Se
     move || scopes.run(f)
 }
 
+/// Runs `open` on thread `name`, then `serve` with its state.
+pub(crate) fn spawn_ready<S, M: Send + 'static, E: Into<Error> + Send + 'static>(
+    name: &str,
+    open: impl FnOnce() -> Result<(S, M), E> + Send + 'static,
+    serve: impl FnOnce(S) + Send + 'static,
+) -> Result<M, Error> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<M, E>>();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || match open() {
+            Ok((state, meta)) => {
+                let _ = ready_tx.send(Ok(meta));
+                serve(state);
+            }
+            Err(e) => drop(ready_tx.send(Err(e))),
+        })?;
+    let ready = ready_rx.recv();
+    let meta = ready.map_err(|_| format!("{name} worker exited before loading"))?;
+    meta.map_err(Into::into)
+}
+
 /// Runs calls on `T` one at a time.
 pub struct Worker<T> {
     work: Mutex<mpsc::Sender<Work<T>>>,
@@ -23,16 +44,10 @@ impl<T: 'static> Worker<T> {
     /// Calls `open` on a new thread, and waits for it.
     pub fn spawn(open: impl FnOnce() -> Result<T, Error> + Send + 'static) -> Result<Self, Error> {
         let (work, queue) = mpsc::channel::<Work<T>>();
-        let (ready, opened) = mpsc::channel();
-        let open = scoped(open);
-        std::thread::spawn(move || match open() {
-            Ok(mut model) => {
-                let _ = ready.send(Ok(()));
-                queue.iter().for_each(|w| w(&mut model));
-            }
-            Err(e) => drop(ready.send(Err(e))),
-        });
-        opened.recv().map_err(|_| "the model thread stopped")??;
+        let open = scoped(move || open().map(|model| (model, ())));
+        spawn_ready("tessera-model", open, move |mut model: T| {
+            queue.iter().for_each(|w| w(&mut model));
+        })?;
         Ok(Self {
             work: Mutex::new(work),
         })
