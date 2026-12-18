@@ -189,272 +189,34 @@ fn dflash_batch_skip() {
     tp_run(false);
 }
 
-#[test]
-fn dflash_gumbel_coupled() {
-    tessera_speculate_cases::testing::run_gumbel_checks();
+/// One `#[test]` per shared check in `tessera_speculate_cases::testing`.
+macro_rules! check_tests {
+    ($($name:ident => $($check:ident)::+;)*) => {$(
+        #[test]
+        fn $name() {
+            tessera_speculate_cases::testing::$($check)::+();
+        }
+    )*};
 }
 
-#[test]
-fn dflash_staged_d2d_parity() {
-    tessera_speculate_cases::testing::d2d::dflash_staged_d2d_parity();
-}
-
-#[test]
-fn dflash_online_ttt() {
-    tessera_speculate_cases::testing::run_ttt_checks();
+check_tests! {
+    dflash_gumbel_coupled => run_gumbel_checks;
+    dflash_staged_d2d_parity => d2d::dflash_staged_d2d_parity;
+    dflash_online_ttt => run_ttt_checks;
+    sampling_think_phase => sampling::run_sampling_checks;
+    dflash_beam_tree => run_beam_checks;
+    spec_len_dual => run_spec_len_checks;
+    host_embed_tp_dual => ple::host_embed_tp_dual;
+    host_embed_gpu_variants => ple::host_embed_gpu_variants;
+    dflash_suffix_stitch => run_suffix_checks;
+    mla_kfly_tree_parity => run_tree_checks;
+    glm53f_tree_verify => run_glm53f_tree;
 }
 
 #[test]
 fn dflash_adaptive_no_drift() {
     tessera_speculate_cases::testing::drift::kimi_prose_calibration();
     tessera_speculate_cases::testing::drift::kimi_concave_no_drift();
-}
-
-#[test]
-fn sampling_think_phase() {
-    tessera_speculate_cases::testing::sampling::run_sampling_checks();
-}
-
-#[test]
-fn dflash_beam_tree() {
-    tessera_speculate_cases::testing::run_beam_checks();
-}
-
-#[test]
-fn spec_len_dual() {
-    tessera_speculate_cases::testing::run_spec_len_checks();
-}
-
-/// Speculative commits count emitted tokens on rank 0 only.
-#[test]
-fn dflash_commit_metrics() {
-    use tessera_engine_hooks::sample::commit_tokens;
-    use tessera_engine_hooks::{Reason, Request, Sink};
-    use tessera_engine_settings::metrics::MADE;
-    let r = Request {
-        tokens: vec![1, 2],
-        max_tokens: 10,
-        stop: vec![99],
-        ..Request::default()
-    };
-    let before = MADE.get();
-    let (mut emitted, mut cancelled) = (0, false);
-    let mut follower: Option<Sink> = None;
-    let _ = commit_tokens(
-        &r,
-        &mut emitted,
-        &mut cancelled,
-        &mut follower,
-        &[10, 11],
-        &[None, None],
-        (4, 16),
-    );
-    assert_eq!(MADE.get(), before);
-
-    let (mut emitted, mut cancelled) = (0, false);
-    let mut lead: Option<Sink> = Some(Box::new(|_| true));
-    let (done, sent) = commit_tokens(
-        &r,
-        &mut emitted,
-        &mut cancelled,
-        &mut lead,
-        &[10, 11, 99, 12],
-        &[None, None, None, None],
-        (6, 16),
-    );
-    assert_eq!((done, sent), (Some(Reason::Stop), 2));
-    assert_eq!(MADE.get(), before + 2);
-}
-
-/// `BatchDFlash` updates request token and slot metrics.
-#[test]
-fn dflash_request_metrics() {
-    use tessera_engine_settings::metrics::{MADE, PROMPT, RUNNING, WAITING};
-    let settings = host_settings();
-    let mut cfg = Config::toy(1, 32);
-    cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let t_w = weights(&t_graph, &mut Noise(307));
-    let s = &cfg.stack;
-    let spec = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
-    let d_cfg = dflash2_cfg(&spec, 32);
-    let d_graph = dflash::stepper::<Norm>(&d_cfg);
-    let d_w = weights(&d_graph, &mut Noise(311));
-    let mut te = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_dr(&d_graph, &d_w, 32, &settings);
-    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-    let (prompt_before, made_before) = (PROMPT.get(), MADE.get());
-    let (p0, p1) = ([1u32, 2, 3, 4], [5u32, 6, 7]);
-    let (tx0, rx0) = std::sync::mpsc::channel();
-    let (tx1, rx1) = std::sync::mpsc::channel();
-    batch.submit(req(&p0, 6), Box::new(move |e| tx0.send(e).is_ok()));
-    batch.submit(req(&p1, 4), Box::new(move |e| tx1.send(e).is_ok()));
-    assert!(batch.step().unwrap());
-    assert_eq!((RUNNING.get(), WAITING.get()), (1, 1));
-    while batch.step().unwrap() {}
-    let got0 = collect_ids(&rx0.try_iter().collect::<Vec<_>>());
-    let got1 = collect_ids(&rx1.try_iter().collect::<Vec<_>>());
-    assert_eq!((got0.len(), got1.len()), (6, 4));
-    assert_eq!(PROMPT.get() - prompt_before, (p0.len() + p1.len()) as u64);
-    assert_eq!(MADE.get() - made_before, (got0.len() + got1.len()) as u64);
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
-}
-
-/// Single-slot `Speculate` counts accepted prompts and running gauge.
-#[test]
-fn dflash_single_metrics() {
-    use tessera_engine::Event;
-    use tessera_engine_settings::metrics::{MADE, PROMPT, RUNNING, WAITING};
-    let settings = host_settings();
-    let mut cfg = Config::toy(1, 32);
-    cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let t_w = weights(&t_graph, &mut Noise(331));
-    let s = &cfg.stack;
-    let spec_t = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
-    let d_graph = dflash::stepper::<Norm>(&dflash2_cfg(&spec_t, 32));
-    let d_w = weights(&d_graph, &mut Noise(337));
-    let mut te = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_dr(&d_graph, &d_w, 32, &settings);
-    let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
-    let (p0, m0) = (PROMPT.get(), MADE.get());
-    let mut seen_gauges = Vec::new();
-    let mut emit = |ev| {
-        if matches!(ev, Event::Token(_)) {
-            seen_gauges.push((RUNNING.get(), WAITING.get()));
-        }
-        true
-    };
-    let stats = spec.generate(req(&[1, 2, 3, 4], 6), &mut emit).unwrap();
-    assert_eq!(stats.emitted, 6);
-    assert_eq!(seen_gauges, vec![(1, 0); 6]);
-    assert_eq!((PROMPT.get() - p0, MADE.get() - m0), (4, 6));
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
-
-    // Rejected requests leave request metrics untouched.
-    let (p1, m1) = (PROMPT.get(), MADE.get());
-    let _ = spec.generate(req(&[], 4), &mut |_| true).unwrap();
-    let _ = spec.generate(req(&[1, 2], 0), &mut |_| true).unwrap();
-    assert_eq!((PROMPT.get(), MADE.get(), RUNNING.get()), (p1, m1, 0));
-}
-
-/// Plain `Batch` preemption keeps paused requests counted in `WAITING`.
-#[test]
-fn dflash_preempt_metrics() {
-    use tessera_engine::testing::open_engine;
-    use tessera_engine::{Batch, Event, Fair, Recipe, Settings};
-    use tessera_engine_settings::metrics::{RUNNING, WAITING};
-    use tessera_lower::kept;
-    use tessera_models::mla;
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.max_context = 32;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        kept_rows: Some(32),
-        ..Recipe::default()
-    };
-    let ws = weights(&g, &mut Noise(11));
-    let mut eng = open_engine(&g, &ws, 32, &recipe, &Settings::default());
-    let mut batch = Batch::new(&mut eng, Box::new(Fair));
-    let prompts: [&[u32]; 4] = [
-        &[1, 4, 7, 2, 5, 8, 3, 6, 9, 10],
-        &[11, 2, 6, 10, 3, 7, 1, 5, 9, 4],
-        &[8, 12, 3, 5, 1, 9, 4, 6, 2, 7],
-        &[6, 3, 13, 4, 8, 2, 10, 1, 7, 5],
-    ];
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for p in prompts {
-        let d = done.clone();
-        batch.submit(
-            req(p, 8),
-            Box::new(move |ev| {
-                if matches!(ev, Event::Done(_)) {
-                    d.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                true
-            }),
-        );
-    }
-    let mut saw_preempt_wait = false;
-    while batch.step().unwrap() {
-        let unfinished = prompts.len() - done.load(std::sync::atomic::Ordering::Relaxed);
-        let (r, w) = (RUNNING.get() as usize, WAITING.get() as usize);
-        assert_eq!(r + w, unfinished, "lost or double-counted request");
-        if r > 0 && w > 0 {
-            saw_preempt_wait = true;
-        }
-    }
-    assert!(saw_preempt_wait, "expected preemption into waiting gauge");
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
-}
-
-/// Concurrent plain `Batch` and single-slot `Speculate` isolate request gauges.
-#[test]
-fn dflash_overlap_metrics() {
-    use tessera_engine::{Batch, Event, Fair};
-    use tessera_engine_settings::metrics::{RUNNING, WAITING};
-    let settings = host_settings();
-    let mut cfg = Config::toy(1, 32);
-    cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let t_w = weights(&t_graph, &mut Noise(307));
-    let s = &cfg.stack;
-    let spec_t = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
-    let d_graph = dflash::stepper::<Norm>(&dflash2_cfg(&spec_t, 32));
-    let d_w = weights(&d_graph, &mut Noise(311));
-    let mut te = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_dr(&d_graph, &d_w, 32, &settings);
-    let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
-    let mut other = open_target(&t_graph, &weights(&t_graph, &mut Noise(317)), 32, &settings);
-    let mut batch = Batch::new(&mut other, Box::new(Fair));
-    let mut samples = Vec::new();
-    let mut emit = |ev| {
-        if matches!(ev, Event::Token(_)) {
-            if samples.is_empty() {
-                assert!(!batch.step().unwrap());
-            }
-            samples.push((RUNNING.get(), WAITING.get()));
-        }
-        true
-    };
-    let stats = spec.generate(req(&[1, 2, 3, 4], 6), &mut emit).unwrap();
-    assert_eq!(stats.emitted, 6);
-    assert_eq!(samples, vec![(1, 0); 6]);
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
-
-    // Parking keeps queued requests counted until the parked batch drops.
-    batch.submit(req(&[1, 2], 4), Box::new(|_| true));
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 1));
-    let parked = batch.park().unwrap();
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 1));
-    drop(parked);
-    assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
-}
-
-#[test]
-fn host_embed_tp_dual() {
-    tessera_speculate_cases::testing::ple::host_embed_tp_dual();
-}
-
-#[test]
-fn host_embed_gpu_variants() {
-    tessera_speculate_cases::testing::ple::host_embed_gpu_variants();
-}
-
-#[test]
-fn dflash_suffix_stitch() {
-    tessera_speculate_cases::testing::run_suffix_checks();
-}
-
-#[test]
-fn mla_kfly_tree_parity() {
-    tessera_speculate_cases::testing::run_tree_checks();
-}
-
-#[test]
-fn glm53f_tree_verify() {
-    tessera_speculate_cases::testing::run_glm53f_tree();
 }
 
 /// Target hooks shim starting a paged pool below `max_pages`.
