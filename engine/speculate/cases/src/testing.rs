@@ -10,6 +10,7 @@ pub mod guided;
 pub mod guided_head;
 mod gumbel;
 mod helpers;
+pub mod mtp_reuse;
 pub mod ple;
 pub mod ranks_state;
 pub mod sampling;
@@ -30,7 +31,9 @@ pub use helpers::{
 };
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
-pub use tree::{run_glm53f_tree, run_tree_checks};
+pub use tree::{
+    mla_tree_parity, mla_tree_shards, run_glm53f_tree, run_tree_checks, stateful_tree_verify,
+};
 pub use ttt::run_ttt_checks;
 
 use build::{Built, build, open_drafters, open_ranked, open_target};

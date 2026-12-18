@@ -107,8 +107,7 @@ fn both(recipe: &Recipe, asks: &[(Vec<u32>, usize)], want: &[Vec<u32>]) -> Vec<u
 }
 
 /// PLE `BatchMtp` reuse matches fresh tokens and drafts, ranked too.
-#[test]
-fn ple_mtp_reuses() {
+pub fn ple_mtp_reuses() {
     let mut base = mtp_pair(&Recipe::default(), None).0;
     assert!(base.stateful() && base.exact_tail_reusable());
     let first = vec![1u32, 3, 5, 2, 7];
@@ -147,8 +146,7 @@ fn ple_mtp_reuses() {
 }
 
 /// Short answers keep prompts. Shared pools keep tails past drafts.
-#[test]
-fn short_mtp_keeps() {
+pub fn short_mtp_keeps() {
     let mut base = mtp_pair(&Recipe::default(), None).0;
     let mut shared = Recipe::default();
     shared.share_kept(32);
@@ -167,8 +165,7 @@ fn short_mtp_keeps() {
 }
 
 /// One lane ends while the other drafts. Both keep rows.
-#[test]
-fn mixed_mtp_keeps() {
+pub fn mixed_mtp_keeps() {
     let mut base = mtp_pair(&Recipe::default(), None).0;
     // Lane b ends during verify while lane a drafts.
     let (a, b) = (vec![1u32], vec![4u32]);
@@ -201,8 +198,7 @@ fn mixed_mtp_keeps() {
 }
 
 /// `BatchMtp::new` rejects paged/dense layout mismatches between target and drafter.
-#[test]
-fn paged_mismatch_err() {
+pub fn paged_mismatch_err() {
     let mut c = qwen35::small();
     (c.stack.max_seqs, c.stack.max_context) = (2, 48);
     c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];

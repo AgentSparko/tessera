@@ -13,11 +13,12 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
-use tessera_engine_hooks::{Head, context_bucket, resolve_engine, stored_device};
+use tessera_engine_forward::probe::FIRST;
+pub(crate) use tessera_engine_forward::probe::launch_of;
+use tessera_engine_forward::retune::Loaded;
+use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
-use tessera_graph::DimName::{
-    Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
-};
+use tessera_graph::DimName::{Candidates, Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
@@ -28,7 +29,6 @@ mod pick;
 #[cfg(test)]
 mod pick_test;
 mod ple;
-mod probe;
 mod ranks;
 #[cfg(test)]
 mod ranks_test;
@@ -45,14 +45,15 @@ mod tree;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use owned::{
-    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, host_tier_split, layer_knobs, lower_recipe,
-    parse_spec_defaults,
-};
-pub use probe::{Launch, Probe};
+pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
+pub use tessera_engine_forward::probe::{Launch, Probe};
+pub use tessera_engine_forward::recipe::{
+    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, keep_bf16_kept,
+    layer_knobs, lower_recipe,
+};
 pub use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvMode, DenseScorer, LiveMark, Lower, Model, ModelInput, StepInput,
     StepRunner, diffusers_offload, split_batch,
@@ -124,28 +125,6 @@ pub use tessera_run::{
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;
-
-/// Whether `graph` holds recurrent or sliding-ring slot state.
-pub fn graph_stateful(graph: &Graph) -> bool {
-    graph.nodes.iter().any(|n| n.op.recurrent())
-        || schedule::ring_chunk(graph, &tessera_lower::Knobs::default()) > 0
-}
-
-/// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
-pub fn keep_bf16_kept(recipe: &mut Recipe) {
-    let bf16 = form::BF16_FORM;
-    if matches!(recipe.pins.kept.name(), "fp8" | "int4" | "nvfp4") {
-        recipe.pins = std::mem::take(&mut recipe.pins).kept(bf16);
-    }
-    for spot in &mut recipe.pins.spots {
-        if spot
-            .kept
-            .is_some_and(|f| matches!(f.name(), "fp8" | "int4" | "nvfp4"))
-        {
-            spot.kept = Some(bf16);
-        }
-    }
-}
 
 /// Row width of `entry`'s `role` output, if any.
 fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
@@ -235,7 +214,7 @@ pub struct Engine {
     pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
-    loaded: retune::Loaded,
+    loaded: Loaded,
     pool_gen: u64,
     pub(crate) bounded: Option<bounded::BoundedState>,
     /// Verified rows awaiting bounded commit after speculative peek.
@@ -270,38 +249,6 @@ pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
     let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
     let at = rows.iter().enumerate().filter(|&p| last(p));
     at.map(|(i, _)| i as u32).collect()
-}
-
-/// Sizes and padded counts for `rows` returning `picks`.
-pub(crate) fn launch_of(
-    rows: &[Row],
-    picks: &[u32],
-    slots: usize,
-    max_context: usize,
-    (align, cap): ((usize, usize), usize),
-) -> (Vec<(tessera_graph::DimName, u64)>, [usize; 2]) {
-    let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
-    let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
-    seen.sort_unstable();
-    seen.dedup();
-    let filled = ranks::row_bucket_capped(rows.len(), align, cap);
-    // Collapse prefill tail picks {2, 3} into 4.
-    let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
-        4
-    } else {
-        picks.len()
-    };
-    let wanted = ranks::row_bucket_capped(raw_picks, align, cap).min(filled);
-    let sizes = vec![
-        (Seqs, slots as u64),
-        (Rows, filled as u64),
-        (Context, context_bucket(furthest as usize + 1, max_context)),
-        (Segments, seen.len() as u64),
-        (Picks, wanted as u64),
-        // No edit words, until a launch packs edits.
-        (EditWords, 0),
-    ];
-    (sizes, [filled, wanted])
 }
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
@@ -395,11 +342,11 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (mut sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&FIRST, &[0], slots, context, ((1, 0), usize::MAX));
         bounded::add_frame_dim(&graph, &mut sizes);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
-        let loaded = retune::Loaded::from_plan(&plan);
+        let loaded = Loaded::from_plan(&plan);
         let lanes = plan.table.zip(recipe.kept.page());
         let (pool, idx_pool) = (plan.pool_pages, plan.index_pool_pages);
         let split_idx = plan.index_table.is_some() && idx_pool > 0;

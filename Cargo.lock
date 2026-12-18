@@ -2870,7 +2870,6 @@ version = "0.1.0"
 name = "tessera-engine"
 version = "0.1.0"
 dependencies = [
- "serde",
  "tessera-codec",
  "tessera-codec-ds41",
  "tessera-codec-glm53",
@@ -4084,6 +4083,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-engine",
  "tessera-engine-comm",
+ "tessera-engine-forward",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",

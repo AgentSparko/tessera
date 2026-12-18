@@ -12,12 +12,10 @@ use tessera_run::{Profile, Ranks, Run};
 use tessera_engine_forward::variants;
 
 pub use variants::ParkedProfile;
-#[cfg(test)]
-pub(crate) use variants::row_bucket_for;
 pub(crate) use variants::{
-    ProfileCarry, ProfileMode, Variant, Variants, bucket_ranks, build_owned, build_split,
-    graph_row_cap, has_owned_causal, order_free, pick_graph, pool_aligned, row_bucket_capped,
-    zigzag_order, zigzag_pool_ratio,
+    ProfileCarry, ProfileMode, Variant, bucket_ranks, build_owned, build_split, graph_row_cap,
+    has_owned_causal, order_free, pick_graph, pool_aligned, row_bucket_capped, zigzag_order,
+    zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 

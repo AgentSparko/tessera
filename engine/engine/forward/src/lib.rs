@@ -18,6 +18,9 @@ mod model;
 mod offload;
 #[cfg(test)]
 mod offload_test;
+pub mod probe;
+pub mod recipe;
+pub mod retune;
 mod scorer;
 #[cfg(test)]
 mod scorer_test;

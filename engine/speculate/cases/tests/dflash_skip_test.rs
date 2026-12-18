@@ -211,6 +211,13 @@ check_tests! {
     dflash_suffix_stitch => run_suffix_checks;
     mla_kfly_tree_parity => run_tree_checks;
     glm53f_tree_verify => run_glm53f_tree;
+    mla_tree_shards => mla_tree_shards;
+    mla_tree_parity => mla_tree_parity;
+    stateful_tree_verify => stateful_tree_verify;
+    ple_mtp_reuses => mtp_reuse::ple_mtp_reuses;
+    short_mtp_keeps => mtp_reuse::short_mtp_keeps;
+    mixed_mtp_keeps => mtp_reuse::mixed_mtp_keeps;
+    paged_mismatch_err => mtp_reuse::paged_mismatch_err;
 }
 
 #[test]

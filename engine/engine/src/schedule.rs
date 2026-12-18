@@ -26,7 +26,8 @@ mod warm;
 
 pub use live::LiveId;
 pub use runtime::Hold;
-pub(crate) use runtime::ring_chunk;
+use tessera_engine_forward::probe::{Lowering, sample_at};
+pub(crate) use tessera_engine_forward::recipe::ring_chunk;
 
 use tessera_engine_settings::metrics::{
     LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT, REQUESTS,
@@ -302,7 +303,7 @@ impl Engine {
     }
 
     fn explained(&mut self, launch: Launch) -> Result<Report, Error> {
-        let view = crate::probe::Lowering {
+        let view = Lowering {
             graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
             full: self.full,
             taps: self.taps.is_some(),
@@ -343,8 +344,7 @@ impl Engine {
             });
             idx
         };
-        let (sample, picks) =
-            crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
+        let (sample, picks) = sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
         let wants_idx = push(&sample, &picks, wants, false);
         if !prefill {
@@ -354,15 +354,13 @@ impl Engine {
             };
             push(&sample, &picks, logits_wants, false);
             if self.slots > 1 && rows > 1 && rows <= 9 {
-                let (solo, solo_picks) =
-                    crate::probe::sample_at(rows, false, 1, self.context, context);
+                let (solo, solo_picks) = sample_at(rows, false, 1, self.context, context);
                 push(&solo, &solo_picks, wants, false);
                 push(&solo, &solo_picks, logits_wants, false);
             }
             let period = usize::from(self.recurrent) * self.zigzag_ratio;
             if period > 1 && rows == period {
-                let (tail, tail_picks) =
-                    crate::probe::sample_at(rows, true, 1, self.context, context);
+                let (tail, tail_picks) = sample_at(rows, true, 1, self.context, context);
                 push(&tail, &tail_picks, wants, false);
             }
             if self.taps.is_some() {
@@ -376,7 +374,7 @@ impl Engine {
                 while rows > segs && segs < self.slots {
                     if rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
                         let (seg_rows, seg_picks) =
-                            crate::probe::sample_at(rows, false, segs, self.context, context);
+                            sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);
                         push(&seg_rows, &seg_picks, logits_wants, peek);
                     }

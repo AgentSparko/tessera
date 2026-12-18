@@ -25,17 +25,5 @@ pub use mtp_headless::{
     warm_batch_ple, warm_solo_ple,
 };
 pub use speculate::{Drafter, TapJob};
-use tessera_graph::Graph;
-use tessera_lower::{Device, Wants};
+pub use tessera_engine_forward::probe::DraftProbe;
 use tessera_speculate_core::spec_len;
-
-/// Drafter graph, wants, dimensions and device for offline probes.
-pub struct DraftProbe<'a> {
-    pub graph: &'a Graph,
-    pub wants: Wants,
-    pub slots: usize,
-    pub context: usize,
-    pub block: usize,
-    pub cost: &'a Device,
-    pub name: String,
-}

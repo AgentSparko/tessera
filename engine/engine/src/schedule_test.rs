@@ -1,10 +1,10 @@
 use crate::schedule::Hold;
 use crate::testing::{
-    float_weights, host_settings, loopback_links, open_target, req, row, two_place,
+    float_weights, host_settings, image, loopback_links, open_target, req, row, two_place,
 };
 use crate::{
     Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
-    Steps, VisualPrompt, VisualSpan, Weight,
+    Steps, VisualPrompt, Weight,
 };
 use std::sync::{Arc, Mutex};
 use tessera_lower::{Knobs, kept as layout};
@@ -27,23 +27,6 @@ fn submit_tokens(batch: &mut Batch<'_>, tokens: Vec<u32>, max: usize) -> Arc<Mut
         }),
     );
     buf
-}
-
-/// A one-span image at `pos` over a `[h, w]` grid.
-pub(crate) fn image(pos: u32, [grid_h, grid_w]: [u32; 2], embeddings: Vec<f32>) -> VisualPrompt {
-    let len = grid_h * grid_w;
-    VisualPrompt {
-        hidden: embeddings.len() / len as usize,
-        embeddings,
-        spans: vec![VisualSpan {
-            pos,
-            len,
-            embed_off: 0,
-            grid_h,
-            grid_w,
-            row_stride: grid_w,
-        }],
-    }
 }
 
 fn drain(batch: &mut Batch<'_>) -> usize {
@@ -565,40 +548,6 @@ fn prefill_tail_fold() {
     eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
     let b = Batch::new(&mut eng, Box::new(Fair));
     assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
-}
-
-#[test]
-fn row_bucket_for_ranks() {
-    use crate::ranks::{bucket_ranks, row_bucket_capped, row_bucket_for};
-    for ranks in [0, 1, 2, 4, 5, 7, 8, 9, 16, 31, 32] {
-        for n in [0, 1, 9, 10, 64, 65, 256, 257, 512, 1024, 2048, 3000] {
-            assert_eq!(row_bucket_for(n, ranks), crate::row_bucket(n));
-        }
-    }
-    let ns = [65, 192, 193, 289, 512, 768, 1024, 1536, 2048, 2305];
-    let ws = [96, 192, 288, 384, 576, 768, 1152, 1536, 2304, 3072];
-    for (n, want) in ns.into_iter().zip(ws) {
-        assert_eq!(row_bucket_for(n, 6), want);
-    }
-    assert_eq!(row_bucket_capped(1920, (6, 64), 2048), 1920);
-    assert_eq!(row_bucket_capped(1921, (6, 64), 2048), 2048);
-    assert_eq!(row_bucket_capped(769, (6, 64), 1024), 1024);
-    assert_eq!(row_bucket_capped(97, (6, 512), 2048), 128);
-    let dev = tessera_lower::Device::guess(&Settings::default()).ranked(vec![0; 3]);
-    assert_eq!(bucket_ranks(&dev), (3, 64));
-    assert_eq!(bucket_ranks(&dev.clone().uneven(vec![33, 32, 32])), (1, 0));
-    let mut off = dev.clone();
-    off.knobs = knobbed(&["ranks:own_rows=0"]);
-    assert_eq!(bucket_ranks(&off), (1, 0));
-    for ranks in [3, 6, 12, 24] {
-        let mut prev = 0;
-        for n in 0..=4096 {
-            let b = row_bucket_for(n, ranks);
-            assert!(b >= n.max(1) && b >= prev && row_bucket_for(b, ranks) == b);
-            assert!(n <= 64 || b.is_multiple_of(2 * ranks));
-            prev = b;
-        }
-    }
 }
 
 #[test]

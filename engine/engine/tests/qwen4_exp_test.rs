@@ -4,12 +4,10 @@ use tessera_engine::qwen4_exp::{
     Config, DenseMlp, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed,
 };
 use tessera_engine::testing::{
-    argmax_rows, batch_events, collect_ids, float_weights, host_settings, kept_k, open_target,
-    ple_table, req, row,
+    answer, argmax_rows, batch_events, collect_ids, float_weights, host_settings, image, kept_k,
+    open_target, ple_table, req, row,
 };
-use tessera_engine::{
-    Batch, Engine, Event, Fair, PleConfig, PleStore, Request, Row, Tensor, VisualPrompt, VisualSpan,
-};
+use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Request, Row, Tensor};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
@@ -102,31 +100,6 @@ fn step_matches_forward() {
     check_moe_parity(&multi, multi_ple);
     let _ = std::fs::remove_file(ple_path);
     let _ = std::fs::remove_file(ple_path2);
-}
-
-/// The events of one answer to `request`.
-fn answer(batch: &mut Batch, request: Request) -> Vec<Event> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(request, Box::new(move |e| tx.send(e).is_ok()));
-    while batch.step().unwrap() {}
-    rx.try_iter().collect()
-}
-
-/// A one-span image at `pos` over a `[h, w]` grid.
-fn image(pos: u32, [grid_h, grid_w]: [u32; 2], embeddings: Vec<f32>) -> VisualPrompt {
-    let len = grid_h * grid_w;
-    VisualPrompt {
-        hidden: embeddings.len() / len as usize,
-        embeddings,
-        spans: vec![VisualSpan {
-            pos,
-            len,
-            embed_off: 0,
-            grid_h,
-            grid_w,
-            row_stride: grid_w,
-        }],
-    }
 }
 
 /// Stateful sconv+SWA models reuse exact tails and prompt snapshots.

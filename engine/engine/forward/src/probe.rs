@@ -1,13 +1,65 @@
 //! Lowers an engine's graph under another recipe, without its runner.
 
-use crate::ranks::{Variant, Variants, bucket_ranks, graph_row_cap, pick_graph};
-use crate::{Engine, Error, Row, launch_of};
+use crate::add_frame_dim;
+use crate::recipe::ring_chunk;
+use crate::variants::{
+    Variant, Variants, bucket_ranks, graph_row_cap, pick_graph, row_bucket_capped,
+};
 use serde::Deserialize;
-use tessera_engine_hooks::{context_bucket, resolve_engine};
-use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+use tessera_engine_hooks::{Error, Row, context_bucket, resolve_engine};
+use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
-use tessera_speculate::DraftProbe;
+
+/// Single-row probe launch used when lowering a plan.
+pub const FIRST: [Row; 1] = [Row {
+    slot: 0,
+    token: 0,
+    position: 0,
+}];
+
+/// Sizes and padded counts for `rows` returning `picks`.
+pub fn launch_of(
+    rows: &[Row],
+    picks: &[u32],
+    slots: usize,
+    max_context: usize,
+    (align, cap): ((usize, usize), usize),
+) -> (Vec<(DimName, u64)>, [usize; 2]) {
+    let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
+    let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let filled = row_bucket_capped(rows.len(), align, cap);
+    // Collapse prefill tail picks {2, 3} into 4.
+    let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
+        4
+    } else {
+        picks.len()
+    };
+    let wanted = row_bucket_capped(raw_picks, align, cap).min(filled);
+    let sizes = vec![
+        (Seqs, slots as u64),
+        (Rows, filled as u64),
+        (Context, context_bucket(furthest as usize + 1, max_context)),
+        (Segments, seen.len() as u64),
+        (Picks, wanted as u64),
+        // No edit words, until a launch packs edits.
+        (EditWords, 0),
+    ];
+    (sizes, [filled, wanted])
+}
+
+/// Drafter graph, wants, dimensions and device for offline probes.
+pub struct DraftProbe<'a> {
+    pub graph: &'a Graph,
+    pub wants: Wants,
+    pub slots: usize,
+    pub context: usize,
+    pub block: usize,
+    pub cost: &'a Device,
+    pub name: String,
+}
 
 /// The launch a report lowers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -20,18 +72,13 @@ pub enum Launch {
 }
 
 /// Rows and picks that stand for a launch of `rows`.
-pub(crate) fn sample(
-    rows: usize,
-    prefill: bool,
-    slots: usize,
-    context: usize,
-) -> (Vec<Row>, Vec<u32>) {
+fn sample(rows: usize, prefill: bool, slots: usize, context: usize) -> (Vec<Row>, Vec<u32>) {
     let at = if prefill { rows } else { 1 };
     sample_at(rows, prefill, slots, context, at)
 }
 
 /// Rows and picks for `rows` reaching `at_context`.
-pub(crate) fn sample_at(
+pub fn sample_at(
     rows: usize,
     prefill: bool,
     slots: usize,
@@ -71,7 +118,7 @@ pub(crate) fn sample_at(
 }
 
 /// The engine fields that lowering reads.
-pub(crate) struct Lowering<'a> {
+pub struct Lowering<'a> {
     pub graphs: Variants<'a>,
     pub full: usize,
     pub taps: bool,
@@ -82,7 +129,7 @@ pub(crate) struct Lowering<'a> {
 
 impl Lowering<'_> {
     /// Lowers `launch` through `plans` for a report.
-    pub(crate) fn explain(&self, plans: &mut Cache, launch: Launch) -> Result<Lowered, Error> {
+    pub fn explain(&self, plans: &mut Cache, launch: Launch) -> Result<Lowered, Error> {
         let (rows, prefill) = match launch {
             Launch::Decode(rows) => (rows, false),
             Launch::Prefill(rows) => (rows, true),
@@ -93,11 +140,11 @@ impl Lowering<'_> {
             base,
             self.slots,
             self.context,
-            crate::schedule::ring_chunk(base, &self.device.knobs),
+            ring_chunk(base, &self.device.knobs),
         );
         let bctx = (bucket_ranks(self.device), cap);
         let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);
-        crate::bounded::add_frame_dim(base, &mut sizes);
+        add_frame_dim(base, &mut sizes);
         let wants = match self.taps {
             true => Wants::roles(base, self.full, &[Role::Tokens, Role::Taps]),
             false => Wants::role(base, self.full, Role::Tokens),
@@ -159,6 +206,30 @@ pub struct Probe {
 }
 
 impl Probe {
+    /// An engine's graphs and device, to lower elsewhere.
+    pub fn new(
+        (graph, owned, split, split_owned): (Graph, Variant, Variant, Variant),
+        (full, taps): (usize, bool),
+        (slots, context): (usize, usize),
+        cost: Device,
+        (name, memory): (String, u64),
+    ) -> Self {
+        Self {
+            graph,
+            owned,
+            split,
+            split_owned,
+            full,
+            taps,
+            slots,
+            context,
+            cost,
+            name,
+            memory,
+            draft: None,
+        }
+    }
+
     /// A drafter's graph and device, to lower elsewhere.
     pub fn for_draft(p: DraftProbe<'_>) -> Self {
         Self {
@@ -187,14 +258,9 @@ impl Probe {
         if let Some((wants, block)) = self.draft {
             return self.explain_draft(recipe, launch, wants, block);
         }
-        let (mut sizes, _) = launch_of(
-            &crate::retune::FIRST,
-            &[0],
-            self.slots,
-            self.context,
-            ((1, 0), usize::MAX),
-        );
-        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
+        let (mut sizes, _) =
+            launch_of(&FIRST, &[0], self.slots, self.context, ((1, 0), usize::MAX));
+        add_frame_dim(&self.graph, &mut sizes);
         let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;
         let view = Lowering {
@@ -275,25 +341,5 @@ impl Probe {
             Picked::SplitOwned => &self.split_owned,
         };
         variant.as_ref().map_or(&self.graph, |(g, _)| g)
-    }
-}
-
-impl Engine {
-    /// A copy of the graphs and device, to lower elsewhere.
-    pub fn probe(&self) -> Probe {
-        Probe {
-            graph: self.graph.clone(),
-            owned: self.owned.clone(),
-            split: self.split.clone(),
-            split_owned: self.split_owned.clone(),
-            full: self.full,
-            taps: self.taps.is_some(),
-            slots: self.slots,
-            context: self.context,
-            cost: self.device.clone(),
-            name: self.device(),
-            memory: self.memory(),
-            draft: None,
-        }
     }
 }

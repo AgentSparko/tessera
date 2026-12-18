@@ -1,60 +1,9 @@
-use crate::probe::{Launch, Picked};
-use crate::ranks::zigzag_order;
 use crate::testing::{float_weights, host_settings, loopback_links, row, two_place};
 use crate::{Engine, VisualPrompt, VisualSpan};
 use tessera_engine_comm::Transport;
+use tessera_engine_forward::probe::{Launch, Picked};
 use tessera_lower::Recipe;
 use tessera_models::hy4::{Config, PlainLatent, stepper};
-
-#[test]
-fn zigzag_balances_chunks() {
-    for (filled, chunks, ranks, page) in [(4096, 2, 4, 64), (2048, 1, 4, 64), (16, 2, 2, 8)] {
-        let (perm, inv) = zigzag_order(filled, chunks, ranks, page, 1).expect("order");
-        assert_eq!(perm.len(), filled);
-        assert_eq!(inv.len(), filled);
-        for i in 0..filled {
-            assert_eq!(perm[inv[i] as usize], i);
-            assert_eq!(inv[perm[i]] as usize, i);
-        }
-        let len = filled / chunks;
-        let per = len / ranks;
-        for c in 0..chunks {
-            let base = c * len;
-            let mut sums = Vec::with_capacity(ranks);
-            for r in 0..ranks {
-                let slice = &perm[base + r * per..base + (r + 1) * per];
-                assert!(slice.iter().all(|&i| i >= base && i < base + len));
-                assert!(slice.windows(2).all(|w| w[0] < w[1]));
-                sums.push(slice.iter().sum::<usize>());
-            }
-            assert!(sums.iter().all(|&s| s == sums[0]), "imbalanced: {sums:?}");
-        }
-    }
-    let (p2, _) = zigzag_order(16384, 1, 4, 64, 2).expect("ratio-2 order");
-    assert!(
-        p2.as_chunks::<2>()
-            .0
-            .iter()
-            .all(|c| c[0] % 2 == 0 && c[1] == c[0] + 1)
-    );
-    assert!(zigzag_order(4, 2, 2, 8, 1).is_none());
-    assert!(zigzag_order(16, 1, 1, 8, 1).is_none());
-    assert!(zigzag_order(8, 1, 4, 8, 2).is_none());
-}
-
-#[test]
-fn buckets_under_double() {
-    // A split second half starts with a real row.
-    for ranks in 1..=24 {
-        for n in 1..=4 * tessera_engine_settings::FAST_MAX_ROWS {
-            let filled = crate::ranks::row_bucket_for(n, ranks);
-            assert!(
-                n <= filled && filled < 2 * n,
-                "n={n} ranks={ranks}: {filled}"
-            );
-        }
-    }
-}
 
 type Links = Option<[tessera_engine_comm::Sockets; 2]>;
 
@@ -100,7 +49,7 @@ fn ranks_sync_visual() {
     let mut lead = open_vis(g.clone(), Some([s0, c0]), None);
     let mut alone = open_vis(g, None, None);
     let pixels = (0..2 * hidden).map(|i| if i % 2 == 0 { 2.5 } else { -1.5 });
-    let vis = crate::schedule_test::image(1, [1, 2], pixels.collect());
+    let vis = crate::testing::image(1, [1, 2], pixels.collect());
     let rows = vec![row(0, 2, 0), row(0, 9, 1), row(0, 9, 2), row(0, 4, 3)];
     lead.set_slot_visual(0, Some(vis.clone()));
     alone.set_slot_visual(0, Some(vis));
@@ -178,74 +127,6 @@ fn multimodal_mla_ranks() {
     assert!(covered.clone().all(|c| (c.0 as usize) < graph.nodes.len()));
     lead.dismiss().unwrap();
     follower.join().unwrap();
-}
-
-fn wide_glm53() -> tessera_graph::Graph {
-    let mut c = tessera_models::mla::Config::glm53_small();
-    c.stack.ffn = 512;
-    tessera_models::mla::stepper::<tessera_models::mla::RotatedMoe>(&c)
-}
-
-#[test]
-fn split_batch_overlaps_glm53() {
-    use crate::split_batch;
-    use tessera_engine_forward::HALF_ROWS;
-    use tessera_graph::{DimName, Parts, shard, trim};
-    use tessera_lower::{Cluster, Device, lower};
-    use tessera_run_device::testing::host;
-    let base = trim(&wide_glm53(), 0).unwrap();
-    let parts = Parts::even(2);
-    let mut sharded = shard(&base, &parts).unwrap().graph;
-    for node in &mut sharded.nodes {
-        if let tessera_graph::Op::Row(r) = &node.op
-            && r.0.contains(&tessera_graph::Stage::AllReduce)
-        {
-            node.numerics.get_or_insert_default().wire = Some(tessera_graph::DType::F32);
-        }
-    }
-    let split = split_batch(&sharded, 0).unwrap();
-    let device = Device::guess(&host())
-        .zoned(Cluster::two("a", "b"))
-        .ranked(vec![0, 1])
-        .as_rank(0);
-    let sizes = [
-        (DimName::Seqs, 2),
-        (DimName::Rows, 8),
-        (HALF_ROWS, 4),
-        (DimName::Context, 16),
-        (DimName::Picks, 1),
-    ];
-    let plan = lower(&split, 0, &sizes, &device).unwrap();
-    let comm_steps: Vec<usize> = (0..plan.steps.len())
-        .filter(|&i| plan.steps[i].lane == 1)
-        .collect();
-    assert!(
-        comm_steps.len() >= 4,
-        "expected >= 4 lane-1 comm steps, got {}",
-        comm_steps.len()
-    );
-    // Count lane-1 comms overlapped with independent lane-0 compute.
-    let mut overlapped = 0usize;
-    for &ci in &comm_steps {
-        let (out, rest) = (plan.steps[ci].write, &plan.steps[ci + 1..]);
-        let reads = |s: &tessera_lower::Step| {
-            s.reads
-                .iter()
-                .any(|r| r.buffer == out.buffer && r.offset == out.offset)
-        };
-        let Some(d) = rest.iter().position(reads) else {
-            continue;
-        };
-        if rest[..d].iter().filter(|s| s.lane == 0).count() >= 4 {
-            overlapped += 1;
-        }
-    }
-    // Every body comm except the final half-B join overlaps compute.
-    assert!(
-        overlapped >= 9,
-        "expected >= 9 overlapped body comms, got {overlapped} of {}",
-        comm_steps.len()
-    );
 }
 
 #[test]

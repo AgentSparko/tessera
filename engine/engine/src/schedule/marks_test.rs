@@ -76,7 +76,7 @@ fn marks_save_last() {
 fn marks_skip_images() {
     let open = small_inkling(1, 32, 59, "marks:grain=4");
     let hidden = tessera_models::inkling2::Config::small().stack.hidden as usize;
-    let image = || crate::schedule_test::image(4, [1, 2], vec![0.1; 2 * hidden]);
+    let image = || crate::testing::image(4, [1, 2], vec![0.1; 2 * hidden]);
     let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
     let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
     let mut engine = open();

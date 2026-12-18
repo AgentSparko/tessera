@@ -719,21 +719,6 @@ impl Seq {
     }
 }
 
-/// Launch row limit when `graph` uses sliding KV rings.
-pub(crate) fn ring_chunk(graph: &tessera_graph::Graph, knobs: &tessera_lower::Knobs) -> usize {
-    let cap = tessera_lower::ring_chunk_cap(knobs);
-    let any = (0..graph.kept.len() as u32)
-        .any(|i| tessera_lower::sliding_ring_with(graph, i, cap).is_some());
-    if !any {
-        return 0;
-    }
-    graph
-        .dims
-        .iter()
-        .find(|d| d.name == tessera_graph::DimName::Rows)
-        .map_or(cap, |d| (d.size.max() as usize).min(cap))
-}
-
 impl Batch<'_> {
     /// Feeds each admitted read's rows, then sends its scores.
     pub(super) fn read(&mut self) -> Result<bool, Error> {

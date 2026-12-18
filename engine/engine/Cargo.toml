@@ -42,7 +42,6 @@ tessera-mem = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 tessera-speculate = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 tessera-trace = { workspace = true }
 tessera-testkit = { workspace = true }
 

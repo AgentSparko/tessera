@@ -1,7 +1,9 @@
 //! Helpers for tests that open engines on small graphs.
 
 use crate::comm::{Sockets, Transport};
-use crate::{Batch, Engine, Event, Fair, Place, PleConfig, Recipe, Request, Row};
+use crate::{
+    Batch, Engine, Event, Fair, Place, PleConfig, Recipe, Request, Row, VisualPrompt, VisualSpan,
+};
 use std::time::Duration;
 use tessera_graph::{Graph, Parts};
 use tessera_interp::Tensor;
@@ -156,15 +158,34 @@ pub fn run_reuse(
     (toks, kept)
 }
 
-/// Submits `tokens` to `batch` and collects all events.
-pub fn batch_events(batch: &mut Batch, tokens: &[u32], max_tokens: usize) -> Vec<Event> {
+/// Submits `request` to `batch` and collects all events.
+pub fn answer(batch: &mut Batch, request: Request) -> Vec<Event> {
     let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(
-        req(tokens, max_tokens),
-        Box::new(move |e| tx.send(e).is_ok()),
-    );
+    batch.submit(request, Box::new(move |e| tx.send(e).is_ok()));
     while batch.step().unwrap() {}
     rx.try_iter().collect()
+}
+
+/// Submits `tokens` to `batch` and collects all events.
+pub fn batch_events(batch: &mut Batch, tokens: &[u32], max_tokens: usize) -> Vec<Event> {
+    answer(batch, req(tokens, max_tokens))
+}
+
+/// A one-span image at `pos` over a `[h, w]` grid.
+pub fn image(pos: u32, [grid_h, grid_w]: [u32; 2], embeddings: Vec<f32>) -> VisualPrompt {
+    let len = grid_h * grid_w;
+    VisualPrompt {
+        hidden: embeddings.len() / len as usize,
+        embeddings,
+        spans: vec![VisualSpan {
+            pos,
+            len,
+            embed_off: 0,
+            grid_h,
+            grid_w,
+            row_stride: grid_w,
+        }],
+    }
 }
 
 /// First kept prefix count reported in `events`.
