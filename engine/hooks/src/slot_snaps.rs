@@ -285,6 +285,8 @@ pub enum StateOp {
     Clear(u32, Vec<u32>),
     /// Seeds `slot`'s PLE token history with `prefix`.
     SeedPle(u32, Vec<u32>),
+    /// Hints `slot`'s next contiguous PLE chunk from `pos0`.
+    HintPle(u32, u32, Vec<u32>),
 }
 
 /// Whether every slot and snapshot id in `ops` is valid.
@@ -295,6 +297,10 @@ pub(crate) fn state_ops_in_range(ops: &[StateOp], slots: usize) -> bool {
             (d as usize) < slots && (s as usize) < slots && snap != u32::MAX
         }
         StateOp::Clear(s, _) | StateOp::SeedPle(s, _) => (s as usize) < slots,
+        StateOp::HintPle(s, pos0, ref tokens) => {
+            (s as usize) < slots
+                && u32::try_from(tokens.len()).is_ok_and(|n| n > 0 && pos0.checked_add(n).is_some())
+        }
     })
 }
 
@@ -373,6 +379,7 @@ pub(crate) fn state_op_words(ops: &[StateOp]) -> usize {
             StateOp::Restore(..) => 4,
             StateOp::Clear(_, keep) => 3 + keep.len(),
             StateOp::SeedPle(_, prefix) => 3 + prefix.len(),
+            StateOp::HintPle(_, _, tokens) => 4 + tokens.len(),
         }
     })
 }
@@ -386,6 +393,7 @@ pub(crate) fn encode_state_ops(words: &mut Writer, ops: &[StateOp]) {
             StateOp::Restore(dst, src, snap) => words.u32(1).u32(*dst).u32(*src).u32(*snap),
             StateOp::Clear(slot, keep) => words.u32(2).u32(*slot).u32s(keep),
             StateOp::SeedPle(slot, prefix) => words.u32(3).u32(*slot).u32s(prefix),
+            StateOp::HintPle(slot, pos0, tokens) => words.u32(4).u32(*slot).u32(*pos0).u32s(tokens),
         };
     }
 }
@@ -414,6 +422,7 @@ pub(crate) fn decode_state_ops(words: &mut Reader<'_>) -> Option<Vec<StateOp>> {
             1 => StateOp::Restore(words.u32()?, words.u32()?, words.u32()?),
             2 => StateOp::Clear(words.u32()?, words.u32s()?),
             3 => StateOp::SeedPle(words.u32()?, words.u32s()?),
+            4 => StateOp::HintPle(words.u32()?, words.u32()?, words.u32s()?),
             _ => return None,
         });
     }

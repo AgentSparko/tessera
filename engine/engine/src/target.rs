@@ -674,7 +674,7 @@ impl Hooks for Engine {
         Engine::has_ple(self)
     }
     fn hint_next_ple(&mut self, rows: Vec<Row>) {
-        Engine::hint_next_ple(self, rows)
+        self.hint_next_ple_at(rows, false);
     }
     fn warm_ple(&mut self, rows: Vec<Row>) {
         Engine::warm_ple(self, rows)

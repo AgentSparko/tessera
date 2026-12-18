@@ -50,6 +50,7 @@ fn state_ops_roundtrip() {
         StateOp::Restore(2, 0, 4),
         StateOp::Clear(1, vec![4, 8]),
         StateOp::SeedPle(2, vec![11, 22, 33]),
+        StateOp::HintPle(1, 16, vec![7, 8, 9]),
     ];
     let frame = encode_state_frame(5, &ops);
     assert_eq!(frame.len(), (1 + state_op_words(&ops)) * 4);
@@ -109,6 +110,9 @@ fn state_ops_roundtrip() {
         StateOp::Save(0, u32::MAX),
         StateOp::Restore(0, 0, u32::MAX),
         StateOp::SeedPle(u32::MAX, vec![1]),
+        StateOp::HintPle(u32::MAX, 0, vec![1]),
+        StateOp::HintPle(0, 0, vec![]),
+        StateOp::HintPle(0, u32::MAX, vec![1]),
     ] {
         assert!(!crate::state_ops_fit::<4>(&[bad], 4, None));
     }

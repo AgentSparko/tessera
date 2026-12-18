@@ -114,11 +114,40 @@ impl crate::Engine {
         self.ple.is_some()
     }
 
-    /// Hints the next prefill chunk for background PLE prefetch.
-    pub fn hint_next_ple(&mut self, rows: Vec<Row>) {
+    pub(crate) fn hint_next_ple_at(&mut self, rows: Vec<Row>, queue: bool) {
+        if self.ple.is_none() {
+            return;
+        }
+        if queue
+            && self.is_lead()
+            && let Some(ops) = &mut self.pending_state_ops
+        {
+            ops.retain(|op| !matches!(op, tessera_engine_hooks::StateOp::HintPle(..)));
+            if let Some(first) = rows.first()
+                && (first.slot as usize) < self.slots
+            {
+                let (slot, pos0) = (first.slot, first.position);
+                let ok = u32::try_from(rows.len()).is_ok_and(|n| {
+                    pos0.checked_add(n)
+                        .is_some_and(|e| e as usize <= self.context)
+                }) && rows
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r.slot == slot && r.position == pos0 + i as u32);
+                if ok {
+                    let tokens = rows.iter().map(|r| r.token).collect();
+                    ops.push(tessera_engine_hooks::StateOp::HintPle(slot, pos0, tokens));
+                }
+            }
+        }
         if let Some(ple) = &mut self.ple {
             ple.set_hint(rows);
         }
+    }
+
+    /// Hints the next prefill chunk for background PLE prefetch.
+    pub fn hint_next_ple(&mut self, rows: Vec<Row>) {
+        self.hint_next_ple_at(rows, true);
     }
 
     fn owned_ple_range(

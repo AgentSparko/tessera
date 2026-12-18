@@ -564,7 +564,13 @@ impl Engine {
         let check = |d, s, id| self.runner.has_state_snap(d, s, id);
         let has = (snap && stage_bytes(self.runner.plan()) > 0)
             .then_some(&check as &dyn Fn(u32, u32, u32) -> bool);
-        state_ops_fit::<N>(ops, self.slots, has)
+        let in_ctx = ops.iter().all(|o| match o {
+            StateOp::HintPle(_, p, t) => (*p as usize)
+                .checked_add(t.len())
+                .is_some_and(|e| e <= self.context),
+            _ => true,
+        });
+        (in_ctx && state_ops_fit::<N>(ops, self.slots, has))
             .then_some(())
             .ok_or(Error::RowPlace)
     }
@@ -576,6 +582,19 @@ impl Engine {
                 StateOp::Restore(d, s, id) => self.runner.restore_state(*d, *s, *id)?,
                 StateOp::Clear(s, k) => (self.runner.clear_state_snaps(*s, k), true).1,
                 StateOp::SeedPle(s, p) => (self.seed_ple_at(*s, p, false), true).1,
+                StateOp::HintPle(s, p0, toks) => {
+                    let rows = toks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &token)| Row {
+                            slot: *s,
+                            token,
+                            position: *p0 + i as u32,
+                        })
+                        .collect();
+                    self.hint_next_ple_at(rows, false);
+                    true
+                }
             };
             ok.then_some(()).ok_or(Error::RowPlace)?;
         }

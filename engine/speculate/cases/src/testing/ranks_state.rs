@@ -1,12 +1,15 @@
 //! Ranked recurrent state and PLE replay parity tests.
 
-use tessera_engine::comm::{Sockets, Transport};
+use std::sync::{Arc, Mutex};
+use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::testing::{
     batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links, ple_table,
     row, two_place,
 };
 use tessera_engine::{Batch, Engine, Error, Fair, PleStore, Row};
-use tessera_engine_hooks::{Head, Hooks, Kept, StateOp, encode_launch, encode_state_frame};
+use tessera_engine_hooks::{
+    self as hk, Head, Hooks, Kept, StateOp, encode_launch, encode_state_frame,
+};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, Wants, kept};
 use tessera_models::decoder::{Config, stepper};
@@ -14,23 +17,23 @@ use tessera_models::shared::Swiglu;
 use tessera_models::{inkling2 as ik, qwen4_exp as q4};
 use tessera_trace::Norm;
 
-fn open_pair(graph: fn() -> Graph, links: Option<[Sockets; 2]>, recipe: &Recipe) -> Engine {
+fn open_ctl(g: fn() -> Graph, l: Option<(Sockets, Box<dyn Transport>)>, r: &Recipe) -> Engine {
     let settings = Settings {
         profile: Some(1),
         ..host_settings()
     };
-    let g = graph();
+    let g = g();
     let stored = float_weights(&g, 3);
-    let mut engine = match links {
-        Some([sums, control]) => {
-            let control: Box<dyn Transport> = Box::new(control);
-            Engine::open_ranked(g, 16, (recipe, &settings), two_place(false), sums, control)
-                .unwrap()
-        }
-        None => Engine::open(g, 16, recipe, &settings).unwrap(),
+    let mut engine = match l {
+        Some((s, c)) => Engine::open_ranked(g, 16, (r, &settings), two_place(false), s, c).unwrap(),
+        None => Engine::open(g, 16, r, &settings).unwrap(),
     };
     engine.load(&stored).unwrap();
     engine
+}
+
+fn open_pair(graph: fn() -> Graph, links: Option<[Sockets; 2]>, recipe: &Recipe) -> Engine {
+    open_ctl(graph, links.map(|[s, c]| (s, Box::new(c) as _)), recipe)
 }
 
 fn with_ranks(
@@ -187,15 +190,52 @@ pub fn ranks_replay_snaps() {
         assert!(e.follow().is_ok() && peek(&mut e) && e.follow().is_ok());
         assert!(e.commit(1).is_ok() && e.follow().is_ok());
     });
-    let mut ql = open_pair(qwen, Some([s0, c0]), &r);
+    struct Tap(Sockets, Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Transport for Tap {
+        fn rank(&self) -> u32 {
+            self.0.rank()
+        }
+        fn ranks(&self) -> u32 {
+            self.0.ranks()
+        }
+        fn exchange(&mut self, m: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+            self.1.lock().unwrap().push(m.to_vec());
+            self.0.exchange(m)
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut ql = open_ctl(qwen, Some((s0, Box::new(Tap(c0, seen.clone())))), &r);
     let mut qa = open_pair(qwen, None, &r);
     ple(&mut ql);
     ple(&mut qa);
     check_reuse(&mut ql, &mut qa, 30);
+    ql.hint_next_ple(vec![row(0, 1, 1), row(0, 2, 2)]);
+    ql.hint_next_ple(vec![row(0, 9, 1), row(0, 10, 3)]);
+    ql.hint_next_ple(vec![row(0, 1, 15), row(0, 2, 16)]);
     ql.seed_ple(99, &[1]);
     ql.seed_ple(0, &[1, 3, 5]);
     qa.seed_ple(0, &[1, 3, 5]);
-    assert!(same_logits(&mut ql, &mut qa, 0, 3) && ql.dismiss().is_ok());
+    seen.lock().unwrap().clear();
+    assert!(same_logits(&mut ql, &mut qa, 0, 3));
+    ql.hint_next_ple(vec![row(0, 5, 1), row(0, 7, 2)]);
+    assert!(same_logits(&mut ql, &mut qa, 0, 4));
+    Hooks::hint_next_ple(&mut ql, vec![row(0, 7, 2)]);
+    assert!(same_logits(&mut ql, &mut qa, 0, 5));
+    ql.hint_next_ple(vec![row(0, 9, 3)]);
+    assert!(ql.dismiss().is_ok());
+    let mut got = Vec::new();
+    for b in seen.lock().unwrap().drain(..) {
+        if let Some(l) = b.strip_prefix(&[0; 4]).and_then(hk::decode_launch) {
+            got.push((0u8, l.state_ops));
+        } else if let Some(r) = b.strip_prefix(&[6, 0, 0, 0]) {
+            got.push((6u8, hk::decode_state_frame(r).unwrap()));
+        }
+    }
+    let hp = got[0].1.iter().any(|o| matches!(o, StateOp::HintPle(..)));
+    assert!(got[0].0 == 0 && !hp && got[0].1.contains(&StateOp::SeedPle(0, vec![1, 3, 5])));
+    let h1 = StateOp::HintPle(0, 1, vec![5, 7]);
+    let h2 = StateOp::HintPle(0, 3, vec![9]);
+    assert_eq!(got[1..], [(0, vec![h1]), (0, vec![]), (6, vec![h2])]);
     assert!(peek(&mut ql) && peek(&mut qa) && save(&mut ql, &mut qa, true));
     assert!(
         is_wire(ql.commit(1))
@@ -218,6 +258,7 @@ pub fn ranks_replay_snaps() {
     assert!(is_wire(pl.grow_kept(&mut k, &z)) && k.pages(0).is_none_or(<[u32]>::is_empty));
 
     let (n, c) = (Wants::NONE, StateOp::Clear(0, vec![]));
+    let oob = StateOp::HintPle(0, 15, vec![1, 2]);
     let [[_, s1], [mut c0, c1]] = loopback_links();
     let enc = |h, o: &[StateOp]| [vec![0; 4], encode_launch(&z, &[0], &h, n, &[], &[], o)].concat();
     let bads = [
@@ -225,13 +266,20 @@ pub fn ranks_replay_snaps() {
         vec![6, 0, 0, 0, 1, 0, 0, 0, 99, 0, 0, 0],
         enc(Head::Full(Some(vec![])), std::slice::from_ref(&c)),
         enc(Head::Full(None), &[c.clone(), StateOp::Restore(1, 0, 6)]),
-        encode_state_frame(6, &[c, StateOp::Restore(1, 0, 4)]),
+        encode_state_frame(6, &[c.clone(), StateOp::Restore(1, 0, 4)]),
+        enc(Head::Full(None), &[c.clone(), oob.clone()]),
+        encode_state_frame(6, &[c, oob]),
     ];
     let bad_f = std::thread::spawn(move || {
         let mut e = open_pair(ink, Some([s1, c1]), &Recipe::default());
         assert!(Hooks::copy_state(&mut e, 0, 4, true).unwrap());
-        for i in 0..5 {
-            assert!(is_wire(e.heed()) == (i < 2) && Hooks::restore_state(&mut e, 0, 0, 4).unwrap());
+        for i in 0..7 {
+            let r = e.heed();
+            assert!(match i {
+                5.. => matches!(r, Err(Error::RowPlace)),
+                _ => is_wire(r) == (i < 2),
+            });
+            assert!(Hooks::restore_state(&mut e, 0, 0, 4).unwrap());
         }
     });
     assert!(bads.iter().all(|b| c0.exchange(b).is_ok()) && bad_f.join().is_ok());
