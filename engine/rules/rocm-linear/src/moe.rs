@@ -736,18 +736,19 @@ fn pick_group_launches(g: &RocmPickGroup, step: &Step) -> Vec<Launch> {
 }
 
 /// Groups routed rows into tiles of `bm` rows.
-pub(crate) fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
+pub(crate) fn group_draft_raw(rows: usize, count: usize, first: usize, ids: T, bm: usize) -> Draft {
     let group = RocmPickGroup {
-        rows: site.rows,
-        count: site.count,
-        first: site.first,
+        rows,
+        count,
+        first,
         bm,
     };
-    Draft::new(
-        group,
-        [Read::Node(ids)],
-        meta_len(site.rows, site.count, bm),
-    )
+    Draft::new(group, [Read::Node(ids)], meta_len(rows, count, bm))
+}
+
+/// Groups coded site rows into `bm`-row tiles.
+pub(crate) fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
+    group_draft_raw(site.rows, site.count, site.first, ids, bm)
 }
 
 /// Grouped prefill tile height, if the grouped path fits.

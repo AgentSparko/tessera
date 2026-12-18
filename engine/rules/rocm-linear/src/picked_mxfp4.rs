@@ -1,5 +1,6 @@
 //! RDNA 3/3.5/4 wave-cooperative picked MXFP4 decode kernels.
 
+use crate::moe::{MAX_GROUP_EXPERTS, group_draft_raw, max_pick_tiles, meta_len};
 use crate::plan_target;
 use tessera_cuda_rocm_trellis::match_mix;
 use tessera_device::{cuda_prefixed, form_bf16, io_defs, rocm_rule};
@@ -8,11 +9,13 @@ use tessera_linear::io::{rocm_needs, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites::{Coded, Matmul};
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
 const SRC: &str = include_str!("picked_mxfp4.cu");
 const SMEM_U32: usize = 140;
+const PF_BM: usize = 16;
+const PF_SMEM: usize = (2 * (16 * 32 + 64 * 32) * 2) + (32 * 4);
 
 tessera_device::device_module!(pub(crate) rocm_mx4_source = Rocm("rocm_picked_mxfp4.kernel", SRC));
 
@@ -26,6 +29,9 @@ tessera_kernel_registry::knob_table! {
     nt = 1, chip "gfx1151";
     waves_per_eu, knob 1..=16, unset;
     waves_per_eu = 8, chip "gfx1151";
+    pf_min_rows = 64, knob 16..=65535;
+    pf_min_picks_x10 = 10, knob 0..=1000;
+    pf_waves_per_eu, knob 1..=16, unset;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +40,7 @@ enum Mx4Kind {
     R2,
     R4,
     Nar4,
+    Pf,
 }
 
 impl Mx4Kind {
@@ -54,17 +61,19 @@ impl Mx4Kind {
             Self::R2 => (2, 64),
             Self::R4 => (4, 64),
             Self::Nar4 => (1, 128),
+            Self::Pf => (4, 128),
         };
-        let smem = if self == Self::Nar4 {
-            (4 * SMEM_U32 + 4) * 4
-        } else {
-            (2 * SMEM_U32 + usize::from(mix)) * 4
+        let smem = match self {
+            Self::Pf => PF_SMEM,
+            Self::Nar4 => (4 * SMEM_U32 + 4) * 4,
+            _ => (2 * SMEM_U32 + usize::from(mix)) * 4,
         };
         let (entry, id) = match (mix, self) {
             (false, Self::R1) => ("rocm_mx4_r1", 1),
             (false, Self::R2) => ("rocm_mx4_r2", 2),
             (false, Self::R4) => ("rocm_mx4_r4", 3),
             (false, Self::Nar4) => ("rocm_mx4_nar4", 4),
+            (false, Self::Pf) => ("rocm_mx4_pf", 8),
             (true, Self::R1) => ("rocm_mx4_mix_r1", 5),
             (true, Self::R4) => ("rocm_mx4_mix_r4", 7),
             (true, _) => ("rocm_mx4_mix_r2", 6),
@@ -78,23 +87,24 @@ impl Mx4Kind {
             Self::R1 => n.div_ceil(2),
             Self::R2 => n.div_ceil(4),
             Self::R4 => n.div_ceil(8),
+            Self::Pf => n.div_ceil(64),
         }
     }
 }
 
-/// RDNA 3/3.5/4 wave-cooperative picked MXFP4 decode kernel.
+/// RDNA 3/3.5/4 wave-cooperative picked MXFP4 decode and grouped prefill kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.k_top > 0 { "rocm_picked_mxfp4_mix" } else { "rocm_picked_mxfp4" },
+    name = if self.kind == Mx4Kind::Pf { "rocm_picked_mxfp4_pf" } else if self.k_top > 0 { "rocm_picked_mxfp4_mix" } else { "rocm_picked_mxfp4" },
     sizes = [self.dims[0], self.dims[1], self.dims[2], self.k_top],
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = mx4_accepts,
     emits = x_accepts(self.io[1], form),
-    needs = { let (_, th, smem, _, _) = self.kind.meta(self.k_top > 0); rocm_needs(smem, th, false) },
+    needs = { let (_, th, smem, _, _) = self.kind.meta(self.k_top > 0); rocm_needs(smem, th, self.kind == Mx4Kind::Pf) },
     order = Order::PerConfig,
     source = mx4_source(self),
     launches = mx4_launches,
-    shape = Shape::grid((self.kind.across(self.dims[1]), self.dims[0]), self.kind.meta(false).1),
+    shape = Shape::grid((self.kind.across(self.dims[1]), if self.kind == Mx4Kind::Pf { max_pick_tiles(self.dims[0], self.pick[0], PF_BM) } else { self.dims[0] }), self.kind.meta(false).1),
     load = mx4_load,
     load_key = load_key((
         self.kind, self.dims, self.pick, self.k_top, self.io,
@@ -119,7 +129,7 @@ fn mx4_accepts(k: &RocmPickedMx4, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts(k.io[0], form),
         1 => form.name() == k.form.name(),
-        2 => form.name() == "u32",
+        2 => form.name() == if k.kind == Mx4Kind::Pf { "f32" } else { "u32" },
         3 if k.k_top > 0 => x_accepts(k.io[2], form),
         _ => false,
     }
@@ -144,20 +154,29 @@ fn mx4_source(k: &RocmPickedMx4) -> Source {
         k.clamp_bits as usize,
     );
     push(k.io[3], "MID_BF16", 1);
-    let depth = k.dims[2];
-    push(depth < 1024, "MX4_NO_MAIN", 1);
-    push(depth.is_multiple_of(512), "MX4_K512", 1);
-    if depth.is_multiple_of(1024) {
-        push(true, "MX4_K1024", 1);
-    } else {
-        push((depth & 1023) <= 928, "MX4_SMALL_TAIL", 1);
-        push(depth.is_multiple_of(256), "MX4_K256", 1);
+    if k.kind != Mx4Kind::Pf {
+        let depth = k.dims[2];
+        push(depth < 1024, "MX4_NO_MAIN", 1);
+        push(depth.is_multiple_of(512), "MX4_K512", 1);
+        if depth.is_multiple_of(1024) {
+            push(true, "MX4_K1024", 1);
+        } else {
+            push((depth & 1023) <= 928, "MX4_SMALL_TAIL", 1);
+            push(depth.is_multiple_of(256), "MX4_K256", 1);
+        }
     }
     Source::rocm(cuda_prefixed(rocm_mx4_source(), defs), entry)
 }
 
 fn mx4_launches(k: &RocmPickedMx4, step: &Step) -> Vec<Launch> {
     let shape = k.shape().expect("a grid");
+    if k.kind == Mx4Kind::Pf {
+        let mt = max_pick_tiles(k.dims[0], k.pick[0], PF_BM);
+        let counts = [
+            k.dims[1], k.dims[2], k.pick[0], k.pick[1], k.pick[2], k.pick[3], mt,
+        ];
+        return vec![Launch::plain(step, &counts, shape)];
+    }
     let counts = [
         k.dims[1], k.dims[2], k.pick[0], k.pick[1], k.pick[2], k.pick[3], k.pick[4],
     ];
@@ -181,10 +200,26 @@ fn mx4_load(k: &RocmPickedMx4, _: usize) -> Option<Load> {
     let [rows, n, depth] = k.dims;
     let (rn, th, smem, _, _) = k.kind.meta(k.k_top > 0);
     let rnf = rn as f64;
+    let pf = k.kind == Mx4Kind::Pf;
+    let tiles = if pf {
+        max_pick_tiles(rows, k.pick[0], PF_BM)
+    } else {
+        rows
+    };
+    let w_tiles = if pf {
+        let passes = rows.div_ceil(k.pick[0].max(1)).div_ceil(PF_BM);
+        tiles.min(k.pick[0].saturating_mul(passes).max(1))
+    } else {
+        rows
+    };
     let mut reads = vec![
-        k.form.bytes(rows * n * depth) as f64,
+        k.form.bytes(w_tiles * n * depth) as f64,
         (if k.io[0] { 2 } else { 4 } * (rows / k.pick[3]) * depth) as f64,
-        (4 * rows) as f64,
+        (4 * if pf {
+            meta_len(rows, k.pick[0], PF_BM)
+        } else {
+            rows
+        }) as f64,
     ];
     if k.k_top > 0 {
         reads.push((if k.io[2] { 2 } else { 4 } * rows) as f64);
@@ -195,11 +230,10 @@ fn mx4_load(k: &RocmPickedMx4, _: usize) -> Option<Load> {
     } else {
         1024.0
     };
-    Some(Load {
-        threads: k.kind.across(n) * rows * th,
-        group: th,
-        trips: (depth as f64 / step_k).max(1.0),
-        trip: Ops {
+    let trip = if pf {
+        Ops::default()
+    } else {
+        Ops {
             float: 24.0 * rnf,
             int: 20.0 * rnf,
             loads: 1.5 * rnf,
@@ -209,7 +243,13 @@ fn mx4_load(k: &RocmPickedMx4, _: usize) -> Option<Load> {
             held: 32.0,
             e2m1: 32.0 * rnf,
             ..Ops::default()
-        },
+        }
+    };
+    Some(Load {
+        threads: k.kind.across(n) * tiles * th,
+        group: th,
+        trips: (depth as f64 / step_k).max(1.0),
+        trip,
         reads,
         written: (if k.io[1] { 2 } else { 4 } * out_rows * n) as f64,
         flight: 1024.0,
@@ -298,8 +338,13 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let (s, ids, pick, x_rows, x_bf) = check_site(tree, mat)?;
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let use_pf = s.m >= tune.pf_min_rows()
+        && pick[0] <= MAX_GROUP_EXPERTS
+        && s.m.saturating_mul(10) >= pick[0].saturating_mul(tune.pf_min_picks_x10());
     let (kind, k_top) = match mix {
-        Some((toks, kt, od, _)) if s.m == toks * kt && s.n == od && s.m <= tune.mix_max_rows() => {
+        Some((toks, kt, od, _))
+            if !use_pf && s.m == toks * kt && s.n == od && s.m <= tune.mix_max_rows() =>
+        {
             (Mx4Kind::pick_cols(tune.tile_mode(), s.n, s.k), kt)
         }
         Some(_) => return None,
@@ -307,7 +352,9 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             if tree.elements(at) != s.m.checked_mul(s.n)? {
                 return None;
             }
-            let k = if s.n <= tune.narrow_max_n() && s.k >= 2048 && s.m <= tune.narrow_max_rows() {
+            let k = if use_pf {
+                Mx4Kind::Pf
+            } else if s.n <= tune.narrow_max_n() && s.k >= 2048 && s.m <= tune.narrow_max_rows() {
                 Mx4Kind::Nar4
             } else {
                 Mx4Kind::pick_cols(tune.tile_mode(), s.n, s.k)
@@ -326,9 +373,23 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         relu2,
         clamp_bits,
         nt: tune.nt() != 0,
-        waves: tune.waves_per_eu(),
+        waves: if kind == Mx4Kind::Pf {
+            tune.pf_waves_per_eu()
+        } else {
+            tune.waves_per_eu()
+        },
         form: s.form,
     };
+    if kind == Mx4Kind::Pf {
+        return Some(vec![
+            group_draft_raw(s.m, pick[0], pick[4], ids, PF_BM),
+            Draft::new(
+                k,
+                [Read::Node(s.x), Read::Node(s.w), Read::Draft(0)],
+                s.m * s.n,
+            ),
+        ]);
+    }
     let draft = match mix {
         Some((toks, _, _, w_t)) => Draft::new(k, [s.x, s.w, ids, w_t], toks * s.n)
             .scratch(s.m * s.n)

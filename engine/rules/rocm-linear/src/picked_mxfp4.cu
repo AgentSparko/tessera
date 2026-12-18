@@ -256,6 +256,102 @@ MX4_MIX_DEF(rocm_mx4_mix_r2, 2u)
 #if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 7
 MX4_MIX_DEF(rocm_mx4_mix_r4, 4u)
 #endif
+#if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 8
+namespace {
+TESSERA_FN uint4 mx4_deq8_bf16(u32 q, float sc) {
+    f16x2 h04 = mx4_nib2(q), h15 = mx4_nib2(q >> 4u), h26 = mx4_nib2(q >> 8u), h37 = mx4_nib2(q >> 12u);
+    return make_uint4(prim::to_bf16x2(float(h04[0]) * sc, float(h15[0]) * sc),
+                      prim::to_bf16x2(float(h26[0]) * sc, float(h37[0]) * sc),
+                      prim::to_bf16x2(float(h04[1]) * sc, float(h15[1]) * sc),
+                      prim::to_bf16x2(float(h26[1]) * sc, float(h37[1]) * sc));
+}
+TESSERA_FN void mx4_pf_fetch(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
+                             const u32 s_xrows[16], u32 nr, u32 n, u32 k, u32 c0, u64 w_row0,
+                             u64 row_bytes, u32 g, u32 tid, float4& xv, u8& eb, u64& q01) {
+    u32 xr = tid >> 3u, xc = (tid & 7u) << 2u;
+    xv = (xr < nr) ? mma::load_x4(x + u64(s_xrows[xr]) * u64(k) + u64(g << 5u) + u64(xc))
+                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    u32 cl = tid >> 1u, half = tid & 1u;
+    if (c0 + cl < n) {
+        u64 bo = (w_row0 + u64(cl)) * row_bytes + u64(g) * 17ull;
+        eb = w[bo];
+        __builtin_memcpy(&q01, w + bo + 1ull + u64(half) * 8ull, 8u);
+    } else {
+        eb = 0u;
+        q01 = 0ull;
+    }
+}
+TESSERA_FN void mx4_pf_stage(short s_x[16][32], short s_w[64][32], u32 tid, float4 xv, u8 eb, u64 q01) {
+    u32 xr = tid >> 3u, xc = (tid & 7u) << 2u;
+    *reinterpret_cast<uint2*>(&s_x[xr][xc ^ ((xr & 3u) << 3u)]) =
+        make_uint2(prim::to_bf16x2(xv.x, xv.y), prim::to_bf16x2(xv.z, xv.w));
+    u32 cl = tid >> 1u, half = tid & 1u, sw = (cl & 3u) << 3u, k0 = half << 4u;
+    float sc = __uint_as_float(u32(eb) << 23u);
+    *reinterpret_cast<uint4*>(&s_w[cl][k0 ^ sw]) = mx4_deq8_bf16(u32(q01), sc);
+    *reinterpret_cast<uint4*>(&s_w[cl][(k0 + 8u) ^ sw]) = mx4_deq8_bf16(u32(q01 >> 32u), sc);
+}
+}  // namespace
+extern "C" __global__ MX4_BOUNDS(128) void rocm_mx4_pf(
+    const mma::x_t* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ meta,
+    mma::y_t* __restrict__ out, u32 n, u32 k, u32 count, u32 stride, u32 offset, u32 repeat,
+    u32 max_tiles) {
+    alignas(16) __shared__ short s_x[2][16][32];
+    alignas(16) __shared__ short s_w[2][64][32];
+    __shared__ u32 s_rows[16], s_xrows[16];
+    u32 tile = blockIdx.y;
+    if (tile >= meta[0]) return;
+    const u32* tiles = meta + 2u;
+    const u32* order = tiles + 4u * max_tiles;
+    u32 e = tiles[4u * tile], off = tiles[4u * tile + 1u], nr = tiles[4u * tile + 2u];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, c0 = blockIdx.x << 6u;
+    if (tid < nr) {
+        u32 r = order[off + tid];
+        s_rows[tid] = r;
+        s_xrows[tid] = (repeat == 1u) ? r : (r / repeat);
+    }
+    prim::lds_barrier();
+    if (e >= count) {
+        for (u32 idx = tid; idx < nr * 64u; idx += 128u) {
+            u32 r = idx >> 6u, cl = idx & 63u;
+            if (c0 + cl < n) mma::store_y(out, u64(s_rows[r]) * u64(n) + u64(c0 + cl), 0.0f);
+        }
+        return;
+    }
+    u64 row_bytes = u64(k >> 5u) * 17ull;
+    u64 w_row0 = u64(e) * u64(stride) + u64(offset) + u64(c0);
+    u32 chunks = k >> 5u, sw = (lane & 3u) << 3u;
+    prim::wmma_f32 acc[1][1] = {{{0, 0, 0, 0, 0, 0, 0, 0}}};
+    float4 xv;
+    u8 eb;
+    u64 q01;
+    mx4_pf_fetch(x, w, s_xrows, nr, n, k, c0, w_row0, row_bytes, 0u, tid, xv, eb, q01);
+    mx4_pf_stage(s_x[0], s_w[0], tid, xv, eb, q01);
+    prim::lds_barrier();
+    for (u32 g = 0u; g < chunks; g++) {
+        u32 cur = g & 1u, nxt = cur ^ 1u;
+        if (g + 1u < chunks) {
+            mx4_pf_fetch(x, w, s_xrows, nr, n, k, c0, w_row0, row_bytes, g + 1u, tid, xv, eb, q01);
+        }
+#if defined(__GFX11__) || defined(__GFX12__)
+        prim::wmma_kstep<1u, 1u, false>(s_x[cur], s_w[cur], 0u, warp, lane, sw, 0u, acc);
+        prim::wmma_kstep<1u, 1u, false>(s_x[cur], s_w[cur], 0u, warp, lane, sw, 16u, acc);
+#endif
+        if (g + 1u < chunks) {
+            mx4_pf_stage(s_x[nxt], s_w[nxt], tid, xv, eb, q01);
+            prim::lds_barrier();
+        }
+    }
+    u32 col = c0 + warp * 16u + (lane & 15u);
+    if (col < n) {
+        u32 half_r = lane >> 4u;
+#pragma unroll
+        for (u32 el = 0u; el < 8u; el++) {
+            u32 r = prim::wmma_row(half_r, el);
+            if (r < nr) mma::store_y(out, u64(s_rows[r]) * u64(n) + u64(col), mx4_finish(acc[0][0][el]));
+        }
+    }
+}
+#endif
 #undef MX4_MIX_DEF
 #undef MX4_DIR_DEF
 #endif
