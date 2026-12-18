@@ -1,5 +1,16 @@
 //! Multi-slot runner for step graphs with kept state.
 
+pub mod bounded_compact;
+#[cfg(test)]
+mod bounded_compact_test;
+mod bounded_io;
+#[cfg(test)]
+mod bounded_io_test;
+pub mod bounded_kv;
+#[cfg(test)]
+mod bounded_kv_test;
+mod bounded_pool;
+mod live;
 mod lower;
 #[cfg(test)]
 mod lower_test;
@@ -15,6 +26,10 @@ mod split;
 mod step_graph_test;
 pub mod variants;
 
+pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
+pub use bounded_io::{chunk_picks, global_kept_bytes};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
+pub use live::{Live, LiveMark};
 pub use lower::Lower;
 pub use model::{Model, ModelInput};
 pub use offload::diffusers_offload;

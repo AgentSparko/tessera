@@ -5,7 +5,7 @@ use crate::kept::{ExactAdopt, SnapTrack};
 use crate::sample::{Sampler, Target};
 use crate::{Allowed, Error, Event, Hooks, Reason, Request, Row, Sink};
 use std::collections::VecDeque;
-use tessera_engine_hooks::{Live, LiveMark};
+use tessera_engine_forward::{Live, LiveMark};
 
 /// A live sequence: its slot, and which one held it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,8 +1,10 @@
 //! Unit tests for fast merge exactness and parallel compaction parity.
 
-use crate::bounded_compact::{BoundedState, HeadPool, dot_f32, merge_head_loaded};
-use crate::bounded_io_test::{CAP, fixture, lcg_vec, runner, same};
-use crate::bounded_kv::{BoundedKvConfig, BoundedKvMode, RopeSpec};
+use crate::bounded_compact::{HeadPool, dot_f32, merge_head_loaded};
+use crate::bounded_io_test::{
+    CAP, fill_frame, fixture, lcg_vec, rope, runner, same, small_cfg, states,
+};
+use crate::bounded_kv::{BoundedKvConfig, BoundedKvMode};
 use tessera_graph::{Pairs, Role};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_testkit::max_abs_diff;
@@ -11,16 +13,14 @@ use tessera_testkit::max_abs_diff;
 fn merge_head_exact() {
     let (m_sz, h, d) = (128usize, 64usize, 64usize);
     for (r_nbr, gate) in [(4usize, None), (8usize, Some(0.15f32))] {
-        let mut cfg = BoundedKvConfig::default();
-        (
-            cfg.sinks,
-            cfg.merged,
-            cfg.window,
-            cfg.slack,
-            cfg.r_nbr,
-            cfg.weight_penalty,
-            cfg.cos_norm_gate,
-        ) = (64, m_sz, 64, h, r_nbr, 0.05, gate);
+        let cfg = BoundedKvConfig {
+            merged: m_sz,
+            slack: h,
+            r_nbr,
+            weight_penalty: 0.05,
+            cos_norm_gate: gate,
+            ..small_cfg(BoundedKvMode::Merge)
+        };
         let mut fast = HeadPool::new(m_sz, d, d);
         (fast.keys, fast.vals) = (lcg_vec(1, m_sz * d), lcg_vec(2, m_sz * d));
         fast.pos_true = (0..m_sz).map(|i| (64 + i) as f32).collect();
@@ -118,20 +118,11 @@ fn merge_head_exact() {
 
 #[test]
 fn parallel_serial_exact() {
-    let c_max = CAP;
-    let mk_rope = |width, turned, theta, pairs| RopeSpec {
-        offset: 0,
-        width,
-        turned,
-        theta,
-        pairs,
-        mrope: None,
-    };
     let ropes = [
-        mk_rope(16, 8, 1e4, Pairs::Halves),
-        mk_rope(8, 4, 1e7, Pairs::Halves),
-        mk_rope(16, 4, 1e6, Pairs::Halves),
-        mk_rope(16, 8, 5e5, Pairs::Adjacent),
+        rope(16, 8, 1e4, Pairs::Halves),
+        rope(8, 4, 1e7, Pairs::Halves),
+        rope(16, 4, 1e6, Pairs::Halves),
+        rope(16, 8, 5e5, Pairs::Adjacent),
     ];
     type Case = (BoundedKvMode, &'static dyn Load, bool, f32, Option<f32>);
     let cases: [Case; 5] = [
@@ -142,17 +133,12 @@ fn parallel_serial_exact() {
         (BoundedKvMode::Merge, FP8_FORM, false, 0.0, None),
     ];
     for (mode, form, mapped, wp, gate) in cases {
-        let (plan, mut bplan) = fixture(mode, form, c_max, 4, 16, &ropes);
+        let (plan, mut bplan) = fixture(mode, form, CAP, 4, 16, &ropes);
         (bplan.config.weight_penalty, bplan.config.cos_norm_gate) = (wp, gate);
         let (mut r_ser, mut r_par) = (runner(&plan, mapped).0, runner(&plan, mapped).0);
-        let (mut s_ser, mut s_par) = (
-            BoundedState::new(bplan.clone(), 1),
-            BoundedState::new(bplan, 1),
-        );
+        let (mut s_ser, mut s_par) = states(bplan);
         for round in 0..2usize {
-            for s in [&mut s_ser, &mut s_par] {
-                (s.slots[0].t_frame, s.slots[0].t_true) = (c_max, c_max + round * 64);
-            }
+            fill_frame([&mut s_ser, &mut s_par], round);
             s_ser.compact_slot_with(r_ser.as_mut(), 0, 1).unwrap();
             s_par
                 .compact_slot_with(r_par.as_mut(), 0, usize::MAX)
@@ -166,7 +152,7 @@ fn parallel_serial_exact() {
             zcfg.bias_scale = 0.0;
             assert!(zcfg.validate().is_ok());
             s_ser.plan.config.bias_scale = 0.0;
-            s_ser.slots[0].t_frame = c_max;
+            s_ser.slots[0].t_frame = CAP;
             s_ser.compact_slot_with(r_ser.as_mut(), 0, 1).unwrap();
             let sb = s_ser.feed_port(Role::SlotBias, 1, 1, None).unwrap();
             assert!(sb.floats().unwrap().iter().all(|&v| v == 0.0));
@@ -178,25 +164,13 @@ fn parallel_serial_exact() {
 fn nvme_pool_exact() {
     let dir = tessera_testkit::scratch(&format!("bkv_pool_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let ropes = [RopeSpec {
-        offset: 0,
-        width: 16,
-        turned: 8,
-        theta: 1e4,
-        pairs: Pairs::Halves,
-        mrope: None,
-    }];
+    let ropes = [rope(16, 8, 1e4, Pairs::Halves)];
     let (plan, bplan) = fixture(BoundedKvMode::Merge, F32_FORM, CAP, 1, 16, &ropes);
     let (mut r_mem, mut r_nvme) = (runner(&plan, true).0, runner(&plan, true).0);
-    let (mut s_mem, mut s_nvme) = (
-        BoundedState::new(bplan.clone(), 1),
-        BoundedState::new(bplan, 1),
-    );
+    let (mut s_mem, mut s_nvme) = states(bplan);
     s_nvme.set_pool_dir(dir.clone()).unwrap();
     for round in 0..3usize {
-        for s in [&mut s_mem, &mut s_nvme] {
-            (s.slots[0].t_frame, s.slots[0].t_true) = (CAP, CAP + round * 64);
-        }
+        fill_frame([&mut s_mem, &mut s_nvme], round);
         s_mem.compact_slot_with(r_mem.as_mut(), 0, 1).unwrap();
         s_nvme.compact_slot_with(r_nvme.as_mut(), 0, 1).unwrap();
         same(r_mem.as_ref(), r_nvme.as_ref(), &s_mem, &s_nvme);

@@ -1,6 +1,5 @@
 //! Periodic KV compaction and runtime bounded-frame state.
 
-use crate::Error;
 use crate::bounded_io::{
     KvMeta, RopeTables, apply_rope, decode_row, encode_row, fill_merged_k, for_each_parallel,
     kv_slot, phys_row, read_table, rotate_k_raw, shift_k_mapped, shift_v_mapped,
@@ -13,6 +12,7 @@ use crate::bounded_pool::{load_slot_pools, release_slot_pools, save_slot_pools};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Instant;
+use tessera_engine_hooks::Error;
 use tessera_graph::{DType, DimName, Graph, Role};
 use tessera_host::ops::{dot_f32 as simd_dot_f32, mix_f32};
 use tessera_interp::Tensor;

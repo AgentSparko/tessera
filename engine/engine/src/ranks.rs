@@ -42,7 +42,7 @@ impl Engine {
         place: Place,
         sums: T,
         control: Box<dyn Transport>,
-        bounded: hooks::BoundedKvConfig,
+        bounded: crate::BoundedKvConfig,
     ) -> Result<Self, Error> {
         Self::open_ranked_with(graph, context, at, place, sums, control, Some(bounded))
     }
@@ -54,7 +54,7 @@ impl Engine {
         mut place: Place,
         sums: T,
         control: Box<dyn Transport>,
-        bounded: Option<hooks::BoundedKvConfig>,
+        bounded: Option<crate::BoundedKvConfig>,
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         let grid = place.grid.take();

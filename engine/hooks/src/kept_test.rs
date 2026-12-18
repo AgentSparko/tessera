@@ -4,11 +4,7 @@ use crate::lanes::Lanes;
 use tessera_kv::Move;
 
 fn row(slot: u32, pos: u32) -> Row {
-    Row {
-        slot,
-        token: pos,
-        position: pos,
-    }
+    crate::ple_test::row(slot, pos, pos)
 }
 
 fn rows(slot: u32, at: std::ops::Range<u32>) -> Vec<Row> {

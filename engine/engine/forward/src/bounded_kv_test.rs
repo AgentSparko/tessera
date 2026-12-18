@@ -2,38 +2,24 @@
 
 use crate::bounded_compact::BoundedState;
 use crate::bounded_io::{decode_row, encode_row};
+use crate::bounded_io_test::{rope, small_cfg};
 use crate::bounded_kv::{
     BoundedKvConfig, BoundedKvMode, BoundedKvPlan, FRAME_CONTEXT, RopeSpec, apply_bounded_kv,
 };
 use tessera_graph::{DType, E4M3, Op, Pairs, Role};
-use tessera_models::decoder::{self, Scales};
+use tessera_models::decoder;
 use tessera_models::gemma4;
 use tessera_models::qwen4_exp::{self, DenseMlp, Index, RotatedMoe};
 use tessera_models::qwen35::Mixing::{Full, Linear};
 use tessera_models::shared::{Stack, Swiglu};
 use tessera_testkit::max_abs_diff;
 
-fn tiny_cfg() -> BoundedKvConfig {
-    BoundedKvConfig {
-        mode: BoundedKvMode::Merge,
-        sinks: 64,
-        merged: 64,
-        window: 64,
-        slack: 64,
-        ..BoundedKvConfig::default()
-    }
-}
-
 /// Gate 0(a): RoPE round-trip and shift across three families.
 #[test]
 fn rope_roundtrip_families() {
     let mk = |width, turned, theta, mrope| RopeSpec {
-        offset: 0,
-        width,
-        turned,
-        theta,
-        pairs: Pairs::Halves,
         mrope,
+        ..rope(width, turned, theta, Pairs::Halves)
     };
     let specs = [
         ("full", 128, mk(128, 64, 5e5, None)),
@@ -68,19 +54,13 @@ fn rope_roundtrip_families() {
 /// Gate 0: Rewrite discovers global layers, RoPE, and QSA bypass.
 #[test]
 fn rewrite_three_families() {
-    let cfg = tiny_cfg();
+    let cfg = small_cfg(BoundedKvMode::Merge);
     let mut stack = Stack::small(256, 64, 256);
     (stack.max_seqs, stack.max_context, stack.layers, stack.heads) = (1, 1024, 2, 4);
     let dcfg = decoder::Config {
         stack,
         kv_heads: 2,
-        rope_theta: 1e4,
-        rope_scale: None,
-        eps: 1e-6,
-        experts: 0,
-        top_k: 0,
-        scales: Scales::default(),
-        tied: false,
+        ..decoder::Config::qwen2_small()
     };
     let mut dg = decoder::stepper::<(), Swiglu<tessera_trace::Linear>>(&dcfg);
     let dp = apply_bounded_kv(&mut dg, &cfg).unwrap();
@@ -171,14 +151,7 @@ fn fp8_roundtrip() {
 #[test]
 fn chunk_cap_alignment() {
     let trace = |cfg: BoundedKvConfig, total: usize, chunk: usize| -> Vec<usize> {
-        let plan = BoundedKvPlan {
-            config: cfg,
-            layers: Vec::new(),
-            total_bias_heads: 0,
-            qsa_bypassed: 0,
-            uses_mrope: false,
-        };
-        let mut st = BoundedState::new(plan, 1);
+        let mut st = BoundedState::new(BoundedKvPlan::empty(cfg), 1);
         let (c_max, c_keep) = (cfg.c_max(), cfg.c_keep());
         let (mut off, mut steps) = (0usize, Vec::new());
         while off < total {

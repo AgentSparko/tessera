@@ -8,50 +8,53 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tessera_graph::{Pairs, Role};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, U32_FORM};
 use tessera_lower::{KeptInfo, Plan, Slot};
-use tessera_mem::{Backing, Buffer};
+use tessera_mem::Buffer;
 use tessera_run::{Held, Run};
+use tessera_testkit::TestBuf;
 
 pub(super) fn lcg_vec(x: u64, len: usize) -> Vec<f32> {
     let mut noise = tessera_testkit::Noise(x);
     (0..len).map(|_| noise.draw()).collect()
 }
 
-struct CountBuf {
-    bytes: Vec<u8>,
-    mapped: bool,
-    dl: Arc<AtomicUsize>,
-    ul: Arc<AtomicUsize>,
-}
-
-impl Backing for CountBuf {
-    fn bytes(&self) -> usize {
-        self.bytes.len()
-    }
-    fn mapped(&self) -> Option<&[u8]> {
-        self.mapped.then_some(&self.bytes)
-    }
-    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
-        self.mapped.then_some(&mut self.bytes)
-    }
-    fn queue_safe(&self) -> bool {
-        true
-    }
-    fn upload(&mut self, at: usize, src: &[u8]) -> Result<(), tessera_mem::Error> {
-        self.ul.fetch_add(1, Ordering::Relaxed);
-        self.bytes[at..at + src.len()].copy_from_slice(src);
-        Ok(())
-    }
-    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
-        self.dl.fetch_add(1, Ordering::Relaxed);
-        out.copy_from_slice(&self.bytes[at..at + out.len()]);
-        Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 pub(super) const CAP: usize = 256;
+
+pub(super) fn rope(width: usize, turned: usize, theta: f32, pairs: Pairs) -> RopeSpec {
+    RopeSpec {
+        offset: 0,
+        width,
+        turned,
+        theta,
+        pairs,
+        mrope: None,
+    }
+}
+
+pub(super) fn small_cfg(mode: BoundedKvMode) -> BoundedKvConfig {
+    BoundedKvConfig {
+        mode,
+        sinks: 64,
+        merged: 64,
+        window: 64,
+        slack: 64,
+        ..Default::default()
+    }
+}
+
+/// Two fresh one-slot states for `plan`.
+pub(super) fn states(plan: BoundedKvPlan) -> (BoundedState, BoundedState) {
+    (
+        BoundedState::new(plan.clone(), 1),
+        BoundedState::new(plan, 1),
+    )
+}
+
+/// Fills slot 0's frame in both states for compaction `round`.
+pub(super) fn fill_frame(states: [&mut BoundedState; 2], round: usize) {
+    for s in states {
+        (s.slots[0].t_frame, s.slots[0].t_true) = (CAP, CAP + round * 64);
+    }
+}
 
 pub(super) fn fixture(
     mode: BoundedKvMode,
@@ -105,20 +108,10 @@ pub(super) fn fixture(
             readers: 1,
         });
     }
-    let config = BoundedKvConfig {
-        mode,
-        sinks: 64,
-        merged: 64,
-        window: 64,
-        slack: 64,
-        ..Default::default()
-    };
     let bounded = BoundedKvPlan {
-        config,
         layers,
         total_bias_heads: ropes.len() * heads,
-        qsa_bypassed: 0,
-        uses_mrope: false,
+        ..BoundedKvPlan::empty(small_cfg(mode))
     };
     (plan, bounded)
 }
@@ -147,11 +140,10 @@ pub(super) fn runner(
             }
             Ok(Buffer::new(
                 z,
-                CountBuf {
-                    bytes,
-                    mapped: mapped || slot.is_none(),
-                    dl: Arc::clone(&dl),
-                    ul: Arc::clone(&ul),
+                TestBuf {
+                    downloads: Arc::clone(&dl),
+                    uploads: Arc::clone(&ul),
+                    ..TestBuf::new(bytes, mapped || slot.is_none())
                 },
             ))
         })
@@ -169,35 +161,22 @@ pub(super) fn same(a: &dyn Run, b: &dyn Run, sa: &BoundedState, sb: &BoundedStat
 
 #[test]
 fn bulk_io_parity() {
-    let c_max = CAP;
-    let rope = RopeSpec {
-        offset: 0,
-        width: 8,
-        turned: 4,
-        theta: 1e6,
-        pairs: Pairs::Halves,
-        mrope: None,
-    };
+    let rope = rope(8, 4, 1e6, Pairs::Halves);
     let cases: [(BoundedKvMode, &'static dyn Load, usize); 6] = [
-        (BoundedKvMode::Streaming, F32_FORM, c_max),
-        (BoundedKvMode::Streaming, FP8_FORM, c_max),
-        (BoundedKvMode::Merge, F32_FORM, c_max),
-        (BoundedKvMode::Merge, BF16_FORM, c_max),
-        (BoundedKvMode::Merge, FP8_FORM, c_max),
+        (BoundedKvMode::Streaming, F32_FORM, CAP),
+        (BoundedKvMode::Streaming, FP8_FORM, CAP),
+        (BoundedKvMode::Merge, F32_FORM, CAP),
+        (BoundedKvMode::Merge, BF16_FORM, CAP),
+        (BoundedKvMode::Merge, FP8_FORM, CAP),
         (BoundedKvMode::Merge, F32_FORM, 16),
     ];
     for (mode, form, page_rows) in cases {
-        let paged = page_rows < c_max;
+        let paged = page_rows < CAP;
         let (plan, bplan) = fixture(mode, form, page_rows, 2, 8, &[rope]);
         let ((mut rm, _, _), (mut rb, dl, ul)) = (runner(&plan, true), runner(&plan, false));
-        let (mut sm, mut sb) = (
-            BoundedState::new(bplan.clone(), 1),
-            BoundedState::new(bplan, 1),
-        );
+        let (mut sm, mut sb) = states(bplan);
         for round in 0..2usize {
-            for s in [&mut sm, &mut sb] {
-                (s.slots[0].t_frame, s.slots[0].t_true) = (c_max, c_max + round * 64);
-            }
+            fill_frame([&mut sm, &mut sb], round);
             dl.store(0, Ordering::Relaxed);
             ul.store(0, Ordering::Relaxed);
             sm.compact_slot(rm.as_mut(), 0).unwrap();

@@ -33,6 +33,8 @@ pub mod graphs;
 pub use net::{HttpReply, TCP_TIMEOUT, http_serve, tcp_bind, tcp_connect, tcp_pair, tcp_timeouts};
 pub use noise::Noise;
 pub use scratch::{Scratch, scratch, stage};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 pub use tools::{reference, references, run, toolkit};
 
 fn replace_rows(expr: &mut tessera_graph::DimExpr, local: u64) {
@@ -109,6 +111,54 @@ fn close_of(after: &str) -> (usize, bool) {
         }
     }
     panic!("unclosed vector literal in: {after}");
+}
+
+/// Test device memory in host bytes. Counts downloads and uploads.
+pub struct TestBuf {
+    pub bytes: Vec<u8>,
+    pub mapped: bool,
+    pub downloads: Arc<AtomicUsize>,
+    pub uploads: Arc<AtomicUsize>,
+}
+
+impl TestBuf {
+    /// `bytes`, host-mapped or not, with fresh counters.
+    pub fn new(bytes: Vec<u8>, mapped: bool) -> Self {
+        Self {
+            bytes,
+            mapped,
+            downloads: Arc::default(),
+            uploads: Arc::default(),
+        }
+    }
+}
+
+impl tessera_mem::Backing for TestBuf {
+    fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+    fn mapped(&self) -> Option<&[u8]> {
+        self.mapped.then_some(&self.bytes)
+    }
+    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
+        self.mapped.then_some(&mut self.bytes)
+    }
+    fn queue_safe(&self) -> bool {
+        true
+    }
+    fn upload(&mut self, at: usize, src: &[u8]) -> Result<(), tessera_mem::Error> {
+        self.uploads.fetch_add(1, Ordering::Relaxed);
+        self.bytes[at..at + src.len()].copy_from_slice(src);
+        Ok(())
+    }
+    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
+        self.downloads.fetch_add(1, Ordering::Relaxed);
+        out.copy_from_slice(&self.bytes[at..at + out.len()]);
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 /// Feature macro and headers that host C fiber harnesses need.

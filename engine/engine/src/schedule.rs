@@ -11,7 +11,8 @@ use crate::{
 };
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, pick_waiting};
+use tessera_engine_forward::Live;
+use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};

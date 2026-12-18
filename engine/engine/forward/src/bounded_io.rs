@@ -1,8 +1,8 @@
 //! Buffer I/O, RoPE tables, and row shifts for bounded KV.
 
-use crate::Error;
 use crate::bounded_compact::{BulkStage, HeadPool};
 use crate::bounded_kv::{BoundedKvConfig, BoundedKvPlan, GlobalKvLayer, RopeSpec};
+use tessera_engine_hooks::{Error, Row};
 use tessera_graph::{Bf16, DType, E4M3, F16, Pairs};
 use tessera_lower::{KeptInfo, Slot};
 use tessera_run::Run;
@@ -620,7 +620,7 @@ impl crate::BoundedState {
     pub fn prepare_chunk(
         &mut self,
         runner: &mut dyn Run,
-        rows: &[crate::Row],
+        rows: &[Row],
         cursor: usize,
         ring_chunk: usize,
     ) -> Result<usize, Error> {
@@ -673,7 +673,7 @@ impl crate::BoundedState {
     }
 
     /// Advances slot frame and true cursors after a chunk finishes.
-    pub fn commit_chunk(&mut self, chunk: &[crate::Row]) {
+    pub fn commit_chunk(&mut self, chunk: &[Row]) {
         for (i, r) in chunk.iter().enumerate() {
             let st = &mut self.slots[r.slot as usize];
             st.t_frame = self.active_frame_pos[i] as usize + 1;
@@ -682,7 +682,7 @@ impl crate::BoundedState {
     }
 
     /// Advances cursors for each row where `keep[i]` is true.
-    pub fn commit_masked(&mut self, chunk: &[crate::Row], keep: &[bool]) {
+    pub fn commit_masked(&mut self, chunk: &[Row], keep: &[bool]) {
         for (i, r) in chunk.iter().enumerate() {
             if keep.get(i).copied().unwrap_or(false) {
                 let st = &mut self.slots[r.slot as usize];

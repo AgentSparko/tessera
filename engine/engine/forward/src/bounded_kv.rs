@@ -211,7 +211,7 @@ pub struct BoundedKvPlan {
 }
 
 impl BoundedKvPlan {
-    fn empty(config: BoundedKvConfig) -> Self {
+    pub(crate) fn empty(config: BoundedKvConfig) -> Self {
         Self {
             config,
             layers: Vec::new(),

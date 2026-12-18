@@ -137,40 +137,13 @@ fn warm_stateful_verify() {
     assert_ne!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr0);
 }
 
-struct PrivateBuf(Vec<u8>, bool);
-
-impl tessera_mem::Backing for PrivateBuf {
-    fn bytes(&self) -> usize {
-        self.0.len()
-    }
-    fn mapped(&self) -> Option<&[u8]> {
-        self.1.then_some(&self.0)
-    }
-    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
-        self.1.then_some(&mut self.0)
-    }
-    fn queue_safe(&self) -> bool {
-        true
-    }
-    fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
-        self.0[at..at + bytes.len()].copy_from_slice(bytes);
-        Ok(())
-    }
-    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
-        out.copy_from_slice(&self.0[at..at + out.len()]);
-        Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 #[test]
 fn commit_queue_mapped_tables() {
     use tessera_lower::kernels::Map;
     use tessera_lower::{KernelRef, Plan, Slot, Step};
     use tessera_mem::Buffer;
     use tessera_run::held::{Held, Holds};
+    use tessera_testkit::TestBuf;
     let s = |b| Slot::floats(b, 4);
     let tbl = s(3);
     let mut step = Step {
@@ -198,16 +171,16 @@ fn commit_queue_mapped_tables() {
         h.bind(&plan, |z, n, k| Ok(f(z, n, k))).unwrap();
         h
     };
-    let priv_h = bind(|z, n, _| Buffer::new(z, PrivateBuf(vec![0; n], false)));
+    let priv_h = bind(|z, n, _| Buffer::new(z, TestBuf::new(vec![0; n], false)));
     assert!(can_queue_commit(&plan.steps, &priv_h));
     // Fenced host-mapped control buffers (unified memory) remain queueable.
-    let fenced_h = bind(|z, n, k| Buffer::new(z, PrivateBuf(vec![0; n], k == Holds::Control)));
+    let fenced_h = bind(|z, n, k| Buffer::new(z, TestBuf::new(vec![0; n], k == Holds::Control)));
     assert!(fenced_h.get(tbl).backing().mapped().is_some());
     assert!(can_queue_commit(&plan.steps, &fenced_h));
     // Unfenced host-mapped page table or index_table vetoes async queue.
     let host_h = bind(|z, n, k| match k {
         Holds::Control => Buffer::host(z, n),
-        _ => Buffer::new(z, PrivateBuf(vec![0; n], false)),
+        _ => Buffer::new(z, TestBuf::new(vec![0; n], false)),
     });
     assert!(!can_queue_commit(&plan.steps, &host_h));
     (step.table, step.index_table) = (None, Some(tbl));

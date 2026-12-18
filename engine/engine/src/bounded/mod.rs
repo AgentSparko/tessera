@@ -1,12 +1,12 @@
-//! Thin `Engine` adapter over `tessera_engine_hooks::BoundedState`.
+//! Thin `Engine` adapter over `tessera_engine_forward::BoundedState`.
 
 use crate::ranks::BOUNDED_OPS;
 use crate::{Engine, Error, Head, Place, Row, ends};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{
+use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvPlan, BoundedStats, apply_bounded_kv, chunk_picks, global_kept_bytes,
 };
-pub(crate) use tessera_engine_hooks::{BoundedState, add_frame_dim};
+pub(crate) use tessera_engine_forward::{BoundedState, add_frame_dim};
 use tessera_graph::{ErrorKind, Graph, Op, Placement, Role, TypeError, VerifyError};
 use tessera_interp::Tensor;
 use tessera_lower::{Recipe, Settings, Wants};

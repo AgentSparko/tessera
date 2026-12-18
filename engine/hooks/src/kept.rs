@@ -953,4 +953,13 @@ impl Kept {
             });
         }
     }
+
+    /// Paged: drops a live slot's pages past `rows`.
+    pub fn truncate(&mut self, slot: u32, rows: usize) -> Result<(), Error> {
+        if self.laned.is_none() {
+            return Ok(());
+        }
+        let run = self.runs[slot as usize].ok_or(Error::RowPlace)?;
+        Ok(self.pool.truncate(run, rows)?)
+    }
 }
