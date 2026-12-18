@@ -35,15 +35,6 @@ fn fold_defines(stripes: usize, narrow: u32) -> String {
 
 /// Fiber-based single-threaded OpenCL C walk, plus the picked block reads.
 const HOST_SHIM: &str = r##"
-#define _XOPEN_SOURCE 700
-#include <math.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <setjmp.h>
-#include <string.h>
-#include <ucontext.h>
 
 typedef unsigned uint;
 typedef unsigned long ulong;
@@ -421,8 +412,9 @@ fn host_program(stripes: usize, narrow: u32) -> String {
          #define HOST_FIRST_DEF 0u\n#define HOST_SPLIT intel_trellis_picked_s{stripes}\n\
          #define HOST_RED intel_trellis_picked_s{stripes}_red\n\
          #define HOST_FOLD intel_trellis_picked_fold_self_b{FOLD_BM}_s{stripes}\n\
-         {HOST_SHIM}\n{FIBER_WALK}\n{HOST_BLOCKS}\n{common}\n{picked}\n{fold}\n{HOST_DRIVER}\n",
+         {head}{HOST_SHIM}\n{FIBER_WALK}\n{HOST_BLOCKS}\n{common}\n{picked}\n{fold}\n{HOST_DRIVER}\n",
         fold_defines(stripes, narrow),
+        head = tessera_testkit::FIBER_C_HEAD,
         common = prep(COMMON),
         picked = prep(PICKED),
         fold = prep(crate::PICKED_FOLD),

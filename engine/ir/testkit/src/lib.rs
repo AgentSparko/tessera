@@ -110,3 +110,16 @@ fn close_of(after: &str) -> (usize, bool) {
     }
     panic!("unclosed vector literal in: {after}");
 }
+
+/// Feature macro and headers that host C fiber harnesses need.
+pub const FIBER_C_HEAD: &str = "\
+#define _XOPEN_SOURCE 700
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <setjmp.h>
+#include <string.h>
+#include <ucontext.h>
+";

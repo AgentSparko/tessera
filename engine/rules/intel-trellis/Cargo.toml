@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Intel Xe2 EXLR8 trellis decode rules"
 
 [features]
-testutil = []
+testutil = ["dep:tessera-testkit"]
 
 [dependencies]
 tessera-device = { workspace = true }
@@ -15,6 +15,7 @@ tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-testkit = { workspace = true, optional = true }
 
 [dev-dependencies]
 tessera-engine-settings = { workspace = true }

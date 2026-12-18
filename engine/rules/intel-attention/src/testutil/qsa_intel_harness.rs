@@ -204,15 +204,6 @@ fn generic_picks(c: &Case, scores: &[f32], pos: &[u32]) -> Vec<u32> {
 }
 
 const HOST_C: &str = r#"
-#define _GNU_SOURCE
-#include <math.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <setjmp.h>
-#include <string.h>
-#include <ucontext.h>
 
 typedef uint8_t uchar;
 typedef uint16_t ushort;
@@ -788,7 +779,14 @@ pub fn parity_suite() -> Totals {
     std::fs::write(dir.join("qsa_intel_score.kernel"), score_src).unwrap();
     std::fs::write(dir.join("qsa_intel_select.kernel"), select_src).unwrap();
     let c_path = dir.join("harness.c");
-    std::fs::write(&c_path, HOST_C).unwrap();
+    std::fs::write(
+        &c_path,
+        format!(
+            "#define _GNU_SOURCE\n{}{HOST_C}",
+            tessera_testkit::FIBER_C_HEAD
+        ),
+    )
+    .unwrap();
 
     let mut totals = Totals::default();
     for (name, extra) in [("run_xmx", Some("-DXMX")), ("run_scalar", None)] {
