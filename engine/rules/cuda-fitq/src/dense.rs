@@ -4,7 +4,7 @@ use crate::{
     DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, REDUCE_THREADS, TILE_SMEM, gemm_load_est,
     pick_ob, plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
 };
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, needs, sm_arch};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
@@ -26,6 +26,8 @@ tessera_lower::knob_table! {
     split_target = 96, knob 16..=256;
     max_splits = 24, knob 1..=64;
     max_split_gx = 32, knob 0..=64;
+    mma_min_m = 8, knob 1..=256;
+    mma_max_nt = 8, knob 1..=8;
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -223,6 +225,64 @@ fn reduce_load(k: &FitqDenseReduce, _: usize) -> Option<Load> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_dense_mma",
+    sizes = [self.m, self.n, self.k],
+    work = self.m * self.n * self.k,
+    guess = GUESS * 0.05,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, 4096, GEMM_THREADS),
+    accepts = gemm_accepts_base(input, form, self.form),
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
+    source = dense_source_with(
+        "fitq_dense_mma",
+        [("FITQ_MMA_NT", self.nt), ("FITQ_CODE_ID", self.code_id)]
+    ),
+    launches = mma_launches,
+    shape = Shape::grid((self.n / 128, self.m.div_ceil(self.nt * 8)), GEMM_THREADS),
+    load = mma_load,
+    load_key = load_key((self.m, self.n, self.k, self.nt, self.flags, self.form.name())),
+)]
+struct FitqDenseMma {
+    m: usize,
+    n: usize,
+    k: usize,
+    nt: usize,
+    code_id: usize,
+    flags: u32,
+    form: &'static dyn Stored,
+}
+
+fn mma_launches(k: &FitqDenseMma, step: &Step) -> Vec<Launch> {
+    let mut launch = Launch::plain(step, &[k.m, k.n, k.k], k.shape().expect("grid"));
+    launch.args.push(Arg::value(&k.flags));
+    vec![launch]
+}
+
+fn mma_load(k: &FitqDenseMma, _: usize) -> Option<Load> {
+    let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
+    let blocks = (k.n / 128) * k.m.div_ceil(k.nt * 8);
+    gemm_load_est(
+        blocks,
+        k.k / 2,
+        k.nt * 8,
+        vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k) as f64],
+        (k.m * k.n * y_w) as f64,
+        4096.0,
+    )
+}
+
+fn pick_mma_nt(m: usize, max_nt: usize) -> usize {
+    let want = m.div_ceil(8).min(max_nt);
+    for nt in [1, 2, 4, 8] {
+        if want <= nt {
+            return nt;
+        }
+    }
+    8
+}
+
 fn pick_splits(m: usize, n: usize, k: usize, ob: usize, tune: &FitqSplitTune) -> usize {
     if m != 1 || k < 512 {
         return 1;
@@ -309,6 +369,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 [Read::Draft(0), Read::Node(w_t), Read::Draft(1)],
                 m * n,
             ),
+        ]);
+    }
+    if ob == 128
+        && k.is_multiple_of(32)
+        && m >= tune.mma_min_m()
+        && sm_arch(&tree.chip).is_some_and(|v| v >= 80)
+    {
+        let mma = FitqDenseMma {
+            m,
+            n,
+            k,
+            nt: pick_mma_nt(m, tune.mma_max_nt()),
+            code_id: code.id() as usize,
+            flags,
+            form: w_node.form,
+        };
+        return Some(vec![
+            Draft::new(prep, [Read::Node(x_t), Read::Node(w_t)], prep_f32_len(m, k)),
+            Draft::new(mma, [Read::Draft(0), Read::Node(w_t)], m * n),
         ]);
     }
     let gemm = FitqDenseGemm {

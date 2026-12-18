@@ -191,3 +191,43 @@ extern "C" __global__ void fitq_dense_reduce(
         fitq_rot_out_store(y_smem, out_signs, y, 0u, 1u, n, out_base, ob, rot_out, y_bf16);
     }
 }
+
+#ifndef FITQ_MMA_NT
+#define FITQ_MMA_NT 8
+#endif
+#ifndef FITQ_MMA_MIN_BLOCKS
+#define FITQ_MMA_MIN_BLOCKS 3
+#endif
+
+extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MMA_MIN_BLOCKS) void fitq_dense_mma(
+    const uint8_t* __restrict__ prep,
+    const uint8_t* __restrict__ w,
+    void* __restrict__ y,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t flags
+) {
+    __shared__ FitqMmaSmem<FITQ_MMA_NT> smem;
+
+    uint32_t out_base = blockIdx.x * 128u;
+    if (out_base >= n) return;
+    uint32_t m_base = blockIdx.y * (FITQ_MMA_NT * 8u);
+    if (m_base >= m) return;
+    uint32_t m_cnt = m - m_base;
+    if (m_cnt > FITQ_MMA_NT * 8u) m_cnt = FITQ_MMA_NT * 8u;
+
+    fitq_mma_block<FITQ_CODE_ID, FITQ_MMA_NT>(
+        w,
+        prep,
+        y,
+        smem,
+        m,
+        m_base,
+        m_cnt,
+        n,
+        k,
+        out_base,
+        flags & FITQ_FLAG_Y_BF16
+    );
+}

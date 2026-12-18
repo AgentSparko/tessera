@@ -9,6 +9,29 @@
 
 namespace tessera {
 namespace trellis {
+
+#if defined(TESSERA_CUDA)
+// Int8 m16n8k32 MMA on sm_80+: u8*s8 or s8*s8 to s32.
+template <bool UNSIGNED_A = false>
+TESSERA_FN void mma_i8_m16n8k32(int d[4], const u32 a[4], uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (UNSIGNED_A) {
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+    } else {
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+    }
+#else
+    (void)d; (void)a; (void)b;
+#endif
+}
+#endif
+
 namespace fitq {
 
 TESSERA_FN u32 ldg_u32(const u32* p) {
