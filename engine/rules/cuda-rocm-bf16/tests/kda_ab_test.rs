@@ -1,5 +1,6 @@
 //! Lowering and live CUDA parity tests for `cuda_kda_ab` and `cuda_kda_decay`.
 
+use tessera_cuda_rocm_bf16 as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};

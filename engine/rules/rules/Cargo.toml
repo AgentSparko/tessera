@@ -28,6 +28,7 @@ tessera-cuda-mhc = { workspace = true }
 tessera-cuda-relu2 = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
 tessera-cuda-rocm-attention = { workspace = true }
+tessera-cuda-rocm-bf16 = { workspace = true }
 tessera-cuda-rocm-qsa = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-cuda-trellis-moe = { workspace = true }

@@ -2742,6 +2742,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-rocm-bf16"
+version = "0.1.0"
+dependencies = [
+ "tessera-composites",
+ "tessera-device",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernel-registry",
+ "tessera-lower",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-cuda-rocm-qsa"
 version = "0.1.0"
 dependencies = [
@@ -3922,6 +3939,7 @@ dependencies = [
  "tessera-cuda-mhc",
  "tessera-cuda-relu2",
  "tessera-cuda-rocm-attention",
+ "tessera-cuda-rocm-bf16",
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-moe",

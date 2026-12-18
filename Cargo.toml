@@ -109,6 +109,7 @@ tessera-cuda-linear = { path = "engine/rules/cuda-linear" }
 tessera-cuda-mhc = { path = "engine/rules/cuda-mhc" }
 tessera-cuda-relu2 = { path = "engine/rules/cuda-relu2" }
 tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
+tessera-cuda-rocm-bf16 = { path = "engine/rules/cuda-rocm-bf16" }
 tessera-cuda-rocm-qsa = { path = "engine/rules/cuda-rocm-qsa" }
 tessera-cuda-rocm-trellis = { path = "engine/rules/cuda-rocm-trellis" }
 tessera-cuda-trellis-a8 = { path = "engine/rules/cuda-trellis-a8" }
