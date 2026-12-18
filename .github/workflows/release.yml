@@ -124,7 +124,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    # Each wheel holds the binary. npm and GitHub releases take the binary from the wheel.
+    # One leg per release binary, built with cargo. Linux links against glibc
+    # 2.28 with cargo zigbuild. A failed leg stops the candidate.
     needs: release
     if: needs.release.outputs.run == 'true'
     strategy:
@@ -134,14 +135,26 @@ jobs:
           - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm,intel" }
           - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm,intel" }
           - { runners: MAC, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
-    runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
+          - { runners: WIN, target: x86_64-pc-windows-msvc, npm: windows-x64, features: "cuda" }
+    runs-on: ${{ matrix.runners == 'WIN' && 'windows-latest' || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: read
       packages: write
+    defaults:
+      run:
+        shell: bash
     env:
       VERSION: ${{ needs.release.outputs.version }}
       TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
+      TARGET: ${{ matrix.target }}
+      FEATURES: ${{ matrix.features }}
+      # Windows runners have no python3.
+      PYTHON: ${{ matrix.runners == 'WIN' && 'python' || 'python3' }}
+      # cuda_nvrtc from NVIDIA's redistrib_13.0.1.json, the CUDA of the Linux image.
+      NVRTC_URL: https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.0.88-archive.zip
+      NVRTC_SHA256: 8c50a52467826167e0dbe99936140c52d62272bfc5849fe2d6587d050c8c5d29
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,55 +169,82 @@ jobs:
           bucket: ${{ vars.SCCACHE_RELEASE_BUCKET }}
           access-key-id: ${{ secrets.SCCACHE_RELEASE_R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_RELEASE_R2_SECRET_ACCESS_KEY }}
+      # The cpu-runner image preinstalls both. Hosted runners download them.
+      - if: runner.os == 'Linux'
+        id: zigbuild
+        run: |
+          if command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null; then
+            echo installed=true >> "$GITHUB_OUTPUT"
+          fi
+      - if: runner.os == 'Linux' && steps.zigbuild.outputs.installed != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+      - if: runner.os == 'Linux' && steps.zigbuild.outputs.installed != 'true'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
       - name: Embed the published model catalog
         run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION" --with-git
-      - id: docker-opts
-        env:
-          ENABLED: ${{ steps.sccache.outputs.enabled }}
-          BIN: ${{ steps.sccache.outputs.bin }}
-          OS_NAME: ${{ runner.os }}
+      - name: Build tesserax
         run: |
-          opts="-e TESSERA_COMMIT"
-          if [ "$ENABLED" = true ] && [ "$OS_NAME" = Linux ]; then
-            bin_real=$(readlink -f "$BIN")
-            opts="$opts -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -v $bin_real:/usr/local/bin/sccache:ro"
-          fi
-          printf 'opts=%s\n' "$opts" >> "$GITHUB_OUTPUT"
-      - uses: PyO3/maturin-action@v1
-        with:
-          working-directory: target/publish/tessera-cli
-          target: ${{ matrix.target }}
-          manylinux: "2_28"
-          # Forward commit and isolated release R2 sccache binary/creds into manylinux.
-          docker-options: ${{ steps.docker-opts.outputs.opts }}
-          before-script-linux: |
-            if [ -n "${RUSTC_WRAPPER:-}" ]; then
-              sccache --version
-            fi
-          rust-toolchain: 1.99.1
-          args: --release --out dist --features ${{ matrix.features && format('tern,{0}', matrix.features) || 'tern' }}
-      - name: Take the binary out of the wheel
-        env:
-          FEATURES: ${{ matrix.features }}
+          set -euo pipefail
+          cd target/publish/tessera-cli
+          args=(--release --target-dir "$RUNNER_TEMP/tgt" --features "tern${FEATURES:+,$FEATURES}")
+          case "$RUNNER_OS" in
+            Linux) cargo zigbuild "${args[@]}" --target "$TARGET.2.28" ;;
+            Windows) RUSTFLAGS="-C target-feature=+crt-static" cargo build "${args[@]}" --target "$TARGET" ;;
+            *) cargo build "${args[@]}" --target "$TARGET" ;;
+          esac
+      - if: runner.os != 'Windows'
+        name: Check the binary
         run: |
+          set -euo pipefail
           mkdir -p bin
-          unzip -j -o target/publish/tessera-cli/dist/*.whl '*.data/scripts/tesserax' -d bin
-          chmod +x bin/tesserax
-          ./bin/tesserax --help 2>&1 | grep -q usage
+          install -m 755 "$RUNNER_TEMP/tgt/$TARGET/release/tesserax" bin/tesserax
+          # --help exits 2, so read it outside the pipeline.
+          help=$(./bin/tesserax --help 2>&1 || true)
+          grep -q usage <<< "$help"
           version=$(./bin/tesserax --version)
           grep -q "commit=$TESSERA_COMMIT" <<< "$version"
           if [ -n "$FEATURES" ]; then
             grep -q "features=$FEATURES" <<< "$version"
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheel-${{ matrix.npm }}
-          path: target/publish/tessera-cli/dist/*.whl
+          if [ "$RUNNER_OS" = Linux ]; then
+            glibc=$(objdump -T bin/tesserax | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "needs $glibc"
+            [ "$(printf '%s\n' "$glibc" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ]
+          fi
+      # The Windows CUDA binary ships with the NVRTC DLLs it loads at run time.
+      - if: runner.os == 'Windows'
+        name: Stage tesserax and the NVRTC DLLs
+        run: |
+          set -euo pipefail
+          mkdir stage bin
+          cp "$RUNNER_TEMP/tgt/$TARGET/release/tesserax.exe" stage/
+          curl -fsSL --retry 3 -o nvrtc.zip "$NVRTC_URL"
+          echo "$NVRTC_SHA256  nvrtc.zip" | sha256sum -c -
+          7z e -y -ostage nvrtc.zip -r nvrtc64_130_0.dll nvrtc-builtins64_130.dll
+          ls -l stage
+          # --help exits 2, so read it outside the pipeline.
+          help=$(./stage/tesserax.exe --help 2>&1 || true)
+          grep -q usage <<< "$help"
+          ./stage/tesserax.exe --version | grep -q "commit=$TESSERA_COMMIT"
+          tar -czf bin/tesserax-windows-x64.tar.gz -C stage tesserax.exe nvrtc64_130_0.dll nvrtc-builtins64_130.dll
+          tar -tzf bin/tesserax-windows-x64.tar.gz
+          tools/scripts/release-check.sh windows bin/tesserax-windows-x64.tar.gz
+          mkdir clean
+          tar -xzf bin/tesserax-windows-x64.tar.gz -C clean
+          version=$(./clean/tesserax.exe --version)
+          grep -q "commit=$TESSERA_COMMIT" <<< "$version"
+          grep -q "features=cuda" <<< "$version"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin-${{ matrix.npm }}
-          path: bin/tesserax
+          path: bin/
+          if-no-files-found: error
       - if: matrix.npm == 'linux-x64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -274,69 +314,6 @@ jobs:
           oras tag "$IMAGE:metal-arm64-$TAG" "metal-arm64-sha-$SHORT_SHA"
       - if: always() && steps.sccache.outputs.enabled == 'true'
         run: sccache --show-stats || true
-
-  build-windows:
-    # The Windows CUDA binary, with the NVRTC DLLs it loads at run time.
-    # The release needs it: a failure here stops the candidate.
-    needs: release
-    if: needs.release.outputs.run == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    env:
-      VERSION: ${{ needs.release.outputs.version }}
-      TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
-      RUSTFLAGS: -C target-feature=+crt-static
-      PYTHON: python
-      # cuda_nvrtc from NVIDIA's redistrib_13.0.1.json, the CUDA of the Linux image.
-      NVRTC_URL: https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.0.88-archive.zip
-      NVRTC_SHA256: 8c50a52467826167e0dbe99936140c52d62272bfc5849fe2d6587d050c8c5d29
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - name: Embed the published model catalog
-        run: tools/scripts/embed-catalog.sh
-      - run: cargo run -q -p tessera-publish -- --version "$VERSION" --with-git
-      - name: Build tesserax
-        run: |
-          cd target/publish/tessera-cli
-          cargo build --release --features tern,cuda --target-dir "$RUNNER_TEMP/tgt"
-      - name: Stage tesserax and the NVRTC DLLs
-        run: |
-          set -euo pipefail
-          mkdir stage
-          cp "$RUNNER_TEMP/tgt/release/tesserax.exe" stage/
-          curl -fsSL --retry 3 -o nvrtc.zip "$NVRTC_URL"
-          echo "$NVRTC_SHA256  nvrtc.zip" | sha256sum -c -
-          7z e -y -ostage nvrtc.zip -r nvrtc64_130_0.dll nvrtc-builtins64_130.dll
-          ls -l stage
-      - name: Check the binary and pack it
-        run: |
-          set -euo pipefail
-          # --help exits 2, so read it outside the pipeline.
-          help=$(./stage/tesserax.exe --help 2>&1 || true)
-          grep -q usage <<< "$help"
-          ./stage/tesserax.exe --version | grep -q "commit=$TESSERA_COMMIT"
-          tar -czf tesserax-windows-x64.tar.gz -C stage tesserax.exe nvrtc64_130_0.dll nvrtc-builtins64_130.dll
-          tar -tzf tesserax-windows-x64.tar.gz
-      - name: Check the archive and run the binary from a clean extraction
-        run: |
-          set -euo pipefail
-          tools/scripts/release-check.sh windows tesserax-windows-x64.tar.gz
-          mkdir clean
-          tar -xzf tesserax-windows-x64.tar.gz -C clean
-          version=$(./clean/tesserax.exe --version)
-          grep -q "commit=$TESSERA_COMMIT" <<< "$version"
-          grep -q "features=cuda" <<< "$version"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bin-windows-x64
-          path: tesserax-windows-x64.tar.gz
-          if-no-files-found: error
 
   crates:
     needs: [release, build]
@@ -890,7 +867,7 @@ jobs:
     # GitHub Release, then turns it into a prerelease. It runs only after every
     # build, smoke and publish job has succeeded. An asset that exists must
     # match the new one byte for byte. Never replace an asset.
-    needs: [release, build, build-windows, crates, npm, docker-manifest, docker-dev-manifest, hwtest]
+    needs: [release, build, crates, npm, docker-manifest, docker-dev-manifest, hwtest]
     if: needs.release.outputs.publish == 'true'
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-github-release'] || fromJSON(vars.RUNNERS_X64).default }}
     concurrency:
