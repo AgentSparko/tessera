@@ -1,5 +1,6 @@
 // MoE picked FITQ 1.0 CUDA kernels.
 #include <tessera/1/core>
+#include <tessera/1/trellis>
 #include "fitq_decode.cuh"
 
 #ifndef FITQ_SMEM
@@ -33,7 +34,7 @@ extern "C" __global__ void fitq_moe_prep(
     const uint8_t* ent = w + 32u + (uint64_t)e * 16ull;
     uint64_t off = *reinterpret_cast<const uint64_t*>(ent);
     uint32_t code_id = *reinterpret_cast<const uint32_t*>(ent + 8);
-    uint32_t stream_len = fitq_stream_bytes(code_id, n, k);
+    uint32_t stream_len = trellis::fitq::stream_bytes(code_id, n, k);
     const uint32_t* sign_in = reinterpret_cast<const uint32_t*>(w + off + stream_len + n * 2u);
 
     fitq_prep_row(
@@ -90,7 +91,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS) void fitq_moe_gemm(
     uint32_t code_id = *reinterpret_cast<const uint32_t*>(ent + 8);
     float unit = __uint_as_float(*reinterpret_cast<const uint32_t*>(ent + 12));
 
-    uint32_t stream_len = fitq_stream_bytes(code_id, n, k);
+    uint32_t stream_len = trellis::fitq::stream_bytes(code_id, n, k);
     const uint8_t* streams = w + off;
     const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
     uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5) * 4u) : 0u;

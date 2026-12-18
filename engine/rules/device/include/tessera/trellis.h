@@ -39,7 +39,7 @@ enum codebook : u32 {
     BOOK_PMCGX = 2u,
     BOOK_PMUL1X_F16 = 3u,
     BOOK_PMUL1X = 4u,
-    BOOK_MUL1_F16 = 5u, BOOK_Q7X = 6u,
+    BOOK_MUL1_F16 = 5u, BOOK_Q7X = 6u, BOOK_FITQ = 7u,
 };
 
 // Whether `book` holds two E4M3 weights in each 20-bit state.

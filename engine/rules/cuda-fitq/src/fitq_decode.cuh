@@ -47,169 +47,6 @@ __device__ __forceinline__ float fitq_sign(const uint32_t* bits, uint32_t i) {
     return ((bits[i >> 5] >> (i & 31)) & 1u) ? -1.0f : 1.0f;
 }
 
-__device__ __forceinline__ uint32_t fitq_tile_words(uint32_t code_id) {
-    switch (code_id) {
-        case 0: return 16u;
-        case 1: return 20u;
-        case 2: return 24u;
-        case 3: return 28u;
-        case 4: return 32u;
-        case 5: return 40u;
-        case 6: return 48u;
-        default: return 64u;
-    }
-}
-
-__device__ __forceinline__ int32_t fitq_centre256(uint32_t code_id) {
-    switch (code_id) {
-        case 0:
-        case 1:
-        case 2: return 32347;
-        case 3: return 5376;
-        case 4: return 7296;
-        case 5: return 29312;
-        case 6: return 28800;
-        default: return 32768;
-    }
-}
-
-__device__ __forceinline__ uint32_t fitq_stream_bytes(uint32_t code_id, uint32_t n, uint32_t k) {
-    if (code_id == 7u) return n * k;
-    return (n >> 4) * (k >> 4) * fitq_tile_words(code_id) * 4u;
-}
-
-__device__ __forceinline__ uint32_t fitq_syav_k(uint32_t phase) {
-    return (phase == 0u) ? 0x229C08B7u
-         : (phase == 1u) ? 0x1721C301u
-         : (phase == 2u) ? 0x1CBE79B1u
-                         : 0xEF93FDEDu;
-}
-
-__device__ __forceinline__ uint32_t fitq_k0(uint32_t phase) {
-    return (phase == 0u) ? 0xA4B0A0D3u
-         : (phase == 1u) ? 0x56A38BFBu
-         : (phase == 2u) ? 0x67BC822Du
-                         : 0xED744423u;
-}
-
-__device__ __forceinline__ uint32_t fitq_k1(uint32_t phase) {
-    return (phase == 0u) ? 0xCA260199u
-         : (phase == 1u) ? 0xE0A3BAE7u
-         : (phase == 2u) ? 0x30541CA5u
-                         : 0x6764AA37u;
-}
-
-// Loop-invariant decode offsets for one tile step `0..63`.
-struct FitqStep {
-    uint32_t wi;
-    uint32_t wn;
-    uint32_t sh;
-    uint32_t k0;
-    uint32_t k1;
-    uint32_t wf0;
-    uint32_t fsh0;
-    uint32_t fm0;
-    uint32_t wf1;
-    uint32_t fsh1;
-    uint32_t fm1;
-};
-
-template <int CODE>
-__device__ __forceinline__ FitqStep fitq_make_step(uint32_t step) {
-    FitqStep s = {};
-    uint32_t phase = step & 3u;
-    uint32_t ks = (CODE <= 2) ? (8u + 2u * CODE) : ((CODE == 3) ? 6u : 8u);
-    uint32_t b_bits = 64u * ks;
-    uint32_t nw = b_bits >> 5;
-    uint32_t l_bits = (CODE == 3) ? 24u : 32u;
-    uint32_t start = (step + 1u) * ks + b_bits - l_bits;
-    if (start >= b_bits) start -= b_bits;
-    s.wi = start >> 5;
-    s.wn = (s.wi + 1u == nw) ? 0u : (s.wi + 1u);
-    s.sh = start & 31u;
-    if (CODE <= 2) {
-        s.k0 = fitq_syav_k(phase);
-    } else {
-        s.k0 = fitq_k0(phase);
-        s.k1 = fitq_k1(phase);
-    }
-    if (CODE == 3) {
-        s.wf0 = 12u + (step >> 2);
-        s.fsh0 = 2u * (step & 3u);
-    } else if (CODE == 4) {
-        s.wf0 = 16u + (step >> 2);
-        s.fsh0 = 2u * (step & 3u);
-    } else if (CODE == 5) {
-        uint32_t g = step >> 3;
-        uint32_t r = step & 7u;
-        if (r < 6u) {
-            s.wf0 = 16u + 3u * g + (r >> 1);
-            s.fsh0 = (r & 1u) ? 3u : 0u;
-            s.fm0 = 0x07070707u;
-            s.wf1 = s.wf0;
-            s.fsh1 = 0u;
-            s.fm1 = 0u;
-        } else if (r == 6u) {
-            s.wf0 = 16u + 3u * g;
-            s.fsh0 = 6u;
-            s.fm0 = 0x03030303u;
-            s.wf1 = 16u + 3u * g + 1u;
-            s.fsh1 = 4u;
-            s.fm1 = 0x04040404u;
-        } else {
-            s.wf0 = 16u + 3u * g + 1u;
-            s.fsh0 = 7u;
-            s.fm0 = 0x01010101u;
-            s.wf1 = 16u + 3u * g + 2u;
-            s.fsh1 = 5u;
-            s.fm1 = 0x06060606u;
-        }
-    } else if (CODE == 6) {
-        s.wf0 = 16u + (step >> 1);
-        s.fsh0 = (step & 1u) ? 4u : 0u;
-    }
-    return s;
-}
-
-template <int CODE, bool HI = false>
-__device__ __forceinline__ uint32_t fitq_step_decode(const uint32_t* tile, const FitqStep& s) {
-    constexpr uint32_t NW = (CODE == 0) ? 16u
-                          : (CODE == 1) ? 20u
-                          : (CODE == 2) ? 24u
-                          : (CODE == 3) ? 12u
-                                        : 16u;
-    constexpr uint32_t HALF = NW >> 1;
-    uint32_t wi = HI ? ((s.wi >= HALF) ? (s.wi - HALF) : (s.wi + HALF)) : s.wi;
-    uint32_t wn = HI ? ((s.wn >= HALF) ? (s.wn - HALF) : (s.wn + HALF)) : s.wn;
-    uint32_t x = __funnelshift_l(__ldg(tile + wn), __ldg(tile + wi), s.sh);
-    if (CODE <= 2) {
-        uint32_t r1 = x * s.k0;
-        return (r1 & 0x87878787u) * 0x11u + r1;
-    }
-    if (CODE == 3) {
-        x >>= 8;
-        uint32_t a = x * s.k0;
-        uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
-        uint32_t fv = (__ldg(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
-        return cv + 4u * fv;
-    }
-    uint32_t a = x * s.k0;
-    uint32_t b = x * s.k1;
-    uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
-    if (CODE == 4) {
-        uint32_t fv = (__ldg(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
-        return cv + 4u * fv;
-    }
-    if (CODE == 5) {
-        uint32_t d = HI ? 12u : 0u;
-        uint32_t fv = ((__ldg(tile + s.wf0 + d) >> s.fsh0) & s.fm0)
-                    | ((__ldg(tile + s.wf1 + d) >> s.fsh1) & s.fm1);
-        return 4u * cv + 7u * fv;
-    }
-    uint32_t fv = (__ldg(tile + s.wf0 + (HI ? 16u : 0u)) >> s.fsh0) & 0x0F0F0F0Fu;
-    return 4u * cv + 3u * fv;
-}
-
 // In-place Walsh-Hadamard transform on `smem[0..n]`, returning max abs.
 template <bool SCALE = true>
 __device__ __forceinline__ float fitq_hadamard(float* smem, uint32_t n, uint32_t tid, uint32_t nt) {
@@ -473,22 +310,6 @@ __device__ __forceinline__ void fitq_prep_row(
     }
 }
 
-TESSERA_FN float fitq_epilogue(
-    int32_t acc,
-    int32_t suma,
-    float amax,
-    uint32_t code_id,
-    int32_t c256,
-    float unit,
-    float sr
-) {
-    if (code_id == 7u) {
-        return ((float)acc - 128.0f * (float)suma) * (amax / 127.0f) * sr;
-    }
-    return (256.0f * (float)acc - (float)c256 * (float)suma)
-        * (amax / 127.0f) * unit * sr * (1.0f / 256.0f);
-}
-
 // Vectorized uint4 plain8 GEMM block (256 threads = 8 warps).
 template <int BM, bool SPLIT = false>
 __device__ __forceinline__ void fitq_plain8_block(
@@ -567,10 +388,10 @@ __device__ __forceinline__ void fitq_plain8_block(
                     part_out[r0 + 16u] = a2;
                     part_out[r0 + 24u] = a3;
                 } else {
-                    float y0 = fitq_epilogue(a0, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0]));
-                    float y1 = fitq_epilogue(a1, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0 + 8u]));
-                    float y2 = fitq_epilogue(a2, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0 + 16u]));
-                    float y3 = fitq_epilogue(a3, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0 + 24u]));
+                    float y0 = trellis::fitq::epilogue(a0, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0]));
+                    float y1 = trellis::fitq::epilogue(a1, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0 + 8u]));
+                    float y2 = trellis::fitq::epilogue(a2, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0 + 16u]));
+                    float y3 = trellis::fitq::epilogue(a3, suma0, amax0, 7u, 32768, 1.0f, fitq_f16(s_row[r0 + 24u]));
                     if (rot_out > 1u) {
                         y_smem[lr0] = y0;
                         y_smem[lr0 + 8u] = y1;
@@ -635,8 +456,8 @@ __device__ __forceinline__ void fitq_plain8_block(
                 } else if ((uint32_t)b < m_cnt) {
                     float am = *reinterpret_cast<const float*>(meta_base + (uint64_t)b * 8ull);
                     int32_t sa = *reinterpret_cast<const int32_t*>(meta_base + (uint64_t)b * 8ull + 4ull);
-                    float y0 = fitq_epilogue(v0, sa, am, 7u, 32768, 1.0f, sr0);
-                    float y1 = fitq_epilogue(v1, sa, am, 7u, 32768, 1.0f, sr1);
+                    float y0 = trellis::fitq::epilogue(v0, sa, am, 7u, 32768, 1.0f, sr0);
+                    float y1 = trellis::fitq::epilogue(v1, sa, am, 7u, 32768, 1.0f, sr1);
                     if (rot_out > 1u) {
                         y_smem[b * ob + lr0] = y0;
                         y_smem[b * ob + lr0 + 8u] = y1;
@@ -694,7 +515,7 @@ __device__ __forceinline__ void fitq_packed_block(
                            : (CODE == 4) ? 7296
                            : (CODE == 5) ? 29312
                                          : 28800;
-    FitqStep st_lo = fitq_make_step<CODE>((r_lo << 2) | lane4);
+    trellis::fitq::step st_lo = trellis::fitq::make_step<CODE>((r_lo << 2) | lane4);
     const uint32_t* sbase = reinterpret_cast<const uint32_t*>(streams);
     const uint8_t* a_base = prep + (uint64_t)m_base * (uint64_t)k;
     const uint8_t* meta_base = prep + meta_off + (uint64_t)m_base * 8ull;
@@ -714,11 +535,11 @@ __device__ __forceinline__ void fitq_packed_block(
             for (uint32_t tj = tj_s + warp; tj < tj_e; tj += 8u) {
                 uint32_t av = __ldg(a0_ptr + ((tj << 2) | lane4));
                 const uint32_t* t0 = row0 + (uint64_t)tj * (uint64_t)TW;
-                a0_lo = fitq_dp4a_su(av, fitq_step_decode<CODE>(t0, st_lo), a0_lo);
-                a0_hi = fitq_dp4a_su(av, fitq_step_decode<CODE, true>(t0, st_lo), a0_hi);
+                a0_lo = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE>(t0, st_lo), a0_lo);
+                a0_hi = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE, true>(t0, st_lo), a0_hi);
                 const uint32_t* t1 = row1 + (uint64_t)tj * (uint64_t)TW;
-                a1_lo = fitq_dp4a_su(av, fitq_step_decode<CODE>(t1, st_lo), a1_lo);
-                a1_hi = fitq_dp4a_su(av, fitq_step_decode<CODE, true>(t1, st_lo), a1_hi);
+                a1_lo = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE>(t1, st_lo), a1_lo);
+                a1_hi = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE, true>(t1, st_lo), a1_hi);
             }
 
             a0_lo += __shfl_xor_sync(0xFFFFFFFFu, a0_lo, 1);
@@ -748,7 +569,7 @@ __device__ __forceinline__ void fitq_packed_block(
                     part_out[r] = sum;
                 } else {
                     float sr = fitq_f16(s_row[r]);
-                    float y_tilde = fitq_epilogue(sum, suma0, amax0, CODE, C256, unit, sr);
+                    float y_tilde = trellis::fitq::epilogue(sum, suma0, amax0, CODE, C256, unit, sr);
                     if (rot_out > 1u) {
                         y_smem[lr0 + tid] = y_tilde;
                     } else {
@@ -774,8 +595,8 @@ __device__ __forceinline__ void fitq_packed_block(
 
         for (uint32_t tj = tj_s + warp; tj < tj_e; tj += 8u) {
             const uint32_t* tptr = tile_row + (uint64_t)tj * (uint64_t)TW;
-            uint32_t q_lo = fitq_step_decode<CODE>(tptr, st_lo);
-            uint32_t q_hi = fitq_step_decode<CODE, true>(tptr, st_lo);
+            uint32_t q_lo = trellis::fitq::decode_step<CODE>(tptr, st_lo);
+            uint32_t q_hi = trellis::fitq::decode_step<CODE, true>(tptr, st_lo);
             uint32_t col4 = (tj << 2) | lane4;
             #pragma unroll
             for (int b = 0; b < BM; b++) {
@@ -812,7 +633,7 @@ __device__ __forceinline__ void fitq_packed_block(
                     float am = *reinterpret_cast<const float*>(meta_base + (uint64_t)b * 8ull);
                     int32_t sa = *reinterpret_cast<const int32_t*>(meta_base + (uint64_t)b * 8ull + 4ull);
                     float sr = fitq_f16(s_row[r]);
-                    float y_tilde = fitq_epilogue(sum, sa, am, CODE, C256, unit, sr);
+                    float y_tilde = trellis::fitq::epilogue(sum, sa, am, CODE, C256, unit, sr);
                     if (rot_out > 1u) {
                         y_smem[b * ob + lr0 + tid] = y_tilde;
                     } else {

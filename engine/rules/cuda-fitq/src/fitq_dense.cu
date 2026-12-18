@@ -1,5 +1,6 @@
 // Dense FITQ 1.0 CUDA kernels.
 #include <tessera/1/core>
+#include <tessera/1/trellis>
 #include "fitq_decode.cuh"
 
 #ifndef FITQ_SMEM
@@ -22,7 +23,7 @@ extern "C" __global__ void fitq_dense_prep(
     uint32_t n = hdr[0];
     uint32_t rot_in = hdr[2];
     uint32_t code_id = hdr[5];
-    uint32_t stream_len = fitq_stream_bytes(code_id, n, k);
+    uint32_t stream_len = trellis::fitq::stream_bytes(code_id, n, k);
     const uint32_t* sign_in = reinterpret_cast<const uint32_t*>(w + 32u + stream_len + n * 2u);
 
     fitq_prep_row(
@@ -74,7 +75,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS) void fitq_dense_gemm(
     uint32_t m_cnt = m - m_base;
     if (m_cnt > FITQ_BM) m_cnt = FITQ_BM;
 
-    uint32_t stream_len = fitq_stream_bytes(FITQ_CODE_ID, n, k);
+    uint32_t stream_len = trellis::fitq::stream_bytes(FITQ_CODE_ID, n, k);
     const uint8_t* streams = w + 32u;
     const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
     uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5) * 4u) : 0u;
@@ -158,7 +159,7 @@ extern "C" __global__ void fitq_dense_reduce(
     uint32_t rot_out = hdr[3];
     float unit = __uint_as_float(hdr[4]);
 
-    uint32_t stream_len = fitq_stream_bytes(FITQ_CODE_ID, n, k);
+    uint32_t stream_len = trellis::fitq::stream_bytes(FITQ_CODE_ID, n, k);
     const uint8_t* streams = w + 32u;
     const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
     uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5) * 4u) : 0u;
@@ -169,7 +170,7 @@ extern "C" __global__ void fitq_dense_reduce(
     uint64_t meta_off = ((uint64_t)k + 15ull) & ~15ull;
     float amax = *reinterpret_cast<const float*>(prep + meta_off);
     int32_t suma = *reinterpret_cast<const int32_t*>(prep + meta_off + 4ull);
-    int32_t c256 = fitq_centre256(FITQ_CODE_ID);
+    int32_t c256 = trellis::fitq::centre256(FITQ_CODE_ID);
     uint32_t y_bf16 = flags & FITQ_FLAG_Y_BF16;
 
     if (tid < ob) {
@@ -178,7 +179,7 @@ extern "C" __global__ void fitq_dense_reduce(
         for (uint32_t sp = 0u; sp < splits; sp++) {
             sum += part[(uint64_t)sp * (uint64_t)n + r];
         }
-        float y_tilde = fitq_epilogue(sum, suma, amax, FITQ_CODE_ID, c256, unit, fitq_f16(s_row[r]));
+        float y_tilde = trellis::fitq::epilogue(sum, suma, amax, FITQ_CODE_ID, c256, unit, fitq_f16(s_row[r]));
         if (rot_out > 1u) {
             y_smem[tid] = y_tilde;
         } else {
