@@ -25,19 +25,15 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
-fn check_unit(val: f32, field: &'static str) -> Result<f32, Refusal> {
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return Err(bad(format!("{field} must be in [0, 1]"), field));
-    }
-    Ok(val)
-}
-
 fn parse_unit(raw: &str, field: &'static str) -> Result<f32, Refusal> {
     let val: f32 = raw
         .trim()
         .parse()
         .map_err(|_| bad(format!("{field} must be a number in [0, 1]"), field))?;
-    check_unit(val, field)
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(bad(format!("{field} must be in [0, 1]"), field));
+    }
+    Ok(val)
 }
 
 fn parse_pos(raw: &str, field: &'static str) -> Result<usize, Refusal> {
@@ -67,21 +63,32 @@ fn split_csv(raw: &str) -> Option<Vec<String>> {
     (!list.is_empty()).then_some(list)
 }
 
+/// The number fields, each with its other name.
+const NUMBERS: [(&str, &str); 4] = [
+    ("conf", "conf"),
+    ("iou", "iou"),
+    ("max_det", "max_det"),
+    ("imgsz", "image_size"),
+];
+
+/// Sets `field` from its text. Other names do nothing.
+fn set(out: &mut DetectRequest, field: &str, raw: &str) -> Result<(), Refusal> {
+    match field {
+        "conf" => out.conf = parse_unit(raw, "conf")?,
+        "iou" => out.iou = parse_unit(raw, "iou")?,
+        "max_det" => out.max_det = parse_pos(raw, "max_det")?,
+        "imgsz" | "image_size" => out.imgsz = Some(check_imgsz(parse_pos(raw, "imgsz")?)?),
+        "classes" => out.classes = split_csv(raw).or(out.classes.take()),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn apply_query(query: &str, out: &mut DetectRequest) -> Result<(), Refusal> {
-    if let Some(v) = query_param(query, "conf") {
-        out.conf = parse_unit(&v, "conf")?;
-    }
-    if let Some(v) = query_param(query, "iou") {
-        out.iou = parse_unit(&v, "iou")?;
-    }
-    if let Some(v) = query_param(query, "max_det") {
-        out.max_det = parse_pos(&v, "max_det")?;
-    }
-    if let Some(v) = query_param(query, "imgsz").or_else(|| query_param(query, "image_size")) {
-        out.imgsz = Some(check_imgsz(parse_pos(&v, "imgsz")?)?);
-    }
-    if let Some(v) = query_param(query, "classes") {
-        out.classes = split_csv(&v);
+    for (field, other) in NUMBERS.into_iter().chain([("classes", "classes")]) {
+        if let Some(v) = query_param(query, field).or_else(|| query_param(query, other)) {
+            set(out, field, &v)?;
+        }
     }
     Ok(())
 }
@@ -91,39 +98,13 @@ fn parse_multipart(ct: &str, query: &str, body: &[u8]) -> Result<DetectRequest, 
     let mut out = DetectRequest::new(Vec::new());
     apply_query(query, &mut out)?;
     for part in parts {
-        let text = || String::from_utf8_lossy(part.data).into_owned();
-        match part.name {
-            "file" | "image" => out.image = part.data.to_vec(),
-            "conf" => {
-                let s = text();
-                if !s.trim().is_empty() {
-                    out.conf = parse_unit(&s, "conf")?;
-                }
-            }
-            "iou" => {
-                let s = text();
-                if !s.trim().is_empty() {
-                    out.iou = parse_unit(&s, "iou")?;
-                }
-            }
-            "max_det" => {
-                let s = text();
-                if !s.trim().is_empty() {
-                    out.max_det = parse_pos(&s, "max_det")?;
-                }
-            }
-            "imgsz" | "image_size" => {
-                let s = text();
-                if !s.trim().is_empty() {
-                    out.imgsz = Some(check_imgsz(parse_pos(&s, "imgsz")?)?);
-                }
-            }
-            "classes" => {
-                if let Some(list) = split_csv(&text()) {
-                    out.classes = Some(list);
-                }
-            }
-            _ => {}
+        if matches!(part.name, "file" | "image") {
+            out.image = part.data.to_vec();
+            continue;
+        }
+        let text = String::from_utf8_lossy(part.data);
+        if !text.trim().is_empty() {
+            set(&mut out, part.name, &text)?;
         }
     }
     if out.image.is_empty() {
@@ -148,36 +129,19 @@ fn parse_json(query: &str, body: &[u8]) -> Result<DetectRequest, Refusal> {
     }
     let mut out = DetectRequest::new(bytes);
     apply_query(query, &mut out)?;
-    if let Some(v) = obj.get("conf").filter(|v| !v.is_null()) {
-        let f = v
-            .as_f64()
-            .ok_or_else(|| bad("conf must be a number in [0, 1]", "conf"))?;
-        out.conf = check_unit(f as f32, "conf")?;
-    }
-    if let Some(v) = obj.get("iou").filter(|v| !v.is_null()) {
-        let f = v
-            .as_f64()
-            .ok_or_else(|| bad("iou must be a number in [0, 1]", "iou"))?;
-        out.iou = check_unit(f as f32, "iou")?;
-    }
-    if let Some(v) = obj.get("max_det").filter(|v| !v.is_null()) {
-        let n = v
-            .as_u64()
-            .filter(|&n| n > 0)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| bad("max_det must be a positive integer", "max_det"))?;
-        out.max_det = n;
-    }
-    if let Some(v) = obj
-        .get("imgsz")
-        .filter(|v| !v.is_null())
-        .or_else(|| obj.get("image_size").filter(|v| !v.is_null()))
-    {
-        let n = v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| bad("imgsz must be a positive integer", "imgsz"))?;
-        out.imgsz = Some(check_imgsz(n)?);
+    let given = |name: &str| obj.get(name).filter(|v| !v.is_null());
+    for (field, other) in NUMBERS {
+        let Some(v) = given(field).or_else(|| given(other)) else {
+            continue;
+        };
+        let Value::Number(n) = v else {
+            let want = match field {
+                "conf" | "iou" => "a number in [0, 1]",
+                _ => "a positive integer",
+            };
+            return Err(bad(format!("{field} must be {want}"), field));
+        };
+        set(&mut out, field, &n.to_string())?;
     }
     if let Some(v) = obj.get("classes") {
         out.classes = match v {
