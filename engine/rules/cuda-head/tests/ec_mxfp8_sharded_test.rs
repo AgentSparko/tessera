@@ -33,7 +33,7 @@ fn ec_sharded_raw() {
     let all_w = EcMxfp8.unpack_all(&whole_ec);
     let w_ref = Tensor::f32(vec![64, k], all_w[64 * k..128 * k].to_vec());
     let xt = Tensor::f32(vec![m, k], x);
-    let g = linear(&[Dim::bounded(Rows, 64)], 64, k as u64);
+    let g = linear(&[Dim::bounded(Rows, 64)], k as u64, 64);
     let eval = |wt| {
         tessera_interp::run(&g, &[wt], 0, std::slice::from_ref(&xt)).unwrap()[0]
             .floats()
