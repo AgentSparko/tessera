@@ -626,6 +626,51 @@ fn picked_mxfp4_cuda_parity() {
 }
 
 #[test]
+fn picked_mxfp4_k768_cancellation() {
+    let plat = cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None);
+    let gpu = cuda_settings_strict();
+    // Tail columns isolate the last activation.
+    let mut w = vec![0u8; 4 * 34 * 408];
+    for (i, row) in w.as_chunks_mut::<408>().0.iter_mut().enumerate() {
+        if i % 34 < 32 {
+            row[0] = 127;
+            row[1..17].fill(0x22);
+        } else {
+            row[391] = 127;
+            row[407] = 0x20;
+        }
+    }
+    for (rows, entry) in [(1, WIDE), (5, GRP4)] {
+        let mut ids = vec![0; rows * 4];
+        ids[rows * 4 - 1] = 1;
+        for bf16 in [false, true] {
+            let spec = PickSpec::new(4, 4, 34, 768).fl(u8::from(bf16));
+            let dev = mxfp4_dev(&plat, bf16, Compute::Exact);
+            let plan = lower(&picked_graph(spec, None), 0, &[(Rows, rows as u64)], &dev).unwrap();
+            let step = plan.steps.last().unwrap();
+            assert_eq!(step_entry(step), entry);
+            assert!(step_text(step).contains("#define MX4_K768 1"));
+            let Some(settings) = &gpu else { continue };
+            let big = 2.0f32.powi(127);
+            for (a, b) in [(big, big), (1.0, 2.0f32.powi(26))] {
+                let mut x = vec![0.0; rows * 768];
+                for r in x.as_chunks_mut::<768>().0 {
+                    r[0] = -a;
+                    r[8..11].copy_from_slice(&[a, b, -b]);
+                    r[767] = 2.0;
+                }
+                let got = run_cuda_picked(settings, spec, (rows, None), &w, &x, &ids, entry);
+                assert_eq!(got.len(), ids.len() * 34);
+                for row in got.as_chunks::<34>().0 {
+                    assert_eq!(&row[..32], &[0.0; 32]);
+                    assert_eq!(&row[32..], &[2.0; 2]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn picked_mxfp4_codes_scale() {
     let Some(settings) = cuda_settings() else {
         return;

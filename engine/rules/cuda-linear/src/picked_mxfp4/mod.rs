@@ -15,6 +15,9 @@ const SRC: &str = include_str!("picked_mxfp4.cu");
 const WIDE_WARPS: usize = 4;
 const SMEM_U32_PER_WARP: usize = 140;
 const WIDE_SMEM: usize = WIDE_WARPS * SMEM_U32_PER_WARP * 4;
+const K768_COLS_PER_CTA: usize = WIDE_WARPS * 8;
+const K768_WIDE_SMEM: usize = WIDE_WARPS * 208 * 4;
+const K768_GRP_SMEM: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
 const SORT_THREADS: usize = 256;
 const SORT_SMEM: usize = 2064 * 4;
 const GRP_BM: usize = 4;
@@ -159,6 +162,10 @@ fn common_defs(
             defs.push(("MX4_CLAMP_BITS", k.clamp_bits as usize));
         }
     }
+    if k.is_k768() {
+        defs.push(("MX4_K768", 1));
+        return defs;
+    }
     if k.k < 1024 {
         defs.push(("MX4_NO_MAIN", 1));
     }
@@ -179,12 +186,12 @@ fn common_defs(
     work = self.rows * self.n * self.k,
     accepts = match input { 0 => plain_bf16(form) == Some(self.x_bf16), 1 => form.name() == self.form.name(), 2 => form.name() == "u32", _ => false },
     emits = x_accepts(self.y_bf16, form),
-    needs = needs(Backend::Cuda, self.kind.smem(), self.kind.threads()),
+    needs = needs(Backend::Cuda, self.smem(), self.kind.threads()),
     order = Order::PerConfig,
     source = picked_source(self),
     launches = picked_launches,
     shape = Shape::grid(
-        (self.kind.across(self.n), if self.kind == PickKind::Grp { self.aux } else { self.rows }),
+        (self.across(), if self.kind == PickKind::Grp { self.aux } else { self.rows }),
         self.kind.threads(),
     ),
     load = picked_load,
@@ -192,6 +199,7 @@ fn common_defs(
         (self.kind, self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
         (self.aux, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.clamp_bits, self.evict, self.min_blocks, self.form.name()),
     )),
+    pdl,
     unproven,
 )]
 struct CudaPickedMxfp4 {
@@ -212,6 +220,36 @@ struct CudaPickedMxfp4 {
     evict: u32,
     min_blocks: Option<u32>,
     form: &'static dyn Stored,
+}
+
+impl CudaPickedMxfp4 {
+    fn is_k768(&self) -> bool {
+        matches!(self.kind, PickKind::Wide | PickKind::Grp)
+            && self.k == 768
+            && self.n.is_multiple_of(2)
+            && self.offset.is_multiple_of(2)
+            && self.stride.is_multiple_of(2)
+    }
+
+    fn across(&self) -> usize {
+        if self.is_k768() {
+            self.n.div_ceil(K768_COLS_PER_CTA)
+        } else {
+            self.kind.across(self.n)
+        }
+    }
+
+    fn smem(&self) -> usize {
+        if self.is_k768() {
+            if self.kind == PickKind::Grp {
+                K768_GRP_SMEM
+            } else {
+                K768_WIDE_SMEM
+            }
+        } else {
+            self.kind.smem()
+        }
+    }
 }
 
 fn picked_source(k: &CudaPickedMxfp4) -> Source {
@@ -245,11 +283,16 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
         };
         (k.rows, 4 * k.rows, sk, 24.0, 48.0)
     };
-    let groups = k.kind.across(k.n) * tile_rows;
+    let groups = k.across() * tile_rows;
+    let trips = if k.is_k768() {
+        4.0
+    } else {
+        (k.k as f64 / step_k).max(1.0)
+    };
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: (k.k as f64 / step_k).max(1.0),
+        trips,
         trip: Ops {
             float: float_ops,
             int: 20.0,
@@ -268,7 +311,7 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
         ],
         written: (y_elem * k.rows * k.n) as f64,
         flight: 256.0,
-        group_bytes: k.kind.smem() as f64,
+        group_bytes: k.smem() as f64,
     })
 }
 
@@ -288,6 +331,7 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     load = grp_meta_load,
     load_key = load_key((self.rows, self.count, self.first)),
     shared,
+    pdl,
     unproven,
 )]
 struct CudaPickedMxfp4Group {
@@ -387,21 +431,23 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             (max_tiles(site.m, pick.count), meta_len(site.m, pick.count))
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
-        && u32::try_from(site.n.div_ceil(WIDE_WARPS)).is_ok()
     {
-        let group = CudaPickedMxfp4Group {
-            rows: site.m,
-            count: pick.count,
-            first,
-        };
-        return Some(vec![
-            Draft::new(group, [Read::Node(pick.ids)], mlen),
-            Draft::new(
-                make(PickKind::Grp, mt),
-                [Read::Node(site.x), Read::Node(site.w), Read::Draft(0)],
-                site.m * site.n,
-            ),
-        ]);
+        let kern = make(PickKind::Grp, mt);
+        if u32::try_from(kern.across()).is_ok() {
+            let group = CudaPickedMxfp4Group {
+                rows: site.m,
+                count: pick.count,
+                first,
+            };
+            return Some(vec![
+                Draft::new(group, [Read::Node(pick.ids)], mlen),
+                Draft::new(
+                    kern,
+                    [Read::Node(site.x), Read::Node(site.w), Read::Draft(0)],
+                    site.m * site.n,
+                ),
+            ]);
+        }
     }
 
     let explicit_narrow = tree
@@ -422,10 +468,11 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         PickKind::Wide
     };
-    u32::try_from(kind.across(site.n)).ok()?;
+    let kern = make(kind, first);
+    u32::try_from(kern.across()).ok()?;
     u16::try_from(site.m).ok()?;
     Some(vec![Draft::new(
-        make(kind, first),
+        kern,
         [site.x, site.w, pick.ids],
         site.m * site.n,
     )])

@@ -107,6 +107,175 @@ TESSERA_FN u32 mx4_ld_sm1(const u32* s, u32 wi, u32 sh) {
     return out;
 }
 
+TESSERA_FN uint4 mx4_ld_w4(const void* p, u64 pol) {
+#if MX4_EVICT == 2
+    (void)pol;
+    return lu_ld_cs4(p);
+#elif MX4_EVICT == 1
+    return lu_ld_evict4(p, pol);
+#else
+    (void)pol;
+    return lu_ld_nc4(p);
+#endif
+}
+
+#if defined(MX4_K768) && MX4_K768 == 1
+TESSERA_FN void mx4_ldg_x4(const mma::x_t* __restrict__ p, float4& a) {
+#if defined(X_BF16)
+    uint2 h = __ldg(reinterpret_cast<const uint2*>(p));
+    a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                    __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+#else
+    a = __ldg(reinterpret_cast<const float4*>(p));
+#endif
+}
+
+TESSERA_FN void mx4_ldg_x8(const mma::x_t* __restrict__ p, float4& a, float4& b) {
+#if defined(X_BF16)
+    uint4 h = __ldg(reinterpret_cast<const uint4*>(p));
+    a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                    __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+    b = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u),
+                    __uint_as_float(h.w << 16u), __uint_as_float(h.w & 0xFFFF0000u));
+#else
+    a = __ldg(reinterpret_cast<const float4*>(p));
+    b = __ldg(reinterpret_cast<const float4*>(p + 4u));
+#endif
+}
+
+TESSERA_FN void mx4_e2m1_h4(u32 q, u32& h0, u32& h1, u32& h2, u32& h3) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200) && !defined(MX4_FORCE_ALU)
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+#else
+    u32 h04 = mx4_nib2(q), h15 = mx4_nib2(q >> 4u);
+    u32 h26 = mx4_nib2(q >> 8u), h37 = mx4_nib2(q >> 12u);
+    h0 = (h04 & 0xFFFFu) | ((h15 & 0xFFFFu) << 16u);
+    h1 = (h26 & 0xFFFFu) | ((h37 & 0xFFFFu) << 16u);
+    h2 = (h04 >> 16u) | (h15 & 0xFFFF0000u);
+    h3 = (h26 >> 16u) | (h37 & 0xFFFF0000u);
+#endif
+}
+
+// FP32 pre-scale before FMA for exact E8M0 range.
+TESSERA_FN float mx4_fma_h4_x4(u32 ha, u32 hb, float sc, float4 x4, float acc) {
+    // Match the nested FMA order in mx4_dot8 within each four.
+    acc = fmaf(mma::f16_to_f32(hb >> 16u) * sc, x4.w, acc);
+    acc = fmaf(mma::f16_to_f32(hb & 0xFFFFu) * sc, x4.z, acc);
+    acc = fmaf(mma::f16_to_f32(ha >> 16u) * sc, x4.y, acc);
+    acc = fmaf(mma::f16_to_f32(ha & 0xFFFFu) * sc, x4.x, acc);
+    return acc;
+}
+
+TESSERA_FN float mx4_fma_q8(u32 q, float sc, float4 xa, float4 xb, float acc) {
+    u32 h0, h1, h2, h3;
+    mx4_e2m1_h4(q, h0, h1, h2, h3);
+    acc = mx4_fma_h4_x4(h0, h1, sc, xa, acc);
+    return mx4_fma_h4_x4(h2, h3, sc, xb, acc);
+}
+
+template <u32 MAX_NR>
+TESSERA_FN void mx4_rows_q8(
+    u32 q, float sc, const mma::x_t* __restrict__ x, const u64* sm_xoff, u64 col_k, u32 nr,
+    float (&acc)[MAX_NR]) {
+    u32 h0, h1, h2, h3;
+    mx4_e2m1_h4(q, h0, h1, h2, h3);
+#pragma unroll
+    for (u32 r = 0u; r < MAX_NR; r++) {
+        if (r < nr) {
+            const mma::x_t* xp = x + sm_xoff[r] + col_k;
+            float4 x4;
+            mx4_ldg_x4(xp, x4);
+            acc[r] = mx4_fma_h4_x4(h0, h1, sc, x4, acc[r]);
+            mx4_ldg_x4(xp + 4u, x4);
+            acc[r] = mx4_fma_h4_x4(h2, h3, sc, x4, acc[r]);
+        }
+    }
+}
+
+TESSERA_FN void mx4_store_pair(mma::y_t* out, u64 base, float y0, float y1) {
+    if ((base & 1ull) == 0ull) {
+        mma::store_y2(out + base, y0, y1);
+    } else {
+        mma::store_y(out, base, y0);
+        mma::store_y(out, base + 1ull, y1);
+    }
+}
+
+TESSERA_FN void mx4_ld768_pair(const u8* wp, u32 lane, u64 pol, uint4& pf0, uint4& pf1) {
+    pf0 = mx4_ld_w4(wp + (u64(lane) << 4u), pol);
+    pf1 = make_uint4(0u, 0u, 0u, 0u);
+    if (lane < 19u) pf1 = mx4_ld_w4(wp + 512ull + (u64(lane) << 4u), pol);
+}
+
+TESSERA_FN void mx4_st768_pair(u32* sm, u32 lane, uint4 pf0, uint4 pf1) {
+    *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pf0;
+    if (lane < 19u) *reinterpret_cast<uint4*>(sm + ((32u + lane) << 2u)) = pf1;
+}
+
+template <u32 MAX_NR>
+TESSERA_FN void mx4_k768_run(
+    u32* sm, const mma::x_t* __restrict__ x, const u8* __restrict__ wp, mma::y_t* __restrict__ out,
+    const u32* sm_rid, const u64* sm_xoff, u32 nr, u32 np, u32 n, u32 col_w, u32 lane, u64 pol) {
+    const u8* s8 = reinterpret_cast<const u8*>(sm);
+    u32 lb = lane >> 2u;
+    u32 sub_off = 1u + ((lane & 3u) << 2u);
+    u32 sh = ((lb + 1u) & 3u) << 3u;
+    uint4 pf0, pf1;
+    mx4_ld768_pair(wp, lane, pol, pf0, pf1);
+#pragma unroll 1
+    for (u32 p = 0u; p < np; p++) {
+        mx4_st768_pair(sm, lane, pf0, pf1);
+        __syncwarp();
+        if (p + 1u < np) {
+            mx4_ld768_pair(wp + u64(p + 1u) * 816ull, lane, pol, pf0, pf1);
+        }
+        float acc0[MAX_NR], acc1[MAX_NR];
+#pragma unroll
+        for (u32 r = 0u; r < MAX_NR; r++) {
+            acc0[r] = 0.0f;
+            acc1[r] = 0.0f;
+        }
+#if defined(MX4_ONLY_KIND) && MX4_ONLY_KIND == 1
+#pragma unroll
+#else
+#pragma unroll 1
+#endif
+        for (u32 step = 0u; step < 3u; step++) {
+            u32 bo0 = ((step << 3u) + lb) * 17u;
+            u32 wi0 = (bo0 + sub_off) >> 2u;
+            u64 col_k = (u64(step) << 8u) + u64(lane << 3u);
+            if constexpr (MAX_NR == 1u) {
+                float4 xa, xb;
+                mx4_ldg_x8(x + sm_xoff[0] + col_k, xa, xb);
+                acc0[0] = mx4_fma_q8(mx4_ld_sm1(sm, wi0, sh), mx4_e8m0(s8[bo0]), xa, xb, acc0[0]);
+                acc1[0] = mx4_fma_q8(mx4_ld_sm1(sm, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]), xa,
+                                     xb, acc1[0]);
+            } else {
+                mx4_rows_q8<MAX_NR>(mx4_ld_sm1(sm, wi0, sh), mx4_e8m0(s8[bo0]), x, sm_xoff, col_k,
+                                    nr, acc0);
+                mx4_rows_q8<MAX_NR>(mx4_ld_sm1(sm, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]), x,
+                                    sm_xoff, col_k, nr, acc1);
+            }
+        }
+#pragma unroll
+        for (u32 r = 0u; r < MAX_NR; r++) {
+            if (r < nr) {
+                float s0 = lu_warp_sum(acc0[r]);
+                float s1 = lu_warp_sum(acc1[r]);
+                if (lane == 0u) {
+                    u64 out_base = u64(sm_rid[r]) * u64(n) + u64(col_w + (p << 1u));
+                    mx4_store_pair(out, out_base, mx4_finish(s0), mx4_finish(s1));
+                }
+            }
+        }
+        __syncwarp();
+    }
+}
+#else
 template <u32 M>
 TESSERA_FN void mx4_step8(float acc[M], const u32* sm_u32, const u8* sm_u8, u32 b_off, u32 sub_off,
                           const mma::x_t* __restrict__ x, const u64 x_off[M], u64 col) {
@@ -138,18 +307,6 @@ TESSERA_FN void mx4_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, u32
     }
 }
 #endif
-
-TESSERA_FN uint4 mx4_ld_w4(const void* p, u64 pol) {
-#if MX4_EVICT == 2
-    (void)pol;
-    return lu_ld_cs4(p);
-#elif MX4_EVICT == 1
-    return lu_ld_evict4(p, pol);
-#else
-    (void)pol;
-    return lu_ld_nc4(p);
-#endif
-}
 
 #if !defined(MX4_K1024)
 #if !defined(MX4_K512)
@@ -286,6 +443,7 @@ template <u32 WARPS>
 TESSERA_FN void mx4_dec_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                                 const u32* __restrict__ ids, mma::y_t* __restrict__ out, u32 n,
                                 u32 k, u32 count, u32 stride, u32 offset, u32 repeat, u32 first) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_buf[WARPS][140];
     __shared__ float sm_red[WARPS];
     u32 warp = threadIdx.x >> 5u;
@@ -336,6 +494,7 @@ TESSERA_FN void mx4_grp_finish(u32* sm_u32, const mma::x_t* __restrict__ x,
         if (lane == 0u) mma::store_y(out, u64(rids[r]) * u64(n) + u64(col), mx4_finish(s));
     }
 }
+#endif
 
 TESSERA_FN u32 mx4_bucket_of(u32 raw, u32 first, u32 count) {
     return (raw >= first && raw - first < count) ? (raw - first) : count;
@@ -372,12 +531,37 @@ extern "C" __global__ __launch_bounds__(MX4_WIDE_THREADS, MX4_WIDE_BLK) void
 cuda_picked_mxfp4_dec_wide(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                            const u32* __restrict__ ids, mma::y_t* __restrict__ out, u32 n, u32 k,
                            u32 count, u32 stride, u32 offset, u32 repeat, u32 first) {
-    __shared__ __align__(16) u32 sm_buf[4][140];
+    TESSERA_PDL();
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
+    u32 row = blockIdx.y;
+#if defined(MX4_K768) && MX4_K768 == 1
+    (void)k;
+    __shared__ __align__(16) u32 sm_buf[4][208];
+    u32 col_w = (blockIdx.x << 5u) + (warp << 3u);
+    if (col_w >= n) return;
+    u32 np = min(4u, (n - col_w) >> 1u);
+    u32 raw = __ldg(ids + row);
+    if (raw < first || (raw - first) >= count) {
+        if (lane < (np << 1u)) {
+            mma::store_y(out, u64(row) * u64(n) + u64(col_w + lane), 0.0f);
+        }
+        return;
+    }
+    u32 id = raw - first;
+    u64 w_row0 = u64(id) * u64(stride) + u64(offset) + u64(col_w);
+    const u8* wp = w + w_row0 * 408ull;
+    const u64 xoff = u64(row / repeat) * 768ull;
+#if MX4_EVICT == 1
+    u64 pol = lu_evict_pol();
+#else
+    u64 pol = 0ull;
+#endif
+    mx4_k768_run<1u>(sm_buf[warp], x, wp, out, &row, &xoff, 1u, np, n, col_w, lane, pol);
+#else
+    __shared__ __align__(16) u32 sm_buf[4][140];
     u32 col = (blockIdx.x << 2u) + warp;
     if (col >= n) return;
-    u32 row = blockIdx.y;
     u32 raw = ids[row];
     if (raw < first || (raw - first) >= count) {
         if (lane == 0u) mma::store_y(out, u64(row) * u64(n) + u64(col), 0.0f);
@@ -390,10 +574,11 @@ cuda_picked_mxfp4_dec_wide(const mma::x_t* __restrict__ x, const u8* __restrict_
     mx4_row_accum<1u, 1u>(acc, sm_buf[warp], x, x_off, w, w_row, count, stride, k, 0u, lane, true);
     float s = lu_warp_sum(acc[0]);
     if (lane == 0u) mma::store_y(out, u64(row) * u64(n) + u64(col), mx4_finish(s));
+#endif
 }
 #endif
 
-#if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 2
+#if (!defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 2) && (!defined(MX4_K768) || MX4_K768 == 0)
 // 4-warp split-K narrow-N direct MXFP4 picked decode.
 extern "C" __global__ __launch_bounds__(MX4_NAR4_THREADS, MX4_NAR4_BLK) void
 cuda_picked_mxfp4_dec_nar4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
@@ -403,7 +588,7 @@ cuda_picked_mxfp4_dec_nar4(const mma::x_t* __restrict__ x, const u8* __restrict_
 }
 #endif
 
-#if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 3
+#if (!defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 3) && (!defined(MX4_K768) || MX4_K768 == 0)
 // 8-warp split-K narrow-N direct MXFP4 picked decode.
 extern "C" __global__ __launch_bounds__(MX4_NAR8_THREADS, MX4_NAR8_BLK) void
 cuda_picked_mxfp4_dec_nar8(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
@@ -418,6 +603,7 @@ cuda_picked_mxfp4_dec_nar8(const mma::x_t* __restrict__ x, const u8* __restrict_
 extern "C" __global__ __launch_bounds__(MX4_SORT_THREADS, MX4_SORT_BLK) void
 cuda_picked_mxfp4_group(const u32* __restrict__ ids, u32* __restrict__ meta, u32 rows, u32 count,
                         u32 first, u32 bm) {
+    TESSERA_PDL();
     __shared__ u32 sh[2048];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -481,6 +667,60 @@ extern "C" __global__ __launch_bounds__(MX4_GRP_THREADS, MX4_GRP_BLK) void
 cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                        const u32* __restrict__ meta, mma::y_t* __restrict__ out, u32 n, u32 k,
                        u32 count, u32 stride, u32 offset, u32 repeat, u32 max_tiles) {
+    TESSERA_PDL();
+#if defined(MX4_K768) && MX4_K768 == 1
+    (void)k;
+    __shared__ __align__(16) u32 sm_buf[4][208];
+    __shared__ __align__(8) u64 sm_xoff[4];
+    __shared__ u32 sm_rid[4];
+    u32 tile_idx = blockIdx.y;
+    if (tile_idx >= meta[0]) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 col_w = (blockIdx.x << 5u) + (warp << 3u);
+    u32 e = meta[1u + 3u * tile_idx];
+    u32 start = meta[2u + 3u * tile_idx];
+    u32 nr = meta[3u + 3u * tile_idx];
+    const u32* order = meta + 1u + 3u * max_tiles;
+    if (e == count) {
+        if (col_w < n) {
+            u32 nc = min(8u, n - col_w);
+            for (u32 r = 0u; r < nr; r++) {
+                u32 row = __ldg(order + start + r);
+                if (lane < nc) {
+                    mma::store_y(out, u64(row) * u64(n) + u64(col_w + lane), 0.0f);
+                }
+            }
+        }
+        return;
+    }
+    if (tid < nr) {
+        u32 row = __ldg(order + start + tid);
+        sm_rid[tid] = row;
+        sm_xoff[tid] = u64(row / repeat) * 768ull;
+    }
+    prim::block_sync();
+    if (col_w >= n) return;
+    u32 np = min(4u, (n - col_w) >> 1u);
+    u64 w_row0 = u64(e) * u64(stride) + u64(offset) + u64(col_w);
+    const u8* wp = w + w_row0 * 408ull;
+#if MX4_EVICT == 1
+    u64 pol = lu_evict_pol();
+#else
+    u64 pol = 0ull;
+#endif
+    if (nr == 1u) {
+        mx4_k768_run<1u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, 1u, np, n, col_w, lane,
+                             pol);
+    } else if (nr == 2u) {
+        mx4_k768_run<2u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, 2u, np, n, col_w, lane,
+                             pol);
+    } else {
+        mx4_k768_run<4u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, nr, np, n, col_w, lane,
+                             pol);
+    }
+#else
     __shared__ __align__(16) u32 sm_buf[4][140];
     u32 tile_idx = blockIdx.y;
     if (tile_idx >= meta[0]) return;
@@ -506,6 +746,7 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         case 3u: mx4_grp_finish<3u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride, repeat, col, lane); break;
         default: mx4_grp_finish<4u>(sm_buf[warp], x, w, out, order, start, n, k, w_row, count, stride, repeat, col, lane); break;
     }
+#endif
 }
 #endif
 
