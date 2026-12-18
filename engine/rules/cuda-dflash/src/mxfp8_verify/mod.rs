@@ -295,10 +295,12 @@ pub(super) fn mv_load(
         width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
         fresh: 1.0,
         shared: if k512 { 4.0 } else { 6.0 },
-        held: if m <= 8 {
-            if ks > 1 { 96.0 } else { 77.0 }
-        } else {
-            113.0
+        held: match (m <= 8, one_chunk(kk, ks), ks > 1) {
+            (true, true, _) => 48.0,
+            (true, false, true) => 96.0,
+            (true, false, false) => 77.0,
+            (false, true, _) => 64.0,
+            (false, false, _) => 113.0,
         },
         fp8_flops: (2 * BN * m_pad * 512 / THREADS) as f64,
         ..Ops::default()
@@ -322,14 +324,16 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
     let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
     let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
     push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
-    let mut written = (y_e * m * n) as f64;
+    let written = (y_e * m * n) as f64;
     if k.ks > 1 {
-        let sk_bytes = (4 * k.ks * m * nb * BN) as f64;
-        reads.push(sk_bytes);
-        written += sk_bytes;
+        // Fused split-K partials stay transient in L2.
+        reads.push((4 * k.ks * m * nb * BN) as f64);
     }
     let mut load = mv_load(m, kk, k.ks, nb * k.ks, x_bf16, reads, written)?;
     load.group_bytes = ver_smem(k) as f64;
+    if k.short_k {
+        load.trip.held = if m <= 8 { 53.0 } else { 69.0 };
+    }
     Some(load)
 }
 

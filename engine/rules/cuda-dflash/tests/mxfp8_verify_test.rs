@@ -143,6 +143,16 @@ fn verify_wins() {
     assert!(!sk(&ds, 5120, 2048, 0) && !sk(&ds, 512, 5120, 0));
     ps(&mut ds, "cuda_mxfp8_verify:short_k=0");
     assert!(!sk(&ds, 5120, 576, 0));
+    let gb = Platform::preset("cuda", "sm_121").unwrap();
+    let dgb = Device::default()
+        .on(gb)
+        .pinned(d121.pins.clone())
+        .with_compute(Compute::Bf16);
+    assert_eq!(dgb.cache(), Some(22e6));
+    for m in [6, 8, 16] {
+        let (e, t) = meta(&lo(512, 5120, m, true, 0, &dgb));
+        assert!(e == es[usize::from(m <= 8) * 2 + 1] && t.contains("MV_ONE_CHUNK 1"));
+    }
 }
 
 #[test]
