@@ -43,11 +43,12 @@ pub struct YoloOptions {
     pub classes: Vec<String>,
 }
 
-enum RunnerKind {
-    Detect,
-    Pose { kpts: usize, kpt_dim: usize },
-    Yoloe { c3: usize, bank: SharedBank },
+struct YoloeState {
+    c3: usize,
+    bank: SharedBank,
 }
+
+type RunnerKind = Yolo26Variant<YoloeState>;
 
 /// Synchronous single-resolution YOLO26 runner.
 pub struct YoloRunner {
@@ -129,7 +130,7 @@ impl YoloRunner {
                     )?)),
                 };
                 let labels = bank.borrow().default_labels.clone();
-                (RunnerKind::Yoloe { c3, bank }, labels)
+                (RunnerKind::Yoloe(YoloeState { c3, bank }), labels)
             }
         };
         let mut eff = recipe.clone();
@@ -214,10 +215,10 @@ impl YoloRunner {
     /// Explains lowering and counts rules for batch-1.
     pub fn explain_lowering(&mut self) -> Result<Option<LoweringExplain>, Error> {
         let mut sizes = vec![(DimName::Seqs, 1)];
-        if let RunnerKind::Yoloe { bank, .. } = &self.kind {
+        if let RunnerKind::Yoloe(y) = &self.kind {
             sizes.push((
                 DimName::named("Classes"),
-                bank.borrow().default_labels.len() as u64,
+                y.bank.borrow().default_labels.len() as u64,
             ));
         }
         let Some((report, plan)) = self.model.explain_launch(&sizes)? else {
@@ -243,22 +244,20 @@ impl YoloRunner {
 
     fn shared_bank(&self) -> Option<SharedBank> {
         match &self.kind {
-            RunnerKind::Yoloe { bank, .. } => Some(bank.clone()),
+            RunnerKind::Yoloe(y) => Some(y.bank.clone()),
             _ => None,
         }
     }
 
     fn detect_mode(&self) -> DetectMode {
-        match self.kind {
-            RunnerKind::Detect => DetectMode::Detect {
-                nc: self.config.nc as usize,
-            },
-            RunnerKind::Pose { kpts, kpt_dim } => DetectMode::Pose {
-                nc: self.config.nc as usize,
-                kpts,
-                kpt_dim,
-            },
-            RunnerKind::Yoloe { .. } => DetectMode::Yoloe,
+        let variant = match self.kind {
+            RunnerKind::Detect => Yolo26Variant::Detect,
+            RunnerKind::Pose { kpts, kpt_dim } => Yolo26Variant::Pose { kpts, kpt_dim },
+            RunnerKind::Yoloe(_) => Yolo26Variant::Yoloe(()),
+        };
+        DetectMode {
+            nc: self.config.nc as usize,
+            variant,
         }
     }
 
@@ -295,12 +294,11 @@ impl YoloRunner {
         classes: Option<&[String]>,
     ) -> Result<Vec<InferOut>, Error> {
         let (boxes, scores, kpts, labels, filter, inf_ms) = match &self.kind {
-            RunnerKind::Yoloe { c3, bank } => {
-                let c3 = *c3;
+            RunnerKind::Yoloe(y) => {
                 let (fused, labels, filter) =
-                    bank.borrow_mut().resolve(classes).map_err(Error::from)?;
+                    y.bank.borrow_mut().resolve(classes).map_err(Error::from)?;
                 let t_inf = Instant::now();
-                let extra = Self::prompt_inputs(fused, labels.len(), c3);
+                let extra = Self::prompt_inputs(fused, labels.len(), y.c3);
                 let (boxes, scores, _) = self.run_img(img, &extra)?;
                 let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
                 (boxes, scores, None, Some(labels), filter, inf_ms)
@@ -387,8 +385,8 @@ impl YoloRunner {
             return Err("invalid RGB image dimensions".into());
         }
         let mode = self.detect_mode();
-        let filter = match mode {
-            DetectMode::Yoloe => None,
+        let filter = match mode.variant {
+            Yolo26Variant::Yoloe(()) => None,
             _ => resolve_classes(req.classes.as_deref(), &self.labels).map_err(Error::from)?,
         };
         let t_pre = Instant::now();
@@ -431,10 +429,10 @@ fn warm_batch_plans(
     kind: &RunnerKind,
 ) -> Result<Vec<f32>, String> {
     let extra: Vec<Tensor> = match kind {
-        RunnerKind::Yoloe { c3, bank } => {
-            let nc = bank.borrow().default_labels.len();
-            let level = || (vec![0.0f32; nc * *c3], vec![0.0f32; nc]);
-            YoloRunner::prompt_inputs([level(), level(), level()], nc, *c3)
+        RunnerKind::Yoloe(y) => {
+            let nc = y.bank.borrow().default_labels.len();
+            let level = || (vec![0.0f32; nc * y.c3], vec![0.0f32; nc]);
+            YoloRunner::prompt_inputs([level(), level(), level()], nc, y.c3)
         }
         RunnerKind::Detect | RunnerKind::Pose { .. } => Vec::new(),
     };
@@ -459,13 +457,13 @@ fn decode_variant(
     default_labels: &[String],
     filter: Option<&[usize]>,
 ) -> Vec<Detection> {
-    let (nc, labels, filter, agnostic, extra) = match mode {
-        DetectMode::Detect { nc } => (nc, default_labels, filter, false, None),
-        DetectMode::Pose { nc, kpts, kpt_dim } => {
+    let (nc, labels, filter, agnostic, extra) = match mode.variant {
+        Yolo26Variant::Detect => (mode.nc, default_labels, filter, false, None),
+        Yolo26Variant::Pose { kpts, kpt_dim } => {
             let extra = (out.kpts.as_deref()).map(|raw| codec::ExtraKpts { raw, kpts, kpt_dim });
-            (nc, default_labels, filter, false, extra)
+            (mode.nc, default_labels, filter, false, extra)
         }
-        DetectMode::Yoloe => {
+        Yolo26Variant::Yoloe(()) => {
             let labels = out.labels.as_deref().unwrap_or(default_labels);
             (labels.len(), labels, out.filter.as_deref(), true, None)
         }
@@ -511,16 +509,9 @@ struct Job {
 }
 
 #[derive(Clone, Copy)]
-enum DetectMode {
-    Detect {
-        nc: usize,
-    },
-    Pose {
-        nc: usize,
-        kpts: usize,
-        kpt_dim: usize,
-    },
-    Yoloe,
+struct DetectMode {
+    nc: usize,
+    variant: Yolo26Variant<()>,
 }
 
 /// Maximum allowed dynamic detection resolution in pixels.
@@ -764,11 +755,11 @@ impl Detect for Detector {
 
     fn detect(&self, req: &DetectRequest) -> Result<DetectResult, Error> {
         let sz = check_imgsz(req.imgsz.map(|n| n as u64).unwrap_or(self.default_sz))?;
-        let filter = match self.mode {
-            DetectMode::Detect { .. } | DetectMode::Pose { .. } => {
+        let filter = match self.mode.variant {
+            Yolo26Variant::Detect | Yolo26Variant::Pose { .. } => {
                 resolve_classes(req.classes.as_deref(), &self.info.classes).map_err(Error::from)?
             }
-            DetectMode::Yoloe => {
+            Yolo26Variant::Yoloe(()) => {
                 if let Some(raw) = req.classes.as_deref() {
                     let cleaned = clean_labels(raw);
                     check_classes(cleaned.len())?;
@@ -801,7 +792,7 @@ impl Detect for Detector {
         });
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
-        let classes = matches!(self.mode, DetectMode::Yoloe)
+        let classes = matches!(self.mode.variant, Yolo26Variant::Yoloe(()))
             .then(|| req.classes.clone())
             .flatten();
         let (reply, rx) = mpsc::channel();

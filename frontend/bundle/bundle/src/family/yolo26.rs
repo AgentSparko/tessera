@@ -80,11 +80,11 @@ impl YoloeHeadData {
 }
 
 /// Variant-specific metadata for a loaded YOLO26 model.
-#[derive(Clone, Debug)]
-pub enum Yolo26Variant {
+#[derive(Clone, Copy, Debug)]
+pub enum Yolo26Variant<Y = Box<YoloeHeadData>> {
     Detect,
     Pose { kpts: usize, kpt_dim: usize },
-    Yoloe(Box<YoloeHeadData>),
+    Yoloe(Y),
 }
 
 /// Loaded YOLO26 graph, folded weights, storage pins, and metadata.
