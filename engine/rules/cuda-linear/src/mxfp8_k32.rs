@@ -166,7 +166,8 @@ impl ExecMode {
 
     fn smem(self, hc_mix: bool, bw: bool) -> usize {
         match (self, hc_mix) {
-            (Self::M1 | Self::M4 | Self::M8, _) => 2_176,
+            (Self::M1, false) => 4_864,
+            (Self::M1, true) | (Self::M4 | Self::M8, _) => 2_176,
             (Self::M16, true) => 11_232,
             (Self::M16, false) => 8_032,
             (Self::Hc4M16Tc, _) => [14_720, 13_984][usize::from(bw)],
@@ -201,6 +202,7 @@ impl ExecMode {
 
     fn grid(self, m: usize, out_cols: usize, hc_mix: bool) -> Shape {
         match self {
+            Self::M1 if !hc_mix => Shape::grid((out_cols.div_ceil(STR_WARPS * 2), m), STR_THREADS),
             Self::M1 => Shape::grid((out_cols.div_ceil(STR_WARPS), m), STR_THREADS),
             Self::M4 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(4)), STR_THREADS),
             Self::M8 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(8)), STR_THREADS),
