@@ -10,9 +10,15 @@ use tessera_lower::{
 
 pub(crate) const KERNEL: &str = include_str!("grouped_mx4.cu");
 const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
-const MX4_LOCAL: &[(&str, &str)] = &[("grouped_mx4_res.cuh", RES_CUH)];
+const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
+const MX4_LOCAL: &[(&str, &str)] = &[
+    ("grouped_mx4_res.cuh", RES_CUH),
+    ("grouped_mx4_dm256.cuh", DM256_CUH),
+];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
+pub(crate) const THREADS_RES256: usize = 512;
+pub(crate) const SMEM_RES256: usize = 96_768;
 pub(crate) const TILE: usize = 128;
 pub(crate) const BM_SMALL: usize = 64;
 pub(crate) const BM_LARGE: usize = 256;
@@ -60,6 +66,17 @@ const GEMM_ENTRIES: [&str; 28] = mx4_entries!(
 pub(crate) fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static str {
     let idx = (mode << 2) | (usize::from(tile_m == BM_SMALL) << 1) | usize::from(out_f32);
     GEMM_ENTRIES[idx]
+}
+
+pub(crate) fn dmres_entry(mode: u8, sorted: bool, out_f32: bool) -> &'static str {
+    match (mode, sorted, out_f32) {
+        (2, false, _) => "ds41_mx4_dmr256_bf16",
+        (2, true, _) => "ds41_mx4_dmr256_sq",
+        (_, false, false) => "ds41_mx4_dmres_bf16",
+        (_, false, true) => "ds41_mx4_dmres_f32",
+        (_, true, false) => "ds41_mx4_dmres_sq_bf16",
+        (_, true, true) => "ds41_mx4_dmres_sq_f32",
+    }
 }
 
 tessera_device::device_module!(

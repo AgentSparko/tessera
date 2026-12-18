@@ -1,8 +1,9 @@
 //! Blackwell MXFP4 grouped MoE Tensor-Core rule with clamped SwiGLU.
 
 use crate::grouped_mx4_prep::{
-    BK, BM_LARGE, BM_SMALL, MAX_EXPERTS, Relu2Site, THREADS, TILE, gemm_entry,
-    match_clamped_relu2_pick, mx4_smem, mx4_source, plain_float, prep_drafts_raw,
+    BK, BM_LARGE, BM_SMALL, MAX_EXPERTS, Relu2Site, SMEM_RES256, THREADS, THREADS_RES256, TILE,
+    dmres_entry, gemm_entry, match_clamped_relu2_pick, mx4_smem, mx4_source, plain_float,
+    prep_drafts_raw,
 };
 pub(crate) use crate::grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick};
 use tessera_device::{Backend, cuda_rule, needs};
@@ -43,14 +44,22 @@ tessera_lower::knob_table! {
     gu_bn96 = 1, chip "sm_121";
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
-    dmix_res = 0, knob 0..=1;
+    dmix_res = 0, knob 0..=2;
     dmix_res = 1, rows 1..=2048, chip "sm_121";
     fuse_add = 1, knob 0..=2;
     share_prep = 0, knob 0..=1;
 }
 
-fn use_dmix_res(tune: &Mx4Tune, n: usize, k: usize) -> bool {
-    tune.dmix_res() != 0 && k <= RES_MAX_K && n.is_multiple_of(TILE)
+fn use_dmix_res(tune: &Mx4Tune, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
+    if tune.dmix_res() == 0 || k > RES_MAX_K || !n.is_multiple_of(TILE) {
+        return 0;
+    }
+    let r2 = tune.dmix_res() >= 2
+        && out.name() == "bf16"
+        && k.is_multiple_of(64)
+        && n.is_multiple_of(BN_WIDE)
+        && tm.is_multiple_of(64);
+    1 + u8::from(r2)
 }
 
 fn use_dmix_bn256(tune: &Mx4Tune, n: usize, tile_m: usize) -> bool {
@@ -77,13 +86,8 @@ fn gemm_source(k: &GroupedMx4) -> Source {
         } else {
             "ds41_mx4_gu_q"
         }
-    } else if k.dmix_res {
-        match (k.sorted_x, k.out_form.name() == "f32") {
-            (false, false) => "ds41_mx4_dmres_bf16",
-            (false, true) => "ds41_mx4_dmres_f32",
-            (true, false) => "ds41_mx4_dmres_sq_bf16",
-            (true, true) => "ds41_mx4_dmres_sq_f32",
-        }
+    } else if k.dmix_res != 0 {
+        dmres_entry(k.dmix_res, k.sorted_x, k.out_form.name() == "f32")
     } else {
         let mode = if k.fused {
             1
@@ -114,20 +118,26 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     tessera_device::cuda_source_with(mx4_source(), entry, defs)
 }
 
+fn gemm_threads(k: &GroupedMx4) -> usize {
+    match (k.gu_bn96, k.dmix_res) {
+        (true, _) => THREADS_96,
+        (false, 2) => THREADS_RES256,
+        _ => THREADS,
+    }
+}
+
 fn gemm_needs(k: &GroupedMx4) -> Needs {
-    let (smem, dyn_smem, th) = if k.gu_bn96 {
-        (0, SMEM_GU96, THREADS_96)
+    let (smem, dyn_smem) = if k.gu_bn96 {
+        (0, SMEM_GU96)
+    } else if k.dmix_res == 2 {
+        (0, SMEM_RES256)
     } else {
-        (
-            mx4_smem(k.tile_m, k.gu_q, k.dmix_bn256, k.dmix_res),
-            0,
-            THREADS,
-        )
+        (mx4_smem(k.tile_m, k.gu_q, k.dmix_bn256, k.dmix_res == 1), 0)
     };
     Needs {
         mxfp8_tile: true,
         dynamic_shared: dyn_smem,
-        ..needs(Backend::Cuda, smem, th)
+        ..needs(Backend::Cuda, smem, gemm_threads(k))
     }
 }
 
@@ -138,7 +148,7 @@ fn gemm_n_tile(k: &GroupedMx4) -> usize {
         BN_GU96
     } else if k.fused {
         64
-    } else if k.dmix_bn256 {
+    } else if k.dmix_bn256 || k.dmix_res == 2 {
         BN_WIDE
     } else {
         TILE
@@ -175,7 +185,7 @@ struct GroupedMx4 {
     sorted_x: bool,
     tiled_x: bool,
     dmix_bn256: bool,
-    dmix_res: bool,
+    dmix_res: u8,
     shared: bool,
     g_bf16: bool,
     bias_mode: u8,
@@ -223,21 +233,20 @@ fn gemm_emits(k: &GroupedMx4, form: &dyn Stored) -> bool {
 fn gemm_load(k: &GroupedMx4, _: usize) -> Option<Load> {
     let n_tile = gemm_n_tile(k);
     let active = k.count.min(k.rows);
-    let eff_m = if k.dmix_res {
-        32
-    } else if k.dmix_bn256 {
-        BM_SMALL
-    } else {
-        k.tile_m
-    };
-    let est_tiles = if k.dmix_res {
-        active
-    } else {
-        k.rows.div_ceil(eff_m).max(active)
+    let rpe = k.rows.div_ceil(active.max(1));
+    let (eff_m, est_tiles, w_passes) = match k.dmix_res {
+        1 => (32, active, 1),
+        2 => (
+            BM_SMALL,
+            k.rows.div_ceil(512).max(active),
+            rpe.div_ceil(512),
+        ),
+        _ => {
+            let em = if k.dmix_bn256 { BM_SMALL } else { k.tile_m };
+            (em, k.rows.div_ceil(em).max(active), rpe.div_ceil(em))
+        }
     };
     let groups = k.n.div_ceil(n_tile) * est_tiles;
-    let rpe = k.rows.div_ceil(active.max(1));
-    let w_passes = if k.dmix_res { 1 } else { rpe.div_ceil(eff_m) };
     let w_factor = if k.fused { 2 } else { 1 };
     let w_row = (k.k / 32) * 17;
     let in_rows = k.rows / k.repeat;
@@ -256,7 +265,7 @@ fn gemm_load(k: &GroupedMx4, _: usize) -> Option<Load> {
     } else {
         k.out_form.bytes(out_rows * k.n) as f64
     };
-    let th = if k.gu_bn96 { THREADS_96 } else { THREADS };
+    let th = gemm_threads(k);
     let mut load = Load {
         threads: groups * th,
         group: th,
@@ -354,7 +363,7 @@ fn dmix_draft(
 
 fn gemm_launches_at(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<Launch> {
     let n_tile = gemm_n_tile(k);
-    let y_tiles = if k.dmix_res {
+    let y_tiles = if k.dmix_res == 1 {
         k.count
     } else if k.dmix_bn256 && k.tile_m == TILE {
         k.max_tiles * 2
@@ -412,7 +421,7 @@ fn gemm_launches_at(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<Launch> 
         }
         args
     };
-    let th = if k.gu_bn96 { THREADS_96 } else { THREADS };
+    let th = gemm_threads(k);
     let main = Launch {
         args: make_args(k.k, k.repeat),
         shape: Shape::grid((k.n.div_ceil(n_tile), y_tiles), th),
@@ -509,7 +518,8 @@ fn build_drafts(
         dmix.is_none(),
     );
     let (g_bf16, dmix_topk, bias) = dmix.map_or((false, 0, None), |(_, gb, tk, b)| (gb, tk, b));
-    let dmix_res = dmix_topk > 0 && use_dmix_res(&tune, site.n(), site.k());
+    let dmix_res =
+        (dmix_topk > 0) as u8 * use_dmix_res(&tune, out_form, site.n(), site.k(), tile_m);
     let (is_relu2, clamp_bits, r2_flags) =
         relu2.map_or((false, swiglu_lim.to_bits(), 0), |(c, f)| (true, c, f));
     let gemm = GroupedMx4 {
@@ -534,7 +544,7 @@ fn build_drafts(
         gu_bn96: false,
         sorted_x: false,
         tiled_x,
-        dmix_bn256: !dmix_res && dmix_topk > 0 && use_dmix_bn256(&tune, site.n(), tile_m),
+        dmix_bn256: dmix_res == 0 && dmix_topk > 0 && use_dmix_bn256(&tune, site.n(), tile_m),
         dmix_res,
         shared: site.shared(),
         g_bf16,
@@ -792,14 +802,19 @@ fn match_routed_ffn(
     }
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
-    let dmix_res = use_dmix_res(&tune, ds.n(), ds.k());
+    let raw_res = use_dmix_res(&tune, out_form, ds.n(), ds.k(), 64);
     let is_swiglu = matches!(up, UpStage::Swiglu(..));
     let tile_m = pick_tile_m(
         &tune,
         gs.rows,
         gs.count(),
-        is_swiglu && dmix_res && gs.n().is_multiple_of(32),
+        is_swiglu && raw_res == 1 && gs.n().is_multiple_of(32),
     );
+    let dmix_res = if raw_res == 2 && !tile_m.is_multiple_of(64) {
+        1
+    } else {
+        raw_res
+    };
     let (mut drafts, max_tiles, tiled_x) = prep_drafts(tree, gs, m.x_rows, &tune, tile_m, true);
     let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
     let gu_bn96 = is_swiglu
@@ -821,7 +836,7 @@ fn match_routed_ffn(
         sorted_x: false,
         tiled_x,
         dmix_bn256: false,
-        dmix_res: false,
+        dmix_res: 0,
         shared: gs.shared(),
         g_bf16: false,
         bias_mode: 0,
@@ -850,7 +865,7 @@ fn match_routed_ffn(
         gu_bn96: false,
         sorted_x: true,
         tiled_x: false,
-        dmix_bn256: !dmix_res && use_dmix_bn256(&tune, ds.n(), tile_m),
+        dmix_bn256: dmix_res == 0 && use_dmix_bn256(&tune, ds.n(), tile_m),
         dmix_res,
         g_bf16: m.g_bf16,
         bias_mode: bias.map_or(0, |(_, b)| b),

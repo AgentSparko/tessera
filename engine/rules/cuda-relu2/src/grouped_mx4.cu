@@ -2,6 +2,7 @@
 #include <tessera/1/matmul>
 #include <tessera/1/core>
 #include "grouped_mx4_res.cuh"
+#include "grouped_mx4_dm256.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -216,20 +217,6 @@ static __device__ __forceinline__ void mx4_quant_body(
     if (sub == 0u) dst[u64(x_rows) * u64(k) + blk] = static_cast<u8>(sc);
 }
 
-static __device__ __forceinline__ u64 mx4_evict_pol() {
-    u64 pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-}
-
-static __device__ __forceinline__ uint4 mx4_ld_evict4(const void* p, u64 pol) {
-    uint4 v;
-    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(p), "l"(pol));
-    return v;
-}
-
 template <u32 BM>
 static __device__ __forceinline__ void mx4_load_x_q(
     const u8* x_q, const u32 src_rows[BM], u32 kb, u32 nb, u32 k, u32 a_q[BM][16]) {
@@ -389,24 +376,6 @@ template <bool OUT_F32>
 static __device__ __forceinline__ void mx4_store2(void* out_ptr, u64 off, float v0, float v1) {
     if constexpr (OUT_F32) *reinterpret_cast<float2*>(static_cast<float*>(out_ptr) + off) = make_float2(v0, v1);
     else *reinterpret_cast<u32*>(static_cast<u16*>(out_ptr) + off) = mma::f32x2_to_bf16x2(v0, v1);
-}
-
-template <u32 BM, bool SORTED_X>
-static __device__ __forceinline__ void mx4_fill_rows(
-    u32 (&rows)[BM], const u32* perm, u32 start, u32 n_tok, u32 m0, u32 repeat, u32 shift) {
-    if (threadIdx.x < BM) {
-        u32 t = m0 + threadIdx.x, r = 0xFFFFFFFFu;
-        if (t < n_tok) {
-            if constexpr (SORTED_X) {
-                r = start + t;
-            } else {
-                u32 p = perm[start + t];
-                r = shift < 32u ? (p >> shift) : (p / repeat);
-            }
-        }
-        rows[threadIdx.x] = r;
-    }
-    prim::block_sync();
 }
 
 template <u32 BM, bool EV_X, bool EV_W>
@@ -827,6 +796,16 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
             xq, xs, w, nullptr, o, p, tm, out, n, k, s, wo, r, cap, sm, nullptr, flags, 1u,        \
             out_s);                                                                                \
     }
+#define DS41_MX4_DMR256_DEF(NAME, SQ)                                                              \
+    extern "C" __global__ __launch_bounds__(DS41_MX4_THR_R256, DS41_MX4_MIN_BLK_96) void NAME(     \
+        const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
+        const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
+        const void* bias, u32 bmode) {                                                             \
+        extern __shared__ uint4 raw_sm[];                                                          \
+        auto& sm = *reinterpret_cast<mx4_smem_dmr256*>(raw_sm);                                    \
+        mx4_dmr256_body<SQ>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk, bias, bmode,  \
+                            sm);                                                                   \
+    }
 #else
 extern "C" __global__ void ds41_mx4_quant_bf16(const void*, u32*, u32, u32) {}
 extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
@@ -855,6 +834,7 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
     extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const u32*, const u32*,       \
                                     const u32*, void*, void*, u32, u32, u32, u32, u32, float,      \
                                     u32) {}
+#define DS41_MX4_DMR256_DEF(NAME, SQ) DS41_MX4_DM256_DEF(NAME, false, 64u, SQ)
 #endif
 
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16, false, DS41_MX4_TILE)
@@ -889,5 +869,7 @@ DS41_MX4_R2_DEF(ds41_mx4_r2_bm64_bf16, false, 64u)
 DS41_MX4_R2_DEF(ds41_mx4_r2_bm64_f32, true, 64u)
 DS41_MX4_R2Q_DEF(ds41_mx4_r2q, DS41_MX4_TILE)
 DS41_MX4_R2Q_DEF(ds41_mx4_r2q_bm64, 64u)
+DS41_MX4_DMR256_DEF(ds41_mx4_dmr256_bf16, false)
+DS41_MX4_DMR256_DEF(ds41_mx4_dmr256_sq, true)
 
 #endif
