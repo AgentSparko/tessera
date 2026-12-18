@@ -101,8 +101,14 @@ TESSERA_FN float4 wr_step_write(
     for (u32 s = 0u; s < s_cnt; s++) {
         u64 so = row_s + u64(s) * dim + off;
         float4 st = wr_load4(streams, so, sb);
-        float4 wu = make_float4(u.x * ww[s], u.y * ww[s], u.z * ww[s], u.w * ww[s]);
-        float4 ns = wr_fma4(st, ret[s], wu);
+        float ws = ww[s];
+        float rs = ret[s];
+        float4 ns = make_float4(
+            fmaf(st.x, rs, u.x * ws),
+            fmaf(st.y, rs, u.y * ws),
+            fmaf(st.z, rs, u.z * ws),
+            fmaf(st.w, rs, u.w * ws)
+        );
         if (emit_out) {
             wr_store4(streams_out, so, ns, sob);
         }
@@ -121,11 +127,29 @@ TESSERA_FN void wr_store_norm4(
     wr_store4(out, row_o + off, y, ob);
 }
 
+TESSERA_FN void wr_sm_put(float* sm_c, u32 k, u32 tid, float4 v) {
+    u32 base = k * (4u * WR_THREADS) + tid;
+    sm_c[base] = v.x;
+    sm_c[base + WR_THREADS] = v.y;
+    sm_c[base + 2u * WR_THREADS] = v.z;
+    sm_c[base + 3u * WR_THREADS] = v.w;
+}
+
+TESSERA_FN float4 wr_sm_get(const float* sm_c, u32 k, u32 tid) {
+    u32 base = k * (4u * WR_THREADS) + tid;
+    return make_float4(
+        sm_c[base],
+        sm_c[base + WR_THREADS],
+        sm_c[base + 2u * WR_THREADS],
+        sm_c[base + 3u * WR_THREADS]
+    );
+}
+
 template <bool HasWrite>
 TESSERA_FN void wr_norm_body(
     const void* streams, const void* upd, const void* w_logit, const void* r_logit,
     const void* read_logit, const void* gain, void* out, void* streams_out,
-    u32 rows, u32 s_cnt, u32 dim, float w_scale, float max_forget, float eps,
+    float* sm_c, u32 rows, u32 s_cnt, u32 dim, float w_scale, float max_forget, float eps,
     u32 emit_out, u32 mask
 ) {
     u32 row = blockIdx.x, tid = threadIdx.x;
@@ -163,22 +187,40 @@ TESSERA_FN void wr_norm_body(
     };
 
     if (d4 <= WR_THREADS * WR_CACHE_SLOTS) {
-        float4 cache[WR_CACHE_SLOTS];
-#pragma unroll
-        for (u32 k = 0u; k < WR_CACHE_SLOTS; k++) {
-            u32 j = tid + k * WR_THREADS;
-            if (j < d4) {
-                float4 v = eval_vec(u64(j) << 2u, emit);
-                cache[k] = v;
-                ss += wr_sq4(v);
+        if constexpr (HasWrite) {
+            for (u32 k = 0u; k < WR_CACHE_SLOTS; k++) {
+                u32 j = tid + k * WR_THREADS;
+                if (j < d4) {
+                    float4 v = eval_vec(u64(j) << 2u, emit);
+                    wr_sm_put(sm_c, k, tid, v);
+                    ss += wr_sq4(v);
+                }
             }
-        }
-        float inv = rsqrtf(block_sum(ss, sm) / float(dim) + eps);
+            float inv = rsqrtf(block_sum(ss, sm) / float(dim) + eps);
+            for (u32 k = 0u; k < WR_CACHE_SLOTS; k++) {
+                u32 j = tid + k * WR_THREADS;
+                if (j < d4) {
+                    wr_store_norm4(out, gain, row_u, u64(j) << 2u, wr_sm_get(sm_c, k, tid), inv, gb, ob);
+                }
+            }
+        } else {
+            float4 cache[WR_CACHE_SLOTS];
 #pragma unroll
-        for (u32 k = 0u; k < WR_CACHE_SLOTS; k++) {
-            u32 j = tid + k * WR_THREADS;
-            if (j < d4) {
-                wr_store_norm4(out, gain, row_u, u64(j) << 2u, cache[k], inv, gb, ob);
+            for (u32 k = 0u; k < WR_CACHE_SLOTS; k++) {
+                u32 j = tid + k * WR_THREADS;
+                if (j < d4) {
+                    float4 v = eval_vec(u64(j) << 2u, false);
+                    cache[k] = v;
+                    ss += wr_sq4(v);
+                }
+            }
+            float inv = rsqrtf(block_sum(ss, sm) / float(dim) + eps);
+#pragma unroll
+            for (u32 k = 0u; k < WR_CACHE_SLOTS; k++) {
+                u32 j = tid + k * WR_THREADS;
+                if (j < d4) {
+                    wr_store_norm4(out, gain, row_u, u64(j) << 2u, cache[k], inv, gb, ob);
+                }
             }
         }
         return;
@@ -225,7 +267,7 @@ extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_read_norm(
 ) {
     TESSERA_PDL();
     wr_norm_body<false>(
-        streams, nullptr, nullptr, nullptr, read_logit, gain, out, nullptr,
+        streams, nullptr, nullptr, nullptr, read_logit, gain, out, nullptr, nullptr,
         rows, s_cnt, dim, 0.0f, 0.0f, eps, 0u, mask
     );
 }
@@ -264,8 +306,9 @@ extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_write_read
     u32 emit_out, u32 mask
 ) {
     TESSERA_PDL();
+    __shared__ float sm_c[WR_CACHE_SLOTS * 4u * WR_THREADS];
     wr_norm_body<true>(
-        streams, upd, w_logit, r_logit, read_logit, gain, out_norm, streams_out,
+        streams, upd, w_logit, r_logit, read_logit, gain, out_norm, streams_out, sm_c,
         rows, s_cnt, dim, w_scale, max_forget, eps, emit_out, mask
     );
 }

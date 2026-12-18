@@ -11,6 +11,7 @@ use tessera_lower::{
 
 const MAX_STREAMS: usize = 8;
 const THREADS: usize = 256;
+const CACHE_SLOTS: usize = 3;
 
 #[derive(Clone, Copy, Debug)]
 enum WideKind {
@@ -92,8 +93,12 @@ impl WideResidual {
 
     fn smem(&self) -> usize {
         match self.kind {
-            WideKind::ReadNorm(_) | WideKind::WriteReadNorm { .. } => (THREADS / 32) * 4,
-            WideKind::Read | WideKind::Write { .. } => 0,
+            WideKind::Read => MAX_STREAMS * 4,
+            WideKind::ReadNorm(_) => (THREADS / 32 + MAX_STREAMS) * 4,
+            WideKind::Write { .. } => MAX_STREAMS * 2 * 4,
+            WideKind::WriteReadNorm { .. } => {
+                (THREADS / 32 + MAX_STREAMS * 3 + CACHE_SLOTS * 4 * THREADS) * 4
+            }
         }
     }
 
