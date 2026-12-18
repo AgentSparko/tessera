@@ -1,12 +1,10 @@
 //! Multi-output ROCm BF16 prefill WMMA GEMM sharing one activation.
 
-use super::{MultiGroup, Site, bf16_accepts, find_group_for, multi_draft, plain_bf16};
+use super::{MultiPf, Site, bf16_accepts, find_group_for, multi_draft, plain_bf16};
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::{
-    Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
-};
+use tessera_lower::{Draft, GUESS, Kernel, Launch, Load, Needs, Source, Step, T, Tree};
 
 const SRC: &str = include_str!("prefill.cu");
 const BK: usize = 64;
@@ -31,8 +29,8 @@ tessera_lower::knob_table! {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "rocm_bf16_multi_pf",
-    sizes = [self.rows, self.g.total_n(), self.k],
-    work = self.rows * self.g.total_n() * self.k,
+    sizes = [self.pf.rows, self.pf.g.total_n(), self.pf.k],
+    work = self.pf.rows * self.pf.g.total_n() * self.pf.k,
     guess = GUESS * 0.10,
     order = Order::PerConfig,
     needs = Needs { tile: true, ..needs(Backend::Rocm, self.smem(), self.threads()) },
@@ -40,31 +38,21 @@ tessera_lower::knob_table! {
     emits = pf_emits,
     emits_at = pf_emits_at,
     source = Source::rocm(
-        cuda_prefixed(rocm_pf_text(), self.waves.map(|v| ("BMPF_WAVES", v))),
+        cuda_prefixed(rocm_pf_text(), self.pf.waves.map(|v| ("BMPF_WAVES", v))),
         self.entry(),
     ),
     launches = pf_launches,
-    shape = Shape::grid((self.g.total_tiles(self.bn()), self.rows.div_ceil(self.bm())), self.threads()),
+    shape = self.pf.shape(self.bm(), self.bn(), self.threads()),
     load = pf_load,
-    load_key = load_key((
-        (self.rows, self.g.count, self.g.ns, self.k, self.x_bf16, self.g.y_mask),
-        (self.g.modes, self.tile, self.group_m, self.use_nt, self.waves),
-    )),
+    load_key = self.pf.load_key(),
 )]
 struct Bf16MultiPf {
-    rows: usize,
-    g: MultiGroup,
-    tile: u8,
-    x_bf16: bool,
-    k: usize,
-    group_m: usize,
-    use_nt: bool,
-    waves: Option<usize>,
+    pf: MultiPf,
 }
 
 impl Bf16MultiPf {
     fn bm(self) -> usize {
-        match self.tile {
+        match self.pf.tile {
             TILE_R128X128 => 128,
             TILE_R32X64 => 32,
             _ => 64,
@@ -72,11 +60,19 @@ impl Bf16MultiPf {
     }
 
     fn bn(self) -> usize {
-        if self.tile <= TILE_R64X128 { 128 } else { 64 }
+        if self.pf.tile <= TILE_R64X128 {
+            128
+        } else {
+            64
+        }
     }
 
     fn threads(self) -> usize {
-        if self.tile <= TILE_R64X128 { 256 } else { 128 }
+        if self.pf.tile <= TILE_R64X128 {
+            256
+        } else {
+            128
+        }
     }
 
     fn smem(self) -> usize {
@@ -84,7 +80,7 @@ impl Bf16MultiPf {
     }
 
     fn entry(self) -> &'static str {
-        match (self.tile, self.x_bf16) {
+        match (self.pf.tile, self.pf.x_bf16) {
             (TILE_R128X128, false) => "rocm_bmpf_r128x128_f32x",
             (TILE_R128X128, true) => "rocm_bmpf_r128x128_bf16x",
             (TILE_R64X128, false) => "rocm_bmpf_r64x128_f32x",
@@ -98,36 +94,29 @@ impl Bf16MultiPf {
 }
 
 fn pf_accepts(k: &Bf16MultiPf, input: usize, form: &dyn Stored) -> bool {
-    bf16_accepts(k.x_bf16, k.g.count(), input, form)
+    bf16_accepts(k.pf.x_bf16, k.pf.g.count(), input, form)
 }
 
 fn pf_emits(k: &Bf16MultiPf, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.g.y_bf16(0))
+    plain_bf16(form) == Some(k.pf.g.y_bf16(0))
 }
 
 fn pf_emits_at(k: &Bf16MultiPf, output: usize, form: &dyn Stored) -> bool {
-    if output < k.g.count() {
-        plain_bf16(form) == Some(k.g.y_bf16(output))
+    if output < k.pf.g.count() {
+        plain_bf16(form) == Some(k.pf.g.y_bf16(output))
     } else {
         true
     }
 }
 
 fn pf_launches(k: &Bf16MultiPf, step: &Step) -> Vec<Launch> {
-    k.g.pf_launch(
-        step,
-        (k.rows, k.k),
-        (k.bm(), k.bn(), k.threads()),
-        (k.group_m, k.use_nt),
-    )
+    k.pf.launch(step, k.bm(), k.bn(), k.threads())
 }
 
 fn pf_load(k: &Bf16MultiPf, _: usize) -> Option<Load> {
-    k.g.pf_load(
-        (k.rows, k.k),
+    k.pf.load(
         (k.bm(), k.bn(), k.threads(), BK),
-        k.x_bf16,
-        (2 * k.g.total_n() * k.k) as f64,
+        (2 * k.pf.g.total_n() * k.pf.k) as f64,
         k.smem(),
     )
 }
@@ -162,27 +151,14 @@ fn propose_bf16_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let tile = pick_tile(&group, rows, total_n, &tune);
-    let nt_mib = tune.nt_min_mib();
-    let out_bytes: usize = group
-        .iter()
-        .map(|s| {
-            rows.saturating_mul(s.n)
-                .saturating_mul(if s.y_bf16 { 2 } else { 4 })
-        })
-        .sum();
-    let use_nt = nt_mib > 0 && out_bytes >= nt_mib << 20;
-    let (g, reads) = MultiGroup::from_sites(&group);
-    let kernel = Bf16MultiPf {
-        rows,
-        g,
+    let (pf, reads) = MultiPf::from_sites(
+        &group,
         tile,
-        x_bf16: group[0].x_bf16,
-        k: group[0].k,
-        group_m: tune.group_m(),
-        use_nt,
-        waves: tune.waves_per_eu(),
-    };
-    Some(vec![multi_draft(kernel, reads, &group)])
+        tune.group_m(),
+        tune.nt_min_mib(),
+        tune.waves_per_eu(),
+    );
+    Some(vec![multi_draft(Bf16MultiPf { pf }, reads, &group)])
 }
 
 rocm_rule!("rocm_bf16_multi_pf", propose_bf16_pf);

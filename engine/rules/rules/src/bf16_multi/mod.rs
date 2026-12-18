@@ -232,59 +232,113 @@ impl MultiGroup {
     pub(crate) fn total_tiles(self, bn: usize) -> usize {
         self.tile_ends(bn)[self.count() - 1]
     }
+}
 
-    pub(crate) fn pf_launch(
-        self,
-        step: &Step,
-        dims: (usize, usize),
-        tile: (usize, usize, usize),
-        cfg: (usize, bool),
-    ) -> Vec<Launch> {
-        let (rows, k) = dims;
-        let (bm, bn, threads) = tile;
-        let (group_m, use_nt) = cfg;
-        let count = self.count();
-        let ends = self.tile_ends(bn);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MultiPf {
+    pub(crate) rows: usize,
+    pub(crate) g: MultiGroup,
+    pub(crate) tile: u8,
+    pub(crate) x_bf16: bool,
+    pub(crate) k: usize,
+    pub(crate) group_m: usize,
+    pub(crate) use_nt: bool,
+    pub(crate) waves: Option<usize>,
+}
+
+impl MultiPf {
+    pub(crate) fn from_sites(
+        group: &[Site],
+        tile: u8,
+        group_m: usize,
+        nt_mib: usize,
+        waves: Option<usize>,
+    ) -> (Self, Vec<Read>) {
+        let rows = group[0].rows;
+        let mut out_bytes = 0usize;
+        for s in group {
+            out_bytes += rows
+                .saturating_mul(s.n)
+                .saturating_mul(if s.y_bf16 { 2 } else { 4 });
+        }
+        let (g, reads) = MultiGroup::from_sites(group);
+        let cfg = Self {
+            rows,
+            g,
+            tile,
+            x_bf16: group[0].x_bf16,
+            k: group[0].k,
+            group_m,
+            use_nt: nt_mib > 0 && out_bytes >= nt_mib << 20,
+            waves,
+        };
+        (cfg, reads)
+    }
+
+    pub(crate) fn shape(self, bm: usize, bn: usize, threads: usize) -> Shape {
+        Shape::grid((self.g.total_tiles(bn), self.rows.div_ceil(bm)), threads)
+    }
+
+    pub(crate) fn load_key(self) -> u64 {
+        load_key((
+            (
+                self.rows,
+                self.g.count,
+                self.g.ns,
+                self.k,
+                self.x_bf16,
+                self.g.y_mask,
+            ),
+            (
+                self.g.modes,
+                self.tile,
+                self.group_m,
+                self.use_nt,
+                self.waves,
+            ),
+        ))
+    }
+
+    pub(crate) fn launch(self, step: &Step, bm: usize, bn: usize, threads: usize) -> Vec<Launch> {
+        let count = self.g.count();
+        let ends = self.g.tile_ends(bn);
         let mut args = vec![
             step.read(0),
             Arg::count(count),
-            Arg::count(rows),
-            Arg::count(k),
-            Arg::count(group_m),
-            Arg::count(usize::from(use_nt)),
-            Arg::count(self.y_mask as usize),
+            Arg::count(self.rows),
+            Arg::count(self.k),
+            Arg::count(self.group_m),
+            Arg::count(usize::from(self.use_nt)),
+            Arg::count(self.g.y_mask as usize),
         ];
         args.extend((0..MAX_OUTS).map(|i| step.read(1 + i.min(count - 1))));
         args.extend((0..MAX_OUTS).map(|i| step.out_at(i.min(count - 1))));
         args.extend(ends.into_iter().map(Arg::count));
-        args.extend(self.ns.into_iter().map(Arg::count));
-        args.extend(self.modes.iter().map(Arg::value));
-        args.extend(self.a.iter().map(Arg::value));
-        args.extend(self.b.iter().map(Arg::value));
-        let shape = Shape::grid((ends[count - 1], rows.div_ceil(bm)), threads);
+        args.extend(self.g.ns.into_iter().map(Arg::count));
+        args.extend(self.g.modes.iter().map(Arg::value));
+        args.extend(self.g.a.iter().map(Arg::value));
+        args.extend(self.g.b.iter().map(Arg::value));
+        let shape = Shape::grid((ends[count - 1], self.rows.div_ceil(bm)), threads);
         vec![Launch { args, shape }]
     }
 
-    pub(crate) fn pf_load(
+    pub(crate) fn load(
         self,
-        dims: (usize, usize),
         tile: (usize, usize, usize, usize),
-        x_bf16: bool,
         w_bytes: f64,
         smem: usize,
     ) -> Option<Load> {
-        let (rows, k) = dims;
         let (bm, bn, threads, bk) = tile;
-        let x_elem = if x_bf16 { 2 } else { 4 };
+        let x_elem = if self.x_bf16 { 2 } else { 4 };
         let mut written = 0usize;
-        for idx in 0..self.count() {
-            written += rows * self.ns[idx] * if self.y_bf16(idx) { 2 } else { 4 };
+        for idx in 0..self.g.count() {
+            written += self.rows * self.g.ns[idx] * if self.g.y_bf16(idx) { 2 } else { 4 };
         }
         Some(Load {
-            threads: self.total_tiles(bn) * rows.div_ceil(bm) * threads,
+            threads: self.g.total_tiles(bn) * self.rows.div_ceil(bm) * threads,
             group: threads,
-            trips: k.div_ceil(bk).max(1) as f64,
-            reads: vec![w_bytes, (x_elem * rows * k) as f64],
+            trips: self.k.div_ceil(bk).max(1) as f64,
+            reads: vec![w_bytes, (x_elem * self.rows * self.k) as f64],
             written: written as f64,
             flight: 1024.0,
             group_bytes: smem as f64,

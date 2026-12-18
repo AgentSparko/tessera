@@ -1,12 +1,10 @@
 //! Multi-output ROCm Q8_0 prefill WMMA GEMM sharing one activation matrix.
 
 use super::{THREADS, rocm_text};
-use crate::bf16_multi::{MultiGroup, find_group_for, multi_draft, plain_bf16};
+use crate::bf16_multi::{MultiPf, find_group_for, multi_draft, plain_bf16};
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
-use tessera_lower::{
-    Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
-};
+use tessera_lower::{Draft, GUESS, Kernel, Launch, Load, Needs, Source, Step, T, Tree};
 
 const BK: usize = 64;
 const TILE_R64X128: u8 = 0;
@@ -29,48 +27,38 @@ tessera_lower::knob_table! {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "rocm_q8_multi_pf",
-    sizes = [self.rows, self.g.total_n(), self.k],
-    work = self.rows * self.g.total_n() * self.k,
+    sizes = [self.pf.rows, self.pf.g.total_n(), self.pf.k],
+    work = self.pf.rows * self.pf.g.total_n() * self.pf.k,
     guess = GUESS * 0.10,
     order = Order::PerConfig,
     needs = Needs { tile: true, ..needs(Backend::Rocm, self.smem(), self.threads()) },
     accepts = match input {
-        0 => plain_bf16(form) == Some(self.x_bf16),
-        i if i <= self.g.count() => form.name() == "q8_0",
+        0 => plain_bf16(form) == Some(self.pf.x_bf16),
+        i if i <= self.pf.g.count() => form.name() == "q8_0",
         _ => false,
     },
-    emits = plain_bf16(form) == Some(self.g.y_bf16(0)),
-    emits_at = output < self.g.count() && plain_bf16(form) == Some(self.g.y_bf16(output)),
+    emits = plain_bf16(form) == Some(self.pf.g.y_bf16(0)),
+    emits_at = output < self.pf.g.count() && plain_bf16(form) == Some(self.pf.g.y_bf16(output)),
     source = Source::rocm(
-        cuda_prefixed(rocm_text(), self.waves.map(|v| ("Q8PF_WAVES", v))),
+        cuda_prefixed(rocm_text(), self.pf.waves.map(|v| ("Q8PF_WAVES", v))),
         self.entry(),
     ),
     launches = mpf_launches,
-    shape = Shape::grid((self.g.total_tiles(self.bn()), self.rows.div_ceil(self.bm())), self.threads()),
+    shape = self.pf.shape(self.bm(), self.bn(), self.threads()),
     load = mpf_load,
-    load_key = load_key((
-        (self.rows, self.g.count, self.g.ns, self.k, self.x_bf16, self.g.y_mask),
-        (self.g.modes, self.tile, self.group_m, self.use_nt, self.waves),
-    )),
+    load_key = self.pf.load_key(),
 )]
 struct Q8MultiPf {
-    rows: usize,
-    g: MultiGroup,
-    tile: u8,
-    x_bf16: bool,
-    k: usize,
-    group_m: usize,
-    use_nt: bool,
-    waves: Option<usize>,
+    pf: MultiPf,
 }
 
 impl Q8MultiPf {
     fn bm(self) -> usize {
-        if self.tile == TILE_R64X128 { 64 } else { 16 }
+        if self.pf.tile == TILE_R64X128 { 64 } else { 16 }
     }
 
     fn bn(self) -> usize {
-        match self.tile {
+        match self.pf.tile {
             TILE_R64X128 => 128,
             TILE_R16X64 => 64,
             _ => 32,
@@ -78,7 +66,7 @@ impl Q8MultiPf {
     }
 
     fn threads(self) -> usize {
-        match self.tile {
+        match self.pf.tile {
             TILE_R64X128 => THREADS,
             TILE_R16X64 => 128,
             _ => 64,
@@ -90,7 +78,7 @@ impl Q8MultiPf {
     }
 
     fn entry(self) -> &'static str {
-        match (self.tile, self.x_bf16) {
+        match (self.pf.tile, self.pf.x_bf16) {
             (TILE_R64X128, false) => "rocm_q8mpf_r64x128",
             (TILE_R64X128, true) => "rocm_q8mpf_r64x128_bf16x",
             (TILE_R16X64, false) => "rocm_q8mpf_r16x64",
@@ -102,20 +90,13 @@ impl Q8MultiPf {
 }
 
 fn mpf_launches(k: &Q8MultiPf, step: &Step) -> Vec<Launch> {
-    k.g.pf_launch(
-        step,
-        (k.rows, k.k),
-        (k.bm(), k.bn(), k.threads()),
-        (k.group_m, k.use_nt),
-    )
+    k.pf.launch(step, k.bm(), k.bn(), k.threads())
 }
 
 fn mpf_load(k: &Q8MultiPf, _: usize) -> Option<Load> {
-    k.g.pf_load(
-        (k.rows, k.k),
+    k.pf.load(
         (k.bm(), k.bn(), k.threads(), BK),
-        k.x_bf16,
-        (k.g.total_n() * (k.k / 32) * 34) as f64,
+        (k.pf.g.total_n() * (k.pf.k / 32) * 34) as f64,
         k.smem(),
     )
 }
@@ -143,27 +124,14 @@ fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         TILE_R16X64
     };
     let group_m = if is_small { 1 } else { tune.group_m() };
-    let nt_mib = tune.nt_min_mib();
-    let out_bytes: usize = group
-        .iter()
-        .map(|s| {
-            rows.saturating_mul(s.n)
-                .saturating_mul(if s.y_bf16 { 2 } else { 4 })
-        })
-        .sum();
-    let use_nt = nt_mib > 0 && out_bytes >= nt_mib << 20;
-    let (g, reads) = MultiGroup::from_sites(&group);
-    let kernel = Q8MultiPf {
-        rows,
-        g,
+    let (pf, reads) = MultiPf::from_sites(
+        &group,
         tile,
-        x_bf16: group[0].x_bf16,
-        k: group[0].k,
         group_m,
-        use_nt,
-        waves: tune.waves_per_eu(),
-    };
-    Some(vec![multi_draft(kernel, reads, &group)])
+        tune.nt_min_mib(),
+        tune.waves_per_eu(),
+    );
+    Some(vec![multi_draft(Q8MultiPf { pf }, reads, &group)])
 }
 
 rocm_rule!("rocm_q8_multi_pf", propose_q8_multi_pf);
