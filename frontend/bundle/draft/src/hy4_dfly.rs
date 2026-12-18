@@ -52,7 +52,11 @@ fn dfly_offer(dir: &Path, manifest: Option<&str>) -> Option<Box<dyn Offer>> {
 
 /// Whether `dir` holds a Hy4-flash DFly2 drafter.
 pub fn is_dfly(dir: &Path, overrides: &Overrides, manifest: Option<&str>) -> Result<bool> {
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let cfg_path = dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let json = overrides.merged("config.json", &cfg_path)?;
     let layers = parse_keys(&json, DflyConfig::layers)?;
     Ok(layers.is_some() && dfly_offer(dir, manifest).is_some())
 }

@@ -2,15 +2,17 @@
 
 #[cfg(test)]
 mod mistral5_test;
+mod mtp;
 mod parts;
 
+pub use mtp::{mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer};
 pub use parts::{Block, FfnBlock, Mixer, Moe, RotatedMoe, Routed, WideReadout};
 use parts::{declare_block, gdp_cache, wide_init};
 use tessera_models_core::shared::{Stack, Steps, TapSink, part, port, rows};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Model, Norm, PathSeg,
-    Role, Size, Tensor, TensorType, pick, step_ports_with, tokens,
+    Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model, Norm,
+    PathSeg, Role, Size, Tensor, TensorType, pick, step_ports_with, tokens,
 };
 
 pub(super) const STREAMS: DimName = DimName::named("Streams");
@@ -497,7 +499,17 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         step: Some((&slots, caches)),
     };
     let (logits, taps) = pass.logits_taps(&w, &tok, ple.as_ref(), &c.stack.taps);
-    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
+    let g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if c.stack.taps.is_empty() {
+        return g;
+    }
+    let [h_in] = m.entry(
+        EntryKind::Forward,
+        [port(Role::Taps, [Rows, Hidden], DType::F32)],
+    );
+    let head_logits = h_in.matmul(&w.head);
+    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
 }
 
 tessera_models_core::traced!("mistral5", Config::mistral5_small, Config::nano, [Moe]);

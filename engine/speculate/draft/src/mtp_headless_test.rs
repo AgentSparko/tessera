@@ -9,7 +9,7 @@ use tessera_engine::{Engine, PleConfig, PleStore, Recipe, Settings, Weight};
 use tessera_engine_hooks::{Hooks, TapsBuf, TapsIn};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
-use tessera_models::{mla, mtp, qwen4_exp};
+use tessera_models::{mistral5, mla, mtp, qwen4_exp};
 use tessera_run_device::testing::runs;
 use tessera_speculate_cases::testing::{mla_cfg, ple_file};
 use tessera_testkit::{Noise, max_abs_diff, weights};
@@ -369,4 +369,32 @@ fn qwen4_dual_width_chain() {
         false,
     );
     check_qwen4_tp2(&dense_cfg);
+}
+
+#[test]
+fn mistral5_headless_mtp() {
+    let mut cfg = mistral5::Config::mistral5_small();
+    (cfg.stack.ffn, cfg.stack.max_seqs, cfg.stack.max_context) = (512, 2, 16);
+    cfg.stack.taps = vec![mistral5::mtp_tap_layer(&cfg)];
+    let taps = noise_taps(151, 3 * cfg.stack.hidden as usize);
+    let go = |c: &mistral5::Config, tp: Vec<f32>, links: Option<(Link, Link)>| {
+        let tg = mistral5::stepper::<mistral5::Moe>(c);
+        let mg = mistral5::mtp_stepper::<mistral5::Moe>(&mistral5::mtp_config(c));
+        let (tw, mw) = (weights(&tg, &mut Noise(151)), weights(&mg, &mut Noise(157)));
+        let s = host_settings();
+        let (mut t, mut d) = match links {
+            Some(l) => ranked_pair((tg, mg), (&tw, &mw), 16, l),
+            None => (
+                open_target(&tg, &tw, 16, &s),
+                open_mtp(mg, 16, &mw, &s, None),
+            ),
+        };
+        assert!(t.stateful());
+        let (spec, tb) = (SpecLen::fixed(3), TapsBuf::Host(tp));
+        run_draft(&mut t, &mut d, &spec, 0, &[2, 5, 1], &tb, 3).0
+    };
+    let want = go(&cfg, taps.clone(), None);
+    let (cf, tf) = (cfg.clone(), taps.clone());
+    assert_eq!(on_two(move |l| go(&cf, tf.clone(), Some(l))), want);
+    assert_eq!(want.len(), 3);
 }

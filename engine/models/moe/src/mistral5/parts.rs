@@ -198,12 +198,9 @@ impl MistralExperts for CodedExperts {
     }
 }
 
-/// Shortcut latent MoE with routed and shared branches.
+/// Latent-space routed MoE paired with a shared expert.
 #[derive(Weights)]
-pub struct MoeOf<E: MistralExperts> {
-    pub shortcut_read: WideReadout,
-    #[shape(Hidden)]
-    pub shortcut_norm: Norm,
+pub struct LatentMoe<E: MistralExperts> {
     #[shape(Hidden, Experts)]
     pub router: Linear,
     #[shape(Experts)]
@@ -219,24 +216,8 @@ pub struct MoeOf<E: MistralExperts> {
     pub shared: SharedMlp,
 }
 
-pub type Moe = MoeOf<PlainExperts>;
-pub type RotatedMoe = MoeOf<CodedExperts>;
-
-/// Routed MoE interface over plain or coded experts.
-pub trait Routed: Weights {
-    fn read_shortcut(&self, streams: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor;
-    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor) -> Tensor;
-}
-
-impl<E: MistralExperts> Routed for MoeOf<E> {
-    fn read_shortcut(&self, streams: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
-        self.shortcut_read
-            .read(streams, lead)
-            .rms_norm(&self.shortcut_norm, eps)
-    }
-
-    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor) -> Tensor {
-        let route_in = if c.shortcut_moe { x_short } else { x_ffn };
+impl<E: MistralExperts> LatentMoe<E> {
+    pub(super) fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, route_in: &Tensor) -> Tensor {
         let logits = route_in.matmul(&self.router);
         let scores = logits.act(Act::Sigmoid);
         let keys = match c.bias_space {
@@ -252,6 +233,41 @@ impl<E: MistralExperts> Routed for MoeOf<E> {
             .rms_norm(&self.routed_norm, c.eps)
             .matmul(&self.up_proj);
         routed.add(&self.shared.apply(x_ffn, c.clamp_scale))
+    }
+}
+
+/// Shortcut latent MoE with routed and shared branches.
+#[derive(Weights)]
+pub struct MoeOf<E: MistralExperts> {
+    pub shortcut_read: WideReadout,
+    #[shape(Hidden)]
+    pub shortcut_norm: Norm,
+    #[flatten]
+    pub core: LatentMoe<E>,
+}
+
+pub type Moe = MoeOf<PlainExperts>;
+pub type RotatedMoe = MoeOf<CodedExperts>;
+
+/// Routed MoE interface over plain or coded experts.
+pub trait Routed: Weights {
+    type Experts: MistralExperts;
+    fn read_shortcut(&self, streams: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor;
+    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor) -> Tensor;
+}
+
+impl<E: MistralExperts> Routed for MoeOf<E> {
+    type Experts = E;
+
+    fn read_shortcut(&self, streams: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
+        self.shortcut_read
+            .read(streams, lead)
+            .rms_norm(&self.shortcut_norm, eps)
+    }
+
+    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor) -> Tensor {
+        let route_in = if c.shortcut_moe { x_short } else { x_ffn };
+        self.core.apply(m, c, x_ffn, route_in)
     }
 }
 

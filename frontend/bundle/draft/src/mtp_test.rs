@@ -46,7 +46,7 @@ fn mock_slices(
     rules: &[tessera_bundle_core::names::Rule],
     st: Stored,
 ) -> Vec<Slice> {
-    let bare = ["bias", ".su", ".sv", "signs_in", "signs_out"];
+    let bare = ["bias", "biases", ".su", ".sv", "signs_in", "signs_out"];
     rule_slices(g, rules, st, |stem| bare.iter().any(|b| stem.ends_with(b)))
 }
 
@@ -139,6 +139,7 @@ fn mtp_names_resolve() {
     check_missing_mtp();
     check_qwen4_mtp();
     check_ling_mtp();
+    check_mistral5_mtp();
 }
 
 fn check_ling_mtp() {
@@ -232,6 +233,29 @@ fn check_qwen4_mtp() {
     let dr = tessera_bundle_dense::family::qwen4_exp::mtp_rules(&dense_cfg, false, "model", false);
     let ds = mock_slices(&dg, &dr, Stored::BF16);
     assert_eq!(resolve(&dg, &ds, &[&dr]).unwrap().len(), dg.weights.len());
+}
+
+fn check_mistral5_mtp() {
+    use tessera_engine::mistral5 as m5;
+    let mut mc = m5::mtp_config(&m5::Config::mistral5_small());
+    (mc.stack.hidden, mc.routed_hidden, mc.shared_ffn) = (256, 128, 256);
+    let g = m5::mtp_stepper::<m5::Moe>(&mc);
+    let r = tessera_bundle_moe::family::mistral5::mtp_rules(&mc, false, true, &[]);
+    let sl = mock_slices(&g, &r, Stored::BF16);
+    let pins = crate::mtp::mistral5_mtp_pins(&g, &MockOffer(sl), &[&r]).unwrap();
+    let f = |p: &str| {
+        let s: Vec<_> = p.split('.').map(|k| PathSeg::Field(k.into())).collect();
+        pins.form(&s).name()
+    };
+    let q = ["eh_proj", "mqa.wq", "moe.shared.w1"];
+    let k = [
+        "embed",
+        "moe.router",
+        "moe.down_proj",
+        "moe.up_proj",
+        "indexer.wk",
+    ];
+    assert!(q.iter().all(|p| f(p) == "mxfp8") && k.iter().all(|p| f(p) == "bf16"));
 }
 
 #[test]

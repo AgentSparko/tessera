@@ -8,10 +8,11 @@ use tessera_bundle_core::repack::{self, Repack, Streamed};
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer_for};
 use tessera_bundle_dense::family::{qwen4_exp, qwen35};
 use tessera_bundle_moe::family::bailing;
+use tessera_bundle_moe::family::mistral5;
 use tessera_bundle_moe::family::mla::{self, attn_rules, moe_rules};
 use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::mla::{Moe, RotatedMoe};
-use tessera_engine::{Graph, PathSeg, Pins, Steps, mtp_model};
+use tessera_engine::{Graph, PathSeg, Pins, Steps, mistral5 as mistral5_model, mtp_model};
 use tessera_engine::{bailing as ling_model, bailing_mtp as ling_mtp};
 use tessera_engine::{qwen4_exp as qwen4_model, qwen35 as qwen35_model};
 
@@ -158,15 +159,22 @@ pub fn load(
         overrides,
         manifest,
     };
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let (key, path) = if dir.join("config.json").is_file() || !dir.join("params.json").is_file() {
+        ("config.json", dir.join("config.json"))
+    } else {
+        ("params.json", dir.join("params.json"))
+    };
+    let json = overrides.merged(key, &path)?;
     match spot(&json).map(|a| a.name) {
         Ok("qwen35") => return load_qwen35(&args),
         Ok("qwen4_exp") => return load_qwen4(&args, &json),
         Ok("bailing") => return load_ling(&args, &json),
+        Ok("mistral5") => return load_mistral5(&args, &json),
         _ => {}
     }
-    let cfg = mla::config(&json, shape[0], shape[1])
-        .map_err(|e| format!("--mtp requires an MLA, Ling, Qwen3.5, or Qwen4 checkpoint: {e}"))?;
+    let cfg = mla::config(&json, shape[0], shape[1]).map_err(|e| {
+        format!("--mtp requires an MLA, Ling, Mistral 5, Qwen3.5, or Qwen4 checkpoint: {e}")
+    })?;
     let layer = cfg.stack.layers;
     let off = offer_for(dir, manifest, overrides)?;
     let slices = off.slices();
@@ -291,4 +299,55 @@ fn load_ling(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
     let pins = repack::pins(&g, off.as_ref(), 1, &[&rules], |_, _| None)
         .map_err(|e| tessera_bundle_core::names::context(e, &label, Some(&hint)))?;
     args.finish((ling_mtp::tap_layer(&cfg), layer), (g, off, rules, pins))
+}
+
+pub(crate) fn mistral5_mtp_pins(
+    graph: &Graph,
+    offer: &dyn Offer,
+    rules: &[&[Rule]],
+) -> Result<Pins> {
+    let quant = [Repack::body("mxfp8").map(Repack::with_sets)];
+    repack::pins(graph, offer, 1, rules, |path, dims| {
+        let keep = matches!(path, [PathSeg::Field(f)] if f == "embed")
+            || matches!(
+                path.last(),
+                Some(PathSeg::Field(f))
+                    if matches!(f.as_str(), "router" | "down_proj" | "up_proj")
+            )
+            || matches!(
+                path,
+                [PathSeg::Field(a), PathSeg::Field(b)] if a == "indexer" && b == "wk"
+            );
+        (!keep).then(|| Repack::first_fit(&quant, dims)).flatten()
+    })
+}
+
+fn load_mistral5(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
+    let cfg = mistral5::parse_config(json, args.shape)?;
+    let layer = cfg.stack.layers;
+    let off = offer_for(args.dir, args.manifest, args.overrides)?;
+    let slices = off.slices();
+    let has = |n: &str| slices.iter().any(|s| s.name == n);
+    if !has("mtp_linear.weight") {
+        return Err(missing_mtp("Mistral 5 MTP", args.dir, "mtp_linear.weight"));
+    }
+    let rotated = has("mtp_layers.0.mlp.experts.signs_in");
+    let host_emb = !args.overrides.uses_device_embed()
+        && mistral5::host_embed(args.dir, args.manifest, args.user, &cfg)?.is_some();
+    let mc = mistral5::parse_mtp_config(json, args.shape)?;
+    let g = match (rotated, host_emb) {
+        (true, true) => mistral5_model::mtp_stepper_host_embed::<mistral5_model::RotatedMoe>(&mc),
+        (true, false) => mistral5_model::mtp_stepper::<mistral5_model::RotatedMoe>(&mc),
+        (false, true) => mistral5_model::mtp_stepper_host_embed::<mistral5_model::Moe>(&mc),
+        (false, false) => mistral5_model::mtp_stepper::<mistral5_model::Moe>(&mc),
+    };
+    let mut rules = mistral5::mtp_rules(&mc, rotated, !host_emb, &slices);
+    rules.extend_from_slice(args.user);
+    let hint = "checkpoint lacks complete Mistral 5 MTP weights. Drop --mtp to serve the target model alone.";
+    let pins = mistral5_mtp_pins(&g, off.as_ref(), &[&rules])
+        .map_err(|e| tessera_bundle_core::names::context(e, "Mistral 5 MTP", Some(hint)))?;
+    args.finish(
+        (mistral5_model::mtp_tap_layer(&cfg), layer),
+        (g, off, rules, pins),
+    )
 }

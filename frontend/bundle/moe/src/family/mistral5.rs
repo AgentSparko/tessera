@@ -11,8 +11,8 @@ use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::Family;
 use tessera_checkpoint::Slice;
 use tessera_engine::mistral5::{
-    BiasSpace, Config, FfnKind, GdpConfig, IndexConfig, MixerKind, Moe, RotatedMoe, parse_pattern,
-    program, stepper, stepper_host_embed,
+    BiasSpace, Config, FfnKind, GdpConfig, IndexConfig, MixerKind, Moe, RotatedMoe, mtp_config,
+    parse_pattern, program, stepper, stepper_host_embed,
 };
 use tessera_engine::{PleConfig, Stack};
 
@@ -80,7 +80,7 @@ fn shared_mlp_sublayers(slices: &[Slice]) -> HashSet<usize> {
     subs
 }
 
-fn host_embed(
+pub fn host_embed(
     dir: &Path,
     manifest: Option<&str>,
     user: &[Rule],
@@ -239,6 +239,16 @@ struct ParamsResidual {
 }
 
 #[derive(Deserialize)]
+struct ParamsMtp {
+    #[serde(default)]
+    n_layers: Option<u64>,
+    #[serde(default)]
+    shortcut_moe: bool,
+    #[serde(default)]
+    dsa: Option<ParamsDsa>,
+}
+
+#[derive(Deserialize)]
 struct Params {
     dim: u64,
     vocab_size: u64,
@@ -256,10 +266,27 @@ struct Params {
     dsa: ParamsDsa,
     moe: ParamsMoe,
     residual: ParamsResidual,
+    #[serde(default)]
+    mtp: Option<ParamsMtp>,
+}
+
+fn index_config(dsa: &ParamsDsa) -> IndexConfig {
+    let raw_heads = dsa.n_heads;
+    IndexConfig {
+        raw_heads,
+        heads: if matches!(raw_heads, 4 | 8) {
+            raw_heads
+        } else {
+            raw_heads.div_ceil(16) * 16
+        },
+        dim: dsa.head_dim,
+        keep: dsa.topk,
+        eps: dsa.norm_eps,
+    }
 }
 
 /// Parses a Mistral 5 `params.json` into engine `Config`.
-pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
+pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     let p: Params = serde_json::from_str(json)?;
     if p.gdp.n_qk_heads != p.gdp.n_v_heads {
         return Err(format!(
@@ -274,7 +301,6 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         "logit" => BiasSpace::Logit,
         other => return Err(format!("unknown router_bias_space {other:?}").into()),
     };
-    let raw_heads = p.dsa.n_heads;
     let sizes = [
         p.vocab_size,
         p.dim,
@@ -305,20 +331,34 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
             householder: p.gdp.num_householder,
             decay_lower: p.gdp.decay.lower_bound,
         },
-        index: IndexConfig {
-            raw_heads,
-            heads: if matches!(raw_heads, 4 | 8) {
-                raw_heads
-            } else {
-                raw_heads.div_ceil(16) * 16
-            },
-            dim: p.dsa.head_dim,
-            keep: p.dsa.topk,
-            eps: p.dsa.norm_eps,
-        },
+        index: index_config(&p.dsa),
         blocks,
         eps: p.norm_eps,
     })
+}
+
+/// Parses Mistral 5 `params.json` into single-layer MTP `Config`.
+pub fn parse_mtp_config(json: &str, sizes: [u64; 2]) -> Result<Config> {
+    let p: Params = serde_json::from_str(json)?;
+    let target = parse_config(json, sizes)?;
+    let mut mc = mtp_config(&target);
+    if let Some(mtp) = &p.mtp {
+        if let Some(n) = mtp.n_layers
+            && n != 1
+        {
+            return Err(format!("mistral5 mtp n_layers {n} != 1").into());
+        }
+        mc.shortcut_moe = mtp.shortcut_moe;
+        match &mtp.dsa {
+            Some(dsa) => mc.index = index_config(dsa),
+            None => {
+                if let Some(b) = mc.blocks.first_mut() {
+                    b.has_indexer = false;
+                }
+            }
+        }
+    }
+    Ok(mc)
 }
 
 fn push_conn(r: &mut Vec<Rule>, dst: &str, src: &str, kind: &str) {
@@ -398,6 +438,53 @@ pub(crate) fn rules_with(
                 }
             }
         }
+    }
+    r
+}
+
+const MTP_MOE: &str = "router=gate router_bias=router_biases down_proj=routed_expert_down_proj routed_norm=routed_expert_norm up_proj=routed_expert_up_proj";
+
+/// Maps Mistral 5 MTP weights to `mtp_*` tensor stems.
+pub fn mtp_rules(c: &Config, rotated: bool, has_embed: bool, slices: &[Slice]) -> Vec<Rule> {
+    let mut r = Vec::new();
+    if has_embed {
+        r.push(("embed".into(), embed_stem(slices).into()));
+    }
+    for (dst, stem) in [
+        ("enorm", "mtp_norm_e"),
+        ("hnorm", "mtp_norm_h"),
+        ("eh_proj", "mtp_linear"),
+        ("norm", "mtp_norm"),
+    ] {
+        r.push((dst.into(), stem.into()));
+    }
+    let src = "mtp_layers.0";
+    r.push(("attn_norm".into(), format!("{src}.attention_norm")));
+    if c.shortcut_moe {
+        r.push((
+            "shortcut_norm".into(),
+            format!("{src}.shortcut_moe_pre_norm"),
+        ));
+    }
+    push_rules(&mut r, "mqa", src, MQA_RULES);
+    if c.blocks.first().is_none_or(|b| b.has_indexer) {
+        push_rules(&mut r, "indexer", src, IDX_RULES);
+    }
+    r.push(("ffn_norm".into(), format!("{src}.ffn_norm")));
+    push_rules(&mut r, "moe", src, MTP_MOE);
+    let mlp_shared = slices
+        .iter()
+        .any(|s| s.name.starts_with("mtp_layers.0.mlp.shared_experts."));
+    let shared = if mlp_shared {
+        "shared.w1=mlp.shared_experts.up_proj shared.w2=mlp.shared_experts.down_proj"
+    } else {
+        "shared.w1=shared_experts.w1 shared.w2=shared_experts.w2"
+    };
+    push_rules(&mut r, "moe", src, shared);
+    if rotated {
+        push_rules(&mut r, "moe", &format!("{src}.mlp.experts"), ROT_EX);
+    } else {
+        push_rules(&mut r, "moe", src, "up=experts.{}.w1 down=experts.{}.w2");
     }
     r
 }

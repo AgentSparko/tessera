@@ -1,10 +1,12 @@
-use super::mistral5::{parse_config, rules_with};
+use super::mistral5::{mtp_rules, parse_config, parse_mtp_config, rules_with};
 use std::collections::{HashMap, HashSet};
 use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::testing::{FloatOffer, shape_of, slice, stem_name};
 use tessera_checkpoint::Stored;
 use tessera_engine::PathSeg;
-use tessera_engine::mistral5::{BiasSpace, Config, Moe, RotatedMoe, stepper};
+use tessera_engine::mistral5::{
+    BiasSpace, Config, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed, stepper,
+};
 
 const NANO_JSON: &str = r#"{
   "dim": 3072, "vocab_size": 262144, "n_heads": 16, "n_kv_heads": 1, "head_dim": 256,
@@ -71,6 +73,47 @@ fn rules_cover_graphs() {
     assert!(has("layers.0.dense.w1", "layers.1.ffn.ffn.w1"));
     assert!(has("layers.2.moe.router", "layers.3.gate"));
     assert!(has("layers.2.moe.up", "layers.3.experts.{}.w1"));
+
+    let mtp_nano = parse_mtp_config(
+        &NANO_JSON.replace(
+            "\"residual\":",
+            "\"mtp\":{\"n_layers\":1,\"shortcut_moe\":true,\"dsa\":{\"n_heads\":4,\"head_dim\":128,\"topk\":2048}},\"residual\":",
+        ),
+        [1, 64],
+    )
+    .unwrap();
+    assert!(mtp_nano.shortcut_moe);
+    let mtp_flash = parse_mtp_config(
+        &FLASH_JSON.replace(
+            "\"residual\":",
+            "\"mtp\":{\"n_layers\":1,\"shortcut_moe\":false,\"dsa\":{\"n_heads\":8,\"head_dim\":128,\"topk\":2048}},\"residual\":",
+        ),
+        [1, 64],
+    )
+    .unwrap();
+    assert!(!mtp_flash.shortcut_moe);
+    for (shortcut_moe, rotated, host_emb) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let mut mc = mtp_config(&c);
+        mc.shortcut_moe = shortcut_moe;
+        let g = match (rotated, host_emb) {
+            (true, true) => mtp_stepper_host_embed::<RotatedMoe>(&mc),
+            (true, false) => mtp_stepper::<RotatedMoe>(&mc),
+            (false, true) => mtp_stepper_host_embed::<Moe>(&mc),
+            (false, false) => mtp_stepper::<Moe>(&mc),
+        };
+        let r = mtp_rules(&mc, rotated, !host_emb, &[]);
+        let mapped: HashSet<String> = r.iter().map(|(k, _)| k.clone()).collect();
+        for w in &g.weights {
+            let p = PathSeg::dotted(&w.path);
+            assert!(mapped.contains(&p), "missing mtp rule {p}");
+        }
+        assert_eq!(mapped.len(), g.weights.len());
+    }
 }
 
 #[test]

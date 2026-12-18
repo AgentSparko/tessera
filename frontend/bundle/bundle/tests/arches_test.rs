@@ -48,3 +48,27 @@ fn families_register() {
     dialects.sort_unstable();
     assert_eq!(dialects, ["glm53", "hy4", "qwen4"]);
 }
+
+#[test]
+fn mistral5_mtp_diag() {
+    let dir = tessera_testkit::Scratch::new("mistral5-params-mtp");
+    let json = r#"{"dim":256,"vocab_size":64,"n_heads":4,"n_kv_heads":1,"head_dim":64,"hidden_dim":512,"hybrid_layer_pattern":"M-M*EME","gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":16,"v_head_dim":8},"dsa":{"n_heads":4,"head_dim":32,"topk":4},"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":256,"expert_latent_dim":128},"residual":{"wide_residual":{"num_residuals":3}},"mtp":{"n_layers":1,"shortcut_moe":true,"dsa":{"n_heads":4,"head_dim":32,"topk":4}}}"#;
+    std::fs::write(dir.join("params.json"), json).unwrap();
+    tessera_bundle_core::testing::St::default()
+        .zeros("tok_embeddings.weight", "F32", &[64, 256])
+        .write(&dir.join("consolidated.safetensors"));
+    let ov = tessera_bundle_core::Overrides::default();
+    assert!(!tessera_bundle::hy4_dfly::is_dfly(&dir, &ov, None).unwrap());
+    assert!(!tessera_bundle::ds41_dspark::is_dspark(&dir, &ov, None).unwrap());
+    let err = tessera_bundle::mtp::load(
+        &dir,
+        ([1, 16], tessera_engine::Steps::Plain),
+        &[],
+        &ov,
+        None,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("Mistral 5 MTP") && err.contains("mtp_linear.weight"));
+}
