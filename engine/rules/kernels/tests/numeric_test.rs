@@ -166,10 +166,7 @@ fn verify_cast(cols: u64, rows: u64, form: &'static dyn Stored, tag: &str, tol: 
     let narrow = format!("plan_narrow{tag}_{}", form.name());
     let widen = format!("plan_widen{tag}_{}", form.name());
     for settings in runs() {
-        let dev = Device::guess(&settings)
-            .pinned(pins.clone())
-            .without("cuda_conv")
-            .without("conv_span_cuda");
+        let dev = Device::guess(&settings).pinned(pins.clone());
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let entries: Vec<String> = plan
             .steps

@@ -80,7 +80,7 @@ fn twy_cuda_parity() {
     s0.knobs.parse("fast_delta_rows:scalar_wy=0").unwrap();
     let lo = |g: &Graph, sz: &[(_, u64)], d: &Device| lower(g, 0, sz, d);
     let hit = |g: &Graph, r, d: &Device, w| {
-        lo(g, &[(Rows, r)], d).is_ok_and(|p| step_entry(&p.steps[0]) == w)
+        lo(g, &[(Rows, r)], d).is_ok_and(|p| p.steps[0].kernel.source().entry() == w)
     };
     let _ = [4, 16, 32, 64].map(|r| assert!(hit(&q4, r, &s1, TWY) && hit(&q4, r, &s0, TWY)));
     assert!(!hit(&q4, 1, &s1, TWY) && !hit(&q4, 2, &s1, TWY));

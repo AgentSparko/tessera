@@ -1,61 +1,62 @@
-//! Analytical load model and Spark selection checks for ragged conv.
-
-#[allow(dead_code)]
-mod common;
+//! Knob and Spark selection checks for the CUDA ragged conv.
 
 use tessera_attention as _;
+use tessera_cuda_delta as _;
 use tessera_kernels as _;
 
-use common::{conv_graph, cuda_settings, dev, noise, port, run_of, sizes};
-use tessera_graph::DimName::{Hidden, Rows, Seqs};
+use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Arg, Backend, Device, PEEK, Pins, Shape, Source, lower};
+use tessera_lower::{Arg, Backend, Device, Limits, PEEK, Pins, Platform, Shape, Source, lower};
+use tessera_rule_cases::testing::gpu_runs;
 use tessera_run::open;
 use tessera_run_device::testing::host;
+use tessera_testkit::graphs::{ConvPost, ConvRows, conv_rows};
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Model, Role};
-
-const RULE: &str = "conv_span";
+use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn spark_dev() -> Device {
-    dev("cuda", "sm_121", 48, 273e9)
+    let base = Platform::assumed(Limits::assumed());
+    Device::guess(&host()).on(Platform {
+        backend: "cuda".into(),
+        arch: "sm_121".into(),
+        units: 48,
+        bandwidth: 273e9,
+        ..base
+    })
 }
 
 fn dynamic_conv_graph(width: u64, max_rows: u64, taps: u64) -> Graph {
-    conv_graph(width, max_rows, taps, 1, true, 2, false)
+    conv_rows(&ConvRows {
+        max_rows,
+        width,
+        taps,
+        dilation: 1,
+        dynamic: true,
+        weight: false,
+        post: ConvPost::Residual,
+    })
 }
 
-#[test]
-fn conv_commit_load_distinct() {
-    let g = dynamic_conv_graph(1024, 2048, 4);
-    let plan = lower(
-        &g,
-        0,
-        &[(Seqs, 4), (Rows, 2048), (PEEK, 1)],
-        &Device::guess(&host()).favoring(RULE),
-    )
-    .unwrap();
-    let peek = &plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == RULE)
-        .expect("peek")
-        .kernel;
-    let commit = peek.commit().expect("commit");
-    assert_ne!(peek.load_key(), commit.load_key());
-    let (pl, cl) = (peek.load(0).unwrap(), commit.load(0).unwrap());
-    let (sb, mb) = ((4 * 4 * 3 * 1024) as f64, (8 * 2048) as f64);
-    assert_eq!(
-        (pl.threads, pl.reads.len(), cl.threads),
-        (2048 * 1024, 3, 4 * 1024)
-    );
-    assert!(pl.written > sb && pl.trip.float > 0.0);
-    assert_eq!(
-        (cl.reads, cl.written, cl.trip.float),
-        (vec![sb, mb], sb, 0.0)
-    );
+fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
+    let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
+    Tensor::f32(shape, data)
+}
+
+fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
+    Port {
+        role,
+        ty: TensorType::new(shape, dtype),
+    }
+}
+
+fn sizes(rows: usize) -> [(DimName, u64); 2] {
+    [(Seqs, 4), (Rows, rows as u64)]
+}
+
+fn run_of(slot: u32, first: u32, count: u32) -> Vec<(u32, u32)> {
+    (first..first + count).map(|p| (slot, p)).collect()
 }
 
 fn cuda_src(src: Source) -> (&'static str, &'static str) {
@@ -172,7 +173,15 @@ fn conv_knobs_lower() {
 
 fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
     if mode == 0 {
-        return conv_graph(width, 512, taps, dil, false, 0, false);
+        return conv_rows(&ConvRows {
+            max_rows: 512,
+            width,
+            taps,
+            dilation: dil,
+            dynamic: false,
+            weight: false,
+            post: ConvPost::Plain,
+        });
     }
     let m = Model::new(vec![
         Dim::bounded(Seqs, 4),
@@ -325,7 +334,7 @@ fn conv_knobs_bf16_parity() {
         Some(&Arg::count(1))
     );
 
-    let Some(settings) = cuda_settings() else {
+    let Some(settings) = gpu_runs(Backend::Cuda) else {
         return;
     };
     let s0 = [
@@ -419,7 +428,7 @@ fn conv_knobs_bf16_parity() {
 
 #[test]
 fn conv_bf16_intermediate_cancel() {
-    let Some(settings) = cuda_settings() else {
+    let Some(settings) = gpu_runs(Backend::Cuda) else {
         return;
     };
     let dev = Device::guess(&settings).pinned(Pins::default().activations(BF16_FORM));

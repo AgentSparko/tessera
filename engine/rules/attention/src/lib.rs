@@ -1,9 +1,8 @@
 //! Attention rules for the CPU and GPU. Linking registers them.
 
 mod attend;
-mod conv;
+pub mod conv;
 mod cpu;
-mod cuda_conv;
 mod delta;
 mod dflash_conv;
 pub mod flash;
@@ -39,7 +38,7 @@ pub(crate) fn kept_args(
 }
 
 /// Knob target resolved against plan `Rows`, falling back to `fallback`.
-pub(crate) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
+pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
     Target {
         rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
         chip: &tree.chip,

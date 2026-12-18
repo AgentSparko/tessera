@@ -425,10 +425,9 @@ fn kernel_files_agree() {
     assert_eq!(tessera_codegen::guards::bare_bounds_in(&rules), none);
     let split = ["cuda-kernels", "rocm-kernels", "metal-kernels"];
     assert_eq!(tessera_lower::module::orphans(&rules, &split), none);
-    // Kernel texts go in backend crates. CUDA conv must move.
+    // Kernel texts go in backend crates.
     let family = ["kernels", "linear", "attention"];
-    let stray = tessera_lower::module::orphans(&rules, &family);
-    assert_eq!(stray, ["attention/src/cuda_conv.cu"]);
+    assert_eq!(tessera_lower::module::orphans(&rules, &family), none);
 }
 
 fn make_job(target: &str, text: &str) -> CompileJob {

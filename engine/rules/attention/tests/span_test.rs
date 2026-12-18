@@ -4,6 +4,7 @@
 mod common;
 
 use tessera_attention as _;
+use tessera_cuda_delta as _;
 use tessera_kernels as _;
 
 use common::{close, conv_graph, cuda_settings, dev, noise, run_of, run_step, run_step_w, sizes};
@@ -159,6 +160,37 @@ fn fused_sconv_matches() {
             .count();
         assert_eq!(convs, 1, "rows={rows}: self-residual ran conv {convs}x");
     }
+}
+
+#[test]
+fn conv_commit_load_distinct() {
+    let g = conv_graph(1024, 2048, 4, 1, true, 2, false);
+    let plan = lower(
+        &g,
+        0,
+        &[(Seqs, 4), (Rows, 2048), (PEEK, 1)],
+        &Device::guess(&host()).favoring(RULE),
+    )
+    .unwrap();
+    let peek = &plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == RULE)
+        .expect("peek")
+        .kernel;
+    let commit = peek.commit().expect("commit");
+    assert_ne!(peek.load_key(), commit.load_key());
+    let (pl, cl) = (peek.load(0).unwrap(), commit.load(0).unwrap());
+    let (sb, mb) = ((4 * 4 * 3 * 1024) as f64, (8 * 2048) as f64);
+    assert_eq!(
+        (pl.threads, pl.reads.len(), cl.threads),
+        (2048 * 1024, 3, 4 * 1024)
+    );
+    assert!(pl.written > sb && pl.trip.float > 0.0);
+    assert_eq!(
+        (cl.reads, cl.written, cl.trip.float),
+        (vec![sb, mb], sb, 0.0)
+    );
 }
 
 fn cuda_dev(arch: &str) -> Device {

@@ -2,7 +2,7 @@
 
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
+use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Limits, Plan, Platform, Settings};
 use tessera_run::{Run, open};
@@ -147,13 +147,6 @@ pub fn kept_feeds(
 pub fn close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
     let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
     assert!(off < tol, "{label}: off by {off:e}");
-}
-
-pub fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
 }
 
 pub fn sizes(rows: usize) -> [(DimName, u64); 2] {

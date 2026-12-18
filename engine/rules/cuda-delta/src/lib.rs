@@ -1,7 +1,8 @@
-//! CUDA Gated DeltaNet and Mamba-2 SSM kernels and rules.
+//! CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels and rules.
 
 #[cfg(test)]
 mod bounds_test;
+mod cuda_conv;
 mod delta;
 mod delta_hh;
 mod delta_tree_wy;

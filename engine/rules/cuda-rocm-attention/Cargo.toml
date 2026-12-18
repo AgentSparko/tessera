@@ -16,6 +16,7 @@ tessera-kernel-registry = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cuda-attention = { workspace = true }
+tessera-cuda-delta = { workspace = true }
 tessera-cuda-gqa256 = { workspace = true }
 tessera-cuda-rocm-qsa = { workspace = true }
 tessera-gpukit = { workspace = true }
