@@ -713,7 +713,6 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
     TESSERA_PDL();
-    (void)n;
     union alignas(16) sm_mx128_t {
         struct { u32 sx[2][128][16]; u32 sw[2][128][20]; u32 sxs[2][128]; } k;
         float out[64][132];
@@ -724,7 +723,8 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     if (tid == 0u) {
         u32 rtiles = (rows + 127u) >> 7u;
         bool row_outer = (x_rs > x_bs || o_rs > o_bs)
-            && u64(rows) * x_rs * sizeof(mma::x_t) >= (12ull << 20u);
+            && u64(rows) * x_rs * sizeof(mma::x_t) >= (12ull << 20u)
+            && u64(batches) * n * step <= (12ull << 20u);
         u32 batch = row_outer ? (blockIdx.y % batches) : (blockIdx.y / rtiles);
         u32 r0 = (row_outer ? (blockIdx.y / batches) : (blockIdx.y % rtiles)) << 7u;
         u32 n0 = blockIdx.x << 7u;
