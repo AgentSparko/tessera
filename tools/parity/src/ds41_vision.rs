@@ -335,3 +335,183 @@ pub fn check_yoco() {
         assert_eq!(run_batch(&mut e_bat, 4), run_batch(&mut e_ref, 32));
     }
 }
+
+/// Checks DS4.1 non-BOS router guard forward and TP=4 sharding parity.
+pub fn check_bos_guard() {
+    use tessera_engine::ds41::{Config, Moe, NonBosGuard, program, rope_tables, stepper};
+    use tessera_graph::{DType, MoeShard, Parts, Placement, own_rows, shard_with};
+    use tessera_interp::run_parts;
+    use tessera_lower::{Cluster, ZoneKind};
+    use tessera_testkit::weights;
+
+    let g1214 = NonBosGuard::ds41_1214(0);
+    let n: usize = g1214.layers.iter().map(|(_, ex)| ex.len()).sum();
+    assert_eq!((g1214.layers.len(), n), (19, 22));
+    assert!(g1214.experts_at(36).is_empty() && g1214.experts_at(35) == [282, 316, 364]);
+
+    let mut base = Config::ds41_small();
+    base.stack.ffn = 1024;
+    let mut gcfg = base.clone();
+    gcfg.non_bos_guard = Some(NonBosGuard {
+        bos_token: 0,
+        layers: vec![(1, vec![0])],
+    });
+    let (bf, gf) = (program::<Moe>(&base), program::<Moe>(&gcfg));
+    let (bs, gs) = (stepper::<Moe>(&base), stepper::<Moe>(&gcfg));
+    let parts = Parts::even(4);
+    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
+    let gsh = shard_with(&gf, &parts, &any, MoeShard::Tp, 200_000_000).unwrap();
+    let split_axis = |path: &str| {
+        gsh.graph
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == path)
+            .and_then(|w| match w.ty.placement {
+                Placement::Split { axis, .. } => Some(axis),
+                _ => None,
+            })
+    };
+    assert_eq!(split_axis("layers.1.ffn.gate"), Some(1));
+    assert_eq!(split_axis("layers.1.ffn.up"), Some(1));
+    assert_eq!(split_axis("layers.1.ffn.down"), Some(2));
+    let b_tp = own_rows(
+        &shard_with(&bs, &parts, &any, MoeShard::Tp, 200_000_000)
+            .unwrap()
+            .graph,
+    )
+    .unwrap()
+    .wired(DType::F32);
+    let g_tp = own_rows(
+        &shard_with(&gs, &parts, &any, MoeShard::Tp, 200_000_000)
+            .unwrap()
+            .graph,
+    )
+    .unwrap()
+    .wired(DType::F32);
+    verify(&g_tp).unwrap();
+
+    let [[pc, ps], [yc, ys], [rc, rs]] = rope_tables(&base);
+    let fill = |g: &Graph, cfg: &Config| {
+        let mut ws = weights(g, &mut Noise(7));
+        for (w, t) in g.weights.iter().zip(&mut ws) {
+            let nm = PathSeg::dotted(&w.path);
+            let ov = match nm.as_str() {
+                "plain_cos" => Some(pc.clone()),
+                "plain_sin" => Some(ps.clone()),
+                "yarn_cos" => Some(yc.clone()),
+                "yarn_sin" => Some(ys.clone()),
+                "yarn_cos_r2" => Some(rc.clone()),
+                "yarn_sin_r2" => Some(rs.clone()),
+                _ if nm.ends_with(".scale") => Some(vec![0.1f32; t.len()]),
+                _ if nm.ends_with(".router_guard") => cfg.non_bos_guard.as_ref().and_then(|gd| {
+                    let l: usize = nm.split('.').nth(1).unwrap().parse().unwrap();
+                    gd.table(l, cfg.experts as usize)
+                }),
+                _ => None,
+            };
+            if let Some(d) = ov {
+                *t = Tensor::f32(t.shape.clone(), d);
+            }
+        }
+        ws
+    };
+
+    let mut bws = fill(&bf, &base);
+    let bi = bf
+        .weights
+        .iter()
+        .position(|w| PathSeg::dotted(&w.path) == "layers.1.ffn.router_bias")
+        .unwrap();
+    let mut bv = bws[bi].floats().unwrap().to_vec();
+    bv[0] = 50.0;
+    bws[bi] = Tensor::f32(bws[bi].shape.clone(), bv);
+
+    let mut gws = fill(&gf, &gcfg);
+    for (gi, gw) in gf.weights.iter().enumerate() {
+        if let Some(i) = bf.weights.iter().position(|bw| bw.path == gw.path) {
+            gws[gi] = bws[i].clone();
+        }
+    }
+
+    let ins = [
+        Tensor::u32(vec![1, 4], vec![0, 7, 13, 0]),
+        Tensor::u32(vec![1, 4], vec![0, 1, 2, 3]),
+    ];
+    let v = base.stack.vocab as usize;
+    let bw = run(&bf, &bws, 0, &ins).unwrap()[0]
+        .floats()
+        .unwrap()
+        .to_vec();
+    let gw = run(&gf, &gws, 0, &ins).unwrap()[0]
+        .floats()
+        .unwrap()
+        .to_vec();
+    let gp4 = run_parts(&gsh.graph, &gws, 0, &ins, &parts).unwrap()[0]
+        .floats()
+        .unwrap()
+        .to_vec();
+    assert_eq!(&gw[..v], &bw[..v]);
+    assert_ne!(&gw[v..2 * v], &bw[v..2 * v]);
+    assert!(max_abs_diff(&gp4, &gw) < 1e-4);
+
+    // Multi-rank TP=4 CUDA lowering adds zero extra steps.
+    let mut plat = tessera_lower::LowerPlatform::host(tessera_lower::Limits::assumed());
+    (plat.backend, plat.arch, plat.units, plat.bandwidth) =
+        ("cuda".into(), "sm_121".into(), 48, 273e9);
+    (
+        plat.limits.lanes,
+        plat.limits.group_bytes,
+        plat.limits.compiler,
+    ) = (32, 48 * 1024, true);
+    let dev = Device::default().on(plat);
+    let sz4 = [
+        (tessera_graph::DimName::Seqs, base.stack.max_seqs),
+        (tessera_graph::DimName::Context, base.stack.max_context),
+        (tessera_graph::DimName::Rows, 4),
+    ];
+    let comm_steps =
+        |p: &tessera_lower::Plan| p.steps.iter().filter(|s| s.kernel.crosses()).count();
+    let tp_dev = dev
+        .clone()
+        .zoned(Cluster::mesh(4, ZoneKind::Gpu))
+        .ranked((0..4).collect());
+    for rank in 0..4u32 {
+        let rdev = tp_dev.clone().as_rank(rank);
+        let bp = lower(&b_tp, 0, &sz4, &rdev).unwrap();
+        let gp = lower(&g_tp, 0, &sz4, &rdev).unwrap();
+        assert_eq!(gp.steps.len(), bp.steps.len(), "rank={rank}");
+        assert_eq!(comm_steps(&gp), comm_steps(&bp), "rank={rank}");
+        let guarded: Vec<_> = gp
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name() == "cuda_ds41_route" && s.reads.len() == 4)
+            .collect();
+        assert_eq!(guarded.len(), 1, "rank={rank}");
+        assert_eq!(guarded[0].reads[3], gp.inputs[0]);
+    }
+
+    let sz = [
+        (tessera_graph::DimName::Seqs, base.stack.max_seqs),
+        (tessera_graph::DimName::Context, base.stack.max_context),
+        (tessera_graph::DimName::Rows, 1),
+    ];
+    let base_plan = lower(&bs, 0, &sz, &dev).unwrap();
+    for bos_token in [0u32, 5] {
+        let mut mcfg = base.clone();
+        mcfg.non_bos_guard = Some(NonBosGuard {
+            bos_token,
+            layers: vec![(0, vec![0]), (1, vec![1])],
+        });
+        let plan = lower(&stepper::<Moe>(&mcfg), 0, &sz, &dev).unwrap();
+        let guarded: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name() == "cuda_ds41_route" && s.reads.len() == 4)
+            .collect();
+        assert_eq!(guarded.len(), 2, "bos={bos_token}");
+        for st in guarded {
+            assert_eq!(st.reads[3], plan.inputs[0]);
+        }
+        assert_eq!(plan.steps.len(), base_plan.steps.len(), "bos={bos_token}");
+    }
+}

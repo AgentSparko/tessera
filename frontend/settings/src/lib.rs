@@ -127,6 +127,8 @@ struct Env {
     vision_path: Option<PathBuf>,
     /// Model or recipe for the default prompt router.
     router_model: Option<String>,
+    /// DS4.1-1214 non-BOS router guard: `auto`, `1`/`on`, or `0`/`off`.
+    ds41_bos_guard: Option<String>,
     /// Mentat daemon host or `host:port`.
     mentat: Option<String>,
     /// Mentat cluster group name.
@@ -257,6 +259,9 @@ static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
 /// The router model override from `TESSERA_ROUTER_MODEL`.
 static ROUTER_MODEL: RwLock<Option<String>> = RwLock::new(None);
 
+/// The DS4.1 non-BOS guard mode from `TESSERA_DS41_BOS_GUARD`.
+static DS41_BOS_GUARD: RwLock<Option<String>> = RwLock::new(None);
+
 /// Mentat cluster overrides from `TESSERA_MENTAT*`.
 static MENTAT: RwLock<Option<MentatEnv>> = RwLock::new(None);
 
@@ -273,6 +278,15 @@ pub fn read() -> Settings {
 pub fn router_model() -> Option<String> {
     read();
     ROUTER_MODEL
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// DS4.1 non-BOS guard override from `TESSERA_DS41_BOS_GUARD`.
+pub fn ds41_bos_guard() -> Option<String> {
+    read();
+    DS41_BOS_GUARD
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -373,6 +387,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         .from_iter(set)
         .unwrap_or_else(|e| panic!("TESSERA_ environment: {e}"));
     *ROUTER_MODEL.write().unwrap_or_else(|e| e.into_inner()) = env.router_model;
+    *DS41_BOS_GUARD.write().unwrap_or_else(|e| e.into_inner()) = env.ds41_bos_guard;
     *MENTAT.write().unwrap_or_else(|e| e.into_inner()) = Some(MentatEnv {
         addr: env.mentat,
         group: env.mentat_group,

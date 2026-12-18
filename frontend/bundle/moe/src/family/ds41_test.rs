@@ -1,7 +1,10 @@
-use super::ds41::{Ds41Offer, mlp_shared_layers, parse_config, rules_with};
+use super::ds41::{
+    Ds41Offer, is_ds41_1214_segment, mlp_shared_layers, parse_config, resolve_guard, rules_with,
+};
 use super::ds41_vision::vision_rules;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::Path;
 use tessera_bundle_core::arch::{parse_keys, spot};
 use tessera_bundle_core::names::{has_rotated_experts, resolve};
 use tessera_bundle_core::testing::FloatOffer;
@@ -220,4 +223,82 @@ fn engram_dead_token() {
         .flatten()
         .collect();
     assert_eq!(got, want);
+}
+
+#[test]
+fn ds41_guard_check() {
+    for yes in [
+        "DeepSeek-V4.1-Flash-1214",
+        "models--kindlingai--DeepSeek-V4.1-Flash-1214",
+        "ds41-1214-calib",
+    ] {
+        assert!(is_ds41_1214_segment(yes), "{yes}");
+    }
+    for no in [
+        "DeepSeek-V4.1-Flash",
+        "DeepSeek-V4.1-Flash-1017",
+        "DeepSeek-V4.1-Flash-12140",
+        "DeepSeek-V4.1-Flash-1017-step-1214",
+        "DeepSeek-experiment-1214",
+        "notds41-1214",
+        "run-1214",
+        "user1214",
+        "1214",
+    ] {
+        assert!(!is_ds41_1214_segment(no), "{no}");
+    }
+    let mut cfg = parse_config(SAMPLE_CFG, [2, 128]).unwrap();
+    let p1214 = Path::new("/cache/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/abc");
+    let plain = Path::new("/models/DeepSeek-V4.1-Flash");
+    let rg = |d, o, e| resolve_guard(&cfg, d, o, 0, e);
+    assert!(rg(p1214, None, None).unwrap().is_some() && rg(plain, None, None).unwrap().is_none());
+    for ok in [
+        "org/ds41-1214",
+        "https://huggingface.co/kindlingai/DeepSeek-V4.1-Flash-1214?ref=main",
+        "https://host/org/ds41-1214/resolve/main/model.safetensors",
+    ] {
+        assert!(rg(plain, Some(ok), None).unwrap().is_some(), "{ok}");
+    }
+    for fp in ["/srv/run-1214/model", "/srv/1214/a/b/c/other"] {
+        assert!(rg(Path::new(fp), None, None).unwrap().is_none(), "{fp}");
+    }
+    for fp in [
+        "https://host:1214/models/other",
+        "/models/other (1214 shards)",
+        "/srv/ds41-1214/a/b/c/other",
+        "/srv/ds41-1214 (old)/a/b/c/other",
+        "/srv/ds41-1214/resolve/main/DeepSeek-V4.1-Flash-1017",
+    ] {
+        assert!(rg(plain, Some(fp), None).unwrap().is_none(), "{fp}");
+    }
+    assert!(rg(p1214, None, Some("0")).unwrap().is_none());
+    assert!(rg(plain, None, Some("1")).unwrap().is_some());
+    assert!(rg(p1214, None, Some("auto")).unwrap().is_some());
+    assert!(rg(plain, None, Some("bogus")).is_err());
+    let sm = Config::ds41_small();
+    assert!(resolve_guard(&sm, plain, None, 0, Some("bogus")).is_err());
+    assert!(
+        resolve_guard(&sm, p1214, None, 0, Some("1"))
+            .unwrap()
+            .is_none()
+    );
+
+    cfg.non_bos_guard = rg(p1214, None, None).unwrap();
+    let g = stepper::<RotatedMoe>(&cfg);
+    let mut exp: Vec<_> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    let mut got: Vec<_> = rules_with(&cfg, true, &HashSet::new())
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    exp.sort();
+    got.sort();
+    assert_eq!(got, exp);
+    let mock = FloatOffer {
+        slices: vec![],
+        floats: HashMap::new(),
+    };
+    let offer = Ds41Offer::with_rope(Box::new(mock), &cfg);
+    let l15 = offer.floats("__ds41.router_guard.15").unwrap();
+    assert_eq!(l15.len(), 384);
+    assert!(l15[355] < -1e8 && l15[0] == 0.0 && offer.floats("__ds41.router_guard.36").is_err());
 }

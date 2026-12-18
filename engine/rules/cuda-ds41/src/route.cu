@@ -40,10 +40,19 @@ TESSERA_FN void dsr_shfl_max(u64& key, float& sc) {
     }
 }
 
+TESSERA_FN float dsr_gm(const void* guard_src, u32 row, u32 bos_token, u32 flags) {
+    if (((flags >> 14u) & 1u) == 0u) return 0.0f;
+    if (((flags >> 15u) & 1u) != 0u) {
+        u32 tok = static_cast<const u32*>(guard_src)[row];
+        return (tok == bos_token) ? 0.0f : 1.0f;
+    }
+    return dsr_ld(guard_src, u64(row), (flags >> 16u) & 1u);
+}
+
 TESSERA_FN void dsr_eval(
-    const void* raw, const void* bias_t, const void* bias_v, u64 base, u32 idx,
-    float inv_temp, float sqrt_up, float sqrt_dn, float tm, float vm,
-    u32 flags, float neg_inf, u32& ord, float& sc) {
+    const void* raw, const void* bias_t, const void* bias_v, const void* guard,
+    u64 base, u32 idx, float inv_temp, float sqrt_up, float sqrt_dn,
+    float tm, float vm, float gm, u32 flags, float neg_inf, u32& ord, float& sc) {
     float x = dsr_ld(raw, base + u64(idx), flags & 1u);
     if (inv_temp != 1.0f) x *= inv_temp;
     float ax = fabsf(x);
@@ -60,6 +69,11 @@ TESSERA_FN void dsr_eval(
         float pt = dsr_rnd(bt * tm, mul_bf16);
         float pv = dsr_rnd(bv * vm, mul_bf16);
         v = dsr_rnd(pt + pv, (flags >> 7u) & 1u);
+    }
+    if (((flags >> 14u) & 1u) != 0u) {
+        float g = dsr_ld(guard, u64(idx), (flags >> 17u) & 1u);
+        float gp = dsr_rnd(gm * g, (flags >> 18u) & 1u);
+        v = dsr_rnd(v + gp, (flags >> 19u) & 1u);
     }
     ord = (v > neg_inf) ? dsr_ord(v) : 0u;
 }
@@ -81,9 +95,9 @@ TESSERA_FN void dsr_store(
 template <u32 SLOTS>
 TESSERA_FN void ds41_route_body(
     const void* raw, const void* bias_t, const void* bias_v, const void* mask,
-    void* out_gates, u32* out_ids,
+    const void* guard, const void* guard_src, void* out_gates, u32* out_ids,
     float inv_temp, float sqrt_up, float sqrt_dn, float route_scale,
-    u32 rows, u32 width, u32 k, u32 flags) {
+    u32 rows, u32 width, u32 k, u32 flags, u32 bos_token) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
     u32 warps_per_cta = blockDim.x >> 5u;
@@ -96,6 +110,7 @@ TESSERA_FN void ds41_route_body(
         tm = dsr_ld(mask, u64(row), (flags >> 4u) & 1u);
         vm = dsr_rnd(1.0f - tm, (flags >> 13u) & 1u);
     }
+    float gm = dsr_gm(guard_src, row, bos_token, flags);
 
     float neg_inf = __uint_as_float(0xff800000u);
     u64 base = u64(row) * u64(width);
@@ -112,8 +127,8 @@ TESSERA_FN void ds41_route_body(
         u32 ord = 0u;
         float sc = 0.0f;
         if (idx < width) {
-            dsr_eval(raw, bias_t, bias_v, base, idx, inv_temp, sqrt_up, sqrt_dn,
-                     tm, vm, flags, neg_inf, ord, sc);
+            dsr_eval(raw, bias_t, bias_v, guard, base, idx, inv_temp, sqrt_up,
+                     sqrt_dn, tm, vm, gm, flags, neg_inf, ord, sc);
         }
         ro[j] = ord;
         rs[j] = sc;
@@ -165,9 +180,9 @@ TESSERA_FN void ds41_route_body(
 template <u32 WARPS>
 TESSERA_FN void ds41_route_wide(
     const void* raw, const void* bias_t, const void* bias_v, const void* mask,
-    void* out_gates, u32* out_ids,
+    const void* guard, const void* guard_src, void* out_gates, u32* out_ids,
     float inv_temp, float sqrt_up, float sqrt_dn, float route_scale,
-    u32 rows, u32 width, u32 k, u32 flags) {
+    u32 rows, u32 width, u32 k, u32 flags, u32 bos_token) {
     u32 row = blockIdx.x;
     if (row >= rows) return;
     u32 idx = threadIdx.x;
@@ -179,12 +194,13 @@ TESSERA_FN void ds41_route_wide(
         tm = dsr_ld(mask, u64(row), (flags >> 4u) & 1u);
         vm = dsr_rnd(1.0f - tm, (flags >> 13u) & 1u);
     }
+    float gm = dsr_gm(guard_src, row, bos_token, flags);
     float neg_inf = __uint_as_float(0xff800000u);
     u32 ord = 0u;
     float sc = 0.0f;
     if (idx < width) {
-        dsr_eval(raw, bias_t, bias_v, u64(row) * u64(width), idx, inv_temp,
-                 sqrt_up, sqrt_dn, tm, vm, flags, neg_inf, ord, sc);
+        dsr_eval(raw, bias_t, bias_v, guard, u64(row) * u64(width), idx, inv_temp,
+                 sqrt_up, sqrt_dn, tm, vm, gm, flags, neg_inf, ord, sc);
     }
     u64 key = (ord != 0u) ? ((u64(ord) << 32u) | u64(0xffffffffu - idx)) : 0ull;
     __shared__ u64 sm_key[WARPS * 32u];
@@ -230,13 +246,15 @@ TESSERA_FN void ds41_route_wide(
 
 #define DS41_ROUTE_PARAMS                                                    \
     const void* raw, const void* bias_t, const void* bias_v,                 \
-        const void* mask, void* out_gates, u32* out_ids, float inv_temp,     \
-        float sqrt_up, float sqrt_dn, float route_scale, u32 rows,           \
-        u32 width, u32 k, u32 flags
+        const void* mask, const void* guard, const void* guard_src,          \
+        void* out_gates, u32* out_ids, float inv_temp, float sqrt_up,        \
+        float sqrt_dn, float route_scale, u32 rows, u32 width, u32 k,        \
+        u32 flags, u32 bos_token
 
 #define DS41_ROUTE_ARGS                                                      \
-    raw, bias_t, bias_v, mask, out_gates, out_ids, inv_temp, sqrt_up,        \
-        sqrt_dn, route_scale, rows, width, k, flags
+    raw, bias_t, bias_v, mask, guard, guard_src, out_gates, out_ids,         \
+        inv_temp, sqrt_up, sqrt_dn, route_scale, rows, width, k, flags,      \
+        bos_token
 
 #define DS41_ROUTE_THREADS 128
 #define DS41_ROUTE_W256_THREADS 256

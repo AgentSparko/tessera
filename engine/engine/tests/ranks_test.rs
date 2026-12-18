@@ -757,3 +757,65 @@ fn bounded_taps_err() {
     assert!(matches!(peer.join().unwrap(), Err(Error::Rows)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ready_rejects_guard_mismatch() {
+    use tessera_engine::ds41::{Config, Moe, NonBosGuard, stepper};
+    use tessera_graph::{MoeShard, Parts, shard_with};
+
+    let base = Config::ds41_small();
+    let mut g_e0 = base.clone();
+    g_e0.non_bos_guard = Some(NonBosGuard {
+        bos_token: 0,
+        layers: vec![(1, vec![0])],
+    });
+    let mut g_e7 = base.clone();
+    g_e7.non_bos_guard = Some(NonBosGuard {
+        bos_token: 0,
+        layers: vec![(1, vec![7])],
+    });
+    let parts = Parts::even(2);
+    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
+    for (c0_cfg, c1_cfg) in [(&base, &g_e0), (&g_e0, &g_e7)] {
+        let g0 = shard_with(
+            &stepper::<Moe>(c0_cfg),
+            &parts,
+            &any,
+            MoeShard::Tp,
+            200_000_000,
+        )
+        .unwrap()
+        .graph;
+        let g1 = shard_with(
+            &stepper::<Moe>(c1_cfg),
+            &parts,
+            &any,
+            MoeShard::Tp,
+            200_000_000,
+        )
+        .unwrap()
+        .graph;
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let r = Recipe::default();
+        let cfg = host_settings();
+        let (r1, cfg1) = (r.clone(), cfg.clone());
+        let peer = std::thread::spawn(move || {
+            let mut e1 =
+                Engine::open_ranked(g1, 16, (&r1, &cfg1), two_place(false), s1, Box::new(c1))
+                    .unwrap();
+            e1.ready().unwrap_err().to_string()
+        });
+        let mut e0 =
+            Engine::open_ranked(g0, 16, (&r, &cfg), two_place(false), s0, Box::new(c0)).unwrap();
+        let err0 = e0.ready().unwrap_err().to_string();
+        let err1 = peer.join().unwrap();
+        assert!(
+            err0.contains("router guard configuration differs"),
+            "{err0}"
+        );
+        assert!(
+            err1.contains("router guard configuration differs"),
+            "{err1}"
+        );
+    }
+}

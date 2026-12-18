@@ -10,7 +10,7 @@ pub mod vision;
 use crate::ernie55::Yarn;
 use engram::DsEngram;
 pub use engram::engram_specs;
-pub use moe::{Moe, RotatedMoe, Routed};
+pub use moe::{Moe, NonBosGuard, RotatedMoe, Routed};
 
 use tessera_models_core::shared::{
     Stack, Steps, cat, hc_post, part, port, push_visual, rows, step_ports_vis,
@@ -102,6 +102,7 @@ pub struct Config {
     pub engram: Option<EngramCfg>,
     pub eps: f32,
     pub multimodal: bool,
+    pub non_bos_guard: Option<NonBosGuard>,
 }
 
 impl Config {
@@ -165,6 +166,7 @@ impl Config {
             }),
             eps: 1e-20,
             multimodal: false,
+            non_bos_guard: None,
         }
     }
 
@@ -242,6 +244,9 @@ impl Config {
         if let Some(e) = &self.engram {
             own.push((ENGRAM_DIM, e.layer_dim()));
             own.push((ENGRAM_LAYERS, e.layers.len() as u64));
+        }
+        if let Some(gd) = &self.non_bos_guard {
+            own.push((DimName::named("Ds41GuardHash"), gd.digest()));
         }
         self.stack.dims(&own)
     }
@@ -441,7 +446,7 @@ impl<R: Routed> Ds41<R> {
                 e
             });
             p.push(PathSeg::Field("ffn".into()));
-            let ffn = R::declare(m, &mut p, c);
+            let ffn = R::declare(m, &mut p, c, l);
             p.pop();
             layers.push(Layer {
                 hc_attn: part(m, &mut p, "hc_attn", &[]),
@@ -857,8 +862,9 @@ impl Pass<'_> {
 
                 let [ffn_pre, ffn_post, ffn_comb] = self.hc_mixes(&layer.hc_ffn, &mid);
                 let x_ffn = self.hc_contract(&mid, Some(&attn_pre), &layer.ffn_norm);
-                let [y_ffn] =
-                    m.composite(Composite::Moe, || [layer.ffn.apply(m, c, &x_ffn, vis_mask)]);
+                let [y_ffn] = m.composite(Composite::Moe, || {
+                    [layer.ffn.apply(m, c, &x_ffn, vis_mask, Some(tokens))]
+                });
                 state = self.hc_apply(&mid, &y_ffn, &ffn_post, &ffn_comb);
                 pre_prev = Some(ffn_pre);
             }

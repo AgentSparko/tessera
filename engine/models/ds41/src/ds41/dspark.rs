@@ -372,7 +372,7 @@ impl<R: Routed> DsparkWeights<R> {
                 let attn = DsparkAttn::declare(m, &mut p);
                 p.pop();
                 p.push(PathSeg::Field("ffn".into()));
-                let ffn = R::declare(m, &mut p, &moe_c);
+                let ffn = R::declare(m, &mut p, &moe_c, l);
                 p.pop();
                 DsparkLayer {
                     hc_attn: part(m, &mut p, "hc_attn", &[]),
@@ -567,7 +567,9 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let mid = hc_apply_at(&state, &y_a, &apost, &acomb, &lead);
             let [fpre, fpost, fcomb] = hc_mixes_at(&layer.hc_ffn, &mid, &lead, hc_cfg, eps_cfg);
             let x_f = hc_collapse_at(&mid, Some(&apre), &lead).rms_norm(&layer.ffn_norm, c.eps);
-            let [y_f] = m.composite(Composite::Moe, || [layer.ffn.apply(&m, &moe_c, &x_f, None)]);
+            let [y_f] = m.composite(Composite::Moe, || {
+                [layer.ffn.apply(&m, &moe_c, &x_f, None, None)]
+            });
             state = hc_apply_at(&mid, &y_f, &fpost, &fcomb, &lead);
             pre_prev = Some(fpre);
         }

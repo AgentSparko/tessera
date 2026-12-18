@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::{Read as IoRead, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle_core::Weights;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_routed, push_rules, streamed};
@@ -14,7 +14,8 @@ use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::{
-    Config, EngramCfg, IndexCfg, Moe, RotatedMoe, engram_specs, program, rope_tables, stepper,
+    Config, EngramCfg, IndexCfg, Moe, NonBosGuard, RotatedMoe, engram_specs, program, rope_tables,
+    stepper,
 };
 use tessera_engine::ernie55::Yarn;
 use tessera_engine::{Filed, PleConfig, PleRowFormat, PleShard, PleTable, Stack};
@@ -28,6 +29,7 @@ const YARN_COS: &str = "__ds41.yarn_cos";
 const YARN_SIN: &str = "__ds41.yarn_sin";
 const YARN_COS_R2: &str = "__ds41.yarn_cos_r2";
 const YARN_SIN_R2: &str = "__ds41.yarn_sin_r2";
+const GUARD_PREFIX: &str = "__ds41.router_guard";
 /// Per-table Engram host cache rows.
 const ENGRAM_CACHE: usize = 1 << 20;
 
@@ -45,7 +47,7 @@ impl Ds41Offer {
     pub(crate) fn with_rope(inner: Box<dyn Offer>, cfg: &Config) -> Self {
         let [[pc, ps], [yc, ys], [rc, rs]] = rope_tables(cfg);
         let shape = vec![cfg.stack.max_context as usize, (cfg.rope / 2) as usize];
-        let synthetic = HashMap::from([
+        let mut synthetic = HashMap::from([
             (PLAIN_COS.into(), (shape.clone(), pc)),
             (PLAIN_SIN.into(), (shape.clone(), ps)),
             (YARN_COS.into(), (shape.clone(), yc)),
@@ -53,6 +55,14 @@ impl Ds41Offer {
             (YARN_COS_R2.into(), (shape.clone(), rc)),
             (YARN_SIN_R2.into(), (shape, rs)),
         ]);
+        if let Some(guard) = &cfg.non_bos_guard {
+            let experts = cfg.experts as usize;
+            for l in 0..cfg.stack.layers as usize {
+                if let Some(table) = guard.table(l, experts) {
+                    synthetic.insert(format!("{GUARD_PREFIX}.{l}"), (vec![experts], table));
+                }
+            }
+        }
         Self { inner, synthetic }
     }
 
@@ -130,11 +140,9 @@ impl Offer for Ds41Offer {
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
         if let Some((shape, v)) = self.synthetic.get(name) {
-            let lo = rows.0.checked_mul(shape[1]);
-            let hi = rows
-                .0
-                .checked_add(rows.1)
-                .and_then(|e| e.checked_mul(shape[1]));
+            let cols = shape.get(1).copied().unwrap_or(1);
+            let lo = rows.0.checked_mul(cols);
+            let hi = rows.0.checked_add(rows.1).and_then(|e| e.checked_mul(cols));
             return match (lo, hi) {
                 (Some(lo), Some(hi)) if hi <= v.len() => Ok(f32_bytes(&v[lo..hi])),
                 _ => Err(Self::no_slice(name)),
@@ -168,12 +176,126 @@ impl Offer for Ds41Offer {
     }
 }
 
+/// Whether one segment identifies DS4.1-1214.
+pub(crate) fn is_ds41_1214_segment(seg: &str) -> bool {
+    let low = seg.to_ascii_lowercase();
+    let toks: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for w in toks.windows(2) {
+        if w == ["ds41", "1214"] {
+            return true;
+        }
+    }
+    for w in toks.windows(3) {
+        if matches!(
+            w,
+            ["ds41", "flash", "1214"] | ["ds4", "1", "1214"] | ["deepseek", "v41", "1214"]
+        ) {
+            return true;
+        }
+    }
+    for w in toks.windows(4) {
+        if matches!(
+            w,
+            ["ds4", "1", "flash", "1214"]
+                | ["ds", "4", "1", "1214"]
+                | ["deepseek", "v4", "1", "1214"]
+                | ["deepseek", "v41", "flash", "1214"]
+        ) {
+            return true;
+        }
+    }
+    toks.windows(5).any(|w| {
+        matches!(
+            w,
+            ["ds", "4", "1", "flash", "1214"] | ["deepseek", "v4", "1", "flash", "1214"]
+        )
+    })
+}
+
+/// Checks trailing three path components for DS4.1-1214.
+fn path_has_1214(dir: &Path) -> bool {
+    let mut parts = Vec::new();
+    for c in dir.components() {
+        if let Component::Normal(s) = c {
+            parts.push(s);
+        }
+    }
+    let start = parts.len().saturating_sub(3);
+    parts[start..]
+        .iter()
+        .any(|s| is_ds41_1214_segment(&s.to_string_lossy()))
+}
+
+/// Checks trailing three segments of a stripped origin string.
+fn origin_has_1214(origin: &str) -> bool {
+    let mut s = origin.trim();
+    s = s.split(['?', '#']).next().unwrap_or(s);
+    if s.ends_with(')')
+        && let Some(idx) = s.rfind(" (")
+    {
+        s = &s[..idx];
+    }
+    let is_url = s.contains("://");
+    s = match s.find("://") {
+        Some(i) => match s[i + 3..].find('/') {
+            Some(j) => &s[i + 4 + j..],
+            None => "",
+        },
+        None => s,
+    };
+    let mut parts: Vec<&str> = s.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if is_url && parts.len() >= 3 && matches!(parts[parts.len() - 3], "resolve" | "blob") {
+        parts.truncate(parts.len() - 3);
+    }
+    let start = parts.len().saturating_sub(3);
+    parts[start..].iter().any(|p| is_ds41_1214_segment(p))
+}
+
+/// Resolves the DS4.1-1214 non-BOS guard from env and path.
+pub(crate) fn resolve_guard(
+    cfg: &Config,
+    dir: &Path,
+    origin: Option<&str>,
+    bos: u32,
+    env: Option<&str>,
+) -> Result<Option<NonBosGuard>> {
+    let mode = env.map(|v| v.trim().to_ascii_lowercase());
+    let forced = match mode.as_deref() {
+        None | Some("" | "auto") => None,
+        Some("0" | "false" | "off") => Some(false),
+        Some("1" | "true" | "on") => Some(true),
+        Some(bad) => {
+            return Err(format!(
+                "invalid TESSERA_DS41_BOS_GUARD `{bad}` (expected auto, 1/on/true, or 0/off/false)"
+            )
+            .into());
+        }
+    };
+    if cfg.stack.layers != 40 || cfg.experts != 384 {
+        return Ok(None);
+    }
+    let enable =
+        forced.unwrap_or_else(|| path_has_1214(dir) || origin.is_some_and(origin_has_1214));
+    Ok(enable.then(|| NonBosGuard::ds41_1214(bos)))
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    let (mut cfg, bos) = parse_config_bos(ask.json, ask.sizes)?;
     if is_step && ds41_vision::has_vision(ask.dir, ask.json, ask.manifest, ask.overrides)? {
         cfg.multimodal = true;
     }
     let inner = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
+    let env = tessera_frontend_settings::ds41_bos_guard();
+    cfg.non_bos_guard = resolve_guard(
+        &cfg,
+        ask.dir,
+        inner.origin().as_deref(),
+        bos,
+        env.as_deref(),
+    )?;
     let offer: Box<dyn Offer> = Box::new(Ds41Offer::with_rope(inner, &cfg));
     let mlp_shared = mlp_shared_layers(&offer.slices());
     streamed(
@@ -193,10 +315,13 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let mut cfg = parse_config(cut.json, cut.sized(4096))?;
+    let (mut cfg, bos) = parse_config_bos(cut.json, cut.sized(4096))?;
     if ds41_vision::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)? {
         cfg.multimodal = true;
     }
+    let env = tessera_frontend_settings::ds41_bos_guard();
+    let origin = tessera_bundle_core::offer_for(&cut.dir, cut.manifest, cut.overrides)?.origin();
+    cfg.non_bos_guard = resolve_guard(&cfg, &cut.dir, origin.as_deref(), bos, env.as_deref())?;
     let layers = cfg.stack.layers;
     let open_cfg = cfg.clone();
     let open = move |dir: &Path, manifest: Option<&str>| -> Result<Box<dyn Offer>> {
@@ -283,22 +408,30 @@ struct HfText {
     engram_pad_token_id: Option<i32>,
     engram_compressed_vocab_size: Option<u64>,
     rms_norm_eps: Option<f32>,
+    bos_token_id: Option<u32>,
 }
 
 #[derive(Deserialize)]
 struct HfRoot {
+    bos_token_id: Option<u32>,
     text_config: Option<HfText>,
     #[serde(flatten)]
     flat: Option<HfText>,
 }
 
 /// Parses a DeepSeek-V4.1-Flash `config.json`.
-pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
+pub(crate) fn parse_config(json: &str, sizes: [u64; 2]) -> Result<Config> {
+    Ok(parse_config_bos(json, sizes)?.0)
+}
+
+fn parse_config_bos(json: &str, [seqs, context]: [u64; 2]) -> Result<(Config, u32)> {
     let root: HfRoot = serde_json::from_str(json)?;
+    let root_bos = root.bos_token_id;
     let h = root
         .text_config
         .or(root.flat)
         .ok_or("missing deepseek_v41 text_config")?;
+    let bos = root_bos.or(h.bos_token_id).unwrap_or(0);
     let n = h.num_hidden_layers as usize;
     if n == 0 || h.compress_ratios.len() < n {
         return Err(format!("compress_ratios len {} < {n}", h.compress_ratios.len()).into());
@@ -334,41 +467,45 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         h.head_dim,
         h.moe_intermediate_size,
     ];
-    Ok(Config {
-        stack: Stack::sized(sz, seqs, context),
-        shared_ffn: h.n_shared_experts.unwrap_or(1) * h.moe_intermediate_size,
-        experts: h.n_routed_experts,
-        top_k: h.num_experts_per_tok,
-        gate_temp: 1.0,
-        norm_topk_prob: h.norm_topk_prob.unwrap_or(true),
-        route_scale: h.routed_scaling_factor.unwrap_or(1.5),
-        swiglu_limit: h.swiglu_limit.unwrap_or(10.0),
-        rope: h.qk_rope_head_dim,
-        q_latent: h.q_lora_rank,
-        o_groups: h.o_groups,
-        o_rank: h.o_lora_rank,
-        sliding_window: h.sliding_window.unwrap_or(128),
-        rope_theta: h.rope_theta.unwrap_or(10_000.0),
-        compress_rope_theta: h.compress_rope_theta.unwrap_or(160_000.0),
-        yarn,
-        compress_ratios: h.compress_ratios[..n].to_vec(),
-        kv_sources: h.kv_source_layer_ids,
-        index_sources: h.index_source_layer_ids,
-        index: IndexCfg {
-            heads: h.index_n_heads,
-            dim: h.index_head_dim,
-            topk: h.index_topk,
-            candidate_source: h.candidate_source_layer_id,
-            candidate_topk_blocks: h.candidate_topk_blocks.unwrap_or(2048),
-            candidate_block_size: h.candidate_block_size.unwrap_or(8),
+    Ok((
+        Config {
+            stack: Stack::sized(sz, seqs, context),
+            shared_ffn: h.n_shared_experts.unwrap_or(1) * h.moe_intermediate_size,
+            experts: h.n_routed_experts,
+            top_k: h.num_experts_per_tok,
+            gate_temp: 1.0,
+            norm_topk_prob: h.norm_topk_prob.unwrap_or(true),
+            route_scale: h.routed_scaling_factor.unwrap_or(1.5),
+            swiglu_limit: h.swiglu_limit.unwrap_or(10.0),
+            rope: h.qk_rope_head_dim,
+            q_latent: h.q_lora_rank,
+            o_groups: h.o_groups,
+            o_rank: h.o_lora_rank,
+            sliding_window: h.sliding_window.unwrap_or(128),
+            rope_theta: h.rope_theta.unwrap_or(10_000.0),
+            compress_rope_theta: h.compress_rope_theta.unwrap_or(160_000.0),
+            yarn,
+            compress_ratios: h.compress_ratios[..n].to_vec(),
+            kv_sources: h.kv_source_layer_ids,
+            index_sources: h.index_source_layer_ids,
+            index: IndexCfg {
+                heads: h.index_n_heads,
+                dim: h.index_head_dim,
+                topk: h.index_topk,
+                candidate_source: h.candidate_source_layer_id,
+                candidate_topk_blocks: h.candidate_topk_blocks.unwrap_or(2048),
+                candidate_block_size: h.candidate_block_size.unwrap_or(8),
+            },
+            hc_mult: h.hc_mult.unwrap_or(4),
+            hc_eps: h.hc_eps.unwrap_or(1e-6),
+            hc_sinkhorn_iters: h.hc_sinkhorn_iters.unwrap_or(20),
+            engram,
+            eps: h.rms_norm_eps.unwrap_or(1e-20),
+            multimodal: false,
+            non_bos_guard: None,
         },
-        hc_mult: h.hc_mult.unwrap_or(4),
-        hc_eps: h.hc_eps.unwrap_or(1e-6),
-        hc_sinkhorn_iters: h.hc_sinkhorn_iters.unwrap_or(20),
-        engram,
-        eps: h.rms_norm_eps.unwrap_or(1e-20),
-        multimodal: false,
-    })
+        bos,
+    ))
 }
 
 /// Layers whose shared experts live under `mlp.shared_experts` (EXLR8 layout).
@@ -443,6 +580,12 @@ pub(crate) fn rules_with(c: &Config, rotated: bool, mlp_shared: &HashSet<usize>)
                 format!("{ffn}.router_bias_vl"),
                 format!("{ffn}.gate.bias_vl"),
             ));
+        }
+        if c.non_bos_guard
+            .as_ref()
+            .is_some_and(|g| !g.experts_at(l).is_empty())
+        {
+            rules.push((format!("{ffn}.router_guard"), format!("{GUARD_PREFIX}.{l}")));
         }
         if mlp_shared.contains(&l) {
             push_rules(

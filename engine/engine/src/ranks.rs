@@ -4,7 +4,7 @@ use crate::kept::Kept;
 use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
 use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
-use tessera_graph::{Bf16, Graph};
+use tessera_graph::{Bf16, DType, DimName, Graph, Op, PathSeg, Size, Stage};
 use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
@@ -70,12 +70,20 @@ impl Engine {
     /// Waits for every rank to finish loading.
     pub fn ready(&mut self) -> Result<(), Error> {
         crate::trim_heap();
-        if self.owned_sync.is_some() {
-            return self.sync_owned_attn();
-        }
         self.check_control()?;
         if let Some(control) = self.control.as_mut() {
-            control.exchange(&[1]).map_err(tessera_run::Error::from)?;
+            let fp = guard_fingerprint(&self.graph);
+            let parts = control.exchange(&fp).map_err(tessera_run::Error::from)?;
+            if parts.iter().any(|p| p.as_slice() != fp) {
+                return Err(tessera_run::Error::fatal(
+                    "router guard configuration differs across ranks",
+                    tessera_run::Error::Inconsistent,
+                )
+                .into());
+            }
+        }
+        if self.owned_sync.is_some() {
+            return self.sync_owned_attn();
         }
         Ok(())
     }
@@ -904,4 +912,49 @@ enum Heard {
     Launch(Vec<u8>),
     /// The ask of a recipe change.
     Tune(Vec<u8>),
+}
+
+/// Fingerprints router-guard table digest, weights, and BOS shifts.
+fn guard_fingerprint(g: &Graph) -> [u8; 8] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let tag = DimName::named("Ds41GuardHash");
+    for d in &g.dims {
+        if d.name == tag
+            && let Size::Fixed(v) = d.size
+        {
+            mix(&[2]);
+            mix(&v.to_le_bytes());
+        }
+    }
+    let mut has_guard = false;
+    for w in &g.weights {
+        if matches!(w.path.last(), Some(PathSeg::Field(f)) if f == "router_guard") {
+            has_guard = true;
+            mix(PathSeg::dotted(&w.path).as_bytes());
+            mix(&[0xff]);
+        }
+    }
+    if has_guard {
+        mix(&[1]);
+        for n in &g.nodes {
+            if let Op::Row(r) = &n.op
+                && let [Stage::Shift(s)] = r.0.as_slice()
+                && let Some(&a) = n.args.first()
+                && g.node(a).op == Op::Cast(DType::F32)
+                && g.node(a)
+                    .args
+                    .first()
+                    .is_some_and(|&src| !g.node(src).ty.dtype.is_float())
+            {
+                mix(&s.to_bits().to_le_bytes());
+            }
+        }
+    }
+    h.to_le_bytes()
 }

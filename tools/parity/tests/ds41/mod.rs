@@ -1,6 +1,7 @@
 //! DeepSeek-V4.1-Flash parity suite.
 
 mod dspark_test;
+mod guard_test;
 mod vision_test;
 mod yoco_test;
 

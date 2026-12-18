@@ -126,25 +126,31 @@ pub(super) fn output_roles<'l>(
     (roles, clash)
 }
 
-/// Masking stage whose scores feed top-k without narrow rounding.
-fn mask_stage(s: &Stage) -> bool {
-    matches!(s, Stage::Causal | Stage::TreeCausal | Stage::Allow)
-}
-
 /// Copy-only row stage that preserves exact element values.
 fn copy_stage(s: &Stage) -> bool {
     matches!(s, Stage::OwnRows | Stage::GatherRows | Stage::AllGather)
 }
 
-/// Whether stage `j` adds a 1D bias vector.
-fn is_bias_add(g: &Graph, node: &Node, stages: &[Stage], j: usize) -> bool {
-    if !matches!(stages[j], Stage::Add) {
-        return false;
+/// Operand node id for a single-operand stage at `j`.
+fn stage_rhs(node: &Node, stages: &[Stage], j: usize) -> Option<NodeId> {
+    let idx = 1 + stages[..j].iter().filter(|s| s.operands() == 1).count();
+    node.args.get(idx).copied()
+}
+
+/// Whether `rn` ends with a last-axis `View::Expand` multiply.
+fn is_exp_mul(g: &Graph, rn: &Node, ranks: usize) -> bool {
+    let Op::Row(r) = &rn.op else { return false };
+    let last = rn.ty.shape.0.len().saturating_sub(1);
+    let exp = |id: NodeId| matches!(g.node(id).op, Op::View(View::Expand { axis, .. }) if axis as usize == last);
+    if r.0.as_slice() == [Stage::Mul] && rn.args.len() == 2 {
+        return exp(rn.args[0]) || exp(rn.args[1]);
     }
-    let op_idx = 1 + stages[..j].iter().filter(|s| s.operands() == 1).count();
-    node.args
-        .get(op_idx)
-        .is_some_and(|&b| g.node(b).ty.shape.0.len() == 1)
+    let mut it = r.0.iter().enumerate().rev();
+    let Some((j, Stage::Mul)) = it.find(|(_, s)| emits_stage(s, ranks) && !copy_stage(s)) else {
+        return false;
+    };
+    let (first, blocked) = scan_row(g, rn, &r.0[..j], ranks, true);
+    stage_rhs(rn, &r.0, j).is_some_and(exp) && (first.is_some() || !blocked)
 }
 
 /// Scans `stages` backwards for trailing mask or bias stages.
@@ -156,17 +162,26 @@ fn scan_row(
     allow_bias: bool,
 ) -> (Option<usize>, bool) {
     let (mut first_f32, mut blocked) = (None, false);
+    let last = node.ty.shape.0.len().saturating_sub(1);
     for (j, s) in stages.iter().enumerate().rev() {
         if !emits_stage(s, ranks) || copy_stage(s) {
             continue;
         }
-        if mask_stage(s) {
+        let rhs = (s.operands() == 1)
+            .then(|| stage_rhs(node, stages, j))
+            .flatten()
+            .map(|id| g.node(id));
+        let keep = matches!(s, Stage::Causal | Stage::TreeCausal | Stage::Allow)
+            || (matches!(s, Stage::Mul)
+                && rhs.is_some_and(|r| matches!(r.op, Op::View(View::Expand { axis, .. }) if axis as usize == last)))
+            || (matches!(s, Stage::Add) && rhs.is_some_and(|r| is_exp_mul(g, r, ranks)));
+        if keep {
             first_f32 = Some(j);
-        } else if allow_bias && is_bias_add(g, node, stages, j) {
-            first_f32 = Some(j);
-            blocked = true;
-            break;
         } else {
+            if allow_bias && matches!(s, Stage::Add) && rhs.is_some_and(|b| b.ty.shape.0.len() == 1)
+            {
+                first_f32 = Some(j);
+            }
             blocked = true;
             break;
         }
@@ -200,8 +215,17 @@ pub(super) fn masked_topk_f32(g: &Graph, live: &[bool], ranks: usize) -> Vec<Opt
             Op::Mask(_) | Op::Select(Select::Gather | Select::Take) => {
                 feeds[node.args[0].0 as usize] = true;
             }
-            Op::Row(r) if !scan_row(g, node, &r.0, ranks, false).1 => {
-                feeds[node.args[0].0 as usize] = true;
+            Op::Row(r) => {
+                let (first_f32, blocked) = scan_row(g, node, &r.0, ranks, false);
+                feeds[node.args[0].0 as usize] |= !blocked;
+                for j in first_f32.unwrap_or(r.0.len())..r.0.len() {
+                    if matches!(r.0[j], Stage::Add)
+                        && let Some(rhs) = stage_rhs(node, &r.0, j)
+                        && is_exp_mul(g, g.node(rhs), ranks)
+                    {
+                        feeds[rhs.0 as usize] = true;
+                    }
+                }
             }
             _ => {}
         }
@@ -404,7 +428,26 @@ pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
             bwd[a.0 as usize] = true;
         }
     }
-    (0..len).map(|i| fwd[i] && bwd[i]).collect()
+    let mut out: Vec<bool> = (0..len).map(|i| fwd[i] && bwd[i]).collect();
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !matches!(&n.op, Op::Row(r) if r.0.as_slice() == [Stage::Min(1.0)]) {
+            continue;
+        }
+        let d = n.args[0].0 as usize;
+        if fwd[d] {
+            (out[d], out[i]) = (true, true);
+        } else if let Op::Row(dr) = &g.nodes[d].op
+            && dr.0.as_slice() == [Stage::Mul]
+            && g.nodes[d].args == [g.nodes[d].args[0]; 2]
+            && let s = g.nodes[d].args[0].0 as usize
+            && matches!(&g.nodes[s].op, Op::Row(sr) if matches!(sr.0.as_slice(), [Stage::Shift(_)]))
+            && let c = g.nodes[s].args[0].0 as usize
+            && fwd[c]
+        {
+            (out[c], out[s], out[d], out[i]) = (true, true, true, true);
+        }
+    }
+    out
 }
 
 /// Nodes owned by `entry`, for append-only entries without outputs.

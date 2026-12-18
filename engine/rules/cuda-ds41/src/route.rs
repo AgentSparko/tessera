@@ -3,7 +3,7 @@
 use crate::rope_tail::lead_extent;
 use tessera_cuda_attention::{io_match, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, Op, Order, Select, Stage, View};
+use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
@@ -28,6 +28,12 @@ const F_HAS_VL: u32 = 1 << 10;
 const F_NORM: u32 = 1 << 11;
 const F_WRITE_IDS: u32 = 1 << 12;
 const F_VLM_BF16: u32 = 1 << 13;
+const F_HAS_GUARD: u32 = 1 << 14;
+const F_GUARD_TOK: u32 = 1 << 15;
+const F_GNB_BF16: u32 = 1 << 16;
+const F_GD_BF16: u32 = 1 << 17;
+const F_GMUL_BF16: u32 = 1 << 18;
+const F_GADD_BF16: u32 = 1 << 19;
 
 tessera_device::device_module!(ds41_route_mod = Cuda("ds41_route.cu", ROUTE_SRC));
 
@@ -78,6 +84,7 @@ struct Ds41Route {
     width: usize,
     k: usize,
     flags: u32,
+    bos_token: u32,
     inv_temp: f32,
     sqrt_up: f32,
     sqrt_dn: f32,
@@ -124,11 +131,21 @@ impl Ds41Route {
 }
 
 fn rt_accepts(k: &Ds41Route, input: usize, form: &dyn Stored) -> bool {
+    let vl = k.has(F_HAS_VL);
+    let g0 = if vl { 4 } else { 2 };
     match input {
         0 => io_match(k.has(F_RAW_BF16), form),
         1 => io_match(k.has(F_BT_BF16), form),
-        2 if k.has(F_HAS_VL) => io_match(k.has(F_BV_BF16), form),
-        3 if k.has(F_HAS_VL) => io_match(k.has(F_MK_BF16), form),
+        2 if vl => io_match(k.has(F_BV_BF16), form),
+        3 if vl => io_match(k.has(F_MK_BF16), form),
+        i if k.has(F_HAS_GUARD) && i == g0 => io_match(k.has(F_GD_BF16), form),
+        i if k.has(F_HAS_GUARD) && i == g0 + 1 => {
+            if k.has(F_GUARD_TOK) {
+                form.name() == "u32"
+            } else {
+                io_match(k.has(F_GNB_BF16), form)
+            }
+        }
         _ => false,
     }
 }
@@ -139,8 +156,19 @@ fn rt_emits(k: &Ds41Route, form: &dyn Stored) -> bool {
 
 fn rt_launches(k: &Ds41Route, step: &Step) -> Vec<Launch> {
     let vl = k.has(F_HAS_VL);
+    let g0 = if vl { 4 } else { 2 };
     let bias_v = if vl { step.read(2) } else { step.read(0) };
     let mask = if vl { step.read(3) } else { step.read(0) };
+    let gd = if k.has(F_HAS_GUARD) {
+        step.read(g0)
+    } else {
+        step.read(0)
+    };
+    let gsrc = if k.has(F_HAS_GUARD) {
+        step.read(g0 + 1)
+    } else {
+        step.read(0)
+    };
     let out_ids = if k.has(F_WRITE_IDS) {
         step.out_at(1)
     } else {
@@ -153,6 +181,8 @@ fn rt_launches(k: &Ds41Route, step: &Step) -> Vec<Launch> {
             step.read(1),
             bias_v,
             mask,
+            gd,
+            gsrc,
             step.out(),
             out_ids,
             Arg::value(&k.inv_temp),
@@ -163,6 +193,7 @@ fn rt_launches(k: &Ds41Route, step: &Step) -> Vec<Launch> {
             Arg::count(k.width),
             Arg::count(k.k),
             Arg::count(k.flags as usize),
+            Arg::count(k.bos_token as usize),
         ],
         shape: Shape::grid((grid, 1), k.threads()),
     }]
@@ -178,6 +209,11 @@ fn rt_load(k: &Ds41Route, _: usize) -> Option<Load> {
     if k.has(F_HAS_VL) {
         reads.push((k.width * b(F_BV_BF16)) as f64);
         reads.push((rows * b(F_MK_BF16)) as f64);
+    }
+    if k.has(F_HAS_GUARD) {
+        reads.push((k.width * b(F_GD_BF16)) as f64);
+        let src_b = if k.has(F_GUARD_TOK) { 4 } else { b(F_GNB_BF16) };
+        reads.push((rows * src_b) as f64);
     }
     let id_b = if k.has(F_WRITE_IDS) { 4 } else { 0 };
     let threads = if k.wide() {
@@ -359,6 +395,137 @@ fn match_biased(tree: &Tree, biased: T, scores: T, rows: usize, width: usize) ->
     })
 }
 
+struct GuardMatch {
+    inner: T,
+    guard: T,
+    src: T,
+    bos: u32,
+    from_tok: bool,
+    gd_bf: bool,
+    src_bf: bool,
+    mul_bf: bool,
+    add_bf: bool,
+}
+
+fn only_inner(tree: &Tree, t: T) -> bool {
+    !tree.outputs.iter().any(|&(o, _)| o == t) && tree.readers_of(t).len() == 1
+}
+
+fn peel_guard_expand(tree: &Tree, t: T, last_ax: u32) -> Option<T> {
+    let n = tree.node(t);
+    match &n.term {
+        Term::Op(Op::View(View::Expand { axis, .. })) if *axis == last_ax => Some(n.args[0]),
+        _ => None,
+    }
+}
+
+fn peel_bos_tok(tree: &Tree, nb: T, rows: usize) -> Option<(T, u32)> {
+    if !only_inner(tree, nb) {
+        return None;
+    }
+    let cur = match &tree.node(nb).term {
+        Term::Op(Op::View(View::Reshape(_))) => {
+            let arg = tree.node(nb).args[0];
+            if !only_inner(tree, arg) {
+                return None;
+            }
+            arg
+        }
+        _ => nb,
+    };
+    let n = tree.node(cur);
+    let Term::Stage(Stage::Min(hi)) = n.term else {
+        return None;
+    };
+    if hi != 1.0 {
+        return None;
+    }
+    let d = n.args[0];
+    if !only_inner(tree, d) {
+        return None;
+    }
+    let dn = tree.node(d);
+    let (tok, bos) = match dn.term {
+        Term::Op(Op::Cast(DType::F32)) => (dn.args[0], 0u32),
+        Term::Stage(Stage::Mul) if dn.args.len() == 2 && dn.args[0] == dn.args[1] => {
+            let sh_id = dn.args[0];
+            if !only_inner(tree, sh_id) {
+                return None;
+            }
+            let sn = tree.node(sh_id);
+            let Term::Stage(Stage::Shift(sh)) = sn.term else {
+                return None;
+            };
+            let pos = -sh;
+            if !(pos.is_finite() && pos >= 0.0 && pos.fract() == 0.0 && pos <= 16_777_216.0) {
+                return None;
+            }
+            let c_id = sn.args[0];
+            if !only_inner(tree, c_id) {
+                return None;
+            }
+            let cn = tree.node(c_id);
+            if cn.term != Term::Op(Op::Cast(DType::F32)) {
+                return None;
+            }
+            (cn.args[0], pos as u32)
+        }
+        _ => return None,
+    };
+    (tree.node(tok).form.name() == "u32" && tree.elements(tok) == rows).then_some((tok, bos))
+}
+
+fn match_guard(tree: &Tree, biased: T, rows: usize, width: usize) -> Option<GuardMatch> {
+    let last_ax = tree.node(biased).shape.len().checked_sub(1)? as u32;
+    let &[l, r] = tree.inner(biased, &Term::Stage(Stage::Add))? else {
+        return None;
+    };
+    let add_bf = is_bf16(tree, biased)?;
+    for (inner, side) in [(l, r), (r, l)] {
+        let Some(&[ml, mr]) = tree.inner(side, &Term::Stage(Stage::Mul)) else {
+            continue;
+        };
+        let Some(mul_bf) = is_bf16(tree, side) else {
+            continue;
+        };
+        for (exp, guard) in [(ml, mr), (mr, ml)] {
+            if tree.elements(guard) != width || tree.node(guard).shape.last() != Some(&width) {
+                continue;
+            }
+            let Some(gd_bf) = is_bf16(tree, guard) else {
+                continue;
+            };
+            let Some(nb) = peel_guard_expand(tree, exp, last_ax) else {
+                continue;
+            };
+            if tree.elements(nb) != rows {
+                continue;
+            }
+            let (src, bos, from_tok, src_bf) = match peel_bos_tok(tree, nb, rows) {
+                Some((tok, bos)) => (tok, bos, true, false),
+                None => {
+                    let Some(bf) = is_bf16(tree, nb) else {
+                        continue;
+                    };
+                    (nb, 0, false, bf)
+                }
+            };
+            return Some(GuardMatch {
+                inner,
+                guard,
+                src,
+                bos,
+                from_tok,
+                gd_bf,
+                src_bf,
+                mul_bf,
+                add_bf,
+            });
+        }
+    }
+    None
+}
+
 fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let end = tree.node(at);
     let (unit_id, route_scale, has_scale) = match end.term {
@@ -409,7 +576,14 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if tree.elements(raw) != top.rows * width {
         return None;
     }
-    let bm = match_biased(tree, top.x, scores, top.rows, width)?;
+    let (bm, gm) = match match_biased(tree, top.x, scores, top.rows, width) {
+        Some(bm) => (bm, None),
+        None => {
+            let gm = match_guard(tree, top.x, top.rows, width)?;
+            let bm = match_biased(tree, gm.inner, scores, top.rows, width)?;
+            (bm, Some(gm))
+        }
+    };
     let is_out = tree.outputs.iter().any(|&(o, _)| o == scores);
     if is_out || tree.readers_of(scores).len() != bm.readers {
         return None;
@@ -420,7 +594,7 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         _ => (false, false, false),
     };
     let write_ids = tree.root(ids);
-    let flags = bit(raw_bf, F_RAW_BF16)
+    let mut flags = bit(raw_bf, F_RAW_BF16)
         | bit(sc_bf, F_SC_BF16)
         | bit(bt_bf, F_BT_BF16)
         | bit(bv_bf, F_BV_BF16)
@@ -439,11 +613,25 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         reads.push(Read::Node(bv));
         reads.push(Read::Node(mk));
     }
+    let bos_token = if let Some(gm) = gm {
+        flags |= F_HAS_GUARD
+            | bit(gm.from_tok, F_GUARD_TOK)
+            | bit(gm.src_bf, F_GNB_BF16)
+            | bit(gm.gd_bf, F_GD_BF16)
+            | bit(gm.mul_bf, F_GMUL_BF16)
+            | bit(gm.add_bf, F_GADD_BF16);
+        reads.push(Read::Node(gm.guard));
+        reads.push(Read::Node(gm.src));
+        gm.bos
+    } else {
+        0
+    };
     let kernel = Ds41Route {
         rows,
         width,
         k,
         flags,
+        bos_token,
         inv_temp,
         sqrt_up,
         sqrt_dn,
