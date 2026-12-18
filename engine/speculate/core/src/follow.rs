@@ -478,6 +478,24 @@ impl LoopState {
         take_lp(request, &mut self.sim_emitted, counts, id, lp, lead, emit)
     }
 
+    /// Mixes one verify round into the cross-rank hash.
+    pub fn mix_round(&mut self, start: usize, block: &[u32], (acc, bonus): (usize, u32)) {
+        let head = [start as u32, block.len() as u32];
+        let tail = [acc as u32, bonus, self.sim_emitted as u32];
+        for v in head.into_iter().chain(block.iter().copied()).chain(tail) {
+            fnv_u32(&mut self.hash, v);
+        }
+    }
+
+    /// Returns the live stats while the lead runs, else `discard`.
+    pub fn sink<'a>(&'a mut self, lead: bool, discard: &'a mut SpecStats) -> &'a mut SpecStats {
+        if lead && !self.stopped {
+            &mut self.stats
+        } else {
+            discard
+        }
+    }
+
     /// Checks caller cancellation, records kept prefix, and syncs across ranks.
     pub fn cancelled_at(
         &mut self,

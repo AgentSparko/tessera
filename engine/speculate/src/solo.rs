@@ -649,6 +649,22 @@ pub(crate) fn run_solo<D: SoloDraft>(
             .min(max_ctx)
             .saturating_sub(1)
             .max(1);
+        // Hashes a round, then stops, ends or syncs ranks.
+        macro_rules! end_round {
+            ($run:lifetime, $block:expr, $acc_bonus:expr, $ended:ident) => {
+                st.mix_round(start, $block, $acc_bonus);
+                round += 1;
+                if $ended.is_some() {
+                    break $run $ended;
+                }
+                if !ranked && st.stopped {
+                    return Ok(st.stats);
+                }
+                if ranked && round.is_multiple_of(SYNC_EVERY) && target.sync(st.stopped, st.hash)? {
+                    return Ok(st.stats);
+                }
+            };
+        }
         while st.sim_emitted < request.max_tokens {
             let fixed = guided.as_ref().map_or(0, |g| g.queue().len());
             if start + fixed >= max_ctx {
@@ -734,15 +750,6 @@ pub(crate) fn run_solo<D: SoloDraft>(
                     SpecStats::record_tree_nodes(tree.len().saturating_sub(1));
                     st.stopped = !st.stats.record_emit(tr.spec_n, tr.spec_acc, emit);
                 }
-                for v in [start as u32, tree.len() as u32] {
-                    fnv_u32(&mut st.hash, v);
-                }
-                for &tok in tree.tokens() {
-                    fnv_u32(&mut st.hash, tok);
-                }
-                for v in [tr.spec_acc as u32, tr.bonus] {
-                    fnv_u32(&mut st.hash, v);
-                }
                 let mut step_lps = tr.step_lps;
                 let mut ended = None;
                 for (idx, &id) in tr.posterior.iter().enumerate() {
@@ -752,25 +759,11 @@ pub(crate) fn run_solo<D: SoloDraft>(
                         break;
                     }
                 }
-                fnv_u32(&mut st.hash, st.sim_emitted as u32);
-                round += 1;
-                if ended.is_some() {
-                    break 'run ended;
-                }
-                if !ranked && st.stopped {
-                    return Ok(st.stats);
-                }
-                if ranked && round.is_multiple_of(SYNC_EVERY) && target.sync(st.stopped, st.hash)? {
-                    return Ok(st.stats);
-                }
+                end_round!('run, tree.tokens(), (tr.spec_acc, tr.bonus), ended);
                 let commit = tr.posterior.len();
                 let mut discard = SpecStats::default();
                 if let Some(kept) = tr.taps {
-                    let s = if lead && !st.stopped {
-                        &mut st.stats
-                    } else {
-                        &mut discard
-                    };
+                    let s = st.sink(lead, &mut discard);
                     let meta = (start, (tr.spec_n, tr.spec_acc), commit, tr.verify_ms);
                     let res =
                         drafter.advance(target, &mut state, meta, (&tr.posterior, kept), s, None);
@@ -951,33 +944,10 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 SpecStats::record_source_metrics(drafter_counts, suffix_counts);
                 st.stopped = !st.stats.record_emit(spec_n, spec_acc, emit);
             }
-            for v in [start as u32, block.len() as u32] {
-                fnv_u32(&mut st.hash, v);
-            }
-            for &d in block {
-                fnv_u32(&mut st.hash, d);
-            }
-            for v in [accepted as u32, bonus] {
-                fnv_u32(&mut st.hash, v);
-            }
-            fnv_u32(&mut st.hash, st.sim_emitted as u32);
-            round += 1;
-            if ended.is_some() {
-                break 'run ended;
-            }
-            if !ranked && st.stopped {
-                return Ok(st.stats);
-            }
-            if ranked && round.is_multiple_of(SYNC_EVERY) && target.sync(st.stopped, st.hash)? {
-                return Ok(st.stats);
-            }
+            end_round!('run, block, (accepted, bonus), ended);
             let mut discard = SpecStats::default();
             if let Some(taps) = block_taps {
-                let s = if lead && !st.stopped {
-                    &mut st.stats
-                } else {
-                    &mut discard
-                };
+                let s = st.sink(lead, &mut discard);
                 let vl = v_logits.as_ref().map(|(l, v)| (l.as_slice(), *v));
                 let meta = (start, (spec_n, spec_acc), 1 + accepted, verify_ms);
                 let res = drafter.advance(target, &mut state, meta, (&posterior, taps), s, vl);
