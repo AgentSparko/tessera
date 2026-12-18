@@ -187,6 +187,56 @@ TESSERA_FN void row1_fused_impl(
     }
 }
 
+#if defined(TESSERA_HIP)
+// Padding repeats the last row.
+TESSERA_FN u32 dense_rows(const u32* slots, const u32* positions, u32 rows) {
+    if (!rows) return 0;
+    u64 start = positions[0], last = positions[rows - 1u];
+    if (last < start || last - start >= rows) return 0;
+    u32 count = u32(last - start + 1u);
+    if (count < 3u * gridDim.y) return 0;
+    for (u64 b = 0; b < rows; b += WARP_SZ) {
+        u64 r = b + threadIdx.x;
+        u64 pos = r < count ? start + r : last;
+        if (__builtin_amdgcn_ballot_w32(r < rows && (slots[r] != 0u || positions[r] != pos))) return 0;
+    }
+    return count;
+}
+
+template <bool W_BF16, bool POST_RMS, bool IO_BF16, bool PEEK>
+TESSERA_FN void dense_tile(
+    const float* x, const u8* w, const float* state, float* out, float* keep,
+    float eps, float scale, u32 rows, u32 width, u32 rms_dim, u32 c, u32 pos, u32 count) {
+    if (c >= width) return;
+    u64 first = u64(count) * blockIdx.y / gridDim.y;
+    u64 end = u64(count) * (blockIdx.y + 1u) / gridDim.y;
+    auto history = [&](u32 j) {
+        if (first) return ld_io4<IO_BF16>(x, (first - 3u + j) * width + c);
+        return pos ? ld_f4(state + u64(j) * width + c) : zero4();
+    };
+    float4 h0 = history(0), h1 = history(1), h2 = history(2);
+    Tap4<W_BF16> taps4;
+    taps4.load(w, c);
+    float4 y = zero4();
+    for (u64 r = first; r < end; ++r) {
+        u64 off = r * width + c;
+        float4 cur = ld_io4<IO_BF16>(x, off);
+        float4 sum = taps4.sum(h0, h1, h2, cur);
+        y = finish_post<POST_RMS>(sum, eps, scale, rms_dim);
+        st_io4<IO_BF16>(out, off, y);
+        h0 = h1; h1 = h2; h2 = cur;
+    }
+    if (end == count) {
+        for (u64 r = end; r < rows; ++r) st_io4<IO_BF16>(out, r * width + c, y);
+    }
+    // Only the first tile reads and replaces in-place history.
+    if (!PEEK && !first) {
+        for (u64 j = 0; j < 3u; ++j)
+            st_f4(keep + j * width + c, ld_io4<IO_BF16>(x, (count - 3u + j) * width + c));
+    }
+}
+#endif
+
 // Walks the rows of slot `s`. Repeats copy prior output.
 template <bool W_BF16, bool POST_RMS, bool COMMIT, bool IO_BF16, bool HAS_BIAS = false, bool PEEK = false>
 TESSERA_FN void rows_fused_impl(
@@ -194,21 +244,40 @@ TESSERA_FN void rows_fused_impl(
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 cta_x, u32 s,
     const u8* __restrict__ bias = nullptr, u32 b_mode = 0u) {
+#if defined(TESSERA_HIP)
+    if constexpr (!HAS_BIAS && !COMMIT) {
+        u32 count = gridDim.y > seqs ? dense_rows(slots, positions, rows) : 0u;
+        if (count) {
+            dense_tile<W_BF16, POST_RMS, IO_BF16, PEEK>(
+                x, w, state, out, keep, eps, scale, rows, width, rms_dim,
+                (cta_x * WARP_SZ + threadIdx.x) << 2u, positions[0], count);
+            return;
+        }
+    }
+#endif
     if (s >= seqs) return;
     u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u, prev = 0u;
     bool on = c < width, seen = false;
     u64 base = (u64(s) * 3ull) * width + c;
+#if defined(TESSERA_HIP)
+    Tap4<W_BF16> taps4{};
+#else
     Tap4<W_BF16> taps4;
+#endif
     float4 h0 = zero4(), h1 = zero4(), h2 = zero4(), y = zero4(), bv = zero4();
     for (u64 b = 0ull; b < rows; b += WARP_SZ) {
         bool hit = (b + lane < rows) && (slots[b + lane] == s);
 #if defined(TESSERA_CUDA)
         u32 mask = __ballot_sync(0xFFFFFFFFu, hit);
 #else
-        u32 mask = u32(__ballot(hit));
+        u32 mask = __builtin_amdgcn_ballot_w32(hit);
 #endif
         while (mask != 0u) {
+#if defined(TESSERA_HIP)
+            u64 r = b + u64(__builtin_ctz(mask)), off = r * width + c;
+#else
             u64 r = b + u64(__ffs(mask) - 1), off = r * width + c;
+#endif
             mask &= mask - 1u;
             u32 pos = positions[r];
             if (seen && pos == prev) {

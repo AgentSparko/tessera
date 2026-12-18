@@ -27,7 +27,12 @@ tessera_kernel_registry::knob_table! {
 
 tessera_kernel_registry::knob_table! {
     kernel "conv_silu_rms_rocm" as RocmTune;
-    walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
+    walk_rows, knob 2..=WALK_MOST, unset;
+    row_splits = 32, knob 1..=u16::MAX as u64;
+    tile_rows = 16, knob 3..=WALK_MOST;
+    tri_bytes, knob 0..=usize::MAX as u64, unset;
+    // Split the arms when their inputs exceed L3.
+    tri_bytes = 32 << 20, chip "gfx1151";
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -101,12 +106,12 @@ fn pick_entry(
     FWD[idx][usize::from(io)]
 }
 
-/// Multi-row launches run one CTA row per slot.
+/// Multi-row launches require four consecutive taps.
 fn multi(rows: Extent) -> bool {
     rows.most() > 1
 }
 
-/// CTA rows: one per slot when there are many rows.
+/// CTA rows before splitting the walk.
 fn grid_down(rows: Extent, seqs: usize) -> usize {
     if multi(rows) { seqs } else { 1 }
 }
@@ -165,7 +170,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
     load = fused_load,
     load_key = load_key((
         (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
-        self.seqs, self.rows, self.width, self.taps,
+        (self.seqs, self.splits), self.rows, self.width, self.taps,
         self.dilation, self.rms_dim, self.w_form.name(), bias_mode(self.bias_form),
         self.io_bf16, self.rocm, self.bound,
     )),
@@ -174,6 +179,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
     pdl,
 )]
 struct ConvFused {
+    splits: usize,
     seqs: usize,
     rows: Extent,
     width: usize,
@@ -218,13 +224,17 @@ fn fused_emits(k: &ConvFused, form: &dyn Stored) -> bool {
 }
 
 fn fused_commit(k: &ConvFused) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| ConvFused { keeping, ..*k })
+    k.keeping.twin(|keeping| ConvFused {
+        keeping,
+        splits: 1,
+        ..*k
+    })
 }
 
 fn conv_load(
     blocks: usize,
     rows: Extent,
-    [seqs, width, hist]: [usize; 3],
+    [seqs, width, hist, splits]: [usize; 4],
     w_bytes: f64,
     io_bf16: bool,
     keeping: Keeping,
@@ -239,7 +249,10 @@ fn conv_load(
         Keeping::Peeks => (vec![row_bytes + state_bytes, w_bytes], row_bytes),
         Keeping::Commits => (vec![row_bytes + state_bytes], state_bytes),
     };
-    Some(walk_load(blocks, rows, seqs, reads, written))
+    let mut load = walk_load(blocks, rows, seqs, reads, written);
+    load.threads *= splits;
+    load.trips /= splits as f64;
+    Some(load)
 }
 
 fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
@@ -247,7 +260,7 @@ fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
     conv_load(
         k.width.div_ceil(CHANNELS_PER_CTA),
         k.rows,
-        [k.seqs, k.width, (k.taps - 1) * k.dilation],
+        [k.seqs, k.width, (k.taps - 1) * k.dilation, k.splits],
         (k.w_form.bytes(k.width * k.taps) + b_bytes) as f64,
         k.io_bf16,
         k.keeping,
@@ -263,7 +276,7 @@ fn fused_launches(k: &ConvFused, step: &Step) -> Vec<Launch> {
     let shape = Shape::grid(
         (
             k.width.div_ceil(CHANNELS_PER_CTA),
-            grid_down(k.rows, k.seqs),
+            grid_down(k.rows, k.seqs) * k.splits,
         ),
         WARP_THREADS,
     );
@@ -427,7 +440,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     load = tri_load,
     load_key = load_key((
         (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
-        self.seqs, self.rows, self.widths, self.taps, self.dilation,
+        (self.seqs, self.splits), self.rows, self.widths, self.taps, self.dilation,
         self.rms_dims, self.w_form.name(), self.bias_forms.map(bias_mode),
         self.io_bf16, self.rocm, self.bound,
     )),
@@ -436,6 +449,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     pdl,
 )]
 struct ConvTri {
+    splits: usize,
     seqs: usize,
     rows: Extent,
     widths: [usize; 3],
@@ -453,7 +467,11 @@ struct ConvTri {
 }
 
 fn tri_commit(k: &ConvTri) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| ConvTri { keeping, ..*k })
+    k.keeping.twin(|keeping| ConvTri {
+        keeping,
+        splits: 1,
+        ..*k
+    })
 }
 
 fn tri_has_bias(k: &ConvTri) -> bool {
@@ -534,7 +552,7 @@ fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
     conv_load(
         blocks,
         k.rows,
-        [k.seqs, total_w, (k.taps - 1) * k.dilation],
+        [k.seqs, total_w, (k.taps - 1) * k.dilation, k.splits],
         w_bytes,
         k.io_bf16,
         k.keeping,
@@ -545,7 +563,7 @@ fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
     let b = k.widths.map(|w| w.div_ceil(CHANNELS_PER_CTA));
     let (st, rows) = (tri_state_base(k), k.keeping.rows(k.rows));
     let shape = Shape::grid(
-        (b[0] + b[1] + b[2], grid_down(k.rows, k.seqs)),
+        (b[0] + b[1] + b[2], grid_down(k.rows, k.seqs) * k.splits),
         WARP_THREADS,
     );
     let rd = |is: &[usize]| is.iter().map(|&i| step.read(i)).collect::<Vec<_>>();
@@ -580,6 +598,7 @@ fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
 }
 
 struct ConvInfo {
+    splits: usize,
     out: T,
     x: T,
     w: T,
@@ -639,12 +658,15 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
     }
     // The multi-row body has four taps and no dilation.
     let target = plan_target(tree, rows.most());
+    let tune = RocmTune::at(&tree.knobs, target);
     let walk_rows = if rocm {
-        RocmTune::at(&tree.knobs, target).walk_rows()
+        tune.walk_rows()
     } else {
-        WalkTune::at(&tree.knobs, target).walk_rows()
+        Some(WalkTune::at(&tree.knobs, target).walk_rows())
     };
-    if multi(rows) && (taps != 4 || dilation != 1 || rows.most() >= walk_rows) {
+    if multi(rows)
+        && (taps != 4 || dilation != 1 || walk_rows.is_some_and(|limit| rows.most() >= limit))
+    {
         return None;
     }
     let seqs = *tree.fixed_kept(state_idx)?.first()?;
@@ -664,7 +686,16 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
     }
     seqs.checked_mul(hist)?.checked_mul(width)?;
     rows.most().checked_mul(width)?;
+    let splits = if rocm && seqs == 1 && site.bias.is_none() && multi(rows) {
+        rows.most()
+            .div_ceil(tune.tile_rows())
+            .min(tune.row_splits())
+            .min((rows.most() / hist).max(1))
+    } else {
+        1
+    };
     Some(ConvInfo {
+        splits,
         out: at,
         x,
         w,
@@ -759,7 +790,22 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
     let [s1, s2] = [sibs.remove(0), sibs.remove(0)];
     let all = [first, &s1, &s2];
     let bias_forms = all.map(|s| s.bias.map(|(_, f)| f));
+    if first.splits > 1 {
+        let target = plan_target(tree, first.rows.most());
+        if let Some(bytes) = RocmTune::at(&tree.knobs, target).tri_bytes() {
+            let elem = if first.io_bf16 { 2 } else { 4 };
+            let width: usize = all.iter().map(|s| s.width).sum();
+            if width > bytes / elem / first.rows.most() {
+                return None;
+            }
+        }
+    }
     let kernel = ConvTri {
+        splits: if bias_forms.iter().any(Option::is_some) {
+            1
+        } else {
+            first.splits
+        },
         seqs: first.seqs,
         rows: first.rows,
         widths: all.map(|s| s.width),
@@ -805,6 +851,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         return Some(vec![tri]);
     }
     let kernel = ConvFused {
+        splits: info.splits,
         seqs: info.seqs,
         rows: info.rows,
         width: info.width,

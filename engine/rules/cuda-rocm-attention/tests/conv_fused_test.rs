@@ -461,8 +461,25 @@ fn run_tri_batches(
     rng: &mut Noise,
 ) {
     let [w_bf, io_bf, bias, peek] = flags;
-    let dev = Device::guess(s).pinned(io_pins(w_bf, io_bf, false));
-    let plan_for = |rows| common::tri_plan(g, 2, rows, peek, &dev);
+    let mut pins = io_pins(w_bf, io_bf, false);
+    if s.gpu() == Some(Backend::Rocm) {
+        let form = if io_bf {
+            BF16_FORM
+        } else {
+            tessera_lower::form::F32_FORM
+        };
+        pins = pins.activations(form).outputs(form);
+    }
+    let dev = Device::guess(s).pinned(pins);
+    if dev.platform.limits.lanes != 32 {
+        return;
+    }
+    let seqs = if batches.iter().any(|b| b.iter().any(|p| p.0 != 0)) {
+        2
+    } else {
+        1
+    };
+    let plan_for = |rows| common::tri_plan(g, seqs, rows, peek, &dev);
     let mut runner = open(plan_for(4), s).unwrap();
     let mut ref_w = Vec::new();
     for (i, w) in ws.into_iter().enumerate() {
@@ -475,7 +492,18 @@ fn run_tri_batches(
     let (mut store, tol) = (Store::default(), if io_bf { 1e-2 } else { 1e-4 });
     for &batch in batches {
         let (n, p) = (batch.len(), plan_for(batch.len()));
-        assert!(p.steps.iter().any(|st| st.kernel.name().contains(sub)));
+        let tri = p.steps.iter().any(|st| st.kernel.name().contains(sub));
+        if !tri && sub == "conv_silu_tri_rocm" && seqs == 1 {
+            assert_eq!(
+                p.steps
+                    .iter()
+                    .filter(|s| s.rule == "conv_silu_rms_rocm")
+                    .count(),
+                3
+            );
+        } else {
+            assert!(tri);
+        }
         if peek {
             assert_eq!(p.promotes, 0);
         }
@@ -512,10 +540,13 @@ fn run_tri_batches(
 
 /// Asserts each output is within `tol` of its reference peak.
 fn assert_rel(got: &[Tensor], want: &[Tensor], tol: f32, tag: &str) {
+    assert_eq!(got.len(), want.len());
     for (oi, (gt, wt)) in got.iter().zip(want).enumerate() {
         let wv = wt.floats().unwrap();
         let top = wv.iter().fold(1.0f32, |m, v| m.max(v.abs()));
-        assert!(max_abs_diff(&as_f32(gt), wv) < tol * top, "{tag} #{oi}");
+        let (diff, cos) = common::diff_cos(&as_f32(gt), wv);
+        eprintln!("{tag} #{oi} n={} max_abs={diff:e} cos={cos}", wv.len());
+        assert!(diff < tol * top, "{tag} #{oi}");
     }
 }
 
@@ -555,6 +586,61 @@ fn tri_parity() {
         ] {
             let g = common::build_tri_io(512, 256, 256, 64, ib, false, true);
             run(g, [512, 256, 256], [wb, ib, true, pk], &sub, &mut rng);
+        }
+    }
+}
+
+#[test]
+fn rocm_tri_prefill() {
+    let mut rng = Noise(0x4711);
+    let mut rows = Vec::new();
+    let mut pos = 0;
+    for n in [1, 64, 65, 128, 512, 1] {
+        rows.push((pos..pos + n).map(|p| (0, p)).collect::<Vec<_>>());
+        pos += n;
+    }
+    let reset: Vec<_> = (0..128).map(|p| (0, (p % 61).min(59))).collect();
+    let mixed: Vec<_> = (0..512).map(|p| (p % 2, (p / 2) % 73)).collect();
+    let mut dense: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+    let padded: Vec<_> = (0..96).map(|p| (0, p.min(64))).collect();
+    dense.extend([reset.as_slice(), &[(0, 6)], padded.as_slice(), &[(0, 65)]]);
+    for bf in [false, true] {
+        let mut g = common::build_tri_io(3072, 9216, 4608, 128, bf, false, false);
+        *g.dims.iter_mut().find(|d| d.name == Rows).unwrap() = Dim::bounded(Rows, 512);
+        let dev = Device::default()
+            .on(common::test_platform("rocm", "gfx1151", 64 << 10))
+            .pinned(io_pins(true, bf, bf));
+        let tuned = common::with_knobs(&dev, &["conv_silu_rms_rocm:row_splits=7"]);
+        let plan = common::tri_plan(&g, 1, 128, false, &tuned);
+        let sub = "conv_silu_tri_rocm";
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().contains(sub))
+            .unwrap();
+        assert_eq!(common::grid(step), (132, 7, 32));
+        let long = common::tri_plan(&g, 1, 512, false, &dev);
+        assert_eq!(long.steps.iter().any(|s| s.kernel.name().contains(sub)), bf);
+        let mut plat = common::test_platform("rocm", "gfx942", 64 << 10);
+        plat.limits.lanes = 64;
+        let wide = Device::default().on(plat).pinned(io_pins(true, bf, bf));
+        assert!(
+            !lower(&g, 0, &[(Seqs, 1), (Rows, 128)], &wide)
+                .is_ok_and(|p| p.steps.iter().any(|st| st.rule == "conv_silu_rms_rocm"))
+        );
+        let Some(s) = common::live(Backend::Rocm) else {
+            continue;
+        };
+        for batches in [dense.as_slice(), &[mixed.as_slice(), &[(1, 37)]]] {
+            run_tri_batches(
+                &s,
+                &g,
+                [3072, 9216, 4608],
+                [true, bf, false, false],
+                sub,
+                batches,
+                &mut rng,
+            );
         }
     }
 }
