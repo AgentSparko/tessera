@@ -211,6 +211,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 group weights</td></tr>
@@ -282,6 +283,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/command">command/</a></td><td>tessera-command</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td>&emsp;<a href="frontend/eval">eval/</a></td><td>tessera-eval</td><td>Measures a recipe's model: batch speed, and parity with a reference</td></tr>
 <tr><td>&emsp;<a href="frontend/exlr8">exlr8/</a></td><td>tessera-exlr8</td><td>Reads exlr8 releases: trellis, block and fp8 matrices</td></tr>
+<tr><td>&emsp;<a href="frontend/fitq">fitq/</a></td><td>tessera-fitq</td><td>Reads FITQ 1.0 containers: trellis, plain8 and row tables</td></tr>
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>

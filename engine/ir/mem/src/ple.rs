@@ -1,7 +1,8 @@
 //! On-disk row encodings and decoders for host PLE tables.
 
+use crate::fitq;
 use crate::trellis::{self, Codebook};
-use tessera_graph::{Bf16, E4M3};
+use tessera_graph::{Bf16, E4M3, F16};
 
 /// Column and row scales for a row-trellis PLE table.
 #[derive(Clone, Debug)]
@@ -47,6 +48,8 @@ pub enum PleRowFormat {
     Fp8E8m0Group32,
     /// Row-trellis codes with external `suh` and `svh` scales.
     RowTrellis { k: u32, codebook: Codebook },
+    /// FITQ `int8row` with separate per-row fp16 scales.
+    FitqInt8Row,
 }
 
 impl PleRowFormat {
@@ -55,7 +58,7 @@ impl PleRowFormat {
         match self {
             Self::F32 => row_dim * 4,
             Self::Bf16 => row_dim * 2,
-            Self::Fp8(_) | Self::Fp8E8m0Group32 => row_dim,
+            Self::Fp8(_) | Self::Fp8E8m0Group32 | Self::FitqInt8Row => row_dim,
             Self::Fp8RowScale { stride } | Self::Nf4RowScale { stride } => stride,
             Self::RowTrellis { k, codebook } => {
                 trellis::row_bytes(k, codebook, row_dim).unwrap_or(0)
@@ -67,6 +70,7 @@ impl PleRowFormat {
     pub fn scale_bytes(self, row_dim: usize) -> usize {
         match self {
             Self::Fp8E8m0Group32 => row_dim / 32,
+            Self::FitqInt8Row => 2,
             _ => 0,
         }
     }
@@ -74,7 +78,7 @@ impl PleRowFormat {
     /// Cached byte stride per row for `row_dim` elements.
     pub fn cache_bytes(self, row_dim: usize) -> usize {
         match self {
-            Self::Fp8RowScale { .. } => row_dim + 2,
+            Self::Fp8RowScale { .. } | Self::FitqInt8Row => row_dim + 2,
             Self::Nf4RowScale { .. } => row_dim / 2 + 2,
             Self::Fp8E8m0Group32 => row_dim + row_dim / 32,
             _ => self.disk_bytes(row_dim),
@@ -84,7 +88,7 @@ impl PleRowFormat {
     /// Validates this encoding against `row_dim`, returning an error message.
     pub fn validate(self, row_dim: usize) -> Option<String> {
         match self {
-            Self::F32 | Self::Bf16 => None,
+            Self::F32 | Self::Bf16 | Self::FitqInt8Row => None,
             Self::Fp8(s) => (!s.is_finite()).then(|| "FP8 scale must be finite".into()),
             Self::Fp8RowScale { stride } => {
                 (stride < row_dim + 2).then(|| format!("row stride {stride} < {}", row_dim + 2))
@@ -144,6 +148,11 @@ impl PleRowFormat {
             Self::Fp8E8m0Group32 => {
                 let (codes, scales) = raw.split_at(row_dim);
                 decode_fp8_e8m0(codes, scales, &mut dst[..row_dim]);
+            }
+            Self::FitqInt8Row => {
+                let (codes, sc) = raw.split_at(row_dim);
+                let scale = F16(u16::from_le_bytes([sc[0], sc[1]]));
+                fitq::decode_int8_row(codes, scale, &mut dst[..row_dim]);
             }
             Self::RowTrellis { .. } => unreachable!("row trellis needs scales"),
         }

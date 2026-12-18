@@ -26,7 +26,7 @@ mod torch;
 mod torch_test;
 mod zip;
 
-pub use file::{Error, File, Shards};
+pub use file::{Error, File, Shards, is_fitq_release};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
 pub use marker::{EXLR8_VOCAB, EXLR8_WHOLE, exlr8_index_file, is_exlr8_release};

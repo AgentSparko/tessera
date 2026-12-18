@@ -606,6 +606,23 @@ impl Offer for Shards {
     }
 }
 
+/// True if `path` is a FITQ file or folder.
+pub fn is_fitq_release(path: &Path) -> bool {
+    if path.is_file() {
+        return path.extension().and_then(|e| e.to_str()) == Some("fitq");
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("fitq") {
+            return true;
+        }
+    }
+    false
+}
+
 fn open_file(path: &Path, _: Option<&str>, reads: Reads) -> Option<Result<Box<dyn Offer>, Error>> {
     let is_st = path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("safetensors");
     is_st.then(|| crate::quant::wrap_file(path, File::open_with(path, reads)?))
@@ -620,6 +637,12 @@ fn open_shards(
         if crate::is_exlr8_release(path) {
             return Err(Error::Format(format!(
                 "{}: exlr8 release: link tessera-exlr8",
+                path.display()
+            )));
+        }
+        if crate::is_fitq_release(path) {
+            return Err(Error::Format(format!(
+                "{}: fitq release: link tessera-fitq",
                 path.display()
             )));
         }

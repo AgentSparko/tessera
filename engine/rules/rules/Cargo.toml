@@ -18,6 +18,7 @@ tessera-cuda-attention = { workspace = true }
 tessera-cuda-delta = { workspace = true }
 tessera-cuda-dflash = { workspace = true }
 tessera-cuda-ds41 = { workspace = true }
+tessera-cuda-fitq = { workspace = true }
 tessera-cuda-gqa256 = { workspace = true }
 tessera-cuda-head = { workspace = true }
 tessera-cuda-int8 = { workspace = true }

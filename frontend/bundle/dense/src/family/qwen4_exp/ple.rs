@@ -474,8 +474,15 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         let tail = format!("layers.{layer}.ple.ple_embedding");
         let (lm_base, plain_base) = (format!("{LM}.{tail}"), format!("{PLAIN}.{tail}"));
         let bases = [lm_base.as_str(), plain_base.as_str()];
-        let (shards, format, row_dim) =
-            ple_table(ask.dir, &mut cache, &opts, layer, ple, bases, split_parts)?;
+        let (shards, format, row_dim) = if let Some(found) = bases
+            .iter()
+            .find_map(|b| tessera_fitq::ple_tables(ask.dir, b).transpose())
+            .transpose()?
+        {
+            found
+        } else {
+            ple_table(ask.dir, &mut cache, &opts, layer, ple, bases, split_parts)?
+        };
         if row_dim.checked_mul(heads) != Some(ple.dim as usize) {
             let dim = ple.dim;
             return Err(

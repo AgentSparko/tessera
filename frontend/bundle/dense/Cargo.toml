@@ -11,6 +11,7 @@ tessera-bundle-core = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-exlr8 = { workspace = true }
+tessera-fitq = { workspace = true }
 tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }
 serde = { version = "1", features = ["derive"] }

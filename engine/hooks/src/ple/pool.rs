@@ -353,7 +353,7 @@ impl StoreState {
 
 impl super::TableReader {
     pub(super) fn prewarm_direct(&mut self) -> io::Result<()> {
-        if !self.cfg.multipliers.is_empty() || self.cfg.heads() != 1 {
+        if !self.cfg.multipliers.is_empty() || self.cfg.heads() != 1 || self.scale_bytes > 0 {
             return Ok(());
         }
         let rows = (self.cfg.vocab_sizes[0] as usize).min(self.tags.len());

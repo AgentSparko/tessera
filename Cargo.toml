@@ -55,6 +55,7 @@ tessera-chat-kimi = { path = "frontend/chat/kimi" }
 tessera-command = { path = "frontend/command" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
 tessera-exlr8 = { path = "frontend/exlr8" }
+tessera-fitq = { path = "frontend/fitq" }
 tessera-pagecache = { path = "frontend/pagecache" }
 tessera-codec = { path = "engine/codecs/codec" }
 tessera-codec-ds41 = { path = "engine/codecs/ds41" }
@@ -97,6 +98,7 @@ tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
 tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }
+tessera-cuda-fitq = { path = "engine/rules/cuda-fitq" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }
 tessera-cuda-int8 = { path = "engine/rules/cuda-int8" }

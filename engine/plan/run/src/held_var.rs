@@ -11,7 +11,7 @@ const LEAST: usize = 4;
 
 /// Whether `form` uses variable compressed weight buffers.
 pub fn is_var_weight(form: &str) -> bool {
-    form == "ec_mxfp8"
+    form == "ec_mxfp8" || tessera_mem::fitq::is_fitq(form)
 }
 
 /// Whether `l` is a whole variable-size compressed weight.

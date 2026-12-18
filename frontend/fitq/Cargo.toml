@@ -1,0 +1,18 @@
+[package]
+name = "tessera-fitq"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Reads FITQ 1.0 containers: trellis, plain8 and row tables"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tessera-checkpoint = { workspace = true }
+tessera-engine = { workspace = true }
+
+[dev-dependencies]
+tessera-checkpoint = { workspace = true, features = ["testing"] }
+tessera-testkit = { workspace = true }

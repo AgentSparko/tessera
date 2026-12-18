@@ -209,6 +209,17 @@ const ROCMFPX_KINDS: &[Kind] = &[
     ("FORM_ROCMFP4_FAST", &tessera_mem::rocmfpx::ROCMFP4_FAST, 58),
     ("FORM_ROCMFP2", &tessera_mem::rocmfpx::ROCMFP2, 59),
 ];
+const FITQ_KINDS: &[Kind] = &[
+    ("FORM_FITQ_T2", &tessera_mem::fitq::FITQ_T2, 60),
+    ("FORM_FITQ_T2P5", &tessera_mem::fitq::FITQ_T2P5, 61),
+    ("FORM_FITQ_T3", &tessera_mem::fitq::FITQ_T3, 62),
+    ("FORM_FITQ_T3P5", &tessera_mem::fitq::FITQ_T3P5, 63),
+    ("FORM_FITQ_T4", &tessera_mem::fitq::FITQ_T4, 64),
+    ("FORM_FITQ_T5", &tessera_mem::fitq::FITQ_T5, 65),
+    ("FORM_FITQ_T6", &tessera_mem::fitq::FITQ_T6, 66),
+    ("FORM_FITQ_PLAIN8", &tessera_mem::fitq::FITQ_PLAIN8, 67),
+    ("FORM_FITQ_MIX", &tessera_mem::fitq::FITQ_MIX, 68),
+];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
@@ -218,6 +229,7 @@ fn kinds() -> impl Iterator<Item = &'static Kind> {
         .chain(KV_KINDS)
         .chain(HEAD_KINDS)
         .chain(ROCMFPX_KINDS)
+        .chain(FITQ_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.

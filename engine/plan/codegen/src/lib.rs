@@ -3,6 +3,7 @@
 pub mod block;
 mod count;
 mod dialect;
+pub mod fitq;
 pub mod form;
 pub mod guards;
 #[cfg(test)]

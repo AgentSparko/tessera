@@ -16,6 +16,7 @@ tessera-engine = { workspace = true }
 tessera-frontend-registry = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-exlr8 = { workspace = true }
+tessera-fitq = { workspace = true }
 tessera-overlay = { workspace = true }
 tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }

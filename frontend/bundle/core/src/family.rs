@@ -185,6 +185,9 @@ pub fn host_embed_named_vocab(
         cfg.tables[0].shards[0].file = sp.file;
         cfg
     };
+    if tessera_fitq::is_release(dir) {
+        return Ok(tessera_fitq::host_embed(dir, want)?);
+    }
     if tessera_exlr8::is_release(dir) {
         let release = tessera_exlr8::open_manifest_vocab(dir, manifest, vocab)?;
         for stem in stems {

@@ -2204,6 +2204,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-exlr8",
+ "tessera-fitq",
  "tessera-frontend-registry",
  "tessera-overlay",
  "tessera-testkit",
@@ -2222,6 +2223,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-exlr8",
+ "tessera-fitq",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2550,6 +2552,22 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-cuda-fitq"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -2974,6 +2992,18 @@ dependencies = [
  "tessera-pagecache",
  "tessera-testkit",
  "ureq",
+]
+
+[[package]]
+name = "tessera-fitq"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3848,6 +3878,7 @@ dependencies = [
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
  "tessera-cuda-ds41",
+ "tessera-cuda-fitq",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
  "tessera-cuda-int8",
