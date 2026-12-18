@@ -115,7 +115,7 @@ impl Run for SpyRun {
     fwd_spy!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, RunError>);
     fwd_spy!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
     fwd_spy!(mut trim_caches() -> Result<(), RunError>);
-    fwd_spy!(mut check_memory_pressure(has_plans: bool) -> Result<bool, RunError>);
+    fwd_spy!(mut check_memory_pressure(plans: usize, steps: usize) -> Result<tessera_run::CacheTrim, RunError>);
     fwd_spy!(ref supports_overlap() -> bool);
     fwd_spy!(mut set_lane(lane: u8) -> ());
     fwd_spy!(mut record_lane(lane: u8, slot: usize) -> Result<(), RunError>);

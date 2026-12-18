@@ -1,18 +1,19 @@
 //! Rank-synced pressure trim, error agreement, and SharedSum lifecycle tests.
 
-use std::cell::Cell;
-use std::ops::Range;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst},
+};
+use std::{cell::Cell, ops::Range, rc::Rc};
 use tessera_engine_comm::Transport;
 use tessera_gpukit::Platform;
 use tessera_lower::Plan;
 use tessera_mem::DType;
 use tessera_run::testing::{Scripted, pair};
-use tessera_run::{Base, Error as RunError, Rank, RankRun, Run, SharedSum, Sum};
+use tessera_run::{Base, CacheTrim, Error as RunError, Rank, RankRun, Run, SharedSum, Sum};
 
 const PRESSURED: u8 = 1;
+const PARTIAL: u8 = 16;
 const FAIL_TRIM: u8 = 2;
 const FAIL_FINISH: u8 = 4;
 const DROPPED: u8 = 8;
@@ -23,12 +24,11 @@ struct MockDev {
     flags: Arc<AtomicU8>,
     trims: Arc<AtomicUsize>,
     excess: Option<u64>,
-    applied: Arc<AtomicUsize>,
 }
 
 impl Drop for MockDev {
     fn drop(&mut self) {
-        self.flags.fetch_or(DROPPED, Ordering::SeqCst);
+        self.flags.fetch_or(DROPPED, SeqCst);
     }
 }
 
@@ -83,35 +83,34 @@ impl RankRun for MockDev {
         Ok(None)
     }
     fn finish_device(&self) -> Result<(), RunError> {
-        if self.flags.load(Ordering::SeqCst) & FAIL_FINISH != 0 {
-            Err(RunError::InputCount)
-        } else {
-            Ok(())
+        (self.flags.load(SeqCst) & FAIL_FINISH == 0)
+            .then_some(())
+            .ok_or(RunError::InputCount)
+    }
+    fn cache_pressure(&self, plans: usize, _steps: usize) -> CacheTrim {
+        let f = self.flags.load(SeqCst);
+        match (self.platform.integrated && plans > 0, f) {
+            (true, f) if f & PRESSURED != 0 => CacheTrim::Full,
+            (true, f) if f & PARTIAL != 0 => CacheTrim::Partial,
+            _ => CacheTrim::None,
         }
     }
-    fn has_cache_pressure(&self, has_plans: bool) -> bool {
-        self.platform.integrated
-            && has_plans
-            && (self.flags.load(Ordering::SeqCst) & PRESSURED != 0)
-    }
-    fn trim_caches_with(&mut self, _: Option<&mut (dyn Sum + 'static)>) -> Result<(), RunError> {
-        self.trims.fetch_add(1, Ordering::SeqCst);
-        if self.flags.load(Ordering::SeqCst) & FAIL_TRIM != 0 {
-            Err(RunError::InputCount)
-        } else {
-            Ok(())
-        }
+    fn trim_caches_with(
+        &mut self,
+        _: Option<&mut (dyn Sum + 'static)>,
+        trim: CacheTrim,
+    ) -> Result<(), RunError> {
+        self.trims.fetch_add(trim as usize, SeqCst);
+        (self.flags.load(SeqCst) & FAIL_TRIM == 0)
+            .then_some(())
+            .ok_or(RunError::InputCount)
     }
     fn retain(&mut self) {}
     fn unified_excess(&self) -> Option<u64> {
         self.platform.integrated.then_some(self.excess).flatten()
     }
     fn apply_unified_excess(&mut self, excess: u64) -> Option<usize> {
-        if !self.platform.integrated {
-            return None;
-        }
-        self.applied.store(excess as usize, Ordering::SeqCst);
-        Some(excess as usize)
+        self.platform.integrated.then_some(excess as usize)
     }
 }
 
@@ -134,58 +133,77 @@ fn mk_rank<T: Transport>(
         flags,
         trims: trims.clone(),
         excess,
-        applied: Arc::new(AtomicUsize::new(0)),
     });
     (Rank::with_runner(dev, peer).unwrap(), trims)
 }
 
 #[test]
 fn mixed_rank_pressure_sync() {
-    let gb10 = Platform::preset("cuda", "sm_121").unwrap();
-    let disc = Platform::preset("cuda", "sm_80").unwrap();
-    assert!(gb10.integrated && !disc.integrated);
+    let g = || Platform::preset("cuda", "sm_121").unwrap();
+    let d = || Platform::preset("cuda", "sm_80").unwrap();
+    assert!(g().integrated && !d().integrated);
     let f = |v| Arc::new(AtomicU8::new(v));
-
-    // Mixed integrated and discrete ranks stay in lockstep.
     let (t0, t1, calls) = pair();
-    let (f0, d1) = (f(0), disc.clone());
-    let (mut r0, c0) = mk_rank(gb10.clone(), f0.clone(), t0, None);
+    let f0 = f(0);
+    let (mut r0, c0) = mk_rank(g(), f0.clone(), t0, None);
     let h = std::thread::spawn(move || {
-        let (mut r1, c1) = mk_rank(d1, f(0), t1, None);
-        assert!(!r1.check_memory_pressure(true).unwrap());
-        assert!(r1.check_memory_pressure(false).unwrap());
-        c1.load(Ordering::SeqCst)
+        let (mut r1, c1) = mk_rank(d(), f(0), t1, None);
+        for w in [CacheTrim::None, CacheTrim::Partial, CacheTrim::Full] {
+            assert_eq!(r1.check_memory_pressure(0, 0).unwrap(), w);
+        }
+        c1.load(SeqCst)
     });
-    assert!(!r0.check_memory_pressure(true).unwrap());
-    f0.store(PRESSURED, Ordering::SeqCst);
-    assert!(r0.check_memory_pressure(true).unwrap());
-    assert_eq!((c0.load(Ordering::SeqCst), h.join().unwrap()), (1, 1));
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
-
-    // All-discrete cluster short-circuits after the initial vote.
-    let (t0, t1, d_calls) = pair();
-    let (mut r0, _) = mk_rank(disc.clone(), f(PRESSURED), t0, None);
-    let d2 = disc.clone();
-    let h = std::thread::spawn(move || {
-        let (mut r1, _) = mk_rank(d2, f(PRESSURED), t1, None);
-        assert!(!r1.check_memory_pressure(true).unwrap());
-        assert!(!r1.check_memory_pressure(true).unwrap());
-    });
-    assert!(!r0.check_memory_pressure(true).unwrap());
-    assert!(!r0.check_memory_pressure(true).unwrap());
-    h.join().unwrap();
-    assert_eq!(d_calls.load(Ordering::SeqCst), 2);
-
-    // One rank failing trim causes peers to error before continuing.
+    for (fl, w) in [
+        (0, CacheTrim::None),
+        (PARTIAL, CacheTrim::Partial),
+        (PRESSURED, CacheTrim::Full),
+    ] {
+        f0.store(fl, SeqCst);
+        assert_eq!(r0.check_memory_pressure(2, 2000).unwrap(), w);
+    }
+    assert_eq!(
+        (c0.load(SeqCst), h.join().unwrap(), calls.load(SeqCst)),
+        (3, 3, 10)
+    );
+    let run_pair = |p0: Platform, fl0: u8, p1: Platform, fl1: u8, n: usize, w: CacheTrim| {
+        let (t0, t1, c) = pair();
+        let (mut r0, c0) = mk_rank(p0, f(fl0), t0, None);
+        let h = std::thread::spawn(move || {
+            let (mut r1, c1) = mk_rank(p1, f(fl1), t1, None);
+            for _ in 0..n {
+                assert_eq!(r1.check_memory_pressure(2, 2000).unwrap(), w);
+            }
+            c1.load(SeqCst)
+        });
+        for _ in 0..n {
+            assert_eq!(r0.check_memory_pressure(2, 2000).unwrap(), w);
+        }
+        (c0.load(SeqCst), h.join().unwrap(), c.load(SeqCst))
+    };
+    let (c0, c1, _) = run_pair(g(), PARTIAL, g(), PRESSURED, 1, CacheTrim::Full);
+    assert_eq!((c0, c1), (2, 2));
+    assert_eq!(
+        run_pair(d(), PRESSURED, d(), PRESSURED, 2, CacheTrim::None).2,
+        2
+    );
     let (t0, t1, _) = pair();
-    let (mut r0, _) = mk_rank(gb10, f(PRESSURED | FAIL_TRIM), t0, None);
-    let h =
-        std::thread::spawn(move || mk_rank(disc, f(0), t1, None).0.check_memory_pressure(false));
+    let mut r0 = mk_rank(g(), f(PRESSURED | FAIL_TRIM), t0, None).0;
+    let h = std::thread::spawn(move || mk_rank(d(), f(0), t1, None).0.check_memory_pressure(0, 0));
     assert!(matches!(
-        r0.check_memory_pressure(true),
+        r0.check_memory_pressure(2, 2000),
         Err(RunError::InputCount)
     ));
     assert!(matches!(h.join().unwrap(), Err(RunError::RankOrder)));
+    for (p0, e0, p1, e1, want) in [
+        (g(), Some(900), g(), Some(300), (Some(300), Some(300))),
+        (g(), Some(500), d(), None, (Some(500), None)),
+    ] {
+        let (t0, t1, _) = pair();
+        let mut r0 = mk_rank(p0, f(0), t0, e0).0;
+        let h =
+            std::thread::spawn(move || mk_rank(p1, f(0), t1, e1).0.sync_cache_budget().unwrap());
+        assert_eq!((r0.sync_cache_budget().unwrap(), h.join().unwrap()), want);
+    }
 }
 
 #[test]
@@ -203,19 +221,17 @@ fn rank_drop_shared_reclaim() {
             Ok(())
         }
     }
-
     let gb10 = Platform::preset("cuda", "sm_121").unwrap();
     let reclaims = Rc::new(Cell::new(0));
-    // Reclaim waits for all dirty shares, including >64 shares.
     let mut many = SharedSum::share::<65>(Box::new(TrackSum(reclaims.clone())));
-    assert_eq!(many[0].rs_scratch(64), Some(0x1000));
-    assert_eq!(many[64].rs_scratch(64), Some(0x1000));
+    assert_eq!(
+        (many[0].rs_scratch(64), many[64].rs_scratch(64)),
+        (Some(0x1000), Some(0x1000))
+    );
     many[0].reclaim_scratch().unwrap();
     assert_eq!(reclaims.get(), 0);
     many[64].reclaim_scratch().unwrap();
     assert_eq!(reclaims.get(), 1);
-
-    // Rank drop releases SharedSum only when finish_device quiesces.
     for (fail, expect) in [(0, 2), (FAIL_FINISH, 2)] {
         let [a, mut b] = SharedSum::share::<2>(Box::new(TrackSum(reclaims.clone())));
         assert_eq!(
@@ -223,32 +239,11 @@ fn rank_drop_shared_reclaim() {
             (Some(0x1000), Some(0x1000))
         );
         let flags = Arc::new(AtomicU8::new(fail));
-        let (r, _) = mk_rank(gb10.clone(), flags.clone(), Scripted::quiet(1), None);
+        let r = mk_rank(gb10.clone(), flags.clone(), Scripted::quiet(1), None).0;
         drop(r.with_grid(Some(a)).unwrap());
-        assert!(flags.load(Ordering::SeqCst) & DROPPED != 0);
+        assert!(flags.load(SeqCst) & DROPPED != 0);
         b.reclaim_scratch().unwrap();
         assert_eq!(reclaims.get(), expect);
-    }
-}
-
-#[test]
-fn sync_cache_budget_min() {
-    let gb10 = Platform::preset("cuda", "sm_121").unwrap();
-    let disc = Platform::preset("cuda", "sm_80").unwrap();
-    let f = || Arc::new(AtomicU8::new(0));
-    let cases = [
-        (gb10.clone(), 900, Some(300), Some(300), Some(300)),
-        (disc, 500, None, Some(500), None),
-    ];
-    for (other, own, peer, want0, want1) in cases {
-        let (t0, t1, _) = pair();
-        let (mut r0, _) = mk_rank(gb10.clone(), f(), t0, Some(own));
-        let h = std::thread::spawn(move || {
-            let budget = mk_rank(other, f(), t1, peer).0.sync_cache_budget();
-            budget.unwrap()
-        });
-        assert_eq!(r0.sync_cache_budget().unwrap(), want0);
-        assert_eq!(h.join().unwrap(), want1);
     }
 }
 

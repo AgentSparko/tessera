@@ -27,8 +27,10 @@ pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 2048;
 pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 /// Upper headroom-scaled plan step budget when host RAM permits.
 pub(crate) const MAX_UNIFIED_PLAN_STEPS: usize = 4 * 1024 * 1024;
-/// Max host headroom floor triggering unified-memory cache eviction (4 GiB).
-pub(crate) const PRESSURE_FLOOR_MAX: u64 = 4 << 30;
+/// Max host headroom floor triggering unified-memory cache eviction (2 GiB).
+pub(crate) const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
+/// Critical host headroom floor for full cache wipe (1 GiB).
+pub(crate) const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
 
 /// Graph cache `(cap, max_steps)` scaled for device memory.
 pub(crate) fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
@@ -52,7 +54,7 @@ pub(crate) fn prepared_budget(unified: bool) -> usize {
 
 /// Host headroom floor triggering unified-memory cache eviction.
 pub(crate) fn pressure_floor(total: u64) -> u64 {
-    (total / 32).min(PRESSURE_FLOOR_MAX)
+    (total / 64).min(PRESSURE_FLOOR_MAX)
 }
 
 /// Unified host headroom above the pressure floor.
@@ -91,12 +93,23 @@ pub(crate) fn unified_budget(excess: u64) -> (usize, usize, usize) {
     (graphs, graph_steps, plan_steps)
 }
 
-/// True when unified host headroom is below the pressure floor.
-pub(crate) fn unified_pressure(total: u64, avail: Option<u64>) -> bool {
+/// Host headroom floor triggering full unified-memory cache wipe.
+pub(crate) fn critical_floor(total: u64) -> u64 {
+    (total / 128).min(CRITICAL_FLOOR_MAX)
+}
+
+/// Unified-memory cache trim level from current host headroom.
+pub(crate) fn unified_pressure_level(total: u64, avail: Option<u64>) -> tessera_run::CacheTrim {
     let Some(avail) = avail else {
-        return false;
+        return tessera_run::CacheTrim::None;
     };
-    total > 0 && avail < pressure_floor(total)
+    if total == 0 || avail >= pressure_floor(total) {
+        tessera_run::CacheTrim::None
+    } else if avail < critical_floor(total) {
+        tessera_run::CacheTrim::Full
+    } else {
+        tessera_run::CacheTrim::Partial
+    }
 }
 
 /// Plan id and bound dims sharing one graph set.
@@ -231,6 +244,10 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.max_weight
     }
 
+    pub(crate) fn total_weight(&self) -> usize {
+        self.total_weight
+    }
+
     pub(crate) fn set_budget(&mut self, cap: usize, max_weight: usize) {
         self.cap = cap;
         self.max_weight = max_weight;
@@ -296,6 +313,42 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         evicted
     }
 
+    /// Evicts oldest entries until at most `max_len` and `max_weight` remain.
+    pub(crate) fn trim_to(&mut self, max_len: usize, max_weight: usize) -> Vec<V> {
+        let mut evicted = Vec::new();
+        let keep_min = usize::from(max_len > 0 && max_weight > 0);
+        while self.entries.len() > keep_min
+            && (self.entries.len() > max_len || self.total_weight > max_weight)
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((value, weight)) = self.entries.remove(&old) {
+                self.total_weight = self.total_weight.saturating_sub(weight);
+                evicted.push(value);
+            }
+        }
+        evicted
+    }
+
+    /// Removes entries whose key matches `drop_when` and returns them.
+    pub(crate) fn drain_if_key(&mut self, mut drop_when: impl FnMut(&K) -> bool) -> Vec<V> {
+        let mut dropped = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.order.len());
+        for key in std::mem::take(&mut self.order) {
+            if drop_when(&key) {
+                if let Some((value, weight)) = self.entries.remove(&key) {
+                    self.total_weight = self.total_weight.saturating_sub(weight);
+                    dropped.push(value);
+                }
+            } else {
+                kept.push_back(key);
+            }
+        }
+        self.order = kept;
+        dropped
+    }
+
     /// Removes entries matching `drop_when` and returns them.
     pub(crate) fn drain_if(&mut self, mut drop_when: impl FnMut(&V) -> bool) -> Vec<V> {
         let mut dropped = Vec::new();
@@ -321,8 +374,14 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     }
 
     fn touch(&mut self, key: &K) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        if self.order.back() == Some(key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && let Some(moved) = self.order.remove(pos)
+        {
+            self.order.push_back(moved);
+            return;
         }
         self.order.push_back(key.clone());
     }

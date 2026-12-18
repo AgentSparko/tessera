@@ -25,8 +25,8 @@ use tessera_run::overrides::{self, Overrides};
 use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{
-    Backed, Drawn, Error, HostPool, KvBulkOp, SampleRow, SavedKv, TapStageOp, TapStageOut,
-    VerifyRow,
+    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, SampleRow, SavedKv, TapStageOp,
+    TapStageOut, VerifyRow,
 };
 use tessera_steps::hazard::Waves;
 
@@ -961,19 +961,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.stash.clear();
     }
     fn trim_caches(&mut self) -> Result<(), Error> {
-        self.trim_caches_with(None)
+        self.trim_caches_with(None, CacheTrim::Full)
     }
     fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
         Ok(self
             .unified_excess()
             .and_then(|e| self.apply_unified_excess(e)))
     }
-    fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
-        if !self.has_cache_pressure(has_plans) {
-            return Ok(false);
+    fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {
+        let trim = self.cache_pressure(p, s);
+        if trim != CacheTrim::None {
+            self.trim_caches_with(None, trim)?;
         }
-        self.trim_caches_with(None)?;
-        Ok(true)
+        Ok(trim)
     }
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run(steps, false, true, false, None).map(|_| ())

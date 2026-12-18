@@ -11,7 +11,7 @@ use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_speculate_core::dfly::fill_d2d;
 
 /// Launches between unified-memory pressure checks.
-pub(crate) const PRESSURE_CHECK_STEPS: u32 = 32;
+pub(crate) const PRESSURE_CHECK_STEPS: u32 = 64;
 
 impl DraftCore {
     /// Checks unified host memory periodically and evicts caches across ranks.
@@ -20,10 +20,24 @@ impl DraftCore {
         if !self.pressure_steps.is_multiple_of(PRESSURE_CHECK_STEPS) {
             return Ok(());
         }
-        let has_plans = self.plans.len() > 1;
-        if self.runner.check_memory_pressure(has_plans)? {
-            self.plans.clear();
-            tessera_run::trim_heap();
+        match self
+            .runner
+            .check_memory_pressure(self.plans.len(), self.plans.total_steps())?
+        {
+            tessera_run::CacheTrim::None => {}
+            tessera_run::CacheTrim::Partial => {
+                if self.plans.trim_to(
+                    tessera_run::PRESSURE_KEEP_PLANS,
+                    tessera_run::PRESSURE_KEEP_STEPS,
+                ) > 0
+                {
+                    tessera_run::trim_heap();
+                }
+            }
+            tessera_run::CacheTrim::Full => {
+                self.plans.clear();
+                tessera_run::trim_heap();
+            }
         }
         Ok(())
     }

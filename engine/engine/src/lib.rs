@@ -20,7 +20,7 @@ use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device};
-use tessera_run::{Run, open};
+use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
 use tessera_run_device as _;
 
 mod bounded;
@@ -235,7 +235,7 @@ pub struct Engine {
 }
 
 /// Launches between unified-memory pressure checks.
-const PRESSURE_CHECK_STEPS: u32 = 32;
+const PRESSURE_CHECK_STEPS: u32 = 64;
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
 fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
@@ -811,10 +811,18 @@ impl Engine {
         if !steps.is_multiple_of(PRESSURE_CHECK_STEPS) {
             return Ok(());
         }
-        if runner.check_memory_pressure(plans.len() > 1)? {
-            plans.clear();
-            plans.set_unified(runner.platform().integrated);
-            trim_heap();
+        match runner.check_memory_pressure(plans.len(), plans.total_steps())? {
+            CacheTrim::None => {}
+            CacheTrim::Partial => {
+                if plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0 {
+                    trim_heap();
+                }
+            }
+            CacheTrim::Full => {
+                plans.clear();
+                plans.set_unified(runner.platform().integrated);
+                trim_heap();
+            }
         }
         Ok(())
     }

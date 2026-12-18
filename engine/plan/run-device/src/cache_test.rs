@@ -1,11 +1,12 @@
 use crate::cache::{
-    GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
-    MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS, PRESSURE_FLOOR_MAX,
-    UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS, discrete_plan_budget,
-    graph_budget, host_excess, prepared_budget, store_graph, unified_budget, unified_excess,
-    unified_pressure,
+    CRITICAL_FLOOR_MAX, GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES,
+    Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS,
+    PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS,
+    discrete_plan_budget, graph_budget, host_excess, prepared_budget, store_graph, unified_budget,
+    unified_excess, unified_pressure_level,
 };
 use tessera_graph::DimName;
+use tessera_run::CacheTrim;
 
 #[test]
 fn graph_budget_memory() {
@@ -33,14 +34,19 @@ fn graph_budget_memory() {
         (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
     );
     assert_eq!(prepared_budget(gb10.integrated), UNIFIED_PREPARED_STEPS);
-    // Known zero headroom evicts, while unavailable telemetry does not.
-    assert!(!unified_pressure(0, Some(0)));
-    assert!(!unified_pressure(128 << 30, None));
-    assert!(unified_pressure(128 << 30, Some(0)));
-    assert!(unified_pressure(128 << 30, Some(PRESSURE_FLOOR_MAX - 1)));
-    assert!(!unified_pressure(128 << 30, Some(PRESSURE_FLOOR_MAX)));
-    assert!(unified_pressure(64 << 30, Some((2 << 30) - 1)));
-    assert!(!unified_pressure(64 << 30, Some(2 << 30)));
+    // Moderate pressure trims, critical headroom wipes caches.
+    for (tot, avail, want) in [
+        (0, Some(0), CacheTrim::None),
+        (128 << 30, None, CacheTrim::None),
+        (128 << 30, Some(PRESSURE_FLOOR_MAX), CacheTrim::None),
+        (128 << 30, Some(PRESSURE_FLOOR_MAX - 1), CacheTrim::Partial),
+        (128 << 30, Some(CRITICAL_FLOOR_MAX), CacheTrim::Partial),
+        (128 << 30, Some(CRITICAL_FLOOR_MAX - 1), CacheTrim::Full),
+        (64 << 30, Some(512 << 20), CacheTrim::Partial),
+        (64 << 30, Some((512 << 20) - 1), CacheTrim::Full),
+    ] {
+        assert_eq!(unified_pressure_level(tot, avail), want);
+    }
     // Headroom-scaled unified budget preserves tight floors and caps growth.
     assert_eq!(unified_excess(0, Some(64 << 30)), 0);
     assert_eq!(unified_excess(128 << 30, None), 0);
@@ -115,4 +121,16 @@ fn graph_step_eviction() {
     assert_eq!(drained, vec![10, 20]);
     assert!(plans.is_empty());
     assert!(plans.insert_weighted(3, 30, 90).is_empty());
+
+    // Partial LRU trim preserves hottest keys and exact weight accounting.
+    let mut hot: Lru<u64, u64> = Lru::bounded(16, 1000);
+    for i in 1..=4 {
+        assert!(hot.insert_weighted(i, i * 10, 40).is_empty());
+    }
+    assert_eq!(hot.get_mut(&1), Some(&mut 10)); // touch 1 so {4, 1} are MRU
+    assert_eq!(hot.trim_to(2, 80), vec![20, 30]);
+    assert_eq!((hot.len(), hot.total_weight()), (2, 80));
+    assert_eq!((hot.get(&1), hot.get(&4)), (Some(&10), Some(&40)));
+    assert_eq!(hot.drain_if_key(|k| *k == 4), vec![40]);
+    assert_eq!((hot.len(), hot.total_weight()), (1, 40));
 }

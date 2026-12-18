@@ -234,7 +234,9 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
     fn trim_caches(&mut self) -> Result<(), Error> {
         match &mut self.runner {
-            Inner::Device(dev) => dev.trim_caches_with(self.grid.as_deref_mut()),
+            Inner::Device(dev) => {
+                dev.trim_caches_with(self.grid.as_deref_mut(), crate::CacheTrim::Full)
+            }
             Inner::Plain(r) => r.trim_caches(),
         }
     }
@@ -260,36 +262,54 @@ impl<T: Transport> Run for Rank<T> {
             _ => None,
         })
     }
-    fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
+    fn check_memory_pressure(
+        &mut self,
+        plans: usize,
+        steps: usize,
+    ) -> Result<crate::CacheTrim, Error> {
+        use crate::CacheTrim;
         if self.any_integrated == Some(false) {
-            return Ok(false);
+            return Ok(CacheTrim::None);
         }
         let integrated = self.runner.run().platform().integrated;
         let local = match &self.runner {
-            Inner::Device(dev) => dev.has_cache_pressure(has_plans),
-            Inner::Plain(_) => false,
+            Inner::Device(dev) => dev.cache_pressure(plans, steps),
+            Inner::Plain(_) => CacheTrim::None,
         };
         let trim = if self.transport.ranks() <= 1 {
             self.any_integrated = Some(integrated);
             local
         } else {
-            let vote = u8::from(integrated) | (u8::from(local) << 1);
+            let vote = u8::from(integrated) | ((local as u8) << 1);
             let votes = self.transport.exchange(&[vote])?;
-            self.any_integrated = Some(votes.iter().any(|v| v.first().is_some_and(|b| b & 1 != 0)));
-            votes.iter().any(|v| v.first().is_some_and(|b| b & 2 != 0))
+            let any_int = votes.iter().any(|v| v.first().is_some_and(|b| b & 1 != 0));
+            let mut max = CacheTrim::None;
+            for v in &votes {
+                let code = match v.first().copied() {
+                    Some(b) if v.len() == 1 && (b >> 1) <= 2 => b >> 1,
+                    _ => return Err(Error::OutputsDisagree),
+                };
+                max = max.max(CacheTrim::from_u8(code));
+            }
+            self.any_integrated = Some(any_int);
+            max
         };
-        if !trim {
-            return Ok(false);
+        if trim == CacheTrim::None {
+            return Ok(CacheTrim::None);
         }
-        let res = self.trim_caches();
+        let res = match &mut self.runner {
+            Inner::Device(dev) => dev.trim_caches_with(self.grid.as_deref_mut(), trim),
+            Inner::Plain(r) if trim == CacheTrim::Full => r.trim_caches(),
+            Inner::Plain(_) => Ok(()),
+        };
         if self.transport.ranks() <= 1 {
-            return res.map(|()| true);
+            return res.map(|()| trim);
         }
         let votes = self.transport.exchange(&[u8::from(res.is_err())])?;
         if votes.iter().any(|v| v.first() == Some(&1)) {
             return Err(res.err().unwrap_or(Error::RankOrder));
         }
-        Ok(true)
+        Ok(trim)
     }
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

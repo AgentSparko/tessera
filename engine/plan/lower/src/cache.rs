@@ -328,14 +328,31 @@ impl Cache {
         self.plans.len()
     }
 
+    /// Evicts least-recently-used plans until at most `max_plans` and `max_steps` remain.
+    pub fn trim_to(&mut self, max_plans: usize, max_steps: usize) -> usize {
+        let mut evicted = 0;
+        let keep_min = usize::from(max_plans > 0 && max_steps > 0);
+        while self.plans.len() > keep_min
+            && (self.plans.len() > max_plans || self.steps > max_steps)
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.plans.remove(&old) {
+                self.steps = self.steps.saturating_sub(removed.steps.len().max(1));
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     pub fn clear(&mut self) {
         self.plans.clear();
         self.order.clear();
         self.steps = 0;
     }
 
-    #[cfg(test)]
-    pub(crate) fn total_steps(&self) -> usize {
+    pub fn total_steps(&self) -> usize {
         self.steps
     }
 }

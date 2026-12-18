@@ -233,11 +233,15 @@ pub trait RankRun: Run {
         sum: &mut (dyn Sum + 'static),
     ) -> Result<Option<usize>, Error>;
     fn finish_device(&self) -> Result<(), Error>;
-    fn has_cache_pressure(&self, _has_plans: bool) -> bool {
-        false
+    fn cache_pressure(&self, _plans: usize, _steps: usize) -> crate::CacheTrim {
+        crate::CacheTrim::None
     }
-    fn trim_caches_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
-        let _ = sum;
+    fn trim_caches_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+        trim: crate::CacheTrim,
+    ) -> Result<(), Error> {
+        let _ = (sum, trim);
         self.trim_caches()
     }
     fn unified_excess(&self) -> Option<u64> {

@@ -510,17 +510,47 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Some(plan_steps)
     }
 
-    /// True when unified headroom is low with reclaimable caches.
-    pub(crate) fn has_cache_pressure(&self, has_plans: bool) -> bool {
+    /// Cache trim level needed under unified-memory pressure.
+    pub(crate) fn cache_pressure(
+        &self,
+        plans_len: usize,
+        plans_steps: usize,
+    ) -> tessera_run::CacheTrim {
+        use tessera_run::{
+            CacheTrim, PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS,
+        };
         if !self.ctx.platform().integrated {
-            return false;
+            return CacheTrim::None;
         }
-        let reclaimable = self.graphs.len() > 1 || !self.plans.is_empty() || has_plans;
-        reclaimable
-            && crate::cache::unified_pressure(
-                tessera_gpukit::platform::host_memory(),
-                tessera_gpukit::platform::host_headroom_opt(),
-            )
+        let level = crate::cache::unified_pressure_level(
+            tessera_gpukit::platform::host_memory(),
+            tessera_gpukit::platform::host_headroom_opt(),
+        );
+        match level {
+            CacheTrim::None => CacheTrim::None,
+            CacheTrim::Full => {
+                if self.graphs.len() > 1 || !self.plans.is_empty() || plans_len > 1 {
+                    CacheTrim::Full
+                } else {
+                    CacheTrim::None
+                }
+            }
+            CacheTrim::Partial => {
+                let over_hot = (self.graphs.len() > 1
+                    && (self.graphs.len() > PRESSURE_KEEP_GRAPHS
+                        || self.graphs.total_weight() > PRESSURE_KEEP_STEPS))
+                    || (self.plans.len() > 1
+                        && (self.plans.len() > PRESSURE_KEEP_PLANS
+                            || self.plans.total_weight() > PRESSURE_KEEP_STEPS))
+                    || (plans_len > 1
+                        && (plans_len > PRESSURE_KEEP_PLANS || plans_steps > PRESSURE_KEEP_STEPS));
+                if over_hot {
+                    CacheTrim::Partial
+                } else {
+                    CacheTrim::None
+                }
+            }
+        }
     }
 
     /// Drops inactive cached plans and forgets their pager metadata.
@@ -533,23 +563,65 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.range_dims.clear();
     }
 
+    /// LRU-trims cached graphs and plans to the hot working set.
+    fn trim_caches_partial(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
+        use tessera_run::{PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS};
+        let mut evicted_plans = HashSet::new();
+        for old in self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) {
+            evicted_plans.insert(old.plan.id);
+            if let Some(pager) = &mut self.pager {
+                pager.forget(old.plan.id);
+            }
+        }
+        if !evicted_plans.is_empty() {
+            for set in self
+                .graphs
+                .drain_if_key(|(plan_id, _)| evicted_plans.contains(plan_id))
+            {
+                self.evicted.extend(set.ranges.into_values());
+            }
+        }
+        for set in self
+            .graphs
+            .trim_to(PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_STEPS)
+        {
+            self.evicted.extend(set.ranges.into_values());
+        }
+        if !self.evicted.is_empty() || !self.retired.is_empty() {
+            if let Err(e) = self.retire(sum, false) {
+                self.dirty = true;
+                return Err(e);
+            }
+        } else if !evicted_plans.is_empty() {
+            tessera_gpukit::heap::trim_heap();
+        }
+        Ok(())
+    }
+
     /// Drops cached graphs and prepared plans, then trims host heap.
     pub(crate) fn trim_caches_with(
         &mut self,
         sum: Option<&mut (dyn Sum + 'static)>,
+        trim: tessera_run::CacheTrim,
     ) -> Result<(), Error> {
-        let mut sum = sum;
-        if let Some(grid) = sum.as_deref_mut() {
-            grid.pause()?;
+        match trim {
+            tessera_run::CacheTrim::None => Ok(()),
+            tessera_run::CacheTrim::Partial => self.trim_caches_partial(sum),
+            tessera_run::CacheTrim::Full => {
+                let mut sum = sum;
+                if let Some(grid) = sum.as_deref_mut() {
+                    grid.pause()?;
+                }
+                self.clear_graphs()?;
+                if let Some(grid) = sum {
+                    grid.reclaim_scratch()?;
+                }
+                self.clear_plans();
+                self.apply_unified_excess(0);
+                tessera_gpukit::heap::trim_heap();
+                Ok(())
+            }
         }
-        self.clear_graphs()?;
-        if let Some(grid) = sum {
-            grid.reclaim_scratch()?;
-        }
-        self.clear_plans();
-        self.apply_unified_excess(0);
-        tessera_gpukit::heap::trim_heap();
-        Ok(())
     }
 
     /// Moves graphs referencing any address in `dead` into `evicted`.

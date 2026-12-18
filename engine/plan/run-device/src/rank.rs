@@ -49,12 +49,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         self.finish_ctx()
     }
 
-    fn has_cache_pressure(&self, has_plans: bool) -> bool {
-        crate::device::Runner::has_cache_pressure(self, has_plans)
+    fn cache_pressure(&self, plans: usize, steps: usize) -> tessera_run::CacheTrim {
+        crate::device::Runner::cache_pressure(self, plans, steps)
     }
 
-    fn trim_caches_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
-        crate::device::Runner::trim_caches_with(self, sum)
+    fn trim_caches_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+        trim: tessera_run::CacheTrim,
+    ) -> Result<(), Error> {
+        crate::device::Runner::trim_caches_with(self, sum, trim)
     }
 
     fn unified_excess(&self) -> Option<u64> {

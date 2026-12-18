@@ -3,7 +3,7 @@ use crate::held::Held;
 use crate::kernels::Pending;
 use crate::slice::filed;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
-use crate::{Backed, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
+use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::{fmt, ops::Range, path::PathBuf};
@@ -548,8 +548,8 @@ pub trait Run {
         Ok(None)
     }
     /// Trims caches across ranks when unified memory is tight.
-    fn check_memory_pressure(&mut self, _has_plans: bool) -> Result<bool, Error> {
-        Ok(false)
+    fn check_memory_pressure(&mut self, _p: usize, _s: usize) -> Result<CacheTrim, Error> {
+        Ok(CacheTrim::None)
     }
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;

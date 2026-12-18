@@ -45,34 +45,35 @@ mod tests {
 
     #[test]
     fn cache_evicts_by_steps() {
-        let g = scale_add_chain(3);
-        let dev = scale_add_device();
-        let rows = |n| [(Rows, n)];
+        let (g, dev) = (scale_add_chain(3), scale_add_device());
         let get = |cache: &mut Cache, n| {
-            let (plan, _) = cache
-                .wanting_shared(&g, 0, Wants::ALL, &rows(n), &[], &dev)
-                .unwrap();
-            plan
+            cache
+                .wanting_shared(&g, 0, Wants::ALL, &[(Rows, n)], &[], &dev)
+                .unwrap()
+                .0
         };
         let per_plan = get(&mut Cache::default(), 1).steps.len();
         assert!(per_plan > 0);
         // Budget holds at most two plans.
         let mut cache = Cache::bounded(8, per_plan * 2);
         let a = get(&mut cache, 1);
-        assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
-        assert_eq!(cache.hits, 1);
+        assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)) && cache.hits == 1);
         let b = get(&mut cache, 2);
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.total_steps(), per_plan * 2);
+        assert_eq!((cache.len(), cache.total_steps()), (2, per_plan * 2));
         // Touch rows 1 so rows 2 evicts on rows 4.
         assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
         let c = get(&mut cache, 4);
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.total_steps(), per_plan * 2);
-        assert!(!Arc::ptr_eq(&b, &c));
-        // Rows 1 stays cached. Rows 2 lowers again.
-        assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
+        assert_eq!((cache.len(), cache.total_steps()), (2, per_plan * 2));
+        assert!(!Arc::ptr_eq(&b, &c) && Arc::ptr_eq(&a, &get(&mut cache, 1)));
         assert!(!Arc::ptr_eq(&b, &get(&mut cache, 2)));
+        // Partial trim keeps hottest plans within caps.
+        let mut hot = Cache::default();
+        let [p1, p2, p3, p4] = [1, 2, 3, 4].map(|n| get(&mut hot, n));
+        assert!(Arc::ptr_eq(&p1, &get(&mut hot, 1)));
+        assert_eq!(hot.trim_to(2, per_plan * 2), 2);
+        assert_eq!((hot.len(), hot.total_steps()), (2, per_plan * 2));
+        assert!(Arc::ptr_eq(&p1, &get(&mut hot, 1)) && Arc::ptr_eq(&p4, &get(&mut hot, 4)));
+        assert!(!Arc::ptr_eq(&p2, &get(&mut hot, 2)) && !Arc::ptr_eq(&p3, &get(&mut hot, 3)));
     }
 
     #[test]

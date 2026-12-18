@@ -54,6 +54,30 @@ pub struct SplitSum {
     pub wire: tessera_mem::DType,
     pub bf16: bool,
 }
+/// Hot working-set caps retained under moderate pressure.
+pub const PRESSURE_KEEP_PLANS: usize = 96;
+pub const PRESSURE_KEEP_GRAPHS: usize = 128;
+pub const PRESSURE_KEEP_STEPS: usize = 131_072;
+
+/// Cache eviction scope agreed across ranks under pressure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CacheTrim {
+    #[default]
+    None = 0,
+    Partial = 1,
+    Full = 2,
+}
+
+impl CacheTrim {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::None,
+            1 => Self::Partial,
+            _ => Self::Full,
+        }
+    }
+}
+
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{DEFAULT_STAGE_ROWS, TapStageOp, TapStageOut, TapsBuf, TapsIn};
