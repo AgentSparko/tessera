@@ -2,7 +2,7 @@
 
 use crate::dims::{DimExpr, DimName};
 use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, View};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
 use crate::stages::Stage;
@@ -391,6 +391,35 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bo
     true
 }
 
+/// Inserts `Stage::OwnRows` at `at` and rewrites later reads.
+fn insert_own(g: &mut Graph, at: usize, from: NodeId) {
+    let node = Node {
+        op: own_op(),
+        args: vec![from],
+        ty: g.node(from).ty.clone(),
+        numerics: None,
+    };
+    let new = NodeId(at as u32);
+    open(g, new, node);
+    for r in &mut g.regions {
+        if r.end.0 == new.0 + 1 && r.start < new {
+            r.end = new;
+        }
+    }
+    for n in &mut g.nodes[at + 1..] {
+        n.args
+            .iter_mut()
+            .filter(|a| **a == from)
+            .for_each(|a| *a = new);
+    }
+    for ri in 0..g.regions.len() {
+        let (start, end) = (g.regions[ri].start, g.regions[ri].end);
+        if end.0 as usize > at {
+            g.regions[ri].inputs = g.reads(start, end);
+        }
+    }
+}
+
 /// Slices a replicated row input before owned attention.
 fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
     let mut found = None;
@@ -419,32 +448,7 @@ fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
     let Some(from) = found else {
         return false;
     };
-    let node = Node {
-        op: own_op(),
-        args: vec![from],
-        ty: g.node(from).ty.clone(),
-        numerics: None,
-    };
-    let new = NodeId(at as u32);
-    open(g, new, node);
-    for r in &mut g.regions {
-        if r.end.0 == new.0 + 1 && r.start < new {
-            r.end = new;
-        }
-    }
-    let first = at + 1;
-    for n in &mut g.nodes[first..] {
-        n.args
-            .iter_mut()
-            .filter(|a| **a == from)
-            .for_each(|a| *a = new);
-    }
-    for ri in 0..g.regions.len() {
-        let (start, end) = (g.regions[ri].start, g.regions[ri].end);
-        if end.0 as usize > first {
-            g.regions[ri].inputs = g.reads(start, end);
-        }
-    }
+    insert_own(g, at, from);
     true
 }
 
@@ -613,31 +617,111 @@ fn own_ple_inputs(g: &mut Graph) {
             i += 1;
             continue;
         }
-        let node = Node {
-            op: own_op(),
-            args: vec![id],
-            ty: g.nodes[i].ty.clone(),
-            numerics: None,
-        };
-        let new = NodeId((i + 1) as u32);
-        open(g, new, node);
-        for r in &mut g.regions {
-            if r.end.0 == new.0 + 1 && r.start < new {
-                r.end = new;
-            }
+        insert_own(g, i + 1, id);
+        i += 2;
+    }
+}
+
+/// Whether `id` can be row-owned before its first owned attention.
+fn can_own_embed(g: &Graph, owned_attn: &[bool], is_out: &[bool], i: usize) -> bool {
+    let n = &g.nodes[i];
+    let is_tok = n.op == Op::Select(Select::Gather)
+        && n.args.len() == 2
+        && matches!(g.node(n.args[1]).op, Op::Input { entry, port } if g
+            .entries
+            .get(entry as usize)
+            .and_then(|e| e.inputs.get(port as usize))
+            .is_some_and(|p| p.role == Role::Tokens));
+    let ty = &n.ty;
+    if !is_tok
+        || is_out[i]
+        || ty.placement != Placement::Replicated
+        || !ty.dtype.is_float()
+        || ty.rank() != 2
+        || matches!(
+            ty.shape.0[0],
+            DimExpr::Const(_) | DimExpr::Dim(DimName::Picks)
+        )
+    {
+        return false;
+    }
+    let first_owned = g
+        .regions
+        .iter()
+        .enumerate()
+        .filter(|&(ri, r)| r.start.0 as usize > i && owned_attn[ri])
+        .map(|(_, r)| r.start.0 as usize)
+        .min();
+    let Some(first_owned) = first_owned else {
+        return false;
+    };
+    let first_split = g
+        .regions
+        .iter()
+        .enumerate()
+        .filter(|&(ri, r)| r.start.0 as usize > i && splits(ri, r, owned_attn))
+        .map(|(_, r)| r.start.0 as usize)
+        .min()
+        .unwrap_or(g.nodes.len());
+    if first_owned >= first_split {
+        return false;
+    }
+    let row_dim = &ty.shape.0[0];
+    let mut live = vec![false; first_owned];
+    live[i] = true;
+    for u in (i + 1)..first_owned {
+        let un = &g.nodes[u];
+        if !un
+            .args
+            .iter()
+            .any(|a| (a.0 as usize) < first_owned && live[a.0 as usize])
+        {
+            continue;
         }
-        for n in &mut g.nodes[i + 2..] {
-            n.args
-                .iter_mut()
-                .filter(|a| **a == id)
-                .for_each(|a| *a = new);
+        let cross = matches!(&un.op, Op::Row(r) if r.0.iter().any(|s| matches!(
+            s,
+            Stage::AllReduce | Stage::AllGather | Stage::ReduceScatter | Stage::GatherRows
+        )));
+        let bad_mm = un.op == Op::Matmul
+            && (!live[un.args[0].0 as usize]
+                || g.node(un.args[1]).ty.placement != Placement::Replicated);
+        if is_out[u]
+            || !un.ty.dtype.is_float()
+            || un.ty.shape.0.first() != Some(row_dim)
+            || cross
+            || bad_mm
+            || !matches!(un.op, Op::View(_) | Op::Row(_) | Op::Matmul)
+        {
+            return false;
         }
-        for ri in 0..g.regions.len() {
-            let (start, end) = (g.regions[ri].start, g.regions[ri].end);
-            if end.0 as usize > i + 1 {
-                g.regions[ri].inputs = g.reads(start, end);
-            }
+        live[u] = true;
+    }
+    g.regions.iter().enumerate().any(|(ri, r)| {
+        owned_attn[ri]
+            && r.start.0 as usize == first_owned
+            && r.inputs
+                .iter()
+                .any(|a| (a.0 as usize) < first_owned && live[a.0 as usize])
+    })
+}
+
+/// Slices token-embedding gathers feeding row-owned first attention.
+fn own_embed_outputs(g: &mut Graph, owned_attn: &[bool]) {
+    if !owned_attn.iter().any(|&ok| ok) {
+        return;
+    }
+    let mut is_out = vec![false; g.nodes.len()];
+    for o in g.entries.iter().flat_map(|e| &e.outputs) {
+        is_out[o.node.0 as usize] = true;
+    }
+    let mut i = 0;
+    while i < g.nodes.len() {
+        if !can_own_embed(g, owned_attn, &is_out, i) {
+            i += 1;
+            continue;
         }
+        insert_own(g, i + 1, NodeId(i as u32));
+        is_out.insert(i + 1, false);
         i += 2;
     }
 }
@@ -671,6 +755,7 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, cap: usize) -> Result<Graph, 
         }
     }
     own_ple_inputs(&mut out);
+    own_embed_outputs(&mut out, &owned_attn);
     let mut at = 0;
     while at < out.nodes.len() {
         if enter_regions(&mut out, at, wire, &owned_attn)
