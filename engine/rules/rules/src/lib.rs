@@ -42,6 +42,7 @@ mod dwconv;
 mod gdn_ab;
 pub mod grouped;
 mod kda_ab;
+mod mxfp8_multi;
 mod near_bf16;
 mod picked_bf16;
 mod q8_multi;
