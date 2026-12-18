@@ -183,7 +183,13 @@ TESSERA_FN uint2 flash_load4_f16(const u8* buf, u64 off) {
 
 template <u32 KV_FMT>
 TESSERA_FN uint4 flash_load8_f16(const u8* buf, u64 off) {
-    if constexpr (KV_FMT == 2u) {
+    if constexpr (KV_FMT == 0u) {
+        float4 a = *reinterpret_cast<const float4*>(buf + (off << 2u));
+        float4 b = *reinterpret_cast<const float4*>(buf + ((off + 4u) << 2u));
+        return make_uint4(
+            flash_pack_f16(a.x, a.y), flash_pack_f16(a.z, a.w),
+            flash_pack_f16(b.x, b.y), flash_pack_f16(b.z, b.w));
+    } else if constexpr (KV_FMT == 2u) {
         uint2 raw = *reinterpret_cast<const uint2*>(buf + off);
         return make_uint4(
             flash_e4m3x2_to_f16x2(raw.x, false), flash_e4m3x2_to_f16x2(raw.x, true),
@@ -492,7 +498,6 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
         alpha = Soft::alpha(m_max, m_safe);
     }
     float rsum = 0.0f;
-#if defined(__GFX12__)
     if constexpr (DT >= 16u && NT_K == 2u) {
 #pragma unroll
         for (u32 dt = 0u; dt < DT; dt++) {
@@ -512,9 +517,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
                 asm volatile("" ::: "memory");
             }
         }
-    } else
-#endif
-    {
+    } else {
 #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
             flash_frag pf = flash_prob_frag<Soft>(sc[nt], m_safe, sel0, sel1, rsum);

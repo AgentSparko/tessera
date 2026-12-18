@@ -136,7 +136,7 @@ fn rocm_rdna4_bk_smem() {
         lower(g, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap()
     };
     for (plat, want) in [
-        (r3.clone(), (49_152.0, 64.0)),
+        (r3.clone(), (65_536.0, 32.0)),
         (r4.clone(), (65_536.0, 32.0)),
     ] {
         let p = low(&g256, 64, plat);
@@ -144,6 +144,14 @@ fn rocm_rdna4_bk_smem() {
         assert_eq!((load.group_bytes, load.trips), want);
         assert_eq!(p.steps[0].kernel.needs().group_bytes, want.0 as usize);
     }
+    let dev16 = common::with_knobs(
+        &Device::default().on(r3.clone()),
+        &["flash_sunk_rocm:bk_256=16"],
+    );
+    let p16 = lower(&g256, 0, &[(Context, 1024), (Rows, 64)], &dev16).unwrap();
+    let load16 = p16.steps[0].kernel.load(0).unwrap();
+    assert_eq!((load16.group_bytes, load16.trips), (49_152.0, 64.0));
+    assert_eq!(p16.steps[0].kernel.needs().group_bytes, 49_152);
     let gk256 = common::kept_graph_seqs(2, Mask::Causal, 1024, 64, 256, false);
     for (plat, want_smem) in [(r3, 42_240), (r4, 50_688)] {
         let p = low(&gk256, 8, plat);

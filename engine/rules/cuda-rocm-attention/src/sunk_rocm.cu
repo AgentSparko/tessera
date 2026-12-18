@@ -34,10 +34,19 @@ struct SunkRelPick<false, D, BK> {
     using type = SunkNoRel;
 };
 
+template <u32 D>
+constexpr u32 sunk_bk() {
+#if defined(ROCM_SUNK_BK_256)
+    return (D >= 256u) ? u32(ROCM_SUNK_BK_256) : 32u;
+#else
+    return flash_bk<D>();
+#endif
+}
+
 // Swizzled Q stays in LDS, K and V separate.
 template <u32 D, bool HAS_REL>
 struct SunkSmem {
-    static constexpr u32 BK = flash_bk<D>();
+    static constexpr u32 BK = sunk_bk<D>();
     _Float16 s_q[SUNK_BQ][D];
     union {
         struct {
@@ -61,13 +70,18 @@ TESSERA_FN void sunk_stage(
     const u8* k_host, const u8* v_host, const FlashKept& kept, u32 slot, u32 hkv, u32 kv_heads,
     u32 k0, u32 kv_end, u32 tid) {
     u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
-#if defined(__GFX12__)
-    if constexpr (D == 256u && (KV_FMT == 1u || KV_FMT == 2u)) {
+    if constexpr (D == 256u && (KV_FMT == 0u || KV_FMT == 1u || KV_FMT == 2u)) {
         // Four warps stage four D=256 rows per step.
-        u32 warp = tid >> 5u;
-        u32 lane = tid & 31u;
+        u32 stid = tid;
+        asm volatile("" : "+v"(stid));
+        u32 warp = stid >> 5u;
+        u32 lane = stid & 31u;
         u32 kc = lane << 3u;
+#if defined(__GFX12__)
         #pragma unroll 2
+#else
+        #pragma nounroll
+#endif
         for (u32 r0 = 0u; r0 < BK; r0 += 4u) {
             u32 kr = r0 + warp;
             uint4 kp = make_uint4(0u, 0u, 0u, 0u);
@@ -88,6 +102,7 @@ TESSERA_FN void sunk_stage(
         }
         return;
     }
+#if defined(__GFX12__)
     if constexpr (D == 256u && KV_FMT == 3u) {
         u32 stid = tid;
         asm volatile("" : "+v"(stid));

@@ -32,6 +32,7 @@ tessera_kernel_registry::knob_table! {
 
 tessera_kernel_registry::knob_table! {
     kernel "flash_sunk_rocm" as RocmFlashTune;
+    bk_256 = 32, knob 16..=32;
     waves_per_eu, knob 1..=2, unset;
 }
 
@@ -87,9 +88,17 @@ struct SunkSpec {
     /// Whether extra blocks take inner slot passes.
     spread: bool,
     min_blocks: Option<usize>,
+    rocm_bk_256: usize,
 }
 
 impl SunkSpec {
+    fn rocm_tile_bk(&self) -> usize {
+        if self.m.width >= 256 {
+            self.rocm_bk_256
+        } else {
+            rocm_bk(self.m.width, self.m.rdna4)
+        }
+    }
     /// Extra blocks per head, one per slot past the first.
     fn extra(&self) -> usize {
         if self.spread { self.m.segments - 1 } else { 0 }
@@ -137,7 +146,7 @@ impl SunkSpec {
             };
             return body + meta + 144;
         }
-        let bk = rocm_bk(self.m.width, self.m.rdna4);
+        let bk = self.rocm_tile_bk();
         let q = BQ * self.m.width * 2;
         let kv_stage = (bk * self.m.width + self.m.width * bk) * 2;
         let rel_stage = if self.m.rel_win > 0 {
@@ -172,7 +181,12 @@ impl SunkSpec {
                 .bias_stride
                 .is_some()
                 .then_some(("ROCM_SLOT_BIAS", 1));
-            let defs = [self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w)), bias_def];
+            let bk_def = (self.m.width >= 256).then_some(("ROCM_SUNK_BK_256", self.rocm_bk_256));
+            let defs = [
+                self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w)),
+                bias_def,
+                bk_def,
+            ];
             Source::rocm(
                 cuda_prefixed(rocm_sunk_source(), defs.into_iter().flatten()),
                 self.entry,
@@ -217,6 +231,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
             self.0.extra(),
             self.0.min_blocks,
             self.0.m.bias_stride.is_some(),
+            self.0.rocm_bk_256,
         ),
     )),
 )]
@@ -241,7 +256,7 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     let bk = if k.0.cuda {
         cuda_bk(m.width, k.0.fp8_mma)
     } else {
-        rocm_bk(m.width, m.rdna4)
+        k.0.rocm_tile_bk()
     };
     let q_elem = if m.x_bf16 { 2 } else { 4 };
     let y_elem = if m.y_bf16 { 2 } else { 4 };
@@ -392,7 +407,7 @@ fn check_sunk_for(
         )));
     };
     let target = decode_target(tree, rows_n);
-    let (spread, min_blocks) = if cuda {
+    let (spread, min_blocks, rocm_bk_256) = if cuda {
         let tune = FlashTune::at(&tree.knobs, target);
         let mb = if m.kv_form.name() == "fp8" && m.width <= 128 {
             tune.fp8_min_blocks()
@@ -400,9 +415,11 @@ fn check_sunk_for(
         } else {
             tune.min_blocks()
         };
-        (tune.spread() > 0, mb)
+        (tune.spread() > 0, mb, 16)
     } else {
-        (false, RocmFlashTune::at(&tree.knobs, target).waves_per_eu())
+        let rt = RocmFlashTune::at(&tree.knobs, target);
+        let bk = if rt.bk_256() >= 32 { 32 } else { 16 };
+        (false, rt.waves_per_eu(), bk)
     };
     let spec = SunkSpec {
         m,
@@ -411,6 +428,7 @@ fn check_sunk_for(
         fp8_mma,
         spread,
         min_blocks,
+        rocm_bk_256,
     };
     Some(Ok(vec![Draft::new(
         FlashSunk(spec),
